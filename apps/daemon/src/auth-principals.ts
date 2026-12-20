@@ -48,6 +48,7 @@ import {
   buildFleetReadFilterForPrincipal,
   getPrincipalAllowedSessionIds,
   getPrincipalPermissionCeiling,
+  getPrincipalRedactionContext,
   isAdminPrincipal,
   isGuestPrincipal,
   isNonOwnerTurnPrincipal,
@@ -60,8 +61,10 @@ import {
   isUserPrincipal,
   PASSKEY_OFFER_RPC_METHODS,
   PEER_DENIED_EVENT_DOMAINS,
+  redactRpcOutputForPrincipal,
   registerPrincipalRedactionProvider,
   RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS,
+  sanitizeDriverStatusesForPrincipal,
   sanitizeEventEnvelopeForPrincipal,
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
@@ -87,6 +90,7 @@ export {
   buildFleetReadFilterForPrincipal,
   getPrincipalAllowedSessionIds,
   getPrincipalPermissionCeiling,
+  getPrincipalRedactionContext,
   isAdminPrincipal,
   isGuestPrincipal,
   isNonOwnerTurnPrincipal,
@@ -100,8 +104,10 @@ export {
   isValidWildcardOriginPattern,
   PASSKEY_OFFER_RPC_METHODS,
   PEER_DENIED_EVENT_DOMAINS,
+  redactRpcOutputForPrincipal,
   registerPrincipalRedactionProvider,
   RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS,
+  sanitizeDriverStatusesForPrincipal,
   sanitizeEventEnvelopeForPrincipal,
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
@@ -444,6 +450,7 @@ export type ResolvedRequestAuth = {
 export const PEER_ALLOWED_READ_METHODS = new Set([
   'shell.snapshot',
   'session.detail',
+  'session.tree',
   'session.search',
   'session.export',
   'tools.list',
@@ -604,6 +611,11 @@ function findForeignSessionIdInParams(
 }
 
 const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
+  'session.signal',
+  'session.tree',
+  'session.branch.switch',
+  'session.branch.summarize',
+  'mcp.apps.updateModelContext',
   'session.detail',
   'session.update',
   'session.delete',
@@ -676,6 +688,34 @@ function resolveFleetNodeSessionIdWithFallback(
  * `project.*`, `workspace.*`, `git.*`, etc.) cannot bypass single-session containment.
  * Returns a denial string if the call attempts to access another session or a non-session-scoped operation.
  */
+function collectSessionIdsInParams(
+  value: unknown,
+  out: Set<string>,
+  depth = 0,
+  seen?: Set<object>,
+): void {
+  if (depth > 4 || !value || typeof value !== 'object') return;
+  const visited = seen ?? new Set<object>();
+  if (visited.has(value)) return;
+  visited.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectSessionIdsInParams(item, out, depth + 1, visited);
+    }
+    return;
+  }
+  const obj = value as Record<string, unknown>;
+  for (const [key, entry] of Object.entries(obj)) {
+    if (SESSION_ID_PARAM_KEYS.has(key)) {
+      if (typeof entry === 'string' && entry.trim()) {
+        out.add(entry.trim());
+      }
+    } else if (entry && typeof entry === 'object') {
+      collectSessionIdsInParams(entry, out, depth + 1, visited);
+    }
+  }
+}
+
 export function authorizePrincipalSessionScope(
   principal: AuthPrincipal | undefined,
   method: string,
@@ -689,7 +729,7 @@ export function authorizePrincipalSessionScope(
 
   // Enforce caller-supplied `sessionId` binding on `approval.resolve` BEFORE WebAuthn step-up
   // so a step-up challenge minted for `sessionId: 'sess-benign'` can never resolve an approval
-  // belonging to another session (D4-08).
+  // belonging to another session.
   if (method === 'approval.resolve' && paramsObj && Object.prototype.hasOwnProperty.call(paramsObj, 'sessionId') && paramsObj['sessionId'] !== undefined) {
     const requestedSid = typeof paramsObj['sessionId'] === 'string' ? paramsObj['sessionId'].trim() : '';
     if (!requestedSid) {
@@ -709,11 +749,24 @@ export function authorizePrincipalSessionScope(
     if (requestedProjectId && !principal.workspaceIds.includes(requestedProjectId)) {
       return `Forbidden: user "${principal.userId}" cannot access workspace "${requestedProjectId}"`;
     }
-    const requestedSessionId = typeof paramsObj['sessionId'] === 'string' ? paramsObj['sessionId'].trim() : '';
-    if (requestedSessionId && lookup?.resolveSessionProjectId) {
-      const sessProjId = lookup.resolveSessionProjectId(requestedSessionId);
-      if (sessProjId !== undefined && !principal.workspaceIds.includes(sessProjId)) {
-        return `Forbidden: user "${principal.userId}" cannot access session "${requestedSessionId}" outside allowed workspaces`;
+    if (lookup?.resolveSessionProjectId) {
+      const candidateSids = new Set<string>();
+      collectSessionIdsInParams(params, candidateSids);
+      const rawNodeId = typeof paramsObj['nodeId'] === 'string' ? paramsObj['nodeId'].trim() : '';
+      if (rawNodeId) {
+        const nodeSid = resolveFleetNodeSessionIdWithFallback(rawNodeId, lookup);
+        if (nodeSid) candidateSids.add(nodeSid);
+      }
+      const rawApprovalId = typeof paramsObj['approvalId'] === 'string' ? paramsObj['approvalId'].trim() : '';
+      if (rawApprovalId && lookup.resolveApprovalSessionId) {
+        const appSid = lookup.resolveApprovalSessionId(rawApprovalId);
+        if (appSid) candidateSids.add(appSid);
+      }
+      for (const sid of candidateSids) {
+        const sessProjId = lookup.resolveSessionProjectId(sid);
+        if (sessProjId !== undefined && !principal.workspaceIds.includes(sessProjId)) {
+          return `Forbidden: user "${principal.userId}" cannot access session "${sid}" outside allowed workspaces`;
+        }
       }
     }
   }
@@ -1246,7 +1299,11 @@ export interface DaemonAuthDeps {
   readonly isDaemonStopped: () => boolean;
   readonly getRedactionContext?: (() => ExportRedactionContext) | undefined;
   readonly isShareLinkActive?: ((shareId: string) => boolean) | undefined;
-  readonly isUserPrincipalActive?: ((userId: string, epoch?: number) => boolean) | undefined;
+  readonly isUserPrincipalActive?: ((
+    userId: string,
+    epoch?: number,
+    opts?: { readonly authSource?: 'oidc' | 'cloudflare-jwt' | undefined; readonly issuer?: string | undefined },
+  ) => boolean) | undefined;
 }
 
 export interface DaemonAuthManager {
@@ -1615,7 +1672,13 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
       if (principal.credentialExpiresAt !== undefined && nowMs >= principal.credentialExpiresAt) {
         return null;
       }
-      if (deps.isUserPrincipalActive && !deps.isUserPrincipalActive(principal.userId, principal.epoch)) {
+      if (
+        deps.isUserPrincipalActive
+        && !deps.isUserPrincipalActive(principal.userId, principal.epoch, {
+          authSource: 'oidc',
+          ...(principal.issuer ? { issuer: principal.issuer } : {}),
+        })
+      ) {
         return null;
       }
       return attachRedactionProvider(principal);
@@ -1638,7 +1701,11 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
         if (!principal.cfEmail || !cfConfig.ownerEmails.includes(principal.cfEmail)) {
           return null;
         }
-      } else if (principal.kind === 'user' && deps.isUserPrincipalActive && !deps.isUserPrincipalActive(principal.userId, principal.epoch)) {
+      } else if (
+        principal.kind === 'user'
+        && deps.isUserPrincipalActive
+        && !deps.isUserPrincipalActive(principal.userId, principal.epoch, { authSource: 'cloudflare-jwt' })
+      ) {
         return null;
       }
       return attachRedactionProvider(principal);
@@ -1893,9 +1960,10 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
               cfExpectedAud: cfConfig.expectedAud,
             }
           : {
-              kind: 'device',
-              deviceId: `cf:${email || verified.identity.sub}`,
-              scopes: ['session:read', 'session:write'],
+              kind: 'user',
+              userId: email || verified.identity.sub,
+              ...(email ? { email } : {}),
+              role: 'editor',
               authSource: 'cloudflare-jwt',
               credentialExpiresAt: expiresAtMs,
               ...(email ? { cfEmail: email } : {}),
@@ -2204,7 +2272,7 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
   const assertContainedInRegisteredProject = (rawPath: string, label = 'workspace'): string => {
     const root = validateWorkspacePath(rawPath);
     const caller = requestPrincipalStorage.getStore();
-    if (isRestrictedDevicePrincipal(caller)) {
+    if (isRestrictedDevicePrincipal(caller) || (caller?.kind === 'user' && caller.workspaceIds !== undefined)) {
       for (const proj of sink.listProjects()) {
         if (!isPrincipalAllowedProject(caller, proj.id)) continue;
         try {
@@ -2299,7 +2367,7 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
                   }
                 }
                 const caller = requestPrincipalStorage.getStore();
-                const isNonAdminDevice = isRestrictedDevicePrincipal(caller);
+                const isNonAdminDevice = isRestrictedDevicePrincipal(caller) || (caller?.kind === 'user' && caller.workspaceIds !== undefined);
                 if (isNonAdminDevice) {
                   if (typeof rec['rootDir'] === 'string') {
                     const contained = assertContainedInRegisteredProject(rec['rootDir'], `${reg.method} rootDir`);

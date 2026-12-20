@@ -132,4 +132,50 @@ export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       db.exec(MOD_MEMORY_V2_REPLICATION_DDL);
     },
   },
+  {
+    version: 3,
+    name: 'mod_memory_v3_lamport_backfill',
+    checksumSource: 'RECREATE mod_memories_au ON (title, content, tags_json) AND BACKFILL mod_memories.lamport_rev > 0 FOR scope IN (global, project) AND sync mod_memory_meta.replication_lamport_clock',
+    up(db: Database): void {
+      // Narrow the FTS5 update trigger to indexed text columns so metadata/lamport_rev
+      // updates never touch an out-of-sync external-content FTS5 index on upgraded DBs.
+      db.exec(`
+        DROP TRIGGER IF EXISTS mod_memories_au;
+        CREATE TRIGGER IF NOT EXISTS mod_memories_au AFTER UPDATE OF title, content, tags_json ON mod_memories BEGIN
+          INSERT INTO mod_memories_fts(mod_memories_fts, rowid, title, content, tags_json) VALUES ('delete', old.rowid, old.title, old.content, old.tags_json);
+          INSERT INTO mod_memories_fts(rowid, title, content, tags_json) VALUES (new.rowid, new.title, new.content, new.tags_json);
+        END;
+      `);
+      const metaRow = db
+        .query<{ value: string }, []>("SELECT value FROM mod_memory_meta WHERE key = 'replication_lamport_clock'")
+        .get();
+      const metaClock = metaRow ? Number(metaRow.value) : 0;
+      const maxMem = db.query<{ m: number | null }, []>('SELECT MAX(lamport_rev) AS m FROM mod_memories').get()?.m ?? 0;
+      const maxTomb = db
+        .query<{ m: number | null }, []>('SELECT MAX(lamport_rev) AS m FROM mod_memory_tombstones')
+        .get()?.m ?? 0;
+      let clock = Math.max(
+        Number.isSafeInteger(metaClock) && metaClock >= 0 ? metaClock : 0,
+        Number.isSafeInteger(maxMem) && maxMem >= 0 ? maxMem : 0,
+        Number.isSafeInteger(maxTomb) && maxTomb >= 0 ? maxTomb : 0,
+      );
+
+      const legacyRows = db
+        .query<{ id: string }, []>(
+          "SELECT id FROM mod_memories WHERE scope IN ('global', 'project') AND lamport_rev = 0 ORDER BY updated_at ASC, id ASC",
+        )
+        .all();
+      if (legacyRows.length > 0) {
+        const updateStmt = db.query('UPDATE mod_memories SET lamport_rev = ? WHERE id = ?');
+        for (const row of legacyRows) {
+          clock += 1;
+          updateStmt.run(clock, row.id);
+        }
+        db.query(
+          `INSERT INTO mod_memory_meta (key, value) VALUES ('replication_lamport_clock', ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        ).run(String(clock));
+      }
+    },
+  },
 ];

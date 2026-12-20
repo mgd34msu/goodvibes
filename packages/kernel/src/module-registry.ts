@@ -48,6 +48,7 @@ const IDEMPOTENCY_DENIED_METHOD_PREFIXES: readonly string[] = [
   'stepup.',
   'secrets.',
   'secret.',
+  'secretprompt.',
   'onepassword.',
   'op.',
   'oauth.',
@@ -192,8 +193,10 @@ const RESERVED_CORE_EXACT_PATHS = new Set<string>([
   '/api/mcp',
   '/api/mcp/sse',
   '/api/mcp/messages',
+  '/a2a',
+  '/.well-known/agent.json',
 ]);
-const RESERVED_CORE_PREFIXES = ['/api/pair/', '/api/backup/', '/api/plugins/channels/', '/api/plugins/panel-html/', '/mcp/', '/api/mcp/'] as const;
+const RESERVED_CORE_PREFIXES = ['/api/pair/', '/api/backup/', '/api/plugins/channels/', '/api/plugins/panel-html/', '/mcp/', '/mcp/up/', '/api/mcp/', '/api/mcp/apps/', '/v1/', '/a2a/'] as const;
 const RESERVED_CORE_PREFIX_SEGMENTS: readonly (readonly string[])[] = RESERVED_CORE_PREFIXES.map((prefix) =>
   prefix.replace(/^\/+|\/+$/g, '').toLowerCase().split('/'),
 );
@@ -217,9 +220,15 @@ const RESERVED_CORE_PROBE_PATHS = [
   '/mcp',
   '/mcp/sse',
   '/mcp/messages',
+  '/mcp/up/server',
   '/api/mcp',
   '/api/mcp/sse',
   '/api/mcp/messages',
+  '/api/mcp/apps/res',
+  '/v1/chat/completions',
+  '/a2a',
+  '/a2a/tasks',
+  '/.well-known/agent.json',
 ] as const;
 
 export { buildModuleStorageNamespace };
@@ -472,6 +481,7 @@ export class ModuleRegistry {
     const ownedHttpRouteKeys: string[] = [];
     const ownedStorageTables: string[] = [];
     let ownedStoragePrefix: string | undefined;
+    let cachedStorageNamespace: ReturnType<typeof claimModuleStorageNamespace> | undefined;
     let active = true;
 
     const assertActive = (operation: string): void => {
@@ -709,18 +719,15 @@ export class ModuleRegistry {
             });
             ownedHttpRouteKeys.push(canonicalKey);
           },
-          getStorageNamespace: () =>
-            claimModuleStorageNamespace(
-              this.storageOwnership,
-              id,
-              assertActive,
-              (prefix) => {
-                ownedStoragePrefix = prefix;
-              },
-              (table) => {
-                ownedStorageTables.push(table);
-              },
-            ),
+          getStorageNamespace: () => {
+            assertActive('getStorageNamespace');
+            cachedStorageNamespace ??= claimModuleStorageNamespace(
+              this.storageOwnership, id, assertActive,
+              (prefix) => { ownedStoragePrefix = prefix; },
+              (table) => { ownedStorageTables.push(table); },
+            );
+            return cachedStorageNamespace;
+          },
         });
         this.modules.set(id, mod);
         this.moduleCleanups.set(id, cleanup);
@@ -909,25 +916,24 @@ export class ModuleRegistry {
         status: 400,
       };
     }
-    const canPersistIdempotency = Boolean(
-      idempotencyKey && isIdempotencyPersistenceAllowed(reg.method, reg.riskClass),
-    );
-    const scopedIdemKey = idempotencyKey
-      ? `${principalScope}:${createHash('sha256').update(JSON.stringify(parsed.data ?? null)).digest('hex').slice(0, 16)}:${idempotencyKey}`
+    const effectiveIdempotencyKey =
+      idempotencyKey && isIdempotencyPersistenceAllowed(reg.method, reg.riskClass)
+        ? idempotencyKey
+        : undefined;
+    const scopedIdemKey = effectiveIdempotencyKey
+      ? `${principalScope}:${createHash('sha256').update(JSON.stringify(parsed.data ?? null)).digest('hex').slice(0, 16)}:${effectiveIdempotencyKey}`
       : undefined;
     if (scopedIdemKey) {
-      if (canPersistIdempotency) {
-        try {
-          const cached = this.sink.getIdempotentResponse(scopedIdemKey, method);
-          if (cached !== undefined) return { ok: true, result: cached };
-        } catch (error) {
-          return {
-            ok: false,
-            code: 'INTERNAL_ERROR',
-            message: error instanceof Error ? error.message : String(error),
-            status: 500,
-          };
-        }
+      try {
+        const cached = this.sink.getIdempotentResponse(scopedIdemKey, method);
+        if (cached !== undefined) return { ok: true, result: cached };
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'INTERNAL_ERROR',
+          message: error instanceof Error ? error.message : String(error),
+          status: 500,
+        };
       }
       const pending = this.inFlightIdempotent.get(`${method}\0${scopedIdemKey}`);
       if (pending) return pending;
@@ -935,7 +941,7 @@ export class ModuleRegistry {
     const run = (async (): Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }> => {
       try {
         const result = await reg.handler(parsed.data);
-        if (scopedIdemKey && canPersistIdempotency && isSafeToPersistIdempotentResponse(result)) {
+        if (scopedIdemKey && isSafeToPersistIdempotentResponse(result)) {
           this.sink.saveIdempotentResponse(scopedIdemKey, method, result);
         }
         return { ok: true, result };

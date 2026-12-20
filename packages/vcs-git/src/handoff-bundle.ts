@@ -1,19 +1,23 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  closeSync,
+  constants,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { redactExportText, type ExportRedactionContext } from '@goodvibes/redaction';
-import { assertSafeWorkspaceDir, buildSanitizedEnv, runContained } from '@goodvibes/sandbox';
-import { buildHardenedGitArgs, buildHardenedGitEnv } from './hardening.ts';
+import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import {
   createWorktree,
+  execHardenedGit,
   markProductWorktree,
   removeManagedWorktree,
   type GitWorktreeInfo,
@@ -28,12 +32,19 @@ const DEFAULT_MAX_UNTRACKED_FILE_BYTES = 256 * 1024;
 const DEFAULT_MAX_TOTAL_UNTRACKED_BYTES = 4 * 1024 * 1024;
 
 const STRICT_SHA_RE = /^[0-9a-f]{40,64}$/i;
+const STRICT_SHA256_RE = /^[0-9a-f]{64}$/i;
 const SHORT_OR_FULL_SHA_RE = /^[0-9a-f]{7,64}$/i;
 const HFS_IGNORABLE_RE = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
 const DOT_GIT_SHORTNAME_RE = /^git~\d+$/i;
 const DOT_GOODVIBES_SHORTNAME_RE = /^goodvi~\d+$/i;
-const PATCH_FORBIDDEN_MODE_RE = /^(?:(?:new|deleted)\s+file\s+mode|old\s+mode|new\s+mode)\s+(120000|160000)\b/;
-const PATCH_INDEX_FORBIDDEN_MODE_RE = /^index\s+[0-9a-f]+\.\.[0-9a-f]+\s+(120000|160000)\b/i;
+const PATCH_ALLOWED_MODE_RE = /^(?:100644|100755)$/;
+const PATCH_MODE_HEADER_RE = /^(?:(?:new|deleted)\s+file\s+mode|old\s+mode|new\s+mode)\s+(\S+)$/;
+const PATCH_INDEX_HEADER_RE = /^index\s+[0-9a-f]+\.\.[0-9a-f]+(?:\s+(\S+))?$/i;
+const PATCH_HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:.*)?$/;
+const PATCH_BINARY_DIFF_RE = /^Binary files .+ and .+ differ$/;
+const PATCH_BINARY_SECTION_RE = /^(?:literal|delta)\s+\d+$/;
+const PATCH_SIMILARITY_RE = /^(?:similarity|dissimilarity)\s+index\s+\d+%$/;
+const ZERO_OID_RE = /^0+$/;
 
 export class HandoffSecretDetectedError extends Error {
   constructor(message: string) {
@@ -258,6 +269,8 @@ async function runHardenedBundleGit(
   options?: {
     readonly maxOutputBytes?: number | undefined;
     readonly timeoutMs?: number | undefined;
+    readonly extraRwBinds?: readonly string[] | undefined;
+    readonly extraRoBinds?: readonly string[] | undefined;
   } & VcsContainmentOptions,
 ): Promise<{
   readonly ok: boolean;
@@ -266,7 +279,6 @@ async function runHardenedBundleGit(
   readonly exitCode: number;
   readonly truncated: boolean;
 }> {
-  const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const fsckArgs = [
     '-c', 'transfer.fsckObjects=true',
     '-c', 'receive.fsckObjects=true',
@@ -276,35 +288,21 @@ async function runHardenedBundleGit(
     '-c', 'diff.noprefix=false',
     ...args,
   ];
-  const hardenedArgs = buildHardenedGitArgs(safeCwd, fsckArgs);
-  const baseProcessEnv: Record<string, string | undefined> = { ...process.env };
-  delete baseProcessEnv['GIT_INDEX_FILE'];
-  const sanitizedEnv = buildSanitizedEnv(baseProcessEnv, undefined, []);
-  const hardenedEnv = buildHardenedGitEnv(sanitizedEnv);
-
-  const requireContainment =
-    typeof options?.requireOsContainment === 'function'
-      ? Boolean(options.requireOsContainment())
-      : Boolean(options?.requireOsContainment);
-
-  const res = await runContained(['git', ...hardenedArgs], {
-    cwd: safeCwd,
-    workspaceRoot: safeCwd,
+  return execHardenedGit(cwd, fsckArgs, {
     timeoutMs: options?.timeoutMs ?? 60_000,
-    env: hardenedEnv,
-    replaceEnv: true,
-    boundary: requireContainment ? 'required' : 'host-allowed',
-    useBubblewrap: requireContainment || Boolean(options?.useBubblewrap),
-    allowDangerousEnvKeys: ['GIT_ASKPASS'],
     maxOutputBytes: options?.maxOutputBytes ?? DEFAULT_MAX_SCAN_OUTPUT_BYTES,
+    ...(options?.requireOsContainment !== undefined ? { requireOsContainment: options.requireOsContainment } : {}),
+    ...(options?.useBubblewrap !== undefined ? { useBubblewrap: options.useBubblewrap } : {}),
+    ...(options?.extraRwBinds !== undefined ? { extraRwBinds: options.extraRwBinds } : {}),
+    ...(options?.extraRoBinds !== undefined ? { extraRoBinds: options.extraRoBinds } : {}),
   });
-  return {
-    ok: res.exitCode === 0,
-    stdout: res.stdout,
-    stderr: res.stderr,
-    exitCode: res.exitCode,
-    truncated: res.truncated,
-  };
+}
+
+function normalizeBinaryBytesForSecretScan(bytes: Buffer): string {
+  // Map NUL bytes to newlines so plaintext secrets embedded inside binary blobs are still scanned cleanly.
+  const utf8View = bytes.toString('utf8').replace(/\0/g, '\n');
+  const latin1View = bytes.toString('latin1').replace(/\0/g, '\n');
+  return utf8View === latin1View ? utf8View : `${utf8View}\n${latin1View}`;
 }
 
 function parseBundleHeads(output: string): VerifiedBundleHead[] {
@@ -370,10 +368,10 @@ export async function createGitBundle(
     }
   }
 
-  // Secret-scan all commit messages and diffs in the bundle revRange BEFORE creating the bundle.
+  // Secret-scan all commit messages and diffs (including merge commits via -m --first-parent) BEFORE creating the bundle.
   const scanRes = await runHardenedBundleGit(
     safeCwd,
-    ['log', '--format=%H%n%B%n---GV-COMMIT-SEP---', '-p', '--no-ext-diff', '--no-textconv', ...revSpecs],
+    ['log', '-m', '--first-parent', '--format=%H%n%B%n---GV-COMMIT-SEP---', '-p', '--no-ext-diff', '--no-textconv', ...revSpecs],
     { ...opts, maxOutputBytes: maxScanBytes },
   );
   if (!scanRes.ok) {
@@ -385,11 +383,73 @@ export async function createGitBundle(
     );
   }
 
+  let secretDetectedInHistory = false;
   const redactedHistory = redactExportText(scanRes.stdout, opts.redactionContext);
   if (redactedHistory !== scanRes.stdout) {
+    secretDetectedInHistory = true;
+  }
+
+  // Also scan every unique blob introduced in revSpecs (catches NUL-byte/binary files that `git log -p` elides as "Binary files differ" and merge-introduced blobs).
+  if (!secretDetectedInHistory) {
+    const rawTreeRes = await runHardenedBundleGit(
+      safeCwd,
+      ['log', '--root', '-m', '--first-parent', '--raw', '--no-abbrev', '--format=', ...revSpecs],
+      { ...opts, maxOutputBytes: maxScanBytes },
+    );
+    if (!rawTreeRes.ok) {
+      throw new Error(`Failed to enumerate blobs for secret scan: ${rawTreeRes.stderr || rawTreeRes.stdout}`);
+    }
+    if (rawTreeRes.truncated) {
+      throw new HandoffSecretDetectedError(
+        'Refused to create git handoff bundle: blob manifest exceeded secret-scan output limit',
+      );
+    }
+    const blobOids = new Set<string>();
+    for (const line of rawTreeRes.stdout.split(/\r?\n/)) {
+      if (!line.startsWith(':')) continue;
+      const meta = line.split('\t', 1)[0] ?? '';
+      const parts = meta.slice(1).trim().split(/\s+/);
+      // Format: <oldMode> <newMode> <oldOid> <newOid> <status>
+      const newMode = parts[1] ?? '';
+      const newOid = parts[3] ?? '';
+      if (!newOid || ZERO_OID_RE.test(newOid) || !STRICT_SHA_RE.test(newOid)) continue;
+      if (newMode === '160000') continue; // gitlink has no blob in this repo
+      blobOids.add(newOid.toLowerCase());
+    }
+    let totalScannedBlobBytes = 0;
+    for (const oid of blobOids) {
+      const remaining = maxScanBytes - totalScannedBlobBytes;
+      if (remaining <= 0) {
+        throw new HandoffSecretDetectedError(
+          'Refused to create git handoff bundle: blob contents exceeded secret-scan output limit',
+        );
+      }
+      const blobRes = await runHardenedBundleGit(
+        safeCwd,
+        ['cat-file', 'blob', oid],
+        { ...opts, maxOutputBytes: remaining },
+      );
+      if (!blobRes.ok) {
+        throw new Error(`Failed to read blob ${oid} during secret scan: ${blobRes.stderr || blobRes.stdout}`);
+      }
+      if (blobRes.truncated) {
+        throw new HandoffSecretDetectedError(
+          `Refused to create git handoff bundle: blob ${oid} exceeded secret-scan output limit`,
+        );
+      }
+      totalScannedBlobBytes += Buffer.byteLength(blobRes.stdout, 'utf8');
+      const normalizedBlob = blobRes.stdout.replace(/\0/g, '\n');
+      if (redactExportText(normalizedBlob, opts.redactionContext) !== normalizedBlob) {
+        secretDetectedInHistory = true;
+        break;
+      }
+    }
+  }
+
+  if (secretDetectedInHistory) {
     if (!opts.scrubOnSecretFallback) {
       throw new HandoffSecretDetectedError(
-        'Refused to create git handoff bundle: secret material detected in commit diffs or messages',
+        'Refused to create git handoff bundle: secret material detected in commit diffs, blobs, or messages',
       );
     }
     return {
@@ -415,7 +475,7 @@ export async function createGitBundle(
   const createRes = await runHardenedBundleGit(
     safeCwd,
     ['bundle', 'create', resolvedOut, ...revSpecs],
-    opts,
+    { ...opts, extraRwBinds: [dirname(resolvedOut)] },
   );
   if (!createRes.ok) {
     try { rmSync(resolvedOut, { force: true }); } catch { /* ignore */ }
@@ -493,21 +553,24 @@ export async function verifyGitBundle(
 
   const rawBytes = readFileSync(resolvedBundle);
   const actualSha = sha256Hex(rawBytes);
-  if (opts?.expectedSha256 && opts.expectedSha256.toLowerCase() !== actualSha) {
-    return {
-      valid: false,
-      heads: [],
-      bundleSha256: actualSha,
-      bundleByteLength: rawBytes.byteLength,
-      output: '',
-      error: `Bundle SHA-256 mismatch (expected ${opts.expectedSha256}, got ${actualSha})`,
-    };
+  if (opts?.expectedSha256 !== undefined) {
+    if (!STRICT_SHA256_RE.test(opts.expectedSha256) || opts.expectedSha256.toLowerCase() !== actualSha) {
+      return {
+        valid: false,
+        heads: [],
+        bundleSha256: actualSha,
+        bundleByteLength: rawBytes.byteLength,
+        output: '',
+        error: `Bundle SHA-256 mismatch (expected ${opts.expectedSha256 || '<empty>'}, got ${actualSha})`,
+      };
+    }
   }
 
+  const bundleRoBinds = [resolvedBundle];
   const verifyRes = await runHardenedBundleGit(
     safeCwd,
     ['bundle', 'verify', '--', resolvedBundle],
-    opts,
+    { ...opts, extraRoBinds: bundleRoBinds },
   );
   if (!verifyRes.ok) {
     return {
@@ -523,7 +586,7 @@ export async function verifyGitBundle(
   const listRes = await runHardenedBundleGit(
     safeCwd,
     ['bundle', 'list-heads', '--', resolvedBundle],
-    opts,
+    { ...opts, extraRoBinds: bundleRoBinds },
   );
   const heads = listRes.ok ? parseBundleHeads(listRes.stdout) : [];
   return {
@@ -559,7 +622,7 @@ export async function importGitBundle(
   const unbundleRes = await runHardenedBundleGit(
     safeCwd,
     ['bundle', 'unbundle', '--', resolvedBundle],
-    opts,
+    { ...opts, extraRoBinds: [resolvedBundle] },
   );
   if (!unbundleRes.ok) {
     throw new Error(`git bundle unbundle failed: ${unbundleRes.stderr || unbundleRes.stdout}`);
@@ -770,6 +833,58 @@ export async function captureWorkingTreeSnapshot(
     ? scanOrScrub(rawWorkingTreePatch, 'working-tree diff')
     : undefined;
 
+  // Also scan any staged or unstaged binary/NUL-byte tracked files that `git diff` elides as "Binary files differ".
+  const scanBinaryTrackedDiff = async (cached: boolean): Promise<void> => {
+    const numstatRes = await runHardenedBundleGit(
+      safeCwd,
+      cached
+        ? ['diff', '--cached', '--numstat', '-z', '--no-ext-diff', '--no-textconv']
+        : ['diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv'],
+      { ...opts, maxOutputBytes: maxPatchBytes },
+    );
+    if (!numstatRes.ok) return;
+    for (const entry of numstatRes.stdout.split('\0')) {
+      if (!entry.startsWith('-\t-\t')) continue;
+      const rel = entry.slice(4);
+      if (!rel) continue;
+      let rawBytes: Buffer | undefined;
+      if (cached) {
+        const blobRes = await runHardenedBundleGit(
+          safeCwd,
+          ['show', `:${rel}`],
+          { ...opts, maxOutputBytes: maxPatchBytes },
+        );
+        if (blobRes.ok) {
+          rawBytes = Buffer.from(blobRes.stdout, 'utf8');
+        }
+      } else {
+        try {
+          const abs = resolve(realCwd, rel);
+          if (isPathInsideDir(abs, realCwd) && existsSync(abs)) {
+            const st = lstatSync(abs);
+            if (!st.isSymbolicLink() && st.isFile() && st.size <= maxPatchBytes) {
+              rawBytes = readFileSync(abs);
+            }
+          }
+        } catch {
+          // ignore unreadable working tree entry
+        }
+      }
+      if (!rawBytes) continue;
+      const scanView = normalizeBinaryBytesForSecretScan(rawBytes);
+      if (redactExportText(scanView, opts?.redactionContext) !== scanView) {
+        secretsDetected = true;
+        if (!opts?.scrubOnSecretFallback) {
+          throw new HandoffSecretDetectedError(
+            `Refused to capture working-tree snapshot: secret material detected in binary ${cached ? 'staged' : 'unstaged'} file "${rel}"`,
+          );
+        }
+      }
+    }
+  };
+  await scanBinaryTrackedDiff(true);
+  await scanBinaryTrackedDiff(false);
+
   const untrackedFiles: HandoffUntrackedFileEntry[] = [];
   for (const item of rawUntracked) {
     let finalBytes = item.bytes;
@@ -778,6 +893,20 @@ export async function captureWorkingTreeSnapshot(
       const scrubbed = scanOrScrub(asText, `untracked file "${item.path}"`);
       if (scrubbed !== asText) {
         finalBytes = Buffer.from(scrubbed, 'utf8');
+      }
+    } else {
+      const scanView = normalizeBinaryBytesForSecretScan(item.bytes);
+      const redacted = redactExportText(scanView, opts?.redactionContext);
+      if (redacted !== scanView) {
+        secretsDetected = true;
+        if (!opts?.scrubOnSecretFallback) {
+          throw new HandoffSecretDetectedError(
+            `Refused to capture working-tree snapshot: secret material detected in binary untracked file "${item.path}"`,
+          );
+        }
+        // Binary files cannot be safely redacted in place without corrupting binary structure; omit on fallback.
+        skippedPaths.push({ path: item.path, reason: 'binary-secret-omitted' });
+        continue;
       }
     }
     untrackedFiles.push({
@@ -800,57 +929,257 @@ export async function captureWorkingTreeSnapshot(
   };
 }
 
+function parseDiffGitHeaderPaths(line: string): { readonly src: string; readonly dst: string } | null {
+  if (!line.startsWith('diff --git ')) return null;
+  const rest = line.slice('diff --git '.length);
+  // Reject C-quoted filenames outright so escaped characters/control chars can never smuggle paths.
+  if (rest.startsWith('"') || !rest.startsWith('a/')) return null;
+  const body = rest.slice(2);
+  // Find all candidate ` b/` split points.
+  const candidates: Array<{ readonly src: string; readonly dst: string }> = [];
+  let idx = body.indexOf(' b/');
+  while (idx !== -1) {
+    const src = body.slice(0, idx);
+    const dst = body.slice(idx + 3);
+    if (src.length > 0 && dst.length > 0 && !dst.startsWith('"')) {
+      candidates.push({ src, dst });
+    }
+    idx = body.indexOf(' b/', idx + 1);
+  }
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0]!;
+  // For ambiguous filenames containing " b/", prefer an exact same-path edit (`src === dst`).
+  const exact = candidates.find((c) => c.src === c.dst);
+  return exact ?? null;
+}
+
 /**
- * Inspect a unified diff patch and reject symlinks (`120000`), submodules/gitlinks (`160000`),
- * binary patches, `.git/`, `.goodvibes/`, `.gitmodules`, or path traversal before `git apply`.
+ * Statefully parse a unified diff patch (tracking header vs. `@@` hunk line counters) and enforce:
+ * - Strict mode ALLOWLIST (`100644` / `100755` ONLY — rejecting `0120000`, `120777`, `0160000`, etc.)
+ * - Strict `a/` and `b/` path prefix requirement matching `git apply -p1` (preventing `-p1` strip mismatches)
+ * - Consistency between `diff --git`, `---`, `+++`, `rename`, and `copy` paths
+ * - Rejection of binary patches (`GIT binary patch`, `Binary files ... differ`, `literal`/`delta`)
+ * - Rejection of `.git/`, `.goodvibes/`, `.gitmodules`, and path traversal before `git apply`.
  */
 export function validateHandoffPatch(patch: string): readonly string[] {
   const normalized = patch.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
   const targetPaths = new Set<string>();
-  for (const line of normalized.split('\n')) {
-    if (PATCH_FORBIDDEN_MODE_RE.test(line) || PATCH_INDEX_FORBIDDEN_MODE_RE.test(line)) {
-      throw new HandoffPatchRejectedError(
-        `Handoff patch rejected: forbidden symlink or submodule mode header ("${line}")`,
-      );
+
+  let state: 'header' | 'hunk' = 'header';
+  let oldRemaining = 0;
+  let newRemaining = 0;
+
+  let diffSrc: string | undefined;
+  let diffDst: string | undefined;
+  let sawMinus = false;
+  let sawPlus = false;
+  let minusRel: string | null | undefined;
+  let plusRel: string | null | undefined;
+  let renameFrom: string | undefined;
+  let renameTo: string | undefined;
+  let copyFrom: string | undefined;
+  let copyTo: string | undefined;
+
+  const finalizeFileSection = (): void => {
+    if (diffSrc !== undefined && minusRel !== undefined && minusRel !== null && minusRel !== diffSrc) {
+      throw new HandoffPatchRejectedError(`Handoff patch rejected: diff --git source "${diffSrc}" disagrees with --- "${minusRel}"`);
     }
-    if (line === 'GIT binary patch') {
+    if (diffDst !== undefined && plusRel !== undefined && plusRel !== null && plusRel !== diffDst) {
+      throw new HandoffPatchRejectedError(`Handoff patch rejected: diff --git destination "${diffDst}" disagrees with +++ "${plusRel}"`);
+    }
+    if (diffSrc !== undefined && renameFrom !== undefined && renameFrom !== diffSrc) {
+      throw new HandoffPatchRejectedError(`Handoff patch rejected: rename from "${renameFrom}" disagrees with diff --git source "${diffSrc}"`);
+    }
+    if (diffDst !== undefined && renameTo !== undefined && renameTo !== diffDst) {
+      throw new HandoffPatchRejectedError(`Handoff patch rejected: rename to "${renameTo}" disagrees with diff --git destination "${diffDst}"`);
+    }
+    if (diffSrc !== undefined && copyFrom !== undefined && copyFrom !== diffSrc) {
+      throw new HandoffPatchRejectedError(`Handoff patch rejected: copy from "${copyFrom}" disagrees with diff --git source "${diffSrc}"`);
+    }
+    if (diffDst !== undefined && copyTo !== undefined && copyTo !== diffDst) {
+      throw new HandoffPatchRejectedError(`Handoff patch rejected: copy to "${copyTo}" disagrees with diff --git destination "${diffDst}"`);
+    }
+    diffSrc = undefined;
+    diffDst = undefined;
+    sawMinus = false;
+    sawPlus = false;
+    minusRel = undefined;
+    plusRel = undefined;
+    renameFrom = undefined;
+    renameTo = undefined;
+    copyFrom = undefined;
+    copyTo = undefined;
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+
+    if (state === 'hunk') {
+      if (line === '\\ No newline at end of file') {
+        continue;
+      }
+      if (line.startsWith(' ')) {
+        if (oldRemaining <= 0 || newRemaining <= 0) {
+          throw new HandoffPatchRejectedError('Handoff patch rejected: hunk context line overflows hunk bounds');
+        }
+        oldRemaining -= 1;
+        newRemaining -= 1;
+      } else if (line.startsWith('-')) {
+        if (oldRemaining <= 0) {
+          throw new HandoffPatchRejectedError('Handoff patch rejected: hunk deletion line overflows hunk bounds');
+        }
+        oldRemaining -= 1;
+      } else if (line.startsWith('+')) {
+        if (newRemaining <= 0) {
+          throw new HandoffPatchRejectedError('Handoff patch rejected: hunk addition line overflows hunk bounds');
+        }
+        newRemaining -= 1;
+      } else if (line === '' && oldRemaining > 0 && newRemaining > 0) {
+        // Git sometimes omits the single space on empty context lines.
+        oldRemaining -= 1;
+        newRemaining -= 1;
+      } else {
+        throw new HandoffPatchRejectedError(`Handoff patch rejected: unexpected line inside hunk body ("${line.slice(0, 80)}")`);
+      }
+      if (oldRemaining === 0 && newRemaining === 0) {
+        state = 'header';
+      }
+      continue;
+    }
+
+    // Header state
+    if (line === '' || line === '\\ No newline at end of file') {
+      continue;
+    }
+    if (line === 'GIT binary patch' || PATCH_BINARY_DIFF_RE.test(line) || PATCH_BINARY_SECTION_RE.test(line)) {
       throw new HandoffPatchRejectedError('Handoff patch rejected: binary patches are not permitted');
     }
+
+    const modeMatch = PATCH_MODE_HEADER_RE.exec(line);
+    if (modeMatch) {
+      const modeToken = modeMatch[1]!;
+      if (!PATCH_ALLOWED_MODE_RE.test(modeToken)) {
+        throw new HandoffPatchRejectedError(
+          `Handoff patch rejected: forbidden or non-standard file mode "${modeToken}" (only 100644 and 100755 are allowed)`,
+        );
+      }
+      continue;
+    }
+
+    const indexMatch = PATCH_INDEX_HEADER_RE.exec(line);
+    if (indexMatch) {
+      const modeToken = indexMatch[1];
+      if (modeToken !== undefined && !PATCH_ALLOWED_MODE_RE.test(modeToken)) {
+        throw new HandoffPatchRejectedError(
+          `Handoff patch rejected: forbidden or non-standard index mode "${modeToken}" (only 100644 and 100755 are allowed)`,
+        );
+      }
+      continue;
+    }
+
+    if (PATCH_SIMILARITY_RE.test(line)) {
+      continue;
+    }
+
     if (line.startsWith('diff --git ')) {
-      const m = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
-      if (!m) {
-        throw new HandoffPatchRejectedError(`Handoff patch rejected: malformed diff header ("${line}")`);
+      finalizeFileSection();
+      const parsed = parseDiffGitHeaderPaths(line);
+      if (!parsed) {
+        throw new HandoffPatchRejectedError(`Handoff patch rejected: malformed or ambiguous diff header ("${line}")`);
       }
-      targetPaths.add(assertSafeHandoffRelativePath(m[1]!, 'patch source path'));
-      targetPaths.add(assertSafeHandoffRelativePath(m[2]!, 'patch target path'));
+      diffSrc = assertSafeHandoffRelativePath(parsed.src, 'patch source path');
+      diffDst = assertSafeHandoffRelativePath(parsed.dst, 'patch target path');
+      targetPaths.add(diffSrc);
+      targetPaths.add(diffDst);
       continue;
     }
+
     if (line.startsWith('--- ')) {
-      const target = line.slice(4);
-      if (target !== '/dev/null') {
-        const rel = target.startsWith('a/') ? target.slice(2) : target;
-        targetPaths.add(assertSafeHandoffRelativePath(rel, 'patch --- path'));
+      if (sawMinus && sawPlus) {
+        // Standalone unified diff starting a new file section without `diff --git`
+        finalizeFileSection();
       }
+      const target = line.slice(4);
+      if (target === '/dev/null') {
+        minusRel = null;
+      } else {
+        if (!target.startsWith('a/')) {
+          throw new HandoffPatchRejectedError(
+            `Handoff patch rejected: "---" header must be "/dev/null" or prefixed with "a/" ("${line}")`,
+          );
+        }
+        minusRel = assertSafeHandoffRelativePath(target.slice(2), 'patch --- path');
+        targetPaths.add(minusRel);
+      }
+      sawMinus = true;
       continue;
     }
+
     if (line.startsWith('+++ ')) {
+      if (!sawMinus) {
+        throw new HandoffPatchRejectedError(`Handoff patch rejected: "+++" header without preceding "---" ("${line}")`);
+      }
       const target = line.slice(4);
-      if (target !== '/dev/null') {
-        const rel = target.startsWith('b/') ? target.slice(2) : target;
-        targetPaths.add(assertSafeHandoffRelativePath(rel, 'patch +++ path'));
+      if (target === '/dev/null') {
+        plusRel = null;
+      } else {
+        if (!target.startsWith('b/')) {
+          throw new HandoffPatchRejectedError(
+            `Handoff patch rejected: "+++" header must be "/dev/null" or prefixed with "b/" ("${line}")`,
+          );
+        }
+        plusRel = assertSafeHandoffRelativePath(target.slice(2), 'patch +++ path');
+        targetPaths.add(plusRel);
+      }
+      sawPlus = true;
+      continue;
+    }
+
+    if (line.startsWith('rename from ')) {
+      renameFrom = assertSafeHandoffRelativePath(line.slice('rename from '.length), 'patch rename source');
+      targetPaths.add(renameFrom);
+      continue;
+    }
+    if (line.startsWith('rename to ')) {
+      renameTo = assertSafeHandoffRelativePath(line.slice('rename to '.length), 'patch rename destination');
+      targetPaths.add(renameTo);
+      continue;
+    }
+    if (line.startsWith('copy from ')) {
+      copyFrom = assertSafeHandoffRelativePath(line.slice('copy from '.length), 'patch copy source');
+      targetPaths.add(copyFrom);
+      continue;
+    }
+    if (line.startsWith('copy to ')) {
+      copyTo = assertSafeHandoffRelativePath(line.slice('copy to '.length), 'patch copy destination');
+      targetPaths.add(copyTo);
+      continue;
+    }
+
+    const hunkMatch = PATCH_HUNK_HEADER_RE.exec(line);
+    if (hunkMatch) {
+      if (!sawMinus || !sawPlus) {
+        throw new HandoffPatchRejectedError('Handoff patch rejected: hunk header appeared before ---/+++ file headers');
+      }
+      oldRemaining = hunkMatch[2] !== undefined ? Number.parseInt(hunkMatch[2], 10) : 1;
+      newRemaining = hunkMatch[4] !== undefined ? Number.parseInt(hunkMatch[4], 10) : 1;
+      if (!Number.isSafeInteger(oldRemaining) || !Number.isSafeInteger(newRemaining) || oldRemaining < 0 || newRemaining < 0) {
+        throw new HandoffPatchRejectedError(`Handoff patch rejected: invalid hunk line counts ("${line}")`);
+      }
+      if (oldRemaining > 0 || newRemaining > 0) {
+        state = 'hunk';
       }
       continue;
     }
-    if (line.startsWith('rename from ') || line.startsWith('copy from ')) {
-      const rel = line.slice(line.indexOf('from ') + 5);
-      targetPaths.add(assertSafeHandoffRelativePath(rel, 'patch rename/copy source'));
-      continue;
-    }
-    if (line.startsWith('rename to ') || line.startsWith('copy to ')) {
-      const rel = line.slice(line.indexOf('to ') + 3);
-      targetPaths.add(assertSafeHandoffRelativePath(rel, 'patch rename/copy destination'));
-    }
+
+    throw new HandoffPatchRejectedError(`Handoff patch rejected: unrecognized patch header line ("${line.slice(0, 80)}")`);
   }
+
+  if (state === 'hunk' && (oldRemaining > 0 || newRemaining > 0)) {
+    throw new HandoffPatchRejectedError('Handoff patch rejected: truncated hunk body');
+  }
+  finalizeFileSection();
   return [...targetPaths];
 }
 
@@ -865,6 +1194,37 @@ function assertNoSymlinkAlongRelativePath(worktreeRoot: string, relPath: string)
         `Handoff worktree target traverses or targets a symlink: "${relPath}"`,
       );
     }
+  }
+}
+
+function writeNewFileExclusiveNoFollow(destPath: string, data: Buffer, mode: number): void {
+  const flags =
+    constants.O_WRONLY
+    | constants.O_CREAT
+    | constants.O_EXCL
+    | (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0);
+  let fd: number;
+  try {
+    fd = openSync(destPath, flags, mode);
+  } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+    if (code === 'EEXIST') {
+      throw new HandoffPatchRejectedError(`Refused to overwrite existing file via untrackedFiles: "${destPath}"`);
+    }
+    if (code === 'ELOOP') {
+      throw new HandoffPatchRejectedError(`Refused to follow symlink when writing untracked file: "${destPath}"`);
+    }
+    throw err;
+  }
+  try {
+    let offset = 0;
+    while (offset < data.byteLength) {
+      const written = writeSync(fd, data, offset, data.byteLength - offset);
+      if (written <= 0) throw new Error(`Short write while materializing untracked file "${destPath}"`);
+      offset += written;
+    }
+  } finally {
+    closeSync(fd);
   }
 }
 
@@ -892,10 +1252,11 @@ async function checkAndApplyPatchInWorktree(
     flag: 'wx',
   });
   try {
+    const applyExecOpts = { ...containment, extraRwBinds: [gitDir] };
     const checkRes = await runHardenedBundleGit(
       realWt,
-      ['apply', '--check', ...extraApplyArgs, '--whitespace=nowarn', '--', patchFile],
-      containment,
+      ['apply', '-p1', '--check', ...extraApplyArgs, '--whitespace=nowarn', '--', patchFile],
+      applyExecOpts,
     );
     if (!checkRes.ok) {
       throw new HandoffPatchRejectedError(
@@ -904,8 +1265,8 @@ async function checkAndApplyPatchInWorktree(
     }
     const applyRes = await runHardenedBundleGit(
       realWt,
-      ['apply', ...extraApplyArgs, '--whitespace=nowarn', '--', patchFile],
-      containment,
+      ['apply', '-p1', ...extraApplyArgs, '--whitespace=nowarn', '--', patchFile],
+      applyExecOpts,
     );
     if (!applyRes.ok) {
       throw new HandoffPatchRejectedError(
@@ -987,14 +1348,36 @@ export async function materializeHandoffWorktree(
 
     const writtenUntrackedFiles: string[] = [];
     if (opts?.untrackedFiles && opts.untrackedFiles.length > 0) {
+      if (opts.untrackedFiles.length > DEFAULT_MAX_UNTRACKED_FILES) {
+        throw new HandoffPatchRejectedError(
+          `Untracked file count (${opts.untrackedFiles.length}) exceeds limit (${DEFAULT_MAX_UNTRACKED_FILES})`,
+        );
+      }
       const realWt = realpathSync(worktree.path);
+      let totalUntrackedBytes = 0;
       for (const entry of opts.untrackedFiles) {
         const safeRel = assertSafeHandoffRelativePath(entry.path, 'untracked file path');
+        if (entry.sizeBytes > DEFAULT_MAX_UNTRACKED_FILE_BYTES) {
+          throw new HandoffPatchRejectedError(
+            `Untracked file "${safeRel}" size (${entry.sizeBytes} bytes) exceeds limit (${DEFAULT_MAX_UNTRACKED_FILE_BYTES} bytes)`,
+          );
+        }
         assertNoSymlinkAlongRelativePath(realWt, safeRel);
         const rawBytes = Buffer.from(entry.contentBase64, 'base64');
         if (rawBytes.byteLength !== entry.sizeBytes) {
           throw new HandoffPatchRejectedError(
             `Untracked file "${safeRel}" byte length mismatch (expected ${entry.sizeBytes}, got ${rawBytes.byteLength})`,
+          );
+        }
+        if (rawBytes.byteLength > DEFAULT_MAX_UNTRACKED_FILE_BYTES) {
+          throw new HandoffPatchRejectedError(
+            `Untracked file "${safeRel}" decoded size (${rawBytes.byteLength} bytes) exceeds limit (${DEFAULT_MAX_UNTRACKED_FILE_BYTES} bytes)`,
+          );
+        }
+        totalUntrackedBytes += rawBytes.byteLength;
+        if (totalUntrackedBytes > DEFAULT_MAX_TOTAL_UNTRACKED_BYTES) {
+          throw new HandoffPatchRejectedError(
+            `Total untracked files size (${totalUntrackedBytes} bytes) exceeds limit (${DEFAULT_MAX_TOTAL_UNTRACKED_BYTES} bytes)`,
           );
         }
         const actualHash = sha256Hex(rawBytes);
@@ -1007,10 +1390,15 @@ export async function materializeHandoffWorktree(
         if (!isPathInsideDir(destPath, realWt)) {
           throw new HandoffPatchRejectedError(`Untracked file escapes worktree: "${safeRel}"`);
         }
+        if (existsSync(destPath)) {
+          throw new HandoffPatchRejectedError(
+            `Refused to overwrite existing file via untrackedFiles: "${safeRel}"`,
+          );
+        }
         mkdirSync(dirname(destPath), { recursive: true });
         assertNoSymlinkAlongRelativePath(realWt, safeRel);
         const safeMode = entry.mode !== undefined && (entry.mode & 0o111) !== 0 ? 0o755 : 0o644;
-        writeFileSync(destPath, rawBytes, { mode: safeMode });
+        writeNewFileExclusiveNoFollow(destPath, rawBytes, safeMode);
         writtenUntrackedFiles.push(safeRel);
       }
     }

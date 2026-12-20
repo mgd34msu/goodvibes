@@ -826,3 +826,59 @@ export async function fetchSafePublicText(
   }
   throw new Error('Too many HTTP redirects (max 5)');
 }
+
+export type PinnedHttpsFetchImpl = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+
+export interface PinnedHttpsFetchOptions {
+  readonly method?: string | undefined;
+  readonly headers?: Record<string, string> | undefined;
+  readonly body?: Uint8Array | string | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly fetchImpl?: PinnedHttpsFetchImpl | undefined;
+}
+
+/**
+ * Perform a strict HTTPS-only, DNS-pinned request with fail-closed SSRF validation
+ * and zero automatic redirect following (preventing credential leakage on 3xx responses).
+ */
+export async function pinnedHttpsFetch(
+  rawUrl: string,
+  options?: PinnedHttpsFetchOptions,
+): Promise<Response> {
+  const fetchFn: PinnedHttpsFetchImpl = options?.fetchImpl ?? fetch;
+  const usePinnedRealSocket = options?.fetchImpl === undefined;
+  const dest: ResolvedDestination = options?.dnsLookupFn
+    ? await resolveSafePublicDestination(rawUrl, options.dnsLookupFn, { requireHttps: true })
+    : usePinnedRealSocket
+      ? await resolveSafePublicDestination(rawUrl, undefined, { requireHttps: true })
+      : { url: assertSafePublicHttpsUrl(rawUrl), addresses: [] };
+
+  const signal = options?.signal ?? AbortSignal.timeout(30_000);
+  const fetchBody: BodyInit | undefined =
+    options?.body === undefined
+      ? undefined
+      : typeof options.body === 'string'
+        ? options.body
+        : new Uint8Array(options.body);
+  const resp = usePinnedRealSocket && dest.addresses.length > 0
+    ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
+        method: options?.method ?? 'GET',
+        headers: options?.headers,
+        body: options?.body,
+        signal,
+      })
+    : await fetchFn(dest.url.toString(), {
+        method: options?.method ?? 'GET',
+        redirect: 'manual',
+        ...(options?.headers !== undefined ? { headers: options.headers } : {}),
+        ...(fetchBody !== undefined ? { body: fetchBody } : {}),
+        signal,
+      });
+
+  if (EGRESS_REDIRECT_STATUSES.has(resp.status)) {
+    await resp.body?.cancel().catch(() => {});
+    throw new Error(`Refused unexpected HTTP ${resp.status} redirect from "${dest.url.origin}"`);
+  }
+  return resp;
+}

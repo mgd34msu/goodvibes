@@ -74,7 +74,7 @@ interface DaemonHealthWithDiagnostics {
   };
 }
 
-describe('Phase 4 daemon storage, migrations, async reads, SSE replay, and online backup export', () => {
+describe('Daemon storage, migrations, async reads, SSE replay, and online backup export', () => {
   test('daemon boot runs versioned daemon namespace migrations idempotently and exposes dbDiagnostics + async worker reads', async () => {
     const dataDir = makeTempDir('gv-p4-mig-data-');
     const wsDir = makeTempDir('gv-p4-mig-ws-');
@@ -157,7 +157,7 @@ describe('Phase 4 daemon storage, migrations, async reads, SSE replay, and onlin
               id: 'msg_p4_needle_1',
               sessionId,
               role: 'user',
-              content: 'Searching for phase4asyncneedle inside WAL worker',
+              content: 'Searching for walworkerasyncneedle inside WAL worker',
               deliveryState: 'sent',
               createdAt: now,
               updatedAt: now,
@@ -178,7 +178,7 @@ describe('Phase 4 daemon storage, migrations, async reads, SSE replay, and onlin
         daemon.url,
         daemon.token,
         'session.search',
-        { query: 'phase4asyncneedle', limit: 20 },
+        { query: 'walworkerasyncneedle', limit: 20 },
       );
       expect(searchRes.ok).toBe(true);
       expect(searchRes.result!.messages.some((m) => m.sessionId === sessionId && m.message.id === 'msg_p4_needle_1')).toBe(true);
@@ -526,7 +526,7 @@ describe('Phase 4 daemon storage, migrations, async reads, SSE replay, and onlin
       });
       expect(ownerContRes.ok).toBe(true);
 
-      const validBody = JSON.stringify({ passphrase: 'strong-backup-passphrase-phase4' });
+      const validBody = JSON.stringify({ passphrase: 'strong-backup-passphrase-v4' });
 
       // 1. Unauthenticated -> 401
       const unauthRes = await fetch(`${daemon.url}/api/backup/export`, {
@@ -647,7 +647,7 @@ describe('Phase 4 daemon storage, migrations, async reads, SSE replay, and onlin
       const imported = await importEncryptedHomeBackup({
         inFile: archivePath,
         targetDir: restoreDir,
-        passphrase: 'strong-backup-passphrase-phase4',
+        passphrase: 'strong-backup-passphrase-v4',
         mode: 'migrate',
         force: true,
         keyStorage: 'file',

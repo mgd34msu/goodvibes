@@ -9,7 +9,7 @@ import {
 import { validateMeshNodeId } from './mesh-framing.ts';
 
 /**
- * Encrypted Cluster Memory Replication Bridge (`WL-P5-D1-04`).
+ * Encrypted Cluster Memory Replication Bridge.
  *
  * SECURITY INVARIANTS:
  * - Opt-in `'global'` and `'project'` scopes ONLY — `'session'` memories NEVER replicate.
@@ -64,7 +64,10 @@ export interface MemoryReplicationIngestOutcome {
 export interface ReplicableMemoryStorePort {
   exportReplicableMemories(
     sinceLamportRev: number,
-    options?: { readonly scopes?: readonly ReplicableMemoryScope[] | undefined },
+    options?: {
+      readonly scopes?: readonly ReplicableMemoryScope[] | undefined;
+      readonly limit?: number | undefined;
+    },
   ): MemoryReplicationExportBatch;
   ingestReplicatedMemory(
     entry: ReplicatedMemoryEntryPayload,
@@ -290,6 +293,7 @@ export class MemoryReplicationBridge {
       readonly sinceLamportRev?: number | undefined;
       readonly targetPeer?: string | '*' | undefined;
       readonly forceChunk?: boolean | undefined;
+      readonly limit?: number | undefined;
     },
   ): {
     readonly sent: boolean;
@@ -301,7 +305,10 @@ export class MemoryReplicationBridge {
     readonly maxLamportRev: number;
   } {
     const since = options?.sinceLamportRev ?? this.lastPublishedLamportRev;
-    const batch = this.store.exportReplicableMemories(since, { scopes: this.allowedScopes });
+    const batch = this.store.exportReplicableMemories(since, {
+      scopes: this.allowedScopes,
+      ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+    });
     const safeEntries: Record<string, unknown>[] = [];
     const safeTombstones: Record<string, unknown>[] = [];
     let rejectedOutbound = 0;
@@ -435,6 +442,10 @@ export class MemoryReplicationBridge {
     return { acceptedEntries, acceptedTombstones, rejected, errors };
   }
 
+  pendingChunkCount(): number {
+    return this.chunkAssembler.pendingCount();
+  }
+
   /**
    * Attach to a `ClusterGroupRuntime` to receive encrypted direct and chunked `memory.delta` frames.
    */
@@ -450,6 +461,13 @@ export class MemoryReplicationBridge {
   ): () => void {
     return group.onEnvelope((env) => {
       if (env.kind === MESH_EXECUTION_CHUNK_KIND) {
+        const frameKind =
+          env.payload && typeof env.payload === 'object' && !Array.isArray(env.payload)
+            ? (env.payload as Record<string, unknown>)['frameKind']
+            : undefined;
+        if (frameKind !== 'memory.delta') {
+          return;
+        }
         const chunkRes = this.chunkAssembler.ingest(env.senderId, env.payload);
         if (chunkRes.status === 'complete' && chunkRes.frame.kind === 'memory.delta') {
           void this.ingestDeltaFrame(env.senderId, chunkRes.frame).then((res) => {

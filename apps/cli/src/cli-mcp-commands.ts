@@ -642,7 +642,6 @@ export async function handleMcpRepinCommand(input: {
     try {
       const rpcRes = await client.call<Record<string, unknown>>('mcp.repin', {
         id: trimmed,
-        serverName: trimmed,
       });
       if (output === 'json' || output === 'stream-json') {
         out(`${JSON.stringify({ ok: true, mode: 'daemon', serverName: trimmed, ...rpcRes }, null, 2)}\n`);

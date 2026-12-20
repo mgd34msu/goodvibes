@@ -1,5 +1,5 @@
 import type { EventEnvelope, ShellSnapshot } from '@goodvibes/contracts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { unrefTimer } from './runtime-helpers.ts';
 import {
   hasBrowserWindow,
   resolveFetchImpl,

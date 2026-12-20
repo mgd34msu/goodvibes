@@ -74,6 +74,7 @@ import type {
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
+import { registerExecutionRpcs } from './execution-rpcs.ts';
 import { registerProviderRpcs } from './rpc-providers.ts';
 import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
@@ -1121,12 +1122,15 @@ export async function registerCoreAndBuiltinModules(deps: {
       daemonCtx.handoffV2?.registerRpcs(monitoredCtx);
       daemonCtx.shareAndRooms?.registerRpcs(monitoredCtx);
       daemonCtx.oidcAuth?.registerRpcs(monitoredCtx);
+      registerExecutionRpcs(monitoredCtx, daemonCtx);
+      daemonCtx.execution?.startSuspensionWakeupMonitor();
     },
   });
 
   await registry.register(coreModule);
   await registry.register(createSecretsModule(secrets, {
-    onChange: () => {
+    onChange: (changedKey) => {
+      daemonCtx.execution?.onSecretChanged(changedKey);
       const syncEval = buildJevEvaluator();
       policy.setJevEvaluator(syncEval);
       const rawTaintPort = live.currentJudgmentPort ? stripCalibratedBands(live.currentJudgmentPort) : undefined;

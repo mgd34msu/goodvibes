@@ -30,18 +30,20 @@ import {
   WHATSAPP_WEBHOOK_MAX_FUTURE_SKEW_MS,
 } from './whatsapp-ntfy.ts';
 
+import { isExtendedChannelKind, registerExtendedChannelRpcs, sendExtendedChannelMessage, validateExtendedChannelTarget, type ExtendedChannelKind, type IrcTransportFn } from './extended-adapters.ts';
 export * from './discord-gateway.ts';
 export * from './dlq-health.ts';
+export * from './extended-adapters.ts';
 export * from './homeassistant-chat.ts';
 export * from './slack-socket.ts';
 export * from './telegram-delegated.ts';
 export * from './whatsapp-ntfy.ts';
 
-export type ChannelKind = 'telegram' | 'slack' | 'discord' | 'whatsapp' | 'ntfy' | 'homeassistant' | 'webhook';
+export type ChannelKind = 'telegram' | 'slack' | 'discord' | 'whatsapp' | 'ntfy' | 'homeassistant' | 'webhook' | ExtendedChannelKind;
 
 export interface ChannelSecretStorePort {
   get(key: string): string | undefined;
-  set(key: string, value: string): void;
+  set(key: string, value: string, scope?: 'daemon-needed' | 'surface-local'): void;
   delete(key: string): boolean;
 }
 
@@ -100,7 +102,7 @@ function parseTelegramTarget(rawTarget: string): {
 }
 const EXTERNAL_URL_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
-const URL_SECRET_KEYS = new Set(['NTFY_SERVER_URL', 'HOME_ASSISTANT_URL', 'HOMEASSISTANT_URL', 'HA_URL']);
+const URL_SECRET_KEYS = new Set(['NTFY_SERVER_URL', 'HOME_ASSISTANT_URL', 'HOMEASSISTANT_URL', 'HA_URL', 'MATRIX_HOMESERVER_URL', 'MATTERMOST_SERVER_URL', 'TEAMS_SERVICE_URL', 'channels.target.origin:matrix', 'channels.target.origin:mattermost', 'channels.target.origin:teams']);
 
 function isUnresolvedSecretRef(value: string, isUrlKey = false): boolean {
   if (/[\r\n\0]/.test(value)) return true;
@@ -123,6 +125,10 @@ function assertValidTelegramToken(token: string): string {
 }
 
 function maskSingleChannelUrl(rawUrl: string): string {
+  const pipeIdx = rawUrl.indexOf('|');
+  if (pipeIdx !== -1) {
+    return `${maskSingleChannelUrl(rawUrl.slice(0, pipeIdx))}|[REDACTED]`;
+  }
   if (/^https?:\/\/hooks\.slack\.com\/services\//i.test(rawUrl)) {
     return rawUrl.replace(/(https?:\/\/hooks\.slack\.com\/services\/)[^\s]+/gi, '$1[REDACTED_WEBHOOK]');
   }
@@ -145,8 +151,9 @@ function extractTargetSecrets(target: string): string[] {
   const secrets: string[] = [];
   if (trimmed.length >= 4) secrets.push(trimmed);
   if (/^https?:\/\//i.test(trimmed)) {
+    const urlCandidate = trimmed.includes('|') ? trimmed.slice(0, trimmed.indexOf('|')).trim() : trimmed;
     try {
-      const u = new URL(trimmed);
+      const u = new URL(urlCandidate);
       if (u.password && u.password.length >= 4) secrets.push(u.password);
       const isSlack = /^hooks\.slack\.com$/i.test(u.hostname) && u.pathname.toLowerCase().startsWith('/services/');
       const isDiscord = /^(?:canary\.|ptb\.)?discord(?:app)?\.com$/i.test(u.hostname)
@@ -202,16 +209,17 @@ function maskChannelTarget(target: string, extraSecrets?: readonly string[]): st
 }
 
 function isSecretUrlChannelTarget(kind: ChannelKind, validatedTarget: string): boolean {
-  return kind === 'ntfy' || kind === 'webhook' || /^https?:\/\//i.test(validatedTarget);
+  return kind === 'ntfy' || kind === 'webhook' || kind === 'teams' || kind === 'mattermost' || /^https?:\/\//i.test(validatedTarget);
 }
 
 function requiresHttpsUrlTarget(kind: ChannelKind): boolean {
-  return kind === 'slack' || kind === 'discord' || kind === 'telegram';
+  return kind === 'slack' || kind === 'discord' || kind === 'telegram' || kind === 'teams';
 }
 
 function validateChannelTarget(kind: ChannelKind, raw: string, extraSecrets?: readonly string[]): string {
   const trimmed = raw.trim();
   if (!trimmed) throw new Error('Channel target cannot be empty');
+  if (isExtendedChannelKind(kind)) return validateExtendedChannelTarget(kind, trimmed, extraSecrets);
   const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
   if (kind === 'whatsapp') {
     if (hasScheme) {
@@ -305,6 +313,7 @@ export class ChannelManager {
       readonly getExtraSecrets?: (() => readonly string[]) | undefined;
       readonly fetchImpl?: typeof fetch | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
+      readonly ircTransport?: IrcTransportFn | undefined;
       readonly webSocketFactory?: ((url: string) => WebSocket) | undefined;
       readonly onInboundMessage?: ((msg: ChannelInboundMessage) => Promise<void> | void) | undefined;
       readonly onPaymentReplyOffer?: ((replyText: string) => Promise<{ readonly handled: boolean }> | { readonly handled: boolean }) | undefined;
@@ -409,7 +418,7 @@ export class ChannelManager {
     return this.resolveExternalRefOrThrow(key, envVal);
   }
 
-  private async lookupSecretAsync(key: string): Promise<string | undefined> {
+  async lookupSecretAsync(key: string): Promise<string | undefined> {
     const vaultVal = await this.lookupVaultSecretAsync(key);
     if (vaultVal) return vaultVal;
     if (this.options?.secretResolverAsync) {
@@ -1849,6 +1858,9 @@ export class ChannelManager {
         }
         await resp.body?.cancel().catch(() => {});
         deliveryResult = recordOk(resp.ok, resp.ok ? undefined : `HTTP ${resp.status}`);
+      } else if (isExtendedChannelKind(profile.kind)) {
+        const res = await sendExtendedChannelMessage({ kind: profile.kind, target: profile.target, text: safeText, lookupSecretAsync: (k) => this.lookupSecretAsync(k), lookupVaultSecretAsync: (k) => this.lookupVaultSecretAsync(k), lookupEnvSecretAsync: (k) => this.lookupEnvSecretAsync(k), addErrorSecret, fetchImpl, dnsLookupFn: this.options?.dnsLookupFn, ircTransport: this.options?.ircTransport });
+        deliveryResult = recordOk(res.delivered, res.error);
       } else {
         // Webhook / URL delivery with full SSRF + DNS rebinding guard (always validated synchronously even with injected fetchImpl)
         const requireHttps = requiresHttpsUrlTarget(profile.kind);
@@ -1961,6 +1973,8 @@ export function createChannelsModule(
     readonly secretStore?: ChannelSecretStorePort | undefined;
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
+    readonly dnsLookupFn?: DnsLookupFn | undefined;
+    readonly ircTransport?: IrcTransportFn | undefined;
     readonly onInboundMessage?: ((msg: ChannelInboundMessage) => Promise<void> | void) | undefined;
     readonly onPaymentReplyOffer?: ((replyText: string) => Promise<{ readonly handled: boolean }> | { readonly handled: boolean }) | undefined;
     readonly onHealthAlert?: ((alert: ChannelHealthAnnouncement) => Promise<void> | void) | undefined;
@@ -2008,8 +2022,7 @@ export function createChannelsModule(
         'channels.delegated.list', 'channels.delegated.resolve', 'channels.homeassistant.turn',
         'channels.slack.startSocket', 'channels.slack.stopSocket', 'channels.slack.verifyWebhook',
         'channels.discord.startGateway', 'channels.discord.stopGateway',
-        'channels.ntfy.startSubscriber', 'channels.ntfy.stopSubscriber',
-        'channels.whatsapp.verifyChallenge', 'channels.whatsapp.ingestWebhook',
+        'channels.ntfy.startSubscriber', 'channels.ntfy.stopSubscriber', 'channels.whatsapp.verifyChallenge', 'channels.whatsapp.ingestWebhook', 'channels.extended.configure', 'channels.teams.verifyWebhook', 'channels.mattermost.verifyWebhook',
       ],
     },
     setup(ctx) {
@@ -2052,7 +2065,7 @@ export function createChannelsModule(
             (val) => !RESERVED_CHANNEL_IDS.has(val),
             { message: 'Reserved channel identifier' },
           ).optional(),
-          kind: z.enum(['telegram', 'slack', 'discord', 'whatsapp', 'ntfy', 'homeassistant', 'webhook']),
+          kind: z.enum(['telegram', 'slack', 'discord', 'whatsapp', 'ntfy', 'homeassistant', 'webhook', 'matrix', 'teams', 'mattermost', 'irc']),
           label: z.string().trim().min(1).max(256),
           target: z.string().trim().min(1).max(2_048),
           enabled: z.boolean().optional(),
@@ -2377,9 +2390,10 @@ export function createChannelsModule(
           };
         },
       });
+      registerExtendedChannelRpcs(ctx, { assertOwnerSession, secretStore: options?.secretStore, lookupSecretAsync: (k) => getManager().lookupSecretAsync(k) });
       ctx.registerTool?.({
         name: 'channel_send',
-        description: 'Send a message through an enabled GoodVibes messaging channel (Slack, Discord, Telegram, WhatsApp, ntfy, Webhook).',
+        description: 'Send a message through an enabled GoodVibes messaging channel (Slack, Discord, Telegram, WhatsApp, ntfy, Home Assistant, Webhook, Matrix, Teams, Mattermost, IRC).',
         riskClass: 'network',
         inputSchema: z.object({ channelId: z.string().min(1), text: z.string().min(1).max(65_536) }),
         activityLabel: (input) => `Sending message to channel ${(input as { channelId?: string }).channelId ?? ''}`,

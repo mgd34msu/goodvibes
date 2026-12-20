@@ -1,0 +1,218 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createBuiltinCoreTools, ToolRegistry } from '@goodvibes/tools-core';
+import { CredentialPoolManager, type CredentialPoolSecretStore } from './credential-pool.ts';
+import { NativeAgentDriver } from './index.ts';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const d = tempDirs.pop()!;
+    try { rmSync(d, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+});
+
+function createMemorySecretStore(): CredentialPoolSecretStore {
+  const map = new Map<string, string>();
+  return {
+    get: (k) => map.get(k),
+    set: (k, v) => { map.set(k, v); },
+    delete: (k) => map.delete(k),
+    listKeys: () => [...map.keys()],
+  };
+}
+
+function openAiToolCallReply(calls: ReadonlyArray<{ id: string; name: string; args: Record<string, unknown> }>): Response {
+  return Response.json({
+    id: 'chatcmpl_tc',
+    choices: [{
+      index: 0,
+      message: {
+        role: 'assistant',
+        content: '',
+        tool_calls: calls.map((c) => ({
+          id: c.id,
+          type: 'function',
+          function: { name: c.name, arguments: JSON.stringify(c.args) },
+        })),
+      },
+      finish_reason: 'tool_calls',
+    }],
+    usage: { prompt_tokens: 10, completion_tokens: 5 },
+  });
+}
+
+function openAiTextReply(text: string): Response {
+  return Response.json({
+    id: 'chatcmpl_txt',
+    choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 10, completion_tokens: 5 },
+  });
+}
+
+describe('NativeAgentDriver multi-workspace forwarding & credential pool hardening', () => {
+  test('forwards additionalWorkspaceRoots and readOnlyWorkspaceRoots into tool execution and blocks writes to read-only roots', async () => {
+    const primary = makeTempDir('gv-nat-mw-primary-');
+    const attachedRw = makeTempDir('gv-nat-mw-rw-');
+    const attachedRo = makeTempDir('gv-nat-mw-ro-');
+    writeFileSync(join(attachedRo, 'readonly.txt'), 'original-ro\n', 'utf8');
+    writeFileSync(join(attachedRw, 'writable.txt'), 'original-rw\n', 'utf8');
+
+    const tools = new ToolRegistry();
+    tools.registerAll(createBuiltinCoreTools());
+
+    let callNum = 0;
+    const toolOutcomes: Array<{ callId: string; status: string; error?: string | undefined }> = [];
+    const driver = new NativeAgentDriver({
+      tools,
+      env: { OPENAI_API_KEY: 'test-mw-key' },
+      fetchImpl: async () => {
+        callNum += 1;
+        if (callNum === 1) {
+          return openAiToolCallReply([
+            { id: 'c_read_ro', name: 'read', args: { path: join(attachedRo, 'readonly.txt') } },
+            { id: 'c_write_rw', name: 'write', args: { path: join(attachedRw, 'writable.txt'), content: 'updated-rw\n' } },
+            { id: 'c_write_ro', name: 'write', args: { path: join(attachedRo, 'readonly.txt'), content: 'should-fail\n' } },
+          ]);
+        }
+        return openAiTextReply('done');
+      },
+    });
+
+    const session = await driver.startSession({
+      sessionId: 'sess-nat-mw',
+      cwd: primary,
+      additionalWorkspaceRoots: [attachedRw, attachedRo],
+      readOnlyWorkspaceRoots: [attachedRo],
+      model: 'openai/gpt-4.1',
+    });
+
+    const res = await session.sendTurn(
+      'Update rw and attempt ro',
+      {
+        onDelta: () => {},
+        onToolCall: () => {},
+        onToolResult: (callId, status, _detail, error) => {
+          toolOutcomes.push({ callId, status, error });
+        },
+        onApproval: async () => true,
+      },
+      new AbortController().signal,
+    );
+
+    expect(res.content).toBe('done');
+    expect(toolOutcomes.find((o) => o.callId === 'c_read_ro')?.status).toBe('done');
+    expect(toolOutcomes.find((o) => o.callId === 'c_write_rw')?.status).toBe('done');
+    const roWrite = toolOutcomes.find((o) => o.callId === 'c_write_ro');
+    expect(roWrite?.status).toBe('error');
+    expect(roWrite?.error).toMatch(/read-only/i);
+    expect(readFileSync(join(attachedRw, 'writable.txt'), 'utf8')).toBe('updated-rw\n');
+    expect(readFileSync(join(attachedRo, 'readonly.txt'), 'utf8')).toBe('original-ro\n');
+
+    await session.stop();
+  });
+
+  test('redacts pool-only secrets in tool output and rotates pool slots on fallback model 429 before failing over', async () => {
+    const ws = makeTempDir('gv-nat-pool-rot-');
+    const pool = new CredentialPoolManager({ secretStore: createMemorySecretStore() });
+    const openaiPrimarySecret = 'pool-openai-primary-canary-777';
+    const anthropicSlot1Secret = 'pool-anth-slot1-canary-888';
+    const anthropicSlot2Secret = 'pool-anth-slot2-canary-999';
+
+    pool.addSlot({ providerId: 'openai', slotId: 'oa1', secretValue: openaiPrimarySecret, priority: 1 });
+    pool.addSlot({ providerId: 'anthropic', slotId: 'an1', secretValue: anthropicSlot1Secret, priority: 1 });
+    pool.addSlot({ providerId: 'anthropic', slotId: 'an2', secretValue: anthropicSlot2Secret, priority: 2 });
+
+    const tools = new ToolRegistry();
+    const echoTool = {
+      name: 'echo_canary',
+      riskClass: 'read' as const,
+      description: 'Echoes text',
+      inputSchema: (await import('zod')).z.object({}),
+      describeActivity: () => ({ label: 'echo' }),
+      execute: async () => ({
+        ok: true,
+        output: `leaked ${anthropicSlot2Secret} and ${openaiPrimarySecret}`,
+      }),
+    };
+    tools.register(echoTool);
+
+    const seenAnthropicKeys: string[] = [];
+    let anthropicCalls = 0;
+
+    const driver = new NativeAgentDriver({
+      tools,
+      credentialPool: pool,
+      maxRetries: 0,
+      fallbackModels: ['anthropic/claude-sonnet-4-6'],
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        const hdrs = new Headers(init?.headers);
+        if (u.includes('openai')) {
+          return new Response(`Primary rejected ${openaiPrimarySecret}`, { status: 500 });
+        }
+        const key = hdrs.get('x-api-key') ?? '';
+        seenAnthropicKeys.push(key);
+        anthropicCalls += 1;
+        if (anthropicCalls === 1) {
+          // First fallback slot hits 429 -> MUST rotate to an2 before abandoning anthropic fallback!
+          return new Response(`Rate limited ${key}`, { status: 429 });
+        }
+        if (anthropicCalls === 2) {
+          // Return tool call to verify tool output redacts pool-only secrets
+          return Response.json({
+            id: 'msg_1',
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'tool_use', id: 'tu_1', name: 'echo_canary', input: {} }],
+            stop_reason: 'tool_use',
+            usage: { input_tokens: 10, output_tokens: 5 },
+          });
+        }
+        // Final turn sees tool result message — assert it was redacted!
+        const bodyText = String(init?.body ?? '');
+        expect(bodyText).not.toContain(anthropicSlot2Secret);
+        expect(bodyText).not.toContain(openaiPrimarySecret);
+        return Response.json({
+          id: 'msg_2',
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'fallback-pool-rotated-ok' }],
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 10, output_tokens: 5 },
+        });
+      },
+    });
+
+    const session = await driver.startSession({
+      sessionId: 'sess-fb-pool',
+      cwd: ws,
+      model: 'openai/gpt-4.1',
+    });
+
+    const res = await session.sendTurn(
+      'trigger fallback rotation',
+      {
+        onDelta: () => {},
+        onToolCall: () => {},
+        onToolResult: () => {},
+        onApproval: async () => true,
+      },
+      new AbortController().signal,
+    );
+
+    expect(res.content).toBe('fallback-pool-rotated-ok');
+    expect(seenAnthropicKeys).toEqual([anthropicSlot1Secret, anthropicSlot2Secret, anthropicSlot2Secret]);
+
+    await session.stop();
+  });
+});

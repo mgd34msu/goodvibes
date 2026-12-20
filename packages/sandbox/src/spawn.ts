@@ -17,7 +17,7 @@ import {
   SECRET_ENV_PATTERN,
   stripDynamicLinkerEnv,
 } from './env.ts';
-import { assertSafeWorkspaceDir, assertWithinWorkspace } from './paths.ts';
+import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace } from './paths.ts';
 import {
   createWindowsJobSandbox,
   hasActiveResourceLimits,
@@ -56,6 +56,9 @@ export function unrefTimer(timer: unknown): void {
 export interface ContainedRunOptions {
   readonly cwd: string;
   readonly workspaceRoot?: string | undefined;
+  readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+  readonly extraRoBinds?: readonly string[] | undefined;
+  readonly extraRwBinds?: readonly string[] | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
   /** When true, use `options.env` as the complete environment (after dynamic-linker stripping) instead of merging over `process.env`. */
   readonly replaceEnv?: boolean | undefined;
@@ -148,7 +151,9 @@ export async function runContained(
 ): Promise<ContainedRunResult> {
   if (argv.length === 0) throw new Error('runContained requires a non-empty argv');
   const cwd = options.workspaceRoot
-    ? assertWithinWorkspace(assertSafeWorkspaceDir(options.workspaceRoot, 'workspace root'), options.cwd)
+    ? (options.additionalWorkspaceRoots && options.additionalWorkspaceRoots.length > 0
+        ? assertWithinAnyWorkspace([options.workspaceRoot, ...options.additionalWorkspaceRoots], options.cwd).resolvedPath
+        : assertWithinWorkspace(assertSafeWorkspaceDir(options.workspaceRoot, 'workspace root'), options.cwd))
     : assertSafeWorkspaceDir(options.cwd, 'command working directory');
   const maxBytes = options.maxOutputBytes ?? 256 * 1024;
   const startedAt = Date.now();
@@ -188,6 +193,8 @@ export async function runContained(
       boundary: options.boundary,
       isolateNetwork: options.isolateNetwork,
       privateTmpDir,
+      extraRoBinds: options.extraRoBinds,
+      extraRwBinds: options.extraRwBinds,
       resourceLimits: options.resourceLimits,
     });
 
@@ -213,10 +220,12 @@ export async function runContained(
     ) {
       winJob = createWindowsJobSandbox(options.resourceLimits);
       const assigned = winJob !== null && proc.pid > 0 && winJob.assignProcess(proc.pid);
-      if (!assigned && options.resourceLimits?.requireResourceLimits) {
+      if (!assigned && (options.resourceLimits?.requireResourceLimits || options.boundary === 'required')) {
         try { proc.kill(); } catch { /* ignore */ }
         throw new ContainmentUnavailableError(
-          'Refused to run with requireResourceLimits=true because Win32 Job Object assignment failed.',
+          options.boundary === 'required'
+            ? 'Refused to run with boundary="required" because Win32 Job Object assignment failed.'
+            : 'Refused to run with requireResourceLimits=true because Win32 Job Object assignment failed.',
         );
       }
     }
@@ -477,11 +486,13 @@ export function spawnContainedProcess(
     ) {
       winJob = createWindowsJobSandbox(options.resourceLimits);
       const assigned = winJob !== null && proc.pid > 0 && winJob.assignProcess(proc.pid);
-      if (!assigned && options.resourceLimits?.requireResourceLimits) {
+      if (!assigned && (options.resourceLimits?.requireResourceLimits || options.boundary === 'required')) {
         try { proc.kill(); } catch { /* ignore */ }
         winJob?.close();
         throw new ContainmentUnavailableError(
-          'Refused to spawn with requireResourceLimits=true because Win32 Job Object assignment failed.',
+          options.boundary === 'required'
+            ? 'Refused to spawn with boundary="required" because Win32 Job Object assignment failed.'
+            : 'Refused to spawn with requireResourceLimits=true because Win32 Job Object assignment failed.',
         );
       }
     }

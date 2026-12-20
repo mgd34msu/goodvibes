@@ -28,8 +28,10 @@ import { findLocalCalibrationRecord, gateRegistry, platformDecisionRegistry } fr
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved } from '@goodvibes/sandbox';
 import {
+  assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
   buildFleetReadFilterForPrincipal,
+  getPrincipalAllowedSessionIds,
   isPeerPrincipal,
   isRestrictedDevicePrincipal,
   isValidWildcardOriginPattern,
@@ -76,6 +78,7 @@ const ADMIN_ONLY_SETTING_PREFIXES = [
   'plugins.',
   'permissions.neverrun',
   'events.retention.',
+  'sandbox.', 'a2a.', 'kanban.', 'bitbucket.', 'azdo.',
 ] as const;
 
 function isAdminOnlySettingKey(key: string): boolean {
@@ -458,6 +461,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (caller?.sessionId && caller.sessionId !== p.sessionId) {
         throw new Error(`Forbidden: continuation token is scoped to session "${caller.sessionId}" and cannot access session "${p.sessionId}"`);
       }
+      assertPrincipalCanAccessSession(caller, sink.getSession(p.sessionId), 'inspect exposure for session');
       const raw = { sessionId: p.sessionId, exposures: exposure.get(p.sessionId) };
       if (isRestrictedDevicePrincipal(caller)) {
         return redactValue(raw, 'export', buildDefaultExportRedactionContext({
@@ -738,6 +742,12 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     },
   });
 
+  const assertPhoneCommandCaller = (caller: ReturnType<typeof requestPrincipalStorage.getStore>, action: string): void => {
+    if (caller && (caller.kind === 'guest' || (caller.kind === 'user' && caller.role !== 'admin'))) {
+      throw new Error(`Forbidden: principal cannot ${action}`);
+    }
+  };
+
   ctx.registerRpc({
     method: 'phone.pendingCommands',
     riskClass: 'read',
@@ -745,6 +755,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({ deviceId: z.string().min(1).optional() }).optional(),
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
+      assertPhoneCommandCaller(caller, 'list pending phone commands');
       const targetDeviceId = caller?.kind === 'device' ? caller.deviceId : p?.deviceId;
       const commands = phoneCommandStore.listPending(targetDeviceId, clockNow()).map((c) => ({
         event: 'phone.command' as const,
@@ -771,6 +782,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     }).optional(),
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
+      assertPhoneCommandCaller(caller, 'list phone commands');
       const targetDeviceId = caller?.kind === 'device' ? caller.deviceId : p?.deviceId;
       const commands = phoneCommandStore.list(
         {
@@ -792,6 +804,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     readonly deviceId?: string | undefined;
   }) => {
     const caller = requestPrincipalStorage.getStore();
+    assertPhoneCommandCaller(caller, 'report phone command results');
     const nowMs = clockNow();
     const pending = pendingPhoneCommands.get(p.commandId);
     const stored = phoneCommandStore.get(p.commandId, nowMs);
@@ -1664,30 +1677,22 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         await syncObservedFleetProcesses();
       }
       const includeBackground = p?.includeBackground ?? false;
+      const allowedSessionIds = getPrincipalAllowedSessionIds(caller, sink);
       const readFilter = buildFleetReadFilterForPrincipal(
         caller,
-        buildDefaultExportRedactionContext({
-          secretValues: secretValuesProvider(),
-          profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
-        }),
+        buildDefaultExportRedactionContext({ secretValues: secretValuesProvider(), profileValues: live.ownerProfileStore?.exportMaskValues() ?? [] }),
+        allowedSessionIds,
       );
       const { nodes, aggregate } = fleet.listProcessNodesForPrincipal(includeBackground, readFilter);
-      let pausedSessions: string[];
-      if (caller?.sessionId) {
-        pausedSessions = pausedFleetSessions.has(caller.sessionId) ? [caller.sessionId] : [];
-      } else if (isPeer) {
-        const visibleSessionIds = new Set(
-          nodes.map((n) => n.sessionId).filter((sid): sid is string => Boolean(sid)),
-        );
-        pausedSessions = [...pausedFleetSessions].filter((sid) => visibleSessionIds.has(sid));
-      } else {
-        pausedSessions = [...pausedFleetSessions];
-      }
-      return {
-        nodes,
-        aggregate,
-        pausedSessions,
-      };
+      const allowedSet = allowedSessionIds ? new Set(allowedSessionIds) : undefined;
+      const pausedSessions = caller?.sessionId
+        ? (pausedFleetSessions.has(caller.sessionId) ? [caller.sessionId] : [])
+        : allowedSet
+          ? [...pausedFleetSessions].filter((sid) => allowedSet.has(sid))
+          : isPeer
+            ? [...pausedFleetSessions].filter((sid) => nodes.some((n) => n.sessionId === sid))
+            : [...pausedFleetSessions];
+      return { nodes, aggregate, pausedSessions };
     },
   });
 }

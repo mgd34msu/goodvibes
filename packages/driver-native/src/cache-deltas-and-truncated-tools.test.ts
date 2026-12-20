@@ -77,7 +77,7 @@ function makeSseResponse(chunks: readonly string[]): Response {
   );
 }
 
-describe('Wave 3A: Truncated tool-call rejection, cache-preserving tool deltas, context_edit & routing batteries', () => {
+describe('Truncated tool-call rejection, cache-preserving tool deltas, context_edit & routing batteries', () => {
   test('failToolCallsFromTruncatedMessage rejects every tool call from length/max_tokens responses across all 4 wire adapters without executing any tool', async () => {
     expect(isTruncatedStopReason('length')).toBe(true);
     expect(isTruncatedStopReason('max_tokens')).toBe(true);

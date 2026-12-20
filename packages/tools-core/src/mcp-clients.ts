@@ -50,7 +50,43 @@ import {
   type McpToolPinStore,
   type PinnableMcpTool,
 } from './mcp/tool-pinning.ts';
+import {
+  buildMcpToolInfos,
+  DEFAULT_ALLOWED_MCP_RESOURCE_SCHEMES,
+  DEFAULT_MAX_MCP_RESOURCE_BYTES,
+  extractMcpToolUiResourceUri,
+  isMcpInputSchemaDeclarable,
+  MAX_MCP_RESOURCE_BYTES,
+  parseMcpReadResourceResult,
+  validateMcpResourceUri,
+  type McpReadResourceOptions,
+  type McpReadResourceResult,
+  type McpResourceContentItem,
+  type McpSchemaDeclarabilityResult,
+  type McpToolDescriptor,
+  type McpToolExposure,
+  type McpToolInfo,
+} from './mcp/app-resources.ts';
+import { assertNoUnconsumedSecretRefs } from './secret-ref-store.ts';
 import { unrefTimer } from '@goodvibes/contracts';
+
+export {
+  buildMcpToolInfos,
+  DEFAULT_ALLOWED_MCP_RESOURCE_SCHEMES,
+  DEFAULT_MAX_MCP_RESOURCE_BYTES,
+  extractMcpToolUiResourceUri,
+  isMcpInputSchemaDeclarable,
+  MAX_MCP_RESOURCE_BYTES,
+  parseMcpReadResourceResult,
+  validateMcpResourceUri,
+  type McpReadResourceOptions,
+  type McpReadResourceResult,
+  type McpResourceContentItem,
+  type McpSchemaDeclarabilityResult,
+  type McpToolDescriptor,
+  type McpToolExposure,
+  type McpToolInfo,
+};
 
 export interface McpServerConfig {
   readonly id: string;
@@ -273,165 +309,6 @@ async function handleServerInitiatedRequest(
   }
 }
 
-export type McpToolExposure = 'direct' | 'codemode';
-
-export interface McpSchemaDeclarabilityResult {
-  readonly declarable: boolean;
-  readonly reason?: string | undefined;
-}
-
-export interface McpToolDescriptor {
-  readonly name: string;
-  readonly description?: string | undefined;
-  readonly inputSchema?: Record<string, unknown> | undefined;
-  readonly exposure?: McpToolExposure | undefined;
-  readonly exposureReason?: string | undefined;
-}
-
-const DECLARABLE_PROPERTY_KEY_RE = /^[A-Za-z0-9_.-]{1,64}$/;
-const FORBIDDEN_SCHEMA_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const TOP_LEVEL_DISALLOWED_COMBINATORS = ['oneOf', 'anyOf', 'allOf', 'not'] as const;
-const MAX_SCHEMA_WALK_DEPTH = 32;
-
-/**
- * Determine whether an MCP tool JSON Schema is declarable directly to major LLM
- * provider tool APIs (OpenAI, Anthropic, Gemini). Non-declarable schemas — such as
- * `$`-prefixed property keys (e.g. `$vectorSearch`), keys violating
- * `^[A-Za-z0-9_.-]{1,64}$`, top-level `oneOf`/`anyOf`/`allOf`/`not`, or a
- * non-`object` root — are tagged `exposure: 'codemode'` so direct provider tool
- * declarations skip them while QuickJS `codemode` can still invoke them safely.
- */
-export function isMcpInputSchemaDeclarable(schema: unknown): McpSchemaDeclarabilityResult {
-  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
-    return { declarable: false, reason: 'Input schema must be a non-null JSON object.' };
-  }
-  const root = schema as Record<string, unknown>;
-
-  for (const kw of TOP_LEVEL_DISALLOWED_COMBINATORS) {
-    if (Object.hasOwn(root, kw) && root[kw] !== undefined) {
-      return {
-        declarable: false,
-        reason: `Top-level schema uses unsupported combinator "${kw}".`,
-      };
-    }
-  }
-
-  if (root['type'] !== 'object') {
-    const actualType = Array.isArray(root['type'])
-      ? `[${root['type'].map(String).join(', ')}]`
-      : root['type'] === undefined
-        ? 'undefined'
-        : String(root['type']);
-    return {
-      declarable: false,
-      reason: `Top-level schema must have type "object" (got ${actualType}).`,
-    };
-  }
-
-  const seen = new WeakSet<object>();
-
-  const walk = (node: unknown, depth: number, path: string): McpSchemaDeclarabilityResult | undefined => {
-    if (node === null || node === undefined || typeof node !== 'object') return undefined;
-    if (depth > MAX_SCHEMA_WALK_DEPTH) {
-      return {
-        declarable: false,
-        reason: `Input schema exceeds maximum nesting depth (${MAX_SCHEMA_WALK_DEPTH}) at "${path}".`,
-      };
-    }
-    if (seen.has(node)) {
-      return {
-        declarable: false,
-        reason: `Input schema contains circular reference at "${path}".`,
-      };
-    }
-    seen.add(node);
-    try {
-      if (Array.isArray(node)) {
-        for (let i = 0; i < node.length; i += 1) {
-          const bad = walk(node[i], depth + 1, `${path}[${i}]`);
-          if (bad) return bad;
-        }
-        return undefined;
-      }
-
-      const rec = node as Record<string, unknown>;
-
-      if (Object.hasOwn(rec, 'properties') && rec['properties'] !== undefined) {
-        const props = rec['properties'];
-        if (!props || typeof props !== 'object' || Array.isArray(props)) {
-          return {
-            declarable: false,
-            reason: `Schema "properties" at "${path}" must be a plain object.`,
-          };
-        }
-        for (const [key, propSchema] of Object.entries(props as Record<string, unknown>)) {
-          if (FORBIDDEN_SCHEMA_KEYS.has(key)) {
-            return {
-              declarable: false,
-              reason: `Property key "${key}" at "${path}" is a forbidden prototype property name.`,
-            };
-          }
-          if (key.startsWith('$')) {
-            return {
-              declarable: false,
-              reason: `Property key "${key}" at "${path}" starts with "$" and is rejected by provider tool APIs.`,
-            };
-          }
-          if (!DECLARABLE_PROPERTY_KEY_RE.test(key)) {
-            return {
-              declarable: false,
-              reason: `Property key "${key}" at "${path}" violates ^[A-Za-z0-9_.-]{1,64}$.`,
-            };
-          }
-          if (!propSchema || typeof propSchema !== 'object' || Array.isArray(propSchema)) {
-            return {
-              declarable: false,
-              reason: `Property schema for "${key}" at "${path}" must be a non-null JSON object.`,
-            };
-          }
-          const bad = walk(propSchema, depth + 1, `${path}.properties.${key}`);
-          if (bad) return bad;
-        }
-      }
-
-      for (const containerKey of [
-        'items',
-        'prefixItems',
-        'additionalProperties',
-        'contains',
-        'if',
-        'then',
-        'else',
-        'not',
-        'anyOf',
-        'oneOf',
-        'allOf',
-      ] as const) {
-        if (Object.hasOwn(rec, containerKey) && rec[containerKey] !== undefined && typeof rec[containerKey] === 'object') {
-          const bad = walk(rec[containerKey], depth + 1, `${path}.${containerKey}`);
-          if (bad) return bad;
-        }
-      }
-
-      for (const mapKey of ['$defs', 'definitions', 'patternProperties', 'dependentSchemas'] as const) {
-        const subMap = Object.hasOwn(rec, mapKey) ? rec[mapKey] : undefined;
-        if (subMap && typeof subMap === 'object' && !Array.isArray(subMap)) {
-          for (const [subName, subSchema] of Object.entries(subMap as Record<string, unknown>)) {
-            const bad = walk(subSchema, depth + 1, `${path}.${mapKey}.${subName}`);
-            if (bad) return bad;
-          }
-        }
-      }
-
-      return undefined;
-    } finally {
-      seen.delete(node);
-    }
-  };
-
-  return walk(root, 0, '$') ?? { declarable: true };
-}
-
 function extractToolsArray(res: unknown): RawMcpTool[] {
   if (!res || typeof res !== 'object' || Array.isArray(res)) return [];
   const raw = (res as { tools?: unknown }).tools;
@@ -529,6 +406,7 @@ function buildCoreTools(
         ? isMcpInputSchemaDeclarable(t.inputSchema)
         : { declarable: true as const };
     const exposure: McpToolExposure = declarability.declarable ? 'direct' : 'codemode';
+    const uiResourceUri = extractMcpToolUiResourceUri(t._meta);
     return {
       name: formatMcpToolName(serverId, t.name),
       riskClass,
@@ -537,8 +415,10 @@ function buildCoreTools(
       ...(t.inputSchema ? { rawJsonSchema: t.inputSchema } : {}),
       exposure,
       ...(!declarability.declarable && declarability.reason ? { exposureReason: declarability.reason } : {}),
+      ...(uiResourceUri !== undefined ? { uiResourceUri } : {}),
       describeActivity: () => ({ label: `MCP ${serverId}:${t.name}`, detail: t.name }),
       execute: async (input, ctx) => {
+        assertNoUnconsumedSecretRefs(input, `MCP tool "${serverId}:${t.name}" arguments`);
         // Record untrusted MCP exposure BEFORE awaiting response so errors returned to history still taint the session
         ctx.exposure?.record(ctx.sessionId, 'mcp', serverId);
         const rawRes: unknown = await callTool(t.name, input);
@@ -887,8 +767,21 @@ export class McpStdioPluginClient {
         keepHostTmpDir = false;
         try { rmSync(mcpTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
       }
-      const setsidBin = !wrapped.sandboxedWithBwrap && process.platform === 'linux' ? Bun.which('setsid') : null;
-      const spawnCmd = setsidBin ? [setsidBin, '--', ...wrapped.cmd] : wrapped.cmd;
+      let spawnCmd: string[] = [...wrapped.cmd];
+      if (!wrapped.sandboxedWithBwrap && process.platform !== 'win32') {
+        const setsidBin = process.platform === 'linux' ? Bun.which('setsid') : null;
+        if (setsidBin) {
+          spawnCmd = [setsidBin, '-w', '--', ...wrapped.cmd];
+        } else {
+          const pythonBin = Bun.which('python3');
+          const perlBin = !pythonBin ? Bun.which('perl') : null;
+          if (pythonBin) {
+            spawnCmd = [pythonBin, '-c', 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])', ...wrapped.cmd];
+          } else if (perlBin) {
+            spawnCmd = [perlBin, '-MPOSIX', '-e', 'POSIX::setsid(); exec(@ARGV) or die $!', '--', ...wrapped.cmd];
+          }
+        }
+      }
       proc = Bun.spawn(spawnCmd, {
         cwd: this.config.cwd,
         env: buildSanitizedEnv(process.env, {
@@ -1093,6 +986,12 @@ export class McpStdioPluginClient {
     });
   }
 
+  private discoveredToolInfos: readonly McpToolInfo[] = [];
+
+  getDiscoveredToolInfos(): readonly McpToolInfo[] {
+    return this.discoveredToolInfos;
+  }
+
   getPinEndpoint(): string {
     return resolveMcpPinEndpoint({ transport: 'stdio', command: this.config.command ?? [] });
   }
@@ -1102,17 +1001,36 @@ export class McpStdioPluginClient {
     return extractToolsArray(res).map(toPinnableMcpTool);
   }
 
+  async listToolInfos(): Promise<readonly McpToolInfo[]> {
+    const res = await this.request('tools/list', {});
+    const rawTools = extractToolsArray(res);
+    this.pinnedDigest = verifyToolPins(this.config.id, this.getPinEndpoint(), rawTools, this.pinnedDigest, this.config.pinStore);
+    this.discoveredToolInfos = buildMcpToolInfos(this.config.id, rawTools);
+    return this.discoveredToolInfos;
+  }
+
   async listTools(): Promise<CoreToolDefinition[]> {
     const res = await this.request('tools/list', {});
     const rawTools = extractToolsArray(res);
     const endpoint = this.getPinEndpoint();
     this.pinnedDigest = verifyToolPins(this.config.id, endpoint, rawTools, this.pinnedDigest, this.config.pinStore);
+    this.discoveredToolInfos = buildMcpToolInfos(this.config.id, rawTools);
     return buildCoreTools(this.config.id, 'exec', rawTools, (name, args) =>
       this.request('tools/call', { name, arguments: args }) as Promise<{
         content?: ReadonlyArray<{ type: string; text?: string }>;
         isError?: boolean;
       }>,
     );
+  }
+
+  async readResource(uri: string, options?: McpReadResourceOptions): Promise<McpReadResourceResult> {
+    const validUri = validateMcpResourceUri(uri, options?.allowedSchemes);
+    try {
+      const res = await this.request('resources/read', { uri: validUri });
+      return parseMcpReadResourceResult(validUri, res, options);
+    } catch (err) {
+      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), options?.secretValues));
+    }
   }
 
   async stop(): Promise<void> {
@@ -1591,6 +1509,12 @@ export class McpHttpSseClient {
     return waitPromise;
   }
 
+  private discoveredToolInfos: readonly McpToolInfo[] = [];
+
+  getDiscoveredToolInfos(): readonly McpToolInfo[] {
+    return this.discoveredToolInfos;
+  }
+
   getPinEndpoint(): string {
     return resolveMcpPinEndpoint({ transport: 'sse', url: this.sseUrl ?? this.config.url });
   }
@@ -1598,6 +1522,20 @@ export class McpHttpSseClient {
   async listRawTools(): Promise<readonly PinnableMcpTool[]> {
     const res = await this.request('tools/list', {});
     return extractToolsArray(res).map(toPinnableMcpTool);
+  }
+
+  async listToolInfos(): Promise<readonly McpToolInfo[]> {
+    const res = await this.request('tools/list', {});
+    const rawTools = extractToolsArray(res);
+    this.pinnedDigest = verifyToolPins(
+      this.config.id,
+      this.getPinEndpoint(),
+      rawTools,
+      this.pinnedDigest,
+      this.config.pinStore,
+    );
+    this.discoveredToolInfos = buildMcpToolInfos(this.config.id, rawTools);
+    return this.discoveredToolInfos;
   }
 
   async listTools(): Promise<CoreToolDefinition[]> {
@@ -1610,12 +1548,23 @@ export class McpHttpSseClient {
       this.pinnedDigest,
       this.config.pinStore,
     );
+    this.discoveredToolInfos = buildMcpToolInfos(this.config.id, rawTools);
     return buildCoreTools(this.config.id, 'network', rawTools, (name, args) =>
       this.request('tools/call', { name, arguments: args }) as Promise<{
         content?: ReadonlyArray<{ type: string; text?: string }>;
         isError?: boolean;
       }>,
     );
+  }
+
+  async readResource(uri: string, options?: McpReadResourceOptions): Promise<McpReadResourceResult> {
+    const validUri = validateMcpResourceUri(uri, options?.allowedSchemes);
+    try {
+      const res = await this.request('resources/read', { uri: validUri });
+      return parseMcpReadResourceResult(validUri, res, options);
+    } catch (err) {
+      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), options?.secretValues));
+    }
   }
 
   async stop(): Promise<void> {
@@ -2278,6 +2227,15 @@ export class McpHttpClient {
     }
   }
 
+  private discoveredToolInfos: readonly McpToolInfo[] = [];
+
+  getDiscoveredToolInfos(): readonly McpToolInfo[] {
+    if (this.legacySseDelegate) {
+      return this.legacySseDelegate.getDiscoveredToolInfos();
+    }
+    return this.discoveredToolInfos;
+  }
+
   getPinEndpoint(): string {
     return this.legacySseDelegate?.getPinEndpoint() ?? resolveMcpPinEndpoint({ transport: 'http', url: this.config.url });
   }
@@ -2288,6 +2246,23 @@ export class McpHttpClient {
     }
     const res = await this.request('tools/list', {});
     return extractToolsArray(res).map(toPinnableMcpTool);
+  }
+
+  async listToolInfos(): Promise<readonly McpToolInfo[]> {
+    if (this.legacySseDelegate) {
+      return this.legacySseDelegate.listToolInfos();
+    }
+    const res = await this.request('tools/list', {});
+    const rawTools = extractToolsArray(res);
+    this.pinnedDigest = verifyToolPins(
+      this.config.id,
+      this.getPinEndpoint(),
+      rawTools,
+      this.pinnedDigest,
+      this.config.pinStore,
+    );
+    this.discoveredToolInfos = buildMcpToolInfos(this.config.id, rawTools);
+    return this.discoveredToolInfos;
   }
 
   async listTools(): Promise<CoreToolDefinition[]> {
@@ -2303,12 +2278,26 @@ export class McpHttpClient {
       this.pinnedDigest,
       this.config.pinStore,
     );
+    this.discoveredToolInfos = buildMcpToolInfos(this.config.id, rawTools);
     return buildCoreTools(this.config.id, 'network', rawTools, (name, args) =>
       this.request('tools/call', { name, arguments: args }) as Promise<{
         content?: ReadonlyArray<{ type: string; text?: string }>;
         isError?: boolean;
       }>,
     );
+  }
+
+  async readResource(uri: string, options?: McpReadResourceOptions): Promise<McpReadResourceResult> {
+    if (this.legacySseDelegate) {
+      return this.legacySseDelegate.readResource(uri, options);
+    }
+    const validUri = validateMcpResourceUri(uri, options?.allowedSchemes);
+    try {
+      const res = await this.request('resources/read', { uri: validUri });
+      return parseMcpReadResourceResult(validUri, res, options);
+    } catch (err) {
+      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), options?.secretValues));
+    }
   }
 
   async stop(): Promise<void> {

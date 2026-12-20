@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { pathMatchesSensitivePattern } from './command-expansion.ts';
 import { PolicyGate, reachesProductPastGate } from './index.ts';
 
-describe('WL-P4-C2-05 policy protection for *.gvbackup and backups/', () => {
+describe('Policy protection for *.gvbackup and backups/', () => {
   test('pathMatchesSensitivePattern guards *.gvbackup, globs, decisions.db, and backups/ without false positives', () => {
     expect(pathMatchesSensitivePattern('/tmp/export.gvbackup')).toBe(true);
     expect(pathMatchesSensitivePattern('./home-2026.GVBACKUP')).toBe(true);

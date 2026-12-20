@@ -1067,19 +1067,23 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
           setup(ctx) {
             nsB = ctx.getStorageNamespace?.();
             nsB?.registerOwnedTables(['mod_beta_ok']);
+            // Repeated getStorageNamespace() returns the same shared ownership state
+            expect(ctx.getStorageNamespace?.().ownedTables()).toEqual(['mod_beta_ok']);
           },
         }),
       );
-      expect(() => nsB!.registerOwnedTables(['mod_alpha_uncommitted', 'mod_shared'])).toThrow(
+      // Cross-module prefix squatting is strictly refused
+      expect(() => nsB!.registerOwnedTables(['mod_alpha_squat'])).toThrow(
+        'conflicts with namespace prefix "mod_alpha_" owned by "mod-alpha"',
+      );
+      expect(() => nsB!.registerOwnedTables(['mod_beta_uncommitted', 'mod_shared'])).toThrow(
         'Duplicate module storage table "mod_shared"',
       );
       expect(nsB?.ownedTables()).toEqual(['mod_beta_ok']);
-      // Verify mod_alpha_uncommitted was never claimed when the batch failed
-      expect(nsA?.registerOwnedTables(['mod_alpha_uncommitted'])).toEqual([
-        'mod_alpha_items',
-        'mod_shared',
-        'mod_alpha_meta',
-        'mod_alpha_uncommitted',
+      // Verify mod_beta_uncommitted was never claimed when the batch failed
+      expect(nsB?.registerOwnedTables(['mod_beta_uncommitted'])).toEqual([
+        'mod_beta_ok',
+        'mod_beta_uncommitted',
       ]);
 
       // Unregistering Module A releases all of its owned tables so Module B can claim them cleanly
@@ -1094,6 +1098,7 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
 
       expect(nsB?.registerOwnedTables(['mod_shared', 'mod_alpha_items', 'mod_alpha_meta'])).toEqual([
         'mod_beta_ok',
+        'mod_beta_uncommitted',
         'mod_shared',
         'mod_alpha_items',
         'mod_alpha_meta',
@@ -1113,6 +1118,70 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
       );
       await expect(registry.unregister('mod-throwing-storage')).rejects.toThrow('storage dispose exploded');
       expect(nsB?.registerOwnedTables(['mod_throwing_storage_tbl'])).toContain('mod_throwing_storage_tbl');
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('strips idempotencyKey centrally for secretprompt.* and reserves core gateway/protocol HTTP prefixes', async () => {
+    const sink = new EventSink(':memory:');
+    const registry = new ModuleRegistry(sink);
+    try {
+      let secretPromptCalls = 0;
+      await registry.register(
+        defineModule({
+          manifest: makeManifest('mod-sec-idem'),
+          setup(ctx) {
+            ctx.registerRpc({
+              method: 'secretprompt.submit',
+              description: 'Submit one-use secret prompt',
+              riskClass: 'write',
+              inputSchema: z.object({ promptId: z.string(), secretValue: z.string() }),
+              handler: async (params) => {
+                secretPromptCalls += 1;
+                return { ok: true, call: secretPromptCalls, promptId: params.promptId };
+              },
+            });
+          },
+        }),
+      );
+
+      // Concurrent + repeated calls with the same idempotencyKey MUST NOT deduplicate or persist in SQLite
+      const [r1, r2] = await Promise.all([
+        registry.invoke('secretprompt.submit', { promptId: 'sp_1', secretValue: 'otp-123456' }, 'idem-sp-key'),
+        registry.invoke('secretprompt.submit', { promptId: 'sp_1', secretValue: 'otp-123456' }, 'idem-sp-key'),
+      ]);
+      expect(r1.ok).toBe(true);
+      expect(r2.ok).toBe(true);
+      expect(secretPromptCalls).toBe(2);
+      const persistedRows = sink.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM idempotency').get()?.c ?? -1;
+      expect(persistedRows).toBe(0);
+
+      // Reserved core HTTP routes for OpenAI/A2A/MCP gateways MUST be rejected
+      for (const forbiddenPath of [
+        '/v1/chat/completions',
+        '/v1/:resource',
+        '/a2a',
+        '/a2a/tasks',
+        '/.well-known/agent.json',
+        '/mcp/up/github',
+        '/api/mcp/apps/widget',
+      ]) {
+        await expect(
+          registry.register(
+            defineModule({
+              manifest: makeManifest(`mod-bad-route-${forbiddenPath.replace(/[^a-z0-9]/gi, '-')}`),
+              setup(ctx) {
+                ctx.registerHttpRoute?.({
+                  method: 'POST',
+                  path: forbiddenPath,
+                  handler: async () => ({ status: 200, body: {} }),
+                });
+              },
+            }),
+          ),
+        ).rejects.toThrow(/reserved/i);
+      }
     } finally {
       sink.close();
     }

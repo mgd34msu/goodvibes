@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { z } from 'zod';
 import {
   DriverIdSchema,
@@ -45,6 +45,7 @@ import {
   deleteSessionCeiling,
   intersectPermissionModes,
   isPeerPrincipal,
+  isPrincipalAllowedProject,
   isRelayedHttpRequest,
   readSessionCeiling,
   relayStepUpVerifiedStorage,
@@ -55,7 +56,7 @@ import {
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
-import type { HttpRequestHelpers } from './http/shared.ts';
+import { BodyTooLargeError, readBoundedRequestBytes, type HttpRequestHelpers } from './http/shared.ts';
 
 export const MAX_HANDOFF_V2_BYTES = 64 * 1024 * 1024; // 64 MiB hard cap
 export const MAX_HANDOFF_CHUNK_BYTES = 1024 * 1024; // 1 MiB per RPC chunk
@@ -393,7 +394,24 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         throw new Error(`Session not found during handoff export: ${sessionId}`);
       }
       const { worktreePath: _wt, ...sessionNoHostPath } = detail.session;
-      const safeSession = redactValue(sessionNoHostPath, 'export', exportCtx) as ThreadHandoffBundleV2['session'];
+      const attachedWorkspaces = daemon.sink.listSessionWorkspaces(sessionId);
+      const safeWorkspaceRoots = attachedWorkspaces.length > 0
+        ? attachedWorkspaces.map((r) => {
+            const { worktreePath: _rwt, ...restRoot } = r;
+            return {
+              ...restRoot,
+              path: `[workspace]/${basename(r.path) || r.projectId || 'repo'}`,
+            };
+          })
+        : undefined;
+      const safeSession = redactValue(
+        {
+          ...sessionNoHostPath,
+          ...(safeWorkspaceRoots ? { workspaceRoots: safeWorkspaceRoots } : {}),
+        },
+        'export',
+        exportCtx,
+      ) as ThreadHandoffBundleV2['session'];
       const fullMessages = daemon.sink.listMessages(sessionId).map((m) => redactMessageForHandoff(m, exportCtx));
       const contextEdits = toHandoffContextEdits(daemon.pendingContextEdits.get(sessionId), exportCtx);
       const queued = daemon.sink.listQueued(sessionId).map((q) => ({
@@ -558,6 +576,8 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         daemon.delegationDepth.delete(sid);
         daemon.deleteSessionProvenance(sid);
         daemon.clearPeerExposed(sid);
+        daemon.exposure.clear(sid);
+        daemon.policy.taintLedger.clear(sid);
         daemon.pendingContextEdits.delete(sid);
         deleteSessionCeiling(daemon.sink, sid);
         try {
@@ -711,6 +731,25 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       createdSessionIds.push(created.id);
       if (depth > 0) {
         subagentSessionIds.push(created.id);
+      }
+
+      // Restore attached multi-repo workspaceRoots matched cleanly to local registered projects allowed for caller
+      if (node.session.workspaceRoots && node.session.workspaceRoots.length > 0) {
+        const localProjects = daemon.sink.listProjects();
+        for (const root of node.session.workspaceRoots) {
+          if (root.role === 'primary') continue;
+          const matchedProj = root.projectId
+            ? localProjects.find((pr) => pr.id === root.projectId)
+            : undefined;
+          if (!matchedProj || !isPrincipalAllowedProject(caller, matchedProj.id)) continue;
+          daemon.sink.attachSessionWorkspace(created.id, {
+            path: matchedProj.path,
+            projectId: matchedProj.id,
+            role: 'attached',
+            ...(root.readOnly !== undefined ? { readOnly: root.readOnly } : {}),
+            attachedAt: now,
+          });
+        }
       }
 
       const batch: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [];
@@ -1202,6 +1241,22 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       );
     }
 
+    const recheckAuthContinuity = async (): Promise<Response | null> => {
+      if (req.signal.aborted) {
+        return withCors(new Response('Client Closed Request', { status: 499 }));
+      }
+      if (daemon.live.daemonStopped || daemon.sink.isClosed()) {
+        return withCors(new Response('Service Unavailable', { status: 503 }));
+      }
+      const rechecked = needsAsyncCfAuth ? await daemon.auth.resolveRequestAuthAsync(req) : daemon.auth.resolveRequestAuth(req);
+      if (!daemon.auth.isSameAuthContinuity(authRes, rechecked)) {
+        return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
+      }
+      const postBadRelay = daemon.auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+      if (postBadRelay) return withCors(postBadRelay);
+      return null;
+    };
+
     const reqTransport = classifyRequestTransport(authRes);
     const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
     if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
@@ -1219,19 +1274,34 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       if (stepUpBlock) {
         return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
       }
+      const postStepUpErr = await recheckAuthContinuity();
+      if (postStepUpErr) return postStepUpErr;
     }
 
-    const contentLengthHeader = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
-    if (Number.isFinite(contentLengthHeader) && contentLengthHeader > MAX_HANDOFF_V2_BYTES) {
+    let rawBytes: Buffer;
+    try {
+      rawBytes = await readBoundedRequestBytes(req, MAX_HANDOFF_V2_BYTES);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return withCors(
+          Response.json(
+            { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Handoff upload exceeds 64 MiB hard cap' },
+            { status: 413 },
+          ),
+        );
+      }
+      if (req.signal.aborted) {
+        return withCors(new Response('Client Closed Request', { status: 499 }));
+      }
       return withCors(
         Response.json(
-          { ok: false, code: 'PAYLOAD_TOO_LARGE', message: `Handoff upload exceeds 64 MiB hard cap` },
-          { status: 413 },
+          { ok: false, code: 'INVALID_BODY', message: 'Failed to read handoff upload body' },
+          { status: 400 },
         ),
       );
     }
-
-    const rawBytes = Buffer.from(await req.arrayBuffer());
+    const postBodyErr = await recheckAuthContinuity();
+    if (postBodyErr) return postBodyErr;
     if (rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_HANDOFF_V2_BYTES) {
       return withCors(
         Response.json(

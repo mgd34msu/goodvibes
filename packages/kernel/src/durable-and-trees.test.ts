@@ -1,0 +1,594 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { EventSink, SessionEngine } from './index.ts';
+
+const tempDirs: string[] = [];
+
+function makeTempDb(name = 'durable.db'): string {
+  const dir = mkdtempSync(join(tmpdir(), 'gv-durable-kernel-'));
+  tempDirs.push(dir);
+  return join(dir, name);
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function createBaseSession(sink: EventSink, sessionId = 'sess_1', projectId = 'proj_1'): void {
+  const now = 1_700_000_000_000;
+  sink.commit([
+    {
+      event: {
+        type: 'project.upserted',
+        project: { id: projectId, name: 'Main Repo', path: '/repos/main', createdAt: now, updatedAt: now },
+      },
+    },
+    {
+      sessionId,
+      event: {
+        type: 'session.created',
+        session: {
+          id: sessionId,
+          projectId,
+          title: 'Durable Session',
+          driverId: 'native',
+          status: 'idle',
+          activeTurnId: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      },
+    },
+  ]);
+}
+
+describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signals, codemode journal, trees & ACP CRUD', () => {
+  test('multi-repo session workspaces and grouped checkpoints persist across queries', () => {
+    const sink = new EventSink(':memory:');
+    try {
+      createBaseSession(sink, 'sess_multi');
+
+      const primary = sink.attachSessionWorkspace('sess_multi', {
+        path: '/repos/main',
+        projectId: 'proj_1',
+        role: 'primary',
+      });
+      const attached = sink.attachSessionWorkspace('sess_multi', {
+        path: '/repos/shared-lib',
+        projectId: 'proj_2',
+        role: 'attached',
+        readOnly: true,
+      });
+      expect(primary.role).toBe('primary');
+      expect(attached.readOnly).toBe(true);
+
+      const roots = sink.listSessionWorkspaces('sess_multi');
+      expect(roots).toHaveLength(2);
+      expect(roots[0]?.path).toBe('/repos/main');
+      expect(roots[1]?.path).toBe('/repos/shared-lib');
+      expect(sink.getSession('sess_multi')?.workspaceRoots).toHaveLength(2);
+
+      expect(sink.detachSessionWorkspace('sess_multi', '/repos/shared-lib')).toBe(true);
+      expect(sink.detachSessionWorkspace('sess_multi', '/repos/nonexistent')).toBe(false);
+      expect(sink.listSessionWorkspaces('sess_multi')).toHaveLength(1);
+
+      sink.recordCheckpoint({
+        id: 'cp_a',
+        sessionId: 'sess_multi',
+        turnId: 'turn_1',
+        groupId: 'grp_turn_1',
+        repoPath: '/repos/main',
+        projectId: 'proj_1',
+        refName: 'refs/goodvibes/checkpoints/sess_multi/cp_a',
+        commitSha: 'a'.repeat(40),
+        label: 'Turn 1 main',
+        createdAt: 1000,
+      });
+      sink.recordCheckpoint({
+        id: 'cp_b',
+        sessionId: 'sess_multi',
+        turnId: 'turn_1',
+        groupId: 'grp_turn_1',
+        repoPath: '/repos/shared-lib',
+        projectId: 'proj_2',
+        refName: 'refs/goodvibes/checkpoints/sess_multi/cp_b',
+        commitSha: 'b'.repeat(40),
+        label: 'Turn 1 shared-lib',
+        createdAt: 1001,
+      });
+      const grouped = sink.listCheckpointsByGroup('sess_multi', 'grp_turn_1');
+      expect(grouped).toHaveLength(2);
+      expect(grouped[0]?.repoPath).toBe('/repos/main');
+      expect(grouped[1]?.projectId).toBe('proj_2');
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('durable turn suspension and idempotent turn signals survive restart', () => {
+    const dbPath = makeTempDb('durable.db');
+    const sink1 = new EventSink(dbPath);
+    let suspId = '';
+    try {
+      createBaseSession(sink1, 'sess_dur');
+      const susp = sink1.suspendTurn({
+        sessionId: 'sess_dur',
+        turnId: 'turn_1',
+        reason: 'sleepUntil',
+        wakeAt: 2_000,
+        signalName: 'approval_ready',
+        payload: { step: 2 },
+        createdAt: 1_000,
+      });
+      suspId = susp.id;
+      expect(sink1.getSession('sess_dur')?.status).toBe('suspended');
+      expect(sink1.getActiveSuspension('sess_dur')?.id).toBe(suspId);
+      expect(sink1.listDueSuspensions(1_500)).toHaveLength(0);
+      expect(sink1.listDueSuspensions(2_000).map((s) => s.id)).toEqual([suspId]);
+
+      const firstSig = sink1.recordTurnSignal({
+        sessionId: 'sess_dur',
+        signalName: 'approval_ready',
+        idempotencyKey: 'idem-sig-1',
+        payload: { approved: true },
+        createdAt: 1_500,
+      });
+      expect(firstSig.deduplicated).toBe(false);
+
+      // Re-sending with same (session_id, idempotency_key) is strictly idempotent
+      const dupSig = sink1.recordTurnSignal({
+        sessionId: 'sess_dur',
+        signalName: 'approval_ready',
+        idempotencyKey: 'idem-sig-1',
+        payload: { approved: false },
+        createdAt: 1_600,
+      });
+      expect(dupSig.deduplicated).toBe(true);
+      expect(dupSig.signal.id).toBe(firstSig.signal.id);
+    } finally {
+      sink1.close();
+    }
+
+    // Reopen DB (simulating daemon restart) and resume
+    const sink2 = new EventSink(dbPath);
+    try {
+      expect(sink2.getActiveSuspension('sess_dur')?.id).toBe(suspId);
+      const consumed = sink2.consumeTurnSignal('sess_dur', 'approval_ready', 2_100);
+      expect(consumed?.deliveredAt).toBe(2_100);
+      expect(sink2.consumeTurnSignal('sess_dur', 'approval_ready', 2_200)).toBeUndefined();
+
+      const resumed = sink2.resumeSuspension(suspId, { resumedAt: 2_200, resumedBy: 'signal', signalName: 'approval_ready' });
+      expect(resumed?.status).toBe('resumed');
+      expect(sink2.getActiveSuspension('sess_dur')).toBeUndefined();
+      expect(sink2.getSession('sess_dur')?.status).toBe('idle');
+      // Resuming an already resumed suspension is a safe no-op
+      expect(sink2.resumeSuspension(suspId)).toBeUndefined();
+    } finally {
+      sink2.close();
+    }
+  });
+
+  test('codemode journal redacts secret values before persistence', () => {
+    const secretVal = 'super_secret_runtime_credential_998877';
+    const sink = new EventSink(':memory:', {
+      secretValuesProvider: () => [secretVal],
+    });
+    try {
+      createBaseSession(sink, 'sess_cm');
+      const run = sink.createCodemodeRun({
+        sessionId: 'sess_cm',
+        turnId: 'turn_1',
+        scriptHash: 'hash_script_1',
+      });
+      const entry = sink.appendCodemodeJournalEntry({
+        runId: run.id,
+        seq: 0,
+        toolName: 'http_fetch',
+        argsHash: 'args_0',
+        resultJson: JSON.stringify({ output: `token=${secretVal}` }),
+        exposureFlagsJson: JSON.stringify(['web']),
+        taintEntriesJson: JSON.stringify([{ source: 'web' }]),
+      });
+      expect(entry.resultJson).not.toContain(secretVal);
+
+      const loaded = sink.listCodemodeJournalEntries(run.id);
+      expect(loaded).toHaveLength(1);
+      expect(loaded[0]?.resultJson).not.toContain(secretVal);
+
+      const done = sink.completeCodemodeRun(run.id, 'completed', 5_000);
+      expect(done?.status).toBe('completed');
+      expect(done?.completedAt).toBe(5_000);
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('non-linear message trees, branch switching with WAL delta scrub + exposure preservation, summaries & legacy linear fallback', () => {
+    const secretVal = 'branch_switch_secret_value_445566';
+    const sink = new EventSink(':memory:', {
+      secretValuesProvider: () => [secretVal],
+    });
+    try {
+      // 1. Legacy linear session (active_leaf_id IS NULL) keeps 100% linear ordering
+      createBaseSession(sink, 'sess_legacy');
+      sink.commit([
+        {
+          sessionId: 'sess_legacy',
+          event: {
+            type: 'message.upserted',
+            message: { id: 'l1', sessionId: 'sess_legacy', role: 'user', content: 'first', deliveryState: 'sent', createdAt: 10, updatedAt: 10 },
+          },
+        },
+        {
+          sessionId: 'sess_legacy',
+          event: {
+            type: 'message.upserted',
+            message: { id: 'l2', sessionId: 'sess_legacy', role: 'assistant', content: 'second', deliveryState: 'sent', createdAt: 20, updatedAt: 20 },
+          },
+        },
+      ]);
+      expect(sink.getSession('sess_legacy')?.activeLeafId).toBeUndefined();
+      expect(sink.listMessages('sess_legacy').map((m) => m.id)).toEqual(['l1', 'l2']);
+
+      // 2. Non-linear branching tree
+      createBaseSession(sink, 'sess_tree');
+      sink.saveExposure('sess_tree', { surface: 'web', origin: 'https://untrusted.example', at: 100 });
+
+      sink.appendMessage({ id: 'm1', sessionId: 'sess_tree', role: 'user', content: 'root prompt', deliveryState: 'sent', createdAt: 100, updatedAt: 100 });
+      sink.appendMessage({ id: 'm2a', sessionId: 'sess_tree', parentId: 'm1', branchId: 'branch_a', role: 'assistant', content: 'answer A', deliveryState: 'sent', createdAt: 110, updatedAt: 110 });
+      sink.appendMessage({ id: 'm3a', sessionId: 'sess_tree', parentId: 'm2a', branchId: 'branch_a', role: 'user', content: 'followup A', deliveryState: 'sent', createdAt: 120, updatedAt: 120 });
+
+      // Branch B off m1
+      sink.appendMessage({ id: 'm2b', sessionId: 'sess_tree', parentId: 'm1', branchId: 'branch_b', role: 'assistant', content: 'answer B', deliveryState: 'sent', createdAt: 130, updatedAt: 130 });
+      expect(sink.listMessages('sess_tree').map((m) => m.id)).toEqual(['m1', 'm2b']);
+
+      // Emit a live streaming delta containing a secret on an active streaming turn, then switch branch to m3a!
+      sink.commit([
+        {
+          sessionId: 'sess_tree',
+          event: { type: 'turn.started', sessionId: 'sess_tree', turnId: 't_abort', userMessageId: 'm1', assistantMessageId: 'm_stream', driverId: 'native' },
+        },
+        {
+          sessionId: 'sess_tree',
+          event: { type: 'turn.delta', sessionId: 'sess_tree', turnId: 't_abort', assistantMessageId: 'm_stream', delta: `leaked ${secretVal}` },
+        },
+      ]);
+
+      const switched = sink.switchSessionBranch('sess_tree', 'm3a');
+      expect(switched.previousLeafId).toBe('m_stream');
+      expect(switched.activeLeafId).toBe('m3a');
+      expect(switched.scrubbedDeltaCount).toBeGreaterThanOrEqual(1);
+      expect(sink.listMessages('sess_tree').map((m) => m.id)).toEqual(['m1', 'm2a', 'm3a']);
+
+      // Verify WAL delta event was scrubbed and monotonic exposure was preserved!
+      const deltaRows = sink.db.query<{ payload_json: string }, [string]>(
+        "SELECT payload_json FROM events WHERE session_id = ? AND type = 'turn.delta'",
+      ).all('sess_tree');
+      expect(deltaRows.every((r) => !r.payload_json.includes(secretVal))).toBe(true);
+      expect(sink.listExposures().some((e) => e.sessionId === 'sess_tree' && e.origin === 'https://untrusted.example')).toBe(true);
+
+      const summary = sink.saveBranchSummary({
+        sessionId: 'sess_tree',
+        branchId: 'branch_b',
+        leafMessageId: 'm2b',
+        summary: `Explored branch B with ${secretVal}`,
+      });
+      expect(summary.summary).not.toContain(secretVal);
+      expect(sink.listBranchSummaries('sess_tree')).toHaveLength(1);
+
+      const tree = sink.getSessionTree('sess_tree');
+      expect(tree.activeLeafId).toBe('m3a');
+      expect([...tree.branches].sort()).toEqual(['branch_a', 'branch_b']);
+      expect(tree.leaves).toContain('m3a');
+      expect(tree.leaves).toContain('m2b');
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('acp_agents CRUD and cascade delete of all session-scoped tables in deleteSession & project.deleted', () => {
+    const sink = new EventSink(':memory:');
+    try {
+      // ACP agents CRUD
+      const agent = sink.upsertAcpAgent({
+        id: 'acp_goose',
+        name: 'Goose',
+        command: 'goose',
+        args: ['acp'],
+        sourceUrl: 'https://example.com/goose.json',
+        sha256: 'a'.repeat(64),
+        enabled: true,
+      });
+      expect(agent.id).toBe('acp_goose');
+      expect(sink.getAcpAgent('acp_goose')?.command).toBe('goose');
+      expect(sink.listAcpAgents(true)).toHaveLength(1);
+      sink.upsertAcpAgent({ ...agent, enabled: false });
+      expect(sink.listAcpAgents(true)).toHaveLength(0);
+      expect(sink.listAcpAgents(false)).toHaveLength(1);
+      expect(sink.removeAcpAgent('acp_goose')).toBe(true);
+      expect(sink.getAcpAgent('acp_goose')).toBeUndefined();
+
+      // Cascade delete across all 6 new session-scoped tables
+      createBaseSession(sink, 'sess_del');
+      sink.attachSessionWorkspace('sess_del', { path: '/repos/a', role: 'primary' });
+      sink.suspendTurn({ sessionId: 'sess_del', reason: 'wait', wakeAt: 99_999 });
+      sink.recordTurnSignal({ sessionId: 'sess_del', signalName: 'go', idempotencyKey: 'k1', payload: { ok: 1 } });
+      const run = sink.createCodemodeRun({ sessionId: 'sess_del', scriptHash: 'h1' });
+      sink.appendCodemodeJournalEntry({ runId: run.id, seq: 0, toolName: 'read_file', argsHash: 'a0', resultJson: '{}' });
+      sink.appendMessage({ id: 'md1', sessionId: 'sess_del', role: 'user', content: 'hi', deliveryState: 'sent' });
+      sink.saveBranchSummary({ sessionId: 'sess_del', branchId: 'b1', leafMessageId: 'md1', summary: 'sum' });
+
+      sink.deleteSession('sess_del');
+
+      const countRows = (table: string, col = 'session_id', val = 'sess_del'): number =>
+        sink.db.query<{ c: number }, [string]>(`SELECT COUNT(*) AS c FROM ${table} WHERE ${col} = ?`).get(val)?.c ?? -1;
+
+      expect(countRows('session_workspaces')).toBe(0);
+      expect(countRows('turn_suspensions')).toBe(0);
+      expect(countRows('turn_signals')).toBe(0);
+      expect(countRows('codemode_runs')).toBe(0);
+      expect(countRows('codemode_journal', 'run_id', run.id)).toBe(0);
+      expect(countRows('branch_summaries')).toBe(0);
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('non-linear tree turns preserve streamed content, cancelTurn/deleteSession scrub off-branch streams, forkSession remaps parentIds, and rewind preserves sibling branches', async () => {
+    const secretVal = 'branched_turn_secret_value_778899';
+    const sink = new EventSink(':memory:', { secretValuesProvider: () => [secretVal] });
+    const engine = new SessionEngine(sink);
+    engine.setSecretValuesProvider(() => [secretVal]);
+    engine.setTurnExecutor(async (ctx) => {
+      engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `Reply to ${ctx.prompt}`);
+    });
+    try {
+      const proj = engine.upsertProject({ name: 'TreeProj', path: '/tmp/tree-proj' });
+      const sess = engine.createSession({ projectId: proj.id, title: 'Tree Turns' });
+
+      // Build branched tree: m1 -> m2a (branch_a) and m1 -> m2b (branch_b)
+      sink.appendMessage({ id: 'm1', sessionId: sess.id, role: 'user', content: 'root', deliveryState: 'sent', createdAt: 100, updatedAt: 100 });
+      sink.appendMessage({ id: 'm2a', sessionId: sess.id, parentId: 'm1', branchId: 'branch_a', role: 'assistant', content: 'ans A', deliveryState: 'sent', createdAt: 110, updatedAt: 110 });
+      sink.appendMessage({ id: 'm2b', sessionId: sess.id, parentId: 'm1', branchId: 'branch_b', role: 'assistant', content: 'ans B', deliveryState: 'sent', createdAt: 120, updatedAt: 120 });
+      sink.switchSessionBranch(sess.id, 'm2a');
+
+      // Send live turn on branch_a: auto-settle MUST preserve full streamed content & advance activeLeafId
+      const sent = engine.sendMessage(sess.id, 'follow-up on A');
+      expect(sent.queued).toBe(false);
+      await engine.drainOutbox();
+
+      const updatedSess = sink.getSession(sess.id)!;
+      expect(updatedSess.status).toBe('idle');
+      expect(updatedSess.activeLeafId).toBeDefined();
+      expect(updatedSess.activeLeafId).not.toBe('m2a');
+
+      const visible = sink.listMessages(sess.id);
+      expect(visible.map((m) => m.content)).toEqual(['root', 'ans A', 'follow-up on A', 'Reply to follow-up on A']);
+      const asstMsg = visible[visible.length - 1]!;
+      expect(asstMsg.id).toBe(updatedSess.activeLeafId!);
+      expect(asstMsg.branchId).toBe('branch_a');
+      expect(asstMsg.parentId).toBe(sent.messageId);
+
+      // Fork branched session: copied messages MUST have valid internal parentId links and forked activeLeafId
+      const forked = engine.forkSession(sess.id);
+      expect(forked.activeLeafId).toBeDefined();
+      const forkedMsgs = sink.listMessages(forked.id);
+      expect(forkedMsgs).toHaveLength(4);
+      const forkedIds = new Set(forkedMsgs.map((m) => m.id));
+      for (let i = 1; i < forkedMsgs.length; i += 1) {
+        expect(forkedMsgs[i]!.parentId).toBe(forkedMsgs[i - 1]!.id);
+        expect(forkedIds.has(forkedMsgs[i]!.parentId!)).toBe(true);
+      }
+      expect(forked.activeLeafId).toBe(forkedMsgs[forkedMsgs.length - 1]!.id);
+
+      // Rewind branch_a back to m2a: MUST update activeLeafId, prune branch_a summary for deleted leaf, and preserve sibling branch_b!
+      sink.saveBranchSummary({ sessionId: sess.id, branchId: 'branch_a', leafMessageId: asstMsg.id, summary: 'deleted leaf summary' });
+      sink.saveBranchSummary({ sessionId: sess.id, branchId: 'branch_b', leafMessageId: 'm2b', summary: 'sibling summary' });
+      const removed = sink.rewindSessionMessages(sess.id, 'm2a');
+      expect(removed).toBe(2);
+      expect(sink.getSession(sess.id)?.activeLeafId).toBe('m2a');
+      expect(sink.getMessage('m2b')?.content).toBe('ans B');
+      expect(sink.listBranchSummaries(sess.id).map((s) => s.leafMessageId)).toEqual(['m2b']);
+
+      // Simulate off-branch orphan streaming turn containing a split-chunk secret, then cancelTurn & deleteSession
+      sink.commit([
+        {
+          sessionId: sess.id,
+          event: { type: 'turn.started', sessionId: sess.id, turnId: 't_orphan', userMessageId: 'm2b', assistantMessageId: 'm_orphan_stream', driverId: 'native', branchId: 'branch_b' },
+        },
+      ]);
+      // Switch active_leaf_id back to m2a so m_orphan_stream is OFF the active branch!
+      sink.db.query('UPDATE sessions SET active_leaf_id = ? WHERE id = ?').run('m2a', sess.id);
+      engine.emitDelta(sess.id, 't_orphan', 'm_orphan_stream', `part1 ${secretVal.slice(0, 10)}`);
+      engine.emitDelta(sess.id, 't_orphan', 'm_orphan_stream', `${secretVal.slice(10)} part2`);
+
+      expect(engine.cancelTurn(sess.id)).toBe(true);
+      const settledOrphan = sink.getMessage('m_orphan_stream');
+      expect(settledOrphan?.deliveryState).toBe('cancelled');
+      expect(settledOrphan?.content).not.toContain(secretVal);
+
+      // Delete parent session: child forked session's parentSessionId is unlinked, overrides deleted, and streaming deltas scrubbed
+      sink.setSetting(`session.overrides.${sess.id}`, { model: 'gpt-test' });
+      sink.deleteSession(sess.id);
+      expect(sink.hasSetting(`session.overrides.${sess.id}`)).toBe(false);
+      expect(sink.getSession(forked.id)?.parentSessionId).toBeUndefined();
+
+      // project.deleted cascades sessions and unlinks checkpoints/workspaces
+      sink.commit([{ event: { type: 'project.deleted', projectId: proj.id } }]);
+      expect(sink.getSession(forked.id)).toBeUndefined();
+    } finally {
+      engine.dispose();
+      sink.close();
+    }
+  });
+
+  test('cluster fields (hostNodeId/remoteSessionId/fencingToken/originNodeId/leaseFencingToken), lastUsage, and search projections persist across sync & WAL worker', async () => {
+    const dbPath = makeTempDb('cluster-search.db');
+    const now = 1_750_000_000_000;
+    const sink1 = new EventSink(dbPath, { platform: 'linux', filesystemType: 'ext4' });
+    try {
+      sink1.commit([
+        { event: { type: 'project.upserted', project: { id: 'p_cl', name: 'Cluster', path: '/repos/cluster', createdAt: now, updatedAt: now } } },
+        {
+          sessionId: 'sess_cl',
+          event: {
+            type: 'session.created',
+            session: {
+              id: 'sess_cl',
+              projectId: 'p_cl',
+              title: 'Distributed Cluster Session',
+              driverId: 'native',
+              originNodeId: 'node-west-1',
+              leaseFencingToken: 17,
+              lastUsage: { inputTokens: 120, outputTokens: 45, model: 'claude-test' },
+              workspaceRoots: [{ path: '/repos/cluster', projectId: 'p_cl', role: 'primary', attachedAt: now }],
+              status: 'idle',
+              activeTurnId: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+        },
+        {
+          sessionId: 'sess_cl',
+          event: {
+            type: 'fleet.upserted',
+            node: {
+              id: 'fleet_remote_1',
+              sessionId: 'sess_cl',
+              kind: 'subagent',
+              driverId: 'native',
+              label: 'Remote Worker',
+              status: 'running',
+              isBackgroundService: false,
+              hostNodeId: 'node-east-2',
+              remoteSessionId: 'remote_sess_99',
+              fencingToken: 42,
+              updatedAt: now,
+            },
+          },
+        },
+      ]);
+      sink1.appendMessage({ id: 'cm1', sessionId: 'sess_cl', role: 'user', content: 'cluster root keyword', deliveryState: 'sent', createdAt: now + 1, updatedAt: now + 1 });
+      sink1.appendMessage({ id: 'cm2', sessionId: 'sess_cl', parentId: 'cm1', branchId: 'br_cl', role: 'assistant', content: 'cluster branch reply keyword', deliveryState: 'sent', createdAt: now + 2, updatedAt: now + 2 });
+    } finally {
+      await sink1.closeAsync();
+    }
+
+    const sink2 = new EventSink(dbPath, { platform: 'linux', filesystemType: 'ext4' });
+    try {
+      const syncSnap = sink2.getShellSnapshot();
+      const asyncSnap = await sink2.getShellSnapshotAsync();
+      for (const snap of [syncSnap, asyncSnap]) {
+        const s = snap.sessions.find((x) => x.id === 'sess_cl');
+        expect(s?.originNodeId).toBe('node-west-1');
+        expect(s?.leaseFencingToken).toBe(17);
+        expect(s?.lastUsage?.inputTokens).toBe(120);
+        expect(s?.activeLeafId).toBe('cm2');
+        expect(s?.workspaceRoots).toHaveLength(1);
+
+        const f = snap.fleet.find((x) => x.id === 'fleet_remote_1');
+        expect(f?.hostNodeId).toBe('node-east-2');
+        expect(f?.remoteSessionId).toBe('remote_sess_99');
+        expect(f?.fencingToken).toBe(42);
+      }
+
+      const syncSearch = sink2.searchSessionsAndMessages('cluster');
+      const asyncSearch = await sink2.searchSessionsAndMessagesAsync('cluster');
+      for (const res of [syncSearch, asyncSearch]) {
+        const hitSess = res.sessions.find((s) => s.id === 'sess_cl');
+        expect(hitSess?.workspaceRoots).toHaveLength(1);
+        expect(hitSess?.activeLeafId).toBe('cm2');
+        expect(hitSess?.originNodeId).toBe('node-west-1');
+
+        const hitMsg = res.messages.find((m) => m.message.id === 'cm2')?.message;
+        expect(hitMsg?.parentId).toBe('cm1');
+        expect(hitMsg?.branchId).toBe('br_cl');
+      }
+
+      // session.updated can explicitly clear activeLeafId back to undefined
+      const cur = sink2.getSession('sess_cl')!;
+      const { activeLeafId: _drop, ...withoutLeaf } = cur;
+      sink2.commit([{ sessionId: 'sess_cl', event: { type: 'session.updated', session: { ...withoutLeaf, updatedAt: now + 10 } } }]);
+      expect(sink2.getSession('sess_cl')?.activeLeafId).toBeUndefined();
+    } finally {
+      await sink2.closeAsync();
+    }
+  });
+
+  test('durable suspension lifecycle (superseding duplicate suspensions, suspended sendMessage/steerMessage, crash recovery) and codemode sessionId scoping', async () => {
+    const sink = new EventSink(':memory:');
+    const engine = new SessionEngine(sink);
+    engine.setTurnExecutor(async (ctx) => {
+      engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `Executed: ${ctx.prompt}`);
+    });
+    try {
+      const proj = engine.upsertProject({ name: 'Dur', path: '/tmp/dur' });
+      const s1 = engine.createSession({ projectId: proj.id, title: 'Suspended Lifecycle' });
+      const s2 = engine.createSession({ projectId: proj.id, title: 'Other Session' });
+
+      // Double suspendTurn supersedes the first suspension so at most 1 row is active
+      const first = sink.suspendTurn({ sessionId: s1.id, reason: 'wait1', wakeAt: 10_000, createdAt: 100 });
+      const second = sink.suspendTurn({ sessionId: s1.id, reason: 'wait2', wakeAt: 20_000, createdAt: 200 });
+      expect(sink.getActiveSuspension(s1.id)?.id).toBe(second.id);
+      expect(sink.listDueSuspensions(30_000).map((s) => s.id)).toEqual([second.id]);
+      const firstStatus = sink.db.query<{ status: string }, [string]>('SELECT status FROM turn_suspensions WHERE id = ?').get(first.id)?.status;
+      expect(firstStatus).toBe('cancelled');
+
+      // sendMessage on a suspended session MUST enqueue instead of starting an overlapping turn
+      const queuedRes = engine.sendMessage(s1.id, 'queued while suspended');
+      expect(queuedRes.queued).toBe(true);
+      expect(sink.getSession(s1.id)?.status).toBe('suspended');
+
+      // steerMessage on a suspended session cancels suspension and runs steered message immediately
+      const steerRes = engine.steerMessage(s1.id, 'urgent steer');
+      expect(steerRes.steered).toBe(true);
+      await engine.drainOutbox();
+      expect(sink.getActiveSuspension(s1.id)).toBeUndefined();
+      const contents = sink.listMessages(s1.id).map((m) => m.content);
+      expect(contents).toContain('Executed: urgent steer');
+
+      // Crash recovery clears stale active_turn_id on suspended sessions so resumeSuspension transitions cleanly to idle
+      const third = sink.suspendTurn({ sessionId: s1.id, reason: 'crash_wait', wakeAt: 50_000 });
+      sink.db.query("UPDATE sessions SET active_turn_id = 'stale_turn_99' WHERE id = ?").run(s1.id);
+      sink.recoverInterruptedWork();
+      expect(sink.getSession(s1.id)?.activeTurnId).toBeNull();
+      sink.resumeSuspension(third.id, { resumedBy: 'timer' });
+      expect(sink.getSession(s1.id)?.status).toBe('idle');
+
+      // Codemode sessionId scoping (rejects cross-session append & complete)
+      const run = sink.createCodemodeRun({ sessionId: s1.id, scriptHash: 'h_scope' });
+      expect(() =>
+        sink.appendCodemodeJournalEntry({
+          runId: run.id,
+          sessionId: s2.id,
+          seq: 0,
+          toolName: 'read_file',
+          argsHash: 'a0',
+          resultJson: '{}',
+        }),
+      ).toThrow(/does not belong to session/);
+      expect(() => sink.completeCodemodeRun(run.id, 'completed', Date.now(), s2.id)).toThrow(/does not belong to session/);
+
+      // Matching sessionId succeeds
+      const entry = sink.appendCodemodeJournalEntry({
+        runId: run.id,
+        sessionId: s1.id,
+        seq: 0,
+        toolName: 'read_file',
+        argsHash: 'a0',
+        resultJson: '{"ok":true}',
+      });
+      expect(entry.seq).toBe(0);
+      expect(sink.completeCodemodeRun(run.id, 'completed', 9_999, s1.id)?.status).toBe('completed');
+    } finally {
+      engine.dispose();
+      sink.close();
+    }
+  });
+});

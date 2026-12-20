@@ -54,7 +54,7 @@ describe('#15: Daemon integration for Memory, Knowledge, Triggers, Schedules, Wo
     try {
       await client.connect();
 
-      // Enable Milestone H opt-in modules + owner-profile via daemon RPC
+      // Enable Intelligence and automation opt-in modules + owner-profile via daemon RPC
       for (const moduleId of ['mod-memory', 'mod-knowledge', 'mod-triggers', 'mod-schedules', 'mod-workflows', 'mod-observe', 'mod-owner-profile']) {
         await client.call('modules.setEnabled', { moduleId, enabled: true });
       }

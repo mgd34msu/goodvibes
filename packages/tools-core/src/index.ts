@@ -1,6 +1,6 @@
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { ModuleToolRegistration, RiskClass } from '@goodvibes/contracts';
@@ -10,6 +10,7 @@ import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
   assertSafeWorkspaceDir,
+  assertWithinAnyWorkspace,
   assertWithinWorkspace,
   buildSanitizedEnv,
   compileSafeRegex,
@@ -39,8 +40,30 @@ import {
   sliceUtf16SafeEnd,
   sliceUtf16SafeStart,
 } from './sensitive-files.ts';
+import {
+  escapesWorkspaceRelative,
+  inspectMultiWorkspacePathNoSymlinks,
+  inspectWorkspacePathNoSymlinks,
+  resolveMultiWorkspaceTarget,
+  resolveWorkspaceRoots,
+  type MultiWorkspaceContextLike,
+  type WorkspacePathInspection,
+} from './multi-workspace.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
+export {
+  assertSafeWorkspaceRoots,
+  expandWorkspaceAtFileMentions,
+  inspectMultiWorkspacePathNoSymlinks,
+  inspectWorkspacePathNoSymlinks,
+  isPathInsideReadOnlyRoot,
+  isWorkspaceRootReadOnly,
+  resolveMultiWorkspaceTarget,
+  resolveWorkspaceRoots,
+  type MultiWorkspaceContextLike,
+  type ResolvedWorkspaceRoots,
+  type WorkspacePathInspection,
+} from './multi-workspace.ts';
 export { isSensitiveWorkspaceFilePath, redactTextPreservingLines } from './sensitive-files.ts';
 
 export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
@@ -54,6 +77,13 @@ export * from './code-index/sqlite-vec-loader.ts';
 export * from './code-index/embeddings.ts';
 export * from './code-index/chunking.ts';
 export * from './code-index/store.ts';
+export * from './code-index/multi-root.ts';
+import {
+  assertNoUnconsumedSecretRefs,
+  createRequestUserSecretTool,
+  type OneUseSecretRefStore,
+} from './secret-ref-store.ts';
+export * from './secret-ref-store.ts';
 export * from './mcp/protocol.ts';
 export * from './mcp/oauth-discovery.ts';
 export * from './mcp/elicitation.ts';
@@ -71,9 +101,14 @@ export {
   readBoundedTextStream,
 } from '@goodvibes/sandbox';
 export {
+  buildMcpToolInfos,
+  DEFAULT_ALLOWED_MCP_RESOURCE_SCHEMES,
+  DEFAULT_MAX_MCP_RESOURCE_BYTES,
   DEFAULT_MAX_SSE_EVENT_BYTES,
+  extractMcpToolUiResourceUri,
   isMcpInputSchemaDeclarable,
   MAX_JSON_RESPONSE_BYTES,
+  MAX_MCP_RESOURCE_BYTES,
   MAX_POST_SSE_RESUME_ATTEMPTS,
   MAX_STDIO_LINE_BYTES,
   McpHttpClient,
@@ -81,11 +116,17 @@ export {
   McpHttpSseClient,
   McpStdioPluginClient,
   McpUnauthorizedError,
+  parseMcpReadResourceResult,
+  validateMcpResourceUri,
   validateSseEndpointUrl,
+  type McpReadResourceOptions,
+  type McpReadResourceResult,
+  type McpResourceContentItem,
   type McpSchemaDeclarabilityResult,
   type McpServerConfig,
   type McpToolDescriptor,
   type McpToolExposure,
+  type McpToolInfo,
   type RawMcpTool,
 } from './mcp-clients.ts';
 export {
@@ -107,7 +148,6 @@ const MAX_READ_OUTPUT_CHARS = 48 * 1024;
 const MAX_EXEC_OUTPUT_CHARS = 32 * 1024;
 const MAX_GREP_LINE_CHARS = 500;
 const WEB_SEARCH_TIMEOUT_MS = 20_000;
-const AT_MENTION_REDACT_OVERLAP_BYTES = 4096;
 
 function truncateHeadTail(text: string, maxChars: number): { readonly text: string; readonly truncated: boolean; readonly omittedChars: number } {
   if (text.length <= maxChars) return { text, truncated: false, omittedChars: 0 };
@@ -123,354 +163,6 @@ function truncateHeadTail(text: string, maxChars: number): { readonly text: stri
   };
 }
 
-type WorkspacePathInspection =
-  | { readonly ok: true; readonly fullPath: string; readonly stat?: ReturnType<typeof lstatSync> | undefined }
-  | {
-      readonly ok: false;
-      readonly reason: 'missing' | 'symlink' | 'directory' | 'not-regular-file' | 'too-large';
-      readonly error: string;
-    };
-
-function escapesWorkspaceRelative(rel: string): boolean {
-  return rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel);
-}
-
-/**
- * Walk every un-collapsed path component of `rawPath` inside `workspaceRoot` with `lstatSync`
- * BEFORE lexical `..` collapse and assert the walked non-symlink path matches `assertWithinWorkspace`.
- * Prevents `sym/../target` symlink-refusal bypasses and stat/target divergence.
- */
-function inspectWorkspacePathNoSymlinks(
-  workspaceRoot: string,
-  rawPath: string,
-  opts?: {
-    readonly displayPath?: string | undefined;
-    readonly requireExisting?: boolean | undefined;
-    readonly maxBytes?: number | undefined;
-    readonly actionLabel?: string | undefined;
-  },
-): WorkspacePathInspection {
-  const label = opts?.displayPath ?? rawPath;
-  const actionLabel = opts?.actionLabel ?? 'access';
-  if (rawPath.includes('\0')) {
-    assertWithinWorkspace(workspaceRoot, rawPath);
-  }
-
-  const absRoot = resolve(workspaceRoot);
-  let canonicalRoot = absRoot;
-  let rootExists = true;
-  try {
-    canonicalRoot = realpathSync(absRoot);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') {
-      rootExists = false;
-    } else {
-      throw err;
-    }
-  }
-
-  const normalizedRaw = rawPath.replace(/\\/g, '/');
-  const absRootNorm = absRoot.replace(/\\/g, '/').replace(/\/+$/, '');
-  const canonRootNorm = canonicalRoot.replace(/\\/g, '/').replace(/\/+$/, '');
-
-  let rawRel: string;
-  if (isAbsolute(rawPath)) {
-    if (normalizedRaw === absRootNorm || normalizedRaw === canonRootNorm) {
-      rawRel = '';
-    } else if (normalizedRaw.startsWith(`${absRootNorm}/`)) {
-      rawRel = normalizedRaw.slice(absRootNorm.length + 1);
-    } else if (normalizedRaw.startsWith(`${canonRootNorm}/`)) {
-      rawRel = normalizedRaw.slice(canonRootNorm.length + 1);
-    } else {
-      // Outside workspace or reaches workspace via an external symlink prefix
-      assertWithinWorkspace(workspaceRoot, rawPath);
-      return {
-        ok: false,
-        reason: 'symlink',
-        error: `"${label}" traverses or targets a symbolic link; refusing to ${actionLabel} through symlinks.`,
-      };
-    }
-  } else {
-    rawRel = normalizedRaw;
-  }
-
-  const rawParts = rawRel.split('/').filter((s) => s.length > 0);
-  let cur = canonicalRoot;
-  let leafStat: ReturnType<typeof lstatSync> | undefined;
-  let seenMissing = !rootExists;
-  const isDotOnlyPath = rawParts.length === 0 || rawParts.every((p) => p === '.');
-  const targetsDirectorySyntax = isDotOnlyPath || rawParts[rawParts.length - 1] === '.' || rawRel.endsWith('/');
-
-  if (isDotOnlyPath) {
-    let rootSt: ReturnType<typeof lstatSync>;
-    try {
-      rootSt = lstatSync(absRoot);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT') {
-        if (opts?.requireExisting) {
-          return {
-            ok: false,
-            reason: 'missing',
-            error: `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.`,
-          };
-        }
-        return {
-          ok: false,
-          reason: 'directory',
-          error: `"${label}" is the workspace root directory, not a file.`,
-        };
-      }
-      throw err;
-    }
-    if (rootSt.isSymbolicLink()) {
-      return {
-        ok: false,
-        reason: 'symlink',
-        error: `"${label}" traverses or targets a symbolic link; refusing to ${actionLabel} through symlinks.`,
-      };
-    }
-    leafStat = rootSt;
-  } else {
-    for (let i = 0; i < rawParts.length; i += 1) {
-      const part = rawParts[i]!;
-      if (part === '.') {
-        if (leafStat && !leafStat.isDirectory()) {
-          return {
-            ok: false,
-            reason: 'not-regular-file',
-            error: `"${label}" has a non-directory parent component.`,
-          };
-        }
-        continue;
-      }
-      if (part === '..') {
-        if (seenMissing) {
-          // Cannot traverse `..` across a nonexistent component (matches POSIX and avoids lexical/kernel divergence)
-          if (opts?.requireExisting) {
-            return {
-              ok: false,
-              reason: 'missing',
-              error: `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.`,
-            };
-          }
-          return {
-            ok: false,
-            reason: 'not-regular-file',
-            error: `"${label}" traverses ".." across a nonexistent path component.`,
-          };
-        }
-        if (leafStat && !leafStat.isDirectory()) {
-          return {
-            ok: false,
-            reason: 'not-regular-file',
-            error: `"${label}" has a non-directory parent component.`,
-          };
-        }
-        const parent = dirname(cur);
-        const relBack = relative(canonicalRoot, parent);
-        if (escapesWorkspaceRelative(relBack)) {
-          // Throws the canonical workspace-escape error
-          assertWithinWorkspace(workspaceRoot, rawPath);
-          throw new Error(`Path "${label}" escapes workspace root.`);
-        }
-        cur = parent;
-        try {
-          leafStat = lstatSync(cur);
-        } catch {
-          leafStat = undefined;
-        }
-        continue;
-      }
-
-      cur = join(cur, part);
-      if (seenMissing) {
-        leafStat = undefined;
-        continue;
-      }
-
-      let st: ReturnType<typeof lstatSync>;
-      try {
-        st = lstatSync(cur);
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code === 'ENOENT') {
-          seenMissing = true;
-          leafStat = undefined;
-          continue;
-        }
-        if (code === 'ENOTDIR') {
-          return {
-            ok: false,
-            reason: 'not-regular-file',
-            error: `"${label}" has a non-directory parent component.`,
-          };
-        }
-        throw err;
-      }
-      if (st.isSymbolicLink()) {
-        return {
-          ok: false,
-          reason: 'symlink',
-          error: `"${label}" traverses or targets a symbolic link; refusing to ${actionLabel} through symlinks.`,
-        };
-      }
-      const hasMore = i < rawParts.length - 1;
-      if (hasMore && !st.isDirectory()) {
-        return {
-          ok: false,
-          reason: 'not-regular-file',
-          error: `"${label}" has a non-directory parent component.`,
-        };
-      }
-      leafStat = st;
-    }
-  }
-
-  if (rawRel.endsWith('/') && leafStat && !leafStat.isDirectory()) {
-    return {
-      ok: false,
-      reason: 'not-regular-file',
-      error: `"${label}" has a trailing slash on a non-directory path.`,
-    };
-  }
-
-  const fullPath = assertWithinWorkspace(workspaceRoot, rawPath);
-  if (resolve(fullPath) !== resolve(cur)) {
-    return {
-      ok: false,
-      reason: 'symlink',
-      error: `"${label}" resolved to a different target than its non-symlink workspace path; refusing to ${actionLabel}.`,
-    };
-  }
-
-  if (!leafStat) {
-    if (opts?.requireExisting) {
-      return {
-        ok: false,
-        reason: 'missing',
-        error: `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.`,
-      };
-    }
-    if (targetsDirectorySyntax) {
-      return {
-        ok: false,
-        reason: 'directory',
-        error: `"${label}" refers to a directory path, not a file.`,
-      };
-    }
-    return { ok: true, fullPath };
-  }
-  if (leafStat.isDirectory()) {
-    return { ok: false, reason: 'directory', error: `"${label}" is a directory, not a file.` };
-  }
-  if (!leafStat.isFile()) {
-    return { ok: false, reason: 'not-regular-file', error: `"${label}" is not a regular file.` };
-  }
-  if (opts?.maxBytes !== undefined && leafStat.size > opts.maxBytes) {
-    return {
-      ok: false,
-      reason: 'too-large',
-      error: `File "${label}" (${leafStat.size} bytes) exceeds ${opts.maxBytes} byte ${actionLabel} limit.`,
-    };
-  }
-  return { ok: true, fullPath, stat: leafStat };
-}
-
-/**
- * Canonical workspace-contained `@path` mention expander shared by Daemon (`turn.send`), WebUI, Desktop, and CLI/TUI.
- * Blocks path traversal and symlinks escaping the workspace, bounds total expanded text, and masks verified secrets.
- */
-export function expandWorkspaceAtFileMentions(
-  prompt: string,
-  workspaceRoot: string,
-  secretValues?: readonly string[],
-  maxFileBytes = 64 * 1024,
-  maxFiles = 8,
-  allowPath?: (relPath: string, fullPath: string) => boolean,
-): { readonly expanded: string; readonly attachedFiles: string[]; readonly warnings: string[] } {
-  const attachedFiles: string[] = [];
-  const warnings: string[] = [];
-  const seen = new Set<string>();
-  const blocks: string[] = [];
-  const re = /(?:^|(?<=[\s(\["']))@([A-Za-z0-9_./-]{1,200})/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(prompt)) !== null) {
-    if (attachedFiles.length >= maxFiles) break;
-    const rawRel = match[1]!;
-    if (seen.has(rawRel)) continue;
-    seen.add(rawRel);
-    let inspected: WorkspacePathInspection;
-    try {
-      inspected = inspectWorkspacePathNoSymlinks(workspaceRoot, rawRel, {
-        displayPath: rawRel,
-        requireExisting: true,
-        actionLabel: 'expand',
-      });
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code && code !== 'ENOENT' && code !== 'ENOTDIR') {
-        warnings.push(`Skipped @${rawRel}: unreadable file`);
-      } else {
-        warnings.push(`Skipped @${rawRel}: path is outside workspace root`);
-      }
-      continue;
-    }
-    if (!inspected.ok) {
-      if (inspected.reason === 'symlink') {
-        warnings.push(`Skipped @${rawRel}: symlinks are not expanded`);
-      }
-      continue;
-    }
-    const full = inspected.fullPath;
-    if (allowPath && !allowPath(rawRel, full)) {
-      warnings.push(`Skipped @${rawRel}: blocked by policy`);
-      continue;
-    }
-    try {
-      // Bounded read with an overlap window past `maxFileBytes` (with O_NOFOLLOW + O_NONBLOCK + fstatSync)
-      // so secrets/PEM blocks straddling byte `maxFileBytes` are redacted cleanly BEFORE truncation.
-      const readLimit = maxFileBytes + AT_MENTION_REDACT_OVERLAP_BYTES + 1;
-      const readBuf = Buffer.allocUnsafe(readLimit);
-      const fd = openSync(full, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
-      let bytesRead = 0;
-      let isRegularFile = false;
-      try {
-        isRegularFile = fstatSync(fd).isFile();
-        if (isRegularFile) {
-          while (bytesRead < readLimit) {
-            const n = readSync(fd, readBuf, bytesRead, readLimit - bytesRead, bytesRead);
-            if (n <= 0) break;
-            bytesRead += n;
-          }
-        }
-      } finally {
-        closeSync(fd);
-      }
-      if (!isRegularFile) continue;
-      const truncated = bytesRead > maxFileBytes;
-      const windowSlice = readBuf.subarray(0, bytesRead);
-      if (windowSlice.subarray(0, Math.min(bytesRead, maxFileBytes)).includes(0)) {
-        warnings.push(`Skipped @${rawRel}: binary file`);
-        continue;
-      }
-      const redactedWindow = redactTextPreservingLines(windowSlice.toString('utf8'), secretValues);
-      const cappedContent = truncated
-        ? sliceUtf16SafeStart(redactedWindow, maxFileBytes)
-        : redactedWindow;
-      const content = cappedContent.replace(/<\/file>/gi, '<\\/file>');
-      const safePath = rawRel.replace(/"/g, '&quot;');
-      blocks.push(`<file path="${safePath}"${truncated ? ' truncated="true"' : ''}>\n${content}\n</file>`);
-      attachedFiles.push(rawRel);
-    } catch {
-      warnings.push(`Skipped @${rawRel}: unreadable file`);
-    }
-  }
-  const expanded = blocks.length > 0 ? `${blocks.join('\n\n')}\n\n${prompt}` : prompt;
-  return { expanded, attachedFiles, warnings };
-}
-
 export interface ReadImage {
   readonly mimeType: string;
   readonly dataBase64: string;
@@ -480,6 +172,10 @@ export interface ReadImage {
 export interface ToolExecutionContext {
   readonly sessionId: string;
   readonly workspaceRoot: string;
+  /** Optional attached workspace roots permitted for multi-repo sessions. */
+  readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+  /** Optional read-only workspace roots that may be read/searched but NEVER written. */
+  readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
   readonly signal: AbortSignal;
   readonly exposure?: ExposureTracker | undefined;
   readonly taintLedger?: UntrustedContentLedger | undefined;
@@ -571,6 +267,8 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly exposure?: ToolExposure | undefined;
   /** Optional explanation when `exposure === 'codemode'`. */
   readonly exposureReason?: string | undefined;
+  /** Optional MCP Apps `_meta.ui.resourceUri` (`ui://...`) associated with this tool. */
+  readonly uiResourceUri?: string | undefined;
   /** Human-readable activity label shown live in WebUI/Desktop/CLI (NEVER `[REDACTED]`). */
   describeActivity(input: TInput, context?: ToolActivityContext): { readonly label: string; readonly detail?: string | undefined; readonly command?: string | undefined; readonly targetPaths?: readonly string[] | undefined };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
@@ -860,12 +558,13 @@ export function createBuiltinCoreTools(options?: {
   readonly onDelegate?: ((req: DelegateToolRequest) => Promise<DelegateToolResponse>) | undefined;
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
   readonly sessionState?: CoreToolSessionState | undefined;
+  readonly secretRefStore?: OneUseSecretRefStore | undefined;
 }): CoreToolDefinition[] {
   const env = options?.env ?? process.env;
   const secretResolver = options?.secretResolver;
   const fetchImpl = options?.fetchImpl ?? fetch;
   const dnsLookupFn = options?.dnsLookupFn;
-  const unresolvedSecretRefRe = /^(?:(?:Bearer|Basic|Token)\s+)?(?:op|secret|goodvibes):\/\//i;
+  const unresolvedSecretRefRe = /^(?:(?:Bearer|Basic|Token)\s+)?(?:(?:op|secret|goodvibes):\/\/|secret-ref:)/i;
   const sanitizeSecretCandidate = (raw: string | undefined): string | undefined => {
     if (typeof raw !== 'string') return undefined;
     const trimmed = raw.trim();
@@ -1062,7 +761,7 @@ export function createBuiltinCoreTools(options?: {
   const MAX_TEXT_READ_BYTES = 10 * 1024 * 1024;
 
   const writeRegularFileSafely = (
-    workspaceRoot: string,
+    workspaceOrCtx: string | MultiWorkspaceContextLike,
     rawPath: string,
     content: string,
     opts?: {
@@ -1074,14 +773,19 @@ export function createBuiltinCoreTools(options?: {
   ): { readonly ok: true; readonly fullPath: string } | { readonly ok: false; readonly error: string } => {
     const label = opts?.displayPath ?? rawPath;
     const actionLabel = opts?.actionLabel ?? 'write';
-    const preCheck = inspectWorkspacePathNoSymlinks(workspaceRoot, rawPath, {
+    const wsCtx: MultiWorkspaceContextLike = typeof workspaceOrCtx === 'string'
+      ? { workspaceRoot: workspaceOrCtx }
+      : workspaceOrCtx;
+    const preCheck = inspectMultiWorkspacePathNoSymlinks(wsCtx, rawPath, {
       displayPath: label,
       actionLabel,
+      requireWritable: true,
     });
     if (!preCheck.ok) {
       return { ok: false, error: preCheck.error };
     }
-    const absRoot = resolve(workspaceRoot);
+    const matchedRoot = preCheck.matchedRoot;
+    const absRoot = resolve(matchedRoot);
     let canonicalRoot = absRoot;
     try {
       canonicalRoot = realpathSync(absRoot);
@@ -1093,9 +797,10 @@ export function createBuiltinCoreTools(options?: {
       return { ok: false, error: `"${label}" is the workspace root directory, not a file.` };
     }
     mkdirSync(dirname(preCheck.fullPath), { recursive: true });
-    const postMkdirCheck = inspectWorkspacePathNoSymlinks(workspaceRoot, rawPath, {
+    const postMkdirCheck = inspectMultiWorkspacePathNoSymlinks(wsCtx, rawPath, {
       displayPath: label,
       actionLabel,
+      requireWritable: true,
     });
     if (!postMkdirCheck.ok) {
       return { ok: false, error: postMkdirCheck.error };
@@ -1134,13 +839,13 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Reading ${input.path}${range}`, detail: `${input.path}${range}`, targetPaths: [input.path] };
     },
     async execute(input, ctx) {
-      const inspected = inspectWorkspacePathNoSymlinks(ctx.workspaceRoot, input.path, {
+      const inspected = inspectMultiWorkspacePathNoSymlinks(ctx, input.path, {
         requireExisting: true,
         actionLabel: 'read',
       });
       if (!inspected.ok) {
         if (inspected.reason === 'directory') {
-          const fullDir = assertWithinWorkspace(ctx.workspaceRoot, input.path);
+          const fullDir = resolveMultiWorkspaceTarget(ctx, input.path).resolvedPath;
           let entries: string[] = [];
           try {
             entries = readdirSync(fullDir).filter((e) => !IGNORE_DIRS.has(e)).sort().slice(0, 50);
@@ -1239,9 +944,10 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Writing ${input.path}`, detail: input.path, targetPaths: [input.path] };
     },
     async execute(input, ctx) {
-      const inspected = inspectWorkspacePathNoSymlinks(ctx.workspaceRoot, input.path, {
+      const inspected = inspectMultiWorkspacePathNoSymlinks(ctx, input.path, {
         maxBytes: MAX_TEXT_READ_BYTES,
         actionLabel: 'write',
+        requireWritable: true,
       });
       if (!inspected.ok) {
         return { ok: false, output: '', error: inspected.error };
@@ -1260,7 +966,7 @@ export function createBuiltinCoreTools(options?: {
           existingMode = prevRead.identity.mode;
         }
       }
-      const written = writeRegularFileSafely(ctx.workspaceRoot, input.path, input.content, {
+      const written = writeRegularFileSafely(ctx, input.path, input.content, {
         actionLabel: 'write',
         existingMode,
       });
@@ -1315,8 +1021,9 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Editing ${input.path}${input.cellIndex !== undefined ? ` [cell ${input.cellIndex}]` : ''}`, detail: input.path, targetPaths: [input.path] };
     },
     async execute(input, ctx) {
-      const inspected = inspectWorkspacePathNoSymlinks(ctx.workspaceRoot, input.path, {
+      const inspected = inspectMultiWorkspacePathNoSymlinks(ctx, input.path, {
         requireExisting: true,
+        requireWritable: true,
         maxBytes: MAX_TEXT_READ_BYTES,
         actionLabel: 'edit',
       });
@@ -1408,7 +1115,7 @@ export function createBuiltinCoreTools(options?: {
               nextSrc = replacementText;
             }
             cell.source = nextSrc.split(/(?<=\n)/);
-            const written = writeRegularFileSafely(ctx.workspaceRoot, input.path, `${JSON.stringify(nb, null, 1)}\n`, {
+            const written = writeRegularFileSafely(ctx, input.path, `${JSON.stringify(nb, null, 1)}\n`, {
               actionLabel: 'edit',
               expectedIdentity: originalIdentity,
               existingMode: originalIdentity.mode,
@@ -1459,7 +1166,7 @@ export function createBuiltinCoreTools(options?: {
             const updatedSrc = replaceSelectedPositions(src, positions, nbFind.length, nbReplace);
             c.source = updatedSrc.split(/(?<=\n)/);
           }
-          const written = writeRegularFileSafely(ctx.workspaceRoot, input.path, `${JSON.stringify(nb, null, 1)}\n`, {
+          const written = writeRegularFileSafely(ctx, input.path, `${JSON.stringify(nb, null, 1)}\n`, {
             actionLabel: 'edit',
             expectedIdentity: originalIdentity,
             existingMode: originalIdentity.mode,
@@ -1504,7 +1211,7 @@ export function createBuiltinCoreTools(options?: {
       if (computed.status !== 'applied' || computed.updatedContent === undefined) {
         return { ok: false, output: '', error: computed.error ?? `Edit failed (${computed.status}) in ${input.path}` };
       }
-      const written = writeRegularFileSafely(ctx.workspaceRoot, input.path, computed.updatedContent, {
+      const written = writeRegularFileSafely(ctx, input.path, computed.updatedContent, {
         actionLabel: 'edit',
         expectedIdentity: originalIdentity,
         existingMode: originalIdentity.mode,
@@ -1541,8 +1248,9 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Editing ${input.path} (${input.edits.length} hunks)`, detail: input.path, targetPaths: [input.path] };
     },
     async execute(input, ctx) {
-      const inspected = inspectWorkspacePathNoSymlinks(ctx.workspaceRoot, input.path, {
+      const inspected = inspectMultiWorkspacePathNoSymlinks(ctx, input.path, {
         requireExisting: true,
+        requireWritable: true,
         maxBytes: MAX_TEXT_READ_BYTES,
         actionLabel: 'edit',
       });
@@ -1568,7 +1276,7 @@ export function createBuiltinCoreTools(options?: {
         }
         working = e.replaceAll ? parts.join(e.replacement) : working.replace(e.target, () => e.replacement);
       }
-      const written = writeRegularFileSafely(ctx.workspaceRoot, input.path, working, {
+      const written = writeRegularFileSafely(ctx, input.path, working, {
         actionLabel: 'edit',
         expectedIdentity: origRead.identity,
         existingMode: origRead.identity.mode,
@@ -1639,8 +1347,9 @@ export function createBuiltinCoreTools(options?: {
       }
       let wanted: string | undefined;
       if (input.path) {
-        const checkedWanted = inspectWorkspacePathNoSymlinks(ctx.workspaceRoot, input.path, {
+        const checkedWanted = inspectMultiWorkspacePathNoSymlinks(ctx, input.path, {
           actionLabel: 'restore',
+          requireWritable: true,
         });
         if (!checkedWanted.ok) {
           return { ok: false, output: '', error: checkedWanted.error };
@@ -1653,15 +1362,27 @@ export function createBuiltinCoreTools(options?: {
       }
       if (idx < 0) return { ok: false, output: '', error: `No undo snapshot found for ${input.path}` };
       const entry = stack[idx]!;
-      // Re-validate entry.path is still inside workspace and either missing or a non-symlink regular file BEFORE splicing the stack
-      let rel: string;
+      // Re-validate entry.path is still inside an allowed writable workspace root and non-symlink BEFORE splicing
+      let rel = entry.path;
       let inspected: WorkspacePathInspection;
       try {
-        const canonicalRoot = assertWithinWorkspace(ctx.workspaceRoot, '.');
-        rel = relative(canonicalRoot, entry.path);
-        inspected = inspectWorkspacePathNoSymlinks(ctx.workspaceRoot, entry.path, {
+        const wsRoots = resolveWorkspaceRoots(ctx);
+        for (const rootCandidate of wsRoots.allRoots) {
+          try {
+            const canonRoot = assertWithinWorkspace(rootCandidate, '.');
+            const candidateRel = relative(canonRoot, entry.path);
+            if (candidateRel && !escapesWorkspaceRelative(candidateRel)) {
+              rel = candidateRel;
+              break;
+            }
+          } catch {
+            // Try next root
+          }
+        }
+        inspected = inspectMultiWorkspacePathNoSymlinks(ctx, entry.path, {
           displayPath: rel,
           actionLabel: 'restore',
+          requireWritable: true,
         });
       } catch (err) {
         return {
@@ -1673,12 +1394,13 @@ export function createBuiltinCoreTools(options?: {
       if (!inspected.ok) {
         return { ok: false, output: '', error: inspected.error };
       }
+      rel = relative(inspected.matchedRoot, entry.path);
       if (entry.previousContent === null) {
         stack.splice(idx, 1);
         if (stack.length === 0) undoStacks.delete(ctx.sessionId);
         return { ok: false, output: '', error: `File ${rel} did not exist before write; delete manually if desired.` };
       }
-      const written = writeRegularFileSafely(ctx.workspaceRoot, entry.path, entry.previousContent, {
+      const written = writeRegularFileSafely(ctx, entry.path, entry.previousContent, {
         displayPath: rel,
         actionLabel: 'restore',
       });
@@ -1715,7 +1437,11 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Running ${clean.slice(0, 72)}`, detail: clean, command: input.command };
     },
     async execute(input, ctx) {
-      const cwd = input.cwd ? assertWithinWorkspace(ctx.workspaceRoot, input.cwd) : ctx.workspaceRoot;
+      assertNoUnconsumedSecretRefs(input, 'exec tool input');
+      const wsRoots = resolveWorkspaceRoots(ctx);
+      const cwd = input.cwd
+        ? assertWithinAnyWorkspace(wsRoots.allRoots, input.cwd).resolvedPath
+        : ctx.workspaceRoot;
       const containment = resolveToolContainment(ctx, {
         requireSandbox: input.requireSandbox,
         isolateNetwork: input.isolateNetwork,
@@ -1735,6 +1461,9 @@ export function createBuiltinCoreTools(options?: {
         res = await runContained(resolveShellCommandArgv(input.command), {
           cwd,
           workspaceRoot: ctx.workspaceRoot,
+          ...(wsRoots.additionalRoots.length > 0 ? { additionalWorkspaceRoots: wsRoots.additionalRoots } : {}),
+          ...(wsRoots.extraRwBinds.length > 0 ? { extraRwBinds: wsRoots.extraRwBinds } : {}),
+          ...(wsRoots.extraRoBinds.length > 0 ? { extraRoBinds: wsRoots.extraRoBinds } : {}),
           useBubblewrap: true,
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
@@ -1831,23 +1560,33 @@ export function createBuiltinCoreTools(options?: {
       if (input.pattern.startsWith('/') || input.pattern.split(/[\\/]/).includes('..')) {
         return { ok: false, output: '', error: `Refused unsafe glob pattern "${input.pattern}"` };
       }
-      const root = input.dir ? assertWithinWorkspace(ctx.workspaceRoot, input.dir) : ctx.workspaceRoot;
+      const wsRoots = resolveWorkspaceRoots(ctx);
+      const scanTargets: Array<{ readonly dir: string; readonly prefixFull: boolean }> = input.dir
+        ? [{ dir: assertWithinAnyWorkspace(wsRoots.allRoots, input.dir).resolvedPath, prefixFull: false }]
+        : wsRoots.allRoots.map((r, i) => ({
+            dir: assertSafeWorkspaceDir(r, 'workspace root'),
+            prefixFull: i > 0,
+          }));
       const glob = new Bun.Glob(input.pattern);
       const limit = input.maxResults ?? 200;
       const matches: string[] = [];
       let truncated = false;
-      for await (const rel of glob.scan({ cwd: root, dot: false })) {
-        if (rel.split('/').some((seg) => IGNORE_DIRS.has(seg))) continue;
-        try {
-          assertWithinWorkspace(ctx.workspaceRoot, join(root, rel));
-        } catch {
-          continue;
+      for (const target of scanTargets) {
+        if (truncated) break;
+        for await (const rel of glob.scan({ cwd: target.dir, dot: false })) {
+          if (rel.split('/').some((seg) => IGNORE_DIRS.has(seg))) continue;
+          let full: string;
+          try {
+            full = assertWithinAnyWorkspace(wsRoots.allRoots, join(target.dir, rel)).resolvedPath;
+          } catch {
+            continue;
+          }
+          if (matches.length >= limit) {
+            truncated = true;
+            break;
+          }
+          matches.push(target.prefixFull ? full : rel);
         }
-        if (matches.length >= limit) {
-          truncated = true;
-          break;
-        }
-        matches.push(rel);
       }
       matches.sort();
       const body = matches.join('\n') || '(no matches)';
@@ -1895,14 +1634,29 @@ export function createBuiltinCoreTools(options?: {
           };
         }
       }
-      const canonicalWorkspaceRoot = assertWithinWorkspace(ctx.workspaceRoot, '.');
-      const root = input.dir ? assertWithinWorkspace(ctx.workspaceRoot, input.dir) : canonicalWorkspaceRoot;
-      const rootRelFromWs = relative(canonicalWorkspaceRoot, root).replace(/\\/g, '/');
-      if (
-        rootRelFromWs
-        && (isSensitiveWorkspaceFilePath(rootRelFromWs) || isSensitiveWorkspaceFilePath(`${rootRelFromWs}/_`))
-      ) {
-        return { ok: true, output: '(no matches)', summary: '0 matches' };
+      const wsRoots = resolveWorkspaceRoots(ctx);
+      const searchTargets: Array<{
+        readonly canonicalRoot: string;
+        readonly dir: string;
+        readonly prefixFull: boolean;
+      }> = input.dir
+        ? (() => {
+            const matchedDir = assertWithinAnyWorkspace(wsRoots.allRoots, input.dir);
+            return [{ canonicalRoot: matchedDir.root, dir: matchedDir.resolvedPath, prefixFull: false }];
+          })()
+        : wsRoots.allRoots.map((r, i) => {
+            const safe = assertWithinWorkspace(r, '.');
+            return { canonicalRoot: safe, dir: safe, prefixFull: i > 0 };
+          });
+      if (searchTargets.length === 1) {
+        const only = searchTargets[0]!;
+        const rootRelFromWs = relative(only.canonicalRoot, only.dir).replace(/\\/g, '/');
+        if (
+          rootRelFromWs
+          && (isSensitiveWorkspaceFilePath(rootRelFromWs) || isSensitiveWorkspaceFilePath(`${rootRelFromWs}/_`))
+        ) {
+          return { ok: true, output: '(no matches)', summary: '0 matches' };
+        }
       }
       const maxMatches = input.maxMatches ?? 100;
       const MAX_GREP_REDACT_READ_BYTES = 2 * 1024 * 1024;
@@ -1913,26 +1667,6 @@ export function createBuiltinCoreTools(options?: {
       };
       const rgPath = env['PATH'] !== undefined ? Bun.which('rg', { PATH: env['PATH'] }) : Bun.which('rg');
       if (rgPath) {
-        const rgArgs = [rgPath, '--no-config', '--no-follow', '-n', '--no-heading', '-0', '-m', String(maxMatches + 1)];
-        if (!input.regex) rgArgs.push('-F');
-        if (input.glob) {
-          rgArgs.push('--glob', input.glob);
-        }
-        // Negative sensitive-file globs MUST follow user `--glob` so user patterns cannot override them.
-        for (const excl of SENSITIVE_RIPGREP_EXCLUDE_GLOBS) {
-          rgArgs.push('--glob', excl);
-        }
-        rgArgs.push('--', input.query, '.');
-        const res = await runContained(rgArgs, { cwd: root, workspaceRoot: ctx.workspaceRoot, signal: ctx.signal, timeoutMs: 15_000 });
-        if (res.timedOut) {
-          return { ok: false, output: '', error: 'grep search timed out after 15s; narrow `dir` or `glob`.' };
-        }
-        // ripgrep exit 0 = matches found, exit 1 = no matches, exit >= 2 = syntax/IO error
-        if (res.exitCode >= 2) {
-          return { ok: false, output: '', error: redactLocalText(res.stderr.trim() || `rg failed with exit code ${res.exitCode}`, extraSecrets) };
-        }
-        const rawLines = res.stdout.length > 0 ? res.stdout.split('\n') : [];
-        if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop();
         type CachedRedactedFile =
           | { readonly kind: 'ok'; readonly lines: readonly string[] }
           | { readonly kind: 'too-large' }
@@ -1966,36 +1700,67 @@ export function createBuiltinCoreTools(options?: {
         };
         const formattedHits: string[] = [];
         let truncated = false;
-        for (const rawLine of rawLines) {
-          const nullIdx = rawLine.indexOf('\0');
-          if (nullIdx <= 0) continue;
-          const rawFile = rawLine.slice(0, nullIdx);
-          const rest = rawLine.slice(nullIdx + 1).replace(/\r$/, '');
-          const colonIdx = rest.indexOf(':');
-          if (colonIdx <= 0) continue;
-          const lineNumStr = rest.slice(0, colonIdx);
-          if (!/^\d+$/.test(lineNumStr)) continue;
-          const relFile = rawFile.replace(/^\.\//, '');
-          const lineNum = Number.parseInt(lineNumStr, 10);
-          let fullFile: string;
-          try {
-            fullFile = assertWithinWorkspace(root, relFile);
-            assertWithinWorkspace(canonicalWorkspaceRoot, fullFile);
-          } catch {
-            continue;
+        for (const target of searchTargets) {
+          if (truncated) break;
+          const rgArgs = [rgPath, '--no-config', '--no-follow', '-n', '--no-heading', '-0', '-m', String(maxMatches + 1)];
+          if (!input.regex) rgArgs.push('-F');
+          if (input.glob) {
+            rgArgs.push('--glob', input.glob);
           }
-          const wsRel = relative(canonicalWorkspaceRoot, fullFile).replace(/\\/g, '/');
-          if (isSensitiveWorkspaceFilePath(wsRel)) continue;
-          const redactedRes = getRedactedFileLine(fullFile, relFile, lineNum);
-          if (redactedRes.kind === 'unreadable') continue;
-          if (formattedHits.length >= maxMatches) {
-            truncated = true;
-            break;
+          // Negative sensitive-file globs MUST follow user `--glob` so user patterns cannot override them.
+          for (const excl of SENSITIVE_RIPGREP_EXCLUDE_GLOBS) {
+            rgArgs.push('--glob', excl);
           }
-          if (redactedRes.kind === 'too-large') {
-            formattedHits.push(`${relFile}:${lineNum}:[skipped: file exceeds redaction read limit]`);
-          } else {
-            formattedHits.push(`${relFile}:${lineNum}:${formatLine(redactedRes.line)}`);
+          rgArgs.push('--', input.query, '.');
+          const res = await runContained(rgArgs, {
+            cwd: target.dir,
+            workspaceRoot: ctx.workspaceRoot,
+            ...(wsRoots.additionalRoots.length > 0 ? { additionalWorkspaceRoots: wsRoots.additionalRoots } : {}),
+            ...(wsRoots.extraRwBinds.length > 0 ? { extraRwBinds: wsRoots.extraRwBinds } : {}),
+            ...(wsRoots.extraRoBinds.length > 0 ? { extraRoBinds: wsRoots.extraRoBinds } : {}),
+            signal: ctx.signal,
+            timeoutMs: 15_000,
+          });
+          if (res.timedOut) {
+            return { ok: false, output: '', error: 'grep search timed out after 15s; narrow `dir` or `glob`.' };
+          }
+          if (res.exitCode >= 2) {
+            return { ok: false, output: '', error: redactLocalText(res.stderr.trim() || `rg failed with exit code ${res.exitCode}`, extraSecrets) };
+          }
+          const rawLines = res.stdout.length > 0 ? res.stdout.split('\n') : [];
+          if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop();
+          for (const rawLine of rawLines) {
+            const nullIdx = rawLine.indexOf('\0');
+            if (nullIdx <= 0) continue;
+            const rawFile = rawLine.slice(0, nullIdx);
+            const rest = rawLine.slice(nullIdx + 1).replace(/\r$/, '');
+            const colonIdx = rest.indexOf(':');
+            if (colonIdx <= 0) continue;
+            const lineNumStr = rest.slice(0, colonIdx);
+            if (!/^\d+$/.test(lineNumStr)) continue;
+            const relFile = rawFile.replace(/^\.\//, '');
+            const lineNum = Number.parseInt(lineNumStr, 10);
+            let fullFile: string;
+            try {
+              fullFile = assertWithinWorkspace(target.dir, relFile);
+              assertWithinWorkspace(target.canonicalRoot, fullFile);
+            } catch {
+              continue;
+            }
+            const wsRel = relative(target.canonicalRoot, fullFile).replace(/\\/g, '/');
+            if (isSensitiveWorkspaceFilePath(wsRel)) continue;
+            const redactedRes = getRedactedFileLine(fullFile, relFile, lineNum);
+            if (redactedRes.kind === 'unreadable') continue;
+            if (formattedHits.length >= maxMatches) {
+              truncated = true;
+              break;
+            }
+            const displayFile = target.prefixFull ? fullFile : relFile;
+            if (redactedRes.kind === 'too-large') {
+              formattedHits.push(`${displayFile}:${lineNum}:[skipped: file exceeds redaction read limit]`);
+            } else {
+              formattedHits.push(`${displayFile}:${lineNum}:${formatLine(redactedRes.line)}`);
+            }
           }
         }
         const body = formattedHits.join('\n') || '(no matches)';
@@ -2016,7 +1781,7 @@ export function createBuiltinCoreTools(options?: {
       const fileGlob = input.glob ? new Bun.Glob(input.glob) : null;
       const hits: string[] = [];
       let truncated = false;
-      const walk = (dir: string): void => {
+      const walk = (baseDir: string, canonRoot: string, dir: string, prefixFull: boolean): void => {
         if (truncated) return;
         let entries: string[];
         try {
@@ -2030,12 +1795,12 @@ export function createBuiltinCoreTools(options?: {
           let st: ReturnType<typeof lstatSync>;
           try { st = lstatSync(full); } catch { continue; }
           if (st.isSymbolicLink()) continue;
-          const wsRel = relative(canonicalWorkspaceRoot, full).replace(/\\/g, '/');
+          const wsRel = relative(canonRoot, full).replace(/\\/g, '/');
           if (st.isDirectory()) {
             if (isSensitiveWorkspaceFilePath(`${wsRel}/_`)) continue;
-            walk(full);
+            walk(baseDir, canonRoot, full, prefixFull);
           } else if (st.isFile() && st.size <= 512 * 1024) {
-            const rel = relative(root, full).replace(/\\/g, '/');
+            const rel = relative(baseDir, full).replace(/\\/g, '/');
             if (isSensitiveWorkspaceFilePath(wsRel)) continue;
             if (fileGlob && !fileGlob.match(rel) && !fileGlob.match(entry)) continue;
             const fileRead = readRegularFileNoFollowBounded(full, 512 * 1024, rel, 'search');
@@ -2043,6 +1808,7 @@ export function createBuiltinCoreTools(options?: {
             // Redact full file preserving line indices BEFORE matching so multi-line PEM/secrets never leak.
             const redactedFile = redactTextPreservingLines(fileRead.bytes.toString('utf8'), extraSecrets);
             const lines = redactedFile.split('\n');
+            const displayFile = prefixFull ? full : rel;
             for (let i = 0; i < lines.length; i += 1) {
               const line = lines[i]!;
               if (matcher ? matcher.test(line) : line.includes(input.query)) {
@@ -2050,13 +1816,16 @@ export function createBuiltinCoreTools(options?: {
                   truncated = true;
                   return;
                 }
-                hits.push(`${rel}:${i + 1}:${formatLine(line)}`);
+                hits.push(`${displayFile}:${i + 1}:${formatLine(line)}`);
               }
             }
           }
         }
       };
-      walk(root);
+      for (const target of searchTargets) {
+        if (truncated) break;
+        walk(target.dir, target.canonicalRoot, target.dir, target.prefixFull);
+      }
       const body = hits.join('\n') || '(no matches)';
       return {
         ok: true,
@@ -2076,6 +1845,7 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Fetching ${safeUrl}`, detail: safeUrl };
     },
     async execute(input, ctx) {
+      assertNoUnconsumedSecretRefs(input, 'fetch tool input');
       const res = await fetchSafePublicText(input.url, { signal: ctx.signal, maxBytes: 128 * 1024, fetchImpl, dnsLookupFn });
       const origin = new URL(res.finalUrl).origin;
       ctx.exposure?.record(ctx.sessionId, 'web', origin);
@@ -2104,6 +1874,7 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Searching web: ${input.query.slice(0, 64)}`, detail: input.query };
     },
     async execute(input, ctx) {
+      assertNoUnconsumedSecretRefs(input, 'web_search tool input');
       const limit = input.maxResults ?? 6;
       const braveKey = lookupSecret('BRAVE_API_KEY') ?? lookupSecret('BRAVE_SEARCH_API_KEY');
       const tavilyKey = lookupSecret('TAVILY_API_KEY');
@@ -2359,10 +2130,17 @@ export function createBuiltinCoreTools(options?: {
       };
     },
     async execute(input, ctx) {
-      const root = input.dir ? assertWithinWorkspace(ctx.workspaceRoot, input.dir) : ctx.workspaceRoot;
+      assertNoUnconsumedSecretRefs(input, 'exec tool input');
+      const wsRoots = resolveWorkspaceRoots(ctx);
+      const scanRoots: Array<{ readonly dir: string; readonly prefixFull: boolean }> = input.dir
+        ? [{ dir: assertWithinAnyWorkspace(wsRoots.allRoots, input.dir).resolvedPath, prefixFull: false }]
+        : wsRoots.allRoots.map((r, i) => ({
+            dir: assertSafeWorkspaceDir(r, 'workspace root'),
+            prefixFull: i > 0,
+          }));
       const maxFiles = input.maxFiles ?? 80;
       const entries: string[] = [];
-      const walk = (dir: string): void => {
+      const walk = (baseDir: string, dir: string, prefixFull: boolean): void => {
         if (entries.length >= maxFiles) return;
         let dirNames: string[];
         try {
@@ -2376,9 +2154,9 @@ export function createBuiltinCoreTools(options?: {
           let st: ReturnType<typeof lstatSync>;
           try { st = lstatSync(full); } catch { continue; }
           if (st.isSymbolicLink()) continue;
-          if (st.isDirectory()) walk(full);
+          if (st.isDirectory()) walk(baseDir, full, prefixFull);
           else if (st.isFile() && st.size <= 256 * 1024 && /\.(?:ts|tsx|js|jsx|rs|py|go)$/.test(name)) {
-            const rel = relative(root, full);
+            const rel = prefixFull ? full : relative(baseDir, full);
             const fileRead = readRegularFileNoFollowBounded(full, 256 * 1024, rel, 'map');
             if (!fileRead.ok) continue;
             const syms = fileRead.bytes
@@ -2393,7 +2171,10 @@ export function createBuiltinCoreTools(options?: {
           }
         }
       };
-      walk(root);
+      for (const scan of scanRoots) {
+        walk(scan.dir, scan.dir, scan.prefixFull);
+        if (entries.length >= maxFiles) break;
+      }
       return { ok: true, output: redactLocalText(entries.join('\n') || '(no source files found)', ctx.secretValuesProvider?.()), summary: `${entries.length} files mapped` };
     },
   };
@@ -2500,7 +2281,12 @@ export function createBuiltinCoreTools(options?: {
         }
         return { ok: true, output: redactLocalText(artRead.bytes.toString('utf8'), ctx.secretValuesProvider?.()), summary: safeName };
       }
-      const written = writeRegularFileSafely(ctx.workspaceRoot, artifactRel, input.content ?? '', {
+      try {
+        resolveMultiWorkspaceTarget(ctx, artifactRel, { requireWritable: true, actionLabel: 'write' });
+      } catch (err) {
+        return { ok: false, output: '', error: err instanceof Error ? err.message : String(err) };
+      }
+      const written = writeRegularFileSafely(ctx, artifactRel, input.content ?? '', {
         displayPath: safeName,
         actionLabel: 'overwrite',
       });
@@ -2563,6 +2349,7 @@ export function createBuiltinCoreTools(options?: {
       }
       const cmd = input.command?.trim();
       if (!cmd) return { ok: false, output: '', error: 'command is required when action="start"' };
+      assertNoUnconsumedSecretRefs(input, 'bg_exec tool input');
       const evictExitedForSession = (sessionId: string): void => {
         sessionState.evictExitedBgProcesses(sessionId);
       };
@@ -2583,6 +2370,7 @@ export function createBuiltinCoreTools(options?: {
           summary: 'containment unavailable',
         };
       }
+      const wsRoots = resolveWorkspaceRoots(ctx);
       const safeWorkspaceRoot = assertSafeWorkspaceDir(ctx.workspaceRoot, 'workspace root');
       const safeCwd = assertWithinWorkspace(safeWorkspaceRoot, '.');
       const id = `bg_${randomUUID().slice(0, 8)}`;
@@ -2594,6 +2382,8 @@ export function createBuiltinCoreTools(options?: {
         wrapped = wrapContainedCommand(resolveShellCommandArgv(cmd), {
           cwd: safeCwd,
           useBubblewrap: true,
+          ...(wsRoots.extraRwBinds.length > 0 ? { extraRwBinds: wsRoots.extraRwBinds } : {}),
+          ...(wsRoots.extraRoBinds.length > 0 ? { extraRoBinds: wsRoots.extraRoBinds } : {}),
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
           privateTmpDir: bgTmpDir,
@@ -2838,7 +2628,7 @@ export function createBuiltinCoreTools(options?: {
     },
   };
 
-  return [
+  const coreTools: CoreToolDefinition[] = [
     readTool as CoreToolDefinition,
     writeTool as CoreToolDefinition,
     editTool as CoreToolDefinition,
@@ -2857,6 +2647,10 @@ export function createBuiltinCoreTools(options?: {
     delegateTool as CoreToolDefinition,
     delegateWaitTool as CoreToolDefinition,
   ];
+  if (options?.secretRefStore) {
+    coreTools.push(createRequestUserSecretTool(options.secretRefStore) as CoreToolDefinition);
+  }
+  return coreTools;
 }
 
 export class ToolRegistry {

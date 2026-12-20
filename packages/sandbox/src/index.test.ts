@@ -294,26 +294,26 @@ describe('@goodvibes/sandbox', () => {
         );
         expect(await fallbackRes.text()).toBe('ok-fallback');
 
-        // 8. Milestone A R3 #12: pre-aborted signal rejects immediately (zero hang)
+        // 8. Pre-aborted signal rejects immediately (zero hang)
         const preAborted = new AbortController();
         preAborted.abort(new Error('already aborted'));
         await expect(
           pinnedHttpRequest(new URL(`http://127.0.0.1:${addr.port}/ok`), '127.0.0.1', { signal: preAborted.signal }),
         ).rejects.toThrow(/aborted/i);
 
-        // 9. Milestone A R3 #12: verifyHomeCustody accepts nonexistent home under /tmp and rejects dangling ancestor symlink
+        // 9. verifyHomeCustody accepts nonexistent home under /tmp and rejects dangling ancestor symlink
         const nonexistentUnderTmp = join(tmpdir(), `gv-nonexistent-home-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
         expect(verifyHomeCustody(nonexistentUnderTmp)).toBeNull();
         const danglingParent = join(dir, 'dangling-ancestor');
         symlinkSync(join(dir, 'missing-target-dir'), danglingParent);
         expect(verifyHomeCustody(join(danglingParent, 'sub', 'home'))).toMatch(/symlink/i);
 
-        // 10. Milestone A R3 #12: dual-stack localhost resolution includes both 127.0.0.1 and ::1
+        // 10. Dual-stack localhost resolution includes both 127.0.0.1 and ::1
         const localRes = await resolveSafeServiceDestination(`http://localhost:${addr.port}`, 'LocalService');
         expect(localRes.addresses).toContain('127.0.0.1');
         expect(localRes.addresses).toContain('::1');
 
-        // 11. Milestone A R3 #12: discoverOpenAiModels & discoverLocalOpenAiRuntimes unit proofs
+        // 11. discoverOpenAiModels & discoverLocalOpenAiRuntimes unit proofs
         const discoveredModels = await discoverOpenAiModels(`http://127.0.0.1:${addr.port}`, {
           fetchImpl: async () => Response.json({ data: [{ id: 'llama3.2:latest' }, { id: 'qwen2.5-coder:7b' }] }),
         });

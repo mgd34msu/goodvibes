@@ -6,6 +6,7 @@ import {
   type DriverSessionOptions,
   type DriverTurnCallbacks,
   type DriverTurnResult,
+  type DriverUsageLimits,
 } from '@goodvibes/driver-core';
 import { concludedAnswer, type JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
@@ -81,14 +82,20 @@ import {
   compactConversationHistory,
   deduplicateToolCallIds,
   failToolCallsFromTruncatedMessage,
+  hydratePriorHistoryInto,
   isAbortLikeError,
+  isCompactionHandoffContent,
+  isSyntheticUserMessage,
   isTruncatedStopReason,
   lookupCredentialAsync,
   MAX_COMPLETION_REPAIR_ROUNDS,
   parseLocalEnvEndpoints,
   parseProviderModel,
   providerCostOrFallback,
+  raceHookWithAbort,
+  resolvePostCompactionTurnBookmark as resolvePostCompactionTurnBookmarkInHistory,
   stripProviderPrefix,
+  withResponseHeaderObserver,
   type ConversationMessage,
   type FetchLike,
   type NativeDriverSession,
@@ -96,6 +103,13 @@ import {
   type NativeProviderEndpoint,
   type ParsedLlmResponse,
 } from './wire-shared.ts';
+import {
+  bindEndpointPoolCredential,
+  CredentialPoolManager,
+  rotateEndpointPoolSlot,
+  type RotateEndpointPoolSlotResult,
+} from './credential-pool.ts';
+import { HeaderRateLimitTracker } from './usage-probe.ts';
 import { callOpenAiCompatible } from './wire-openai-chat.ts';
 import { callOpenAiResponses } from './wire-openai-responses.ts';
 import { callAnthropic } from './wire-anthropic.ts';
@@ -127,6 +141,8 @@ export * from './routing-batteries.ts';
 export * from './prompt-cache.ts';
 export * from './retry.ts';
 export * from './tool-batch.ts';
+export * from './usage-probe.ts';
+export * from './credential-pool.ts';
 export {
   compactConversationHistory,
   defaultResolveEndpoint,
@@ -176,6 +192,8 @@ export interface NativeDriverOptions {
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly secretWriter?: ((key: string, value: string) => void) | undefined;
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+  /** Optional per-provider multi-credential rotation pool with sticky session affinity. */
+  readonly credentialPool?: CredentialPoolManager | undefined;
   /** Require OS sandbox containment fail-closed on tool execution (e.g. from ManagedPolicy). */
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly fetchImpl?: FetchLike | undefined;
@@ -228,26 +246,6 @@ export interface NativeDriverOptions {
   }) => Promise<void> | void) | undefined;
 }
 
-async function raceHookWithAbort<T>(
-  promise: Promise<T>,
-  signal: AbortSignal,
-): Promise<{ readonly aborted: true } | { readonly aborted: false; readonly value: T }> {
-  void promise.catch(() => {});
-  if (signal.aborted) return { aborted: true };
-  let onAbort: (() => void) | undefined;
-  const abortPromise = new Promise<{ readonly aborted: true }>((resolve) => {
-    onAbort = () => resolve({ aborted: true });
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-  const valuePromise = promise.then((value) => ({ aborted: false as const, value }));
-  void valuePromise.catch(() => {});
-  try {
-    return await Promise.race([valuePromise, abortPromise]);
-  } finally {
-    if (onAbort) signal.removeEventListener('abort', onAbort);
-  }
-}
-
 export class NativeAgentDriver implements AgentDriver {
   readonly id = 'native' as const;
   readonly displayName = 'GoodVibes Native';
@@ -256,7 +254,7 @@ export class NativeAgentDriver implements AgentDriver {
     tools: true,
     steer: true,
     rollback: true,
-    usageProbe: false,
+    usageProbe: true,
   } as const;
 
   readonly providerHealth: ProviderHealthTracker;
@@ -265,6 +263,8 @@ export class NativeAgentDriver implements AgentDriver {
   readonly modelCatalog: ModelCatalogService;
   readonly cacheHits = new CacheHitTracker();
   readonly geminiCache: GeminiExplicitCacheManager;
+  readonly rateLimitTracker = new HeaderRateLimitTracker();
+  readonly credentialPool?: CredentialPoolManager | undefined;
   private readonly vertexAuth: GoogleVertexAuthManager;
   private readonly codexAuth: OpenAiCodexAuthManager;
   private readonly copilotAuth: GitHubCopilotSessionManager;
@@ -274,19 +274,28 @@ export class NativeAgentDriver implements AgentDriver {
   private promptCacheWarmingBudgetAlertUsd: number | undefined;
 
   constructor(private readonly options: NativeDriverOptions) {
+    this.credentialPool = options.credentialPool;
     this.providerHealth = new ProviderHealthTracker({
-      secretValuesProvider: options.secretValuesProvider,
+      secretValuesProvider: () => this.getEffectiveSecretValues(),
     });
     this.promptCacheWarmingBudgetAlertUsd = options.promptCacheWarmingBudgetAlertUsd;
     this.geminiCache = new GeminiExplicitCacheManager({
       ...(options.dnsLookupFn ? { dnsLookupFn: options.dnsLookupFn } : {}),
     });
+    if (this.credentialPool) {
+      this.credentialPool.addRotationListener((_sid, providerId, _oldSlot, _newSlot, oldSecret) => {
+        if (providerId === 'google' || providerId === 'gemini') {
+          if (oldSecret) this.geminiCache.invalidateByApiKey(oldSecret);
+          else this.geminiCache.clear();
+        }
+      });
+    }
     this.contextWindows = new ContextWindowRegistry({
       persistPath: options.contextWindowOverridesPath,
     });
     this.compactionSnapshots = new CompactionSnapshotStore({
       snapshotDir: options.compactionSnapshotDir,
-      secretValuesProvider: options.secretValuesProvider,
+      secretValuesProvider: () => this.getEffectiveSecretValues(),
     });
     this.modelCatalog = new ModelCatalogService({
       cacheDir: options.modelCatalogCacheDir,
@@ -335,24 +344,38 @@ export class NativeAgentDriver implements AgentDriver {
     void this.geminiCache.dispose().catch(() => {});
   }
 
-  /** Stop and evict a live in-memory session by `sessionId` (e.g. after compaction/rewind/restore). */
+  private getEffectiveSecretValues(): readonly string[] {
+    const base = this.options.secretValuesProvider?.() ?? [];
+    const pool = this.credentialPool?.getAllPoolSecretValues() ?? [];
+    return pool.length > 0 ? [...base, ...pool] : base;
+  }
+
+  /** Return live header-derived provider rate-limit usage limits. */
+  async probeUsage(options?: { readonly profileId?: string | undefined; readonly providerId?: string | undefined }): Promise<DriverUsageLimits> {
+    return this.rateLimitTracker.toDriverUsageLimits(options?.providerId ? { providerId: options.providerId } : undefined);
+  }
+
+  /** Stop and evict a live in-memory session by `sessionId`. */
   async evictSession(sessionId: string): Promise<boolean> {
     const existing = this.activeSessions.get(sessionId);
+    this.credentialPool?.clearSessionAffinity(sessionId);
     if (!existing) return false;
     this.activeSessions.delete(sessionId);
     await existing.stop();
     return true;
   }
 
-  /** Replace a live in-memory session's non-system history and clear its pending context edits. */
-  resetSessionHistory(
-    sessionId: string,
-    priorMessages: readonly NativePriorHistoryMessage[] = [],
-  ): boolean {
+  /** Replace a live session's history and invalidate CompactionManager/context edits. */
+  resetSessionHistory(sessionId: string, priorMessages: readonly NativePriorHistoryMessage[] = []): boolean {
     const existing = this.activeSessions.get(sessionId);
     if (!existing?.replaceHistory) return false;
     existing.replaceHistory(priorMessages);
     return true;
+  }
+
+  /** Alias for `resetSessionHistory` on branch switch / post-restart resume. */
+  rebuildSessionHistory(sessionId: string, priorMessages: readonly NativePriorHistoryMessage[] = []): boolean {
+    return this.resetSessionHistory(sessionId, priorMessages);
   }
 
   /** Clear active in-memory context edits on a live session (e.g. after checkpoint restore). */
@@ -415,7 +438,7 @@ export class NativeAgentDriver implements AgentDriver {
       candidateModel: input.candidateModel,
       taskSummary: input.taskSummary,
       judgmentPort: this.resolveJudgmentPort(),
-      secretValuesProvider: this.options.secretValuesProvider,
+      secretValuesProvider: () => this.getEffectiveSecretValues(),
       signal: input.signal,
     });
   }
@@ -433,7 +456,7 @@ export class NativeAgentDriver implements AgentDriver {
       prompt: input.prompt,
       defaultTier: input.defaultTier,
       judgmentPort: this.resolveJudgmentPort(),
-      secretValuesProvider: this.options.secretValuesProvider,
+      secretValuesProvider: () => this.getEffectiveSecretValues(),
       signal: input.signal,
     });
   }
@@ -451,7 +474,7 @@ export class NativeAgentDriver implements AgentDriver {
       status: input.status,
       body: input.body,
       judgmentPort: this.resolveJudgmentPort(),
-      secretValuesProvider: this.options.secretValuesProvider,
+      secretValuesProvider: () => this.getEffectiveSecretValues(),
       signal: input.signal,
     });
   }
@@ -558,73 +581,6 @@ export class NativeAgentDriver implements AgentDriver {
     let currentResolvedModel = activeModel;
     let reasoningEffort = sessionOpts.reasoningEffort;
     const nextMessageId = (): string => `msg_${randomUUID().slice(0, 12)}`;
-    const hydratePriorHistoryInto = (
-      target: ConversationMessage[],
-      priorHistory: readonly NativePriorHistoryMessage[],
-    ): void => {
-      for (let i = 0; i < priorHistory.length; i += 1) {
-        const msg = priorHistory[i]!;
-        const preservedId = typeof msg.id === 'string' && msg.id.trim().length > 0
-          ? msg.id.trim()
-          : `hist_${i}_${randomUUID().slice(0, 8)}`;
-        const attachmentsField = msg.attachments && msg.attachments.length > 0
-          ? { attachments: msg.attachments }
-          : {};
-        if (
-          msg.role === 'assistant'
-          && msg.tools
-          && msg.tools.length > 0
-          && (!msg.toolCalls || msg.toolCalls.length === 0)
-        ) {
-          const hasFinalText = msg.content.trim().length > 0;
-          const hasAttachments = Boolean(msg.attachments && msg.attachments.length > 0);
-          const hasFinalAssistantMessage = hasFinalText || hasAttachments;
-          target.push({
-            id: hasFinalAssistantMessage ? `${preservedId}_tools` : preservedId,
-            turnMessageId: preservedId,
-            role: 'assistant',
-            content: '',
-            toolCalls: msg.tools.map((t) => ({
-              id: t.callId,
-              name: t.toolName,
-              arguments: t.arguments ?? '{}',
-            })),
-          });
-          for (const t of msg.tools) {
-            const isErr = t.status === 'error' || t.status === 'cancelled' || Boolean(t.error);
-            target.push({
-              id: `tool_${t.callId}`,
-              turnMessageId: preservedId,
-              role: 'tool',
-              toolCallId: t.callId,
-              toolName: t.toolName,
-              content: t.error ?? t.detail ?? t.label ?? '',
-              ...(isErr ? { isError: true } : {}),
-            });
-          }
-          if (hasFinalAssistantMessage) {
-            target.push({
-              id: preservedId,
-              turnMessageId: preservedId,
-              role: 'assistant',
-              content: msg.content,
-              ...attachmentsField,
-            });
-          }
-          continue;
-        }
-        target.push({
-          id: preservedId,
-          role: msg.role,
-          content: msg.content,
-          ...attachmentsField,
-          ...(msg.toolCallId !== undefined ? { toolCallId: msg.toolCallId } : {}),
-          ...(msg.toolName !== undefined ? { toolName: msg.toolName } : {}),
-          ...(msg.toolCalls && msg.toolCalls.length > 0 ? { toolCalls: msg.toolCalls } : {}),
-          ...(msg.isError !== undefined ? { isError: msg.isError } : {}),
-        });
-      }
-    };
     const listDirectWireTools = (): CoreToolDefinition[] =>
       this.options.tools.list().filter((t) => t.exposure !== 'codemode');
     const history: ConversationMessage[] = [];
@@ -643,10 +599,6 @@ export class NativeAgentDriver implements AgentDriver {
       readonly lastToolNames: readonly string[];
       readonly pinnedCount: number;
     }> = [];
-    const isSyntheticUserMessage = (m: ConversationMessage): boolean =>
-      m.content.startsWith('[Tool Loadout Update]')
-      || m.content.startsWith('[Steer]: ')
-      || m.content.startsWith('[Completion Repair]');
     const seedHydratedTurnBookmarks = (): void => {
       turnBookmarks.length = 0;
       turnToolSnapshots.length = 0;
@@ -674,11 +626,19 @@ export class NativeAgentDriver implements AgentDriver {
     const errorBreaker = new ConsecutiveErrorBreaker();
     const sessionCacheHits = new CacheHitTracker();
     let sessionSpendUsd = 0;
+    const effectiveSecretsProvider = (): readonly string[] => this.getEffectiveSecretValues();
+    const bindPoolCredential = (mdl: string, rawEp: NativeProviderEndpoint, customIds: ReadonlySet<string>) =>
+      bindEndpointPoolCredential(
+        this.credentialPool,
+        sessionOpts.sessionId,
+        normalizeHealthProviderKey(parseProviderModel(mdl, customIds).provider ?? rawEp.kind),
+        rawEp,
+      );
     const compactionManager = new CompactionManager({
       sessionId: sessionOpts.sessionId,
       contextWindow: () => this.contextWindows.resolve(currentResolvedModel).tokens,
       snapshotStore: this.compactionSnapshots,
-      secretValuesProvider: this.options.secretValuesProvider,
+      secretValuesProvider: effectiveSecretsProvider,
     });
     const cumulativeTracked = extractCumulativeTrackedFiles(history as readonly CompactableMessage[]);
     const trackedReadFiles = new Set<string>(cumulativeTracked.read);
@@ -729,15 +689,15 @@ export class NativeAgentDriver implements AgentDriver {
         // Fail closed (never fall back to stale `initial.ep` or post to an unauthenticated endpoint
         // after credentials are deleted/revoked).
         const resolvedFresh = await this.resolveLiveEndpoint(mdl, env, fetchImpl, warmSignal).catch(() => undefined);
-        const freshEp = resolvedFresh?.ep;
+        const warmCustomIds = this.getCustomProviderIds();
+        const boundWarm = resolvedFresh ? bindPoolCredential(mdl, resolvedFresh.ep, warmCustomIds) : undefined;
+        const freshEp = boundWarm?.ep;
+        const warmSlotId = boundWarm?.slotId;
         if (!freshEp || warmSignal.aborted || closed || turnInFlight || currentAbort !== null || lastWarmEndpoint !== initial) {
           return { cacheHit: false };
         }
         const isWarmEndpointReady =
-          Boolean(freshEp.apiKey)
-          || Boolean(freshEp.awsSigV4)
-          || Boolean(freshEp.localOnly)
-          || Boolean(resolvedFresh?.fromCustomResolver);
+          Boolean(freshEp.apiKey) || Boolean(freshEp.awsSigV4) || Boolean(freshEp.localOnly) || Boolean(resolvedFresh?.fromCustomResolver);
         if (!isWarmEndpointReady) return { cacheHit: false };
         const ep = freshEp;
         if (ep.kind !== 'anthropic') return { cacheHit: false };
@@ -749,6 +709,8 @@ export class NativeAgentDriver implements AgentDriver {
         const warmMessages: ConversationMessage[] = tailMsg?.role === 'assistant'
           ? [...projectedWarmHistory, { role: 'user', content: '[cache-keepalive]' }]
           : [...projectedWarmHistory];
+        const warmProv = parseProviderModel(mdl, warmCustomIds).provider ?? ep.kind;
+        const warmProvKey = normalizeHealthProviderKey(warmProv);
         try {
           const warmRes = await callAnthropic(
             ep,
@@ -760,19 +722,18 @@ export class NativeAgentDriver implements AgentDriver {
             fetchImpl,
             undefined,
             { maxRetries: 0, baseDelayMs: 50 },
-            {
-              config: this.options.cacheConfig,
-              providerId: parseProviderModel(mdl, this.getCustomProviderIds()).provider ?? ep.kind,
-              maxTokensOverride: 1,
-              customProviderIds: this.getCustomProviderIds(),
-            },
-            this.options.secretValuesProvider?.(),
+            { config: this.options.cacheConfig, providerId: warmProv, maxTokensOverride: 1, customProviderIds: warmCustomIds },
+            this.getEffectiveSecretValues(),
           );
+          if (warmSlotId) this.credentialPool?.recordSuccess(warmProvKey, warmSlotId);
           if (warmRes.usage?.costUsd !== undefined) {
             sessionSpendUsd += warmRes.usage.costUsd;
           }
           return { cacheHit: (warmRes.usage?.cacheReadTokens ?? 0) > 0 };
-        } catch {
+        } catch (warmErr) {
+          if (warmSlotId && warmErr instanceof ProviderHttpError) {
+            this.credentialPool?.rotateOnFailure({ sessionId: sessionOpts.sessionId, providerId: warmProvKey, failedSlotId: warmSlotId, statusCode: warmErr.statusCode, retryAfterMs: warmErr.retryAfterMs, errorMessage: warmErr.message });
+          }
           return { cacheHit: false };
         }
       },
@@ -829,47 +790,9 @@ export class NativeAgentDriver implements AgentDriver {
           typeof callbacks.userMessageId === 'string' && callbacks.userMessageId.trim().length > 0
             ? callbacks.userMessageId.trim()
             : nextMessageId();
-        const isCompactionHandoff = (content: string): boolean =>
-          content.startsWith(COMPACTION_HANDOFF_HEADER) || content.startsWith('Earlier conversation summary');
-        const resolvePostCompactionTurnBookmark = (): { readonly index: number; readonly foldedIntoHandoff: boolean } => {
-          // 1. Exact userMessageId match first — never confuse an earlier committed turn that shares a
-          //    common daemon-prepended prefix (e.g. `[Turn Recall — Memory & Knowledge]` or `[Triggered Active Skills`).
-          for (let i = history.length - 1; i >= 0; i -= 1) {
-            const m = history[i]!;
-            if (m.role === 'user' && m.id === turnUserMessageId) {
-              return { index: i, foldedIntoHandoff: false };
-            }
-          }
-          // 2. Only fall back to exact content match for legacy id-less user messages (never match against a distinct m.id).
-          for (let i = history.length - 1; i >= 0; i -= 1) {
-            const m = history[i]!;
-            if (m.role !== 'user' || m.id !== undefined || isCompactionHandoff(m.content) || isSyntheticUserMessage(m)) continue;
-            if (m.content === prompt || (prompt === '' && m.content === '[media omitted]')) {
-              return { index: i, foldedIntoHandoff: false };
-            }
-          }
-          // Oversized current prompt was folded into the compaction handoff summary message:
-          // prefer the last compaction handoff user message so trailing synthetic messages
-          // (`[Tool Loadout Update]`, `[Steer]`, `[Completion Repair]`) never steal the anchor.
-          for (let i = history.length - 1; i >= 0; i -= 1) {
-            const m = history[i]!;
-            if (m.role === 'user' && isCompactionHandoff(m.content)) {
-              return { index: i, foldedIntoHandoff: true };
-            }
-          }
-          for (let i = history.length - 1; i >= 0; i -= 1) {
-            const m = history[i]!;
-            if (m.role === 'user' && !isSyntheticUserMessage(m)) {
-              return { index: i, foldedIntoHandoff: true };
-            }
-          }
-          for (let i = history.length - 1; i >= 0; i -= 1) {
-            if (history[i]!.role === 'user') {
-              return { index: i, foldedIntoHandoff: true };
-            }
-          }
-          return { index: -1, foldedIntoHandoff: false };
-        };
+        const isCompactionHandoff = (content: string): boolean => isCompactionHandoffContent(content, COMPACTION_HANDOFF_HEADER);
+        const resolvePostCompactionTurnBookmark = (): { readonly index: number; readonly foldedIntoHandoff: boolean } =>
+          resolvePostCompactionTurnBookmarkInHistory(history, turnUserMessageId, prompt, COMPACTION_HANDOFF_HEADER);
         const resetBookmarksAfterCompaction = (
           preCompactState?: {
             readonly history: readonly ConversationMessage[];
@@ -1069,8 +992,9 @@ export class NativeAgentDriver implements AgentDriver {
         };
         let resolvedModel = activeModel;
         let endpoint: NativeProviderEndpoint | undefined;
-        let firstReadyIncapable: { ep: NativeProviderEndpoint; model: string } | undefined;
-        let firstUnhealthyReady: { ep: NativeProviderEndpoint; model: string } | undefined;
+        let activePoolSlotId: string | undefined;
+        let firstReadyIncapable: { ep: NativeProviderEndpoint; model: string; slotId?: string | undefined } | undefined;
+        let firstUnhealthyReady: { ep: NativeProviderEndpoint; model: string; slotId?: string | undefined } | undefined;
         let firstUnauthenticated: { ep: NativeProviderEndpoint; model: string; spec?: BuiltinProviderSpec | undefined } | undefined;
         let firstEndpointError: unknown;
         for (const cand of candidateModels) {
@@ -1086,9 +1010,10 @@ export class NativeAgentDriver implements AgentDriver {
             continue;
           }
           if (!resolved) continue;
-          const { ep, fromCustomResolver } = resolved;
+          const { ep: rawEp, fromCustomResolver } = resolved;
           const candCustomProviders = this.loadCustomProviders();
           const candCustomIds = new Set(candCustomProviders.map((p) => p.id.toLowerCase()));
+          const { ep, slotId: candSlotId } = bindPoolCredential(cand, rawEp, candCustomIds);
           const candPrefix = parseProviderModel(cand, candCustomIds).provider ?? '';
           const spec = BUILTIN_PROVIDER_MAP.get(candPrefix) ?? candCustomProviders.find((p) => p.id.toLowerCase() === candPrefix);
           const isReady = Boolean(ep.apiKey) || Boolean(ep.awsSigV4) || fromCustomResolver || Boolean(spec?.localOnly) || ep.kind === 'ollama';
@@ -1099,19 +1024,20 @@ export class NativeAgentDriver implements AgentDriver {
               if (judgeReadiness) {
                 const readiness = await this.evaluateModelReadiness({
                   candidateModel: buildReadinessCandidate(cand),
-                  taskSummary: redactLocalText(prompt, this.options.secretValuesProvider?.()).slice(0, 600),
+                  taskSummary: redactLocalText(prompt, this.getEffectiveSecretValues()).slice(0, 600),
                   signal: localAbort.signal,
                 });
                 if (!readiness.capable) {
-                  if (!firstReadyIncapable) firstReadyIncapable = { ep, model: cand };
+                  if (!firstReadyIncapable) firstReadyIncapable = { ep, model: cand, slotId: candSlotId };
                   continue;
                 }
               }
               endpoint = ep;
               resolvedModel = cand;
+              activePoolSlotId = candSlotId;
               break;
             }
-            if (!firstUnhealthyReady) firstUnhealthyReady = { ep, model: cand };
+            if (!firstUnhealthyReady) firstUnhealthyReady = { ep, model: cand, slotId: candSlotId };
             continue;
           }
           if (!firstUnauthenticated) firstUnauthenticated = { ep, model: cand, spec };
@@ -1123,10 +1049,12 @@ export class NativeAgentDriver implements AgentDriver {
         if (!endpoint && firstReadyIncapable) {
           endpoint = firstReadyIncapable.ep;
           resolvedModel = firstReadyIncapable.model;
+          activePoolSlotId = firstReadyIncapable.slotId;
         }
         if (!endpoint && firstUnhealthyReady) {
           endpoint = firstUnhealthyReady.ep;
           resolvedModel = firstUnhealthyReady.model;
+          activePoolSlotId = firstUnhealthyReady.slotId;
         }
         if (!endpoint && firstUnauthenticated) {
           rollbackPendingUserTurn();
@@ -1278,39 +1206,76 @@ export class NativeAgentDriver implements AgentDriver {
             readonly noCacheWrite?: boolean | undefined;
             readonly canRetry?: (() => boolean) | undefined;
             readonly signal?: AbortSignal | undefined;
+            readonly slotId?: string | undefined;
           },
         ): Promise<ParsedLlmResponse> => {
           const customProviderIds = this.getCustomProviderIds();
           const provId = parseProviderModel(mdl, customProviderIds).provider ?? ep.kind;
-          const extraSecrets = this.options.secretValuesProvider?.();
-          const effectiveRetryOpts = extra?.canRetry ? { ...retryOpts, canRetry: extra.canRetry } : retryOpts;
+          const normProvId = normalizeHealthProviderKey(provId);
+          const extraSecrets = this.getEffectiveSecretValues();
+          const canRotateSlot = Boolean(
+            extra?.slotId && this.credentialPool?.hasAlternateHealthySlot(normProvId, extra.slotId),
+          );
+          const baseRetry = canRotateSlot ? { ...retryOpts, maxRetries: 0 } : retryOpts;
+          const effectiveRetryOpts = extra?.canRetry ? { ...baseRetry, canRetry: extra.canRetry } : baseRetry;
           const callSignal = extra?.signal ?? localAbort.signal;
           const epWithSession: NativeProviderEndpoint = ep.kind === 'openai-responses'
             ? { ...ep, headers: { ...(ep.headers ?? {}), session_id: sessionOpts.sessionId } }
             : ep;
-          if (epWithSession.kind === 'anthropic') {
-            return callAnthropic(
-              epWithSession,
-              mdl,
-              msgs,
-              toolList,
-              cbs,
-              callSignal,
-              fetchImpl,
-              reasoningEffort,
-              effectiveRetryOpts,
-              {
-                config: this.options.cacheConfig,
-                recentCacheHitRate: sessionCacheHits.getMetrics().turnsRecorded > 0 ? sessionCacheHits.getHitRate() : undefined,
-                noCacheWrite: extra?.noCacheWrite,
-                providerId: provId,
+          const runWireCall = (): Promise<ParsedLlmResponse> => {
+            if (epWithSession.kind === 'anthropic') {
+              return callAnthropic(
+                epWithSession,
+                mdl,
+                msgs,
+                toolList,
+                cbs,
+                callSignal,
+                fetchImpl,
+                reasoningEffort,
+                effectiveRetryOpts,
+                {
+                  config: this.options.cacheConfig,
+                  recentCacheHitRate: sessionCacheHits.getMetrics().turnsRecorded > 0 ? sessionCacheHits.getHitRate() : undefined,
+                  noCacheWrite: extra?.noCacheWrite,
+                  providerId: provId,
+                  customProviderIds,
+                },
+                extraSecrets,
+              );
+            }
+            if (epWithSession.kind === 'google') {
+              return callGemini(
+                epWithSession,
+                mdl,
+                msgs,
+                toolList,
+                cbs,
+                callSignal,
+                fetchImpl,
+                reasoningEffort,
+                effectiveRetryOpts,
+                extra?.noCacheWrite ? undefined : this.geminiCache,
+                extraSecrets,
                 customProviderIds,
-              },
-              extraSecrets,
-            );
-          }
-          if (epWithSession.kind === 'google') {
-            return callGemini(
+              );
+            }
+            if (epWithSession.kind === 'openai-responses') {
+              return callOpenAiResponses(
+                epWithSession,
+                mdl,
+                msgs,
+                toolList,
+                cbs,
+                callSignal,
+                fetchImpl,
+                reasoningEffort,
+                effectiveRetryOpts,
+                { noCacheWrite: extra?.noCacheWrite, customProviderIds },
+                extraSecrets,
+              );
+            }
+            return callOpenAiCompatible(
               epWithSession,
               mdl,
               msgs,
@@ -1320,40 +1285,22 @@ export class NativeAgentDriver implements AgentDriver {
               fetchImpl,
               reasoningEffort,
               effectiveRetryOpts,
-              extra?.noCacheWrite ? undefined : this.geminiCache,
-              extraSecrets,
-              customProviderIds,
-            );
-          }
-          if (epWithSession.kind === 'openai-responses') {
-            return callOpenAiResponses(
-              epWithSession,
-              mdl,
-              msgs,
-              toolList,
-              cbs,
-              callSignal,
-              fetchImpl,
-              reasoningEffort,
-              effectiveRetryOpts,
-              { noCacheWrite: extra?.noCacheWrite, customProviderIds },
+              { noCacheWrite: extra?.noCacheWrite, sessionId: sessionOpts.sessionId, providerId: provId, customProviderIds },
               extraSecrets,
             );
-          }
-          return callOpenAiCompatible(
-            epWithSession,
-            mdl,
-            msgs,
-            toolList,
-            cbs,
-            callSignal,
-            fetchImpl,
-            reasoningEffort,
-            effectiveRetryOpts,
-            { noCacheWrite: extra?.noCacheWrite, sessionId: sessionOpts.sessionId, providerId: provId, customProviderIds },
-            extraSecrets,
-          );
+          };
+          return withResponseHeaderObserver((headers, status) => {
+            const limits = this.rateLimitTracker.recordResponseHeaders(normProvId, headers, status, extra?.slotId);
+            if (limits) {
+              try { callbacks.onUsageLimitsUpdate?.(limits); } catch { /* isolate observer errors */ }
+            }
+          }, runWireCall);
         };
+
+        const extractPoolHttpFailure = (err: unknown) =>
+          err instanceof ProviderHttpError
+            ? { statusCode: err.statusCode, retryAfterMs: err.retryAfterMs, message: err.message }
+            : null;
 
         for (let round = 0; round < maxRounds; round += 1) {
             let roundContextOverflowRetried = false;
@@ -1463,6 +1410,7 @@ export class NativeAgentDriver implements AgentDriver {
                               { onDelta: () => {} },
                               {
                                 noCacheWrite: true,
+                                slotId: activePoolSlotId,
                                 ...(distillReq.signal ? { signal: distillReq.signal } : {}),
                               },
                             );
@@ -1664,8 +1612,11 @@ export class NativeAgentDriver implements AgentDriver {
             try {
               res = await invokeWithEndpoint(endpoint, resolvedModel, wireHistory, tools, llmCallbacks, {
                 canRetry: () => !deliveredOutput,
+                slotId: activePoolSlotId,
               });
-              this.providerHealth.recordCallOutcome(providerIdFor(resolvedModel, endpoint));
+              const okProv = providerIdFor(resolvedModel, endpoint);
+              if (activePoolSlotId) this.credentialPool?.recordSuccess(okProv, activePoolSlotId);
+              this.providerHealth.recordCallOutcome(okProv);
               errorBreaker.recordSuccess();
             } catch (primaryErr) {
               if (isAbortLikeError(primaryErr, localAbort.signal)) {
@@ -1677,9 +1628,33 @@ export class NativeAgentDriver implements AgentDriver {
               let recoveredFromPrimary: ParsedLlmResponse | undefined;
               let effectivePrimaryErr: unknown = primaryErr;
 
+              // 0. Per-provider credential pool instant rotation on HTTP 429/401/403 BEFORE fallbackModels
+              const primaryRot: RotateEndpointPoolSlotResult<NativeProviderEndpoint, ParsedLlmResponse> = await rotateEndpointPoolSlot({
+                pool: this.credentialPool, sessionId: sessionOpts.sessionId, providerId: primaryProv,
+                slotId: activePoolSlotId, initialEp: endpoint, initialErr: effectivePrimaryErr,
+                signal: localAbort.signal, isOutputDelivered: () => deliveredOutput, extractHttpFailure: extractPoolHttpFailure,
+                invokeEndpoint: (ep, slotId) => invokeWithEndpoint(ep, resolvedModel, wireHistory, tools, llmCallbacks, { canRetry: () => !deliveredOutput, slotId }),
+              });
+              endpoint = primaryRot.ep;
+              activePoolSlotId = primaryRot.slotId;
+              if (primaryRot.recovered) {
+                lastWarmEndpoint = { ep: endpoint, model: resolvedModel };
+                recoveredFromPrimary = primaryRot.recovered;
+                this.providerHealth.recordCallOutcome(primaryProv);
+                errorBreaker.recordSuccess();
+              } else {
+                effectivePrimaryErr = primaryRot.err;
+              }
+              if (localAbort.signal.aborted && !isAbortLikeError(effectivePrimaryErr)) {
+                effectivePrimaryErr = localAbort.signal.reason instanceof Error
+                  ? localAbort.signal.reason
+                  : Object.assign(new Error('Request aborted'), { name: 'AbortError' });
+              }
+
               // 1a. OpenAI Codex 401/403 post-rejection token refresh backstop (single retry)
               if (
-                !deliveredOutput
+                !recoveredFromPrimary
+                && !deliveredOutput
                 && !this.options.resolveEndpoint?.(resolvedModel)
                 && resolvedProvider === 'openai-codex'
                 && primaryErr instanceof ProviderHttpError
@@ -1734,7 +1709,8 @@ export class NativeAgentDriver implements AgentDriver {
                 }
               } else if (
                 // 1b. Anthropic Vertex 401 token invalidation + single refresh retry
-                !deliveredOutput
+                !recoveredFromPrimary
+                && !deliveredOutput
                 && !this.options.resolveEndpoint?.(resolvedModel)
                 && resolvedProvider === 'anthropic-vertex'
                 && primaryErr instanceof ProviderHttpError
@@ -1769,7 +1745,8 @@ export class NativeAgentDriver implements AgentDriver {
                 }
               } else if (
                 // 1c. GitHub Copilot 401 session token invalidation + single refresh retry
-                !deliveredOutput
+                !recoveredFromPrimary
+                && !deliveredOutput
                 && !this.options.resolveEndpoint?.(resolvedModel)
                 && resolvedProvider === 'github-copilot'
                 && primaryErr instanceof ProviderHttpError
@@ -1895,6 +1872,7 @@ export class NativeAgentDriver implements AgentDriver {
                           llmCallbacks,
                           {
                             canRetry: () => !deliveredOutput,
+                            slotId: activePoolSlotId,
                           },
                         );
                       },
@@ -2021,9 +1999,10 @@ export class NativeAgentDriver implements AgentDriver {
                     fallbackErrors.push(`${fbModel}: unconfigured`);
                     continue;
                   }
-                  const { ep: fbEp, fromCustomResolver: fbFromCustomResolver } = fbResolved;
+                  const { ep: rawFbEp, fromCustomResolver: fbFromCustomResolver } = fbResolved;
                   const fbCustomProviders = this.loadCustomProviders();
                   const fbCustomIds = new Set(fbCustomProviders.map((p) => p.id.toLowerCase()));
+                  const { ep: fbEp, slotId: fbSlotId } = bindPoolCredential(fbModel, rawFbEp, fbCustomIds);
                   const fbPrefix = parseProviderModel(fbModel, fbCustomIds).provider ?? '';
                   const fbSpec = BUILTIN_PROVIDER_MAP.get(fbPrefix) ?? fbCustomProviders.find((p) => p.id.toLowerCase() === fbPrefix);
                   const fbReady = Boolean(fbEp.apiKey) || Boolean(fbEp.awsSigV4) || fbFromCustomResolver || Boolean(fbSpec?.localOnly) || fbEp.kind === 'ollama';
@@ -2032,30 +2011,51 @@ export class NativeAgentDriver implements AgentDriver {
                     fallbackErrors.push(`${fbModel}: missing credentials`);
                     continue;
                   }
+                  const fbProv = providerIdFor(fbModel, fbEp);
+                  let activeFbEp = fbEp;
+                  let activeFbSlotId = fbSlotId;
                   try {
-                    recovered = await invokeWithEndpoint(fbEp, fbModel, wireHistory, tools, llmCallbacks, {
+                    recovered = await invokeWithEndpoint(activeFbEp, fbModel, wireHistory, tools, llmCallbacks, {
                       canRetry: () => !deliveredOutput,
+                      slotId: activeFbSlotId,
                     });
-                    endpoint = fbEp;
-                    resolvedModel = fbModel;
-                    currentResolvedModel = fbModel;
-                    lastWarmEndpoint = { ep: fbEp, model: fbModel };
-                    this.providerHealth.recordCallOutcome(providerIdFor(fbModel, fbEp));
-                    errorBreaker.recordSuccess();
-                    break;
-                  } catch (fbErr) {
-                    if (isAbortLikeError(fbErr, localAbort.signal)) {
-                      rollbackPendingUserTurn();
-                      throw fbErr;
+                    if (activeFbSlotId) this.credentialPool?.recordSuccess(fbProv, activeFbSlotId);
+                  } catch (fbInitialErr) {
+                    const fbRot = isAbortLikeError(fbInitialErr, localAbort.signal)
+                      ? { ep: activeFbEp, slotId: activeFbSlotId, err: fbInitialErr }
+                      : await rotateEndpointPoolSlot({
+                          pool: this.credentialPool, sessionId: sessionOpts.sessionId, providerId: fbProv,
+                          slotId: activeFbSlotId, initialEp: activeFbEp, initialErr: fbInitialErr,
+                          signal: localAbort.signal, isOutputDelivered: () => deliveredOutput, extractHttpFailure: extractPoolHttpFailure,
+                          invokeEndpoint: (ep, slotId) => invokeWithEndpoint(ep, fbModel, wireHistory, tools, llmCallbacks, { canRetry: () => !deliveredOutput, slotId }),
+                        });
+                    activeFbEp = fbRot.ep;
+                    activeFbSlotId = fbRot.slotId;
+                    if (fbRot.recovered) {
+                      recovered = fbRot.recovered;
+                    } else {
+                      if (isAbortLikeError(fbRot.err, localAbort.signal)) {
+                        rollbackPendingUserTurn();
+                        throw fbRot.err;
+                      }
+                      failedModelsThisTurn.add(fbModel);
+                      this.providerHealth.recordCallOutcome(fbProv, fbRot.err);
+                      const safeFbMsg = redactLocalText(
+                        fbRot.err instanceof Error ? fbRot.err.message : String(fbRot.err),
+                        this.getEffectiveSecretValues(),
+                      );
+                      fallbackErrors.push(`${fbModel}: ${safeFbMsg}`);
+                      continue;
                     }
-                    failedModelsThisTurn.add(fbModel);
-                    this.providerHealth.recordCallOutcome(providerIdFor(fbModel, fbEp), fbErr);
-                    const safeFbMsg = redactLocalText(
-                      fbErr instanceof Error ? fbErr.message : String(fbErr),
-                      this.options.secretValuesProvider?.(),
-                    );
-                    fallbackErrors.push(`${fbModel}: ${safeFbMsg}`);
                   }
+                  endpoint = activeFbEp;
+                  activePoolSlotId = activeFbSlotId;
+                  resolvedModel = fbModel;
+                  currentResolvedModel = fbModel;
+                  lastWarmEndpoint = { ep: activeFbEp, model: fbModel };
+                  this.providerHealth.recordCallOutcome(fbProv);
+                  errorBreaker.recordSuccess();
+                  break;
                 }
                 if (!recovered) {
                   if (localAbort.signal.aborted) {
@@ -2073,7 +2073,7 @@ export class NativeAgentDriver implements AgentDriver {
                     const remaining = CONSECUTIVE_ERROR_BREAK - errorBreaker.consecutiveErrors;
                     callbacks.onThinkingDelta?.(`[Provider warning: ${errorBreaker.consecutiveErrors} consecutive failures; ${remaining} more will trip the circuit breaker]`);
                   }
-                  const extraSecrets = this.options.secretValuesProvider?.();
+                  const extraSecrets = this.getEffectiveSecretValues();
                   if (fallbackErrors.length > 0) {
                     const baseMsg = redactLocalText(
                       effectivePrimaryErr instanceof Error ? effectivePrimaryErr.message : String(effectivePrimaryErr),
@@ -2252,7 +2252,7 @@ export class NativeAgentDriver implements AgentDriver {
                 && !localAbort.signal.aborted
               ) {
                 try {
-                  const extraSecrets = this.options.secretValuesProvider?.();
+                  const extraSecrets = this.getEffectiveSecretValues();
                   const safePromptForReview = redactLocalText(prompt, extraSecrets).slice(0, 4_000);
                   let checkNeeded = toolsExecutedThisTurn;
                   if (!checkNeeded) {
@@ -2356,24 +2356,15 @@ export class NativeAgentDriver implements AgentDriver {
             toolsExecutedThisTurn = true;
 
             const toolRoundOutcome = await executeToolCallRound({
-              toolCalls: roundToolCalls,
-              tools: this.options.tools,
-              pinnedWireTools,
-              sessionId: sessionOpts.sessionId,
-              cwd: sessionOpts.cwd,
-              maxParallelToolCalls,
-              activeRepairContext,
-              signal: localAbort.signal,
-              callbacks,
-              exposure: this.options.exposure,
-              taintLedger: this.options.taintLedger,
-              judgmentPort: this.options.judgmentPort,
-              secretValuesProvider: this.options.secretValuesProvider,
-              requireOsContainment: this.options.requireOsContainment,
-              history,
-              turnMessageId: turnAssistantMessageId,
-              trackedReadFiles,
-              trackedModifiedFiles,
+              toolCalls: roundToolCalls, tools: this.options.tools, pinnedWireTools,
+              sessionId: sessionOpts.sessionId, cwd: sessionOpts.cwd,
+              additionalWorkspaceRoots: sessionOpts.additionalWorkspaceRoots,
+              readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots,
+              maxParallelToolCalls, activeRepairContext, signal: localAbort.signal, callbacks,
+              exposure: this.options.exposure, taintLedger: this.options.taintLedger,
+              judgmentPort: this.options.judgmentPort, secretValuesProvider: effectiveSecretsProvider,
+              requireOsContainment: this.options.requireOsContainment, history,
+              turnMessageId: turnAssistantMessageId, trackedReadFiles, trackedModifiedFiles,
             });
 
             // Guard against infinite all-failed tool loops (matching main:core/turn-loop.ts)
@@ -2581,6 +2572,7 @@ export class NativeAgentDriver implements AgentDriver {
       stop: async () => {
         closed = true;
         steerQueue.length = 0;
+        this.credentialPool?.clearSessionAffinity(sessionOpts.sessionId);
         if (this.activeSessions.get(sessionOpts.sessionId) === session) {
           this.activeSessions.delete(sessionOpts.sessionId);
         }

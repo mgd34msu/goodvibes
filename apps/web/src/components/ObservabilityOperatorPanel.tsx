@@ -3,6 +3,7 @@ import { Activity, BarChart3, Download, RefreshCw, Send, Sliders } from 'lucide-
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 
@@ -43,25 +44,33 @@ export function ObservabilityOperatorPanel(props: ObservabilityOperatorPanelProp
   const [volumeEnabled, setVolumeEnabled] = useState(true);
   const [volumeWindowHours, setVolumeWindowHours] = useState('24');
 
+  const hostGuard = useHostEpoch(client, undefined, () => {
+    setBusy(false);
+    setResultTitle('');
+    setResultJson('');
+  });
+
   const disabled = !client || !connected || busy;
 
   const runRpc = async (label: string, fn: () => Promise<unknown>, okMsg?: string): Promise<void> => {
     if (!client || !connected || busy) return;
+    const req = hostGuard.capture();
     setBusy(true);
     try {
       const res = await fn();
+      if (!hostGuard.isCurrent(req)) return;
       setResultTitle(label);
       setResultJson(previewJson(res));
       if (okMsg) onNotify?.(okMsg, 'success');
     } catch (err) {
-      if (!isStepUpCancelledError(err)) {
+      if (hostGuard.isCurrent(req) && !isStepUpCancelledError(err)) {
         const msg = errMsg(err);
         setResultTitle(`${label} (error)`);
         setResultJson(msg);
         onNotify?.(msg, 'error');
       }
     } finally {
-      setBusy(false);
+      if (hostGuard.isCurrent(req)) setBusy(false);
     }
   };
 

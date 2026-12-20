@@ -35,13 +35,19 @@ import {
   type PendingStreamingDelta,
   type StreamingDeltaKind,
 } from './delta-coalescer.ts';
+import * as treeDurable from './session-tree-and-durable.ts';
 import {
   AUTONOMY_LEVELS,
   permissionModeToAutonomyLevel,
+  type AcpAgentRecord,
   type ApprovalRecord,
   type AttachmentRecord,
   type AutonomyLevel,
+  type BranchSummaryRecord,
   type CheckpointRecord,
+  type CodemodeJournalEntry,
+  type CodemodeRunRecord,
+  type CodemodeRunStatus,
   type DriverId,
   type DriverStatusRecord,
   type EventEnvelope,
@@ -54,8 +60,11 @@ import {
   type SessionDetailSnapshot,
   type SessionEvent,
   type SessionRecord,
+  type SessionWorkspaceRoot,
   type ShellSnapshot,
   type ToolActivitySummary,
+  type TurnSignalRecord,
+  type TurnSuspensionRecord,
   type TurnUsage,
 } from '@goodvibes/contracts';
 
@@ -120,7 +129,7 @@ export type QueuedMessageWithAttachments = QueuedMessageRecord & {
 
 export type EventSubscriber = (envelope: EventEnvelope) => void;
 
-export class EventSink {
+export class EventSink implements treeDurable.CodemodeJournalStore {
   readonly db: Database;
   readonly journalMode: string;
   readonly synchronousMode: 'FULL' | 'NORMAL';
@@ -458,6 +467,9 @@ export class EventSink {
     const stuckSessions = allSessions.filter(
       (s) => (s.status === 'running' || s.status === 'waiting_approval') && !preservedSessionIds.has(s.id),
     );
+    const suspendedWithStaleTurn = allSessions.filter(
+      (s) => s.status === 'suspended' && s.activeTurnId !== null && !preservedSessionIds.has(s.id),
+    );
     const activeTurnBySession = new Map<string, string | null>(stuckSessions.map((s) => [s.id, s.activeTurnId]));
     const streamingMsgs = this.db.query<
       { id: string; session_id: string; turn_id: string | null; content: string; thinking: string | null },
@@ -502,7 +514,7 @@ export class EventSink {
             // ignore malformed row
           }
         }
-        const refreshed = this.listMessages(m.session_id).find((msg) => msg.id === m.id);
+        const refreshed = this.getMessage(m.id);
         if (refreshed) {
           eventsToCommit.push({
             sessionId: m.session_id,
@@ -537,6 +549,15 @@ export class EventSink {
           },
         });
       }
+    }
+    for (const s of suspendedWithStaleTurn) {
+      eventsToCommit.push({
+        sessionId: s.id,
+        event: {
+          type: 'session.updated',
+          session: { ...s, activeTurnId: null, updatedAt: now },
+        },
+      });
     }
 
     const stuckFleet = this.listFleetNodes().filter(
@@ -787,6 +808,30 @@ export class EventSink {
     }
   }
 
+  /** Async shutdown that awaits readonly worker DB closure before running `PRAGMA wal_checkpoint(TRUNCATE)`. */
+  async closeAsync(workerAckTimeoutMs = 500): Promise<void> {
+    if (this.closed) return;
+    try {
+      this.flushStreamingDeltas();
+    } catch {
+      // Best-effort flush
+    } finally {
+      this.deltaCoalescer.clearTimers();
+      if (this.readWorker) {
+        await this.readWorker.closeAsync(workerAckTimeoutMs);
+      }
+      if (this.journalMode === 'wal') {
+        try {
+          this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        } catch {
+          // Best-effort WAL truncate on close
+        }
+      }
+      this.closed = true;
+      this.db.close();
+    }
+  }
+
   subscribe(fn: EventSubscriber): () => void {
     this.subscribers.add(fn);
     return () => {
@@ -942,6 +987,74 @@ export class EventSink {
     );
   }
 
+  private commitAtomic(
+    build: () => {
+      readonly events: ReadonlyArray<{ readonly sessionId: string; readonly event: SessionEvent }>;
+      readonly afterProjections?: (() => void) | undefined;
+    } | null,
+  ): EventEnvelope[] {
+    if (this.closed) {
+      throw new Error('EventSink is closed');
+    }
+    this.flushStreamingDeltas();
+    const now = Date.now();
+    const committed: EventEnvelope[] = [];
+    const tx = this.db.transaction(() => {
+      const plan = build();
+      if (!plan || plan.events.length === 0) return;
+      const insertEvent = this.db.query(
+        'INSERT INTO events (event_id, ts, session_id, type, payload_json) VALUES (?, ?, ?, ?, ?)',
+      );
+      let lastSeq = 0;
+      for (const entry of plan.events) {
+        const eventId = randomUUID();
+        const sessionId = entry.sessionId ?? inferSessionId(entry.event);
+        const res = insertEvent.run(eventId, now, sessionId ?? null, entry.event.type, JSON.stringify(entry.event));
+        const seq = Number(res.lastInsertRowid);
+        lastSeq = seq;
+        this.applyProjection(entry.event, now);
+        committed.push({ seq, eventId, ts: now, ...(sessionId !== undefined ? { sessionId } : {}), event: entry.event });
+      }
+      plan.afterProjections?.();
+      if (lastSeq > 0) persistLastEventSeqInTx(this.db, lastSeq, now);
+      this.eventsSincePrune += plan.events.length;
+    });
+    tx();
+    if (committed.length === 0) return committed;
+    for (const env of committed) {
+      if (env.event.type === 'session.deleted' || env.event.type === 'session.rewound') {
+        this.purgeSessionDeltaTracking(env.event.sessionId);
+      }
+    }
+    if (this.eventsSincePrune >= 500) {
+      this.eventsSincePrune = 0;
+      try { this.runEventRetentionPass(); } catch { /* best-effort */ }
+    }
+    this.fanoutEnvelopes(committed);
+    return committed;
+  }
+
+  private fanoutEnvelopes(committed: readonly EventEnvelope[]): void {
+    this.fanoutQueue.push(...committed);
+    if (!this.fanningOut) {
+      this.fanningOut = true;
+      try {
+        let head = 0;
+        while (head < this.fanoutQueue.length) {
+          const env = this.fanoutQueue[head]!;
+          head += 1;
+          for (const sub of [...this.subscribers]) {
+            if (!this.subscribers.has(sub)) continue;
+            try { sub(env); } catch { /* isolate subscriber failure */ }
+          }
+        }
+      } finally {
+        this.fanoutQueue.length = 0;
+        this.fanningOut = false;
+      }
+    }
+  }
+
   private commitRaw(
     entries: ReadonlyArray<{ readonly event: SessionEvent; readonly sessionId?: string | undefined }>,
     effects: ReadonlyArray<OutboxEffectInput>,
@@ -1022,30 +1135,26 @@ export class EventSink {
 
     // Deliver committed events in strict monotonic `seq` order even when a subscriber
     // synchronously triggers a nested `commit()` (e.g. `approval.requested` -> `fleet.upserted`).
-    this.fanoutQueue.push(...committed);
-    if (!this.fanningOut) {
-      this.fanningOut = true;
-      try {
-        let head = 0;
-        while (head < this.fanoutQueue.length) {
-          const env = this.fanoutQueue[head]!;
-          head += 1;
-          for (const sub of [...this.subscribers]) {
-            if (!this.subscribers.has(sub)) continue;
-            try {
-              sub(env);
-            } catch {
-              // isolate subscriber failure
-            }
-          }
-        }
-      } finally {
-        this.fanoutQueue.length = 0;
-        this.fanningOut = false;
-      }
-    }
+    this.fanoutEnvelopes(committed);
 
     return committed;
+  }
+
+  private deleteSessionProjections(sessionId: string): void {
+    this.db.query('DELETE FROM sessions WHERE id = ?').run(sessionId);
+    this.db.query('UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?').run(sessionId);
+    this.db.query('DELETE FROM messages WHERE session_id = ?').run(sessionId);
+    this.db.query('DELETE FROM queued_messages WHERE session_id = ?').run(sessionId);
+    this.db.query('DELETE FROM approvals WHERE session_id = ?').run(sessionId);
+    this.db.query('DELETE FROM checkpoints WHERE session_id = ?').run(sessionId);
+    this.db.query('DELETE FROM fleet_nodes WHERE session_id = ?').run(sessionId);
+    this.db.query('DELETE FROM session_exposure WHERE session_id = ?').run(sessionId);
+    this.db.query('DELETE FROM permission_rules WHERE session_id = ?').run(sessionId);
+    this.db.query('DELETE FROM settings WHERE key = ?').run(`session.overrides.${sessionId}`);
+    treeDurable.deleteDurableSessionRowsInDb(this.db, sessionId);
+    this.db.query(
+      'DELETE FROM outbox WHERE session_id = ? OR INSTR(payload_json, ?) > 0',
+    ).run(sessionId, `"sessionId":"${sessionId}"`);
   }
 
   private applyProjection(event: SessionEvent, now: number): void {
@@ -1063,15 +1172,24 @@ export class EventSink {
         `).run(p.id, p.name, p.path, p.defaultBranch ?? null, p.createdAt, p.updatedAt);
         break;
       }
-      case 'project.deleted':
+      case 'project.deleted': {
         this.db.query('DELETE FROM projects WHERE id = ?').run(event.projectId);
+        this.db.query('UPDATE session_workspaces SET project_id = NULL WHERE project_id = ?').run(event.projectId);
+        this.db.query('UPDATE checkpoints SET project_id = NULL WHERE project_id = ?').run(event.projectId);
+        const orphanSessions = this.db.query<{ id: string }, [string]>(
+          'SELECT id FROM sessions WHERE project_id = ?',
+        ).all(event.projectId);
+        for (const s of orphanSessions) {
+          this.deleteSessionProjections(s.id);
+        }
         break;
+      }
       case 'session.created':
       case 'session.updated': {
         const s = event.session;
         this.db.query(`
-          INSERT INTO sessions (id, project_id, parent_session_id, title, driver_id, model, worktree_path, branch_name, status, active_turn_id, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO sessions (id, project_id, parent_session_id, title, driver_id, model, worktree_path, branch_name, active_leaf_id, origin_node_id, lease_fencing_token, status, active_turn_id, last_usage_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
             title = excluded.title,
@@ -1079,50 +1197,38 @@ export class EventSink {
             model = excluded.model,
             worktree_path = excluded.worktree_path,
             branch_name = excluded.branch_name,
+            active_leaf_id = excluded.active_leaf_id,
+            origin_node_id = excluded.origin_node_id,
+            lease_fencing_token = excluded.lease_fencing_token,
             status = excluded.status,
             active_turn_id = excluded.active_turn_id,
+            last_usage_json = COALESCE(excluded.last_usage_json, sessions.last_usage_json),
             updated_at = excluded.updated_at
         `).run(
           s.id, s.projectId, s.parentSessionId ?? null, s.title, s.driverId, s.model ?? null, s.worktreePath ?? null,
-          s.branchName ?? null, s.status, s.activeTurnId, s.createdAt, s.updatedAt,
+          s.branchName ?? null, s.activeLeafId ?? null, s.originNodeId ?? null, s.leaseFencingToken ?? null,
+          s.status, s.activeTurnId, s.lastUsage !== undefined ? JSON.stringify(s.lastUsage) : null,
+          s.createdAt, s.updatedAt,
         );
+        if (s.workspaceRoots !== undefined) {
+          treeDurable.syncSessionWorkspacesInDb(this.db, s.id, s.workspaceRoots);
+        }
         break;
       }
       case 'session.deleted':
-        this.db.query('DELETE FROM sessions WHERE id = ?').run(event.sessionId);
-        this.db.query('DELETE FROM messages WHERE session_id = ?').run(event.sessionId);
-        this.db.query('DELETE FROM queued_messages WHERE session_id = ?').run(event.sessionId);
-        this.db.query('DELETE FROM approvals WHERE session_id = ?').run(event.sessionId);
-        this.db.query('DELETE FROM checkpoints WHERE session_id = ?').run(event.sessionId);
-        this.db.query('DELETE FROM fleet_nodes WHERE session_id = ?').run(event.sessionId);
-        this.db.query('DELETE FROM session_exposure WHERE session_id = ?').run(event.sessionId);
-        this.db.query('DELETE FROM permission_rules WHERE session_id = ?').run(event.sessionId);
-        this.db.query(
-          'DELETE FROM outbox WHERE session_id = ? OR INSTR(payload_json, ?) > 0',
-        ).run(event.sessionId, `"sessionId":"${event.sessionId}"`);
+        this.deleteSessionProjections(event.sessionId);
         break;
-      case 'session.rewound': {
-        if (event.clearAll) {
-          this.db.query('DELETE FROM messages WHERE session_id = ?').run(event.sessionId);
-        } else if (event.upToMessageId) {
-          const anchor = this.db.query<{ created_at: number; rid: number }, [string, string]>(
-            'SELECT created_at, rowid AS rid FROM messages WHERE session_id = ? AND id = ?',
-          ).get(event.sessionId, event.upToMessageId);
-          if (anchor) {
-            this.db.query(
-              'DELETE FROM messages WHERE session_id = ? AND (created_at > ? OR (created_at = ? AND rowid > ?))',
-            ).run(event.sessionId, anchor.created_at, anchor.created_at, anchor.rid);
-          }
-        }
-        this.db.query('UPDATE sessions SET updated_at = ? WHERE id = ?').run(Date.now(), event.sessionId);
+      case 'session.rewound':
+        treeDurable.applySessionRewoundInDb(this.db, event.sessionId, event, now);
         break;
-      }
       case 'message.upserted': {
         const m = event.message;
         this.db.query(`
-          INSERT INTO messages (id, session_id, turn_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
+            parent_id = COALESCE(excluded.parent_id, messages.parent_id),
+            branch_id = COALESCE(excluded.branch_id, messages.branch_id),
             content = excluded.content,
             thinking = COALESCE(excluded.thinking, messages.thinking),
             delivery_state = excluded.delivery_state,
@@ -1130,8 +1236,8 @@ export class EventSink {
             attachments_json = COALESCE(excluded.attachments_json, messages.attachments_json),
             updated_at = excluded.updated_at
         `).run(
-          m.id, m.sessionId, m.turnId ?? null, m.role, m.content, m.thinking ?? null, m.driverId ?? null,
-          m.deliveryState, m.tools ? JSON.stringify(m.tools) : null,
+          m.id, m.sessionId, m.turnId ?? null, m.parentId ?? null, m.branchId ?? null, m.role, m.content,
+          m.thinking ?? null, m.driverId ?? null, m.deliveryState, m.tools ? JSON.stringify(m.tools) : null,
           m.attachments ? JSON.stringify(m.attachments) : null, m.createdAt, m.updatedAt,
         );
         break;
@@ -1157,23 +1263,41 @@ export class EventSink {
         this.db.query('DELETE FROM queued_messages WHERE id = ? AND session_id = ?')
           .run(event.itemId, event.sessionId);
         break;
-      case 'turn.started':
-        this.db.query('UPDATE sessions SET status = ?, active_turn_id = ?, updated_at = ? WHERE id = ? AND status != \'closed\'')
-          .run('running', event.turnId, now, event.sessionId);
+      case 'turn.started': {
+        this.db.query(
+          "UPDATE sessions SET status = ?, active_turn_id = ?, active_leaf_id = CASE WHEN active_leaf_id IS NOT NULL THEN ? ELSE active_leaf_id END, updated_at = ? WHERE id = ? AND status != 'closed'",
+        ).run('running', event.turnId, event.assistantMessageId, now, event.sessionId);
+        const parentExists = event.userMessageId
+          ? Boolean(this.db.query<{ id: string }, [string, string]>(
+              'SELECT id FROM messages WHERE session_id = ? AND id = ?',
+            ).get(event.sessionId, event.userMessageId))
+          : false;
         this.db.query(`
-          INSERT INTO messages (id, session_id, turn_id, role, content, driver_id, delivery_state, tools_json, created_at, updated_at)
-          VALUES (?, ?, ?, 'assistant', '', ?, 'streaming', '[]', ?, ?)
+          INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, driver_id, delivery_state, tools_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, 'assistant', '', ?, 'streaming', '[]', ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             session_id = excluded.session_id,
             turn_id = excluded.turn_id,
+            parent_id = COALESCE(excluded.parent_id, messages.parent_id),
+            branch_id = COALESCE(excluded.branch_id, messages.branch_id),
             role = excluded.role,
             content = excluded.content,
             driver_id = excluded.driver_id,
             delivery_state = excluded.delivery_state,
             tools_json = excluded.tools_json,
             updated_at = excluded.updated_at
-        `).run(event.assistantMessageId, event.sessionId, event.turnId, event.driverId, now, now);
+        `).run(
+          event.assistantMessageId,
+          event.sessionId,
+          event.turnId,
+          parentExists ? event.userMessageId : null,
+          event.branchId ?? null,
+          event.driverId,
+          now,
+          now,
+        );
         break;
+      }
       case 'turn.delta':
         this.db.query("UPDATE messages SET content = content || ?, updated_at = ? WHERE id = ? AND delivery_state = 'streaming'")
           .run(event.delta, now, event.assistantMessageId);
@@ -1271,15 +1395,28 @@ export class EventSink {
       case 'checkpoint.created': {
         const c = event.checkpoint;
         this.db.query(
-          'INSERT OR REPLACE INTO checkpoints (id, session_id, turn_id, ref_name, commit_sha, label, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        ).run(c.id, c.sessionId, c.turnId ?? null, c.refName, c.commitSha, c.label, c.createdAt);
+          'INSERT OR REPLACE INTO checkpoints (id, session_id, turn_id, group_id, repo_path, project_id, ref_name, commit_sha, label, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ).run(c.id, c.sessionId, c.turnId ?? null, c.groupId ?? null, c.repoPath ?? null, c.projectId ?? null, c.refName, c.commitSha, c.label, c.createdAt);
         break;
       }
+      case 'turn.suspended':
+        this.db.query("UPDATE sessions SET status = 'suspended', active_turn_id = NULL, updated_at = ? WHERE id = ? AND status != 'closed'")
+          .run(now, event.sessionId);
+        break;
+      case 'turn.resumed':
+        this.db.query(
+          "UPDATE sessions SET status = CASE WHEN status = 'closed' THEN 'closed' WHEN active_turn_id IS NOT NULL THEN 'running' ELSE 'idle' END, updated_at = ? WHERE id = ?",
+        ).run(now, event.sessionId);
+        break;
+      case 'signal.delivered':
+      case 'secret_prompt.requested':
+      case 'secret_prompt.resolved':
+        break;
       case 'fleet.upserted': {
         const f = event.node;
         this.db.query(`
-          INSERT INTO fleet_nodes (id, parent_id, session_id, kind, driver_id, label, status, is_background_service, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO fleet_nodes (id, parent_id, session_id, kind, driver_id, label, status, is_background_service, host_node_id, remote_session_id, fencing_token, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             parent_id = excluded.parent_id,
             session_id = excluded.session_id,
@@ -1288,10 +1425,15 @@ export class EventSink {
             label = excluded.label,
             status = excluded.status,
             is_background_service = excluded.is_background_service,
+            host_node_id = excluded.host_node_id,
+            remote_session_id = excluded.remote_session_id,
+            fencing_token = excluded.fencing_token,
             updated_at = excluded.updated_at
         `).run(
           f.id, f.parentId ?? null, f.sessionId ?? null, f.kind, f.driverId ?? null,
-          f.label, f.status, f.isBackgroundService ? 1 : 0, f.updatedAt,
+          f.label, f.status, f.isBackgroundService ? 1 : 0,
+          f.hostNodeId ?? null, f.remoteSessionId ?? null, f.fencingToken ?? null,
+          f.updatedAt,
         );
         break;
       }
@@ -1708,54 +1850,15 @@ export class EventSink {
     const trimmed = query.trim();
     const needle = trimmed.toLowerCase();
     if (!needle) return { sessions: this.listSessions().slice(0, clamped), messages: [] };
-    const sessions = this.db.query<
-      {
-        id: string;
-        project_id: string;
-        parent_session_id: string | null;
-        title: string;
-        driver_id: string;
-        model: string | null;
-        worktree_path: string | null;
-        branch_name: string | null;
-        status: string;
-        active_turn_id: string | null;
-        last_usage_json: string | null;
-        created_at: number;
-        updated_at: number;
-      },
-      [string, number]
-    >('SELECT * FROM sessions WHERE INSTR(LOWER(title), ?) > 0 ORDER BY updated_at DESC LIMIT ?').all(needle, clamped).map((r) => ({
-      id: r.id,
-      projectId: r.project_id,
-      ...(r.parent_session_id !== null ? { parentSessionId: r.parent_session_id } : {}),
-      title: r.title,
-      driverId: r.driver_id as SessionRecord['driverId'],
-      ...(r.model !== null ? { model: r.model } : {}),
-      ...(r.worktree_path !== null ? { worktreePath: r.worktree_path } : {}),
-      ...(r.branch_name !== null ? { branchName: r.branch_name } : {}),
-      status: r.status as SessionRecord['status'],
-      activeTurnId: r.active_turn_id,
-      ...(r.last_usage_json !== null ? { lastUsage: JSON.parse(r.last_usage_json) as SessionRecord['lastUsage'] } : {}),
-      createdAt: r.created_at,
-      updatedAt: r.updated_at,
-    }));
+    const sessionRows = this.db.query<RawSessionRow, [string, number]>(
+      'SELECT * FROM sessions WHERE INSTR(LOWER(title), ?) > 0 ORDER BY updated_at DESC LIMIT ?',
+    ).all(needle, clamped);
+    const sessions = sessionRows.map((r) => {
+      const roots = treeDurable.listSessionWorkspacesInDb(this.db, r.id);
+      return rowToSession(r, roots.length > 0 ? roots : undefined);
+    });
 
-    type SearchMsgRow = {
-      id: string;
-      session_id: string;
-      session_title: string;
-      turn_id: string | null;
-      role: string;
-      content: string;
-      thinking: string | null;
-      driver_id: string | null;
-      delivery_state: string;
-      tools_json: string | null;
-      attachments_json: string | null;
-      created_at: number;
-      updated_at: number;
-    };
+    type SearchMsgRow = treeDurable.RawMessageRowWithTree & { readonly session_title: string };
 
     const runFallbackScan = (): SearchMsgRow[] => this.db.query<SearchMsgRow, [string, number]>(`
       SELECT m.*, s.title AS session_title
@@ -1820,99 +1923,25 @@ export class EventSink {
     const messages = msgRows.map((r) => ({
       sessionId: r.session_id,
       sessionTitle: r.session_title,
-      message: {
-        id: r.id,
-        sessionId: r.session_id,
-        ...(r.turn_id !== null ? { turnId: r.turn_id } : {}),
-        role: r.role as MessageRecord['role'],
-        content: r.content,
-        ...(r.thinking !== null ? { thinking: r.thinking } : {}),
-        ...(r.driver_id !== null ? { driverId: r.driver_id as SessionRecord['driverId'] } : {}),
-        deliveryState: r.delivery_state as MessageRecord['deliveryState'],
-        ...(r.tools_json !== null ? { tools: JSON.parse(r.tools_json) as MessageRecord['tools'] } : {}),
-        ...(r.attachments_json !== null ? { attachments: JSON.parse(r.attachments_json) as MessageRecord['attachments'] } : {}),
-        createdAt: r.created_at,
-        updatedAt: r.updated_at,
-      },
+      message: treeDurable.rowToMessageWithTree(r),
     }));
     return { sessions, messages };
   }
 
-  /** Rewind a session's messages by removing all messages strictly after `upToMessageId` (tie-breaking on rowid), or all messages when `upToMessageId` is `null` (`clearAll`). */
+  private get treeDurableBridge(): treeDurable.SessionTreeAndDurableBridge {
+    return {
+      db: this.db,
+      flushStreamingDeltas: () => { this.flushStreamingDeltas(); },
+      purgeSessionDeltaTracking: (sessionId) => { this.purgeSessionDeltaTracking(sessionId); },
+      getSession: (sessionId) => this.getSession(sessionId),
+      commitAtomic: (build) => { this.commitAtomic(build); },
+      getEffectiveSecrets: (secretValues) => this.effectiveRedactionSecrets(secretValues),
+    };
+  }
+
+  /** Rewind a session's messages (tree-aware when branches exist), or clear all messages when `upToMessageId` is `null`. */
   rewindSessionMessages(sessionId: string, upToMessageId: string | null, secretValues?: readonly string[]): number {
-    this.flushStreamingDeltas();
-    let deletedStreaming: Array<{ id: string; turn_id: string | null; content: string; thinking: string | null }>;
-    let removedCount: number;
-    if (upToMessageId !== null) {
-      const anchor = this.db.query<{ created_at: number; rid: number }, [string, string]>(
-        'SELECT created_at, rowid AS rid FROM messages WHERE session_id = ? AND id = ?',
-      ).get(sessionId, upToMessageId);
-      if (!anchor) throw new Error(`Message not found in session: ${upToMessageId}`);
-      deletedStreaming = this.db.query<
-        { id: string; turn_id: string | null; content: string; thinking: string | null },
-        [string, number, number, number]
-      >(
-        "SELECT id, turn_id, content, thinking FROM messages WHERE session_id = ? AND delivery_state = 'streaming' AND (created_at > ? OR (created_at = ? AND rowid > ?))",
-      ).all(sessionId, anchor.created_at, anchor.created_at, anchor.rid);
-      removedCount = this.db.query<{ c: number }, [string, number, number, number]>(
-        'SELECT COUNT(*) AS c FROM messages WHERE session_id = ? AND (created_at > ? OR (created_at = ? AND rowid > ?))',
-      ).get(sessionId, anchor.created_at, anchor.created_at, anchor.rid)?.c ?? 0;
-    } else {
-      const sess = this.getSession(sessionId);
-      if (!sess) throw new Error(`Session not found: ${sessionId}`);
-      deletedStreaming = this.db.query<
-        { id: string; turn_id: string | null; content: string; thinking: string | null },
-        [string]
-      >(
-        "SELECT id, turn_id, content, thinking FROM messages WHERE session_id = ? AND delivery_state = 'streaming'",
-      ).all(sessionId);
-      removedCount = this.db.query<{ c: number }, [string]>(
-        'SELECT COUNT(*) AS c FROM messages WHERE session_id = ?',
-      ).get(sessionId)?.c ?? 0;
-    }
-    this.purgeSessionDeltaTracking(sessionId);
-    // Scrub any split-chunk streaming secrets from WAL delta events BEFORE deleting streaming message rows
-    if (deletedStreaming.length > 0) {
-      const selectDeltaEvents = this.db.query<{ seq: number; payload_json: string }, [string]>(
-        "SELECT seq, payload_json FROM events WHERE session_id = ? AND type IN ('turn.delta', 'turn.thinking_delta')",
-      );
-      const updateEventPayload = this.db.query('UPDATE events SET payload_json = ? WHERE seq = ?');
-      let cachedDeltaRows: Array<{ seq: number; payload_json: string }> | undefined;
-      for (const m of deletedStreaming) {
-        const safeContent = redactLocalText(m.content, secretValues);
-        const safeThinking = m.thinking ? redactLocalText(m.thinking, secretValues) : m.thinking;
-        if (safeContent !== m.content || (m.thinking && safeThinking !== m.thinking)) {
-          if (!cachedDeltaRows) cachedDeltaRows = selectDeltaEvents.all(sessionId);
-          for (const evRow of cachedDeltaRows) {
-            try {
-              const parsed = JSON.parse(evRow.payload_json) as { turnId?: string; assistantMessageId?: string; delta?: string };
-              if (
-                parsed.assistantMessageId === m.id
-                && (!m.turn_id || parsed.turnId === m.turn_id)
-                && typeof parsed.delta === 'string'
-              ) {
-                parsed.delta = '[REDACTED]';
-                updateEventPayload.run(JSON.stringify(parsed), evRow.seq);
-              }
-            } catch {
-              // ignore malformed row
-            }
-          }
-        }
-      }
-    }
-    this.commit([
-      {
-        sessionId,
-        event: {
-          type: 'session.rewound',
-          sessionId,
-          ...(upToMessageId !== null ? { upToMessageId } : { clearAll: true }),
-          removedCount,
-        },
-      },
-    ]);
-    return removedCount;
+    return treeDurable.rewindSessionMessagesWithBridge(this.treeDurableBridge, sessionId, upToMessageId, secretValues);
   }
 
   // -------------------------------------------------------------------------
@@ -2002,51 +2031,37 @@ export class EventSink {
   }
 
   listSessions(): SessionRecord[] {
-    return this.db.query<
-      {
-        id: string; project_id: string; parent_session_id: string | null; title: string; driver_id: string; model: string | null;
-        worktree_path: string | null; branch_name: string | null; status: string;
-        active_turn_id: string | null; last_usage_json: string | null; created_at: number; updated_at: number;
-      },
-      []
-    >('SELECT * FROM sessions ORDER BY updated_at DESC').all().map(rowToSession);
+    const wsBySession = treeDurable.listAllSessionWorkspacesBySessionInDb(this.db);
+    return this.db.query<RawSessionRow, []>('SELECT * FROM sessions ORDER BY updated_at DESC').all().map((r) => rowToSession(r, wsBySession.get(r.id)));
   }
 
   getSession(id: string): SessionRecord | undefined {
-    const row = this.db.query<
-      {
-        id: string; project_id: string; parent_session_id: string | null; title: string; driver_id: string; model: string | null;
-        worktree_path: string | null; branch_name: string | null; status: string;
-        active_turn_id: string | null; last_usage_json: string | null; created_at: number; updated_at: number;
-      },
-      [string]
-    >('SELECT * FROM sessions WHERE id = ?').get(id);
-    return row ? rowToSession(row) : undefined;
+    const row = this.db.query<RawSessionRow, [string]>('SELECT * FROM sessions WHERE id = ?').get(id);
+    if (!row) return undefined;
+    const roots = treeDurable.listSessionWorkspacesInDb(this.db, id);
+    return rowToSession(row, roots.length > 0 ? roots : undefined);
   }
 
   listMessages(sessionId: string): MessageRecord[] {
     this.flushStreamingDeltas();
-    return this.db.query<
-      {
-        id: string; session_id: string; turn_id: string | null; role: string; content: string; thinking: string | null;
-        driver_id: string | null; delivery_state: string; tools_json: string | null; attachments_json: string | null;
-        created_at: number; updated_at: number;
-      },
-      [string]
-    >('SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC').all(sessionId).map((r) => ({
-      id: r.id,
-      sessionId: r.session_id,
-      ...(r.turn_id ? { turnId: r.turn_id } : {}),
-      role: r.role as MessageRecord['role'],
-      content: r.content,
-      ...(r.thinking ? { thinking: r.thinking } : {}),
-      ...(r.driver_id ? { driverId: r.driver_id as DriverId } : {}),
-      deliveryState: r.delivery_state as MessageRecord['deliveryState'],
-      ...(r.tools_json ? { tools: JSON.parse(r.tools_json) as ToolActivitySummary[] } : {}),
-      ...(r.attachments_json ? { attachments: JSON.parse(r.attachments_json) as AttachmentRecord[] } : {}),
-      createdAt: r.created_at,
-      updatedAt: r.updated_at,
-    }));
+    return treeDurable.listMessagesTreeAwareInDb(this.db, sessionId);
+  }
+
+  /** Direct message lookup by ID across all branches (never filtered by `active_leaf_id`). */
+  getMessage(messageId: string): MessageRecord | undefined {
+    this.flushStreamingDeltas();
+    const row = this.db.query<treeDurable.RawMessageRowWithTree, [string]>(
+      'SELECT * FROM messages WHERE id = ?',
+    ).get(messageId);
+    return row ? treeDurable.rowToMessageWithTree(row) : undefined;
+  }
+
+  /** List all active streaming messages in a session across all branches. */
+  listStreamingMessages(sessionId: string): MessageRecord[] {
+    this.flushStreamingDeltas();
+    return this.db.query<treeDurable.RawMessageRowWithTree, [string]>(
+      "SELECT * FROM messages WHERE session_id = ? AND delivery_state = 'streaming' ORDER BY created_at ASC, rowid ASC",
+    ).all(sessionId).map(treeDurable.rowToMessageWithTree);
   }
 
   getQueuedAttachments(itemId: string): AttachmentRecord[] | undefined {
@@ -2122,25 +2137,79 @@ export class EventSink {
   }
 
   listCheckpoints(sessionId: string): CheckpointRecord[] {
-    return this.db.query<
-      { id: string; session_id: string; turn_id: string | null; ref_name: string; commit_sha: string; label: string; created_at: number },
-      [string]
-    >('SELECT * FROM checkpoints WHERE session_id = ? ORDER BY created_at DESC').all(sessionId).map((r) => ({
-      id: r.id,
-      sessionId: r.session_id,
-      ...(r.turn_id ? { turnId: r.turn_id } : {}),
-      refName: r.ref_name,
-      commitSha: r.commit_sha,
-      label: r.label,
-      createdAt: r.created_at,
-    }));
+    return this.db.query<treeDurable.RawCheckpointRowWithGroup, [string]>(
+      'SELECT * FROM checkpoints WHERE session_id = ? ORDER BY created_at DESC',
+    ).all(sessionId).map(treeDurable.rowToCheckpointWithGroup);
   }
+
+  recordCheckpoint(checkpoint: CheckpointRecord): EventEnvelope {
+    return this.commit([{ sessionId: checkpoint.sessionId, event: { type: 'checkpoint.created', checkpoint } }])[0]!;
+  }
+
+  listCheckpointsByGroup(sessionId: string, groupId: string): CheckpointRecord[] { return treeDurable.listCheckpointsByGroupInDb(this.db, sessionId, groupId); }
+  attachSessionWorkspace(sessionId: string, root: Omit<SessionWorkspaceRoot, 'attachedAt'> & { readonly attachedAt?: number | undefined }): SessionWorkspaceRoot { return treeDurable.attachSessionWorkspaceInDb(this.db, sessionId, root); }
+  detachSessionWorkspace(sessionId: string, path: string): boolean { return treeDurable.detachSessionWorkspaceInDb(this.db, sessionId, path); }
+  listSessionWorkspaces(sessionId: string): SessionWorkspaceRoot[] { return treeDurable.listSessionWorkspacesInDb(this.db, sessionId); }
+  deleteSession(sessionId: string, secretValues?: readonly string[]): void {
+    this.flushStreamingDeltas();
+    this.purgeSessionDeltaTracking(sessionId);
+    this.commitAtomic(() => {
+      treeDurable.scrubStreamingDeltasForSessionInDb(this.db, sessionId, this.effectiveRedactionSecrets(secretValues));
+      return { events: [{ sessionId, event: { type: 'session.deleted', sessionId } }] };
+    });
+  }
+
+  private effectiveRedactionSecrets(secretValues?: readonly string[]): readonly string[] | undefined {
+    const providerSecrets = this.secretValuesProvider?.();
+    if (!secretValues?.length) return providerSecrets;
+    if (!providerSecrets?.length) return secretValues;
+    return [...secretValues, ...providerSecrets];
+  }
+
+  suspendTurn(input: treeDurable.SuspendTurnInput): TurnSuspensionRecord { return treeDurable.suspendTurnWithBridge(this.treeDurableBridge, input); }
+  cancelActiveSuspensions(sessionId: string): number {
+    let cancelled = 0;
+    this.commitAtomic(() => {
+      const now = Date.now();
+      cancelled = treeDurable.cancelActiveSuspensionsInDb(this.db, sessionId, now);
+      const sess = this.getSession(sessionId);
+      if (!sess || sess.status !== 'suspended') return null;
+      return {
+        events: [{
+          sessionId,
+          event: { type: 'session.updated', session: { ...sess, status: 'idle', activeTurnId: null, updatedAt: now } },
+        }],
+      };
+    });
+    return cancelled;
+  }
+  getActiveSuspension(sessionId: string): TurnSuspensionRecord | undefined { return treeDurable.getActiveSuspensionInDb(this.db, sessionId); }
+  listDueSuspensions(now = Date.now()): TurnSuspensionRecord[] { return treeDurable.listDueSuspensionsInDb(this.db, now); }
+  resumeSuspension(suspensionId: string, opts?: { readonly resumedAt?: number | undefined; readonly resumedBy?: 'timer' | 'signal' | 'manual' | undefined; readonly signalName?: string | undefined }): TurnSuspensionRecord | undefined { return treeDurable.resumeSuspensionWithBridge(this.treeDurableBridge, suspensionId, opts); }
+  recordTurnSignal(input: treeDurable.RecordTurnSignalInput): { readonly signal: TurnSignalRecord; readonly deduplicated: boolean } { return treeDurable.recordTurnSignalWithBridge(this.treeDurableBridge, input); }
+  consumeTurnSignal(sessionId: string, signalName: string, deliveredAt?: number): TurnSignalRecord | undefined { return treeDurable.consumeTurnSignalInDb(this.db, sessionId, signalName, deliveredAt); }
+  createCodemodeRun(input: treeDurable.CreateCodemodeRunInput): CodemodeRunRecord { return treeDurable.createCodemodeRunInDb(this.db, input); }
+  getCodemodeRun(runId: string): CodemodeRunRecord | undefined { return treeDurable.getCodemodeRunInDb(this.db, runId); }
+  appendCodemodeJournalEntry(input: treeDurable.AppendCodemodeJournalEntryInput, secretValues?: readonly string[]): CodemodeJournalEntry { return treeDurable.appendCodemodeJournalEntryInDb(this.db, input, this.effectiveRedactionSecrets(secretValues)); }
+  listCodemodeJournalEntries(runId: string): CodemodeJournalEntry[] { return treeDurable.listCodemodeJournalEntriesInDb(this.db, runId); }
+  completeCodemodeRun(runId: string, status?: Exclude<CodemodeRunStatus, 'running'>, completedAt?: number, sessionId?: string): CodemodeRunRecord | undefined { return treeDurable.completeCodemodeRunInDb(this.db, runId, status, completedAt, sessionId); }
+  appendMessage(input: Omit<MessageRecord, 'createdAt' | 'updatedAt'> & { readonly createdAt?: number | undefined; readonly updatedAt?: number | undefined }): MessageRecord { return treeDurable.appendMessageWithBridge(this.treeDurableBridge, input); }
+  getSessionTree(sessionId: string): treeDurable.SessionMessageTree { this.flushStreamingDeltas(); return treeDurable.getSessionTreeInDb(this.db, sessionId); }
+  switchSessionBranch(sessionId: string, targetLeafId: string, secretValues?: readonly string[]): treeDurable.SwitchSessionBranchResult { return treeDurable.switchSessionBranchWithBridge(this.treeDurableBridge, sessionId, targetLeafId, secretValues); }
+  saveBranchSummary(input: treeDurable.SaveBranchSummaryInput, secretValues?: readonly string[]): BranchSummaryRecord { return treeDurable.saveBranchSummaryInDb(this.db, input, this.effectiveRedactionSecrets(secretValues)); }
+  listBranchSummaries(sessionId: string): BranchSummaryRecord[] { return treeDurable.listBranchSummariesInDb(this.db, sessionId); }
+  upsertAcpAgent(agent: Omit<AcpAgentRecord, 'updatedAt'> & { readonly updatedAt?: number | undefined }): AcpAgentRecord { return treeDurable.upsertAcpAgentInDb(this.db, agent); }
+  getAcpAgent(id: string): AcpAgentRecord | undefined { return treeDurable.getAcpAgentInDb(this.db, id); }
+  listAcpAgents(enabledOnly = false): AcpAgentRecord[] { return treeDurable.listAcpAgentsInDb(this.db, enabledOnly); }
+  removeAcpAgent(id: string): boolean { return treeDurable.removeAcpAgentInDb(this.db, id); }
 
   listFleetNodes(): FleetNodeRecord[] {
     return this.db.query<
       {
         id: string; parent_id: string | null; session_id: string | null; kind: string;
-        driver_id: string | null; label: string; status: string; is_background_service: number; updated_at: number;
+        driver_id: string | null; label: string; status: string; is_background_service: number;
+        host_node_id?: string | null; remote_session_id?: string | null; fencing_token?: number | null;
+        updated_at: number;
       },
       []
     >('SELECT * FROM fleet_nodes ORDER BY updated_at DESC').all().map((r) => ({
@@ -2152,6 +2221,9 @@ export class EventSink {
       label: r.label,
       status: r.status as FleetNodeRecord['status'],
       isBackgroundService: r.is_background_service === 1,
+      ...(r.host_node_id ? { hostNodeId: r.host_node_id } : {}),
+      ...(r.remote_session_id ? { remoteSessionId: r.remote_session_id } : {}),
+      ...(r.fencing_token !== null && r.fencing_token !== undefined ? { fencingToken: r.fencing_token } : {}),
       updatedAt: r.updated_at,
     }));
   }
@@ -2201,8 +2273,9 @@ export class EventSink {
    * Always flushes buffered streaming deltas BEFORE dispatching to the read worker.
    */
   async searchSessionsAndMessagesAsync(query: string, limit = 50): Promise<SearchSessionsAndMessagesResult> {
+    if (this.closed) throw new Error('EventSink is closed');
     this.flushStreamingDeltas();
-    if (!this.readWorker || this.closed) {
+    if (!this.readWorker) {
       return this.searchSessionsAndMessages(query, limit);
     }
     try {
@@ -2228,8 +2301,9 @@ export class EventSink {
    * Always flushes buffered streaming deltas BEFORE dispatching to the read worker.
    */
   async readEventsSinceAsync(sinceSeq: number, sessionId?: string): Promise<ReadEventsSinceResult> {
+    if (this.closed) throw new Error('EventSink is closed');
     this.flushStreamingDeltas();
-    if (!this.readWorker || this.closed) {
+    if (!this.readWorker) {
       return this.readEventsSince(sinceSeq, sessionId);
     }
     try {
@@ -2246,8 +2320,9 @@ export class EventSink {
    * Always flushes buffered streaming deltas BEFORE dispatching to the read worker.
    */
   async getShellSnapshotAsync(): Promise<ShellSnapshot> {
+    if (this.closed) throw new Error('EventSink is closed');
     this.flushStreamingDeltas();
-    if (!this.readWorker || this.closed) {
+    if (!this.readWorker) {
       return this.getShellSnapshot();
     }
     try {
@@ -2269,8 +2344,9 @@ export class EventSink {
    * Always flushes buffered streaming deltas BEFORE dispatching to the read worker.
    */
   async getSessionDetailAsync(sessionId: string): Promise<SessionDetailSnapshot | undefined> {
+    if (this.closed) throw new Error('EventSink is closed');
     this.flushStreamingDeltas();
-    if (!this.readWorker || this.closed) {
+    if (!this.readWorker) {
       return this.getSessionDetail(sessionId);
     }
     try {
@@ -2283,11 +2359,29 @@ export class EventSink {
   }
 }
 
-function rowToSession(r: {
-  id: string; project_id: string; parent_session_id?: string | null; title: string; driver_id: string; model: string | null;
-  worktree_path: string | null; branch_name: string | null; status: string;
-  active_turn_id: string | null; last_usage_json?: string | null; created_at: number; updated_at: number;
-}): SessionRecord {
+interface RawSessionRow {
+  id: string;
+  project_id: string;
+  parent_session_id?: string | null;
+  title: string;
+  driver_id: string;
+  model: string | null;
+  worktree_path: string | null;
+  branch_name: string | null;
+  active_leaf_id?: string | null;
+  origin_node_id?: string | null;
+  lease_fencing_token?: number | null;
+  status: string;
+  active_turn_id: string | null;
+  last_usage_json?: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+function rowToSession(
+  r: RawSessionRow,
+  workspaceRoots?: readonly SessionWorkspaceRoot[] | undefined,
+): SessionRecord {
   let lastUsage: TurnUsage | undefined;
   if (r.last_usage_json) {
     try { lastUsage = JSON.parse(r.last_usage_json) as TurnUsage; } catch { /* ignore */ }
@@ -2301,6 +2395,10 @@ function rowToSession(r: {
     ...(r.model ? { model: r.model } : {}),
     ...(r.worktree_path ? { worktreePath: r.worktree_path } : {}),
     ...(r.branch_name ? { branchName: r.branch_name } : {}),
+    ...(workspaceRoots && workspaceRoots.length > 0 ? { workspaceRoots: [...workspaceRoots] } : {}),
+    ...(r.active_leaf_id ? { activeLeafId: r.active_leaf_id } : {}),
+    ...(r.origin_node_id ? { originNodeId: r.origin_node_id } : {}),
+    ...(r.lease_fencing_token !== null && r.lease_fencing_token !== undefined ? { leaseFencingToken: r.lease_fencing_token } : {}),
     status: r.status as SessionRecord['status'],
     activeTurnId: r.active_turn_id,
     ...(lastUsage ? { lastUsage } : {}),
@@ -2317,6 +2415,7 @@ function inferSessionId(event: SessionEvent): string | undefined {
   if (event.type === 'approval.requested' || event.type === 'approval.resolved') return event.approval.sessionId;
   if (event.type === 'checkpoint.created') return event.checkpoint.sessionId;
   if (event.type === 'fleet.upserted') return event.node.sessionId;
+  if (event.type === 'secret_prompt.requested') return event.prompt.sessionId;
   return undefined;
 }
 

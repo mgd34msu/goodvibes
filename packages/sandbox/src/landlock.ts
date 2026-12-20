@@ -39,7 +39,7 @@ const LANDLOCK_PYTHON_LAUNCHER = [
   'if rfd < 0:',
   '    sys.stderr.write(f"landlock-launcher: landlock_create_ruleset failed errno={ctypes.get_errno()}\\n")',
   '    sys.exit(126)',
-  'O_PATH = getattr(os, "O_PATH", 0o10000000) | getattr(os, "O_CLOEXEC", 0o2000000)',
+  'O_PATH = getattr(os, "O_PATH", 0o10000000) | getattr(os, "O_CLOEXEC", 0o2000000) | getattr(os, "O_NOFOLLOW", 0o400000)',
   'RO_DIR = ((1 << 0) | (1 << 2) | (1 << 3)) & fs_all',
   'RO_FILE = ((1 << 0) | (1 << 2)) & fs_all',
   'RW_DIR = fs_all',
@@ -52,6 +52,8 @@ const LANDLOCK_PYTHON_LAUNCHER = [
   '            continue',
   '        try:',
   '            st = os.fstat(fd)',
+  '            if stat.S_ISLNK(st.st_mode):',
+  '                continue',
   '            is_dir = stat.S_ISDIR(st.st_mode)',
   '            rights = (RW_DIR if is_dir else RW_FILE) if is_rw else (RO_DIR if is_dir else RO_FILE)',
   '            pa = (ctypes.c_char * 12).from_buffer_copy(struct.pack("=Qi", rights, fd))',
@@ -221,6 +223,36 @@ export function buildLandlockWrappedCommand(
     }
   }
 
+  const ownExecPath = process.execPath && existsSync(process.execPath) ? process.execPath : '';
+  const ownExecReal = ownExecPath ? resolveRealOrParent(ownExecPath) : '';
+  const isBlockedSingleFileAutoBind = (candidate: string): boolean => {
+    const norm = candidate.length > 1 ? candidate.replace(/[\\/]+$/, '') : candidate;
+    if (
+      norm === '/'
+      || norm === '/root' || norm.startsWith('/root/')
+      || norm === '/var/root' || norm.startsWith('/var/root/')
+      || norm === '/private/var/root' || norm.startsWith('/private/var/root/')
+      || norm === '/run' || norm.startsWith('/run/')
+      || norm === '/var/run' || norm.startsWith('/var/run/')
+      || norm === '/private/var/run' || norm.startsWith('/private/var/run/')
+      || norm === '/dev/shm' || norm.startsWith('/dev/shm/')
+      || FORBIDDEN_SYSTEM_ROOTS.has(norm)
+      || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
+    ) {
+      return true;
+    }
+    if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
+      const isOwnRuntimeBinary = Boolean(ownExecPath && (norm === ownExecPath || norm === ownExecReal));
+      if (!isOwnRuntimeBinary && (!realHome || escapesRelative(relative(realHome, norm)))) {
+        return true;
+      }
+    }
+    if (overlapsDenied(norm)) {
+      return true;
+    }
+    return false;
+  };
+
   const effectiveArgv = [...argv];
   if (effectiveArgv[0] === 'bun' && process.execPath && existsSync(process.execPath)) {
     effectiveArgv[0] = resolveRealOrParent(process.execPath);
@@ -230,13 +262,13 @@ export function buildLandlockWrappedCommand(
     const resolvedBin = isAbsolute(effectiveBin) ? effectiveBin : Bun.which(effectiveBin);
     if (resolvedBin && existsSync(resolvedBin)) {
       const realBin = resolveRealOrParent(resolvedBin);
-      for (const candidateBin of new Set([resolvedBin, realBin])) {
-        if (!overlapsDenied(candidateBin)) {
+      if (!isBlockedSingleFileAutoBind(resolvedBin) && !isBlockedSingleFileAutoBind(realBin)) {
+        for (const candidateBin of new Set([resolvedBin, realBin])) {
           roSet.add(candidateBin);
-        }
-        const parentDir = dirname(candidateBin);
-        if (isSafeLandlockExtra(parentDir, false)) {
-          roSet.add(parentDir);
+          const parentDir = dirname(candidateBin);
+          if (isSafeLandlockExtra(parentDir, false)) {
+            roSet.add(parentDir);
+          }
         }
       }
       if (realHome) {

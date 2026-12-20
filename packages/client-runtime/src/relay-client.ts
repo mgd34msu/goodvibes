@@ -21,6 +21,7 @@ import {
   decodeRelayPairingPayloadCore,
   deriveRelayVerificationCode,
   deriveRendezvousId,
+  encodeRelayPairingPayloadCore,
   initiateRelayHandshake,
   isLoopbackRelayHost,
   normalizeDaemonStaticPub,
@@ -113,6 +114,21 @@ export function validateClientRelayUrl(
     throw new Error(`Non-loopback relay URL must use wss:// (got ${parsed.protocol})`);
   }
   return parsed;
+}
+
+/**
+ * Encode a parsed relay pairing payload back into a canonical `gvrelay1.<base64url(JSON)>` string.
+ */
+export function encodeRelayPairingPayload(pairing: ParsedRelayPairingPayload): string {
+  const pubB64 = pairing.daemonStaticPubBase64Url?.trim() || base64UrlEncode(pairing.daemonStaticPub);
+  return encodeRelayPairingPayloadCore({
+    p: 1,
+    u: pairing.relayUrl,
+    r: pairing.rendezvousId,
+    k: pubB64,
+    c: pairing.relayCode,
+    ...(pairing.label !== undefined ? { l: pairing.label } : {}),
+  });
 }
 
 /**

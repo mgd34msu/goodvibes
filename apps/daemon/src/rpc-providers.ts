@@ -40,12 +40,14 @@ import {
 } from '@goodvibes/tools-core';
 import {
   bindDualStackLoopbackCallbackServer,
-  buildDefaultExportRedactionContext,
+  getPrincipalRedactionContext,
   isPeerPrincipal,
   isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
+  redactRpcOutputForPrincipal,
   requestPrincipalStorage,
   requestRpcTransportStorage,
+  sanitizeDriverStatusesForPrincipal,
   validateWorkspacePath,
 } from './auth-principals.ts';
 import type { ActiveSubscriptionFlow, DaemonContext, PendingMcpOAuthFlow } from './daemon-context.ts';
@@ -760,6 +762,7 @@ export function registerProviderRpcs(
             throw reconnectErr;
           }
         }
+        daemon.execution?.mcpGateway.revokeByServer(p.id);
         return { ok: true, ...pin, reconnected: false };
       }),
   });
@@ -953,7 +956,9 @@ export function registerProviderRpcs(
         }
         assertServerStillMatches();
         const oauthSuffix = mcpOAuthSecretKey(pending.serverId).slice('GOODVIBES_MCP_OAUTH_'.length);
-        secrets.set(`GOODVIBES_MCP_OAUTH_${oauthSuffix}`, JSON.stringify(token), 'daemon-needed');
+        const oauthKey = `GOODVIBES_MCP_OAUTH_${oauthSuffix}`;
+        secrets.set(oauthKey, JSON.stringify(token), 'daemon-needed');
+        daemon.execution?.onSecretChanged(oauthKey);
         return {
           ok: true,
           serverId: pending.serverId,
@@ -1012,7 +1017,7 @@ export function registerProviderRpcs(
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const caller = assertPluginSurfaceCaller('list plugin panels');
-      const redactionCtx = isRestrictedDevicePrincipal(caller) ? buildDefaultExportRedactionContext() : undefined;
+      const redactionCtx = isRestrictedDevicePrincipal(caller) ? getPrincipalRedactionContext(caller) : undefined;
       const rawPanels = pluginHost.getSurfaces().panels;
       const panels = await Promise.all(
         rawPanels.map(async (panel) => {
@@ -1104,9 +1109,8 @@ export function registerProviderRpcs(
     description: 'Render a sandboxed plugin-registered UI panel',
     inputSchema: z.object({ panelId: z.string().trim().min(1), width: z.number().int().min(10).max(400).optional(), height: z.number().int().min(4).max(200).optional() }),
     handler: async (p) => {
-      assertPluginSurfaceCaller('render plugin panels');
-      const rendered = await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24);
-      return sanitizeRenderedPanelForRpc(rendered);
+      const caller = assertPluginSurfaceCaller('render plugin panels');
+      return redactRpcOutputForPrincipal(sanitizeRenderedPanelForRpc(await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24)), caller);
     },
   });
 
@@ -1118,12 +1122,12 @@ export function registerProviderRpcs(
     handler: async (p) => {
       assertPluginSurfaceCaller('invoke plugin panel actions');
       const invoked = await pluginHost.invokePanelAction(p.panelId, p.actionId, p.payload);
-      const rawResult = invoked.result;
-      const msg = typeof rawResult === 'string'
-        ? rawResult
-        : rawResult && typeof rawResult === 'object' && !Array.isArray(rawResult) && typeof (rawResult as Record<string, unknown>)['message'] === 'string'
-          ? ((rawResult as Record<string, unknown>)['message'] as string)
-          : undefined;
+      const raw = invoked.result;
+      const msg = typeof raw === 'string'
+        ? raw
+        : (raw && typeof raw === 'object' && !Array.isArray(raw) && typeof (raw as Record<string, unknown>)['message'] === 'string'
+          ? ((raw as Record<string, unknown>)['message'] as string)
+          : undefined);
       return { ok: true, ...invoked, ...(typeof msg === 'string' ? { message: msg } : {}) };
     },
   });
@@ -1133,14 +1137,10 @@ export function registerProviderRpcs(
     riskClass: 'admin',
     description: 'Send a message through a sandboxed plugin-registered channel',
     inputSchema: z.object({ channelId: z.string().trim().min(1), payload: z.record(z.string(), z.unknown()).optional(), content: z.string().optional(), target: z.string().optional() }),
-    handler: async (p) => {
-      const sent = await pluginHost.sendChannelMessage(p.channelId, {
-        ...(p.payload ?? {}),
-        ...(p.content !== undefined ? { content: p.content } : {}),
-        ...(p.target !== undefined ? { target: p.target } : {}),
-      });
-      return { ok: true, ...sent };
-    },
+    handler: async (p) => ({
+      ok: true,
+      ...(await pluginHost.sendChannelMessage(p.channelId, { ...(p.payload ?? {}), ...(p.content !== undefined ? { content: p.content } : {}), ...(p.target !== undefined ? { target: p.target } : {}) })),
+    }),
   });
 
   ctx.registerRpc({
@@ -2130,7 +2130,7 @@ export function registerProviderRpcs(
     handler: async () => {
       const statuses = await drivers.probeAll();
       sink.setDriverStatuses(statuses);
-      return { drivers: statuses };
+      return { drivers: sanitizeDriverStatusesForPrincipal(statuses, requestPrincipalStorage.getStore()) };
     },
   });
 

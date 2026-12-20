@@ -14,14 +14,13 @@ import {
   hasHarnessWritePayload,
   isNonOwnerTurn,
   NdjsonLineBuffer,
+  partitionWorkspaceBinds,
   redactLocalText,
   resolveEffectiveHarnessRiskClass,
   resolveEffectiveTurnInputParty,
   resolveHarnessBinary,
   resolveHarnessSandboxBinds,
-  sanitizeMcpServers,
   type AgentDriver,
-  type DriverMcpServerSpec,
   type DriverModelInfo,
   type DriverSession,
   type DriverSessionOptions,
@@ -39,7 +38,18 @@ import {
   probeMuseModels,
   type MuseCommandRunner,
 } from './capabilities.ts';
+import {
+  buildMuseMcpServersConfig,
+  buildMuseServeArgs,
+  DEFAULT_MUSE_MODELS,
+  executeMuseRollback,
+  extractMuseApprovalId,
+  getEnvCaseInsensitive,
+  sanitizeMuseErrorText as sanitizeDriverErrorText,
+} from './session-helpers.ts';
 import { unrefTimer } from '@goodvibes/contracts';
+
+export { buildMuseServeArgs } from './session-helpers.ts';
 
 export {
   checkMuseStatus,
@@ -91,18 +101,6 @@ const MAX_MUSE_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_MUSE_ITEM_PREFIX_BYTES = 64 * 1024;
 const MAX_MUSE_NDJSON_LINE_CHARS = 16 * 1024 * 1024;
 const MAX_MUSE_TRACKED_ITEMS = 256;
-const MAX_MUSE_ERROR_CHARS = 512;
-
-function sanitizeDriverErrorText(raw: unknown): string {
-  const str = raw instanceof Error ? raw.message : String(raw ?? '');
-  const redacted = redactLocalText(str).trim();
-  return redacted.length <= MAX_MUSE_ERROR_CHARS ? redacted : `${redacted.slice(0, MAX_MUSE_ERROR_CHARS - 3)}...`;
-}
-
-const DEFAULT_MUSE_MODELS: readonly DriverModelInfo[] = [
-  { id: 'meta/llama-4-maverick', displayName: 'Llama 4 Maverick', providerId: 'meta' },
-  { id: 'meta/llama-4-scout', displayName: 'Llama 4 Scout', providerId: 'meta' },
-];
 
 /** Strip `meta/` or `meta:` prefix before passing a model ID to Muse Code MSP. */
 export function normalizeMuseModelId(raw: string): string | undefined {
@@ -112,59 +110,6 @@ export function normalizeMuseModelId(raw: string): string | undefined {
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-}
-
-function getEnvCaseInsensitive(
-  env: Readonly<Record<string, string | undefined>> | undefined,
-  key: string,
-): string | undefined {
-  if (!env) return undefined;
-  const direct = Object.hasOwn(env, key) ? env[key] : undefined;
-  if (typeof direct === 'string' && direct.trim()) return direct.trim();
-  const target = key.toUpperCase();
-  for (const [k, v] of Object.entries(env)) {
-    if (k.toUpperCase() === target && typeof v === 'string' && v.trim()) {
-      return v.trim();
-    }
-  }
-  return undefined;
-}
-
-function extractMuseApprovalId(params: Record<string, unknown>): string | undefined {
-  const direct = params['approvalId'];
-  if (typeof direct === 'string' && direct.trim()) return direct.trim();
-  const curReqObj = asRecord(params['currentRequirementId']);
-  if (typeof curReqObj?.['approvalId'] === 'string' && curReqObj['approvalId'].trim()) {
-    return curReqObj['approvalId'].trim();
-  }
-  const curReqStr = params['currentRequirementId'];
-  if (typeof curReqStr === 'string' && curReqStr.trim()) return curReqStr.trim();
-  const reqObj = asRecord(params['requirementId']);
-  if (typeof reqObj?.['approvalId'] === 'string' && reqObj['approvalId'].trim()) {
-    return reqObj['approvalId'].trim();
-  }
-  const reqStr = params['requirementId'];
-  if (typeof reqStr === 'string' && reqStr.trim()) return reqStr.trim();
-  return undefined;
-}
-
-function buildMuseMcpServersConfig(
-  mcpServers: readonly DriverMcpServerSpec[] | undefined,
-): Record<string, Record<string, unknown>> | undefined {
-  const sanitized = sanitizeMcpServers(mcpServers);
-  if (sanitized.length === 0) return undefined;
-  const out = Object.create(null) as Record<string, Record<string, unknown>>;
-  for (const spec of sanitized) {
-    if (spec.url) {
-      out[spec.id] = {
-        transport: 'streamableHttp',
-        mode: 'optional',
-        url: spec.url,
-        ...(spec.headers && Object.keys(spec.headers).length > 0 ? { headers: spec.headers } : {}),
-      };
-    }
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 /**
@@ -184,7 +129,7 @@ export class MuseAgentDriver implements AgentDriver {
     streaming: true,
     tools: true,
     steer: true,
-    rollback: false,
+    rollback: true,
     usageProbe: true,
   } as const;
 
@@ -265,9 +210,15 @@ export class MuseAgentDriver implements AgentDriver {
     const isNonOwnerSession = isNonOwnerTurn(effectiveParty, env);
     const isReadOnlySession =
       sessionOpts.permissionMode === 'plan' || isNonOwnerSession;
-    const museServeArgs = isReadOnlySession
-      ? [bin, 'serve', '--trust-workspace', '--disable-shell', '--disable-write']
-      : [bin, 'serve', '--trust-workspace'];
+    const workspaceBinds = partitionWorkspaceBinds(
+      sessionOpts.cwd,
+      sessionOpts.additionalWorkspaceRoots,
+      sessionOpts.readOnlyWorkspaceRoots,
+      isReadOnlySession,
+    );
+    const extraWorkspaceRoots = workspaceBinds.allAdditionalRoots;
+    const allWorkspaceRoots = [sessionOpts.cwd, ...extraWorkspaceRoots];
+    const museServeArgs = buildMuseServeArgs(bin, isReadOnlySession, extraWorkspaceRoots);
 
     let proc: MuseSubprocessLike;
     if (this.options.spawnImpl) {
@@ -281,6 +232,12 @@ export class MuseAgentDriver implements AgentDriver {
       const effectiveSandboxPolicy: SpawnSandboxPolicy =
         requireOsContainment && requestedSandboxPolicy === 'host' ? 'contain' : requestedSandboxPolicy;
       const binds = resolveHarnessSandboxBinds('muse', { env });
+      const mergedRoBinds = workspaceBinds.roRoots.length > 0
+        ? [...new Set([...binds.extraRoBinds, ...workspaceBinds.roRoots])]
+        : binds.extraRoBinds;
+      const mergedRwBinds = workspaceBinds.rwRoots.length > 0
+        ? [...new Set([...binds.extraRwBinds, ...workspaceBinds.rwRoots])]
+        : binds.extraRwBinds;
       const spawnContained = this.options.spawnContainedImpl ?? spawnContainedProcess;
       const handle = spawnContained(museServeArgs, {
         cwd: sessionOpts.cwd,
@@ -288,8 +245,8 @@ export class MuseAgentDriver implements AgentDriver {
         sandboxPolicy: effectiveSandboxPolicy,
         boundary: requireOsContainment ? 'required' : 'host-allowed',
         isolateNetwork: false,
-        extraRoBinds: binds.extraRoBinds,
-        extraRwBinds: binds.extraRwBinds,
+        extraRoBinds: mergedRoBinds,
+        extraRwBinds: mergedRwBinds,
       });
       if (!handle.stdin || !handle.stdout) {
         try { handle.kill(); } catch { /* ignore */ }
@@ -1235,6 +1192,7 @@ export class MuseAgentDriver implements AgentDriver {
           const rawResumed = await request('session/resume', {
             sessionId: sessionOpts.resumeSessionId,
             workspaceRoot: sessionOpts.cwd,
+            ...(extraWorkspaceRoots.length > 0 ? { workspaceRoots: allWorkspaceRoots } : {}),
             cwd: sessionOpts.cwd,
             ...(mcpConfig !== undefined ? { config: mcpConfig } : {}),
             permissionProfile: ':ask-me',
@@ -1254,6 +1212,7 @@ export class MuseAgentDriver implements AgentDriver {
       if (!resumed) {
         started = asRecord(await request('session/start', {
           workspaceRoot: sessionOpts.cwd,
+          ...(extraWorkspaceRoots.length > 0 ? { workspaceRoots: allWorkspaceRoots } : {}),
           cwd: sessionOpts.cwd,
           ...(mcpConfig !== undefined ? { config: mcpConfig } : {}),
           permissionProfile: ':ask-me',
@@ -1460,7 +1419,7 @@ export class MuseAgentDriver implements AgentDriver {
               sessionId: museSessionId,
               input: [{ type: 'text', text: effectivePrompt }],
               displayText: effectivePrompt,
-              workspaceRoots: [sessionOpts.cwd],
+              workspaceRoots: allWorkspaceRoots,
               ifBusy: 'reject',
               prompt: effectivePrompt,
               ...(sessionOpts.reasoningEffort && sessionOpts.reasoningEffort !== 'none'
@@ -1578,6 +1537,33 @@ export class MuseAgentDriver implements AgentDriver {
           input: [{ type: 'text', text: prompt }],
           prompt,
         });
+      },
+      rollback: async (turns: number): Promise<boolean> => {
+        if (closed || stopping || disconnected) {
+          throw new Error(
+            disconnected && !closed && !stopping
+              ? `Muse CLI disconnected${disconnectSuffix()}`
+              : `Muse session "${sessionOpts.sessionId}" is closed`,
+          );
+        }
+        if (activeTurn || pendingAbortedTurnStarts > 0 || activeAbortedTurnIds.size > 0 || untrackedAbortedTurns > 0) {
+          throw new Error(`Muse session "${sessionOpts.sessionId}" cannot roll back while a turn is in flight`);
+        }
+        if (!Number.isFinite(turns)) {
+          throw new Error(`Invalid rollback turn count: ${turns}`);
+        }
+        const requested = Math.floor(turns);
+        if (requested <= 0) return true;
+        const ok = await executeMuseRollback({
+          sessionId: museSessionId,
+          turns: requested,
+          request: (m, p, t) => request(m, p, t),
+          isDisconnected: () => closed || stopping || disconnected,
+        });
+        if (ok) {
+          completedTurns = Math.max(0, completedTurns - requested);
+        }
+        return ok;
       },
       setModel: async (model: string) => {
         if (closed || stopping || disconnected) {

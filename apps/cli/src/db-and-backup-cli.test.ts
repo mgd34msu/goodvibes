@@ -54,8 +54,8 @@ afterEach(() => {
   }
 });
 
-describe('Phase 4 Wave 2 CLI: db salvage, backup export/import/transfer, doctor dbDiagnostics, restricted prefix, readonly migration-free proof', () => {
-  test('WL-P4-C2-01: goodvibes db salvage runs offline, salvages DB non-destructively, supports decisions.db, and refuses when writer lock is held', async () => {
+describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, restricted prefix, readonly migration-free proof', () => {
+  test('goodvibes db salvage runs offline, salvages DB non-destructively, supports decisions.db, and refuses when writer lock is held', async () => {
     const dataDir = makePrivateTmp('gv-cli-salvage-');
     const dbPath = join(dataDir, 'goodvibes.db');
 
@@ -187,7 +187,7 @@ describe('Phase 4 Wave 2 CLI: db salvage, backup export/import/transfer, doctor 
     expect(badErr).toContain('Invalid --db');
   });
 
-  test('WL-P4-C2-03/04/BR2: goodvibes backup export + import (--mode migrate & clone) round-trip via --passphrase-file with zero passphrase leakage', async () => {
+  test('goodvibes backup export + import (--mode migrate & clone) round-trip via --passphrase-file with zero passphrase leakage', async () => {
     const srcHome = makePrivateTmp('gv-bk-cli-src-');
     const outDir = makePrivateTmp('gv-bk-cli-out-');
     const dstMigrate = makePrivateTmp('gv-bk-cli-mig-');
@@ -420,7 +420,7 @@ describe('Phase 4 Wave 2 CLI: db salvage, backup export/import/transfer, doctor 
     }
   });
 
-  test('WL-P4-C2-02: goodvibes doctor surfaces dbDiagnostics (offline healthy, offline corrupt with salvage warning, and live daemon.health)', async () => {
+  test('goodvibes doctor surfaces dbDiagnostics (offline healthy, offline corrupt with salvage warning, and live daemon.health)', async () => {
     // 1. Offline healthy DB
     const healthyDir = makePrivateTmp('gv-doctor-healthy-');
     const sink = new EventSink(join(healthyDir, 'goodvibes.db'));
@@ -563,7 +563,7 @@ describe('Phase 4 Wave 2 CLI: db salvage, backup export/import/transfer, doctor 
     }
   });
 
-  test('WL-P4-C1-05: events.retention. is blocked in SHARED_DAEMON_RESTRICTED_CONFIG_PREFIXES for transient -c overrides against a shared daemon', async () => {
+  test('events.retention. is blocked in SHARED_DAEMON_RESTRICTED_CONFIG_PREFIXES for transient -c overrides against a shared daemon', async () => {
     expect(SHARED_DAEMON_RESTRICTED_CONFIG_PREFIXES).toContain('events.retention.');
 
     // End-to-end check through runCli against a simulated live shared daemon
@@ -642,7 +642,7 @@ describe('Phase 4 Wave 2 CLI: db salvage, backup export/import/transfer, doctor 
     }
   });
 
-  test('WL-P4-C1-BR1: readonly CLI DB opens (cli-daemon-bootstrap & cli-management-commands) NEVER write or run migrations', async () => {
+  test('readonly CLI DB opens (cli-daemon-bootstrap & cli-management-commands) NEVER write or run migrations', async () => {
     const dataDir = makePrivateTmp('gv-readonly-nomig-');
     const dbPath = join(dataDir, 'goodvibes.db');
 
@@ -747,6 +747,48 @@ describe('Phase 4 Wave 2 CLI: db salvage, backup export/import/transfer, doctor 
       expect(epochRow?.value_int).toBe(7);
     } finally {
       checkDb.close();
+    }
+  });
+
+  test('goodvibes backup transfer refuses cleartext non-loopback http:// and query/fragment URLs before calling fetch', async () => {
+    const tmpDir = makePrivateTmp('gv-transfer-tls-');
+    const tokenFile = join(tmpDir, 'token.txt');
+    const passFile = join(tmpDir, 'pass.txt');
+    writeFileSync(tokenFile, 'gv_test_secret_token_do_not_leak\n', { mode: 0o600 });
+    writeFileSync(passFile, 'super-secret-backup-passphrase\n', { mode: 0o600 });
+
+    let fetchCalled = false;
+    const spyFetch: typeof fetch = Object.assign(
+      async (): Promise<Response> => {
+        fetchCalled = true;
+        return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+      },
+      { preconnect: () => {} },
+    );
+
+    for (const badUrl of [
+      'http://10.0.0.5:4878',
+      'http://remote.example:4878',
+      'https://remote.example:4878/base?foo=1',
+      'https://remote.example:4878/base#frag',
+    ]) {
+      let out = '';
+      let err = '';
+      const code = await runBackupCommand(
+        ['transfer', badUrl, '--token-file', tokenFile, '--passphrase-file', passFile, '--to', join(tmpDir, 'dest')],
+        {
+          cwd: tmpDir,
+          env: {},
+          isTty: false,
+          fetchImpl: spyFetch,
+          out: (s) => { out += s; },
+          errOut: (s) => { err += s; },
+        },
+      );
+      expect(code).not.toBe(0);
+      expect(fetchCalled).toBe(false);
+      expect(err + out).not.toContain('gv_test_secret_token_do_not_leak');
+      expect(err + out).not.toContain('super-secret-backup-passphrase');
     }
   });
 });

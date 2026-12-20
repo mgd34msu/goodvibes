@@ -2451,7 +2451,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     }
   });
 
-  test('Wave 5B: worktree-backed Best-of-N provisioning, onPostTurn diff & verification, verifyAttempt RPC, and merge-first pickWinner', async () => {
+  test('worktree-backed Best-of-N provisioning, onPostTurn diff & verification, verifyAttempt RPC, and merge-first pickWinner', async () => {
     const db = new Database(':memory:');
     const ws = realpathSync(mkdtempSync(join(tmpdir(), 'gv-contract-wt-')));
     try {

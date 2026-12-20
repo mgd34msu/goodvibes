@@ -41,6 +41,7 @@ export function buildSeatbeltProfile(
     readonly extraRoBinds?: readonly string[] | undefined;
     readonly extraRwBinds?: readonly string[] | undefined;
     readonly extraRoFiles?: readonly string[] | undefined;
+    readonly ownExecPathOverride?: string | undefined;
   },
 ): string {
   const realCwd = assertNotForbiddenSystemCwd(cwd, 'Seatbelt working directory', true);
@@ -145,7 +146,8 @@ export function buildSeatbeltProfile(
   };
   const extraRoVariants = (extra?.extraRoBinds ?? []).flatMap((p) => filterExtraBind(p, true));
   const extraRwVariants = (extra?.extraRwBinds ?? []).flatMap((p) => filterExtraBind(p, false));
-  const ownExecPath = process.execPath ? resolve(process.execPath) : '';
+  const rawOwnExecPath = extra?.ownExecPathOverride !== undefined ? extra.ownExecPathOverride : process.execPath;
+  const ownExecPath = rawOwnExecPath ? resolve(rawOwnExecPath) : '';
   const ownExecReal = ownExecPath ? resolveRealOrParent(ownExecPath) : '';
   const expandedDeniedForFiles = deniedHomeTargets.flatMap((d) => {
     const list = [d];
@@ -157,41 +159,22 @@ export function buildSeatbeltProfile(
     }
     return list;
   });
-  const extraRoFileLiterals = [
-    ...new Set(
-      (extra?.extraRoFiles ?? []).flatMap((rawPath) => {
-        const abs = resolve(rawPath);
-        const real = resolveRealOrParent(rawPath);
-        const isOwnRuntime = Boolean(ownExecPath && (isPathEqual(abs, ownExecPath, true) || isPathEqual(real, ownExecReal, true)));
-        if (!isOwnRuntime && (isForbiddenSystemTarget(abs, true) || isForbiddenSystemTarget(real, true))) {
-          return [];
-        }
-        if (
-          expandedDeniedForFiles.some((d) =>
-            isPathAtOrInside(abs, d, true)
-            || isPathAtOrInside(d, abs, true)
-            || isPathAtOrInside(real, d, true)
-            || isPathAtOrInside(d, real, true),
-          )
-        ) {
-          return [];
-        }
-        return [...macPathVariants(abs), ...macPathVariants(real)];
-      }),
-    ),
-  ];
-
+  const ownExecOverlapsDenied = (candidate: string): boolean =>
+    expandedDeniedForFiles.some((d) =>
+      isPathAtOrInside(candidate, d, true)
+      || isPathAtOrInside(d, candidate, true),
+    );
   const filterOwnExecDir = (rawDir: string): string[] => {
     const abs = resolve(rawDir);
     const real = resolveRealOrParent(rawDir);
-    if (real === '/' || abs === '/') return [];
     if (
-      expandedDeniedForFiles.some((d) =>
-        isPathAtOrInside(abs, d, true)
-        || isPathAtOrInside(d, abs, true)
-        || isPathAtOrInside(real, d, true)
-        || isPathAtOrInside(d, real, true),
-      )
+      real === '/'
+      || abs === '/'
+      || (realHome && (isPathAtOrInside(realHome, abs, true) || isPathAtOrInside(realHome, real, true)))
+      || isForbiddenSystemTarget(abs, true)
+      || isForbiddenSystemTarget(real, true)
+      || ownExecOverlapsDenied(abs)
+      || ownExecOverlapsDenied(real)
     ) {
       return [];
     }
@@ -200,6 +183,26 @@ export function buildSeatbeltProfile(
   const ownExecDirVariants = ownExecPath
     ? [...new Set([...filterOwnExecDir(dirname(ownExecPath)), ...(ownExecReal ? filterOwnExecDir(dirname(ownExecReal)) : [])])]
     : [];
+  const ownExecFallbackFiles =
+    ownExecPath && ownExecDirVariants.length === 0 && !ownExecOverlapsDenied(ownExecPath) && !ownExecOverlapsDenied(ownExecReal)
+      ? [...new Set([ownExecPath, ...(ownExecReal ? [ownExecReal] : [])])]
+      : [];
+  const extraRoFileLiterals = [
+    ...new Set(
+      [...(extra?.extraRoFiles ?? []), ...ownExecFallbackFiles].flatMap((rawPath) => {
+        const abs = resolve(rawPath);
+        const real = resolveRealOrParent(rawPath);
+        const isOwnRuntime = Boolean(ownExecPath && (isPathEqual(abs, ownExecPath, true) || isPathEqual(real, ownExecReal, true)));
+        if (!isOwnRuntime && (isForbiddenSystemTarget(abs, true) || isForbiddenSystemTarget(real, true))) {
+          return [];
+        }
+        if (ownExecOverlapsDenied(abs) || ownExecOverlapsDenied(real)) {
+          return [];
+        }
+        return [...macPathVariants(abs), ...macPathVariants(real)];
+      }),
+    ),
+  ];
 
   const readAllowSubpaths = [
     ...new Set([

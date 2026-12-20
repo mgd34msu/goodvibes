@@ -36,7 +36,7 @@ afterEach(() => {
   }
 });
 
-describe('WL-P5-D4-04 + WL-P5-D4-BR3: CLI/TUI Multi-Host Chrome, hosts.json (0600), and Hosts Modal', () => {
+describe('CLI/TUI Multi-Host Chrome, hosts.json (0600), and Hosts Modal', () => {
   test('persists hosts.json with strict 0600 permissions and rejects raw plaintext secrets, userinfo URLs, and plaintext remote URLs', () => {
     const dataDir = makeTmpDir('gv-hosts-persist-');
 

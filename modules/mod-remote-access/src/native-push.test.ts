@@ -7,9 +7,11 @@ import {
   RemoteAccessService,
   configureApnsCredentials,
   configureFcmCredentials,
+  createRemoteAccessModule,
   dispatchApnsNotification,
   dispatchFcmNotification,
   type NativePushSecretStorePort,
+  type RemoteAccessCallerPrincipal,
 } from './index.ts';
 
 function createMemoryPushSecrets(): NativePushSecretStorePort & {
@@ -35,7 +37,7 @@ function createMemoryPushSecrets(): NativePushSecretStorePort & {
   };
 }
 
-describe('WL-P5-D4-07 APNs & FCM Native Push Dispatchers', () => {
+describe('APNs & FCM Native Push Dispatchers', () => {
   const apnsKeyPair = generateKeyPairSync('ec', {
     namedCurve: 'prime256v1',
     publicKeyEncoding: { type: 'spki', format: 'pem' },
@@ -267,6 +269,118 @@ describe('WL-P5-D4-07 APNs & FCM Native Push Dispatchers', () => {
       expect(remainingApns).toBeNull();
     } finally {
       svc.dispose();
+      db.close();
+    }
+  });
+
+  test('unregisterPushSubscription accepts canonical apns:// and fcm:// endpoints, configureFcmCredentials rejects restricted token_uri hosts, and admin push config RPCs enforce owner/non-continuation guards', async () => {
+    const db = new Database(':memory:');
+    const secrets = createMemoryPushSecrets();
+    let caller: RemoteAccessCallerPrincipal = { kind: 'owner' };
+    try {
+      // D4-19: restricted host in FCM token_uri MUST be rejected immediately at configure time
+      expect(() =>
+        configureFcmCredentials(secrets, {
+          serviceAccountJson: JSON.stringify({
+            project_id: 'goodvibes-prod',
+            client_email: 'push@goodvibes-prod.iam.gserviceaccount.com',
+            private_key: fcmKeyPair.privateKey,
+            token_uri: 'https://169.254.169.254/token',
+          }),
+        }),
+      ).toThrow(/restricted/i);
+
+      const svc = new RemoteAccessService(db, () => 1_750_000_000_000, undefined, { secretStore: secrets });
+      const offer = svc.createPairingCode();
+      const { device } = svc.redeemPairingCode({ code: offer.code, deviceName: 'Mobile', principalId: 'owner' });
+
+      // D4-10: register Web Push, APNs, and FCM on same device, then unregister APNs & FCM individually by canonical endpoint
+      const webSub = svc.registerPushSubscription({
+        deviceId: device.id,
+        platform: 'webpush',
+        endpoint: 'https://push.example.test/sub/keep',
+      });
+      const apnsSub = svc.registerPushSubscription({
+        deviceId: device.id,
+        platform: 'apns',
+        deviceToken: 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
+        topic: 'com.goodvibes.ios',
+      });
+      const fcmSub = svc.registerPushSubscription({
+        deviceId: device.id,
+        platform: 'fcm',
+        deviceToken: 'fcm_token_unregister_test_0123456789',
+        topic: 'com.goodvibes.android',
+      });
+
+      expect(svc.unregisterPushSubscription({ deviceId: device.id, endpoint: apnsSub.endpoint })).toEqual({ removed: 1 });
+      expect(svc.unregisterPushSubscription({ deviceId: device.id, endpoint: fcmSub.endpoint })).toEqual({ removed: 1 });
+
+      // Web Push subscription remains intact!
+      const remaining = db.query<{ endpoint: string }, [string]>(
+        'SELECT endpoint FROM mod_push_subscriptions WHERE device_id = ?',
+      ).all(device.id);
+      expect(remaining.map((r) => r.endpoint)).toEqual([webSub.endpoint]);
+      svc.dispose();
+
+      // D4-19: remote.push.configureApns and remote.push.configureFcm RPCs
+      const handlers = new Map<string, (raw: unknown) => Promise<unknown>>();
+      const mod = createRemoteAccessModule(db, undefined, undefined, undefined, () => caller, { secretStore: secrets });
+      await mod.setup({
+        registerRpc(reg) {
+          handlers.set(reg.method, async (raw: unknown) => reg.handler(reg.inputSchema.parse(raw)));
+        },
+        publishEvent() {
+          throw new Error('Unexpected publishEvent');
+        },
+      });
+      expect(mod.manifest.capabilities).toContain('remote.push.configureApns');
+      expect(mod.manifest.capabilities).toContain('remote.push.configureFcm');
+
+      // Non-owner and continuation callers are rejected
+      caller = { kind: 'device', deviceId: device.id };
+      await expect(handlers.get('remote.push.configureApns')!({
+        teamId: 'TEAM123456',
+        keyId: 'KEY1234567',
+        privateKeyPem: apnsKeyPair.privateKey,
+        bundleId: 'com.goodvibes.ios',
+      })).rejects.toThrow(/owner/i);
+
+      caller = { kind: 'owner', authSource: 'continuation' };
+      await expect(handlers.get('remote.push.configureFcm')!({
+        serviceAccountJson: JSON.stringify({
+          project_id: 'goodvibes-prod',
+          client_email: 'push@goodvibes-prod.iam.gserviceaccount.com',
+          private_key: fcmKeyPair.privateKey,
+        }),
+      })).rejects.toThrow(/continuation/i);
+
+      // Local owner succeeds
+      caller = { kind: 'owner' };
+      const apnsCfg = await handlers.get('remote.push.configureApns')!({
+        teamId: 'TEAM123456',
+        keyId: 'KEY1234567',
+        privateKeyPem: apnsKeyPair.privateKey,
+        bundleId: 'com.goodvibes.ios',
+        sandbox: true,
+      });
+      expect(apnsCfg).toEqual({ teamId: 'TEAM123456', keyId: 'KEY1234567', bundleId: 'com.goodvibes.ios', sandbox: true });
+
+      const fcmCfg = await handlers.get('remote.push.configureFcm')!({
+        serviceAccountJson: JSON.stringify({
+          project_id: 'goodvibes-prod',
+          client_email: 'push@goodvibes-prod.iam.gserviceaccount.com',
+          private_key: fcmKeyPair.privateKey,
+        }),
+      });
+      expect(fcmCfg).toEqual({
+        projectId: 'goodvibes-prod',
+        clientEmail: 'push@goodvibes-prod.iam.gserviceaccount.com',
+        tokenUri: 'https://oauth2.googleapis.com/token',
+      });
+
+      await mod.dispose?.();
+    } finally {
       db.close();
     }
   });

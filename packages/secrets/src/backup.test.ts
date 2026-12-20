@@ -237,7 +237,7 @@ function seedSampleHome(homeDir: string): {
   return { origClusterNodeId, rawSecretValue, opRefValue, internalRefValue };
 }
 
-describe('Encrypted Home Backup & Import (WL-P4-C2-03/04/BR3/BR4)', () => {
+describe('Encrypted Home Backup & Import', () => {
   test('never leaks plaintext secrets or raw master keys in .gvbackup and round-trips cross-directory with fresh master key', async () => {
     const srcHome = makePrivateTempDir('gv-bk-src-');
     const outDir = makePrivateTempDir('gv-bk-out-');
@@ -634,6 +634,165 @@ describe('Encrypted Home Backup & Import (WL-P4-C2-03/04/BR3/BR4)', () => {
     } finally {
       try { lockDb.exec('ROLLBACK;'); } catch { /* ignore */ }
       lockDb.close();
+    }
+  });
+
+  test('clone mode strips host-bound cryptographic vault identities while preserving user API keys, and migrate mode preserves all', async () => {
+    const srcHome = makePrivateTempDir('gv-bk-clone-vault-src-');
+    const outDir = makePrivateTempDir('gv-bk-clone-vault-out-');
+    const dstClone = makePrivateTempDir('gv-bk-clone-vault-dst-');
+    const dstMigrate = makePrivateTempDir('gv-bk-migrate-vault-dst-');
+    const outFile = join(outDir, 'vault-identities.gvbackup');
+    const passphrase = 'clone-vault-isolation-passphrase';
+
+    const store = new EncryptedSecretsStore(srcHome, { keyStorage: 'file' });
+    const openaiVal = ['user', 'openai', 'val', '1'].join('_');
+    store.set('OPENAI_API_KEY', openaiVal, 'daemon-needed');
+    store.set('GOODVIBES_RELAY_IDENTITY', '{"kty":"EC","d":"host-relay-priv"}', 'daemon-needed');
+    store.set('GOODVIBES_CLUSTER_GROUP_MATERIAL', '{"groupKey":"host-cluster-key"}', 'daemon-needed');
+    store.set('GOODVIBES_CLOUDFLARE_TUNNEL_TOKEN', 'cf-tunnel-host-token', 'daemon-needed');
+    store.set('push.vapid.keypair', '{"privateKey":"host-vapid"}', 'daemon-needed');
+    store.set('push.apns.cert', 'host-apns-cert', 'daemon-needed');
+    store.set('push.fcm.sa', 'host-fcm-sa', 'daemon-needed');
+    store.set('cluster.worker.node1', 'host-worker-tok', 'daemon-needed');
+    store.set('peer.alpha', 'host-peer-tok', 'daemon-needed');
+    store.dispose();
+
+    await exportEncryptedHomeBackup({
+      dataDir: srcHome,
+      outFile,
+      passphrase,
+      secretsStoreOptions: { keyStorage: 'file' },
+      kdfN: TEST_KDF_N,
+    });
+
+    // Clone mode MUST strip all host-bound vault identities and preserve OPENAI_API_KEY
+    const cloneRes = await importEncryptedHomeBackup({
+      inFile: outFile,
+      targetDir: dstClone,
+      passphrase,
+      mode: 'clone',
+      keyStorage: 'file',
+    });
+    expect(cloneRes.secretsImported).toBe(1);
+    expect(cloneRes.strippedHostBoundVaultKeys).toEqual(
+      expect.arrayContaining([
+        'GOODVIBES_RELAY_IDENTITY',
+        'GOODVIBES_CLUSTER_GROUP_MATERIAL',
+        'GOODVIBES_CLOUDFLARE_TUNNEL_TOKEN',
+        'push.vapid.keypair',
+        'push.apns.cert',
+        'push.fcm.sa',
+        'cluster.worker.node1',
+        'peer.alpha',
+      ]),
+    );
+    const clonedStore = await EncryptedSecretsStore.open(dstClone, { keyStorage: 'file' });
+    try {
+      expect(clonedStore.get('OPENAI_API_KEY')).toBe(openaiVal);
+      expect(clonedStore.has('GOODVIBES_RELAY_IDENTITY')).toBe(false);
+      expect(clonedStore.has('GOODVIBES_CLUSTER_GROUP_MATERIAL')).toBe(false);
+      expect(clonedStore.has('GOODVIBES_CLOUDFLARE_TUNNEL_TOKEN')).toBe(false);
+      expect(clonedStore.has('push.vapid.keypair')).toBe(false);
+      expect(clonedStore.has('push.apns.cert')).toBe(false);
+      expect(clonedStore.has('cluster.worker.node1')).toBe(false);
+      expect(clonedStore.has('peer.alpha')).toBe(false);
+    } finally {
+      clonedStore.dispose();
+    }
+
+    // Migrate mode preserves all 9 entries intact
+    const migRes = await importEncryptedHomeBackup({
+      inFile: outFile,
+      targetDir: dstMigrate,
+      passphrase,
+      mode: 'migrate',
+      keyStorage: 'file',
+    });
+    expect(migRes.secretsImported).toBe(9);
+    expect(migRes.strippedHostBoundVaultKeys).toEqual([]);
+  });
+
+  test('force restore of an empty vault deletes any prior OS keychain slot, and SQLite settlement enforces cancelled delivery_state, suspended active_turn_id clearing, non-background fleet_nodes idle, and unknown replay_class quarantine', async () => {
+    const srcHome = makePrivateTempDir('gv-bk-settle-src-');
+    const outDir = makePrivateTempDir('gv-bk-settle-out-');
+    const dstHome = makePrivateTempDir('gv-bk-settle-dst-');
+    const outFile = join(outDir, 'settle.gvbackup');
+    const passphrase = 'settle-recovery-passphrase';
+
+    // Seed goodvibes.db with streaming message, suspended session with stale active_turn_id,
+    // running non-background & background fleet_nodes, and unknown replay_class outbox row; ZERO vault secrets!
+    const srcDb = new Database(join(srcHome, 'goodvibes.db'));
+    srcDb.exec(`
+      CREATE TABLE runtime_meta (key TEXT PRIMARY KEY, value_int INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      INSERT INTO runtime_meta (key, value_int, updated_at) VALUES ('runtime_epoch', 3, 1000);
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, status TEXT NOT NULL, active_turn_id TEXT, updated_at INTEGER NOT NULL);
+      INSERT INTO sessions (id, status, active_turn_id, updated_at) VALUES ('s_run', 'running', 't1', 1000);
+      INSERT INTO sessions (id, status, active_turn_id, updated_at) VALUES ('s_susp', 'suspended', 't_stale', 1000);
+      CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, content TEXT NOT NULL, delivery_state TEXT NOT NULL, updated_at INTEGER NOT NULL);
+      INSERT INTO messages (id, session_id, content, delivery_state, updated_at) VALUES ('m_stream', 's_run', 'partial', 'streaming', 1000);
+      CREATE TABLE fleet_nodes (id TEXT PRIMARY KEY, status TEXT NOT NULL, is_background_service INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
+      INSERT INTO fleet_nodes (id, status, is_background_service, updated_at) VALUES ('fn_fg', 'running', 0, 1000);
+      INSERT INTO fleet_nodes (id, status, is_background_service, updated_at) VALUES ('fn_bg', 'running', 1, 1000);
+      CREATE TABLE outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL, replay_class TEXT, owner_epoch INTEGER, last_error TEXT);
+      INSERT INTO outbox (id, kind, status, replay_class, owner_epoch, last_error) VALUES ('o_custom', 'custom_op', 'running', 'custom_non_safe', 3, NULL);
+      INSERT INTO outbox (id, kind, status, replay_class, owner_epoch, last_error) VALUES ('o_safe', 'safe_op', 'running', 'replay_safe', 3, NULL);
+    `);
+    srcDb.close();
+
+    await exportEncryptedHomeBackup({
+      dataDir: srcHome,
+      outFile,
+      passphrase,
+      secretsStoreOptions: { keyStorage: 'file' },
+      kdfN: TEST_KDF_N,
+    });
+
+    // Seed targetDir with an existing keychain-backed vault
+    let deletedKeychainCount = 0;
+    let storedKey: Buffer | null = null;
+    const stubKeychain = {
+      name: 'stub-kc',
+      isAvailable: () => true,
+      getMasterKey: () => storedKey,
+      setMasterKey: (k: Buffer) => { storedKey = Buffer.from(k); },
+      deleteMasterKey: () => {
+        deletedKeychainCount += 1;
+        const had = storedKey !== null;
+        storedKey = null;
+        return had;
+      },
+    };
+    const priorStore = new EncryptedSecretsStore(dstHome, { keychain: stubKeychain });
+    priorStore.set('OPENAI_API_KEY', ['old', 'key', '1'].join('_'));
+    priorStore.dispose();
+    expect(storedKey).not.toBeNull();
+
+    await importEncryptedHomeBackup({
+      inFile: outFile,
+      targetDir: dstHome,
+      passphrase,
+      mode: 'migrate',
+      force: true,
+      secretsStoreOptions: { keychain: stubKeychain },
+    });
+
+    // Force-restoring empty vault cleared the prior OS keychain slot
+    expect(deletedKeychainCount).toBeGreaterThanOrEqual(1);
+    expect(storedKey).toBeNull();
+
+    // Verify SQLite settlement invariants
+    const gdb = new Database(join(dstHome, 'goodvibes.db'));
+    try {
+      expect(gdb.query<{ delivery_state: string }, []>("SELECT delivery_state FROM messages WHERE id = 'm_stream'").get()?.delivery_state).toBe('cancelled');
+      expect(gdb.query<{ status: string; active_turn_id: string | null }, []>("SELECT status, active_turn_id FROM sessions WHERE id = 's_run'").get()).toEqual({ status: 'idle', active_turn_id: null });
+      expect(gdb.query<{ status: string; active_turn_id: string | null }, []>("SELECT status, active_turn_id FROM sessions WHERE id = 's_susp'").get()).toEqual({ status: 'suspended', active_turn_id: null });
+      expect(gdb.query<{ status: string }, []>("SELECT status FROM fleet_nodes WHERE id = 'fn_fg'").get()?.status).toBe('idle');
+      expect(gdb.query<{ status: string }, []>("SELECT status FROM fleet_nodes WHERE id = 'fn_bg'").get()?.status).toBe('running');
+      expect(gdb.query<{ status: string }, []>("SELECT status FROM outbox WHERE id = 'o_custom'").get()?.status).toBe('unknown');
+      expect(gdb.query<{ status: string }, []>("SELECT status FROM outbox WHERE id = 'o_safe'").get()?.status).toBe('pending');
+    } finally {
+      gdb.close();
     }
   });
 });

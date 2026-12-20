@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { openExternalUrl } from '../lib/desktop-bridge.ts';
@@ -9,6 +9,10 @@ import { ConsolidationReceipts } from './ConsolidationReceipts.tsx';
 import { KnowledgeMap } from './KnowledgeMap.tsx';
 import { KnowledgePacketPanel } from './KnowledgePacketPanel.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
+
+const EcosystemOpsPanel = lazy(() =>
+  import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
+);
 
 type LibraryTab = 'memory' | 'knowledge' | 'skills' | 'templates' | 'bookmarks';
 
@@ -511,6 +515,9 @@ export function LibraryView(props: {
                   <pre className="gv-code" style={{ maxHeight: 340, overflowY: 'auto' }}>{skillPreview.content}</pre>
                 </div>
               )}
+              <Suspense fallback={<div className="gv-card gv-muted">Loading Skill Proposals Queue…</div>}>
+                <EcosystemOpsPanel client={client} initialSection="proposals" onNotify={onNotify} />
+              </Suspense>
             </div>
           )}
 

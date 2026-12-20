@@ -10,6 +10,8 @@ import {
   generateKeyPairSync,
   randomBytes,
 } from 'node:crypto';
+import { z } from 'zod';
+import type { ModuleContext } from '@goodvibes/contracts';
 import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -25,6 +27,18 @@ import { base64UrlDecode } from './relay-crypto.ts';
 export type PushPlatform = 'webpush' | 'apns' | 'fcm';
 
 export const MAX_PUSH_ENDPOINT_LENGTH = 2048;
+const CANONICAL_NATIVE_PUSH_ENDPOINT_RE = /^(apns|fcm):\/\/([A-Za-z0-9][A-Za-z0-9._-]{0,255})\/([0-9a-f]{32})$/;
+
+export function validateUnregisterPushEndpoint(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length > MAX_PUSH_ENDPOINT_LENGTH) {
+    throw new Error(`Push endpoint exceeds maximum length of ${MAX_PUSH_ENDPOINT_LENGTH} characters`);
+  }
+  if (CANONICAL_NATIVE_PUSH_ENDPOINT_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return validatePushEndpoint(trimmed);
+}
 
 export function validatePushEndpoint(raw: string): string {
   const trimmed = raw.trim();
@@ -378,6 +392,9 @@ function parseAndValidateFcmServiceAccount(rawJson: string): FcmServiceAccountCo
   if (parsedTokenUri.protocol !== 'https:' || parsedTokenUri.username || parsedTokenUri.password) {
     throw new Error('FCM service account token_uri must be a credential-free https:// URL');
   }
+  if (isRestrictedHost(parsedTokenUri.hostname)) {
+    throw new Error(`Blocked restricted FCM service account token_uri host: ${parsedTokenUri.hostname}`);
+  }
   return { projectId, clientEmail, privateKeyPem, tokenUri: parsedTokenUri.toString() };
 }
 
@@ -725,5 +742,54 @@ export function dispatchNativePlatformPush(input: {
     dnsLookupFn: input.dnsLookupFn,
     requestFn: input.requestFn,
     extraSecrets: input.extraSecrets,
+  });
+}
+
+export interface RegisterNativePushConfigRpcDeps {
+  readonly secretStore?: NativePushSecretStorePort | undefined;
+  readonly assertOwnerOnly: (action: string) => void;
+  readonly assertNonContinuationCaller: (action: string) => unknown;
+}
+
+export function registerNativePushConfigRpcs(
+  ctx: ModuleContext,
+  deps: RegisterNativePushConfigRpcDeps,
+): void {
+  ctx.registerRpc({
+    method: 'remote.push.configureApns',
+    riskClass: 'admin',
+    description: 'Configure APNs signing credentials (P-256 key, Team ID, Key ID) in encrypted daemon secret storage',
+    inputSchema: z.object({
+      teamId: z.string().trim().min(10).max(10),
+      keyId: z.string().trim().min(10).max(10),
+      privateKeyPem: z.string().min(1).max(16_384),
+      bundleId: z.string().trim().min(1).max(256).optional(),
+      sandbox: z.boolean().optional(),
+    }),
+    handler: async (p) => {
+      deps.assertOwnerOnly('configure APNs push credentials');
+      deps.assertNonContinuationCaller('configure APNs push credentials');
+      if (!deps.secretStore) {
+        throw new Error('Encrypted secretStore is required to persist APNs credentials');
+      }
+      return configureApnsCredentials(deps.secretStore, p);
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'remote.push.configureFcm',
+    riskClass: 'admin',
+    description: 'Configure FCM service account JSON credentials in encrypted daemon secret storage',
+    inputSchema: z.object({
+      serviceAccountJson: z.string().min(1).max(32_768),
+    }),
+    handler: async (p) => {
+      deps.assertOwnerOnly('configure FCM push credentials');
+      deps.assertNonContinuationCaller('configure FCM push credentials');
+      if (!deps.secretStore) {
+        throw new Error('Encrypted secretStore is required to persist FCM credentials');
+      }
+      return configureFcmCredentials(deps.secretStore, p);
+    },
   });
 }

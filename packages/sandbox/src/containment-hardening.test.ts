@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, win32 } from 'node:path';
 import { ancestorChain } from './fs-safety.ts';
 import {
+  assertSafeWorkspaceDir,
   buildAppContainerWorkspaceAclSpec,
   buildJobCpuRateControlBuffer,
   buildJobExtendedLimitInfoBuffer,
@@ -22,6 +23,7 @@ import {
   detectContainmentCapabilities,
   detectLandlockBackend,
   detectLinuxCgroupAvailability,
+  detectWindowsAppContainerSupport,
   discoverLocalOpenAiRuntimes,
   discoverOpenAiModels,
   ensurePrivateDir,
@@ -35,8 +37,10 @@ import {
   JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
   prepareWindowsAppContainerLaunch,
   PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+  readFileNoFollowSync,
   resolveShellCommandArgv,
   runContained,
+  SE_GROUP_ENABLED,
   spawnContainedProcess,
   stripDynamicLinkerEnv,
   WELL_KNOWN_CAPABILITY_INTERNET_CLIENT_SID,
@@ -46,6 +50,7 @@ import {
   WIN64_JOB_LIMIT_FLAGS_OFFSET,
   WIN64_JOB_MEMORY_LIMIT_OFFSET,
   WIN64_SECURITY_CAPABILITIES_SIZE,
+  WIN64_SID_AND_ATTRIBUTES_SIZE,
   wrapContainedCommand,
   wrapWithLinuxCgroup,
   writeFileAtomic,
@@ -318,19 +323,22 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     expect(macCaps.windowsAppContainerSupported).toBe(false);
     expect(macCaps.windowsJobSupported).toBe(false);
 
-    // Simulated Windows host -> AppContainer preferred, Job Object fallback, unavailable when both disabled
+    // Simulated Windows host -> fails closed on AppContainer until native spawn is implemented,
+    // reporting windows-job only with available=false (no OS filesystem/network containment).
     const winCaps = detectContainmentCapabilities({ platform: 'win32' });
-    expect(winCaps.available).toBe(true);
-    expect(winCaps.windowsAppContainerSupported).toBe(true);
+    expect(winCaps.available).toBe(false);
+    expect(winCaps.windowsAppContainerSupported).toBe(false);
     expect(winCaps.windowsJobSupported).toBe(true);
-    expect(winCaps.preferredBackend).toBe('windows-appcontainer');
+    expect(winCaps.preferredBackend).toBe('windows-job');
+    expect(winCaps.unavailableReason).toContain('AppContainer');
+    expect(detectWindowsAppContainerSupport()).toBe(false);
 
     const winJobOnlyCaps = detectContainmentCapabilities({
       platform: 'win32',
       windowsAppContainerProbe: () => false,
       windowsJobProbe: () => true,
     });
-    expect(winJobOnlyCaps.available).toBe(true);
+    expect(winJobOnlyCaps.available).toBe(false);
     expect(winJobOnlyCaps.windowsAppContainerSupported).toBe(false);
     expect(winJobOnlyCaps.windowsJobSupported).toBe(true);
     expect(winJobOnlyCaps.preferredBackend).toBe('windows-job');
@@ -1131,7 +1139,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     expect(vllm?.displayName).toBe('Authenticated vLLM');
   });
 
-  test('hasNetworkIsolationBackend enforces security invariant: true ONLY for bwrap(+net), seatbelt, or windows-appcontainer (NEVER windows-job alone)', () => {
+  test('hasNetworkIsolationBackend enforces security invariant: true ONLY for bwrap(+net) or seatbelt (false on Windows until native AppContainer spawn exists)', () => {
     expect(
       hasNetworkIsolationBackend({
         preferredBackend: 'bwrap',
@@ -1161,6 +1169,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       }),
     ).toBe(true);
 
+    // Windows AppContainer MUST fail closed (false) until native CreateProcessW(EXTENDED_STARTUPINFO_PRESENT) runs at spawn time
     expect(
       hasNetworkIsolationBackend({
         preferredBackend: 'windows-appcontainer',
@@ -1168,7 +1177,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         seatbeltPath: null,
         windowsAppContainerSupported: true,
       }),
-    ).toBe(true);
+    ).toBe(false);
 
     // CRITICAL: windows-job alone MUST NEVER claim network isolation
     expect(
@@ -1301,6 +1310,31 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     expect(isoView.getBigUint64(8, true)).toBe(0n);
     expect(isoView.getUint32(16, true)).toBe(0);
     expect(isoView.getUint32(20, true)).toBe(0);
+
+    // Non-isolated AppContainer MUST allocate SID_AND_ATTRIBUTES buffer when capabilitySidPointers are provided
+    // and MUST throw RangeError if neither capabilitySidPointers nor capabilitiesArrayPtr is supplied.
+    expect(() =>
+      buildSecurityCapabilitiesDescriptor({
+        appContainerSidPtr: 0x1234_5678n,
+        isolateNetwork: false,
+      }),
+    ).toThrow(RangeError);
+
+    const netCaps = buildSecurityCapabilitiesDescriptor({
+      appContainerSidPtr: 0x1234_5678n,
+      isolateNetwork: false,
+      capabilitySidPointers: [0xfeed_face_0001n],
+    });
+    expect(netCaps.networkIsolated).toBe(false);
+    expect(netCaps.capabilityCount).toBe(1);
+    expect(netCaps.capabilitySids).toEqual([WELL_KNOWN_CAPABILITY_INTERNET_CLIENT_SID]);
+    expect(netCaps.capabilitiesArrayBuffer?.byteLength).toBe(WIN64_SID_AND_ATTRIBUTES_SIZE);
+    const capArrView = new DataView(netCaps.capabilitiesArrayBuffer!.buffer);
+    expect(capArrView.getBigUint64(0, true)).toBe(0xfeed_face_0001n);
+    expect(capArrView.getUint32(8, true)).toBe(SE_GROUP_ENABLED);
+    const netView = new DataView(netCaps.buffer.buffer);
+    expect(netView.getBigUint64(8, true)).not.toBe(0n);
+    expect(netView.getUint32(16, true)).toBe(1);
 
     // Workspace ACL grant plan excludes sensitive credential/product-home paths
     const aclGrants = buildAppContainerWorkspaceAclSpec({
@@ -1462,5 +1496,74 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       '-Command',
       'Write-Output hi',
     ]);
+  });
+
+  test('assertSafeWorkspaceDir refuses Windows drive/system roots and UNC device paths', () => {
+    for (const forbidden of [
+      'C:\\',
+      'C:/',
+      'D:\\',
+      'C:\\Windows',
+      'C:\\Windows\\System32',
+      'c:\\windows\\system32\\drivers',
+      'C:\\Program Files',
+      'C:\\Program Files (x86)\\Common Files',
+      'C:\\ProgramData',
+      'C:\\Users',
+      '\\\\?\\C:\\Windows',
+      '\\\\.\\PhysicalDrive0',
+    ]) {
+      expect(() => assertSafeWorkspaceDir(forbidden)).toThrow(/system root/i);
+    }
+  });
+
+  test('readFileNoFollowSync reads regular files, enforces maxBytes, and refuses symlinks', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-nofollow-'));
+    try {
+      const real = join(dir, 'secret.txt');
+      const link = join(dir, 'link.txt');
+      writeFileSync(real, 'hello-world', 'utf8');
+      symlinkSync(real, link);
+
+      expect(readFileNoFollowSync(real).toString('utf8')).toBe('hello-world');
+      expect(() => readFileNoFollowSync(real, { maxBytes: 4 })).toThrow(/maximum allowed size/i);
+      expect(() => readFileNoFollowSync(link)).toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Landlock launcher uses O_NOFOLLOW and blocks forbidden binary auto-binds; Seatbelt grants literal-only rule for /tmp execPath', () => {
+    const base = mkdtempSync(join(tmpdir(), 'gv-ll-sb-'));
+    const ws = join(base, 'ws');
+    const fakeHome = join(base, 'home');
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(join(fakeHome, '.ssh'), { recursive: true });
+    const sshBin = join(fakeHome, '.ssh', 'evil-bin');
+    writeFileSync(sshBin, '#!/bin/sh\necho nope\n', { mode: 0o755 });
+    try {
+      const wrapped = buildLandlockWrappedCommand([sshBin], {
+        python3Path: '/usr/bin/python3',
+        abiVersion: 3,
+        cwd: ws,
+        homeDir: fakeHome,
+      });
+      const launcherSrc = wrapped[3] ?? '';
+      expect(launcherSrc).toContain('O_NOFOLLOW');
+      expect(launcherSrc).toContain('S_ISLNK');
+      const cfgJson = JSON.parse(wrapped[4] ?? '{}') as { ro?: string[] };
+      expect(cfgJson.ro ?? []).not.toContain(sshBin);
+      expect((cfgJson.ro ?? []).some((p) => p.includes('.ssh'))).toBe(false);
+
+      // Seatbelt: if own execPath is inside /tmp, must NOT grant (subpath "/tmp"), only literal execPath
+      const sbpl = buildSeatbeltProfile(ws, true, fakeHome, undefined, {
+        ownExecPathOverride: '/tmp/portable-bun',
+      });
+      expect(sbpl).not.toContain('(subpath "/tmp")');
+      expect(sbpl).not.toContain('(subpath "/private/tmp")');
+      expect(sbpl).toContain('(literal "/tmp/portable-bun")');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });

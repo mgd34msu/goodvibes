@@ -88,6 +88,7 @@ export interface AcpSubagentTaskRequest {
   readonly sessionId: string;
   readonly prompt: string;
   readonly cwd: string;
+  readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   readonly command?: readonly string[] | undefined;
   readonly model?: string | undefined;
   readonly tools?: readonly string[] | undefined;
@@ -123,6 +124,9 @@ export class AcpManager {
       const cmd = req.command && req.command.length > 0 ? req.command : getDefaultAcpAgentCommand();
       const ceiling: AcpRunnerCeilingTask = {
         workingDirectory: req.cwd,
+        ...(req.additionalWorkspaceRoots && req.additionalWorkspaceRoots.length > 0
+          ? { workingDirectories: [req.cwd, ...req.additionalWorkspaceRoots] }
+          : {}),
         ...(req.tools ? { tools: req.tools } : {}),
         ...(req.writeScope ? { writeScope: req.writeScope } : {}),
       };
@@ -163,6 +167,9 @@ export class AcpManager {
       session = await driver.startSession({
         sessionId: req.sessionId,
         cwd: req.cwd,
+        ...(req.additionalWorkspaceRoots && req.additionalWorkspaceRoots.length > 0
+          ? { additionalWorkspaceRoots: req.additionalWorkspaceRoots }
+          : {}),
         model: req.model,
         turnInputParty: effectiveTurnInputParty,
       });

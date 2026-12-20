@@ -2,8 +2,10 @@ import { describe, expect, test } from 'bun:test';
 import {
   GoodVibesClient,
   createMobileClientOptions,
+  deriveClientRendezvousId,
   getBrowserOrigin,
   hasBrowserWindow,
+  relayBase64UrlEncode,
   resolveFetchImpl,
   resolveWebSocketCtor,
   type ClientTunnelRequestInput,
@@ -32,13 +34,17 @@ import {
   type MobilePhoneNodeClient,
 } from './index.ts';
 
-function makeStubPairingPayload(): ParsedRelayPairingPayload {
+async function makeStubPairingPayload(seedByte = 4, label?: string): Promise<ParsedRelayPairingPayload> {
+  const pub = new Uint8Array(65).fill(seedByte);
+  pub[0] = 0x04;
+  const rendezvousId = await deriveClientRendezvousId(pub);
   return {
     relayUrl: 'wss://relay.goodvibes.example/v1/relay',
-    rendezvousId: 'rnd_test_mobile_01',
-    daemonStaticPub: new Uint8Array(65).fill(4),
-    daemonStaticPubBase64Url: 'BAQEB',
+    rendezvousId,
+    daemonStaticPub: pub,
+    daemonStaticPubBase64Url: relayBase64UrlEncode(pub),
     relayCode: 'RELAY-CODE-1234',
+    ...(label !== undefined ? { label } : {}),
   };
 }
 
@@ -590,7 +596,7 @@ describe('MobileSessionClient end-to-end cold relay pairing & resume', () => {
 
     const pairRes = await sessionClient.pairOverRelay({
       environmentId: 'workstation-1',
-      pairing: makeStubPairingPayload(),
+      pairing: await makeStubPairingPayload(),
       pairCode: '849201',
       deviceName: 'Pixel 9 Pro',
       principalId: 'owner-android',
@@ -615,6 +621,139 @@ describe('MobileSessionClient end-to-end cold relay pairing & resume', () => {
     await sessionClient.forgetEnvironment('workstation-1');
     expect(sessionClient.pool.getClient('workstation-1')).toBeNull();
     expect(await sessionClient.vault.loadCredential('workstation-1')).toBeNull();
+
+    sessionClient.dispose();
+  });
+
+  test('re-encodes parsed relay pairing for resume without directRoutes, forwards socketFactory, and isolates/prunes liveActivities', async () => {
+    const { adapter } = createTestPlatformAdapter();
+    const parsedPairing = await makeStubPairingPayload(7, 'Studio Mac');
+    const stubDialer = makeStubRelayDialer(() => ({
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(
+        JSON.stringify({
+          ok: true,
+          bearerToken: 'gvdev_mobile_parsed_01',
+          deviceId: 'dev_mobile_02',
+          deviceName: 'iPhone 16 Pro',
+          principalId: 'owner-ios',
+          scopes: ['read', 'write'],
+        }),
+      ),
+    }));
+    const customSocketFactory = async () => {
+      throw new Error('custom socketFactory sentinel');
+    };
+
+    const sessionClient = new MobileSessionClient({
+      adapter,
+      nowFn: () => 1_700_000_600_000,
+    });
+
+    // 1. Pair using ALREADY-PARSED pairing object + custom socketFactory
+    const pairRes = await sessionClient.pairOverRelay({
+      environmentId: 'env-a',
+      pairing: parsedPairing,
+      pairCode: '123456',
+      deviceName: 'iPhone 16 Pro',
+      dialer: stubDialer.dialer,
+      socketFactory: customSocketFactory,
+    });
+    expect(pairRes.credential.relayPairing?.startsWith('gvrelay1.')).toBe(true);
+    const saved = await sessionClient.vault.loadCredential('env-a');
+    expect(saved?.relayPairing?.startsWith('gvrelay1.')).toBe(true);
+
+    // 2. Resume purely from Keychain WITHOUT directRoutes -> succeeds via persisted gvrelay1.*
+    sessionClient.pool.removeEnvironment('env-a');
+    const resumed = await sessionClient.resumeEnvironment({
+      environmentId: 'env-a',
+      socketFactory: customSocketFactory,
+    });
+    expect(resumed).not.toBeNull();
+    const envRecord = sessionClient.pool.listEnvironments().find((e) => e.environmentId === 'env-a');
+    expect(envRecord?.routes.some((r) => r.kind === 'relay')).toBe(true);
+
+    // 3. Multi-environment liveActivities isolation, session.deleted pruning, forgetEnvironment cleanup & LRU 128 cap
+    const clientA = sessionClient.pool.registerEnvironment({
+      environmentId: 'env-iso-a',
+      routes: [{ kind: 'lan', url: 'ws://192.168.1.20:4878/ws' }],
+    });
+    const clientB = sessionClient.pool.registerEnvironment({
+      environmentId: 'env-iso-b',
+      routes: [{ kind: 'lan', url: 'ws://192.168.1.21:4878/ws' }],
+    });
+    // Re-track via resume/forget or direct pool events: register through pairOverRelay on two envs
+    const pairA = await sessionClient.pairOverRelay({
+      environmentId: 'env-live-a',
+      pairing: parsedPairing,
+      pairCode: '111111',
+      deviceName: 'Host A',
+      dialer: stubDialer.dialer,
+    });
+    const pairB = await sessionClient.pairOverRelay({
+      environmentId: 'env-live-b',
+      pairing: parsedPairing,
+      pairCode: '222222',
+      deviceName: 'Host B',
+      dialer: stubDialer.dialer,
+    });
+    expect(clientA).toBeDefined();
+    expect(clientB).toBeDefined();
+
+    // Emit turn.started for SAME sessionId on both env-live-a and env-live-b, then delete on env-live-a only
+    const emitToClient = (c: GoodVibesClient, ev: EventEnvelope): void => {
+      const raw = Reflect.get(c, 'eventListeners');
+      if (raw instanceof Set) {
+        for (const l of raw) {
+          if (typeof l === 'function') l(ev);
+        }
+      }
+    };
+    emitToClient(pairA.client, {
+      seq: 1,
+      eventId: 'e1',
+      ts: 1000,
+      sessionId: 'shared_sess',
+      event: { type: 'turn.started', sessionId: 'shared_sess', turnId: 't_a', driverId: 'native', userMessageId: 'u_a', assistantMessageId: 'a_a' },
+    });
+    emitToClient(pairB.client, {
+      seq: 1,
+      eventId: 'e2',
+      ts: 1001,
+      sessionId: 'shared_sess',
+      event: { type: 'turn.started', sessionId: 'shared_sess', turnId: 't_b', driverId: 'native', userMessageId: 'u_b', assistantMessageId: 'a_b' },
+    });
+    expect(sessionClient.getLiveActivity('shared_sess', 'env-live-a')?.status).toBe('running');
+    expect(sessionClient.getLiveActivity('shared_sess', 'env-live-b')?.status).toBe('running');
+
+    // Deleting session on env-live-a removes ONLY env-live-a's entry
+    emitToClient(pairA.client, {
+      seq: 2,
+      eventId: 'e3',
+      ts: 1002,
+      sessionId: 'shared_sess',
+      event: { type: 'session.deleted', sessionId: 'shared_sess' },
+    });
+    expect(sessionClient.getLiveActivity('shared_sess', 'env-live-a')).toBeUndefined();
+    expect(sessionClient.getLiveActivity('shared_sess', 'env-live-b')?.status).toBe('running');
+
+    // LRU cap (128) prevents unbounded growth
+    for (let i = 0; i < 140; i += 1) {
+      emitToClient(pairB.client, {
+        seq: i + 10,
+        eventId: `ev_cap_${i}`,
+        ts: 2000 + i,
+        sessionId: `sess_cap_${i}`,
+        event: { type: 'turn.started', sessionId: `sess_cap_${i}`, turnId: `t_${i}`, driverId: 'native', userMessageId: `u_${i}`, assistantMessageId: `a_${i}` },
+      });
+    }
+    expect(sessionClient.getLiveActivity('sess_cap_0', 'env-live-b')).toBeUndefined();
+    expect(sessionClient.getLiveActivity('sess_cap_139', 'env-live-b')?.status).toBe('running');
+
+    // forgetEnvironment removes all remaining liveActivities for that environment
+    await sessionClient.forgetEnvironment('env-live-b');
+    expect(sessionClient.getLiveActivity('sess_cap_139', 'env-live-b')).toBeUndefined();
 
     sessionClient.dispose();
   });

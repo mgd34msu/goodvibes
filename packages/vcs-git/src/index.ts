@@ -21,9 +21,9 @@ import {
   GitHardeningError,
   parseStrictGitPointerPath,
 } from './hardening.ts';
-
 export { buildHardenedGitArgs, buildHardenedGitEnv, GitHardeningError };
 export * from './handoff-bundle.ts';
+export * from './multi-repo-checkpoints.ts';
 export interface GitFileStatus {
   readonly path: string;
   readonly oldPath?: string | undefined;
@@ -304,7 +304,7 @@ export function isMarkedProductWorktree(worktreePath: string, expectedCommonGitD
   }
 }
 
-interface GitExecOptions extends VcsContainmentOptions {
+export interface GitExecOptions extends VcsContainmentOptions {
   readonly env?: Record<string, string | undefined> | undefined;
   readonly maxOutputBytes?: number | undefined;
   readonly timeoutMs?: number | undefined;
@@ -454,7 +454,7 @@ async function readStreamBoundedGit(
   return { text: new TextDecoder().decode(combined), truncated };
 }
 
-async function git(
+export async function execHardenedGit(
   cwd: string,
   args: readonly string[],
   options?: GitExecOptions,
@@ -577,6 +577,7 @@ async function git(
     truncated: res.truncated,
   };
 }
+const git = execHardenedGit;
 
 async function createTempCheckpointIndexDir(safeCwd: string, containment?: VcsContainmentOptions): Promise<string> {
   // Prefer placing the temporary index directory inside the repo's `.git` / worktree admin dir
@@ -1450,17 +1451,14 @@ export async function pruneOrphanManagedWorktrees(
       continue;
     }
 
-    if (normalizedActive.has(wtPath)) {
+    if (normalizedActive.has(wtPath) || wt.locked === true) {
       skippedActivePaths.push(wtPath);
       continue;
     }
 
     if (minAgeMs > 0) {
       const activityMs = getManagedWorktreeActivityMs(wtPath, expectedCommonGitDir);
-      if (activityMs > 0 && nowMs - activityMs < minAgeMs) {
-        skippedTooNewPaths.push(wtPath);
-        continue;
-      }
+      if (activityMs > 0 && nowMs - activityMs < minAgeMs) { skippedTooNewPaths.push(wtPath); continue; }
     }
 
     const canDeleteBranch = deleteBranches

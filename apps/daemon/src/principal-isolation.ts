@@ -99,13 +99,16 @@ export const GUEST_PARTICIPATE_RPC_METHODS = new Set<string>([
   'turn.cancel',
 ]);
 
-export const USER_VIEWER_DENIED_PREFIXES = [
+export const USER_NON_ADMIN_DENIED_PREFIXES = [
   'pty.',
   'preview.',
   'settings.',
   'secrets.',
   'plugins.',
   'mcp.',
+  'phone.',
+  'device.',
+  'pairing.',
   'cluster.',
   'cloudflare.',
   'peers.',
@@ -116,12 +119,47 @@ export const USER_VIEWER_DENIED_PREFIXES = [
   'share.',
   'browser.',
   'payments.',
+  'support.',
   'email.',
   'calendar.',
   'onepassword.',
   'ssh.',
   'tailscale.',
+  'channels.',
+  'schedules.',
+  'triggers.',
+  'watchers.',
+  'workflows.',
+  'ci.',
+  'observe.',
+  'power.',
+  'memory.',
+  'knowledge.',
+  'exposure.',
+  'hooks.',
+  'ha.',
+  'acp.',
+  'providers.credentials.',
+  'secretPrompt.',
+  'kanban.triage.',
+  'bitbucket.',
+  'azdo.',
+  'gitlab.',
+  'forgejo.',
+  'linear.',
+  'jira.',
+  'github.',
+  'occasions.',
+  'checkins.',
+  'bookmarks.',
+  'owner.',
   'voice.capture.',
+  'workspace.',
+] as const;
+
+export const USER_VIEWER_DENIED_PREFIXES = [
+  ...USER_NON_ADMIN_DENIED_PREFIXES,
+  'git.',
 ] as const;
 
 export const PASSKEY_OFFER_RPC_METHODS = new Set([
@@ -472,10 +510,11 @@ export function authorizePrincipalRpc(
         `User "${principal.userId}" (role="${principal.role}") lacks admin role required for "${method}"`,
       );
     }
-    if (
-      (principal.role === 'viewer' || principal.role === 'participant')
-      && USER_VIEWER_DENIED_PREFIXES.some((prefix) => method.startsWith(prefix))
-    ) {
+    const deniedPrefixes =
+      principal.role === 'viewer' || principal.role === 'participant'
+        ? USER_VIEWER_DENIED_PREFIXES
+        : USER_NON_ADMIN_DENIED_PREFIXES;
+    if (deniedPrefixes.some((prefix) => method.startsWith(prefix))) {
       return denyRpcAuth(
         'FORBIDDEN_MISSING_SCOPE',
         `User "${principal.userId}" (role="${principal.role}") cannot invoke host/privileged RPC "${method}"`,
@@ -543,6 +582,23 @@ export function authorizePrincipalRpc(
   return { ok: true };
 }
 
+function stripSessionHostPaths(session: SessionRecord): SessionRecord {
+  const { worktreePath: _wt, workspaceRoots, ...rest } = session;
+  if (!workspaceRoots || workspaceRoots.length === 0) {
+    return rest;
+  }
+  return {
+    ...rest,
+    workspaceRoots: workspaceRoots.map((root) => {
+      const { worktreePath: _rootWt, ...rootRest } = root;
+      return {
+        ...rootRest,
+        path: `[workspace]/${basename(root.path) || root.projectId || 'repo'}`,
+      };
+    }),
+  };
+}
+
 export function sanitizeSnapshotForPrincipal(
   snap: ReturnType<EventSink['getShellSnapshot']>,
   principal: AuthPrincipal | undefined,
@@ -561,10 +617,7 @@ export function sanitizeSnapshotForPrincipal(
         ...p,
         path: `[workspace]/${basename(p.path) || p.name}`,
       })),
-      sessions: out.sessions.map((s) => {
-        const { worktreePath: _wt, ...rest } = s;
-        return rest;
-      }),
+      sessions: out.sessions.map((s) => stripSessionHostPaths(s)),
       drivers: out.drivers.map((d) => {
         const { binaryPath: _bp, ...rest } = d;
         return rest;
@@ -640,6 +693,7 @@ export function sanitizeEventEnvelopeForPrincipal(
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
   resolveSessionProjectId?: (sessionId: string) => string | undefined,
+  isRoomAllowedForPrincipal?: (roomId: string, principal: AuthPrincipal) => boolean,
 ): EventEnvelope | null {
   const domain = getEventDomain(envelope.event);
   const isPeer = isPeerPrincipal(principal);
@@ -665,6 +719,38 @@ export function sanitizeEventEnvelopeForPrincipal(
       if (!principal.workspaceIds.includes(envelope.event.project.id)) return null;
     } else if (envelope.event.type === 'session.created' || envelope.event.type === 'session.updated') {
       if (!principal.workspaceIds.includes(envelope.event.session.projectId)) return null;
+    } else if (envelope.event.type === 'fleet.upserted') {
+      const nodeSid = envelope.event.node.sessionId;
+      if (!nodeSid) return null;
+      const projId = resolveSessionProjectId?.(nodeSid);
+      if (!projId || !principal.workspaceIds.includes(projId)) return null;
+    } else if (envelope.event.type === 'fleet.removed') {
+      if (!envelope.sessionId || !resolveSessionProjectId) return null;
+      const projId = resolveSessionProjectId(envelope.sessionId);
+      if (!projId || !principal.workspaceIds.includes(projId)) return null;
+    } else if (domain === 'room') {
+      if (envelope.event.type === 'room.created') {
+        const rm = envelope.event.room;
+        const pKey = toPrincipalKey(principal);
+        const allowedRoom = Boolean(
+          (rm.projectId && principal.workspaceIds.includes(rm.projectId))
+          || rm.participants.some((pt) => pt.principalId === pKey),
+        );
+        if (!allowedRoom) return null;
+      } else {
+        const roomEv = envelope.event as { readonly roomId?: string };
+        const evRoomId = roomEv.roomId;
+        const allowedViaRoom = Boolean(evRoomId && isRoomAllowedForPrincipal?.(evRoomId, principal));
+        const allowedViaSession = Boolean(
+          envelope.sessionId
+          && resolveSessionProjectId
+          && (() => {
+            const projId = resolveSessionProjectId(envelope.sessionId);
+            return Boolean(projId && principal.workspaceIds.includes(projId));
+          })(),
+        );
+        if (!allowedViaRoom && !allowedViaSession) return null;
+      }
     } else if (envelope.sessionId && resolveSessionProjectId) {
       const projId = resolveSessionProjectId(envelope.sessionId);
       if (projId !== undefined && !principal.workspaceIds.includes(projId)) return null;
@@ -672,6 +758,13 @@ export function sanitizeEventEnvelopeForPrincipal(
   }
 
   if (principal?.sessionId && domain !== 'room' && envelope.sessionId !== principal.sessionId) {
+    return null;
+  }
+
+  if (
+    (envelope.event.type === 'secret_prompt.requested' || envelope.event.type === 'secret_prompt.resolved')
+    && !isOwnerPrincipal(principal)
+  ) {
     return null;
   }
 
@@ -730,16 +823,26 @@ export function sanitizeEventEnvelopeForPrincipal(
     case 'session.created':
     case 'session.updated': {
       if (stripPaths) {
-        const { worktreePath: _wt, ...rest } = sanitizedEvent.session;
+        const strippedSession = stripSessionHostPaths(sanitizedEvent.session);
         sanitizedEvent = {
           ...sanitizedEvent,
-          session: stripOptionalRecordKeys(rest, ['binaryPath']),
+          session: stripOptionalRecordKeys(strippedSession, ['binaryPath']),
         };
       } else {
         const cleanedSession = stripOptionalRecordKeys(sanitizedEvent.session, ['binaryPath']);
         if (cleanedSession !== sanitizedEvent.session) {
           sanitizedEvent = { ...sanitizedEvent, session: cleanedSession };
         }
+      }
+      break;
+    }
+    case 'checkpoint.created': {
+      if (stripPaths && sanitizedEvent.checkpoint.repoPath !== undefined) {
+        const { repoPath: _rp, ...restCp } = sanitizedEvent.checkpoint;
+        sanitizedEvent = {
+          ...sanitizedEvent,
+          checkpoint: restCp,
+        };
       }
       break;
     }
@@ -793,12 +896,7 @@ export function sanitizeSessionRecordForPrincipal(
 ): SessionRecord {
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
   const isRestricted = isRestrictedDevicePrincipal(principal);
-  const stripped: SessionRecord = stripPaths
-    ? (() => {
-        const { worktreePath: _wt, ...rest } = session;
-        return rest;
-      })()
-    : session;
+  const stripped: SessionRecord = stripPaths ? stripSessionHostPaths(session) : session;
   const effectiveCtx = getPrincipalRedactionContext(principal, redactionContext);
   if (isRestricted) {
     return redactValue(stripped, 'export', effectiveCtx) as SessionRecord;
@@ -816,10 +914,11 @@ export function sanitizeSessionDetailForPrincipal(
   const out = stripPaths
     ? {
         ...detail,
-        session: (() => {
-          const { worktreePath: _wt, ...rest } = detail.session;
-          return rest;
-        })(),
+        session: stripSessionHostPaths(detail.session),
+        checkpoints: detail.checkpoints.map((cp) => {
+          const { repoPath: _rp, ...restCp } = cp;
+          return restCp;
+        }),
       }
     : detail;
   const effectiveCtx = getPrincipalRedactionContext(principal, redactionContext);
@@ -827,4 +926,31 @@ export function sanitizeSessionDetailForPrincipal(
     return redactValue(out, 'export', effectiveCtx) as NonNullable<ReturnType<EventSink['getSessionDetail']>>;
   }
   return redactValue(out, 'local', { secretValues: effectiveCtx.secretValues }) as NonNullable<ReturnType<EventSink['getSessionDetail']>>;
+}
+
+export function sanitizeDriverStatusesForPrincipal<T extends { readonly binaryPath?: string | undefined }>(
+  statuses: readonly T[],
+  principal: AuthPrincipal | undefined,
+  redactionContext?: ExportRedactionContext | undefined,
+): readonly T[] {
+  const out = shouldStripHostPathsForPrincipal(principal)
+    ? statuses.map(({ binaryPath: _bp, ...rest }) => rest as T)
+    : statuses;
+  const effectiveCtx = getPrincipalRedactionContext(principal, redactionContext);
+  if (isRestrictedDevicePrincipal(principal)) {
+    return redactValue(out, 'export', effectiveCtx) as readonly T[];
+  }
+  return redactValue(out, 'local', { secretValues: effectiveCtx.secretValues }) as readonly T[];
+}
+
+export function redactRpcOutputForPrincipal<T>(
+  value: T,
+  principal: AuthPrincipal | undefined,
+  redactionContext?: ExportRedactionContext | undefined,
+): T {
+  const effectiveCtx = getPrincipalRedactionContext(principal, redactionContext);
+  if (isRestrictedDevicePrincipal(principal)) {
+    return redactValue(value, 'export', effectiveCtx) as T;
+  }
+  return redactValue(value, 'local', { secretValues: effectiveCtx.secretValues }) as T;
 }

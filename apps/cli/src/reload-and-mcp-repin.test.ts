@@ -224,7 +224,7 @@ describe('/reload slash command, mcp repin/oauth, and plugin status/reload', () 
       errOut: (s) => { err += s; },
     });
     expect(repinCode).toBe(0);
-    expect(calls[0]).toEqual({ method: 'mcp.repin', params: { id: 'github', serverName: 'github' } });
+    expect(calls[0]).toEqual({ method: 'mcp.repin', params: { id: 'github' } });
     const repinJson = JSON.parse(out) as { ok: boolean; mode: string; pinnedCount: number };
     expect(repinJson.ok).toBe(true);
     expect(repinJson.mode).toBe('daemon');

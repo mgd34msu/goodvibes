@@ -24,6 +24,7 @@ import type {
   PendingPhoneCommandRecord,
 } from './daemon-context.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
+import type { DaemonExecutionRuntime } from './execution-runtime.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 
@@ -55,6 +56,7 @@ export interface DaemonCleanupRefs {
   nativeDriver: NativeAgentDriver | undefined;
   claudeDriver: ClaudeCodeAgentDriver | undefined;
   pluginHost: DaemonPluginHost | undefined;
+  execution: DaemonExecutionRuntime | undefined;
 }
 
 export function createEmptyCleanupRefs(): DaemonCleanupRefs {
@@ -86,6 +88,7 @@ export function createEmptyCleanupRefs(): DaemonCleanupRefs {
     nativeDriver: undefined,
     claudeDriver: undefined,
     pluginHost: undefined,
+    execution: undefined,
   };
 }
 
@@ -290,6 +293,7 @@ export function createDaemonStopper(deps: {
       }
       codeIndexStores.clear();
       try { universalHttpMcp.close(); } catch { /* ignore */ }
+      try { await cleanupRefs.execution?.dispose(); } catch { /* ignore */ }
       try { turnPipeline.clearAllCoreToolState(); } catch { /* ignore */ }
       try { stopAllBackgroundProcesses(); } catch { /* ignore */ }
       try { await registry.disposeAll(); } catch { /* ignore */ }
@@ -429,6 +433,7 @@ export async function cleanupFailedStartup(deps: {
     cleanupRefs.codeIndexStores.clear();
   }
   try { cleanupRefs.universalHttpMcp?.close(); } catch { /* ignore */ }
+  try { await cleanupRefs.execution?.dispose(); } catch { /* ignore */ }
   try { stopAllBackgroundProcesses(); } catch { /* ignore */ }
   try { cleanupRefs.hub?.dispose(); } catch { /* ignore */ }
   try { await cleanupRefs.registry?.disposeAll(); } catch { /* ignore */ }

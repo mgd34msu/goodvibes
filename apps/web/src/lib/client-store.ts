@@ -12,6 +12,7 @@ import type {
   DriverStatusRecord,
   FleetNodeRecord,
   MessageRecord,
+  OneUseSecretPromptRecord,
   PermissionMode,
   PreviewTargetRecord,
   ProjectRecord,
@@ -37,6 +38,8 @@ function hasStructuralChange(prev: ClientRuntimeState, next: ClientRuntimeState)
     || prev.projects !== next.projects
     || prev.sessions !== next.sessions
     || prev.approvals !== next.approvals
+    || prev.pendingSecretPrompts !== next.pendingSecretPrompts
+    || prev.suspendedBySession !== next.suspendedBySession
     || prev.fleet !== next.fleet
     || prev.previews !== next.previews
     || prev.deletedAtCursorBySession !== next.deletedAtCursorBySession
@@ -215,6 +218,10 @@ export function useProjectList(store: ClientStore): readonly ProjectRecord[] {
 
 export function usePendingApprovals(store: ClientStore): readonly ApprovalRecord[] {
   return useClientStore(store, (s) => s.approvals);
+}
+
+export function usePendingSecretPrompts(store: ClientStore): readonly OneUseSecretPromptRecord[] {
+  return useClientStore(store, (s) => s.pendingSecretPrompts);
 }
 
 export function useFleet(store: ClientStore): readonly FleetNodeRecord[] {

@@ -33,17 +33,23 @@ const AGY_BINARY_NAMES = new Set([
   'antigravity.bat',
 ]);
 
+function crossPlatformBasename(rawPath: string): string {
+  const stripped = rawPath.replace(/[\\/]+$/, '');
+  const idx = Math.max(stripped.lastIndexOf('/'), stripped.lastIndexOf('\\'));
+  return (idx >= 0 ? stripped.slice(idx + 1) : stripped).toLowerCase();
+}
+
 export function isAntigravityBinaryPath(binaryPath: string): boolean {
   const trimmed = binaryPath.trim();
   if (!trimmed) return false;
-  if (AGY_BINARY_NAMES.has(basename(trimmed).toLowerCase())) return true;
+  if (AGY_BINARY_NAMES.has(crossPlatformBasename(trimmed))) return true;
   // Walk intermediate symlink hops (e.g. wrapper -> agy -> cli) so an intermediate
   // symlink named `agy` / `antigravity` cannot be hidden behind a benign final target.
   try {
     let current = trimmed;
     const visited = new Set<string>();
     for (let hop = 0; hop < 40; hop += 1) {
-      if (AGY_BINARY_NAMES.has(basename(current).toLowerCase())) return true;
+      if (AGY_BINARY_NAMES.has(crossPlatformBasename(current))) return true;
       if (visited.has(current)) break;
       visited.add(current);
       const lst = lstatSync(current);
@@ -51,12 +57,12 @@ export function isAntigravityBinaryPath(binaryPath: string): boolean {
       const linkTarget = readlinkSync(current);
       current = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(current), linkTarget);
     }
-    if (AGY_BINARY_NAMES.has(basename(current).toLowerCase())) return true;
+    if (AGY_BINARY_NAMES.has(crossPlatformBasename(current))) return true;
   } catch { /* ignore missing/broken/unreadable path */ }
   try {
     if (existsSync(trimmed)) {
       const real = realpathSync(trimmed);
-      if (AGY_BINARY_NAMES.has(basename(real).toLowerCase())) return true;
+      if (AGY_BINARY_NAMES.has(crossPlatformBasename(real))) return true;
     }
   } catch { /* ignore broken/unreadable path */ }
   return false;

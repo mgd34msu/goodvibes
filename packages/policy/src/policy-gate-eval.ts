@@ -154,7 +154,7 @@ export function checkNeverRunWithPatterns(
       }
     }
   }
-  // Defense-in-depth (D1-44): when a wrapper aborted early on an unrecognized or abbreviated option
+  // Defense-in-depth: when a wrapper aborted early on an unrecognized or abbreviated option
   // (e.g. `nice --10 sh -c 'cd / && rm -rf .'`, `env --ig sh -c ...`, `gdb --ex '!rm -rf /'`),
   // recover and walk trailing command operands / debugger shell hooks so built-in hard safety rails
   // still enforce hard `deny` even in default `yolo` mode.
@@ -845,6 +845,7 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
           ctx.taintLedger.getRevision(req.sessionId),
           req.mode,
           req.workspaceRoot,
+          req.additionalWorkspaceRoots ?? null,
           req.toolName,
           effectiveRiskClass,
           req.battery ?? '',

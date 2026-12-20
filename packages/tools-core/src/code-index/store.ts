@@ -28,6 +28,11 @@ import {
   topKCosineSearch,
   type VectorBackend,
 } from './sqlite-vec-loader.ts';
+import {
+  buildCodebaseForContext,
+  getCodebaseStatusForContext,
+  runCodebaseSearchForContext,
+} from './multi-root.ts';
 
 /**
  * SQLite (`sqlite-vec` `vec0` + automatic `pure-ts-cosine` fallback) Semantic Code Index,
@@ -1558,8 +1563,8 @@ export function createCodebaseTools(
     inputSchema: z.object({}),
     describeActivity: () => ({ label: 'Checking codebase index status' }),
     async execute(_input, ctx) {
-      const st = resolveStore(ctx.workspaceRoot).status();
-      return { ok: true, output: JSON.stringify(st, null, 2), summary: `${st.fileCount} files / ${st.chunkCount} chunks (${st.vectorBackend})` };
+      const { status, summary } = getCodebaseStatusForContext(storeOrResolver, ctx);
+      return { ok: true, output: JSON.stringify(status, null, 2), summary };
     },
   };
 
@@ -1570,14 +1575,8 @@ export function createCodebaseTools(
     inputSchema: z.object({}),
     describeActivity: () => ({ label: 'Building codebase semantic index' }),
     async execute(_input, ctx) {
-      const rep = await resolveStore(ctx.workspaceRoot).buildFull(ctx.signal, {
-        secretValues: ctx.secretValuesProvider?.(),
-      });
-      return {
-        ok: !rep.aborted,
-        output: JSON.stringify(rep, null, 2),
-        summary: `${rep.indexedFiles} indexed, ${rep.skippedUnchanged} unchanged (${rep.vectorBackend})`,
-      };
+      const { ok, report, summary } = await buildCodebaseForContext(storeOrResolver, ctx);
+      return { ok, output: JSON.stringify(report, null, 2), summary };
     },
   };
 
@@ -1591,18 +1590,8 @@ export function createCodebaseTools(
     }),
     describeActivity: (input) => ({ label: `Searching codebase: ${input.query.slice(0, 48)}` }),
     async execute(input, ctx) {
-      const secretValues = ctx.secretValuesProvider?.();
-      const res = await resolveStore(ctx.workspaceRoot).search(input.query, {
-        limit: input.limit,
-        judgmentPort: ctx.judgmentPort,
-        signal: ctx.signal,
-        secretValues,
-      });
-      return {
-        ok: true,
-        output: redactLocalText(JSON.stringify(res, null, 2), secretValues),
-        summary: `${res.hits.length} ${res.retrieval} hit${res.hits.length === 1 ? '' : 's'}`,
-      };
+      const { output, summary } = await runCodebaseSearchForContext(storeOrResolver, ctx, input.query, input.limit);
+      return { ok: true, output, summary };
     },
   };
 

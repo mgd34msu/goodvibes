@@ -139,7 +139,7 @@ function makeLargeProviderCatalog(count: number): ProviderModalEntry[] {
   return out;
 }
 
-describe('WL-P1-G2-04: Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
+describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
   const largeModels = makeLargeModelCatalog(200);
   const largeProviders = makeLargeProviderCatalog(200);
   const sampleFiles: ChangedFileEntry[] = [
@@ -795,7 +795,7 @@ describe('WL-P1-G2-04: Zero-jitter ModalSizePreset & 16-modal geometry invariant
     }
   });
 
-  test('WL-P3-B3-BR2: plugins and panels modals strip ANSI/OSC/DCS escape injection from all untrusted fields', () => {
+  test('plugins and panels modals strip ANSI/OSC/DCS escape injection from all untrusted fields', () => {
     const evil = '\x1b[31mRED\x1b[0m\x1b]8;;https://evil.example\x07LINK\x1b]8;;\x07\x1b]52;c;SGVsbG8=\x07\x1bP+q\x1b\\';
     const pluginsLayer = buildPluginsManagerModal({
       plugins: [
@@ -866,7 +866,7 @@ describe('WL-P1-G2-04: Zero-jitter ModalSizePreset & 16-modal geometry invariant
   });
 });
 
-describe('WL-P1-G2-02 + BR1: Declarative modal KeyContexts & dynamic shortcuts help', () => {
+describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
   test('all 19 modal contexts are registered with zero default conflicts', () => {
     const kb = new KeybindingsManager();
     const ids = kb.getRegisteredContextIds();
@@ -925,7 +925,7 @@ describe('WL-P1-G2-02 + BR1: Declarative modal KeyContexts & dynamic shortcuts h
   });
 });
 
-describe('WL-P1-G2-05: Shared ranking & memoized resolveModelWorkspaceView', () => {
+describe('Shared ranking & memoized resolveModelWorkspaceView', () => {
   test('resolveModelWorkspaceView memoizes by input tuple and ranks Configured > Subscription > Pinned > Recent', () => {
     const models: ModelCatalogEntry[] = [
       { id: 'openai/gpt-4o-mini', provider: 'openai', available: false, pricingTier: 'paid' },
@@ -966,7 +966,7 @@ describe('WL-P1-G2-05: Shared ranking & memoized resolveModelWorkspaceView', () 
   });
 });
 
-describe('WL-P1-G3-01: 60fps dirty-frame coalescing & zero 2x renders per token', () => {
+describe('60fps dirty-frame coalescing & zero 2x renders per token', () => {
   test('50 rapid streaming tokens coalesce cleanly and NEVER paint 2x per token (both syncRender=false and syncRender=true)', async () => {
     const makeFakeClient = () => {
       const eventListeners = new Set<(env: EventEnvelope) => void>();
@@ -992,6 +992,7 @@ describe('WL-P1-G3-01: 60fps dirty-frame coalescing & zero 2x renders per token'
         drivers: [],
         projects: [],
         sessions: [session],
+        pendingSecretPrompts: [],
         messagesBySession: {
           'sess-1': [
             {
@@ -1203,7 +1204,7 @@ describe('WL-P1-G3-01: 60fps dirty-frame coalescing & zero 2x renders per token'
   });
 });
 
-describe('WL-P1-G3-02: Incremental line-wrap cache performance regression (2,000-line transcript)', () => {
+describe('Incremental line-wrap cache performance regression (2,000-line transcript)', () => {
   test('p95 compositor.render on 2,000-line transcript incremental updates is <= 4ms with >99% wrap cache hit rate', () => {
     let cols = 100;
     const rows = 30;

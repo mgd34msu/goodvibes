@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main, goodvibes-next]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -20,16 +23,17 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@2b176a6b5791d2936279933758b9758778f94cb4 # v2.2.0
         with:
           bun-version: 1.3.14
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@613fa13859dca685155f9a6566d7f35390c50ec2 # master
         with:
+          toolchain: stable
           components: clippy
 
       - name: Install Linux Tauri & sandbox system libraries
@@ -41,6 +45,33 @@ jobs:
 
       - name: Install workspace dependencies
         run: bun install --frozen-lockfile
+
+      - name: Verify macOS XNU struct socket_fdinfo ABI offsets & live loopback peer ownership
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_C="$(mktemp -d)/verify_xnu_offsets.c"
+          cat <<'EOF' > "$TMP_C"
+          #include <assert.h>
+          #include <stddef.h>
+          #include <sys/proc_info.h>
+          int main(void) {
+            assert(sizeof(struct socket_fdinfo) == 792);
+            assert(offsetof(struct socket_fdinfo, psi.soi_family) == 184);
+            assert(offsetof(struct socket_fdinfo, psi.soi_kind) == 256);
+            assert(offsetof(struct socket_fdinfo, psi.soi_proto.pri_tcp.tcpsi_ini.insi_fport) == 264);
+            assert(offsetof(struct socket_fdinfo, psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport) == 268);
+            assert(offsetof(struct socket_fdinfo, psi.soi_proto.pri_tcp.tcpsi_ini.insi_vflag) == 288);
+            assert(offsetof(struct socket_fdinfo, psi.soi_proto.pri_tcp.tcpsi_ini.insi_faddr) == 296);
+            assert(offsetof(struct socket_fdinfo, psi.soi_proto.pri_tcp.tcpsi_ini.insi_laddr) == 312);
+            assert(offsetof(struct socket_fdinfo, psi.soi_proto.pri_tcp.tcpsi_state) == 344);
+            return 0;
+          }
+          EOF
+          clang -Wall -Werror "$TMP_C" -o "${TMP_C}.bin"
+          "${TMP_C}.bin"
+          bun scripts/test.ts packages/sandbox/src/loopback-peer.test.ts
 
       - name: Run full validation suite (12 gates)
         run: bun run validate
@@ -55,10 +86,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@2b176a6b5791d2936279933758b9758778f94cb4 # v2.2.0
         with:
           bun-version: 1.3.14
 
@@ -79,10 +110,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@2b176a6b5791d2936279933758b9758778f94cb4 # v2.2.0
         with:
           bun-version: 1.3.14
 
@@ -94,10 +125,10 @@ jobs:
       - name: Install workspace dependencies
         run: bun install --frozen-lockfile
 
-      - name: Verify live bwrap containment tests
+      - name: Verify full sandbox containment suite under live bwrap
         env:
           GOODVIBES_REQUIRE_LIVE_BWRAP: '1'
-        run: bun run test:one packages/sandbox/src/index.test.ts
+        run: bun scripts/test.ts packages/sandbox/src
 
   secret-scan:
     name: Gitleaks Secret Scan
@@ -107,12 +138,12 @@ jobs:
       pull-requests: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
 
       - name: Run gitleaks with .gitleaks.toml
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@e6dab246340401bf53eec993b8f05aebe80ac636 # v2.3.4
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_CONFIG: .gitleaks.toml

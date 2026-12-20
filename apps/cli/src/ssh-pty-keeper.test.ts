@@ -90,7 +90,7 @@ afterEach(async () => {
   }
 });
 
-describe('WL-P5-D4-05 + WL-P5-D4-BR5: Persistent Detached Remote SSH PTY Keeper', () => {
+describe('Persistent Detached Remote SSH PTY Keeper', () => {
   test('verifies SO_PEERCRED / getpeereid peer UID check and safe ptyId validation', () => {
     expect(PYTHON_PTY_KEEPER_DAEMON_SCRIPT).toContain('SO_PEERCRED');
     expect(PYTHON_PTY_KEEPER_DAEMON_SCRIPT).toContain('getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED');
@@ -291,6 +291,68 @@ describe('WL-P5-D4-05 + WL-P5-D4-BR5: Persistent Detached Remote SSH PTY Keeper'
     expect(attachedBig.replay).toContain('TAIL_SURVIVED_4MIB');
 
     await keeper.close(bigPty.ptyId);
+    keeper.dispose();
+  });
+
+  test('rejects duplicate live ptyId without orphaning keeper and bounds write timeout against SIGSTOP child', async () => {
+    const workspaceDir = makeTmpDir('gv-pty-dup-ws-');
+    const runtimeRoot = makeTmpDir('gv-pty-dup-xdg-');
+
+    const client = createLocalPythonSshClient(workspaceDir, runtimeRoot);
+    await client.start();
+    const keeper = new SshPersistentPtyClient(client);
+
+    // 1. Open a live keeper with explicit ptyId and verify a duplicate open refuses without orphaning it
+    const original = await keeper.open({
+      ptyId: 'dup-guard-1',
+      argv: ['python3', '-c', 'import sys, time; sys.stdout.write("ALIVE_ORIG\\n"); sys.stdout.flush(); time.sleep(60)'],
+      idleTtlSec: 30,
+    });
+    spawnedPtyIds.push({ runtimeDir: runtimeRoot, workspaceDir, ptyId: original.ptyId });
+
+    await waitUntil(async () => {
+      const att = await keeper.attach('dup-guard-1', { fromSeq: 0, stream: false });
+      return att.replay.includes('ALIVE_ORIG');
+    }, 'original keeper ready');
+
+    await expect(
+      keeper.open({
+        ptyId: 'dup-guard-1',
+        argv: ['/bin/sh', '-c', 'echo hijacked'],
+        idleTtlSec: 30,
+      }),
+    ).rejects.toThrow(/already running/i);
+
+    // Original keeper must still be intact and respond with its original PID
+    const listedAfterDup = await keeper.list();
+    const stillOriginal = listedAfterDup.ptys.find((p) => p.ptyId === 'dup-guard-1');
+    expect(stillOriginal?.pid).toBe(original.pid);
+    expect(stillOriginal?.exited).toBe(false);
+
+    // 2. SIGSTOP the child, flood stdin past kernel PTY buffer, and prove keeper stays responsive (no deadlock!)
+    process.kill(original.pid, 'SIGSTOP');
+    try {
+      const lineChunk = `${'Z'.repeat(63)}\n`.repeat(256); // 16 KiB newline-delimited payload
+      let sawTimeoutError = false;
+      for (let i = 0; i < 16; i += 1) {
+        try {
+          await client.invokeTool('pty_write', { ptyId: 'dup-guard-1', data: lineChunk, timeoutMs: 250 });
+        } catch (err) {
+          if (/timed out/i.test(err instanceof Error ? err.message : String(err))) {
+            sawTimeoutError = true;
+            break;
+          }
+        }
+      }
+      expect(sawTimeoutError).toBe(true);
+      // Keeper must immediately answer info/list RPCs (NOT deadlocked)
+      const afterTimeoutList = await keeper.list();
+      expect(afterTimeoutList.ptys.some((p) => p.ptyId === 'dup-guard-1')).toBe(true);
+    } finally {
+      try { process.kill(original.pid, 'SIGCONT'); } catch { /* ignore */ }
+    }
+
+    await keeper.close('dup-guard-1');
     keeper.dispose();
   });
 });

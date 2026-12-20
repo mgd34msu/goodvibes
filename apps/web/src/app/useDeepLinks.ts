@@ -58,6 +58,7 @@ export interface UseDeepLinksParams {
   readonly setPlacesInitialTab: Dispatch<SetStateAction<TabDeepLinkRequest<'mcp' | 'phone'> | undefined>>;
   readonly setWorkInitialTab: Dispatch<SetStateAction<TabDeepLinkRequest<WorkSubTab> | undefined>>;
   readonly setFocusApprovalId: Dispatch<SetStateAction<string | undefined>>;
+  readonly onSwitchHost?: ((hostId: string) => void) | undefined;
   readonly onSelectPluginPage?: ((panelKey: string | undefined) => void) | undefined;
   readonly openInspector: (tab?: InspectorTab) => void;
   readonly openSettingsTab: (tab?: SettingsSection) => void;
@@ -86,6 +87,7 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
     setPlacesInitialTab,
     setWorkInitialTab,
     setFocusApprovalId,
+    onSwitchHost,
     onSelectPluginPage,
     openInspector,
     openSettingsTab,
@@ -112,6 +114,20 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
       const [cleanPath, queryStr] = stripped.split('?');
       const clean = (cleanPath ?? '').trim();
       const params = new URLSearchParams(queryStr ?? '');
+      if (clean.startsWith('host/')) {
+        const tail = clean.slice('host/'.length);
+        const slashIdx = tail.indexOf('/');
+        const hostId = (slashIdx >= 0 ? tail.slice(0, slashIdx) : tail).trim();
+        const subroute = (slashIdx >= 0 ? tail.slice(slashIdx + 1) : '').replace(/^\/+/, '').trim();
+        if (hostId) {
+          onSwitchHost?.(hostId);
+        }
+        if (subroute && !subroute.startsWith('host/')) {
+          const nextHash = queryStr ? `#/${subroute}?${queryStr}` : `#/${subroute}`;
+          applyDeepLinkHash(nextHash, opts);
+        }
+        return;
+      }
       if (clean === 'settings') {
         openSettingsTab('harnesses');
         return;
@@ -353,6 +369,7 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
     hostEpochRef,
     notify,
     onSelectPluginPage,
+    onSwitchHost,
     openInspector,
     openSettingsTab,
     poolRef,

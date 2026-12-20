@@ -1,4 +1,6 @@
 import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 
 const MarkdownMessage = lazy(() =>
@@ -360,6 +362,7 @@ export interface PluginPanelDangerRequest {
 
 export interface PluginPanelRendererProps {
   readonly panel: RenderedPluginPanel;
+  readonly client?: GoodVibesClient | null | undefined;
   readonly httpBaseUrl?: string | undefined;
   readonly invokingActionId?: string | null | undefined;
   readonly onInvokeAction?: ((panelId: string, actionId: string, payload?: unknown) => void | Promise<void>) | undefined;
@@ -369,6 +372,7 @@ export interface PluginPanelRendererProps {
 export function PluginPanelRenderer(props: PluginPanelRendererProps) {
   const {
     panel,
+    client = null,
     httpBaseUrl,
     invokingActionId = null,
     onInvokeAction,
@@ -390,6 +394,84 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
   );
   const [optimisticTabId, setOptimisticTabId] = useState<string | null>(null);
   const [localConfirmAction, setLocalConfirmAction] = useState<PluginPanelDangerRequest | null>(null);
+  const [authHtmlDoc, setAuthHtmlDoc] = useState<string | null>(null);
+  const [authHtmlLoading, setAuthHtmlLoading] = useState(false);
+  const [authHtmlError, setAuthHtmlError] = useState<string | null>(null);
+
+  const isRelayTransport = Boolean(
+    client && (
+      client.getActiveTransport?.() === 'relay'
+      || client.getActiveRoute?.()?.kind === 'relay'
+    ),
+  );
+  const activeBearerToken = client?.getAuthToken?.();
+  const needsAuthenticatedHtmlFetch = Boolean(
+    structured?.hasUiHtml && client && (isRelayTransport || Boolean(activeBearerToken)),
+  );
+
+  const hostGuard = useHostEpoch(client, qualifiedPanelId, () => {
+    setAuthHtmlDoc(null);
+    setAuthHtmlLoading(false);
+    setAuthHtmlError(null);
+  });
+
+  useEffect(() => {
+    if (!needsAuthenticatedHtmlFetch || !client) {
+      setAuthHtmlDoc(null);
+      setAuthHtmlLoading(false);
+      setAuthHtmlError(null);
+      return;
+    }
+    const req = hostGuard.capture();
+    const abort = typeof AbortController === 'function' ? new AbortController() : null;
+    setAuthHtmlLoading(true);
+    setAuthHtmlError(null);
+
+    const loadHtml = async (): Promise<void> => {
+      try {
+        const panelPath = buildPluginPanelHtmlUrl(undefined, panel.pluginId, panel.id);
+        if (isRelayTransport) {
+          const tunnel = client.getRelayTunnel?.();
+          if (!tunnel || !tunnel.isConnected) {
+            throw new Error('E2EE relay tunnel is not connected for plugin panel HTML.');
+          }
+          const resp = await tunnel.request({
+            method: 'GET',
+            path: panelPath,
+            headers: activeBearerToken ? { authorization: `Bearer ${activeBearerToken}` } : {},
+          });
+          if (!hostGuard.isCurrent(req)) return;
+          if (resp.status < 200 || resp.status >= 300) {
+            throw new Error(`Plugin panel HTML returned HTTP ${resp.status}`);
+          }
+          setAuthHtmlDoc(new TextDecoder('utf-8', { fatal: false }).decode(resp.body));
+          return;
+        }
+        const targetUrl = buildPluginPanelHtmlUrl(httpBaseUrl, panel.pluginId, panel.id);
+        const resp = await fetch(targetUrl, {
+          method: 'GET',
+          headers: activeBearerToken ? { Authorization: `Bearer ${activeBearerToken}` } : {},
+          ...(abort ? { signal: abort.signal } : {}),
+        });
+        if (!hostGuard.isCurrent(req)) return;
+        if (!resp.ok) {
+          throw new Error(`Plugin panel HTML returned HTTP ${resp.status}`);
+        }
+        setAuthHtmlDoc(await resp.text());
+      } catch (err) {
+        if (!hostGuard.isCurrent(req) || abort?.signal.aborted) return;
+        setAuthHtmlDoc(null);
+        setAuthHtmlError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (hostGuard.isCurrent(req)) setAuthHtmlLoading(false);
+      }
+    };
+
+    void loadHtml();
+    return () => {
+      abort?.abort();
+    };
+  }, [activeBearerToken, client, hostGuard, httpBaseUrl, isRelayTransport, needsAuthenticatedHtmlFetch, panel.id, panel.pluginId]);
 
   useEffect(() => {
     if (structured?.form) {
@@ -714,20 +796,47 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
             )}
 
             {structured.hasUiHtml && (
-              <iframe
-                title={`${panelTitle} (sandboxed plugin view)`}
-                data-plugin-panel-iframe={qualifiedPanelId}
-                sandbox="allow-scripts allow-forms"
-                referrerPolicy="no-referrer"
-                src={buildPluginPanelHtmlUrl(httpBaseUrl, panel.pluginId, panel.id)}
-                style={{
-                  width: '100%',
-                  minHeight: 280,
-                  border: '1px solid var(--line)',
-                  borderRadius: 8,
-                  background: 'var(--bg-2)',
-                }}
-              />
+              needsAuthenticatedHtmlFetch ? (
+                authHtmlLoading ? (
+                  <div className="gv-card gv-muted" style={{ fontSize: 12 }}>
+                    Loading authenticated plugin view…
+                  </div>
+                ) : authHtmlError ? (
+                  <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
+                    {authHtmlError}
+                  </div>
+                ) : authHtmlDoc !== null ? (
+                  <iframe
+                    title={`${panelTitle} (sandboxed plugin view)`}
+                    data-plugin-panel-iframe={qualifiedPanelId}
+                    sandbox="allow-scripts allow-forms"
+                    referrerPolicy="no-referrer"
+                    srcDoc={authHtmlDoc}
+                    style={{
+                      width: '100%',
+                      minHeight: 280,
+                      border: '1px solid var(--line)',
+                      borderRadius: 8,
+                      background: 'var(--bg-2)',
+                    }}
+                  />
+                ) : null
+              ) : (
+                <iframe
+                  title={`${panelTitle} (sandboxed plugin view)`}
+                  data-plugin-panel-iframe={qualifiedPanelId}
+                  sandbox="allow-scripts allow-forms"
+                  referrerPolicy="no-referrer"
+                  src={buildPluginPanelHtmlUrl(httpBaseUrl, panel.pluginId, panel.id)}
+                  style={{
+                    width: '100%',
+                    minHeight: 280,
+                    border: '1px solid var(--line)',
+                    borderRadius: 8,
+                    background: 'var(--bg-2)',
+                  }}
+                />
+              )
             )}
 
             {!hasAnyStructuredBody && fallbackContent && (

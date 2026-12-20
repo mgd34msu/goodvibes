@@ -14,13 +14,14 @@ import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
-  hasNetworkIsolationBackend,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   resolveSafePublicDestination,
   runContained,
   writeFileAtomic,
 } from '@goodvibes/sandbox';
+import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
+import { isSensitiveWorkspaceFilePath } from '../sensitive-files.ts';
 import type { BundleCapabilityGuard } from './bundles.ts';
 import {
   assertPluginAllowedDomain,
@@ -281,6 +282,10 @@ export function resolvePluginWorkspacePath(
   const lexicalRel = relative(canonicalRoot, lexicalTarget);
   for (const relCheck of [relFromRoot, lexicalRel]) {
     if (!relCheck) continue;
+    const normCheck = relCheck.replaceAll('\\', '/');
+    if (isSensitiveWorkspaceFilePath(normCheck)) {
+      throw new Error(`Refused plugin access to sensitive workspace file "${relPath}".`);
+    }
     const segments = relCheck.split(sep).filter(Boolean);
     for (const seg of segments) {
       if (isSensitivePluginDotSegment(seg)) {
@@ -680,12 +685,17 @@ export function defaultHostFsWrite(ctx: HostConfinementContext, relPath: string,
 export function defaultHostFsListDir(ctx: HostConfinementContext, relPath?: string): readonly string[] {
   const root = ctx.getEffectiveWorkspaceRoot();
   const safeFull = resolvePluginWorkspacePath(root, relPath ?? '.', true);
+  const canonicalRoot = realpathSync(assertSafeWorkspaceDir(root, 'plugin workspace root'));
   const st = lstatSync(safeFull);
   if (!st.isDirectory()) {
     throw new Error(`Path "${relPath ?? '.'}" is not a directory.`);
   }
   return readdirSync(safeFull)
-    .filter((entry) => !isSensitivePluginDotSegment(entry))
+    .filter((entry) => {
+      if (isSensitivePluginDotSegment(entry)) return false;
+      const entryRel = relative(canonicalRoot, join(safeFull, entry)).replaceAll('\\', '/');
+      return !isSensitiveWorkspaceFilePath(entryRel);
+    })
     .sort((a, b) => a.localeCompare(b))
     .slice(0, MAX_PLUGIN_LIST_DIR_ENTRIES);
 }
@@ -702,6 +712,10 @@ export async function defaultHostFetch(
   url: string,
   init?: PluginHostFetchInit,
 ): Promise<PluginHostFetchResponse> {
+  assertNoUnconsumedSecretRefs(
+    { url, headers: init?.headers, body: init?.body },
+    `plugin "${pluginId}" fetch request`,
+  );
   let method = (init?.method ?? 'GET').trim().toUpperCase();
   if (!ALLOWED_PLUGIN_FETCH_METHODS.has(method)) {
     throw new Error(`Unsupported plugin fetch HTTP method "${method}".`);
@@ -792,6 +806,10 @@ export async function defaultHostExec(
   args?: readonly string[],
   opts?: PluginHostExecOptions,
 ): Promise<PluginHostExecResult> {
+  assertNoUnconsumedSecretRefs(
+    { command, args, cwd: opts?.cwd },
+    `plugin "${pluginId}" exec request`,
+  );
   const root = ctx.getEffectiveWorkspaceRoot();
   const cwd = opts?.cwd
     ? resolvePluginWorkspacePath(root, opts.cwd, true)
@@ -802,9 +820,7 @@ export async function defaultHostExec(
     100,
     Math.min(MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS, opts?.timeoutMs ?? DEFAULT_PLUGIN_HOST_EXEC_TIMEOUT_MS),
   );
-  const canIsolateNet =
-    !guard.allows('runtime', 'network.outbound')
-    && hasNetworkIsolationBackend();
+  const isolateNetwork = !guard.allows('runtime', 'network.outbound');
   const res = await runContained(argv, {
     cwd,
     workspaceRoot: root,
@@ -812,7 +828,7 @@ export async function defaultHostExec(
     maxOutputBytes: MAX_PLUGIN_HOST_EXEC_BYTES,
     useBubblewrap: true,
     boundary: ctx.isOsContainmentRequired() ? 'required' : 'host-allowed',
-    isolateNetwork: canIsolateNet,
+    isolateNetwork,
   });
   const extraSecrets = ctx.callbacks.secretValuesProvider?.();
   return {

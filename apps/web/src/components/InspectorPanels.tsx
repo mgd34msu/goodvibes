@@ -54,6 +54,9 @@ const XtermTerminal = lazy(() =>
 const SessionOpsPanel = lazy(() =>
   import('./SessionOpsPanel.tsx').then((m) => ({ default: m.SessionOpsPanel })),
 );
+const McpAppFrame = lazy(() =>
+  import('./McpAppFrame.tsx').then((m) => ({ default: m.McpAppFrame })),
+);
 
 export type InspectorTab = 'fleet' | 'git' | 'terminal' | 'preview' | 'plugins' | 'ops';
 
@@ -259,6 +262,9 @@ export function InspectorPanels(props: {
     readonly actionId: string;
     readonly label: string;
   } | null>(null);
+  const [mcpAppServerId, setMcpAppServerId] = useState('');
+  const [mcpAppUri, setMcpAppUri] = useState('');
+  const [mcpAppOpen, setMcpAppOpen] = useState(false);
   const pluginPanelGenRef = useRef(0);
   const activeCwdRef = useRef(activeCwd);
   activeCwdRef.current = activeCwd;
@@ -1317,8 +1323,12 @@ export function InspectorPanels(props: {
               <div className="gv-card">
                 <strong>Hidden Checkpoints ({checkpoints.length})</strong>
                 {checkpoints.map((cp) => (
-                  <div key={cp.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                    <span>{cp.label} · <code>{cp.commitSha.slice(0, 8)}</code></span>
+                  <div key={cp.id} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
+                    <span className="gv-row-wrap" style={{ gap: 4 }}>
+                      <span>{cp.label} · <code>{cp.commitSha.slice(0, 8)}</code></span>
+                      {cp.groupId && <span className="gv-pill">group:{cp.groupId.slice(0, 8)}</span>}
+                      {cp.repoPath && <span className="gv-pill gv-mono">{cp.repoPath}</span>}
+                    </span>
                     <button
                       type="button"
                       className="gv-btn"
@@ -1664,6 +1674,7 @@ export function InspectorPanels(props: {
                           title={currentPreview.title}
                           srcDoc={relayedPreviewDoc.html}
                           sandbox="allow-scripts allow-forms"
+                          referrerPolicy="no-referrer"
                           className="gv-preview-iframe"
                         />
                       </div>
@@ -1683,6 +1694,7 @@ export function InspectorPanels(props: {
                         title={currentPreview.title}
                         src={effectivePreviewUrl}
                         sandbox="allow-scripts allow-forms"
+                        referrerPolicy="no-referrer"
                         className="gv-preview-iframe"
                       />
                     </div>
@@ -1771,6 +1783,7 @@ export function InspectorPanels(props: {
                   <Suspense fallback={<div className="gv-card gv-muted">Loading plugin renderer…</div>}>
                     <PluginPanelRenderer
                       panel={renderedPluginPanel}
+                      client={client}
                       httpBaseUrl={normalizeHttpBaseUrl(client.getActiveRoute?.()?.httpBaseUrl ?? client.getActiveRoute?.()?.url ?? '') || undefined}
                       invokingActionId={invokingPluginActionId}
                       onInvokeAction={invokePluginPanelAction}
@@ -1780,12 +1793,53 @@ export function InspectorPanels(props: {
                 )}
               </>
             )}
+            <div className="gv-card">
+              <strong>MCP Apps (`ui://` Sandbox)</strong>
+              <div className="gv-row-wrap" style={{ gap: 6, marginTop: 6 }}>
+                <input
+                  className="gv-input gv-mono"
+                  style={{ width: 120 }}
+                  placeholder="MCP server ID"
+                  value={mcpAppServerId}
+                  onChange={(e) => setMcpAppServerId(e.target.value)}
+                />
+                <input
+                  className="gv-input gv-mono"
+                  style={{ flex: 1 }}
+                  placeholder="ui://app/view"
+                  value={mcpAppUri}
+                  onChange={(e) => setMcpAppUri(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="gv-btn"
+                  disabled={!mcpAppServerId.trim() || !mcpAppUri.trim().startsWith('ui://')}
+                  onClick={() => setMcpAppOpen((v) => !v)}
+                >
+                  {mcpAppOpen ? 'Close App' : 'Open App'}
+                </button>
+              </div>
+              {mcpAppOpen && mcpAppServerId.trim() && mcpAppUri.trim().startsWith('ui://') && (
+                <div style={{ marginTop: 8 }}>
+                  <Suspense fallback={<div className="gv-card gv-muted">Loading MCP App…</div>}>
+                    <McpAppFrame
+                      client={client}
+                      serverId={mcpAppServerId.trim()}
+                      resourceUri={mcpAppUri.trim()}
+                      sessionId={activeSessionId}
+                      httpBaseUrl={normalizeHttpBaseUrl(client.getActiveRoute?.()?.httpBaseUrl ?? client.getActiveRoute?.()?.url ?? '') || undefined}
+                      onNotify={onNotify}
+                    />
+                  </Suspense>
+                </div>
+              )}
+            </div>
           </>
         )}
 
         {activeTab === 'ops' && (
           <Suspense fallback={<div className="gv-card gv-muted">Loading Session Ops, Share Links &amp; Rooms…</div>}>
-            <SessionOpsPanel client={client} activeSessionId={activeSessionId} onNotify={onNotify} />
+            <SessionOpsPanel client={client} state={state} activeSessionId={activeSessionId} onNotify={onNotify} />
           </Suspense>
         )}
       </div>

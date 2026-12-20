@@ -59,6 +59,7 @@ import {
   createSessionScopeLookup,
   createWorkspaceContainmentTools,
   isLoopbackHostName,
+  isPrincipalAllowedProject,
   isValidWildcardOriginPattern,
   ownBrowserOrigins,
   requestPrincipalStorage,
@@ -68,7 +69,7 @@ import {
 import { BootRollbackCoordinator, BootRollbackTriggeredError } from './boot-rollback.ts';
 import { createDaemonAuthoritySync } from './daemon-authority-sync.ts';
 import {
-  attachPhase5Services,
+  attachDistributedAndExecutionServices,
   canonicalizeWorktreePath,
   createDaemonAutoUpdater,
   createDaemonBootTimer,
@@ -78,6 +79,7 @@ import {
   createSessionProvenanceTracker,
   createSubscriptionFlowTracker,
   DAEMON_VERSION,
+  isExecutionReservedHttpPath,
   resolveDefaultRollbackTargets,
   resolveGoodVibesNextHome,
   resolveGoodVibesV4Home,
@@ -269,6 +271,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       ...(live.activePaymentsHandle && live.activePaymentsHandle.redactor !== sharedCardRedactor
         ? live.activePaymentsHandle.redactor.allLiveSecretValues()
         : []),
+      ...(daemonCtxRef?.execution?.getAllSecretValues() ?? []),
     ];
     sink.setSecretValuesProvider(secretValuesProvider);
     applyEventRetentionPolicyFromSettings(sink, dataDir, secretValuesProvider);
@@ -447,13 +450,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         enqueueEffect: (kind, payload, opts) => engine.enqueueOutboxEffect(kind, payload, opts),
       },
       httpRouteBridge: {
-        hasRoute: (method, path) => registeredModuleHttpRoutes.has(`${method} ${path}`),
+        hasRoute: (method, path) => isExecutionReservedHttpPath(path) || registeredModuleHttpRoutes.has(`${method} ${path}`),
         registerRoute: (route) => {
+          if (isExecutionReservedHttpPath(route.path)) throw new Error(`Reserved core HTTP path: ${route.path}`);
           registeredModuleHttpRoutes.add(`${route.method} ${route.path}`);
         },
-        unregisterRoute: (method, path) => {
-          registeredModuleHttpRoutes.delete(`${method} ${path}`);
-        },
+        unregisterRoute: (method, path) => { registeredModuleHttpRoutes.delete(`${method} ${path}`); },
       },
     });
     cleanupRefs.registry = registry;
@@ -540,7 +542,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       getBoundPort,
       isDaemonStopped: () => live.daemonStopped,
       isShareLinkActive: (id) => daemonCtxRef?.shareAndRooms?.isShareLinkActive(id) ?? false,
-      isUserPrincipalActive: (uid, ep) => daemonCtxRef?.oidcAuth?.isUserPrincipalActive(uid, ep) ?? true,
+      isUserPrincipalActive: (uid, ep, opts) => daemonCtxRef?.oidcAuth?.isUserPrincipalActive(uid, ep, opts) ?? true,
       getRedactionContext: () =>
         buildDefaultExportRedactionContext({
           secretValues: secretValuesProvider(),
@@ -579,10 +581,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       contextLabel: string,
       hint?: { readonly cwd?: string | undefined; readonly sessionId?: string | undefined },
     ): ProjectRecord => {
-      const projects = sink.listProjects();
+      const caller = requestPrincipalStorage.getStore();
+      const allProjects = sink.listProjects();
+      const projects = allProjects.filter((p) => isPrincipalAllowedProject(caller, p.id));
       if (explicitProjectId && explicitProjectId.trim()) {
-        const found = projects.find((p) => p.id === explicitProjectId.trim());
+        const eid = explicitProjectId.trim();
+        const found = projects.find((p) => p.id === eid);
         if (!found) {
+          if (allProjects.some((p) => p.id === eid)) throw new Error(`Forbidden: principal cannot access workspace "${eid}" (${contextLabel})`);
           throw new Error(`Project not found: ${explicitProjectId} (${contextLabel})`);
         }
         return found;
@@ -824,16 +830,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
     let fleetRef: FleetCoordinator | null = null;
     const sessionScopeLookup: SessionScopeLookup = {
-      resolveFleetNodeSessionId: (nodeId: string) =>
-        createSessionScopeLookup(sink, fleetRef).resolveFleetNodeSessionId!(nodeId),
-      hasFleetNode: (nodeId: string) =>
-        createSessionScopeLookup(sink, fleetRef).hasFleetNode!(nodeId),
-      resolveApprovalSessionId: (approvalId: string) =>
-        sink.getApproval(approvalId.trim())?.sessionId,
-      resolveSessionCwd: (sessionId: string) =>
-        resolveSessionCwd(sessionId.trim()),
-      hasSessionCheckpoint: (sessionId: string, checkpointId: string, commitSha: string) =>
-        createSessionScopeLookup(sink, fleetRef).hasSessionCheckpoint!(sessionId, checkpointId, commitSha),
+      resolveFleetNodeSessionId: (id) => createSessionScopeLookup(sink, fleetRef).resolveFleetNodeSessionId!(id),
+      hasFleetNode: (id) => createSessionScopeLookup(sink, fleetRef).hasFleetNode!(id),
+      resolveApprovalSessionId: (id) => sink.getApproval(id.trim())?.sessionId,
+      resolveSessionProjectId: (sid) => sink.getSession(sid.trim())?.projectId,
+      resolveSessionCwd: (sid) => resolveSessionCwd(sid.trim()),
+      hasSessionCheckpoint: (sid, cid, sha) => createSessionScopeLookup(sink, fleetRef).hasSessionCheckpoint!(sid, cid, sha),
     };
     const {
       readConfiguredRelayUrl,
@@ -950,22 +952,22 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const resolvePtyCallerContext = (): PtyAccessContext | undefined => {
       const caller = requestPrincipalStorage.getStore();
       if (!caller) return undefined;
-      const isAdmin = caller.kind === 'owner' || (caller.kind === 'device' && caller.peerCeiling === undefined && caller.scopes.includes('admin'));
+      const isAdmin =
+        caller.kind === 'owner'
+        || (caller.kind === 'device' && caller.peerCeiling === undefined && caller.scopes.includes('admin'))
+        || (caller.kind === 'user' && caller.role === 'admin' && caller.workspaceIds === undefined);
       return {
         principalId: toPrincipalKey(caller),
         ...(caller.sessionId !== undefined ? { sessionId: caller.sessionId } : {}),
         isAdmin,
-        ...(isAdmin ? {} : { allowedWorkspaceRoots: sink.listProjects().map((p) => p.path) }),
+        ...(isAdmin ? {} : { allowedWorkspaceRoots: sink.listProjects().filter((p) => isPrincipalAllowedProject(caller, p.id)).map((p) => p.path) }),
       };
     };
 
     const pty = new PtyManager(
       (ev) => { sink.commit([{ event: ev }]); },
       secretValuesProvider,
-      {
-        requireOsContainment: () => policy.requiresOsContainment(),
-        resolveCallerContext: resolvePtyCallerContext,
-      },
+      { requireOsContainment: () => policy.requiresOsContainment(), resolveCallerContext: resolvePtyCallerContext },
     );
     const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); });
     const github = new GitHubForgeService({
@@ -1191,7 +1193,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       spawnDelegatedSession: async () => { throw new Error('Turn pipeline not initialized'); },
     };
     daemonCtxRef = daemonCtx;
-    attachPhase5Services(daemonCtx);
+    attachDistributedAndExecutionServices(daemonCtx, cleanupRefs);
 
     const mcpManager = createDaemonMcpManager(daemonCtx);
     daemonCtx.connectAndPersistMcpServer = mcpManager.connectAndPersistMcpServer;

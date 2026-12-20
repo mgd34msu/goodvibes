@@ -9,7 +9,11 @@ import {
   PluginTrustStore,
   unpackBundleArchive,
 } from '@goodvibes/tools-core';
-import { authorizePrincipalRpc, type AuthPrincipal } from './auth-principals.ts';
+import {
+  authorizePrincipalRpc,
+  authorizePrincipalSessionScope,
+  type AuthPrincipal,
+} from './auth-principals.ts';
 import { resolveRpcAuthPolicy, RPC_AUTH_POLICY_MAP } from './rpc-auth-policy.ts';
 import { startDaemon } from './server.ts';
 
@@ -135,7 +139,7 @@ exports.activate = function(api) {
   });
 }
 
-describe('WL-P2-A8-01: Exhaustive RPC Auth Policy Map & Fail-Closed authorizePrincipalRpc', () => {
+describe('Exhaustive RPC Auth Policy Map & Fail-Closed authorizePrincipalRpc', () => {
   test('fails closed on unclassified RPCs and prototype keys for paired devices, admin devices, peers, and session-scoped principals', () => {
     const readDevice: AuthPrincipal = { kind: 'device', deviceId: 'dev-read', scopes: ['session:read'] };
     const wildcardDevice: AuthPrincipal = { kind: 'device', deviceId: 'dev-star', scopes: ['*'] };
@@ -211,6 +215,77 @@ describe('WL-P2-A8-01: Exhaustive RPC Auth Policy Map & Fail-Closed authorizePri
     expect(authorizePrincipalRpc(continuationDevice, 'session.detail')).toEqual({ ok: true });
     expect(authorizePrincipalRpc(continuationDevice, 'shell.snapshot')).toEqual({ ok: true });
 
+    // Every `sessionScoped: 'required'` method in RPC_AUTH_POLICY_MAP must be accepted by
+    // authorizePrincipalSessionScope for its own sessionId and rejected for a foreign sessionId
+    const scopedOwner: AuthPrincipal = { kind: 'owner', sessionId: 'sess-1' };
+    const scopeLookup = {
+      resolveFleetNodeSessionId: (nodeId: string) => (nodeId === 'node-1' ? 'sess-1' : 'sess-other'),
+      hasFleetNode: () => true,
+      resolveApprovalSessionId: (approvalId: string) => (approvalId === 'app-1' ? 'sess-1' : 'sess-other'),
+      resolveSessionProjectId: (sid: string) => (sid === 'sess-1' ? 'proj-1' : 'proj-other'),
+      resolveSessionCwd: (sid: string) => (sid === 'sess-1' ? '/repo-1' : '/repo-other'),
+      hasSessionCheckpoint: (sid: string, cid: string, sha: string) => sid === 'sess-1' && cid === 'cp-1' && sha === 'a'.repeat(40),
+    };
+    const requiredMethods = Object.entries(RPC_AUTH_POLICY_MAP)
+      .filter(([, pol]) => pol.sessionScoped === 'required')
+      .map(([m]) => m);
+    expect(requiredMethods).toContain('session.signal');
+    expect(requiredMethods).toContain('session.tree');
+    expect(requiredMethods).toContain('session.branch.switch');
+    expect(requiredMethods).toContain('session.branch.summarize');
+    expect(requiredMethods).toContain('mcp.apps.updateModelContext');
+    for (const method of requiredMethods) {
+      const ownParams =
+        method === 'approval.resolve'
+          ? { approvalId: 'app-1', sessionId: 'sess-1' }
+          : method === 'fleet.register'
+            ? { sessionId: 'sess-1' }
+            : method.startsWith('fleet.')
+              ? { nodeId: 'node-1' }
+              : method === 'git.checkpoint.create'
+                ? { sessionId: 'sess-1', cwd: '/repo-1' }
+                : method === 'git.checkpoint.restore'
+                  ? { sessionId: 'sess-1', cwd: '/repo-1', checkpoint: { id: 'cp-1', sessionId: 'sess-1', commitSha: 'a'.repeat(40) } }
+                  : { sessionId: 'sess-1' };
+      const foreignParams =
+        method === 'approval.resolve'
+          ? { approvalId: 'app-other', sessionId: 'sess-other' }
+          : method === 'fleet.register'
+            ? { sessionId: 'sess-other' }
+            : method.startsWith('fleet.')
+              ? { nodeId: 'node-other' }
+              : method === 'git.checkpoint.create'
+                ? { sessionId: 'sess-other', cwd: '/repo-other' }
+                : method === 'git.checkpoint.restore'
+                  ? { sessionId: 'sess-other', cwd: '/repo-other', checkpoint: { id: 'cp-other', sessionId: 'sess-other', commitSha: 'b'.repeat(40) } }
+                  : { sessionId: 'sess-other' };
+      expect(authorizePrincipalSessionScope(scopedOwner, method, ownParams, scopeLookup)).toBeNull();
+      expect(authorizePrincipalSessionScope(scopedOwner, method, foreignParams, scopeLookup)).not.toBeNull();
+    }
+
+    // Verify hardened network / owner-only policy classifications
+    for (const netRpc of [
+      'azdo.prs.list',
+      'azdo.prs.create',
+      'azdo.workItems.list',
+      'bitbucket.prs.list',
+      'bitbucket.prs.create',
+      'bitbucket.issues.list',
+    ]) {
+      expect(RPC_AUTH_POLICY_MAP[netRpc]?.requiredScopes).toEqual(['network']);
+      expect(RPC_AUTH_POLICY_MAP[netRpc]?.stepUp).toBe('relay');
+    }
+    for (const ownerOnlyRpc of [
+      'skills.promoteProposal',
+      'skills.rejectProposal',
+      'remote.push.configureApns',
+      'remote.push.configureFcm',
+      'secretPrompt.submit',
+      'secretPrompt.cancel',
+    ]) {
+      expect(RPC_AUTH_POLICY_MAP[ownerOnlyRpc]?.access).toBe('owner-only');
+    }
+
     // Passkey registration offer bootstrap allows paired device with active offer, denies without offer or for peer
     expect(authorizePrincipalRpc(readDevice, 'stepup.registration.begin', undefined, () => true)).toEqual({ ok: true });
     expect(authorizePrincipalRpc(readDevice, 'stepup.registration.begin', undefined, () => false).ok).toBe(false);
@@ -238,7 +313,7 @@ describe('WL-P2-A8-01: Exhaustive RPC Auth Policy Map & Fail-Closed authorizePri
   });
 });
 
-describe('WL-P2-A8-03 + WL-P2-A8-BR2: plugins.listPanels scope symmetry, sanitization & gateway access', () => {
+describe('plugins.listPanels scope symmetry, sanitization & gateway access', () => {
   test('enforces live daemon scope matrix for plugins.listPanels, admin plugin RPCs, peer/continuation blocks, and gateway methods', async () => {
     const dir = makeTmp('gv-p2-w8-plugins-');
     const dataDir = join(dir, 'data');

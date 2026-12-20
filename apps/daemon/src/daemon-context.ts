@@ -68,7 +68,9 @@ import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollbac
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import type { DaemonHandoffV2Service } from './handoff-v2.ts';
+import type { ExternalProtocolsHandler } from './external-protocols.ts';
 import type { DaemonOidcAuthService } from './oidc-routes.ts';
+import type { DaemonExecutionRuntime } from './execution-runtime.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
@@ -230,6 +232,7 @@ export interface McpClientEntry {
   readonly hasSecretRefCredentials?: boolean | undefined;
   readonly requiresContainment?: boolean | undefined;
   readonly hasExplicitToolsPin?: boolean | undefined;
+  readonly referencedSecretKeys?: ReadonlySet<string> | undefined;
 }
 
 export interface McpConnectConfig {
@@ -489,7 +492,7 @@ export interface DaemonContext {
     cfg: McpConnectConfig,
   ) => Promise<{ readonly id: string; readonly toolNames: string[]; readonly digest: string | undefined }>;
   evictExternalDriverSessionsForMcpChange: () => Promise<void>;
-  collectDriverMcpSpecs: (driverId?: DriverId) => DriverMcpServerSpec[];
+  collectDriverMcpSpecs: (driverId?: DriverId, sessionId?: string) => DriverMcpServerSpec[];
   markPeerExposed: (sessionId: string) => void;
   clearPeerExposed: (sessionId: string) => void;
   isPeerExposed: (sessionId: string) => boolean;
@@ -499,9 +502,12 @@ export interface DaemonContext {
     extraOverrides?: NarrowSessionCeilingOverrides,
   ) => void;
   spawnDelegatedSession: (req: SpawnDelegatedSessionRequest) => Promise<SpawnDelegatedSessionResult>;
-  // Phase 5 distributed, handoff v2, share/rooms, and OIDC services
+  // Distributed cluster, handoff v2, share/rooms, and OIDC services
   clusterBridges?: DaemonClusterBridges | undefined;
   handoffV2?: DaemonHandoffV2Service | undefined;
   shareAndRooms?: DaemonShareAndRoomsService | undefined;
   oidcAuth?: DaemonOidcAuthService | undefined;
+  // Execution runtime, MCP gateway, and external protocol services
+  execution?: DaemonExecutionRuntime | undefined;
+  externalProtocols?: ExternalProtocolsHandler | undefined;
 }

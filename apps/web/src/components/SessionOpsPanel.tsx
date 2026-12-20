@@ -1,19 +1,25 @@
-import { useState } from 'react';
-import { ArrowRightLeft, History, Layers, Link2, MessageSquare, Plus, Trash2, Users } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { Suspense, lazy, useState } from 'react';
+import { ArrowRightLeft, GitBranch, History, Layers, Link2, MessageSquare, Plus, Trash2, Users } from 'lucide-react';
+import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 
+const SessionTreeAndWorkspacesPanel = lazy(() =>
+  import('./SessionTreeAndWorkspacesPanel.tsx').then((m) => ({ default: m.SessionTreeAndWorkspacesPanel })),
+);
+
 export interface SessionOpsPanelProps {
   readonly client: GoodVibesClient | null;
+  readonly state?: ClientRuntimeState | undefined;
   readonly activeSessionId?: string | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
-type SessionOpsTab = 'session' | 'handoff' | 'share' | 'rooms';
+type SessionOpsTab = 'session' | 'tree' | 'handoff' | 'share' | 'rooms';
 
 function previewJson(val: unknown): string {
   try {
@@ -24,7 +30,7 @@ function previewJson(val: unknown): string {
 }
 
 export function SessionOpsPanel(props: SessionOpsPanelProps) {
-  const { client, activeSessionId, onNotify } = props;
+  const { client, state, activeSessionId, onNotify } = props;
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const [subTab, setSubTab] = useState<SessionOpsTab>('session');
   const [busy, setBusy] = useState(false);
@@ -57,19 +63,27 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
   const [roomAgentDriver, setRoomAgentDriver] = useState<DriverId>('native');
   const [roomAgentId, setRoomAgentId] = useState('');
 
+  const hostGuard = useHostEpoch(client, activeSessionId, () => {
+    setBusy(false);
+    setResultTitle('');
+    setResultJson('');
+  });
+
   const disabled = !client || busy;
 
   const runRpc = async (label: string, fn: () => Promise<unknown>, okMsg?: string): Promise<unknown> => {
     if (!client || busy) return undefined;
+    const req = hostGuard.capture();
     setBusy(true);
     try {
       const res = await fn();
+      if (!hostGuard.isCurrent(req)) return undefined;
       setResultTitle(label);
       setResultJson(previewJson(res));
       if (okMsg) onNotify(okMsg, 'success');
       return res;
     } catch (err) {
-      if (!isStepUpCancelledError(err)) {
+      if (hostGuard.isCurrent(req) && !isStepUpCancelledError(err)) {
         const msg = errMsg(err);
         setResultTitle(`${label} (error)`);
         setResultJson(msg);
@@ -77,34 +91,42 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
       }
       return undefined;
     } finally {
-      setBusy(false);
+      if (hostGuard.isCurrent(req)) setBusy(false);
     }
   };
 
-  const runChunkedHandoff = async (): Promise<unknown> => {
+  const runChunkedReceiveHandoff = async (): Promise<unknown> => {
     if (!client) return null;
-    const rawJson = handoffPayloadJson.trim() || '{}';
+    const rawJson = handoffPayloadJson.trim();
+    if (!rawJson) throw new Error('Enter a valid handoff bundle JSON payload first.');
+    // Validate JSON syntax before initiating chunked transfer
+    JSON.parse(rawJson);
     const bytes = new TextEncoder().encode(rawJson);
     let sha256Hex = '0'.repeat(64);
     if (typeof crypto !== 'undefined' && crypto.subtle) {
       const digest = await crypto.subtle.digest('SHA-256', bytes);
       sha256Hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
     }
+    const CHUNK_SIZE = 192 * 1024;
+    const totalChunks = Math.max(1, Math.ceil(bytes.byteLength / CHUNK_SIZE));
     const initRes = await callWithStepUp<{ transferId?: string }>('session.handoff.init', {
       handoffId: `ho_${Date.now().toString(36)}`,
       totalBytes: Math.max(1, bytes.byteLength),
-      totalChunks: 1,
+      totalChunks,
       sha256: sha256Hex,
     });
     const transferId = initRes?.transferId ?? '';
     if (!transferId) return initRes;
-    let bin = '';
-    for (let i = 0; i < bytes.byteLength; i += 1) bin += String.fromCharCode(bytes[i]!);
-    await callWithStepUp('session.handoff.chunk', {
-      transferId,
-      index: 0,
-      dataBase64: btoa(bin),
-    });
+    for (let idx = 0; idx < totalChunks; idx += 1) {
+      const slice = bytes.subarray(idx * CHUNK_SIZE, Math.min(bytes.byteLength, (idx + 1) * CHUNK_SIZE));
+      let bin = '';
+      for (let i = 0; i < slice.byteLength; i += 1) bin += String.fromCharCode(slice[i]!);
+      await callWithStepUp('session.handoff.chunk', {
+        transferId,
+        index: idx,
+        dataBase64: btoa(bin),
+      });
+    }
     return callWithStepUp('session.handoff.commit', { transferId, sha256: sha256Hex });
   };
 
@@ -113,6 +135,7 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
       <div className="gv-row-wrap" style={{ gap: 6 }}>
         {([
           ['session', 'Session Ops', Layers],
+          ['tree', 'Tree & Repos', GitBranch],
           ['handoff', 'Handoff', ArrowRightLeft],
           ['share', 'Share Links', Link2],
           ['rooms', 'Rooms', Users],
@@ -259,6 +282,17 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
         </div>
       )}
 
+      {subTab === 'tree' && (
+        <Suspense fallback={<div className="gv-card gv-muted">Loading Session Tree &amp; Workspaces…</div>}>
+          <SessionTreeAndWorkspacesPanel
+            client={client}
+            state={state}
+            activeSessionId={activeSessionId}
+            onNotify={onNotify}
+          />
+        </Suspense>
+      )}
+
       {subTab === 'handoff' && (
         <div className="gv-dest-stack">
           <div className="gv-card">
@@ -279,23 +313,17 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
                 onChange={(e) => setHandoffTargetUrl(e.target.value)}
               />
             </div>
-            <label className="gv-row" style={{ gap: 6, fontSize: 12 }}>
-              <input type="checkbox" checked={useChunkedV2} onChange={(e) => setUseChunkedV2(e.target.checked)} />
-              Use chunked v2 handoff protocol (`init`/`chunk`/`commit`)
-            </label>
             <button
               type="button"
               className="gv-btn gv-btn-accent"
               disabled={disabled || !activeSessionId || (!handoffPeerId.trim() && !handoffTargetUrl.trim())}
               onClick={() => void runRpc(
-                useChunkedV2 ? 'session.handoff.init' : 'session.handoff',
-                () => useChunkedV2
-                  ? runChunkedHandoff()
-                  : callWithStepUp('session.handoff', {
-                      sessionId: activeSessionId!,
-                      ...(handoffPeerId.trim() ? { peerId: handoffPeerId.trim() } : { targetUrl: handoffTargetUrl.trim() }),
-                      includeDiff: true,
-                    }),
+                'session.handoff',
+                () => callWithStepUp('session.handoff', {
+                  sessionId: activeSessionId!,
+                  ...(handoffPeerId.trim() ? { peerId: handoffPeerId.trim() } : { targetUrl: handoffTargetUrl.trim() }),
+                  includeDiff: true,
+                }),
                 'Completed thread handoff',
               )}
             >
@@ -312,13 +340,18 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
               value={handoffPayloadJson}
               onChange={(e) => setHandoffPayloadJson(e.target.value)}
             />
+            <label className="gv-row" style={{ gap: 6, fontSize: 12 }}>
+              <input type="checkbox" checked={useChunkedV2} onChange={(e) => setUseChunkedV2(e.target.checked)} />
+              Use chunked v2 upload protocol (`init`/`chunk`/`commit`) for large bundles
+            </label>
             <button
               type="button"
               className="gv-btn"
               disabled={disabled || !handoffPayloadJson.trim()}
               onClick={() => void runRpc(
-                'session.receiveHandoff',
+                useChunkedV2 ? 'session.handoff.init' : 'session.receiveHandoff',
                 async () => {
+                  if (useChunkedV2) return runChunkedReceiveHandoff();
                   const parsed = JSON.parse(handoffPayloadJson) as Record<string, unknown>;
                   return callWithStepUp('session.receiveHandoff', parsed);
                 },
@@ -421,11 +454,13 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
               className="gv-btn gv-btn-accent"
               disabled={disabled || !roomName.trim()}
               onClick={async () => {
+                const req = hostGuard.capture();
                 const res = await runRpc(
                   'rooms.create',
                   () => callWithStepUp<{ id?: string; room?: { id?: string } }>('rooms.create', { title: roomName.trim() }),
                   'Created hosted room',
                 ) as { id?: string; room?: { id?: string } } | undefined;
+                if (!hostGuard.isCurrent(req)) return;
                 const createdId = res?.id ?? res?.room?.id;
                 if (createdId) setRoomId(createdId);
               }}

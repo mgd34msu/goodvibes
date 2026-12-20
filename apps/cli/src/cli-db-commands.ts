@@ -90,7 +90,7 @@ function formatSalvageReportText(report: SalvageReport): string {
 }
 
 /**
- * Offline `goodvibes db` command handler (`WL-P4-C2-01`).
+ * Offline `goodvibes db` command handler.
  * Dispatched before `bootstrapDaemonConnection()` so it never spawns a daemon or mutates a live WAL.
  */
 export async function runDbCommand(

@@ -5,6 +5,8 @@ import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
+  isCloudMetadataHost,
+  isRestrictedHost,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
@@ -290,44 +292,62 @@ export class ClusterCoordinator {
     const node = this.routeJob({ requiredCapabilities: input.requiredCapabilities });
     if (!node) throw new Error('No online non-draining cluster node satisfies requiredCapabilities');
     const dnsLookupFn = input.dnsLookupFn ?? this.dnsLookupFn;
-    const resolved = await resolveSafeServiceDestination(
-      node.endpoint,
-      `cluster node "${node.label}" endpoint`,
-      dnsLookupFn ? { dnsLookupFn } : undefined,
-    );
-    const basePath = resolved.url.pathname.replace(/\/+$/, '');
-    const targetUrl = new URL(`${resolved.url.origin}${basePath}/api/rpc`);
-    const headers: Record<string, string> = {
-      'content-type': 'application/json',
-      authorization: `Bearer ${input.bearerToken}`,
-    };
-    const serializedBody = JSON.stringify({ method: input.method, params: input.params ?? {} });
-    const signal = AbortSignal.timeout(20_000);
-    const resp =
-      input.fetchImpl !== undefined
-        ? await input.fetchImpl(targetUrl.toString(), {
-            method: 'POST',
-            redirect: 'error',
-            headers,
-            signal,
-            body: serializedBody,
-          })
-        : await pinnedHttpRequestAnyAddress(targetUrl, resolved.addresses, {
-            method: 'POST',
-            headers,
-            body: serializedBody,
-            signal,
-          });
-    if (resp.status >= 300 && resp.status < 400) {
-      await resp.body?.cancel().catch(() => {});
-      throw new Error(`Cluster dispatch to "${node.label}" refused unexpected HTTP ${resp.status} redirect`);
+    const errorSecrets: string[] = [
+      ...(this.getExtraSecrets?.() ?? []),
+      ...(input.bearerToken ? [input.bearerToken] : []),
+    ];
+    try {
+      const resolved = await resolveSafeServiceDestination(
+        node.endpoint,
+        `cluster node "${node.label}" endpoint`,
+        dnsLookupFn ? { dnsLookupFn } : undefined,
+      );
+      if (resolved.url.protocol === 'http:') {
+        const isPrivateTarget = resolved.addresses.length > 0
+          ? resolved.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
+          : isRestrictedHost(resolved.url.hostname) && !isCloudMetadataHost(resolved.url.hostname);
+        if (!isPrivateTarget) {
+          throw new Error(
+            `Refusing to send cluster bearerToken over cleartext http:// to public host "${resolved.url.hostname}"; use https://`,
+          );
+        }
+      }
+      const basePath = resolved.url.pathname.replace(/\/+$/, '');
+      const targetUrl = new URL(`${resolved.url.origin}${basePath}/api/rpc`);
+      const headers: Record<string, string> = {
+        'content-type': 'application/json',
+        authorization: `Bearer ${input.bearerToken}`,
+      };
+      const serializedBody = JSON.stringify({ method: input.method, params: input.params ?? {} });
+      const signal = AbortSignal.timeout(20_000);
+      const resp =
+        input.fetchImpl !== undefined
+          ? await input.fetchImpl(targetUrl.toString(), {
+              method: 'POST',
+              redirect: 'error',
+              headers,
+              signal,
+              body: serializedBody,
+            })
+          : await pinnedHttpRequestAnyAddress(targetUrl, resolved.addresses, {
+              method: 'POST',
+              headers,
+              body: serializedBody,
+              signal,
+            });
+      if (resp.status >= 300 && resp.status < 400) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`Cluster dispatch to "${node.label}" refused unexpected HTTP ${resp.status} redirect`);
+      }
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`Cluster dispatch to "${node.label}" failed: HTTP ${resp.status}`);
+      }
+      const result = await readBoundedJsonStrict(resp, 1024 * 1024, 'Cluster dispatch response');
+      return { node, result };
+    } catch (err) {
+      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), errorSecrets));
     }
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      throw new Error(`Cluster dispatch to "${node.label}" failed: HTTP ${resp.status}`);
-    }
-    const result = await readBoundedJsonStrict(resp, 1024 * 1024, 'Cluster dispatch response');
-    return { node, result };
   }
 
   removeNode(id: string): boolean {

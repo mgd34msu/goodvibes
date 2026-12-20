@@ -32,7 +32,11 @@ import {
   type TarEntryInput,
 } from './backup-archive.ts';
 import { EncryptedSecretsStore, type EncryptedSecretsStoreAsyncOptions, type MasterKeyStorageMode } from './index.ts';
-import { zeroBuffer } from './os-keychain.ts';
+import {
+  createPlatformAsyncOsKeychainBackend,
+  createPlatformOsKeychainBackend,
+  zeroBuffer,
+} from './os-keychain.ts';
 
 export {
   DEFAULT_BACKUP_SCRYPT_KEY_LEN,
@@ -62,6 +66,34 @@ export const CLONE_MODE_HOST_BOUND_TABLES: readonly string[] = [
   'mod_companion_tokens', 'mod_native_continuations', 'mod_relay_codes', 'mod_stepup_credentials',
   'mod_stepup_reg_offers', 'mod_vapid_keys', 'mod_push_subscriptions',
 ];
+
+/** Exact vault keys representing host-bound cryptographic identities or connector tokens excluded in `clone` mode. */
+export const CLONE_MODE_EXCLUDED_VAULT_KEYS: ReadonlySet<string> = new Set([
+  'goodvibes_relay_identity',
+  'goodvibes_cluster_group_material',
+  'goodvibes_cloudflare_tunnel_token',
+  'goodvibes_daemon_token',
+  'goodvibes_control_token',
+  'push.vapid.keypair',
+]);
+
+/** Vault key prefixes representing host-bound push/cluster/peer/relay material excluded in `clone` mode. */
+export const CLONE_MODE_EXCLUDED_VAULT_PREFIXES: readonly string[] = [
+  'push.apns.',
+  'push.fcm.',
+  'cluster.worker.',
+  'peer.',
+  'peers.',
+  'peer_link.',
+  'remote.relay.',
+];
+
+export function isCloneModeExcludedVaultKey(key: string): boolean {
+  const lower = key.trim().toLowerCase();
+  if (!lower) return false;
+  if (CLONE_MODE_EXCLUDED_VAULT_KEYS.has(lower)) return true;
+  return CLONE_MODE_EXCLUDED_VAULT_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
 
 const FORBIDDEN_TOP_LEVEL_NAMES: ReadonlySet<string> = new Set([
   'secrets.enc', 'secrets.key', 'secrets.key.meta', 'secrets.key.dpapi',
@@ -136,6 +168,7 @@ export interface ImportEncryptedHomeBackupResult {
   readonly targetDir: string;
   readonly mode: BackupImportMode;
   readonly secretsImported: number;
+  readonly strippedHostBoundVaultKeys: readonly string[];
   readonly restoredDatabases: readonly string[];
   readonly restoredFiles: readonly string[];
   readonly newRuntimeEpoch: number;
@@ -207,7 +240,7 @@ function quarantineOutboxInDb(db: Database, quarantineReason: string): number {
         owner_epoch = NULL,
         last_error = ?
     WHERE status IN ('pending', 'running', 'unknown')
-      AND (replay_class IS NULL OR replay_class = 'process_bound')
+      AND COALESCE(replay_class, 'process_bound') != 'replay_safe'
   `).run(quarantineReason);
   db.query(`
     UPDATE outbox
@@ -220,20 +253,28 @@ function quarantineOutboxInDb(db: Database, quarantineReason: string): number {
 }
 
 function settleInFlightStateInDb(db: Database, now: number): void {
+  const nowInt = Math.floor(now);
   if (sqlTableExists(db, 'sessions')) {
     const cols = sqlTableColumns(db, 'sessions');
     if (cols.has('status')) {
       const sets = ["status = 'idle'"];
       if (cols.has('active_turn_id')) sets.push('active_turn_id = NULL');
-      if (cols.has('updated_at')) sets.push(`updated_at = ${Math.floor(now)}`);
+      if (cols.has('updated_at')) sets.push(`updated_at = ${nowInt}`);
       db.exec(`UPDATE sessions SET ${sets.join(', ')} WHERE status IN ('running', 'waiting_approval')`);
+      if (cols.has('active_turn_id')) {
+        const suspendedSets = ['active_turn_id = NULL'];
+        if (cols.has('updated_at')) suspendedSets.push(`updated_at = ${nowInt}`);
+        db.exec(
+          `UPDATE sessions SET ${suspendedSets.join(', ')} WHERE status = 'suspended' AND active_turn_id IS NOT NULL`,
+        );
+      }
     }
   }
   if (sqlTableExists(db, 'messages')) {
     const cols = sqlTableColumns(db, 'messages');
     if (cols.has('delivery_state')) {
-      const sets = ["delivery_state = 'interrupted'"];
-      if (cols.has('updated_at')) sets.push(`updated_at = ${Math.floor(now)}`);
+      const sets = ["delivery_state = 'cancelled'"];
+      if (cols.has('updated_at')) sets.push(`updated_at = ${nowInt}`);
       db.exec(`UPDATE messages SET ${sets.join(', ')} WHERE delivery_state = 'streaming'`);
     }
   }
@@ -241,8 +282,17 @@ function settleInFlightStateInDb(db: Database, now: number): void {
     const cols = sqlTableColumns(db, 'approvals');
     if (cols.has('status')) {
       const sets = ["status = 'denied'"];
-      if (cols.has('resolved_at')) sets.push(`resolved_at = COALESCE(resolved_at, ${Math.floor(now)})`);
+      if (cols.has('resolved_at')) sets.push(`resolved_at = COALESCE(resolved_at, ${nowInt})`);
       db.exec(`UPDATE approvals SET ${sets.join(', ')} WHERE status = 'pending'`);
+    }
+  }
+  if (sqlTableExists(db, 'fleet_nodes')) {
+    const cols = sqlTableColumns(db, 'fleet_nodes');
+    if (cols.has('status')) {
+      const sets = ["status = 'idle'"];
+      if (cols.has('updated_at')) sets.push(`updated_at = ${nowInt}`);
+      const bgFilter = cols.has('is_background_service') ? ' AND COALESCE(is_background_service, 0) = 0' : '';
+      db.exec(`UPDATE fleet_nodes SET ${sets.join(', ')} WHERE status IN ('running', 'waiting_approval')${bgFilter}`);
     }
   }
 }
@@ -786,6 +836,27 @@ export async function importEncryptedHomeBackup(
     // 4. Commit staged home files into targetDir
     ensurePrivateDirectory(resolvedTargetDir);
     if (opts.force === true) {
+      // Clear any prior OS keychain master-key slot bound to targetDir before wiping secrets.key.meta
+      // so force-restoring an empty vault never leaves an orphaned master key in the OS keychain.
+      try {
+        const sOpts = opts.secretsStoreOptions;
+        if (sOpts?.asyncKeychain) {
+          await sOpts.asyncKeychain.deleteMasterKey();
+        } else if (sOpts?.keychain) {
+          sOpts.keychain.deleteMasterKey();
+        } else if (sOpts?.asyncKeychainRunner) {
+          const kc = createPlatformAsyncOsKeychainBackend({ dataDir: resolvedTargetDir, runner: sOpts.asyncKeychainRunner });
+          if (kc?.isAvailable()) await kc.deleteMasterKey();
+        } else if (sOpts?.keychainRunner) {
+          const kc = createPlatformAsyncOsKeychainBackend({ dataDir: resolvedTargetDir, runner: sOpts.keychainRunner });
+          if (kc?.isAvailable()) await kc.deleteMasterKey();
+        } else if (existsSync(join(resolvedTargetDir, 'secrets.key.meta'))) {
+          const kc = createPlatformOsKeychainBackend({ dataDir: resolvedTargetDir });
+          if (kc?.isAvailable()) kc.deleteMasterKey();
+        }
+      } catch {
+        // Best-effort keychain cleanup; file-level wipe continues below
+      }
       for (const name of [
         'goodvibes.db', 'goodvibes.db-wal', 'goodvibes.db-shm', 'goodvibes.db-journal',
         'decisions.db', 'decisions.db-wal', 'decisions.db-shm', 'decisions.db-journal',
@@ -797,6 +868,28 @@ export async function importEncryptedHomeBackup(
       }
     }
 
+    const moveFileAtomicallyWithExdev = (srcItem: string, dstItem: string): void => {
+      assertNotSymlinkIfExists(dstItem);
+      try {
+        renameSync(srcItem, dstItem);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'EXDEV') {
+          throw err;
+        }
+        const tmpDst = `${dstItem}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`;
+        try {
+          copyFileNoFollow(srcItem, tmpDst);
+          try { chmodSync(tmpDst, 0o600); } catch { /* ignore */ }
+          renameSync(tmpDst, dstItem);
+          rmSync(srcItem, { force: true });
+        } catch (copyErr) {
+          try { rmSync(tmpDst, { force: true }); } catch { /* ignore */ }
+          throw copyErr;
+        }
+      }
+      try { chmodSync(dstItem, 0o600); } catch { /* ignore */ }
+    };
+
     const moveTreeIntoTarget = (srcRoot: string, dstRoot: string): void => {
       for (const name of readdirSync(srcRoot)) {
         const srcItem = join(srcRoot, name);
@@ -806,23 +899,32 @@ export async function importEncryptedHomeBackup(
           ensurePrivateDirectory(dstItem);
           moveTreeIntoTarget(srcItem, dstItem);
         } else if (st.isFile()) {
-          assertNotSymlinkIfExists(dstItem);
-          renameSync(srcItem, dstItem);
-          try { chmodSync(dstItem, 0o600); } catch { /* ignore */ }
+          moveFileAtomicallyWithExdev(srcItem, dstItem);
         }
       }
     };
     moveTreeIntoTarget(stagedHomeDir, resolvedTargetDir);
     syncDirBestEffort(resolvedTargetDir);
 
-    // 5. Mint a fresh local 32-byte master key bound to targetDir & re-encrypt all imported secrets
-    if (portableVaultEntries.length > 0) {
+    // 5. Filter host-bound cryptographic identities in clone mode, then mint a fresh local
+    //    32-byte master key bound to targetDir & re-encrypt all imported secrets.
+    const strippedHostBoundVaultKeys: string[] = [];
+    const entriesToImport: PortableVaultEntry[] = [];
+    for (const entry of portableVaultEntries) {
+      if (opts.mode === 'clone' && isCloneModeExcludedVaultKey(entry.key)) {
+        strippedHostBoundVaultKeys.push(entry.key);
+        continue;
+      }
+      entriesToImport.push(entry);
+    }
+
+    if (entriesToImport.length > 0) {
       const targetStore = await EncryptedSecretsStore.open(resolvedTargetDir, {
         ...opts.secretsStoreOptions,
         ...(opts.keyStorage !== undefined ? { keyStorage: opts.keyStorage } : {}),
       });
       try {
-        for (const entry of portableVaultEntries) {
+        for (const entry of entriesToImport) {
           targetStore.set(entry.key, entry.value, entry.scope);
         }
       } finally {
@@ -833,7 +935,8 @@ export async function importEncryptedHomeBackup(
     return {
       targetDir: resolvedTargetDir,
       mode: opts.mode,
-      secretsImported: portableVaultEntries.length,
+      secretsImported: entriesToImport.length,
+      strippedHostBoundVaultKeys,
       restoredDatabases,
       restoredFiles,
       newRuntimeEpoch,

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { dlopen, FFIType } from 'bun:ffi';
+import { dlopen, FFIType, ptr } from 'bun:ffi';
 import type { ContainmentResourceLimits } from './backends.ts';
 
 // ---------------------------------------------------------------------------
@@ -45,6 +45,19 @@ export const WIN32_JOB_CPU_RATE_CONTROL_INFO_SIZE = 8;
 export const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x0002_0009;
 /** Size of 64-bit Win32 `SECURITY_CAPABILITIES` in bytes. */
 export const WIN64_SECURITY_CAPABILITIES_SIZE = 24;
+/** Size of 64-bit Win32 `SID_AND_ATTRIBUTES` in bytes (`PSID` 8 + `DWORD Attributes` 4 + 4 pad). */
+export const WIN64_SID_AND_ATTRIBUTES_SIZE = 16;
+/** Win32 `SE_GROUP_ENABLED` attribute flag required on AppContainer capability entries. */
+export const SE_GROUP_ENABLED = 0x0000_0004;
+/**
+ * Whether real Win32 AppContainer process spawning (`CreateProcessW` with
+ * `CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`
+ * + `SetNamedSecurityInfoW` ACL grant) is wired into the spawn pipeline.
+ *
+ * Until a real kernel AppContainer spawner executes at spawn time, GoodVibes MUST fail closed
+ * on Windows rather than advertising active AppContainer filesystem or network containment.
+ */
+export const WINDOWS_APPCONTAINER_SPAWN_IMPLEMENTED = false;
 /** Well-known Win32 AppContainer capability SID for outbound internet client access. */
 export const WELL_KNOWN_CAPABILITY_INTERNET_CLIENT_SID = 'S-1-15-3-1';
 /** Well-known Win32 AppContainer capability SID for internet client/server access. */
@@ -389,6 +402,8 @@ export interface Win32AppContainerFfi {
 export interface SecurityCapabilitiesDescriptor {
   /** 24-byte 64-bit Win32 `SECURITY_CAPABILITIES` struct ready for `UpdateProcThreadAttribute`. */
   readonly buffer: Uint8Array;
+  /** Optional `SID_AND_ATTRIBUTES[]` backing buffer kept alive for FFI callers when capabilities are granted. */
+  readonly capabilitiesArrayBuffer?: Uint8Array | undefined;
   /** `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` constant. */
   readonly attributeType: number;
   /** Number of capability SIDs granted (`0` whenever `isolateNetwork` is true). */
@@ -456,7 +471,12 @@ function loadWin32AppContainerFfi(): Win32AppContainerFfi | null {
   }
 }
 
+/**
+ * Return true ONLY when real Windows AppContainer process creation is both supported by the
+ * host OS and actually executed at process spawn time.
+ */
 export function detectWindowsAppContainerSupport(ffiOverride?: Win32AppContainerFfi | null): boolean {
+  if (!WINDOWS_APPCONTAINER_SPAWN_IMPLEMENTED) return false;
   if (ffiOverride !== undefined) return ffiOverride !== null;
   return loadWin32AppContainerFfi() !== null;
 }
@@ -485,6 +505,7 @@ export function buildSecurityCapabilitiesDescriptor(options: {
   readonly appContainerSidPtr: bigint;
   readonly isolateNetwork: boolean;
   readonly capabilitySids?: readonly string[] | undefined;
+  readonly capabilitySidPointers?: readonly bigint[] | undefined;
   readonly capabilitiesArrayPtr?: bigint | undefined;
 }): SecurityCapabilitiesDescriptor {
   if (options.appContainerSidPtr === 0n) {
@@ -498,11 +519,43 @@ export function buildSecurityCapabilitiesDescriptor(options: {
     options.isolateNetwork
     || !effectiveSids.some((sid) => NETWORK_CAPABILITY_SIDS.has(sid));
 
-  const capabilitiesPtr =
-    options.isolateNetwork || effectiveSids.length === 0
-      ? 0n
-      : (options.capabilitiesArrayPtr ?? 0n);
-  const capabilityCount = capabilitiesPtr === 0n ? 0 : effectiveSids.length;
+  let capabilitiesArrayBuffer: Uint8Array | undefined;
+  let capabilitiesPtr = 0n;
+  let capabilityCount = 0;
+
+  if (!options.isolateNetwork && effectiveSids.length > 0) {
+    if (options.capabilitySidPointers !== undefined) {
+      if (options.capabilitySidPointers.length !== effectiveSids.length) {
+        throw new RangeError(
+          `capabilitySidPointers length (${options.capabilitySidPointers.length}) must match capabilitySids length (${effectiveSids.length})`,
+        );
+      }
+      capabilitiesArrayBuffer = new Uint8Array(effectiveSids.length * WIN64_SID_AND_ATTRIBUTES_SIZE);
+      const capView = new DataView(capabilitiesArrayBuffer.buffer);
+      for (let i = 0; i < options.capabilitySidPointers.length; i += 1) {
+        const sidPtr = options.capabilitySidPointers[i]!;
+        if (sidPtr === 0n) {
+          throw new RangeError(`capabilitySidPointers[${i}] must be a non-null Win32 PSID pointer`);
+        }
+        const offset = i * WIN64_SID_AND_ATTRIBUTES_SIZE;
+        capView.setBigUint64(offset, sidPtr, true);
+        capView.setUint32(offset + 8, SE_GROUP_ENABLED, true);
+        capView.setUint32(offset + 12, 0, true);
+      }
+      capabilitiesPtr =
+        options.capabilitiesArrayPtr !== undefined && options.capabilitiesArrayPtr !== 0n
+          ? options.capabilitiesArrayPtr
+          : BigInt(ptr(capabilitiesArrayBuffer));
+      capabilityCount = effectiveSids.length;
+    } else if (options.capabilitiesArrayPtr !== undefined && options.capabilitiesArrayPtr !== 0n) {
+      capabilitiesPtr = options.capabilitiesArrayPtr;
+      capabilityCount = effectiveSids.length;
+    } else {
+      throw new RangeError(
+        'Non-isolated AppContainer SECURITY_CAPABILITIES requires capabilitySidPointers or a non-null capabilitiesArrayPtr',
+      );
+    }
+  }
 
   const buf = new Uint8Array(WIN64_SECURITY_CAPABILITIES_SIZE);
   const view = new DataView(buf.buffer);
@@ -513,6 +566,7 @@ export function buildSecurityCapabilitiesDescriptor(options: {
 
   return {
     buffer: buf,
+    ...(capabilitiesArrayBuffer !== undefined ? { capabilitiesArrayBuffer } : {}),
     attributeType: PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
     capabilityCount,
     capabilitySids: options.isolateNetwork ? [] : effectiveSids,
@@ -578,10 +632,20 @@ export function prepareWindowsAppContainerLaunch(options: {
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
   readonly appContainerSidLabel?: string | undefined;
+  readonly capabilitySids?: readonly string[] | undefined;
+  readonly capabilitySidPointers?: readonly bigint[] | undefined;
+  readonly capabilitiesArrayPtr?: bigint | undefined;
   readonly ffiOverride?: Win32AppContainerFfi | null | undefined;
 }): WindowsAppContainerLaunchSpec | null {
   const ffi = options.ffiOverride !== undefined ? options.ffiOverride : loadWin32AppContainerFfi();
   if (!ffi) return null;
+  if (
+    !options.isolateNetwork
+    && options.capabilitySidPointers === undefined
+    && (options.capabilitiesArrayPtr === undefined || options.capabilitiesArrayPtr === 0n)
+  ) {
+    return null;
+  }
 
   const profileName = deriveAppContainerProfileName(options.cwd, options.isolateNetwork);
   const nameBuf = encodeUtf16LeNullTerminated(profileName);
@@ -609,6 +673,9 @@ export function prepareWindowsAppContainerLaunch(options: {
     const securityCapabilities = buildSecurityCapabilitiesDescriptor({
       appContainerSidPtr: sidPtr,
       isolateNetwork: options.isolateNetwork,
+      capabilitySids: options.capabilitySids,
+      capabilitySidPointers: options.capabilitySidPointers,
+      capabilitiesArrayPtr: options.capabilitiesArrayPtr,
     });
     const workspaceAclGrants = buildAppContainerWorkspaceAclSpec({
       workspacePath: options.cwd,

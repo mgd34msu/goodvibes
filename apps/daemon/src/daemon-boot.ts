@@ -8,7 +8,7 @@ import {
   type DriverId,
   type PermissionMode,
 } from '@goodvibes/contracts';
-import { AcpAgentDriver, type AcpRunnerCeilingTask } from '@goodvibes/driver-acp';
+import { AcpAgentDriver, type AcpRunnerCeilingTask, type DynamicAcpRegistry } from '@goodvibes/driver-acp';
 import { AntigravityAgentDriver } from '@goodvibes/driver-antigravity';
 import { ClaudeCodeAgentDriver } from '@goodvibes/driver-claude-code';
 import { CodexAgentDriver } from '@goodvibes/driver-codex';
@@ -19,6 +19,7 @@ import {
 } from '@goodvibes/driver-core';
 import { MuseAgentDriver } from '@goodvibes/driver-muse';
 import {
+  CredentialPoolManager,
   NativeAgentDriver,
   type ContextEditEntry,
   type DecisionRouterTier,
@@ -30,7 +31,7 @@ import {
   type FleetRemoteControlHandler,
 } from '@goodvibes/fleet';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
-import type { ExposureTracker, ManagedPolicy, PolicyGate } from '@goodvibes/policy';
+import { isAcpAgentAllowed, type ExposureTracker, type ManagedPolicy, type PolicyGate } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
@@ -58,9 +59,15 @@ import type {
 } from './daemon-context.ts';
 import { ensureSessionProvenanceSchema } from './daemon-migrations.ts';
 import { createDaemonHandoffV2Service } from './handoff-v2.ts';
+import { ExternalProtocolsHandler } from './external-protocols.ts';
 import { createDaemonOidcAuthService } from './oidc-routes.ts';
+import { createDaemonExecutionRuntime, isExecutionReservedHttpPath } from './execution-runtime.ts';
+export { isExecutionReservedHttpPath };
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { createDaemonShareAndRoomsService } from './share-and-rooms.ts';
+
+const credentialPoolByRegistry = new WeakMap<DriverRegistry, CredentialPoolManager>();
+const acpRegistryByDriverRegistry = new WeakMap<DriverRegistry, DynamicAcpRegistry>();
 export {
   createDaemonBootTimer,
   type DaemonBootPhase,
@@ -789,6 +796,11 @@ export function createDaemonDrivers(deps: {
   let claudeDriver: ClaudeCodeAgentDriver | undefined;
   const drivers = new DriverRegistry();
   const harnessProviderService = new HarnessProviderService((id) => drivers.get(id));
+  const credentialPool = new CredentialPoolManager({
+    secretStore: secrets,
+    ...(dbPath !== ':memory:' ? { metadataPath: join(dataDir, 'credential-pool.json') } : {}),
+  });
+  credentialPoolByRegistry.set(drivers, credentialPool);
 
   if (options.customDrivers && options.customDrivers.length > 0) {
     for (const d of options.customDrivers) drivers.register(d);
@@ -814,6 +826,7 @@ export function createDaemonDrivers(deps: {
       tools: directToolsRegistry,
       exposure,
       taintLedger: policy.taintLedger,
+      credentialPool,
       judgmentPort: () => live.currentJudgmentPort,
       resolveEndpoint: (model) => pluginHost.resolveProviderEndpoint(model),
       secretResolver: (k) => secrets.resolveRef(k),
@@ -911,7 +924,7 @@ export function createDaemonDrivers(deps: {
       displayName: baseAcpDriver.displayName,
       capabilities: baseAcpDriver.capabilities,
       probeStatus: () => baseAcpDriver.probeStatus(),
-      startSession: (sessionOpts) => {
+      startSession: async (sessionOpts) => {
         const effMode = policy.clampPermissionMode(
           sessionOpts.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
         );
@@ -924,19 +937,51 @@ export function createDaemonDrivers(deps: {
             : isUntrustedParty
               ? { party: 'other' as const, who: 'peer' }
               : sessionOpts.turnInputParty;
+        const readOnlySet = new Set((sessionOpts.readOnlyWorkspaceRoots ?? []).map((r) => resolve(r)));
+        const writableExtraRoots = (sessionOpts.additionalWorkspaceRoots ?? []).filter((r) => !readOnlySet.has(resolve(r)));
         const dynamicCeiling: AcpRunnerCeilingTask = {
           tools: effMode === 'plan' || managedPolicy?.limits?.maxPermissionMode === 'plan' || isUntrustedParty
             ? ['read', 'find']
             : ['read', 'find', 'edit', 'write', 'exec', 'fetch'],
           workingDirectory: sessionOpts.cwd,
+          ...(sessionOpts.additionalWorkspaceRoots && sessionOpts.additionalWorkspaceRoots.length > 0
+            ? { workingDirectories: [sessionOpts.cwd, ...sessionOpts.additionalWorkspaceRoots] }
+            : {}),
+          ...(readOnlySet.size > 0
+            ? { writeScope: [sessionOpts.cwd, ...writableExtraRoots] }
+            : {}),
         };
+        const requireOsForSession = (): boolean =>
+          policy.requiresOsContainment()
+          || exposure.isExposed(sessionOpts.sessionId)
+          || isUntrustedParty;
+        const registeredAcpRegistry = acpRegistryByDriverRegistry.get(drivers);
+        if (sessionOpts.acpAgentId && registeredAcpRegistry) {
+          return registeredAcpRegistry.startSession(
+            sessionOpts.acpAgentId,
+            {
+              ...sessionOpts,
+              permissionMode: effMode,
+              ...(effectiveTurnInputParty ? { turnInputParty: effectiveTurnInputParty } : {}),
+            },
+            {
+              tools: dynamicCeiling.tools,
+              requireOsContainment: requireOsForSession,
+            },
+          );
+        }
+        const hasAllowedAcpRestriction =
+          managedPolicy?.allowedAcpAgents !== undefined
+          || managedPolicy?.limits?.allowedAcpAgents !== undefined;
+        if (hasAllowedAcpRestriction && !isAcpAgentAllowed(managedPolicy, 'default')) {
+          throw new Error(
+            'Managed policy restricts allowedAcpAgents; bare "acp" sessions must specify an allowed acpAgentId.',
+          );
+        }
         const sessionAcpDriver = new AcpAgentDriver({
           runnerCeiling: dynamicCeiling,
           sandboxPolicy: 'contain',
-          requireOsContainment: () =>
-            policy.requiresOsContainment()
-            || exposure.isExposed(sessionOpts.sessionId)
-            || isUntrustedParty,
+          requireOsContainment: requireOsForSession,
         });
         return sessionAcpDriver.startSession({
           ...sessionOpts,
@@ -1332,9 +1377,17 @@ export function createDaemonAutoUpdater(deps: {
   });
 }
 
-export function attachPhase5Services(daemonCtx: DaemonContext): void {
+export function attachDistributedAndExecutionServices(
+  daemonCtx: DaemonContext,
+  cleanupRefs?: { execution: DaemonContext['execution'] } | undefined,
+): void {
   daemonCtx.clusterBridges = createDaemonClusterBridges(() => daemonCtx);
   daemonCtx.handoffV2 = createDaemonHandoffV2Service(daemonCtx);
   daemonCtx.shareAndRooms = createDaemonShareAndRoomsService(daemonCtx);
   daemonCtx.oidcAuth = createDaemonOidcAuthService(daemonCtx);
+  const pool = credentialPoolByRegistry.get(daemonCtx.drivers);
+  daemonCtx.execution = createDaemonExecutionRuntime(daemonCtx, pool);
+  if (cleanupRefs) cleanupRefs.execution = daemonCtx.execution;
+  acpRegistryByDriverRegistry.set(daemonCtx.drivers, daemonCtx.execution.acpRegistry);
+  daemonCtx.externalProtocols = new ExternalProtocolsHandler(daemonCtx);
 }

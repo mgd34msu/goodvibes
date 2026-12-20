@@ -12,7 +12,9 @@ import {
   intersectManagedPolicies,
   intersectPermissionCeiling,
   isReplicableConfigSecretKey,
+  isSecretPointerRef,
   MAX_ENVELOPE_BYTES,
+  MESH_EXECUTION_CHUNK_KIND,
   MemoryReplicationBridge,
   mergeExposureMonotonic,
   mergeTaintLedgerMonotonic,
@@ -105,7 +107,7 @@ async function createPairedClusterGroup(
     transport: bus.attach('node-b'),
   });
 
-  const created = await nodeA.createGroup({ name: 'phase5-mesh' });
+  const created = await nodeA.createGroup({ name: 'distributed-mesh' });
   const { generateNodeKeyBundle } = await import('./group-crypto.ts');
   const bKeys = generateNodeKeyBundle();
   const admitted = await nodeA.admitMember({
@@ -136,7 +138,7 @@ async function createPairedClusterGroup(
   };
 }
 
-describe('WL-P5-D1-01: ClusterJobLeaseManager, chunked mesh frames, worker auth tokens & power-aware scheduling', () => {
+describe('ClusterJobLeaseManager, chunked mesh frames, worker auth tokens & power-aware scheduling', () => {
   test('job leasing enforces fencing epochs, TTL renewal, expired reclamation, streaming deltas, and remote control', async () => {
     const db = new Database(':memory:');
     try {
@@ -496,7 +498,7 @@ describe('WL-P5-D1-01: ClusterJobLeaseManager, chunked mesh frames, worker auth 
   });
 });
 
-describe('WL-P5-D1-04: MemoryReplicationBridge & SessionReplicationManager', () => {
+describe('MemoryReplicationBridge & SessionReplicationManager', () => {
   test('MemoryReplicationBridge syncs clean global/project deltas over encrypted mesh and blocks secret-bearing or foreign-vector entries', async () => {
     const clock = new FakeClusterClock(1_700_000_000_000);
     const { nodeA, nodeB, dispose } = await createPairedClusterGroup(clock);
@@ -735,5 +737,263 @@ describe('WL-P5-D1-04: MemoryReplicationBridge & SessionReplicationManager', () 
     });
     expect(demotedA.readOnly).toBe(true);
     expect(() => mgrA.assertWritable('sess-x')).toThrow(/read-only replica/i);
+  });
+
+  test('job.control enforces ownerNodeId/sessionId/active-status, config secret deny-list blocks oidc/provider.pool/webhooks, chunk assemblers pre-filter by frameKind, and dispatchJob blocks cleartext public HTTP and redacts bearerToken', async () => {
+    // 1. D4-07: handleControlFrame authorization & terminal status checks
+    const db = new Database(':memory:');
+    try {
+      const leases = new ClusterJobLeaseManager(db, { nowFn: () => 1_700_000_000_000 });
+      const receivedControls: JobControlFrame[] = [];
+      leases.onControl((f) => receivedControls.push(f));
+
+      const claimed = leases.claimJob({
+        jobId: 'job-auth-1',
+        sessionId: 'sess-auth-1',
+        ownerNodeId: 'node-a',
+        workerNodeId: 'node-b',
+      });
+      expect(claimed.status).toBe('active');
+
+      // Unauthorized third peer node-c MUST be rejected
+      const badSender = leases.handleControlFrame({
+        kind: 'job.control',
+        jobId: 'job-auth-1',
+        sessionId: 'sess-auth-1',
+        senderNodeId: 'node-c',
+        targetWorkerNodeId: 'node-b',
+        fencingEpoch: claimed.fencingEpoch,
+        action: 'kill',
+        issuedAt: 1_700_000_001_000,
+      });
+      expect(badSender.accepted).toBe(false);
+      expect(leases.getLease('job-auth-1')?.status).toBe('active');
+      expect(receivedControls).toHaveLength(0);
+
+      // Wrong sessionId MUST be rejected
+      const badSession = leases.handleControlFrame({
+        kind: 'job.control',
+        jobId: 'job-auth-1',
+        sessionId: 'sess-other',
+        senderNodeId: 'node-a',
+        targetWorkerNodeId: 'node-b',
+        fencingEpoch: claimed.fencingEpoch,
+        action: 'pause',
+        issuedAt: 1_700_000_002_000,
+      });
+      expect(badSession.accepted).toBe(false);
+
+      // Legitimate owner node-a succeeds
+      const okPause = leases.handleControlFrame({
+        kind: 'job.control',
+        jobId: 'job-auth-1',
+        sessionId: 'sess-auth-1',
+        senderNodeId: 'node-a',
+        targetWorkerNodeId: 'node-b',
+        fencingEpoch: claimed.fencingEpoch,
+        action: 'pause',
+        issuedAt: 1_700_000_003_000,
+      });
+      expect(okPause.accepted).toBe(true);
+      expect(leases.getLease('job-auth-1')?.status).toBe('paused');
+      expect(receivedControls).toHaveLength(1);
+
+      // Complete job -> subsequent job.control MUST be rejected (cannot mutate completed job back to paused/cancelled)
+      leases.completeJob({
+        kind: 'job.result',
+        jobId: 'job-auth-1',
+        sessionId: 'sess-auth-1',
+        workerNodeId: 'node-b',
+        fencingEpoch: claimed.fencingEpoch,
+        ok: true,
+        result: { summary: 'done' },
+        finishedAt: 1_700_000_004_000,
+      });
+      const postComplete = leases.handleControlFrame({
+        kind: 'job.control',
+        jobId: 'job-auth-1',
+        sessionId: 'sess-auth-1',
+        senderNodeId: 'node-a',
+        targetWorkerNodeId: 'node-b',
+        fencingEpoch: claimed.fencingEpoch,
+        action: 'pause',
+        issuedAt: 1_700_000_005_000,
+      });
+      expect(postComplete.accepted).toBe(false);
+      expect(leases.getLease('job-auth-1')?.status).toBe('completed');
+    } finally {
+      db.close();
+    }
+
+    // 2. D4-08: config-replication deny-list blocks oidc.*, provider.pool.*, and daemon webhook/signing secrets
+    const forbiddenKeys = [
+      'oidc.clientSecret',
+      'provider.pool.openai.slot1',
+      'BITBUCKET_WEBHOOK_SECRET',
+      'AZURE_DEVOPS_WEBHOOK_SECRET',
+      'GITHUB_WEBHOOK_SECRET',
+      'GITLAB_WEBHOOK_SECRET',
+      'FORGEJO_WEBHOOK_SECRET',
+      'SLACK_SIGNING_SECRET',
+      'slack.signingSecret',
+      'WHATSAPP_APP_SECRET',
+      'whatsapp.appSecret',
+      'WHATSAPP_VERIFY_TOKEN',
+      'whatsapp.verifyToken',
+      'TEAMS_WEBHOOK_SECRET',
+      'MATTERMOST_WEBHOOK_SECRET',
+      'gitlab.webhookSecret',
+    ];
+    for (const key of forbiddenKeys) {
+      expect(isReplicableConfigSecretKey(key)).toBe(false);
+      expect(isSecretPointerRef(`goodvibes://secrets/goodvibes/${key}`)).toBe(false);
+    }
+
+    // 3. D4-14: cross-subsystem mesh.frame.chunk pre-filtering prevents per-sender quota exhaustion
+    const meshDb = new Database(':memory:');
+    const { nodeA, nodeB, dispose } = await createPairedClusterGroup(new FakeClusterClock(1_700_000_000_000));
+    try {
+      const leaseMgrB = new ClusterJobLeaseManager(meshDb);
+      const ingestedMemories: ReplicatedMemoryEntryPayload[] = [];
+      const memStoreB: ReplicableMemoryStorePort = {
+        exportReplicableMemories: (since) => ({ entries: [], tombstones: [], maxLamportRev: since }),
+        ingestReplicatedMemory: (entry) => {
+          ingestedMemories.push(entry);
+          return { applied: true };
+        },
+        ingestReplicatedTombstone: () => ({ applied: true }),
+      };
+      const memBridgeB = new MemoryReplicationBridge({ store: memStoreB, localNodeId: 'node-b' });
+      const sessMgrB = new SessionReplicationManager({ localNodeId: 'node-b' });
+
+      const unsubLease = leaseMgrB.attachToGroup(nodeB);
+      let memDoneResolve!: () => void;
+      const memDone = new Promise<void>((r) => { memDoneResolve = r; });
+      const unsubMem = memBridgeB.attachToGroup(nodeB, () => { memDoneResolve(); });
+      const unsubSess = sessMgrB.attachToGroup(nodeB);
+
+      try {
+        // Open 8 incomplete multi-chunk job.delta transfers from node-a
+        for (let i = 0; i < 8; i += 1) {
+          const bigDelta: JobDeltaFrame = {
+            kind: 'job.delta',
+            jobId: `job-spam-${i}`,
+            sessionId: 'sess-spam',
+            workerNodeId: 'node-a',
+            fencingEpoch: 1,
+            seq: 1,
+            deltaKind: 'text',
+            content: 'x'.repeat(MAX_ENVELOPE_BYTES),
+            sentAt: 1_700_000_000_000 + i,
+          };
+          const chunks = encodeMeshExecutionFrameChunks(bigDelta, 'node-a');
+          // Send only the first chunk of each transfer to hold slots open
+          nodeA.sendEnvelope(MESH_EXECUTION_CHUNK_KIND, chunks[0]!, 'node-b');
+        }
+
+        // Neither MemoryReplicationBridge nor SessionReplicationManager should buffer job.delta chunks!
+        expect(memBridgeB.pendingChunkCount()).toBe(0);
+        expect(sessMgrB.pendingChunkCount()).toBe(0);
+
+        // Now send a chunked memory.delta from node-a -> MUST be accepted with zero rejections!
+        const memStoreA: ReplicableMemoryStorePort = {
+          exportReplicableMemories: () => ({
+            entries: [{
+              id: 'mem-chunk-ok',
+              scope: 'global',
+              title: 'Chunk isolation',
+              content: 'Memory chunks succeed despite pending job.delta transfers.',
+              tags: ['cluster'],
+              cls: 'fact',
+              confidence: 90,
+              reviewState: 'fresh',
+              provenance: ['device:a'],
+              writtenBy: 'owner',
+              originNodeId: 'node-a',
+              lamportRev: 1,
+              updatedAt: 1_700_000_010_000,
+            }],
+            tombstones: [],
+            maxLamportRev: 1,
+          }),
+          ingestReplicatedMemory: () => ({ applied: false }),
+          ingestReplicatedTombstone: () => ({ applied: false }),
+        };
+        const memBridgeA = new MemoryReplicationBridge({ store: memStoreA, localNodeId: 'node-a' });
+        memBridgeA.publishDelta(nodeA, { targetPeer: 'node-b', forceChunk: true });
+        await memDone;
+
+        expect(ingestedMemories.map((e) => e.id)).toEqual(['mem-chunk-ok']);
+        expect(memBridgeB.getTelemetry().rejectedEntries).toBe(0);
+        expect(memBridgeB.pendingChunkCount()).toBe(0);
+      } finally {
+        unsubLease();
+        unsubMem();
+        unsubSess();
+      }
+    } finally {
+      await dispose();
+      meshDb.close();
+    }
+
+    // 4. D4-15: ClusterCoordinator.dispatchJob blocks cleartext public HTTP and redacts bearerToken on error
+    const coordDb = new Database(':memory:');
+    try {
+      const coord = new ClusterCoordinator(coordDb, () => 1_700_000_000_000);
+      coord.registerNode({
+        id: 'pub-http-node',
+        label: 'Public HTTP Worker',
+        endpoint: 'http://93.184.216.34:4000',
+        capabilities: ['build'],
+      });
+      let fetchCalled = false;
+      await expect(
+        coord.dispatchJob({
+          method: 'system.ping',
+          requiredCapabilities: ['build'],
+          bearerToken: 'secret-cluster-bearer-xyz999',
+          dnsLookupFn: async () => [{ address: '93.184.216.34' }],
+          fetchImpl: Object.assign(
+            async () => {
+              fetchCalled = true;
+              return Response.json({ ok: true });
+            },
+            { preconnect: fetch.preconnect },
+          ),
+        }),
+      ).rejects.toThrow(/cleartext http/i);
+      expect(fetchCalled).toBe(false);
+
+      // Private HTTPS/HTTP worker throwing an error containing bearerToken MUST scrub bearerToken
+      coord.removeNode('pub-http-node');
+      coord.registerNode({
+        id: 'https-node',
+        label: 'HTTPS Worker',
+        endpoint: 'https://worker.example.test:4000',
+        capabilities: ['build'],
+      });
+      const secretBearer = 'cluster-bearer-leak-test-887766';
+      let caught = '';
+      try {
+        await coord.dispatchJob({
+          method: 'system.ping',
+          requiredCapabilities: ['build'],
+          bearerToken: secretBearer,
+          dnsLookupFn: async () => [{ address: '93.184.216.34' }],
+          fetchImpl: Object.assign(
+            async () => {
+              throw new Error(`network failure for Authorization: Bearer ${secretBearer}`);
+            },
+            { preconnect: fetch.preconnect },
+          ),
+        });
+      } catch (err) {
+        caught = err instanceof Error ? err.message : String(err);
+      }
+      expect(caught).toContain('network failure');
+      expect(caught).not.toContain(secretBearer);
+    } finally {
+      coordDb.close();
+    }
   });
 });

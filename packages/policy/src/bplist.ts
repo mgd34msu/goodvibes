@@ -16,12 +16,16 @@ import {
  * - Enforces byte-size cap, object-count cap, decoded-node cap (DAG expansion protection),
  *   nesting-depth cap, cycle detection, duplicate dict-key rejection, and prototype-pollution
  *   key blocking (`__proto__`, `constructor`, `prototype`).
- * - Unsupported markers (`date`, `data`, `UID`, `set`, unknown markers) fail closed with
- *   `MALFORMED_PLIST`.
+ * - Supports standard CoreFoundation plist value types including `<date>` (`0x33`) and
+ *   `<data>` (`0x4n`), matching `parseXmlPlist` parity. Unsupported markers (`UID`, `set`,
+ *   unknown markers) fail closed with `MALFORMED_PLIST`.
  */
 
 export const MAX_PLIST_BYTES = DEFAULT_MAX_MANAGED_POLICY_BYTES;
 export const MAX_PLIST_OBJECTS = 4096;
+
+/** Seconds between Unix epoch (1970-01-01T00:00:00Z) and Apple CoreFoundation epoch (2001-01-01T00:00:00Z). */
+const APPLE_CF_EPOCH_OFFSET_SECONDS = 978_307_200;
 
 const HEADER_BYTES = 8;
 const TRAILER_BYTES = 32;
@@ -319,6 +323,35 @@ class BinaryPlistParser {
     return value;
   }
 
+  private decodeDate(offset: number, lowNibble: number): string {
+    if (lowNibble !== 3) {
+      this.malformed(`Unsupported binary plist date width (0x3${lowNibble.toString(16)}).`);
+    }
+    const payloadOffset = offset + 1;
+    if (payloadOffset + 8 > this.dataEnd) {
+      this.malformed('Truncated binary plist date.');
+    }
+    const cfSeconds = this.view.getFloat64(payloadOffset, false);
+    if (!Number.isFinite(cfSeconds)) {
+      this.malformed(`Non-finite date value (${cfSeconds}) in binary plist.`);
+    }
+    const unixMs = Math.round((cfSeconds + APPLE_CF_EPOCH_OFFSET_SECONDS) * 1000);
+    const dt = new Date(unixMs);
+    if (Number.isNaN(dt.getTime())) {
+      this.malformed(`Out-of-range date value (${cfSeconds}) in binary plist.`);
+    }
+    return dt.toISOString().replace(/\.000Z$/, 'Z');
+  }
+
+  private decodeData(offset: number, lowNibble: number): string {
+    const { count, nextOffset } = this.readCount(offset, lowNibble);
+    if (count > this.bytes.byteLength || nextOffset + count > this.dataEnd) {
+      this.malformed('Truncated binary plist data object.');
+    }
+    const slice = this.bytes.subarray(nextOffset, nextOffset + count);
+    return Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength).toString('base64');
+  }
+
   private decodeAsciiString(offset: number, lowNibble: number): string {
     const { count, nextOffset } = this.readCount(offset, lowNibble);
     if (nextOffset + count > this.dataEnd) {
@@ -446,9 +479,9 @@ class BinaryPlistParser {
         case 0x20:
           return this.decodeReal(offset, lowNibble);
         case 0x30:
-          this.malformed('Unsupported binary plist marker: date.');
+          return this.decodeDate(offset, lowNibble);
         case 0x40:
-          this.malformed('Unsupported binary plist marker: data.');
+          return this.decodeData(offset, lowNibble);
         case 0x50:
           return this.decodeAsciiString(offset, lowNibble);
         case 0x60:

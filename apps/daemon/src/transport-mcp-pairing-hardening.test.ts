@@ -91,7 +91,7 @@ async function mcpPost(
   };
 }
 
-describe('Phase 2 Wave 2: HTTP /mcp workspace pinning, relayed cold pairing, stdout redaction, web-dist resolution, and device HTTP route scopes', () => {
+describe('HTTP /mcp workspace pinning, relayed cold pairing, stdout redaction, web-dist resolution, and device HTTP route scopes', () => {
   test('HTTP /mcp CORS exposes project/workspace headers, fails closed with 0 or >1 projects, pins to registered project for tool/policy/watcher, and rejects rebind or mid-session project deletion', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-p2-mcp-pin-'));
     const dataDir = join(dir, 'data');

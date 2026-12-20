@@ -3,6 +3,7 @@ import { Cloud, Globe, KeyRound, Lock, Play, RefreshCw, Shield, Square, Trash2, 
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 
@@ -66,27 +67,37 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
   // Worker verification fields
   const [workerBaseUrl, setWorkerBaseUrl] = useState('');
 
+  const hostGuard = useHostEpoch(client, undefined, () => {
+    setBusy(false);
+    setOutputTitle('');
+    setOutputJson('');
+    setBootstrapToken('');
+    setAccessJwt('');
+  });
+
   const runOp = async (
     label: string,
     fn: () => Promise<unknown>,
     successMsg?: string,
   ): Promise<void> => {
     if (!client || busy) return;
+    const req = hostGuard.capture();
     setBusy(true);
     try {
       const res = await fn();
+      if (!hostGuard.isCurrent(req)) return;
       setOutputTitle(label);
       setOutputJson(formatJsonPreview(res));
       if (successMsg) onNotify(successMsg, 'success');
     } catch (err) {
-      if (!isStepUpCancelledError(err)) {
+      if (hostGuard.isCurrent(req) && !isStepUpCancelledError(err)) {
         const msg = errMsg(err);
         setOutputTitle(`${label} (error)`);
         setOutputJson(msg);
         onNotify(msg, 'error');
       }
     } finally {
-      setBusy(false);
+      if (hostGuard.isCurrent(req)) setBusy(false);
     }
   };
 
@@ -240,20 +251,24 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
               type="button"
               className="gv-btn"
               disabled={!client || busy}
-              onClick={() => void runOp(
-                'cloudflare.token.create',
-                () => callWithStepUp('cloudflare.token.create', {
-                  ...(trimmedAccountId ? { accountId: trimmedAccountId } : {}),
-                  ...(trimmedZoneId ? { zoneId: trimmedZoneId } : {}),
-                  ...(zoneName.trim() ? { zoneName: zoneName.trim() } : {}),
-                  ...(bootstrapToken.trim() ? { bootstrapToken: bootstrapToken.trim() } : {}),
-                  ...(tokenName.trim() ? { tokenName: tokenName.trim() } : {}),
-                  components: ['tunnel', 'dns', 'access'],
-                  persistConfig: true,
-                  storeApiToken: true,
-                }),
-                'Created narrow-scoped Cloudflare operational token',
-              )}
+              onClick={() => {
+                const tokenToSend = bootstrapToken.trim();
+                setBootstrapToken('');
+                void runOp(
+                  'cloudflare.token.create',
+                  () => callWithStepUp('cloudflare.token.create', {
+                    ...(trimmedAccountId ? { accountId: trimmedAccountId } : {}),
+                    ...(trimmedZoneId ? { zoneId: trimmedZoneId } : {}),
+                    ...(zoneName.trim() ? { zoneName: zoneName.trim() } : {}),
+                    ...(tokenToSend ? { bootstrapToken: tokenToSend } : {}),
+                    ...(tokenName.trim() ? { tokenName: tokenName.trim() } : {}),
+                    components: ['tunnel', 'dns', 'access'],
+                    persistConfig: true,
+                    storeApiToken: true,
+                  }),
+                  'Created narrow-scoped Cloudflare operational token',
+                );
+              }}
             >
               Mint Operational Token
             </button>
@@ -727,15 +742,19 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
               type="button"
               className="gv-btn"
               disabled={!client || busy || !accessJwt.trim()}
-              onClick={() => void runOp(
-                'cloudflare.access.jwt.verify',
-                () => callWithStepUp('cloudflare.access.jwt.verify', {
-                  jwt: accessJwt.trim(),
-                  ...(accessTeamDomain.trim() ? { teamDomain: accessTeamDomain.trim() } : {}),
-                  ...(accessAud.trim() ? { expectedAud: accessAud.trim() } : {}),
-                }),
-                'Verified Cloudflare Access JWT',
-              )}
+              onClick={() => {
+                const jwtToSend = accessJwt.trim();
+                setAccessJwt('');
+                void runOp(
+                  'cloudflare.access.jwt.verify',
+                  () => callWithStepUp('cloudflare.access.jwt.verify', {
+                    jwt: jwtToSend,
+                    ...(accessTeamDomain.trim() ? { teamDomain: accessTeamDomain.trim() } : {}),
+                    ...(accessAud.trim() ? { expectedAud: accessAud.trim() } : {}),
+                  }),
+                  'Verified Cloudflare Access JWT',
+                );
+              }}
             >
               Verify JWT
             </button>

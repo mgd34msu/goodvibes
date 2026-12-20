@@ -154,7 +154,7 @@ describe('vcs-git handoff-bundle', () => {
     // Hostile hook must NEVER have executed
     expect(existsSync(hookSentinel)).toBe(false);
 
-    // 6. Orphan handoff worktree GC (WL-P5-D2-BR1) removes worktree AND deletes gv/handoff-* branch
+    // 6. Orphan handoff worktree GC removes worktree AND deletes gv/handoff-* branch
     const gc = await pruneOrphanManagedWorktrees(dstRepo, new Set(), {
       minAgeMs: 0,
       deleteBranches: true,
@@ -275,5 +275,182 @@ describe('vcs-git handoff-bundle', () => {
       // Rollback cleanup leaves no leaked worktree behind
       expect(existsSync(join(dataDir, 'worktrees', `handoff-bad-patch-${idx}`))).toBe(false);
     }
+  });
+
+  test('stateful validateHandoffPatch blocks octal/mode-bit symlink/gitlink bypasses, non-a/b -p1 prefixes, binary diffs, and allows ---/+++ inside hunks', async () => {
+    const bypassPatches = [
+      // Leading-zero octal symlink mode
+      [
+        'diff --git a/link.txt b/link.txt',
+        'new file mode 0120000',
+        'index 0000000..1111111',
+        '--- /dev/null',
+        '+++ b/link.txt',
+        '@@ -0,0 +1 @@',
+        '+/etc/passwd',
+      ].join('\n'),
+      // Symlink with permission bits
+      [
+        'diff --git a/link.txt b/link.txt',
+        'new file mode 120777',
+        '--- /dev/null',
+        '+++ b/link.txt',
+        '@@ -0,0 +1 @@',
+        '+/etc/passwd',
+      ].join('\n'),
+      // Leading-zero gitlink mode
+      [
+        'diff --git a/sub b/sub',
+        'new file mode 0160000',
+        '--- /dev/null',
+        '+++ b/sub',
+        '@@ -0,0 +1 @@',
+        '+Subproject commit 1234567890abcdef1234567890abcdef12345678',
+      ].join('\n'),
+      // Forbidden mode in index line
+      [
+        'diff --git a/f.txt b/f.txt',
+        'index 0000000..1111111 0120000',
+        '--- a/f.txt',
+        '+++ b/f.txt',
+        '@@ -1 +1 @@',
+        '-a',
+        '+b',
+      ].join('\n'),
+      // Non-b/ prefix trying to exploit git apply -p1 strip mismatch
+      [
+        '--- /dev/null',
+        '+++ x/symlink_dir/evil.txt',
+        '@@ -0,0 +1 @@',
+        '+pwn',
+      ].join('\n'),
+      // Binary files differ header
+      [
+        'diff --git a/bin.dat b/bin.dat',
+        'index 1111111..2222222 100644',
+        'Binary files a/bin.dat and b/bin.dat differ',
+      ].join('\n'),
+    ];
+    for (const p of bypassPatches) {
+      expect(() => validateHandoffPatch(p)).toThrow(HandoffPatchRejectedError);
+    }
+
+    // Legitimate diff removing `-- comment` (`--- comment`) and adding `++x` (`+++x`) or mentioning mode strings INSIDE hunk body MUST succeed!
+    const legitPatch = [
+      'diff --git a/code.ts b/code.ts',
+      'index 1111111..2222222 100644',
+      '--- a/code.ts',
+      '+++ b/code.ts',
+      '@@ -1,2 +1,3 @@',
+      '--- old sql comment',
+      '-new file mode 120000',
+      '+++x;',
+      '+GIT binary patch',
+      '+const ok = true;',
+    ].join('\n');
+    expect(validateHandoffPatch(legitPatch)).toEqual(['code.ts']);
+  });
+
+  test('secret scanning catches NUL-byte/binary files and merge-commit secrets, and verifyGitBundle fails closed on empty expectedSha256', async () => {
+    const root = makeTempDir('gv-handoff-nul-merge-');
+    const repo = join(root, 'repo');
+    mkdirSync(repo, { recursive: true });
+    await initRepo(repo);
+
+    const syntheticGhToken = `${'ghp'}_${'Zx98Yv76Wu54'.repeat(3)}`;
+
+    // 1. Untracked file containing NUL byte + secret MUST fail closed in captureWorkingTreeSnapshot
+    writeFileSync(join(repo, 'nul-secret.bin'), Buffer.concat([Buffer.from([0, 1, 2, 0]), Buffer.from(`KEY=${syntheticGhToken}\n`)]));
+    await expect(captureWorkingTreeSnapshot(repo)).rejects.toBeInstanceOf(HandoffSecretDetectedError);
+    const scrubbedSnap = await captureWorkingTreeSnapshot(repo, { scrubOnSecretFallback: true });
+    expect(scrubbedSnap.secretsDetected).toBe(true);
+    expect(scrubbedSnap.untrackedFiles.some((f) => f.path === 'nul-secret.bin')).toBe(false);
+    expect(scrubbedSnap.skippedPaths.some((s) => s.path === 'nul-secret.bin' && s.reason === 'binary-secret-omitted')).toBe(true);
+    rmSync(join(repo, 'nul-secret.bin'));
+
+    // 1b. Tracked modified file containing NUL byte + secret MUST ALSO fail closed in captureWorkingTreeSnapshot
+    writeFileSync(join(repo, 'README.md'), Buffer.concat([Buffer.from([0, 0]), Buffer.from(`TOKEN=${syntheticGhToken}\n`)]));
+    await expect(captureWorkingTreeSnapshot(repo)).rejects.toBeInstanceOf(HandoffSecretDetectedError);
+    writeFileSync(join(repo, 'README.md'), 'hello\n', 'utf8');
+
+    // 2. Committed file containing NUL byte + secret MUST fail closed in createGitBundle
+    await runGit(repo, ['checkout', '-b', 'feature-nul']);
+    writeFileSync(join(repo, 'blob.bin'), Buffer.concat([Buffer.from([0, 0]), Buffer.from(syntheticGhToken)]));
+    await runGit(repo, ['add', 'blob.bin']);
+    await runGit(repo, ['commit', '-m', 'add binary blob']);
+    await runGit(repo, ['checkout', 'main']);
+    writeFileSync(join(repo, 'other.txt'), 'main work\n', 'utf8');
+    await runGit(repo, ['add', 'other.txt']);
+    await runGit(repo, ['commit', '-m', 'main work']);
+    // Merge feature-nul into main so HEAD is a merge commit introducing blob.bin!
+    await runGit(repo, ['merge', '--no-ff', 'feature-nul', '-m', 'merge feature-nul']);
+
+    const outBundle = join(root, 'merge-secret.bundle');
+    await expect(
+      createGitBundle(repo, { outFile: outBundle, revRange: 'HEAD~1..HEAD' }),
+    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
+    expect(existsSync(outBundle)).toBe(false);
+
+    // 3. Clean bundle + empty-string expectedSha256 MUST fail closed (never bypass SHA check)
+    const cleanRepo = join(root, 'clean-repo');
+    mkdirSync(cleanRepo, { recursive: true });
+    await initRepo(cleanRepo);
+    const cleanBundle = join(root, 'clean.bundle');
+    await createGitBundle(cleanRepo, { outFile: cleanBundle, revRange: 'HEAD' });
+    const emptyShaRes = await verifyGitBundle(cleanRepo, cleanBundle, { expectedSha256: '' });
+    expect(emptyShaRes.valid).toBe(false);
+    expect(emptyShaRes.error).toContain('SHA-256 mismatch');
+  });
+
+  test('materializeHandoffWorktree enforces untracked caps, refuses overwriting tracked files, and pruneOrphanManagedWorktrees spares locked worktrees', async () => {
+    const root = makeTempDir('gv-handoff-caps-');
+    const repo = join(root, 'repo');
+    const dataDir = join(root, 'data');
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+    await initRepo(repo);
+
+    // 1. Attempting to overwrite existing tracked README.md via untrackedFiles MUST fail closed
+    const evilBytes = Buffer.from('overwritten tracked file!\n', 'utf8');
+    const { createHash } = await import('node:crypto');
+    const evilSha = createHash('sha256').update(evilBytes).digest('hex');
+    await expect(
+      materializeHandoffWorktree(repo, dataDir, 'overwrite-test', {
+        untrackedFiles: [
+          {
+            path: 'README.md',
+            sha256: evilSha,
+            sizeBytes: evilBytes.byteLength,
+            contentBase64: evilBytes.toString('base64'),
+            mode: 0o644,
+          },
+        ],
+      }),
+    ).rejects.toBeInstanceOf(HandoffPatchRejectedError);
+
+    // 2. Exceeding max untracked file count (65 > 64) MUST fail closed
+    const tiny = Buffer.from('a', 'utf8');
+    const tinySha = createHash('sha256').update(tiny).digest('hex');
+    await expect(
+      materializeHandoffWorktree(repo, dataDir, 'too-many-files', {
+        untrackedFiles: Array.from({ length: 65 }, (_, i) => ({
+          path: `u_${i}.txt`,
+          sha256: tinySha,
+          sizeBytes: tiny.byteLength,
+          contentBase64: tiny.toString('base64'),
+          mode: 0o644,
+        })),
+      }),
+    ).rejects.toBeInstanceOf(HandoffPatchRejectedError);
+
+    // 3. Locked managed worktree MUST be cleanly spared by pruneOrphanManagedWorktrees with zero errors
+    const mat = await materializeHandoffWorktree(repo, dataDir, 'locked-wt');
+    await runGit(repo, ['worktree', 'lock', mat.worktreePath]);
+    const gcLocked = await pruneOrphanManagedWorktrees(repo, new Set(), { minAgeMs: 0, deleteBranches: true });
+    expect(gcLocked.errors).toEqual([]);
+    expect(gcLocked.removedWorktreePaths).not.toContain(mat.worktreePath);
+    expect(gcLocked.skippedActivePaths).toContain(mat.worktreePath);
+    expect(existsSync(mat.worktreePath)).toBe(true);
+    await runGit(repo, ['worktree', 'unlock', mat.worktreePath]);
   });
 });

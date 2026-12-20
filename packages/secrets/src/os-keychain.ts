@@ -10,7 +10,6 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
   realpathSync,
   renameSync,
   unlinkSync,
@@ -18,6 +17,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { readTextFileNoFollowSync } from './fs-nofollow.ts';
 
 export const DEFAULT_MACOS_KEYCHAIN_SERVICE = 'goodvibes.v4.vault';
 export const DEFAULT_MACOS_KEYCHAIN_ACCOUNT = 'master-key';
@@ -115,26 +115,59 @@ export function computeMasterKeyFingerprint(key: Buffer): string {
     .slice(0, 16);
 }
 
-function canonicalizeVaultPath(rawPath: string): string {
-  const abs = resolve(rawPath);
+function stripVaultTrailingSeparators(p: string): string {
+  if (p.length <= 1) return p;
+  if (/^[a-zA-Z]:[\\/]+$/.test(p)) return `${p.slice(0, 2)}/`;
+  return p.replace(/[\\/]+$/, '');
+}
+
+function canonicalizeVaultPathRaw(rawPath: string, isWindowsStyle: boolean): string {
+  const trimmed = rawPath.trim();
+  if (isWindowsStyle && /^[a-zA-Z]:(?:[\\/]|$)/.test(trimmed)) {
+    return stripVaultTrailingSeparators(trimmed).replace(/\\/g, '/');
+  }
+  const abs = resolve(trimmed);
   try {
     const real = realpathSync(abs);
-    return real.length > 1 ? real.replace(/\/+$/, '') : real;
+    return stripVaultTrailingSeparators(real);
   } catch {
     const parent = dirname(abs);
-    if (parent === abs) return abs;
-    const realParent = canonicalizeVaultPath(parent);
+    if (parent === abs) return stripVaultTrailingSeparators(abs);
+    const realParent = canonicalizeVaultPathRaw(parent, false);
     const joined = resolve(realParent, basename(abs));
-    return joined.length > 1 ? joined.replace(/\/+$/, '') : joined;
+    return stripVaultTrailingSeparators(joined);
   }
+}
+
+function canonicalizeVaultPath(rawPath: string, platform: NodeJS.Platform = process.platform): string {
+  const isWin = platform === 'win32' || /^[a-zA-Z]:[\\/]/.test(rawPath.trim());
+  const raw = canonicalizeVaultPathRaw(rawPath, isWin);
+  const normalized = isWin ? raw.replace(/\\/g, '/') : raw;
+  return platform === 'win32' || platform === 'darwin' || isWin
+    ? normalized.toLowerCase()
+    : normalized;
+}
+
+/**
+ * Derive the legacy case-sensitive slot identifier (pre-case-normalization) so existing
+ * macOS vaults whose paths contain uppercase characters remain readable on migration.
+ */
+export function deriveLegacyCaseSensitiveVaultKeychainSlotId(dataDir: string): string {
+  const canonical = canonicalizeVaultPathRaw(dataDir, false);
+  return createHash('sha256')
+    .update(VAULT_KEYCHAIN_SLOT_PREFIX, 'utf8')
+    .update(canonical, 'utf8')
+    .digest('hex')
+    .slice(0, 16);
 }
 
 /**
  * Derive a deterministic 16-hex-char per-vault OS keychain slot identifier from `dataDir`,
- * ensuring multiple vaults on the same machine never collide in macOS Keychain or Linux Secret Service.
+ * ensuring multiple vaults on the same machine never collide in macOS Keychain or Linux Secret Service,
+ * while normalizing trailing separators and path case on case-insensitive platforms (`win32`/`darwin`).
  */
-export function deriveVaultKeychainSlotId(dataDir: string): string {
-  const canonical = canonicalizeVaultPath(dataDir);
+export function deriveVaultKeychainSlotId(dataDir: string, platform: NodeJS.Platform = process.platform): string {
+  const canonical = canonicalizeVaultPath(dataDir, platform);
   return createHash('sha256')
     .update(VAULT_KEYCHAIN_SLOT_PREFIX, 'utf8')
     .update(canonical, 'utf8')
@@ -149,11 +182,12 @@ export function deriveVaultKeychainSlotId(dataDir: string): string {
 export function isDefaultV4VaultDataDir(
   dataDir: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
+  platform: NodeJS.Platform = process.platform,
 ): boolean {
   const rawHome = env['HOME']?.trim() || env['USERPROFILE']?.trim() || homedir();
   if (!rawHome) return false;
   const defaultV4Dir = join(rawHome, '.goodvibes', 'v4');
-  return canonicalizeVaultPath(dataDir) === canonicalizeVaultPath(defaultV4Dir);
+  return canonicalizeVaultPath(dataDir, platform) === canonicalizeVaultPath(defaultV4Dir, platform);
 }
 
 function assertValidMasterKey(key: Buffer, backendName: string): void {
@@ -858,7 +892,16 @@ export class WindowsDpapiKeychainBackend implements OsKeychainBackend {
 
   getMasterKey(): Buffer | null {
     if (!existsSync(this.blobPath)) return null;
-    const blobBase64 = readFileSync(this.blobPath, 'utf8').trim();
+    let blobBase64: string;
+    try {
+      blobBase64 = readTextFileNoFollowSync(this.blobPath, { maxBytes: 1_048_576 }).trim();
+    } catch (err) {
+      throw new OsKeychainError(
+        'error',
+        this.name,
+        `Refused to read DPAPI master key blob: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
     if (!blobBase64) {
       throw new OsKeychainError('corrupt', this.name, 'DPAPI master key blob file is empty');
     }
@@ -919,7 +962,16 @@ export class AsyncWindowsDpapiKeychainBackend implements AsyncOsKeychainBackend 
 
   async getMasterKey(): Promise<Buffer | null> {
     if (!existsSync(this.blobPath)) return null;
-    const blobBase64 = readFileSync(this.blobPath, 'utf8').trim();
+    let blobBase64: string;
+    try {
+      blobBase64 = readTextFileNoFollowSync(this.blobPath, { maxBytes: 1_048_576 }).trim();
+    } catch (err) {
+      throw new OsKeychainError(
+        'error',
+        this.name,
+        `Refused to read DPAPI master key blob: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
     if (!blobBase64) {
       throw new OsKeychainError('corrupt', this.name, 'DPAPI master key blob file is empty');
     }
@@ -1119,19 +1171,27 @@ export function createPlatformOsKeychainBackend(
 ): OsKeychainBackend | null {
   if (!options.runner) return null;
   const platform = options.platform ?? process.platform;
-  const slotId = deriveVaultKeychainSlotId(options.dataDir);
-  const allowLegacyFallback = isDefaultV4VaultDataDir(options.dataDir, options.env);
+  const slotId = deriveVaultKeychainSlotId(options.dataDir, platform);
+  const legacyCaseSlotId = deriveLegacyCaseSensitiveVaultKeychainSlotId(options.dataDir);
+  const allowLegacyFallback = isDefaultV4VaultDataDir(options.dataDir, options.env, platform);
   if (platform === 'darwin') {
     const hasCustomSlot = options.service !== undefined || options.account !== undefined;
+    const fallbackAccount = !hasCustomSlot
+      ? allowLegacyFallback
+        ? DEFAULT_MACOS_KEYCHAIN_ACCOUNT
+        : legacyCaseSlotId !== slotId
+          ? `${DEFAULT_MACOS_KEYCHAIN_ACCOUNT}:${legacyCaseSlotId}`
+          : undefined
+      : undefined;
     return new MacOsKeychainBackend({
       runner: options.runner,
       platform,
       service: options.service ?? DEFAULT_MACOS_KEYCHAIN_SERVICE,
       account: options.account ?? `${DEFAULT_MACOS_KEYCHAIN_ACCOUNT}:${slotId}`,
-      ...(!hasCustomSlot && allowLegacyFallback
+      ...(fallbackAccount !== undefined
         ? {
             fallbackService: DEFAULT_MACOS_KEYCHAIN_SERVICE,
-            fallbackAccount: DEFAULT_MACOS_KEYCHAIN_ACCOUNT,
+            fallbackAccount,
           }
         : {}),
       ...(options.env !== undefined ? { env: options.env } : {}),
@@ -1187,19 +1247,27 @@ export function createPlatformAsyncOsKeychainBackend(
   const rawRunner = options.runner;
   const asyncRunner: AsyncKeychainCommandRunner = async (argv, opts) => await rawRunner(argv, opts);
   const platform = options.platform ?? process.platform;
-  const slotId = deriveVaultKeychainSlotId(options.dataDir);
-  const allowLegacyFallback = isDefaultV4VaultDataDir(options.dataDir, options.env);
+  const slotId = deriveVaultKeychainSlotId(options.dataDir, platform);
+  const legacyCaseSlotId = deriveLegacyCaseSensitiveVaultKeychainSlotId(options.dataDir);
+  const allowLegacyFallback = isDefaultV4VaultDataDir(options.dataDir, options.env, platform);
   if (platform === 'darwin') {
     const hasCustomSlot = options.service !== undefined || options.account !== undefined;
+    const fallbackAccount = !hasCustomSlot
+      ? allowLegacyFallback
+        ? DEFAULT_MACOS_KEYCHAIN_ACCOUNT
+        : legacyCaseSlotId !== slotId
+          ? `${DEFAULT_MACOS_KEYCHAIN_ACCOUNT}:${legacyCaseSlotId}`
+          : undefined
+      : undefined;
     return new AsyncMacOsKeychainBackend({
       runner: asyncRunner,
       platform,
       service: options.service ?? DEFAULT_MACOS_KEYCHAIN_SERVICE,
       account: options.account ?? `${DEFAULT_MACOS_KEYCHAIN_ACCOUNT}:${slotId}`,
-      ...(!hasCustomSlot && allowLegacyFallback
+      ...(fallbackAccount !== undefined
         ? {
             fallbackService: DEFAULT_MACOS_KEYCHAIN_SERVICE,
-            fallbackAccount: DEFAULT_MACOS_KEYCHAIN_ACCOUNT,
+            fallbackAccount,
           }
         : {}),
       ...(options.env !== undefined ? { env: options.env } : {}),

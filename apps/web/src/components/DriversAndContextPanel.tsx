@@ -1,11 +1,16 @@
-import { useState } from 'react';
+import { Suspense, lazy, useState } from 'react';
 import { Cpu, KeyRound, LogOut, RefreshCw, Sliders, XCircle } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
+
+const CredentialsAndAcpPanel = lazy(() =>
+  import('./CredentialsAndAcpPanel.tsx').then((m) => ({ default: m.CredentialsAndAcpPanel })),
+);
 
 export interface DriversAndContextPanelProps {
   readonly client: GoodVibesClient | null;
@@ -37,19 +42,29 @@ export function DriversAndContextPanel(props: DriversAndContextPanelProps) {
   const [resultTitle, setResultTitle] = useState('');
   const [resultJson, setResultJson] = useState('');
 
+  const hostGuard = useHostEpoch(client, undefined, () => {
+    setBusy(false);
+    setFlowId('');
+    setAuthCode('');
+    setResultTitle('');
+    setResultJson('');
+  });
+
   const disabled = !client || !connected || busy;
 
   const runRpc = async (label: string, fn: () => Promise<unknown>, okMsg?: string): Promise<unknown> => {
     if (!client || !connected || busy) return undefined;
+    const req = hostGuard.capture();
     setBusy(true);
     try {
       const res = await fn();
+      if (!hostGuard.isCurrent(req)) return undefined;
       setResultTitle(label);
       setResultJson(previewJson(res));
       if (okMsg) onNotify?.(okMsg, 'success');
       return res;
     } catch (err) {
-      if (!isStepUpCancelledError(err)) {
+      if (hostGuard.isCurrent(req) && !isStepUpCancelledError(err)) {
         const msg = errMsg(err);
         setResultTitle(`${label} (error)`);
         setResultJson(msg);
@@ -57,7 +72,7 @@ export function DriversAndContextPanel(props: DriversAndContextPanelProps) {
       }
       return undefined;
     } finally {
-      setBusy(false);
+      if (hostGuard.isCurrent(req)) setBusy(false);
     }
   };
 
@@ -124,6 +139,7 @@ export function DriversAndContextPanel(props: DriversAndContextPanelProps) {
             className="gv-btn gv-btn-accent"
             disabled={disabled}
             onClick={async () => {
+              const req = hostGuard.capture();
               const res = await runRpc(
                 'drivers.auth.start',
                 () => callWithStepUp<{ flowId?: string }>('drivers.auth.start', {
@@ -133,7 +149,7 @@ export function DriversAndContextPanel(props: DriversAndContextPanelProps) {
                 }),
                 `Started ${driverId} auth login flow`,
               ) as { flowId?: string } | undefined;
-              if (res && typeof res.flowId === 'string' && res.flowId) {
+              if (hostGuard.isCurrent(req) && res && typeof res.flowId === 'string' && res.flowId) {
                 setFlowId(res.flowId);
               }
             }}
@@ -206,16 +222,20 @@ export function DriversAndContextPanel(props: DriversAndContextPanelProps) {
             type="button"
             className="gv-btn gv-btn-accent"
             disabled={disabled || !flowId.trim() || !authCode.trim()}
-            onClick={() => void runRpc(
-              'drivers.auth.submitCode',
-              () => callWithStepUp('drivers.auth.submitCode', {
-                driverId,
-                flowId: flowId.trim(),
-                code: authCode.trim(),
-                ...(profileId.trim() ? { profileId: profileId.trim() } : {}),
-              }),
-              'Submitted harness OAuth code',
-            )}
+            onClick={() => {
+              const codeToSend = authCode.trim();
+              setAuthCode('');
+              void runRpc(
+                'drivers.auth.submitCode',
+                () => callWithStepUp('drivers.auth.submitCode', {
+                  driverId,
+                  flowId: flowId.trim(),
+                  code: codeToSend,
+                  ...(profileId.trim() ? { profileId: profileId.trim() } : {}),
+                }),
+                'Submitted harness OAuth code',
+              );
+            }}
           >
             Submit Auth Code
           </button>
@@ -275,6 +295,10 @@ export function DriversAndContextPanel(props: DriversAndContextPanelProps) {
           </button>
         </div>
       </div>
+
+      <Suspense fallback={<div className="gv-card gv-muted">Loading ACP Registry &amp; Credential Pools…</div>}>
+        <CredentialsAndAcpPanel client={client} connected={connected} onNotify={onNotify} />
+      </Suspense>
 
       {resultJson && (
         <div className="gv-card">

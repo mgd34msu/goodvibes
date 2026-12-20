@@ -263,14 +263,31 @@ const DISALLOWED_REPLICATED_SECRET_PREFIXES: readonly string[] = [
   'peer.',
   'peers.',
   'peer_link.',
+  'oidc.',
+  'provider.pool.',
 ];
+
+const DISALLOWED_REPLICATED_SECRET_SUFFIXES: readonly string[] = [
+  '_webhook_secret',
+  '.webhooksecret',
+  '_signing_secret',
+  '.signingsecret',
+];
+
+const DISALLOWED_REPLICATED_SECRET_EXACT: ReadonlySet<string> = new Set([
+  'whatsapp_app_secret',
+  'whatsapp.appsecret',
+  'whatsapp_verify_token',
+  'whatsapp.verifytoken',
+]);
 
 /**
  * Fail-closed policy check for secret keys allowed to replicate over `config.secret`:
  * blocks daemon-internal (`GOODVIBES_*`), local-vault namespaces (`payments.*`, `email.*`,
  * `calendar.*`, `channels.*`, `hooks.*`, `browser.*`, `mcp.*`, `remote.*`, `cluster.*`,
  * `cloudflare.*`, `CLOUDFLARE_*`, `OP_*`, `OTEL_*`, `push.*`, `HOME_ASSISTANT_*`,
- * `HOMEASSISTANT_*`, `HA_*`), prototype keys, and malformed syntax.
+ * `HOMEASSISTANT_*`, `HA_*`, `oidc.*`, `provider.pool.*`), daemon webhook/signing secrets,
+ * prototype keys, and malformed syntax.
  */
 export function isReplicableConfigSecretKey(secretKey: unknown): secretKey is string {
   if (typeof secretKey !== 'string') return false;
@@ -281,8 +298,12 @@ export function isReplicableConfigSecretKey(secretKey: unknown): secretKey is st
   for (const seg of lower.split('.')) {
     if (PROTOTYPE_SECRET_KEYS.has(seg)) return false;
   }
+  if (DISALLOWED_REPLICATED_SECRET_EXACT.has(lower)) return false;
   for (const prefix of DISALLOWED_REPLICATED_SECRET_PREFIXES) {
     if (lower.startsWith(prefix)) return false;
+  }
+  for (const suffix of DISALLOWED_REPLICATED_SECRET_SUFFIXES) {
+    if (lower.endsWith(suffix)) return false;
   }
   return true;
 }

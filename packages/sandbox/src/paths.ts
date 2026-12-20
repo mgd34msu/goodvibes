@@ -140,8 +140,16 @@ export function isCaseInsensitivePlatform(): boolean {
   return process.platform === 'darwin' || process.platform === 'win32';
 }
 
+function stripTrailingSeparators(p: string): string {
+  if (p.length <= 1) return p;
+  if (/^[a-zA-Z]:[\\/]+$/.test(p)) {
+    return `${p.slice(0, 2)}/`;
+  }
+  return p.replace(/[\\/]+$/, '');
+}
+
 export function normalizePathForCompare(p: string, caseInsensitive = isCaseInsensitivePlatform()): string {
-  const norm = p.length > 1 ? p.replace(/[\\/]+$/, '') : p;
+  const norm = stripTrailingSeparators(p);
   return caseInsensitive ? norm.toLowerCase() : norm;
 }
 
@@ -247,8 +255,24 @@ const FORBIDDEN_SYSTEM_ROOTS_LOWER: ReadonlySet<string> = new Set(
 
 const FORBIDDEN_SYSTEM_PREFIXES_LOWER: readonly string[] = FORBIDDEN_SYSTEM_PREFIXES.map((p) => p.toLowerCase());
 
+const WINDOWS_FORBIDDEN_ROOT_RE = /^(?:[a-z]:\/?|[a-z]:\/users|\\\\[?.]\\.*|\\\\[^\\/]+(?:\\[^\\/]+)?\\?)$/i;
+const WINDOWS_FORBIDDEN_SUBTREE_RE = /^[a-z]:\/(?:windows|program files(?: \(x86\))?|programdata|system volume information|recovery|\$recycle\.bin)(?:\/|$)/i;
+
+export function isWindowsStylePath(candidate: string): boolean {
+  return /^[a-zA-Z]:(?:[\\/]|$)/.test(candidate) || /^\\\\/.test(candidate);
+}
+
 export function matchesForbiddenSystemPath(candidate: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {
-  const norm = normalizePathForCompare(candidate, caseInsensitive);
+  const trimmed = candidate.trim();
+  if (isWindowsStylePath(trimmed)) {
+    const winForward = trimmed.startsWith('\\\\')
+      ? trimmed.replace(/[\\/]+$/, '')
+      : stripTrailingSeparators(trimmed).replace(/\\/g, '/');
+    if (WINDOWS_FORBIDDEN_ROOT_RE.test(winForward) || WINDOWS_FORBIDDEN_SUBTREE_RE.test(winForward)) {
+      return true;
+    }
+  }
+  const norm = normalizePathForCompare(trimmed, caseInsensitive);
   const roots = caseInsensitive ? FORBIDDEN_SYSTEM_ROOTS_LOWER : FORBIDDEN_SYSTEM_ROOTS;
   const prefixes = caseInsensitive ? FORBIDDEN_SYSTEM_PREFIXES_LOWER : FORBIDDEN_SYSTEM_PREFIXES;
   return roots.has(norm) || prefixes.some((prefix) => norm.startsWith(prefix));
@@ -352,9 +376,9 @@ export function isV4GoodVibesWorktreePathImpl(
   caseInsensitive: boolean,
 ): boolean {
   const abs = resolve(rawPath);
-  const absNorm = abs.length > 1 ? abs.replace(/\/+$/, '') : abs;
+  const absNorm = stripTrailingSeparators(abs);
   const real = resolveRealOrParent(rawPath);
-  const realNorm = real.length > 1 ? real.replace(/\/+$/, '') : real;
+  const realNorm = stripTrailingSeparators(real);
   const wtRoots = listV4GoodVibesWorktreeRoots(homeDir, env).flatMap((r) => macPathVariants(r));
   const insideAnyRoot = (candidate: string): boolean =>
     wtRoots.some((wtRoot) => isPathStrictlyInside(candidate, wtRoot, caseInsensitive));
@@ -385,11 +409,11 @@ export function assertNotGoodVibesProductHome(resolvedPath: string, label = 'pat
     return;
   }
   const candidates = new Set<string>([
-    resolvedPath.length > 1 ? resolvedPath.replace(/\/+$/, '') : resolvedPath,
-    realPath.length > 1 ? realPath.replace(/\/+$/, '') : realPath,
+    stripTrailingSeparators(resolvedPath),
+    stripTrailingSeparators(realPath),
   ]);
   for (const prodHome of listGoodVibesProductHomes()) {
-    const pNorm = prodHome.length > 1 ? prodHome.replace(/\/+$/, '') : prodHome;
+    const pNorm = stripTrailingSeparators(prodHome);
     for (const norm of candidates) {
       if (isPathAtOrInside(norm, pNorm)) {
         throw new Error(`Refused access to GoodVibes product home "${pNorm}" via ${label}`);
@@ -408,10 +432,14 @@ export function assertNotForbiddenSystemCwd(
   label = 'working directory',
   caseInsensitive = isCaseInsensitivePlatform(),
 ): string {
+  const trimmed = rawPath.trim();
+  if (isWindowsStylePath(trimmed) && matchesForbiddenSystemPath(trimmed, true)) {
+    throw new Error(`Refused to use system root "${trimmed}" as ${label}`);
+  }
   const abs = resolve(rawPath);
-  const absNorm = abs.length > 1 ? abs.replace(/\/+$/, '') : abs;
+  const absNorm = stripTrailingSeparators(abs);
   const real = resolveRealOrParent(rawPath);
-  const realNorm = real.length > 1 ? real.replace(/\/+$/, '') : real;
+  const realNorm = stripTrailingSeparators(real);
   for (const candidate of [absNorm, realNorm]) {
     if (matchesForbiddenSystemPath(candidate, caseInsensitive)) {
       throw new Error(`Refused to use system root "${candidate}" as ${label}`);
@@ -427,7 +455,7 @@ export function assertNotForbiddenSystemCwd(
  */
 export function assertSafeWorkspaceDir(rawPath: string, label = 'workspace path'): string {
   const abs = resolve(rawPath);
-  const absNorm = abs.length > 1 ? abs.replace(/\/+$/, '') : abs;
+  const absNorm = stripTrailingSeparators(abs);
   const realNorm = assertNotForbiddenSystemCwd(rawPath, label);
   for (const candidate of [absNorm, realNorm]) {
     assertNotGoodVibesProductHome(candidate, label);
@@ -470,6 +498,79 @@ export function assertWithinWorkspace(workspaceRoot: string, targetPath: string)
   assertNotGoodVibesProductHome(lexicalFull, `target "${targetPath}"`);
   assertNotGoodVibesProductHome(realFull, `target "${targetPath}"`);
   return realFull;
+}
+
+/**
+ * Multi-repo fail-closed workspace containment check: validates every root via
+ * `assertSafeWorkspaceDir`, resolves `targetPath` through symlinks component-by-component,
+ * and requires BOTH lexical and symlink-resolved paths to remain within a single allowed root
+ * (never permitting cross-root symlink smuggling or GoodVibes product-home access).
+ */
+export function assertWithinAnyWorkspace(
+  roots: readonly string[],
+  targetPath: string,
+): { readonly root: string; readonly resolvedPath: string } {
+  if (roots.length === 0) {
+    throw new Error('Refused workspace containment check: at least one workspace root is required');
+  }
+  const validatedRoots: Array<{ readonly raw: string; readonly lexical: string; readonly real: string }> = [];
+  for (const rawRoot of roots) {
+    if (!rawRoot || !rawRoot.trim()) {
+      throw new Error('Refused workspace containment check: empty workspace root');
+    }
+    const real = assertSafeWorkspaceDir(rawRoot, 'workspace root');
+    const lexical = resolve(rawRoot);
+    validatedRoots.push({ raw: rawRoot, lexical, real });
+  }
+
+  const sortedBySpecificity = [...validatedRoots].sort((a, b) => b.real.length - a.real.length);
+
+  if (isAbsolute(targetPath)) {
+    for (const candidateRoot of sortedBySpecificity) {
+      try {
+        const resolvedPath = assertWithinWorkspace(candidateRoot.raw, targetPath);
+        return { root: candidateRoot.real, resolvedPath };
+      } catch {
+        // Try next root
+      }
+    }
+    throw new Error(`Path "${targetPath}" escapes all allowed workspace roots`);
+  }
+
+  const primary = validatedRoots[0]!;
+  try {
+    const resolvedInPrimary = assertWithinWorkspace(primary.raw, targetPath);
+    for (const candidateRoot of sortedBySpecificity) {
+      if (isPathEqual(candidateRoot.real, primary.real)) continue;
+      try {
+        const nestedResolved = assertWithinWorkspace(candidateRoot.raw, resolvedInPrimary);
+        return { root: candidateRoot.real, resolvedPath: nestedResolved };
+      } catch {
+        // Not inside this nested root
+      }
+    }
+    return { root: primary.real, resolvedPath: resolvedInPrimary };
+  } catch {
+    const lexicalFromPrimary = resolve(primary.real, targetPath);
+    const realFromPrimary = resolveRealOrParent(joinRawPath(primary.real, targetPath));
+    for (const candidateRoot of sortedBySpecificity) {
+      const lexInside =
+        isPathAtOrInside(lexicalFromPrimary, candidateRoot.real)
+        || isPathAtOrInside(lexicalFromPrimary, candidateRoot.lexical)
+        || (
+          process.platform === 'darwin'
+          && macPathVariants(lexicalFromPrimary).some(
+            (v) => isPathAtOrInside(v, candidateRoot.real) || isPathAtOrInside(v, candidateRoot.lexical),
+          )
+        );
+      if (lexInside && isPathAtOrInside(realFromPrimary, candidateRoot.real)) {
+        assertNotGoodVibesProductHome(lexicalFromPrimary, `target "${targetPath}"`);
+        assertNotGoodVibesProductHome(realFromPrimary, `target "${targetPath}"`);
+        return { root: candidateRoot.real, resolvedPath: realFromPrimary };
+      }
+    }
+    throw new Error(`Path "${targetPath}" escapes all allowed workspace roots`);
+  }
 }
 
 const SAFE_TMP_CWD_PREFIX_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;

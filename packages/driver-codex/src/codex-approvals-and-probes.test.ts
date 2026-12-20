@@ -246,7 +246,7 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
     expect(sawGrantPaths).toContain('/home/dev/.goodvibes/v4');
     await realSess.stop();
 
-    // C-R4 #2 & #5 + C-R6 #13: stale aborted turnId `turn/completed` & approval are ignored/declined even while Turn 2's activeTurnId is still pending!
+    // Stale aborted turnId `turn/completed` & approval are ignored/declined even while Turn 2's activeTurnId is still pending!
     let turnStartCount = 0;
     let sendCodex!: (o: Record<string, unknown>) => void;
     let resolveFirstTurnStart!: () => void;
@@ -317,7 +317,7 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
     expect(staleApprovalDeclined).toBe(true);
     await staleCodexSess.stop();
 
-    // C-R8 P2 #8, P3 #10a & P3 #10c:
+    // Codex approval and session-control regression checks:
     // - item/completed with status 'declined' or 'failed' emits 'error' (not 'done')
     // - post-stop() rollback/setModel/steer reject immediately without hanging
     // - probeStatus() and authStatus() read lowercase `home` case-insensitively
@@ -621,5 +621,44 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
 
     await sess.stop();
     await expect(sess.rollback!(1)).rejects.toThrow(/closed/i);
+  });
+
+  test('binds additionalWorkspaceRoots and splits readOnlyWorkspaceRoots into extraRoBinds only', async () => {
+    const capturedOpts: Array<{ readonly extraRoBinds?: readonly string[] | undefined; readonly extraRwBinds?: readonly string[] | undefined }> = [];
+    const driver = new CodexAgentDriver({
+      binaryPath: 'codex',
+      spawnContainedImpl: (argv, opts) => {
+        capturedOpts.push({ extraRoBinds: opts.extraRoBinds, extraRwBinds: opts.extraRwBinds });
+        const proc = makeStubCodex((msg, send) => {
+          const id = msg['id'];
+          const method = typeof msg['method'] === 'string' ? msg['method'] : '';
+          if (method === 'initialize') send({ jsonrpc: '2.0', id, result: {} });
+          else if (method === 'thread/start') send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr_binds' } } });
+        });
+        return {
+          pid: proc.pid ?? 54001,
+          stdin: proc.stdin,
+          stdout: proc.stdout,
+          stderr: proc.stderr,
+          exited: proc.exited,
+          kill: (sig) => proc.kill(sig),
+          wrappedCmd: [...argv],
+          containmentStatus: 'host',
+          sandboxedWithBwrap: false,
+          sandboxBackend: 'none',
+        };
+      },
+    });
+    const session = await driver.startSession({
+      sessionId: 'codex_ro_binds',
+      cwd: '/workspace/primary',
+      additionalWorkspaceRoots: ['/workspace/rw-repo', '/workspace/ro-repo'],
+      readOnlyWorkspaceRoots: ['/workspace/ro-repo'],
+    });
+    expect(capturedOpts).toHaveLength(1);
+    expect(capturedOpts[0]!.extraRwBinds).toContain('/workspace/rw-repo');
+    expect(capturedOpts[0]!.extraRwBinds).not.toContain('/workspace/ro-repo');
+    expect(capturedOpts[0]!.extraRoBinds).toContain('/workspace/ro-repo');
+    await session.stop();
   });
 });

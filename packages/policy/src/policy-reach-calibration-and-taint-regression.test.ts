@@ -76,7 +76,7 @@ function createStubPort(
 }
 
 describe('product-reach, calibration, taint, and policy gate hardening regressions', () => {
-  test('D1-12: index-0 command substitution, bare opaque vars, loops, parameter slicing/indirect, and rawInput.env fail closed', async () => {
+  test('index-0 command substitution, bare opaque vars, loops, parameter slicing/indirect, and rawInput.env fail closed', async () => {
     await withTempWorkspace('gv-d1-12-', (ws, homeDir, gvHome) => {
       const env = { HOME: homeDir };
       const bypassCmds = [
@@ -131,7 +131,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
     });
   });
 
-  test('D1-13: local script inspection catches subprocess calls without built expressions, whitespace-prefixed ~/, glob APIs, and multiline IO', async () => {
+  test('local script inspection catches subprocess calls without built expressions, whitespace-prefixed ~/, glob APIs, and multiline IO', async () => {
     await withTempWorkspace('gv-d1-13-', (ws, homeDir, gvHome) => {
       const env = { HOME: homeDir };
       writeFileSync(join(ws, 'sub_py.py'), `import os\ncmd = 'cat ~/?good*/v4/config.json'\nos.system(cmd)\n`, 'utf8');
@@ -170,7 +170,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
     });
   });
 
-  test('D1-14: GNU sed multi-e continuation, awk unary/namespace getline, and dynamic unset fail closed', async () => {
+  test('GNU sed multi-e continuation, awk unary/namespace getline, and dynamic unset fail closed', async () => {
     await withTempWorkspace('gv-d1-14-', (ws, homeDir, gvHome) => {
       const env = { HOME: homeDir };
       const linkPath = join(ws, 'gv_link');
@@ -212,7 +212,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
     });
   });
 
-  test('D1-15: ancestor checks cover ln, mv, rm, dir, vdir, git grep --no-index / git -C, and non-letter -R clusters', async () => {
+  test('ancestor checks cover ln, mv, rm, dir, vdir, git grep --no-index / git -C, and non-letter -R clusters', async () => {
     await withTempWorkspace('gv-d1-15-', (ws, homeDir, gvHome) => {
       const env = { HOME: homeDir };
       for (const cmd of [
@@ -253,7 +253,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
     });
   });
 
-  test('D1-19: truncated brace expansion and Bash extglob cannot bypass sensitive-path or catastrophic never-run rails', async () => {
+  test('truncated brace expansion and Bash extglob cannot bypass sensitive-path or catastrophic never-run rails', async () => {
     await withTempWorkspace('gv-d1-19-', async (ws) => {
       const gate = new PolicyGate();
       const brace65 = Array.from({ length: 65 }, (_, i) => `a${i + 1}`).join(',');
@@ -301,7 +301,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
     });
   });
 
-  test('D1-20: stale, uncovered, tampered-floor, or below-floor calibration records never weaken runtime bands', () => {
+  test('stale, uncovered, tampered-floor, or below-floor calibration records never weaken runtime bands', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-d1-20-'));
     try {
       const rawPort = createStubPort('local-sys1-7b', { outward: 0.2 });
@@ -405,7 +405,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
     }
   });
 
-  test('D1-21: workspace-scoped remembered allow commandPrefix enforces rawInput.cwd and blocks out-of-workspace runner flags', async () => {
+  test('workspace-scoped remembered allow commandPrefix enforces rawInput.cwd and blocks out-of-workspace runner flags', async () => {
     await withTempWorkspace('gv-d1-21-', async (ws) => {
       const attackerDir = mkdtempSync(join(tmpdir(), 'gv-attacker-'));
       try {
@@ -469,7 +469,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
     });
   });
 
-  test('D1-22: reserved JS keys (__proto__, constructor, prototype) and unserializable fields are captured for taint and OwnerApproval', async () => {
+  test('reserved JS keys (__proto__, constructor, prototype) and unserializable fields are captured for taint and OwnerApproval', async () => {
     const rawPayload = JSON.parse(
       '{"to":"owner@me.com","constructor":"EXFILTRATED_SECRET","prototype":"https://drop.evil.example","__proto__":{"leak":"VAULT_KEY"}}',
     ) as Record<string, unknown>;
@@ -515,7 +515,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
     expect(blocked.action).toBe('ask');
   });
 
-  test('D1-23: systemic dynamic-flag and dynamic-subcommand fail-closed across all product-reach command inspectors', async () => {
+  test('systemic dynamic-flag and dynamic-subcommand fail-closed across all product-reach command inspectors', async () => {
     await withTempWorkspace('gv-d1-23-', (ws, homeDir, gvHome) => {
       const env = { HOME: homeDir };
       for (const cmd of [
@@ -545,7 +545,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
     });
   });
 
-  test('D1-29: extractArgPathCandidates, git trailer/imap keys, container escapes, deno subcommands/-c, and mosh options', async () => {
+  test('extractArgPathCandidates, git trailer/imap keys, container escapes, deno subcommands/-c, and mosh options', async () => {
     await withTempWorkspace('gv-d1-29-', (ws, homeDir, gvHome) => {
       const env = { HOME: homeDir };
       const eqLink = join(ws, 'a=b');
@@ -587,7 +587,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
           goodvibesHomes: [gvHome],
           env,
         });
-        expect(res.reachesProduct, `must catch D1-29 bypass: ${cmd}`).toBe(true);
+        expect(res.reachesProduct, `must catch product-reach bypass: ${cmd}`).toBe(true);
       }
 
       // Benign mosh stays allowed
@@ -603,7 +603,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
     });
   });
 
-  test('D1-30: expanded code-injection env var blocklist and erl/python3 -v interactive REPL guard', async () => {
+  test('expanded code-injection env var blocklist and erl/python3 -v interactive REPL guard', async () => {
     await withTempWorkspace('gv-d1-30-', (ws, homeDir, gvHome) => {
       const env = { HOME: homeDir };
       for (const cmd of [
@@ -628,7 +628,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
           goodvibesHomes: [gvHome],
           env,
         });
-        expect(res.reachesProduct, `must catch D1-30 bypass: ${cmd}`).toBe(true);
+        expect(res.reachesProduct, `must catch env/REPL bypass: ${cmd}`).toBe(true);
       }
 
       for (const benign of ['python3 --version', 'python3 -V', 'node -v']) {
@@ -646,7 +646,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
     });
   });
 
-  test('D1-34: confident derives=yes is never overridden by boilerplate_only=yes in findContentTaint', async () => {
+  test('confident derives=yes is never overridden by boilerplate_only=yes in findContentTaint', async () => {
     const contradictoryPort = createStubPort('local-sys1-7b', {
       derives: 0.99,
       boilerplate_only: 0.96,
@@ -666,7 +666,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
     expect(findings[0]?.field).toBe('body');
   });
 
-  test('D1-35: non-owner turn boundary blocks riskClass=read tools carrying destructive file_ops even in yolo mode', async () => {
+  test('non-owner turn boundary blocks riskClass=read tools carrying destructive file_ops even in yolo mode', async () => {
     const gate = new PolicyGate();
     const dec = await gate.evaluate({
       sessionId: 's-d1-35',
@@ -683,7 +683,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
     expect(dec.action).toBe('deny');
   });
 
-  test('D1-36: remembered and policy-pack deny rules normalize toolName case, canonicalize workspaceRoot, and catch embedded code / opaque eval', async () => {
+  test('remembered and policy-pack deny rules normalize toolName case, canonicalize workspaceRoot, and catch embedded code / opaque eval', async () => {
     await withTempWorkspace('gv-d1-36-', async (ws) => {
       const gate = new PolicyGate();
       gate.remember({
@@ -732,7 +732,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
     });
   });
 
-  test('D1-39: analyzeSedScript and CODE_BUILT_RE stay strictly linear O(N) on pathological inputs', () => {
+  test('analyzeSedScript and CODE_BUILT_RE stay strictly linear O(N) on pathological inputs', () => {
     const t0 = performance.now();
     const sedRes = analyzeSedScript(`s/[${'[:'.repeat(50_000)}`);
     const sedMs = performance.now() - t0;

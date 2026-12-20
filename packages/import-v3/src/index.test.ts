@@ -1144,4 +1144,65 @@ describe('import-v3', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('archiveLegacyV3ToSubdir preserves custom v4 dirs containing owner.writer.sqlite/owner.json/decisions.db, and re-import is idempotent on branched sessions', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-import-v4-markers-'));
+    const sink = new EventSink(':memory:');
+    try {
+      // 1. Custom-named v4 directories containing owner.writer.sqlite, owner.json, or decisions.db MUST be preserved
+      mkdirSync(join(root, 'custom-lock-dir'), { recursive: true });
+      writeFileSync(join(root, 'custom-lock-dir', 'owner.writer.sqlite'), 'lock', 'utf8');
+      mkdirSync(join(root, 'custom-owner-dir'), { recursive: true });
+      writeFileSync(join(root, 'custom-owner-dir', 'owner.json'), '{"pid":1}', 'utf8');
+      mkdirSync(join(root, 'custom-decisions-dir'), { recursive: true });
+      writeFileSync(join(root, 'custom-decisions-dir', 'decisions.db'), 'dec', 'utf8');
+      writeFileSync(join(root, 'legacy-v3.json'), '{"ok":true}', 'utf8');
+
+      const archiveRes = archiveLegacyV3ToSubdir(root);
+      expect(archiveRes.archivedEntries).toEqual(['legacy-v3.json']);
+      expect(existsSync(join(root, 'custom-lock-dir', 'owner.writer.sqlite'))).toBe(true);
+      expect(existsSync(join(root, 'custom-owner-dir', 'owner.json'))).toBe(true);
+      expect(existsSync(join(root, 'custom-decisions-dir', 'decisions.db'))).toBe(true);
+
+      // 2. Re-importing a v3 session that was subsequently branched in v4 MUST be 100% idempotent
+      const v3Dir = join(root, 'v3-branch-src');
+      mkdirSync(join(v3Dir, 'tui', 'sessions'), { recursive: true });
+      writeFileSync(
+        join(v3Dir, 'tui', 'sessions', 'conv1.jsonl'),
+        [
+          JSON.stringify({ id: 'm_a', role: 'user', content: 'Prompt 1', ts: 1000 }),
+          JSON.stringify({ id: 'm_b', role: 'assistant', content: 'Answer 1', ts: 2000 }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const first = importFromV3({ sourceDir: v3Dir, sink });
+      expect(first.sessionsImported).toBe(1);
+      expect(first.messagesImported).toBe(2);
+
+      // Branch the imported session in v4 so `m_b` is NOT on the active leaf chain!
+      const importedMsgs = sink.listMessages('v3_conv1');
+      const firstMsgId = importedMsgs[0]!.id;
+      const altLeaf = sink.appendMessage({
+        id: 'm_alt_branch',
+        sessionId: 'v3_conv1',
+        parentId: firstMsgId,
+        branchId: 'alt',
+        role: 'assistant',
+        content: 'Alt branch reply',
+        deliveryState: 'sent',
+      });
+      sink.switchSessionBranch('v3_conv1', altLeaf.id);
+      // Confirm active branch hides `m_b`
+      expect(sink.listMessages('v3_conv1').map((m) => m.id)).not.toContain(importedMsgs[1]!.id);
+
+      // Re-running importFromV3 MUST detect `m_b` across all branches and import 0 duplicates!
+      const second = importFromV3({ sourceDir: v3Dir, sink });
+      expect(second.sessionsImported).toBe(0);
+      expect(second.messagesImported).toBe(0);
+    } finally {
+      sink.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

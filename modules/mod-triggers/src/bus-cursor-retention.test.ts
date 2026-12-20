@@ -27,7 +27,7 @@ function checkpointEvent(id: string, sessionId: string, createdAt: number) {
   };
 }
 
-describe('WL-P4-C1-BR2: mod-triggers bus cursor monotonicity across event archival', () => {
+describe('mod-triggers bus cursor monotonicity across event archival', () => {
   test('mod_triggers_bus_cursors.last_seq stays strictly monotonic when EventSink archives/empties events', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-triggers-cursor-retention-'));
     const dbPath = join(dir, 'goodvibes.db');

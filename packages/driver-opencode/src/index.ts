@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { DriverStatusRecord, RiskClass } from '@goodvibes/contracts';
@@ -15,9 +14,9 @@ import {
   extractHarnessApprovalTargets,
   formatHandoffPrefix,
   hasHarnessWritePayload,
-  isNonOwnerTurn,
   isRateLimitOrQuotaError,
   OPENCODE_ALLOWED_LLM_API_KEYS,
+  partitionWorkspaceBinds,
   redactLocalText,
   resolveEffectiveHarnessRiskClass,
   resolveEffectiveTurnInputParty,
@@ -32,6 +31,7 @@ import {
   type DriverTurnCallbacks,
   type DriverTurnResult,
   type DriverTurnUsage,
+  type DriverUsageLimits,
 } from '@goodvibes/driver-core';
 import {
   ContainmentUnavailableError,
@@ -43,6 +43,28 @@ import {
   type SpawnSandboxPolicy,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
+import {
+  allocateLoopbackPort,
+  assertLoopbackBaseUrl,
+  buildOpenCodePermissionRules,
+  encodeSafePathSegment,
+  extractOpenCodeRateLimitHeaders,
+  isValidOpenCodeHealthResponse,
+  probeOpenCodeUsageHttp,
+  rollbackOpenCodeSessionHttp,
+  steerOpenCodeSessionHttp,
+  updateOpenCodePartTextState,
+  type OpenCodeSseStreamState,
+} from './session-controls.ts';
+
+export {
+  allocateLoopbackPort,
+  assertLoopbackBaseUrl,
+  extractOpenCodeRateLimitHeaders,
+  parseOpenCodeUsageJson,
+  updateOpenCodePartTextState,
+  type OpenCodeSseStreamState,
+} from './session-controls.ts';
 
 export type OpenCodeFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -68,10 +90,8 @@ const DEFAULT_OPENCODE_TURN_TIMEOUT_MS = 15 * 60_000;
 const OPENCODE_CONTROL_POST_TIMEOUT_MS = 5_000;
 const MAX_EVENT_BUS_RECONNECTS = 64;
 const MAX_CONSECUTIVE_EVENT_ERRORS = 16;
-const MAX_SEEN_PART_TEXT_ENTRIES = 128;
 const MAX_HANDLED_PERMISSIONS = 2_048;
 const MAX_OPENCODE_OUTPUT_BYTES = 4 * 1024 * 1024;
-const MAX_SEEN_PART_PREFIX_BYTES = 64 * 1024;
 const MAX_RESPONSE_JSON_BYTES = 8 * 1024 * 1024;
 const READ_ONLY_PROBE_PERMISSION: Readonly<Record<string, 'deny'>> = {
   '*': 'deny',
@@ -84,178 +104,10 @@ const READ_ONLY_PROBE_PERMISSION: Readonly<Record<string, 'deny'>> = {
   external_directory: 'deny',
 };
 
-function buildOpenCodePermissionRules(
-  sessionOpts: DriverSessionOptions,
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): {
-  readonly isReadOnly: boolean;
-  readonly isPlan: boolean;
-  readonly isNonOwner: boolean;
-  readonly permission: Record<string, 'ask' | 'deny'>;
-  readonly controlledConfig: { readonly permission: string; readonly configContent: string };
-} {
-  const isNonOwner = isNonOwnerTurn(sessionOpts.turnInputParty, env);
-  const isPlan = sessionOpts.permissionMode === 'plan';
-  const isReadOnly = isPlan || isNonOwner;
-  const permission: Record<string, 'ask' | 'deny'> = isReadOnly
-    ? {
-        '*': 'ask',
-        // Non-owner sessions are strictly read-only and NEVER permit shell exec
-        bash: isNonOwner ? 'deny' : 'ask',
-        edit: 'deny',
-        write: 'deny',
-        patch: 'deny',
-        multiedit: 'deny',
-        webfetch: 'deny',
-        external_directory: 'deny',
-      }
-    : {
-        '*': 'ask',
-        bash: 'ask',
-        edit: 'ask',
-        write: 'ask',
-        patch: 'ask',
-        multiedit: 'ask',
-        webfetch: 'ask',
-        external_directory: 'ask',
-      };
-  return {
-    isReadOnly,
-    isPlan,
-    isNonOwner,
-    permission,
-    controlledConfig: {
-      permission: JSON.stringify(permission),
-      configContent: JSON.stringify({ permission }),
-    },
-  };
-}
-
-/** Verify a genuine OpenCode `/global/health` HTTP 200 JSON response (never accepting 404 or unrelated HTML/text services). */
-async function isValidOpenCodeHealthResponse(resp: Response): Promise<boolean> {
-  if (!resp.ok) {
-    await resp.body?.cancel().catch(() => {});
-    return false;
-  }
-  try {
-    const raw = await readBoundedJsonStrict(resp, 64 * 1024, 'OpenCode health');
-    const rec = asRecord(raw);
-    if (!rec) return false;
-    if ('healthy' in rec && rec['healthy'] !== true) return false;
-    return rec['healthy'] === true || typeof rec['version'] === 'string' || rec['ok'] === true;
-  } catch {
-    return false;
-  }
-}
-
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
-function encodeSafePathSegment(raw: string, label: string): string {
-  const trimmed = raw.trim();
-  if (
-    !trimmed
-    || trimmed === '.'
-    || trimmed === '..'
-    || trimmed.includes('/')
-    || trimmed.includes('\\')
-    || /[\x00-\x1f\x7f]/.test(trimmed)
-  ) {
-    throw new Error(`Invalid OpenCode ${label}: unsafe path segment`);
-  }
-  return encodeURIComponent(trimmed);
-}
-
-export interface OpenCodeSseStreamState {
-  sawExplicitDelta: boolean;
-  readonly seenPartText: Map<string, string>;
-  readonly seenPartLen?: Map<string, number> | undefined;
-}
-
-/**
- * Compute any incremental delta from a cumulative `message.part.updated` text frame
- * while capping stored prefix strings in `seenPartText` at `MAX_SEEN_PART_PREFIX_BYTES`
- * and tracking true lengths in `seenPartLen`.
- */
-export function updateOpenCodePartTextState(
-  state: OpenCodeSseStreamState,
-  seenPartLen: Map<string, number>,
-  partId: string,
-  nextText: string,
-  hasExplicitDelta: boolean,
-): string {
-  const prevPrefix = state.seenPartText.get(partId) ?? '';
-  const prevLen = seenPartLen.get(partId) ?? prevPrefix.length;
-  let delta = '';
-  if (!hasExplicitDelta && !state.sawExplicitDelta && nextText.startsWith(prevPrefix) && nextText.length > prevLen) {
-    delta = nextText.slice(prevLen);
-  }
-  if (state.seenPartText.size >= MAX_SEEN_PART_TEXT_ENTRIES && !state.seenPartText.has(partId)) {
-    const oldest = state.seenPartText.keys().next().value;
-    if (oldest !== undefined) {
-      state.seenPartText.delete(oldest);
-      seenPartLen.delete(oldest);
-    }
-  }
-  state.seenPartText.set(
-    partId,
-    nextText.length <= MAX_SEEN_PART_PREFIX_BYTES ? nextText : nextText.slice(0, MAX_SEEN_PART_PREFIX_BYTES),
-  );
-  seenPartLen.set(partId, nextText.length);
-  return delta;
-}
-
-/** Strictly enforce loopback origin (`http://127.0.0.1` / `http://localhost` / `http://[::1]`) for OpenCode HTTP servers. */
-export function assertLoopbackBaseUrl(rawUrl: string): string {
-  const parsed = new URL(rawUrl.trim());
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`OpenCode baseUrl must use http:// or https:// (got ${parsed.protocol})`);
-  }
-  const host = parsed.hostname.toLowerCase();
-  if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]') {
-    throw new Error(`OpenCode HTTP server must bind to loopback only (refused host "${parsed.hostname}")`);
-  }
-  if (parsed.username !== '' || parsed.password !== '') {
-    throw new Error('OpenCode baseUrl must not embed credentials');
-  }
-  if (parsed.search !== '' || parsed.hash !== '') {
-    throw new Error('OpenCode baseUrl must not include query string or fragment');
-  }
-  return parsed.toString().replace(/\/$/, '');
-}
-
-/** Allocate a free ephemeral TCP port on `127.0.0.1` via `net.createServer().listen(0, '127.0.0.1')`. */
-export async function allocateLoopbackPort(): Promise<number> {
-  return new Promise<number>((resolvePort, rejectPort) => {
-    const srv = createServer();
-    srv.unref();
-    srv.once('error', (err) => rejectPort(err));
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      if (!addr || typeof addr === 'string') {
-        srv.close();
-        rejectPort(new Error('Failed to allocate ephemeral loopback port'));
-        return;
-      }
-      const port = addr.port;
-      srv.close((closeErr) => {
-        if (closeErr) rejectPort(closeErr);
-        else resolvePort(port);
-      });
-    });
-  });
-}
-
-/**
- * OpenCode CLI driver supporting loopback HTTP + SSE (`opencode serve`) with:
- * - OS sandbox containment via `@goodvibes/sandbox`'s `spawnContainedProcess`
- * - Ephemeral loopback port allocation (`net.createServer().listen(0, '127.0.0.1')`)
- * - Strict loopback origin assertion, `redirect: 'error'`, >=16-char CSPRNG Basic auth, `x-opencode-directory`
- * - `GET /global/health` readiness poll with early child-exit detection (`assertChildAlive`)
- * - Bounded JSON reads, SSE oversized-frame recovery + up to 3 reconnects, permission dedup & `'once'|'always'|'reject'`
- * - Live model discovery (`GET /config/providers` / `/provider`) & automatic fallback to `opencode acp`.
- */
 /** Encode `x-opencode-directory` safely for Fetch ByteString headers (ASCII stays verbatim; non-ASCII/control bytes percent-encode). */
 export function encodeOpenCodeDirectoryHeader(cwd: string): string {
   return /[^\x20-\x7E]/.test(cwd) ? encodeURIComponent(cwd) : cwd;
@@ -267,12 +119,62 @@ export class OpenCodeAgentDriver implements AgentDriver {
   readonly capabilities = {
     streaming: true,
     tools: true,
-    steer: false,
-    rollback: false,
-    usageProbe: false,
+    steer: true,
+    rollback: true,
+    usageProbe: true,
   } as const;
 
+  private lastUsageLimits: DriverUsageLimits | undefined;
+  private readonly activeUsageProbers = new Set<() => Promise<DriverUsageLimits | undefined>>();
+
   constructor(private readonly options: OpenCodeDriverOptions = {}) {}
+
+  async probeUsage(): Promise<DriverUsageLimits> {
+    for (const prober of [...this.activeUsageProbers].reverse()) {
+      try {
+        const live = await prober();
+        if (live?.available) {
+          this.lastUsageLimits = live;
+          return live;
+        }
+      } catch {
+        // Fall through to baseUrl probe or cached limits
+      }
+    }
+    if (this.options.baseUrl) {
+      try {
+        const baseClean = assertLoopbackBaseUrl(this.options.baseUrl);
+        const headers: Record<string, string> = {
+          accept: 'application/json',
+          'user-agent': 'GoodVibes/4.0.0',
+          'x-goodvibes-client': 'goodvibes',
+        };
+        if (this.options.password) {
+          headers['authorization'] = `Basic ${Buffer.from(`opencode:${this.options.password}`).toString('base64')}`;
+        }
+        const probed = await probeOpenCodeUsageHttp({
+          baseClean,
+          fetchImpl: this.options.fetchImpl ?? fetch,
+          headers,
+        });
+        if (probed?.available) {
+          this.lastUsageLimits = probed;
+          return probed;
+        }
+      } catch {
+        // Fall through to cached or unavailable fallback
+      }
+    }
+    if (this.lastUsageLimits?.available) {
+      return this.lastUsageLimits;
+    }
+    return {
+      driverId: 'opencode',
+      available: false,
+      summary: 'OpenCode server did not advertise usage limits',
+      windows: [],
+    };
+  }
 
   async probeStatus(): Promise<DriverStatusRecord> {
     const bin = this.options.binaryPath ?? 'opencode';
@@ -461,6 +363,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
         ? { ...sessionOpts, turnInputParty: effectiveParty }
         : sessionOpts;
     const permPolicy = buildOpenCodePermissionRules(effectiveSessionOpts, process.env);
+    const workspaceBinds = partitionWorkspaceBinds(
+      sessionOpts.cwd,
+      sessionOpts.additionalWorkspaceRoots,
+      sessionOpts.readOnlyWorkspaceRoots,
+      permPolicy.isReadOnly,
+    );
     if (this.options.transport === 'acp' || (this.options.transport !== 'http' && !this.options.baseUrl && this.options.acpSpawnImpl)) {
       const acp = new AcpAgentDriver({
         id: 'opencode',
@@ -529,6 +437,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
           'OPENCODE_SERVER_PASSWORD',
         ]);
         const binds = resolveHarnessSandboxBinds('opencode', { env });
+        const mergedRoBinds = workspaceBinds.roRoots.length > 0
+          ? [...new Set([...binds.extraRoBinds, ...workspaceBinds.roRoots])]
+          : binds.extraRoBinds;
+        const mergedRwBinds = workspaceBinds.rwRoots.length > 0
+          ? [...new Set([...binds.extraRwBinds, ...workspaceBinds.rwRoots])]
+          : binds.extraRwBinds;
         const requireOsContainment =
           typeof this.options.requireOsContainment === 'function'
             ? this.options.requireOsContainment()
@@ -547,8 +461,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
           sandboxPolicy: effectiveSandboxPolicy,
           boundary: requireOsContainment ? 'required' : 'host-allowed',
           isolateNetwork: false,
-          extraRoBinds: binds.extraRoBinds,
-          extraRwBinds: binds.extraRwBinds,
+          extraRoBinds: mergedRoBinds,
+          extraRwBinds: mergedRwBinds,
         });
         void proc.exited.then(
           (code) => {
@@ -1213,6 +1127,17 @@ export class OpenCodeAgentDriver implements AgentDriver {
       return p;
     };
 
+    const sessionUsageProber = async (): Promise<DriverUsageLimits | undefined> => {
+      if (closed || childExitAbort.signal.aborted) return undefined;
+      return probeOpenCodeUsageHttp({
+        baseClean,
+        fetchImpl,
+        headers,
+        sessionId: remoteSessionId,
+      });
+    };
+    this.activeUsageProbers.add(sessionUsageProber);
+
     return {
       driverId: 'opencode',
       sessionId: sessionOpts.sessionId,
@@ -1463,6 +1388,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
             if (combinedSignal.aborted) return { content: streamedFromEventBus, cancelled: true };
             throw err;
           }
+          const observedLimits = extractOpenCodeRateLimitHeaders(resp.headers, resp.status);
+          if (observedLimits) {
+            this.lastUsageLimits = observedLimits;
+            try { callbacks.onUsageLimitsUpdate?.(observedLimits); } catch { /* isolate observer callback error */ }
+          }
           if (!resp.ok) {
             eventStreamAbort.abort();
             await eventBusPromise.catch(() => {});
@@ -1636,6 +1566,52 @@ export class OpenCodeAgentDriver implements AgentDriver {
           turnInFlight = false;
         }
       },
+      steer: async (prompt: string) => {
+        if (closed || childExitAbort.signal.aborted) {
+          throw new Error(`OpenCode session "${sessionOpts.sessionId}" is closed`);
+        }
+        if (pendingAbort) {
+          throw new Error(`Cannot steer OpenCode session "${sessionOpts.sessionId}" while aborted turn is draining`);
+        }
+        if (!turnInFlight) {
+          throw new Error(`Cannot steer OpenCode session "${sessionOpts.sessionId}": no active turn in flight`);
+        }
+        await steerOpenCodeSessionHttp({
+          baseClean,
+          encodedRemoteSessionId,
+          sessionId: sessionOpts.sessionId,
+          prompt,
+          headers,
+          fetchImpl,
+          childExitSignal: childExitAbort.signal,
+        });
+      },
+      rollback: async (turns: number): Promise<boolean> => {
+        if (closed || childExitAbort.signal.aborted) {
+          throw new Error(`OpenCode session "${sessionOpts.sessionId}" is closed`);
+        }
+        if (turnInFlight || pendingAbort) {
+          throw new Error(`OpenCode session "${sessionOpts.sessionId}" cannot roll back while a turn is in flight`);
+        }
+        if (!Number.isFinite(turns)) {
+          throw new Error(`Invalid rollback turn count: ${turns}`);
+        }
+        const requested = Math.floor(turns);
+        if (requested <= 0) return true;
+        const ok = await rollbackOpenCodeSessionHttp({
+          baseClean,
+          encodedRemoteSessionId,
+          sessionId: sessionOpts.sessionId,
+          turns: requested,
+          headers,
+          fetchImpl,
+          childExitSignal: childExitAbort.signal,
+        });
+        if (ok) {
+          completedTurns = Math.max(0, completedTurns - requested);
+        }
+        return ok;
+      },
       setModel: async (model: string) => {
         if (closed) {
           throw new Error(`OpenCode session "${sessionOpts.sessionId}" is already closed`);
@@ -1650,6 +1626,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         if (stopPromise) return stopPromise;
         stopPromise = (async () => {
           closed = true;
+          this.activeUsageProbers.delete(sessionUsageProber);
           sessionAbort.abort();
           procStreamAbort.abort();
           if (proc) {

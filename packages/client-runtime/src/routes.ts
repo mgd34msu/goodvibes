@@ -1,5 +1,5 @@
 import { base64UrlDecode, base64UrlEncode, type RelayCipherSuite } from '@goodvibes/relay-protocol';
-import { unrefTimer } from '@goodvibes/contracts';
+import { unrefTimer } from './runtime-helpers.ts';
 
 /**
  * 6-tier multi-route ranking, health/cooldown tracking, and deterministic

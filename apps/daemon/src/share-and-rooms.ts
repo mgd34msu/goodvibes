@@ -16,6 +16,7 @@ import {
 import { ShareLinkStore } from '@goodvibes/mod-remote-access';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
+  assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
   getPrincipalPermissionCeiling,
   intersectPermissionModes,
@@ -24,6 +25,7 @@ import {
   isNonOwnerTurnPrincipal,
   isOwnerPrincipal,
   isPrincipalAllowedProject,
+  isPrincipalAllowedSession,
   isRestrictedDevicePrincipal,
   makeRoomForSessionEntry,
   registerPrincipalRedactionProvider,
@@ -33,7 +35,12 @@ import {
   type AuthPrincipal,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { createBoundedPerIpRateLimiter, type HttpRequestHelpers } from './http/shared.ts';
+import {
+  BodyTooLargeError,
+  createBoundedPerIpRateLimiter,
+  readBoundedRequestBytes,
+  type HttpRequestHelpers,
+} from './http/shared.ts';
 
 const SHARE_REDEEM_MAX_BODY_BYTES = 16 * 1024;
 const MAX_ROOM_MESSAGES_RETURNED = 500;
@@ -352,6 +359,10 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     if (!isAllowedWsOrigin(req.headers.get('origin'), originCheckOpts)) {
       return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
     }
+    const badRelay = daemon.auth.rejectInvalidPresentedRelayCode(req.headers);
+    if (badRelay) {
+      return withCors(badRelay);
+    }
     const ct = (req.headers.get('content-type') ?? '').toLowerCase();
     if (!ct.startsWith('application/json')) {
       return withCors(Response.json({ ok: false, code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must be application/json' }, { status: 415 }));
@@ -368,7 +379,15 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       );
     }
 
-    const rawBytes = Buffer.from(await req.arrayBuffer());
+    let rawBytes: Buffer;
+    try {
+      rawBytes = await readBoundedRequestBytes(req, SHARE_REDEEM_MAX_BODY_BYTES);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return withCors(Response.json({ ok: false, code: 'INVALID_BODY', message: 'Invalid share redeem payload size' }, { status: 400 }));
+      }
+      return withCors(Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read share redeem payload' }, { status: 400 }));
+    }
     if (rawBytes.byteLength === 0 || rawBytes.byteLength > SHARE_REDEEM_MAX_BODY_BYTES) {
       return withCors(Response.json({ ok: false, code: 'INVALID_BODY', message: 'Invalid share redeem payload size' }, { status: 400 }));
     }
@@ -491,23 +510,26 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
 
     let wsTicket: string | undefined;
     if (includeTicket) {
-      makeRoomForSessionEntry(
-        daemon.auth.wsTickets,
-        principalKey,
-        daemon.auth.MAX_WS_TICKETS,
-        daemon.auth.MAX_WS_TICKETS_PER_DEVICE,
-        nowMs,
-      );
-      wsTicket = randomBytes(24).toString('base64url');
-      daemon.auth.wsTickets.set(wsTicket, {
-        rawToken: '',
-        principal: guestPrincipal,
-        authSource: 'share-link',
-        origin: reqOrigin,
-        expiresAt: Math.min(nowMs + daemon.auth.WS_TICKET_TTL_MS, link.expiresAt),
-        principalKey,
-        cookieId: sessionCookie,
-      });
+      if (
+        makeRoomForSessionEntry(
+          daemon.auth.wsTickets,
+          principalKey,
+          daemon.auth.MAX_WS_TICKETS,
+          daemon.auth.MAX_WS_TICKETS_PER_DEVICE,
+          nowMs,
+        )
+      ) {
+        wsTicket = randomBytes(24).toString('base64url');
+        daemon.auth.wsTickets.set(wsTicket, {
+          rawToken: '',
+          principal: guestPrincipal,
+          authSource: 'share-link',
+          origin: reqOrigin,
+          expiresAt: Math.min(nowMs + daemon.auth.WS_TICKET_TTL_MS, link.expiresAt),
+          principalKey,
+          cookieId: sessionCookie,
+        });
+      }
     }
 
     const secureAttr = isHttpsRequest ? '; Secure' : '';
@@ -537,7 +559,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
 
   const registerRpcs = (ctx: ModuleContext): void => {
     // -----------------------------------------------------------------------
-    // Guest Share Link RPCs (`WL-P5-D3-02`)
+    // Guest Share Link RPCs
     // -----------------------------------------------------------------------
     ctx.registerRpc({
       method: 'share.create',
@@ -561,8 +583,15 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         if (!sess) {
           throw new Error(`Session not found: ${p.sessionId}`);
         }
-        if (p.roomId && !loadRoomRecord(p.roomId)) {
-          throw new Error(`Room not found: ${p.roomId}`);
+        assertPrincipalCanAccessSession(caller, sess, 'create share link for session');
+        if (p.roomId) {
+          const loadedRoom = loadRoomRecord(p.roomId);
+          if (!loadedRoom) {
+            throw new Error(`Room not found: ${p.roomId}`);
+          }
+          if (!canPrincipalAccessRoom(caller, loadedRoom.room)) {
+            throw new Error(`Forbidden: principal cannot create share link for room "${p.roomId}"`);
+          }
         }
         const createdBy = caller ? toPrincipalKey(caller) : 'owner';
         const created = getShareStore().createShareLink({
@@ -594,7 +623,13 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         if (caller && !isAdminPrincipal(caller)) {
           throw new Error('Forbidden: only owner or admin principals may list share links');
         }
-        const links = getShareStore().listShareLinks(p);
+        const rawLinks = getShareStore().listShareLinks(p);
+        const links = caller?.kind === 'user' && caller.workspaceIds !== undefined
+          ? rawLinks.filter((l) => {
+              const s = daemon.sink.getSession(l.sessionId);
+              return Boolean(s && isPrincipalAllowedSession(caller, s));
+            })
+          : rawLinks;
         return { links };
       },
     });
@@ -611,6 +646,15 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         if (caller && !isAdminPrincipal(caller)) {
           throw new Error('Forbidden: only owner or admin principals may revoke share links');
         }
+        if (caller?.kind === 'user' && caller.workspaceIds !== undefined) {
+          const existingLink = getShareStore().listShareLinks({ includeRevoked: true, limit: 500 }).find((l) => l.id === p.id);
+          if (existingLink) {
+            const s = daemon.sink.getSession(existingLink.sessionId);
+            if (!s || !isPrincipalAllowedSession(caller, s)) {
+              throw new Error(`Forbidden: principal cannot revoke share link "${p.id}"`);
+            }
+          }
+        }
         const revoked = getShareStore().revokeShareLink(p.id);
         revokedShareIds.add(p.id);
         daemon.auth.revokePrincipalSessions(`guest:${p.id}`);
@@ -619,7 +663,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     });
 
     // -----------------------------------------------------------------------
-    // Hosted Multi-Agent Room RPCs (`WL-P5-D3-03`)
+    // Hosted Multi-Agent Room RPCs
     // -----------------------------------------------------------------------
     ctx.registerRpc({
       method: 'rooms.create',
@@ -643,9 +687,22 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         if (p.projectId && !isPrincipalAllowedProject(caller, p.projectId)) {
           throw new Error(`Forbidden: principal cannot create room in workspace "${p.projectId}"`);
         }
-        const project = p.projectId
-          ? daemon.resolveTargetProject(p.projectId, 'create room')
-          : (daemon.sink.listProjects()[0] ?? undefined);
+        let attachedSessProjectId: string | undefined;
+        if (p.sessionId) {
+          const sess = daemon.sink.getSession(p.sessionId);
+          if (!sess) {
+            throw new Error(`Session not found: ${p.sessionId}`);
+          }
+          assertPrincipalCanAccessSession(caller, sess, 'attach session to room');
+          if (p.projectId && sess.projectId !== p.projectId) {
+            throw new Error(`Session "${p.sessionId}" belongs to workspace "${sess.projectId}", not "${p.projectId}"`);
+          }
+          attachedSessProjectId = sess.projectId;
+        }
+        const effectiveProjectId = p.projectId ?? attachedSessProjectId;
+        const project = effectiveProjectId
+          ? daemon.resolveTargetProject(effectiveProjectId, 'create room')
+          : daemon.sink.listProjects().find((pr) => isPrincipalAllowedProject(caller, pr.id));
         const now = daemon.clockNow();
         const roomId = `room_${randomUUID().slice(0, 12)}`;
         const creator = callerToParticipantIdentity(caller);
@@ -863,7 +920,18 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         const displayName = redactLocalText(p.displayName ?? defaultName, daemon.secretValuesProvider());
         const agentPrincipalId = `agent:${p.driverId}:${displayName.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}`;
         let backingSessionId = p.sessionId;
-        if (!backingSessionId) {
+        if (backingSessionId) {
+          const existingSess = daemon.sink.getSession(backingSessionId);
+          if (!existingSess) {
+            throw new Error(`Session not found: ${backingSessionId}`);
+          }
+          assertPrincipalCanAccessSession(caller, existingSess, 'attach session to room agent');
+          if (loaded.room.projectId && existingSess.projectId !== loaded.room.projectId) {
+            throw new Error(
+              `Forbidden: session "${backingSessionId}" belongs to workspace "${existingSess.projectId}", not room workspace "${loaded.room.projectId}"`,
+            );
+          }
+        } else {
           const project = daemon.resolveTargetProject(loaded.room.projectId, 'create room agent session');
           const created = daemon.engine.createSession({
             projectId: project.id,
@@ -872,9 +940,9 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
             ...(p.model ? { model: p.model } : {}),
           });
           backingSessionId = created.id;
-          if (loaded.permissionCeiling) {
-            daemon.narrowSessionCeiling(backingSessionId, undefined, { permissionMode: loaded.permissionCeiling });
-          }
+        }
+        if (loaded.permissionCeiling) {
+          daemon.narrowSessionCeiling(backingSessionId, undefined, { permissionMode: loaded.permissionCeiling });
         }
 
         const now = daemon.clockNow();
@@ -1051,7 +1119,16 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
             effectiveCeiling = intersectPermissionModes(effectiveCeiling, callerCeiling);
           }
           const isNonOwnerTrigger = isNonOwnerTurnPrincipal(caller) || (caller !== undefined && !isOwnerPrincipal(caller));
-          const hasNonOwnerRoomMember = loaded.room.participants.some((x) => x.kind === 'guest' || x.kind === 'user');
+          const hasNonOwnerRoomMember =
+            loaded.room.participants.some((x) => x.kind === 'guest' || x.kind === 'user')
+            || loaded.room.guestAccessRole !== undefined
+            || Boolean(
+              daemon.sink.db
+                .query<{ id: string }, [string]>(
+                  "SELECT id FROM room_messages WHERE room_id = ? AND sender_kind != 'owner' LIMIT 1",
+                )
+                .get(p.roomId),
+            );
           const forceNonOwnerPosture = isNonOwnerTrigger || hasNonOwnerRoomMember;
 
           for (const agent of matchedAgents.values()) {

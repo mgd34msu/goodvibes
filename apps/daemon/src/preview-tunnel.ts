@@ -44,9 +44,8 @@ export function hasPreviewTunnelScope(principal: PreviewTunnelPrincipal | null |
   if (principal.kind === 'owner') return true;
   if (principal.kind === 'guest') return false;
   if (principal.kind === 'user') {
-    // Block guests, viewers, and participants from opening raw TCP preview tunnels;
-    // only user editors/admins may access preview tunnels when permitted by policy.
-    return principal.role === 'editor' || principal.role === 'admin';
+    // Only admin users may open raw loopback TCP/HTTP preview tunnels.
+    return principal.role === 'admin';
   }
   if (principal.peerCeiling !== undefined) return false;
   return principal.scopes.includes('admin') || principal.scopes.includes('terminal:operate');

@@ -27,8 +27,10 @@ import {
 import type { HttpRequestContext } from './loopback-uid.ts';
 import {
   authorizeModuleHttpRouteDeviceScopes,
+  BodyTooLargeError,
   createBoundedPerIpRateLimiter,
   MAX_RPC_BODY_BYTES,
+  readBoundedRequestText,
   type HttpRequestHelpers,
 } from './shared.ts';
 
@@ -172,8 +174,13 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       }
       let rawText: string;
       try {
-        rawText = await req.text();
-      } catch {
+        rawText = await readBoundedRequestText(req, MAX_RPC_BODY_BYTES);
+      } catch (err) {
+        if (err instanceof BodyTooLargeError) {
+          return withCors(
+            Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Webhook body exceeds limit' }, { status: 413 }),
+          );
+        }
         return withCors(Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read webhook body' }, { status: 400 }));
       }
       if (live.daemonStopped || sink.isClosed()) {
@@ -530,8 +537,11 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
           return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Request body exceeds limit' }, { status: 413 }));
         }
         try {
-          rawBody = await req.text();
-        } catch {
+          rawBody = await readBoundedRequestText(req, MAX_RPC_BODY_BYTES);
+        } catch (err) {
+          if (err instanceof BodyTooLargeError) {
+            return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Request body exceeds limit' }, { status: 413 }));
+          }
           if (req.signal.aborted) {
             return withCors(new Response('Client Closed Request', { status: 499 }));
           }
@@ -707,8 +717,11 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
           return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Webhook body exceeds limit' }, { status: 413 }));
         }
         try {
-          rawBody = await req.text();
-        } catch {
+          rawBody = await readBoundedRequestText(req, MAX_RPC_BODY_BYTES);
+        } catch (err) {
+          if (err instanceof BodyTooLargeError) {
+            return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Webhook body exceeds limit' }, { status: 413 }));
+          }
           return withCors(Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read webhook body' }, { status: 400 }));
         }
         if (Buffer.byteLength(rawBody, 'utf8') > MAX_RPC_BODY_BYTES) {

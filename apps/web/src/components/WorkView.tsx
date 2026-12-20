@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { Briefcase, Download, Plus, ShieldAlert, TrendingUp } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
@@ -15,6 +15,10 @@ import {
 } from '../lib/work-deeplink.ts';
 import { AttemptComparison, type ContractAttemptView } from './AttemptComparison.tsx';
 import { AutomationView } from './AutomationView.tsx';
+
+const EcosystemOpsPanel = lazy(() =>
+  import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
+);
 
 export { parseContractCriteria, parseWorkApprovalParams, type PendingApprovalDeepLink, type WorkSubTab };
 
@@ -312,7 +316,11 @@ export function WorkView(props: {
       </div>
 
       {subTab === 'contracts' && (
-        !contractsEnabled ? (
+        <div className="gv-dest-stack">
+        <Suspense fallback={<div className="gv-card gv-muted">Loading Kanban &amp; Forge Ops…</div>}>
+          <EcosystemOpsPanel client={client} activeProjectId={projectId} initialSection="kanban" onNotify={onNotify} />
+        </Suspense>
+        {!contractsEnabled ? (
           <div className="gv-card">
             <strong>Work Contracts module (`mod-contracts`) is currently disabled.</strong>
             <p className="gv-muted">Enable it live to orchestrate multi-task DAG contracts and best-of-N attempts.</p>
@@ -603,7 +611,8 @@ export function WorkView(props: {
               )}
             </div>
           </div>
-        )
+        )}
+        </div>
       )}
 
       {subTab === 'automation' && (

@@ -283,14 +283,26 @@ export function runEventRetentionPass(
     `SELECT COUNT(*) AS cnt FROM events WHERE ${cutoffWhere} AND session_id IS NOT NULL AND ${ACTIVE_SESSION_SQL_PREDICATE}`,
   ).get(...cutoffParams)?.cnt ?? 0;
 
+  // Preserve a strictly contiguous archived prefix: never prune/archive events at or past
+  // the oldest active-turn event so `archived_through_seq` never overtakes live-turn rows.
+  const minActiveRow = db.query<{ min_seq: number | null }, []>(
+    `SELECT MIN(seq) AS min_seq FROM events WHERE session_id IS NOT NULL AND ${ACTIVE_SESSION_SQL_PREDICATE}`,
+  ).get();
+  const minActiveSeq = minActiveRow?.min_seq ?? null;
+
+  const activeBarrierWhere = minActiveSeq !== null ? ' AND seq < ?' : '';
+  const candidateParams = minActiveSeq !== null
+    ? [...cutoffParams, minActiveSeq, maxRows]
+    : [...cutoffParams, maxRows];
+
   const candidates = db.query<EventArchiveRow, number[]>(
     `SELECT seq, event_id, ts, session_id, type, payload_json
      FROM events
-     WHERE ${cutoffWhere}
+     WHERE ${cutoffWhere}${activeBarrierWhere}
        AND (session_id IS NULL OR NOT ${ACTIVE_SESSION_SQL_PREDICATE})
      ORDER BY seq ASC
      LIMIT ?`,
-  ).all(...cutoffParams, maxRows);
+  ).all(...candidateParams);
 
   if (candidates.length === 0) {
     return {

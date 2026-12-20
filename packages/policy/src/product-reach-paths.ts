@@ -425,7 +425,7 @@ export function unwrapSimpleWrappersLinear(seg: string): {
 }
 
 export const SAFE_PRODUCT_READONLY_SUBCMD_RE = /^\s*(?:--version|-v|-V|--help|-h|help)\s*$/;
-export const PRODUCT_HOME_LITERAL_RE = /(?:^|[\s/"'=<>(`;|&:,])\.goodvibes(?:\/|$|[\s"'`;|&<>)\]:,}])|\$GOODVIBES_(?:DAEMON_)?HOME\b|\$\{GOODVIBES_(?:DAEMON_)?HOME\}|\.gvbackup(?=$|[\s"'`;|&<>)\]:,}/?*[\]{}])/i;
+export const PRODUCT_HOME_LITERAL_RE = /(?:^|[\s/\\"'=<>(`;|&:,])\.goodvibes(?:[/\\]|$|[\s"'`;|&<>)\]:,}])|\$GOODVIBES_(?:DAEMON_)?HOME\b|\$\{GOODVIBES_(?:DAEMON_)?HOME\}|%GOODVIBES_(?:DAEMON_)?HOME%|\.gvbackup(?=$|[\s"'`;|&<>)\]:,/\\?*[\]{}])/i;
 export const PRODUCT_ENV_MARK_RE = /\bGOODVIBES_[A-Z0-9_]+\b/;
 export const GIT_RUNNING_KEY_PATTERN =
   'core\\.(?:hooksPath|fsmonitor|sshCommand|pager|editor|askPass|gitProxy|alternateRefsCommand|worktree)'

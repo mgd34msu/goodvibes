@@ -1,3 +1,5 @@
+import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { AttachmentRecord, DriverId, DriverStatusRecord, PermissionMode, ReasoningEffort, RiskClass, ToolActivitySummary } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import type { SpawnSandboxPolicy } from '@goodvibes/sandbox';
@@ -131,9 +133,18 @@ export interface DriverTurnResult {
   readonly usage?: DriverTurnUsage | undefined;
 }
 
+export interface DriverHistoryMessage {
+  readonly id?: string | undefined;
+  readonly role: 'user' | 'assistant' | 'system' | 'tool';
+  readonly content: string;
+}
+
 export interface DriverSessionOptions {
   readonly sessionId: string;
   readonly cwd: string;
+  readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+  readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
+  readonly acpAgentId?: string | undefined;
   readonly model?: string | undefined;
   readonly permissionMode?: PermissionMode | undefined;
   readonly reasoningEffort?: ReasoningEffort | undefined;
@@ -162,6 +173,7 @@ export interface DriverSession {
   setModel?(model: string): Promise<void>;
   readonly setReasoningEffort?: ((effort: ReasoningEffort | undefined) => Promise<void> | void) | undefined;
   rollback?(turns: number): Promise<boolean>;
+  replaceHistory?(messages: readonly DriverHistoryMessage[]): void | Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -220,7 +232,7 @@ export interface AgentDriver {
   readonly testingNote?: string | undefined;
   readonly capabilities: DriverStatusRecord['capabilities'];
   probeStatus(): Promise<DriverStatusRecord>;
-  probeUsage?(options?: { readonly profileId?: string | undefined }): Promise<DriverUsageLimits>;
+  probeUsage?(options?: { readonly profileId?: string | undefined; readonly providerId?: string | undefined }): Promise<DriverUsageLimits>;
   probeModels?(options?: { readonly profileId?: string | undefined }): Promise<readonly DriverModelInfo[]>;
   authStatus?(options?: { readonly profileId?: string | undefined }): Promise<DriverAuthStatus>;
   startAuthLogin?(options?: { readonly method?: string | undefined; readonly profileId?: string | undefined; readonly remote?: boolean | undefined }): Promise<DriverAuthFlowSnapshot>;
@@ -228,6 +240,8 @@ export interface AgentDriver {
   submitAuthCode?(flowId: string, code: string): Promise<DriverAuthFlowSnapshot>;
   cancelAuthLogin?(flowId: string): Promise<boolean>;
   logoutAuth?(options?: { readonly profileId?: string | undefined }): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }>;
+  rebuildSessionHistory?(sessionId: string, messages: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
+  resetSessionHistory?(sessionId: string, messages?: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
   dispose?(): void;
   startSession(options: DriverSessionOptions): Promise<DriverSession>;
 }
@@ -606,6 +620,148 @@ export function formatHandoffPrefix(
 }
 
 export const MAX_DRIVER_ERROR_CHARS = 512;
+
+/**
+ * Normalize and validate multi-repo `additionalWorkspaceRoots` against `cwd`:
+ * trims, rejects NUL bytes and leading-dash flag-injection strings, resolves against `cwd`,
+ * and deduplicates against `cwd` and repeated entries.
+ */
+export function normalizeAdditionalWorkspaceRoots(
+  cwd: string,
+  additionalWorkspaceRoots?: readonly string[] | undefined,
+): string[] {
+  if (!additionalWorkspaceRoots || additionalWorkspaceRoots.length === 0) return [];
+  const primary = resolve(cwd);
+  const seen = new Set<string>([primary]);
+  const out: string[] = [];
+  for (const raw of additionalWorkspaceRoots) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed) continue;
+    if (trimmed.includes('\0')) {
+      throw new Error('Invalid additionalWorkspaceRoot: NUL byte not permitted');
+    }
+    if (trimmed.startsWith('-')) {
+      throw new Error(`Invalid additionalWorkspaceRoot "${trimmed}": path must not start with "-"`);
+    }
+    const normalized = resolve(primary, trimmed);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+function canonicalizeBindRootBestEffort(rawPath: string): string {
+  const abs = resolve(rawPath);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+function normalizeBindCompare(p: string): string {
+  const norm = p.length > 1 ? p.replace(/[\\/]+$/, '') : p;
+  const fwd = norm.replaceAll('\\', '/');
+  return process.platform === 'darwin' || process.platform === 'win32' ? fwd.toLowerCase() : fwd;
+}
+
+function isBindPathAtOrInside(rootPath: string, candidatePath: string): boolean {
+  const normRoot = normalizeBindCompare(rootPath);
+  const normCand = normalizeBindCompare(candidatePath);
+  if (normCand === normRoot) return true;
+  const prefix = normRoot === '/' || normRoot.endsWith('/') ? normRoot : `${normRoot}/`;
+  return normCand.startsWith(prefix);
+}
+
+/**
+ * Partition attached workspace roots into writable (`rwRoots`) vs read-only (`roRoots`)
+ * sandbox binds for external CLI/ACP harnesses. Fail-closed:
+ * - Rejects NUL bytes and leading-dash flag-injection paths across both lists.
+ * - If `isReadOnlySession` is true (`plan` mode or non-owner turn), ALL attached roots go to `roRoots`.
+ * - Any root equal to or nested inside any entry in `readOnlyWorkspaceRoots` goes to `roRoots` ONLY
+ *   (never `rwRoots`), even if also present in `additionalWorkspaceRoots`.
+ */
+export function partitionWorkspaceBinds(
+  cwd: string,
+  additionalWorkspaceRoots?: readonly string[] | undefined,
+  readOnlyWorkspaceRoots?: readonly string[] | undefined,
+  isReadOnlySession = false,
+): {
+  readonly allAdditionalRoots: string[];
+  readonly rwRoots: string[];
+  readonly roRoots: string[];
+  readonly primaryReadOnly: boolean;
+} {
+  const primary = resolve(cwd);
+  const primaryCanon = canonicalizeBindRootBestEffort(primary);
+  const validateRoot = (raw: string, label: string): string => {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed) return '';
+    if (trimmed.includes('\0')) {
+      throw new Error(`Invalid ${label}: NUL byte not permitted`);
+    }
+    if (trimmed.startsWith('-')) {
+      throw new Error(`Invalid ${label} "${trimmed}": path must not start with "-"`);
+    }
+    return resolve(primary, trimmed);
+  };
+
+  const roList: Array<{ readonly abs: string; readonly canon: string }> = [];
+  const seenRoKeys = new Set<string>();
+  for (const rawRo of readOnlyWorkspaceRoots ?? []) {
+    const abs = validateRoot(rawRo, 'readOnlyWorkspaceRoot');
+    if (!abs) continue;
+    const canon = canonicalizeBindRootBestEffort(abs);
+    const key = normalizeBindCompare(canon);
+    if (!seenRoKeys.has(key)) {
+      seenRoKeys.add(key);
+      roList.push({ abs, canon });
+    }
+  }
+
+  const isInsideRo = (abs: string, canon: string): boolean =>
+    roList.some(
+      (ro) =>
+        isBindPathAtOrInside(ro.canon, canon)
+        || isBindPathAtOrInside(ro.abs, abs)
+        || isBindPathAtOrInside(ro.canon, abs)
+        || isBindPathAtOrInside(ro.abs, canon),
+    );
+
+  const primaryReadOnly = isInsideRo(primary, primaryCanon);
+  const primaryKey = normalizeBindCompare(primaryCanon);
+  const seenAdditional = new Set<string>([primaryKey]);
+  const allAdditionalRoots: string[] = [];
+  const rwRoots: string[] = [];
+  const roRoots: string[] = primaryReadOnly ? [primary] : [];
+
+  for (const rawAdd of additionalWorkspaceRoots ?? []) {
+    const abs = validateRoot(rawAdd, 'additionalWorkspaceRoot');
+    if (!abs) continue;
+    const canon = canonicalizeBindRootBestEffort(abs);
+    const key = normalizeBindCompare(canon);
+    if (seenAdditional.has(key)) continue;
+    seenAdditional.add(key);
+    allAdditionalRoots.push(abs);
+    if (isReadOnlySession || isInsideRo(abs, canon)) {
+      roRoots.push(abs);
+    } else {
+      rwRoots.push(abs);
+    }
+  }
+
+  for (const ro of roList) {
+    const key = normalizeBindCompare(ro.canon);
+    if (seenAdditional.has(key)) continue;
+    seenAdditional.add(key);
+    allAdditionalRoots.push(ro.abs);
+    roRoots.push(ro.abs);
+  }
+
+  return { allAdditionalRoots, rwRoots, roRoots, primaryReadOnly };
+}
 
 /** Redact local secrets and bound length on driver CLI / RPC / auth error messages before surfacing. */
 export function sanitizeDriverErrorText(raw: unknown, maxChars = MAX_DRIVER_ERROR_CHARS): string {

@@ -765,7 +765,7 @@ describe('mod-schedules POSIX cron parser, timezones, redaction, run pruning & l
     }
   });
 
-  test('Wave 5B: sub-30s dynamic ticker delay, overlapPolicy (skip/queue/allow), DST fall-back slot deduplication, and explicit projectId', async () => {
+  test('sub-30s dynamic ticker delay, overlapPolicy (skip/queue/allow), DST fall-back slot deduplication, and explicit projectId', async () => {
     const db = new Database(':memory:');
     try {
       const store = new ScheduleStore(db);

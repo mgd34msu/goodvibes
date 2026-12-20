@@ -17,6 +17,12 @@ export interface CredentialScopeDeclaration {
   readonly match: 'exact' | 'prefix';
   readonly scope: CredentialScopeClass;
   readonly why: string;
+  /**
+   * When true, `secret://` / `goodvibes://secrets/` indirection (e.g. MCP headers,
+   * hook/channel configs, browser autofill, or indirect aliases) MUST NOT resolve
+   * this high-privilege daemon-internal secret.
+   */
+  readonly blockInternalSecretRef?: boolean | undefined;
 }
 
 export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[] = [
@@ -98,29 +104,29 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   // Forges & issue trackers
   { key: 'GITHUB_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-github creates/reads PRs and checks.' },
   { key: 'GH_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-github creates/reads PRs and checks.' },
-  { key: 'GITHUB_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', why: 'Daemon HTTP router verifies GitHub webhook HMAC signatures.' },
-  { key: 'github.webhookSecret', match: 'exact', scope: 'daemon-needed', why: 'Daemon HTTP router verifies GitHub webhook HMAC signatures (dotted alias).' },
+  { key: 'GITHUB_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon HTTP router verifies GitHub webhook HMAC signatures.' },
+  { key: 'github.webhookSecret', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon HTTP router verifies GitHub webhook HMAC signatures (dotted alias).' },
   { key: 'GITLAB_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-gitlab creates/reads MRs.' },
-  { key: 'GITLAB_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', why: 'Daemon verifies GitLab webhook X-Gitlab-Token headers.' },
-  { key: 'gitlab.webhookSecret', match: 'exact', scope: 'daemon-needed', why: 'Daemon verifies GitLab webhook X-Gitlab-Token headers (dotted alias).' },
+  { key: 'GITLAB_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon verifies GitLab webhook X-Gitlab-Token headers.' },
+  { key: 'gitlab.webhookSecret', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon verifies GitLab webhook X-Gitlab-Token headers (dotted alias).' },
   { key: 'FORGEJO_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-forgejo creates/reads PRs.' },
-  { key: 'FORGEJO_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', why: 'Daemon verifies Forgejo webhook HMAC signatures.' },
-  { key: 'forgejo.webhookSecret', match: 'exact', scope: 'daemon-needed', why: 'Daemon verifies Forgejo webhook HMAC signatures (dotted alias).' },
+  { key: 'FORGEJO_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon verifies Forgejo webhook HMAC signatures.' },
+  { key: 'forgejo.webhookSecret', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon verifies Forgejo webhook HMAC signatures (dotted alias).' },
   { key: 'LINEAR_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon tracker-linear manages Linear issues.' },
   { key: 'JIRA_API_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon tracker-jira manages Jira issues.' },
 
   // Channels & personal ops
   { key: 'SLACK_BOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon channel adapter holds the Slack socket.' },
   { key: 'SLACK_APP_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels opens Slack Socket Mode connections.' },
-  { key: 'SLACK_SIGNING_SECRET', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels verifies Slack webhook HMAC signatures.' },
-  { key: 'slack.signingSecret', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels verifies Slack webhook HMAC signatures (dotted alias).' },
+  { key: 'SLACK_SIGNING_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon mod-channels verifies Slack webhook HMAC signatures.' },
+  { key: 'slack.signingSecret', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon mod-channels verifies Slack webhook HMAC signatures (dotted alias).' },
   { key: 'TELEGRAM_BOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon channel adapter holds Telegram polling.' },
   { key: 'DISCORD_BOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon channel adapter connects Discord gateway.' },
   { key: 'WHATSAPP_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels sends WhatsApp Cloud API messages.' },
-  { key: 'WHATSAPP_APP_SECRET', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels verifies WhatsApp X-Hub-Signature-256 webhooks.' },
-  { key: 'whatsapp.appSecret', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels verifies WhatsApp X-Hub-Signature-256 webhooks (dotted alias).' },
-  { key: 'WHATSAPP_VERIFY_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels verifies WhatsApp webhook hub challenge.' },
-  { key: 'whatsapp.verifyToken', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels verifies WhatsApp webhook hub challenge (dotted alias).' },
+  { key: 'WHATSAPP_APP_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon mod-channels verifies WhatsApp X-Hub-Signature-256 webhooks.' },
+  { key: 'whatsapp.appSecret', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon mod-channels verifies WhatsApp X-Hub-Signature-256 webhooks (dotted alias).' },
+  { key: 'WHATSAPP_VERIFY_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon mod-channels verifies WhatsApp webhook hub challenge.' },
+  { key: 'whatsapp.verifyToken', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon mod-channels verifies WhatsApp webhook hub challenge (dotted alias).' },
   { key: 'NTFY_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates ntfy publish/subscribe streams.' },
   { key: 'SMTP_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-email sends outbound email.' },
   { key: 'IMAP_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-email reads inbound email.' },
@@ -139,30 +145,51 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'AZURE_SPEECH_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice synthesizes and transcribes speech via Azure Speech.' },
 
   // Remote, infrastructure & external vaults
-  { key: 'CLOUDFLARE_API_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon manages Cloudflare tunnels.' },
-  { key: 'GOODVIBES_CLOUDFLARE_OPERATIONAL_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon narrow-scoped Cloudflare operational token stored in vault by mod-cloudflare.' },
-  { key: 'GOODVIBES_CLOUDFLARE_TUNNEL_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon Cloudflare Tunnel connector token stored in vault by mod-cloudflare.' },
-  { key: 'GOODVIBES_CLOUDFLARE_ACCESS_SERVICE_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon Cloudflare Access service token credentials stored in vault by mod-cloudflare.' },
-  { key: 'GOODVIBES_CLOUDFLARE_WORKER_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon Cloudflare Worker client token stored in vault by mod-cloudflare.' },
-  { key: 'GOODVIBES_CLOUDFLARE_OPERATOR_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon Cloudflare Worker operator token stored in vault by mod-cloudflare.' },
-  { key: 'GOODVIBES_CLUSTER_GROUP_MATERIAL', match: 'exact', scope: 'daemon-needed', why: 'Daemon encrypted cluster group symmetric keys and node private keys stored in vault by mod-cluster.' },
-  { key: 'GOODVIBES_RELAY_IDENTITY', match: 'exact', scope: 'daemon-needed', why: 'Daemon persistent P-256 static E2EE relay identity private JWK in mod-remote-access.' },
-  { key: 'push.vapid.keypair', match: 'exact', scope: 'daemon-needed', why: 'Daemon persistent VAPID P-256 signing keypair for RFC 8292 Web Push notifications in mod-remote-access.' },
-  { key: 'oidc.clientSecret', match: 'exact', scope: 'daemon-needed', why: 'Daemon OIDC/SSO client secret used for server-side token exchange in multi-user authentication.' },
-  { key: 'OP_SERVICE_ACCOUNT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon secrets-1password resolves 1Password references.' },
+  { key: 'CLOUDFLARE_API_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon manages Cloudflare tunnels.' },
+  { key: 'GOODVIBES_CLOUDFLARE_OPERATIONAL_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon narrow-scoped Cloudflare operational token stored in vault by mod-cloudflare.' },
+  { key: 'GOODVIBES_CLOUDFLARE_TUNNEL_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon Cloudflare Tunnel connector token stored in vault by mod-cloudflare.' },
+  { key: 'GOODVIBES_CLOUDFLARE_ACCESS_SERVICE_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon Cloudflare Access service token credentials stored in vault by mod-cloudflare.' },
+  { key: 'GOODVIBES_CLOUDFLARE_WORKER_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon Cloudflare Worker client token stored in vault by mod-cloudflare.' },
+  { key: 'GOODVIBES_CLOUDFLARE_OPERATOR_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon Cloudflare Worker operator token stored in vault by mod-cloudflare.' },
+  { key: 'GOODVIBES_CLUSTER_GROUP_MATERIAL', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon encrypted cluster group symmetric keys and node private keys stored in vault by mod-cluster.' },
+  { key: 'GOODVIBES_RELAY_IDENTITY', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon persistent P-256 static E2EE relay identity private JWK in mod-remote-access.' },
+  { key: 'push.vapid.keypair', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon persistent VAPID P-256 signing keypair for RFC 8292 Web Push notifications in mod-remote-access.' },
+  { key: 'oidc.clientSecret', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon OIDC/SSO client secret used for server-side token exchange in multi-user authentication.' },
+  { key: 'OP_SERVICE_ACCOUNT_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon secrets-1password resolves 1Password references.' },
+
+  // Remote cloud sandbox backends
+  { key: 'MODAL_TOKEN_ID', match: 'exact', scope: 'daemon-needed', why: 'Daemon Modal remote sandbox provider authenticates API calls.' },
+  { key: 'MODAL_TOKEN_SECRET', match: 'exact', scope: 'daemon-needed', why: 'Daemon Modal remote sandbox provider authenticates API calls.' },
+  { key: 'DAYTONA_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon Daytona remote sandbox provider authenticates API calls.' },
+  { key: 'VERCEL_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon Vercel remote sandbox provider authenticates API calls.' },
+
+  // Expanded forges & messaging channel adapters
+  { key: 'BITBUCKET_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-bitbucket authenticates Bitbucket API requests.' },
+  { key: 'BITBUCKET_API_BASE', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-bitbucket configured custom Bitbucket API base URL.' },
+  { key: 'BITBUCKET_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon forge-bitbucket verifies inbound webhook HMAC signatures.' },
+  { key: 'AZURE_DEVOPS_PAT', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-azure-devops authenticates Azure DevOps API requests.' },
+  { key: 'AZURE_DEVOPS_API_BASE', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-azure-devops configured custom Azure DevOps API base URL.' },
+  { key: 'AZURE_DEVOPS_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon forge-azure-devops verifies inbound webhook signatures.' },
+  { key: 'MATRIX_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates Matrix homeserver requests.' },
+  { key: 'TEAMS_BOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates Microsoft Teams Bot Framework requests.' },
+  { key: 'TEAMS_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon mod-channels verifies Microsoft Teams outgoing webhook HMAC signatures.' },
+  { key: 'MATTERMOST_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates Mattermost API requests.' },
+  { key: 'MATTERMOST_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon mod-channels verifies Mattermost webhook tokens/signatures.' },
+  { key: 'IRC_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates IRC server/SASL connections.' },
 
   // Active namespaced prefixes
-  { key: 'cluster.worker.', match: 'prefix', scope: 'daemon-needed', why: 'Daemon cluster worker node authentication tokens and credentials managed by mod-cluster.' },
-  { key: 'push.apns.', match: 'prefix', scope: 'daemon-needed', why: 'Daemon APNs signing keys and certificates for native iOS/macOS push notifications.' },
-  { key: 'push.fcm.', match: 'prefix', scope: 'daemon-needed', why: 'Daemon FCM service-account credentials for native Android push notifications.' },
-  { key: 'mcp.', match: 'prefix', scope: 'daemon-needed', why: 'MCP server headers/env credentials are stored and resolved by the daemon.' },
-  { key: 'GOODVIBES_MCP_OAUTH_', match: 'prefix', scope: 'daemon-needed', why: 'MCP OAuth 2.1 access and rotating refresh tokens are stored and refreshed by the daemon.' },
-  { key: 'payments.card.', match: 'prefix', scope: 'daemon-needed', why: 'Encrypted payment card material used exclusively by isolated checkout autofill in mod-payments.' },
-  { key: 'email.account.', match: 'prefix', scope: 'daemon-needed', why: 'Encrypted per-account IMAP/SMTP/OAuth email credentials managed by mod-email.' },
-  { key: 'calendar.account.', match: 'prefix', scope: 'daemon-needed', why: 'Encrypted per-account Google/Graph/CalDAV calendar credentials managed by mod-calendar.' },
-  { key: 'calendar.subscription.', match: 'prefix', scope: 'daemon-needed', why: 'Encrypted external ICS subscription feed URLs managed by mod-calendar.' },
-  { key: 'channels.target.', match: 'prefix', scope: 'daemon-needed', why: 'Encrypted Slack/Discord/ntfy/webhook channel target URLs managed by mod-channels.' },
-  { key: 'hooks.url.', match: 'prefix', scope: 'daemon-needed', why: 'Encrypted HTTP lifecycle hook URLs (may carry query tokens) managed by mod-hooks.' },
+  { key: 'provider.pool.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Per-provider multi-credential rotation pool slots managed by daemon driver-native.' },
+  { key: 'cluster.worker.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon cluster worker node authentication tokens and credentials managed by mod-cluster.' },
+  { key: 'push.apns.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon APNs signing keys and certificates for native iOS/macOS push notifications.' },
+  { key: 'push.fcm.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon FCM service-account credentials for native Android push notifications.' },
+  { key: 'mcp.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'MCP server headers/env credentials are stored and resolved by the daemon.' },
+  { key: 'GOODVIBES_MCP_OAUTH_', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'MCP OAuth 2.1 access and rotating refresh tokens are stored and refreshed by the daemon.' },
+  { key: 'payments.card.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Encrypted payment card material used exclusively by isolated checkout autofill in mod-payments.' },
+  { key: 'email.account.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Encrypted per-account IMAP/SMTP/OAuth email credentials managed by mod-email.' },
+  { key: 'calendar.account.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Encrypted per-account Google/Graph/CalDAV calendar credentials managed by mod-calendar.' },
+  { key: 'calendar.subscription.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Encrypted external ICS subscription feed URLs managed by mod-calendar.' },
+  { key: 'channels.target.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Encrypted Slack/Discord/ntfy/webhook channel target URLs managed by mod-channels.' },
+  { key: 'hooks.url.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Encrypted HTTP lifecycle hook URLs (may carry query tokens) managed by mod-hooks.' },
   { key: 'OTEL_EXPORTER_OTLP_AUTH_HEADER', match: 'exact', scope: 'daemon-needed', why: 'Live OTLP telemetry exporter in mod-observe sends this Authorization header to the configured OTLP collector.' },
 ];
 
@@ -173,10 +200,70 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
  * downgraded to `surface-local` or exposed to `browser.secretFill` / browser autofill.
  */
 export const INTERNAL_RESERVED_CREDENTIAL_PREFIXES: readonly CredentialScopeDeclaration[] = [
-  { key: 'peer.', match: 'prefix', scope: 'daemon-needed', why: 'Outbound peer daemon bearer tokens stored and resolved server-side by the daemon.' },
-  { key: 'peers.', match: 'prefix', scope: 'daemon-needed', why: 'Outbound peer daemon bearer tokens (alternate peers.* prefix) resolved server-side by the daemon.' },
-  { key: 'peer_link.', match: 'prefix', scope: 'daemon-needed', why: 'Outbound peer daemon bearer tokens (alternate peer_link.* prefix) resolved server-side by the daemon.' },
+  { key: 'peer.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Outbound peer daemon bearer tokens stored and resolved server-side by the daemon.' },
+  { key: 'peers.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Outbound peer daemon bearer tokens (alternate peers.* prefix) resolved server-side by the daemon.' },
+  { key: 'peer_link.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Outbound peer daemon bearer tokens (alternate peer_link.* prefix) resolved server-side by the daemon.' },
 ];
+
+const INTERNAL_SECRET_REF_BLOCKED_PREFIXES: readonly string[] = [
+  'payments.',
+  'peer.',
+  'peers.',
+  'peer_link.',
+  'push.',
+  'cluster.',
+  'remote.relay.',
+  'oidc.',
+  'provider.pool.',
+  'email.account.',
+  'calendar.account.',
+  'calendar.subscription.',
+  'channels.',
+  'mcp.',
+  'hooks.url.',
+  'cloudflare.',
+  'goodvibes_cloudflare_',
+  'goodvibes_relay_',
+  'goodvibes_cluster_',
+  'goodvibes_mcp_oauth_',
+  'op_session_',
+];
+
+const INTERNAL_SECRET_REF_BLOCKED_EXACT: ReadonlySet<string> = new Set([
+  'goodvibes_daemon_token',
+  'goodvibes_control_token',
+  'goodvibes_relay_identity',
+  'goodvibes_cluster_group_material',
+  'op_connect_token',
+]);
+
+/**
+ * Single-source check for whether a vault key is blocked from `secret://` /
+ * `goodvibes://secrets/` indirection. Combines explicit `blockInternalSecretRef`
+ * declarations in `CREDENTIAL_SCOPE_DECLARATIONS` / `INTERNAL_RESERVED_CREDENTIAL_PREFIXES`
+ * with structural guards for daemon control, webhook/signing secrets, OIDC, push,
+ * cluster, payment, and provider-pool keys so newly added secrets cannot drift open.
+ */
+export function isBlockedInternalSecretRefKey(key: string): boolean {
+  const trimmed = key.trim();
+  if (!trimmed) return true;
+  const decl = classifyCredentialScope(trimmed);
+  if (decl?.blockInternalSecretRef === true) return true;
+  const lower = trimmed.toLowerCase();
+  if (INTERNAL_SECRET_REF_BLOCKED_EXACT.has(lower)) return true;
+  if (INTERNAL_SECRET_REF_BLOCKED_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+    return true;
+  }
+  if (
+    lower.endsWith('_webhook_secret')
+    || lower.endsWith('.webhooksecret')
+    || lower.endsWith('_signing_secret')
+    || lower.endsWith('.signingsecret')
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export function classifyCredentialScope(key: string): CredentialScopeDeclaration | undefined {
   const lower = key.toLowerCase();

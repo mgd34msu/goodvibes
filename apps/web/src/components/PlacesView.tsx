@@ -20,6 +20,9 @@ import { PhoneNodeView } from './PhoneNodeView.tsx';
 const DaemonOpsPanel = lazy(() =>
   import('./DaemonOpsPanel.tsx').then((m) => ({ default: m.DaemonOpsPanel })),
 );
+const EcosystemOpsPanel = lazy(() =>
+  import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
+);
 
 export type PlacesTab = 'mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'phone' | 'power' | 'infra';
 
@@ -98,7 +101,7 @@ export function PlacesView(props: {
   const [schPrompt, setSchPrompt] = useState('');
 
   const [channels, setChannels] = useState<Array<{ id: string; kind: string; label: string; target: string; enabled: boolean }>>([]);
-  const [chKind, setChKind] = useState<'webhook' | 'slack' | 'discord' | 'telegram' | 'whatsapp' | 'ntfy' | 'homeassistant'>('webhook');
+  const [chKind, setChKind] = useState<'webhook' | 'slack' | 'discord' | 'telegram' | 'whatsapp' | 'ntfy' | 'homeassistant' | 'matrix' | 'teams' | 'mattermost' | 'irc'>('webhook');
   const [chLabel, setChLabel] = useState('');
   const [chTarget, setChTarget] = useState('');
 
@@ -724,8 +727,13 @@ export function PlacesView(props: {
               whatsapp: '<phoneNumberId>:<accessToken>:<recipientPhone>',
               ntfy: 'https://ntfy.sh/<topic>',
               homeassistant: 'https://homeassistant.local:8123|<notify_service>',
+              matrix: 'https://matrix.example.org|<roomId>',
+              teams: 'https://outlook.office.com/webhook/...',
+              mattermost: 'https://mattermost.example.org|<channelId>',
+              irc: 'ircs://irc.libera.chat:6697/#channel',
             };
             return (
+              <div className="gv-dest-stack">
               <div className="gv-dest-grid">
                 <div className="gv-card">
                   <strong>Add Messaging Channel</strong>
@@ -737,6 +745,10 @@ export function PlacesView(props: {
                     <option value="whatsapp">WhatsApp</option>
                     <option value="ntfy">ntfy</option>
                     <option value="homeassistant">Home Assistant</option>
+                    <option value="matrix">Matrix</option>
+                    <option value="teams">Microsoft Teams</option>
+                    <option value="mattermost">Mattermost</option>
+                    <option value="irc">IRC</option>
                   </select>
                   <input className="gv-input" placeholder="Channel label" value={chLabel} onChange={(e) => setChLabel(e.target.value)} />
                   <input className="gv-input" placeholder={targetPlaceholders[chKind]} value={chTarget} onChange={(e) => setChTarget(e.target.value)} />
@@ -833,6 +845,10 @@ export function PlacesView(props: {
                     </div>
                   ))}
                 </div>
+              </div>
+              <Suspense fallback={<div className="gv-card gv-muted">Loading Extended Channel Vault Config…</div>}>
+                <EcosystemOpsPanel client={client} initialSection="channels" onNotify={onNotify} />
+              </Suspense>
               </div>
             );
           })()}

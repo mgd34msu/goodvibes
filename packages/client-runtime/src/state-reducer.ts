@@ -7,6 +7,7 @@ import type {
   EventEnvelope,
   FleetNodeRecord,
   MessageRecord,
+  OneUseSecretPromptRecord,
   PermissionMode,
   PreviewTargetRecord,
   ProjectRecord,
@@ -17,7 +18,7 @@ import type {
   ShellSnapshot,
   TurnUsage,
 } from '@goodvibes/contracts';
-import { permissionModeToAutonomyLevel } from '@goodvibes/contracts';
+import { permissionModeToAutonomyLevel } from './runtime-helpers.ts';
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 
@@ -28,6 +29,21 @@ export interface SessionRewindWatermark {
 
 export interface ApplyEventOptions {
   readonly trackPtyOutputInState?: boolean | undefined;
+}
+
+export interface SessionSuspensionSummary {
+  readonly suspensionId: string;
+  readonly reason: string;
+  readonly wakeAt?: number | undefined;
+  readonly signalName?: string | undefined;
+  readonly suspendedAt: number;
+}
+
+export interface SessionSignalSummary {
+  readonly signalId: string;
+  readonly signalName: string;
+  readonly idempotencyKey?: string | undefined;
+  readonly at: number;
 }
 
 export interface ClientRuntimeState {
@@ -41,6 +57,7 @@ export interface ClientRuntimeState {
   readonly projects: readonly ProjectRecord[];
   readonly sessions: readonly SessionRecord[];
   readonly approvals: readonly ApprovalRecord[];
+  readonly pendingSecretPrompts: readonly OneUseSecretPromptRecord[];
   readonly fleet: readonly FleetNodeRecord[];
   readonly previews: readonly PreviewTargetRecord[];
   readonly messagesBySession: Readonly<Record<string, readonly MessageRecord[]>>;
@@ -50,6 +67,8 @@ export interface ClientRuntimeState {
   readonly ptyTotalLenById: Readonly<Record<string, number>>;
   readonly thinkingByMessage: Readonly<Record<string, string>>;
   readonly lastUsageBySession: Readonly<Record<string, TurnUsage>>;
+  readonly suspendedBySession?: Readonly<Record<string, SessionSuspensionSummary>> | undefined;
+  readonly lastSignalBySession?: Readonly<Record<string, SessionSignalSummary>> | undefined;
   readonly rewindBySession?: Readonly<Record<string, SessionRewindWatermark>> | undefined;
   readonly deletedAtCursorBySession?: Readonly<Record<string, number>> | undefined;
   readonly messageCursorById?: Readonly<Record<string, number>> | undefined;
@@ -178,6 +197,22 @@ function removeResyncSessionId(
   };
 }
 
+function sanitizeSecretPromptRecord(prompt: OneUseSecretPromptRecord): OneUseSecretPromptRecord {
+  return {
+    id: prompt.id,
+    sessionId: prompt.sessionId,
+    ...(prompt.turnId !== undefined ? { turnId: prompt.turnId } : {}),
+    label: prompt.label,
+    ...(prompt.description !== undefined ? { description: prompt.description } : {}),
+    ...(prompt.allowedToolName !== undefined ? { allowedToolName: prompt.allowedToolName } : {}),
+    ...(prompt.allowedHost !== undefined ? { allowedHost: prompt.allowedHost } : {}),
+    status: prompt.status,
+    expiresAt: prompt.expiresAt,
+    createdAt: prompt.createdAt,
+    ...(prompt.resolvedAt !== undefined ? { resolvedAt: prompt.resolvedAt } : {}),
+  };
+}
+
 export function createInitialClientState(): ClientRuntimeState {
   return {
     connection: 'disconnected',
@@ -190,6 +225,7 @@ export function createInitialClientState(): ClientRuntimeState {
     projects: [],
     sessions: [],
     approvals: [],
+    pendingSecretPrompts: [],
     fleet: [],
     previews: [],
     messagesBySession: {},
@@ -214,6 +250,11 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
   const thinkingByMessage: Record<string, string> = {};
   let rewindBySession: Record<string, SessionRewindWatermark> | undefined;
   let messageCursorById: Record<string, number> | undefined;
+  let suspendedBySession: Record<string, SessionSuspensionSummary> | undefined;
+  let lastSignalBySession: Record<string, SessionSignalSummary> | undefined;
+  const pendingSecretPrompts = clearDetailCaches
+    ? []
+    : state.pendingSecretPrompts.filter((p) => validSessionIds.has(p.sessionId));
   if (!clearDetailCaches) {
     const validMessageIds = new Set<string>();
     for (const [sid, msgs] of Object.entries(state.messagesBySession)) {
@@ -233,6 +274,22 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     }
     for (const [mid, thinking] of Object.entries(state.thinkingByMessage)) {
       if (validMessageIds.has(mid)) defineOwnProp(thinkingByMessage, mid, thinking);
+    }
+    if (state.suspendedBySession) {
+      for (const [sid, sus] of Object.entries(state.suspendedBySession)) {
+        if (validSessionIds.has(sid)) {
+          if (!suspendedBySession) suspendedBySession = {};
+          defineOwnProp(suspendedBySession, sid, sus);
+        }
+      }
+    }
+    if (state.lastSignalBySession) {
+      for (const [sid, sig] of Object.entries(state.lastSignalBySession)) {
+        if (validSessionIds.has(sid)) {
+          if (!lastSignalBySession) lastSignalBySession = {};
+          defineOwnProp(lastSignalBySession, sid, sig);
+        }
+      }
     }
     if (state.rewindBySession) {
       for (const [sid, rw] of Object.entries(state.rewindBySession)) {
@@ -274,6 +331,8 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     deletedAtCursorBySession = undefined;
   }
   const {
+    suspendedBySession: _prevSuspended,
+    lastSignalBySession: _prevSignal,
     rewindBySession: _prevRewind,
     deletedAtCursorBySession: _prevDeleted,
     messageCursorById: _prevMsgCursors,
@@ -292,6 +351,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     projects: snap.projects,
     sessions: snap.sessions,
     approvals: snap.approvals,
+    pendingSecretPrompts,
     fleet: snap.fleet,
     previews: snap.previews,
     messagesBySession,
@@ -301,6 +361,8 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     ptyTotalLenById: {},
     thinkingByMessage,
     lastUsageBySession,
+    ...(suspendedBySession ? { suspendedBySession } : {}),
+    ...(lastSignalBySession ? { lastSignalBySession } : {}),
     ...(rewindBySession ? { rewindBySession } : {}),
     ...(deletedAtCursorBySession ? { deletedAtCursorBySession } : {}),
     ...(messageCursorById ? { messageCursorById } : {}),
@@ -579,6 +641,16 @@ export function applySessionEvent(
           nextRewindBySession = restRewind;
         }
       }
+      let nextSuspendedBySession: Record<string, SessionSuspensionSummary> | undefined;
+      if (state.suspendedBySession) {
+        const restSuspended = deleteOwnRecordEntry(state.suspendedBySession, ev.sessionId);
+        if (Object.keys(restSuspended).length > 0) nextSuspendedBySession = restSuspended;
+      }
+      let nextLastSignalBySession: Record<string, SessionSignalSummary> | undefined;
+      if (state.lastSignalBySession) {
+        const restSignals = deleteOwnRecordEntry(state.lastSignalBySession, ev.sessionId);
+        if (Object.keys(restSignals).length > 0) nextLastSignalBySession = restSignals;
+      }
       const nextDeletedBySession = recordDeletedSessionCursor(
         state.deletedAtCursorBySession,
         ev.sessionId,
@@ -586,6 +658,8 @@ export function applySessionEvent(
       );
       const resyncPatch = removeResyncSessionId(state, ev.sessionId);
       const {
+        suspendedBySession: _prevSus,
+        lastSignalBySession: _prevSig,
         rewindBySession: _prevRw,
         deletedAtCursorBySession: _prevDel,
         messageCursorById: _prevMsgCursors,
@@ -597,12 +671,15 @@ export function applySessionEvent(
         ...baseState,
         sessions: state.sessions.filter((s) => s.id !== ev.sessionId),
         approvals: state.approvals.filter((a) => a.sessionId !== ev.sessionId),
+        pendingSecretPrompts: state.pendingSecretPrompts.filter((p) => p.sessionId !== ev.sessionId),
         fleet: state.fleet.filter((f) => f.sessionId !== ev.sessionId),
         messagesBySession: restMessages,
         queuedBySession: restQueued,
         checkpointsBySession: restCheckpoints,
         lastUsageBySession: restUsage,
         thinkingByMessage: nextThinking,
+        ...(nextSuspendedBySession ? { suspendedBySession: nextSuspendedBySession } : {}),
+        ...(nextLastSignalBySession ? { lastSignalBySession: nextLastSignalBySession } : {}),
         ...(nextRewindBySession ? { rewindBySession: nextRewindBySession } : {}),
         deletedAtCursorBySession: nextDeletedBySession,
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
@@ -911,7 +988,12 @@ export function applySessionEvent(
         : state.messagesBySession;
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
       const resyncPatch = removeResyncSessionId(state, ev.sessionId);
-      const { needsResync: _prevNeedsResync, resyncSessionIds: _prevResyncSessions, ...baseState } = state;
+      let nextSuspended: Record<string, SessionSuspensionSummary> | undefined;
+      if (state.suspendedBySession) {
+        const rest = deleteOwnRecordEntry(state.suspendedBySession, ev.sessionId);
+        if (Object.keys(rest).length > 0) nextSuspended = rest;
+      }
+      const { suspendedBySession: _prevSus, needsResync: _prevNeedsResync, resyncSessionIds: _prevResyncSessions, ...baseState } = state;
       return {
         ...baseState,
         sessions: state.sessions.map((s) =>
@@ -920,6 +1002,7 @@ export function applySessionEvent(
             : s,
         ),
         messagesBySession: nextMessagesBySession,
+        ...(nextSuspended ? { suspendedBySession: nextSuspended } : {}),
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
         ...resyncPatch,
       };
@@ -939,7 +1022,12 @@ export function applySessionEvent(
         : state.messagesBySession;
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
       const resyncPatch = removeResyncSessionId(state, ev.sessionId);
-      const { needsResync: _prevNeedsResync, resyncSessionIds: _prevResyncSessions, ...baseState } = state;
+      let nextSuspended: Record<string, SessionSuspensionSummary> | undefined;
+      if (state.suspendedBySession) {
+        const rest = deleteOwnRecordEntry(state.suspendedBySession, ev.sessionId);
+        if (Object.keys(rest).length > 0) nextSuspended = rest;
+      }
+      const { suspendedBySession: _prevSus, needsResync: _prevNeedsResync, resyncSessionIds: _prevResyncSessions, ...baseState } = state;
       return {
         ...baseState,
         sessions: state.sessions.map((s) =>
@@ -948,6 +1036,7 @@ export function applySessionEvent(
             : s,
         ),
         messagesBySession: nextMessagesBySession,
+        ...(nextSuspended ? { suspendedBySession: nextSuspended } : {}),
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
         ...resyncPatch,
       };
@@ -974,7 +1063,12 @@ export function applySessionEvent(
         : state.messagesBySession;
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
       const resyncPatch = removeResyncSessionId(state, ev.sessionId);
-      const { needsResync: _prevNeedsResync, resyncSessionIds: _prevResyncSessions, ...baseState } = state;
+      let nextSuspended: Record<string, SessionSuspensionSummary> | undefined;
+      if (state.suspendedBySession) {
+        const rest = deleteOwnRecordEntry(state.suspendedBySession, ev.sessionId);
+        if (Object.keys(rest).length > 0) nextSuspended = rest;
+      }
+      const { suspendedBySession: _prevSus, needsResync: _prevNeedsResync, resyncSessionIds: _prevResyncSessions, ...baseState } = state;
       return {
         ...baseState,
         sessions: state.sessions.map((s) =>
@@ -983,8 +1077,95 @@ export function applySessionEvent(
             : s,
         ),
         messagesBySession: nextMessagesBySession,
+        ...(nextSuspended ? { suspendedBySession: nextSuspended } : {}),
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
         ...resyncPatch,
+      };
+    }
+    case 'turn.suspended': {
+      const suspendedAt = typeof ev.at === 'number' && Number.isFinite(ev.at) ? ev.at : effectiveTs;
+      const summary: SessionSuspensionSummary = {
+        suspensionId: ev.suspensionId,
+        reason: ev.reason,
+        ...(ev.wakeAt !== undefined ? { wakeAt: ev.wakeAt } : {}),
+        ...(ev.signalName !== undefined ? { signalName: ev.signalName } : {}),
+        suspendedAt,
+      };
+      return {
+        ...state,
+        sessions: state.sessions.map((s) =>
+          s.id === ev.sessionId
+            ? {
+                ...s,
+                status: 'suspended',
+                ...(ev.turnId !== undefined ? { activeTurnId: ev.turnId } : {}),
+                updatedAt: Math.max(s.updatedAt, suspendedAt),
+              }
+            : s,
+        ),
+        suspendedBySession: setOwnRecordEntry(state.suspendedBySession, ev.sessionId, summary),
+      };
+    }
+    case 'turn.resumed': {
+      const resumedAt = typeof ev.at === 'number' && Number.isFinite(ev.at) ? ev.at : effectiveTs;
+      let nextSuspended: Record<string, SessionSuspensionSummary> | undefined;
+      if (state.suspendedBySession) {
+        const rest = deleteOwnRecordEntry(state.suspendedBySession, ev.sessionId);
+        if (Object.keys(rest).length > 0) nextSuspended = rest;
+      }
+      const { suspendedBySession: _prevSus, ...baseState } = state;
+      return {
+        ...baseState,
+        sessions: state.sessions.map((s) => {
+          if (s.id !== ev.sessionId) return s;
+          const nextTurnId = ev.turnId ?? s.activeTurnId;
+          return {
+            ...s,
+            status: nextTurnId ? 'running' : 'idle',
+            activeTurnId: nextTurnId,
+            updatedAt: Math.max(s.updatedAt, resumedAt),
+          };
+        }),
+        ...(nextSuspended ? { suspendedBySession: nextSuspended } : {}),
+      };
+    }
+    case 'signal.delivered': {
+      const deliveredAt = typeof ev.at === 'number' && Number.isFinite(ev.at) ? ev.at : effectiveTs;
+      const summary: SessionSignalSummary = {
+        signalId: ev.signalId,
+        signalName: ev.signalName,
+        ...(ev.idempotencyKey !== undefined ? { idempotencyKey: ev.idempotencyKey } : {}),
+        at: deliveredAt,
+      };
+      return {
+        ...state,
+        sessions: state.sessions.map((s) =>
+          s.id === ev.sessionId
+            ? { ...s, updatedAt: Math.max(s.updatedAt, deliveredAt) }
+            : s,
+        ),
+        lastSignalBySession: setOwnRecordEntry(state.lastSignalBySession, ev.sessionId, summary),
+      };
+    }
+    case 'secret_prompt.requested': {
+      const cleanPrompt = sanitizeSecretPromptRecord(ev.prompt);
+      if (cleanPrompt.status !== 'pending') {
+        return {
+          ...state,
+          pendingSecretPrompts: state.pendingSecretPrompts.filter((p) => p.id !== cleanPrompt.id),
+        };
+      }
+      return {
+        ...state,
+        pendingSecretPrompts: upsertById(state.pendingSecretPrompts, cleanPrompt),
+      };
+    }
+    case 'secret_prompt.resolved': {
+      const nextPrompts = state.pendingSecretPrompts.filter((p) => p.id !== ev.promptId);
+      if (nextPrompts.length === state.pendingSecretPrompts.length) return state;
+      return {
+        ...state,
+        pendingSecretPrompts: nextPrompts,
       };
     }
     case 'approval.requested':

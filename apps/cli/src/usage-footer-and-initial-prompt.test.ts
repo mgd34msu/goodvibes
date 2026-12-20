@@ -26,7 +26,7 @@ afterEach(() => {
   }
 });
 
-function makeFakeSession(id: string, title = 'Milestone K Session'): SessionRecord {
+function makeFakeSession(id: string, title = 'Usage Footer Session'): SessionRecord {
   return {
     id,
     projectId: 'proj-k',

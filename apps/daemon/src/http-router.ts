@@ -11,6 +11,7 @@ import {
   type WsData,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
+import { MAX_HANDOFF_V2_BYTES } from './handoff-v2.ts';
 import { createAuthRouteHandlers } from './http/auth-routes.ts';
 import { createBackupRouteHandlers } from './http/backup-routes.ts';
 import {
@@ -247,6 +248,18 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     }
     const helpers = createHttpRequestHelpers(daemon, req, httpCtx);
     const { url, allowedCorsOrigin, isRelayedContext, withCors } = helpers;
+    const isMcpGatewayPath = url.pathname === '/mcp/up' || url.pathname.startsWith('/mcp/up/');
+    if (isMcpGatewayPath) {
+      return daemon.execution
+        ? daemon.execution.mcpGateway.handleGatewayRequest(req, httpCtx, helpers)
+        : Response.json({ ok: false, code: 'UNAVAILABLE', message: 'MCP upstream gateway unavailable' }, { status: 503 });
+    }
+    const isExternalProtocolPath =
+      url.pathname === '/v1/chat/completions'
+      || url.pathname === '/v1/runs'
+      || url.pathname.startsWith('/v1/runs/')
+      || url.pathname === '/a2a'
+      || url.pathname === '/.well-known/agent.json';
     const isMcpPathname =
       url.pathname === '/mcp'
       || url.pathname === '/mcp/sse'
@@ -255,7 +268,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       || url.pathname === '/api/mcp/sse'
       || url.pathname === '/api/mcp/messages';
 
-    if (req.method === 'OPTIONS' && (url.pathname === '/health' || url.pathname.startsWith('/api/') || isMcpPathname)) {
+    if (req.method === 'OPTIONS' && (url.pathname === '/health' || url.pathname.startsWith('/api/') || isMcpPathname || isExternalProtocolPath)) {
       if (!allowedCorsOrigin) {
         return new Response('Forbidden Origin', { status: 403 });
       }
@@ -266,13 +279,38 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           'Access-Control-Allow-Credentials': 'true',
           'Access-Control-Allow-Methods': isMcpPathname ? 'GET, POST, DELETE, OPTIONS' : 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
           'Access-Control-Allow-Headers': isMcpPathname
-            ? 'Authorization, Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, MCP-Protocol-Version, X-GoodVibes-Project-Id, X-GoodVibes-Workspace, X-GoodVibes-StepUp-Assertion, X-GoodVibes-Relay-Code'
+            ? 'Authorization, Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, MCP-Protocol-Version, X-GoodVibes-Project-Id, X-GoodVibes-Workspace, X-GoodVibes-Session-Id, X-GoodVibes-Additional-Workspaces, X-GoodVibes-StepUp-Assertion, X-GoodVibes-Relay-Code'
             : 'Authorization, Content-Type, X-Idempotency-Key, Last-Event-ID, X-GoodVibes-StepUp-Assertion, X-GoodVibes-Relay-Code',
           ...(isMcpPathname ? { 'Access-Control-Expose-Headers': 'Mcp-Session-Id' } : {}),
           'Access-Control-Max-Age': '600',
           Vary: 'Origin',
         },
       });
+    }
+    if (url.pathname === '/.well-known/agent.json') {
+      return daemon.externalProtocols
+        ? daemon.externalProtocols.handleAgentCard(req, httpCtx, helpers)
+        : withCors(Response.json({ ok: false, code: 'UNAVAILABLE', message: 'A2A service unavailable' }, { status: 503 }));
+    }
+    if (url.pathname === '/a2a') {
+      return daemon.externalProtocols
+        ? daemon.externalProtocols.handleA2aRpc(req, httpCtx, helpers)
+        : withCors(Response.json({ ok: false, code: 'UNAVAILABLE', message: 'A2A service unavailable' }, { status: 503 }));
+    }
+    if (url.pathname === '/v1/chat/completions') {
+      return daemon.externalProtocols
+        ? daemon.externalProtocols.handleChatCompletions(req, httpCtx, helpers)
+        : withCors(Response.json({ ok: false, code: 'UNAVAILABLE', message: 'OpenAI-compatible endpoint unavailable' }, { status: 503 }));
+    }
+    if (url.pathname === '/v1/runs' || url.pathname.startsWith('/v1/runs/')) {
+      return daemon.externalProtocols
+        ? daemon.externalProtocols.handleRuns(req, httpCtx, helpers)
+        : withCors(Response.json({ ok: false, code: 'UNAVAILABLE', message: 'Runs endpoint unavailable' }, { status: 503 }));
+    }
+    if (url.pathname.startsWith('/api/mcp/apps/')) {
+      return daemon.execution
+        ? daemon.execution.mcpGateway.handleMcpAppsHtmlRoute(req, httpCtx, helpers)
+        : withCors(Response.json({ ok: false, code: 'UNAVAILABLE', message: 'MCP Apps route unavailable' }, { status: 503 }));
     }
     if (url.pathname === '/health') {
       return withCors(Response.json({ ok: true, version: DAEMON_VERSION, cursor: sink.getCurrentSeq() }));
@@ -385,8 +423,15 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     if (pluginWebhookResp) {
       return pluginWebhookResp;
     }
-    // Never swallow unknown `/api/*` or `/mcp*` routes with SPA HTML fallback
-    if (url.pathname.startsWith('/api/') || url.pathname === '/api' || url.pathname.startsWith('/mcp')) {
+    // Never swallow unknown `/api/*`, `/mcp*`, `/v1/*`, or `/a2a*` routes with SPA HTML fallback
+    if (
+      url.pathname.startsWith('/api/')
+      || url.pathname === '/api'
+      || url.pathname.startsWith('/mcp')
+      || url.pathname.startsWith('/v1/')
+      || url.pathname === '/v1'
+      || url.pathname.startsWith('/a2a')
+    ) {
       return withCors(Response.json({ ok: false, code: 'NOT_FOUND', message: `Unknown API route: ${url.pathname}` }, { status: 404 }));
     }
     const staticResp = serveWebDistStatic(req, httpCtx, url, isRelayedContext);
@@ -400,7 +445,9 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     Bun.serve<WsData>({
       hostname: host,
       port: requestedPort,
-      maxRequestBodySize: MAX_RPC_BODY_BYTES,
+      // Allow up to MAX_HANDOFF_V2_BYTES (64 MiB) for `/api/handoff/upload`; all other routes
+      // enforce strict bounded stream reads at MAX_RPC_BODY_BYTES (2 MiB) or 16 KiB.
+      maxRequestBodySize: MAX_HANDOFF_V2_BYTES,
       fetch(req, srv) {
         const reqIp = srv.requestIP(req);
         return handleHttpRequest(req, {

@@ -13,6 +13,17 @@ export {
   type SearchSessionsAndMessagesResult,
 } from './event-sink.ts';
 export {
+  type AppendCodemodeJournalEntryInput,
+  type CodemodeJournalStore,
+  type CreateCodemodeRunInput,
+  type RecordTurnSignalInput,
+  type SaveBranchSummaryInput,
+  type SessionMessageTree,
+  type SessionTreeNode,
+  type SuspendTurnInput,
+  type SwitchSessionBranchResult,
+} from './session-tree-and-durable.ts';
+export {
   computeMigrationChecksum,
   CORE_MIGRATIONS,
   ensureSchemaMigrationsTable,
@@ -51,6 +62,7 @@ export {
   isFts5StructuralCorruptionError,
   SqliteReadWorkerClient,
   SqliteReadWorkerClosedError,
+  SqliteReadWorkerResetError,
   SqliteReadWorkerTimeoutError,
   type ReadWorkerRequest,
   type ReadWorkerResponse,

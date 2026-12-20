@@ -1162,7 +1162,7 @@ describe('mod-remote-access', () => {
       expect(svc.revokeExpiredPairingRelayCodes()).toBeGreaterThanOrEqual(1);
       expect(svc.relayCodes.verify(expiringRelayCode).valid).toBe(false);
 
-      // P1-2: QR versions 10..15 (260..515 bytes) and relay.pairing.mint with default wss://relay.goodvibes.dev/ws
+      // QR versions 10..15 (260..515 bytes) capacity checks
       for (const payloadLen of [260, 310, 360, 420, 455, 515]) {
         const qr = generatePairingQr('g'.repeat(payloadLen));
         expect(qr.svg).toContain('<svg');
@@ -1195,11 +1195,11 @@ describe('mod-remote-access', () => {
         },
       });
       try {
-        // P1-3b & P2-8 risk classes
+        // Risk classes for stepup and guidedHttps RPCs
         expect(rpcs.get('stepup.challenge.mint')?.riskClass).toBe('read');
         expect(rpcs.get('pairing.guidedHttps')?.riskClass).toBe('admin');
 
-        // P1-2: relay.pairing.mint with invalid SSRF URL leaves 0 rows in mod_relay_codes
+        // relay.pairing.mint with invalid SSRF URL leaves 0 rows in mod_relay_codes
         await expect(rpcs.get('relay.pairing.mint')!.invoke({
           deviceId: 'dev_ssrf',
           name: 'SSRF Test',
@@ -1207,7 +1207,7 @@ describe('mod-remote-access', () => {
         })).rejects.toThrow(/restricted/i);
         expect(modDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_relay_codes').get()?.c).toBe(0);
 
-        // WL-P5-D4-02: relay.pairing.mint fails closed when neither relayUrl nor defaultRelayUrl is configured
+        // relay.pairing.mint fails closed when neither relayUrl nor defaultRelayUrl is configured
         await expect(rpcs.get('relay.pairing.mint')!.invoke({
           deviceId: 'dev_default_qr',
           name: 'Unconfigured Relay QR',
@@ -1215,7 +1215,7 @@ describe('mod-remote-access', () => {
         })).rejects.toThrow(/Relay URL is not configured; set remote\.relayUrl or pass relayUrl explicitly/);
         expect(modDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_relay_codes').get()?.c).toBe(0);
 
-        // P1-2: relay.pairing.mint with explicit relayUrl succeeds with full QR!
+        // relay.pairing.mint with explicit relayUrl succeeds with full QR!
         const mintedRelay = await rpcs.get('relay.pairing.mint')!.invoke({
           deviceId: 'dev_default_qr',
           name: 'Explicit Relay QR',

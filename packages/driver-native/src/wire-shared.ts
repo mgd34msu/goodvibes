@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { AttachmentRecord, ReasoningEffort } from '@goodvibes/contracts';
 import {
@@ -1167,6 +1168,160 @@ function toPinnedBody(body: RequestInit['body']): string | Uint8Array | undefine
   throw new Error('Unsupported request body type for pinned provider transport');
 }
 
+export type ProviderResponseHeaderObserver = (headers: Headers, status: number) => void;
+
+const responseHeaderObserverStorage = new AsyncLocalStorage<ProviderResponseHeaderObserver>();
+
+/** Run an async provider call with a live HTTP response-header observer (preserves SSRF-pinned fetchImpl === fetch). */
+export function withResponseHeaderObserver<T>(
+  observer: ProviderResponseHeaderObserver,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return responseHeaderObserverStorage.run(observer, fn);
+}
+
+/** True when a user message in native history is a synthetic harness marker rather than a user turn. */
+export function isSyntheticUserMessage(m: ConversationMessage): boolean {
+  return m.content.startsWith('[Tool Loadout Update]')
+    || m.content.startsWith('[Steer]: ')
+    || m.content.startsWith('[Completion Repair]');
+}
+
+export function isCompactionHandoffContent(content: string, compactionHandoffHeader: string): boolean {
+  return content.startsWith(compactionHandoffHeader) || content.startsWith('Earlier conversation summary');
+}
+
+/** Locate the active user turn bookmark in `history` after compaction. */
+export function resolvePostCompactionTurnBookmark(
+  history: readonly ConversationMessage[],
+  turnUserMessageId: string,
+  prompt: string,
+  compactionHandoffHeader: string,
+): { readonly index: number; readonly foldedIntoHandoff: boolean } {
+  const isCompactionHandoff = (content: string): boolean => isCompactionHandoffContent(content, compactionHandoffHeader);
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const m = history[i]!;
+    if (m.role === 'user' && m.id === turnUserMessageId) {
+      return { index: i, foldedIntoHandoff: false };
+    }
+  }
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const m = history[i]!;
+    if (m.role !== 'user' || m.id !== undefined || isCompactionHandoff(m.content) || isSyntheticUserMessage(m)) continue;
+    if (m.content === prompt || (prompt === '' && m.content === '[media omitted]')) {
+      return { index: i, foldedIntoHandoff: false };
+    }
+  }
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const m = history[i]!;
+    if (m.role === 'user' && isCompactionHandoff(m.content)) {
+      return { index: i, foldedIntoHandoff: true };
+    }
+  }
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const m = history[i]!;
+    if (m.role === 'user' && !isSyntheticUserMessage(m)) {
+      return { index: i, foldedIntoHandoff: true };
+    }
+  }
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    if (history[i]!.role === 'user') {
+      return { index: i, foldedIntoHandoff: true };
+    }
+  }
+  return { index: -1, foldedIntoHandoff: false };
+}
+
+/** Race an async lifecycle hook promise against an AbortSignal without leaving unhandled rejections. */
+export async function raceHookWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+): Promise<{ readonly aborted: true } | { readonly aborted: false; readonly value: T }> {
+  void promise.catch(() => {});
+  if (signal.aborted) return { aborted: true };
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<{ readonly aborted: true }>((resolve) => {
+    onAbort = () => resolve({ aborted: true });
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  const valuePromise = promise.then((value) => ({ aborted: false as const, value }));
+  void valuePromise.catch(() => {});
+  try {
+    return await Promise.race([valuePromise, abortPromise]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+/** Hydrate persisted `NativePriorHistoryMessage[]` into live `ConversationMessage[]`. */
+export function hydratePriorHistoryInto(
+  target: ConversationMessage[],
+  priorHistory: readonly NativePriorHistoryMessage[],
+): void {
+  for (let i = 0; i < priorHistory.length; i += 1) {
+    const msg = priorHistory[i]!;
+    const preservedId = typeof msg.id === 'string' && msg.id.trim().length > 0
+      ? msg.id.trim()
+      : `hist_${i}_${randomUUID().slice(0, 8)}`;
+    const attachmentsField = msg.attachments && msg.attachments.length > 0
+      ? { attachments: msg.attachments }
+      : {};
+    if (
+      msg.role === 'assistant'
+      && msg.tools
+      && msg.tools.length > 0
+      && (!msg.toolCalls || msg.toolCalls.length === 0)
+    ) {
+      const hasFinalText = msg.content.trim().length > 0;
+      const hasAttachments = Boolean(msg.attachments && msg.attachments.length > 0);
+      const hasFinalAssistantMessage = hasFinalText || hasAttachments;
+      target.push({
+        id: hasFinalAssistantMessage ? `${preservedId}_tools` : preservedId,
+        turnMessageId: preservedId,
+        role: 'assistant',
+        content: '',
+        toolCalls: msg.tools.map((t) => ({
+          id: t.callId,
+          name: t.toolName,
+          arguments: t.arguments ?? '{}',
+        })),
+      });
+      for (const t of msg.tools) {
+        const isErr = t.status === 'error' || t.status === 'cancelled' || Boolean(t.error);
+        target.push({
+          id: `tool_${t.callId}`,
+          turnMessageId: preservedId,
+          role: 'tool',
+          toolCallId: t.callId,
+          toolName: t.toolName,
+          content: t.error ?? t.detail ?? t.label ?? '',
+          ...(isErr ? { isError: true } : {}),
+        });
+      }
+      if (hasFinalAssistantMessage) {
+        target.push({
+          id: preservedId,
+          turnMessageId: preservedId,
+          role: 'assistant',
+          content: msg.content,
+          ...attachmentsField,
+        });
+      }
+      continue;
+    }
+    target.push({
+      id: preservedId,
+      role: msg.role,
+      content: msg.content,
+      ...attachmentsField,
+      ...(msg.toolCallId !== undefined ? { toolCallId: msg.toolCallId } : {}),
+      ...(msg.toolName !== undefined ? { toolName: msg.toolName } : {}),
+      ...(msg.toolCalls && msg.toolCalls.length > 0 ? { toolCalls: msg.toolCalls } : {}),
+      ...(msg.isError !== undefined ? { isError: msg.isError } : {}),
+    });
+  }
+}
+
 export async function fetchProviderOnce(
   fetchImpl: FetchLike,
   url: string,
@@ -1204,6 +1359,14 @@ export async function fetchProviderOnce(
     });
   } else {
     resp = await fetchImpl(url, init);
+  }
+  const headerObserver = responseHeaderObserverStorage.getStore();
+  if (headerObserver) {
+    try {
+      headerObserver(resp.headers, resp.status);
+    } catch {
+      // Isolate observer callback errors
+    }
   }
   if (resp.status >= 300 && resp.status < 400) {
     await resp.body?.cancel().catch(() => {});

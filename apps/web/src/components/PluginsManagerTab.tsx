@@ -112,7 +112,6 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
   // Install bundle form
   const [installSource, setInstallSource] = useState('');
   const [installSha256, setInstallSha256] = useState('');
-  const [installKind, setInstallKind] = useState('');
   const [installRef, setInstallRef] = useState('');
 
   // Signed catalog browse form
@@ -180,8 +179,6 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         reqClient.call<{ readonly bundles?: readonly InstalledBundleEntry[] | undefined }>('plugins.bundles.list', {}),
         reqClient.call<{
           readonly records?: readonly PluginTrustRecordEntry[] | undefined;
-          readonly entries?: readonly PluginTrustRecordEntry[] | undefined;
-          readonly trust?: readonly PluginTrustRecordEntry[] | undefined;
         }>('plugins.trust.list', {}),
       ]);
       if (!isCurrentHost(reqClient, reqHostGen)) return;
@@ -199,7 +196,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       }
 
       if (trustRes.status === 'fulfilled' && trustRes.value && typeof trustRes.value === 'object') {
-        const list = trustRes.value.records ?? trustRes.value.entries ?? trustRes.value.trust ?? [];
+        const list = trustRes.value.records ?? [];
         setTrustRecords(Array.isArray(list) ? list : []);
       }
     } finally {
@@ -300,7 +297,6 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       if (!isCurrentHost(reqClient, reqHostGen)) return;
       setInstallSource('');
       setInstallSha256('');
-      setInstallKind('');
       setInstallRef('');
       onNotify('Installed bundle at quarantined untrusted tier — grant trust explicitly before activating.', 'success');
     });
@@ -332,8 +328,8 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         id,
         tier,
         ...(kind ? { kind } : {}),
-        ...(tier === 'trusted' ? { confirm: true } : {}),
-        ...(trimmedPem ? { pubkeyPem: trimmedPem } : {}),
+        ...(tier === 'trusted' ? { confirmed: true } : {}),
+        ...(trimmedPem ? { publicKeyPem: trimmedPem } : {}),
       });
       if (!isCurrentHost(reqClient, reqHostGen)) return;
       onNotify(`Set trust for "${id}" to ${tier}`, 'success');
@@ -387,7 +383,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         readonly codeVerified?: boolean | undefined;
       }>('plugins.verify', {
         id,
-        ...(trimmedPem ? { pubkeyPem: trimmedPem } : {}),
+        ...(trimmedPem ? { publicKeyPem: trimmedPem } : {}),
       });
       if (!isCurrentHost(reqClient, reqHostGen)) return;
       const valid = Boolean(res?.valid ?? res?.ok);
@@ -661,7 +657,6 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
             void handleInstallBundle({
               source: installSource,
               sha256: installSha256,
-              kind: installKind || undefined,
               ref: installRef || undefined,
             });
           }}

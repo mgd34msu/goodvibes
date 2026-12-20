@@ -597,10 +597,14 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       // Enforce managed policy plugins.allowed allowlist against the unpacked manifest ID/kind BEFORE writing to disk
       assertThirdPartyPolicyAllows('plugins.bundles.install', unpacked.manifest.id, unpacked.manifest.kind);
 
-      // Verify Ed25519 manifest signature when requested or when publicKeyPem is provided
+      // Verify Ed25519 manifest signature when requested, when catalog pins manifestPubkeyFingerprint, or when publicKeyPem is provided
       let manifestSignatureVerified = false;
-      if (p.requireManifestSignature === true && !p.publicKeyPem) {
-        throw new Error('publicKeyPem is required when requireManifestSignature is true.');
+      if ((p.requireManifestSignature === true || expectedManifestPubkeyFingerprint !== undefined) && !p.publicKeyPem) {
+        throw new Error(
+          expectedManifestPubkeyFingerprint !== undefined
+            ? `publicKeyPem is required because the signed catalog pins manifestPubkeyFingerprint (${expectedManifestPubkeyFingerprint}).`
+            : 'publicKeyPem is required when requireManifestSignature is true.',
+        );
       }
       if (p.publicKeyPem) {
         if (expectedManifestPubkeyFingerprint !== undefined) {

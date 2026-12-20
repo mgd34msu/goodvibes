@@ -410,8 +410,9 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
             authorize: async ({ method, path, headers, canonicalHeaders, requestContext }) => {
               const resolved = await resolveRelayedAuth(headers, canonicalHeaders, requestContext);
               if (!resolved) return null;
-              if (path.startsWith('/api/rpc/')) {
-                const methodName = path.slice('/api/rpc/'.length);
+              const pathnameOnly = path.split('?')[0] ?? path;
+              if (pathnameOnly.startsWith('/api/rpc/')) {
+                const methodName = pathnameOnly.slice('/api/rpc/'.length);
                 let rpcParams: unknown;
                 const rawBody = relayRequestBodyStorage.getStore();
                 if (rawBody && rawBody.byteLength > 0) {
@@ -443,11 +444,14 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
                 }
                 return null;
               }
+              if (pathnameOnly === '/mcp/up' || pathnameOnly.startsWith('/mcp/up/')) {
+                return 'Forbidden: upstream MCP gateway is strictly loopback-only and forbidden over relay';
+              }
               if (resolved.principal.sessionId) {
-                if (path === '/api/preview/http' || path === '/api/preview/tunnel') {
+                if (pathnameOnly === '/api/preview/http' || pathnameOnly === '/api/preview/tunnel') {
                   return `Forbidden: continuation token scoped to session "${resolved.principal.sessionId}" cannot access preview endpoints`;
                 }
-                const sessionPathMatch = /^\/api\/sessions\/([^/]+)/.exec(path);
+                const sessionPathMatch = /^\/api\/sessions\/([^/]+)/.exec(pathnameOnly);
                 if (sessionPathMatch) {
                   try {
                     const requestedSid = decodeURIComponent(sessionPathMatch[1]!);
@@ -460,18 +464,17 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
                 }
               }
               if (
-                path === '/mcp'
-                || path === '/mcp/sse'
-                || path === '/mcp/messages'
-                || path === '/api/mcp'
-                || path === '/api/mcp/sse'
-                || path === '/api/mcp/messages'
+                pathnameOnly === '/mcp'
+                || pathnameOnly === '/mcp/sse'
+                || pathnameOnly === '/mcp/messages'
+                || pathnameOnly === '/api/mcp'
+                || pathnameOnly === '/api/mcp/sse'
+                || pathnameOnly === '/api/mcp/messages'
               ) {
                 if (resolved.principal.kind !== 'owner') {
                   return 'Forbidden: MCP operator endpoint requires owner authentication';
                 }
               }
-              const pathnameOnly = path.split('?')[0] ?? path;
               if (pathnameOnly === '/api/backup/import' || pathnameOnly.startsWith('/api/backup/import/')) {
                 return 'Forbidden: backup import is strictly offline and cannot be invoked remotely';
               }

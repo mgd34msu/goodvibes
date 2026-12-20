@@ -13,6 +13,30 @@ const MOD_SKILLS_V1_DDL = `
   );
 `;
 
+const MOD_SKILLS_V2_PROPOSALS_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_skill_proposals (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    body TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'proposed',
+    source_session_id TEXT NOT NULL,
+    source_turn_id TEXT,
+    source_exposed INTEGER NOT NULL DEFAULT 0,
+    source_tainted INTEGER NOT NULL DEFAULT 0,
+    requires_owner_review INTEGER NOT NULL DEFAULT 1,
+    promoted_skill_id TEXT,
+    reviewed_by TEXT,
+    review_reason TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_skill_proposals_status
+    ON mod_skill_proposals(status, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_skill_proposals_session
+    ON mod_skill_proposals(source_session_id, created_at DESC);
+`;
+
 const SKILL_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
   ['root_dir', 'TEXT'],
   ['source_tier', 'TEXT'],
@@ -35,6 +59,14 @@ export const MOD_SKILLS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       for (const [col, def] of SKILL_ADDITIVE_COLS) {
         if (!cols.has(col)) db.exec(`ALTER TABLE mod_skills ADD COLUMN ${col} ${def}`);
       }
+    },
+  },
+  {
+    version: 2,
+    name: 'mod_skills_v2_skill_proposals',
+    checksumSource: MOD_SKILLS_V2_PROPOSALS_DDL,
+    up(db: Database): void {
+      db.exec(MOD_SKILLS_V2_PROPOSALS_DDL);
     },
   },
 ];

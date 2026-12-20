@@ -20,7 +20,7 @@ import {
   LOCAL_BOOTSTRAP_HEADER,
   type HttpRequestContext,
 } from './loopback-uid.ts';
-import type { HttpRequestHelpers, HttpRouterState } from './shared.ts';
+import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers, type HttpRouterState } from './shared.ts';
 
 const PairRedeemSchema = z.object({
   code: z.string().trim().min(4).max(128),
@@ -455,7 +455,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
     if (req.signal.aborted) {
       return withCors(new Response('Client Closed Request', { status: 499 }));
     }
-    return req.text().then(
+    return readBoundedRequestText(req, 16 * 1024).then(
       (rawText) => {
         if (req.signal.aborted) {
           return withCors(new Response('Client Closed Request', { status: 499 }));
@@ -499,7 +499,11 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
           return withCors(Response.json({ ok: false, code: 'PAIRING_FAILED', message: err instanceof Error ? err.message : String(err) }, { status: 401 }));
         }
       },
-      () => {
+      (err) => {
+        if (err instanceof BodyTooLargeError) {
+          recordPairFailure(rateBucket, clockNow());
+          return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413 }));
+        }
         if (req.signal.aborted) {
           return withCors(new Response('Client Closed Request', { status: 499 }));
         }

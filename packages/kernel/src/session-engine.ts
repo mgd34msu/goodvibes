@@ -655,10 +655,8 @@ export class SessionEngine {
     }
     this.clearStreamScrubbersForSession(sessionId);
     this.sink.flushStreamingDeltas();
-    for (const m of this.sink.listMessages(sessionId)) {
-      if (m.deliveryState === 'streaming') {
-        this.scrubPersistedStreamArtifacts(sessionId, m.turnId ?? '', m.id, false);
-      }
+    for (const m of this.sink.listStreamingMessages(sessionId)) {
+      this.scrubPersistedStreamArtifacts(sessionId, m.turnId ?? '', m.id, false);
     }
     this.sink.commit([{ event: { type: 'session.deleted', sessionId }, sessionId }]);
   }
@@ -685,8 +683,8 @@ export class SessionEngine {
     const trimmed = content.trim();
     if (!trimmed) throw new Error('Message content cannot be empty');
 
-    // If a turn is currently running or the session is paused, atomically enqueue — visible to EVERY client immediately.
-    if (session.status === 'running' || session.status === 'waiting_approval' || this.isSessionPaused?.(sessionId)) {
+    // If a turn is running, suspended, or the session is paused, atomically enqueue — visible to EVERY client immediately.
+    if (session.status === 'running' || session.status === 'waiting_approval' || session.status === 'suspended' || this.isSessionPaused?.(sessionId)) {
       const existingQueue = this.sink.listQueued(sessionId);
       const item: QueuedMessageRecord = {
         id: randomUUID(),
@@ -763,22 +761,25 @@ export class SessionEngine {
 
   cancelTurn(sessionId: string): boolean {
     const session = this.sink.getSession(sessionId);
-    if (!session || !session.activeTurnId) return false;
+    if (!session) return false;
+    if (session.status === 'suspended' && !session.activeTurnId) {
+      this.sink.cancelActiveSuspensions(sessionId);
+      this.drainNextQueuedTurn(sessionId);
+      return true;
+    }
+    if (!session.activeTurnId) return false;
     const active = this.activeAbortControllers.get(sessionId);
     if (active) {
       active.controller.abort();
       this.denyPendingApprovalsForTurn(sessionId, active.turnId, 'Turn cancelled before approval');
       return true;
     }
-    // If no live controller exists (e.g. recovered orphan turn), settle immediately.
-    const msgs = this.sink.listMessages(sessionId);
-    const assistant = msgs.findLast((m) => m.turnId === session.activeTurnId && m.role === 'assistant');
-    if (assistant) {
-      this.flushStreamScrubbers(sessionId, session.activeTurnId, assistant.id, true);
-    }
-    const refreshed = assistant
-      ? this.sink.listMessages(sessionId).find((m) => m.id === assistant.id)
-      : undefined;
+    // If no live controller exists (e.g. recovered orphan turn), settle immediately across all branches.
+    const assistant = this.sink.listStreamingMessages(sessionId).findLast(
+      (m) => m.turnId === session.activeTurnId && m.role === 'assistant',
+    );
+    if (assistant) this.flushStreamScrubbers(sessionId, session.activeTurnId, assistant.id, true);
+    const refreshed = assistant ? this.sink.getMessage(assistant.id) : undefined;
     this.settleTurnCancelled(sessionId, session.activeTurnId, assistant?.id ?? randomUUID(), refreshed?.content ?? assistant?.content ?? '');
     return true;
   }
@@ -799,10 +800,14 @@ export class SessionEngine {
     const userMessageId = dequeuedItemId ?? randomUUID();
     const assistantMessageId = randomUUID();
     const resolvedAttachments = attachments ?? (dequeuedItemId ? this.sink.getQueuedAttachments(dequeuedItemId) : undefined);
+    const activeLeaf = session.activeLeafId ? this.sink.getMessage(session.activeLeafId) : undefined;
+    const activeBranchId = activeLeaf?.branchId;
     const userMessage: MessageRecord = {
       id: userMessageId,
       sessionId: session.id,
       turnId,
+      ...(session.activeLeafId ? { parentId: session.activeLeafId } : {}),
+      ...(activeBranchId ? { branchId: activeBranchId } : {}),
       role: 'user',
       content,
       driverId: session.driverId,
@@ -825,6 +830,7 @@ export class SessionEngine {
           userMessageId,
           assistantMessageId,
           driverId: session.driverId,
+          ...(activeBranchId ? { branchId: activeBranchId } : {}),
         },
         sessionId: session.id,
       },
@@ -1130,10 +1136,8 @@ export class SessionEngine {
       }
     }
     if (emitUpsert && (contentScrubbed || thinkingScrubbed || streamRedacted)) {
-      const refreshed = this.sink.listMessages(sessionId).find((m) => m.id === assistantMessageId);
-      if (refreshed) {
-        this.sink.commit([{ event: { type: 'message.upserted', message: refreshed }, sessionId }]);
-      }
+      const refreshed = this.sink.getMessage(assistantMessageId);
+      if (refreshed) this.sink.commit([{ event: { type: 'message.upserted', message: refreshed }, sessionId }]);
     }
   }
 
@@ -1957,9 +1961,7 @@ export class SessionEngine {
     let anchorIdx = srcMessages.length - 1;
     if (options?.upToMessageId !== undefined) {
       anchorIdx = srcMessages.findIndex((m) => m.id === options.upToMessageId);
-      if (anchorIdx === -1) {
-        throw new Error(`Anchor message not found in session ${sourceSessionId}: ${options.upToMessageId}`);
-      }
+      if (anchorIdx === -1) throw new Error(`Anchor message not found in session ${sourceSessionId}: ${options.upToMessageId}`);
     }
     const resolvedWorktreePath = options?.worktreePath !== undefined ? options.worktreePath.trim() : src.worktreePath;
     const resolvedBranchName = options?.branchName !== undefined ? options.branchName.trim() : src.branchName;
@@ -1973,29 +1975,39 @@ export class SessionEngine {
       ...(resolvedBranchName ? { branchName: resolvedBranchName } : {}),
     });
     const extraSecrets = this.secretValuesProvider?.();
+    const idMap = new Map<string, string>();
     const copied: MessageRecord[] = [];
     for (let i = 0; i <= anchorIdx; i += 1) {
       const m = srcMessages[i]!;
+      const newId = randomUUID();
+      idMap.set(m.id, newId);
+      const remappedParentId = m.parentId ? idMap.get(m.parentId) : undefined;
+      const { parentId: _oldParent, ...rest } = m;
       copied.push({
-        ...m,
-        id: randomUUID(),
+        ...rest,
+        id: newId,
         sessionId: forked.id,
+        ...(remappedParentId ? { parentId: remappedParentId } : {}),
         content: redactLocalText(m.content, extraSecrets),
         ...(m.thinking !== undefined ? { thinking: redactLocalText(m.thinking, extraSecrets) } : {}),
         deliveryState: m.deliveryState === 'streaming' ? 'cancelled' : m.deliveryState,
       });
     }
+    const forkedResult: SessionRecord = src.activeLeafId && copied.length > 0
+      ? { ...forked, activeLeafId: copied[copied.length - 1]!.id }
+      : forked;
     if (copied.length > 0) {
-      this.sink.commit(copied.map((message) => ({ event: { type: 'message.upserted' as const, message }, sessionId: forked.id })));
+      const forkEvents: Array<{ readonly event: Parameters<EventSink['commit']>[0][number]['event']; readonly sessionId: string }> =
+        copied.map((message) => ({ event: { type: 'message.upserted' as const, message }, sessionId: forked.id }));
+      if (forkedResult.activeLeafId) forkEvents.push({ event: { type: 'session.updated', session: forkedResult }, sessionId: forked.id });
+      this.sink.commit(forkEvents);
     }
     // Propagate untrusted-content exposure, retained taint ledger, AND security sessionOverrides (including monotonic turnInputParty pin & permissionMode)
     const srcOverrides = this.getSessionOverrides(sourceSessionId);
-    if (srcOverrides && Object.keys(srcOverrides).length > 0) {
-      this.setSessionOverrides(forked.id, srcOverrides);
-    }
+    if (srcOverrides && Object.keys(srcOverrides).length > 0) this.setSessionOverrides(forked.id, srcOverrides);
     this.policy.exposure.inherit(sourceSessionId, forked.id);
     this.policy.taintLedger.inherit(sourceSessionId, forked.id);
-    return forked;
+    return forkedResult;
   }
 
   recordCheckpoint(checkpoint: CheckpointRecord): void {
@@ -2269,12 +2281,9 @@ export class SessionEngine {
       const afterExec = this.sink.getSession(sessionId);
       if (afterExec && afterExec.status !== 'closed' && afterExec.activeTurnId === turnId) {
         this.flushStreamScrubbers(sessionId, turnId, assistantMessageId, true);
-        const accumulated = this.sink.listMessages(sessionId).find((m) => m.id === assistantMessageId)?.content ?? '';
-        if (controller.signal.aborted) {
-          this.settleTurnCancelled(sessionId, turnId, assistantMessageId, accumulated);
-        } else {
-          this.settleTurnCompleted(sessionId, turnId, assistantMessageId, accumulated);
-        }
+        const accumulated = this.sink.getMessage(assistantMessageId)?.content ?? '';
+        if (controller.signal.aborted) this.settleTurnCancelled(sessionId, turnId, assistantMessageId, accumulated);
+        else this.settleTurnCompleted(sessionId, turnId, assistantMessageId, accumulated);
       }
       this.sink.markOutboxDone(row.id);
     } catch (error) {
@@ -2286,7 +2295,7 @@ export class SessionEngine {
       if (controller.signal.aborted || !current || current.status === 'closed' || current.activeTurnId !== turnId) {
         if (controller.signal.aborted && current && current.status !== 'closed' && current.activeTurnId === turnId) {
           this.flushStreamScrubbers(sessionId, turnId, assistantMessageId, true);
-          const partial = this.sink.listMessages(sessionId).find((m) => m.id === assistantMessageId)?.content ?? '';
+          const partial = this.sink.getMessage(assistantMessageId)?.content ?? '';
           this.settleTurnCancelled(sessionId, turnId, assistantMessageId, partial);
         }
         this.sink.markOutboxDone(row.id);
@@ -2317,15 +2326,9 @@ export class SessionEngine {
     } finally {
       this.clearStreamScrubbersForTurn(sessionId, turnId);
       this.clearToolMetaForTurn(sessionId, turnId);
-      if (this.activeAbortControllers.get(sessionId)?.controller === controller) {
-        this.activeAbortControllers.delete(sessionId);
-      }
+      if (this.activeAbortControllers.get(sessionId)?.controller === controller) this.activeAbortControllers.delete(sessionId);
       if (!controller.signal.aborted) {
-        try {
-          controller.abort();
-        } catch {
-          // ignore abort listener errors
-        }
+        try { controller.abort(); } catch { /* ignore abort listener errors */ }
       }
     }
   }
@@ -2334,11 +2337,6 @@ export class SessionEngine {
 function isTransientEffectError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   if ('retryable' in error && (error as { retryable?: unknown }).retryable === true) return true;
-  const code = 'code' in error && typeof (error as { code?: unknown }).code === 'string'
-    ? (error as { code: string }).code
-    : '';
-  if (code === 'SQLITE_BUSY' || code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'EAGAIN') {
-    return true;
-  }
-  return false;
+  const code = 'code' in error && typeof (error as { code?: unknown }).code === 'string' ? (error as { code: string }).code : '';
+  return code === 'SQLITE_BUSY' || code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'EAGAIN';
 }

@@ -1,0 +1,232 @@
+import { useEffect, useRef, useState } from 'react';
+import { KeyRound, ShieldAlert, X } from 'lucide-react';
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { OneUseSecretPromptRecord } from '@goodvibes/contracts';
+import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
+
+export interface SecretPromptModalProps {
+  readonly prompt: OneUseSecretPromptRecord;
+  readonly client: GoodVibesClient | null;
+  readonly onNotify?: ((msg: string, tone?: 'info' | 'success' | 'error') => void) | undefined;
+  readonly onResolved?: ((status: 'submitted' | 'cancelled') => void) | undefined;
+}
+
+/**
+ * Masked modal for one-use `secret_prompt.requested` events.
+ * - Strictly keeps entered secret text in ephemeral React component state only
+ *   (NEVER writes to localStorage, sessionStorage, URL, or DOM attributes).
+ * - Optional "Save to Vault" checkbox passes explicit `'daemon-needed'` scope literal.
+ */
+export function SecretPromptModal(props: SecretPromptModalProps) {
+  const { prompt, client, onNotify, onResolved } = props;
+  const [secretValue, setSecretValue] = useState('');
+  const [saveToVault, setSaveToVault] = useState(false);
+  const [vaultKey, setVaultKey] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [errorText, setErrorText] = useState<string | null>(null);
+
+  const portalTarget = useModalPortalTarget();
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  // Clear in-memory value whenever prompt identity changes or modal unmounts
+  useEffect(() => {
+    setSecretValue('');
+    setSaveToVault(false);
+    setVaultKey('');
+    setErrorText(null);
+    return () => {
+      setSecretValue('');
+    };
+  }, [prompt.id]);
+
+  const handleCancel = async (): Promise<void> => {
+    if (submitting) return;
+    setSubmitting(true);
+    setSecretValue('');
+    setErrorText(null);
+    try {
+      if (client) {
+        await client.call('secretPrompt.cancel', {
+          promptId: prompt.id,
+        });
+      }
+      onNotify?.(`Cancelled secret prompt "${prompt.label}"`, 'info');
+      onResolved?.('cancelled');
+    } catch (err) {
+      const msg = errMsg(err);
+      setErrorText(msg);
+      onNotify?.(msg, 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  useModalFocusTrap({
+    open: true,
+    backdropRef,
+    dialogRef,
+    portalTarget,
+    layer: 'stepup',
+    onEscape: () => {
+      void handleCancel();
+    },
+  });
+
+  const handleSubmit = async (): Promise<void> => {
+    if (!client || submitting || !secretValue) return;
+    if (saveToVault && !vaultKey.trim()) {
+      setErrorText('Enter a vault key name when "Save to Vault" is enabled.');
+      return;
+    }
+    setSubmitting(true);
+    setErrorText(null);
+    const valueToSend = secretValue;
+    // Immediately clear local state before awaiting network round-trip
+    setSecretValue('');
+    try {
+      await client.call('secretPrompt.submit', {
+        promptId: prompt.id,
+        value: valueToSend,
+        ...(saveToVault
+          ? {
+              saveToVaultKey: vaultKey.trim(),
+              saveToVaultScope: 'daemon-needed' as const,
+            }
+          : {}),
+      });
+      onNotify?.(`Submitted one-use secret for "${prompt.label}"`, 'success');
+      onResolved?.('submitted');
+    } catch (err) {
+      const msg = errMsg(err);
+      setErrorText(msg);
+      onNotify?.(msg, 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return renderInModalPortal(
+    <div
+      ref={backdropRef}
+      className="gv-modal-backdrop"
+      data-testid="secret-prompt-modal"
+      role="presentation"
+    >
+      <div
+        ref={dialogRef}
+        className="gv-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="gv-secret-prompt-title"
+        style={{ maxWidth: 460 }}
+      >
+        <div className="gv-modal-header">
+          <strong id="gv-secret-prompt-title" className="gv-row" style={{ gap: 6 }}>
+            <KeyRound size={15} /> One-Use Secret Required
+          </strong>
+          <button
+            type="button"
+            className="gv-icon-btn"
+            aria-label="Cancel secret prompt"
+            disabled={submitting}
+            onClick={() => void handleCancel()}
+          >
+            <X size={15} />
+          </button>
+        </div>
+
+        <div className="gv-modal-body gv-dest-stack" style={{ gap: 10 }}>
+          <div>
+            <div style={{ fontWeight: 600 }}>{prompt.label}</div>
+            {prompt.description && (
+              <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>{prompt.description}</div>
+            )}
+          </div>
+
+          <div className="gv-row-wrap" style={{ gap: 6, fontSize: 11 }}>
+            <span className="gv-pill">session: {prompt.sessionId}</span>
+            {prompt.allowedToolName && <span className="gv-pill">tool: {prompt.allowedToolName}</span>}
+            {prompt.allowedHost && <span className="gv-pill">host: {prompt.allowedHost}</span>}
+          </div>
+
+          <div className="gv-muted" style={{ fontSize: 11 }}>
+            <ShieldAlert size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+            Kept strictly in daemon memory as a single-use <code>secret-ref:</code> handle. Never persisted to transcripts or browser storage.
+          </div>
+
+          <label className="gv-dest-stack" style={{ gap: 4, fontSize: 12 }}>
+            <span>Secret Value</span>
+            <input
+              type="password"
+              className="gv-input"
+              aria-label={`Secret value for ${prompt.label}`}
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="Enter secret value..."
+              value={secretValue}
+              disabled={submitting}
+              onChange={(e) => setSecretValue(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && secretValue && !submitting) {
+                  e.preventDefault();
+                  void handleSubmit();
+                }
+              }}
+            />
+          </label>
+
+          <label className="gv-row" style={{ gap: 6, fontSize: 12 }}>
+            <input
+              type="checkbox"
+              checked={saveToVault}
+              disabled={submitting}
+              onChange={(e) => setSaveToVault(e.target.checked)}
+            />
+            <span>Save to Vault (scope: <code>daemon-needed</code>)</span>
+          </label>
+
+          {saveToVault && (
+            <input
+              type="text"
+              className="gv-input gv-mono"
+              aria-label="Vault key name"
+              autoComplete="off"
+              placeholder="Vault key (e.g. mcp.my_server.token)"
+              value={vaultKey}
+              disabled={submitting}
+              onChange={(e) => setVaultKey(e.target.value)}
+            />
+          )}
+
+          {errorText && (
+            <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
+              {errorText}
+            </div>
+          )}
+        </div>
+
+        <div className="gv-modal-footer gv-row" style={{ justifyContent: 'flex-end', gap: 8 }}>
+          <button
+            type="button"
+            className="gv-btn"
+            disabled={submitting}
+            onClick={() => void handleCancel()}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="gv-btn gv-btn-accent"
+            disabled={!client || submitting || !secretValue}
+            onClick={() => void handleSubmit()}
+          >
+            {submitting ? 'Submitting…' : 'Submit Once'}
+          </button>
+        </div>
+      </div>
+    </div>,
+    portalTarget,
+  );
+}

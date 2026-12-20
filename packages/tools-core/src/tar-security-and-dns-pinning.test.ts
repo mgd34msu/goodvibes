@@ -53,7 +53,7 @@ const VALID_BUNDLE_MANIFEST = JSON.stringify({
   id: 'r6-test-bundle',
   name: 'R6 Test Bundle',
   version: '1.0.0',
-  description: 'Milestone E R6 regression test bundle',
+  description: 'Tar security and DNS pinning regression test bundle',
   kind: 'plugin',
   author: 'goodvibes-tests',
   capabilities: {

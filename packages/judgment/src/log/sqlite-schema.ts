@@ -1,4 +1,16 @@
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
+import { dirname } from 'node:path';
 import type { Database } from 'bun:sqlite';
 
 /**
@@ -136,16 +148,76 @@ export type Params = Readonly<Record<string, SqlValue>>;
 /** Every row one statement yields. */
 export const rowsOf = <T>(db: Database, sql: string, params: Params = {}): T[] => db.query(sql).all(params) as T[];
 
+function isFileBackedPath(path: string): boolean {
+  return path !== ':memory:' && path !== '';
+}
+
+function assertNoSymlinkForSqlitePaths(dbPath: string): void {
+  for (const candidate of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refused to open decision log "${candidate}": symbolic links are not allowed.`);
+    }
+    if (!st.isFile()) {
+      throw new Error(`Refused to open decision log "${candidate}": path is not a regular file.`);
+    }
+  }
+}
+
+function chmodPrivateSqliteFile(filePath: string): void {
+  if (process.platform === 'win32' || !existsSync(filePath)) return;
+  if (fsConstants.O_NOFOLLOW !== undefined) {
+    try {
+      const fd = openSync(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0));
+      try {
+        if (fstatSync(fd).isFile()) {
+          fchmodSync(fd, 0o600);
+        }
+      } finally {
+        closeSync(fd);
+      }
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ELOOP' || code === 'EMLINK' || code === 'ENOENT' || code === 'ENXIO') return;
+    }
+  }
+  try {
+    const st = lstatSync(filePath);
+    if (!st.isSymbolicLink() && st.isFile()) {
+      chmodSync(filePath, 0o600);
+    }
+  } catch {
+    // Ignore on filesystems without POSIX chmod
+  }
+}
+
+function chmodPrivateSqliteFiles(dbPath: string): void {
+  for (const candidate of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+    chmodPrivateSqliteFile(candidate);
+  }
+}
+
 /**
  * A second connection to an opened log, at synchronous FULL, for the writes
  * that must be on disk when they return. A log in memory has one connection.
  */
 export function openSyncedWriter(path: string, opened: Database): Database {
-  if (path === ':memory:' || path === '') return opened;
+  if (!isFileBackedPath(path)) return opened;
+  assertNoSymlinkForSqlitePaths(path);
   const db = new (bunDatabase())(path, { strict: true });
   try {
+    db.exec('PRAGMA trusted_schema = OFF;');
     db.exec('PRAGMA busy_timeout = 1000;');
     db.exec('PRAGMA synchronous = FULL;');
+    chmodPrivateSqliteFiles(path);
     return db;
   } catch (error) {
     db.close();
@@ -155,11 +227,20 @@ export function openSyncedWriter(path: string, opened: Database): Database {
 
 /** Opens the log file. A file with no tables yet is new and gets the schema; any other file must carry this schema version. */
 export function openLog(path: string): Database {
+  const fileBacked = isFileBackedPath(path);
+  if (fileBacked) {
+    assertNoSymlinkForSqlitePaths(path);
+    const parent = dirname(path);
+    if (parent && !existsSync(parent)) {
+      mkdirSync(parent, { recursive: true, mode: 0o700 });
+    }
+  }
   const Ctor = bunDatabase();
   const db = new Ctor(path, { create: true, strict: true });
   // The daemon and TUI share the project log. Brief concurrent writes must
   // wait for one another instead of discarding an otherwise valid judgment.
   try {
+    db.exec('PRAGMA trusted_schema = OFF;');
     db.exec('PRAGMA busy_timeout = 1000;');
     // A new file frees the pages pruning empties a batch at a time (PRAGMA incremental_vacuum), so space comes
     // back without a whole-file rewrite. It takes effect only before the first table exists; on an older file it
@@ -192,6 +273,9 @@ export function openLog(path: string): Database {
         throw new RangeError(`decision log ${path} has schema version ${version}; this build writes version ${SCHEMA_VERSION}. Open it with the build that wrote it, or move the file aside to start a new log.`);
       }
     }).immediate();
+    if (fileBacked) {
+      chmodPrivateSqliteFiles(path);
+    }
     return db;
   } catch (error) {
     db.close();

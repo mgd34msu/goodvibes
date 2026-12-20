@@ -1041,6 +1041,10 @@ export function createDaemonChannelBridge(deps: {
         }
         fleet.pruneBySessionId(ev.sessionId);
         fleet.syncFromEvent(ev);
+        try { sink.db.query('DELETE FROM channel_session_bindings WHERE session_id = ?').run(ev.sessionId); } catch { /* ignore */ }
+        try { sink.db.query('DELETE FROM daemon_workflow_run_sessions WHERE session_id = ?').run(ev.sessionId); } catch { /* ignore */ }
+        try { sink.db.query('UPDATE rooms SET session_id = NULL WHERE session_id = ?').run(ev.sessionId); } catch { /* ignore */ }
+        try { sink.db.query('UPDATE room_participants SET session_id = NULL WHERE session_id = ?').run(ev.sessionId); } catch { /* ignore */ }
         return;
       }
       if (ev.type === 'approval.requested') {

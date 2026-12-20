@@ -338,6 +338,7 @@ export function PluginPageView(props: PluginPageViewProps) {
           <Suspense fallback={<div className="gv-card gv-muted">Loading plugin renderer…</div>}>
             <PluginPanelRenderer
               panel={renderedPanel}
+              client={client}
               httpBaseUrl={httpBaseUrl}
               invokingActionId={invokingActionId}
               onInvokeAction={invokePanelAction}

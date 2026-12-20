@@ -1,4 +1,4 @@
-import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { loadManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
 import {
@@ -16,7 +16,6 @@ import {
   installVerifiedBundle,
   listInstalledBundles,
   MAX_MARKETPLACE_INDEX_BYTES,
-  parseMarketplaceIndex,
   type PinnedBundleSource,
   planBundleActivation,
   PLUGIN_NAME_RE,
@@ -39,6 +38,7 @@ import {
   formatStructuredPanelWidgetsText,
   validatePluginDirectoryBundleAndLimits,
 } from './plugin-build.ts';
+import { readRegularFileBounded, verifyCliMarketplaceCatalog } from './plugin-catalog-policy.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import type { SlashCommandContext } from './commands.ts';
 
@@ -139,36 +139,6 @@ function positionalArgs(args: readonly string[], valueFlags: ReadonlySet<string>
   return out;
 }
 
-/** Read a local regular file using `O_NONBLOCK` + `fstat` so FIFOs/pipes/directories never hang the CLI. */
-function readRegularFileBounded(absPath: string, maxBytes: number): string {
-  const openFlags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
-  const fd = openSync(absPath, openFlags);
-  try {
-    const st = fstatSync(fd);
-    if (!st.isFile()) {
-      throw new Error(`Path "${sanitizeDisplayText(absPath)}" is not a regular file`);
-    }
-    if (st.size > maxBytes) {
-      throw new Error(`File exceeded ${maxBytes} byte limit`);
-    }
-    const chunks: Buffer[] = [];
-    const buf = Buffer.allocUnsafe(Math.min(65536, maxBytes + 1));
-    let total = 0;
-    while (true) {
-      const n = readSync(fd, buf, 0, buf.length, null);
-      if (n <= 0) break;
-      total += n;
-      if (total > maxBytes) {
-        throw new Error(`File exceeded ${maxBytes} byte limit`);
-      }
-      chunks.push(Buffer.from(buf.subarray(0, n)));
-    }
-    return Buffer.concat(chunks).toString('utf8');
-  } finally {
-    closeSync(fd);
-  }
-}
-
 const VALUE_FLAGS = new Set([
   '--sha256',
   '--ref',
@@ -181,6 +151,8 @@ const VALUE_FLAGS = new Set([
   '--key',
   '--pubkey',
   '--trust-tier',
+  '--trusted-publisher',
+  '--min-sequence',
   '--width',
   '--height',
 ]);
@@ -464,6 +436,21 @@ export async function handlePluginSubcommand(input: {
     }
     return null;
   };
+
+  const resolveCatalogVerifyOptions = (
+    flagArgs: readonly string[],
+    rawParsed: unknown,
+    recordSequenceFloor: boolean,
+  ) => verifyCliMarketplaceCatalog({
+    flagArgs,
+    rawParsed,
+    ecosystemDir,
+    managedPolicy,
+    valueFlags: VALUE_FLAGS,
+    readFlag,
+    readBooleanFlag,
+    recordSequenceFloor,
+  });
 
   const hasDaemonRpc = Boolean(input.withDaemonRpc || input.callDaemonRpc);
   const runDaemonSession = async <T>(
@@ -829,7 +816,12 @@ export async function handlePluginSubcommand(input: {
           const abs = resolve(cwd, target);
           rawText = readRegularFileBounded(abs, MAX_MARKETPLACE_INDEX_BYTES);
         }
-        const index = parseMarketplaceIndex(JSON.parse(rawText));
+        const rawParsed = JSON.parse(rawText) as unknown;
+        const verifiedCatalog = resolveCatalogVerifyOptions(subRest, rawParsed, true);
+        if (!verifiedCatalog.ok) {
+          return emitError(verifiedCatalog.error, verifiedCatalog.exitCode, verifiedCatalog.code);
+        }
+        const index = verifiedCatalog.index;
         const lines =
           index.bundles.length === 0
             ? 'Marketplace index contains 0 bundles.\n'
@@ -1096,9 +1088,13 @@ export async function handlePluginSubcommand(input: {
     }
     try {
       if (indexPath) {
-        const raw = JSON.parse(readRegularFileBounded(resolve(cwd, indexPath), MAX_MARKETPLACE_INDEX_BYTES));
-        const parsed = parseMarketplaceIndex(raw);
-        emit({ ok: true, kind: 'index', bundleCount: parsed.bundles.length }, `Valid marketplace index (${parsed.bundles.length} bundles).\n`);
+        const raw = JSON.parse(readRegularFileBounded(resolve(cwd, indexPath), MAX_MARKETPLACE_INDEX_BYTES)) as unknown;
+        const verifiedCatalog = resolveCatalogVerifyOptions(rest, raw, false);
+        if (!verifiedCatalog.ok) {
+          return emitError(verifiedCatalog.error, verifiedCatalog.exitCode, verifiedCatalog.code);
+        }
+        const parsed = verifiedCatalog.index;
+        emit({ ok: true, kind: 'index', version: parsed.version, bundleCount: parsed.bundles.length }, `Valid marketplace index (${parsed.bundles.length} bundles).\n`);
         return 0;
       }
 

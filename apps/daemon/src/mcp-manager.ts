@@ -5,6 +5,7 @@ import type { DriverMcpServerSpec, DriverSession } from '@goodvibes/driver-core'
 import { ensurePrivateSafeTmpCwd } from '@goodvibes/sandbox';
 import { isUnresolvedSecretRefValue, type EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
+  containsOneUseSecretRef,
   containsSecretReference,
   createMcpAutonomousElicitationHandler,
   mcpElicitationGateToolName,
@@ -49,6 +50,9 @@ const PLAIN_HTTP_URL_RE = /^https?:\/\//i;
 export function valueContainsMcpSecretRef(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed) return false;
+  if (containsOneUseSecretRef(trimmed)) {
+    return true;
+  }
   if (containsSecretReference(trimmed)) {
     return true;
   }
@@ -56,6 +60,32 @@ export function valueContainsMcpSecretRef(value: string): boolean {
     return true;
   }
   return MCP_SECRET_REF_VALUE_RE.test(trimmed);
+}
+
+const VAULT_REF_EXTRACT_RE = /(?:goodvibes:\/\/secrets\/(?:goodvibes\/)?|secret:\/\/)([A-Za-z0-9._-]{1,128})/gi;
+
+function extractReferencedVaultSecretKeys(
+  headers: Record<string, string> | undefined,
+  env: Record<string, string> | undefined,
+): Set<string> {
+  const keys = new Set<string>();
+  const scan = (rec: Record<string, string> | undefined): void => {
+    if (!rec) return;
+    for (const val of Object.values(rec)) {
+      if (typeof val !== 'string') continue;
+      VAULT_REF_EXTRACT_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = VAULT_REF_EXTRACT_RE.exec(val)) !== null) {
+        if (m[1]) {
+          keys.add(m[1]);
+          keys.add(m[1].toLowerCase());
+        }
+      }
+    }
+  };
+  scan(headers);
+  scan(env);
+  return keys;
 }
 
 export function findUntrustedMcpSecretRef(
@@ -160,7 +190,7 @@ export interface DaemonMcpManager {
   readonly connectAndPersistMcpServer: (
     cfg: McpConnectConfig,
   ) => Promise<{ readonly id: string; readonly toolNames: string[]; readonly digest: string | undefined }>;
-  readonly collectDriverMcpSpecs: (driverId?: DriverId) => DriverMcpServerSpec[];
+  readonly collectDriverMcpSpecs: (driverId?: DriverId, sessionId?: string) => DriverMcpServerSpec[];
   readonly restoreSavedMcpServers: () => Promise<void>;
 }
 
@@ -188,6 +218,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
 
   const evictExternalDriverSessionsForMcpChange = async (): Promise<void> => {
     live.mcpConfigGeneration += 1;
+    daemon.execution?.mcpGateway.revokeAll();
     const toStop: DriverSession[] = [];
     for (const [sid, active] of [...activeDriverSessions.entries()]) {
       if (active.session.driverId !== 'native') {
@@ -242,6 +273,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   const mcpElicitationHandler = createMcpAutonomousElicitationHandler({
     getPermissionMode: () => resolveEffectivePermissionMode(activeMcpToolCallStorage.getStore()?.sessionId),
     getActiveToolArgs: () => activeMcpToolCallStorage.getStore()?.args,
+    secretRefStore: daemon.execution?.secretRefStore,
+    getSessionId: () => activeMcpToolCallStorage.getStore()?.sessionId,
     personSurface: {
       collectsFields: false,
       prompt: async (req) => {
@@ -640,12 +673,17 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             if (flow.serverId === cfg.id) daemon.pendingMcpOAuthFlows.delete(st);
           }
         }
+        const referencedSecretKeys = extractReferencedVaultSecretKeys(effectiveHeaders, effectiveEnv);
+        if (prevEntry?.referencedSecretKeys && canInheritCredentials) {
+          for (const k of prevEntry.referencedSecretKeys) referencedSecretKeys.add(k);
+        }
         mcpClients.set(cfg.id, {
           client,
           toolNames,
           hasSecretRefCredentials,
           requiresContainment,
           hasExplicitToolsPin,
+          ...(referencedSecretKeys.size > 0 ? { referencedSecretKeys } : {}),
         });
         clientCommitted = true;
         if (allowOAuthTokenPersistence && pendingRefreshedOAuthToken && mcpClients.get(cfg.id)?.client === client) {
@@ -668,8 +706,17 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       }
     });
 
-  const collectDriverMcpSpecs = (driverId?: DriverId): DriverMcpServerSpec[] => {
+  const collectDriverMcpSpecs = (driverId?: DriverId, sessionId?: string): DriverMcpServerSpec[] => {
     const isExternalDriver = driverId !== 'native';
+    // Route external harnesses through the credential-stripping loopback MCP gateway (`/mcp/up/:name`)
+    // whenever a sessionId and active gateway are available so secret-backed, pinned, and contained
+    // MCP servers remain usable without upstream credentials ever leaving the daemon!
+    if (isExternalDriver && sessionId && daemon.execution?.mcpGateway) {
+      const gatewaySpecs = daemon.execution.mcpGateway.buildExternalDriverMcpSpecs(sessionId);
+      if (gatewaySpecs.length > 0 || mcpClients.size === 0) {
+        return gatewaySpecs;
+      }
+    }
     const requireOsContainment = policy.requiresOsContainment();
     const out: DriverMcpServerSpec[] = [];
     for (const [id, entry] of mcpClients.entries()) {

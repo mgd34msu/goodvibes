@@ -346,7 +346,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
       expect(unattendedRes.allowed).toBe(false);
       expect(unattendedRes.reason).toContain('Autonomous session deferred');
 
-      // 5. Milestone D R3 #6b: SessionEngine wired with createJudgmentPolicyEvaluator reaches autonomousDispositionBattery on soft workspace_dev uncertainty
+      // 5. SessionEngine wired with createJudgmentPolicyEvaluator reaches autonomousDispositionBattery on soft workspace_dev uncertainty
       const softJudgmentPort: NonNullable<AutonomyResolutionOptions['port']> = {
         model: 'stub-soft-jev',
         async ask(req) {

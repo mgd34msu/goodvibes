@@ -813,4 +813,15 @@ describe('StreamingSecretScrubber', () => {
     expect(bearerRes.full).not.toContain('RRRRRR');
     expect(bearerRes.full).toBe('[REDACTED_TOKEN] after'.replace('[REDACTED_TOKEN]', 'Bearer [REDACTED_TOKEN]'));
   });
+
+  test('line-swallow mode preserves split-chunk ANSI ST (ESC \\\\) terminators across 1-byte chunks without leaking or over-swallowing', () => {
+    const longHeaderVal = 'S'.repeat(200);
+    const payload = `\x1b]0;Authorization: Basic ${longHeaderVal}\x1b\\SAFE_AFTER_ST`;
+    // 1-byte chunks guarantee `\x1b` and `\\` arrive in separate chunks while in line-swallow mode
+    const oneByteChunks = [...payload];
+    const res = feedChunks(new StreamingSecretScrubber({ maxHoldbackChars: 64 }), oneByteChunks);
+    expect(res.full).not.toContain('SSSSSS');
+    expect(res.full).toContain('[REDACTED_AUTH]');
+    expect(res.full).toContain('\x1b\\SAFE_AFTER_ST');
+  });
 });

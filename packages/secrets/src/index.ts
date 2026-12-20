@@ -9,7 +9,6 @@ import {
   linkSync,
   mkdirSync,
   openSync,
-  readFileSync,
   renameSync,
   statSync,
   unlinkSync,
@@ -20,9 +19,11 @@ import { z } from 'zod';
 import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
 import {
   classifyCredentialScope,
+  isBlockedInternalSecretRefKey,
   resolveEffectiveCredentialScope,
   type CredentialScopeClass,
 } from '@goodvibes/policy';
+import { readTextFileNoFollowSync } from './fs-nofollow.ts';
 import {
   computeMasterKeyFingerprint,
   createPlatformAsyncOsKeychainBackend,
@@ -625,7 +626,14 @@ function readKeyBytesFromPath(keyPath: string): Buffer {
   if (statIdentity(keyPath) === null) {
     throw new SecretStoreUnreadableError('Missing secrets.key master keyfile for existing secrets.enc');
   }
-  const hex = readFileSync(keyPath, 'utf8').trim();
+  let hex: string;
+  try {
+    hex = readTextFileNoFollowSync(keyPath, { maxBytes: 4096 }).trim();
+  } catch (err) {
+    throw new SecretStoreUnreadableError(
+      `Failed to read secrets.key master keyfile: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
   if (!HEX_64_RE.test(hex)) {
     throw new SecretStoreUnreadableError('Corrupt secrets.key master keyfile (expected exactly 64 hex characters)');
   }
@@ -641,7 +649,7 @@ function readKeyMetaFromPath(keyMetaPath: string): MasterKeyMetaRecord | null {
   if (statIdentity(keyMetaPath) === null) return null;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(keyMetaPath, 'utf8'));
+    parsed = JSON.parse(readTextFileNoFollowSync(keyMetaPath, { maxBytes: 65_536 }));
   } catch (err) {
     throw new SecretStoreUnreadableError(
       `Failed to parse secrets.key.meta: ${err instanceof Error ? err.message : String(err)}`,
@@ -1654,7 +1662,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     const key = this.resolveMasterKeyForRead(alreadyLocked);
     let raw: EncryptedEnvelope;
     try {
-      raw = JSON.parse(readFileSync(this.storePath, 'utf8')) as EncryptedEnvelope;
+      raw = JSON.parse(readTextFileNoFollowSync(this.storePath)) as EncryptedEnvelope;
     } catch (err) {
       if (key !== this.masterKey) zeroBuffer(key);
       throw new SecretStoreUnreadableError(`Failed to parse secrets.enc: ${err instanceof Error ? err.message : String(err)}`);
@@ -2059,47 +2067,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   }
 
   private static isBlockedInternalRefTarget(key: string): boolean {
-    const lower = key.toLowerCase();
-    return (
-      lower.startsWith('payments.')
-      || lower.startsWith('peer.')
-      || lower.startsWith('peers.')
-      || lower.startsWith('peer_link.')
-      || lower.startsWith('push.')
-      || lower.startsWith('cluster.')
-      || lower.startsWith('remote.relay.')
-      || lower.startsWith('email.account.')
-      || lower.startsWith('calendar.account.')
-      || lower.startsWith('calendar.subscription.')
-      || lower.startsWith('channels.')
-      || lower.startsWith('mcp.')
-      || lower.startsWith('hooks.url.')
-      || lower.startsWith('cloudflare.')
-      || lower === 'cloudflare_api_token'
-      || lower.startsWith('goodvibes_cloudflare_')
-      || lower === 'goodvibes_relay_identity'
-      || lower === 'goodvibes_cluster_group_material'
-      || lower === 'goodvibes_daemon_token'
-      || lower === 'goodvibes_control_token'
-      || lower.startsWith('goodvibes_relay_')
-      || lower.startsWith('goodvibes_cluster_')
-      || lower.startsWith('goodvibes_mcp_oauth_')
-      || lower === 'op_service_account_token'
-      || lower === 'op_connect_token'
-      || lower.startsWith('op_session_')
-      || lower === 'github.webhooksecret'
-      || lower === 'github_webhook_secret'
-      || lower === 'gitlab.webhooksecret'
-      || lower === 'gitlab_webhook_secret'
-      || lower === 'forgejo.webhooksecret'
-      || lower === 'forgejo_webhook_secret'
-      || lower === 'slack.signingsecret'
-      || lower === 'slack_signing_secret'
-      || lower === 'whatsapp.appsecret'
-      || lower === 'whatsapp_app_secret'
-      || lower === 'whatsapp.verifytoken'
-      || lower === 'whatsapp_verify_token'
-    );
+    return isBlockedInternalSecretRefKey(key);
   }
 
   private static isDaemonNeededKey(key: string): boolean {

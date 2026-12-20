@@ -408,7 +408,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       await sseClient.connect();
       expect(sseClient.getActiveTransport()).toBe('sse');
 
-      // Invoke Milestone A ops RPCs over HTTP fallback via SSE client
+      // Invoke Core ops RPCs over HTTP fallback via SSE client
       const bootStatus = await sseClient.call<{ lastStartedVersion?: string }>('daemon.boot.status');
       expect(bootStatus.lastStartedVersion).toBe('4.0.0');
 
@@ -967,7 +967,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       expect(updJson.ok).toBe(true);
       expect(updJson.result.paused).toBe(false);
 
-      // 8. Milestone A R3 #12: POST /api/logout immediately terminates live cookie-authenticated WS & SSE connections!
+      // 8. POST /api/logout immediately terminates live cookie-authenticated WS & SSE connections!
       const s2Res = await fetch(`${daemon.url}/api/browser-session`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${daemon.token}`, Origin: daemon.url },
@@ -996,7 +996,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       expect(closedChunk.done).toBe(true);
       sseController.abort();
 
-      // 9. Milestone A R3 #12 & A-R6 #1: DaemonAutoUpdater passes stopStarted=false when no requestRestart is configured,
+      // 9. DaemonAutoUpdater passes stopStarted=false when no requestRestart is configured,
       //    and stopStarted=true when stopGracefully() or requestRestart() fails after orderly shutdown begins
       const noRestartBin = join(dir, 'no-restart-bin');
       writeFileSync(noRestartBin, 'v4.0.0', 'utf8');

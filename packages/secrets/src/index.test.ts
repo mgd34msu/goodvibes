@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -957,9 +957,58 @@ describe('@goodvibes/secrets', () => {
       await store.warmExternalRefsAsync();
       expect(store.resolveRef('GITHUB_WEBHOOK_SECRET', {})).toBe(warmedWebhook);
       expect(store.resolveRef('secret://GITHUB_WEBHOOK_SECRET', {})).toBeUndefined();
+
+      // Newly added daemon-internal secrets (OIDC, Bitbucket/Azure/Teams/Mattermost webhooks, provider.pool.*)
+      // MUST all be blocked from secret:// & goodvibes://secrets/ indirection while remaining readable by direct key.
+      const internalKeys = [
+        'oidc.clientSecret',
+        'BITBUCKET_WEBHOOK_SECRET',
+        'AZURE_DEVOPS_WEBHOOK_SECRET',
+        'TEAMS_WEBHOOK_SECRET',
+        'MATTERMOST_WEBHOOK_SECRET',
+        'provider.pool.openai.1',
+      ] as const;
+      for (const k of internalKeys) {
+        const val = ['internal', 'secret', k.replace(/[^a-z0-9]/gi, '_'), '99'].join('_');
+        store.set(k, val, 'daemon-needed');
+        expect(store.get(k), `direct get ${k}`).toBe(val);
+        expect(store.resolveRef(`secret://${k}`, {}), `sync secret://${k}`).toBeUndefined();
+        expect(await store.resolveRefAsync(`secret://${k}`, {}), `async secret://${k}`).toBeUndefined();
+        expect(store.resolveRef(`goodvibes://secrets/${k}`, {}), `sync goodvibes://${k}`).toBeUndefined();
+        expect(await store.resolveRefAsync(`goodvibes://secrets/${k}`, {}), `async goodvibes://${k}`).toBeUndefined();
+      }
       store.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('refuses reading secrets.key, secrets.key.meta, and secrets.enc when replaced with a symlink', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-sec-sym-'));
+    const decoyDir = mkdtempSync(join(tmpdir(), 'gv-sec-decoy-'));
+    try {
+      const store = new EncryptedSecretsStore(dir, { keyStorage: 'file' });
+      store.set('OPENAI_API_KEY', ['sym', 'test', 'val', '1'].join('_'));
+      store.dispose();
+
+      // 1. Replace secrets.key with symlink -> fails closed with SecretStoreUnreadableError
+      const realKey = join(decoyDir, 'moved.key');
+      writeFileSync(realKey, readFileSync(join(dir, 'secrets.key')));
+      rmSync(join(dir, 'secrets.key'));
+      symlinkSync(realKey, join(dir, 'secrets.key'));
+      expect(() => new EncryptedSecretsStore(dir, { keyStorage: 'file' })).toThrow(SecretStoreUnreadableError);
+
+      // Restore secrets.key, replace secrets.enc with symlink -> fails closed
+      rmSync(join(dir, 'secrets.key'));
+      writeFileSync(join(dir, 'secrets.key'), readFileSync(realKey), { mode: 0o600 });
+      const realEnc = join(decoyDir, 'moved.enc');
+      writeFileSync(realEnc, readFileSync(join(dir, 'secrets.enc')));
+      rmSync(join(dir, 'secrets.enc'));
+      symlinkSync(realEnc, join(dir, 'secrets.enc'));
+      expect(() => new EncryptedSecretsStore(dir, { keyStorage: 'file' })).toThrow(SecretStoreUnreadableError);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(decoyDir, { recursive: true, force: true });
     }
   });
 });

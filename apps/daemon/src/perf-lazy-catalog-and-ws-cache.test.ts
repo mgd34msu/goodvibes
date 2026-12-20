@@ -116,7 +116,7 @@ function waitForWsPredicate(
   });
 }
 
-describe('WL-P1-G5-03 + WL-P1-G5-BR3: Lazy opt-in-catalog module loading', () => {
+describe('Lazy opt-in-catalog module loading', () => {
   test('opt-in-catalog.ts has zero top-level runtime imports of opt-in modules and only static-literal dynamic imports', () => {
     const catalogPath = resolve(import.meta.dir, 'opt-in-catalog.ts');
     const sourceText = readFileSync(catalogPath, 'utf8');
@@ -148,7 +148,7 @@ describe('WL-P1-G5-03 + WL-P1-G5-BR3: Lazy opt-in-catalog module loading', () =>
 
     expect(runtimeOptInImports).toEqual([]);
     expect(nonLiteralDynamicImports).toEqual([]);
-    expect(Object.keys(STATIC_MANIFESTS).length).toBe(35);
+    expect(Object.keys(STATIC_MANIFESTS).length).toBe(37);
     for (const id of Object.keys(STATIC_MANIFESTS)) {
       expect(dynamicLiteralSpecs.has(`@goodvibes/${id}`)).toBe(true);
     }
@@ -173,7 +173,7 @@ describe('WL-P1-G5-03 + WL-P1-G5-BR3: Lazy opt-in-catalog module loading', () =>
     );
     expect(listRes.ok).toBe(true);
     const optInListed = (listRes.result?.modules ?? []).filter((m) => !m.builtIn);
-    expect(optInListed.length).toBe(35);
+    expect(optInListed.length).toBe(37);
     expect(optInListed.every((m) => m.enabled === false)).toBe(true);
 
     const tablesBefore = daemon.sink.db
@@ -210,7 +210,7 @@ describe('WL-P1-G5-03 + WL-P1-G5-BR3: Lazy opt-in-catalog module loading', () =>
   });
 });
 
-describe('WL-P1-G5-04: Daemon boot timing, perf metrics RPC, and control-plane budget warnings', () => {
+describe('Daemon boot timing, perf metrics RPC, and control-plane budget warnings', () => {
   test('daemon.bootTiming, daemon.transport.metrics, and daemon.perf.metrics expose all cold-start phase timings and RPC latency', async () => {
     const dataDir = makeTmp('gv-boot-timing-');
     const daemon = await startDaemon({
@@ -348,7 +348,7 @@ describe('WL-P1-G5-04: Daemon boot timing, perf metrics RPC, and control-plane b
   });
 });
 
-describe('WL-P1-G5-BR2: Per-connection WS revalidation cache & instant mid-stream revocation', () => {
+describe('Per-connection WS revalidation cache & instant mid-stream revocation', () => {
   test('createWsRevalidationCache reuses principal within 500ms TTL and invalidates immediately on generation bump or expiry', () => {
     let clockMs = 1_750_000_000_000;
     let perfMs = 10_000;

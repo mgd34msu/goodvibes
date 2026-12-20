@@ -23,7 +23,7 @@ function toNetPort(port: number): number {
   return ((port & 0xff) << 8) | ((port >> 8) & 0xff);
 }
 
-describe('WL-P2-A6-01: Cross-OS loopback peer-owner verifier', () => {
+describe('Cross-OS loopback peer-owner verifier', () => {
   test('normalizeLoopbackAddress accepts IPv4/IPv6/IPv4-mapped loopback and rejects non-loopback inputs', () => {
     expect(normalizeLoopbackAddress('127.0.0.1')).toEqual({ family: 'ipv4', canonical: '127.0.0.1' });
     expect(normalizeLoopbackAddress('127.0.0.54')).toEqual({ family: 'ipv4', canonical: '127.0.0.54' });
@@ -342,17 +342,29 @@ describe('WL-P2-A6-01: Cross-OS loopback peer-owner verifier', () => {
   });
 
   test('binary struct parsers decode macOS socket_fdinfo and Windows MIB_TCPTABLE_OWNER_PID / MIB_TCP6TABLE_OWNER_PID accurately', () => {
-    // 1. macOS socket_fdinfo IPv4 ESTABLISHED
-    const darwinBuf = new Uint8Array(DARWIN_SOCKET_FDINFO_SIZE);
+    // Verify exported XNU <sys/proc_info.h> 64-bit struct socket_fdinfo offsets explicitly
+    // against independent hardcoded ABI constants (never tautologically against themselves).
+    expect(DARWIN_SOCKET_FDINFO_SIZE).toBe(792);
+    expect(DARWIN_SOI_FAMILY_OFFSET).toBe(184);
+    expect(DARWIN_SOI_KIND_OFFSET).toBe(256);
+    expect(DARWIN_TCP_FPORT_OFFSET).toBe(264);
+    expect(DARWIN_TCP_LPORT_OFFSET).toBe(268);
+    expect(DARWIN_TCP_VFLAG_OFFSET).toBe(288);
+    expect(DARWIN_TCP_FADDR_OFFSET).toBe(296);
+    expect(DARWIN_TCP_LADDR_OFFSET).toBe(312);
+    expect(DARWIN_TCP_STATE_OFFSET).toBe(344);
+
+    // 1a. macOS struct socket_fdinfo IPv4 ESTABLISHED constructed using raw literal XNU offsets
+    const darwinBuf = new Uint8Array(792);
     const dView = new DataView(darwinBuf.buffer);
-    dView.setInt32(DARWIN_SOI_FAMILY_OFFSET, 2, true); // AF_INET
-    dView.setInt32(DARWIN_SOI_KIND_OFFSET, 2, true);   // SOCKINFO_TCP
-    dView.setInt32(DARWIN_TCP_FPORT_OFFSET, toNetPort(8080), true);
-    dView.setInt32(DARWIN_TCP_LPORT_OFFSET, toNetPort(54321), true);
-    dView.setUint8(DARWIN_TCP_VFLAG_OFFSET, 1);        // INI_IPV4
-    darwinBuf.set([127, 0, 0, 1], DARWIN_TCP_FADDR_OFFSET + 12);
-    darwinBuf.set([127, 0, 0, 1], DARWIN_TCP_LADDR_OFFSET + 12);
-    dView.setInt32(DARWIN_TCP_STATE_OFFSET, 4, true);  // TSI_S_ESTABLISHED
+    dView.setInt32(184, 2, true);               // psi.soi_family = AF_INET
+    dView.setInt32(256, 2, true);               // psi.soi_kind = SOCKINFO_TCP
+    dView.setInt32(264, toNetPort(8080), true); // tcpsi_ini.insi_fport
+    dView.setInt32(268, toNetPort(54321), true);// tcpsi_ini.insi_lport
+    dView.setUint8(288, 1);                     // tcpsi_ini.insi_vflag = INI_IPV4
+    darwinBuf.set([127, 0, 0, 1], 296 + 12);    // tcpsi_ini.insi_faddr.ina_46.i46a_addr4
+    darwinBuf.set([127, 0, 0, 1], 312 + 12);    // tcpsi_ini.insi_laddr.ina_46.i46a_addr4
+    dView.setInt32(344, 4, true);               // pri_tcp.tcpsi_state = TSI_S_ESTABLISHED
 
     expect(parseDarwinSocketFdInfo(darwinBuf, 501, 777)).toEqual({
       family: 'ipv4',
@@ -363,6 +375,29 @@ describe('WL-P2-A6-01: Cross-OS loopback peer-owner verifier', () => {
       state: 'ESTABLISHED',
       ownerUid: 501,
       ownerPid: 777,
+    });
+
+    // 1b. macOS struct socket_fdinfo IPv6 ::1 ESTABLISHED constructed using raw literal XNU offsets
+    const darwin6Buf = new Uint8Array(792);
+    const d6View = new DataView(darwin6Buf.buffer);
+    d6View.setInt32(184, 30, true);              // psi.soi_family = AF_INET6 (30 on Darwin)
+    d6View.setInt32(256, 2, true);               // psi.soi_kind = SOCKINFO_TCP
+    d6View.setInt32(264, toNetPort(8443), true); // tcpsi_ini.insi_fport
+    d6View.setInt32(268, toNetPort(54322), true);// tcpsi_ini.insi_lport
+    d6View.setUint8(288, 2);                     // tcpsi_ini.insi_vflag = INI_IPV6
+    darwin6Buf[296 + 15] = 1;                    // insi_faddr = ::1
+    darwin6Buf[312 + 15] = 1;                    // insi_laddr = ::1
+    d6View.setInt32(344, 4, true);               // tcpsi_state = TSI_S_ESTABLISHED
+
+    expect(parseDarwinSocketFdInfo(darwin6Buf, 501, 778)).toEqual({
+      family: 'ipv6',
+      localAddress: '::1',
+      localPort: 54322,
+      remoteAddress: '::1',
+      remotePort: 8443,
+      state: 'ESTABLISHED',
+      ownerUid: 501,
+      ownerPid: 778,
     });
 
     // 2. Windows MIB_TCPTABLE_OWNER_PID (IPv4)

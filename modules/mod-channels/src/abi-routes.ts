@@ -82,8 +82,7 @@ export function registerChannelsAbiHandlers(
       }
       const ts = headerCI(req.headers, 'x-slack-request-timestamp');
       const sig = headerCI(req.headers, 'x-slack-signature');
-      const rawBody = req.rawBody ?? '';
-      if (!ts || !sig || !verifySlackWebhookSignature({ signingSecret, timestampSec: ts, rawBody, signatureHeader: sig })) {
+      if (typeof req.rawBody !== 'string' || !ts || !sig || !verifySlackWebhookSignature({ signingSecret, timestampSec: ts, rawBody: req.rawBody, signatureHeader: sig })) {
         return {
           status: 401,
           body: { ok: false, code: 'INVALID_SIGNATURE', message: 'Invalid Slack X-Slack-Signature' },
@@ -199,13 +198,13 @@ export function registerChannelsAbiHandlers(
         };
       }
       const sig = headerCI(req.headers, 'x-hub-signature-256');
-      const rawBody = req.rawBody ?? '';
-      if (!sig || !verifyWhatsAppWebhookSignature(appSecret, rawBody, sig)) {
+      if (typeof req.rawBody !== 'string' || !sig || !verifyWhatsAppWebhookSignature(appSecret, req.rawBody, sig)) {
         return {
           status: 401,
           body: { ok: false, code: 'INVALID_SIGNATURE', message: 'Invalid WhatsApp X-Hub-Signature-256' },
         };
       }
+      const rawBody = req.rawBody;
       let accepted = 0;
       const activeChannels = opts.getActiveManager();
       if (activeChannels) {

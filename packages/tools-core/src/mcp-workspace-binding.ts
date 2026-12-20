@@ -14,6 +14,8 @@ export type McpWorkspaceResolution =
   | {
       readonly ok: true;
       readonly workspaceRoot: string;
+      readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+      readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
       readonly projectId?: string | undefined;
     }
   | {
@@ -26,6 +28,8 @@ export type McpWorkspaceResolution =
 export interface McpRequestContext {
   readonly sessionId?: string | undefined;
   readonly workspaceRoot?: string | undefined;
+  readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+  readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
   readonly projectId?: string | undefined;
   readonly protocolVersionHeader?: string | undefined;
   readonly routingMethodHeader?: string | undefined;
@@ -41,6 +45,8 @@ export interface McpServerPolicyCheck {
     readonly args: unknown;
     readonly sessionId?: string | undefined;
     readonly workspaceRoot: string;
+    readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+    readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
     readonly projectId?: string | undefined;
   }):
     | Promise<{ readonly allowed: boolean; readonly reason?: string; readonly isolateNetwork?: boolean | undefined }>
@@ -53,12 +59,16 @@ export interface McpToolResultNotification {
   readonly args: unknown;
   readonly result: ToolRunOutput;
   readonly workspaceRoot: string;
+  readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+  readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
   readonly projectId?: string | undefined;
 }
 
 export interface McpHttpWorkspaceSessionState {
   readonly sessionId?: string | undefined;
   readonly pinnedWorkspaceRoot?: string | undefined;
+  readonly pinnedAdditionalWorkspaceRoots?: readonly string[] | undefined;
+  readonly pinnedReadOnlyWorkspaceRoots?: readonly string[] | undefined;
   readonly pinnedProjectId?: string | undefined;
 }
 
@@ -95,6 +105,36 @@ export function normalizeWorkspaceRoot(workspaceRoot: string | undefined): strin
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+export function normalizeWorkspaceRootList(
+  roots: readonly string[] | undefined,
+  primaryWorkspaceRoot?: string | undefined,
+): readonly string[] | undefined {
+  if (!roots || roots.length === 0) return undefined;
+  const primaryResolved = primaryWorkspaceRoot ? resolve(primaryWorkspaceRoot) : undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of roots) {
+    const trimmed = normalizeWorkspaceRoot(raw);
+    if (!trimmed) continue;
+    const key = resolve(trimmed);
+    if (primaryResolved !== undefined && key === primaryResolved) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function sameWorkspaceRootSet(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  const normA = (a ?? []).map((r) => resolve(r)).sort();
+  const normB = (b ?? []).map((r) => resolve(r)).sort();
+  if (normA.length !== normB.length) return false;
+  for (let i = 0; i < normA.length; i += 1) {
+    if (normA[i] !== normB[i]) return false;
+  }
+  return true;
+}
+
 function normalizeOptionalString(value: string | undefined): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
@@ -123,12 +163,16 @@ export function extractJsonRpcId(raw: unknown): string | number | null | undefin
 export function toHttpWorkspaceSessionState(session?: {
   readonly id: string;
   readonly pinnedWorkspaceRoot?: string | undefined;
+  readonly pinnedAdditionalWorkspaceRoots?: readonly string[] | undefined;
+  readonly pinnedReadOnlyWorkspaceRoots?: readonly string[] | undefined;
   readonly pinnedProjectId?: string | undefined;
 }): McpHttpWorkspaceSessionState {
   if (!session) return {};
   return {
     sessionId: session.id,
     ...(session.pinnedWorkspaceRoot !== undefined ? { pinnedWorkspaceRoot: session.pinnedWorkspaceRoot } : {}),
+    ...(session.pinnedAdditionalWorkspaceRoots !== undefined ? { pinnedAdditionalWorkspaceRoots: session.pinnedAdditionalWorkspaceRoots } : {}),
+    ...(session.pinnedReadOnlyWorkspaceRoots !== undefined ? { pinnedReadOnlyWorkspaceRoots: session.pinnedReadOnlyWorkspaceRoots } : {}),
     ...(session.pinnedProjectId !== undefined ? { pinnedProjectId: session.pinnedProjectId } : {}),
   };
 }
@@ -136,15 +180,35 @@ export function toHttpWorkspaceSessionState(session?: {
 export function isPinnedWorkspaceConflict(
   pinned: {
     readonly pinnedWorkspaceRoot?: string | undefined;
+    readonly pinnedAdditionalWorkspaceRoots?: readonly string[] | undefined;
+    readonly pinnedReadOnlyWorkspaceRoots?: readonly string[] | undefined;
     readonly pinnedProjectId?: string | undefined;
   },
   resolved: {
     readonly workspaceRoot: string;
+    readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+    readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
     readonly projectId?: string | undefined;
   },
 ): boolean {
   if (pinned.pinnedWorkspaceRoot !== undefined) {
     if (resolve(resolved.workspaceRoot) !== resolve(pinned.pinnedWorkspaceRoot)) {
+      return true;
+    }
+  }
+  if (
+    pinned.pinnedAdditionalWorkspaceRoots !== undefined
+    || resolved.additionalWorkspaceRoots !== undefined
+  ) {
+    if (!sameWorkspaceRootSet(pinned.pinnedAdditionalWorkspaceRoots, resolved.additionalWorkspaceRoots)) {
+      return true;
+    }
+  }
+  if (
+    pinned.pinnedReadOnlyWorkspaceRoots !== undefined
+    || resolved.readOnlyWorkspaceRoots !== undefined
+  ) {
+    if (!sameWorkspaceRootSet(pinned.pinnedReadOnlyWorkspaceRoots, resolved.readOnlyWorkspaceRoots)) {
       return true;
     }
   }
@@ -161,6 +225,8 @@ export function isPinnedWorkspaceConflict(
 export async function resolveOperatorWorkspaceRoot(
   options: {
     readonly workspaceRoot?: string | undefined;
+    readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+    readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
     readonly resolveWorkspaceRoot?: McpWorkspaceResolver | undefined;
     readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   },
@@ -188,9 +254,18 @@ export async function resolveOperatorWorkspaceRoot(
         };
       }
       const projectId = normalizeOptionalString(resolved.projectId) ?? normalizeOptionalString(ctx?.projectId);
+      const additionalWorkspaceRoots = normalizeWorkspaceRootList(
+        resolved.additionalWorkspaceRoots ?? ctx?.additionalWorkspaceRoots ?? options.additionalWorkspaceRoots,
+        root,
+      );
+      const readOnlyWorkspaceRoots = normalizeWorkspaceRootList(
+        resolved.readOnlyWorkspaceRoots ?? ctx?.readOnlyWorkspaceRoots ?? options.readOnlyWorkspaceRoots,
+      );
       return {
         ok: true,
         workspaceRoot: root,
+        ...(additionalWorkspaceRoots !== undefined ? { additionalWorkspaceRoots } : {}),
+        ...(readOnlyWorkspaceRoots !== undefined ? { readOnlyWorkspaceRoots } : {}),
         ...(projectId !== undefined ? { projectId } : {}),
       };
     } catch (err) {
@@ -206,9 +281,18 @@ export async function resolveOperatorWorkspaceRoot(
   const ctxRoot = normalizeWorkspaceRoot(ctx?.workspaceRoot);
   if (ctxRoot) {
     const projectId = normalizeOptionalString(ctx?.projectId);
+    const additionalWorkspaceRoots = normalizeWorkspaceRootList(
+      ctx?.additionalWorkspaceRoots ?? options.additionalWorkspaceRoots,
+      ctxRoot,
+    );
+    const readOnlyWorkspaceRoots = normalizeWorkspaceRootList(
+      ctx?.readOnlyWorkspaceRoots ?? options.readOnlyWorkspaceRoots,
+    );
     return {
       ok: true,
       workspaceRoot: ctxRoot,
+      ...(additionalWorkspaceRoots !== undefined ? { additionalWorkspaceRoots } : {}),
+      ...(readOnlyWorkspaceRoots !== undefined ? { readOnlyWorkspaceRoots } : {}),
       ...(projectId !== undefined ? { projectId } : {}),
     };
   }
@@ -216,9 +300,18 @@ export async function resolveOperatorWorkspaceRoot(
   const staticRoot = normalizeWorkspaceRoot(options.workspaceRoot);
   if (staticRoot) {
     const projectId = normalizeOptionalString(ctx?.projectId);
+    const additionalWorkspaceRoots = normalizeWorkspaceRootList(
+      ctx?.additionalWorkspaceRoots ?? options.additionalWorkspaceRoots,
+      staticRoot,
+    );
+    const readOnlyWorkspaceRoots = normalizeWorkspaceRootList(
+      ctx?.readOnlyWorkspaceRoots ?? options.readOnlyWorkspaceRoots,
+    );
     return {
       ok: true,
       workspaceRoot: staticRoot,
+      ...(additionalWorkspaceRoots !== undefined ? { additionalWorkspaceRoots } : {}),
+      ...(readOnlyWorkspaceRoots !== undefined ? { readOnlyWorkspaceRoots } : {}),
       ...(projectId !== undefined ? { projectId } : {}),
     };
   }
@@ -233,6 +326,8 @@ export async function resolveOperatorWorkspaceRoot(
 export interface MutableHttpWorkspaceSession {
   readonly id: string;
   pinnedWorkspaceRoot?: string | undefined;
+  pinnedAdditionalWorkspaceRoots?: readonly string[] | undefined;
+  pinnedReadOnlyWorkspaceRoots?: readonly string[] | undefined;
   pinnedProjectId?: string | undefined;
 }
 
@@ -240,6 +335,8 @@ export type HttpWorkspaceResolutionOutcome =
   | {
       readonly action: 'proceed';
       readonly workspaceRoot?: string | undefined;
+      readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+      readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
       readonly projectId?: string | undefined;
     }
   | {
@@ -266,7 +363,7 @@ export async function resolveHttpMcpWorkspaceForRequest(params: {
   }
 
   const isPinned = session?.pinnedWorkspaceRoot !== undefined;
-  const requiresWorkspace = method === 'tools/call';
+  const requiresWorkspace = Boolean(method) && !WORKSPACE_INDEPENDENT_MCP_METHODS.has(method!);
   const isInit = method === 'initialize';
 
   if (!isPinned && !requiresWorkspace && !isInit) {
@@ -300,8 +397,10 @@ export async function resolveHttpMcpWorkspaceForRequest(params: {
       };
     } else {
       const projectId = normalizeOptionalString(resolved.projectId);
+      const additionalWorkspaceRoots = normalizeWorkspaceRootList(resolved.additionalWorkspaceRoots, root);
+      const readOnlyWorkspaceRoots = normalizeWorkspaceRootList(resolved.readOnlyWorkspaceRoots);
       if (isPinned && session) {
-        if (isPinnedWorkspaceConflict(session, { workspaceRoot: root, projectId })) {
+        if (isPinnedWorkspaceConflict(session, { workspaceRoot: root, additionalWorkspaceRoots, readOnlyWorkspaceRoots, projectId })) {
           return {
             action: 'reject',
             reason: 'mutation',
@@ -317,16 +416,22 @@ export async function resolveHttpMcpWorkspaceForRequest(params: {
         return {
           action: 'proceed',
           workspaceRoot: root,
+          ...(additionalWorkspaceRoots !== undefined ? { additionalWorkspaceRoots } : {}),
+          ...(readOnlyWorkspaceRoots !== undefined ? { readOnlyWorkspaceRoots } : {}),
           ...(effectiveProjectId !== undefined ? { projectId: effectiveProjectId } : {}),
         };
       }
       if (session && (isInit || requiresWorkspace)) {
         session.pinnedWorkspaceRoot = root;
+        session.pinnedAdditionalWorkspaceRoots = additionalWorkspaceRoots;
+        session.pinnedReadOnlyWorkspaceRoots = readOnlyWorkspaceRoots;
         session.pinnedProjectId = projectId;
       }
       return {
         action: 'proceed',
         workspaceRoot: root,
+        ...(additionalWorkspaceRoots !== undefined ? { additionalWorkspaceRoots } : {}),
+        ...(readOnlyWorkspaceRoots !== undefined ? { readOnlyWorkspaceRoots } : {}),
         ...(projectId !== undefined ? { projectId } : {}),
       };
     }
@@ -437,6 +542,8 @@ export function withResolvedWorkspaceContext(
   return {
     ...base,
     ...(outcome.workspaceRoot !== undefined ? { workspaceRoot: outcome.workspaceRoot } : {}),
+    ...(outcome.additionalWorkspaceRoots !== undefined ? { additionalWorkspaceRoots: outcome.additionalWorkspaceRoots } : {}),
+    ...(outcome.readOnlyWorkspaceRoots !== undefined ? { readOnlyWorkspaceRoots: outcome.readOnlyWorkspaceRoots } : {}),
     ...(outcome.projectId !== undefined ? { projectId: outcome.projectId } : {}),
   };
 }

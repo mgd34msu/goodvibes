@@ -16,6 +16,7 @@ import {
   isNonOwnerTurn,
   isRateLimitOrQuotaError,
   NdjsonLineBuffer,
+  partitionWorkspaceBinds,
   redactLocalText,
   resolveEffectiveHarnessRiskClass,
   resolveEffectiveTurnInputParty,
@@ -179,6 +180,7 @@ export function buildClaudeCodeArgs(opts: {
   readonly maxTurns?: number | undefined;
   readonly mcpConfigPath?: string | undefined;
   readonly appendSystemPrompt?: string | undefined;
+  readonly additionalWorkspaceRoots?: readonly string[] | undefined;
 }): string[] {
   const args = [
     '--print',
@@ -224,6 +226,12 @@ export function buildClaudeCodeArgs(opts: {
     const cleanedAppend = rejectLeadingDashOption('appendSystemPrompt', opts.appendSystemPrompt);
     if (cleanedAppend) args.push('--append-system-prompt', cleanedAppend);
   }
+  if (opts.additionalWorkspaceRoots && opts.additionalWorkspaceRoots.length > 0) {
+    for (const root of opts.additionalWorkspaceRoots) {
+      const cleanedRoot = rejectLeadingDashOption('additionalWorkspaceRoot', root);
+      if (cleanedRoot) args.push('--add-dir', cleanedRoot);
+    }
+  }
   return args;
 }
 
@@ -263,7 +271,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     streaming: true,
     tools: true,
     steer: true,
-    rollback: false,
+    rollback: true,
     usageProbe: true,
   } as const;
 
@@ -452,6 +460,17 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     const env = buildClaudeCodeEnv(sourceEnv, effectiveConfigDir, partyEnv);
     const isNonOwnerSession = isNonOwnerTurn(effectiveParty, env);
     const isPlanMode = sessionOpts.permissionMode === 'plan';
+    const isReadOnlyLaunch = isPlanMode || isNonOwnerSession;
+    const workspaceBinds = partitionWorkspaceBinds(
+      sessionOpts.cwd,
+      sessionOpts.additionalWorkspaceRoots,
+      sessionOpts.readOnlyWorkspaceRoots,
+      isReadOnlyLaunch,
+    );
+    const extraWorkspaceRoots = workspaceBinds.allAdditionalRoots;
+    const sessionHistory: Array<{ readonly role: 'user' | 'assistant' | 'system'; readonly content: string }> = [
+      ...(sessionOpts.history ?? []),
+    ];
     let activeModel = sessionOpts.model;
     let claudeSessionId: string | undefined = initialResumeId;
     let proc: ClaudeSubprocessLike | null = null;
@@ -651,6 +670,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         maxTurns: sessionOpts.maxTurns,
         mcpConfigPath,
         appendSystemPrompt,
+        ...(extraWorkspaceRoots.length > 0 ? { additionalWorkspaceRoots: extraWorkspaceRoots } : {}),
       });
       let child: ClaudeSubprocessLike;
       try {
@@ -665,6 +685,19 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
           const effectiveSandboxPolicy: SpawnSandboxPolicy =
             requireOsContainment && requestedSandboxPolicy === 'host' ? 'contain' : requestedSandboxPolicy;
           const binds = resolveHarnessSandboxBinds('claude-code', { claudeConfigDir: effectiveConfigDir, env });
+          const baseRoBinds = mcpBindDir ? [...binds.extraRoBinds, mcpBindDir] : binds.extraRoBinds;
+          const activeBinds = partitionWorkspaceBinds(
+            sessionOpts.cwd,
+            sessionOpts.additionalWorkspaceRoots,
+            sessionOpts.readOnlyWorkspaceRoots,
+            isReadOnlySession,
+          );
+          const mergedRoBinds = activeBinds.roRoots.length > 0
+            ? [...new Set([...baseRoBinds, ...activeBinds.roRoots])]
+            : baseRoBinds;
+          const mergedRwBinds = activeBinds.rwRoots.length > 0
+            ? [...new Set([...binds.extraRwBinds, ...activeBinds.rwRoots])]
+            : binds.extraRwBinds;
           const spawnContained = this.options.spawnContainedImpl ?? spawnContainedProcess;
           const handle = spawnContained([bin, ...args], {
             cwd: sessionOpts.cwd,
@@ -672,8 +705,8 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             sandboxPolicy: effectiveSandboxPolicy,
             boundary: requireOsContainment ? 'required' : 'host-allowed',
             isolateNetwork: false,
-            extraRoBinds: mcpBindDir ? [...binds.extraRoBinds, mcpBindDir] : binds.extraRoBinds,
-            extraRwBinds: binds.extraRwBinds,
+            extraRoBinds: mergedRoBinds,
+            extraRwBinds: mergedRwBinds,
           });
           if (!handle.stdin || !handle.stdout) {
             try { handle.kill(); } catch { /* ignore */ }
@@ -1248,7 +1281,14 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             inputTokens: 0,
             outputTokens: 0,
             seenToolCallIds: new Set<string>(),
-            resolve: (r) => { cleanup(); resolve(r); },
+            resolve: (r) => {
+              cleanup();
+              if (!r.cancelled) {
+                sessionHistory.push({ role: 'user', content: prompt });
+                if (r.content) sessionHistory.push({ role: 'assistant', content: r.content });
+              }
+              resolve(r);
+            },
             reject: (e) => { cleanup(); reject(e); },
           };
           const dispatchPromptWrite = (): void => {
@@ -1335,6 +1375,47 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         }
         const writeRes = writeJson(proc, { type: 'user', message: { role: 'user', content: prompt } });
         if (!writeRes.ok) throw writeRes.error;
+      },
+      rollback: async (turns: number): Promise<boolean> => {
+        if (closed) {
+          throw new Error(`Claude Code session "${sessionOpts.sessionId}" is closed`);
+        }
+        if (activeTurn || hasPendingAbortedResults()) {
+          throw new Error(`Claude Code session "${sessionOpts.sessionId}" cannot roll back while a turn is in flight`);
+        }
+        if (!Number.isFinite(turns)) {
+          throw new Error(`Invalid rollback turn count: ${turns}`);
+        }
+        const requested = Math.floor(turns);
+        if (requested <= 0) return true;
+        const userIndices: number[] = [];
+        for (let i = 0; i < sessionHistory.length; i += 1) {
+          if (sessionHistory[i]!.role === 'user') userIndices.push(i);
+        }
+        if (requested > userIndices.length && !initialResumeId) {
+          return false;
+        }
+        if (userIndices.length >= requested) {
+          const cutIdx = userIndices[userIndices.length - requested]!;
+          sessionHistory.splice(cutIdx);
+        } else {
+          sessionHistory.length = 0;
+        }
+        claudeSessionId = undefined;
+        handoffDeliveredToChild = null;
+        handoffPrefix = formatHandoffPrefix({
+          systemPrompt: sessionOpts.systemPrompt,
+          history: sessionHistory,
+        });
+        const target = proc;
+        if (target) {
+          proc = null;
+          childAbort.abort();
+          clearAbortedResultDrainState();
+          cleanupMcpConfig();
+          await stopChildGracefully(target, { graceMs: 250, forcedExitMs: 5_000 });
+        }
+        return true;
       },
       setModel: async (model: string) => {
         if (closed) {

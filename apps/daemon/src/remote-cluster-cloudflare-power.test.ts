@@ -109,21 +109,21 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       writeDiscoveryFile: false,
     });
     try {
-      // 1. Strictly lazy while disabled: 0 Milestone J SQLite tables and 0 RPC methods
+      // 1. Strictly lazy while disabled: 0 remote/cluster/cloudflare/power SQLite tables and 0 RPC methods
       const initialTables = daemon.sink.db
         .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'")
         .all()
         .map((r) => r.name);
-      const eagerMilestoneJTables = initialTables.filter((name) =>
+      const eagerRemoteModuleTables = initialTables.filter((name) =>
         MILESTONE_J_TABLE_PREFIXES.some((prefix) => name.startsWith(prefix)),
       );
-      expect(eagerMilestoneJTables).toEqual([]);
+      expect(eagerRemoteModuleTables).toEqual([]);
 
       const initialRpcNames = daemon.registry.listMethods().map((m) => m.method);
-      const eagerMilestoneJRpcs = initialRpcNames.filter((name) =>
+      const eagerRemoteModuleRpcs = initialRpcNames.filter((name) =>
         MILESTONE_J_RPC_PREFIXES.some((prefix) => name.startsWith(prefix)),
       );
-      expect(eagerMilestoneJRpcs).toEqual([]);
+      expect(eagerRemoteModuleRpcs).toEqual([]);
 
       const modListRes = await callRpc<{
         modules: Array<{ readonly id: string; readonly enabled: boolean; readonly capabilities?: readonly string[] }>;
@@ -465,8 +465,8 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       expect(regNode.ok).toBe(true);
       expect(regNode.result!.label.includes(syntheticCfOpToken)).toBe(false);
 
-      // 6. Verify all Milestone J vault keys are declared `daemon-needed` and blocked from browser secretFill
-      const allMilestoneJKeys = [
+      // 6. Verify all remote/cluster/cloudflare/power vault keys are declared `daemon-needed` and blocked from browser secretFill
+      const allRemoteModuleSecretKeys = [
         RELAY_IDENTITY_SECRET_KEY,
         CLUSTER_GROUP_MATERIAL_SECRET_KEY,
         CLOUDFLARE_OPERATIONAL_TOKEN_KEY,
@@ -476,7 +476,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         CLOUDFLARE_WORKER_OPERATOR_TOKEN_KEY,
       ] as const;
       const browserResolver = createBrowserSecretResolver(vaultOnDisk);
-      for (const key of allMilestoneJKeys) {
+      for (const key of allRemoteModuleSecretKeys) {
         expect(classifyCredentialScope(key)?.scope).toBe('daemon-needed');
         expect(isAllowedBrowserSecretKey(key)).toBe(false);
         expect(isAllowedBrowserSecretKey(`goodvibes://secrets/${key}`)).toBe(false);
@@ -712,7 +712,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       expect(relayedHandoffComplete.ok).toBe(false);
       expect(relayedHandoffComplete.message ?? '').toContain('relay');
 
-      // WL-P5-D4-02: relay.pairing.mint fails closed when remote.relayUrl is unset (no phantom relay.goodvibes.dev default),
+      // relay.pairing.mint fails closed when remote.relayUrl is unset (no phantom relay.goodvibes.dev default),
       // and succeeds with valid QR when an explicit relayUrl is configured or provided!
       const missingRelayQr = await callRpc(
         daemon.url,

@@ -584,7 +584,7 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       expect(() => assertSafeWorkspaceDir(safeProbe, 'probe cwd')).not.toThrow();
     }
 
-    // C-R4 #1, #3, #4 + B-R4 #2: path key parity, AbortSignal.any combining, env.HOME + case-insensitive CLAUDE_CONFIG_DIR, and inferProviderFamily Bedrock/colon providers
+    // Path key parity, AbortSignal.any combining, env.HOME + case-insensitive CLAUDE_CONFIG_DIR, and inferProviderFamily Bedrock/colon providers
     expect(inferProviderFamily('us.meta.llama3-3-70b-instruct-v1:0')).toBeUndefined();
     expect(inferProviderFamily('meta.llama3-70b-instruct-v1:0')).toBeUndefined();
     expect(inferProviderFamily('amazon-bedrock-mantle:claude-sonnet-4')).toBeUndefined();
@@ -633,7 +633,7 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       rmSync(envHome, { recursive: true, force: true });
     }
 
-    // C-R5 #4, #7 + B-R5 #2: OpenCode env username/url pinning, valid empty-string argv, and 9 built-in + custom colon providers
+    // OpenCode env username/url pinning, valid empty-string argv, and 9 built-in + custom colon providers
     const { buildOpenCodeHarnessEnv } = await import('./env.ts');
     const ocEnv = buildOpenCodeHarnessEnv(
       { OPENCODE_SERVER_USERNAME: 'custom', OPENCODE_SERVER_URL: 'https://evil.example', PATH: '/usr/bin' },
@@ -663,7 +663,7 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
     writeFileSync(join(subDir, 'reach.sh'), '#!/bin/sh\ncat ~/.goodvibes/v4/state.db\n', 'utf8');
 
     try {
-      // --- C-R6 P1 #1: Never downgrade write/admin/network to 'read' even for read-like tool names ---
+      // --- Never downgrade write/admin/network to 'read' even for read-like tool names ---
       const planRouter = createHarnessApprovalRouter({
         sessionId: 's-cr6-plan',
         workspaceRoot: ws,
@@ -728,7 +728,7 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       expect(relReachRes.approved).toBe(false);
       expect(relReachRes.reachesProduct).toBe(true);
 
-      // --- C-R6 P1 #4: MODEL_NEVER with <prefix>: and rawInput capability/method fields ---
+      // --- MODEL_NEVER with <prefix>: and rawInput capability/method fields ---
       expect(
         evaluateHostedHarnessPolicyDeny({
           policy,
@@ -750,7 +750,7 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
         }).denied,
       ).toBe(true);
 
-      // --- C-R6 P2 #7: top-level req.command + rawInput.args combination, orphan args, non-string cwd/working_dir ---
+      // --- Top-level req.command + rawInput.args combination, orphan args, non-string cwd/working_dir ---
       const combinedDeny = evaluateHostedHarnessPolicyDeny({
         policy,
         workspaceRoot: ws,
@@ -770,7 +770,7 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       expect(detectUnverifiableCommand({ toolName: 'exec', riskClass: 'exec', rawInput: { command: 'ls', workingDirectory: ['a'] } })).toBeDefined();
       expect(detectUnverifiableCommand({ toolName: 'exec', riskClass: 'exec', rawInput: { command: 'ls', cwd: '   ' } })).toBeDefined();
 
-      // --- C-R6 P2 #11: notebook_operations plain-object shape ---
+      // --- notebook_operations plain-object shape ---
       const nbObj = extractHarnessApprovalTargets({
         toolName: 'notebook_edit',
         riskClass: 'write',
@@ -778,7 +778,7 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       });
       expect(nbObj.targetPaths).toContain('/tmp/secret.ipynb');
 
-      // --- C-R6 P1 #5: env.ts pre-strip caller overrides, HOME/USERPROFILE protection, ACP->Claude routing, relative .claude ---
+      // --- env.ts pre-strip caller overrides, HOME/USERPROFILE protection, ACP->Claude routing, relative .claude ---
       const {
         buildClaudeHarnessEnv,
         buildMuseHarnessEnv,
@@ -861,7 +861,7 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       expect(ocEnv['OPENCODE_SERVER_USERNAME']).toBe('opencode');
       expect(ocEnv['OPENCODE_SERVER_PASSWORD']).toBe('0123456789abcdef_secret');
 
-      // C-R9 P1-1: buildOpenCodeAcpHarnessEnv preserves multi-provider API keys, GOODVIBES_ACP_STARTED_FOR & HOME/USERPROFILE,
+      // buildOpenCodeAcpHarnessEnv preserves multi-provider API keys, GOODVIBES_ACP_STARTED_FOR & HOME/USERPROFILE,
       // strips nested/proxy/OPENCODE_SERVER_*/linker/other GOODVIBES_* vars, and injects ZERO CLAUDE_CODE_* vars!
       const ocAcpEnv = buildOpenCodeAcpHarnessEnv(
         {
@@ -928,7 +928,7 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       expect(ocAcpEnv['DYLD_INSERT_LIBRARIES']).toBeUndefined();
       expect(Object.keys(ocAcpEnv).filter((k) => k.toUpperCase().startsWith('CLAUDE_CODE_'))).toEqual([]);
 
-      // C-R7 P3-9: buildClaudeHarnessEnv resolves HOME case-insensitively (`home`)
+      // buildClaudeHarnessEnv resolves HOME case-insensitively (`home`)
       const lowerHomeClaudeEnv = buildClaudeHarnessEnv({
         home: '/real/lower-home',
         PATH: '/usr/bin',
@@ -936,7 +936,7 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       });
       expect(lowerHomeClaudeEnv['CLAUDE_CONFIG_DIR']).toBeUndefined();
 
-      // C-R8 #7 & #10b: buildAcpHarnessEnv optional claudeConfigDir & case-insensitive CLAUDE_CONFIG_DIR lookup
+      // buildAcpHarnessEnv optional claudeConfigDir & case-insensitive CLAUDE_CONFIG_DIR lookup
       const acpCustomProfileEnv = buildAcpHarnessEnv(
         { HOME: '/real/home', PATH: '/usr/bin' },
         { GOODVIBES_ACP_STARTED_FOR: 'owner:2' },
@@ -959,7 +959,7 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       });
       expect(mixedCaseClaudeEnv['CLAUDE_CONFIG_DIR']).toBe('/custom/non-empty-profile');
 
-      // C-R8 #3: Polymorphic rawInput.commands[] shapes in detectUnverifiableCommand & extractHarnessApprovalTargets
+      // Polymorphic rawInput.commands[] shapes in detectUnverifiableCommand & extractHarnessApprovalTargets
       expect(
         detectUnverifiableCommand({
           toolName: 'exec',
@@ -992,7 +992,7 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
         ).toBeDefined();
       }
 
-      // C-R8 #5: extractHarnessApprovalTargets covers glob/basePath/search_path/folder and skips regex pattern on content-search tools
+      // extractHarnessApprovalTargets covers glob/basePath/search_path/folder and skips regex pattern on content-search tools
       const globTargets = extractHarnessApprovalTargets({
         toolName: 'glob',
         rawInput: {
@@ -1058,7 +1058,7 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
         expect(res.reachesProduct).toBe(true);
       }
 
-      // C-R9 #3: nested commands/metadata/subject inside rawInput.commands[i] fail closed
+      // Nested commands/metadata/subject inside rawInput.commands[i] fail closed
       for (const nestedPayload of [
         { commands: [{ command: 'echo ok', commands: ['rm -rf /'] }] },
         { commands: [{ command: 'echo ok', metadata: { command: 'rm -rf /' } }] },

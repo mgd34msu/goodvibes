@@ -5,7 +5,7 @@
 import { homedir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
 import type { ApprovalScope } from '@goodvibes/contracts';
-import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { matchesForbiddenSystemPath, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import {
   extractCommandCandidatesFromRawInput,
   extractRawInputPaths,
@@ -27,6 +27,12 @@ import {
   unquoteShellRuleWord,
 } from './command-expansion.ts';
 
+function stripTrailingSlashes(p: string): string {
+  if (p.length <= 1) return p;
+  if (/^[a-zA-Z]:[\\/]+$/.test(p)) return `${p.slice(0, 2)}/`;
+  return p.replace(/[\\/]+$/, '');
+}
+
 export function validateAllowPathPrefix(
   rawPrefix: string,
   ruleWorkspaceRoot: string | undefined,
@@ -35,34 +41,48 @@ export function validateAllowPathPrefix(
 ): { readonly ok: true; readonly lexPrefix: string; readonly realPrefix: string } | { readonly ok: false } {
   const trimmed = rawPrefix.trim();
   if (!trimmed || /[*?[$`]/.test(trimmed)) return { ok: false };
-  const isRelative = !isAbsolute(trimmed) && trimmed !== '~' && !trimmed.startsWith('~/') && !/^file:\/\//i.test(trimmed);
+  // Fail closed on Windows drive/system roots and UNC/device paths across all host platforms.
+  if (matchesForbiddenSystemPath(trimmed, true)) return { ok: false };
+  const isWindowsDriveOrUnc = /^[a-zA-Z]:(?:[\\/]|$)/.test(trimmed) || /^\\\\/.test(trimmed);
+  const isRelative =
+    !isAbsolute(trimmed)
+    && !isWindowsDriveOrUnc
+    && trimmed !== '~'
+    && !trimmed.startsWith('~/')
+    && !trimmed.startsWith('~\\')
+    && !/^file:\/\//i.test(trimmed);
   if (isRelative) {
     if (!ruleWorkspaceRoot) return { ok: false };
   }
   const baseDir = ruleWorkspaceRoot ?? '/';
   const rawLex = normalizeCandidatePath(trimmed, baseDir, homeDir);
   if (!rawLex) return { ok: false };
-  const lexPrefix = rawLex.length > 1 ? rawLex.replace(/\/+$/, '') : rawLex;
+  const lexPrefix = stripTrailingSlashes(rawLex);
   let rawReal: string;
   try {
     rawReal = resolvePathThroughSymlinks(lexPrefix);
   } catch {
     return { ok: false };
   }
-  const realPrefix = rawReal.length > 1 ? rawReal.replace(/\/+$/, '') : rawReal;
+  const realPrefix = stripTrailingSlashes(rawReal);
   const OVERBROAD_ROOTS = new Set([
     '/', '/etc', '/usr', '/var', '/bin', '/sbin', '/lib', '/lib64', '/boot', '/opt',
     '/tmp', '/private', '/private/tmp', '/private/etc', '/private/var',
     '/System', '/Library', '/Applications', '/Users', '/home', '/root', '/dev', '/proc', '/sys',
   ]);
-  if (OVERBROAD_ROOTS.has(lexPrefix) || OVERBROAD_ROOTS.has(realPrefix)) {
+  if (
+    OVERBROAD_ROOTS.has(lexPrefix)
+    || OVERBROAD_ROOTS.has(realPrefix)
+    || matchesForbiddenSystemPath(lexPrefix, true)
+    || matchesForbiddenSystemPath(realPrefix, true)
+  ) {
     return { ok: false };
   }
-  const normHome = homeDir.length > 1 ? homeDir.replace(/\/+$/, '') : homeDir;
+  const normHome = stripTrailingSlashes(homeDir);
   let realHome = normHome;
   try {
     const rh = resolvePathThroughSymlinks(normHome);
-    realHome = rh.length > 1 ? rh.replace(/\/+$/, '') : rh;
+    realHome = stripTrailingSlashes(rh);
   } catch {
     // keep normHome
   }
@@ -78,11 +98,11 @@ export function validateAllowPathPrefix(
   // Reject workspace-root itself (e.g. `.`) or an ancestor of `ruleWorkspaceRoot`
   if (ruleWorkspaceRoot) {
     const rawWs = resolve(ruleWorkspaceRoot);
-    const wsLex = rawWs.length > 1 ? rawWs.replace(/\/+$/, '') : rawWs;
+    const wsLex = stripTrailingSlashes(rawWs);
     let wsReal = wsLex;
     try {
       const wr = resolvePathThroughSymlinks(wsLex);
-      wsReal = wr.length > 1 ? wr.replace(/\/+$/, '') : wr;
+      wsReal = stripTrailingSlashes(wr);
     } catch {
       // keep wsLex
     }
@@ -101,8 +121,10 @@ export function validateAllowPathPrefix(
 }
 
 export function pathMatchesPrefix(candidate: string, prefix: string): boolean {
-  if (prefix === '/') return candidate.startsWith('/');
-  return candidate === prefix || candidate.startsWith(`${prefix}/`);
+  const c = stripTrailingSlashes(candidate).replace(/\\/g, '/');
+  const p = stripTrailingSlashes(prefix).replace(/\\/g, '/');
+  if (p === '/') return c.startsWith('/');
+  return c === p || c.startsWith(`${p}/`);
 }
 
 export function programMatchesDenyCommandPrefix(prog: WalkedProgram, prefix: string): boolean {
@@ -184,6 +206,181 @@ export function workspaceRootsMatch(ruleWs: string | undefined, reqWs: string): 
   const a = canonicalizeWorkspaceRoot(ruleWs);
   const b = canonicalizeWorkspaceRoot(reqWs);
   return a.lex === b.lex || a.real === b.real;
+}
+
+function collectRequestWorkspaceRoots(req: PolicyRequest): readonly { readonly raw: string; readonly lex: string; readonly real: string }[] {
+  const rawList = [req.workspaceRoot, ...(req.additionalWorkspaceRoots ?? [])];
+  const seen = new Set<string>();
+  const out: Array<{ readonly raw: string; readonly lex: string; readonly real: string }> = [];
+  for (const raw of rawList) {
+    if (!raw || !raw.trim()) continue;
+    const c = canonicalizeWorkspaceRoot(raw);
+    if (seen.has(c.real)) continue;
+    seen.add(c.real);
+    out.push({ raw, lex: c.lex, real: c.real });
+  }
+  return out;
+}
+
+function findOwningWorkspaceRoot(
+  candidatePath: string,
+  baseDir: string,
+  homeDir: string,
+  roots: readonly { readonly raw: string; readonly lex: string; readonly real: string }[],
+): { readonly raw: string; readonly lex: string; readonly real: string } | null {
+  const abs = normalizeCandidatePath(candidatePath, baseDir, homeDir);
+  if (!abs) return null;
+  let real = abs;
+  try {
+    real = resolvePathThroughSymlinks(abs);
+  } catch {
+    return null;
+  }
+  const sorted = [...roots].sort((a, b) => b.real.length - a.real.length);
+  for (const root of sorted) {
+    const lexIn = pathMatchesPrefix(abs, root.lex) || pathMatchesPrefix(abs, root.real);
+    const realIn = pathMatchesPrefix(real, root.real);
+    if (lexIn && realIn) {
+      return root;
+    }
+  }
+  return null;
+}
+
+interface CommandWorkspaceScopeTargets {
+  readonly opaque: boolean;
+  readonly cwds: readonly string[];
+  readonly paths: readonly { readonly raw: string; readonly cwd: string }[];
+}
+
+function extractCommandPathsForWorkspaceScope(
+  req: PolicyRequest,
+  baseDir: string,
+): CommandWorkspaceScopeTargets {
+  const rawCmds = [
+    ...(req.command ? [req.command] : []),
+    ...extractCommandCandidatesFromRawInput(req.rawInput, req.command),
+  ]
+    .map((c) => c.trim())
+    .filter(Boolean);
+  if (rawCmds.length === 0) {
+    return { opaque: false, cwds: [], paths: [] };
+  }
+  const cwds = new Set<string>();
+  const paths: Array<{ readonly raw: string; readonly cwd: string }> = [];
+  let opaque = false;
+
+  for (const rawCmd of rawCmds) {
+    if (/[`$]/.test(rawCmd) || rawCmd.includes('$(')) {
+      opaque = true;
+    }
+    const walked = walkShellCommand(
+      rawCmd,
+      { cwd: baseDir, readScripts: false },
+      {
+        onUnread: () => {
+          opaque = true;
+        },
+        onTooDeep: () => {
+          opaque = true;
+        },
+      },
+    );
+    if (walked.programs.length === 0) {
+      opaque = true;
+    }
+    for (const prog of walked.programs) {
+      if (prog.cwdOpaque) {
+        opaque = true;
+      }
+      const progCwd = prog.cwd || baseDir;
+      cwds.add(progCwd);
+      for (const word of prog.words) {
+        if (word.built) {
+          opaque = true;
+        }
+      }
+      for (const arg of prog.args) {
+        if (!arg) continue;
+        if (/[`$]/.test(arg)) {
+          opaque = true;
+          continue;
+        }
+        const eq = arg.indexOf('=');
+        if (eq > 0 && eq < arg.length - 1) {
+          paths.push({ raw: arg.slice(eq + 1), cwd: progCwd });
+        }
+        if (!arg.startsWith('-')) {
+          paths.push({ raw: arg, cwd: progCwd });
+        } else if (!arg.startsWith('--') && arg.length > 2) {
+          const attached = arg.slice(2);
+          if (/[/\\~]|^\.\.|^file:\/\//i.test(attached)) {
+            paths.push({ raw: attached, cwd: progCwd });
+          }
+        }
+      }
+      for (const redir of prog.redirects) {
+        if (redir.target.built || /[`$]/.test(redir.target.value)) {
+          opaque = true;
+          continue;
+        }
+        if (redir.target.value) {
+          paths.push({ raw: redir.target.value, cwd: progCwd });
+        }
+      }
+    }
+  }
+  return { opaque, cwds: [...cwds], paths };
+}
+
+/**
+ * Resolve which workspace root(s) a request touches among `[req.workspaceRoot, ...additionalWorkspaceRoots]`.
+ * - Returns `{ kind: 'single', root }` when every target path, working directory, and shell-command
+ *   argument/redirection lives inside one repo root.
+ * - Returns `{ kind: 'multi', roots }` when paths span multiple roots (blocking single-repo ALLOW bleed).
+ * - Returns `{ kind: 'outside' }` when a path escapes all known roots or a shell command contains
+ *   unresolvable dynamic expansions.
+ */
+export function resolveRequestWorkspaceScope(
+  req: PolicyRequest,
+  homeDir: string,
+):
+  | { readonly kind: 'single'; readonly root: string }
+  | { readonly kind: 'multi'; readonly roots: readonly string[] }
+  | { readonly kind: 'outside' } {
+  const roots = collectRequestWorkspaceRoots(req);
+  if (roots.length === 0) return { kind: 'outside' };
+  const rawExtracted = extractRawInputPaths(req.rawInput);
+  const baseForRelative = rawExtracted.workingDirs[0]
+    ? (normalizeCandidatePath(rawExtracted.workingDirs[0], req.workspaceRoot, homeDir) ?? req.workspaceRoot)
+    : req.workspaceRoot;
+  const cmdScope = extractCommandPathsForWorkspaceScope(req, baseForRelative);
+  if (cmdScope.opaque) return { kind: 'outside' };
+
+  const allPaths = [...rawExtracted.workingDirs, ...(req.targetPaths ?? []), ...rawExtracted.paths];
+  if (allPaths.length === 0 && cmdScope.cwds.length === 0 && cmdScope.paths.length === 0) {
+    return { kind: 'single', root: roots[0]!.real };
+  }
+  const matchedRoots = new Set<string>();
+  for (const wd of [...rawExtracted.workingDirs, ...cmdScope.cwds]) {
+    const owner = findOwningWorkspaceRoot(wd, req.workspaceRoot, homeDir, roots);
+    if (!owner) return { kind: 'outside' };
+    matchedRoots.add(owner.real);
+  }
+  for (const p of [...(req.targetPaths ?? []), ...rawExtracted.paths]) {
+    const owner = findOwningWorkspaceRoot(p, baseForRelative, homeDir, roots);
+    if (!owner) return { kind: 'outside' };
+    matchedRoots.add(owner.real);
+  }
+  for (const p of cmdScope.paths) {
+    const owner = findOwningWorkspaceRoot(p.raw, p.cwd, homeDir, roots);
+    if (!owner) return { kind: 'outside' };
+    matchedRoots.add(owner.real);
+  }
+  if (matchedRoots.size === 1) {
+    return { kind: 'single', root: [...matchedRoots][0]! };
+  }
+  return { kind: 'multi', roots: [...matchedRoots] };
 }
 
 export function matchRulesFromList<
@@ -291,19 +488,39 @@ export function matchRulesFromList<
     return denyCmdViews;
   };
 
+  const requestWorkspaceScope = resolveRequestWorkspaceScope(req, homeDir);
+  const ruleMatchesRequestWorkspace = (ruleWs: string | undefined, action: 'allow' | 'deny' | 'ask'): boolean => {
+    if (!ruleWs || !ruleWs.trim()) return false;
+    if (action === 'allow') {
+      // Strict single-repo scoping: an ALLOW rule for Repo A NEVER authorizes actions targeting Repo B
+      // or spanning multiple repos.
+      return requestWorkspaceScope.kind === 'single' && workspaceRootsMatch(ruleWs, requestWorkspaceScope.root);
+    }
+    // For DENY/ASK rules, fail closed: match if the primary root OR any touched attached root matches.
+    if (workspaceRootsMatch(ruleWs, req.workspaceRoot)) return true;
+    if (requestWorkspaceScope.kind === 'single' && workspaceRootsMatch(ruleWs, requestWorkspaceScope.root)) return true;
+    if (requestWorkspaceScope.kind === 'multi' && requestWorkspaceScope.roots.some((r) => workspaceRootsMatch(ruleWs, r))) return true;
+    return false;
+  };
+
   for (let i = rules.length - 1; i >= 0; i -= 1) {
     const rule = rules[i]!;
     if (filterAction && rule.action !== filterAction) continue;
     const normRuleTool = rule.toolName.trim().toLowerCase();
     if (normRuleTool !== normReqTool && normRuleTool !== '*') continue;
-    if (rule.scope === 'workspace' && !workspaceRootsMatch(rule.workspaceRoot, req.workspaceRoot)) continue;
+    if (rule.scope === 'workspace' && !ruleMatchesRequestWorkspace(rule.workspaceRoot, rule.action)) continue;
     if (rule.scope === 'session' && rule.sessionId !== req.sessionId) continue;
     if (rule.action === 'allow') {
       if (req.rawCommandUnverifiable || hasMalformedRawInputCommands(req.rawInput)) continue;
       if (rule.scope === 'workspace' && rule.workspaceRoot) {
         const { lex: wsLex, real: wsReal } = canonicalizeWorkspaceRoot(rule.workspaceRoot);
         const rawExtracted = extractRawInputPaths(req.rawInput);
-        const allWorkingDirsInside = rawExtracted.workingDirs.every((wd) => {
+        const baseForPaths = rawExtracted.workingDirs[0]
+          ? (normalizeCandidatePath(rawExtracted.workingDirs[0], req.workspaceRoot, homeDir) ?? req.workspaceRoot)
+          : req.workspaceRoot;
+        const cmdScope = extractCommandPathsForWorkspaceScope(req, baseForPaths);
+        if (cmdScope.opaque) continue;
+        const allWorkingDirsInside = [...rawExtracted.workingDirs, ...cmdScope.cwds].every((wd) => {
           const absWd = normalizeCandidatePath(wd, req.workspaceRoot, homeDir);
           if (!absWd) return false;
           let realWd: string;
@@ -316,6 +533,32 @@ export function matchRulesFromList<
             && pathMatchesPrefix(realWd, wsReal);
         });
         if (!allWorkingDirsInside) continue;
+        const structuredTargetsInside = [...(req.targetPaths ?? []), ...rawExtracted.paths].every((tp) => {
+          const absTp = normalizeCandidatePath(tp, baseForPaths, homeDir);
+          if (!absTp) return false;
+          let realTp: string;
+          try {
+            realTp = resolvePathThroughSymlinks(absTp);
+          } catch {
+            return false;
+          }
+          return (pathMatchesPrefix(absTp, wsLex) || pathMatchesPrefix(absTp, wsReal))
+            && pathMatchesPrefix(realTp, wsReal);
+        });
+        if (!structuredTargetsInside) continue;
+        const commandTargetsInside = cmdScope.paths.every((tp) => {
+          const absTp = normalizeCandidatePath(tp.raw, tp.cwd, homeDir);
+          if (!absTp) return false;
+          let realTp: string;
+          try {
+            realTp = resolvePathThroughSymlinks(absTp);
+          } catch {
+            return false;
+          }
+          return (pathMatchesPrefix(absTp, wsLex) || pathMatchesPrefix(absTp, wsReal))
+            && pathMatchesPrefix(realTp, wsReal);
+        });
+        if (!commandTargetsInside) continue;
       }
       const allowRawCmds = [
         ...(req.command ? [req.command] : []),
@@ -392,9 +635,15 @@ export function matchRulesFromList<
         if (!validated.ok) continue;
         const { lexPrefix, realPrefix: normPrefix } = validated;
         const rawExtracted = extractRawInputPaths(req.rawInput);
-        const candidatePaths = [...(req.targetPaths ?? []), ...rawExtracted.paths];
-        if (candidatePaths.length === 0) continue;
         const baseDirs = precomputed?.candidateCwds ?? resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput).dirs;
+        const cmdScope = extractCommandPathsForWorkspaceScope(req, baseDirs[0] ?? req.workspaceRoot);
+        if (cmdScope.opaque) continue;
+        const candidatePaths = [
+          ...(req.targetPaths ?? []),
+          ...rawExtracted.paths,
+          ...cmdScope.paths.map((p) => p.raw),
+        ];
+        if (candidatePaths.length === 0) continue;
         // For ALLOW rules, EVERY candidate path (from targetPaths AND rawInput), resolved against EVERY candidate base dir,
         // must normalize cleanly AND reside inside lexPrefix (lexically) AND normPrefix (after symlink resolution).
         const allInside = candidatePaths.every((p) =>
@@ -412,7 +661,8 @@ export function matchRulesFromList<
         );
         if (!allInside) continue;
       } else {
-        const lexPrefix = normalizeCandidatePath(rule.pathPrefix, req.workspaceRoot, homeDir) ?? resolve(req.workspaceRoot, rule.pathPrefix);
+        const denyBaseDir = rule.workspaceRoot ?? req.workspaceRoot;
+        const lexPrefix = normalizeCandidatePath(rule.pathPrefix, denyBaseDir, homeDir) ?? resolve(denyBaseDir, rule.pathPrefix);
         let normPrefix = lexPrefix;
         try {
           normPrefix = resolvePathThroughSymlinks(lexPrefix);
@@ -441,7 +691,7 @@ export function matchRulesFromList<
       }
     }
     if (rule.scope === 'always') return rule;
-    if (rule.scope === 'workspace' && workspaceRootsMatch(rule.workspaceRoot, req.workspaceRoot)) return rule;
+    if (rule.scope === 'workspace' && ruleMatchesRequestWorkspace(rule.workspaceRoot, rule.action)) return rule;
     if (rule.scope === 'session' && rule.sessionId === req.sessionId) return rule;
   }
   return undefined;

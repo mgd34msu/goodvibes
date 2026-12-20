@@ -33,6 +33,12 @@ import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import { getAllTuiThemes, TUI_THEME_IDS, type TuiThemePalette } from './tui/themes.ts';
 import { copyToClipboard } from './tui-helpers.ts';
+import {
+  formatCheckpointLine,
+  formatMultiRepoCheckpointList,
+  formatUndoSummary,
+  runTreeSlashCommand,
+} from './tree-and-checkpoints.ts';
 
 export type SlashCommandCategory = 'session' | 'model' | 'permissions' | 'fleet' | 'workspace' | 'modules' | 'system';
 
@@ -424,17 +430,19 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         const undonePrompt = msgs[lastUserIdx]!.content;
         const anchor = msgs[lastUserIdx - 1]!;
-        const res = await ctx.client.call<{ removedMessages: number; workspaceRestored?: boolean }>('session.rewind', {
+        const res = await ctx.client.call<{
+          removedMessages: number;
+          workspaceRestored?: boolean;
+          restoredGroupId?: string;
+          restoredRepos?: readonly string[];
+        }>('session.rewind', {
           sessionId: ctx.sessionId,
           upToMessageId: anchor.id,
           restoreWorkspace: !ctx.sshActive,
         });
         ctx.pushUndoPrompt?.(undonePrompt);
         await ctx.client.loadSessionDetail(ctx.sessionId);
-        const workspaceNote = ctx.sshActive
-          ? ', local workspace untouched in --ssh mode'
-          : (res.workspaceRestored ? ', workspace files restored' : '');
-        ctx.write(`Undid last turn (${res.removedMessages} messages removed${workspaceNote}). Use /redo to resend.\n`);
+        ctx.write(formatUndoSummary(res, Boolean(ctx.sshActive)));
       },
     }),
     defineCommand({
@@ -615,44 +623,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'tree',
       category: 'session',
-      summary: 'Inspect or navigate the conversation branch tree (show | goto <id> | label <title>)',
-      usage: '/tree [show|goto <sessionId>|label <title>]',
-      complete: (a) => (a.length <= 1 ? ['show', 'goto', 'label'] : []),
-      async run(args, ctx) {
-        const sub = args[0] ?? 'show';
-        if (sub === 'goto' && args[1]) {
-          const targetId = args[1];
-          const detail = await ctx.client.loadSessionDetail(targetId);
-          const targetSess = detail?.session ?? ctx.client.getState().sessions.find((s) => s.id === targetId);
-          if (ctx.sshActive && (!targetSess || targetSess.driverId !== 'native')) {
-            const drv = targetSess?.driverId ?? 'unknown';
-            ctx.write(`Refused switching to session ${sanitizeDisplayText(targetId)} (driver "${sanitizeDisplayText(drv)}") while --ssh is active: only "native" driver sessions can run tools over SSH.\n`);
-            return;
-          }
-          ctx.setSessionId(targetId);
-          ctx.refreshStatus?.();
-          ctx.write(`Switched to branch session ${sanitizeDisplayText(targetId)}.\n`);
-          return;
-        }
-        if (sub === 'label' && args.length >= 2) {
-          const title = args.slice(1).join(' ').trim();
-          await ctx.client.call('session.update', { sessionId: ctx.sessionId, title });
-          ctx.refreshStatus?.();
-          ctx.write(`Labeled branch as "${sanitizeDisplayText(title)}".\n`);
-          return;
-        }
-        const sessions = ctx.client.getState().sessions;
-        const cur = sessions.find((s) => s.id === ctx.sessionId);
-        const rootId = cur?.parentSessionId ?? ctx.sessionId;
-        const family = sessions.filter((s) => s.id === rootId || s.parentSessionId === rootId || s.parentSessionId === ctx.sessionId);
-        const list = family.length > 0 ? family : sessions.slice(0, 10);
-        ctx.write('Conversation Tree:\n');
-        for (const s of list) {
-          const indent = s.parentSessionId ? '  └─ ' : '● ';
-          const marker = s.id === ctx.sessionId ? ' (active)' : '';
-          ctx.write(`${indent}${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(s.title)} [${sanitizeDisplayText(s.driverId)}]${marker}\n`);
-        }
-      },
+      summary: 'Inspect non-linear conversation tree, switch/summarize branches, or navigate session family',
+      usage: '/tree [list|show|switch <leafId>|summarize [branchId]|goto <sessionId>|label <title>]',
+      complete: (a) => (a.length <= 1 ? ['list', 'show', 'switch', 'summarize', 'goto', 'label'] : []),
+      run: (args, ctx) => runTreeSlashCommand(args, ctx),
     }),
 
     // --- Fleet & Autonomy ---
@@ -1110,8 +1084,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             return;
           }
           const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
-          if (cps.length === 0) { ctx.write('No checkpoints in active session.\n'); return; }
-          for (const cp of cps) ctx.write(`  ${sanitizeDisplayText(cp.id)}  ${sanitizeDisplayText(cp.commitSha.slice(0, 8))}  ${sanitizeDisplayText(cp.label)}\n`);
+          ctx.write(formatMultiRepoCheckpointList(cps));
           return;
         }
         const resolveSessionCwd = (): string => {
@@ -1126,8 +1099,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
           const target = cps.find((c) => c.id === args[1] || c.commitSha.startsWith(args[1]!));
           if (!target) { ctx.write(`Checkpoint not found: ${sanitizeDisplayText(args[1])}\n`); return; }
-          await ctx.client.call('git.checkpoint.restore', { cwd: resolveSessionCwd(), checkpoint: target });
-          ctx.write(`Restored checkpoint ${sanitizeDisplayText(target.id)} (${sanitizeDisplayText(target.commitSha.slice(0, 8))}).\n`);
+          await ctx.client.call('git.checkpoint.restore', { cwd: target.repoPath ?? resolveSessionCwd(), checkpoint: target });
+          ctx.write(`Restored checkpoint:${formatCheckpointLine(target)}\n`);
           return;
         }
         const cp = await ctx.client.call<CheckpointRecord>('git.checkpoint.create', {
@@ -1135,7 +1108,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           sessionId: ctx.sessionId,
           turnNumber: ctx.nextCheckpointNum(),
         });
-        ctx.write(`Checkpoint ${sanitizeDisplayText(cp.id)} saved (${sanitizeDisplayText(cp.commitSha.slice(0, 8))}).\n`);
+        ctx.write(`Checkpoint saved:${formatCheckpointLine(cp)}\n`);
       },
     }),
     defineCommand({
@@ -1161,9 +1134,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const activeProj = activeSess?.projectId
           ? st.projects.find((p) => p.id === activeSess.projectId)
           : undefined;
-        const restoreCwd = activeSess?.worktreePath ?? activeProj?.path ?? ctx.cwd;
+        const restoreCwd = target.repoPath ?? activeSess?.worktreePath ?? activeProj?.path ?? ctx.cwd;
         await ctx.client.call('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target });
-        ctx.write(`Restored workspace to checkpoint ${sanitizeDisplayText(target.id)} (${sanitizeDisplayText(target.commitSha.slice(0, 8))}).\n`);
+        ctx.write(`Restored workspace to checkpoint:${formatCheckpointLine(target)}\n`);
       },
     }),
     defineCommand({

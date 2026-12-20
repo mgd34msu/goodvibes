@@ -1280,7 +1280,7 @@ After importing:
 - `/export [markdown|json]` — Export the active session as redacted Markdown or JSON (session)
 - `/search <query>` — Search across sessions and message history (session)
 - `/clear` — Clear the terminal viewport and start a fresh chat session (session)
-- `/tree [show|goto <sessionId>|label <title>]` — Inspect or navigate the conversation branch tree (show | goto <id> | label <title>) (session)
+- `/tree [list|show|switch <leafId>|summarize [branchId]|goto <sessionId>|label <title>]` — Inspect non-linear conversation tree, switch/summarize branches, or navigate session family (session)
 - `/agent` — Toggle the integrated Agent/Autonomy & Fleet cockpit pane (fleet)
 - `/fleet [--all]` — Show active agent fleet (--all includes background services) (fleet)
 - `/delegate <title> :: <prompt>` — Spawn a parallel subagent task in Fleet (fleet)

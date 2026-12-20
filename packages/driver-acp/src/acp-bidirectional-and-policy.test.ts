@@ -518,7 +518,7 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
     expect(dispRes.sent).toBe(false);
     expect(dispSent).toHaveLength(0);
 
-    // C-R4 #6: AcpHostService.stopAll() during in-flight startHostedSession stops the late session instead of leaking it
+    // AcpHostService.stopAll() during in-flight startHostedSession stops the late session instead of leaking it
     let releaseStart!: () => void;
     let notifyStart1Entered!: () => void;
     const start1Entered = new Promise<void>((r) => { notifyStart1Entered = r; });
@@ -550,12 +550,12 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
     await stopAllP;
     expect(lateSessionStopped).toBe(true);
     expect(racingHost.getState('race_1')).toBeUndefined();
-    // C-R6 #11: plain-object `notebook_operations` accepted inside writeScope and refused outside writeScope / lacking path
+    // Plain-object `notebook_operations` accepted inside writeScope and refused outside writeScope / lacking path
     expect(runnerCeilingRefusal(ceiling, { kind: 'edit', rawInput: { notebook_operations: { path: `${wsDir}/nb.ipynb` } } })).toBeNull();
     expect(runnerCeilingRefusal(ceiling, { kind: 'edit', rawInput: { notebook_operations: { path: '/etc/passwd' } } })).not.toBeNull();
     expect(runnerCeilingRefusal(ceiling, { kind: 'edit', rawInput: { notebook_operations: { op: 'add_cell' } } })).not.toBeNull();
 
-    // C-R6 #9: AcpHostService rejects concurrent startHostedSession and fences per-session stopSession during startup
+    // AcpHostService rejects concurrent startHostedSession and fences per-session stopSession during startup
     let releaseRace2!: () => void;
     let notifyRace2Entered!: () => void;
     const race2Entered = new Promise<void>((r) => { notifyRace2Entered = r; });
@@ -589,12 +589,12 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
     expect(race2Stopped).toBe(true);
     expect(racingHost2.getState('race_2')).toBeUndefined();
 
-    // C-R7 P1-3: `..notes.md` inside writeScope MUST be allowed (not misclassified as parent escape)
+    // `..notes.md` inside writeScope MUST be allowed (not misclassified as parent escape)
     expect(
       runnerCeilingRefusal(ceiling, { kind: 'edit', rawInput: { path: `${wsDir}/..notes.md` } }),
     ).toBeNull();
 
-    // C-R7 P1-6: runnerCeilingRefusal enforces writeScope on targetPaths/target_paths/directory/dir/folder/root/basePath/directories/dirs
+    // runnerCeilingRefusal enforces writeScope on targetPaths/target_paths/directory/dir/folder/root/basePath/directories/dirs
     expect(runnerCeilingRefusal(ceiling, { kind: 'edit', rawInput: { targetPaths: ['/etc/passwd'] } })).not.toBeNull();
     expect(runnerCeilingRefusal(ceiling, { kind: 'edit', rawInput: { target_paths: ['/etc/passwd'] } })).not.toBeNull();
     expect(runnerCeilingRefusal(ceiling, { kind: 'edit', rawInput: { directory: '/etc' } })).not.toBeNull();
@@ -607,7 +607,7 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
     expect(runnerCeilingRefusal(ceiling, { kind: 'edit', rawInput: { targetPaths: [`${wsDir}/ok.ts`] } })).toBeNull();
     expect(runnerCeilingRefusal(ceiling, { kind: 'edit', rawInput: { directory: `${wsDir}/sub` } })).toBeNull();
 
-    // C-R7 P2-8: ACP HTTP MCP server headers are forwarded as [{ name, value }] and parsed back into DriverMcpServerSpec.headers
+    // ACP HTTP MCP server headers are forwarded as [{ name, value }] and parsed back into DriverMcpServerSpec.headers
     let receivedMcpServers: ReadonlyArray<{ readonly id: string; readonly url?: string | undefined; readonly headers?: Record<string, string> | undefined }> | undefined;
     const { proc: mcpProc } = createPipeSubprocess({
       supportsHttpMcp: true,
@@ -628,7 +628,7 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
     ]);
     await mcpSess.stop();
 
-    // C-R7 P3-9: AcpHostService.stopSession() during a failing prompt keeps entry.state === 'stopped' (never reverts to 'failed')
+    // AcpHostService.stopSession() during a failing prompt keeps entry.state === 'stopped' (never reverts to 'failed')
     let rejectPrompt!: (e: Error) => void;
     let capturedEntry: { state: string } | undefined;
     const stopFailHost = new AcpHostService(() => ({
@@ -660,7 +660,7 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
     await expect(promptFailP).rejects.toThrow(/stopped mid-prompt/i);
     expect(capturedEntry.state).toBe('stopped');
 
-    // C-R8 P1 #6: cwd/working_dir acts strictly as a base directory, NEVER as a write target itself
+    // cwd/working_dir acts strictly as a base directory, NEVER as a write target itself
     const repoCeiling = { workingDirectory: '/tmp/repo', writeScope: ['/tmp/repo/src'] };
     expect(
       runnerCeilingRefusal(repoCeiling, { kind: 'edit', rawInput: { cwd: '/tmp/repo/src' } }),
@@ -672,7 +672,7 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
       runnerCeilingRefusal(repoCeiling, { kind: 'edit', rawInput: { working_dir: '/etc', path: 'passwd' } }),
     ).toContain('outside writeScope');
 
-    // C-R8 P1 #7 (ACP side): startSession propagates non-default claudeConfigDir into spawned env while preserving party env & default ~/.claude omission
+    // ACP startSession propagates non-default claudeConfigDir into spawned env while preserving party env & default ~/.claude omission
     const { homedir } = await import('node:os');
     let capturedCustomClaudeEnv: Record<string, string> = {};
     const { proc: claudeCfgProc } = createPipeSubprocess({
@@ -694,7 +694,7 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
     expect(capturedCustomClaudeEnv['CLAUDE_CONFIG_DIR']).toMatch(/^(?:\/private)?\/tmp\/custom-claude-profile$/);
     expect(acpConnectionParty(capturedCustomClaudeEnv)).toEqual({ party: 'other', who: 'channel:matrix' });
 
-    // C-R8 P2 #8: post-stop() setModel() rejects immediately without hanging
+    // post-stop() setModel() rejects immediately without hanging
     await claudeCfgSess.stop();
     await expect(claudeCfgSess.setModel!('claude-sonnet-4')).rejects.toThrow(/closed/i);
 

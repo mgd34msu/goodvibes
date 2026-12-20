@@ -23,10 +23,13 @@ install_shim() {
   local name="$1"
   local target="$2"
   local shim="${BIN_DIR}/${name}"
+  local tmp_shim="${BIN_DIR}/.${name}.new.$$"
   local quoted_target
   printf -v quoted_target '%q' "${REPO_DIR}/${target}"
-  printf '#!/usr/bin/env bash\nexec bun %s "$@"\n' "${quoted_target}" > "${shim}"
-  chmod 0755 -- "${shim}"
+  rm -f -- "${tmp_shim}"
+  printf '#!/usr/bin/env bash\nexec bun %s "$@"\n' "${quoted_target}" > "${tmp_shim}"
+  chmod 0755 -- "${tmp_shim}"
+  mv -f -- "${tmp_shim}" "${shim}"
 }
 
 install_shim "goodvibes" "apps/cli/src/index.ts"

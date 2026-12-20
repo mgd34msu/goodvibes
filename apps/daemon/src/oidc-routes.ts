@@ -47,7 +47,11 @@ export interface DaemonOidcAuthService {
   readonly handleOidcStart: (req: Request, helpers: HttpRequestHelpers) => Promise<Response>;
   readonly handleOidcCallback: (req: Request, helpers: HttpRequestHelpers) => Promise<Response>;
   readonly handleOidcLogout: (req: Request, helpers: HttpRequestHelpers) => Promise<Response>;
-  readonly isUserPrincipalActive: (userId: string, epoch?: number) => boolean;
+  readonly isUserPrincipalActive: (
+    userId: string,
+    epoch?: number,
+    opts?: { readonly authSource?: 'oidc' | 'cloudflare-jwt' | undefined; readonly issuer?: string | undefined },
+  ) => boolean;
   readonly revokeUserLocally: (userId: string, reason?: string) => { readonly epoch: number };
 }
 
@@ -133,9 +137,18 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     return { service: svc, config: cfg };
   };
 
-  const isUserPrincipalActive = (userId: string, epoch?: number): boolean => {
+  const isUserPrincipalActive: DaemonOidcAuthService['isUserPrincipalActive'] = (userId, epoch, opts) => {
     const trimmed = userId.trim();
     if (!trimmed) return false;
+    if (opts?.authSource !== 'cloudflare-jwt') {
+      const cfg = readStoredConfig();
+      if (!cfg || !cfg.enabled) {
+        return false;
+      }
+      if (opts?.issuer && cfg.issuerUrl.replace(/\/+$/, '') !== opts.issuer.replace(/\/+$/, '')) {
+        return false;
+      }
+    }
     const revoked = readRevokedUsers()[trimmed];
     if (revoked) {
       const tokenEpoch = epoch ?? 0;
@@ -214,6 +227,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
         }),
       );
     }
+    const badRelay = daemon.auth.rejectInvalidPresentedRelayCode(req.headers);
+    if (badRelay) return withCors(badRelay);
     const active = getOidcService();
     if (!active) {
       return withCors(
@@ -259,6 +274,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
         }),
       );
     }
+    const badRelay = daemon.auth.rejectInvalidPresentedRelayCode(req.headers);
+    if (badRelay) return withCors(badRelay);
     const active = getOidcService();
     if (!active) {
       const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
@@ -431,6 +448,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
         }),
       );
     }
+    const badRelay = daemon.auth.rejectInvalidPresentedRelayCode(req.headers);
+    if (badRelay) return withCors(badRelay);
     const cookieId = daemon.auth.readCookieValue(req, 'gv_session');
     if (cookieId && !isAllowedForRequest(true)) {
       return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
@@ -524,9 +543,46 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           daemon.secrets.set('oidc.clientSecret', p.clientSecret.trim(), 'daemon-needed');
         }
 
+        const prevCfg = readStoredConfig();
         daemon.sink.setSetting(OIDC_CONFIG_SETTING_KEY, cfg);
         cachedService = null;
         cachedConfigJson = '';
+        const shouldRevokeOidcSessions =
+          !cfg.enabled
+          || Boolean(
+            prevCfg
+            && (
+              prevCfg.issuerUrl !== cfg.issuerUrl
+              || prevCfg.clientId !== cfg.clientId
+              || prevCfg.defaultRole !== cfg.defaultRole
+              || JSON.stringify(prevCfg.workspaceIds ?? null) !== JSON.stringify(cfg.workspaceIds ?? null)
+              || JSON.stringify(prevCfg.roleMapping ?? null) !== JSON.stringify(cfg.roleMapping ?? null)
+            ),
+          );
+        if (shouldRevokeOidcSessions) {
+          const oidcPrincipalKeys = new Set<string>();
+          for (const [cookieId, entry] of [...daemon.auth.browserSessions.entries()]) {
+            if (entry.authSource === 'oidc' || (entry.principal.kind === 'user' && entry.principal.authSource === 'oidc')) {
+              oidcPrincipalKeys.add(entry.principalKey);
+              daemon.auth.browserSessions.delete(cookieId);
+              daemon.auth.revokeCookieConnections(cookieId);
+            }
+          }
+          for (const wsEntry of [...daemon.auth.activeDeviceWsEntries]) {
+            if (wsEntry.principalKey && wsEntry.principalKey.startsWith('user:')) {
+              oidcPrincipalKeys.add(wsEntry.principalKey);
+            }
+          }
+          for (const sseClient of [...daemon.auth.activeSseClients]) {
+            if (sseClient.principal?.kind === 'user' && sseClient.principal.authSource === 'oidc' && sseClient.principalKey) {
+              oidcPrincipalKeys.add(sseClient.principalKey);
+            }
+          }
+          for (const key of oidcPrincipalKeys) {
+            daemon.auth.revokePrincipalSessions(key);
+          }
+          daemon.auth.invalidateAuthCache();
+        }
         return {
           ok: true,
           enabled: cfg.enabled,
@@ -570,6 +626,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
         { status: 405, headers: { ...securityHeaders(), Allow: 'GET' } },
       ));
     }
+    const badRelay = daemon.auth.rejectInvalidPresentedRelayCode(req.headers);
+    if (badRelay) return helpers.withCors(badRelay);
     const cfg = readStoredConfig();
     const enabled = Boolean(cfg?.enabled);
     return helpers.withCors(Response.json(

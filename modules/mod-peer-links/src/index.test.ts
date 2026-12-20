@@ -144,10 +144,10 @@ describe('mod-peer-links', () => {
       expect(res.chunksForwarded).toBe(2);
       expect(calls.length).toBe(4);
       expect(calls.map((c) => c.body.method)).toEqual([
-        'handoff.init',
-        'handoff.chunk',
-        'handoff.chunk',
-        'handoff.commit',
+        'session.handoff.init',
+        'session.handoff.chunk',
+        'session.handoff.chunk',
+        'session.handoff.commit',
       ]);
       expect(calls[0]?.url).toBe('https://build.tail.example:4410/gv/api/rpc');
       expect(calls[0]?.addresses).toEqual(['100.64.10.5']);
@@ -222,6 +222,63 @@ describe('mod-peer-links', () => {
       await expect(
         store.forwardHandoffChunks(link.id, {}, [], {}, { bearerToken }),
       ).rejects.toThrow(/Active peer link not found/i);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('peers.rpc and peers.revokeLink reject continuation and short-lived credentials', async () => {
+    const db = new Database(':memory:');
+    try {
+      let caller: { kind: 'owner' | 'device'; authSource?: 'cookie' | 'token' | 'continuation'; credentialExpiresAt?: number } = {
+        kind: 'owner',
+        authSource: 'token',
+      };
+      const mod = createPeerLinksModule(db, () => 'ask', undefined, undefined, () => caller);
+      const handlers = new Map<string, (raw: unknown) => Promise<unknown>>();
+      await mod.setup({
+        registerRpc(reg) {
+          handlers.set(reg.method, async (raw: unknown) => reg.handler(reg.inputSchema.parse(raw)));
+        },
+        publishEvent() {
+          throw new Error('Unexpected publishEvent');
+        },
+      });
+
+      const created = await handlers.get('peers.createLink')!({
+        label: 'worker-peer',
+        url: 'https://peer.example.test:4410',
+        linkOrigin: 'test',
+        requestedCeiling: 'ask',
+      }) as { link: { id: string }; bearerToken: string };
+
+      // Continuation caller rejected on peers.rpc and peers.revokeLink
+      caller = { kind: 'owner', authSource: 'continuation' };
+      await expect(handlers.get('peers.rpc')!({
+        linkId: created.link.id,
+        method: 'system.ping',
+        bearerToken: created.bearerToken,
+      })).rejects.toThrow(/continuation/i);
+      await expect(handlers.get('peers.revokeLink')!({
+        linkId: created.link.id,
+      })).rejects.toThrow(/continuation/i);
+
+      // Short-lived (credentialExpiresAt) caller also rejected
+      caller = { kind: 'owner', authSource: 'token', credentialExpiresAt: Date.now() + 60_000 };
+      await expect(handlers.get('peers.rpc')!({
+        linkId: created.link.id,
+        method: 'system.ping',
+        bearerToken: created.bearerToken,
+      })).rejects.toThrow(/short-lived|continuation/i);
+      await expect(handlers.get('peers.revokeLink')!({
+        linkId: created.link.id,
+      })).rejects.toThrow(/short-lived|continuation/i);
+
+      // Normal owner succeeds
+      caller = { kind: 'owner', authSource: 'token' };
+      expect(await handlers.get('peers.revokeLink')!({ linkId: created.link.id })).toEqual({ revoked: true });
+
+      await mod.dispose?.();
     } finally {
       db.close();
     }

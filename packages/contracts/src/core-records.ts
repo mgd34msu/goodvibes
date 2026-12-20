@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { SessionWorkspaceRootSchema } from './execution-schemas.ts';
 
 // ---------------------------------------------------------------------------
 // Core Enumerations
@@ -198,9 +199,11 @@ export const SessionRecordSchema = z.object({
   model: z.string().optional(),
   worktreePath: z.string().optional(),
   branchName: z.string().optional(),
+  workspaceRoots: z.array(SessionWorkspaceRootSchema).optional(),
+  activeLeafId: z.string().min(1).optional(),
   originNodeId: z.string().min(1).optional(),
   leaseFencingToken: z.number().int().nonnegative().optional(),
-  status: z.enum(['idle', 'running', 'waiting_approval', 'closed']),
+  status: z.enum(['idle', 'running', 'waiting_approval', 'suspended', 'closed']),
   activeTurnId: z.string().nullable(),
   lastUsage: TurnUsageSchema.optional(),
   createdAt: z.number().int(),
@@ -224,6 +227,8 @@ export const MessageRecordSchema = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),
   turnId: z.string().optional(),
+  parentId: z.string().min(1).optional(),
+  branchId: z.string().min(1).optional(),
   role: z.enum(['user', 'assistant', 'system']),
   content: z.string(),
   thinking: z.string().optional(),
@@ -266,6 +271,9 @@ export const CheckpointRecordSchema = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),
   turnId: z.string().optional(),
+  groupId: z.string().min(1).optional(),
+  repoPath: z.string().min(1).optional(),
+  projectId: z.string().min(1).optional(),
   refName: z.string().min(1),
   commitSha: z.string().min(1),
   label: z.string(),

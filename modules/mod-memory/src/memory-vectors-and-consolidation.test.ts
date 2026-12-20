@@ -2898,7 +2898,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
     }
   });
 
-  test('Wave 4A: secondary indexes, conditional FTS5 rebuild, filtered vec0 KNN + batched hydration, BM25 score preservation, and semanticRetrievalAvailable', async () => {
+  test('secondary indexes, conditional FTS5 rebuild, filtered vec0 KNN + batched hydration, BM25 score preservation, and semanticRetrievalAvailable', async () => {
     // 1. Secondary indexes exist & re-opening an already-synced DB does NOT rebuild FTS5 unconditionally
     const db = new Database(':memory:');
     try {

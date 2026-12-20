@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { choiceAnswer, fakePort, noulAnswer } from '@goodvibes/judgment/testing';
@@ -774,10 +774,9 @@ describe('macOS MDM Binary Plist (bplist00) pure-TS parser', () => {
       expectManagedPolicyErrorCode(() => parseBinaryPlist(polluted), 'MALFORMED_PLIST');
     }
 
-    // Unsupported binary markers: data (0x4n), date (0x33), UID (0x8n), set (0xCn)
+    // Unsupported binary markers: UID (0x8n), set (0xCn), invalid date width (0x32)
     const unsupportedMarkers: readonly (readonly number[])[] = [
-      [0x44, 0xde, 0xad, 0xbe, 0xef], // data (0x44, 4 bytes)
-      [0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // date (0x33, 8-byte float64)
+      [0x32, 0x00, 0x00, 0x00, 0x00], // invalid date width (must be 0x33)
       [0x80, 0x01], // UID (0x80, 1 byte)
       [0xc0], // set (0xC0, 0 elements)
     ];
@@ -790,6 +789,83 @@ describe('macOS MDM Binary Plist (bplist00) pure-TS parser', () => {
         },
       });
       expectManagedPolicyErrorCode(() => parseBinaryPlist(plist), 'MALFORMED_PLIST');
+    }
+  });
+
+  test('decodes bplist00 <date> (0x33) and <data> (0x4n) with exact parity to parseXmlPlist', () => {
+    // 2026-06-15T12:30:45Z -> Unix seconds = 1781526645 -> CF seconds since 2001-01-01T00:00:00Z = 803219445
+    const cfSeconds = (Date.UTC(2026, 5, 15, 12, 30, 45) / 1000) - 978_307_200;
+    const dateBytes = new Uint8Array(9);
+    dateBytes[0] = 0x33;
+    new DataView(dateBytes.buffer).setFloat64(1, cfSeconds, false);
+    const dataBytes = [0x44, 0xde, 0xad, 0xbe, 0xef]; // 4 bytes -> base64 "3q2+7w=="
+
+    const bplist = encodeBplist00({
+      schemaVersion: 1,
+      organization: 'Acme MDM',
+      lockedSettings: {
+        payloadTimestamp: { __tag: 'raw', bytes: [...dateBytes] },
+        payloadBlob: { __tag: 'raw', bytes: dataBytes },
+      },
+    });
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>schemaVersion</key><integer>1</integer>
+  <key>organization</key><string>Acme MDM</string>
+  <key>lockedSettings</key>
+  <dict>
+    <key>payloadTimestamp</key><date>2026-06-15T12:30:45Z</date>
+    <key>payloadBlob</key><data>3q2+7w==</data>
+  </dict>
+</dict>
+</plist>`;
+
+    const parsedBin = parseBinaryPlist(bplist);
+    const parsedXml = parseXmlPlist(xml);
+    expect(parsedBin).toEqual(parsedXml);
+    expect(parsedBin).toEqual({
+      schemaVersion: 1,
+      organization: 'Acme MDM',
+      lockedSettings: {
+        payloadTimestamp: '2026-06-15T12:30:45Z',
+        payloadBlob: '3q2+7w==',
+      },
+    });
+
+    // Also verifies full loadManagedPolicyWithSource succeeds on MDM bplist00 containing date & data inside lockedSettings
+    const dir = makeTempDir('gv-mp-datedata-');
+    try {
+      const p = join(dir, 'mdm.plist');
+      writeFileSync(p, bplist);
+      const loaded = loadManagedPolicyWithSource({ policyPath: p });
+      expect(loaded?.format).toBe('plist');
+      expect(loaded?.policy.lockedSettings?.['payloadTimestamp']).toBe('2026-06-15T12:30:45Z');
+      expect(loaded?.policy.lockedSettings?.['payloadBlob']).toBe('3q2+7w==');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('loadManagedPolicyWithSource refuses symlinks and world-writable policy files fail-closed', () => {
+    const dir = makeTempDir('gv-mp-symlink-');
+    try {
+      const target = join(dir, 'real-policy.json');
+      const link = join(dir, 'link-policy.json');
+      writeFileSync(target, JSON.stringify({ schemaVersion: 1, organization: 'Acme' }), { mode: 0o644 });
+      symlinkSync(target, link);
+
+      expectManagedPolicyErrorCode(() => loadManagedPolicyWithSource({ policyPath: link }), 'READ_FAILED');
+
+      if (process.platform !== 'win32') {
+        const writable = join(dir, 'world-writable.json');
+        writeFileSync(writable, JSON.stringify({ schemaVersion: 1, organization: 'Acme' }), { mode: 0o644 });
+        chmodSync(writable, 0o666);
+        expectManagedPolicyErrorCode(() => loadManagedPolicyWithSource({ policyPath: writable }), 'READ_FAILED');
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

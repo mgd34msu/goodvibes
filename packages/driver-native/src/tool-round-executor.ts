@@ -97,6 +97,8 @@ export interface ExecuteToolCallRoundInput {
   readonly pinnedWireTools: readonly CoreToolDefinition[] | undefined;
   readonly sessionId: string;
   readonly cwd: string;
+  readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+  readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
   readonly maxParallelToolCalls: number;
   readonly activeRepairContext: string | undefined;
   readonly signal: AbortSignal;
@@ -141,6 +143,8 @@ export async function executeToolCallRound(
     pinnedWireTools,
     sessionId,
     cwd,
+    additionalWorkspaceRoots,
+    readOnlyWorkspaceRoots,
     maxParallelToolCalls,
     activeRepairContext,
     signal,
@@ -603,6 +607,8 @@ export async function executeToolCallRound(
                 const toolOut = await tool.execute(effectiveData, {
                   sessionId,
                   workspaceRoot: cwd,
+                  ...(additionalWorkspaceRoots && additionalWorkspaceRoots.length > 0 ? { additionalWorkspaceRoots } : {}),
+                  ...(readOnlyWorkspaceRoots && readOnlyWorkspaceRoots.length > 0 ? { readOnlyWorkspaceRoots } : {}),
                   signal,
                   exposure,
                   taintLedger,

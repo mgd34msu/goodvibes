@@ -1,11 +1,13 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
+import { runSchemaMigrations } from '@goodvibes/kernel';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
 import {
   MemoryStore,
   type ReplicatedMemoryEntry,
   type ReplicatedMemoryTombstone,
 } from './index.ts';
+import { MOD_MEMORY_MIGRATIONS } from './migrations.ts';
 
 function createCountingEmbeddingProvider(dims = 8): {
   readonly provider: EmbeddingProvider;
@@ -31,7 +33,7 @@ function createCountingEmbeddingProvider(dims = 8): {
   return { provider, embeddedTexts };
 }
 
-describe('WL-P5-D1-04: Monotonic-security CRDT Memory Replication', () => {
+describe('Monotonic-security CRDT Memory Replication', () => {
   test('exportReplicableMemories exports only global/project scopes, redacts export text, and never leaks private session memories', () => {
     const db = new Database(':memory:');
     try {
@@ -298,6 +300,76 @@ describe('WL-P5-D1-04: Monotonic-security CRDT Memory Replication', () => {
       expect(store.get('mem-agent-1')?.content).toBe('Revived at higher lamport rev 9');
     } finally {
       db.close();
+    }
+  });
+
+  test('migration v3 backfills pre-v2 global/project memories and paginated export never skips entries across tombstones', () => {
+    const db = new Database(':memory:');
+    try {
+      // Simulate a pre-v2 database with 5 existing global/project memories + 1 private session memory
+      runSchemaMigrations(db, 'mod-memory', MOD_MEMORY_MIGRATIONS.slice(0, 1), {
+        allowBaselineChecksumAdoption: true,
+      });
+      const insertLegacy = db.query(
+        `INSERT INTO mod_memories (id, scope, scope_id, title, content, tags_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, '[]', ?)`,
+      );
+      for (let i = 1; i <= 3; i += 1) {
+        insertLegacy.run(`legacy-global-${i}`, 'global', null, `Legacy G${i}`, `Global content ${i}`, i * 100);
+      }
+      for (let i = 1; i <= 2; i += 1) {
+        insertLegacy.run(`legacy-proj-${i}`, 'project', 'proj-1', `Legacy P${i}`, `Project content ${i}`, 400 + i * 100);
+      }
+      insertLegacy.run('legacy-sess-1', 'session', 'sess-1', 'Private', 'Session secret', 900);
+
+      // Upgrade via MemoryStore (runs v2 + v3 backfill migration)
+      const store = new MemoryStore(db, { nodeId: 'node-upgrade' });
+      const exportedLegacy = store.exportReplicableMemories(0, { scopes: ['global', 'project'] });
+      expect(exportedLegacy.entries.map((e) => e.id).sort()).toEqual([
+        'legacy-global-1',
+        'legacy-global-2',
+        'legacy-global-3',
+        'legacy-proj-1',
+        'legacy-proj-2',
+      ]);
+      expect(exportedLegacy.entries.every((e) => e.lamportRev >= 1)).toBe(true);
+      expect(exportedLegacy.entries.some((e) => e.id === 'legacy-sess-1')).toBe(false);
+    } finally {
+      db.close();
+    }
+
+    // Pagination test: 5 live memories (rev 1..5) + 1 tombstone (rev 7) with limit=2 must export EVERY item across pages
+    const db2 = new Database(':memory:');
+    try {
+      const store2 = new MemoryStore(db2, { nodeId: 'node-pager' });
+      const createdIds: string[] = [];
+      for (let i = 1; i <= 6; i += 1) {
+        const rec = store2.save({
+          scope: 'global',
+          title: `Paged Memory ${i}`,
+          content: `Content for paged item ${i}`,
+          writtenBy: 'owner',
+        });
+        createdIds.push(rec.id);
+      }
+      store2.delete(createdIds[5]!);
+
+      const seenEntryIds: string[] = [];
+      const seenTombstoneIds: string[] = [];
+      let cursor = 0;
+      for (let page = 0; page < 10; page += 1) {
+        const batch = store2.exportReplicableMemories(cursor, { scopes: ['global'], limit: 2 });
+        if (batch.entries.length === 0 && batch.tombstones.length === 0) break;
+        for (const e of batch.entries) seenEntryIds.push(e.id);
+        for (const t of batch.tombstones) seenTombstoneIds.push(t.memoryId);
+        expect(batch.maxLamportRev).toBeGreaterThan(cursor);
+        cursor = batch.maxLamportRev;
+      }
+
+      expect(seenEntryIds).toEqual(createdIds.slice(0, 5));
+      expect(seenTombstoneIds).toEqual([createdIds[5]!]);
+    } finally {
+      db2.close();
     }
   });
 });

@@ -25,3 +25,33 @@ export type {
 } from './types.ts';
 export { ContractEngine } from './engine.ts';
 export { createContractsModule } from './module.ts';
+export { MOD_CONTRACTS_MIGRATIONS, MOD_CONTRACTS_OWNED_TABLES } from './migrations.ts';
+export {
+  KANBAN_CARD_STATUSES,
+  KanbanBoardStore,
+  KanbanCardStatusSchema,
+  registerKanbanRpcs,
+  type ClaimKanbanCardInput,
+  type ClaimKanbanCardResult,
+  type CreateKanbanCardInput,
+  type KanbanBoardOptions,
+  type KanbanCardRecord,
+  type KanbanCardStatus,
+  type ListKanbanCardsFilter,
+  type MoveKanbanCardInput,
+  type MoveKanbanCardResult,
+  type RegisterKanbanRpcDeps,
+  type ReleaseKanbanCardInput,
+  type ReleaseKanbanCardResult,
+} from './kanban.ts';
+export {
+  screenForgeUntrustedText,
+  triageInboundForgeItem,
+  type ForgeInboundComment,
+  type ForgeTriageOptions,
+  type ForgeTriageResult,
+  type ForgeTriageScreener,
+  type InboundForgeItemInput,
+  type ScreenedUntrustedTextResult,
+  type TriageSessionPolicy,
+} from './triage.ts';

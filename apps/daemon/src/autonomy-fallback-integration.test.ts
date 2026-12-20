@@ -639,7 +639,7 @@ describe('& + model-free autonomy fallback', () => {
         while (!(await peerSseReader.read()).done) { /* drain until server closes */ }
       })();
 
-      // Phase 1: Disable mod-peer-links -> peer cookie, WS, SSE MUST close; device cookie, WS, SSE MUST stay alive!
+      // Step 1: Disable mod-peer-links -> peer cookie, WS, SSE MUST close; device cookie, WS, SSE MUST stay alive!
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-peer-links', enabled: false })).ok).toBe(true);
       await peerWsClosedPromise;
       await peerSseDrained;
@@ -662,7 +662,7 @@ describe('& + model-free autonomy fallback', () => {
       expect(devWsClosed).toBe(false);
       expect(devWs.readyState).toBe(WebSocket.OPEN);
 
-      // Phase 2: Re-enable mod-peer-links, open fresh peer cookie/WS/SSE, then disable mod-remote-access!
+      // Step 2: Re-enable mod-peer-links, open fresh peer cookie/WS/SSE, then disable mod-remote-access!
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-peer-links', enabled: true })).ok).toBe(true);
       const peerCreate2 = await callRpc<{ bearerToken: string }>(daemon.url, daemon.token, 'peers.createLink', {
         label: 'Teammate2',

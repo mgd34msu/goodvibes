@@ -17,6 +17,7 @@ import {
   isNonOwnerTurn,
   isRateLimitOrQuotaError,
   NdjsonLineBuffer,
+  partitionWorkspaceBinds,
   redactLocalText,
   resolveEffectiveHarnessRiskClass,
   resolveEffectiveTurnInputParty,
@@ -141,6 +142,7 @@ export class CodexAgentDriver implements AgentDriver {
     cwd: string,
     sandboxPolicy?: SpawnSandboxPolicy,
     turnInputParty?: DriverSessionOptions['turnInputParty'],
+    workspaceBinds?: { readonly roRoots: readonly string[]; readonly rwRoots: readonly string[] },
   ): CodexSubprocessLike {
     const bin = this.options.binaryPath ?? resolveHarnessBinary('codex', { env: this.options.env }) ?? 'codex';
     const sourceEnv = this.options.env ?? process.env;
@@ -158,6 +160,12 @@ export class CodexAgentDriver implements AgentDriver {
     const effectiveSandboxPolicy: SpawnSandboxPolicy =
       requireOsContainment && requestedSandboxPolicy === 'host' ? 'contain' : requestedSandboxPolicy;
     const binds = resolveHarnessSandboxBinds('codex', { env });
+    const mergedRoBinds = workspaceBinds && workspaceBinds.roRoots.length > 0
+      ? [...new Set([...binds.extraRoBinds, ...workspaceBinds.roRoots])]
+      : binds.extraRoBinds;
+    const mergedRwBinds = workspaceBinds && workspaceBinds.rwRoots.length > 0
+      ? [...new Set([...binds.extraRwBinds, ...workspaceBinds.rwRoots])]
+      : binds.extraRwBinds;
     const spawnContained = this.options.spawnContainedImpl ?? spawnContainedProcess;
     const handle = spawnContained([bin, 'app-server'], {
       cwd,
@@ -165,8 +173,8 @@ export class CodexAgentDriver implements AgentDriver {
       sandboxPolicy: effectiveSandboxPolicy,
       boundary: requireOsContainment ? 'required' : 'host-allowed',
       isolateNetwork: false,
-      extraRoBinds: binds.extraRoBinds,
-      extraRwBinds: binds.extraRwBinds,
+      extraRoBinds: mergedRoBinds,
+      extraRwBinds: mergedRwBinds,
     });
     if (!handle.stdin || !handle.stdout) {
       try { handle.kill(); } catch { /* ignore */ }
@@ -416,7 +424,16 @@ export class CodexAgentDriver implements AgentDriver {
     assertDriverModelCompatible('codex', sessionOpts.model);
     const sourceEnv = this.options.env ?? process.env;
     const effectiveParty = resolveEffectiveTurnInputParty(sessionOpts.turnInputParty, sourceEnv);
-    const proc = this.spawnAppServer(sessionOpts.cwd, sessionOpts.sandboxPolicy, effectiveParty);
+    const isNonOwnerSession = isNonOwnerTurn(effectiveParty, sourceEnv);
+    const isPlanMode = sessionOpts.permissionMode === 'plan';
+    const isReadOnlySession = isPlanMode || isNonOwnerSession;
+    const workspaceBinds = partitionWorkspaceBinds(
+      sessionOpts.cwd,
+      sessionOpts.additionalWorkspaceRoots,
+      sessionOpts.readOnlyWorkspaceRoots,
+      isReadOnlySession,
+    );
+    const proc = this.spawnAppServer(sessionOpts.cwd, sessionOpts.sandboxPolicy, effectiveParty, workspaceBinds);
     const handshakeTimeoutMs = Math.max(500, this.options.handshakeTimeoutMs ?? CODEX_HANDSHAKE_TIMEOUT_MS);
 
     let nextId = 1;
@@ -474,9 +491,6 @@ export class CodexAgentDriver implements AgentDriver {
       }
       activeAbortedTurnIds.add(id);
     };
-    const isNonOwnerSession = isNonOwnerTurn(effectiveParty, sourceEnv);
-    const isPlanMode = sessionOpts.permissionMode === 'plan';
-    const isReadOnlySession = isPlanMode || isNonOwnerSession;
     const effectiveApprovalPolicy: 'on-request' | 'untrusted' =
       isReadOnlySession || sessionOpts.permissionMode === 'ask' ? 'untrusted' : 'on-request';
     let completedTurns = 0;

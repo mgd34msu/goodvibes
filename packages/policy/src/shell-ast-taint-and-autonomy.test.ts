@@ -2212,7 +2212,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
     const dynAlias = walkShellCommand('alias x="$CMD"; x', { cwd: '/tmp' });
     expect(dynAlias.unreadReasons.length).toBeGreaterThan(0);
 
-    // --- P1-5 + Milestone C R3 P0-1 & P1-4: reachesProductPastGate + extractCommandCandidatesFromRawInput ---
+    // --- reachesProductPastGate + extractCommandCandidatesFromRawInput ---
     await withTempDir('gv-r2-reach-', (ws) => {
       mkdirSync(join(ws, 'sub'), { recursive: true });
       const fakeGv = join(ws, 'fake-gv');

@@ -1371,7 +1371,7 @@ describe('mod-watchers native fs.watch, glob/directory watching, own-write suppr
     }
   });
 
-  test('Wave 5B: async chunked hashing yields every 16 files, degradedOnly skips healthy fs.watch watchers, and events emit without mod-triggers', async () => {
+  test('async chunked hashing yields every 16 files, degradedOnly skips healthy fs.watch watchers, and events emit without mod-triggers', async () => {
     const db = new Database(':memory:');
     const ws = mkdtempSync(join(tmpdir(), 'gv-watch-5b-'));
     try {

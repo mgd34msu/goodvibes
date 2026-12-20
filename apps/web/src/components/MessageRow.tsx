@@ -27,16 +27,57 @@ import { Spark } from './Spark.tsx';
 const DocumentArtifactViewer = lazy(() =>
   import('./DocumentArtifactViewer.tsx').then((m) => ({ default: m.DocumentArtifactViewer })),
 );
+const McpAppFrame = lazy(() =>
+  import('./McpAppFrame.tsx').then((m) => ({ default: m.McpAppFrame })),
+);
+
+function detectMcpUiResourceUri(text: string | undefined): string | undefined {
+  if (!text) return undefined;
+  const m = /\b(ui:\/\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+)\b/.exec(text);
+  const uri = m?.[1]?.trim();
+  return uri && !uri.includes('..') ? uri : undefined;
+}
+
+function inferMcpServerId(toolName: string): string {
+  const trimmed = toolName.trim();
+  const colonMatch = /^mcp:([^:]+):/.exec(trimmed);
+  if (colonMatch?.[1]) return colonMatch[1];
+  const doubleUnderscoreMatch = /^mcp__([^_]+)__/.exec(trimmed);
+  if (doubleUnderscoreMatch?.[1]) return doubleUnderscoreMatch[1];
+  const singleUnderscoreMatch = /^mcp_([^_]+)_/.exec(trimmed);
+  if (singleUnderscoreMatch?.[1]) return singleUnderscoreMatch[1];
+  return trimmed;
+}
+
+function resolveClientHttpBaseUrl(client: GoodVibesClient | null | undefined): string | undefined {
+  const raw = (client?.getActiveRoute?.()?.httpBaseUrl ?? client?.getActiveRoute?.()?.url ?? '').trim();
+  if (!raw) return undefined;
+  try {
+    const u = new URL(raw);
+    if (u.protocol === 'ws:') u.protocol = 'http:';
+    else if (u.protocol === 'wss:') u.protocol = 'https:';
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return undefined;
+    const cleanPath = u.pathname.replace(/\/ws\/?$/, '').replace(/\/+$/, '');
+    return `${u.origin}${cleanPath}`;
+  } catch {
+    return undefined;
+  }
+}
 
 export interface ToolCallCardProps {
   readonly tool: ToolActivitySummary;
   readonly expanded: boolean;
   readonly onToggle: (callId: string) => void;
+  readonly client?: GoodVibesClient | null | undefined;
+  readonly sessionId?: string | undefined;
+  readonly onNotify?: ((message: string, tone?: 'info' | 'success' | 'error') => void) | undefined;
 }
 
 export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps) {
-  const { tool, expanded, onToggle } = props;
+  const { tool, expanded, onToggle, client, sessionId, onNotify } = props;
+  const [showMcpApp, setShowMcpApp] = useState(false);
   const durationMs = tool.finishedAt ? Math.max(0, tool.finishedAt - tool.startedAt) : null;
+  const mcpUiUri = expanded ? detectMcpUiResourceUri(tool.detail) : undefined;
   return (
     <div className={`gv-tool-card ${tool.status}`}>
       <button
@@ -58,6 +99,29 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
         <div className="gv-tool-detail">
           {tool.detail && <pre className="gv-code"><AnsiText text={tool.detail} /></pre>}
           {tool.error && <div className="gv-text-danger">{tool.error}</div>}
+          {mcpUiUri && (
+            <div style={{ marginTop: 6 }}>
+              <button
+                type="button"
+                className="gv-btn"
+                onClick={() => setShowMcpApp((v) => !v)}
+              >
+                {showMcpApp ? 'Hide MCP App UI' : `Open MCP App (${mcpUiUri})`}
+              </button>
+              {showMcpApp && (
+                <Suspense fallback={<div className="gv-card gv-muted">Loading MCP App…</div>}>
+                  <McpAppFrame
+                    client={client ?? null}
+                    serverId={inferMcpServerId(tool.toolName)}
+                    resourceUri={mcpUiUri}
+                    sessionId={sessionId}
+                    httpBaseUrl={resolveClientHttpBaseUrl(client)}
+                    onNotify={onNotify}
+                  />
+                </Suspense>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -292,6 +356,9 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
           tool={t}
           expanded={Boolean(expandedTools[t.callId])}
           onToggle={onToggleTool}
+          client={client}
+          sessionId={m.sessionId}
+          onNotify={onNotify}
         />
       ))}
 

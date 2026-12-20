@@ -11,10 +11,24 @@ import {
 } from './core-records.ts';
 
 // ---------------------------------------------------------------------------
-// Thread Handoff Bundle v2 (WL-P5-D2-01 / WL-P5-D2-02)
+// Thread Handoff Bundle v2
 // ---------------------------------------------------------------------------
 
 export const MAX_HANDOFF_SUBAGENT_DEPTH = 3;
+export const HANDOFF_MAX_UNTRACKED_FILES = 64;
+export const HANDOFF_MAX_UNTRACKED_FILE_BYTES = 256 * 1024;
+export const HANDOFF_MAX_TOTAL_UNTRACKED_BYTES = 4 * 1024 * 1024;
+export const HANDOFF_MAX_UNTRACKED_BASE64_CHARS = Math.ceil((HANDOFF_MAX_UNTRACKED_FILE_BYTES * 4) / 3) + 4;
+
+function isSafeHandoffRelativePath(relPath: string): boolean {
+  if (!relPath || relPath.includes('\0') || relPath.includes('\\')) return false;
+  if (relPath.startsWith('/') || /^[A-Za-z]:/.test(relPath)) return false;
+  const parts = relPath.split('/');
+  for (const part of parts) {
+    if (!part || part === '.' || part === '..' || part === '.git') return false;
+  }
+  return true;
+}
 
 export const TurnInputPartySchema = z.discriminatedUnion('party', [
   z.object({ party: z.literal('owner') }),
@@ -53,10 +67,14 @@ export const HandoffContextEditSchema = z.object({
 export type HandoffContextEdit = z.infer<typeof HandoffContextEditSchema>;
 
 export const HandoffUntrackedFileSchema = z.object({
-  path: z.string().min(1).max(4096),
+  path: z
+    .string()
+    .min(1)
+    .max(4096)
+    .refine(isSafeHandoffRelativePath, { message: 'Handoff untracked file path must be a safe relative path' }),
   sha256: z.string().regex(/^[0-9a-f]{64}$/i),
-  sizeBytes: z.number().int().nonnegative(),
-  contentBase64: z.string(),
+  sizeBytes: z.number().int().nonnegative().max(HANDOFF_MAX_UNTRACKED_FILE_BYTES),
+  contentBase64: z.string().max(HANDOFF_MAX_UNTRACKED_BASE64_CHARS),
   mode: z.number().int().nonnegative().optional(),
 });
 export type HandoffUntrackedFile = z.infer<typeof HandoffUntrackedFileSchema>;
@@ -71,7 +89,13 @@ export const HandoffGitStateSchema = z.object({
   workingTreePatch: z.string().optional(),
   stagedPatch: z.string().optional(),
   unstagedPatch: z.string().optional(),
-  untrackedFiles: z.array(HandoffUntrackedFileSchema),
+  untrackedFiles: z
+    .array(HandoffUntrackedFileSchema)
+    .max(HANDOFF_MAX_UNTRACKED_FILES)
+    .refine(
+      (files) => files.reduce((sum, f) => sum + f.sizeBytes, 0) <= HANDOFF_MAX_TOTAL_UNTRACKED_BYTES,
+      { message: `Total untracked file bytes must not exceed ${HANDOFF_MAX_TOTAL_UNTRACKED_BYTES}` },
+    ),
 });
 export type HandoffGitState = z.infer<typeof HandoffGitStateSchema>;
 
@@ -121,7 +145,7 @@ export const ThreadHandoffBundleV2Schema = z.object({
 export type ThreadHandoffBundleV2 = z.infer<typeof ThreadHandoffBundleV2Schema>;
 
 // ---------------------------------------------------------------------------
-// Collaborative Rooms & Multi-User RBAC (WL-P5-D3-01 / WL-P5-D3-03)
+// Collaborative Rooms & Multi-User RBAC
 // ---------------------------------------------------------------------------
 
 export const GUEST_ACCESS_ROLES = ['view', 'comment', 'participate'] as const;

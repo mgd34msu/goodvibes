@@ -54,6 +54,8 @@
         "@goodvibes/driver-native": "workspace:*",
         "@goodvibes/driver-opencode": "workspace:*",
         "@goodvibes/fleet": "workspace:*",
+        "@goodvibes/forge-azure-devops": "workspace:*",
+        "@goodvibes/forge-bitbucket": "workspace:*",
         "@goodvibes/forge-forgejo": "workspace:*",
         "@goodvibes/forge-github": "workspace:*",
         "@goodvibes/forge-gitlab": "workspace:*",
@@ -139,6 +141,26 @@
         "@types/react-dom": "^19.2.3",
         "@vitejs/plugin-react": "^6.0.2",
         "vite": "^8.3.3",
+      },
+    },
+    "modules/forge-azure-devops": {
+      "name": "@goodvibes/forge-azure-devops",
+      "version": "4.0.0",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/forge-bitbucket": {
+      "name": "@goodvibes/forge-bitbucket",
+      "version": "4.0.0",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
+        "zod": "^3.24.2",
       },
     },
     "modules/forge-forgejo": {
@@ -808,6 +830,10 @@
     "@goodvibes/driver-opencode": ["@goodvibes/driver-opencode@workspace:packages/driver-opencode"],
 
     "@goodvibes/fleet": ["@goodvibes/fleet@workspace:packages/fleet"],
+
+    "@goodvibes/forge-azure-devops": ["@goodvibes/forge-azure-devops@workspace:modules/forge-azure-devops"],
+
+    "@goodvibes/forge-bitbucket": ["@goodvibes/forge-bitbucket@workspace:modules/forge-bitbucket"],
 
     "@goodvibes/forge-forgejo": ["@goodvibes/forge-forgejo@workspace:modules/forge-forgejo"],
 

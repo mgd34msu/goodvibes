@@ -868,7 +868,7 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
     }
   });
 
-  test('Wave 5B: supports tool steps, durable approval pause/resume across restarts, checkpoint resumeInterruptedRuns, non-blocking start, and explicit projectId', async () => {
+  test('supports tool steps, durable approval pause/resume across restarts, checkpoint resumeInterruptedRuns, non-blocking start, and explicit projectId', async () => {
     const db = new Database(':memory:');
     try {
       const observedProjectIds: Array<string | undefined> = [];
@@ -898,7 +898,7 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       });
 
       await rpcs.get('workflows.define')!({
-        id: 'wf_wave5b',
+        id: 'wf_durable_tools',
         name: 'Deploy with Tool & Approval',
         steps: [
           { id: 'tool_step', name: 'Run Build Tool', kind: 'tool', toolName: 'run_tests', prompt: 'Execute tests' },
@@ -916,7 +916,7 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
 
       // 1. Run pauses durably at 'gate' approval step with explicit projectId
       const paused = (await rpcs.get('workflows.run')!({
-        workflowId: 'wf_wave5b',
+        workflowId: 'wf_durable_tools',
         projectId: 'proj_alpha',
         inputs: { env: 'prod' },
       })) as {

@@ -58,6 +58,15 @@ export function buildModuleStorageNamespace(
             `Duplicate module storage table "${raw}" requested by "${moduleId}" (already owned by "${existingOwner}")`,
           );
         }
+        for (const [registeredPrefix, ownerId] of ownership.registry.prefixOwners.entries()) {
+          if (ownerId === moduleId) continue;
+          const prefixRoot = registeredPrefix.endsWith('_') ? registeredPrefix.slice(0, -1) : registeredPrefix;
+          if (raw.startsWith(registeredPrefix) || raw === prefixRoot) {
+            throw new Error(
+              `Module storage table "${raw}" requested by "${moduleId}" conflicts with namespace prefix "${registeredPrefix}" owned by "${ownerId}"`,
+            );
+          }
+        }
       }
       normalized.push(raw);
     }
@@ -111,6 +120,15 @@ export function claimModuleStorageNamespace(
     if (registeredPrefix.startsWith(ns.tablePrefix) || ns.tablePrefix.startsWith(registeredPrefix)) {
       throw new Error(
         `Overlapping storage namespace prefix "${ns.tablePrefix}" conflicts with "${registeredPrefix}" (owned by module "${ownerId}")`,
+      );
+    }
+  }
+  const prefixRoot = ns.tablePrefix.endsWith('_') ? ns.tablePrefix.slice(0, -1) : ns.tablePrefix;
+  for (const [registeredTable, ownerId] of registry.tableOwners.entries()) {
+    if (ownerId === moduleId) continue;
+    if (registeredTable.startsWith(ns.tablePrefix) || registeredTable === prefixRoot) {
+      throw new Error(
+        `Storage namespace prefix "${ns.tablePrefix}" conflicts with table "${registeredTable}" already owned by module "${ownerId}"`,
       );
     }
   }

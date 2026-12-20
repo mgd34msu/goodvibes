@@ -491,7 +491,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     const proj = daemon.engine.upsertProject({ name: 'MutProj', path: wsA });
     const sess = daemon.engine.createSession({ projectId: proj.id, title: 'Active Session' });
 
-    // D4-44: session.setOverrides rejects nonexistent sessionId without creating orphan setting
+    // session.setOverrides rejects nonexistent sessionId without creating orphan setting
     const orphanOv = await rpc(daemon.url, daemon.token, 'session.setOverrides', {
       sessionId: 'sess_does_not_exist_999',
       permissionMode: 'plan',
@@ -511,7 +511,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     expect((await rpc(daemon.url, daemon.token, 'turn.send', { sessionId: sess.id, content: 'running' })).ok).toBe(true);
     await turnStartedP;
 
-    // D4-26: mutating worktreePath, driverId, or model during active turn is rejected
+    // mutating worktreePath, driverId, or model during active turn is rejected
     expect((await rpc(daemon.url, daemon.token, 'session.update', { sessionId: sess.id, worktreePath: wsB })).ok).toBe(false);
     expect((await rpc(daemon.url, daemon.token, 'session.update', { sessionId: sess.id, driverId: 'claude-code' })).ok).toBe(false);
     expect((await rpc(daemon.url, daemon.token, 'session.update', { sessionId: sess.id, model: 'm2' })).ok).toBe(false);
@@ -954,7 +954,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     });
     activeDaemons.push(daemon);
 
-    // D4-45: AntigravityAgentDriver is registered in default daemon driver registry (never spawns agy)
+    // AntigravityAgentDriver is registered in default daemon driver registry (never spawns agy)
     const driversStatus = await rpc<{ readonly drivers: ReadonlyArray<{ readonly id: string; readonly e2eTestingPaused?: boolean }> }>(
       daemon.url,
       daemon.token,
@@ -964,7 +964,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     expect(driversStatus.ok).toBe(true);
     expect(driversStatus.result!.drivers.some((d) => d.id === 'antigravity' && d.e2eTestingPaused === true)).toBe(true);
 
-    // D4-27: Enable mod-remote-access + mod-cluster, pair an early device, seed >205 newer rows, then revoke the early device
+    // Enable mod-remote-access + mod-cluster, pair an early device, seed >205 newer rows, then revoke the early device
     expect((await rpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
     expect((await rpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-cluster', enabled: true })).ok).toBe(true);
 
@@ -1072,7 +1072,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     expect(afterDelete.ok).toBe(true);
     expect(afterDelete.output).not.toContain('Verify cleanup on delete');
 
-    // D4-25: Verify post-tool HTTP hook in workflow tool runner fires AND redacts vault secrets in summary
+    // Verify post-tool HTTP hook in workflow tool runner fires AND redacts vault secrets in summary
     expect((await rpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-hooks', enabled: true })).ok).toBe(true);
     expect((await rpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-workflows', enabled: true })).ok).toBe(true);
 
@@ -1288,7 +1288,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     }
     expect(runRes.ok).toBe(true);
 
-    // D4-29: Home Assistant turn with oversized control-char conversationId truncates & sanitizes title, and quarantined bursts get unique UUID IDs
+    // Home Assistant turn with oversized control-char conversationId truncates & sanitizes title, and quarantined bursts get unique UUID IDs
     expect((await rpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
     const haOffer = await rpc<{ code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', { scopes: ['session:read', 'session:write'] });
     expect(haOffer.ok).toBe(true);
@@ -1325,7 +1325,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
       expect(hs.title).not.toMatch(/[\r\n]/);
     }
 
-    // D4-29: handleChannelInbound rejects a closed target session without mutating exposure/taint
+    // handleChannelInbound rejects a closed target session without mutating exposure/taint
     const chProf = await rpc<{ readonly id: string }>(daemon.url, daemon.token, 'channels.upsertProfile', {
       label: 'Ch Test',
       kind: 'telegram',
@@ -1348,7 +1348,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     expect(daemon.sink.listMessages(closedSess.id).length).toBe(0);
     expect(daemon.sink.listExposures().filter((e) => e.sessionId === closedSess.id).length).toBe(0);
 
-    // D4-29: Same-millisecond burst of quarantined inbound messages produces distinct UUID quarantine IDs (never Date.now collisions)
+    // Same-millisecond burst of quarantined inbound messages produces distinct UUID quarantine IDs (never Date.now collisions)
     const chVaultSecret = ['ch', 'quarantine', 'secret', 'value', '88123'].join('_');
     // Register a decision key via `secrets.set` RPC so `onChange` populates `live.currentJudgmentPort`
     // deterministically even on clean CI hosts (outbound network is blocked -> fail-closed quarantine hold)

@@ -1,0 +1,1195 @@
+import { randomUUID } from 'node:crypto';
+import type { EventEnvelope, SessionRecord } from '@goodvibes/contracts';
+import { STEP_UP_ASSERTION_HEADER } from '@goodvibes/mod-remote-access';
+import { redactExportText } from '@goodvibes/redaction';
+import {
+  authorizePrincipalSessionScope,
+  createSessionScopeLookup,
+  getPrincipalPermissionCeiling,
+  isGuestPrincipal,
+  isNonOwnerTurnPrincipal,
+  isOwnerPrincipal,
+  isPeerPrincipal,
+  isRelayedHttpRequest,
+  isUserPrincipal,
+  relayStepUpVerifiedStorage,
+  requestPrincipalStorage,
+  toPrincipalKey,
+  type AuthPrincipal,
+  type ResolvedRequestAuth,
+} from './auth-principals.ts';
+import { getPrincipalRedactionContext } from './principal-isolation.ts';
+import type { DaemonContext } from './daemon-context.ts';
+import type { HttpRequestContext } from './http/loopback-uid.ts';
+import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers } from './http/shared.ts';
+
+// ---------------------------------------------------------------------------
+// External Protocol Surfaces:
+// - OpenAI-compatible `POST /v1/chat/completions` (JSON + SSE `stream: true`)
+// - Durable Async Runs `POST /v1/runs` & `GET /v1/runs/:id`
+// - A2A `GET /.well-known/agent.json` & `POST /a2a` (`tasks/{send,get,cancel,sendSubscribe}`)
+// ---------------------------------------------------------------------------
+
+const MAX_PROTOCOL_BODY_BYTES = 1024 * 1024;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 60;
+const MAX_TRACKED_RUNS = 500;
+
+interface TrackedExternalRun {
+  readonly id: string;
+  readonly kind: 'run' | 'a2a';
+  readonly sessionId: string;
+  readonly principalKey: string;
+  readonly model?: string | undefined;
+  readonly createdAt: number;
+  turnId?: string | undefined;
+  status: 'queued' | 'running' | 'suspended' | 'completed' | 'failed' | 'canceled';
+  output?: string | undefined;
+  error?: string | undefined;
+  unsub?: (() => void) | undefined;
+  updatedAt: number;
+}
+
+interface TurnCompletionOutcome {
+  readonly status: 'completed' | 'failed' | 'canceled';
+  readonly content: string;
+  readonly error?: string | undefined;
+  readonly turnId?: string | undefined;
+}
+
+function extractTextFromMessageContent(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const part of content) {
+      if (typeof part === 'string') {
+        parts.push(part);
+      } else if (part && typeof part === 'object') {
+        const rec = part as Record<string, unknown>;
+        if (typeof rec['text'] === 'string') parts.push(rec['text']);
+      }
+    }
+    return parts.join('\n');
+  }
+  return '';
+}
+
+function extractA2aMessageText(message: unknown): string {
+  if (!message || typeof message !== 'object' || Array.isArray(message)) return '';
+  const rec = message as Record<string, unknown>;
+  if (typeof rec['text'] === 'string') return rec['text'];
+  const parts = rec['parts'];
+  if (Array.isArray(parts)) {
+    const texts: string[] = [];
+    for (const p of parts) {
+      if (p && typeof p === 'object' && !Array.isArray(p)) {
+        const pr = p as Record<string, unknown>;
+        if (typeof pr['text'] === 'string') texts.push(pr['text']);
+      }
+    }
+    return texts.join('\n');
+  }
+  return '';
+}
+
+function mapRunStatusToA2aState(
+  status: TrackedExternalRun['status'],
+): 'submitted' | 'working' | 'input-required' | 'completed' | 'failed' | 'canceled' {
+  switch (status) {
+    case 'queued':
+      return 'submitted';
+    case 'running':
+      return 'working';
+    case 'suspended':
+      return 'input-required';
+    case 'completed':
+      return 'completed';
+    case 'failed':
+      return 'failed';
+    case 'canceled':
+      return 'canceled';
+  }
+}
+
+export class ExternalProtocolsHandler {
+  private readonly rateBuckets = new Map<string, number[]>();
+  private readonly runsById = new Map<string, TrackedExternalRun>();
+  private readonly sessionScopeLookup: ReturnType<typeof createSessionScopeLookup>;
+
+  constructor(private readonly daemon: DaemonContext) {
+    this.sessionScopeLookup = createSessionScopeLookup(daemon.sink, daemon.fleet);
+  }
+
+  private checkRateLimit(principalKey: string): { readonly ok: true } | { readonly ok: false; readonly retryAfterSec: number } {
+    const now = this.daemon.clockNow();
+    const cutoff = now - RATE_LIMIT_WINDOW_MS;
+    const timestamps = (this.rateBuckets.get(principalKey) ?? []).filter((ts) => ts > cutoff);
+    if (timestamps.length >= RATE_LIMIT_MAX_REQUESTS) {
+      const oldest = timestamps[0] ?? now;
+      const retryAfterSec = Math.max(1, Math.ceil((oldest + RATE_LIMIT_WINDOW_MS - now) / 1000));
+      this.rateBuckets.set(principalKey, timestamps);
+      return { ok: false, retryAfterSec };
+    }
+    timestamps.push(now);
+    this.rateBuckets.set(principalKey, timestamps);
+    if (this.rateBuckets.size > 512) {
+      for (const [k, v] of [...this.rateBuckets.entries()]) {
+        if (v.every((ts) => ts <= cutoff)) this.rateBuckets.delete(k);
+      }
+    }
+    return { ok: true };
+  }
+
+  dispose(): void {
+    for (const run of this.runsById.values()) {
+      try { run.unsub?.(); } catch { /* ignore */ }
+      run.unsub = undefined;
+    }
+    this.runsById.clear();
+  }
+
+  private redactForExternal(text: string, principal: AuthPrincipal): string {
+    const ctx = getPrincipalRedactionContext(principal);
+    return redactExportText(text, ctx);
+  }
+
+  private canStartTurns(principal: AuthPrincipal): boolean {
+    if (principal.kind === 'owner') return true;
+    if (isGuestPrincipal(principal)) return principal.role === 'participate';
+    if (isUserPrincipal(principal)) return principal.role !== 'viewer';
+    const scopes = new Set(principal.scopes);
+    return scopes.has('admin') || scopes.has('session:write') || scopes.has('*');
+  }
+
+  private canReadSession(principal: AuthPrincipal, sessionId: string): boolean {
+    const denied = authorizePrincipalSessionScope(
+      principal,
+      'session.detail',
+      { sessionId },
+      this.sessionScopeLookup,
+    );
+    return denied === null;
+  }
+
+  private detachRunTracker(run: TrackedExternalRun): void {
+    const fn = run.unsub;
+    run.unsub = undefined;
+    if (fn) {
+      try { fn(); } catch { /* ignore */ }
+    }
+  }
+
+  private trackRun(run: TrackedExternalRun): void {
+    const prev = this.runsById.get(run.id);
+    if (prev && prev !== run) {
+      this.detachRunTracker(prev);
+    }
+    this.runsById.set(run.id, run);
+    if (this.runsById.size > MAX_TRACKED_RUNS) {
+      const oldest = this.runsById.keys().next().value;
+      if (oldest !== undefined) {
+        const evicted = this.runsById.get(oldest);
+        if (evicted) this.detachRunTracker(evicted);
+        this.runsById.delete(oldest);
+      }
+    }
+  }
+
+  private enforceNonOwnerPosture(
+    principal: AuthPrincipal,
+    sessionId: string,
+    protocolSurface: string,
+    rawPrompt: string,
+  ): boolean {
+    const isNonOwner = !isOwnerPrincipal(principal) || isNonOwnerTurnPrincipal(principal);
+    if (!isNonOwner) return false;
+    const who = toPrincipalKey(principal);
+    if (isPeerPrincipal(principal)) {
+      this.daemon.markPeerExposed(sessionId);
+    }
+    this.daemon.exposure.record(sessionId, protocolSurface, `${protocolSurface}:${who}`);
+    this.daemon.policy.taintLedger.recordRead(sessionId, 'other', `${protocolSurface}:${who}`, rawPrompt);
+    const principalCeiling = getPrincipalPermissionCeiling(principal);
+    this.daemon.narrowSessionCeiling(sessionId, undefined, {
+      ...(principalCeiling !== undefined ? { permissionMode: principalCeiling } : {}),
+      turnInputParty: { party: 'other', who },
+    });
+    return true;
+  }
+
+  private resolveOrCreateSession(
+    principal: AuthPrincipal,
+    opts: {
+      readonly sessionId?: string | undefined;
+      readonly projectId?: string | undefined;
+      readonly model?: string | undefined;
+      readonly title: string;
+    },
+  ): { readonly ok: true; readonly session: SessionRecord } | { readonly ok: false; readonly status: number; readonly message: string } {
+    if (opts.sessionId) {
+      const existing = this.daemon.sink.getSession(opts.sessionId);
+      if (!existing) {
+        return { ok: false, status: 404, message: `Session not found: ${opts.sessionId}` };
+      }
+      if (existing.status === 'closed') {
+        return { ok: false, status: 409, message: `Session "${opts.sessionId}" is closed` };
+      }
+      if (!this.canReadSession(principal, existing.id)) {
+        return { ok: false, status: 403, message: 'Forbidden: caller lacks scope for target session' };
+      }
+      return { ok: true, session: existing };
+    }
+    if (principal.sessionId) {
+      const scoped = this.daemon.sink.getSession(principal.sessionId);
+      if (!scoped || scoped.status === 'closed') {
+        return { ok: false, status: 403, message: 'Scoped session is unavailable or closed' };
+      }
+      return { ok: true, session: scoped };
+    }
+    const projects = this.daemon.sink.listProjects();
+    let project = opts.projectId ? projects.find((p) => p.id === opts.projectId) : projects[0];
+    if (principal.kind === 'user' && principal.workspaceIds !== undefined) {
+      const allowed = new Set(principal.workspaceIds);
+      project = opts.projectId
+        ? projects.find((p) => p.id === opts.projectId && allowed.has(p.id))
+        : projects.find((p) => allowed.has(p.id));
+    }
+    if (!project) {
+      return { ok: false, status: 400, message: 'No accessible registered project available to create session' };
+    }
+    const created = this.daemon.engine.createSession({
+      projectId: project.id,
+      title: opts.title.slice(0, 120),
+      ...(opts.model ? { model: opts.model } : {}),
+    });
+    return { ok: true, session: created };
+  }
+
+  private async verifyPostAwaitContinuity(
+    req: Request,
+    initialAuth: ResolvedRequestAuth,
+    helpers: HttpRequestHelpers,
+  ): Promise<Response | null> {
+    if (req.signal.aborted) {
+      return helpers.withCors(new Response('Client Closed Request', { status: 499 }));
+    }
+    if (this.daemon.live.daemonStopped || this.daemon.sink.isClosed()) {
+      return helpers.withCors(new Response('Service Unavailable', { status: 503 }));
+    }
+    const rechecked = await this.daemon.auth.resolveRequestAuthAsync(req);
+    if (!this.daemon.auth.isSameAuthContinuity(initialAuth, rechecked)) {
+      return helpers.withCors(new Response('Unauthorized', { status: 401 }));
+    }
+    const badRelay = this.daemon.auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+    if (badRelay) {
+      return helpers.withCors(badRelay);
+    }
+    return null;
+  }
+
+  private async authenticateAndRateLimit(
+    req: Request,
+    httpCtx: HttpRequestContext,
+    helpers: HttpRequestHelpers,
+    opts?: { readonly allowSameOriginGet?: boolean | undefined; readonly requireMutatingStepUp?: boolean | undefined },
+  ): Promise<
+    | { readonly ok: true; readonly authRes: ResolvedRequestAuth; readonly principal: AuthPrincipal; readonly principalKey: string }
+    | { readonly ok: false; readonly response: Response }
+  > {
+    const authRes = await this.daemon.auth.resolveRequestAuthAsync(req);
+    if (!authRes) {
+      return { ok: false, response: helpers.withCors(new Response('Unauthorized', { status: 401 })) };
+    }
+    if (!helpers.isAllowedForRequest(authRes.viaCookie, opts?.allowSameOriginGet === true)) {
+      return {
+        ok: false,
+        response: helpers.withCors(
+          Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }),
+        ),
+      };
+    }
+    const badRelay = this.daemon.auth.rejectInvalidPresentedRelayCode(req.headers);
+    if (badRelay) {
+      return { ok: false, response: helpers.withCors(badRelay) };
+    }
+    const principalKey = toPrincipalKey(authRes.principal);
+    const rl = this.checkRateLimit(principalKey);
+    if (!rl.ok) {
+      return {
+        ok: false,
+        response: helpers.withCors(
+          Response.json(
+            { ok: false, code: 'RATE_LIMITED', message: 'Rate limit exceeded for external protocol endpoint' },
+            { status: 429, headers: { 'retry-after': String(rl.retryAfterSec) } },
+          ),
+        ),
+      };
+    }
+    if (opts?.requireMutatingStepUp) {
+      const reqTransport = helpers.classifyRequestTransport(authRes);
+      const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
+      if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
+        const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
+          ?? req.headers.get('x-goodvibes-step-up-assertion')
+          ?? undefined;
+        const stepUpBlock = await helpers.evaluateHttpRouteStepUp({
+          principal: authRes.principal,
+          bindingMethod: req.method,
+          bindingPath: helpers.url.pathname,
+          assertionHeader,
+          validatedOrigin: helpers.allowedCorsOrigin,
+          boundPort: httpCtx.boundPort,
+        });
+        if (stepUpBlock) {
+          return { ok: false, response: helpers.withCors(Response.json(stepUpBlock, { status: stepUpBlock.status })) };
+        }
+        const postStepUpErr = await this.verifyPostAwaitContinuity(req, authRes, helpers);
+        if (postStepUpErr) {
+          return { ok: false, response: postStepUpErr };
+        }
+      }
+    }
+    return { ok: true, authRes, principal: authRes.principal, principalKey };
+  }
+
+  private async readJsonBody(
+    req: Request,
+    helpers: HttpRequestHelpers,
+    initialAuth?: ResolvedRequestAuth | undefined,
+  ): Promise<{ readonly ok: true; readonly body: Record<string, unknown> } | { readonly ok: false; readonly response: Response }> {
+    let raw: string;
+    try {
+      raw = await readBoundedRequestText(req, MAX_PROTOCOL_BODY_BYTES);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return {
+          ok: false,
+          response: helpers.withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Body exceeds limit' }, { status: 413 })),
+        };
+      }
+      if (req.signal.aborted) {
+        return { ok: false, response: helpers.withCors(new Response('Client Closed Request', { status: 499 })) };
+      }
+      return {
+        ok: false,
+        response: helpers.withCors(Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read body' }, { status: 400 })),
+      };
+    }
+    if (initialAuth) {
+      const postBodyErr = await this.verifyPostAwaitContinuity(req, initialAuth, helpers);
+      if (postBodyErr) return { ok: false, response: postBodyErr };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return {
+        ok: false,
+        response: helpers.withCors(Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 })),
+      };
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {
+        ok: false,
+        response: helpers.withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'Body must be a JSON object' }, { status: 400 })),
+      };
+    }
+    return { ok: true, body: parsed as Record<string, unknown> };
+  }
+
+  private executeTurnAndAwait(
+    sessionId: string,
+    prompt: string,
+    isNonOwner: boolean,
+    signal: AbortSignal,
+    onDelta?: (delta: string) => void,
+  ): Promise<TurnCompletionOutcome> {
+    return new Promise<TurnCompletionOutcome>((resolvePromise) => {
+      let settled = false;
+      let targetTurnId: string | undefined;
+      let accumulated = '';
+      let unsub: (() => void) | undefined;
+
+      const finish = (outcome: TurnCompletionOutcome): void => {
+        if (settled) return;
+        settled = true;
+        unsub?.();
+        signal.removeEventListener('abort', onAbort);
+        resolvePromise(outcome);
+      };
+
+      const onAbort = (): void => {
+        try { this.daemon.engine.cancelTurn(sessionId); } catch { /* ignore */ }
+        finish({ status: 'canceled', content: accumulated, turnId: targetTurnId });
+      };
+      if (signal.aborted) {
+        finish({ status: 'canceled', content: '' });
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      const onEvent = (env: EventEnvelope): void => {
+        if (env.sessionId !== sessionId) return;
+        const ev = env.event;
+        if (ev.type === 'turn.delta') {
+          if (!targetTurnId || ev.turnId === targetTurnId) {
+            accumulated += ev.delta;
+            onDelta?.(ev.delta);
+          }
+        } else if (ev.type === 'turn.completed') {
+          if (!targetTurnId || ev.turnId === targetTurnId) {
+            finish({ status: 'completed', content: ev.content || accumulated, turnId: ev.turnId });
+          }
+        } else if (ev.type === 'turn.failed') {
+          if (!targetTurnId || ev.turnId === targetTurnId) {
+            finish({ status: 'failed', content: accumulated, error: ev.error, turnId: ev.turnId });
+          }
+        } else if (ev.type === 'turn.cancelled') {
+          if (!targetTurnId || ev.turnId === targetTurnId) {
+            finish({ status: 'canceled', content: ev.partialContent || accumulated, turnId: ev.turnId });
+          }
+        }
+      };
+
+      unsub = this.daemon.sink.subscribe(onEvent);
+      try {
+        const res = this.daemon.engine.sendMessage(sessionId, prompt, {
+          explicitOwnerTurn: !isNonOwner,
+        });
+        targetTurnId = res.turnId;
+      } catch (err) {
+        finish({
+          status: 'failed',
+          content: '',
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+  }
+
+  private attachRunLifecycleTracker(run: TrackedExternalRun): void {
+    this.detachRunTracker(run);
+    const unsub = this.daemon.sink.subscribe((env) => {
+      const ev = env.event;
+      if (ev.type === 'session.deleted' && ev.sessionId === run.sessionId) {
+        if (run.status === 'queued' || run.status === 'running' || run.status === 'suspended') {
+          run.status = 'canceled';
+          run.updatedAt = this.daemon.clockNow();
+        }
+        this.detachRunTracker(run);
+        return;
+      }
+      if (env.sessionId !== run.sessionId) return;
+      if (ev.type === 'turn.started' && (!run.turnId || ev.turnId === run.turnId)) {
+        run.turnId = ev.turnId;
+        run.status = 'running';
+        run.updatedAt = this.daemon.clockNow();
+      } else if (ev.type === 'turn.suspended') {
+        run.status = 'suspended';
+        run.updatedAt = this.daemon.clockNow();
+      } else if (ev.type === 'turn.resumed') {
+        run.status = 'running';
+        run.updatedAt = this.daemon.clockNow();
+      } else if (ev.type === 'turn.completed' && (!run.turnId || ev.turnId === run.turnId)) {
+        run.status = 'completed';
+        run.output = ev.content;
+        run.updatedAt = this.daemon.clockNow();
+        this.detachRunTracker(run);
+      } else if (ev.type === 'turn.failed' && (!run.turnId || ev.turnId === run.turnId)) {
+        run.status = 'failed';
+        run.error = ev.error;
+        run.updatedAt = this.daemon.clockNow();
+        this.detachRunTracker(run);
+      } else if (ev.type === 'turn.cancelled' && (!run.turnId || ev.turnId === run.turnId)) {
+        run.status = 'canceled';
+        run.output = ev.partialContent;
+        run.updatedAt = this.daemon.clockNow();
+        this.detachRunTracker(run);
+      }
+    });
+    run.unsub = unsub;
+  }
+
+  // -------------------------------------------------------------------------
+  // `POST /v1/chat/completions`
+  // -------------------------------------------------------------------------
+
+  async handleChatCompletions(
+    req: Request,
+    httpCtx: HttpRequestContext,
+    helpers: HttpRequestHelpers,
+  ): Promise<Response> {
+    if (req.method !== 'POST') {
+      return helpers.withCors(new Response('Method Not Allowed', { status: 405, headers: { allow: 'POST' } }));
+    }
+    const auth = await this.authenticateAndRateLimit(req, httpCtx, helpers, { requireMutatingStepUp: true });
+    if (!auth.ok) return auth.response;
+    if (!this.canStartTurns(auth.principal)) {
+      return helpers.withCors(
+        Response.json({ ok: false, code: 'FORBIDDEN', message: 'Caller lacks write scope for /v1/chat/completions' }, { status: 403 }),
+      );
+    }
+    const parsed = await this.readJsonBody(req, helpers, auth.authRes);
+    if (!parsed.ok) return parsed.response;
+    return requestPrincipalStorage.run(auth.principal, async () => {
+    const body = parsed.body;
+    const rawMessages = body['messages'];
+    if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
+      return helpers.withCors(
+        Response.json({ error: { message: 'messages must be a non-empty array', type: 'invalid_request_error' } }, { status: 400 }),
+      );
+    }
+    const model = typeof body['model'] === 'string' && body['model'].trim() ? body['model'].trim() : undefined;
+    const streamRequested = body['stream'] === true;
+    const sessionIdParam = typeof body['session_id'] === 'string' && body['session_id'].trim() ? body['session_id'].trim() : undefined;
+    const projectIdParam = typeof body['project_id'] === 'string' && body['project_id'].trim() ? body['project_id'].trim() : undefined;
+
+    const lines: string[] = [];
+    for (const msg of rawMessages) {
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) continue;
+      const mRec = msg as Record<string, unknown>;
+      const role = typeof mRec['role'] === 'string' ? mRec['role'] : 'user';
+      const text = extractTextFromMessageContent(mRec['content']).trim();
+      if (!text) continue;
+      if (rawMessages.length === 1 && role === 'user') {
+        lines.push(text);
+      } else {
+        lines.push(`[${role}] ${text}`);
+      }
+    }
+    const prompt = lines.join('\n').trim();
+    if (!prompt) {
+      return helpers.withCors(
+        Response.json({ error: { message: 'messages contained no text content', type: 'invalid_request_error' } }, { status: 400 }),
+      );
+    }
+
+    const sessionRes = this.resolveOrCreateSession(auth.principal, {
+      sessionId: sessionIdParam,
+      projectId: projectIdParam,
+      model,
+      title: `API Chat: ${prompt.slice(0, 48)}`,
+    });
+    if (!sessionRes.ok) {
+      return helpers.withCors(
+        Response.json({ error: { message: sessionRes.message, type: 'invalid_request_error' } }, { status: sessionRes.status }),
+      );
+    }
+    const session = sessionRes.session;
+    const isNonOwner = this.enforceNonOwnerPosture(auth.principal, session.id, 'openai-compat', prompt);
+    const completionId = `chatcmpl_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
+    const createdSec = Math.floor(this.daemon.clockNow() / 1000);
+    const effectiveModel = model ?? session.model ?? 'goodvibes-default';
+
+    if (streamRequested) {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start: (controller) => {
+          let closed = false;
+          const sendChunk = (chunkObj: Record<string, unknown>): void => {
+            if (closed) return;
+            try {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunkObj)}\n\n`));
+            } catch {
+              closed = true;
+            }
+          };
+          const closeStream = (): void => {
+            if (closed) return;
+            closed = true;
+            try {
+              controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+              controller.close();
+            } catch {
+              // already closed
+            }
+          };
+
+          sendChunk({
+            id: completionId,
+            object: 'chat.completion.chunk',
+            created: createdSec,
+            model: effectiveModel,
+            choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }],
+          });
+
+          let streamedAnyDelta = false;
+          void this.executeTurnAndAwait(
+            session.id,
+            prompt,
+            isNonOwner,
+            req.signal,
+            (delta) => {
+              streamedAnyDelta = true;
+              const safeDelta = this.redactForExternal(delta, auth.principal);
+              if (safeDelta.length > 0) {
+                sendChunk({
+                  id: completionId,
+                  object: 'chat.completion.chunk',
+                  created: createdSec,
+                  model: effectiveModel,
+                  choices: [{ index: 0, delta: { content: safeDelta }, finish_reason: null }],
+                });
+              }
+            },
+          ).then((outcome) => {
+            if (!streamedAnyDelta && outcome.content) {
+              const safeContent = this.redactForExternal(outcome.content, auth.principal);
+              sendChunk({
+                id: completionId,
+                object: 'chat.completion.chunk',
+                created: createdSec,
+                model: effectiveModel,
+                choices: [{ index: 0, delta: { content: safeContent }, finish_reason: null }],
+              });
+            }
+            sendChunk({
+              id: completionId,
+              object: 'chat.completion.chunk',
+              created: createdSec,
+              model: effectiveModel,
+              choices: [
+                {
+                  index: 0,
+                  delta: {},
+                  finish_reason: outcome.status === 'completed' ? 'stop' : 'length',
+                },
+              ],
+            });
+            closeStream();
+          });
+        },
+      });
+      return helpers.withCors(
+        new Response(stream, {
+          status: 200,
+          headers: {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-store',
+            'x-content-type-options': 'nosniff',
+          },
+        }),
+      );
+    }
+
+    const outcome = await this.executeTurnAndAwait(session.id, prompt, isNonOwner, req.signal);
+    if (outcome.status === 'failed') {
+      return helpers.withCors(
+        Response.json(
+          {
+            error: {
+              message: this.redactForExternal(outcome.error ?? 'Turn execution failed', auth.principal),
+              type: 'server_error',
+            },
+          },
+          { status: 500 },
+        ),
+      );
+    }
+    const safeContent = this.redactForExternal(outcome.content, auth.principal);
+    return helpers.withCors(
+      Response.json(
+        {
+          id: completionId,
+          object: 'chat.completion',
+          created: createdSec,
+          model: effectiveModel,
+          session_id: session.id,
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: safeContent },
+              finish_reason: outcome.status === 'completed' ? 'stop' : 'length',
+            },
+          ],
+          usage: {
+            prompt_tokens: Math.ceil(prompt.length / 4),
+            completion_tokens: Math.ceil(safeContent.length / 4),
+            total_tokens: Math.ceil((prompt.length + safeContent.length) / 4),
+          },
+        },
+        { status: 200, headers: { 'cache-control': 'no-store' } },
+      ),
+    );
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // `POST /v1/runs` & `GET /v1/runs/:id`
+  // -------------------------------------------------------------------------
+
+  async handleRuns(
+    req: Request,
+    httpCtx: HttpRequestContext,
+    helpers: HttpRequestHelpers,
+  ): Promise<Response> {
+    const pathname = helpers.url.pathname;
+    const isMutatingRun = pathname === '/v1/runs' && req.method === 'POST';
+    const isGetRun = pathname.startsWith('/v1/runs/') && req.method === 'GET';
+    const auth = await this.authenticateAndRateLimit(req, httpCtx, helpers, {
+      allowSameOriginGet: isGetRun,
+      requireMutatingStepUp: isMutatingRun,
+    });
+    if (!auth.ok) return auth.response;
+
+    return requestPrincipalStorage.run(auth.principal, async () => {
+    if (isMutatingRun) {
+      if (!this.canStartTurns(auth.principal)) {
+        return helpers.withCors(
+          Response.json({ ok: false, code: 'FORBIDDEN', message: 'Caller lacks write scope for /v1/runs' }, { status: 403 }),
+        );
+      }
+      const parsed = await this.readJsonBody(req, helpers, auth.authRes);
+      if (!parsed.ok) return parsed.response;
+      const body = parsed.body;
+      const prompt = typeof body['prompt'] === 'string' ? body['prompt'].trim() : '';
+      const model = typeof body['model'] === 'string' && body['model'].trim() ? body['model'].trim() : undefined;
+      const sessionIdParam = typeof body['session_id'] === 'string' && body['session_id'].trim() ? body['session_id'].trim() : undefined;
+      const projectIdParam = typeof body['project_id'] === 'string' && body['project_id'].trim() ? body['project_id'].trim() : undefined;
+      const suspendUntil = typeof body['suspend_until'] === 'number' && Number.isFinite(body['suspend_until'])
+        ? Math.floor(body['suspend_until'])
+        : undefined;
+      const waitForSignal = typeof body['wait_for_signal'] === 'string' && body['wait_for_signal'].trim()
+        ? body['wait_for_signal'].trim()
+        : undefined;
+
+      if (!prompt && suspendUntil === undefined && !waitForSignal) {
+        return helpers.withCors(
+          Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'prompt (or suspend_until / wait_for_signal) is required' }, { status: 400 }),
+        );
+      }
+
+      const sessionRes = this.resolveOrCreateSession(auth.principal, {
+        sessionId: sessionIdParam,
+        projectId: projectIdParam,
+        model,
+        title: `Run: ${(prompt || waitForSignal || 'scheduled').slice(0, 48)}`,
+      });
+      if (!sessionRes.ok) {
+        return helpers.withCors(
+          Response.json({ ok: false, code: 'INVALID_PARAMS', message: sessionRes.message }, { status: sessionRes.status }),
+        );
+      }
+      const session = sessionRes.session;
+      const isNonOwner = this.enforceNonOwnerPosture(auth.principal, session.id, 'v1-runs', prompt || waitForSignal || '');
+      const now = this.daemon.clockNow();
+      const run: TrackedExternalRun = {
+        id: `run_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
+        kind: 'run',
+        sessionId: session.id,
+        principalKey: auth.principalKey,
+        model: model ?? session.model,
+        createdAt: now,
+        status: 'queued',
+        updatedAt: now,
+      };
+      this.trackRun(run);
+      this.attachRunLifecycleTracker(run);
+
+      if (suspendUntil !== undefined || waitForSignal !== undefined) {
+        const susp = this.daemon.execution?.suspendSessionTurn({
+          sessionId: session.id,
+          reason: waitForSignal ? `Waiting for signal "${waitForSignal}"` : 'Durable scheduled wakeup',
+          ...(suspendUntil !== undefined ? { wakeAt: suspendUntil } : {}),
+          ...(waitForSignal ? { signalName: waitForSignal } : {}),
+          ...(prompt ? { payload: { resumePrompt: prompt } } : {}),
+        });
+        run.status = 'suspended';
+        run.updatedAt = this.daemon.clockNow();
+        return helpers.withCors(
+          Response.json(
+            {
+              id: run.id,
+              object: 'run',
+              session_id: run.sessionId,
+              status: run.status,
+              ...(susp ? { suspension_id: susp.id } : {}),
+              created_at: run.createdAt,
+            },
+            { status: 202, headers: { 'cache-control': 'no-store' } },
+          ),
+        );
+      }
+
+      const sendRes = this.daemon.engine.sendMessage(session.id, prompt, {
+        explicitOwnerTurn: !isNonOwner,
+      });
+      run.turnId = sendRes.turnId;
+      run.status = sendRes.queued ? 'queued' : 'running';
+      run.updatedAt = this.daemon.clockNow();
+      return helpers.withCors(
+        Response.json(
+          {
+            id: run.id,
+            object: 'run',
+            session_id: run.sessionId,
+            ...(run.turnId ? { turn_id: run.turnId } : {}),
+            status: run.status,
+            created_at: run.createdAt,
+          },
+          { status: 202, headers: { 'cache-control': 'no-store' } },
+        ),
+      );
+    }
+
+    if (pathname.startsWith('/v1/runs/') && req.method === 'GET') {
+      const runId = decodeURIComponent(pathname.slice('/v1/runs/'.length)).trim();
+      const run = this.runsById.get(runId);
+      if (!run) {
+        return helpers.withCors(Response.json({ ok: false, code: 'NOT_FOUND', message: `Run not found: ${runId}` }, { status: 404 }));
+      }
+      if (!isOwnerPrincipal(auth.principal) && run.principalKey !== auth.principalKey) {
+        return helpers.withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: 'Forbidden: run belongs to another principal' }, { status: 403 }));
+      }
+      if (!this.canReadSession(auth.principal, run.sessionId)) {
+        return helpers.withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: 'Forbidden: caller lacks scope for run session' }, { status: 403 }));
+      }
+      const activeSusp = this.daemon.sink.getActiveSuspension(run.sessionId);
+      const safeOutput = run.output !== undefined ? this.redactForExternal(run.output, auth.principal) : undefined;
+      const safeError = run.error !== undefined ? this.redactForExternal(run.error, auth.principal) : undefined;
+      return helpers.withCors(
+        Response.json(
+          {
+            id: run.id,
+            object: 'run',
+            session_id: run.sessionId,
+            ...(run.turnId ? { turn_id: run.turnId } : {}),
+            status: activeSusp?.status === 'suspended' ? 'suspended' : run.status,
+            ...(safeOutput !== undefined ? { output: safeOutput } : {}),
+            ...(safeError !== undefined ? { error: safeError } : {}),
+            ...(activeSusp ? { suspension: { id: activeSusp.id, status: activeSusp.status, wakeAt: activeSusp.wakeAt, signalName: activeSusp.signalName } } : {}),
+            created_at: run.createdAt,
+            updated_at: run.updatedAt,
+          },
+          { status: 200, headers: { 'cache-control': 'no-store' } },
+        ),
+      );
+    }
+
+    return helpers.withCors(new Response('Method Not Allowed', { status: 405, headers: { allow: 'GET, POST' } }));
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // A2A `GET /.well-known/agent.json` & `POST /a2a`
+  // -------------------------------------------------------------------------
+
+  handleAgentCard(
+    req: Request,
+    _httpCtx: HttpRequestContext,
+    helpers: HttpRequestHelpers,
+  ): Response {
+    if (req.method !== 'GET') {
+      return helpers.withCors(new Response('Method Not Allowed', { status: 405, headers: { allow: 'GET' } }));
+    }
+    if (req.headers.has('origin') && !helpers.isAllowedForRequest(false)) {
+      return helpers.withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+    }
+    const baseOrigin = `${helpers.url.protocol}//${helpers.url.host}`;
+    // Strictly free of host filesystem paths, bearer/device tokens, and owner PII
+    const card = {
+      name: 'GoodVibes Agent',
+      description: 'Autonomous coding and operations agent exposing A2A JSON-RPC task execution.',
+      url: `${baseOrigin}/a2a`,
+      version: this.daemon.version,
+      capabilities: {
+        streaming: true,
+        pushNotifications: false,
+        stateTransitionHistory: true,
+      },
+      authentication: {
+        schemes: ['bearer'],
+      },
+      defaultInputModes: ['text'],
+      defaultOutputModes: ['text'],
+      skills: [
+        {
+          id: 'general-engineering',
+          name: 'Engineering & Operations',
+          description: 'Execute policy-governed software engineering and operational tasks.',
+          inputModes: ['text'],
+          outputModes: ['text'],
+        },
+      ],
+    };
+    return helpers.withCors(
+      Response.json(card, {
+        status: 200,
+        headers: {
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        },
+      }),
+    );
+  }
+
+  async handleA2aRpc(
+    req: Request,
+    httpCtx: HttpRequestContext,
+    helpers: HttpRequestHelpers,
+  ): Promise<Response> {
+    if (req.method !== 'POST') {
+      return helpers.withCors(new Response('Method Not Allowed', { status: 405, headers: { allow: 'POST' } }));
+    }
+    const auth = await this.authenticateAndRateLimit(req, httpCtx, helpers, { requireMutatingStepUp: true });
+    if (!auth.ok) return auth.response;
+    const parsed = await this.readJsonBody(req, helpers, auth.authRes);
+    if (!parsed.ok) return parsed.response;
+
+    return requestPrincipalStorage.run(auth.principal, async () => {
+
+    const rpcBody = parsed.body;
+    const rpcId = (typeof rpcBody['id'] === 'string' || typeof rpcBody['id'] === 'number')
+      ? rpcBody['id']
+      : null;
+    const method = typeof rpcBody['method'] === 'string' ? rpcBody['method'].trim() : '';
+    const params = rpcBody['params'] && typeof rpcBody['params'] === 'object' && !Array.isArray(rpcBody['params'])
+      ? (rpcBody['params'] as Record<string, unknown>)
+      : {};
+
+    const a2aError = (code: number, message: string, httpStatus = 200): Response =>
+      helpers.withCors(
+        Response.json(
+          { jsonrpc: '2.0', id: rpcId, error: { code, message } },
+          { status: httpStatus, headers: { 'cache-control': 'no-store' } },
+        ),
+      );
+
+    if (method === 'tasks/get') {
+      const taskId = typeof params['id'] === 'string' ? params['id'].trim() : '';
+      if (!taskId) return a2aError(-32602, 'tasks/get requires string params.id');
+      const task = this.runsById.get(taskId);
+      if (!task || task.kind !== 'a2a') return a2aError(-32004, `Task not found: ${taskId}`);
+      if (!isOwnerPrincipal(auth.principal) && task.principalKey !== auth.principalKey) {
+        return a2aError(-32003, 'Forbidden: task belongs to another principal', 403);
+      }
+      const safeOut = task.output !== undefined ? this.redactForExternal(task.output, auth.principal) : undefined;
+      return helpers.withCors(
+        Response.json(
+          {
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: {
+              id: task.id,
+              sessionId: task.sessionId,
+              status: {
+                state: mapRunStatusToA2aState(task.status),
+                timestamp: new Date(task.updatedAt).toISOString(),
+                ...(safeOut !== undefined
+                  ? { message: { role: 'agent', parts: [{ type: 'text', text: safeOut }] } }
+                  : {}),
+              },
+            },
+          },
+          { status: 200, headers: { 'cache-control': 'no-store' } },
+        ),
+      );
+    }
+
+    if (method === 'tasks/cancel') {
+      const taskId = typeof params['id'] === 'string' ? params['id'].trim() : '';
+      if (!taskId) return a2aError(-32602, 'tasks/cancel requires string params.id');
+      const task = this.runsById.get(taskId);
+      if (!task || task.kind !== 'a2a') return a2aError(-32004, `Task not found: ${taskId}`);
+      if (!isOwnerPrincipal(auth.principal) && task.principalKey !== auth.principalKey) {
+        return a2aError(-32003, 'Forbidden: task belongs to another principal', 403);
+      }
+      try {
+        this.daemon.engine.cancelTurn(task.sessionId);
+      } catch {
+        // Turn may already be idle/completed
+      }
+      const activeSusp = this.daemon.sink.getActiveSuspension(task.sessionId);
+      if (activeSusp) {
+        this.daemon.sink.resumeSuspension(activeSusp.id, { resumedAt: this.daemon.clockNow(), resumedBy: 'manual' });
+      }
+      this.detachRunTracker(task);
+      task.status = 'canceled';
+      task.updatedAt = this.daemon.clockNow();
+      return helpers.withCors(
+        Response.json(
+          {
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: {
+              id: task.id,
+              sessionId: task.sessionId,
+              status: {
+                state: 'canceled',
+                timestamp: new Date(task.updatedAt).toISOString(),
+              },
+            },
+          },
+          { status: 200, headers: { 'cache-control': 'no-store' } },
+        ),
+      );
+    }
+
+    if (method === 'tasks/send' || method === 'tasks/sendSubscribe') {
+      if (!this.canStartTurns(auth.principal)) {
+        return a2aError(-32003, 'Forbidden: caller lacks write scope for A2A tasks', 403);
+      }
+      const prompt = extractA2aMessageText(params['message']).trim();
+      if (!prompt) {
+        return a2aError(-32602, `${method} requires params.message with non-empty text part`);
+      }
+      const taskId = typeof params['id'] === 'string' && params['id'].trim()
+        ? params['id'].trim()
+        : `a2a_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      const existingTask = this.runsById.get(taskId);
+      if (existingTask && existingTask.principalKey !== auth.principalKey) {
+        return a2aError(-32003, `Task ID "${taskId}" already belongs to another principal`, 409);
+      }
+      const sessionIdParam = typeof params['sessionId'] === 'string' && params['sessionId'].trim()
+        ? params['sessionId'].trim()
+        : undefined;
+      const meta = params['metadata'] && typeof params['metadata'] === 'object' && !Array.isArray(params['metadata'])
+        ? (params['metadata'] as Record<string, unknown>)
+        : {};
+      const projectIdParam = typeof meta['projectId'] === 'string' ? meta['projectId'].trim() : undefined;
+      const modelParam = typeof meta['model'] === 'string' ? meta['model'].trim() : undefined;
+
+      const sessionRes = this.resolveOrCreateSession(auth.principal, {
+        sessionId: sessionIdParam,
+        projectId: projectIdParam,
+        model: modelParam,
+        title: `A2A Task: ${prompt.slice(0, 48)}`,
+      });
+      if (!sessionRes.ok) {
+        return a2aError(-32000, sessionRes.message, sessionRes.status);
+      }
+      const session = sessionRes.session;
+      const isNonOwner = this.enforceNonOwnerPosture(auth.principal, session.id, 'a2a', prompt);
+      const now = this.daemon.clockNow();
+      const task: TrackedExternalRun = {
+        id: taskId,
+        kind: 'a2a',
+        sessionId: session.id,
+        principalKey: auth.principalKey,
+        createdAt: now,
+        status: 'running',
+        updatedAt: now,
+      };
+      this.trackRun(task);
+
+      if (method === 'tasks/sendSubscribe') {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start: (controller) => {
+            let closed = false;
+            const sendSse = (payload: Record<string, unknown>): void => {
+              if (closed) return;
+              try {
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+              } catch {
+                closed = true;
+              }
+            };
+            const closeSse = (): void => {
+              if (closed) return;
+              closed = true;
+              try { controller.close(); } catch { /* ignore */ }
+            };
+
+            sendSse({
+              jsonrpc: '2.0',
+              id: rpcId,
+              result: {
+                id: task.id,
+                sessionId: task.sessionId,
+                status: { state: 'working', timestamp: new Date(this.daemon.clockNow()).toISOString() },
+                final: false,
+              },
+            });
+
+            void this.executeTurnAndAwait(
+              session.id,
+              prompt,
+              isNonOwner,
+              req.signal,
+              (delta) => {
+                const safeDelta = this.redactForExternal(delta, auth.principal);
+                if (!safeDelta) return;
+                sendSse({
+                  jsonrpc: '2.0',
+                  id: rpcId,
+                  result: {
+                    id: task.id,
+                    artifact: {
+                      parts: [{ type: 'text', text: safeDelta }],
+                      append: true,
+                    },
+                  },
+                });
+              },
+            ).then((outcome) => {
+              task.status = outcome.status;
+              task.output = outcome.content;
+              task.error = outcome.error;
+              task.updatedAt = this.daemon.clockNow();
+              const safeFinal = this.redactForExternal(outcome.content, auth.principal);
+              sendSse({
+                jsonrpc: '2.0',
+                id: rpcId,
+                result: {
+                  id: task.id,
+                  sessionId: task.sessionId,
+                  status: {
+                    state: mapRunStatusToA2aState(task.status),
+                    timestamp: new Date(task.updatedAt).toISOString(),
+                    message: { role: 'agent', parts: [{ type: 'text', text: safeFinal }] },
+                  },
+                  final: true,
+                },
+              });
+              closeSse();
+            });
+          },
+        });
+        return helpers.withCors(
+          new Response(stream, {
+            status: 200,
+            headers: {
+              'content-type': 'text/event-stream; charset=utf-8',
+              'cache-control': 'no-store',
+              'x-content-type-options': 'nosniff',
+            },
+          }),
+        );
+      }
+
+      const outcome = await this.executeTurnAndAwait(session.id, prompt, isNonOwner, req.signal);
+      task.status = outcome.status;
+      task.output = outcome.content;
+      task.error = outcome.error;
+      task.updatedAt = this.daemon.clockNow();
+      const safeOut = this.redactForExternal(outcome.content, auth.principal);
+      return helpers.withCors(
+        Response.json(
+          {
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: {
+              id: task.id,
+              sessionId: task.sessionId,
+              status: {
+                state: mapRunStatusToA2aState(task.status),
+                timestamp: new Date(task.updatedAt).toISOString(),
+                message: { role: 'agent', parts: [{ type: 'text', text: safeOut }] },
+              },
+              artifacts: [
+                {
+                  parts: [{ type: 'text', text: safeOut }],
+                },
+              ],
+            },
+          },
+          { status: 200, headers: { 'cache-control': 'no-store' } },
+        ),
+      );
+    }
+
+    return a2aError(-32601, `Unknown A2A method "${method}"`);
+    });
+  }
+}

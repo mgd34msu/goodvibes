@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { join, resolve, sep } from 'node:path';
+import { join } from 'node:path';
 import { z } from 'zod';
 import {
   ApprovalScopeSchema,
@@ -43,7 +43,7 @@ import {
   resolveSafeServiceDestination,
 } from '@goodvibes/sandbox';
 import { expandWorkspaceAtFileMentions } from '@goodvibes/tools-core';
-import { diffWorktree, removeManagedWorktree, restoreHiddenCheckpoint } from '@goodvibes/vcs-git';
+import { diffWorktree, restoreHiddenCheckpoint } from '@goodvibes/vcs-git';
 import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
@@ -110,11 +110,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
     });
 
-  const canonicalizePath = (raw: string): string => {
-    const resolved = resolve(raw);
-    try { return realpathSync(resolved); } catch { return resolved; }
-  };
-
   const assertSessionScope = (sessionId: string): void => {
     const caller = requestPrincipalStorage.getStore();
     if (caller?.sessionId && caller.sessionId !== sessionId) {
@@ -150,16 +145,16 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     if (caller?.sessionId !== undefined) {
       throw new Error(`Forbidden: continuation token scoped to session "${caller.sessionId}" cannot set or mutate worktreePath`);
     }
-    if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
-      throw new Error('Forbidden: peer links cannot set a custom worktreePath');
+    if (shouldStripHostPathsForPrincipal(caller)) {
+      throw new Error('Forbidden: restricted principal cannot set or mutate worktreePath');
     }
-    if (
-      caller?.kind === 'device'
-      && !caller.scopes.includes('admin')
-    ) {
+    if (isRestrictedDevicePrincipal(caller) || (caller?.kind === 'user' && caller.workspaceIds !== undefined)) {
       const proj = sink.listProjects().find((pr) => pr.id === projectId);
       if (!proj) {
         throw new Error(`Project not found: ${projectId}`);
+      }
+      if (!isPrincipalAllowedProject(caller, proj.id)) {
+        throw new Error(`Forbidden: principal cannot access workspace "${projectId}"`);
       }
       const contained = assertWithinWorkspace(proj.path, rawWorktreePath.trim());
       return validateWorkspacePath(contained);
@@ -456,8 +451,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (p.worktreePath !== undefined && caller?.sessionId !== undefined) {
         throw new Error(`Forbidden: continuation token scoped to session "${caller.sessionId}" cannot mutate session worktreePath`);
       }
-      if (p.worktreePath !== undefined && caller?.kind === 'device' && caller.peerCeiling !== undefined) {
-        throw new Error('Forbidden: peer links cannot set a custom worktreePath');
+      if (p.worktreePath !== undefined && shouldStripHostPathsForPrincipal(caller)) {
+        throw new Error('Forbidden: restricted principal cannot set a custom worktreePath');
       }
       if (
         (p.worktreePath !== undefined || p.driverId !== undefined || p.model !== undefined)
@@ -507,13 +502,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
       const rawResults = await sink.searchSessionsAndMessagesAsync(p.query, p.limit ?? 50);
-      const stripPaths = shouldStripHostPathsForPrincipal(caller);
-      const filteredSessions = rawResults.sessions.filter((s) => isPrincipalAllowedSession(caller, s));
+      const exportCtx = buildExportRedactionContext();
+      const filteredSessions = rawResults.sessions
+        .filter((s) => isPrincipalAllowedSession(caller, s))
+        .map((s) => sanitizeSessionRecordForPrincipal(s, caller, exportCtx));
       const allowedSids = new Set(sink.listSessions().filter((s) => isPrincipalAllowedSession(caller, s)).map((s) => s.id));
       const scopedResults = {
-        sessions: stripPaths
-          ? filteredSessions.map(({ worktreePath: _wt, ...rest }) => rest)
-          : filteredSessions,
+        sessions: filteredSessions,
         messages: rawResults.messages.filter((m) => allowedSids.has(m.sessionId)),
       };
       if (isRestrictedDevicePrincipal(caller)) {
@@ -595,11 +590,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
-      if (
-        p.restoreWorkspace === true
-        && caller?.kind === 'device'
-        && (caller.peerCeiling !== undefined || !caller.scopes.includes('admin'))
-      ) {
+      if (p.restoreWorkspace === true && caller && !isAdminPrincipal(caller)) {
         throw new Error('Forbidden: restoring workspace checkpoints via session.rewind requires owner or admin authorization');
       }
       const targetSession = sink.getSession(p.sessionId);
@@ -627,21 +618,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         daemon.narrowSessionCeiling(p.sessionId);
       }
       let workspaceRestored = false;
-      let safetyCheckpointToRecord: import('@goodvibes/contracts').CheckpointRecord | undefined;
+      let safetyCheckpointsToRecord: readonly import('@goodvibes/contracts').CheckpointRecord[] = [];
       if (p.restoreWorkspace && expectedRemovedCount > 0 && firstRemovedTurnId) {
-        const proj = sink.listProjects().find((pr) => pr.id === targetSession.projectId);
-        const sessCwd = targetSession.worktreePath ?? proj?.path;
-        const targetCp = sink.listCheckpoints(p.sessionId).find((c) => c.turnId === firstRemovedTurnId);
-        if (sessCwd && targetCp) {
-          // Restore git workspace BEFORE committing DB rewind so a failed git restore never diverges DB from disk
-          const restoreRes = await restoreHiddenCheckpoint({
-            cwd: sessCwd,
-            checkpoint: targetCp,
-            forceFilesystemOnly: true,
-            requireOsContainment: () => policy.requiresOsContainment(),
-          });
-          workspaceRestored = true;
-          safetyCheckpointToRecord = restoreRes.safetyCheckpoint;
+        const restored = await daemon.execution?.restoreTurnCheckpoints({ sessionId: p.sessionId, firstRemovedTurnId });
+        if (restored) {
+          workspaceRestored = restored.workspaceRestored;
+          safetyCheckpointsToRecord = restored.safetyCheckpoints;
         }
       }
       if (live.daemonStopped || sink.isClosed()) {
@@ -651,8 +633,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!liveSess) {
         throw new Error(`Session "${p.sessionId}" was deleted during rewind`);
       }
-      if (safetyCheckpointToRecord) {
-        sink.commit([{ event: { type: 'checkpoint.created', checkpoint: safetyCheckpointToRecord }, sessionId: p.sessionId }]);
+      for (const safetyCp of safetyCheckpointsToRecord) {
+        sink.recordCheckpoint(safetyCp);
       }
       if (liveSess.status !== 'idle' || liveSess.activeTurnId) {
         throw new Error(`Cannot commit rewind for session "${p.sessionId}": status changed to "${liveSess.status}"`);
@@ -663,6 +645,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         secretValuesProvider(),
       );
       pendingContextEdits.delete(p.sessionId);
+      await daemon.execution?.onSessionRewind(p.sessionId);
       const ds = activeDriverSessions.get(p.sessionId);
       if (ds) {
         activeDriverSessions.delete(p.sessionId);
@@ -691,9 +674,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const exportCtx = buildExportRedactionContext();
       const secretVals = exportCtx.secretValues;
       if ((p.format ?? 'markdown') === 'json') {
-        const sanitizedDetail = shouldStripHostPathsForPrincipal(principal)
-          ? { ...detail, session: (({ worktreePath: _wt, ...rest }) => rest)(detail.session) }
-          : detail;
+        const sanitizedDetail = sanitizeSessionDetailForPrincipal(detail, principal, exportCtx);
         const payload = forceExportRedaction
           ? redactValue(sanitizedDetail, 'export', exportCtx)
           : redactValue(sanitizedDetail, 'local', { secretValues: secretVals });
@@ -730,6 +711,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const existingBeforeDelete = sink.getSession(p.sessionId);
+      const existingWorkspacesBeforeDelete = sink.listSessionWorkspaces(p.sessionId);
       const existingProject = existingBeforeDelete
         ? sink.listProjects().find((pr) => pr.id === existingBeforeDelete.projectId)
         : undefined;
@@ -752,25 +734,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         await ds.session.stop().catch(() => {});
       }
       await nativeDriver?.evictSession(p.sessionId).catch(() => {});
-      // Best-effort cleanup of daemon-managed subagent & contract worktrees when their session is deleted
-      // (protecting unmerged Work Contract worktrees & normalizing symlinked `dataDir` via `realpathSync`)
-      if (existingBeforeDelete?.worktreePath && existingProject) {
-        const managedWorktreeRoot = canonicalizePath(join(dataDir, 'worktrees'));
-        const resolvedWt = canonicalizePath(existingBeforeDelete.worktreePath);
-        const protectedContractWorktrees = daemon.getProtectedContractWorktreePaths();
-        const stillReferenced = sink
-          .listSessions()
-          .some((s) => s.id !== p.sessionId && s.status !== 'closed' && s.worktreePath && canonicalizePath(s.worktreePath) === resolvedWt);
-        const isProtectedContractWorktree = protectedContractWorktrees.has(resolvedWt);
-        if (!stillReferenced && !isProtectedContractWorktree && resolvedWt.startsWith(`${managedWorktreeRoot}${sep}`)) {
-          void removeManagedWorktree(existingProject.path, resolvedWt, {
-            deleteBranch: true,
-            ...(existingBeforeDelete.branchName ? { branchName: existingBeforeDelete.branchName } : {}),
-            force: true,
-            requireOsContainment: () => policy.requiresOsContainment(),
-          }).catch(() => {});
-        }
-      }
+      await daemon.execution?.cleanupSessionResources(p.sessionId, existingBeforeDelete, existingWorkspacesBeforeDelete);
       return { ok: true };
     }),
   });
@@ -905,7 +869,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       fleet.clearSessionTerminated(p.sessionId);
       return engine.sendMessage(p.sessionId, safeEffectiveContent, {
         attachments: safeAttachments,
-        ...(isPeerCaller ? { explicitOwnerTurn: false } : {}),
+        explicitOwnerTurn: !(isPeerCaller || isNonOwnerTurnPrincipal(caller)),
       });
     }),
   });
@@ -944,8 +908,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!p.content.trim()) throw new Error('Steer content cannot be empty');
       assertSessionTurnDriverAllowed(session);
       const caller = requestPrincipalStorage.getStore();
-      const isPeerCaller = isPeerPrincipal(caller);
-      if (isPeerCaller) {
+      const isNonOwnerCaller = isPeerPrincipal(caller) || isNonOwnerTurnPrincipal(caller);
+      if (isNonOwnerCaller) {
         daemon.narrowSessionCeiling(p.sessionId);
       }
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId, daemon.isPeerExposed(p.sessionId));
@@ -954,17 +918,17 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const effectivePermMode = policy.clampPermissionMode(
         sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
       );
-      const nowNonOwner = sessionOv?.turnInputParty?.party === 'other' || daemon.isPeerExposed(p.sessionId);
+      const nowNonOwner = sessionOv?.turnInputParty?.party === 'other' || daemon.isPeerExposed(p.sessionId) || isNonOwnerCaller;
       const nowExposed = exposure.isExposed(p.sessionId) || nowNonOwner;
       const safeContent = redactLocalText(p.content, secretValuesProvider());
       const safeAttachments = redactAttachments(p.attachments);
-      const steerOpts = { explicitOwnerTurn: !isPeerCaller };
+      const steerOpts = { explicitOwnerTurn: !isNonOwnerCaller };
       if (
         ds
         && (
           ds.permissionMode !== effectivePermMode
-          || (!ds.isNonOwner && nowNonOwner)
-          || (!ds.exposed && nowExposed)
+          || nowNonOwner
+          || nowExposed
         )
       ) {
         activeDriverSessions.delete(p.sessionId);
@@ -1027,8 +991,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           liveDsAfterHook
           && (
             liveDsAfterHook.permissionMode !== postHookPermMode
-            || (!liveDsAfterHook.isNonOwner && postHookNonOwner)
-            || (!liveDsAfterHook.exposed && postHookExposed)
+            || isNonOwnerCaller
+            || postHookNonOwner
+            || postHookExposed
           ),
         );
         let inPlaceSteerDelivered = false;
@@ -2010,6 +1975,29 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
       }
 
+      const lockdownSourceSession = async (): Promise<void> => {
+        if (p.markReadOnly === false || live.daemonStopped || sink.isClosed()) return;
+        const latestSession = sink.getSession(detail.session.id);
+        if (latestSession) {
+          if (latestSession.status === 'running' || latestSession.status === 'waiting_approval' || latestSession.activeTurnId) {
+            engine.cancelTurn(detail.session.id);
+          }
+          const afterCancel = sink.getSession(detail.session.id);
+          if (afterCancel && afterCancel.status !== 'closed') {
+            sink.commit([{
+              sessionId: detail.session.id,
+              event: { type: 'session.updated', session: { ...afterCancel, activeTurnId: null, status: 'closed', updatedAt: Date.now() } },
+            }]);
+          }
+          daemon.narrowSessionCeiling(detail.session.id, undefined, { permissionMode: 'plan' });
+        }
+        const active = activeDriverSessions.get(detail.session.id);
+        if (active) {
+          activeDriverSessions.delete(detail.session.id);
+          await active.session.stop().catch(() => {});
+        }
+      };
+
       if (p.version === 2 && daemon.handoffV2) {
         const v2Res = await daemon.handoffV2.sendChunkedHandoffV2({
           sessionId: detail.session.id,
@@ -2019,6 +2007,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           ...(p.targetProjectId ? { targetProjectId: p.targetProjectId } : {}),
           includeGit: p.includeDiff !== false,
         });
+        await lockdownSourceSession();
         return { ok: true, version: 2, sourceSessionId: detail.session.id, ...(resolvedLinkId ? { peerId: resolvedLinkId } : {}), handedOff: true, readOnly: p.markReadOnly !== false, ...v2Res };
       }
       const proj = sink.listProjects().find((pr) => pr.id === detail.session.projectId);
@@ -2104,33 +2093,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         throw new Error(safeErrMsg);
       }
       const remoteResult = redactValue(rawRemoteResult, 'local', { secretValues: handoffSecrets });
-      if (p.markReadOnly !== false && !live.daemonStopped && !sink.isClosed()) {
-        // Re-check live session state before closing so we never resurrect a deleted session
-        // or silently clobber an active turn started during the network transfer.
-        const latestSession = sink.getSession(detail.session.id);
-        if (latestSession) {
-          if (latestSession.status === 'running' || latestSession.status === 'waiting_approval' || latestSession.activeTurnId) {
-            engine.cancelTurn(detail.session.id);
-          }
-          const afterCancel = sink.getSession(detail.session.id);
-          if (afterCancel && afterCancel.status !== 'closed') {
-            const now = Date.now();
-            sink.commit([{
-              sessionId: detail.session.id,
-              event: {
-                type: 'session.updated',
-                session: { ...afterCancel, activeTurnId: null, status: 'closed', updatedAt: now },
-              },
-            }]);
-          }
-          daemon.narrowSessionCeiling(detail.session.id, undefined, { permissionMode: 'plan' });
-        }
-        const active = activeDriverSessions.get(detail.session.id);
-        if (active) {
-          activeDriverSessions.delete(detail.session.id);
-          await active.session.stop().catch(() => {});
-        }
-      }
+      await lockdownSourceSession();
       return {
         ok: true,
         sourceSessionId: detail.session.id,
@@ -2309,8 +2272,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         assertSessionScope(p.sessionId);
       }
       const effectiveSessionId = p?.sessionId ?? caller?.sessionId;
+      const rawSnapshots = (nativeDriver?.compactionSnapshots.list(effectiveSessionId) ?? []).filter((s) => {
+        if (!caller || (caller.kind === 'owner' && !caller.sessionId)) return true;
+        const sess = sink.getSession(s.sessionId);
+        return Boolean(sess && isPrincipalAllowedSession(caller, sess));
+      });
       const payload = {
-        snapshots: (nativeDriver?.compactionSnapshots.list(effectiveSessionId) ?? []).map((s) => ({
+        snapshots: rawSnapshots.map((s) => ({
           snapshotId: s.snapshotId,
           sessionId: s.sessionId,
           timestamp: s.timestamp,

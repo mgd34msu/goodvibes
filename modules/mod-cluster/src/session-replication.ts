@@ -14,7 +14,7 @@ import {
 import { validateMeshNodeId } from './mesh-framing.ts';
 
 /**
- * Fenced Session Replication & Monotonic Security Context Merge (`WL-P5-D1-04`).
+ * Fenced Session Replication & Monotonic Security Context Merge.
  *
  * SECURITY INVARIANTS:
  * - Replicated session snapshots on non-owner nodes are strictly READ-ONLY until a fenced
@@ -779,6 +779,10 @@ export class SessionReplicationManager {
     return transferred;
   }
 
+  pendingChunkCount(): number {
+    return this.chunkAssembler.pendingCount();
+  }
+
   /**
    * Attach to a `ClusterGroupRuntime` to automatically ingest encrypted direct and chunked
    * `session.delta` frames.
@@ -789,6 +793,13 @@ export class SessionReplicationManager {
   ): () => void {
     return group.onEnvelope((env) => {
       if (env.kind === MESH_EXECUTION_CHUNK_KIND) {
+        const frameKind =
+          env.payload && typeof env.payload === 'object' && !Array.isArray(env.payload)
+            ? (env.payload as Record<string, unknown>)['frameKind']
+            : undefined;
+        if (frameKind !== 'session.delta') {
+          return;
+        }
         const res = this.chunkAssembler.ingest(env.senderId, env.payload);
         if (res.status === 'complete' && res.frame.kind === 'session.delta') {
           const applied = this.ingestSessionDelta(env.senderId, res.frame);

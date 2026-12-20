@@ -11,6 +11,7 @@ import {
   formatHandoffPrefix,
   isPausedAntigravityArgv,
   NdjsonLineBuffer,
+  partitionWorkspaceBinds,
   redactLocalText,
   resolveEffectiveHarnessRiskClass,
   resolveHarnessBinary,
@@ -22,6 +23,8 @@ import {
   type DriverSessionOptions,
   type DriverTurnCallbacks,
   type DriverTurnResult,
+  type DriverUsageLimits,
+  type DriverUsageWindow,
 } from '@goodvibes/driver-core';
 import { spawnContainedProcess, stopChildGracefully, type SpawnSandboxPolicy } from '@goodvibes/sandbox';
 import { acpChildEnvironment, acpConnectionParty } from './connection-party.ts';
@@ -108,6 +111,19 @@ export {
   type HostedAcpSessionEntry,
   type HostedAcpState,
 } from './manager.ts';
+export {
+  DynamicAcpRegistry,
+  FIRST_PARTY_ACP_ADAPTERS,
+  MAX_ACP_REGISTRY_ENTRIES,
+  MAX_ACP_REGISTRY_MANIFEST_BYTES,
+  type AcpAdapterCapabilitiesHint,
+  type AcpRegistryAgentDescriptor,
+  type AcpRegistryEntryInput,
+  type AcpRegistryFetchResult,
+  type AcpRegistryRejectedEntry,
+  type DynamicAcpLaunchOptions,
+  type DynamicAcpRegistryOptions,
+} from './registry.ts';
 
 export interface AcpSubprocessLike {
   readonly pid?: number | undefined;
@@ -127,6 +143,8 @@ export interface AcpDriverOptions {
   readonly id?: DriverId | undefined;
   readonly displayName?: string | undefined;
   readonly command?: readonly string[] | undefined;
+  /** CLI flag used to forward `additionalWorkspaceRoots` (default: `'--add-dir'`; set `false` to disable CLI flag injection). */
+  readonly addDirFlag?: string | false | undefined;
   readonly extraEnv?: Record<string, string> | undefined;
   readonly extraStripEnv?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
@@ -164,6 +182,60 @@ function sanitizeDriverErrorText(raw: unknown): string {
   return redacted.length <= MAX_ACP_ERROR_CHARS ? redacted : `${redacted.slice(0, MAX_ACP_ERROR_CHARS - 3)}...`;
 }
 
+function normalizeAcpUsageLimits(driverId: DriverId, raw: unknown): DriverUsageLimits | undefined {
+  const rec = asRecord(raw);
+  if (!rec) return undefined;
+  const rawWindows = Array.isArray(rec['windows']) ? rec['windows'] : [];
+  const windows: DriverUsageWindow[] = [];
+  for (const item of rawWindows) {
+    const w = asRecord(item);
+    if (!w) continue;
+    const label = typeof w['label'] === 'string' && w['label'].trim() ? w['label'].trim() : undefined;
+    const usedRaw = typeof w['usedPct'] === 'number'
+      ? w['usedPct']
+      : typeof w['usedPercent'] === 'number'
+        ? w['usedPercent']
+        : typeof w['utilization'] === 'number'
+          ? (w['utilization'] <= 1 ? w['utilization'] * 100 : w['utilization'])
+          : undefined;
+    if (!label || usedRaw === undefined || !Number.isFinite(usedRaw)) continue;
+    const usedPct = Math.max(0, Math.min(100, Math.round(usedRaw)));
+    const durationMinutes = typeof w['durationMinutes'] === 'number' && Number.isFinite(w['durationMinutes']) && w['durationMinutes'] > 0
+      ? Math.round(w['durationMinutes'])
+      : undefined;
+    const resetsAt = typeof w['resetsAt'] === 'string' && w['resetsAt'].trim()
+      ? w['resetsAt'].trim()
+      : undefined;
+    windows.push({
+      label,
+      usedPct,
+      ...(durationMinutes !== undefined ? { durationMinutes } : {}),
+      ...(resetsAt !== undefined ? { resetsAt } : {}),
+    });
+  }
+  const available = rec['available'] === true || windows.length > 0;
+  if (!available) return undefined;
+  const tier = typeof rec['tier'] === 'string' && rec['tier'].trim() ? rec['tier'].trim() : undefined;
+  const summary = typeof rec['summary'] === 'string' && rec['summary'].trim()
+    ? redactLocalText(rec['summary'].trim()).slice(0, 240)
+    : windows.length > 0
+      ? windows.map((w) => `${w.label}: ${w.usedPct}%`).join(' · ')
+      : undefined;
+  return {
+    driverId,
+    available: true,
+    ...(rec['partial'] === true ? { partial: true } : {}),
+    ...(tier ? { tier } : {}),
+    ...(summary ? { summary } : {}),
+    windows,
+  };
+}
+
+function isAcpMethodUnsupportedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /method not found|-32601|not supported|unsupported|not implemented|unknown method/i.test(msg);
+}
+
 /**
  * Full Agent Client Protocol (ACP) stdio NDJSON JSON-RPC 2.0 client driver:
  * - Spawns through `@goodvibes/sandbox`'s `spawnContainedProcess` (OS `bwrap`/Seatbelt containment)
@@ -171,6 +243,7 @@ function sanitizeDriverErrorText(raw: unknown): string {
  * - Validates permission options strictly via `wellFormedPermissionOptions` + `permissionOutcomeFor`
  * - Supports `initialize` (15s timeout), optional `authenticate`, `session/resume` fallback to `session/new`,
  *   `session/set_config_option` (`model` + `thought_level`) + fallback `session/set_model`,
+ *   capability-negotiated `session/steer`, `session/rollback`, and `session/usage` / `usage/probe`,
  *   `agent_thought_chunk`, `tool_call`/`tool_call_update`, bounded 64 KiB output capture,
  *   and `stopChildGracefully` teardown.
  */
@@ -182,16 +255,42 @@ export class AcpAgentDriver implements AgentDriver {
   readonly capabilities = {
     streaming: true,
     tools: true,
-    steer: false,
-    rollback: false,
-    usageProbe: false,
+    steer: true,
+    rollback: true,
+    usageProbe: true,
   } as const;
+
+  private lastUsageLimits: DriverUsageLimits | undefined;
+  private activeUsageProbers = new Set<() => Promise<DriverUsageLimits | undefined>>();
 
   constructor(private readonly options: AcpDriverOptions = {}) {
     this.id = options.id ?? 'acp';
     this.displayName = options.displayName ?? 'ACP Agent';
     this.e2eTestingPaused = options.e2eTestingPaused;
     this.testingNote = options.testingNote;
+  }
+
+  async probeUsage(): Promise<DriverUsageLimits> {
+    for (const prober of [...this.activeUsageProbers].reverse()) {
+      try {
+        const live = await prober();
+        if (live?.available) {
+          this.lastUsageLimits = live;
+          return live;
+        }
+      } catch {
+        // Fall through to cached or unavailable fallback
+      }
+    }
+    if (this.lastUsageLimits?.available) {
+      return this.lastUsageLimits;
+    }
+    return {
+      driverId: this.id,
+      available: false,
+      summary: `${this.displayName} does not advertise usage probe capability`,
+      windows: [],
+    };
   }
 
   protected resolveCommand(): readonly string[] {
@@ -225,7 +324,23 @@ export class AcpAgentDriver implements AgentDriver {
 
   async startSession(sessionOpts: DriverSessionOptions): Promise<DriverSession> {
     await this.options.beforeStart?.(sessionOpts);
-    const cmd = this.resolveCommand();
+    const baseCmd = this.resolveCommand();
+    const rawCombinedAdditional = [
+      ...(sessionOpts.additionalWorkspaceRoots ?? []),
+      ...(this.options.runnerCeiling?.workingDirectories ?? []),
+    ];
+    const initialWorkspaceBinds = partitionWorkspaceBinds(
+      sessionOpts.cwd,
+      rawCombinedAdditional,
+      sessionOpts.readOnlyWorkspaceRoots,
+      sessionOpts.permissionMode === 'plan',
+    );
+    const extraWorkspaceRoots = initialWorkspaceBinds.allAdditionalRoots;
+    const addDirFlag = this.options.addDirFlag === undefined ? '--add-dir' : this.options.addDirFlag;
+    const cmd: readonly string[] =
+      extraWorkspaceRoots.length > 0 && addDirFlag !== false
+        ? [...baseCmd, ...extraWorkspaceRoots.flatMap((dir) => [addDirFlag, dir])]
+        : baseCmd;
     const inheritedParty = acpConnectionParty(process.env);
     const extraEnvParty = this.options.extraEnv
       ? acpConnectionParty(this.options.extraEnv)
@@ -292,9 +407,22 @@ export class AcpAgentDriver implements AgentDriver {
         const effectiveSandboxPolicy: SpawnSandboxPolicy =
           requireOsContainment && requestedSandboxPolicy === 'host' ? 'contain' : requestedSandboxPolicy;
         const binds = resolveHarnessSandboxBinds(this.id, { env: baseEnv, claudeConfigDir: sessionOpts.claudeConfigDir });
-        const mergedRwBinds = this.options.extraRwBinds
+        const isReadOnlyLaunch = isPlanMode || isNonOwnerSession;
+        const activeBinds = partitionWorkspaceBinds(
+          sessionOpts.cwd,
+          rawCombinedAdditional,
+          sessionOpts.readOnlyWorkspaceRoots,
+          isReadOnlyLaunch,
+        );
+        const mergedRoBinds = activeBinds.roRoots.length > 0
+          ? [...new Set([...binds.extraRoBinds, ...activeBinds.roRoots])]
+          : binds.extraRoBinds;
+        const baseRwBinds = this.options.extraRwBinds
           ? [...new Set([...binds.extraRwBinds, ...this.options.extraRwBinds])]
           : binds.extraRwBinds;
+        const mergedRwBinds = activeBinds.rwRoots.length > 0
+          ? [...new Set([...baseRwBinds, ...activeBinds.rwRoots])]
+          : baseRwBinds;
         const allowedSecretEnvKeys = collectPreservedSecretEnvKeys(baseEnv);
         const VERIFIED_LINUX_CA_BUNDLES = new Set([
           '/etc/ssl/certs/ca-certificates.crt',
@@ -327,7 +455,7 @@ export class AcpAgentDriver implements AgentDriver {
           sandboxPolicy: effectiveSandboxPolicy,
           boundary: requireOsContainment ? 'required' : 'host-allowed',
           isolateNetwork: false,
-          extraRoBinds: binds.extraRoBinds,
+          extraRoBinds: mergedRoBinds,
           extraRwBinds: mergedRwBinds,
         });
         if (!handle.stdin || !handle.stdout) {
@@ -622,6 +750,14 @@ export class AcpAgentDriver implements AgentDriver {
     };
 
     const handleNotification = (method: string, params: Record<string, unknown>): void => {
+      if (method === 'session/usage' || method === 'usage/update' || method === 'usage/changed') {
+        const parsedLimits = normalizeAcpUsageLimits(this.id, params);
+        if (parsedLimits) {
+          this.lastUsageLimits = parsedLimits;
+          activeCallbacks?.onUsageLimitsUpdate?.(parsedLimits);
+        }
+        return;
+      }
       if (pendingAbortedPrompts > 0 || method !== 'session/update' || !activeCallbacks) return;
       const notifSessionId = typeof params['sessionId'] === 'string' && params['sessionId'].trim()
         ? params['sessionId'].trim()
@@ -629,6 +765,14 @@ export class AcpAgentDriver implements AgentDriver {
       if (notifSessionId && acpSessionId && notifSessionId !== acpSessionId) return;
       const update = asRecord(params['update']) ?? params;
       const kind = String(update['sessionUpdate'] ?? update['type'] ?? '');
+      if (kind === 'usage_update' || kind === 'rate_limit') {
+        const parsedLimits = normalizeAcpUsageLimits(this.id, update);
+        if (parsedLimits) {
+          this.lastUsageLimits = parsedLimits;
+          activeCallbacks.onUsageLimitsUpdate?.(parsedLimits);
+        }
+        return;
+      }
       if (kind === 'agent_message_chunk') {
         const text = messageChunkText(update);
         if (text) {
@@ -801,9 +945,21 @@ export class AcpAgentDriver implements AgentDriver {
       throw new AcpHostError('initialize', err instanceof Error ? err.message : String(err), err);
     }
 
+    let supportsSteer = false;
+    let supportsRollback = false;
+    let supportsUsageProbe = false;
     try {
       const isReadOnlySession = isPlanMode || isNonOwnerSession;
       const agentCaps = asRecord(initResult?.['agentCapabilities']);
+      const sessionCaps = asRecord(agentCaps?.['sessionCapabilities']);
+      const capEnabled = (val: unknown): boolean => val === true || asRecord(val) !== null;
+      supportsSteer = capEnabled(agentCaps?.['steer']) || capEnabled(sessionCaps?.['steer']);
+      supportsRollback = capEnabled(agentCaps?.['rollback']) || capEnabled(sessionCaps?.['rollback']);
+      supportsUsageProbe =
+        capEnabled(agentCaps?.['usage'])
+        || capEnabled(agentCaps?.['usageProbe'])
+        || capEnabled(sessionCaps?.['usage'])
+        || capEnabled(sessionCaps?.['usageProbe']);
       const mcpCaps = asRecord(agentCaps?.['mcpCapabilities']);
       const supportsHttpMcp = mcpCaps?.['http'] !== false;
       const acpMcpServers: Array<Record<string, unknown>> = [];
@@ -828,14 +984,19 @@ export class AcpAgentDriver implements AgentDriver {
         }
       }
 
+      const multiRootParams = extraWorkspaceRoots.length > 0
+        ? {
+            workingDirectories: [sessionOpts.cwd, ...extraWorkspaceRoots],
+            additionalWorkingDirectories: extraWorkspaceRoots,
+          }
+        : {};
+
       // Attempt session/load or session/resume when resumeSessionId is supplied (honoring
       // agentCapabilities.loadSession and JSON-RPC `result: null`); fall back cleanly to session/new.
       let sessionCreated: Record<string, unknown> | null = null;
       let resumedExisting = false;
       if (sessionOpts.resumeSessionId) {
-        const agentCaps = asRecord(initResult?.['agentCapabilities']);
         const supportsLoadSession = agentCaps?.['loadSession'] === true;
-        const sessionCaps = asRecord(agentCaps?.['sessionCapabilities']);
         const supportsResumeSession = sessionCaps ? Object.hasOwn(sessionCaps, 'resume') : false;
         const resumeMethods: readonly ('session/load' | 'session/resume')[] =
           supportsLoadSession && !supportsResumeSession
@@ -847,6 +1008,7 @@ export class AcpAgentDriver implements AgentDriver {
               sessionId: sessionOpts.resumeSessionId,
               cwd: sessionOpts.cwd,
               mcpServers: acpMcpServers,
+              ...multiRootParams,
             }, handshakeTimeoutMs);
             sessionCreated = asRecord(rawResumed);
             resumedExisting = true;
@@ -861,6 +1023,7 @@ export class AcpAgentDriver implements AgentDriver {
         sessionCreated = asRecord(await request('session/new', {
           cwd: sessionOpts.cwd,
           mcpServers: acpMcpServers,
+          ...multiRootParams,
         }, handshakeTimeoutMs));
       } else {
         // Resumed/loaded session already retains its history on the agent; avoid duplicating handoff text
@@ -912,6 +1075,27 @@ export class AcpAgentDriver implements AgentDriver {
     let turnsCompleted = 0;
     let stopPromise: Promise<void> | null = null;
     let activeTurnInterruptFn: (() => void) | null = null;
+
+    const sessionUsageProber = async (): Promise<DriverUsageLimits | undefined> => {
+      if (closed || stopping || disconnected || !supportsUsageProbe) return undefined;
+      try {
+        const raw = await request('session/usage', { sessionId: acpSessionId }, handshakeTimeoutMs);
+        return normalizeAcpUsageLimits(this.id, raw);
+      } catch (err) {
+        if (closed || stopping || disconnected) return undefined;
+        if (!isAcpMethodUnsupportedError(err)) throw err;
+        try {
+          const rawFallback = await request('usage/probe', { sessionId: acpSessionId }, handshakeTimeoutMs);
+          return normalizeAcpUsageLimits(this.id, rawFallback);
+        } catch (fallbackErr) {
+          if (isAcpMethodUnsupportedError(fallbackErr)) return undefined;
+          throw fallbackErr;
+        }
+      }
+    };
+    if (supportsUsageProbe) {
+      this.activeUsageProbers.add(sessionUsageProber);
+    }
 
     return {
       driverId: this.id,
@@ -1087,6 +1271,87 @@ export class AcpAgentDriver implements AgentDriver {
           turnInFlight = false;
         }
       },
+      steer: async (prompt: string) => {
+        if (closed || stopping || disconnected) {
+          throw new AcpHostError(
+            'prompt',
+            disconnected && !closed && !stopping
+              ? `ACP driver "${this.id}" disconnected${disconnectSuffix()}`
+              : `ACP session "${sessionOpts.sessionId}" is closed`,
+          );
+        }
+        if (pendingAbortedPrompts > 0) {
+          throw new AcpHostError(
+            'prompt',
+            `Cannot steer ACP session "${sessionOpts.sessionId}" while aborted turn is draining`,
+          );
+        }
+        if (!turnInFlight) {
+          throw new AcpHostError(
+            'prompt',
+            `Cannot steer ACP session "${sessionOpts.sessionId}": no active turn in flight`,
+          );
+        }
+        const trimmed = prompt.trim();
+        if (!trimmed) {
+          throw new AcpHostError('prompt', 'Steer message cannot be empty');
+        }
+        if (!supportsSteer) {
+          throw new AcpHostError(
+            'prompt',
+            `ACP agent "${this.displayName}" does not advertise steer capability`,
+          );
+        }
+        await request(
+          'session/steer',
+          {
+            sessionId: acpSessionId,
+            prompt: [{ type: 'text', text: trimmed }],
+          },
+          handshakeTimeoutMs,
+        );
+      },
+      rollback: async (turns: number): Promise<boolean> => {
+        if (closed || stopping || disconnected) {
+          throw new AcpHostError(
+            'session',
+            disconnected && !closed && !stopping
+              ? `ACP driver "${this.id}" disconnected${disconnectSuffix()}`
+              : `ACP session "${sessionOpts.sessionId}" is closed`,
+          );
+        }
+        if (turnInFlight || pendingAbortedPrompts > 0) {
+          throw new AcpHostError(
+            'session',
+            `ACP session "${sessionOpts.sessionId}" cannot roll back while a turn is in flight`,
+          );
+        }
+        if (!Number.isFinite(turns)) {
+          throw new AcpHostError('session', `Invalid rollback turn count: ${turns}`);
+        }
+        const requested = Math.floor(turns);
+        if (requested <= 0) return true;
+        if (!supportsRollback) {
+          return false;
+        }
+        try {
+          const rawRes = await request(
+            'session/rollback',
+            { sessionId: acpSessionId, turns: requested },
+            handshakeTimeoutMs,
+          );
+          const rec = asRecord(rawRes);
+          if (rec && rec['ok'] === false) {
+            return false;
+          }
+          turnsCompleted = Math.max(0, turnsCompleted - requested);
+          return true;
+        } catch (err) {
+          if (closed || stopping || disconnected) throw err;
+          if (isAcpMethodUnsupportedError(err)) return false;
+          throw err;
+        }
+      },
       setModel: async (model: string) => {
         if (closed || stopping || disconnected) {
           throw new AcpHostError(
@@ -1123,6 +1388,7 @@ export class AcpAgentDriver implements AgentDriver {
         stopPromise = (async () => {
           if (closed) return;
           stopping = true;
+          this.activeUsageProbers.delete(sessionUsageProber);
           const sid = acpSessionId;
           permissionWire.dispose('ACP session stopped');
           await stopChildGracefully(proc, {

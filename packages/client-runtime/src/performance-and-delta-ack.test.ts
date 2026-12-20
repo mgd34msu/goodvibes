@@ -94,7 +94,7 @@ class MockSocket extends EventTarget implements WebSocket {
   }
 }
 
-describe('WL-P1-G5-02: Decoupled pty.output & stateFlushMode', () => {
+describe('Decoupled pty.output & stateFlushMode', () => {
   test('100 pty.output frames trigger 0 subscribeState notifications while subscribeEvents and getPtyBufferedOutput() receive all output', async () => {
     MockSocket.latest = null;
     const client = new GoodVibesClient({
@@ -295,7 +295,7 @@ describe('WL-P1-G5-02: Decoupled pty.output & stateFlushMode', () => {
   });
 });
 
-describe('WL-P1-G5-01 / BR1: turn.delta_ack reducer & lag recovery', () => {
+describe('turn.delta_ack reducer & lag recovery', () => {
   test('advances cursor cleanly when caught up and flags needsResync when lagging on text or thinking ack', () => {
     let state = applyShellSnapshot(createInitialClientState(), makeBaseSnapshot(5));
     state = applyEnvelope(state, {

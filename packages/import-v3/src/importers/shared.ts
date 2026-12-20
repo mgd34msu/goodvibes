@@ -17,7 +17,14 @@ import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 
 export const RESERVED_VERSION_DIR_RE = /^(?:v\d+|next)$/i;
-export const V4_DATA_DIR_MARKER_FILES = new Set(['goodvibes.db', 'daemon.lock', 'v4-meta.json']);
+export const V4_DATA_DIR_MARKER_FILES = new Set([
+  'goodvibes.db',
+  'daemon.lock',
+  'v4-meta.json',
+  'owner.writer.sqlite',
+  'owner.json',
+  'decisions.db',
+]);
 
 export const MAX_IMPORT_JSON_OR_MD_BYTES = 8 * 1024 * 1024;
 export const MAX_IMPORT_JSONL_BYTES = 32 * 1024 * 1024;

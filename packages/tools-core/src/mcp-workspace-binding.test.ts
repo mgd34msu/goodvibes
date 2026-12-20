@@ -78,7 +78,7 @@ function postJsonRpc(
   });
 }
 
-describe('WL-P2-A1-01 dynamic MCP workspaceRoot binding & policy pinning', () => {
+describe('dynamic MCP workspaceRoot binding & policy pinning', () => {
   test('maintains 100% static workspaceRoot backwards compatibility across OperatorMcpServer, McpStdioServer, and UniversalHttpMcpHandler', async () => {
     const ws = makeTempDir('gv-mcp-static-');
     try {

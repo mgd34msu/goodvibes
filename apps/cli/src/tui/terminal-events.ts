@@ -7,6 +7,7 @@ import {
   handlePluginDaemonEvent,
   handlePluginsPanelsMouseHit,
 } from './modal-keys/plugins-panels.ts';
+import { handleTuiSessionControlEvent, handleTuiSecretPromptInput } from './secret-prompt-handler.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
 import { trackPasteFloodGuard } from './composer.ts';
@@ -616,6 +617,8 @@ export function handleTerminalEvent(
     }
     return;
   }
+
+  if (handleTuiSecretPromptInput(tui, actions, ev)) return;
 
   if (ev.kind === 'paste') {
     if (tui.keybindings.isLeaderPending()) {
@@ -1364,6 +1367,7 @@ export function handleDaemonEvent(
   if (!env) return;
 
   if (handlePluginDaemonEvent(tui, actions, env.event)) return;
+  if (handleTuiSessionControlEvent(tui, actions, env.event)) return;
 
   if (env.event.type === 'settings.updated') {
     tui.sawSettingsUpdate = true;

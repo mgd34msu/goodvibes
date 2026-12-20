@@ -17,7 +17,7 @@ import {
   truncateSkillContentUtf8,
 } from './index.ts';
 
-describe('mod-skills wave-4b upgrades', () => {
+describe('mod-skills discovery, deltas, and ledger', () => {
   test('discoverRoots and SkillRegistry.autoDiscover scan .goodvibes/skills, .agents/skills, <dataDir>/skills, and extraRoots while ignoring repo-root AGENTS.md and CONTRIBUTING.md', async () => {
     const base = mkdtempSync(join(tmpdir(), 'gv-skills-autodiscover-'));
     const projectRoot = join(base, 'repo');

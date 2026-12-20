@@ -2,6 +2,7 @@ import {
   GoodVibesClient,
   MultiEnvironmentConnectionPool,
   createMobileClientOptions,
+  encodeRelayPairingPayload,
   parseRelayPairingPayload,
   redeemPairingCodeOverRelay,
   type ClientRelaySocket,
@@ -55,6 +56,7 @@ export interface MobileResumeOptions {
   readonly requireBiometric?: boolean | undefined;
   readonly allowInsecureWs?: boolean | undefined;
   readonly dialer?: RelayTunnelDialer | undefined;
+  readonly socketFactory?: ((url: string, signal?: AbortSignal) => Promise<ClientRelaySocket>) | undefined;
   readonly connect?: boolean | undefined;
 }
 
@@ -77,6 +79,8 @@ export class MobileSessionClient {
   readonly adapter: MobilePlatformAdapter;
   readonly vault: MobileCredentialVault;
   readonly pool: MultiEnvironmentConnectionPool;
+
+  private static readonly MAX_LIVE_ACTIVITIES = 128;
 
   private readonly nowFn: () => number;
   private readonly liveActivityListeners = new Set<LiveActivityListener>();
@@ -108,21 +112,49 @@ export class MobileSessionClient {
     };
   }
 
-  getLiveActivity(sessionId: string): LiveActivityTurnState | undefined {
-    return this.liveActivities.get(sessionId);
+  private static liveActivityKey(environmentId: string, sessionId: string): string {
+    return `${environmentId}:${sessionId}`;
+  }
+
+  getLiveActivity(sessionId: string, environmentId?: string): LiveActivityTurnState | undefined {
+    if (environmentId !== undefined) {
+      return this.liveActivities.get(MobileSessionClient.liveActivityKey(environmentId, sessionId));
+    }
+    const suffix = `:${sessionId}`;
+    let matched: LiveActivityTurnState | undefined;
+    for (const [key, val] of this.liveActivities) {
+      if (key.endsWith(suffix)) matched = val;
+    }
+    return matched;
+  }
+
+  private setLiveActivityBounded(key: string, value: LiveActivityTurnState): void {
+    if (this.liveActivities.has(key)) {
+      this.liveActivities.delete(key);
+    }
+    this.liveActivities.set(key, value);
+    while (this.liveActivities.size > MobileSessionClient.MAX_LIVE_ACTIVITIES) {
+      const oldestKey = this.liveActivities.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.liveActivities.delete(oldestKey);
+    }
   }
 
   private trackClientEvents(environmentId: string, client: GoodVibesClient): void {
     const prev = this.eventUnsubs.get(environmentId);
     if (prev) prev();
     const unsub = client.subscribeEvents((envelope) => {
-      this.handleEventEnvelope(envelope);
+      this.handleEventEnvelope(environmentId, envelope);
     });
     this.eventUnsubs.set(environmentId, unsub);
   }
 
-  private handleEventEnvelope(envelope: EventEnvelope): void {
+  private handleEventEnvelope(environmentId: string, envelope: EventEnvelope): void {
     const ev = envelope.event;
+    if (ev.type === 'session.deleted') {
+      this.liveActivities.delete(MobileSessionClient.liveActivityKey(environmentId, ev.sessionId));
+      return;
+    }
     const sessionId = ev.type === 'approval.requested' || ev.type === 'approval.resolved'
       ? ev.approval.sessionId
       : 'sessionId' in ev
@@ -130,7 +162,8 @@ export class MobileSessionClient {
         : undefined;
     if (typeof sessionId !== 'string' || !sessionId) return;
 
-    const current = this.liveActivities.get(sessionId) ?? formatLiveActivityState({
+    const activityKey = MobileSessionClient.liveActivityKey(environmentId, sessionId);
+    const current = this.liveActivities.get(activityKey) ?? formatLiveActivityState({
       sessionId,
       title: `Session ${sessionId.slice(0, 8)}`,
       status: 'idle',
@@ -138,7 +171,7 @@ export class MobileSessionClient {
     });
     const next = applyEventToLiveActivity(current, envelope, this.nowFn);
     if (next === current) return;
-    this.liveActivities.set(sessionId, next);
+    this.setLiveActivityBounded(activityKey, next);
     for (const listener of [...this.liveActivityListeners]) {
       listener(next);
     }
@@ -152,7 +185,7 @@ export class MobileSessionClient {
   async pairOverRelay(options: MobileColdPairOptions): Promise<MobileColdPairResult> {
     const rawPairing = typeof options.pairing === 'string'
       ? options.pairing
-      : undefined;
+      : encodeRelayPairingPayload(options.pairing);
     const parsedPairing = typeof options.pairing === 'string'
       ? await parseRelayPairingPayload(options.pairing, { allowInsecureWs: options.allowInsecureWs })
       : options.pairing;
@@ -178,7 +211,7 @@ export class MobileSessionClient {
       token: redeemResult.bearerToken,
       principalId: redeemResult.principalId,
       scopes: redeemResult.scopes,
-      ...(rawPairing ? { relayPairing: rawPairing } : {}),
+      relayPairing: rawPairing,
       savedAt: this.nowFn(),
     };
 
@@ -208,6 +241,7 @@ export class MobileSessionClient {
         daemonStaticPub: parsedPairing.daemonStaticPub,
         relayCode: parsedPairing.relayCode,
         ...(options.dialer ? { dialer: options.dialer } : {}),
+        ...(options.socketFactory ? { socketFactory: options.socketFactory } : {}),
       },
     });
     this.trackClientEvents(credential.environmentId, client);
@@ -266,6 +300,7 @@ export class MobileSessionClient {
               daemonStaticPub: parsedRelay.daemonStaticPub,
               relayCode: parsedRelay.relayCode,
               ...(options.dialer ? { dialer: options.dialer } : {}),
+              ...(options.socketFactory ? { socketFactory: options.socketFactory } : {}),
             },
           }
         : {}),
@@ -310,6 +345,10 @@ export class MobileSessionClient {
       unsub();
       this.eventUnsubs.delete(environmentId);
     }
+    const prefix = `${environmentId}:`;
+    for (const key of [...this.liveActivities.keys()]) {
+      if (key.startsWith(prefix)) this.liveActivities.delete(key);
+    }
     this.pool.removeEnvironment(environmentId);
     await this.vault.deleteCredential(environmentId);
   }
@@ -319,6 +358,7 @@ export class MobileSessionClient {
       unsub();
     }
     this.eventUnsubs.clear();
+    this.liveActivities.clear();
     this.liveActivityListeners.clear();
     this.pool.dispose();
   }

@@ -101,6 +101,9 @@ export type ReadWorkerResponse =
       readonly result: SessionDetailSnapshot | undefined;
     }
   | {
+      readonly kind: 'closed';
+    }
+  | {
       readonly kind: 'error';
       readonly id: number;
       readonly ok: false;
@@ -112,6 +115,14 @@ export class SqliteReadWorkerTimeoutError extends Error {
   constructor(operation: string, timeoutMs: number) {
     super(`SQLite read worker timed out during "${operation}" after ${timeoutMs}ms`);
     this.name = 'SqliteReadWorkerTimeoutError';
+  }
+}
+
+export class SqliteReadWorkerResetError extends Error {
+  readonly retryable = true;
+  constructor(message = 'SQLite read worker was reset while request was in flight') {
+    super(message);
+    this.name = 'SqliteReadWorkerResetError';
   }
 }
 
@@ -231,6 +242,7 @@ export class SqliteReadWorkerClient {
   private readonly pending = new Map<number, PendingJob>();
   private closed = false;
   private readonly timeoutMs: number;
+  private closeAckResolvers: Array<() => void> = [];
 
   constructor(
     private readonly dbPath: string,
@@ -263,7 +275,13 @@ export class SqliteReadWorkerClient {
     );
     worker.onmessage = (ev: MessageEvent): void => {
       const resp = ev.data as ReadWorkerResponse | undefined;
-      if (!resp || typeof resp !== 'object' || typeof resp.id !== 'number') return;
+      if (!resp || typeof resp !== 'object') return;
+      if (resp.kind === 'closed') {
+        const resolvers = this.closeAckResolvers.splice(0, this.closeAckResolvers.length);
+        for (const resolve of resolvers) resolve();
+        return;
+      }
+      if (typeof resp.id !== 'number') return;
       const job = this.pending.get(resp.id);
       if (!job) return;
       this.pending.delete(resp.id);
@@ -331,8 +349,8 @@ export class SqliteReadWorkerClient {
         if (!job) return;
         this.pending.delete(id);
         const timeoutErr = new SqliteReadWorkerTimeoutError(operation, this.timeoutMs);
-        // Terminate wedged worker immediately so no hung reader pins WAL checkpoints.
-        this.resetWorker(timeoutErr);
+        // Isolate timeout to ONLY the offending job; innocent in-flight siblings get a retryable reset error.
+        this.resetWorker(new SqliteReadWorkerResetError(`Worker reset after "${operation}" timed out`));
         job.reject(timeoutErr);
       }, this.timeoutMs);
       unrefTimer(timer);
@@ -418,5 +436,42 @@ export class SqliteReadWorkerClient {
     if (this.closed) return;
     this.closed = true;
     this.resetWorker(new SqliteReadWorkerClosedError());
+  }
+
+  async closeAsync(ackTimeoutMs = 500): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    const active = this.worker;
+    this.worker = null;
+    const closedErr = new SqliteReadWorkerClosedError();
+    const jobs = [...this.pending.values()];
+    this.pending.clear();
+    for (const job of jobs) {
+      clearTimeout(job.timer);
+      job.reject(closedErr);
+    }
+    if (active === null) return;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(ackTimer);
+        resolve();
+      };
+      const ackTimer = setTimeout(done, Math.max(20, ackTimeoutMs));
+      unrefTimer(ackTimer);
+      this.closeAckResolvers.push(done);
+      try {
+        active.postMessage({ kind: 'close' } satisfies ReadWorkerRequest);
+      } catch {
+        done();
+      }
+    });
+    try {
+      active.terminate();
+    } catch {
+      // ignore terminate failure
+    }
   }
 }

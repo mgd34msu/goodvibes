@@ -35,7 +35,7 @@ function reconstructFromEnvelopes(
   return out;
 }
 
-describe('WL-P1-G5-01 / BR1: Streaming delta coalescing & WS wire dedup', () => {
+describe('Streaming delta coalescing & WS wire dedup', () => {
   test('500-token WS fanout sends zero duplicate full delta bodies to caught-up live clients and reconstructs exact transcripts for live, mid-stream, and reconnecting clients', async () => {
     const sink = new EventSink(':memory:');
     const registry = new ModuleRegistry(sink);
@@ -205,7 +205,7 @@ describe('WL-P1-G5-01 / BR1: Streaming delta coalescing & WS wire dedup', () => 
   });
 });
 
-describe('WL-P1-G5-04: Kernel RpcLatencyTracker & ModuleRegistry metrics', () => {
+describe('Kernel RpcLatencyTracker & ModuleRegistry metrics', () => {
   test('computes accurate p50/p95/p99/max percentiles, enforces 256-sample ring bound, and counts errors', () => {
     const tracker = new RpcLatencyTracker();
 

@@ -345,7 +345,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     expect(chosenChoiceId).toBe('c_once');
     await scopeSess.stop();
 
-    // C-R5 #2: Real Muse MSP wire schema (terminal:'failed' + object error.quota.resetsAtMs, nested session/tokenUsage.usage, itemId, agentMessage text, userMessage skip)
+    // Real Muse MSP wire schema (terminal:'failed' + object error.quota.resetsAtMs, nested session/tokenUsage.usage, itemId, agentMessage text, userMessage skip)
     let sawNestedTokens = 0;
     let sawAgentText = '';
     const sawToolIds: string[] = [];
@@ -396,7 +396,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     expect(sawResultIds).toEqual(['tool_1']);
     await realMspSess.stop();
 
-    // C-R6 #6 & #10: probeMuseModels parses real MSP modelId/displayLabel, startSession sends initialize & reasoningEffort, stop() rejects in-flight turn even if stdout stays open
+    // probeMuseModels parses real MSP modelId/displayLabel, startSession sends initialize & reasoningEffort, stop() rejects in-flight turn even if stdout stays open
     const realSchemaModels = await probeMuseModels({
       spawnImpl: () => makeStubMuse((msg, send) => {
         const id = msg['id'] as number | undefined;
@@ -458,7 +458,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     await hangSess.stop();
     await expect(hangTurnP).rejects.toThrow(/stopped/i);
 
-    // C-R7 P2-7 & P2-8: anchored shell regex does NOT misclassify `git_push` as exec/unverifiable, AND HTTP MCP servers negotiate `sessionMcp` and forward `config.mcpServers`
+    // Anchored shell regex does NOT misclassify `git_push` as exec/unverifiable, AND HTTP MCP servers negotiate `sessionMcp` and forward `config.mcpServers`
     let capturedInitCaps: unknown;
     let capturedStartConfig: unknown;
     let capturedGitPushReq: { riskClass?: string | undefined; kind?: string | undefined; unverifiableReason?: string | undefined } | undefined;
@@ -533,7 +533,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     });
     await mcpPushSess.stop();
 
-    // C-R8 P2 #8 & P3 #10c:
+    // Muse approval & path handling regression checks:
     // - post-stop() steer/setModel/interrupt reject immediately without hanging (while stop() itself can still send turn/interrupt)
     // - item/completed with status 'declined' reports 'error'
     // - probeStatus() reads lowercase `home` case-insensitively

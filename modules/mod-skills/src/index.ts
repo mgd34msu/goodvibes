@@ -18,6 +18,8 @@ import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 import { MOD_SKILLS_OWNED_TABLES, publishSkillsCatalogEvent } from './events.ts';
+import { wireSkillAutoCurator } from './auto-curator.ts';
+export * from './auto-curator.ts';
 import { classifyCredentialScope } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -1269,6 +1271,7 @@ export class SkillRegistry {
   private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly ledger: SkillLedger;
+  get database(): Database | undefined { return this.db; }
 
   constructor(
     db?: Database,
@@ -2226,9 +2229,13 @@ export class SkillRegistry {
 export function createSkillsModule(
   registryOrDb?: SkillRegistry | Database,
   options?: {
+    readonly db?: Database | undefined;
     readonly secretResolver?: ((key: string) => string | undefined) | undefined;
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+    readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
+    readonly isSessionTainted?: ((sessionId: string) => boolean) | undefined;
+    readonly isNonOwnerCaller?: (() => boolean) | undefined;
     readonly projectRoot?: string | undefined;
     readonly projectRoots?: readonly string[] | undefined;
     readonly getProjectRoots?: (() => readonly string[]) | undefined;
@@ -2237,13 +2244,15 @@ export function createSkillsModule(
   },
 ): GoodVibesModule {
   let registry: SkillRegistry | undefined = registryOrDb instanceof SkillRegistry ? registryOrDb : undefined;
+  let disposeCurator: (() => void) | undefined;
   const db = registryOrDb && !(registryOrDb instanceof SkillRegistry) ? registryOrDb : undefined;
+  const effectiveDb = db ?? registry?.database ?? options?.db;
   const defaultMaxReadBytes = Math.max(
     1,
     Math.min(Math.floor(options?.maxReadBytes ?? DEFAULT_SKILL_READ_MAX_BYTES), MAX_SKILL_READ_CAP_BYTES),
   );
   const getRegistry = (): SkillRegistry => {
-    registry ??= new SkillRegistry(db, options);
+    registry ??= new SkillRegistry(effectiveDb, options);
     return registry;
   };
   return defineModule({
@@ -2259,6 +2268,7 @@ export function createSkillsModule(
         'skills.availableIndex', 'skills.matchTriggers',
         'skills.ledger', 'skills.rollback',
         'skills.bundles.record', 'skills.bundles.list',
+        'skills.proposals.list', 'skills.promoteProposal', 'skills.rejectProposal',
       ],
     },
     setup(ctx) {
@@ -2266,6 +2276,19 @@ export function createSkillsModule(
       const reg = getRegistry();
       reg.registerTrustedUserDataDir(options?.dataDir);
       const emitCatalog = (action: string): void => { publishSkillsCatalogEvent(ctx, action, reg.list({ onlyEnabled: true }).length); };
+      disposeCurator?.();
+      disposeCurator = wireSkillAutoCurator(ctx, {
+        db: effectiveDb,
+        getRegistry: () => reg,
+        onCatalogMutated: emitCatalog,
+        options: {
+          getExtraSecrets: options?.getExtraSecrets,
+          isNonOwnerSession: options?.isNonOwnerSession,
+          isSessionExposed: options?.isSessionExposed,
+          isSessionTainted: options?.isSessionTainted,
+          isNonOwnerCaller: options?.isNonOwnerCaller,
+        },
+      }).dispose;
       ctx.registerRpc({
         method: 'skills.discover',
         riskClass: 'admin',
@@ -2504,6 +2527,8 @@ export function createSkillsModule(
       });
     },
     dispose() {
+      disposeCurator?.();
+      disposeCurator = undefined;
       registry?.clear();
       if (!(registryOrDb instanceof SkillRegistry)) {
         registry = undefined;

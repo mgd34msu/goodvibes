@@ -66,8 +66,10 @@ class GhosttyShadowBuffer {
   }
 }
 
-function encodeKeyboardEventToVt(ev: KeyboardEvent): string | null {
+export function encodeKeyboardEventToVt(ev: KeyboardEvent): string | null {
   if (ev.metaKey) return null;
+  // Allow Shift+Tab to move keyboard focus out of the terminal canvas (WCAG no-keyboard-trap)
+  if (ev.key === 'Tab' && ev.shiftKey) return null;
   if (ev.ctrlKey && !ev.altKey && ev.key.length === 1) {
     const code = ev.key.toUpperCase().charCodeAt(0);
     if (code >= 65 && code <= 90) {
@@ -105,6 +107,40 @@ function encodeKeyboardEventToVt(ev: KeyboardEvent): string | null {
   }
 }
 
+export function feedGhosttyWasmExports(
+  exportsObj: GhosttyWasmExports,
+  handle: number,
+  chunk: Uint8Array,
+): boolean {
+  if (chunk.byteLength === 0) return true;
+  if (typeof exportsObj.ghostty_alloc !== 'function' || !exportsObj.memory) {
+    return false;
+  }
+  const ptr = exportsObj.ghostty_alloc(chunk.byteLength);
+  const memByteLength = exportsObj.memory.buffer.byteLength;
+  if (
+    !Number.isInteger(ptr)
+    || ptr <= 0
+    || ptr + chunk.byteLength > memByteLength
+  ) {
+    if (Number.isInteger(ptr) && ptr > 0) {
+      try {
+        exportsObj.ghostty_free?.(ptr, chunk.byteLength);
+      } catch {
+        // Ignore cleanup failure on invalid allocation
+      }
+    }
+    return false;
+  }
+  try {
+    new Uint8Array(exportsObj.memory.buffer, ptr, chunk.byteLength).set(chunk);
+    exportsObj.ghostty_term_feed?.(handle, ptr, chunk.byteLength);
+    return true;
+  } finally {
+    exportsObj.ghostty_free?.(ptr, chunk.byteLength);
+  }
+}
+
 async function instantiateSelfHostedGhosttyWasm(wasmUrl: string): Promise<GhosttyWasmRuntime | null> {
   if (typeof fetch !== 'function' || typeof WebAssembly?.instantiate !== 'function') {
     return null;
@@ -131,12 +167,7 @@ async function instantiateSelfHostedGhosttyWasm(wasmUrl: string): Promise<Ghostt
   return {
     feed(chunk: Uint8Array) {
       shadow.feedText(decoder.decode(chunk, { stream: true }), false);
-      if (typeof exportsObj.ghostty_alloc === 'function' && exportsObj.memory) {
-        const ptr = exportsObj.ghostty_alloc(chunk.byteLength);
-        new Uint8Array(exportsObj.memory.buffer, ptr, chunk.byteLength).set(chunk);
-        exportsObj.ghostty_term_feed?.(handle, ptr, chunk.byteLength);
-        exportsObj.ghostty_free?.(ptr, chunk.byteLength);
-      }
+      feedGhosttyWasmExports(exportsObj, handle, chunk);
     },
     resize(cols: number, rows: number) {
       exportsObj.ghostty_term_resize?.(handle, cols, rows);

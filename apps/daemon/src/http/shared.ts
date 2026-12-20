@@ -25,6 +25,50 @@ import type { HttpRequestContext } from './loopback-uid.ts';
 
 export const MAX_RPC_BODY_BYTES = 2 * 1024 * 1024;
 
+export class BodyTooLargeError extends Error {
+  readonly maxBytes: number;
+  constructor(maxBytes: number, message = 'Request body exceeds limit') {
+    super(message);
+    this.name = 'BodyTooLargeError';
+    this.maxBytes = maxBytes;
+  }
+}
+
+export async function readBoundedRequestBytes(req: Request, maxBytes: number): Promise<Buffer> {
+  const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    throw new BodyTooLargeError(maxBytes);
+  }
+  if (!req.body) {
+    const buf = Buffer.from(await req.arrayBuffer());
+    if (buf.byteLength > maxBytes) throw new BodyTooLargeError(maxBytes);
+    return buf;
+  }
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch { /* ignore */ }
+        throw new BodyTooLargeError(maxBytes);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+  return Buffer.concat(chunks, total);
+}
+
+export async function readBoundedRequestText(req: Request, maxBytes: number): Promise<string> {
+  return (await readBoundedRequestBytes(req, maxBytes)).toString('utf8');
+}
+
 /**
  * Verify that a paired device principal holds ALL declared `requiredScopes` (or `'admin'`)
  * before dispatching a module HTTP route with `auth: 'device'`.

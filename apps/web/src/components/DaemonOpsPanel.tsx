@@ -3,6 +3,7 @@ import { Power, RefreshCw, RotateCcw, Server, ShieldAlert, Zap } from 'lucide-re
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 
@@ -39,26 +40,36 @@ export function DaemonOpsPanel(props: DaemonOpsPanelProps) {
   const [resultJson, setResultJson] = useState('');
 
   // Power policy controls
-  const [policyMode, setPolicyMode] = useState<'off' | 'while-working' | 'manual' | 'always'>('while-working');
+  const [policyMode, setPolicyMode] = useState<'off' | 'while-active' | 'always-while-remote-enabled' | 'manual'>('while-active');
   const [allowOnBattery, setAllowOnBattery] = useState(false);
   const [keepAwakeEnabled, setKeepAwakeEnabled] = useState(false);
   const [workSignal, setWorkSignal] = useState<'activeTurns' | 'activeRemoteSessions' | 'activeClusterWork' | 'activeSchedules'>('activeTurns');
   const [workAction, setWorkAction] = useState<'increment' | 'decrement' | 'set'>('increment');
   const [workCount, setWorkCount] = useState('1');
 
+  const hostGuard = useHostEpoch(client, undefined, () => {
+    setBusy(false);
+    setDeadLetters([]);
+    setRequeueIdInput('');
+    setResultTitle('');
+    setResultJson('');
+  });
+
   const disabled = !client || !connected || busy;
 
   const runRpc = async (label: string, fn: () => Promise<unknown>, okMsg?: string): Promise<unknown> => {
     if (!client || !connected || busy) return undefined;
+    const req = hostGuard.capture();
     setBusy(true);
     try {
       const res = await fn();
+      if (!hostGuard.isCurrent(req)) return undefined;
       setResultTitle(label);
       setResultJson(previewJson(res));
       if (okMsg) onNotify?.(okMsg, 'success');
       return res;
     } catch (err) {
-      if (!isStepUpCancelledError(err)) {
+      if (hostGuard.isCurrent(req) && !isStepUpCancelledError(err)) {
         const msg = errMsg(err);
         setResultTitle(`${label} (error)`);
         setResultJson(msg);
@@ -66,7 +77,7 @@ export function DaemonOpsPanel(props: DaemonOpsPanelProps) {
       }
       return undefined;
     } finally {
-      setBusy(false);
+      if (hostGuard.isCurrent(req)) setBusy(false);
     }
   };
 
@@ -115,11 +126,12 @@ export function DaemonOpsPanel(props: DaemonOpsPanelProps) {
               className="gv-btn"
               disabled={disabled}
               onClick={async () => {
+                const req = hostGuard.capture();
                 const res = await runRpc(
                   'daemon.outbox.deadLetters',
                   () => callWithStepUp<{ rows?: readonly DeadLetterRow[] }>('daemon.outbox.deadLetters', { limit: 50 }),
                 ) as { rows?: readonly DeadLetterRow[] } | undefined;
-                if (res && Array.isArray(res.rows)) {
+                if (hostGuard.isCurrent(req) && res && Array.isArray(res.rows)) {
                   setDeadLetters(res.rows);
                 }
               }}
@@ -225,9 +237,9 @@ export function DaemonOpsPanel(props: DaemonOpsPanelProps) {
               onChange={(e) => setPolicyMode(e.target.value as typeof policyMode)}
             >
               <option value="off">off</option>
-              <option value="while-working">while-working</option>
+              <option value="while-active">while-active</option>
+              <option value="always-while-remote-enabled">always-while-remote-enabled</option>
               <option value="manual">manual</option>
-              <option value="always">always</option>
             </select>
             <label className="gv-row" style={{ gap: 4, fontSize: 12 }}>
               <input

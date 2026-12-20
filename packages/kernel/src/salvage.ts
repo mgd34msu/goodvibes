@@ -64,6 +64,7 @@ export interface SalvageReport {
   readonly settledSessions: number;
   readonly settledMessages: number;
   readonly settledApprovals: number;
+  readonly settledFleetNodes?: number | undefined;
   readonly rebuiltFtsTables: readonly string[];
   readonly foreignKeyViolations: number;
   readonly integrityCheck: 'ok';
@@ -430,6 +431,7 @@ function enforceGoodVibesDurabilityInvariants(
   readonly settledSessions: number;
   readonly settledMessages: number;
   readonly settledApprovals: number;
+  readonly settledFleetNodes: number;
   readonly rebuiltFtsTables: string[];
 } {
   // 1. Preserve/bump runtime_meta.runtime_epoch strictly > MAX(COALESCE(MAX(outbox.owner_epoch), 0), priorEpoch, 1)
@@ -464,7 +466,8 @@ function enforceGoodVibesDurabilityInvariants(
       updated_at = excluded.updated_at
   `).run(newRuntimeEpoch, now);
 
-  // 2. Restore sqlite_sequence (`events`, `outbox`, plus any readable source sequences) >= MAX(seq)
+  // 2. Restore sqlite_sequence (`events`, `outbox`, plus any readable source sequences) >= MAX(seq),
+  //    respecting `runtime_meta.last_event_seq` & `archived_through_seq` even when `events` has 0 rows.
   const restoredSequences: Record<string, number> = {};
   const srcSequences = new Map<string, number>();
   try {
@@ -479,56 +482,90 @@ function enforceGoodVibesDurabilityInvariants(
     warnings.push(`Could not read source sqlite_sequence (${err instanceof Error ? err.message : String(err)}); deriving sequences from salvaged rows.`);
   }
 
-  const targetHasSequenceTable = tableExists(targetDb, 'sqlite_sequence');
-  if (targetHasSequenceTable) {
-    const sequenceTargets: Array<readonly [string, string]> = [
-      ['events', 'seq'],
-      ['outbox', 'id'],
-    ];
-    for (const [tbl, pkCol] of sequenceTargets) {
-      if (!tableExists(targetDb, tbl)) continue;
-      const cols = tableColumnSet(targetDb, tbl);
-      let maxTarget = 0;
-      if (cols.has(pkCol)) {
-        const row = targetDb
-          .query<{ m: number | null }, []>(`SELECT COALESCE(MAX(${quoteIdent(pkCol)}), 0) AS m FROM ${quoteIdent(tbl)}`)
-          .get();
-        if (typeof row?.m === 'number' && Number.isFinite(row.m)) {
-          maxTarget = Math.max(0, Math.floor(row.m));
-        }
-      }
-      const desired = Math.max(maxTarget, srcSequences.get(tbl) ?? 0);
-      if (desired > 0) {
-        const existing = targetDb
-          .query<{ seq: number }, [string]>('SELECT seq FROM sqlite_sequence WHERE name = ?')
-          .get(tbl);
-        if (existing) {
-          targetDb.query('UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = ?').run(desired, tbl);
-        } else {
-          targetDb.query('INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)').run(tbl, desired);
-        }
-        const finalRow = targetDb
-          .query<{ seq: number }, [string]>('SELECT seq FROM sqlite_sequence WHERE name = ?')
-          .get(tbl);
-        restoredSequences[tbl] = finalRow?.seq ?? desired;
+  let runtimeMetaLastEventSeq = 0;
+  let runtimeMetaArchivedThroughSeq = 0;
+  if (tableExists(targetDb, 'runtime_meta')) {
+    const metaRows = targetDb
+      .query<{ key: string; value_int: number | null }, []>(
+        "SELECT key, value_int FROM runtime_meta WHERE key IN ('last_event_seq', 'archived_through_seq')",
+      )
+      .all();
+    for (const r of metaRows) {
+      if (typeof r.value_int === 'number' && Number.isFinite(r.value_int)) {
+        const val = Math.max(0, Math.floor(r.value_int));
+        if (r.key === 'last_event_seq') runtimeMetaLastEventSeq = Math.max(runtimeMetaLastEventSeq, val);
+        if (r.key === 'archived_through_seq') runtimeMetaArchivedThroughSeq = Math.max(runtimeMetaArchivedThroughSeq, val);
       }
     }
-    // Also restore any additional AUTOINCREMENT sequences captured from source
-    for (const [tbl, srcSeq] of srcSequences.entries()) {
-      if (tbl in restoredSequences || !tableExists(targetDb, tbl) || srcSeq <= 0) continue;
-      const existing = targetDb
-        .query<{ seq: number }, [string]>('SELECT seq FROM sqlite_sequence WHERE name = ?')
-        .get(tbl);
-      if (existing) {
-        targetDb.query('UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = ?').run(srcSeq, tbl);
-      } else {
-        targetDb.query('INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)').run(tbl, srcSeq);
-      }
-      const finalRow = targetDb
-        .query<{ seq: number }, [string]>('SELECT seq FROM sqlite_sequence WHERE name = ?')
-        .get(tbl);
-      restoredSequences[tbl] = finalRow?.seq ?? srcSeq;
+  }
+
+  const ensureSqliteSequenceTable = (): boolean => {
+    if (tableExists(targetDb, 'sqlite_sequence')) return true;
+    if (tableExists(targetDb, 'events')) {
+      const sentinelId = `__gv_seq_init_${randomBytes(6).toString('hex')}`;
+      targetDb.transaction(() => {
+        targetDb.query(
+          'INSERT INTO events (event_id, ts, session_id, type, payload_json) VALUES (?, ?, NULL, ?, ?)',
+        ).run(sentinelId, now, '__init__', '{}');
+        targetDb.query('DELETE FROM events WHERE event_id = ?').run(sentinelId);
+      })();
+      return tableExists(targetDb, 'sqlite_sequence');
     }
+    return false;
+  };
+
+  const setSequenceAtLeast = (tbl: string, desired: number): void => {
+    if (desired <= 0 || !ensureSqliteSequenceTable()) return;
+    const existing = targetDb
+      .query<{ seq: number }, [string]>('SELECT seq FROM sqlite_sequence WHERE name = ?')
+      .get(tbl);
+    if (existing) {
+      targetDb.query('UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = ?').run(desired, tbl);
+    } else {
+      targetDb.query('INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)').run(tbl, desired);
+    }
+    const finalRow = targetDb
+      .query<{ seq: number }, [string]>('SELECT seq FROM sqlite_sequence WHERE name = ?')
+      .get(tbl);
+    restoredSequences[tbl] = finalRow?.seq ?? desired;
+  };
+
+  const sequenceTargets: Array<readonly [string, string]> = [
+    ['events', 'seq'],
+    ['outbox', 'id'],
+  ];
+  for (const [tbl, pkCol] of sequenceTargets) {
+    if (!tableExists(targetDb, tbl)) continue;
+    const cols = tableColumnSet(targetDb, tbl);
+    let maxTarget = 0;
+    if (cols.has(pkCol)) {
+      const row = targetDb
+        .query<{ m: number | null }, []>(`SELECT COALESCE(MAX(${quoteIdent(pkCol)}), 0) AS m FROM ${quoteIdent(tbl)}`)
+        .get();
+      if (typeof row?.m === 'number' && Number.isFinite(row.m)) {
+        maxTarget = Math.max(0, Math.floor(row.m));
+      }
+    }
+    const desired = tbl === 'events'
+      ? Math.max(maxTarget, srcSequences.get(tbl) ?? 0, runtimeMetaLastEventSeq, runtimeMetaArchivedThroughSeq)
+      : Math.max(maxTarget, srcSequences.get(tbl) ?? 0);
+    if (desired > 0) {
+      setSequenceAtLeast(tbl, desired);
+      if (tbl === 'events' && tableExists(targetDb, 'runtime_meta')) {
+        targetDb.query(`
+          INSERT INTO runtime_meta (key, value_int, updated_at)
+          VALUES ('last_event_seq', ?, ?)
+          ON CONFLICT(key) DO UPDATE SET
+            value_int = MAX(COALESCE(runtime_meta.value_int, 0), excluded.value_int),
+            updated_at = excluded.updated_at
+        `).run(desired, now);
+      }
+    }
+  }
+  // Also restore any additional AUTOINCREMENT sequences captured from source
+  for (const [tbl, srcSeq] of srcSequences.entries()) {
+    if (tbl in restoredSequences || !tableExists(targetDb, tbl) || srcSeq <= 0) continue;
+    setSequenceAtLeast(tbl, srcSeq);
   }
 
   // 3. Outbox process_bound quarantine
@@ -557,7 +594,7 @@ function enforceGoodVibesDurabilityInvariants(
             owner_epoch = NULL,
             last_error = ?
         WHERE status IN ('pending', 'running', 'unknown')
-          AND (replay_class IS NULL OR replay_class = 'process_bound')
+          AND COALESCE(replay_class, 'process_bound') != 'replay_safe'
       `).run(OUTBOX_QUARANTINE_ERROR);
       outboxQuarantined = quarantineRes.changes;
 
@@ -572,7 +609,7 @@ function enforceGoodVibesDurabilityInvariants(
     }
   }
 
-  // 4. Settle stuck sessions, streaming messages, and pending approvals
+  // 4. Settle stuck sessions, streaming messages, pending approvals, and non-background fleet nodes
   let settledSessions = 0;
   if (tableExists(targetDb, 'sessions')) {
     const sessCols = tableColumnSet(targetDb, 'sessions');
@@ -588,6 +625,19 @@ function enforceGoodVibesDurabilityInvariants(
         .query(`UPDATE sessions SET ${setClauses.join(', ')} WHERE status IN ('running', 'waiting_approval')`)
         .run(...params);
       settledSessions = res.changes;
+
+      if (sessCols.has('active_turn_id')) {
+        const suspParams: SqliteBindValue[] = [];
+        const suspClauses = ['active_turn_id = NULL'];
+        if (sessCols.has('updated_at')) {
+          suspClauses.push('updated_at = ?');
+          suspParams.push(now);
+        }
+        const suspRes = targetDb
+          .query(`UPDATE sessions SET ${suspClauses.join(', ')} WHERE status = 'suspended' AND active_turn_id IS NOT NULL`)
+          .run(...suspParams);
+        settledSessions += suspRes.changes;
+      }
     }
   }
 
@@ -595,7 +645,7 @@ function enforceGoodVibesDurabilityInvariants(
   if (tableExists(targetDb, 'messages')) {
     const msgCols = tableColumnSet(targetDb, 'messages');
     if (msgCols.has('delivery_state')) {
-      const setClauses = ["delivery_state = 'interrupted'"];
+      const setClauses = ["delivery_state = 'cancelled'"];
       const params: SqliteBindValue[] = [];
       if (msgCols.has('updated_at')) {
         setClauses.push('updated_at = ?');
@@ -628,7 +678,25 @@ function enforceGoodVibesDurabilityInvariants(
     }
   }
 
-  // 5. Rebuild FTS5 indexes AFTER base table row inserts and delete stale backfill marker
+  let settledFleetNodes = 0;
+  if (tableExists(targetDb, 'fleet_nodes')) {
+    const fleetCols = tableColumnSet(targetDb, 'fleet_nodes');
+    if (fleetCols.has('status')) {
+      const setClauses = ["status = 'idle'"];
+      const params: SqliteBindValue[] = [];
+      if (fleetCols.has('updated_at')) {
+        setClauses.push('updated_at = ?');
+        params.push(now);
+      }
+      const bgFilter = fleetCols.has('is_background_service') ? ' AND COALESCE(is_background_service, 0) = 0' : '';
+      const res = targetDb
+        .query(`UPDATE fleet_nodes SET ${setClauses.join(', ')} WHERE status = 'running'${bgFilter}`)
+        .run(...params);
+      settledFleetNodes = res.changes;
+    }
+  }
+
+  // 5. Rebuild FTS5 indexes AFTER base table row inserts and record completion marker
   const rebuiltFtsTables: string[] = [];
   if (tableExists(targetDb, 'messages')) {
     try {
@@ -672,10 +740,25 @@ function enforceGoodVibesDurabilityInvariants(
         SELECT rowid, content, session_id, id
         FROM messages
         WHERE delivery_state != 'streaming';
-        DELETE FROM runtime_meta WHERE key = 'messages_fts_backfilled';
       `);
+      if (tableExists(targetDb, 'runtime_meta')) {
+        targetDb.query(`
+          INSERT INTO runtime_meta (key, value_int, updated_at)
+          VALUES ('messages_fts_backfilled', 1, ?)
+          ON CONFLICT(key) DO UPDATE SET
+            value_int = 1,
+            updated_at = excluded.updated_at
+        `).run(now);
+      }
       rebuiltFtsTables.push('messages_fts');
     } catch (err) {
+      if (tableExists(targetDb, 'runtime_meta')) {
+        try {
+          targetDb.query("DELETE FROM runtime_meta WHERE key = 'messages_fts_backfilled'").run();
+        } catch {
+          // ignore secondary cleanup error
+        }
+      }
       warnings.push(`Failed to rebuild messages_fts (${err instanceof Error ? err.message : String(err)}).`);
     }
   }
@@ -733,6 +816,7 @@ function enforceGoodVibesDurabilityInvariants(
     settledSessions,
     settledMessages,
     settledApprovals,
+    settledFleetNodes,
     rebuiltFtsTables,
   };
 }
@@ -913,6 +997,7 @@ export async function salvageGoodVibesHomeDatabase(
     let settledSessions = 0;
     let settledMessages = 0;
     let settledApprovals = 0;
+    let settledFleetNodes = 0;
     let rebuiltFtsTables: string[] = [];
 
     if (dbName === 'goodvibes.db') {
@@ -926,6 +1011,7 @@ export async function salvageGoodVibesHomeDatabase(
       settledSessions = inv.settledSessions;
       settledMessages = inv.settledMessages;
       settledApprovals = inv.settledApprovals;
+      settledFleetNodes = inv.settledFleetNodes;
       rebuiltFtsTables = inv.rebuiltFtsTables;
     }
 
@@ -1031,6 +1117,7 @@ export async function salvageGoodVibesHomeDatabase(
       settledSessions,
       settledMessages,
       settledApprovals,
+      settledFleetNodes,
       rebuiltFtsTables,
       foreignKeyViolations,
       integrityCheck: 'ok',

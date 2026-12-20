@@ -918,32 +918,31 @@ export class StreamingSecretScrubber {
     return { after: '' };
   }
 
-  private consumeSwallowChunk(
-    chunk: string,
-    secrets: readonly string[],
-  ): { readonly emitted: string; readonly after: string } {
+  private consumeSwallowChunk(chunk: string, secrets: readonly string[]): { readonly emitted: string; readonly after: string } {
     const mode = this.swallowMode;
     if (!mode || chunk.length === 0) return { emitted: '', after: chunk };
+    const input = this.swallowAnsiCarry.length > 0 ? this.swallowAnsiCarry + chunk : chunk;
+    this.swallowAnsiCarry = '';
 
     if (mode.kind === 'line') {
-      for (let i = 0; i < chunk.length; i += 1) {
-        const ch = chunk[i]!;
-        if (
-          ch === '\r'
-          || ch === '\n'
-          || ch === '\x07'
-          || (ch === '\x1b' && i + 1 < chunk.length && chunk.charCodeAt(i + 1) === 0x5c)
-        ) {
+      for (let i = 0; i < input.length; i += 1) {
+        const ch = input[i]!;
+        if (ch === '\r' || ch === '\n') {
           this.swallowMode = null;
-          this.swallowAnsiCarry = '';
-          return { emitted: '', after: chunk.slice(i) };
+          return { emitted: '', after: input.slice(i) };
+        }
+        if (ch === '\x07' || (ch === '\x1b' && i + 1 < input.length && input.charCodeAt(i + 1) === 0x5c)) {
+          this.swallowMode = null;
+          this.lookbehind = '';
+          return { emitted: '', after: input.slice(i) };
+        }
+        if (ch === '\x1b' && i + 1 >= input.length) {
+          this.swallowAnsiCarry = '\x1b';
+          return { emitted: '', after: '' };
         }
       }
       return { emitted: '', after: '' };
     }
-
-    const input = this.swallowAnsiCarry.length > 0 ? this.swallowAnsiCarry + chunk : chunk;
-    this.swallowAnsiCarry = '';
 
     if (mode.kind === 'char_class') {
       let i = 0;

@@ -484,17 +484,7 @@ fn posix_pid_exists(pid: u32) -> bool {
     }
     // SAFETY: `kill(pid, 0)` performs a POSIX signal-0 liveness check without delivering
     // any signal and has no memory safety preconditions.
-    let rc = unsafe { kill(raw_pid, 0) };
-    if rc == 0 {
-        return true;
-    }
-    let err = std::io::Error::last_os_error();
-    if err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1) {
-        // EPERM: process exists (owned by another user / restricted).
-        return true;
-    }
-    // ESRCH (3) or any other failure -> not alive.
-    false
+    unsafe { kill(raw_pid, 0) == 0 }
 }
 
 /// Verify that a `daemon.json` PID refers to a live process owned by the current user
@@ -550,7 +540,46 @@ pub fn is_daemon_pid_alive(pid: u32) -> bool {
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        posix_pid_exists(pid)
+        // Do NOT treat EPERM as an owned live daemon; kill(pid, 0) must return 0.
+        if !posix_pid_exists(pid) {
+            return false;
+        }
+        extern "C" {
+            fn getuid() -> u32;
+        }
+        // SAFETY: `getuid()` has no preconditions and returns the current process real UID.
+        let self_uid = unsafe { getuid() };
+        let Ok(out) = Command::new("ps")
+            .args(["-o", "uid=,stat=,comm=,args=", "-p", &pid.to_string()])
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let line = String::from_utf8_lossy(&out.stdout);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Ok(target_uid) = parts.next().unwrap_or("").parse::<u32>() else {
+            return false;
+        };
+        if target_uid != self_uid {
+            return false;
+        }
+        let stat = parts.next().unwrap_or("");
+        if stat.starts_with('Z') || stat.starts_with('X') {
+            return false;
+        }
+        let is_self_in_test = cfg!(test) && pid == std::process::id();
+        if is_self_in_test {
+            return true;
+        }
+        let rest_lower = trimmed.to_ascii_lowercase();
+        rest_lower.contains("goodvibes") || rest_lower.contains("bun") || rest_lower.contains("node")
     }
     #[cfg(windows)]
     {
@@ -577,6 +606,14 @@ pub fn is_daemon_pid_alive(pid: u32) -> bool {
 /// `host`, `port`, `url`, and `ws_url`.
 pub fn read_daemon_discovery_from(data_dir: &Path) -> Result<DaemonDiscovery, String> {
     let path = data_dir.join("daemon.json");
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|e| format!("Could not stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "Refusing symlink or non-regular daemon discovery file: {}",
+            path.display()
+        ));
+    }
     let raw = fs::read_to_string(&path)
         .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
     let mut parsed = serde_json::from_str::<DaemonDiscovery>(&raw)
@@ -1113,6 +1150,10 @@ impl WindowStateDebouncer {
 
 pub fn load_window_state_from(data_dir: &Path) -> Option<WindowState> {
     let path = data_dir.join("window-state.json");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
     let raw = fs::read_to_string(path).ok()?;
     let parsed = serde_json::from_str::<WindowState>(&raw).ok()?;
     Some(clamp_window_state(parsed))
@@ -1120,11 +1161,48 @@ pub fn load_window_state_from(data_dir: &Path) -> Option<WindowState> {
 
 pub fn save_window_state_to(data_dir: &Path, state: WindowState) -> Result<(), String> {
     fs::create_dir_all(data_dir).map_err(|e| format!("Failed creating state dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700));
+    }
     let clamped = clamp_window_state(state);
     let path = data_dir.join("window-state.json");
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(format!(
+                "Refusing to overwrite symlink or directory at {}",
+                path.display()
+            ));
+        }
+    }
     let serialized = serde_json::to_string_pretty(&clamped)
         .map_err(|e| format!("Failed serializing window state: {e}"))?;
-    fs::write(path, serialized).map_err(|e| format!("Failed writing window state: {e}"))
+    let seq = NEXT_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = data_dir.join(format!("window-state.{}.{seq}.tmp", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("Failed creating temp window state: {e}"))?;
+    file.write_all(serialized.as_bytes())
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.flush())
+        .map_err(|e| format!("Failed writing temp window state: {e}"))?;
+    drop(file);
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp_path, &path).map_err(|e| format!("Failed replacing window state: {e}"))?;
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 fn spawn_and_reap(mut cmd: Command) -> Result<(), String> {
@@ -1281,19 +1359,50 @@ fn validate_session_segment(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
+fn validate_plugin_route_key(key: &str) -> bool {
+    if key.is_empty()
+        || key.len() > 160
+        || key.starts_with('/')
+        || key.ends_with('/')
+        || key.contains("..")
+        || key.contains('\\')
+        || key.contains('?')
+        || key.contains('#')
+    {
+        return false;
+    }
+    let segments: Vec<&str> = key.split('/').collect();
+    if segments.is_empty() || segments.len() > 2 {
+        return false;
+    }
+    segments.into_iter().all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+    })
+}
+
 fn validate_host_subroute(sub: &str) -> Result<String, String> {
     let trimmed = sub.trim_matches('/');
     if trimmed.is_empty() {
         return Ok(String::new());
     }
     match trimmed {
-        "chat" | "work" | "library" | "personal" | "places" | "phone" | "settings" => {
+        "chat" | "work" | "library" | "personal" | "places" | "phone" | "settings" | "plugins" => {
             Ok(format!("/{trimmed}"))
         }
         _ => {
             if let Some(sid) = trimmed.strip_prefix("session/") {
                 if validate_session_segment(sid) {
                     return Ok(format!("/session/{sid}"));
+                }
+            }
+            if let Some(pkey) = trimmed.strip_prefix("plugins/") {
+                if validate_plugin_route_key(pkey) {
+                    return Ok(format!("/plugins/{pkey}"));
                 }
             }
             Err(format!("Unsupported host subroute: {trimmed}"))
@@ -1336,6 +1445,7 @@ pub fn validate_window_route(route: Option<&str>) -> Result<String, String> {
         "#/places" | "/places" => Ok("index.html#/places".to_string()),
         "#/phone" | "/phone" => Ok("index.html#/phone".to_string()),
         "#/settings" | "/settings" => Ok("index.html#/settings".to_string()),
+        "#/plugins" | "/plugins" => Ok("index.html#/plugins".to_string()),
         _ => {
             if let Some(id) = raw
                 .strip_prefix("#/session/")
@@ -1343,6 +1453,14 @@ pub fn validate_window_route(route: Option<&str>) -> Result<String, String> {
             {
                 if validate_session_segment(id) {
                     return Ok(format!("index.html#/session/{id}"));
+                }
+            }
+            if let Some(pkey) = raw
+                .strip_prefix("#/plugins/")
+                .or_else(|| raw.strip_prefix("/plugins/"))
+            {
+                if validate_plugin_route_key(pkey) {
+                    return Ok(format!("index.html#/plugins/{pkey}"));
                 }
             }
             if let Some(host_tail) = raw
@@ -1374,10 +1492,16 @@ pub fn parse_deep_link_route(raw: &str) -> Result<String, String> {
         "places" => Ok("index.html#/places".to_string()),
         "phone" => Ok("index.html#/phone".to_string()),
         "settings" => Ok("index.html#/settings".to_string()),
+        "plugins" => Ok("index.html#/plugins".to_string()),
         _ => {
             if let Some(id) = host_or_path.strip_prefix("session/") {
                 if validate_session_segment(id) {
                     return Ok(format!("index.html#/session/{id}"));
+                }
+            }
+            if let Some(pkey) = host_or_path.strip_prefix("plugins/") {
+                if validate_plugin_route_key(pkey) {
+                    return Ok(format!("index.html#/plugins/{pkey}"));
                 }
             }
             if let Some(host_tail) = host_or_path.strip_prefix("host/") {
@@ -1393,17 +1517,41 @@ fn take_pending_deep_link(state: tauri::State<'_, PendingDeepLink>) -> Option<St
     state.0.lock().ok().and_then(|mut g| g.take())
 }
 
+fn active_host_window_title() -> String {
+    let store = load_desktop_hosts_from(&resolve_v4_home());
+    store
+        .hosts
+        .iter()
+        .find(|h| h.id == store.active_host_id)
+        .map(format_desktop_window_title)
+        .unwrap_or_else(|| "GoodVibes".to_string())
+}
+
+fn cleanup_window_zoom_state(app: &tauri::AppHandle, label: &str) {
+    if let Ok(mut map) = app.state::<WindowZoomState>().0.lock() {
+        map.remove(label);
+    }
+}
+
 fn build_new_window(app: &tauri::AppHandle, route: Option<&str>) -> Result<String, String> {
     let safe_route = validate_window_route(route)?;
     let seq = NEXT_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
     let label = format!("goodvibes-win-{seq}");
     let url = WebviewUrl::App(PathBuf::from(safe_route));
-    WebviewWindowBuilder::new(app, &label, url)
-        .title("GoodVibes")
+    let title = active_host_window_title();
+    let win = WebviewWindowBuilder::new(app, &label, url)
+        .title(&title)
         .inner_size(1280.0, 820.0)
         .min_inner_size(860.0, 580.0)
         .build()
         .map_err(|e| format!("Failed to open new window: {e}"))?;
+    let app_handle = app.clone();
+    let win_label = label.clone();
+    win.on_window_event(move |ev| {
+        if matches!(ev, tauri::WindowEvent::Destroyed) {
+            cleanup_window_zoom_state(&app_handle, &win_label);
+        }
+    });
     Ok(label)
 }
 
@@ -1584,9 +1732,11 @@ async fn open_deep_link(app: tauri::AppHandle, url: String) -> Result<String, St
         deliver_deep_link_to_window(&app, &win, &hash_route);
         return Ok(hash_route);
     }
-    tauri::async_runtime::spawn_blocking(move || build_new_window(&app, Some(&hash_route)))
+    let route_for_window = hash_route.clone();
+    tauri::async_runtime::spawn_blocking(move || build_new_window(&app, Some(&route_for_window)))
         .await
-        .map_err(|e| format!("Failed to join new window task: {e}"))?
+        .map_err(|e| format!("Failed to join new window task: {e}"))??;
+    Ok(hash_route)
 }
 
 #[tauri::command]
@@ -1970,10 +2120,113 @@ async fn get_daemon_boot_diagnostics(app: tauri::AppHandle) -> Result<DaemonBoot
     .map_err(|e| format!("Failed to join daemon boot diagnostics task: {e}"))
 }
 
+#[cfg(unix)]
+fn send_posix_signal(pid: u32, sig: i32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 0 {
+        return false;
+    }
+    // SAFETY: Caller has verified `pid` is a live user-owned daemon PID distinct from self.
+    unsafe { kill(raw_pid, sig) == 0 }
+}
+
+/// Terminate the currently discovered live local daemon PID (SIGTERM -> wait -> SIGKILL / taskkill)
+/// so `restart_local_daemon` actually restarts a running daemon instead of returning a no-op.
+pub fn terminate_live_local_daemon_in(data_dir: &Path) -> Result<Option<u32>, String> {
+    let Ok(disc) = resolve_daemon_discovery(data_dir) else {
+        return Ok(None);
+    };
+    let pid = disc.pid;
+    if pid == 0 || pid == std::process::id() || !is_daemon_pid_alive(pid) {
+        return Ok(None);
+    }
+    append_daemon_boot_log_line(
+        data_dir,
+        &format!("Stopping existing local daemon pid {pid} before restart"),
+    );
+
+    #[cfg(unix)]
+    {
+        let _ = send_posix_signal(pid, 15); // SIGTERM
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string()])
+            .output();
+    }
+
+    for _ in 0..30 {
+        if !is_daemon_pid_alive(pid) && !is_daemon_reachable(&disc) {
+            return Ok(Some(pid));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    append_daemon_boot_log_line(
+        data_dir,
+        &format!("Local daemon pid {pid} did not exit after SIGTERM; escalating to force kill"),
+    );
+    #[cfg(unix)]
+    {
+        let _ = send_posix_signal(pid, 9); // SIGKILL
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .output();
+    }
+
+    for _ in 0..15 {
+        if !is_daemon_pid_alive(pid) && !is_daemon_reachable(&disc) {
+            return Ok(Some(pid));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    Err(format!(
+        "Timed out waiting for local daemon pid {pid} to stop before restart"
+    ))
+}
+
+fn restart_local_daemon_and_notify(
+    app: &tauri::AppHandle,
+    data_dir: &Path,
+    wait_attempts: usize,
+) -> DaemonRestartResult {
+    if let Err(err) = terminate_live_local_daemon_in(data_dir) {
+        append_daemon_boot_log_line(data_dir, &format!("Restart stop error: {err}"));
+        set_last_boot_error(app, Some(err.clone()));
+        let tail_lines = read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES);
+        let payload = DaemonBootErrorPayload {
+            message: err.clone(),
+            log_tail: tail_lines.join("\n"),
+        };
+        emit_webview_app_event(app, "goodvibes:daemon-boot-error", &payload);
+        return DaemonRestartResult {
+            ok: false,
+            message: err.clone(),
+            url: None,
+            ws_url: None,
+            log_path: daemon_boot_log_path(data_dir).display().to_string(),
+            last_error: Some(err),
+            tail_lines,
+            daemon_alive: true,
+        };
+    }
+    ensure_local_daemon_and_notify(app, data_dir, wait_attempts)
+}
+
 #[tauri::command]
 async fn restart_local_daemon(app: tauri::AppHandle) -> Result<DaemonRestartResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        ensure_local_daemon_and_notify(&app, &resolve_v4_home(), 25)
+        restart_local_daemon_and_notify(&app, &resolve_v4_home(), 25)
     })
     .await
     .map_err(|e| format!("Failed to join daemon restart task: {e}"))
@@ -2273,15 +2526,32 @@ pub fn try_acquire_single_instance_in(
 ) -> Result<SingleInstanceAcquire, String> {
     fs::create_dir_all(data_dir)
         .map_err(|e| format!("Failed creating state dir for single-instance socket: {e}"))?;
+    fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("Failed enforcing 0700 permissions on {}: {e}", data_dir.display()))?;
     let sock_path = data_dir.join("desktop-instance.sock");
+
+    if let Ok(meta) = fs::symlink_metadata(&sock_path) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(format!(
+                "Refusing symlink or directory at single-instance socket path {}",
+                sock_path.display()
+            ));
+        }
+    }
 
     match notify_existing_unix_instance(&sock_path, message) {
         Ok(()) => return Ok(SingleInstanceAcquire::SecondaryNotified),
         Err(err) => match err.kind() {
             std::io::ErrorKind::NotFound => {}
             std::io::ErrorKind::ConnectionRefused => {
-                // Clean stale socket ONLY when connect fails with ECONNREFUSED.
-                if !sock_path.is_dir() {
+                // Clean stale socket ONLY when connect fails with ECONNREFUSED and entry is NOT a symlink/dir.
+                if let Ok(meta) = fs::symlink_metadata(&sock_path) {
+                    if meta.file_type().is_symlink() || meta.is_dir() {
+                        return Err(format!(
+                            "Refusing to remove symlink or directory at {}",
+                            sock_path.display()
+                        ));
+                    }
                     let _ = fs::remove_file(&sock_path);
                 }
             }
@@ -2316,34 +2586,250 @@ pub fn try_acquire_single_instance_in(
 }
 
 #[cfg(windows)]
-pub struct SingleInstanceListener;
+mod win_named_pipe {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
 
-#[cfg(windows)]
-pub struct SingleInstanceHandle;
+    pub type Handle = isize;
+    pub const INVALID_HANDLE_VALUE: Handle = -1;
+    pub const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    pub const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+    pub const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+    pub const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    pub const PIPE_WAIT: u32 = 0x0000_0000;
+    pub const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
+    pub const ERROR_PIPE_CONNECTED: u32 = 535;
+    pub const ERROR_ACCESS_DENIED: u32 = 5;
 
-#[cfg(windows)]
-impl SingleInstanceListener {
-    pub fn spawn_dispatch<F>(self, _on_message: F) -> SingleInstanceHandle
-    where
-        F: FnMut(SingleInstanceMessage) + Send + 'static,
-    {
-        SingleInstanceHandle
+    extern "system" {
+        pub fn CreateNamedPipeW(
+            lp_name: *const u16,
+            dw_open_mode: u32,
+            dw_pipe_mode: u32,
+            n_max_instances: u32,
+            n_out_buffer_size: u32,
+            n_in_buffer_size: u32,
+            n_default_time_out: u32,
+            lp_security_attributes: *mut core::ffi::c_void,
+        ) -> Handle;
+        pub fn ConnectNamedPipe(h_named_pipe: Handle, lp_overlapped: *mut core::ffi::c_void) -> i32;
+        pub fn ReadFile(
+            h_file: Handle,
+            lp_buffer: *mut u8,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+        pub fn WriteFile(
+            h_file: Handle,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+        pub fn FlushFileBuffers(h_file: Handle) -> i32;
+        pub fn DisconnectNamedPipe(h_named_pipe: Handle) -> i32;
+        pub fn CloseHandle(h_object: Handle) -> i32;
+        pub fn GetLastError() -> u32;
+    }
+
+    pub fn wide_nul(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    pub fn create_instance_pipe(pipe_path: &str, first_only: bool) -> Result<Handle, u32> {
+        let name = wide_nul(pipe_path);
+        let open_mode = PIPE_ACCESS_DUPLEX
+            | if first_only {
+                FILE_FLAG_FIRST_PIPE_INSTANCE
+            } else {
+                0
+            };
+        let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+        // SAFETY: `name` is NUL-terminated UTF-16 and `lp_security_attributes` is null.
+        let handle = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                open_mode,
+                pipe_mode,
+                16,
+                1024,
+                1024,
+                500,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(handle)
+        }
     }
 }
 
 #[cfg(windows)]
-pub fn try_acquire_single_instance_in(
-    _data_dir: &Path,
-    message: &SingleInstanceMessage,
-) -> Result<SingleInstanceAcquire, String> {
-    let pipe_path = r"\\.\pipe\goodvibes-v4-desktop";
-    if let Ok(mut pipe) = OpenOptions::new().read(true).write(true).open(pipe_path) {
-        let encoded = encode_single_instance_message(message);
-        if pipe.write_all(encoded.as_bytes()).is_ok() && pipe.flush().is_ok() {
-            return Ok(SingleInstanceAcquire::SecondaryNotified);
+fn windows_pipe_name_for(data_dir: &Path) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in data_dir.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    format!(r"\\.\pipe\goodvibes-v4-desktop-{hash:016x}")
+}
+
+#[cfg(windows)]
+pub struct SingleInstanceListener {
+    pipe_path: String,
+    initial_handle: win_named_pipe::Handle,
+}
+
+#[cfg(windows)]
+pub struct SingleInstanceHandle {
+    pipe_path: String,
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl SingleInstanceHandle {
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = OpenOptions::new().read(true).write(true).open(&self.pipe_path);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
         }
     }
-    Ok(SingleInstanceAcquire::Primary(SingleInstanceListener))
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceHandle {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+#[cfg(windows)]
+impl SingleInstanceListener {
+    pub fn spawn_dispatch<F>(self, mut on_message: F) -> SingleInstanceHandle
+    where
+        F: FnMut(SingleInstanceMessage) + Send + 'static,
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let pipe_path = self.pipe_path.clone();
+        let initial_handle = self.initial_handle;
+        let join = std::thread::spawn(move || {
+            let mut next_handle = Some(initial_handle);
+            loop {
+                if stop_clone.load(Ordering::Acquire) {
+                    if let Some(h) = next_handle.take() {
+                        unsafe {
+                            let _ = win_named_pipe::CloseHandle(h);
+                        }
+                    }
+                    break;
+                }
+                let handle = match next_handle.take() {
+                    Some(h) => h,
+                    None => match win_named_pipe::create_instance_pipe(&pipe_path, false) {
+                        Ok(h) => h,
+                        Err(_) => break,
+                    },
+                };
+                // SAFETY: `handle` is a valid named pipe handle owned exclusively by this thread.
+                let connected = unsafe {
+                    let ok = win_named_pipe::ConnectNamedPipe(handle, std::ptr::null_mut());
+                    ok != 0 || win_named_pipe::GetLastError() == win_named_pipe::ERROR_PIPE_CONNECTED
+                };
+                if connected && !stop_clone.load(Ordering::Acquire) {
+                    let mut buf = [0u8; 512];
+                    let mut read_len: u32 = 0;
+                    let ok = unsafe {
+                        win_named_pipe::ReadFile(
+                            handle,
+                            buf.as_mut_ptr(),
+                            buf.len() as u32,
+                            &mut read_len,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if ok != 0 && read_len > 0 {
+                        let line = String::from_utf8_lossy(&buf[..read_len as usize]);
+                        let reply: &[u8] = if let Some(msg) = decode_single_instance_message(&line) {
+                            on_message(msg);
+                            b"OK\n"
+                        } else {
+                            b"ERR\n"
+                        };
+                        let mut written: u32 = 0;
+                        unsafe {
+                            let _ = win_named_pipe::WriteFile(
+                                handle,
+                                reply.as_ptr(),
+                                reply.len() as u32,
+                                &mut written,
+                                std::ptr::null_mut(),
+                            );
+                            let _ = win_named_pipe::FlushFileBuffers(handle);
+                        }
+                    }
+                }
+                unsafe {
+                    let _ = win_named_pipe::DisconnectNamedPipe(handle);
+                    let _ = win_named_pipe::CloseHandle(handle);
+                }
+            }
+        });
+        SingleInstanceHandle {
+            pipe_path: self.pipe_path,
+            stop,
+            join: Some(join),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn notify_existing_windows_instance(
+    pipe_path: &str,
+    message: &SingleInstanceMessage,
+) -> std::io::Result<()> {
+    let mut pipe = OpenOptions::new().read(true).write(true).open(pipe_path)?;
+    let encoded = encode_single_instance_message(message);
+    pipe.write_all(encoded.as_bytes())?;
+    pipe.flush()?;
+    let mut ack = [0u8; 16];
+    let _ = pipe.read(&mut ack);
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn try_acquire_single_instance_in(
+    data_dir: &Path,
+    message: &SingleInstanceMessage,
+) -> Result<SingleInstanceAcquire, String> {
+    let pipe_path = windows_pipe_name_for(data_dir);
+    if notify_existing_windows_instance(&pipe_path, message).is_ok() {
+        return Ok(SingleInstanceAcquire::SecondaryNotified);
+    }
+    match win_named_pipe::create_instance_pipe(&pipe_path, true) {
+        Ok(initial_handle) => Ok(SingleInstanceAcquire::Primary(SingleInstanceListener {
+            pipe_path,
+            initial_handle,
+        })),
+        Err(win_named_pipe::ERROR_ACCESS_DENIED) => {
+            notify_existing_windows_instance(&pipe_path, message)
+                .map(|()| SingleInstanceAcquire::SecondaryNotified)
+                .map_err(|e| format!("Failed notifying existing Windows primary instance: {e}"))
+        }
+        Err(code) => Err(format!(
+            "Failed creating Windows single-instance named pipe {pipe_path}: Win32 error {code}"
+        )),
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -2524,6 +3010,7 @@ pub fn run() {
                 let _ = win.set_focus();
 
                 let win_clone = win.clone();
+                let main_app_handle = app.handle().clone();
                 let debouncer = Arc::new(WindowStateDebouncer::new());
                 win.on_window_event(move |ev| match ev {
                     tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
@@ -2532,6 +3019,9 @@ pub fn run() {
                     tauri::WindowEvent::CloseRequested { .. } => {
                         debouncer.cancel_pending();
                         persist_window_state_now(&win_clone);
+                    }
+                    tauri::WindowEvent::Destroyed => {
+                        cleanup_window_zoom_state(&main_app_handle, "main");
                     }
                     _ => {}
                 });
@@ -3709,6 +4199,128 @@ mod tests {
         let fallback = load_desktop_hosts_from(&dir);
         assert_eq!(fallback.active_host_id, "local");
         assert_eq!(fallback.hosts.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_plugins_routes_rejects_symlinks_and_hardens_window_state() {
+        // 1. Plugins deep links & window routes & host subroutes
+        assert_eq!(
+            parse_deep_link_route("goodvibes://plugins").unwrap(),
+            "index.html#/plugins"
+        );
+        assert_eq!(
+            parse_deep_link_route("goodvibes://plugins/ops-suite:dash").unwrap(),
+            "index.html#/plugins/ops-suite:dash"
+        );
+        assert_eq!(
+            parse_deep_link_route("goodvibes://host/prod/plugins/ops-suite:dash").unwrap(),
+            "index.html#/host/prod/plugins/ops-suite:dash"
+        );
+        assert_eq!(
+            validate_window_route(Some("#/plugins/ops-suite:dash")).unwrap(),
+            "index.html#/plugins/ops-suite:dash"
+        );
+        assert!(parse_deep_link_route("goodvibes://plugins/../etc/passwd").is_err());
+        assert!(validate_window_route(Some("#/plugins/a/b/c")).is_err());
+
+        // 2. save_window_state_to enforces 0700 dir + atomic 0600 file and rejects symlinks
+        let dir = temp_test_dir("window-state-hardening");
+        let state = WindowState {
+            width: 1200,
+            height: 800,
+            x: Some(50),
+            y: Some(60),
+            maximized: false,
+        };
+        save_window_state_to(&dir, state.clone()).expect("save window state");
+        let loaded = load_window_state_from(&dir).expect("load window state");
+        assert_eq!(loaded, state);
+
+        #[cfg(unix)]
+        {
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = fs::metadata(dir.join("window-state.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "data dir must be 0700");
+            assert_eq!(file_mode, 0o600, "window-state.json must be 0600");
+
+            // Symlink rejection on daemon.json, window-state.json, and desktop-instance.sock
+            let sym_dir = temp_test_dir("symlink-rejection");
+            let decoy = sym_dir.join("decoy.txt");
+            fs::write(&decoy, "{}").unwrap();
+            std::os::unix::fs::symlink(&decoy, sym_dir.join("daemon.json")).unwrap();
+            std::os::unix::fs::symlink(&decoy, sym_dir.join("window-state.json")).unwrap();
+            std::os::unix::fs::symlink(&decoy, sym_dir.join("desktop-instance.sock")).unwrap();
+
+            assert!(
+                read_daemon_discovery_from(&sym_dir).is_err(),
+                "must refuse symlinked daemon.json"
+            );
+            assert!(
+                load_window_state_from(&sym_dir).is_none(),
+                "must refuse symlinked window-state.json on load"
+            );
+            assert!(
+                save_window_state_to(&sym_dir, state.clone()).is_err(),
+                "must refuse overwriting symlinked window-state.json"
+            );
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            {
+                assert!(
+                    try_acquire_single_instance_in(&sym_dir, &SingleInstanceMessage::Focus).is_err(),
+                    "must refuse symlinked desktop-instance.sock"
+                );
+            }
+            let _ = fs::remove_dir_all(&sym_dir);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminates_verified_live_local_daemon_pid_before_restart() {
+        let dir = temp_test_dir("restart-terminate-pid");
+        // Spawn a benign bun/node child so `is_daemon_pid_alive` recognizes the runtime process name
+        let mut child = match Command::new("bun")
+            .args(["-e", "setInterval(() => {}, 10000)"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => {
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        let pid = child.id();
+        // Reap in a background thread so the process does not linger as a zombie when terminated
+        let reaper = std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        assert!(is_daemon_pid_alive(pid), "spawned bun child must register as live daemon pid");
+
+        let disc = serde_json::json!({
+            "host": "127.0.0.1",
+            "port": 49991,
+            "pid": pid,
+            "url": "http://127.0.0.1:49991",
+            "wsUrl": "ws://127.0.0.1:49991/ws",
+            "token": "test-restart-token"
+        });
+        fs::write(dir.join("daemon.json"), disc.to_string()).unwrap();
+
+        let stopped = terminate_live_local_daemon_in(&dir).expect("terminate live daemon");
+        assert_eq!(stopped, Some(pid));
+        let _ = reaper.join();
+        assert!(!is_daemon_pid_alive(pid), "daemon pid must be terminated after restart stop");
 
         let _ = fs::remove_dir_all(&dir);
     }

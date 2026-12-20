@@ -1,5 +1,12 @@
 import type { RpcAuthPolicy } from '@goodvibes/contracts';
 
+const OWNER_ONLY_FORBIDDEN_RELAY: RpcAuthPolicy = Object.freeze({
+  access: 'owner-only',
+  peerAllowed: false,
+  sessionScoped: 'forbidden',
+  stepUp: 'relay',
+});
+
 const ADMIN_FORBIDDEN_RELAY: RpcAuthPolicy = Object.freeze({
   access: 'admin',
   peerAllowed: false,
@@ -741,6 +748,51 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'workflows.runs': SCOPED_READ_FORBIDDEN,
   'workflows.start': SCOPED_EXEC_FORBIDDEN,
   'workspace.files': SCOPED_READ_FORBIDDEN,
+  // Multi-Repo Workspaces, Durable Signals, Non-Linear Trees, ACP Registry, Credential Pools, MCP Apps & Secret Prompts
+  'session.workspace.attach': SCOPED_WRITE_FORBIDDEN,
+  'session.workspace.detach': SCOPED_WRITE_FORBIDDEN,
+  'session.signal': SCOPED_WRITE_PEER_SESSION_REQUIRED,
+  'session.tree': SCOPED_READ_PEER_SESSION_REQUIRED,
+  'session.branch.switch': SCOPED_WRITE_PEER_SESSION_REQUIRED,
+  'session.branch.summarize': SCOPED_WRITE_PEER_SESSION_REQUIRED,
+  'acp.agents.list': SCOPED_READ_FORBIDDEN,
+  'acp.agents.install': ADMIN_FORBIDDEN_RELAY,
+  'acp.agents.remove': ADMIN_FORBIDDEN_RELAY,
+  'providers.credentials.list': ADMIN_FORBIDDEN_RELAY,
+  'providers.credentials.add': ADMIN_FORBIDDEN_RELAY,
+  'providers.credentials.remove': ADMIN_FORBIDDEN_RELAY,
+  'providers.credentials.rotate': ADMIN_FORBIDDEN_RELAY,
+  'providers.credentials.test': ADMIN_FORBIDDEN_RELAY,
+  'mcp.apps.readResource': ADMIN_FORBIDDEN_RELAY,
+  'mcp.apps.callTool': ADMIN_FORBIDDEN_RELAY,
+  'mcp.apps.updateModelContext': ADMIN_SESSION_REQUIRED_RELAY,
+  'secretPrompt.submit': OWNER_ONLY_FORBIDDEN_RELAY,
+  'secretPrompt.cancel': OWNER_ONLY_FORBIDDEN_RELAY,
+  'remote.push.configureApns': OWNER_ONLY_FORBIDDEN_RELAY,
+  'remote.push.configureFcm': OWNER_ONLY_FORBIDDEN_RELAY,
+  // Ecosystem Module RPCs: Kanban, Bitbucket, Azure DevOps, Extended Channels & Skill Auto-Curator
+  'azdo.configure': ADMIN_FORBIDDEN_RELAY,
+  'azdo.prs.create': SCOPED_NETWORK_FORBIDDEN,
+  'azdo.prs.list': SCOPED_NETWORK_FORBIDDEN,
+  'azdo.webhooks.verify': ADMIN_FORBIDDEN_RELAY,
+  'azdo.workItems.list': SCOPED_NETWORK_FORBIDDEN,
+  'bitbucket.configure': ADMIN_FORBIDDEN_RELAY,
+  'bitbucket.issues.list': SCOPED_NETWORK_FORBIDDEN,
+  'bitbucket.prs.create': SCOPED_NETWORK_FORBIDDEN,
+  'bitbucket.prs.list': SCOPED_NETWORK_FORBIDDEN,
+  'bitbucket.webhooks.verify': ADMIN_FORBIDDEN_RELAY,
+  'channels.extended.configure': ADMIN_FORBIDDEN_RELAY,
+  'channels.mattermost.verifyWebhook': ADMIN_FORBIDDEN_RELAY,
+  'channels.teams.verifyWebhook': ADMIN_FORBIDDEN_RELAY,
+  'kanban.cards.claim': SCOPED_WRITE_FORBIDDEN,
+  'kanban.cards.create': SCOPED_WRITE_FORBIDDEN,
+  'kanban.cards.list': SCOPED_READ_FORBIDDEN,
+  'kanban.cards.move': SCOPED_WRITE_FORBIDDEN,
+  'kanban.cards.release': SCOPED_WRITE_FORBIDDEN,
+  'kanban.triage.ingest': ADMIN_FORBIDDEN_RELAY,
+  'skills.promoteProposal': OWNER_ONLY_FORBIDDEN_RELAY,
+  'skills.proposals.list': ADMIN_FORBIDDEN_RELAY,
+  'skills.rejectProposal': OWNER_ONLY_FORBIDDEN_RELAY,
 });
 
 /**

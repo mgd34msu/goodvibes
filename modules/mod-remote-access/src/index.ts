@@ -14,10 +14,12 @@ import {
   isPushPlatform,
   isValidVapidSubject,
   MAX_PUSH_ENDPOINT_LENGTH,
+  registerNativePushConfigRpcs,
   signVapidJwt,
   validateNativePushDeviceToken,
   validateNativePushTopic,
   validatePushEndpoint,
+  validateUnregisterPushEndpoint,
   type PushPlatform,
 } from './native-push.ts';
 import {
@@ -1153,9 +1155,21 @@ export class RemoteAccessService {
   unregisterPushSubscription(input: {
     readonly deviceId: string;
     readonly endpoint?: string | undefined;
+    readonly platform?: 'apns' | 'fcm' | undefined;
+    readonly deviceToken?: string | undefined;
+    readonly topic?: string | undefined;
   }): { readonly removed: number } {
     if (input.endpoint?.trim()) {
-      const endpoint = validatePushEndpoint(input.endpoint);
+      const endpoint = validateUnregisterPushEndpoint(input.endpoint);
+      const res = this.db.query(
+        'DELETE FROM mod_push_subscriptions WHERE device_id = ? AND endpoint = ?',
+      ).run(input.deviceId, endpoint);
+      return { removed: res.changes };
+    }
+    if (input.platform && input.deviceToken?.trim()) {
+      const deviceToken = validateNativePushDeviceToken(input.platform, input.deviceToken);
+      const topic = validateNativePushTopic(input.topic);
+      const endpoint = canonicalNativePushEndpoint(input.platform, deviceToken, topic);
       const res = this.db.query(
         'DELETE FROM mod_push_subscriptions WHERE device_id = ? AND endpoint = ?',
       ).run(input.deviceId, endpoint);
@@ -1762,6 +1776,8 @@ export function createRemoteAccessModule(
         'remote.registerPush',
         'remote.unregisterPush',
         'remote.dispatchPush',
+        'remote.push.configureApns',
+        'remote.push.configureFcm',
         'relay.identity.get',
         'relay.identity.rotate',
         'relay.pairing.mint',
@@ -1919,15 +1935,23 @@ export function createRemoteAccessModule(
       ctx.registerRpc({
         method: 'remote.unregisterPush',
         riskClass: 'write',
-        description: 'Remove one or all Web Push subscriptions for a paired device',
+        description: 'Remove one or all push notification subscriptions (Web Push, APNs, or FCM) for a paired device',
         inputSchema: z.object({
           deviceId: z.string().min(1),
           endpoint: z.string().min(1).max(MAX_PUSH_ENDPOINT_LENGTH).optional(),
+          platform: z.enum(['apns', 'fcm']).optional(),
+          deviceToken: z.string().min(16).max(1024).optional(),
+          topic: z.string().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           assertDeviceAccess(p.deviceId, 'push subscriptions');
           return getService().unregisterPushSubscription(p);
         },
+      });
+      registerNativePushConfigRpcs(ctx, {
+        secretStore: options?.secretStore,
+        assertOwnerOnly,
+        assertNonContinuationCaller,
       });
       ctx.registerRpc({
         method: 'remote.dispatchPush',

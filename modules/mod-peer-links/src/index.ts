@@ -443,9 +443,9 @@ export class PeerLinkStore {
     if (!bearerToken) {
       throw new Error('Peer handoff bearerToken cannot be empty');
     }
-    const initMethod = opts.initMethod?.trim() || 'handoff.init';
-    const chunkMethod = opts.chunkMethod?.trim() || 'handoff.chunk';
-    const commitMethod = opts.commitMethod?.trim() || 'handoff.commit';
+    const initMethod = opts.initMethod?.trim() || 'session.handoff.init';
+    const chunkMethod = opts.chunkMethod?.trim() || 'session.handoff.chunk';
+    const commitMethod = opts.commitMethod?.trim() || 'session.handoff.commit';
     const timeoutMs = opts.timeoutMs ?? 20_000;
 
     let target: Awaited<ReturnType<PeerLinkStore['resolvePeerRpcTarget']>>;
@@ -528,7 +528,13 @@ export function createPeerLinksModule(
           bearerToken: z.string().min(1),
           allowInsecureHttp: z.boolean().optional(),
         }),
-        handler: async (p) => getStore().forwardRpc(p),
+        handler: async (p) => {
+          const caller = getCallerPrincipal?.();
+          if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
+            throw new Error('Forbidden: short-lived or continuation credentials cannot forward peer RPCs');
+          }
+          return getStore().forwardRpc(p);
+        },
       });
       ctx.registerRpc({
         method: 'peers.createLink',
@@ -600,6 +606,10 @@ export function createPeerLinksModule(
         description: 'Revoke a peer daemon link',
         inputSchema: z.object({ linkId: z.string().min(1).max(128) }),
         handler: async (p) => {
+          const caller = getCallerPrincipal?.();
+          if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
+            throw new Error('Forbidden: short-lived or continuation credentials cannot revoke peer links');
+          }
           const revoked = getStore().revokeLink(p.linkId);
           if (revoked) onLinkRevoked?.(p.linkId);
           return { revoked };

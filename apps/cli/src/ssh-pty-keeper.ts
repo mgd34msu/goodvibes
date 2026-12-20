@@ -2,7 +2,6 @@ import { redactLocalText, StreamingSecretScrubber } from '@goodvibes/redaction';
 import type { RemotePtyOpenOptions, SshNotification, SshToolShimClient } from './ssh-remote.ts';
 
 /**
- * WL-P5-D4-05 + WL-P5-D4-BR5:
  * Persistent detached per-PTY remote keeper over SSH with a 4 MiB circular replay ring,
  * monotonic byte-sequence cursor (`seq`), mode-0700 per-user socket dir, mode-0600 Unix
  * domain sockets, `SO_PEERCRED` / `getpeereid` UID verification, idle TTL cleanup, and
@@ -218,11 +217,31 @@ def main():
       except Exception:
         pass
 
-  try:
-    if os.path.exists(sock_path) and not os.path.isdir(sock_path):
-      os.unlink(sock_path)
-  except OSError:
-    pass
+  if os.path.exists(sock_path) and not os.path.isdir(sock_path):
+    probe_live = False
+    probe_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+      probe_sock.settimeout(0.5)
+      probe_sock.connect(sock_path)
+      probe_sock.sendall(b'{"op":"info"}\\n')
+      if probe_sock.recv(1024):
+        probe_live = True
+    except OSError:
+      probe_live = False
+    finally:
+      try:
+        probe_sock.close()
+      except OSError:
+        pass
+    if probe_live:
+      sys.stdout.write(json.dumps({"ok": False, "error": f"PTY '{pty_id}' is already running"}) + "\\n")
+      sys.stdout.flush()
+      return
+    try:
+      if not os.path.islink(sock_path):
+        os.unlink(sock_path)
+    except OSError:
+      pass
 
   old_umask = os.umask(0o177)
   server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -376,9 +395,12 @@ def main():
         queue_msg(cl, {"error": f"PTY {pty_id} is closed"}, close_after=True)
         return
       raw = str(msg.get("data", "")).encode("utf-8")
+      write_timeout_s = max(0.05, min(10.0, float(msg.get("timeoutMs", 2000)) / 1000.0))
+      deadline = time.monotonic() + write_timeout_s
       try:
         view = memoryview(raw)
         written = 0
+        timed_out = False
         while written < len(raw):
           try:
             n = os.write(master_fd, view[written:])
@@ -386,8 +408,18 @@ def main():
               break
             written += n
           except BlockingIOError:
-            select.select([], [master_fd], [], 0.1)
-        queue_msg(cl, {"ok": True}, close_after=True)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+              timed_out = True
+              break
+            _r, wready, _x = select.select([], [master_fd], [], min(0.1, remaining))
+            if not wready and time.monotonic() >= deadline:
+              timed_out = True
+              break
+        if timed_out:
+          queue_msg(cl, {"error": f"Write to PTY {pty_id} timed out", "written": written}, close_after=True)
+        else:
+          queue_msg(cl, {"ok": True, "written": written}, close_after=True)
       except OSError as oe:
         queue_msg(cl, {"error": str(oe)}, close_after=True)
       return
@@ -796,6 +828,15 @@ def keeper_open(params):
   pty_id = validate_keeper_pty_id(raw_id) if raw_id else f"kpty-{_gv_secrets.token_hex(6)}"
   runtime_dir = get_pty_runtime_dir()
   sock_path = os.path.join(runtime_dir, f"{pty_id}.sock")
+  if os.path.exists(sock_path) and not os.path.isdir(sock_path):
+    try:
+      existing_info = keeper_rpc(pty_id, {"op": "info"}, timeout_s=0.5)
+      if isinstance(existing_info, dict) and existing_info.get("ptyId") == pty_id:
+        raise RuntimeError(f"PTY '{pty_id}' is already running")
+    except RuntimeError:
+      raise
+    except OSError:
+      pass
   idle_ttl_sec = float(params.get("idleTtlSec", ${DEFAULT_PTY_KEEPER_IDLE_TTL_SEC}))
   replay_max = int(params.get("replayMaxBytes", ${PTY_KEEPER_REPLAY_MAX_BYTES}))
   child_env = scrub_env(params.get("env"))
@@ -905,7 +946,10 @@ export const PYTHON_SSH_PTY_KEEPER_DISPATCH = `
       return
     if method == "pty_write" and params.get("ptyId") not in PTYS:
       pty_id = validate_keeper_pty_id(params.get("ptyId"))
-      keeper_rpc(pty_id, {"op": "write", "data": str(params.get("data", ""))})
+      req_obj = {"op": "write", "data": str(params.get("data", ""))}
+      if params.get("timeoutMs") is not None:
+        req_obj["timeoutMs"] = float(params.get("timeoutMs"))
+      keeper_rpc(pty_id, req_obj)
       send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}})
       return
     if method == "pty_read" and params.get("ptyId") not in PTYS:

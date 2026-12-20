@@ -486,7 +486,7 @@ function makeConnectedState(): ClientRuntimeState {
 // 1. Declarative Plugin Panel Renderer + Opaque-Origin Iframe + XSS Safety
 // ---------------------------------------------------------------------------
 
-describe('WL-P3-B3-02 + WL-P3-B3-BR5: PluginPanelRenderer declarative widgets, opaque-origin iframe & XSS safety', () => {
+describe('PluginPanelRenderer declarative widgets, opaque-origin iframe & XSS safety', () => {
   test('renders all declarative widgets (metrics, table, markdown, progress, form, tabs, sections, actions) and opaque-origin sandboxed iframe with NO allow-same-origin', () => {
     const richPanel: RenderedPluginPanel = {
       pluginId: 'ops-suite',
@@ -720,7 +720,7 @@ describe('WL-P3-B3-02 + WL-P3-B3-BR5: PluginPanelRenderer declarative widgets, o
 // 2. pageSlot Routes, sessionStorage Persistence, Sign-Out & Host-Switch Clear
 // ---------------------------------------------------------------------------
 
-describe('WL-P3-B3-03 + WL-P3-B3-BR2: pageSlot persistence, sign-out/host-switch clearing, setStatus/setWidget & plugin.changed', () => {
+describe('Plugin pageSlot persistence, sign-out/host-switch clearing, setStatus/setWidget & plugin.changed', () => {
   test('persists inspectorTab, selectedPluginPanelKey, and activePluginPageKey strictly per hostId and clears on host switch & sign-out', () => {
     const { win } = installMiniDom();
 
@@ -953,7 +953,7 @@ describe('WL-P3-B3-03 + WL-P3-B3-BR2: pageSlot persistence, sign-out/host-switch
 // 3. PluginsManagerTab RPC Wiring (all 8 new RPCs + callWithStepUp + ConfirmDialog)
 // ---------------------------------------------------------------------------
 
-describe('WL-P3-B3-04 + WL-P3-B3-BR1: PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () => {
+describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () => {
   test('wires all 8 plugin management RPCs, wraps mutations in callWithStepUp, and gates trusted elevation behind ConfirmDialog', async () => {
     const { rootEl, win } = installMiniDom();
     const stepUpCalls: Array<{ readonly method: string; readonly params: Record<string, unknown> | undefined }> = [];
@@ -1106,7 +1106,7 @@ describe('WL-P3-B3-04 + WL-P3-B3-BR1: PluginsManagerTab RPCs, step-up wrapping, 
           c.method === 'plugins.trust.set'
           && c.params?.['id'] === 'demo-plug'
           && c.params?.['tier'] === 'trusted'
-          && c.params?.['confirm'] === true,
+          && c.params?.['confirmed'] === true,
       ),
     ).toBe(true);
 
@@ -1248,10 +1248,10 @@ describe('WL-P3-B3-04 + WL-P3-B3-BR1: PluginsManagerTab RPCs, step-up wrapping, 
 });
 
 // ---------------------------------------------------------------------------
-// 4. Tauri CSP frame-src Verification (WL-P3-B3-BR3)
+// 4. Tauri CSP frame-src Verification
 // ---------------------------------------------------------------------------
 
-describe('WL-P3-B3-BR3: Tauri CSP frame-src allows loopback plugin panel-html without weakening CSP', () => {
+describe('Tauri CSP frame-src allows loopback plugin panel-html without weakening CSP', () => {
   test('tauri.conf.json frame-src permits loopback origins while keeping script-src self and object-src none', () => {
     const confPath = resolve(import.meta.dir, '../../../desktop/src-tauri/tauri.conf.json');
     const conf = JSON.parse(readFileSync(confPath, 'utf8')) as {

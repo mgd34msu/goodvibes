@@ -3,7 +3,10 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
 import type { JudgmentPort, JsonValue } from '@goodvibes/judgment';
+import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { KanbanBoardStore, registerKanbanRpcs } from './kanban.ts';
+import type { ForgeTriageScreener } from './triage.ts';
 import {
   bestOfNSelector,
   composedDeliverableReviewBattery,
@@ -29,12 +32,10 @@ import {
 import {
   isFixRoundBudgetExhausted,
   isTerminalContractStatus,
-  type ContractAmendmentRecord,
-  type ContractAttemptRecord,
+  sanitizeContractDetailForPeer,
+  sanitizeProofsForPeer,
   type ContractCheckReceipt,
-  type ContractProofRecord,
   type ContractRunLauncherFn,
-  type ContractTaskRecord,
   type ContractVerificationSnapshot,
   type ContractWorktreeInfo,
   type ContractWorktreeProvisioner,
@@ -47,35 +48,6 @@ const EXPECTED_DIGESTS_SCHEMA = z
   .refine((rec) => Object.keys(rec).length <= MAX_PROOF_PATHS, {
     message: `expectedDigests cannot exceed ${MAX_PROOF_PATHS} entries`,
   });
-
-function sanitizeProofsForPeer(proofs: readonly ContractProofRecord[]): ContractProofRecord[] {
-  return proofs.map((prf) =>
-    redactValue(
-      {
-        ...prf,
-        workspaceRoot: '[workspace]',
-      },
-      'export',
-    ) as ContractProofRecord,
-  );
-}
-
-function sanitizeContractDetailForPeer(
-  detail: NonNullable<ReturnType<ContractEngine['getContractDetail']>>,
-): NonNullable<ReturnType<ContractEngine['getContractDetail']>> {
-  const sanitizedAttempts: ContractAttemptRecord[] = detail.attempts.map((att) => {
-    const { worktreePath: _wt, ...rest } = att;
-    return redactValue(rest, 'export') as ContractAttemptRecord;
-  });
-  return {
-    contract: redactValue(detail.contract, 'export') as WorkContractRecord,
-    tasks: redactValue(detail.tasks, 'export') as ContractTaskRecord[],
-    attempts: sanitizedAttempts,
-    checks: redactValue(detail.checks, 'export') as ContractCheckReceipt[],
-    amendments: redactValue(detail.amendments, 'export') as ContractAmendmentRecord[],
-    proofs: sanitizeProofsForPeer(detail.proofs),
-  };
-}
 
 export function createContractsModule(
   db: Database,
@@ -92,10 +64,15 @@ export function createContractsModule(
     readonly hasDecisionId?: ((id: string) => boolean) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
+    readonly screenUntrustedContent?: ForgeTriageScreener | undefined;
+    readonly exposure?: ExposureTracker | undefined;
+    readonly taintLedger?: UntrustedContentLedger | undefined;
+    readonly declaredSecrets?: (() => readonly string[]) | undefined;
     readonly onReady?: ((engine: ContractEngine | null) => void) | undefined;
   },
 ): GoodVibesModule {
   let engine: ContractEngine | null = null;
+  let kanbanBoard: KanbanBoardStore | null = null;
   let disposed = false;
   let generation = 0;
   let disposeController: AbortController | null = null;
@@ -114,39 +91,34 @@ export function createContractsModule(
     }
     return engine;
   };
+  const getBoard = (): KanbanBoardStore => {
+    if (!kanbanBoard) {
+      kanbanBoard = new KanbanBoardStore(db, { declaredSecrets: options?.declaredSecrets });
+    }
+    return kanbanBoard;
+  };
   return defineModule({
     manifest: {
       id: 'mod-contracts',
       name: 'Work Contracts & Best-of-N',
       version: '4.0.0',
       kind: 'tool-pack',
-      description: 'Durable goal contracts, stakes-tiered autonomous acceptance, Best-of-N selector judging, citation verification, amendments, and execution-proof attestation',
+      description: 'Durable goal contracts, stakes-tiered autonomous acceptance, Best-of-N selector judging, citation verification, amendments, execution-proof attestation, and CAS Kanban triage',
       capabilities: [
-        'contracts.create',
-        'contracts.list',
-        'contracts.detail',
-        'contracts.updateStatus',
-        'contracts.run',
-        'contracts.amend',
-        'contracts.checks.list',
-        'contracts.proofs.list',
-        'contracts.tasks.add',
-        'contracts.tasks.update',
-        'contracts.attempts.add',
-        'contracts.attempts.pickWinner',
-        'contracts.attempts.judgeBestOfN',
-        'contracts.verifyAttempt',
-        'contracts.judgeDeliverable',
-        'contracts.judgeGroup',
-        'contracts.verifyCitations',
-        'contracts.verifyExecutionProof',
+        'contracts.create', 'contracts.list', 'contracts.detail', 'contracts.updateStatus', 'contracts.run', 'contracts.amend',
+        'contracts.checks.list', 'contracts.proofs.list', 'contracts.tasks.add', 'contracts.tasks.update',
+        'contracts.attempts.add', 'contracts.attempts.pickWinner', 'contracts.attempts.judgeBestOfN',
+        'contracts.verifyAttempt', 'contracts.judgeDeliverable', 'contracts.judgeGroup',
+        'contracts.verifyCitations', 'contracts.verifyExecutionProof',
+        'kanban.cards.list', 'kanban.cards.create', 'kanban.cards.move',
+        'kanban.cards.claim', 'kanban.cards.release', 'kanban.triage.ingest',
       ],
     },
     setup(ctx) {
       const storageNs = ctx.getStorageNamespace?.();
       storageNs?.registerOwnedTables([
         'mod_contracts', 'mod_contract_tasks', 'mod_contract_attempts',
-        'mod_contract_checks', 'mod_contract_amendments', 'mod_contract_proofs',
+        'mod_contract_checks', 'mod_contract_amendments', 'mod_contract_proofs', 'mod_kanban_cards',
       ]);
       disposed = false;
       generation += 1;
@@ -200,6 +172,16 @@ export function createContractsModule(
         };
       };
       options?.onReady?.(activeEngine);
+      registerKanbanRpcs(ctx, {
+        getBoard: () => { assertActive(); return getBoard(); },
+        isPeer,
+        isAdmin: options?.isAdminCaller,
+        judgmentPort: options?.judgmentPort,
+        screenUntrustedContent: options?.screenUntrustedContent,
+        exposure: options?.exposure,
+        taintLedger: options?.taintLedger,
+        declaredSecrets: options?.declaredSecrets,
+      });
 
       ctx.registerRpc({
         method: 'contracts.create',
@@ -1490,6 +1472,7 @@ export function createContractsModule(
       disposeController = null;
       engine?.dispose();
       engine = null;
+      kanbanBoard = null;
       options?.onReady?.(null);
     },
   });

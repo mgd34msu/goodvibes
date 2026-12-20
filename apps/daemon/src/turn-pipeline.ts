@@ -48,9 +48,7 @@ import {
   RESERVED_BUILTIN_PROVIDER_IDS,
 } from '@goodvibes/tools-core';
 import {
-  createHiddenCheckpoint,
   createWorktree,
-  pruneHiddenCheckpoints,
   removeManagedWorktree,
 } from '@goodvibes/vcs-git';
 import {
@@ -954,6 +952,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     tools.registerAll(
       createCodemodeTools({
         registry: tools,
+        journal: sink,
         invokeTool: async (toolName, args, ctx) => {
           const tool = tools.get(toolName);
           if (!tool) throw new Error(`Unknown tool "${toolName}"`);
@@ -1174,6 +1173,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         },
       }).filter((t) => t.name !== 'codemode_generate_images'),
     );
+    daemon.execution?.registerExecutionTools();
   };
 
   const buildSystemPromptForSession = (cwd: string, sessionId?: string): string => {
@@ -1390,26 +1390,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         // Conversation-level untrusted exposure stays sticky while untrusted content remains
         // in transcript (persisted across daemon restarts); owners explicitly clear via `exposure.clear`.
 
-        // Automatic hidden-ref git checkpoint anchored to this turn (best-effort when cwd is a git repo)
-        if (existsSync(join(cwd, '.git'))) {
-          try {
-            const turnNum = sink.listCheckpoints(ctx.session.id).length + 1;
-            const cp = await createHiddenCheckpoint({
-              cwd,
-              sessionId: ctx.session.id,
-              turnNumber: turnNum,
-              turnId: ctx.turnId,
-              requireOsContainment: () => policy.requiresOsContainment(),
-            });
-            if (!live.daemonStopped && !sink.isClosed() && !ctx.signal.aborted && sink.getSession(ctx.session.id)) {
-              sink.commit([{ event: { type: 'checkpoint.created', checkpoint: cp }, sessionId: ctx.session.id }]);
-              void pruneHiddenCheckpoints(cwd, {
-                requireOsContainment: () => policy.requiresOsContainment(),
-              }).catch(() => {});
-            }
-          } catch {
-            // Non-fatal if git repo is empty or unavailable
-          }
+        // Automatic hidden-ref git checkpoint(s) anchored to this turn (atomic multi-repo group when >1 git repo attached)
+        try {
+          await daemon.execution?.createTurnCheckpoints({ sessionId: ctx.session.id, turnId: ctx.turnId, signal: ctx.signal });
+        } catch {
+          // Non-fatal if git repo is empty or unavailable
         }
 
         // Run turn recall BEFORE evaluating overrides/exposure or starting the driver session so
@@ -1610,7 +1595,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             const mcpServers =
               attemptNonOwner || attemptPermMode === 'plan'
                 ? []
-                : daemon.collectDriverMcpSpecs(driver.id);
+                : daemon.collectDriverMcpSpecs(driver.id, ctx.session.id);
+            const sessionWsCtx = daemon.execution?.getSessionWorkspaceContext(ctx.session.id);
             const effectiveTurnInputParty =
               attemptOv?.turnInputParty?.party === 'other'
                 ? attemptOv.turnInputParty
@@ -1620,6 +1606,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             const startSessionPromise = driver.startSession({
               sessionId: ctx.session.id,
               cwd,
+              ...(sessionWsCtx && sessionWsCtx.additionalWorkspaceRoots.length > 0
+                ? { additionalWorkspaceRoots: sessionWsCtx.additionalWorkspaceRoots }
+                : {}),
+              ...(sessionWsCtx && sessionWsCtx.readOnlyWorkspaceRoots.length > 0
+                ? { readOnlyWorkspaceRoots: sessionWsCtx.readOnlyWorkspaceRoots }
+                : {}),
               model: effectiveModel,
               permissionMode: attemptPermMode,
               ...(attemptProfileId ? { profileId: attemptProfileId } : {}),
@@ -2474,10 +2466,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const wfToolStartedAt = Date.now();
     const secretVals = secretValuesProvider();
     let result: Awaited<ReturnType<typeof tool.execute>>;
+    const wfWsCtx = daemon.execution?.getSessionWorkspaceContext(sess.id);
     try {
       result = await tool.execute(gate.updatedInput ? tool.inputSchema.parse(gate.updatedInput) : parsed, {
         sessionId: sess.id,
         workspaceRoot: project.path,
+        ...(wfWsCtx && wfWsCtx.additionalWorkspaceRoots.length > 0 ? { additionalWorkspaceRoots: wfWsCtx.additionalWorkspaceRoots } : {}),
+        ...(wfWsCtx && wfWsCtx.readOnlyWorkspaceRoots.length > 0 ? { readOnlyWorkspaceRoots: wfWsCtx.readOnlyWorkspaceRoots } : {}),
         signal: combinedSignal,
         exposure,
         taintLedger: policy.taintLedger,

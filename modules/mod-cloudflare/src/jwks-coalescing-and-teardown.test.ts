@@ -62,7 +62,7 @@ describe('mod-cloudflare regressions', () => {
 
     const teamDomain = 'coalesce-team.cloudflareaccess.com';
     const expectedIss = `https://${teamDomain}`;
-    const expectedAud = 'aud-milestone-k-cf1';
+    const expectedAud = 'aud-cf-access-test-01';
     const nowMs = 1_760_000_000_000;
     const nowSec = Math.floor(nowMs / 1_000);
 

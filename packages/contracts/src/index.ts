@@ -22,9 +22,17 @@ import {
   RoomMessageEventSchema,
   RoomParticipantUpdatedEventSchema,
 } from './handoff-and-rooms.ts';
+import {
+  SecretPromptRequestedEventSchema,
+  SecretPromptResolvedEventSchema,
+  SignalDeliveredEventSchema,
+  TurnResumedEventSchema,
+  TurnSuspendedEventSchema,
+} from './execution-schemas.ts';
 
 export * from './core-records.ts';
 export * from './handoff-and-rooms.ts';
+export * from './execution-schemas.ts';
 
 // ---------------------------------------------------------------------------
 // Result & Typed Errors
@@ -93,6 +101,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     userMessageId: z.string(),
     assistantMessageId: z.string(),
     driverId: DriverIdSchema,
+    branchId: z.string().min(1).optional(),
   }),
   z.object({
     type: z.literal('turn.delta'),
@@ -181,6 +190,11 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   RoomMessageEventSchema,
   RoomParticipantUpdatedEventSchema,
   RoomAgentMentionedEventSchema,
+  TurnSuspendedEventSchema,
+  TurnResumedEventSchema,
+  SignalDeliveredEventSchema,
+  SecretPromptRequestedEventSchema,
+  SecretPromptResolvedEventSchema,
 ]);
 export type SessionEvent = z.infer<typeof SessionEventSchema>;
 
@@ -232,8 +246,6 @@ export const EVENT_DOMAINS = [
   'preview',
   'pty',
   'settings',
-  'module',
-  'driver',
   'project',
   'room',
 ] as const;
@@ -276,9 +288,14 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'turn.completed':
     case 'turn.cancelled':
     case 'turn.failed':
+    case 'turn.suspended':
+    case 'turn.resumed':
+    case 'signal.delivered':
       return 'turn';
     case 'approval.requested':
     case 'approval.resolved':
+    case 'secret_prompt.requested':
+    case 'secret_prompt.resolved':
       return 'approval';
     case 'checkpoint.created':
       return 'checkpoint';

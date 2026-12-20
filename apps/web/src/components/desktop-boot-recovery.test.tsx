@@ -403,7 +403,7 @@ afterEach(() => {
   }
 });
 
-describe('WL-P1-G4-02: Desktop Boot Recovery panel in ConnectionGate', () => {
+describe('Desktop Boot Recovery panel in ConnectionGate', () => {
   test('does not render Desktop Boot Recovery panel in non-Tauri browser environments', () => {
     installDom();
     const html = renderToStaticMarkup(
@@ -593,7 +593,7 @@ describe('WL-P1-G4-02: Desktop Boot Recovery panel in ConnectionGate', () => {
   });
 });
 
-describe('WL-P1-G4-04: Native Menu Event Bridge (open-settings & toggle-inspector)', () => {
+describe('Native Menu Event Bridge (open-settings & toggle-inspector)', () => {
   test('App.tsx wires subscribeDesktopMenuEvents guarded by signedOut and native events update React state cleanly', async () => {
     const appSrc = readFileSync(join(import.meta.dir, '..', 'App.tsx'), 'utf8');
     expect(appSrc).toContain('subscribeDesktopMenuEvents');

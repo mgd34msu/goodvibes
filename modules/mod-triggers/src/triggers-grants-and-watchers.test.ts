@@ -2034,7 +2034,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     }
   });
 
-  test('Wave 5B: persistent mod_trigger_origin_sessions loop-breaker survives restart with TTL pruning and global maxConcurrentTriggerRuns storm cap', async () => {
+  test('persistent mod_trigger_origin_sessions loop-breaker survives restart with TTL pruning and global maxConcurrentTriggerRuns storm cap', async () => {
     const db = new Database(':memory:');
     try {
       const baseNow = Date.now() - 10_000;

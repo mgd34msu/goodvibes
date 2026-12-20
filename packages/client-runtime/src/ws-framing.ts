@@ -1,14 +1,29 @@
 import type {
   EventDomain,
   EventEnvelope,
+  WsChunkFrame,
   WsClientFrame,
   WsServerFrame,
 } from '@goodvibes/contracts';
-import {
-  WEBSOCKET_CHUNK_CHARS,
-  WEBSOCKET_MAX_MESSAGE_CHARS,
-  WsChunkFrameSchema,
-} from '@goodvibes/contracts';
+
+const WEBSOCKET_CHUNK_CHARS = 64 * 1024;
+const WEBSOCKET_MAX_MESSAGE_CHARS = 64 * 1024 * 1024;
+const WEBSOCKET_MAX_CHUNKS = Math.ceil(WEBSOCKET_MAX_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS);
+
+function parseWsChunkFrame(value: unknown): WsChunkFrame | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const rec = value as Record<string, unknown>;
+  if (rec['type'] !== 'chunk') return null;
+  const id = rec['id'];
+  const index = rec['index'];
+  const final = rec['final'];
+  const data = rec['data'];
+  if (typeof id !== 'string' || id.length === 0 || id.length > 256) return null;
+  if (typeof index !== 'number' || !Number.isInteger(index) || index < 0 || index > WEBSOCKET_MAX_CHUNKS) return null;
+  if (typeof final !== 'boolean') return null;
+  if (typeof data !== 'string' || data.length > WEBSOCKET_CHUNK_CHARS) return null;
+  return { type: 'chunk', id, index, final, data };
+}
 import type { ClientRelayOptions, RelayTunnelConnection } from './relay-client.ts';
 import type { ClientRoute, MultiRouteSelector, ResumeRaceTimer } from './routes.ts';
 import type { ClientRuntimeState } from './state-reducer.ts';
@@ -144,12 +159,12 @@ export function reassembleIncomingWsMessage(
     }
     return { frame: parsedJson, byteLength: measureUtf8Bytes(raw) };
   }
-  const chunk = WsChunkFrameSchema.safeParse(parsedJson);
-  if (!chunk.success) {
+  const chunk = parseWsChunkFrame(parsedJson);
+  if (!chunk) {
     resetChunkState(chunkState);
     return undefined;
   }
-  const { id, index, final, data } = chunk.data;
+  const { id, index, final, data } = chunk;
   const maxChunkParts = Math.ceil(WEBSOCKET_MAX_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS) + 16;
   if (
     data.length > WEBSOCKET_CHUNK_CHARS

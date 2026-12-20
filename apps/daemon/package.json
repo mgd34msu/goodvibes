@@ -18,6 +18,8 @@
     "@goodvibes/driver-native": "workspace:*",
     "@goodvibes/driver-opencode": "workspace:*",
     "@goodvibes/fleet": "workspace:*",
+    "@goodvibes/forge-azure-devops": "workspace:*",
+    "@goodvibes/forge-bitbucket": "workspace:*",
     "@goodvibes/forge-forgejo": "workspace:*",
     "@goodvibes/forge-github": "workspace:*",
     "@goodvibes/forge-gitlab": "workspace:*",

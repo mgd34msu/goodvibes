@@ -50,7 +50,9 @@ import {
 import type { DaemonContext } from '../daemon-context.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 import {
+  BodyTooLargeError,
   MAX_RPC_BODY_BYTES,
+  readBoundedRequestText,
   type HttpRequestHelpers,
   type HttpRouterState,
 } from './shared.ts';
@@ -187,6 +189,80 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     const queryProjectId = reqUrl?.searchParams.get('projectId')?.trim() || undefined;
     const headerWorkspace = req.headers.get('x-goodvibes-workspace')?.trim() || undefined;
     const queryWorkspace = reqUrl?.searchParams.get('workspace')?.trim() || undefined;
+    const headerSessionId = req.headers.get('x-goodvibes-session-id')?.trim() || undefined;
+    const querySessionId = reqUrl?.searchParams.get('sessionId')?.trim() || undefined;
+    const headerAdditionalRaw = req.headers.get('x-goodvibes-additional-workspaces')?.trim() || undefined;
+    const queryAdditionalRaw = reqUrl?.searchParams.get('additionalWorkspaces')?.trim() || undefined;
+
+    const enrichWithAdditionalWorkspaces = (base: McpWorkspaceResolution): McpWorkspaceResolution => {
+      if (!base.ok) return base;
+      const additional: string[] = [];
+      const readOnly: string[] = [];
+      const seen = new Set<string>([resolve(base.workspaceRoot)]);
+      const addExtra = (rawPath: string, isRo?: boolean): McpWorkspaceResolution | null => {
+        let safeExtra: string;
+        try {
+          safeExtra = validateWorkspacePath(rawPath);
+        } catch (err) {
+          return {
+            ok: false,
+            code: -32602,
+            message: err instanceof Error ? err.message : `Invalid additional workspace "${rawPath}"`,
+            httpStatus: 400,
+          };
+        }
+        const key = resolve(safeExtra);
+        if (seen.has(key)) return null;
+        seen.add(key);
+        additional.push(safeExtra);
+        if (isRo) readOnly.push(safeExtra);
+        return null;
+      };
+
+      const explicitSessionId = headerSessionId ?? querySessionId;
+      if (explicitSessionId) {
+        const sessRoots = sink.listSessionWorkspaces(explicitSessionId);
+        for (const r of sessRoots) {
+          const errRes = addExtra(r.worktreePath ?? r.path, r.readOnly === true);
+          if (errRes) return errRes;
+        }
+      }
+      const explicitAdditionalStr = headerAdditionalRaw ?? queryAdditionalRaw;
+      if (explicitAdditionalStr) {
+        for (const token of explicitAdditionalStr.split(',').map((s) => s.trim()).filter(Boolean)) {
+          const byId = projects.find((p) => p.id === token);
+          if (byId) {
+            const errRes = addExtra(byId.path);
+            if (errRes) return errRes;
+          } else {
+            const matched = matchProjectByWorkspace(token);
+            if (!matched.ok) return matched.error;
+            const errRes = addExtra(matched.project.path);
+            if (errRes) return errRes;
+          }
+        }
+      } else if (session.pinnedAdditionalWorkspaceRoots && session.pinnedAdditionalWorkspaceRoots.length > 0) {
+        const pinnedRo = new Set((session.pinnedReadOnlyWorkspaceRoots ?? []).map((r) => resolve(r)));
+        for (const pinnedExtra of session.pinnedAdditionalWorkspaceRoots) {
+          const matchedPinnedExtra = matchProjectByWorkspace(pinnedExtra);
+          if (!matchedPinnedExtra.ok) {
+            return {
+              ok: false,
+              code: -32602,
+              message: `Pinned additional MCP workspace "${pinnedExtra}" is no longer a registered project. Registered projects: ${registeredList}`,
+              httpStatus: 400,
+            };
+          }
+          const errRes = addExtra(matchedPinnedExtra.project.path, pinnedRo.has(resolve(pinnedExtra)));
+          if (errRes) return errRes;
+        }
+      }
+      return {
+        ...base,
+        ...(additional.length > 0 ? { additionalWorkspaceRoots: additional } : {}),
+        ...(readOnly.length > 0 ? { readOnlyWorkspaceRoots: readOnly } : {}),
+      };
+    };
 
     if (headerProjectId && queryProjectId && headerProjectId !== queryProjectId) {
       return {
@@ -236,7 +312,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           httpStatus: 400,
         };
       }
-      return validateRegisteredProject(projectById ?? projectByWs!);
+      return enrichWithAdditionalWorkspaces(validateRegisteredProject(projectById ?? projectByWs!));
     }
 
     // 2. Re-validate already pinned session against live sink.listProjects() on every call
@@ -250,7 +326,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           httpStatus: 400,
         };
       }
-      return validateRegisteredProject(livePinned);
+      return enrichWithAdditionalWorkspaces(validateRegisteredProject(livePinned));
     }
     if (session.pinnedWorkspaceRoot !== undefined) {
       const matchedPinned = matchProjectByWorkspace(session.pinnedWorkspaceRoot);
@@ -262,12 +338,12 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           httpStatus: 400,
         };
       }
-      return validateRegisteredProject(matchedPinned.project);
+      return enrichWithAdditionalWorkspaces(validateRegisteredProject(matchedPinned.project));
     }
 
     // 3. Single registered project fallback
     if (projects.length === 1) {
-      return validateRegisteredProject(projects[0]!);
+      return enrichWithAdditionalWorkspaces(validateRegisteredProject(projects[0]!));
     }
 
     // 4. Fail closed (0 or >1 registered projects with no explicit selector) — NEVER fall back to process.cwd()
@@ -354,6 +430,9 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       const dec = await policy.evaluate({
         sessionId: sid,
         workspaceRoot: req.workspaceRoot,
+        ...(req.additionalWorkspaceRoots && req.additionalWorkspaceRoots.length > 0
+          ? { additionalWorkspaceRoots: req.additionalWorkspaceRoots }
+          : {}),
         toolName: req.toolName,
         riskClass,
         summary: `HTTP MCP ${req.toolName}`,
@@ -585,6 +664,24 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             clientHandle.principal = liveSsePrincipal;
             return liveSsePrincipal;
           };
+          const isRoomAllowedForSsePrincipal = (roomId: string, p: AuthPrincipal): boolean => {
+            if (p.kind !== 'user' || p.workspaceIds === undefined) return true;
+            try {
+              const row = sink.db
+                .query<{ project_id: string | null }, [string]>('SELECT project_id FROM rooms WHERE id = ?')
+                .get(roomId);
+              if (!row) return false;
+              if (row.project_id && p.workspaceIds.includes(row.project_id)) return true;
+              const part = sink.db
+                .query<{ id: string }, [string, string]>(
+                  'SELECT id FROM room_participants WHERE room_id = ? AND principal_id = ? LIMIT 1',
+                )
+                .get(roomId, toPrincipalKey(p));
+              return Boolean(part);
+            } catch {
+              return false;
+            }
+          };
           const sendEvent = (env: EventEnvelope): boolean => {
             const liveSsePrincipal = revalidateSsePrincipal();
             if (!liveSsePrincipal) return false;
@@ -595,6 +692,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
               liveSsePrincipal,
               undefined,
               (sid) => sink.getSession(sid)?.projectId,
+              isRoomAllowedForSsePrincipal,
             );
             if (!sanitizedEnv) return false;
             const idLine = sanitizedEnv.seq > 0 ? `id: ${sanitizedEnv.seq}\n` : '';
@@ -960,14 +1058,13 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       }
       const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
       if (badRelayCode) return withCors(badRelayCode);
-      const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
-      if (Number.isFinite(cl) && cl > MAX_RPC_BODY_BYTES) {
-        return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 }));
-      }
       let rawText: string;
       try {
-        rawText = await req.text();
-      } catch {
+        rawText = await readBoundedRequestText(req, MAX_RPC_BODY_BYTES);
+      } catch (err) {
+        if (err instanceof BodyTooLargeError) {
+          return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 }));
+        }
         if (req.signal.aborted) {
           return withCors(new Response('Client Closed Request', { status: 499 }));
         }
@@ -1006,7 +1103,12 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       if (rec['idempotencyKey'] !== undefined && typeof rec['idempotencyKey'] !== 'string') {
         return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'idempotencyKey must be a string' }, { status: 400 }));
       }
-      const idempotencyKey = (rec['idempotencyKey'] as string | undefined) ?? headerIdempotencyKey;
+      const rawIdempotencyKey = (rec['idempotencyKey'] as string | undefined) ?? headerIdempotencyKey;
+      // Never allow secretPrompt.submit or secretPrompt.cancel to participate in idempotency caching
+      const idempotencyKey =
+        methodName === 'secretPrompt.submit' || methodName === 'secretPrompt.cancel'
+          ? undefined
+          : rawIdempotencyKey;
       const rawParams = rec['params'];
       const cleanParams =
         rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams) && '_stepUpAssertion' in (rawParams as Record<string, unknown>)

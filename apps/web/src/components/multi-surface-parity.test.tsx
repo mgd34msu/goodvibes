@@ -119,7 +119,7 @@ function buildMinimalPdf(lines: readonly string[]): Uint8Array {
   return new TextEncoder().encode(pdf);
 }
 
-describe('Phase 5 D4: Voice RPC parity, PlacesView 7 channels & zero phantom relay URL', () => {
+describe('Voice RPC parity, PlacesView 7 channels & zero phantom relay URL', () => {
   test('VoiceStreamClient calls real voice.capture.status & voice.spoken.status and never calls phantom voice.spoken.bargeIn', async () => {
     const called: string[] = [];
     const caller: VoiceRpcCaller = {
@@ -207,7 +207,7 @@ describe('Phase 5 D4: Voice RPC parity, PlacesView 7 channels & zero phantom rel
   });
 });
 
-describe('Phase 5 D4: Lazy Operator Panels (all 64 ui-planned RPCs + D3/D4 surfaces)', () => {
+describe('Lazy Operator Panels (all operator RPCs & controls)', () => {
   test('CloudflareOperatorPanel, ObservabilityOperatorPanel, DaemonOpsPanel, DriversAndContextPanel, SessionOpsPanel & OidcAdminPanel render cleanly', () => {
     const cfHtml = renderToStaticMarkup(
       <CloudflareOperatorPanel client={null} accountId="acc_1" onChangeAccountId={noop} onNotify={noop} />,
@@ -286,7 +286,7 @@ describe('Phase 5 D4: Lazy Operator Panels (all 64 ui-planned RPCs + D3/D4 surfa
   });
 });
 
-describe('Phase 5 D4: TerminalBackend (libghostty WASM + xterm fallback) & Tauri CSP', () => {
+describe('TerminalBackend (libghostty WASM + xterm fallback) & Tauri CSP', () => {
   test('createTerminalBackend selects ghostty-wasm when runtime loader succeeds and falls back cleanly to xterm when unavailable', async () => {
     const fedChunks: string[] = [];
     const decoder = new TextDecoder();
@@ -355,7 +355,7 @@ describe('Phase 5 D4: TerminalBackend (libghostty WASM + xterm fallback) & Tauri
   });
 });
 
-describe('Phase 5 D4: Self-hosted PDF & sanitized Office (DOCX/XLSX/PPTX) viewers + XSS safety', () => {
+describe('Self-hosted PDF & sanitized Office (DOCX/XLSX/PPTX) viewers + XSS safety', () => {
   test('parses PDF, DOCX, XLSX, and PPTX safely, rejects path traversal, and escapes XSS payloads in React output', async () => {
     const xssPayload = '<script>alert("xss")</script><img src=x onerror=alert(1)>';
 

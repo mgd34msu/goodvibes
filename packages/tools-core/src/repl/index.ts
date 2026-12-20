@@ -16,6 +16,10 @@ import {
   runContained,
 } from '@goodvibes/sandbox';
 import { resolveToolContainment, type CoreToolDefinition } from '../index.ts';
+import { resolveWorkspaceRoots } from '../multi-workspace.ts';
+import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
+
+export * from './python-kernel.ts';
 
 /**
  * Contained stateless REPL supporting `javascript`, `typescript`, `python`, `sql`, and `graphql`,
@@ -785,6 +789,9 @@ export interface ReplEvalRequest {
   readonly timeoutMs?: number | undefined;
   readonly cwd: string;
   readonly workspaceRoot: string;
+  readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+  readonly extraRwBinds?: readonly string[] | undefined;
+  readonly extraRoBinds?: readonly string[] | undefined;
   readonly requireSandbox?: boolean | undefined;
   readonly isolateNetwork?: boolean | undefined;
   readonly hasOsContainment?: (() => boolean) | undefined;
@@ -866,6 +873,9 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
     res = await runContained(cmd, {
       cwd: req.cwd,
       workspaceRoot: req.workspaceRoot,
+      ...(req.additionalWorkspaceRoots && req.additionalWorkspaceRoots.length > 0 ? { additionalWorkspaceRoots: req.additionalWorkspaceRoots } : {}),
+      ...(req.extraRwBinds && req.extraRwBinds.length > 0 ? { extraRwBinds: req.extraRwBinds } : {}),
+      ...(req.extraRoBinds && req.extraRoBinds.length > 0 ? { extraRoBinds: req.extraRoBinds } : {}),
       useBubblewrap: true,
       ...(req.requireSandbox ? { boundary: 'required' as const } : {}),
       ...(req.isolateNetwork ? { isolateNetwork: true } : {}),
@@ -961,6 +971,7 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
       if (!input.expression || input.expression.trim().length === 0) {
         return { ok: false, output: '', error: 'expression is required when mode="eval".' };
       }
+      assertNoUnconsumedSecretRefs({ expression: input.expression, bindings: input.bindings }, 'repl tool input');
       if (input.bindings !== undefined && (typeof input.bindings !== 'object' || input.bindings === null || Array.isArray(input.bindings))) {
         return { ok: false, output: '', error: 'bindings must be a plain JSON object.' };
       }
@@ -984,6 +995,7 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
           summary: `${runtime} containment unavailable`,
         };
       }
+      const wsRoots = resolveWorkspaceRoots(ctx);
       const res = await runReplEval({
         runtime,
         expression: input.expression,
@@ -991,6 +1003,9 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
         timeoutMs: input.timeout_ms,
         cwd,
         workspaceRoot: ctx.workspaceRoot,
+        ...(wsRoots.additionalRoots.length > 0 ? { additionalWorkspaceRoots: wsRoots.additionalRoots } : {}),
+        ...(wsRoots.extraRwBinds.length > 0 ? { extraRwBinds: wsRoots.extraRwBinds } : {}),
+        ...(wsRoots.extraRoBinds.length > 0 ? { extraRoBinds: wsRoots.extraRoBinds } : {}),
         requireSandbox: containment.requireBoundary,
         isolateNetwork: containment.isolateNetwork,
         hasOsContainment: ctx.hasOsContainment,

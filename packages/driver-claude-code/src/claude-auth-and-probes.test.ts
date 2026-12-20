@@ -423,7 +423,7 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     await lateSess.stop();
     lateAbortDriver.dispose();
 
-    // C-R4 #2 & #5: stale `can_use_tool` arriving while `pendingAbortedResults > 0` MUST be immediately denied without invoking Turn 2's onApproval
+    // Stale `can_use_tool` arriving while `pendingAbortedResults > 0` MUST be immediately denied without invoking Turn 2's onApproval
     let staleBehavior: string | undefined;
     let turn2ApprovalCalled = 0;
     let sendFromStub!: (o: Record<string, unknown>) => void;
@@ -471,7 +471,7 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     await staleSess.stop();
     staleDriver.dispose();
 
-    // C-R6 #12 & #13: Read tool with path has kind:'tool' (not 'file-change') and onApprovalDetailed updatedInput is forwarded in control_response
+    // Read tool with path has kind:'tool' (not 'file-change') and onApprovalDetailed updatedInput is forwarded in control_response
     let capturedKind: string | undefined;
     let capturedUpdatedInput: Record<string, unknown> | undefined;
     const hookDriver = new ClaudeCodeAgentDriver({
@@ -510,7 +510,7 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     await hookSess.stop();
     hookDriver.dispose();
 
-    // C-R7 P1-5 & I-R4 #10: WebSearch/WebFetch classified as 'network' (never 'read'), and deny reason + additionalContext propagate redacted into control_response.message
+    // WebSearch/WebFetch classified as 'network' (never 'read'), and deny reason + additionalContext propagate redacted into control_response.message
     const seenRisks: Record<string, string> = {};
     const seenDenyMessages: string[] = [];
     const netDenyDriver = new ClaudeCodeAgentDriver({
@@ -566,7 +566,7 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     await netDenySess.stop();
     netDenyDriver.dispose();
 
-    // C-R7 P1-3: resolveClaudeProfileDir recognizes `..hidden` stateDir inside ~/.goodvibes and isolates it to ~/.cache
+    // resolveClaudeProfileDir recognizes `..hidden` stateDir inside ~/.goodvibes and isolates it to ~/.cache
     const { homedir } = await import('node:os');
     const { mkdirSync, rmSync } = await import('node:fs');
     const { join } = await import('node:path');
@@ -581,7 +581,7 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
       rmSync(gvDotDot, { recursive: true, force: true });
     }
 
-    // C-R8 P2 #9: read-only authStatus/probeModels/probeUsage/logoutAuth MUST NOT create profile directories on disk
+    // Read-only authStatus/probeModels/probeUsage/logoutAuth MUST NOT create profile directories on disk
     const roStateDir = mkdtempSync(join(tmpdir(), 'gv-claude-ro-'));
     try {
       const expectedUnseenDir = resolveClaudeProfileDir(roStateDir, 'unseen_ro', { create: false });
@@ -613,7 +613,7 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
       rmSync(roStateDir, { recursive: true, force: true });
     }
 
-    // C-R8 P3 #10a: strip both `anthropic/` and `anthropic:`, reject leading `-` flag injection, and preserve `--effort max`
+    // Strip both `anthropic/` and `anthropic:`, reject leading `-` flag injection, and preserve `--effort max`
     const colonArgs = buildClaudeCodeArgs({ model: 'anthropic:claude-opus-4-6', reasoningEffort: 'max' });
     expect(colonArgs.slice(colonArgs.indexOf('--model'), colonArgs.indexOf('--model') + 2)).toEqual(['--model', 'claude-opus-4-6']);
     expect(colonArgs.slice(colonArgs.indexOf('--effort'), colonArgs.indexOf('--effort') + 2)).toEqual(['--effort', 'max']);
@@ -623,7 +623,7 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     expect(() => buildClaudeCodeArgs({ model: 'anthropic/--dangerously-skip-permissions' })).toThrow(/must not start with "-"/i);
     expect(() => buildClaudeCodeArgs({ model: 'anthropic:-x' })).toThrow(/must not start with "-"/i);
 
-    // C-R9 P0-1: `--print` present in BOTH buildClaudeCodeArgs and probeClaudeCapabilities, and `--resume` rejects leading `-`
+    // `--print` present in BOTH buildClaudeCodeArgs and probeClaudeCapabilities, and `--resume` rejects leading `-`
     const defaultArgs = buildClaudeCodeArgs({});
     expect(defaultArgs[0]).toBe('--print');
     expect(defaultArgs).toContain('--print');
@@ -666,7 +666,7 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     ).rejects.toThrow(/must not start with "-"/i);
     badResumeDriver.dispose();
 
-    // C-R8 P3 #10c: probeStatus reads lowercase `home` case-insensitively
+    // probeStatus reads lowercase `home` case-insensitively
     const { writeFileSync } = await import('node:fs');
     const fakeClaudeHome = mkdtempSync(join(tmpdir(), 'gv-claude-home-'));
     try {

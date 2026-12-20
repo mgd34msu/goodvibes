@@ -1,3 +1,4 @@
+import { redactValue } from '@goodvibes/redaction';
 import type {
   AcceptancePolicySnapshot,
   ContractStakes,
@@ -395,3 +396,33 @@ export type ContractRunLauncherFn = (input: {
   readonly attemptId?: string | undefined;
   readonly onSessionCreated?: ((sessionId: string) => void) | undefined;
 }) => Promise<{ readonly sessionId: string }>;
+
+export interface ContractDetailBundle {
+  readonly contract: WorkContractRecord;
+  readonly tasks: ContractTaskRecord[];
+  readonly attempts: ContractAttemptRecord[];
+  readonly checks: ContractCheckReceipt[];
+  readonly amendments: ContractAmendmentRecord[];
+  readonly proofs: ContractProofRecord[];
+}
+
+export function sanitizeProofsForPeer(proofs: readonly ContractProofRecord[]): ContractProofRecord[] {
+  return proofs.map((prf) =>
+    redactValue({ ...prf, workspaceRoot: '[workspace]' }, 'export') as ContractProofRecord,
+  );
+}
+
+export function sanitizeContractDetailForPeer(detail: ContractDetailBundle): ContractDetailBundle {
+  const sanitizedAttempts: ContractAttemptRecord[] = detail.attempts.map((att) => {
+    const { worktreePath: _wt, ...rest } = att;
+    return redactValue(rest, 'export') as ContractAttemptRecord;
+  });
+  return {
+    contract: redactValue(detail.contract, 'export') as WorkContractRecord,
+    tasks: redactValue(detail.tasks, 'export') as ContractTaskRecord[],
+    attempts: sanitizedAttempts,
+    checks: redactValue(detail.checks, 'export') as ContractCheckReceipt[],
+    amendments: redactValue(detail.amendments, 'export') as ContractAmendmentRecord[],
+    proofs: sanitizeProofsForPeer(detail.proofs),
+  };
+}

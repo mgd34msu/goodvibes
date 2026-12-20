@@ -29,7 +29,7 @@ function fakeElement(matchesSelectors: readonly string[], tagName = 'DIV'): Reco
   };
 }
 
-describe('shortcut-registry & terminal passthrough (WL-P1-G2-01)', () => {
+describe('shortcut-registry & terminal passthrough', () => {
   test('SHORTCUT_REGISTRY has zero chord collisions across overlapping scopes', () => {
     const collisions = findShortcutCollisions(SHORTCUT_REGISTRY);
     expect(collisions).toEqual([]);
@@ -122,7 +122,7 @@ describe('shortcut-registry & terminal passthrough (WL-P1-G2-01)', () => {
   });
 });
 
-describe('Phase 1 performance primitives (ClientStore & streaming markdown split)', () => {
+describe('WebUI performance primitives (ClientStore & streaming markdown split)', () => {
   test('ClientStore coalesces streaming delta notifications via RAF while flushing structural changes immediately', () => {
     const initial = createInitialClientState();
     const store = new ClientStore(initial);

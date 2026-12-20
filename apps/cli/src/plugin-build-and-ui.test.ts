@@ -12,7 +12,7 @@ import { runCli } from './cli.ts';
 import { parseCliArgs } from './cli-args.ts';
 import { handleDoctorCommand } from './cli-management-commands.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts';
-import type { RenderedPluginPanelData } from './plugin-command.ts';
+import { handlePluginSubcommand, type RenderedPluginPanelData } from './plugin-command.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/session-loop.ts';
 import type { FullScreenTuiDeps } from './tui/tui-state.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
@@ -135,7 +135,7 @@ class StubTuiClient extends GoodVibesClient {
   }
 }
 
-describe('WL-P3-B1-03: plugin init, validate AST+bundle dry-run, and build|pack E2E', () => {
+describe('plugin init, validate AST+bundle dry-run, and build|pack E2E', () => {
   test('E2E: init -> third-party local dep -> build -> validate -> sign -> verify -> QuickJS load', async () => {
     const work = makeTmp('gv-p3-b1-e2e-');
     const dataDir = makeTmp('gv-p3-b1-home-');
@@ -327,7 +327,7 @@ describe('WL-P3-B1-03: plugin init, validate AST+bundle dry-run, and build|pack 
   });
 });
 
-describe('WL-P3-B2-04 (CLI Half): doctor hooks queries live daemon RPC first, SQLite fallback only when stopped', () => {
+describe('doctor hooks queries live daemon RPC first, SQLite fallback only when stopped', () => {
   test('queries live daemon hooks.list RPC when daemon is running and falls back to offline readonly SQLite when stopped', async () => {
     const dataDir = makeTmp('gv-p3-doctor-hooks-');
     const dbPath = join(dataDir, 'goodvibes.db');
@@ -401,7 +401,7 @@ describe('WL-P3-B2-04 (CLI Half): doctor hooks queries live daemon RPC first, SQ
   });
 });
 
-describe('WL-P3-B3-02/03/04/BR2/BR4/BR5: TUI Plugins & Panels modals, plugin.changed, and setStatus/setWidget slots', () => {
+describe('TUI Plugins & Panels modals, plugin.changed, and setStatus/setWidget slots', () => {
   test('interactive /plugins & /panels modals, plugin.changed live refresh, and setStatus/setWidget host-switch clearing', async () => {
     const dir = makeTmp('gv-p3-tui-plugins-');
     const sess: SessionRecord = {
@@ -625,5 +625,112 @@ describe('WL-P3-B3-02/03/04/BR2/BR4/BR5: TUI Plugins & Panels modals, plugin.cha
 
     ctrl.exit();
     await runProm;
+  });
+
+  test('plugin bundles browse and plugin validate --index enforce signed v2 catalogs, managed policy, trusted publishers, and sequence floors', async () => {
+    const { generateKeyPairSync } = await import('node:crypto');
+    const { computeEd25519SpkiFingerprint, signMarketplaceIndexV2 } = await import('@goodvibes/tools-core');
+
+    const tmpDir = makeTmp('gv-cli-signed-cat-');
+    const dataDir = join(tmpDir, 'data');
+    mkdirSync(dataDir, { recursive: true });
+
+    const keyA = generateKeyPairSync('ed25519');
+    const pubPemA = keyA.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const privPemA = keyA.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const fpA = computeEd25519SpkiFingerprint(pubPemA);
+
+    const keyB = generateKeyPairSync('ed25519');
+    const pubPemB = keyB.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const fpB = computeEd25519SpkiFingerprint(pubPemB);
+
+    const sampleBundles = [
+      {
+        id: 'acme-pack',
+        name: 'Acme Pack',
+        version: '1.0.0',
+        kind: 'plugin' as const,
+        description: 'Signed catalog bundle',
+        source: { kind: 'file' as const, location: './acme.tar', sha256: 'a'.repeat(64) },
+        capabilities: { runtime: [], toolCount: 1, hookCount: 0, configDomainCount: 0, channelCount: 0, highRisk: false },
+      },
+    ];
+
+    const v1Path = join(tmpDir, 'v1-unsigned.json');
+    writeFileSync(v1Path, JSON.stringify({ version: 1, bundles: sampleBundles }), 'utf8');
+
+    const v2Seq5 = signMarketplaceIndexV2({
+      catalogId: 'acme-official',
+      sequence: 5,
+      expiresAt: '2099-01-01T00:00:00.000Z',
+      bundles: sampleBundles,
+      privateKeyPem: privPemA,
+      publicKeyPem: pubPemA,
+    });
+    const v2Seq5Path = join(tmpDir, 'v2-seq5.json');
+    writeFileSync(v2Seq5Path, JSON.stringify(v2Seq5), 'utf8');
+
+    const v2Seq4 = signMarketplaceIndexV2({
+      catalogId: 'acme-official',
+      sequence: 4,
+      expiresAt: '2099-01-01T00:00:00.000Z',
+      bundles: sampleBundles,
+      privateKeyPem: privPemA,
+      publicKeyPem: pubPemA,
+    });
+    const v2Seq4Path = join(tmpDir, 'v2-seq4.json');
+    writeFileSync(v2Seq4Path, JSON.stringify(v2Seq4), 'utf8');
+
+    const runCli = async (
+      subArgs: string[],
+      managedPolicy: Parameters<typeof handlePluginSubcommand>[0]['managedPolicy'] = null,
+    ) => {
+      let out = '';
+      let err = '';
+      const code = await handlePluginSubcommand({
+        subArgs,
+        cwd: tmpDir,
+        dataDir,
+        output: 'json',
+        managedPolicy,
+        out: (s) => { out += s; },
+        errOut: (s) => { err += s; },
+      });
+      return { code, out, err };
+    };
+
+    // 1. --require-signed refuses unsigned v1 catalog in BOTH browse and validate --index
+    expect((await runCli(['bundles', 'browse', v1Path, '--require-signed'])).code).toBe(1);
+    expect((await runCli(['validate', '--index', v1Path, '--require-signed'])).code).toBe(1);
+
+    // 2. Managed policy plugins.catalog.requireSigned=true enforces signed catalog even WITHOUT --require-signed flag
+    const lockedPolicy: NonNullable<Parameters<typeof handlePluginSubcommand>[0]['managedPolicy']> = {
+      organization: 'Acme Corp',
+      schemaVersion: 1,
+      lockedSettings: {
+        'plugins.catalog.requireSigned': true,
+        'plugins.catalog.trustedPublisherFingerprints': [fpA],
+      },
+      limits: {},
+    };
+    expect((await runCli(['bundles', 'browse', v1Path], lockedPolicy)).code).toBe(1);
+    expect((await runCli(['validate', '--index', v1Path], lockedPolicy)).code).toBe(1);
+
+    // 3. Untrusted publisher fingerprint rejected
+    expect((await runCli(['bundles', 'browse', v2Seq5Path, '--require-signed', '--trusted-publisher', fpB])).code).toBe(1);
+
+    // 4. Valid signed v2 seq=5 succeeds and records sequence floor = 5
+    const okBrowse = await runCli(['bundles', 'browse', v2Seq5Path, '--require-signed', '--trusted-publisher', fpA]);
+    expect(okBrowse.code).toBe(0);
+    expect(okBrowse.out).toContain('acme-pack');
+
+    // 5. Rollback to v2 seq=4 is REFUSED by persisted sequence floor in BOTH browse and validate --index!
+    const rollbackBrowse = await runCli(['bundles', 'browse', v2Seq4Path, '--require-signed', '--trusted-publisher', fpA]);
+    expect(rollbackBrowse.code).toBe(1);
+    expect(rollbackBrowse.out + rollbackBrowse.err).toMatch(/sequence|rollback/i);
+
+    const rollbackValidate = await runCli(['validate', '--index', v2Seq4Path, '--require-signed', '--trusted-publisher', fpA]);
+    expect(rollbackValidate.code).toBe(1);
+    expect(rollbackValidate.out + rollbackValidate.err).toMatch(/sequence|rollback/i);
   });
 });

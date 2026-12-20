@@ -8,7 +8,7 @@ import {
   type WorkflowStepRunContext,
 } from './index.ts';
 
-describe('WL-P5-D1-03: Workflow DAG Step Placement & Failover Persistence', () => {
+describe('Workflow DAG Step Placement & Failover Persistence', () => {
   test('persists executedOnNodeId and fencingToken to mod_workflow_step_runs and reloads cleanly from SQLite', async () => {
     const db = new Database(':memory:');
     try {

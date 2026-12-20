@@ -1,7 +1,7 @@
 import type { ModuleManifest } from '@goodvibes/contracts';
 
 /**
- * Static lightweight manifests for all 35 opt-in daemon modules.
+ * Static lightweight manifests for all 37 opt-in daemon modules.
  * Keeping manifests completely decoupled from runtime module imports allows
  * `modules.list` and daemon startup to advertise the full catalog with zero
  * eager module evaluation or SQLite DDL for disabled modules.
@@ -105,6 +105,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
       'skills.discover', 'skills.discoverRoots', 'skills.list', 'skills.read', 'skills.upsert',
       'skills.governance', 'skills.readiness', 'skills.delete', 'skills.availableIndex',
       'skills.matchTriggers', 'skills.ledger', 'skills.rollback', 'skills.bundles.record', 'skills.bundles.list',
+      'skills.proposals.list', 'skills.promoteProposal', 'skills.rejectProposal',
     ],
   },
   'mod-templates': {
@@ -159,8 +160,8 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     capabilities: [
       'voice.providers', 'voice.synthesize', 'voice.transcribe', 'voice.capture.backends',
       'voice.capture.noiseSuppressionSupport', 'voice.capture.diagnoseFailure', 'voice.capture.start',
-      'voice.capture.stop', 'voice.capture.cancel', 'voice.spoken.stripMarkdown', 'voice.spoken.start',
-      'voice.spoken.push', 'voice.spoken.interrupt', 'voice.spoken.finish',
+      'voice.capture.stop', 'voice.capture.cancel', 'voice.capture.status', 'voice.spoken.stripMarkdown', 'voice.spoken.start',
+      'voice.spoken.push', 'voice.spoken.interrupt', 'voice.spoken.finish', 'voice.spoken.status',
     ],
   },
   'mod-payments': {
@@ -229,6 +230,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
       'channels.slack.stopSocket', 'channels.slack.verifyWebhook', 'channels.discord.startGateway',
       'channels.discord.stopGateway', 'channels.ntfy.startSubscriber', 'channels.ntfy.stopSubscriber',
       'channels.whatsapp.verifyChallenge', 'channels.whatsapp.ingestWebhook',
+      'channels.extended.configure', 'channels.teams.verifyWebhook', 'channels.mattermost.verifyWebhook',
     ],
   },
   'mod-owner-profile': {
@@ -310,7 +312,8 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     capabilities: [
       'remote.pairingQr', 'remote.createPairingCode', 'remote.redeemPairingCode', 'remote.listDevices',
       'remote.renameDevice', 'remote.verifyDeviceToken', 'remote.revokeDevice', 'remote.vapidKey',
-      'remote.registerPush', 'remote.unregisterPush', 'remote.dispatchPush', 'relay.identity.get',
+      'remote.registerPush', 'remote.unregisterPush', 'remote.dispatchPush',
+      'remote.push.configureApns', 'remote.push.configureFcm', 'relay.identity.get',
       'relay.identity.rotate', 'relay.pairing.mint', 'relay.codes.list', 'relay.codes.revoke',
       'relay.reachability.status', 'relay.reachability.probe', 'stepup.registration.begin',
       'stepup.registration.complete', 'stepup.credentials.register', 'stepup.credentials.list',
@@ -336,6 +339,22 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     kind: 'forge',
     description: 'Forgejo and Gitea pull requests, commit status checks, and issues via REST API v1',
     capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.checks.get', 'forgejo.issues.list'],
+  },
+  'forge-bitbucket': {
+    id: 'forge-bitbucket',
+    name: 'Bitbucket Forge',
+    version: '4.0.0',
+    kind: 'forge',
+    description: 'Bitbucket Cloud/Server pull requests, issues, and HMAC-SHA256 webhook verification via REST API 2.0',
+    capabilities: ['bitbucket.prs.list', 'bitbucket.prs.create', 'bitbucket.issues.list', 'bitbucket.webhooks.verify', 'bitbucket.configure'],
+  },
+  'forge-azure-devops': {
+    id: 'forge-azure-devops',
+    name: 'Azure DevOps Forge',
+    version: '4.0.0',
+    kind: 'forge',
+    description: 'Azure DevOps pull requests, work items, and webhook signature verification via REST API 7.1',
+    capabilities: ['azdo.prs.list', 'azdo.prs.create', 'azdo.workItems.list', 'azdo.webhooks.verify', 'azdo.configure'],
   },
   'tracker-linear': {
     id: 'tracker-linear',
@@ -373,6 +392,8 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
       'contracts.tasks.update', 'contracts.attempts.add', 'contracts.attempts.pickWinner',
       'contracts.attempts.judgeBestOfN', 'contracts.verifyAttempt', 'contracts.judgeDeliverable',
       'contracts.judgeGroup', 'contracts.verifyCitations', 'contracts.verifyExecutionProof',
+      'kanban.cards.list', 'kanban.cards.create', 'kanban.cards.move',
+      'kanban.cards.claim', 'kanban.cards.release', 'kanban.triage.ingest',
     ],
   },
   'mod-power': {

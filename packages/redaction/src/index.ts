@@ -1039,9 +1039,22 @@ function applyExportIdentityRedaction(text: string, ctx: ExportRedactionContext)
     const home = ctx.homeDirectory.replace(/[\\/]+$/, '');
     const sep = Math.max(home.lastIndexOf('/'), home.lastIndexOf('\\'));
     if (sep >= 0 && sep < home.length - 1) {
-      const replacement = `${home.slice(0, sep + 1)}[REDACTED]`;
-      // Case-insensitive match (macOS/Windows paths) without mangling sibling dirs like `/home/alice.old`
-      out = out.replace(new RegExp(`${escapeRegExp(home)}(?![\\p{L}\\p{N}_.-])`, 'giu'), () => replacement);
+      const variants: Array<readonly [string, string]> = [
+        [home, `${home.slice(0, sep + 1)}[REDACTED]`],
+      ];
+      if (home.includes('\\')) {
+        const jsonEscaped = home.replace(/\\/g, '\\\\');
+        const jsonPrefix = home.slice(0, sep + 1).replace(/\\/g, '\\\\');
+        variants.push([jsonEscaped, `${jsonPrefix}[REDACTED]`]);
+        const forward = home.replace(/\\/g, '/');
+        const fwdSep = forward.lastIndexOf('/');
+        variants.push([forward, `${forward.slice(0, fwdSep + 1)}[REDACTED]`]);
+      }
+      variants.sort((a, b) => b[0].length - a[0].length);
+      for (const [needle, replacement] of variants) {
+        // Case-insensitive match (macOS/Windows paths) without mangling sibling dirs like `/home/alice.old`
+        out = out.replace(new RegExp(`${escapeRegExp(needle)}(?![\\p{L}\\p{N}_.-])`, 'giu'), () => replacement);
+      }
     }
   }
   if (ctx.userName && ctx.userName.trim().length > 0) {

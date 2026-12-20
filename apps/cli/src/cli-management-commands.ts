@@ -61,7 +61,7 @@ export interface DoctorDbDiagnostics {
 
 /**
  * Inspect `goodvibes.db` strictly read-only (`{ readonly: true }` + `PRAGMA query_only = ON`)
- * without ever mutating the database, bumping `runtime_epoch`, or running migrations (`WL-P4-C1-BR1`, `WL-P4-C2-02`).
+ * without ever mutating the database, bumping `runtime_epoch`, or running migrations.
  */
 export function readOfflineDbDiagnosticsReadOnly(dataDir: string): DoctorDbDiagnostics {
   const dbPath = join(dataDir, 'goodvibes.db');
@@ -348,13 +348,8 @@ export async function handleDoctorCommand(input: {
         connectedLiveDaemon = true;
         const res = await rpcClient.call<{
           readonly rules?: readonly unknown[];
-          readonly hooks?: readonly unknown[];
         }>('hooks.list', {});
-        hookCount = Array.isArray(res?.rules)
-          ? res.rules.length
-          : Array.isArray(res?.hooks)
-            ? res.hooks.length
-            : 0;
+        hookCount = Array.isArray(res?.rules) ? res.rules.length : 0;
       } catch {
         // If live daemon responded with an error (e.g. mod-hooks not enabled), keep hookCount = 0
         // without opening raw SQLite while the daemon owns the DB.

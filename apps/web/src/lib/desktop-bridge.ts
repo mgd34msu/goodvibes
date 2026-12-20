@@ -809,6 +809,34 @@ export async function listDesktopHosts(): Promise<DesktopHostsStore | null> {
   }
 }
 
+export async function saveDesktopHost(host: DesktopHostProfile): Promise<DesktopHostsStore | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await invokeTauri<DesktopHostsStore>('save_desktop_host', {
+      host: {
+        id: host.id,
+        label: host.label,
+        url: host.url,
+        relay_url: host.relayUrl ?? host.relay_url ?? null,
+        route_tier: host.routeTier ?? host.route_tier ?? 'local',
+        is_default: host.isDefault ?? host.is_default ?? false,
+      },
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function switchDesktopHost(hostId: string): Promise<DesktopHostProfile | null> {
+  const cleanId = hostId.trim();
+  if (!cleanId || !isTauriDesktop()) return null;
+  try {
+    return await invokeTauri<DesktopHostProfile>('switch_desktop_host', { hostId: cleanId });
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Wait for the local Tauri desktop daemon to become discoverable.
  * Resolves immediately on `goodvibes:daemon-ready` or `goodvibes:daemon-boot-error` push events,

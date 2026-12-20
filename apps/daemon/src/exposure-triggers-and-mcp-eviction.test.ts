@@ -89,7 +89,7 @@ describe('regressions', () => {
       },
     });
 
-    // Phase 1: Seed project, sessions, trigger rules (both session-spawning & grant-backed), and persisted untrusted exposures
+    // Step 1: Seed project, sessions, trigger rules (both session-spawning & grant-backed), and persisted untrusted exposures
     let daemon1 = await startDaemon({
       port: 0,
       host: '127.0.0.1',
@@ -151,7 +151,7 @@ describe('regressions', () => {
       await daemon1.stop();
     }
 
-    // Phase 2: Restart daemon so ExposureTracker hydrates all 4 persisted exposures cleanly from SQLite
+    // Step 2: Restart daemon so ExposureTracker hydrates all 4 persisted exposures cleanly from SQLite
     const daemon2 = await startDaemon({
       port: 0,
       host: '127.0.0.1',
@@ -436,8 +436,11 @@ describe('regressions', () => {
       expect(extStopCount).toBe(0);
       expect(nativeStartCount).toBe(1);
       expect(nativeStopCount).toBe(0);
-      expect(extStartMcpSnapshots[0]?.some((m) => m.id === 'ext-mcp')).toBe(true);
-      expect(extStartMcpSnapshots[0]?.find((m) => m.id === 'ext-mcp')?.headers?.['X-Ext-Auth']).toBe('synthetic-ext-mcp-header-val');
+      const extSpec = extStartMcpSnapshots[0]?.find((m) => m.id === 'ext-mcp');
+      expect(extSpec).toBeDefined();
+      expect(extSpec?.url).toContain('/mcp/up/ext-mcp');
+      expect(extSpec?.headers?.['Authorization']).toMatch(/^Bearer gv_mcpgw_/);
+      expect(extSpec?.headers?.['X-Ext-Auth']).toBeUndefined();
 
       // Remove ext-mcp -> MUST immediately evict & stop external DriverSession (leaving native untouched)
       const rem1 = await callRpc<{ removed: boolean }>(daemon.url, daemon.token, 'mcp.servers.remove', { id: 'ext-mcp' });

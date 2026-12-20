@@ -973,4 +973,29 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(redSingle).not.toContain(pw);
     expect(redSingle).not.toContain('739');
   });
+
+  test('redactExportText redacts Windows homeDirectory across raw, JSON-escaped, and forward-slash forms', () => {
+    const jsonLog = JSON.stringify({
+      cwd: 'C:\\Users\\alice\\repo',
+      unixLike: 'C:/Users/alice/repo/src/index.ts',
+      mixedCase: 'c:\\users\\ALICE\\notes.txt',
+      sibling: 'C:\\Users\\alice.old\\keep.txt',
+    });
+    const rawLine = 'Error at C:\\Users\\alice\\repo\\app.ts and C:/Users/alice/repo/lib.ts';
+
+    const redJson = redactExportText(jsonLog, { homeDirectory: 'C:\\Users\\alice' });
+    expect(redJson).not.toContain('alice\\repo');
+    expect(redJson).not.toContain('alice\\\\repo');
+    expect(redJson).not.toContain('alice/repo');
+    expect(redJson).not.toContain('ALICE');
+    const parsed = JSON.parse(redJson) as Record<string, string>;
+    expect(parsed['cwd']).toBe('C:\\Users\\[REDACTED]\\repo');
+    expect(parsed['unixLike']).toBe('C:/Users/[REDACTED]/repo/src/index.ts');
+    expect(parsed['mixedCase']).toBe('C:\\Users\\[REDACTED]\\notes.txt');
+    // Sibling username dir (alice.old) is not mangled
+    expect(parsed['sibling']).toBe('C:\\Users\\alice.old\\keep.txt');
+
+    const redRaw = redactExportText(rawLine, { homeDirectory: 'C:\\Users\\alice' });
+    expect(redRaw).toBe('Error at C:\\Users\\[REDACTED]\\repo\\app.ts and C:/Users/[REDACTED]/repo/lib.ts');
+  });
 });

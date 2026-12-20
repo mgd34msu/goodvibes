@@ -416,7 +416,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
     }
   });
 
-  test('F13, F31, F26, F27 & D1-52: fleet principal filtering, multi-approval attention, delegated/handoff secret redaction, session RPC sanitization, and dead-letter redaction', async () => {
+  test('fleet principal filtering, multi-approval attention, delegated/handoff secret redaction, session RPC sanitization, and dead-letter redaction', async () => {
     const dir = makeTempDir('gv-c10-f13-f27-');
     const ws = join(dir, 'ws');
     const wt = join(ws, 'wt-secret');
@@ -626,7 +626,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       const afterSecondResolve = daemon.fleet.getProcessNode(`session:${ownerSess.id}`);
       expect(afterSecondResolve?.needsAttention).toBeUndefined();
 
-      // D1-52: daemon.outbox.deadLetters applies dynamic vault secret redaction
+      // daemon.outbox.deadLetters applies dynamic vault secret redaction
       const dlqId = daemon.sink.enqueueOutboxEffect({
         kind: 'custom_test_effect',
         payload: { secretField: `leaked ${vaultSecret}` },

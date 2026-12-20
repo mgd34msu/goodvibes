@@ -3174,7 +3174,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
     }
   });
 
-  test('Wave 4A: secondary indexes, conditional FTS5 rebuild, filtered vec0 KNN + batched hydration, and semanticRetrievalAvailable', async () => {
+  test('secondary indexes, conditional FTS5 rebuild, filtered vec0 KNN + batched hydration, and semanticRetrievalAvailable', async () => {
     // 1. Secondary indexes exist & re-opening an already-synced DB performs ZERO writes (no unconditional FTS5 rebuild)
     const db = new Database(':memory:');
     try {
@@ -3315,7 +3315,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
     }
   });
 
-  test('Wave 4A: 1-hop knowledge graph traversal in hybridSearch and buildPacket respects space filters and taint boundaries', async () => {
+  test('1-hop knowledge graph traversal in hybridSearch and buildPacket respects space filters and taint boundaries', async () => {
     const db = new Database(':memory:');
     try {
       const store = new KnowledgeGraphStore(db);
@@ -3434,18 +3434,18 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
     }
   });
 
-  test('Wave 4A: turn-injection runs contentRankBattery concurrently, falls back on deadline, includes active session memories, and returns structured provenance', async () => {
+  test('turn-injection runs contentRankBattery concurrently, falls back on deadline, includes active session memories, and returns structured provenance', async () => {
     const db = new Database(':memory:');
     try {
       const store = new KnowledgeGraphStore(db);
       const seedNode = store.upsertNode({
-        space: 'project:wave4',
+        space: 'project:ranktest',
         slug: 'telemetry-bus',
         title: 'Telemetry Bus',
         body: 'Streams diagnostic zeppelin spans across workers.',
       });
       const linkedNode = store.upsertNode({
-        space: 'project:wave4',
+        space: 'project:ranktest',
         slug: 'histogram-aggregator',
         title: 'Histogram Aggregator',
         body: 'Collects latency buckets and flushes OTLP batches.',
@@ -3521,7 +3521,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
           record: {
             id: 'mem_sess_active',
             scope: 'session' as const,
-            scopeId: 'sess_wave4_active',
+            scopeId: 'sess_ranktest_active',
             title: 'Active Session Scratchpad',
             content: 'Active session note about zeppelin span latency.',
             cls: 'fact',
@@ -3549,7 +3549,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
           record: {
             id: `mem_proj_${i}`,
             scope: 'project' as const,
-            scopeId: 'wave4',
+            scopeId: 'ranktest',
             title: `Project Zeppelin Note ${i}`,
             content: `Project note ${i} covering zeppelin instrumentation.`,
             cls: 'fact',
@@ -3562,10 +3562,10 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
 
       const history = new TurnInjectionHistory();
       const injectionPromise = buildTurnKnowledgeInjection({
-        sessionId: 'sess_wave4_active',
+        sessionId: 'sess_ranktest_active',
         turnId: 'turn_w4a_1',
         query: 'Inspect zeppelin spans telemetry',
-        projectId: 'wave4',
+        projectId: 'ranktest',
         knowledgeStore: store,
         judgmentPort: concurrentPort,
         history,
@@ -3596,12 +3596,12 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       // Structured provenance returned cleanly on both result and history record
       expect(res.renderedBlock).toBe(res.promptBlock);
       expect(res.renderedBlock).toContain('mem_sess_active');
-      expect(res.injectedMemories.some((m) => m.id === 'mem_sess_active' && m.scope === 'session' && m.scopeId === 'sess_wave4_active')).toBe(true);
+      expect(res.injectedMemories.some((m) => m.id === 'mem_sess_active' && m.scope === 'session' && m.scopeId === 'sess_ranktest_active')).toBe(true);
       expect(res.injectedNodes.some((n) => n.id === seedNode.id)).toBe(true);
       const linkedProv = res.injectedNodes.find((n) => n.id === linkedNode.id);
       expect(linkedProv?.viaEdge?.relation).toBe('exports_to');
 
-      const storedHistory = history.list('sess_wave4_active');
+      const storedHistory = history.list('sess_ranktest_active');
       expect(storedHistory).toHaveLength(1);
       expect(storedHistory[0]!.injectedMemories.length).toBe(res.injectedMemories.length);
       expect(storedHistory[0]!.injectedNodes.length).toBe(res.injectedNodes.length);
@@ -3636,10 +3636,10 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       };
 
       const fallbackRes = await buildTurnKnowledgeInjection({
-        sessionId: 'sess_wave4_active',
+        sessionId: 'sess_ranktest_active',
         turnId: 'turn_w4a_2',
         query: 'Inspect zeppelin spans telemetry',
-        projectId: 'wave4',
+        projectId: 'ranktest',
         maxTotalRankMs: 0,
         knowledgeStore: store,
         judgmentPort: slowPort,

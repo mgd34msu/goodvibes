@@ -108,7 +108,7 @@ function extractCookieValue(setCookieHeaders: readonly string[], name: string): 
   return null;
 }
 
-describe('Phase 5: Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Cluster Bridges', () => {
+describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Cluster Bridges', () => {
   const daemons: RunningDaemon[] = [];
   const tempDirs: string[] = [];
   const servers: Array<{ stop: (closeActive?: boolean) => void }> = [];
@@ -159,13 +159,13 @@ describe('Phase 5: Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff 
     expect(toPrincipalIdempotencyScope(guestView)).toBe('guest:share_1:session:sess_a');
     expect(toPrincipalIdempotencyScope(userViewer)).toBe('user:u_view');
 
-    // Preview tunnel strictly blocks guests, viewers, and participants
+    // Preview tunnel strictly blocks guests, viewers, participants, and non-admin editors
     expect(hasPreviewTunnelScope(owner)).toBe(true);
     expect(hasPreviewTunnelScope(guestView)).toBe(false);
     expect(hasPreviewTunnelScope(guestParticipate)).toBe(false);
     expect(hasPreviewTunnelScope(userViewer)).toBe(false);
     expect(hasPreviewTunnelScope(userParticipant)).toBe(false);
-    expect(hasPreviewTunnelScope(userEditor)).toBe(true);
+    expect(hasPreviewTunnelScope(userEditor)).toBe(false);
     expect(hasPreviewTunnelScope(userAdmin)).toBe(true);
 
     // Guest RBAC matrix

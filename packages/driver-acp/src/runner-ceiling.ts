@@ -71,6 +71,7 @@ export interface AcpRunnerCeilingTask {
   readonly tools?: readonly string[] | undefined;
   readonly writeScope?: readonly string[] | undefined;
   readonly workingDirectory: string;
+  readonly workingDirectories?: readonly string[] | undefined;
 }
 
 export interface AcpToolCallCeilingInput {
@@ -291,10 +292,12 @@ export function runnerCeilingRefusal(
 ): string | null {
   const hasToolsCeiling = Boolean(task.tools && task.tools.length > 0);
   const hasWriteScopeCeiling = Boolean(task.writeScope && task.writeScope.length > 0);
-  if ((hasToolsCeiling || hasWriteScopeCeiling) && toolCall.rawInput !== undefined && !isPlainObject(toolCall.rawInput)) {
+  const hasWorkingDirsCeiling = Boolean(task.workingDirectories && task.workingDirectories.length > 0);
+  const hasPathCeiling = hasWriteScopeCeiling || hasWorkingDirsCeiling;
+  if ((hasToolsCeiling || hasPathCeiling) && toolCall.rawInput !== undefined && !isPlainObject(toolCall.rawInput)) {
     return 'ACP runner ceiling failed closed: toolCall.rawInput must be a plain object';
   }
-  if ((hasToolsCeiling || hasWriteScopeCeiling) && exceedsRawInputNestingDepth(toolCall.rawInput)) {
+  if ((hasToolsCeiling || hasPathCeiling) && exceedsRawInputNestingDepth(toolCall.rawInput)) {
     return 'ACP runner ceiling failed closed: toolCall.rawInput nesting depth exceeded';
   }
   const rawKind = (toolCall.kind ?? '').trim().toLowerCase();
@@ -330,27 +333,63 @@ export function runnerCeilingRefusal(
     }
   }
 
-  // 2. Write scope ceiling
-  if (!hasWriteScopeCeiling) {
+  // 2. Write scope / multi-root workingDirectories ceiling
+  if (!hasPathCeiling) {
     return null;
   }
 
-  const canonicalRoots: string[] = [];
-  for (const scopeEntry of task.writeScope!) {
-    const parsedRoot = parseCeilingPath(scopeEntry, task.workingDirectory);
-    if (!parsedRoot.ok) {
-      return `ACP runner ceiling failed closed: invalid writeScope root (${parsedRoot.reason})`;
+  const canonicalWorkingDirs: string[] = [];
+  if (hasWorkingDirsCeiling) {
+    const primaryParsed = parseCeilingPath(task.workingDirectory, task.workingDirectory);
+    if (!primaryParsed.ok) {
+      return `ACP runner ceiling failed closed: invalid workingDirectory (${primaryParsed.reason})`;
     }
-    canonicalRoots.push(parsedRoot.resolved);
+    canonicalWorkingDirs.push(primaryParsed.resolved);
+    for (const dirEntry of task.workingDirectories!) {
+      const parsedDir = parseCeilingPath(dirEntry, task.workingDirectory);
+      if (!parsedDir.ok) {
+        return `ACP runner ceiling failed closed: invalid workingDirectories entry (${parsedDir.reason})`;
+      }
+      if (!canonicalWorkingDirs.includes(parsedDir.resolved)) {
+        canonicalWorkingDirs.push(parsedDir.resolved);
+      }
+    }
+  }
+
+  const canonicalRoots: string[] = [];
+  if (hasWriteScopeCeiling) {
+    for (const scopeEntry of task.writeScope!) {
+      const parsedRoot = parseCeilingPath(scopeEntry, task.workingDirectory);
+      if (!parsedRoot.ok) {
+        return `ACP runner ceiling failed closed: invalid writeScope root (${parsedRoot.reason})`;
+      }
+      canonicalRoots.push(parsedRoot.resolved);
+    }
+  } else {
+    canonicalRoots.push(...canonicalWorkingDirs);
   }
 
   // Arbitrary execution (declared or smuggled command) or unknown kinds can write anywhere -> unconditionally refused under writeScope
   if (
-    carriesCommandPayload
-    || rawKind === 'execute'
-    || !Object.hasOwn(ACP_KIND_TOOLS, rawKind)
+    hasWriteScopeCeiling
+    && (
+      carriesCommandPayload
+      || rawKind === 'execute'
+      || !Object.hasOwn(ACP_KIND_TOOLS, rawKind)
+    )
   ) {
     return `ACP runner ceiling refused "${carriesCommandPayload ? `${toolCall.kind ?? 'unknown'} (contains shell command)` : (toolCall.kind ?? 'unknown')}" under active writeScope (arbitrary execution cannot be write-scoped)`;
+  }
+
+  // When only workingDirectories (no explicit writeScope) is active, execute without write payload is unaffected
+  if (
+    !hasWriteScopeCeiling
+    && !carriesWritePayload
+    && rawKind !== 'edit'
+    && rawKind !== 'delete'
+    && rawKind !== 'move'
+  ) {
+    return null;
   }
 
   // Read-only / non-writing kinds (without shell command or write payloads) are unaffected by writeScope
@@ -362,9 +401,12 @@ export function runnerCeilingRefusal(
   }
 
   // For edit | delete | move: collect and verify ALL target paths across ALL declared base directories
-  // (`task.workingDirectory` + EVERY `working_dir` / `cwd` / `workingDirectory` in `rawInput`)!
+  // (`task.workingDirectory` + `task.workingDirectories` + EVERY `working_dir` / `cwd` / `workingDirectory` in `rawInput`)!
   const extractedPaths: Array<{ readonly raw: string; readonly baseDir: string }> = [];
-  const allBaseDirs: string[] = [task.workingDirectory];
+  const initialBaseDirs: string[] = hasWorkingDirsCeiling
+    ? [...canonicalWorkingDirs]
+    : [task.workingDirectory];
+  const allBaseDirs: string[] = [...initialBaseDirs];
   const rawLocationEntries: string[] = [];
   const MAX_CEILING_BASE_DIRS = 32;
   const MAX_CEILING_PATH_RESOLUTIONS = 256;
@@ -750,23 +792,24 @@ export function runnerCeilingRefusal(
       return { err: null, count };
     };
 
-    const rawRes = inspectObject(toolCall.rawInput, [task.workingDirectory], 0);
+    const rawRes = inspectObject(toolCall.rawInput, initialBaseDirs, 0);
     if (rawRes.err) return rawRes.err;
   }
 
-  // Resolve EVERY `toolCall.locations` entry against EVERY collected baseDir (task.workingDirectory + all rawInput working_dir/cwd)!
+  // Resolve EVERY `toolCall.locations` entry against EVERY collected baseDir (task.workingDirectory + workingDirectories + all rawInput working_dir/cwd)!
   for (const locRaw of rawLocationEntries) {
     for (const baseDir of allBaseDirs) {
       extractedPaths.push({ raw: locRaw, baseDir });
     }
   }
 
+  const scopeLabel = hasWriteScopeCeiling ? 'writeScope' : 'workingDirectories';
   if (extractedPaths.length === 0) {
     const writeKindLabel =
       rawKind === 'edit' || rawKind === 'delete' || rawKind === 'move'
         ? rawKind
         : `${rawKind || 'unknown'} (contains write payload)`;
-    return `ACP runner ceiling failed closed: "${writeKindLabel}" tool call named zero target paths under writeScope`;
+    return `ACP runner ceiling failed closed: "${writeKindLabel}" tool call named zero target paths under ${scopeLabel}`;
   }
 
   for (const entry of extractedPaths) {
@@ -775,7 +818,7 @@ export function runnerCeilingRefusal(
       return `ACP runner ceiling failed closed: ${parsed.reason}`;
     }
     if (!withinAnyRoot(parsed.resolved, canonicalRoots)) {
-      return `ACP runner ceiling refused "${entry.raw}" (resolved "${parsed.resolved}"): outside writeScope [${canonicalRoots.join(', ')}]`;
+      return `ACP runner ceiling refused "${entry.raw}" (resolved "${parsed.resolved}"): outside ${scopeLabel} [${canonicalRoots.join(', ')}]`;
     }
   }
 

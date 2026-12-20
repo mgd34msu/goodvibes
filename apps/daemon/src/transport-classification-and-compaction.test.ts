@@ -431,7 +431,7 @@ describe('regressions', () => {
     );
 
     try {
-      // Phase 1: Seed persisted HTTP & stdio servers with secrets on daemon1, then stop
+      // Step 1: Seed persisted HTTP & stdio servers with secrets on daemon1, then stop
       const d1 = await startDaemon({ host: '127.0.0.1', port: 0, dataDir, dbPath });
       try {
         const addHttp = await callRpc(d1.url, d1.token, 'mcp.servers.add', {
@@ -454,7 +454,7 @@ describe('regressions', () => {
         await d1.stop();
       }
 
-      // Phase 2: Take the SAME endpoints temporarily offline so daemon2 starts with them persisted-but-offline
+      // Step 2: Take the SAME endpoints temporarily offline so daemon2 starts with them persisted-but-offline
       // (preserving exact persisted URL/command so `targetChangedOnReplace` stays false on reconnect)
       mcpHttpOnline = false;
       writeFileSync(stdioOfflineFlagPath, 'offline', 'utf8');
@@ -496,7 +496,7 @@ describe('regressions', () => {
         await d2.stop();
       }
 
-      // Phase 3: Boot daemon3 with both endpoints offline again — test explicit empty headers/env clearing, offline remove, and malformed ID 400
+      // Step 3: Boot daemon3 with both endpoints offline again — test explicit empty headers/env clearing, offline remove, and malformed ID 400
       mcpHttpOnline = false;
       writeFileSync(stdioOfflineFlagPath, 'offline', 'utf8');
       observedAuthHeaders.length = 0;

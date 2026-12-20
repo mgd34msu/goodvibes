@@ -9,6 +9,7 @@ import {
 } from '@goodvibes/mod-remote-access';
 import {
   authorizePrincipalSessionScope,
+  isOwnerPrincipal,
   isPeerPrincipal,
   isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
@@ -348,6 +349,24 @@ export function createBunWebsocketHandler(
         ws.data.refreshAuthCache?.(liveNow);
         return null;
       };
+      const isRoomAllowedForPrincipal = (roomId: string, p: AuthPrincipal): boolean => {
+        if (p.kind !== 'user' || p.workspaceIds === undefined) return true;
+        try {
+          const row = sink.db
+            .query<{ project_id: string | null }, [string]>('SELECT project_id FROM rooms WHERE id = ?')
+            .get(roomId);
+          if (!row) return false;
+          if (row.project_id && p.workspaceIds.includes(row.project_id)) return true;
+          const part = sink.db
+            .query<{ id: string }, [string, string]>(
+              'SELECT id FROM room_participants WHERE room_id = ? AND principal_id = ? LIMIT 1',
+            )
+            .get(roomId, toPrincipalKey(p));
+          return Boolean(part);
+        } catch {
+          return false;
+        }
+      };
       ws.data.handlers = live.hub!.attach({
         send: (frame) => {
           const liveWsPrincipal = revalidateWsPrincipal();
@@ -355,17 +374,14 @@ export function createBunWebsocketHandler(
             return false;
           }
           let outFrame: unknown = frame;
-          if (
-            isPeerPrincipal(liveWsPrincipal)
-            || isRestrictedDevicePrincipal(liveWsPrincipal)
-            || isSessionScopedPrincipal(liveWsPrincipal)
-          ) {
-            if (frame.kind === 'event') {
+          if (frame.kind === 'event') {
+            if (!isOwnerPrincipal(liveWsPrincipal) || isSessionScopedPrincipal(liveWsPrincipal)) {
               const sanitizedEnv = sanitizeEventEnvelopeForPrincipal(
                 frame.envelope,
                 liveWsPrincipal,
                 undefined,
                 (sid) => sink.getSession(sid)?.projectId,
+                isRoomAllowedForPrincipal,
               );
               if (!sanitizedEnv) {
                 return true;
@@ -373,29 +389,25 @@ export function createBunWebsocketHandler(
               outFrame = sanitizedEnv === frame.envelope
                 ? frame
                 : { ...frame, envelope: sanitizedEnv };
-            } else if (frame.kind === 'snapshot') {
-              outFrame = {
-                ...frame,
-                snapshot: sanitizeSnapshotForPrincipal(frame.snapshot, liveWsPrincipal),
-              };
             }
+          } else if (frame.kind === 'snapshot') {
+            outFrame = {
+              ...frame,
+              snapshot: sanitizeSnapshotForPrincipal(frame.snapshot, liveWsPrincipal),
+            };
           }
           const payload = ws.data.compactWire === true ? compactWireIds(outFrame) : outFrame;
           outbox.send(JSON.stringify(payload));
           return true;
         },
-        ...(!peerWs && !isRestrictedDevicePrincipal(principal) && !isSessionScopedPrincipal(principal) && ws.data.compactWire !== true
+        ...(isOwnerPrincipal(principal) && !isSessionScopedPrincipal(principal) && ws.data.compactWire !== true
           ? {
               sendRaw: (serialized: string) => {
                 const liveRawNow = revalidateWsPrincipal();
                 if (!liveRawNow) {
                   return false;
                 }
-                if (
-                  isPeerPrincipal(liveRawNow)
-                  || isRestrictedDevicePrincipal(liveRawNow)
-                  || isSessionScopedPrincipal(liveRawNow)
-                ) {
+                if (!isOwnerPrincipal(liveRawNow) || isSessionScopedPrincipal(liveRawNow)) {
                   detachAndClose(4001, 'Principal scope narrowed');
                   return false;
                 }
@@ -661,7 +673,25 @@ export function createBunWebsocketHandler(
           : ws.data.isRelayed === true
             ? (ws.data.transport === 'paired-channel' ? 'paired-channel' : 'remote-unpaired')
             : (ws.data.transport ?? 'remote-unpaired');
-      const raw = typeof message === 'string' ? message : Buffer.from(message).toString('utf8');
+      let raw = typeof message === 'string' ? message : Buffer.from(message).toString('utf8');
+      if (raw.includes('secretPrompt.') && raw.includes('idempotencyKey')) {
+        try {
+          const parsedFrame = JSON.parse(raw) as Record<string, unknown>;
+          if (
+            parsedFrame
+            && typeof parsedFrame === 'object'
+            && !Array.isArray(parsedFrame)
+            && parsedFrame['kind'] === 'rpc'
+            && (parsedFrame['method'] === 'secretPrompt.submit' || parsedFrame['method'] === 'secretPrompt.cancel')
+            && 'idempotencyKey' in parsedFrame
+          ) {
+            const { idempotencyKey: _strippedIdem, ...restFrame } = parsedFrame;
+            raw = JSON.stringify(restFrame);
+          }
+        } catch {
+          // Malformed JSON will be rejected downstream by KernelWsHub
+        }
+      }
       const isSubscribeFrame = raw.includes('"subscribe"') && (() => {
         try {
           const parsed = JSON.parse(raw) as { kind?: unknown };

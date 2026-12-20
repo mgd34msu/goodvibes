@@ -522,11 +522,15 @@ export class OidcSsoService {
   } {
     const rawValues = new Set<string>();
     const preferredClaim = this.config.roleClaim?.trim();
-    if (preferredClaim) {
+    if (preferredClaim && Object.prototype.hasOwnProperty.call(claims, preferredClaim)) {
       for (const item of extractStringList(claims[preferredClaim])) rawValues.add(item);
     }
-    for (const item of extractStringList(claims['groups'])) rawValues.add(item);
-    for (const item of extractStringList(claims['roles'])) rawValues.add(item);
+    if (Object.prototype.hasOwnProperty.call(claims, 'groups')) {
+      for (const item of extractStringList(claims['groups'])) rawValues.add(item);
+    }
+    if (Object.prototype.hasOwnProperty.call(claims, 'roles')) {
+      for (const item of extractStringList(claims['roles'])) rawValues.add(item);
+    }
     const groups = [...rawValues];
 
     const mapping = this.config.roleMapping;
@@ -535,8 +539,9 @@ export class OidcSsoService {
 
     if (mapping) {
       for (const group of groups) {
+        if (!Object.prototype.hasOwnProperty.call(mapping, group)) continue;
         const mapped = mapping[group];
-        if (!mapped) continue;
+        if (typeof mapped !== 'string' || !Object.prototype.hasOwnProperty.call(ROLE_RANK, mapped)) continue;
         if (!matchedExplicit || ROLE_RANK[mapped] > ROLE_RANK[resolvedRole]) {
           resolvedRole = mapped;
           matchedExplicit = true;

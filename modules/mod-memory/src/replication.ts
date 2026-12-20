@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { redactExportText, type ExportRedactionContext } from '@goodvibes/redaction';
 
 /**
- * Monotonic-Security CRDT Memory Replication (`WL-P5-D1-04`).
+ * Monotonic-Security CRDT Memory Replication.
  *
  * SECURITY & CONSISTENCY INVARIANTS:
  * - Opt-in `'global'` and `'project'` scopes ONLY — private `'session'` memories NEVER replicate
@@ -360,7 +360,7 @@ export function exportReplicableMemories(
   const defaultOrigin = options?.defaultOriginNodeId?.trim() || 'local';
   const scopePlaceholders = allowedScopes.map(() => '?').join(', ');
 
-  const rows = db
+  const rawRows = db
     .query<RawReplicableMemoryRow, (string | number)[]>(`
       SELECT
         id, scope, scope_id, title, content, tags_json, cls, confidence,
@@ -372,13 +372,53 @@ export function exportReplicableMemories(
       ORDER BY lamport_rev ASC, id ASC
       LIMIT ?
     `)
-    .all(...allowedScopes, safeSince, limit);
+    .all(...allowedScopes, safeSince, limit + 1);
+
+  const entriesTruncated = rawRows.length > limit;
+  const rows = entriesTruncated ? rawRows.slice(0, limit) : rawRows;
+
+  const rawTombRows = db
+    .query<
+      { memory_id: string; origin_node_id: string; lamport_rev: number; deleted_at: number },
+      [number, number]
+    >(`
+      SELECT memory_id, origin_node_id, lamport_rev, deleted_at
+      FROM mod_memory_tombstones
+      WHERE lamport_rev > ?
+      ORDER BY lamport_rev ASC, memory_id ASC
+      LIMIT ?
+    `)
+    .all(safeSince, limit + 1);
+
+  const tombstonesTruncated = rawTombRows.length > limit;
+  const tombRows = tombstonesTruncated ? rawTombRows.slice(0, limit) : rawTombRows;
+
+  let entriesMaxRev = safeSince;
+  for (const row of rows) {
+    const rev = Number.isSafeInteger(row.lamport_rev) && row.lamport_rev >= 0 ? row.lamport_rev : 0;
+    if (rev > entriesMaxRev) entriesMaxRev = rev;
+  }
+  let tombstonesMaxRev = safeSince;
+  for (const t of tombRows) {
+    const rev = Number.isSafeInteger(t.lamport_rev) && t.lamport_rev >= 0 ? t.lamport_rev : 0;
+    if (rev > tombstonesMaxRev) tombstonesMaxRev = rev;
+  }
+
+  let watermarkCap: number | undefined;
+  if (entriesTruncated && tombstonesTruncated) {
+    watermarkCap = Math.min(entriesMaxRev, tombstonesMaxRev);
+  } else if (entriesTruncated) {
+    watermarkCap = entriesMaxRev;
+  } else if (tombstonesTruncated) {
+    watermarkCap = tombstonesMaxRev;
+  }
 
   let maxLamportRev = safeSince;
   const entries: ReplicatedMemoryEntry[] = [];
   for (const row of rows) {
     if (row.scope !== 'global' && row.scope !== 'project') continue;
     const rev = Number.isSafeInteger(row.lamport_rev) && row.lamport_rev >= 0 ? row.lamport_rev : 0;
+    if (watermarkCap !== undefined && rev > watermarkCap) continue;
     if (rev > maxLamportRev) maxLamportRev = rev;
 
     const redactedTitle = redactExportText(row.title, redactionCtx).trim();
@@ -420,28 +460,17 @@ export function exportReplicableMemories(
     });
   }
 
-  const tombRows = db
-    .query<
-      { memory_id: string; origin_node_id: string; lamport_rev: number; deleted_at: number },
-      [number, number]
-    >(`
-      SELECT memory_id, origin_node_id, lamport_rev, deleted_at
-      FROM mod_memory_tombstones
-      WHERE lamport_rev > ?
-      ORDER BY lamport_rev ASC, memory_id ASC
-      LIMIT ?
-    `)
-    .all(safeSince, limit);
-
-  const tombstones: ReplicatedMemoryTombstone[] = tombRows.map((t) => {
+  const tombstones: ReplicatedMemoryTombstone[] = [];
+  for (const t of tombRows) {
+    if (watermarkCap !== undefined && t.lamport_rev > watermarkCap) continue;
     if (t.lamport_rev > maxLamportRev) maxLamportRev = t.lamport_rev;
-    return {
+    tombstones.push({
       memoryId: t.memory_id,
       originNodeId: t.origin_node_id,
       lamportRev: t.lamport_rev,
       deletedAt: t.deleted_at,
-    };
-  });
+    });
+  }
 
   return { entries, tombstones, maxLamportRev };
 }

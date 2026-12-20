@@ -5,6 +5,7 @@ export const MOD_SKILLS_OWNED_TABLES = [
   'mod_skill_blobs',
   'mod_skill_ledger',
   'mod_skill_bundles',
+  'mod_skill_proposals',
 ] as const;
 
 export function publishSkillsCatalogEvent(

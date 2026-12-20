@@ -1,4 +1,4 @@
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, statSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { z } from 'zod';
 import {
   AUTONOMY_LEVELS,
@@ -49,6 +49,7 @@ export const ManagedPolicyLimitsSchema = z
     maxAutonomyLevel: z.enum(AUTONOMY_LEVELS).optional(),
     maxPermissionMode: z.enum(PERMISSION_MODES).optional(),
     allowedDrivers: z.array(z.enum(DRIVER_IDS)).optional(),
+    allowedAcpAgents: z.array(z.string().trim().min(1)).optional(),
     allowRemoteAccess: z.boolean().optional(),
     allowLocalBrowser: z.boolean().optional(),
     allowThirdPartyPlugins: z.boolean().optional(),
@@ -61,6 +62,7 @@ export const ManagedPolicySchema = z
     schemaVersion: z.literal(1),
     organization: z.string().trim().min(1),
     supportUrl: z.string().url().optional(),
+    allowedAcpAgents: z.array(z.string().trim().min(1)).optional(),
     limits: ManagedPolicyLimitsSchema.optional(),
     lockedSettings: z.record(z.string(), z.unknown()).optional(),
   })
@@ -403,15 +405,33 @@ export function parseXmlPlist(xml: string, sourcePath?: string): unknown {
 // File Loading & Fail-Closed Validation
 // ---------------------------------------------------------------------------
 
+const POSIX_SYSTEM_MANAGED_POLICY_PATHS: ReadonlySet<string> = new Set([
+  LINUX_MANAGED_POLICY_PATH,
+  MACOS_MANAGED_PLIST_PATH,
+  MACOS_MANAGED_JSON_PATH,
+]);
+
 function readBoundedPolicyFile(
   filePath: string,
   maxBytes: number,
 ): { readonly kind: 'missing' } | { readonly kind: 'ok'; readonly buffer: Buffer } {
-  let isSymlink = false;
   try {
     const lst = lstatSync(filePath);
-    isSymlink = lst.isSymbolicLink();
+    if (lst.isSymbolicLink()) {
+      throw new ManagedPolicyError('READ_FAILED', 'Managed policy path must not be a symbolic link.', filePath);
+    }
+    if (!lst.isFile()) {
+      throw new ManagedPolicyError('NOT_REGULAR_FILE', 'Managed policy path is not a regular file.', filePath);
+    }
+    if (lst.size > maxBytes) {
+      throw new ManagedPolicyError(
+        'FILE_TOO_LARGE',
+        `Managed policy file (${lst.size} bytes) exceeds maximum allowed size (${maxBytes} bytes).`,
+        filePath,
+      );
+    }
   } catch (err) {
+    if (err instanceof ManagedPolicyError) throw err;
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ENOTDIR') {
       return { kind: 'missing' };
@@ -420,41 +440,20 @@ function readBoundedPolicyFile(
     throw new ManagedPolicyError('READ_FAILED', `Failed to lstat managed policy: ${msg}`, filePath);
   }
 
-  try {
-    const st = statSync(filePath);
-    if (!st.isFile()) {
-      throw new ManagedPolicyError('NOT_REGULAR_FILE', 'Managed policy path is not a regular file.', filePath);
-    }
-    if (st.size > maxBytes) {
-      throw new ManagedPolicyError(
-        'FILE_TOO_LARGE',
-        `Managed policy file (${st.size} bytes) exceeds maximum allowed size (${maxBytes} bytes).`,
-        filePath,
-      );
-    }
-  } catch (err) {
-    if (err instanceof ManagedPolicyError) throw err;
-    const code = (err as NodeJS.ErrnoException).code;
-    if (!isSymlink && (code === 'ENOENT' || code === 'ENOTDIR')) {
-      return { kind: 'missing' };
-    }
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new ManagedPolicyError(
-      'READ_FAILED',
-      isSymlink
-        ? `Managed policy path is a dangling or unreadable symlink: ${msg}`
-        : `Failed to stat managed policy: ${msg}`,
-      filePath,
-    );
-  }
-
   let fd: number;
   try {
-    fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+    const openFlags =
+      fsConstants.O_RDONLY
+      | (process.platform !== 'win32' && fsConstants.O_NOFOLLOW !== undefined ? fsConstants.O_NOFOLLOW : 0)
+      | (fsConstants.O_NONBLOCK ?? 0);
+    fd = openSync(filePath, openFlags);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    if (!isSymlink && (code === 'ENOENT' || code === 'ENOTDIR')) {
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
       return { kind: 'missing' };
+    }
+    if (code === 'ELOOP' || code === 'EMLINK') {
+      throw new ManagedPolicyError('READ_FAILED', 'Managed policy path must not be a symbolic link.', filePath);
     }
     const msg = err instanceof Error ? err.message : String(err);
     throw new ManagedPolicyError('READ_FAILED', `Failed to open managed policy: ${msg}`, filePath);
@@ -464,6 +463,25 @@ function readBoundedPolicyFile(
     const fst = fstatSync(fd);
     if (!fst.isFile()) {
       throw new ManagedPolicyError('NOT_REGULAR_FILE', 'Managed policy path is not a regular file.', filePath);
+    }
+    if (process.platform !== 'win32') {
+      if ((fst.mode & 0o002) !== 0) {
+        throw new ManagedPolicyError('READ_FAILED', 'Managed policy file must not be world-writable.', filePath);
+      }
+      if (POSIX_SYSTEM_MANAGED_POLICY_PATHS.has(filePath) && fst.uid !== 0) {
+        throw new ManagedPolicyError(
+          'READ_FAILED',
+          `System managed policy file "${filePath}" must be owned by root (uid 0), got uid ${fst.uid}.`,
+          filePath,
+        );
+      }
+    }
+    if (fst.size > maxBytes) {
+      throw new ManagedPolicyError(
+        'FILE_TOO_LARGE',
+        `Managed policy file (${fst.size} bytes) exceeds maximum allowed size (${maxBytes} bytes).`,
+        filePath,
+      );
     }
     const buf = Buffer.allocUnsafe(maxBytes + 1);
     let total = 0;
@@ -683,4 +701,26 @@ export function isDriverAllowedByManagedPolicy(
   const allowed = policy?.limits?.allowedDrivers;
   if (!allowed) return true;
   return allowed.includes(driverId);
+}
+
+/**
+ * Check whether an ACP agent ID is permitted by `policy.allowedAcpAgents` and/or
+ * `policy.limits.allowedAcpAgents` (intersects both when both are set; returns `true`
+ * if neither restricts ACP agents; fails closed on empty agent ID).
+ */
+export function isAcpAgentAllowed(
+  policy: ManagedPolicy | null | undefined,
+  agentId: string,
+): boolean {
+  const normalized = agentId.trim().toLowerCase();
+  if (!normalized) return false;
+  const topAllowed = policy?.allowedAcpAgents;
+  const limitAllowed = policy?.limits?.allowedAcpAgents;
+  if (topAllowed !== undefined && !topAllowed.some((entry) => entry.trim().toLowerCase() === normalized)) {
+    return false;
+  }
+  if (limitAllowed !== undefined && !limitAllowed.some((entry) => entry.trim().toLowerCase() === normalized)) {
+    return false;
+  }
+  return true;
 }

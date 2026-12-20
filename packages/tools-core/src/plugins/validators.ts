@@ -94,8 +94,8 @@ export const PLUGIN_PROVIDER_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 export const PLUGIN_CHANNEL_WEBHOOK_PREFIX = '/api/plugins/channels/';
 const PLUGIN_SCOPED_EVENT_RE = /^plugin:[a-zA-Z0-9._:-]{1,121}$/;
 // Block ANY non-http(s) external secret URI scheme (`secret://`, `op://`, `goodvibes://`, `vault://`, `aws-sm://`, etc.),
-// as well as `env:` and `file:` secret references (with optional auth header prefixes), matching NativeAgentDriver/EncryptedSecretsStore.
-const SECRET_REF_SCHEME_RE = /(?:^|[\s=:])(?:(?:(?:Bearer|Basic|Token|ApiKey)\s+)?(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):))/i;
+// as well as `env:`, `file:`, and unconsumed `secret-ref:` handles (with optional auth header prefixes), matching NativeAgentDriver/EncryptedSecretsStore.
+const SECRET_REF_SCHEME_RE = /(?:^|[\s=:])(?:(?:(?:Bearer|Basic|Token|ApiKey)\s+)?(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file|secret-ref):))/i;
 
 export const FORBIDDEN_PLUGIN_FETCH_HEADERS = new Set([
   'host',

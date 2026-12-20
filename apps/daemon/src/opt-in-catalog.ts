@@ -46,7 +46,7 @@ import { classifyCredentialScope, type ExposureTracker, type UntrustedContentLed
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
-import { isAdminPrincipal, isPeerPrincipal, requestPrincipalStorage } from './auth-principals.ts';
+import { isAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
 import type { OptInModuleEntry } from './daemon-context.ts';
 import { STATIC_MANIFESTS } from './opt-in-manifests.ts';
 
@@ -119,8 +119,19 @@ function resolveAllowedBrowserSecretKey(key: string): string | undefined {
     || normalized.startsWith('hooks.')
     || normalized.startsWith('push.')
     || normalized.startsWith('mcp.')
+    || normalized.startsWith('provider.pool.')
     || normalized.startsWith('gitlab.')
     || normalized.startsWith('forgejo.')
+    || normalized.startsWith('bitbucket.')
+    || normalized.startsWith('azdo.')
+    || normalized.startsWith('azure_devops_')
+    || normalized.startsWith('bitbucket_')
+    || normalized.startsWith('modal_')
+    || normalized.startsWith('daytona_')
+    || normalized.startsWith('vercel_')
+    || normalized.startsWith('matrix_')
+    || normalized.startsWith('teams_')
+    || normalized.startsWith('mattermost_')
     || normalized.startsWith('whatsapp.')
     || normalized.startsWith('slack.')
     || normalized.startsWith('discord.')
@@ -1043,6 +1054,12 @@ export function createDefaultOptInCatalog(deps: {
         secretResolver: deps.secretResolver,
         getExtraSecrets: deps.getExtraSecrets,
         isNonOwnerSession: deps.isNonOwnerSession,
+        isSessionExposed: (sid: string) => effectiveExposure.isExposed(sid),
+        isSessionTainted: (sid: string) => effectiveExposure.isExposed(sid) || Boolean(deps.taintLedger?.hasSources(sid)),
+        isNonOwnerCaller: () => {
+          const caller = requestPrincipalStorage.getStore();
+          return Boolean(caller && caller.kind !== 'owner');
+        },
         getProjectRoots: getSortedProjectRoots,
         ...(deps.dataDir ? { dataDir: deps.dataDir } : {}),
       };
@@ -1690,6 +1707,36 @@ export function createDefaultOptInCatalog(deps: {
         },
       ));
     }),
+    entry('forge-bitbucket', async () => {
+      const { createBitbucketForgeModule, BitbucketForgeService } = await import('@goodvibes/forge-bitbucket');
+      return wrapModuleWithWarmSecrets(createBitbucketForgeModule(
+        new BitbucketForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey, ...(resolvedSecretPort ? { secretStore: resolvedSecretPort } : {}) }),
+        {
+          exposure: effectiveExposure,
+          isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+          hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
+          taintLedger: deps.taintLedger,
+          isNonOwnerSession: deps.isNonOwnerSession,
+          isKnownSession: resolveEffectiveIsKnownSession(),
+          resolveCallerSessionId: deps.resolveCallerSessionId,
+        },
+      ));
+    }),
+    entry('forge-azure-devops', async () => {
+      const { createAzureDevOpsForgeModule, AzureDevOpsForgeService } = await import('@goodvibes/forge-azure-devops');
+      return wrapModuleWithWarmSecrets(createAzureDevOpsForgeModule(
+        new AzureDevOpsForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey, ...(resolvedSecretPort ? { secretStore: resolvedSecretPort } : {}) }),
+        {
+          exposure: effectiveExposure,
+          isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+          hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
+          taintLedger: deps.taintLedger,
+          isNonOwnerSession: deps.isNonOwnerSession,
+          isKnownSession: resolveEffectiveIsKnownSession(),
+          resolveCallerSessionId: deps.resolveCallerSessionId,
+        },
+      ));
+    }),
     entry('tracker-linear', async () => {
       const { createLinearTrackerModule, LinearTrackerService } = await import('@goodvibes/tracker-linear');
       return wrapModuleWithWarmSecrets(createLinearTrackerModule(
@@ -1752,12 +1799,16 @@ export function createDefaultOptInCatalog(deps: {
         resolveProjectPath: deps.resolveProjectPath,
         isAdminCaller: deps.isAdminCaller ?? isCurrentPrincipalAdmin,
         isPeerCaller: () => isPeerPrincipal(requestPrincipalStorage.getStore()),
-        allowWorktreeProvisioning: deps.allowWorktreeProvisioning ?? (() => !isPeerPrincipal(requestPrincipalStorage.getStore())),
+        allowWorktreeProvisioning: deps.allowWorktreeProvisioning ?? (() => !isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())),
         requireOsContainment: deps.requireOsContainment,
         judgmentPort: deps.judgmentPort,
         hasDecisionId: deps.hasDecisionId,
         isNonOwnerSession: deps.isNonOwnerSession,
         getSessionProjectId: deps.getSessionProjectId,
+        screenUntrustedContent: deps.screenUntrustedContent,
+        exposure: effectiveExposure,
+        taintLedger: deps.taintLedger,
+        declaredSecrets: deps.getExtraSecrets,
         onReady: deps.onContractsReady,
       });
     }),

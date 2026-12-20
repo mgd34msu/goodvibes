@@ -9,8 +9,7 @@ import type { ClusterSecretStore } from './mesh-types.ts';
 import { MAX_ENVELOPE_BYTES, type ClusterEnvelope, type WireClusterEnvelope } from './protocol-envelope.ts';
 
 /**
- * Distributed Cluster Job Leasing, Chunked Mesh Execution Frames & Worker Auth Token Helpers
- * (`WL-P5-D1-01`).
+ * Distributed Cluster Job Leasing, Chunked Mesh Execution Frames & Worker Auth Token Helpers.
  *
  * DESIGN INVARIANTS:
  * - Every job lease is persisted in SQLite (`mod_cluster_job_leases`) with a strictly monotonic
@@ -583,6 +582,19 @@ export interface ClusterJobLeaseManagerOptions {
   readonly controlDispatcher?: ((frame: JobControlFrame) => void | Promise<void>) | undefined;
 }
 
+const JOB_LEASE_CHUNK_FRAME_KINDS: ReadonlySet<string> = new Set([
+  'job.heartbeat',
+  'job.delta',
+  'job.result',
+  'job.control',
+]);
+
+function extractMeshChunkFrameKind(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return undefined;
+  const fk = (payload as Record<string, unknown>)['frameKind'];
+  return typeof fk === 'string' ? fk : undefined;
+}
+
 export class ClusterJobLeaseManager {
   private readonly nowFn: () => number;
   private readonly defaultLeaseTtlMs: number;
@@ -1029,6 +1041,24 @@ export class ClusterJobLeaseManager {
     if (!lease) {
       return { accepted: false, reason: `Unknown job lease "${frame.jobId}"` };
     }
+    if (frame.senderNodeId !== lease.ownerNodeId) {
+      return {
+        accepted: false,
+        reason: `Unauthorized job.control sender "${frame.senderNodeId}" (owner is "${lease.ownerNodeId}")`,
+      };
+    }
+    if (lease.sessionId !== frame.sessionId) {
+      return {
+        accepted: false,
+        reason: `Session mismatch for job.control ("${frame.sessionId}" !== "${lease.sessionId}")`,
+      };
+    }
+    if (lease.status !== 'active' && lease.status !== 'paused') {
+      return {
+        accepted: false,
+        reason: `Cannot apply job.control action "${frame.action}" to lease in status "${lease.status}"`,
+      };
+    }
     if (lease.fencingEpoch !== frame.fencingEpoch) {
       return {
         accepted: false,
@@ -1048,9 +1078,12 @@ export class ClusterJobLeaseManager {
     else if (frame.action === 'resume') nextStatus = 'active';
     else if (frame.action === 'kill' || frame.action === 'interrupt') nextStatus = 'cancelled';
 
-    this.db
-      .query('UPDATE mod_cluster_job_leases SET status = ?, control_state = ?, updated_at = ? WHERE job_id = ? AND fencing_epoch = ?')
+    const res = this.db
+      .query("UPDATE mod_cluster_job_leases SET status = ?, control_state = ?, updated_at = ? WHERE job_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused')")
       .run(nextStatus, frame.action, now, lease.jobId, lease.fencingEpoch);
+    if (res.changes !== 1) {
+      return { accepted: false, reason: `Job lease "${lease.jobId}" state changed concurrently` };
+    }
 
     for (const listener of [...this.controlListeners]) {
       listener(frame);
@@ -1065,6 +1098,10 @@ export class ClusterJobLeaseManager {
   attachToGroup(group: MeshEnvelopeSenderPort): () => void {
     return group.onEnvelope((env) => {
       if (env.kind === MESH_EXECUTION_CHUNK_KIND) {
+        const frameKind = extractMeshChunkFrameKind(env.payload);
+        if (!frameKind || !JOB_LEASE_CHUNK_FRAME_KINDS.has(frameKind)) {
+          return;
+        }
         const res = this.chunkAssembler.ingest(env.senderId, env.payload);
         if (res.status === 'complete') {
           this.dispatchInboundFrame(env.senderId, res.frame);

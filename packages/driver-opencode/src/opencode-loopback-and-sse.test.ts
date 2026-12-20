@@ -299,7 +299,7 @@ describe('OpenCode Loopback Guard, Ephemeral Port, SSE Recovery, Permission Scop
     expect(seenBothCmd).toBe('echo a\necho b');
     await sess5.stop();
 
-    // C-R4 #5: session.stop() immediately aborts an in-flight OpenCode sendTurn
+    // session.stop() immediately aborts an in-flight OpenCode sendTurn
     const driver6 = new OpenCodeAgentDriver({
       baseUrl: 'http://127.0.0.1:41997',
       fetchImpl: async (input, init) => {
@@ -333,7 +333,7 @@ describe('OpenCode Loopback Guard, Ephemeral Port, SSE Recovery, Permission Scop
       sess4.sendTurn('after stop', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal),
     ).rejects.toThrow(/already closed/i);
 
-    // C-R6 #8 & #12: unsafe remoteSessionId ('..') rejected, system append prompt included, read-only path is kind:'tool', external_directory is kind:'permissions'
+    // Unsafe remoteSessionId ('..') rejected, system append prompt included, read-only path is kind:'tool', external_directory is kind:'permissions'
     const badSessDriver = new OpenCodeAgentDriver({
       baseUrl: 'http://127.0.0.1:41996',
       fetchImpl: async () => Response.json({ id: '..' }),
@@ -397,7 +397,7 @@ describe('OpenCode Loopback Guard, Ephemeral Port, SSE Recovery, Permission Scop
     expect(permPostedUrls.some((u) => u.includes('/permissions/..'))).toBe(false);
     await sess7.stop();
 
-    // C-R7 P1-5 & P3-9: anchored read-only matching prevents `thread_delete`/`global_config_set` downgrade to 'read', AND fire-and-forget POSTs cancel response bodies
+    // Anchored read-only matching prevents `thread_delete`/`global_config_set` downgrade to 'read', AND fire-and-forget POSTs cancel response bodies
     const seenOcRisks: Record<string, string> = {};
     let cancelledBodies = 0;
     const makeCancelTrackingResp = (): Response => {
@@ -458,7 +458,7 @@ describe('OpenCode Loopback Guard, Ephemeral Port, SSE Recovery, Permission Scop
     expect(cancelledBodies).toBeGreaterThanOrEqual(4);
     await sess8.stop();
 
-    // C-R8 P1 #4: `permission.asked` combines `tool` + `permission`/`type`, recognizes `exec`/`command` in `isShellTool`, and detects `external_directory` even when `tool` is set
+    // `permission.asked` combines `tool` + `permission`/`type`, recognizes `exec`/`command` in `isShellTool`, and detects `external_directory` even when `tool` is set
     const r8Captured: Record<string, { riskClass: string; kind?: string | undefined; command?: string | undefined }> = {};
     const driver9 = new OpenCodeAgentDriver({
       baseUrl: 'http://127.0.0.1:41993',

@@ -1,0 +1,752 @@
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import {
+  assertSafeWorkspaceDir,
+  assertWithinAnyWorkspace,
+  assertWithinWorkspace,
+} from '@goodvibes/sandbox';
+import { isSensitiveWorkspaceFilePath, redactTextPreservingLines, sliceUtf16SafeStart } from './sensitive-files.ts';
+
+const AT_MENTION_REDACT_OVERLAP_BYTES = 4096;
+
+export interface MultiWorkspaceContextLike {
+  readonly workspaceRoot: string;
+  readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+  readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
+}
+
+export interface ResolvedWorkspaceRoots {
+  readonly primaryRoot: string;
+  readonly primaryCanonical: string;
+  readonly primaryReadOnly: boolean;
+  readonly allRoots: readonly string[];
+  readonly additionalRoots: readonly string[];
+  readonly readOnlyRoots: readonly string[];
+  readonly extraRwBinds: readonly string[];
+  readonly extraRoBinds: readonly string[];
+}
+
+export type WorkspacePathInspection =
+  | {
+      readonly ok: true;
+      readonly fullPath: string;
+      readonly matchedRoot: string;
+      readonly isReadOnly: boolean;
+      readonly stat?: ReturnType<typeof lstatSync> | undefined;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: 'missing' | 'symlink' | 'directory' | 'not-regular-file' | 'too-large' | 'read-only';
+      readonly error: string;
+    };
+
+function isCaseInsensitiveFs(): boolean {
+  return process.platform === 'darwin' || process.platform === 'win32';
+}
+
+function normalizeComparePath(p: string): string {
+  const norm = p.length > 1 ? p.replace(/[\\/]+$/, '') : p;
+  return isCaseInsensitiveFs() ? norm.toLowerCase() : norm;
+}
+
+function canonicalizeRootBestEffort(rawRoot: string): string {
+  const abs = resolve(rawRoot);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+export function escapesWorkspaceRelative(rel: string): boolean {
+  return rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel);
+}
+
+function isPathAtOrInside(rootPath: string, candidatePath: string): boolean {
+  const normRoot = normalizeComparePath(rootPath).replaceAll('\\', '/');
+  const normCand = normalizeComparePath(candidatePath).replaceAll('\\', '/');
+  if (normCand === normRoot) return true;
+  const prefix = normRoot === '/' || normRoot.endsWith('/') ? normRoot : `${normRoot}/`;
+  return normCand.startsWith(prefix);
+}
+
+/**
+ * Return `true` when `targetPath` equals OR falls inside any entry of `ctx.readOnlyWorkspaceRoots`.
+ * Checks both lexical resolved paths and symlink-canonicalized paths (fail-closed if either matches).
+ */
+export function isPathInsideReadOnlyRoot(targetPath: string, ctx: MultiWorkspaceContextLike): boolean {
+  if (!ctx.readOnlyWorkspaceRoots || ctx.readOnlyWorkspaceRoots.length === 0) return false;
+  const targetAbs = resolve(targetPath);
+  const targetCanon = canonicalizeRootBestEffort(targetPath);
+  for (const rawRo of ctx.readOnlyWorkspaceRoots) {
+    if (!rawRo || !rawRo.trim()) continue;
+    const roAbs = resolve(rawRo);
+    const roCanon = canonicalizeRootBestEffort(rawRo);
+    if (
+      isPathAtOrInside(roCanon, targetCanon)
+      || isPathAtOrInside(roAbs, targetAbs)
+      || isPathAtOrInside(roCanon, targetAbs)
+      || isPathAtOrInside(roAbs, targetCanon)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Deduplicate and classify primary, additional writable, and read-only workspace roots.
+ * Fail-closed: if a root appears in both `additionalWorkspaceRoots` and `readOnlyWorkspaceRoots`
+ * (or lies inside a read-only root), it is treated as read-only (`extraRoBinds`, never `extraRwBinds`).
+ */
+export function resolveWorkspaceRoots(ctx: MultiWorkspaceContextLike): ResolvedWorkspaceRoots {
+  const primaryRoot = ctx.workspaceRoot;
+  const primaryCanonical = canonicalizeRootBestEffort(primaryRoot);
+  const primaryKey = normalizeComparePath(primaryCanonical);
+  const primaryReadOnly = isPathInsideReadOnlyRoot(primaryRoot, ctx);
+
+  const readOnlyKeySet = new Set<string>();
+  const readOnlyRoots: string[] = [];
+  for (const rawRo of ctx.readOnlyWorkspaceRoots ?? []) {
+    if (!rawRo || !rawRo.trim()) continue;
+    const canon = canonicalizeRootBestEffort(rawRo);
+    const key = normalizeComparePath(canon);
+    if (!readOnlyKeySet.has(key)) {
+      readOnlyKeySet.add(key);
+      readOnlyRoots.push(rawRo);
+    }
+  }
+
+  const seenAll = new Set<string>([primaryKey]);
+  const allRoots: string[] = [primaryRoot];
+  const additionalRoots: string[] = [];
+  const extraRwBinds: string[] = [];
+  const extraRoBinds: string[] = primaryReadOnly ? [primaryRoot] : [];
+
+  for (const rawAdd of ctx.additionalWorkspaceRoots ?? []) {
+    if (!rawAdd || !rawAdd.trim()) continue;
+    const canon = canonicalizeRootBestEffort(rawAdd);
+    const key = normalizeComparePath(canon);
+    if (seenAll.has(key)) continue;
+    seenAll.add(key);
+    allRoots.push(rawAdd);
+    additionalRoots.push(rawAdd);
+    if (readOnlyKeySet.has(key) || isPathInsideReadOnlyRoot(canon, ctx)) {
+      extraRoBinds.push(rawAdd);
+    } else {
+      extraRwBinds.push(rawAdd);
+    }
+  }
+
+  for (const rawRo of readOnlyRoots) {
+    const canon = canonicalizeRootBestEffort(rawRo);
+    const key = normalizeComparePath(canon);
+    if (seenAll.has(key)) continue;
+    seenAll.add(key);
+    allRoots.push(rawRo);
+    additionalRoots.push(rawRo);
+    extraRoBinds.push(rawRo);
+  }
+
+  return {
+    primaryRoot,
+    primaryCanonical,
+    primaryReadOnly,
+    allRoots,
+    additionalRoots,
+    readOnlyRoots,
+    extraRwBinds,
+    extraRoBinds,
+  };
+}
+
+export function isWorkspaceRootReadOnly(matchedRoot: string, ctx: MultiWorkspaceContextLike): boolean {
+  return isPathInsideReadOnlyRoot(matchedRoot, ctx);
+}
+
+/**
+ * Resolve a target path across primary + attached + read-only workspace roots via
+ * `@goodvibes/sandbox`'s `assertWithinAnyWorkspace`, enforcing read-only roots cannot be written.
+ */
+export function resolveMultiWorkspaceTarget(
+  ctx: MultiWorkspaceContextLike,
+  targetPath: string,
+  opts?: {
+    readonly requireWritable?: boolean | undefined;
+    readonly actionLabel?: string | undefined;
+  },
+): { readonly root: string; readonly resolvedPath: string; readonly isReadOnly: boolean } {
+  const { allRoots } = resolveWorkspaceRoots(ctx);
+  const matched = assertWithinAnyWorkspace(allRoots, targetPath);
+  const readOnly =
+    isWorkspaceRootReadOnly(matched.root, ctx)
+    || isPathInsideReadOnlyRoot(matched.resolvedPath, ctx);
+  if (opts?.requireWritable && readOnly) {
+    const action = opts.actionLabel ?? 'write';
+    throw new Error(`Refused to ${action} "${targetPath}": target falls inside a read-only workspace root.`);
+  }
+  return {
+    root: matched.root,
+    resolvedPath: matched.resolvedPath,
+    isReadOnly: readOnly,
+  };
+}
+
+/**
+ * Walk every un-collapsed path component of `rawPath` inside `workspaceRoot` with `lstatSync`
+ * BEFORE lexical `..` collapse and assert the walked non-symlink path matches `assertWithinWorkspace`.
+ * Prevents `sym/../target` symlink-refusal bypasses and stat/target divergence.
+ */
+export function inspectWorkspacePathNoSymlinks(
+  workspaceRoot: string,
+  rawPath: string,
+  opts?: {
+    readonly displayPath?: string | undefined;
+    readonly requireExisting?: boolean | undefined;
+    readonly maxBytes?: number | undefined;
+    readonly actionLabel?: string | undefined;
+  },
+): WorkspacePathInspection {
+  const label = opts?.displayPath ?? rawPath;
+  const actionLabel = opts?.actionLabel ?? 'access';
+  if (rawPath.includes('\0')) {
+    assertWithinWorkspace(workspaceRoot, rawPath);
+  }
+
+  const absRoot = resolve(workspaceRoot);
+  let canonicalRoot = absRoot;
+  let rootExists = true;
+  try {
+    canonicalRoot = realpathSync(absRoot);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      rootExists = false;
+    } else {
+      throw err;
+    }
+  }
+
+  const normalizedRaw = rawPath.replace(/\\/g, '/');
+  const absRootNorm = absRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+  const canonRootNorm = canonicalRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+
+  let rawRel: string;
+  if (isAbsolute(rawPath)) {
+    if (normalizedRaw === absRootNorm || normalizedRaw === canonRootNorm) {
+      rawRel = '';
+    } else if (normalizedRaw.startsWith(`${absRootNorm}/`)) {
+      rawRel = normalizedRaw.slice(absRootNorm.length + 1);
+    } else if (normalizedRaw.startsWith(`${canonRootNorm}/`)) {
+      rawRel = normalizedRaw.slice(canonRootNorm.length + 1);
+    } else {
+      assertWithinWorkspace(workspaceRoot, rawPath);
+      return {
+        ok: false,
+        reason: 'symlink',
+        error: `"${label}" traverses or targets a symbolic link; refusing to ${actionLabel} through symlinks.`,
+      };
+    }
+  } else {
+    rawRel = normalizedRaw;
+  }
+
+  const rawParts = rawRel.split('/').filter((s) => s.length > 0);
+  let cur = canonicalRoot;
+  let leafStat: ReturnType<typeof lstatSync> | undefined;
+  let seenMissing = !rootExists;
+  const isDotOnlyPath = rawParts.length === 0 || rawParts.every((p) => p === '.');
+  const targetsDirectorySyntax = isDotOnlyPath || rawParts[rawParts.length - 1] === '.' || rawRel.endsWith('/');
+
+  if (isDotOnlyPath) {
+    let rootSt: ReturnType<typeof lstatSync>;
+    try {
+      rootSt = lstatSync(absRoot);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        if (opts?.requireExisting) {
+          return {
+            ok: false,
+            reason: 'missing',
+            error: `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.`,
+          };
+        }
+        return {
+          ok: false,
+          reason: 'directory',
+          error: `"${label}" is the workspace root directory, not a file.`,
+        };
+      }
+      throw err;
+    }
+    if (rootSt.isSymbolicLink()) {
+      return {
+        ok: false,
+        reason: 'symlink',
+        error: `"${label}" traverses or targets a symbolic link; refusing to ${actionLabel} through symlinks.`,
+      };
+    }
+    leafStat = rootSt;
+  } else {
+    for (let i = 0; i < rawParts.length; i += 1) {
+      const part = rawParts[i]!;
+      if (part === '.') {
+        if (leafStat && !leafStat.isDirectory()) {
+          return {
+            ok: false,
+            reason: 'not-regular-file',
+            error: `"${label}" has a non-directory parent component.`,
+          };
+        }
+        continue;
+      }
+      if (part === '..') {
+        if (seenMissing) {
+          if (opts?.requireExisting) {
+            return {
+              ok: false,
+              reason: 'missing',
+              error: `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.`,
+            };
+          }
+          return {
+            ok: false,
+            reason: 'not-regular-file',
+            error: `"${label}" traverses ".." across a nonexistent path component.`,
+          };
+        }
+        if (leafStat && !leafStat.isDirectory()) {
+          return {
+            ok: false,
+            reason: 'not-regular-file',
+            error: `"${label}" has a non-directory parent component.`,
+          };
+        }
+        const parent = dirname(cur);
+        const relBack = relative(canonicalRoot, parent);
+        if (escapesWorkspaceRelative(relBack)) {
+          assertWithinWorkspace(workspaceRoot, rawPath);
+          throw new Error(`Path "${label}" escapes workspace root.`);
+        }
+        cur = parent;
+        try {
+          leafStat = lstatSync(cur);
+        } catch {
+          leafStat = undefined;
+        }
+        continue;
+      }
+
+      cur = join(cur, part);
+      if (seenMissing) {
+        leafStat = undefined;
+        continue;
+      }
+
+      let st: ReturnType<typeof lstatSync>;
+      try {
+        st = lstatSync(cur);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+          seenMissing = true;
+          leafStat = undefined;
+          continue;
+        }
+        if (code === 'ENOTDIR') {
+          return {
+            ok: false,
+            reason: 'not-regular-file',
+            error: `"${label}" has a non-directory parent component.`,
+          };
+        }
+        throw err;
+      }
+      if (st.isSymbolicLink()) {
+        return {
+          ok: false,
+          reason: 'symlink',
+          error: `"${label}" traverses or targets a symbolic link; refusing to ${actionLabel} through symlinks.`,
+        };
+      }
+      const hasMore = i < rawParts.length - 1;
+      if (hasMore && !st.isDirectory()) {
+        return {
+          ok: false,
+          reason: 'not-regular-file',
+          error: `"${label}" has a non-directory parent component.`,
+        };
+      }
+      leafStat = st;
+    }
+  }
+
+  if (rawRel.endsWith('/') && leafStat && !leafStat.isDirectory()) {
+    return {
+      ok: false,
+      reason: 'not-regular-file',
+      error: `"${label}" has a trailing slash on a non-directory path.`,
+    };
+  }
+
+  const fullPath = assertWithinWorkspace(workspaceRoot, rawPath);
+  if (resolve(fullPath) !== resolve(cur)) {
+    return {
+      ok: false,
+      reason: 'symlink',
+      error: `"${label}" resolved to a different target than its non-symlink workspace path; refusing to ${actionLabel}.`,
+    };
+  }
+
+  if (!leafStat) {
+    if (opts?.requireExisting) {
+      return {
+        ok: false,
+        reason: 'missing',
+        error: `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.`,
+      };
+    }
+    if (targetsDirectorySyntax) {
+      return {
+        ok: false,
+        reason: 'directory',
+        error: `"${label}" refers to a directory path, not a file.`,
+      };
+    }
+    return { ok: true, fullPath, matchedRoot: canonicalRoot, isReadOnly: false };
+  }
+  if (leafStat.isDirectory()) {
+    return { ok: false, reason: 'directory', error: `"${label}" is a directory, not a file.` };
+  }
+  if (!leafStat.isFile()) {
+    return { ok: false, reason: 'not-regular-file', error: `"${label}" is not a regular file.` };
+  }
+  if (opts?.maxBytes !== undefined && leafStat.size > opts.maxBytes) {
+    return {
+      ok: false,
+      reason: 'too-large',
+      error: `File "${label}" (${leafStat.size} bytes) exceeds ${opts.maxBytes} byte ${actionLabel} limit.`,
+    };
+  }
+  return { ok: true, fullPath, matchedRoot: canonicalRoot, isReadOnly: false, stat: leafStat };
+}
+
+/**
+ * Multi-repo no-symlink file path inspection: resolves `rawPath` across primary + attached +
+ * read-only workspace roots using `assertWithinAnyWorkspace`, walks non-symlink components inside
+ * the matched root, and refuses writes into any read-only workspace root.
+ */
+export function inspectMultiWorkspacePathNoSymlinks(
+  ctx: MultiWorkspaceContextLike,
+  rawPath: string,
+  opts?: {
+    readonly displayPath?: string | undefined;
+    readonly requireExisting?: boolean | undefined;
+    readonly requireWritable?: boolean | undefined;
+    readonly maxBytes?: number | undefined;
+    readonly actionLabel?: string | undefined;
+  },
+): WorkspacePathInspection {
+  const label = opts?.displayPath ?? rawPath;
+  const actionLabel = opts?.actionLabel ?? (opts?.requireWritable ? 'write' : 'access');
+  const { allRoots, primaryCanonical } = resolveWorkspaceRoots(ctx);
+
+  // Fast path: single-repo context delegates directly to preserve exact error messages & behavior
+  if (allRoots.length === 1) {
+    const inspected = inspectWorkspacePathNoSymlinks(ctx.workspaceRoot, rawPath, opts);
+    if (!inspected.ok) return inspected;
+    const readOnly =
+      isWorkspaceRootReadOnly(inspected.matchedRoot, ctx)
+      || isPathInsideReadOnlyRoot(inspected.fullPath, ctx);
+    if (opts?.requireWritable && readOnly) {
+      return {
+        ok: false,
+        reason: 'read-only',
+        error: `Refused to ${actionLabel} "${label}": target falls inside a read-only workspace root.`,
+      };
+    }
+    return { ...inspected, isReadOnly: readOnly };
+  }
+
+  // Multi-repo containment resolution: if rawPath is lexically inside one of the allowed roots,
+  // walk non-symlink components inside that root BEFORE assertWithinAnyWorkspace dereferences symlinks
+  // so in-workspace symlinks pointing outside report the canonical symlink refusal error.
+  if (isAbsolute(rawPath)) {
+    const normalizedRaw = rawPath.replace(/\\/g, '/');
+    const candidates = allRoots
+      .map((r) => ({ raw: r, abs: resolve(r).replace(/\\/g, '/').replace(/\/+$/, ''), canon: canonicalizeRootBestEffort(r).replace(/\\/g, '/').replace(/\/+$/, '') }))
+      .sort((a, b) => b.canon.length - a.canon.length);
+    for (const cand of candidates) {
+      if (
+        normalizedRaw === cand.abs
+        || normalizedRaw === cand.canon
+        || normalizedRaw.startsWith(`${cand.abs}/`)
+        || normalizedRaw.startsWith(`${cand.canon}/`)
+      ) {
+        const preReadOnly =
+          isWorkspaceRootReadOnly(cand.canon, ctx)
+          || isPathInsideReadOnlyRoot(rawPath, ctx);
+        if (opts?.requireWritable && preReadOnly) {
+          return {
+            ok: false,
+            reason: 'read-only',
+            error: `Refused to ${actionLabel} "${label}": target falls inside a read-only workspace root.`,
+          };
+        }
+        const inspected = inspectWorkspacePathNoSymlinks(cand.raw, rawPath, {
+          ...opts,
+          displayPath: label,
+          actionLabel,
+        });
+        if (!inspected.ok) return inspected;
+        const readOnly = preReadOnly || isPathInsideReadOnlyRoot(inspected.fullPath, ctx);
+        if (opts?.requireWritable && readOnly) {
+          return {
+            ok: false,
+            reason: 'read-only',
+            error: `Refused to ${actionLabel} "${label}": target falls inside a read-only workspace root.`,
+          };
+        }
+        return { ...inspected, matchedRoot: cand.canon, isReadOnly: readOnly };
+      }
+    }
+  }
+
+  // Fallback containment resolution via @goodvibes/sandbox's assertWithinAnyWorkspace
+  const matched = assertWithinAnyWorkspace(allRoots, rawPath);
+  const preReadOnly =
+    isWorkspaceRootReadOnly(matched.root, ctx)
+    || isPathInsideReadOnlyRoot(matched.resolvedPath, ctx);
+  if (opts?.requireWritable && preReadOnly) {
+    return {
+      ok: false,
+      reason: 'read-only',
+      error: `Refused to ${actionLabel} "${label}": target falls inside a read-only workspace root.`,
+    };
+  }
+
+  let pathForMatchedRoot: string;
+  if (isAbsolute(rawPath)) {
+    pathForMatchedRoot = rawPath;
+  } else if (normalizeComparePath(matched.root) === normalizeComparePath(primaryCanonical)) {
+    pathForMatchedRoot = rawPath;
+  } else {
+    // Relative path from primary root that lexically & canonically lands inside a nested or sibling attached root.
+    const lexicalFromPrimary = resolve(primaryCanonical, rawPath);
+    const relInsideMatched = relative(matched.root, lexicalFromPrimary);
+    if (escapesWorkspaceRelative(relInsideMatched)) {
+      return {
+        ok: false,
+        reason: 'symlink',
+        error: `"${label}" traverses or targets a symbolic link; refusing to ${actionLabel} through symlinks.`,
+      };
+    }
+    pathForMatchedRoot = relInsideMatched;
+  }
+
+  const inspected = inspectWorkspacePathNoSymlinks(matched.root, pathForMatchedRoot, {
+    ...opts,
+    displayPath: label,
+    actionLabel,
+  });
+  if (!inspected.ok) return inspected;
+  const readOnly = preReadOnly || isPathInsideReadOnlyRoot(inspected.fullPath, ctx);
+  if (opts?.requireWritable && readOnly) {
+    return {
+      ok: false,
+      reason: 'read-only',
+      error: `Refused to ${actionLabel} "${label}": target falls inside a read-only workspace root.`,
+    };
+  }
+  return { ...inspected, matchedRoot: matched.root, isReadOnly: readOnly };
+}
+
+/**
+ * Canonical workspace-contained `@path` mention expander shared by Daemon (`turn.send`), WebUI, Desktop, and CLI/TUI.
+ * Supports primary + optional attached workspace roots (fan-out across roots, `<repoName>/<path>` prefix or bare path),
+ * blocks path traversal and symlinks escaping any allowed root, bounds total expanded text, and masks verified secrets.
+ */
+export function expandWorkspaceAtFileMentions(
+  prompt: string,
+  workspaceRoot: string | readonly string[],
+  secretValues?: readonly string[],
+  maxFileBytes = 64 * 1024,
+  maxFiles = 8,
+  allowPath?: (relPath: string, fullPath: string) => boolean,
+  additionalWorkspaceRoots?: readonly string[],
+): { readonly expanded: string; readonly attachedFiles: string[]; readonly warnings: string[] } {
+  const rootCandidates: string[] = [];
+  if (Array.isArray(workspaceRoot)) {
+    for (const r of workspaceRoot) {
+      if (typeof r === 'string' && r.trim()) rootCandidates.push(r);
+    }
+  } else if (typeof workspaceRoot === 'string' && workspaceRoot.trim()) {
+    rootCandidates.push(workspaceRoot);
+  }
+  for (const r of additionalWorkspaceRoots ?? []) {
+    if (typeof r === 'string' && r.trim()) rootCandidates.push(r);
+  }
+  if (rootCandidates.length === 0) {
+    return { expanded: prompt, attachedFiles: [], warnings: [] };
+  }
+
+  const primary = rootCandidates[0]!;
+  const resolved = resolveWorkspaceRoots({
+    workspaceRoot: primary,
+    additionalWorkspaceRoots: rootCandidates.slice(1),
+  });
+  const roots = resolved.allRoots;
+
+  // Pre-validate all roots fail-closed if extra roots are attached
+  const canonicalRoots = roots.map((r) => ({
+    raw: r,
+    canonical: canonicalizeRootBestEffort(r),
+    label: basename(canonicalizeRootBestEffort(r)),
+  }));
+
+  const attachedFiles: string[] = [];
+  const warnings: string[] = [];
+  const seen = new Set<string>();
+  const blocks: string[] = [];
+  const re = /(?:^|(?<=[\s(\["']))@([A-Za-z0-9_./-]{1,200})/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(prompt)) !== null) {
+    if (attachedFiles.length >= maxFiles) break;
+    const rawRel = match[1]!;
+    if (seen.has(rawRel)) continue;
+    seen.add(rawRel);
+
+    let inspected: WorkspacePathInspection | undefined;
+    let sawSymlink = false;
+    let sawOutside = false;
+    let sawUnreadable = false;
+
+    const tryRoot = (rootRaw: string, candidatePath: string): WorkspacePathInspection | undefined => {
+      try {
+        const res = inspectWorkspacePathNoSymlinks(rootRaw, candidatePath, {
+          displayPath: rawRel,
+          requireExisting: true,
+          actionLabel: 'expand',
+        });
+        if (res.ok) return res;
+        if (res.reason === 'symlink') sawSymlink = true;
+        return undefined;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code && code !== 'ENOENT' && code !== 'ENOTDIR') {
+          sawUnreadable = true;
+        } else {
+          sawOutside = true;
+        }
+        return undefined;
+      }
+    };
+
+    if (isAbsolute(rawRel)) {
+      try {
+        const anyMatched = assertWithinAnyWorkspace(roots, rawRel);
+        inspected = tryRoot(anyMatched.root, rawRel);
+      } catch {
+        sawOutside = true;
+      }
+    } else {
+      // 1. Primary root first
+      inspected = tryRoot(primary, rawRel);
+
+      // 2. Attached roots: match explicit `<repoName>/<rel>` prefix first, then direct relative fan-out
+      if (!inspected && canonicalRoots.length > 1) {
+        const slashIdx = rawRel.indexOf('/');
+        if (slashIdx > 0) {
+          const prefix = rawRel.slice(0, slashIdx);
+          const tail = rawRel.slice(slashIdx + 1);
+          for (let i = 1; i < canonicalRoots.length; i += 1) {
+            const entry = canonicalRoots[i]!;
+            if (entry.label === prefix && tail.length > 0) {
+              const found = tryRoot(entry.raw, tail);
+              if (found) {
+                inspected = found;
+                break;
+              }
+            }
+          }
+        }
+        if (!inspected) {
+          for (let i = 1; i < canonicalRoots.length; i += 1) {
+            const entry = canonicalRoots[i]!;
+            const found = tryRoot(entry.raw, rawRel);
+            if (found) {
+              inspected = found;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (!inspected || !inspected.ok) {
+      if (sawSymlink) {
+        warnings.push(`Skipped @${rawRel}: symlinks are not expanded`);
+      } else if (sawUnreadable) {
+        warnings.push(`Skipped @${rawRel}: unreadable file`);
+      } else if (sawOutside) {
+        warnings.push(`Skipped @${rawRel}: path is outside workspace root`);
+      }
+      continue;
+    }
+
+    const full = inspected.fullPath;
+    const relFromMatched = relative(inspected.matchedRoot, full).replace(/\\/g, '/');
+    if (isSensitiveWorkspaceFilePath(relFromMatched)) {
+      warnings.push(`Skipped @${rawRel}: sensitive file is not expanded`);
+      continue;
+    }
+    if (allowPath && !allowPath(rawRel, full)) {
+      warnings.push(`Skipped @${rawRel}: blocked by policy`);
+      continue;
+    }
+    try {
+      const readLimit = maxFileBytes + AT_MENTION_REDACT_OVERLAP_BYTES + 1;
+      const readBuf = Buffer.allocUnsafe(readLimit);
+      const fd = openSync(full, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+      let bytesRead = 0;
+      let isRegularFile = false;
+      try {
+        isRegularFile = fstatSync(fd).isFile();
+        if (isRegularFile) {
+          while (bytesRead < readLimit) {
+            const n = readSync(fd, readBuf, bytesRead, readLimit - bytesRead, bytesRead);
+            if (n <= 0) break;
+            bytesRead += n;
+          }
+        }
+      } finally {
+        closeSync(fd);
+      }
+      if (!isRegularFile) continue;
+      const truncated = bytesRead > maxFileBytes;
+      const windowSlice = readBuf.subarray(0, bytesRead);
+      if (windowSlice.subarray(0, Math.min(bytesRead, maxFileBytes)).includes(0)) {
+        warnings.push(`Skipped @${rawRel}: binary file`);
+        continue;
+      }
+      const redactedWindow = redactTextPreservingLines(windowSlice.toString('utf8'), secretValues);
+      const cappedContent = truncated
+        ? sliceUtf16SafeStart(redactedWindow, maxFileBytes)
+        : redactedWindow;
+      const content = cappedContent.replace(/<\/file>/gi, '<\\/file>');
+      const safePath = rawRel.replace(/"/g, '&quot;');
+      blocks.push(`<file path="${safePath}"${truncated ? ' truncated="true"' : ''}>\n${content}\n</file>`);
+      attachedFiles.push(rawRel);
+    } catch {
+      warnings.push(`Skipped @${rawRel}: unreadable file`);
+    }
+  }
+  const expanded = blocks.length > 0 ? `${blocks.join('\n\n')}\n\n${prompt}` : prompt;
+  return { expanded, attachedFiles, warnings };
+}
+
+/** Validate a set of workspace roots using `@goodvibes/sandbox`'s `assertSafeWorkspaceDir`. */
+export function assertSafeWorkspaceRoots(roots: readonly string[]): string[] {
+  return roots.map((r) => assertSafeWorkspaceDir(r, 'workspace root'));
+}

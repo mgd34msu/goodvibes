@@ -44,8 +44,16 @@ import {
 } from '@goodvibes/mod-workflows';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
+  isCloudMetadataHost,
+  isRestrictedHost,
+  pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict,
+  resolveSafeServiceDestination,
+} from '@goodvibes/sandbox';
+import {
   buildDefaultExportRedactionContext,
-  isPeerPrincipal,
+  getPrincipalPermissionCeiling,
+  intersectPermissionModes,
   readSessionCeiling,
   requestPrincipalStorage,
 } from './auth-principals.ts';
@@ -526,8 +534,14 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
     );
     const parentCeiling = req.parentSessionId ? readSessionCeiling(daemon.sink, req.parentSessionId)?.permissionCeiling : undefined;
     const caller = requestPrincipalStorage.getStore();
-    const callerPeerCeiling = isPeerPrincipal(caller) && caller?.kind === 'device' ? caller.peerCeiling : undefined;
-    const jobCeiling = callerPeerCeiling ?? parentCeiling ?? hostMode;
+    const callerCeiling = getPrincipalPermissionCeiling(caller);
+    let jobCeiling: PermissionMode = hostMode;
+    if (parentCeiling) {
+      jobCeiling = intersectPermissionModes(jobCeiling, parentCeiling);
+    }
+    if (callerCeiling) {
+      jobCeiling = intersectPermissionModes(jobCeiling, callerCeiling);
+    }
     const { effectiveMode } = computeEffectiveSessionPermissionMode({
       workerMode: hostMode,
       jobCeiling,
@@ -603,14 +617,32 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
     }
 
     if (sessionReplication) {
+      const childExposures = daemon.exposure.get(child.id);
+      const childTaintSources = daemon.policy.taintLedger.getSources(child.id);
       sessionReplication.upsertOwnedSession({
         sessionId: child.id,
         fencingEpoch: lease.fencingEpoch,
         workerMode: hostMode,
         jobCeiling: effectiveMode,
         originPolicy: toClusterManagedPolicy(daemon),
-        exposure: emptyExposureState(),
-        taintLedger: emptyTaintState(),
+        exposure: childExposures.length > 0
+          ? {
+              entries: childExposures.map((e) => ({ surface: e.surface, origin: e.origin, at: e.at })),
+              incomplete: false,
+            }
+          : emptyExposureState(),
+        taintLedger: childTaintSources.length > 0 || daemon.policy.taintLedger.isIncomplete(child.id)
+          ? {
+              sources: childTaintSources.map((s) => ({
+                id: s.id,
+                surface: s.surface,
+                origin: s.origin,
+                text: s.text,
+                recordedAt: s.recordedAt,
+              })),
+              incomplete: daemon.policy.taintLedger.isIncomplete(child.id),
+            }
+          : emptyTaintState(),
         lastEventSeq: daemon.sink.getCurrentSeq(),
       });
       if (inGroup) {
@@ -701,20 +733,59 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
       );
 
       if (workerToken) {
+        const claimedNode = clusterService.coordinator.listNodes().find((n) => n.id === nodeId);
+        if (!claimedNode || !isClusterNodeAwake(claimedNode)) {
+          throw new RemoteWorkerDisconnectedError(
+            nodeId,
+            lease.fencingEpoch,
+            `Claimed cluster worker node "${nodeId}" is offline or unavailable`,
+          );
+        }
+        const errorSecrets = [...daemon.secretValuesProvider(), workerToken];
         try {
-          const dispatched = await clusterService.coordinator.dispatchJob({
-            method: 'workflows.executeStep',
-            params: {
-              runId,
-              stepId: step.id,
-              stepName: step.name,
-              prompt: step.prompt,
-              priorOutputs,
-              fencingEpoch: lease.fencingEpoch,
+          const resolved = await resolveSafeServiceDestination(
+            claimedNode.endpoint,
+            `cluster node "${claimedNode.label}" endpoint`,
+          );
+          if (resolved.url.protocol === 'http:') {
+            const isPrivateTarget = resolved.addresses.length > 0
+              ? resolved.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
+              : isRestrictedHost(resolved.url.hostname) && !isCloudMetadataHost(resolved.url.hostname);
+            if (!isPrivateTarget) {
+              throw new Error(
+                `Refusing to send cluster bearerToken over cleartext http:// to public host "${resolved.url.hostname}"; use https://`,
+              );
+            }
+          }
+          const basePath = resolved.url.pathname.replace(/\/+$/, '');
+          const targetUrl = new URL(`${resolved.url.origin}${basePath}/api/rpc`);
+          const resp = await pinnedHttpRequestAnyAddress(targetUrl, resolved.addresses, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${workerToken}`,
             },
-            requiredCapabilities: step.placement?.requiredCapabilities,
-            bearerToken: workerToken,
+            body: JSON.stringify({
+              method: 'workflows.executeStep',
+              params: {
+                runId,
+                stepId: step.id,
+                stepName: step.name,
+                prompt: step.prompt,
+                priorOutputs,
+                fencingEpoch: lease.fencingEpoch,
+              },
+            }),
+            signal: signal ?? AbortSignal.timeout(20_000),
           });
+          if (!resp.ok) {
+            throw new Error(`Cluster worker "${claimedNode.id}" returned HTTP ${resp.status}`);
+          }
+          const parsedResp = await readBoundedJsonStrict(resp, 2 * 1024 * 1024, 'Cluster workflow step response');
+          const resultPayload =
+            parsedResp && typeof parsedResp === 'object' && 'result' in parsedResp
+              ? (parsedResp as { readonly result?: unknown }).result
+              : parsedResp;
           jobLeaseManager.completeJob({
             kind: 'job.result',
             jobId,
@@ -722,19 +793,24 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
             workerNodeId: nodeId,
             fencingEpoch: lease.fencingEpoch,
             ok: true,
-            result: dispatched.result,
+            result: resultPayload,
             finishedAt: daemon.clockNow(),
           });
-          return typeof dispatched.result === 'string'
-            ? dispatched.result
-            : JSON.stringify(dispatched.result ?? '');
+          return typeof resultPayload === 'string'
+            ? resultPayload
+            : JSON.stringify(resultPayload ?? '');
         } catch (err) {
-          throw new RemoteWorkerDisconnectedError(
-            nodeId,
-            lease.fencingEpoch,
-            err instanceof Error ? err.message : String(err),
-          );
+          const safeMsg = redactLocalText(err instanceof Error ? err.message : String(err), errorSecrets);
+          throw new RemoteWorkerDisconnectedError(nodeId, lease.fencingEpoch, safeMsg);
         }
+      }
+
+      if (!clusterService.group.getStatus().inGroup) {
+        throw new RemoteWorkerDisconnectedError(
+          nodeId,
+          lease.fencingEpoch,
+          'Cluster node is not in an active mesh group',
+        );
       }
 
       // Mesh-based execution: emit job.claim and await fenced job.result or abort/disconnect
@@ -762,24 +838,22 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
         };
         signal?.addEventListener('abort', onAbort, { once: true });
 
-        if (clusterService!.group.getStatus().inGroup) {
-          sendMeshExecutionFrame(
-            clusterService!.group,
-            {
-              kind: 'job.claim',
-              jobId,
-              sessionId: `workflow:${runId}`,
-              ownerNodeId,
-              workerNodeId: nodeId,
-              fencingEpoch: lease.fencingEpoch,
-              leaseTtlMs: lease.leaseTtlMs,
-              method: 'workflows.executeStep',
-              params: { runId, stepId: step.id, stepName: step.name, prompt: step.prompt, priorOutputs },
-              issuedAt: daemon.clockNow(),
-            },
-            nodeId,
-          );
-        }
+        sendMeshExecutionFrame(
+          clusterService!.group,
+          {
+            kind: 'job.claim',
+            jobId,
+            sessionId: `workflow:${runId}`,
+            ownerNodeId,
+            workerNodeId: nodeId,
+            fencingEpoch: lease.fencingEpoch,
+            leaseTtlMs: lease.leaseTtlMs,
+            method: 'workflows.executeStep',
+            params: { runId, stepId: step.id, stepName: step.name, prompt: step.prompt, priorOutputs },
+            issuedAt: daemon.clockNow(),
+          },
+          nodeId,
+        );
       });
     },
     releaseNode: ({ runId, stepId, nodeId, fencingToken, reason }) => {

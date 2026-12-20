@@ -566,22 +566,24 @@ function segmentMatchesSensitiveGlob(seg: string): boolean {
 }
 
 export function pathMatchesSensitivePattern(rawPath: string): boolean {
-  if (SENSITIVE_PATH_PATTERNS.some((re) => re.test(rawPath))) return true;
+  const slashPath = rawPath.replace(/\\/g, '/');
+  if (SENSITIVE_PATH_PATTERNS.some((re) => re.test(rawPath) || re.test(slashPath))) return true;
   const braceRes = rawPath.includes('{') && rawPath.includes('}') ? expandShellBraces(rawPath, 64) : { values: [rawPath], truncated: false };
   if (braceRes.truncated) {
     // Truncated brace expansion touching dotfiles, extensions, wildcards, or brace-led path segments: fail closed.
     if (
       rawPath.includes('.')
       || /[*?[]/.test(rawPath)
-      || /(?:^|[\s/"'=<>(`;|&:])\{/.test(rawPath)
+      || /(?:^|[\s/\\"'=<>(`;|&:])\{/.test(rawPath)
     ) {
       return true;
     }
   }
   for (const variant of braceRes.values) {
-    if (variant !== rawPath && SENSITIVE_PATH_PATTERNS.some((re) => re.test(variant))) return true;
+    const slashVariant = variant.replace(/\\/g, '/');
+    if (variant !== rawPath && SENSITIVE_PATH_PATTERNS.some((re) => re.test(variant) || re.test(slashVariant))) return true;
     if (/[*?[]/.test(variant) || /[@+!*?]\(/.test(variant)) {
-      const segs = variant.replace(/\\/g, '/').split('/').filter((s) => s.length > 0 && s !== '.');
+      const segs = slashVariant.split('/').filter((s) => s.length > 0 && s !== '.');
       for (const seg of segs) {
         if (segmentMatchesSensitiveGlob(seg)) {
           return true;

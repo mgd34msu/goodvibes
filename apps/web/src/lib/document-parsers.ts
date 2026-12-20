@@ -81,12 +81,19 @@ export function getDocumentMimeType(kind: DocumentArtifactKind): string {
   return kind === 'pdf' ? 'application/pdf' : OFFICE_MIME_TYPES[kind];
 }
 
+const MAX_BASE64_CHARS = Math.ceil((MAX_DOCUMENT_BYTES * 4) / 3) + 128;
+
 export function decodeBase64Bytes(raw: string): Uint8Array | null {
-  const dataUriMatch = /^data:[^;,]*;base64,([\s\S]+)$/i.exec(raw.trim());
-  const b64 = (dataUriMatch ? dataUriMatch[1] ?? '' : raw).replace(/\s+/g, '');
-  if (!b64) return null;
+  const trimmed = raw.trim();
+  const dataUriMatch = /^data:[^;,]*;base64,([\s\S]+)$/i.exec(trimmed);
+  const candidate = dataUriMatch ? (dataUriMatch[1] ?? '') : trimmed;
+  if (!candidate) return null;
+  // Reject wildly oversized inputs before whitespace stripping or base64 decoding
+  if (candidate.length > MAX_BASE64_CHARS * 2) return null;
+  const b64 = candidate.replace(/\s+/g, '');
+  if (!b64 || b64.length > MAX_BASE64_CHARS) return null;
   const decoded = safeAtob(b64);
-  if (decoded === null) return null;
+  if (decoded === null || decoded.length > MAX_DOCUMENT_BYTES) return null;
   const bytes = new Uint8Array(decoded.length);
   for (let i = 0; i < decoded.length; i += 1) {
     bytes[i] = decoded.charCodeAt(i);
@@ -201,6 +208,7 @@ export async function parseSafeZipArchive(bytes: Uint8Array): Promise<Map<string
 
   let cursor = cdOffset;
   let totalUncompressed = 0;
+  let actualTotalInflated = 0;
 
   for (let idx = 0; idx < totalEntries; idx += 1) {
     if (cursor + 46 > bytes.byteLength || view.getUint32(cursor, true) !== 0x02014b50) {
@@ -248,11 +256,27 @@ export async function parseSafeZipArchive(bytes: Uint8Array): Promise<Map<string
       throw new Error(`Archive entry "${entryName}" data out of bounds`);
     }
 
+    const remainingBudget = MAX_ZIP_TOTAL_BYTES - actualTotalInflated;
+    if (remainingBudget <= 0) {
+      throw new Error('Archive total decompressed size exceeds safety limit');
+    }
     const slice = bytes.subarray(dataStart, dataEnd);
     if (method === 0) {
+      if (slice.byteLength > MAX_ZIP_ENTRY_BYTES || slice.byteLength > remainingBudget) {
+        throw new Error(`Archive entry "${entryName}" exceeds safety size limit`);
+      }
+      actualTotalInflated += slice.byteLength;
       files.set(entryName, slice);
     } else if (method === 8) {
-      const inflated = await inflateStreamBytes(slice, 'deflate-raw', MAX_ZIP_ENTRY_BYTES);
+      const entryCap = Math.min(MAX_ZIP_ENTRY_BYTES, remainingBudget);
+      const inflated = await inflateStreamBytes(slice, 'deflate-raw', entryCap);
+      if (inflated.byteLength / Math.max(1, compressedSize) > MAX_ZIP_RATIO) {
+        throw new Error(`Archive entry "${entryName}" rejected (suspicious actual compression ratio)`);
+      }
+      actualTotalInflated += inflated.byteLength;
+      if (actualTotalInflated > MAX_ZIP_TOTAL_BYTES) {
+        throw new Error('Archive total decompressed size exceeds safety limit');
+      }
       files.set(entryName, inflated);
     }
   }

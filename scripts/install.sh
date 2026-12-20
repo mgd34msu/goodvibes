@@ -3,7 +3,8 @@ set -eu
 
 # GoodVibes v4 remote release installer (curl -fsSL ... | sh)
 # POSIX sh compatible (dash/ash/bash/zsh). Supports Linux and macOS (x64 / arm64)
-# with mandatory SHA-256 checksum verification and staged atomic binary swap.
+# with mandatory SHA-256 checksum verification, archive member-type validation,
+# and staged atomic binary swap.
 # Isolates v4 runtime state under ~/.goodvibes/v4/ and never mutates v3 ~/.goodvibes/.
 
 REPO="${GOODVIBES_RELEASE_REPO:-mgd34msu/goodvibes}"
@@ -49,6 +50,16 @@ EOF
   esac
 done
 
+# Strictly validate REPO and VERSION before interpolating into release URLs
+if ! printf '%s\n' "$REPO" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' || printf '%s\n' "$REPO" | grep -Fq '..'; then
+  echo "Invalid GOODVIBES_RELEASE_REPO: ${REPO}" >&2
+  exit 2
+fi
+if ! printf '%s\n' "$VERSION" | grep -Eq '^(latest|v[0-9A-Za-z._+-]+)$' || printf '%s\n' "$VERSION" | grep -Fq '..'; then
+  echo "Invalid GOODVIBES_VERSION: ${VERSION}" >&2
+  exit 2
+fi
+
 OS_RAW="$(uname -s)"
 ARCH_RAW="$(uname -m)"
 case "$OS_RAW" in
@@ -92,16 +103,16 @@ else
   curl --proto '=https' --proto-redir '=https' -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 fi
 
-EXPECTED_SHA="$(awk -v file="$ASSET" '$2 == file || $2 == "*"file { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt")"
-if [ -z "$EXPECTED_SHA" ]; then
-  echo "Checksum entry for ${ASSET} not found in SHA256SUMS.txt" >&2
+EXPECTED_SHA="$(awk -v file="$ASSET" '$2 == file || $2 == "*"file { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt" | tr '[:upper:]' '[:lower:]')"
+if [ -z "$EXPECTED_SHA" ] || ! printf '%s\n' "$EXPECTED_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
+  echo "Invalid or missing SHA-256 checksum entry for ${ASSET} in SHA256SUMS.txt" >&2
   exit 1
 fi
 
 if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
+  ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{ print $1 }' | tr '[:upper:]' '[:lower:]')"
 elif command -v shasum >/dev/null 2>&1; then
-  ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
+  ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{ print $1 }' | tr '[:upper:]' '[:lower:]')"
 else
   echo "Neither sha256sum nor shasum is installed; cannot verify archive integrity." >&2
   exit 1
@@ -114,14 +125,26 @@ if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
   exit 1
 fi
 
-if ! tar -tzf "${TMP_DIR}/${ASSET}" | awk '/^\// || /(^|\/)\.\.(\/|$)/ { exit 1 }'; then
+# Reject path traversal, absolute paths, and non-regular/non-directory archive entries
+# (symlinks 'l', hardlinks 'h', block/char devices 'b'/'c', FIFOs 'p', sockets 's').
+if ! tar -tzf "${TMP_DIR}/${ASSET}" | awk '/^\// || /(^|\/)\.\.(\/|$)/ || /\\/ { exit 1 }'; then
   echo "Refused unsafe archive entry path in ${ASSET}" >&2
+  exit 1
+fi
+if ! tar -tvzf "${TMP_DIR}/${ASSET}" | awk 'substr($1, 1, 1) !~ /^[-d]$/ || / -> / || / link to / { exit 1 }'; then
+  echo "Refused unsafe archive entry type (symlink, hardlink, or special file) in ${ASSET}" >&2
   exit 1
 fi
 
 STAGE_DIR="${TMP_DIR}/stage"
 mkdir -p "$STAGE_DIR" "$INSTALL_DIR" "$BIN_DIR"
 tar -xzf "${TMP_DIR}/${ASSET}" -C "$STAGE_DIR"
+
+# Post-extraction defense-in-depth: refuse any symlink inside the staged tree
+if [ -n "$(find "$STAGE_DIR" -type l -print -quit 2>/dev/null)" ]; then
+  echo "Refused extracted symlink inside ${ASSET}" >&2
+  exit 1
+fi
 
 INSTALLED_COUNT=0
 for bin_name in goodvibes goodvibes-agent goodvibes-daemon; do

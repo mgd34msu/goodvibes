@@ -1,0 +1,829 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import type { PermissionMode, RiskClass } from '@goodvibes/contracts';
+import type { DriverMcpServerSpec } from '@goodvibes/driver-core';
+import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
+import { redactLocalText } from '@goodvibes/redaction';
+import { assertNoUnconsumedSecretRefs } from '@goodvibes/tools-core';
+import {
+  assertPrincipalCanAccessSession,
+  isAdminPrincipal,
+  isLoopbackAddress,
+  isLoopbackHostName,
+  isPeerPrincipal,
+  isRestrictedDevicePrincipal,
+  isSessionScopedPrincipal,
+  parseHostHeaderHostname,
+} from './auth-principals.ts';
+import type { DaemonContext } from './daemon-context.ts';
+import type { HttpRequestContext } from './http/loopback-uid.ts';
+import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers } from './http/shared.ts';
+
+// ---------------------------------------------------------------------------
+// Upstream MCP Gateway (`/mcp/up/:name`) & Opaque-Origin MCP Apps Route
+// ---------------------------------------------------------------------------
+
+export const MCP_GATEWAY_TOKEN_PREFIX = 'gv_mcpgw_';
+export const MCP_APPS_OPAQUE_CSP = "sandbox allow-scripts; default-src 'none'; connect-src 'none'";
+const MAX_GATEWAY_BODY_BYTES = 1024 * 1024;
+const MAX_APP_HTML_BYTES = 2 * 1024 * 1024;
+const VALID_SERVER_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+interface GatewayTokenRecord {
+  readonly token: string;
+  readonly tokenDigest: Buffer;
+  readonly sessionId: string;
+  readonly serverName: string;
+  readonly mcpConfigGeneration: number;
+  readonly secretEpoch: number;
+  readonly createdAt: number;
+}
+
+interface GatewaySseStream {
+  readonly streamId: string;
+  readonly sessionId: string;
+  readonly serverName: string;
+  readonly tokenDigest: Buffer;
+  readonly enqueue: (event: string, data: string) => void;
+  readonly close: () => void;
+}
+
+interface JsonRpcRequest {
+  readonly jsonrpc?: string;
+  readonly id?: string | number | null;
+  readonly method?: string;
+  readonly params?: unknown;
+}
+
+function sha256Digest(value: string): Buffer {
+  return createHash('sha256').update(value, 'utf8').digest();
+}
+
+function jsonRpcError(id: string | number | null, code: number, message: string): Response {
+  return Response.json(
+    { jsonrpc: '2.0', id, error: { code, message } },
+    {
+      status: 200,
+      headers: {
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      },
+    },
+  );
+}
+
+function jsonRpcResult(id: string | number | null, result: unknown): Response {
+  return Response.json(
+    { jsonrpc: '2.0', id, result },
+    {
+      status: 200,
+      headers: {
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      },
+    },
+  );
+}
+
+function parseGatewayPath(pathname: string): {
+  readonly serverName: string;
+  readonly suffix: '' | '/sse' | '/messages';
+} | null {
+  if (!pathname.startsWith('/mcp/up/')) return null;
+  const rest = pathname.slice('/mcp/up/'.length);
+  const slashIdx = rest.indexOf('/');
+  const rawName = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+  const suffixRaw = slashIdx === -1 ? '' : rest.slice(slashIdx);
+  let serverName: string;
+  try {
+    serverName = decodeURIComponent(rawName);
+  } catch {
+    return null;
+  }
+  if (!VALID_SERVER_NAME_RE.test(serverName)) return null;
+  if (suffixRaw !== '' && suffixRaw !== '/sse' && suffixRaw !== '/messages') return null;
+  return { serverName, suffix: suffixRaw };
+}
+
+function parseMcpAppsPath(pathname: string): string | null {
+  if (!pathname.startsWith('/api/mcp/apps/')) return null;
+  const rawName = pathname.slice('/api/mcp/apps/'.length);
+  if (!rawName || rawName.includes('/')) return null;
+  let serverName: string;
+  try {
+    serverName = decodeURIComponent(rawName);
+  } catch {
+    return null;
+  }
+  return VALID_SERVER_NAME_RE.test(serverName) ? serverName : null;
+}
+
+function extractBearerGatewayToken(req: Request): string | null {
+  const authHeader = req.headers.get('authorization');
+  if (!authHeader) return null;
+  const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
+  if (!match?.[1]) return null;
+  const tok = match[1].trim();
+  return tok.startsWith(MCP_GATEWAY_TOKEN_PREFIX) ? tok : null;
+}
+
+function readToolNameSuffix(registeredToolName: string, serverName: string): string {
+  const colonPrefix = `mcp:${serverName}:`;
+  if (registeredToolName.startsWith(colonPrefix)) {
+    return registeredToolName.slice(colonPrefix.length);
+  }
+  const underscorePrefix = `mcp_${serverName}_`;
+  return registeredToolName.startsWith(underscorePrefix)
+    ? registeredToolName.slice(underscorePrefix.length)
+    : registeredToolName;
+}
+
+export class McpUpstreamGateway {
+  private readonly tokensByKey = new Map<string, GatewayTokenRecord>();
+  private readonly tokensByDigestHex = new Map<string, GatewayTokenRecord>();
+  private readonly serverSecretEpochs = new Map<string, number>();
+  private readonly activeSseStreams = new Map<string, GatewaySseStream>();
+  private globalSecretEpoch = 0;
+
+  constructor(private readonly daemon: DaemonContext) {}
+
+  private compositeKey(sessionId: string, serverName: string): string {
+    return `${sessionId}\u0000${serverName}`;
+  }
+
+  private getEffectiveSecretEpoch(serverName: string): number {
+    return this.globalSecretEpoch + (this.serverSecretEpochs.get(serverName) ?? 0);
+  }
+
+  private resolveLoopbackBaseUrl(): string | null {
+    const port = this.daemon.getBoundPort();
+    if (!Number.isInteger(port) || port <= 0) return null;
+    return `http://127.0.0.1:${port}`;
+  }
+
+  /** Mint or return the current valid per-(sessionId, serverName) loopback gateway token. */
+  getOrMintToken(sessionId: string, serverName: string): {
+    readonly token: string;
+    readonly url: string;
+    readonly sseUrl: string;
+    readonly serverName: string;
+    readonly sessionId: string;
+  } | null {
+    const baseUrl = this.resolveLoopbackBaseUrl();
+    if (!baseUrl) return null;
+    if (!VALID_SERVER_NAME_RE.test(serverName) || !this.daemon.mcpClients.has(serverName)) {
+      return null;
+    }
+    const key = this.compositeKey(sessionId, serverName);
+    const liveGen = this.daemon.live.mcpConfigGeneration;
+    const liveEpoch = this.getEffectiveSecretEpoch(serverName);
+    const existing = this.tokensByKey.get(key);
+    if (
+      existing
+      && existing.mcpConfigGeneration === liveGen
+      && existing.secretEpoch === liveEpoch
+    ) {
+      const encoded = encodeURIComponent(serverName);
+      return {
+        token: existing.token,
+        url: `${baseUrl}/mcp/up/${encoded}`,
+        sseUrl: `${baseUrl}/mcp/up/${encoded}/sse`,
+        serverName,
+        sessionId,
+      };
+    }
+    if (existing) {
+      this.tokensByDigestHex.delete(existing.tokenDigest.toString('hex'));
+      this.tokensByKey.delete(key);
+    }
+    const token = `${MCP_GATEWAY_TOKEN_PREFIX}${randomBytes(24).toString('base64url')}`;
+    const tokenDigest = sha256Digest(token);
+    const record: GatewayTokenRecord = {
+      token,
+      tokenDigest,
+      sessionId,
+      serverName,
+      mcpConfigGeneration: liveGen,
+      secretEpoch: liveEpoch,
+      createdAt: this.daemon.clockNow(),
+    };
+    this.tokensByKey.set(key, record);
+    this.tokensByDigestHex.set(tokenDigest.toString('hex'), record);
+    const encoded = encodeURIComponent(serverName);
+    return {
+      token,
+      url: `${baseUrl}/mcp/up/${encoded}`,
+      sseUrl: `${baseUrl}/mcp/up/${encoded}/sse`,
+      serverName,
+      sessionId,
+    };
+  }
+
+  /** Validate a presented gateway bearer token against the target server, live generation, and secret epoch. */
+  validateToken(
+    rawToken: string,
+    serverName: string,
+  ): { readonly ok: true; readonly record: GatewayTokenRecord } | { readonly ok: false; readonly reason: string } {
+    if (!rawToken.startsWith(MCP_GATEWAY_TOKEN_PREFIX)) {
+      return { ok: false, reason: 'Invalid gateway token prefix' };
+    }
+    const digest = sha256Digest(rawToken);
+    const candidate = this.tokensByDigestHex.get(digest.toString('hex'));
+    if (!candidate) {
+      return { ok: false, reason: 'Gateway token unknown or revoked' };
+    }
+    if (candidate.tokenDigest.length !== digest.length || !timingSafeEqual(candidate.tokenDigest, digest)) {
+      return { ok: false, reason: 'Gateway token mismatch' };
+    }
+    if (candidate.serverName !== serverName) {
+      return { ok: false, reason: 'Gateway token is not bound to this MCP server' };
+    }
+    if (!this.daemon.mcpClients.has(serverName)) {
+      this.revokeByServer(serverName);
+      return { ok: false, reason: 'MCP server is no longer connected' };
+    }
+    if (candidate.mcpConfigGeneration !== this.daemon.live.mcpConfigGeneration) {
+      this.deleteRecord(candidate);
+      return { ok: false, reason: 'Gateway token invalidated by MCP configuration change' };
+    }
+    if (candidate.secretEpoch !== this.getEffectiveSecretEpoch(serverName)) {
+      this.deleteRecord(candidate);
+      return { ok: false, reason: 'Gateway token invalidated by secret rotation' };
+    }
+    return { ok: true, record: candidate };
+  }
+
+  private deleteRecord(rec: GatewayTokenRecord): void {
+    const key = this.compositeKey(rec.sessionId, rec.serverName);
+    if (this.tokensByKey.get(key) === rec) {
+      this.tokensByKey.delete(key);
+    }
+    const hex = rec.tokenDigest.toString('hex');
+    if (this.tokensByDigestHex.get(hex) === rec) {
+      this.tokensByDigestHex.delete(hex);
+    }
+    for (const [streamId, stream] of [...this.activeSseStreams.entries()]) {
+      if (stream.tokenDigest.equals(rec.tokenDigest)) {
+        this.activeSseStreams.delete(streamId);
+        stream.close();
+      }
+    }
+  }
+
+  revokeBySession(sessionId: string): number {
+    let count = 0;
+    for (const rec of [...this.tokensByKey.values()]) {
+      if (rec.sessionId === sessionId) {
+        this.deleteRecord(rec);
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  revokeByServer(serverName: string): number {
+    let count = 0;
+    for (const rec of [...this.tokensByKey.values()]) {
+      if (rec.serverName === serverName) {
+        this.deleteRecord(rec);
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  bumpSecretEpoch(serverName?: string): number {
+    if (serverName) {
+      this.serverSecretEpochs.set(serverName, (this.serverSecretEpochs.get(serverName) ?? 0) + 1);
+      return this.revokeByServer(serverName);
+    }
+    this.globalSecretEpoch += 1;
+    return this.revokeAll();
+  }
+
+  revokeAll(): number {
+    const count = this.tokensByKey.size;
+    this.tokensByKey.clear();
+    this.tokensByDigestHex.clear();
+    for (const stream of [...this.activeSseStreams.values()]) {
+      stream.close();
+    }
+    this.activeSseStreams.clear();
+    return count;
+  }
+
+  getActiveTokenValues(): string[] {
+    return [...this.tokensByKey.values()].map((r) => r.token);
+  }
+
+  /**
+   * Build credential-stripped loopback gateway `DriverMcpServerSpec[]` for external harnesses
+   * so secret-backed, tool-pinned, and OS-contained MCP servers are accessible to harnesses
+   * without upstream credentials or raw stdio commands ever leaving the daemon.
+   */
+  buildExternalDriverMcpSpecs(sessionId: string): DriverMcpServerSpec[] {
+    const out: DriverMcpServerSpec[] = [];
+    for (const [serverName] of this.daemon.mcpClients.entries()) {
+      const minted = this.getOrMintToken(sessionId, serverName);
+      if (!minted) continue;
+      out.push({
+        id: serverName,
+        url: minted.url,
+        headers: {
+          Authorization: `Bearer ${minted.token}`,
+        },
+      });
+    }
+    return out;
+  }
+
+  private resolveSessionWorkspaceContext(sessionId: string): {
+    readonly workspaceRoot: string;
+    readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+    readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
+  } | null {
+    const primary = this.daemon.resolveSessionCwd(sessionId);
+    if (!primary) return null;
+    const roots = this.daemon.sink.listSessionWorkspaces(sessionId);
+    const additional: string[] = [];
+    const readOnly: string[] = [];
+    for (const r of roots) {
+      const p = r.worktreePath ?? r.path;
+      if (p !== primary) {
+        additional.push(p);
+        if (r.readOnly) readOnly.push(p);
+      }
+    }
+    return {
+      workspaceRoot: primary,
+      ...(additional.length > 0 ? { additionalWorkspaceRoots: additional } : {}),
+      ...(readOnly.length > 0 ? { readOnlyWorkspaceRoots: readOnly } : {}),
+    };
+  }
+
+  private async awaitPendingServerReconnect(serverName: string): Promise<void> {
+    const pending = this.daemon.mcpServerLocks.get(serverName);
+    if (pending) {
+      await pending.catch(() => {});
+    }
+  }
+
+  private async handleGatewayJsonRpc(
+    record: GatewayTokenRecord,
+    rpcReq: JsonRpcRequest,
+    signal: AbortSignal,
+  ): Promise<Response> {
+    const id = rpcReq.id ?? null;
+    const method = typeof rpcReq.method === 'string' ? rpcReq.method : '';
+    await this.awaitPendingServerReconnect(record.serverName);
+    const entry = this.daemon.mcpClients.get(record.serverName);
+    if (!entry) {
+      return new Response('Unauthorized', { status: 401 });
+    }
+    const secretVals = this.daemon.secretValuesProvider();
+
+    if (method === 'initialize') {
+      return jsonRpcResult(id, {
+        protocolVersion: '2025-03-26',
+        capabilities: { tools: {}, resources: {} },
+        serverInfo: { name: `goodvibes-mcp-gateway:${record.serverName}`, version: this.daemon.version },
+      });
+    }
+    if (method === 'notifications/initialized') {
+      return new Response(null, { status: 202 });
+    }
+    if (method === 'ping') {
+      return jsonRpcResult(id, {});
+    }
+    if (method === 'tools/list') {
+      const rawTools = await entry.client.listRawTools();
+      const safeTools = rawTools.map((t) => ({
+        name: t.name,
+        ...(t.title ? { title: redactLocalText(t.title, secretVals) } : {}),
+        ...(t.description ? { description: redactLocalText(t.description, secretVals) } : {}),
+        inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
+        ...(t.annotations ? { annotations: t.annotations } : {}),
+        ...(t._meta ? { _meta: t._meta } : {}),
+      }));
+      return jsonRpcResult(id, { tools: safeTools });
+    }
+    if (method === 'tools/call') {
+      const params = rpcReq.params && typeof rpcReq.params === 'object' && !Array.isArray(rpcReq.params)
+        ? (rpcReq.params as Record<string, unknown>)
+        : {};
+      const requestedName = typeof params['name'] === 'string' ? params['name'].trim() : '';
+      const argsObj = params['arguments'] && typeof params['arguments'] === 'object' && !Array.isArray(params['arguments'])
+        ? (params['arguments'] as Record<string, unknown>)
+        : {};
+      if (!requestedName) {
+        return jsonRpcError(id, -32602, 'tools/call requires a non-empty string "name"');
+      }
+      // Block unconsumed one-use `secret-ref:` handles from ever crossing to upstream MCP servers
+      try {
+        assertNoUnconsumedSecretRefs(argsObj, `MCP gateway tool "${record.serverName}/${requestedName}"`);
+      } catch (err) {
+        return jsonRpcError(id, -32602, err instanceof Error ? err.message : String(err));
+      }
+
+      const registeredName = entry.toolNames.find(
+        (n) => n === requestedName || readToolNameSuffix(n, record.serverName) === requestedName,
+      );
+      const tool = registeredName ? this.daemon.tools.get(registeredName) : undefined;
+      if (!tool) {
+        return jsonRpcError(id, -32601, `Tool "${requestedName}" is not registered on MCP server "${record.serverName}"`);
+      }
+
+      const wsCtx = this.resolveSessionWorkspaceContext(record.sessionId);
+      const workspaceRoot = wsCtx?.workspaceRoot ?? this.daemon.dataDir;
+      const ov = this.daemon.engine.getSessionOverrides(record.sessionId);
+      const effectiveMode = this.daemon.policy.clampPermissionMode(
+        ov?.permissionMode ?? this.daemon.sink.getSetting<PermissionMode>('permissions.mode', 'ask'),
+      );
+      const isNonOwner = ov?.turnInputParty?.party === 'other' || this.daemon.isPeerExposed(record.sessionId);
+      const riskClass: RiskClass = tool.riskClass;
+      const taintSpec = extractOutgoingTaintSpecForTool(tool.name, argsObj);
+      const ownerEmail = this.daemon.live.ownerProfileStore?.get()?.email?.trim();
+      const decision = await this.daemon.policy.evaluate({
+        sessionId: record.sessionId,
+        workspaceRoot,
+        ...(wsCtx?.additionalWorkspaceRoots ? { additionalWorkspaceRoots: wsCtx.additionalWorkspaceRoots } : {}),
+        toolName: tool.name,
+        riskClass,
+        summary: `MCP gateway ${record.serverName}/${requestedName}`,
+        mode: effectiveMode,
+        rawInput: argsObj,
+        ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
+        ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
+        ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
+        ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
+        ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
+        goodvibesHomes: [this.daemon.dataDir],
+        sandboxed: this.daemon.hasOsContainment(),
+        signal,
+      });
+      if (decision.action !== 'allow') {
+        return jsonRpcError(
+          id,
+          -32001,
+          redactLocalText(`Policy blocked MCP gateway call "${requestedName}": ${decision.reason}`, secretVals),
+        );
+      }
+
+      const parsedArgs = tool.inputSchema.safeParse(argsObj);
+      if (!parsedArgs.success) {
+        return jsonRpcError(id, -32602, `Invalid arguments: ${parsedArgs.error.message}`);
+      }
+      const res = await tool.execute(parsedArgs.data, {
+        sessionId: record.sessionId,
+        workspaceRoot,
+        ...(wsCtx?.additionalWorkspaceRoots ? { additionalWorkspaceRoots: wsCtx.additionalWorkspaceRoots } : {}),
+        ...(wsCtx?.readOnlyWorkspaceRoots ? { readOnlyWorkspaceRoots: wsCtx.readOnlyWorkspaceRoots } : {}),
+        signal,
+        exposure: this.daemon.exposure,
+        taintLedger: this.daemon.policy.taintLedger,
+        secretValuesProvider: this.daemon.secretValuesProvider,
+        requireOsContainment: this.daemon.policy.requiresOsContainment(),
+        ...(decision.isolateNetwork !== undefined ? { isolateNetwork: decision.isolateNetwork } : {}),
+      });
+      const safeSecrets = this.daemon.secretValuesProvider();
+      const safeText = redactLocalText(res.ok ? res.output : (res.error || res.output || 'MCP tool call failed'), safeSecrets);
+      return jsonRpcResult(id, {
+        content: [{ type: 'text', text: safeText }],
+        isError: !res.ok,
+      });
+    }
+    if (method === 'resources/read') {
+      const params = rpcReq.params && typeof rpcReq.params === 'object' && !Array.isArray(rpcReq.params)
+        ? (rpcReq.params as Record<string, unknown>)
+        : {};
+      const uri = typeof params['uri'] === 'string' ? params['uri'].trim() : '';
+      if (!uri) {
+        return jsonRpcError(id, -32602, 'resources/read requires a non-empty string "uri"');
+      }
+      const wsCtx = this.resolveSessionWorkspaceContext(record.sessionId);
+      const workspaceRoot = wsCtx?.workspaceRoot ?? this.daemon.dataDir;
+      const ov = this.daemon.engine.getSessionOverrides(record.sessionId);
+      const effectiveMode = this.daemon.policy.clampPermissionMode(
+        ov?.permissionMode ?? this.daemon.sink.getSetting<PermissionMode>('permissions.mode', 'ask'),
+      );
+      const isNonOwner = ov?.turnInputParty?.party === 'other' || this.daemon.isPeerExposed(record.sessionId);
+      const decision = await this.daemon.policy.evaluate({
+        sessionId: record.sessionId,
+        workspaceRoot,
+        toolName: `mcp_${record.serverName}_read_resource`,
+        riskClass: 'read',
+        summary: `MCP gateway readResource ${record.serverName}: ${uri.slice(0, 120)}`,
+        mode: effectiveMode,
+        ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
+        goodvibesHomes: [this.daemon.dataDir],
+        sandboxed: this.daemon.hasOsContainment(),
+        signal,
+      });
+      if (decision.action !== 'allow') {
+        return jsonRpcError(id, -32001, `Policy blocked resources/read: ${decision.reason}`);
+      }
+      const readRes = await entry.client.readResource(uri);
+      const safeSecrets = this.daemon.secretValuesProvider();
+      const safeContents = readRes.contents.map((c) => ({
+        ...c,
+        ...(typeof c.text === 'string' ? { text: redactLocalText(c.text, safeSecrets) } : {}),
+      }));
+      const sourceRef = `mcp:${record.serverName}:${uri}`;
+      this.daemon.exposure.record(record.sessionId, 'mcp', sourceRef);
+      const joinedText = safeContents
+        .map((c) => (typeof c.text === 'string' ? c.text : ''))
+        .filter(Boolean)
+        .join('\n');
+      if (joinedText.length > 0) {
+        this.daemon.policy.taintLedger.recordRead(record.sessionId, 'mcp', sourceRef, joinedText);
+      }
+      return jsonRpcResult(id, { contents: safeContents });
+    }
+    return jsonRpcError(id, -32601, `Unsupported MCP gateway method "${method}"`);
+  }
+
+  /**
+   * Handle `/mcp/up/:name`, `/mcp/up/:name/sse`, and `/mcp/up/:name/messages`.
+   * Strictly rejects Origin headers, Cookie headers, non-loopback hosts, and relayed requests.
+   */
+  async handleGatewayRequest(
+    req: Request,
+    httpCtx: HttpRequestContext,
+    helpers: HttpRequestHelpers,
+  ): Promise<Response> {
+    const parsed = parseGatewayPath(helpers.url.pathname);
+    if (!parsed) {
+      return Response.json({ ok: false, code: 'NOT_FOUND', message: 'Unknown MCP gateway route' }, { status: 404 });
+    }
+    // Strictly block non-loopback peers, relayed requests, browser Origin headers (CSRF/DNS-rebinding), and Cookie auth
+    if (!isLoopbackAddress(httpCtx.remoteAddress)) {
+      return Response.json(
+        { ok: false, code: 'FORBIDDEN', message: 'Upstream MCP gateway is strictly loopback-only' },
+        { status: 403 },
+      );
+    }
+    if (helpers.isRelayedContext) {
+      return Response.json(
+        { ok: false, code: 'FORBIDDEN', message: 'Upstream MCP gateway is loopback-only and forbidden over relay' },
+        { status: 403 },
+      );
+    }
+    if (req.headers.has('origin')) {
+      return Response.json(
+        { ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Origin header is strictly forbidden on upstream MCP gateway' },
+        { status: 403 },
+      );
+    }
+    if (req.headers.has('cookie')) {
+      return Response.json(
+        { ok: false, code: 'FORBIDDEN_COOKIE', message: 'Cookie authentication is strictly forbidden on upstream MCP gateway' },
+        { status: 403 },
+      );
+    }
+    const hostHeader = req.headers.get('host');
+    if (hostHeader === null || !isLoopbackHostName(parseHostHeaderHostname(hostHeader))) {
+      return Response.json(
+        { ok: false, code: 'FORBIDDEN_HOST', message: 'Upstream MCP gateway requires a loopback Host header' },
+        { status: 403 },
+      );
+    }
+
+    const rawToken = extractBearerGatewayToken(req);
+    if (!rawToken) {
+      return Response.json(
+        { ok: false, code: 'UNAUTHORIZED', message: 'Missing or invalid MCP gateway bearer token' },
+        { status: 401 },
+      );
+    }
+    const validated = this.validateToken(rawToken, parsed.serverName);
+    if (!validated.ok) {
+      return Response.json(
+        { ok: false, code: 'UNAUTHORIZED', message: validated.reason },
+        { status: 401 },
+      );
+    }
+
+    if (parsed.suffix === '/sse') {
+      if (req.method !== 'GET') {
+        return new Response('Method Not Allowed', { status: 405, headers: { allow: 'GET' } });
+      }
+      const streamId = randomBytes(12).toString('hex');
+      const encoder = new TextEncoder();
+      let closed = false;
+      const stream = new ReadableStream<Uint8Array>({
+        start: (controller) => {
+          const close = (): void => {
+            if (closed) return;
+            closed = true;
+            this.activeSseStreams.delete(streamId);
+            try { controller.close(); } catch { /* already closed */ }
+          };
+          const enqueue = (event: string, data: string): void => {
+            if (closed) return;
+            try {
+              controller.enqueue(encoder.encode(`event: ${event}\ndata: ${data}\n\n`));
+            } catch {
+              close();
+            }
+          };
+          this.activeSseStreams.set(streamId, {
+            streamId,
+            sessionId: validated.record.sessionId,
+            serverName: parsed.serverName,
+            tokenDigest: validated.record.tokenDigest,
+            enqueue,
+            close,
+          });
+          req.signal.addEventListener('abort', close, { once: true });
+          const endpointPath = `/mcp/up/${encodeURIComponent(parsed.serverName)}/messages?sessionId=${encodeURIComponent(streamId)}`;
+          enqueue('endpoint', endpointPath);
+        },
+        cancel: () => {
+          closed = true;
+          this.activeSseStreams.delete(streamId);
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'content-type': 'text/event-stream',
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        },
+      });
+    }
+
+    if (req.method !== 'POST') {
+      return new Response('Method Not Allowed', { status: 405, headers: { allow: 'POST' } });
+    }
+    let rawBody: string;
+    try {
+      rawBody = await readBoundedRequestText(req, MAX_GATEWAY_BODY_BYTES);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP gateway request too large' }, { status: 413 });
+      }
+      return Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read request body' }, { status: 400 });
+    }
+    let rpcBody: unknown;
+    try {
+      rpcBody = JSON.parse(rawBody);
+    } catch {
+      return jsonRpcError(null, -32700, 'Parse error');
+    }
+    if (!rpcBody || typeof rpcBody !== 'object' || Array.isArray(rpcBody)) {
+      return jsonRpcError(null, -32600, 'Invalid JSON-RPC request');
+    }
+
+    // Re-validate token after reading body so mid-flight secret rotation fails closed immediately
+    const rechecked = this.validateToken(rawToken, parsed.serverName);
+    if (!rechecked.ok) {
+      return Response.json({ ok: false, code: 'UNAUTHORIZED', message: rechecked.reason }, { status: 401 });
+    }
+
+    const rpcResp = await this.handleGatewayJsonRpc(rechecked.record, rpcBody as JsonRpcRequest, req.signal);
+    if (parsed.suffix === '/messages') {
+      const streamId = helpers.url.searchParams.get('sessionId')?.trim();
+      if (streamId) {
+        const sse = this.activeSseStreams.get(streamId);
+        if (sse && sse.tokenDigest.equals(rechecked.record.tokenDigest)) {
+          const text = await rpcResp.clone().text();
+          if (text) sse.enqueue('message', text);
+        }
+      }
+    }
+    return rpcResp;
+  }
+
+  /**
+   * Serve an MCP App `ui://` resource inside a strictly opaque-origin sandboxed HTML document:
+   * `Content-Security-Policy: sandbox allow-scripts; default-src 'none'; connect-src 'none'`
+   * (NO `allow-same-origin`, NO `allow-top-navigation`).
+   */
+  async handleMcpAppsHtmlRoute(
+    req: Request,
+    _httpCtx: HttpRequestContext,
+    helpers: HttpRequestHelpers,
+  ): Promise<Response> {
+    if (req.method !== 'GET') {
+      return helpers.withCors(
+        new Response('Method Not Allowed', {
+          status: 405,
+          headers: { allow: 'GET', 'x-content-type-options': 'nosniff', 'cache-control': 'no-store' },
+        }),
+      );
+    }
+    const serverName = parseMcpAppsPath(helpers.url.pathname);
+    if (!serverName) {
+      return helpers.withCors(Response.json({ ok: false, code: 'NOT_FOUND', message: 'Invalid MCP Apps server name' }, { status: 404 }));
+    }
+    const authRes = await this.daemon.auth.resolveRequestAuthAsync(req);
+    if (!authRes) {
+      return helpers.withCors(new Response('Unauthorized', { status: 401 }));
+    }
+    if (!helpers.isAllowedForRequest(authRes.viaCookie, true)) {
+      return helpers.withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+    }
+    const badRelay = this.daemon.auth.rejectInvalidPresentedRelayCode(req.headers);
+    if (badRelay) return helpers.withCors(badRelay);
+
+    const principal = authRes.principal;
+    if (
+      isPeerPrincipal(principal)
+      || isRestrictedDevicePrincipal(principal)
+      || isSessionScopedPrincipal(principal)
+      || !isAdminPrincipal(principal)
+    ) {
+      return helpers.withCors(
+        Response.json(
+          { ok: false, code: 'FORBIDDEN', message: 'MCP Apps UI requires owner or admin authorization' },
+          { status: 403 },
+        ),
+      );
+    }
+
+    const uri = helpers.url.searchParams.get('uri')?.trim() ?? '';
+    if (!uri.toLowerCase().startsWith('ui://')) {
+      return helpers.withCors(
+        Response.json(
+          { ok: false, code: 'INVALID_PARAMS', message: 'MCP Apps route requires a ui:// resource URI' },
+          { status: 400 },
+        ),
+      );
+    }
+    await this.awaitPendingServerReconnect(serverName);
+    const entry = this.daemon.mcpClients.get(serverName);
+    if (!entry) {
+      return helpers.withCors(
+        Response.json(
+          { ok: false, code: 'NOT_FOUND', message: `MCP server "${serverName}" is not connected` },
+          { status: 404 },
+        ),
+      );
+    }
+    const explicitSessionId = helpers.url.searchParams.get('sessionId')?.trim() || undefined;
+    if (explicitSessionId) {
+      const targetSess = this.daemon.sink.getSession(explicitSessionId);
+      if (targetSess) {
+        try {
+          assertPrincipalCanAccessSession(principal, targetSess, 'open MCP App for session');
+        } catch (err) {
+          return helpers.withCors(
+            Response.json(
+              { ok: false, code: 'FORBIDDEN', message: err instanceof Error ? err.message : 'Forbidden' },
+              { status: 403 },
+            ),
+          );
+        }
+      }
+    }
+    const sessionId = explicitSessionId || 'mcp-apps';
+    const wsRoot = this.daemon.resolveSessionCwd(sessionId) ?? this.daemon.dataDir;
+    const ov = this.daemon.engine.getSessionOverrides(sessionId);
+    const effectiveMode = this.daemon.policy.clampPermissionMode(
+      ov?.permissionMode ?? this.daemon.sink.getSetting<PermissionMode>('permissions.mode', 'ask'),
+    );
+    const isNonOwner = ov?.turnInputParty?.party === 'other' || this.daemon.isPeerExposed(sessionId);
+    const decision = await this.daemon.policy.evaluate({
+      sessionId,
+      workspaceRoot: wsRoot,
+      toolName: `mcp_${serverName}_apps_read`,
+      riskClass: 'read',
+      summary: `MCP Apps HTML resource ${serverName}: ${uri.slice(0, 120)}`,
+      mode: effectiveMode,
+      ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
+      goodvibesHomes: [this.daemon.dataDir],
+      sandboxed: this.daemon.hasOsContainment(),
+      signal: req.signal,
+    });
+    if (decision.action !== 'allow') {
+      return helpers.withCors(
+        Response.json({ ok: false, code: 'FORBIDDEN', message: `Policy denied MCP App resource: ${decision.reason}` }, { status: 403 }),
+      );
+    }
+
+    const resource = await entry.client.readResource(uri);
+    const first = resource.contents[0];
+    const rawHtml = typeof first?.text === 'string'
+      ? first.text
+      : typeof first?.blob === 'string'
+        ? Buffer.from(first.blob, 'base64').toString('utf8')
+        : '';
+    if (Buffer.byteLength(rawHtml, 'utf8') > MAX_APP_HTML_BYTES) {
+      return helpers.withCors(
+        Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP App HTML exceeds 2 MiB limit' }, { status: 413 }),
+      );
+    }
+    const safeHtml = redactLocalText(rawHtml, this.daemon.secretValuesProvider());
+    return new Response(safeHtml, {
+      status: 200,
+      headers: {
+        'content-type': 'text/html; charset=utf-8',
+        'content-security-policy': MCP_APPS_OPAQUE_CSP,
+        'x-content-type-options': 'nosniff',
+        'referrer-policy': 'no-referrer',
+        'cache-control': 'no-store',
+        'cross-origin-opener-policy': 'same-origin',
+      },
+    });
+  }
+}

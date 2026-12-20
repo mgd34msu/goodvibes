@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import type { ModuleContext } from '@goodvibes/contracts';
 import type { CiCheckRun, CiWatchService, CiWatchTarget } from './index.ts';
 
@@ -21,6 +21,12 @@ function timingSafeStringEqual(a: string, b: string): boolean {
   const bufB = Buffer.from(b, 'utf8');
   if (bufA.length !== bufB.length) return false;
   return timingSafeEqual(bufA, bufB);
+}
+
+function timingSafeSecretEqual(a: string, b: string): boolean {
+  const digestA = createHash('sha256').update(a, 'utf8').digest();
+  const digestB = createHash('sha256').update(b, 'utf8').digest();
+  return timingSafeEqual(digestA, digestB);
 }
 
 function headerCI(headers: Readonly<Record<string, string>> | undefined, name: string): string {
@@ -134,7 +140,7 @@ export function registerCiWatchAbiHandlers(
         };
       }
       const presentedToken = headerCI(req.headers, 'x-gitlab-token');
-      if (!presentedToken || !timingSafeStringEqual(presentedToken, expectedToken)) {
+      if (!presentedToken || !timingSafeSecretEqual(presentedToken, expectedToken)) {
         return {
           status: 401,
           body: { ok: false, code: 'INVALID_SIGNATURE', message: 'Invalid X-Gitlab-Token header' },
@@ -260,8 +266,7 @@ export function registerCiWatchAbiHandlers(
         headerCI(req.headers, 'x-forgejo-signature')
         || headerCI(req.headers, 'x-gitea-signature')
         || headerCI(req.headers, 'x-hub-signature-256');
-      const rawBody = req.rawBody ?? '';
-      if (!sigHeader || !verifyForgejoWebhookSignature(secret, rawBody, sigHeader)) {
+      if (typeof req.rawBody !== 'string' || !sigHeader || !verifyForgejoWebhookSignature(secret, req.rawBody, sigHeader)) {
         return {
           status: 401,
           body: { ok: false, code: 'INVALID_SIGNATURE', message: 'Invalid Forgejo webhook HMAC signature' },

@@ -347,7 +347,7 @@ export function importSessions(ctx: ImportContext): { readonly sessionsImported:
         }
       }
 
-      const existingSession = ctx.sink.getSessionDetail(sessionId);
+      const existingSession = ctx.sink.getSession(sessionId);
       const sessionEvents: Array<Parameters<EventSink['commit']>[0][number]> = [];
       let createdNewSession = false;
       if (!existingSession) {
@@ -370,7 +370,11 @@ export function importSessions(ctx: ImportContext): { readonly sessionsImported:
       }
       ctx.seenSessions.add(sessionId);
 
-      const existingMsgIds = new Set(existingSession?.messages.map((m) => m.id) ?? []);
+      const existingMsgIds = new Set<string>(
+        ctx.sink.db.query<{ id: string }, [string]>('SELECT id FROM messages WHERE session_id = ?')
+          .all(sessionId)
+          .map((r) => r.id),
+      );
       let newMessagesForSession = 0;
       for (const msg of dedupedMessages.values()) {
         if (existingMsgIds.has(msg.id)) continue;
@@ -521,7 +525,7 @@ export function importPermissionRules(ctx: ImportContext): number {
             if (
               scope === 'session'
               && !ctx.seenSessions.has(normalizedSessionId)
-              && !ctx.sink.getSessionDetail(normalizedSessionId)
+              && !ctx.sink.getSession(normalizedSessionId)
             ) {
               ctx.addWarning(
                 `Skipped session-scoped v3 permission rule for "${toolName}" in ${rel}: session "${rawSessionId}" was not imported`,

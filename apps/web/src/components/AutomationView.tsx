@@ -224,9 +224,9 @@ export function AutomationView(props: {
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setCiTargets(res.targets ?? []);
       } else if (targetTab === 'hooks') {
-        const res = await reqClient.call<{ rules?: typeof hooks; hooks?: typeof hooks }>('hooks.list', {});
+        const res = await reqClient.call<{ rules?: typeof hooks }>('hooks.list', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setHooks(res.rules ?? res.hooks ?? []);
+        setHooks(res.rules ?? []);
       } else if (targetTab === 'gitlab') {
         if (glPath.trim()) {
           const res = await reqClient.call<{ mergeRequests: typeof glMrs }>('gitlab.mrs.list', { projectPath: glPath.trim() });

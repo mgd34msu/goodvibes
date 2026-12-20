@@ -1115,7 +1115,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
     expect(detectCiPushInCommand('cd "$HOME/repo" && git push origin main')).toBeNull();
   });
 
-  test('Wave 5B: multi-forge (GitHub/GitLab/Forgejo) check fetcher, webhook ingestion, jobLogExcerpt in repair prompts, and projectId persistence', async () => {
+  test('multi-forge (GitHub/GitLab/Forgejo) check fetcher, webhook ingestion, jobLogExcerpt in repair prompts, and projectId persistence', async () => {
     const db = new Database(':memory:');
     try {
       const notifiedFailures: Array<{ id: string; forge: string; projectId?: string; log?: string }> = [];
@@ -1250,6 +1250,63 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       expect(hookPass.matched[0]!.lastStatus).toBe('passing');
       expect(hookPass.matched[0]!.retiredAt).toBeDefined();
       expect(modFailures).toEqual([]);
+
+      mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('webhook routes use constant-time digest comparison for X-Gitlab-Token and reject Forgejo webhooks with missing rawBody', async () => {
+    const db = new Database(':memory:');
+    try {
+      const svc = new CiWatchService(new GitHubForgeService(), db);
+      const routes = new Map<string, (req: { headers?: Record<string, string>; body?: unknown; rawBody?: string }) => Promise<{ status: number; body: unknown }>>();
+      const mod = createCiWatchModule(svc, {
+        resolveSecretAsync: async (key) => {
+          if (key === 'GITLAB_WEBHOOK_SECRET') return 'gitlab-webhook-secret-token-xyz';
+          if (key === 'FORGEJO_WEBHOOK_SECRET') return 'forgejo-webhook-secret-token-xyz';
+          return undefined;
+        },
+      });
+      mod.setup({
+        registerRpc: () => {},
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+        registerHttpRoute: (route) => {
+          routes.set(route.path, route.handler as (req: { headers?: Record<string, string>; body?: unknown; rawBody?: string }) => Promise<{ status: number; body: unknown }>);
+        },
+      });
+
+      const gitlabRoute = routes.get('/api/webhooks/gitlab')!;
+      // Different-length token rejected
+      const shortResp = await gitlabRoute({
+        headers: { 'x-gitlab-token': 'short' },
+        body: { project: { path_with_namespace: 'acme/web' }, object_attributes: { ref: 'main', status: 'failed' } },
+      });
+      expect(shortResp.status).toBe(401);
+
+      const longResp = await gitlabRoute({
+        headers: { 'x-gitlab-token': 'gitlab-webhook-secret-token-xyz-extra-bytes' },
+        body: { project: { path_with_namespace: 'acme/web' }, object_attributes: { ref: 'main', status: 'failed' } },
+      });
+      expect(longResp.status).toBe(401);
+
+      // Exact token accepted
+      const okResp = await gitlabRoute({
+        headers: { 'x-gitlab-token': 'gitlab-webhook-secret-token-xyz' },
+        body: { project: { path_with_namespace: 'acme/web' }, object_attributes: { ref: 'main', status: 'failed' } },
+      });
+      expect(okResp.status).toBe(200);
+
+      // Forgejo webhook with undefined rawBody MUST fail closed (401) even if HMAC of empty string is provided
+      const { createHmac } = await import('node:crypto');
+      const emptySig = createHmac('sha256', 'forgejo-webhook-secret-token-xyz').update('').digest('hex');
+      const forgejoRoute = routes.get('/api/webhooks/forgejo')!;
+      const missingRawResp = await forgejoRoute({
+        headers: { 'x-forgejo-signature': emptySig },
+        body: { repository: { full_name: 'acme/web' }, sha: 'abc123', state: 'failure' },
+      });
+      expect(missingRawResp.status).toBe(401);
 
       mod.dispose?.();
     } finally {

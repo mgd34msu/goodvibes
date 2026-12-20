@@ -46,7 +46,7 @@ const EXPECTED_GROUP_B_TABLES: Readonly<Record<string, readonly string[]>> = {
     'mod_stepup_reg_offers',
   ],
   'mod-schedules': ['mod_schedules', 'mod_schedule_runs'],
-  'mod-skills': ['mod_skills', 'mod_skill_blobs', 'mod_skill_ledger', 'mod_skill_bundles'],
+  'mod-skills': ['mod_skills', 'mod_skill_blobs', 'mod_skill_ledger', 'mod_skill_bundles', 'mod_skill_proposals'],
   'mod-ssh': ['mod_ssh_hosts'],
   'mod-templates': ['mod_templates'],
   'mod-triggers': [
@@ -91,7 +91,7 @@ function makeSpyNamespace(moduleId: string, recorded: string[]): ModuleStorageNa
   };
 }
 
-describe('Phase 3 Wave 1 Group B: storage namespaces, relocated ABI wrappers, domain events, and SQL boundary isolation', () => {
+describe('Opt-in module ABI: storage namespaces, relocated ABI wrappers, domain events, and SQL boundary isolation', () => {
   test('all 13 Group-B DB modules register their exact owned tables via ctx.getStorageNamespace().registerOwnedTables() and enforce ModuleRegistry collision checks', async () => {
     const sink = new EventSink(':memory:');
     const exposure = new ExposureTracker();

@@ -437,7 +437,11 @@ export function parseMarketplaceIndex(
   }
 
   if (version === 1) {
-    if (opts?.requireSigned) {
+    if (
+      opts?.requireSigned
+      || opts?.trustedPublisherFingerprints !== undefined
+      || (opts?.minSequence !== undefined && opts.minSequence > 0)
+    ) {
       throw new Error('Unsigned marketplace index v1 refused: signed v2 catalog is required.');
     }
     const bundles = parseMarketplaceBundleEntries(rec['bundles'] as unknown[]);

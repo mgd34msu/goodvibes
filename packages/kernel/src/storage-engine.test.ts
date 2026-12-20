@@ -18,6 +18,9 @@ import {
   SchemaMigrationIntegrityError,
   SchemaVersionAheadError,
   SessionEngine,
+  SqliteReadWorkerClient,
+  SqliteReadWorkerResetError,
+  SqliteReadWorkerTimeoutError,
   type SchemaMigrationSpec,
 } from './index.ts';
 
@@ -25,17 +28,18 @@ function createTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
-describe('Phase 4 Wave 1 Storage Engine (WL-P4-C1-01..05, BR3, BR4)', () => {
+describe('Storage Engine: migrations, WAL read worker, retention, and vacuum', () => {
   test('migrations: fresh DB, legacy v4 baseline adoption, checksum mismatch, forward-version guard, rebuildTableSafely & N-1 compatibility', () => {
     const dir = createTempDir('gv-p4-migrations-');
     try {
-      // 1. Fresh DB initializes core v1 in schema_migrations with deterministic SHA-256 checksum & INCREMENTAL auto_vacuum
+      const latestCoreVersion = CORE_MIGRATIONS[CORE_MIGRATIONS.length - 1]!.version;
+      // 1. Fresh DB initializes core migrations in schema_migrations with deterministic SHA-256 checksum & INCREMENTAL auto_vacuum
       const freshPath = join(dir, 'fresh.db');
       const freshSink = new EventSink(freshPath);
       try {
-        expect(getSchemaVersion(freshSink.db, 'core')).toBe(1);
+        expect(getSchemaVersion(freshSink.db, 'core')).toBe(latestCoreVersion);
         const applied = listAppliedMigrations(freshSink.db, 'core');
-        expect(applied.length).toBe(1);
+        expect(applied.length).toBe(CORE_MIGRATIONS.length);
         expect(applied[0]?.name).toBe('core_v4_baseline');
         expect(applied[0]?.checksum).toBe(computeMigrationChecksum(CORE_MIGRATIONS[0]!.checksumSource));
         const av = freshSink.db.query<{ auto_vacuum: number }, []>('PRAGMA auto_vacuum').get()?.auto_vacuum;
@@ -43,8 +47,8 @@ describe('Phase 4 Wave 1 Storage Engine (WL-P4-C1-01..05, BR3, BR4)', () => {
 
         // Re-running core migrations is a clean no-op
         const rerun = freshSink.runMigrations('core', CORE_MIGRATIONS);
-        expect(rerun.previousVersion).toBe(1);
-        expect(rerun.currentVersion).toBe(1);
+        expect(rerun.previousVersion).toBe(latestCoreVersion);
+        expect(rerun.currentVersion).toBe(latestCoreVersion);
         expect(rerun.appliedVersions).toEqual([]);
         expect(rerun.adoptedBaseline).toBe(false);
       } finally {
@@ -70,7 +74,7 @@ describe('Phase 4 Wave 1 Storage Engine (WL-P4-C1-01..05, BR3, BR4)', () => {
 
       const adoptedSink = new EventSink(legacyPath);
       try {
-        expect(getSchemaVersion(adoptedSink.db, 'core')).toBe(1);
+        expect(getSchemaVersion(adoptedSink.db, 'core')).toBe(latestCoreVersion);
         expect(adoptedSink.getSession('sess_legacy')?.title).toBe('Imported Legacy Session');
         // Verify additive columns were cleanly added
         const sessCols = new Set(
@@ -237,10 +241,10 @@ describe('Phase 4 Wave 1 Storage Engine (WL-P4-C1-01..05, BR3, BR4)', () => {
         nMinus1Reader.close();
       }
 
-      // Simulate a future binary writing core v2
+      // Simulate a future binary writing a schema version ahead of this binary
       initSink.db.query(
         'INSERT INTO schema_migrations (namespace, version, name, checksum, applied_at) VALUES (?, ?, ?, ?, ?)',
-      ).run('core', 2, 'core_v4_future', 'abc123', Date.now());
+      ).run('core', latestCoreVersion + 1, 'core_v4_future', 'abc123', Date.now());
       initSink.close();
 
       expect(() => new EventSink(forwardPath)).toThrow(SchemaVersionAheadError);
@@ -622,7 +626,7 @@ describe('Phase 4 Wave 1 Storage Engine (WL-P4-C1-01..05, BR3, BR4)', () => {
     }
   });
 
-  test('online incremental vacuum & idle checkpoint (WL-P4-C1-04)', () => {
+  test('online incremental vacuum & idle checkpoint', () => {
     const dir = createTempDir('gv-p4-vacuum-');
     try {
       const walPath = join(dir, 'vacuum-wal.db');
@@ -804,6 +808,15 @@ describe('Phase 4 Wave 1 Storage Engine (WL-P4-C1-01..05, BR3, BR4)', () => {
         expect(pass1.archivedCount).toBe(pass1.prunedCount);
         expect(pass1.skippedActiveTurnCount).toBeGreaterThanOrEqual(2);
         expect(pass1.archiveFile).toBeTruthy();
+        // Contiguous retention invariant: archivedThroughSeq MUST stay strictly below the oldest active-turn event!
+        const oldestActiveSeq = sink.db.query<{ m: number | null }, [string]>(
+          'SELECT MIN(seq) AS m FROM events WHERE session_id = ?',
+        ).get(activeTurnSess.id)?.m ?? 0;
+        expect(oldestActiveSeq).toBeGreaterThan(0);
+        expect(pass1.archivedThroughSeq).toBeLessThan(oldestActiveSeq);
+        const activeReplay = sink.readEventsSince(oldestActiveSeq - 1, activeTurnSess.id);
+        expect(activeReplay.gap).toBe(false);
+        expect(activeReplay.events.some((e) => e.sessionId === activeTurnSess.id)).toBe(true);
 
         // Active turn & streaming message session events MUST still exist in `events`
         const activeEventsLeft = sink.db.query<{ cnt: number }, [string, string]>(
@@ -915,6 +928,178 @@ describe('Phase 4 Wave 1 Storage Engine (WL-P4-C1-01..05, BR3, BR4)', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
       rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  test('runSchemaMigrations supports nested transactions via SAVEPOINT, fails closed on disableForeignKeys in tx, and scopes adoptedBaseline per namespace', () => {
+    const dir = createTempDir('gv-mig-nested-');
+    try {
+      const sink = new EventSink(join(dir, 'nested.db'));
+      try {
+        // Fresh module namespace on an already-migrated core DB MUST report adoptedBaseline === false
+        const modMigs: SchemaMigrationSpec[] = [
+          {
+            version: 1,
+            name: 'mod_demo_v1',
+            checksumSource: 'CREATE TABLE IF NOT EXISTS mod_demo_items (id TEXT PRIMARY KEY);',
+            up: (db) => {
+              db.exec('CREATE TABLE IF NOT EXISTS mod_demo_items (id TEXT PRIMARY KEY);');
+            },
+          },
+        ];
+        const firstRun = runSchemaMigrations(sink.db, 'mod_demo', modMigs);
+        expect(firstRun.adoptedBaseline).toBe(false);
+        expect(firstRun.appliedVersions).toEqual([1]);
+
+        // Running migrations inside an existing transaction uses SAVEPOINT cleanly
+        const modMigsV2: SchemaMigrationSpec[] = [
+          ...modMigs,
+          {
+            version: 2,
+            name: 'mod_demo_v2',
+            checksumSource: 'ALTER TABLE mod_demo_items ADD COLUMN note TEXT;',
+            up: (db) => {
+              db.exec('ALTER TABLE mod_demo_items ADD COLUMN note TEXT;');
+            },
+          },
+        ];
+        sink.db.exec('BEGIN IMMEDIATE;');
+        try {
+          const nestedRes = runSchemaMigrations(sink.db, 'mod_demo', modMigsV2);
+          expect(nestedRes.appliedVersions).toEqual([2]);
+          sink.db.exec('COMMIT;');
+        } catch (err) {
+          sink.db.exec('ROLLBACK;');
+          throw err;
+        }
+        expect(getSchemaVersion(sink.db, 'mod_demo')).toBe(2);
+
+        // disableForeignKeys=true inside an active transaction MUST fail closed
+        const fkMig: SchemaMigrationSpec[] = [
+          ...modMigsV2,
+          {
+            version: 3,
+            name: 'mod_demo_v3_fk',
+            checksumSource: 'SELECT 1;',
+            disableForeignKeys: true,
+            up: () => {},
+          },
+        ];
+        sink.db.exec('BEGIN IMMEDIATE;');
+        try {
+          expect(() => runSchemaMigrations(sink.db, 'mod_demo', fkMig)).toThrow(SchemaMigrationIntegrityError);
+        } finally {
+          sink.db.exec('ROLLBACK;');
+        }
+      } finally {
+        sink.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('WAL read worker snapshot consistency, closed-sink async guards, and closeAsync WAL truncation', async () => {
+    const dir = createTempDir('gv-wal-worker-hardening-');
+    try {
+      const dbPath = join(dir, 'wal.db');
+      const sink = new EventSink(dbPath, { platform: 'linux', filesystemType: 'ext4', dataDir: dir });
+      try {
+        const now = Date.now();
+        sink.commit([
+          { event: { type: 'project.upserted', project: { id: 'p_wal', name: 'WAL', path: dir, createdAt: now, updatedAt: now } } },
+          {
+            sessionId: 's_wal',
+            event: {
+              type: 'session.created',
+              session: {
+                id: 's_wal',
+                projectId: 'p_wal',
+                title: 'WAL Snapshot Consistency',
+                driverId: 'native',
+                status: 'idle',
+                activeTurnId: null,
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+          },
+        ]);
+
+        // Rapid concurrent writes alongside worker reads MUST preserve snapshot consistency
+        const checks: Array<Promise<void>> = [];
+        for (let i = 0; i < 20; i += 1) {
+          sink.commit([
+            {
+              sessionId: 's_wal',
+              event: {
+                type: 'message.upserted',
+                message: {
+                  id: `m_wal_${i}`,
+                  sessionId: 's_wal',
+                  role: 'user',
+                  content: `wal msg ${i}`,
+                  deliveryState: 'sent',
+                  createdAt: now + i,
+                  updatedAt: now + i,
+                },
+              },
+            },
+          ]);
+          checks.push(
+            sink.getShellSnapshotAsync().then((snap) => {
+              expect(snap.cursor).toBeGreaterThanOrEqual(2);
+              expect(snap.sessions.some((s) => s.id === 's_wal')).toBe(true);
+            }),
+            sink.getSessionDetailAsync('s_wal').then((detail) => {
+              expect(detail).toBeDefined();
+              expect(detail!.cursor).toBeGreaterThanOrEqual(detail!.messages.length + 2);
+            }),
+          );
+        }
+        await Promise.all(checks);
+      } finally {
+        await sink.closeAsync();
+      }
+
+      // Calling ANY *Async method after closeAsync() MUST throw 'EventSink is closed'
+      await expect(sink.getShellSnapshotAsync()).rejects.toThrow('EventSink is closed');
+      await expect(sink.getSessionDetailAsync('s_wal')).rejects.toThrow('EventSink is closed');
+      await expect(sink.readEventsSinceAsync(0)).rejects.toThrow('EventSink is closed');
+      await expect(sink.searchSessionsAndMessagesAsync('wal')).rejects.toThrow('EventSink is closed');
+
+      // WAL file must be truncated to 0 bytes (or removed) after closeAsync
+      const walPath = `${dbPath}-wal`;
+      if (existsSync(walPath)) {
+        expect(statSync(walPath).size).toBe(0);
+      }
+
+      // Timeout isolation: when one worker job times out, ONLY the offending job rejects with
+      // SqliteReadWorkerTimeoutError while innocent concurrent siblings receive retryable SqliteReadWorkerResetError
+      const isoClient = new SqliteReadWorkerClient(dbPath, { timeoutMs: 60 });
+      try {
+        const pendingMap = Reflect.get(isoClient, 'pending') as Map<
+          number,
+          { readonly operation: string; readonly resolve: (v: unknown) => void; readonly reject: (e: Error) => void; readonly timer: ReturnType<typeof setTimeout> | undefined }
+        >;
+        let siblingErr: Error | undefined;
+        pendingMap.set(999_999, {
+          operation: 'getShellSnapshot',
+          resolve: () => {},
+          reject: (err) => {
+            siblingErr = err;
+          },
+          timer: undefined,
+        });
+        const resetWorker = Reflect.get(isoClient, 'resetWorker') as (reason: Error) => void;
+        resetWorker.call(isoClient, new SqliteReadWorkerResetError('Worker reset after slow search timed out'));
+        expect(siblingErr).toBeInstanceOf(SqliteReadWorkerResetError);
+        expect(siblingErr).not.toBeInstanceOf(SqliteReadWorkerTimeoutError);
+      } finally {
+        await isoClient.closeAsync();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

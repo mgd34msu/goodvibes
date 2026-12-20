@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
 
 /**
- * Workflow DAG Step Placement & Failover Persistence Helpers (`WL-P5-D1-03`).
+ * Workflow DAG Step Placement & Failover Persistence Helpers.
  *
  * Kept out of `modules/mod-workflows/src/index.ts` to respect the file-size ratchet.
  * Handles remote node selection, fencing token persistence, worker disconnect failover

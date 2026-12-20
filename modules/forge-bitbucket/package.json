@@ -1,0 +1,15 @@
+{
+  "name": "@goodvibes/forge-bitbucket",
+  "version": "4.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@goodvibes/contracts": "workspace:*",
+    "@goodvibes/redaction": "workspace:*",
+    "@goodvibes/sandbox": "workspace:*",
+    "zod": "^3.24.2"
+  }
+}

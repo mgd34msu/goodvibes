@@ -294,6 +294,20 @@ export function rebuildTableSafely(db: Database, opts: RebuildTableSafelyOptions
   }
 }
 
+function extractCreatedTableNames(ddl: string): string[] {
+  const names = new Set<string>();
+  const re =
+    /\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:["'`\[]?[A-Za-z_][A-Za-z0-9_]*["'`\]]?\s*\.\s*)?["'`\[]?([A-Za-z_][A-Za-z0-9_]*)["'`\]]?/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(ddl)) !== null) {
+    const raw = match[1];
+    if (raw && !raw.toLowerCase().startsWith('sqlite_') && raw.toLowerCase() !== 'schema_migrations') {
+      names.add(raw);
+    }
+  }
+  return [...names];
+}
+
 export function runSchemaMigrations(
   db: Database,
   rawNamespace: string,
@@ -324,13 +338,20 @@ export function runSchemaMigrations(
   const baselineVersion = migrations[0]?.version;
   let adoptedBaseline = false;
 
-  // Detect pre-existing unversioned DBs (e.g., legacy v4 or import-v3 DBs) adopting baseline for the first time.
+  // Detect pre-existing unversioned DBs adopting baseline for the first time, scoped strictly to this namespace's tables.
   if (existingRows.length === 0 && migrations.length > 0) {
-    const existingUserTables = db.query<{ cnt: number }, []>(
-      "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'schema_migrations'",
-    ).get()?.cnt ?? 0;
-    if (existingUserTables > 0) {
-      adoptedBaseline = true;
+    const expectedTables =
+      namespace === 'core'
+        ? ['events', 'sessions', 'messages', 'projects', 'outbox']
+        : extractCreatedTableNames(migrations[0]!.checksumSource);
+    if (expectedTables.length > 0) {
+      const placeholders = expectedTables.map(() => '?').join(', ');
+      const existingNsTables = db.query<{ cnt: number }, string[]>(
+        `SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`,
+      ).get(...expectedTables)?.cnt ?? 0;
+      if (existingNsTables > 0) {
+        adoptedBaseline = true;
+      }
     }
   }
 
@@ -345,20 +366,27 @@ export function runSchemaMigrations(
     const expectedChecksum = computeMigrationChecksum(spec.checksumSource);
     if (row.checksum !== expectedChecksum) {
       if (opts?.allowBaselineChecksumAdoption === true && row.version === baselineVersion) {
-        db.exec('BEGIN IMMEDIATE;');
-        try {
+        if (db.inTransaction) {
           db.query(
             'UPDATE schema_migrations SET name = ?, checksum = ?, applied_at = ? WHERE namespace = ? AND version = ?',
           ).run(spec.name, expectedChecksum, nowFn(), namespace, row.version);
-          db.exec('COMMIT;');
           adoptedBaseline = true;
-        } catch (err) {
+        } else {
+          db.exec('BEGIN IMMEDIATE;');
           try {
-            db.exec('ROLLBACK;');
-          } catch {
-            // ignore rollback error
+            db.query(
+              'UPDATE schema_migrations SET name = ?, checksum = ?, applied_at = ? WHERE namespace = ? AND version = ?',
+            ).run(spec.name, expectedChecksum, nowFn(), namespace, row.version);
+            db.exec('COMMIT;');
+            adoptedBaseline = true;
+          } catch (err) {
+            try {
+              db.exec('ROLLBACK;');
+            } catch {
+              // ignore rollback error
+            }
+            throw err;
           }
-          throw err;
         }
       } else {
         throw new SchemaMigrationChecksumError(
@@ -376,7 +404,34 @@ export function runSchemaMigrations(
   for (const spec of migrations) {
     if (spec.version <= previousVersion) continue;
     const checksum = computeMigrationChecksum(spec.checksumSource);
-    const shouldToggleFk = spec.disableForeignKeys === true && !db.inTransaction;
+    if (db.inTransaction) {
+      if (spec.disableForeignKeys === true) {
+        throw new SchemaMigrationIntegrityError(
+          `Migration v${spec.version} (${spec.name}) in namespace "${namespace}" requires disableForeignKeys=true and cannot run inside an active transaction`,
+        );
+      }
+      const savepoint = `gv_mig_${namespace.replace(/[^A-Za-z0-9_]/g, '_')}_v${spec.version}`;
+      db.exec(`SAVEPOINT "${savepoint}";`);
+      try {
+        spec.up(db);
+        db.query(
+          'INSERT INTO schema_migrations (namespace, version, name, checksum, applied_at) VALUES (?, ?, ?, ?, ?)',
+        ).run(namespace, spec.version, spec.name, checksum, nowFn());
+        db.exec(`RELEASE SAVEPOINT "${savepoint}";`);
+        appliedVersions.push(spec.version);
+      } catch (err) {
+        try {
+          db.exec(`ROLLBACK TO SAVEPOINT "${savepoint}";`);
+          db.exec(`RELEASE SAVEPOINT "${savepoint}";`);
+        } catch {
+          // outer tx will handle rollback
+        }
+        throw err;
+      }
+      continue;
+    }
+
+    const shouldToggleFk = spec.disableForeignKeys === true;
     const prevFk = shouldToggleFk
       ? db.query<{ foreign_keys: number }, []>('PRAGMA foreign_keys').get()?.foreign_keys === 1
       : false;
@@ -612,11 +667,129 @@ function applyCoreV1Baseline(db: Database): void {
   ensureColumn(db, 'queued_messages', 'attachments_json', 'TEXT');
 }
 
+const CORE_V2_EXECUTION_DEPTH_DDL = `
+  CREATE TABLE IF NOT EXISTS session_workspaces (
+    session_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    project_id TEXT,
+    role TEXT NOT NULL DEFAULT 'attached',
+    worktree_path TEXT,
+    branch_name TEXT,
+    read_only INTEGER NOT NULL DEFAULT 0,
+    attached_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, path)
+  );
+  CREATE INDEX IF NOT EXISTS idx_session_workspaces_session ON session_workspaces(session_id);
+
+  CREATE TABLE IF NOT EXISTS turn_suspensions (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    turn_id TEXT,
+    reason TEXT NOT NULL,
+    wake_at INTEGER,
+    signal_name TEXT,
+    payload_json TEXT,
+    status TEXT NOT NULL DEFAULT 'suspended',
+    created_at INTEGER NOT NULL,
+    resumed_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_turn_suspensions_session_status ON turn_suspensions(session_id, status);
+  CREATE INDEX IF NOT EXISTS idx_turn_suspensions_due ON turn_suspensions(status, wake_at);
+
+  CREATE TABLE IF NOT EXISTS turn_signals (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    signal_name TEXT NOT NULL,
+    idempotency_key TEXT,
+    payload_json TEXT NOT NULL,
+    delivered_at INTEGER,
+    created_at INTEGER NOT NULL,
+    UNIQUE(session_id, idempotency_key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_turn_signals_session_name ON turn_signals(session_id, signal_name, delivered_at);
+
+  CREATE TABLE IF NOT EXISTS codemode_runs (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    turn_id TEXT,
+    script_hash TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    created_at INTEGER NOT NULL,
+    completed_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_codemode_runs_session ON codemode_runs(session_id);
+
+  CREATE TABLE IF NOT EXISTS codemode_journal (
+    run_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    tool_name TEXT NOT NULL,
+    args_hash TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    exposure_flags_json TEXT,
+    taint_entries_json TEXT,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (run_id, seq)
+  );
+
+  CREATE TABLE IF NOT EXISTS branch_summaries (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
+    leaf_message_id TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_branch_summaries_session ON branch_summaries(session_id, created_at);
+
+  CREATE TABLE IF NOT EXISTS acp_agents (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    command TEXT NOT NULL,
+    args_json TEXT NOT NULL DEFAULT '[]',
+    source_url TEXT,
+    sha256 TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL
+  );
+`;
+
+function applyCoreV2ExecutionDepth(db: Database): void {
+  db.exec(CORE_V2_EXECUTION_DEPTH_DDL);
+  ensureColumn(db, 'checkpoints', 'group_id', 'TEXT');
+  ensureColumn(db, 'checkpoints', 'repo_path', 'TEXT');
+  ensureColumn(db, 'checkpoints', 'project_id', 'TEXT');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_checkpoints_group ON checkpoints(session_id, group_id)');
+  ensureColumn(db, 'messages', 'parent_id', 'TEXT');
+  ensureColumn(db, 'messages', 'branch_id', 'TEXT');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_messages_parent ON messages(session_id, parent_id)');
+  ensureColumn(db, 'sessions', 'active_leaf_id', 'TEXT');
+}
+
+function applyCoreV3ClusterPersistence(db: Database): void {
+  ensureColumn(db, 'fleet_nodes', 'host_node_id', 'TEXT');
+  ensureColumn(db, 'fleet_nodes', 'remote_session_id', 'TEXT');
+  ensureColumn(db, 'fleet_nodes', 'fencing_token', 'INTEGER');
+  ensureColumn(db, 'sessions', 'origin_node_id', 'TEXT');
+  ensureColumn(db, 'sessions', 'lease_fencing_token', 'INTEGER');
+}
+
 export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
     name: 'core_v4_baseline',
     checksumSource: `${CORE_V1_DDL}\n-- additive-v1:permission_rules,sessions,messages,outbox,queued_messages,idx_outbox_session_id`,
     up: applyCoreV1Baseline,
+  },
+  {
+    version: 2,
+    name: 'core_v4_execution_depth',
+    checksumSource: `${CORE_V2_EXECUTION_DEPTH_DDL}\n-- additive-v2:checkpoints(group_id,repo_path,project_id),messages(parent_id,branch_id),sessions(active_leaf_id)`,
+    up: applyCoreV2ExecutionDepth,
+  },
+  {
+    version: 3,
+    name: 'core_v4_cluster_persistence',
+    checksumSource: '-- additive-v3:fleet_nodes(host_node_id,remote_session_id,fencing_token),sessions(origin_node_id,lease_fencing_token)',
+    up: applyCoreV3ClusterPersistence,
   },
 ];

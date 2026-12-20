@@ -21,6 +21,7 @@ export type PolicyBatteryKind =
 export interface PolicyRequest {
   readonly sessionId: string;
   readonly workspaceRoot: string;
+  readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   readonly toolName: string;
   readonly riskClass: RiskClass;
   readonly summary: string;

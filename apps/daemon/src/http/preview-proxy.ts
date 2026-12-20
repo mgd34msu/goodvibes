@@ -2,7 +2,7 @@ import { unrefTimer } from '@goodvibes/contracts';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '@goodvibes/mod-remote-access';
 import { redactExportText } from '@goodvibes/redaction';
 import {
-  buildDefaultExportRedactionContext,
+  getPrincipalRedactionContext,
   isPeerPrincipal,
   isRelayedHttpRequest,
   isRestrictedDevicePrincipal,
@@ -415,10 +415,10 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
         ),
       );
     }
-    if (principal.kind === 'user' && principal.role === 'viewer') {
+    if (principal.kind === 'user' && principal.role !== 'admin') {
       return withPanelHtmlSandbox(
         Response.json(
-          { ok: false, code: 'FORBIDDEN', message: 'Viewer users cannot access plugin panel HTML.' },
+          { ok: false, code: 'FORBIDDEN', message: `User role "${principal.role}" cannot access plugin panel HTML.` },
           { status: 403 },
         ),
       );
@@ -508,7 +508,7 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
     }
 
     const safeHtml = isRestrictedDevicePrincipal(principal)
-      ? redactExportText(rawUiHtml, buildDefaultExportRedactionContext())
+      ? redactExportText(rawUiHtml, getPrincipalRedactionContext(principal))
       : rawUiHtml;
     return withPanelHtmlSandbox(
       new Response(safeHtml, {

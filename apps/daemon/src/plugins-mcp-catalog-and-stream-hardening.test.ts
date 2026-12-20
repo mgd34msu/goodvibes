@@ -439,7 +439,7 @@ describe('Plugin namespace, tool squatting, command/panel precedence, and qualif
   });
 });
 
-describe('Subscription OAuth hygiene (D2-36 & D2-37) and createSecretBackedEnv Proxy traps (D2-05)', () => {
+describe('Subscription OAuth hygiene and createSecretBackedEnv Proxy traps', () => {
   test('createSecretBackedEnv supports in, Object.keys, and Object.entries for vault-only keys', () => {
     const vaultMap: Record<string, string> = {
       OP_SERVICE_ACCOUNT_TOKEN: ['ops', 'proxy', 'val', '1111'].join('_'),
@@ -523,7 +523,7 @@ describe('Subscription OAuth hygiene (D2-36 & D2-37) and createSecretBackedEnv P
     };
 
     try {
-      // D2-36: Codex re-auth without refreshToken removes stale OPENAI_CODEX_REFRESH_TOKEN
+      // Codex re-auth without refreshToken removes stale OPENAI_CODEX_REFRESH_TOKEN
       const started = await invoke<{ flowId: string; authorizationUrl: string }>('auth.subscription.start', {
         provider: 'openai-codex',
         remote: true,
@@ -536,7 +536,7 @@ describe('Subscription OAuth hygiene (D2-36 & D2-37) and createSecretBackedEnv P
       expect(done.status).toBe('authorized');
       expect(secrets.get('OPENAI_CODEX_REFRESH_TOKEN')).toBeUndefined();
 
-      // D2-37: Copilot polled.error is redacted before storing in rec.message
+      // Copilot polled.error is redacted before storing in rec.message
       const copStart = await invoke<{ flowId: string }>('auth.subscription.start', {
         provider: 'github-copilot',
       });
@@ -547,7 +547,7 @@ describe('Subscription OAuth hygiene (D2-36 & D2-37) and createSecretBackedEnv P
       expect(copStatus.message ?? '').not.toContain(copilotVaultSecret);
       expect(copStatus.message ?? '').toContain('[REDACTED]');
 
-      // D2-17: mcp.servers.remove prunes pendingMcpOAuthFlows for removed server ID
+      // mcp.servers.remove prunes pendingMcpOAuthFlows for removed server ID
       const pendingFlows = daemonStub.pendingMcpOAuthFlows;
       pendingFlows.set('state-for-srv1', {
         serverId: 'srv1',
@@ -589,7 +589,7 @@ describe('Subscription OAuth hygiene (D2-36 & D2-37) and createSecretBackedEnv P
     }
   });
 
-  test('D1-35 & D2-17: non-persisted MCP server preserves hasSecretRefCredentials on repin/reconnect with resolved headers, and targetChangedOnReplace prunes pending OAuth flows', async () => {
+  test('non-persisted MCP server preserves hasSecretRefCredentials on repin/reconnect with resolved headers, and targetChangedOnReplace prunes pending OAuth flows', async () => {
     const dir = makeTmp('gv-mcp-secretref-preserve-');
     const db = new Database(':memory:');
     const secrets = new EncryptedSecretsStore(dir);
@@ -766,7 +766,7 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
     });
 
     try {
-      // 1. D2-11: ManagedPolicy allowedDrivers blocks disallowed harness probes & subscription auth starts
+      // 1. ManagedPolicy allowedDrivers blocks disallowed harness probes & subscription auth starts
       const modelsBlocked = await callRpc(daemon.url, daemon.token, 'drivers.models', { driverId: 'claude-code' });
       expect(modelsBlocked.ok).toBe(false);
       expect(rpcErrorMessage(modelsBlocked)).toMatch(/managed policy|prohibits driver/i);
@@ -783,7 +783,7 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
       expect(subStartBlocked.ok).toBe(false);
       expect(rpcErrorMessage(subStartBlocked)).toMatch(/managed policy|prohibits driver/i);
 
-      // 2. D1-35: Non-persisted MCP server with `secret://` header preserves `hasSecretRefCredentials` across mcp.repin
+      // 2. Non-persisted MCP server with `secret://` header preserves `hasSecretRefCredentials` across mcp.repin
       expect(
         (await callRpc(daemon.url, daemon.token, 'secrets.set', {
           key: 'EPHEM_MCP_KEY',
@@ -807,7 +807,7 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
       expect(ephemRepin.result?.reconnected).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'mcp.servers.remove', { id: 'ephem-mcp' })).ok).toBe(true);
 
-      // 3. D2-04: Vault-vs-env tier separation in opt-in-catalog for forge-gitlab & tracker-linear
+      // 3. Vault-vs-env tier separation in opt-in-catalog for forge-gitlab & tracker-linear
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'forge-gitlab', enabled: true })).ok).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'tracker-linear', enabled: true })).ok).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'secrets.set', { key: 'GITLAB_TOKEN', value: ['gl', 'vault', 'secret', '991'].join('_') })).ok).toBe(true);
@@ -823,7 +823,7 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
       expect(linRes.ok).toBe(false);
       expect(rpcErrorMessage(linRes)).toMatch(/ambient process\.env LINEAR_API_URL/i);
 
-      // 4. D2-18: mcp.repin rejects mismatched explicit endpoint when reconnect !== false, and rolls back pin + expected_digest on failed reconnect
+      // 4. mcp.repin rejects mismatched explicit endpoint when reconnect !== false, and rolls back pin + expected_digest on failed reconnect
       const origDigest = 'a'.repeat(64);
       daemon.sink.db
         .query(

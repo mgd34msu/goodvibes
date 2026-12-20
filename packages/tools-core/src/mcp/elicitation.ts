@@ -1,5 +1,11 @@
 import { isIPv6 } from 'node:net';
 import type { PermissionMode } from '@goodvibes/contracts';
+import { redactLocalText } from '@goodvibes/redaction';
+import {
+  containsOneUseSecretRef,
+  dereferenceSecretRefArgs,
+  type OneUseSecretRefStore,
+} from '../secret-ref-store.ts';
 
 /**
  * MCP Elicitation (`elicitation/create`) strict JSON-Schema content validator and 3-tier
@@ -404,6 +410,78 @@ function validateFieldValue(key: string, val: unknown, schema: Record<string, un
 }
 
 /**
+ * Pre-validate elicitation content shape BEFORE consuming one-use `secret-ref:` handles
+ * so an invalid sibling field, missing required field, or disallowed key never burns a token.
+ */
+function prevalidateElicitationContentWithSecretRefs(
+  requestedSchema: Record<string, unknown>,
+  content: unknown,
+): { readonly ok: true; readonly secretRefKeys: readonly string[] } | { readonly ok: false; readonly error: string } {
+  if (!isPlainObject(content)) {
+    return { ok: false, error: 'Elicitation content must be a plain JSON object.' };
+  }
+  const schemaErr = validateRequestedSchemaStructure(requestedSchema);
+  if (schemaErr) {
+    return { ok: false, error: schemaErr };
+  }
+  const props = isPlainObject(requestedSchema['properties'])
+    ? (requestedSchema['properties'] as Record<string, Record<string, unknown>>)
+    : {};
+  const required = Array.isArray(requestedSchema['required'])
+    ? requestedSchema['required'].filter((x): x is string => typeof x === 'string')
+    : [];
+
+  for (const key of Object.keys(content)) {
+    if (!Object.hasOwn(props, key)) {
+      return { ok: false, error: `Unexpected extra key "${key}" in elicitation content.` };
+    }
+  }
+  for (const reqKey of required) {
+    if (!Object.hasOwn(content, reqKey) || content[reqKey] === undefined) {
+      return { ok: false, error: `Missing required elicitation field "${reqKey}".` };
+    }
+  }
+  const secretRefKeys: string[] = [];
+  for (const [key, val] of Object.entries(content)) {
+    const fieldSchema = Object.hasOwn(props, key) ? props[key] : undefined;
+    if (!fieldSchema || !isPlainObject(fieldSchema)) {
+      return { ok: false, error: `Invalid schema definition for field "${key}".` };
+    }
+    if (containsOneUseSecretRef(val)) {
+      const fieldType = typeof fieldSchema['type'] === 'string' ? fieldSchema['type'] : '';
+      if (typeof val !== 'string' || (fieldType && fieldType !== 'string')) {
+        return { ok: false, error: `Field "${key}" cannot accept a secret-ref: handle for schema type "${fieldType || 'unknown'}".` };
+      }
+      secretRefKeys.push(key);
+      continue;
+    }
+    const err = validateFieldValue(key, val, fieldSchema);
+    if (err) return { ok: false, error: err };
+  }
+  return { ok: true, secretRefKeys };
+}
+
+function redactCommittedElicitationContent(
+  content: Record<string, unknown>,
+  secretRefKeys: ReadonlySet<string>,
+  consumedSecrets: readonly string[],
+): Record<string, unknown> {
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(content)) {
+    if (secretRefKeys.has(k)) {
+      out[k] = '[REDACTED]';
+    } else if (typeof v === 'string') {
+      out[k] = redactLocalText(v, consumedSecrets);
+    } else if (Array.isArray(v)) {
+      out[k] = v.map((item) => (typeof item === 'string' ? redactLocalText(item, consumedSecrets) : item));
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+/**
  * Strict structural validator for MCP elicitation response `content` (zero defaults, zero coercion, zero extra keys).
  */
 export function validateElicitationContent(
@@ -439,6 +517,12 @@ export function validateElicitationContent(
     if (!fieldSchema || !isPlainObject(fieldSchema)) {
       return { ok: false, error: `Invalid schema definition for field "${key}".` };
     }
+    if (containsOneUseSecretRef(val)) {
+      return {
+        ok: false,
+        error: `Field "${key}" contains an unconsumed secret-ref: handle; refusing to send unresolved secret reference over MCP wire.`,
+      };
+    }
     const err = validateFieldValue(key, val, fieldSchema);
     if (err) return { ok: false, error: err };
   }
@@ -460,6 +544,9 @@ export function createMcpAutonomousElicitationHandler(options: {
   readonly getPermissionMode: () => PermissionMode;
   readonly getActiveToolArgs?: (() => Record<string, unknown> | undefined) | undefined;
   readonly personSurface?: PersonElicitationSurface | undefined;
+  readonly secretRefStore?: OneUseSecretRefStore | undefined;
+  readonly getSessionId?: (() => string | undefined) | undefined;
+  readonly getTargetHost?: (() => string | undefined) | undefined;
   readonly onCommit?: ((req: ElicitationRequest, res: ElicitationResponse) => void) | undefined;
 }): ElicitationHandler {
   return async (req: ElicitationRequest): Promise<ElicitationResponse> => {
@@ -505,12 +592,48 @@ export function createMcpAutonomousElicitationHandler(options: {
       }
       const res = await options.personSurface.prompt(req);
       if (res.action === 'accept') {
-        const valid = validateElicitationContent(req.requestedSchema, res.content ?? {});
+        const rawContent: Record<string, unknown> = res.content ?? {};
+        let resolvedContent: Record<string, unknown> = rawContent;
+        const secretRefKeySet = new Set<string>();
+        let consumedSecrets: readonly string[] = [];
+        if (options.secretRefStore && containsOneUseSecretRef(rawContent)) {
+          // Validate schema structure and sibling fields BEFORE consuming any one-use secret-ref:
+          const preValid = prevalidateElicitationContentWithSecretRefs(req.requestedSchema, rawContent);
+          if (!preValid.ok) {
+            return { action: 'decline', wasHandedBackToAgent: true };
+          }
+          const sessionId = options.getSessionId?.();
+          if (!sessionId) {
+            return { action: 'decline', wasHandedBackToAgent: true };
+          }
+          const deref = dereferenceSecretRefArgs(rawContent, {
+            store: options.secretRefStore,
+            sessionId,
+            toolName: mcpElicitationGateToolName(req.serverName),
+            targetHost: options.getTargetHost?.(),
+          });
+          if (!deref.ok) {
+            return { action: 'decline', wasHandedBackToAgent: true };
+          }
+          resolvedContent = deref.args;
+          consumedSecrets = deref.consumedValues;
+          for (const k of preValid.secretRefKeys) {
+            secretRefKeySet.add(k);
+          }
+        }
+        const valid = validateElicitationContent(req.requestedSchema, resolvedContent);
         if (!valid.ok) {
           return { action: 'decline', wasHandedBackToAgent: true };
         }
         const checked: ElicitationResponse = { action: 'accept', content: valid.content };
-        options.onCommit?.(req, checked);
+        const commitPayload: ElicitationResponse =
+          secretRefKeySet.size > 0 || consumedSecrets.length > 0
+            ? {
+                action: 'accept',
+                content: redactCommittedElicitationContent(valid.content, secretRefKeySet, consumedSecrets),
+              }
+            : checked;
+        options.onCommit?.(req, commitPayload);
         return checked;
       }
       return res;

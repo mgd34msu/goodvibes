@@ -213,7 +213,7 @@ function buildSignedPluginTar(opts: {
   return { tarPath, sha256, tarBytes };
 }
 
-describe('WL-P3-B3-01 & WL-P3-B3-02: Daemon plugin lifecycle RPCs, v2 catalog, trust, plugin.changed, and opaque-origin panel HTML', () => {
+describe('Daemon plugin lifecycle RPCs, v2 catalog, trust, plugin.changed, and opaque-origin panel HTML', () => {
   test('exercises all 8 admin RPCs, v2 Ed25519 catalog/manifest verification, trust escalation rules, plugin.changed WS broadcasts, and sandboxed panel-html route', async () => {
     const workDir = makeTmp('gv-p3-w5-lifecycle-');
     const dataDir = join(workDir, 'data');
@@ -701,7 +701,7 @@ exports.activate = function(api) {
       // Raw uiHtml is stripped from JSON-RPC response and served ONLY via opaque-origin HTTP route
       expect(s?.['uiHtml']).toBeUndefined();
 
-      // 9. WL-P3-B3-02: GET /api/plugins/panel-html/:pluginId/:panelId opaque-origin CSP & auth enforcement
+      // 9. GET /api/plugins/panel-html/:pluginId/:panelId opaque-origin CSP & auth enforcement
       const panelHtmlUrl = `${daemon.url}/api/plugins/panel-html/rich-demo/dashboard`;
 
       // Unauthenticated -> 401 with sandbox CSP

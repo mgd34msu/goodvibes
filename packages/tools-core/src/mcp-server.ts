@@ -75,6 +75,8 @@ export interface McpResourceTemplate {
 export interface OperatorMcpServerOptions {
   readonly tools: ToolRegistry;
   readonly workspaceRoot?: string | undefined;
+  readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+  readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
   readonly resolveWorkspaceRoot?: McpWorkspaceResolver | undefined;
   readonly sessionId?: string | undefined;
   readonly serverName?: string | undefined;
@@ -526,6 +528,8 @@ export class OperatorMcpServer {
         return this.fail(id, wsResolution.code, wsResolution.message);
       }
       const resolvedWorkspaceRoot = wsResolution.workspaceRoot;
+      const resolvedAdditionalRoots = wsResolution.additionalWorkspaceRoots;
+      const resolvedReadOnlyRoots = wsResolution.readOnlyWorkspaceRoots;
       const resolvedProjectId = wsResolution.projectId;
       const rec = (params && typeof params === 'object' ? params : {}) as { name?: unknown; arguments?: unknown };
       const toolName = typeof rec.name === 'string' ? rec.name : '';
@@ -554,6 +558,8 @@ export class OperatorMcpServer {
             args: parsed.data,
             sessionId,
             workspaceRoot: resolvedWorkspaceRoot,
+            ...(resolvedAdditionalRoots !== undefined ? { additionalWorkspaceRoots: resolvedAdditionalRoots } : {}),
+            ...(resolvedReadOnlyRoots !== undefined ? { readOnlyWorkspaceRoots: resolvedReadOnlyRoots } : {}),
             ...(resolvedProjectId !== undefined ? { projectId: resolvedProjectId } : {}),
           });
           if (!decision.allowed) {
@@ -607,6 +613,8 @@ export class OperatorMcpServer {
         const out = await tool.execute(parsed.data, {
           sessionId,
           workspaceRoot: resolvedWorkspaceRoot,
+          ...(resolvedAdditionalRoots !== undefined ? { additionalWorkspaceRoots: resolvedAdditionalRoots } : {}),
+          ...(resolvedReadOnlyRoots !== undefined ? { readOnlyWorkspaceRoots: resolvedReadOnlyRoots } : {}),
           signal: controller.signal,
           secretValuesProvider: this.options.secretValuesProvider,
           ...(this.options.exposure ? { exposure: this.options.exposure } : {}),
@@ -622,6 +630,8 @@ export class OperatorMcpServer {
             args: parsed.data,
             result: out,
             workspaceRoot: resolvedWorkspaceRoot,
+            ...(resolvedAdditionalRoots !== undefined ? { additionalWorkspaceRoots: resolvedAdditionalRoots } : {}),
+            ...(resolvedReadOnlyRoots !== undefined ? { readOnlyWorkspaceRoots: resolvedReadOnlyRoots } : {}),
             ...(resolvedProjectId !== undefined ? { projectId: resolvedProjectId } : {}),
           });
         }

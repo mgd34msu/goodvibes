@@ -78,7 +78,7 @@ function startMockSystemOneServer() {
 
 describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI & Daemon RPCs', () => {
   test('all 62 spine + domain System One batteries register across spine and lazy opt-in domain modules', async () => {
-    // Opt-in modules are lazily loaded on demand (WL-P1-G5-03); load domain battery modules to verify full registry coverage.
+    // Opt-in modules are lazily loaded on demand; load domain battery modules to verify full registry coverage.
     await Promise.all([
       import('@goodvibes/mod-memory'),
       import('@goodvibes/mod-knowledge'),

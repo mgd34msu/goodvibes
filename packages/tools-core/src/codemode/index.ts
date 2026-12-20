@@ -3,11 +3,27 @@ import { unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
+import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import { codemodeClassifyBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
 import type { CoreToolDefinition, ToolExecutionContext, ToolRegistry } from '../index.ts';
 import { getToolJsonSchema } from '../index.ts';
 import { assertNoPluginImportMacros } from '../plugins/sandbox-worker.ts';
+import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
+import {
+  canonicalJsonStringify,
+  CodemodeReplayDivergenceError,
+  createCodemodeReplayController,
+  hashCodemodeArgs,
+  hashCodemodeScript,
+  InMemoryCodemodeJournal,
+  type AppendCodemodeJournalEntryInput,
+  type CodemodeJournalPort,
+  type CodemodeReplayController,
+  type CodemodeReplayControllerOptions,
+  type CodemodeReplayDivergenceKind,
+  type CreateCodemodeRunInput,
+} from './replay-journal.ts';
 import {
   CODEMODE_INTERRUPT_ABORTED,
   CODEMODE_INTERRUPT_RUNNING,
@@ -24,7 +40,22 @@ import {
   type CodemodeToolDescriptor,
 } from './sandbox-worker.ts';
 
-export { CODEMODE_JOBS_PER_POLL, type CodemodeDeterministicOptions };
+export {
+  canonicalJsonStringify,
+  CODEMODE_JOBS_PER_POLL,
+  CodemodeReplayDivergenceError,
+  createCodemodeReplayController,
+  hashCodemodeArgs,
+  hashCodemodeScript,
+  InMemoryCodemodeJournal,
+  type AppendCodemodeJournalEntryInput,
+  type CodemodeDeterministicOptions,
+  type CodemodeJournalPort,
+  type CodemodeReplayController,
+  type CodemodeReplayControllerOptions,
+  type CodemodeReplayDivergenceKind,
+  type CreateCodemodeRunInput,
+};
 
 /**
  * QuickJS-WASM `codemode` tool + nested `codemode_classify` / `codemode_generate_images` tools,
@@ -120,13 +151,31 @@ export interface CodemodeOptions {
   readonly callTool: CodemodeToolCaller;
   readonly useWorker?: boolean | undefined;
   readonly deterministic?: CodemodeDeterministicOptions | undefined;
+  /** Optional replay journal port for crash-resumable deterministic replay. */
+  readonly journal?: CodemodeJournalPort | undefined;
+  readonly sessionId?: string | undefined;
+  readonly turnId?: string | undefined;
+  readonly runId?: string | undefined;
+  readonly replayRunId?: string | undefined;
+  readonly strictScriptHash?: boolean | undefined;
+  readonly exposure?: ExposureTracker | undefined;
+  readonly taintLedger?: UntrustedContentLedger | undefined;
+  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+}
+
+export interface CodemodeSandboxResult extends CodemodeExecutionResult {
+  readonly runId?: string | undefined;
+  readonly replayedSteps?: number | undefined;
+  readonly liveSteps?: number | undefined;
+  readonly diverged?: boolean | undefined;
 }
 
 /**
  * Run transpiled JS in an isolated Worker thread backed by `SharedArrayBuffer` Atomics interrupt
  * (falling back cleanly to current-thread QuickJS-WASM when running inside compiled `/$bunfs/` binaries).
+ * When `journal` is provided, records redacted tool calls and supports deterministic crash replay.
  */
-export async function runCodemodeSandbox(options: CodemodeOptions): Promise<CodemodeExecutionResult> {
+export async function runCodemodeSandbox(options: CodemodeOptions): Promise<CodemodeSandboxResult> {
   const jsCode = transpileCodemodeTypeScript(options.code);
   const timeoutMs = Math.max(50, options.timeoutMs ?? DEFAULT_CODEMODE_TIMEOUT_MS);
   const maxMemoryMb = options.maxMemoryMb ?? DEFAULT_CODEMODE_MAX_MEMORY_MB;
@@ -144,6 +193,53 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
     };
   }
 
+  let replayController: CodemodeReplayController | undefined;
+  if (options.journal) {
+    replayController = await createCodemodeReplayController({
+      journal: options.journal,
+      sessionId: options.sessionId ?? 'codemode-default',
+      turnId: options.turnId,
+      code: options.code,
+      runId: options.runId,
+      replayRunId: options.replayRunId,
+      strictScriptHash: options.strictScriptHash,
+      exposure: options.exposure,
+      taintLedger: options.taintLedger,
+      secretValuesProvider: options.secretValuesProvider,
+      liveCallTool: options.callTool,
+    });
+  }
+  const effectiveCallTool: CodemodeToolCaller = replayController ? replayController.callTool : options.callTool;
+
+  const finalizeWithJournal = async (rawResult: CodemodeExecutionResult): Promise<CodemodeSandboxResult> => {
+    if (!replayController) return rawResult;
+    const divergence = replayController.getDivergenceError();
+    if (divergence) {
+      await replayController.complete('failed');
+      return {
+        ...rawResult,
+        ok: false,
+        error: divergence.message,
+        runId: replayController.runId,
+        replayedSteps: replayController.getReplayedSteps(),
+        liveSteps: replayController.getLiveSteps(),
+        diverged: true,
+      };
+    }
+    const finalStatus = rawResult.ok
+      ? 'completed'
+      : rawResult.aborted
+        ? 'cancelled'
+        : 'failed';
+    await replayController.complete(finalStatus);
+    return {
+      ...rawResult,
+      runId: replayController.runId,
+      replayedSteps: replayController.getReplayedSteps(),
+      liveSteps: replayController.getLiveSteps(),
+    };
+  };
+
   const inBunfs = import.meta.url.includes('/$bunfs/') || import.meta.url.includes('/~BUN/');
   const shouldUseWorker = options.useWorker !== false && !inBunfs && typeof Worker === 'function';
 
@@ -156,7 +252,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
     };
     options.signal?.addEventListener('abort', onAbort, { once: true });
     try {
-      return await executeCodemodeInQuickJS({
+      const raw = await executeCodemodeInQuickJS({
         jsCode,
         toolDescriptors: options.toolDescriptors,
         initialStore,
@@ -164,8 +260,9 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         maxMemoryMb,
         interruptBuf,
         ...(options.deterministic ? { deterministic: options.deterministic } : {}),
-        callTool: options.callTool,
+        callTool: effectiveCallTool,
       });
+      return await finalizeWithJournal(raw);
     } finally {
       options.signal?.removeEventListener('abort', onAbort);
     }
@@ -175,7 +272,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
   const interruptView = new Int32Array(interruptBuf);
   Atomics.store(interruptView, 0, CODEMODE_INTERRUPT_RUNNING);
 
-  return new Promise<CodemodeExecutionResult>((resolve) => {
+  const workerResult = await new Promise<CodemodeExecutionResult>((resolve) => {
     const workerUrl = new URL('./sandbox-worker.ts', import.meta.url);
     const worker = new Worker(workerUrl.href, { type: 'module' });
     let settled = false;
@@ -285,7 +382,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         inFlightToolCalls += 1;
         totalWorkerToolCalls += 1;
         void Promise.resolve()
-          .then(() => options.callTool(msg.name, msg.args))
+          .then(() => effectiveCallTool(msg.name, msg.args))
           .then(
             (value) => {
               if (settled) return;
@@ -347,13 +444,18 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
       });
     }
   });
+  return finalizeWithJournal(workerResult);
 }
 
 export interface CodemodeHostOptions {
   readonly registry: ToolRegistry;
   readonly settings?: CodemodeSettings | undefined;
+  readonly journal?: CodemodeJournalPort | undefined;
   readonly invokeTool?: ((name: string, args: Record<string, unknown>, ctx: ToolExecutionContext) => Promise<unknown>) | undefined;
-  readonly generateImages?: ((input: { readonly prompt: string; readonly providerId?: string | undefined; readonly modelId?: string | undefined; readonly size?: string | undefined; readonly aspectRatio?: string | undefined }) => Promise<unknown>) | undefined;
+  readonly generateImages?: ((
+    input: { readonly prompt: string; readonly providerId?: string | undefined; readonly modelId?: string | undefined; readonly size?: string | undefined; readonly aspectRatio?: string | undefined },
+    signal?: AbortSignal,
+  ) => Promise<unknown>) | undefined;
 }
 
 /**
@@ -444,14 +546,43 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       aspectRatio: z.string().optional(),
     }),
     describeActivity(input) {
-      return { label: `Generating image: ${input.prompt.slice(0, 48)}` };
+      return { label: `Generating image: ${redactLocalText(input.prompt).slice(0, 48)}` };
     },
-    async execute(input) {
+    async execute(input, ctx) {
+      assertNoUnconsumedSecretRefs(input, 'codemode_generate_images input');
       if (!host.generateImages) {
         return { ok: false, output: '', error: 'Image generation backend is not configured.' };
       }
-      const res = await host.generateImages(input);
-      return { ok: true, output: typeof res === 'string' ? res : JSON.stringify(res) };
+      if (ctx.signal.aborted) {
+        return { ok: false, output: '', error: 'codemode_generate_images aborted' };
+      }
+      const extraSecrets = ctx.secretValuesProvider?.();
+      const safePrompt = redactLocalText(input.prompt, extraSecrets);
+      const safeInput = { ...input, prompt: safePrompt };
+      const origin = input.providerId?.trim() || 'image-generator';
+      let onAbort: (() => void) | undefined;
+      try {
+        const abortPromise = new Promise<never>((_resolve, reject) => {
+          onAbort = (): void => {
+            reject(new Error('codemode_generate_images aborted'));
+          };
+          ctx.signal.addEventListener('abort', onAbort, { once: true });
+        });
+        const res = await Promise.race([host.generateImages(safeInput, ctx.signal), abortPromise]);
+        if (ctx.signal.aborted) {
+          return { ok: false, output: '', error: 'codemode_generate_images aborted' };
+        }
+        const rawOut = typeof res === 'string' ? res : JSON.stringify(res);
+        const safeOut = redactLocalText(rawOut, extraSecrets);
+        ctx.exposure?.record(ctx.sessionId, 'image-gen', origin);
+        ctx.taintLedger?.recordRead(ctx.sessionId, 'image-gen', origin, safeOut);
+        return { ok: true, output: safeOut };
+      } catch (err) {
+        const msg = redactLocalText(err instanceof Error ? err.message : String(err), extraSecrets);
+        return { ok: false, output: '', error: msg || 'Image generation failed' };
+      } finally {
+        if (onAbort) ctx.signal.removeEventListener('abort', onAbort);
+      }
     },
   };
 
@@ -459,6 +590,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
     code: string;
     timeout_ms?: number | undefined;
     max_output_tokens?: number | undefined;
+    replay_run_id?: string | undefined;
   }> = {
     name: 'codemode',
     riskClass: 'exec',
@@ -467,12 +599,14 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       code: z.string().min(1).describe('TypeScript/JavaScript body executed inside async QuickJS sandbox (no imports/exports)'),
       timeout_ms: z.number().int().positive().optional().describe('Execution timeout in ms (clamped to [1000, settings.timeoutMs])'),
       max_output_tokens: z.number().int().positive().optional().describe('Output token budget (clamped to [500, settings.maxOutputTokens])'),
+      replay_run_id: z.string().min(1).optional().describe('Optional prior codemode run ID to deterministically replay from journal'),
     }),
     describeActivity(input) {
-      const firstLine = input.code.trim().split('\n', 1)[0]?.slice(0, 60) ?? 'script';
+      const firstLine = redactLocalText(input.code.trim().split('\n', 1)[0] ?? 'script').slice(0, 60);
       return { label: `Codemode: ${firstLine}` };
     },
     async execute(input, ctx) {
+      assertNoUnconsumedSecretRefs({ code: input.code, replay_run_id: input.replay_run_id }, 'codemode input');
       if (host.settings?.enabled === false) {
         return { ok: false, output: '', error: 'codemode is disabled by settings.' };
       }
@@ -539,7 +673,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         sessionStore,
       );
 
-      let result: CodemodeExecutionResult;
+      let result: CodemodeSandboxResult;
       try {
         result = await runCodemodeSandbox({
           code: input.code,
@@ -549,6 +683,14 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
           maxMemoryMb,
           signal: localAbort.signal,
           ...(host.settings?.deterministic ? { deterministic: host.settings.deterministic } : {}),
+          ...(host.journal ? {
+            journal: host.journal,
+            sessionId: ctx.sessionId,
+            ...(input.replay_run_id ? { replayRunId: input.replay_run_id } : {}),
+            ...(ctx.exposure ? { exposure: ctx.exposure } : {}),
+            ...(ctx.taintLedger ? { taintLedger: ctx.taintLedger } : {}),
+            ...(ctx.secretValuesProvider ? { secretValuesProvider: ctx.secretValuesProvider } : {}),
+          } : {}),
           callTool,
         });
       } catch (err) {

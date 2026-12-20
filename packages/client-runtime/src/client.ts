@@ -4,7 +4,7 @@ import type {
   WsClientFrame,
   WsServerFrame,
 } from '@goodvibes/contracts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { unrefTimer } from './runtime-helpers.ts';
 import {
   WS_READY_STATE_OPEN,
   hasBrowserWindow,

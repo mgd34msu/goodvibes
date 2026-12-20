@@ -15,6 +15,8 @@ export {
   type ClientRuntimeState,
   type ConnectionState,
   type SessionRewindWatermark,
+  type SessionSignalSummary,
+  type SessionSuspensionSummary,
 } from './state-reducer.ts';
 
 export {

@@ -7,7 +7,7 @@ import type { PluginPromptItem } from './components/Overlays.tsx';
 import type { SettingsSection, UiDensity, UiTheme } from './components/SettingsModal.tsx';
 import {
   ClientStoreContext, useClientStore, useConnectionState, useDriverState, useFleet,
-  useHasCursor, useLastError, usePendingApprovals, usePermissionState, useProjectList, useSessionList,
+  useHasCursor, useLastError, usePendingApprovals, usePendingSecretPrompts, usePermissionState, useProjectList, useSessionList,
 } from './lib/client-store.ts';
 import {
   consumePairingFragment, sendDesktopNotification, subscribeDesktopMenuEvents, type ResolvedDaemonConnection,
@@ -44,6 +44,7 @@ const LazyCommandPaletteHost = lazy(() => import('./app/LazyCommandPaletteHost.t
 const ConfirmDialog = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })));
 const ConnectionGate = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConnectionGate })));
 const PluginPromptModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.PluginPromptModal })));
+const SecretPromptModal = lazy(() => import('./components/SecretPromptModal.tsx').then((m) => ({ default: m.SecretPromptModal })));
 const ShortcutsModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ShortcutsModal })));
 const StepUpVerificationModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.StepUpVerificationModal })));
 const LazySignedOutGate = lazy(() => import('./app/SignedOutGate.tsx').then((m) => ({ default: m.SignedOutGate })));
@@ -301,6 +302,7 @@ export function App() {
   const sessions = useSessionList(clientStore);
   const projects = useProjectList(clientStore);
   const approvals = usePendingApprovals(clientStore);
+  const pendingSecretPrompts = usePendingSecretPrompts(clientStore);
   const fleet = useFleet(clientStore);
   const { permissionMode, autonomyLevel } = usePermissionState(clientStore);
   const { defaultDriver, drivers } = useDriverState(clientStore);
@@ -510,6 +512,7 @@ export function App() {
     setPlacesInitialTab,
     setWorkInitialTab,
     setFocusApprovalId,
+    onSwitchHost: handleDesktopSwitchHost,
     onSelectPluginPage: handleSelectPluginPage,
     openInspector,
     openSettingsTab,
@@ -1468,6 +1471,11 @@ export function App() {
             prompt={pluginPromptQueue[0]}
             onRespond={handleRespondPluginPrompt}
           />
+        </Suspense>
+      )}
+      {pendingSecretPrompts.length > 0 && pendingSecretPrompts[0] && (
+        <Suspense fallback={null}>
+          <SecretPromptModal prompt={pendingSecretPrompts[0]} client={activeClientState} onNotify={notify} />
         </Suspense>
       )}
 

@@ -4,6 +4,7 @@ import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { validateDaemonWsUrl } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 
@@ -32,12 +33,13 @@ export function OidcSsoLoginButton(props: {
 
   useEffect(() => {
     let cancelled = false;
+    setOidcStatus(null);
     const probe = async (): Promise<void> => {
       if (client) {
         try {
           const res = await client.call<OidcStatusSnapshot>('auth.oidc.status', {});
-          if (!cancelled && res && (res.enabled || res.configured)) {
-            setOidcStatus(res);
+          if (!cancelled) {
+            setOidcStatus(res?.enabled === true ? res : null);
           }
           return;
         } catch {
@@ -53,8 +55,8 @@ export function OidcSsoLoginButton(props: {
         });
         if (!resp.ok) return;
         const data = (await resp.json()) as OidcStatusSnapshot;
-        if (!cancelled && data && (data.enabled || data.configured)) {
-          setOidcStatus(data);
+        if (!cancelled) {
+          setOidcStatus(data?.enabled === true ? data : null);
         }
       } catch {
         // Gracefully ignore when OIDC is not enabled on this daemon
@@ -64,7 +66,7 @@ export function OidcSsoLoginButton(props: {
     return () => { cancelled = true; };
   }, [client, daemonUrl]);
 
-  if (!oidcStatus?.enabled && !oidcStatus?.configured) return null;
+  if (oidcStatus?.enabled !== true) return null;
   const targetUrl = buildOidcStartUrl(daemonUrl, oidcStatus.startPath ?? '/api/auth/oidc/start');
   if (!targetUrl) return null;
 
@@ -95,23 +97,32 @@ export function OidcAdminPanel(props: {
   const [revokeUserId, setRevokeUserId] = useState('');
   const [statusJson, setStatusJson] = useState('');
 
+  const hostGuard = useHostEpoch(client, undefined, () => {
+    setBusy(false);
+    setClientSecret('');
+    setRevokeUserId('');
+    setStatusJson('');
+  });
+
   const disabled = !client || !connected || busy;
 
   const run = async (fn: () => Promise<unknown>, okMsg?: string): Promise<void> => {
     if (!client || !connected || busy) return;
+    const req = hostGuard.capture();
     setBusy(true);
     try {
       const res = await fn();
+      if (!hostGuard.isCurrent(req)) return;
       setStatusJson(JSON.stringify(res, null, 2).slice(0, 3000));
       if (okMsg) onNotify?.(okMsg, 'success');
     } catch (err) {
-      if (!isStepUpCancelledError(err)) {
+      if (hostGuard.isCurrent(req) && !isStepUpCancelledError(err)) {
         const msg = errMsg(err);
         setStatusJson(msg);
         onNotify?.(msg, 'error');
       }
     } finally {
-      setBusy(false);
+      if (hostGuard.isCurrent(req)) setBusy(false);
     }
   };
 
@@ -168,16 +179,20 @@ export function OidcAdminPanel(props: {
           type="button"
           className="gv-btn gv-btn-accent"
           disabled={disabled || !issuer.trim() || !clientId.trim() || !redirectUri.trim()}
-          onClick={() => void run(
-            () => callWithStepUp('auth.oidc.configure', {
-              enabled,
-              issuerUrl: issuer.trim(),
-              clientId: clientId.trim(),
-              redirectUri: redirectUri.trim(),
-              ...(clientSecret.trim() ? { clientSecret: clientSecret.trim() } : {}),
-            }),
-            'Saved OIDC SSO configuration',
-          )}
+          onClick={() => {
+            const secretToSend = clientSecret.trim();
+            setClientSecret('');
+            void run(
+              () => callWithStepUp('auth.oidc.configure', {
+                enabled,
+                issuerUrl: issuer.trim(),
+                clientId: clientId.trim(),
+                redirectUri: redirectUri.trim(),
+                ...(secretToSend ? { clientSecret: secretToSend } : {}),
+              }),
+              'Saved OIDC SSO configuration',
+            );
+          }}
         >
           Save OIDC Config
         </button>

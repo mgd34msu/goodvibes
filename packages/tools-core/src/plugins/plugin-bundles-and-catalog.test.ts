@@ -92,7 +92,7 @@ function installPluginBundle(params: {
   return receipt.installDir;
 }
 
-describe('WL-P3-B3-01: PluginRuntimeHost allowedPlugins policy & untrusted quarantine', () => {
+describe('PluginRuntimeHost allowedPlugins policy & untrusted quarantine', () => {
   test('enforces allowedPlugins allowlist on plugins and non-plugin bundles and keeps untrusted strictly quarantined', async () => {
     const work = makeTmpDir('gv-p3-allowlist-');
     const ecoDir = join(work, 'ecosystem');
@@ -211,7 +211,7 @@ describe('WL-P3-B3-01: PluginRuntimeHost allowedPlugins policy & untrusted quara
   });
 });
 
-describe('WL-P3-B3-02: Declarative Plugin UI widgets, pageSlot metadata, size bounds & redaction', () => {
+describe('Declarative Plugin UI widgets, pageSlot metadata, size bounds & redaction', () => {
   test('bridges slot/pageSlot, description, rich widgets, and redacts secrets across every field', async () => {
     const work = makeTmpDir('gv-p3-widgets-');
     const ecoDir = join(work, 'ecosystem');
@@ -406,7 +406,7 @@ describe('WL-P3-B3-02: Declarative Plugin UI widgets, pageSlot metadata, size bo
   });
 });
 
-describe('WL-P3-B3-05: Ed25519 Signed Plugin Catalog v2', () => {
+describe('Ed25519 Signed Plugin Catalog v2', () => {
   function sampleBundle(manifestPubkeyFingerprint?: string): PinnedMarketplaceIndexEntry {
     return {
       id: 'acme-plugin',

@@ -78,7 +78,7 @@ function signTestJwt(input: {
   return `${signingInput}.${sig}`;
 }
 
-describe('WL-P5-D3-02 ShareLinkStore', () => {
+describe('ShareLinkStore', () => {
   test('creates, verifies, redeems atomically with passcode & maxUses, lists safely, and revokes', () => {
     const db = new Database(':memory:');
     let now = 1_700_000_000_000;
@@ -155,7 +155,7 @@ describe('WL-P5-D3-02 ShareLinkStore', () => {
   });
 });
 
-describe('WL-P5-D3-04 OidcSsoService', () => {
+describe('OidcSsoService', () => {
   const issuer = 'https://idp.example.test/realms/goodvibes';
   const clientId = 'goodvibes-daemon';
   const redirectUri = 'https://daemon.example.test/auth/oidc/callback';
@@ -420,5 +420,33 @@ describe('WL-P5-D3-04 OidcSsoService', () => {
     expect(() =>
       oidc.verifyIdToken(unverifiedEmail, { expectedNonce: 'expected-nonce', expectedIssuer: issuer, jwks: jwksDoc }),
     ).toThrow(/email_verified must be true/i);
+
+    // Prototype group names ('toString', 'constructor', '__proto__') must NEVER corrupt resolved role
+    const protoGroupsOidc = new OidcSsoService(
+      {
+        issuerUrl: issuer,
+        clientId,
+        redirectUri,
+        roleMapping: { admins: 'admin' },
+        defaultRole: 'viewer',
+      },
+      { nowFn: () => now },
+    );
+    const protoToken = signTestJwt({
+      alg: 'RS256',
+      kid: 'rsa-key-1',
+      privateKeyPem: rsaPair.privateKey,
+      payload: {
+        ...basePayload,
+        groups: ['toString', 'constructor', 'valueOf', '__proto__'],
+      },
+    });
+    const verifiedProto = protoGroupsOidc.verifyIdToken(protoToken, {
+      expectedNonce: 'expected-nonce',
+      expectedIssuer: issuer,
+      jwks: jwksDoc,
+    });
+    expect(verifiedProto.role).toBe('viewer');
+    expect(typeof verifiedProto.role).toBe('string');
   });
 });

@@ -3984,7 +3984,7 @@ describe('origin and transport security', () => {
       },
     });
 
-    // Phase 1: bootstrap DB, seed 16 distinct web exposures on ownerSess (filling ExposureTracker's 16-entry cap!)
+    // Step 1: bootstrap DB, seed 16 distinct web exposures on ownerSess (filling ExposureTracker's 16-entry cap!)
     const seedDaemon = await startDaemon({
       port: 0,
       host: '127.0.0.1',
@@ -4033,7 +4033,7 @@ describe('origin and transport security', () => {
       await seedDaemon.stop();
     }
 
-    // Phase 2: restart daemon so ExposureTracker loads all 16 web exposures
+    // Step 2: restart daemon so ExposureTracker loads all 16 web exposures
     const daemon = await startDaemon({
       port: 0,
       host: '127.0.0.1',
@@ -4175,7 +4175,7 @@ describe('origin and transport security', () => {
       const triggerSessions = daemon.sink.listSessions().filter((s) => s.title.startsWith('Trigger:'));
       expect(triggerSessions.length).toBe(1);
 
-      // Phase 3: restart daemon on same SQLite DB -> daemon_peer_sessions reloads peer provenance even if exposure is cleared!
+      // Step 3: restart daemon on same SQLite DB -> daemon_peer_sessions reloads peer provenance even if exposure is cleared!
       await daemon.stop();
       restartDaemon = await startDaemon({
         port: 0,
@@ -6508,7 +6508,7 @@ describe('origin and transport security', () => {
         ['hooks.list', {}],
         ['hooks.traces', { limit: 10 }],
         ['hooks.dispatch', { stage: 'pre-tool', toolName: 'exec' }],
-        // WL-P5-D4-01: host-mic capture voice.capture.{start,stop,cancel,backends,noiseSuppressionSupport,diagnoseFailure} stay strictly admin-only
+        // host-mic capture voice.capture.{start,stop,cancel,backends,noiseSuppressionSupport,diagnoseFailure} stay strictly admin-only
         ['voice.capture.start', {}],
         ['voice.capture.stop', { captureId: 'vcap_none' }],
         ['voice.capture.cancel', { captureId: 'vcap_none' }],
@@ -6526,7 +6526,7 @@ describe('origin and transport security', () => {
         expect(res.body.message ?? '').toMatch(new RegExp(`lacks "admin" scope required for "${method.replace(/\./g, '\\.')}"`, 'i'));
       }
 
-      // WL-P5-D4-01: scoped voice status & spoken-TTS read RPCs are allowed for paired devices with session:read
+      // scoped voice status & spoken-TTS read RPCs are allowed for paired devices with session:read
       for (const [method, params] of [
         ['voice.providers', {}],
         ['voice.capture.status', {}],

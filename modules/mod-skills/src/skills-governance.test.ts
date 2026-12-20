@@ -593,7 +593,7 @@ describe('mod-skills', () => {
       });
 
       await mod.setup(registerCtx() as never);
-      expect(rpcRisks.size).toBe(14);
+      expect(rpcRisks.size).toBe(17);
       for (const [method, risk] of rpcRisks) {
         expect(risk, `${method} must require admin`).toBe('admin');
       }

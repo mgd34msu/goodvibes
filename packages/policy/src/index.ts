@@ -131,6 +131,7 @@ export {
 export {
   CREDENTIAL_SCOPE_DECLARATIONS,
   classifyCredentialScope,
+  isBlockedInternalSecretRefKey,
   resolveEffectiveCredentialScope,
   type CredentialScopeClass,
   type CredentialScopeDeclaration,
@@ -155,6 +156,7 @@ export {
   applyManagedPolicyToAutonomyLevel,
   applyManagedPolicyToPermissionMode,
   getManagedPolicyPaths,
+  isAcpAgentAllowed,
   isDriverAllowedByManagedPolicy,
   loadManagedPolicy,
   loadManagedPolicyWithSource,

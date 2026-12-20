@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { MessageRecordSchema } from '@goodvibes/contracts';
 import { EventSink } from './event-sink.ts';
 import { HomeLockBusyError } from './home-lock.ts';
 import { salvageGoodVibesHomeDatabase } from './salvage.ts';
@@ -34,7 +35,7 @@ afterEach(() => {
   }
 });
 
-describe('salvageGoodVibesHomeDatabase (WL-P4-C2-01)', () => {
+describe('salvageGoodVibesHomeDatabase', () => {
   test('fails closed with HomeLockBusyError when a live writer holds owner.writer.sqlite', async () => {
     const dir = makePrivateTempDir();
     const sink = new EventSink(join(dir, 'goodvibes.db'));
@@ -259,13 +260,13 @@ describe('salvageGoodVibesHomeDatabase (WL-P4-C2-01)', () => {
         .all();
       expect(vecTables).toEqual([]);
 
-      // runtime_epoch & messages_fts_backfilled marker
+      // runtime_epoch & messages_fts_backfilled marker (marked complete after rebuild so next boot skips redundant backfill)
       expect(
         salvaged.query<{ value_int: number }, []>("SELECT value_int FROM runtime_meta WHERE key = 'runtime_epoch'").get()?.value_int,
       ).toBe(43);
       expect(
-        salvaged.query<{ value_int: number }, []>("SELECT value_int FROM runtime_meta WHERE key = 'messages_fts_backfilled'").get(),
-      ).toBeNull();
+        salvaged.query<{ value_int: number }, []>("SELECT value_int FROM runtime_meta WHERE key = 'messages_fts_backfilled'").get()?.value_int,
+      ).toBe(1);
 
       // Outbox quarantine verification
       const outboxRows = salvaged
@@ -295,7 +296,7 @@ describe('salvageGoodVibesHomeDatabase (WL-P4-C2-01)', () => {
       ).toBe('idle');
       expect(
         salvaged.query<{ delivery_state: string }, [string]>('SELECT delivery_state FROM messages WHERE id = ?').get('msg_2')?.delivery_state,
-      ).toBe('interrupted');
+      ).toBe('cancelled');
       expect(
         salvaged.query<{ status: string }, [string]>('SELECT status FROM approvals WHERE id = ?').get('app_pending')?.status,
       ).toBe('denied');
@@ -400,6 +401,119 @@ describe('salvageGoodVibesHomeDatabase (WL-P4-C2-01)', () => {
       expect(count).toBeGreaterThan(0);
     } finally {
       postDb.close();
+    }
+  });
+
+  test('salvages empty events table without sqlite_sequence regression, settles fleet_nodes/suspended turns, quarantines unknown replay_class, and produces schema-valid messages', async () => {
+    const dir = makePrivateTempDir();
+    const dbPath = join(dir, 'goodvibes.db');
+    const sink = new EventSink(dbPath);
+    const now = 1_760_000_100_000;
+    try {
+      sink.commit([
+        { event: { type: 'project.upserted', project: { id: 'p_empty', name: 'EmptyEvents', path: dir, createdAt: now, updatedAt: now } } },
+        {
+          sessionId: 'sess_susp_stale',
+          event: {
+            type: 'session.created',
+            session: {
+              id: 'sess_susp_stale',
+              projectId: 'p_empty',
+              title: 'Suspended with stale turn',
+              driverId: 'native',
+              status: 'suspended',
+              activeTurnId: 'turn_stale',
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+        },
+        {
+          sessionId: 'sess_susp_stale',
+          event: {
+            type: 'message.upserted',
+            message: {
+              id: 'msg_stream_valid',
+              sessionId: 'sess_susp_stale',
+              role: 'assistant',
+              content: 'partial output',
+              deliveryState: 'streaming',
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+        },
+        {
+          sessionId: 'sess_susp_stale',
+          event: {
+            type: 'fleet.upserted',
+            node: {
+              id: 'fleet_fg',
+              sessionId: 'sess_susp_stale',
+              kind: 'session',
+              label: 'Foreground turn',
+              status: 'running',
+              isBackgroundService: false,
+              updatedAt: now,
+            },
+          },
+        },
+        {
+          event: {
+            type: 'fleet.upserted',
+            node: {
+              id: 'fleet_bg',
+              kind: 'background-service',
+              label: 'Background svc',
+              status: 'running',
+              isBackgroundService: true,
+              updatedAt: now,
+            },
+          },
+        },
+      ]);
+      // Simulate retention emptying `events` completely while runtime_meta tracks seq 500
+      sink.db.exec('DELETE FROM events;');
+      sink.db.query("INSERT OR REPLACE INTO runtime_meta (key, value_int, updated_at) VALUES ('last_event_seq', 500, ?)").run(now);
+      sink.db.query("INSERT OR REPLACE INTO runtime_meta (key, value_int, updated_at) VALUES ('archived_through_seq', 500, ?)").run(now);
+      // Insert an outbox row with an unrecognized replay_class
+      sink.db.query(
+        "INSERT INTO outbox (event_seq, kind, payload_json, replay_class, status, attempts, next_attempt_at, max_attempts, created_at) VALUES (500, 'weird_effect', '{}', 'corrupt_class', 'running', 0, 0, 3, ?)",
+      ).run(now);
+    } finally {
+      sink.close();
+    }
+
+    const report = await salvageGoodVibesHomeDatabase(dir, { now: now + 5000 });
+    expect(report.restoredSequences['events']).toBe(500);
+    expect(report.settledFleetNodes).toBe(1);
+    expect(report.outboxQuarantined).toBe(1);
+
+    // Reopen with EventSink: next committed event MUST get seq === 501 (not 1!) and every salvaged message MUST parse cleanly via MessageRecordSchema
+    const reopened = new EventSink(dbPath);
+    try {
+      const msgs = reopened.listMessages('sess_susp_stale');
+      expect(msgs).toHaveLength(1);
+      const parsedMsg = MessageRecordSchema.parse(msgs[0]);
+      expect(parsedMsg.deliveryState).toBe('cancelled');
+
+      const suspSess = reopened.getSession('sess_susp_stale');
+      expect(suspSess?.status).toBe('suspended');
+      expect(suspSess?.activeTurnId).toBeNull();
+
+      const fleet = reopened.listFleetNodes();
+      expect(fleet.find((f) => f.id === 'fleet_fg')?.status).toBe('idle');
+      expect(fleet.find((f) => f.id === 'fleet_bg')?.status).toBe('running');
+
+      const outbox = reopened.db.query<{ status: string }, []>("SELECT status FROM outbox WHERE kind = 'weird_effect'").get();
+      expect(outbox?.status).toBe('unknown');
+
+      const env = reopened.commit([
+        { event: { type: 'fleet.removed', nodeId: 'fleet_fg' } },
+      ])[0]!;
+      expect(env.seq).toBe(501);
+    } finally {
+      reopened.close();
     }
   });
 });

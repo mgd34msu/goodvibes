@@ -357,6 +357,11 @@ function assertGvBackupExtension(filePath: string, flagLabel: string): string | 
   return null;
 }
 
+function isLoopbackTransferHost(rawHost: string): boolean {
+  const h = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1';
+}
+
 function validateTransferHttpUrl(rawUrl: string): URL {
   if (/[\x00-\x1f\x7f\s]/.test(rawUrl)) {
     throw new Error(`Invalid transfer URL "${rawUrl}"`);
@@ -369,6 +374,14 @@ function validateTransferHttpUrl(rawUrl: string): URL {
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`Unsupported transfer URL scheme "${parsed.protocol}" (expected http: or https:)`);
+  }
+  if (parsed.protocol === 'http:' && !isLoopbackTransferHost(parsed.hostname)) {
+    throw new Error(
+      `Refusing cleartext http:// transfer URL for non-loopback host "${parsed.hostname}"; use https:// to protect daemon bearer tokens and backup passphrases.`,
+    );
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error('Refusing transfer URL with query string or fragment; supply only the base daemon origin/path.');
   }
   if (parsed.username || parsed.password) {
     throw new Error('Refusing credentials embedded in transfer URL; use --token-file, --token-stdin, or GOODVIBES_DAEMON_TOKEN');
@@ -415,7 +428,7 @@ function formatImportText(res: BackupImportResultLike): string {
 }
 
 /**
- * `goodvibes backup export|import|transfer` command handler (`WL-P4-C2-03`, `WL-P4-C2-04`, `WL-P4-C2-BR2`).
+ * `goodvibes backup export|import|transfer` command handler.
  * Dispatched early before `bootstrapDaemonConnection()` and completely disjoint from `support-bundle`.
  */
 export async function runBackupCommand(

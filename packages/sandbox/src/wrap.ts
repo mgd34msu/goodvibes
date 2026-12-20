@@ -40,6 +40,7 @@ import {
   detectWindowsJobSupport,
   hasActiveResourceLimits,
   normalizeContainmentResourceLimits,
+  type WindowsWorkspaceAclGrant,
 } from './windows-sandbox.ts';
 
 function applyPostWrapResourceLimits(
@@ -49,6 +50,7 @@ function applyPostWrapResourceLimits(
     readonly sandboxBackend: SandboxBackend;
     readonly containmentStatus: 'active' | 'unavailable' | 'host';
     readonly containmentWarning?: string | undefined;
+    readonly windowsWorkspaceAclGrants?: readonly WindowsWorkspaceAclGrant[] | undefined;
   },
   resourceLimits?: ContainmentResourceLimits,
 ): {
@@ -58,6 +60,7 @@ function applyPostWrapResourceLimits(
   readonly containmentStatus: 'active' | 'unavailable' | 'host';
   readonly containmentWarning?: string | undefined;
   readonly resourceLimitsApplied?: boolean | undefined;
+  readonly windowsWorkspaceAclGrants?: readonly WindowsWorkspaceAclGrant[] | undefined;
 } {
   if (!resourceLimits || !hasActiveResourceLimits(resourceLimits)) {
     return result;
@@ -119,6 +122,7 @@ export function wrapContainedCommand(
   readonly containmentStatus: 'active' | 'unavailable' | 'host';
   readonly containmentWarning?: string | undefined;
   readonly resourceLimitsApplied?: boolean | undefined;
+  readonly windowsWorkspaceAclGrants?: readonly WindowsWorkspaceAclGrant[] | undefined;
 } {
   const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
   const wantSandbox = Boolean(options.useBubblewrap || needsBoundary);
@@ -137,11 +141,13 @@ export function wrapContainedCommand(
       ? detectWindowsJobSupport()
       : false;
 
-  if (needsBoundary && !bwrap && !seatbelt && !landlock && !windowsAppContainer && !windowsJob) {
+  if (needsBoundary && !bwrap && !seatbelt && !landlock && !windowsAppContainer) {
     throw new ContainmentUnavailableError(
       options.isolateNetwork
-        ? 'Refused to run with isolateNetwork=true without full OS network isolation (requires bwrap --unshare-net, macOS Seatbelt, or Windows AppContainer).'
-        : 'Refused to run with boundary="required" because no OS sandbox backend (bwrap, seatbelt, Landlock, Windows AppContainer, or Win32 Job Object) is available.',
+        ? 'Refused to run with isolateNetwork=true without full OS network isolation (requires bwrap --unshare-net or macOS Seatbelt).'
+        : windowsJob
+          ? 'Refused to run with boundary="required" on Windows because AppContainer process isolation is not active and Win32 Job Objects do not isolate filesystem or network access.'
+          : 'Refused to run with boundary="required" because no OS sandbox backend (bwrap, seatbelt, or Landlock) is available.',
     );
   }
   if (options.isolateNetwork && bwrap && !detectBubblewrapNetworkIsolation()) {
@@ -154,18 +160,16 @@ export function wrapContainedCommand(
       `Refused to run with isolateNetwork=true because bwrap --unshare-net is unavailable and Linux Landlock (ABI v${landlock.abiVersion}) cannot block UDP/DNS/QUIC egress.`,
     );
   }
-  if (options.isolateNetwork && !bwrap && !seatbelt && !windowsAppContainer && windowsJob) {
-    throw new ContainmentUnavailableError(
-      'Refused to run with isolateNetwork=true because Win32 Job Objects alone do not isolate network traffic; Windows AppContainer is required.',
-    );
-  }
-  if (windowsAppContainer || windowsJob) {
+  if (windowsJob) {
+    assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
     return applyPostWrapResourceLimits(
       {
         cmd: [...argv],
         sandboxedWithBwrap: false,
-        sandboxBackend: windowsAppContainer ? 'windows-appcontainer' : 'windows-job',
-        containmentStatus: 'active',
+        sandboxBackend: 'windows-job',
+        containmentStatus: 'unavailable',
+        containmentWarning:
+          'Windows AppContainer process isolation is not active; running on host under Win32 Job Object process/resource limits only.',
       },
       options.resourceLimits,
     );

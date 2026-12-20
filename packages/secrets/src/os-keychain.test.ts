@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -13,6 +13,7 @@ import {
   DEFAULT_LINUX_KEYCHAIN_KIND,
   DEFAULT_MACOS_KEYCHAIN_ACCOUNT,
   DEFAULT_MACOS_KEYCHAIN_SERVICE,
+  deriveVaultKeychainSlotId,
   EncryptedSecretsStore,
   isHeadlessOrIsolatedEnv,
   LinuxSecretServiceBackend,
@@ -690,6 +691,47 @@ describe('@goodvibes/secrets OS keychain master-key wrapping', () => {
       } finally {
         rmSync(dir2, { recursive: true, force: true });
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('deriveVaultKeychainSlotId normalizes trailing backslashes and case on win32/darwin, and DPAPI refuses symlink blobs', async () => {
+    // Windows case & trailing backslash normalization
+    const winSlotA = deriveVaultKeychainSlotId('C:\\Users\\Alice\\.goodvibes\\v4\\', 'win32');
+    const winSlotB = deriveVaultKeychainSlotId('c:\\users\\alice\\.goodvibes\\v4', 'win32');
+    const winSlotC = deriveVaultKeychainSlotId('C:/Users/Alice/.goodvibes/v4/', 'win32');
+    expect(winSlotA).toBe(winSlotB);
+    expect(winSlotA).toBe(winSlotC);
+
+    // macOS case-insensitive normalization
+    const macSlotA = deriveVaultKeychainSlotId('/Users/Alice/.goodvibes/v4/', 'darwin');
+    const macSlotB = deriveVaultKeychainSlotId('/users/alice/.goodvibes/v4', 'darwin');
+    expect(macSlotA).toBe(macSlotB);
+
+    // DPAPI backends refuse symlinked secrets.key.dpapi blob files
+    const dir = mkdtempSync(join(tmpdir(), 'gv-dpapi-sym-'));
+    try {
+      const targetBlob = join(dir, 'real.dpapi');
+      const linkBlob = join(dir, 'secrets.key.dpapi');
+      writeFileSync(targetBlob, Buffer.from('dGVzdA==', 'utf8'));
+      symlinkSync(targetBlob, linkBlob);
+
+      const syncDpapi = new WindowsDpapiKeychainBackend({
+        dataDir: dir,
+        platform: 'win32',
+        ignoreHeadlessCheck: true,
+        runner: () => ({ exitCode: 0, stdout: '00'.repeat(32), stderr: '' }),
+      });
+      expect(() => syncDpapi.getMasterKey()).toThrow(OsKeychainError);
+
+      const asyncDpapi = new AsyncWindowsDpapiKeychainBackend({
+        dataDir: dir,
+        platform: 'win32',
+        ignoreHeadlessCheck: true,
+        runner: async () => ({ exitCode: 0, stdout: '00'.repeat(32), stderr: '' }),
+      });
+      await expect(asyncDpapi.getMasterKey()).rejects.toThrow(OsKeychainError);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

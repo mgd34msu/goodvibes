@@ -26,6 +26,7 @@ import {
   type SessionScopeLookup,
 } from './auth-principals.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
+import { authorizeModuleHttpRouteDeviceScopes } from './http/shared.ts';
 
 export interface RelayReachabilityDeps {
   readonly host: string;
@@ -171,7 +172,11 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
       const pathnameOnly = normalizedPath.split('?')[0] ?? normalizedPath;
       const isStepUpExemptRoute =
         upperMethod === 'POST'
-        && (pathnameOnly === '/api/logout' || pathnameOnly === '/api/stepup/challenge');
+        && (
+          pathnameOnly === '/api/logout'
+          || pathnameOnly === '/api/stepup/challenge'
+          || pathnameOnly === '/api/pair/redeem'
+        );
       const isReadOnlyHttpMethod =
         upperMethod === 'GET' || upperMethod === 'HEAD' || upperMethod === 'OPTIONS';
       const stepUpVerifiedByRelay =
@@ -374,6 +379,10 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
           },
           svc.stepUp,
           {
+            isPairingRelayCode: (code) => {
+              svc.revokeExpiredPairingRelayCodes();
+              return Boolean(svc.relayCodes.isPairingCodeActive(code));
+            },
             methodFacts: ({ path }) => {
               if (path.startsWith('/api/rpc/')) {
                 const methodName = path.slice('/api/rpc/'.length);
@@ -464,6 +473,10 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
                 }
                 if (isPeerPrincipal(resolved.principal)) {
                   return `Forbidden: peer link "${resolved.principal.kind === 'device' ? resolved.principal.deviceId : 'peer'}" cannot access module HTTP route ${matchedModuleRoute.method} ${matchedModuleRoute.path}`;
+                }
+                const scopeDenied = authorizeModuleHttpRouteDeviceScopes(resolved.principal, matchedModuleRoute);
+                if (scopeDenied) {
+                  return scopeDenied;
                 }
               }
               return null;

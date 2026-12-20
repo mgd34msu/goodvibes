@@ -166,6 +166,7 @@ export interface ClientRelayTunnelOptions {
 
 export interface ClientRelayDialOptions extends ClientRelayTunnelOptions {
   readonly relayUrl: string;
+  readonly allowInsecureWs?: boolean | undefined;
   readonly webSocketImpl?: typeof WebSocket | undefined;
   readonly socketFactory?: ((url: string, signal?: AbortSignal) => Promise<ClientRelaySocket>) | undefined;
 }
@@ -425,14 +426,18 @@ export function wrapWebSocketAsRelaySocket(
  */
 export function openWebSocketRelaySocket(
   url: string,
-  options?: { readonly webSocketImpl?: typeof WebSocket | undefined; readonly signal?: AbortSignal | undefined },
+  options?: {
+    readonly allowInsecureWs?: boolean | undefined;
+    readonly webSocketImpl?: typeof WebSocket | undefined;
+    readonly signal?: AbortSignal | undefined;
+  },
 ): Promise<ClientRelaySocket> {
   if (options?.signal?.aborted) {
     return Promise.reject(new Error('Relay WebSocket dial aborted'));
   }
   let validatedUrl: string;
   try {
-    validatedUrl = validateClientRelayUrl(url).toString();
+    validatedUrl = validateClientRelayUrl(url, { allowInsecureWs: options?.allowInsecureWs }).toString();
   } catch (err) {
     return Promise.reject(err instanceof Error ? err : new Error(String(err)));
   }
@@ -508,10 +513,13 @@ export class ClientRelayTunnel extends RelayTunnelSession implements RelayTunnel
  */
 export class DefaultRelayTunnelDialer implements RelayTunnelDialer {
   async dial(options: ClientRelayDialOptions, signal?: AbortSignal): Promise<RelayTunnelConnection> {
-    const validatedRelayUrl = validateClientRelayUrl(options.relayUrl).toString();
+    const validatedRelayUrl = validateClientRelayUrl(options.relayUrl, {
+      allowInsecureWs: options.allowInsecureWs,
+    }).toString();
     const socket = options.socketFactory
       ? await options.socketFactory(validatedRelayUrl, signal)
       : await openWebSocketRelaySocket(validatedRelayUrl, {
+          allowInsecureWs: options.allowInsecureWs,
           webSocketImpl: options.webSocketImpl,
           signal,
         });
@@ -546,4 +554,28 @@ export class DefaultRelayTunnelDialer implements RelayTunnelDialer {
     }
     return tunnel;
   }
+}
+
+// ─── Cold-Device Relayed Pairing Redemption ──────────────────────────────────
+
+import type {
+  RedeemPairingCodeOverRelayOptions,
+  RelayedPairingRedeemResult,
+} from './relay-pair-redeem.ts';
+
+export type {
+  RedeemPairingCodeOverRelayOptions,
+  RelayedPairingRedeemResult,
+};
+
+/**
+ * Redeem a one-time daemon pairing code over an authenticated E2EE Noise-NK relay tunnel
+ * (`POST /api/pair/redeem`). Lazy-loads the redemption helper so cold-pair logic never
+ * bloats initial eager WebUI bundles.
+ */
+export async function redeemPairingCodeOverRelay(
+  opts: RedeemPairingCodeOverRelayOptions,
+): Promise<RelayedPairingRedeemResult> {
+  const { redeemPairingCodeOverRelay: runRedeem } = await import('./relay-pair-redeem.ts');
+  return runRedeem(opts);
 }

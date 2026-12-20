@@ -16,7 +16,7 @@ import {
   startDeviceCodeOAuth,
 } from '@goodvibes/driver-native';
 import { endpointKind } from '@goodvibes/judgment';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
 import { assertWithinWorkspace, discoverLocalOpenAiRuntimes, ensurePrivateSafeTmpCwd } from '@goodvibes/sandbox';
 import {
   buildMcpOAuthPkceAuthorization,
@@ -40,7 +40,9 @@ import {
 } from '@goodvibes/tools-core';
 import {
   bindDualStackLoopbackCallbackServer,
+  buildDefaultExportRedactionContext,
   isPeerPrincipal,
+  isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
   requestPrincipalStorage,
   requestRpcTransportStorage,
@@ -959,6 +961,14 @@ export function registerProviderRpcs(
     },
   });
 
+  const assertPluginSurfaceCaller = (action: string): ReturnType<typeof requestPrincipalStorage.getStore> => {
+    const caller = requestPrincipalStorage.getStore();
+    if (isPeerPrincipal(caller) || isSessionScopedPrincipal(caller)) {
+      throw new Error(`Forbidden: peer-link and single-session principals cannot ${action}.`);
+    }
+    return caller;
+  };
+
   ctx.registerRpc({
     method: 'plugins.status',
     riskClass: 'admin',
@@ -989,20 +999,34 @@ export function registerProviderRpcs(
   });
 
   ctx.registerRpc({
+    method: 'plugins.listPanels',
+    riskClass: 'read',
+    exposure: 'ui',
+    authPolicy: { access: 'scoped', requiredScopes: ['session:read'], peerAllowed: false, sessionScoped: 'forbidden', stepUp: 'never' },
+    description: 'List sanitized read-only descriptors for sandboxed plugin-registered UI panels',
+    inputSchema: z.object({}).optional(),
+    handler: async () => {
+      const caller = assertPluginSurfaceCaller('list plugin panels');
+      const redactionCtx = isRestrictedDevicePrincipal(caller) ? buildDefaultExportRedactionContext() : undefined;
+      return {
+        panels: pluginHost.getSurfaces().panels.map((panel) => ({
+          pluginId: panel.pluginId,
+          panelId: panel.id,
+          title: redactionCtx ? redactExportText(panel.title, redactionCtx) : panel.title,
+          hasActions: panel.hasActions,
+        })),
+      };
+    },
+  });
+
+  ctx.registerRpc({
     method: 'plugins.reload',
     riskClass: 'admin',
     description: 'Atomically reload installed sandboxed plugins in fresh QuickJS-WASM sandboxes',
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const plugins = await pluginHost.reload();
-      return {
-        ok: true,
-        allowThirdPartyPlugins,
-        activeVmCount: pluginHost.activeVmCount,
-        plugins,
-        commands: pluginHost.listCommands(),
-        surfaces: pluginHost.getSurfaces(),
-      };
+      return { ok: true, allowThirdPartyPlugins, activeVmCount: pluginHost.activeVmCount, plugins, commands: pluginHost.listCommands(), surfaces: pluginHost.getSurfaces() };
     },
   });
 
@@ -1013,12 +1037,7 @@ export function registerProviderRpcs(
     inputSchema: z.object({ id: z.string().min(1).optional() }).optional(),
     handler: async (p) => {
       const res = await pluginHost.unload(p?.id);
-      return {
-        ok: true,
-        unloaded: res.unloaded,
-        activeVmCount: pluginHost.activeVmCount,
-        plugins: res.statuses,
-      };
+      return { ok: true, unloaded: res.unloaded, activeVmCount: pluginHost.activeVmCount, plugins: res.statuses };
     },
   });
 
@@ -1026,12 +1045,7 @@ export function registerProviderRpcs(
     method: 'plugins.invokeCommand',
     riskClass: 'admin',
     description: 'Invoke a registered sandboxed plugin slash command directly through PluginRuntimeHost',
-    inputSchema: z.object({
-      name: z.string().trim().min(1),
-      args: z.string().optional(),
-      sessionId: z.string().min(1).optional(),
-      workspaceRoot: z.string().min(1).optional(),
-    }),
+    inputSchema: z.object({ name: z.string().trim().min(1), args: z.string().optional(), sessionId: z.string().min(1).optional(), workspaceRoot: z.string().min(1).optional() }),
     handler: async (p) => {
       const invoked = await pluginHost.invokeCommand(p.name, p.args ?? '', {
         ...(p.sessionId ? { sessionId: p.sessionId } : {}),
@@ -1045,15 +1059,12 @@ export function registerProviderRpcs(
     method: 'plugins.invokeGatewayMethod',
     riskClass: 'write',
     description: 'Execute a sandboxed plugin-registered gateway method handler',
-    inputSchema: z.object({
-      method: z.string().trim().min(1),
-      args: z.unknown().optional(),
-    }),
+    inputSchema: z.object({ method: z.string().trim().min(1), args: z.unknown().optional() }),
     handler: async (p) => {
       const rpcTransport = requestRpcTransportStorage.getStore() ?? 'internal';
-      const caller = requestPrincipalStorage.getStore();
-      if (isPeerPrincipal(caller) || isSessionScopedPrincipal(caller)) {
-        throw new Error('Forbidden: peer-link and single-session principals cannot invoke plugin gateway methods.');
+      const caller = assertPluginSurfaceCaller('invoke plugin gateway methods');
+      if (caller?.kind === 'device' && !caller.scopes.includes('admin') && !caller.scopes.includes('session:write') && !caller.scopes.includes('*')) {
+        throw new Error('Forbidden: paired device lacks "session:write" scope required for plugin gateway methods.');
       }
       const accessLevel: 'public' | 'authenticated' | 'operator' | 'internal' =
         rpcTransport === 'internal' && !caller
@@ -1063,10 +1074,7 @@ export function registerProviderRpcs(
             : caller
               ? 'authenticated'
               : 'public';
-      const invoked = await pluginHost.invokeGatewayMethod(p.method, p.args, {
-        transport: rpcTransport,
-        accessLevel,
-      });
+      const invoked = await pluginHost.invokeGatewayMethod(p.method, p.args, { transport: rpcTransport, accessLevel });
       return { ok: true, ...invoked };
     },
   });
@@ -1075,16 +1083,9 @@ export function registerProviderRpcs(
     method: 'plugins.renderPanel',
     riskClass: 'read',
     description: 'Render a sandboxed plugin-registered UI panel',
-    inputSchema: z.object({
-      panelId: z.string().trim().min(1),
-      width: z.number().int().min(10).max(400).optional(),
-      height: z.number().int().min(4).max(200).optional(),
-    }),
+    inputSchema: z.object({ panelId: z.string().trim().min(1), width: z.number().int().min(10).max(400).optional(), height: z.number().int().min(4).max(200).optional() }),
     handler: async (p) => {
-      const caller = requestPrincipalStorage.getStore();
-      if (isPeerPrincipal(caller) || isSessionScopedPrincipal(caller)) {
-        throw new Error('Forbidden: peer-link and single-session principals cannot render plugin panels.');
-      }
+      assertPluginSurfaceCaller('render plugin panels');
       const rendered = await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24);
       return { ok: true, ...rendered };
     },
@@ -1094,29 +1095,17 @@ export function registerProviderRpcs(
     method: 'plugins.invokePanelAction',
     riskClass: 'write',
     description: 'Invoke an interactive action on a sandboxed plugin-registered UI panel',
-    inputSchema: z.object({
-      panelId: z.string().trim().min(1),
-      actionId: z.string().trim().min(1),
-      payload: z.unknown().optional(),
-    }),
+    inputSchema: z.object({ panelId: z.string().trim().min(1), actionId: z.string().trim().min(1), payload: z.unknown().optional() }),
     handler: async (p) => {
-      const caller = requestPrincipalStorage.getStore();
-      if (isPeerPrincipal(caller) || isSessionScopedPrincipal(caller)) {
-        throw new Error('Forbidden: peer-link and single-session principals cannot invoke plugin panel actions.');
-      }
+      assertPluginSurfaceCaller('invoke plugin panel actions');
       const invoked = await pluginHost.invokePanelAction(p.panelId, p.actionId, p.payload);
       const rawResult = invoked.result;
-      const msg =
-        typeof rawResult === 'string'
-          ? rawResult
-          : rawResult && typeof rawResult === 'object' && !Array.isArray(rawResult) && typeof (rawResult as Record<string, unknown>)['message'] === 'string'
-            ? ((rawResult as Record<string, unknown>)['message'] as string)
-            : undefined;
-      return {
-        ok: true,
-        ...invoked,
-        ...(typeof msg === 'string' ? { message: msg } : {}),
-      };
+      const msg = typeof rawResult === 'string'
+        ? rawResult
+        : rawResult && typeof rawResult === 'object' && !Array.isArray(rawResult) && typeof (rawResult as Record<string, unknown>)['message'] === 'string'
+          ? ((rawResult as Record<string, unknown>)['message'] as string)
+          : undefined;
+      return { ok: true, ...invoked, ...(typeof msg === 'string' ? { message: msg } : {}) };
     },
   });
 
@@ -1124,19 +1113,13 @@ export function registerProviderRpcs(
     method: 'plugins.sendChannelMessage',
     riskClass: 'admin',
     description: 'Send a message through a sandboxed plugin-registered channel',
-    inputSchema: z.object({
-      channelId: z.string().trim().min(1),
-      payload: z.record(z.string(), z.unknown()).optional(),
-      content: z.string().optional(),
-      target: z.string().optional(),
-    }),
+    inputSchema: z.object({ channelId: z.string().trim().min(1), payload: z.record(z.string(), z.unknown()).optional(), content: z.string().optional(), target: z.string().optional() }),
     handler: async (p) => {
-      const messagePayload: Record<string, unknown> = {
+      const sent = await pluginHost.sendChannelMessage(p.channelId, {
         ...(p.payload ?? {}),
         ...(p.content !== undefined ? { content: p.content } : {}),
         ...(p.target !== undefined ? { target: p.target } : {}),
-      };
-      const sent = await pluginHost.sendChannelMessage(p.channelId, messagePayload);
+      });
       return { ok: true, ...sent };
     },
   });
@@ -1145,11 +1128,7 @@ export function registerProviderRpcs(
     method: 'plugins.respondPrompt',
     riskClass: 'admin',
     description: 'Respond to an active interactive plugin UI prompt (select, confirm, or input)',
-    inputSchema: z.object({
-      promptId: z.string().trim().min(1),
-      value: z.union([z.string(), z.boolean()]).optional(),
-      cancelled: z.boolean().optional(),
-    }),
+    inputSchema: z.object({ promptId: z.string().trim().min(1), value: z.union([z.string(), z.boolean()]).optional(), cancelled: z.boolean().optional() }),
     handler: async (p) => {
       const resolved = pluginHost.respondPrompt(p.promptId, p.value, p.cancelled);
       return { ok: resolved, promptId: p.promptId, resolved };

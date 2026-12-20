@@ -23,6 +23,10 @@ while [ "$#" -gt 0 ]; do
       BIN_DIR="${2:?--bin-dir requires a value}"
       shift 2
       ;;
+    --install-dir)
+      INSTALL_DIR="${2:?--install-dir requires a value}"
+      shift 2
+      ;;
     --from-dir)
       FROM_DIR="${2:?--from-dir requires a value}"
       shift 2
@@ -34,7 +38,7 @@ while [ "$#" -gt 0 ]; do
     --help|-h)
       cat <<EOF
 GoodVibes v4 Installer
-Usage: install.sh [--version <tag|latest>] [--bin-dir <path>] [--from-dir <local-release-dir>] [--yes]
+Usage: install.sh [--version <tag|latest>] [--bin-dir <path>] [--install-dir <path>] [--from-dir <local-release-dir>] [--yes]
 EOF
       exit 0
       ;;
@@ -66,7 +70,13 @@ else
 fi
 
 TMP_DIR="$(mktemp -d)"
-cleanup() { rm -rf "$TMP_DIR"; }
+WEB_DIST_NEW=""
+cleanup() {
+  rm -rf "$TMP_DIR"
+  if [ -n "$WEB_DIST_NEW" ]; then
+    rm -rf "$WEB_DIST_NEW"
+  fi
+}
 trap cleanup EXIT
 
 echo "Installing GoodVibes v4 (${OS}/${ARCH}, version=${VERSION})..."
@@ -104,16 +114,30 @@ if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
   exit 1
 fi
 
+if ! tar -tzf "${TMP_DIR}/${ASSET}" | awk '/^\// || /(^|\/)\.\.(\/|$)/ { exit 1 }'; then
+  echo "Refused unsafe archive entry path in ${ASSET}" >&2
+  exit 1
+fi
+
 STAGE_DIR="${TMP_DIR}/stage"
 mkdir -p "$STAGE_DIR" "$INSTALL_DIR" "$BIN_DIR"
 tar -xzf "${TMP_DIR}/${ASSET}" -C "$STAGE_DIR"
 
 INSTALLED_COUNT=0
 for bin_name in goodvibes goodvibes-agent goodvibes-daemon; do
-  if [ -f "${STAGE_DIR}/${bin_name}" ] && [ -x "${STAGE_DIR}/${bin_name}" ]; then
-    mv -f "${STAGE_DIR}/${bin_name}" "${INSTALL_DIR}/${bin_name}.new"
-    mv -f "${INSTALL_DIR}/${bin_name}.new" "${INSTALL_DIR}/${bin_name}"
-    ln -sf "${INSTALL_DIR}/${bin_name}" "${BIN_DIR}/${bin_name}"
+  if [ -f "${STAGE_DIR}/${bin_name}" ] && [ ! -L "${STAGE_DIR}/${bin_name}" ] && [ -x "${STAGE_DIR}/${bin_name}" ]; then
+    tmp_bin="${INSTALL_DIR}/${bin_name}.new.$$"
+    tmp_link="${BIN_DIR}/${bin_name}.link.$$"
+    rm -f "$tmp_bin" "$tmp_link"
+    cp -p "${STAGE_DIR}/${bin_name}" "$tmp_bin"
+    chmod 0755 "$tmp_bin"
+    mv -f "$tmp_bin" "${INSTALL_DIR}/${bin_name}"
+    ln -sf "${INSTALL_DIR}/${bin_name}" "$tmp_link"
+    mv -f "$tmp_link" "${BIN_DIR}/${bin_name}"
+    if [ ! -e "${BIN_DIR}/${bin_name}" ] || [ ! -x "${BIN_DIR}/${bin_name}" ]; then
+      echo "Installed symlink ${BIN_DIR}/${bin_name} is broken or not executable." >&2
+      exit 1
+    fi
     INSTALLED_COUNT=$((INSTALLED_COUNT + 1))
   fi
 done
@@ -123,8 +147,37 @@ if [ "$INSTALLED_COUNT" -eq 0 ]; then
   exit 1
 fi
 
+WEB_DIST_INSTALLED=0
+if [ -d "${STAGE_DIR}/web-dist" ] && [ ! -L "${STAGE_DIR}/web-dist" ]; then
+  WEB_DIST_DEST="${INSTALL_DIR}/web-dist"
+  WEB_DIST_NEW="${INSTALL_DIR}/web-dist.new.$$"
+  WEB_DIST_OLD="${INSTALL_DIR}/web-dist.old.$$"
+  rm -rf "$WEB_DIST_NEW" "$WEB_DIST_OLD"
+  cp -R "${STAGE_DIR}/web-dist" "$WEB_DIST_NEW"
+  if [ -e "$WEB_DIST_DEST" ] || [ -L "$WEB_DIST_DEST" ]; then
+    mv "$WEB_DIST_DEST" "$WEB_DIST_OLD"
+  fi
+  if mv "$WEB_DIST_NEW" "$WEB_DIST_DEST"; then
+    WEB_DIST_NEW=""
+    rm -rf "$WEB_DIST_OLD"
+    WEB_DIST_INSTALLED=1
+  else
+    if [ -e "$WEB_DIST_OLD" ] || [ -L "$WEB_DIST_OLD" ]; then
+      mv "$WEB_DIST_OLD" "$WEB_DIST_DEST" || true
+    fi
+    rm -rf "$WEB_DIST_NEW"
+    WEB_DIST_NEW=""
+    echo "Failed to install web-dist into ${WEB_DIST_DEST}" >&2
+    exit 1
+  fi
+fi
+
 SHORT_SHA="$(printf '%.16s' "$ACTUAL_SHA")"
-echo "Installed ${INSTALLED_COUNT} GoodVibes v4 executable(s) into ${BIN_DIR} (verified SHA-256: ${SHORT_SHA}...)."
+if [ "$WEB_DIST_INSTALLED" -eq 1 ]; then
+  echo "Installed ${INSTALLED_COUNT} GoodVibes v4 executable(s) into ${BIN_DIR} and web-dist into ${INSTALL_DIR}/web-dist (verified SHA-256: ${SHORT_SHA}...)."
+else
+  echo "Installed ${INSTALLED_COUNT} GoodVibes v4 executable(s) into ${BIN_DIR} (verified SHA-256: ${SHORT_SHA}...)."
+fi
 case ":${PATH}:" in
   *":${BIN_DIR}:"*) ;;
   *)

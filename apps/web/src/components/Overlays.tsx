@@ -1,13 +1,14 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Camera, KeyRound, Keyboard, Play, Radio, RefreshCw, Search, ShieldCheck, X } from 'lucide-react';
+import { AlertTriangle, Camera, KeyRound, Keyboard, Play, RefreshCw, Search, ShieldCheck, X } from 'lucide-react';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { SHORTCUT_REGISTRY } from '../lib/shortcut-registry.ts';
 import { ErrorBoundary, ToastStack, type ToastItem } from './AppChromeOverlays.tsx';
+import { RelayPairForm } from './RelayPairForm.tsx';
 import {
-  parseRelayPairingPayload,
   relayBase64UrlDecode,
   type GoodVibesClient,
   type ParsedRelayPairingPayload,
+  type redeemPairingCodeOverRelay,
 } from '@goodvibes/client-runtime';
 import {
   bootstrapLocalLoopbackSessionDetailed,
@@ -547,6 +548,7 @@ export function ConnectionGate(props: {
   readonly onDismissBlockedExternal?: (() => void) | undefined;
   readonly onReconnect: (wsUrl: string, token: string) => void;
   readonly onReconnectRelay?: ((relay: ParsedRelayPairingPayload, token: string) => void) | undefined;
+  readonly redeemOverRelay?: typeof redeemPairingCodeOverRelay | undefined;
 }) {
   const [mode, setMode] = useState<'direct' | 'pair' | 'relay'>(props.initialPairCode ? 'pair' : 'direct');
   const safeWsUrlRef = useRef<string>(defaultBrowserWsUrl(props.crossOriginWarning ? undefined : props.initialDaemonUrl));
@@ -780,33 +782,17 @@ export function ConnectionGate(props: {
     props.onReconnect(validated.wsUrl, token.trim());
   };
 
-  const connectRelay = async (): Promise<void> => {
-    if (connectBusy) return;
+  const beginRelayAttempt = (): (() => boolean) => {
     localBootPollGenRef.current += 1;
     const attemptGen = ++userConnectGenRef.current;
-    const raw = relayPayloadInput.trim();
-    if (!raw) {
-      setBootStatus('Paste a gvrelay1.* relay pairing payload to connect via E2EE relay.');
-      return;
-    }
-    setConnectBusy(true);
-    try {
-      const parsed = await parseRelayPairingPayload(raw);
-      if (!mountedRef.current || userConnectGenRef.current !== attemptGen) return;
-      setBootStatus(`Connecting via relay ${parsed.relayUrl} (${parsed.rendezvousId.slice(0, 12)}…)`);
-      if (props.onReconnectRelay) {
-        props.onReconnectRelay(parsed, token.trim());
-      } else {
-        props.onReconnect(parsed.relayUrl, token.trim());
-      }
-    } catch (err) {
-      if (mountedRef.current && userConnectGenRef.current === attemptGen) {
-        setBootStatus(`Invalid relay payload: ${errMsg(err)}`);
-      }
-    } finally {
-      if (mountedRef.current && userConnectGenRef.current === attemptGen) {
-        setConnectBusy(false);
-      }
+    return () => mountedRef.current && userConnectGenRef.current === attemptGen;
+  };
+
+  const handleRelayConnected = (parsed: ParsedRelayPairingPayload, authToken: string): void => {
+    if (props.onReconnectRelay) {
+      props.onReconnectRelay(parsed, authToken);
+    } else {
+      props.onReconnect(parsed.relayUrl, authToken);
     }
   };
 
@@ -1121,38 +1107,22 @@ export function ConnectionGate(props: {
               </button>
             </>
           ) : (
-            <>
-              <input
-                className="gv-input gv-mono"
-                style={{ width: 220 }}
-                aria-label="Relay pairing payload"
-                placeholder="gvrelay1...."
-                value={relayPayloadInput}
-                onChange={(e) => setRelayPayloadInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void connectRelay();
-                }}
-              />
-              <input
-                className="gv-input"
-                style={{ width: 140 }}
-                type="password"
-                placeholder="Bearer token..."
-                value={token}
-                onChange={(e) => setToken(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void connectRelay();
-                }}
-              />
-              <button
-                type="button"
-                className="gv-btn gv-btn-accent"
-                disabled={!relayPayloadInput.trim() || connectBusy}
-                onClick={() => void connectRelay()}
-              >
-                <Radio size={13} /> Connect via Relay
-              </button>
-            </>
+            <RelayPairForm
+              relayPayload={relayPayloadInput}
+              onChangeRelayPayload={setRelayPayloadInput}
+              pairCode={pairCode}
+              onChangePairCode={setPairCode}
+              deviceName={deviceName}
+              onChangeDeviceName={setDeviceName}
+              token={token}
+              onChangeToken={setToken}
+              busy={connectBusy}
+              onBusyChange={setConnectBusy}
+              onStatus={setBootStatus}
+              onConnectRelay={handleRelayConnected}
+              redeemOverRelay={props.redeemOverRelay}
+              beginAttempt={beginRelayAttempt}
+            />
           )}
         </div>
       </div>

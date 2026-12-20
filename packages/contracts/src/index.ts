@@ -666,10 +666,31 @@ export const RPC_EXPOSURES = ['ui', 'agent', 'internal', 'webhook', 'admin'] as 
 export const RpcExposureSchema = z.enum(RPC_EXPOSURES);
 export type RpcExposure = z.infer<typeof RpcExposureSchema>;
 
+export const RPC_AUTH_ACCESS_LEVELS = ['owner-only', 'admin', 'scoped'] as const;
+export const RpcAuthAccessSchema = z.enum(RPC_AUTH_ACCESS_LEVELS);
+export type RpcAuthAccess = z.infer<typeof RpcAuthAccessSchema>;
+
+export const RPC_SESSION_SCOPE_MODES = ['required', 'filtered', 'forbidden'] as const;
+export const RpcSessionScopeModeSchema = z.enum(RPC_SESSION_SCOPE_MODES);
+export type RpcSessionScopeMode = z.infer<typeof RpcSessionScopeModeSchema>;
+
+export const RPC_STEP_UP_MODES = ['never', 'relay', 'always'] as const;
+export const RpcStepUpModeSchema = z.enum(RPC_STEP_UP_MODES);
+export type RpcStepUpMode = z.infer<typeof RpcStepUpModeSchema>;
+
+export interface RpcAuthPolicy {
+  readonly access: RpcAuthAccess;
+  readonly requiredScopes?: readonly string[] | undefined;
+  readonly peerAllowed?: boolean | undefined;
+  readonly sessionScoped?: RpcSessionScopeMode | undefined;
+  readonly stepUp?: RpcStepUpMode | undefined;
+}
+
 export interface RpcMethodRegistration<TInput = unknown, TOutput = unknown> {
   readonly method: string;
   readonly riskClass: RiskClass;
   readonly exposure?: RpcExposure | undefined;
+  readonly authPolicy?: RpcAuthPolicy | undefined;
   readonly description: string;
   readonly inputSchema: z.ZodType<TInput>;
   readonly handler: (input: TInput) => Promise<TOutput> | TOutput;
@@ -741,10 +762,14 @@ export interface ModuleHttpResponse {
   readonly body?: unknown;
 }
 
+/** Strict lowercase scope identifier pattern for module HTTP routes (e.g. `session:read`, `session:write`, `admin`). */
+export const MODULE_HTTP_SCOPE_PATTERN = /^[a-z][a-z0-9:_-]{0,63}$/;
+
 export interface ModuleHttpRouteRegistration {
   readonly method: ModuleHttpMethod;
   readonly path: string;
   readonly auth?: ModuleHttpAuthMode | undefined;
+  readonly requiredScopes?: readonly string[] | undefined;
   readonly description?: string | undefined;
   readonly handler: (req: ModuleHttpRequest) => Promise<ModuleHttpResponse> | ModuleHttpResponse;
 }

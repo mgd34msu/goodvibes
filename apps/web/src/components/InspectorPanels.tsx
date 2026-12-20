@@ -51,6 +51,17 @@ interface PluginPanelDescriptor {
   readonly title: string;
 }
 
+async function fetchPluginPanels(reqClient: GoodVibesClient): Promise<readonly PluginPanelDescriptor[]> {
+  try {
+    const res = await reqClient.call<{ readonly panels?: readonly { readonly pluginId: string; readonly panelId?: string | undefined; readonly id?: string | undefined; readonly title: string }[] | undefined }>('plugins.listPanels', {});
+    return (Array.isArray(res?.panels) ? res.panels : []).map((p) => ({ pluginId: p.pluginId, id: p.panelId ?? p.id ?? '', title: p.title }));
+  } catch (err) {
+    if (!isRpcNotFound(err)) throw err;
+    const legacy = await reqClient.call<{ readonly surfaces?: { readonly panels?: readonly PluginPanelDescriptor[] | undefined } | undefined }>('plugins.list', {});
+    return Array.isArray(legacy?.surfaces?.panels) ? legacy.surfaces.panels : [];
+  }
+}
+
 export interface PluginPanelSection {
   readonly heading?: string | undefined;
   readonly body: string;
@@ -474,13 +485,9 @@ export function InspectorPanels(props: {
         .catch(() => {});
     }
     if (activeTab === 'plugins') {
-      void client
-        .call<{
-          readonly surfaces?: { readonly panels?: readonly PluginPanelDescriptor[] | undefined } | undefined;
-        }>('plugins.list', {})
-        .then((res) => {
+      void fetchPluginPanels(client)
+        .then((panels) => {
           if (cancelled) return;
-          const panels = Array.isArray(res?.surfaces?.panels) ? res.surfaces.panels : [];
           setPluginPanels(panels);
           setSelectedPluginPanelKey((prev) => {
             if (prev && panels.some((p) => `${p.pluginId}:${p.id}` === prev)) return prev;
@@ -1698,31 +1705,22 @@ export function InspectorPanels(props: {
                 onClick={() => {
                   const reqClient = client;
                   const reqHostGen = panelHostGenRef.current;
-                  void reqClient
-                    .call<{
-                      readonly surfaces?: { readonly panels?: readonly PluginPanelDescriptor[] | undefined } | undefined;
-                    }>('plugins.list', {})
-                    .then((res) => {
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      const panels = Array.isArray(res?.surfaces?.panels) ? res.surfaces.panels : [];
-                      setPluginPanels(panels);
-                      const nextKey = selectedPluginPanelKey && panels.some((p) => `${p.pluginId}:${p.id}` === selectedPluginPanelKey)
-                        ? selectedPluginPanelKey
-                        : (panels[0] ? `${panels[0].pluginId}:${panels[0].id}` : '');
-                      setSelectedPluginPanelKey(nextKey);
-                      if (nextKey) {
-                        void loadPluginPanel(nextKey);
-                      } else {
-                        pluginPanelGenRef.current += 1;
-                        setRenderedPluginPanel(null);
-                        setPluginPanelError(null);
-                        setPluginPanelLoading(false);
-                      }
-                    })
-                    .catch((err) => {
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      notifyRpcErr(err);
-                    });
+                  void fetchPluginPanels(reqClient).then((panels) => {
+                    if (!isCurrentHost(reqClient, reqHostGen)) return;
+                    setPluginPanels(panels);
+                    const nextKey = selectedPluginPanelKey && panels.some((p) => `${p.pluginId}:${p.id}` === selectedPluginPanelKey)
+                      ? selectedPluginPanelKey
+                      : (panels[0] ? `${panels[0].pluginId}:${panels[0].id}` : '');
+                    setSelectedPluginPanelKey(nextKey);
+                    if (nextKey) {
+                      void loadPluginPanel(nextKey);
+                    } else {
+                      pluginPanelGenRef.current += 1;
+                      setRenderedPluginPanel(null);
+                      setPluginPanelError(null);
+                      setPluginPanelLoading(false);
+                    }
+                  }).catch((err) => { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); });
                 }}
               >
                 <RefreshCw size={14} />

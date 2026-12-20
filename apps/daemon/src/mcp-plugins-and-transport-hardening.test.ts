@@ -760,11 +760,25 @@ describe('Transport hardening: isLoopbackPeerSameUid fail-closed and /api/previe
       }),
     ).toBe(true);
 
+    // Matching little-endian dual-stack ::ffff:127.0.0.1 row with same UID succeeds
+    expect(
+      isLoopbackPeerSameUid('::ffff:127.0.0.1', remotePort, boundPort, {
+        platform: 'linux',
+        myUid: 1000,
+        byteOrder: 'LE',
+        readProcFile: (p) =>
+          p === '/proc/net/tcp6'
+            ? `${tcpHeader}\n   0: 0000000000000000FFFF00000100007F:${lpHex} 0000000000000000FFFF00000100007F:${rpHex} 01 00000000:00000000 00:00000000 00000000  1000        0 12345\n`
+            : `${tcpHeader}\n`,
+      }),
+    ).toBe(true);
+
     // Matching big-endian dual-stack ::ffff:127.0.0.1 row with same UID succeeds
     expect(
       isLoopbackPeerSameUid('::ffff:127.0.0.1', remotePort, boundPort, {
         platform: 'linux',
         myUid: 1000,
+        byteOrder: 'BE',
         readProcFile: (p) =>
           p === '/proc/net/tcp6'
             ? `${tcpHeader}\n   0: 00000000000000000000FFFF7F000001:${lpHex} 00000000000000000000FFFF7F000001:${rpHex} 01 00000000:00000000 00:00000000 00000000  1000        0 12345\n`
@@ -772,10 +786,180 @@ describe('Transport hardening: isLoopbackPeerSameUid fail-closed and /api/previe
       }),
     ).toBe(true);
 
-    // Non-Linux platforms fail closed when OS-level peer-UID verification is unavailable
-    expect(isLoopbackPeerSameUid('127.0.0.1', undefined, boundPort, { platform: 'darwin' })).toBe(false);
-    expect(isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, { platform: 'darwin' })).toBe(false);
-    expect(isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, { platform: 'win32' })).toBe(false);
+    // macOS (darwin): deterministic same-owner, foreign-owner, and probe-failure checks via darwinSocketProbe
+    expect(isLoopbackPeerSameUid('127.0.0.1', undefined, boundPort, { platform: 'darwin', myUid: 501 })).toBe(false);
+    expect(
+      isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, {
+        platform: 'darwin',
+        myUid: 501,
+        darwinSocketProbe: () => [
+          {
+            family: 'ipv4',
+            localAddress: '127.0.0.1',
+            localPort: remotePort,
+            remoteAddress: '127.0.0.1',
+            remotePort: boundPort,
+            state: 'ESTABLISHED',
+            ownerUid: 501,
+          },
+        ],
+      }),
+    ).toBe(true);
+    expect(
+      isLoopbackPeerSameUid('::1', remotePort, boundPort, {
+        platform: 'darwin',
+        myUid: 501,
+        darwinSocketProbe: () => [
+          {
+            family: 'ipv6',
+            localAddress: '::1',
+            localPort: remotePort,
+            remoteAddress: '::1',
+            remotePort: boundPort,
+            state: 'ESTABLISHED',
+            ownerUid: 501,
+          },
+        ],
+      }),
+    ).toBe(true);
+    expect(
+      isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, {
+        platform: 'darwin',
+        myUid: 501,
+        darwinSocketProbe: () => [
+          {
+            family: 'ipv4',
+            localAddress: '127.0.0.1',
+            localPort: remotePort,
+            remoteAddress: '127.0.0.1',
+            remotePort: boundPort,
+            state: 'ESTABLISHED',
+            ownerUid: 502,
+          },
+        ],
+      }),
+    ).toBe(false);
+    expect(
+      isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, {
+        platform: 'darwin',
+        myUid: 501,
+        darwinSocketProbe: () => null,
+      }),
+    ).toBe(false);
+    expect(
+      isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, {
+        platform: 'darwin',
+        myUid: 501,
+        darwinSocketProbe: () => {
+          throw new Error('darwin probe failed');
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isLoopbackPeerSameUid('10.0.0.5', remotePort, boundPort, {
+        platform: 'darwin',
+        myUid: 501,
+        darwinSocketProbe: () => [
+          {
+            family: 'ipv4',
+            localAddress: '127.0.0.1',
+            localPort: remotePort,
+            remoteAddress: '127.0.0.1',
+            remotePort: boundPort,
+            state: 'ESTABLISHED',
+            ownerUid: 501,
+          },
+        ],
+      }),
+    ).toBe(false);
+
+    // Windows (win32): deterministic same-owner, foreign-owner, and probe-failure checks via windowsSocketProbe
+    expect(isLoopbackPeerSameUid('127.0.0.1', undefined, boundPort, { platform: 'win32' })).toBe(false);
+    expect(
+      isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, {
+        platform: 'win32',
+        windowsSocketProbe: () => [
+          {
+            family: 'ipv4',
+            localAddress: '127.0.0.1',
+            localPort: remotePort,
+            remoteAddress: '127.0.0.1',
+            remotePort: boundPort,
+            state: 'ESTABLISHED',
+            ownerPid: 4242,
+            sameOwner: true,
+          },
+        ],
+      }),
+    ).toBe(true);
+    expect(
+      isLoopbackPeerSameUid('::1', remotePort, boundPort, {
+        platform: 'win32',
+        windowsSocketProbe: () => [
+          {
+            family: 'ipv6',
+            localAddress: '::1',
+            localPort: remotePort,
+            remoteAddress: '::1',
+            remotePort: boundPort,
+            state: 'ESTABLISHED',
+            ownerPid: 4242,
+            sameOwner: true,
+          },
+        ],
+      }),
+    ).toBe(true);
+    expect(
+      isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, {
+        platform: 'win32',
+        windowsSocketProbe: () => [
+          {
+            family: 'ipv4',
+            localAddress: '127.0.0.1',
+            localPort: remotePort,
+            remoteAddress: '127.0.0.1',
+            remotePort: boundPort,
+            state: 'ESTABLISHED',
+            ownerPid: 9999,
+            sameOwner: false,
+          },
+        ],
+      }),
+    ).toBe(false);
+    expect(
+      isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, {
+        platform: 'win32',
+        windowsSocketProbe: () => null,
+      }),
+    ).toBe(false);
+    expect(
+      isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, {
+        platform: 'win32',
+        windowsSocketProbe: () => {
+          throw new Error('win32 probe failed');
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isLoopbackPeerSameUid('192.168.1.20', remotePort, boundPort, {
+        platform: 'win32',
+        windowsSocketProbe: () => [
+          {
+            family: 'ipv4',
+            localAddress: '127.0.0.1',
+            localPort: remotePort,
+            remoteAddress: '127.0.0.1',
+            remotePort: boundPort,
+            state: 'ESTABLISHED',
+            ownerPid: 4242,
+            sameOwner: true,
+          },
+        ],
+      }),
+    ).toBe(false);
+
+    // Unsupported platforms fail closed
+    expect(isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, { platform: 'freebsd' })).toBe(false);
   });
 
   test('GET /api/preview/tunnel enforces WebAuthn step-up when relayed and requireStepUpForMutations is enabled, while preserving local browser auto-connect', async () => {

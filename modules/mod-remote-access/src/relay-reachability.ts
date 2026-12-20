@@ -825,9 +825,17 @@ export interface RelayRequestFactsProvider {
     readonly canonicalHeaders?: Headers | undefined;
     readonly requestContext?: Map<string, unknown> | undefined;
   }) => string | null | Promise<string | null>) | undefined;
+  /**
+   * Optional verifier restricting the unauthenticated `POST /api/pair/redeem` relay exemption
+   * strictly to active pairing handoff relay codes (`pair_*`), rejecting paired-device relay codes.
+   */
+  readonly isPairingRelayCode?: ((relayCode: string) => boolean) | undefined;
 }
 
+export type RelayStepUpFacts = RelayRequestFactsProvider;
+
 export const STEP_UP_CHALLENGE_MINT_PATH = '/api/stepup/challenge';
+export const PAIR_REDEEM_PATH = '/api/pair/redeem';
 
 const SECURITY_HEADER_NAMES: readonly string[] = [
   RELAY_VIA_HEADER,
@@ -1022,19 +1030,8 @@ export function wrapDispatchWithStepUp(
     const dispatchWithContext = (): Promise<DaemonLocalResponse> =>
       dispatch({ ...req, canonicalHeaders, requestContext });
 
-    const rawPrincipal = facts ? await facts.principalId(req.headers, canonicalHeaders, requestContext) : null;
-    const principalId = rawPrincipal?.trim() || null;
-    if (!principalId) {
-      return {
-        status: 401,
-        headers: { 'content-type': 'application/json' },
-        body: new TextEncoder().encode(JSON.stringify({
-          code: 'UNAUTHENTICATED',
-          error: 'Relayed request lacks an authenticated principal.',
-        })),
-      };
-    }
-
+    // Canonicalize the tunnel path BEFORE principalId so route exemptions cannot be bypassed
+    // by path smuggling (`//api/pair/redeem`, `/api/pair/../rpc`, control chars, backslashes).
     const canon = canonicalizeTunnelPath(req.path);
     if (!canon.ok) {
       return {
@@ -1048,6 +1045,33 @@ export function wrapDispatchWithStepUp(
     }
     const pathname = canon.pathname;
     const normalizedMethod = req.method.trim().toUpperCase();
+
+    // Cold-device pairing exemption (canonicalize-first, exact route & method only):
+    // Allow an unauthenticated relayed client presenting an admitted pairing handoff relay code
+    // to redeem a one-time pairing code via exact `POST /api/pair/redeem` without a prior principal
+    // or passkey step-up assertion.
+    if (
+      normalizedMethod === 'POST'
+      && pathname === PAIR_REDEEM_PATH
+      && typeof code === 'string'
+      && code.trim().length > 0
+      && (!facts?.isPairingRelayCode || facts.isPairingRelayCode(code) === true)
+    ) {
+      return dispatchWithContext();
+    }
+
+    const rawPrincipal = facts ? await facts.principalId(req.headers, canonicalHeaders, requestContext) : null;
+    const principalId = rawPrincipal?.trim() || null;
+    if (!principalId) {
+      return {
+        status: 401,
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({
+          code: 'UNAUTHENTICATED',
+          error: 'Relayed request lacks an authenticated principal.',
+        })),
+      };
+    }
 
     // Session-termination exemption:
     // Allow POST /api/logout so users can always terminate their own browser session without needing authorization or a passkey

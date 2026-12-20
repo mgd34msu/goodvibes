@@ -1,0 +1,326 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional existing or new v* tag to publish (leave blank for build + smoke dry-run)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-web:
+    name: Build WebUI bundle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build apps/web/dist
+        run: bun run build:web
+
+      - name: Verify web-dist index.html
+        run: test -f apps/web/dist/index.html
+
+      - name: Upload web-dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: apps/web/dist
+          if-no-files-found: error
+
+  build-target:
+    name: Build & Smoke (${{ matrix.target }})
+    needs: build-web
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            os: linux
+            arch: x64
+            bun_target: bun-linux-x64
+            runner: ubuntu-latest
+            archive_ext: tar.gz
+            bin_ext: ''
+            smoke_native: true
+          - target: linux-arm64
+            os: linux
+            arch: arm64
+            bun_target: bun-linux-arm64
+            runner: ubuntu-latest
+            archive_ext: tar.gz
+            bin_ext: ''
+            smoke_native: false
+          - target: darwin-x64
+            os: darwin
+            arch: x64
+            bun_target: bun-darwin-x64
+            runner: macos-latest
+            archive_ext: tar.gz
+            bin_ext: ''
+            smoke_native: false
+          - target: darwin-arm64
+            os: darwin
+            arch: arm64
+            bun_target: bun-darwin-arm64
+            runner: macos-latest
+            archive_ext: tar.gz
+            bin_ext: ''
+            smoke_native: true
+          - target: windows-x64
+            os: windows
+            arch: x64
+            bun_target: bun-windows-x64
+            runner: windows-latest
+            archive_ext: zip
+            bin_ext: '.exe'
+            smoke_native: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Download web-dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: stage/web-dist
+
+      - name: Compile GoodVibes v4 binaries (${{ matrix.bun_target }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stage dist-release
+          bun build --compile --target="${{ matrix.bun_target }}" apps/cli/src/index.ts --outfile "stage/goodvibes${{ matrix.bin_ext }}"
+          bun build --compile --target="${{ matrix.bun_target }}" apps/cli/src/agent-alias.ts --outfile "stage/goodvibes-agent${{ matrix.bin_ext }}"
+          bun build --compile --target="${{ matrix.bun_target }}" apps/daemon/src/index.ts --outfile "stage/goodvibes-daemon${{ matrix.bin_ext }}"
+
+      - name: Package Unix release archive (.tar.gz)
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        env:
+          COPYFILE_DISABLE: '1'
+        run: |
+          set -euo pipefail
+          ASSET="goodvibes-v4-${{ matrix.os }}-${{ matrix.arch }}.tar.gz"
+          chmod 0755 stage/goodvibes stage/goodvibes-agent stage/goodvibes-daemon
+          tar -czf "dist-release/${ASSET}" -C stage goodvibes goodvibes-agent goodvibes-daemon web-dist
+          (
+            cd dist-release
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${ASSET}" > SHA256SUMS.txt
+            else
+              shasum -a 256 "${ASSET}" > SHA256SUMS.txt
+            fi
+          )
+
+      - name: Package Windows release archive (.zip)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $Asset = "goodvibes-v4-${{ matrix.os }}-${{ matrix.arch }}.zip"
+          $ZipPath = Join-Path (Resolve-Path 'dist-release').Path $Asset
+          $StageRoot = (Resolve-Path 'stage').Path
+          if (Test-Path -LiteralPath $ZipPath) {
+            Remove-Item -LiteralPath $ZipPath -Force
+          }
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $Archive = [System.IO.Compression.ZipFile]::Open($ZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+          try {
+            $Files = Get-ChildItem -LiteralPath $StageRoot -Recurse -File | Sort-Object FullName
+            foreach ($File in $Files) {
+              $RelPath = [System.IO.Path]::GetRelativePath($StageRoot, $File.FullName) -replace '\\', '/'
+              [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $Archive,
+                $File.FullName,
+                $RelPath,
+                [System.IO.Compression.CompressionLevel]::Optimal
+              ) | Out-Null
+            }
+          } finally {
+            $Archive.Dispose()
+          }
+          $Hash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$Hash  $Asset" | Set-Content -LiteralPath 'dist-release/SHA256SUMS.txt' -Encoding UTF8
+
+      - name: Smoke test scripts/install.sh (native Unix)
+        if: matrix.archive_ext == 'tar.gz' && matrix.smoke_native == true
+        shell: bash
+        run: |
+          set -euo pipefail
+          SMOKE_ROOT="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_ROOT"' EXIT
+          sh scripts/install.sh \
+            --from-dir dist-release \
+            --install-dir "${SMOKE_ROOT}/runtime" \
+            --bin-dir "${SMOKE_ROOT}/bin" \
+            --yes
+          test -x "${SMOKE_ROOT}/bin/goodvibes"
+          test -x "${SMOKE_ROOT}/bin/goodvibes-agent"
+          test -x "${SMOKE_ROOT}/bin/goodvibes-daemon"
+          test -f "${SMOKE_ROOT}/runtime/web-dist/index.html"
+          "${SMOKE_ROOT}/bin/goodvibes" --version
+          "${SMOKE_ROOT}/bin/goodvibes-agent" --version
+
+      - name: Verify cross-compiled Unix archive contents
+        if: matrix.archive_ext == 'tar.gz' && matrix.smoke_native == false
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="goodvibes-v4-${{ matrix.os }}-${{ matrix.arch }}.tar.gz"
+          (
+            cd dist-release
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c SHA256SUMS.txt
+            else
+              shasum -a 256 -c SHA256SUMS.txt
+            fi
+          )
+          LIST="$(tar -tzf "dist-release/${ASSET}")"
+          printf '%s\n' "$LIST" | grep -qx 'goodvibes'
+          printf '%s\n' "$LIST" | grep -qx 'goodvibes-agent'
+          printf '%s\n' "$LIST" | grep -qx 'goodvibes-daemon'
+          printf '%s\n' "$LIST" | grep -qx 'web-dist/index.html'
+          if printf '%s\n' "$LIST" | awk '/^\// || /(^|\/)\.\.(\/|$)/ { exit 1 }'; then
+            echo "Cross-compiled archive ${ASSET} verified cleanly."
+          else
+            echo "Unsafe archive entry detected in ${ASSET}" >&2
+            exit 1
+          fi
+
+      - name: Smoke test scripts/install.ps1 (native Windows)
+        if: matrix.archive_ext == 'zip' && matrix.smoke_native == true
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $SmokeDir = Join-Path ([System.IO.Path]::GetTempPath()) ("gv-smoke-" + [System.Guid]::NewGuid().ToString('N'))
+          try {
+            & pwsh -NoProfile -File scripts/install.ps1 -FromDir dist-release -InstallDir $SmokeDir -NoPathUpdate
+            foreach ($Bin in @('goodvibes.exe', 'goodvibes-agent.exe', 'goodvibes-daemon.exe')) {
+              $Path = Join-Path $SmokeDir $Bin
+              if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+                throw "Missing installed binary: $Path"
+              }
+            }
+            $WebIndex = Join-Path $SmokeDir 'web-dist\index.html'
+            if (-not (Test-Path -LiteralPath $WebIndex -PathType Leaf)) {
+              throw "Missing installed web-dist index: $WebIndex"
+            }
+            & (Join-Path $SmokeDir 'goodvibes.exe') --version
+            & (Join-Path $SmokeDir 'goodvibes-agent.exe') --version
+          } finally {
+            if (Test-Path -LiteralPath $SmokeDir) {
+              Remove-Item -LiteralPath $SmokeDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Upload target release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist-release/goodvibes-v4-${{ matrix.os }}-${{ matrix.arch }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+
+  publish-release:
+    name: Generate SHA256SUMS & Publish GitHub Release
+    needs: build-target
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all target release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate and verify unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          for expected in \
+            goodvibes-v4-linux-x64.tar.gz \
+            goodvibes-v4-linux-arm64.tar.gz \
+            goodvibes-v4-darwin-x64.tar.gz \
+            goodvibes-v4-darwin-arm64.tar.gz \
+            goodvibes-v4-windows-x64.zip; do
+            test -f "$expected"
+          done
+          LC_ALL=C sha256sum \
+            goodvibes-v4-darwin-arm64.tar.gz \
+            goodvibes-v4-darwin-x64.tar.gz \
+            goodvibes-v4-linux-arm64.tar.gz \
+            goodvibes-v4-linux-x64.tar.gz \
+            goodvibes-v4-windows-x64.zip > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload unified release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: goodvibes-v4-release-bundle
+          path: release-assets/
+          if-no-files-found: error
+
+      - name: Publish assets to GitHub Release
+        if: github.ref_type == 'tag' || inputs.release_tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" \
+              release-assets/goodvibes-v4-linux-x64.tar.gz \
+              release-assets/goodvibes-v4-linux-arm64.tar.gz \
+              release-assets/goodvibes-v4-darwin-x64.tar.gz \
+              release-assets/goodvibes-v4-darwin-arm64.tar.gz \
+              release-assets/goodvibes-v4-windows-x64.zip \
+              release-assets/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "${TAG_NAME}" \
+              release-assets/goodvibes-v4-linux-x64.tar.gz \
+              release-assets/goodvibes-v4-linux-arm64.tar.gz \
+              release-assets/goodvibes-v4-darwin-x64.tar.gz \
+              release-assets/goodvibes-v4-darwin-arm64.tar.gz \
+              release-assets/goodvibes-v4-windows-x64.zip \
+              release-assets/SHA256SUMS.txt \
+              --title "GoodVibes ${TAG_NAME}" \
+              --generate-notes
+          fi

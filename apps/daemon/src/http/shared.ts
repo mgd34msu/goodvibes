@@ -24,6 +24,38 @@ import type { HttpRequestContext } from './loopback-uid.ts';
 
 export const MAX_RPC_BODY_BYTES = 2 * 1024 * 1024;
 
+/**
+ * Verify that a paired device principal holds ALL declared `requiredScopes` (or `'admin'`)
+ * before dispatching a module HTTP route with `auth: 'device'`.
+ * Returns a denial message string when forbidden, or `null` when permitted.
+ */
+export function authorizeModuleHttpRouteDeviceScopes(
+  principal: AuthPrincipal,
+  route: {
+    readonly method: string;
+    readonly path: string;
+    readonly auth: 'public' | 'owner' | 'device';
+    readonly requiredScopes: readonly string[];
+  },
+): string | null {
+  if (route.auth !== 'device' || principal.kind !== 'device') {
+    return null;
+  }
+  const required = route.requiredScopes;
+  if (required.length === 0) {
+    return `Forbidden: device-authenticated route ${route.method} ${route.path} declares no required scopes`;
+  }
+  const held = new Set(principal.scopes);
+  if (held.has('admin')) {
+    return null;
+  }
+  const missing = required.filter((scope) => !held.has(scope));
+  if (missing.length > 0) {
+    return `Forbidden: paired device "${principal.deviceId}" lacks required scope(s) [${missing.join(', ')}] for module HTTP route ${route.method} ${route.path}`;
+  }
+  return null;
+}
+
 export interface StepUpDenial {
   readonly ok: false;
   readonly code: string;

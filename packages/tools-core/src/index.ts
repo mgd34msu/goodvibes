@@ -19,7 +19,7 @@ import {
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   resolveSafePublicDestination,
-  resolveSafeServiceDestination,
+  resolveSafeServiceDestination, resolveShellCommandArgv,
   runContained,
   wrapContainedCommand,
   writeFileAtomic,
@@ -89,23 +89,18 @@ export {
   type RawMcpTool,
 } from './mcp-clients.ts';
 export {
-  createUniversalHttpMcpHandler,
-  DEFAULT_MAX_MCP_LINE_CHARS,
-  MAX_HTTP_MCP_BATCH_SIZE,
-  MAX_HTTP_MCP_BODY_BYTES,
-  McpStdioServer,
-  OperatorMcpServer,
-  serveOperatorMcp,
-  type JsonRpcResponse,
-  type McpPromptDefinition,
-  type McpRequestContext,
-  type McpResourceDefinition,
-  type McpResourceTemplate,
-  type McpServerPolicyCheck,
-  type McpStdioServerOptions,
-  type OperatorMcpServerOptions,
-  type UniversalHttpMcpHandler,
-  type UniversalHttpMcpOptions,
+  isWorkspaceIndependentMcpMethod, WORKSPACE_INDEPENDENT_MCP_METHODS,
+  type HttpWorkspaceResolutionOutcome, type JsonRpcResponse,
+  type McpHttpWorkspaceResolver, type McpHttpWorkspaceSessionState,
+  type McpRequestContext, type McpServerPolicyCheck, type McpToolResultNotification,
+  type McpWorkspaceResolution, type McpWorkspaceResolver,
+} from './mcp-workspace-binding.ts';
+export {
+  createUniversalHttpMcpHandler, DEFAULT_MAX_MCP_LINE_CHARS, MAX_HTTP_MCP_BATCH_SIZE, MAX_HTTP_MCP_BODY_BYTES,
+  McpStdioServer, OperatorMcpServer, serveOperatorMcp,
+  type McpPromptDefinition, type McpResourceDefinition, type McpResourceTemplate,
+  type McpStdioServerOptions, type OperatorMcpServerOptions,
+  type UniversalHttpMcpHandler, type UniversalHttpMcpOptions,
 } from './mcp-server.ts';
 
 const MAX_READ_OUTPUT_CHARS = 48 * 1024;
@@ -1737,7 +1732,7 @@ export function createBuiltinCoreTools(options?: {
       const startedAt = Date.now();
       let res: Awaited<ReturnType<typeof runContained>>;
       try {
-        res = await runContained(['sh', '-c', input.command], {
+        res = await runContained(resolveShellCommandArgv(input.command), {
           cwd,
           workspaceRoot: ctx.workspaceRoot,
           useBubblewrap: true,
@@ -2596,7 +2591,7 @@ export function createBuiltinCoreTools(options?: {
       let wrapped: ReturnType<typeof wrapContainedCommand>;
       let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
       try {
-        wrapped = wrapContainedCommand(['sh', '-c', cmd], {
+        wrapped = wrapContainedCommand(resolveShellCommandArgv(cmd), {
           cwd: safeCwd,
           useBubblewrap: true,
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),

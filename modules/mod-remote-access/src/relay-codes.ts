@@ -95,6 +95,26 @@ export class RelayCodeStore {
     return false;
   }
 
+  /**
+   * Constant-time read-only check whether a presented relay code is currently active (unrevoked)
+   * and bound specifically to an unredeemed pairing handoff (`pair_*`).
+   */
+  isPairingCodeActive(rawCode: string): boolean {
+    const trimmed = rawCode.trim();
+    if (!trimmed) return false;
+    this.beforeQuery?.(this.nowFn());
+    const candidateHash = hashRelayCode(trimmed);
+    const rows = this.db.query<{ code_hash: string; device_id: string }, []>(
+      'SELECT code_hash, device_id FROM mod_relay_codes WHERE revoked_at IS NULL',
+    ).all();
+    for (const r of rows) {
+      if (constantTimeEqualHex(r.code_hash, candidateHash)) {
+        return r.device_id.startsWith('pair_');
+      }
+    }
+    return false;
+  }
+
   verify(rawCode: string): { readonly valid: boolean; readonly record?: RelayCodeRecord | undefined } {
     const trimmed = rawCode.trim();
     if (!trimmed) return { valid: false };

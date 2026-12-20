@@ -370,9 +370,11 @@ export function resolveConfinedInstallDir(ecosystemDir: string, rawInstallDir: s
   }
 }
 
-const SHELL_WRAPPER_NAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
-const PYTHON_WRAPPER_RE = /^python(?:\d+(?:\.\d+)*)?$/;
-const JS_RUNTIME_WRAPPER_NAMES = new Set(['node', 'bun']);
+const SHELL_WRAPPER_NAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'sh.exe', 'bash.exe']);
+const POWERSHELL_WRAPPER_NAMES = new Set(['pwsh', 'pwsh.exe', 'powershell', 'powershell.exe']);
+const CMD_WRAPPER_NAMES = new Set(['cmd', 'cmd.exe']);
+const PYTHON_WRAPPER_RE = /^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$/;
+const JS_RUNTIME_WRAPPER_NAMES = new Set(['node', 'node.exe', 'bun', 'bun.exe']);
 
 function quotePosixShellArg(arg: string): string {
   return `'${arg.replace(/'/g, `'\\''`)}'`;
@@ -435,6 +437,45 @@ function extractEmbeddedWrapperScripts(argv: readonly string[]): readonly string
         continue;
       }
       if (!arg.startsWith('-') && !arg.startsWith('+')) {
+        break;
+      }
+    }
+    return extracted;
+  }
+
+  if (POWERSHELL_WRAPPER_NAMES.has(baseCmd)) {
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i]!;
+      const lower = arg.toLowerCase();
+      if (lower === '-command' || lower === '-c' || lower === '/c' || lower === '--command') {
+        const next = rest[i + 1];
+        if (next !== undefined) extracted.push(rest.slice(i + 1).join(' '));
+        break;
+      }
+      if (lower === '-encodedcommand' || lower === '-enc' || lower === '-e') {
+        const next = rest[i + 1];
+        if (next !== undefined) {
+          try {
+            extracted.push(Buffer.from(next, 'base64').toString('utf16le'));
+          } catch {
+            extracted.push(next);
+          }
+        }
+        break;
+      }
+      if (!arg.startsWith('-') && !arg.startsWith('/')) {
+        extracted.push(rest.slice(i).join(' '));
+        break;
+      }
+    }
+    return extracted;
+  }
+
+  if (CMD_WRAPPER_NAMES.has(baseCmd)) {
+    for (let i = 0; i < rest.length; i += 1) {
+      const lower = rest[i]!.toLowerCase();
+      if (lower === '/c' || lower === '/k') {
+        if (i + 1 < rest.length) extracted.push(rest.slice(i + 1).join(' '));
         break;
       }
     }

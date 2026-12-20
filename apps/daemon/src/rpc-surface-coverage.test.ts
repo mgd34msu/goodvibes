@@ -366,7 +366,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
 
       const deniedPeer = await callRpc(daemon.url, peerToken, 'calibration.reload', {});
       expect(deniedPeer.ok).toBe(false);
-      expect(deniedPeer.message ?? '').toMatch(/admin/i);
+      expect(deniedPeer.message ?? '').toMatch(/peer link.*not permitted|admin/i);
 
       const allowedAdmin = await callRpc<{ readonly ok: boolean }>(daemon.url, adminDevice.bearerToken, 'calibration.reload', {});
       expect(allowedAdmin.ok).toBe(true);
@@ -758,7 +758,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
         tokens: 32_000,
       });
       expect(deniedPeer.ok).toBe(false);
-      expect(deniedPeer.message ?? '').toMatch(/admin/i);
+      expect(deniedPeer.message ?? '').toMatch(/peer link.*not permitted|admin/i);
 
       const allowedAdmin = await callRpc<{ readonly ok: boolean }>(
         daemon.url,
@@ -871,7 +871,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
 
         const deniedPeer = await callRpc(daemon.url, peerToken, method, params);
         expect(deniedPeer.ok).toBe(false);
-        expect(deniedPeer.message ?? '').toMatch(/network/i);
+        expect(deniedPeer.message ?? '').toMatch(/peer link.*not permitted|network/i);
       }
     } finally {
       await daemon.stop();

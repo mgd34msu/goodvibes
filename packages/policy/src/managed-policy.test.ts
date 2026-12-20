@@ -17,9 +17,11 @@ import {
   isDriverAllowedByManagedPolicy,
   loadManagedPolicy,
   loadManagedPolicyWithSource,
+  parseBinaryPlist,
   parseXmlPlist,
   resolveAutonomousAction,
   type ManagedPolicy,
+  type ManagedPolicyErrorCode,
 } from './index.ts';
 
 function makeTempDir(prefix: string): string {
@@ -235,12 +237,23 @@ describe('OS-native ManagedPolicy loader & fail-closed validation', () => {
       const ordered = loadManagedPolicyWithSource({ candidatePaths: [plistPath, fallbackJsonPath] });
       expect(ordered?.policy.organization).toBe('Acme & Co.');
 
-      // Binary plist MUST fail closed with UNSUPPORTED_BINARY_PLIST
-      const binPlistPath = join(dir, 'binary.plist');
-      writeFileSync(binPlistPath, Buffer.from('bplist00\x00\x01\x02\x03'));
+      // Truncated bplist00 MUST fail closed with MALFORMED_PLIST
+      const truncatedBinPlistPath = join(dir, 'truncated-bplist00.plist');
+      writeFileSync(truncatedBinPlistPath, Buffer.from('bplist00\x00\x01\x02\x03'));
       try {
-        loadManagedPolicy({ policyPath: binPlistPath });
-        throw new Error('Expected binary plist to throw');
+        loadManagedPolicy({ policyPath: truncatedBinPlistPath });
+        throw new Error('Expected truncated bplist00 to throw');
+      } catch (err) {
+        expect(err).toBeInstanceOf(ManagedPolicyError);
+        expect((err as ManagedPolicyError).code).toBe('MALFORMED_PLIST');
+      }
+
+      // Unsupported binary plist version (bplist15) MUST fail closed with UNSUPPORTED_BINARY_PLIST
+      const unsupportedBinPlistPath = join(dir, 'binary-v15.plist');
+      writeFileSync(unsupportedBinPlistPath, Buffer.from('bplist15\x00\x01\x02\x03'));
+      try {
+        loadManagedPolicy({ policyPath: unsupportedBinPlistPath });
+        throw new Error('Expected bplist15 to throw');
       } catch (err) {
         expect(err).toBeInstanceOf(ManagedPolicyError);
         expect((err as ManagedPolicyError).code).toBe('UNSUPPORTED_BINARY_PLIST');
@@ -271,6 +284,512 @@ describe('OS-native ManagedPolicy loader & fail-closed validation', () => {
       expect(() => loadManagedPolicy({ policyPath: unknownPlistPath })).toThrow(ManagedPolicyError);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Pure-TS `bplist00` Test Encoder Helpers
+// ---------------------------------------------------------------------------
+
+type BplistTestValue =
+  | null
+  | boolean
+  | number
+  | string
+  | readonly BplistTestValue[]
+  | { readonly [key: string]: BplistTestValue }
+  | { readonly __tag: 'float32'; readonly value: number }
+  | { readonly __tag: 'utf8'; readonly value: string }
+  | { readonly __tag: 'raw'; readonly bytes: readonly number[] }
+  | { readonly __tag: 'dictEntries'; readonly entries: readonly (readonly [string, BplistTestValue])[] };
+
+function isTaggedValue(
+  v: BplistTestValue,
+): v is
+  | { readonly __tag: 'float32'; readonly value: number }
+  | { readonly __tag: 'utf8'; readonly value: string }
+  | { readonly __tag: 'raw'; readonly bytes: readonly number[] }
+  | { readonly __tag: 'dictEntries'; readonly entries: readonly (readonly [string, BplistTestValue])[] } {
+  return typeof v === 'object' && v !== null && !Array.isArray(v) && '__tag' in v;
+}
+
+function encodeLengthPrefix(highNibble: number, count: number): number[] {
+  if (count < 15) {
+    return [highNibble | count];
+  }
+  const out = [highNibble | 0x0f];
+  if (count <= 0xff) {
+    out.push(0x10, count);
+  } else if (count <= 0xffff) {
+    out.push(0x11, (count >>> 8) & 0xff, count & 0xff);
+  } else {
+    out.push(0x12, (count >>> 24) & 0xff, (count >>> 16) & 0xff, (count >>> 8) & 0xff, count & 0xff);
+  }
+  return out;
+}
+
+function encodeUIntBE(value: number, byteSize: 1 | 2 | 4): number[] {
+  if (byteSize === 1) return [value & 0xff];
+  if (byteSize === 2) return [(value >>> 8) & 0xff, value & 0xff];
+  return [(value >>> 24) & 0xff, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff];
+}
+
+function assembleBplist00(
+  encodedObjects: readonly Uint8Array[],
+  opts?: {
+    readonly magic?: string;
+    readonly topObject?: number;
+    readonly forceOffsetSize?: 1 | 2 | 4;
+    readonly forceObjectRefSize?: 1 | 2 | 4;
+    readonly mutateOffsets?: (offsets: number[], offsetTableOffset: number) => void;
+    readonly mutateTrailer?: (trailer: Uint8Array) => void;
+  },
+): Uint8Array {
+  const magicStr = opts?.magic ?? 'bplist00';
+  const header = Buffer.from(magicStr, 'ascii');
+  const offsets: number[] = [];
+  let cursor = header.length;
+  for (const obj of encodedObjects) {
+    offsets.push(cursor);
+    cursor += obj.byteLength;
+  }
+  const offsetTableOffset = cursor;
+  opts?.mutateOffsets?.(offsets, offsetTableOffset);
+
+  const maxOffset = Math.max(offsetTableOffset, ...offsets, 0);
+  const offsetSize: 1 | 2 | 4 =
+    opts?.forceOffsetSize ?? (maxOffset <= 0xff ? 1 : maxOffset <= 0xffff ? 2 : 4);
+  const objectRefSize: 1 | 2 | 4 =
+    opts?.forceObjectRefSize ?? (encodedObjects.length <= 0xff ? 1 : encodedObjects.length <= 0xffff ? 2 : 4);
+
+  const offsetTableBytes: number[] = [];
+  for (const off of offsets) {
+    offsetTableBytes.push(...encodeUIntBE(off, offsetSize));
+  }
+
+  const trailer = new Uint8Array(32);
+  const trailerView = new DataView(trailer.buffer);
+  trailerView.setUint8(6, offsetSize);
+  trailerView.setUint8(7, objectRefSize);
+  trailerView.setBigUint64(8, BigInt(encodedObjects.length), false);
+  trailerView.setBigUint64(16, BigInt(opts?.topObject ?? 0), false);
+  trailerView.setBigUint64(24, BigInt(offsetTableOffset), false);
+  opts?.mutateTrailer?.(trailer);
+
+  const totalLen = header.length + encodedObjects.reduce((a, b) => a + b.byteLength, 0) + offsetTableBytes.length + 32;
+  const out = new Uint8Array(totalLen);
+  let pos = 0;
+  out.set(header, pos);
+  pos += header.length;
+  for (const obj of encodedObjects) {
+    out.set(obj, pos);
+    pos += obj.byteLength;
+  }
+  out.set(offsetTableBytes, pos);
+  pos += offsetTableBytes.length;
+  out.set(trailer, pos);
+  return out;
+}
+
+function encodeBplist00(
+  root: BplistTestValue,
+  opts?: {
+    readonly forceOffsetSize?: 1 | 2 | 4;
+    readonly forceObjectRefSize?: 1 | 2 | 4;
+  },
+): Uint8Array {
+  // First pass: assign object indices in pre-order so we know objectRefSize upfront
+  const nodes: BplistTestValue[] = [];
+  const collect = (val: BplistTestValue): number => {
+    const idx = nodes.length;
+    nodes.push(val);
+    if (Array.isArray(val)) {
+      for (const item of val) collect(item);
+    } else if (isTaggedValue(val)) {
+      if (val.__tag === 'dictEntries') {
+        for (const [k, v] of val.entries) {
+          collect(k);
+          collect(v);
+        }
+      }
+    } else if (typeof val === 'object' && val !== null) {
+      for (const [k, v] of Object.entries(val)) {
+        collect(k);
+        collect(v);
+      }
+    }
+    return idx;
+  };
+  collect(root);
+
+  const objectRefSize: 1 | 2 | 4 =
+    opts?.forceObjectRefSize ?? (nodes.length <= 0xff ? 1 : nodes.length <= 0xffff ? 2 : 4);
+
+  const encoded: Uint8Array[] = [];
+  const encodeNode = (val: BplistTestValue): number => {
+    const idx = encoded.length;
+    encoded.push(new Uint8Array(0)); // placeholder
+
+    if (val === null) {
+      encoded[idx] = new Uint8Array([0x00]);
+      return idx;
+    }
+    if (typeof val === 'boolean') {
+      encoded[idx] = new Uint8Array([val ? 0x09 : 0x08]);
+      return idx;
+    }
+    if (typeof val === 'number') {
+      if (Number.isInteger(val)) {
+        if (val >= 0 && val <= 0xff) {
+          encoded[idx] = new Uint8Array([0x10, val]);
+        } else if (val >= 0 && val <= 0xffff) {
+          encoded[idx] = new Uint8Array([0x11, (val >>> 8) & 0xff, val & 0xff]);
+        } else if (val >= 0 && val <= 0xffffffff) {
+          encoded[idx] = new Uint8Array([0x12, (val >>> 24) & 0xff, (val >>> 16) & 0xff, (val >>> 8) & 0xff, val & 0xff]);
+        } else {
+          const buf = new Uint8Array(9);
+          buf[0] = 0x13;
+          new DataView(buf.buffer).setBigInt64(1, BigInt(val), false);
+          encoded[idx] = buf;
+        }
+      } else {
+        const buf = new Uint8Array(9);
+        buf[0] = 0x23;
+        new DataView(buf.buffer).setFloat64(1, val, false);
+        encoded[idx] = buf;
+      }
+      return idx;
+    }
+    if (typeof val === 'string') {
+      let isAscii = true;
+      for (let i = 0; i < val.length; i += 1) {
+        if (val.charCodeAt(i) > 0x7f) {
+          isAscii = false;
+          break;
+        }
+      }
+      if (isAscii) {
+        const prefix = encodeLengthPrefix(0x50, val.length);
+        const buf = new Uint8Array(prefix.length + val.length);
+        buf.set(prefix, 0);
+        for (let i = 0; i < val.length; i += 1) {
+          buf[prefix.length + i] = val.charCodeAt(i);
+        }
+        encoded[idx] = buf;
+      } else {
+        const prefix = encodeLengthPrefix(0x60, val.length);
+        const buf = new Uint8Array(prefix.length + val.length * 2);
+        buf.set(prefix, 0);
+        for (let i = 0; i < val.length; i += 1) {
+          const codeUnit = val.charCodeAt(i);
+          buf[prefix.length + i * 2] = (codeUnit >>> 8) & 0xff;
+          buf[prefix.length + i * 2 + 1] = codeUnit & 0xff;
+        }
+        encoded[idx] = buf;
+      }
+      return idx;
+    }
+    if (Array.isArray(val)) {
+      const childRefs: number[] = [];
+      for (const item of val) {
+        childRefs.push(encodeNode(item));
+      }
+      const prefix = encodeLengthPrefix(0xa0, childRefs.length);
+      const bytes: number[] = [...prefix];
+      for (const ref of childRefs) {
+        bytes.push(...encodeUIntBE(ref, objectRefSize));
+      }
+      encoded[idx] = new Uint8Array(bytes);
+      return idx;
+    }
+    if (isTaggedValue(val)) {
+      if (val.__tag === 'float32') {
+        const buf = new Uint8Array(5);
+        buf[0] = 0x22;
+        new DataView(buf.buffer).setFloat32(1, val.value, false);
+        encoded[idx] = buf;
+        return idx;
+      }
+      if (val.__tag === 'utf8') {
+        const utf8Bytes = new TextEncoder().encode(val.value);
+        const prefix = encodeLengthPrefix(0x70, utf8Bytes.byteLength);
+        const buf = new Uint8Array(prefix.length + utf8Bytes.byteLength);
+        buf.set(prefix, 0);
+        buf.set(utf8Bytes, prefix.length);
+        encoded[idx] = buf;
+        return idx;
+      }
+      if (val.__tag === 'raw') {
+        encoded[idx] = new Uint8Array(val.bytes);
+        return idx;
+      }
+      const keyRefs: number[] = [];
+      const valRefs: number[] = [];
+      for (const [k, v] of val.entries) {
+        keyRefs.push(encodeNode(k));
+        valRefs.push(encodeNode(v));
+      }
+      const prefix = encodeLengthPrefix(0xd0, keyRefs.length);
+      const bytes: number[] = [...prefix];
+      for (const ref of keyRefs) bytes.push(...encodeUIntBE(ref, objectRefSize));
+      for (const ref of valRefs) bytes.push(...encodeUIntBE(ref, objectRefSize));
+      encoded[idx] = new Uint8Array(bytes);
+      return idx;
+    }
+
+    const entries = Object.entries(val);
+    const keyRefs: number[] = [];
+    const valRefs: number[] = [];
+    for (const [k, v] of entries) {
+      keyRefs.push(encodeNode(k));
+      valRefs.push(encodeNode(v));
+    }
+    const prefix = encodeLengthPrefix(0xd0, keyRefs.length);
+    const bytes: number[] = [...prefix];
+    for (const ref of keyRefs) bytes.push(...encodeUIntBE(ref, objectRefSize));
+    for (const ref of valRefs) bytes.push(...encodeUIntBE(ref, objectRefSize));
+    encoded[idx] = new Uint8Array(bytes);
+    return idx;
+  };
+  encodeNode(root);
+
+  return assembleBplist00(encoded, {
+    ...(opts?.forceOffsetSize !== undefined ? { forceOffsetSize: opts.forceOffsetSize } : {}),
+    forceObjectRefSize: objectRefSize,
+  });
+}
+
+function expectManagedPolicyErrorCode(fn: () => unknown, expectedCode: ManagedPolicyErrorCode): void {
+  try {
+    fn();
+    throw new Error(`Expected ManagedPolicyError(${expectedCode}) to be thrown`);
+  } catch (err) {
+    expect(err).toBeInstanceOf(ManagedPolicyError);
+    expect((err as ManagedPolicyError).code).toBe(expectedCode);
+  }
+}
+
+describe('macOS MDM Binary Plist (bplist00) pure-TS parser', () => {
+  test('decodes a full valid ManagedPolicy bplist00 via loadManagedPolicyWithSource with format="plist"', () => {
+    const dir = makeTempDir('gv-mp-bplist-');
+    try {
+      const plistPath = join(dir, 'com.goodvibes.app.plist');
+      const longAscii = 'https://security.enterprise.example/policies/goodvibes/v1/support';
+      const unicodeOrg = 'Acme Café 日本語 🛡️';
+      const bplistBytes = encodeBplist00({
+        schemaVersion: 1,
+        organization: unicodeOrg,
+        supportUrl: longAscii,
+        limits: {
+          maxAutonomyLevel: 'medium',
+          maxPermissionMode: 'jev-decides',
+          allowedDrivers: ['native', 'claude-code', 'codex'],
+          allowRemoteAccess: false,
+          allowLocalBrowser: false,
+          allowThirdPartyPlugins: false,
+          requireOsContainment: true,
+        },
+        lockedSettings: {
+          smallInt: 42,
+          u16Int: 1024,
+          u32Int: 100_000,
+          negInt64: -9_876_543_210,
+          float32Val: { __tag: 'float32', value: 0.5 },
+          float64Val: 0.125,
+          utf8Val: { __tag: 'utf8', value: 'Zürich — UTF-8' },
+          nullVal: null,
+          longArray: Array.from({ length: 18 }, (_, i) => i),
+          nestedDict: {
+            k0: true,
+            k1: false,
+            k2: 'short',
+            k3: 'longer-than-fifteen-characters-string',
+          },
+        },
+      });
+      writeFileSync(plistPath, bplistBytes);
+
+      const loaded = loadManagedPolicyWithSource({ policyPath: plistPath });
+      expect(loaded).not.toBeNull();
+      expect(loaded!.format).toBe('plist');
+      expect(loaded!.sourcePath).toBe(plistPath);
+      expect(loaded!.policy).toEqual({
+        schemaVersion: 1,
+        organization: unicodeOrg,
+        supportUrl: longAscii,
+        limits: {
+          maxAutonomyLevel: 'medium',
+          maxPermissionMode: 'jev-decides',
+          allowedDrivers: ['native', 'claude-code', 'codex'],
+          allowRemoteAccess: false,
+          allowLocalBrowser: false,
+          allowThirdPartyPlugins: false,
+          requireOsContainment: true,
+        },
+        lockedSettings: {
+          smallInt: 42,
+          u16Int: 1024,
+          u32Int: 100_000,
+          negInt64: -9_876_543_210,
+          float32Val: 0.5,
+          float64Val: 0.125,
+          utf8Val: 'Zürich — UTF-8',
+          nullVal: null,
+          longArray: Array.from({ length: 18 }, (_, i) => i),
+          nestedDict: {
+            k0: true,
+            k1: false,
+            k2: 'short',
+            k3: 'longer-than-fifteen-characters-string',
+          },
+        },
+      });
+
+      // Also verify 2-byte offsetSize/objectRefSize and non-zero Uint8Array byteOffset view
+      const wideBytes = encodeBplist00(
+        { schemaVersion: 1, organization: 'Wide Offset Corp' },
+        { forceOffsetSize: 2, forceObjectRefSize: 2 },
+      );
+      const padded = new Uint8Array(wideBytes.byteLength + 16);
+      padded.set(wideBytes, 7);
+      const sliced = padded.subarray(7, 7 + wideBytes.byteLength);
+      expect(parseBinaryPlist(sliced)).toEqual({ schemaVersion: 1, organization: 'Wide Offset Corp' });
+
+      // Strict ManagedPolicySchema still rejects unknown keys inside valid bplist00
+      const unknownKeyPath = join(dir, 'unknown-bplist.plist');
+      writeFileSync(
+        unknownKeyPath,
+        encodeBplist00({ schemaVersion: 1, organization: 'Acme', unknownEnterpriseFlag: true }),
+      );
+      expectManagedPolicyErrorCode(() => loadManagedPolicy({ policyPath: unknownKeyPath }), 'SCHEMA_VALIDATION_FAILED');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('rejects unsupported bplist versions (bplist15, bplist16) with UNSUPPORTED_BINARY_PLIST', () => {
+    const v15 = assembleBplist00([new Uint8Array([0x09])], { magic: 'bplist15' });
+    const v16 = assembleBplist00([new Uint8Array([0x09])], { magic: 'bplist16' });
+    expectManagedPolicyErrorCode(() => parseBinaryPlist(v15), 'UNSUPPORTED_BINARY_PLIST');
+    expectManagedPolicyErrorCode(() => parseBinaryPlist(v16), 'UNSUPPORTED_BINARY_PLIST');
+  });
+
+  test('fails closed on truncated trailer, invalid trailer fields, and out-of-bounds offsets', () => {
+    // Truncated trailer (< 40 bytes)
+    expectManagedPolicyErrorCode(() => parseBinaryPlist(Buffer.from('bplist00\x00\x01\x02\x03')), 'MALFORMED_PLIST');
+    expectManagedPolicyErrorCode(() => parseBinaryPlist(new Uint8Array(39).fill(0x30)), 'MALFORMED_PLIST');
+
+    // Invalid offsetSize (3)
+    const badOffsetSize = assembleBplist00([new Uint8Array([0x09])], {
+      mutateTrailer: (t) => {
+        t[6] = 3;
+      },
+    });
+    expectManagedPolicyErrorCode(() => parseBinaryPlist(badOffsetSize), 'MALFORMED_PLIST');
+
+    // Invalid objectRefSize (5)
+    const badRefSize = assembleBplist00([new Uint8Array([0x09])], {
+      mutateTrailer: (t) => {
+        t[7] = 5;
+      },
+    });
+    expectManagedPolicyErrorCode(() => parseBinaryPlist(badRefSize), 'MALFORMED_PLIST');
+
+    // topObject >= numObjects
+    const badTop = assembleBplist00([new Uint8Array([0x09])], { topObject: 1 });
+    expectManagedPolicyErrorCode(() => parseBinaryPlist(badTop), 'MALFORMED_PLIST');
+
+    // Out-of-bounds offset pointing into header (< 8)
+    const offsetInHeader = assembleBplist00([new Uint8Array([0x09])], {
+      mutateOffsets: (offsets) => {
+        offsets[0] = 4;
+      },
+    });
+    expectManagedPolicyErrorCode(() => parseBinaryPlist(offsetInHeader), 'MALFORMED_PLIST');
+
+    // Out-of-bounds offset pointing past offsetTableOffset
+    const offsetPastData = assembleBplist00([new Uint8Array([0x09])], {
+      mutateOffsets: (offsets, offsetTableOffset) => {
+        offsets[0] = offsetTableOffset;
+      },
+    });
+    expectManagedPolicyErrorCode(() => parseBinaryPlist(offsetPastData), 'MALFORMED_PLIST');
+
+    // Out-of-bounds objectRef inside array
+    const oobRef = assembleBplist00([new Uint8Array([0xa1, 99])]);
+    expectManagedPolicyErrorCode(() => parseBinaryPlist(oobRef), 'MALFORMED_PLIST');
+  });
+
+  test('fails closed on cyclic object graphs, DAG expansion bombs, and nesting depth > 32', () => {
+    // Direct cycle: object 0 is array [0]
+    const selfCycle = assembleBplist00([new Uint8Array([0xa1, 0])]);
+    expectManagedPolicyErrorCode(() => parseBinaryPlist(selfCycle), 'MALFORMED_PLIST');
+
+    // Mutual cycle: object 0 is array [1], object 1 is array [0]
+    const mutualCycle = assembleBplist00([new Uint8Array([0xa1, 1]), new Uint8Array([0xa1, 0])]);
+    expectManagedPolicyErrorCode(() => parseBinaryPlist(mutualCycle), 'MALFORMED_PLIST');
+
+    // DAG billion-laughs expansion bomb: 20 levels of [i+1, i+1] (2^20 nodes with only 21 objects)
+    const dagObjs: Uint8Array[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      dagObjs.push(new Uint8Array([0xa2, i + 1, i + 1]));
+    }
+    dagObjs.push(new Uint8Array([0x09]));
+    const dagBomb = assembleBplist00(dagObjs);
+    expectManagedPolicyErrorCode(() => parseBinaryPlist(dagBomb), 'MALFORMED_PLIST');
+
+    // Nesting depth === 32 succeeds (root array at depth 0, leaf bool at depth 32)
+    let nested32: BplistTestValue = true;
+    for (let i = 0; i < 32; i += 1) {
+      nested32 = [nested32];
+    }
+    expect(() => parseBinaryPlist(encodeBplist00(nested32))).not.toThrow();
+
+    // Nesting depth === 33 fails closed with MALFORMED_PLIST
+    let nested33: BplistTestValue = true;
+    for (let i = 0; i < 33; i += 1) {
+      nested33 = [nested33];
+    }
+    expectManagedPolicyErrorCode(() => parseBinaryPlist(encodeBplist00(nested33)), 'MALFORMED_PLIST');
+  });
+
+  test('fails closed on duplicate dict keys, prototype-polluting keys, and unsupported binary markers', () => {
+    // Duplicate dictionary keys
+    const dupKeys = encodeBplist00({
+      __tag: 'dictEntries',
+      entries: [
+        ['organization', 'Acme'],
+        ['organization', 'Evil Corp'],
+      ],
+    });
+    expectManagedPolicyErrorCode(() => parseBinaryPlist(dupKeys), 'MALFORMED_PLIST');
+
+    // Prototype-polluting keys (__proto__, constructor, prototype)
+    for (const forbidden of ['__proto__', 'constructor', 'prototype'] as const) {
+      const polluted = encodeBplist00({
+        __tag: 'dictEntries',
+        entries: [[forbidden, 'bad']],
+      });
+      expectManagedPolicyErrorCode(() => parseBinaryPlist(polluted), 'MALFORMED_PLIST');
+    }
+
+    // Unsupported binary markers: data (0x4n), date (0x33), UID (0x8n), set (0xCn)
+    const unsupportedMarkers: readonly (readonly number[])[] = [
+      [0x44, 0xde, 0xad, 0xbe, 0xef], // data (0x44, 4 bytes)
+      [0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // date (0x33, 8-byte float64)
+      [0x80, 0x01], // UID (0x80, 1 byte)
+      [0xc0], // set (0xC0, 0 elements)
+    ];
+    for (const markerBytes of unsupportedMarkers) {
+      const plist = encodeBplist00({
+        schemaVersion: 1,
+        organization: 'Acme',
+        lockedSettings: {
+          badField: { __tag: 'raw', bytes: markerBytes },
+        },
+      });
+      expectManagedPolicyErrorCode(() => parseBinaryPlist(plist), 'MALFORMED_PLIST');
     }
   });
 });

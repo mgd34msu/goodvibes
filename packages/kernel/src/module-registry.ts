@@ -23,6 +23,7 @@ import {
   getEventDomain,
   MODULE_HTTP_AUTH_MODES,
   MODULE_HTTP_METHODS,
+  MODULE_HTTP_SCOPE_PATTERN,
   MODULE_STORAGE_IDENTIFIER_PATTERN,
   OUTBOX_REPLAY_CLASSES,
   WsClientFrameSchema,
@@ -130,9 +131,12 @@ export interface RegisteredHttpRoute {
   readonly method: ModuleHttpMethod;
   readonly path: string;
   readonly auth: ModuleHttpAuthMode;
+  readonly requiredScopes: readonly string[];
   readonly description?: string | undefined;
   readonly handler: ModuleHttpRouteRegistration['handler'];
 }
+
+export type RegisteredModuleHttpRoute = RegisteredHttpRoute;
 
 export interface MatchedHttpRoute extends RegisteredHttpRoute {
   readonly params: Readonly<Record<string, string>>;
@@ -383,6 +387,30 @@ function normalizeLookupPath(rawPath: string): {
     decodedPath: decodedSegments.length === 0 ? '/' : `/${decodedSegments.join('/')}`,
     decodedSegments,
   };
+}
+
+const EMPTY_HTTP_ROUTE_SCOPES: readonly string[] = Object.freeze([]);
+
+function normalizeHttpRouteRequiredScopes(
+  auth: ModuleHttpAuthMode,
+  rawScopes: readonly string[] | undefined,
+  method: ModuleHttpMethod,
+  path: string,
+): readonly string[] {
+  if (auth !== 'device') {
+    if (rawScopes === undefined || (Array.isArray(rawScopes) && rawScopes.length === 0)) return EMPTY_HTTP_ROUTE_SCOPES;
+    throw new Error(`HTTP route ${method} ${path} with auth="${auth}" must not declare requiredScopes`);
+  }
+  if (!Array.isArray(rawScopes) || rawScopes.length === 0) {
+    throw new Error(`Device-authenticated HTTP route ${method} ${path} requires non-empty requiredScopes`);
+  }
+  const seen = new Set<string>();
+  for (const raw of rawScopes) {
+    const scope = typeof raw === 'string' ? raw.trim() : '';
+    if (!MODULE_HTTP_SCOPE_PATTERN.test(scope)) throw new Error(`Invalid HTTP route requiredScope "${String(raw)}" on ${method} ${path}`);
+    seen.add(scope);
+  }
+  return Object.freeze([...seen]);
 }
 
 function isModuleToolBridge(value: ModuleToolBridge | ModuleRegistryBridges): value is ModuleToolBridge {
@@ -664,6 +692,7 @@ export class ModuleRegistry {
               throw new Error(`Invalid HTTP route auth mode: ${String(auth)}`);
             }
             const parsed = parseAndNormalizeRoutePattern(route.path);
+            const requiredScopes = normalizeHttpRouteRequiredScopes(auth, route.requiredScopes, method, parsed.normalizedPath);
             const canonicalKey = `${method} ${parsed.canonicalPath}`;
             if (
               this.moduleHttpRoutes.has(canonicalKey)
@@ -686,6 +715,7 @@ export class ModuleRegistry {
               method,
               path: parsed.normalizedPath,
               auth,
+              requiredScopes,
               ...(route.description !== undefined ? { description: route.description } : {}),
               handler: route.handler,
             };
@@ -845,6 +875,7 @@ export class ModuleRegistry {
     readonly method: ModuleHttpMethod;
     readonly path: string;
     readonly auth: ModuleHttpAuthMode;
+    readonly requiredScopes: readonly string[];
     readonly description?: string | undefined;
   }> {
     return [...this.moduleHttpRoutes.values()].map(({ route }) => ({
@@ -852,6 +883,7 @@ export class ModuleRegistry {
       method: route.method,
       path: route.path,
       auth: route.auth,
+      requiredScopes: route.requiredScopes,
       ...(route.description !== undefined ? { description: route.description } : {}),
     }));
   }

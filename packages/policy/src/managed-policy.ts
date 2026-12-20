@@ -9,6 +9,15 @@ import {
   type DriverId,
   type PermissionMode,
 } from '@goodvibes/contracts';
+import { isBinaryPlistBytes, parseBinaryPlist } from './bplist.ts';
+import {
+  DEFAULT_MAX_MANAGED_POLICY_BYTES,
+  FORBIDDEN_PLIST_KEYS,
+  MAX_PLIST_NESTING_DEPTH,
+  ManagedPolicyError,
+} from './managed-policy-error.ts';
+
+export { DEFAULT_MAX_MANAGED_POLICY_BYTES, ManagedPolicyError, type ManagedPolicyErrorCode } from './managed-policy-error.ts';
 
 /**
  * Fail-closed OS-native Managed Policy loader & ceiling enforcement.
@@ -16,47 +25,24 @@ import {
  * Enterprise IT / MDM administrators deploy a read-only policy file at an admin-owned
  * OS path (never overridden by environment variables in production):
  * - Linux: `/etc/goodvibes/policy.json`
- * - macOS: `/Library/Managed Preferences/com.goodvibes.app.plist` (XML plist) or
+ * - macOS: `/Library/Managed Preferences/com.goodvibes.app.plist` (XML plist or binary `bplist00`) or
  *          `/Library/Application Support/GoodVibes/policy.json`
  * - Windows: `C:\Program Files\GoodVibes\policy.json`
  *
  * Security invariants:
  * - Absent policy file -> `null` (no managed policy configured).
- * - Present policy file with ANY parse error, unreadable permissions, binary plist,
- *   unsupported `schemaVersion`, or unknown top-level/nested key -> throws `ManagedPolicyError`
- *   (fail-closed so older binaries can never silently ignore newer enterprise restrictions).
- * - Zero subprocesses (`Bun.spawn`/`plutil` never invoked); XML plist is parsed in pure TypeScript.
+ * - Present policy file with ANY parse error, unreadable permissions, unsupported binary plist
+ *   version, unsupported `schemaVersion`, or unknown top-level/nested key -> throws
+ *   `ManagedPolicyError` (fail-closed so older binaries can never silently ignore newer
+ *   enterprise restrictions).
+ * - Zero subprocesses (`Bun.spawn`/`plutil` never invoked); both XML and binary `bplist00`
+ *   plists are parsed in pure TypeScript.
  */
-
-export const DEFAULT_MAX_MANAGED_POLICY_BYTES = 256 * 1024;
-const MAX_PLIST_NESTING_DEPTH = 32;
 
 export const LINUX_MANAGED_POLICY_PATH = '/etc/goodvibes/policy.json';
 export const MACOS_MANAGED_PLIST_PATH = '/Library/Managed Preferences/com.goodvibes.app.plist';
 export const MACOS_MANAGED_JSON_PATH = '/Library/Application Support/GoodVibes/policy.json';
 export const WINDOWS_MANAGED_POLICY_PATH = 'C:\\Program Files\\GoodVibes\\policy.json';
-
-export type ManagedPolicyErrorCode =
-  | 'READ_FAILED'
-  | 'NOT_REGULAR_FILE'
-  | 'FILE_TOO_LARGE'
-  | 'UNSUPPORTED_BINARY_PLIST'
-  | 'UNSAFE_XML_ENTITY'
-  | 'MALFORMED_PLIST'
-  | 'MALFORMED_JSON'
-  | 'SCHEMA_VALIDATION_FAILED';
-
-export class ManagedPolicyError extends Error {
-  readonly code: ManagedPolicyErrorCode;
-  readonly sourcePath?: string | undefined;
-
-  constructor(code: ManagedPolicyErrorCode, message: string, sourcePath?: string) {
-    super(sourcePath ? `Managed policy (${sourcePath}): ${message}` : `Managed policy: ${message}`);
-    this.name = 'ManagedPolicyError';
-    this.code = code;
-    this.sourcePath = sourcePath;
-  }
-}
 
 export const ManagedPolicyLimitsSchema = z
   .object({
@@ -116,8 +102,6 @@ export function getManagedPolicyPaths(platform: NodeJS.Platform = process.platfo
 // Pure TypeScript Strict XML Property List (`plist` 1.0) Parser
 // ---------------------------------------------------------------------------
 
-const FORBIDDEN_PLIST_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
-
 function decodeXmlEntities(text: string, sourcePath?: string): string {
   return text.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);/g, (_full, entity: string) => {
     switch (entity) {
@@ -164,7 +148,7 @@ class StrictXmlPlistParser {
     if (this.xml.startsWith('bplist')) {
       throw new ManagedPolicyError(
         'UNSUPPORTED_BINARY_PLIST',
-        'Binary plist files are not supported; deploy an XML plist or policy.json instead.',
+        'Binary plist data cannot be parsed as XML; use parseBinaryPlist(bytes) instead.',
         this.sourcePath,
       );
     }
@@ -539,12 +523,14 @@ export function loadManagedPolicyWithSource(opts?: LoadManagedPolicyOptions): Lo
     if (readRes.kind === 'missing') continue;
 
     // Detect binary plist immediately before UTF-8 decoding
-    if (readRes.buffer.length >= 6 && readRes.buffer.subarray(0, 6).toString('ascii') === 'bplist') {
-      throw new ManagedPolicyError(
-        'UNSUPPORTED_BINARY_PLIST',
-        'Binary plist files are not supported; deploy an XML plist or policy.json instead.',
-        candidatePath,
-      );
+    if (isBinaryPlistBytes(readRes.buffer)) {
+      const rawObj = parseBinaryPlist(readRes.buffer, candidatePath, maxBytes);
+      const policy = parseManagedPolicyObject(rawObj, candidatePath);
+      return {
+        policy,
+        sourcePath: candidatePath,
+        format: 'plist',
+      };
     }
 
     const text = readRes.buffer.toString('utf8');

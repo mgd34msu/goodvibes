@@ -123,6 +123,7 @@ export {
   bindDualStackLoopbackCallbackServer,
   isValidWildcardOriginPattern,
   ownBrowserOrigins,
+  resolveDefaultRollbackTargets,
   resolveGoodVibesNextHome,
   resolveGoodVibesV4Home,
 };

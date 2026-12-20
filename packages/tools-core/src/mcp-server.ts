@@ -2,7 +2,35 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
-import { getToolJsonSchema, type ToolRegistry, type ToolRunOutput } from './index.ts';
+import { getToolJsonSchema, type ToolRegistry } from './index.ts';
+import {
+  buildWorkspaceRejectionResponse,
+  extractJsonRpcId,
+  extractJsonRpcMethod,
+  readBoundedRequestBody,
+  resolveHttpMcpWorkspaceForRequest,
+  resolveOperatorWorkspaceRoot,
+  runHttpMcpWorkspaceBatch,
+  withResolvedWorkspaceContext,
+  type JsonRpcResponse,
+  type McpHttpWorkspaceResolver,
+  type McpHttpWorkspaceSessionState,
+  type McpRequestContext,
+  type McpServerPolicyCheck,
+  type McpToolResultNotification,
+  type McpWorkspaceResolution,
+  type McpWorkspaceResolver,
+} from './mcp-workspace-binding.ts';
+export type {
+  JsonRpcResponse,
+  McpHttpWorkspaceResolver,
+  McpHttpWorkspaceSessionState,
+  McpRequestContext,
+  McpServerPolicyCheck,
+  McpToolResultNotification,
+  McpWorkspaceResolution,
+  McpWorkspaceResolver,
+};
 import {
   allowsMcpBatchRequests,
   DEFAULT_LEGACY_HANDSHAKE_VERSION,
@@ -21,17 +49,6 @@ import { unrefTimer } from '@goodvibes/contracts';
 export const DEFAULT_MAX_MCP_LINE_CHARS = 16 * 1024 * 1024;
 export const MAX_HTTP_MCP_BODY_BYTES = 1024 * 1024;
 export const MAX_HTTP_MCP_BATCH_SIZE = 64;
-
-export interface McpServerPolicyCheck {
-  (input: {
-    readonly toolName: string;
-    readonly riskClass: string;
-    readonly args: unknown;
-    readonly sessionId?: string | undefined;
-  }):
-    | Promise<{ readonly allowed: boolean; readonly reason?: string; readonly isolateNetwork?: boolean | undefined }>
-    | { readonly allowed: boolean; readonly reason?: string; readonly isolateNetwork?: boolean | undefined };
-}
 
 export interface McpPromptDefinition {
   readonly name: string;
@@ -57,7 +74,8 @@ export interface McpResourceTemplate {
 
 export interface OperatorMcpServerOptions {
   readonly tools: ToolRegistry;
-  readonly workspaceRoot: string;
+  readonly workspaceRoot?: string | undefined;
+  readonly resolveWorkspaceRoot?: McpWorkspaceResolver | undefined;
   readonly sessionId?: string | undefined;
   readonly serverName?: string | undefined;
   readonly serverVersion?: string | undefined;
@@ -67,15 +85,7 @@ export interface OperatorMcpServerOptions {
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly judgmentPort?: JudgmentPort | undefined;
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
-  readonly onToolResult?:
-    | ((info: {
-        readonly sessionId: string;
-        readonly toolName: string;
-        readonly args: unknown;
-        readonly result: ToolRunOutput;
-        readonly workspaceRoot: string;
-      }) => void | Promise<void>)
-    | undefined;
+  readonly onToolResult?: ((info: McpToolResultNotification) => void | Promise<void>) | undefined;
   readonly prompts?: readonly McpPromptDefinition[] | undefined;
   readonly resources?: readonly McpResourceDefinition[] | undefined;
   readonly resourceTemplates?: readonly McpResourceTemplate[] | undefined;
@@ -91,22 +101,6 @@ interface JsonRpcRequest {
   readonly id?: string | number | null;
   readonly method?: string;
   readonly params?: unknown;
-}
-
-export interface JsonRpcResponse {
-  readonly jsonrpc: '2.0';
-  readonly id: string | number | null;
-  readonly result?: unknown;
-  readonly error?: { readonly code: number; readonly message: string; readonly data?: unknown };
-}
-
-export interface McpRequestContext {
-  readonly sessionId?: string | undefined;
-  readonly protocolVersionHeader?: string | undefined;
-  readonly routingMethodHeader?: string | undefined;
-  readonly routingNameHeader?: string | undefined;
-  readonly routingParamHeaders?: Readonly<Record<string, string>> | undefined;
-  readonly signal?: AbortSignal | undefined;
 }
 
 /**
@@ -527,6 +521,12 @@ export class OperatorMcpServer {
     }
 
     if (method === 'tools/call') {
+      const wsResolution = await resolveOperatorWorkspaceRoot(this.options, ctx, method);
+      if (!wsResolution.ok) {
+        return this.fail(id, wsResolution.code, wsResolution.message);
+      }
+      const resolvedWorkspaceRoot = wsResolution.workspaceRoot;
+      const resolvedProjectId = wsResolution.projectId;
       const rec = (params && typeof params === 'object' ? params : {}) as { name?: unknown; arguments?: unknown };
       const toolName = typeof rec.name === 'string' ? rec.name : '';
       const tool = toolName ? this.options.tools.get(toolName) : undefined;
@@ -553,6 +553,8 @@ export class OperatorMcpServer {
             riskClass: tool.riskClass,
             args: parsed.data,
             sessionId,
+            workspaceRoot: resolvedWorkspaceRoot,
+            ...(resolvedProjectId !== undefined ? { projectId: resolvedProjectId } : {}),
           });
           if (!decision.allowed) {
             const safeReason = redactLocalText(decision.reason ?? `Tool "${tool.name}" denied by policy`, extraSecrets);
@@ -604,7 +606,7 @@ export class OperatorMcpServer {
             : this.options.requireOsContainment;
         const out = await tool.execute(parsed.data, {
           sessionId,
-          workspaceRoot: this.options.workspaceRoot,
+          workspaceRoot: resolvedWorkspaceRoot,
           signal: controller.signal,
           secretValuesProvider: this.options.secretValuesProvider,
           ...(this.options.exposure ? { exposure: this.options.exposure } : {}),
@@ -619,7 +621,8 @@ export class OperatorMcpServer {
             toolName: tool.name,
             args: parsed.data,
             result: out,
-            workspaceRoot: this.options.workspaceRoot,
+            workspaceRoot: resolvedWorkspaceRoot,
+            ...(resolvedProjectId !== undefined ? { projectId: resolvedProjectId } : {}),
           });
         }
         const content: Array<Record<string, unknown>> = [
@@ -787,6 +790,8 @@ export interface UniversalHttpMcpOptions extends OperatorMcpServerOptions {
   readonly isAllowedOrigin?: ((originHeader: string | null) => boolean) | undefined;
   /** Optional owner-key resolver for multi-user/auth session isolation (return undefined -> 401). */
   readonly resolveOwnerKey?: ((req: Request) => Promise<string | undefined> | string | undefined) | undefined;
+  /** Optional dynamic HTTP workspace resolver for per-session pinning & per-request validation. */
+  readonly resolveHttpWorkspaceRoot?: McpHttpWorkspaceResolver | undefined;
   /** Optional live authorization check re-run after async request body reads and before dispatching MCP handlers (return false -> 401). */
   readonly isRequestStillAuthorized?: ((req: Request) => Promise<boolean> | boolean) | undefined;
   /** Optional live liveness check evaluated before every SSE frame enqueue and keepalive tick (return false -> close stream synchronously). */
@@ -823,6 +828,8 @@ interface HttpMcpSession {
   readonly isLegacy: boolean;
   protocolVersion: McpProtocolVersion;
   lastActiveAt: number;
+  pinnedWorkspaceRoot?: string | undefined;
+  pinnedProjectId?: string | undefined;
   readonly streams: Set<SseStreamHandle>;
   readonly replayByPrefix: Map<string, ReplayEvent[]>;
   nextEventSeq: number;
@@ -918,61 +925,6 @@ function acceptAllowsSse(acceptHeader: string | null): boolean {
     if (media === 'text/event-stream' && q > 0) return true;
   }
   return false;
-}
-
-type ReadBoundedBodyResult =
-  | { readonly status: 'ok'; readonly text: string }
-  | { readonly status: 'too-large' }
-  | { readonly status: 'aborted' }
-  | { readonly status: 'error' };
-
-async function readBoundedRequestBody(req: Request, maxBytes: number): Promise<ReadBoundedBodyResult> {
-  const lenHeader = req.headers.get('content-length');
-  if (lenHeader && Number(lenHeader) > maxBytes) return { status: 'too-large' };
-  if (req.signal.aborted) return { status: 'aborted' };
-  if (!req.body) return { status: 'ok', text: '' };
-  const reader = req.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  const onAbort = (): void => {
-    void reader.cancel().catch(() => {});
-  };
-  req.signal.addEventListener('abort', onAbort, { once: true });
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (req.signal.aborted) {
-        await reader.cancel().catch(() => {});
-        return { status: 'aborted' };
-      }
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        return { status: 'too-large' };
-      }
-      chunks.push(value);
-    }
-  } catch {
-    if (req.signal.aborted) {
-      return { status: 'aborted' };
-    }
-    return { status: 'error' };
-  } finally {
-    req.signal.removeEventListener('abort', onAbort);
-    reader.releaseLock();
-  }
-  if (req.signal.aborted) {
-    return { status: 'aborted' };
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const c of chunks) {
-    merged.set(c, offset);
-    offset += c.byteLength;
-  }
-  return { status: 'ok', text: new TextDecoder().decode(merged) };
 }
 
 export interface UniversalHttpMcpHandler {
@@ -1263,11 +1215,21 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
     const isLegacySse = pathname.endsWith('/sse');
     const isLegacyMessages = pathname.endsWith('/messages');
 
+    const resolveHttpWorkspace = (method: string | undefined, session?: HttpMcpSession) =>
+      resolveHttpMcpWorkspaceForRequest({
+        req,
+        method,
+        session,
+        resolveHttpWorkspaceRoot: options.resolveHttpWorkspaceRoot,
+        secretValuesProvider: options.secretValuesProvider,
+      });
+
     // Legacy 2024-11-05 HTTP+SSE: GET .../sse
     if (isLegacySse) {
       if (req.method !== 'GET') return new Response('Method Not Allowed', { status: 405 });
       const session = createSession(ownerKey, '2024-11-05', true);
       if (!session) return new Response('Too Many Sessions', { status: 503 });
+      await resolveHttpWorkspace('initialize', session);
       const baseSegment = pathname.slice(0, -4).replace(/^\/+/, '');
       const messagesPath = `${baseSegment ? `/${baseSegment}` : ''}/messages?sessionId=${encodeURIComponent(session.id)}`;
       const sseResp = openSseResponse(req, session, 'legacy', [`event: endpoint\ndata: ${messagesPath}\n\n`], undefined, req.signal);
@@ -1315,31 +1277,36 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
             { status: 400 },
           );
         }
-        const replies: JsonRpcResponse[] = [];
-        for (const item of parsed) {
-          if (!(await recheckRequestAuthorization())) {
-            return new Response('Unauthorized', { status: 401 });
-          }
-          const currentSession = getLiveSession(sid, ownerKey, true);
-          if (!currentSession) {
-            return new Response('Unknown session', { status: 404 });
-          }
-          currentSession.lastActiveAt = nowFn();
-          const res = await core.handleMessage(item, { sessionId: currentSession.id, signal: req.signal });
-          if (res) replies.push(res);
-        }
-        if (!(await recheckRequestAuthorization())) {
-          return new Response('Unauthorized', { status: 401 });
-        }
-        if (replies.length > 0 && sessions.has(liveSession.id)) {
-          const frame = `event: message\ndata: ${JSON.stringify(replies)}\n\n`;
-          for (const stream of [...liveSession.streams]) {
-            stream.enqueue(frame);
-          }
+        const batchResult = await runHttpMcpWorkspaceBatch({
+          items: parsed,
+          req,
+          sessionId: liveSession.id,
+          getSession: () => getLiveSession(sid, ownerKey, true) ?? null,
+          touchSession: (s) => {
+            const live = sessions.get(s.id);
+            if (live) live.lastActiveAt = nowFn();
+          },
+          recheckAuth: recheckRequestAuthorization,
+          resolveHttpWorkspaceRoot: options.resolveHttpWorkspaceRoot,
+          secretValuesProvider: options.secretValuesProvider,
+          handleMessage: (item, ctx) => core.handleMessage(item, ctx),
+          sessionMissingResponse: () => new Response('Unknown session', { status: 404 }),
+        });
+        if (batchResult.status === 'response') return batchResult.response;
+        if (batchResult.replies.length > 0 && sessions.has(liveSession.id)) {
+          const frame = `event: message\ndata: ${JSON.stringify(batchResult.replies)}\n\n`;
+          for (const stream of [...liveSession.streams]) stream.enqueue(frame);
         }
         return new Response(null, { status: 202 });
       }
-      const reply = await core.handleMessage(parsed, { sessionId: liveSession.id, signal: req.signal });
+      const wsOutcome = await resolveHttpWorkspace(extractJsonRpcMethod(parsed), liveSession);
+      if (wsOutcome.action === 'reject') {
+        return buildWorkspaceRejectionResponse(extractJsonRpcId(parsed), wsOutcome.code, wsOutcome.message, wsOutcome.httpStatus);
+      }
+      const reply = await core.handleMessage(
+        parsed,
+        withResolvedWorkspaceContext({ sessionId: liveSession.id, signal: req.signal }, wsOutcome),
+      );
       if (!(await recheckRequestAuthorization())) {
         return new Response('Unauthorized', { status: 401 });
       }
@@ -1415,6 +1382,12 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       }
       if (verHdr && verHdr !== session.protocolVersion) {
         return versionMismatchResponse(verHdr, session.protocolVersion);
+      }
+      if (session.pinnedWorkspaceRoot !== undefined) {
+        const wsOutcome = await resolveHttpWorkspace('sse/stream', session);
+        if (wsOutcome.action === 'reject') {
+          return buildWorkspaceRejectionResponse(null, wsOutcome.code, wsOutcome.message, wsOutcome.httpStatus, session.id);
+        }
       }
       session.lastActiveAt = nowFn();
       const lastEventId = req.headers.get('last-event-id')?.trim();
@@ -1550,29 +1523,23 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
         );
       }
       const batchSessionId = session?.id ?? resolveStatelessSessionId(ownerKey);
-      const replies: JsonRpcResponse[] = [];
-      for (const item of parsed) {
-        if (!(await recheckRequestAuthorization())) {
-          return new Response('Unauthorized', { status: 401 });
-        }
-        if (session) {
-          if (!getLiveSession(session.id, ownerKey, false)) {
-            return new Response('Session Not Found', { status: 404 });
-          }
-          session.lastActiveAt = nowFn();
-        }
-        const res = await core.handleMessage(item, {
-          sessionId: batchSessionId,
-          protocolVersionHeader: versionHeader,
-          signal: req.signal,
-        });
-        if (res) replies.push(res);
-      }
-      if (!(await recheckRequestAuthorization())) {
-        return new Response('Unauthorized', { status: 401 });
-      }
-      if (replies.length === 0) return new Response(null, { status: 202 });
-      return Response.json(replies, {
+      const batchResult = await runHttpMcpWorkspaceBatch({
+        items: parsed,
+        req,
+        sessionId: batchSessionId,
+        protocolVersionHeader: versionHeader,
+        getSession: () => (session ? (getLiveSession(session.id, ownerKey, false) ?? null) : undefined),
+        touchSession: () => { if (session) session.lastActiveAt = nowFn(); },
+        recheckAuth: recheckRequestAuthorization,
+        resolveHttpWorkspaceRoot: options.resolveHttpWorkspaceRoot,
+        secretValuesProvider: options.secretValuesProvider,
+        handleMessage: (item, ctx) => core.handleMessage(item, ctx),
+        sessionMissingResponse: () => new Response('Session Not Found', { status: 404 }),
+        includeSessionIdOnReject: true,
+      });
+      if (batchResult.status === 'response') return batchResult.response;
+      if (batchResult.replies.length === 0) return new Response(null, { status: 202 });
+      return Response.json(batchResult.replies, {
         status: 200,
         ...(session && sessions.has(session.id) ? { headers: { 'Mcp-Session-Id': session.id } } : {}),
       });
@@ -1585,15 +1552,33 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       createdSessionForInit = true;
     }
 
+    const wsOutcome = await resolveHttpWorkspace(extractJsonRpcMethod(parsed), session);
+    if (wsOutcome.action === 'reject') {
+      if (isInit && createdSessionForInit && session) sessions.delete(session.id);
+      return buildWorkspaceRejectionResponse(
+        extractJsonRpcId(parsed),
+        wsOutcome.code,
+        wsOutcome.message,
+        wsOutcome.httpStatus,
+        !createdSessionForInit && session && sessions.has(session.id) ? session.id : undefined,
+      );
+    }
+
     const effectiveSessionId = session?.id ?? resolveStatelessSessionId(ownerKey);
-    const reply = await core.handleMessage(parsed, {
-      sessionId: effectiveSessionId,
-      protocolVersionHeader: versionHeader,
-      routingMethodHeader,
-      routingNameHeader,
-      ...(hasRoutingParams ? { routingParamHeaders } : {}),
-      signal: req.signal,
-    });
+    const reply = await core.handleMessage(
+      parsed,
+      withResolvedWorkspaceContext(
+        {
+          sessionId: effectiveSessionId,
+          protocolVersionHeader: versionHeader,
+          routingMethodHeader,
+          routingNameHeader,
+          ...(hasRoutingParams ? { routingParamHeaders } : {}),
+          signal: req.signal,
+        },
+        wsOutcome,
+      ),
+    );
 
     if (!(await recheckRequestAuthorization())) {
       if (isInit && createdSessionForInit && session) {

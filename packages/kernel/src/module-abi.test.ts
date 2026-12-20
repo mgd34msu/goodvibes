@@ -442,6 +442,7 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
               method: 'DELETE',
               path: '/api/mod-webhooks/channels/:channelId',
               auth: 'device',
+              requiredScopes: ['session:write'],
               handler: () => ({ status: 204 }),
             });
           },
@@ -454,6 +455,7 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
           method: 'POST',
           path: '/api/mod-webhooks/github',
           auth: 'public',
+          requiredScopes: [],
           description: 'GitHub webhook receiver',
         },
         {
@@ -461,12 +463,14 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
           method: 'GET',
           path: '/api/mod-webhooks/channels/:channelId',
           auth: 'owner',
+          requiredScopes: [],
         },
         {
           moduleId: 'mod-webhooks',
           method: 'DELETE',
           path: '/api/mod-webhooks/channels/:channelId',
           auth: 'device',
+          requiredScopes: ['session:write'],
         },
       ]);
       expect(bridgedRoutes.size).toBe(3);
@@ -809,6 +813,152 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
         },
       ]);
       expect(eventsReceived).toBe(0);
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('registerHttpRoute fails closed when auth="device" omits or passes empty/invalid requiredScopes, and preserves normalized scopes', async () => {
+    const sink = new EventSink(':memory:');
+    try {
+      const bridgedRoutes = new Map<string, RegisteredHttpRoute>();
+      const httpBridge: ModuleHttpRouteBridge = {
+        hasRoute: (method, path) => bridgedRoutes.has(`${method} ${path}`),
+        registerRoute: (route) => { bridgedRoutes.set(`${route.method} ${route.path}`, route); },
+        unregisterRoute: (method, path) => { bridgedRoutes.delete(`${method} ${path}`); },
+      };
+      const registry = new ModuleRegistry(sink, { httpRouteBridge: httpBridge });
+
+      // Missing requiredScopes on auth: 'device' throws and rolls back earlier routes
+      await expect(
+        registry.register(
+          defineModule({
+            manifest: makeManifest('mod-device-missing-scopes'),
+            setup(ctx) {
+              ctx.registerHttpRoute?.({
+                method: 'GET',
+                path: '/api/mod-device/rollback-probe',
+                auth: 'owner',
+                handler: () => ({ status: 200 }),
+              });
+              ctx.registerHttpRoute?.({
+                method: 'POST',
+                path: '/api/mod-device/no-scopes',
+                auth: 'device',
+                handler: () => ({ status: 200 }),
+              });
+            },
+          }),
+        ),
+      ).rejects.toThrow('requires non-empty requiredScopes');
+      expect(registry.matchHttpRoute('GET', '/api/mod-device/rollback-probe')).toBeUndefined();
+      expect(bridgedRoutes.size).toBe(0);
+
+      // Empty requiredScopes array on auth: 'device' throws
+      await expect(
+        registry.register(
+          defineModule({
+            manifest: makeManifest('mod-device-empty-scopes'),
+            setup(ctx) {
+              ctx.registerHttpRoute?.({
+                method: 'POST',
+                path: '/api/mod-device/empty-scopes',
+                auth: 'device',
+                requiredScopes: [],
+                handler: () => ({ status: 200 }),
+              });
+            },
+          }),
+        ),
+      ).rejects.toThrow('requires non-empty requiredScopes');
+
+      // Invalid scope strings on auth: 'device' throw
+      const invalidScopeLists: readonly (readonly string[])[] = [
+        [''],
+        ['   '],
+        ['*'],
+        ['ADMIN'],
+        ['session write'],
+        ['1leading-digit'],
+        ['session:read', 'bad;scope'],
+        ['a'.repeat(65)],
+      ];
+      for (let i = 0; i < invalidScopeLists.length; i += 1) {
+        const scopes = invalidScopeLists[i]!;
+        await expect(
+          registry.register(
+            defineModule({
+              manifest: makeManifest(`mod-device-bad-scope-${i}`),
+              setup(ctx) {
+                ctx.registerHttpRoute?.({
+                  method: 'POST',
+                  path: `/api/mod-device/bad-${i}`,
+                  auth: 'device',
+                  requiredScopes: scopes,
+                  handler: () => ({ status: 200 }),
+                });
+              },
+            }),
+          ),
+        ).rejects.toThrow('Invalid HTTP route requiredScope');
+      }
+
+      // Unexpected non-empty requiredScopes on auth: 'public' or 'owner' throw fail-closed
+      for (const nonDeviceAuth of ['public', 'owner'] as const) {
+        await expect(
+          registry.register(
+            defineModule({
+              manifest: makeManifest(`mod-${nonDeviceAuth}-unexpected-scopes`),
+              setup(ctx) {
+                ctx.registerHttpRoute?.({
+                  method: 'GET',
+                  path: `/api/mod-${nonDeviceAuth}/bad`,
+                  auth: nonDeviceAuth,
+                  requiredScopes: ['session:read'],
+                  handler: () => ({ status: 200 }),
+                });
+              },
+            }),
+          ),
+        ).rejects.toThrow(`with auth="${nonDeviceAuth}" must not declare requiredScopes`);
+      }
+
+      // Valid device route normalizes, deduplicates, freezes, and preserves requiredScopes on match + bridge + list
+      await registry.register(
+        defineModule({
+          manifest: makeManifest('mod-device-valid'),
+          setup(ctx) {
+            ctx.registerHttpRoute?.({
+              method: 'POST',
+              path: '/api/mod-device/actions/:actionId',
+              auth: 'device',
+              requiredScopes: [' session:write ', 'session:write', 'admin'],
+              handler: () => ({ status: 200 }),
+            });
+            ctx.registerHttpRoute?.({
+              method: 'GET',
+              path: '/api/mod-device/healthz',
+              auth: 'public',
+              requiredScopes: [],
+              handler: () => ({ status: 200 }),
+            });
+          },
+        }),
+      );
+
+      const matched = registry.matchHttpRoute('POST', '/api/mod-device/actions/run-1');
+      expect(matched).toBeDefined();
+      expect(matched?.auth).toBe('device');
+      expect(matched?.requiredScopes).toEqual(['session:write', 'admin']);
+      expect(Object.isFrozen(matched?.requiredScopes)).toBe(true);
+      expect(bridgedRoutes.get('POST /api/mod-device/actions/:actionId')?.requiredScopes).toEqual([
+        'session:write',
+        'admin',
+      ]);
+
+      const publicMatched = registry.matchHttpRoute('GET', '/api/mod-device/healthz');
+      expect(publicMatched?.requiredScopes).toEqual([]);
+      expect(Object.isFrozen(publicMatched?.requiredScopes)).toBe(true);
     } finally {
       sink.close();
     }

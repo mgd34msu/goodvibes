@@ -773,6 +773,7 @@ describe('origin and transport security', () => {
     });
 
     try {
+      daemon.engine.upsertProject({ name: 'mcp-ws', path: wsDir });
       for (const modId of ['mod-watchers', 'mod-hooks', 'mod-payments']) {
         expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: modId, enabled: true })).ok).toBe(true);
       }

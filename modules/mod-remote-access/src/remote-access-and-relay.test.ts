@@ -4096,4 +4096,193 @@ describe('mod-remote-access', () => {
       expect(parseRelayControlFrame(JSON.stringify({ type: 'error', code: 'bad-frame', message: 42 }))).toBeNull();
     }
   });
+
+  test('wrapDispatchWithStepUp canonicalize-first exact POST /api/pair/redeem exemption admits active pair_* relay codes and rejects smuggling, other routes/methods, and non-pairing codes', async () => {
+    let now = 1_700_000_000_000;
+    const db = new Database(':memory:');
+    const svc = new RemoteAccessService(db, () => now, undefined, { secretStore: memorySecrets() });
+    try {
+      const offer = svc.createPairingCode({ ttlMs: 60_000, scopes: ['session:read', 'session:write'] });
+      const pairingRelayCode = svc.relayCodes.mint({ deviceId: offer.id, name: 'Cold Pair Handoff' });
+      const revokedPairOffer = svc.createPairingCode({ ttlMs: 60_000, scopes: ['session:read'] });
+      const revokedPairRelay = svc.relayCodes.mint({ deviceId: revokedPairOffer.id, name: 'Revoked Pair' });
+      svc.relayCodes.revoke(revokedPairRelay.record.id);
+      const deviceRelayCode = svc.relayCodes.mint({ deviceId: 'dev_existing1', name: 'Paired Laptop' });
+
+      expect(svc.relayCodes.isPairingCodeActive(pairingRelayCode.code)).toBe(true);
+      expect(svc.relayCodes.isPairingCodeActive(revokedPairRelay.code)).toBe(false);
+      expect(svc.relayCodes.isPairingCodeActive(deviceRelayCode.code)).toBe(false);
+
+      const dispatched: Array<{ readonly method: string; readonly path: string }> = [];
+      let principalCalls = 0;
+      const wrapped = wrapDispatchWithStepUp(
+        async (req) => {
+          dispatched.push({ method: req.method, path: req.path });
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: new TextEncoder().encode(JSON.stringify({ ok: true })),
+          };
+        },
+        {
+          relayEnabled: () => true,
+          requireStepUp: () => true,
+          rendezvousId: () => 'rid_pair_exempt',
+          relayCodeAdmits: (c) => Boolean(c && svc.relayCodes.isCodeActive(c)),
+          expectedOrigin: () => 'https://goodvibes.example.test',
+          expectedRpId: () => 'goodvibes.example.test',
+        },
+        svc.stepUp,
+        {
+          methodFacts: () => null,
+          principalId: () => {
+            principalCalls += 1;
+            return null;
+          },
+          isPairingRelayCode: (c) => svc.relayCodes.isPairingCodeActive(c),
+        },
+      );
+
+      // 1. Unauthenticated POST /api/pair/redeem with active pair_* relay code passes straight to inner dispatch
+      const allowedRes = await wrapped({
+        method: 'POST',
+        path: '/api/pair/redeem',
+        headers: {
+          [RELAY_VIA_HEADER]: '1',
+          [RELAY_CODE_HEADER]: pairingRelayCode.code,
+          'content-type': 'application/json',
+        },
+        body: new TextEncoder().encode(JSON.stringify({ code: offer.code, deviceName: 'Cold Phone', principalId: 'client-1' })),
+        signal: new AbortController().signal,
+      });
+      expect(allowedRes.status).toBe(200);
+      expect(dispatched).toEqual([{ method: 'POST', path: '/api/pair/redeem' }]);
+      expect(principalCalls).toBe(0);
+
+      // 2. Wrong method, path-smuggling variants, and non-pairing endpoints MUST all be rejected with 401 UNAUTHENTICATED
+      const unauthCases: readonly { readonly method: string; readonly path: string; readonly label: string }[] = [
+        { method: 'GET', path: '/api/pair/redeem', label: 'GET /api/pair/redeem' },
+        { method: 'POST', path: '//api/pair/redeem', label: 'POST //api/pair/redeem' },
+        { method: 'POST', path: '/api/pair/../rpc', label: 'POST /api/pair/../rpc' },
+        { method: 'POST', path: '/api/pair/redeem/extra', label: 'POST /api/pair/redeem/extra' },
+        { method: 'POST', path: '/api/rpc', label: 'POST /api/rpc' },
+      ];
+      for (const tc of unauthCases) {
+        const res = await wrapped({
+          method: tc.method,
+          path: tc.path,
+          headers: {
+            [RELAY_VIA_HEADER]: '1',
+            [RELAY_CODE_HEADER]: pairingRelayCode.code,
+          },
+          signal: new AbortController().signal,
+        });
+        expect(res.status, tc.label).toBe(401);
+        expect(JSON.parse(new TextDecoder().decode(res.body)).code, tc.label).toBe('UNAUTHENTICATED');
+      }
+
+      // 3. Control chars / backslashes are rejected with 400 MALFORMED_PATH before principalId
+      for (const badPath of ['/api/pair/redeem\r\n', '/api\\pair/redeem']) {
+        const res = await wrapped({
+          method: 'POST',
+          path: badPath,
+          headers: {
+            [RELAY_VIA_HEADER]: '1',
+            [RELAY_CODE_HEADER]: pairingRelayCode.code,
+          },
+          signal: new AbortController().signal,
+        });
+        expect(res.status).toBe(400);
+        expect(JSON.parse(new TextDecoder().decode(res.body)).code).toBe('MALFORMED_PATH');
+      }
+
+      // 4. Missing relay code -> 401 RELAY_CODE_REVOKED
+      const missingCodeRes = await wrapped({
+        method: 'POST',
+        path: '/api/pair/redeem',
+        headers: { [RELAY_VIA_HEADER]: '1' },
+        signal: new AbortController().signal,
+      });
+      expect(missingCodeRes.status).toBe(401);
+      expect(JSON.parse(new TextDecoder().decode(missingCodeRes.body)).code).toBe('RELAY_CODE_REVOKED');
+
+      // 5. Revoked pairing relay code -> 401 RELAY_CODE_REVOKED
+      const revokedCodeRes = await wrapped({
+        method: 'POST',
+        path: '/api/pair/redeem',
+        headers: {
+          [RELAY_VIA_HEADER]: '1',
+          [RELAY_CODE_HEADER]: revokedPairRelay.code,
+        },
+        signal: new AbortController().signal,
+      });
+      expect(revokedCodeRes.status).toBe(401);
+      expect(JSON.parse(new TextDecoder().decode(revokedCodeRes.body)).code).toBe('RELAY_CODE_REVOKED');
+
+      // 6. Duplicate case-variant X-GoodVibes-Relay-Code header -> 400 DUPLICATE_SECURITY_HEADER
+      const dupHeaderRes = await wrapped({
+        method: 'POST',
+        path: '/api/pair/redeem',
+        headers: {
+          [RELAY_VIA_HEADER]: '1',
+          'X-GoodVibes-Relay-Code': pairingRelayCode.code,
+          'x-goodvibes-relay-code': pairingRelayCode.code,
+        },
+        signal: new AbortController().signal,
+      });
+      expect(dupHeaderRes.status).toBe(400);
+      expect(JSON.parse(new TextDecoder().decode(dupHeaderRes.body)).code).toBe('DUPLICATE_SECURITY_HEADER');
+
+      // 7. Non-pair_* paired device relay code MUST NOT bypass principalId on POST /api/pair/redeem
+      const deviceCodeRes = await wrapped({
+        method: 'POST',
+        path: '/api/pair/redeem',
+        headers: {
+          [RELAY_VIA_HEADER]: '1',
+          [RELAY_CODE_HEADER]: deviceRelayCode.code,
+        },
+        signal: new AbortController().signal,
+      });
+      expect(deviceCodeRes.status).toBe(401);
+      expect(JSON.parse(new TextDecoder().decode(deviceCodeRes.body)).code).toBe('UNAUTHENTICATED');
+
+      // 8. Once redeemed, the pair_* relay code is re-bound to dev_* and can no longer bypass principalId
+      svc.redeemPairingCode({ code: offer.code, deviceName: 'Cold Phone', principalId: 'client-1' });
+      expect(svc.relayCodes.isCodeActive(pairingRelayCode.code)).toBe(true);
+      expect(svc.relayCodes.isPairingCodeActive(pairingRelayCode.code)).toBe(false);
+      const postRedeemRes = await wrapped({
+        method: 'POST',
+        path: '/api/pair/redeem',
+        headers: {
+          [RELAY_VIA_HEADER]: '1',
+          [RELAY_CODE_HEADER]: pairingRelayCode.code,
+        },
+        signal: new AbortController().signal,
+      });
+      expect(postRedeemRes.status).toBe(401);
+      expect(JSON.parse(new TextDecoder().decode(postRedeemRes.body)).code).toBe('UNAUTHENTICATED');
+
+      // 9. Expired unredeemed pairing relay code is auto-revoked -> 401 RELAY_CODE_REVOKED
+      const expiringOffer = svc.createPairingCode({ ttlMs: 30_000, scopes: ['session:read'] });
+      const expiringRelay = svc.relayCodes.mint({ deviceId: expiringOffer.id, name: 'Expiring Pair' });
+      now += 31_000;
+      const expiredRes = await wrapped({
+        method: 'POST',
+        path: '/api/pair/redeem',
+        headers: {
+          [RELAY_VIA_HEADER]: '1',
+          [RELAY_CODE_HEADER]: expiringRelay.code,
+        },
+        signal: new AbortController().signal,
+      });
+      expect(expiredRes.status).toBe(401);
+      expect(JSON.parse(new TextDecoder().decode(expiredRes.body)).code).toBe('RELAY_CODE_REVOKED');
+
+      // Inner dispatch was ONLY ever called once (for case 1)
+      expect(dispatched.length).toBe(1);
+    } finally {
+      svc.dispose();
+      db.close();
+    }
+  });
 });

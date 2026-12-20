@@ -6,16 +6,26 @@ import {
   getEventDomain,
   MODULE_HTTP_AUTH_MODES,
   MODULE_HTTP_METHODS,
+  MODULE_HTTP_SCOPE_PATTERN,
   MODULE_STORAGE_IDENTIFIER_PATTERN,
   ModuleHttpAuthModeSchema,
   ModuleHttpMethodSchema,
   OUTBOX_REPLAY_CLASSES,
   OutboxReplayClassSchema,
+  RPC_AUTH_ACCESS_LEVELS,
+  RPC_SESSION_SCOPE_MODES,
+  RPC_STEP_UP_MODES,
+  RpcAuthAccessSchema,
+  RpcSessionScopeModeSchema,
+  RpcStepUpModeSchema,
   SessionEventSchema,
   type EventEnvelope,
   type ModuleContext,
   type ModuleHttpRequest,
   type ModuleHttpResponse,
+  type ModuleHttpRouteRegistration,
+  type RpcAuthPolicy,
+  type RpcMethodRegistration,
   type SessionEvent,
 } from './index.ts';
 
@@ -157,5 +167,62 @@ describe('@goodvibes/contracts ModuleContext ABI', () => {
         offset: -1,
       }).success,
     ).toBe(false);
+  });
+
+  test('validates RpcAuthPolicy enums/types and ModuleHttpRouteRegistration requiredScopes contract', () => {
+    for (const level of RPC_AUTH_ACCESS_LEVELS) {
+      expect(RpcAuthAccessSchema.safeParse(level).success).toBe(true);
+    }
+    expect(RpcAuthAccessSchema.safeParse('public').success).toBe(false);
+
+    for (const mode of RPC_SESSION_SCOPE_MODES) {
+      expect(RpcSessionScopeModeSchema.safeParse(mode).success).toBe(true);
+    }
+    expect(RpcSessionScopeModeSchema.safeParse('optional').success).toBe(false);
+
+    for (const stepUp of RPC_STEP_UP_MODES) {
+      expect(RpcStepUpModeSchema.safeParse(stepUp).success).toBe(true);
+    }
+    expect(RpcStepUpModeSchema.safeParse('sometimes').success).toBe(false);
+
+    const policy: RpcAuthPolicy = {
+      access: 'scoped',
+      requiredScopes: ['session:write'],
+      peerAllowed: false,
+      sessionScoped: 'required',
+      stepUp: 'relay',
+    };
+    const rpcReg: RpcMethodRegistration<{ readonly id: string }, { readonly ok: boolean }> = {
+      method: 'compat.mutate',
+      riskClass: 'write',
+      exposure: 'ui',
+      authPolicy: policy,
+      description: 'Typed RPC with authPolicy',
+      inputSchema: z.object({ id: z.string() }),
+      handler: () => ({ ok: true }),
+    };
+    expect(rpcReg.authPolicy?.access).toBe('scoped');
+    expect(rpcReg.authPolicy?.requiredScopes).toEqual(['session:write']);
+
+    expect(MODULE_HTTP_SCOPE_PATTERN.test('session:read')).toBe(true);
+    expect(MODULE_HTTP_SCOPE_PATTERN.test('session:write')).toBe(true);
+    expect(MODULE_HTTP_SCOPE_PATTERN.test('admin')).toBe(true);
+    expect(MODULE_HTTP_SCOPE_PATTERN.test('mod_custom:op-1')).toBe(true);
+    expect(MODULE_HTTP_SCOPE_PATTERN.test('a'.repeat(64))).toBe(true);
+    expect(MODULE_HTTP_SCOPE_PATTERN.test('')).toBe(false);
+    expect(MODULE_HTTP_SCOPE_PATTERN.test('*')).toBe(false);
+    expect(MODULE_HTTP_SCOPE_PATTERN.test('ADMIN')).toBe(false);
+    expect(MODULE_HTTP_SCOPE_PATTERN.test('1scope')).toBe(false);
+    expect(MODULE_HTTP_SCOPE_PATTERN.test('session read')).toBe(false);
+    expect(MODULE_HTTP_SCOPE_PATTERN.test('a'.repeat(65))).toBe(false);
+
+    const routeReg: ModuleHttpRouteRegistration = {
+      method: 'POST',
+      path: '/api/compat/action',
+      auth: 'device',
+      requiredScopes: ['session:write'],
+      handler: () => ({ status: 200 }),
+    };
+    expect(routeReg.requiredScopes).toEqual(['session:write']);
   });
 });

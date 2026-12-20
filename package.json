@@ -20,6 +20,7 @@
     "contracts:check": "bun scripts/contracts-check.ts",
     "ddl:check": "bun scripts/ddl-check.ts",
     "file-size:check": "bun scripts/file-size-check.ts",
+    "rpc-auth:check": "bun scripts/rpc-auth-check.ts",
     "rpc-surface:check": "bun scripts/rpc-surface-check.ts",
     "shortcuts:check": "bun scripts/shortcuts-check.ts",
     "web:bundle-budget": "bun scripts/web-bundle-budget.ts",

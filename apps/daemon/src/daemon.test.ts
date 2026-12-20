@@ -482,14 +482,16 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
       const conflictBody = await conflictRes.json() as { ok: boolean; error?: string | { message?: string }; message?: string };
       expect(conflictBody.ok).toBe(false);
 
-      // 6. Local loopback same-origin browser bootstrap requires per-boot nonce from loopback HTML + Fetch Metadata headers on Linux (and fails closed on non-Linux hosts where /proc/net/tcp* peer-UID verification is unavailable)
+      // 6. Local loopback same-origin browser bootstrap requires per-boot nonce from loopback HTML + Fetch Metadata headers on supported OSes (Linux, macOS, Windows) and fails closed on unsupported hosts
       const indexRes = await fetch(`${daemon.url}/`, {
         headers: { 'Sec-Fetch-Dest': 'document', 'Sec-Fetch-Mode': 'navigate' },
       });
       expect(indexRes.status).toBe(200);
       const indexHtml = await indexRes.text();
       const nonceMatch = /<meta\s+name="gv-local-bootstrap"\s+content="([^"]+)">/i.exec(indexHtml);
-      if (process.platform === 'linux') {
+      const supportsNativeLoopbackOwner =
+        process.platform === 'linux' || process.platform === 'darwin' || process.platform === 'win32';
+      if (supportsNativeLoopbackOwner) {
         expect(indexRes.headers.get('cache-control')).toBe('no-store');
         expect(nonceMatch?.[1]).toBeTruthy();
         const bootstrapNonce = nonceMatch![1]!;

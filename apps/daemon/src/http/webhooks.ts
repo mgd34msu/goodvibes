@@ -25,6 +25,7 @@ import {
 } from '../plugin-loader.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 import {
+  authorizeModuleHttpRouteDeviceScopes,
   createBoundedPerIpRateLimiter,
   MAX_RPC_BODY_BYTES,
   type HttpRequestHelpers,
@@ -424,6 +425,15 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
             ),
           );
         }
+        const scopeDenied = authorizeModuleHttpRouteDeviceScopes(routeAuthRes.principal, matchedModuleRoute);
+        if (scopeDenied) {
+          return withCors(
+            Response.json(
+              { ok: false, code: 'FORBIDDEN_SCOPE', message: scopeDenied },
+              { status: 403 },
+            ),
+          );
+        }
         routePrincipal = routeAuthRes.principal;
         routeTransport = classifyRequestTransport(routeAuthRes);
         routeIsRelayed = isRelayedHttpRequest(req.headers, routeTransport);
@@ -460,6 +470,39 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
           return withCors(
             Response.json(
               { ok: false, code: 'FORBIDDEN', message: `Route ${matchedModuleRoute.method} ${matchedModuleRoute.path} requires owner authentication` },
+              { status: 403 },
+            ),
+          );
+        }
+        if (isSessionScopedPrincipal(postStepUpAuth.principal)) {
+          return withCors(
+            Response.json(
+              {
+                ok: false,
+                code: 'FORBIDDEN',
+                message: `Forbidden: continuation token scoped to session "${postStepUpAuth.principal.sessionId}" cannot access module HTTP route ${matchedModuleRoute.method} ${matchedModuleRoute.path}`,
+              },
+              { status: 403 },
+            ),
+          );
+        }
+        if (isPeerPrincipal(postStepUpAuth.principal)) {
+          return withCors(
+            Response.json(
+              {
+                ok: false,
+                code: 'FORBIDDEN',
+                message: `Forbidden: peer link "${postStepUpAuth.principal.kind === 'device' ? postStepUpAuth.principal.deviceId : 'peer'}" cannot access module HTTP route ${matchedModuleRoute.method} ${matchedModuleRoute.path}`,
+              },
+              { status: 403 },
+            ),
+          );
+        }
+        const postStepUpScopeDenied = authorizeModuleHttpRouteDeviceScopes(postStepUpAuth.principal, matchedModuleRoute);
+        if (postStepUpScopeDenied) {
+          return withCors(
+            Response.json(
+              { ok: false, code: 'FORBIDDEN_SCOPE', message: postStepUpScopeDenied },
               { status: 403 },
             ),
           );
@@ -537,6 +580,15 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
                   code: 'FORBIDDEN',
                   message: `Forbidden: peer link "${postBodyAuth.principal.kind === 'device' ? postBodyAuth.principal.deviceId : 'peer'}" cannot access module HTTP route ${matchedModuleRoute.method} ${matchedModuleRoute.path}`,
                 },
+                { status: 403 },
+              ),
+            );
+          }
+          const postBodyScopeDenied = authorizeModuleHttpRouteDeviceScopes(postBodyAuth.principal, matchedModuleRoute);
+          if (postBodyScopeDenied) {
+            return withCors(
+              Response.json(
+                { ok: false, code: 'FORBIDDEN_SCOPE', message: postBodyScopeDenied },
                 { status: 403 },
               ),
             );

@@ -136,6 +136,12 @@ export {
   type CredentialScopeDeclaration,
 } from './credential-scope.ts';
 export {
+  MAX_PLIST_BYTES,
+  MAX_PLIST_OBJECTS,
+  isBinaryPlistBytes,
+  parseBinaryPlist,
+} from './bplist.ts';
+export {
   AUTONOMY_LEVEL_RANK,
   DEFAULT_MAX_MANAGED_POLICY_BYTES,
   LINUX_MANAGED_POLICY_PATH,

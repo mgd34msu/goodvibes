@@ -16,6 +16,7 @@ import {
   type GoodVibesModule,
   type PermissionMode,
   type RiskClass,
+  type RpcAuthPolicy,
   type RpcMethodRegistration,
   type SessionEvent,
   type SessionRecord,
@@ -47,6 +48,7 @@ import {
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
 import type { PreviewTunnelSession, PreviewTunnelTarget } from './preview-tunnel.ts';
+import { resolveRpcAuthPolicy } from './rpc-auth-policy.ts';
 import {
   isValidWildcardOriginPattern,
   SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES,
@@ -1362,49 +1364,46 @@ export const PASSKEY_OFFER_RPC_METHODS = new Set([
   'stepup.registration.complete',
 ]);
 
+export type RpcAuthDenialCode =
+  | 'FORBIDDEN_UNCLASSIFIED_RPC' | 'FORBIDDEN_OWNER_ONLY' | 'FORBIDDEN_ADMIN_REQUIRED'
+  | 'FORBIDDEN_PEER_DENIED' | 'FORBIDDEN_SESSION_SCOPED' | 'FORBIDDEN_MISSING_SCOPE';
+
+export type RpcAuthDecision =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: RpcAuthDenialCode; readonly message: string };
+
+const denyRpcAuth = (code: RpcAuthDenialCode, message: string): RpcAuthDecision => ({ ok: false, code, message });
+
 export function authorizePrincipalRpc(
   principal: AuthPrincipal,
   method: string,
-  riskClass: RiskClass,
+  reg?: { readonly authPolicy?: RpcAuthPolicy | undefined },
   hasPasskeyRegOffer?: (deviceId: string) => boolean,
-): string | null {
-  if (principal.kind === 'owner') return null;
-  const scopes = new Set(principal.scopes);
-  if (scopes.has('admin')) return null;
-  if (
-    PASSKEY_OFFER_RPC_METHODS.has(method)
-    && principal.peerCeiling === undefined
-    && hasPasskeyRegOffer?.(principal.deviceId) === true
-  ) {
-    return null;
-  }
-  if (
-    riskClass === 'admin'
-    || ADMIN_ONLY_RPC_METHODS.has(method)
-    || ADMIN_ONLY_RPC_PREFIXES.some((prefix) => method.startsWith(prefix))
-  ) {
-    return `Paired device "${principal.deviceId}" lacks "admin" scope required for "${method}"`;
-  }
-  if (riskClass === 'exec') {
-    if (scopes.has('exec')) return null;
-    return `Paired device "${principal.deviceId}" lacks "exec" scope required for "${method}"`;
-  }
-  if (riskClass === 'network') {
-    if (scopes.has('network')) return null;
-    return `Paired device "${principal.deviceId}" lacks "network" scope required for "${method}"`;
-  }
-  if (riskClass === 'read') {
-    if (principal.peerCeiling !== undefined && !PEER_ALLOWED_READ_METHODS.has(method)) {
-      return `Peer link "${principal.deviceId}" is restricted to non-PII session/runtime read RPCs (denied "${method}")`;
+): RpcAuthDecision {
+  const policy = resolveRpcAuthPolicy(method, reg);
+  if (principal.kind === 'owner') {
+    if (principal.sessionId) {
+      if (!policy) return denyRpcAuth('FORBIDDEN_UNCLASSIFIED_RPC', `Unclassified RPC "${method}" denied (no authPolicy registered)`);
+      if ((policy.sessionScoped ?? 'forbidden') === 'forbidden') return denyRpcAuth('FORBIDDEN_SESSION_SCOPED', `Continuation token scoped to session "${principal.sessionId}" cannot invoke "${method}"`);
     }
-    if (scopes.has('session:read') || scopes.has('*')) return null;
-    return `Paired device "${principal.deviceId}" lacks "session:read" scope for "${method}"`;
+    return { ok: true };
   }
-  if (principal.peerCeiling !== undefined && !PEER_ALLOWED_WRITE_METHODS.has(method)) {
-    return `Peer link "${principal.deviceId}" is restricted to session/turn/delegate write RPCs (denied "${method}")`;
+  if (!policy) return denyRpcAuth('FORBIDDEN_UNCLASSIFIED_RPC', `Unclassified RPC "${method}" denied for device "${principal.deviceId}" (no authPolicy registered)`);
+  if (principal.sessionId && (policy.sessionScoped ?? 'forbidden') === 'forbidden') return denyRpcAuth('FORBIDDEN_SESSION_SCOPED', `Continuation token scoped to session "${principal.sessionId}" cannot invoke "${method}"`);
+  if (policy.access === 'owner-only') return denyRpcAuth('FORBIDDEN_OWNER_ONLY', `Paired device "${principal.deviceId}" cannot invoke owner-only RPC "${method}"`);
+  if (principal.peerCeiling !== undefined && policy.peerAllowed !== true) return denyRpcAuth('FORBIDDEN_PEER_DENIED', `Peer link "${principal.deviceId}" is not permitted to invoke "${method}"`);
+  const scopes = new Set(principal.scopes);
+  if (scopes.has('admin')) return { ok: true };
+  if (PASSKEY_OFFER_RPC_METHODS.has(method) && principal.peerCeiling === undefined && hasPasskeyRegOffer?.(principal.deviceId) === true) return { ok: true };
+  if (policy.access === 'admin') return denyRpcAuth('FORBIDDEN_ADMIN_REQUIRED', `Paired device "${principal.deviceId}" lacks "admin" scope required for "${method}"`);
+  const requiredScopes = policy.requiredScopes ?? [];
+  if (requiredScopes.length === 0) return denyRpcAuth('FORBIDDEN_MISSING_SCOPE', `Paired device "${principal.deviceId}" denied "${method}" (empty requiredScopes policy)`);
+  for (const required of requiredScopes) {
+    if (!scopes.has(required) && !(scopes.has('*') && (required === 'session:read' || required === 'session:write'))) {
+      return denyRpcAuth('FORBIDDEN_MISSING_SCOPE', `Paired device "${principal.deviceId}" lacks "${required}" scope required for "${method}"`);
+    }
   }
-  if (scopes.has('session:write') || scopes.has('*')) return null;
-  return `Paired device "${principal.deviceId}" lacks "session:write" scope for "${method}"`;
+  return { ok: true };
 }
 
 export const toPrincipalKey = (principal: AuthPrincipal): string =>
@@ -1641,13 +1640,15 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     }
   };
 
-  const authorizeDaemonRpc = (principal: AuthPrincipal, method: string, riskClass: RiskClass): string | null =>
-    authorizePrincipalRpc(
+  const authorizeDaemonRpc = (principal: AuthPrincipal, method: string, _riskClass: RiskClass): string | null => {
+    const decision = authorizePrincipalRpc(
       principal,
       method,
-      riskClass,
+      undefined,
       (deviceId) => deps.getRemoteAccessService()?.stepUp.hasValidRegistrationOffer(deviceId) === true,
     );
+    return decision.ok ? null : decision.message;
+  };
 
   const severRevokedRelayPipes = (reason = 'revoked'): number => {
     invalidateAuthCache();

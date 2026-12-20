@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import {
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
@@ -10,6 +10,13 @@ import {
   writeAllSync,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
+import {
+  allowedBinariesForPlatform,
+  extractReleaseArchive,
+  writeExtractedArchiveToStagingDir,
+  type ArchiveTargetPlatform,
+  type ReleaseArchiveFormat,
+} from './archive-extract.ts';
 import {
   compareVersions,
   formatReceiptTimestamp,
@@ -22,10 +29,56 @@ import { unrefTimer } from '@goodvibes/contracts';
 
 export { compareVersions };
 
+export type ReleaseAssetFormat = ReleaseArchiveFormat | 'raw';
+
 export interface ReleaseAssetManifest {
   readonly version: string;
   readonly assetUrl: string;
   readonly sha256: string;
+  readonly assetName?: string | undefined;
+  readonly format?: ReleaseAssetFormat | undefined;
+}
+
+export function defaultReleaseAssetName(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string {
+  const osName = platform === 'win32' ? 'windows' : platform;
+  if (osName === 'windows') {
+    return `goodvibes-v4-windows-${arch}.zip`;
+  }
+  return `goodvibes-v4-${osName}-${arch}.tar.gz`;
+}
+
+function legacyRawAssetName(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string {
+  return `goodvibes-${platform}-${arch}`;
+}
+
+function detectReleaseAssetFormat(
+  assetUrl: string,
+  assetName?: string,
+  explicitFormat?: unknown,
+): ReleaseAssetFormat {
+  if (explicitFormat === 'tar.gz' || explicitFormat === 'zip' || explicitFormat === 'raw') {
+    return explicitFormat;
+  }
+  const candidates: string[] = [];
+  if (assetName) {
+    candidates.push(assetName.toLowerCase());
+  }
+  try {
+    candidates.push(new URL(assetUrl).pathname.toLowerCase());
+  } catch {
+    candidates.push(assetUrl.toLowerCase());
+  }
+  for (const candidate of candidates) {
+    if (candidate.endsWith('.tar.gz') || candidate.endsWith('.tgz')) return 'tar.gz';
+    if (candidate.endsWith('.zip')) return 'zip';
+  }
+  return 'raw';
 }
 
 export type UpdateState =
@@ -91,6 +144,7 @@ export interface DaemonAutoUpdaterOptions {
   readonly onIncompleteHandover?: ((reason: string, stopStarted: boolean) => void) | undefined;
   readonly onReceipt?: ((receipt: BootReceipt) => void) | undefined;
   readonly onStateChange?: ((status: DaemonUpdateStatus) => void) | undefined;
+  readonly beforeTargetSwap?: ((targetPath: string) => void) | undefined;
 }
 
 const DEFAULT_CHECK_INTERVAL_MS = 60 * 60 * 1000;
@@ -140,6 +194,7 @@ function isRedirectStatus(status: number): boolean {
  */
 export class DaemonAutoUpdater {
   private readonly explicitEnabled?: boolean | undefined;
+  private readonly explicitAssetName: boolean;
   private readonly currentVersion: string;
   private readonly binaryPath?: string | undefined;
   private readonly assetName: string;
@@ -164,6 +219,7 @@ export class DaemonAutoUpdater {
   private readonly onIncompleteHandover?: ((reason: string, stopStarted: boolean) => void) | undefined;
   private readonly onReceipt?: ((receipt: BootReceipt) => void) | undefined;
   private readonly onStateChange?: ((status: DaemonUpdateStatus) => void) | undefined;
+  private readonly beforeTargetSwap?: ((targetPath: string) => void) | undefined;
 
   private state: UpdateState = 'idle';
   private latestVersion?: string | undefined;
@@ -184,9 +240,10 @@ export class DaemonAutoUpdater {
 
   constructor(options: DaemonAutoUpdaterOptions) {
     this.explicitEnabled = options.enabled;
+    this.explicitAssetName = options.assetName !== undefined;
     this.currentVersion = options.currentVersion;
     this.binaryPath = options.binaryPath;
-    this.assetName = options.assetName ?? `goodvibes-${process.platform}-${process.arch}`;
+    this.assetName = options.assetName ?? defaultReleaseAssetName();
     this.releasesLatestUrl = options.releasesLatestUrl;
     this.releasesUrlNow = options.releasesUrlNow;
     this.checkIntervalMs = Math.max(1_000, options.checkIntervalMs ?? DEFAULT_CHECK_INTERVAL_MS);
@@ -208,6 +265,7 @@ export class DaemonAutoUpdater {
     this.onIncompleteHandover = options.onIncompleteHandover;
     this.onReceipt = options.onReceipt;
     this.onStateChange = options.onStateChange;
+    this.beforeTargetSwap = options.beforeTargetSwap;
   }
 
   private resolveFeedUrl(): string | undefined {
@@ -397,19 +455,34 @@ export class DaemonAutoUpdater {
       throw new Error(`Release feed returned invalid semver version "${rawVersion}"`);
     }
 
-    // Direct manifest format: { version, assetUrl, sha256 }
+    // Direct manifest format: { version, assetUrl, sha256, assetName?, format? }
     if (typeof data['assetUrl'] === 'string' && typeof data['sha256'] === 'string') {
       const safeAssetUrl = (await this.resolvePublicHttpsUrl(data['assetUrl'])).url.toString();
+      const manifestAssetName = typeof data['assetName'] === 'string' && data['assetName'].trim()
+        ? data['assetName'].trim()
+        : undefined;
+      const format = detectReleaseAssetFormat(safeAssetUrl, manifestAssetName, data['format']);
       return {
         version,
         assetUrl: safeAssetUrl,
-        sha256: assertValidSha256Hex(data['sha256'], this.assetName),
+        sha256: assertValidSha256Hex(data['sha256'], manifestAssetName ?? this.assetName),
+        ...(manifestAssetName !== undefined ? { assetName: manifestAssetName } : {}),
+        format,
       };
     }
 
     // GitHub releases API format: { tag_name, assets: [{ name, browser_download_url, sha256? }] }
     const assets = Array.isArray(data['assets']) ? (data['assets'] as Array<Record<string, unknown>>) : [];
-    const target = assets.find((a) => a['name'] === this.assetName);
+    let matchedAssetName = this.assetName;
+    let target = assets.find((a) => a['name'] === this.assetName);
+    if (!target && !this.explicitAssetName) {
+      const legacyName = legacyRawAssetName();
+      const legacyTarget = assets.find((a) => a['name'] === legacyName);
+      if (legacyTarget) {
+        target = legacyTarget;
+        matchedAssetName = legacyName;
+      }
+    }
     if (!target || typeof target['browser_download_url'] !== 'string') {
       throw new Error(`Release ${version} missing asset "${this.assetName}"`);
     }
@@ -419,9 +492,12 @@ export class DaemonAutoUpdater {
       sha256 = target['digest'].slice('sha256:'.length).trim().toLowerCase();
     }
     if (!sha256) {
-      const sumsAsset = assets.find((a) => a['name'] === 'SHA256SUMS' || a['name'] === 'checksums.txt');
+      const sumsAsset =
+        assets.find((a) => a['name'] === 'SHA256SUMS.txt')
+        ?? assets.find((a) => a['name'] === 'SHA256SUMS')
+        ?? assets.find((a) => a['name'] === 'checksums.txt');
       if (!sumsAsset || typeof sumsAsset['browser_download_url'] !== 'string') {
-        throw new Error(`Release ${version} missing SHA-256 checksum for "${this.assetName}"`);
+        throw new Error(`Release ${version} missing SHA-256 checksum for "${matchedAssetName}"`);
       }
       const sumsRes = await this.fetchSafe(sumsAsset['browser_download_url'], 'update.checksumsUrl', {
         'User-Agent': `goodvibes-daemon/${this.currentVersion}`,
@@ -431,16 +507,18 @@ export class DaemonAutoUpdater {
         throw new Error(`Checksum manifest returned HTTP ${sumsRes.status}`);
       }
       const sumsText = await readBoundedTextStrict(sumsRes, this.maxMetadataBytes, 'Checksum manifest');
-      const parsedDigest = extractSha256ForAsset(sumsText, this.assetName);
+      const parsedDigest = extractSha256ForAsset(sumsText, matchedAssetName);
       if (!parsedDigest) {
-        throw new Error(`SHA-256 checksum not found for "${this.assetName}" in checksum manifest`);
+        throw new Error(`SHA-256 checksum not found for "${matchedAssetName}" in checksum manifest`);
       }
       sha256 = parsedDigest;
     }
     return {
       version,
       assetUrl: safeAssetUrl,
-      sha256: assertValidSha256Hex(sha256, this.assetName),
+      sha256: assertValidSha256Hex(sha256, matchedAssetName),
+      assetName: matchedAssetName,
+      format: detectReleaseAssetFormat(safeAssetUrl, matchedAssetName),
     };
   }
 
@@ -533,7 +611,9 @@ export class DaemonAutoUpdater {
 
     // Stream download directly to staging file while computing SHA-256 incrementally (avoids 256 MiB RAM spike & POSIX short writes)
     this.setState('downloading');
+    const binDir = dirname(this.binaryPath);
     const stagedPath = `${this.binaryPath}.staged.${process.pid}.${randomBytes(6).toString('hex')}`;
+    let stageExtractDir: string | undefined;
     let swappedOnDisk = false;
     try {
       const assetRes = await this.fetchSafe(manifest.assetUrl, 'update.assetUrl', {
@@ -548,7 +628,6 @@ export class DaemonAutoUpdater {
         await assetRes.body?.cancel().catch(() => {});
         throw new Error(`Update binary exceeded ${this.maxAssetBytes} byte limit`);
       }
-      const binDir = dirname(this.binaryPath);
       mkdirSync(binDir, { recursive: true });
       const hash = createHash('sha256');
       let totalBytes = 0;
@@ -603,7 +682,7 @@ export class DaemonAutoUpdater {
         return { status: 'disabled' };
       }
 
-      // Second synchronous idle gate immediately before live binary swap
+      // Second synchronous idle gate immediately before extraction / live binary swap
       if (!this.isIdle()) {
         rmSync(stagedPath, { force: true });
         this.activeWork = this.describeActiveWork?.() ?? ['active-turn'];
@@ -611,37 +690,228 @@ export class DaemonAutoUpdater {
         return { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork };
       }
 
-      this.setState('applying');
-      chmodSync(stagedPath, 0o755);
+      const assetFormat = manifest.format ?? detectReleaseAssetFormat(manifest.assetUrl, manifest.assetName);
 
-      const previousPath = `${this.binaryPath}.previous`;
-      const hadLive = existsSync(this.binaryPath);
-      if (hadLive) {
-        if (process.platform === 'win32') {
-          rmSync(previousPath, { force: true });
+      if (assetFormat === 'raw') {
+        this.setState('applying');
+        chmodSync(stagedPath, 0o755);
+
+        const previousPath = `${this.binaryPath}.previous`;
+        const hadLive = existsSync(this.binaryPath);
+        if (hadLive) {
+          if (process.platform === 'win32') {
+            rmSync(previousPath, { force: true });
+          }
+          renameSync(this.binaryPath, previousPath);
         }
-        renameSync(this.binaryPath, previousPath);
-      }
-      try {
-        renameSync(stagedPath, this.binaryPath);
-        swappedOnDisk = true;
-        this.paused = true;
-      } catch (swapErr) {
-        if (hadLive && existsSync(previousPath) && !existsSync(this.binaryPath)) {
-          try { renameSync(previousPath, this.binaryPath); } catch { /* ignore */ }
-        }
-        throw swapErr;
-      }
-      syncDirectoryBestEffort(binDir);
-      if (hadLive) {
         try {
-          writePreviousVersionSidecar(this.binaryPath, this.currentVersion);
-        } catch {
-          // Best-effort sidecar write: live binary is already swapped on disk and updater is paused
+          this.beforeTargetSwap?.(this.binaryPath);
+          renameSync(stagedPath, this.binaryPath);
+          swappedOnDisk = true;
+          this.paused = true;
+        } catch (swapErr) {
+          if (hadLive && existsSync(previousPath) && !existsSync(this.binaryPath)) {
+            try { renameSync(previousPath, this.binaryPath); } catch { /* ignore */ }
+          }
+          throw swapErr;
         }
+        syncDirectoryBestEffort(binDir);
+        if (hadLive) {
+          try {
+            writePreviousVersionSidecar(this.binaryPath, this.currentVersion);
+          } catch {
+            // Best-effort sidecar write: live binary is already swapped on disk and updater is paused
+          }
+        }
+      } else {
+        // Verified archive: strictly validate and extract in-memory before staging in binDir (same FS, avoids EXDEV)
+        const archivePlatform: ArchiveTargetPlatform =
+          basename(this.binaryPath).toLowerCase().endsWith('.exe') || process.platform === 'win32'
+            ? 'win32'
+            : 'posix';
+        const rawArchiveBytes = readFileSync(stagedPath);
+        const extracted = extractReleaseArchive(
+          new Uint8Array(rawArchiveBytes.buffer, rawArchiveBytes.byteOffset, rawArchiveBytes.byteLength),
+          {
+            format: assetFormat,
+            platform: archivePlatform,
+            maxTotalBytes: this.maxAssetBytes,
+          },
+        );
+        const allowedBins = allowedBinariesForPlatform(archivePlatform);
+        const primaryBinName = basename(this.binaryPath);
+        const requiredBinName = allowedBins.has(primaryBinName)
+          ? primaryBinName
+          : archivePlatform === 'win32'
+            ? 'goodvibes-daemon.exe'
+            : 'goodvibes-daemon';
+        if (!extracted.binaries.has(requiredBinName)) {
+          throw new Error(`Release archive missing required binary "${requiredBinName}"`);
+        }
+
+        if (this.stopped) {
+          rmSync(stagedPath, { force: true });
+          return { status: 'disabled' };
+        }
+        if (!this.isIdle()) {
+          rmSync(stagedPath, { force: true });
+          this.activeWork = this.describeActiveWork?.() ?? ['active-turn'];
+          this.setState('deferred-busy');
+          return { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork };
+        }
+
+        this.setState('applying');
+        stageExtractDir = join(binDir, `.goodvibes-update-stage.${process.pid}.${randomBytes(6).toString('hex')}`);
+        const staged = writeExtractedArchiveToStagingDir(extracted, stageExtractDir);
+
+        interface SwapTargetPlan {
+          readonly kind: 'file' | 'dir';
+          readonly stagedPath: string;
+          readonly livePath: string;
+          readonly previousPath: string;
+          readonly oldPreviousBackupPath: string;
+        }
+
+        const swapPlan: SwapTargetPlan[] = [];
+        const txNonce = `${process.pid}.${randomBytes(4).toString('hex')}`;
+        for (const binEntry of staged.binaries) {
+          const livePath = join(binDir, binEntry.name);
+          swapPlan.push({
+            kind: 'file',
+            stagedPath: binEntry.stagedPath,
+            livePath,
+            previousPath: `${livePath}.previous`,
+            oldPreviousBackupPath: join(binDir, `.${binEntry.name}.prev-bak.${txNonce}`),
+          });
+        }
+        if (staged.webDistDir) {
+          const liveWebDist = join(binDir, 'web-dist');
+          swapPlan.push({
+            kind: 'dir',
+            stagedPath: staged.webDistDir,
+            livePath: liveWebDist,
+            previousPath: `${liveWebDist}.previous`,
+            oldPreviousBackupPath: join(binDir, `.web-dist.prev-bak.${txNonce}`),
+          });
+        }
+
+        // Pre-flight check: refuse symlinks (including dangling symlinks) or mismatched types before mutating disk
+        const lstatOrNull = (targetPath: string): ReturnType<typeof lstatSync> | null => {
+          try {
+            return lstatSync(targetPath);
+          } catch (statErr) {
+            if ((statErr as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+              return null;
+            }
+            throw statErr;
+          }
+        };
+        for (const plan of swapPlan) {
+          const liveSt = lstatOrNull(plan.livePath);
+          if (liveSt) {
+            const validType = plan.kind === 'file' ? liveSt.isFile() : liveSt.isDirectory();
+            if (liveSt.isSymbolicLink() || !validType) {
+              throw new Error(`Refused update swap: "${plan.livePath}" is a symlink or unexpected file type`);
+            }
+          }
+          const prevSt = lstatOrNull(plan.previousPath);
+          if (prevSt) {
+            const validType = plan.kind === 'file' ? prevSt.isFile() : prevSt.isDirectory();
+            if (prevSt.isSymbolicLink() || !validType) {
+              throw new Error(`Refused update swap: "${plan.previousPath}" is a symlink or unexpected file type`);
+            }
+          }
+        }
+
+        interface AppliedSwapStep {
+          readonly plan: SwapTargetPlan;
+          readonly hadLive: boolean;
+          readonly hadOldPrevious: boolean;
+          oldPreviousBackedUp: boolean;
+          liveMovedToPrevious: boolean;
+          stagedMovedToLive: boolean;
+        }
+
+        const appliedSteps: AppliedSwapStep[] = [];
+        try {
+          for (const plan of swapPlan) {
+            const hadLive = existsSync(plan.livePath);
+            const hadOldPrevious = existsSync(plan.previousPath);
+            const step: AppliedSwapStep = {
+              plan,
+              hadLive,
+              hadOldPrevious,
+              oldPreviousBackedUp: false,
+              liveMovedToPrevious: false,
+              stagedMovedToLive: false,
+            };
+            appliedSteps.push(step);
+
+            if (hadOldPrevious) {
+              renameSync(plan.previousPath, plan.oldPreviousBackupPath);
+              step.oldPreviousBackedUp = true;
+            }
+            if (hadLive) {
+              renameSync(plan.livePath, plan.previousPath);
+              step.liveMovedToPrevious = true;
+            }
+            this.beforeTargetSwap?.(plan.livePath);
+            renameSync(plan.stagedPath, plan.livePath);
+            step.stagedMovedToLive = true;
+          }
+          swappedOnDisk = true;
+          this.paused = true;
+        } catch (swapErr) {
+          // Transactional reverse-order rollback of all already-swapped targets
+          for (let i = appliedSteps.length - 1; i >= 0; i -= 1) {
+            const step = appliedSteps[i]!;
+            const { plan } = step;
+            try {
+              if (step.stagedMovedToLive && existsSync(plan.livePath)) {
+                try {
+                  renameSync(plan.livePath, plan.stagedPath);
+                } catch {
+                  rmSync(plan.livePath, { recursive: true, force: true });
+                }
+              }
+              if (step.liveMovedToPrevious && existsSync(plan.previousPath) && !existsSync(plan.livePath)) {
+                renameSync(plan.previousPath, plan.livePath);
+              }
+              if (step.oldPreviousBackedUp && existsSync(plan.oldPreviousBackupPath) && !existsSync(plan.previousPath)) {
+                renameSync(plan.oldPreviousBackupPath, plan.previousPath);
+              }
+            } catch {
+              // Best-effort unwind for remaining steps
+            }
+          }
+          throw swapErr;
+        }
+
+        syncDirectoryBestEffort(binDir);
+        for (const step of appliedSteps) {
+          if (step.oldPreviousBackedUp) {
+            try {
+              rmSync(step.plan.oldPreviousBackupPath, { recursive: true, force: true });
+            } catch {
+              // Best-effort cleanup of replaced backup
+            }
+          }
+          if (step.plan.kind === 'file' && step.hadLive) {
+            try {
+              writePreviousVersionSidecar(step.plan.livePath, this.currentVersion);
+            } catch {
+              // Best-effort sidecar write: live binaries are already swapped on disk and updater is paused
+            }
+          }
+        }
+        try { rmSync(stageExtractDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        try { rmSync(stagedPath, { force: true }); } catch { /* ignore */ }
       }
     } catch (err) {
       rmSync(stagedPath, { force: true });
+      if (stageExtractDir) {
+        rmSync(stageExtractDir, { recursive: true, force: true });
+      }
       if (swappedOnDisk) {
         this.paused = true;
       }

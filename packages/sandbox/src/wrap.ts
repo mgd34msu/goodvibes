@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   ContainmentUnavailableError,
+  type ContainmentResourceLimits,
   detectBubblewrapNetworkIsolation,
   detectBubblewrapPath,
   detectContainmentCapabilities,
@@ -11,6 +12,7 @@ import {
   type SandboxBackend,
 } from './backends.ts';
 import { buildLandlockWrappedCommand } from './landlock.ts';
+import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
 import {
   assertNotForbiddenSystemCwd,
   collectRelocatedSensitiveEnvPaths,
@@ -33,11 +35,70 @@ import {
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
 import { buildSeatbeltProfile } from './seatbelt.ts';
+import {
+  detectWindowsAppContainerSupport,
+  detectWindowsJobSupport,
+  hasActiveResourceLimits,
+  normalizeContainmentResourceLimits,
+} from './windows-sandbox.ts';
+
+function applyPostWrapResourceLimits(
+  result: {
+    readonly cmd: string[];
+    readonly sandboxedWithBwrap: boolean;
+    readonly sandboxBackend: SandboxBackend;
+    readonly containmentStatus: 'active' | 'unavailable' | 'host';
+    readonly containmentWarning?: string | undefined;
+  },
+  resourceLimits?: ContainmentResourceLimits,
+): {
+  readonly cmd: string[];
+  readonly sandboxedWithBwrap: boolean;
+  readonly sandboxBackend: SandboxBackend;
+  readonly containmentStatus: 'active' | 'unavailable' | 'host';
+  readonly containmentWarning?: string | undefined;
+  readonly resourceLimitsApplied?: boolean | undefined;
+} {
+  if (!resourceLimits || !hasActiveResourceLimits(resourceLimits)) {
+    return result;
+  }
+  const normalized = normalizeContainmentResourceLimits(resourceLimits);
+  if (process.platform === 'linux') {
+    const cg = wrapWithLinuxCgroup(result.cmd, normalized);
+    return {
+      ...result,
+      cmd: cg.cmd,
+      resourceLimitsApplied: cg.applied,
+    };
+  }
+  if (process.platform === 'win32') {
+    const jobSupported = detectWindowsJobSupport();
+    if (!jobSupported && normalized.requireResourceLimits) {
+      throw new ContainmentUnavailableError(
+        'Refused to run with requireResourceLimits=true because Win32 Job Object containment is unavailable on this Windows host.',
+      );
+    }
+    return {
+      ...result,
+      resourceLimitsApplied: jobSupported,
+    };
+  }
+  if (normalized.requireResourceLimits) {
+    throw new ContainmentUnavailableError(
+      `Refused to run with requireResourceLimits=true because OS resource limits are not supported on platform "${process.platform}".`,
+    );
+  }
+  return {
+    ...result,
+    resourceLimitsApplied: false,
+  };
+}
 
 /**
  * Wrap an argv array with the available OS containment backend (Linux `bwrap`,
- * macOS Seatbelt `sandbox-exec`, or Linux Landlock fallback). Shared by `runContained`
- * and long-running background commands.
+ * macOS Seatbelt `sandbox-exec`, Linux Landlock fallback, or Windows AppContainer/Job)
+ * and optional OS resource limits (Linux cgroup v2 `systemd-run --user --scope` or
+ * Win32 Job Objects). Shared by `runContained` and long-running background commands.
  */
 export function wrapContainedCommand(
   argv: readonly string[],
@@ -49,6 +110,7 @@ export function wrapContainedCommand(
     readonly privateTmpDir?: string | undefined;
     readonly extraRoBinds?: readonly string[] | undefined;
     readonly extraRwBinds?: readonly string[] | undefined;
+    readonly resourceLimits?: ContainmentResourceLimits | undefined;
   },
 ): {
   readonly cmd: string[];
@@ -56,6 +118,7 @@ export function wrapContainedCommand(
   readonly sandboxBackend: SandboxBackend;
   readonly containmentStatus: 'active' | 'unavailable' | 'host';
   readonly containmentWarning?: string | undefined;
+  readonly resourceLimitsApplied?: boolean | undefined;
 } {
   const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
   const wantSandbox = Boolean(options.useBubblewrap || needsBoundary);
@@ -65,11 +128,20 @@ export function wrapContainedCommand(
   const bwrap = wantSandbox ? detectBubblewrapPath() : null;
   const seatbelt = !bwrap && wantSandbox ? detectSeatbeltPath() : null;
   const landlock = !bwrap && !seatbelt && wantSandbox ? detectLandlockBackend() : null;
-  if (needsBoundary && !bwrap && !seatbelt && !landlock) {
+  const windowsAppContainer =
+    !bwrap && !seatbelt && !landlock && wantSandbox && process.platform === 'win32'
+      ? detectWindowsAppContainerSupport()
+      : false;
+  const windowsJob =
+    !bwrap && !seatbelt && !landlock && !windowsAppContainer && wantSandbox && process.platform === 'win32'
+      ? detectWindowsJobSupport()
+      : false;
+
+  if (needsBoundary && !bwrap && !seatbelt && !landlock && !windowsAppContainer && !windowsJob) {
     throw new ContainmentUnavailableError(
       options.isolateNetwork
-        ? 'Refused to run with isolateNetwork=true without full OS network isolation (requires bwrap --unshare-net or macOS Seatbelt).'
-        : 'Refused to run with boundary="required" because no OS sandbox backend (bwrap, seatbelt, or Landlock) is available.',
+        ? 'Refused to run with isolateNetwork=true without full OS network isolation (requires bwrap --unshare-net, macOS Seatbelt, or Windows AppContainer).'
+        : 'Refused to run with boundary="required" because no OS sandbox backend (bwrap, seatbelt, Landlock, Windows AppContainer, or Win32 Job Object) is available.',
     );
   }
   if (options.isolateNetwork && bwrap && !detectBubblewrapNetworkIsolation()) {
@@ -80,6 +152,22 @@ export function wrapContainedCommand(
   if (options.isolateNetwork && !bwrap && !seatbelt && landlock) {
     throw new ContainmentUnavailableError(
       `Refused to run with isolateNetwork=true because bwrap --unshare-net is unavailable and Linux Landlock (ABI v${landlock.abiVersion}) cannot block UDP/DNS/QUIC egress.`,
+    );
+  }
+  if (options.isolateNetwork && !bwrap && !seatbelt && !windowsAppContainer && windowsJob) {
+    throw new ContainmentUnavailableError(
+      'Refused to run with isolateNetwork=true because Win32 Job Objects alone do not isolate network traffic; Windows AppContainer is required.',
+    );
+  }
+  if (windowsAppContainer || windowsJob) {
+    return applyPostWrapResourceLimits(
+      {
+        cmd: [...argv],
+        sandboxedWithBwrap: false,
+        sandboxBackend: windowsAppContainer ? 'windows-appcontainer' : 'windows-job',
+        containmentStatus: 'active',
+      },
+      options.resourceLimits,
     );
   }
   if (bwrap || seatbelt || landlock) {
@@ -793,41 +881,44 @@ export function wrapContainedCommand(
         }
       }
 
-      return {
-        cmd: [
-          bwrap,
-          '--ro-bind', '/usr', '/usr',
-          '--ro-bind', '/bin', '/bin',
-          '--ro-bind-try', '/sbin', '/sbin',
-          '--ro-bind', '/lib', '/lib',
-          ...(existsSync('/lib64') ? ['--ro-bind', '/lib64', '/lib64'] : []),
-          ...(existsSync('/opt') ? ['--ro-bind', '/opt', '/opt'] : []),
-          ...(existsSync('/nix/store') ? ['--ro-bind', '/nix/store', '/nix/store'] : []),
-          '--ro-bind', '/etc', '/etc',
-          '--proc', '/proc',
-          '--dev', '/dev',
-          '--tmpfs', '/tmp',
-          ...preRwRoBinds,
-          ...extraRwBindsArgs,
-          '--bind', realCwd, realCwd,
-          ...overlayMounts,
-          ...postRwRoBinds,
-          ...sensitiveCovers,
-          '--chdir', realCwd,
-          '--unshare-pid',
-          '--unshare-ipc',
-          '--unshare-uts',
-          '--new-session',
-          '--die-with-parent',
-          '--cap-drop', 'ALL',
-          ...(options.isolateNetwork ? ['--unshare-net'] : []),
-          '--',
-          ...effectiveArgv,
-        ],
-        sandboxedWithBwrap: true,
-        sandboxBackend: 'bwrap',
-        containmentStatus: 'active',
-      };
+      return applyPostWrapResourceLimits(
+        {
+          cmd: [
+            bwrap,
+            '--ro-bind', '/usr', '/usr',
+            '--ro-bind', '/bin', '/bin',
+            '--ro-bind-try', '/sbin', '/sbin',
+            '--ro-bind', '/lib', '/lib',
+            ...(existsSync('/lib64') ? ['--ro-bind', '/lib64', '/lib64'] : []),
+            ...(existsSync('/opt') ? ['--ro-bind', '/opt', '/opt'] : []),
+            ...(existsSync('/nix/store') ? ['--ro-bind', '/nix/store', '/nix/store'] : []),
+            '--ro-bind', '/etc', '/etc',
+            '--proc', '/proc',
+            '--dev', '/dev',
+            '--tmpfs', '/tmp',
+            ...preRwRoBinds,
+            ...extraRwBindsArgs,
+            '--bind', realCwd, realCwd,
+            ...overlayMounts,
+            ...postRwRoBinds,
+            ...sensitiveCovers,
+            '--chdir', realCwd,
+            '--unshare-pid',
+            '--unshare-ipc',
+            '--unshare-uts',
+            '--new-session',
+            '--die-with-parent',
+            '--cap-drop', 'ALL',
+            ...(options.isolateNetwork ? ['--unshare-net'] : []),
+            '--',
+            ...effectiveArgv,
+          ],
+          sandboxedWithBwrap: true,
+          sandboxBackend: 'bwrap',
+          containmentStatus: 'active',
+        },
+        options.resourceLimits,
+      );
     }
     if (seatbelt) {
       const seatbeltRoFiles: string[] = [];
@@ -843,54 +934,66 @@ export function wrapContainedCommand(
       const effectivePrivateTmpDir = options.privateTmpDir?.trim()
         ? options.privateTmpDir.trim()
         : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
-      return {
-        cmd: [
-          seatbelt,
-          '-p',
-          buildSeatbeltProfile(realCwd, Boolean(options.isolateNetwork), rawHome, effectivePrivateTmpDir, {
-            extraRoBinds: options.extraRoBinds,
-            extraRwBinds: options.extraRwBinds,
-            extraRoFiles: seatbeltRoFiles,
-          }),
-          '--',
-          ...argv,
-        ],
-        sandboxedWithBwrap: false,
-        sandboxBackend: 'seatbelt',
-        containmentStatus: 'active',
-      };
+      return applyPostWrapResourceLimits(
+        {
+          cmd: [
+            seatbelt,
+            '-p',
+            buildSeatbeltProfile(realCwd, Boolean(options.isolateNetwork), rawHome, effectivePrivateTmpDir, {
+              extraRoBinds: options.extraRoBinds,
+              extraRwBinds: options.extraRwBinds,
+              extraRoFiles: seatbeltRoFiles,
+            }),
+            '--',
+            ...argv,
+          ],
+          sandboxedWithBwrap: false,
+          sandboxBackend: 'seatbelt',
+          containmentStatus: 'active',
+        },
+        options.resourceLimits,
+      );
     }
     if (landlock) {
       const effectivePrivateTmpDir = options.privateTmpDir?.trim()
         ? options.privateTmpDir.trim()
         : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
-      return {
-        cmd: buildLandlockWrappedCommand(argv, {
-          python3Path: landlock.python3Path,
-          abiVersion: landlock.abiVersion,
-          cwd: realCwd,
-          isolateNetwork: options.isolateNetwork,
-          privateTmpDir: effectivePrivateTmpDir,
-          extraRoBinds: options.extraRoBinds,
-          extraRwBinds: options.extraRwBinds,
-          homeDir: rawHome,
-        }),
-        sandboxedWithBwrap: false,
-        sandboxBackend: 'landlock',
-        containmentStatus: 'active',
-      };
+      return applyPostWrapResourceLimits(
+        {
+          cmd: buildLandlockWrappedCommand(argv, {
+            python3Path: landlock.python3Path,
+            abiVersion: landlock.abiVersion,
+            cwd: realCwd,
+            isolateNetwork: options.isolateNetwork,
+            privateTmpDir: effectivePrivateTmpDir,
+            extraRoBinds: options.extraRoBinds,
+            extraRwBinds: options.extraRwBinds,
+            homeDir: rawHome,
+          }),
+          sandboxedWithBwrap: false,
+          sandboxBackend: 'landlock',
+          containmentStatus: 'active',
+        },
+        options.resourceLimits,
+      );
     }
   }
   if (wantSandbox) {
     const caps = detectContainmentCapabilities();
     const detail = caps.unavailableReason ? ` (${caps.unavailableReason})` : '';
-    return {
-      cmd: [...argv],
-      sandboxedWithBwrap: false,
-      sandboxBackend: 'none',
-      containmentStatus: 'unavailable',
-      containmentWarning: `OS containment was requested but is unavailable on ${caps.platform}${detail}; running on host with sanitized environment.`,
-    };
+    return applyPostWrapResourceLimits(
+      {
+        cmd: [...argv],
+        sandboxedWithBwrap: false,
+        sandboxBackend: 'none',
+        containmentStatus: 'unavailable',
+        containmentWarning: `OS containment was requested but is unavailable on ${caps.platform}${detail}; running on host with sanitized environment.`,
+      },
+      options.resourceLimits,
+    );
   }
-  return { cmd: [...argv], sandboxedWithBwrap: false, sandboxBackend: 'none', containmentStatus: 'host' };
+  return applyPostWrapResourceLimits(
+    { cmd: [...argv], sandboxedWithBwrap: false, sandboxBackend: 'none', containmentStatus: 'host' },
+    options.resourceLimits,
+  );
 }

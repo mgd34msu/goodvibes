@@ -1,9 +1,12 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { deflateRawSync, gzipSync } from 'node:zlib';
 import type { AgentDriver } from '@goodvibes/driver-core';
+import { extractReleaseArchive } from './archive-extract.ts';
+import { DaemonAutoUpdater, defaultReleaseAssetName } from './auto-updater.ts';
 import { startDaemon } from './server.ts';
 
 async function callRpc<T = unknown>(
@@ -635,6 +638,576 @@ describe('regressions', () => {
       ownerOldestBulkWs.close();
     } finally {
       await daemon.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+interface TarEntrySpec {
+  readonly name: string;
+  readonly content?: string | Uint8Array | undefined;
+  readonly typeFlag?: string | undefined;
+  readonly linkName?: string | undefined;
+  readonly mode?: number | undefined;
+  readonly paxPath?: string | undefined;
+}
+
+function writeAscii(buf: Uint8Array, offset: number, maxLen: number, text: string): void {
+  const bytes = new TextEncoder().encode(text);
+  const len = Math.min(bytes.byteLength, maxLen);
+  buf.set(bytes.subarray(0, len), offset);
+}
+
+function writeOctal(buf: Uint8Array, offset: number, width: number, value: number): void {
+  const str = value.toString(8).padStart(width - 1, '0');
+  writeAscii(buf, offset, width - 1, str);
+  buf[offset + width - 1] = 0;
+}
+
+function buildTarBlock(spec: {
+  readonly name: string;
+  readonly size: number;
+  readonly typeFlag: string;
+  readonly mode: number;
+  readonly linkName?: string | undefined;
+}): Uint8Array {
+  const header = new Uint8Array(512);
+  writeAscii(header, 0, 100, spec.name);
+  writeOctal(header, 100, 8, spec.mode);
+  writeOctal(header, 108, 8, 0);
+  writeOctal(header, 116, 8, 0);
+  writeOctal(header, 124, 12, spec.size);
+  writeOctal(header, 136, 12, 1_700_000_000);
+  // Checksum placeholder = 8 spaces
+  header.fill(0x20, 148, 156);
+  header[156] = spec.typeFlag.charCodeAt(0);
+  if (spec.linkName) {
+    writeAscii(header, 157, 100, spec.linkName);
+  }
+  writeAscii(header, 257, 6, 'ustar\0');
+  writeAscii(header, 263, 2, '00');
+  let sum = 0;
+  for (let i = 0; i < 512; i += 1) {
+    sum += header[i]!;
+  }
+  const cksum = sum.toString(8).padStart(6, '0');
+  writeAscii(header, 148, 6, cksum);
+  header[154] = 0;
+  header[155] = 0x20;
+  return header;
+}
+
+function makePaxRecord(key: string, value: string): Uint8Array {
+  const body = ` ${key}=${value}\n`;
+  const bodyBytes = new TextEncoder().encode(body);
+  let totalLen = bodyBytes.byteLength + 1;
+  while (String(totalLen).length + bodyBytes.byteLength !== totalLen) {
+    totalLen = String(totalLen).length + bodyBytes.byteLength;
+  }
+  return new TextEncoder().encode(`${totalLen}${body}`);
+}
+
+function buildTarGz(entries: readonly TarEntrySpec[]): Uint8Array<ArrayBuffer> {
+  const chunks: Uint8Array[] = [];
+  for (const entry of entries) {
+    if (entry.paxPath !== undefined) {
+      const paxPayload = makePaxRecord('path', entry.paxPath);
+      chunks.push(buildTarBlock({ name: 'PaxHeader/entry', size: paxPayload.byteLength, typeFlag: 'x', mode: 0o644 }));
+      chunks.push(paxPayload);
+      const paxPad = (512 - (paxPayload.byteLength % 512)) % 512;
+      if (paxPad > 0) chunks.push(new Uint8Array(paxPad));
+    }
+    const payload =
+      entry.content === undefined
+        ? new Uint8Array(0)
+        : typeof entry.content === 'string'
+          ? new TextEncoder().encode(entry.content)
+          : entry.content;
+    const typeFlag = entry.typeFlag ?? '0';
+    const mode = entry.mode ?? (typeFlag === '5' ? 0o755 : 0o755);
+    chunks.push(
+      buildTarBlock({
+        name: entry.name,
+        size: payload.byteLength,
+        typeFlag,
+        mode,
+        linkName: entry.linkName,
+      }),
+    );
+    if (payload.byteLength > 0) {
+      chunks.push(payload);
+      const pad = (512 - (payload.byteLength % 512)) % 512;
+      if (pad > 0) chunks.push(new Uint8Array(pad));
+    }
+  }
+  // Two 512-byte zero end-of-archive blocks
+  chunks.push(new Uint8Array(1024));
+  const totalLen = chunks.reduce((acc, c) => acc + c.byteLength, 0);
+  const tar = new Uint8Array(totalLen);
+  let pos = 0;
+  for (const c of chunks) {
+    tar.set(c, pos);
+    pos += c.byteLength;
+  }
+  const gz = gzipSync(tar);
+  return Uint8Array.from(gz);
+}
+
+interface ZipEntrySpec {
+  readonly name: string;
+  readonly content?: string | Uint8Array | undefined;
+  readonly method?: 0 | 8 | undefined;
+  readonly unixMode?: number | undefined;
+  readonly versionMadeBy?: number | undefined;
+  readonly corruptCrc?: boolean | undefined;
+}
+
+function buildZip(entries: readonly ZipEntrySpec[]): Uint8Array {
+  const localParts: Uint8Array[] = [];
+  const cdParts: Uint8Array[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBytes = new TextEncoder().encode(entry.name);
+    const rawData =
+      entry.content === undefined
+        ? new Uint8Array(0)
+        : typeof entry.content === 'string'
+          ? new TextEncoder().encode(entry.content)
+          : entry.content;
+    const method = entry.method ?? 8;
+    const compData =
+      method === 0
+        ? rawData
+        : (() => {
+            const d = deflateRawSync(rawData);
+            return new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
+          })();
+    const crc = ((Bun.hash.crc32(rawData) >>> 0) ^ (entry.corruptCrc ? 0x1 : 0)) >>> 0;
+    const versionMadeBy = entry.versionMadeBy ?? (entry.unixMode !== undefined ? (3 << 8) | 20 : 20);
+    const externalAttrs = entry.unixMode !== undefined ? ((entry.unixMode & 0xffff) << 16) >>> 0 : 0;
+
+    // Local file header (30 + nameLen)
+    const lfh = new Uint8Array(30 + nameBytes.byteLength);
+    const lv = new DataView(lfh.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0, true);
+    lv.setUint16(8, method, true);
+    lv.setUint16(10, 0, true);
+    lv.setUint16(12, 0, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, compData.byteLength, true);
+    lv.setUint32(22, rawData.byteLength, true);
+    lv.setUint16(26, nameBytes.byteLength, true);
+    lv.setUint16(28, 0, true);
+    lfh.set(nameBytes, 30);
+
+    // Central directory header (46 + nameLen)
+    const cdh = new Uint8Array(46 + nameBytes.byteLength);
+    const cv = new DataView(cdh.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, versionMadeBy, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0, true);
+    cv.setUint16(10, method, true);
+    cv.setUint16(12, 0, true);
+    cv.setUint16(14, 0, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, compData.byteLength, true);
+    cv.setUint32(24, rawData.byteLength, true);
+    cv.setUint16(28, nameBytes.byteLength, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, externalAttrs, true);
+    cv.setUint32(42, offset, true);
+    cdh.set(nameBytes, 46);
+
+    localParts.push(lfh, compData);
+    cdParts.push(cdh);
+    offset += lfh.byteLength + compData.byteLength;
+  }
+
+  const cdOffset = offset;
+  const cdSize = cdParts.reduce((acc, p) => acc + p.byteLength, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, cdOffset, true);
+  ev.setUint16(20, 0, true);
+
+  const totalLen = cdOffset + cdSize + eocd.byteLength;
+  const out = new Uint8Array(totalLen);
+  let pos = 0;
+  for (const p of [...localParts, ...cdParts, eocd]) {
+    out.set(p, pos);
+    pos += p.byteLength;
+  }
+  return out;
+}
+
+describe('multi-binary archive extraction and unified DaemonAutoUpdater', () => {
+  test('defaultReleaseAssetName matches unified release archive naming across Linux, macOS, and Windows', () => {
+    expect(defaultReleaseAssetName('linux', 'x64')).toBe('goodvibes-v4-linux-x64.tar.gz');
+    expect(defaultReleaseAssetName('linux', 'arm64')).toBe('goodvibes-v4-linux-arm64.tar.gz');
+    expect(defaultReleaseAssetName('darwin', 'x64')).toBe('goodvibes-v4-darwin-x64.tar.gz');
+    expect(defaultReleaseAssetName('darwin', 'arm64')).toBe('goodvibes-v4-darwin-arm64.tar.gz');
+    expect(defaultReleaseAssetName('win32', 'x64')).toBe('goodvibes-v4-windows-x64.zip');
+  });
+
+  test('downloads .tar.gz + SHA256SUMS.txt, verifies SHA-256, extracts, and atomically swaps all 3 binaries + web-dist', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-archive-swap-'));
+    try {
+      const binDir = join(dir, 'runtime');
+      mkdirSync(join(binDir, 'web-dist', 'assets'), { recursive: true });
+
+      const daemonPath = join(binDir, 'goodvibes-daemon');
+      const cliPath = join(binDir, 'goodvibes');
+      const agentPath = join(binDir, 'goodvibes-agent');
+
+      writeFileSync(daemonPath, 'daemon-v4.0.0', 'utf8');
+      writeFileSync(cliPath, 'cli-v4.0.0', 'utf8');
+      writeFileSync(agentPath, 'agent-v4.0.0', 'utf8');
+      writeFileSync(join(binDir, 'web-dist', 'index.html'), '<html>v4.0.0</html>', 'utf8');
+      writeFileSync(join(binDir, 'web-dist', 'assets', 'old.js'), 'console.log("old")', 'utf8');
+
+      const archiveBytes = buildTarGz([
+        { name: 'goodvibes', content: 'cli-v4.1.0' },
+        { name: 'goodvibes-agent', content: 'agent-v4.1.0' },
+        { name: 'goodvibes-daemon', content: 'daemon-v4.1.0' },
+        { name: 'web-dist/', typeFlag: '5' },
+        { name: 'web-dist/index.html', content: '<html>v4.1.0</html>' },
+        { name: 'web-dist/assets/', typeFlag: '5' },
+        { name: 'web-dist/assets/app.js', content: 'console.log("v4.1.0")' },
+      ]);
+      const archiveSha = createHash('sha256').update(archiveBytes).digest('hex');
+      const assetName = defaultReleaseAssetName('linux', 'x64');
+
+      let sumsTxtHits = 0;
+      let legacySumsHits = 0;
+      let installedFrom = '';
+      let installedTo = '';
+
+      const updater = new DaemonAutoUpdater({
+        enabled: true,
+        currentVersion: '4.0.0',
+        binaryPath: daemonPath,
+        assetName,
+        releasesLatestUrl: 'https://releases.example.test/repos/gv/releases/latest',
+        isIdle: () => true,
+        onInstalled: (from, to) => {
+          installedFrom = from;
+          installedTo = to;
+        },
+        requestRestart: () => ({ ok: true }),
+        fetchImpl: async (input) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (url.endsWith('/releases/latest')) {
+            return Response.json({
+              tag_name: 'v4.1.0',
+              assets: [
+                { name: assetName, browser_download_url: `https://releases.example.test/download/${assetName}` },
+                { name: 'SHA256SUMS', browser_download_url: 'https://releases.example.test/download/SHA256SUMS' },
+                { name: 'SHA256SUMS.txt', browser_download_url: 'https://releases.example.test/download/SHA256SUMS.txt' },
+              ],
+            });
+          }
+          if (url.endsWith('/SHA256SUMS.txt')) {
+            sumsTxtHits += 1;
+            return new Response(`${archiveSha}  ${assetName}\n`, { status: 200 });
+          }
+          if (url.endsWith('/SHA256SUMS')) {
+            legacySumsHits += 1;
+            return new Response(`${'0'.repeat(64)}  ${assetName}\n`, { status: 200 });
+          }
+          return new Response(archiveBytes, { status: 200 });
+        },
+      });
+
+      const outcome = await updater.checkNow();
+      expect(outcome.status).toBe('updated');
+      expect(sumsTxtHits).toBe(1);
+      expect(legacySumsHits).toBe(0);
+      expect(installedFrom).toBe('4.0.0');
+      expect(installedTo).toBe('4.1.0');
+
+      // All 3 binaries + web-dist updated together
+      expect(readFileSync(daemonPath, 'utf8')).toBe('daemon-v4.1.0');
+      expect(readFileSync(cliPath, 'utf8')).toBe('cli-v4.1.0');
+      expect(readFileSync(agentPath, 'utf8')).toBe('agent-v4.1.0');
+      expect(readFileSync(join(binDir, 'web-dist', 'index.html'), 'utf8')).toBe('<html>v4.1.0</html>');
+      expect(readFileSync(join(binDir, 'web-dist', 'assets', 'app.js'), 'utf8')).toBe('console.log("v4.1.0")');
+      expect(existsSync(join(binDir, 'web-dist', 'assets', 'old.js'))).toBe(false);
+
+      // Every binary preserved its .previous + .previous.version sidecar
+      expect(readFileSync(`${daemonPath}.previous`, 'utf8')).toBe('daemon-v4.0.0');
+      expect(readFileSync(`${cliPath}.previous`, 'utf8')).toBe('cli-v4.0.0');
+      expect(readFileSync(`${agentPath}.previous`, 'utf8')).toBe('agent-v4.0.0');
+      expect(readFileSync(`${daemonPath}.previous.version`, 'utf8').trim()).toBe('4.0.0');
+      expect(readFileSync(`${cliPath}.previous.version`, 'utf8').trim()).toBe('4.0.0');
+      expect(readFileSync(`${agentPath}.previous.version`, 'utf8').trim()).toBe('4.0.0');
+      expect(readFileSync(join(binDir, 'web-dist.previous', 'index.html'), 'utf8')).toBe('<html>v4.0.0</html>');
+
+      // Zero leaked stage or backup artifacts in runtime dir
+      const leftover = readdirSync(binDir).filter((f) => f.includes('.staged') || f.includes('update-stage') || f.includes('prev-bak'));
+      expect(leftover).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('extractReleaseArchive supports safe Windows .zip (store + deflate) and rejects zip-slip, symlinks, bad CRC, and zip bombs', () => {
+    const validZip = buildZip([
+      { name: 'goodvibes.exe', content: 'win-cli-v4.1.0', method: 0 },
+      { name: 'goodvibes-agent.exe', content: 'win-agent-v4.1.0', method: 8 },
+      { name: 'goodvibes-daemon.exe', content: 'win-daemon-v4.1.0', method: 8 },
+      { name: 'web-dist/', method: 0, unixMode: 0o040755 },
+      { name: 'web-dist/index.html', content: '<html>win</html>', method: 8 },
+    ]);
+    const extracted = extractReleaseArchive(validZip, { format: 'zip', platform: 'win32' });
+    expect(new TextDecoder().decode(extracted.binaries.get('goodvibes.exe'))).toBe('win-cli-v4.1.0');
+    expect(new TextDecoder().decode(extracted.binaries.get('goodvibes-agent.exe'))).toBe('win-agent-v4.1.0');
+    expect(new TextDecoder().decode(extracted.binaries.get('goodvibes-daemon.exe'))).toBe('win-daemon-v4.1.0');
+    expect(new TextDecoder().decode(extracted.webDistFiles.get('web-dist/index.html'))).toBe('<html>win</html>');
+
+    // Reject zip-slip traversal
+    const slipZip = buildZip([
+      { name: 'goodvibes-daemon.exe', content: 'ok', method: 0 },
+      { name: '../escape.exe', content: 'evil', method: 0 },
+    ]);
+    expect(() => extractReleaseArchive(slipZip, { format: 'zip', platform: 'win32' })).toThrow(/unsafe archive entry path/i);
+
+    // Reject backslash paths
+    const backslashZip = buildZip([
+      { name: 'goodvibes-daemon.exe', content: 'ok', method: 0 },
+      { name: 'web-dist\\index.html', content: 'evil', method: 0 },
+    ]);
+    expect(() => extractReleaseArchive(backslashZip, { format: 'zip', platform: 'win32' })).toThrow(/backslashes/i);
+
+    // Reject Unix symlink entry inside zip
+    const symlinkZip = buildZip([
+      { name: 'goodvibes-daemon.exe', content: 'ok', method: 0 },
+      { name: 'web-dist/link', content: '/etc/passwd', method: 0, unixMode: 0o120777 },
+    ]);
+    expect(() => extractReleaseArchive(symlinkZip, { format: 'zip', platform: 'win32' })).toThrow(/symlink/i);
+
+    // Reject CRC-32 mismatch
+    const badCrcZip = buildZip([
+      { name: 'goodvibes-daemon.exe', content: 'tampered', method: 8, corruptCrc: true },
+    ]);
+    expect(() => extractReleaseArchive(badCrcZip, { format: 'zip', platform: 'win32' })).toThrow(/CRC-32 mismatch/i);
+
+    // Reject zip bomb exceeding maxTotalBytes
+    const bombPayload = new Uint8Array(256 * 1024);
+    const bombZip = buildZip([
+      { name: 'goodvibes-daemon.exe', content: bombPayload, method: 8 },
+    ]);
+    expect(() =>
+      extractReleaseArchive(bombZip, { format: 'zip', platform: 'win32', maxTotalBytes: 32 * 1024 }),
+    ).toThrow(/exceeded maximum limit/i);
+  });
+
+  test('rejects adversarial .tar.gz archives (tar-slip, PAX traversal, symlink, hardlink, FIFO, unexpected executable, gzip bomb) without touching live binaries', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-archive-adv-'));
+    try {
+      const binDir = join(dir, 'runtime');
+      mkdirSync(binDir, { recursive: true });
+      const daemonPath = join(binDir, 'goodvibes-daemon');
+      const cliPath = join(binDir, 'goodvibes');
+      const agentPath = join(binDir, 'goodvibes-agent');
+      writeFileSync(daemonPath, 'daemon-v4.0.0', 'utf8');
+      writeFileSync(cliPath, 'cli-v4.0.0', 'utf8');
+      writeFileSync(agentPath, 'agent-v4.0.0', 'utf8');
+
+      // Direct extractor checks for every adversarial class
+      const tarSlip = buildTarGz([
+        { name: 'goodvibes-daemon', content: 'ok' },
+        { name: '../escape', content: 'pwn' },
+      ]);
+      expect(() => extractReleaseArchive(tarSlip, { format: 'tar.gz', platform: 'posix' })).toThrow(/unsafe archive entry path/i);
+
+      const paxSlip = buildTarGz([
+        { name: 'goodvibes-daemon', content: 'ok' },
+        { name: 'web-dist/placeholder', paxPath: 'web-dist/../../escape.txt', content: 'pwn' },
+      ]);
+      expect(() => extractReleaseArchive(paxSlip, { format: 'tar.gz', platform: 'posix' })).toThrow(/unsafe archive entry path/i);
+
+      const symlinkTar = buildTarGz([
+        { name: 'goodvibes-daemon', content: 'ok' },
+        { name: 'web-dist/evil-link', typeFlag: '2', linkName: '/etc/shadow' },
+      ]);
+      expect(() => extractReleaseArchive(symlinkTar, { format: 'tar.gz', platform: 'posix' })).toThrow(/symlink|link target/i);
+
+      const hardlinkTar = buildTarGz([
+        { name: 'goodvibes-daemon', content: 'ok' },
+        { name: 'web-dist/evil-hardlink', typeFlag: '1', linkName: 'goodvibes-daemon' },
+      ]);
+      expect(() => extractReleaseArchive(hardlinkTar, { format: 'tar.gz', platform: 'posix' })).toThrow(/hardlink|link target/i);
+
+      const fifoTar = buildTarGz([
+        { name: 'goodvibes-daemon', content: 'ok' },
+        { name: 'web-dist/pipe', typeFlag: '6' },
+      ]);
+      expect(() => extractReleaseArchive(fifoTar, { format: 'tar.gz', platform: 'posix' })).toThrow(/unsafe tar entry type/i);
+
+      const unexpectedExeTar = buildTarGz([
+        { name: 'goodvibes-daemon', content: 'ok' },
+        { name: 'evil-helper', content: '#!/bin/sh\necho pwn\n' },
+      ]);
+      expect(() => extractReleaseArchive(unexpectedExeTar, { format: 'tar.gz', platform: 'posix' })).toThrow(/unexpected file entry/i);
+
+      // Gzip bomb: 2 MiB of zeroes compresses to ~2 KiB, fails maxTotalBytes = 32 KiB inside zlib
+      const bombRaw = new Uint8Array(2 * 1024 * 1024);
+      const bombGz = gzipSync(bombRaw);
+      const bombBytes = Uint8Array.from(bombGz);
+      expect(bombBytes.byteLength).toBeLessThan(8 * 1024);
+      expect(() =>
+        extractReleaseArchive(bombBytes, { format: 'tar.gz', platform: 'posix', maxTotalBytes: 32 * 1024 }),
+      ).toThrow(/exceeded maximum limit/i);
+
+      // End-to-end through DaemonAutoUpdater for tar-slip, symlink, unexpected binary, and gzip bomb
+      const cases: ReadonlyArray<{ readonly label: string; readonly bytes: Uint8Array<ArrayBuffer>; readonly pattern: RegExp; readonly maxAssetBytes?: number }> = [
+        { label: 'tar-slip', bytes: tarSlip, pattern: /unsafe archive entry path/i },
+        { label: 'symlink', bytes: symlinkTar, pattern: /symlink|link target/i },
+        { label: 'unexpected-exe', bytes: unexpectedExeTar, pattern: /unexpected file entry/i },
+        { label: 'gzip-bomb', bytes: bombBytes, pattern: /exceeded maximum limit/i, maxAssetBytes: 32 * 1024 },
+      ];
+
+      for (const c of cases) {
+        const sha = createHash('sha256').update(c.bytes).digest('hex');
+        const updater = new DaemonAutoUpdater({
+          enabled: true,
+          currentVersion: '4.0.0',
+          binaryPath: daemonPath,
+          assetName: 'goodvibes-v4-linux-x64.tar.gz',
+          releasesLatestUrl: 'https://releases.example.test/latest',
+          ...(c.maxAssetBytes !== undefined ? { maxAssetBytes: c.maxAssetBytes } : {}),
+          isIdle: () => true,
+          requestRestart: () => ({ ok: true }),
+          fetchImpl: async (input) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+            if (url.endsWith('/latest')) {
+              return Response.json({
+                version: '4.2.0',
+                assetUrl: 'https://releases.example.test/goodvibes-v4-linux-x64.tar.gz',
+                sha256: sha,
+              });
+            }
+            return new Response(c.bytes, { status: 200 });
+          },
+        });
+        const res = await updater.checkNow();
+        expect(res.status).toBe('error');
+        if (res.status === 'error') {
+          expect(res.error).toMatch(c.pattern);
+        }
+        // Live binaries untouched and no leftover staged files
+        expect(readFileSync(daemonPath, 'utf8')).toBe('daemon-v4.0.0');
+        expect(readFileSync(cliPath, 'utf8')).toBe('cli-v4.0.0');
+        expect(readFileSync(agentPath, 'utf8')).toBe('agent-v4.0.0');
+        expect(existsSync(join(dir, 'escape'))).toBe(false);
+        expect(readdirSync(binDir).filter((f) => f.includes('staged') || f.includes('stage') || f.includes('prev-bak'))).toEqual([]);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('rolls back all already-swapped binaries and web-dist transactionally when a mid-swap failure occurs', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-archive-tx-rollback-'));
+    try {
+      const binDir = join(dir, 'runtime');
+      mkdirSync(join(binDir, 'web-dist'), { recursive: true });
+
+      const cliPath = join(binDir, 'goodvibes');
+      const agentPath = join(binDir, 'goodvibes-agent');
+      const daemonPath = join(binDir, 'goodvibes-daemon');
+      const webIndexPath = join(binDir, 'web-dist', 'index.html');
+
+      writeFileSync(cliPath, 'cli-v4.0.0', 'utf8');
+      writeFileSync(agentPath, 'agent-v4.0.0', 'utf8');
+      writeFileSync(daemonPath, 'daemon-v4.0.0', 'utf8');
+      writeFileSync(webIndexPath, '<html>v4.0.0</html>', 'utf8');
+
+      // Pre-existing .previous copies from an earlier update MUST also be preserved on transactional abort
+      writeFileSync(`${cliPath}.previous`, 'cli-v3.9.0', 'utf8');
+      writeFileSync(`${agentPath}.previous`, 'agent-v3.9.0', 'utf8');
+      writeFileSync(`${daemonPath}.previous`, 'daemon-v3.9.0', 'utf8');
+
+      const archiveBytes = buildTarGz([
+        { name: 'goodvibes', content: 'cli-v4.1.0' },
+        { name: 'goodvibes-agent', content: 'agent-v4.1.0' },
+        { name: 'goodvibes-daemon', content: 'daemon-v4.1.0' },
+        { name: 'web-dist/index.html', content: '<html>v4.1.0</html>' },
+      ]);
+      const archiveSha = createHash('sha256').update(archiveBytes).digest('hex');
+
+      const swappedOrder: string[] = [];
+      let restartCalled = false;
+
+      const updater = new DaemonAutoUpdater({
+        enabled: true,
+        currentVersion: '4.0.0',
+        binaryPath: daemonPath,
+        assetName: 'goodvibes-v4-linux-x64.tar.gz',
+        releasesLatestUrl: 'https://releases.example.test/latest',
+        isIdle: () => true,
+        requestRestart: () => {
+          restartCalled = true;
+          return { ok: true };
+        },
+        beforeTargetSwap: (targetPath) => {
+          swappedOrder.push(targetPath);
+          // Fail AFTER `goodvibes` and `goodvibes-agent` have already been swapped!
+          if (targetPath === daemonPath) {
+            throw new Error('simulated EIO mid-swap on goodvibes-daemon');
+          }
+        },
+        fetchImpl: async (input) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (url.endsWith('/latest')) {
+            return Response.json({
+              version: '4.1.0',
+              assetUrl: 'https://releases.example.test/goodvibes-v4-linux-x64.tar.gz',
+              sha256: archiveSha,
+            });
+          }
+          return new Response(archiveBytes, { status: 200 });
+        },
+      });
+
+      const outcome = await updater.checkNow();
+      expect(outcome.status).toBe('error');
+      if (outcome.status === 'error') {
+        expect(outcome.error).toContain('simulated EIO mid-swap');
+      }
+      expect(restartCalled).toBe(false);
+      expect(updater.getStatus().paused).toBe(false);
+      // Confirm 2 earlier targets really ran before failure triggered rollback
+      expect(swappedOrder).toEqual([cliPath, agentPath, daemonPath]);
+
+      // ALL 3 live binaries + web-dist MUST remain intact at v4.0.0
+      expect(readFileSync(cliPath, 'utf8')).toBe('cli-v4.0.0');
+      expect(readFileSync(agentPath, 'utf8')).toBe('agent-v4.0.0');
+      expect(readFileSync(daemonPath, 'utf8')).toBe('daemon-v4.0.0');
+      expect(readFileSync(webIndexPath, 'utf8')).toBe('<html>v4.0.0</html>');
+
+      // Pre-existing .previous copies MUST also remain intact at v3.9.0
+      expect(readFileSync(`${cliPath}.previous`, 'utf8')).toBe('cli-v3.9.0');
+      expect(readFileSync(`${agentPath}.previous`, 'utf8')).toBe('agent-v3.9.0');
+      expect(readFileSync(`${daemonPath}.previous`, 'utf8')).toBe('daemon-v3.9.0');
+
+      // Zero leaked temp artifacts
+      const leftover = readdirSync(binDir).filter((f) => f.includes('staged') || f.includes('stage') || f.includes('prev-bak'));
+      expect(leftover).toEqual([]);
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

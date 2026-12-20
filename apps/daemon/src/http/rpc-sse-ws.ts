@@ -7,6 +7,7 @@ import {
   type EventDomain,
   type EventEnvelope,
   type PermissionMode,
+  type ProjectRecord,
   type RiskClass,
 } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
@@ -16,7 +17,12 @@ import {
   STEP_UP_ASSERTION_HEADER,
 } from '@goodvibes/mod-remote-access';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
-import { createUniversalHttpMcpHandler } from '@goodvibes/tools-core';
+import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import {
+  createUniversalHttpMcpHandler,
+  type McpHttpWorkspaceSessionState,
+  type McpWorkspaceResolution,
+} from '@goodvibes/tools-core';
 import {
   authorizePrincipalSessionScope,
   isPeerPrincipal,
@@ -34,6 +40,7 @@ import {
   sanitizeSnapshotForPrincipal,
   securityHeaders,
   toPrincipalIdempotencyScope,
+  validateWorkspacePath,
   type ActiveSseClient,
   type AuthPrincipal,
   type DeviceAuthKind,
@@ -94,9 +101,194 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
   const mcpSseClosers = new WeakMap<Request, () => void>();
   const mcpSseCleanups = new WeakMap<Request, () => void>();
   const validMcpRiskClasses = new Set<RiskClass>(['read', 'write', 'exec', 'network', 'admin']);
+
+  const resolveHttpMcpRegisteredProject = (
+    req: Request,
+    session: McpHttpWorkspaceSessionState,
+  ): McpWorkspaceResolution => {
+    const projects = sink.listProjects();
+    const registeredList = projects.length > 0
+      ? projects.map((p) => p.id).join(', ')
+      : '(none)';
+
+    const validateRegisteredProject = (project: ProjectRecord): McpWorkspaceResolution => {
+      try {
+        const safeRoot = validateWorkspacePath(project.path);
+        return { ok: true, workspaceRoot: safeRoot, projectId: project.id };
+      } catch (err) {
+        return {
+          ok: false,
+          code: -32602,
+          message: err instanceof Error ? err.message : `Invalid workspace path for project "${project.id}"`,
+          httpStatus: 400,
+        };
+      }
+    };
+
+    const matchProjectByWorkspace = (rawWorkspace: string): {
+      readonly ok: true;
+      readonly project: ProjectRecord;
+    } | {
+      readonly ok: false;
+      readonly error: McpWorkspaceResolution;
+    } => {
+      let safeWorkspace: string;
+      try {
+        safeWorkspace = validateWorkspacePath(rawWorkspace);
+      } catch (err) {
+        return {
+          ok: false,
+          error: {
+            ok: false,
+            code: -32602,
+            message: err instanceof Error ? err.message : `Invalid workspace path "${rawWorkspace}"`,
+            httpStatus: 400,
+          },
+        };
+      }
+      let safeReal: string;
+      try {
+        safeReal = resolvePathThroughSymlinks(safeWorkspace);
+      } catch {
+        safeReal = safeWorkspace;
+      }
+      const matched = projects.find((p) => {
+        const projResolved = resolve(p.path);
+        if (projResolved === safeWorkspace) return true;
+        try {
+          return resolvePathThroughSymlinks(projResolved) === safeReal;
+        } catch {
+          return false;
+        }
+      });
+      if (!matched) {
+        return {
+          ok: false,
+          error: {
+            ok: false,
+            code: -32602,
+            message: `Workspace "${safeWorkspace}" is not a registered project. Registered projects: ${registeredList}`,
+            httpStatus: 400,
+          },
+        };
+      }
+      return { ok: true, project: matched };
+    };
+
+    let reqUrl: URL | null = null;
+    try {
+      reqUrl = new URL(req.url);
+    } catch {
+      reqUrl = null;
+    }
+
+    const headerProjectId = req.headers.get('x-goodvibes-project-id')?.trim() || undefined;
+    const queryProjectId = reqUrl?.searchParams.get('projectId')?.trim() || undefined;
+    const headerWorkspace = req.headers.get('x-goodvibes-workspace')?.trim() || undefined;
+    const queryWorkspace = reqUrl?.searchParams.get('workspace')?.trim() || undefined;
+
+    if (headerProjectId && queryProjectId && headerProjectId !== queryProjectId) {
+      return {
+        ok: false,
+        code: -32602,
+        message: 'Conflicting X-GoodVibes-Project-Id header and projectId query parameter',
+        httpStatus: 400,
+      };
+    }
+    if (headerWorkspace && queryWorkspace && resolve(headerWorkspace) !== resolve(queryWorkspace)) {
+      return {
+        ok: false,
+        code: -32602,
+        message: 'Conflicting X-GoodVibes-Workspace header and workspace query parameter',
+        httpStatus: 400,
+      };
+    }
+
+    const explicitProjectId = headerProjectId ?? queryProjectId;
+    const explicitWorkspace = headerWorkspace ?? queryWorkspace;
+
+    // 1. Explicit header/query selector strictly validated against registered projects
+    if (explicitProjectId !== undefined || explicitWorkspace !== undefined) {
+      let projectById: ProjectRecord | undefined;
+      if (explicitProjectId !== undefined) {
+        projectById = projects.find((p) => p.id === explicitProjectId);
+        if (!projectById) {
+          return {
+            ok: false,
+            code: -32602,
+            message: `Unknown MCP project "${explicitProjectId}". Registered projects: ${registeredList}`,
+            httpStatus: 400,
+          };
+        }
+      }
+      let projectByWs: ProjectRecord | undefined;
+      if (explicitWorkspace !== undefined) {
+        const matchedWs = matchProjectByWorkspace(explicitWorkspace);
+        if (!matchedWs.ok) return matchedWs.error;
+        projectByWs = matchedWs.project;
+      }
+      if (projectById && projectByWs && projectById.id !== projectByWs.id) {
+        return {
+          ok: false,
+          code: -32602,
+          message: `Conflicting projectId ("${projectById.id}") and workspace ("${projectByWs.id}") selectors`,
+          httpStatus: 400,
+        };
+      }
+      return validateRegisteredProject(projectById ?? projectByWs!);
+    }
+
+    // 2. Re-validate already pinned session against live sink.listProjects() on every call
+    if (session.pinnedProjectId !== undefined) {
+      const livePinned = projects.find((p) => p.id === session.pinnedProjectId);
+      if (!livePinned) {
+        return {
+          ok: false,
+          code: -32602,
+          message: `Pinned MCP project "${session.pinnedProjectId}" is no longer registered. Registered projects: ${registeredList}`,
+          httpStatus: 400,
+        };
+      }
+      return validateRegisteredProject(livePinned);
+    }
+    if (session.pinnedWorkspaceRoot !== undefined) {
+      const matchedPinned = matchProjectByWorkspace(session.pinnedWorkspaceRoot);
+      if (!matchedPinned.ok) {
+        return {
+          ok: false,
+          code: -32602,
+          message: `Pinned MCP workspace "${session.pinnedWorkspaceRoot}" is no longer a registered project. Registered projects: ${registeredList}`,
+          httpStatus: 400,
+        };
+      }
+      return validateRegisteredProject(matchedPinned.project);
+    }
+
+    // 3. Single registered project fallback
+    if (projects.length === 1) {
+      return validateRegisteredProject(projects[0]!);
+    }
+
+    // 4. Fail closed (0 or >1 registered projects with no explicit selector) — NEVER fall back to process.cwd()
+    if (projects.length === 0) {
+      return {
+        ok: false,
+        code: -32602,
+        message: 'No registered projects available for HTTP MCP. Register a project first (registered projects: none).',
+        httpStatus: 400,
+      };
+    }
+    return {
+      ok: false,
+      code: -32602,
+      message: `Multiple registered projects exist (${registeredList}); specify X-GoodVibes-Project-Id / X-GoodVibes-Workspace header or ?projectId= / ?workspace= query parameter.`,
+      httpStatus: 400,
+    };
+  };
+
   const universalHttpMcp = createUniversalHttpMcpHandler({
     tools,
-    workspaceRoot: process.cwd(),
+    resolveHttpWorkspaceRoot: (req, session) => resolveHttpMcpRegisteredProject(req, session),
     secretValuesProvider,
     exposure,
     taintLedger: policy.taintLedger,
@@ -160,7 +352,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       const mcpOwnerEmail = live.ownerProfileStore?.get()?.email?.trim();
       const dec = await policy.evaluate({
         sessionId: sid,
-        workspaceRoot: process.cwd(),
+        workspaceRoot: req.workspaceRoot,
         toolName: req.toolName,
         riskClass,
         summary: `HTTP MCP ${req.toolName}`,

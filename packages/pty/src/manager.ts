@@ -7,6 +7,7 @@ import {
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
   buildSanitizedEnv,
+  type ContainmentResourceLimits,
   type SandboxBackend,
   wrapContainedCommand,
 } from '@goodvibes/sandbox';
@@ -73,6 +74,8 @@ export interface PtyManagerOptions {
   readonly useBubblewrap?: boolean | undefined;
   /** Require OS network namespace / sandbox isolation for spawned PTY shells. */
   readonly isolateNetwork?: boolean | undefined;
+  /** Optional OS resource limits (Linux cgroup v2 / Win32 Job Object) applied to spawned PTYs. */
+  readonly resourceLimits?: ContainmentResourceLimits | undefined;
   /**
    * Optional live resolver returning the caller's principal/session/workspace context
    * (e.g. backed by `AsyncLocalStorage` in the daemon). When set, every PTY is bound to its
@@ -589,12 +592,13 @@ export class PtyManager {
       || Boolean(input.useBubblewrap);
 
     // Always route through wrapContainedCommand; fails closed with ContainmentUnavailableError
-    // whenever boundary === 'required' and no OS sandbox backend (bwrap/seatbelt/landlock) is available.
+    // whenever boundary === 'required' and no OS sandbox backend (bwrap/seatbelt/landlock/windows-appcontainer/windows-job) is available.
     const wrapped = wrapContainedCommand([shell], {
       cwd,
       useBubblewrap,
       boundary: requireContainment ? 'required' : 'host-allowed',
       isolateNetwork,
+      resourceLimits: this.options?.resourceLimits,
     });
     const spawnArgv = wrapped.cmd;
 

@@ -264,7 +264,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           'Access-Control-Allow-Credentials': 'true',
           'Access-Control-Allow-Methods': isMcpPathname ? 'GET, POST, DELETE, OPTIONS' : 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
           'Access-Control-Allow-Headers': isMcpPathname
-            ? 'Authorization, Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, MCP-Protocol-Version, X-GoodVibes-StepUp-Assertion, X-GoodVibes-Relay-Code'
+            ? 'Authorization, Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, MCP-Protocol-Version, X-GoodVibes-Project-Id, X-GoodVibes-Workspace, X-GoodVibes-StepUp-Assertion, X-GoodVibes-Relay-Code'
             : 'Authorization, Content-Type, X-Idempotency-Key, Last-Event-ID, X-GoodVibes-StepUp-Assertion, X-GoodVibes-Relay-Code',
           ...(isMcpPathname ? { 'Access-Control-Expose-Headers': 'Mcp-Session-Id' } : {}),
           'Access-Control-Max-Age': '600',

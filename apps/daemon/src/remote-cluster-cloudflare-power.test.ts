@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createSign, generateKeyPairSync } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1136,6 +1136,9 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       expect(mcpBlocked2.status).toBe(428);
 
       // With valid step-up assertion for POST /mcp, /mcp passes the step-up gate AND runs inside requestRelayedStorage=true!
+      const mcpWsDir = mkdtempSync(join(tmpdir(), 'gv-mcp-relayed-ws-'));
+      try {
+      daemon.engine.upsertProject({ name: 'mcp-relayed-probe', path: mcpWsDir });
       daemon.tools.register({
         name: 'test_probe_relayed_mcp',
         description: 'Probe whether requestRelayedStorage is active inside /mcp',
@@ -1201,6 +1204,9 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       const mcpCallBody = await mcpCallResp.text();
       expect(mcpCallBody).toContain('refused:');
       expect(mcpCallBody.toLowerCase()).toContain('relay');
+      } finally {
+        rmSync(mcpWsDir, { recursive: true, force: true });
+      }
 
       // 7. [Auditor B R3 P1-1 & P3-3] Non-vacuous behavioral test: catalog-wired mod-cloudflare connector writes
       // its 0600 token file into an atomic per-connector 0700 mkdtemp directory OUTSIDE ~/.goodvibes AND outside
@@ -3962,6 +3968,9 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
     });
 
     try {
+      const mcpBatchWsDir = join(dir, 'mcp-batch-ws');
+      mkdirSync(mcpBatchWsDir, { recursive: true });
+      daemon.engine.upsertProject({ name: 'mcp-batch-proj', path: mcpBatchWsDir });
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', {
         moduleId: 'mod-remote-access',
         enabled: true,

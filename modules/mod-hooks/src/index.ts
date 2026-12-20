@@ -12,7 +12,7 @@ import {
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafePublicDestination,
-  resolveSafeServiceDestination,
+  resolveSafeServiceDestination, resolveShellCommandArgv,
   spawnContainedProcess,
   stopChildGracefully,
   type DnsLookupFn,
@@ -397,7 +397,7 @@ async function runHookCommandWithStdin(
     };
   }
   const sanitizedEnv = buildSanitizedEnv(process.env, options.env);
-  const proc = spawnContainedProcess(['sh', '-c', command], {
+  const proc = spawnContainedProcess(resolveShellCommandArgv(command), {
     cwd: options.cwd,
     env: sanitizedEnv,
     stdin: 'pipe',

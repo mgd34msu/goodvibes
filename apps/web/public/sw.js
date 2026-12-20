@@ -61,14 +61,31 @@ function getShellCacheKey() {
   return `${base}/index.html`;
 }
 
+function isLoopbackHostName(host) {
+  const h = String(host || '').toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+function isLoopbackOrigin() {
+  try {
+    return isLoopbackHostName(self.location && self.location.hostname);
+  } catch {
+    return false;
+  }
+}
+
 function getShellUrls() {
   const base = getScopeBasePath();
-  return [
-    `${base}/`,
-    `${base}/index.html`,
+  const urls = [
     `${base}/manifest.webmanifest`,
     `${base}/icon-192.png`,
   ];
+  // Never precache HTML shells on loopback origins: the daemon injects a per-boot
+  // `<meta name="gv-local-bootstrap">` nonce ONLY into live top-level navigation responses.
+  if (!isLoopbackOrigin()) {
+    urls.unshift(`${base}/`, `${base}/index.html`);
+  }
+  return urls;
 }
 
 function isHtmlShellUrl(path) {
@@ -149,6 +166,16 @@ function isAuthGateResponse(resp) {
 }
 
 function networkFirstShell(req) {
+  // On loopback origins, always fetch live HTML from the local daemon so every top-level
+  // navigation receives a fresh per-boot `<meta name="gv-local-bootstrap">` nonce (never
+  // serving a stale or nonce-less cached HTML shell across daemon restarts).
+  if (isLoopbackOrigin()) {
+    const response = fetch(req)
+      .then((resp) => resp || offlineDocument())
+      .catch(() => offlineDocument());
+    return { response, background: Promise.resolve(undefined) };
+  }
+
   const shellKey = getShellCacheKey();
   const cachePromise = caches.open(SHELL_CACHE);
 
@@ -284,6 +311,16 @@ self.addEventListener('activate', (event) => {
             .map((n) => caches.delete(n)),
         ),
       )
+      .then(async () => {
+        if (isLoopbackOrigin()) {
+          const base = getScopeBasePath();
+          const shellCache = await caches.open(SHELL_CACHE);
+          await Promise.all([
+            shellCache.delete(`${base}/`, { ignoreSearch: true }).catch(() => false),
+            shellCache.delete(`${base}/index.html`, { ignoreSearch: true }).catch(() => false),
+          ]);
+        }
+      })
       .then(() => self.clients.claim()),
   );
 });

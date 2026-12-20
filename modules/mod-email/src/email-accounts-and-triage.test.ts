@@ -1050,7 +1050,8 @@ describe('mod-email', () => {
       expect(txtSrc?.text).toContain('notes.txt');
       expect(txtSrc?.text).toContain(injectedPayload);
       expect(csvSrc?.text).toContain('wire_to,attacker@evil.test');
-      expect(pngSrc?.text).toBe('logo.png');
+      expect(pngSrc?.text).toContain('logo.png');
+      expect(taintLedger.isIncomplete('sess-att-r4')).toBe(true);
 
       await mod.dispose?.();
       svc.dispose();

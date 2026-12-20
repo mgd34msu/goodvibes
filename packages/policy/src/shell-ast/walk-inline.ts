@@ -139,10 +139,10 @@ export function handleInlineInterpreter(
                 : isPhpProg
                   ? {
                       lang: 'php',
-                      shortChars: new Set(['r', 'B', 'E', 'F', 'R']),
-                      longFlags: new Set<string>(),
-                      otherValueShorts: new Set(['c', 'd', 'f', 'z']),
-                      otherValueLongs: new Set(['--define', '--file', '--php-ini', '--zend-extension']),
+                      shortChars: new Set(['r', 'B', 'E', 'R']),
+                      longFlags: new Set(['--run', '--process-code', '--process-begin', '--process-end']),
+                      otherValueShorts: new Set(['c', 'd', 'f', 'F', 'z']),
+                      otherValueLongs: new Set(['--define', '--file', '--process-file', '--php-ini', '--zend-extension']),
                     }
                   : isOsascriptProg
                     ? {
@@ -180,7 +180,7 @@ export function handleInlineInterpreter(
                             ? {
                                 lang: 'julia',
                                 shortChars: new Set(['e', 'E']),
-                                longFlags: new Set(['--eval']),
+                                longFlags: new Set(['--eval', '--print']),
                                 otherValueShorts: new Set(['p', 't', 'O']),
                                 otherValueLongs: new Set(['--project', '--procs', '--threads']),
                                 preloadShorts: new Set(['L']),
@@ -226,9 +226,9 @@ export function handleInlineInterpreter(
                                           shortChars: new Set(['e']),
                                           longFlags: new Set(['--eval']),
                                           otherValueShorts: new Set(['l']),
-                                          otherValueLongs: new Set(['--require']),
+                                          otherValueLongs: new Set<string>(),
                                           preloadShorts: new Set(['f', 't', 'r']),
-                                          preloadLongs: new Set(['--load']),
+                                          preloadLongs: new Set(['--load', '--require']),
                                         }
                                       : isSwiftProg
                                         ? {
@@ -379,45 +379,55 @@ export function handleInlineInterpreter(
         );
         continue;
       }
-      if (isPwshProg && /^--?(?:c|command|e|ec|enc|encodedcommand)(?:=|:|$)/i.test(w.value)) {
-        sawInlineCode = true;
-        const sepIdx = w.value.search(/[=:]/);
-        if (sepIdx > 0) {
-          const code = w.value.slice(sepIdx + 1);
-          if (w.built) noteUnread(`${prog} ${w.value.slice(0, sepIdx)} executes dynamic code`);
-          if (code.trim()) visitor?.onCode?.({ language: 'powershell', code });
-        } else if (ci + 1 < rest.length) {
-          const codeWord = rest[ci + 1]!;
-          if (codeWord.built) noteUnread(`${prog} ${w.value} executes dynamic code`);
-          if (codeWord.value.trim()) visitor?.onCode?.({ language: 'powershell', code: codeWord.value });
-          ci += 1;
-        }
-        continue;
-      }
-      if (isPwshProg && /^--?(?:f|file)(?:=|:|$)/i.test(w.value)) {
-        const sepIdx = w.value.search(/[=:]/);
-        if (sepIdx > 0) {
-          const rawSep = w.raw.search(/[=:]/);
-          const fileVal = w.value.slice(sepIdx + 1);
-          inspectScriptFile(
-            {
-              raw: rawSep >= 0 ? w.raw.slice(rawSep + 1) : fileVal,
-              value: fileVal,
-              built: w.built,
-              substitutions: w.substitutions,
-            },
-            interpState,
-            depth,
-            false,
-            interpPiped,
-            false,
-            'powershell',
+      if (isPwshProg) {
+        const pwshOpt = /^--?([A-Za-z]+)(?:[=:]|$)/.exec(w.value)?.[1]?.toLowerCase();
+        const isPwshCodeFlag =
+          pwshOpt !== undefined
+          && (
+            pwshOpt === 'ec'
+            || 'command'.startsWith(pwshOpt)
+            || 'encodedcommand'.startsWith(pwshOpt)
           );
-        } else if (ci + 1 < rest.length) {
-          inspectScriptFile(rest[ci + 1]!, interpState, depth, false, interpPiped, false, 'powershell');
-          ci += 1;
+        if (isPwshCodeFlag) {
+          sawInlineCode = true;
+          const sepIdx = w.value.search(/[=:]/);
+          if (sepIdx > 0) {
+            const code = w.value.slice(sepIdx + 1);
+            if (w.built) noteUnread(`${prog} ${w.value.slice(0, sepIdx)} executes dynamic code`);
+            if (code.trim()) visitor?.onCode?.({ language: 'powershell', code });
+          } else if (ci + 1 < rest.length) {
+            const codeWord = rest[ci + 1]!;
+            if (codeWord.built) noteUnread(`${prog} ${w.value} executes dynamic code`);
+            if (codeWord.value.trim()) visitor?.onCode?.({ language: 'powershell', code: codeWord.value });
+            ci += 1;
+          }
+          continue;
         }
-        continue;
+        if (pwshOpt !== undefined && 'file'.startsWith(pwshOpt)) {
+          const sepIdx = w.value.search(/[=:]/);
+          if (sepIdx > 0) {
+            const rawSep = w.raw.search(/[=:]/);
+            const fileVal = w.value.slice(sepIdx + 1);
+            inspectScriptFile(
+              {
+                raw: rawSep >= 0 ? w.raw.slice(rawSep + 1) : fileVal,
+                value: fileVal,
+                built: w.built,
+                substitutions: w.substitutions,
+              },
+              interpState,
+              depth,
+              false,
+              interpPiped,
+              false,
+              'powershell',
+            );
+          } else if (ci + 1 < rest.length) {
+            inspectScriptFile(rest[ci + 1]!, interpState, depth, false, interpPiped, false, 'powershell');
+            ci += 1;
+          }
+          continue;
+        }
       }
       if (isErlProg && (w.value === '-eval' || w.value === '-s' || w.value === '-run')) {
         sawInlineCode = true;
@@ -457,7 +467,8 @@ export function handleInlineInterpreter(
             inspectPreloadWord(flagName, rest[ci + 1]!);
             ci += 1;
           }
-        } else if (isPhpProg && flagName === '--file') {
+        } else if (isPhpProg && (flagName === '--file' || flagName === '--process-file')) {
+          if (flagName === '--process-file') sawInlineCode = true;
           if (eq > 0) {
             const rawEq = w.raw.indexOf('=');
             phpFileWords.push({
@@ -526,7 +537,8 @@ export function handleInlineInterpreter(
             }
             break;
           }
-          if (isPhpProg && ch === 'f') {
+          if (isPhpProg && (ch === 'f' || ch === 'F')) {
+            if (ch === 'F') sawInlineCode = true;
             const attached = w.value.slice(k + 1);
             if (attached.length > 0) {
               phpFileWords.push({ raw: attached, value: attached, built: w.built, substitutions: w.substitutions });

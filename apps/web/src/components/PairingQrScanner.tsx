@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Camera, X } from 'lucide-react';
+import { renderInModalPortal, useModalPortalTarget } from '../lib/modal-portal.ts';
 import {
   detectQrFromVideoFrame,
   parsePairingPayload,
@@ -164,11 +165,12 @@ export function PairingQrScanner(props: {
     return session.cleanup;
   }, [open]);
 
+  const portalTarget = useModalPortalTarget();
   if (!open) return null;
 
-  return (
+  const modal = (
     <div className="gv-modal-backdrop" onClick={onClose}>
-      <div className="gv-modal" role="dialog" aria-label="Scan Pairing QR Code" onClick={(e) => e.stopPropagation()}>
+      <div className="gv-modal" role="dialog" aria-modal="true" aria-label="Scan Pairing QR Code" onClick={(e) => e.stopPropagation()}>
         <div className="gv-row-between">
           <h3><Camera size={16} /> Scan Pairing QR</h3>
           <button type="button" className="gv-icon-btn" aria-label="Close scanner" onClick={onClose}>
@@ -186,4 +188,5 @@ export function PairingQrScanner(props: {
       </div>
     </div>
   );
+  return renderInModalPortal(modal, portalTarget);
 }

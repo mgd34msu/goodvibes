@@ -30,7 +30,7 @@ import { zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 import { computeSingleEdit, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence } from './edit-match.ts';
 import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
 import { formatExecResult, type ExecVerbosity } from './exec-format.ts';
-import { createReplTool } from './repl/index.ts';
+import { createReplTool, ReplHistoryStore } from './repl/index.ts';
 
 export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 export * from './batteries.ts';
@@ -540,6 +540,9 @@ export interface CoreToolDefinition<TInput = unknown> {
 
 const IGNORE_DIRS = new Set(['node_modules', '.git', 'dist', 'target', '.next', '.turbo', '.goodvibes']);
 const MAX_UNDO_PER_SESSION = 50;
+export const MAX_CORE_TOOL_STATE_SESSIONS = 128;
+export const MAX_RETAINED_EXITED_BG_PROCESSES_PER_SESSION = 16;
+export const MAX_RETAINED_EXITED_BG_PROCESSES_GLOBAL = 64;
 
 interface UndoEntry {
   readonly path: string;
@@ -565,6 +568,87 @@ interface BackgroundProcessRecord {
   exitCode: number | null;
   stopping: boolean;
   killTimer?: ReturnType<typeof setTimeout> | undefined;
+}
+
+function touchLruMap<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+/**
+ * Bounded per-session state container for daemon-singleton built-in core tools
+ * (`undo_edit`, `todo`, `bg_exec`, and `repl`). Enforces cross-session LRU caps
+ * and exposes `clearSession(sessionId)` for `session.deleted` cleanup.
+ */
+export class CoreToolSessionState {
+  readonly undoStacks = new Map<string, UndoEntry[]>();
+  readonly todoLists = new Map<string, TodoItem[]>();
+  readonly bgProcesses = new Map<string, BackgroundProcessRecord>();
+  readonly replHistory: ReplHistoryStore;
+  readonly maxSessions: number;
+  readonly maxExitedBgGlobal: number;
+
+  constructor(options?: {
+    readonly maxSessions?: number | undefined;
+    readonly maxExitedBgGlobal?: number | undefined;
+  }) {
+    this.maxSessions = Math.max(1, Math.floor(options?.maxSessions ?? MAX_CORE_TOOL_STATE_SESSIONS));
+    this.maxExitedBgGlobal = Math.max(1, Math.floor(options?.maxExitedBgGlobal ?? MAX_RETAINED_EXITED_BG_PROCESSES_GLOBAL));
+    this.replHistory = new ReplHistoryStore(this.maxSessions);
+  }
+
+  evictExitedBgProcesses(sessionId?: string): void {
+    if (sessionId !== undefined) {
+      const sessionExited = [...this.bgProcesses.values()].filter((p) => p.sessionId === sessionId && p.exitCode !== null);
+      if (sessionExited.length > MAX_RETAINED_EXITED_BG_PROCESSES_PER_SESSION) {
+        sessionExited.sort((a, b) => a.startedAt - b.startedAt);
+        for (const old of sessionExited.slice(0, sessionExited.length - MAX_RETAINED_EXITED_BG_PROCESSES_PER_SESSION)) {
+          this.bgProcesses.delete(old.id);
+        }
+      }
+    }
+    const allExited = [...this.bgProcesses.values()].filter((p) => p.exitCode !== null);
+    if (allExited.length > this.maxExitedBgGlobal) {
+      allExited.sort((a, b) => a.startedAt - b.startedAt);
+      for (const old of allExited.slice(0, allExited.length - this.maxExitedBgGlobal)) {
+        this.bgProcesses.delete(old.id);
+      }
+    }
+  }
+
+  clearSession(sessionId: string): void {
+    this.undoStacks.delete(sessionId);
+    this.todoLists.delete(sessionId);
+    this.replHistory.clearSession(sessionId);
+    for (const [id, rec] of [...this.bgProcesses.entries()]) {
+      if (rec.sessionId !== sessionId) continue;
+      if (rec.exitCode === null) {
+        terminateBgProcess(rec);
+      } else {
+        this.bgProcesses.delete(id);
+        activeBgProcessesGlobal.delete(rec);
+      }
+    }
+  }
+
+  clearAll(): void {
+    this.undoStacks.clear();
+    this.todoLists.clear();
+    this.replHistory.clear();
+    for (const [id, rec] of [...this.bgProcesses.entries()]) {
+      if (rec.exitCode === null) {
+        terminateBgProcess(rec);
+      } else {
+        this.bgProcesses.delete(id);
+        activeBgProcessesGlobal.delete(rec);
+      }
+    }
+  }
 }
 
 const activeBgProcessesGlobal = new Set<BackgroundProcessRecord>();
@@ -720,6 +804,7 @@ export function createBuiltinCoreTools(options?: {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly onDelegate?: ((req: DelegateToolRequest) => Promise<DelegateToolResponse>) | undefined;
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
+  readonly sessionState?: CoreToolSessionState | undefined;
 }): CoreToolDefinition[] {
   const env = options?.env ?? process.env;
   const secretResolver = options?.secretResolver;
@@ -743,9 +828,10 @@ export function createBuiltinCoreTools(options?: {
     return sanitizeSecretCandidate(env[key]);
   };
 
-  const undoStacks = new Map<string, UndoEntry[]>();
-  const todoLists = new Map<string, TodoItem[]>();
-  const bgProcesses = new Map<string, BackgroundProcessRecord>();
+  const sessionState = options?.sessionState ?? new CoreToolSessionState();
+  const undoStacks = sessionState.undoStacks;
+  const todoLists = sessionState.todoLists;
+  const bgProcesses = sessionState.bgProcesses;
 
   interface FileIdentity {
     readonly dev: number;
@@ -883,7 +969,7 @@ export function createBuiltinCoreTools(options?: {
     }
     stack.push({ path: absPath, previousContent: prev, savedAt: Date.now() });
     if (stack.length > MAX_UNDO_PER_SESSION) stack.shift();
-    undoStacks.set(sessionId, stack);
+    touchLruMap(undoStacks, sessionId, stack, sessionState.maxSessions);
   };
 
   const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
@@ -1258,6 +1344,7 @@ export function createBuiltinCoreTools(options?: {
         {
           judgmentPort: ctx.judgmentPort,
           secretValues: ctx.secretValuesProvider?.(),
+          signal: ctx.signal,
         },
       );
       if (computed.status !== 'applied' || computed.updatedContent === undefined) {
@@ -1397,6 +1484,7 @@ export function createBuiltinCoreTools(options?: {
       }
       if (entry.previousContent === null) {
         stack.splice(idx, 1);
+        if (stack.length === 0) undoStacks.delete(ctx.sessionId);
         return { ok: false, output: '', error: `File ${rel} did not exist before write; delete manually if desired.` };
       }
       const written = writeRegularFileSafely(ctx.workspaceRoot, entry.path, entry.previousContent, {
@@ -1407,6 +1495,7 @@ export function createBuiltinCoreTools(options?: {
         return { ok: false, output: '', error: written.error };
       }
       stack.splice(idx, 1);
+      if (stack.length === 0) undoStacks.delete(ctx.sessionId);
       return { ok: true, output: `Restored previous content of ${rel}`, summary: rel };
     },
   };
@@ -2035,15 +2124,23 @@ export function createBuiltinCoreTools(options?: {
       return { label: input.action === 'set' ? `Updating plan (${input.items?.length ?? 0} items)` : 'Reading work plan' };
     },
     async execute(input, ctx) {
+      const extraSecrets = ctx.secretValuesProvider?.();
       if (input.action === 'set') {
         const items: TodoItem[] = (input.items ?? []).map((it, idx) => ({
           id: it.id?.trim() || `t_${idx + 1}`,
-          text: redactLocalText(it.text.trim()),
+          text: redactLocalText(it.text.trim(), extraSecrets),
           status: it.status,
         }));
-        todoLists.set(ctx.sessionId, items);
+        if (items.length === 0) {
+          todoLists.delete(ctx.sessionId);
+        } else {
+          touchLruMap(todoLists, ctx.sessionId, items, sessionState.maxSessions);
+        }
       }
       const list = todoLists.get(ctx.sessionId) ?? [];
+      if (list.length > 0) {
+        touchLruMap(todoLists, ctx.sessionId, list, sessionState.maxSessions);
+      }
       const formatted = list.map((it) => `[${it.status === 'done' ? 'x' : it.status === 'in_progress' ? '~' : ' '}] ${it.id}: ${it.text}`).join('\n');
       return { ok: true, output: formatted || '(empty work plan)', summary: `${list.length} items` };
     },
@@ -2176,14 +2273,7 @@ export function createBuiltinCoreTools(options?: {
       const cmd = input.command?.trim();
       if (!cmd) return { ok: false, output: '', error: 'command is required when action="start"' };
       const evictExitedForSession = (sessionId: string): void => {
-        const exited = [...bgProcesses.values()].filter((p) => p.sessionId === sessionId && p.exitCode !== null);
-        const maxRetainedExited = 16;
-        if (exited.length > maxRetainedExited) {
-          exited.sort((a, b) => a.startedAt - b.startedAt);
-          for (const old of exited.slice(0, exited.length - maxRetainedExited)) {
-            bgProcesses.delete(old.id);
-          }
-        }
+        sessionState.evictExitedBgProcesses(sessionId);
       };
       evictExitedForSession(ctx.sessionId);
       const runningCount = [...bgProcesses.values()].filter((p) => p.sessionId === ctx.sessionId && p.exitCode === null).length;
@@ -2401,7 +2491,7 @@ export function createBuiltinCoreTools(options?: {
     todoTool as CoreToolDefinition,
     artifactsTool as CoreToolDefinition,
     bgExecTool as CoreToolDefinition,
-    createReplTool(),
+    createReplTool(sessionState.replHistory),
     delegateTool as CoreToolDefinition,
     delegateWaitTool as CoreToolDefinition,
   ];
@@ -2469,6 +2559,7 @@ export class ToolRegistry {
     options?: {
       readonly judgmentPort?: JudgmentPort | undefined;
       readonly secretValues?: readonly string[] | undefined;
+      readonly signal?: AbortSignal | undefined;
     },
   ): Promise<AutoRepairResult> {
     const tool = this.tools.get(name);

@@ -1,6 +1,7 @@
 import {
   safeGetSessionStorage,
   safeRemoveSessionStorage,
+  safeSetSessionStorage,
 } from './safe-browser.ts';
 
 export interface DaemonDiscoveryInfo {
@@ -237,20 +238,21 @@ export async function resolveDaemonConnection(opts?: {
     }
   }
 
+  // Scrub any legacy persisted bearer token immediately: raw long-lived daemon bearer
+  // tokens must never live in plaintext sessionStorage (same-origin uses HttpOnly `gv_session`
+  // cookies; cross-origin keeps tokens strictly in closure memory inside `GoodVibesClient`).
+  safeRemoveSessionStorage('gv_ws_token');
   const storedWs = safeGetSessionStorage('gv_ws_url');
-  const storedToken = safeGetSessionStorage('gv_ws_token') ?? undefined;
   if (storedWs) {
     const validated = validateDaemonWsUrl(storedWs);
     if (validated.ok) {
       return {
         wsUrl: validated.wsUrl,
-        token: storedToken,
         ...(blockedExternalWs ? { blockedExternalWs } : {}),
       };
     }
     // Clear corrupt/invalid persisted URL so reload recovery is never wedged
     safeRemoveSessionStorage('gv_ws_url');
-    safeRemoveSessionStorage('gv_ws_token');
     safeRemoveSessionStorage('gv_env_id');
     safeRemoveSessionStorage('gv_env_label');
   }
@@ -315,6 +317,16 @@ export function isLoopbackBrowserOrigin(): boolean {
   return isLoopbackHostName(loc.hostname);
 }
 
+export type LocalLoopbackBootstrapStatus = 'ok' | 'stale-nonce' | 'unreachable' | 'ineligible';
+
+export interface LocalLoopbackBootstrapResult {
+  readonly ok: boolean;
+  readonly status: LocalLoopbackBootstrapStatus;
+}
+
+const LOCAL_REAUTH_RELOAD_KEY = 'gv_local_reauth_reload_at';
+const LOCAL_REAUTH_RELOAD_COOLDOWN_MS = 15_000;
+
 export function readLocalBootstrapNonce(): string | null {
   if (typeof document === 'undefined') return null;
   const raw = document
@@ -324,28 +336,174 @@ export function readLocalBootstrapNonce(): string | null {
   return raw && raw.length > 0 ? raw : null;
 }
 
+/** Extract `<meta name="gv-local-bootstrap" content="...">` from live server HTML. */
+export function extractLocalBootstrapNonceFromHtml(html: string): string | null {
+  const metaTagRe = /<meta\b[^>]*>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = metaTagRe.exec(html)) !== null) {
+    const tag = match[0];
+    const nameMatch = /\bname\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+    const nameVal = (nameMatch?.[1] ?? nameMatch?.[2] ?? nameMatch?.[3] ?? '').trim().toLowerCase();
+    if (nameVal !== 'gv-local-bootstrap') continue;
+    const contentMatch = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+    const contentVal = (contentMatch?.[1] ?? contentMatch?.[2] ?? contentMatch?.[3] ?? '').trim();
+    if (contentVal.length > 0) return contentVal;
+  }
+  return null;
+}
+
+function syncLocalBootstrapMeta(nonce: string): void {
+  if (typeof document === 'undefined') return;
+  try {
+    const existing = document.querySelector?.('meta[name="gv-local-bootstrap"]');
+    if (existing && typeof existing.setAttribute === 'function') {
+      existing.setAttribute('content', nonce);
+      return;
+    }
+    if (document.head && typeof document.createElement === 'function') {
+      const meta = document.createElement('meta');
+      meta.setAttribute('name', 'gv-local-bootstrap');
+      meta.setAttribute('content', nonce);
+      document.head.appendChild(meta);
+    }
+  } catch {
+    // Non-DOM or read-only test stub
+  }
+}
+
+export async function fetchFreshLocalBootstrapNonce(signal?: AbortSignal): Promise<
+  | { readonly status: 'fresh'; readonly nonce: string }
+  | { readonly status: 'missing' }
+  | { readonly status: 'unreachable' }
+> {
+  if (!isLoopbackBrowserOrigin() || signal?.aborted) {
+    return { status: 'unreachable' };
+  }
+  try {
+    const basePath = getAppBasePath();
+    const resp = await fetch(`${basePath}/`, {
+      method: 'GET',
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: { accept: 'text/html' },
+      ...(signal ? { signal } : {}),
+    });
+    if (!resp.ok) {
+      return { status: 'unreachable' };
+    }
+    const html = await resp.text();
+    const nonce = extractLocalBootstrapNonceFromHtml(html);
+    if (!nonce) {
+      return { status: 'missing' };
+    }
+    syncLocalBootstrapMeta(nonce);
+    return { status: 'fresh', nonce };
+  } catch {
+    return { status: 'unreachable' };
+  }
+}
+
 /**
  * Establish a same-origin HttpOnly owner session cookie when opened directly on the
  * local loopback daemon (e.g. `http://127.0.0.1:4878`), so local browsers connect
- * immediately with zero manual token copying.
+ * immediately with zero manual token copying and recover cleanly after daemon restarts.
+ *
+ * Distinguishes `'stale-nonce'` (daemon reachable, but current DOM `<meta>` nonce is stale
+ * or absent and requires a fresh live server nonce / top-level document navigation) from
+ * `'unreachable'` (daemon down / network failure).
  */
+export async function bootstrapLocalLoopbackSessionDetailed(opts?: {
+  readonly signal?: AbortSignal | undefined;
+  readonly preferFreshNonce?: boolean | undefined;
+}): Promise<LocalLoopbackBootstrapResult> {
+  const signal = opts?.signal;
+  if (!isLoopbackBrowserOrigin() || signal?.aborted) {
+    return { ok: false, status: 'ineligible' };
+  }
+  const basePath = getAppBasePath();
+
+  const postLocalSession = async (nonce: string): Promise<'ok' | 'forbidden' | 'unreachable'> => {
+    try {
+      const resp = await fetch(`${basePath}/api/local-session`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'content-type': 'application/json',
+          'x-goodvibes-local-bootstrap': nonce,
+        },
+        body: '{}',
+        ...(signal ? { signal } : {}),
+      });
+      if (resp.ok) return 'ok';
+      if (resp.status === 403) return 'forbidden';
+      return 'unreachable';
+    } catch {
+      return 'unreachable';
+    }
+  };
+
+  let triedDomNonce: string | null = null;
+  if (!opts?.preferFreshNonce) {
+    const domNonce = readLocalBootstrapNonce();
+    if (domNonce) {
+      triedDomNonce = domNonce;
+      const attempt = await postLocalSession(domNonce);
+      if (attempt === 'ok') return { ok: true, status: 'ok' };
+      if (attempt === 'unreachable') return { ok: false, status: 'unreachable' };
+    }
+  }
+
+  if (signal?.aborted) {
+    return { ok: false, status: 'ineligible' };
+  }
+
+  // Fetch live server HTML (`GET /` with `cache: 'no-store'`) to obtain a fresh per-boot nonce
+  // instead of looping on a stale `<meta>` tag or nonce-less cached shell.
+  const fresh = await fetchFreshLocalBootstrapNonce(signal);
+  if (fresh.status === 'unreachable') {
+    return { ok: false, status: 'unreachable' };
+  }
+  if (fresh.status === 'fresh' && fresh.nonce !== triedDomNonce) {
+    const retry = await postLocalSession(fresh.nonce);
+    if (retry === 'ok') return { ok: true, status: 'ok' };
+    if (retry === 'unreachable') return { ok: false, status: 'unreachable' };
+    return { ok: false, status: 'stale-nonce' };
+  }
+  // Daemon responded 200 to `GET /`, so it IS reachable, but a top-level document navigation
+  // (`window.location.reload()`) is needed to receive the new boot's `<meta>` nonce.
+  return { ok: false, status: 'stale-nonce' };
+}
+
 export async function bootstrapLocalLoopbackSession(signal?: AbortSignal): Promise<boolean> {
-  if (!isLoopbackBrowserOrigin() || signal?.aborted) return false;
-  const bootstrapNonce = readLocalBootstrapNonce();
-  if (!bootstrapNonce) return false;
+  const result = await bootstrapLocalLoopbackSessionDetailed({ signal });
+  return result.ok;
+}
+
+export function clearLocalReauthReloadGuard(): void {
+  safeRemoveSessionStorage(LOCAL_REAUTH_RELOAD_KEY);
+}
+
+/**
+ * Perform a guarded top-level reload to acquire a fresh per-boot `<meta name="gv-local-bootstrap">`
+ * nonce after a local daemon restart. When `force` is false, enforces a 15s cooldown in
+ * `sessionStorage` so a daemon with `localSessionAutoLogin: false` can never cause a reload loop.
+ */
+export function triggerGuardedLocalReauthReload(opts?: { readonly force?: boolean | undefined }): boolean {
+  if (typeof window === 'undefined' || typeof window.location?.reload !== 'function') {
+    return false;
+  }
+  const now = Date.now();
+  if (!opts?.force) {
+    const prevRaw = safeGetSessionStorage(LOCAL_REAUTH_RELOAD_KEY);
+    const prevTs = prevRaw ? Number(prevRaw) : NaN;
+    if (Number.isFinite(prevTs) && now - prevTs < LOCAL_REAUTH_RELOAD_COOLDOWN_MS) {
+      return false;
+    }
+  }
+  safeSetSessionStorage(LOCAL_REAUTH_RELOAD_KEY, String(now));
   try {
-    const basePath = getAppBasePath();
-    const resp = await fetch(`${basePath}/api/local-session`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: {
-        'content-type': 'application/json',
-        'x-goodvibes-local-bootstrap': bootstrapNonce,
-      },
-      body: '{}',
-      ...(signal ? { signal } : {}),
-    });
-    return resp.ok;
+    window.location.reload();
+    return true;
   } catch {
     return false;
   }

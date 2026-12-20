@@ -355,6 +355,10 @@ describe('Section 10 kernel durability, outbox fencing, attachments, tree forks 
 
       const t1 = engine1.sendMessage(sess.id, 'First turn');
       expect(t1.queued).toBe(false);
+      // Mark Turn 1's run_turn outbox row as claimed in-flight under Boot 1's epoch so Boot 2's
+      // recoverInterruptedWork() treats it as an interrupted executing turn (not an unstarted pending turn).
+      sink1.db.query("UPDATE outbox SET status = 'running', owner_epoch = ? WHERE kind = 'run_turn' AND session_id = ?")
+        .run(sink1.getDiagnostics().runtimeEpoch, sess.id);
 
       const q2 = engine1.sendMessage(sess.id, 'Queued follow-up with files', { attachments: [att1, att2] });
       expect(q2.queued).toBe(true);

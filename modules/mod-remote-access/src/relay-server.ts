@@ -932,6 +932,21 @@ export class RelayServer {
         this.sendError(socket, 'daemon-offline', `Daemon "${frame.rid}" is not connected`);
         return;
       }
+      if (daemon.pendingControlFrames.length > 0) {
+        this.flushDaemonControlFrames(daemon);
+        if (this.socketRole.get(socket) !== 'unknown') return;
+        if (this.daemons.get(frame.rid) !== daemon) {
+          this.sendError(socket, 'daemon-offline', `Daemon "${frame.rid}" is not connected`);
+          return;
+        }
+        if (daemon.pendingControlFrames.length > 0) {
+          // Refuse new pipe-open while earlier control frames (e.g. pipe-close) remain queued on
+          // a backpressured daemon socket so pipe-open can never overtake pipe-close on the wire.
+          this.sendError(socket, 'capacity', 'Daemon control channel is backpressured; retry shortly');
+          this.evictSocket(socket, 1013, 'daemon-backpressured');
+          return;
+        }
+      }
       const addr = this.socketAddress.get(socket) ?? socket.remoteAddress ?? 'unknown';
       if (
         this.countPipesForIpOnDaemon(addr, frame.rid) >= this.maxPipesPerIpPerDaemon
@@ -986,7 +1001,15 @@ export class RelayServer {
           this.socketRole.set(socket, 'unknown');
           this.socketAttachedAt.set(socket, this.nowFn());
         }
-        this.sendError(socket, 'daemon-offline', `Daemon "${frame.rid}" is not connected`);
+        const buffered = daemon.socket.getBufferedAmount?.() ?? 0;
+        if (buffered === 0 || !daemon.socket.onDrain) {
+          if (this.daemons.get(frame.rid) === daemon) {
+            this.evictSocket(daemon.socket, 1011, 'daemon-control-delivery-failed');
+          }
+          this.sendError(socket, 'daemon-offline', `Daemon "${frame.rid}" is not connected`);
+        } else {
+          this.sendError(socket, 'capacity', 'Daemon control channel is backpressured; retry shortly');
+        }
         return;
       }
       // Verify pipe slot and client socket were not synchronously torn down during pipe-open dispatch
@@ -1679,6 +1702,11 @@ export class RelayDaemonRegistration {
       return;
     }
     if (this.socket !== activeSocket || this.pipes.get(pipe.pipeId) !== pipe) return;
+
+    if (plaintext.byteLength > DEFAULT_MAX_TUNNEL_MESSAGE_BYTES) {
+      this.closePipeInstance(pipe, 'too-large');
+      return;
+    }
 
     let tunnelMsg: RelayTunnelMessage;
     try {
@@ -2540,6 +2568,7 @@ function dialSinglePinnedTlsRelayWebSocket(
     let upgradeDone = false;
     const upgradeChunks: Buffer[] = [];
     let upgradeBytes = 0;
+    let upgradeTail: Buffer = Buffer.alloc(0);
     const rxQueue = new ChunkedByteBuffer();
     let fragOpcode: number | null = null;
     const fragChunks: Buffer[] = [];
@@ -2591,6 +2620,7 @@ function dialSinglePinnedTlsRelayWebSocket(
     const clearRxBuffers = (): void => {
       upgradeChunks.length = 0;
       upgradeBytes = 0;
+      upgradeTail = Buffer.alloc(0);
       rxQueue.clear();
       fragOpcode = null;
       fragChunks.length = 0;
@@ -2906,17 +2936,16 @@ function dialSinglePinnedTlsRelayWebSocket(
     tlsSocket.on('data', (chunk: Buffer) => {
       if (!upgradeDone) {
         if (chunk.byteLength > 0) {
-          // Check for CRLFCRLF boundary across previous tail (up to 3 bytes) + incoming chunk
-          // to avoid O(N^2) Buffer.concat while upgrade headers trickle in.
-          const prevChunk = upgradeChunks.length > 0 ? upgradeChunks[upgradeChunks.length - 1] : undefined;
+          // Check for CRLFCRLF boundary across the rolling <=3-byte tail accumulated from ALL
+          // prior chunks + the first <=3 bytes of the incoming chunk, handling 3+ chunk splits
+          // (e.g. "\r\n", "\r", "\n") in O(N) time without O(N^2) Buffer.concat.
           let foundHeaderEnd = false;
           if (chunk.indexOf('\r\n\r\n') !== -1) {
             foundHeaderEnd = true;
-          } else if (prevChunk) {
-            const tailLen = Math.min(3, prevChunk.byteLength);
+          } else if (upgradeTail.byteLength > 0) {
             const headLen = Math.min(3, chunk.byteLength);
             const bridge = Buffer.concat([
-              prevChunk.subarray(prevChunk.byteLength - tailLen),
+              upgradeTail,
               chunk.subarray(0, headLen),
             ]);
             if (bridge.indexOf('\r\n\r\n') !== -1) {
@@ -2928,6 +2957,15 @@ function dialSinglePinnedTlsRelayWebSocket(
           if (!foundHeaderEnd) {
             if (upgradeBytes > MAX_TLS_WS_UPGRADE_HEADER_BYTES) {
               failConnect(new Error(`WebSocket upgrade response headers too large for ${safeDisplayUrl}`));
+              return;
+            }
+            if (chunk.byteLength >= 3) {
+              upgradeTail = Buffer.from(chunk.subarray(chunk.byteLength - 3));
+            } else {
+              const combinedTail = Buffer.concat([upgradeTail, chunk]);
+              upgradeTail = combinedTail.byteLength > 3
+                ? Buffer.from(combinedTail.subarray(combinedTail.byteLength - 3))
+                : combinedTail;
             }
             return;
           }
@@ -2939,6 +2977,7 @@ function dialSinglePinnedTlsRelayWebSocket(
           : Buffer.concat(upgradeChunks, upgradeBytes);
         upgradeChunks.length = 0;
         upgradeBytes = 0;
+        upgradeTail = Buffer.alloc(0);
         const sepIdx = combinedUpgrade.indexOf('\r\n\r\n');
         if (sepIdx === -1 || sepIdx > MAX_TLS_WS_UPGRADE_HEADER_BYTES) {
           failConnect(new Error(`WebSocket upgrade response headers too large for ${safeDisplayUrl}`));

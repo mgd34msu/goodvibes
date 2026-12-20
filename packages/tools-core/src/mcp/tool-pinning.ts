@@ -127,8 +127,21 @@ export function canonicalToolSchemaHash(tool: PinnableMcpTool): string {
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
+export function canonicalizeMcpPinEndpoint(endpoint: string): string {
+  const trimmed = endpoint.trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      return new URL(trimmed).toString();
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
 export function pinServerKey(serverName: string, endpoint: string): string {
-  return `${serverName}::${endpoint}`;
+  return `${serverName}::${canonicalizeMcpPinEndpoint(endpoint)}`;
 }
 
 export function formatMcpToolName(serverId: string, toolName: string): string {
@@ -149,7 +162,7 @@ export function resolveMcpPinEndpoint(params: {
     return `stdio:${(params.command ?? []).join(' ')}`;
   }
   if (params.url && params.url.trim().length > 0) {
-    return params.url;
+    return canonicalizeMcpPinEndpoint(params.url);
   }
   if (params.command && params.command.length > 0) {
     return `stdio:${params.command.join(' ')}`;
@@ -246,7 +259,8 @@ export class McpToolPinStore {
 
     return withExclusivePinLockSync(`${this.filePath}.lock`, () => {
       const data = this.load();
-      const existing = data.servers.get(key);
+      const rawKey = `${serverName}::${endpoint}`;
+      const existing = data.servers.get(key) ?? (rawKey !== key ? data.servers.get(rawKey) : undefined);
       if (!existing) {
         data.servers.set(key, { updatedAt: new Date().toISOString(), tools: currentHashes });
         this.save(data);

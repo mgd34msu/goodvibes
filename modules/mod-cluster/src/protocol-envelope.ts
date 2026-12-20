@@ -43,8 +43,7 @@ function isValidEnvelopeSenderId(value: unknown): value is string {
     trimmed.length <= 256 &&
     value === trimmed &&
     trimmed !== '*' &&
-    !trimmed.startsWith('*@') &&
-    !trimmed.startsWith('@') &&
+    !trimmed.includes('@') &&
     !ENVELOPE_PROTOTYPE_KEYS.has(trimmed) &&
     !ENVELOPE_PROTOTYPE_KEYS.has(trimmed.toLowerCase())
   );

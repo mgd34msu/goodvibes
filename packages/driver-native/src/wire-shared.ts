@@ -398,12 +398,69 @@ export function parseProviderModel(
   return { bareModel: trimmed };
 }
 
+export interface LocalEnvEndpointSpec {
+  readonly id: string;
+  readonly displayName: string;
+  readonly baseUrl: string;
+}
+
+/**
+ * Parse `GOODVIBES_LOCAL_ENDPOINTS` (comma-separated OpenAI-compatible base URLs) into
+ * deterministic, colon-free provider IDs (`local-endpoint-<host-port>`) shared by both
+ * `ModelCatalogService` discovery and runtime endpoint resolution.
+ */
+export function parseLocalEnvEndpoints(
+  env: Readonly<Record<string, string | undefined>>,
+): readonly LocalEnvEndpointSpec[] {
+  const rawList = Object.hasOwn(env, 'GOODVIBES_LOCAL_ENDPOINTS')
+    ? env['GOODVIBES_LOCAL_ENDPOINTS']?.trim()
+    : undefined;
+  if (!rawList) return [];
+  const out: LocalEnvEndpointSpec[] = [];
+  const seenIds = new Set<string>();
+  const seenUrls = new Set<string>();
+  let fallbackIdx = 0;
+  for (const entry of rawList.split(',').map((s) => s.trim()).filter(Boolean)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(entry);
+    } catch {
+      continue;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+    const normUrl = entry.replace(/\/+$/, '');
+    const normUrlKey = normUrl.toLowerCase();
+    if (seenUrls.has(normUrlKey)) continue;
+    seenUrls.add(normUrlKey);
+    const slug = parsed.host
+      .toLowerCase()
+      .replace(/[^a-z0-9.-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    const baseId = slug ? `local-endpoint-${slug}` : `local-endpoint-${++fallbackIdx}`;
+    let id = baseId;
+    let suffix = 2;
+    while (seenIds.has(id)) {
+      id = `${baseId}-${suffix}`;
+      suffix += 1;
+    }
+    seenIds.add(id);
+    out.push({
+      id,
+      displayName: `Local (${parsed.host})`,
+      baseUrl: normUrl,
+    });
+  }
+  return out;
+}
+
 export function defaultResolveEndpoint(
   model: string,
   env: Readonly<Record<string, string | undefined>>,
   secretResolver?: (k: string) => string | undefined,
 ): NativeProviderEndpoint | undefined {
-  const { provider: prefix } = parseProviderModel(model);
+  const localEnvEndpoints = parseLocalEnvEndpoints(env);
+  const localEnvIds = localEnvEndpoints.length > 0 ? new Set(localEnvEndpoints.map((e) => e.id)) : undefined;
+  const { provider: prefix } = parseProviderModel(model, localEnvIds);
 
   if (prefix) {
     const spec = BUILTIN_PROVIDER_MAP.get(prefix);
@@ -428,6 +485,10 @@ export function defaultResolveEndpoint(
                     ? 'openai'
                     : 'custom';
       return { kind, baseUrl, apiKey };
+    }
+    const localEnvEp = localEnvEndpoints.find((e) => e.id === prefix);
+    if (localEnvEp) {
+      return { kind: 'custom', baseUrl: localEnvEp.baseUrl, apiKey: 'local' };
     }
     // Fail closed on unknown explicit provider prefixes instead of silently routing to OpenAI
     return undefined;
@@ -464,7 +525,9 @@ export async function defaultResolveEndpointAsync(
   secretResolverAsync?: (k: string) => Promise<string | undefined>,
   secretResolver?: (k: string) => string | undefined,
 ): Promise<NativeProviderEndpoint | undefined> {
-  const { provider: prefix } = parseProviderModel(model);
+  const localEnvEndpoints = parseLocalEnvEndpoints(env);
+  const localEnvIds = localEnvEndpoints.length > 0 ? new Set(localEnvEndpoints.map((e) => e.id)) : undefined;
+  const { provider: prefix } = parseProviderModel(model, localEnvIds);
 
   if (prefix) {
     const spec = BUILTIN_PROVIDER_MAP.get(prefix);
@@ -489,6 +552,10 @@ export async function defaultResolveEndpointAsync(
                     ? 'openai'
                     : 'custom';
       return { kind, baseUrl, apiKey };
+    }
+    const localEnvEp = localEnvEndpoints.find((e) => e.id === prefix);
+    if (localEnvEp) {
+      return { kind: 'custom', baseUrl: localEnvEp.baseUrl, apiKey: 'local' };
     }
     // Fail closed on unknown explicit provider prefixes instead of silently routing to OpenAI
     return undefined;
@@ -586,11 +653,95 @@ export async function readSseLines(
       return false;
     }
   };
+  // Incremental O(line.length) JSON brace/bracket depth tracker so blank-line-free
+  // speculative JSON flushing never degrades to quadratic O(N^2) join+JSON.parse on
+  // multi-line `data:` streams.
+  let jsonStarted = false;
+  let jsonInvalid = false;
+  let jsonDepth = 0;
+  let jsonInString = false;
+  let jsonEscaped = false;
+  let jsonBalancedAtRoot = false;
+
+  const resetJsonScan = (): void => {
+    jsonStarted = false;
+    jsonInvalid = false;
+    jsonDepth = 0;
+    jsonInString = false;
+    jsonEscaped = false;
+    jsonBalancedAtRoot = false;
+  };
+
+  const scanJsonLine = (val: string, isContinuationLine: boolean): void => {
+    if (jsonInvalid) return;
+    if (isContinuationLine) {
+      if (jsonInString) {
+        // Raw unescaped newline inside a JSON string literal is invalid JSON
+        jsonInvalid = true;
+        jsonBalancedAtRoot = false;
+        return;
+      }
+      jsonEscaped = false;
+    }
+    for (let i = 0; i < val.length; i += 1) {
+      const ch = val[i]!;
+      if (jsonInString) {
+        if (jsonEscaped) {
+          jsonEscaped = false;
+        } else if (ch === '\\') {
+          jsonEscaped = true;
+        } else if (ch === '"') {
+          jsonInString = false;
+        }
+        continue;
+      }
+      if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') continue;
+      if (jsonBalancedAtRoot) {
+        jsonInvalid = true;
+        jsonBalancedAtRoot = false;
+        return;
+      }
+      if (!jsonStarted) {
+        if (ch === '{' || ch === '[') {
+          jsonStarted = true;
+          jsonDepth = 1;
+        } else {
+          jsonInvalid = true;
+          return;
+        }
+      } else if (ch === '"') {
+        jsonInString = true;
+      } else if (ch === '{' || ch === '[') {
+        jsonDepth += 1;
+      } else if (ch === '}' || ch === ']') {
+        jsonDepth -= 1;
+        if (jsonDepth === 0) {
+          jsonBalancedAtRoot = true;
+        } else if (jsonDepth < 0) {
+          jsonInvalid = true;
+          return;
+        }
+      }
+    }
+  };
+
+  const maybeFlushCompleteJson = (): void => {
+    if (dataLines.length === 0 || !jsonBalancedAtRoot || jsonInvalid) return;
+    if (isCompleteJsonPayload(dataLines.join('\n'))) {
+      flushEvent();
+    } else {
+      // Once root depth reached 0 and failed JSON.parse, no trailing lines can make it valid JSON.
+      jsonInvalid = true;
+      jsonBalancedAtRoot = false;
+    }
+  };
+
   const flushEvent = (): void => {
     if (dataLines.length === 0) return;
     const snapshot = [...dataLines];
     dataLines.length = 0;
     dataBytes = 0;
+    resetJsonScan();
     const payload = snapshot.join('\n').trim();
     if (!payload) return;
     if (payload === '[DONE]') {
@@ -628,9 +779,7 @@ export async function readSseLines(
       return;
     }
     if (line.startsWith('event:')) {
-      if (dataLines.length > 0 && isCompleteJsonPayload(dataLines.join('\n'))) {
-        flushEvent();
-      }
+      maybeFlushCompleteJson();
       return;
     }
     if (line.startsWith('data:')) {
@@ -640,14 +789,14 @@ export async function readSseLines(
         sawDone = true;
         return;
       }
-      if (dataLines.length > 0 && isCompleteJsonPayload(dataLines.join('\n'))) {
-        flushEvent();
-      }
+      maybeFlushCompleteJson();
       dataBytes += val.length + 1;
       if (dataBytes > MAX_SSE_BUFFER_BYTES) {
         throw new Error(`Provider SSE event exceeded ${MAX_SSE_BUFFER_BYTES} byte buffer cap`);
       }
+      const isContinuation = dataLines.length > 0;
       dataLines.push(val);
+      scanJsonLine(val, isContinuation);
     }
   };
   try {
@@ -726,8 +875,13 @@ export async function classifyResponseStream(resp: Response): Promise<{
   const decoder = new TextDecoder();
   let prefixText = '';
   let done = false;
+  const MAX_DEFAULT_SNIFF_CHARS = 256;
+  const MAX_COMMENT_SNIFF_CHARS = 8_192;
   try {
-    while (!done && prefixText.length < 256) {
+    while (!done) {
+      const trimmedBefore = prefixText.replace(/^\uFEFF/, '').trimStart();
+      const sniffCap = trimmedBefore.startsWith(':') ? MAX_COMMENT_SNIFF_CHARS : MAX_DEFAULT_SNIFF_CHARS;
+      if (prefixText.length >= sniffCap) break;
       const { value, done: chunkDone } = await reader.read();
       if (chunkDone) {
         done = true;

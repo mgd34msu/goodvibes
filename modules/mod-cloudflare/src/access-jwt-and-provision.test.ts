@@ -600,9 +600,25 @@ describe('mod-cloudflare', () => {
       expect(mutatedPaths.some((p) => p.includes('/dns_records'))).toBe(false);
       expect(mutatedPaths.some((p) => p.includes('/access/apps'))).toBe(false);
 
-      // Also verify foreign DNS CNAME protection directly when zeroTrustAccess is off:
+      // Re-provisioning on the SAME Access-attempted account with zeroTrustAccess=false MUST fail closed
+      await expect(
+        mgr.provision({
+          accountId: 'acc_for',
+          zoneName: 'goodvibes.dev',
+          daemonHostname: 'daemon.goodvibes.dev',
+          tunnelName: 'gv-daemon',
+          tunnelServiceUrl: 'http://127.0.0.1:4321',
+          components: { zeroTrustTunnel: true, dns: true, zeroTrustAccess: false },
+        }),
+      ).rejects.toMatchObject({ code: 'CLOUDFLARE_ACCESS_NOT_READY', status: 409 });
+
+      // Also verify foreign DNS CNAME protection directly on a fresh manager when zeroTrustAccess is off:
       // conflicting foreign CNAME must NOT silently return ok=true / enabled=true and must revert tunnel ingress
-      const dnsOnly = await mgr.provision({
+      const dnsOnlyMgr = new CloudflareControlPlaneManager({
+        fetchImpl: mockFetch,
+        env: { CLOUDFLARE_API_TOKEN: 'cf_for_tok_123456' },
+      });
+      const dnsOnly = await dnsOnlyMgr.provision({
         accountId: 'acc_for',
         zoneName: 'goodvibes.dev',
         daemonHostname: 'daemon.goodvibes.dev',
@@ -611,12 +627,13 @@ describe('mod-cloudflare', () => {
         components: { zeroTrustTunnel: true, dns: true, zeroTrustAccess: false },
       });
       expect(dnsOnly.ok).toBe(false);
-      expect(mgr.state.readConfig().enabled).toBe(false);
+      expect(dnsOnlyMgr.state.readConfig().enabled).toBe(false);
       expect(dnsOnly.dnsRecords).toEqual([]);
       expect(dnsOnly.steps.some((s) => s.name === 'dns-daemon-cname' && s.status === 'warning')).toBe(true);
       expect(dnsOnly.steps.some((s) => s.name === 'zero-trust-tunnel-config-revert' && s.status === 'ok')).toBe(true);
       expect(mutatedPaths.some((p) => p.includes('/dns_records'))).toBe(false);
 
+      await dnsOnlyMgr.dispose();
       await mgr.dispose();
     });
 

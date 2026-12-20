@@ -362,6 +362,9 @@ export function PlacesView(props: {
 
   useEffect(() => {
     setConfirmAction(null);
+    if (tab !== 'secrets') {
+      setSecVal('');
+    }
     if (tab !== 'remote') {
       clearPairingSecret();
       clearMintedRelaySecret();
@@ -787,8 +790,10 @@ export function PlacesView(props: {
                     } catch (err) {
                       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                     } finally {
-                      mintingPairingRef.current = false;
-                      if (isCurrentHost(reqClient, reqHostGen)) setMintingPairing(false);
+                      if (isCurrentHost(reqClient, reqHostGen)) {
+                        mintingPairingRef.current = false;
+                        setMintingPairing(false);
+                      }
                     }
                   }}
                 >
@@ -850,8 +855,10 @@ export function PlacesView(props: {
                       } catch (err) {
                         if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                       } finally {
-                        pushBusyRef.current = false;
-                        if (isCurrentHost(reqClient, reqHostGen)) setPushBusy(false);
+                        if (isCurrentHost(reqClient, reqHostGen)) {
+                          pushBusyRef.current = false;
+                          setPushBusy(false);
+                        }
                       }
                     }}
                   >
@@ -873,8 +880,10 @@ export function PlacesView(props: {
                       } catch (err) {
                         if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                       } finally {
-                        pushBusyRef.current = false;
-                        if (isCurrentHost(reqClient, reqHostGen)) setPushBusy(false);
+                        if (isCurrentHost(reqClient, reqHostGen)) {
+                          pushBusyRef.current = false;
+                          setPushBusy(false);
+                        }
                       }
                     }}
                   >
@@ -896,8 +905,10 @@ export function PlacesView(props: {
                       } catch (err) {
                         if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                       } finally {
-                        pushBusyRef.current = false;
-                        if (isCurrentHost(reqClient, reqHostGen)) setPushBusy(false);
+                        if (isCurrentHost(reqClient, reqHostGen)) {
+                          pushBusyRef.current = false;
+                          setPushBusy(false);
+                        }
                       }
                     }}
                   >
@@ -1038,8 +1049,10 @@ export function PlacesView(props: {
                     } catch (err) {
                       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                     } finally {
-                      mintingRelayRef.current = false;
-                      if (isCurrentHost(reqClient, reqHostGen)) setMintingRelay(false);
+                      if (isCurrentHost(reqClient, reqHostGen)) {
+                        mintingRelayRef.current = false;
+                        setMintingRelay(false);
+                      }
                     }
                   }}
                 >

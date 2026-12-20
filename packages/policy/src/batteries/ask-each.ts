@@ -94,21 +94,6 @@ export async function askEach<Items extends BatteryItems, const Item extends key
   for (const indexes of groups) {
     const single = indexes.length === 1;
     const keyOf = (item: string, index: number): string => (single ? item : eachKey(item, index));
-    const questions: Record<string, NoulQuestion> = {};
-    for (const index of indexes) {
-      for (const [item, spec] of specs) {
-        questions[keyOf(item, index)] = single
-          ? spec.question
-          : noul(
-              toJson({
-                question: spec.question.instructions ?? null,
-                [subjectKey]: subjects[index]!,
-              }) as EntryType,
-              spec.question.criteria ?? undefined,
-            );
-      }
-    }
-    const subject = subjects[indexes[0]!]!;
     const isPlainObj = (v: unknown): v is Record<string, unknown> =>
       v !== null && typeof v === 'object' && !Array.isArray(v);
     const hasSharedState = isPlainObj(state)
@@ -118,8 +103,41 @@ export async function askEach<Items extends BatteryItems, const Item extends key
         : typeof state === 'string'
           ? state.length > 0
           : state !== null && state !== undefined;
+
+    let subjectsKey = `${subjectKey}s`;
+    if (!single && isPlainObj(state) && Object.hasOwn(state, subjectsKey)) {
+      subjectsKey = `${subjectKey}_batch`;
+      let suffix = 1;
+      while (Object.hasOwn(state, subjectsKey)) {
+        subjectsKey = `${subjectKey}_batch_${String(suffix)}`;
+        suffix += 1;
+      }
+    }
+
+    // Keep all untrusted subject payloads strictly inside `state` (never inside `question.instructions`)
+    // so chat-model instruction hierarchy preserves untrusted content in `role: 'user'` and decision
+    // question logs remain static, deduplicatable, and free of raw external text.
+    const questions: Record<string, NoulQuestion> = {};
+    for (let pos = 0; pos < indexes.length; pos += 1) {
+      const index = indexes[pos]!;
+      for (const [item, spec] of specs) {
+        questions[keyOf(item, index)] = single
+          ? spec.question
+          : noul(
+              toJson({
+                question: spec.question.instructions ?? null,
+                [subjectKey]: `${subjectsKey}[${String(pos)}]`,
+              }) as EntryType,
+              spec.question.criteria ?? undefined,
+            );
+      }
+    }
+    const subject = subjects[indexes[0]!]!;
+    const batchSubjects = indexes.map((index) => subjects[index]!);
     const askedState: EntryType = !single
-      ? state
+      ? isPlainObj(state)
+        ? (toJson({ ...state, [subjectsKey]: batchSubjects }) as EntryType)
+        : (toJson({ ...(hasSharedState ? { state } : {}), [subjectsKey]: batchSubjects }) as EntryType)
       : !hasSharedState && subjectKey === 'subject'
         ? subject
         : isPlainObj(state)

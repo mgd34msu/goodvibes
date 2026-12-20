@@ -824,7 +824,7 @@ export class GitHubForgeService {
   }
 
   async commentOnPullRequest(input: { readonly owner: string; readonly repo: string; readonly number: number; readonly body: string }): Promise<{ readonly id: number; readonly url: string }> {
-    const num = assertPositiveInt(Math.floor(input.number), 'GitHub PR/issue number');
+    const num = assertPositiveInt(input.number, 'GitHub PR/issue number');
     const data = await this.requestJson<{ id: number; html_url: string }>(
       `/repos/${safeSlug(input.owner, 'owner')}/${safeSlug(input.repo, 'repo')}/issues/${num}/comments`,
       {
@@ -843,7 +843,7 @@ export class GitHubForgeService {
     readonly body: string;
     readonly event: 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT';
   }): Promise<{ readonly id: number; readonly state: string; readonly url: string }> {
-    const num = assertPositiveInt(Math.floor(input.number), 'GitHub PR number');
+    const num = assertPositiveInt(input.number, 'GitHub PR number');
     const data = await this.requestJson<{ id: number; state?: string; html_url?: string }>(
       `/repos/${safeSlug(input.owner, 'owner')}/${safeSlug(input.repo, 'repo')}/pulls/${num}/reviews`,
       {
@@ -881,7 +881,7 @@ export class GitHubForgeService {
       }
       sinceIso = d.toISOString();
     }
-    const num = assertPositiveInt(Math.floor(input.number), 'GitHub PR/issue number');
+    const num = assertPositiveInt(input.number, 'GitHub PR/issue number');
     const owner = safeSlug(input.owner, 'owner');
     const repo = safeSlug(input.repo, 'repo');
     let nextPath: string | null = input.kind === 'pr-review'

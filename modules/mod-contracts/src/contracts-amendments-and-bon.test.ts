@@ -2822,4 +2822,285 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       db.close();
     }
   });
+
+  test('enforces worktree verification and maxFixRounds budget in verifyAttempt/pickWinner, strict completed terminal immutability, and scoped pendingPostTurns', async () => {
+    const db = new Database(':memory:');
+    const ws = mkdtempSync(join(tmpdir(), 'gv-contract-invariants-'));
+    try {
+      const wt1Dir = join(ws, 'wt-1');
+      const wt2Dir = join(ws, 'wt-2');
+      mkdirSync(wt1Dir, { recursive: true });
+      mkdirSync(wt2Dir, { recursive: true });
+      writeFileSync(join(wt1Dir, 'proof.txt'), 'verified worktree deliverable');
+
+      let verifyWorktreeValid = true;
+      let mergeCalls = 0;
+      let launchSeq = 0;
+      let activeEng: ContractEngine | null = null;
+      let onLaunchHook: ((sessionId: string) => Promise<void> | void) | undefined;
+
+      const provisioner: ContractWorktreeProvisioner = {
+        createWorktree: async ({ attemptId }) => ({
+          worktreePath: launchSeq === 1 ? wt1Dir : wt2Dir,
+          branchName: `gv/contract/${attemptId}`,
+        }),
+        verifyWorktree: async ({ branchName }) => ({
+          valid: verifyWorktreeValid,
+          branch: verifyWorktreeValid ? branchName : 'wrong-branch',
+          ...(verifyWorktreeValid ? {} : { reason: 'branch mismatch' }),
+        }),
+        diffWorktree: async () => ({ diffStat: '1 file changed', unifiedDiff: 'diff --git a/proof.txt b/proof.txt' }),
+        mergeWorktree: async () => {
+          mergeCalls += 1;
+          return { ok: true, mergeCommitSha: `sha_${mergeCalls}` };
+        },
+        removeWorktree: async () => {},
+      };
+
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createContractsModule(db, {
+        worktreeProvisioner: provisioner,
+        resolveProjectPath: (pid) => (pid === 'proj_inv' ? ws : undefined),
+        isAdminCaller: () => true,
+        onReady: (e) => { activeEng = e; },
+        launchAttempt: async (req) => {
+          launchSeq += 1;
+          const sid = `sess_launched_${launchSeq}`;
+          req.onSessionCreated?.(sid);
+          await onLaunchHook?.(sid);
+          return { sessionId: sid };
+        },
+      });
+      mod.setup({
+        registerRpc: (spec) => {
+          rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
+        },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      // --- 1. H-9: Worktree self-certification guard & maxFixRounds enforcement in verifyAttempt + pickWinner ---
+      const cWt = activeEng!.createContract({
+        projectId: 'proj_inv',
+        title: 'Worktree verification contract',
+        goal: 'Prevent unverified worktree rubber-stamping',
+        criteria: ['Artifact verified'],
+        maxFixRounds: 1,
+      });
+      const wtAttempt = (await rpcs.get('contracts.attempts.add')!({
+        contractId: cWt.id,
+        label: 'Worktree Candidate',
+        driverId: 'native',
+        worktreePath: wt1Dir,
+        branchName: 'gv/contract/wt-cand-1',
+        summary: 'Failed turn',
+        verificationStatus: 'failed',
+      })) as { id: string };
+
+      // Calling verifyAttempt with no touchedPaths/expectedArtifacts on a worktree attempt MUST throw Forbidden
+      await expect(
+        rpcs.get('contracts.verifyAttempt')!({ attemptId: wtAttempt.id }),
+      ).rejects.toThrow(/forbidden.*worktree/i);
+      await expect(
+        rpcs.get('contracts.verifyAttempt')!({ attemptId: wtAttempt.id, status: 'passed', evidence: 'rubber stamp' }),
+      ).rejects.toThrow(/forbidden.*worktree/i);
+      expect(activeEng!.getAttempt(wtAttempt.id)?.verificationStatus).toBe('failed');
+
+      // verifyWorktree failure via RPC MUST also block passing even when touchedPaths exists
+      verifyWorktreeValid = false;
+      await expect(
+        rpcs.get('contracts.verifyAttempt')!({ attemptId: wtAttempt.id, touchedPaths: ['proof.txt'] }),
+      ).rejects.toThrow(/failed verification|branch mismatch/i);
+      verifyWorktreeValid = true;
+
+      // Failing artifact proof via verifyAttempt increments fix_rounds and exhausts maxFixRounds=1
+      const failedVerify = (await rpcs.get('contracts.verifyAttempt')!({
+        attemptId: wtAttempt.id,
+        touchedPaths: ['missing.txt'],
+      })) as { verificationStatus: string };
+      expect(failedVerify.verificationStatus).toBe('failed');
+      const afterExhaust = activeEng!.getContractDetail(cWt.id)!.contract;
+      expect(afterExhaust.fixRounds).toBe(1);
+      expect(afterExhaust.status).toBe('failed');
+
+      // Exhausted contract MUST block verifyAttempt, pickWinner, pickWinnerWithMerge, contracts.run, and judgeBestOfN
+      await expect(
+        rpcs.get('contracts.verifyAttempt')!({ attemptId: wtAttempt.id, touchedPaths: ['proof.txt'] }),
+      ).rejects.toThrow(/exhausted its fix-round budget/i);
+      expect(activeEng!.pickWinner(cWt.id, wtAttempt.id)).toBe(false);
+      const exhaustedPick = await activeEng!.pickWinnerWithMerge(cWt.id, wtAttempt.id);
+      expect(exhaustedPick.ok).toBe(false);
+      expect(exhaustedPick.error).toMatch(/exhausted its fix-round budget/i);
+      await expect(rpcs.get('contracts.run')!({ contractId: cWt.id })).rejects.toThrow(/exhausted its fix-round budget/i);
+      await expect(rpcs.get('contracts.attempts.judgeBestOfN')!({ contractId: cWt.id })).rejects.toThrow(/exhausted its fix-round budget/i);
+
+      // Amending resets fixRounds=0 and allows legitimate artifact-backed verification + winner pick
+      activeEng!.amendContract({ contractId: cWt.id, instruction: 'Allow retry after fix', add: ['Retry approved'] });
+      const passedVerify = (await rpcs.get('contracts.verifyAttempt')!({
+        attemptId: wtAttempt.id,
+        touchedPaths: ['proof.txt'],
+      })) as { verificationStatus: string };
+      expect(passedVerify.verificationStatus).toBe('passed');
+      const mergedWin = (await rpcs.get('contracts.attempts.pickWinner')!({
+        contractId: cWt.id,
+        attemptId: wtAttempt.id,
+      })) as { ok: boolean; merged: boolean };
+      expect(mergedWin.ok).toBe(true);
+      expect(mergedWin.merged).toBe(true);
+      expect(mergeCalls).toBe(1);
+      expect(activeEng!.getContractDetail(cWt.id)!.contract.status).toBe('completed');
+
+      // --- 2. H-10: Strict terminal immutability for status === 'completed' across ALL mutators & RPCs ---
+      await expect(rpcs.get('contracts.run')!({ contractId: cWt.id })).rejects.toThrow(/completed/i);
+      expect(activeEng!.updateStatus(cWt.id, 'running')).toBe(false);
+      expect(activeEng!.updateCriteriaStatuses(cWt.id, 'unmet')).toBe(false);
+      expect(() => activeEng!.amendContract({ contractId: cWt.id, instruction: 'Reopen', add: ['Nope'] })).toThrow(/completed/i);
+      expect(() => activeEng!.recordCheck({
+        contractId: cWt.id,
+        scope: 'deliverable',
+        targetId: cWt.id,
+        result: 'pass',
+        policy: createAcceptancePolicySnapshot('high'),
+        decisionIds: [],
+        receipt: {},
+      })).toThrow(/completed/i);
+      expect(() => activeEng!.addTask({ contractId: cWt.id, title: 'Late task' })).toThrow(/completed/i);
+      expect(() => activeEng!.addAttempt({
+        contractId: cWt.id,
+        label: 'Late attempt',
+        driverId: 'native',
+        summary: 'Nope',
+      })).toThrow(/completed/i);
+      expect(activeEng!.bindAttemptSession(wtAttempt.id, 'sess_post_complete')).toBeUndefined();
+      expect(activeEng!.updateAttempt(wtAttempt.id, { summary: 'Mutated' })).toBe(false);
+      await expect(rpcs.get('contracts.verifyAttempt')!({ attemptId: wtAttempt.id, touchedPaths: ['proof.txt'] })).rejects.toThrow(/completed/i);
+      expect(() => activeEng!.verifyExecutionProof({ contractId: cWt.id, touchedPaths: ['proof.txt'] })).toThrow(/completed/i);
+      await expect(rpcs.get('contracts.attempts.judgeBestOfN')!({ contractId: cWt.id })).rejects.toThrow(/completed/i);
+      await expect(rpcs.get('contracts.judgeGroup')!({
+        contractId: cWt.id,
+        criteria: 'c',
+        attemptA: { a: 1 },
+        attemptB: { b: 2 },
+      })).rejects.toThrow(/completed/i);
+      await expect(rpcs.get('contracts.verifyCitations')!({
+        contractId: cWt.id,
+        citations: [{ claim: 'x', evidenceContent: 'y' }],
+      })).rejects.toThrow(/completed/i);
+      await expect(rpcs.get('contracts.judgeDeliverable')!({
+        contractId: cWt.id,
+        summary: 's',
+        evidence: 'e',
+      })).rejects.toThrow(/completed/i);
+      expect(activeEng!.getContractDetail(cWt.id)!.contract.status).toBe('completed');
+      expect(mergeCalls).toBe(1);
+
+      // Also verify updateTask and onPostTurn reject completed contracts
+      const cTask = activeEng!.createContract({
+        projectId: 'proj_inv',
+        title: 'Task immutability on complete',
+        goal: 'Ensure completed contracts reject task updates and post-turns',
+        criteria: ['Done'],
+      });
+      const t1 = activeEng!.addTask({ contractId: cTask.id, title: 'Task 1' });
+      const a1 = activeEng!.addAttempt({
+        contractId: cTask.id,
+        label: 'A1',
+        driverId: 'native',
+        sessionId: 'sess_complete_guard',
+        summary: 'Ready',
+        verificationStatus: 'passed',
+      });
+      expect(activeEng!.pickWinner(cTask.id, a1.id)).toBe(true);
+      expect(activeEng!.updateTask({ taskId: t1.id, status: 'completed', evidence: 'late' })).toBe(false);
+      expect(await activeEng!.onPostTurn({
+        sessionId: 'sess_complete_guard',
+        status: 'failed',
+        content: 'late failure',
+      })).toBeNull();
+      expect(activeEng!.getAttempt(a1.id)?.verificationStatus).toBe('passed');
+
+      // --- 3. M-7: Scoped pendingPostTurns never buffers unrelated daemon turns or auto-certifies forged attempts ---
+      const cScope = activeEng!.createContract({
+        projectId: 'proj_inv',
+        title: 'Scoped post-turn buffer',
+        goal: 'Prevent unrelated session replay',
+        criteria: ['Scoped'],
+      });
+
+      // Flood 300 normal non-contract daemon turns (including sensitive tokens)
+      const sensitiveToken = ['ghp', '1234567890abcdef1234567890abcdef1234'].join('_');
+      for (let i = 0; i < 300; i += 1) {
+        await activeEng!.onPostTurn({
+          sessionId: `sess_chat_${i}`,
+          status: 'completed',
+          content: `Chat turn ${i} secret=${sensitiveToken}`,
+        });
+      }
+      const internalBuffers = activeEng! as unknown as {
+        pendingPostTurns: Map<string, unknown>;
+        pendingSessionPatches: Map<string, unknown>;
+      };
+      expect(internalBuffers.pendingPostTurns.size).toBe(0);
+      expect(internalBuffers.pendingSessionPatches.size).toBe(0);
+
+      // Binding an unrelated already-completed chat session via contracts.attempts.add MUST NOT auto-certify it
+      const forged = (await rpcs.get('contracts.attempts.add')!({
+        contractId: cScope.id,
+        label: 'Forged attempt',
+        driverId: 'native',
+        sessionId: 'sess_chat_0',
+        summary: 'Unverified',
+      })) as { id: string; verificationStatus: string; answer?: string };
+      expect(forged.verificationStatus).toBe('pending');
+      expect(forged.answer).toBeUndefined();
+
+      // Early post-turn during an active contracts.run launch DOES buffer & replay onto the launched attempt (with redaction),
+      // while any unrelated session completing during the launch window is purged on launch exit!
+      const cRunScope = activeEng!.createContract({
+        projectId: 'proj_inv',
+        title: 'Launch-window scoped replay',
+        goal: 'Replay early launched turn while purging unrelated concurrent chat turn',
+        criteria: ['Works'],
+      });
+      onLaunchHook = async (sid) => {
+        // Unrelated chat session finishes during launch window
+        await activeEng!.onPostTurn({
+          sessionId: 'sess_concurrent_chat',
+          status: 'completed',
+          content: `Unrelated concurrent output ${sensitiveToken}`,
+        });
+        // Real contract session finishes fast before launchAttempt resolves
+        await activeEng!.onPostTurn({
+          sessionId: sid,
+          status: 'completed',
+          content: `Fast contract result with ${sensitiveToken}`,
+        });
+      };
+      const runRes = (await rpcs.get('contracts.run')!({
+        contractId: cRunScope.id,
+        candidates: [{ label: 'Fast Cand', driverId: 'native' }],
+      })) as { launched: Array<{ attemptId: string; sessionId: string }> };
+      onLaunchHook = undefined;
+
+      const launchedAtt = activeEng!.getAttempt(runRes.launched[0]!.attemptId)!;
+      expect(launchedAtt.verificationStatus).toBe('passed');
+      expect(launchedAtt.answer).toContain('Fast contract result');
+      expect(launchedAtt.answer).not.toContain(sensitiveToken);
+      // Unrelated concurrent session buffer was purged immediately when contracts.run finished!
+      expect(internalBuffers.pendingPostTurns.size).toBe(0);
+      const lateForged = (await rpcs.get('contracts.attempts.add')!({
+        contractId: cRunScope.id,
+        label: 'Late forged',
+        driverId: 'native',
+        sessionId: 'sess_concurrent_chat',
+        summary: 'Unverified',
+      })) as { verificationStatus: string; answer?: string };
+      expect(lateForged.verificationStatus).toBe('pending');
+      expect(lateForged.answer).toBeUndefined();
+
+      mod.dispose?.();
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+      db.close();
+    }
+  });
 });

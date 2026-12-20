@@ -6,6 +6,7 @@ import {
   redactLocalText,
   type DriverMcpServerSpec,
 } from '@goodvibes/driver-core';
+import { isCloudMetadataHost } from '@goodvibes/sandbox';
 import {
   ACP_PROTOCOL_VERSION,
   mapPermissionOutcome,
@@ -160,6 +161,18 @@ function parseSessionMcpServers(
         return {
           ok: false,
           message: `Unsupported HTTP MCP url scheme "${parsedUrl.protocol}" for server "${name}"; only http: and https: are allowed`,
+        };
+      }
+      if (parsedUrl.username || parsedUrl.password) {
+        return {
+          ok: false,
+          message: `HTTP MCP url for server "${name}" must not contain embedded credentials`,
+        };
+      }
+      if (!parsedUrl.hostname || isCloudMetadataHost(parsedUrl.hostname)) {
+        return {
+          ok: false,
+          message: `HTTP MCP url host "${parsedUrl.hostname}" for server "${name}" is blocked (cloud metadata endpoint)`,
         };
       }
       const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;

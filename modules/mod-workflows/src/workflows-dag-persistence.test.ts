@@ -1,6 +1,13 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { createWorkflowsModule, MAX_WORKFLOW_STEPS, sortWorkflowSteps, WorkflowEngine } from './index.ts';
+import {
+  createWorkflowsModule,
+  MAX_CONCURRENT_WORKFLOW_RUNS,
+  MAX_WORKFLOW_RECURSION_DEPTH,
+  MAX_WORKFLOW_STEPS,
+  sortWorkflowSteps,
+  WorkflowEngine,
+} from './index.ts';
 
 describe('mod-workflows SQLite persistence, parallel DAG, file serialization, conditionals, retries & cancel', () => {
   test('executes independent DAG branches in parallel while serializing overlapping file targets', async () => {
@@ -1132,6 +1139,307 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       expect(memR2?.status).toBe('cancelled');
 
       mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('enforces workflow recursion depth, ancestor cycle guard, and concurrent run ceiling across workflows_run and start', async () => {
+    const db = new Database(':memory:');
+    try {
+      const tools = new Map<string, (input: unknown, ctx: { cwd: string; workspaceRoot: string; sessionId: string }) => Promise<{ output: string; isError?: boolean; detail?: string }>>();
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createWorkflowsModule(
+        db,
+        async (step) => `done:${step.id}`,
+        {
+          toolRunner: async (step) => {
+            const tool = tools.get(step.toolName ?? '');
+            if (!tool) throw new Error(`Unknown tool ${step.toolName}`);
+            const res = await tool(step.toolInput ?? {}, { cwd: '.', workspaceRoot: '.', sessionId: 'sess_owner' });
+            if (res.isError) throw new Error(res.output);
+            return res.output;
+          },
+        },
+      );
+      mod.setup({
+        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        registerTool: (t) => { tools.set(t.name, t.execute); },
+        publishEvent: () => ({ seq: 0, eventId: 'e0', ts: Date.now(), event: { type: 'project.deleted', projectId: 'p' } }),
+      });
+
+      // 1. Direct self-recursion cycle via workflows_run is rejected
+      await rpcs.get('workflows.define')!({
+        id: 'wf_self_loop',
+        name: 'Self Loop',
+        steps: [
+          {
+            id: 'loop',
+            name: 'Loop Self',
+            kind: 'tool',
+            prompt: 'Invoke self',
+            toolName: 'workflows_run',
+            toolInput: { workflowId: 'wf_self_loop' },
+          },
+        ],
+      });
+      const selfRes = (await rpcs.get('workflows.run')!({ workflowId: 'wf_self_loop' })) as {
+        status: string;
+        results: Array<{ stepId: string; status: string; error?: string }>;
+      };
+      expect(selfRes.status).toBe('failed');
+      expect(selfRes.results[0]!.error).toMatch(/cycle/i);
+
+      // 2. Mutual recursion A -> B -> A is rejected
+      await rpcs.get('workflows.define')!({
+        id: 'wf_mutual_a',
+        name: 'Mutual A',
+        steps: [
+          {
+            id: 'call_b',
+            name: 'Call B',
+            kind: 'tool',
+            prompt: 'Call B',
+            toolName: 'workflows_run',
+            toolInput: { workflowId: 'wf_mutual_b' },
+          },
+        ],
+      });
+      await rpcs.get('workflows.define')!({
+        id: 'wf_mutual_b',
+        name: 'Mutual B',
+        steps: [
+          {
+            id: 'call_a',
+            name: 'Call A',
+            kind: 'tool',
+            prompt: 'Call A',
+            toolName: 'workflows_run',
+            toolInput: { workflowId: 'wf_mutual_a' },
+          },
+        ],
+      });
+      const mutualRes = (await rpcs.get('workflows.run')!({ workflowId: 'wf_mutual_a' })) as {
+        status: string;
+        results: Array<{ stepId: string; status: string; error?: string }>;
+      };
+      expect(mutualRes.status).toBe('failed');
+      expect(mutualRes.results[0]!.status).toBe('failed');
+
+      // 3. Linear chain succeeds up to MAX_WORKFLOW_RECURSION_DEPTH (4) and rejects depth 5
+      expect(MAX_WORKFLOW_RECURSION_DEPTH).toBe(4);
+      await rpcs.get('workflows.define')!({
+        id: 'wf_chain_leaf',
+        name: 'Chain Leaf',
+        steps: [{ id: 'leaf', name: 'Leaf', prompt: 'finish' }],
+      });
+      await rpcs.get('workflows.define')!({
+        id: 'wf_chain_4',
+        name: 'Chain 4',
+        steps: [{ id: 's4', name: 'S4', kind: 'tool', prompt: 'call leaf', toolName: 'workflows_run', toolInput: { workflowId: 'wf_chain_leaf' } }],
+      });
+      await rpcs.get('workflows.define')!({
+        id: 'wf_chain_3',
+        name: 'Chain 3',
+        steps: [{ id: 's3', name: 'S3', kind: 'tool', prompt: 'call 4', toolName: 'workflows_run', toolInput: { workflowId: 'wf_chain_4' } }],
+      });
+      await rpcs.get('workflows.define')!({
+        id: 'wf_chain_2',
+        name: 'Chain 2',
+        steps: [{ id: 's2', name: 'S2', kind: 'tool', prompt: 'call 3', toolName: 'workflows_run', toolInput: { workflowId: 'wf_chain_3' } }],
+      });
+      await rpcs.get('workflows.define')!({
+        id: 'wf_chain_1',
+        name: 'Chain 1',
+        steps: [{ id: 's1', name: 'S1', kind: 'tool', prompt: 'call 2', toolName: 'workflows_run', toolInput: { workflowId: 'wf_chain_2' } }],
+      });
+      // Depth 4: wf_chain_2 (1) -> wf_chain_3 (2) -> wf_chain_4 (3) -> wf_chain_leaf (4) succeeds!
+      const okDepth = (await rpcs.get('workflows.run')!({ workflowId: 'wf_chain_2' })) as { status: string };
+      expect(okDepth.status).toBe('completed');
+      // Depth 5: wf_chain_1 (1) -> wf_chain_2 (2) -> wf_chain_3 (3) -> wf_chain_4 (4) -> wf_chain_leaf (5) fails!
+      const tooDeep = (await rpcs.get('workflows.run')!({ workflowId: 'wf_chain_1' })) as { status: string };
+      expect(tooDeep.status).toBe('failed');
+
+      // 4. Concurrent run ceiling blocks launches beyond capacity and recovers once runs finish
+      expect(MAX_CONCURRENT_WORKFLOW_RUNS).toBe(32);
+      const boundedEng = new WorkflowEngine(db, { maxConcurrentRuns: 2 });
+      boundedEng.define({
+        id: 'wf_gate',
+        name: 'Gate',
+        steps: [{ id: 'hold', name: 'Hold', prompt: 'wait' }],
+      });
+      const releases: Array<() => void> = [];
+      const gatedRunner = async (): Promise<string> => new Promise<string>((resolve) => {
+        releases.push(() => resolve('ok'));
+      });
+      const r1 = boundedEng.start('wf_gate', gatedRunner);
+      const r2 = boundedEng.start('wf_gate', gatedRunner);
+      expect(() => boundedEng.start('wf_gate', gatedRunner)).toThrow(/maximum concurrent workflow runs/i);
+      await expect(boundedEng.run('wf_gate', gatedRunner)).rejects.toThrow(/maximum concurrent workflow runs/i);
+      releases.shift()?.();
+      await boundedEng.waitForRun(r1.runId);
+      const r3 = boundedEng.start('wf_gate', gatedRunner);
+      while (releases.length > 0) releases.shift()?.();
+      await Promise.all([boundedEng.waitForRun(r2.runId), boundedEng.waitForRun(r3.runId)]);
+
+      mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('markInterruptedRunFailed and missing-definition orphan recovery atomically fail waiting_approval/pending steps and never expose pendingApprovals on terminal runs', async () => {
+    const db = new Database(':memory:');
+    try {
+      const eng = new WorkflowEngine(db);
+      eng.define({
+        id: 'wf_parallel_approval',
+        name: 'Parallel Approval Crash',
+        steps: [
+          { id: 'approve_a', name: 'Approve A', kind: 'approval', prompt: 'Approve A?', choices: ['yes', 'no'] },
+          { id: 'work_b', name: 'Work B', kind: 'prompt', prompt: 'Do work B' },
+          { id: 'finish', name: 'Finish', kind: 'prompt', prompt: 'Done', dependsOn: ['approve_a', 'work_b'] },
+        ],
+      });
+
+      // Start run where work_b blocks while approve_a enters waiting_approval
+      let workStarted!: () => void;
+      const workEntered = new Promise<void>((r) => { workStarted = r; });
+      const started = eng.start('wf_parallel_approval', async () => {
+        workStarted();
+        return new Promise<string>(() => { /* simulate crash before completion */ });
+      });
+      await workEntered;
+      // Wait a microtask tick for approve_a to persist waiting_approval
+      await Promise.resolve();
+
+      // Simulate unclean daemon crash + corrupt definition_json so resumeRun fails and triggers markInterruptedRunFailed
+      eng.dispose();
+      db.query('UPDATE mod_workflow_runs SET definition_json = ? WHERE run_id = ?').run('{corrupt', started.runId);
+
+      // Re-instantiate engine: missing/corrupt definition on restart MUST transition waiting_approval/pending steps to failed and clear pendingApprovals
+      const restartedMissing = new WorkflowEngine(db);
+      const orphanDetail = restartedMissing.getRunDetail(started.runId)!;
+      expect(orphanDetail.status).toBe('failed');
+      expect(orphanDetail.pendingApprovals).toBeUndefined();
+      expect(orphanDetail.results.some((r) => r.status === 'waiting_approval' || r.status === 'pending' || r.status === 'running')).toBe(false);
+
+      // Now explicitly test the interrupted -> resumeInterruptedRuns -> markInterruptedRunFailed DB branch
+      const run2Id = 'wfrun_interrupted_fail';
+      const now = Date.now();
+      db.query(`
+        INSERT INTO mod_workflow_runs (run_id, workflow_id, status, started_at, finished_at, results_json, context_json, pending_approvals_json, definition_json)
+        VALUES (?, 'wf_parallel_approval', 'interrupted', ?, NULL, ?, '{}', ?, ?)
+      `).run(
+        run2Id,
+        now,
+        JSON.stringify([
+          { stepId: 'approve_a', status: 'waiting_approval', attempts: 1, startedAt: now },
+          { stepId: 'work_b', status: 'pending', attempts: 1 },
+          { stepId: 'finish', status: 'pending', attempts: 0 },
+        ]),
+        JSON.stringify([{ stepId: 'approve_a', stepName: 'Approve A', prompt: 'Approve A?', choices: ['yes', 'no'], requestedAt: now }]),
+        '{corrupt_snapshot',
+      );
+      db.query(`
+        INSERT INTO mod_workflow_step_runs (run_id, step_id, status, attempts, started_at)
+        VALUES (?, 'approve_a', 'waiting_approval', 1, ?), (?, 'work_b', 'pending', 1, ?), (?, 'finish', 'pending', 0, NULL)
+      `).run(run2Id, now, run2Id, now, run2Id);
+      db.query(`
+        INSERT INTO mod_workflow_step_checkpoints (run_id, step_id, status, output_json, updated_at)
+        VALUES (?, 'approve_a', 'waiting_approval', ?, ?), (?, 'work_b', 'pending', '{}', ?)
+      `).run(
+        run2Id,
+        JSON.stringify({ pendingApproval: { stepId: 'approve_a', stepName: 'Approve A', prompt: 'Approve A?', requestedAt: now } }),
+        now,
+        run2Id,
+        now,
+      );
+
+      await restartedMissing.resumeInterruptedRuns(async () => 'never');
+
+      const detail2 = restartedMissing.getRunDetail(run2Id)!;
+      expect(detail2.status).toBe('failed');
+      expect(detail2.pendingApprovals).toBeUndefined();
+      expect(detail2.results.every((r) => r.status === 'failed')).toBe(true);
+
+      const listMatch = restartedMissing.listRuns('wf_parallel_approval', 20).find((r) => r.runId === run2Id)!;
+      expect(listMatch.status).toBe('failed');
+      expect(listMatch.pendingApprovals).toBeUndefined();
+
+      const nonTerminalStepRows = db.query<{ c: number }, [string]>(
+        "SELECT COUNT(*) AS c FROM mod_workflow_step_runs WHERE run_id = ? AND status IN ('waiting_approval', 'pending', 'running')",
+      ).get(run2Id)!;
+      expect(nonTerminalStepRows.c).toBe(0);
+
+      const nonTerminalCheckpoints = db.query<{ c: number }, [string]>(
+        "SELECT COUNT(*) AS c FROM mod_workflow_step_checkpoints WHERE run_id = ? AND status IN ('waiting_approval', 'pending', 'running')",
+      ).get(run2Id)!;
+      expect(nonTerminalCheckpoints.c).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('approveStep validates input.choice against declared step.choices without corrupting paused run state', async () => {
+    const db = new Database(':memory:');
+    try {
+      const eng = new WorkflowEngine(db);
+      eng.define({
+        id: 'wf_choices',
+        name: 'Choices Validation',
+        steps: [
+          {
+            id: 'gate',
+            name: 'Release Track',
+            kind: 'approval',
+            prompt: 'Select release track',
+            choices: ['canary', 'full'],
+          },
+          {
+            id: 'ship_canary',
+            name: 'Ship Canary',
+            prompt: 'ship canary',
+            dependsOn: ['gate'],
+            when: { stepId: 'gate', op: 'equals', value: 'canary' },
+          },
+          {
+            id: 'ship_full',
+            name: 'Ship Full',
+            prompt: 'ship full',
+            dependsOn: ['gate'],
+            when: { stepId: 'gate', op: 'equals', value: 'full' },
+          },
+        ],
+      });
+
+      const paused = await eng.run('wf_choices', async (step) => `ran:${step.id}`);
+      expect(paused.status).toBe('waiting_approval');
+
+      // Unknown choice on approve MUST reject and keep run in waiting_approval
+      await expect(
+        eng.approveStep({ runId: paused.runId, stepId: 'gate', decision: 'approve', choice: 'canry-typo' }, async (s) => `ran:${s.id}`),
+      ).rejects.toThrow(/invalid choice/i);
+      expect(eng.getRunDetail(paused.runId)?.status).toBe('waiting_approval');
+
+      // Missing/empty choice when choices are declared MUST reject
+      await expect(
+        eng.approveStep({ runId: paused.runId, stepId: 'gate', decision: 'approve' }, async (s) => `ran:${s.id}`),
+      ).rejects.toThrow(/invalid choice/i);
+
+      // Unknown choice on reject MUST also reject
+      await expect(
+        eng.approveStep({ runId: paused.runId, stepId: 'gate', decision: 'reject', choice: 'bogus' }, async (s) => `ran:${s.id}`),
+      ).rejects.toThrow(/invalid choice/i);
+
+      // Valid declared choice succeeds and routes downstream conditional step accurately
+      const completed = await eng.approveStep(
+        { runId: paused.runId, stepId: 'gate', decision: 'approve', choice: 'full' },
+        async (s) => `ran:${s.id}`,
+      );
+      expect(completed.status).toBe('completed');
+      expect(completed.results.find((r) => r.stepId === 'ship_canary')?.status).toBe('skipped');
+      expect(completed.results.find((r) => r.stepId === 'ship_full')?.status).toBe('done');
     } finally {
       db.close();
     }

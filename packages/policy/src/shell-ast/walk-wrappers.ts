@@ -925,59 +925,154 @@ export function createWrapperHelpers(ctx: WalkContext) {
       noteUnread(`${prog} ${flagName} executes dynamic command "${cmdWord.value}"`);
     }
     // Debugger inline command flags (`gdb -ex`, `lldb -o`): unwrap `shell`/`!`/`pipe`/`platform shell`
-    // into `walkText` and fail closed / emit inline script code for `python`/`guile`/`script`/`source`.
+    // (including all valid GDB/LLDB prefix abbreviations) into `walkText` and fail closed / emit inline
+    // script code for `python`/`guile`/`script`/`source`/`eval`.
     if (GDB_PROGS.has(prog) || prog === 'lldb') {
       const isGdb = GDB_PROGS.has(prog);
-      const lines = cmdWord.value.split(/\r?\n/);
-      for (const rawLine of lines) {
+      const matchesAbbrev = (tok: string, full: string, minLen: number): boolean => {
+        const lower = tok.toLowerCase();
+        return lower.length >= minLen && lower.length <= full.length && full.startsWith(lower);
+      };
+      const splitFirstWord = (text: string): readonly [string, string] => {
+        const m = /^(\S+)(?:\s+([\s\S]*))?$/.exec(text);
+        return m ? [m[1]!, (m[2] ?? '').trim()] : [text, ''];
+      };
+      const stripLldbShellOptions = (rawCmd: string): string => {
+        let restCmd = rawCmd.trim();
+        while (restCmd.startsWith('-')) {
+          if (restCmd === '--') return '';
+          if (restCmd.startsWith('-- ')) return restCmd.slice(3).trim();
+          const optMatch = /^(-[A-Za-z]|--[A-Za-z-]+)(?:=\S+|\s+\S+)?\s+([\s\S]*)$/.exec(restCmd);
+          if (!optMatch) break;
+          restCmd = optMatch[2]!.trim();
+        }
+        return restCmd;
+      };
+      const inspectDebuggerLine = (rawLine: string, nestDepth: number): void => {
+        if (nestDepth > 4) {
+          noteUnread(`${prog} ${flagName} command nesting exceeded limit`);
+          return;
+        }
         const line = rawLine.trim();
-        if (!line || line.startsWith('#')) continue;
+        if (!line || line.startsWith('#')) return;
+        const bangMatch = /^!\s*([\s\S]+)$/.exec(line);
+        if (bangMatch?.[1]) {
+          walkText(bangMatch[1], targetState, depth + 1, pipedStdin);
+          return;
+        }
+        const [cmdTok, cmdRest] = splitFirstWord(line);
         if (isGdb) {
-          const shellMatch = /^(?:shell|sh)\s+([\s\S]+)$/i.exec(line) ?? /^!\s*([\s\S]+)$/.exec(line);
-          if (shellMatch?.[1]) {
-            walkText(shellMatch[1], targetState, depth + 1, pipedStdin);
-            continue;
+          if (matchesAbbrev(cmdTok, 'shell', 2)) {
+            if (cmdRest) walkText(cmdRest, targetState, depth + 1, pipedStdin);
+            else noteUnread(`${prog} ${flagName} invokes interactive shell`);
+            return;
           }
-          const pipeMatch = /^(?:pipe|\|)\s+[^|]+\|\s*([\s\S]+)$/i.exec(line);
-          if (pipeMatch?.[1]) {
-            walkText(pipeMatch[1], targetState, depth + 1, pipedStdin);
-            continue;
+          if (cmdTok === '|' || matchesAbbrev(cmdTok, 'pipe', 3)) {
+            const customDelim = /^-d\s+(\S+)\s+([\s\S]+)$/.exec(cmdRest);
+            if (customDelim) {
+              const delim = customDelim[1]!;
+              const body = customDelim[2]!;
+              const idx = body.indexOf(delim);
+              if (idx >= 0) {
+                const shellCmd = body.slice(idx + delim.length).trim();
+                if (shellCmd) {
+                  walkText(shellCmd, targetState, depth + 1, pipedStdin);
+                  return;
+                }
+              }
+              noteUnread(`${prog} ${flagName} executes piped shell command "${line.slice(0, 64)}"`);
+              return;
+            }
+            const pipeMatch = /^[^|]+\|\s*([\s\S]+)$/.exec(cmdTok === '|' ? line.slice(1) : cmdRest);
+            if (pipeMatch?.[1]) {
+              walkText(pipeMatch[1], targetState, depth + 1, pipedStdin);
+            } else {
+              noteUnread(`${prog} ${flagName} executes piped shell command "${line.slice(0, 64)}"`);
+            }
+            return;
           }
-          const scriptMatch = /^(?:python|py|guile|gu)\b(.*)$/i.exec(line);
-          if (scriptMatch) {
-            const code = (scriptMatch[1] ?? '').trim();
-            if (code) {
-              ctx.visitor?.onCode?.({ language: /^gu/i.test(line) ? 'guile' : 'python', code });
+          if (matchesAbbrev(cmdTok, 'make', 3)) {
+            walkText(cmdRest ? `make ${cmdRest}` : 'make', targetState, depth + 1, pipedStdin);
+            return;
+          }
+          if (matchesAbbrev(cmdTok, 'with', 2)) {
+            const sep = /\s--\s+([\s\S]+)$/.exec(cmdRest);
+            if (sep?.[1]) {
+              inspectDebuggerLine(sep[1], nestDepth + 1);
+            } else {
+              noteUnread(`${prog} ${flagName} executes wrapped command "${line.slice(0, 64)}"`);
+            }
+            return;
+          }
+          const isPython =
+            matchesAbbrev(cmdTok, 'python', 2)
+            || cmdTok.toLowerCase() === 'pi'
+            || matchesAbbrev(cmdTok, 'python-interactive', 7);
+          const isGuile =
+            matchesAbbrev(cmdTok, 'guile', 2)
+            || cmdTok.toLowerCase() === 'gr'
+            || matchesAbbrev(cmdTok, 'guile-repl', 6);
+          if (isPython || isGuile) {
+            if (cmdRest) {
+              ctx.visitor?.onCode?.({ language: isGuile ? 'guile' : 'python', code: cmdRest });
             }
             noteUnread(`${prog} ${flagName} executes inline scripting command "${line.slice(0, 64)}"`);
-            continue;
+            return;
           }
-          if (/^(?:source|so)\b/i.test(line)) {
-            noteUnread(`${prog} ${flagName} sources external command script "${line.slice(0, 64)}"`);
-            continue;
+          if (matchesAbbrev(cmdTok, 'source', 2) || matchesAbbrev(cmdTok, 'eval', 2)) {
+            noteUnread(`${prog} ${flagName} evaluates/sources external command "${line.slice(0, 64)}"`);
+            return;
+          }
+          if (cmdTok.toLowerCase() === 'cd') {
+            targetState.cwdOpaque = true;
+            return;
           }
         } else {
-          const shellMatch =
-            /^(?:(?:pla(?:t(?:f(?:o(?:r(?:m)?)?)?)?)?\s+)?sh(?:e(?:l(?:l)?)?)?)\s+([\s\S]+)$/i.exec(line)
-            ?? /^!\s*([\s\S]+)$/.exec(line);
-          if (shellMatch?.[1]) {
-            walkText(shellMatch[1], targetState, depth + 1, pipedStdin);
-            continue;
+          if (matchesAbbrev(cmdTok, 'shell', 2)) {
+            const shellCmd = stripLldbShellOptions(cmdRest);
+            if (shellCmd) walkText(shellCmd, targetState, depth + 1, pipedStdin);
+            else noteUnread(`lldb ${flagName} invokes shell command "${line.slice(0, 64)}"`);
+            return;
           }
-          const scriptMatch = /^(?:sc(?:r(?:i(?:p(?:t)?)?)?)?|command\s+script)\b(.*)$/i.exec(line);
-          if (scriptMatch) {
-            const code = (scriptMatch[1] ?? '').trim();
-            if (code) {
-              ctx.visitor?.onCode?.({ language: 'python', code });
+          if (matchesAbbrev(cmdTok, 'platform', 2)) {
+            const [subTok, subRest] = splitFirstWord(cmdRest);
+            if (matchesAbbrev(subTok, 'shell', 2)) {
+              const shellCmd = stripLldbShellOptions(subRest);
+              if (shellCmd) walkText(shellCmd, targetState, depth + 1, pipedStdin);
+              else noteUnread(`lldb ${flagName} invokes platform shell "${line.slice(0, 64)}"`);
+              return;
+            }
+          }
+          if (matchesAbbrev(cmdTok, 'script', 2)) {
+            if (cmdRest) {
+              ctx.visitor?.onCode?.({ language: 'python', code: cmdRest });
             }
             noteUnread(`lldb ${flagName} executes inline scripting command "${line.slice(0, 64)}"`);
-            continue;
+            return;
           }
-          if (/^command\s+source\b/i.test(line)) {
-            noteUnread(`lldb ${flagName} sources external command script "${line.slice(0, 64)}"`);
-            continue;
+          if (matchesAbbrev(cmdTok, 'command', 2)) {
+            const [subTok, subRest] = splitFirstWord(cmdRest);
+            if (matchesAbbrev(subTok, 'script', 2)) {
+              if (subRest) {
+                ctx.visitor?.onCode?.({ language: 'python', code: subRest });
+              }
+              noteUnread(`lldb ${flagName} executes inline scripting command "${line.slice(0, 64)}"`);
+              return;
+            }
+            if (
+              matchesAbbrev(subTok, 'source', 2)
+              || matchesAbbrev(subTok, 'alias', 1)
+              || matchesAbbrev(subTok, 'regex', 1)
+            ) {
+              noteUnread(`lldb ${flagName} sources/defines external command "${line.slice(0, 64)}"`);
+              return;
+            }
           }
         }
+      };
+      const lines = cmdWord.value.split(/\r?\n/);
+      for (const rawLine of lines) {
+        inspectDebuggerLine(rawLine, 0);
       }
       return;
     }

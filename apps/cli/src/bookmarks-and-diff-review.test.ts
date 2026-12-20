@@ -248,7 +248,8 @@ describe('All 12 Findings', () => {
 
       await readyPromise;
       await ctrl!.openWorkspaceModal('changes');
-      // Press 'r' to revert via git.revertHunk / git.revertFile against real daemon
+      // Press 'r' twice (2-step destructive confirmation) to revert via git.revertHunk / git.revertFile against real daemon
+      ctrl!.feedInput('r');
       ctrl!.feedInput('r');
 
       // Wait reactively via polling the real git file without clock sleeps (use async git status check via promise ticks)
@@ -876,6 +877,9 @@ describe('All 12 Findings', () => {
           ],
         };
       }
+      if (method === 'secrets.list') {
+        return { secrets: [] };
+      }
       return { ok: true };
     });
     const commands = createBuiltinSlashCommands();
@@ -921,7 +925,7 @@ describe('All 12 Findings', () => {
 
     // Submit in-place edit: must call mcp.servers.add({ ..., replace: true }) and NEVER mcp.servers.remove
     ctrl!.feedInput('\r');
-    await flushMicrotasks();
+    for (let i = 0; i < 6; i += 1) await flushMicrotasks();
     const inPlaceAdds = rpcLog.filter((c) => c.method === 'mcp.servers.add');
     const inPlaceRemoves = rpcLog.filter((c) => c.method === 'mcp.servers.remove');
     expect(inPlaceAdds.length).toBe(1);
@@ -933,17 +937,17 @@ describe('All 12 Findings', () => {
     });
     expect(inPlaceRemoves.length).toBe(0);
 
-    // Now edit again and rename 'srv-one' -> 'srv-one2': must call add BEFORE remove
+    // Now edit again and rename 'srv-one' -> 'srv-one2': must check secrets.list and call add BEFORE remove
     rpcLog.length = 0;
     ctrl!.feedInput('\x05');
     ctrl!.feedInput('2'); // appends '2' to Name field (formField === 0)
     ctrl!.feedInput('\r');
-    await flushMicrotasks();
-    const methods = rpcLog.map((c) => c.method);
-    expect(methods).toEqual(['mcp.servers.add', 'mcp.servers.remove']);
-    expect(rpcLog[0]!.params['id']).toBe('srv-one2');
-    expect(rpcLog[0]!.params['replace']).toBeUndefined();
-    expect(rpcLog[1]!.params['id']).toBe('srv-one');
+    for (let i = 0; i < 6; i += 1) await flushMicrotasks();
+    const mutationCalls = rpcLog.filter((c) => c.method === 'mcp.servers.add' || c.method === 'mcp.servers.remove');
+    expect(mutationCalls.map((c) => c.method)).toEqual(['mcp.servers.add', 'mcp.servers.remove']);
+    expect(mutationCalls[0]!.params['id']).toBe('srv-one2');
+    expect(mutationCalls[0]!.params['replace']).toBeUndefined();
+    expect(mutationCalls[1]!.params['id']).toBe('srv-one');
 
     ctrl!.exit();
     await loopPromise;

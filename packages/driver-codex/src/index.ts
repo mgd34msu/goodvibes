@@ -1302,17 +1302,21 @@ export class CodexAgentDriver implements AgentDriver {
               : `Codex session "${sessionOpts.sessionId}" is closed`,
           );
         }
-        if (activeTurnId) {
-          await request(
-            'turn/steer',
-            {
-              threadId,
-              expectedTurnId: activeTurnId,
-              input: [{ type: 'text', text: prompt }],
-            },
-            CODEX_RPC_TIMEOUT_MS,
-          );
+        if (pendingAbortedTurnStarts > 0 || activeAbortedTurnIds.size > 0 || pendingUntrackedAborts > 0) {
+          throw new Error(`Cannot steer Codex session "${sessionOpts.sessionId}" while aborted turn is draining`);
         }
+        if (!activeTurn || !activeTurnId) {
+          throw new Error(`Cannot steer Codex session "${sessionOpts.sessionId}": no active turn in flight`);
+        }
+        await request(
+          'turn/steer',
+          {
+            threadId,
+            expectedTurnId: activeTurnId,
+            input: [{ type: 'text', text: prompt }],
+          },
+          CODEX_RPC_TIMEOUT_MS,
+        );
       },
       interrupt: async () => {
         if (activeTurnInterruptFn) {

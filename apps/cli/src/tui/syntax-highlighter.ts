@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { createEmptyCell, sanitizeCellChar, type Line } from './cell-grid.ts';
+import { appendZeroWidthCluster, createEmptyCell, sanitizeCellChar, type Line } from './cell-grid.ts';
 import { graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
 
 /**
@@ -576,20 +576,18 @@ export function roleLinesToCells(roleLines: readonly RoleLine[], isLight = false
         }
         const w = graphemeDisplayWidth(cluster);
         if (w === 0) {
-          // Attach combining mark / VS16 / ZWJ to preceding lead cell (and widen with continuation cell if 1 -> 2)
+          // Attach combining mark / VS16 / ZWJ to preceding lead cell (bounded length & O(1))
           if (cells.length > 0) {
             const last = cells[cells.length - 1]!;
             if (last.char !== '') {
-              const prevW = graphemeDisplayWidth(last.char);
-              const merged = last.char + cluster;
-              const nextW = graphemeDisplayWidth(merged);
-              if (prevW < 2 && nextW >= 2) {
+              const attached = appendZeroWidthCluster(last.char, cluster, false);
+              if (attached.widened) {
                 if (width !== undefined && cells.length + 1 > width) {
                   cells.pop();
                   lineOverflow = true;
                   break;
                 }
-                last.char = merged;
+                last.char = attached.char;
                 cells.push({
                   char: '',
                   fg: last.fg,
@@ -601,10 +599,10 @@ export function roleLinesToCells(roleLines: readonly RoleLine[], isLight = false
                   strikethrough: last.strikethrough,
                 });
               } else {
-                last.char = merged;
+                last.char = attached.char;
               }
             } else if (cells.length >= 2 && cells[cells.length - 2]!.char !== '') {
-              cells[cells.length - 2]!.char += cluster;
+              cells[cells.length - 2]!.char = appendZeroWidthCluster(cells[cells.length - 2]!.char, cluster, true).char;
             }
           }
           continue;

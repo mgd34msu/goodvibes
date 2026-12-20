@@ -567,10 +567,12 @@ function probeSpawnedInhibitor(
     void child.exited.then(
       () => {
         exitedEarly = true;
+        closePowerChildStdin(child);
         settle(null);
       },
       () => {
         exitedEarly = true;
+        closePowerChildStdin(child);
         settle(null);
       },
     );
@@ -718,7 +720,7 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
       const markLost = (): void => {
         if (released || lost) return;
         lost = true;
-        void stopAllGracefully().catch(() => undefined);
+        releasePromise ??= stopAllGracefully().catch(() => undefined);
         for (const cb of lostCallbacks.splice(0)) {
           try { cb(); } catch { /* isolate */ }
         }
@@ -733,7 +735,11 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
         grantedClasses: granted,
         deniedClasses: denied,
         release: () => {
-          if (releasePromise) return releasePromise;
+          if (releasePromise) {
+            released = true;
+            lostCallbacks.length = 0;
+            return releasePromise;
+          }
           if (released) return Promise.resolve();
           released = true;
           lostCallbacks.length = 0;

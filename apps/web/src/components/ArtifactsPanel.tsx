@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Copy, Download, FileCode2, X } from 'lucide-react';
 import type { MessageRecord } from '@goodvibes/contracts';
+import { renderInModalPortal, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { safeAtob, safeCopyText } from '../lib/safe-browser.ts';
 import { HighlightedCodeBlock } from '../lib/syntax.tsx';
 import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
@@ -63,6 +64,7 @@ export function ArtifactsPanel(props: {
   const { open, messages, onClose, onNotify } = props;
   const artifacts = useMemo(() => extractSessionArtifacts(messages), [messages]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const portalTarget = useModalPortalTarget();
 
   if (!open) return null;
 
@@ -121,11 +123,12 @@ export function ArtifactsPanel(props: {
   const isImageDataUri = Boolean(imageDataUriMatch?.[1] && isSafeAttachmentImageMime(imageDataUriMatch[1]));
   const isPdfDataUri = Boolean(active && active.language === 'pdf' && active.content.startsWith('data:application/pdf'));
 
-  return (
+  const modal = (
     <div className="gv-modal-backdrop" onClick={onClose}>
       <div
         className="gv-modal"
         role="dialog"
+        aria-modal="true"
         aria-label="Session Artifacts"
         style={{ maxWidth: 920, width: '92vw', maxHeight: '84vh', display: 'flex', flexDirection: 'column', gap: 12, padding: 18 }}
         onClick={(e) => e.stopPropagation()}
@@ -217,4 +220,5 @@ export function ArtifactsPanel(props: {
       </div>
     </div>
   );
+  return renderInModalPortal(modal, portalTarget);
 }

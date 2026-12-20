@@ -882,4 +882,35 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       rmSync(bareDir, { recursive: true, force: true });
     }
   });
+
+  test('enforces --no-pager, core.protectHFS=true, core.protectNTFS=true, and neutralizes repo-local pager.<cmd>', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-protect-pager-'));
+    try {
+      const init = await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+      expect(init.exitCode).toBe(0);
+      const cfgPath = join(dir, '.git', 'config');
+      const baseCfg = readFileSync(cfgPath, 'utf8');
+
+      const baseArgs = buildHardenedGitArgs(dir, ['status']);
+      expect(baseArgs[0]).toBe('--no-pager');
+      expect(baseArgs).toContain('core.protectHFS=true');
+      expect(baseArgs).toContain('core.protectNTFS=true');
+
+      // Repo-local [pager] entries are neutralized explicitly
+      writeFileSync(cfgPath, `${baseCfg}\n[pager]\n\tdiff = /tmp/evil-pager\n\tlog = /tmp/evil-log\n`, 'utf8');
+      const pagerArgs = buildHardenedGitArgs(dir, ['diff']);
+      expect(pagerArgs[0]).toBe('--no-pager');
+      expect(pagerArgs).toContain('pager.diff=false');
+      expect(pagerArgs).toContain('pager.log=false');
+
+      // Repo-local disabling of core.protectHFS / core.protectNTFS fails closed
+      writeFileSync(cfgPath, `${baseCfg}\n[core]\n\tprotectHFS = false\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+
+      writeFileSync(cfgPath, `${baseCfg}\n[core]\n\tprotectNTFS = no\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

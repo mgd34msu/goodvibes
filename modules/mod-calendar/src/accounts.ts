@@ -828,27 +828,37 @@ export class CalendarAccountRegistry {
     const normalizeGraphDt = (dt?: string, timeZone?: string): string => {
       if (!dt) return '';
       const trimmed = dt.trim();
-      if (/(?:Z|[+-]\d{2}:\d{2})$/i.test(trimmed)) {
-        const ms = Date.parse(trimmed);
-        return Number.isNaN(ms) ? '' : new Date(ms).toISOString();
+      const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:\d{2})?$/i.exec(trimmed);
+      if (!m) return '';
+      const year = Number.parseInt(m[1]!, 10);
+      const month = Number.parseInt(m[2]!, 10);
+      const day = Number.parseInt(m[3]!, 10);
+      const hour = Number.parseInt(m[4]!, 10);
+      const minute = Number.parseInt(m[5]!, 10);
+      const second = Number.parseInt(m[6] ?? '0', 10);
+      if (!isValidCalendarDate(year, month, day) || hour > 23 || minute > 59 || second > 59) return '';
+      const fracMs = m[7] ? `.${m[7].slice(0, 3).padEnd(3, '0')}` : '';
+      const offset = m[8];
+      if (offset) {
+        if (offset !== 'Z' && offset !== 'z') {
+          const offH = Number.parseInt(offset.slice(1, 3), 10);
+          const offM = Number.parseInt(offset.slice(4, 6), 10);
+          if (offH > 23 || offM > 59) return '';
+        }
+        const normalized = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] ?? '00'}${fracMs}${offset.toUpperCase()}`;
+        const ms = Date.parse(normalized);
+        return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
       }
       const tz = timeZone?.trim();
       if (tz && tz.toUpperCase() !== 'UTC' && tz.toUpperCase() !== 'ETC/UTC' && isValidIanaTimeZone(tz)) {
-        const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?$/.exec(trimmed);
-        if (m) {
-          const year = Number.parseInt(m[1]!, 10);
-          const month = Number.parseInt(m[2]!, 10);
-          const day = Number.parseInt(m[3]!, 10);
-          const hour = Number.parseInt(m[4]!, 10);
-          const minute = Number.parseInt(m[5]!, 10);
-          const second = Number.parseInt(m[6] ?? '0', 10);
-          if (!isValidCalendarDate(year, month, day) || hour > 23 || minute > 59 || second > 59) return '';
-          const utcMs = zonedWallClockToUtcMs({ year, month, day, hour, minute, second }, tz);
-          return Number.isFinite(utcMs) ? new Date(utcMs).toISOString() : '';
-        }
+        const utcMs = zonedWallClockToUtcMs({ year, month, day, hour, minute, second }, tz);
+        if (!Number.isFinite(utcMs)) return '';
+        const msPart = m[7] ? Number.parseInt(m[7].slice(0, 3).padEnd(3, '0'), 10) : 0;
+        return new Date(utcMs + msPart).toISOString();
       }
-      const ms = Date.parse(`${trimmed}Z`);
-      return Number.isNaN(ms) ? '' : new Date(ms).toISOString();
+      const normalized = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] ?? '00'}${fracMs}Z`;
+      const ms = Date.parse(normalized);
+      return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
     };
     const out: Array<{
       id: string; title: string; startIso: string; endIso: string;
@@ -951,16 +961,30 @@ export class CalendarAccountRegistry {
     if (!this.secretStore) {
       throw new Error('Encrypted secret store is not configured; refusing to drop calendar subscription URL.');
     }
-    assertSafePublicHttpsUrl(input.url);
+    if (/[\r\n\0]/.test(input.url)) {
+      throw new Error('Invalid calendar subscription URL: control characters are not allowed');
+    }
+    const normalizedUrl = assertSafePublicHttpsUrl(input.url).toString();
     const id = `csub_${randomUUID().slice(0, 10)}`;
     const extra = this.getExtraSecrets?.();
-    const maskedUrl = maskSubscriptionUrl(input.url, extra);
+    const maskedUrl = maskSubscriptionUrl(normalizedUrl, extra);
     const calendarId = redactLocalText(input.calendarId?.trim() || `sub_${id}`, extra);
     const label = redactLocalText(input.label.trim(), extra);
-    this.db.query(
-      'INSERT INTO mod_calendar_subscriptions (id, label, masked_url, calendar_id) VALUES (?, ?, ?, ?)',
-    ).run(id, label, maskedUrl, calendarId);
-    this.secretStore.set(`calendar.subscription.${id}`, input.url.trim());
+    const savepoint = `sp_add_csub_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    this.db.exec(`SAVEPOINT ${savepoint}`);
+    try {
+      this.db.query(
+        'INSERT INTO mod_calendar_subscriptions (id, label, masked_url, calendar_id) VALUES (?, ?, ?, ?)',
+      ).run(id, label, maskedUrl, calendarId);
+      this.secretStore.set(`calendar.subscription.${id}`, normalizedUrl);
+      this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+    } catch (err) {
+      try {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+        this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+      } catch { /* ignore rollback cleanup error */ }
+      throw err;
+    }
     return { id, label, maskedUrl, calendarId };
   }
 

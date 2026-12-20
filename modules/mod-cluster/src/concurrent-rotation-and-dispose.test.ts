@@ -9,9 +9,7 @@ import {
   createEphemeralClusterSecretStore,
   FakeClusterClock,
   generateNodeKeyBundle,
-  isEffectivelyRevoked,
   issueAuthorityEntry,
-  revokeAuthorityEntry,
   verifyAndApplyAuthorityDelta,
   WsMeshTransport,
   type AuthorityDocument,
@@ -328,7 +326,7 @@ describe('mod-cluster regression suite', () => {
       if (!admitB.ok) throw new Error(admitB.reason);
       expect(nodeB.joinFromAdmissionBundle({ nodeKeys: keysB, bundle: admitB.bundle }).ok).toBe(true);
 
-      // Node B adds a sponsor `device-token:sponsor` and `member:node-c` with `parentKey: 'device-token:sponsor'`
+      // Lifecycle `member` entries MUST reject parentKey/parentKeys on initial insertion (preventing kill-switch smuggling)
       let docWithCascade: AuthorityDocument = nodeB.getAuthorityDocument()!;
       docWithCascade = issueAuthorityEntry(docWithCascade, {
         kind: 'device-token',
@@ -336,91 +334,81 @@ describe('mod-cluster regression suite', () => {
         origin: 'node-b',
         state: { label: 'Sponsor token' },
       });
-      docWithCascade = issueAuthorityEntry(docWithCascade, {
-        kind: 'member',
-        id: 'node-c',
-        origin: 'node-b',
-        parentKey: authorityEntryKey('device-token', 'sponsor'),
-        state: {
-          nodeId: 'node-c',
-          label: 'Node C',
-          version: '4.0.0',
+      expect(() =>
+        issueAuthorityEntry(docWithCascade, {
+          kind: 'member',
+          id: 'node-c',
+          origin: 'node-b',
+          parentKey: authorityEntryKey('device-token', 'sponsor'),
+          state: {
+            nodeId: 'node-c',
+            label: 'Node C',
+            version: '4.0.0',
+            identityPublicPem: keysC.identityPublicPem,
+            agreementPublicPem: keysC.agreementPublicPem,
+            updatedAt: clock.now(),
+          },
+        }),
+      ).toThrow(/cannot have a parentKey/i);
+
+      const smuggledMemberDelta = buildSignedAuthorityDelta({
+        groupId: created.groupId,
+        senderNodeId: 'node-b',
+        senderIdentityPrivatePem: keysB.identityPrivatePem,
+        entries: [
+          {
+            kind: 'member',
+            id: 'node-c',
+            revision: 1,
+            origin: 'node-b',
+            parentKey: authorityEntryKey('device-token', 'sponsor'),
+            state: {
+              nodeId: 'node-c',
+              label: 'Node C',
+              version: '4.0.0',
+              identityPublicPem: keysC.identityPublicPem,
+              agreementPublicPem: keysC.agreementPublicPem,
+              updatedAt: clock.now(),
+            },
+          },
+        ],
+      });
+      expect(nodeA.applySignedAuthorityDelta(smuggledMemberDelta).ok).toBe(false);
+      expect(nodeA.listMembers().find((m) => m.nodeId === 'node-c')).toBeUndefined();
+
+      // Direct member admission, revocation, exclusion from sealed keys/secrets, revokePeerAuth, and fresh-slot readmission
+      const admitC = await nodeA.admitMember({
+        candidateNodeId: 'node-c',
+        candidateLabel: 'Node C',
+        candidateVersion: '4.0.0',
+        candidatePublicKeys: {
           identityPublicPem: keysC.identityPublicPem,
           agreementPublicPem: keysC.agreementPublicPem,
-          updatedAt: clock.now(),
         },
+        joinKey: created.joinKey,
       });
-      const addCascadeDelta = buildSignedAuthorityDelta({
-        groupId: created.groupId,
-        senderNodeId: 'node-b',
-        senderIdentityPrivatePem: keysB.identityPrivatePem,
-        entries: Object.values(docWithCascade.entries),
-        activeMembers: [
-          { nodeId: 'node-a', agreementPublicPem: nodeA.listMembers().find((m) => m.nodeId === 'node-a')!.agreementPublicPem },
-          { nodeId: 'node-b', agreementPublicPem: keysB.agreementPublicPem },
-          { nodeId: 'node-c', agreementPublicPem: keysC.agreementPublicPem },
-        ],
-      });
-      expect(nodeA.applySignedAuthorityDelta(addCascadeDelta).ok).toBe(true);
+      expect(admitC.ok).toBe(true);
       expect(nodeA.listMembers().find((m) => m.nodeId === 'node-c')?.revoked).toBe(false);
-      expect(isEffectivelyRevoked(nodeA.getAuthorityDocument()!, 'member', 'node-c')).toBe(false);
 
-      // Now Node B revokes `device-token:sponsor` (cascade-revoking `member:node-c`)
-      const docSponsorRevoked = revokeAuthorityEntry(docWithCascade, {
-        kind: 'device-token',
-        id: 'sponsor',
-        origin: 'node-b',
-        reason: 'sponsor-revoked',
-        at: clock.now(),
-      });
-      const revokeSponsorDelta = buildSignedAuthorityDelta({
-        groupId: created.groupId,
-        senderNodeId: 'node-b',
-        senderIdentityPrivatePem: keysB.identityPrivatePem,
-        entries: Object.values(docSponsorRevoked.entries),
-        activeMembers: [
-          { nodeId: 'node-a', agreementPublicPem: nodeA.listMembers().find((m) => m.nodeId === 'node-a')!.agreementPublicPem },
-          { nodeId: 'node-b', agreementPublicPem: keysB.agreementPublicPem },
-        ],
-      });
-
-      // Verify `verifyAndApplyAuthorityDelta` directly detects cascade-revoked `node-c` in `newlyRevokedMembers`
-      const aPersistedRaw = storeA.get(CLUSTER_GROUP_MATERIAL_SECRET_KEY)!;
-      const aMaterial = JSON.parse(aPersistedRaw) as { readonly nodeKeys: { readonly agreementPrivatePem: string } };
-      const directVerify = verifyAndApplyAuthorityDelta({
-        doc: nodeA.getAuthorityDocument()!,
-        delta: revokeSponsorDelta,
-        senderKeys: {
-          identityPublicPem: keysB.identityPublicPem,
-          agreementPublicPem: keysB.agreementPublicPem,
-        },
-        localNodeId: 'node-a',
-        localAgreementPrivatePem: aMaterial.nodeKeys.agreementPrivatePem,
-      });
-      expect(directVerify.ok).toBe(true);
-      expect(directVerify.newlyRevokedMembers).toContain('node-c');
-
-      // Apply to nodeA: must trigger revokePeerAuth('node-c')
-      expect(nodeA.applySignedAuthorityDelta(revokeSponsorDelta).ok).toBe(true);
+      const forgetC = nodeA.forgetMember('node-c', 'revoked-for-test');
+      expect(forgetC.ok).toBe(true);
       expect(revokedPeersOnA).toContain('node-c');
-
-      // listMembers() MUST report node-c as revoked: true
       expect(nodeA.listMembers().find((m) => m.nodeId === 'node-c')?.revoked).toBe(true);
       expect(nodeA.isMemberRevoked('node-c')).toBe(true);
 
-      // rotateKeys() MUST NOT seal new symmetric key epoch to cascade-revoked node-c
-      const rotated = await nodeA.rotateKeys();
+      // rotateKeys({ rotateJoinKey: true }) MUST NOT seal new symmetric key epoch to revoked node-c
+      const rotated = await nodeA.rotateKeys({ rotateJoinKey: true });
       expect(rotated.authorityDelta.sealedKeyEpochs?.['node-c']).toBeUndefined();
       expect(rotated.authorityDelta.sealedKeyEpochs?.['node-a']).toBeDefined();
       expect(rotated.authorityDelta.sealedKeyEpochs?.['node-b']).toBeDefined();
 
-      // replicateSecret() MUST NOT seal secret to cascade-revoked node-c
+      // replicateSecret() MUST NOT seal secret to revoked node-c
       const secretBundle = nodeA.replicateSecret('provider.shared_config_val', 'placeholder-non-secret-value-alpha');
       expect(secretBundle.sealedByMember['node-c']).toBeUndefined();
       expect(secretBundle.sealedByMember['node-a']).toBeDefined();
       expect(secretBundle.sealedByMember['node-b']).toBeDefined();
 
-      // Re-admitting node-c MUST allocate a fresh slot (`node-c@<fp>`) rather than reusing the cascade-revoked `node-c` slot
+      // Re-admitting node-c under rotated join key MUST allocate a fresh slot (`node-c@<fp>`)
       const keysC2 = generateNodeKeyBundle();
       const readmitC = await nodeA.admitMember({
         candidateNodeId: 'node-c',
@@ -430,10 +418,9 @@ describe('mod-cluster regression suite', () => {
           identityPublicPem: keysC2.identityPublicPem,
           agreementPublicPem: keysC2.agreementPublicPem,
         },
-        joinKey: created.joinKey,
+        joinKey: rotated.newJoinKey!,
       });
       expect(readmitC.ok).toBe(true);
-      // Now node-c has an active unrevoked slot AND compareMemberSlotPriority picks the active slot over the cascade-revoked slot
       const memberCView = nodeA.listMembers().find((m) => m.nodeId === 'node-c');
       expect(memberCView?.revoked).toBe(false);
       expect(memberCView?.identityPublicPem).toBe(keysC2.identityPublicPem);

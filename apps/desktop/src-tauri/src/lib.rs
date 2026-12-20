@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
@@ -14,6 +14,7 @@ use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 struct PendingDeepLink(Mutex<Option<String>>);
 
 static NEXT_WINDOW_SEQ: AtomicU64 = AtomicU64::new(1);
+static SETUP_COMPLETE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -648,13 +649,19 @@ fn sanitize_notification_text(raw: &str, max_len: usize) -> String {
         .to_string()
 }
 
-#[tauri::command]
-fn discover_daemon() -> Result<DaemonDiscovery, String> {
+fn discover_daemon_blocking() -> Result<DaemonDiscovery, String> {
     let disc = resolve_daemon_discovery(&resolve_v4_home())?;
     if !is_daemon_reachable(&disc) {
         return Err(format!("Local daemon on {}:{} is not reachable yet", disc.host, disc.port));
     }
     Ok(disc)
+}
+
+#[tauri::command]
+async fn discover_daemon() -> Result<DaemonDiscovery, String> {
+    tauri::async_runtime::spawn_blocking(discover_daemon_blocking)
+        .await
+        .map_err(|e| format!("Failed to join daemon discovery task: {e}"))?
 }
 
 #[tauri::command]
@@ -851,19 +858,66 @@ fn build_new_window(app: &tauri::AppHandle, route: Option<&str>) -> Result<Strin
     Ok(label)
 }
 
+/// Pick the preferred existing window label: `"main"` if present, otherwise the first live window
+/// in deterministic lexicographical order.
+pub fn select_primary_window_label<'a, I>(labels: I) -> Option<&'a str>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut fallback: Option<&'a str> = None;
+    for label in labels {
+        if label == "main" {
+            return Some(label);
+        }
+        if !label.is_empty() && fallback.is_none_or(|cur| label < cur) {
+            fallback = Some(label);
+        }
+    }
+    fallback
+}
+
+fn find_primary_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(main) = app.get_webview_window("main") {
+        return Some(main);
+    }
+    let windows = app.webview_windows();
+    let label = select_primary_window_label(windows.keys().map(String::as_str))?;
+    windows.get(label).cloned()
+}
+
+fn focus_window(win: &tauri::WebviewWindow) {
+    let _ = win.unminimize();
+    let _ = win.show();
+    let _ = win.set_focus();
+}
+
+fn show_or_open_window(app: &tauri::AppHandle) {
+    if let Some(win) = find_primary_window(app) {
+        focus_window(&win);
+    } else {
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            let _ = build_new_window(&handle, None);
+        });
+    }
+}
+
+fn deliver_deep_link_to_window(app: &tauri::AppHandle, win: &tauri::WebviewWindow, hash_route: &str) {
+    focus_window(win);
+    if let Ok(js_hash) = serde_json::to_string(hash_route) {
+        let _ = win.eval(format!(
+            "window.location.hash = {js_hash}; window.dispatchEvent(new CustomEvent('goodvibes:deep-link', {{ detail: {js_hash} }}));"
+        ));
+    }
+    let _ = app.emit("goodvibes:deep-link", hash_route);
+}
+
 #[tauri::command]
 async fn open_deep_link(app: tauri::AppHandle, url: String) -> Result<String, String> {
     let route = parse_deep_link_route(&url)?;
     let hash_route = route.trim_start_matches("index.html").to_string();
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.set_focus();
-        if let Ok(js_hash) = serde_json::to_string(&hash_route) {
-            let _ = win.eval(format!(
-                "window.location.hash = {js_hash}; window.dispatchEvent(new CustomEvent('goodvibes:deep-link', {{ detail: {js_hash} }}));"
-            ));
-        }
-        let _ = app.emit("goodvibes:deep-link", &hash_route);
+    if let Some(win) = find_primary_window(&app) {
+        deliver_deep_link_to_window(&app, &win, &hash_route);
         return Ok(hash_route);
     }
     tauri::async_runtime::spawn_blocking(move || build_new_window(&app, Some(&hash_route)))
@@ -933,8 +987,7 @@ fn find_checkout_daemon_entry(start_dir: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-#[tauri::command]
-fn start_local_daemon() -> Result<String, String> {
+fn start_local_daemon_blocking() -> Result<String, String> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
@@ -1000,6 +1053,13 @@ fn start_local_daemon() -> Result<String, String> {
     Err("Could not find `goodvibes-daemon` or `goodvibes` in sibling dir, ~/.goodvibes/bin, ~/.local/bin, or PATH".to_string())
 }
 
+#[tauri::command]
+async fn start_local_daemon() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(start_local_daemon_blocking)
+        .await
+        .map_err(|e| format!("Failed to join daemon start task: {e}"))?
+}
+
 pub fn run() {
     let cold_deep_link = std::env::args()
         .skip(1)
@@ -1009,16 +1069,20 @@ pub fn run() {
     let app = tauri::Builder::default()
         .manage(PendingDeepLink(Mutex::new(cold_deep_link)))
         .setup(|app| {
-            // Auto-start local daemon if discovery is missing OR stale/unreachable on loopback
+            // Auto-start local daemon on a background thread so UI creation never blocks on TCP health probes
             let no_autostart = std::env::var("GOODVIBES_NO_AUTOSTART_DAEMON")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-            let live_daemon = resolve_daemon_discovery(&resolve_v4_home())
-                .ok()
-                .filter(is_daemon_reachable)
-                .is_some();
-            if !no_autostart && !live_daemon {
-                let _ = start_local_daemon();
+            if !no_autostart {
+                std::thread::spawn(|| {
+                    let live_daemon = resolve_daemon_discovery(&resolve_v4_home())
+                        .ok()
+                        .filter(is_daemon_reachable)
+                        .is_some();
+                    if !live_daemon {
+                        let _ = start_local_daemon_blocking();
+                    }
+                });
             }
 
             // Native App & Edit Menu (ensures macOS Cmd+C/V/X/A/Z and standard desktop menus work)
@@ -1047,10 +1111,7 @@ pub fn run() {
                         let _ = build_new_window(&handle, None);
                     });
                 } else if event.id().as_ref() == "tray-show" {
-                    if let Some(win) = app_handle.get_webview_window("main") {
-                        let _ = win.show();
-                        let _ = win.set_focus();
-                    }
+                    show_or_open_window(app_handle);
                 } else if event.id().as_ref() == "tray-quit" {
                     app_handle.exit(0);
                 }
@@ -1074,10 +1135,7 @@ pub fn run() {
                             ..
                         } = event
                         {
-                            if let Some(win) = tray.app_handle().get_webview_window("main") {
-                                let _ = win.show();
-                                let _ = win.set_focus();
-                            }
+                            show_or_open_window(tray.app_handle());
                         }
                     });
                 if let Some(icon) = app.default_window_icon() {
@@ -1122,6 +1180,7 @@ pub fn run() {
                     }
                 });
             }
+            SETUP_COMPLETE.store(true, Ordering::Release);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1145,15 +1204,13 @@ pub fn run() {
             for u in urls {
                 if let Ok(route) = parse_deep_link_route(u.as_str()) {
                     let hash_route = route.trim_start_matches("index.html").to_string();
-                    if let Some(win) = _app_handle.get_webview_window("main") {
-                        let _ = win.show();
-                        let _ = win.set_focus();
-                        if let Ok(js_hash) = serde_json::to_string(&hash_route) {
-                            let _ = win.eval(format!(
-                                "window.location.hash = {js_hash}; window.dispatchEvent(new CustomEvent('goodvibes:deep-link', {{ detail: {js_hash} }}));"
-                            ));
-                        }
-                        let _ = _app_handle.emit("goodvibes:deep-link", &hash_route);
+                    if let Some(win) = find_primary_window(_app_handle) {
+                        deliver_deep_link_to_window(_app_handle, &win, &hash_route);
+                    } else if SETUP_COMPLETE.load(Ordering::Acquire) {
+                        let handle = _app_handle.clone();
+                        std::thread::spawn(move || {
+                            let _ = build_new_window(&handle, Some(&hash_route));
+                        });
                     } else if let Ok(mut pending) = _app_handle.state::<PendingDeepLink>().0.lock() {
                         *pending = Some(hash_route);
                     }
@@ -1671,6 +1728,33 @@ mod tests {
         let truncated = sanitize_notification_text(unicode, 6);
         assert_eq!(truncated.chars().count(), 6);
         assert!(truncated.starts_with('🔥'));
+    }
+
+    #[test]
+    fn selects_primary_window_with_fallback_when_main_is_closed() {
+        assert_eq!(
+            select_primary_window_label(["goodvibes-win-2", "main", "goodvibes-win-1"]),
+            Some("main")
+        );
+        assert_eq!(
+            select_primary_window_label(["goodvibes-win-2", "goodvibes-win-1"]),
+            Some("goodvibes-win-1")
+        );
+        assert_eq!(select_primary_window_label(std::iter::empty::<&str>()), None);
+    }
+
+    #[test]
+    fn verifies_async_daemon_commands_avoid_blocking_ui_thread() {
+        let lib_src = fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
+            .expect("read src/lib.rs");
+        assert!(
+            lib_src.contains("async fn discover_daemon()"),
+            "discover_daemon must be async so blocking health/PID probes run off the UI thread"
+        );
+        assert!(
+            lib_src.contains("async fn start_local_daemon()"),
+            "start_local_daemon must be async so binary spawning runs off the UI thread"
+        );
     }
 
     #[test]

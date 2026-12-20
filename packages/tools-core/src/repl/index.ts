@@ -22,6 +22,7 @@ export type ReplRuntime = 'javascript' | 'typescript' | 'python' | 'sql' | 'grap
 export const MAX_REPL_SCRIPT_BYTES = 120_000;
 export const REPL_HISTORY_LIMIT = 200;
 export const REPL_HISTORY_PAGE = 20;
+export const MAX_REPL_SESSIONS = 128;
 export const DEFAULT_REPL_TIMEOUT_MS = 120_000;
 
 export interface ReplHistoryEntry {
@@ -34,14 +35,27 @@ export interface ReplHistoryEntry {
 
 export class ReplHistoryStore {
   private readonly bySession = new Map<string, ReplHistoryEntry[]>();
+  private readonly maxSessions: number;
+
+  constructor(maxSessions = MAX_REPL_SESSIONS) {
+    this.maxSessions = Math.max(1, Math.floor(maxSessions));
+  }
 
   push(sessionId: string, entry: ReplHistoryEntry): void {
-    const list = this.bySession.get(sessionId) ?? [];
+    const existing = this.bySession.get(sessionId);
+    const list = existing ?? [];
     list.push(entry);
     if (list.length > REPL_HISTORY_LIMIT) {
       list.splice(0, list.length - REPL_HISTORY_LIMIT);
     }
+    // Promote session to most-recently-used and enforce bounded cross-session LRU cap
+    this.bySession.delete(sessionId);
     this.bySession.set(sessionId, list);
+    while (this.bySession.size > this.maxSessions) {
+      const oldest = this.bySession.keys().next().value;
+      if (oldest === undefined) break;
+      this.bySession.delete(oldest);
+    }
   }
 
   page(sessionId: string, offset?: number, limit = REPL_HISTORY_PAGE): {
@@ -50,7 +64,12 @@ export class ReplHistoryStore {
     readonly limit: number;
     readonly entries: readonly ReplHistoryEntry[];
   } {
-    const list = this.bySession.get(sessionId) ?? [];
+    const existing = this.bySession.get(sessionId);
+    if (existing) {
+      this.bySession.delete(sessionId);
+      this.bySession.set(sessionId, existing);
+    }
+    const list = existing ?? [];
     const safeLimit = Math.max(0, Math.floor(limit));
     const safeOffset =
       offset !== undefined
@@ -62,6 +81,18 @@ export class ReplHistoryStore {
       limit: safeLimit,
       entries: list.slice(safeOffset, safeOffset + safeLimit),
     };
+  }
+
+  clearSession(sessionId: string): void {
+    this.bySession.delete(sessionId);
+  }
+
+  clear(): void {
+    this.bySession.clear();
+  }
+
+  get sessionCount(): number {
+    return this.bySession.size;
   }
 }
 

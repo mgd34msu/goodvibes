@@ -70,6 +70,8 @@ export interface BundleManifestV1 {
   readonly kind: BundleKind;
   readonly author: string;
   readonly minRuntimeVersion?: string | undefined;
+  readonly entry?: string | undefined;
+  readonly main?: string | undefined;
   readonly capabilities: BundleCapabilities;
 }
 
@@ -179,6 +181,13 @@ export function validateBundleManifest(
     readStrArr('channels', channels);
   }
 
+  if (rec['entry'] !== undefined && (typeof rec['entry'] !== 'string' || !rec['entry'].trim())) {
+    errors.push('Bundle "entry" must be a non-empty string when specified.');
+  }
+  if (rec['main'] !== undefined && (typeof rec['main'] !== 'string' || !rec['main'].trim())) {
+    errors.push('Bundle "main" must be a non-empty string when specified.');
+  }
+
   if (errors.length > 0) return { ok: false, errors };
   return {
     ok: true,
@@ -191,6 +200,8 @@ export function validateBundleManifest(
       kind: kind as BundleKind,
       author,
       ...(typeof rec['minRuntimeVersion'] === 'string' ? { minRuntimeVersion: rec['minRuntimeVersion'] } : {}),
+      ...(typeof rec['entry'] === 'string' ? { entry: rec['entry'].trim() } : {}),
+      ...(typeof rec['main'] === 'string' ? { main: rec['main'].trim() } : {}),
       capabilities: { runtime, tools, hooks, configDomains, channels },
     },
   };
@@ -652,7 +663,9 @@ function normalizeAndCheckArchivePath(rawPath: string, isDir: boolean): string {
     }
   }
   const normalized = posix.join(...segments);
-  if (normalized === RESERVED_GRANT_FILENAME || normalized.endsWith(`/${RESERVED_GRANT_FILENAME}`)) {
+  const lower = normalized.toLowerCase();
+  const reservedLower = RESERVED_GRANT_FILENAME.toLowerCase();
+  if (lower === reservedLower || lower.endsWith(`/${reservedLower}`)) {
     throw new Error(`Bundles may not ship reserved file "${RESERVED_GRANT_FILENAME}".`);
   }
   return normalized;
@@ -690,6 +703,8 @@ export function unpackBundleArchive(bytes: Uint8Array): UnpackedBundle {
 
   const files = new Map<string, Uint8Array>();
   const dirs = new Set<string>();
+  const filesLower = new Set<string>();
+  const dirsLower = new Set<string>();
   let offset = 0;
   let nextPaxPath: string | undefined;
   let hasPendingPax = false;
@@ -767,20 +782,34 @@ export function unpackBundleArchive(bytes: Uint8Array): UnpackedBundle {
     if (!relPath) continue;
 
     // Check parent prefixes do not collide with existing files for BOTH directory and file entries
+    // (including case-insensitive collisions for APFS/NTFS safety)
     const parts = relPath.split('/');
     for (let i = 1; i < parts.length; i += 1) {
       const parent = parts.slice(0, i).join('/');
-      if (files.has(parent)) throw new Error(`Archive parent path "${parent}" conflicts with file`);
+      const parentLower = parent.toLowerCase();
+      if (files.has(parent) || filesLower.has(parentLower)) {
+        throw new Error(`Archive parent path "${parent}" conflicts with file`);
+      }
       dirs.add(parent);
+      dirsLower.add(parentLower);
     }
 
+    const relLower = relPath.toLowerCase();
     if (isDir) {
-      if (files.has(relPath)) throw new Error(`Archive file/directory conflict at "${relPath}"`);
+      if (files.has(relPath) || filesLower.has(relLower)) {
+        throw new Error(`Archive file/directory conflict at "${relPath}"`);
+      }
       dirs.add(relPath);
+      dirsLower.add(relLower);
     } else {
-      if (files.has(relPath)) throw new Error(`Duplicate archive entry "${relPath}"`);
-      if (dirs.has(relPath)) throw new Error(`Archive directory/file conflict at "${relPath}"`);
+      if (files.has(relPath) || filesLower.has(relLower)) {
+        throw new Error(`Duplicate archive entry "${relPath}"`);
+      }
+      if (dirs.has(relPath) || dirsLower.has(relLower)) {
+        throw new Error(`Archive directory/file conflict at "${relPath}"`);
+      }
       files.set(relPath, new Uint8Array(payload));
+      filesLower.add(relLower);
     }
   }
 

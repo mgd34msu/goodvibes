@@ -383,6 +383,7 @@ export class CloudflareTunnelConnector {
   };
   private running: TunnelConnectorStartInput | null = null;
   private child: ContainedProcessHandle | null = null;
+  private probeChild: ContainedProcessHandle | null = null;
   private tokenFilePath: string | null = null;
   private ephemeralTokenDir: string | null = null;
   private ephemeralWorkDir: string | null = null;
@@ -451,7 +452,10 @@ export class CloudflareTunnelConnector {
     }
   }
 
-  private async probeTokenFileSupport(binary: string): Promise<boolean> {
+  private async probeTokenFileSupport(binary: string, expectedGen: number): Promise<boolean> {
+    if (this.stopping || this.lifecycleGen !== expectedGen) {
+      return false;
+    }
     if (this.options.supportsTokenFile) {
       return Boolean(await this.options.supportsTokenFile(binary));
     }
@@ -467,10 +471,14 @@ export class CloudflareTunnelConnector {
     if (cached !== undefined) return cached;
 
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let proc: ContainedProcessHandle | null = null;
     try {
+      if (this.stopping || this.lifecycleGen !== expectedGen) {
+        return false;
+      }
       const cwd = this.resolveWorkingDir();
       const extraRoBinds = collectBinaryRoBinds(binary, this.options.extraRoBinds);
-      const proc = spawnContainedProcess([binary, 'tunnel', 'run', '--help'], {
+      proc = spawnContainedProcess([binary, 'tunnel', 'run', '--help'], {
         cwd,
         env: buildSanitizedEnv(this.options.baseEnv ?? process.env),
         stdin: 'ignore',
@@ -481,11 +489,13 @@ export class CloudflareTunnelConnector {
         isolateNetwork: sandboxPolicy === 'contain',
         extraRoBinds,
       });
+      this.probeChild = proc;
 
       let timedOut = false;
+      const spawned = proc;
       timer = setTimeout(() => {
         timedOut = true;
-        void stopChildGracefully(proc, { graceMs: 250 });
+        void stopChildGracefully(spawned, { graceMs: 250 });
       }, 5_000);
       (timer as unknown as { unref?: () => void }).unref?.();
 
@@ -494,6 +504,9 @@ export class CloudflareTunnelConnector {
         readStreamCappedText(proc.stderr, MAX_PROBE_OUTPUT_BYTES),
         proc.exited,
       ]);
+      if (this.stopping || this.lifecycleGen !== expectedGen) {
+        return false;
+      }
       const supports = `${stdout}${stderr}`.includes('--token-file');
       // Only cache definitive results (positive support, or clean exit 0 without timeout)
       // so transient probe failures never permanently downgrade token delivery to TUNNEL_TOKEN env.
@@ -505,6 +518,9 @@ export class CloudflareTunnelConnector {
       return false;
     } finally {
       if (timer) clearTimeout(timer);
+      if (proc && this.probeChild === proc) {
+        this.probeChild = null;
+      }
     }
   }
 
@@ -752,7 +768,7 @@ export class CloudflareTunnelConnector {
     } else if (deliveryMode === 'stdin') {
       useStdin = true;
     } else if (deliveryMode === 'auto') {
-      useTokenFile = await this.probeTokenFileSupport(binary);
+      useTokenFile = await this.probeTokenFileSupport(binary, expectedGen);
     }
 
     if (this.stopping || this.running !== target || this.lifecycleGen !== expectedGen) {
@@ -1015,6 +1031,8 @@ export class CloudflareTunnelConnector {
     }
     const active = this.child;
     this.child = null;
+    const activeProbe = this.probeChild;
+    this.probeChild = null;
     // Snapshot and clear per-generation paths BEFORE awaiting child exit so an overlapping
     // start() never has its live token file or ephemeral working dir deleted when this stop resumes.
     const tokenFileToRemove = this.tokenFilePath;
@@ -1023,16 +1041,23 @@ export class CloudflareTunnelConnector {
     this.ephemeralTokenDir = null;
     const workDirToRemove = this.ephemeralWorkDir;
     this.ephemeralWorkDir = null;
-    if (active || tokenFileToRemove || tokenDirToRemove || workDirToRemove) {
+    if (active || activeProbe || tokenFileToRemove || tokenDirToRemove || workDirToRemove) {
       let teardown!: Promise<void>;
       teardown = (async () => {
         try {
+          const graceMs =
+            this.options.stopGraceMs !== undefined && Number.isFinite(this.options.stopGraceMs) && this.options.stopGraceMs >= 0
+              ? this.options.stopGraceMs
+              : 250;
+          const stops: Promise<void>[] = [];
           if (active) {
-            const graceMs =
-              this.options.stopGraceMs !== undefined && Number.isFinite(this.options.stopGraceMs) && this.options.stopGraceMs >= 0
-                ? this.options.stopGraceMs
-                : 250;
-            await stopChildGracefully(active, { graceMs });
+            stops.push(stopChildGracefully(active, { graceMs }).then(() => undefined));
+          }
+          if (activeProbe) {
+            stops.push(stopChildGracefully(activeProbe, { graceMs }).then(() => undefined));
+          }
+          if (stops.length > 0) {
+            await Promise.allSettled(stops);
           }
         } finally {
           this.removeSnapshottedPaths(tokenFileToRemove, tokenDirToRemove, workDirToRemove);

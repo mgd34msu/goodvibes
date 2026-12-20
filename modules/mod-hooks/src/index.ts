@@ -418,6 +418,7 @@ export class HookChainEngine {
   private readonly secretStore?: HookSecretStore | undefined;
   private readonly requireOsContainment?: (() => boolean) | undefined;
   private readonly memoryTraces: HookTraceRecord[] = [];
+  private readonly disposeController = new AbortController();
 
   constructor(
     db?: Database,
@@ -639,6 +640,56 @@ export class HookChainEngine {
     this.db?.exec('DELETE FROM mod_hooks');
   }
 
+  dispose(): void {
+    if (!this.disposeController.signal.aborted) {
+      this.disposeController.abort(new Error('HookChainEngine disposed'));
+    }
+  }
+
+  private createLinkedSignal(
+    callerSignal: AbortSignal | undefined,
+    timeoutMs: number,
+    timeoutMessage: string,
+  ): { readonly signal: AbortSignal; readonly cleanup: () => void } {
+    const controller = new AbortController();
+    const onDispose = (): void => {
+      if (!controller.signal.aborted) {
+        controller.abort(this.disposeController.signal.reason ?? new Error('HookChainEngine disposed'));
+      }
+    };
+    const onCallerAbort = (): void => {
+      if (!controller.signal.aborted) {
+        controller.abort(callerSignal?.reason ?? new Error('Hook dispatch cancelled'));
+      }
+    };
+    if (this.disposeController.signal.aborted) {
+      onDispose();
+    } else {
+      this.disposeController.signal.addEventListener('abort', onDispose, { once: true });
+    }
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        onCallerAbort();
+      } else {
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+    }
+    const timer = setTimeout(() => {
+      if (!controller.signal.aborted) {
+        controller.abort(new DOMException(timeoutMessage, 'TimeoutError'));
+      }
+    }, timeoutMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    return {
+      signal: controller.signal,
+      cleanup: () => {
+        clearTimeout(timer);
+        this.disposeController.signal.removeEventListener('abort', onDispose);
+        callerSignal?.removeEventListener('abort', onCallerAbort);
+      },
+    };
+  }
+
   dispatch(
     stage: HookStage,
     toolName: string,
@@ -684,6 +735,7 @@ export class HookChainEngine {
       readonly fetchImpl?: typeof fetch | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly commandRunner?: HookCommandRunnerFn | undefined;
+      readonly signal?: AbortSignal | undefined;
     },
   ): Promise<HookDispatchResult> {
     const warnings: string[] = [];
@@ -860,8 +912,7 @@ export class HookChainEngine {
           eventPath: context?.eventPath,
           ...(redactedInput !== undefined ? { input: redactedInput } : {}),
         });
-        const invokeHttp = async (): Promise<Response> => {
-          const signal = AbortSignal.timeout(10_000);
+        const invokeHttp = async (signal: AbortSignal): Promise<Response> => {
           const headers = { 'content-type': 'application/json' };
           if (fetchImpl === fetch && safeDest.addresses.length > 0) {
             const pinnedResp = await pinnedHttpRequestAnyAddress(safeDest.url, safeDest.addresses, {
@@ -885,65 +936,83 @@ export class HookChainEngine {
           });
         };
         if (rule.asyncBackground && !stage.startsWith('pre-')) {
-          void invokeHttp().then((r) => r.body?.cancel().catch(() => {})).catch(() => {});
+          const { signal: bgSignal, cleanup: bgCleanup } = this.createLinkedSignal(
+            context?.signal,
+            10_000,
+            'HTTP hook request timed out',
+          );
+          void invokeHttp(bgSignal)
+            .then((r) => r.body?.cancel().catch(() => {}))
+            .catch(() => {})
+            .finally(() => bgCleanup());
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'background', durationMs: 0 });
           continue;
         }
-        let resp: Response;
+        const { signal: httpSignal, cleanup: httpCleanup } = this.createLinkedSignal(
+          context?.signal,
+          10_000,
+          'HTTP hook request timed out',
+        );
         try {
-          resp = await invokeHttp();
-        } catch (err) {
-          const dur = Date.now() - t0;
-          const reason = scrubHookErrorMessage(err instanceof Error ? err.message : 'HTTP hook request failed', url, extra).slice(0, 300);
-          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook request failed (fail-closed): ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
-        }
-        const dur = Date.now() - t0;
-        if (!resp.ok) {
-          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: `HTTP ${resp.status}` });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook rejected (HTTP ${resp.status})`, ...(additionalContext.length ? { additionalContext } : {}) };
-        }
-        const mediaType = extractMediaType(resp.headers.get('content-type'));
-        const isJsonResp = isJsonHookMediaType(mediaType);
-        if (isJsonResp) {
-          let parsed: unknown;
+          let resp: Response;
           try {
-            parsed = await readBoundedJsonStrict(resp, 32 * 1024, 'HTTP hook');
+            resp = await invokeHttp(httpSignal);
           } catch (err) {
-            const detail = scrubHookErrorMessage(err instanceof Error ? err.message : 'Malformed or oversized JSON from HTTP hook', url, extra);
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail });
-            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook returned invalid JSON response: ${detail}`, ...(additionalContext.length ? { additionalContext } : {}) };
-          }
-          const validated = validateRichHookPayload(parsed, 'HTTP hook');
-          if (validated.kind === 'malformed') {
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: validated.reason });
-            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: validated.reason, ...(additionalContext.length ? { additionalContext } : {}) };
-          }
-          const data = validated.value;
-          if (data.additionalContext) additionalContext.push(redactLocalText(data.additionalContext, extra));
-          if (data.updatedInput) {
-            updatedInput = { ...(updatedInput ?? {}), ...data.updatedInput };
-          }
-          if (data.allow === false || data.decision === 'deny') {
-            const reason = redactLocalText(data.reason ?? rule.message, extra);
+            const dur = Date.now() - t0;
+            const reason = scrubHookErrorMessage(err instanceof Error ? err.message : 'HTTP hook request failed', url, extra).slice(0, 300);
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook request failed (fail-closed): ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
           }
-          if (data.decision === 'ask') {
-            const reason = redactLocalText(data.reason ?? rule.message, extra);
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'ask', durationMs: dur, detail: reason });
-            return { allowed: false, decision: 'ask', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          const dur = Date.now() - t0;
+          if (!resp.ok) {
+            await resp.body?.cancel().catch(() => {});
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: `HTTP ${resp.status}` });
+            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook rejected (HTTP ${resp.status})`, ...(additionalContext.length ? { additionalContext } : {}) };
           }
-        } else {
-          await resp.body?.cancel().catch(() => {});
-          if (stage.startsWith('pre-')) {
-            const reason = `HTTP hook returned unexpected non-JSON Content-Type "${mediaType}" on blocking stage (fail-closed)`;
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          const mediaType = extractMediaType(resp.headers.get('content-type'));
+          const isJsonResp = isJsonHookMediaType(mediaType);
+          if (isJsonResp) {
+            let parsed: unknown;
+            try {
+              parsed = await readBoundedJsonStrict(resp, 32 * 1024, 'HTTP hook');
+            } catch (err) {
+              const detail = scrubHookErrorMessage(err instanceof Error ? err.message : 'Malformed or oversized JSON from HTTP hook', url, extra);
+              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail });
+              return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook returned invalid JSON response: ${detail}`, ...(additionalContext.length ? { additionalContext } : {}) };
+            }
+            const validated = validateRichHookPayload(parsed, 'HTTP hook');
+            if (validated.kind === 'malformed') {
+              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: validated.reason });
+              return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: validated.reason, ...(additionalContext.length ? { additionalContext } : {}) };
+            }
+            const data = validated.value;
+            if (data.additionalContext) additionalContext.push(redactLocalText(data.additionalContext, extra));
+            if (data.updatedInput) {
+              updatedInput = { ...(updatedInput ?? {}), ...data.updatedInput };
+            }
+            if (data.allow === false || data.decision === 'deny') {
+              const reason = redactLocalText(data.reason ?? rule.message, extra);
+              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
+              return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+            }
+            if (data.decision === 'ask') {
+              const reason = redactLocalText(data.reason ?? rule.message, extra);
+              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'ask', durationMs: dur, detail: reason });
+              return { allowed: false, decision: 'ask', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+            }
+          } else {
+            await resp.body?.cancel().catch(() => {});
+            if (stage.startsWith('pre-')) {
+              const reason = `HTTP hook returned unexpected non-JSON Content-Type "${mediaType}" on blocking stage (fail-closed)`;
+              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
+              return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+            }
           }
+          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'allow', durationMs: dur });
+          continue;
+        } finally {
+          httpCleanup();
         }
-        this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'allow', durationMs: dur });
-        continue;
       }
 
       if (rule.runner === 'prompt') {
@@ -957,6 +1026,11 @@ export class HookChainEngine {
           continue;
         }
         const t0 = Date.now();
+        const { signal, cleanup } = this.createLinkedSignal(
+          context?.signal,
+          15_000,
+          'Prompt hook evaluation timed out',
+        );
         try {
           const run = await hookContractSearchBattery.run(
             port,
@@ -965,7 +1039,7 @@ export class HookChainEngine {
               toolName,
               summary: redactLocalText(context?.summary ?? '', extra),
             },
-            { site: 'mod-hooks.prompt-rule' },
+            { site: 'mod-hooks.prompt-rule', signal },
           );
           const dur = Date.now() - t0;
           const reading = run.readings.applies;
@@ -983,11 +1057,14 @@ export class HookChainEngine {
             continue;
           }
         } catch {
+          const dur = Date.now() - t0;
           if (rule.action === 'deny' || rule.action === 'ask') {
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: rule.action, durationMs: 0, detail: 'Prompt hook evaluation unavailable' });
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: rule.action, durationMs: dur, detail: 'Prompt hook evaluation unavailable' });
             return { allowed: false, decision: rule.action, warnings, deniedBy: rule.name, reason: rule.message };
           }
           continue;
+        } finally {
+          cleanup();
         }
       }
 
@@ -1138,6 +1215,7 @@ export function createHooksModule(
     },
     dispose() {
       onEngineReady?.(null);
+      engine?.dispose();
       engine = undefined;
     },
   });

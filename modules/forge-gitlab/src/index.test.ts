@@ -97,4 +97,39 @@ describe('forge-gitlab', () => {
     })).rejects.toThrow(/unattributed/i);
     expect(createCalls).toBe(1);
   });
+
+  test('passes full untruncated read summaries (>40,000 chars) to taintLedger.recordRead without pre-truncating at 32 KiB', async () => {
+    const taintReads: Array<{ sessionId: string; surface: string; origin: string; text: string }> = [];
+    const padding = 'x'.repeat(2_000);
+    const tailMarker = 'TAIL_MARKER_UNTRUSTED_GITLAB_9911';
+    const manyMrs = Array.from({ length: 25 }, (_, idx) => ({
+      iid: idx + 1,
+      title: idx === 24 ? `${padding} ${tailMarker}` : `${padding} mr-${idx + 1}`,
+      state: 'opened',
+      web_url: `https://gitlab.com/g/p/-/merge_requests/${idx + 1}`,
+      source_branch: 'feat',
+      target_branch: 'main',
+    }));
+    const svc = new GitLabForgeService(
+      async () => Response.json(manyMrs),
+      { GITLAB_TOKEN: 'glpat-tok-123456' },
+    );
+    const mod = createGitLabForgeModule(svc, {
+      exposure: { record: () => {} },
+      taintLedger: {
+        recordRead: (sessionId, surface, origin, text) => { taintReads.push({ sessionId, surface, origin, text }); },
+      },
+    });
+    const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+    await mod.setup({
+      registerRpc: (def) => {
+        rpcs.set(def.method, async (p) => def.handler((def.inputSchema ? def.inputSchema.parse(p) : p) as never));
+      },
+    } as ModuleContext);
+
+    await rpcs.get('gitlab.mrs.list')!({ projectPath: 'g/p', sessionId: 'sess-large-gl' });
+    expect(taintReads).toHaveLength(1);
+    expect(taintReads[0]!.text.length).toBeGreaterThan(40_000);
+    expect(taintReads[0]!.text).toContain(tailMarker);
+  });
 });

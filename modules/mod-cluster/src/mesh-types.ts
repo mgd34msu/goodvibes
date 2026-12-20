@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import type { ClusterClock } from './clock.ts';
 import type { ClusterRoleName, SurfaceElectionSnapshot } from './election.ts';
 import type { NodeKeyBundle } from './group-crypto.ts';
-import { MAX_ENVELOPE_BYTES, type KeyEpochEntry } from './protocol-envelope.ts';
+import { MAX_DATAGRAM_SKEW_MS, MAX_ENVELOPE_BYTES, type KeyEpochEntry } from './protocol-envelope.ts';
 
 export type ClusterSecretScope = 'daemon-needed' | 'surface-local';
 
@@ -96,12 +96,15 @@ export interface WsMeshListeningInfo {
 
 export interface WsLikeSocket {
   readonly readyState: number;
+  readonly bufferedAmount?: number | undefined;
   send(data: string): void;
   close(): void;
   addEventListener(type: string, listener: (ev: { readonly data?: unknown }) => void): void;
 }
 
 export const MAX_WIRE_FRAME_BYTES = MAX_ENVELOPE_BYTES * 4; // 128 KiB hard ceiling for signed authority deltas + sealed epochs
+export const MAX_PEER_WRITE_BUFFER_BYTES = 4 * 1024 * 1024; // 4 MiB hard cap per stalled/half-open peer socket
+export const MAX_NEW_KEYLESS_REVOKED_MEMBERS_PER_DELTA = 16;
 export const MAX_INBOUND_SOCKETS = 64;
 export const MAX_UNAUTHENTICATED_INBOUND_SOCKETS = 16;
 export const MAX_UNAUTHENTICATED_INBOUND_PER_IP = 4;
@@ -121,6 +124,7 @@ export const MAX_RETIRED_AUTHORITY_TRANSFERS = 256;
 export const MAX_AUTHORITY_REASSEMBLED_BYTES =
   MAX_AUTHORITY_CHUNK_PAYLOAD_BYTES * MAX_AUTHORITY_CHUNKS_PER_TRANSFER;
 export const AUTHORITY_CHUNK_TTL_MS = 60_000;
+export const RETIRED_AUTHORITY_TRANSFER_TTL_MS = 2 * MAX_DATAGRAM_SKEW_MS;
 export const MAX_OUTBOUND_CHALLENGES_PER_PEER = 4;
 
 export const ALLOWED_AUTHORITY_SIGNED_FRAME_KEYS: ReadonlySet<string> = new Set(['kind', 'delta']);
@@ -132,6 +136,7 @@ export const ALLOWED_AUTHORITY_SIGNED_CHUNK_FRAME_KEYS: ReadonlySet<string> = ne
   'index',
   'total',
   'sha256',
+  'issuedAt',
   'dataBase64Url',
   'signature',
 ]);

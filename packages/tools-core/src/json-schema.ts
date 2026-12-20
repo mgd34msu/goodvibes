@@ -122,25 +122,49 @@ const GEMINI_TYPE_MAP = new Map<string, string>([
 /**
  * Convert a standard JSON Schema into Gemini's uppercase `Schema` format
  * (`OBJECT`, `STRING`, `INTEGER`, `NUMBER`, `BOOLEAN`, `ARRAY`) without
- * unsupported `additionalProperties` or `anyOf` keywords.
+ * unsupported `additionalProperties`, `anyOf`, or `oneOf` keywords.
  */
 export function jsonSchemaToGeminiSchema(schema: JsonSchemaObject, depth = 0): JsonSchemaObject {
   if (!schema || typeof schema !== 'object' || Array.isArray(schema) || depth > 32) {
     return { type: 'STRING' };
   }
-  // Map JSON Schema `anyOf` unions to their first concrete branch for Gemini compatibility
-  if (Array.isArray(schema['anyOf']) && schema['anyOf'].length > 0) {
-    const firstBranch = schema['anyOf'].find(
+  // Map JSON Schema `anyOf` / `oneOf` unions to their first non-null concrete branch for Gemini compatibility,
+  // preserving outer `description` when present.
+  const unionBranches = Array.isArray(schema['anyOf']) && schema['anyOf'].length > 0
+    ? schema['anyOf']
+    : Array.isArray(schema['oneOf']) && schema['oneOf'].length > 0
+      ? schema['oneOf']
+      : undefined;
+  if (unionBranches) {
+    const firstBranch = unionBranches.find(
       (b): b is JsonSchemaObject =>
         Boolean(b && typeof b === 'object' && !Array.isArray(b) && (b as JsonSchemaObject)['type'] !== 'null'),
     );
-    if (firstBranch) return jsonSchemaToGeminiSchema(firstBranch, depth + 1);
-    return { type: 'STRING' };
+    const converted = firstBranch ? jsonSchemaToGeminiSchema(firstBranch, depth + 1) : { type: 'STRING' };
+    if (typeof schema['description'] === 'string') {
+      return { ...converted, description: schema['description'] };
+    }
+    return converted;
   }
-  const rawType = typeof schema['type'] === 'string' ? schema['type'].toLowerCase() : 'object';
-  const out: JsonSchemaObject = { type: GEMINI_TYPE_MAP.get(rawType) ?? 'STRING' };
+  let rawType = 'object';
+  if (typeof schema['type'] === 'string') {
+    rawType = schema['type'].toLowerCase();
+  } else if (Array.isArray(schema['type'])) {
+    const firstNonNull = schema['type'].find(
+      (t): t is string => typeof t === 'string' && t.toLowerCase() !== 'null',
+    );
+    rawType = firstNonNull ? firstNonNull.toLowerCase() : 'string';
+  }
+  const geminiType = GEMINI_TYPE_MAP.get(rawType) ?? 'STRING';
+  const out: JsonSchemaObject = { type: geminiType };
   if (typeof schema['description'] === 'string') out['description'] = schema['description'];
-  if (Array.isArray(schema['enum'])) out['enum'] = schema['enum'];
+  // Gemini only supports string `enum` values on `STRING` schemas
+  if (geminiType === 'STRING' && Array.isArray(schema['enum'])) {
+    const stringValues = schema['enum'].filter((v): v is string => typeof v === 'string');
+    if (stringValues.length > 0) {
+      out['enum'] = stringValues;
+    }
+  }
   if (rawType === 'object') {
     const rawProps = schema['properties'];
     const props =
@@ -173,8 +197,16 @@ export function jsonSchemaToGeminiSchema(schema: JsonSchemaObject, depth = 0): J
         }
       }
     }
-  } else if (rawType === 'array' && schema['items'] && typeof schema['items'] === 'object' && !Array.isArray(schema['items'])) {
-    out['items'] = jsonSchemaToGeminiSchema(schema['items'] as JsonSchemaObject, depth + 1);
+  } else if (rawType === 'array') {
+    // Gemini rejects ARRAY schemas without `items`
+    const rawItems = schema['items'];
+    if (rawItems && typeof rawItems === 'object' && !Array.isArray(rawItems)) {
+      out['items'] = jsonSchemaToGeminiSchema(rawItems as JsonSchemaObject, depth + 1);
+    } else if (Array.isArray(rawItems) && rawItems[0] && typeof rawItems[0] === 'object' && !Array.isArray(rawItems[0])) {
+      out['items'] = jsonSchemaToGeminiSchema(rawItems[0] as JsonSchemaObject, depth + 1);
+    } else {
+      out['items'] = { type: 'STRING' };
+    }
   }
   return out;
 }

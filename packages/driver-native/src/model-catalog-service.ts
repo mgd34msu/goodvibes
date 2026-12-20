@@ -11,7 +11,7 @@ import {
 } from '@goodvibes/sandbox';
 import { FALLBACK_CONTEXT_WINDOW, resolveModelPricing } from './catalog.ts';
 import type { BuiltinProviderSpec } from './provider-catalog.ts';
-import { lookupCredentialAsync } from './wire-shared.ts';
+import { lookupCredentialAsync, parseLocalEnvEndpoints } from './wire-shared.ts';
 
 export type ModelCatalogFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -217,7 +217,7 @@ const LOCAL_PROVIDERS: ReadonlySet<string> = new Set([
 
 function isLocalProviderId(providerId: string): boolean {
   const lower = providerId.toLowerCase();
-  return LOCAL_PROVIDERS.has(lower) || lower.startsWith('custom:');
+  return LOCAL_PROVIDERS.has(lower) || lower.startsWith('custom:') || lower.startsWith('local-endpoint-');
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -734,13 +734,8 @@ export class ModelCatalogService {
       this.loadProviderCacheFromDisk(rt.id.toLowerCase());
     }
     const env = this.options.env ?? process.env;
-    const envExtra = Object.hasOwn(env, 'GOODVIBES_LOCAL_ENDPOINTS') ? env['GOODVIBES_LOCAL_ENDPOINTS']?.trim() : undefined;
-    if (envExtra) {
-      for (const raw of envExtra.split(',').map((s) => s.trim()).filter(Boolean)) {
-        let label = raw;
-        try { label = `Custom (${new URL(raw).host})`; } catch { /* keep raw */ }
-        this.loadProviderCacheFromDisk(`custom:${label}`.toLowerCase());
-      }
+    for (const localEp of parseLocalEnvEndpoints(env)) {
+      this.loadProviderCacheFromDisk(localEp.id);
     }
   }
 
@@ -1278,15 +1273,9 @@ export class ModelCatalogService {
         const baseUrl = (rt.baseUrlEnv && Object.hasOwn(env, rt.baseUrlEnv) ? env[rt.baseUrlEnv]?.trim() : undefined) || rt.defaultBaseUrl;
         addLocal(pid, baseUrl, rt.apiKeyEnv);
       }
-      const envExtra = Object.hasOwn(env, 'GOODVIBES_LOCAL_ENDPOINTS') ? env['GOODVIBES_LOCAL_ENDPOINTS']?.trim() : undefined;
-      if (envExtra) {
-        for (const raw of envExtra.split(',').map((s) => s.trim()).filter(Boolean)) {
-          let label = raw;
-          try { label = `Custom (${new URL(raw).host})`; } catch { /* keep raw */ }
-          const pid = `custom:${label}`.toLowerCase();
-          if (targetFilter && pid !== targetFilter) continue;
-          addLocal(pid, raw);
-        }
+      for (const localEp of parseLocalEnvEndpoints(env)) {
+        if (targetFilter && localEp.id !== targetFilter) continue;
+        addLocal(localEp.id, localEp.baseUrl);
       }
 
       await Promise.all(

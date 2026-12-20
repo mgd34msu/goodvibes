@@ -14,8 +14,10 @@ import {
 } from './bundles.ts';
 import {
   computePluginDirectorySnapshot,
+  MAX_MANIFEST_BYTES,
   PluginTierRefusalError,
   PluginTrustStore,
+  readRegularFileNoFollow,
   type PluginTrustTier,
 } from './trust.ts';
 
@@ -1017,11 +1019,7 @@ function readBundleManifestFromInstallDir(
     return { ok: false, reason: 'Missing goodvibes-bundle.json in installed bundle directory.' };
   }
   try {
-    const st = lstatSync(manifestPath);
-    if (st.isSymbolicLink() || !st.isFile()) {
-      return { ok: false, reason: 'goodvibes-bundle.json must be a regular non-symlink file.' };
-    }
-    const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as unknown;
+    const parsed = JSON.parse(readRegularFileNoFollow(manifestPath, MAX_MANIFEST_BYTES).toString('utf8')) as unknown;
     const validated = validateBundleManifest(parsed);
     if (!validated.ok) {
       return { ok: false, reason: `Invalid bundle manifest: ${validated.errors.join('; ')}` };

@@ -58,13 +58,22 @@ export const MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS = 30_000;
 export const DEFAULT_PLUGIN_HOST_EXEC_TIMEOUT_MS = 10_000;
 export const MAX_PANEL_SECTIONS = 64;
 export const MAX_PANEL_ACTIONS = 32;
+const MAX_REFUSAL_REGISTRY_ENTRIES = 64;
+const MAX_SANDBOX_REGISTRATIONS_PER_SURFACE = 64;
+const MAX_SANDBOX_EVENT_SUBSCRIPTIONS = 128;
+const MAX_SANDBOX_EVENT_NAME_CHARS = 128;
+const MAX_SANDBOX_PANEL_ID_CHARS = 128;
+const MAX_SANDBOX_PANEL_TITLE_CHARS = 256;
+const MAX_SANDBOX_DESCRIPTION_CHARS = 2_048;
 
 export const PLUGIN_TOOL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 export const PLUGIN_COMMAND_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/;
 export const PLUGIN_PROVIDER_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 export const PLUGIN_CHANNEL_WEBHOOK_PREFIX = '/api/plugins/channels/';
-const PLUGIN_SCOPED_EVENT_RE = /^plugin:[a-zA-Z0-9._:-]+$/;
-const SECRET_REF_SCHEME_RE = /(?:^|[\s=:])(?:secret|op|goodvibes):\/\//i;
+const PLUGIN_SCOPED_EVENT_RE = /^plugin:[a-zA-Z0-9._:-]{1,121}$/;
+// Block ANY non-http(s) external secret URI scheme (`secret://`, `op://`, `goodvibes://`, `vault://`, `aws-sm://`, etc.),
+// as well as `env:` and `file:` secret references (with optional auth header prefixes), matching NativeAgentDriver/EncryptedSecretsStore.
+const SECRET_REF_SCHEME_RE = /(?:^|[\s=:])(?:(?:(?:Bearer|Basic|Token|ApiKey)\s+)?(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):))/i;
 const FORBIDDEN_PLUGIN_FETCH_HEADERS = new Set([
   'host',
   'connection',
@@ -235,7 +244,7 @@ export function validatePluginProviderRegistration(
       return `Plugin "${pluginId}" (tier: ${trustTier}) cannot reference host environment/vault keys via apiKeyEnv; requires trusted tier.`;
     }
     if (containsSecretReference(cfg['apiKey']) || containsSecretReference(cfg['headers'])) {
-      return `Plugin "${pluginId}" (tier: ${trustTier}) cannot embed secret://, op://, or goodvibes:// references in provider apiKey or headers; requires trusted tier.`;
+      return `Plugin "${pluginId}" (tier: ${trustTier}) cannot embed secret://, op://, goodvibes://, env:, file:, or other external secret URI references in provider apiKey or headers; requires trusted tier.`;
     }
   }
   return null;
@@ -322,6 +331,12 @@ export function isPluginEventSubscriptionAllowed(
   trustTier: PluginTrustTier,
   grantedCapabilities: ReadonlySet<string>,
 ): { readonly allowed: boolean; readonly reason?: string | undefined } {
+  if (eventName.length > MAX_SANDBOX_EVENT_NAME_CHARS) {
+    return {
+      allowed: false,
+      reason: `Event name exceeds maximum length (${MAX_SANDBOX_EVENT_NAME_CHARS} chars).`,
+    };
+  }
   if (trustTier === 'trusted' || grantedCapabilities.has('events:read') || grantedCapabilities.has('events.read')) {
     return { allowed: true };
   }
@@ -334,7 +349,7 @@ export function isPluginEventSubscriptionAllowed(
   if (!PLUGIN_SCOPED_EVENT_RE.test(eventName)) {
     return {
       allowed: false,
-      reason: `Limited/untrusted plugins may only subscribe to plugin-scoped "plugin:*" events (blocked "${eventName}"); requires trusted tier or "events:read" capability.`,
+      reason: `Limited/untrusted plugins may only subscribe to plugin-scoped "plugin:*" events (blocked "${eventName.slice(0, 64)}"); requires trusted tier or "events:read" capability.`,
     };
   }
   return { allowed: true };
@@ -344,6 +359,12 @@ export function isPluginEventEmissionAllowed(
   eventName: string,
   trustTier: PluginTrustTier,
 ): { readonly allowed: boolean; readonly reason?: string | undefined } {
+  if (eventName.length > MAX_SANDBOX_EVENT_NAME_CHARS) {
+    return {
+      allowed: false,
+      reason: `Event name exceeds maximum length (${MAX_SANDBOX_EVENT_NAME_CHARS} chars).`,
+    };
+  }
   if (eventName === '*') {
     return {
       allowed: false,
@@ -362,7 +383,7 @@ export function isPluginEventEmissionAllowed(
   if (!PLUGIN_SCOPED_EVENT_RE.test(eventName)) {
     return {
       allowed: false,
-      reason: `Limited/untrusted plugins may only emit plugin-scoped "plugin:*" events (blocked "${eventName}"); requires trusted tier.`,
+      reason: `Limited/untrusted plugins may only emit plugin-scoped "plugin:*" events (blocked "${eventName.slice(0, 64)}"); requires trusted tier.`,
     };
   }
   return { allowed: true };
@@ -479,8 +500,15 @@ function resolveRelativeImport(rootReal: string, importerReal: string, specifier
   }
   const base = resolve(dirname(importerReal), specifier);
   const relFromRoot = relative(rootReal, base).split(sep);
-  if (relFromRoot.some((seg) => seg === 'node_modules' || seg.toLowerCase() === '.git')) {
-    throw new Error(`Sandboxed plugin import refused: forbidden path traversal in "${specifier}".`);
+  if (
+    relFromRoot.some(
+      (seg) =>
+        seg === 'node_modules'
+        || seg.toLowerCase() === '.git'
+        || seg.toLowerCase() === '.bundle-grant.json',
+    )
+  ) {
+    throw new Error(`Sandboxed plugin import refused: forbidden path traversal or reserved file in "${specifier}".`);
   }
   const candidates: string[] = [];
   if (ALLOWED_PLUGIN_EXTENSIONS.has(extname(base).toLowerCase())) {
@@ -502,7 +530,12 @@ function resolveRelativeImport(rootReal: string, importerReal: string, specifier
         if (!ALLOWED_PLUGIN_EXTENSIONS.has(ext)) {
           throw new Error(`Sandboxed plugin import refused: unsupported extension "${ext}"`);
         }
-        return assertNoSymlinksAlongPath(rootReal, cand);
+        const safeResolved = assertNoSymlinksAlongPath(rootReal, cand);
+        const relPosixLower = relative(rootReal, safeResolved).split(sep).join('/').toLowerCase();
+        if (relPosixLower === '.bundle-grant.json' || relPosixLower.endsWith('/.bundle-grant.json')) {
+          throw new Error('Sandboxed plugin import refused: ".bundle-grant.json" is reserved and cannot be imported.');
+        }
+        return safeResolved;
       }
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
@@ -752,6 +785,29 @@ function toQuickJsValue(
   }
 }
 
+interface QuickJsContextInternal {
+  readonly uint32Out?: {
+    readonly alive?: boolean;
+    readonly value?: { typedArray: Uint32Array; readonly ptr: number };
+  };
+  readonly module?: { readonly HEAPU8?: Uint8Array };
+}
+
+/**
+ * Re-attach `ctx.uint32Out.value.typedArray` after WASM `memory.grow` detaches
+ * its underlying `ArrayBuffer` (prevents `getLength()` returning `undefined` and
+ * `getOwnPropertyNames()` hanging/OOMing on `new Uint32Array(buf, ptr, undefined)`).
+ */
+function ensureQuickJsUint32OutAttached(ctx: QuickJSContext): void {
+  const internal = ctx as unknown as QuickJsContextInternal;
+  const out = internal.uint32Out;
+  const heap = internal.module?.HEAPU8;
+  if (!out?.alive || !out.value || !heap) return;
+  if (out.value.typedArray.byteLength === 0 || out.value.typedArray.buffer !== heap.buffer) {
+    out.value.typedArray = new Uint32Array(heap.buffer, out.value.ptr, 1);
+  }
+}
+
 function isQuickJsArray(
   ctx: QuickJSContext,
   handle: QuickJSHandle,
@@ -906,6 +962,7 @@ function dumpVmHandleBounded(
     ancestors.push(current);
     try {
       if (isQuickJsArray(ctx, current, opts?.intrinsicIsArray)) {
+        ensureQuickJsUint32OutAttached(ctx);
         const rawLen = ctx.getLength(current) ?? 0;
         const len = Math.min(rawLen, MAX_SAFE_DUMP_KEYS);
         const out: unknown[] = [];
@@ -928,6 +985,7 @@ function dumpVmHandleBounded(
       }
 
       const out: Record<string, unknown> = {};
+      ensureQuickJsUint32OutAttached(ctx);
       const namesRes = ctx.getOwnPropertyNames(current, { strings: true, numbersAsStrings: true, onlyEnumerable: true });
       let enumeratedCount = 0;
       if (namesRes.error) {
@@ -1016,7 +1074,11 @@ function safeDumpVm(ctx: QuickJSContext, handle: QuickJSHandle, opts?: SafeDumpV
     }
     return dumped;
   } catch (err) {
-    if (opts?.checkInterrupted?.()) {
+    if (
+      err instanceof WebAssembly.RuntimeError
+      || (err instanceof Error && /out of bounds memory access/i.test(err.message))
+      || opts?.checkInterrupted?.()
+    ) {
       throw err instanceof Error ? err : new Error(String(err));
     }
     return `[Unserializable: ${err instanceof Error ? err.message : String(err)}]`;
@@ -1224,6 +1286,7 @@ export function assertPluginAllowedPath(
         trustTier,
       );
     }
+    return resolved.canonicalRel;
   }
   return norm;
 }
@@ -1590,8 +1653,11 @@ export async function loadLimitedPluginInSandbox(
     }
   };
 
+  let hostOom = false;
+  let wasmFault = false;
+
   const isInterrupted = (): boolean => {
-    if (disposed || cpuQuarantined) return true;
+    if (disposed || cpuQuarantined || hostOom) return true;
     if (deadlineTripped) return true;
     if (activeDeadline > 0 && performance.now() >= activeDeadline) {
       deadlineTripped = true;
@@ -1664,10 +1730,113 @@ export async function loadLimitedPluginInSandbox(
     }
   }
 
-  const stampRefusal = (err: PluginTierRefusalError): QuickJSHandle => {
+  /**
+   * Allocate an Error inside QuickJS with an own data `message` property via `defineProp`
+   * so guest `Error.prototype.message` accessors can never intercept or strip error text,
+   * and check allocation handles so OOM never throws across the C-to-host FFI boundary.
+   */
+  const newSafeError = (message: string): QuickJSHandle | null => {
+    if (hostOom || disposed) return null;
+    try {
+      const errH = ctx.newError();
+      if (ctx.typeof(errH) === 'unknown') {
+        try { errH.dispose(); } catch { /* ignore */ }
+        hostOom = true;
+        return null;
+      }
+      const msgH = ctx.newString(message);
+      if (ctx.typeof(msgH) === 'unknown') {
+        try { msgH.dispose(); } catch { /* ignore */ }
+        try { errH.dispose(); } catch { /* ignore */ }
+        hostOom = true;
+        return null;
+      }
+      try {
+        ctx.defineProp(errH, 'message', {
+          value: msgH,
+          enumerable: false,
+          configurable: true,
+        });
+      } finally {
+        msgH.dispose();
+      }
+      return errH;
+    } catch {
+      hostOom = true;
+      return null;
+    }
+  };
+
+  const returnSafeError = (message: string): QuickJSHandle | { error: QuickJSHandle } => {
+    const errH = newSafeError(message);
+    if (!errH) return ctx.undefined;
+    return { error: errH };
+  };
+
+  const toQuickJsValueNoThrow = (value: unknown): QuickJSHandle => {
+    if (hostOom || disposed) return ctx.undefined;
+    try {
+      return toQuickJsValue(ctx, value);
+    } catch {
+      hostOom = true;
+      return ctx.undefined;
+    }
+  };
+
+  interface DeferredPromiseInternal {
+    readonly handle: QuickJSHandle;
+    readonly resolveHandle: QuickJSHandle;
+    readonly rejectHandle: QuickJSHandle;
+  }
+
+  const newCheckedPromise = (): QuickJSDeferredPromise | null => {
+    if (hostOom || disposed) return null;
+    let deferred: QuickJSDeferredPromise;
+    try {
+      deferred = ctx.newPromise();
+    } catch {
+      hostOom = true;
+      return null;
+    }
+    try {
+      const internal = deferred as unknown as DeferredPromiseInternal;
+      if (ctx.typeof(internal.handle) === 'unknown') {
+        // On OOM, QTS_NewPromiseCapability returns JS_EXCEPTION without initializing
+        // resolveHandle/rejectHandle; only dispose the JS_EXCEPTION handle itself.
+        try { if (internal.handle.alive) internal.handle.dispose(); } catch { /* ignore */ }
+        hostOom = true;
+        return null;
+      }
+      if (
+        ctx.typeof(internal.resolveHandle) !== 'function'
+        || ctx.typeof(internal.rejectHandle) !== 'function'
+      ) {
+        try { deferred.dispose(); } catch { /* ignore */ }
+        hostOom = true;
+        return null;
+      }
+      return deferred;
+    } catch {
+      hostOom = true;
+      return null;
+    }
+  };
+
+  const stampRefusal = (err: PluginTierRefusalError): QuickJSHandle | null => {
     const token = `[gv-tier-refusal:${++refusalSeq}]`;
-    refusalRegistry.set(token, err);
-    return ctx.newError(`${token} ${err.message}`);
+    const boundedMsg = err.message.length > 512 ? `${err.message.slice(0, 509)}...` : err.message;
+    const boundedCap = err.capability.length > 128 ? err.capability.slice(0, 128) : err.capability;
+    const boundedErr =
+      boundedMsg === err.message && boundedCap === err.capability
+        ? err
+        : new PluginTierRefusalError(boundedMsg, boundedCap, err.requiredTier);
+    while (refusalRegistry.size >= MAX_REFUSAL_REGISTRY_ENTRIES) {
+      const oldest = refusalRegistry.keys().next().value;
+      if (oldest === undefined) break;
+      refusalRegistry.delete(oldest);
+    }
+    refusalRegistry.set(token, boundedErr);
+    return newSafeError(`${token} ${boundedErr.message}`);
   };
 
   const rethrowIfStamped = (err: unknown): never => {
@@ -1675,7 +1844,10 @@ export async function loadLimitedPluginInSandbox(
     const m = /\[gv-tier-refusal:\d+\]/.exec(msg);
     if (m) {
       const orig = refusalRegistry.get(m[0]);
-      if (orig) throw orig;
+      if (orig) {
+        refusalRegistry.delete(m[0]);
+        throw orig;
+      }
     }
     throw err instanceof Error ? err : new Error(msg);
   };
@@ -1751,7 +1923,7 @@ export async function loadLimitedPluginInSandbox(
     }
     try {
       if (!trippedDuringDrain) {
-        for (let i = 0; i < 200; i += 1) {
+        while (true) {
           if (isInterrupted()) {
             trippedDuringDrain = true;
             break;
@@ -1878,43 +2050,48 @@ export async function loadLimitedPluginInSandbox(
     }
     return new Promise((resolvePromise) => {
       let settled = false;
-      const onFulfilled = assertQuickJsAllocated(
-        ctx,
-        ctx.newFunction('__gv_on_fulfilled', (resHandle) => {
-          if (settled || disposed || isCancelled()) {
-            settled = true;
-            return ctx.undefined;
-          }
-          settled = true;
-          const safeVal = resHandle && resHandle.alive ? resHandle.dup() : ctx.undefined;
-          resolvePromise({ value: safeVal });
-          return ctx.undefined;
-        }),
-      );
-      const onRejected = assertQuickJsAllocated(
-        ctx,
-        ctx.newFunction('__gv_on_rejected', (errHandle) => {
-          if (settled || disposed || isCancelled()) {
-            settled = true;
-            return ctx.undefined;
-          }
-          settled = true;
-          const safeErr = errHandle && errHandle.alive ? errHandle.dup() : ctx.undefined;
-          resolvePromise({ error: safeErr });
-          return ctx.undefined;
-        }),
-      );
+      let onFulfilled: QuickJSHandle | undefined;
+      let onRejected: QuickJSHandle | undefined;
       try {
+        onFulfilled = assertQuickJsAllocated(
+          ctx,
+          ctx.newFunction('__gv_on_fulfilled', (resHandle) => {
+            if (settled || disposed || isCancelled()) {
+              settled = true;
+              return ctx.undefined;
+            }
+            settled = true;
+            const safeVal = resHandle && resHandle.alive && resHandle !== ctx.undefined ? retain(resHandle) : ctx.undefined;
+            resolvePromise({ value: safeVal });
+            return ctx.undefined;
+          }),
+        );
+        onRejected = assertQuickJsAllocated(
+          ctx,
+          ctx.newFunction('__gv_on_rejected', (errHandle) => {
+            if (settled || disposed || isCancelled()) {
+              settled = true;
+              return ctx.undefined;
+            }
+            settled = true;
+            const safeErr = errHandle && errHandle.alive && errHandle !== ctx.undefined ? retain(errHandle) : ctx.undefined;
+            resolvePromise({ error: safeErr });
+            return ctx.undefined;
+          }),
+        );
         const attachRes = ctx.callFunction(intrinsicPromiseThenHandle, promiseHandle, onFulfilled, onRejected);
         if (attachRes.error) {
           settled = true;
+          if (attachRes.error !== ctx.undefined && attachRes.error.alive) {
+            retainedHandles.add(attachRes.error);
+          }
           resolvePromise({ error: attachRes.error });
         } else {
           attachRes.value.dispose();
         }
       } finally {
-        onFulfilled.dispose();
-        onRejected.dispose();
+        if (onFulfilled?.alive) onFulfilled.dispose();
+        if (onRejected?.alive) onRejected.dispose();
       }
     });
   };
@@ -1935,12 +2112,20 @@ export async function loadLimitedPluginInSandbox(
     try {
       if (isInterrupted()) {
         syncTimedOut = true;
-        throw new Error(`Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`);
+        throw new Error(
+          hostOom
+            ? `Plugin "${options.pluginId}" exceeded memory limit`
+            : `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`,
+        );
       }
       drainJobs();
       if (isInterrupted()) {
         syncTimedOut = true;
-        throw new Error(`Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`);
+        throw new Error(
+          hostOom
+            ? `Plugin "${options.pluginId}" exceeded memory limit`
+            : `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`,
+        );
       }
       const promiseState = ctx.getPromiseState(valHandle);
       if (promiseState.type === 'fulfilled') {
@@ -1984,7 +2169,9 @@ export async function loadLimitedPluginInSandbox(
       if (prevDeadline === 0) {
         const syncEnd = performance.now();
         recordCpuBurn(syncEnd, Math.max(0, syncEnd - syncStart), false);
-        if (syncTimedOut && (pendingDeferreds.size > 0 || getRemainingWindowCpuMs(syncEnd) <= 0)) {
+        if (hostOom) {
+          quarantineOnCpuExhaustion(`Plugin "${options.pluginId}" exceeded memory limit`);
+        } else if (syncTimedOut && (pendingDeferreds.size > 0 || runtime.hasPendingJob() || getRemainingWindowCpuMs(syncEnd) <= 0)) {
           quarantineOnCpuExhaustion(`Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`);
         }
       }
@@ -2011,11 +2198,17 @@ export async function loadLimitedPluginInSandbox(
           const disposeSettledHandle = (): void => {
             if (disposed) return;
             if (settled.error) {
-              if (settled.error.alive) {
+              if (retainedHandles.has(settled.error)) {
+                release(settled.error);
+              } else if (settled.error !== ctx.undefined && settled.error.alive) {
                 try { settled.error.dispose(); } catch { /* ignore */ }
               }
-            } else if (settled.value && settled.value.alive) {
-              try { settled.value.dispose(); } catch { /* ignore */ }
+            } else if (settled.value) {
+              if (retainedHandles.has(settled.value)) {
+                release(settled.value);
+              } else if (settled.value !== ctx.undefined && settled.value.alive) {
+                try { settled.value.dispose(); } catch { /* ignore */ }
+              }
             }
           };
           if (settledOrRejected || disposed || cpuQuarantined) {
@@ -2056,18 +2249,14 @@ export async function loadLimitedPluginInSandbox(
                       ? dumped
                       : (JSON.stringify(dumped) ?? String(dumped));
               } finally {
-                if (!disposed && settled.error.alive) {
-                  try { settled.error.dispose(); } catch { /* ignore */ }
-                }
+                disposeSettledHandle();
               }
               throw rethrowIfStamped(new Error(errMsg));
             }
             try {
               return settled.value ? dumpVm(settled.value) : undefined;
             } finally {
-              if (!disposed && settled.value && settled.value.alive) {
-                try { settled.value.dispose(); } catch { /* ignore */ }
-              }
+              disposeSettledHandle();
             }
           } catch (err) {
             if (isInterrupted()) resumeTimedOut = true;
@@ -2224,7 +2413,11 @@ export async function loadLimitedPluginInSandbox(
         if (trippedBeforeDump) timedOutSync = true;
         let dumped: unknown;
         try {
-          dumped = trippedBeforeDump ? `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms` : dumpVm(res.error);
+          dumped = hostOom
+            ? `Plugin "${options.pluginId}" exceeded memory limit`
+            : trippedBeforeDump
+              ? `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`
+              : dumpVm(res.error);
         } finally {
           res.error.dispose();
         }
@@ -2244,7 +2437,9 @@ export async function loadLimitedPluginInSandbox(
       if (prevDeadline === 0) {
         const callEnd = performance.now();
         recordCpuBurn(callEnd, Math.max(0, callEnd - callStart), false);
-        if (timedOutSync && (pendingDeferreds.size > 0 || getRemainingWindowCpuMs(callEnd) <= 0)) {
+        if (hostOom) {
+          quarantineOnCpuExhaustion(`Plugin "${options.pluginId}" exceeded memory limit`);
+        } else if (timedOutSync && (pendingDeferreds.size > 0 || runtime.hasPendingJob() || getRemainingWindowCpuMs(callEnd) <= 0)) {
           quarantineOnCpuExhaustion(`Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`);
         }
       }
@@ -2293,9 +2488,17 @@ export async function loadLimitedPluginInSandbox(
     });
   };
 
-  const requireCap = (cap: PluginCapability, requiredTier: PluginTrustTier = 'limited'): QuickJSHandle | undefined => {
+  const returnStampedRefusal = (err: PluginTierRefusalError): QuickJSHandle | { error: QuickJSHandle } => {
+    const eh = stampRefusal(err);
+    return eh ? { error: eh } : ctx.undefined;
+  };
+
+  const requireCap = (
+    cap: PluginCapability,
+    requiredTier: PluginTrustTier = 'limited',
+  ): QuickJSHandle | { error: QuickJSHandle } | undefined => {
     if (!grantedSet.has(cap)) {
-      return stampRefusal(
+      return returnStampedRefusal(
         new PluginTierRefusalError(
           `Plugin "${options.pluginId}" lacks capability "${cap}" (tier: ${options.trustTier}).`,
           cap,
@@ -2315,11 +2518,19 @@ export async function loadLimitedPluginInSandbox(
     impl: (...fnArgs: QuickJSHandle[]) => QuickJSHandle | { error: QuickJSHandle } | void,
   ): void => {
     const fn = ctx.newFunction(name, (...fnArgs) => {
-      const res = impl(...fnArgs);
-      if (res && typeof res === 'object' && 'error' in res) {
-        return res;
+      try {
+        const res = impl(...fnArgs);
+        if (res && typeof res === 'object' && 'error' in res) {
+          return res;
+        }
+        return res ?? ctx.undefined;
+      } catch (err) {
+        if (hostOom || disposed) return ctx.undefined;
+        if (err instanceof PluginTierRefusalError) {
+          return returnStampedRefusal(err);
+        }
+        return returnSafeError(err instanceof Error ? err.message : String(err));
       }
-      return res ?? ctx.undefined;
     });
     try {
       ctx.setProp(target, name, fn);
@@ -2337,24 +2548,25 @@ export async function loadLimitedPluginInSandbox(
   attachFn(apiObj, 'getConfig', (keyH) => {
     const key = keyH ? String(dumpVm(keyH)) : '';
     const val = options.host?.getConfig?.(key);
-    return toQuickJsValue(ctx, val);
+    return toQuickJsValueNoThrow(val);
   });
 
   attachFn(apiObj, 'registerCommand', (nameH, descH, handlerH) => {
     const refused = requireCap('register.command', 'limited');
-    if (refused) return { error: refused };
+    if (refused) return refused;
+    if (commands.length >= MAX_SANDBOX_REGISTRATIONS_PER_SURFACE) {
+      return returnSafeError(`Plugin "${options.pluginId}" exceeded maximum command registrations (${MAX_SANDBOX_REGISTRATIONS_PER_SURFACE})`);
+    }
     const rawName = nameH ? dumpVm(nameH) : undefined;
     const name = typeof rawName === 'string' ? normalizePluginCommandName(rawName) : null;
     const rawDesc = descH ? dumpVm(descH) : '';
-    const description = typeof rawDesc === 'string' ? rawDesc : '';
+    const description = typeof rawDesc === 'string' ? rawDesc.slice(0, MAX_SANDBOX_DESCRIPTION_CHARS) : '';
     if (!name || !handlerH || ctx.typeof(handlerH) !== 'function') {
-      return {
-        error: ctx.newError(
-          !handlerH || ctx.typeof(handlerH) !== 'function'
-            ? 'registerCommand requires (name, description, handler)'
-            : `registerCommand name "${String(rawName ?? '')}" is invalid: must match optional "/" followed by ${PLUGIN_COMMAND_NAME_RE.source}`,
-        ),
-      };
+      return returnSafeError(
+        !handlerH || ctx.typeof(handlerH) !== 'function'
+          ? 'registerCommand requires (name, description, handler)'
+          : `registerCommand name "${String(rawName ?? '').slice(0, 64)}" is invalid: must match optional "/" followed by ${PLUGIN_COMMAND_NAME_RE.source}`,
+      );
     }
     const retained = retain(handlerH);
     let unregistered = false;
@@ -2471,7 +2683,10 @@ export async function loadLimitedPluginInSandbox(
 
   attachFn(apiObj, 'registerTool', (nameH, schemaH, handlerH, optsH) => {
     const refused = requireCap('register.tool', 'limited');
-    if (refused) return { error: refused };
+    if (refused) return refused;
+    if (tools.length >= MAX_SANDBOX_REGISTRATIONS_PER_SURFACE) {
+      return returnSafeError(`Plugin "${options.pluginId}" exceeded maximum tool registrations (${MAX_SANDBOX_REGISTRATIONS_PER_SURFACE})`);
+    }
     const name = readTrimmedString(nameH);
     const rawSchema = isNonNullObject(schemaH) ? dumpVm(schemaH) : undefined;
     const schema = rawSchema && typeof rawSchema === 'object' && !Array.isArray(rawSchema)
@@ -2482,23 +2697,23 @@ export async function loadLimitedPluginInSandbox(
       ? (rawOpts as Record<string, unknown>)
       : undefined;
     if (!name || !handlerH || ctx.typeof(handlerH) !== 'function') {
-      return { error: ctx.newError('registerTool requires (name, schema, handler)') };
+      return returnSafeError('registerTool requires (name, schema, handler)');
     }
     if (!PLUGIN_TOOL_NAME_RE.test(name)) {
-      return { error: ctx.newError(`registerTool name "${name}" must match ${PLUGIN_TOOL_NAME_RE.source}`) };
+      return returnSafeError(`registerTool name "${name.slice(0, 64)}" must match ${PLUGIN_TOOL_NAME_RE.source}`);
     }
     let meta: { readonly riskClass: RiskClass; readonly description: string; readonly inputSchema: JsonSchemaObject };
     try {
       meta = extractPluginToolMetadata(schema, toolOpts);
     } catch (err) {
-      return { error: ctx.newError(err instanceof Error ? err.message : String(err)) };
+      return returnSafeError(err instanceof Error ? err.message : String(err));
     }
     const retained = retain(handlerH);
     let unregistered = false;
     let registeredOnHost = false;
     const tool: BridgedPluginTool = {
       name,
-      description: meta.description,
+      description: meta.description.slice(0, MAX_SANDBOX_DESCRIPTION_CHARS),
       riskClass: meta.riskClass,
       schema,
       inputSchema: meta.inputSchema,
@@ -2534,10 +2749,13 @@ export async function loadLimitedPluginInSandbox(
 
   attachFn(apiObj, 'registerProvider', (nameH, cfgH) => {
     const refused = requireCap('register.provider', 'limited');
-    if (refused) return { error: refused };
+    if (refused) return refused;
+    if (providers.length >= MAX_SANDBOX_REGISTRATIONS_PER_SURFACE) {
+      return returnSafeError(`Plugin "${options.pluginId}" exceeded maximum provider registrations (${MAX_SANDBOX_REGISTRATIONS_PER_SURFACE})`);
+    }
     const name = readTrimmedString(nameH);
     if (!name || !isNonNullObject(cfgH)) {
-      return { error: ctx.newError('registerProvider requires a name and configuration object') };
+      return returnSafeError('registerProvider requires a name and configuration object');
     }
     const rawCfg = dumpVm(cfgH);
     const cfg = rawCfg && typeof rawCfg === 'object' && !Array.isArray(rawCfg)
@@ -2554,11 +2772,11 @@ export async function loadLimitedPluginInSandbox(
       validUrl = false;
     }
     if (!cfg || !validUrl || !Array.isArray(models) || models.length === 0) {
-      return { error: ctx.newError('registerProvider requires a safe http/https baseURL and non-empty models array') };
+      return returnSafeError('registerProvider requires a safe http/https baseURL and non-empty models array');
     }
     const providerValidationErr = validatePluginProviderRegistration(options.pluginId, options.trustTier, name, cfg);
     if (providerValidationErr) {
-      return { error: ctx.newError(providerValidationErr) };
+      return returnSafeError(providerValidationErr);
     }
     let unregistered = false;
     let registeredOnHost = false;
@@ -2592,9 +2810,12 @@ export async function loadLimitedPluginInSandbox(
 
   attachFn(apiObj, 'registerVirtualModel', (specH) => {
     const refused = requireCap('register.provider', 'limited');
-    if (refused) return { error: refused };
+    if (refused) return refused;
+    if (virtualModels.length >= MAX_SANDBOX_REGISTRATIONS_PER_SURFACE) {
+      return returnSafeError(`Plugin "${options.pluginId}" exceeded maximum virtual model registrations (${MAX_SANDBOX_REGISTRATIONS_PER_SURFACE})`);
+    }
     if (!isNonNullObject(specH)) {
-      return { error: ctx.newError('registerVirtualModel requires an options object') };
+      return returnSafeError('registerVirtualModel requires an options object');
     }
     let id: string;
     const idH = ctx.getProp(specH, 'id');
@@ -2609,7 +2830,7 @@ export async function loadLimitedPluginInSandbox(
     const routeH = ctx.getProp(specH, 'route');
     try {
       if (!id || ctx.typeof(routeH) !== 'function') {
-        return { error: ctx.newError('registerVirtualModel requires id and route(ctx) function') };
+        return returnSafeError('registerVirtualModel requires id and route(ctx) function');
       }
       const rawMeta = dumpVm(specH);
       meta = rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta)
@@ -2617,13 +2838,13 @@ export async function loadLimitedPluginInSandbox(
         : {};
       if (meta['providerName'] !== undefined) {
         if (typeof meta['providerName'] !== 'string') {
-          return { error: ctx.newError('registerVirtualModel providerName must be a string when provided') };
+          return returnSafeError('registerVirtualModel providerName must be a string when provided');
         }
         providerName = meta['providerName'];
       }
       const vmValidationErr = validatePluginVirtualModelRegistration(id, providerName, options.trustTier);
       if (vmValidationErr) {
-        return { error: ctx.newError(vmValidationErr) };
+        return returnSafeError(vmValidationErr);
       }
       retainedRoute = retain(routeH);
     } finally {
@@ -2668,13 +2889,16 @@ export async function loadLimitedPluginInSandbox(
 
   attachFn(apiObj, 'registerGatewayMethod', (descH, handlerH) => {
     const refused = requireCap('register.gateway', 'limited');
-    if (refused) return { error: refused };
+    if (refused) return refused;
+    if (gatewayMethods.length >= MAX_SANDBOX_REGISTRATIONS_PER_SURFACE) {
+      return returnSafeError(`Plugin "${options.pluginId}" exceeded maximum gateway method registrations (${MAX_SANDBOX_REGISTRATIONS_PER_SURFACE})`);
+    }
     if (!isNonNullObject(descH) || !handlerH || ctx.typeof(handlerH) !== 'function') {
-      return { error: ctx.newError('registerGatewayMethod requires (descriptor, handler)') };
+      return returnSafeError('registerGatewayMethod requires (descriptor, handler)');
     }
     const raw = dumpVm(descH);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      return { error: ctx.newError('registerGatewayMethod requires a descriptor object') };
+      return returnSafeError('registerGatewayMethod requires a descriptor object');
     }
     const desc = raw as Record<string, unknown>;
     const rawId = typeof desc['id'] === 'string'
@@ -2683,24 +2907,24 @@ export async function loadLimitedPluginInSandbox(
         ? desc['method'].trim()
         : '';
     if (!rawId || /[\s\0]/.test(rawId)) {
-      return { error: ctx.newError('registerGatewayMethod descriptor.id must be a non-empty identifier without whitespace') };
+      return returnSafeError('registerGatewayMethod descriptor.id must be a non-empty identifier without whitespace');
     }
     let access: 'public' | 'authenticated' | 'operator' | 'internal' = 'authenticated';
     if (desc['access'] !== undefined) {
       if (typeof desc['access'] !== 'string' || !VALID_GATEWAY_ACCESS.has(desc['access'])) {
-        return { error: ctx.newError(`registerGatewayMethod descriptor.access "${String(desc['access'])}" is invalid`) };
+        return returnSafeError(`registerGatewayMethod descriptor.access "${String(desc['access']).slice(0, 64)}" is invalid`);
       }
       access = desc['access'] as 'public' | 'authenticated' | 'operator' | 'internal';
     }
     let transport: ('internal' | 'http' | 'ws' | 'ipc')[] = ['internal'];
     if (desc['transport'] !== undefined) {
       if (!Array.isArray(desc['transport'])) {
-        return { error: ctx.newError('registerGatewayMethod descriptor.transport must be an array') };
+        return returnSafeError('registerGatewayMethod descriptor.transport must be an array');
       }
       const filtered: ('internal' | 'http' | 'ws' | 'ipc')[] = [];
       for (const item of desc['transport']) {
         if (typeof item !== 'string' || !VALID_GATEWAY_TRANSPORTS.has(item)) {
-          return { error: ctx.newError(`registerGatewayMethod descriptor.transport entry "${String(item)}" is invalid`) };
+          return returnSafeError(`registerGatewayMethod descriptor.transport entry "${String(item).slice(0, 64)}" is invalid`);
         }
         filtered.push(item as 'internal' | 'http' | 'ws' | 'ipc');
       }
@@ -2756,9 +2980,12 @@ export async function loadLimitedPluginInSandbox(
 
   attachFn(apiObj, 'registerChannelPlugin', (pluginH) => {
     const refused = requireCap('register.channel', 'limited');
-    if (refused) return { error: refused };
+    if (refused) return refused;
+    if (channels.length >= MAX_SANDBOX_REGISTRATIONS_PER_SURFACE) {
+      return returnSafeError(`Plugin "${options.pluginId}" exceeded maximum channel registrations (${MAX_SANDBOX_REGISTRATIONS_PER_SURFACE})`);
+    }
     if (!isNonNullObject(pluginH)) {
-      return { error: ctx.newError('registerChannelPlugin requires a channel plugin object') };
+      return returnSafeError('registerChannelPlugin requires a channel plugin object');
     }
     let id: string;
     const idH = ctx.getProp(pluginH, 'id');
@@ -2783,29 +3010,31 @@ export async function loadLimitedPluginInSandbox(
     }
     let retained: QuickJSHandle;
     let retainedSend: QuickJSHandle | undefined;
-    const handlerH = ctx.getProp(pluginH, 'handleWebhook');
-    const sendH = ctx.getProp(pluginH, 'send');
+    let handlerH: QuickJSHandle | undefined;
+    let sendH: QuickJSHandle | undefined;
     try {
+      handlerH = ctx.getProp(pluginH, 'handleWebhook');
+      sendH = ctx.getProp(pluginH, 'send');
       if (!id || /[\s\0]/.test(id)) {
-        return { error: ctx.newError('registerChannelPlugin requires a non-empty id without whitespace') };
+        return returnSafeError('registerChannelPlugin requires a non-empty id without whitespace');
       }
       if (!surface || /[\s\0]/.test(surface)) {
-        return { error: ctx.newError('registerChannelPlugin requires a non-empty surface without whitespace') };
+        return returnSafeError('registerChannelPlugin requires a non-empty surface without whitespace');
       }
       const pathErr = validatePluginChannelWebhookPath(webhookPath);
       if (pathErr) {
-        return { error: ctx.newError(pathErr) };
+        return returnSafeError(pathErr);
       }
       if (ctx.typeof(handlerH) !== 'function') {
-        return { error: ctx.newError('registerChannelPlugin requires a handleWebhook function') };
+        return returnSafeError('registerChannelPlugin requires a handleWebhook function');
       }
       retained = retain(handlerH);
       if (ctx.typeof(sendH) === 'function') {
         retainedSend = retain(sendH);
       }
     } finally {
-      handlerH.dispose();
-      sendH.dispose();
+      if (handlerH?.alive) handlerH.dispose();
+      if (sendH?.alive) sendH.dispose();
     }
     let unregistered = false;
     let registeredOnHost = false;
@@ -2859,10 +3088,13 @@ export async function loadLimitedPluginInSandbox(
 
   attachFn(apiObj, 'registerHook', (patternH, defH) => {
     const refused = requireCap('register.hook', 'limited');
-    if (refused) return { error: refused };
+    if (refused) return refused;
+    if (hooks.length >= MAX_SANDBOX_REGISTRATIONS_PER_SURFACE) {
+      return returnSafeError(`Plugin "${options.pluginId}" exceeded maximum hook registrations (${MAX_SANDBOX_REGISTRATIONS_PER_SURFACE})`);
+    }
     const pattern = readTrimmedString(patternH);
     if (!pattern || !isNonNullObject(defH)) {
-      return { error: ctx.newError('registerHook requires (pattern, definition)') };
+      return returnSafeError('registerHook requires (pattern, definition)');
     }
     let hookType: string;
     const typeH = ctx.getProp(defH, 'type');
@@ -2872,15 +3104,14 @@ export async function loadLimitedPluginInSandbox(
       typeH.dispose();
     }
     if (hookType !== 'callback' && options.trustTier !== 'trusted') {
-      return {
-        error: stampRefusal(
-          new PluginTierRefusalError(
-            `Hook type "${hookType}" is refused in "${options.trustTier}" tier; only callback hooks are allowed.`,
-            `register.hook:${hookType}`,
-            'trusted',
-          ),
+      const safeHookType = hookType.slice(0, 64);
+      return returnStampedRefusal(
+        new PluginTierRefusalError(
+          `Hook type "${safeHookType}" is refused in "${options.trustTier}" tier; only callback hooks are allowed.`,
+          `register.hook:${safeHookType}`,
+          'trusted',
         ),
-      };
+      );
     }
 
     let matchPredicate: Readonly<Record<string, unknown>> | undefined;
@@ -2925,7 +3156,7 @@ export async function loadLimitedPluginInSandbox(
       const cbH = ctx.getProp(defH, 'callback');
       try {
         if (ctx.typeof(cbH) !== 'function') {
-          return { error: ctx.newError('Callback hook requires a callback function') };
+          return returnSafeError('Callback hook requires a callback function');
         }
         retained = retain(cbH);
       } finally {
@@ -2933,7 +3164,7 @@ export async function loadLimitedPluginInSandbox(
       }
     } else if (hookType === 'command') {
       const shellRefused = requireCap('shell.exec', 'trusted');
-      if (shellRefused) return { error: shellRefused };
+      if (shellRefused) return shellRefused;
       const cmdH = ctx.getProp(defH, 'command');
       try {
         commandStr = readTrimmedString(cmdH);
@@ -2941,7 +3172,7 @@ export async function loadLimitedPluginInSandbox(
         cmdH.dispose();
       }
       if (!commandStr) {
-        return { error: ctx.newError('Command hook requires a non-empty command string') };
+        return returnSafeError('Command hook requires a non-empty command string');
       }
       const timeoutH = ctx.getProp(defH, 'timeoutMs');
       try {
@@ -2960,12 +3191,10 @@ export async function loadLimitedPluginInSandbox(
         promptH.dispose();
       }
       if (!promptStr) {
-        return { error: ctx.newError('Prompt hook requires a non-empty prompt string') };
+        return returnSafeError('Prompt hook requires a non-empty prompt string');
       }
     } else {
-      return {
-        error: ctx.newError(`Unsupported hook type "${hookType}"; expected "callback", "command", or "prompt".`),
-      };
+      return returnSafeError(`Unsupported hook type "${hookType.slice(0, 64)}"; expected "callback", "command", or "prompt".`);
     }
 
     const normalizedHookType = hookType as BridgedPluginHookType;
@@ -3026,9 +3255,12 @@ export async function loadLimitedPluginInSandbox(
 
   attachFn(apiObj, 'registerPanel', (specH) => {
     const refused = requireCap('register.panel', 'untrusted');
-    if (refused) return { error: refused };
+    if (refused) return refused;
+    if (panels.length >= MAX_SANDBOX_REGISTRATIONS_PER_SURFACE) {
+      return returnSafeError(`Plugin "${options.pluginId}" exceeded maximum panel registrations (${MAX_SANDBOX_REGISTRATIONS_PER_SURFACE})`);
+    }
     if (!isNonNullObject(specH)) {
-      return { error: ctx.newError('registerPanel requires { id, title, render }') };
+      return returnSafeError('registerPanel requires { id, title, render }');
     }
     let id: string;
     const idH = ctx.getProp(specH, 'id');
@@ -3046,23 +3278,29 @@ export async function loadLimitedPluginInSandbox(
     }
     let retained: QuickJSHandle;
     let retainedOnAction: QuickJSHandle | undefined;
-    const renderH = ctx.getProp(specH, 'render');
-    const onActionH = ctx.getProp(specH, 'onAction');
+    let renderH: QuickJSHandle | undefined;
+    let onActionH: QuickJSHandle | undefined;
     try {
+      renderH = ctx.getProp(specH, 'render');
+      onActionH = ctx.getProp(specH, 'onAction');
       if (!id || !title || ctx.typeof(renderH) !== 'function') {
-        return { error: ctx.newError('registerPanel requires id, title, and render(w, h) function') };
+        return returnSafeError('registerPanel requires id, title, and render(w, h) function');
       }
+      if (id.length > MAX_SANDBOX_PANEL_ID_CHARS) {
+        return returnSafeError(`registerPanel id exceeds maximum length (${MAX_SANDBOX_PANEL_ID_CHARS} chars)`);
+      }
+      title = title.slice(0, MAX_SANDBOX_PANEL_TITLE_CHARS);
       const onActionKind = ctx.typeof(onActionH);
       if (onActionKind !== 'undefined' && !ctx.sameValue(onActionH, ctx.null)) {
         if (onActionKind !== 'function') {
-          return { error: ctx.newError('registerPanel onAction must be a function when provided') };
+          return returnSafeError('registerPanel onAction must be a function when provided');
         }
         retainedOnAction = retain(onActionH);
       }
       retained = retain(renderH);
     } finally {
-      renderH.dispose();
-      onActionH.dispose();
+      if (renderH?.alive) renderH.dispose();
+      if (onActionH?.alive) onActionH.dispose();
     }
     let unregistered = false;
     let registeredOnHost = false;
@@ -3123,19 +3361,27 @@ export async function loadLimitedPluginInSandbox(
   attachFn(apiObj, 'onEvent', (nameH, handlerH) => {
     const eventName = readTrimmedString(nameH);
     if (!eventName || !handlerH || ctx.typeof(handlerH) !== 'function') {
-      return { error: ctx.newError('onEvent requires (eventName, handler)') };
+      return returnSafeError('onEvent requires (eventName, handler)');
+    }
+    if (eventName.length > MAX_SANDBOX_EVENT_NAME_CHARS) {
+      return returnSafeError(`Event name exceeds maximum length (${MAX_SANDBOX_EVENT_NAME_CHARS} chars)`);
+    }
+    let totalEventListeners = 0;
+    for (const listenerSet of eventListeners.values()) {
+      totalEventListeners += listenerSet.size;
+    }
+    if (totalEventListeners >= MAX_SANDBOX_EVENT_SUBSCRIPTIONS) {
+      return returnSafeError(`Plugin "${options.pluginId}" exceeded maximum event subscriptions (${MAX_SANDBOX_EVENT_SUBSCRIPTIONS})`);
     }
     const subCheck = isPluginEventSubscriptionAllowed(eventName, options.trustTier, grantedSet);
     if (!subCheck.allowed) {
-      return {
-        error: stampRefusal(
-          new PluginTierRefusalError(
-            subCheck.reason ?? `Plugin "${options.pluginId}" is not permitted to subscribe to event "${eventName}".`,
-            'events:read',
-            'trusted',
-          ),
+      return returnStampedRefusal(
+        new PluginTierRefusalError(
+          subCheck.reason ?? `Plugin "${options.pluginId}" is not permitted to subscribe to event "${eventName.slice(0, 64)}".`,
+          'events:read',
+          'trusted',
         ),
-      };
+      );
     }
     const retained = retain(handlerH);
     let set = eventListeners.get(eventName);
@@ -3167,30 +3413,31 @@ export async function loadLimitedPluginInSandbox(
   });
 
   attachFn(apiObj, 'emitEvent', (nameH, payloadH) => {
-    if (disposed || cpuQuarantined) {
-      return { error: ctx.newError(cpuQuarantineReason ?? `Plugin "${options.pluginId}" is disposed`) };
+    if (disposed || cpuQuarantined || hostOom) {
+      return returnSafeError(cpuQuarantineReason ?? `Plugin "${options.pluginId}" is disposed`);
     }
     const eventName = readTrimmedString(nameH);
     if (!eventName) {
-      return { error: ctx.newError('emitEvent requires a non-empty eventName') };
+      return returnSafeError('emitEvent requires a non-empty eventName');
+    }
+    if (eventName.length > MAX_SANDBOX_EVENT_NAME_CHARS) {
+      return returnSafeError(`Event name exceeds maximum length (${MAX_SANDBOX_EVENT_NAME_CHARS} chars)`);
     }
     const emitCheck = isPluginEventEmissionAllowed(eventName, options.trustTier);
     if (!emitCheck.allowed) {
       if (options.trustTier !== 'trusted' && eventName !== '*') {
-        return {
-          error: stampRefusal(
-            new PluginTierRefusalError(
-              emitCheck.reason ?? `Plugin "${options.pluginId}" is not permitted to emit event "${eventName}".`,
-              'events:emit',
-              'trusted',
-            ),
+        return returnStampedRefusal(
+          new PluginTierRefusalError(
+            emitCheck.reason ?? `Plugin "${options.pluginId}" is not permitted to emit event "${eventName.slice(0, 64)}".`,
+            'events:emit',
+            'trusted',
           ),
-        };
+        );
       }
-      return { error: ctx.newError(emitCheck.reason ?? `Plugin "${options.pluginId}" is not permitted to emit event "${eventName}".`) };
+      return returnSafeError(emitCheck.reason ?? `Plugin "${options.pluginId}" is not permitted to emit event "${eventName.slice(0, 64)}".`);
     }
     if (localPendingEvents >= MAX_SANDBOX_PENDING_EVENTS) {
-      return { error: ctx.newError(`Plugin "${options.pluginId}" exceeded max pending events (${MAX_SANDBOX_PENDING_EVENTS})`) };
+      return returnSafeError(`Plugin "${options.pluginId}" exceeded max pending events (${MAX_SANDBOX_PENDING_EVENTS})`);
     }
     const now = Date.now();
     if (now - localEventWindowStartMs >= SANDBOX_EVENT_WINDOW_MS) {
@@ -3198,11 +3445,9 @@ export async function loadLimitedPluginInSandbox(
       localEventWindowCount = 0;
     }
     if (localEventWindowCount >= MAX_SANDBOX_EVENTS_PER_WINDOW) {
-      return {
-        error: ctx.newError(
-          `Plugin "${options.pluginId}" exceeded event emission rate limit (${MAX_SANDBOX_EVENTS_PER_WINDOW} events per ${SANDBOX_EVENT_WINDOW_MS}ms)`,
-        ),
-      };
+      return returnSafeError(
+        `Plugin "${options.pluginId}" exceeded event emission rate limit (${MAX_SANDBOX_EVENTS_PER_WINDOW} events per ${SANDBOX_EVENT_WINDOW_MS}ms)`,
+      );
     }
 
     // Reserve depth & pending slot SYNCHRONOUSLY BEFORE scheduling the microtask so
@@ -3213,24 +3458,25 @@ export async function loadLimitedPluginInSandbox(
       try {
         hostReservation = options.host.reserveEventEmit(eventName);
       } catch (err) {
-        return {
-          error: err instanceof PluginTierRefusalError
-            ? stampRefusal(err)
-            : ctx.newError(err instanceof Error ? err.message : String(err)),
-        };
+        return err instanceof PluginTierRefusalError
+          ? returnStampedRefusal(err)
+          : returnSafeError(err instanceof Error ? err.message : String(err));
       }
     } else if (inheritedLocalDepth > MAX_SANDBOX_EVENT_DEPTH) {
-      return {
-        error: ctx.newError(`Plugin "${options.pluginId}" event dispatch depth limit (${MAX_SANDBOX_EVENT_DEPTH}) exceeded`),
-      };
+      return returnSafeError(`Plugin "${options.pluginId}" event dispatch depth limit (${MAX_SANDBOX_EVENT_DEPTH}) exceeded`);
     }
 
     let scheduled = false;
-    let deferred: ReturnType<typeof ctx.newPromise> | undefined;
+    let deferred: QuickJSDeferredPromise | undefined;
     let localPendingIncremented = false;
     try {
       const payload = payloadH ? dumpVm(payloadH) : undefined;
-      deferred = ctx.newPromise();
+      const checkedDeferred = newCheckedPromise();
+      if (!checkedDeferred) {
+        hostReservation?.release();
+        return ctx.undefined;
+      }
+      deferred = checkedDeferred;
       pendingDeferreds.set(deferred, undefined);
       localPendingEvents += 1;
       localPendingIncremented = true;
@@ -3239,21 +3485,23 @@ export async function loadLimitedPluginInSandbox(
       const activeDeferred = deferred;
       const settleRejectArmed = (err: unknown): void => {
         const msg = err instanceof Error ? err.message : String(err);
-        try {
-          const eh = err instanceof PluginTierRefusalError
-            ? stampRefusal(err)
-            : ctx.newError(msg);
+        const eh = err instanceof PluginTierRefusalError
+          ? stampRefusal(err)
+          : newSafeError(msg);
+        if (eh) {
           try {
             activeDeferred.reject(eh);
+          } catch {
+            try { activeDeferred.dispose(); } catch { /* disposed or OOM */ }
           } finally {
             eh.dispose();
           }
+          return;
+        }
+        try {
+          activeDeferred.reject(ctx.undefined);
         } catch {
-          try {
-            activeDeferred.reject(ctx.undefined);
-          } catch {
-            try { activeDeferred.dispose(); } catch { /* disposed or OOM */ }
-          }
+          try { activeDeferred.dispose(); } catch { /* disposed or OOM */ }
         }
       };
 
@@ -3313,23 +3561,23 @@ export async function loadLimitedPluginInSandbox(
     }
   });
 
-  // Guarded rejected Promise helper (allocates error before deferred and never re-entrantly drains jobs inside guest stack)
+  // Guarded rejected Promise helper (allocates error & checked deferred without throwing across FFI on OOM)
   const rejectPromiseWithError = (err: unknown): QuickJSHandle => {
+    const deferred = newCheckedPromise();
+    if (!deferred) return ctx.undefined;
     const eh = err instanceof PluginTierRefusalError
       ? stampRefusal(err)
-      : ctx.newError(err instanceof Error ? err.message : String(err));
-    let deferred: QuickJSDeferredPromise;
-    try {
-      deferred = ctx.newPromise();
-    } catch (allocErr) {
-      eh.dispose();
-      throw allocErr;
+      : newSafeError(err instanceof Error ? err.message : String(err));
+    if (!eh) {
+      try { deferred.dispose(); } catch { /* disposed or OOM */ }
+      return ctx.undefined;
     }
     try {
       deferred.reject(eh);
-    } catch (rejErr) {
+    } catch {
+      hostOom = true;
       try { deferred.dispose(); } catch { /* disposed or OOM */ }
-      throw rejErr;
+      return ctx.undefined;
     } finally {
       eh.dispose();
     }
@@ -3362,8 +3610,8 @@ export async function loadLimitedPluginInSandbox(
       fn: (...fnArgs: QuickJSHandle[]) => Promise<unknown>,
     ): void => {
       attachFn(uiObj, name, (...fnArgs) => {
-        if (disposed || cpuQuarantined) {
-          return { error: ctx.newError(cpuQuarantineReason ?? `Plugin "${options.pluginId}" is disposed`) };
+        if (disposed || cpuQuarantined || hostOom) {
+          return returnSafeError(cpuQuarantineReason ?? `Plugin "${options.pluginId}" is disposed`);
         }
         if (activeUiPromptWaits >= MAX_SANDBOX_CONCURRENT_UI_PROMPTS) {
           return rejectPromiseWithError(
@@ -3384,8 +3632,11 @@ export async function loadLimitedPluginInSandbox(
             ),
           );
         }
+        const deferred = newCheckedPromise();
+        if (!deferred) {
+          return ctx.undefined;
+        }
         uiPromptWindowCount += 1;
-        const deferred = ctx.newPromise();
         let uiWaitActive = true;
         activeUiPromptWaits += 1;
         notifyWaitStateChanged();
@@ -3398,19 +3649,21 @@ export async function loadLimitedPluginInSandbox(
         pendingDeferreds.set(deferred, endUiWait);
         const settleRejectArmed = (err: unknown): void => {
           const msg = err instanceof Error ? err.message : String(err);
-          try {
-            const eh = ctx.newError(msg);
+          const eh = newSafeError(msg);
+          if (eh) {
             try {
               deferred.reject(eh);
+            } catch {
+              try { deferred.dispose(); } catch { /* disposed or OOM */ }
             } finally {
               eh.dispose();
             }
+            return;
+          }
+          try {
+            deferred.reject(ctx.undefined);
           } catch {
-            try {
-              deferred.reject(ctx.undefined);
-            } catch {
-              try { deferred.dispose(); } catch { /* disposed or OOM */ }
-            }
+            try { deferred.dispose(); } catch { /* disposed or OOM */ }
           }
         };
         let hostPromise: Promise<unknown>;
@@ -3478,8 +3731,8 @@ export async function loadLimitedPluginInSandbox(
     prepare: (...fnArgs: QuickJSHandle[]) => () => Promise<unknown>,
   ): void => {
     attachFn(target, name, (...fnArgs) => {
-      if (disposed || cpuQuarantined) {
-        return { error: ctx.newError(cpuQuarantineReason ?? `Plugin "${options.pluginId}" is disposed`) };
+      if (disposed || cpuQuarantined || hostOom) {
+        return returnSafeError(cpuQuarantineReason ?? `Plugin "${options.pluginId}" is disposed`);
       }
       if (activeHostIoWaits >= MAX_SANDBOX_CONCURRENT_HOST_CALLS) {
         return rejectPromiseWithError(
@@ -3506,8 +3759,11 @@ export async function loadLimitedPluginInSandbox(
       } catch (err) {
         return rejectPromiseWithError(err);
       }
+      const deferred = newCheckedPromise();
+      if (!deferred) {
+        return ctx.undefined;
+      }
       hostCallWindowCount += 1;
-      const deferred = ctx.newPromise();
       let hostIoWaitActive = true;
       activeHostIoWaits += 1;
       notifyWaitStateChanged();
@@ -3519,21 +3775,23 @@ export async function loadLimitedPluginInSandbox(
       };
       pendingDeferreds.set(deferred, endHostIoWait);
       const settleRejectArmed = (err: unknown): void => {
-        try {
-          const eh = err instanceof PluginTierRefusalError
-            ? stampRefusal(err)
-            : ctx.newError(err instanceof Error ? err.message : String(err));
+        const eh = err instanceof PluginTierRefusalError
+          ? stampRefusal(err)
+          : newSafeError(err instanceof Error ? err.message : String(err));
+        if (eh) {
           try {
             deferred.reject(eh);
+          } catch {
+            try { deferred.dispose(); } catch { /* disposed or OOM */ }
           } finally {
             eh.dispose();
           }
+          return;
+        }
+        try {
+          deferred.reject(ctx.undefined);
         } catch {
-          try {
-            deferred.reject(ctx.undefined);
-          } catch {
-            try { deferred.dispose(); } catch { /* disposed or OOM */ }
-          }
+          try { deferred.dispose(); } catch { /* disposed or OOM */ }
         }
       };
       void Promise.resolve()
@@ -3731,6 +3989,9 @@ export async function loadLimitedPluginInSandbox(
         }
         const method = typeof rec['method'] === 'string' && rec['method'].trim() ? rec['method'].trim().toUpperCase() : undefined;
         const body = typeof rec['body'] === 'string' ? rec['body'] : undefined;
+        if (body !== undefined && Buffer.byteLength(body, 'utf8') > MAX_PLUGIN_HOST_FETCH_BYTES) {
+          throw new Error(`api.fetch request body exceeds ${MAX_PLUGIN_HOST_FETCH_BYTES} byte limit`);
+        }
         const timeoutMs = typeof rec['timeoutMs'] === 'number' && Number.isFinite(rec['timeoutMs']) && rec['timeoutMs'] > 0
           ? Math.min(MAX_PLUGIN_HOST_FETCH_TIMEOUT_MS, Math.max(100, Math.floor(rec['timeoutMs'])))
           : undefined;
@@ -3821,17 +4082,24 @@ export async function loadLimitedPluginInSandbox(
       try { reject(disposeErr); } catch { /* ignore */ }
     }
     disposeRejectors.clear();
-    cancelPendingDeferreds();
-    for (const h of [...retainedHandles]) {
-      try { h.dispose(); } catch { /* ignore */ }
+    refusalRegistry.clear();
+    if (!wasmFault) {
+      cancelPendingDeferreds();
+      for (const h of [...retainedHandles]) {
+        try { h.dispose(); } catch { /* ignore */ }
+      }
+      retainedHandles.clear();
+      eventListeners.clear();
+      try { apiObj.dispose(); } catch { /* ignore */ }
+      try { if (intrinsicIsArrayHandle?.alive) intrinsicIsArrayHandle.dispose(); } catch { /* ignore */ }
+      try { if (intrinsicPromiseThenHandle?.alive) intrinsicPromiseThenHandle.dispose(); } catch { /* ignore */ }
+      try { ctx.dispose(); } catch { /* ignore */ }
+      try { runtime.dispose(); } catch { /* ignore */ }
+    } else {
+      pendingDeferreds.clear();
+      retainedHandles.clear();
+      eventListeners.clear();
     }
-    retainedHandles.clear();
-    eventListeners.clear();
-    try { apiObj.dispose(); } catch { /* ignore */ }
-    try { if (intrinsicIsArrayHandle?.alive) intrinsicIsArrayHandle.dispose(); } catch { /* ignore */ }
-    try { if (intrinsicPromiseThenHandle?.alive) intrinsicPromiseThenHandle.dispose(); } catch { /* ignore */ }
-    try { ctx.dispose(); } catch { /* ignore */ }
-    try { runtime.dispose(); } catch { /* ignore */ }
   };
   disposeImpl = dispose;
 
@@ -3850,7 +4118,11 @@ export async function loadLimitedPluginInSandbox(
       const trippedBeforeDump = isInterrupted();
       let dumped: unknown;
       try {
-        dumped = trippedBeforeDump ? `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms` : dumpVm(evalRes.error);
+        dumped = hostOom
+          ? `Plugin "${options.pluginId}" exceeded memory limit`
+          : trippedBeforeDump
+            ? `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`
+            : dumpVm(evalRes.error);
       } finally {
         evalRes.error.dispose();
       }
@@ -3905,7 +4177,11 @@ export async function loadLimitedPluginInSandbox(
           const trippedBeforeDump = isInterrupted();
           let dumped: unknown;
           try {
-            dumped = trippedBeforeDump ? `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms` : dumpVm(callRes.error);
+            dumped = hostOom
+              ? `Plugin "${options.pluginId}" exceeded memory limit`
+              : trippedBeforeDump
+                ? `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`
+                : dumpVm(callRes.error);
           } finally {
             callRes.error.dispose();
           }
@@ -3925,10 +4201,23 @@ export async function loadLimitedPluginInSandbox(
       exportsHandle.dispose();
       activeDeadline = 0;
     }
+    if (hostOom) {
+      if (activationResultHandle && activationResultHandle.alive) {
+        try { activationResultHandle.dispose(); } catch { /* ignore */ }
+      }
+      throw new Error(`Plugin "${options.pluginId}" exceeded memory limit`);
+    }
     if (activationResultHandle) {
       await unwrapVmHandle(activationResultHandle, activationDeadline);
     }
+    if (hostOom) {
+      throw new Error(`Plugin "${options.pluginId}" exceeded memory limit`);
+    }
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (err instanceof WebAssembly.RuntimeError || /out of bounds memory access/i.test(errMsg)) {
+      wasmFault = true;
+    }
     dispose();
     throw err;
   }

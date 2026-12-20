@@ -129,9 +129,13 @@ export function isUntrustedKnowledgeSpace(space: string): boolean {
   const s = space.trim().toLowerCase();
   return s === 'browser-history'
     || s.startsWith('browser-history:')
+    || s === 'external'
     || s.startsWith('external:')
+    || s === 'web'
     || s.startsWith('web:')
+    || s === 'email'
     || s.startsWith('email:')
+    || s === 'channel'
     || s.startsWith('channel:');
 }
 

@@ -336,7 +336,7 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
                   var picked = await api.ui.select('Pick env', ['dev', 'prod']);
                   var confirmed = await api.ui.confirm('Proceed?');
                   var entered = await api.ui.input('Tag name');
-                  await api.emitEvent('omni.completed', { picked: picked, confirmed: confirmed, entered: entered });
+                  await api.emitEvent('plugin:omni.completed', { picked: picked, confirmed: confirmed, entered: entered });
                   return { picked: picked, confirmed: confirmed, entered: entered };
                 });
 
@@ -394,7 +394,7 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
                 api.registerChannelPlugin({
                   id: 'slack-bridge',
                   surface: 'slack',
-                  webhookPath: '/webhooks/slack-bridge',
+                  webhookPath: '/api/plugins/channels/slack-bridge',
                   handleWebhook: function(body, headers) {
                     return { accepted: true, len: body.length, sig: headers['x-sig'] || '' };
                   }
@@ -410,7 +410,7 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
                 });
 
                 // 9. Event subscription
-                api.onEvent('peer.ping', function(payload) {
+                api.onEvent('plugin:peer.ping', function(payload) {
                   receivedEvents.push(payload);
                 });
               };
@@ -434,7 +434,7 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
             content: `
               exports.activate = function(api) {
                 api.registerTool('send_ping', { riskClass: 'read', type: 'object', properties: { seq: { type: 'number' } } }, async function(args) {
-                  await api.emitEvent('peer.ping', { from: 'peer-emitter', seq: args.seq });
+                  await api.emitEvent('plugin:peer.ping', { from: 'peer-emitter', seq: args.seq });
                   return { sent: true };
                 });
               };
@@ -524,7 +524,7 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
           gatewayMethods: ['omni.echo'],
           channels: ['slack-bridge'],
           panels: ['omni-panel'],
-          events: ['peer.ping'],
+          events: ['plugin:peer.ping'],
         });
         expect(byId.get('bad-risk-plugin')?.state).toBe('error');
         expect(byId.get('bad-risk-plugin')?.reason).toContain('Invalid tool riskClass');
@@ -595,7 +595,7 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
         // 7. Channel plugin
         const ch = channels.get('slack-bridge')!;
         expect(ch.surface).toBe('slack');
-        expect(ch.webhookPath).toBe('/webhooks/slack-bridge');
+        expect(ch.webhookPath).toBe('/api/plugins/channels/slack-bridge');
         expect(await ch.handleWebhook('{"ok":1}', { 'x-sig': 'abc' })).toEqual({
           accepted: true,
           len: 8,
@@ -609,16 +609,16 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
 
         // 9. Event bus (cross-plugin emit + host listener + host emit)
         const hostListenerSeen: unknown[] = [];
-        const unsubHost = host.onEvent('peer.ping', (payload, meta) => {
+        const unsubHost = host.onEvent('plugin:peer.ping', (payload, meta) => {
           hostListenerSeen.push({ payload, meta });
         });
         await tools.get('send_ping')!.execute({ seq: 7 });
-        await host.emitEvent('peer.ping', { from: 'host', seq: 8 });
+        await host.emitEvent('plugin:peer.ping', { from: 'host', seq: 8 });
         unsubHost();
 
         expect(hostListenerSeen).toEqual([
-          { payload: { from: 'peer-emitter', seq: 7 }, meta: { eventName: 'peer.ping', sourcePluginId: 'peer-emitter' } },
-          { payload: { from: 'host', seq: 8 }, meta: { eventName: 'peer.ping', sourcePluginId: 'host' } },
+          { payload: { from: 'peer-emitter', seq: 7 }, meta: { eventName: 'plugin:peer.ping', sourcePluginId: 'peer-emitter' } },
+          { payload: { from: 'host', seq: 8 }, meta: { eventName: 'plugin:peer.ping', sourcePluginId: 'host' } },
         ]);
         const metricsAfter = (await readTool.execute({ metric: 'events' })) as { events: unknown[] };
         expect(metricsAfter.events).toEqual([
@@ -636,7 +636,7 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
           { pluginId: 'omni-plugin', kind: 'widget', key: 'omni-w', message: '<span>ok</span>' },
         ]);
         expect(uiPrompts.map((p) => p.kind)).toEqual(['select', 'confirm', 'input']);
-        expect(emittedHostEvents.some((e) => e.eventName === 'omni.completed' && e.sourcePluginId === 'omni-plugin')).toBe(true);
+        expect(emittedHostEvents.some((e) => e.eventName === 'plugin:omni.completed' && e.sourcePluginId === 'omni-plugin')).toBe(true);
 
         // Unload omni-plugin -> immediately disposes QuickJS VM and unregisters ALL 10 surfaces!
         expect(host.activeVmCount).toBe(2);
@@ -706,9 +706,9 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
     try {
       const ecosystemDir = join(dir, 'ecosystem');
       const trustStorePath = join(dir, 'plugin-trust.json');
-      const receipt = installTestBundle({
+      const receiptA = installTestBundle({
         ecosystemDir,
-        id: 'loop-plugin',
+        id: 'loop-plugin-a',
         kind: 'plugin',
         capabilities: { runtime: ['register.tool'], tools: ['get_count'] },
         files: [
@@ -718,10 +718,10 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
               var count = 0;
               var caughtDepthError = null;
               exports.activate = function(api) {
-                api.onEvent('bounce', async function(p) {
+                api.onEvent('plugin:bounce-a', async function(p) {
                   count += 1;
                   try {
-                    await api.emitEvent('bounce', { depth: (p.depth || 0) + 1 });
+                    await api.emitEvent('plugin:bounce-b', { depth: (p.depth || 0) + 1 });
                   } catch (err) {
                     caughtDepthError = String(err && err.message ? err.message : err);
                   }
@@ -734,9 +734,38 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
           },
         ],
       });
+      const receiptB = installTestBundle({
+        ecosystemDir,
+        id: 'loop-plugin-b',
+        kind: 'plugin',
+        capabilities: { runtime: ['register.tool'], tools: ['get_count_b'] },
+        files: [
+          {
+            path: 'index.js',
+            content: `
+              var count = 0;
+              var caughtDepthError = null;
+              exports.activate = function(api) {
+                api.onEvent('plugin:bounce-b', async function(p) {
+                  count += 1;
+                  try {
+                    await api.emitEvent('plugin:bounce-a', { depth: (p.depth || 0) + 1 });
+                  } catch (err) {
+                    caughtDepthError = String(err && err.message ? err.message : err);
+                  }
+                });
+                api.registerTool('get_count_b', { riskClass: 'read', type: 'object' }, function() {
+                  return { count: count, caughtDepthError: caughtDepthError };
+                });
+              };
+            `,
+          },
+        ],
+      });
 
       const trustStore = new PluginTrustStore(trustStorePath);
-      trustStore.setTrust('loop-plugin', 'limited', { pluginDir: receipt.installDir, mainFile: 'index.js' });
+      trustStore.setTrust('loop-plugin-a', 'limited', { pluginDir: receiptA.installDir, mainFile: 'index.js' });
+      trustStore.setTrust('loop-plugin-b', 'limited', { pluginDir: receiptB.installDir, mainFile: 'index.js' });
 
       const tools = new Map<string, PluginRuntimeToolRegistration>();
       const host = new PluginRuntimeHost({
@@ -750,15 +779,19 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
 
       try {
         await host.loadAll();
-        const emitRes = await host.emitEvent('bounce', { depth: 0 });
+        const emitRes = await host.emitEvent('plugin:bounce-a', { depth: 0 });
         expect(emitRes.dropped).toBe(false);
 
-        const stats = (await tools.get('get_count')!.execute({})) as {
+        const statsA = (await tools.get('get_count')!.execute({})) as {
           count: number;
           caughtDepthError: string | null;
         };
-        expect(stats.count).toBe(MAX_PLUGIN_EVENT_DEPTH);
-        expect(stats.caughtDepthError).toContain('depth limit');
+        const statsB = (await tools.get('get_count_b')!.execute({})) as {
+          count: number;
+          caughtDepthError: string | null;
+        };
+        expect(statsA.count + statsB.count).toBe(MAX_PLUGIN_EVENT_DEPTH);
+        expect(statsA.caughtDepthError ?? statsB.caughtDepthError).toContain('depth limit');
       } finally {
         host.dispose();
       }

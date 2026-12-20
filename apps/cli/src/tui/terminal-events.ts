@@ -433,7 +433,7 @@ export function handleTerminalEvent(
           if (sel.command.startsWith('@')) {
             const curText = tui.composer.getDisplayText();
             const suffix = sel.command.endsWith('/') ? '' : ' ';
-            tui.composer.setValue(curText.replace(/@[A-Za-z0-9._/-]*$/, `${sel.command}${suffix}`));
+            tui.composer.setValue(curText.replace(/@[A-Za-z0-9._/-]*$/, () => `${sel.command}${suffix}`));
             actions.renderNow();
           } else if (PARAMETERIZED_SLASH_COMMANDS.has(sel.command)) {
             tui.composer.setValue(`/${sel.command} `);
@@ -1178,7 +1178,7 @@ export function handleTerminalEvent(
         if (sel.command.startsWith('@')) {
           const curText = tui.composer.getDisplayText();
           const suffix = sel.command.endsWith('/') ? '' : ' ';
-          const replaced = curText.replace(/@[A-Za-z0-9._/-]*$/, `${sel.command}${suffix}`);
+          const replaced = curText.replace(/@[A-Za-z0-9._/-]*$/, () => `${sel.command}${suffix}`);
           tui.composer.setValue(replaced);
         } else {
           const suffix = PARAMETERIZED_SLASH_COMMANDS.has(sel.command) ? ' ' : '';
@@ -1206,7 +1206,7 @@ export function handleTerminalEvent(
           return;
         }
         const suffix = sel.command.endsWith('/') ? '' : ' ';
-        const replaced = curText.replace(/@[A-Za-z0-9._/-]*$/, `${sel.command}${suffix}`);
+        const replaced = curText.replace(/@[A-Za-z0-9._/-]*$/, () => `${sel.command}${suffix}`);
         tui.composer.setValue(replaced);
         actions.renderNow();
         return;

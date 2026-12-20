@@ -248,11 +248,21 @@ function hasAwkGetlineFileInput(stripped: string): boolean {
   return false;
 }
 
+function hasAwkPrintRedirection(stripped: string): boolean {
+  for (const seg of stripped.split(/[;}]/)) {
+    const m = /\bprint[f]?\b/.exec(seg);
+    if (!m) continue;
+    const rest = seg.slice(m.index + m[0].length);
+    if (rest.includes('|') || rest.includes('>')) return true;
+  }
+  return false;
+}
+
 function awkStrippedCodeReaches(stripped: string): boolean {
   return (
     /\bsystem\s*\(|\|&?\s*getline/.test(stripped)
     || hasAwkGetlineFileInput(stripped)
-    || /\bprint[f]?\b[^;}]*[|>]/.test(stripped)
+    || hasAwkPrintRedirection(stripped)
     || /\b(?:ARGV|SYMTAB|FUNCTAB|ENVIRON)\b|@[A-Za-z_]|\bclose\s*\(/.test(stripped)
   );
 }
@@ -655,6 +665,7 @@ export function checkSedArgs(
           if (
             !exp.truncated
             && !exp.hasOpaqueAssignedVar
+            && !exp.hasUnresolvedVar
             && exp.values.length > 0
             && exp.values.every((v) => !v.includes('$') && !v.includes('`') && (!v.startsWith('-') || v === '-'))
           ) {
@@ -877,11 +888,70 @@ export const DENO_BENIGN_SUBCOMMANDS: ReadonlySet<string> = new Set([
 ]);
 
 export const CODE_HOME_RE = /expanduser\s*\(|\bhomedir\s*\(|Path\.home\s*\(|Dir\.home\b|getpwuid|expand_path\s*\(\s*['"]~|['"`]~\/|getenv\s*\(\s*['"]HOME['"]|environ(?:\.get)?\s*[[(]\s*['"]HOME['"]|process\.env\.HOME\b|process\.env\[\s*['"]HOME['"]|Bun\.env\.HOME\b|Deno\.env\.get\s*\(\s*['"]HOME|ENV\[\s*['"]HOME['"]|\$ENV\{\s*['"]?HOME|UserHomeDir|\$HOME\b/;
-export const CODE_PROC_RE = /\/proc\/[^'"`\s]*(?:environ|cmdline|\/mem\b)|['"`]\/proc\/?['"`]/;
+const CODE_PROC_LITERAL_RE = /['"`]\/proc\/?['"`]/;
+const CODE_PROC_TAIL_RE = /(?:environ|cmdline|\/mem\b)/;
+
+/** Linear-time O(N) check for `/proc/...(environ|cmdline|/mem)` or quoted `/proc` references. */
+export function codeReferencesProc(text: string): boolean {
+  if (!text.includes('/proc')) return false;
+  if (CODE_PROC_LITERAL_RE.test(text)) return true;
+  let idx = text.indexOf('/proc/');
+  while (idx >= 0) {
+    let end = idx + 6;
+    while (end < text.length) {
+      const ch = text[end]!;
+      if (ch === "'" || ch === '"' || ch === '`' || ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') break;
+      end += 1;
+    }
+    if (CODE_PROC_TAIL_RE.test(text.slice(idx + 6, end))) return true;
+    idx = text.indexOf('/proc/', end);
+  }
+  return false;
+}
+
 export const CODE_RUNS_RE = /\b(?:os\.system|os\.popen|os\.exec\w*|os\.spawn\w*|subprocess\b|pty\.spawn|commands\.getoutput|child_process|execSync|spawnSync|execFile\w*|Bun\.spawn\w*|Bun\.\$|Deno\.(?:run|Command)|IO\.popen|Open3\b|Process\.spawn|Kernel\.(?:system|exec|spawn)|shell_exec|passthru|proc_open|Runtime\.getRuntime)\b|\bsystem\s*\(|\bpopen\s*\(|\bexec[lv]?p?e?\s*\(|%x[({[]|\bqx\s*[({[/]/;
 export const CODE_IO_OR_ENV_RE = /\b(?:open|readFile\w*|writeFile\w*|appendFile\w*|createReadStream|createWriteStream|readdir\w*|unlink\w*|rename\w*|copyFile\w*|stat\w*|lstat\w*|realpath\w*|readlink\w*|mkdir\w*|rmdir\w*|rmSync|Bun\.file|Bun\.write|Deno\.(?:read\w*|write\w*|open\w*|stat\w*|env)|pathlib|Path|shutil|os\.environ|os\.getenv|os\.walk|os\.listdir|os\.scandir|os\.path|process\.env|Bun\.env|File\.(?:read|open|write|readlines|binread)|IO\.(?:read|foreach|readlines|binread)|file_get_contents|file_put_contents|fopen|readfile|io\.open)\b|\$ENV\s*\{|\bENV\s*\[/;
 export const CODE_CHDIR_RE = /\b(?:os\.|process\.|Dir\.|Deno\.)?(?:f?chdir)(?:\s*\(\s*(?:['"`][^'"`\n]*(?:\.\.|~|\/)|[^'"`\s)])|\s+['"`][^'"`\n]*(?:\.\.|~|\/))/;
-export const CODE_BUILT_RE = /(['"])[^'"\n]*\1\s*(?:\+|\.\.?|,)?\s*(['"])|['"`][^'"`\n]*['"`]\s*(?:\+|\.\.?)\s*[A-Za-z_$]|\b[A-Za-z_][A-Za-z0-9_]*\s*(?:\+|\.\.?)\s*['"`]|\b(?:open|readFile\w*|writeFile\w*|appendFile\w*|createReadStream|createWriteStream|readdir\w*|unlink\w*|rename\w*|copyFile\w*|stat\w*|lstat\w*|realpath\w*|readlink\w*|mkdir\w*|rmdir\w*|rmSync|system|popen|exec\w*|spawn\w*|File\.\w+|IO\.\w+|Path|file_get_contents|file_put_contents|fopen|readfile|io\.open)\s*\([^)\n]*(?:\+|\.\.?|<<|#\{)|#\{|\.join\s*\(|\bchr\s*\(|fromCharCode|\bbytes\s*\(|\bbytearray\s*\(|Buffer\.from\s*\(|\bb64decode|base64|\batob\s*\(|\.decode\s*\(|fromhex|unhexlify|\[::-1\]|\.reverse\s*\(|\bcodecs\b|rot13|\bpack\s*\(|\$\{|%\s*\(|\bf['"]|\.format\s*\(|\bsprintf\b|\bconcat\s*\(|\beval\s*\(|new Function\s*\(|\bcompile\s*\(|\bgetattr\s*\(|\b__import__\s*\(|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\u\{[0-9a-fA-F]+\}|\\U[0-9a-fA-F]{8}|\\N\{[^}]+\}|\\o\{[0-7]+\}|\\[0-7]{2,3}|\b(?:os\.|process\.|Dir\.|Deno\.)?f?chdir(?:\s*\(|\s+['"`])/;
+export const CODE_BUILT_RE = /(['"])[^'"\n]*\1\s*(?:\+|\.\.?|,)?\s*(['"])|['"`][^'"`\n]*['"`]\s*(?:\+|\.\.?)\s*[A-Za-z_$]|\b[A-Za-z_][A-Za-z0-9_]*\s*(?:\+|\.\.?)\s*['"`]|#\{|\.join\s*\(|\bchr\s*\(|fromCharCode|\bbytes\s*\(|\bbytearray\s*\(|Buffer\.from\s*\(|\bb64decode|base64|\batob\s*\(|\.decode\s*\(|fromhex|unhexlify|\[::-1\]|\.reverse\s*\(|\bcodecs\b|rot13|\bpack\s*\(|\$\{|%\s*\(|\bf['"]|\.format\s*\(|\bsprintf\b|\bconcat\s*\(|\beval\s*\(|new Function\s*\(|\bcompile\s*\(|\bgetattr\s*\(|\b__import__\s*\(|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\u\{[0-9a-fA-F]+\}|\\U[0-9a-fA-F]{8}|\\o\{[0-7]+\}|\\[0-7]{2,3}|\b(?:os\.|process\.|Dir\.|Deno\.)?f?chdir(?:\s*\(|\s+['"`])/;
+
+const DYNAMIC_IO_CALL_HEAD_RE =
+  /\b(?:open|readFile\w*|writeFile\w*|appendFile\w*|createReadStream|createWriteStream|readdir\w*|unlink\w*|rename\w*|copyFile\w*|stat\w*|lstat\w*|realpath\w*|readlink\w*|mkdir\w*|rmdir\w*|rmSync|system|popen|exec\w*|spawn\w*|File\.\w+|IO\.\w+|Path|file_get_contents|file_put_contents|fopen|readfile|io\.open)\s*\(/g;
+const DYNAMIC_IO_CALL_OP_RE = /\+|\.\.?|<<|#\{/;
+
+/** Single-pass O(N) per-line scanner for dynamic operators (`+`, `.`, `..`, `<<`, `#{`) inside IO/exec call args. */
+function hasDynamicIoCallArg(text: string): boolean {
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.includes('(') || !DYNAMIC_IO_CALL_OP_RE.test(line)) continue;
+    DYNAMIC_IO_CALL_HEAD_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    let scannedUntil = 0;
+    while ((m = DYNAMIC_IO_CALL_HEAD_RE.exec(line)) !== null) {
+      const openAfter = m.index + m[0].length;
+      if (openAfter < scannedUntil) continue;
+      const closeIdx = line.indexOf(')', openAfter);
+      const endIdx = closeIdx >= 0 ? closeIdx : line.length;
+      if (DYNAMIC_IO_CALL_OP_RE.test(line.slice(openAfter, endIdx))) return true;
+      scannedUntil = endIdx;
+    }
+  }
+  return false;
+}
+
+/** Strictly O(N) check for Python named Unicode escapes (`\N{...}`). */
+function hasNamedUnicodeEscape(text: string): boolean {
+  let idx = text.indexOf('\\N{');
+  while (idx >= 0) {
+    const close = text.indexOf('}', idx + 3);
+    if (close < 0) return false;
+    if (close > idx + 3) return true;
+    idx = text.indexOf('\\N{', close + 1);
+  }
+  return false;
+}
+
+export function codeHasBuiltExpression(code: string): boolean {
+  return CODE_BUILT_RE.test(code) || hasDynamicIoCallArg(code) || hasNamedUnicodeEscape(code);
+}
 
 function decodeCodeStringEscapes(code: string): string {
   if (!code.includes('\\')) return code;
@@ -917,9 +987,9 @@ export function codeReachesProduct(code: string, gvHomes: readonly string[]): bo
     ) {
       return true;
     }
-    if (CODE_HOME_RE.test(text) || CODE_PROC_RE.test(text) || CODE_CHDIR_RE.test(text)) return true;
+    if (CODE_HOME_RE.test(text) || codeReferencesProc(text) || CODE_CHDIR_RE.test(text)) return true;
   }
-  if ((CODE_RUNS_RE.test(code) || CODE_IO_OR_ENV_RE.test(code)) && CODE_BUILT_RE.test(code)) return true;
+  if ((CODE_RUNS_RE.test(code) || CODE_IO_OR_ENV_RE.test(code)) && codeHasBuiltExpression(code)) return true;
   return false;
 }
 
@@ -1149,6 +1219,71 @@ export function checkNpxArgs(
   if (!sawCallFlag && at >= args.length) {
     return { reachesProduct: true, reason: `Command "${label}" has no executable command operand.` };
   }
+  // npm/pnpm/yarn also parse global config/shell/chdir options after the command name up to `--`.
+  const postHit = scanPkgRunnerOptions(label, args.slice(at), cmdBase, homeDir, gvHomes, argBuiltFlags?.slice(at), true);
+  if (postHit) return postHit;
+  return null;
+}
+
+const PKG_RESTRICTED_LONG_OPTS: ReadonlySet<string> = new Set([
+  '--userconfig',
+  '--globalconfig',
+  '--shell',
+  '--script-shell',
+  '--onload-script',
+]);
+const PKG_RESTRICTED_CONFIG_KEY_RE = /^--config\.(?:script-shell|shell|userconfig|globalconfig|onload-script)$/i;
+const PKG_CHDIR_LONG_OPTS: ReadonlySet<string> = new Set(['--prefix', '--dir', '--cwd']);
+const PKG_GLOBAL_SAFE_VAL_FLAGS: ReadonlySet<string> = new Set([
+  '--workspace', '-w', '--filter', '-F', '--cache', '--registry', '--loglevel', '--location',
+]);
+
+function scanPkgRunnerOptions(
+  label: string,
+  args: readonly string[],
+  cmdBase: string,
+  homeDir: string,
+  gvHomes: readonly string[],
+  argBuiltFlags: readonly boolean[] | undefined,
+  postCommandOnly: boolean,
+): ProductReachResult | null {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === '--') break;
+    if (!arg.startsWith('-') || arg === '-') continue;
+    if (argBuiltFlags?.[i] && !postCommandOnly) {
+      return { reachesProduct: true, reason: `Command "${label}" uses dynamic option "${arg}".` };
+    }
+    const eq = arg.indexOf('=');
+    const flagName = eq > 0 ? arg.slice(0, eq) : arg;
+    if (PKG_RESTRICTED_LONG_OPTS.has(flagName) || PKG_RESTRICTED_CONFIG_KEY_RE.test(flagName)) {
+      return {
+        reachesProduct: true,
+        reason: `Command "${label}" uses restricted option "${arg}".`,
+      };
+    }
+    if (PKG_CHDIR_LONG_OPTS.has(flagName)) {
+      const hasEq = eq > 0;
+      const targetDir = hasEq ? arg.slice(eq + 1) : args[i + 1];
+      const isDyn = hasEq ? argBuiltFlags?.[i] : argBuiltFlags?.[i + 1];
+      const chdirHit = checkInterpreterChdirTarget(label, targetDir, cmdBase, homeDir, gvHomes, isDyn);
+      if (chdirHit) return chdirHit;
+      if (!hasEq && i + 1 < args.length) i += 1;
+      continue;
+    }
+    if (arg === '-C' || (!arg.startsWith('--') && arg.startsWith('-C') && arg.length > 2)) {
+      const attached = arg.length > 2 ? arg.slice(2) : undefined;
+      const targetDir = attached ?? args[i + 1];
+      const isDyn = attached !== undefined ? argBuiltFlags?.[i] : argBuiltFlags?.[i + 1];
+      const chdirHit = checkInterpreterChdirTarget(label, targetDir, cmdBase, homeDir, gvHomes, isDyn);
+      if (chdirHit) return chdirHit;
+      if (attached === undefined && i + 1 < args.length) i += 1;
+      continue;
+    }
+    if (!postCommandOnly && eq < 0 && PKG_GLOBAL_SAFE_VAL_FLAGS.has(arg)) {
+      if (i + 1 < args.length) i += 1;
+    }
+  }
   return null;
 }
 
@@ -1164,34 +1299,23 @@ export function checkPackageRunnerArgs(
     return checkNpxArgs(args, cmdBase, homeDir, gvHomes, argBuiltFlags, name);
   }
   if (name !== 'npm' && name !== 'pnpm' && name !== 'yarn') return null;
-  const PKG_GLOBAL_SAFE_VAL_FLAGS = new Set([
-    '--workspace', '-w', '--filter', '-F', '--cache', '--registry', '--loglevel', '--location',
-  ]);
+
+  // Scan ALL arguments up to `--` (both before AND after the subcommand), because npm/pnpm/yarn
+  // accept global config, script-shell, onload-script, and working-directory options anywhere before `--`.
+  const optHit = scanPkgRunnerOptions(name, args, cmdBase, homeDir, gvHomes, argBuiltFlags, false);
+  if (optHit) return optHit;
+
+  // Locate the first positional subcommand (skipping leading flags and their values).
   let pi = 0;
   while (pi < args.length) {
     const arg = args[pi]!;
     if (argBuiltFlags?.[pi] || arg === '--' || !arg.startsWith('-') || arg === '-') break;
-    if (arg === '--userconfig' || arg.startsWith('--userconfig=') || arg === '--shell' || arg.startsWith('--shell=')) {
-      return {
-        reachesProduct: true,
-        reason: `Command "${name}" uses restricted global option "${arg}".`,
-      };
-    }
+    const eq = arg.indexOf('=');
+    const flagName = eq > 0 ? arg.slice(0, eq) : arg;
     if (
-      arg === '--prefix' || arg.startsWith('--prefix=')
-      || arg === '--dir' || arg.startsWith('--dir=')
-      || arg === '--cwd' || arg.startsWith('--cwd=')
-      || arg === '-C'
+      eq < 0
+      && (PKG_CHDIR_LONG_OPTS.has(flagName) || arg === '-C' || PKG_GLOBAL_SAFE_VAL_FLAGS.has(arg))
     ) {
-      const hasEq = arg.includes('=');
-      const targetDir = hasEq ? arg.slice(arg.indexOf('=') + 1) : args[pi + 1];
-      const isDyn = hasEq ? argBuiltFlags?.[pi] : argBuiltFlags?.[pi + 1];
-      const chdirHit = checkInterpreterChdirTarget(name, targetDir, cmdBase, homeDir, gvHomes, isDyn);
-      if (chdirHit) return chdirHit;
-      pi += hasEq ? 1 : 2;
-      continue;
-    }
-    if (!arg.includes('=') && PKG_GLOBAL_SAFE_VAL_FLAGS.has(arg)) {
       pi += pi + 1 < args.length ? 2 : 1;
       continue;
     }

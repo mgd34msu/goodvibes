@@ -154,8 +154,7 @@ function isValidConfigActorId(value: unknown): value is string {
     trimmed.length <= 256 &&
     value === trimmed &&
     trimmed !== '*' &&
-    !trimmed.startsWith('*@') &&
-    !trimmed.startsWith('@') &&
+    !trimmed.includes('@') &&
     !PROTOTYPE_SECRET_KEYS.has(trimmed) &&
     !PROTOTYPE_SECRET_KEYS.has(trimmed.toLowerCase())
   );

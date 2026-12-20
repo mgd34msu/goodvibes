@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomInt } from 'node:crypto';
+import { redactLocalText } from '@goodvibes/redaction';
 
 /**
  * Structured provider failure classification, Retry-After + jitter retry policy,
@@ -100,8 +101,8 @@ export function isContextSizeExceededError(err: unknown): boolean {
     : (err && typeof err === 'object' && 'errorCode' in err && typeof (err as { errorCode?: unknown }).errorCode === 'string'
         ? (err as { errorCode: string }).errorCode
         : undefined);
-  if (code && CONTEXT_REFUSAL_CODES.has(code)) return true;
   if (status !== undefined && !CONTEXT_REFUSAL_STATUSES.has(status)) return false;
+  if (code && CONTEXT_REFUSAL_CODES.has(code)) return true;
   const text = err instanceof ProviderHttpError
     ? `${err.message} ${err.body}`
     : err instanceof Error
@@ -408,9 +409,22 @@ export function normalizeHealthProviderKey(provider: string): string {
   return normalized === 'gemini' ? 'google' : normalized;
 }
 
+export interface ProviderHealthTrackerOptions {
+  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+}
+
 export class ProviderHealthTracker {
   private readonly entries = new Map<string, ProviderHealthEntry>();
   private readonly waiters = new Set<() => void>();
+  private readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+
+  constructor(options?: ProviderHealthTrackerOptions) {
+    this.secretValuesProvider = options?.secretValuesProvider;
+  }
+
+  private sanitizeReason(raw: string): string {
+    return redactLocalText(raw, this.secretValuesProvider?.()).slice(0, 400);
+  }
 
   private notifyWaiters(): void {
     for (const wake of [...this.waiters]) {
@@ -426,18 +440,19 @@ export class ProviderHealthTracker {
       return;
     }
     const failure = classifyProviderFailure(error);
+    const safeReason = this.sanitizeReason(failure.message);
     let next: ProviderHealthEntry | undefined;
     if (failure.category === 'authentication' || failure.category === 'authorization') {
-      next = { provider: key, status: 'auth_error', until: now + RECHECK_HOLD_MS, reason: failure.message, updatedAt: now };
+      next = { provider: key, status: 'auth_error', until: now + RECHECK_HOLD_MS, reason: safeReason, updatedAt: now };
     } else if (failure.category === 'billing') {
       next = { provider: key, status: 'unavailable', until: now + RECHECK_HOLD_MS, reason: 'billing', updatedAt: now };
     } else if (failure.category === 'rate_limit') {
       const holdMs = failure.retryAfterMs !== undefined
         ? Math.min(RECHECK_HOLD_MS, Math.max(1_000, failure.retryAfterMs))
         : TRANSIENT_HOLD_MS;
-      next = { provider: key, status: 'rate_limited', until: now + holdMs, reason: failure.message, updatedAt: now };
+      next = { provider: key, status: 'rate_limited', until: now + holdMs, reason: safeReason, updatedAt: now };
     } else if (failure.category === 'network' || failure.category === 'timeout' || failure.category === 'service') {
-      next = { provider: key, status: 'unavailable', until: now + TRANSIENT_HOLD_MS, reason: failure.message, updatedAt: now };
+      next = { provider: key, status: 'unavailable', until: now + TRANSIENT_HOLD_MS, reason: safeReason, updatedAt: now };
     }
     if (next) {
       this.entries.set(key, next);
@@ -453,7 +468,7 @@ export class ProviderHealthTracker {
       provider: key,
       status: 'unavailable',
       until: now + RECHECK_HOLD_MS,
-      reason,
+      reason: this.sanitizeReason(reason),
       updatedAt: now,
     });
     this.notifyWaiters();

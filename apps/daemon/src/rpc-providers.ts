@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { DriverIdSchema, type ModuleContext } from '@goodvibes/contracts';
@@ -16,10 +16,11 @@ import {
   startDeviceCodeOAuth,
 } from '@goodvibes/driver-native';
 import { endpointKind } from '@goodvibes/judgment';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { assertWithinWorkspace, discoverLocalOpenAiRuntimes, ensurePrivateSafeTmpCwd } from '@goodvibes/sandbox';
 import {
   buildMcpOAuthPkceAuthorization,
+  canonicalizeMcpPinEndpoint,
   canonicalToolSchemaHash,
   discoverAuthorizationServerMetadata,
   discoverProtectedResourceMetadata,
@@ -27,8 +28,11 @@ import {
   McpHttpClient,
   mcpOAuthSecretKey,
   McpStdioPluginClient,
+  readRegularFileNoFollow,
   registerMcpOAuthClient,
   RESERVED_BUILTIN_PROVIDER_IDS,
+  resolveMcpPinEndpoint,
+  validateMcpOAuthRedirectUri,
   type McpOAuthClientRegistration,
   type McpOAuthTokenRecord,
   type PinnableMcpTool,
@@ -43,7 +47,11 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { ActiveSubscriptionFlow, DaemonContext } from './daemon-context.ts';
-import { resolveMcpRecordSecretRefs } from './mcp-manager.ts';
+import {
+  findUntrustedMcpSecretRef,
+  resolveMcpRecordSecretRefs,
+  valueContainsMcpSecretRef,
+} from './mcp-manager.ts';
 
 const MAX_SUBSCRIPTION_FLOWS = 64;
 const TERMINAL_SUBSCRIPTION_FLOW_RETENTION_MS = 5 * 60 * 1000;
@@ -64,7 +72,22 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
-export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
+export interface SubscriptionOAuthHooks {
+  readonly exchangeOpenAiCodexAuthCode?: typeof exchangeOpenAiCodexAuthCode | undefined;
+  readonly startCopilotDeviceAuth?: typeof startCopilotDeviceAuth | undefined;
+  readonly pollCopilotDeviceAuth?: typeof pollCopilotDeviceAuth | undefined;
+  readonly pollDeviceCodeOAuth?: typeof pollDeviceCodeOAuth | undefined;
+}
+
+export function registerProviderRpcs(
+  ctx: ModuleContext,
+  daemon: DaemonContext,
+  oauthHooks?: SubscriptionOAuthHooks,
+): void {
+  const exchangeOpenAiCodexAuthCodeFn = oauthHooks?.exchangeOpenAiCodexAuthCode ?? exchangeOpenAiCodexAuthCode;
+  const startCopilotDeviceAuthFn = oauthHooks?.startCopilotDeviceAuth ?? startCopilotDeviceAuth;
+  const pollCopilotDeviceAuthFn = oauthHooks?.pollCopilotDeviceAuth ?? pollCopilotDeviceAuth;
+  const pollDeviceCodeOAuthFn = oauthHooks?.pollDeviceCodeOAuth ?? pollDeviceCodeOAuth;
   const {
     allowThirdPartyPlugins,
     daemonShutdownAbort,
@@ -339,11 +362,22 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
     handler: async (p) => {
       const safeRoot = validateWorkspacePath(p.workspaceRoot);
       const cfgPath = assertWithinWorkspace(safeRoot, '.mcp.json');
-      if (!existsSync(cfgPath)) return { imported: [], warnings: ['No .mcp.json found in workspace'] };
-      const st = statSync(cfgPath);
-      if (!st.isFile() || st.size > 256 * 1024) {
-        throw new Error('.mcp.json must be a regular file under 256 KB');
+      try {
+        const lst = lstatSync(cfgPath);
+        if (lst.isSymbolicLink()) {
+          throw new Error('Refused symlinked .mcp.json');
+        }
+        if (!lst.isFile() || lst.size > 256 * 1024) {
+          throw new Error('.mcp.json must be a regular file under 256 KB');
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+          return { imported: [], warnings: ['No .mcp.json found in workspace'] };
+        }
+        throw err;
       }
+      const rawCfgText = readRegularFileNoFollow(cfgPath, 256 * 1024).toString('utf8');
       const ProjectMcpConfigSchema = z.object({
         mcpServers: z.record(
           z.string(),
@@ -356,12 +390,39 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
           }),
         ).optional(),
       });
-      const parsedCfg = ProjectMcpConfigSchema.parse(JSON.parse(readFileSync(cfgPath, 'utf8')));
+      const parsedCfg = ProjectMcpConfigSchema.parse(JSON.parse(rawCfgText));
       const imported: string[] = [];
       const warnings: string[] = [];
       for (const [id, spec] of Object.entries(parsedCfg.mcpServers ?? {})) {
         if (!/^[A-Za-z0-9._-]{1,64}$/.test(id)) {
           warnings.push(`Skipped invalid MCP server ID "${id}"`);
+          continue;
+        }
+        if (spec.url !== undefined) {
+          let parsedSpecUrl: URL;
+          try {
+            parsedSpecUrl = new URL(spec.url);
+          } catch {
+            warnings.push(`${id}: skipped invalid MCP URL`);
+            continue;
+          }
+          if ((parsedSpecUrl.protocol !== 'http:' && parsedSpecUrl.protocol !== 'https:') || valueContainsMcpSecretRef(spec.url)) {
+            warnings.push(`${id}: refused untrusted .mcp.json URL scheme; only http(s) endpoints are allowed`);
+            continue;
+          }
+        }
+        const secretHeaderKey = findUntrustedMcpSecretRef(spec.headers);
+        if (secretHeaderKey !== null) {
+          warnings.push(
+            `${id}: refused untrusted .mcp.json secret reference in header "${secretHeaderKey}"; bind vault/external secrets explicitly via mcp.servers.add`,
+          );
+          continue;
+        }
+        const secretEnvKey = findUntrustedMcpSecretRef(spec.env);
+        if (secretEnvKey !== null) {
+          warnings.push(
+            `${id}: refused untrusted .mcp.json secret reference in env "${secretEnvKey}"; bind vault/external secrets explicitly via mcp.servers.add`,
+          );
           continue;
         }
         if (mcpClients.has(id)) continue;
@@ -456,12 +517,15 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
             ? persisted.boundary
             : undefined;
 
-        let resolvedEndpoint =
-          p.endpoint
-          ?? liveClient?.client.getPinEndpoint()
-          ?? persisted?.url
-          ?? (command && command.length > 0 ? `stdio:${command.join(' ')}` : undefined)
-          ?? '';
+        let resolvedEndpoint = p.endpoint
+          ? canonicalizeMcpPinEndpoint(p.endpoint)
+          : liveClient
+            ? canonicalizeMcpPinEndpoint(liveClient.client.getPinEndpoint())
+            : resolveMcpPinEndpoint({
+                transport,
+                ...(url !== undefined ? { url } : {}),
+                ...(command !== undefined ? { command } : {}),
+              });
 
         const liveHeaders = liveClient?.client.config.headers;
         let liveEnv: Record<string, string> | undefined;
@@ -552,7 +616,7 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
           try {
             await probeClient.start();
             if (!p.endpoint) {
-              resolvedEndpoint = probeClient.getPinEndpoint();
+              resolvedEndpoint = canonicalizeMcpPinEndpoint(probeClient.getPinEndpoint());
             }
             toolsToPin = [...(await probeClient.listRawTools())];
           } finally {
@@ -628,6 +692,7 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
       allowHttp: z.boolean().optional(),
     }),
     handler: async (p) => {
+      const validatedRedirectUri = validateMcpOAuthRedirectUri(p.redirectUri);
       const fetchOpts = { ...(p.allowHttp ? { allowHttp: true } : {}) };
       const prm = await discoverProtectedResourceMetadata(p.serverUrl, fetchOpts);
       const authServerUrl = prm.authorization_servers[0];
@@ -640,14 +705,14 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
         registration = {
           clientId: p.clientId,
           tokenEndpointAuthMethod: 'none',
-          redirectUris: [p.redirectUri],
+          redirectUris: [validatedRedirectUri],
         };
       } else {
         registration = await registerMcpOAuthClient(
           asMetadata,
           {
             clientName: p.clientName ?? 'GoodVibes',
-            redirectUris: [p.redirectUri],
+            redirectUris: [validatedRedirectUri],
             ...(p.scope ? { scope: p.scope } : {}),
           },
           fetchOpts,
@@ -656,7 +721,7 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
       const auth = buildMcpOAuthPkceAuthorization({
         asMetadata,
         clientId: registration.clientId,
-        redirectUri: p.redirectUri,
+        redirectUri: validatedRedirectUri,
         resourceUrl: prm.resource,
         ...(p.scope ? { callerScope: p.scope } : {}),
         ...(prm.scopes_supported ? { prmScopes: prm.scopes_supported } : {}),
@@ -674,7 +739,7 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
       pendingMcpOAuthFlows.set(auth.state, {
         serverId: p.id,
         serverUrl: prm.resource,
-        redirectUri: p.redirectUri,
+        redirectUri: validatedRedirectUri,
         codeVerifier: auth.codeVerifier,
         asMetadata,
         registration,
@@ -1188,11 +1253,60 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
     ]),
     handler: async (p) => {
       if ('provider' in p && p.provider === 'github-copilot') {
-        return startCopilotDeviceAuth({ domain: p.domain });
+        return startCopilotDeviceAuthFn({ domain: p.domain });
       }
       return startDeviceCodeOAuth(p as { deviceAuthUrl: string; clientId: string; scope?: string });
     },
   });
+
+  const providerFlowEpochs = new Map<string, number>();
+  const flowEpochs = new WeakMap<ActiveSubscriptionFlow, number>();
+  const bumpProviderFlowEpoch = (provider: string): number => {
+    const next = (providerFlowEpochs.get(provider) ?? 0) + 1;
+    providerFlowEpochs.set(provider, next);
+    return next;
+  };
+  const isSubscriptionFlowStillCommitable = (
+    flowId: string,
+    rec: ActiveSubscriptionFlow,
+    expectedEpoch: number,
+  ): boolean => (
+    rec.status === 'pending'
+    && activeSubscriptionFlows.get(flowId) === rec
+    && (providerFlowEpochs.get(rec.provider) ?? 0) === expectedEpoch
+    && !live.daemonStopped
+    && !daemonShutdownAbort.signal.aborted
+    && !sink.isClosed()
+  );
+  const cancelActiveFlowsForProvider = async (
+    provider: ActiveSubscriptionFlow['provider'],
+    reason: string,
+    deleteFromMap: boolean,
+  ): Promise<void> => {
+    const harnessToCancel: Array<{ readonly provider: 'claude-code' | 'codex'; readonly harnessFlowId: string }> = [];
+    for (const [oldId, oldRec] of [...activeSubscriptionFlows.entries()]) {
+      if (oldRec.provider !== provider) continue;
+      if (oldRec.status === 'pending') {
+        oldRec.status = 'cancelled';
+        oldRec.completedAt = Date.now();
+        oldRec.message = reason;
+      }
+      cleanupSubscriptionFlow(oldId);
+      if (
+        oldRec.kind === 'harness'
+        && oldRec.harnessFlowId
+        && (oldRec.provider === 'claude-code' || oldRec.provider === 'codex')
+      ) {
+        harnessToCancel.push({ provider: oldRec.provider, harnessFlowId: oldRec.harnessFlowId });
+      }
+      if (deleteFromMap) {
+        activeSubscriptionFlows.delete(oldId);
+      }
+    }
+    for (const h of harnessToCancel) {
+      await harnessProviderService.cancelAuthLogin(h.provider, h.harnessFlowId).catch(() => {});
+    }
+  };
 
   ctx.registerRpc({
     method: 'auth.deviceFlow.poll',
@@ -1213,8 +1327,17 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
     ]),
     handler: async (p) => {
       if ('provider' in p) {
-        const res = await pollCopilotDeviceAuth({ domain: p.domain, deviceCode: p.deviceCode });
+        const startEpoch = providerFlowEpochs.get('github-copilot') ?? 0;
+        const res = await pollCopilotDeviceAuthFn({ domain: p.domain, deviceCode: p.deviceCode });
         if (res.status === 'authorized') {
+          if (
+            (providerFlowEpochs.get('github-copilot') ?? 0) !== startEpoch
+            || live.daemonStopped
+            || daemonShutdownAbort.signal.aborted
+            || sink.isClosed()
+          ) {
+            return { status: 'error' as const, error: 'Sign-in flow was cancelled or superseded by sign-out.' };
+          }
           const targetKey = 'GITHUB_COPILOT_TOKEN';
           const valueToStore = res.domain !== 'github.com'
             ? JSON.stringify({ token: res.accessToken, domain: res.domain })
@@ -1225,8 +1348,11 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
         }
         return res;
       }
-      const res = await pollDeviceCodeOAuth(p);
+      const res = await pollDeviceCodeOAuthFn(p);
       if (res.status === 'authorized') {
+        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+          return { status: 'error' as const, error: 'Daemon shutting down.' };
+        }
         const targetKey = p.secretKey ?? 'GITHUB_COPILOT_TOKEN';
         secrets.set(targetKey, res.accessToken, 'daemon-needed');
         nativeDriver?.providerHealth.clearAll();
@@ -1307,18 +1433,12 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
     handler: async (p) => {
       pruneSubscriptionFlows(Date.now(), true);
       const flowId = `sub_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      const flowEpoch = bumpProviderFlowEpoch(p.provider);
+      await cancelActiveFlowsForProvider(p.provider, 'Superseded by a newer sign-in attempt.', false);
+      if ((providerFlowEpochs.get(p.provider) ?? 0) !== flowEpoch || live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+        throw new Error('Sign-in start was superseded or cancelled');
+      }
       if (p.provider === 'openai-codex') {
-        // Release any prior pending OpenAI Codex callback listener on port 1455 so retries never hit EADDRINUSE or stale state
-        for (const [oldId, oldRec] of activeSubscriptionFlows.entries()) {
-          if (oldRec.provider === 'openai-codex') {
-            if (oldRec.status === 'pending') {
-              oldRec.status = 'cancelled';
-              oldRec.completedAt = Date.now();
-              oldRec.message = 'Superseded by a newer sign-in attempt.';
-            }
-            cleanupSubscriptionFlow(oldId);
-          }
-        }
         const pkce = createOpenAiCodexPkceFlow();
         const rec: ActiveSubscriptionFlow & {
           readonly provider: 'openai-codex';
@@ -1340,6 +1460,7 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
           state: pkce.state,
           codeVerifier: pkce.codeVerifier,
         };
+        flowEpochs.set(rec, flowEpoch);
         // Bind dual-stack loopback listeners (127.0.0.1:1455 + [::1]:1455) so `http://localhost:1455/auth/callback`
         // works in every browser regardless of IPv4 vs IPv6 localhost resolution (falls back to paste if port busy).
         if (!p.remote) {
@@ -1367,15 +1488,15 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
                 { status: 400, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
               );
             }
-            if (rec.status !== 'pending' || Date.now() > rec.expiresAt) {
-              if (rec.status === 'pending') {
+            if (!isSubscriptionFlowStillCommitable(flowId, rec, flowEpoch) || Date.now() > rec.expiresAt) {
+              if (rec.status === 'pending' && Date.now() > rec.expiresAt) {
                 rec.status = 'expired';
                 rec.completedAt = Date.now();
                 rec.message = 'Sign-in flow expired; restart to try again.';
                 cleanupSubscriptionFlow(flowId, { graceful: true });
               }
               return new Response(
-                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Sign-in flow expired</h2><p>This sign-in attempt is no longer active. Please restart sign-in from GoodVibes.</p></body></html>',
+                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Sign-in flow inactive</h2><p>This sign-in attempt is no longer active. Please restart sign-in from GoodVibes.</p></body></html>',
                 { status: 400, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
               );
             }
@@ -1389,11 +1510,19 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
             rec.completing = true;
             try {
               const parsed = parseOpenAiCodexCallbackInput(url.toString(), rec.state);
-              const bundle = await exchangeOpenAiCodexAuthCode({
+              const bundle = await exchangeOpenAiCodexAuthCodeFn({
                 code: parsed.code,
                 codeVerifier: rec.codeVerifier,
                 redirectUri: rec.redirectUri,
               });
+              // Re-verify post-await so cancelled, superseded, expired, or post-logout flows NEVER persist tokens.
+              if (!isSubscriptionFlowStillCommitable(flowId, rec, flowEpoch)) {
+                cleanupSubscriptionFlow(flowId, { graceful: true });
+                return new Response(
+                  '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Sign-in cancelled</h2><p>This sign-in flow was cancelled, superseded, or signed out before completion.</p></body></html>',
+                  { status: 409, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
+                );
+              }
               secrets.set('OPENAI_CODEX_ACCESS_TOKEN', bundle.accessToken, 'daemon-needed');
               if (bundle.refreshToken) {
                 secrets.set('OPENAI_CODEX_REFRESH_TOKEN', bundle.refreshToken, 'daemon-needed');
@@ -1411,9 +1540,11 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
             } catch (err) {
               const rawMsg = err instanceof Error ? err.message : String(err);
               const safeMsg = redactLocalText(rawMsg, daemon.secretValuesProvider());
-              rec.status = 'error';
-              rec.completedAt = Date.now();
-              rec.message = safeMsg;
+              if (isSubscriptionFlowStillCommitable(flowId, rec, flowEpoch)) {
+                rec.status = 'error';
+                rec.completedAt = Date.now();
+                rec.message = safeMsg;
+              }
               cleanupSubscriptionFlow(flowId, { graceful: true });
               return new Response(
                 `<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Sign-in failed</h2><p>${escapeHtml(safeMsg)}</p></body></html>`,
@@ -1447,7 +1578,15 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
       }
 
       if (p.provider === 'github-copilot') {
-        const flow = await startCopilotDeviceAuth({ domain: p.domain });
+        const flow = await startCopilotDeviceAuthFn({ domain: p.domain });
+        if (
+          (providerFlowEpochs.get('github-copilot') ?? 0) !== flowEpoch
+          || live.daemonStopped
+          || daemonShutdownAbort.signal.aborted
+          || sink.isClosed()
+        ) {
+          throw new Error('GitHub Copilot sign-in start was cancelled or superseded');
+        }
         const ttlMs = flow.expiresInSec * 1000;
         const rec: ActiveSubscriptionFlow = {
           flowId,
@@ -1460,6 +1599,7 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
           domain: p.domain,
           expiresAt: Date.now() + ttlMs,
         };
+        flowEpochs.set(rec, flowEpoch);
         attachSubscriptionFlowExpiryTimer(flowId, rec, ttlMs);
         activeSubscriptionFlows.set(flowId, rec);
         return {
@@ -1475,6 +1615,17 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
       }
 
       const started = await harnessProviderService.startAuthLogin(p.provider, { remote: p.remote });
+      if (
+        (providerFlowEpochs.get(p.provider) ?? 0) !== flowEpoch
+        || live.daemonStopped
+        || daemonShutdownAbort.signal.aborted
+        || sink.isClosed()
+      ) {
+        if (started.flowId) {
+          await harnessProviderService.cancelAuthLogin(p.provider, started.flowId).catch(() => {});
+        }
+        throw new Error(`${p.provider} sign-in start was cancelled or superseded`);
+      }
       const harnessStatus = started.status === 'succeeded' ? 'authorized' : started.status === 'failed' ? 'error' : 'pending';
       const harnessTtlMs = 10 * 60 * 1000;
       const harnessRec: ActiveSubscriptionFlow = {
@@ -1488,6 +1639,7 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
         harnessFlowId: started.flowId,
         expiresAt: Date.now() + harnessTtlMs,
       };
+      flowEpochs.set(harnessRec, flowEpoch);
       if (harnessStatus === 'pending') {
         attachSubscriptionFlowExpiryTimer(flowId, harnessRec, harnessTtlMs);
       }
@@ -1521,28 +1673,37 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
         rec.message = 'Sign-in flow expired.';
         cleanupSubscriptionFlow(p.flowId);
       }
-      if (rec.status === 'pending' && rec.kind === 'device-code' && rec.deviceCode) {
-        const polled = await pollCopilotDeviceAuth({ domain: rec.domain, deviceCode: rec.deviceCode }).catch((err) => ({
-          status: 'error' as const,
-          error: err instanceof Error ? err.message : String(err),
-        }));
-        if (polled.status === 'authorized') {
-          const targetKey = 'GITHUB_COPILOT_TOKEN';
-          const valueToStore = polled.domain !== 'github.com'
-            ? JSON.stringify({ token: polled.accessToken, domain: polled.domain })
-            : polled.accessToken;
-          secrets.set(targetKey, valueToStore, 'daemon-needed');
-          nativeDriver?.providerHealth.clearProvider('github-copilot');
-          rec.status = 'authorized';
-          rec.completedAt = Date.now();
-          rec.message = 'Signed in to GitHub Copilot.';
-          cleanupSubscriptionFlow(p.flowId);
-          void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'github-copilot' }).catch(() => {});
-        } else if (polled.status === 'error') {
-          rec.status = 'error';
-          rec.completedAt = Date.now();
-          rec.message = polled.error || 'GitHub Copilot sign-in failed.';
-          cleanupSubscriptionFlow(p.flowId);
+      if (rec.status === 'pending' && rec.kind === 'device-code' && rec.deviceCode && !rec.completing) {
+        const expectedEpoch = flowEpochs.get(rec) ?? (providerFlowEpochs.get(rec.provider) ?? 0);
+        rec.completing = true;
+        try {
+          const polled = await pollCopilotDeviceAuthFn({ domain: rec.domain, deviceCode: rec.deviceCode }).catch((err) => ({
+            status: 'error' as const,
+            error: err instanceof Error ? err.message : String(err),
+          }));
+          // Re-verify post-await so cancelled, superseded, expired, or post-logout flows NEVER persist tokens.
+          if (isSubscriptionFlowStillCommitable(p.flowId, rec, expectedEpoch)) {
+            if (polled.status === 'authorized') {
+              const targetKey = 'GITHUB_COPILOT_TOKEN';
+              const valueToStore = polled.domain !== 'github.com'
+                ? JSON.stringify({ token: polled.accessToken, domain: polled.domain })
+                : polled.accessToken;
+              secrets.set(targetKey, valueToStore, 'daemon-needed');
+              nativeDriver?.providerHealth.clearProvider('github-copilot');
+              rec.status = 'authorized';
+              rec.completedAt = Date.now();
+              rec.message = 'Signed in to GitHub Copilot.';
+              cleanupSubscriptionFlow(p.flowId);
+              void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'github-copilot' }).catch(() => {});
+            } else if (polled.status === 'error') {
+              rec.status = 'error';
+              rec.completedAt = Date.now();
+              rec.message = polled.error || 'GitHub Copilot sign-in failed.';
+              cleanupSubscriptionFlow(p.flowId);
+            }
+          }
+        } finally {
+          rec.completing = false;
         }
       } else if (rec.status === 'pending' && rec.kind === 'harness' && rec.harnessFlowId && (rec.provider === 'claude-code' || rec.provider === 'codex')) {
         const snap = harnessProviderService.getAuthFlow(rec.provider, rec.harnessFlowId);
@@ -1607,15 +1768,21 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
       if (rec.completing) {
         throw new Error(`Sign-in flow "${p.flowId}" is already being completed`);
       }
+      const expectedEpoch = flowEpochs.get(rec) ?? (providerFlowEpochs.get(rec.provider) ?? 0);
       rec.completing = true;
       try {
         if (rec.kind === 'pkce' && rec.provider === 'openai-codex' && rec.state && rec.codeVerifier) {
           const parsed = parseOpenAiCodexCallbackInput(p.codeOrUrl, rec.state);
-          const bundle = await exchangeOpenAiCodexAuthCode({
+          const bundle = await exchangeOpenAiCodexAuthCodeFn({
             code: parsed.code,
             codeVerifier: rec.codeVerifier,
             redirectUri: rec.redirectUri,
           });
+          // Re-verify post-await so cancelled, superseded, expired, or post-logout flows NEVER persist tokens.
+          if (!isSubscriptionFlowStillCommitable(p.flowId, rec, expectedEpoch)) {
+            cleanupSubscriptionFlow(p.flowId);
+            throw new Error(`Sign-in flow "${p.flowId}" was cancelled, superseded, or signed out before completion`);
+          }
           secrets.set('OPENAI_CODEX_ACCESS_TOKEN', bundle.accessToken, 'daemon-needed');
           if (bundle.refreshToken) {
             secrets.set('OPENAI_CODEX_REFRESH_TOKEN', bundle.refreshToken, 'daemon-needed');
@@ -1630,6 +1797,10 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
         }
         if (rec.kind === 'harness' && rec.harnessFlowId && (rec.provider === 'claude-code' || rec.provider === 'codex')) {
           const res = await harnessProviderService.submitAuthCode(rec.provider, rec.harnessFlowId, p.codeOrUrl.trim());
+          if (!isSubscriptionFlowStillCommitable(p.flowId, rec, expectedEpoch)) {
+            cleanupSubscriptionFlow(p.flowId);
+            throw new Error(`Sign-in flow "${p.flowId}" was cancelled, superseded, or signed out before completion`);
+          }
           rec.status = res.status === 'succeeded' ? 'authorized' : res.status === 'failed' ? 'error' : 'pending';
           if (rec.status !== 'pending') {
             rec.completedAt = Date.now();
@@ -1654,11 +1825,13 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
       const rec = activeSubscriptionFlows.get(p.flowId);
       if (!rec) return { cancelled: false };
       rec.status = 'cancelled';
+      rec.completedAt = Date.now();
+      rec.message = 'Sign-in cancelled.';
       cleanupSubscriptionFlow(p.flowId);
+      activeSubscriptionFlows.delete(p.flowId);
       if (rec.kind === 'harness' && rec.harnessFlowId && (rec.provider === 'claude-code' || rec.provider === 'codex')) {
         await harnessProviderService.cancelAuthLogin(rec.provider, rec.harnessFlowId).catch(() => {});
       }
-      activeSubscriptionFlows.delete(p.flowId);
       return { cancelled: true };
     },
   });
@@ -1671,6 +1844,8 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
       provider: z.enum(['openai-codex', 'github-copilot', 'claude-code', 'codex']),
     }),
     handler: async (p) => {
+      bumpProviderFlowEpoch(p.provider);
+      await cancelActiveFlowsForProvider(p.provider, 'Cancelled by sign-out.', true);
       if (p.provider === 'openai-codex') {
         secrets.delete('OPENAI_CODEX_ACCESS_TOKEN');
         secrets.delete('OPENAI_CODEX_REFRESH_TOKEN');
@@ -1735,7 +1910,11 @@ export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext):
     riskClass: 'read',
     description: 'Inspect live provider health holds (rate limits, auth errors, transient outages)',
     inputSchema: z.object({}).optional(),
-    handler: async () => ({ health: nativeDriver?.providerHealth.readHealth() ?? {} }),
+    handler: async () => {
+      const rawHealth = nativeDriver?.providerHealth.readHealth() ?? {};
+      const safeHealth = redactValue(rawHealth, 'local', { secretValues: daemon.secretValuesProvider() });
+      return { health: safeHealth };
+    },
   });
 
   ctx.registerRpc({

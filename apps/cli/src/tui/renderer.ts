@@ -232,9 +232,18 @@ function renderMarkdownTable(rows: readonly string[], theme: TuiThemePalette): s
   for (const r of parsed) {
     if (r.length > colCount) colCount = r.length;
   }
-  const widths = Array.from({ length: colCount }, (_, ci) =>
-    Math.min(36, Math.max(3, ...parsed.map((r) => getDisplayWidth(r[ci] ?? '')))),
-  );
+  const widths = Array.from({ length: colCount }, (_, ci) => {
+    let maxW = 3;
+    for (const r of parsed) {
+      const w = getDisplayWidth(r[ci] ?? '');
+      if (w >= 36) {
+        maxW = 36;
+        break;
+      }
+      if (w > maxW) maxW = w;
+    }
+    return maxW;
+  });
   const top = ansiWrap(theme.border, `┌${widths.map((w) => '─'.repeat(w + 2)).join('┬')}┐`);
   const sep = ansiWrap(theme.border, `├${widths.map((w) => '─'.repeat(w + 2)).join('┼')}┤`);
   const bot = ansiWrap(theme.border, `└${widths.map((w) => '─'.repeat(w + 2)).join('┴')}┘`);
@@ -292,7 +301,8 @@ export function renderMarkdownAnsi(
   const flushTable = (): void => {
     if (tableBuf.length === 0) return;
     if (tableBuf.length >= 2 && tableBuf.some(isTableSeparator)) {
-      out.push(...renderMarkdownTable(tableBuf, theme));
+      const renderedRows = renderMarkdownTable(tableBuf, theme);
+      for (const row of renderedRows) out.push(row);
     } else {
       for (const r of tableBuf) out.push(formatMarkdownProseLine(r, theme, width));
     }
@@ -555,7 +565,7 @@ export class StreamingMarkdownRenderer {
       output += this.renderCompleteLine(line);
     }
     // Bound newline-less streaming line buffer so pathological inputs cannot grow memory unboundedly
-    if (this.buffer.length >= MAX_STREAM_LINE_BUFFER_CHARS) {
+    while (this.buffer.length >= MAX_STREAM_LINE_BUFFER_CHARS) {
       const forced = this.buffer.slice(0, MAX_STREAM_LINE_BUFFER_CHARS).replace(/\r$/, '');
       this.buffer = this.buffer.slice(MAX_STREAM_LINE_BUFFER_CHARS);
       output += this.renderCompleteLine(forced);
@@ -567,13 +577,13 @@ export class StreamingMarkdownRenderer {
   peekPendingLines(): string[] {
     const out: string[] = [];
     for (const row of this.tableBuf) {
-      out.push(...row.replace(/\r/g, '').split('\n'));
+      for (const part of row.replace(/\r/g, '').split('\n')) out.push(part);
     }
     for (const row of this.mermaidBuf) {
-      out.push(...row.replace(/\r/g, '').split('\n'));
+      for (const part of row.replace(/\r/g, '').split('\n')) out.push(part);
     }
     if (this.buffer.length > 0) {
-      out.push(...this.buffer.replace(/\r/g, '').split('\n'));
+      for (const part of this.buffer.replace(/\r/g, '').split('\n')) out.push(part);
     }
     return out;
   }

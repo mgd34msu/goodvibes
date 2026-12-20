@@ -470,4 +470,83 @@ describe('pty', () => {
     expect(vAll).not.toContain(vaultSecret);
     expect(vState.totalChars).toBe(vAll.length);
   });
+
+  test('preserves cross-line scrubber state across VT line edits and concatenated PEM private keys', () => {
+    // 1. Multi-line `password = \n` followed by single-chunk and split-chunk `\b` edits on line 2
+    const passSecret = 'MySecretPass123456';
+    const pwSingleState = { buffer: '', rawTail: '', totalChars: 0 };
+    const pwS1 = applyStreamingChunkRedaction(pwSingleState, 'password = \n', 64 * 1024);
+    const pwS2 = applyStreamingChunkRedaction(pwSingleState, `${passSecret}x\b\n`, 64 * 1024);
+    const pwS3 = flushStreamingChunkRedaction(pwSingleState, 64 * 1024);
+    const pwSingleAll = pwS1 + pwS2 + pwS3;
+    expect(pwSingleAll).toContain('[REDACTED');
+    expect(pwSingleAll).not.toContain(passSecret);
+    expect(pwSingleState.buffer).not.toContain(passSecret);
+    expect(pwSingleState.totalChars).toBe(pwSingleAll.length);
+
+    const pwSplitState = { buffer: '', rawTail: '', totalChars: 0 };
+    const pwP1 = applyStreamingChunkRedaction(pwSplitState, 'password = \n', 64 * 1024);
+    const pwP2 = applyStreamingChunkRedaction(pwSplitState, `${passSecret}x`, 64 * 1024);
+    const pwP3 = applyStreamingChunkRedaction(pwSplitState, '\b\n', 64 * 1024);
+    const pwP4 = flushStreamingChunkRedaction(pwSplitState, 64 * 1024);
+    const pwSplitAll = pwP1 + pwP2 + pwP3 + pwP4;
+    expect(pwSplitAll).toContain('[REDACTED');
+    expect(pwSplitAll).not.toContain(passSecret);
+    expect(pwSplitState.buffer).not.toContain(passSecret);
+    expect(pwSplitState.totalChars).toBe(pwSplitAll.length);
+
+    // 2. Multi-line exact registered vault secret with `\b` edit on line 2 (single-chunk and split-chunk)
+    const multiLineSecret = 'FIRSTLINE_MARKER\nSECONDLINE_SUPER_SECRET';
+    const mlState1 = { buffer: '', rawTail: '', totalChars: 0 };
+    const ml1a = applyStreamingChunkRedaction(mlState1, 'FIRSTLINE_MARKER\n', 64 * 1024, [multiLineSecret]);
+    const ml1b = applyStreamingChunkRedaction(mlState1, 'SECONDLINE_SUPER_SECRETx\b\n', 64 * 1024, [multiLineSecret]);
+    const ml1c = flushStreamingChunkRedaction(mlState1, 64 * 1024, [multiLineSecret]);
+    const mlAll1 = ml1a + ml1b + ml1c;
+    expect(mlAll1).toContain('[REDACTED');
+    expect(mlAll1).not.toContain('SECONDLINE_SUPER_SECRET');
+    expect(mlState1.buffer).not.toContain('SECONDLINE_SUPER_SECRET');
+
+    const mlState2 = { buffer: '', rawTail: '', totalChars: 0 };
+    const ml2a = applyStreamingChunkRedaction(mlState2, 'FIRSTLINE_MARKER\n', 64 * 1024, [multiLineSecret]);
+    const ml2b = applyStreamingChunkRedaction(mlState2, 'SECONDLINE_SUPER_SECRETx', 64 * 1024, [multiLineSecret]);
+    const ml2c = applyStreamingChunkRedaction(mlState2, '\b\n', 64 * 1024, [multiLineSecret]);
+    const ml2d = flushStreamingChunkRedaction(mlState2, 64 * 1024, [multiLineSecret]);
+    const mlAll2 = ml2a + ml2b + ml2c + ml2d;
+    expect(mlAll2).toContain('[REDACTED');
+    expect(mlAll2).not.toContain('SECONDLINE_SUPER_SECRET');
+    expect(mlState2.buffer).not.toContain('SECONDLINE_SUPER_SECRET');
+
+    // 3. Concatenated PEM private keys (`END` before `BEGIN` on the same line) followed by `\b` edit in key 2 body
+    const pemBegin = `${'-----BEGIN '}RSA PRIVATE KEY-----`;
+    const pemEnd = `${'-----END '}RSA PRIVATE KEY-----`;
+    const key2Body = 'MIIEowIBAAKCAQEASUPERSECRETKEY2BODYVALUE';
+    const pemConcatState = { buffer: '', rawTail: '', totalChars: 0 };
+    const c1 = applyStreamingChunkRedaction(pemConcatState, `${pemBegin}\nKEY1BODYLINE\n`, 64 * 1024);
+    const c2 = applyStreamingChunkRedaction(pemConcatState, `${pemEnd} ${pemBegin}\n`, 64 * 1024);
+    const c3 = applyStreamingChunkRedaction(pemConcatState, `${key2Body}x\b\n`, 64 * 1024);
+    const c4 = applyStreamingChunkRedaction(pemConcatState, `${pemEnd}\nSAFE_AFTER_KEYS\n`, 64 * 1024);
+    const c5 = flushStreamingChunkRedaction(pemConcatState, 64 * 1024);
+    const concatAll = c1 + c2 + c3 + c4 + c5;
+    expect(concatAll).toContain('[REDACTED_PRIVATE_KEY]');
+    expect(concatAll).toContain('SAFE_AFTER_KEYS');
+    expect(concatAll).not.toContain('KEY1BODYLINE');
+    expect(concatAll).not.toContain(key2Body);
+    expect(pemConcatState.buffer).not.toContain(key2Body);
+    expect(pemConcatState.totalChars).toBe(concatAll.length);
+
+    // 4. Multi-line quoted assignment across consecutive split-chunk VT edits
+    const quotedSecretLine = 'QUOTED_LINE2_SENSITIVE_VAL';
+    const qState = { buffer: '', rawTail: '', totalChars: 0 };
+    const q1 = applyStreamingChunkRedaction(qState, 'password = "line1_opening\n', 64 * 1024);
+    const q2 = applyStreamingChunkRedaction(qState, `${quotedSecretLine}Z`, 64 * 1024);
+    const q3 = applyStreamingChunkRedaction(qState, '\b\n', 64 * 1024);
+    const q4 = applyStreamingChunkRedaction(qState, 'closing"\nVISIBLE_AFTER_QUOTE\n', 64 * 1024);
+    const q5 = flushStreamingChunkRedaction(qState, 64 * 1024);
+    const qAll = q1 + q2 + q3 + q4 + q5;
+    expect(qAll).toContain('[REDACTED');
+    expect(qAll).toContain('VISIBLE_AFTER_QUOTE');
+    expect(qAll).not.toContain(quotedSecretLine);
+    expect(qState.buffer).not.toContain(quotedSecretLine);
+    expect(qState.totalChars).toBe(qAll.length);
+  });
 });

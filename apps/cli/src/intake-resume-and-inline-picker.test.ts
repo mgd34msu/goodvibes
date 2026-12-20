@@ -68,7 +68,7 @@ function startR12ReconcileDaemon(dataDir: string, wsDir: string): R12ReconcileDa
     fetch(req, srv) {
       const url = new URL(req.url);
       if (url.pathname === '/health') {
-        return new Response(JSON.stringify({ ok: true }), {
+        return new Response(JSON.stringify({ ok: true, version: '4.0.0-test', cursor: 0 }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });

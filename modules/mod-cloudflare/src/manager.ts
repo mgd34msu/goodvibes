@@ -10,6 +10,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import {
+  ACCESS_APP_NAME,
   CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY,
   CLOUDFLARE_API_BASE_URL,
   CLOUDFLARE_API_TOKEN_KEY,
@@ -297,6 +298,13 @@ export class CloudflareControlPlaneManager {
     }
     if (configured.tunnel && connectorStatus.state !== 'connected') {
       warnings.push(`Cloudflare Tunnel connector is ${connectorStatus.state}: ${connectorStatus.detail}`);
+    }
+    const statusActiveHost = normalizeHostname(record?.tunnel?.hostname || config.daemonHostname || '');
+    const statusAccessHost = normalizeHostname(record?.access?.hostname || '');
+    if (record?.access?.appId && statusActiveHost && statusAccessHost && statusAccessHost !== statusActiveHost) {
+      warnings.push(
+        `Cloudflare Access application (${record.access.appId}) protects ${statusAccessHost}, which does not match active daemon hostname ${statusActiveHost}.`,
+      );
     }
 
     const ready =
@@ -845,6 +853,49 @@ export class CloudflareControlPlaneManager {
     const rawTeamDomain = cleanString(input.accessTeamDomain) || sameAccountConfig?.accessTeamDomain || '';
     const teamDomain = rawTeamDomain ? assertValidAccessTeamDomain(rawTeamDomain) : '';
 
+    // Fail-closed Access invariant: when the account already has Zero Trust Access configured or previously
+    // attempted (or Access inputs are supplied), re-provisioning Tunnel/DNS (or rotating daemonHostname or
+    // starting the connector) without `components.zeroTrustAccess: true` is refused unless an active Access
+    // application already protects the exact target daemonHostname.
+    const accessConfiguredOrAttempted = Boolean(
+      sameAccountProvisioned?.access !== undefined
+        || cleanString(sameAccountConfig?.accessAppId).length > 0
+        || cleanString(sameAccountConfig?.accessServiceTokenId).length > 0
+        || cleanString(sameAccountConfig?.accessTeamDomain).length > 0
+        || teamDomain.length > 0
+        || explicitAccessAppId.length > 0
+        || cleanString(input.accessServiceTokenId).length > 0
+        || (input.accessAllowedEmails && input.accessAllowedEmails.length > 0)
+        || (input.accessAllowedDomains && input.accessAllowedDomains.length > 0)
+        || (input.accessPolicies && input.accessPolicies.length > 0),
+    );
+    const existingAccessAppId =
+      cleanString(sameAccountProvisioned?.access?.appId) || cleanString(sameAccountConfig?.accessAppId);
+    const existingAccessHostname = normalizeHostname(
+      sameAccountProvisioned?.access?.hostname
+        || (cleanString(sameAccountConfig?.accessAppId) ? sameAccountConfig?.daemonHostname : ''),
+    );
+    const existingAccessProtectsTarget = Boolean(
+      existingAccessAppId.length > 0
+        && normalizedDaemonHostname.length > 0
+        && existingAccessHostname.length > 0
+        && existingAccessHostname === normalizedDaemonHostname,
+    );
+    if (
+      !components.zeroTrustAccess
+      && (components.zeroTrustTunnel || components.dns || Boolean(input.startConnector))
+      && accessConfiguredOrAttempted
+      && !existingAccessProtectsTarget
+    ) {
+      throw new CloudflareControlPlaneError(
+        existingAccessAppId && existingAccessHostname && normalizedDaemonHostname && existingAccessHostname !== normalizedDaemonHostname
+          ? `Refusing to provision Tunnel/DNS for "${daemonHostname}" without components.zeroTrustAccess=true: existing Zero Trust Access protects "${existingAccessHostname}", not "${normalizedDaemonHostname}". Include components.zeroTrustAccess=true or remove Access via disable({ deleteAccess: true }) first.`
+          : `Refusing to provision Tunnel/DNS without components.zeroTrustAccess=true because Zero Trust Access is configured or was previously attempted on account "${accountId}" without an active Access application protecting "${daemonHostname || 'the daemon hostname'}". Include components.zeroTrustAccess=true or remove Access via disable({ deleteAccess: true }) first.`,
+        'CLOUDFLARE_ACCESS_NOT_READY',
+        409,
+      );
+    }
+
     const rawInputServiceUrl = cleanString(input.tunnelServiceUrl);
     let validatedInputServiceUrl = '';
     if (rawInputServiceUrl) {
@@ -1050,6 +1101,7 @@ export class CloudflareControlPlaneManager {
           steps,
           rollback: rollbackTracker,
           onSecret: addDynamicSecret,
+          nowMs: this.nowFn(),
         });
         accessServiceTokenRef = accessOutcome.serviceTokenRef;
         addDynamicSecret(accessOutcome.generatedClientSecret);
@@ -1375,6 +1427,15 @@ export class CloudflareControlPlaneManager {
             status: 'warning',
             message: `Withheld starting cloudflared tunnel connector because DNS CNAME publication for ${daemonHostname} was blocked by an existing conflicting record.`,
           });
+        } else if (
+          (accessConfiguredOrAttempted || components.zeroTrustAccess)
+          && !((!abortedCreatedAccessApp && Boolean(accessOutcome?.appId)) || existingAccessProtectsTarget)
+        ) {
+          steps.push({
+            name: 'tunnel-connector',
+            status: 'warning',
+            message: `Withheld starting cloudflared tunnel connector because no active Zero Trust Access application protects ${daemonHostname || 'the daemon hostname'}.`,
+          });
         } else {
           if (this.disposed) {
             throw new CloudflareControlPlaneError(
@@ -1499,7 +1560,7 @@ export class CloudflareControlPlaneManager {
                 ...sameAccountProvisioned.access,
                 ...(pendingRetiredAccessAppIds.length > 0 ? { retiredAppIds: pendingRetiredAccessAppIds } : {}),
               }
-            : abortedRotationAccessAppIds.length > 0 || effectiveServiceTokenId
+            : accessBlocked || abortedRotationAccessAppIds.length > 0 || effectiveServiceTokenId
               ? {
                   appId: '',
                   hostname: prevDaemonHostname || daemonHostname,
@@ -2031,7 +2092,8 @@ export class CloudflareControlPlaneManager {
         }
       }
 
-      // 2. Delete Zero Trust Access (App withheld if DNS deletion failed or if adopted/pre-existing)
+      // 2. Remove Tunnel ingress / delete Zero Trust Tunnel STRICTLY BEFORE stripping Zero Trust Access
+      //    so external or cached DNS and tunnel ingress NEVER remain live without edge Access protection.
       const accessAppId = sameAccountProvisioned?.access?.appId || sameAccountConfig?.accessAppId || '';
       const accessAppAdopted = Boolean(
         sameAccountProvisioned?.access?.appAdopted || !sameAccountProvisioned?.access?.appId,
@@ -2043,9 +2105,170 @@ export class CloudflareControlPlaneManager {
       const accessServiceTokenAdopted = Boolean(
         sameAccountProvisioned?.access?.serviceTokenAdopted || !sameAccountProvisioned?.access?.serviceTokenId,
       );
+
+      let tunnelDeleted = false;
+      let deletedTunnelId: string | undefined;
+      const targetTunnelId = sameAccountProvisioned?.tunnel?.id || sameAccountConfig?.tunnelId || '';
+      const tunnelAdopted = Boolean(
+        sameAccountProvisioned?.tunnel?.adopted || !sameAccountProvisioned?.tunnel?.id,
+      );
+      let tunnelIngressStillLive = Boolean(targetTunnelId);
+      const retiredAppsBlockedByTunnel = new Set<string>();
+
+      if (input.deleteTunnel && accountId && targetTunnelId) {
+        const tunnelId = targetTunnelId;
+        const hostsToStrip = new Set<string>();
+        const managedTunnelHost = normalizeHostname(
+          sameAccountProvisioned?.tunnel?.hostname || sameAccountConfig?.daemonHostname || '',
+        );
+        const managedAccessHost = normalizeHostname(sameAccountProvisioned?.access?.hostname || '');
+        if (managedTunnelHost) hostsToStrip.add(managedTunnelHost);
+        if (managedAccessHost) hostsToStrip.add(managedAccessHost);
+
+        if (tunnelAdopted) {
+          if (input.deleteAccess && retiredAccessAppIds.length > 0) {
+            for (const retiredId of retiredAccessAppIds) {
+              try {
+                const api = await ensureClient();
+                const retiredApp = await api.getAccessApplication(accountId, retiredId);
+                const retiredHost = normalizeHostname(retiredApp.domain);
+                if (retiredApp.name === ACCESS_APP_NAME && retiredHost) {
+                  hostsToStrip.add(retiredHost);
+                } else {
+                  retiredAppsBlockedByTunnel.add(retiredId);
+                }
+              } catch (err) {
+                if (!(err instanceof CloudflareControlPlaneError && err.status === 404)) {
+                  retiredAppsBlockedByTunnel.add(retiredId);
+                }
+              }
+            }
+          }
+          if (hostsToStrip.size > 0) {
+            try {
+              const api = await ensureClient();
+              const currentCfg = await api.getTunnelConfiguration(accountId, tunnelId);
+              const filteredIngress = currentCfg.ingress.filter(
+                (r) => !hostsToStrip.has(normalizeHostname(r.hostname)),
+              );
+              if (filteredIngress.length !== currentCfg.ingress.length) {
+                await api.updateTunnelConfiguration(accountId, tunnelId, {
+                  ingress: normalizeTunnelIngressForRestore(filteredIngress),
+                  ...(currentCfg.warpRouting ? { warpRouting: currentCfg.warpRouting } : {}),
+                });
+                steps.push({
+                  name: 'delete-tunnel-ingress',
+                  status: 'ok',
+                  message: `Removed GoodVibes ingress rule for ${[...hostsToStrip].join(', ')} from adopted shared Zero Trust Tunnel ${tunnelId}.`,
+                  resourceId: tunnelId,
+                });
+              }
+              tunnelIngressStillLive = false;
+            } catch (err) {
+              if (err instanceof CloudflareControlPlaneError && err.status === 404) {
+                tunnelIngressStillLive = false;
+              } else {
+                tunnelIngressStillLive = true;
+                steps.push({
+                  name: 'delete-tunnel-ingress',
+                  status: 'warning',
+                  message: `Could not strip GoodVibes ingress rule for ${[...hostsToStrip].join(', ')} from adopted Zero Trust Tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
+                  resourceId: tunnelId,
+                });
+              }
+            }
+          } else {
+            tunnelIngressStillLive = true;
+          }
+          steps.push({
+            name: 'delete-tunnel',
+            status: 'warning',
+            message: `Skipped deleting adopted Zero Trust Tunnel ${tunnelId} because it was pre-existing and not created by GoodVibes.`,
+            resourceId: tunnelId,
+          });
+        } else {
+          // Best-effort strip of GoodVibes ingress rules on owned tunnel prior to deletion so even if
+          // deleteTunnel fails (e.g. HTTP 400 active edge connection), the hostname is unrouted if possible.
+          if (hostsToStrip.size > 0) {
+            try {
+              const api = await ensureClient();
+              const currentCfg = await api.getTunnelConfiguration(accountId, tunnelId);
+              const filteredIngress = currentCfg.ingress.filter(
+                (r) => !hostsToStrip.has(normalizeHostname(r.hostname)),
+              );
+              if (filteredIngress.length !== currentCfg.ingress.length) {
+                await api.updateTunnelConfiguration(accountId, tunnelId, {
+                  ingress: normalizeTunnelIngressForRestore(filteredIngress),
+                  ...(currentCfg.warpRouting ? { warpRouting: currentCfg.warpRouting } : {}),
+                });
+                steps.push({
+                  name: 'delete-tunnel-ingress',
+                  status: 'ok',
+                  message: `Removed GoodVibes ingress rule for ${[...hostsToStrip].join(', ')} from Zero Trust Tunnel ${tunnelId} prior to deletion.`,
+                  resourceId: tunnelId,
+                });
+              }
+            } catch (err) {
+              if (!(err instanceof CloudflareControlPlaneError && err.status === 404)) {
+                steps.push({
+                  name: 'delete-tunnel-ingress',
+                  status: 'warning',
+                  message: `Could not strip GoodVibes ingress rule for ${[...hostsToStrip].join(', ')} from Zero Trust Tunnel ${tunnelId} prior to deletion: ${await formatDisableErr(err)}`,
+                  resourceId: tunnelId,
+                });
+              }
+            }
+          }
+          try {
+            const api = await ensureClient();
+            const tunRes = await ignoreNotFound(() => api.deleteTunnel(accountId, tunnelId));
+            tunnelDeleted = true;
+            deletedTunnelId = tunnelId;
+            tunnelIngressStillLive = false;
+            steps.push({
+              name: 'delete-tunnel',
+              status: 'ok',
+              message:
+                tunRes === 'deleted'
+                  ? `Deleted Zero Trust Tunnel ${tunnelId}.`
+                  : `Zero Trust Tunnel ${tunnelId} was already removed (404).`,
+              resourceId: tunnelId,
+            });
+            if (sameAccountProvisioned && nextProvisioned) {
+              const { tunnel: _removed, ...rest } = nextProvisioned;
+              void _removed;
+              nextProvisioned = rest;
+            }
+          } catch (err) {
+            tunnelIngressStillLive = true;
+            steps.push({
+              name: 'delete-tunnel',
+              status: 'warning',
+              message: `Failed to delete Zero Trust Tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
+              resourceId: tunnelId,
+            });
+          }
+        }
+      }
+
+      // 3. Delete Zero Trust Access ONLY AFTER both DNS deletion AND Tunnel ingress removal / Tunnel deletion
+      //    succeeded (fail closed if DNS or Tunnel ingress remains live, or if adopted/pre-existing).
       let accessAppDeleted = false;
       const remainingRetiredAccessAppIds: string[] = [];
       let accessServiceTokenDeleted = false;
+
+      const accessWithholdReason = (): string => {
+        const reasons: string[] = [];
+        if (dnsStillPresent) reasons.push('one or more DNS records could not be deleted');
+        if (tunnelIngressStillLive) {
+          reasons.push(
+            input.deleteTunnel
+              ? 'Zero Trust Tunnel ingress removal or tunnel deletion did not succeed'
+              : 'Zero Trust Tunnel remains active (deleteTunnel was not requested)',
+          );
+        }
+        return reasons.join(' and ');
+      };
 
       if (input.deleteAccess && accountId) {
         if (accessAppId) {
@@ -2056,11 +2279,11 @@ export class CloudflareControlPlaneManager {
               message: `Skipped deleting adopted Access application ${accessAppId} because it was pre-existing and not created by GoodVibes.`,
               resourceId: accessAppId,
             });
-          } else if (dnsStillPresent) {
+          } else if (dnsStillPresent || tunnelIngressStillLive) {
             steps.push({
               name: 'delete-access-app',
               status: 'warning',
-              message: `Withheld deleting Access application ${accessAppId} because one or more DNS records could not be deleted.`,
+              message: `Withheld deleting Access application ${accessAppId} because ${accessWithholdReason()}.`,
               resourceId: accessAppId,
             });
           } else {
@@ -2088,12 +2311,16 @@ export class CloudflareControlPlaneManager {
           }
         }
         for (const retiredId of retiredAccessAppIds) {
-          if (dnsStillPresent) {
+          if (dnsStillPresent || tunnelIngressStillLive || retiredAppsBlockedByTunnel.has(retiredId)) {
             remainingRetiredAccessAppIds.push(retiredId);
+            const reason =
+              dnsStillPresent || tunnelIngressStillLive
+                ? accessWithholdReason()
+                : 'removal of its hostname from the adopted Zero Trust Tunnel ingress could not be verified';
             steps.push({
               name: 'delete-retired-access-app',
               status: 'warning',
-              message: `Withheld deleting retired Access application ${retiredId} because one or more DNS records could not be deleted.`,
+              message: `Withheld deleting retired Access application ${retiredId} because ${reason}.`,
               resourceId: retiredId,
             });
           } else {
@@ -2175,86 +2402,6 @@ export class CloudflareControlPlaneManager {
                 ...(!retiredGone ? { retiredAppIds: remainingRetiredAccessAppIds } : {}),
               },
             };
-          }
-        }
-      }
-
-      // 3. Delete Zero Trust Tunnel (for adopted/pre-existing shared tunnels, strip only the GoodVibes hostname ingress rule!)
-      let tunnelDeleted = false;
-      let deletedTunnelId: string | undefined;
-      const targetTunnelId = sameAccountProvisioned?.tunnel?.id || sameAccountConfig?.tunnelId || '';
-      const tunnelAdopted = Boolean(
-        sameAccountProvisioned?.tunnel?.adopted || !sameAccountProvisioned?.tunnel?.id,
-      );
-      if (input.deleteTunnel && accountId && targetTunnelId) {
-        const tunnelId = targetTunnelId;
-        if (tunnelAdopted) {
-          const managedHost = normalizeHostname(
-            sameAccountProvisioned?.tunnel?.hostname || sameAccountConfig?.daemonHostname || '',
-          );
-          if (managedHost) {
-            try {
-              const api = await ensureClient();
-              const currentCfg = await api.getTunnelConfiguration(accountId, tunnelId);
-              const filteredIngress = currentCfg.ingress.filter(
-                (r) => normalizeHostname(r.hostname) !== managedHost,
-              );
-              if (filteredIngress.length !== currentCfg.ingress.length) {
-                await api.updateTunnelConfiguration(accountId, tunnelId, {
-                  ingress: normalizeTunnelIngressForRestore(filteredIngress),
-                  ...(currentCfg.warpRouting ? { warpRouting: currentCfg.warpRouting } : {}),
-                });
-                steps.push({
-                  name: 'delete-tunnel-ingress',
-                  status: 'ok',
-                  message: `Removed GoodVibes ingress rule for ${managedHost} from adopted shared Zero Trust Tunnel ${tunnelId}.`,
-                  resourceId: tunnelId,
-                });
-              }
-            } catch (err) {
-              if (!(err instanceof CloudflareControlPlaneError && err.status === 404)) {
-                steps.push({
-                  name: 'delete-tunnel-ingress',
-                  status: 'warning',
-                  message: `Could not strip GoodVibes ingress rule for ${managedHost} from adopted Zero Trust Tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
-                  resourceId: tunnelId,
-                });
-              }
-            }
-          }
-          steps.push({
-            name: 'delete-tunnel',
-            status: 'warning',
-            message: `Skipped deleting adopted Zero Trust Tunnel ${tunnelId} because it was pre-existing and not created by GoodVibes.`,
-            resourceId: tunnelId,
-          });
-        } else {
-          try {
-            const api = await ensureClient();
-            const tunRes = await ignoreNotFound(() => api.deleteTunnel(accountId, tunnelId));
-            tunnelDeleted = true;
-            deletedTunnelId = tunnelId;
-            steps.push({
-              name: 'delete-tunnel',
-              status: 'ok',
-              message:
-                tunRes === 'deleted'
-                  ? `Deleted Zero Trust Tunnel ${tunnelId}.`
-                  : `Zero Trust Tunnel ${tunnelId} was already removed (404).`,
-              resourceId: tunnelId,
-            });
-            if (sameAccountProvisioned && nextProvisioned) {
-              const { tunnel: _removed, ...rest } = nextProvisioned;
-              void _removed;
-              nextProvisioned = rest;
-            }
-          } catch (err) {
-            steps.push({
-              name: 'delete-tunnel',
-              status: 'warning',
-              message: `Failed to delete Zero Trust Tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
-              resourceId: tunnelId,
-            });
           }
         }
       }
@@ -2629,6 +2776,14 @@ export class CloudflareControlPlaneManager {
         const shouldClearWorkerOpRef = shouldClearRef(config.workerTokenRef, [CLOUDFLARE_WORKER_OPERATOR_TOKEN_KEY]);
         const shouldClearWorkerClientRef = shouldClearRef(config.workerClientTokenRef, [CLOUDFLARE_WORKER_CLIENT_TOKEN_KEY]);
 
+        const accessFullyCleared = Boolean(
+          input.deleteAccess
+            && (!accessAppId || accessAppDeleted)
+            && remainingRetiredAccessAppIds.length === 0
+            && (!accessServiceTokenId || accessServiceTokenDeleted)
+            && (!sameAccountProvisioned || !nextProvisioned?.access),
+        );
+
         this.state.runInTransaction(() => {
           if (tunnelDeleted && deletedTunnelId) {
             this.state.deleteTunnel(deletedTunnelId, accountId || undefined);
@@ -2640,6 +2795,7 @@ export class CloudflareControlPlaneManager {
             ...(sameAccountConfig && secretsStoreDeleted ? { secretsStoreId: '' } : {}),
             ...(sameAccountConfig && input.deleteAccess && accessAppDeleted ? { accessAppId: '', accessAppAud: '' } : {}),
             ...(sameAccountConfig && input.deleteAccess && accessServiceTokenDeleted ? { accessServiceTokenId: '', accessServiceTokenRef: '' } : {}),
+            ...(sameAccountConfig && accessFullyCleared ? { accessTeamDomain: '' } : {}),
             ...(sameAccountConfig
             && input.revokeOperationalToken
             && opTokenRevoked
@@ -2817,15 +2973,27 @@ export class CloudflareControlPlaneManager {
         provisioned && (!config.accountId || provisioned.accountId === config.accountId) ? provisioned : null;
       const accessConfiguredOrAttempted = Boolean(
         sameAccountProvisioned?.access !== undefined
+          || cleanString(config.accessAppId).length > 0
           || cleanString(config.accessServiceTokenId).length > 0
           || cleanString(config.accessTeamDomain).length > 0,
       );
       const accessAppReady = Boolean(
         cleanString(config.accessAppId).length > 0 || cleanString(sameAccountProvisioned?.access?.appId).length > 0,
       );
-      if (accessConfiguredOrAttempted && !accessAppReady) {
+      const activeTunnelHost = normalizeHostname(sameAccountProvisioned?.tunnel?.hostname || '');
+      const activeConfigHost = normalizeHostname(config.daemonHostname || '');
+      const activeDaemonHostname = activeTunnelHost || activeConfigHost;
+      const accessHostname = normalizeHostname(sameAccountProvisioned?.access?.hostname || '');
+      const accessHostnameMismatch = Boolean(
+        (activeDaemonHostname.length > 0 && sameAccountProvisioned?.access !== undefined && accessHostname !== activeDaemonHostname)
+          || (activeTunnelHost.length > 0 && accessHostname.length > 0 && accessHostname !== activeTunnelHost)
+          || (activeConfigHost.length > 0 && accessHostname.length > 0 && accessHostname !== activeConfigHost),
+      );
+      if (accessConfiguredOrAttempted && (!accessAppReady || accessHostnameMismatch)) {
         throw new CloudflareControlPlaneError(
-          'Cannot start cloudflared connector: Zero Trust Access is configured/requested but no Access application is active.',
+          accessHostnameMismatch
+            ? `Cannot start cloudflared connector: Zero Trust Access protects "${accessHostname || 'unknown'}" which does not match active daemon hostname "${activeDaemonHostname}".`
+            : 'Cannot start cloudflared connector: Zero Trust Access is configured/requested but no Access application is active.',
           'CLOUDFLARE_ACCESS_NOT_READY',
           409,
         );
@@ -2866,6 +3034,7 @@ export class CloudflareControlPlaneManager {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    await this.connector.stop().catch(() => {});
     await this.enqueueWrite(async () => {
       await this.connector.dispose();
     });

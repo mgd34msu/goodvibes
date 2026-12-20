@@ -133,6 +133,8 @@ export async function readLiveDiscovery(dataDir: string): Promise<DiscoveryFile 
   const path = join(dataDir, 'daemon.json');
   if (!existsSync(path)) return null;
   try {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > 64 * 1024) return null;
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<DiscoveryFile>;
     if (typeof parsed.wsUrl !== 'string' || typeof parsed.token !== 'string') return null;
     if (!parsed.wsUrl.trim() || !parsed.token.trim()) return null;
@@ -189,10 +191,10 @@ export async function readLiveDiscovery(dataDir: string): Promise<DiscoveryFile 
     if (!json || typeof json !== 'object' || Array.isArray(json)) return null;
     const rec = json as Record<string, unknown>;
     if (rec['ok'] !== true) return null;
-    if (rec['version'] !== undefined && (typeof rec['version'] !== 'string' || rec['version'].trim().length === 0)) {
+    if (typeof rec['version'] !== 'string' || rec['version'].trim().length === 0) {
       return null;
     }
-    if (rec['cursor'] !== undefined && (typeof rec['cursor'] !== 'number' || !Number.isFinite(rec['cursor']))) {
+    if (typeof rec['cursor'] !== 'number' || !Number.isFinite(rec['cursor'])) {
       return null;
     }
     return {
@@ -633,37 +635,58 @@ export async function handleDaemonOrWebCommand(input: {
   const defaultWebDist = resolve(import.meta.dir, '../../web/dist');
   const webDistDir = standaloneDaemonOptions?.webDistDir
     ?? (parsed.command === 'web' || existsSync(defaultWebDist) ? defaultWebDist : undefined);
-  const running = await startDaemon({
-    host: parsed.hostname ?? '127.0.0.1',
-    port: parsed.port ?? 4878,
-    dataDir,
-    ...(webDistDir ? { webDistDir } : {}),
-    ...standaloneDaemonOptions,
-  });
-  const cleanRunningUrl = running.url.replace(/\/$/, '');
-  out(`GoodVibes v4 daemon listening on ${cleanRunningUrl}${parsed.hostname && parsed.hostname !== running.host ? ` (bound ${parsed.hostname})` : ''}\n`);
-  if (parsed.command === 'web' || webDistDir) {
-    // Never emit the raw owner bearer token on stdout (persisted to systemd/launchd logs)
-    // or pass `?token=...` in browser launcher argv (`/proc/<pid>/cmdline`).
-    // Local loopback browsers bootstrap an HttpOnly session automatically via POST /api/local-session.
-    out(`WebUI available at ${cleanRunningUrl}\n`);
-    if (parsed.command === 'web' && !isLoopbackHttpUrl(cleanRunningUrl)) {
-      out(`Authenticate with the owner token from ${join(dataDir, 'daemon.json')} or run \`goodvibes pair\`.\n`);
+  let ephemeralDaemonDir: string | null = null;
+  let effectiveDataDir = dataDir;
+  if (parsed.standalone && !standaloneDaemonOptions?.dataDir) {
+    ephemeralDaemonDir = mkdtempSync(join(tmpdir(), 'gv-standalone-daemon-'));
+    chmodSync(ephemeralDaemonDir, 0o700);
+    effectiveDataDir = ephemeralDaemonDir;
+  }
+  let running: RunningDaemon | null = null;
+  try {
+    running = await startDaemon({
+      host: parsed.hostname ?? '127.0.0.1',
+      port: parsed.port ?? (parsed.standalone ? 0 : 4878),
+      dataDir: effectiveDataDir,
+      ...(parsed.standalone ? { writeDiscoveryFile: false } : {}),
+      ...(webDistDir ? { webDistDir } : {}),
+      ...standaloneDaemonOptions,
+    });
+    const activeRunning = running;
+    const cleanRunningUrl = activeRunning.url.replace(/\/$/, '');
+    out(`GoodVibes v4 daemon listening on ${cleanRunningUrl}${parsed.hostname && parsed.hostname !== activeRunning.host ? ` (bound ${parsed.hostname})` : ''}\n`);
+    if (parsed.command === 'web' || webDistDir) {
+      // Never emit the raw owner bearer token on stdout (persisted to systemd/launchd logs)
+      // or pass `?token=...` in browser launcher argv (`/proc/<pid>/cmdline`).
+      // Local loopback browsers bootstrap an HttpOnly session automatically via POST /api/local-session.
+      out(`WebUI available at ${cleanRunningUrl}\n`);
+      if (parsed.command === 'web' && !isLoopbackHttpUrl(cleanRunningUrl)) {
+        out(`Authenticate with the owner token from ${join(effectiveDataDir, 'daemon.json')} or run \`goodvibes pair\`.\n`);
+      }
+      if (parsed.command === 'web' && parsed.openBrowser) {
+        openCleanWebUrl(cleanRunningUrl);
+      }
     }
-    if (parsed.command === 'web' && parsed.openBrowser) {
-      openCleanWebUrl(cleanRunningUrl);
+    await new Promise<void>((resolveStop) => {
+      let stopping = false;
+      const stop = (): void => {
+        if (stopping) return;
+        stopping = true;
+        process.off('SIGINT', stop);
+        process.off('SIGTERM', stop);
+        process.off('SIGHUP', stop);
+        void activeRunning.stop().catch(() => {}).finally(resolveStop);
+      };
+      process.on('SIGINT', stop);
+      process.on('SIGTERM', stop);
+      process.on('SIGHUP', stop);
+    });
+    return 0;
+  } finally {
+    if (ephemeralDaemonDir) {
+      rmSync(ephemeralDaemonDir, { recursive: true, force: true });
     }
   }
-  await new Promise<void>((resolveStop) => {
-    const stop = (): void => {
-      process.off('SIGINT', stop);
-      process.off('SIGTERM', stop);
-      void running.stop().finally(resolveStop);
-    };
-    process.on('SIGINT', stop);
-    process.on('SIGTERM', stop);
-  });
-  return 0;
 }
 
 export interface RelayServerHostHandle {
@@ -798,11 +821,13 @@ export async function handleRelayCommand(input: {
       settled = true;
       process.off('SIGINT', stop);
       process.off('SIGTERM', stop);
+      process.off('SIGHUP', stop);
       abortSignal?.removeEventListener('abort', stop);
-      void Promise.resolve(handle.stop()).finally(resolveStop);
+      void Promise.resolve(handle.stop()).catch(() => {}).finally(resolveStop);
     };
     process.on('SIGINT', stop);
     process.on('SIGTERM', stop);
+    process.on('SIGHUP', stop);
     abortSignal?.addEventListener('abort', stop, { once: true });
   });
   return 0;
@@ -906,17 +931,35 @@ function readPersistedSnapshotReadOnly(
 }
 
 function copyReadOnlySshClientFiles(sourceDataDir: string, targetDataDir: string): void {
+  const failClosedFiles = new Set<string>(['managed-policy.json', 'mcp-tool-pins.json']);
   for (const filename of SSH_CLIENT_READONLY_FILES) {
     const src = join(sourceDataDir, filename);
-    if (!existsSync(src)) continue;
+    let st: ReturnType<typeof lstatSync>;
     try {
-      const st = lstatSync(src);
-      if (st.isSymbolicLink() || !st.isFile()) continue;
+      st = lstatSync(src);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      if (failClosedFiles.has(filename)) {
+        throw new Error(
+          `Failed to inspect "${filename}" for ephemeral SSH daemon: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      if (failClosedFiles.has(filename)) {
+        throw new Error(
+          `Refused symlinked or non-regular "${filename}" when initializing ephemeral SSH daemon.`,
+        );
+      }
+      continue;
+    }
+    try {
       const dst = join(targetDataDir, filename);
       copyFileSync(src, dst);
       chmodSync(dst, 0o600);
     } catch (err) {
-      if (filename === 'managed-policy.json') {
+      if (failClosedFiles.has(filename)) {
         throw new Error(
           `Failed to copy "${filename}" for ephemeral SSH daemon: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -1074,8 +1117,11 @@ export async function withDaemonRpcSession<T>(
     return await fn(<R>(method: string, params: Record<string, unknown>) => client.call<R>(method, params));
   } finally {
     client.disconnect();
-    if (conn.embeddedDaemon) await conn.embeddedDaemon.stop();
-    if (conn.ephemeralStandaloneDir) rmSync(conn.ephemeralStandaloneDir, { recursive: true, force: true });
+    try {
+      if (conn.embeddedDaemon) await conn.embeddedDaemon.stop();
+    } finally {
+      if (conn.ephemeralStandaloneDir) rmSync(conn.ephemeralStandaloneDir, { recursive: true, force: true });
+    }
   }
 }
 

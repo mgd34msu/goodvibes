@@ -115,6 +115,7 @@ import {
 import {
   authorizePrincipalSessionScope,
   bindDualStackLoopbackCallbackServer,
+  buildDefaultExportRedactionContext,
   computeFleetAggregateForNodes,
   createDaemonAuthManager,
   createSessionScopeLookup,
@@ -480,7 +481,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       exposure,
       jev: jevEvaluator,
       taintPort: live.currentJudgmentPort ? stripCalibratedBands(live.currentJudgmentPort) : undefined,
-      neverRunPatterns: savedNeverRun,
+      neverRunPatterns: [],
       managedPolicy,
       calibrationRecords: latestCalibrationRecords,
       ...(latestCalibrationEndpoint !== undefined ? { calibrationEndpoint: latestCalibrationEndpoint } : {}),
@@ -491,6 +492,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         revoke: (id) => sink.revokePermissionRule(id),
       },
     });
+    for (const entry of savedNeverRun) {
+      try {
+        policy.addNeverRunPattern(entry);
+      } catch (err) {
+        const msg = redactLocalText(err instanceof Error ? err.message : String(err), secretValuesProvider());
+        console.warn(`[goodvibes-daemon] Skipped invalid persisted permissions.neverRun pattern "${entry.id}": ${msg}`);
+      }
+    }
     policyRef = policy;
     let judgmentRefreshChain: Promise<void> = Promise.resolve();
     const refreshJudgmentAndCalibration = (): Promise<void> => {
@@ -706,6 +715,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       getRelayReachabilityController: () => live.relayReachabilityController,
       getBoundPort,
       isDaemonStopped: () => live.daemonStopped,
+      getRedactionContext: () =>
+        buildDefaultExportRedactionContext({
+          secretValues: secretValuesProvider(),
+          profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
+        }),
     });
     authCleanupRef = auth;
     const containment = createWorkspaceContainmentTools(sink);
@@ -1308,6 +1322,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             ...(input.source !== undefined ? { source: input.source } : {}),
           },
           eventPath: 'pre:session:create',
+          signal: daemonShutdownAbort.signal,
         });
         if (!preSessionRes.allowed) {
           throw new Error(
@@ -1448,6 +1463,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         : undefined;
 
     let isPeerExposedRef: (sessionId: string) => boolean = () => false;
+    let getActiveTurnSignalRef: (sessionId: string) => AbortSignal | undefined = () => undefined;
     let nativeDriver: NativeAgentDriver | undefined;
     let claudeDriver: ClaudeCodeAgentDriver | undefined;
     const drivers = new DriverRegistry();
@@ -1501,6 +1517,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         },
         onPreCompact: async (hctx) => {
           const cwd = resolveSessionCwd(hctx.sessionId);
+          const turnSig = getActiveTurnSignalRef(hctx.sessionId);
+          const compactSignal = turnSig ? AbortSignal.any([daemonShutdownAbort.signal, turnSig]) : daemonShutdownAbort.signal;
           if (live.hooksEngine) {
             const res = await live.hooksEngine.dispatchAsync('pre-compact', hctx.strategy, {
               cwd,
@@ -1508,6 +1526,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               summary: `Compacting ${hctx.messageCount} messages (${hctx.trigger})`,
               input: { strategy: hctx.strategy, trigger: hctx.trigger, messageCount: hctx.messageCount },
               eventPath: `pre:compact:${hctx.strategy}`,
+              signal: compactSignal,
             });
             if (!res.allowed) {
               return { allow: false, ...(res.reason ? { reason: res.reason } : {}) };
@@ -1527,6 +1546,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           // Clear stale daemon pendingContextEdits after auto-compaction so old edits never replay onto compacted history
           pendingContextEdits.delete(hctx.sessionId);
           const cwd = resolveSessionCwd(hctx.sessionId);
+          const turnSig = getActiveTurnSignalRef(hctx.sessionId);
+          const compactSignal = turnSig ? AbortSignal.any([daemonShutdownAbort.signal, turnSig]) : daemonShutdownAbort.signal;
           if (live.hooksEngine) {
             await live.hooksEngine.dispatchAsync('post-compact', hctx.strategy, {
               cwd,
@@ -1540,6 +1561,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
                 ...(hctx.snapshotId ? { snapshotId: hctx.snapshotId } : {}),
               },
               eventPath: `post:compact:${hctx.strategy}`,
+              signal: compactSignal,
             }).catch(() => {});
           }
           await pluginHost.runHooks('post-compact', {
@@ -1610,7 +1632,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       drivers.register(new OpenCodeAgentDriver({ requireOsContainment: requireOsContainmentFn }));
       drivers.register(new MuseAgentDriver({ requireOsContainment: requireOsContainmentFn }));
       drivers.register(dynamicAcpDriver);
-      drivers.register(new AntigravityAgentDriver({ baseHome: dataDir }));
+      drivers.register(new AntigravityAgentDriver({
+        baseHome: dataDir,
+        sandboxPolicy: 'contain',
+        requireOsContainment: requireOsContainmentFn,
+      }));
     }
 
     const updatePromptCacheWarming = (): void => {
@@ -1743,7 +1769,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           );
           if (securityBoundaryDrifted && ds) {
             activeDriverSessions.delete(targetSessionId);
-            void ds.session.stop().catch(() => {});
+            await ds.session.stop().catch(() => {});
+            if (live.daemonStopped || sink.isClosed()) return false;
+            const liveAfterStop = sink.getSession(targetSessionId);
+            if (!liveAfterStop || liveAfterStop.status === 'closed') return false;
             engine.steerMessage(targetSessionId, safeMessage);
             return true;
           }
@@ -1829,10 +1858,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       },
     });
     fleetRef = fleet;
-    engine.setSessionTerminatedPredicate((sessionId) => {
-      const st = fleet.getProcessNode(`session:${sessionId}`)?.state;
-      return st === 'killed' || st === 'interrupted';
-    });
+    engine.setSessionTerminatedPredicate((sessionId) => fleet.isSessionTerminated(sessionId));
     const syncObservedFleetProcesses = async (): Promise<void> => {
       if (live.daemonStopped || sink.isClosed() || process.env['GOODVIBES_TEST_ISOLATED'] === '1') return;
       if (process.platform !== 'linux') return;
@@ -2048,6 +2074,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             summary: input.prompt.slice(0, 200),
             input: { prompt: input.prompt },
             eventPath: 'pre:turn:steer',
+            signal: daemonShutdownAbort.signal,
           })
         : undefined;
       if (res && !res.allowed) {
@@ -2221,26 +2248,52 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         // Non-fatal if cluster group cannot replicate
       }
     };
-    const syncClusterDevices = (): void => {
+    const syncClusterDevices = (revokedDeviceId?: string): void => {
       if (isApplyingClusterState) return;
       const cluster = live.clusterService;
       const remote = live.remoteAccessService;
       if (!cluster || !remote || !cluster.group.getStatus().inGroup) return;
       try {
         const doc = cluster.group.getAuthorityDocument();
-        for (const dev of remote.listDevices()) {
-          const isRevoked = dev.revokedAt !== undefined;
-          const existing = doc?.entries[`device-token:${dev.id}`];
-          if (isRevoked) {
-            if (existing && !existing.revoked) {
+        const revokedIds = new Set<string>();
+        // 1. Always propagate an explicit device revocation immediately regardless of total device count
+        if (revokedDeviceId) {
+          const explicitDev = remote.getDevice(revokedDeviceId);
+          const existing = doc?.entries[`device-token:${revokedDeviceId}`];
+          if ((!explicitDev || explicitDev.revokedAt !== undefined) && existing && !existing.revoked) {
+            cluster.group.mutateAuthority({
+              action: 'revoke',
+              kind: 'device-token',
+              id: revokedDeviceId,
+              reason: 'local-device-revoked',
+            });
+            revokedIds.add(revokedDeviceId);
+          }
+        }
+        // 2. Reconcile every non-revoked `device-token` entry in the authority document against local state
+        //    so revocations beyond the 200 most recently created devices are never dropped.
+        if (doc) {
+          for (const entry of Object.values(doc.entries)) {
+            if (entry.kind !== 'device-token' || entry.revoked || revokedIds.has(entry.id)) continue;
+            const localDev = remote.getDevice(entry.id);
+            if (localDev && localDev.revokedAt !== undefined) {
               cluster.group.mutateAuthority({
                 action: 'revoke',
                 kind: 'device-token',
-                id: dev.id,
+                id: entry.id,
                 reason: 'local-device-revoked',
               });
+              revokedIds.add(entry.id);
             }
-          } else if (!existing) {
+          }
+        }
+        // 3. Issue active (non-revoked) devices without being crowded out by historical revoked rows
+        const activeDevices = remote.listDevices(500, { includeRevoked: false });
+        const latestDoc = cluster.group.getAuthorityDocument();
+        for (const dev of activeDevices) {
+          if (dev.revokedAt !== undefined) continue;
+          const existing = latestDoc?.entries[`device-token:${dev.id}`];
+          if (!existing) {
             cluster.group.mutateAuthority({
               action: 'issue',
               kind: 'device-token',
@@ -2910,6 +2963,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
     const turnPipeline = createDaemonTurnPipeline(daemonCtx);
     isPeerExposedRef = turnPipeline.isPeerExposed;
+    getActiveTurnSignalRef = turnPipeline.getActiveTurnSignal;
     daemonCtx.markPeerExposed = turnPipeline.markPeerExposed;
     daemonCtx.clearPeerExposed = turnPipeline.clearPeerExposed;
     daemonCtx.isPeerExposed = turnPipeline.isPeerExposed;
@@ -2922,19 +2976,26 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       readonly content: string;
       readonly sessionId?: string | undefined;
     }): Promise<void> => {
-      if (live.daemonStopped || sink.isClosed()) return;
+      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
       if (!isSurfaceLeader('channels')) return;
       const screenedSender = await screenUntrustedContent(`channel-sender:${msg.channelId}`, msg.sender);
+      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
       const screened = await screenUntrustedContent(`channel:${msg.channelId}`, msg.content);
+      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
       const safeSender = (screenedSender.held ? 'untrusted-sender' : screenedSender.text).replace(/[\r\n]+/g, ' ').trim() || 'untrusted-sender';
       const isHeld = screenedSender.held || screened.held;
       const holdReason = screenedSender.held
         ? (screenedSender.holdReason ?? 'protected-sender')
         : (screened.holdReason ?? 'protected-input');
       let targetSessionId: string | undefined;
-      if (msg.sessionId && sink.getSession(msg.sessionId)) {
-        targetSessionId = msg.sessionId;
-      } else {
+      if (msg.sessionId) {
+        const existingTarget = sink.getSession(msg.sessionId);
+        if (existingTarget) {
+          if (existingTarget.status === 'closed') return;
+          targetSessionId = existingTarget.id;
+        }
+      }
+      if (!targetSessionId) {
         let project: ProjectRecord | undefined;
         try {
           project = resolveTargetProject(undefined, `route inbound channel "${msg.channelId}"`);
@@ -2942,25 +3003,28 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           project = undefined;
         }
         if (project) {
+          const channelTitle = redactLocalText(`Channel: ${safeSender.slice(0, 32)}`, secretValuesProvider());
           try {
             await runPreSessionHooks({
               projectId: project.id,
-              title: `Channel: ${safeSender.slice(0, 32)}`,
+              title: channelTitle,
               cwd: project.path,
               source: 'channel',
             });
           } catch {
             return;
           }
-          if (live.daemonStopped || sink.isClosed()) return;
-          const created = engine.createSession({ projectId: project.id, title: `Channel: ${safeSender.slice(0, 32)}` });
+          if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
+          const created = engine.createSession({ projectId: project.id, title: channelTitle });
           targetSessionId = created.id;
         }
       }
       if (targetSessionId) {
         const lockedTargetSessionId = targetSessionId;
         await withKeyedLock(sessionMutationLocks, lockedTargetSessionId, async () => {
-          if (live.daemonStopped || sink.isClosed() || !sink.getSession(lockedTargetSessionId)) return;
+          if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
+          const lockedSess = sink.getSession(lockedTargetSessionId);
+          if (!lockedSess || lockedSess.status === 'closed') return;
           markTriggerOrigin(lockedTargetSessionId);
           turnPipeline.narrowSessionCeiling(lockedTargetSessionId, undefined, {
             permissionMode: 'plan',
@@ -2973,7 +3037,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             activeDriverSessions.delete(lockedTargetSessionId);
             await cached.session.stop().catch(() => {});
           }
-          if (live.daemonStopped || sink.isClosed() || !sink.getSession(lockedTargetSessionId)) return;
+          if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
+          const postStopSess = sink.getSession(lockedTargetSessionId);
+          if (!postStopSess || postStopSess.status === 'closed') return;
           if (isHeld) {
             // Fail closed: quarantine held channel sender/content and NEVER inject verbatim into a model turn
             sink.commit([{
@@ -2981,7 +3047,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               event: {
                 type: 'message.upserted',
                 message: {
-                  id: `ch_hold_${Date.now().toString(36)}`,
+                  id: `ch_hold_${randomUUID()}`,
                   sessionId: lockedTargetSessionId,
                   role: 'system',
                   content: `[Inbound channel "${msg.channelId}" message from ${safeSender} quarantined by security screening: ${holdReason}]`,
@@ -3104,6 +3170,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             sessionId: ev.sessionId,
             summary: `Session ${ev.sessionId} deleted`,
             eventPath: 'post:session:delete',
+            signal: daemonShutdownAbort.signal,
           }).catch(() => {});
         }
         void pluginHost.runHooks('post-session', {
@@ -3113,6 +3180,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           summary: `Session ${ev.sessionId} deleted`,
         }).catch(() => {});
         turnPipeline.clearPeerExposed(ev.sessionId);
+        turnPipeline.clearCoreToolSession(ev.sessionId);
         triggerOriginSessions.delete(ev.sessionId);
         releaseTriggerSlotForSession(ev.sessionId);
         delegationDepth.delete(ev.sessionId);
@@ -3704,7 +3772,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         auth.disconnectSseDevice(deviceId, authKind);
         if (authKind !== 'peer') {
           auth.severRevokedRelayPipes('device-revoked');
-          syncClusterDevices();
+          syncClusterDevices(deviceId);
         }
       },
       getCallerPrincipal: () => {
@@ -3912,13 +3980,37 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         }
         const project = resolveTargetProject(undefined, 'handle Home Assistant turn');
         const screened = await screenUntrustedContent(`homeassistant:${req.deviceId ?? 'assist'}`, req.text);
+        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+          throw new Error('Daemon shutting down');
+        }
+        let safeConvId = 'assist';
+        if (req.conversationId && req.conversationId.trim()) {
+          const screenedConvId = await screenUntrustedContent(
+            `homeassistant-conv:${req.deviceId ?? 'assist'}`,
+            req.conversationId.slice(0, 256),
+          );
+          if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+            throw new Error('Daemon shutting down');
+          }
+          if (!screenedConvId.held) {
+            const cleanedConvId = redactLocalText(
+              screenedConvId.text.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim(),
+              secretValuesProvider(),
+            ).slice(0, 64);
+            if (cleanedConvId) safeConvId = cleanedConvId;
+          }
+        }
+        const haTitle = `Home Assistant: ${safeConvId}`;
         await runPreSessionHooks({
           projectId: project.id,
-          title: `Home Assistant: ${req.conversationId ?? 'assist'}`,
+          title: haTitle,
           cwd: project.path,
           source: 'homeassistant',
         });
-        const sess = engine.createSession({ projectId: project.id, title: `Home Assistant: ${req.conversationId ?? 'assist'}` });
+        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+          throw new Error('Daemon shutting down');
+        }
+        const sess = engine.createSession({ projectId: project.id, title: haTitle });
         markTriggerOrigin(sess.id);
         turnPipeline.narrowSessionCeiling(sess.id, undefined, {
           permissionMode: 'plan',
@@ -3933,7 +4025,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             event: {
               type: 'message.upserted',
               message: {
-                id: `ha_hold_${Date.now().toString(36)}`,
+                id: `ha_hold_${randomUUID()}`,
                 sessionId: sess.id,
                 role: 'system',
                 content: `[Home Assistant input quarantined by security screening: ${holdReason}]`,
@@ -4504,6 +4596,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           try { tunnel.close(1001, 'Daemon shutting down'); } catch { /* ignore */ }
         }
         activePreviewTunnels.clear();
+        // Stop listening for new HTTP/WS connections immediately before async subsystem teardown
+        try { server.stop(false); } catch { /* ignore */ }
         const shutdownAt = clockNow();
         for (const pending of [...pendingPhoneCommands.values()]) {
           clearTimeout(pending.timer);
@@ -4551,6 +4645,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         }
         codeIndexStores.clear();
         try { httpRouter.universalHttpMcp.close(); } catch { /* ignore */ }
+        try { turnPipeline.clearAllCoreToolState(); } catch { /* ignore */ }
         try { stopAllBackgroundProcesses(); } catch { /* ignore */ }
         try { hub.dispose(); } catch { /* ignore */ }
         try { await registry.disposeAll(); } catch { /* ignore */ }

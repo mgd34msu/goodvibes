@@ -71,4 +71,39 @@ describe('tracker-jira', () => {
     await expect(rpcs.get('jira.issues.transition')!({ issueKey: 'OPS-42', transitionId: '31' })).rejects.toThrow(/unattributed/i);
     expect(mutations).toBe(1);
   });
+
+  test('passes full untruncated search summaries (>40,000 chars) to taintLedger.recordRead without pre-truncating at 32 KiB', async () => {
+    const taintReads: Array<{ sessionId: string; surface: string; origin: string; text: string }> = [];
+    const padding = 'w'.repeat(2_000);
+    const tailMarker = 'TAIL_MARKER_UNTRUSTED_JIRA_6644';
+    const manyIssues = Array.from({ length: 25 }, (_, idx) => ({
+      id: `${idx + 1}`,
+      key: `OPS-${idx + 1}`,
+      fields: {
+        summary: idx === 24 ? `${padding} ${tailMarker}` : `${padding} task-${idx + 1}`,
+        status: { name: 'To Do' },
+      },
+    }));
+    const svc = new JiraTrackerService(
+      async () => Response.json({ issues: manyIssues }),
+      { JIRA_BASE_URL: 'https://acme.atlassian.net', JIRA_EMAIL: 'bot@acme.example', JIRA_API_TOKEN: 'jira_tok_123456' },
+    );
+    const mod = createJiraTrackerModule(svc, {
+      exposure: { record: () => {} },
+      taintLedger: {
+        recordRead: (sessionId, surface, origin, text) => { taintReads.push({ sessionId, surface, origin, text }); },
+      },
+    });
+    const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+    await mod.setup({
+      registerRpc: (def) => {
+        rpcs.set(def.method, async (p) => def.handler((def.inputSchema ? def.inputSchema.parse(p) : p) as never));
+      },
+    } as ModuleContext);
+
+    await rpcs.get('jira.issues.search')!({ jql: 'project = OPS', sessionId: 'sess-large-jira' });
+    expect(taintReads).toHaveLength(1);
+    expect(taintReads[0]!.text.length).toBeGreaterThan(40_000);
+    expect(taintReads[0]!.text).toContain(tailMarker);
+  });
 });

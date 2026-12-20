@@ -99,7 +99,25 @@ export interface HttpEmbeddingProviderConfig {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
 }
 
+function assertFiniteNumberVector(raw: unknown, label: string): number[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error(`Embedding response invalid: ${label} must be a non-empty numeric array`);
+  }
+  const out = new Array<number>(raw.length);
+  for (let i = 0; i < raw.length; i += 1) {
+    const v = raw[i];
+    if (typeof v !== 'number' || !Number.isFinite(v)) {
+      throw new Error(`Embedding response invalid: ${label}[${i}] is not a finite number`);
+    }
+    out[i] = v;
+  }
+  return out;
+}
+
 function projectToDimensions(vec: readonly number[], dims: number): number[] {
+  if (!Number.isInteger(dims) || dims < 1) {
+    throw new RangeError(`Invalid target embedding dimensions: ${String(dims)}`);
+  }
   if (vec.length === dims) return normalizeVector(vec, dims);
   const out = new Array<number>(dims).fill(0);
   for (let i = 0; i < vec.length; i += 1) {
@@ -114,6 +132,9 @@ function projectToDimensions(vec: readonly number[], dims: number): number[] {
  */
 export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): EmbeddingProvider {
   const dims = cfg.dimensions ?? CODE_VECTOR_DIMS;
+  if (!Number.isInteger(dims) || dims < 1 || dims > 16_384) {
+    throw new RangeError(`Invalid embedding dimensions: ${String(cfg.dimensions)} (expected integer 1..16384)`);
+  }
   const fetcher = cfg.fetchImpl ?? fetch;
   const cleanBase = cfg.baseUrl.replace(/\/+$/, '');
 
@@ -199,16 +220,43 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): E
             const safeErr = redactLocalText(errBody.text.slice(0, 240), cfg.apiKey ? [cfg.apiKey] : undefined);
             throw new Error(`Embedding HTTP ${res.status}: ${safeErr}`);
           } else {
-            const json = (await readBoundedJsonStrict(res, 16 * 1024 * 1024, 'Embedding response')) as Record<string, unknown>;
+            const parsed = await readBoundedJsonStrict(res, 16 * 1024 * 1024, 'Embedding response');
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              throw new Error('Embedding response invalid: top-level JSON value must be an object');
+            }
+            const json = parsed as Record<string, unknown>;
             let rawVectors: number[][] = [];
-            if (cfg.id === 'ollama' && Array.isArray(json['embeddings'])) {
-              rawVectors = json['embeddings'] as number[][];
-            } else if (cfg.id === 'gemini' && Array.isArray(json['embeddings'])) {
-              rawVectors = (json['embeddings'] as Array<{ values?: number[] }>).map((e) => e.values ?? []);
+            if (cfg.id === 'ollama') {
+              if (!Array.isArray(json['embeddings'])) {
+                throw new Error('Embedding response invalid: missing Ollama embeddings array');
+              }
+              rawVectors = json['embeddings'].map((entry, idx) =>
+                assertFiniteNumberVector(entry, `embeddings[${idx}]`),
+              );
+            } else if (cfg.id === 'gemini') {
+              if (!Array.isArray(json['embeddings'])) {
+                throw new Error('Embedding response invalid: missing Gemini embeddings array');
+              }
+              rawVectors = json['embeddings'].map((entry, idx) => {
+                if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+                  throw new Error(`Embedding response invalid: embeddings[${idx}] must be an object`);
+                }
+                return assertFiniteNumberVector((entry as Record<string, unknown>)['values'], `embeddings[${idx}].values`);
+              });
             } else if (Array.isArray(json['data'])) {
-              const items = [...(json['data'] as Array<{ index?: number; embedding?: number[] }>)];
-              items.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
-              rawVectors = items.map((item) => item.embedding ?? []);
+              const indexed = json['data'].map((entry, idx) => {
+                if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+                  throw new Error(`Embedding response invalid: data[${idx}] must be an object`);
+                }
+                const obj = entry as Record<string, unknown>;
+                const rawIndex = obj['index'];
+                const order = typeof rawIndex === 'number' && Number.isFinite(rawIndex) ? rawIndex : idx;
+                return { order, embedding: assertFiniteNumberVector(obj['embedding'], `data[${idx}].embedding`) };
+              });
+              indexed.sort((a, b) => a.order - b.order);
+              rawVectors = indexed.map((item) => item.embedding);
+            } else {
+              throw new Error('Embedding response invalid: missing data/embeddings array');
             }
             if (rawVectors.length !== texts.length) {
               throw new Error(`Embedding response count mismatch: expected ${texts.length}, got ${rawVectors.length}`);
@@ -219,7 +267,12 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): E
           const error = err instanceof Error ? err : new Error(String(err));
           lastErr = error;
           // Do not retry deterministic HTTP 4xx or response-shape errors
-          if (error.message.startsWith('Embedding HTTP ') || error.message.startsWith('Embedding response count mismatch') || signal?.aborted) {
+          if (
+            error.message.startsWith('Embedding HTTP ')
+            || error.message.startsWith('Embedding response count mismatch')
+            || error.message.startsWith('Embedding response invalid:')
+            || signal?.aborted
+          ) {
             throw error;
           }
           retryable = attempt + 1 < RATE_LIMIT_ATTEMPTS;

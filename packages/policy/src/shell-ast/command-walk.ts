@@ -33,6 +33,8 @@ import {
   markOpaqueControlFlow,
   MAX_FUNCTION_INVOCATIONS,
   MAX_SCRIPT_BYTES,
+  MAX_TRACKED_VAR_VALUE_CHARS,
+  MAX_TRACKED_VARS,
   MAX_WALK_DEPTH,
   MAX_WALK_PROGRAMS,
   MAX_WALK_STEPS,
@@ -171,7 +173,6 @@ export function walkShellCommand(
 
   const pathHelpers = createPathWalkHelpers(ctx);
   const {
-    hasDynamicArithmeticAssignment,
     inspectArithmeticExpr,
     collectAllNodeWords,
     scanArraySubscripts,
@@ -363,12 +364,10 @@ export function walkShellCommand(
             inspectArithmeticExpr(a.value, state, depth);
           }
           inspectArithmeticExpr(arithWords.map((w) => w.value).join(' '), state, depth);
-          if (arithWords.some((w) => w.built)) {
+          if (arithWords.some((w) => w.built) || arithAssigns.some((w) => w.built)) {
             markDynamicVarMutation(state);
             const arithRaw = [...arithAssigns, ...arithWords].map((w) => w.raw).join(' ');
-            if (hasDynamicArithmeticAssignment(arithRaw)) {
-              noteUnread(`Dynamic arithmetic assignment "${arithRaw}"`);
-            }
+            noteUnread(`Dynamic arithmetic expression "${arithRaw.slice(0, 80)}"`);
           }
         }
         const subState = cloneWalkState(state);
@@ -396,9 +395,7 @@ export function walkShellCommand(
               if (node.headerWords.some((w) => w.built)) {
                 markDynamicVarMutation(state);
                 const headerRaw = node.headerWords.map((w) => w.raw).join(' ');
-                if (hasDynamicArithmeticAssignment(headerRaw)) {
-                  noteUnread(`Dynamic arithmetic assignment in for-loop header "${headerRaw}"`);
-                }
+                noteUnread(`Dynamic arithmetic expression in for-loop header "${headerRaw.slice(0, 80)}"`);
               }
             } else {
               const loopVar = node.headerWords[0]!;
@@ -407,6 +404,22 @@ export function walkShellCommand(
                 noteUnread(`Dynamic variable assignment target "${loopVar.value}"`);
               } else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(loopVar.value)) {
                 allAssignments.push(`${loopVar.value}=`);
+                state.opaqueVars.add(loopVar.value);
+                // Preserve literal `in ...` items in `varValues` (bounded) so arithmetic evaluation of `loopVar`
+                // both flags `opaqueVars` AND extracts any embedded command substitutions from loop items.
+                const inIdx = node.headerWords.findIndex((hw, idx) => idx >= 1 && !hw.built && hw.value === 'in');
+                if (inIdx >= 1 && inIdx + 1 < node.headerWords.length) {
+                  const loopItemValues = node.headerWords.slice(inIdx + 1).map((hw) => hw.value).join('\n');
+                  if (loopItemValues.length > 0) {
+                    const prev = state.varValues.get(loopVar.value);
+                    const combined = prev ? `${prev}\n${loopItemValues}` : loopItemValues;
+                    if (state.varValues.size < MAX_TRACKED_VARS || state.varValues.has(loopVar.value)) {
+                      state.varValues.set(loopVar.value, combined.slice(0, MAX_TRACKED_VAR_VALUE_CHARS));
+                    } else {
+                      state.varTrackingOverflowed = true;
+                    }
+                  }
+                }
                 if (state.allexport) {
                   state.exportedVars.add(loopVar.value);
                 }
@@ -424,6 +437,14 @@ export function walkShellCommand(
                   state.mutations += 1;
                 }
               }
+              if (node.keyword === 'select') {
+                allAssignments.push('REPLY=');
+                state.varValues.delete('REPLY');
+                state.opaqueVars.add('REPLY');
+                if (state.allexport) {
+                  state.exportedVars.add('REPLY');
+                }
+              }
             }
           }
         }
@@ -434,10 +455,24 @@ export function walkShellCommand(
           // Bash `[[ ... ]]` evaluates operands as arithmetic / array subscripts under `-eq`/`-ne`/`-lt`/`-le`/`-gt`/`-ge`/`-v`/`-R`
           // (or when any operator is dynamically built), even when the operand was single-quoted (`[[ 'a[$(cmd)]' -eq 0 ]]`)!
           const ARITH_COND_OPS = new Set(['-eq', '-ne', '-lt', '-le', '-gt', '-ge', '-v', '-R']);
-          if (headerWords.some((w) => ARITH_COND_OPS.has(w.value) || w.built)) {
+          const COND_LOGIC_OPS = new Set(['&&', '||', '!', '(', ')']);
+          const hasArithCondOp = headerWords.some((w) => ARITH_COND_OPS.has(w.value));
+          if (headerWords.some((w) => w.value === '=~' || w.built)) {
+            allAssignments.push('BASH_REMATCH=');
+            state.varValues.delete('BASH_REMATCH');
+            state.opaqueVars.add('BASH_REMATCH');
+            if (state.allexport) {
+              state.exportedVars.add('BASH_REMATCH');
+            }
+          }
+          if (hasArithCondOp || headerWords.some((w) => w.built)) {
             for (const hw of headerWords) {
-              if (!ARITH_COND_OPS.has(hw.value)) {
+              if (!ARITH_COND_OPS.has(hw.value) && !COND_LOGIC_OPS.has(hw.value)) {
                 inspectArithmeticExpr(hw.value, state, depth);
+                if (hasArithCondOp && (hw.built || hw.value.includes('$') || hw.value.includes('`'))) {
+                  markDynamicVarMutation(state);
+                  noteUnread(`Dynamic arithmetic operand "${hw.value.slice(0, 80)}" in [[ ... ]]`);
+                }
               }
             }
           }
@@ -535,6 +570,19 @@ export function walkShellCommand(
     if (normalized.includes('${')) {
       const recordParamDefaultAssign = (varName: string, rhs: string, unclosed: boolean): void => {
         allAssignments.push(`${varName}=`);
+        state.opaqueVars.add(varName);
+        if (!unclosed && rhs.length > 0) {
+          const rhsVal = parseShellWord(rhs).value;
+          if (rhsVal.length > 0) {
+            const prev = state.varValues.get(varName);
+            const combined = prev ? `${prev}\n${rhsVal}` : rhsVal;
+            if (state.varValues.size < MAX_TRACKED_VARS || state.varValues.has(varName)) {
+              state.varValues.set(varName, combined.slice(0, MAX_TRACKED_VAR_VALUE_CHARS));
+            } else {
+              state.varTrackingOverflowed = true;
+            }
+          }
+        }
         if (state.allexport) {
           state.exportedVars.add(varName);
         }
@@ -671,9 +719,7 @@ export function walkShellCommand(
         inspectArithmeticExpr(expr, state, depth);
         if (expr.includes('$') || expr.includes('`')) {
           markDynamicVarMutation(state);
-          if (hasDynamicArithmeticAssignment(expr)) {
-            noteUnread(`Dynamic arithmetic assignment in "${expr.trim().slice(0, 80)}"`);
-          }
+          noteUnread(`Dynamic arithmetic expression in "${expr.trim().slice(0, 80)}"`);
         }
       }
     }

@@ -156,7 +156,13 @@ function splitByBracketedPaste(
  */
 export class OscPaletteFilter {
   private pending = '';
-  private inOsc: { readonly kind: 'bg' | 'fg' | 'ansi'; readonly ansiIndex?: number | undefined; buf: string; discarding?: boolean | undefined } | null = null;
+  private inOsc: {
+    readonly kind: 'bg' | 'fg' | 'ansi';
+    readonly ansiIndex?: number | undefined;
+    buf: string;
+    discarding?: boolean | undefined;
+    sawEsc?: boolean | undefined;
+  } | null = null;
   private background?: string | undefined;
   private foreground?: string | undefined;
   private readonly ansi: Record<number, string> = {};
@@ -206,6 +212,80 @@ export class OscPaletteFilter {
     this.onReply?.({ kind, ...(ansiIndex !== undefined ? { ansiIndex } : {}), hex });
   }
 
+  /**
+   * Advance an already-active `this.inOsc` state over `data`.
+   * Returns `{ done: false }` if all of `data` was consumed while still inside the OSC,
+   * or `{ done: true, remaining }` once the OSC terminated or aborted.
+   */
+  private consumeInFlightOsc(data: string): { readonly done: false } | { readonly done: true; readonly remaining: string } {
+    if (!this.inOsc) return { done: true, remaining: data };
+    if (this.inOsc.sawEsc) {
+      this.inOsc.sawEsc = false;
+      if (data[0] === '\\') {
+        if (!this.inOsc.discarding) {
+          this.recordOsc(this.inOsc.kind, this.inOsc.buf, this.inOsc.ansiIndex);
+        }
+        this.inOsc = null;
+        return { done: true, remaining: data.slice(1) };
+      }
+      // Trailing ESC from previous chunk was NOT ST (`\x1b\\`).
+      // For runaway overlong discarded OSCs, drop that ESC instead of leaking a stray `\x1b`.
+      const wasDiscarding = Boolean(this.inOsc.discarding);
+      this.inOsc = null;
+      return { done: true, remaining: wasDiscarding ? data : `\x1b${data}` };
+    }
+    const bellIdx = data.indexOf('\x07');
+    const stIdx = data.indexOf('\x1b\\');
+    let endIdx = -1;
+    let termLen = 0;
+    if (bellIdx !== -1 && (stIdx === -1 || bellIdx < stIdx)) {
+      endIdx = bellIdx;
+      termLen = 1;
+    } else if (stIdx !== -1) {
+      endIdx = stIdx;
+      termLen = 2;
+    }
+    const scanLimit = endIdx === -1 ? data.length : endIdx;
+    let abortIdx = -1;
+    for (let i = 0; i < scanLimit; i += 1) {
+      const ch = data[i]!;
+      if (ch === '\x03' || ch === '\x04' || ch === '\x18' || ch === '\x1a') {
+        abortIdx = i;
+        break;
+      }
+      if (ch === '\x1b' && i + 1 < data.length && data[i + 1] !== '\\') {
+        abortIdx = i;
+        break;
+      }
+    }
+    if (abortIdx !== -1) {
+      this.inOsc = null;
+      return { done: true, remaining: data.slice(abortIdx) };
+    }
+    if (endIdx === -1) {
+      // Hold trailing lone ESC via `inOsc.sawEsc` in case ST (`\x1b\\`) spans chunk boundary
+      if (data.endsWith('\x1b')) {
+        if (!this.inOsc.discarding) this.inOsc.buf += data.slice(0, -1);
+        this.inOsc.sawEsc = true;
+      } else if (!this.inOsc.discarding) {
+        this.inOsc.buf += data;
+      }
+      if (!this.inOsc.discarding && this.inOsc.buf.length > 128) {
+        // Drain runaway oversized OSC sequence until terminator (O(1) memory) instead of
+        // dropping parser state and leaking the remainder as live keystrokes.
+        this.inOsc.buf = '';
+        this.inOsc.discarding = true;
+      }
+      return { done: false };
+    }
+    if (!this.inOsc.discarding) {
+      const spec = this.inOsc.buf + data.slice(0, endIdx);
+      this.recordOsc(this.inOsc.kind, spec, this.inOsc.ansiIndex);
+    }
+    this.inOsc = null;
+    return { done: true, remaining: data.slice(endIdx + termLen) };
+  }
+
   /** Feed raw stdin text; returns non-OSC user keystrokes (and untouched bracketed paste) to forward to the key decoder. */
   feed(chunk: string): string {
     const combined = this.pending + chunk;
@@ -216,11 +296,15 @@ export class OscPaletteFilter {
     let remainder = combined;
     let passthrough = '';
     if (this.inOsc) {
-      const consumed = this.feedUnpastedSegment(remainder);
-      if (this.pending.length > 0 && !this.pasteState.inPaste) {
-        this.pasteState.tail = '';
+      const res = this.consumeInFlightOsc(remainder);
+      if (!res.done) {
+        if (this.pending.length > 0 && !this.pasteState.inPaste) {
+          this.pasteState.tail = '';
+        }
+        return '';
       }
-      return consumed;
+      remainder = res.remaining;
+      if (!remainder) return '';
     }
 
     const segments = splitByBracketedPaste(remainder, this.pasteState);
@@ -253,81 +337,9 @@ export class OscPaletteFilter {
 
     while (data.length > 0) {
       if (this.inOsc) {
-        const bellIdx = data.indexOf('\x07');
-        const stIdx = data.indexOf('\x1b\\');
-        let endIdx = -1;
-        let termLen = 0;
-        if (bellIdx !== -1 && (stIdx === -1 || bellIdx < stIdx)) {
-          endIdx = bellIdx;
-          termLen = 1;
-        } else if (stIdx !== -1) {
-          endIdx = stIdx;
-          termLen = 2;
-        }
-        const scanLimit = endIdx === -1 ? data.length : endIdx;
-        let abortIdx = -1;
-        for (let i = 0; i < scanLimit; i += 1) {
-          const ch = data[i]!;
-          if (ch === '\x03' || ch === '\x04' || ch === '\x18' || ch === '\x1a') {
-            abortIdx = i;
-            break;
-          }
-          if (ch === '\x1b' && i + 1 < data.length && data[i + 1] !== '\\') {
-            abortIdx = i;
-            break;
-          }
-        }
-        if (abortIdx !== -1) {
-          this.inOsc = null;
-          const afterAbort = data.slice(abortIdx);
-          // Re-check bracketed paste on aborted tail (e.g. `\x1b[200~` aborted an unterminated OSC)
-          const subSegments = splitByBracketedPaste(afterAbort, this.pasteState);
-          for (let j = 0; j < subSegments.length; j += 1) {
-            const sub = subSegments[j]!;
-            if (sub.pasted) {
-              passthrough += sub.text;
-            } else {
-              passthrough += this.feedUnpastedSegment(sub.text, j < subSegments.length - 1);
-            }
-          }
-          break;
-        }
-        if (endIdx === -1) {
-          // Hold trailing lone ESC in case ST (`\x1b\\`) spans chunk boundary
-          if (data.endsWith('\x1b')) {
-            if (!this.inOsc.discarding) this.inOsc.buf += data.slice(0, -1);
-            this.pending = '\x1b';
-          } else if (!this.inOsc.discarding) {
-            this.inOsc.buf += data;
-          }
-          if (!this.inOsc.discarding && this.inOsc.buf.length > 128) {
-            // Drain runaway oversized OSC sequence until terminator (O(1) memory) instead of
-            // dropping parser state and leaking the remainder as live keystrokes.
-            this.inOsc.buf = '';
-            this.inOsc.discarding = true;
-          }
-          break;
-        }
-        if (!this.inOsc.discarding) {
-          const spec = this.inOsc.buf + data.slice(0, endIdx);
-          this.recordOsc(this.inOsc.kind, spec, this.inOsc.ansiIndex);
-        }
-        this.inOsc = null;
-        data = data.slice(endIdx + termLen);
-        // Remainder after a completed OSC reply may contain a full OR split bracketed paste start
-        // (e.g. `\x1b[20` at chunk boundary) — route through `splitByBracketedPaste` whenever `\x1b` is present.
-        if (data.length > 0 && (this.pasteState.inPaste || this.pasteState.tail.length > 0 || data.includes('\x1b'))) {
-          const subSegments = splitByBracketedPaste(data, this.pasteState);
-          for (let j = 0; j < subSegments.length; j += 1) {
-            const sub = subSegments[j]!;
-            if (sub.pasted) {
-              passthrough += sub.text;
-            } else {
-              passthrough += this.feedUnpastedSegment(sub.text, j < subSegments.length - 1);
-            }
-          }
-          break;
-        }
+        const res = this.consumeInFlightOsc(data);
+        if (!res.done) break;
+        data = res.remaining;
         continue;
       }
 
@@ -370,11 +382,12 @@ export class OscPaletteFilter {
    */
   flushOnTimeout(): string {
     const wasInOsc = this.inOsc !== null;
+    const sawTrailingOscEsc = Boolean(this.inOsc?.sawEsc && !this.inOsc.discarding);
     this.inOsc = null;
     const held = this.pending;
     this.pending = '';
-    if (held === '\x1b') {
-      return held;
+    if (held === '\x1b' || sawTrailingOscEsc) {
+      return '\x1b';
     }
     if (!wasInOsc && held === '\x1b]') {
       return held;

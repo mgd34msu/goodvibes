@@ -233,6 +233,9 @@ export function PersonalView(props: {
 
   useEffect(() => {
     setConfirmAction(null);
+    if (tab !== 'home') {
+      setHaToken('');
+    }
     emailReadGenRef.current += 1;
     payCheckGenRef.current += 1;
     budgetGenRef.current += 1;

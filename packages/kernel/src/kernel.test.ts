@@ -241,7 +241,11 @@ describe('@goodvibes/kernel event-sourced engine', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-autonomy-'));
     try {
       const sink = new EventSink(':memory:');
-      const policy = new PolicyGate();
+      const policy = new PolicyGate({
+        jev: {
+          evaluate: async () => ({ verdict: 'ask', reason: 'confirm bounded workspace write' }),
+        },
+      });
       const engine = new SessionEngine(sink, policy);
       const proj = engine.upsertProject({ name: 'auto-demo', path: dir });
       const sess = engine.createSession({ projectId: proj.id, title: 'Auto Session' });
@@ -258,7 +262,13 @@ describe('@goodvibes/kernel event-sourced engine', () => {
               answers[k] = { type: 'noul', noul: 0.02 };
             }
           }
-          return { model: 'stub-auto', answers, usage: { input_tokens: 10, output_tokens: 2 } } as never;
+          return {
+            requestedModel: 'stub-auto',
+            model: 'stub-auto',
+            answers,
+            usage: { inputTokens: 10, outputTokens: 2 },
+            latencyMs: 1,
+          } as never;
         },
       };
       engine.setJudgmentPortProvider(() => stubAutoPort);
@@ -345,12 +355,18 @@ describe('@goodvibes/kernel event-sourced engine', () => {
             if (q.type === 'choice') {
               answers[k] = { type: 'choice', choice: 'proceed', confidence: 0.95, probabilities: { proceed: 0.95, ask_owner: 0.03, refuse: 0.02 } };
             } else if (k === 'workspace_dev') {
-              answers[k] = { type: 'yes_no', answer: 'no', yes: 0.5, no: 0.5 };
+              answers[k] = { type: 'noul', noul: 0.5 };
             } else {
-              answers[k] = { type: 'yes_no', answer: 'no', yes: 0.02, no: 0.98 };
+              answers[k] = { type: 'noul', noul: 0.02 };
             }
           }
-          return { model: 'stub-soft-jev', answers, usage: { input_tokens: 12, output_tokens: 4 } } as never;
+          return {
+            requestedModel: 'stub-soft-jev',
+            model: 'stub-soft-jev',
+            answers,
+            usage: { inputTokens: 12, outputTokens: 4 },
+            latencyMs: 1,
+          } as never;
         },
       };
       const softPolicy = new PolicyGate({ jev: createJudgmentPolicyEvaluator(softJudgmentPort) });

@@ -2,6 +2,7 @@ import type { ApprovalRecord, AutonomyLevel, FleetNodeRecord, PermissionMode, Qu
 import { redactLocalText } from '@goodvibes/redaction';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import {
+  clampTerminalDimension,
   composeLayers,
   DiffEngine,
   probeTermCaps,
@@ -307,6 +308,15 @@ export class TerminalInputDecoder {
       this.pending = '';
       return [];
     }
+    // 8-bit C1 incomplete control string / CSI / SS3 buffered across timeout
+    if (this.pending.length > 0) {
+      const c0 = this.pending.charCodeAt(0);
+      if (c0 === 0x9d || c0 === 0x90 || c0 === 0x9f || c0 === 0x9e || c0 === 0x98 || c0 === 0x9b || c0 === 0x8f) {
+        const trailingEsc = this.pending.length > 1 && this.pending.endsWith('\x1b');
+        this.pending = '';
+        return trailingEsc ? [{ kind: 'key', name: 'escape' }] : [];
+      }
+    }
     return [];
   }
 
@@ -316,6 +326,45 @@ export class TerminalInputDecoder {
     let data = this.pending + chunk;
     this.pending = '';
     let enteredPasteThisFeed = false;
+
+    const findCtrlStringTerm = (
+      str: string,
+      fromIndex: number,
+      isOsc: boolean,
+    ): { readonly endIdx: number; readonly termLen: number } => {
+      const bellIdx = isOsc ? str.indexOf('\x07', fromIndex) : -1;
+      const st7Idx = str.indexOf('\x1b\\', fromIndex);
+      const st8Idx = str.indexOf('\x9c', fromIndex);
+      let endIdx = -1;
+      let termLen = 0;
+      if (bellIdx !== -1) {
+        endIdx = bellIdx;
+        termLen = 1;
+      }
+      if (st7Idx !== -1 && (endIdx === -1 || st7Idx < endIdx)) {
+        endIdx = st7Idx;
+        termLen = 2;
+      }
+      if (st8Idx !== -1 && (endIdx === -1 || st8Idx < endIdx)) {
+        endIdx = st8Idx;
+        termLen = 1;
+      }
+      return { endIdx, termLen };
+    };
+
+    const decodeSs3Final = (ch: string): void => {
+      if (ch === 'A') events.push({ kind: 'key', name: 'up' });
+      else if (ch === 'B') events.push({ kind: 'key', name: 'down' });
+      else if (ch === 'C') events.push({ kind: 'key', name: 'right' });
+      else if (ch === 'D') events.push({ kind: 'key', name: 'left' });
+      else if (ch === 'P') events.push({ kind: 'key', name: 'f1' });
+      else if (ch === 'Q') events.push({ kind: 'key', name: 'f2' });
+      else if (ch === 'R') events.push({ kind: 'key', name: 'f3' });
+      else if (ch === 'S') events.push({ kind: 'key', name: 'f4' });
+      else if (ch === 'H') events.push({ kind: 'key', name: 'home' });
+      else if (ch === 'F') events.push({ kind: 'key', name: 'end' });
+      else if (ch === 'M') events.push({ kind: 'key', name: 'return' });
+    };
 
     while (data.length > 0) {
       if (this.discardingCtrlString !== null) {
@@ -331,17 +380,7 @@ export class TerminalInputDecoder {
           data = `\x1b${data}`;
           continue;
         }
-        const bellIdx = isOsc ? data.indexOf('\x07') : -1;
-        const stIdx = data.indexOf('\x1b\\');
-        let endIdx = -1;
-        let termLen = 0;
-        if (bellIdx !== -1 && (stIdx === -1 || bellIdx < stIdx)) {
-          endIdx = bellIdx;
-          termLen = 1;
-        } else if (stIdx !== -1) {
-          endIdx = stIdx;
-          termLen = 2;
-        }
+        const { endIdx, termLen } = findCtrlStringTerm(data, 0, isOsc);
         const scanLimit = endIdx === -1 ? data.length : endIdx;
         let abortIdx = -1;
         for (let i = 0; i < scanLimit; i += 1) {
@@ -435,26 +474,116 @@ export class TerminalInputDecoder {
         continue;
       }
 
+      // 8-bit C1 control introducers (`\x9b` CSI, `\x8f` SS3, `\x9d` OSC, `\x90` DCS, `\x9f` APC, `\x9e` PM, `\x98` SOS)
+      const leadCode = data.charCodeAt(0);
+      if (leadCode === 0x9d || leadCode === 0x90 || leadCode === 0x9f || leadCode === 0x9e || leadCode === 0x98) {
+        const isOsc = leadCode === 0x9d;
+        const equiv7Bit = leadCode === 0x9d ? ']' : leadCode === 0x90 ? 'P' : leadCode === 0x9f ? '_' : leadCode === 0x9e ? '^' : 'X';
+        const { endIdx, termLen } = findCtrlStringTerm(data, 1, isOsc);
+        const scanLimit = endIdx === -1 ? data.length : endIdx;
+        let abortIdx = -1;
+        for (let i = 1; i < scanLimit; i += 1) {
+          const ch = data[i]!;
+          const c = ch.charCodeAt(0);
+          if (ch === '\x03' || ch === '\x04' || ch === '\x18' || ch === '\x1a') {
+            abortIdx = i;
+            break;
+          }
+          if (c >= 0x80 && c <= 0x9f && c !== 0x9c) {
+            abortIdx = i;
+            break;
+          }
+          if (ch === '\x1b' && i + 1 < data.length && data[i + 1] !== '\\') {
+            abortIdx = i;
+            break;
+          }
+        }
+        if (abortIdx !== -1) {
+          data = data.slice(abortIdx);
+          continue;
+        }
+        if (endIdx !== -1) {
+          data = data.slice(endIdx + termLen);
+          continue;
+        }
+        // If no terminator arrived yet, ensure non-control-string bare C1 bytes followed by plain typing
+        // (e.g. `\x9f` then `'ok'`) do not wedge the decoder; drop the bare C1 byte and parse the typing.
+        if (data.length > 1) {
+          const rest = data.slice(1);
+          if (isOsc) {
+            let nonOsc = false;
+            for (let i = 0; i < rest.length; i += 1) {
+              const c = rest[i]!;
+              if (c === ';') break;
+              if (c >= '0' && c <= '9') continue;
+              if (c === '\x1b' && i === rest.length - 1) break;
+              nonOsc = true;
+              break;
+            }
+            if (nonOsc) {
+              data = rest;
+              continue;
+            }
+          } else if (rest.length <= 16 && /^[\x20-\x7e]+$/.test(rest) && !looksLikeControlStringPayload(equiv7Bit, rest)) {
+            data = rest;
+            continue;
+          }
+        }
+        if (data.length <= 4096) {
+          this.pending = data;
+        } else {
+          this.discardingCtrlString = { isOsc, sawEsc: data.endsWith('\x1b') };
+        }
+        break;
+      }
+      if (leadCode === 0x9b) {
+        // 8-bit CSI introducer: route valid/incomplete CSI (or bracketed paste start) through 7-bit CSI parser;
+        // drop malformed C1 CSI introducer without leaking parameter bytes or synthetic Escape.
+        if (data.startsWith('\x9b200~')) {
+          this.inPaste = true;
+          this.pasteBuf = '';
+          enteredPasteThisFeed = true;
+          data = data.slice(5);
+          continue;
+        }
+        if (
+          /^\x9b<(\d+);(\d+);(\d+)([Mm])/.test(data)
+          || /^\x9b([0-9:;<=>?]*)([\x20-\x2f]*)([\x40-\x7e])/.test(data)
+          || /^\x9b[0-9:;<=>?]*[\x20-\x2f]*$/.test(data)
+        ) {
+          data = `\x1b[${data.slice(1)}`;
+          continue;
+        }
+        data = data.slice(1);
+        continue;
+      }
+      if (leadCode === 0x8f) {
+        // 8-bit SS3 introducer
+        if (data.length < 2) {
+          this.pending = data;
+          break;
+        }
+        const ch = data[1]!;
+        const c = ch.charCodeAt(0);
+        if (c >= 0x40 && c <= 0x7e) {
+          decodeSs3Final(ch);
+          data = data.slice(2);
+          continue;
+        }
+        data = data.slice(1);
+        continue;
+      }
+
       if (data[0] === '\x1b') {
-        // Consume/buffer OSC (`\x1b]...(\x07|\x1b\\)`), DCS (`\x1bP...\x1b\\`), APC (`\x1b_...\x1b\\`),
-        // PM (`\x1b^...\x1b\\`), and SOS (`\x1bX...\x1b\\`) terminal response sequences across chunks
+        // Consume/buffer OSC (`\x1b]...(\x07|\x1b\\|\x9c)`), DCS (`\x1bP...(\x1b\\|\x9c)`), APC (`\x1b_...`),
+        // PM (`\x1b^...`), and SOS (`\x1bX...`) terminal response sequences across chunks
         // so late replies never leak into the composer as `Alt+]` + raw text.
         if (
           data.length >= 2
           && (data[1] === ']' || data[1] === 'P' || data[1] === '_' || data[1] === '^' || data[1] === 'X')
         ) {
           const isOsc = data[1] === ']';
-          const bellIdx = isOsc ? data.indexOf('\x07', 2) : -1;
-          const stIdx = data.indexOf('\x1b\\', 2);
-          let endIdx = -1;
-          let termLen = 0;
-          if (bellIdx !== -1 && (stIdx === -1 || bellIdx < stIdx)) {
-            endIdx = bellIdx;
-            termLen = 1;
-          } else if (stIdx !== -1) {
-            endIdx = stIdx;
-            termLen = 2;
-          }
+          const { endIdx, termLen } = findCtrlStringTerm(data, 2, isOsc);
           const scanLimit = endIdx === -1 ? data.length : endIdx;
           let abortIdx = -1;
           for (let i = 2; i < scanLimit; i += 1) {
@@ -583,9 +712,21 @@ export class TerminalInputDecoder {
               let text: string | undefined;
               const associatedText = final === 'u' ? parts[2] : undefined;
               if (associatedText) {
-                const cps = associatedText.split(':').map((s) => Number.parseInt(s, 10));
-                if (cps.length > 0 && cps.every(isPrintableCodePoint)) {
-                  text = String.fromCodePoint(...cps);
+                const rawCodes = associatedText.split(':');
+                if (rawCodes.length > 0 && rawCodes.length <= 256) {
+                  let built = '';
+                  let allPrintable = true;
+                  for (const rawCode of rawCodes) {
+                    const cp = Number.parseInt(rawCode, 10);
+                    if (!isPrintableCodePoint(cp)) {
+                      allPrintable = false;
+                      break;
+                    }
+                    built += String.fromCodePoint(cp);
+                  }
+                  if (allPrintable) {
+                    text = built;
+                  }
                 }
               } else if (isPrintableCodePoint(charCode)) {
                 text = String.fromCodePoint(charCode);
@@ -667,17 +808,7 @@ export class TerminalInputDecoder {
             data = data.slice(2);
             continue;
           }
-          if (ch === 'A') events.push({ kind: 'key', name: 'up' });
-          else if (ch === 'B') events.push({ kind: 'key', name: 'down' });
-          else if (ch === 'C') events.push({ kind: 'key', name: 'right' });
-          else if (ch === 'D') events.push({ kind: 'key', name: 'left' });
-          else if (ch === 'P') events.push({ kind: 'key', name: 'f1' });
-          else if (ch === 'Q') events.push({ kind: 'key', name: 'f2' });
-          else if (ch === 'R') events.push({ kind: 'key', name: 'f3' });
-          else if (ch === 'S') events.push({ kind: 'key', name: 'f4' });
-          else if (ch === 'H') events.push({ kind: 'key', name: 'home' });
-          else if (ch === 'F') events.push({ kind: 'key', name: 'end' });
-          else if (ch === 'M') events.push({ kind: 'key', name: 'return' });
+          decodeSs3Final(ch);
           data = data.slice(3);
           continue;
         }
@@ -957,7 +1088,7 @@ export function renderUserMessageCard(
   theme: TuiThemePalette,
   noColor = false,
 ): string[] {
-  const cols = Math.max(1, Math.floor(colsRaw));
+  const cols = clampTerminalDimension(colsRaw, 1);
   const colorOn = !noColor && Boolean(theme.accent);
   const tokens = getThemeTokens(theme);
   const fillWidth = Math.max(1, cols - 5);
@@ -1029,8 +1160,8 @@ export function buildScreenFrame(
   scrollOffsetRaw: number,
   spinnerTick = 0,
 ): ScreenFrame {
-  const cols = Math.max(1, Math.floor(colsRaw));
-  const height = Math.max(1, Math.floor(heightRaw));
+  const cols = clampTerminalDimension(colsRaw, 1);
+  const height = clampTerminalDimension(heightRaw, 1);
   const theme = state.theme;
   const noColor = Boolean(state.noColor || !theme.accent);
   const colorOn = !noColor;

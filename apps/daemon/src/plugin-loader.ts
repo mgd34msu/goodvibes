@@ -61,8 +61,16 @@ export interface DaemonPluginCommand {
   readonly pluginId: string;
   readonly name: string;
   readonly description: string;
-  execute(args: string, print: (line: string) => void): Promise<unknown>;
+  execute(
+    args: string,
+    print: (line: string) => void,
+    cmdCtx?: PluginCommandInvokeContext,
+  ): Promise<unknown>;
 }
+
+// Non-plugin-name sentinel (disallowed by PLUGIN_NAME_RE `/^[a-z0-9][a-z0-9-]*$/`) so a user plugin
+// named `'daemon'` can never spoof system emissions or suppress `onPluginEvent` observer callbacks.
+const DAEMON_SYSTEM_EVENT_SOURCE = '__daemon__';
 
 export interface DaemonPluginLogEntry {
   readonly pluginId: string;
@@ -491,8 +499,9 @@ export class DaemonPluginHost {
           if (set.size === 0) this.eventSubscriptions.delete(pluginId);
         },
         emitEvent: (eventName, payload, sourcePluginId) => {
-          this.recordLog(sourcePluginId, 'info', `Plugin event emitted: ${eventName}`);
-          if (sourcePluginId !== 'daemon') {
+          const isDaemonSystem = sourcePluginId === DAEMON_SYSTEM_EVENT_SOURCE;
+          this.recordLog(isDaemonSystem ? 'daemon' : sourcePluginId, 'info', `Plugin event emitted: ${eventName}`);
+          if (!isDaemonSystem) {
             try {
               const safePayload = redactValue(payload, 'local', { secretValues: this.secretValuesProvider?.() });
               this.onPluginEvent?.(eventName, safePayload, sourcePluginId);
@@ -937,6 +946,9 @@ export class DaemonPluginHost {
             error: `Plugin "${tool.pluginId}" is unloaded.`,
           };
         }
+        const pluginOrigin = `plugin:${tool.pluginId}`;
+        // Record third-party plugin exposure BEFORE awaiting tool execution so errors also taint the session.
+        ctx.exposure?.record(ctx.sessionId, 'plugin', pluginOrigin);
         try {
           const args =
             input && typeof input === 'object' && !Array.isArray(input)
@@ -944,13 +956,16 @@ export class DaemonPluginHost {
               : {};
           const rawOut = await tool.execute(args);
           const secrets = ctx.secretValuesProvider?.() ?? this.secretValuesProvider?.();
+          const safeOutput = formatPluginToolOutput(rawOut, secrets);
+          ctx.taintLedger?.recordRead(ctx.sessionId, 'plugin', pluginOrigin, safeOutput);
           return {
             ok: true,
-            output: formatPluginToolOutput(rawOut, secrets),
+            output: safeOutput,
           };
         } catch (err) {
           const secrets = ctx.secretValuesProvider?.() ?? this.secretValuesProvider?.();
           const msg = redactLocalText(err instanceof Error ? err.message : String(err), secrets);
+          ctx.taintLedger?.recordRead(ctx.sessionId, 'plugin', pluginOrigin, msg);
           return {
             ok: false,
             output: '',
@@ -999,20 +1014,14 @@ export class DaemonPluginHost {
       pluginId: cmd.pluginId,
       name: normalizedName,
       description: cmd.description,
-      execute: async (args, print) => {
-        if (this.disposed) {
-          throw new Error(`Plugin "${cmd.pluginId}" is unloaded.`);
-        }
-        const secretVals = this.secretValuesProvider?.();
-        try {
-          const rawResult = await cmd.execute(args, (line) => {
-            print(redactLocalText(line, this.secretValuesProvider?.() ?? secretVals));
-          });
-          if (rawResult === undefined) return undefined;
-          return redactValue(rawResult, 'local', { secretValues: this.secretValuesProvider?.() ?? secretVals });
-        } catch (err) {
-          throw this.redactThrownError(err);
-        }
+      execute: async (args, print, cmdCtx) => {
+        const res = await this.invokeCommand(normalizedName, args, {
+          ...(cmdCtx?.sessionId !== undefined ? { sessionId: cmdCtx.sessionId } : {}),
+          ...(cmdCtx?.workspaceRoot !== undefined ? { workspaceRoot: cmdCtx.workspaceRoot } : {}),
+          ...(cmdCtx?.metadata !== undefined ? { metadata: cmdCtx.metadata } : {}),
+          print,
+        });
+        return res.result;
       },
     };
     this.commands.set(normalizedName, wrapped);
@@ -1860,10 +1869,14 @@ export class DaemonPluginHost {
     const secretVals = this.secretValuesProvider?.();
     const safePayload = redactValue(payload, 'local', { secretValues: secretVals });
     try {
-      const res = await this.host.emitEvent(eventName, safePayload, 'daemon');
+      const res = await this.host.emitEvent(eventName, safePayload, DAEMON_SYSTEM_EVENT_SOURCE, {
+        isSystemSource: true,
+        sourceTrustTier: 'trusted',
+      });
       const postSecrets = this.secretValuesProvider?.() ?? secretVals;
       return {
         ...res,
+        sourcePluginId: 'daemon',
         ...(res.reason !== undefined ? { reason: redactLocalText(res.reason, postSecrets) } : {}),
         errors: res.errors.map((e) => redactLocalText(e, postSecrets)),
       };

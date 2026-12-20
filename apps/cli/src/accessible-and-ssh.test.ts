@@ -380,14 +380,18 @@ describe('ssh Remote Tool Execution, Option-Injection Defense & Local Policy Gat
       DYLD_INSERT_LIBRARIES: '/tmp/evil.dylib',
       NODE_OPTIONS: '--require /tmp/evil.js',
       BASH_ENV: '/tmp/evil.sh',
+      GIT_SSH_COMMAND: 'evil',
+      PERL5OPT: '-Mstrict',
       APP_MODE: 'dev',
     });
-    expect(clean['PATH']).toBe('/usr/bin');
+    expect(clean['PATH']).toBeUndefined();
     expect(clean['APP_MODE']).toBe('dev');
     expect(clean['LD_PRELOAD']).toBeUndefined();
     expect(clean['DYLD_INSERT_LIBRARIES']).toBeUndefined();
     expect(clean['NODE_OPTIONS']).toBeUndefined();
     expect(clean['BASH_ENV']).toBeUndefined();
+    expect(clean['GIT_SSH_COMMAND']).toBeUndefined();
+    expect(clean['PERL5OPT']).toBeUndefined();
 
     expect(() => validatePtyOpenOptions({ cols: 5000 })).toThrow();
     expect(() => validatePtyOpenOptions({ command: 'x'.repeat(10_000) })).toThrow();

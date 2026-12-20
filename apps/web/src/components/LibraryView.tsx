@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { openExternalUrl } from '../lib/desktop-bridge.ts';
+import { renderInModalPortal, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { ConsolidationReceipts } from './ConsolidationReceipts.tsx';
@@ -70,6 +71,7 @@ export function LibraryView(props: {
     readonly danger?: boolean | undefined;
     readonly run: () => Promise<void>;
   } | null>(null);
+  const portalTarget = useModalPortalTarget();
   const loadGenRef = useRef(0);
   const skillReadGenRef = useRef(0);
   const renderingTplRef = useRef(false);
@@ -627,7 +629,7 @@ export function LibraryView(props: {
         </>
       )}
 
-      {renderModalTpl && (
+      {renderModalTpl && renderInModalPortal(
         <div
           className="gv-modal-backdrop"
           onClick={() => setRenderModalTpl(null)}
@@ -639,7 +641,7 @@ export function LibraryView(props: {
             }
           }}
         >
-          <div className="gv-modal" style={{ maxWidth: 480, padding: 18 }} onClick={(e) => e.stopPropagation()}>
+          <div className="gv-modal" role="dialog" aria-modal="true" aria-label={`Render Template: ${renderModalTpl.name}`} style={{ maxWidth: 480, padding: 18 }} onClick={(e) => e.stopPropagation()}>
             <div className="gv-row-between" style={{ marginBottom: 10 }}>
               <strong>Render Template: {renderModalTpl.name}</strong>
               <button type="button" className="gv-icon-btn" onClick={() => setRenderModalTpl(null)}><X size={15} /></button>
@@ -691,7 +693,8 @@ export function LibraryView(props: {
               </div>
             </div>
           </div>
-        </div>
+        </div>,
+        portalTarget,
       )}
 
       <ConfirmDialog

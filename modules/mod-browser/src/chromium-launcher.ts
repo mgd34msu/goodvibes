@@ -1,13 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
 import { connect as netConnect, createServer as createNetServer, isIP, type Socket } from 'node:net';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   buildSanitizedEnv,
+  ensurePrivateSafeTmpCwd,
   readBoundedJsonStrict,
   resolveSafePublicDestination,
   runContained,
@@ -812,7 +813,7 @@ export class ManagedChromiumManager {
     };
   }
 
-  async verifyBinary(executablePath: string, cwd = tmpdir()): Promise<{ readonly ok: boolean; readonly version?: string; readonly error?: string }> {
+  async verifyBinary(executablePath: string, cwd = ensurePrivateSafeTmpCwd('goodvibes-browser')): Promise<{ readonly ok: boolean; readonly version?: string; readonly error?: string }> {
     mkdirSync(cwd, { recursive: true });
     const res = await runContained([executablePath, '--version'], { cwd, timeoutMs: 5_000 });
     if (res.exitCode !== 0) {
@@ -869,7 +870,8 @@ export class ManagedChromiumManager {
     }
     mkdirSync(profileDir, { recursive: true, mode: 0o700 });
 
-    const verified = await this.verifyBinary(bin, tmpdir());
+    const safeCwd = ensurePrivateSafeTmpCwd('goodvibes-browser');
+    const verified = await this.verifyBinary(bin, safeCwd);
     if (gen !== this.launchGen) {
       throw new Error('Managed Chromium launch cancelled by shutdown.');
     }
@@ -954,7 +956,7 @@ export class ManagedChromiumManager {
     let child: ContainedProcessHandle;
     try {
       child = spawnContainedProcess([bin, ...args], {
-        cwd: tmpdir(),
+        cwd: safeCwd,
         env: buildBrowserChildEnv(process.env),
         sandboxPolicy: 'host',
         stdin: 'ignore',

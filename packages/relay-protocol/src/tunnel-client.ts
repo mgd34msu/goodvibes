@@ -22,9 +22,11 @@ import {
   DEFAULT_MAX_TUNNEL_MESSAGE_BYTES,
   DEFAULT_TUNNEL_FRAGMENT_CHUNK_BYTES,
   HTTP_METHOD_TOKEN_RE,
+  MAX_RELAY_HANDSHAKE_FRAME_BYTES,
   MAX_TUNNEL_FRAGMENTS,
   MIN_TUNNEL_FRAGMENT_CHARGE_BYTES,
   RELAY_CODE_HEADER,
+  RELAY_FRAME_OVERHEAD_BYTES,
   RELAY_PROTOCOL_VERSION,
   TunnelFragmentJoiner,
   decodeTunnelMessage,
@@ -91,6 +93,11 @@ export interface RelayTunnelResponse {
   readonly overflowDroppedChunks?: number | undefined;
 }
 
+export const DEFAULT_CLIENT_RECV_QUEUE_FRAMES = 256;
+export const DEFAULT_CLIENT_RECV_QUEUE_BYTES = DEFAULT_MAX_TUNNEL_MESSAGE_BYTES;
+const PRE_CHANNEL_RECV_QUEUE_FRAMES = 8;
+const PRE_CHANNEL_RECV_QUEUE_BYTES = 1024;
+
 export interface RelayTunnelSessionOptions {
   readonly rendezvousId: string;
   readonly daemonStaticPub: Uint8Array | string;
@@ -98,6 +105,9 @@ export interface RelayTunnelSessionOptions {
   readonly cipherSuite?: RelayCipherSuite | undefined;
   readonly keyAgreement?: RelayKeyAgreement | undefined;
   readonly maxBufferedStreamBytes?: number | undefined;
+  readonly maxIncomingMessageBytes?: number | undefined;
+  readonly maxRecvQueueFrames?: number | undefined;
+  readonly maxRecvQueueBytes?: number | undefined;
   readonly handshakeTimeoutMs?: number | undefined;
   readonly clientLabel?: string | undefined;
 }
@@ -227,7 +237,7 @@ function toTunnelPath(input: string | URL): string {
 export class RelayTunnelSession {
   private channel: RelaySecureChannel | null = null;
   private pendingHandshake: PendingClientHandshake | null = null;
-  private readonly joiner = new TunnelFragmentJoiner();
+  private readonly joiner: TunnelFragmentJoiner;
   private readonly pendingRequests = new Map<string, PendingTunnelRequest>();
   private readonly pongWaiters = new Map<number, Array<{ readonly resolve: () => void; readonly reject: (err: Error) => void }>>();
   private readonly closeListeners = new Set<(error?: Error) => void>();
@@ -237,12 +247,17 @@ export class RelayTunnelSession {
   private readonly negotiateKeyAgreement: boolean;
   private readonly negotiateCipherSuite: boolean;
   private readonly maxBufferedStreamBytes: number;
+  private readonly maxIncomingMessageBytes: number;
+  private readonly maxRecvQueueFrames: number;
+  private readonly maxRecvQueueBytes: number;
   private readonly handshakeTimeoutMs: number;
   private readonly clientLabel: string;
   private nextPingSeq = 1;
   private maxMessageBytes = DEFAULT_MAX_RELAY_MESSAGE_BYTES;
   private pipeId: string | null = null;
   private closed = false;
+  private pendingRecvCount = 0;
+  private pendingRecvBytes = 0;
   private recvQueue: Promise<void> = Promise.resolve();
   private sendQueue: Promise<void> = Promise.resolve();
   private connectPromise: Promise<void> | null = null;
@@ -265,6 +280,22 @@ export class RelayTunnelSession {
       ? normalizeX25519PublicKey(options.daemonStaticPub)
       : normalizeDaemonStaticPub(options.daemonStaticPub);
     this.maxBufferedStreamBytes = Math.max(1, options.maxBufferedStreamBytes ?? DEFAULT_MAX_TUNNEL_MESSAGE_BYTES);
+    const rawMaxIncoming = options.maxIncomingMessageBytes;
+    this.maxIncomingMessageBytes =
+      typeof rawMaxIncoming === 'number' && Number.isFinite(rawMaxIncoming) && rawMaxIncoming >= 1024
+        ? Math.min(Math.floor(rawMaxIncoming), DEFAULT_MAX_TUNNEL_MESSAGE_BYTES)
+        : DEFAULT_MAX_TUNNEL_MESSAGE_BYTES;
+    const rawMaxRecvFrames = options.maxRecvQueueFrames;
+    this.maxRecvQueueFrames =
+      typeof rawMaxRecvFrames === 'number' && Number.isFinite(rawMaxRecvFrames) && rawMaxRecvFrames >= 1
+        ? Math.floor(rawMaxRecvFrames)
+        : DEFAULT_CLIENT_RECV_QUEUE_FRAMES;
+    const rawMaxRecvBytes = options.maxRecvQueueBytes;
+    this.maxRecvQueueBytes =
+      typeof rawMaxRecvBytes === 'number' && Number.isFinite(rawMaxRecvBytes) && rawMaxRecvBytes >= 1024
+        ? Math.min(Math.floor(rawMaxRecvBytes), DEFAULT_CLIENT_RECV_QUEUE_BYTES)
+        : DEFAULT_CLIENT_RECV_QUEUE_BYTES;
+    this.joiner = new TunnelFragmentJoiner(this.maxIncomingMessageBytes);
     const rawTimeout = options.handshakeTimeoutMs;
     this.handshakeTimeoutMs = typeof rawTimeout === 'number' && Number.isFinite(rawTimeout) && rawTimeout > 0
       ? Math.max(1, Math.trunc(rawTimeout))
@@ -281,16 +312,57 @@ export class RelayTunnelSession {
 
     socket.onBinary((bytes) => {
       if (this.closed) return;
+      const frameLimit = this.maxIncomingBinaryFrameBytes();
+      const frameBytes = bytes.byteLength;
+      if (frameBytes > frameLimit) {
+        this.failAndClose(
+          new Error(`Incoming relay binary frame (${frameBytes} bytes) exceeded limit (${frameLimit} bytes)`),
+          1009,
+          'message-too-large',
+        );
+        return;
+      }
+      const maxQueueFrames = this.channel
+        ? this.maxRecvQueueFrames
+        : Math.min(PRE_CHANNEL_RECV_QUEUE_FRAMES, this.maxRecvQueueFrames);
+      const maxQueueBytes = this.channel
+        ? this.maxRecvQueueBytes
+        : Math.min(PRE_CHANNEL_RECV_QUEUE_BYTES, this.maxRecvQueueBytes);
+      if (
+        this.pendingRecvCount + 1 > maxQueueFrames
+        || this.pendingRecvBytes + frameBytes > maxQueueBytes
+      ) {
+        this.failAndClose(
+          new Error(`Incoming relay receive queue exceeded limit (${maxQueueFrames} frames / ${maxQueueBytes} bytes)`),
+          1009,
+          'recv-queue-overflow',
+        );
+        return;
+      }
+      this.pendingRecvCount += 1;
+      this.pendingRecvBytes += frameBytes;
       this.recvQueue = this.recvQueue
         .then(() => this.handleBinary(bytes))
         .catch((err) => {
           this.failAndClose(err instanceof Error ? err : new Error(String(err)), 1002, 'tunnel-error');
+        })
+        .finally(() => {
+          this.pendingRecvCount = Math.max(0, this.pendingRecvCount - 1);
+          this.pendingRecvBytes = Math.max(0, this.pendingRecvBytes - frameBytes);
         });
     });
 
     socket.onClose((_code, reason) => {
       this.teardown(new Error(`Relay tunnel closed: ${reason ?? 'disconnected'}`));
     });
+  }
+
+  private maxIncomingBinaryFrameBytes(): number {
+    if (!this.channel) {
+      return MAX_RELAY_HANDSHAKE_FRAME_BYTES;
+    }
+    const baseLimit = Math.min(DEFAULT_MAX_RELAY_MESSAGE_BYTES, this.maxIncomingMessageBytes);
+    return Math.min(Math.max(this.maxMessageBytes, baseLimit), this.maxIncomingMessageBytes) + RELAY_FRAME_OVERHEAD_BYTES;
   }
 
   get activePipeId(): string | null {
@@ -831,8 +903,8 @@ export class RelayTunnelSession {
         return;
       }
       this.pipeId = frame.pipeId;
-      if (typeof frame.maxMessageBytes === 'number' && frame.maxMessageBytes >= 4096) {
-        this.maxMessageBytes = frame.maxMessageBytes;
+      if (typeof frame.maxMessageBytes === 'number' && Number.isFinite(frame.maxMessageBytes) && frame.maxMessageBytes >= 4096) {
+        this.maxMessageBytes = Math.min(Math.floor(frame.maxMessageBytes), this.maxIncomingMessageBytes);
       }
       try {
         if (this.keyAgreement === 'x25519') {
@@ -871,6 +943,14 @@ export class RelayTunnelSession {
     if (this.closed) return;
     if (!this.channel) {
       if (!this.pendingHandshake) return;
+      if (bytes.byteLength > MAX_RELAY_HANDSHAKE_FRAME_BYTES) {
+        this.failAndClose(
+          new Error(`Relay handshake frame (${bytes.byteLength} bytes) exceeded limit (${MAX_RELAY_HANDSHAKE_FRAME_BYTES} bytes)`),
+          1009,
+          'message-too-large',
+        );
+        return;
+      }
       const pending = this.pendingHandshake;
       this.pendingHandshake = null;
       try {
@@ -909,9 +989,18 @@ export class RelayTunnelSession {
     }
     if (this.closed) return;
 
+    if (plaintext.byteLength > this.maxIncomingMessageBytes) {
+      this.failAndClose(
+        new Error(`Decrypted tunnel message (${plaintext.byteLength} bytes) exceeded limit (${this.maxIncomingMessageBytes} bytes)`),
+        1009,
+        'message-too-large',
+      );
+      return;
+    }
+
     let msg: RelayTunnelMessage;
     try {
-      msg = decodeTunnelMessage(plaintext);
+      msg = decodeTunnelMessage(plaintext, this.maxIncomingMessageBytes);
     } catch {
       this.failAndClose(new Error('Malformed decrypted tunnel message'), 1002, 'bad-tunnel-frame');
       return;
@@ -1023,6 +1112,8 @@ export class RelayTunnelSession {
   private teardown(err: Error): void {
     if (this.closed) return;
     this.closed = true;
+    this.pendingRecvCount = 0;
+    this.pendingRecvBytes = 0;
     this.clearHandshakeTimer();
     if (this.pendingHandshake?.mode === 'x25519') {
       this.pendingHandshake.pending.ephemeralRawPrivateKey.fill(0);

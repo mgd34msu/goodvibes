@@ -71,6 +71,7 @@ const BLOCKED_HA_RCE_DOMAINS = new Set([
 const BLOCKED_HA_LIFECYCLE_SERVICES = new Set([
   'homeassistant.stop',
   'homeassistant.restart',
+  'homeassistant.set_location',
   'recorder.purge',
   'recorder.purge_entities',
 ]);
@@ -330,8 +331,7 @@ export class HomeAssistantClient {
     if (!sessionId || states.length === 0) return;
     this.options?.exposure?.record(sessionId, 'homeassistant', origin);
     const summary = states
-      .slice(0, 100)
-      .map((s) => `${s.entity_id}=${s.state}${s.attributes ? ` ${JSON.stringify(s.attributes).slice(0, 400)}` : ''}`)
+      .map((s) => `${s.entity_id}=${s.state}${s.attributes ? ` ${JSON.stringify(s.attributes)}` : ''}`)
       .join('\n');
     this.options?.taintLedger?.recordRead(sessionId, 'homeassistant', origin, summary);
   }
@@ -344,7 +344,7 @@ export class HomeAssistantClient {
     const serialized = JSON.stringify(redacted);
     if (typeof serialized !== 'string' || serialized.length === 0) return;
     this.options?.exposure?.record(sessionId, 'homeassistant', origin);
-    this.options?.taintLedger?.recordRead(sessionId, 'homeassistant', origin, serialized.slice(0, 32_768));
+    this.options?.taintLedger?.recordRead(sessionId, 'homeassistant', origin, serialized);
   }
 
   private assertNotDisposed(): void {
@@ -380,18 +380,19 @@ export class HomeAssistantClient {
     if (
       BLOCKED_HA_RCE_DOMAINS.has(domain)
       || BLOCKED_HA_LIFECYCLE_SERVICES.has(key)
-      || (domain === 'homeassistant' && service.startsWith('reload_'))
+      || ((domain === 'homeassistant' || INDIRECT_HA_ENTITY_DOMAINS.has(domain)) && (service === 'reload' || service.startsWith('reload_')))
     ) {
       throw new Error(
-        `Refused dangerous Home Assistant service "${key}": RCE, Supervisor, backup, and core lifecycle services are blocked unless explicitly allowlisted`,
+        `Refused dangerous Home Assistant service "${key}": RCE, Supervisor, backup, reload, and core lifecycle services are blocked unless explicitly allowlisted`,
       );
     }
     const isPhysicalSecurityCall =
       PHYSICAL_SECURITY_HA_SERVICES.has(key)
+      || INDIRECT_HA_ENTITY_DOMAINS.has(domain)
       || (GENERIC_ACTUATION_HA_SERVICES.has(key) && targetsPhysicalSecurityEntity(data));
     if (isPhysicalSecurityCall && ownerConfirmedPhysicalSecurity !== true) {
       throw new Error(
-        `Refused Home Assistant physical-security service "${key}": requires explicit owner confirmation or allowlist entry`,
+        `Refused Home Assistant physical-security/indirect-actuation service "${key}": requires explicit owner confirmation or allowlist entry`,
       );
     }
   }

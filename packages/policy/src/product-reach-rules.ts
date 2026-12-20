@@ -8,15 +8,20 @@ import {
 import { extractCompoundArraySubscripts, type ShellWord } from './shell-ast/tokenizer.ts';
 import {
   CONTAINER_OTHER_SHORT_VALUE_FLAGS,
-  DOCKER_HOME_MOUNT_RE,
-  GIT_EXEC_CONFIG_RE,
   GIT_EXEC_ENV_RE,
   GIT_RUNNING_KEY_RE,
   GIT_RUNNING_SECTIONS,
   GOODVIBES_HOME_VAR_RE,
+  hasDockerHomeMountText,
+  hasGitExecConfigText,
+  hasSshConfigFileText,
+  hasSshExecOptText,
   HOME_VAR_RE,
   isKnownBooleanSearchFlag,
   isPlainRecord,
+  matchesBoolLongOpt,
+  matchesLongOpt,
+  matchLongOpt,
   MOSH_VALUE_LONG_OPTIONS,
   normalizeCandidatePath,
   pathTouchesOrContainsHome,
@@ -30,8 +35,6 @@ import {
   SCP_VALUE_FLAGS,
   SFTP_VALUE_FLAGS,
   shellPathCandidateReachesHomes,
-  SSH_CONFIG_FILE_RE,
-  SSH_EXEC_OPT_RE,
   SSH_EXEC_OPT_VAL_RE,
   SSH_VALUE_FLAGS,
   TAR_OTHER_SHORT_VALUE_FLAGS,
@@ -698,13 +701,13 @@ export function checkWholeCommandText(text: string): ProductReachResult | null {
   if (RUNS_MORE_CODE_ASSIGN_RE.test(text)) {
     return { reachesProduct: true, reason: 'Command sets a code-injection or execution-hook environment variable.' };
   }
-  if (GIT_EXEC_CONFIG_RE.test(text) || GIT_EXEC_ENV_RE.test(text)) {
+  if (hasGitExecConfigText(text) || GIT_EXEC_ENV_RE.test(text)) {
     return { reachesProduct: true, reason: 'Command sets git execution/hook config or environment override.' };
   }
-  if (SSH_EXEC_OPT_RE.test(text) || SSH_CONFIG_FILE_RE.test(text)) {
+  if (hasSshExecOptText(text) || hasSshConfigFileText(text)) {
     return { reachesProduct: true, reason: 'Command uses ssh exec/config option or targets loopback host.' };
   }
-  if (DOCKER_HOME_MOUNT_RE.test(text)) {
+  if (hasDockerHomeMountText(text)) {
     return { reachesProduct: true, reason: 'Container command mounts host home or GoodVibes directory.' };
   }
   return null;
@@ -1645,8 +1648,25 @@ export function checkGitExecArgs(args: readonly string[]): ProductReachResult | 
   const subArgs = args.slice(at + 1);
 
   if (sub === 'config') {
-    const valued = new Set(['-f', '--file', '--blob', '--type', '--default', '--comment', '--value', '--url']);
-    const readFlags = new Set(['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--list', '-l', '--unset', '--unset-all', '--remove-section']);
+    const valuedLongSpecs: ReadonlyArray<readonly [string, number]> = [
+      ['--file', 4],
+      ['--blob', 4],
+      ['--type', 3],
+      ['--default', 3],
+      ['--comment', 3],
+      ['--value', 3],
+      ['--url', 4],
+    ];
+    const readLongSpecs: ReadonlyArray<readonly [string, number]> = [
+      ['--get', 4],
+      ['--get-all', 4],
+      ['--get-regexp', 4],
+      ['--get-urlmatch', 4],
+      ['--list', 4],
+      ['--unset', 4],
+      ['--unset-all', 8],
+      ['--remove-section', 5],
+    ];
     const shortValueFlags = new Set(['f']);
     const plain: string[] = [];
     let reads = false;
@@ -1662,19 +1682,28 @@ export function checkGitExecArgs(args: readonly string[]): ProductReachResult | 
         afterDoubleDash = true;
         continue;
       }
-      if (word === '-e' || word === '--edit' || hasShortBoolFlag(word, 'e', shortValueFlags)) {
+      if (word === '-e' || matchesBoolLongOpt(word, '--edit', 3) || hasShortBoolFlag(word, 'e', shortValueFlags)) {
         return { reachesProduct: true, reason: 'Command opens interactive git config editor.' };
       }
-      if (word === '--rename-section') {
+      if (matchesBoolLongOpt(word, '--rename-section', 5)) {
         renameSection = true;
         continue;
       }
-      if (readFlags.has(word) || hasShortBoolFlag(word, 'l', shortValueFlags)) {
+      if (
+        word === '-l'
+        || readLongSpecs.some(([full, min]) => matchesBoolLongOpt(word, full, min))
+        || hasShortBoolFlag(word, 'l', shortValueFlags)
+      ) {
         reads = true;
         continue;
       }
-      if (valued.has(word)) {
+      if (word === '-f') {
         index += 1;
+        continue;
+      }
+      const matchedValued = valuedLongSpecs.map(([full, min]) => matchLongOpt(word, full, min)).find((m) => m !== null);
+      if (matchedValued) {
+        if (!matchedValued.hasEq) index += 1;
         continue;
       }
       const shortF = matchShortValueFlag(word, subArgs[index + 1], 'f', new Set());
@@ -1760,24 +1789,17 @@ export function checkGitExecArgs(args: readonly string[]): ProductReachResult | 
   const instawebOtherForB = new Set(['p', 'd', 'm']);
   const instawebOtherForD = new Set(['p', 'b', 'm']);
 
-  const matchesGitLongOpt = (word: string, fullOpt: string, minPrefixLen = 4): boolean => {
-    if (!word.startsWith('--')) return false;
-    const eq = word.indexOf('=');
-    const flag = eq > 0 ? word.slice(0, eq) : word;
-    return flag.length >= minPrefixLen && fullOpt.startsWith(flag);
-  };
-
   for (let index = 0; index < subArgs.length; index += 1) {
     const word = subArgs[index]!;
     if (word === '--') break;
     if (
-      matchesGitLongOpt(word, '--upload-pack', 4)
-      || matchesGitLongOpt(word, '--receive-pack', 5)
+      matchesLongOpt(word, '--upload-pack', 4)
+      || matchesLongOpt(word, '--receive-pack', 5)
     ) {
       return { reachesProduct: true, reason: `Command overrides git executable via ${word}.` };
     }
     if (sub === 'grep') {
-      if (matchesGitLongOpt(word, '--open-files-in-pager', 6)) {
+      if (matchesLongOpt(word, '--open-files-in-pager', 6)) {
         return { reachesProduct: true, reason: `Command executes arbitrary pager via git grep ${word}.` };
       }
       if (matchShortValueFlag(word, subArgs[index + 1], 'O', grepOtherForO) !== undefined) {
@@ -1796,14 +1818,14 @@ export function checkGitExecArgs(args: readonly string[]): ProductReachResult | 
     }
     if (sub === 'send-email') {
       if (
-        matchesGitLongOpt(word, '--sendmail-cmd', 6)
-        || matchesGitLongOpt(word, '--to-cmd', 5)
-        || matchesGitLongOpt(word, '--cc-cmd', 5)
-        || matchesGitLongOpt(word, '--header-cmd', 6)
+        matchesLongOpt(word, '--sendmail-cmd', 6)
+        || matchesLongOpt(word, '--to-cmd', 5)
+        || matchesLongOpt(word, '--cc-cmd', 5)
+        || matchesLongOpt(word, '--header-cmd', 6)
       ) {
         return { reachesProduct: true, reason: `Command executes arbitrary command via git send-email ${word}.` };
       }
-      if (matchesGitLongOpt(word, '--smtp-server', 6)) {
+      if (matchesLongOpt(word, '--smtp-server', 6)) {
         const eq = word.indexOf('=');
         if (eq > 0) {
           const val = word.slice(eq + 1);
@@ -1822,9 +1844,9 @@ export function checkGitExecArgs(args: readonly string[]): ProductReachResult | 
     }
     if (sub === 'instaweb' || sub === 'web--browse') {
       if (
-        matchesGitLongOpt(word, '--browser', 5)
-        || (sub === 'web--browse' && matchesGitLongOpt(word, '--tool', 5))
-        || (sub === 'instaweb' && matchesGitLongOpt(word, '--httpd', 5))
+        matchesLongOpt(word, '--browser', 5)
+        || (sub === 'web--browse' && matchesLongOpt(word, '--tool', 5))
+        || (sub === 'instaweb' && matchesLongOpt(word, '--httpd', 5))
       ) {
         return { reachesProduct: true, reason: `Command executes arbitrary program via git ${sub} ${word}.` };
       }
@@ -1837,18 +1859,18 @@ export function checkGitExecArgs(args: readonly string[]): ProductReachResult | 
     }
     if (
       (sub === 'clone' || sub === 'init')
-      && matchesGitLongOpt(word, '--template', 5)
+      && matchesLongOpt(word, '--template', 5)
     ) {
       return { reachesProduct: true, reason: `Command overrides git template directory via ${word}.` };
     }
     if (
       (sub === 'push' || sub === 'send-pack' || sub === 'fetch-pack' || sub === 'archive' || sub === 'rebase')
-      && matchesGitLongOpt(word, '--exec', 4)
+      && matchesLongOpt(word, '--exec', 4)
     ) {
       return { reachesProduct: true, reason: `Command executes arbitrary command via git ${sub} ${word}.` };
     }
     if (sub === 'difftool') {
-      if (matchesGitLongOpt(word, '--extcmd', 5)) {
+      if (matchesLongOpt(word, '--extcmd', 5)) {
         return { reachesProduct: true, reason: `Command executes arbitrary command via git difftool ${word}.` };
       }
       if (matchShortValueFlag(word, subArgs[index + 1], 'x', difftoolOtherForX) !== undefined) {
@@ -1869,7 +1891,7 @@ export function checkGitExecArgs(args: readonly string[]): ProductReachResult | 
       if (matchShortValueFlag(word, subArgs[index + 1], 'u', cloneOtherForU) !== undefined) {
         return { reachesProduct: true, reason: 'Command overrides git upload-pack via git clone -u.' };
       }
-      if (word === '-c' || matchesGitLongOpt(word, '--config', 5)) {
+      if (word === '-c' || matchesLongOpt(word, '--config', 5)) {
         const eq = word.indexOf('=');
         if (eq > 0) {
           if (gitConfigPairRuns(word.slice(eq + 1))) {

@@ -2,7 +2,7 @@ import { extname } from 'node:path';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
 import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
-import { editTargetBattery } from './batteries.ts';
+import { DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, editTargetBattery, withBatteryAbortSignal } from './batteries.ts';
 
 /**
  * Fuzzy, whitespace-normalized, regex, AST-symbol, and `@ast-grep/napi` structural edit engine
@@ -267,6 +267,24 @@ function findExactSpans(content: string, find: string, caseSensitive: boolean): 
   return spans;
 }
 
+function detectDominantLineEnding(content: string): '\r\n' | '\n' {
+  let crlfCount = 0;
+  let lfCount = 0;
+  for (let i = 0; i < content.length; i += 1) {
+    if (content[i] === '\n') {
+      if (i > 0 && content[i - 1] === '\r') crlfCount += 1;
+      else lfCount += 1;
+    }
+  }
+  return crlfCount > 0 && crlfCount >= lfCount ? '\r\n' : '\n';
+}
+
+function adaptLineEndings(text: string, eol: '\r\n' | '\n'): string {
+  if (!text.includes('\n')) return text;
+  const normalizedLf = text.replace(/\r\n/g, '\n');
+  return eol === '\r\n' ? normalizedLf.replace(/\n/g, '\r\n') : normalizedLf;
+}
+
 function findWhitespaceNormalizedSpans(content: string, find: string, caseSensitive: boolean): EditMatchSpan[] {
   const needleTokens = find.match(/\S+/g);
   if (!needleTokens || needleTokens.length === 0) return [];
@@ -281,6 +299,13 @@ function findWhitespaceNormalizedSpans(content: string, find: string, caseSensit
       end: m.index + m[0].length,
     });
   }
+  // Preserve leading indentation and trailing line breaks when `find` includes them
+  const leadingHorizMatch = /^[ \t]+/.exec(find);
+  const leadingHorizLen = leadingHorizMatch ? leadingHorizMatch[0].length : 0;
+  const trailingNewlineMatch = /[ \t]*(\r?\n)[ \t]*$/.exec(find);
+  const trailingHorizMatch = trailingNewlineMatch ? null : /[ \t]+$/.exec(find);
+  const trailingHorizLen = trailingHorizMatch ? trailingHorizMatch[0].length : 0;
+
   const spans: EditMatchSpan[] = [];
   let i = 0;
   while (i <= hayTokens.length - normNeedle.length) {
@@ -292,8 +317,39 @@ function findWhitespaceNormalizedSpans(content: string, find: string, caseSensit
       }
     }
     if (ok) {
-      const start = hayTokens[i]!.start;
-      const end = hayTokens[i + normNeedle.length - 1]!.end;
+      let start = hayTokens[i]!.start;
+      let end = hayTokens[i + normNeedle.length - 1]!.end;
+      if (leadingHorizLen > 0) {
+        let p = start;
+        while (p > 0 && (content[p - 1] === ' ' || content[p - 1] === '\t')) {
+          p -= 1;
+        }
+        const atLineStart = p === 0 || content[p - 1] === '\n' || content[p - 1] === '\r';
+        if (atLineStart) {
+          start = p;
+        } else {
+          start = Math.max(p, start - leadingHorizLen);
+        }
+      }
+      if (trailingNewlineMatch) {
+        let e = end;
+        while (e < content.length && (content[e] === ' ' || content[e] === '\t')) {
+          e += 1;
+        }
+        if (content[e] === '\r' && content[e + 1] === '\n') {
+          end = e + 2;
+        } else if (content[e] === '\n') {
+          end = e + 1;
+        }
+      } else if (trailingHorizLen > 0) {
+        let e = end;
+        let consumed = 0;
+        while (e < content.length && consumed < trailingHorizLen && (content[e] === ' ' || content[e] === '\t')) {
+          e += 1;
+          consumed += 1;
+        }
+        end = e;
+      }
       spans.push({ start, end, text: content.slice(start, end) });
       i += normNeedle.length;
     } else {
@@ -1010,6 +1066,7 @@ export async function computeSingleEdit(
     readonly judgmentPort?: JudgmentPort | undefined;
     readonly secretValues?: readonly string[] | undefined;
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+    readonly signal?: AbortSignal | undefined;
   },
 ): Promise<ComputeEditResult> {
   const warnings: string[] = [];
@@ -1104,6 +1161,8 @@ export async function computeSingleEdit(
     return { status: 'applied', updatedContent: applySpansDescending(content, sel.selected, replace), replacements: sel.selected.length, warnings };
   }
 
+  const dominantEol = detectDominantLineEnding(content);
+
   // 4. Primary `exact` / `fuzzy` search
   const primaryRaw =
     mode === 'fuzzy' || !whitespaceSensitive
@@ -1123,13 +1182,46 @@ export async function computeSingleEdit(
   if (primaryHinted.length > 0) {
     const sel = selectOccurrences(primaryHinted, spec.occurrence);
     if (!sel.ok) return { status: sel.status, replacements: 0, warnings, error: sel.error };
+    const effectiveReplace =
+      (mode === 'fuzzy' || !whitespaceSensitive) && dominantEol === '\r\n'
+        ? adaptLineEndings(replace, dominantEol)
+        : replace;
     return {
       status: 'applied',
-      updatedContent: applySpansDescending(content, sel.selected, replace),
+      updatedContent: applySpansDescending(content, sel.selected, effectiveReplace),
       replacements: sel.selected.length,
       warnings,
       ...(mode === 'ast' || mode === 'ast_pattern' ? { usedFallback: 'exact_from_ast' as const } : {}),
     };
+  }
+
+  // 4b. Line-ending-normalized exact pass (preserves exact indentation, trailing newlines, and CRLF/LF file style)
+  if (mode !== 'fuzzy' && whitespaceSensitive && find.includes('\n')) {
+    const adaptedFind = adaptLineEndings(find, dominantEol);
+    if (adaptedFind !== find) {
+      const eolRaw = findExactSpans(content, adaptedFind, caseSensitive);
+      const eolHinted = applyEditHints(content, eolRaw, spec.hints);
+      if (eolRaw.length > 0 && eolHinted.length === 0) {
+        return {
+          status: 'not_found',
+          replacements: 0,
+          warnings,
+          error: `Target matched ${eolRaw.length} time(s) after line-ending normalization, but none satisfied the provided hints.`,
+        };
+      }
+      if (eolHinted.length > 0) {
+        const sel = selectOccurrences(eolHinted, spec.occurrence);
+        if (!sel.ok) return { status: sel.status, replacements: 0, warnings, error: sel.error };
+        const adaptedReplace = adaptLineEndings(replace, dominantEol);
+        return {
+          status: 'applied',
+          updatedContent: applySpansDescending(content, sel.selected, adaptedReplace),
+          replacements: sel.selected.length,
+          warnings,
+          ...(mode === 'ast' || mode === 'ast_pattern' ? { usedFallback: 'exact_from_ast' as const } : {}),
+        };
+      }
+    }
   }
 
   // 5. Exact -> Whitespace-normalized fallback
@@ -1147,10 +1239,11 @@ export async function computeSingleEdit(
     if (wsHinted.length > 0) {
       const sel = selectOccurrences(wsHinted, spec.occurrence);
       if (!sel.ok) return { status: sel.status, replacements: 0, warnings, error: sel.error };
+      const effectiveReplace = dominantEol === '\r\n' ? adaptLineEndings(replace, dominantEol) : replace;
       warnings.push('Exact match failed; used whitespace-normalized match instead.');
       return {
         status: 'applied',
-        updatedContent: applySpansDescending(content, sel.selected, replace),
+        updatedContent: applySpansDescending(content, sel.selected, effectiveReplace),
         replacements: sel.selected.length,
         warnings,
         usedFallback: 'whitespace',
@@ -1160,7 +1253,7 @@ export async function computeSingleEdit(
 
   // 6. Nearest line-bigram windows + System One `editTargetBattery` tie-breaker in `fuzzy` mode
   const windows = nearestWindows(content, find, 5);
-  if (mode === 'fuzzy' && options?.judgmentPort && windows.length > 0) {
+  if (mode === 'fuzzy' && options?.judgmentPort && !options.signal?.aborted && windows.length > 0) {
     // Filter candidate windows through location hints in one batch so `hints.near_line` can disambiguate ties
     let candidateWindows: readonly NearWindowCandidate[];
     if (spec.hints) {
@@ -1185,19 +1278,29 @@ export async function computeSingleEdit(
           const extraSecrets = options.secretValues ?? options.getExtraSecrets?.();
           const redactedFind = redactLocalText(find, extraSecrets);
           const redactedWindow = redactLocalText(windowText, extraSecrets);
-          const run = await editTargetBattery.run(options.judgmentPort, {
-            intent: `Replace target block:\n${redactedFind}`,
-            candidate: redactedWindow,
-            file: spec.path ?? '',
-            lines: `${best.startLine}-${best.endLine}`,
-          });
+          const run = await withBatteryAbortSignal(
+            options.signal,
+            DEFAULT_TOOLS_BATTERY_TIMEOUT_MS,
+            (signal) =>
+              editTargetBattery.run(
+                options.judgmentPort!,
+                {
+                  intent: `Replace target block:\n${redactedFind}`,
+                  candidate: redactedWindow,
+                  file: spec.path ?? '',
+                  lines: `${best.startLine}-${best.endLine}`,
+                },
+                { site: 'tools-core.edit-match.target', signal },
+              ),
+          );
           const reading = run.readings.intended_site;
           if (reading.outcome === 'act' && reading.verdict === 'yes') {
             const span: EditMatchSpan = { start: best.startOffset, end: best.endOffset, text: windowText };
+            const effectiveReplace = dominantEol === '\r\n' ? adaptLineEndings(replace, dominantEol) : replace;
             warnings.push('Exact match failed; used fuzzy line match (content may differ slightly, verify the edit).');
             return {
               status: 'applied',
-              updatedContent: applySpansDescending(content, [span], replace),
+              updatedContent: applySpansDescending(content, [span], effectiveReplace),
               replacements: 1,
               warnings,
               usedFallback: 'fuzzy_line',

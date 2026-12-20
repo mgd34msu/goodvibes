@@ -535,16 +535,19 @@ export function createDarwinCaffeinateSeam(
         maxRestarts: options.maxMonitorRestarts,
         restartBackoffMs: options.monitorRestartBackoffMs,
         timers: options.timers,
-        spawnWatcher: () => spawnMonitor(
-          resolvedLog,
-          darwinSleepWatchArgs(process.pid),
-          {
-            env: options.env,
-            cwd: options.cwd,
-            stdout: 'pipe',
-            stderr: 'ignore',
-          },
-        ),
+        spawnWatcher: () => {
+          const ownerStartSec = Math.max(0, Math.floor(Date.now() / 1000 - process.uptime()));
+          return spawnMonitor(
+            resolvedLog,
+            darwinSleepWatchArgs(process.pid, ownerStartSec),
+            {
+              env: options.env,
+              cwd: options.cwd,
+              stdout: 'pipe',
+              stderr: 'ignore',
+            },
+          );
+        },
         createLineHandler: () => (line: string) => {
           const sleeping = darwinSleepEdgeFromLogLine(line);
           if (sleeping === null) return;

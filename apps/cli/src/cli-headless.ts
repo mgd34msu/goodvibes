@@ -123,10 +123,11 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
     }
   };
   const emitIntakeUnknownError = (msg: string): number => {
+    const safeMsg = redactLocalText(msg);
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
-      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', error: msg })}\n`);
+      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', error: safeMsg })}\n`);
     } else {
-      errOut(`Error: ${sanitizeDisplayText(msg)}\n`);
+      errOut(`Error: ${sanitizeDisplayText(safeMsg)}\n`);
     }
     return exitCodeForStopReason('native-unknown');
   };
@@ -796,30 +797,11 @@ export async function executeHeadlessRun(
     const wildcardDecisions: Array<{ readonly approved: boolean; readonly scope: 'once' | 'session' | 'workspace'; readonly reason?: string | undefined }> = [];
     const trackedChildSessions = new Set<string>();
     const runningChildSessions = new Set<string>();
+    const bufferedChildEnvelopes: EventEnvelope[] = [];
     const childFailures: string[] = [];
     let pendingParentCompletion: { readonly finalContent: string } | null = null;
-
-    // Seed any pre-existing descendant sessions (including multi-level grandchildren on --resume)
-    {
-      const allSessions = client.getState().sessions;
-      let added = true;
-      while (added) {
-        added = false;
-        for (const s of allSessions) {
-          if (
-            !trackedChildSessions.has(s.id)
-            && s.parentSessionId
-            && (s.parentSessionId === sessionId || trackedChildSessions.has(s.parentSessionId))
-          ) {
-            trackedChildSessions.add(s.id);
-            if (s.status === 'running' || s.status === 'waiting_approval' || Boolean(s.activeTurnId)) {
-              runningChildSessions.add(s.id);
-            }
-            added = true;
-          }
-        }
-      }
-    }
+    const isTargetTurnActive = (): boolean =>
+      sendResolved && (!queuedMessageId || targetTurnId !== undefined);
 
     const cancelRunningChildren = async (): Promise<void> => {
       if (runningChildSessions.size === 0) return;
@@ -835,6 +817,7 @@ export async function executeHeadlessRun(
       if (stdinPermRl) { try { stdinPermRl.close(); } catch { /* ignore */ } stdinPermRl = null; }
       process.off('SIGINT', onSignal);
       process.off('SIGTERM', onSignal);
+      process.off('SIGHUP', onSignal);
       unsub();
       unsubState();
       if (intakeMeta && !keepIntakeForRecovery && intakeRecord) {
@@ -1082,10 +1065,10 @@ export async function executeHeadlessRun(
 
     const emitFinalFrame = (payload: Record<string, unknown>): void => {
       const aggregateUsage = getAggregateUsage();
+      const sanitizedPayload = sanitizeStreamJsonObject(payload, false, false);
       if (parsed.output === 'json') {
-        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ...payload, ...(aggregateUsage ? { usage: aggregateUsage } : {}) })}\n`);
+        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ...sanitizedPayload, ...(aggregateUsage ? { usage: aggregateUsage } : {}) })}\n`);
       } else if (parsed.output === 'stream-json') {
-        const sanitizedPayload = sanitizeStreamJsonObject(payload, false, false);
         out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ...sanitizedPayload, ...(aggregateUsage ? { usage: aggregateUsage } : {}) })}\n`);
       }
     };
@@ -1098,6 +1081,7 @@ export async function executeHeadlessRun(
 
     process.on('SIGINT', onSignal);
     process.on('SIGTERM', onSignal);
+    process.on('SIGHUP', onSignal);
 
     const unsubState = client.subscribeState((st) => {
       if (st.connection === 'disconnected' && !settled && !cancelling) {
@@ -1300,8 +1284,32 @@ export async function executeHeadlessRun(
           finish(0);
         };
         if (runningChildSessions.size > 0) {
-          pendingParentCompletion = { finalContent };
-          return;
+          // Reconcile running children against live state and handle any pending child approvals
+          // so we never hang indefinitely on a child already in `waiting_approval` or already settled.
+          const liveSessions = client.getState().sessions;
+          const liveApprovals = client.getState().approvals;
+          for (const cid of [...runningChildSessions]) {
+            const liveChild = liveSessions.find((s) => s.id === cid);
+            if (!liveChild || (liveChild.status !== 'running' && liveChild.status !== 'waiting_approval' && !liveChild.activeTurnId)) {
+              runningChildSessions.delete(cid);
+              continue;
+            }
+            for (const appr of liveApprovals) {
+              if (appr.sessionId === cid && !pendingApprovalIds.has(appr.id)) {
+                handleChildApprovalEvent({
+                  seq: 0,
+                  eventId: `reconcile:${appr.id}`,
+                  ts: appr.createdAt,
+                  sessionId: cid,
+                  event: { type: 'approval.requested', approval: appr },
+                });
+              }
+            }
+          }
+          if (runningChildSessions.size > 0) {
+            pendingParentCompletion = { finalContent };
+            return;
+          }
         }
         settleParentCompletion(finalContent);
       } else if (env.event.type === 'turn.cancelled') {
@@ -1310,7 +1318,7 @@ export async function executeHeadlessRun(
           emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: partialContent });
         });
       } else if (env.event.type === 'turn.failed') {
-        const turnError = env.event.error;
+        const turnError = redactLocalText(env.event.error);
         const stopReason = classifyTurnFailureStopReason(turnError);
         finishAfterCancellingChildren(exitCodeForStopReason(stopReason), () => {
           if (parsed.output === 'json' || parsed.output === 'stream-json') {
@@ -1388,6 +1396,47 @@ export async function executeHeadlessRun(
       finish(0);
     };
 
+    const processChildEnvelope = (env: EventEnvelope): void => {
+      if (settled || cancelling || !isTargetTurnActive()) return;
+      if (
+        env.event.type === 'session.created'
+        && env.event.session.parentSessionId
+        && (env.event.session.parentSessionId === sessionId || trackedChildSessions.has(env.event.session.parentSessionId))
+      ) {
+        trackedChildSessions.add(env.event.session.id);
+        return;
+      }
+      if (!env.sessionId || !trackedChildSessions.has(env.sessionId)) return;
+      if (env.event.type === 'approval.requested' || env.event.type === 'approval.resolved') {
+        handleChildApprovalEvent(env);
+      } else if (env.event.type === 'turn.usage') {
+        const childTurnId = extractEventTurnId(env.event);
+        const agg = recordTurnUsage(env.sessionId, childTurnId, env.event.usage);
+        if (agg.costUsd !== undefined && parsed.maxBudgetUsd !== undefined && agg.costUsd > parsed.maxBudgetUsd) {
+          cancelAndFinish('budget_exceeded', () => {
+            if (parsed.output === 'json' || parsed.output === 'stream-json') {
+              emitFinalFrame({ ok: false, stopReason: 'budget_exceeded', sessionId, error: `Exceeded --max-budget-usd ($${parsed.maxBudgetUsd})` });
+            } else {
+              errOut(`Exceeded --max-budget-usd ($${parsed.maxBudgetUsd}).\n`);
+            }
+          }, true);
+        }
+      } else if (env.event.type === 'turn.started') {
+        runningChildSessions.add(env.sessionId);
+      } else if (env.event.type === 'turn.completed') {
+        runningChildSessions.delete(env.sessionId);
+        maybeFinishAfterChildSettled();
+      } else if (env.event.type === 'turn.cancelled') {
+        runningChildSessions.delete(env.sessionId);
+        childFailures.push(`${env.sessionId}: cancelled`);
+        maybeFinishAfterChildSettled();
+      } else if (env.event.type === 'turn.failed') {
+        runningChildSessions.delete(env.sessionId);
+        childFailures.push(`${env.sessionId}: ${redactLocalText(env.event.error)}`);
+        maybeFinishAfterChildSettled();
+      }
+    };
+
     const unsub = client.subscribeEvents((env: EventEnvelope) => {
       if (settled) return;
       const pluginNotify = parsePluginNotifyEvent(env.event);
@@ -1410,46 +1459,19 @@ export async function executeHeadlessRun(
         }
         return;
       }
-      if (
-        env.event.type === 'session.created'
-        && env.event.session.parentSessionId
-        && (env.event.session.parentSessionId === sessionId || trackedChildSessions.has(env.event.session.parentSessionId))
-      ) {
-        trackedChildSessions.add(env.event.session.id);
-        return;
-      }
-      if (env.sessionId && trackedChildSessions.has(env.sessionId)) {
-        if (env.event.type === 'approval.requested' || env.event.type === 'approval.resolved') {
-          handleChildApprovalEvent(env);
-        } else if (env.event.type === 'turn.usage') {
-          const childTurnId = extractEventTurnId(env.event);
-          const agg = recordTurnUsage(env.sessionId, childTurnId, env.event.usage);
-          if (agg.costUsd !== undefined && parsed.maxBudgetUsd !== undefined && agg.costUsd > parsed.maxBudgetUsd) {
-            cancelAndFinish('budget_exceeded', () => {
-              if (parsed.output === 'json' || parsed.output === 'stream-json') {
-                emitFinalFrame({ ok: false, stopReason: 'budget_exceeded', sessionId, error: `Exceeded --max-budget-usd ($${parsed.maxBudgetUsd})` });
-              } else {
-                errOut(`Exceeded --max-budget-usd ($${parsed.maxBudgetUsd}).\n`);
-              }
-            }, true);
-          }
-        } else if (env.event.type === 'turn.started') {
-          runningChildSessions.add(env.sessionId);
-        } else if (env.event.type === 'turn.completed') {
-          runningChildSessions.delete(env.sessionId);
-          maybeFinishAfterChildSettled();
-        } else if (env.event.type === 'turn.cancelled') {
-          runningChildSessions.delete(env.sessionId);
-          childFailures.push(`${env.sessionId}: cancelled`);
-          maybeFinishAfterChildSettled();
-        } else if (env.event.type === 'turn.failed') {
-          runningChildSessions.delete(env.sessionId);
-          childFailures.push(`${env.sessionId}: ${env.event.error}`);
-          maybeFinishAfterChildSettled();
+      if (env.sessionId !== sessionId) {
+        // Scope child session tracking strictly to turns owned by this run:
+        // buffer while `turn.send` is in flight, and drop completely while our turn is queued.
+        if (!sendResolved) {
+          bufferedChildEnvelopes.push(env);
+          return;
         }
+        if (!isTargetTurnActive()) {
+          return;
+        }
+        processChildEnvelope(env);
         return;
       }
-      if (env.sessionId !== sessionId) return;
       if (!sendResolved) {
         bufferedEnvelopes.push(env);
         return;
@@ -1477,7 +1499,7 @@ export async function executeHeadlessRun(
         );
       } catch (err) {
         if (!isReadOnlyFilesystemError(err)) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const msg = redactLocalText(err instanceof Error ? err.message : String(err));
           if (parsed.output === 'json' || parsed.output === 'stream-json') {
             emitFinalFrame({ ok: false, stopReason: 'native-unknown', sessionId, error: msg });
           } else {
@@ -1501,6 +1523,13 @@ export async function executeHeadlessRun(
         else if (res.queued) queuedMessageId = res.messageId;
         promoteIntakeRecord(res);
         sendResolved = true;
+        if (isTargetTurnActive()) {
+          for (const childEnv of bufferedChildEnvelopes) {
+            if (settled || cancelling) break;
+            processChildEnvelope(childEnv);
+          }
+        }
+        bufferedChildEnvelopes.length = 0;
         for (const env of bufferedEnvelopes) {
           if (settled || cancelling) break;
           processEnvelope(env);
@@ -1509,7 +1538,7 @@ export async function executeHeadlessRun(
       })
       .catch((e: unknown) => {
         if (settled || cancelling) return;
-        const msg = e instanceof Error ? e.message : String(e);
+        const msg = redactLocalText(e instanceof Error ? e.message : String(e));
         // Only downgrade back to `captured` when the daemon explicitly refused `turn.send` via an RPC
         // error while connected and before any turn activity started; NEVER downgrade on disconnect,
         // timeout, signal, or transport error!

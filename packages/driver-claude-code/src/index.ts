@@ -773,10 +773,17 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
           const parsedInput = asRecord(rawInputUnknown);
           const toolInput = parsedInput ?? {};
           const lowerTool = toolName.toLowerCase();
+          const isMcpTool =
+            lowerTool.startsWith('mcp__')
+            || lowerTool.startsWith('mcp:')
+            || lowerTool.startsWith('mcp/');
           const isReadOnly = /^(?:read|glob|grep|ls|find)$/.test(lowerTool);
           const isNetwork = lowerTool === 'websearch' || lowerTool === 'webfetch';
+          const isBuiltinShellTool =
+            !isMcpTool
+            && /^(?:bash|sh|shell|exec|execute|command|terminal|run_command|execute_command|command[_-]?exec(?:ution)?|bash_tool)$/.test(lowerTool);
           const baseRiskClass: 'exec' | 'read' | 'write' | 'network' =
-            lowerTool.includes('bash') || lowerTool.includes('shell') || lowerTool === 'exec'
+            isBuiltinShellTool
               ? 'exec'
               : isNetwork
                 ? 'network'
@@ -807,8 +814,8 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             riskClass,
             kind: (riskClass === 'exec' ? 'command' : (riskClass === 'write' && (targetPaths.length > 0 || carriesWritePayload)) ? 'file-change' : 'tool') as 'command' | 'file-change' | 'tool',
             summary: cmd
-              ? `Claude ${toolName}: ${redactLocalText(cmd).slice(0, 80)}`
-              : `Claude ${toolName}${targetPaths[0] ? ` ${targetPaths[0]}` : ''}`,
+              ? `Claude ${redactLocalText(toolName).slice(0, 60)}: ${redactLocalText(cmd).slice(0, 80)}`
+              : `Claude ${redactLocalText(toolName).slice(0, 60)}${targetPaths[0] ? ` ${redactLocalText(targetPaths[0]).slice(0, 120)}` : ''}`,
             command: cmd,
             ...(targetPaths.length > 0 ? { targetPaths } : {}),
             rawInput: extracted.normalizedRawInput ?? toolInput,

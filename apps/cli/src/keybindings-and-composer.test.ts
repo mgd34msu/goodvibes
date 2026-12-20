@@ -63,7 +63,7 @@ function makeHarnessClient(
 } {
   let state: ClientRuntimeState = { ...initialState };
   const eventListeners = new Set<(env: EventEnvelope) => void>();
-  const stateListeners = new Set<() => void>();
+  const stateListeners = new Set<(st: ClientRuntimeState) => void>();
   const calls: Array<{ readonly method: string; readonly params: unknown }> = [];
 
   const client = {
@@ -72,7 +72,7 @@ function makeHarnessClient(
       eventListeners.add(fn);
       return () => { eventListeners.delete(fn); };
     },
-    subscribeState: (fn: () => void) => {
+    subscribeState: (fn: (st: ClientRuntimeState) => void) => {
       stateListeners.add(fn);
       return () => { stateListeners.delete(fn); };
     },
@@ -94,7 +94,7 @@ function makeHarnessClient(
     },
     updateState: (patch: Partial<ClientRuntimeState>) => {
       state = { ...state, ...patch };
-      for (const fn of stateListeners) fn();
+      for (const fn of stateListeners) fn(state);
     },
     calls,
   };
@@ -254,6 +254,7 @@ describe('keybindings and composer', () => {
 
     // User locally cycles high -> max via Shift+Tab, setting explicitAutonomyOverride
     ctrl!.feedInput('\x1b[Z');
+    await Promise.resolve();
     await Promise.resolve();
     expect(stripAnsi(ctrl!.getLastFrame()!.rows.at(-1) ?? '').toLowerCase()).toContain('max');
 

@@ -895,9 +895,13 @@ export function InfraView(props: {
     sshExecGenRef.current += 1;
     opListGenRef.current += 1;
     opVerifyGenRef.current += 1;
+    // Unconditionally clear in-flight TTS and SSH locks whenever their generation counters
+    // advance on tab switch or reconnect so buttons never wedge permanently disabled (H7).
+    sshRunningRef.current = false;
+    setSshRunning(false);
+    setTtsBusy(false);
     if (tab !== 'voice') {
       stopActiveAudio();
-      setTtsBusy(false);
     }
     if (tab !== 'peers') {
       clearIssuedPeerToken();
@@ -1242,9 +1246,9 @@ export function InfraView(props: {
                           } catch (err) {
                             if (reqGen === sshExecGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                           } finally {
-                            if (reqGen === sshExecGenRef.current) {
+                            if (reqGen === sshExecGenRef.current && isCurrentHost(reqClient, reqHostGen)) {
                               sshRunningRef.current = false;
-                              if (isCurrentHost(reqClient, reqHostGen)) setSshRunning(false);
+                              setSshRunning(false);
                             }
                           }
                         }}
@@ -1296,8 +1300,10 @@ export function InfraView(props: {
                     } catch (err) {
                       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                     } finally {
-                      creatingPeerLinkRef.current = false;
-                      if (isCurrentHost(reqClient, reqHostGen)) setCreatingPeerLink(false);
+                      if (isCurrentHost(reqClient, reqHostGen)) {
+                        creatingPeerLinkRef.current = false;
+                        setCreatingPeerLink(false);
+                      }
                     }
                   }}
                 >

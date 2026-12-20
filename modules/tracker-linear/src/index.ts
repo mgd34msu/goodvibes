@@ -309,7 +309,7 @@ export function createLinearTrackerModule(
         const sid = sessionId?.trim();
         if (!sid || !text) return;
         options?.exposure?.record(sid, 'linear', origin);
-        options?.taintLedger?.recordRead(sid, 'linear', origin, text.slice(0, 32_768));
+        options?.taintLedger?.recordRead(sid, 'linear', origin, text);
       };
       ctx.registerRpc({
         method: 'linear.issues.list',

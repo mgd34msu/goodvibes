@@ -9,7 +9,7 @@ import {
   drainStream,
   extractHarnessApprovalTargets,
   formatHandoffPrefix,
-  isPausedAntigravityCommand,
+  isPausedAntigravityArgv,
   NdjsonLineBuffer,
   redactLocalText,
   resolveHarnessBinary,
@@ -265,12 +265,12 @@ export class AcpAgentDriver implements AgentDriver {
     if (
       !this.options.spawnImpl
       && !this.options.spawnContainedImpl
-      && cmd[0]
-      && isPausedAntigravityCommand(cmd[0], baseEnv, sessionOpts.cwd)
+      && cmd.length > 0
+      && isPausedAntigravityArgv(cmd, baseEnv, sessionOpts.cwd)
     ) {
       throw new AcpHostError(
         'spawn',
-        `Refusing to spawn paused Antigravity binary "${cmd[0]}" via ACP until Google clarifies its Terms of Service and Acceptable Use Policy.`,
+        `Refusing to spawn paused Antigravity command "${cmd.join(' ').slice(0, 120)}" via ACP until Google clarifies its Terms of Service and Acceptable Use Policy.`,
       );
     }
 

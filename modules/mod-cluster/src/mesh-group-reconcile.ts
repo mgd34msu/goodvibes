@@ -27,6 +27,7 @@ import {
 } from './config-replication.ts';
 import { isValidElectionMessage, type ElectionMessage } from './election.ts';
 import {
+  isValidEd25519PublicPem,
   isValidX25519PublicPem,
   secretsMatch,
   signWithIdentity,
@@ -54,9 +55,11 @@ import {
   MAX_AUTHORITY_CHUNKS_PER_TRANSFER,
   MAX_AUTHORITY_REASSEMBLED_BYTES,
   MAX_KEY_EPOCH_JUMP,
+  MAX_NEW_KEYLESS_REVOKED_MEMBERS_PER_DELTA,
   MAX_RETIRED_AUTHORITY_TRANSFERS,
   MAX_REVISION_JUMP,
   RESERVED_MESH_CONTROL_KINDS,
+  RETIRED_AUTHORITY_TRANSFER_TTL_MS,
   type InboundAuthAttempt,
   type InboundAuthDecision,
   type OutboundAuthAttempt,
@@ -64,6 +67,9 @@ import {
   type PersistedGroupMaterial,
 } from './mesh-types.ts';
 import {
+  computeActiveAudienceDigest,
+  computeAudienceDigestFromMap,
+  computeRevokedMembersDigest,
   digestAgreementPublicPem,
   findUnexpectedOwnProperty,
   fingerprintJoinKey,
@@ -77,6 +83,7 @@ interface PendingAuthorityChunkTransfer {
   readonly groupId: string;
   readonly total: number;
   readonly sha256: string;
+  readonly issuedAt: number;
   readonly createdAt: number;
   readonly chunks: Map<number, Buffer>;
   totalBytes: number;
@@ -106,14 +113,23 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     this.retiredAuthorityTransfers.set(transferKey, now);
   }
   protected verifyInboundPeerAuth(attempt: InboundAuthAttempt): InboundAuthDecision {
-    if (this.disposed) {
+    if (this.disposed || this.isGroupTransitionInFlight()) {
       return { authenticated: false, consumed: true };
     }
     if (!this.material || !this.authority) {
       let isMeshAuth = false;
       try {
-        const parsed = JSON.parse(attempt.raw) as { kind?: unknown } | null;
-        isMeshAuth = Boolean(parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.kind === 'mesh.auth');
+        const parsed = JSON.parse(attempt.raw) as Record<string, unknown> | null;
+        isMeshAuth = Boolean(
+          parsed &&
+            typeof parsed === 'object' &&
+            !Array.isArray(parsed) &&
+            parsed.kind === 'mesh.auth' &&
+            findUnexpectedOwnProperty(parsed, ALLOWED_MESH_AUTH_FRAME_KEYS) === null &&
+            typeof parsed.groupId === 'string' &&
+            typeof parsed.nodeId === 'string' &&
+            typeof parsed.signature === 'string',
+        );
       } catch {
         isMeshAuth = false;
       }
@@ -121,7 +137,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
         this.rejectedFrames += 1;
         this.lastRejectionReason = 'Rejected mesh.auth while not in a cluster group';
       }
-      return { authenticated: false, consumed: isMeshAuth, deferClose: true };
+      return { authenticated: false, consumed: isMeshAuth, deferClose: isMeshAuth };
     }
     if (this.isMemberRevoked(this.nodeId)) {
       this.rejectedFrames += 1;
@@ -151,8 +167,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     if (
       typeof frame.groupId !== 'string' ||
       frame.groupId !== this.material.groupId ||
-      typeof frame.nodeId !== 'string' ||
-      frame.nodeId.length === 0 ||
+      !isValidTransportPeerId(frame.nodeId) ||
       frame.nodeId === this.nodeId ||
       typeof frame.challenge !== 'string' ||
       !secretsMatch(frame.challenge, attempt.challenge) ||
@@ -265,7 +280,13 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
   }
 
   protected verifyOutboundPeerAuth(attempt: OutboundAuthAttempt): OutboundAuthDecision {
-    if (this.disposed || !this.material || !this.authority || this.isMemberRevoked(this.nodeId)) {
+    if (
+      this.disposed ||
+      this.isGroupTransitionInFlight() ||
+      !this.material ||
+      !this.authority ||
+      this.isMemberRevoked(this.nodeId)
+    ) {
       return { authenticated: false, consumed: true };
     }
     let parsed: unknown;
@@ -366,6 +387,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
   protected handlePeerAuthenticated(peerId: string): void {
     if (
       this.disposed ||
+      this.isGroupTransitionInFlight() ||
       !this.transport ||
       !this.material ||
       !this.authority ||
@@ -430,69 +452,124 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     }
 
     const recipients = epochEntry.state.recipientNodeIds;
-    if (!Array.isArray(recipients) || recipients.length === 0) {
-      return true;
-    }
-    for (const recipient of recipients) {
-      if (typeof recipient !== 'string' || recipient.length === 0 || isPrototypeAuthorityKey(recipient)) {
-        return true;
-      }
-      if (isLogicalMemberRevoked(doc, recipient)) {
-        return true;
-      }
-    }
-
     const rawDigests = epochEntry.state.recipientAgreementKeyDigests;
-    if (typeof rawDigests !== 'object' || rawDigests === null || Array.isArray(rawDigests)) {
+    const rawAudienceDigest = epochEntry.state.recipientAudienceDigest;
+
+    if (recipients !== undefined || rawDigests !== undefined) {
+      if (!Array.isArray(recipients) || recipients.length === 0) {
+        return true;
+      }
+      for (const recipient of recipients) {
+        if (typeof recipient !== 'string' || recipient.length === 0 || isPrototypeAuthorityKey(recipient)) {
+          return true;
+        }
+        if (isLogicalMemberRevoked(doc, recipient)) {
+          return true;
+        }
+      }
+
+      if (typeof rawDigests !== 'object' || rawDigests === null || Array.isArray(rawDigests)) {
+        return true;
+      }
+      const digestRecord = rawDigests as Record<string, unknown>;
+      const verifiedDigests: Record<string, string> = {};
+      let checkedCount = 0;
+      for (const [nodeId, recordedDigest] of Object.entries(digestRecord)) {
+        if (isPrototypeAuthorityKey(nodeId)) {
+          return true;
+        }
+        checkedCount += 1;
+        if (typeof recordedDigest !== 'string' || recordedDigest.length === 0) {
+          return true;
+        }
+        const activeSlot = selectAuthoritativeMemberSlot(doc, nodeId);
+        if (!activeSlot || typeof activeSlot.state.agreementPublicPem !== 'string') {
+          return true;
+        }
+        if (digestAgreementPublicPem(activeSlot.state.agreementPublicPem) !== recordedDigest) {
+          return true;
+        }
+        Object.defineProperty(verifiedDigests, nodeId, {
+          value: recordedDigest,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      if (checkedCount === 0) {
+        return true;
+      }
+      for (const recipient of recipients) {
+        if (!Object.prototype.hasOwnProperty.call(digestRecord, recipient)) {
+          return true;
+        }
+      }
+      for (const peerId of rotatedActivePeerIds) {
+        if (isPrototypeAuthorityKey(peerId) || !Object.prototype.hasOwnProperty.call(digestRecord, peerId)) {
+          return true;
+        }
+      }
+      if (rawAudienceDigest !== undefined) {
+        if (
+          typeof rawAudienceDigest !== 'string' ||
+          rawAudienceDigest.length === 0 ||
+          !secretsMatch(rawAudienceDigest, computeAudienceDigestFromMap(verifiedDigests))
+        ) {
+          return true;
+        }
+      }
+    } else if (typeof rawAudienceDigest === 'string' && rawAudienceDigest.length > 0) {
+      const expectedAudienceDigest = computeActiveAudienceDigest(this.listActiveAgreementMembersFrom(doc));
+      if (!secretsMatch(rawAudienceDigest, expectedAudienceDigest)) {
+        return true;
+      }
+    } else {
       return true;
     }
-    const digestRecord = rawDigests as Record<string, unknown>;
-    let checkedCount = 0;
-    for (const [nodeId, recordedDigest] of Object.entries(digestRecord)) {
-      if (isPrototypeAuthorityKey(nodeId)) {
-        return true;
-      }
-      checkedCount += 1;
-      if (typeof recordedDigest !== 'string' || recordedDigest.length === 0) {
-        return true;
-      }
-      const activeSlot = selectAuthoritativeMemberSlot(doc, nodeId);
-      if (!activeSlot || typeof activeSlot.state.agreementPublicPem !== 'string') {
-        return true;
-      }
-      if (digestAgreementPublicPem(activeSlot.state.agreementPublicPem) !== recordedDigest) {
-        return true;
-      }
-    }
-    if (checkedCount === 0) {
-      return true;
-    }
-    for (const recipient of recipients) {
-      if (!Object.prototype.hasOwnProperty.call(digestRecord, recipient)) {
-        return true;
-      }
-    }
 
-    for (const peerId of rotatedActivePeerIds) {
-      if (isPrototypeAuthorityKey(peerId) || !Object.prototype.hasOwnProperty.call(digestRecord, peerId)) {
-        return true;
-      }
-    }
-
+    const expectedRevokedIds = this.listRevokedMemberSlotIds(doc);
+    const recordedRevokedDigest = epochEntry.state.knownRevokedMembersDigest;
     const knownRevoked = epochEntry.state.knownRevokedMemberIds;
-    if (!Array.isArray(knownRevoked)) {
-      return true;
-    }
-    const knownSet = new Set<string>();
-    for (const id of knownRevoked) {
-      if (typeof id !== 'string' || id.length === 0) {
+    if (recordedRevokedDigest !== undefined) {
+      if (
+        typeof recordedRevokedDigest !== 'string' ||
+        recordedRevokedDigest.length === 0 ||
+        !secretsMatch(recordedRevokedDigest, computeRevokedMembersDigest(expectedRevokedIds))
+      ) {
         return true;
       }
-      knownSet.add(id);
-    }
-    for (const revokedSlotId of this.listRevokedMemberSlotIds(doc)) {
-      if (!knownSet.has(revokedSlotId)) {
+      if (knownRevoked !== undefined) {
+        if (!Array.isArray(knownRevoked)) {
+          return true;
+        }
+        const knownSet = new Set<string>();
+        for (const id of knownRevoked) {
+          if (typeof id !== 'string' || id.length === 0) {
+            return true;
+          }
+          knownSet.add(id);
+        }
+        for (const revokedSlotId of expectedRevokedIds) {
+          if (!knownSet.has(revokedSlotId)) {
+            return true;
+          }
+        }
+      }
+    } else {
+      if (!Array.isArray(knownRevoked)) {
         return true;
+      }
+      const knownSet = new Set<string>();
+      for (const id of knownRevoked) {
+        if (typeof id !== 'string' || id.length === 0) {
+          return true;
+        }
+        knownSet.add(id);
+      }
+      for (const revokedSlotId of expectedRevokedIds) {
+        if (!knownSet.has(revokedSlotId)) {
+          return true;
+        }
       }
     }
 
@@ -522,6 +599,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
   /** Apply an identity-class signed authority delta directly (works even across missed symmetric key rotations!). */
   applySignedAuthorityDelta(delta: SignedAuthorityDelta): { readonly ok: boolean; readonly reason?: string | undefined } {
     if (this.disposed) return { ok: false, reason: 'Cluster group runtime is disposed' };
+    if (this.isGroupTransitionInFlight()) return { ok: false, reason: 'Cluster group transition is in flight' };
     if (!this.material || !this.authority) return { ok: false, reason: 'Not in a cluster group' };
     if (!delta || typeof delta !== 'object' || Array.isArray(delta) || typeof delta.senderNodeId !== 'string' || !delta.senderNodeId) {
       this.rejectedFrames += 1;
@@ -574,6 +652,28 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     const authorityChanged = authorityDigest(res.doc) !== authorityDigest(this.authority);
     const currentLocalGen = this.keyring.getCurrentGeneration();
     if (!selfRevoked) {
+      // Cap brand-new keyless synthetic revoked `member` tombstones introduced in a single inbound delta
+      // to prevent single-frame tombstone flooding (legitimate offline catch-up of previously admitted members
+      // retains valid Ed25519+X25519 public keys on the revoked entry).
+      let newKeylessRevokedMembers = 0;
+      for (const entry of delta.entries) {
+        if (entry.kind !== 'member' || entry.revoked === undefined) continue;
+        const entryKey = authorityEntryKey('member', entry.id);
+        if (Object.prototype.hasOwnProperty.call(this.authority.entries, entryKey)) continue;
+        const hasValidKeys =
+          typeof entry.state.identityPublicPem === 'string' &&
+          isValidEd25519PublicPem(entry.state.identityPublicPem) &&
+          typeof entry.state.agreementPublicPem === 'string' &&
+          isValidX25519PublicPem(entry.state.agreementPublicPem);
+        if (!hasValidKeys) {
+          newKeylessRevokedMembers += 1;
+          if (newKeylessRevokedMembers > MAX_NEW_KEYLESS_REVOKED_MEMBERS_PER_DELTA) {
+            this.rejectedFrames += 1;
+            this.lastRejectionReason = `Authority delta exceeds MAX_NEW_KEYLESS_REVOKED_MEMBERS_PER_DELTA (${MAX_NEW_KEYLESS_REVOKED_MEMBERS_PER_DELTA})`;
+            return { ok: false, reason: this.lastRejectionReason };
+          }
+        }
+      }
       // Bound forward revision jumps across all authority entries (cleartext + unsealed sensitive)
       // to prevent a compromised member from saturating revision space at Number.MAX_SAFE_INTEGER.
       for (const [entryKey, mergedEntry] of Object.entries(res.doc.entries)) {
@@ -1138,7 +1238,15 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
   }
 
   protected flushHeldEdits(): void {
-    if (this.heldEdits.size === 0 || this.disposed || !this.synced || this.isMemberRevoked(this.nodeId)) return;
+    if (
+      this.heldEdits.size === 0 ||
+      this.disposed ||
+      this.isGroupTransitionInFlight() ||
+      !this.synced ||
+      this.isMemberRevoked(this.nodeId)
+    ) {
+      return;
+    }
     const initialEpoch = this.groupSessionEpoch;
     const pending = [...this.heldEdits.entries()];
     const stagedHeld = new Map(this.heldEdits);
@@ -1249,8 +1357,13 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     }
   }
 
-  private handleIncomingAuthorityChunk(frame: Record<string, unknown>): void {
-    if (!this.material || !this.authority) return;
+  private handleIncomingAuthorityChunk(fromPeerId: string, frame: Record<string, unknown>): void {
+    if (!this.material || !this.authority || this.isGroupTransitionInFlight()) return;
+    if (!isValidTransportPeerId(fromPeerId) || fromPeerId === this.nodeId) {
+      this.rejectedFrames += 1;
+      this.lastRejectionReason = `Rejected authority.signed.chunk with invalid transport peer identity "${String(fromPeerId)}"`;
+      return;
+    }
     const unexpectedKey = findUnexpectedOwnProperty(frame, ALLOWED_AUTHORITY_SIGNED_CHUNK_FRAME_KEYS);
     if (unexpectedKey !== null) {
       this.rejectedFrames += 1;
@@ -1264,7 +1377,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       typeof frame.groupId !== 'string' ||
       frame.groupId !== this.material.groupId ||
       typeof frame.senderNodeId !== 'string' ||
-      frame.senderNodeId.length === 0 ||
+      !isValidTransportPeerId(frame.senderNodeId) ||
       frame.senderNodeId === this.nodeId ||
       typeof frame.index !== 'number' ||
       !Number.isSafeInteger(frame.index) ||
@@ -1277,12 +1390,31 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       typeof frame.sha256 !== 'string' ||
       frame.sha256.length < 16 ||
       frame.sha256.length > 128 ||
+      typeof frame.issuedAt !== 'number' ||
+      !Number.isSafeInteger(frame.issuedAt) ||
+      frame.issuedAt < 0 ||
       typeof frame.dataBase64Url !== 'string' ||
       typeof frame.signature !== 'string' ||
       frame.signature.length === 0
     ) {
       this.rejectedFrames += 1;
       this.lastRejectionReason = 'Malformed authority.signed.chunk frame';
+      return;
+    }
+    if (frame.senderNodeId !== fromPeerId) {
+      this.rejectedFrames += 1;
+      this.lastRejectionReason = `authority.signed.chunk senderNodeId "${frame.senderNodeId}" does not match transport peer "${fromPeerId}"`;
+      return;
+    }
+    const now = this.clock.now();
+    if (Math.abs(now - frame.issuedAt) > MAX_DATAGRAM_SKEW_MS) {
+      this.rejectedFrames += 1;
+      this.lastRejectionReason = 'authority.signed.chunk issuedAt outside allowed clock skew';
+      return;
+    }
+    if (this.authorityCompactionHorizonMs > 0 && frame.issuedAt <= this.authorityCompactionHorizonMs) {
+      this.rejectedFrames += 1;
+      this.lastRejectionReason = 'authority.signed.chunk predates local compaction horizon';
       return;
     }
     const senderEntry = this.findActiveMemberEntry(frame.senderNodeId);
@@ -1306,6 +1438,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       index: frame.index,
       total: frame.total,
       sha256: frame.sha256,
+      issuedAt: frame.issuedAt,
       dataBase64Url: frame.dataBase64Url,
     };
     if (!verifyWithIdentity(senderPub, canonicalJson(unsignedChunk), frame.signature)) {
@@ -1319,14 +1452,16 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       this.lastRejectionReason = 'Oversized authority.signed.chunk payload';
       return;
     }
-    const now = this.clock.now();
     for (const [key, xfer] of this.authorityChunkTransfers.entries()) {
       if (now - xfer.createdAt > AUTHORITY_CHUNK_TTL_MS || now < xfer.createdAt - MAX_DATAGRAM_SKEW_MS) {
         this.authorityChunkTransfers.delete(key);
       }
     }
     for (const [key, retiredAt] of this.retiredAuthorityTransfers.entries()) {
-      if (now - retiredAt > AUTHORITY_CHUNK_TTL_MS || now < retiredAt - MAX_DATAGRAM_SKEW_MS) {
+      if (
+        now - retiredAt > RETIRED_AUTHORITY_TRANSFER_TTL_MS ||
+        now < retiredAt - MAX_DATAGRAM_SKEW_MS
+      ) {
         this.retiredAuthorityTransfers.delete(key);
       }
     }
@@ -1359,12 +1494,17 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
         groupId: frame.groupId,
         total: frame.total,
         sha256: frame.sha256,
+        issuedAt: frame.issuedAt,
         createdAt: now,
         chunks: new Map<number, Buffer>(),
         totalBytes: 0,
       };
       this.authorityChunkTransfers.set(transferKey, transfer);
-    } else if (transfer.total !== frame.total || !secretsMatch(transfer.sha256, frame.sha256)) {
+    } else if (
+      transfer.total !== frame.total ||
+      transfer.issuedAt !== frame.issuedAt ||
+      !secretsMatch(transfer.sha256, frame.sha256)
+    ) {
       this.retireAuthorityTransfer(transferKey, now);
       this.rejectedFrames += 1;
       this.lastRejectionReason = 'Conflicting metadata on authority.signed.chunk transfer';
@@ -1440,7 +1580,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
   }
 
   protected handleIncomingRaw(fromPeerId: string, raw: string): void {
-    if (this.disposed) return;
+    if (this.disposed || this.isGroupTransitionInFlight()) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
@@ -1559,7 +1699,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       !isEncryptedEnvelopeShape &&
       (parsed as Record<string, unknown>).kind === 'authority.signed.chunk'
     ) {
-      this.handleIncomingAuthorityChunk(parsed as Record<string, unknown>);
+      this.handleIncomingAuthorityChunk(fromPeerId, parsed as Record<string, unknown>);
       return;
     }
 

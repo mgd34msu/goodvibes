@@ -34,7 +34,6 @@ import {
   type ContextEditEntry,
   type NativeDriverSession,
 } from '@goodvibes/driver-native';
-import type { SessionEngine } from '@goodvibes/kernel';
 import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
   assertWithinWorkspace,
@@ -205,9 +204,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const safeWorktreePath = p.worktreePath !== undefined
         ? resolveSessionWorktreePath(p.projectId, p.worktreePath)
         : undefined;
+      const safeTitle = p.title !== undefined
+        ? redactLocalText(p.title, secretValuesProvider())
+        : undefined;
       await runPreSessionHooks({
         projectId: p.projectId,
-        title: p.title ?? 'New session',
+        title: safeTitle ?? 'New session',
         cwd: safeWorktreePath ?? project.path,
         ...(p.driverId !== undefined ? { driverId: p.driverId } : {}),
         ...(p.model !== undefined ? { model: p.model } : {}),
@@ -216,7 +218,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const created = engine.createSession({
         projectId: p.projectId,
         ...(p.parentSessionId !== undefined ? { parentSessionId: p.parentSessionId } : {}),
-        ...(p.title !== undefined ? { title: p.title } : {}),
+        ...(safeTitle !== undefined ? { title: safeTitle } : {}),
         ...(p.driverId !== undefined ? { driverId: p.driverId } : {}),
         ...(p.model !== undefined ? { model: p.model } : {}),
         ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
@@ -284,50 +286,63 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       replace: z.boolean().optional(),
       clear: z.boolean().optional(),
     }),
-    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
-      assertSessionScope(p.sessionId);
-      if (
-        !p.clear
-        && p.permissionMode !== undefined
-        && p.autonomyLevel !== undefined
-        && autonomyLevelToPermissionMode(p.autonomyLevel) !== p.permissionMode
-      ) {
-        throw new Error(
-          `Conflicting session override: permissionMode="${p.permissionMode}" does not match autonomyLevel="${p.autonomyLevel}"`,
-        );
+    handler: async (p) => {
+      let evictedDriver: { readonly session: { stop: () => Promise<void> } } | undefined;
+      const result = await withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+        assertSessionScope(p.sessionId);
+        const existing = sink.getSession(p.sessionId);
+        if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
+        if (existing.status === 'closed') {
+          throw new Error(`Session "${p.sessionId}" is closed and cannot modify overrides`);
+        }
+        if (
+          !p.clear
+          && p.permissionMode !== undefined
+          && p.autonomyLevel !== undefined
+          && autonomyLevelToPermissionMode(p.autonomyLevel) !== p.permissionMode
+        ) {
+          throw new Error(
+            `Conflicting session override: permissionMode="${p.permissionMode}" does not match autonomyLevel="${p.autonomyLevel}"`,
+          );
+        }
+        const previous = engine.getSessionOverrides(p.sessionId);
+        if (p.clear) {
+          engine.setSessionOverrides(p.sessionId, undefined);
+        } else {
+          const base = p.replace ? {} : (previous ?? {});
+          const effectiveMode = p.permissionMode !== undefined
+            ? policy.clampPermissionMode(p.permissionMode)
+            : p.autonomyLevel !== undefined
+              ? policy.clampPermissionMode(autonomyLevelToPermissionMode(p.autonomyLevel))
+              : undefined;
+          const effectiveAutonomy = p.autonomyLevel !== undefined
+            ? policy.clampAutonomyLevel(p.autonomyLevel)
+            : p.permissionMode !== undefined
+              ? policy.clampAutonomyLevel(permissionModeToAutonomyLevel(p.permissionMode))
+              : undefined;
+          const next = {
+            ...base,
+            ...(effectiveMode !== undefined ? { permissionMode: effectiveMode } : {}),
+            ...(effectiveAutonomy !== undefined ? { autonomyLevel: effectiveAutonomy } : {}),
+            ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
+            ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
+          };
+          engine.setSessionOverrides(p.sessionId, Object.keys(next).length > 0 ? next : undefined);
+        }
+        // Evict any cached DriverSession synchronously inside the lock, then await slow stop() outside
+        // the lock so concurrent `turn.send` calls see the persisted overrides immediately without deadlocking.
+        const active = activeDriverSessions.get(p.sessionId);
+        if (active) {
+          activeDriverSessions.delete(p.sessionId);
+          evictedDriver = active;
+        }
+        return { ok: true, previous: previous ?? null };
+      });
+      if (evictedDriver) {
+        await evictedDriver.session.stop().catch(() => {});
       }
-      const previous = engine.getSessionOverrides(p.sessionId);
-      if (p.clear) {
-        engine.setSessionOverrides(p.sessionId, undefined);
-      } else {
-        const base = p.replace ? {} : (previous ?? {});
-        const effectiveMode = p.permissionMode !== undefined
-          ? policy.clampPermissionMode(p.permissionMode)
-          : p.autonomyLevel !== undefined
-            ? policy.clampPermissionMode(autonomyLevelToPermissionMode(p.autonomyLevel))
-            : undefined;
-        const effectiveAutonomy = p.autonomyLevel !== undefined
-          ? policy.clampAutonomyLevel(p.autonomyLevel)
-          : p.permissionMode !== undefined
-            ? policy.clampAutonomyLevel(permissionModeToAutonomyLevel(p.permissionMode))
-            : undefined;
-        const next = {
-          ...base,
-          ...(effectiveMode !== undefined ? { permissionMode: effectiveMode } : {}),
-          ...(effectiveAutonomy !== undefined ? { autonomyLevel: effectiveAutonomy } : {}),
-          ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
-          ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
-        };
-        engine.setSessionOverrides(p.sessionId, Object.keys(next).length > 0 ? next : undefined);
-      }
-      // Evict any cached DriverSession so override changes take effect immediately AND never leak past clear/restore
-      const active = activeDriverSessions.get(p.sessionId);
-      if (active) {
-        activeDriverSessions.delete(p.sessionId);
-        await active.session.stop().catch(() => {});
-      }
-      return { ok: true, previous: previous ?? null };
-    }),
+      return result;
+    },
   });
 
   ctx.registerRpc({
@@ -344,12 +359,25 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }),
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
+      const existing = sink.getSession(p.sessionId);
+      if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
+      if (existing.status === 'closed') {
+        throw new Error(`Session "${p.sessionId}" is closed and cannot be updated`);
+      }
       const caller = requestPrincipalStorage.getStore();
       if (p.worktreePath !== undefined && caller?.sessionId !== undefined) {
         throw new Error(`Forbidden: continuation token scoped to session "${caller.sessionId}" cannot mutate session worktreePath`);
       }
       if (p.worktreePath !== undefined && caller?.kind === 'device' && caller.peerCeiling !== undefined) {
         throw new Error('Forbidden: peer links cannot set a custom worktreePath');
+      }
+      if (
+        (p.worktreePath !== undefined || p.driverId !== undefined || p.model !== undefined)
+        && (existing.status !== 'idle' || Boolean(existing.activeTurnId))
+      ) {
+        throw new Error(
+          `Cannot mutate worktreePath, driverId, or model while session "${p.sessionId}" has an active turn (status: "${existing.status}")`,
+        );
       }
       if (p.driverId === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
         throw new Error(ANTIGRAVITY_TESTING_NOTE);
@@ -359,12 +387,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       let safeWorktreePath: string | undefined;
       if (p.worktreePath !== undefined) {
-        const existing = sink.getSession(p.sessionId);
-        if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
         safeWorktreePath = resolveSessionWorktreePath(existing.projectId, p.worktreePath);
       }
+      const safeTitle = p.title !== undefined
+        ? redactLocalText(p.title, secretValuesProvider())
+        : undefined;
       const updated = engine.updateSession(p.sessionId, {
         ...p,
+        ...(safeTitle !== undefined ? { title: safeTitle } : {}),
         ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
       });
       if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
@@ -431,15 +461,21 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertSessionScope(p.sessionId);
       const source = sink.getSession(p.sessionId);
       if (!source) throw new Error(`Session not found: ${p.sessionId}`);
+      const safeForkTitle = p.title !== undefined
+        ? redactLocalText(p.title, secretValuesProvider())
+        : undefined;
       await runPreSessionHooks({
         projectId: source.projectId,
-        title: p.title ?? `${source.title} (fork)`,
+        title: safeForkTitle ?? redactLocalText(`${source.title} (fork)`, secretValuesProvider()),
         cwd: resolveSessionCwd(p.sessionId),
         driverId: source.driverId,
         ...(source.model !== undefined ? { model: source.model } : {}),
         source: 'fork',
       });
-      const forked = engine.forkSession(p.sessionId, { title: p.title, upToMessageId: p.upToMessageId });
+      const forked = engine.forkSession(p.sessionId, {
+        ...(safeForkTitle !== undefined ? { title: safeForkTitle } : {}),
+        ...(p.upToMessageId !== undefined ? { upToMessageId: p.upToMessageId } : {}),
+      });
       exposure.inherit(p.sessionId, forked.id);
       policy.taintLedger.inherit(p.sessionId, forked.id);
       if (daemon.isPeerExposed(p.sessionId)) {
@@ -713,20 +749,29 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             } catch {
               continue;
             }
-            const decision = await policy.evaluate({
+            const evalInput = {
               sessionId: p.sessionId,
               workspaceRoot: sessionCwd,
-              toolName: 'read_file',
-              riskClass: 'read',
+              riskClass: 'read' as const,
               summary: `Expand @${rawRel} mention in prompt`,
               targetPaths: [rawRel, containedFull],
               rawInput: { path: rawRel },
               goodvibesHomes: [dataDir],
               mode: effectiveMode,
               ...(sessionOv?.turnInputParty ? { turnInputParty: sessionOv.turnInputParty } : {}),
+            };
+            const readDecision = await policy.evaluate({
+              ...evalInput,
+              toolName: 'read',
             });
-            if (decision.action === 'allow') {
-              allowedAtPaths.add(rawRel);
+            if (readDecision.action === 'allow') {
+              const legacyReadFileDecision = await policy.evaluate({
+                ...evalInput,
+                toolName: 'read_file',
+              });
+              if (legacyReadFileDecision.action === 'allow') {
+                allowedAtPaths.add(rawRel);
+              }
             }
           }
           if (allowedAtPaths.size > 0) {
@@ -817,7 +862,21 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         )
       ) {
         activeDriverSessions.delete(p.sessionId);
-        let res: ReturnType<SessionEngine['steerMessage']>;
+        if (session.status === 'idle') {
+          await ds.session.stop().catch(() => {});
+          if (live.daemonStopped || sink.isClosed()) {
+            throw new Error('Daemon shutting down');
+          }
+          const liveAfterStop = sink.getSession(p.sessionId);
+          if (!liveAfterStop) throw new Error(`Session not found: ${p.sessionId}`);
+          if (liveAfterStop.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+          if (pausedFleetSessions.has(p.sessionId)) {
+            throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
+          }
+          const res = engine.steerMessage(p.sessionId, safeContent, p.attachments);
+          return { steeredInPlace: false, ...res };
+        }
+        let res: ReturnType<typeof engine.steerMessage>;
         try {
           res = engine.steerMessage(p.sessionId, safeContent, p.attachments);
         } catch (err) {
@@ -967,8 +1026,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }),
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
+      const approval = sink.getApproval(p.approvalId);
       if (caller?.sessionId) {
-        const approval = sink.getApproval(p.approvalId);
         if (!approval || approval.sessionId !== caller.sessionId) {
           throw new Error(
             `Forbidden: continuation token is scoped to session "${caller.sessionId}" and cannot resolve approval "${p.approvalId}"`,
@@ -980,10 +1039,24 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           );
         }
       }
-      engine.resolveApproval(p.approvalId, p.approved, {
+      if (!approval) {
+        throw new Error(`Approval not found: ${p.approvalId}`);
+      }
+      if (p.sessionId !== undefined && p.sessionId.trim() !== approval.sessionId) {
+        throw new Error(
+          `Forbidden: approval "${p.approvalId}" belongs to session "${approval.sessionId}", not "${p.sessionId.trim()}"`,
+        );
+      }
+      if (approval.status !== 'pending') {
+        throw new Error(`Approval "${p.approvalId}" is not pending (status: ${approval.status})`);
+      }
+      const resolved = engine.resolveApproval(p.approvalId, p.approved, {
         ...(p.scope !== undefined ? { scope: p.scope } : {}),
         ...(p.reason !== undefined ? { reason: p.reason } : {}),
       });
+      if (!resolved) {
+        throw new Error(`Approval "${p.approvalId}" could not be resolved (not pending)`);
+      }
       return { ok: true };
     },
   });
@@ -1191,6 +1264,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           summary: `Manual compaction requested (${stored.length} messages)`,
           input: { strategy: 'manual', trigger: 'manual', messageCount: stored.length },
           eventPath: 'pre:compact:manual',
+          signal: daemon.daemonShutdownAbort.signal,
         });
         if (!preRes.allowed) {
           throw new Error(
@@ -1567,6 +1641,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
               ...(snapshotId ? { snapshotId } : {}),
             },
             eventPath: 'post:compact:manual',
+            signal: daemon.daemonShutdownAbort.signal,
           }).catch(() => {});
         }
         await pluginHost.runHooks('post-compact', {

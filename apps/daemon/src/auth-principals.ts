@@ -1,8 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { networkInterfaces } from 'node:os';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { homedir, networkInterfaces, userInfo } from 'node:os';
+import { basename, isAbsolute, relative, resolve } from 'node:path';
 import {
   PermissionModeSchema,
   type EventDomain,
@@ -22,6 +22,7 @@ import {
   type RemoteAccessService,
 } from '@goodvibes/mod-remote-access';
 import type { PolicyGate } from '@goodvibes/policy';
+import { redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
 import {
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
@@ -452,8 +453,35 @@ export function isPeerPrincipal(principal: AuthPrincipal | undefined): boolean {
   return principal?.kind === 'device' && principal.peerCeiling !== undefined;
 }
 
+export function isRestrictedDevicePrincipal(principal: AuthPrincipal | undefined): boolean {
+  return Boolean(
+    principal?.kind === 'device'
+    && (principal.peerCeiling !== undefined || !principal.scopes.includes('admin')),
+  );
+}
+
 export function isSessionScopedPrincipal(principal: AuthPrincipal | undefined): boolean {
   return Boolean(principal?.sessionId);
+}
+
+const principalRedactionProviders = new WeakMap<AuthPrincipal, () => ExportRedactionContext>();
+
+export function buildDefaultExportRedactionContext(
+  overrides?: Partial<ExportRedactionContext>,
+): ExportRedactionContext {
+  let currentUser: string | undefined;
+  try {
+    currentUser = userInfo().username;
+  } catch {
+    /* ignore */
+  }
+  const effectiveUser = overrides?.userName ?? currentUser;
+  return {
+    homeDirectory: overrides?.homeDirectory ?? homedir(),
+    ...(effectiveUser ? { userName: effectiveUser } : {}),
+    ...(overrides?.secretValues ? { secretValues: overrides.secretValues } : {}),
+    ...(overrides?.profileValues ? { profileValues: overrides.profileValues } : {}),
+  };
 }
 
 export interface SessionScopeLookup {
@@ -656,12 +684,30 @@ export function authorizePrincipalSessionScope(
   params: unknown,
   lookup?: SessionScopeLookup,
 ): string | null {
-  const scopedSessionId = principal?.sessionId;
-  if (!scopedSessionId) return null;
   const paramsObj =
     params && typeof params === 'object' && !Array.isArray(params)
       ? (params as Record<string, unknown>)
       : undefined;
+
+  // Enforce caller-supplied `sessionId` binding on `approval.resolve` BEFORE WebAuthn step-up
+  // so a step-up challenge minted for `sessionId: 'sess-benign'` can never resolve an approval
+  // belonging to another session (D4-08).
+  if (method === 'approval.resolve' && paramsObj && Object.prototype.hasOwnProperty.call(paramsObj, 'sessionId') && paramsObj['sessionId'] !== undefined) {
+    const requestedSid = typeof paramsObj['sessionId'] === 'string' ? paramsObj['sessionId'].trim() : '';
+    if (!requestedSid) {
+      return 'Forbidden: approval.resolve requires a non-empty sessionId when provided';
+    }
+    const approvalId = typeof paramsObj['approvalId'] === 'string' ? paramsObj['approvalId'].trim() : '';
+    if (approvalId && lookup?.resolveApprovalSessionId) {
+      const approvalSid = lookup.resolveApprovalSessionId(approvalId);
+      if (approvalSid !== undefined && approvalSid !== requestedSid) {
+        return `Forbidden: approval "${approvalId}" belongs to session "${approvalSid}", not "${requestedSid}"`;
+      }
+    }
+  }
+
+  const scopedSessionId = principal?.sessionId;
+  if (!scopedSessionId) return null;
 
   // Reject any top-level or nested `sessionId` / `parentSessionId` / `sourceSessionId` mismatch
   // (e.g. `params.checkpoint?.sessionId`, `params.input?.sessionId`, `params.target?.sessionId`, `params.payload?.sessionId`).
@@ -805,14 +851,46 @@ export function authorizePrincipalSessionScope(
 export function sanitizeSnapshotForPrincipal(
   snap: ReturnType<EventSink['getShellSnapshot']>,
   principal: AuthPrincipal | undefined,
+  redactionContext?: ExportRedactionContext | undefined,
 ): ReturnType<EventSink['getShellSnapshot']> {
   let out = snap;
-  if (isPeerPrincipal(principal)) {
+  const isPeer = isPeerPrincipal(principal);
+  const isRestricted = isRestrictedDevicePrincipal(principal);
+
+  if (isPeer) {
     out = {
       ...out,
       previews: [],
+      approvals: [],
+      projects: out.projects.map((p) => ({
+        ...p,
+        path: `[workspace]/${basename(p.path) || p.name}`,
+      })),
+      sessions: out.sessions.map((s) => {
+        const { worktreePath: _wt, ...rest } = s;
+        return rest;
+      }),
+      drivers: out.drivers.map((d) => {
+        const { binaryPath: _bp, ...rest } = d;
+        return rest;
+      }),
+      fleet: out.fleet.filter(
+        (f) =>
+          Boolean(f.sessionId)
+          && !f.isBackgroundService
+          && !f.id.startsWith('obs_')
+          && !f.id.startsWith('svc_'),
+      ),
+    };
+  } else if (isRestricted) {
+    // Non-admin paired devices lack `admin` scope required for `approval.resolve`
+    // and must not receive pending owner approval commands/details.
+    out = {
+      ...out,
+      approvals: [],
     };
   }
+
   if (principal?.sessionId) {
     const allowedSid = principal.sessionId;
     const scopedSessions = out.sessions.filter((s) => s.id === allowedSid);
@@ -826,7 +904,16 @@ export function sanitizeSnapshotForPrincipal(
       previews: [],
     };
   }
-  return out;
+
+  const effectiveCtx =
+    redactionContext
+    ?? (principal ? principalRedactionProviders.get(principal)?.() : undefined)
+    ?? buildDefaultExportRedactionContext();
+
+  if (isRestricted) {
+    return redactValue(out, 'export', effectiveCtx) as ReturnType<EventSink['getShellSnapshot']>;
+  }
+  return redactValue(out, 'local', { secretValues: effectiveCtx.secretValues }) as ReturnType<EventSink['getShellSnapshot']>;
 }
 
 export const ADMIN_ONLY_RPC_METHODS = new Set([
@@ -1068,6 +1155,7 @@ export interface DaemonAuthDeps {
   readonly getRelayReachabilityController: () => RelayReachabilityController | null;
   readonly getBoundPort: () => number;
   readonly isDaemonStopped: () => boolean;
+  readonly getRedactionContext?: (() => ExportRedactionContext) | undefined;
 }
 
 export interface DaemonAuthManager {
@@ -1291,28 +1379,35 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     }
   };
 
+  const attachRedactionProvider = <T extends AuthPrincipal>(principal: T): T => {
+    if (deps.getRedactionContext) {
+      principalRedactionProviders.set(principal, deps.getRedactionContext);
+    }
+    return principal;
+  };
+
   const resolveTokenPrincipal = (candidate: string | null): AuthPrincipal | null => {
     if (!candidate) return null;
     const candBuf = Buffer.from(candidate, 'utf8');
     if (candBuf.length === tokenBuf.length && timingSafeEqual(candBuf, tokenBuf)) {
-      return { kind: 'owner', authSource: 'token' };
+      return attachRedactionProvider({ kind: 'owner', authSource: 'token' });
     }
     const remoteAccessService = deps.getRemoteAccessService();
     if (remoteAccessService && candidate.startsWith('gvdev_')) {
       const verified = remoteAccessService.verifyAnyDeviceToken(candidate);
       if (verified.valid && verified.deviceId) {
-        return { kind: 'device', deviceId: verified.deviceId, scopes: verified.scopes ?? [], authSource: 'token' };
+        return attachRedactionProvider({ kind: 'device', deviceId: verified.deviceId, scopes: verified.scopes ?? [], authSource: 'token' });
       }
     }
     if (remoteAccessService && candidate.startsWith('gv_')) {
       const verified = remoteAccessService.companionTokens.verify(candidate);
       if (verified.valid && verified.record) {
-        return {
+        return attachRedactionProvider({
           kind: 'device',
           deviceId: `companion:${verified.record.id}`,
           scopes: ['session:read', 'session:write'],
           authSource: 'token',
-        };
+        });
       }
     }
     const peerLinksStore = deps.getPeerLinksStore();
@@ -1324,7 +1419,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
         const scopes = verified.effectiveCeiling === 'plan'
           ? ['session:read']
           : ['session:read', 'session:write'];
-        return { kind: 'device', deviceId: verified.linkId, scopes, peerCeiling: verified.effectiveCeiling, authSource: 'token' };
+        return attachRedactionProvider({ kind: 'device', deviceId: verified.linkId, scopes, peerCeiling: verified.effectiveCeiling, authSource: 'token' });
       }
     }
     return null;
@@ -1398,14 +1493,16 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
       ) {
         return null;
       }
-      return entry.principal.authSource === 'continuation'
-        ? entry.principal
-        : { ...entry.principal, authSource: 'continuation' };
+      return attachRedactionProvider(
+        entry.principal.authSource === 'continuation'
+          ? entry.principal
+          : { ...entry.principal, authSource: 'continuation' },
+      );
     }
     if (entry.rawToken) {
       return resolveTokenPrincipal(entry.rawToken);
     }
-    return entry.principal ?? null;
+    return entry.principal ? attachRedactionProvider(entry.principal) : null;
   };
 
   const broadcastCustomEvent = (
@@ -1543,7 +1640,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
           if (!remoteAccessService) return null;
           try {
             const redeemed = remoteAccessService.continuations.redeem(rawToken);
-            const principal: AuthPrincipal = {
+            const principal: AuthPrincipal = attachRedactionProvider({
               kind: 'device',
               deviceId: redeemed.deviceId,
               scopes: redeemed.scopes,
@@ -1551,7 +1648,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
               ...(redeemed.sessionId !== undefined ? { sessionId: redeemed.sessionId } : {}),
               ...(redeemed.targetSurface !== undefined ? { targetSurface: redeemed.targetSurface } : {}),
               credentialExpiresAt: redeemed.expiresAt,
-            };
+            });
             const resolved: ResolvedRequestAuth = { principal, viaCookie: false, rawToken, authSource: 'continuation' };
             redeemedContinuationsByHeaders.set(headers, resolved);
             return resolved;
@@ -1613,25 +1710,27 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
         return null;
       }
       const isOwnerEmail = Boolean(email && cfConfig.ownerEmails.includes(email));
-      const principal: AuthPrincipal = isOwnerEmail
-        ? {
-            kind: 'owner',
-            authSource: 'cloudflare-jwt',
-            credentialExpiresAt: expiresAtMs,
-            cfEmail: email,
-            cfTeamDomain: cfConfig.teamDomain,
-            cfExpectedAud: cfConfig.expectedAud,
-          }
-        : {
-            kind: 'device',
-            deviceId: `cf:${email || verified.identity.sub}`,
-            scopes: ['session:read', 'session:write'],
-            authSource: 'cloudflare-jwt',
-            credentialExpiresAt: expiresAtMs,
-            ...(email ? { cfEmail: email } : {}),
-            cfTeamDomain: cfConfig.teamDomain,
-            cfExpectedAud: cfConfig.expectedAud,
-          };
+      const principal: AuthPrincipal = attachRedactionProvider(
+        isOwnerEmail
+          ? {
+              kind: 'owner',
+              authSource: 'cloudflare-jwt',
+              credentialExpiresAt: expiresAtMs,
+              cfEmail: email,
+              cfTeamDomain: cfConfig.teamDomain,
+              cfExpectedAud: cfConfig.expectedAud,
+            }
+          : {
+              kind: 'device',
+              deviceId: `cf:${email || verified.identity.sub}`,
+              scopes: ['session:read', 'session:write'],
+              authSource: 'cloudflare-jwt',
+              credentialExpiresAt: expiresAtMs,
+              ...(email ? { cfEmail: email } : {}),
+              cfTeamDomain: cfConfig.teamDomain,
+              cfExpectedAud: cfConfig.expectedAud,
+            },
+      );
       return { principal, viaCookie: false, rawToken: cfJwt, authSource: 'cloudflare-jwt' };
     } catch {
       return null;

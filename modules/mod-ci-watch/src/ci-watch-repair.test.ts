@@ -377,7 +377,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
     expect(detectCiPushInCommand('git push --repo=https://github.com/acme/repo.git tag v1.0.0')).toBeNull();
     expect(detectCiPushInCommand('git push --repo=https://github.com/acme/repo.git feat/a feat/b')).toEqual({
       kind: 'push',
-      remoteUrl: 'https://github.com/acme/repo.git',
+      remoteUrl: 'https://github.com/acme/repo',
       branch: 'feat/a',
     });
   });
@@ -467,22 +467,22 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
     // 1. Direct GitHub URLs (positional and --repo / --repo=) populate remoteUrl
     expect(detectCiPushInCommand('git push https://github.com/ownerB/repoB.git main')).toEqual({
       kind: 'push',
-      remoteUrl: 'https://github.com/ownerB/repoB.git',
+      remoteUrl: 'https://github.com/ownerB/repoB',
       branch: 'main',
     });
     expect(detectCiPushInCommand('git push git@github.com:ownerB/repoB.git feat/x')).toEqual({
       kind: 'push',
-      remoteUrl: 'git@github.com:ownerB/repoB.git',
+      remoteUrl: 'https://github.com/ownerB/repoB',
       branch: 'feat/x',
     });
     expect(detectCiPushInCommand('git push --repo=https://github.com/ownerB/repoB.git main')).toEqual({
       kind: 'push',
-      remoteUrl: 'https://github.com/ownerB/repoB.git',
+      remoteUrl: 'https://github.com/ownerB/repoB',
       branch: 'main',
     });
     expect(detectCiPushInCommand('git push --repo git@github.com:ownerB/repoB.git main')).toEqual({
       kind: 'push',
-      remoteUrl: 'git@github.com:ownerB/repoB.git',
+      remoteUrl: 'https://github.com/ownerB/repoB',
       branch: 'main',
     });
 

@@ -57,7 +57,9 @@ export function handleVarAndOptionBuiltins(
     const baseName = stripArraySubscript(w.value);
     if (baseName) {
       allAssignments.push(`${baseName}=`);
-      state.varValues.delete(baseName);
+      if (!w.value.includes('[')) {
+        state.varValues.delete(baseName);
+      }
       state.opaqueVars.add(baseName);
       if (state.allexport) {
         state.exportedVars.add(baseName);
@@ -174,6 +176,7 @@ export function handleVarAndOptionBuiltins(
     const READ_VALUE_CHARS = new Set(['p', 'd', 'n', 'N', 't', 'u', 'i']);
     let ri = 0;
     let sawDynamicReadOpt = false;
+    let recordedExplicitTarget = false;
     while (ri < rest.length) {
       const w = rest[ri]!;
       if (w.value === '--') { ri += 1; break; }
@@ -190,6 +193,7 @@ export function handleVarAndOptionBuiltins(
           const ch = w.value[cIdx]!;
           const rem = w.value.slice(cIdx + 1);
           if (ch === 'a') {
+            recordedExplicitTarget = true;
             if (rem.length > 0) {
               recordTargetVar({ ...w, raw: w.raw.slice(cIdx + 1), value: rem });
             } else {
@@ -210,12 +214,17 @@ export function handleVarAndOptionBuiltins(
       break;
     }
     for (; ri < rest.length; ri += 1) {
+      recordedExplicitTarget = true;
       recordTargetVar(rest[ri]);
     }
     if (sawDynamicReadOpt) {
       for (const w of rest) {
         if (!w.built && !w.value.startsWith('-')) recordTargetVar(w);
       }
+    }
+    if (!recordedExplicitTarget || sawDynamicReadOpt) {
+      // Bare `read` (no variable names / `-a`) assigns stdin to `REPLY` in Bash.
+      recordTargetVar({ raw: 'REPLY', value: 'REPLY', built: false, substitutions: [] });
     }
   } else if (prog === 'mapfile' || prog === 'readarray') {
     const MAPFILE_VALUE_CHARS = new Set(['d', 'n', 'O', 's', 'u', 'C', 'c']);
@@ -273,8 +282,12 @@ export function handleVarAndOptionBuiltins(
       for (const w of rest) {
         if (!w.built && !w.value.startsWith('-')) recordTargetVar(w);
       }
+      recordTargetVar({ raw: 'MAPFILE', value: 'MAPFILE', built: false, substitutions: [] });
     } else if (mi < rest.length) {
       recordTargetVar(rest[mi]);
+    } else {
+      // Bare `mapfile` / `readarray` (no array target) assigns stdin lines to `MAPFILE` in Bash.
+      recordTargetVar({ raw: 'MAPFILE', value: 'MAPFILE', built: false, substitutions: [] });
     }
   } else if (prog === 'shopt') {
     if (rest.some((w) => w.built || w.value === 'lastpipe')) {
@@ -442,6 +455,8 @@ export function handleVarAndOptionBuiltins(
     if (targetWord) {
       recordTargetVar(targetWord);
     }
+    // `getopts` also populates `OPTARG` with option arguments from positional params.
+    recordTargetVar({ raw: 'OPTARG', value: 'OPTARG', built: false, substitutions: [] });
   } else if (prog === 'unset') {
     // Monotonic fail-closed rule: `unset` NEVER clears `cdpathSet` or `cwdBuiltinsOpaque`, and any
     // `unset` targeting a function name taints that function in `opaqueFunctions` permanently.
@@ -1588,32 +1603,58 @@ export function handleBusyboxAndRunners(
     if (optionsWalk?.prefixAssignments?.length) {
       applyEnvAssignments(optionsWalk.prefixAssignments, socatState, depth, true);
     }
+    const splitSocatDualAddresses = (rawAddr: string): string[] => {
+      const parts: string[] = [];
+      let start = 0;
+      let inSingle = false;
+      let inDouble = false;
+      for (let ci = 0; ci < rawAddr.length; ci += 1) {
+        const ch = rawAddr[ci]!;
+        if (ch === '\\' && ci + 1 < rawAddr.length) { ci += 1; continue; }
+        if (ch === "'" && !inDouble) { inSingle = !inSingle; continue; }
+        if (ch === '"' && !inSingle) { inDouble = !inDouble; continue; }
+        if (!inSingle && !inDouble && ch === '!' && rawAddr[ci + 1] === '!') {
+          parts.push(rawAddr.slice(start, ci));
+          ci += 1;
+          start = ci + 1;
+        }
+      }
+      parts.push(rawAddr.slice(start));
+      return parts;
+    };
     let handled = false;
     for (const w of rest) {
       if (w.value.startsWith('-')) continue;
-      const m = /^(SYSTEM|EXEC):(.+)$/is.exec(w.value);
-      if (m) {
-        handled = true;
-        if (w.built) {
-          noteUnread(`socat ${m[1]!.toUpperCase()}: executes dynamic command "${w.value}"`);
-        }
-        // Strip trailing socat address options (`,pty,stderr,...`) after an unquoted comma if present
-        let rawCmd = m[2]!;
-        let inSingle = false;
-        let inDouble = false;
-        for (let ci = 0; ci < rawCmd.length; ci += 1) {
-          const ch = rawCmd[ci]!;
-          if (ch === '\\' && ci + 1 < rawCmd.length) { ci += 1; continue; }
-          if (ch === "'" && !inDouble) { inSingle = !inSingle; continue; }
-          if (ch === '"' && !inSingle) { inDouble = !inDouble; continue; }
-          if (ch === ',' && !inSingle && !inDouble) {
-            rawCmd = rawCmd.slice(0, ci);
-            break;
+      for (const addrSegment of splitSocatDualAddresses(w.value)) {
+        const m = /^(SYSTEM|EXEC|SHELL):(.+)$/is.exec(addrSegment.trim());
+        if (m) {
+          handled = true;
+          if (w.built) {
+            noteUnread(`socat ${m[1]!.toUpperCase()}: executes dynamic command "${w.value}"`);
           }
+          // Strip trailing socat address options (`,pty,stderr,...`) after an unquoted comma if present
+          let rawCmd = m[2]!;
+          let trailingOpts = '';
+          let inSingle = false;
+          let inDouble = false;
+          for (let ci = 0; ci < rawCmd.length; ci += 1) {
+            const ch = rawCmd[ci]!;
+            if (ch === '\\' && ci + 1 < rawCmd.length) { ci += 1; continue; }
+            if (ch === "'" && !inDouble) { inSingle = !inSingle; continue; }
+            if (ch === '"' && !inSingle) { inDouble = !inDouble; continue; }
+            if (ch === ',' && !inSingle && !inDouble) {
+              trailingOpts = rawCmd.slice(ci + 1);
+              rawCmd = rawCmd.slice(0, ci);
+              break;
+            }
+          }
+          const execState = cloneChildProcessState(socatState);
+          if (/(?:^|,)\s*(?:chdir|chroot|su|su-d)\b/i.test(trailingOpts)) {
+            execState.cwdOpaque = true;
+          }
+          walkText(rawCmd, execState, depth + 1, true);
+          mergeFilesystemWrites(state, execState);
         }
-        const execState = cloneChildProcessState(socatState);
-        walkText(rawCmd, execState, depth + 1, true);
-        mergeFilesystemWrites(state, execState);
       }
     }
     if (handled) return true;

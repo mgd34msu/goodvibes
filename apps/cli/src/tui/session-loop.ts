@@ -65,7 +65,6 @@ import { renderTuiFrame } from './render-frame.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
-import { wrapAnsiLine } from './width.ts';
 import {
   appendTextToTranscript,
   createInitialTuiState,
@@ -281,19 +280,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.modalResolve = null;
       prev(null);
     }
-    const wrapW = Math.max(32, Math.min(92, tui.getSize().cols - 12));
-    const pushWrappedSection = (target: string[], heading: string, raw: string): void => {
+    const pushSection = (target: string[], heading: string, raw: string): void => {
       target.push(heading);
       const redacted = redactLocalText(raw).replace(/\r\n?/g, '\n');
       for (const line of redacted.split('\n')) {
         const safe = sanitizeDisplayText(line);
-        if (!safe) {
-          target.push('');
-          continue;
-        }
-        for (const seg of wrapAnsiLine(safe, wrapW)) {
-          target.push(`  ${seg}`);
-        }
+        target.push(safe ? `  ${safe}` : '');
       }
     };
     const bodyLines: string[] = [
@@ -302,10 +294,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       `Approval ID: ${sanitizeDisplayText(approval.id)}`,
       '',
     ];
-    pushWrappedSection(bodyLines, 'Summary:', approval.summary);
+    pushSection(bodyLines, 'Summary:', approval.summary);
     if (approval.detail && approval.detail.trim().length > 0) {
       bodyLines.push('');
-      pushWrappedSection(bodyLines, 'Detail / Executed Command:', approval.detail);
+      pushSection(bodyLines, 'Detail / Executed Command:', approval.detail);
     }
     bodyLines.push('', 'Close this modal (Esc / Enter) to return to the approval prompt.');
     tui.modal = {
@@ -599,6 +591,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           return;
         }
         stopSubscriptionPoll();
+        tui.modalGen += 1;
         wm.mode = 'oauth-pending';
         wm.oauthInfo = {
           flowId: started.flowId,
@@ -734,11 +727,16 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.modalResolve = null;
       prev(null);
     }
+    // Clear any active modal immediately before awaiting async RPCs so masked input submodes
+    // or zombie pickers can never remain live while the replacement modal is loading.
+    tui.activeWorkspaceModal = null;
+    tui.modal = null;
 
     if (kind === 'help') {
       openShortcutsModal();
       return;
     }
+    renderNow();
 
     if (kind === 'autonomy') {
       const res = await tui.client.call<{
@@ -1755,6 +1753,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       });
       return choice?.id === 'allow';
     },
+    getApprovalShownAt: (approvalId: string): number =>
+      tui.shownApprovalId === approvalId ? tui.shownApprovalAt : 0,
+    getVisibleApprovalId: (): string | undefined =>
+      tui.pendingPluginPrompts.length === 0 ? tui.compositor.getLastFrame()?.visibleApprovalId : undefined,
     refreshTools: async (): Promise<void> => {
       const hostGen = tui.hostGen;
       const res = await tui.client.call<{ tools?: unknown[] }>('tools.list', {}).catch(() => null);

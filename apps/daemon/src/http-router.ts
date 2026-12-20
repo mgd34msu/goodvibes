@@ -61,7 +61,12 @@ import {
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { sanitizePluginChannelWebhookHeaders } from './plugin-loader.ts';
-import { createPreviewTunnelSession, hasPreviewTunnelScope, validatePreviewTunnelRequest } from './preview-tunnel.ts';
+import {
+  createPreviewTunnelSession,
+  hasPreviewTunnelScope,
+  previewTunnelRequiresStepUp,
+  validatePreviewTunnelRequest,
+} from './preview-tunnel.ts';
 
 export const MAX_RPC_BODY_BYTES = 2 * 1024 * 1024;
 export const LOCAL_BOOTSTRAP_HEADER = 'x-goodvibes-local-bootstrap';
@@ -83,7 +88,7 @@ function isProcLoopbackIp(hexIp: string, isV6: boolean): boolean {
   }
   return (
     hexIp.length === 32
-    && hexIp.startsWith('0000000000000000FFFF0000')
+    && (hexIp.startsWith('0000000000000000FFFF0000') || hexIp.startsWith('00000000000000000000FFFF'))
     && (hexIp.endsWith('7F') || hexIp.slice(24, 26) === '7F')
   );
 }
@@ -92,19 +97,32 @@ function isProcLoopbackIp(hexIp: string, isV6: boolean): boolean {
  * On Linux, verify via `/proc/net/tcp` and `/proc/net/tcp6` that an incoming loopback TCP
  * connection belongs to the same OS UID as the daemon process, blocking cross-user local
  * privilege escalation and different-UID port-forwarders.
+ *
+ * Fails CLOSED on Linux when `remotePort` is missing, `/proc/net/tcp*` is unreadable, or
+ * no matching loopback socket row is found (callers fall back to explicit bearer-token login).
  */
-function isLoopbackPeerSameUid(
+export function isLoopbackPeerSameUid(
   remoteAddress: string,
   remotePort: number | undefined,
   boundPort: number,
+  opts?: {
+    readonly platform?: NodeJS.Platform | undefined;
+    readonly myUid?: number | undefined;
+    readonly readProcFile?: ((path: string) => string) | undefined;
+  },
 ): boolean {
-  if (process.platform !== 'linux' || typeof process.getuid !== 'function') {
+  const platform = opts?.platform ?? process.platform;
+  if (platform !== 'linux') {
     return true;
+  }
+  const myUid = opts?.myUid ?? (typeof process.getuid === 'function' ? process.getuid() : undefined);
+  if (myUid === undefined) {
+    return false;
   }
   if (!remotePort || remotePort <= 0 || !boundPort || boundPort <= 0 || !isLoopbackAddress(remoteAddress)) {
-    return true;
+    return false;
   }
-  const myUid = process.getuid();
+  const readProc = opts?.readProcFile ?? ((path: string) => readFileSync(path, 'utf8'));
   const wantLocalPortHex = remotePort.toString(16).toUpperCase().padStart(4, '0');
   const wantRemPortHex = boundPort.toString(16).toUpperCase().padStart(4, '0');
   const tables: ReadonlyArray<{ readonly path: string; readonly isV6: boolean }> = [
@@ -114,7 +132,7 @@ function isLoopbackPeerSameUid(
   for (const table of tables) {
     let raw: string;
     try {
-      raw = readFileSync(table.path, 'utf8');
+      raw = readProc(table.path);
     } catch {
       continue;
     }
@@ -124,7 +142,7 @@ function isLoopbackPeerSameUid(
       if (!line) continue;
       const parts = line.split(/\s+/);
       if (parts.length < 8) continue;
-      if (parts[3] === '0A') continue; // LISTEN socket
+      if (parts[3] === '0A' || parts[3] === '06') continue; // LISTEN or TIME_WAIT socket
       const localParts = parts[1]?.split(':');
       const remParts = parts[2]?.split(':');
       if (!localParts || localParts.length !== 2 || !remParts || remParts.length !== 2) continue;
@@ -142,10 +160,11 @@ function isLoopbackPeerSameUid(
         if (Number.isFinite(socketUid)) {
           return socketUid === myUid;
         }
+        return false;
       }
     }
   }
-  return true;
+  return false;
 }
 
 function injectLocalBootstrapMeta(html: string, bootstrapToken: string): string {
@@ -403,6 +422,10 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
   // Per-daemon-boot cryptographically random nonce injected ONLY into loopback-served WebUI HTML
   // (never persisted, never served on non-loopback/proxied/relayed requests) and required on `POST /api/local-session`.
   const localSessionBootstrapToken = randomBytes(24).toString('base64url');
+  // Track single-use WS tickets minted via relayed `POST /api/ws-ticket` after WebAuthn step-up
+  // succeeded, bound to the active relay rendezvous ID at mint time so browsers connecting to
+  // `GET /api/preview/tunnel` with `gv-ticket.<ticket>` can satisfy step-up without custom WS headers.
+  const stepUpVerifiedWsTickets = new Map<string, string | undefined>();
 
   const canUseLocalSessionBootstrap = (
     req: Request,
@@ -837,6 +860,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           return withCors(new Response('Client Closed Request', { status: 499 }));
         }
         let liveAuth = authRes;
+        let stepUpVerifiedOnTicketMint = false;
         if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
           const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
             ?? req.headers.get('x-goodvibes-step-up-assertion')
@@ -865,6 +889,9 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           const postStepUpBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
           if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
           liveAuth = postStepUpAuth;
+          stepUpVerifiedOnTicketMint = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+        } else if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() === true) {
+          stepUpVerifiedOnTicketMint = true;
         }
         const nowMs = clockNow();
         const principalKey = toPrincipalKey(liveAuth.principal);
@@ -893,6 +920,14 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           principalKey,
           ...(liveAuth.cookieId ? { cookieId: liveAuth.cookieId } : {}),
         });
+        if (stepUpVerifiedWsTickets.size > auth.MAX_WS_TICKETS) {
+          for (const k of stepUpVerifiedWsTickets.keys()) {
+            if (!auth.wsTickets.has(k)) stepUpVerifiedWsTickets.delete(k);
+          }
+        }
+        if (stepUpVerifiedOnTicketMint) {
+          stepUpVerifiedWsTickets.set(ticket, live.relayReachabilityController?.rendezvousId ?? undefined);
+        }
         return withCors(
           Response.json(
             { ok: true, ticket, expiresAt },
@@ -1218,6 +1253,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         const ticketVal = ticketProto.slice('gv-ticket.'.length);
         ticketEntry = auth.wsTickets.get(ticketVal);
         auth.wsTickets.delete(ticketVal); // Strictly single-use even when cookie/Bearer auth is also present
+        stepUpVerifiedWsTickets.delete(ticketVal);
       }
       const finishWsUpgrade = (initialAuthRes: ReturnType<typeof auth.resolveRequestAuth>): Response | undefined => {
         let authRes = initialAuthRes;
@@ -1825,13 +1861,22 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       const protos = protoHeader.split(',').map((s) => s.trim()).filter(Boolean);
       const ticketProto = protos.find((p) => p.startsWith('gv-ticket.'));
       let ticketEntry: ReturnType<typeof auth.wsTickets.get>;
+      let ticketWasStepUpVerified = false;
+      let ticketStepUpRid: string | undefined;
       if (ticketProto) {
         const ticketVal = ticketProto.slice('gv-ticket.'.length);
         ticketEntry = auth.wsTickets.get(ticketVal);
         auth.wsTickets.delete(ticketVal);
+        if (stepUpVerifiedWsTickets.has(ticketVal)) {
+          ticketWasStepUpVerified = true;
+          ticketStepUpRid = stepUpVerifiedWsTickets.get(ticketVal);
+          stepUpVerifiedWsTickets.delete(ticketVal);
+        }
       }
-      const finishPreviewUpgrade = (initialAuthRes: ReturnType<typeof auth.resolveRequestAuth>): Response | undefined => {
+      const needsAsyncCfAuth = !syncAuthRes && !ticketEntry && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
+      const finishPreviewUpgrade = async (initialAuthRes: ReturnType<typeof auth.resolveRequestAuth>): Promise<Response | undefined> => {
         let authRes = initialAuthRes;
+        let usedTicketAuth = false;
         if (!authRes && !auth.hasExplicitBearerAuth(req.headers) && ticketEntry && ticketEntry.expiresAt > clockNow() && ticketEntry.origin === reqOrigin) {
           const cookieStillValid = !ticketEntry.cookieId
             || (() => {
@@ -1840,6 +1885,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
             })();
           const p = cookieStillValid ? auth.revalidateStoredPrincipal(ticketEntry) : null;
           if (p) {
+            usedTicketAuth = true;
             authRes = {
               principal: p,
               viaCookie: Boolean(ticketEntry.cookieId),
@@ -1874,6 +1920,92 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
             ),
           );
         }
+        const activeRid = live.relayReachabilityController?.rendezvousId ?? undefined;
+        const stepUpAlreadyVerified =
+          relayStepUpVerifiedStorage.getStore() === true
+          || (usedTicketAuth && ticketWasStepUpVerified && ticketStepUpRid === activeRid);
+        let requireStepUpForMutations = false;
+        try {
+          requireStepUpForMutations = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+        } catch {
+          if (live.daemonStopped || sink.isClosed()) {
+            return withCors(new Response('Service Unavailable', { status: 503 }));
+          }
+          requireStepUpForMutations = true;
+        }
+        let liveAuth = authRes;
+        if (
+          previewTunnelRequiresStepUp({
+            isRelayed: wsIsRelayed,
+            requireStepUpForMutations,
+            stepUpAlreadyVerified,
+          })
+        ) {
+          if (req.signal.aborted) {
+            return withCors(new Response('Client Closed Request', { status: 499 }));
+          }
+          const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
+            ?? req.headers.get('x-goodvibes-step-up-assertion')
+            ?? undefined;
+          const stepUpBlock = await evaluateHttpRouteStepUp({
+            principal: liveAuth.principal,
+            bindingMethod: 'WS',
+            bindingPath: url.pathname,
+            assertionHeader,
+            validatedOrigin: allowedCorsOrigin,
+            boundPort: httpCtx.boundPort,
+          });
+          if (req.signal.aborted) {
+            return withCors(new Response('Client Closed Request', { status: 499 }));
+          }
+          if (live.daemonStopped || sink.isClosed()) {
+            return withCors(new Response('Service Unavailable', { status: 503 }));
+          }
+          if (stepUpBlock) {
+            return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
+          }
+          if (usedTicketAuth && ticketEntry) {
+            const postCookieValid = !ticketEntry.cookieId
+              || (() => {
+                const s = auth.browserSessions.get(ticketEntry.cookieId);
+                return Boolean(s && clockNow() <= s.expiresAt);
+              })();
+            const postPrincipal = postCookieValid && ticketEntry.expiresAt > clockNow()
+              ? auth.revalidateStoredPrincipal(ticketEntry)
+              : null;
+            if (!postPrincipal) {
+              return withCors(new Response('Unauthorized', { status: 401 }));
+            }
+            liveAuth = {
+              ...liveAuth,
+              principal: postPrincipal,
+            };
+          } else {
+            const postStepUpAuth = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : auth.resolveRequestAuth(req);
+            if (!auth.isSameAuthContinuity(authRes, postStepUpAuth)) {
+              return withCors(new Response('Unauthorized', { status: 401 }));
+            }
+            liveAuth = postStepUpAuth;
+          }
+          const postStepUpBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+          if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
+          const postValidation = validatePreviewTunnelRequest({
+            principal: liveAuth.principal,
+            rawPort: url.searchParams.get('port'),
+            rawHost: url.searchParams.get('host'),
+            servedPort: httpCtx.boundPort,
+            managedPolicy,
+            isRelayed: wsIsRelayed,
+          });
+          if (!postValidation.ok) {
+            return withCors(
+              Response.json(
+                { ok: false, code: postValidation.code, message: postValidation.message },
+                { status: postValidation.status },
+              ),
+            );
+          }
+        }
         if (!httpCtx.upgradeWs) {
           return withCors(new Response('WebSocket upgrade not supported on this transport', { status: 400 }));
         }
@@ -1883,10 +2015,10 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           data: {
             kind: 'preview-tunnel',
             tunnelTarget: validation.target,
-            principal: authRes.principal,
-            rawToken: authRes.rawToken,
-            ...(authRes.authSource ? { authSource: authRes.authSource } : {}),
-            ...(authRes.cookieId ? { cookieId: authRes.cookieId } : {}),
+            principal: liveAuth.principal,
+            rawToken: liveAuth.rawToken,
+            ...(liveAuth.authSource ? { authSource: liveAuth.authSource } : {}),
+            ...(liveAuth.cookieId ? { cookieId: liveAuth.cookieId } : {}),
             ...(presentedRelayCode ? { presentedRelayCode } : {}),
             transport: wsTransport,
             isRelayed: wsIsRelayed,
@@ -1896,7 +2028,6 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         });
         return upgraded ? undefined : new Response('WebSocket upgrade failed', { status: 400 });
       };
-      const needsAsyncCfAuth = !syncAuthRes && !ticketEntry && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
       if (needsAsyncCfAuth) {
         return (async () => finishPreviewUpgrade(await auth.resolveRequestAuthAsync(req)))();
       }

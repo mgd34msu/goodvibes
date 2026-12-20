@@ -273,7 +273,7 @@ describe('mod-cluster regression suite', () => {
       groupId,
       senderNodeId: 'bob',
       senderIdentityPrivatePem: keysBob.identityPrivatePem,
-      entries: [base.entries['device-token:tok-1']!, maliciousReparentedTok],
+      entries: [maliciousReparentedTok],
     });
     const rejectedRollback = verifyAndApplyAuthorityDelta({
       doc: revokedDoc,

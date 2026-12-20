@@ -5,6 +5,7 @@ import type { DriverId } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import {
   assertSafeWorkspaceDir,
+  isCloudMetadataHost,
   listGoodVibesProductHomes,
   resolvePathThroughSymlinks,
   stripDynamicLinkerEnv,
@@ -585,6 +586,8 @@ export function sanitizeMcpServers(
         continue;
       }
       if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') continue;
+      if (parsedUrl.username || parsedUrl.password) continue;
+      if (!parsedUrl.hostname || isCloudMetadataHost(parsedUrl.hostname)) continue;
       let safeHeaders: Record<string, string> | undefined;
       if (spec.headers) {
         const hdrs = Object.create(null) as Record<string, string>;

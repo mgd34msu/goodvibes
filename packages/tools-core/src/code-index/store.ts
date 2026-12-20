@@ -6,7 +6,7 @@ import { z } from 'zod';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
 import { assertWithinWorkspace, compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
-import { codeSearchRerankBattery } from '../batteries.ts';
+import { codeSearchRerankBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
 import type { CoreToolDefinition } from '../index.ts';
 import { chunkCodeFile } from './chunking.ts';
 import {
@@ -46,6 +46,29 @@ function escapesRelativePath(rel: string): boolean {
   return rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel);
 }
 
+function resolveRelativeWithinWorkspaceRoots(
+  root: string,
+  rootReal: string,
+  relPathRaw: string,
+): string | null {
+  if (!relPathRaw || relPathRaw.includes('\0')) return null;
+  if (isAbsolute(relPathRaw)) {
+    // Reject any raw `..` segments on absolute inputs so intermediate symlinks cannot be bypassed
+    if (relPathRaw.replace(/\\/g, '/').split('/').includes('..')) return null;
+    const absNorm = resolve(relPathRaw);
+    const relFromRoot = relative(root, absNorm);
+    if (relFromRoot && !escapesRelativePath(relFromRoot)) {
+      return relFromRoot.replace(/\\/g, '/');
+    }
+    const relFromReal = relative(rootReal, absNorm);
+    if (relFromReal && !escapesRelativePath(relFromReal)) {
+      return relFromReal.replace(/\\/g, '/');
+    }
+    return null;
+  }
+  return relPathRaw.replace(/\\/g, '/');
+}
+
 /**
  * Walk every path component of the raw un-dereferenced `resolve(workspaceRoot, relPathRaw)`
  * with `lstatSync` BEFORE `assertWithinWorkspace` dereferences symlinks via `realpathSync`.
@@ -55,7 +78,7 @@ function resolveSafeNonSymlinkFile(
   workspaceRoot: string,
   relPathRaw: string,
 ):
-  | { readonly kind: 'ok'; readonly fullPath: string; readonly stat: ReturnType<typeof lstatSync> }
+  | { readonly kind: 'ok'; readonly fullPath: string; readonly relPath: string; readonly stat: ReturnType<typeof lstatSync> }
   | { readonly kind: 'missing' }
   | { readonly kind: 'rejected' } {
   const root = resolve(workspaceRoot);
@@ -66,28 +89,26 @@ function resolveSafeNonSymlinkFile(
   } catch {
     return { kind: 'rejected' };
   }
-  // Walk un-collapsed path segments BEFORE lexical `..` resolution so `sym/../target`
-  // cannot bypass intermediate symlink detection.
-  const rawSegments = relPathRaw.replace(/\\/g, '/').split('/').filter((s) => s.length > 0 && s !== '.');
-  if (rawSegments.length === 0 || isAbsolute(relPathRaw)) {
-    const absNorm = resolve(root, relPathRaw);
-    const relFromRoot = relative(root, absNorm);
-    if (!relFromRoot || escapesRelativePath(relFromRoot)) return { kind: 'rejected' };
-    // Even for absolute inputs inside workspaceRoot, reject any raw `..` segments that could traverse a symlink
-    if (relPathRaw.replace(/\\/g, '/').split('/').includes('..')) return { kind: 'rejected' };
-  }
-  const relCandidate = isAbsolute(relPathRaw)
-    ? relative(root, resolve(root, relPathRaw)).replace(/\\/g, '/')
-    : relPathRaw.replace(/\\/g, '/');
+  const relCandidate = resolveRelativeWithinWorkspaceRoots(root, rootReal, relPathRaw);
+  if (!relCandidate) return { kind: 'rejected' };
   const walkParts = relCandidate.split('/').filter((s) => s.length > 0 && s !== '.');
   if (walkParts.length === 0) return { kind: 'rejected' };
   let cur = rootReal;
   let lastStat: ReturnType<typeof lstatSync> | undefined;
   for (const part of walkParts) {
     if (part === '..') {
+      // Never traverse `..` from a non-directory component (e.g. `file.ts/..`)
+      if (lastStat !== undefined && !lastStat.isDirectory()) return { kind: 'rejected' };
       cur = resolve(cur, '..');
       const relBack = relative(rootReal, cur);
       if (escapesRelativePath(relBack)) return { kind: 'rejected' };
+      try {
+        const backStat = lstatSync(cur);
+        if (backStat.isSymbolicLink() || !backStat.isDirectory()) return { kind: 'rejected' };
+        lastStat = backStat;
+      } catch {
+        return { kind: 'rejected' };
+      }
       continue;
     }
     cur = join(cur, part);
@@ -102,19 +123,19 @@ function resolveSafeNonSymlinkFile(
     if (st.isSymbolicLink()) return { kind: 'rejected' };
     lastStat = st;
   }
-  const finalRel = relative(rootReal, cur);
+  const finalRel = relative(rootReal, cur).replace(/\\/g, '/');
   if (!finalRel || escapesRelativePath(finalRel)) return { kind: 'rejected' };
   if (!lastStat || !lastStat.isFile()) return { kind: 'rejected' };
   let fullPath: string;
   try {
-    fullPath = assertWithinWorkspace(workspaceRoot, relPathRaw);
+    fullPath = assertWithinWorkspace(workspaceRoot, finalRel);
   } catch {
     return { kind: 'rejected' };
   }
   if (resolve(fullPath) !== resolve(cur)) {
     return { kind: 'rejected' };
   }
-  return { kind: 'ok', fullPath, stat: lastStat };
+  return { kind: 'ok', fullPath, relPath: finalRel, stat: lastStat };
 }
 
 const ALWAYS_IGNORE_DIRS = new Set(['.git', 'node_modules', 'dist', 'dist-types', 'target', '.next', '.turbo', '.goodvibes']);
@@ -629,29 +650,44 @@ export class CodeIndexStore {
     const db = this.requireDb();
     if (!relPathRaw || relPathRaw.includes('\0')) return 'skipped';
     const absRoot = resolve(this.workspaceRoot);
-    const absTarget = resolve(absRoot, relPathRaw);
-    const relPath = relative(absRoot, absTarget).replace(/\\/g, '/');
-    if (!relPath || escapesRelativePath(relPath)) {
+    let rootReal: string;
+    try {
+      rootReal = realpathSync(absRoot);
+    } catch {
       return 'skipped';
     }
+    const relCandidate = resolveRelativeWithinWorkspaceRoots(absRoot, rootReal, relPathRaw);
+    if (!relCandidate) {
+      return 'skipped';
+    }
+    const lexRelPath = relative(rootReal, resolve(rootReal, relCandidate)).replace(/\\/g, '/');
+    if (!lexRelPath || escapesRelativePath(lexRelPath)) {
+      return 'skipped';
+    }
+    const lexSegments = lexRelPath.split('/').filter(Boolean);
+    if (lexSegments.some((seg) => ALWAYS_IGNORE_DIRS.has(seg))) {
+      this.removeFileChunks(db, lexRelPath);
+      return 'skipped';
+    }
+    const checked = resolveSafeNonSymlinkFile(this.workspaceRoot, relPathRaw);
+    if (checked.kind === 'missing') {
+      this.removeFileChunks(db, lexRelPath);
+      return 'removed';
+    }
+    if (checked.kind !== 'ok') {
+      this.removeFileChunks(db, lexRelPath);
+      return 'skipped';
+    }
+    const relPath = checked.relPath;
+    const fullPath = checked.fullPath;
     const segments = relPath.split('/').filter(Boolean);
     if (segments.some((seg) => ALWAYS_IGNORE_DIRS.has(seg))) {
       this.removeFileChunks(db, relPath);
       return 'skipped';
     }
-    const checked = resolveSafeNonSymlinkFile(this.workspaceRoot, relPathRaw);
-    if (checked.kind === 'missing') {
-      this.removeFileChunks(db, relPath);
-      return 'removed';
-    }
-    if (checked.kind !== 'ok') {
-      this.removeFileChunks(db, relPath);
-      return 'skipped';
-    }
-    const fullPath = checked.fullPath;
 
-    const rules: GitignoreRule[] = [...loadGitignoreRules(absRoot, absRoot)];
-    let curDir = absRoot;
+    const rules: GitignoreRule[] = [...loadGitignoreRules(rootReal, rootReal)];
+    let curDir = rootReal;
     for (let i = 0; i < segments.length - 1; i += 1) {
       const dirRel = segments.slice(0, i + 1).join('/');
       if (isIgnoredByRules(dirRel, true, rules)) {
@@ -659,7 +695,7 @@ export class CodeIndexStore {
         return 'skipped';
       }
       curDir = join(curDir, segments[i]!);
-      rules.push(...loadGitignoreRules(curDir, absRoot));
+      rules.push(...loadGitignoreRules(curDir, rootReal));
     }
     if (isIgnoredByRules(relPath, false, rules)) {
       this.removeFileChunks(db, relPath);
@@ -856,7 +892,6 @@ export class CodeIndexStore {
     let totalBytes = 0;
     let consecutiveFailures = 0;
     let aborted = false;
-    let changedDuringBuild = false;
 
     for (let idx = 0; idx < discovered.length; idx += 1) {
       if (signal?.aborted || this.epoch !== startEpoch || !this.db) {
@@ -888,11 +923,12 @@ export class CodeIndexStore {
         skipped.readErrors += 1;
         continue;
       }
-      totalBytes += read.bytes ?? 0;
-      if (totalBytes > this.maxTotalBytes) {
+      const nextTotalBytes = totalBytes + (read.bytes ?? 0);
+      if (nextTotalBytes > this.maxTotalBytes) {
         skipped.overTotalBytes += 1;
         continue;
       }
+      totalBytes = nextTotalBytes;
       if (!forceReembed && existingByPath.get(rel) === read.revision) {
         skippedUnchanged += 1;
         continue;
@@ -928,7 +964,6 @@ export class CodeIndexStore {
             }
           }
           if (postChanged) {
-            changedDuringBuild = true;
             continue;
           }
           this.replaceFileChunks(
@@ -964,7 +999,10 @@ export class CodeIndexStore {
           removedFiles += 1;
         }
       }
-      if (skipped.readErrors === 0 && skipped.overFileCap === 0 && skipped.overTotalBytes === 0 && !changedDuringBuild) {
+      // Every non-aborted build guarantees all remaining rows belong to `activeSpace`
+      // (either `forceReembed` reset the index up front, DB started empty, or `storedSpace === activeSpace`),
+      // even when individual unreadable/over-cap/concurrently-changed files were skipped.
+      if (forceReembed || existingCount === 0 || storedSpace === activeSpace) {
         this.writeMeta(db, 'embedding_space', activeSpace);
       }
       this.writeMeta(db, 'built_at', String(Date.now()));
@@ -1017,7 +1055,7 @@ export class CodeIndexStore {
     const storedSpace = this.readMeta(db, 'embedding_space');
 
     if (storedSpace !== activeSpace) {
-      const lexical = await this.searchLexical(query, limit, options?.judgmentPort, options?.secretValues);
+      const lexical = await this.searchLexical(query, limit, options?.judgmentPort, options?.secretValues, options?.signal, startEpoch);
       return {
         hits: lexical,
         retrieval: 'lexical',
@@ -1114,7 +1152,15 @@ export class CodeIndexStore {
     limit: number,
     judgmentPort?: JudgmentPort,
     secretValues?: readonly string[],
+    signal?: AbortSignal,
+    startEpoch = this.epoch,
   ): Promise<CodeIndexSearchHit[]> {
+    if (signal?.aborted) {
+      throw new Error('Code index search aborted.');
+    }
+    if (this.epoch !== startEpoch || !this.db) {
+      throw new Error('CodeIndexStore was closed during search.');
+    }
     const db = this.requireDb();
     const MAX_LEXICAL_TERMS = 64;
     const boundedQuery = query.slice(0, 4_096);
@@ -1162,6 +1208,12 @@ export class CodeIndexStore {
     const redactedQuery = redactLocalText(boundedQuery, secretValues);
     const scored: CodeIndexSearchHit[] = [];
     for (const c of candidates) {
+      if (signal?.aborted) {
+        throw new Error('Code index search aborted.');
+      }
+      if (this.epoch !== startEpoch || !this.db) {
+        throw new Error('CodeIndexStore was closed during search.');
+      }
       const fullSnippet =
         this.readChunkSnippet(c.path, c.start_line, c.end_line, c.mtime, MAX_LEXICAL_SOURCE_BYTES) ?? `${c.path}:${c.symbol}`;
       const redactedFullSnippet = redactLocalText(fullSnippet, secretValues);
@@ -1181,15 +1233,43 @@ export class CodeIndexStore {
         }
         let maxProb = 0;
         for (const sl of slices) {
+          if (signal?.aborted) {
+            throw new Error('Code index search aborted.');
+          }
+          if (this.epoch !== startEpoch || !this.db) {
+            throw new Error('CodeIndexStore was closed during search.');
+          }
           try {
-            const run = await codeSearchRerankBattery.run(judgmentPort, {
-              query: redactedQuery,
-              path: c.path,
-              snippet: sl,
-            });
+            const run = await withBatteryAbortSignal(
+              signal,
+              DEFAULT_TOOLS_BATTERY_TIMEOUT_MS,
+              (batSignal) =>
+                codeSearchRerankBattery.run(
+                  judgmentPort,
+                  {
+                    query: redactedQuery,
+                    path: c.path,
+                    snippet: sl,
+                  },
+                  { site: 'tools-core.code-index.rerank', signal: batSignal },
+                ),
+            );
+            if (signal?.aborted) {
+              throw new Error('Code index search aborted.');
+            }
+            if (this.epoch !== startEpoch || !this.db) {
+              throw new Error('CodeIndexStore was closed during search.');
+            }
             if (run.readings.relevant.probability > maxProb) maxProb = run.readings.relevant.probability;
-          } catch {
+          } catch (err) {
+            if (signal?.aborted) {
+              throw new Error('Code index search aborted.');
+            }
+            if (this.epoch !== startEpoch || !this.db) {
+              throw new Error('CodeIndexStore was closed during search.');
+            }
             // Fall back to lexical overlap on judgment error
+            void err;
           }
         }
         if (maxProb > 0) score = maxProb;

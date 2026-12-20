@@ -747,4 +747,129 @@ describe('mod-homeassistant', () => {
     ).resolves.toBeDefined();
     expect(fetchCalls).toBe(4);
   });
+
+  test('indirect actuation domains (script.*, scene.*, automation.*, group.*) fail closed without owner confirmation or allowlist, and reload/set_location services are hard-blocked', async () => {
+    let fetchCalls = 0;
+    const client = new HomeAssistantClient(async () => {
+      fetchCalls += 1;
+      return Response.json({ ok: true });
+    });
+    client.configure('http://homeassistant.local:8123', 'ha-tok-indirect');
+
+    // 1. Direct script.*, scene.*, automation.*, and group.* actuation MUST fail closed without ownerConfirmedPhysicalSecurity
+    const gatedCalls: Array<[string, string, Record<string, unknown>]> = [
+      ['script', 'turn_on', { entity_id: 'script.unlock_front_door' }],
+      ['script', 'toggle', { entity_id: 'script.unlock_front_door' }],
+      ['script', 'turn_off', { entity_id: 'script.alarm_guard' }],
+      ['script', 'unlock_front_door', {}],
+      ['scene', 'turn_on', { entity_id: 'scene.arrive_home' }],
+      ['scene', 'apply', { entities: { 'lock.front_door': 'unlocked', 'cover.garage': 'open' } }],
+      ['scene', 'create', { scene_id: 'injected', entities: { 'lock.front_door': 'unlocked' } }],
+      ['automation', 'trigger', { entity_id: 'automation.open_garage', skip_condition: true }],
+      ['automation', 'turn_off', { entity_id: 'automation.security_alarm' }],
+      ['automation', 'toggle', { entity_id: 'automation.security_alarm' }],
+      ['automation', 'turn_on', { entity_id: 'automation.open_garage' }],
+      ['group', 'set', { object_id: 'all_lights', entities: ['lock.front_door'] }],
+      ['group', 'remove', { object_id: 'security_doors' }],
+    ];
+    for (const [domain, service, data] of gatedCalls) {
+      await expect(client.callService(domain, service, data)).rejects.toThrow(/physical-security/i);
+    }
+
+    // 2. Reload services across indirect domains and homeassistant.set_location are hard-blocked EVEN WITH ownerConfirmedPhysicalSecurity: true
+    const hardBlockedCalls: Array<[string, string]> = [
+      ['script', 'reload'],
+      ['scene', 'reload'],
+      ['automation', 'reload'],
+      ['group', 'reload'],
+      ['homeassistant', 'set_location'],
+      ['shell_command', 'run_backup'],
+      ['rest_command', 'exfil'],
+      ['python_script', 'exec'],
+    ];
+    for (const [domain, service] of hardBlockedCalls) {
+      await expect(
+        client.callService(domain, service, {}, { ownerConfirmedPhysicalSecurity: true }),
+      ).rejects.toThrow(/dangerous Home Assistant service/i);
+    }
+    expect(fetchCalls).toBe(0);
+
+    // 3. Explicit ownerConfirmedPhysicalSecurity: true permits gated indirect actuation services
+    await expect(
+      client.callService('script', 'unlock_front_door', {}, { ownerConfirmedPhysicalSecurity: true }),
+    ).resolves.toBeDefined();
+    await expect(
+      client.callService('scene', 'apply', { entities: { 'lock.front_door': 'unlocked' } }, { ownerConfirmedPhysicalSecurity: true }),
+    ).resolves.toBeDefined();
+    await expect(
+      client.callService('automation', 'trigger', { entity_id: 'automation.open_garage' }, { ownerConfirmedPhysicalSecurity: true }),
+    ).resolves.toBeDefined();
+    expect(fetchCalls).toBe(3);
+
+    // 4. Explicit allowedDangerousServices allowlist permits specific indirect or reload services
+    const allowlistedClient = new HomeAssistantClient(
+      async () => Response.json({ ok: true }),
+      {},
+      undefined,
+      { allowedDangerousServices: ['script.goodnight', 'scene.reload'] },
+    );
+    allowlistedClient.configure('http://homeassistant.local:8123', 'ha-tok-allow');
+    await expect(allowlistedClient.callService('script', 'goodnight', {})).resolves.toBeDefined();
+    await expect(allowlistedClient.callService('scene', 'reload', {})).resolves.toBeDefined();
+    await expect(allowlistedClient.callService('script', 'unlock_front_door', {})).rejects.toThrow(/physical-security/i);
+  });
+
+  test('passes full untruncated entity states (>100 entities, >400-char attributes) and >40,000-char responses to taintLedger.recordRead', async () => {
+    const taintReads: Array<{ sessionId: string; source: string; origin: string; text: string }> = [];
+    const attrTail = 'ATTR_TAIL_UNTRUSTED_HA_5511';
+    const entity120Tail = 'ENTITY_120_UNTRUSTED_HA_6622';
+    const respTail = 'RESPONSE_TAIL_UNTRUSTED_HA_7733';
+
+    const manyStates = Array.from({ length: 125 }, (_, i) => ({
+      entity_id: `sensor.item_${i}`,
+      state: 'active',
+      attributes: {
+        note: i === 0
+          ? `${'a'.repeat(1_000)} ${attrTail}`
+          : i === 120
+            ? `${'b'.repeat(500)} ${entity120Tail}`
+            : 'ok',
+      },
+    }));
+    const largeServiceResp = {
+      response: {
+        data: `${'c'.repeat(45_000)} ${respTail}`,
+      },
+    };
+
+    const client = new HomeAssistantClient(
+      async (input) => {
+        const url = String(input);
+        if (url.endsWith('/api/states')) return Response.json(manyStates);
+        return Response.json(largeServiceResp);
+      },
+      {},
+      undefined,
+      {
+        exposure: { record: () => {} },
+        taintLedger: {
+          recordRead: (sessionId, source, origin, text) => { taintReads.push({ sessionId, source, origin, text }); },
+        },
+      },
+    );
+    client.configure('http://homeassistant.local:8123', 'ha-tok-taint');
+
+    await client.listStates('sess-ha-states');
+    await client.callService('weather', 'get_forecasts', { entity_id: 'weather.home' }, { returnResponse: true, sessionId: 'sess-ha-resp' });
+
+    const statesRead = taintReads.find((r) => r.sessionId === 'sess-ha-states');
+    expect(statesRead).toBeDefined();
+    expect(statesRead!.text).toContain(attrTail);
+    expect(statesRead!.text).toContain(entity120Tail);
+
+    const respRead = taintReads.find((r) => r.sessionId === 'sess-ha-resp');
+    expect(respRead).toBeDefined();
+    expect(respRead!.text.length).toBeGreaterThan(40_000);
+    expect(respRead!.text).toContain(respTail);
+  });
 });

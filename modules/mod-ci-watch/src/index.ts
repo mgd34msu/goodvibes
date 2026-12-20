@@ -687,14 +687,19 @@ export class CiWatchService {
     if (!resolved) {
       return { minted: false, reason: 'Could not resolve GitHub origin remote or branch for push' };
     }
-    const existing = [...this.targets.values()].find(
+    const requestedProjectId = opts?.projectId?.trim() || undefined;
+    const matchingActive = [...this.targets.values()].filter(
       (t) =>
         t.retiredAt === undefined
         && t.forge === targetForge
         && t.owner === resolved.owner
         && t.repo === resolved.repo
-        && t.ref === resolved.ref,
+        && t.ref === resolved.ref
+        && (requestedProjectId === undefined || t.projectId === requestedProjectId),
     );
+    const existing = requestedProjectId === undefined
+      ? (matchingActive.find((t) => t.projectId === undefined) ?? matchingActive[0])
+      : matchingActive[0];
     if (existing) {
       // Invalidate any in-flight pre-push check(id) so stale pre-push results never overwrite/auto-retire the new push
       this.bumpTargetMutationRev(existing.id);

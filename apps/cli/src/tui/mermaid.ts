@@ -1,4 +1,4 @@
-import { createEmptyCell, safeTerminalLink, stringToLine, type Line } from './cell-grid.ts';
+import { appendZeroWidthCluster, createEmptyCell, safeTerminalLink, sanitizeCellChar, stringToLine, type Line } from './cell-grid.ts';
 import { getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, stripAnsi, truncateDisplay } from './width.ts';
 
 /**
@@ -433,26 +433,25 @@ export function placeDisplayText(base: string[], startCol: number, text: string)
   for (const cluster of segmentGraphemes(text)) {
     const w = graphemeDisplayWidth(cluster);
     if (w === 0) {
-      // Attach combining mark / VS16 / ZWJ to preceding placed glyph instead of dropping it
+      // Attach combining mark / VS16 / ZWJ to preceding placed glyph (bounded length & O(1))
       const attachCol = col - 1;
       if (attachCol >= 0 && attachCol < base.length) {
-        const leadCol = base[attachCol] === '' && attachCol > 0 ? attachCol - 1 : attachCol;
+        const isContinuation = base[attachCol] === '' && attachCol > 0;
+        const leadCol = isContinuation ? attachCol - 1 : attachCol;
         const prev = base[leadCol];
         if (prev && prev !== '') {
-          const prevW = graphemeDisplayWidth(prev);
-          const merged = prev + cluster;
-          const nextW = graphemeDisplayWidth(merged);
-          if (prevW < 2 && nextW >= 2) {
+          const attached = appendZeroWidthCluster(prev, cluster, isContinuation);
+          if (attached.widened) {
             if (col < base.length) {
               if (base[col] !== undefined && getDisplayWidth(base[col]!) > 1 && col + 1 < base.length && base[col + 1] === '') {
                 base[col + 1] = ' ';
               }
-              base[leadCol] = merged;
+              base[leadCol] = attached.char;
               base[col] = '';
               col += 1;
             }
           } else {
-            base[leadCol] = merged;
+            base[leadCol] = attached.char;
           }
         }
       }
@@ -468,7 +467,7 @@ export function placeDisplayText(base: string[], startCol: number, text: string)
       if (w === 2 && col + 1 < base.length && base[col + 1] !== undefined && getDisplayWidth(base[col + 1]!) > 1 && col + 2 < base.length && base[col + 2] === '') {
         base[col + 2] = ' ';
       }
-      base[col] = cluster;
+      base[col] = sanitizeCellChar(cluster);
       if (w === 2 && col + 1 < base.length) {
         base[col + 1] = '';
       }

@@ -5,6 +5,7 @@ import {
   MAX_CONCURRENT_FRAGMENT_STREAMS,
   MAX_TUNNEL_FRAGMENTS,
   RELAY_CODE_HEADER,
+  RELAY_FRAME_OVERHEAD_BYTES,
   RELAY_PAIRING_PREFIX,
   RELAY_PROTOCOL_VERSION,
   RelaySecureChannel,
@@ -199,16 +200,50 @@ export interface RelayTunnelDialer {
   dial(options: ClientRelayDialOptions, signal?: AbortSignal): Promise<RelayTunnelConnection>;
 }
 
+export interface WrapWebSocketRelaySocketOptions {
+  readonly maxBinaryFrameBytes?: number | undefined;
+  readonly maxPendingFrames?: number | undefined;
+  readonly maxPendingBytes?: number | undefined;
+}
+
+const DEFAULT_WS_RELAY_MAX_BINARY_FRAME_BYTES = DEFAULT_MAX_TUNNEL_MESSAGE_BYTES + RELAY_FRAME_OVERHEAD_BYTES;
+const DEFAULT_WS_RELAY_MAX_PENDING_FRAMES = 256;
+const DEFAULT_WS_RELAY_MAX_PENDING_BYTES = DEFAULT_MAX_TUNNEL_MESSAGE_BYTES;
+
 /**
  * Wrap an open WebSocket instance into a `ClientRelaySocket`.
  */
-export function wrapWebSocketAsRelaySocket(ws: WebSocket): ClientRelaySocket {
+export function wrapWebSocketAsRelaySocket(
+  ws: WebSocket,
+  options?: WrapWebSocketRelaySocketOptions,
+): ClientRelaySocket {
   ws.binaryType = 'arraybuffer';
+  const maxBinaryFrameBytes =
+    typeof options?.maxBinaryFrameBytes === 'number'
+    && Number.isFinite(options.maxBinaryFrameBytes)
+    && options.maxBinaryFrameBytes >= 128
+      ? Math.floor(options.maxBinaryFrameBytes)
+      : DEFAULT_WS_RELAY_MAX_BINARY_FRAME_BYTES;
+  const maxPendingFrames =
+    typeof options?.maxPendingFrames === 'number'
+    && Number.isFinite(options.maxPendingFrames)
+    && options.maxPendingFrames >= 1
+      ? Math.floor(options.maxPendingFrames)
+      : DEFAULT_WS_RELAY_MAX_PENDING_FRAMES;
+  const maxPendingBytes =
+    typeof options?.maxPendingBytes === 'number'
+    && Number.isFinite(options.maxPendingBytes)
+    && options.maxPendingBytes >= 128
+      ? Math.floor(options.maxPendingBytes)
+      : DEFAULT_WS_RELAY_MAX_PENDING_BYTES;
+
   const textListeners = new Set<(data: string) => void>();
   const binaryListeners = new Set<(data: Uint8Array) => void>();
   const closeListeners = new Set<(code?: number, reason?: string) => void>();
   let closedNotified = false;
   let pendingQueue: Promise<void> | null = null;
+  let pendingCount = 0;
+  let pendingBytes = 0;
 
   const deliverText = (text: string): void => {
     if (closedNotified) return;
@@ -220,63 +255,108 @@ export function wrapWebSocketAsRelaySocket(ws: WebSocket): ClientRelaySocket {
     for (const cb of [...binaryListeners]) cb(bytes);
   };
 
-  const enqueueAsync = (work: () => Promise<void>): void => {
-    const prev = pendingQueue ?? Promise.resolve();
-    const next = prev.then(work, work);
-    const tracked = next.finally(() => {
-      if (pendingQueue === tracked) {
-        pendingQueue = null;
-      }
-    });
-    pendingQueue = tracked;
-  };
-
   const notifyClose = (code?: number, reason?: string): void => {
     if (closedNotified) return;
     closedNotified = true;
+    pendingCount = 0;
+    pendingBytes = 0;
     for (const cb of [...closeListeners]) {
       try { cb(code, reason); } catch { /* ignore */ }
     }
   };
 
+  const failSocketLimit = (code: number, reason: string): void => {
+    try {
+      ws.close(code, reason);
+    } catch {
+      /* ignore */
+    }
+    notifyClose(code, reason);
+  };
+
+  const enqueueAsync = (byteSize: number, work: () => Promise<void>): boolean => {
+    if (closedNotified) return false;
+    const charged = Math.max(0, byteSize);
+    if (pendingCount + 1 > maxPendingFrames || pendingBytes + charged > maxPendingBytes) {
+      failSocketLimit(1009, 'recv-queue-overflow');
+      return false;
+    }
+    pendingCount += 1;
+    pendingBytes += charged;
+    const prev = pendingQueue ?? Promise.resolve();
+    const next = prev.then(work, work);
+    const tracked = next.finally(() => {
+      pendingCount = Math.max(0, pendingCount - 1);
+      pendingBytes = Math.max(0, pendingBytes - charged);
+      if (pendingQueue === tracked) {
+        pendingQueue = null;
+      }
+    });
+    pendingQueue = tracked;
+    return true;
+  };
+
   ws.addEventListener('message', (ev) => {
+    if (closedNotified) return;
     const data = ev.data as unknown;
     if (typeof data === 'string') {
       if (pendingQueue !== null) {
-        enqueueAsync(async () => { deliverText(data); });
+        enqueueAsync(data.length, async () => { deliverText(data); });
       } else {
         deliverText(data);
       }
       return;
     }
     if (data instanceof ArrayBuffer) {
+      if (data.byteLength > maxBinaryFrameBytes) {
+        failSocketLimit(1009, 'message-too-large');
+        return;
+      }
       const bytes = new Uint8Array(data);
       if (pendingQueue !== null) {
-        enqueueAsync(async () => { deliverBinary(bytes); });
+        enqueueAsync(bytes.byteLength, async () => { deliverBinary(bytes); });
       } else {
         deliverBinary(bytes);
       }
       return;
     }
     if (ArrayBuffer.isView(data)) {
+      if (data.byteLength > maxBinaryFrameBytes) {
+        failSocketLimit(1009, 'message-too-large');
+        return;
+      }
       const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
       if (pendingQueue !== null) {
-        enqueueAsync(async () => { deliverBinary(bytes); });
+        enqueueAsync(bytes.byteLength, async () => { deliverBinary(bytes); });
       } else {
         deliverBinary(bytes);
       }
       return;
     }
     if (typeof Blob !== 'undefined' && data instanceof Blob) {
-      // Kick off Blob decode immediately, but strictly serialize delivery in arrival order
-      // so Noise AEAD counters cannot desynchronize when smaller Blobs decode faster than larger ones.
+      if (data.size > maxBinaryFrameBytes) {
+        failSocketLimit(1009, 'message-too-large');
+        return;
+      }
+      if (pendingCount + 1 > maxPendingFrames || pendingBytes + data.size > maxPendingBytes) {
+        failSocketLimit(1009, 'recv-queue-overflow');
+        return;
+      }
+      // Kick off Blob decode only after passing size & queue bounds, while preserving strict
+      // arrival-order delivery so Noise AEAD counters cannot desynchronize.
       const bufPromise = data.arrayBuffer();
-      enqueueAsync(async () => {
+      enqueueAsync(data.size, async () => {
+        if (closedNotified) return;
         try {
           const buf = await bufPromise;
+          if (closedNotified) return;
+          if (buf.byteLength > maxBinaryFrameBytes) {
+            failSocketLimit(1009, 'message-too-large');
+            return;
+          }
           deliverBinary(new Uint8Array(buf));
         } catch {
-          notifyClose(1002, 'blob-decode-failed');
+          failSocketLimit(1002, 'blob-decode-failed');
         }
       });
     }

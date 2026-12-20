@@ -848,6 +848,7 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
 
       // 8c. A-R8 #1 & #5: deleted-session settle never resurrects fleet_nodes, late emitDelta is ignored,
       // and invalid-anchor rewindSessionMessages does not corrupt deltaOffsets for active streaming messages
+      engine.setSecretValuesProvider(undefined);
       const zSess = engine.createSession({ projectId: proj.id, title: 'Zombie Guard' });
       const zTurn = engine.sendMessage(zSess.id, 'zombie guard');
       const zTurnId = zTurn.turnId!;

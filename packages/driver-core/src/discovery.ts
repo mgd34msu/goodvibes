@@ -1,6 +1,6 @@
-import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { DriverId } from '@goodvibes/contracts';
 
 /**
@@ -37,6 +37,22 @@ export function isAntigravityBinaryPath(binaryPath: string): boolean {
   const trimmed = binaryPath.trim();
   if (!trimmed) return false;
   if (AGY_BINARY_NAMES.has(basename(trimmed).toLowerCase())) return true;
+  // Walk intermediate symlink hops (e.g. wrapper -> agy -> cli) so an intermediate
+  // symlink named `agy` / `antigravity` cannot be hidden behind a benign final target.
+  try {
+    let current = trimmed;
+    const visited = new Set<string>();
+    for (let hop = 0; hop < 40; hop += 1) {
+      if (AGY_BINARY_NAMES.has(basename(current).toLowerCase())) return true;
+      if (visited.has(current)) break;
+      visited.add(current);
+      const lst = lstatSync(current);
+      if (!lst.isSymbolicLink()) break;
+      const linkTarget = readlinkSync(current);
+      current = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(current), linkTarget);
+    }
+    if (AGY_BINARY_NAMES.has(basename(current).toLowerCase())) return true;
+  } catch { /* ignore missing/broken/unreadable path */ }
   try {
     if (existsSync(trimmed)) {
       const real = realpathSync(trimmed);
@@ -153,6 +169,199 @@ export function isPausedAntigravityCommand(
   if (isAntigravityBinaryPath(trimmed)) return true;
   const resolved = resolveHarnessBinary(trimmed, { env, ...(cwd ? { cwd } : {}), allowPausedAntigravity: true });
   return resolved !== null && isAntigravityBinaryPath(resolved);
+}
+
+const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const SHELL_WRAPPER_NAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ash', 'ksh']);
+
+function splitSimpleShellWords(raw: string): string[] {
+  const tokens: string[] = [];
+  let cur = '';
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (quote) {
+      if (quote === '"' && ch === '\\' && i + 1 < raw.length) {
+        cur += raw[i + 1]!;
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === '\\' && i + 1 < raw.length) {
+      cur += raw[i + 1]!;
+      i += 1;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = '';
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+/**
+ * Returns `true` if a command argv directly invokes OR wraps (via `env`, `nohup`, `nice`,
+ * `command`, `exec`, `stdbuf`, `timeout`, `time`, or `sh -c`) a paused Antigravity (`agy`) binary.
+ */
+export function isPausedAntigravityArgv(
+  argv: readonly string[],
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  cwd?: string,
+  depth = 0,
+): boolean {
+  if (!ANTIGRAVITY_HARNESS_PAUSED || argv.length === 0 || depth > 8) return false;
+  let idx = 0;
+  while (idx < argv.length && ENV_ASSIGNMENT_RE.test(argv[idx]!.trim())) {
+    idx += 1;
+  }
+  if (idx >= argv.length) return false;
+  const head = argv[idx]!.trim();
+  if (!head) return false;
+  if (isPausedAntigravityCommand(head, env, cwd)) return true;
+
+  const base = basename(head).toLowerCase();
+  if (base === 'env') {
+    let i = idx + 1;
+    let nextCwd = cwd;
+    while (i < argv.length) {
+      const tok = argv[i]!.trim();
+      if (!tok) {
+        i += 1;
+        continue;
+      }
+      if (tok === '--') {
+        i += 1;
+        break;
+      }
+      if (tok === '-S' || tok === '--split-string') {
+        const splitArg = argv[i + 1];
+        if (typeof splitArg === 'string') {
+          const splitTokens = splitSimpleShellWords(splitArg);
+          if (isPausedAntigravityArgv([...splitTokens, ...argv.slice(i + 2)], env, nextCwd, depth + 1)) {
+            return true;
+          }
+        }
+        i += 2;
+        continue;
+      }
+      if (tok.startsWith('--split-string=')) {
+        const splitTokens = splitSimpleShellWords(tok.slice('--split-string='.length));
+        if (isPausedAntigravityArgv([...splitTokens, ...argv.slice(i + 1)], env, nextCwd, depth + 1)) {
+          return true;
+        }
+        i += 1;
+        continue;
+      }
+      if (tok === '-C' || tok === '--chdir') {
+        const dirArg = argv[i + 1]?.trim();
+        if (dirArg) nextCwd = nextCwd ? resolve(nextCwd, dirArg) : resolve(dirArg);
+        i += 2;
+        continue;
+      }
+      if (tok.startsWith('--chdir=')) {
+        const dirArg = tok.slice('--chdir='.length).trim();
+        if (dirArg) nextCwd = nextCwd ? resolve(nextCwd, dirArg) : resolve(dirArg);
+        i += 1;
+        continue;
+      }
+      if (tok === '-u' || tok === '--unset' || tok === '-P' || tok === '-a' || tok === '--argv0') {
+        i += 2;
+        continue;
+      }
+      if (tok.startsWith('-')) {
+        i += 1;
+        continue;
+      }
+      if (ENV_ASSIGNMENT_RE.test(tok)) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    if (i < argv.length) {
+      return isPausedAntigravityArgv(argv.slice(i), env, nextCwd, depth + 1);
+    }
+    return false;
+  }
+
+  if (base === 'nohup' || base === 'command' || base === 'time' || base === 'exec') {
+    let i = idx + 1;
+    while (i < argv.length) {
+      const tok = argv[i]!.trim();
+      if (tok === '--') {
+        i += 1;
+        break;
+      }
+      if (base === 'exec' && tok === '-a') {
+        i += 2;
+        continue;
+      }
+      if (tok.startsWith('-')) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    return i < argv.length ? isPausedAntigravityArgv(argv.slice(i), env, cwd, depth + 1) : false;
+  }
+
+  if (base === 'nice' || base === 'stdbuf' || base === 'timeout') {
+    let i = idx + 1;
+    while (i < argv.length) {
+      const tok = argv[i]!.trim();
+      if (tok === '--') {
+        i += 1;
+        break;
+      }
+      if (
+        (base === 'nice' && (tok === '-n' || tok === '--adjustment'))
+        || (base === 'stdbuf' && (tok === '-i' || tok === '-o' || tok === '-e'))
+        || (base === 'timeout' && (tok === '-k' || tok === '-s' || tok === '--kill-after' || tok === '--signal'))
+      ) {
+        i += 2;
+        continue;
+      }
+      if (tok.startsWith('-')) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    // `timeout` takes a positional duration argument before the wrapped command
+    if (base === 'timeout' && i < argv.length) {
+      i += 1;
+    }
+    return i < argv.length ? isPausedAntigravityArgv(argv.slice(i), env, cwd, depth + 1) : false;
+  }
+
+  if (SHELL_WRAPPER_NAMES.has(base)) {
+    for (let i = idx + 1; i < argv.length - 1; i += 1) {
+      const tok = argv[i]!.trim();
+      if (tok === '--') break;
+      if (/^-[a-zA-Z]*c$/.test(tok)) {
+        const script = argv[i + 1] ?? '';
+        for (const segment of script.split(/[;&|\n]+/)) {
+          const words = splitSimpleShellWords(segment.trim());
+          if (words.length > 0 && isPausedAntigravityArgv(words, env, cwd, depth + 1)) {
+            return true;
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  return false;
 }
 
 export interface DiscoveredHarness {

@@ -78,6 +78,12 @@ export function WorkView(props: {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
   };
 
+  const [creatingContract, setCreatingContract] = useState(false);
+  const [runningContract, setRunningContract] = useState(false);
+  const [addingTask, setAddingTask] = useState(false);
+  const creatingContractRef = useRef(false);
+  const runningContractRef = useRef(false);
+  const addingTaskRef = useRef(false);
   const inFlightApprovalIdsRef = useRef<Set<string>>(new Set());
 
   const resolveWorkApproval = async (
@@ -101,7 +107,9 @@ export function WorkView(props: {
     } catch (err) {
       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
     } finally {
-      inFlightApprovalIdsRef.current.delete(approvalId);
+      if (isCurrentHost(reqClient, reqHostGen)) {
+        inFlightApprovalIdsRef.current.delete(approvalId);
+      }
     }
   };
 
@@ -141,6 +149,13 @@ export function WorkView(props: {
       contractsGenRef.current += 1;
       detailGenRef.current += 1;
       usageGenRef.current += 1;
+      inFlightApprovalIdsRef.current.clear();
+      creatingContractRef.current = false;
+      setCreatingContract(false);
+      runningContractRef.current = false;
+      setRunningContract(false);
+      addingTaskRef.current = false;
+      setAddingTask(false);
       setContractsEnabled(true);
       setObserveEnabled(true);
       setContracts([]);
@@ -321,11 +336,13 @@ export function WorkView(props: {
               <button
                 type="button"
                 className="gv-btn gv-btn-accent"
-                disabled={!newTitle.trim() || !newGoal.trim()}
+                disabled={creatingContract || !newTitle.trim() || !newGoal.trim()}
                 onClick={async () => {
                   const reqClient = client;
-                  if (!reqClient) return;
+                  if (!reqClient || creatingContractRef.current) return;
                   const reqHostGen = hostGenRef.current;
+                  creatingContractRef.current = true;
+                  setCreatingContract(true);
                   try {
                     const criteria = parseContractCriteria(newGoal, newCriteria);
                     const created = await callWithStepUp<ContractRow>('contracts.create', {
@@ -343,10 +360,15 @@ export function WorkView(props: {
                     if (isCurrentHost(reqClient, reqHostGen)) onNotify('Created work contract', 'success');
                   } catch (err) {
                     if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                  } finally {
+                    if (isCurrentHost(reqClient, reqHostGen)) {
+                      creatingContractRef.current = false;
+                      setCreatingContract(false);
+                    }
                   }
                 }}
               >
-                <Plus size={13} /> Create Contract
+                <Plus size={13} /> {creatingContract ? 'Creating…' : 'Create Contract'}
               </button>
 
               <div className="gv-section-label">Contracts ({contracts.length})</div>
@@ -398,11 +420,14 @@ export function WorkView(props: {
                     <button
                       type="button"
                       className="gv-btn gv-btn-accent"
+                      disabled={runningContract}
                       onClick={async () => {
                         const reqClient = client;
                         const reqContractId = selectedContractId;
-                        if (!reqClient || !reqContractId) return;
+                        if (!reqClient || !reqContractId || runningContractRef.current) return;
                         const reqHostGen = hostGenRef.current;
+                        runningContractRef.current = true;
+                        setRunningContract(true);
                         try {
                           const candidates = Array.from({ length: bestOfCount }, (_, idx) => ({
                             label: `Attempt ${idx + 1}`,
@@ -417,10 +442,15 @@ export function WorkView(props: {
                           if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Launched Best-of-${bestOfCount} contract run`, 'success');
                         } catch (err) {
                           if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                        } finally {
+                          if (isCurrentHost(reqClient, reqHostGen)) {
+                            runningContractRef.current = false;
+                            setRunningContract(false);
+                          }
                         }
                       }}
                     >
-                      Run Best-of-{bestOfCount}
+                      {runningContract ? 'Launching…' : `Run Best-of-${bestOfCount}`}
                     </button>
                   </div>
                 )}
@@ -449,15 +479,17 @@ export function WorkView(props: {
                     <button
                       type="button"
                       className="gv-btn gv-btn-accent"
-                      disabled={!newTaskTitle.trim()}
+                      disabled={addingTask || !newTaskTitle.trim()}
                       onClick={async () => {
                         const reqClient = client;
                         const reqContractId = selectedContractId;
-                        if (!reqClient || !reqContractId) return;
+                        if (!reqClient || !reqContractId || addingTaskRef.current) return;
                         const reqHostGen = hostGenRef.current;
                         const validDep = newTaskDep && tasks.some((t) => t.id === newTaskDep && t.contractId === reqContractId)
                           ? newTaskDep
                           : '';
+                        addingTaskRef.current = true;
+                        setAddingTask(true);
                         try {
                           await callWithStepUp('contracts.tasks.add', {
                             contractId: reqContractId,
@@ -472,10 +504,15 @@ export function WorkView(props: {
                           }
                         } catch (err) {
                           if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                        } finally {
+                          if (isCurrentHost(reqClient, reqHostGen)) {
+                            addingTaskRef.current = false;
+                            setAddingTask(false);
+                          }
                         }
                       }}
                     >
-                      Add Task
+                      {addingTask ? 'Adding…' : 'Add Task'}
                     </button>
                   </div>
 

@@ -9,6 +9,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   writeFileSync,
@@ -48,9 +49,9 @@ const HIGH_RISK_CAP_SET = new Set<string>(HIGH_RISK_CAPABILITIES);
 
 export const PLUGIN_NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
 export const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
-const MAX_MANIFEST_BYTES = 1024 * 1024;
+export const MAX_MANIFEST_BYTES = 1024 * 1024;
 
-function readRegularFileNoFollow(filePath: string, maxBytes?: number): Buffer {
+export function readRegularFileNoFollow(filePath: string, maxBytes?: number): Buffer {
   const lst = lstatSync(filePath);
   if (lst.isSymbolicLink()) {
     throw new Error(`Refused symbolic link: "${filePath}"`);
@@ -74,7 +75,22 @@ function readRegularFileNoFollow(filePath: string, maxBytes?: number): Buffer {
     if (maxBytes !== undefined && fst.size > maxBytes) {
       throw new Error(`File exceeded ${maxBytes} byte limit: "${filePath}"`);
     }
-    return readFileSync(fd);
+    if (maxBytes === undefined) {
+      return readFileSync(fd);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const buf = Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, maxBytes + 1)));
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.byteLength, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxBytes) {
+        throw new Error(`File exceeded ${maxBytes} byte limit: "${filePath}"`);
+      }
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total);
   } finally {
     closeSync(fd);
   }
@@ -652,6 +668,9 @@ export class PluginTrustStore {
       throw new Error(`Invalid plugin name: "${pluginName}"`);
     }
     const split = splitQualifiedTrustName(pluginName);
+    if (!split.id || FORBIDDEN_PROTO_KEYS.has(split.id)) {
+      throw new Error(`Invalid plugin name: "${pluginName}"`);
+    }
     let effectiveKind =
       opts?.kind?.trim()
       || split.kind
@@ -685,7 +704,7 @@ export class PluginTrustStore {
       throw new Error(`Invalid plugin name: "${pluginName}"`);
     }
     const record: PluginTrustRecord = {
-      pluginName: storageKey,
+      pluginName: split.id,
       ...(effectiveKind ? { kind: effectiveKind } : {}),
       tier,
       updatedAt: new Date().toISOString(),

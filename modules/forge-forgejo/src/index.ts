@@ -311,7 +311,7 @@ export function createForgejoModule(
         const sid = sessionId?.trim();
         if (!sid || !text) return;
         options?.exposure?.record(sid, 'forgejo', origin);
-        options?.taintLedger?.recordRead(sid, 'forgejo', origin, text.slice(0, 32_768));
+        options?.taintLedger?.recordRead(sid, 'forgejo', origin, text);
       };
       ctx.registerRpc({
         method: 'forgejo.prs.list',

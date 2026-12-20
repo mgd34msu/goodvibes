@@ -1270,7 +1270,7 @@ export class EventSink {
           .run(event.itemId, event.sessionId);
         break;
       case 'turn.started':
-        this.db.query('UPDATE sessions SET status = ?, active_turn_id = ?, updated_at = ? WHERE id = ?')
+        this.db.query('UPDATE sessions SET status = ?, active_turn_id = ?, updated_at = ? WHERE id = ? AND status != \'closed\'')
           .run('running', event.turnId, now, event.sessionId);
         this.db.query(`
           INSERT INTO messages (id, session_id, turn_id, role, content, driver_id, delivery_state, tools_json, created_at, updated_at)
@@ -1337,20 +1337,20 @@ export class EventSink {
       case 'turn.completed':
         this.db.query('UPDATE messages SET content = ?, delivery_state = \'sent\', updated_at = ? WHERE id = ?')
           .run(event.content, now, event.assistantMessageId);
-        this.db.query('UPDATE sessions SET status = \'idle\', active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?')
+        this.db.query('UPDATE sessions SET status = CASE WHEN status = \'closed\' THEN \'closed\' ELSE \'idle\' END, active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?')
           .run(now, event.sessionId, event.turnId);
         break;
       case 'turn.cancelled':
         this.db.query('UPDATE messages SET content = ?, delivery_state = \'cancelled\', updated_at = ? WHERE id = ?')
           .run(event.partialContent, now, event.assistantMessageId);
-        this.db.query('UPDATE sessions SET status = \'idle\', active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?')
+        this.db.query('UPDATE sessions SET status = CASE WHEN status = \'closed\' THEN \'closed\' ELSE \'idle\' END, active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?')
           .run(now, event.sessionId, event.turnId);
         break;
       case 'turn.failed':
         this.db.query(
           'UPDATE messages SET content = CASE WHEN content = \'\' THEN \'Error: \' || ? WHEN INSTR(content, ?) > 0 THEN content ELSE content || CHAR(10) || CHAR(10) || \'> **Error:** \' || ? END, delivery_state = \'failed\', updated_at = ? WHERE id = ?',
         ).run(event.error, event.error, event.error, now, event.assistantMessageId);
-        this.db.query('UPDATE sessions SET status = \'idle\', active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?')
+        this.db.query('UPDATE sessions SET status = CASE WHEN status = \'closed\' THEN \'closed\' ELSE \'idle\' END, active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?')
           .run(now, event.sessionId, event.turnId);
         break;
       case 'approval.requested':
@@ -1368,13 +1368,13 @@ export class EventSink {
           a.detail ?? null, a.status, a.decisionReason ?? null, a.createdAt, a.resolvedAt ?? null,
         );
         if (event.type === 'approval.requested') {
-          this.db.query('UPDATE sessions SET status = \'waiting_approval\', updated_at = ? WHERE id = ?').run(now, a.sessionId);
+          this.db.query('UPDATE sessions SET status = \'waiting_approval\', updated_at = ? WHERE id = ? AND status != \'closed\'').run(now, a.sessionId);
         } else {
           const stillPending = this.db.query<{ cnt: number }, [string]>(
             "SELECT COUNT(*) AS cnt FROM approvals WHERE session_id = ? AND status = 'pending'",
           ).get(a.sessionId)?.cnt ?? 0;
           if (stillPending === 0) {
-            this.db.query('UPDATE sessions SET status = CASE WHEN active_turn_id IS NOT NULL THEN \'running\' ELSE \'idle\' END, updated_at = ? WHERE id = ?')
+            this.db.query('UPDATE sessions SET status = CASE WHEN active_turn_id IS NOT NULL THEN \'running\' ELSE \'idle\' END, updated_at = ? WHERE id = ? AND status != \'closed\'')
               .run(now, a.sessionId);
           }
         }
@@ -1909,10 +1909,14 @@ export class EventSink {
             }
           }
         }
-      } catch {
-        // Fail-open on FTS5 corruption or missing virtual table
-        this.fts5Enabled = false;
-        this.disableBrokenFts5Triggers();
+      } catch (err) {
+        // Only permanently disable FTS5 and drop sync triggers on actual virtual-table
+        // absence or structural corruption; query/syntax errors fall back for this single
+        // query without mutating daemon or DB FTS5 state.
+        if (isFts5StructuralCorruptionError(err)) {
+          this.fts5Enabled = false;
+          this.disableBrokenFts5Triggers();
+        }
         msgRows = runFallbackScan();
       }
     } else {
@@ -2342,15 +2346,58 @@ const MAX_FTS5_QUERY_CHARS = 2048;
 const MAX_FTS5_QUERY_TOKENS = 32;
 const MAX_FTS5_TOKEN_CHARS = 128;
 
+function stripLoneSurrogatesAndNul(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    if (code === 0) continue;
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      if (i + 1 < input.length) {
+        const next = input.charCodeAt(i + 1);
+        if (next >= 0xDC00 && next <= 0xDFFF) {
+          out += input[i]! + input[i + 1]!;
+          i += 1;
+          continue;
+        }
+      }
+      // Drop unpaired high surrogate so UTF-16 -> UTF-8 SQLite FTS5 binding never fails.
+      continue;
+    }
+    if (code >= 0xDC00 && code <= 0xDFFF) {
+      // Drop unpaired low surrogate.
+      continue;
+    }
+    out += input[i]!;
+  }
+  return out;
+}
+
+function isFts5StructuralCorruptionError(err: unknown): boolean {
+  const code = err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+    ? (err as { code: string }).code
+    : '';
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    code === 'SQLITE_CORRUPT'
+    || code === 'SQLITE_CORRUPT_VTAB'
+    || code === 'SQLITE_NOTADB'
+    || /no such table\s*:\s*messages_fts/i.test(msg)
+    || /no such module\s*:\s*fts5/i.test(msg)
+    || /vtable constructor failed/i.test(msg)
+    || /database disk image is malformed/i.test(msg)
+    || /malformed inverted index|corrupt/i.test(msg)
+  );
+}
+
 /**
  * Safely split arbitrary user input into bounded token-based FTS5 prefix `MATCH` terms
  * (`"foo"* AND "bar"*`), neutralizing FTS5 operators (`AND`, `OR`, `NOT`, `NEAR`, `:`, `^`, `*`, `(`, `)`, `-`, `+`),
- * enforcing bounded query/token limits to prevent synchronous event-loop DoS,
- * and returning `null` when the input contains no indexable unicode61 letter/number tokens
- * or exceeds safe FTS5 bounds (allowing callers to fall back safely).
+ * stripping NUL bytes and unpaired UTF-16 surrogates, enforcing bounded query/token limits to prevent
+ * synchronous event-loop DoS, and returning `null` when the input contains no indexable unicode61
+ * letter/number tokens or exceeds safe FTS5 bounds (allowing callers to fall back safely).
  */
 export function buildFts5MatchQuery(rawQuery: string): string | null {
-  const cleaned = rawQuery.replace(/\0/g, '').trim();
+  const cleaned = stripLoneSurrogatesAndNul(rawQuery).trim();
   if (!cleaned || cleaned.length > MAX_FTS5_QUERY_CHARS) {
     return null;
   }

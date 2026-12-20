@@ -4,6 +4,7 @@ import type { DriverMcpServerSpec, DriverSession } from '@goodvibes/driver-core'
 import { ensurePrivateSafeTmpCwd } from '@goodvibes/sandbox';
 import { isUnresolvedSecretRefValue, type EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
+  containsSecretReference,
   createMcpAutonomousElicitationHandler,
   McpHttpClient,
   mcpOAuthSecretKey,
@@ -19,6 +20,31 @@ import type { ActiveMcpToolCallContext, DaemonContext, McpConnectConfig } from '
 const MCP_SECRET_REF_VALUE_RE = /(?:^|\s)(?:op|secret|goodvibes):\/\//i;
 const PLAIN_HTTP_URL_RE = /^https?:\/\//i;
 
+export function valueContainsMcpSecretRef(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (containsSecretReference(trimmed)) {
+    return true;
+  }
+  if (isUnresolvedSecretRefValue(trimmed) && !PLAIN_HTTP_URL_RE.test(trimmed)) {
+    return true;
+  }
+  return MCP_SECRET_REF_VALUE_RE.test(trimmed);
+}
+
+export function findUntrustedMcpSecretRef(
+  rec: Record<string, string> | undefined,
+): string | null {
+  if (!rec) return null;
+  for (const [k, v] of Object.entries(rec)) {
+    if (typeof v !== 'string') continue;
+    if (valueContainsMcpSecretRef(v)) {
+      return k;
+    }
+  }
+  return null;
+}
+
 function recordContainsSecretRef(
   rawRec: Record<string, string> | undefined,
   resolvedRec?: Record<string, string> | undefined,
@@ -31,10 +57,7 @@ function recordContainsSecretRef(
     if (resolvedRec && Object.hasOwn(resolvedRec, k) && resolvedRec[k] !== v) {
       return true;
     }
-    if (isUnresolvedSecretRefValue(trimmed) && !PLAIN_HTTP_URL_RE.test(trimmed)) {
-      return true;
-    }
-    if (MCP_SECRET_REF_VALUE_RE.test(trimmed)) {
+    if (valueContainsMcpSecretRef(trimmed)) {
       return true;
     }
   }

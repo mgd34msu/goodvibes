@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { discoverCaldavCalendars, reportCaldavEvents } from './caldav.ts';
+import { discoverCaldavCalendars, patchAttendeePartstatInIcs, reportCaldavEvents } from './caldav.ts';
 import { CalendarStore } from './index.ts';
 
 describe('mod-calendar', () => {
@@ -99,6 +99,129 @@ describe('mod-calendar', () => {
         }),
       ).resolves.toEqual([]);
       expect(fetchCalls).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('addSubscription rolls back SQLite row atomically on secretStore failure, rejects control characters, and stores normalized URL', () => {
+    const db = new Database(':memory:');
+    const storedSecrets = new Map<string, string>();
+    let failSet = true;
+    const secretStore = {
+      get: (k: string) => storedSecrets.get(k),
+      set: (k: string, v: string) => {
+        if (failSet) throw new Error('Simulated vault write failure');
+        storedSecrets.set(k, v);
+      },
+      delete: (k: string) => storedSecrets.delete(k),
+    };
+    try {
+      const store = new CalendarStore(db, { secretStore });
+
+      // 1. Secret store failure MUST roll back SQLite insert (zero orphaned subscription rows)
+      expect(() =>
+        store.accounts.addSubscription({
+          label: 'Failing Sub',
+          url: 'https://feeds.example.com/private/feed.ics',
+        }),
+      ).toThrow(/Simulated vault write failure/);
+      expect(store.accounts.listSubscriptions()).toEqual([]);
+
+      // 2. Embedded CR/LF/NUL control characters in URL MUST be rejected
+      failSet = false;
+      expect(() =>
+        store.accounts.addSubscription({
+          label: 'CRLF Sub',
+          url: 'https://feeds.example.com/private/\r\nfeed.ics',
+        }),
+      ).toThrow(/control characters/i);
+      expect(store.accounts.listSubscriptions()).toEqual([]);
+
+      // 3. Normalized URL is stored cleanly when valid
+      const sub = store.accounts.addSubscription({
+        label: 'Normalized Sub',
+        url: '  HTTPS://FEEDS.EXAMPLE.COM/private/feed.ics  ',
+      });
+      expect(store.accounts.listSubscriptions()).toHaveLength(1);
+      expect(storedSecrets.get(`calendar.subscription.${sub.id}`)).toBe('https://feeds.example.com/private/feed.ics');
+    } finally {
+      db.close();
+    }
+  });
+
+  test('patchAttendeePartstatInIcs matches exact ATTENDEE property name and ignores ATTENDEE-prefixed custom properties', () => {
+    const ics = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'BEGIN:VEVENT',
+      'UID:ev-prefix-1',
+      'SUMMARY:Review',
+      'ATTENDEE-DELEGATE:mailto:alice@example.com',
+      'ATTENDEE_EXTRA;X-ROLE=OBS:mailto:alice@example.com',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+
+    const patched = patchAttendeePartstatInIcs(ics, 'alice@example.com', 'ACCEPTED');
+    // Custom ATTENDEE-prefixed lines must remain completely unmodified
+    expect(patched).toContain('ATTENDEE-DELEGATE:mailto:alice@example.com');
+    expect(patched).toContain('ATTENDEE_EXTRA;X-ROLE=OBS:mailto:alice@example.com');
+    expect(patched).not.toContain('ATTENDEE-DELEGATE;PARTSTAT=');
+    // Real ATTENDEE RSVP line must be inserted
+    expect(patched).toContain('ATTENDEE;PARTSTAT=ACCEPTED:mailto:alice@example.com');
+  });
+
+  test('syncMicrosoftGraphCalendar rejects impossible calendar dates on UTC and offset timestamps without silent rollover', async () => {
+    const db = new Database(':memory:');
+    const secrets = new Map<string, string>();
+    const secretStore = {
+      get: (k: string) => secrets.get(k),
+      set: (k: string, v: string) => { secrets.set(k, v); },
+      delete: (k: string) => secrets.delete(k),
+    };
+    const fakeFetch: typeof fetch = (async () => Response.json({
+      value: [
+        {
+          id: 'ev-bad-utc',
+          subject: 'Impossible Feb 31 UTC',
+          start: { dateTime: '2026-02-31T10:00:00.0000000', timeZone: 'UTC' },
+          end: { dateTime: '2026-02-31T11:00:00.0000000', timeZone: 'UTC' },
+        },
+        {
+          id: 'ev-bad-z',
+          subject: 'Impossible Feb 31 Z',
+          start: { dateTime: '2026-02-31T10:00:00Z', timeZone: 'UTC' },
+          end: { dateTime: '2026-02-31T11:00:00Z', timeZone: 'UTC' },
+        },
+        {
+          id: 'ev-bad-offset',
+          subject: 'Impossible Apr 31 Offset',
+          start: { dateTime: '2026-04-31T10:00:00+02:00' },
+          end: { dateTime: '2026-04-31T11:00:00+02:00' },
+        },
+        {
+          id: 'ev-valid-leap',
+          subject: 'Valid Leap Day',
+          start: { dateTime: '2024-02-29T10:00:00.0000000', timeZone: 'UTC' },
+          end: { dateTime: '2024-02-29T11:00:00.0000000', timeZone: 'UTC' },
+        },
+      ],
+    })) as unknown as typeof fetch;
+
+    try {
+      const store = new CalendarStore(db, { secretStore, fetchImpl: fakeFetch });
+      store.accounts.registerAccount({
+        id: 'ms-dates',
+        label: 'Outlook',
+        provider: 'msgraph-oauth',
+        emailOrUser: 'owner@outlook.test',
+        credentials: { accessToken: 'ms-tok', expiresAt: Date.now() + 600_000 },
+      });
+      const res = await store.syncMicrosoftGraphCalendar('ms-dates');
+      expect(res.synced).toBe(1);
+      const events = store.range('2024-01-01T00:00:00Z', '2027-01-01T00:00:00Z');
+      expect(events.map((e) => e.title)).toEqual(['Valid Leap Day']);
     } finally {
       db.close();
     }

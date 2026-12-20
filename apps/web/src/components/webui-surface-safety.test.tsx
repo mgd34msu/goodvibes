@@ -1,0 +1,529 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { createInitialClientState, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import type { ApprovalRecord, SessionRecord } from '@goodvibes/contracts';
+import { executeAppSlashCommand } from '../App.tsx';
+import {
+  APPROVAL_HOTKEY_GRACE_MS,
+  evaluateApprovalHotkey,
+  isApprovalCardVisibleInViewport,
+} from '../lib/approval-hotkey-guard.ts';
+import {
+  bootstrapLocalLoopbackSessionDetailed,
+  clearLocalReauthReloadGuard,
+  extractLocalBootstrapNonceFromHtml,
+  resolveDaemonConnection,
+  triggerGuardedLocalReauthReload,
+} from '../lib/desktop-bridge.ts';
+import { ChatView } from './ChatView.tsx';
+import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
+
+class MemoryStorage {
+  private readonly map = new Map<string, string>();
+  getItem(k: string): string | null {
+    return this.map.has(k) ? this.map.get(k)! : null;
+  }
+  setItem(k: string, v: string): void {
+    this.map.set(k, v);
+  }
+  removeItem(k: string): void {
+    this.map.delete(k);
+  }
+  clear(): void {
+    this.map.clear();
+  }
+}
+
+const origWindow = (globalThis as { window?: unknown }).window;
+const origDocument = (globalThis as { document?: unknown }).document;
+const origFetch = globalThis.fetch;
+
+function installFakeBrowser(href: string, initialMetaNonce?: string): {
+  readonly sessionStorage: MemoryStorage;
+  readonly localStorage: MemoryStorage;
+  reloadCount: number;
+  getMetaNonce: () => string | null;
+} {
+  const url = new URL(href);
+  const sessionStorage = new MemoryStorage();
+  const localStorage = new MemoryStorage();
+  let metaNonce: string | null = initialMetaNonce ?? null;
+  let reloadCount = 0;
+
+  const state = {
+    sessionStorage,
+    localStorage,
+    get reloadCount() {
+      return reloadCount;
+    },
+    set reloadCount(v: number) {
+      reloadCount = v;
+    },
+    getMetaNonce: () => metaNonce,
+  };
+
+  (globalThis as { window?: unknown }).window = {
+    location: {
+      href: url.href,
+      origin: url.origin,
+      protocol: url.protocol,
+      host: url.host,
+      hostname: url.hostname,
+      pathname: url.pathname,
+      search: url.search,
+      hash: url.hash,
+      reload() {
+        reloadCount += 1;
+      },
+    },
+    history: {
+      replaceState() {},
+    },
+    localStorage,
+    sessionStorage,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  (globalThis as { document?: unknown }).document = {
+    visibilityState: 'visible',
+    head: {
+      appendChild(el: { readonly content?: string }) {
+        if (typeof el.content === 'string') metaNonce = el.content;
+      },
+    },
+    createElement() {
+      const node: { name?: string; content?: string; setAttribute(k: string, v: string): void } = {
+        setAttribute(k: string, v: string) {
+          if (k === 'name') this.name = v;
+          if (k === 'content') this.content = v;
+        },
+      };
+      return node;
+    },
+    querySelector(sel: string) {
+      if (sel === 'meta[name="gv-local-bootstrap"]' && metaNonce !== null) {
+        return {
+          getAttribute(attr: string) {
+            return attr === 'content' ? metaNonce : null;
+          },
+          setAttribute(attr: string, val: string) {
+            if (attr === 'content') metaNonce = val;
+          },
+        };
+      }
+      return null;
+    },
+  };
+
+  return state;
+}
+
+afterEach(() => {
+  if (origWindow === undefined) {
+    delete (globalThis as { window?: unknown }).window;
+  } else {
+    (globalThis as { window?: unknown }).window = origWindow;
+  }
+  if (origDocument === undefined) {
+    delete (globalThis as { document?: unknown }).document;
+  } else {
+    (globalThis as { document?: unknown }).document = origDocument;
+  }
+  globalThis.fetch = origFetch;
+});
+
+function readWebFile(relPath: string): string {
+  return readFileSync(resolve(import.meta.dir, '..', relPath), 'utf8');
+}
+
+function mkSession(id: string, title: string): SessionRecord {
+  return {
+    id,
+    projectId: 'proj_1',
+    title,
+    driverId: 'native',
+    status: 'idle',
+    activeTurnId: null,
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+}
+
+function mkApproval(id: string, sessionId: string, summary: string): ApprovalRecord {
+  return {
+    id,
+    callId: `call_${id}`,
+    sessionId,
+    turnId: 'turn_1',
+    toolName: 'exec',
+    riskClass: 'exec',
+    status: 'pending',
+    summary,
+    createdAt: 1000,
+  };
+}
+
+describe('Approval hotkey visibility, grace window, and docking guards', () => {
+  test('evaluateApprovalHotkey enforces arrival grace, visibility, modifier, and overlay/focus guards', () => {
+    const base = {
+      key: 'y',
+      inFlight: false,
+      hasBlockingOverlay: false,
+      focusOrTargetBlocked: false,
+      documentVisible: true,
+      cardVisible: true,
+      shownAt: 1000,
+      now: 1000 + APPROVAL_HOTKEY_GRACE_MS,
+    };
+
+    // Allowed strictly once grace elapsed, card visible, no modifiers, no blocking UI
+    expect(evaluateApprovalHotkey(base)).toEqual({ action: 'approve', scope: 'once' });
+    expect(evaluateApprovalHotkey({ ...base, key: 'a' })).toEqual({ action: 'approve', scope: 'session' });
+    expect(evaluateApprovalHotkey({ ...base, key: 'w' })).toEqual({ action: 'approve', scope: 'workspace' });
+    expect(evaluateApprovalHotkey({ ...base, key: 'n' })).toEqual({ action: 'deny', scope: 'once' });
+
+    // Blocked during arrival grace window or when never shown
+    expect(evaluateApprovalHotkey({ ...base, now: 1000 + APPROVAL_HOTKEY_GRACE_MS - 1 })).toBeNull();
+    expect(evaluateApprovalHotkey({ ...base, shownAt: 0 })).toBeNull();
+
+    // Blocked when card is off-screen or document hidden
+    expect(evaluateApprovalHotkey({ ...base, cardVisible: false })).toBeNull();
+    expect(evaluateApprovalHotkey({ ...base, documentVisible: false })).toBeNull();
+
+    // Blocked when Shift/Ctrl/Meta/Alt held, repeat/IME composing, or in-flight
+    expect(evaluateApprovalHotkey({ ...base, shiftKey: true, key: 'Y' })).toBeNull();
+    expect(evaluateApprovalHotkey({ ...base, shiftKey: true })).toBeNull();
+    expect(evaluateApprovalHotkey({ ...base, ctrlKey: true })).toBeNull();
+    expect(evaluateApprovalHotkey({ ...base, repeat: true })).toBeNull();
+    expect(evaluateApprovalHotkey({ ...base, isComposing: true })).toBeNull();
+    expect(evaluateApprovalHotkey({ ...base, inFlight: true })).toBeNull();
+
+    // Blocked when modal/menu/inspector is open or focused
+    expect(evaluateApprovalHotkey({ ...base, hasBlockingOverlay: true })).toBeNull();
+    expect(evaluateApprovalHotkey({ ...base, focusOrTargetBlocked: true })).toBeNull();
+  });
+
+  test('isApprovalCardVisibleInViewport rejects off-screen and tray-clipped approval cards', () => {
+    const makeFakeCard = (
+      rect: { top: number; bottom: number; left: number; right: number; width: number; height: number },
+      trayRect?: { top: number; bottom: number },
+    ): HTMLElement =>
+      ({
+        getBoundingClientRect: () => rect,
+        closest: () =>
+          trayRect
+            ? {
+                getBoundingClientRect: () => ({
+                  top: trayRect.top,
+                  bottom: trayRect.bottom,
+                  left: 0,
+                  right: 1000,
+                  width: 1000,
+                  height: trayRect.bottom - trayRect.top,
+                }),
+              }
+            : null,
+      }) as unknown as HTMLElement;
+
+    const vp = { width: 1280, height: 800 };
+    // Scrolled off top of viewport
+    expect(
+      isApprovalCardVisibleInViewport(
+        makeFakeCard({ top: -180, bottom: -40, left: 100, right: 600, width: 500, height: 140 }),
+        vp,
+      ),
+    ).toBe(false);
+    // Clipped out of approval tray scroll area
+    expect(
+      isApprovalCardVisibleInViewport(
+        makeFakeCard(
+          { top: 700, bottom: 820, left: 100, right: 600, width: 500, height: 120 },
+          { top: 450, bottom: 710 },
+        ),
+        vp,
+      ),
+    ).toBe(false);
+    // Clearly visible inside tray & viewport
+    expect(
+      isApprovalCardVisibleInViewport(
+        makeFakeCard(
+          { top: 520, bottom: 640, left: 100, right: 600, width: 500, height: 120 },
+          { top: 480, bottom: 700 },
+        ),
+        vp,
+      ),
+    ).toBe(true);
+  });
+
+  test('ChatView docks pending approvals inside .gv-approval-tray outside .gv-chat-scroll and directly above composer', () => {
+    installFakeBrowser('http://127.0.0.1:4878/');
+    const state: ClientRuntimeState = {
+      ...createInitialClientState(),
+      connection: 'connected',
+      sessions: [mkSession('sess_1', 'Active Chat')],
+      approvals: [mkApproval('apr_1', 'sess_1', 'Run rm -rf build/')],
+    };
+    const html = renderToStaticMarkup(
+      <ChatView
+        client={null}
+        state={state}
+        activeSession={state.sessions[0]}
+        activeCwd="/tmp/repo"
+        reasoningEffort="medium"
+        onChangeReasoningEffort={() => {}}
+        onSlashCommand={async () => false}
+        onNotify={() => {}}
+        onSelectSession={() => {}}
+        onEnsureSession={async () => 'sess_1'}
+        onOpenSettings={() => {}}
+        onOpenInspectorTab={() => {}}
+      />,
+    );
+
+    const scrollIdx = html.indexOf('class="gv-chat-scroll"');
+    const scrollCloseIdx = html.indexOf('</section>', scrollIdx);
+    const trayIdx = html.indexOf('class="gv-approval-tray"');
+    const composerIdx = html.indexOf('class="gv-composer-wrap"');
+    expect(scrollIdx).toBeGreaterThan(-1);
+    expect(trayIdx).toBeGreaterThan(scrollCloseIdx);
+    expect(trayIdx).toBeLessThan(composerIdx);
+    expect(html).toContain('Approve Once (y)');
+  });
+});
+
+describe('Local loopback auto-reauth, nonce refresh, and bearer token isolation', () => {
+  test('extractLocalBootstrapNonceFromHtml parses meta tags with either attribute ordering', () => {
+    expect(
+      extractLocalBootstrapNonceFromHtml(
+        '<html><head><meta name="gv-local-bootstrap" content="nonce_abc_123"></head></html>',
+      ),
+    ).toBe('nonce_abc_123');
+    expect(
+      extractLocalBootstrapNonceFromHtml(
+        "<html><head><meta content='nonce_xyz_789' name='gv-local-bootstrap' /></head></html>",
+      ),
+    ).toBe('nonce_xyz_789');
+    expect(extractLocalBootstrapNonceFromHtml('<html><head><title>No nonce</title></head></html>')).toBeNull();
+  });
+
+  test('bootstrapLocalLoopbackSessionDetailed recovers from stale DOM nonce via live GET / no-store', async () => {
+    const fake = installFakeBrowser('http://127.0.0.1:4878/', 'stale-boot-nonce');
+    const calls: Array<{ url: string; method: string; nonce?: string | null; cache?: string | undefined }> = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+      const headers = new Headers(init?.headers);
+      calls.push({ url, method, nonce: headers.get('x-goodvibes-local-bootstrap'), cache: init?.cache });
+
+      if (url === '/api/local-session' && method === 'POST') {
+        if (headers.get('x-goodvibes-local-bootstrap') === 'stale-boot-nonce') {
+          return new Response(JSON.stringify({ ok: false, code: 'FORBIDDEN' }), { status: 403 });
+        }
+        if (headers.get('x-goodvibes-local-bootstrap') === 'fresh-boot-nonce') {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+      }
+      if (url === '/' && method === 'GET') {
+        return new Response(
+          '<!doctype html><head><meta name="gv-local-bootstrap" content="fresh-boot-nonce"></head><body>ok</body>',
+          { status: 200, headers: { 'content-type': 'text/html' } },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    const res = await bootstrapLocalLoopbackSessionDetailed();
+    expect(res).toEqual({ ok: true, status: 'ok' });
+    expect(fake.getMetaNonce()).toBe('fresh-boot-nonce');
+    expect(calls[0]?.nonce).toBe('stale-boot-nonce');
+    expect(calls[1]).toEqual({ url: '/', method: 'GET', nonce: null, cache: 'no-store' });
+    expect(calls[2]?.nonce).toBe('fresh-boot-nonce');
+  });
+
+  test('bootstrapLocalLoopbackSessionDetailed distinguishes stale-nonce from unreachable when GET / omits nonce', async () => {
+    installFakeBrowser('http://127.0.0.1:4878/', 'old-nonce');
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === '/api/local-session' && init?.method === 'POST') {
+        return new Response('forbidden', { status: 403 });
+      }
+      if (url === '/') {
+        // Strict Sec-Fetch-Mode: navigate daemon returns 200 HTML without meta nonce on fetch()
+        return new Response('<!doctype html><html><body>GoodVibes</body></html>', { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    const stale = await bootstrapLocalLoopbackSessionDetailed({ preferFreshNonce: true });
+    expect(stale).toEqual({ ok: false, status: 'stale-nonce' });
+
+    // Network failure reports unreachable cleanly
+    globalThis.fetch = (async () => {
+      throw new Error('ECONNREFUSED');
+    }) as unknown as typeof fetch;
+    const down = await bootstrapLocalLoopbackSessionDetailed({ preferFreshNonce: true });
+    expect(down).toEqual({ ok: false, status: 'unreachable' });
+  });
+
+  test('triggerGuardedLocalReauthReload enforces cooldown against reload loops while allowing forced user retry', () => {
+    const fake = installFakeBrowser('http://127.0.0.1:4878/');
+    expect(triggerGuardedLocalReauthReload()).toBe(true);
+    expect(fake.reloadCount).toBe(1);
+    // Second automatic attempt within cooldown is suppressed
+    expect(triggerGuardedLocalReauthReload()).toBe(false);
+    expect(fake.reloadCount).toBe(1);
+    // Explicit user click with force: true still reloads
+    expect(triggerGuardedLocalReauthReload({ force: true })).toBe(true);
+    expect(fake.reloadCount).toBe(2);
+    // Clearing guard on connect re-enables future guarded auto-reload
+    clearLocalReauthReloadGuard();
+    expect(triggerGuardedLocalReauthReload()).toBe(true);
+    expect(fake.reloadCount).toBe(3);
+  });
+
+  test('resolveDaemonConnection never reads or returns persisted gv_ws_token and scrubs legacy sessionStorage tokens', async () => {
+    const fake = installFakeBrowser('https://my-box.tailnet.ts.net/');
+    fake.sessionStorage.setItem('gv_ws_url', 'wss://my-box.tailnet.ts.net/ws');
+    fake.sessionStorage.setItem('gv_ws_token', 'legacy-persisted-bearer-token');
+
+    const resolved = await resolveDaemonConnection();
+    expect(resolved.wsUrl).toBe('wss://my-box.tailnet.ts.net/ws');
+    expect(resolved.token).toBeUndefined();
+    expect(fake.sessionStorage.getItem('gv_ws_token')).toBeNull();
+  });
+
+  test('App.tsx never writes gv_ws_token to sessionStorage and suppresses loopback 401 auto-reauth for explicit manual tokens', () => {
+    const appSrc = readWebFile('App.tsx');
+    expect(appSrc).not.toContain("safeSetSessionStorage('gv_ws_token'");
+    expect(appSrc).not.toContain('sessionStorage.setItem(\'gv_ws_token\'');
+    expect(appSrc).toContain('manualExplicitTokenRef');
+    expect(appSrc).toContain('bootstrapLocalLoopbackSessionDetailed({ preferFreshNonce: true })');
+  });
+});
+
+describe('Modal z-index hierarchy, session fork protection, destructive confirmations, and lock hygiene', () => {
+  test('ConfirmDialog and StepUpVerificationModal emit tiered layer classes and aria-modal="true"', () => {
+    const confirmHtml = renderToStaticMarkup(
+      <ConfirmDialog
+        open
+        title="Delete Item"
+        message="Are you sure?"
+        danger
+        onCancel={() => {}}
+        onConfirm={() => {}}
+      />,
+    );
+    expect(confirmHtml).toContain('gv-modal-backdrop gv-modal-layer-confirm');
+    expect(confirmHtml).toContain('aria-modal="true"');
+
+    const stepUpHtml = renderToStaticMarkup(
+      <StepUpVerificationModal
+        open
+        prompt={{ method: 'POST', path: '/api/rpc' }}
+        client={null}
+        onCancel={() => {}}
+        onVerified={() => {}}
+      />,
+    );
+    expect(stepUpHtml).toContain('gv-modal-backdrop gv-modal-layer-stepup');
+    expect(stepUpHtml).toContain('aria-modal="true"');
+
+    const overlaysCss = readWebFile('styles/overlays.css');
+    const shellCss = readWebFile('styles/shell.css');
+    const mobileCss = readWebFile('styles/mobile.css');
+    expect(overlaysCss).toContain('.gv-modal-backdrop.gv-modal-layer-confirm');
+    expect(overlaysCss).toContain('z-index: 1050;');
+    expect(overlaysCss).toContain('.gv-modal-backdrop.gv-modal-layer-stepup');
+    expect(overlaysCss).toContain('z-index: 1100;');
+    expect(overlaysCss).toContain('z-index: 1200;');
+    expect(shellCss).toContain('z-index: 50;');
+    expect(mobileCss).not.toContain('.gv-settings-nav-footer { display: none; }');
+  });
+
+  test('/fork slash command marks forked session as freshlyCreated to prevent snap-back race', async () => {
+    const selected: Array<{ id: string; freshlyCreated?: boolean | undefined }> = [];
+    const client: Pick<GoodVibesClient, 'call'> = {
+      async call<T>(method: string): Promise<T> {
+        if (method === 'session.fork') {
+          return mkSession('sess_forked_1', 'Forked Chat') as unknown as T;
+        }
+        throw new Error(`Unexpected RPC ${method}`);
+      },
+    };
+    const handled = await executeAppSlashCommand('/fork', {
+      client,
+      activeSessionId: 'sess_orig',
+      ensureSession: async () => 'sess_orig',
+      setActiveSessionId: (id, opts) => {
+        selected.push({ id, freshlyCreated: opts?.freshlyCreated });
+      },
+      handleNewChat: async () => {},
+      navigate: () => {},
+      openInspector: () => {},
+      openSettingsTab: () => {},
+      requestAutonomyChange: () => {},
+      requestPermissionModeChange: () => {},
+      notify: () => {},
+    });
+    expect(handled).toBe(true);
+    expect(selected).toEqual([{ id: 'sess_forked_1', freshlyCreated: true }]);
+  });
+
+  test('InfraView resets sshRunning and ttsBusy unconditionally on tab switch / reconnect and guards finally locks', () => {
+    const infraSrc = readWebFile('components/InfraView.tsx');
+    expect(infraSrc).toContain('sshRunningRef.current = false;\n    setSshRunning(false);\n    setTtsBusy(false);');
+    expect(infraSrc).toContain('if (reqGen === sshExecGenRef.current && isCurrentHost(reqClient, reqHostGen))');
+    expect(infraSrc).not.toContain('creatingPeerLinkRef.current = false;\n                      if (isCurrentHost');
+  });
+
+  test('InspectorPanels snapshots cwd for Git confirmations, gates destructive actions, guards mutations, and keeps steer text on error', () => {
+    const src = readWebFile('components/InspectorPanels.tsx');
+    expect(src).toContain('setConfirmKillPty');
+    expect(src).toContain('setConfirmStopFleetNode');
+    expect(src).toContain('setConfirmPluginAction');
+    expect(src).toContain('pending.cwd !== activeCwdRef.current');
+    expect(src).toContain('Shell ${prev.length + 1}');
+    expect(src).toContain('spawningDelegateRef');
+    expect(src).toContain('savingCheckpointRef');
+    expect(src).toContain('committingGitRef');
+    expect(src).toContain('creatingWorktreeRef');
+    expect(src).toContain('creatingPrRef');
+    // Fleet steer input clears inside .then, not optimistically before turn.steer
+    expect(src).toMatch(/turn\.steer[\s\S]{0,220}setFleetSteerById/);
+  });
+
+  test('Destructive confirmations, cross-host finally guards, and tab-switch secret clearing hold across sibling views', () => {
+    const chatSrc = readWebFile('components/ChatView.tsx');
+    const phoneSrc = readWebFile('components/PhoneNodeView.tsx');
+    const settingsSrc = readWebFile('components/SettingsModal.tsx');
+    const autoSrc = readWebFile('components/AutomationView.tsx');
+    const placesSrc = readWebFile('components/PlacesView.tsx');
+    const personalSrc = readWebFile('components/PersonalView.tsx');
+    const workSrc = readWebFile('components/WorkView.tsx');
+
+    // M4 & L1 confirmations
+    expect(chatSrc).toContain('title="Rewind Conversation?"');
+    expect(phoneSrc).toContain('title="Unbind Phone Node?"');
+    expect(settingsSrc).toContain("title: 'Revoke Permission Rule?'");
+
+    // M5 cross-host finally lock guards & double-submit guards
+    expect(autoSrc).toContain('if (lockKey && isCurrentHost(reqClient, reqHostGen) && busyActionRef.current === lockKey)');
+    expect(placesSrc).not.toContain('mintingPairingRef.current = false;\n                      if (isCurrentHost');
+    expect(placesSrc).not.toContain('pushBusyRef.current = false;\n                        if (isCurrentHost');
+    expect(placesSrc).not.toContain('mintingRelayRef.current = false;\n                      if (isCurrentHost');
+    expect(phoneSrc).not.toContain('generatingQrRef.current = false;\n      if (isCurrentHost');
+    expect(workSrc).toContain('creatingContractRef');
+    expect(workSrc).toContain('runningContractRef');
+    expect(workSrc).toContain('addingTaskRef');
+
+    // L2 tab-switch secret clearing
+    expect(placesSrc).toContain("if (tab !== 'secrets') {\n      setSecVal('');");
+    expect(personalSrc).toContain("if (tab !== 'home') {\n      setHaToken('');");
+    expect(settingsSrc).toContain("if (section !== 'providers')");
+    expect(settingsSrc).toContain("if (section !== 'permissions')");
+  });
+});

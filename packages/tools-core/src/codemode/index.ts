@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { redactLocalText } from '@goodvibes/redaction';
-import { codemodeClassifyBattery } from '../batteries.ts';
+import { codemodeClassifyBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
 import type { CoreToolDefinition, ToolExecutionContext, ToolRegistry } from '../index.ts';
 import { getToolJsonSchema } from '../index.ts';
 import { assertNoPluginImportMacros } from '../plugins/sandbox-worker.ts';
@@ -331,7 +331,19 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       let bestLabel = input.labels[0]!;
       let bestProb = -1;
       for (const label of input.labels) {
-        const run = await codemodeClassifyBattery.run(ctx.judgmentPort, { prompt: input.prompt, label });
+        if (ctx.signal?.aborted) {
+          return { ok: false, output: '', error: 'codemode_classify aborted' };
+        }
+        const run = await withBatteryAbortSignal(
+          ctx.signal,
+          DEFAULT_TOOLS_BATTERY_TIMEOUT_MS,
+          (signal) =>
+            codemodeClassifyBattery.run(
+              ctx.judgmentPort!,
+              { prompt: input.prompt, label },
+              { site: 'tools-core.codemode.classify', signal },
+            ),
+        );
         const prob = run.readings.matches.probability;
         if (prob > bestProb) {
           bestProb = prob;

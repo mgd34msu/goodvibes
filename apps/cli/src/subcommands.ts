@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { chmodSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -81,12 +82,118 @@ export function resolveServiceFilePath(kind: 'systemd' | 'launchd'): string {
   return join(homedir(), '.config', 'systemd', 'user', 'goodvibes-daemon.service');
 }
 
+async function confirmDestructiveCliAction(opts: {
+  readonly yes?: boolean | undefined;
+  readonly isTty?: boolean | undefined;
+  readonly output?: 'text' | 'json' | 'stream-json' | undefined;
+  readonly stdin?: NodeJS.ReadableStream | undefined;
+  readonly out: (s: string) => void;
+  readonly errOut: (s: string) => void;
+  readonly prompt: string;
+}): Promise<boolean> {
+  if (opts.yes) return true;
+  if (opts.isTty && (opts.output ?? 'text') === 'text') {
+    const inputStream = opts.stdin ?? process.stdin;
+    opts.out(`${opts.prompt} [y/N]: `);
+    const ans = await new Promise<string>((resolveAns) => {
+      const rl = createInterface({ input: inputStream, terminal: false });
+      let done = false;
+      const finish = (val: string): void => {
+        if (done) return;
+        done = true;
+        try { rl.close(); } catch { /* ignore */ }
+        resolveAns(val);
+      };
+      rl.once('line', (line) => finish(line));
+      rl.once('close', () => finish(''));
+    });
+    if (/^(y|yes)$/i.test(ans.trim())) return true;
+    opts.out('Cancelled.\n');
+    return false;
+  }
+  const msg = `Refused destructive action without confirmation (${opts.prompt}). Re-run with --yes to confirm.`;
+  if (opts.output === 'json' || opts.output === 'stream-json') {
+    opts.out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'usage_error', error: msg })}\n`);
+  } else {
+    opts.errOut(`Error: ${sanitizeDisplayText(msg)}\n`);
+  }
+  return false;
+}
+
+async function readHiddenSecretFromTty(
+  keyName: string,
+  out: (s: string) => void,
+  stdinStream?: NodeJS.ReadableStream,
+): Promise<string | null> {
+  const inputStream = (stdinStream ?? process.stdin) as NodeJS.ReadableStream & {
+    isTTY?: boolean;
+    setRawMode?: (mode: boolean) => void;
+    resume?: () => void;
+    pause?: () => void;
+  };
+  out(`Enter value for ${sanitizeDisplayText(keyName)} (hidden): `);
+  if (inputStream.isTTY && typeof inputStream.setRawMode === 'function') {
+    return new Promise<string | null>((resolveSecret) => {
+      let buf = '';
+      let done = false;
+      const cleanup = (val: string | null): void => {
+        if (done) return;
+        done = true;
+        inputStream.off('data', onData);
+        try { inputStream.setRawMode?.(false); } catch { /* ignore */ }
+        try { inputStream.pause?.(); } catch { /* ignore */ }
+        out('\n');
+        resolveSecret(val);
+      };
+      const onData = (chunk: Buffer | string): void => {
+        const s = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        for (const ch of s) {
+          if (ch === '\x03' || ch === '\x04') {
+            cleanup(null);
+            return;
+          }
+          if (ch === '\r' || ch === '\n') {
+            cleanup(buf.trim());
+            return;
+          }
+          if (ch === '\x7f' || ch === '\x08') {
+            buf = buf.slice(0, -1);
+            continue;
+          }
+          if (ch >= ' ') buf += ch;
+        }
+      };
+      try { inputStream.setRawMode?.(true); } catch { /* ignore */ }
+      inputStream.resume?.();
+      inputStream.on('data', onData);
+    });
+  }
+  return new Promise<string | null>((resolveSecret) => {
+    const rl = createInterface({ input: inputStream, terminal: false });
+    let done = false;
+    const finish = (val: string | null): void => {
+      if (done) return;
+      done = true;
+      try { rl.close(); } catch { /* ignore */ }
+      resolveSecret(val);
+    };
+    rl.once('line', (line) => finish(line.trim()));
+    rl.once('close', () => finish(null));
+  });
+}
+
 /** Manage user-level daemon service (`print|status|check|install|start|stop|restart|uninstall`). */
 export async function handleServiceSubcommand(
   subArgs: readonly string[],
   cwd: string,
   out: (s: string) => void,
   errOut: (s: string) => void,
+  opts?: {
+    readonly yes?: boolean | undefined;
+    readonly isTty?: boolean | undefined;
+    readonly stdin?: NodeJS.ReadableStream | undefined;
+    readonly output?: 'text' | 'json' | 'stream-json' | undefined;
+  },
 ): Promise<number> {
   const action = (subArgs[0] ?? 'print').toLowerCase();
   const explicitKind = subArgs.find((a) => a === 'systemd' || a === 'launchd') as 'systemd' | 'launchd' | undefined;
@@ -110,7 +217,24 @@ export async function handleServiceSubcommand(
       return 1;
     }
     mkdirSync(dirname(unitPath), { recursive: true, mode: 0o700 });
-    writeFileSync(unitPath, generateServiceConfig(kind, resolvedBin), { encoding: 'utf8', mode: 0o600 });
+    try {
+      const existingSt = lstatSync(unitPath);
+      if (existingSt.isSymbolicLink() || !existingSt.isFile()) {
+        errOut(`Refused writing service file "${unitPath}": target exists as a symlink or non-regular file.\n`);
+        return 1;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+    const tmpPath = `${unitPath}.tmp.${process.pid}.${randomUUID()}`;
+    try {
+      writeFileSync(tmpPath, generateServiceConfig(kind, resolvedBin), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      chmodSync(tmpPath, 0o600);
+      renameSync(tmpPath, unitPath);
+    } catch (err) {
+      try { unlinkSync(tmpPath); } catch { /* ignore */ }
+      throw err;
+    }
     if (kind === 'systemd' && Bun.which('systemctl')) {
       await runContained(['systemctl', '--user', 'daemon-reload'], { cwd, useBubblewrap: false, timeoutMs: 10_000 }).catch(() => {});
     }
@@ -118,6 +242,16 @@ export async function handleServiceSubcommand(
     return 0;
   }
   if (action === 'uninstall') {
+    const confirmed = await confirmDestructiveCliAction({
+      yes: Boolean(opts?.yes || subArgs.includes('--yes') || subArgs.includes('-y')),
+      isTty: opts?.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
+      output: opts?.output ?? 'text',
+      stdin: opts?.stdin,
+      out,
+      errOut,
+      prompt: `Uninstall ${kind} service (${unitPath})?`,
+    });
+    if (!confirmed) return 2;
     if (kind === 'systemd' && Bun.which('systemctl')) {
       await runContained(['systemctl', '--user', 'disable', '--now', 'goodvibes-daemon.service'], { cwd, useBubblewrap: false, timeoutMs: 10_000 }).catch(() => {});
     } else if (kind === 'launchd' && Bun.which('launchctl') && existsSync(unitPath)) {
@@ -162,12 +296,18 @@ async function ensureModuleRpc<T>(
   moduleId: string,
   method: string,
   params: Record<string, unknown> = {},
+  opts?: { readonly autoEnable?: boolean | undefined },
 ): Promise<T> {
   try {
     return await client.call<T>(method, params);
   } catch (err) {
     const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
     if (msg.includes('unknown rpc') || msg.includes('unknown method') || msg.includes('method not found')) {
+      if (opts?.autoEnable === false) {
+        throw new Error(
+          `Opt-in module "${moduleId}" is disabled. Run \`goodvibes modules enable ${moduleId}\` to enable it.`,
+        );
+      }
       await client.call('modules.setEnabled', { moduleId, enabled: true });
       return client.call<T>(method, params);
     }
@@ -191,6 +331,7 @@ export async function handleExtendedSubcommand(input: {
   readonly sortBy?: string | undefined;
   readonly timeoutMs?: number | undefined;
   readonly readStdin?: boolean | undefined;
+  readonly yes?: boolean | undefined;
   readonly stdin?: NodeJS.ReadableStream | undefined;
   readonly stdinText?: string | undefined;
   readonly isTty?: boolean | undefined;
@@ -203,7 +344,7 @@ export async function handleExtendedSubcommand(input: {
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }): Promise<number | null> {
-  const { command, subArgs, showAll, wide, flat, quiet, watch, sortBy, timeoutMs, readStdin, stdin, stdinText, isTty, accessible, noColor, pickerImpl, output, cwd, client, out, errOut } = input;
+  const { command, subArgs, showAll, wide, flat, quiet, watch, sortBy, timeoutMs, readStdin, yes, stdin, stdinText, isTty, accessible, noColor, pickerImpl, output, cwd, client, out, errOut } = input;
   const printVal = (val: unknown): void => {
     out(`${JSON.stringify(val, null, 2)}\n`);
   };
@@ -235,6 +376,7 @@ export async function handleExtendedSubcommand(input: {
       };
       process.once('SIGINT', onSetupAbort);
       process.once('SIGTERM', onSetupAbort);
+      process.once('SIGHUP', onSetupAbort);
       if (effectiveAccessible && !pickerImpl) {
         const queuedLines: string[] = [];
         let pendingResolver: ((line: string | null) => void) | null = null;
@@ -326,6 +468,7 @@ export async function handleExtendedSubcommand(input: {
       } finally {
         process.off('SIGINT', onSetupAbort);
         process.off('SIGTERM', onSetupAbort);
+        process.off('SIGHUP', onSetupAbort);
         if (sharedSetupRl) {
           try { sharedSetupRl.close(); } catch { /* ignore */ }
         }
@@ -348,7 +491,7 @@ export async function handleExtendedSubcommand(input: {
       configuredProviders,
       installedDrivers,
       nextSteps: configuredProviders.length === 0
-        ? ['Run `goodvibes auth set OPENAI_API_KEY <key>` (or another provider key) to configure GoodVibes Native.']
+        ? ['Run `goodvibes auth set OPENAI_API_KEY --stdin` (or omit the value on a TTY for a hidden prompt) to configure GoodVibes Native.']
         : ['GoodVibes is ready. Launch `goodvibes` for TUI or `goodvibes web` for the WebUI.'],
     };
     if (output === 'json') printVal(summary);
@@ -370,13 +513,22 @@ export async function handleExtendedSubcommand(input: {
     const action = subArgs[0] ?? 'status';
     if (action === 'set') {
       if (!subArgs[1]) {
-        return emitUsageError('Usage: goodvibes auth set <KEY> <VALUE> (or pipe value with --stdin)', output, out, errOut);
+        return emitUsageError('Usage: goodvibes auth set <KEY> [--stdin] (or omit <VALUE> for a hidden TTY prompt)', output, out, errOut);
       }
-      const val = readStdin
-        ? (stdinText ?? await new Response(Bun.stdin.stream()).text()).trim()
-        : subArgs.slice(2).join(' ').trim();
+      const positionalVal = subArgs.slice(2).join(' ').trim();
+      let val = '';
+      if (readStdin) {
+        val = (stdinText ?? await new Response(Bun.stdin.stream()).text()).trim();
+      } else if (positionalVal) {
+        errOut('Warning: Passing secrets on command-line argv exposes them in process listings and shell history. Prefer `goodvibes auth set <KEY> --stdin` or omit <VALUE> for a hidden TTY prompt.\n');
+        val = positionalVal;
+      } else if (isTty && output === 'text') {
+        const entered = await readHiddenSecretFromTty(subArgs[1], out, stdin);
+        if (entered === null) return 130;
+        val = entered;
+      }
       if (!val) {
-        return emitUsageError('Usage: goodvibes auth set <KEY> <VALUE> (or pipe value with --stdin)', output, out, errOut);
+        return emitUsageError('Usage: goodvibes auth set <KEY> [--stdin] (or omit <VALUE> for a hidden TTY prompt)', output, out, errOut);
       }
       await client.call('secrets.set', { key: subArgs[1], value: val });
       out(output === 'json' ? `${JSON.stringify({ ok: true, key: subArgs[1] })}\n` : `Stored encrypted credential "${sanitizeDisplayText(subArgs[1])}".\n`);
@@ -427,8 +579,18 @@ export async function handleExtendedSubcommand(input: {
     }
     if (action === 'delete') {
       if (!subArgs[1]) {
-        return emitUsageError('Usage: goodvibes auth delete <KEY>', output, out, errOut);
+        return emitUsageError('Usage: goodvibes auth delete <KEY> [--yes]', output, out, errOut);
       }
+      const confirmed = await confirmDestructiveCliAction({
+        yes: Boolean(yes || subArgs.includes('--yes') || subArgs.includes('-y')),
+        isTty,
+        output,
+        stdin,
+        out,
+        errOut,
+        prompt: `Delete encrypted credential "${sanitizeDisplayText(subArgs[1])}"?`,
+      });
+      if (!confirmed) return 2;
       await client.call('secrets.delete', { key: subArgs[1] });
       out(output === 'json' ? `${JSON.stringify({ ok: true, deleted: subArgs[1] })}\n` : `Deleted credential "${sanitizeDisplayText(subArgs[1])}".\n`);
       return 0;
@@ -482,11 +644,21 @@ export async function handleExtendedSubcommand(input: {
     }
     if (action === 'stop') {
       if (!subArgs[1]) {
-        return emitUsageError('Usage: goodvibes fleet stop <nodeId>', output, out, errOut);
+        return emitUsageError('Usage: goodvibes fleet stop <nodeId> [--yes]', output, out, errOut);
       }
       const found = await resolveNodePrefix(subArgs[1]);
       if (!found) { errOut(`Fleet node not found: ${sanitizeDisplayText(subArgs[1])}\n`); return 2; }
       if ('ambiguous' in found) { errOut(`Ambiguous node prefix "${sanitizeDisplayText(subArgs[1])}": ${found.ambiguous.map(sanitizeDisplayText).join(', ')}\n`); return 2; }
+      const confirmed = await confirmDestructiveCliAction({
+        yes: Boolean(yes || subArgs.includes('--yes') || subArgs.includes('-y')),
+        isTty,
+        output,
+        stdin,
+        out,
+        errOut,
+        prompt: `Stop fleet node "${sanitizeDisplayText(found.id)}" (${sanitizeDisplayText(found.label)})?`,
+      });
+      if (!confirmed) return 2;
       const res = await client.call('fleet.stop', { nodeId: found.id });
       out(output === 'json' ? `${JSON.stringify(res)}\n` : `Stopped fleet node ${sanitizeDisplayText(found.id)}.\n`);
       return 0;
@@ -542,6 +714,7 @@ export async function handleExtendedSubcommand(input: {
       const onSig = (): void => { finishWait(130, 'Interrupted while waiting on fleet node'); };
       process.on('SIGINT', onSig);
       process.on('SIGTERM', onSig);
+      process.on('SIGHUP', onSig);
       const timer = timeoutMs && timeoutMs > 0
         ? setTimeout(() => finishWait(124, `Timed out waiting on fleet node ${prefix}`), timeoutMs)
         : null;
@@ -582,6 +755,7 @@ export async function handleExtendedSubcommand(input: {
         if (timer) clearTimeout(timer);
         process.off('SIGINT', onSig);
         process.off('SIGTERM', onSig);
+        process.off('SIGHUP', onSig);
         unsubEvents();
         unsubState();
       }
@@ -628,26 +802,56 @@ export async function handleExtendedSubcommand(input: {
       await new Promise<void>((resolveWatch) => {
         let done = false;
         let timer: ReturnType<typeof setTimeout> | null = null;
+        let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+        let refreshInFlight = false;
+        let refreshPending = false;
         const finishWatch = (): void => {
           if (done) return;
           done = true;
           if (timer) clearTimeout(timer);
+          if (debounceTimer) clearTimeout(debounceTimer);
           unsub();
           unsubState();
           process.off('SIGINT', finishWatch);
           process.off('SIGTERM', finishWatch);
+          process.off('SIGHUP', finishWatch);
           resolveWatch();
+        };
+        const runRefresh = (): void => {
+          if (done) return;
+          if (refreshInFlight) {
+            refreshPending = true;
+            return;
+          }
+          refreshInFlight = true;
+          refreshPending = false;
+          void client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground })
+            .then((next) => {
+              if (!done) {
+                if (output === 'text' && isTty && !accessible && process.env['TERM'] !== 'dumb') out('\x1b[2J\x1b[H');
+                renderFleetOnce(next.nodes);
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              refreshInFlight = false;
+              if (!done && refreshPending) {
+                refreshPending = false;
+                scheduleRefresh();
+              }
+            });
+        };
+        const scheduleRefresh = (): void => {
+          if (done || debounceTimer) return;
+          debounceTimer = setTimeout(() => {
+            debounceTimer = null;
+            runRefresh();
+          }, 100);
+          (debounceTimer as unknown as { unref?: () => void }).unref?.();
         };
         const unsub = client.subscribeEvents((env) => {
           if (env.event.type === 'fleet.upserted' || env.event.type === 'fleet.removed') {
-            void client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground })
-              .then((next) => {
-                if (!done) {
-                  if (output === 'text' && isTty && !accessible && process.env['TERM'] !== 'dumb') out('\x1b[2J\x1b[H');
-                  renderFleetOnce(next.nodes);
-                }
-              })
-              .catch(() => {});
+            scheduleRefresh();
           }
         });
         const unsubState = client.subscribeState((st) => {
@@ -655,6 +859,7 @@ export async function handleExtendedSubcommand(input: {
         });
         process.on('SIGINT', finishWatch);
         process.on('SIGTERM', finishWatch);
+        process.on('SIGHUP', finishWatch);
         if (timeoutMs && timeoutMs > 0) {
           timer = setTimeout(finishWatch, timeoutMs);
         }
@@ -674,22 +879,32 @@ export async function handleExtendedSubcommand(input: {
     }
     if (act === 'delete') {
       if (!subArgs[1]) {
-        return emitUsageError('Usage: goodvibes memory delete <id>', output, out, errOut);
+        return emitUsageError('Usage: goodvibes memory delete <id> [--yes]', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-memory', 'memory.delete', { id: subArgs[1] }));
+      const confirmed = await confirmDestructiveCliAction({
+        yes: Boolean(yes || subArgs.includes('--yes') || subArgs.includes('-y')),
+        isTty,
+        output,
+        stdin,
+        out,
+        errOut,
+        prompt: `Delete memory entry "${sanitizeDisplayText(subArgs[1])}"?`,
+      });
+      if (!confirmed) return 2;
+      printVal(await ensureModuleRpc(client, 'mod-memory', 'memory.delete', { id: subArgs[1] }, { autoEnable: false }));
       return 0;
     }
     if (act === 'search') {
       if (!subArgs[1]) {
         return emitUsageError('Usage: goodvibes memory search <query>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-memory', 'memory.search', { query: subArgs.slice(1).join(' ') }));
+      printVal(await ensureModuleRpc(client, 'mod-memory', 'memory.search', { query: subArgs.slice(1).join(' ') }, { autoEnable: false }));
       return 0;
     }
     if (act !== 'list') {
       return emitUsageError(`Unknown memory subcommand "${act}". Usage: goodvibes memory [list|save <title> <content>|delete <id>|search <query>]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-memory', 'memory.list', {}));
+    printVal(await ensureModuleRpc(client, 'mod-memory', 'memory.list', {}, { autoEnable: false }));
     return 0;
   }
 
@@ -704,36 +919,46 @@ export async function handleExtendedSubcommand(input: {
     }
     if (act === 'delete') {
       if (!subArgs[1]) {
-        return emitUsageError('Usage: goodvibes knowledge delete <id>', output, out, errOut);
+        return emitUsageError('Usage: goodvibes knowledge delete <id> [--yes]', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-knowledge', 'knowledge.deleteNode', { id: subArgs[1] }));
+      const confirmed = await confirmDestructiveCliAction({
+        yes: Boolean(yes || subArgs.includes('--yes') || subArgs.includes('-y')),
+        isTty,
+        output,
+        stdin,
+        out,
+        errOut,
+        prompt: `Delete knowledge node "${sanitizeDisplayText(subArgs[1])}"?`,
+      });
+      if (!confirmed) return 2;
+      printVal(await ensureModuleRpc(client, 'mod-knowledge', 'knowledge.deleteNode', { id: subArgs[1] }, { autoEnable: false }));
       return 0;
     }
     if (act !== 'search' && act !== 'list') {
       return emitUsageError(`Unknown knowledge subcommand "${act}". Usage: goodvibes knowledge [search <query>|save <title> <body>|delete <id>]`, output, out, errOut);
     }
     const q = act === 'search' ? subArgs.slice(1).join(' ') : '';
-    printVal(await ensureModuleRpc(client, 'mod-knowledge', 'knowledge.search', { query: q }));
+    printVal(await ensureModuleRpc(client, 'mod-knowledge', 'knowledge.search', { query: q }, { autoEnable: false }));
     return 0;
   }
 
   if (command === 'skills') {
     const act = subArgs[0];
     if (act === 'discover') {
-      printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.discover', { projectRoot: cwd }));
+      printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.discover', { projectRoot: cwd }, { autoEnable: false }));
       return 0;
     }
     if (act === 'read') {
       if (!subArgs[1]) {
         return emitUsageError('Usage: goodvibes skills read <id>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.read', { id: subArgs[1] }));
+      printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.read', { id: subArgs[1] }, { autoEnable: false }));
       return 0;
     }
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown skills subcommand "${act}". Usage: goodvibes skills [list|discover|read <id>]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.list', {}));
+    printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.list', {}, { autoEnable: false }));
     return 0;
   }
 
@@ -741,15 +966,25 @@ export async function handleExtendedSubcommand(input: {
     const act = subArgs[0];
     if (act === 'remove' || act === 'delete') {
       if (!subArgs[1]) {
-        return emitUsageError('Usage: goodvibes hooks remove <id>', output, out, errOut);
+        return emitUsageError('Usage: goodvibes hooks remove <id> [--yes]', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-hooks', 'hooks.remove', { id: subArgs[1] }));
+      const confirmed = await confirmDestructiveCliAction({
+        yes: Boolean(yes || subArgs.includes('--yes') || subArgs.includes('-y')),
+        isTty,
+        output,
+        stdin,
+        out,
+        errOut,
+        prompt: `Remove hook "${sanitizeDisplayText(subArgs[1])}"?`,
+      });
+      if (!confirmed) return 2;
+      printVal(await ensureModuleRpc(client, 'mod-hooks', 'hooks.remove', { id: subArgs[1] }, { autoEnable: false }));
       return 0;
     }
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown hooks subcommand "${act}". Usage: goodvibes hooks [list|remove <id>]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-hooks', 'hooks.list', {}));
+    printVal(await ensureModuleRpc(client, 'mod-hooks', 'hooks.list', {}, { autoEnable: false }));
     return 0;
   }
 
@@ -757,22 +992,32 @@ export async function handleExtendedSubcommand(input: {
     const act = subArgs[0];
     if (act === 'delete') {
       if (!subArgs[1]) {
-        return emitUsageError('Usage: goodvibes schedules delete <id>', output, out, errOut);
+        return emitUsageError('Usage: goodvibes schedules delete <id> [--yes]', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-schedules', 'schedules.delete', { id: subArgs[1] }));
+      const confirmed = await confirmDestructiveCliAction({
+        yes: Boolean(yes || subArgs.includes('--yes') || subArgs.includes('-y')),
+        isTty,
+        output,
+        stdin,
+        out,
+        errOut,
+        prompt: `Delete schedule "${sanitizeDisplayText(subArgs[1])}"?`,
+      });
+      if (!confirmed) return 2;
+      printVal(await ensureModuleRpc(client, 'mod-schedules', 'schedules.delete', { id: subArgs[1] }, { autoEnable: false }));
       return 0;
     }
     if (act === 'toggle') {
       if (!subArgs[1] || (subArgs[2] !== 'on' && subArgs[2] !== 'off')) {
         return emitUsageError('Usage: goodvibes schedules toggle <id> <on|off>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-schedules', 'schedules.toggle', { id: subArgs[1], enabled: subArgs[2] === 'on' }));
+      printVal(await ensureModuleRpc(client, 'mod-schedules', 'schedules.toggle', { id: subArgs[1], enabled: subArgs[2] === 'on' }, { autoEnable: false }));
       return 0;
     }
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown schedules subcommand "${act}". Usage: goodvibes schedules [list|delete <id>|toggle <id> <on|off>]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-schedules', 'schedules.list', {}));
+    printVal(await ensureModuleRpc(client, 'mod-schedules', 'schedules.list', {}, { autoEnable: false }));
     return 0;
   }
 
@@ -786,13 +1031,13 @@ export async function handleExtendedSubcommand(input: {
       return 0;
     }
     if (act === 'runs') {
-      printVal(await ensureModuleRpc(client, 'mod-workflows', 'workflows.runs', {}));
+      printVal(await ensureModuleRpc(client, 'mod-workflows', 'workflows.runs', {}, { autoEnable: false }));
       return 0;
     }
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown workflows subcommand "${act}". Usage: goodvibes workflows [list|run <workflowId>|runs]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-workflows', 'workflows.list', {}));
+    printVal(await ensureModuleRpc(client, 'mod-workflows', 'workflows.list', {}, { autoEnable: false }));
     return 0;
   }
 
@@ -808,20 +1053,20 @@ export async function handleExtendedSubcommand(input: {
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown channels subcommand "${act}". Usage: goodvibes channels [list|send <channelId> <text>]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-channels', 'channels.listProfiles', {}));
+    printVal(await ensureModuleRpc(client, 'mod-channels', 'channels.listProfiles', {}, { autoEnable: false }));
     return 0;
   }
 
   if (command === 'tailscale') {
     const act = subArgs[0];
     if (act === 'peers') {
-      printVal(await ensureModuleRpc(client, 'mod-tailscale', 'tailscale.peers', {}));
+      printVal(await ensureModuleRpc(client, 'mod-tailscale', 'tailscale.peers', {}, { autoEnable: false }));
       return 0;
     }
     if (act !== undefined && act !== 'status') {
       return emitUsageError(`Unknown tailscale subcommand "${act}". Usage: goodvibes tailscale [status|peers]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-tailscale', 'tailscale.status', {}));
+    printVal(await ensureModuleRpc(client, 'mod-tailscale', 'tailscale.status', {}, { autoEnable: false }));
     return 0;
   }
 
@@ -837,20 +1082,20 @@ export async function handleExtendedSubcommand(input: {
     if (act !== undefined && act !== 'list' && act !== 'hosts') {
       return emitUsageError(`Unknown ssh subcommand "${act}". Usage: goodvibes ssh [list|exec <hostId> <command>]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-ssh', 'ssh.hosts.list', {}));
+    printVal(await ensureModuleRpc(client, 'mod-ssh', 'ssh.hosts.list', {}, { autoEnable: false }));
     return 0;
   }
 
   if (command === 'cluster') {
     const act = subArgs[0];
     if (act === 'route') {
-      printVal(await ensureModuleRpc(client, 'mod-cluster', 'cluster.routeJob', { requiredCapabilities: subArgs.slice(1) }));
+      printVal(await ensureModuleRpc(client, 'mod-cluster', 'cluster.routeJob', { requiredCapabilities: subArgs.slice(1) }, { autoEnable: false }));
       return 0;
     }
     if (act !== undefined && act !== 'list' && act !== 'nodes') {
       return emitUsageError(`Unknown cluster subcommand "${act}". Usage: goodvibes cluster [list|route [capabilities...]]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-cluster', 'cluster.listNodes', {}));
+    printVal(await ensureModuleRpc(client, 'mod-cluster', 'cluster.listNodes', {}, { autoEnable: false }));
     return 0;
   }
 
@@ -867,13 +1112,13 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1]) {
         return emitUsageError('Usage: goodvibes browser close <pageId>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-browser', 'browser.close', { pageId: subArgs[1] }));
+      printVal(await ensureModuleRpc(client, 'mod-browser', 'browser.close', { pageId: subArgs[1] }, { autoEnable: false }));
       return 0;
     }
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown browser subcommand "${act}". Usage: goodvibes browser [list|open <url>|close <pageId>]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-browser', 'browser.list', {}));
+    printVal(await ensureModuleRpc(client, 'mod-browser', 'browser.list', {}, { autoEnable: false }));
     return 0;
   }
 
@@ -890,13 +1135,13 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1]) {
         return emitUsageError('Usage: goodvibes ci check <id>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-ci-watch', 'ci.watch.check', { id: subArgs[1] }));
+      printVal(await ensureModuleRpc(client, 'mod-ci-watch', 'ci.watch.check', { id: subArgs[1] }, { autoEnable: false }));
       return 0;
     }
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown ci subcommand "${act}". Usage: goodvibes ci [list|add <owner> <repo> <ref>|check <id>]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-ci-watch', 'ci.watch.list', {}));
+    printVal(await ensureModuleRpc(client, 'mod-ci-watch', 'ci.watch.list', {}, { autoEnable: false }));
     return 0;
   }
 

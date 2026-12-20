@@ -832,33 +832,77 @@ export class OpenCodeAgentDriver implements AgentDriver {
           }
           handledPermissions.add(permId);
           const permSourceObj = isPropPerm ? (propsRec ?? {}) : (permRec ?? {});
-          const permToolName = isPropPerm
-            ? (firstNonEmptyString(propsRec?.['toolName'], propsRec?.['tool'], propsRec?.['permission'], propsRec?.['type']) ?? 'opencode_action')
-            : (firstNonEmptyString(permRec?.['toolName']) ?? 'opencode_action');
-          const lowerTool = permToolName.toLowerCase();
-          const typeField = isPropPerm
-            ? [propsRec?.['permission'], propsRec?.['type']].filter((v): v is string => typeof v === 'string' && v.trim().length > 0).join(' ')
-            : '';
-          const combinedTool = `${permToolName} ${typeField}`.toLowerCase();
+          const rawToolField = isPropPerm
+            ? firstNonEmptyString(propsRec?.['toolName'], propsRec?.['tool'])
+            : firstNonEmptyString(permRec?.['toolName']);
+          const rawPermTypeField = isPropPerm
+            ? firstNonEmptyString(propsRec?.['permission'], propsRec?.['type'])
+            : undefined;
+          const permTokens = isPropPerm
+            ? [propsRec?.['permission'], propsRec?.['type']]
+                .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+                .map((v) => v.trim().toLowerCase())
+            : [];
+          const rawToolLower = (rawToolField ?? '').trim().toLowerCase();
+          const isMcpTool =
+            rawToolLower.startsWith('mcp__')
+            || rawToolLower.startsWith('mcp:')
+            || rawToolLower.startsWith('mcp/');
+          const isPermissionsKind =
+            permTokens.some((t) => t === 'external_directory' || t === 'permission' || t === 'permissions')
+            || rawToolLower === 'external_directory'
+            || rawToolLower === 'permissions';
+          const isExplicitWriteType = permTokens.some((t) =>
+            /^(?:edit|write|patch|delete|remove|move|rename|create|mkdir|apply_patch|file_write|file_edit|file_change|notebook_edit)$/.test(t),
+          );
+          const isExplicitNetworkType = permTokens.some((t) =>
+            /^(?:fetch|webfetch|web_fetch|websearch|web_search|network|http|https)$/.test(t),
+          );
+          const OPENCODE_BUILTIN_SHELL_RE =
+            /^(?:bash|sh|shell|exec|execute|command|terminal|run_command|execute_command|command[_-]?exec(?:ution)?)$/;
+          // Evaluate `isPermissionsKind` and explicit write/network types BEFORE `isShellTool`,
+          // and match built-in shell tools strictly (anchored allowlist, never `mcp__*` or arbitrary substrings).
           const isShellTool =
-            combinedTool.includes('bash')
-            || combinedTool.includes('exec')
-            || combinedTool.includes('shell')
-            || combinedTool.includes('command');
-          const isPermissionsKind = combinedTool.includes('external_directory') || combinedTool.includes('permission');
+            !isPermissionsKind
+            && !isExplicitWriteType
+            && !isExplicitNetworkType
+            && !isMcpTool
+            && (
+              (permTokens.length > 0 && permTokens.some((t) => OPENCODE_BUILTIN_SHELL_RE.test(t)))
+              || (permTokens.length === 0 && OPENCODE_BUILTIN_SHELL_RE.test(rawToolLower))
+            );
+          // For `external_directory` / permission events, prefer `permission`/`type` as `toolName`
+          // so content-search tool names (`grep`, `rg`) never cause `pattern`/`patterns` to be skipped.
+          const permToolName = isPropPerm
+            ? (
+              isPermissionsKind
+                ? (rawPermTypeField ?? rawToolField ?? 'external_directory')
+                : (rawToolField ?? rawPermTypeField ?? 'opencode_action')
+            )
+            : (rawToolField ?? 'opencode_action');
+          const lowerTool = permToolName.toLowerCase();
           const isReadOnlyTool = /^(?:read|read_file|glob|grep|ls|list|list_dir|find)$/.test(lowerTool);
-          const isReadOnlyType = !typeField || /^(?:read|read_file|glob|grep|ls|list|list_dir|find)(?:\s+(?:read|read_file|glob|grep|ls|list|list_dir|find))*$/.test(typeField.toLowerCase());
-          const isReadOnly = isReadOnlyTool && isReadOnlyType;
+          const isReadOnlyType = permTokens.length === 0 || permTokens.every((t) => /^(?:read|read_file|glob|grep|ls|list|list_dir|find)$/.test(t));
+          const isReadOnly = !isPermissionsKind && isReadOnlyTool && isReadOnlyType;
+          const isNetworkTool =
+            !isPermissionsKind
+            && !isExplicitWriteType
+            && (
+              isExplicitNetworkType
+              || /^(?:fetch|webfetch|web_fetch|websearch|web_search)$/.test(rawToolLower)
+            );
           const baseRiskClass: 'exec' | 'write' | 'network' | 'read' =
-            isShellTool
-              ? 'exec'
-              : combinedTool.includes('fetch') || combinedTool.includes('web')
-                ? 'network'
-                : isReadOnly
-                  ? 'read'
-                  : 'write';
+            isPermissionsKind || isExplicitWriteType
+              ? 'write'
+              : isShellTool
+                ? 'exec'
+                : isNetworkTool
+                  ? 'network'
+                  : isReadOnly
+                    ? 'read'
+                    : 'write';
           let patternUnverifiableReason: string | undefined;
-          if (isPropPerm && isShellTool && propsRec) {
+          if (isPropPerm && propsRec) {
             if ('patterns' in propsRec && propsRec['patterns'] !== undefined) {
               if (!Array.isArray(propsRec['patterns'])) {
                 patternUnverifiableReason = `Malformed non-array "patterns" in ${permToolName} permission payload`;
@@ -884,27 +928,27 @@ export class OpenCodeAgentDriver implements AgentDriver {
           const singularPattern = isPropPerm && typeof propsRec?.['pattern'] === 'string' && propsRec['pattern'].trim()
             ? propsRec['pattern'].trim()
             : undefined;
-          const allShellPatterns: string[] = [];
-          if (singularPattern) allShellPatterns.push(singularPattern);
+          const allPatterns: string[] = [];
+          if (singularPattern) allPatterns.push(singularPattern);
           for (const pat of pluralPatterns) {
-            if (!allShellPatterns.includes(pat)) allShellPatterns.push(pat);
+            if (!allPatterns.includes(pat)) allPatterns.push(pat);
           }
           // Pass each shell pattern as an independent entry in `rawInput.commands` AND join
           // display/primary command with `\n` (NEVER `&&`) so `#` comments or unclosed quotes
           // in one pattern can NEVER swallow subsequent patterns and blind policy shell AST rails.
-          const patternCmd = isPropPerm && isShellTool && allShellPatterns.length > 0
-            ? (allShellPatterns.length === 1 ? allShellPatterns[0] : allShellPatterns.join('\n'))
+          const patternCmd = isPropPerm && isShellTool && allPatterns.length > 0
+            ? (allPatterns.length === 1 ? allPatterns[0] : allPatterns.join('\n'))
             : undefined;
           let effectivePermSourceObj: Record<string, unknown> = permSourceObj;
-          if (isPropPerm && isShellTool && allShellPatterns.length > 0) {
+          if (isPropPerm && isShellTool && allPatterns.length > 0) {
             const existingCmds = permSourceObj['commands'];
             if (existingCmds === undefined) {
-              effectivePermSourceObj = { ...permSourceObj, commands: [...allShellPatterns] };
+              effectivePermSourceObj = { ...permSourceObj, commands: [...allPatterns] };
             } else if (Array.isArray(existingCmds)) {
-              effectivePermSourceObj = { ...permSourceObj, commands: [...existingCmds, ...allShellPatterns] };
+              effectivePermSourceObj = { ...permSourceObj, commands: [...existingCmds, ...allPatterns] };
             }
           }
-          const shellPatternSet = new Set<string>(allShellPatterns);
+          const shellPatternSet = new Set<string>(isShellTool ? allPatterns : []);
           const extracted = extractHarnessApprovalTargets({
             toolName: permToolName,
             riskClass: baseRiskClass,
@@ -913,7 +957,15 @@ export class OpenCodeAgentDriver implements AgentDriver {
           });
           const permCommand = extracted.primaryCommand;
           const unverifiableReason = patternUnverifiableReason ?? extracted.unverifiableReason;
-          const permPaths = extracted.targetPaths.filter((p) => !isShellTool || !shellPatternSet.has(p));
+          const permPaths: string[] = extracted.targetPaths.filter((p) => !isShellTool || !shellPatternSet.has(p));
+          // For `permission.asked`/`permission.updated` non-shell events (and unconditionally for `external_directory`
+          // / permissions kind), always include `pattern` / `patterns` as target paths so `reachesProductPastGate`
+          // evaluates them even when paired with a content-search tool name like `grep`/`rg`.
+          if ((isPropPerm && !isShellTool) || isPermissionsKind) {
+            for (const pat of allPatterns) {
+              if (!permPaths.includes(pat)) permPaths.push(pat);
+            }
+          }
           const permSummary = isPropPerm
             ? (firstNonEmptyString(propsRec?.['title']) ?? (permCommand ? `OpenCode ${permToolName}: ${permCommand}` : `OpenCode ${permToolName}`))
             : (firstNonEmptyString(permRec?.['summary']) ?? 'OpenCode permission request');
@@ -927,10 +979,10 @@ export class OpenCodeAgentDriver implements AgentDriver {
           );
           const permAbortSignal = approvalSignal ?? signal;
           const approvalKind: 'command' | 'file-change' | 'permissions' | 'tool' =
-            riskClass === 'exec'
-              ? 'command'
-              : isPermissionsKind
-                ? 'permissions'
+            isPermissionsKind
+              ? 'permissions'
+              : riskClass === 'exec'
+                ? 'command'
                 : (riskClass === 'write' && (permPaths.length > 0 || carriesWritePayload))
                   ? 'file-change'
                   : 'tool';
@@ -939,7 +991,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             toolName: permToolName,
             riskClass,
             kind: approvalKind,
-            summary: redactLocalText(permSummary),
+            summary: redactLocalText(permSummary).slice(0, 160),
             ...(permCommand ? { command: permCommand } : {}),
             ...(permPaths.length > 0 ? { targetPaths: permPaths } : {}),
             rawInput: extracted.normalizedRawInput ?? effectivePermSourceObj,
@@ -952,8 +1004,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
             // hard rails on every subsequent OpenCode call.
             let decision: 'once' | 'reject' = 'reject';
             const hardDenyReadOnly =
-              (permPolicy.isNonOwner && riskClass !== 'read')
-              || (permPolicy.isPlan && riskClass !== 'read' && riskClass !== 'exec');
+              (permPolicy.isNonOwner && (riskClass !== 'read' || Boolean(unverifiableReason)))
+              || (permPolicy.isPlan && ((riskClass !== 'read' && riskClass !== 'exec') || Boolean(unverifiableReason)));
             if (!hardDenyReadOnly && !permAbortSignal.aborted && !closed) {
               try {
                 if (callbacks.onApprovalDetailed) {

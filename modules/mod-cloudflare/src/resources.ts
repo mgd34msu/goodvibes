@@ -16,6 +16,7 @@ import {
   type CloudflareAccessCredentials,
   type CloudflareAccessPolicyInput,
   type CloudflareAccessPolicyRecord,
+  type CloudflareAccessServiceTokenRecord,
   type CloudflareDnsRecord,
   type CloudflareKvNamespaceRecord,
   type CloudflareProvisionStep,
@@ -894,6 +895,16 @@ export interface EnsureAccessOutcome {
   readonly generatedClientSecret?: string | undefined;
 }
 
+export function isAccessServiceTokenExpired(
+  token: Pick<CloudflareAccessServiceTokenRecord, 'expiresAt'> | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  const raw = cleanString(token?.expiresAt);
+  if (!raw) return false;
+  const expiresMs = Date.parse(raw);
+  return Number.isFinite(expiresMs) && expiresMs <= nowMs;
+}
+
 export async function ensureAccess(
   client: CloudflareApiClient,
   input: {
@@ -913,6 +924,7 @@ export async function ensureAccess(
     readonly steps: CloudflareProvisionStep[];
     readonly rollback?: ProvisionRollbackTracker | undefined;
     readonly onSecret?: ((secret: string) => void) | undefined;
+    readonly nowMs?: number | undefined;
   },
 ): Promise<EnsureAccessOutcome> {
   const accessMgr = new CloudflareAccessManager(client);
@@ -1058,16 +1070,65 @@ export async function ensureAccess(
     prefetchedApp = match ?? null;
   }
 
-  // 2. Ensure service token (only after hostname, policies, and target Access app checks succeeded)
-  let serviceToken = cleanString(input.accessServiceTokenId)
-    ? { id: cleanString(input.accessServiceTokenId), name: ACCESS_SERVICE_TOKEN_NAME }
-    : (await client.listAccessServiceTokens(input.accountId)).find((st) => st.name === ACCESS_SERVICE_TOKEN_NAME);
+  // 2. Ensure service token (only after hostname, policies, and target Access app checks succeeded).
+  //    Always inspect listed service tokens so expired (or deleted) tokens are never silently reused.
+  const nowMs = input.nowMs ?? Date.now();
+  const configuredServiceTokenId = cleanString(input.accessServiceTokenId);
+  const listedServiceTokens = await client.listAccessServiceTokens(input.accountId);
+  const expiredTokenIds = new Set<string>();
+  let serviceToken: CloudflareAccessServiceTokenRecord | undefined;
+
+  if (configuredServiceTokenId) {
+    const matchedById = listedServiceTokens.find((st) => st.id === configuredServiceTokenId);
+    if (matchedById) {
+      if (isAccessServiceTokenExpired(matchedById, nowMs)) {
+        expiredTokenIds.add(matchedById.id);
+        input.steps.push({
+          name: 'zero-trust-access-service-token-expired',
+          status: 'warning',
+          message: `Configured Zero Trust Access service token ${matchedById.id} expired on ${matchedById.expiresAt}; rotating to a non-expired service token.`,
+          resourceId: matchedById.id,
+        });
+      } else {
+        serviceToken = matchedById;
+      }
+    }
+  }
+
+  if (!serviceToken) {
+    const namedTokens = listedServiceTokens.filter(
+      (st) => st.name === ACCESS_SERVICE_TOKEN_NAME || st.name.startsWith(`${ACCESS_SERVICE_TOKEN_NAME} (`),
+    );
+    for (const st of namedTokens) {
+      if (isAccessServiceTokenExpired(st, nowMs) && !expiredTokenIds.has(st.id)) {
+        expiredTokenIds.add(st.id);
+        input.steps.push({
+          name: 'zero-trust-access-service-token-expired',
+          status: 'warning',
+          message: `Existing Zero Trust Access service token "${st.name}" (${st.id}) expired on ${st.expiresAt}; not reusing it.`,
+          resourceId: st.id,
+        });
+      }
+    }
+    serviceToken = namedTokens.find((st) => !isAccessServiceTokenExpired(st, nowMs));
+  }
 
   let credentials: CloudflareAccessCredentials | undefined;
   let serviceTokenCreated = false;
   if (!serviceToken) {
+    const existingNames = new Set(listedServiceTokens.map((st) => st.name));
+    let desiredName = ACCESS_SERVICE_TOKEN_NAME;
+    if (existingNames.has(desiredName)) {
+      const dateTag = new Date(nowMs).toISOString().slice(0, 10);
+      desiredName = `${ACCESS_SERVICE_TOKEN_NAME} (${dateTag})`;
+      let suffix = 2;
+      while (existingNames.has(desiredName)) {
+        desiredName = `${ACCESS_SERVICE_TOKEN_NAME} (${dateTag}-${suffix})`;
+        suffix += 1;
+      }
+    }
     const createdSt = await client.createAccessServiceToken(input.accountId, {
-      name: ACCESS_SERVICE_TOKEN_NAME,
+      name: desiredName,
       duration: '8760h',
     });
     serviceToken = createdSt;

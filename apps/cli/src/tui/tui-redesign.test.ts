@@ -1023,7 +1023,8 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       for (let i = 0; i < 6; i += 1) await flushMicrotasks();
       expect(calls.some((c) => c.method === 'auth.subscription.complete' && c.params['flowId'] === 'sub_test_1')).toBe(true);
       expect(gridText(ctrl!)).toContain('● signed in / configured');
-      // Ctrl+X signs out cleanly
+      // Ctrl+X twice (2-step destructive confirmation) signs out cleanly
+      ctrl!.feedInput('\x18');
       ctrl!.feedInput('\x18');
       for (let i = 0; i < 6; i += 1) await flushMicrotasks();
       expect(calls.some((c) => c.method === 'auth.subscription.logout' && c.params['provider'] === 'openai-codex')).toBe(true);
@@ -1050,7 +1051,8 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('Permissions & Safety');
       expect(gridText(ctrl!)).toContain('shell.exec');
-      ctrl!.feedInput('d'); // revoke rule-1
+      ctrl!.feedInput('d'); // arm revoke rule-1 (2-step destructive confirm)
+      ctrl!.feedInput('d'); // confirm revoke rule-1
       await flushMicrotasks();
       expect(calls.some((c) => c.method === 'permissions.rules.revoke' && c.params['id'] === 'rule-1')).toBe(true);
       ctrl!.feedInput('\t'); // Never-Run tab
@@ -1063,7 +1065,8 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       ctrl!.feedInput('\t'); // Exposure tab
       await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('https://example.com');
-      ctrl!.feedInput('c'); // clear exposure
+      ctrl!.feedInput('c'); // arm clear exposure (2-step destructive confirm)
+      ctrl!.feedInput('c'); // confirm clear exposure
       await flushMicrotasks();
       expect(calls.some((c) => c.method === 'exposure.clear')).toBe(true);
       ctrl!.feedInput('\x1b');

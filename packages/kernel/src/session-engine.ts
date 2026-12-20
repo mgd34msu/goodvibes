@@ -1257,6 +1257,10 @@ export class SessionEngine {
   // Approvals & Policy
   // -------------------------------------------------------------------------
 
+  private isSessionClosed(sessionId: string): boolean {
+    return this.sink.getSession(sessionId)?.status === 'closed';
+  }
+
   async gateToolAction(input: {
     readonly sessionId: string;
     readonly turnId: string;
@@ -1291,6 +1295,9 @@ export class SessionEngine {
   }> {
     if (this.disposed || this.sink.isClosed()) {
       return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+    }
+    if (this.isSessionClosed(input.sessionId)) {
+      return { allowed: false, scope: 'once', reason: 'Session is closed' };
     }
     if (input.signal?.aborted) {
       return { allowed: false, scope: 'once', reason: 'Approval request cancelled before evaluation' };
@@ -1339,6 +1346,9 @@ export class SessionEngine {
         });
         if (this.disposed || this.sink.isClosed()) {
           return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+        }
+        if (this.isSessionClosed(input.sessionId)) {
+          return { allowed: false, scope: 'once', reason: 'Session is closed' };
         }
         if (input.signal?.aborted) {
           return { allowed: false, scope: 'once', reason: 'Approval request cancelled during pre-tool hook' };
@@ -1438,6 +1448,9 @@ export class SessionEngine {
     if (this.disposed || this.sink.isClosed()) {
       return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
     }
+    if (this.isSessionClosed(input.sessionId)) {
+      return { allowed: false, scope: 'once', reason: 'Session is closed' };
+    }
     if (input.signal?.aborted) {
       return { allowed: false, scope: 'once', reason: 'Approval request cancelled during policy evaluation' };
     }
@@ -1499,6 +1512,9 @@ export class SessionEngine {
       if (this.disposed || this.sink.isClosed()) {
         return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
       }
+      if (this.isSessionClosed(input.sessionId)) {
+        return { allowed: false, scope: 'once', reason: 'Session is closed' };
+      }
       if (resolved.decisionId !== undefined) {
         effectiveDecisionId = resolved.decisionId;
       }
@@ -1534,6 +1550,9 @@ export class SessionEngine {
 
     if (this.disposed || this.sink.isClosed()) {
       return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+    }
+    if (this.isSessionClosed(input.sessionId)) {
+      return { allowed: false, scope: 'once', reason: 'Session is closed' };
     }
     if (input.signal?.aborted) {
       return { allowed: false, scope: 'once', reason: 'Approval request cancelled before prompting owner' };
@@ -1679,6 +1698,9 @@ export class SessionEngine {
     if (this.disposed || this.sink.isClosed()) {
       return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
     }
+    if (this.isSessionClosed(input.sessionId)) {
+      return { allowed: false, scope: 'once', reason: 'Session is closed' };
+    }
 
     return {
       allowed: outcome.approved,
@@ -1705,7 +1727,9 @@ export class SessionEngine {
       this.pendingApprovals.delete(approvalId);
       pending.detachAbort();
     }
-    const requestedScope: ApprovalScope = options?.scope ?? 'once';
+    const sessionClosed = this.isSessionClosed(existing.sessionId);
+    const effectiveApproved = approved && !sessionClosed;
+    const requestedScope: ApprovalScope = sessionClosed ? 'once' : (options?.scope ?? 'once');
     // Actions reaching GoodVibes product state / CLI / secrets or flagged by content taint are strictly
     // one-shot and NEVER cached across turns/sessions.
     // Never store wildcard `allow` rules for `exec`/command-bearing tools without a single safe commandPrefix,
@@ -1713,8 +1737,8 @@ export class SessionEngine {
     const safePathPrefix = pending
       ? normalizeRememberedPathPrefix(pending.pathPrefix, pending.workspaceRoot)
       : undefined;
-    let effectiveScope: ApprovalScope = pending?.reachesProduct || pending?.hasTaintFindings ? 'once' : requestedScope;
-    if (pending && approved && effectiveScope !== 'once') {
+    let effectiveScope: ApprovalScope = pending?.reachesProduct || pending?.hasTaintFindings || sessionClosed ? 'once' : requestedScope;
+    if (pending && effectiveApproved && effectiveScope !== 'once') {
       const requiresCommandPrefix = pending.riskClass === 'exec' || pending.hasCommands;
       if (
         requiresCommandPrefix
@@ -1732,7 +1756,7 @@ export class SessionEngine {
         effectiveScope = 'once';
       }
     }
-    if (pending && effectiveScope !== 'once' && !pending.reachesProduct && !pending.hasTaintFindings) {
+    if (pending && !sessionClosed && effectiveScope !== 'once' && !pending.reachesProduct && !pending.hasTaintFindings) {
       this.policy.remember({
         scope: effectiveScope,
         sessionId: pending.sessionId,
@@ -1740,11 +1764,11 @@ export class SessionEngine {
         toolName: pending.toolName,
         ...(pending.commandPrefix ? { commandPrefix: pending.commandPrefix } : {}),
         ...(safePathPrefix ? { pathPrefix: safePathPrefix } : {}),
-        action: approved ? 'allow' : 'deny',
+        action: effectiveApproved ? 'allow' : 'deny',
       });
     }
     let ownerApproval: OwnerApproval | undefined;
-    if (pending && approved && pending.hasTaintFindings && pending.outgoingFields) {
+    if (pending && effectiveApproved && pending.hasTaintFindings && pending.outgoingFields) {
       ownerApproval = grantOwnerApproval({
         action: pending.toolName,
         sessionId: pending.sessionId,
@@ -1757,10 +1781,11 @@ export class SessionEngine {
         consume: true,
       });
     }
+    const decisionReason = sessionClosed ? (options?.reason ?? 'Session is closed') : options?.reason;
     const resolved: ApprovalRecord = {
       ...existing,
-      status: approved ? 'approved' : 'denied',
-      ...(options?.reason ? { decisionReason: options.reason } : {}),
+      status: effectiveApproved ? 'approved' : 'denied',
+      ...(decisionReason ? { decisionReason } : {}),
       resolvedAt: Date.now(),
     };
     this.sink.commit([{ event: { type: 'approval.resolved', approval: resolved }, sessionId: existing.sessionId }]);
@@ -1768,14 +1793,14 @@ export class SessionEngine {
       try {
         this.approvalTruthCallback?.({
           decisionId: pending.decisionId,
-          approved,
+          approved: effectiveApproved,
           toolName: pending.toolName,
           sessionId: pending.sessionId,
         });
       } catch { /* never let decision-log telemetry fail approval resolution */ }
     }
     pending?.resolve({
-      approved,
+      approved: effectiveApproved,
       scope: effectiveScope,
       ...(ownerApproval !== undefined ? { ownerApproval } : {}),
     });

@@ -66,6 +66,8 @@ import {
 } from './mesh-types.ts';
 import {
   buildRecipientAgreementKeyDigests,
+  computeActiveAudienceDigest,
+  computeRevokedMembersDigest,
   fingerprintJoinKey,
   parseCanonicalKeyEpochId,
 } from './mesh-framing.ts';
@@ -191,7 +193,10 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
         recipientAgreementKeyDigests: buildRecipientAgreementKeyDigests([
           { nodeId: this.nodeId, agreementPublicPem: nodeKeys.agreementPublicPem },
         ]),
-        knownRevokedMemberIds: [],
+        recipientAudienceDigest: computeActiveAudienceDigest([
+          { nodeId: this.nodeId, agreementPublicPem: nodeKeys.agreementPublicPem },
+        ]),
+        knownRevokedMembersDigest: computeRevokedMembersDigest([]),
       },
     });
 
@@ -337,6 +342,9 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     if (this.disposed) {
       return { ok: false, code: 'NOT_IN_GROUP', reason: 'Cluster group runtime is disposed' };
     }
+    if (this.isGroupTransitionInFlight()) {
+      return { ok: false, code: 'NOT_IN_GROUP', reason: 'Cluster group transition is in flight' };
+    }
     if (!this.material || !this.authority) {
       return { ok: false, code: 'NOT_IN_GROUP', reason: 'Node is not in a cluster group' };
     }
@@ -419,6 +427,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
 
     if (
       this.disposed ||
+      this.isGroupTransitionInFlight() ||
       !this.material ||
       !this.authority ||
       this.material.groupId !== initialGroupId ||
@@ -954,6 +963,13 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     if (this.disposed) {
       return { ok: false, keyGeneration: 0, reason: 'Cluster group runtime is disposed' };
     }
+    if (this.isGroupTransitionInFlight()) {
+      return {
+        ok: false,
+        keyGeneration: this.keyring.getCurrentGeneration(),
+        reason: 'Cluster group transition is in flight',
+      };
+    }
     if (!this.material || !this.authority) {
       return { ok: false, keyGeneration: 0, reason: 'Node is not in a cluster group' };
     }
@@ -991,6 +1007,14 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     // Always query by logical nodeId so calling forgetMember('<nodeId>@<suffix>') revokes
     // EVERY active slot for that logical member (preventing slot resurrection on key rotation).
     const targetEntries = this.memberEntriesForNode(logical);
+    const exactEntry = this.authority.entries[authorityEntryKey('member', trimmedTarget)];
+    if (
+      exactEntry &&
+      exactEntry.kind === 'member' &&
+      !targetEntries.some((entry) => entry.id === exactEntry.id)
+    ) {
+      targetEntries.push(exactEntry);
+    }
     const activeIds = targetEntries.filter((e) => !e.revoked).map((e) => e.id);
     const revokedSlotIds =
       activeIds.length > 0
@@ -1050,6 +1074,9 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     if (this.disposed) {
       throw new Error('Cluster group runtime is disposed');
     }
+    if (this.isGroupTransitionInFlight()) {
+      throw new Error('Cluster group transition is in flight');
+    }
     if (!this.material || !this.authority) {
       throw new Error('Node is not in a cluster group');
     }
@@ -1068,6 +1095,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
         throw new Error('Cluster group runtime is disposed');
       }
       if (
+        this.isGroupTransitionInFlight() ||
         !this.material ||
         !this.authority ||
         this.material.groupId !== initialGroupId ||
@@ -1152,6 +1180,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
 
   renameGroup(newName: string): void {
     if (this.disposed) throw new Error('Cluster group runtime is disposed');
+    if (this.isGroupTransitionInFlight()) throw new Error('Cluster group transition is in flight');
     if (!this.material || !this.authority) throw new Error('Node is not in a cluster group');
     if (this.isMemberRevoked(this.nodeId)) {
       throw new Error('Local node has been revoked from the cluster group');
@@ -1301,6 +1330,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
         readonly reason: string;
       }): AuthorityDocument {
     if (this.disposed) throw new Error('Cluster group runtime is disposed');
+    if (this.isGroupTransitionInFlight()) throw new Error('Cluster group transition is in flight');
     if (!this.material || !this.authority) throw new Error('Node is not in a cluster group');
     if (this.isMemberRevoked(this.nodeId)) {
       throw new Error('Local node has been revoked from the cluster group');

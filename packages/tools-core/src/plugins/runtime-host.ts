@@ -7,7 +7,6 @@ import {
   lstatSync,
   openSync,
   readdirSync,
-  readFileSync,
   readSync,
   realpathSync,
 } from 'node:fs';
@@ -89,8 +88,10 @@ import {
 } from './sandbox-worker.ts';
 import {
   computePluginDirectorySnapshot,
+  MAX_MANIFEST_BYTES,
   PluginTierRefusalError,
   PluginTrustStore,
+  readRegularFileNoFollow,
   validatePluginManifest,
   type PluginTrustTier,
 } from './trust.ts';
@@ -851,6 +852,13 @@ function resolveConfinedInstallDir(ecosystemDir: string, rawInstallDir: string):
   }
 }
 
+const MAX_PLUGIN_REGISTRATIONS_PER_SURFACE = 64;
+const MAX_PLUGIN_EVENT_SUBSCRIPTIONS = 128;
+const MAX_PLUGIN_EVENT_NAME_CHARS = 128;
+const MAX_PLUGIN_DESCRIPTION_CHARS = 2_048;
+const MAX_PLUGIN_PANEL_ID_CHARS = 128;
+const MAX_PLUGIN_PANEL_TITLE_CHARS = 256;
+
 function readBundleManifestFromDir(
   installDir: string,
 ): { readonly ok: true; readonly manifest: BundleManifestV1; readonly raw: Record<string, unknown> } | { readonly ok: false; readonly reason: string } {
@@ -859,11 +867,7 @@ function readBundleManifestFromDir(
     return { ok: false, reason: 'Missing goodvibes-bundle.json in installed bundle directory.' };
   }
   try {
-    const st = lstatSync(manifestPath);
-    if (st.isSymbolicLink() || !st.isFile()) {
-      return { ok: false, reason: 'goodvibes-bundle.json must be a regular non-symlink file.' };
-    }
-    const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as unknown;
+    const parsed = JSON.parse(readRegularFileNoFollow(manifestPath, MAX_MANIFEST_BYTES).toString('utf8')) as unknown;
     const validated = validateBundleManifest(parsed);
     if (!validated.ok) {
       return { ok: false, reason: `Invalid bundle manifest: ${validated.errors.join('; ')}` };
@@ -882,11 +886,7 @@ function resolvePluginEntryFile(
   const pluginManifestPath = join(installDir, 'manifest.json');
   if (existsSync(pluginManifestPath)) {
     try {
-      const st = lstatSync(pluginManifestPath);
-      if (st.isSymbolicLink() || !st.isFile()) {
-        return { ok: false, reason: 'manifest.json must be a regular non-symlink file.' };
-      }
-      const parsed = JSON.parse(readFileSync(pluginManifestPath, 'utf8')) as unknown;
+      const parsed = JSON.parse(readRegularFileNoFollow(pluginManifestPath, MAX_MANIFEST_BYTES).toString('utf8')) as unknown;
       const validated = validatePluginManifest(parsed);
       if (!validated.ok) {
         return { ok: false, reason: `Invalid plugin manifest.json: ${validated.errors.join('; ')}` };
@@ -2400,16 +2400,29 @@ export class PluginRuntimeHost {
       readonly inheritedDepth?: number | undefined;
       readonly preReservedPending?: boolean | undefined;
       readonly sourceTrustTier?: PluginTrustTier | undefined;
+      readonly isSystemSource?: boolean | undefined;
     },
   ): Promise<PluginEventEmitResult> {
     const trimmed = eventName.trim();
     if (!trimmed) {
       throw new Error('Event name must be non-empty.');
     }
+    if (trimmed.length > MAX_PLUGIN_EVENT_NAME_CHARS) {
+      const reason = `Event name exceeds maximum length (${MAX_PLUGIN_EVENT_NAME_CHARS} chars).`;
+      this.callbacks.log?.(sourcePluginId, 'warn', reason);
+      return { eventName: trimmed.slice(0, MAX_PLUGIN_EVENT_NAME_CHARS), sourcePluginId, delivered: 0, dropped: true, reason, errors: [reason] };
+    }
     if (this.disposed) {
       return { eventName: trimmed, sourcePluginId, delivered: 0, dropped: true, reason: 'host_disposed', errors: [] };
     }
-    if (sourcePluginId !== 'host') {
+    const isSystemSource =
+      internalOpts?.isSystemSource === true
+      || (
+        internalOpts?.isSystemSource !== false
+        && (sourcePluginId === 'host' || sourcePluginId === 'daemon')
+        && !this.activePlugins.has(sourcePluginId)
+      );
+    if (!isSystemSource) {
       const sourceTier = internalOpts?.sourceTrustTier ?? this.activePlugins.get(sourcePluginId)?.trustTier ?? 'untrusted';
       const emitCheck = isPluginEventEmissionAllowed(trimmed, sourceTier);
       if (!emitCheck.allowed) {
@@ -2472,7 +2485,7 @@ export class PluginRuntimeHost {
         for (const active of orderedPlugins) {
           if (active.unloadState.unloaded || active.instance.disposed) continue;
           // Never re-deliver a plugin's own emitted event back into the emitting plugin
-          if (sourcePluginId !== 'host' && active.id === sourcePluginId) continue;
+          if (!isSystemSource && active.id === sourcePluginId) continue;
           const grantedSet = new Set<string>(active.instance.grantedCapabilities);
           if (!isPluginEventSubscriptionAllowed(trimmed, active.trustTier, grantedSet).allowed) {
             continue;
@@ -3096,6 +3109,9 @@ export class PluginRuntimeHost {
             onToolRegistered: (tool) => {
               guard.enforce('runtime', 'register.tool');
               guard.enforce('tools', tool.name);
+              if (stagedTools.length >= MAX_PLUGIN_REGISTRATIONS_PER_SURFACE) {
+                throw new Error(`Plugin "${manifest.id}" exceeded maximum tool registrations (${MAX_PLUGIN_REGISTRATIONS_PER_SURFACE}).`);
+              }
               if (!PLUGIN_TOOL_NAME_RE.test(tool.name)) {
                 throw new Error(`Plugin "${manifest.id}" tool name "${tool.name}" must match ${PLUGIN_TOOL_NAME_RE.source}.`);
               }
@@ -3113,10 +3129,11 @@ export class PluginRuntimeHost {
               }
               seenToolNames.add(tool.name);
               const zodSchema = jsonSchemaToZod(tool.inputSchema);
+              const boundedDesc = (tool.description || `Plugin tool "${tool.name}" from ${manifest.id}`).slice(0, MAX_PLUGIN_DESCRIPTION_CHARS);
               const reg: PluginRuntimeToolRegistration = {
                 pluginId: manifest.id,
                 name: tool.name,
-                description: tool.description || `Plugin tool "${tool.name}" from ${manifest.id}`,
+                description: boundedDesc,
                 riskClass: tool.riskClass,
                 schema: tool.schema,
                 inputSchema: tool.inputSchema,
@@ -3161,6 +3178,9 @@ export class PluginRuntimeHost {
             },
             onCommandRegistered: (cmd) => {
               guard.enforce('runtime', 'register.command');
+              if (stagedCommands.length >= MAX_PLUGIN_REGISTRATIONS_PER_SURFACE) {
+                throw new Error(`Plugin "${manifest.id}" exceeded maximum command registrations (${MAX_PLUGIN_REGISTRATIONS_PER_SURFACE}).`);
+              }
               const normalizedCmdName = normalizePluginCommandName(cmd.name);
               if (!normalizedCmdName) {
                 throw new Error(
@@ -3180,7 +3200,7 @@ export class PluginRuntimeHost {
               const reg: PluginRuntimeCommandRegistration = {
                 pluginId: manifest.id,
                 name: normalizedCmdName,
-                description: cmd.description,
+                description: cmd.description.slice(0, MAX_PLUGIN_DESCRIPTION_CHARS),
                 execute: async (args, print, cmdCtx) => {
                   if (unloadState.unloaded) {
                     throw new Error(`Plugin "${manifest.id}" is unloaded.`);
@@ -3221,10 +3241,14 @@ export class PluginRuntimeHost {
             onHookRegistered: (hook) => {
               guard.enforce('runtime', 'register.hook');
               guard.enforce('hooks', hook.pattern);
+              if (stagedHooks.length >= MAX_PLUGIN_REGISTRATIONS_PER_SURFACE) {
+                throw new Error(`Plugin "${manifest.id}" exceeded maximum hook registrations (${MAX_PLUGIN_REGISTRATIONS_PER_SURFACE}).`);
+              }
               if (hook.type !== 'callback' && effectiveTier !== 'trusted') {
+                const safeHookType = String(hook.type).slice(0, 64);
                 throw new PluginTierRefusalError(
-                  `Hook type "${hook.type}" from plugin "${manifest.id}" requires "trusted" tier.`,
-                  `register.hook:${hook.type}`,
+                  `Hook type "${safeHookType}" from plugin "${manifest.id}" requires "trusted" tier.`,
+                  `register.hook:${safeHookType}`,
                   'trusted',
                 );
               }
@@ -3284,6 +3308,9 @@ export class PluginRuntimeHost {
             },
             onProviderRegistered: (name, config, bridgedProvider) => {
               guard.enforce('runtime', 'register.provider');
+              if (stagedProviders.length >= MAX_PLUGIN_REGISTRATIONS_PER_SURFACE) {
+                throw new Error(`Plugin "${manifest.id}" exceeded maximum provider registrations (${MAX_PLUGIN_REGISTRATIONS_PER_SURFACE}).`);
+              }
               const providerErr = validatePluginProviderRegistration(manifest.id, effectiveTier, name, config);
               if (providerErr) {
                 throw new Error(providerErr);
@@ -3340,6 +3367,9 @@ export class PluginRuntimeHost {
             },
             onVirtualModelRegistered: (model) => {
               guard.enforce('runtime', 'register.provider');
+              if (stagedVirtualModels.length >= MAX_PLUGIN_REGISTRATIONS_PER_SURFACE) {
+                throw new Error(`Plugin "${manifest.id}" exceeded maximum virtual model registrations (${MAX_PLUGIN_REGISTRATIONS_PER_SURFACE}).`);
+              }
               const vmErr = validatePluginVirtualModelRegistration(model.id, model.providerName, effectiveTier);
               if (vmErr) {
                 throw new Error(vmErr);
@@ -3413,6 +3443,9 @@ export class PluginRuntimeHost {
             },
             onGatewayMethodRegistered: (descriptor, handler, bridgedGw) => {
               guard.enforce('runtime', 'register.gateway');
+              if (stagedGatewayMethods.length >= MAX_PLUGIN_REGISTRATIONS_PER_SURFACE) {
+                throw new Error(`Plugin "${manifest.id}" exceeded maximum gateway method registrations (${MAX_PLUGIN_REGISTRATIONS_PER_SURFACE}).`);
+              }
               const id = typeof descriptor['id'] === 'string' ? descriptor['id'] : String(descriptor['method'] ?? '');
               const method = typeof descriptor['method'] === 'string' ? descriptor['method'] : id;
               if (
@@ -3484,6 +3517,9 @@ export class PluginRuntimeHost {
             },
             onChannelPluginRegistered: (channel) => {
               guard.enforce('runtime', 'register.channel');
+              if (stagedChannels.length >= MAX_PLUGIN_REGISTRATIONS_PER_SURFACE) {
+                throw new Error(`Plugin "${manifest.id}" exceeded maximum channel registrations (${MAX_PLUGIN_REGISTRATIONS_PER_SURFACE}).`);
+              }
               if (!guard.allows('channels', channel.id) && !guard.allows('channels', channel.surface)) {
                 guard.enforce('channels', channel.id);
               }
@@ -3570,6 +3606,12 @@ export class PluginRuntimeHost {
             },
             onPanelRegistered: (panel) => {
               guard.enforce('runtime', 'register.panel');
+              if (stagedPanels.length >= MAX_PLUGIN_REGISTRATIONS_PER_SURFACE) {
+                throw new Error(`Plugin "${manifest.id}" exceeded maximum panel registrations (${MAX_PLUGIN_REGISTRATIONS_PER_SURFACE}).`);
+              }
+              if (panel.id.length > MAX_PLUGIN_PANEL_ID_CHARS) {
+                throw new Error(`Plugin "${manifest.id}" panel id exceeds maximum length (${MAX_PLUGIN_PANEL_ID_CHARS} chars).`);
+              }
               if (seenPanelIds.has(panel.id)) {
                 throw new Error(`Plugin "${manifest.id}" registered duplicate panel "${panel.id}".`);
               }
@@ -3583,7 +3625,7 @@ export class PluginRuntimeHost {
               const reg: PluginRuntimePanelRegistration = {
                 pluginId: manifest.id,
                 id: panel.id,
-                title: panel.title,
+                title: panel.title.slice(0, MAX_PLUGIN_PANEL_TITLE_CHARS),
                 hasActions: panel.hasActions,
                 render: async (width, height) => {
                   if (unloadState.unloaded) {
@@ -3641,12 +3683,18 @@ export class PluginRuntimeHost {
               }
             },
             onEventSubscribed: (eventName) => {
+              if (eventName.length > MAX_PLUGIN_EVENT_NAME_CHARS) {
+                throw new Error(`Event name exceeds maximum length (${MAX_PLUGIN_EVENT_NAME_CHARS} chars).`);
+              }
               const subCheck = isPluginEventSubscriptionAllowed(eventName, effectiveTier, activeCapSet);
               if (!subCheck.allowed) {
                 throw new Error(subCheck.reason ?? `Plugin "${manifest.id}" is not permitted to subscribe to "${eventName}".`);
               }
               const sub: PluginRuntimeEventSubscription = { pluginId: manifest.id, eventName };
               if (!stagedEventSubscriptions.some((s) => s.eventName === eventName)) {
+                if (stagedEventSubscriptions.length >= MAX_PLUGIN_EVENT_SUBSCRIPTIONS) {
+                  throw new Error(`Plugin "${manifest.id}" exceeded maximum event subscriptions (${MAX_PLUGIN_EVENT_SUBSCRIPTIONS}).`);
+                }
                 stagedEventSubscriptions.push(sub);
                 if (activeCommitState.committed && !unloadState.unloaded) {
                   try {
@@ -3676,6 +3724,7 @@ export class PluginRuntimeHost {
               const emitRes = await this.emitEvent(eventName, payload, manifest.id, {
                 ...(meta ?? {}),
                 sourceTrustTier: effectiveTier,
+                isSystemSource: false,
               });
               if (emitRes.dropped) {
                 throw new Error(emitRes.reason ?? `Event "${eventName}" was dropped by event bus.`);

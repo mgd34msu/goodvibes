@@ -128,7 +128,7 @@ function makeBasicResponse(body: string, init: { readonly status?: number; reado
   return resp;
 }
 
-function createSwHarness(): SwHarness {
+function createSwHarness(origin = 'https://gv.example'): SwHarness {
   const caches = new InMemoryCacheStorage();
   const listeners = new Map<string, Array<(event: unknown) => void>>();
   const notifications: Array<{ readonly title: string; readonly options: Record<string, unknown> }> = [];
@@ -153,7 +153,7 @@ function createSwHarness(): SwHarness {
   };
 
   const selfObj = {
-    location: new URL('https://gv.example/sw.js'),
+    location: new URL(`${origin}/sw.js`),
     addEventListener(type: string, cb: (event: unknown) => void) {
       const list = listeners.get(type) ?? [];
       list.push(cb);
@@ -542,5 +542,44 @@ describe('apps/web/public/sw.js service line & push parity', () => {
     expect(posted['commandId']).toBeUndefined();
     expect(posted['deviceId']).toBeUndefined();
     expect(posted['command']).toBeUndefined();
+  });
+
+  test('loopback origins never precache, cache, or serve stale/nonce-less HTML shells across daemon restarts', async () => {
+    const sw = createSwHarness('http://127.0.0.1:4878');
+    // Seed a legacy stale nonce-less shell entry to ensure activate purges it
+    const shell = await sw.caches.open('goodvibes-v4-shell-v2');
+    await shell.put('/index.html', makeBasicResponse('<html>stale nonce-less</html>', { headers: { 'content-type': 'text/html' } }));
+    await shell.put('/', makeBasicResponse('<html>stale root</html>', { headers: { 'content-type': 'text/html' } }));
+
+    await sw.dispatchInstall();
+    // Install on loopback only precaches manifest & icon (never HTML shells)
+    const keysAfterInstall = (await shell.keys()).map((k) => new URL(k.url).pathname);
+    expect(keysAfterInstall).toContain('/manifest.webmanifest');
+    expect(keysAfterInstall).toContain('/icon-192.png');
+
+    await sw.dispatchActivate();
+    const keysAfterActivate = (await shell.keys()).map((k) => new URL(k.url).pathname);
+    expect(keysAfterActivate).not.toContain('/');
+    expect(keysAfterActivate).not.toContain('/index.html');
+
+    // Live loopback navigation returns live HTML with fresh boot nonce and does NOT cache it
+    sw.setFetchHandler(async () =>
+      makeBasicResponse('<!doctype html><meta name="gv-local-bootstrap" content="boot-nonce-2"><html>live</html>', {
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      }),
+    );
+    const liveNav = await sw.dispatchFetch('http://127.0.0.1:4878/', { mode: 'navigate' });
+    expect(liveNav.intercepted).toBe(true);
+    expect(await liveNav.response?.text()).toContain('boot-nonce-2');
+    expect(await shell.match('/index.html')).toBeUndefined();
+    expect(await shell.match('/')).toBeUndefined();
+
+    // If daemon is down on loopback, return 503 offline document (never a cached nonce-less shell)
+    sw.setFetchHandler(async () => {
+      throw new Error('daemon restarting');
+    });
+    const offlineNav = await sw.dispatchFetch('http://127.0.0.1:4878/', { mode: 'navigate' });
+    expect(offlineNav.response?.status).toBe(503);
+    expect(await offlineNav.response?.text()).toContain('Offline');
   });
 });

@@ -27,6 +27,7 @@ import { findLocalCalibrationRecord, gateRegistry, platformDecisionRegistry } fr
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved } from '@goodvibes/sandbox';
 import {
+  buildDefaultExportRedactionContext,
   computeFleetAggregateForNodes,
   isPeerPrincipal,
   isValidWildcardOriginPattern,
@@ -206,7 +207,15 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     riskClass: 'read',
     description: 'Fetch full materialized shell snapshot',
     inputSchema: z.object({}).optional(),
-    handler: async () => sanitizeSnapshotForPrincipal(sink.getShellSnapshot(), requestPrincipalStorage.getStore()),
+    handler: async () =>
+      sanitizeSnapshotForPrincipal(
+        sink.getShellSnapshot(),
+        requestPrincipalStorage.getStore(),
+        buildDefaultExportRedactionContext({
+          secretValues: secretValuesProvider(),
+          profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
+        }),
+      ),
   });
 
   ctx.registerRpc({

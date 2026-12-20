@@ -166,7 +166,8 @@ function buildNodeFilterWhere(
   }
   if (filter?.excludeUntrusted) {
     clauses.push(
-      `LOWER(TRIM(${p}space)) NOT LIKE 'external:%' `
+      `LOWER(TRIM(${p}space)) NOT IN ('external', 'web', 'email', 'channel') `
+      + `AND LOWER(TRIM(${p}space)) NOT LIKE 'external:%' `
       + `AND LOWER(TRIM(${p}space)) NOT LIKE 'web:%' `
       + `AND LOWER(TRIM(${p}space)) NOT LIKE 'email:%' `
       + `AND LOWER(TRIM(${p}space)) NOT LIKE 'channel:%' `

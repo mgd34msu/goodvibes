@@ -363,9 +363,38 @@ interface PendingSessionAttemptPatch {
   readonly verificationStatus?: 'pending' | 'passed' | 'failed' | undefined;
 }
 
+interface BufferedSessionPatch {
+  readonly patch: PendingSessionAttemptPatch;
+  readonly bufferedAt: number;
+}
+
+interface BufferedPostTurn {
+  readonly input: ContractPostTurnInput;
+  readonly bufferedAt: number;
+}
+
+const PENDING_LAUNCH_BUFFER_TTL_MS = 30_000;
+const MAX_PENDING_LAUNCH_BUFFERS = 64;
+
+function isTerminalContractStatus(status: string): boolean {
+  return status === 'cancelled' || status === 'completed';
+}
+
+function isFixRoundBudgetExhausted(
+  status: string,
+  fixRounds: number | null | undefined,
+  maxFixRounds: number | null | undefined,
+): boolean {
+  const rounds = fixRounds ?? 0;
+  const max = maxFixRounds ?? 3;
+  return rounds > max || (rounds >= max && (max > 0 || status === 'failed'));
+}
+
 export class ContractEngine {
-  private readonly pendingSessionPatches = new Map<string, PendingSessionAttemptPatch>();
-  private readonly pendingPostTurns = new Map<string, ContractPostTurnInput>();
+  private readonly pendingSessionPatches = new Map<string, BufferedSessionPatch>();
+  private readonly pendingPostTurns = new Map<string, BufferedPostTurn>();
+  private readonly expectedLaunchSessions = new Map<string, number>();
+  private activeLaunchCount = 0;
   private readonly inflightPostTurnReplays = new Map<string, Promise<ContractAttemptRecord | null>>();
   private generation = 0;
   private readonly inFlightWinnerPicks = new Set<string>();
@@ -583,11 +612,11 @@ export class ContractEngine {
 
   updateCriteriaStatuses(contractId: string, status: 'met' | 'unmet'): boolean {
     const detail = this.getContractDetail(contractId);
-    if (!detail || detail.contract.status === 'cancelled') return false;
+    if (!detail || isTerminalContractStatus(detail.contract.status)) return false;
     const updated: StructuredCriterion[] = detail.contract.structuredCriteria.map((c) =>
       c.disposition === 'judged' ? { ...c, status } : c,
     );
-    return this.db.query('UPDATE mod_contracts SET criteria_structured_json = ?, updated_at = ? WHERE id = ?')
+    return this.db.query("UPDATE mod_contracts SET criteria_structured_json = ?, updated_at = ? WHERE id = ? AND status NOT IN ('cancelled', 'completed')")
       .run(JSON.stringify(updated), Date.now(), contractId).changes > 0;
   }
 
@@ -596,8 +625,8 @@ export class ContractEngine {
       'SELECT status FROM mod_contracts WHERE id = ?',
     ).get(contractId);
     if (!existing) return false;
-    if (existing.status === 'cancelled') return false;
-    return this.db.query("UPDATE mod_contracts SET status = ?, updated_at = ? WHERE id = ? AND status != 'cancelled'")
+    if (isTerminalContractStatus(existing.status)) return false;
+    return this.db.query("UPDATE mod_contracts SET status = ?, updated_at = ? WHERE id = ? AND status NOT IN ('cancelled', 'completed')")
       .run(status, Date.now(), contractId).changes > 0;
   }
 
@@ -620,6 +649,9 @@ export class ContractEngine {
     if (!detail) throw new Error(`Contract not found: ${input.contractId}`);
     if (detail.contract.status === 'cancelled') {
       throw new Error(`Contract "${input.contractId}" is cancelled and cannot be amended`);
+    }
+    if (detail.contract.status === 'completed') {
+      throw new Error(`Contract "${input.contractId}" is already completed and cannot be amended`);
     }
     if (detail.contract.locked) {
       throw new Error(`Contract "${input.contractId}" is locked and cannot be amended`);
@@ -674,12 +706,25 @@ export class ContractEngine {
     const flatCriteria = after.map((c) => c.text);
 
     this.db.transaction(() => {
+      const current = this.db.query<{ status: string; locked: number | null }, [string]>(
+        'SELECT status, locked FROM mod_contracts WHERE id = ?',
+      ).get(input.contractId);
+      if (!current) throw new Error(`Contract not found: ${input.contractId}`);
+      if (current.status === 'cancelled') {
+        throw new Error(`Contract "${input.contractId}" is cancelled and cannot be amended`);
+      }
+      if (current.status === 'completed') {
+        throw new Error(`Contract "${input.contractId}" is already completed and cannot be amended`);
+      }
+      if (current.locked === 1) {
+        throw new Error(`Contract "${input.contractId}" is locked and cannot be amended`);
+      }
       this.db.query(`
         UPDATE mod_contracts
         SET criteria_json = ?, criteria_structured_json = ?, stakes = ?, fix_rounds = 0,
             status = CASE WHEN status = 'failed' THEN 'running' ELSE status END,
             updated_at = ?
-        WHERE id = ?
+        WHERE id = ? AND status NOT IN ('cancelled', 'completed')
       `).run(JSON.stringify(flatCriteria), JSON.stringify(after), newStakes, now, input.contractId);
       this.db.query(`
         INSERT INTO mod_contract_amendments (
@@ -737,6 +782,7 @@ export class ContractEngine {
     readonly decisionIds: readonly string[];
     readonly evidenceDigest?: string | undefined;
     readonly receipt: Record<string, unknown>;
+    readonly allowCompletedReceipt?: boolean | undefined;
   }): ContractCheckReceipt {
     const contractRow = this.db.query<{ status: string }, [string]>(
       'SELECT status FROM mod_contracts WHERE id = ?',
@@ -746,6 +792,9 @@ export class ContractEngine {
     }
     if (contractRow.status === 'cancelled') {
       throw new Error(`Contract "${input.contractId}" is cancelled and cannot record checks`);
+    }
+    if (contractRow.status === 'completed' && input.allowCompletedReceipt !== true) {
+      throw new Error(`Contract "${input.contractId}" is already completed and cannot record checks`);
     }
     const id = `chk_${randomUUID().slice(0, 10)}`;
     const createdAt = Date.now();
@@ -860,6 +909,9 @@ export class ContractEngine {
     if (exists.status === 'cancelled') {
       throw new Error(`Contract "${input.contractId}" is cancelled and cannot add tasks`);
     }
+    if (exists.status === 'completed') {
+      throw new Error(`Contract "${input.contractId}" is already completed and cannot add tasks`);
+    }
     const id = `tsk_${randomUUID().slice(0, 10)}`;
     const title = redactLocalText(input.title.trim());
     if (!title) throw new Error('Task title cannot be empty');
@@ -883,7 +935,7 @@ export class ContractEngine {
     const row = this.db.query<{ contract_id: string; status: string }, [string]>(
       'SELECT t.contract_id, c.status FROM mod_contract_tasks t JOIN mod_contracts c ON c.id = t.contract_id WHERE t.id = ?',
     ).get(input.taskId);
-    if (!row || row.status === 'cancelled') return false;
+    if (!row || isTerminalContractStatus(row.status)) return false;
     const safeEvidence = input.evidence !== undefined ? redactLocalText(input.evidence) : null;
     return this.db.query('UPDATE mod_contract_tasks SET status = ?, evidence = COALESCE(?, evidence), updated_at = ? WHERE id = ?')
       .run(input.status, safeEvidence, Date.now(), input.taskId).changes > 0;
@@ -926,6 +978,14 @@ export class ContractEngine {
         'Forbidden: cannot self-certify verificationStatus="passed" when contract has expectedArtifacts or a worktree; run contracts.verifyAttempt or verifyExecutionProof instead',
       );
     }
+    if (input.sessionId) {
+      const existingOwner = this.db.query<{ id: string }, [string]>(
+        'SELECT id FROM mod_contract_attempts WHERE session_id = ?',
+      ).get(input.sessionId);
+      if (existingOwner) {
+        throw new Error(`Forbidden: session "${redactLocalText(input.sessionId)}" is already bound to attempt "${existingOwner.id}"`);
+      }
+    }
     const id = `att_${randomUUID().slice(0, 10)}`;
     const label = redactLocalText(input.label.trim());
     const summary = redactLocalText(input.summary.trim());
@@ -958,30 +1018,101 @@ export class ContractEngine {
       createdAt,
     );
     const row = this.db.query<RawAttemptRow, [string]>('SELECT * FROM mod_contract_attempts WHERE id = ?').get(id)!;
-    if (input.sessionId) {
-      let mutated = false;
-      const buffered = this.pendingSessionPatches.get(input.sessionId);
-      if (buffered) {
-        this.pendingSessionPatches.delete(input.sessionId);
-        this.updateAttemptBySession(input.sessionId, buffered);
-        mutated = true;
-      }
-      if (this.triggerBufferedPostTurnReplay(input.sessionId)) {
-        mutated = true;
-      }
-      if (mutated) {
-        const refreshed = this.db.query<RawAttemptRow, [string]>('SELECT * FROM mod_contract_attempts WHERE id = ?').get(id)!;
-        return rowToAttempt(refreshed);
-      }
-    }
     return rowToAttempt(row);
   }
 
+  private pruneExpiredLaunchBuffers(now = Date.now()): void {
+    const cutoff = now - PENDING_LAUNCH_BUFFER_TTL_MS;
+    for (const [sid, registeredAt] of this.expectedLaunchSessions) {
+      if (registeredAt < cutoff) this.expectedLaunchSessions.delete(sid);
+    }
+    for (const [sid, entry] of this.pendingPostTurns) {
+      if (entry.bufferedAt < cutoff) this.pendingPostTurns.delete(sid);
+    }
+    for (const [sid, entry] of this.pendingSessionPatches) {
+      if (entry.bufferedAt < cutoff) this.pendingSessionPatches.delete(sid);
+    }
+  }
+
+  /**
+   * Pre-register a sessionId created specifically for a contract attempt so early post-turn
+   * completions arriving before `bindAttemptSession` can be safely buffered with a short TTL.
+   */
+  registerExpectedContractSession(sessionId: string): void {
+    const trimmed = sessionId.trim();
+    if (!trimmed) return;
+    const now = Date.now();
+    this.pruneExpiredLaunchBuffers(now);
+    this.expectedLaunchSessions.delete(trimmed);
+    this.expectedLaunchSessions.set(trimmed, now);
+    while (this.expectedLaunchSessions.size > MAX_PENDING_LAUNCH_BUFFERS) {
+      const oldest = this.expectedLaunchSessions.keys().next().value;
+      if (oldest === undefined) break;
+      this.expectedLaunchSessions.delete(oldest);
+    }
+  }
+
+  /**
+   * Mark an in-flight `contracts.run` launch window. When all active launches finish,
+   * any unclaimed transient buffers for non-expected sessions are purged immediately.
+   */
+  beginContractLaunch(): () => void {
+    this.activeLaunchCount += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeLaunchCount = Math.max(0, this.activeLaunchCount - 1);
+      if (this.activeLaunchCount === 0) {
+        this.pruneExpiredLaunchBuffers();
+        for (const sid of [...this.pendingPostTurns.keys()]) {
+          if (!this.expectedLaunchSessions.has(sid)) {
+            this.pendingPostTurns.delete(sid);
+          }
+        }
+        for (const sid of [...this.pendingSessionPatches.keys()]) {
+          if (!this.expectedLaunchSessions.has(sid)) {
+            this.pendingSessionPatches.delete(sid);
+          }
+        }
+      }
+    };
+  }
+
+  private isExpectedLaunchSession(sessionId: string, now = Date.now()): boolean {
+    this.pruneExpiredLaunchBuffers(now);
+    return this.expectedLaunchSessions.has(sessionId) || this.activeLaunchCount > 0;
+  }
+
+  private sanitizePostTurnForBuffer(input: ContractPostTurnInput): ContractPostTurnInput {
+    return {
+      sessionId: input.sessionId,
+      status: input.status,
+      content: redactLocalText(input.content),
+      ...(input.projectPath !== undefined ? { projectPath: redactLocalText(input.projectPath) } : {}),
+      ...(input.touchedPaths !== undefined ? { touchedPaths: input.touchedPaths.map((p) => redactLocalText(p)) } : {}),
+      ...(input.expectedDigests !== undefined ? { expectedDigests: input.expectedDigests } : {}),
+    };
+  }
+
+  private sanitizeSessionPatch(patch: PendingSessionAttemptPatch): PendingSessionAttemptPatch {
+    return {
+      ...(patch.summary !== undefined ? { summary: redactLocalText(patch.summary) } : {}),
+      ...(patch.answer !== undefined ? { answer: redactLocalText(patch.answer) } : {}),
+      ...(patch.diffStat !== undefined ? { diffStat: redactLocalText(patch.diffStat) } : {}),
+      ...(patch.unifiedDiff !== undefined ? { unifiedDiff: redactLocalText(patch.unifiedDiff) } : {}),
+      ...(patch.worktreePath !== undefined ? { worktreePath: patch.worktreePath } : {}),
+      ...(patch.branchName !== undefined ? { branchName: patch.branchName } : {}),
+      ...(patch.verificationStatus !== undefined ? { verificationStatus: patch.verificationStatus } : {}),
+    };
+  }
+
   private triggerBufferedPostTurnReplay(sessionId: string): boolean {
-    const bufferedPostTurn = this.pendingPostTurns.get(sessionId);
-    if (!bufferedPostTurn) return false;
+    this.pruneExpiredLaunchBuffers();
+    const bufferedEntry = this.pendingPostTurns.get(sessionId);
+    if (!bufferedEntry) return false;
     this.pendingPostTurns.delete(sessionId);
-    const replay = this.onPostTurn(bufferedPostTurn);
+    const replay = this.onPostTurn(bufferedEntry.input);
     const tracked = replay.finally(() => {
       if (this.inflightPostTurnReplays.get(sessionId) === tracked) {
         this.inflightPostTurnReplays.delete(sessionId);
@@ -1001,10 +1132,11 @@ export class ContractEngine {
     if (inflight) {
       return inflight;
     }
-    const bufferedPostTurn = this.pendingPostTurns.get(sessionId);
-    if (bufferedPostTurn) {
+    this.pruneExpiredLaunchBuffers();
+    const bufferedEntry = this.pendingPostTurns.get(sessionId);
+    if (bufferedEntry) {
       this.pendingPostTurns.delete(sessionId);
-      return this.onPostTurn(bufferedPostTurn);
+      return this.onPostTurn(bufferedEntry.input);
     }
     return this.getAttemptBySession(sessionId);
   }
@@ -1027,14 +1159,22 @@ export class ContractEngine {
     const existing = this.db.query<{ id: string; status: string }, [string]>(
       'SELECT a.id, c.status FROM mod_contract_attempts a JOIN mod_contracts c ON c.id = a.contract_id WHERE a.id = ?',
     ).get(attemptId);
-    if (!existing || existing.status === 'cancelled') return undefined;
+    if (!existing || isTerminalContractStatus(existing.status)) return undefined;
+    const conflictingOwner = this.db.query<{ id: string }, [string, string]>(
+      'SELECT id FROM mod_contract_attempts WHERE session_id = ? AND id != ?',
+    ).get(sessionId, attemptId);
+    if (conflictingOwner) {
+      throw new Error(`Forbidden: session "${redactLocalText(sessionId)}" is already bound to attempt "${conflictingOwner.id}"`);
+    }
     this.db.query(
       'UPDATE mod_contract_attempts SET session_id = ?, summary = COALESCE(?, summary) WHERE id = ?',
     ).run(sessionId, summary !== undefined ? redactLocalText(summary) : null, attemptId);
+    this.expectedLaunchSessions.delete(sessionId);
+    this.pruneExpiredLaunchBuffers();
     const buffered = this.pendingSessionPatches.get(sessionId);
     if (buffered) {
       this.pendingSessionPatches.delete(sessionId);
-      this.updateAttemptBySession(sessionId, buffered);
+      this.updateAttemptBySession(sessionId, buffered.patch);
     }
     this.triggerBufferedPostTurnReplay(sessionId);
     const row = this.db.query<RawAttemptRow, [string]>('SELECT * FROM mod_contract_attempts WHERE id = ?').get(attemptId);
@@ -1045,7 +1185,7 @@ export class ContractEngine {
     const existing = this.db.query<{ id: string; status: string }, [string]>(
       'SELECT a.id, c.status FROM mod_contract_attempts a JOIN mod_contracts c ON c.id = a.contract_id WHERE a.id = ?',
     ).get(attemptId);
-    if (!existing || existing.status === 'cancelled') return false;
+    if (!existing || isTerminalContractStatus(existing.status)) return false;
     return this.db.query(`
       UPDATE mod_contract_attempts
       SET summary = COALESCE(?, summary),
@@ -1073,33 +1213,41 @@ export class ContractEngine {
       'SELECT a.id, c.status FROM mod_contract_attempts a JOIN mod_contracts c ON c.id = a.contract_id WHERE a.session_id = ?',
     ).get(sessionId);
     if (!existing) {
-      // Buffer early post-turn completions arriving before contracts.run finishes binding sessionId
-      const prev = this.pendingSessionPatches.get(sessionId);
+      // Only buffer early post-turn completions for explicitly expected or active contract launches
+      const now = Date.now();
+      if (!this.isExpectedLaunchSession(sessionId, now)) {
+        return false;
+      }
+      const prev = this.pendingSessionPatches.get(sessionId)?.patch;
+      const safePatch = this.sanitizeSessionPatch(patch);
       this.pendingSessionPatches.delete(sessionId);
       this.pendingSessionPatches.set(sessionId, {
-        ...(prev?.summary !== undefined ? { summary: prev.summary } : {}),
-        ...(prev?.answer !== undefined ? { answer: prev.answer } : {}),
-        ...(prev?.diffStat !== undefined ? { diffStat: prev.diffStat } : {}),
-        ...(prev?.unifiedDiff !== undefined ? { unifiedDiff: prev.unifiedDiff } : {}),
-        ...(prev?.worktreePath !== undefined ? { worktreePath: prev.worktreePath } : {}),
-        ...(prev?.branchName !== undefined ? { branchName: prev.branchName } : {}),
-        ...(prev?.verificationStatus !== undefined ? { verificationStatus: prev.verificationStatus } : {}),
-        ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
-        ...(patch.answer !== undefined ? { answer: patch.answer } : {}),
-        ...(patch.diffStat !== undefined ? { diffStat: patch.diffStat } : {}),
-        ...(patch.unifiedDiff !== undefined ? { unifiedDiff: patch.unifiedDiff } : {}),
-        ...(patch.worktreePath !== undefined ? { worktreePath: patch.worktreePath } : {}),
-        ...(patch.branchName !== undefined ? { branchName: patch.branchName } : {}),
-        ...(patch.verificationStatus !== undefined ? { verificationStatus: patch.verificationStatus } : {}),
+        bufferedAt: now,
+        patch: {
+          ...(prev?.summary !== undefined ? { summary: prev.summary } : {}),
+          ...(prev?.answer !== undefined ? { answer: prev.answer } : {}),
+          ...(prev?.diffStat !== undefined ? { diffStat: prev.diffStat } : {}),
+          ...(prev?.unifiedDiff !== undefined ? { unifiedDiff: prev.unifiedDiff } : {}),
+          ...(prev?.worktreePath !== undefined ? { worktreePath: prev.worktreePath } : {}),
+          ...(prev?.branchName !== undefined ? { branchName: prev.branchName } : {}),
+          ...(prev?.verificationStatus !== undefined ? { verificationStatus: prev.verificationStatus } : {}),
+          ...(safePatch.summary !== undefined ? { summary: safePatch.summary } : {}),
+          ...(safePatch.answer !== undefined ? { answer: safePatch.answer } : {}),
+          ...(safePatch.diffStat !== undefined ? { diffStat: safePatch.diffStat } : {}),
+          ...(safePatch.unifiedDiff !== undefined ? { unifiedDiff: safePatch.unifiedDiff } : {}),
+          ...(safePatch.worktreePath !== undefined ? { worktreePath: safePatch.worktreePath } : {}),
+          ...(safePatch.branchName !== undefined ? { branchName: safePatch.branchName } : {}),
+          ...(safePatch.verificationStatus !== undefined ? { verificationStatus: safePatch.verificationStatus } : {}),
+        },
       });
-      while (this.pendingSessionPatches.size > 256) {
+      while (this.pendingSessionPatches.size > MAX_PENDING_LAUNCH_BUFFERS) {
         const oldest = this.pendingSessionPatches.keys().next().value;
         if (oldest === undefined) break;
         this.pendingSessionPatches.delete(oldest);
       }
       return false;
     }
-    if (existing.status === 'cancelled') return false;
+    if (isTerminalContractStatus(existing.status)) return false;
     this.db.query(`
       UPDATE mod_contract_attempts
       SET summary = COALESCE(?, summary),
@@ -1220,6 +1368,14 @@ export class ContractEngine {
     if (detail.contract.status === 'cancelled') {
       throw new Error(`Contract "${attempt.contractId}" is cancelled and cannot verify attempts`);
     }
+    if (detail.contract.status === 'completed') {
+      throw new Error(`Contract "${attempt.contractId}" is already completed and cannot verify attempts`);
+    }
+    if (isFixRoundBudgetExhausted(detail.contract.status, detail.contract.fixRounds, detail.contract.maxFixRounds)) {
+      throw new Error(
+        `Contract "${attempt.contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds})`,
+      );
+    }
 
     const explicitFailed = opts?.status === 'failed';
     const explicitPaths = opts?.touchedPaths && opts.touchedPaths.length > 0 ? opts.touchedPaths : undefined;
@@ -1233,6 +1389,20 @@ export class ContractEngine {
       : (contractPaths || hasExplicitArtifactInputs
           ? [...new Set([...(contractPaths ?? []), ...(explicitPaths ?? []), ...digestKeys])]
           : undefined);
+
+    const hasWorktreeMeta = attempt.worktreePath !== undefined || attempt.branchName !== undefined;
+    if (hasWorktreeMeta && !explicitFailed) {
+      if (!attempt.worktreePath || !attempt.branchName || !isSafeGitBranchName(attempt.branchName)) {
+        throw new Error(
+          `Forbidden: attempt "${attempt.id}" has incomplete or invalid worktree/branch metadata and cannot be certified as "passed"`,
+        );
+      }
+      if (!pathsToVerify || pathsToVerify.length === 0) {
+        throw new Error(
+          `Forbidden: cannot certify worktree-backed attempt "${attempt.id}" as "passed" without verified artifact paths (expectedArtifacts, touchedPaths, or expectedDigests)`,
+        );
+      }
+    }
 
     const decisionIds = [...new Set((opts?.decisionIds ?? []).filter(Boolean))];
     let unknownDecisionId: string | undefined;
@@ -1274,6 +1444,31 @@ export class ContractEngine {
       const safeWorkspaceRoot = redactLocalText(workspaceRoot);
       const safeDecisionIds = decisionIds.map((d) => redactLocalText(d));
       this.db.transaction(() => {
+        const current = this.db.query<{ status: string; fix_rounds: number | null; max_fix_rounds: number | null }, [string]>(
+          'SELECT status, fix_rounds, max_fix_rounds FROM mod_contracts WHERE id = ?',
+        ).get(attempt.contractId);
+        if (!current) throw new Error(`Contract not found: ${attempt.contractId}`);
+        if (current.status === 'cancelled') {
+          throw new Error(`Contract "${attempt.contractId}" is cancelled and cannot verify attempts`);
+        }
+        if (current.status === 'completed') {
+          throw new Error(`Contract "${attempt.contractId}" is already completed and cannot verify attempts`);
+        }
+        const maxFixRounds = current.max_fix_rounds ?? 3;
+        let fixRounds = current.fix_rounds ?? 0;
+        if (isFixRoundBudgetExhausted(current.status, fixRounds, maxFixRounds)) {
+          throw new Error(`Contract "${attempt.contractId}" has exhausted its fix-round budget (${fixRounds}/${maxFixRounds})`);
+        }
+        if (nextStatus === 'failed') {
+          fixRounds += 1;
+          if (fixRounds >= maxFixRounds) {
+            this.db.query("UPDATE mod_contracts SET fix_rounds = ?, status = 'failed', updated_at = ? WHERE id = ?")
+              .run(fixRounds, now, attempt.contractId);
+          } else {
+            this.db.query('UPDATE mod_contracts SET fix_rounds = ?, updated_at = ? WHERE id = ?')
+              .run(fixRounds, now, attempt.contractId);
+          }
+        }
         this.db.query(`
           INSERT INTO mod_contract_proofs (
             id, contract_id, attempt_id, workspace_root, artifacts_json, decision_ids_json, verified, failure_code, created_at
@@ -1319,12 +1514,40 @@ export class ContractEngine {
     const effectiveSummary = unknownDecisionId !== undefined
       ? `Referenced judgment decisionId not found in local decision log: ${redactLocalText(unknownDecisionId)}`
       : evidenceSummary;
-    this.db.query(`
-      UPDATE mod_contract_attempts
-      SET verification_status = ?,
-          summary = COALESCE(?, summary)
-      WHERE id = ?
-    `).run(nextStatus, effectiveSummary ?? null, attempt.id);
+    const now = Date.now();
+    this.db.transaction(() => {
+      const current = this.db.query<{ status: string; fix_rounds: number | null; max_fix_rounds: number | null }, [string]>(
+        'SELECT status, fix_rounds, max_fix_rounds FROM mod_contracts WHERE id = ?',
+      ).get(attempt.contractId);
+      if (!current) throw new Error(`Contract not found: ${attempt.contractId}`);
+      if (current.status === 'cancelled') {
+        throw new Error(`Contract "${attempt.contractId}" is cancelled and cannot verify attempts`);
+      }
+      if (current.status === 'completed') {
+        throw new Error(`Contract "${attempt.contractId}" is already completed and cannot verify attempts`);
+      }
+      const maxFixRounds = current.max_fix_rounds ?? 3;
+      let fixRounds = current.fix_rounds ?? 0;
+      if (isFixRoundBudgetExhausted(current.status, fixRounds, maxFixRounds)) {
+        throw new Error(`Contract "${attempt.contractId}" has exhausted its fix-round budget (${fixRounds}/${maxFixRounds})`);
+      }
+      if (nextStatus === 'failed') {
+        fixRounds += 1;
+        if (fixRounds >= maxFixRounds) {
+          this.db.query("UPDATE mod_contracts SET fix_rounds = ?, status = 'failed', updated_at = ? WHERE id = ?")
+            .run(fixRounds, now, attempt.contractId);
+        } else {
+          this.db.query('UPDATE mod_contracts SET fix_rounds = ?, updated_at = ? WHERE id = ?')
+            .run(fixRounds, now, attempt.contractId);
+        }
+      }
+      this.db.query(`
+        UPDATE mod_contract_attempts
+        SET verification_status = ?,
+            summary = COALESCE(?, summary)
+        WHERE id = ?
+      `).run(nextStatus, effectiveSummary ?? null, attempt.id);
+    }).immediate();
     const refreshed = this.getAttempt(attempt.id)!;
     return { attempt: refreshed, verificationStatus: nextStatus };
   }
@@ -1340,11 +1563,18 @@ export class ContractEngine {
     const attempt = this.getAttemptBySession(input.sessionId);
     const summaryText = input.content.slice(0, 600) || `Turn ${input.status}`;
     if (!attempt) {
-      // Buffer full post-turn payload until bindAttemptSession/addAttempt binds this sessionId so
-      // diffWorktree and verifyWorkspaceArtifacts ALWAYS execute before stamping verificationStatus.
+      // Only buffer early post-turn payloads for explicitly expected or active contract launches
+      // so non-contract daemon turns are never stored in memory or replayed onto unrelated attempts.
+      const now = Date.now();
+      if (!this.isExpectedLaunchSession(input.sessionId, now)) {
+        return null;
+      }
       this.pendingPostTurns.delete(input.sessionId);
-      this.pendingPostTurns.set(input.sessionId, input);
-      while (this.pendingPostTurns.size > 256) {
+      this.pendingPostTurns.set(input.sessionId, {
+        input: this.sanitizePostTurnForBuffer(input),
+        bufferedAt: now,
+      });
+      while (this.pendingPostTurns.size > MAX_PENDING_LAUNCH_BUFFERS) {
         const oldest = this.pendingPostTurns.keys().next().value;
         if (oldest === undefined) break;
         this.pendingPostTurns.delete(oldest);
@@ -1353,7 +1583,7 @@ export class ContractEngine {
     }
 
     const detail = this.getContractDetail(attempt.contractId);
-    if (!detail || detail.contract.status === 'cancelled') return null;
+    if (!detail || isTerminalContractStatus(detail.contract.status)) return null;
 
     if (input.status !== 'completed') {
       this.updateAttempt(attempt.id, {
@@ -1414,7 +1644,7 @@ export class ContractEngine {
         }
         if (this.generation !== gen) return null;
         const postVerifyDetail = this.getContractDetail(attempt.contractId);
-        if (!postVerifyDetail || postVerifyDetail.contract.status === 'cancelled') return null;
+        if (!postVerifyDetail || isTerminalContractStatus(postVerifyDetail.contract.status)) return null;
         if (!worktreeValid) {
           const safeReason = redactLocalText(worktreeFailureReason ?? 'worktree verification failed');
           this.updateAttempt(attempt.id, {
@@ -1433,7 +1663,7 @@ export class ContractEngine {
         } catch (err) {
           if (this.generation !== gen) return null;
           const postDiffDetail = this.getContractDetail(attempt.contractId);
-          if (!postDiffDetail || postDiffDetail.contract.status === 'cancelled') return null;
+          if (!postDiffDetail || isTerminalContractStatus(postDiffDetail.contract.status)) return null;
           const safeReason = redactLocalText(err instanceof Error ? err.message : String(err));
           this.updateAttempt(attempt.id, {
             summary: `${summaryText}\n[worktree diff failed: ${safeReason}]`.slice(0, 600),
@@ -1443,7 +1673,7 @@ export class ContractEngine {
         }
         if (this.generation !== gen) return null;
         const freshDetail = this.getContractDetail(attempt.contractId);
-        if (!freshDetail || freshDetail.contract.status === 'cancelled') return null;
+        if (!freshDetail || isTerminalContractStatus(freshDetail.contract.status)) return null;
         this.updateAttempt(attempt.id, {
           diffStat: diff.diffStat,
           unifiedDiff: diff.unifiedDiff,
@@ -1452,7 +1682,7 @@ export class ContractEngine {
     }
 
     const activeDetail = this.getContractDetail(attempt.contractId);
-    if (!activeDetail || activeDetail.contract.status === 'cancelled') return null;
+    if (!activeDetail || isTerminalContractStatus(activeDetail.contract.status)) return null;
 
     const digestKeys = input.expectedDigests ? Object.keys(input.expectedDigests) : [];
     const artifactsToVerify = [...new Set([
@@ -1490,10 +1720,16 @@ export class ContractEngine {
 
   pickWinner(contractId: string, attemptId: string, decisionId?: string): boolean {
     return this.db.transaction(() => {
-      const contractRow = this.db.query<{ status: string; expected_artifacts_json: string | null }, [string]>(
-        'SELECT status, expected_artifacts_json FROM mod_contracts WHERE id = ?',
+      const contractRow = this.db.query<{
+        status: string;
+        fix_rounds: number | null;
+        max_fix_rounds: number | null;
+        expected_artifacts_json: string | null;
+      }, [string]>(
+        'SELECT status, fix_rounds, max_fix_rounds, expected_artifacts_json FROM mod_contracts WHERE id = ?',
       ).get(contractId);
-      if (!contractRow || contractRow.status === 'cancelled' || contractRow.status === 'completed') return false;
+      if (!contractRow || isTerminalContractStatus(contractRow.status)) return false;
+      if (isFixRoundBudgetExhausted(contractRow.status, contractRow.fix_rounds, contractRow.max_fix_rounds)) return false;
       const target = this.db.query<{
         id: string;
         verification_status: string | null;
@@ -1546,6 +1782,13 @@ export class ContractEngine {
       }
       if (detail.contract.status === 'completed') {
         return { ok: false, merged: false, error: `Contract "${contractId}" is already completed` };
+      }
+      if (isFixRoundBudgetExhausted(detail.contract.status, detail.contract.fixRounds, detail.contract.maxFixRounds)) {
+        return {
+          ok: false,
+          merged: false,
+          error: `Contract "${contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds}); amend the contract before picking a winner`,
+        };
       }
       const target = detail.attempts.find((a) => a.id === attemptId);
       if (!target) return { ok: false, merged: false, error: `Attempt "${attemptId}" not found on contract "${contractId}"` };
@@ -1614,6 +1857,13 @@ export class ContractEngine {
         }
         if (freshDetail.contract.status === 'completed') {
           return { ok: false, merged: false, error: `Contract "${contractId}" is already completed` };
+        }
+        if (isFixRoundBudgetExhausted(freshDetail.contract.status, freshDetail.contract.fixRounds, freshDetail.contract.maxFixRounds)) {
+          return {
+            ok: false,
+            merged: false,
+            error: `Contract "${contractId}" has exhausted its fix-round budget (${freshDetail.contract.fixRounds}/${freshDetail.contract.maxFixRounds}); amend the contract before picking a winner`,
+          };
         }
         const freshTarget = freshDetail.attempts.find((a) => a.id === attemptId);
         if (
@@ -1731,9 +1981,12 @@ export class ContractEngine {
     if (initial.status === 'cancelled') {
       throw new Error(`Contract "${input.contractId}" is cancelled and cannot verify execution proof`);
     }
+    if (initial.status === 'completed') {
+      throw new Error(`Contract "${input.contractId}" is already completed and cannot verify execution proof`);
+    }
     const initMax = initial.max_fix_rounds ?? 3;
     const initRounds = initial.fix_rounds ?? 0;
-    if (initRounds > initMax || (initRounds >= initMax && (initMax > 0 || initial.status === 'failed'))) {
+    if (isFixRoundBudgetExhausted(initial.status, initRounds, initMax)) {
       throw new Error(`Contract "${input.contractId}" has exhausted its fix-round budget (${initRounds}/${initMax})`);
     }
 
@@ -1784,9 +2037,12 @@ export class ContractEngine {
       if (current.status === 'cancelled') {
         throw new Error(`Contract "${input.contractId}" is cancelled and cannot verify execution proof`);
       }
+      if (current.status === 'completed') {
+        throw new Error(`Contract "${input.contractId}" is already completed and cannot verify execution proof`);
+      }
       const maxFixRounds = current.max_fix_rounds ?? 3;
       let fixRounds = current.fix_rounds ?? 0;
-      if (fixRounds > maxFixRounds || (fixRounds >= maxFixRounds && (maxFixRounds > 0 || current.status === 'failed'))) {
+      if (isFixRoundBudgetExhausted(current.status, fixRounds, maxFixRounds)) {
         throw new Error(`Contract "${input.contractId}" has exhausted its fix-round budget (${fixRounds}/${maxFixRounds})`);
       }
 
@@ -1847,6 +2103,8 @@ export class ContractEngine {
   dispose(): void {
     this.generation += 1;
     this.inFlightWinnerPicks.clear();
+    this.activeLaunchCount = 0;
+    this.expectedLaunchSessions.clear();
     this.pendingSessionPatches.clear();
     this.pendingPostTurns.clear();
     this.inflightPostTurnReplays.clear();
@@ -1864,6 +2122,7 @@ export type ContractRunLauncherFn = (input: {
   readonly branchName?: string | undefined;
   readonly contractId?: string | undefined;
   readonly attemptId?: string | undefined;
+  readonly onSessionCreated?: ((sessionId: string) => void) | undefined;
 }) => Promise<{ readonly sessionId: string }>;
 
 export function createContractsModule(
@@ -2158,15 +2417,47 @@ export function createContractsModule(
           evidence: z.string().optional(),
           decisionIds: z.array(z.string()).optional(),
         }),
-        handler: async (p) => assertActive().verifyAttempt(p.attemptId, {
-          workspaceRoot: p.workspaceRoot,
-          touchedPaths: p.touchedPaths,
-          expectedDigests: p.expectedDigests,
-          status: p.status,
-          evidence: p.evidence,
-          decisionIds: p.decisionIds,
-          hasDecisionId: options?.hasDecisionId,
-        }),
+        handler: async (p) => {
+          const eng = assertActive();
+          if (p.status !== 'failed' && options?.worktreeProvisioner?.verifyWorktree) {
+            const attempt = eng.getAttempt(p.attemptId);
+            if (attempt && (attempt.worktreePath !== undefined || attempt.branchName !== undefined)) {
+              const detail = eng.getContractDetail(attempt.contractId);
+              if (detail && !isTerminalContractStatus(detail.contract.status)) {
+                if (!attempt.worktreePath || !attempt.branchName || !isSafeGitBranchName(attempt.branchName)) {
+                  throw new Error(
+                    `Forbidden: attempt "${attempt.id}" has incomplete or invalid worktree/branch metadata and cannot be certified as "passed"`,
+                  );
+                }
+                const projectPath = eng.resolveAuthoritativeProjectPath(detail.contract.projectId);
+                if (!projectPath) {
+                  throw new Error(`Forbidden: cannot verify managed worktree without a registered project path`);
+                }
+                const safeWorktree = canonicalizeExistingDir(attempt.worktreePath, 'Contract attempt worktree');
+                const verified = await options.worktreeProvisioner.verifyWorktree({
+                  projectPath,
+                  worktreePath: safeWorktree,
+                  branchName: attempt.branchName,
+                });
+                if (disposed || gen !== generation) throw new Error('Contracts module disposed');
+                if (!verified.valid || verified.branch !== attempt.branchName) {
+                  throw new Error(
+                    `Forbidden: attempt worktree/branch failed verification (${verified.reason ?? 'branch mismatch'})`,
+                  );
+                }
+              }
+            }
+          }
+          return assertActive().verifyAttempt(p.attemptId, {
+            workspaceRoot: p.workspaceRoot,
+            touchedPaths: p.touchedPaths,
+            expectedDigests: p.expectedDigests,
+            status: p.status,
+            evidence: p.evidence,
+            decisionIds: p.decisionIds,
+            hasDecisionId: options?.hasDecisionId,
+          });
+        },
       });
       ctx.registerRpc({
         method: 'contracts.attempts.pickWinner',
@@ -2203,6 +2494,14 @@ export function createContractsModule(
           if (detail.contract.status === 'cancelled') {
             throw new Error(`Contract "${p.contractId}" is cancelled and cannot be run`);
           }
+          if (detail.contract.status === 'completed') {
+            throw new Error(`Contract "${p.contractId}" is already completed and cannot be run`);
+          }
+          if (isFixRoundBudgetExhausted(detail.contract.status, detail.contract.fixRounds, detail.contract.maxFixRounds)) {
+            throw new Error(
+              `Contract "${p.contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds}); amend the contract before running again`,
+            );
+          }
           if (!options?.launchAttempt) throw new Error('Contract run launcher is not wired');
           const projectPath = eng.resolveAuthoritativeProjectPath(detail.contract.projectId, p.projectPath);
           if (options.resolveProjectPath && !projectPath) {
@@ -2233,6 +2532,9 @@ export function createContractsModule(
             if (freshStatus === 'cancelled') {
               throw new Error(`Contract "${p.contractId}" was cancelled while launching attempts`);
             }
+            if (freshStatus === 'completed') {
+              throw new Error(`Contract "${p.contractId}" was completed while launching attempts`);
+            }
             const preAttempt = eng.addAttempt({
               contractId: p.contractId,
               label: cand.label,
@@ -2241,6 +2543,7 @@ export function createContractsModule(
               summary: 'Launching attempt session...',
             });
             let provisionedWorktree: ContractWorktreeInfo | undefined;
+            const endLaunch = eng.beginContractLaunch();
             try {
               if (options.worktreeProvisioner && projectPath && worktreeProvisioningAllowed) {
                 provisionedWorktree = await options.worktreeProvisioner.createWorktree({
@@ -2279,11 +2582,17 @@ export function createContractsModule(
                   : {}),
                 contractId: p.contractId,
                 attemptId: preAttempt.id,
+                onSessionCreated: (sid) => eng.registerExpectedContractSession(sid),
               });
               if (disposed || gen !== generation) throw new Error('Contracts module disposed');
               const bound = eng.bindAttemptSession(preAttempt.id, spawned.sessionId, `Running in session ${spawned.sessionId}`);
               if (!bound) {
-                throw new Error(`Contract "${p.contractId}" was cancelled while launching attempts`);
+                const postBindStatus = eng.getContractDetail(p.contractId)?.contract.status;
+                throw new Error(
+                  postBindStatus === 'completed'
+                    ? `Contract "${p.contractId}" was completed while launching attempts`
+                    : `Contract "${p.contractId}" was cancelled while launching attempts`,
+                );
               }
               await eng.flushPendingPostTurn(spawned.sessionId);
               if (disposed || gen !== generation) throw new Error('Contracts module disposed');
@@ -2311,6 +2620,8 @@ export function createContractsModule(
                 });
               }
               throw err;
+            } finally {
+              endLaunch();
             }
           }
           return { ok: true, contractId: p.contractId, launched };
@@ -2332,6 +2643,14 @@ export function createContractsModule(
           if (!detail) throw new Error(`Contract not found: ${p.contractId}`);
           if (detail.contract.status === 'cancelled') {
             throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
+          }
+          if (detail.contract.status === 'completed') {
+            throw new Error(`Contract "${p.contractId}" is already completed and cannot be judged`);
+          }
+          if (isFixRoundBudgetExhausted(detail.contract.status, detail.contract.fixRounds, detail.contract.maxFixRounds)) {
+            throw new Error(
+              `Contract "${p.contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds})`,
+            );
           }
           if (p.projectPath !== undefined) {
             eng.resolveAuthoritativeProjectPath(detail.contract.projectId, p.projectPath);
@@ -2388,6 +2707,16 @@ export function createContractsModule(
               selection.recordAction('best-of-n:cancelled');
               throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
             }
+            if (freshDetail.contract.status === 'completed') {
+              selection.recordAction('best-of-n:completed');
+              throw new Error(`Contract "${p.contractId}" is already completed and cannot be judged`);
+            }
+            if (isFixRoundBudgetExhausted(freshDetail.contract.status, freshDetail.contract.fixRounds, freshDetail.contract.maxFixRounds)) {
+              selection.recordAction('best-of-n:budget-exhausted');
+              throw new Error(
+                `Contract "${p.contractId}" has exhausted its fix-round budget (${freshDetail.contract.fixRounds}/${freshDetail.contract.maxFixRounds})`,
+              );
+            }
             if (
               JSON.stringify(freshDetail.contract.criteria) !== criteriaSnapshot
               || freshDetail.contract.stakes !== stakesSnapshot
@@ -2434,6 +2763,7 @@ export function createContractsModule(
               result: checkResult,
               policy,
               decisionIds,
+              allowCompletedReceipt: autoPicked,
               receipt: {
                 evaluatedBy: 'system-one',
                 chosen: effectiveChosen ?? null,
@@ -2478,6 +2808,9 @@ export function createContractsModule(
             if (detail.contract.status === 'cancelled') {
               throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
             }
+            if (detail.contract.status === 'completed') {
+              throw new Error(`Contract "${p.contractId}" is already completed and cannot be judged`);
+            }
           }
           const port = options?.judgmentPort?.();
           if (!port) {
@@ -2521,6 +2854,9 @@ export function createContractsModule(
               const fresh = eng.getContractDetail(p.contractId);
               if (!fresh || fresh.contract.status === 'cancelled') {
                 throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
+              }
+              if (fresh.contract.status === 'completed') {
+                throw new Error(`Contract "${p.contractId}" is already completed and cannot be judged`);
               }
               const decisionIds = run.result.decisionId ? [run.result.decisionId] : [];
               const checkResult: 'pass' | 'escalate' =
@@ -2568,6 +2904,9 @@ export function createContractsModule(
             if (!initialDetail) throw new Error(`Contract not found: ${p.contractId}`);
             if (initialDetail.contract.status === 'cancelled') {
               throw new Error(`Contract "${p.contractId}" is cancelled and cannot verify citations`);
+            }
+            if (initialDetail.contract.status === 'completed') {
+              throw new Error(`Contract "${p.contractId}" is already completed and cannot verify citations`);
             }
           }
           const port = options?.judgmentPort?.();
@@ -2633,6 +2972,9 @@ export function createContractsModule(
             if (!detail || detail.contract.status === 'cancelled') {
               throw new Error(`Contract "${p.contractId}" is cancelled and cannot verify citations`);
             }
+            if (detail.contract.status === 'completed') {
+              throw new Error(`Contract "${p.contractId}" is already completed and cannot verify citations`);
+            }
             eng.recordCheck({
               contractId: p.contractId,
               scope: 'citation',
@@ -2691,6 +3033,9 @@ export function createContractsModule(
             if (!detail) throw new Error(`Contract not found: ${p.contractId}`);
             if (detail.contract.status === 'cancelled') {
               throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
+            }
+            if (detail.contract.status === 'completed') {
+              throw new Error(`Contract "${p.contractId}" is already completed and cannot be judged`);
             }
           }
           const criteriaSnapshot = detail ? JSON.stringify(detail.contract.criteria) : undefined;
@@ -2760,6 +3105,11 @@ export function createContractsModule(
                   critRun.recordAction('deliverable:cancelled');
                   finalRun.recordAction('final-answer:cancelled');
                   throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
+                }
+                if (fresh.contract.status === 'completed') {
+                  critRun.recordAction('deliverable:completed');
+                  finalRun.recordAction('final-answer:completed');
+                  throw new Error(`Contract "${p.contractId}" is already completed and cannot be judged`);
                 }
                 if (
                   JSON.stringify(fresh.contract.criteria) !== criteriaSnapshot
@@ -2838,6 +3188,10 @@ export function createContractsModule(
               if (!fresh || fresh.contract.status === 'cancelled') {
                 run.recordAction('deliverable:cancelled');
                 throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
+              }
+              if (fresh.contract.status === 'completed') {
+                run.recordAction('deliverable:completed');
+                throw new Error(`Contract "${p.contractId}" is already completed and cannot be judged`);
               }
               if (
                 JSON.stringify(fresh.contract.criteria) !== criteriaSnapshot

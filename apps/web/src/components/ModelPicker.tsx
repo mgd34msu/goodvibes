@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronRight, Cpu, Search, Sparkles, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { REASONING_EFFORTS, type ReasoningEffort } from '@goodvibes/contracts';
+import { renderInModalPortal, useModalPortalTarget } from '../lib/modal-portal.ts';
 
 export interface ProviderCatalogEntry {
   readonly id: string;
@@ -201,11 +202,12 @@ export function ModelPicker(props: {
     return [...new Set([...discovered, ...catalog, ...(activeProvider.defaultModels ?? [])])];
   }, [activeProvider, allProviders, discoveredByProvider, catalogByProvider, q]);
 
+  const portalTarget = useModalPortalTarget();
   if (!open) return null;
 
-  return (
+  const modal = (
     <div className="gv-modal-backdrop" onClick={onClose}>
-      <div className="gv-modal gv-model-picker-modal" role="dialog" aria-label="Select Model & Reasoning Effort" onClick={(e) => e.stopPropagation()}>
+      <div className="gv-modal gv-model-picker-modal" role="dialog" aria-modal="true" aria-label="Select Model & Reasoning Effort" onClick={(e) => e.stopPropagation()}>
         <div className="gv-row-between" style={{ padding: '12px 16px', borderBottom: '1px solid var(--border)' }}>
           <div className="gv-row">
             <Cpu size={16} />
@@ -369,4 +371,5 @@ export function ModelPicker(props: {
       </div>
     </div>
   );
+  return renderInModalPortal(modal, portalTarget);
 }

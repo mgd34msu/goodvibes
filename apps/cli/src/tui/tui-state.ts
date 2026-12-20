@@ -288,6 +288,8 @@ export interface FullScreenTuiDeps {
       readonly openPalette: () => Promise<void>;
       readonly openWorkspaceModal: (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions) => Promise<void>;
       readonly confirmAction: (title: string, detail?: string) => Promise<boolean>;
+      readonly getApprovalShownAt?: ((approvalId: string) => number | undefined) | undefined;
+      readonly getVisibleApprovalId?: (() => string | undefined) | undefined;
       readonly refreshTools?: (() => Promise<void>) | undefined;
       readonly resetHostState?: (() => void) | undefined;
       readonly exitTui: () => void;

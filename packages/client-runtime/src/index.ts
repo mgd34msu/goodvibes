@@ -1255,7 +1255,7 @@ export class GoodVibesClient {
   private relayTunnel: RelayTunnelConnection | null = null;
   private relayCloseUnsub: (() => void) | null = null;
   private sseAbort: AbortController | null = null;
-  private activeRaceAbort: (() => void) | null = null;
+  private activeRaceAbort: ((reason?: string) => void) | null = null;
   private activeTransport: ActiveClientTransport = 'ws';
   private reqCounter = 1;
   private connectGen = 0;
@@ -1463,8 +1463,11 @@ export class GoodVibesClient {
       && this.state.connection !== 'disconnected'
       && !this.closed
     ) {
-      void this.connect().catch(() => {
-        // Surface failure via client state / reconnect loop
+      const reconnectAttempt = this.connect();
+      const attemptGen = this.connectGen;
+      void reconnectAttempt.catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.scheduleReconnectAfterFailure(attemptGen, msg);
       });
     }
   }
@@ -2139,7 +2142,7 @@ export class GoodVibesClient {
     if (this.activeRaceAbort) {
       const abortRace = this.activeRaceAbort;
       this.activeRaceAbort = null;
-      abortRace();
+      abortRace(openReason);
     }
     this.stopHeartbeat();
     if (this.reconnectTimer) {
@@ -2427,8 +2430,18 @@ export class GoodVibesClient {
     const routeToken = this.getTokenForRoute(this.activeRoute);
     if (typeof globalThis.window !== 'undefined' && routeToken) {
       const preAuthAbort = new AbortController();
-      const abortPreAuth = (): void => {
-        preAuthAbort.abort(new Error('Pre-auth aborted'));
+      const pendingOpenReject = this.openReject;
+      const settleAbortedOpen = (reason: string): void => {
+        if (pendingOpenReject && this.openReject === pendingOpenReject) {
+          this.openResolve = null;
+          this.openReject = null;
+          pendingOpenReject(new Error(reason));
+        }
+      };
+      const abortPreAuth = (reason?: string): void => {
+        const msg = reason ?? 'Pre-auth aborted';
+        preAuthAbort.abort(new Error(msg));
+        settleAbortedOpen(msg);
       };
       const prevRaceAbort = this.activeRaceAbort;
       this.activeRaceAbort = abortPreAuth;
@@ -2442,7 +2455,16 @@ export class GoodVibesClient {
           if (this.activeRaceAbort === abortPreAuth) {
             this.activeRaceAbort = prevRaceAbort;
           }
-          if (this.closed || this.disposed || this.connectGen !== gen || preAuthAbort.signal.aborted) return;
+          if (this.closed || this.disposed || this.connectGen !== gen || preAuthAbort.signal.aborted) {
+            settleAbortedOpen(
+              this.disposed
+                ? 'GoodVibesClient is disposed'
+                : this.closed
+                  ? 'Client is closed'
+                  : 'Superseded by resume() or disconnect',
+            );
+            return;
+          }
           this.attachSocket(protocols, singleAttempt);
         });
       return;
@@ -2643,6 +2665,74 @@ export class GoodVibesClient {
       if (this.ws !== ws) return;
       this.setState({ ...this.state, lastError: 'WebSocket connection error' });
     });
+  }
+
+  private hasLiveTransportForReconnectGuard(): boolean {
+    if (this.ws !== null && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return true;
+    }
+    if (this.relayTunnel !== null && this.relayTunnel.isConnected && this.sseAbort !== null && !this.sseAbort.signal.aborted) {
+      return true;
+    }
+    if (this.activeTransport === 'sse' && this.sseAbort !== null && !this.sseAbort.signal.aborted) {
+      return true;
+    }
+    return false;
+  }
+
+  private scheduleSingleWsReconnect(lastError?: string): void {
+    if (this.closed || this.disposed || this.options.reconnect === false) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.setState({
+      ...this.state,
+      connection: 'reconnecting',
+      ...(lastError !== undefined ? { lastError } : {}),
+    });
+    const delay = this.computeReconnectDelayMs();
+    this.reconnectAttempt += 1;
+    const scheduledGen = this.connectGen;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.closed || this.disposed || this.connectGen !== scheduledGen) return;
+      const expectedGen = this.connectGen;
+      if (this.hasMultiRouteOrRelay()) {
+        void this.connectOrderedRoutes().catch(() => {
+          if (this.closed || this.disposed || this.connectGen !== expectedGen) return;
+          if (this.options.reconnect !== false) {
+            this.scheduleMultiRouteReconnect();
+          }
+        });
+      } else {
+        this.openSocket();
+      }
+    }, delay);
+    (this.reconnectTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  private scheduleReconnectAfterFailure(expectedGen: number, lastError?: string): void {
+    if (
+      this.closed
+      || this.disposed
+      || this.options.reconnect === false
+      || this.connectGen !== expectedGen
+      || this.reconnectTimer !== null
+      || this.hasLiveTransportForReconnectGuard()
+    ) {
+      return;
+    }
+    if (lastError !== undefined) {
+      this.setState({ ...this.state, lastError });
+    }
+    if (this.hasMultiRouteOrRelay() || this.activeTransport === 'relay') {
+      this.scheduleMultiRouteReconnect();
+    } else if (this.options.transport === 'sse' || this.activeTransport === 'sse') {
+      this.scheduleSseReconnect();
+    } else {
+      this.scheduleSingleWsReconnect(lastError);
+    }
   }
 
   private scheduleMultiRouteReconnect(): void {
@@ -3590,7 +3680,7 @@ export class GoodVibesClient {
     if (this.activeRaceAbort) {
       const prevAbort = this.activeRaceAbort;
       this.activeRaceAbort = null;
-      prevAbort();
+      prevAbort('Superseded by resume()');
     }
     this.activeRaceAbort = abortThisResume;
 
@@ -3602,6 +3692,10 @@ export class GoodVibesClient {
         timer: opts?.timer,
         signal: resumeAbort.signal,
       });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.scheduleReconnectAfterFailure(resumeGen, msg);
+      throw err;
     } finally {
       externalSignal?.removeEventListener('abort', onExternalAbort);
       if (this.activeRaceAbort === abortThisResume) {
@@ -3654,6 +3748,7 @@ export class GoodVibesClient {
             reason: msg,
             environmentId: this.environmentId,
           });
+          this.scheduleReconnectAfterFailure(adoptGen, msg);
         }
         throw err;
       }
@@ -3672,6 +3767,7 @@ export class GoodVibesClient {
         });
         if (!this.closed && !this.disposed && this.connectGen === adoptGen) {
           this.setState({ ...this.state, connection: 'disconnected', lastError: msg });
+          this.scheduleReconnectAfterFailure(adoptGen, msg);
         }
         throw err;
       }
@@ -3690,6 +3786,7 @@ export class GoodVibesClient {
         });
         if (!this.closed && !this.disposed && this.connectGen === adoptGen) {
           this.setState({ ...this.state, connection: 'disconnected', lastError: msg });
+          this.scheduleReconnectAfterFailure(adoptGen, msg);
         }
         throw err;
       }

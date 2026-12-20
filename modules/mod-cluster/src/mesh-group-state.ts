@@ -15,6 +15,7 @@ import {
   issueAuthorityEntry,
   logicalMemberNodeId,
   MAX_AUTHORITY_CLOCK_SKEW_MS,
+  MAX_AUTHORITY_ENTRY_STATE_BYTES,
   memberEntriesForNode as authorityMemberEntriesForNode,
   NON_COMPACTABLE_AUTHORITY_KINDS,
   revokeAuthorityEntry,
@@ -46,6 +47,7 @@ import {
   compareVersions,
   ElectionNode,
   isValidSemverVersion,
+  MAX_CATCHUP_FENCING_TOKEN,
   MAX_FENCING_TOKEN,
   surfaceIdFor,
   surfaceLabel,
@@ -94,6 +96,8 @@ import {
 } from './mesh-types.ts';
 import {
   buildRecipientAgreementKeyDigests,
+  computeActiveAudienceDigest,
+  computeRevokedMembersDigest,
   fingerprintJoinKey,
   parseCanonicalKeyEpochId,
   parsePersistedGroupMaterial,
@@ -259,11 +263,16 @@ export abstract class ClusterGroupStateBase {
   }
 
   protected collectCurrentFencingTokens(): Record<string, number> {
-    const merged: Record<string, number> = this.loadPersistedFencingTokens();
+    const merged: Record<string, number> = {};
+    for (const [surfaceId, token] of Object.entries(this.loadPersistedFencingTokens())) {
+      if (Number.isSafeInteger(token) && token > 0 && token <= MAX_CATCHUP_FENCING_TOKEN) {
+        merged[surfaceId] = token;
+      }
+    }
     const live = this.election?.getFencingTokens();
     if (live) {
       for (const [surfaceId, token] of Object.entries(live)) {
-        if (Number.isSafeInteger(token) && token > 0 && token <= MAX_FENCING_TOKEN) {
+        if (Number.isSafeInteger(token) && token > 0 && token <= MAX_CATCHUP_FENCING_TOKEN) {
           const prev = merged[surfaceId] ?? 0;
           if (token > prev) {
             merged[surfaceId] = token;
@@ -1141,6 +1150,7 @@ export abstract class ClusterGroupStateBase {
     if (
       !this.transport ||
       !this.material ||
+      this.isGroupTransitionInFlight() ||
       this.isMemberRevoked(this.nodeId) ||
       typeof peerId !== 'string' ||
       peerId.length === 0 ||
@@ -1209,7 +1219,15 @@ export abstract class ClusterGroupStateBase {
   }
 
   protected sendPendingPeerAuths(): void {
-    if (!this.transport || !this.material || !this.authority || this.isMemberRevoked(this.nodeId)) return;
+    if (
+      !this.transport ||
+      !this.material ||
+      !this.authority ||
+      this.isGroupTransitionInFlight() ||
+      this.isMemberRevoked(this.nodeId)
+    ) {
+      return;
+    }
     for (const [peerId, challenge] of [...this.pendingPeerChallenges.entries()]) {
       if (this.transport.isOutboundPeerAuthenticated?.(peerId)) {
         this.pendingPeerChallenges.delete(peerId);
@@ -1229,7 +1247,9 @@ export abstract class ClusterGroupStateBase {
   }
 
   protected broadcastEnvelope<T>(kind: string, payload: T, targetPeer: string | '*' = '*'): WireClusterEnvelope | null {
-    if (!this.transport || !this.material || this.isMemberRevoked(this.nodeId)) return null;
+    if (!this.transport || !this.material || this.isMemberRevoked(this.nodeId)) {
+      return null;
+    }
     if (
       typeof kind !== 'string' ||
       kind.trim().length === 0 ||
@@ -1255,6 +1275,7 @@ export abstract class ClusterGroupStateBase {
   /** Encrypt, authenticate, and send a cluster application envelope over the active mesh transport. */
   sendEnvelope<T>(kind: string, payload: T, targetPeer: string | '*' = '*'): WireClusterEnvelope {
     if (this.disposed) throw new Error('Cluster group runtime is disposed');
+    if (this.isGroupTransitionInFlight()) throw new Error('Cluster group transition is in flight');
     if (!this.material) throw new Error('Node is not in a cluster group');
     if (!this.transport) throw new Error('No cluster mesh transport attached');
     if (
@@ -1373,19 +1394,29 @@ export abstract class ClusterGroupStateBase {
     const activeMembers = this.listActiveAgreementMembersFrom(nextAuthority);
     const recipientNodeIds = activeMembers.map((m) => m.nodeId).sort();
     const recipientAgreementKeyDigests = buildRecipientAgreementKeyDigests(activeMembers);
-    const knownRevokedMemberIds = this.listRevokedMemberSlotIds(nextAuthority);
+    const knownRevokedMembersDigest = computeRevokedMembersDigest(this.listRevokedMemberSlotIds(nextAuthority));
+    const recipientAudienceDigest = computeActiveAudienceDigest(activeMembers);
+    const compactEpochState: Record<string, unknown> = {
+      gen: nextGen,
+      createdAt: params.nowMs,
+      keyCommitment: keyCommitment(params.baseMaterial.groupId, nextGen, nextKeyBase64Url),
+      knownRevokedMembersDigest,
+      recipientAudienceDigest,
+    };
+    const fullEpochState: Record<string, unknown> = {
+      ...compactEpochState,
+      recipientNodeIds,
+      recipientAgreementKeyDigests,
+    };
+    const epochState =
+      Buffer.byteLength(JSON.stringify(fullEpochState), 'utf8') <= MAX_AUTHORITY_ENTRY_STATE_BYTES - 1024
+        ? fullEpochState
+        : compactEpochState;
     nextAuthority = issueAuthorityEntry(nextAuthority, {
       kind: 'key-epoch',
       id: String(nextGen),
       origin: this.nodeId,
-      state: {
-        gen: nextGen,
-        createdAt: params.nowMs,
-        keyCommitment: keyCommitment(params.baseMaterial.groupId, nextGen, nextKeyBase64Url),
-        recipientNodeIds,
-        recipientAgreementKeyDigests,
-        knownRevokedMemberIds,
-      },
+      state: epochState,
     });
     const issuedEpochEntry = nextAuthority.entries[authorityEntryKey('key-epoch', String(nextGen))];
     if (!isValidAuthorityEntry(issuedEpochEntry)) {
@@ -1447,6 +1478,9 @@ export abstract class ClusterGroupStateBase {
   setReplicatedConfig(path: string, value: unknown, deleted = false): ConfigReplicaEntry | HeldConfigEdit {
     if (this.disposed) {
       throw new Error('Cluster group runtime is disposed');
+    }
+    if (this.isGroupTransitionInFlight()) {
+      throw new Error('Cluster group transition is in flight');
     }
     if (this.isMemberRevoked(this.nodeId)) {
       throw new Error('Local node has been revoked from the cluster group');
@@ -1514,6 +1548,7 @@ export abstract class ClusterGroupStateBase {
   /** Replicate a daemon secret to all active cluster members using per-member X25519 sealing. */
   replicateSecret(secretKey: string, value: string): SealedConfigSecretBundle {
     if (this.disposed) throw new Error('Cluster group runtime is disposed');
+    if (this.isGroupTransitionInFlight()) throw new Error('Cluster group transition is in flight');
     if (!this.material || !this.authority) throw new Error('Node is not in a cluster group');
     if (this.isMemberRevoked(this.nodeId)) {
       throw new Error('Local node has been revoked from the cluster group');
@@ -1552,6 +1587,9 @@ export abstract class ClusterGroupStateBase {
   sendConfigSnapshot(targetPeer: string | '*' = '*', epoch?: number): number {
     if (this.disposed) {
       throw new Error('Cluster group runtime is disposed');
+    }
+    if (this.isGroupTransitionInFlight()) {
+      throw new Error('Cluster group transition is in flight');
     }
     if (this.isMemberRevoked(this.nodeId)) {
       throw new Error('Local node has been revoked from the cluster group');
@@ -1731,7 +1769,7 @@ export abstract class ClusterGroupStateBase {
   }
 
   protected broadcastSignedAuthorityDelta(delta: SignedAuthorityDelta, targetPeer: string | '*' = '*'): void {
-    if (!this.transport || !this.material) return;
+    if (!this.transport || !this.material || this.isGroupTransitionInFlight()) return;
     // Send as identity-class Ed25519-signed frame so returning/rekeying peers can verify without holding the new symmetric key
     const singleFrame = JSON.stringify({ kind: 'authority.signed', delta });
     if (Buffer.byteLength(singleFrame, 'utf8') <= MAX_WIRE_FRAME_BYTES) {
@@ -1750,6 +1788,10 @@ export abstract class ClusterGroupStateBase {
     }
     const sha256 = createHash('sha256').update(serializedDelta).digest('base64url');
     const transferId = `auth_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const chunkIssuedAt =
+      typeof delta.issuedAt === 'number' && Number.isSafeInteger(delta.issuedAt) && delta.issuedAt >= 0
+        ? delta.issuedAt
+        : this.clock.now();
     for (let index = 0; index < total; index += 1) {
       const slice = serializedDelta.subarray(index * chunkSize, (index + 1) * chunkSize);
       const unsignedChunk = {
@@ -1760,6 +1802,7 @@ export abstract class ClusterGroupStateBase {
         index,
         total,
         sha256,
+        issuedAt: chunkIssuedAt,
         dataBase64Url: slice.toString('base64url'),
       };
       const signature = signWithIdentity(

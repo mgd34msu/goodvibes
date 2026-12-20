@@ -14,7 +14,7 @@ import {
   isValidSymmetricGroupKey,
   isValidX25519KeyPair,
 } from './group-crypto.ts';
-import type { KeyEpochEntry } from './protocol-envelope.ts';
+import { canonicalJson, type KeyEpochEntry } from './protocol-envelope.ts';
 import {
   ALLOWED_KEY_EPOCH_ENTRY_KEYS,
   ALLOWED_NODE_KEY_BUNDLE_KEYS,
@@ -98,6 +98,33 @@ export function buildRecipientAgreementKeyDigests(
     });
   }
   return digests;
+}
+
+/** Fixed-size SHA-256 commitment over the sorted set of revoked member slot IDs (O(1) key-epoch metadata). */
+export function computeRevokedMembersDigest(revokedSlotIds: readonly string[]): string {
+  const sortedUnique = [...new Set(revokedSlotIds)].sort();
+  return createHash('sha256')
+    .update('goodvibes-cluster-revoked-members-v1\0')
+    .update(canonicalJson(sortedUnique))
+    .digest('base64url');
+}
+
+/** Fixed-size SHA-256 commitment over a recipient agreement-key digest map (O(1) key-epoch metadata). */
+export function computeAudienceDigestFromMap(digests: Readonly<Record<string, string>>): string {
+  const pairs: Array<readonly [string, string]> = Object.entries(digests)
+    .filter(([nodeId]) => !isPrototypeAuthorityKey(nodeId))
+    .sort(([a], [b]) => a.localeCompare(b));
+  return createHash('sha256')
+    .update('goodvibes-cluster-recipient-audience-v1\0')
+    .update(canonicalJson(pairs))
+    .digest('base64url');
+}
+
+/** Fixed-size SHA-256 commitment over active agreement members `(nodeId, sha256(agreementPublicPem))`. */
+export function computeActiveAudienceDigest(
+  members: ReadonlyArray<{ readonly nodeId: string; readonly agreementPublicPem: string }>,
+): string {
+  return computeAudienceDigestFromMap(buildRecipientAgreementKeyDigests(members));
 }
 
 export function parsePersistedGroupMaterial(raw: string): PersistedGroupMaterial | null {

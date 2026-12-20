@@ -134,8 +134,9 @@ describe('Offline SQLite safety, --ssh fallback pre-seeding, import-v3 lock rele
     mkdirSync(join(dataDir, 'goodvibes.db'));
 
     let threw = false;
+    let code = 0;
     try {
-      await runCli({
+      code = await runCli({
         argv: ['import-v3'],
         cwd: dataDir,
         stdout: () => {},
@@ -145,7 +146,7 @@ describe('Offline SQLite safety, --ssh fallback pre-seeding, import-v3 lock rele
     } catch {
       threw = true;
     }
-    expect(threw).toBe(true);
+    expect(threw || code === 1).toBe(true);
 
     // Home lock MUST have been released despite EventSink throwing
     const reacquired = acquireHomeSingleWriterLock(dataDir);

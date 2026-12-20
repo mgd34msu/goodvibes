@@ -262,7 +262,7 @@ export function resolveModelPricing(rawModel: string, options?: ResolvePricingOp
   // 3. Own-provider catalog match (local/custom, subscription plans, and `:free` aggregator tiers
   //    MUST resolve before falling through to paid cross-provider pricing).
   if (provider) {
-    if (LOCAL_UNPRICED_PROVIDERS.has(provider) || provider.startsWith('custom:')) {
+    if (LOCAL_UNPRICED_PROVIDERS.has(provider) || provider.startsWith('custom:') || provider.startsWith('local-endpoint-')) {
       return { status: 'unknown' };
     }
     if (SUBSCRIPTION_CATALOG_PROVIDERS.has(provider)) {

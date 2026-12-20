@@ -100,6 +100,7 @@ export interface FleetControlHandlers {
 interface NodeMeta {
   state: ProcessState;
   generation: number;
+  controlGen: number;
   steerSeq: number;
   sessionId?: string | undefined;
   needsAttention?: ProcessAttention | undefined;
@@ -504,6 +505,7 @@ export function computeFleetAggregateUsage(nodes: readonly FleetProcessNode[]): 
 export class FleetCoordinator {
   private readonly handlers: FleetControlHandlers;
   private readonly metaById = new Map<string, NodeMeta>();
+  private readonly terminatedSessionStates = new Map<string, 'killed' | 'interrupted'>();
   private readonly pausingNodeIds = new Set<string>();
   private readonly resumingNodeIds = new Set<string>();
   private readonly terminatingNodeIds = new Set<string>();
@@ -520,6 +522,35 @@ export class FleetCoordinator {
       this.handlers = onStopOrHandlers ?? {};
     }
     this.maxArchivedNodes = Math.max(1, this.handlers.maxArchivedNodes ?? 100);
+  }
+
+  private resolveSessionNodeSessionId(node: {
+    readonly id: string;
+    readonly kind?: FleetNodeRecord['kind'] | undefined;
+    readonly sessionId?: string | undefined;
+  }): string | undefined {
+    const isSessionNode = node.kind === 'session' || node.id.startsWith('session:');
+    if (!isSessionNode) return undefined;
+    if (node.sessionId !== undefined && node.sessionId.length > 0) return node.sessionId;
+    if (node.id.startsWith('session:') && node.id.length > 'session:'.length) {
+      return node.id.slice('session:'.length);
+    }
+    return undefined;
+  }
+
+  /**
+   * Returns true if `sessionId` was explicitly terminated by an operator (`killed` or `interrupted`),
+   * even after `cleanFinishedNodes()` has archived and removed its `session:<id>` node.
+   */
+  isSessionTerminated(sessionId: string): boolean {
+    const liveState = this.getProcessNode(`session:${sessionId}`)?.state;
+    if (liveState === 'killed' || liveState === 'interrupted') return true;
+    return this.terminatedSessionStates.has(sessionId);
+  }
+
+  /** Clear an operator termination tombstone for `sessionId` (e.g. when the owner explicitly starts a new turn). */
+  clearSessionTerminated(sessionId: string): void {
+    this.terminatedSessionStates.delete(sessionId);
   }
 
   private computeCapabilities(record: FleetNodeRecord, meta: NodeMeta): ProcessCapabilities {
@@ -611,6 +642,12 @@ export class FleetCoordinator {
     }
     const node = ev.node;
     const existingMeta = this.metaById.get(node.id);
+    if (node.status === 'running' && !this.terminatingNodeIds.has(node.id)) {
+      const sid = this.resolveSessionNodeSessionId(node);
+      if (sid !== undefined && (!existingMeta || (existingMeta.state !== 'killed' && existingMeta.state !== 'interrupted'))) {
+        this.terminatedSessionStates.delete(sid);
+      }
+    }
     if (!existingMeta) {
       return;
     }
@@ -653,6 +690,7 @@ export class FleetCoordinator {
     const meta = existingMeta ?? {
       state: coarseStatusToProcessState(record.status),
       generation: 0,
+      controlGen: 0,
       steerSeq: 0,
       costState: 'unpriced' as const,
       costUsd: null,
@@ -680,6 +718,7 @@ export class FleetCoordinator {
       meta = {
         state: coarseStatusToProcessState(node.status),
         generation: 0,
+        controlGen: 0,
         steerSeq: 0,
         ...(node.sessionId !== undefined ? { sessionId: node.sessionId } : {}),
         costState: 'unpriced',
@@ -890,6 +929,7 @@ export class FleetCoordinator {
       this.metaById.set(id, {
         state: effectiveState,
         generation: 1,
+        controlGen: 0,
         steerSeq: 0,
         sessionId: resolvedSessionId,
         needsAttention: nextAttention,
@@ -1067,6 +1107,34 @@ export class FleetCoordinator {
           : 'running';
 
       const safeSummary = sanitizeObservedCommandSummary(proc.command, this.handlers.redactText);
+      const activityText = safeSummary || proc.driverId;
+      const desiredStatus = toCoarseStatus(preservedState);
+      if (
+        existing !== undefined
+        && existing.label === proc.label
+        && existing.driverId === proc.driverId
+        && existing.status === desiredStatus
+        && existing.isBackgroundService === false
+      ) {
+        if (existingMeta !== undefined) {
+          if (
+            existingMeta.state === preservedState
+            && existingMeta.observedPid === proc.pid
+            && existingMeta.activity?.kind === 'phase'
+            && existingMeta.activity.text === activityText
+          ) {
+            continue;
+          }
+        } else {
+          // Hydrate in-memory metadata after restart without emitting a redundant `fleet.upserted` event.
+          const hydrated = this.ensureMeta(existing);
+          hydrated.state = preservedState;
+          hydrated.observedPid = proc.pid;
+          hydrated.activity = { kind: 'phase', text: activityText, at: Date.now() };
+          continue;
+        }
+      }
+
       this.upsertNodeInternal(
         {
           id,
@@ -1075,12 +1143,12 @@ export class FleetCoordinator {
           driverId: proc.driverId,
           state: preservedState,
           observedPid: proc.pid,
-          activity: { kind: 'phase', text: safeSummary || proc.driverId, at: Date.now() },
+          activity: { kind: 'phase', text: activityText, at: Date.now() },
         },
         true,
       );
     }
-    for (const existing of this.sink.listFleetNodes()) {
+    for (const existing of currentNodes) {
       if (existing.id.startsWith('obs_') && existing.kind === 'external-harness' && !activeIds.has(existing.id)) {
         const projected = this.project(existing);
         const archivedState: ProcessState = TERMINAL_STATES.has(projected.state) ? projected.state : 'done';
@@ -1123,6 +1191,7 @@ export class FleetCoordinator {
     }
     meta.state = outcome;
     meta.generation += 1;
+    meta.controlGen += 1;
     meta.needsAttention = undefined;
     const finished: FleetNodeRecord = { ...existing, status: outcome, updatedAt: Date.now() };
     this.sink.commit([{ event: { type: 'fleet.upserted', node: finished } }]);
@@ -1139,10 +1208,16 @@ export class FleetCoordinator {
     }
     const projected = this.project(existing);
     const prevState = meta.state;
+    const sessionSid = this.resolveSessionNodeSessionId(existing);
+    const prevTerminated = sessionSid !== undefined ? this.terminatedSessionStates.get(sessionSid) : undefined;
     meta.generation += 1;
+    meta.controlGen += 1;
     const opGen = meta.generation;
     this.terminatingNodeIds.add(nodeId);
     meta.state = 'interrupted';
+    if (sessionSid !== undefined) {
+      this.terminatedSessionStates.set(sessionSid, 'interrupted');
+    }
     try {
       try {
         if (this.handlers.onInterruptNode) {
@@ -1151,12 +1226,17 @@ export class FleetCoordinator {
           this.handlers.onStopNode?.(projected);
         }
       } catch (err) {
+        if (sessionSid !== undefined) {
+          if (prevTerminated === undefined) this.terminatedSessionStates.delete(sessionSid);
+          else this.terminatedSessionStates.set(sessionSid, prevTerminated);
+        }
         const latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
         if (!latestRecord) {
           this.metaById.delete(nodeId);
         } else if (this.metaById.get(nodeId) === meta && meta.generation === opGen) {
           meta.state = prevState;
           meta.generation += 1;
+          meta.controlGen += 1;
           meta.controlFailure = {
             verb: 'interrupt',
             message: err instanceof Error ? err.message : String(err),
@@ -1195,10 +1275,16 @@ export class FleetCoordinator {
     }
     const projected = this.project(existing);
     const prevState = meta.state;
+    const sessionSid = this.resolveSessionNodeSessionId(existing);
+    const prevTerminated = sessionSid !== undefined ? this.terminatedSessionStates.get(sessionSid) : undefined;
     meta.generation += 1;
+    meta.controlGen += 1;
     const opGen = meta.generation;
     this.terminatingNodeIds.add(nodeId);
     meta.state = 'killed';
+    if (sessionSid !== undefined) {
+      this.terminatedSessionStates.set(sessionSid, 'killed');
+    }
     try {
       try {
         if (this.handlers.onKillNode) {
@@ -1207,12 +1293,17 @@ export class FleetCoordinator {
           this.handlers.onStopNode?.(existing);
         }
       } catch (err) {
+        if (sessionSid !== undefined) {
+          if (prevTerminated === undefined) this.terminatedSessionStates.delete(sessionSid);
+          else this.terminatedSessionStates.set(sessionSid, prevTerminated);
+        }
         const latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
         if (!latestRecord) {
           this.metaById.delete(nodeId);
         } else if (this.metaById.get(nodeId) === meta && meta.generation === opGen) {
           meta.state = prevState;
           meta.generation += 1;
+          meta.controlGen += 1;
           meta.controlFailure = {
             verb: 'kill',
             message: err instanceof Error ? err.message : String(err),
@@ -1255,6 +1346,7 @@ export class FleetCoordinator {
     }
     const prevState = meta.state;
     meta.generation += 1;
+    meta.controlGen += 1;
     const opGen = meta.generation;
     this.pausingNodeIds.add(nodeId);
     meta.state = 'paused';
@@ -1268,6 +1360,7 @@ export class FleetCoordinator {
         } else if (this.metaById.get(nodeId) === meta && meta.generation === opGen) {
           meta.state = prevState;
           meta.generation += 1;
+          meta.controlGen += 1;
           meta.controlFailure = {
             verb: 'pause',
             message: err instanceof Error ? err.message : String(err),
@@ -1319,6 +1412,7 @@ export class FleetCoordinator {
     const prevState: ProcessState = meta.state;
     const prevStatus: FleetNodeRecord['status'] = existing.status;
     meta.generation += 1;
+    meta.controlGen += 1;
     const resumeGen = meta.generation;
     let resumeResult: Promise<boolean | void> | boolean | void;
     this.resumingNodeIds.add(nodeId);
@@ -1483,6 +1577,7 @@ export class FleetCoordinator {
     const prevState: ProcessState = meta.state;
     const prevStatus: FleetNodeRecord['status'] = existing.status;
     meta.generation += 1;
+    meta.controlGen += 1;
     const resumeGen = meta.generation;
     this.resumingNodeIds.add(nodeId);
     let resumeResult: boolean | void;
@@ -1559,7 +1654,7 @@ export class FleetCoordinator {
   private applySteerSettlement(
     nodeId: string,
     meta: NodeMeta,
-    opGen: number,
+    opControlGen: number,
     opSteerSeq: number,
     cleanMessage: string,
     outcome: boolean | void,
@@ -1575,7 +1670,14 @@ export class FleetCoordinator {
       return undefined;
     }
     const latestMeta = this.metaById.get(nodeId);
-    if (!latestMeta || latestMeta !== meta || latestMeta.generation !== opGen || latestMeta.steerSeq !== opSteerSeq) {
+    if (
+      !latestMeta
+      || latestMeta !== meta
+      || latestMeta.controlGen !== opControlGen
+      || latestMeta.steerSeq !== opSteerSeq
+      || TERMINAL_STATES.has(latestMeta.state)
+      || latestMeta.state === 'paused'
+    ) {
       return outcome === false ? undefined : this.project(latestRecord);
     }
     if (outcome === false) {
@@ -1595,7 +1697,7 @@ export class FleetCoordinator {
   private recordSteerFailure(
     nodeId: string,
     meta: NodeMeta,
-    opGen: number,
+    opControlGen: number,
     opSteerSeq: number,
     err: unknown,
   ): void {
@@ -1607,7 +1709,13 @@ export class FleetCoordinator {
     }
     if (!latestRecord) {
       this.metaById.delete(nodeId);
-    } else if (this.metaById.get(nodeId) === meta && meta.generation === opGen && meta.steerSeq === opSteerSeq) {
+    } else if (
+      this.metaById.get(nodeId) === meta
+      && meta.controlGen === opControlGen
+      && meta.steerSeq === opSteerSeq
+      && !TERMINAL_STATES.has(meta.state)
+      && meta.state !== 'paused'
+    ) {
       meta.controlFailure = {
         verb: 'steer',
         message: err instanceof Error ? err.message : String(err),
@@ -1630,19 +1738,20 @@ export class FleetCoordinator {
     if (!projected.capabilities.steerable || !this.handlers.onSteerNode) {
       throw new Error(`Node ${nodeId} is not steerable`);
     }
-    // Track steering with `steerSeq` without bumping lifecycle `generation` so concurrent
-    // async `resumeNode` settlement checks (`latestMeta.generation === pendingGen`) stay intact.
-    const opGen = meta.generation;
+    // Fence steering with `controlGen` + `steerSeq` (NOT coarse `generation`) so normal
+    // `idle -> running` / `running -> running` transitions emitted by `onSteerNode` itself
+    // do not drop `Steered:` activity updates or leave stale `controlFailure` stuck.
+    const opControlGen = meta.controlGen;
     meta.steerSeq += 1;
     const opSteerSeq = meta.steerSeq;
     let outcome: boolean | void;
     try {
       outcome = await this.handlers.onSteerNode(projected, clean);
     } catch (err) {
-      this.recordSteerFailure(nodeId, meta, opGen, opSteerSeq, err);
+      this.recordSteerFailure(nodeId, meta, opControlGen, opSteerSeq, err);
       throw err;
     }
-    return this.applySteerSettlement(nodeId, meta, opGen, opSteerSeq, clean, outcome);
+    return this.applySteerSettlement(nodeId, meta, opControlGen, opSteerSeq, clean, outcome);
   }
 
   /** Queue an operator steering message for a live conversational node. */
@@ -1656,24 +1765,24 @@ export class FleetCoordinator {
     if (!projected.capabilities.steerable || !this.handlers.onSteerNode) {
       throw new Error(`Node ${nodeId} is not steerable`);
     }
-    const opGen = meta.generation;
+    const opControlGen = meta.controlGen;
     meta.steerSeq += 1;
     const opSteerSeq = meta.steerSeq;
     let steerResult: Promise<boolean | void> | boolean | void;
     try {
       steerResult = this.handlers.onSteerNode(projected, clean);
     } catch (err) {
-      this.recordSteerFailure(nodeId, meta, opGen, opSteerSeq, err);
+      this.recordSteerFailure(nodeId, meta, opControlGen, opSteerSeq, err);
       throw err;
     }
     if (isPromiseLike<boolean | void>(steerResult)) {
       // Defer `Steered:` / `controlFailure` until async hook & delivery settle.
       void Promise.resolve(steerResult).then(
         (resolved) => {
-          this.applySteerSettlement(nodeId, meta, opGen, opSteerSeq, clean, resolved);
+          this.applySteerSettlement(nodeId, meta, opControlGen, opSteerSeq, clean, resolved);
         },
         (err) => {
-          this.recordSteerFailure(nodeId, meta, opGen, opSteerSeq, err);
+          this.recordSteerFailure(nodeId, meta, opControlGen, opSteerSeq, err);
         },
       );
       const latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
@@ -1683,7 +1792,7 @@ export class FleetCoordinator {
       }
       return this.project(latestRecord);
     }
-    return this.applySteerSettlement(nodeId, meta, opGen, opSteerSeq, clean, steerResult);
+    return this.applySteerSettlement(nodeId, meta, opControlGen, opSteerSeq, clean, steerResult);
   }
 
   /** Operator-initiated stop: delegates to `interruptNode` (never marks done if callback throws). */
@@ -1699,17 +1808,25 @@ export class FleetCoordinator {
   }
 
   /**
-   * Prune all in-memory metadata entries belonging to `sessionId` (including `session:<id>`,
-   * `sub_<id>`, and any `turn_*`/custom nodes tracked with `sessionId`), even after SQLite
-   * `fleet_nodes` rows have already been deleted by `session.deleted`.
+   * Prune all in-memory metadata, termination tombstones, and archived entries belonging to
+   * `sessionId` (including `session:<id>`, `sub_<id>`, and any `turn_*`/custom nodes tracked
+   * with `sessionId`), even after SQLite `fleet_nodes` rows have already been deleted by `session.deleted`.
    */
   pruneBySessionId(sessionId: string): number {
     const sessionNodeId = `session:${sessionId}`;
     const subNodeId = `sub_${sessionId}`;
     let removed = 0;
+    this.terminatedSessionStates.delete(sessionId);
     for (const [id, meta] of [...this.metaById.entries()]) {
       if (meta.sessionId === sessionId || id === sessionNodeId || id === subNodeId) {
         this.metaById.delete(id);
+        removed += 1;
+      }
+    }
+    for (let i = this.archive.length - 1; i >= 0; i -= 1) {
+      const archived = this.archive[i]!;
+      if (archived.sessionId === sessionId || archived.id === sessionNodeId || archived.id === subNodeId) {
+        this.archive.splice(i, 1);
         removed += 1;
       }
     }
@@ -1717,7 +1834,18 @@ export class FleetCoordinator {
   }
 
   cleanFinishedNodes(): number {
-    const finished = this.listProcessNodes(false).filter((n) => TERMINAL_STATES.has(n.state));
+    const finished = this.listProcessNodes(false).filter((n) => {
+      if (!TERMINAL_STATES.has(n.state)) return false;
+      // Do not remove a `killed`/`interrupted` session node before its async turn cancellation settles,
+      // preventing callers/SessionEngine from losing terminal state while `activeTurnId` is still unwinding.
+      if (n.state === 'killed' || n.state === 'interrupted') {
+        const sid = this.resolveSessionNodeSessionId(n);
+        if (sid !== undefined && this.sink.getSession(sid)?.activeTurnId) {
+          return false;
+        }
+      }
+      return true;
+    });
     for (const node of finished) {
       this.archiveNode(node);
       this.removeNode(node.id);

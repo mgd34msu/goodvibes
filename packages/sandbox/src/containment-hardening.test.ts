@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -576,5 +576,127 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       'http://127.0.0.1:11434/models',
     ]);
     expect(modelsFromNull).toEqual(['llama-local']);
+  });
+
+  test('cwd = $HOME blocks host-persistence writes to ~/.config/git/config, ~/.cargo/config*, and absent dotfiles across Seatbelt, Landlock, and bwrap', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-sandbox-home-persist-'));
+    const origHome = process.env['HOME'];
+    const origXdg = process.env['XDG_CONFIG_HOME'];
+    const origCargoHome = process.env['CARGO_HOME'];
+    const origGitGlobal = process.env['GIT_CONFIG_GLOBAL'];
+    try {
+      const fakeHome = join(dir, 'home');
+      const cargoDir = join(fakeHome, '.cargo');
+      const xdgCfg = join(fakeHome, 'custom-xdg');
+      const customCargo = join(fakeHome, 'custom-cargo');
+      const customGitCfg = join(fakeHome, 'custom-git-global');
+      const workSubdir = join(fakeHome, 'project');
+      mkdirSync(cargoDir, { recursive: true });
+      mkdirSync(xdgCfg, { recursive: true });
+      mkdirSync(customCargo, { recursive: true });
+      mkdirSync(workSubdir, { recursive: true });
+      // Existing host ~/.cargo/config.toml must stay readable while writes are denied
+      writeFileSync(join(cargoDir, 'config.toml'), '[net]\ngit-fetch-with-cli = true\n', 'utf8');
+
+      process.env['HOME'] = fakeHome;
+      process.env['XDG_CONFIG_HOME'] = xdgCfg;
+      process.env['CARGO_HOME'] = customCargo;
+      process.env['GIT_CONFIG_GLOBAL'] = customGitCfg;
+
+      // 1. macOS Seatbelt profile: denies ~/.config/git/config (read+write), write-denies ~/.cargo/config* (keeping read allow),
+      //    and covers relocated XDG_CONFIG_HOME/git/config, GIT_CONFIG_GLOBAL, and CARGO_HOME/config*
+      const sbpl = buildSeatbeltProfile(fakeHome, true, fakeHome, join(dir, 'tmp'));
+      expect(sbpl).toContain(`(deny file-write* (subpath "${join(fakeHome, '.config/git/config')}") (literal "${join(fakeHome, '.config/git/config')}"))`);
+      expect(sbpl).toContain(`(deny file-read* (subpath "${join(fakeHome, '.config/git/config')}") (literal "${join(fakeHome, '.config/git/config')}"))`);
+      expect(sbpl).toContain(`(deny file-write* (subpath "${join(fakeHome, '.cargo/config.toml')}") (literal "${join(fakeHome, '.cargo/config.toml')}"))`);
+      expect(sbpl).toContain(`(deny file-write* (subpath "${join(fakeHome, '.cargo/config')}") (literal "${join(fakeHome, '.cargo/config')}"))`);
+      expect(sbpl).not.toContain(`(deny file-read* (subpath "${join(fakeHome, '.cargo/config.toml')}")`);
+      expect(sbpl).toContain(`(deny file-write* (subpath "${join(xdgCfg, 'git/config')}") (literal "${join(xdgCfg, 'git/config')}"))`);
+      expect(sbpl).toContain(`(deny file-write* (subpath "${customGitCfg}") (literal "${customGitCfg}"))`);
+      expect(sbpl).toContain(`(deny file-write* (subpath "${join(customCargo, 'config.toml')}") (literal "${join(customCargo, 'config.toml')}"))`);
+      expect(sbpl).toContain(`(deny file-write-unlink (literal "${customCargo}"))`);
+
+      // 2. Linux Landlock: excludes ~/.cargo, customCargo, and customGitCfg from rwSet when cwd = $HOME or cwd = ~/.cargo
+      const llHome = buildLandlockWrappedCommand(['/bin/true'], {
+        python3Path: '/usr/bin/python3',
+        abiVersion: 4,
+        cwd: fakeHome,
+        homeDir: fakeHome,
+        privateTmpDir: join(dir, 'tmp'),
+      });
+      const llHomeCfg = JSON.parse(llHome[4]!) as { ro: string[]; rw: string[] };
+      expect(llHomeCfg.rw).not.toContain(cargoDir);
+      expect(llHomeCfg.rw).not.toContain(customCargo);
+      expect(llHomeCfg.rw).not.toContain(xdgCfg);
+      expect(llHomeCfg.rw).toContain(workSubdir);
+
+      const llCargo = buildLandlockWrappedCommand(['/bin/true'], {
+        python3Path: '/usr/bin/python3',
+        abiVersion: 4,
+        cwd: cargoDir,
+        homeDir: fakeHome,
+        privateTmpDir: join(dir, 'tmp'),
+      });
+      const llCargoCfg = JSON.parse(llCargo[4]!) as { ro: string[]; rw: string[] };
+      expect(llCargoCfg.rw).not.toContain(cargoDir);
+      expect(llCargoCfg.rw).not.toContain(join(cargoDir, 'config.toml'));
+
+      // 3. Linux bwrap: covers ~/.config/git/config, ~/.cargo/config*, and absent dotfiles (.yarnrc.yml, .cargo/credentials.toml, .gem/credentials, .config/hub, .local/share/keyrings)
+      if (detectBubblewrapPath() !== null) {
+        const wrapped = wrapContainedCommand(['/bin/sh', '-c', 'true'], { cwd: fakeHome, useBubblewrap: true });
+        for (const covered of [
+          join(fakeHome, '.config/git/config'),
+          join(fakeHome, '.config/git/credentials'),
+          join(fakeHome, '.config/hub'),
+          join(fakeHome, '.cargo/config.toml'),
+          join(fakeHome, '.cargo/config'),
+          join(fakeHome, '.cargo/credentials.toml'),
+          join(fakeHome, '.yarnrc'),
+          join(fakeHome, '.yarnrc.yml'),
+          join(fakeHome, '.gem/credentials'),
+          join(fakeHome, '.local/share/keyrings'),
+          join(xdgCfg, 'git/config'),
+          join(customCargo, 'config.toml'),
+          customGitCfg,
+        ]) {
+          expect(wrapped.cmd).toContain(covered);
+        }
+
+        // Live bwrap proof: existing ~/.cargo/config.toml stays readable while writes to it and absent persistence targets fail closed
+        const liveRes = await runContained(
+          [
+            '/bin/sh',
+            '-c',
+            [
+              'cat .cargo/config.toml >/dev/null 2>&1; r_read=$?',
+              'echo "[build]" >> .cargo/config.toml 2>/dev/null; r_cargo_w=$?',
+              'mkdir -p .config/git 2>/dev/null; echo "[core]" > .config/git/config 2>/dev/null; r_git_w=$?',
+              'echo "yarnPath: evil" > .yarnrc.yml 2>/dev/null; r_yarn_w=$?',
+              'echo "tok" > .cargo/credentials.toml 2>/dev/null; r_ccred_w=$?',
+              'echo "ok" > project/safe.txt 2>/dev/null; r_safe=$?',
+              'printf "%s,%s,%s,%s,%s,%s" "$r_read" "$r_cargo_w" "$r_git_w" "$r_yarn_w" "$r_ccred_w" "$r_safe"',
+            ].join('; '),
+          ],
+          { cwd: fakeHome, useBubblewrap: true },
+        );
+        expect(liveRes.sandboxedWithBwrap).toBe(true);
+        expect(liveRes.stdout).toMatch(/^0,[1-9],[1-9],[1-9],[1-9],0$/);
+        expect(readFileSync(join(cargoDir, 'config.toml'), 'utf8')).toBe('[net]\ngit-fetch-with-cli = true\n');
+        expect(existsSync(join(fakeHome, '.config/git/config'))).toBe(false);
+        expect(existsSync(join(fakeHome, '.yarnrc.yml'))).toBe(false);
+        expect(existsSync(join(cargoDir, 'credentials.toml'))).toBe(false);
+        expect(readFileSync(join(workSubdir, 'safe.txt'), 'utf8').trim()).toBe('ok');
+      }
+    } finally {
+      if (origHome === undefined) delete process.env['HOME'];
+      else process.env['HOME'] = origHome;
+      if (origXdg === undefined) delete process.env['XDG_CONFIG_HOME'];
+      else process.env['XDG_CONFIG_HOME'] = origXdg;
+      if (origCargoHome === undefined) delete process.env['CARGO_HOME'];
+      else process.env['CARGO_HOME'] = origCargoHome;
+      if (origGitGlobal === undefined) delete process.env['GIT_CONFIG_GLOBAL'];
+      else process.env['GIT_CONFIG_GLOBAL'] = origGitGlobal;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

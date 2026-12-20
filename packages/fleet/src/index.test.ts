@@ -372,4 +372,227 @@ describe('fleet', () => {
       sink.close();
     }
   });
+
+  test('syncObservedExternalProcesses skips fleet.upserted when observed state is unchanged (preventing watch loops)', () => {
+    const sink = new EventSink(':memory:');
+    try {
+      const fleet = new FleetCoordinator(sink);
+      let upsertCount = 0;
+      let removeCount = 0;
+      const unsub = sink.subscribe((env) => {
+        if (env.event.type === 'fleet.upserted') upsertCount += 1;
+        if (env.event.type === 'fleet.removed') removeCount += 1;
+      });
+      try {
+        const procs = [
+          { pid: 4101, driverId: 'claude-code' as const, label: 'Claude Code', command: 'claude --print' },
+          { pid: 4102, driverId: 'codex' as const, label: 'Codex', command: 'codex exec' },
+        ];
+        // Initial sync commits once per new process
+        fleet.syncObservedExternalProcesses(procs);
+        expect(upsertCount).toBe(2);
+
+        // Repeated identical polls commit ZERO fleet.upserted events
+        for (let i = 0; i < 5; i += 1) {
+          fleet.syncObservedExternalProcesses(procs);
+        }
+        expect(upsertCount).toBe(2);
+
+        // Fresh FleetCoordinator (simulating daemon restart) hydrates metadata without redundant upserts
+        const restartedFleet = new FleetCoordinator(sink);
+        restartedFleet.syncObservedExternalProcesses(procs);
+        restartedFleet.syncObservedExternalProcesses(procs);
+        expect(upsertCount).toBe(2);
+
+        // Genuine change (new subcommand summary) commits once; exit removes once
+        restartedFleet.syncObservedExternalProcesses([
+          { pid: 4101, driverId: 'claude-code' as const, label: 'Claude Code', command: 'claude chat' },
+        ]);
+        expect(upsertCount).toBe(3);
+        expect(removeCount).toBe(1);
+      } finally {
+        unsub();
+      }
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('preserves killed/interrupted session termination across cleanFinishedNodes and prunes archive on session delete', () => {
+    const sink = new EventSink(':memory:');
+    try {
+      const now = Date.now();
+      sink.commit([
+        {
+          event: {
+            type: 'project.upserted',
+            project: {
+              id: 'proj-term-1',
+              name: 'Term Project',
+              path: '/tmp/proj-term-1',
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+        },
+        {
+          event: {
+            type: 'session.created',
+            session: {
+              id: 'sess-term-1',
+              projectId: 'proj-term-1',
+              title: 'Active Session',
+              driverId: 'native',
+              status: 'running',
+              activeTurnId: 'turn-in-flight',
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+          sessionId: 'sess-term-1',
+        },
+        {
+          event: {
+            type: 'fleet.upserted',
+            node: {
+              id: 'session:sess-term-1',
+              sessionId: 'sess-term-1',
+              label: 'Active Session',
+              kind: 'session',
+              driverId: 'native',
+              status: 'running',
+              isBackgroundService: false,
+              updatedAt: now,
+            },
+          },
+          sessionId: 'sess-term-1',
+        },
+      ]);
+
+      const fleet = new FleetCoordinator(sink, { onKillNode: () => {} });
+      // Killing a subagent referencing the parent session must NOT tombstone the parent session
+      const childSub = fleet.upsertNode({
+        id: 'sub_child_1',
+        sessionId: 'sess-term-1',
+        label: 'Child Subagent',
+        kind: 'subagent',
+        driverId: 'native',
+        state: 'running',
+      });
+      fleet.killNode(childSub.id);
+      expect(fleet.isSessionTerminated('sess-term-1')).toBe(false);
+
+      // Killing the session node sets terminated state; cleanFinishedNodes MUST keep the node while activeTurnId is in flight
+      fleet.killNode('session:sess-term-1');
+      expect(fleet.isSessionTerminated('sess-term-1')).toBe(true);
+      const cleanedWhileCancelling = fleet.cleanFinishedNodes();
+      expect(cleanedWhileCancelling).toBe(1); // only sub_child_1 cleaned
+      expect(fleet.getProcessNode('session:sess-term-1')?.state).toBe('killed');
+
+      // Once async turn cancellation settles (activeTurnId cleared), cleanFinishedNodes archives & removes it,
+      // yet isSessionTerminated('sess-term-1') REMAINS true via termination tombstone.
+      sink.commit([
+        {
+          event: {
+            type: 'session.updated',
+            session: {
+              id: 'sess-term-1',
+              projectId: 'proj-term-1',
+              title: 'Active Session',
+              driverId: 'native',
+              status: 'idle',
+              activeTurnId: null,
+              createdAt: now,
+              updatedAt: Date.now(),
+            },
+          },
+          sessionId: 'sess-term-1',
+        },
+      ]);
+      expect(fleet.cleanFinishedNodes()).toBe(1);
+      expect(fleet.getProcessNode('session:sess-term-1')).toBeUndefined();
+      expect(fleet.isSessionTerminated('sess-term-1')).toBe(true);
+      expect(fleet.listArchivedNodes().some((n) => n.id === 'session:sess-term-1')).toBe(true);
+
+      // session.deleted / pruneBySessionId clears tombstone, metaById, AND archived entries
+      fleet.syncFromEvent({ type: 'session.deleted', sessionId: 'sess-term-1' });
+      expect(fleet.isSessionTerminated('sess-term-1')).toBe(false);
+      expect(fleet.listArchivedNodes().some((n) => n.sessionId === 'sess-term-1' || n.id === 'session:sess-term-1')).toBe(false);
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('applySteerSettlement and recordSteerFailure survive idle->running transitions inside onSteerNode', async () => {
+    const sink = new EventSink(':memory:');
+    try {
+      let mode: 'fail-first' | 'succeed-with-transition' | 'fail-after-transition' = 'fail-first';
+      let fleet!: FleetCoordinator;
+      const unsub = sink.subscribe((env) => {
+        if (env.event.type === 'fleet.upserted' || env.event.type === 'fleet.removed') {
+          fleet.syncFromEvent(env.event);
+        }
+      });
+      try {
+        fleet = new FleetCoordinator(sink, {
+          onSteerNode: async (node) => {
+            if (mode === 'fail-first') {
+              throw new Error('initial steer failure');
+            }
+            // Simulate daemon engine.steerMessage transitioning the idle session node to running
+            sink.commit([
+              {
+                event: {
+                  type: 'fleet.upserted',
+                  node: {
+                    id: node.id,
+                    ...(node.sessionId ? { sessionId: node.sessionId } : {}),
+                    label: node.label,
+                    kind: node.kind,
+                    ...(node.driverId ? { driverId: node.driverId } : {}),
+                    status: 'running',
+                    isBackgroundService: false,
+                    updatedAt: Date.now(),
+                  },
+                },
+              },
+            ]);
+            if (mode === 'fail-after-transition') {
+              throw new Error('post-transition steer error');
+            }
+            return true;
+          },
+        });
+
+        const sessNode = fleet.upsertNode({
+          id: 'session:steer-test',
+          sessionId: 'steer-test',
+          label: 'Steerable Session',
+          kind: 'session',
+          driverId: 'native',
+          state: 'idle',
+        });
+
+        // 1. First steer fails and records controlFailure
+        await expect(fleet.steerNodeAsync(sessNode.id, 'First attempt')).rejects.toThrow(/initial steer failure/);
+        expect(fleet.getProcessNode(sessNode.id)?.controlFailure?.verb).toBe('steer');
+
+        // 2. Second steer transitions idle->running inside onSteerNode; must clear stale controlFailure and stamp Steered:
+        mode = 'succeed-with-transition';
+        const steered = await fleet.steerNodeAsync(sessNode.id, 'Switch to unit tests');
+        expect(steered?.state).toBe('running');
+        expect(steered?.controlFailure).toBeUndefined();
+        expect(steered?.activity?.text).toContain('Steered: Switch to unit tests');
+
+        // 3. Steer failure after running->running transition still records controlFailure
+        mode = 'fail-after-transition';
+        await expect(fleet.steerNodeAsync(sessNode.id, 'Third attempt')).rejects.toThrow(/post-transition steer error/);
+        expect(fleet.getProcessNode(sessNode.id)?.controlFailure?.message).toContain('post-transition steer error');
+      } finally {
+        unsub();
+      }
+    } finally {
+      sink.close();
+    }
+  });
 });

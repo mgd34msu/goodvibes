@@ -291,6 +291,8 @@ export class ComposerBuffer {
     this.text = '';
     this.cursor = 0;
     this.pasteBlocks.clear();
+    this.undoStack.length = 0;
+    this.redoStack.length = 0;
     this.historyIdx = -1;
     this.historyDraft = '';
   }

@@ -49,6 +49,13 @@ import {
   type WakeRuntimeState,
 } from '../lib/voice/wake-runtime.ts';
 import { VoiceStreamClient } from '../lib/voice-stream-client.ts';
+import {
+  APPROVAL_HOTKEY_GRACE_MS,
+  evaluateApprovalHotkey,
+  hasBlockingApprovalOverlay,
+  isApprovalCardVisibleInViewport,
+  isApprovalHotkeyTargetBlocked,
+} from '../lib/approval-hotkey-guard.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { BranchCompareDrawer, collectBranchLineage } from './BranchCompareDrawer.tsx';
@@ -62,7 +69,7 @@ import {
   type TurnInjectionProvenanceRecord,
 } from './MemoryProvenanceChip.tsx';
 import { ModelPicker } from './ModelPicker.tsx';
-import { StepUpVerificationModal } from './Overlays.tsx';
+import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import type { SettingsSection } from './SettingsModal.tsx';
 import { Spark } from './Spark.tsx';
 import { TurnFailureRow } from './TurnFailureRow.tsx';
@@ -168,7 +175,7 @@ export function ChatView(props: {
   readonly onChangeReasoningEffort: (effort: ReasoningEffort) => void;
   readonly onSlashCommand: (cmd: string) => Promise<boolean>;
   readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
-  readonly onSelectSession: (sessionId: string) => void;
+  readonly onSelectSession: (sessionId: string, opts?: { readonly freshlyCreated?: boolean | undefined }) => void;
   readonly onEnsureSession: () => Promise<string | undefined>;
   readonly onOpenSettings: (section?: SettingsSection) => void;
   readonly onOpenInspectorTab: (tab: InspectorTab) => void;
@@ -198,6 +205,13 @@ export function ChatView(props: {
   const [sentWhileEditingDraft, setSentWhileEditingDraft] = useState<string | null>(null);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingMsgText, setEditingMsgText] = useState('');
+  const [confirmRewind, setConfirmRewind] = useState<{
+    readonly msg: MessageRecord;
+    readonly sessionId: string;
+  } | null>(null);
+  const hotkeyCardRef = useRef<HTMLDivElement | null>(null);
+  const hotkeyCardObservedVisibleRef = useRef(false);
+  const hotkeyApprovalShownAtRef = useRef(0);
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
@@ -365,6 +379,7 @@ export function ChatView(props: {
     setSentWhileEditingDraft(null);
     setEditingMsgId(null);
     setEditingMsgText('');
+    setConfirmRewind(null);
     setSearchQuery('');
     setSearchCursor(0);
     if (!client) {
@@ -597,7 +612,9 @@ export function ChatView(props: {
         notifyRpcErr(err);
       }
     } finally {
-      inFlightApprovalIdsRef.current.delete(approvalId);
+      if (activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
+        inFlightApprovalIdsRef.current.delete(approvalId);
+      }
     }
   };
 
@@ -618,27 +635,88 @@ export function ChatView(props: {
     [activeSessionId, sortedApprovals],
   );
 
-  // Single-key approval shortcuts (y/a/w/n) when not focused inside an input and an approval is pending
+  // Track viewport visibility and arrival grace window for the active hotkey approval card (H1).
+  useEffect(() => {
+    hotkeyCardObservedVisibleRef.current = false;
+    hotkeyApprovalShownAtRef.current = 0;
+    const cardEl = hotkeyCardRef.current;
+    if (!hotkeyApproval || !cardEl) return undefined;
+
+    const markVisibility = (visible: boolean): void => {
+      if (visible) {
+        if (!hotkeyCardObservedVisibleRef.current) {
+          hotkeyApprovalShownAtRef.current = Date.now();
+        }
+        hotkeyCardObservedVisibleRef.current = true;
+      } else {
+        hotkeyCardObservedVisibleRef.current = false;
+        hotkeyApprovalShownAtRef.current = 0;
+      }
+    };
+
+    if (isApprovalCardVisibleInViewport(cardEl)) {
+      markVisibility(true);
+    }
+
+    if (typeof IntersectionObserver !== 'undefined') {
+      const obs = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[entries.length - 1];
+          if (!entry) return;
+          markVisibility(entry.isIntersecting && entry.intersectionRatio >= 0.5);
+        },
+        { threshold: [0, 0.5, 1] },
+      );
+      obs.observe(cardEl);
+      return () => {
+        obs.disconnect();
+        hotkeyCardObservedVisibleRef.current = false;
+        hotkeyApprovalShownAtRef.current = 0;
+      };
+    }
+    return () => {
+      hotkeyCardObservedVisibleRef.current = false;
+      hotkeyApprovalShownAtRef.current = 0;
+    };
+  }, [hotkeyApproval?.id]);
+
+  // Single-key approval shortcuts (y/a/w/n) armed strictly when the docked approval card is
+  // visible in the viewport past the arrival grace window and no modal/menu/inspector is blocking.
   useEffect(() => {
     if (!client || !hotkeyApproval) return;
     const onApprovalKey = (e: KeyboardEvent): void => {
-      if (e.repeat || e.isComposing || e.keyCode === 229) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target
-        && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
-      ) {
-        return;
-      }
-      if (document.querySelector('.gv-modal-backdrop')) return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (inFlightApprovalIdsRef.current.size > 0) return;
-      const k = e.key.toLowerCase();
-      if (!['y', 'a', 'w', 'n'].includes(k)) return;
-      if (inFlightApprovalIdsRef.current.has(hotkeyApproval.id)) return;
+      const target = e.target as Element | null;
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      const docVisible = typeof document === 'undefined' ? true : document.visibilityState !== 'hidden';
+      const cardEl = hotkeyCardRef.current;
+      const liveRectVisible = isApprovalCardVisibleInViewport(cardEl);
+      const cardVisible = hotkeyCardObservedVisibleRef.current && liveRectVisible;
+      const decision = evaluateApprovalHotkey({
+        key: e.key,
+        keyCode: e.keyCode,
+        repeat: e.repeat,
+        isComposing: e.isComposing,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+        inFlight: inFlightApprovalIdsRef.current.size > 0 || inFlightApprovalIdsRef.current.has(hotkeyApproval.id),
+        hasBlockingOverlay: hasBlockingApprovalOverlay(typeof document !== 'undefined' ? document : null),
+        focusOrTargetBlocked: isApprovalHotkeyTargetBlocked(target) || isApprovalHotkeyTargetBlocked(activeEl),
+        documentVisible: docVisible,
+        cardVisible,
+        shownAt: hotkeyApprovalShownAtRef.current,
+        now: Date.now(),
+        graceMs: APPROVAL_HOTKEY_GRACE_MS,
+      });
+      if (!decision) return;
       e.preventDefault();
-      const scope = k === 'a' ? 'session' : k === 'w' ? 'workspace' : 'once';
-      void resolveApprovalWithStepUp(hotkeyApproval.id, hotkeyApproval.sessionId, k !== 'n', scope);
+      void resolveApprovalWithStepUp(
+        hotkeyApproval.id,
+        hotkeyApproval.sessionId,
+        decision.action === 'approve',
+        decision.scope,
+      );
     };
     window.addEventListener('keydown', onApprovalKey);
     return () => window.removeEventListener('keydown', onApprovalKey);
@@ -1172,17 +1250,17 @@ export function ChatView(props: {
         title: `${activeSession?.title ?? 'Chat'} (fork)`,
       });
       if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
-      onSelectSession(forked.id);
+      onSelectSession(forked.id, { freshlyCreated: true });
       onNotify('Forked session from selected message', 'success');
     } catch (err) {
       if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) notifyRpcErr(err);
     }
   };
 
-  const handleRewindTo = async (msg: MessageRecord): Promise<void> => {
+  const handleRewindTo = async (msg: MessageRecord, targetSessionId?: string): Promise<void> => {
     const reqClient = client;
-    const reqSessionId = activeSessionId;
-    if (!reqClient || !reqSessionId) return;
+    const reqSessionId = targetSessionId ?? activeSessionId;
+    if (!reqClient || !reqSessionId || activeSessionIdRef.current !== reqSessionId) return;
     const reqHostGen = hostGenRef.current;
     try {
       const res = await callWithStepUp<{ removedMessages: number }>('session.rewind', {
@@ -1232,7 +1310,7 @@ export function ChatView(props: {
       }
       if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
       setEditingMsgId(null);
-      onSelectSession(targetBranch.id);
+      onSelectSession(targetBranch.id, { freshlyCreated: true });
       await callWithStepUp('turn.send', { sessionId: targetBranch.id, content: newText.trim() });
       if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
       onNotify('Branched & re-sent non-destructively (original thread preserved)', 'success');
@@ -1410,59 +1488,6 @@ export function ChatView(props: {
           pinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
         }}
       >
-        {sortedApprovals.map((app) => {
-          const appSession = state.sessions.find((s) => s.id === app.sessionId);
-          const isOtherSession = app.sessionId !== activeSessionId;
-          const isHotkeyTarget = hotkeyApproval?.id === app.id;
-          return (
-          <div key={app.id} className="gv-approval-card" role="alert">
-            <div className="gv-approval-head">
-              <strong>Approval Required ({app.riskClass})</strong>
-              <span className="gv-row" style={{ gap: 6 }}>
-                {isOtherSession && (
-                  <button type="button" className="gv-pill" onClick={() => onSelectSession(app.sessionId)}>
-                    Session: {appSession?.title ?? app.sessionId.slice(0, 10)}
-                  </button>
-                )}
-                <span className="gv-pill">{app.toolName}</span>
-              </span>
-            </div>
-            <div>{app.summary}</div>
-            {app.detail && <pre className="gv-code">{app.detail}</pre>}
-            <div className="gv-row-wrap">
-              <button
-                type="button"
-                className="gv-btn gv-btn-accent"
-                onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'once')}
-              >
-                {isHotkeyTarget ? 'Approve Once (y)' : 'Approve Once'}
-              </button>
-              <button
-                type="button"
-                className="gv-btn"
-                onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'session')}
-              >
-                {isHotkeyTarget ? 'Approve Session (a)' : 'Approve Session'}
-              </button>
-              <button
-                type="button"
-                className="gv-btn"
-                onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'workspace')}
-              >
-                {isHotkeyTarget ? 'Approve Workspace (w)' : 'Approve Workspace'}
-              </button>
-              <button
-                type="button"
-                className="gv-btn gv-btn-danger"
-                onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, false)}
-              >
-                {isHotkeyTarget ? 'Deny (n)' : 'Deny'}
-              </button>
-            </div>
-          </div>
-          );
-        })}
-
         {(() => {
           const compactionBoundaryIdx = messages.findIndex(
             (m) => m.role === 'system' && /compaction|compacted|summary/i.test(m.content),
@@ -1582,7 +1607,16 @@ export function ChatView(props: {
                     <button type="button" className="gv-icon-btn" title="Fork session from here" onClick={() => void handleForkAt(m)}>
                       <GitBranch size={13} />
                     </button>
-                    <button type="button" className="gv-icon-btn" title="Rewind conversation to this message" onClick={() => void handleRewindTo(m)}>
+                    <button
+                      type="button"
+                      className="gv-icon-btn"
+                      title="Rewind conversation to this message"
+                      onClick={() => {
+                        if (activeSessionId) {
+                          setConfirmRewind({ msg: m, sessionId: activeSessionId });
+                        }
+                      }}
+                    >
                       <RotateCcw size={13} />
                     </button>
                     {m.role === 'assistant' && displayContent && (
@@ -1805,6 +1839,68 @@ export function ChatView(props: {
             </div>
           </div>
         </div>
+      )}
+
+      {sortedApprovals.length > 0 && (
+        <section className="gv-approval-tray" aria-label="Pending approvals">
+          {sortedApprovals.map((app) => {
+            const appSession = state.sessions.find((s) => s.id === app.sessionId);
+            const isOtherSession = app.sessionId !== activeSessionId;
+            const isHotkeyTarget = hotkeyApproval?.id === app.id;
+            return (
+              <div
+                key={app.id}
+                ref={isHotkeyTarget ? hotkeyCardRef : undefined}
+                className="gv-approval-card"
+                role="alert"
+              >
+                <div className="gv-approval-head">
+                  <strong>Approval Required ({app.riskClass})</strong>
+                  <span className="gv-row" style={{ gap: 6 }}>
+                    {isOtherSession && (
+                      <button type="button" className="gv-pill" onClick={() => onSelectSession(app.sessionId)}>
+                        Session: {appSession?.title ?? app.sessionId.slice(0, 10)}
+                      </button>
+                    )}
+                    <span className="gv-pill">{app.toolName}</span>
+                  </span>
+                </div>
+                <div>{app.summary}</div>
+                {app.detail && <pre className="gv-code">{app.detail}</pre>}
+                <div className="gv-row-wrap">
+                  <button
+                    type="button"
+                    className="gv-btn gv-btn-accent"
+                    onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'once')}
+                  >
+                    {isHotkeyTarget ? 'Approve Once (y)' : 'Approve Once'}
+                  </button>
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'session')}
+                  >
+                    {isHotkeyTarget ? 'Approve Session (a)' : 'Approve Session'}
+                  </button>
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'workspace')}
+                  >
+                    {isHotkeyTarget ? 'Approve Workspace (w)' : 'Approve Workspace'}
+                  </button>
+                  <button
+                    type="button"
+                    className="gv-btn gv-btn-danger"
+                    onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, false)}
+                  >
+                    {isHotkeyTarget ? 'Deny (n)' : 'Deny'}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </section>
       )}
 
       {queued.length > 0 && (
@@ -2240,6 +2336,22 @@ export function ChatView(props: {
         branchSiblings={branchSiblings}
         onSelectSession={onSelectSession}
         onNotify={onNotify}
+      />
+
+      <ConfirmDialog
+        open={confirmRewind !== null}
+        title="Rewind Conversation?"
+        message="Remove all messages after the selected point in this conversation? This cannot be undone."
+        confirmLabel="Rewind"
+        danger
+        onCancel={() => setConfirmRewind(null)}
+        onConfirm={() => {
+          const pending = confirmRewind;
+          setConfirmRewind(null);
+          if (pending) {
+            void handleRewindTo(pending.msg, pending.sessionId);
+          }
+        }}
       />
 
       <StepUpVerificationModal

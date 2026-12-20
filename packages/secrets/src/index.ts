@@ -663,11 +663,20 @@ function collectRedactionStringsFromValue(raw: string, out: Set<string>): void {
       const s = node.trim();
       const digits = s.replace(/[\s-]+/g, '');
       const looksLikeCardPan = /^\d{13,19}$/.test(digits);
-      if (s.length >= 4 && (looksLikeCardPan || isStructuredSecretKeyHint(keyHint)) && !STRUCTURED_BENIGN_ENUM_VALUES.has(s.toLowerCase())) {
+      // Never emit bare short purely-numeric values (such as 3-4 digit Amex/Visa CVVs,
+      // ports, or years) as unconstrained global substring needles; CVV fields are
+      // redacted in context by `@goodvibes/redaction` without corrupting PANs/timestamps.
+      const isShortPurelyNumeric = /^\d{1,5}$/.test(s);
+      if (
+        s.length >= 4
+        && !isShortPurelyNumeric
+        && (looksLikeCardPan || isStructuredSecretKeyHint(keyHint))
+        && !STRUCTURED_BENIGN_ENUM_VALUES.has(s.toLowerCase())
+      ) {
         out.add(s);
         if (looksLikeCardPan) out.add(digits);
         const authMatch = /^(?:Bearer|Basic|Token)\s+(\S{4,})$/i.exec(s);
-        if (authMatch?.[1] && !STRUCTURED_BENIGN_ENUM_VALUES.has(authMatch[1].toLowerCase())) {
+        if (authMatch?.[1] && !/^\d{1,5}$/.test(authMatch[1]) && !STRUCTURED_BENIGN_ENUM_VALUES.has(authMatch[1].toLowerCase())) {
           out.add(authMatch[1]);
         }
       }

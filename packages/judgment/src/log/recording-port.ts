@@ -5,7 +5,7 @@ import { captureJudgmentInput } from '../port/input-snapshot.ts';
 import { cooldownNotice, DECISION_MODELS_UNAVAILABLE_NOTICE, rateLimitedNotice } from '../port/availability-notice.ts';
 import { types as nodeTypes } from 'node:util';
 import { answersCheckedFor, checkAnswers, projectAnswers } from '../port/answers.ts';
-import { isJudgmentFailureReason, JUDGMENT_FAILURE_REASONS, JudgmentContextLimitError, JudgmentError, type JudgmentErrorKind } from '../port/errors.ts';
+import { isJudgmentFailureReason, JUDGMENT_FAILURE_REASONS, JudgmentContextLimitError, JudgmentError, type JudgmentErrorKind, type JudgmentFailureReason } from '../port/errors.ts';
 import {
   toJson, type JsonValue, type JudgmentAttempt, type JudgmentLineage, type JudgmentPort, type JudgmentRequest,
   type JudgmentResult, type Questions,
@@ -134,10 +134,16 @@ function optional<T>(read: () => T): T | undefined {
   catch { return undefined; }
 }
 
+interface CancellationOverride {
+  readonly kind: 'aborted' | 'unavailable';
+  readonly reason?: JudgmentFailureReason;
+}
+
 /** Never retain upstream exception text, stack, cause, arbitrary properties or malformed metadata. */
-function asFailure(error: unknown, overrideKind?: JudgmentErrorKind): JudgmentError {
+function asFailure(error: unknown, override?: CancellationOverride): JudgmentError {
   const source = optional(() => error instanceof JudgmentError ? error : undefined);
   const rawKind = optional(() => source?.kind);
+  const overrideKind = override?.kind;
   const kind = overrideKind ?? (failureKind(rawKind) ? rawKind : 'internal');
   const rawStatus = kind === 'internal' ? undefined : optional(() => source?.status);
   const status = kind !== 'internal' && statusCode(rawStatus) ? rawStatus : undefined;
@@ -146,9 +152,23 @@ function asFailure(error: unknown, overrideKind?: JudgmentErrorKind): JudgmentEr
   const rawRetryAfter = kind === 'unavailable' ? optional(() => source?.retryAfterMs) : undefined;
   const retryAfterMs = nonnegative(rawRetryAfter) && rawRetryAfter > 0 ? Math.ceil(rawRetryAfter) : undefined;
   // A reason is a member of a closed list, so it is kept; the sentence shown
-  // for it is this package's own, never the text the port wrote.
-  const rawReason = kind === 'internal' || overrideKind !== undefined ? undefined : optional(() => source?.reason);
-  const reason = isJudgmentFailureReason(rawReason) ? rawReason : undefined;
+  // for it is this package's own, never the text the port wrote. Preserve
+  // source.reason when overrideKind matches rawKind (e.g. deadline-missed on
+  // unavailable), and recover deadline-missed from DOMException('TimeoutError').
+  const rawReason = kind === 'internal' || (overrideKind !== undefined && overrideKind !== rawKind)
+    ? undefined
+    : optional(() => source?.reason);
+  let reason: JudgmentFailureReason | undefined = isJudgmentFailureReason(rawReason) ? rawReason : undefined;
+  if (reason === undefined && override?.reason !== undefined && kind === override.kind && isJudgmentFailureReason(override.reason)) {
+    reason = override.reason;
+  }
+  if (
+    reason === undefined
+    && kind === 'unavailable'
+    && optional(() => error instanceof DOMException && error.name === 'TimeoutError') === true
+  ) {
+    reason = 'deadline-missed';
+  }
   if (kind === 'rejected' && status === 400 && optional(() => source instanceof JudgmentContextLimitError)) {
     return new JudgmentContextLimitError({
       ...(requestId === undefined ? {} : { requestId }), ...(lineage === undefined ? {} : { lineage }),
@@ -175,18 +195,25 @@ function asFailure(error: unknown, overrideKind?: JudgmentErrorKind): JudgmentEr
   });
 }
 
-/** Abort reasons are not text; only explicitly typed timeouts preserve unavailable. */
-function cancellationKind(signal: AbortSignal | undefined): 'aborted' | 'unavailable' | undefined {
+/** Abort reasons are not text; only explicitly typed timeouts preserve unavailable and deadline-missed. */
+function cancellationInfo(signal: AbortSignal | undefined): CancellationOverride | undefined {
   if (!signal?.aborted) return undefined;
   const reason: unknown = signal.reason;
-  const timedOut = optional(() => (reason instanceof JudgmentError && reason.kind === 'unavailable')
-    || (reason instanceof DOMException && reason.name === 'TimeoutError'));
-  return timedOut ? 'unavailable' : 'aborted';
+  const isDomTimeout = optional(() => reason instanceof DOMException && reason.name === 'TimeoutError') === true;
+  if (isDomTimeout) return { kind: 'unavailable', reason: 'deadline-missed' };
+  const isUnavailableErr = optional(() => reason instanceof JudgmentError && reason.kind === 'unavailable') === true;
+  if (isUnavailableErr) {
+    const errReason = optional(() => (reason as JudgmentError).reason);
+    return isJudgmentFailureReason(errReason)
+      ? { kind: 'unavailable', reason: errReason }
+      : { kind: 'unavailable' };
+  }
+  return { kind: 'aborted' };
 }
 
 function checkCancellation(signal: AbortSignal | undefined): void {
-  const kind = cancellationKind(signal);
-  if (kind !== undefined) throw asFailure(signal?.reason, kind);
+  const info = cancellationInfo(signal);
+  if (info !== undefined) throw asFailure(signal?.reason, info);
 }
 
 /** Runs a log write; a failure becomes a value-free `unrecorded` judgment error. */
@@ -378,7 +405,7 @@ export function withDecisionLog(inner: JudgmentPort, log: DecisionLog, options: 
           ];
         }
       } catch (error) {
-        const failure = asFailure(error, cancellationKind(signal));
+        const failure = asFailure(error, cancellationInfo(signal));
         const entry: NewDecisionEntry = {
           ...call,
           status: 'failed',

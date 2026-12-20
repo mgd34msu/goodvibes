@@ -773,13 +773,44 @@ function analyzeCurlTransfer(args: readonly string[], out: ShellSendRecipient[],
   let head = false;
   let method: string | undefined;
 
+  const applyExpandFlag = (flag: string, value: string | undefined): void => {
+    readable = false;
+    const baseFlag = `--${flag.slice('--expand-'.length)}`;
+    if (
+      CURL_BODY.has(baseFlag)
+      || CURL_FORM.has(baseFlag)
+      || baseFlag === '--upload-file'
+      || baseFlag === '--mail-rcpt'
+      || baseFlag === '--mail-from'
+    ) {
+      hasWriteFlag = true;
+      if (baseFlag === '--mail-rcpt') {
+        hasConfig = true;
+        if (value !== undefined) {
+          const extracted = extractEmailAddresses(value);
+          if (extracted.length > 0) {
+            mailRcpts.push(...extracted);
+          } else {
+            const cleaned = value.trim().replace(/^<|>$/g, '');
+            if (cleaned) mailRcpts.push(cleaned);
+          }
+        }
+      }
+      return;
+    }
+    if (baseFlag === '--config' || baseFlag === '--url' || baseFlag === '--request') {
+      hasConfig = true;
+      if (baseFlag === '--url' && value !== undefined) urls.push(value);
+      return;
+    }
+    // Fail closed on any other `--expand-*` flag (proxy/connect-to/resolve/unknown)
+    // because curl expands `{{var}}` from the environment at runtime.
+    hasConfig = true;
+  };
+
   const take = (flag: string, value: string, allowReadOnlyMethod = true): void => {
     if (flag.startsWith('--expand-')) {
-      readable = false;
-      if (flag === '--expand-config' || flag === '--expand-url' || flag === '--expand-request') {
-        hasConfig = true;
-        if (flag === '--expand-url') urls.push(value);
-      }
+      applyExpandFlag(flag, value);
       return;
     }
     if (flag === '--connect-to') {
@@ -895,8 +926,7 @@ function analyzeCurlTransfer(args: readonly string[], out: ShellSendRecipient[],
         const value = eq > 0 ? word.slice(eq + 1) : args[++index];
         if (value !== undefined) take(flag, value, !followedUnknownFlag);
         else if (flag.startsWith('--expand-')) {
-          readable = false;
-          if (flag === '--expand-config' || flag === '--expand-url' || flag === '--expand-request') hasConfig = true;
+          applyExpandFlag(flag, undefined);
         }
       } else if (eq < 0 && !CURL_KNOWN_BOOLEAN.has(flag) && !flag.startsWith('--no-')) {
         prevUnknownFlag = true;
@@ -942,7 +972,10 @@ function analyzeCurlTransfer(args: readonly string[], out: ShellSendRecipient[],
   }
 
   for (const rawInput of urls) {
-    const braceExpanded = globOff ? { values: [rawInput], truncated: false } : expandShellBraces(rawInput, 32);
+    // Unlike Bash, curl URL globbing expands `{...}` even when preceded by `$` (e.g. `${a,b}`).
+    const braceExpanded = globOff
+      ? { values: [rawInput], truncated: false }
+      : expandShellBraces(rawInput, 32, { skipDollarBraces: false });
     if (braceExpanded.truncated) {
       unread.push(`curl URL brace expansion exceeded cap: "${rawInput}"`);
     }
@@ -978,6 +1011,9 @@ function analyzeCurlTransfer(args: readonly string[], out: ShellSendRecipient[],
       const msgHost = isMessagingHostUrl(raw) ?? (normalizedCandidate !== raw ? isMessagingHostUrl(normalizedCandidate) : undefined);
       if (msgHost) {
         out.push({ program: 'curl', kind: 'messaging-api', target: msgHost.url.href });
+        if (hasWriteFlag && (!readable || hasConfig)) {
+          unread.push(`curl request to messaging API ${msgHost.host} has unreadable body or recipients`);
+        }
         continue;
       }
       if (URL_RE.test(raw) || CURL_SCHEMELESS_HOST_RE.test(raw)) {
@@ -1122,6 +1158,9 @@ function analyzeWget(args: readonly string[], out: ShellSendRecipient[], unread:
       const msgHost = isMessagingHostUrl(raw) ?? (normalizedCandidate !== raw ? isMessagingHostUrl(normalizedCandidate) : undefined);
       if (msgHost) {
         out.push({ program: 'wget', kind: 'messaging-api', target: msgHost.url.href });
+        if (hasWriteFlag && (!readable || hasConfig)) {
+          unread.push(`wget request to messaging API ${msgHost.host} has unreadable body or recipients`);
+        }
         continue;
       }
       if (URL_RE.test(raw) || CURL_SCHEMELESS_HOST_RE.test(raw)) {
@@ -1617,10 +1656,12 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
   if (p === 'socat') {
     for (const a of args) {
       if (a.startsWith('-')) continue;
-      const m = /^(?:TCP(?:4|6)?(?:-(?:CONNECT|LISTEN))?|UDP(?:4|6)?(?:-(?:CONNECT|SENDTO|DATAGRAM|LISTEN))?|SCTP(?:4|6)?(?:-(?:CONNECT|LISTEN))?|OPENSSL(?:-CONNECT)?|SSL(?:-CONNECT)?|PROXY|SOCKS4A?|SOCKS5|IP(?:4|6)?-(?:SENDTO|DATAGRAM)):(\[[^\]]+\]|[^:,]+)(?::(\d+))?/i.exec(a);
-      if (m?.[1]) {
-        const host = m[1];
-        out.push({ program: p, kind: 'host', target: m[2] ? `${host}:${m[2]}` : stripIpv6Brackets(host) });
+      for (const seg of a.split('!!')) {
+        const m = /^(?:TCP(?:4|6)?(?:-(?:CONNECT|LISTEN))?|UDP(?:4|6)?(?:-(?:CONNECT|SENDTO|DATAGRAM|LISTEN))?|SCTP(?:4|6)?(?:-(?:CONNECT|LISTEN))?|OPENSSL(?:-CONNECT)?|SSL(?:-CONNECT)?|PROXY|SOCKS4A?|SOCKS5|IP(?:4|6)?-(?:SENDTO|DATAGRAM)):(\[[^\]]+\]|[^:,]+)(?::(\d+))?/i.exec(seg.trim());
+        if (m?.[1]) {
+          const host = m[1];
+          out.push({ program: p, kind: 'host', target: m[2] ? `${host}:${m[2]}` : stripIpv6Brackets(host) });
+        }
       }
     }
     if (hasDynamicArgWords(prog)) {

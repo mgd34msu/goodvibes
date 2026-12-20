@@ -90,7 +90,8 @@ const WorkView = lazy(() =>
   import('./components/WorkView.tsx').then((m) => ({ default: m.WorkView })),
 );
 import {
-  bootstrapLocalLoopbackSession,
+  bootstrapLocalLoopbackSessionDetailed,
+  clearLocalReauthReloadGuard,
   consumePairingFragment,
   defaultSameOriginWsUrl,
   discoverLocalDaemon,
@@ -103,6 +104,7 @@ import {
   resolveDaemonConnection,
   sendDesktopNotification,
   takePendingDeepLink,
+  triggerGuardedLocalReauthReload,
   validateDaemonWsUrl,
   type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
@@ -289,7 +291,7 @@ export interface AppSlashCommandContext {
   readonly activeSessionId?: string | undefined;
   readonly activeCwd?: string | undefined;
   readonly ensureSession: () => Promise<string | undefined>;
-  readonly setActiveSessionId: (id: string) => void;
+  readonly setActiveSessionId: (id: string, opts?: { readonly freshlyCreated?: boolean | undefined }) => void;
   readonly handleNewChat: () => Promise<void>;
   readonly navigate: (dest: Destination) => void;
   readonly openInspector: (tab: InspectorTab) => void;
@@ -352,7 +354,7 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
   }
   if (cmd === '/fork' && invokeRpc && ctx.activeSessionId) {
     const forked = await invokeRpc<SessionRecord>('session.fork', { sessionId: ctx.activeSessionId });
-    ctx.setActiveSessionId(forked.id);
+    ctx.setActiveSessionId(forked.id, { freshlyCreated: true });
     ctx.notify('Forked active session', 'success');
     return true;
   }
@@ -766,6 +768,7 @@ export function App() {
   const prevApprovalsRef = useRef<number>(0);
   const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const manualRemoteOverrideRef = useRef<boolean>(false);
+  const manualExplicitTokenRef = useRef<boolean>(false);
   const reconciledPushRef = useRef<boolean>(false);
   const deepLinkSeqRef = useRef<number>(1);
   const initialPairPendingRef = useRef<boolean>(false);
@@ -1607,9 +1610,13 @@ export function App() {
         || (!isTauriDesktop() && initialValidated.ok && initialValidated.isSameOrigin)
         || Boolean(cfg.discoveryPending);
       if (!isTauriDesktop() && !cfg.token && !cfg.blockedExternalWs && !initialPairPendingRef.current && isLoopbackBrowserOrigin() && isDefaultLocalTarget) {
-        await bootstrapLocalLoopbackSession(abortCtrl.signal);
+        const boot = await bootstrapLocalLoopbackSessionDetailed({ signal: abortCtrl.signal });
         if (isStaleBootstrap()) return;
+        if (boot.status === 'stale-nonce' && triggerGuardedLocalReauthReload()) {
+          return;
+        }
       }
+      manualExplicitTokenRef.current = Boolean(cfg.token?.trim());
       manualRemoteOverrideRef.current = !cfg.discoveryPending && !isDefaultLocalTarget;
       const savedEnvId = safeGetSessionStorage('gv_env_id')?.trim();
       const savedEnvLabel = safeGetSessionStorage('gv_env_label')?.trim();
@@ -1793,8 +1800,15 @@ export function App() {
     };
   }, [signedOut]);
 
+  useEffect(() => {
+    if (state.connection === 'connected') {
+      clearLocalReauthReloadGuard();
+    }
+  }, [state.connection]);
+
   // If the local daemon restarts while a loopback browser tab is open, its in-memory session
   // cookie expires with 401; transparently re-establish a local same-origin session and reconnect.
+  // Never override an explicit manual bearer-token login on loopback (M1).
   useEffect(() => {
     if (
       isTauriDesktop()
@@ -1802,6 +1816,7 @@ export function App() {
       || signedOut
       || pendingPair !== null
       || manualRemoteOverrideRef.current
+      || manualExplicitTokenRef.current
       || activeEnvId !== 'default'
       || activeEnvIdRef.current !== 'default'
       || state.connection !== 'disconnected'
@@ -1816,9 +1831,22 @@ export function App() {
     lastLocalReauthAttemptRef.current = now;
     const reqEpoch = hostEpochRef.current;
     let cancelled = false;
-    void bootstrapLocalLoopbackSession().then((ok) => {
-      if (!cancelled && ok && hostEpochRef.current === reqEpoch && !signedOutRef.current && !manualRemoteOverrideRef.current && activeEnvIdRef.current === 'default') {
+    void bootstrapLocalLoopbackSessionDetailed({ preferFreshNonce: true }).then((res) => {
+      if (
+        cancelled
+        || hostEpochRef.current !== reqEpoch
+        || signedOutRef.current
+        || manualRemoteOverrideRef.current
+        || manualExplicitTokenRef.current
+        || activeEnvIdRef.current !== 'default'
+      ) {
+        return;
+      }
+      if (res.ok) {
+        safeRemoveSessionStorage('gv_ws_token');
         connectClient(defaultSameOriginWsUrl(), undefined, { forceReset: true });
+      } else if (res.status === 'stale-nonce') {
+        triggerGuardedLocalReauthReload();
       }
     });
     return () => {
@@ -2110,6 +2138,13 @@ export function App() {
     });
   }, [handlePermissionModeChange, state.permissionMode]);
 
+  const selectSession = useCallback((id: string, opts?: { readonly freshlyCreated?: boolean | undefined }) => {
+    if (opts?.freshlyCreated) {
+      recentlyCreatedSessionRef.current = { id, hostEpoch: hostEpochRef.current };
+    }
+    setActiveSessionId(id);
+  }, []);
+
   const handleSlashCommand = useCallback(async (raw: string): Promise<boolean> => {
     return executeAppSlashCommand(raw, {
       client: clientRef.current,
@@ -2117,7 +2152,7 @@ export function App() {
       activeSessionId,
       activeCwd,
       ensureSession,
-      setActiveSessionId,
+      setActiveSessionId: selectSession,
       handleNewChat,
       navigate,
       openInspector,
@@ -2126,7 +2161,7 @@ export function App() {
       requestPermissionModeChange,
       notify,
     });
-  }, [activeCwd, activeSessionId, callWithStepUp, ensureSession, handleNewChat, navigate, notify, openInspector, openSettingsTab, requestAutonomyChange, requestPermissionModeChange]);
+  }, [activeCwd, activeSessionId, callWithStepUp, ensureSession, handleNewChat, navigate, notify, openInspector, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, selectSession]);
 
   // Global keyboard shortcuts (Ctrl/Cmd+K/P, Ctrl/Cmd+J, Alt+N, Ctrl/Cmd+B, Ctrl/Cmd+,, Esc, ?)
   useEffect(() => {
@@ -2284,9 +2319,13 @@ export function App() {
     setPluginPromptQueue([]);
     setState(createInitialClientState());
     clearPersistedTurnFailures();
+    const cleanToken = token.trim();
     // Keep manualRemoteOverrideRef active whenever connecting to any secondary environment
     // or any URL other than the browser's own origin (web) / auto-discovered local daemon (Tauri).
     manualRemoteOverrideRef.current = targetEnvId !== 'default' || !isDefaultLocal;
+    // Track explicit manual bearer-token logins so loopback 401 auto-reauth never silently
+    // overrides a user-submitted bearer credential with an owner loopback cookie (M1).
+    manualExplicitTokenRef.current = Boolean(cleanToken);
     safeSetSessionStorage('gv_ws_url', validated.wsUrl);
     if (targetEnvId !== 'default') {
       safeSetSessionStorage('gv_env_id', targetEnvId);
@@ -2296,9 +2335,10 @@ export function App() {
       safeRemoveSessionStorage('gv_env_id');
       safeRemoveSessionStorage('gv_env_label');
     }
-    if (token) safeSetSessionStorage('gv_ws_token', token);
-    else safeRemoveSessionStorage('gv_ws_token');
-    connectClient(validated.wsUrl, token || undefined, {
+    // Never persist raw long-lived daemon bearer tokens into plaintext sessionStorage (H5):
+    // same-origin exchanges for an HttpOnly `gv_session` cookie; cross-origin stays in client memory.
+    safeRemoveSessionStorage('gv_ws_token');
+    connectClient(validated.wsUrl, cleanToken || undefined, {
       environmentId: targetEnvId,
       ...(targetLabel ? { label: targetLabel } : {}),
       forceReset: true,
@@ -2623,6 +2663,7 @@ export function App() {
       resetUiState: () => {
         initialBootstrapAbortRef.current?.abort();
         signedOutRef.current = true;
+        manualExplicitTokenRef.current = false;
         recentlyCreatedSessionRef.current = null;
         activeEnvIdRef.current = 'default';
         setActiveEnvId('default');
@@ -3347,7 +3388,7 @@ export function App() {
               }}
               onSlashCommand={handleSlashCommand}
               onNotify={notify}
-              onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
+              onSelectSession={(id, opts) => { selectSession(id, opts); navigate('chat'); }}
               onEnsureSession={ensureSession}
               onOpenSettings={(section) => openSettingsTab(section ?? 'harnesses')}
               onOpenInspectorTab={(tab) => openInspector(tab)}

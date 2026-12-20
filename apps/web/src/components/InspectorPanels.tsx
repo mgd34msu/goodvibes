@@ -213,9 +213,14 @@ export function InspectorPanels(props: {
   // Fleet state
   const [showBgServices, setShowBgServices] = useState(false);
   const [fleetSteerById, setFleetSteerById] = useState<Record<string, string>>({});
+  const [steeringNodeIds, setSteeringNodeIds] = useState<Record<string, boolean>>({});
+  const steeringNodeIdsRef = useRef<Set<string>>(new Set());
   const [delegateTitle, setDelegateTitle] = useState('');
   const [delegatePrompt, setDelegatePrompt] = useState('');
   const [delegateDriver, setDelegateDriver] = useState<DriverId>('native');
+  const [spawningDelegate, setSpawningDelegate] = useState(false);
+  const spawningDelegateRef = useRef(false);
+  const [confirmStopFleetNode, setConfirmStopFleetNode] = useState<{ readonly nodeId: string; readonly label: string } | null>(null);
 
   // Git / Diff / Worktree / PR state
   const [gitStatus, setGitStatus] = useState<GitStatusView | null>(null);
@@ -224,10 +229,18 @@ export function InspectorPanels(props: {
   const [worktrees, setWorktrees] = useState<WorktreeView[]>([]);
   const [pullRequests, setPullRequests] = useState<PullRequestView[]>([]);
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
-  const [confirmRevertFilePath, setConfirmRevertFilePath] = useState<string | null>(null);
-  const [confirmRevertHunk, setConfirmRevertHunk] = useState<{ readonly filePath: string; readonly hunk: ParsedDiffHunk } | null>(null);
-  const [confirmRemoveWorktree, setConfirmRemoveWorktree] = useState<{ readonly path: string; readonly branch: string } | null>(null);
-  const [confirmRestoreCheckpoint, setConfirmRestoreCheckpoint] = useState<ClientRuntimeState['checkpointsBySession'][string][number] | null>(null);
+  const [confirmRevertFilePath, setConfirmRevertFilePath] = useState<{ readonly filePath: string; readonly cwd: string } | null>(null);
+  const [confirmRevertHunk, setConfirmRevertHunk] = useState<{ readonly filePath: string; readonly hunk: ParsedDiffHunk; readonly cwd: string } | null>(null);
+  const [confirmRemoveWorktree, setConfirmRemoveWorktree] = useState<{ readonly path: string; readonly branch: string; readonly cwd: string } | null>(null);
+  const [confirmRestoreCheckpoint, setConfirmRestoreCheckpoint] = useState<{ readonly checkpoint: ClientRuntimeState['checkpointsBySession'][string][number]; readonly cwd: string } | null>(null);
+  const [savingCheckpoint, setSavingCheckpoint] = useState(false);
+  const savingCheckpointRef = useRef(false);
+  const [committingGit, setCommittingGit] = useState(false);
+  const committingGitRef = useRef(false);
+  const [creatingWorktree, setCreatingWorktree] = useState(false);
+  const creatingWorktreeRef = useRef(false);
+  const [creatingPr, setCreatingPr] = useState(false);
+  const creatingPrRef = useRef(false);
   const [commentingHunkId, setCommentingHunkId] = useState<string | null>(null);
   const [hunkCommentText, setHunkCommentText] = useState('');
   const [newBranch, setNewBranch] = useState('');
@@ -245,6 +258,9 @@ export function InspectorPanels(props: {
   const ptyTabsRef = useRef<PtyTabEntry[]>(ptyTabs);
   ptyTabsRef.current = ptyTabs;
   const [activePtyId, setActivePtyId] = useState<string | null>(null);
+  const [creatingPty, setCreatingPty] = useState(false);
+  const creatingPtyRef = useRef(false);
+  const [confirmKillPty, setConfirmKillPty] = useState<{ readonly ptyId: string; readonly label: string } | null>(null);
 
   // Live Preview state
   const [selectedPreviewUrl, setSelectedPreviewUrl] = useState<string>('');
@@ -268,7 +284,15 @@ export function InspectorPanels(props: {
   const [pluginPanelError, setPluginPanelError] = useState<string | null>(null);
   const [pluginPanelLoading, setPluginPanelLoading] = useState(false);
   const [invokingPluginActionId, setInvokingPluginActionId] = useState<string | null>(null);
+  const [confirmPluginAction, setConfirmPluginAction] = useState<{
+    readonly panelId: string;
+    readonly actionId: string;
+    readonly label: string;
+  } | null>(null);
   const pluginPanelGenRef = useRef(0);
+  const activeCwdRef = useRef(activeCwd);
+  activeCwdRef.current = activeCwd;
+  const prevCwdRef = useRef(activeCwd);
 
   const gitReqGenRef = useRef(0);
 
@@ -327,8 +351,25 @@ export function InspectorPanels(props: {
       setPluginPanelError(null);
       setPluginPanelLoading(false);
       setInvokingPluginActionId(null);
+      setConfirmPluginAction(null);
       setPtyTabs([]);
       setActivePtyId(null);
+      creatingPtyRef.current = false;
+      setCreatingPty(false);
+      setConfirmKillPty(null);
+      steeringNodeIdsRef.current.clear();
+      setSteeringNodeIds({});
+      spawningDelegateRef.current = false;
+      setSpawningDelegate(false);
+      setConfirmStopFleetNode(null);
+      savingCheckpointRef.current = false;
+      setSavingCheckpoint(false);
+      committingGitRef.current = false;
+      setCommittingGit(false);
+      creatingWorktreeRef.current = false;
+      setCreatingWorktree(false);
+      creatingPrRef.current = false;
+      setCreatingPr(false);
       gitReqGenRef.current += 1;
       setGitStatus(null);
       setGitDiff('');
@@ -347,24 +388,51 @@ export function InspectorPanels(props: {
     };
   }, [client]);
 
+  // Reset workspace-scoped destructive confirmations and stale Git/PR state whenever activeCwd changes (M2).
+  useEffect(() => {
+    if (prevCwdRef.current !== activeCwd) {
+      prevCwdRef.current = activeCwd;
+      gitReqGenRef.current += 1;
+      setConfirmRevertFilePath(null);
+      setConfirmRevertHunk(null);
+      setConfirmRemoveWorktree(null);
+      setConfirmRestoreCheckpoint(null);
+      setGitStatus(null);
+      setGitDiff('');
+      setWorktrees([]);
+      setPullRequests([]);
+      setGhChecks([]);
+    }
+  }, [activeCwd]);
+
+  useEffect(() => {
+    setConfirmPluginAction(null);
+  }, [selectedPluginPanelKey]);
+
   const refreshGit = async (modeOverride?: 'head' | 'unstaged' | 'staged'): Promise<void> => {
-    if (!activeCwd) return;
+    const reqCwd = activeCwd;
+    if (!reqCwd) {
+      setGitStatus(null);
+      setGitDiff('');
+      setWorktrees([]);
+      return;
+    }
     const reqClient = client;
     const reqHostGen = panelHostGenRef.current;
     const effectiveMode = modeOverride ?? diffMode;
     const reqGen = ++gitReqGenRef.current;
     try {
       const [s, d, wt] = await Promise.all([
-        reqClient.call<GitStatusView>('git.status', { cwd: activeCwd }),
-        reqClient.call<{ diff: string }>('git.diff', { cwd: activeCwd, mode: effectiveMode }),
-        reqClient.call<{ worktrees: WorktreeView[] }>('git.worktree.list', { cwd: activeCwd }),
+        reqClient.call<GitStatusView>('git.status', { cwd: reqCwd }),
+        reqClient.call<{ diff: string }>('git.diff', { cwd: reqCwd, mode: effectiveMode }),
+        reqClient.call<{ worktrees: WorktreeView[] }>('git.worktree.list', { cwd: reqCwd }),
       ]);
-      if (reqGen !== gitReqGenRef.current || activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen) return;
+      if (reqGen !== gitReqGenRef.current || activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen || activeCwdRef.current !== reqCwd) return;
       setGitStatus(s && typeof s === 'object' ? s : null);
       setGitDiff(typeof d?.diff === 'string' ? d.diff : '');
       setWorktrees(Array.isArray(wt?.worktrees) ? wt.worktrees : []);
     } catch {
-      if (reqGen !== gitReqGenRef.current || activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen) return;
+      if (reqGen !== gitReqGenRef.current || activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen || activeCwdRef.current !== reqCwd) return;
       setGitStatus(null);
       setGitDiff('');
       setWorktrees([]);
@@ -624,25 +692,35 @@ export function InspectorPanels(props: {
   };
 
   const createPtyTab = async (): Promise<void> => {
+    if (creatingPtyRef.current) return;
     const reqClient = client;
     const reqHostGen = panelHostGenRef.current;
+    creatingPtyRef.current = true;
+    setCreatingPty(true);
     try {
       const res = await reqClient.call<{ ptyId: string; isNativePty: boolean }>('pty.create', {
         cwd: activeCwd || '.',
         cols: 100,
         rows: 28,
       });
-      if (activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen) return;
-      const next: PtyTabEntry = {
-        ptyId: res.ptyId,
-        label: `Shell ${ptyTabs.length + 1}`,
-        isNativePty: res.isNativePty,
-      };
-      setPtyTabs((prev) => [...prev, next]);
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
+      setPtyTabs((prev) => [
+        ...prev,
+        {
+          ptyId: res.ptyId,
+          label: `Shell ${prev.length + 1}`,
+          isNativePty: res.isNativePty,
+        },
+      ]);
       setActivePtyId(res.ptyId);
     } catch (err) {
-      if (activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen) return;
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
       onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      if (isCurrentHost(reqClient, reqHostGen)) {
+        creatingPtyRef.current = false;
+        setCreatingPty(false);
+      }
     }
   };
 
@@ -773,13 +851,7 @@ export function InspectorPanels(props: {
                         <button
                           type="button"
                           className="gv-btn gv-btn-danger"
-                          onClick={() => {
-                            const reqClient = client;
-                            const reqHostGen = panelHostGenRef.current;
-                            void reqClient.call('fleet.stop', { nodeId: node.id }).catch((e) => {
-                              if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(e);
-                            });
-                          }}
+                          onClick={() => setConfirmStopFleetNode({ nodeId: node.id, label: node.label })}
                         >
                           Stop
                         </button>
@@ -791,16 +863,32 @@ export function InspectorPanels(props: {
                         onSubmit={(e) => {
                           e.preventDefault();
                           const steerText = (fleetSteerById[node.id] ?? '').trim();
-                          if (!steerText) return;
+                          if (!steerText || steeringNodeIdsRef.current.has(node.id)) return;
                           const reqClient = client;
                           const reqHostGen = panelHostGenRef.current;
-                          setFleetSteerById((p) => ({ ...p, [node.id]: '' }));
+                          const targetNodeId = node.id;
+                          const targetLabel = node.label;
+                          steeringNodeIdsRef.current.add(targetNodeId);
+                          setSteeringNodeIds((p) => ({ ...p, [targetNodeId]: true }));
                           void reqClient.call('turn.steer', { sessionId: node.sessionId!, content: steerText })
                             .then(() => {
-                              if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Steered ${node.label}`, 'info');
+                              if (isCurrentHost(reqClient, reqHostGen)) {
+                                setFleetSteerById((p) => ({ ...p, [targetNodeId]: '' }));
+                                onNotify(`Steered ${targetLabel}`, 'info');
+                              }
                             })
                             .catch((err) => {
                               if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                            })
+                            .finally(() => {
+                              if (isCurrentHost(reqClient, reqHostGen)) {
+                                steeringNodeIdsRef.current.delete(targetNodeId);
+                                setSteeringNodeIds((p) => {
+                                  const next = { ...p };
+                                  delete next[targetNodeId];
+                                  return next;
+                                });
+                              }
                             });
                         }}
                       >
@@ -811,7 +899,9 @@ export function InspectorPanels(props: {
                           value={fleetSteerById[node.id] ?? ''}
                           onChange={(e) => setFleetSteerById((p) => ({ ...p, [node.id]: e.target.value }))}
                         />
-                        <button type="submit" className="gv-btn">Steer</button>
+                        <button type="submit" className="gv-btn" disabled={Boolean(steeringNodeIds[node.id]) || !(fleetSteerById[node.id] ?? '').trim()}>
+                          {steeringNodeIds[node.id] ? 'Steering…' : 'Steer'}
+                        </button>
                       </form>
                     )}
                   </div>
@@ -845,11 +935,13 @@ export function InspectorPanels(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!activeProjectId || !delegateTitle.trim() || !delegatePrompt.trim()}
+                  disabled={spawningDelegate || !activeProjectId || !delegateTitle.trim() || !delegatePrompt.trim()}
                   onClick={async () => {
-                    if (!activeProjectId) return;
+                    if (!activeProjectId || spawningDelegateRef.current) return;
                     const reqClient = client;
                     const reqHostGen = panelHostGenRef.current;
+                    spawningDelegateRef.current = true;
+                    setSpawningDelegate(true);
                     try {
                       await reqClient.call('delegate.spawn', {
                         projectId: activeProjectId,
@@ -865,10 +957,15 @@ export function InspectorPanels(props: {
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       onNotify(err instanceof Error ? err.message : String(err), 'error');
+                    } finally {
+                      if (isCurrentHost(reqClient, reqHostGen)) {
+                        spawningDelegateRef.current = false;
+                        setSpawningDelegate(false);
+                      }
                     }
                   }}
                 >
-                  Spawn Subagent
+                  {spawningDelegate ? 'Spawning…' : 'Spawn Subagent'}
                 </button>
               </div>
             </div>
@@ -889,10 +986,13 @@ export function InspectorPanels(props: {
                 <button
                   type="button"
                   className="gv-btn"
+                  disabled={savingCheckpoint || !activeSessionId || !activeCwd}
                   onClick={async () => {
-                    if (!activeSessionId || !activeCwd) return;
+                    if (!activeSessionId || !activeCwd || savingCheckpointRef.current) return;
                     const reqClient = client;
                     const reqHostGen = panelHostGenRef.current;
+                    savingCheckpointRef.current = true;
+                    setSavingCheckpoint(true);
                     try {
                       await reqClient.call('git.checkpoint.create', {
                         cwd: activeCwd,
@@ -904,10 +1004,15 @@ export function InspectorPanels(props: {
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       onNotify(err instanceof Error ? err.message : String(err), 'error');
+                    } finally {
+                      if (isCurrentHost(reqClient, reqHostGen)) {
+                        savingCheckpointRef.current = false;
+                        setSavingCheckpoint(false);
+                      }
                     }
                   }}
                 >
-                  <History size={13} /> Save Checkpoint
+                  <History size={13} /> {savingCheckpoint ? 'Saving…' : 'Save Checkpoint'}
                 </button>
                 <button type="button" className="gv-btn" onClick={() => setBranchCompareOpen(true)}>
                   <GitBranch size={13} /> Compare Branches
@@ -933,16 +1038,20 @@ export function InspectorPanels(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!commitMessage.trim() || !activeCwd}
+                  disabled={committingGit || !commitMessage.trim() || !activeCwd}
                   onClick={async () => {
+                    if (committingGitRef.current || !commitMessage.trim() || !activeCwd) return;
                     const reqClient = client;
                     const reqHostGen = panelHostGenRef.current;
+                    const reqCwd = activeCwd;
+                    committingGitRef.current = true;
+                    setCommittingGit(true);
                     try {
                       if (stageAllOnCommit) {
-                        await reqClient.call('git.stage', { cwd: activeCwd, paths: ['.'] });
+                        await reqClient.call('git.stage', { cwd: reqCwd, paths: ['.'] });
                         if (!isCurrentHost(reqClient, reqHostGen)) return;
                       }
-                      await reqClient.call('git.commit', { cwd: activeCwd, message: commitMessage.trim() });
+                      await reqClient.call('git.commit', { cwd: reqCwd, message: commitMessage.trim() });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setCommitMessage('');
                       await refreshGit();
@@ -951,10 +1060,15 @@ export function InspectorPanels(props: {
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       onNotify(err instanceof Error ? err.message : String(err), 'error');
+                    } finally {
+                      if (isCurrentHost(reqClient, reqHostGen)) {
+                        committingGitRef.current = false;
+                        setCommittingGit(false);
+                      }
                     }
                   }}
                 >
-                  <GitCommitHorizontal size={13} /> Commit
+                  <GitCommitHorizontal size={13} /> {committingGit ? 'Committing…' : 'Commit'}
                 </button>
               </div>
             </div>
@@ -1049,7 +1163,7 @@ export function InspectorPanels(props: {
                             type="button"
                             className="gv-icon-btn"
                             title="Revert file"
-                            onClick={() => setConfirmRevertFilePath(file.path)}
+                            onClick={() => activeCwd && setConfirmRevertFilePath({ filePath: file.path, cwd: activeCwd })}
                           >
                             <RotateCcw size={11} />
                           </button>
@@ -1127,7 +1241,7 @@ export function InspectorPanels(props: {
                                         type="button"
                                         className="gv-icon-btn"
                                         title="Revert this hunk"
-                                        onClick={() => setConfirmRevertHunk({ filePath: file.path, hunk })}
+                                        onClick={() => activeCwd && setConfirmRevertHunk({ filePath: file.path, hunk, cwd: activeCwd })}
                                       >
                                         <RotateCcw size={11} />
                                       </button>
@@ -1203,7 +1317,7 @@ export function InspectorPanels(props: {
                       className="gv-icon-btn"
                       title="Remove worktree"
                       aria-label={`Remove worktree ${wt.branch}`}
-                      onClick={() => setConfirmRemoveWorktree({ path: wt.path, branch: wt.branch })}
+                      onClick={() => activeCwd && setConfirmRemoveWorktree({ path: wt.path, branch: wt.branch, cwd: activeCwd })}
                     >
                       <Trash2 size={12} />
                     </button>
@@ -1221,16 +1335,20 @@ export function InspectorPanels(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
+                  disabled={creatingWorktree || !newBranch.trim() || !activeCwd}
                   onClick={async () => {
-                    if (!newBranch.trim() || !activeCwd) return;
+                    if (!newBranch.trim() || !activeCwd || creatingWorktreeRef.current) return;
                     const safe = newBranch.trim().replace(/[^a-zA-Z0-9._/-]/g, '-');
                     const reqClient = client;
                     const reqHostGen = panelHostGenRef.current;
+                    const reqCwd = activeCwd;
+                    creatingWorktreeRef.current = true;
+                    setCreatingWorktree(true);
                     try {
                       await reqClient.call('git.worktree.create', {
-                        repoRoot: activeCwd,
+                        repoRoot: reqCwd,
                         branchName: safe,
-                        worktreePath: `${activeCwd}/../wt-${safe.replace(/\//g, '-')}`,
+                        worktreePath: `${reqCwd}/../wt-${safe.replace(/\//g, '-')}`,
                       });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setNewBranch('');
@@ -1240,10 +1358,15 @@ export function InspectorPanels(props: {
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       notifyRpcErr(err);
+                    } finally {
+                      if (isCurrentHost(reqClient, reqHostGen)) {
+                        creatingWorktreeRef.current = false;
+                        setCreatingWorktree(false);
+                      }
                     }
                   }}
                 >
-                  <Plus size={13} /> Add
+                  <Plus size={13} /> {creatingWorktree ? 'Adding…' : 'Add'}
                 </button>
               </div>
             </div>
@@ -1258,7 +1381,7 @@ export function InspectorPanels(props: {
                     <button
                       type="button"
                       className="gv-btn"
-                      onClick={() => setConfirmRestoreCheckpoint(cp)}
+                      onClick={() => activeCwd && setConfirmRestoreCheckpoint({ checkpoint: cp, cwd: activeCwd })}
                     >
                       Restore
                     </button>
@@ -1333,12 +1456,15 @@ export function InspectorPanels(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!ghRepo.includes('/') || !prTitle.trim()}
+                  disabled={creatingPr || !ghRepo.includes('/') || !prTitle.trim()}
                   onClick={async () => {
+                    if (creatingPrRef.current) return;
                     const [owner, repo] = ghRepo.trim().split('/');
                     if (!owner || !repo) return;
                     const reqClient = client;
                     const reqHostGen = panelHostGenRef.current;
+                    creatingPrRef.current = true;
+                    setCreatingPr(true);
                     try {
                       await reqClient.call('github.pr.create', {
                         owner,
@@ -1356,10 +1482,15 @@ export function InspectorPanels(props: {
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       notifyRpcErr(err);
+                    } finally {
+                      if (isCurrentHost(reqClient, reqHostGen)) {
+                        creatingPrRef.current = false;
+                        setCreatingPr(false);
+                      }
                     }
                   }}
                 >
-                  Create PR
+                  {creatingPr ? 'Creating…' : 'Create PR'}
                 </button>
               </div>
               {ghChecks.length > 0 && (
@@ -1386,8 +1517,8 @@ export function InspectorPanels(props: {
         {activeTab === 'terminal' && (
           <>
             <div className="gv-row-wrap">
-              <button type="button" className="gv-btn gv-btn-accent" onClick={() => void createPtyTab()}>
-                <TerminalIcon size={13} /> New Tab
+              <button type="button" className="gv-btn gv-btn-accent" disabled={creatingPty} onClick={() => void createPtyTab()}>
+                <TerminalIcon size={13} /> {creatingPty ? 'Opening…' : 'New Tab'}
               </button>
               {ptyTabs.map((t) => (
                 <button
@@ -1410,7 +1541,10 @@ export function InspectorPanels(props: {
                   isNativePty={ptyTabs.find((t) => t.ptyId === activePtyId)?.isNativePty}
                   onNotify={onNotify}
                   onSendToChat={onSendToChat}
-                  onKill={(id) => void killPtyTab(id)}
+                  onKill={(id) => {
+                    const tab = ptyTabsRef.current.find((t) => t.ptyId === id);
+                    setConfirmKillPty({ ptyId: id, label: tab?.label ?? id });
+                  }}
                 />
               </Suspense>
             ) : (
@@ -1735,9 +1869,10 @@ export function InspectorPanels(props: {
                           {structured.actions.length > 0 && (
                             <div className="gv-row-wrap" data-plugin-panel-actions={structured.actions.length} style={{ gap: 6, paddingTop: 4 }}>
                               {structured.actions.map((act) => {
+                                const isDanger = act.style === 'danger' || act.style === 'destructive';
                                 const btnClass = act.style === 'primary' || act.style === 'accent'
                                   ? 'gv-btn gv-btn-accent'
-                                  : act.style === 'danger' || act.style === 'destructive'
+                                  : isDanger
                                     ? 'gv-btn gv-btn-danger'
                                     : 'gv-btn';
                                 const busy = invokingPluginActionId === act.id;
@@ -1748,7 +1883,17 @@ export function InspectorPanels(props: {
                                     className={btnClass}
                                     data-plugin-panel-action={act.id}
                                     disabled={invokingPluginActionId !== null}
-                                    onClick={() => void invokePluginPanelAction(qualifiedPanelId, act.id)}
+                                    onClick={() => {
+                                      if (isDanger) {
+                                        setConfirmPluginAction({
+                                          panelId: qualifiedPanelId,
+                                          actionId: act.id,
+                                          label: act.label,
+                                        });
+                                      } else {
+                                        void invokePluginPanelAction(qualifiedPanelId, act.id);
+                                      }
+                                    }}
                                   >
                                     {busy ? `${act.label}…` : act.label}
                                   </button>
@@ -1774,22 +1919,22 @@ export function InspectorPanels(props: {
       <ConfirmDialog
         open={confirmRevertFilePath !== null}
         title="Revert File Changes"
-        message={`Discard all unstaged working-tree edits in "${confirmRevertFilePath ?? ''}" and restore from HEAD?`}
+        message={`Discard all unstaged working-tree edits in "${confirmRevertFilePath?.filePath ?? ''}" and restore from HEAD?`}
         confirmLabel="Revert File"
         danger
         onCancel={() => setConfirmRevertFilePath(null)}
         onConfirm={async () => {
-          const filePath = confirmRevertFilePath;
+          const pending = confirmRevertFilePath;
           setConfirmRevertFilePath(null);
-          if (!filePath) return;
+          if (!pending || pending.cwd !== activeCwdRef.current) return;
           const reqClient = client;
           const reqHostGen = panelHostGenRef.current;
           try {
-            await reqClient.call('git.revertFile', { cwd: activeCwd, filePath });
+            await reqClient.call('git.revertFile', { cwd: pending.cwd, filePath: pending.filePath });
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             await refreshGit();
             if (!isCurrentHost(reqClient, reqHostGen)) return;
-            onNotify(`Reverted ${filePath}`, 'info');
+            onNotify(`Reverted ${pending.filePath}`, 'info');
           } catch (err) {
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             notifyRpcErr(err);
@@ -1807,11 +1952,11 @@ export function InspectorPanels(props: {
         onConfirm={async () => {
           const pending = confirmRevertHunk;
           setConfirmRevertHunk(null);
-          if (!pending) return;
+          if (!pending || pending.cwd !== activeCwdRef.current) return;
           const reqClient = client;
           const reqHostGen = panelHostGenRef.current;
           try {
-            await reqClient.call('git.revertHunk', { cwd: activeCwd, patch: pending.hunk.patch });
+            await reqClient.call('git.revertHunk', { cwd: pending.cwd, patch: pending.hunk.patch });
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             await refreshGit();
             if (!isCurrentHost(reqClient, reqHostGen)) return;
@@ -1832,11 +1977,11 @@ export function InspectorPanels(props: {
         onConfirm={async () => {
           const target = confirmRemoveWorktree;
           setConfirmRemoveWorktree(null);
-          if (!target) return;
+          if (!target || target.cwd !== activeCwdRef.current) return;
           const reqClient = client;
           const reqHostGen = panelHostGenRef.current;
           try {
-            await reqClient.call('git.worktree.remove', { repoRoot: activeCwd, worktreePath: target.path });
+            await reqClient.call('git.worktree.remove', { repoRoot: target.cwd, worktreePath: target.path });
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             await refreshGit();
             if (!isCurrentHost(reqClient, reqHostGen)) return;
@@ -1851,26 +1996,73 @@ export function InspectorPanels(props: {
       <ConfirmDialog
         open={confirmRestoreCheckpoint !== null}
         title="Restore Hidden Checkpoint?"
-        message={`Hard-restore working tree to checkpoint "${confirmRestoreCheckpoint?.label ?? ''}" (${confirmRestoreCheckpoint?.commitSha.slice(0, 8) ?? ''})? Unsaved working-tree changes will be overwritten.`}
+        message={`Hard-restore working tree to checkpoint "${confirmRestoreCheckpoint?.checkpoint.label ?? ''}" (${confirmRestoreCheckpoint?.checkpoint.commitSha.slice(0, 8) ?? ''})? Unsaved working-tree changes will be overwritten.`}
         confirmLabel="Restore Checkpoint"
         danger
         onCancel={() => setConfirmRestoreCheckpoint(null)}
         onConfirm={async () => {
-          const cp = confirmRestoreCheckpoint;
+          const pending = confirmRestoreCheckpoint;
           setConfirmRestoreCheckpoint(null);
-          if (!cp) return;
+          if (!pending || pending.cwd !== activeCwdRef.current) return;
           const reqClient = client;
           const reqHostGen = panelHostGenRef.current;
           try {
-            await reqClient.call('git.checkpoint.restore', { cwd: activeCwd, checkpoint: cp });
+            await reqClient.call('git.checkpoint.restore', { cwd: pending.cwd, checkpoint: pending.checkpoint });
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             await refreshGit();
             if (!isCurrentHost(reqClient, reqHostGen)) return;
-            onNotify(`Restored checkpoint ${cp.commitSha.slice(0, 8)}`, 'success');
+            onNotify(`Restored checkpoint ${pending.checkpoint.commitSha.slice(0, 8)}`, 'success');
           } catch (err) {
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             notifyRpcErr(err);
           }
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmKillPty !== null}
+        title="Kill Terminal Session?"
+        message={`Terminate terminal "${confirmKillPty?.label ?? ''}"? Any running process inside this PTY session will be terminated.`}
+        confirmLabel="Kill Terminal"
+        danger
+        onCancel={() => setConfirmKillPty(null)}
+        onConfirm={() => {
+          const target = confirmKillPty;
+          setConfirmKillPty(null);
+          if (target) void killPtyTab(target.ptyId);
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmStopFleetNode !== null}
+        title="Stop Fleet Agent?"
+        message={`Stop running agent "${confirmStopFleetNode?.label ?? ''}"? In-flight work in this subagent will be interrupted.`}
+        confirmLabel="Stop Agent"
+        danger
+        onCancel={() => setConfirmStopFleetNode(null)}
+        onConfirm={() => {
+          const target = confirmStopFleetNode;
+          setConfirmStopFleetNode(null);
+          if (!target) return;
+          const reqClient = client;
+          const reqHostGen = panelHostGenRef.current;
+          void reqClient.call('fleet.stop', { nodeId: target.nodeId }).catch((e) => {
+            if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(e);
+          });
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmPluginAction !== null}
+        title="Run Destructive Plugin Action?"
+        message={`Execute destructive plugin action "${confirmPluginAction?.label ?? ''}" in panel "${confirmPluginAction?.panelId ?? ''}"?`}
+        confirmLabel={confirmPluginAction?.label ?? 'Run Action'}
+        danger
+        onCancel={() => setConfirmPluginAction(null)}
+        onConfirm={() => {
+          const target = confirmPluginAction;
+          setConfirmPluginAction(null);
+          if (target) void invokePluginPanelAction(target.panelId, target.actionId);
         }}
       />
 

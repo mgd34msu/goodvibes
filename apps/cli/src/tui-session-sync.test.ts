@@ -622,18 +622,15 @@ describe('tui session sync', () => {
     expect(getDisplayWidth(msgRow)).toBeLessThanOrEqual(36);
     // Lifelines must stay at exact fixed columns (3 vertical bars for 3 participants)
     expect((lifelineRow.match(/│/g) ?? []).length).toBe(3);
-    // Combining mark was skipped cleanly without corrupting display width or injecting combining marks
-    expect(headerRow).not.toContain('\u0301');
-    expect(msgRow).not.toContain('\u0301');
-    // Verify the final participant badge ends cleanly at the right edge (no shifted columns from orphan '')
+    // Combining marks attach to their base cell cleanly without widening or corrupting column alignment
     expect(headerRow.trimEnd().endsWith(']')).toBe(true);
-    // Direct proof of lead-cell overwrite (`w === 1` onto wide glyph `[ch, '']`) and zero-width combining mark skipping:
+    // Direct proof of lead-cell overwrite (`w === 1` onto wide glyph `[ch, '']`) and zero-width combining mark attachment:
     const buf = new Array<string>(10).fill(' ');
     placeDisplayText(buf, 2, '東京'); // [2]='東', [3]='', [4]='京', [5]=''
     expect(buf).toEqual([' ', ' ', '東', '', '京', '', ' ', ' ', ' ', ' ']);
     // Overwrite lead cell col 4 ('京') with narrow 'X' + combining acute '\u0301': col 5 MUST be repaired from '' to ' '
     placeDisplayText(buf, 4, 'X\u0301');
-    expect(buf).toEqual([' ', ' ', '東', '', 'X', ' ', ' ', ' ', ' ', ' ']);
+    expect(buf).toEqual([' ', ' ', '東', '', 'X\u0301', ' ', ' ', ' ', ' ', ' ']);
     expect(getDisplayWidth(buf.join(''))).toBe(10);
   });
 

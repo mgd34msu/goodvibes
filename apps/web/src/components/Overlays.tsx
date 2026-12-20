@@ -1,5 +1,6 @@
 import { Component, Suspense, lazy, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from 'react';
 import { Camera, KeyRound, Keyboard, Play, Radio, Search, ShieldCheck, X } from 'lucide-react';
+import { renderInModalPortal, useModalPortalTarget } from '../lib/modal-portal.ts';
 import {
   parseRelayPairingPayload,
   relayBase64UrlDecode,
@@ -7,13 +8,14 @@ import {
   type ParsedRelayPairingPayload,
 } from '@goodvibes/client-runtime';
 import {
-  bootstrapLocalLoopbackSession,
+  bootstrapLocalLoopbackSessionDetailed,
   defaultSameOriginWsUrl,
   discoverLocalDaemon,
   isLoopbackBrowserOrigin,
   isTauriDesktop,
   parseSafeDaemonUrl,
   startLocalDaemon,
+  triggerGuardedLocalReauthReload,
   validateDaemonWsUrl,
 } from '../lib/desktop-bridge.ts';
 import { savePushDeviceId } from '../lib/push-client.ts';
@@ -41,6 +43,8 @@ export {
 const PairingQrScanner = lazy(() =>
   import('./PairingQrScanner.tsx').then((m) => ({ default: m.PairingQrScanner })),
 );
+
+export { useModalPortalTarget };
 
 export interface ToastItem {
   readonly id: string;
@@ -103,6 +107,7 @@ export function CommandPalette(props: {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const [searchResults, setSearchResults] = useState<Array<{ sessionId: string; title: string; snippet: string }>>([]);
+  const portalTarget = useModalPortalTarget();
 
   useEffect(() => {
     if (!props.open) {
@@ -192,9 +197,9 @@ export function CommandPalette(props: {
     }
   };
 
-  return (
+  const modal = (
     <div className="gv-modal-backdrop" onClick={props.onClose}>
-      <div className="gv-modal gv-palette" role="dialog" aria-label="Command Palette" onClick={(e) => e.stopPropagation()}>
+      <div className="gv-modal gv-palette" role="dialog" aria-modal="true" aria-label="Command Palette" onClick={(e) => e.stopPropagation()}>
         <div className="gv-palette-input-row">
           <Search size={16} />
           <input
@@ -267,9 +272,11 @@ export function CommandPalette(props: {
       </div>
     </div>
   );
+  return renderInModalPortal(modal, portalTarget);
 }
 
 export function ShortcutsModal(props: { readonly open: boolean; readonly onClose: () => void }) {
+  const portalTarget = useModalPortalTarget();
   if (!props.open) return null;
   const rows = [
     ['Ctrl/Cmd + K / P', 'Open Command Palette & Cross-Session Search'],
@@ -285,9 +292,9 @@ export function ShortcutsModal(props: { readonly open: boolean; readonly onClose
     ['Esc', 'Dismiss modal or Stop active turn'],
     ['?', 'Toggle Keyboard Shortcuts Cheatsheet'],
   ];
-  return (
+  const modal = (
     <div className="gv-modal-backdrop" onClick={props.onClose}>
-      <div className="gv-modal" role="dialog" aria-label="Keyboard Shortcuts" onClick={(e) => e.stopPropagation()}>
+      <div className="gv-modal" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts" onClick={(e) => e.stopPropagation()}>
         <div className="gv-row-between">
           <h3><Keyboard size={16} /> Keyboard Shortcuts</h3>
           <button type="button" className="gv-icon-btn" onClick={props.onClose}><X size={16} /></button>
@@ -303,6 +310,7 @@ export function ShortcutsModal(props: { readonly open: boolean; readonly onClose
       </div>
     </div>
   );
+  return renderInModalPortal(modal, portalTarget);
 }
 
 function defaultBrowserWsUrl(initialDaemonUrl?: string): string {
@@ -390,6 +398,7 @@ export function StepUpVerificationModal(props: {
   const [verifyError, setVerifyError] = useState<string | null>(null);
   const [overrideChallenge, setOverrideChallenge] = useState<StepUpChallengeData | null | undefined>(undefined);
   const promptGenRef = useRef(0);
+  const portalTarget = useModalPortalTarget();
 
   const promptIdentityKey = props.prompt
     ? [
@@ -459,11 +468,12 @@ export function StepUpVerificationModal(props: {
     }
   };
 
-  return (
-    <div className="gv-modal-backdrop" onClick={props.onCancel}>
+  const modal = (
+    <div className="gv-modal-backdrop gv-modal-layer-stepup" onClick={props.onCancel}>
       <div
         className="gv-modal"
         role="dialog"
+        aria-modal="true"
         aria-label="Passkey Step-Up Verification"
         style={{ maxWidth: 460, padding: 18 }}
         onClick={(e) => e.stopPropagation()}
@@ -516,6 +526,7 @@ export function StepUpVerificationModal(props: {
       </div>
     </div>
   );
+  return renderInModalPortal(modal, portalTarget);
 }
 
 export function ConnectionGate(props: {
@@ -850,11 +861,16 @@ export function ConnectionGate(props: {
                 setConnectBusy(true);
                 setBootStatus('Connecting...');
                 try {
-                  const ok = await bootstrapLocalLoopbackSession();
+                  const res = await bootstrapLocalLoopbackSessionDetailed({ preferFreshNonce: true });
                   if (!mountedRef.current || userConnectGenRef.current !== attemptGen) return;
-                  if (ok) {
+                  if (res.ok) {
                     setBootStatus('');
                     props.onReconnect(defaultBrowserWsUrl(), '');
+                  } else if (res.status === 'stale-nonce') {
+                    setBootStatus('Refreshing local session…');
+                    if (!triggerGuardedLocalReauthReload({ force: true })) {
+                      setBootStatus('Local daemon restarted — reload this page to refresh your local session.');
+                    }
                   } else {
                     setBootStatus('Could not reach local daemon — make sure goodvibes daemon is running');
                   }
@@ -1085,6 +1101,7 @@ export function ConfirmDialog(props: {
   readonly onConfirm: () => void;
   readonly onCancel: () => void;
 }) {
+  const portalTarget = useModalPortalTarget();
   useEffect(() => {
     if (!props.open) return;
     const onKey = (e: KeyboardEvent): void => {
@@ -1099,9 +1116,9 @@ export function ConfirmDialog(props: {
   }, [props.open, props.onCancel]);
 
   if (!props.open) return null;
-  return (
-    <div className="gv-modal-backdrop" onClick={props.onCancel}>
-      <div className="gv-modal" role="alertdialog" aria-label={props.title} style={{ maxWidth: 420, padding: 18 }} onClick={(e) => e.stopPropagation()}>
+  const modal = (
+    <div className="gv-modal-backdrop gv-modal-layer-confirm" onClick={props.onCancel}>
+      <div className="gv-modal" role="alertdialog" aria-modal="true" aria-label={props.title} style={{ maxWidth: 420, padding: 18 }} onClick={(e) => e.stopPropagation()}>
         <div className="gv-row-between" style={{ marginBottom: 8 }}>
           <strong>{props.title}</strong>
           <button type="button" className="gv-icon-btn" onClick={props.onCancel}><X size={15} /></button>
@@ -1121,6 +1138,7 @@ export function ConfirmDialog(props: {
       </div>
     </div>
   );
+  return renderInModalPortal(modal, portalTarget);
 }
 
 export interface PluginPromptItem {
@@ -1142,6 +1160,7 @@ export function PluginPromptModal(props: {
   const [inputValue, setInputValue] = useState('');
   const [selectedChoice, setSelectedChoice] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const portalTarget = useModalPortalTarget();
   const submittingRef = useRef(false);
   const activePromptIdRef = useRef<string | null>(props.prompt?.promptId ?? null);
   const mountedRef = useRef(true);
@@ -1208,11 +1227,12 @@ export function PluginPromptModal(props: {
     await submitForPrompt(active.promptId, value, cancelled);
   };
 
-  return (
+  const modal = (
     <div className="gv-modal-backdrop" onClick={() => void submit(undefined, true)}>
       <div
         className="gv-modal"
         role="dialog"
+        aria-modal="true"
         aria-label={`Plugin prompt from ${active.pluginId}`}
         style={{ maxWidth: 460, padding: 18 }}
         onClick={(e) => e.stopPropagation()}
@@ -1304,6 +1324,7 @@ export function PluginPromptModal(props: {
       </div>
     </div>
   );
+  return renderInModalPortal(modal, portalTarget);
 }
 
 export class ErrorBoundary extends Component<{ readonly children: ReactNode }, { error: Error | null }> {

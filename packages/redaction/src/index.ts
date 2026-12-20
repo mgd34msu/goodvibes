@@ -53,6 +53,58 @@ const URL_CREDENTIALS_RE = /\b(https?|wss?|ftp|sftp|imap|imaps|smtp|smtps|postgr
 const URL_SINGLE_USERINFO_RE = /\b(https?|wss?|ftp|sftp|imap|imaps|smtp|smtps|postgres|postgresql|mysql|redis|rediss|mongodb(?:\+srv)?|amqps?|socks5h?|ldaps?|ssh|nats):\/\/([^:@/\s?#\\]{8,})@(?=[^@\s/?#\\])/gi;
 const COOKIE_HEADER_RE = /\b((?:set-)?cookie\s*:\s*)([^\r\n]+)/gi;
 const AUTH_HEADER_RE = /\b((?:proxy-)?authorization\s*:\s*)([^\r\n]+)/gi;
+const INLINE_ASSIGN_PREFIX_RE =
+  /(?:["'])?(?:[A-Za-z0-9_-]{0,48}[_-])?(?:api[_-]?key|password|passwd|passphrase|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key|signing[_-]?key|(?:set[_-])?cookie|(?:proxy[_-])?authorization|credentials?|secret|token)\b(?:["'])?\s*[:=]\s*/gi;
+const INLINE_CVV_DELIM_RE =
+  /((?:["'])?(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{0,48}[_-])?(?:cvv2?|cvc2?|csc|security[\s_-]?code|card[\s_-]?code)\b(?:["'])?\s*[:=]\s*)(?:"\d{3,4}"|'\d{3,4}'|\d{3,4}(?!\d))/gi;
+const INLINE_CVV_CAMEL_RE =
+  /((?:["'])?(?<![A-Za-z0-9])(?:[a-z][a-z0-9]{0,24}|[A-Z][a-z][a-z0-9]{0,23})(?:[A-Z][a-z][a-z0-9]{0,15}){0,3}(?:Cvv2?|CVV2?|Cvc2?|CVC2?|Csc|CSC|SecurityCode|CardCode)\b(?:["'])?\s*[:=]\s*)(?:"\d{3,4}"|'\d{3,4}'|\d{3,4}(?!\d))/g;
+const PAYMENT_CARD_RE = /(?<!\d)\d(?:[\s-]{0,3}\d){12,18}(?!\d)/g;
+
+interface RedactionSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly replacement: string;
+  readonly priority: number;
+  readonly quotePrefix?: '"' | "'" | undefined;
+}
+
+interface Interval {
+  readonly start: number;
+  readonly end: number;
+}
+
+function mergeSpanIntervals(spans: readonly RedactionSpan[]): readonly Interval[] {
+  if (spans.length === 0) return [];
+  const sorted = [...spans].sort((a, b) => a.start - b.start || a.end - b.end);
+  const out: Interval[] = [];
+  for (const s of sorted) {
+    const prev = out[out.length - 1];
+    if (!prev || s.start > prev.end) {
+      out.push({ start: s.start, end: s.end });
+    } else if (s.end > prev.end) {
+      out[out.length - 1] = { start: prev.start, end: s.end };
+    }
+  }
+  return out;
+}
+
+function overlapsMergedIntervals(start: number, end: number, intervals: readonly Interval[]): boolean {
+  let lo = 0;
+  let hi = intervals.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const iv = intervals[mid]!;
+    if (iv.end <= start) {
+      lo = mid + 1;
+    } else if (iv.start >= end) {
+      hi = mid - 1;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
 
 /** Maximum lookback window needed for TRAILING_CREDENTIAL_KEY_* / TRAILING_AUTH_SCHEME_RE (max match length <= 95). */
 const MAX_CRED_KEY_LOOKBACK = 128;
@@ -264,10 +316,13 @@ function matchTrailingAuthSchemeInSlice(
   return { key: m[0], index: winStart + m.index };
 }
 
-function redactAuthSchemeRuns(text: string, schemeRe: RegExp, minLength = 8): string {
+function collectAuthSchemeSpans(
+  text: string,
+  schemeRe: RegExp,
+  minLength: number,
+  outSpans: RedactionSpan[],
+): void {
   schemeRe.lastIndex = 0;
-  let out = '';
-  let lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = schemeRe.exec(text)) !== null) {
     const full = match[0];
@@ -347,20 +402,16 @@ function redactAuthSchemeRuns(text: string, schemeRe: RegExp, minLength = 8): st
       // rewind before that keyword so subsequent scheme/header/assignment redactors redact the adjacent credential cleanly!
       const rewindPos = start + prefix.length + trailing.index;
       const beforeTrailing = token.slice(0, trailing.index);
-      const maskedHead = beforeTrailing.length >= minLength && !isPlainEnglishWord(beforeTrailing) && !isPlainWordAssignment(beforeTrailing)
-        ? `${prefix}[REDACTED_TOKEN]`
-        : text.slice(start, rewindPos);
-      out += text.slice(lastIndex, start) + maskedHead;
-      lastIndex = rewindPos;
+      if (beforeTrailing.length >= minLength && !isPlainEnglishWord(beforeTrailing) && !isPlainWordAssignment(beforeTrailing)) {
+        outSpans.push({ start: start + prefix.length, end: rewindPos, replacement: '[REDACTED_TOKEN]', priority: 30 });
+      }
       schemeRe.lastIndex = rewindPos;
       continue;
     }
     if (token.length >= minLength && !isPlainEnglishWord(token) && !isPlainWordAssignment(token)) {
-      out += text.slice(lastIndex, start) + `${prefix}[REDACTED_TOKEN]`;
-      lastIndex = end;
+      outSpans.push({ start: start + prefix.length, end, replacement: '[REDACTED_TOKEN]', priority: 30 });
     }
   }
-  return lastIndex === 0 ? text : out + text.slice(lastIndex);
 }
 
 const SECRET_KEY_TOKENS: ReadonlySet<string> = new Set([
@@ -472,11 +523,122 @@ function matchesPaymentCardIin(digits: string): boolean {
   return false;
 }
 
-function redactPaymentCards(text: string): string {
-  return text.replace(/(?<!\d)\d(?:[\s-]{0,3}\d){12,18}(?!\d)/g, (match) => {
-    const digits = match.replace(/[\s-]/g, '');
-    return matchesPaymentCardIin(digits) && luhnValid(digits) ? '[REDACTED_CARD]' : match;
-  });
+function collectPaymentCardSpans(text: string, outSpans: RedactionSpan[]): void {
+  PAYMENT_CARD_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = PAYMENT_CARD_RE.exec(text)) !== null) {
+    const raw = match[0];
+    const digits = raw.replace(/[\s-]/g, '');
+    if (matchesPaymentCardIin(digits) && luhnValid(digits)) {
+      outSpans.push({
+        start: match.index,
+        end: match.index + raw.length,
+        replacement: '[REDACTED_CARD]',
+        priority: 80,
+      });
+    }
+  }
+}
+
+function collectInlineAssignmentSpans(
+  text: string,
+  preKeyIntervals: readonly Interval[],
+  outSpans: RedactionSpan[],
+): void {
+  INLINE_ASSIGN_PREFIX_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = INLINE_ASSIGN_PREFIX_RE.exec(text)) !== null) {
+    const keyStart = match.index;
+    const valStart = keyStart + match[0].length;
+    if (valStart >= text.length) break;
+    if (overlapsMergedIntervals(keyStart, valStart, preKeyIntervals)) continue;
+
+    const firstCh = text[valStart]!;
+    if (firstCh === '"' || firstCh === "'") {
+      // Linear O(N) scan with no length cap: handles arbitrarily large multiline quoted values
+      // and redacts through EOF when a multiline quoted credential is truncated without a closing quote.
+      let i = valStart + 1;
+      let closed = false;
+      while (i < text.length) {
+        const ch = text[i]!;
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === firstCh) {
+          closed = true;
+          outSpans.push({
+            start: valStart,
+            end: i + 1,
+            replacement: firstCh === '"' ? '"[REDACTED]"' : "'[REDACTED]'",
+            priority: 60,
+            quotePrefix: firstCh,
+          });
+          INLINE_ASSIGN_PREFIX_RE.lastIndex = i + 1;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        outSpans.push({
+          start: valStart,
+          end: text.length,
+          replacement: firstCh === '"' ? '"[REDACTED]' : "'[REDACTED]",
+          priority: 60,
+          quotePrefix: firstCh,
+        });
+        INLINE_ASSIGN_PREFIX_RE.lastIndex = text.length;
+        break;
+      }
+      continue;
+    }
+
+    let i = valStart;
+    if (firstCh === '[') {
+      const redactedPrefix = /^\[REDACTED(?:_[A-Z0-9_]+)*\]/.exec(text.slice(valStart, valStart + 64));
+      if (redactedPrefix) {
+        const afterPrefix = valStart + redactedPrefix[0].length;
+        const nextCh = afterPrefix < text.length ? text[afterPrefix]! : undefined;
+        if (
+          nextCh === undefined
+          || /\s/.test(nextCh)
+          || nextCh === ','
+          || nextCh === ';'
+          || nextCh === '}'
+          || nextCh === ']'
+        ) {
+          // Already a standalone `[REDACTED...]` placeholder: leave untouched so re-redaction is idempotent
+          // and never leaves an orphaned trailing `]`.
+          INLINE_ASSIGN_PREFIX_RE.lastIndex = afterPrefix;
+          continue;
+        }
+        // Value continues past a `[REDACTED...]` prefix (e.g. `api_key=[REDACTED]realSecret`):
+        // skip past its closing `]` and redact the full unquoted token.
+        i = afterPrefix;
+      }
+    }
+    while (i < text.length) {
+      const ch = text[i]!;
+      if (ch === '[') {
+        const nestedRedacted = /^\[REDACTED(?:_[A-Z0-9_]+)*\]/.exec(text.slice(i, i + 64));
+        if (nestedRedacted) {
+          i += nestedRedacted[0].length;
+          continue;
+        }
+      }
+      if (/\s/.test(ch) || ch === ',' || ch === ';' || ch === '}' || ch === ']') break;
+      i += 1;
+    }
+    if (i > valStart) {
+      outSpans.push({
+        start: valStart,
+        end: i,
+        replacement: '[REDACTED]',
+        priority: 60,
+      });
+      INLINE_ASSIGN_PREFIX_RE.lastIndex = i;
+    }
+  }
 }
 
 function isPlainEnglishWord(token: string): boolean {
@@ -500,48 +662,178 @@ function shouldRedactSingleUrlUserinfo(scheme: string, userinfo: string): boolea
 
 function redactLocalTextCore(text: string, secretValues: readonly string[]): string {
   if (text.length === 0) return text;
-  let out = text;
+  // Compute exact-secret spans AND all pattern-redactor spans against the ORIGINAL `text`,
+  // then merge overlapping/contained spans in a single pass so short exact secrets (e.g. "test",
+  // "pass", "http", "3782") can NEVER splice `[REDACTED]` into the middle of tokens, keywords,
+  // URL schemes, or payment cards and defeat downstream pattern redactors.
+  const exactSpans: RedactionSpan[] = [];
   if (secretValues.length > 0) {
-    const sortedSecrets = [...secretValues].filter((s) => s.length >= 4).sort((a, b) => b.length - a.length);
+    const seenSecrets = new Set<string>();
+    const sortedSecrets = [...secretValues]
+      .filter((s) => s.length >= 4 && !seenSecrets.has(s) && (seenSecrets.add(s), true))
+      .sort((a, b) => b.length - a.length);
     for (const secret of sortedSecrets) {
-      out = out.split(secret).join('[REDACTED]');
+      let pos = 0;
+      while (pos < text.length) {
+        const idx = text.indexOf(secret, pos);
+        if (idx === -1) break;
+        exactSpans.push({ start: idx, end: idx + secret.length, replacement: '[REDACTED]', priority: 10 });
+        pos = idx + secret.length;
+      }
     }
   }
-  // Mask embedded URL passwords (`user:pass@`) and single-token URL credentials (`<pat>@`) while preserving scheme/host
-  out = out.replace(URL_CREDENTIALS_RE, (_full, scheme: string, user: string) => `${scheme}://${user}:[REDACTED]@`);
-  out = out.replace(URL_SINGLE_USERINFO_RE, (full, scheme: string, userinfo: string) => (
-    shouldRedactSingleUrlUserinfo(scheme, userinfo) ? `${scheme}://[REDACTED]@` : full
-  ));
-  for (const { pattern, replacement } of ISSUER_PATTERNS) {
-    out = out.replace(pattern, () => replacement);
+
+  const patternSpans: RedactionSpan[] = [];
+  // 1. Embedded URL passwords (`user:pass@`) and single-token URL credentials (`<pat>@`)
+  URL_CREDENTIALS_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = URL_CREDENTIALS_RE.exec(text)) !== null) {
+    const scheme = match[1]!;
+    const user = match[2]!;
+    const passStart = match.index + scheme.length + 3 + user.length + 1;
+    const passEnd = match.index + match[0].length - 1;
+    if (passEnd > passStart) {
+      patternSpans.push({ start: passStart, end: passEnd, replacement: '[REDACTED]', priority: 20 });
+    }
   }
-  out = redactAuthSchemeRuns(out, BEARER_SCAN_RE, 8);
-  out = redactAuthSchemeRuns(out, BASIC_SCAN_RE, 4);
-  out = out.replace(AUTH_HEADER_RE, (_full, prefix: string) => `${prefix}[REDACTED_AUTH]`);
-  out = out.replace(COOKIE_HEADER_RE, (_full, prefix: string) => `${prefix}[REDACTED_COOKIE]`);
-  // Explicit credential-named inline assignments (supports prefixed keys like OPENAI_API_KEY=, database_password=, x-auth-token:, JSON "cookie"/"authorization"/"credentials":, multiline closed quotes, escaped & truncated quotes)
-  out = out.replace(
-    /((?:["'])?(?:[A-Za-z0-9_-]{0,48}[_-])?(?:api[_-]?key|password|passwd|passphrase|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key|signing[_-]?key|(?:set[_-])?cookie|(?:proxy[_-])?authorization|credentials?|secret|token)\b(?:["'])?\s*[:=]\s*)(\[REDACTED(?:_[A-Z]+)*\][^\s,;}\]]*|"(?:\\[\s\S]|[^"\\]){0,8192}"|'(?:\\[\s\S]|[^'\\]){0,8192}'|"(?:\\.|[^"\\\r\n])*\\?|'(?:\\.|[^'\\\r\n])*\\?|[^\s,;}\]]+)/gi,
-    (_full, prefix: string, val: string) => {
-      if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) return `${prefix}"[REDACTED]"`;
-      if (val.startsWith("'") && val.endsWith("'") && val.length >= 2) return `${prefix}'[REDACTED]'`;
-      if (val.startsWith('"')) return `${prefix}"[REDACTED]`;
-      if (val.startsWith("'")) return `${prefix}'[REDACTED]`;
-      return `${prefix}[REDACTED]`;
-    },
-  );
-  // Inline payment card security codes (CVV/CVC/CSC/security code):
-  // Pass 1: case-insensitive standalone or delimiter-prefixed (e.g. `cvv=123`, `card_cvv=123`, `card-cvc2: "4567"`)
-  out = out.replace(
-    /((?:["'])?(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{0,48}[_-])?(?:cvv2?|cvc2?|csc|security[\s_-]?code|card[\s_-]?code)\b(?:["'])?\s*[:=]\s*)(?:"\d{3,4}"|'\d{3,4}'|\d{3,4}(?!\d))/gi,
-    '$1[REDACTED_CVV]',
-  );
-  // Pass 2: case-sensitive camelCase & PascalCase (e.g. `cardCvv=123`, `CardCvv=123`, `my_cardCvv=123`, `card2Cvv=123`, `PaymentCardCvc=456`, `CardSecurityCode=789`; keeps ALLCAPS `DISCCSC`/`V2CSC` excluded)
-  out = out.replace(
-    /((?:["'])?(?<![A-Za-z0-9])(?:[a-z][a-z0-9]{0,24}|[A-Z][a-z][a-z0-9]{0,23})(?:[A-Z][a-z][a-z0-9]{0,15}){0,3}(?:Cvv2?|CVV2?|Cvc2?|CVC2?|Csc|CSC|SecurityCode|CardCode)\b(?:["'])?\s*[:=]\s*)(?:"\d{3,4}"|'\d{3,4}'|\d{3,4}(?!\d))/g,
-    '$1[REDACTED_CVV]',
-  );
-  out = redactPaymentCards(out);
+  URL_SINGLE_USERINFO_RE.lastIndex = 0;
+  while ((match = URL_SINGLE_USERINFO_RE.exec(text)) !== null) {
+    const scheme = match[1]!;
+    const userinfo = match[2]!;
+    if (shouldRedactSingleUrlUserinfo(scheme, userinfo)) {
+      const userStart = match.index + scheme.length + 3;
+      const userEnd = match.index + match[0].length - 1;
+      if (userEnd > userStart) {
+        patternSpans.push({ start: userStart, end: userEnd, replacement: '[REDACTED]', priority: 20 });
+      }
+    }
+  }
+
+  // 2. Issuer-prefixed credentials, PEM private keys, and JWTs
+  for (const { pattern, replacement } of ISSUER_PATTERNS) {
+    pattern.lastIndex = 0;
+    while ((match = pattern.exec(text)) !== null) {
+      patternSpans.push({
+        start: match.index,
+        end: match.index + match[0].length,
+        replacement,
+        priority: 40,
+      });
+    }
+  }
+
+  // 3. Bearer / Basic auth scheme runs
+  collectAuthSchemeSpans(text, BEARER_SCAN_RE, 8, patternSpans);
+  collectAuthSchemeSpans(text, BASIC_SCAN_RE, 4, patternSpans);
+
+  // Snapshot pattern value intervals before key-based redactors so a token consumed by an
+  // earlier pattern (e.g. `Bearer a1b2c3d4_token: invalid`) is not re-parsed as a credential key.
+  const preKeyIntervals = mergeSpanIntervals(patternSpans);
+
+  // 4. Authorization / Cookie headers
+  AUTH_HEADER_RE.lastIndex = 0;
+  while ((match = AUTH_HEADER_RE.exec(text)) !== null) {
+    const prefix = match[1]!;
+    const keyStart = match.index;
+    const valStart = keyStart + prefix.length;
+    if (!overlapsMergedIntervals(keyStart, valStart, preKeyIntervals)) {
+      patternSpans.push({
+        start: valStart,
+        end: keyStart + match[0].length,
+        replacement: '[REDACTED_AUTH]',
+        priority: 50,
+      });
+    }
+  }
+  COOKIE_HEADER_RE.lastIndex = 0;
+  while ((match = COOKIE_HEADER_RE.exec(text)) !== null) {
+    const prefix = match[1]!;
+    const keyStart = match.index;
+    const valStart = keyStart + prefix.length;
+    if (!overlapsMergedIntervals(keyStart, valStart, preKeyIntervals)) {
+      patternSpans.push({
+        start: valStart,
+        end: keyStart + match[0].length,
+        replacement: '[REDACTED_COOKIE]',
+        priority: 50,
+      });
+    }
+  }
+
+  // 5. Explicit credential-named inline assignments (linear O(N), uncapped closed & truncated multiline quotes)
+  collectInlineAssignmentSpans(text, preKeyIntervals, patternSpans);
+
+  // 6. Inline payment card security codes (CVV/CVC/CSC/security code)
+  INLINE_CVV_DELIM_RE.lastIndex = 0;
+  while ((match = INLINE_CVV_DELIM_RE.exec(text)) !== null) {
+    const prefix = match[1]!;
+    const keyStart = match.index;
+    const valStart = keyStart + prefix.length;
+    if (!overlapsMergedIntervals(keyStart, valStart, preKeyIntervals)) {
+      patternSpans.push({
+        start: valStart,
+        end: keyStart + match[0].length,
+        replacement: '[REDACTED_CVV]',
+        priority: 70,
+      });
+    }
+  }
+  INLINE_CVV_CAMEL_RE.lastIndex = 0;
+  while ((match = INLINE_CVV_CAMEL_RE.exec(text)) !== null) {
+    const prefix = match[1]!;
+    const keyStart = match.index;
+    const valStart = keyStart + prefix.length;
+    if (!overlapsMergedIntervals(keyStart, valStart, preKeyIntervals)) {
+      patternSpans.push({
+        start: valStart,
+        end: keyStart + match[0].length,
+        replacement: '[REDACTED_CVV]',
+        priority: 70,
+      });
+    }
+  }
+
+  // 7. Luhn + IIN payment cards
+  collectPaymentCardSpans(text, patternSpans);
+
+  if (exactSpans.length === 0 && patternSpans.length === 0) return text;
+  const allSpans = exactSpans.length === 0
+    ? patternSpans
+    : patternSpans.length === 0
+      ? exactSpans
+      : [...exactSpans, ...patternSpans];
+  allSpans.sort((a, b) => a.start - b.start || b.end - a.end || b.priority - a.priority);
+
+  const merged: RedactionSpan[] = [];
+  for (const span of allSpans) {
+    const prev = merged[merged.length - 1];
+    if (!prev || span.start >= prev.end) {
+      merged.push(span);
+      continue;
+    }
+    if (span.end <= prev.end) {
+      continue;
+    }
+    const mergedReplacement = prev.quotePrefix !== undefined
+      ? `${prev.quotePrefix}[REDACTED]`
+      : '[REDACTED]';
+    merged[merged.length - 1] = {
+      start: prev.start,
+      end: span.end,
+      replacement: mergedReplacement,
+      priority: Math.max(prev.priority, span.priority),
+      quotePrefix: prev.quotePrefix,
+    };
+  }
+
+  let out = '';
+  let cursor = 0;
+  for (const span of merged) {
+    if (span.start > cursor) out += text.slice(cursor, span.start);
+    out += span.replacement;
+    cursor = span.end;
+  }
+  if (cursor < text.length) out += text.slice(cursor);
   return out;
 }
 

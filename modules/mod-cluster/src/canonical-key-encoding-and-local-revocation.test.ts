@@ -7,6 +7,7 @@ import {
   CLUSTER_GROUP_MATERIAL_SECRET_KEY,
   ClusterGroupRuntime,
   ClusterKeyring,
+  computeRevokedMembersDigest,
   createEphemeralClusterSecretStore,
   deriveEpochSubkey,
   FakeClusterClock,
@@ -585,7 +586,8 @@ describe('security & convergence regressions', () => {
       const epoch2CState = docC2.entries[authorityEntryKey('key-epoch', '2')]!.state;
       const digestsC2 = epoch2CState.recipientAgreementKeyDigests as Record<string, string>;
       expect(digestsC2.bob).toBe(digestAgreementPem(keysB2.agreementPublicPem));
-      expect(epoch2CState.knownRevokedMemberIds).toContain('bob');
+      expect(epoch2CState.knownRevokedMembersDigest).toBe(computeRevokedMembersDigest(['bob']));
+      expect(epoch2CState.knownRevokedMemberIds).toBeUndefined();
 
       // 2. Deliver BOTH gen-2 deltas while still partitioned (worst-case simultaneous race:
       //    z-alice's stale-keypair key-epoch:2 WINS CRDT tie-break on BOTH nodes!)

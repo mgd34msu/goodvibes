@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { EventSink } from '@goodvibes/kernel';
 import { archiveLegacyV3ToSubdir, importFromV3, resolveDefaultV3SourceDir } from './index.ts';
@@ -618,6 +618,129 @@ describe('import-v3', () => {
       sink.close();
       rmSync(parentDir, { recursive: true, force: true });
       rmSync(validWs, { recursive: true, force: true });
+    }
+  });
+
+  test('importFromV3 masks URL channel secrets disabled for re-registration, blocks http:// downgrade, preserves protective deny rules, and rejects v4/next/active data dirs', () => {
+    const v3Dir = mkdtempSync(join(tmpdir(), 'gv-v3-sec-'));
+    const validWs = mkdtempSync(join(tmpdir(), 'gv-v3-sec-ws-'));
+    const gvHomeDir = mkdtempSync(join(tmpdir(), 'gv-v3-home-'));
+    const sink = new EventSink(':memory:');
+    try {
+      mkdirSync(join(v3Dir, 'daemon'), { recursive: true });
+      mkdirSync(join(v3Dir, 'shared'), { recursive: true });
+      const slackSecretPart = ['T00000000', 'B00000000', 'FAKEWEBHOOKSECRET123456'].join('/');
+      const discordSecretPart = ['123456789012345678', 'FakeDiscordWebhookTokenValue987654321'].join('/');
+      const genericSecretPath = 'hooks/super-secret-bearer-path-999';
+      const telegramBotTok = `${'123456789'}:${'AAFakeTelegramBotTokenSecret123456789'}`;
+      writeFileSync(
+        join(v3Dir, 'daemon', 'channels.json'),
+        JSON.stringify([
+          { id: 'ch_slack', kind: 'slack', label: 'Slack Alerts', target: `https://hooks.slack.com/services/${slackSecretPart}` },
+          { id: 'ch_discord', kind: 'discord', label: 'Discord Ops', target: `https://discord.com/api/webhooks/${discordSecretPart}` },
+          { id: 'ch_webhook', kind: 'webhook', label: 'Generic Hook', target: `https://alerts.example.com/${genericSecretPath}?customKey=rawSecretQuery` },
+          { id: 'ch_http_slack', kind: 'slack', label: 'Downgraded Slack', target: `http://hooks.slack.com/services/${slackSecretPart}` },
+          { id: 'ch_http_tg', kind: 'telegram', label: 'Downgraded TG', target: `http://api.telegram.org/bot${telegramBotTok}/sendMessage` },
+          { id: 'ch_tg_raw', kind: 'telegram', label: 'TG Raw Bot', target: `bot${telegramBotTok}` },
+          { id: 'ch_plain', kind: 'slack', label: 'Plain Channel', target: '#general' },
+        ]),
+        'utf8',
+      );
+
+      // Protective v3 deny rules targeting sensitive home dirs and workspace-relative prefixes
+      const homeDocsTaxes = join(homedir(), 'Documents', 'taxes');
+      const homeSsh = join(homedir(), '.ssh');
+      const homeDocsRepo = join(homedir(), 'Documents', 'work-repo');
+      writeFileSync(
+        join(v3Dir, 'shared', 'permission-rules.json'),
+        JSON.stringify([
+          { id: 'deny_docs', scope: 'always', toolName: 'read', pathPrefix: homeDocsTaxes, action: 'deny' },
+          { id: 'deny_ssh', scope: 'always', toolName: 'read', pathPrefix: homeSsh, action: 'deny' },
+          { id: 'deny_rel', scope: 'workspace', workspaceRoot: validWs, toolName: 'read', pathPrefix: 'secrets/', action: 'deny' },
+          { id: 'deny_docs_ws', scope: 'workspace', workspaceRoot: homeDocsRepo, toolName: 'read', pathPrefix: './private/keys', action: 'deny' },
+          // Allow rules targeting sensitive dirs or relative paths MUST still be rejected
+          { id: 'allow_docs', scope: 'always', toolName: 'read', pathPrefix: homeDocsTaxes, action: 'allow' },
+          { id: 'allow_rel', scope: 'workspace', workspaceRoot: validWs, pathPrefix: 'secrets/', action: 'allow' },
+        ]),
+        'utf8',
+      );
+
+      const report = importFromV3({ sourceDir: v3Dir, sink });
+
+      // 1. Channel secret masking, disabled state, http:// rejection, and mod-channels sentinel parity
+      const chRows = sink.db
+        .query<{ id: string; kind: string; target: string; enabled: number }, []>(
+          'SELECT id, kind, target, enabled FROM mod_channel_profiles ORDER BY id',
+        )
+        .all();
+      const byId = new Map(chRows.map((r) => [r.id, r]));
+      expect(byId.get('v3_ch_slack')).toEqual({
+        id: 'v3_ch_slack',
+        kind: 'slack',
+        target: 'https://hooks.slack.com/services/[REDACTED_WEBHOOK]',
+        enabled: 0,
+      });
+      expect(byId.get('v3_ch_discord')).toEqual({
+        id: 'v3_ch_discord',
+        kind: 'discord',
+        target: 'https://discord.com/api/webhooks/[REDACTED_WEBHOOK]',
+        enabled: 0,
+      });
+      expect(byId.get('v3_ch_webhook')).toEqual({
+        id: 'v3_ch_webhook',
+        kind: 'webhook',
+        target: 'https://alerts.example.com/[REDACTED]?[REDACTED]',
+        enabled: 0,
+      });
+      expect(byId.get('v3_ch_http_slack')).toBeUndefined();
+      expect(byId.get('v3_ch_http_tg')).toBeUndefined();
+      expect(byId.get('v3_ch_tg_raw')?.enabled).toBe(0);
+      expect(byId.get('v3_ch_tg_raw')?.target).not.toContain('AAFakeTelegramBotTokenSecret');
+      expect(byId.get('v3_ch_plain')).toEqual({
+        id: 'v3_ch_plain',
+        kind: 'slack',
+        target: '#general',
+        enabled: 1,
+      });
+      // Confirm zero plaintext secrets leaked into SQLite targets or warnings
+      const allRowText = JSON.stringify(chRows) + JSON.stringify(report.warnings);
+      expect(allRowText).not.toContain('FAKEWEBHOOKSECRET');
+      expect(allRowText).not.toContain('FakeDiscordWebhookTokenValue');
+      expect(allRowText).not.toContain('super-secret-bearer-path-999');
+      expect(allRowText).not.toContain('rawSecretQuery');
+      expect(allRowText).not.toContain('AAFakeTelegramBotTokenSecret');
+      expect(report.warnings.some((w) => w.includes('channels.upsert'))).toBe(true);
+
+      // 2. Protective deny rules preserved; unsafe allow rules still dropped
+      const rules = sink.listPermissionRules();
+      const ruleById = new Map(rules.map((r) => [r.id, r]));
+      expect(ruleById.get('v3_deny_docs')?.pathPrefix).toBe(homeDocsTaxes);
+      expect(ruleById.get('v3_deny_ssh')?.pathPrefix).toBe(homeSsh);
+      expect(ruleById.get('v3_deny_rel')?.pathPrefix).toBe('secrets');
+      expect(ruleById.get('v3_deny_docs_ws')?.workspaceRoot).toBe(homeDocsRepo);
+      expect(ruleById.get('v3_deny_docs_ws')?.pathPrefix).toBe('private/keys');
+      expect(ruleById.has('v3_allow_docs')).toBe(false);
+      expect(ruleById.has('v3_allow_rel')).toBe(false);
+
+      // 3. Direct CLI/API importFromV3 refuses v4/next/active GOODVIBES_HOME directories
+      const gvDotDir = join(gvHomeDir, '.goodvibes');
+      const v4Dir = join(gvDotDir, 'v4');
+      const nextDir = join(gvDotDir, 'next');
+      const exactV3Dir = join(gvDotDir, 'v3');
+      mkdirSync(v4Dir, { recursive: true });
+      mkdirSync(nextDir, { recursive: true });
+      mkdirSync(exactV3Dir, { recursive: true });
+      expect(() => importFromV3({ sourceDir: v4Dir, sink })).toThrow(/versioned GoodVibes/i);
+      expect(() => importFromV3({ sourceDir: nextDir, sink })).toThrow(/versioned GoodVibes/i);
+      expect(() => importFromV3({ sourceDir: validWs, sink, activeDataDir: validWs })).toThrow(/active GoodVibes v4/i);
+      // Exact `.goodvibes/v3` remains allowed
+      const v3Ok = importFromV3({ sourceDir: exactV3Dir, sink });
+      expect(v3Ok.sourceDir).toBe(exactV3Dir);
+    } finally {
+      sink.close();
+      rmSync(v3Dir, { recursive: true, force: true });
+      rmSync(validWs, { recursive: true, force: true });
+      rmSync(gvHomeDir, { recursive: true, force: true });
     }
   });
 });

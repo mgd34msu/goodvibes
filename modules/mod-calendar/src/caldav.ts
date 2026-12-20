@@ -882,10 +882,10 @@ export function patchAttendeePartstatInIcs(
         continue;
       }
       if (nestedDepth > 0) continue;
-      if (!/^ATTENDEE/i.test(line)) continue;
       const colon = findUnquotedColonInIcsLine(line);
       if (colon === -1) continue;
       const header = line.slice(0, colon);
+      if (!/^ATTENDEE(?:;|$)/i.test(header)) continue;
       const value = line.slice(colon);
       if (!exactMailtoRe.test(value.trim())) continue;
       foundInBlock = true;

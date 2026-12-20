@@ -294,22 +294,67 @@ const DESCRIBE_DOM_ACTIVATION_HELPER = `
     const formSubmitLabel = formSubmitEl ? collectElementLabel(formSubmitEl, formSubmitRoot, formSubmitDoc) : '';
     return { tag, inForm, submits, label, role, formSubmitLabel };
   };
+  const isInteractiveActivationNode = (node) => {
+    if (!node || (node.nodeType !== undefined && node.nodeType !== 1)) return false;
+    const tag = (node.tagName || '').toLowerCase();
+    if (tag === 'button' || tag === 'input') return true;
+    if (tag === 'a' && node.hasAttribute && node.hasAttribute('href')) return true;
+    const role = ((node.getAttribute && node.getAttribute('role')) || '').trim().toLowerCase();
+    if (role === 'button' || role === 'link') return true;
+    return false;
+  };
+  const resolveLabelControl = (labelEl, fallbackDoc) => {
+    if (!labelEl) return null;
+    if (labelEl.control) return labelEl.control;
+    const forId = labelEl.htmlFor || (labelEl.getAttribute && labelEl.getAttribute('for')) || '';
+    if (forId) {
+      const lblRoot = typeof labelEl.getRootNode === 'function' ? labelEl.getRootNode() : null;
+      const lblDoc = (labelEl.ownerDocument && typeof labelEl.ownerDocument.getElementById === 'function')
+        ? labelEl.ownerDocument
+        : fallbackDoc;
+      return resolveByIdInScope(forId, lblRoot, lblDoc);
+    }
+    if (typeof labelEl.querySelector === 'function') {
+      try {
+        return labelEl.querySelector('button, input:not([type="hidden"]), select, textarea');
+      } catch {}
+    }
+    return null;
+  };
   const resolveActivationTargets = (el) => {
     const doc = (el.ownerDocument && typeof el.ownerDocument.getElementById === 'function') ? el.ownerDocument : document;
-    const rootNode = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
-    const labelEl = el.closest && el.closest('label');
-    const forId = labelEl ? (labelEl.htmlFor || (labelEl.getAttribute && labelEl.getAttribute('for')) || '') : '';
-    const labelTarget = labelEl && (
-      labelEl.control
-      || (forId ? resolveByIdInScope(forId, rootNode, doc) : null)
-    );
-    const closestInteractive = el.closest && el.closest('button, input, a[href], [role="button"], [role="link"]');
-    const ancestorInteractive = el.parentElement && el.parentElement.closest
-      && el.parentElement.closest('button, input, a[href], [role="button"], [role="link"]');
-    const candidates = [closestInteractive, ancestorInteractive, labelTarget];
     const unique = [];
-    for (const c of candidates) {
+    const pushUnique = (c) => {
       if (c && c !== el && unique.indexOf(c) === -1) unique.push(c);
+    };
+    // Bounded composed-tree upward walk across multi-level ancestors, assignedSlot shadow slots,
+    // and shadow-root hosts so nested wrappers or slotted light-DOM nodes cannot hide an enclosing
+    // native <button type="submit">, interactive ancestor, or <label> control.
+    const visited = [];
+    let cur = el;
+    for (let hop = 0; hop < 64 && cur; hop += 1) {
+      if (visited.indexOf(cur) !== -1) break;
+      visited.push(cur);
+      if (cur !== el && isInteractiveActivationNode(cur)) {
+        pushUnique(cur);
+      }
+      if ((cur.tagName || '').toLowerCase() === 'label') {
+        pushUnique(resolveLabelControl(cur, doc));
+      }
+      const next = cur.assignedSlot
+        || cur.parentElement
+        || (cur.parentNode && cur.parentNode.host ? cur.parentNode.host : null)
+        || (cur.parentNode && cur.parentNode.nodeType === 1 ? cur.parentNode : null);
+      cur = next;
+    }
+    // Preserve compatibility with minimal mock DOM nodes that stub closest() without parentElement
+    if (typeof el.closest === 'function') {
+      try {
+        const closestLabel = el.closest('label');
+        if (closestLabel) pushUnique(resolveLabelControl(closestLabel, doc));
+        const closestInteractive = el.closest('button, input, a[href], [role="button"], [role="link"]');
+        if (closestInteractive) pushUnique(closestInteractive);
+      } catch {}
     }
     return unique;
   };
@@ -3467,24 +3512,34 @@ export class BrowserController {
       const isSubmitOrClickAction =
         input.action === 'click'
         || (input.action === 'press' && effectiveKey !== undefined && keyCanSubmit(effectiveKey, true));
+      const snapFormSubmitControls = input.action === 'press' && submits && !ctrl.submits && ctrl.inForm
+        ? snap.controls.filter((c) => c.submits && Boolean(c.name.trim()))
+        : [];
+      const snapFormOrderSubmit = snapFormSubmitControls.find((c) => placesOrder({ name: c.name, role: c.role }))?.name;
+      const snapDestructiveFormSubmit = snapFormSubmitControls.find((c) => isDestructiveSubmitLabel(c.name))?.name;
+      const snapDefaultFormSubmit = snapFormSubmitControls[0]?.name;
       if (isSubmitOrClickAction) {
-        const snapFormOrderSubmit = input.action === 'press' && submits && !ctrl.submits && ctrl.inForm
-          ? snap.controls.find((c) => c.submits && placesOrder({ name: c.name, role: c.role }))?.name
-          : undefined;
         this.assertNotBlockedOrderOrContainedSubmit(page, {
           action: input.action,
           label: ctrl.name,
           role: ctrl.role,
           selector: ctrl.selector,
           submits,
-          formSubmitLabel: snapFormOrderSubmit,
+          formSubmitLabel: snapFormOrderSubmit ?? snapDefaultFormSubmit,
           paymentActionToken,
         });
       }
-      const destructiveAction = isSubmitOrClickAction && isDestructiveSubmitLabel(targetLabel);
+      const destructiveAction = isSubmitOrClickAction && (
+        isDestructiveSubmitLabel(targetLabel)
+        || Boolean(snapDestructiveFormSubmit)
+      );
+      const snapshotGateLabel = snapDestructiveFormSubmit
+        || (isDestructiveSubmitLabel(targetLabel) ? targetLabel : undefined)
+        || (submits && !ctrl.submits ? snapDefaultFormSubmit : undefined)
+        || targetLabel;
       if (submits || destructiveAction) {
         gatedBySnapshot = true;
-        await this.assertSafeSubmissionAction(page, input.action, targetLabel, input.confirmed);
+        await this.assertSafeSubmissionAction(page, input.action, snapshotGateLabel, input.confirmed);
       }
 
       // Re-verify live DOM identity (tag must still match snapshot) and live submission/order/destructive state
@@ -3608,12 +3663,30 @@ export class BrowserController {
             paymentActionToken,
           });
         }
+        const liveFormSubmitLabel = (
+          (typeof liveInfo?.formSubmitLabel === 'string' && liveInfo.formSubmitLabel.trim())
+          || liveTargets.map((t) => String(t.formSubmitLabel ?? '').trim()).find(Boolean)
+          || (liveSubmittingPress ? (snapDestructiveFormSubmit || snapDefaultFormSubmit || '') : '')
+        );
         const destructiveTargetLabel = liveTargets
           .map((t) => String(t.label ?? '').trim())
           .find((lbl) => Boolean(lbl && isDestructiveSubmitLabel(lbl)));
-        const liveDestructive = isDestructiveSubmitLabel(liveLabel) || Boolean(destructiveTargetLabel);
-        const gateLabel = destructiveTargetLabel || liveLabel;
-        const labelDrifted = liveLabel !== targetLabel;
+        const destructiveFormSubmitLabel = effectiveLiveSubmits && liveFormSubmitLabel && isDestructiveSubmitLabel(liveFormSubmitLabel)
+          ? liveFormSubmitLabel
+          : undefined;
+        const liveDestructive = isDestructiveSubmitLabel(liveLabel)
+          || Boolean(destructiveTargetLabel)
+          || Boolean(destructiveFormSubmitLabel);
+        const submittingTargetLabel = liveTargets
+          .find((t) => Boolean(t.submits) && String(t.label ?? '').trim())
+          ?.label?.trim();
+        const gateLabel = destructiveFormSubmitLabel
+          || destructiveTargetLabel
+          || (isDestructiveSubmitLabel(liveLabel) ? liveLabel : undefined)
+          || (liveSubmittingPress && liveFormSubmitLabel ? liveFormSubmitLabel : undefined)
+          || submittingTargetLabel
+          || liveLabel;
+        const labelDrifted = liveLabel !== targetLabel || gateLabel !== snapshotGateLabel;
         if (
           labelDrifted
           || (!gatedBySnapshot && (liveSubmits || liveSubmittingPress || liveDestructive))
@@ -3654,9 +3727,13 @@ export class BrowserController {
         return { ok: true, ref: input.ref, action: 'type', control: ctrl };
       case 'select': {
         const val = input.value ?? input.text ?? '';
-        const expr = `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(rawTargetSelector)}); if (!el) return false; el.value = ${JSON.stringify(val)}; el.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`;
+        const expr = `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(rawTargetSelector)}); if (!el) return 'missing'; if ((el.tagName || '').toLowerCase() !== 'select') return 'not_select'; el.value = ${JSON.stringify(val)}; el.dispatchEvent(new Event('change', { bubbles: true })); return 'ok'; })()`;
         const { evalRes: res } = await this.evaluateInIsolatedWorld(cdp, expr);
-        if (!Boolean((res['result'] as { value?: unknown } | undefined)?.value)) {
+        const status = (res['result'] as { value?: unknown } | undefined)?.value;
+        if (status === 'not_select') {
+          throw new Error(`Refused select on non-<select> control "${input.ref}"`);
+        }
+        if (status !== 'ok' && status !== true) {
           throw new Error(`Failed to select value on "${input.ref}"`);
         }
         return { ok: true, ref: input.ref, action: 'select', control: ctrl };
@@ -3916,11 +3993,29 @@ export class BrowserController {
         .map((t) => String(t.label ?? '').trim())
         .filter(Boolean)
         .map((lbl) => this.scrubForPage(lbl, pageId, page.sessionId));
+      const scrubbedSubmittingTargetLabel = targets
+        .filter((t) => Boolean(t.submits))
+        .map((t) => String(t.label ?? '').trim())
+        .filter(Boolean)
+        .map((lbl) => this.scrubForPage(lbl, pageId, page.sessionId))[0];
+      const scrubbedFormSubmitLabel = effectiveSubmits && info.formSubmitLabel?.trim()
+        ? this.scrubForPage(info.formSubmitLabel.trim(), pageId, page.sessionId)
+        : undefined;
       const destructiveTargetLabel = scrubbedTargetLabels.find((lbl) => isDestructiveSubmitLabel(lbl));
-      const isDestructive = isDestructiveSubmitLabel(selfLabel) || Boolean(destructiveTargetLabel);
+      const destructiveFormSubmitLabel = scrubbedFormSubmitLabel && isDestructiveSubmitLabel(scrubbedFormSubmitLabel)
+        ? scrubbedFormSubmitLabel
+        : undefined;
+      const isDestructive = isDestructiveSubmitLabel(selfLabel)
+        || Boolean(destructiveTargetLabel)
+        || Boolean(destructiveFormSubmitLabel);
       if (effectiveSubmits || isDestructive) {
         const gateLabel = destructiveTargetLabel
-          || (isDestructiveSubmitLabel(selfLabel) ? selfLabel : (scrubbedTargetLabels[0] || selfLabel));
+          || destructiveFormSubmitLabel
+          || (isDestructiveSubmitLabel(selfLabel) ? selfLabel : undefined)
+          || scrubbedSubmittingTargetLabel
+          || scrubbedTargetLabels[0]
+          || scrubbedFormSubmitLabel
+          || selfLabel;
         await this.assertSafeSubmissionAction(page, 'click', gateLabel, options?.confirmed);
       }
       expectedState = {
@@ -4008,9 +4103,18 @@ export class BrowserController {
       ${FIND_ELEMENT_DEEP_HELPER}
       const el = findEl(${JSON.stringify(selector)});
       if (!el) return 'missing';
-      const tag = el.tagName.toLowerCase();
-      const type = (el.getAttribute('type') || '').trim().toLowerCase();
-      if (tag === 'input' && type === 'hidden') return 'hidden';
+      const EDITABLE_INPUT_TYPES = new Set([
+        '', 'text', 'search', 'url', 'tel', 'email', 'password',
+        'number', 'date', 'month', 'week', 'time', 'datetime-local',
+      ]);
+      const tag = (el.tagName || '').toLowerCase();
+      const attrType = ((el.getAttribute && el.getAttribute('type')) || '').trim().toLowerCase();
+      const idlType = typeof el.type === 'string' ? el.type.trim().toLowerCase() : '';
+      if (tag === 'input' && (attrType === 'hidden' || idlType === 'hidden')) return 'hidden';
+      const isEditableTextInput = tag === 'input'
+        && EDITABLE_INPUT_TYPES.has(attrType)
+        && (idlType === '' || EDITABLE_INPUT_TYPES.has(idlType));
+      if (tag !== 'textarea' && !isEditableTextInput) return 'non_editable';
       el.focus();
       el.value = ${JSON.stringify(text)};
       el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -4021,6 +4125,7 @@ export class BrowserController {
     const status = String((res['result'] as { value?: unknown } | undefined)?.value ?? 'missing');
     const safeSelector = this.scrubForPage(selector, pageId, page.sessionId);
     if (status === 'hidden') throw new Error(`Refused typing into hidden input "${safeSelector}"`);
+    if (status === 'non_editable') throw new Error(`Refused typing into non-editable control "${safeSelector}"`);
     if (status !== 'ok') throw new Error(`Input not found for selector "${safeSelector}"`);
     return { ok: true, selector: safeSelector };
   }

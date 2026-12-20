@@ -1290,11 +1290,11 @@ export async function fetchRecentViaImap(config: {
                 }
                 const sep = metaBuffer.length === 0 || prevNonBodyLiteral ? '' : ' ';
                 if (c.literal !== undefined) {
-                  if (/BODY\[HEADER[^\]]*\]/i.test(c.line)) {
+                  if (/BODY\[HEADER[^\]]*\]\s*(?:<\d+>)?\s*\{\d+\}$/i.test(c.line)) {
                     hdrRaw = c.literal;
                     metaBuffer += `${sep}${c.line}`;
                     prevNonBodyLiteral = false;
-                  } else if (/BODY\[TEXT\]/i.test(c.line)) {
+                  } else if (/BODY\[TEXT\]\s*(?:<\d+>)?\s*\{\d+\}$/i.test(c.line)) {
                     bodyRaw = c.literal;
                     bodyBytes = c.literalBytes;
                     metaBuffer += `${sep}${c.line}`;
@@ -2064,7 +2064,6 @@ export class EmailService {
     if (!r) throw new Error(`Email attachment not found: ${attachmentId}`);
     if (normalizedSessionId) {
       this.exposure?.record(normalizedSessionId, 'email', `attachment:${r.filename}`);
-      let taintText = r.filename;
       const ct = r.content_type.trim().toLowerCase().split(';')[0] ?? '';
       const fn = r.filename.trim().toLowerCase();
       const isTextual =
@@ -2076,15 +2075,52 @@ export class EmailService {
         || ct.endsWith('+xml')
         || ct.endsWith('+json')
         || /\.(?:csv|md|markdown|txt|json|xml|html?|ya?ml|log|ics|tsv)$/i.test(fn);
-      if (isTextual && r.content_base64) {
-        try {
-          const maxBytes = 32 * 1024;
-          const boundedB64 = r.content_base64.slice(0, Math.ceil(maxBytes / 3) * 4);
-          const decoded = Buffer.from(boundedB64, 'base64').subarray(0, maxBytes).toString('utf8').replace(/\0/g, '').trim();
-          if (decoded) {
-            taintText = `${r.filename}\n${decoded}`;
+      // Must exceed UntrustedContentLedger's MAX_RETAINED_SOURCE_CHARS (40_000) so opaque,
+      // unreadable, or truncated attachments force `isIncomplete(sessionId) === true` (fail closed).
+      const TAINT_LEDGER_INCOMPLETE_THRESHOLD = 40_001;
+      const MAX_INLINE_TEXT_B64_CHARS = 256 * 1024;
+      const buildIncompleteTaintText = (excerpt?: string): string => {
+        const safeName = r.filename.trim() || 'attachment';
+        const safeCt = ct || 'application/octet-stream';
+        const trimmedExcerpt = excerpt?.trim() ?? '';
+        const prefix = trimmedExcerpt
+          ? `${safeName}\n${trimmedExcerpt}`
+          : `${safeName}\n[opaque-attachment:${safeCt}]`;
+        if (prefix.length >= TAINT_LEDGER_INCOMPLETE_THRESHOLD) return prefix;
+        const suffix = '[unretained-attachment-content]';
+        const padLen = Math.max(1, TAINT_LEDGER_INCOMPLETE_THRESHOLD - prefix.length - suffix.length);
+        return `${prefix}${' '.repeat(padLen)}${suffix}`;
+      };
+
+      const cleanedB64 = r.content_base64.replace(/\s+/g, '');
+      let taintText: string;
+      if (cleanedB64.length === 0 && r.size_bytes === 0) {
+        taintText = r.filename.trim() || 'attachment';
+      } else if (!isTextual || cleanedB64.length === 0) {
+        taintText = buildIncompleteTaintText();
+      } else if (cleanedB64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleanedB64)) {
+        taintText = buildIncompleteTaintText();
+      } else if (cleanedB64.length > MAX_INLINE_TEXT_B64_CHARS) {
+        const prefixB64 = cleanedB64.slice(0, MAX_INLINE_TEXT_B64_CHARS - (MAX_INLINE_TEXT_B64_CHARS % 4));
+        const excerpt = Buffer.from(prefixB64, 'base64').toString('utf8').replace(/\0/g, '');
+        taintText = buildIncompleteTaintText(excerpt);
+      } else {
+        const rawBuf = Buffer.from(cleanedB64, 'base64');
+        if (rawBuf.includes(0) || r.size_bytes > rawBuf.length) {
+          taintText = buildIncompleteTaintText(rawBuf.toString('utf8').replace(/\0/g, ''));
+        } else {
+          try {
+            const decoded = new TextDecoder('utf-8', { fatal: true }).decode(rawBuf);
+            const fullText = `${r.filename}\n${decoded}`;
+            if (decoded.length > 40_000 && fullText.trim().length <= 40_000) {
+              taintText = buildIncompleteTaintText(decoded);
+            } else {
+              taintText = fullText;
+            }
+          } catch {
+            taintText = buildIncompleteTaintText();
           }
-        } catch { /* fallback to filename only */ }
+        }
       }
       this.transport?.taintLedger?.recordRead(normalizedSessionId, 'email', `attachment:${r.filename}`, taintText);
     }

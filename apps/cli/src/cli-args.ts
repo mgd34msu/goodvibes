@@ -230,6 +230,7 @@ export interface ParsedCliArgs {
   readonly sortBy?: string | undefined;
   readonly strict?: boolean | undefined;
   readonly readStdin?: boolean | undefined;
+  readonly yes?: boolean | undefined;
   readonly helpTarget?: CliCommand | undefined;
   readonly parseError?: string | undefined;
 }
@@ -297,11 +298,11 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
     'Inspect, export (redacted), or resume persisted WAL SQLite sessions.',
   ].join('\n'),
   auth: [
-    'goodvibes auth [status|set <KEY> [<VALUE>|--stdin]|delete <KEY>|login github-copilot|poll github-copilot <codeId>]',
-    'Manage encrypted credentials and OAuth device-code sign-in.',
+    'goodvibes auth [status|set <KEY> [--stdin]|delete <KEY> [--yes]|login github-copilot|poll github-copilot <codeId>]',
+    'Manage encrypted credentials and OAuth device-code sign-in (use --stdin or hidden TTY prompt rather than argv).',
   ].join('\n'),
   secrets: [
-    'goodvibes secrets [list|set <KEY> [<VALUE>|--stdin]|delete <KEY>]',
+    'goodvibes secrets [list|set <KEY> [--stdin]|delete <KEY> [--yes]]',
     'Manage AES-256-GCM encrypted secrets in ~/.goodvibes/v4/secrets.enc.',
   ].join('\n'),
   remote: [
@@ -385,6 +386,8 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
   let sortBy: string | undefined;
   let strict = false;
   let readStdin = false;
+  let yes = false;
+  let modeFlagSource: string | undefined;
   const positional: string[] = [];
 
   const detectRequestedOutput = (): ParsedCliArgs['output'] => {
@@ -472,14 +475,25 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
     const assertNoValue = (): void => {
       if (inlineVal !== undefined) throw new Error(`Flag "${flag}" does not accept a value`);
     };
-    const takeVal = (): string => {
+    const takeVal = (opts?: { readonly allowBareDash?: boolean | undefined }): string => {
       if (inlineVal !== undefined) {
         if (inlineVal.length === 0) throw new Error(`Flag "${flag}" requires a non-empty value`);
         return inlineVal;
       }
       const next = args[++i];
       if (next === undefined || next.length === 0) throw new Error(`Flag "${flag}" requires a value`);
+      if (next.startsWith('-') && !(opts?.allowBareDash && next === '-')) {
+        throw new Error(`Flag "${flag}" requires a value (got flag "${next}"; use ${flag}=<value> if the value starts with "-")`);
+      }
       return next;
+    };
+    const applyModeFlag = (nextMode: PermissionMode, sourceFlag: string): string | null => {
+      if (modeFlagSource !== undefined && (mode !== nextMode || modeFlagSource !== sourceFlag)) {
+        return `Cannot combine conflicting permission mode flags (${modeFlagSource} and ${sourceFlag})`;
+      }
+      mode = nextMode;
+      modeFlagSource = sourceFlag;
+      return null;
     };
 
     try {
@@ -488,8 +502,23 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
         case '--agent': assertNoValue(); agentPane = true; break;
         case '--continue': assertNoValue(); continueLast = true; break;
         case '--fork': assertNoValue(); forkSession = true; break;
-        case '--just-vibes': assertNoValue(); mode = 'just-vibes'; break;
-        case '--yolo': assertNoValue(); mode = 'yolo'; break;
+        case '--just-vibes': {
+          assertNoValue();
+          const conflict = applyModeFlag('just-vibes', '--just-vibes');
+          if (conflict) return fail(conflict);
+          break;
+        }
+        case '--yolo': {
+          assertNoValue();
+          const conflict = applyModeFlag('yolo', '--yolo');
+          if (conflict) return fail(conflict);
+          break;
+        }
+        case '--yes':
+        case '-y':
+          assertNoValue();
+          yes = true;
+          break;
         case '--json': assertNoValue(); output = 'json'; break;
         case '--print': assertNoValue(); printMode = true; break;
         case '--no-color': assertNoValue(); noColor = true; break;
@@ -618,7 +647,8 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
         case '--mode': {
           const v = takeVal() as PermissionMode;
           if (!PERMISSION_MODES.includes(v)) return fail(`Invalid --mode "${v}" (expected ${PERMISSION_MODES.join(', ')})`);
-          mode = v;
+          const conflict = applyModeFlag(v, `--mode ${v}`);
+          if (conflict) return fail(conflict);
           break;
         }
         case '--autonomy': {
@@ -635,14 +665,10 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
             }
             answerPermissions = inlineVal;
           } else {
-            const peek = args[i + 1];
-            if (peek === 'allow' || peek === 'deny' || peek === 'stdin') {
-              answerPermissions = peek;
-              i += 1;
-            } else {
-              // Bare `--answer-permissions` enables interactive stdin NDJSON approval protocol in stream-json
-              answerPermissions = 'stdin';
-            }
+            // Bare `--answer-permissions` always enables interactive stdin NDJSON approval protocol in stream-json.
+            // Require explicit `=` (`--answer-permissions=allow|deny|stdin`) so a prompt starting with "allow"
+            // can never silently escalate permissions.
+            answerPermissions = 'stdin';
           }
           break;
         }
@@ -653,7 +679,7 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
           cwd = takeVal();
           break;
         case '--prompt-file':
-          promptFile = takeVal();
+          promptFile = takeVal({ allowBareDash: true });
           break;
         case '--resume':
         case '-r':
@@ -892,6 +918,7 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
     sortBy,
     strict,
     readStdin,
+    yes,
   };
 }
 

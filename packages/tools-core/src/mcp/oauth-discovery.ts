@@ -542,6 +542,62 @@ export async function discoverAuthorizationServerMetadata(
   throw lastErr ?? new Error(`Failed RFC 8414 / OIDC discovery for "${authServerUrl}"`);
 }
 
+const FORBIDDEN_REDIRECT_SCHEMES = new Set(['javascript:', 'data:', 'file:', 'vbscript:', 'blob:']);
+
+/**
+ * Validate an OAuth 2.1 / RFC 6749 §3.1.2 `redirect_uri`:
+ * - Must be a valid absolute URL with no `#fragment` and no embedded credentials (`username`/`password`).
+ * - Forbids dangerous schemes (`javascript:`, `data:`, `file:`, `vbscript:`, `blob:`).
+ * - Allows `https:` (excluding cloud metadata hosts), loopback `http:` (`127.0.0.1`, `[::1]`, `localhost`),
+ *   or an explicitly allowlisted native URI scheme.
+ */
+export function validateMcpOAuthRedirectUri(
+  redirectUri: string,
+  options?: { readonly allowedNativeSchemes?: readonly string[] | undefined },
+): string {
+  const trimmed = redirectUri.trim();
+  if (!trimmed) {
+    throw new Error('OAuth redirect_uri must be a non-empty URL.');
+  }
+  if (trimmed.includes('#')) {
+    throw new Error(`Refused OAuth redirect_uri containing a fragment: "${trimmed}".`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid OAuth redirect_uri URL: "${trimmed}".`);
+  }
+  if (parsed.username || parsed.password || parsed.hash) {
+    throw new Error(`Refused OAuth redirect_uri with userinfo or fragment: "${trimmed}".`);
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (FORBIDDEN_REDIRECT_SCHEMES.has(proto)) {
+    throw new Error(`Refused unsafe OAuth redirect_uri scheme "${proto}".`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  if (proto === 'https:') {
+    if (!host || isCloudMetadataHost(host)) {
+      throw new Error(`Refused cloud metadata or empty host in OAuth redirect_uri: "${trimmed}".`);
+    }
+    return trimmed;
+  }
+  if (proto === 'http:') {
+    if (!isLoopback) {
+      throw new Error(`Refused non-loopback http:// OAuth redirect_uri "${trimmed}" (expected https: or loopback http:).`);
+    }
+    return trimmed;
+  }
+  const allowedNative = new Set(
+    (options?.allowedNativeSchemes ?? []).map((s) => (s.endsWith(':') ? s.toLowerCase() : `${s.toLowerCase()}:`)),
+  );
+  if (allowedNative.has(proto)) {
+    return trimmed;
+  }
+  throw new Error(`Refused unsupported OAuth redirect_uri scheme "${proto}" (expected https: or loopback http:).`);
+}
+
 /**
  * Build an OAuth 2.1 PKCE S256 authorization URL with RFC 8707 `resource` binding.
  */
@@ -553,6 +609,7 @@ export function buildMcpOAuthPkceAuthorization(params: {
   readonly callerScope?: string | undefined;
   readonly challengeScope?: string | undefined;
   readonly prmScopes?: readonly string[] | undefined;
+  readonly allowedNativeSchemes?: readonly string[] | undefined;
 }): {
   readonly authorizationUrl: string;
   readonly state: string;
@@ -563,6 +620,9 @@ export function buildMcpOAuthPkceAuthorization(params: {
   if (!params.asMetadata.pkceSupported) {
     throw new Error(`Authorization server "${params.asMetadata.issuer}" does not advertise PKCE S256 support; refusing insecure OAuth flow.`);
   }
+  const safeRedirectUri = validateMcpOAuthRedirectUri(params.redirectUri, {
+    allowedNativeSchemes: params.allowedNativeSchemes,
+  });
   const codeVerifier = randomBytes(32).toString('base64url');
   const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url');
   const state = randomBytes(24).toString('base64url');
@@ -587,7 +647,7 @@ export function buildMcpOAuthPkceAuthorization(params: {
   }
   url.searchParams.set('response_type', 'code');
   url.searchParams.set('client_id', params.clientId);
-  url.searchParams.set('redirect_uri', params.redirectUri);
+  url.searchParams.set('redirect_uri', safeRedirectUri);
   url.searchParams.set('state', state);
   url.searchParams.set('code_challenge', codeChallenge);
   url.searchParams.set('code_challenge_method', 'S256');
@@ -606,12 +666,19 @@ export async function registerMcpOAuthClient(
     readonly clientName: string;
     readonly redirectUris: readonly string[];
     readonly scope?: string | undefined;
+    readonly allowedNativeSchemes?: readonly string[] | undefined;
   },
   opts?: OAuthFetchOptions,
 ): Promise<McpOAuthClientRegistration> {
   if (!asMetadata.registration_endpoint) {
     throw new Error(`Authorization server "${asMetadata.issuer}" does not expose a registration_endpoint`);
   }
+  if (!Array.isArray(params.redirectUris) || params.redirectUris.length === 0) {
+    throw new Error('OAuth dynamic client registration requires at least one valid redirect_uri.');
+  }
+  const safeRedirectUris = params.redirectUris.map((uri) =>
+    validateMcpOAuthRedirectUri(uri, { allowedNativeSchemes: params.allowedNativeSchemes }),
+  );
   const supported = asMetadata.token_endpoint_auth_methods_supported ?? ['none'];
   const preferredMethod: 'none' | 'client_secret_basic' | 'client_secret_post' = supported.includes('none')
     ? 'none'
@@ -625,7 +692,7 @@ export async function registerMcpOAuthClient(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       client_name: params.clientName,
-      redirect_uris: params.redirectUris,
+      redirect_uris: safeRedirectUris,
       grant_types: ['authorization_code', 'refresh_token'],
       response_types: ['code'],
       token_endpoint_auth_method: preferredMethod,

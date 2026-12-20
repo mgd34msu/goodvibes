@@ -323,3 +323,36 @@ export const toolsDecisionBatteries = [
 ] as const;
 
 registerDecisionBatteries(toolsDecisionBatteries);
+
+export const DEFAULT_TOOLS_BATTERY_TIMEOUT_MS = 15_000;
+
+/**
+ * Create a bounded owning `AbortSignal` for System One `Battery.run(...)` calls,
+ * linking an optional caller `AbortSignal` with a timeout `AbortController` and
+ * cleaning up timers and listeners in `finally`.
+ */
+export async function withBatteryAbortSignal<T>(
+  callerSignal: AbortSignal | undefined,
+  timeoutMs: number,
+  fn: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  if (callerSignal?.aborted) {
+    controller.abort(callerSignal.reason);
+  }
+  const onCallerAbort = (): void => {
+    controller.abort(callerSignal?.reason);
+  };
+  callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+  const safeTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : DEFAULT_TOOLS_BATTERY_TIMEOUT_MS;
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Battery call timed out after ${safeTimeoutMs}ms`));
+  }, safeTimeoutMs);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  try {
+    return await fn(controller.signal);
+  } finally {
+    clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
+  }
+}

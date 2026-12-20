@@ -18,15 +18,80 @@ export interface CardFieldGuard {
 const INVISIBLE_FORMAT_RE = /[\p{Cf}\u00AD]/gu;
 const INVISIBLE_FORMAT_TEST_RE = /[\p{Cf}\u00AD]/u;
 const INVISIBLE_FORMAT_OPT = '[\\p{Cf}\\u00AD]*';
-const MASK_SEPARATOR = '[\\s\\u00A0.\\-\\u2010-\\u2015\\u2212_\\u00AD\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF\\p{Cf}]';
-const MASKED_DIGITS_ONLY_RE = new RegExp(`^(?:\\d|${MASK_SEPARATOR})+$`, 'u');
-const DIGIT_RUN_RE = new RegExp(`\\d(?:${MASK_SEPARATOR}*\\d)*`, 'gu');
+const PERCENT_SEP_RE = /%(?:25)?(?:20|2[dDbBfFcCeE]|5[fF]|7[cC])/gi;
+const MASK_SEP_CHAR = '[\\s\\u00A0.\\-\\u2010-\\u2015\\u2212_+/|,\\u00AD\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF\\p{Cf}]';
+const MASK_SEP_ATOM = `(?:%(?:25)?(?:20|2[dDbBfFcCeE]|5[fF]|7[cC])|${MASK_SEP_CHAR})`;
+const MASKED_DIGITS_ONLY_RE = new RegExp(`^(?:\\d|${MASK_SEP_ATOM})+$`, 'iu');
+const DIGIT_RUN_RE = new RegExp(`\\d(?:${MASK_SEP_ATOM}{0,3}\\d)*`, 'giu');
+
+function stripPanDelimitersToDigits(raw: string): string {
+  return raw.replace(PERCENT_SEP_RE, '').replace(/[^\d]/g, '');
+}
+
+function safeDecodePercentRun(run: string): string {
+  try {
+    return decodeURIComponent(run);
+  } catch {
+    let out = '';
+    for (let i = 0; i < run.length; ) {
+      let decoded: string | null = null;
+      for (const bytes of [4, 3, 2, 1]) {
+        const end = i + bytes * 3;
+        if (end > run.length) continue;
+        try {
+          decoded = decodeURIComponent(run.slice(i, end));
+          i = end;
+          break;
+        } catch {
+          // try shorter UTF-8 byte sequence
+        }
+      }
+      if (decoded !== null) {
+        out += decoded;
+      } else {
+        out += run.slice(i, i + 3);
+        i += 3;
+      }
+    }
+    return out;
+  }
+}
+
+function safeDecodePercent(value: string, maxPasses = 3): string {
+  let cur = value;
+  for (let i = 0; i < maxPasses; i += 1) {
+    if (!/%[0-9a-fA-F]{2}/.test(cur)) break;
+    const next = cur.replace(/(?:%[0-9a-fA-F]{2})+/g, safeDecodePercentRun);
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
+function addPanGroupedVariants(set: Set<string>, digitsOnly: string): void {
+  const delims = [' ', '-', '+', '/', '%20', '%2D'] as const;
+  for (const delim of delims) {
+    set.add(digitsOnly.replace(/(.{4})(?=.)/g, `$1${delim}`));
+  }
+  if (digitsOnly.length === 15) {
+    const parts = [digitsOnly.slice(0, 4), digitsOnly.slice(4, 10), digitsOnly.slice(10, 15)];
+    for (const delim of delims) {
+      set.add(parts.join(delim));
+    }
+  }
+  if (digitsOnly.length === 14) {
+    const parts = [digitsOnly.slice(0, 4), digitsOnly.slice(4, 10), digitsOnly.slice(10, 14)];
+    for (const delim of delims) {
+      set.add(parts.join(delim));
+    }
+  }
+}
 
 function digitRuns(text: string): Array<{ readonly run: string; readonly digits: string }> {
   const runs: Array<{ readonly run: string; readonly digits: string }> = [];
   for (const match of text.matchAll(DIGIT_RUN_RE)) {
     const run = match[0];
-    runs.push({ run, digits: run.replace(/[^\d]/g, '') });
+    runs.push({ run, digits: stripPanDelimitersToDigits(run) });
   }
   return runs;
 }
@@ -50,11 +115,10 @@ export class DefaultCardFieldGuard implements CardFieldGuard {
       if (trimmed.length < 3) continue;
       set.add(trimmed);
       if (MASKED_DIGITS_ONLY_RE.test(trimmed)) {
-        const digitsOnly = trimmed.replace(/[^\d]/g, '');
+        const digitsOnly = stripPanDelimitersToDigits(trimmed);
         if (digitsOnly.length >= 12) {
           set.add(digitsOnly);
-          set.add(digitsOnly.replace(/(.{4})(?=.)/g, '$1 '));
-          set.add(digitsOnly.replace(/(.{4})(?=.)/g, '$1-'));
+          addPanGroupedVariants(set, digitsOnly);
         }
       }
     }
@@ -113,23 +177,32 @@ export class DefaultCardFieldGuard implements CardFieldGuard {
   containsLiveMaterial(text: string, sessionId?: string, pageId?: string): boolean {
     if (!text) return false;
     const stripped = INVISIBLE_FORMAT_TEST_RE.test(text) ? text.replace(INVISIBLE_FORMAT_RE, '') : text;
+    const decodedRaw = safeDecodePercent(stripped);
+    const decoded = INVISIBLE_FORMAT_TEST_RE.test(decodedRaw) ? decodedRaw.replace(INVISIBLE_FORMAT_RE, '') : decodedRaw;
+    const candidates = [text];
+    if (stripped !== text) candidates.push(stripped);
+    if (decodedRaw !== stripped && decodedRaw !== text) candidates.push(decodedRaw);
+    if (decoded !== decodedRaw && decoded !== stripped && decoded !== text) candidates.push(decoded);
     const longDigitSecrets: string[] = [];
     for (const secret of this.collectSecrets(sessionId, pageId)) {
       if (/^\d{3,4}$/.test(secret)) {
-        if (DefaultCardFieldGuard.cvvBoundaryRegex(secret).test(text)) return true;
-        if (stripped !== text && DefaultCardFieldGuard.cvvBoundaryRegex(secret).test(stripped)) return true;
+        for (const cand of candidates) {
+          if (DefaultCardFieldGuard.cvvBoundaryRegex(secret).test(cand)) return true;
+        }
       } else if (secret.length >= 3) {
-        if (text.includes(secret) || (stripped !== text && stripped.includes(secret))) return true;
+        if (candidates.some((cand) => cand.includes(secret))) return true;
         if (MASKED_DIGITS_ONLY_RE.test(secret)) {
-          const secretDigits = secret.replace(/[^\d]/g, '');
+          const secretDigits = stripPanDelimitersToDigits(secret);
           if (secretDigits.length >= 12) longDigitSecrets.push(secretDigits);
         }
       }
     }
     if (longDigitSecrets.length > 0) {
-      for (const { digits } of digitRuns(text)) {
-        if (digits.length >= 12 && longDigitSecrets.some((s) => digits.includes(s))) {
-          return true;
+      for (const cand of candidates) {
+        for (const { digits } of digitRuns(cand)) {
+          if (digits.length >= 12 && longDigitSecrets.some((s) => digits.includes(s))) {
+            return true;
+          }
         }
       }
     }
@@ -139,33 +212,53 @@ export class DefaultCardFieldGuard implements CardFieldGuard {
   redact(text: string, sessionId?: string, pageId?: string): string {
     if (!text) return text;
     let out = redactLocalText(text);
+    const secrets = this.collectSecrets(sessionId, pageId);
     const longDigitSecrets: string[] = [];
+    const literalSecrets: string[] = [];
     const cvvSecrets: string[] = [];
-    const hasInvisible = INVISIBLE_FORMAT_TEST_RE.test(out);
-    for (const secret of this.collectSecrets(sessionId, pageId)) {
+    for (const secret of secrets) {
       if (/^\d{3,4}$/.test(secret)) {
         cvvSecrets.push(secret);
       } else if (secret.length >= 3) {
-        out = out.split(secret).join('[REDACTED_CARD_FIELD]');
-        if (hasInvisible && secret.length <= 256) {
-          out = out.replace(DefaultCardFieldGuard.flexInvisibleRegex(secret, 'gu'), '[REDACTED_CARD_FIELD]');
-        }
+        literalSecrets.push(secret);
         if (MASKED_DIGITS_ONLY_RE.test(secret)) {
-          const digits = secret.replace(/[^\d]/g, '');
+          const digits = stripPanDelimitersToDigits(secret);
           if (digits.length >= 12) longDigitSecrets.push(digits);
         }
       }
     }
-    if (longDigitSecrets.length > 0) {
-      for (const { run, digits } of digitRuns(out)) {
-        if (digits.length >= 12 && longDigitSecrets.some((s) => digits.includes(s))) {
-          out = out.split(run).join('[REDACTED_CARD_FIELD]');
+    const applyRedactionPass = (input: string): string => {
+      let cur = input;
+      const hasInvisible = INVISIBLE_FORMAT_TEST_RE.test(cur);
+      for (const secret of literalSecrets) {
+        cur = cur.split(secret).join('[REDACTED_CARD_FIELD]');
+        if (hasInvisible && secret.length <= 256) {
+          cur = cur.replace(DefaultCardFieldGuard.flexInvisibleRegex(secret, 'gu'), '[REDACTED_CARD_FIELD]');
         }
       }
-    }
-    for (const cvv of cvvSecrets) {
-      // Currency-safe standalone 3- or 4-digit CVV/CVC: never corrupts £742, €742,00, $1,742, or $1234.56
-      out = out.replace(DefaultCardFieldGuard.cvvBoundaryRegex(cvv, 'gu'), '[REDACTED_CVV]');
+      if (longDigitSecrets.length > 0) {
+        for (const { run, digits } of digitRuns(cur)) {
+          if (digits.length >= 12 && longDigitSecrets.some((s) => digits.includes(s))) {
+            cur = cur.split(run).join('[REDACTED_CARD_FIELD]');
+          }
+        }
+      }
+      for (const cvv of cvvSecrets) {
+        // Currency-safe standalone 3- or 4-digit CVV/CVC: never corrupts £742, €742,00, $1,742, or $1234.56
+        cur = cur.replace(DefaultCardFieldGuard.cvvBoundaryRegex(cvv, 'gu'), '[REDACTED_CVV]');
+      }
+      return cur;
+    };
+
+    out = applyRedactionPass(out);
+    if (/%[0-9a-fA-F]{2}/.test(out)) {
+      const decoded = safeDecodePercent(out);
+      if (decoded !== out) {
+        const decodedRedacted = applyRedactionPass(decoded);
+        if (decodedRedacted !== decoded) {
+          out = decodedRedacted;
+        }
+      }
     }
     return out;
   }

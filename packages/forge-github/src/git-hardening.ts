@@ -33,9 +33,12 @@ export class ForgeGitHardeningError extends Error {
 }
 
 const STATIC_HARDENED_GIT_FLAGS: readonly string[] = [
+  '--no-pager',
   '-c', 'core.hooksPath=/dev/null',
   '-c', 'core.fsmonitor=false',
   '-c', 'core.sshCommand=false',
+  '-c', 'core.protectHFS=true',
+  '-c', 'core.protectNTFS=true',
   '-c', 'protocol.allow=never',
   '-c', 'protocol.http.allow=never',
   '-c', 'protocol.git.allow=never',
@@ -1199,6 +1202,7 @@ interface ConfigNeutralizationFindings {
   readonly httpExtraHeaders: Set<string>;
   readonly httpFollowRedirects: Set<string>;
   readonly httpCurloptResolves: Set<string>;
+  readonly pagerCommands: Set<string>;
   diffExternal: boolean;
   gpgProgram: boolean;
   objectFormatSha256: boolean;
@@ -1288,7 +1292,14 @@ function inspectConfigFileRecursive(
 
   const entries = parseGitConfigStrict(content, normalized);
   for (const entry of entries) {
-    if (entry.section === 'core' && entry.subsection === undefined && entry.key === 'worktree') {
+    if (entry.section === 'core' && entry.subsection === undefined && (entry.key === 'protecthfs' || entry.key === 'protectntfs')) {
+      const trimmedVal = entry.value.trim();
+      if (trimmedVal.length > 0 && /^(?:false|no|off|0)$/i.test(trimmedVal)) {
+        throw new ForgeGitHardeningError(
+          `Refusing repo-local "core.${entry.key}" disable override in "${normalized}"`,
+        );
+      }
+    } else if (entry.section === 'core' && entry.subsection === undefined && entry.key === 'worktree') {
       if (options?.isSubmoduleConfig === true && depth === 0) {
         assertSafeSubmoduleCoreWorktree(normalized, entry.value, options.allowedWorktreeRoots ?? []);
       } else {
@@ -1439,6 +1450,13 @@ function inspectConfigFileRecursive(
           findings.httpCurloptResolves.add(assertNeutralizableSubsection(entry.subsection, 'http', normalized));
         }
       }
+    } else if (entry.section === 'pager') {
+      if (entry.subsection !== undefined || !/^[a-z0-9-]+$/i.test(entry.key)) {
+        throw new ForgeGitHardeningError(
+          `Refusing non-neutralizable repo-local pager override in "${normalized}"`,
+        );
+      }
+      findings.pagerCommands.add(entry.key.toLowerCase());
     } else if ((entry.section === 'include' || entry.section === 'includeif') && entry.key === 'path' && entry.value) {
       const target = resolveIncludePath(normalized, entry.value);
       if (target !== null) {
@@ -1541,6 +1559,7 @@ export function buildHardenedGitArgs(
       httpExtraHeaders: new Set<string>(),
       httpFollowRedirects: new Set<string>(),
       httpCurloptResolves: new Set<string>(),
+      pagerCommands: new Set<string>(),
       diffExternal: false,
       gpgProgram: false,
       objectFormatSha256: false,
@@ -1677,6 +1696,9 @@ export function buildHardenedGitArgs(
     }
     for (const name of [...findings.httpCurloptResolves].sort()) {
       hardenedFlags.push('-c', `http.${name}.curloptResolve=`);
+    }
+    for (const cmd of [...findings.pagerCommands].sort()) {
+      hardenedFlags.push('-c', `pager.${cmd}=false`);
     }
   }
 

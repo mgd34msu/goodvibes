@@ -34,6 +34,8 @@ export interface ImportV3Options {
   readonly sourceDir?: string | undefined;
   /** Target v4 EventSink (`~/.goodvibes/v4/goodvibes.db`). */
   readonly sink: EventSink;
+  /** Active v4 data directory; importing from this path or any descendant of it is strictly refused. */
+  readonly activeDataDir?: string | undefined;
 }
 
 export interface ArchiveV3Result {
@@ -958,6 +960,14 @@ function sanitizeSettingValue(val: unknown): unknown {
   return redactValue(stripSensitiveSettingKeys(val), 'local');
 }
 
+const REQUIRES_HTTPS_CHANNEL_KINDS = new Set(['slack', 'discord', 'telegram']);
+
+function maskInlineBotTokens(text: string): string {
+  return text
+    .replace(/(\/bot|\bbot)\d{6,}(?::|%3A)[A-Za-z0-9_-]{20,}/gi, '$1[REDACTED_BOT_TOKEN]')
+    .replace(/(?<![A-Za-z0-9])\d{6,}(?::|%3A)[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/gi, '[REDACTED_BOT_TOKEN]');
+}
+
 function sanitizeHttpUrl(rawUrl: string, blockPrivateHosts = false): string | null {
   try {
     const parsed = new URL(rawUrl.trim());
@@ -967,21 +977,65 @@ function sanitizeHttpUrl(rawUrl: string, blockPrivateHosts = false): string | nu
     if (blockPrivateHosts && isRestrictedHost(parsed.hostname)) {
       return null;
     }
-    const base = redactLocalText(`${parsed.origin}${parsed.pathname}`);
+    const rawOriginPath = `${parsed.origin}${parsed.pathname}`
+      .replace(/(https?:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/)[^\s?#]+/gi, '$1[REDACTED_WEBHOOK]');
+    const base = redactLocalText(maskInlineBotTokens(rawOriginPath));
     const queryParts: string[] = [];
     for (const [k, v] of parsed.searchParams.entries()) {
       if (SENSITIVE_QUERY_PARAM_RE.test(k)) {
         queryParts.push(`${encodeURIComponent(k)}=[REDACTED]`);
       } else {
-        queryParts.push(`${encodeURIComponent(k)}=${encodeURIComponent(redactLocalText(v))}`);
+        queryParts.push(`${encodeURIComponent(k)}=${encodeURIComponent(redactLocalText(maskInlineBotTokens(v)))}`);
       }
     }
     const query = queryParts.length > 0 ? `?${queryParts.join('&')}` : '';
-    const hash = parsed.hash ? `#${redactLocalText(parsed.hash.slice(1))}` : '';
+    const hash = parsed.hash ? `#${redactLocalText(maskInlineBotTokens(parsed.hash.slice(1)))}` : '';
     return `${base}${query}${hash}`;
   } catch {
     return null;
   }
+}
+
+/**
+ * Validate and mask a URL channel target identically to `mod-channels`'s secret-storage contract:
+ * - Enforces `https:` for `slack`, `discord`, and `telegram` (rejecting cleartext `http://`).
+ * - Rejects embedded URL credentials and restricted/private/metadata hosts.
+ * - Masks ALL path/query/hash credentials so zero plaintext webhook or bot secrets are persisted
+ *   in SQLite and `mod-channels`'s `/\[REDACTED(?:_WEBHOOK)?\]/` missing-secret guard always fires.
+ */
+function sanitizeImportedChannelUrl(
+  kind: string,
+  rawUrl: string,
+): { readonly ok: true; readonly maskedTarget: string } | { readonly ok: false; readonly reason: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, reason: 'invalid URL' };
+  }
+  if (REQUIRES_HTTPS_CHANNEL_KINDS.has(kind)) {
+    if (parsed.protocol !== 'https:') {
+      return { ok: false, reason: `${kind} URL targets must use https:// (got ${parsed.protocol})` };
+    }
+  } else if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, reason: `unsupported channel URL protocol ${parsed.protocol}` };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: 'URL with embedded credentials is not permitted' };
+  }
+  if (isRestrictedHost(parsed.hostname)) {
+    return { ok: false, reason: `blocked restricted channel host "${parsed.hostname}"` };
+  }
+  const normalized = parsed.toString();
+  if (/^https:\/\/hooks\.slack\.com\/services\//i.test(normalized)) {
+    return { ok: true, maskedTarget: 'https://hooks.slack.com/services/[REDACTED_WEBHOOK]' };
+  }
+  const discordMatch = /^(https:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/)/i.exec(normalized);
+  if (discordMatch) {
+    return { ok: true, maskedTarget: `${discordMatch[1]!}[REDACTED_WEBHOOK]` };
+  }
+  const maskedSearch = parsed.search ? '?[REDACTED]' : '';
+  return { ok: true, maskedTarget: `${parsed.origin}/[REDACTED]${maskedSearch}` };
 }
 
 const PERMISSION_MODE_STRICTNESS: Readonly<Record<string, number>> = {
@@ -1140,22 +1194,45 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     };
   }
   const normSourceReal = sourceDirReal.length > 1 ? sourceDirReal.replace(/\/+$/, '') : sourceDirReal;
+  const normSourceLex = resolve(sourceDir).length > 1 ? resolve(sourceDir).replace(/\/+$/, '') : resolve(sourceDir);
   const homeResolved = resolve(homedir());
   let homeReal = homeResolved;
   try { homeReal = realpathSync(homeResolved); } catch { /* ignore */ }
   const tmpResolved = resolve(tmpdir());
   let tmpReal = tmpResolved;
   try { tmpReal = realpathSync(tmpResolved); } catch { /* ignore */ }
-  if (
-    FORBIDDEN_SYSTEM_ROOTS.has(normSourceReal)
-    || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => normSourceReal.startsWith(prefix))
-    || normSourceReal === homeResolved
-    || normSourceReal === homeReal
-    || normSourceReal === tmpResolved
-    || normSourceReal === tmpReal
-    || isSensitiveHomeSubpath(normSourceReal)
-  ) {
-    throw new Error(`Refused unsafe v3 sourceDir: "${sourceDir}"`);
+  const activeV4Dirs = new Set<string>(collectActiveV4DataDirs(options.activeDataDir));
+  const sinkDbFilename = typeof options.sink.db.filename === 'string' ? options.sink.db.filename.trim() : '';
+  if (sinkDbFilename && sinkDbFilename !== ':memory:') {
+    activeV4Dirs.add(dirname(resolve(sinkDbFilename)));
+  }
+  const activeV4Variants: string[] = [];
+  for (const dir of activeV4Dirs) {
+    for (const variant of resolvePathVariants(dir)) {
+      if (!activeV4Variants.includes(variant)) activeV4Variants.push(variant);
+    }
+  }
+  for (const candidate of [normSourceLex, normSourceReal]) {
+    if (
+      FORBIDDEN_SYSTEM_ROOTS.has(candidate)
+      || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => candidate.startsWith(prefix))
+      || candidate === homeResolved
+      || candidate === homeReal
+      || candidate === tmpResolved
+      || candidate === tmpReal
+      || isSensitiveHomeSubpath(candidate)
+    ) {
+      throw new Error(`Refused unsafe v3 sourceDir: "${sourceDir}"`);
+    }
+    const gvVer = isInsideGoodVibesVersionedDir(candidate);
+    if (gvVer.inside && !gvVer.isExactV3) {
+      throw new Error(`Refused versioned GoodVibes directory as v3 sourceDir: "${sourceDir}"`);
+    }
+    for (const activeCand of activeV4Variants) {
+      if (isPathEqualOrInside(activeCand, candidate)) {
+        throw new Error(`Refused active GoodVibes v4 data directory as v3 sourceDir: "${sourceDir}"`);
+      }
+    }
   }
   const safeFile = (fullPath: string): boolean => isSafeContainedFile(sourceDirReal, sourceDirReal, fullPath);
   const safeDir = (fullPath: string): boolean => isSafeContainedDir(sourceDirReal, sourceDirReal, fullPath);
@@ -1272,6 +1349,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     'workspaces.json',
     join('shared', 'workspace-registrations.json'),
     join('shared', 'workspaces.json'),
+    join('shared', 'projects.json'),
     join('daemon', 'workspaces.json'),
   ];
   for (const rel of projectPaths) {
@@ -1825,18 +1903,36 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
 
         let workspaceRoot: string | undefined;
         if (rawWorkspaceRoot !== undefined) {
-          try {
-            workspaceRoot = validateImportedWorkspaceRoot(
-              rawWorkspaceRoot,
-              sourceDir,
-              sourceDirReal,
-              'permission rule workspaceRoot',
-            );
-          } catch (err) {
-            addWarning(
-              `Skipped v3 permission rule for "${toolName}" in ${rel}: unsafe workspaceRoot "${rawWorkspaceRoot}" (${safeErrorSummary(err)})`,
-            );
-            continue;
+          if (action === 'allow') {
+            try {
+              workspaceRoot = validateImportedWorkspaceRoot(
+                rawWorkspaceRoot,
+                sourceDir,
+                sourceDirReal,
+                'permission rule workspaceRoot',
+              );
+            } catch (err) {
+              addWarning(
+                `Skipped v3 permission rule for "${toolName}" in ${rel}: unsafe workspaceRoot "${rawWorkspaceRoot}" (${safeErrorSummary(err)})`,
+              );
+              continue;
+            }
+          } else {
+            if (
+              rawWorkspaceRoot.includes('\0')
+              || /[\x00-\x1f\x7f]/.test(rawWorkspaceRoot)
+              || !isAbsolute(rawWorkspaceRoot)
+              || rawWorkspaceRoot.startsWith('~')
+              || rawWorkspaceRoot.includes('$HOME')
+              || rawWorkspaceRoot.split(/[\\/]+/).includes('..')
+            ) {
+              addWarning(
+                `Skipped v3 permission rule for "${toolName}" in ${rel}: unsafe workspaceRoot "${rawWorkspaceRoot}"`,
+              );
+              continue;
+            }
+            const normWs = resolve(rawWorkspaceRoot);
+            workspaceRoot = normWs.length > 1 ? normWs.replace(/\/+$/, '') : normWs;
           }
         }
         if (scope === 'workspace' && workspaceRoot === undefined) {
@@ -1879,6 +1975,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         if (rawPathPrefix !== undefined) {
           if (
             rawPathPrefix.includes('\0')
+            || /[\x00-\x1f\x7f]/.test(rawPathPrefix)
             || rawPathPrefix.startsWith('~')
             || rawPathPrefix.includes('$HOME')
             || rawPathPrefix.split(/[\\/]+/).includes('..')
@@ -1886,18 +1983,34 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
             addWarning(`Skipped v3 permission rule for "${toolName}" in ${rel}: unsafe pathPrefix`);
             continue;
           }
-          try {
-            pathPrefix = validateImportedWorkspaceRoot(
-              rawPathPrefix,
-              sourceDir,
-              sourceDirReal,
-              'permission rule pathPrefix',
-            );
-          } catch (err) {
-            addWarning(
-              `Skipped v3 permission rule for "${toolName}" in ${rel}: unsafe pathPrefix (${safeErrorSummary(err)})`,
-            );
-            continue;
+          if (action === 'allow') {
+            try {
+              pathPrefix = validateImportedWorkspaceRoot(
+                rawPathPrefix,
+                sourceDir,
+                sourceDirReal,
+                'permission rule pathPrefix',
+              );
+            } catch (err) {
+              addWarning(
+                `Skipped v3 permission rule for "${toolName}" in ${rel}: unsafe pathPrefix (${safeErrorSummary(err)})`,
+              );
+              continue;
+            }
+          } else if (isAbsolute(rawPathPrefix)) {
+            const normAbs = resolve(rawPathPrefix);
+            pathPrefix = normAbs.length > 1 ? normAbs.replace(/\/+$/, '') : normAbs;
+          } else {
+            // Preserve clean workspace-relative deny prefixes (e.g. `secrets/`, `./private/keys`)
+            const normRel = rawPathPrefix
+              .replace(/\\/g, '/')
+              .replace(/^(?:\.\/)+/, '')
+              .replace(/\/+$/, '');
+            if (!normRel || normRel === '.') {
+              addWarning(`Skipped v3 permission rule for "${toolName}" in ${rel}: empty relative pathPrefix`);
+              continue;
+            }
+            pathPrefix = normRel;
           }
         }
         const id = typeof r['id'] === 'string' && r['id'].trim()
@@ -2625,18 +2738,37 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
                   ? r['webhookUrl'].trim()
                   : '';
           if (!VALID_CHANNEL_KINDS.has(rawKind) || !label || !rawTarget) continue;
-          let safeTarget = redactLocalText(rawTarget);
-          if (rawKind === 'webhook' || /^[a-z][a-z0-9+.-]*:\/\//i.test(rawTarget)) {
-            const sanitized = sanitizeHttpUrl(rawTarget, true);
-            if (!sanitized) continue;
-            safeTarget = sanitized;
+          const safeLabel = redactLocalText(label);
+          const isUrlTarget = rawKind === 'webhook' || /^[a-z][a-z0-9+.-]*:\/\//i.test(rawTarget);
+          let safeTarget: string;
+          let requiresSecretReregistration = false;
+          if (isUrlTarget) {
+            const checked = sanitizeImportedChannelUrl(rawKind, rawTarget);
+            if (!checked.ok) {
+              addWarning(`Skipped v3 ${rawKind} channel "${safeLabel}" in ${rel}: ${checked.reason}`);
+              continue;
+            }
+            safeTarget = checked.maskedTarget;
+            requiresSecretReregistration = true;
+          } else {
+            safeTarget = redactLocalText(maskInlineBotTokens(rawTarget));
+            if (safeTarget !== rawTarget || /\[REDACTED(?:_[A-Z]+)*\]/.test(safeTarget)) {
+              requiresSecretReregistration = true;
+            }
           }
           const id = typeof r['id'] === 'string' && r['id'].trim()
             ? `v3_${r['id'].trim()}`
-            : deterministicId('ch', `${rel}:${idx}:${rawKind}:${label}:${safeTarget}`);
-          const enabled = r['enabled'] === false ? 0 : 1;
-          const res = insert.run(id, rawKind, redactLocalText(label), safeTarget, enabled, Date.now());
-          if (res.changes > 0) channelsImported += 1;
+            : deterministicId('ch', `${rel}:${idx}:${rawKind}:${safeLabel}:${safeTarget}`);
+          const enabled = requiresSecretReregistration || r['enabled'] === false ? 0 : 1;
+          const res = insert.run(id, rawKind, safeLabel, safeTarget, enabled, Date.now());
+          if (res.changes > 0) {
+            channelsImported += 1;
+            if (requiresSecretReregistration) {
+              addWarning(
+                `Imported v3 ${rawKind} channel "${safeLabel}" disabled with a masked target; re-register its secret target via "channels.upsert".`,
+              );
+            }
+          }
         }
       }
     } catch (err) {

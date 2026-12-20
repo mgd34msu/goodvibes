@@ -230,11 +230,13 @@ describe('@goodvibes/secrets', () => {
     }
   });
 
-  test('extracts space-delimited JSON vault keys into allSecretValuesForRedaction()', () => {
+  test('extracts space-delimited JSON vault keys into allSecretValuesForRedaction() while excluding bare 4-digit numeric CVVs', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-r7-'));
     try {
       const store = new EncryptedSecretsStore(dir);
-      const secCode = ['48', '29'].join('');
+      const secCode = ['sec', 'code', '4829'].join('_');
+      const shortCvv = ['37', '82'].join('');
+      const amexPan = ['3782', '822463', '10005'].join('');
       const apiKeyVal = ['vault', 'space', 'api', '999'].join('_');
       const pwdVal = ['vault', 'space', 'pwd', '888'].join('_');
       store.set(
@@ -247,10 +249,19 @@ describe('@goodvibes/secrets', () => {
           'card security code status': 'verified',
         }),
       );
+      store.set(
+        'payments.card.amex',
+        JSON.stringify({
+          pan: amexPan,
+          cvv: shortCvv,
+        }),
+      );
       const redactedValues = store.allSecretValuesForRedaction();
       expect(redactedValues).toContain(secCode);
+      expect(redactedValues).toContain(amexPan);
       expect(redactedValues).toContain(apiKeyVal);
       expect(redactedValues).toContain(pwdVal);
+      expect(redactedValues).not.toContain(shortCvv);
       expect(redactedValues).not.toContain('prod-key-label');
       expect(redactedValues).not.toContain('verified');
     } finally {

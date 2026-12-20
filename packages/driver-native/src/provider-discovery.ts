@@ -34,6 +34,7 @@ import {
   isUnresolvedSecretRef,
   lookupCredential,
   lookupCredentialAsync,
+  parseLocalEnvEndpoints,
   parseProviderModel,
   qualifyDiscoveredModelId,
   type FetchLike,
@@ -475,7 +476,11 @@ export async function resolveLiveProviderEndpoint(
   signal?: AbortSignal,
 ): Promise<{ readonly ep: NativeProviderEndpoint; readonly fromCustomResolver: boolean } | undefined> {
     const customProviders = loadCustomProviders(ctx.customProvidersPath);
-    const customProviderIds = new Set(customProviders.map((p) => p.id.toLowerCase()));
+    const localEnvEndpoints = parseLocalEnvEndpoints(env);
+    const customProviderIds = new Set([
+      ...customProviders.map((p) => p.id.toLowerCase()),
+      ...localEnvEndpoints.map((e) => e.id),
+    ]);
     const parsed = parseProviderModel(model, customProviderIds);
     const provider = parsed.provider;
     const customResolved = ctx.resolveEndpoint?.(model);
@@ -541,7 +546,7 @@ export async function resolveLiveProviderEndpoint(
       ep = { ...ep, baseUrl: resolveBedrockRuntimeBaseUrl(region, isMantle, override) };
     }
     const providerSpec = provider ? (BUILTIN_PROVIDER_MAP.get(provider) ?? custom) : undefined;
-    const isSpecLocal = Boolean(providerSpec?.localOnly);
+    const isSpecLocal = Boolean(providerSpec?.localOnly) || Boolean(provider && localEnvEndpoints.some((e) => e.id === provider));
     const bedrockAccessKeyId = !customResolved && isBedrock
       ? await lookupCredentialAsync('AWS_ACCESS_KEY_ID', env, ctx.secretResolverAsync, ctx.secretResolver)
       : undefined;

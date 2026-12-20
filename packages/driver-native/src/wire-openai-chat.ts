@@ -464,8 +464,8 @@ export async function callOpenAiCompatible(
             if (!existing && pendingTools.size >= MAX_STREAM_TOOL_CALLS) {
               throw new Error(`Provider ${endpoint.kind} stream exceeded ${MAX_STREAM_TOOL_CALLS} tool call cap`);
             }
-            const entry = existing ?? { id: tcId ?? randomUUID(), name: '', args: '' };
-            if (tcId) entry.id = tcId;
+            const entry = existing ?? { id: tcId ?? '', name: '', args: '' };
+            if (tcId && !entry.id) entry.id = tcId;
             if (tcName) {
               chargeAccumulatedChars(tcName.length);
               if (!entry.name) entry.name = tcName;
@@ -500,7 +500,7 @@ export async function callOpenAiCompatible(
             malformedArgs = true;
           }
         }
-        return { id: tc.id, name: tc.name, args, ...(malformedArgs ? { malformedArgs: true } : {}) };
+        return { id: tc.id || randomUUID(), name: tc.name, args, ...(malformedArgs ? { malformedArgs: true } : {}) };
       });
 
       return { text, toolCalls: deduplicateToolCallIds(toolCalls), usage, ...(finishReason ? { finishReason } : {}) };
@@ -562,6 +562,21 @@ export function resolveOpenAiToolCallSlot(
 ): number {
   const last = pendingTools.size > 0 ? Math.max(...pendingTools.keys()) : -1;
   if (typeof tc.index === 'number' && Number.isFinite(tc.index)) {
+    const hasMapping = indexSlotMap?.has(tc.index) ?? false;
+    if (!hasMapping && indexSlotMap && pendingTools.has(tc.index)) {
+      if (tc.id) {
+        const entries = [...pendingTools.entries()].reverse();
+        for (const [slot, entry] of entries) {
+          if (entry.id === tc.id && !isDistinctNewToolCallOnEntry(entry, tc)) {
+            indexSlotMap.set(tc.index, slot);
+            return slot;
+          }
+        }
+      }
+      const nextSlot = last + 1;
+      indexSlotMap.set(tc.index, nextSlot);
+      return nextSlot;
+    }
     const mappedSlot = indexSlotMap?.get(tc.index) ?? tc.index;
     const existing = pendingTools.get(mappedSlot);
     if (!existing) {

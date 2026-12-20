@@ -73,7 +73,15 @@
     flex: none;
   }
   .gv-settings-search { display: none; }
-  .gv-settings-nav-footer { display: none; }
+  .gv-settings-nav-footer {
+    margin-top: 0;
+    margin-left: auto;
+    padding-top: 0;
+    border-top: 0;
+    flex: none;
+    display: flex;
+    align-items: center;
+  }
   .gv-topbar {
     min-height: var(--header-h-phone);
     overflow: hidden;
@@ -209,6 +217,7 @@
     padding: 2px 4px;
   }
   .gv-chat-scroll { padding: 14px 14px; }
+  .gv-approval-tray { padding: 8px 12px 0; }
   .gv-composer-wrap { padding: 8px 12px calc(12px + env(safe-area-inset-bottom, 0px)); }
   .gv-dest-root { padding: 16px 14px calc(20px + env(safe-area-inset-bottom, 0px)); }
 }

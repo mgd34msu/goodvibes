@@ -794,4 +794,62 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(exportOut).not.toContain('alice@example.test');
     expect(redactExportText(benignColored, { homeDirectory: '/home/alice', userName: 'alice' })).toBe(benignColored);
   });
+
+  test('short exact secrets never corrupt pattern redactors or leak payment cards, issuer keys, URL passwords, or inline assignments', () => {
+    const amexDash = ['3782', '822463', '10005'].join('-');
+    const stripeTest = ['sk', 'test', 'A'.repeat(24)].join('_');
+    const dbUrl = ['https://', 'admin', ':', 'MyDbSecret99', '@db.internal/app'].join('');
+
+    expect(redactLocalText(amexDash, ['3782'])).toBe('[REDACTED_CARD]');
+    expect(redactLocalText(stripeTest, ['test'])).toBe('[REDACTED_STRIPE_KEY]');
+
+    const pwOut = redactLocalText('password=SuperSecretProductionValue99!', ['pass']);
+    expect(pwOut).not.toContain('SuperSecretProductionValue99!');
+    expect(pwOut).not.toContain('pass');
+
+    const urlOut = redactLocalText(dbUrl, ['http']);
+    expect(urlOut).not.toContain('MyDbSecret99');
+    expect(urlOut).not.toContain('http');
+    expect(urlOut).toContain(':[REDACTED]@db.internal/app');
+
+    // Partial overlap between exact secret and pattern span merges cleanly with zero leakage
+    const overlapOut = redactLocalText('password="abcSECRET_TAIL" extra', ['SECRET_TAIL" extra']);
+    expect(overlapOut).not.toContain('abc');
+    expect(overlapOut).not.toContain('SECRET_TAIL');
+    expect(overlapOut).not.toContain('extra');
+  });
+
+  test('redacts multiline quoted credential assignments exceeding 8,192 chars and truncated unclosed multiline values', () => {
+    const hugeDouble = `password="${'a'.repeat(8200)}\nMY_SECOND_LINE_SECRET" tail`;
+    const hugeDoubleOut = redactLocalText(hugeDouble);
+    expect(hugeDoubleOut).toBe('password="[REDACTED]" tail');
+    expect(hugeDoubleOut).not.toContain('MY_SECOND_LINE_SECRET');
+
+    const hugeSingle = `secret='${'b'.repeat(8200)}\nSINGLE_LINE_2_SECRET' tail`;
+    const hugeSingleOut = redactLocalText(hugeSingle);
+    expect(hugeSingleOut).toBe("secret='[REDACTED]' tail");
+    expect(hugeSingleOut).not.toContain('SINGLE_LINE_2_SECRET');
+
+    const truncDouble = 'password="line1\nLEAKED_TRUNCATED_LINE_2\nLEAKED_LINE_3';
+    const truncDoubleOut = redactLocalText(truncDouble);
+    expect(truncDoubleOut).toBe('password="[REDACTED]');
+    expect(truncDoubleOut).not.toContain('LEAKED_TRUNCATED_LINE_2');
+    expect(truncDoubleOut).not.toContain('LEAKED_LINE_3');
+
+    const truncSingle = "passphrase='line1\nLEAKED_SINGLE_TRUNC_2";
+    const truncSingleOut = redactLocalText(truncSingle);
+    expect(truncSingleOut).toBe("passphrase='[REDACTED]");
+    expect(truncSingleOut).not.toContain('LEAKED_SINGLE_TRUNC_2');
+  });
+
+  test('handles already-redacted [REDACTED] inline assignments idempotently without trailing brackets while still redacting spoofed suffixes', () => {
+    expect(redactLocalText('/remote pair --token [REDACTED] --api-key=[REDACTED]')).toBe(
+      '/remote pair --token [REDACTED] --api-key=[REDACTED]',
+    );
+    expect(redactLocalText('token=[REDACTED_TOKEN], ok=1')).toBe('token=[REDACTED_TOKEN], ok=1');
+    expect(redactLocalText('[api_key=[REDACTED]]')).toBe('[api_key=[REDACTED]]');
+    // Spoofed prefix followed by real secret must still redact the entire value cleanly
+    expect(redactLocalText('api_key=[REDACTED]realSecretValue999 next')).toBe('api_key=[REDACTED] next');
+    expect(redactLocalText('api_key=pre[REDACTED]post next')).toBe('api_key=[REDACTED] next');
+  });
 });

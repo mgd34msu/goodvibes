@@ -156,11 +156,58 @@ export const RECURSIVE_SEARCH_CMD_NAMES = new Set([
   'patch', 'rsync', 'cp', 'scp',
 ]);
 export const FLAG_GATED_RECURSIVE_CMDS = new Set(['ls', 'chmod', 'chown', 'chgrp']);
+
+/**
+ * Matches a GNU `getopt_long` or Git `parse-options` long option token (`--opt`, `--opt=val`,
+ * or any unambiguous prefix `--op` / `--op=val` of at least `minPrefixLen` characters including `--`).
+ */
+export function matchLongOpt(
+  tok: string,
+  fullOpt: string,
+  minPrefixLen = 3,
+): { readonly matched: true; readonly hasEq: boolean; readonly eqValue: string | undefined } | null {
+  if (!tok.startsWith('--') || tok === '--') return null;
+  const eq = tok.indexOf('=');
+  const name = eq > 0 ? tok.slice(0, eq) : tok;
+  if (name.length < minPrefixLen || name.length > fullOpt.length) return null;
+  if (!fullOpt.startsWith(name)) return null;
+  return {
+    matched: true,
+    hasEq: eq > 0,
+    eqValue: eq > 0 ? tok.slice(eq + 1) : undefined,
+  };
+}
+
+export function matchesLongOpt(tok: string, fullOpt: string, minPrefixLen = 3): boolean {
+  return matchLongOpt(tok, fullOpt, minPrefixLen) !== null;
+}
+
+export function matchesBoolLongOpt(tok: string, fullOpt: string, minPrefixLen = 3): boolean {
+  const m = matchLongOpt(tok, fullOpt, minPrefixLen);
+  return m !== null && !m.hasEq;
+}
+
+/**
+ * Linear-time O(N) check for whether any single line contains a match of `headRe`
+ * strictly before a match of `tailRe` (eliminates O(N^2) backtracking from `A[^\n]*B`).
+ */
+export function lineHasOrderedMatch(text: string, headRe: RegExp, tailRe: RegExp): boolean {
+  for (const line of text.split(/\r?\n/)) {
+    const first = headRe.exec(line);
+    if (!first) continue;
+    const rest = line.slice(first.index + first[0].length);
+    if (tailRe.test(rest)) return true;
+  }
+  return false;
+}
+
 export function hasRecursiveFlag(args: readonly string[]): boolean {
   for (const raw of args) {
     const clean = raw.replace(/^["']|["']$/g, '');
     if (clean === '--') break;
-    if (clean === '--recursive' || /^-[a-zA-Z]*R[a-zA-Z]*$/.test(clean)) {
+    // In GNU ls/chmod/chown/chgrp, `--rec` is the shortest unambiguous prefix of `--recursive`
+    // (avoiding `--reverse` in ls and `--reference` in chmod/chown/chgrp).
+    if (matchesBoolLongOpt(clean, '--recursive', 5) || /^-[a-zA-Z]*R[a-zA-Z]*$/.test(clean)) {
       return true;
     }
   }
@@ -362,10 +409,14 @@ export const GIT_RUNNING_SECTIONS: ReadonlySet<string> = new Set([
   'sequence', 'protocol', 'remote', 'gc', 'pager', 'interactive', 'instaweb', 'web',
   'browser', 'guitool', 'man', 'sendemail', 'submodule', 'maintenance',
 ]);
-export const GIT_EXEC_CONFIG_RE = new RegExp(
-  `\\bgit\\b[^\\n]*(?:\\s-c\\s*["']?|\\s--config-env(?:=|\\s+)["']?|\\sconfig(?:\\s+--[a-z-]+)*\\s+["']?)(?:${GIT_RUNNING_KEY_PATTERN})`,
+const GIT_HEAD_RE = /\bgit\b/i;
+const GIT_EXEC_CONFIG_TAIL_RE = new RegExp(
+  `(?:\\s-c\\s*["']?|\\s--config-env(?:=|\\s+)["']?|\\sconfig(?:\\s+--[a-z-]+)*\\s+["']?)(?:${GIT_RUNNING_KEY_PATTERN})`,
   'i',
 );
+export function hasGitExecConfigText(text: string): boolean {
+  return lineHasOrderedMatch(text, GIT_HEAD_RE, GIT_EXEC_CONFIG_TAIL_RE);
+}
 export const GIT_EXEC_ENV_RE = /\b(?:GIT_SSH_COMMAND|GIT_SSH|GIT_PAGER|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_EXTERNAL_DIFF|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_EXEC_PATH|GIT_TEMPLATE_DIR|GIT_ASKPASS|GIT_PROXY_COMMAND)\s*\+?=/i;
 const RUNS_MORE_CODE_ENV_CORE =
   'LD_[A-Z0-9_]+|DYLD_[A-Z0-9_]+|GCONV_PATH|GLIBC_TUNABLES|BASH_FUNC_[^\\s=]+'
@@ -389,10 +440,58 @@ const RUNS_MORE_CODE_ENV_CORE =
 export const RUNS_MORE_CODE_ENV_RE = new RegExp(`^(?:${RUNS_MORE_CODE_ENV_CORE.replace('BASH_FUNC_[^\\s=]+', 'BASH_FUNC_.+')})$`, 'i');
 export const RUNS_MORE_CODE_ASSIGN_RE = new RegExp(`(?:^|[\\s;|&(\`'"'])(?:${RUNS_MORE_CODE_ENV_CORE})\\s*\\+?=`, 'i');
 export const SSH_EXEC_OPT_VAL_RE = /^\s*(?:LocalCommand|PermitLocalCommand|ProxyCommand|RemoteCommand|ProxyJump|KnownHostsCommand|Include|PKCS11Provider|SecurityKeyProvider)(?:\s*=|\s+)/i;
-export const SSH_EXEC_OPT_RE = /\b(?:ssh|mosh|autossh|slogin|scp|sftp)\b[^\n]*(?:-o\s*["']?(?:LocalCommand|PermitLocalCommand|ProxyCommand|RemoteCommand|ProxyJump|KnownHostsCommand|Include|PKCS11Provider|SecurityKeyProvider)|(?:^|[\s@\[])(?:localhost\.?|127\.\d{1,3}(?:\.\d{1,3}){0,3}|0\.0\.0\.0|::1|::ffff:127\.\d+\.\d+\.\d+)(?=$|[\s:\]/"']))/i;
-export const SSH_CONFIG_FILE_RE = /\b(?:ssh|mosh|autossh|slogin|scp|sftp)\b[^\n]*(?:^|\s)-[a-zA-Z]*[FJ](?:\s|\S)/;
+const SSH_HEAD_RE = /\b(?:ssh|mosh|autossh|slogin|scp|sftp)\b/i;
+const SSH_EXEC_OPT_TAIL_RE = /(?:-o\s*["']?(?:LocalCommand|PermitLocalCommand|ProxyCommand|RemoteCommand|ProxyJump|KnownHostsCommand|Include|PKCS11Provider|SecurityKeyProvider)|(?:^|[\s@\[])(?:localhost\.?|127\.\d{1,3}(?:\.\d{1,3}){0,3}|0\.0\.0\.0|::1|::ffff:127\.\d+\.\d+\.\d+)(?=$|[\s:\]/"']))/i;
+const SSH_CONFIG_FILE_TAIL_RE = /(?:^|\s)-[a-zA-Z]*[FJ](?:\s|\S)/;
+export function hasSshExecOptText(text: string): boolean {
+  return lineHasOrderedMatch(text, SSH_HEAD_RE, SSH_EXEC_OPT_TAIL_RE);
+}
+export function hasSshConfigFileText(text: string): boolean {
+  return lineHasOrderedMatch(text, SSH_HEAD_RE, SSH_CONFIG_FILE_TAIL_RE);
+}
 export const PROC_SECRETS_RE = /\/proc\/(?:\d+|self|thread-self)\/(?:environ|cmdline|mem|maps|root(?:\/|$)|fd(?:\/|$))/i;
-export const DOCKER_HOME_MOUNT_RE = /\b(?:docker|podman|nerdctl|finch)\b[^\n]*(?:(?:^|\s)(?:-[bdiknrtz]*v(?:\s+|=)?|--volume(?:\s+|=))["']?(?:[^:\s"']*\.goodvibes|\/:~|\$HOME|\$\{HOME\}|~\/?:|\/:\/)|--mount(?:\s+|=)["']?[^\s"']*(?:src|source)=(?:[^,\s"']*\.goodvibes|\$HOME|\$\{HOME\}|~|\/(?:,|$)))/i;
+const DOCKER_HEAD_RE = /\b(?:docker|podman|nerdctl|finch)\b/i;
+const DOCKER_VOLUME_DANGEROUS_VAL_RE = /^(?:[^:\s"']*\.goodvibes|\/:~|\$HOME|\$\{HOME\}|~\/?:|\/:\/)/i;
+const DOCKER_MOUNT_DANGEROUS_SRC_RE = /^(?:src|source)=(?:[^,\s"']*\.goodvibes|\$HOME|\$\{HOME\}|~|\/$)/i;
+export function hasDockerHomeMountText(text: string): boolean {
+  for (const line of text.split(/\r?\n/)) {
+    const first = DOCKER_HEAD_RE.exec(line);
+    if (!first) continue;
+    const rest = line.slice(first.index + first[0].length);
+    const tokens = rest.trim().split(/\s+/).filter(Boolean);
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i]!;
+      let volVal: string | undefined;
+      if (/^-[bdiknrtz]*v$/i.test(tok) || /^--volume$/i.test(tok)) {
+        volVal = tokens[i + 1];
+      } else if (/^-[bdiknrtz]*v=/i.test(tok)) {
+        volVal = tok.slice(tok.indexOf('=') + 1);
+      } else if (/^-[bdiknrtz]*v./i.test(tok)) {
+        volVal = tok.slice(tok.toLowerCase().indexOf('v') + 1);
+      } else if (/^--volume=/i.test(tok)) {
+        volVal = tok.slice('--volume='.length);
+      }
+      if (volVal !== undefined) {
+        const cleaned = volVal.replace(/^["']/, '');
+        if (DOCKER_VOLUME_DANGEROUS_VAL_RE.test(cleaned)) return true;
+        continue;
+      }
+      let mountVal: string | undefined;
+      if (/^--mount$/i.test(tok)) {
+        mountVal = tokens[i + 1];
+      } else if (/^--mount=/i.test(tok)) {
+        mountVal = tok.slice('--mount='.length);
+      }
+      if (mountVal !== undefined) {
+        const cleaned = mountVal.replace(/^["']|["']$/g, '');
+        for (const field of cleaned.split(',')) {
+          if (DOCKER_MOUNT_DANGEROUS_SRC_RE.test(field)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
 export const SEARCH_TOOL_NAME_RE = /(?:^|:)(?:glob|grep|grep_search|find|find_by_name|find_files|search|ripgrep|ls|list_dir|list_directory|listdir)$/i;
 export const PATTERN_FIRST_SEARCH_CMDS = new Set(['rg', 'ripgrep', 'grep', 'egrep', 'fgrep', 'ag', 'ack', 'fd', 'fdfind']);
 // Fail-closed boolean flag allowlist for recursive search tools when `cmdBase` covers a GoodVibes home.
@@ -996,24 +1095,35 @@ export function buildShellAssignedVarMap(
  * across multiple bounded passes so dynamic variable-built paths like
  * `H="$HOME"; G=.good; V=vibes; cat "$H/$G$V/v4/config.json"` resolve to concrete path candidates.
  */
+const EMPTY_ASSIGNED_VAR_MAP: ReadonlyMap<string, readonly string[]> = new Map();
+
 export function expandShellAssignedVars(
   raw: string,
   assignedValues: ReadonlyMap<string, readonly string[]>,
   homeDir: string,
   baseDir: string,
-): { readonly values: readonly string[]; readonly truncated: boolean; readonly hasOpaqueAssignedVar: boolean } {
-  if (!raw.includes('$') || assignedValues.size === 0) {
-    return { values: [raw], truncated: false, hasOpaqueAssignedVar: false };
+): {
+  readonly values: readonly string[];
+  readonly truncated: boolean;
+  readonly hasOpaqueAssignedVar: boolean;
+  readonly hasUnresolvedVar: boolean;
+} {
+  if (!raw.includes('$')) {
+    return { values: [raw], truncated: false, hasOpaqueAssignedVar: false, hasUnresolvedVar: false };
   }
   let current: string[] = [raw];
   let truncated = false;
   let hasOpaqueAssignedVar = false;
-  const varRefRe = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?(?:([:#%/+?=^,@-])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)/;
+  let hasUnresolvedVar = false;
+  const bracedVarRefRe = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?(?:([:#%/+?=^,@-])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)/;
+  const simpleVarRefRe = /\$([A-Za-z_][A-Za-z0-9_]*)/;
 
   for (let pass = 0; pass < MAX_ASSIGNED_VAR_PASSES; pass += 1) {
     const nextSet = new Set<string>();
     let anyChanged = false;
     for (const cand of current) {
+      const hasClosingBrace = cand.includes('}');
+      const varRefRe = hasClosingBrace ? bracedVarRefRe : simpleVarRefRe;
       let searchFrom = 0;
       let expandedThis = false;
       while (searchFrom < cand.length) {
@@ -1022,9 +1132,9 @@ export function expandShellAssignedVars(
         if (!m) break;
         const matchStart = searchFrom + m.index;
         const matchEnd = matchStart + m[0].length;
-        const varName = (m[1] ?? m[4])!;
-        const op = m[2];
-        const opArg = m[3];
+        const varName = (hasClosingBrace ? (m[1] ?? m[4]) : m[1])!;
+        const op = hasClosingBrace ? m[2] : undefined;
+        const opArg = hasClosingBrace ? m[3] : undefined;
         const replacements: string[] = [];
         const pushRep = (val: string): void => {
           if (!replacements.includes(val)) replacements.push(val);
@@ -1052,13 +1162,17 @@ export function expandShellAssignedVars(
             }
           }
         };
+        let resolvedConcrete = false;
         if (varName === 'HOME' && homeDir) {
+          resolvedConcrete = true;
           applyParamOp(homeDir);
         } else if (varName === 'PWD' && baseDir) {
+          resolvedConcrete = true;
           applyParamOp(baseDir);
         }
         const tracked = assignedValues.get(varName);
-        if (tracked) {
+        if (tracked && tracked.length > 0) {
+          resolvedConcrete = true;
           for (const v of tracked) {
             if (v.includes('$(') || v.includes('`')) {
               hasOpaqueAssignedVar = true;
@@ -1070,9 +1184,13 @@ export function expandShellAssignedVars(
           const fallbackVal = op === ':' && (opArg.startsWith('-') || opArg.startsWith('=') || opArg.startsWith('+'))
             ? opArg.slice(1)
             : opArg;
-          if (fallbackVal) {
-            pushRep(fallbackVal);
-          }
+          pushRep(fallbackVal);
+        }
+        if (!resolvedConcrete) {
+          hasUnresolvedVar = true;
+          // In POSIX/Bash, an unset variable without a non-empty fallback expands to empty string
+          // (e.g. `/dev/s${UNSET}da` -> `/dev/sda`, `.en${UNSET}v` -> `.env`).
+          pushRep('');
         }
         if (replacements.length > 0) {
           const prefix = cand.slice(0, matchStart);
@@ -1105,7 +1223,7 @@ export function expandShellAssignedVars(
       truncated = true;
     }
   }
-  return { values: current, truncated, hasOpaqueAssignedVar };
+  return { values: current, truncated, hasOpaqueAssignedVar, hasUnresolvedVar };
 }
 
 /**
@@ -1128,8 +1246,8 @@ export function shellPathCandidateReachesHomes(
   if (GOODVIBES_HOME_VAR_RE.test(trimmed)) return true;
 
   const candidateInputs: string[] = [trimmed];
-  if (isBuilt !== false && assignedValues && assignedValues.size > 0 && trimmed.includes('$')) {
-    const varExp = expandShellAssignedVars(trimmed, assignedValues, homeDir, baseDir);
+  if (isBuilt !== false && trimmed.includes('$')) {
+    const varExp = expandShellAssignedVars(trimmed, assignedValues ?? EMPTY_ASSIGNED_VAR_MAP, homeDir, baseDir);
     if (varExp.truncated) return true;
     if (
       varExp.hasOpaqueAssignedVar
@@ -1226,9 +1344,19 @@ export function createSameCommandWriteState(): SameCommandWriteState {
 }
 
 const WRITE_REDIRECT_FD_PREFIX_RE = /^\d+>&$/;
-const CP_MV_LN_VALUE_FLAGS = new Set([
-  '-S', '--suffix', '-b', '--backup', '-m', '--mode', '-o', '--owner', '-g', '--group', '-Z', '--context',
-]);
+const CP_MV_LN_VALUE_SHORT_FLAGS = new Set(['-S', '-b', '-m', '-o', '-g', '-Z']);
+const CP_MV_LN_VALUE_LONG_SPECS: ReadonlyArray<readonly [string, number]> = [
+  ['--suffix', 4],
+  ['--backup', 3],
+  ['--mode', 3],
+  ['--owner', 3],
+  ['--group', 3],
+  ['--context', 5],
+];
+function isCpMvLnValueFlagWithoutEq(tok: string): boolean {
+  if (CP_MV_LN_VALUE_SHORT_FLAGS.has(tok)) return true;
+  return CP_MV_LN_VALUE_LONG_SPECS.some(([full, min]) => matchesBoolLongOpt(tok, full, min));
+}
 
 function recordSameCommandWriteTarget(
   rawTarget: string | undefined,
@@ -1304,8 +1432,17 @@ export function recordProgramWritesForScriptCheck(
       if (!afterDash && a.startsWith('-') && a.length > 1) {
         if (built) state.opaqueWrite = true;
         if (
-          (p === 'touch' && (a === '-d' || a === '-r' || a === '-t' || a === '--date' || a === '--reference' || a === '--time'))
-          || (p === 'truncate' && (a === '-r' || a === '-s' || a === '--reference' || a === '--size'))
+          (p === 'touch' && (
+            a === '-d' || a === '-r' || a === '-t'
+            || matchesBoolLongOpt(a, '--date', 3)
+            || matchesBoolLongOpt(a, '--reference', 3)
+            || matchesBoolLongOpt(a, '--time', 3)
+          ))
+          || (p === 'truncate' && (
+            a === '-r' || a === '-s'
+            || matchesBoolLongOpt(a, '--reference', 3)
+            || matchesBoolLongOpt(a, '--size', 3)
+          ))
         ) {
           i += 1;
         }
@@ -1339,7 +1476,8 @@ export function recordProgramWritesForScriptCheck(
       if (!afterDash && a === '--') { afterDash = true; continue; }
       if (!afterDash && a.startsWith('-') && a.length > 1) {
         if (built) state.opaqueWrite = true;
-        if (a === '-t' || a === '--target-directory') {
+        const targetDirOpt = matchLongOpt(a, '--target-directory', 3);
+        if (a === '-t' || (targetDirOpt !== null && !targetDirOpt.hasEq)) {
           const next = args[i + 1];
           if (next !== undefined) {
             targetDir = { value: next, built: Boolean(prog.words[i + 2]?.built) };
@@ -1347,8 +1485,8 @@ export function recordProgramWritesForScriptCheck(
           }
           continue;
         }
-        if (a.startsWith('--target-directory=')) {
-          targetDir = { value: a.slice('--target-directory='.length), built };
+        if (targetDirOpt !== null && targetDirOpt.hasEq) {
+          targetDir = { value: targetDirOpt.eqValue ?? '', built };
           continue;
         }
         if (!a.startsWith('--') && a.includes('t')) {
@@ -1362,7 +1500,7 @@ export function recordProgramWritesForScriptCheck(
           }
           continue;
         }
-        if (CP_MV_LN_VALUE_FLAGS.has(a) && i + 1 < args.length) {
+        if (isCpMvLnValueFlagWithoutEq(a) && i + 1 < args.length) {
           i += 1;
         }
         continue;
@@ -1500,8 +1638,9 @@ export function recordProgramWritesForScriptCheck(
       const built = Boolean(prog.words[i + 1]?.built);
       if (!afterDash && a === '--') { afterDash = true; continue; }
       if (afterDash) continue;
-      if (a === '--spider') { isSpider = true; continue; }
-      if (a === '-O' || a === '--output-document') {
+      if (matchesBoolLongOpt(a, '--spider', 4)) { isSpider = true; continue; }
+      const wgetOutOpt = matchLongOpt(a, '--output-document', 10);
+      if (a === '-O' || (wgetOutOpt !== null && !wgetOutOpt.hasEq)) {
         sawOutputOpt = true;
         const val = args[i + 1];
         if (val !== undefined && val !== '-') {
@@ -1510,9 +1649,9 @@ export function recordProgramWritesForScriptCheck(
         if (val !== undefined) i += 1;
         continue;
       }
-      if (a.startsWith('--output-document=')) {
+      if (wgetOutOpt !== null && wgetOutOpt.hasEq) {
         sawOutputOpt = true;
-        const val = a.slice('--output-document='.length);
+        const val = wgetOutOpt.eqValue ?? '';
         if (val !== '-') recordSameCommandWriteTarget(val, built, cwd, cwdOpaque, state, homeDir);
         continue;
       }
@@ -1584,13 +1723,14 @@ export function recordProgramWritesForScriptCheck(
       if (!afterDash && a === '--') { afterDash = true; continue; }
       if (afterDash || !a.startsWith('-') || a.length <= 1) continue;
       if (built) { state.opaqueWrite = true; continue; }
-      if (a === '-o' || a === '--output') {
+      const sortOutOpt = matchLongOpt(a, '--output', 3);
+      if (a === '-o' || (sortOutOpt !== null && !sortOutOpt.hasEq)) {
         if (i + 1 < args.length) {
           recordSameCommandWriteTarget(args[i + 1], Boolean(prog.words[i + 2]?.built), cwd, cwdOpaque, state, homeDir);
           i += 1;
         }
-      } else if (a.startsWith('--output=')) {
-        recordSameCommandWriteTarget(a.slice('--output='.length), built, cwd, cwdOpaque, state, homeDir);
+      } else if (sortOutOpt !== null && sortOutOpt.hasEq) {
+        recordSameCommandWriteTarget(sortOutOpt.eqValue ?? '', built, cwd, cwdOpaque, state, homeDir);
       } else if (!a.startsWith('--')) {
         const oIdx = a.indexOf('o', 1);
         if (oIdx > 0) {
@@ -1610,8 +1750,7 @@ export function recordProgramWritesForScriptCheck(
   if (p === 'sed' || p === 'gsed') {
     const hasWrite = args.some((a, idx) =>
       prog.words[idx + 1]?.built === true
-      || a === '--in-place'
-      || a.startsWith('--in-place=')
+      || matchesLongOpt(a, '--in-place', 3)
       || (a.startsWith('-') && !a.startsWith('--') && a.includes('i')),
     );
     if (hasWrite) {
@@ -1625,7 +1764,7 @@ export function recordProgramWritesForScriptCheck(
     if (
       args.some((_, idx) => prog.words[idx + 1]?.built === true)
       || (first && !first.startsWith('-') && first.includes('x'))
-      || args.some((a) => a === '--extract' || a === '--get' || (a.startsWith('-') && !a.startsWith('--') && a.includes('x')))
+      || args.some((a) => matchesBoolLongOpt(a, '--extract', 4) || matchesBoolLongOpt(a, '--get', 4) || (a.startsWith('-') && !a.startsWith('--') && a.includes('x')))
     ) {
       state.opaqueWrite = true;
     }
@@ -1639,7 +1778,7 @@ export function recordProgramWritesForScriptCheck(
   }
 
   if (p === 'patch') {
-    const isDryRun = args.some((a, idx) => !prog.words[idx + 1]?.built && (a === '--dry-run' || a === '-C'));
+    const isDryRun = args.some((a, idx) => !prog.words[idx + 1]?.built && (matchesBoolLongOpt(a, '--dry-run', 4) || a === '-C'));
     if (!isDryRun) state.opaqueWrite = true;
   }
 }

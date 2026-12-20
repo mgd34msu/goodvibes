@@ -72,4 +72,39 @@ describe('forge-forgejo', () => {
     await expect(rpcs.get('forgejo.prs.create')!({ owner: 'org', repo: 'repo', title: 'Unattr PR', head: 'feat', base: 'main' })).rejects.toThrow(/unattributed/i);
     expect(createCalls).toBe(1);
   });
+
+  test('passes full untruncated read summaries (>40,000 chars) to taintLedger.recordRead without pre-truncating at 32 KiB', async () => {
+    const taintReads: Array<{ sessionId: string; surface: string; origin: string; text: string }> = [];
+    const padding = 'y'.repeat(2_000);
+    const tailMarker = 'TAIL_MARKER_UNTRUSTED_FORGEJO_8822';
+    const manyPrs = Array.from({ length: 25 }, (_, idx) => ({
+      number: idx + 1,
+      title: idx === 24 ? `${padding} ${tailMarker}` : `${padding} pr-${idx + 1}`,
+      state: 'open',
+      html_url: `https://codeberg.org/o/r/pulls/${idx + 1}`,
+      head: { ref: 'fix' },
+      base: { ref: 'main' },
+    }));
+    const svc = new ForgejoService(
+      async () => Response.json(manyPrs),
+      { FORGEJO_API_BASE: 'https://codeberg.org', FORGEJO_TOKEN: 'fj_test_tok_123456' },
+    );
+    const mod = createForgejoModule(svc, {
+      exposure: { record: () => {} },
+      taintLedger: {
+        recordRead: (sessionId, surface, origin, text) => { taintReads.push({ sessionId, surface, origin, text }); },
+      },
+    });
+    const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+    await mod.setup({
+      registerRpc: (def) => {
+        rpcs.set(def.method, async (p) => def.handler((def.inputSchema ? def.inputSchema.parse(p) : p) as never));
+      },
+    } as ModuleContext);
+
+    await rpcs.get('forgejo.prs.list')!({ owner: 'org', repo: 'repo', sessionId: 'sess-large-fj' });
+    expect(taintReads).toHaveLength(1);
+    expect(taintReads[0]!.text.length).toBeGreaterThan(40_000);
+    expect(taintReads[0]!.text).toContain(tailMarker);
+  });
 });

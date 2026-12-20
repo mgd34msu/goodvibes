@@ -1,6 +1,11 @@
 import { isIP } from 'node:net';
 import { redactLocalText } from '@goodvibes/redaction';
-import { spawnContainedProcess, type ContainedProcessHandle } from '@goodvibes/sandbox';
+import {
+  DANGEROUS_INJECTION_ENV_KEYS,
+  spawnContainedProcess,
+  stripDynamicLinkerEnv,
+  type ContainedProcessHandle,
+} from '@goodvibes/sandbox';
 import { resolveEditText, type CoreToolDefinition, type ToolRegistry } from '@goodvibes/tools-core';
 
 /**
@@ -22,11 +27,23 @@ export const MAX_SSH_STDOUT_BUFFER_BYTES = 32 * 1024 * 1024;
 export const MAX_SSH_STDERR_CAPTURE_BYTES = 8 * 1024;
 export const DEFAULT_SSH_EXEC_MAX_OUTPUT_BYTES = 256 * 1024;
 
+const EXTRA_SCRUBBED_REMOTE_ENV_VARS: readonly string[] = [
+  'PATH',
+  'LOCPATH',
+  'GETCONF_DIR',
+  'RES_OPTIONS',
+  'NLSPATH',
+  'RESOLV_HOST_CONF',
+  'LOCALDOMAIN',
+  'TZDIR',
+];
+
 export const SCRUBBED_REMOTE_ENV_VARS: ReadonlySet<string> = new Set([
-  'BASH_ENV', 'ENV', 'PYTHONSTARTUP', 'PYTHONPATH', 'NODE_OPTIONS',
-  'GCONV_PATH', 'LOCPATH', 'GETCONF_DIR', 'HOSTALIASES', 'RES_OPTIONS',
-  'NLSPATH', 'GLIBC_TUNABLES', 'RESOLV_HOST_CONF', 'LOCALDOMAIN', 'TZDIR',
+  ...DANGEROUS_INJECTION_ENV_KEYS,
+  ...EXTRA_SCRUBBED_REMOTE_ENV_VARS,
 ]);
+
+const VALID_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export interface ParsedSshTarget {
   readonly user?: string | undefined;
@@ -176,21 +193,20 @@ export function parseSshTarget(rawInput: string): ParsedSshTarget {
   };
 }
 
-/** Scrub dynamic-linker and code-injection variables before passing env to remote exec/PTY/MCP. */
+/** Scrub dynamic-linker, PATH, malformed keys, and code-injection variables before passing env to remote exec/PTY/MCP. */
 export function sanitizeRemoteEnv(
   env: Readonly<Record<string, string | undefined>> | undefined,
 ): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!env) return out;
+  if (!env) return {};
+  const validEntries: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) {
     if (v === undefined) continue;
+    if (!VALID_ENV_KEY_RE.test(k)) continue;
     const upper = k.toUpperCase();
-    if (upper.startsWith('LD_') || upper.startsWith('DYLD_') || SCRUBBED_REMOTE_ENV_VARS.has(upper)) {
-      continue;
-    }
-    out[k] = v;
+    if (SCRUBBED_REMOTE_ENV_VARS.has(upper)) continue;
+    validEntries[k] = v;
   }
-  return out;
+  return stripDynamicLinkerEnv(validEntries);
 }
 
 export interface RemotePtyOpenOptions {
@@ -240,12 +256,28 @@ PTYS = {}
 MCPS = {}
 PTY_SEQ = 0
 MCP_SEQ = 0
-SCRUB = {
-  "BASH_ENV","ENV","PYTHONSTARTUP","PYTHONPATH","NODE_OPTIONS",
-  "GCONV_PATH","LOCPATH","GETCONF_DIR","HOSTALIASES","RES_OPTIONS",
-  "NLSPATH","GLIBC_TUNABLES","RESOLV_HOST_CONF","LOCALDOMAIN","TZDIR"
-}
+SCRUB = set(${JSON.stringify([...SCRUBBED_REMOTE_ENV_VARS].filter((k) => k !== 'PATH'))})
+VALID_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 ROOT = os.path.realpath(os.getcwd())
+
+def is_dangerous_env_key(k, is_extra=False):
+  if not isinstance(k, str):
+    return True
+  if is_extra and not VALID_ENV_KEY_RE.match(k):
+    return True
+  upper = k.upper()
+  if is_extra and upper == "PATH":
+    return True
+  if upper in SCRUB:
+    return True
+  if upper.startswith((
+    "LD_", "DYLD_", "BASH_FUNC_", "BUN_INSPECT", "BUN_JSC_", "JSC_",
+    "NODE_INSPECT", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "CORECLR_PROFILER", "LUA_INIT_",
+  )):
+    return True
+  if upper.startswith("CARGO_TARGET_") and upper.endswith(("_LINKER", "_RUNNER", "_RUSTFLAGS")):
+    return True
+  return False
 
 def send(obj):
   if SHUTDOWN_EVENT.is_set():
@@ -315,9 +347,9 @@ def check_gv_path(p):
   return full
 
 def scrub_env(extra):
-  env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("LD_", "DYLD_")) and k.upper() not in SCRUB}
+  env = {k: v for k, v in os.environ.items() if not is_dangerous_env_key(k, is_extra=False)}
   for k, v in (extra or {}).items():
-    if not k.upper().startswith(("LD_", "DYLD_")) and k.upper() not in SCRUB:
+    if not is_dangerous_env_key(k, is_extra=True):
       env[str(k)] = str(v)
   return env
 
@@ -453,21 +485,84 @@ def handle(req):
       full = check_gv_path(params["path"])
       if os.path.islink(full):
         raise PermissionError("Refused symlink read")
+      raw_start = params.get("startLine")
+      raw_end = params.get("endLine")
+      start_line = int(raw_start) if isinstance(raw_start, int) and not isinstance(raw_start, bool) and raw_start >= 1 else None
+      end_line = int(raw_end) if isinstance(raw_end, int) and not isinstance(raw_end, bool) and raw_end >= 1 else None
+      raw_max = params.get("maxBytes", 131072)
+      try:
+        max_bytes = max(1024, min(1048576, int(raw_max)))
+      except Exception:
+        max_bytes = 131072
       fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+      selected_parts = []
+      selected_bytes = 0
+      total_lines = 0
+      truncated = False
       try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
           raise PermissionError("Refused non-regular file read")
-        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace", newline="") as f:
           fd = -1
-          data = f.read(131072)
+          if start_line is None and end_line is None:
+            raw_chunk = f.read(max_bytes + 1)
+            if len(raw_chunk) > max_bytes:
+              data = raw_chunk[:max_bytes]
+              truncated = True
+              total_newlines = raw_chunk.count("\\n")
+              last_char = raw_chunk[-1]
+              while True:
+                more = f.read(65536)
+                if not more:
+                  break
+                total_newlines += more.count("\\n")
+                last_char = more[-1]
+              total_lines = total_newlines + (0 if last_char == "\\n" else 1)
+            else:
+              data = raw_chunk
+              if not data:
+                total_lines = 0
+              else:
+                total_lines = data.count("\\n") + (0 if data.endswith("\\n") else 1)
+          else:
+            eff_start = start_line or 1
+            for line_no, raw_line in enumerate(f, start=1):
+              total_lines = line_no
+              if line_no < eff_start:
+                continue
+              if end_line is not None and line_no > end_line:
+                continue
+              if truncated:
+                continue
+              line_bytes = len(raw_line.encode("utf-8", errors="replace"))
+              if selected_bytes + line_bytes > max_bytes:
+                remaining = max(0, max_bytes - selected_bytes)
+                if remaining > 0:
+                  selected_parts.append(raw_line.encode("utf-8", errors="replace")[:remaining].decode("utf-8", errors="ignore"))
+                  selected_bytes = max_bytes
+                truncated = True
+              else:
+                selected_parts.append(raw_line)
+                selected_bytes += line_bytes
+            data = "".join(selected_parts)
+            if data.endswith("\\n"):
+              data = data[:-1]
+            if data.endswith("\\r"):
+              data = data[:-1]
       finally:
         if fd >= 0:
           try:
             os.close(fd)
           except Exception:
             pass
-      send({"jsonrpc": "2.0", "id": rid, "result": {"content": data}})
+      send({"jsonrpc": "2.0", "id": rid, "result": {
+        "content": data,
+        "totalLines": total_lines,
+        "truncated": truncated,
+        **({"startLine": start_line} if start_line is not None else {}),
+        **({"endLine": end_line} if end_line is not None else {}),
+      }})
       return
     if method == "write":
       full = check_gv_path(params["path"])
@@ -861,7 +956,7 @@ def handle(req):
         else:
           MCP_SEQ += 1
           mcp_id = f"mcp-{MCP_SEQ}"
-          MCPS[mcp_id] = proc
+          MCPS[mcp_id] = {"proc": proc, "lock": threading.Lock()}
       if should_abort:
         try:
           if proc.stdin:
@@ -875,29 +970,36 @@ def handle(req):
       return
     if method == "mcp_send":
       mcp_id = params.get("mcpId")
-      proc = MCPS.get(mcp_id)
-      if not proc or not proc.stdin:
+      with STATE_LOCK:
+        entry = MCPS.get(mcp_id)
+      if not entry:
         raise ValueError(f"Unknown mcpId {mcp_id}")
       payload = str(params.get("data", ""))
       if not payload.endswith("\\n"):
         payload += "\\n"
-      proc.stdin.write(payload)
-      proc.stdin.flush()
+      with entry["lock"]:
+        proc = entry["proc"]
+        if not proc or not proc.stdin or proc.stdin.closed:
+          raise ValueError(f"MCP process {mcp_id} stdin is closed")
+        proc.stdin.write(payload)
+        proc.stdin.flush()
       send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}})
       return
     if method == "mcp_close":
       mcp_id = params.get("mcpId")
       with STATE_LOCK:
-        proc = MCPS.pop(mcp_id, None)
-      if proc:
-        try:
-          if proc.stdin:
-            proc.stdin.close()
-        except Exception:
-          pass
+        entry = MCPS.pop(mcp_id, None)
+      if entry:
+        proc = entry["proc"]
+        with entry["lock"]:
+          try:
+            if proc.stdin:
+              proc.stdin.close()
+          except Exception:
+            pass
         if proc.poll() is None:
           kill_proc_group(proc)
-      send({"jsonrpc": "2.0", "id": rid, "result": {"closed": bool(proc)}})
+      send({"jsonrpc": "2.0", "id": rid, "result": {"closed": bool(entry)}})
       return
     if method == "exec":
       cmd = params.get("command", "")
@@ -1038,12 +1140,14 @@ def cleanup_all_children():
         live_procs.append(entry["proc"])
     except Exception:
       pass
-  for proc in mcps_snapshot:
-    try:
-      if proc.stdin:
-        proc.stdin.close()
-    except Exception:
-      pass
+  for entry in mcps_snapshot:
+    proc = entry["proc"]
+    with entry["lock"]:
+      try:
+        if proc.stdin:
+          proc.stdin.close()
+      except Exception:
+        pass
     if proc.poll() is None:
       try:
         os.killpg(proc.pid, signal.SIGTERM)
@@ -1217,6 +1321,9 @@ export class SshToolShimClient {
       const pingTimeout = this.options?.pingTimeoutMs ?? ((this.options?.connectTimeoutSec ?? 15) * 1000 + 2_000);
       await this.callRaw('ping', {}, pingTimeout);
     } catch (err) {
+      if (this.proc !== proc) {
+        try { proc.kill('SIGTERM'); } catch { /* ignore */ }
+      }
       await this.close();
       const suffix = this.stderrTail.trim() ? ` (${redactLocalText(this.stderrTail.trim()).slice(0, 300)})` : '';
       const msg = err instanceof Error ? err.message : String(err);
@@ -1301,13 +1408,11 @@ export class SshToolShimClient {
         p.reject(new Error(detail));
       }
       this.pending.clear();
-      if (this.proc === proc) {
-        this.proc = undefined;
-      }
       if (overflowed) {
-        try { proc.stdin?.end?.(); } catch { /* ignore */ }
-        try { proc.kill('SIGTERM'); } catch { /* ignore */ }
+        // Keep `this.proc` intact so `this.close()` runs full SIGTERM -> 1s -> SIGKILL escalation.
         void this.close();
+      } else if (this.proc === proc) {
+        this.proc = undefined;
       }
     }
   }
@@ -1490,9 +1595,6 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
 
   wrapTool('read', async (input, signal) => {
     const path = String(input['path'] ?? '');
-    const res = await sshClient.invokeTool('read', { path }, signal) as { content?: string };
-    const content = typeof res?.content === 'string' ? res.content : '';
-    const lines = content.split('\n');
     const start =
       typeof input['startLine'] === 'number' && input['startLine'] > 0
         ? Math.floor(input['startLine'])
@@ -1501,14 +1603,32 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
           : 1;
     const end =
       typeof input['endLine'] === 'number' && input['endLine'] > 0
-        ? Math.min(lines.length, Math.floor(input['endLine']))
+        ? Math.floor(input['endLine'])
         : typeof input['limit'] === 'number' && input['limit'] > 0
-          ? Math.min(lines.length, start + Math.floor(input['limit']) - 1)
-          : Math.min(lines.length, start + 399);
-    const sliced = start <= end
-      ? lines.slice(start - 1, end).map((l, i) => `${start + i}: ${l}`).join('\n')
+          ? start + Math.floor(input['limit']) - 1
+          : start + 399;
+    const res = await sshClient.invokeTool('read', { path, startLine: start, endLine: end }, signal) as {
+      content?: string;
+      totalLines?: number;
+      truncated?: boolean;
+    };
+    const content = typeof res?.content === 'string' ? res.content : '';
+    const totalLines = typeof res?.totalLines === 'number' && Number.isFinite(res.totalLines)
+      ? res.totalLines
+      : (content ? content.split('\n').length : 0);
+    const truncated = Boolean(res?.truncated);
+    const lines = content.length > 0 ? content.split('\n') : [];
+    const numbered = start <= end && lines.length > 0
+      ? lines.map((l, i) => `${start + i}: ${l}`).join('\n')
       : '';
-    return { ok: true, output: sliced, summary: `Read ${path} (${lines.length} lines) over SSH` };
+    const output = truncated
+      ? `${numbered}${numbered ? '\n' : ''}[Truncated at 128 KiB byte cap — narrow startLine/endLine to read more]`
+      : numbered;
+    return {
+      ok: true,
+      output,
+      summary: `Read ${path} (${totalLines} total lines${truncated ? ', truncated' : ''}) over SSH`,
+    };
   });
 
   wrapTool('write', async (input, signal) => {

@@ -1,5 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
@@ -43,8 +54,58 @@ function isUnknownRpcMethodError(err: unknown): boolean {
   return msg.includes('unknown rpc') || msg.includes('unknown method') || msg.includes('method not found');
 }
 
+const PIN_LOCK_TIMEOUT_MS = 2_000;
+const PIN_LOCK_STALE_MS = 30_000;
+const PIN_SYNC_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
 /**
- * Offline update of `mcp-tool-pins.json` (`0o600`, atomic temp write + rename).
+ * Matches `McpToolPinStore`'s exclusive lockfile protocol (`${pinFilePath}.lock`, `wx` 0o600)
+ * so offline pin updates never race with a live daemon's `McpToolPinStore`.
+ */
+function withExclusiveMcpPinLockSync<T>(lockPath: string, fn: () => T): T {
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + PIN_LOCK_TIMEOUT_MS;
+  let acquired = false;
+  while (true) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      try {
+        writeSync(fd, `${process.pid}\n`);
+      } finally {
+        closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'EEXIST') throw err;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > PIN_LOCK_STALE_MS) {
+          try { unlinkSync(lockPath); } catch { /* raced with another cleaner */ }
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out acquiring MCP tool pin lock "${lockPath}".`);
+      }
+      Atomics.wait(PIN_SYNC_SLEEP_BUF, 0, 0, 5);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    if (acquired) {
+      try { unlinkSync(lockPath); } catch { /* ignore */ }
+    }
+  }
+}
+
+/**
+ * Offline update of `mcp-tool-pins.json` (`0o600`, atomic temp write + rename under the shared
+ * `mcp-tool-pins.json.lock` lock used by `McpToolPinStore`).
  * Fails closed on corrupt/invalid JSON (never silently wipes a corrupt pin file).
  * Clears pinned entries for `<serverName>` (keys matching `<serverName>` or `<serverName>::*`)
  * so the next daemon connection re-pins fresh schemas cleanly.
@@ -61,55 +122,67 @@ export function repinMcpServerOffline(dataDir: string, serverName: string): Offl
       remainingServers: 0,
     };
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(pinFilePath, 'utf8'));
-  } catch (err) {
-    throw new Error(
-      `Corrupt MCP tool pin file at "${pinFilePath}": ${err instanceof Error ? err.message : String(err)}. Refusing to fail open.`,
-    );
-  }
-  if (
-    !parsed
-    || typeof parsed !== 'object'
-    || Array.isArray(parsed)
-    || (parsed as { version?: unknown }).version !== 1
-    || typeof (parsed as { servers?: unknown }).servers !== 'object'
-    || (parsed as { servers?: unknown }).servers === null
-    || Array.isArray((parsed as { servers?: unknown }).servers)
-  ) {
-    throw new Error(`Invalid MCP tool pin file structure at "${pinFilePath}". Refusing to fail open.`);
-  }
-
-  const rawServers = (parsed as { servers: Record<string, unknown> }).servers;
-  const nextServers = Object.create(null) as Record<string, unknown>;
-  const clearedKeys: string[] = [];
-  const prefix = `${serverName}::`;
-
-  for (const [k, v] of Object.entries(rawServers)) {
-    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-    if (k === serverName || k.startsWith(prefix)) {
-      clearedKeys.push(k);
-    } else {
-      nextServers[k] = v;
+  return withExclusiveMcpPinLockSync(`${pinFilePath}.lock`, () => {
+    if (!existsSync(pinFilePath)) {
+      return {
+        ok: true,
+        mode: 'offline',
+        serverName,
+        pinFilePath,
+        clearedKeys: [],
+        remainingServers: 0,
+      };
     }
-  }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(pinFilePath, 'utf8'));
+    } catch (err) {
+      throw new Error(
+        `Corrupt MCP tool pin file at "${pinFilePath}": ${err instanceof Error ? err.message : String(err)}. Refusing to fail open.`,
+      );
+    }
+    if (
+      !parsed
+      || typeof parsed !== 'object'
+      || Array.isArray(parsed)
+      || (parsed as { version?: unknown }).version !== 1
+      || typeof (parsed as { servers?: unknown }).servers !== 'object'
+      || (parsed as { servers?: unknown }).servers === null
+      || Array.isArray((parsed as { servers?: unknown }).servers)
+    ) {
+      throw new Error(`Invalid MCP tool pin file structure at "${pinFilePath}". Refusing to fail open.`);
+    }
 
-  if (clearedKeys.length > 0) {
-    mkdirSync(dirname(pinFilePath), { recursive: true, mode: 0o700 });
-    const tmp = `${pinFilePath}.tmp.${process.pid}.${randomUUID()}`;
-    writeFileSync(tmp, `${JSON.stringify({ version: 1, servers: nextServers }, null, 2)}\n`, { mode: 0o600 });
-    renameSync(tmp, pinFilePath);
-  }
+    const rawServers = (parsed as { servers: Record<string, unknown> }).servers;
+    const nextServers = Object.create(null) as Record<string, unknown>;
+    const clearedKeys: string[] = [];
+    const prefix = `${serverName}::`;
 
-  return {
-    ok: true,
-    mode: 'offline',
-    serverName,
-    pinFilePath,
-    clearedKeys,
-    remainingServers: Object.keys(nextServers).length,
-  };
+    for (const [k, v] of Object.entries(rawServers)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      if (k === serverName || k.startsWith(prefix)) {
+        clearedKeys.push(k);
+      } else {
+        nextServers[k] = v;
+      }
+    }
+
+    if (clearedKeys.length > 0) {
+      mkdirSync(dirname(pinFilePath), { recursive: true, mode: 0o700 });
+      const tmp = `${pinFilePath}.tmp.${process.pid}.${randomUUID()}`;
+      writeFileSync(tmp, `${JSON.stringify({ version: 1, servers: nextServers }, null, 2)}\n`, { mode: 0o600 });
+      renameSync(tmp, pinFilePath);
+    }
+
+    return {
+      ok: true,
+      mode: 'offline',
+      serverName,
+      pinFilePath,
+      clearedKeys,
+      remainingServers: Object.keys(nextServers).length,
+    };
+  });
 }
 
 /**

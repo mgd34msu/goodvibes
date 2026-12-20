@@ -631,6 +631,38 @@ function splitDiffGitTokens(rest: string): string[] {
   return tokens;
 }
 
+const STRICT_ISO_DIFF_TIMESTAMP_RE =
+  /\s+\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}|[A-Z]{2,5}))?)?$/;
+const STRICT_CTIME_DIFF_TIMESTAMP_RE =
+  /\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),?\s+(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec))\s+(?:\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+\d{4}|\d{4}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?)(?:\s+(?:[A-Z]{2,5}|[+-]\d{2}:?\d{2}))?$/i;
+
+const NESTED_PATCH_TEXT_KEYS = [
+  'diff',
+  'content',
+  'text',
+  'patchText',
+  'patch_text',
+  'unifiedDiff',
+  'unified_diff',
+  'body',
+  'value',
+] as const;
+
+function stripStrictDiffTimestamp(candidate: string): string {
+  return candidate
+    .replace(STRICT_ISO_DIFF_TIMESTAMP_RE, '')
+    .replace(STRICT_CTIME_DIFF_TIMESTAMP_RE, '')
+    .trim();
+}
+
+function isSafeDiffHeaderTabMetadata(afterTab: string): boolean {
+  const trimmed = afterTab.trim();
+  if (!trimmed) return true;
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) return false;
+  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..')) return false;
+  return true;
+}
+
 function extractPatchTargetsForApproval(
   patchText: string,
 ): { readonly paths: readonly string[]; readonly unverifiableReason?: string | undefined } {
@@ -653,25 +685,68 @@ function extractPatchTargetsForApproval(
     if (t && !paths.includes(t)) paths.push(t);
   };
 
-  const recordTarget = (rawField: string, stripPrefix?: 'a/' | 'b/' | 'ab/'): void => {
-    const beforeTab = rawField.split('\t')[0]?.trim() ?? '';
-    if (!beforeTab) {
+  const recordTarget = (
+    rawField: string,
+    opts?: {
+      readonly stripPrefix?: 'a/' | 'b/' | 'ab/' | undefined;
+      readonly allowDiffMeta?: boolean | undefined;
+      readonly allowDevNull?: boolean | undefined;
+    },
+  ): void => {
+    const stripPrefix = opts?.stripPrefix;
+    const allowDiffMeta = opts?.allowDiffMeta === true;
+    const allowDevNull = opts?.allowDevNull === true;
+
+    let candidateField = rawField.trim();
+    if (!candidateField) {
       unverifiableReason ??= 'Empty target path in patch header';
       return;
     }
-    if (beforeTab === '/dev/null') return;
-    const { decoded, wasQuotedOrEscaped } = decodePatchHeaderPath(beforeTab);
-    if (wasQuotedOrEscaped) {
-      unverifiableReason ??= `Quoted or escaped path "${beforeTab.slice(0, 80)}" in patch header`;
+
+    if (allowDiffMeta) {
+      const tabIdx = candidateField.indexOf('\t');
+      if (tabIdx !== -1) {
+        const afterTab = candidateField.slice(tabIdx + 1);
+        if (!isSafeDiffHeaderTabMetadata(afterTab)) {
+          unverifiableReason ??= `Suspicious tab-delimited suffix in patch header "${candidateField.slice(0, 80)}"`;
+          // Still inspect the post-tab segment so product-reach probes see smuggled paths
+          const trimmedAfter = afterTab.trim();
+          if (trimmedAfter) pushPath(trimmedAfter);
+        }
+        candidateField = candidateField.slice(0, tabIdx).trim();
+      }
     }
-    const strippedTs = decoded
-      .replace(/\s+\d{4}-\d{2}-\d{2}(?:[T\s].*)?$/, '')
-      .replace(/\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+.*$/i, '')
-      .trim();
-    if (!strippedTs || strippedTs === '/dev/null') {
-      if (!strippedTs) unverifiableReason ??= 'Empty target path in patch header';
+
+    if (!candidateField) {
+      unverifiableReason ??= 'Empty target path in patch header';
       return;
     }
+    if (/[\x00-\x1f\x7f]/.test(candidateField)) {
+      unverifiableReason ??= `Control character in patch header path "${candidateField.slice(0, 80)}"`;
+      for (const seg of candidateField.split(/[\x00-\x1f\x7f]+/)) {
+        const st = seg.trim();
+        if (st && st !== '/dev/null') pushPath(st);
+      }
+      return;
+    }
+
+    if (allowDevNull && candidateField === '/dev/null') return;
+
+    const { decoded, wasQuotedOrEscaped } = decodePatchHeaderPath(candidateField);
+    if (wasQuotedOrEscaped) {
+      unverifiableReason ??= `Quoted or escaped path "${candidateField.slice(0, 80)}" in patch header`;
+    }
+    if (/[\x00-\x1f\x7f]/.test(decoded)) {
+      unverifiableReason ??= `Control character in decoded patch header path "${candidateField.slice(0, 80)}"`;
+    }
+
+    const strippedTs = allowDiffMeta ? stripStrictDiffTimestamp(decoded) : decoded.trim();
+    if (!strippedTs) {
+      unverifiableReason ??= 'Empty target path in patch header';
+      return;
+    }
+    if (allowDevNull && strippedTs === '/dev/null') return;
+
     const matchesStripPrefix = (candidate: string): boolean =>
       stripPrefix === 'ab/'
         ? candidate.startsWith('a/') || candidate.startsWith('b/')
@@ -718,7 +793,7 @@ function extractPatchTargetsForApproval(
       sawHeader = true;
       sawApplyPatchHeader = true;
       inApplyPatchHunk = false;
-      recordTarget(applyMatch[1] ?? '');
+      recordTarget(applyMatch[1] ?? '', { allowDiffMeta: false, allowDevNull: false });
       continue;
     }
     if (sawApplyPatchHeader && line.startsWith('@@')) {
@@ -730,10 +805,10 @@ function extractPatchTargetsForApproval(
     }
     if (line.startsWith('*** ')) {
       sawHeader = true;
-      recordTarget(line.slice(4), 'a/');
+      recordTarget(line.slice(4), { stripPrefix: 'a/', allowDiffMeta: true, allowDevNull: true });
       const nextLine = lines[i + 1];
       if (nextLine !== undefined && nextLine.startsWith('--- ')) {
-        recordTarget(nextLine.slice(4), 'b/');
+        recordTarget(nextLine.slice(4), { stripPrefix: 'b/', allowDiffMeta: true, allowDevNull: true });
         i += 1;
       }
       continue;
@@ -741,7 +816,7 @@ function extractPatchTargetsForApproval(
     const indexMatch = /^Index:(.*)$/i.exec(line);
     if (indexMatch) {
       sawHeader = true;
-      recordTarget(indexMatch[1] ?? '');
+      recordTarget(indexMatch[1] ?? '', { allowDiffMeta: false, allowDevNull: false });
       continue;
     }
     if (line.startsWith('diff --git ')) {
@@ -749,45 +824,45 @@ function extractPatchTargetsForApproval(
       const rest = line.slice('diff --git '.length);
       const diffGitMatch = /^a\/(\S+) b\/(\S+)$/.exec(rest);
       if (diffGitMatch && !diffGitMatch[1]!.includes('"') && !diffGitMatch[2]!.includes('"')) {
-        recordTarget(`a/${diffGitMatch[1]!}`, 'a/');
-        recordTarget(`b/${diffGitMatch[2]!}`, 'b/');
+        recordTarget(`a/${diffGitMatch[1]!}`, { stripPrefix: 'a/', allowDiffMeta: false, allowDevNull: false });
+        recordTarget(`b/${diffGitMatch[2]!}`, { stripPrefix: 'b/', allowDiffMeta: false, allowDevNull: false });
       } else {
         unverifiableReason ??= `Unverifiable or quoted "diff --git" header "${line.slice(0, 80)}"`;
         const tokens = splitDiffGitTokens(rest);
-        if (tokens[0]) recordTarget(tokens[0], 'a/');
-        if (tokens[1]) recordTarget(tokens[1], 'b/');
+        if (tokens[0]) recordTarget(tokens[0], { stripPrefix: 'a/', allowDiffMeta: false, allowDevNull: false });
+        if (tokens[1]) recordTarget(tokens[1], { stripPrefix: 'b/', allowDiffMeta: false, allowDevNull: false });
       }
       continue;
     }
     const renameMatch = /^(?:rename|copy) (?:from|to) (.+)$/.exec(line);
     if (renameMatch) {
       sawHeader = true;
-      recordTarget(renameMatch[1] ?? '');
+      recordTarget(renameMatch[1] ?? '', { allowDiffMeta: false, allowDevNull: false });
       continue;
     }
     if (line.startsWith('--- ')) {
       const nextLine = lines[i + 1];
       if (nextLine !== undefined && nextLine.startsWith('+++ ')) {
         sawHeader = true;
-        recordTarget(line.slice(4), 'a/');
-        recordTarget(nextLine.slice(4), 'b/');
+        recordTarget(line.slice(4), { stripPrefix: 'a/', allowDiffMeta: true, allowDevNull: true });
+        recordTarget(nextLine.slice(4), { stripPrefix: 'b/', allowDiffMeta: true, allowDevNull: true });
         i += 1;
         continue;
       }
       if (nextLine !== undefined && /^\*{15}\s*$/.test(nextLine)) {
         sawHeader = true;
-        recordTarget(line.slice(4), 'ab/');
+        recordTarget(line.slice(4), { stripPrefix: 'ab/', allowDiffMeta: true, allowDevNull: true });
         continue;
       }
       if (!sawApplyPatchHeader || !inApplyPatchHunk) {
         sawHeader = true;
-        recordTarget(line.slice(4), 'a/');
+        recordTarget(line.slice(4), { stripPrefix: 'a/', allowDiffMeta: true, allowDevNull: true });
       }
       continue;
     }
     if (line.startsWith('+++ ') && (!sawApplyPatchHeader || !inApplyPatchHunk)) {
       sawHeader = true;
-      recordTarget(line.slice(4), 'b/');
+      recordTarget(line.slice(4), { stripPrefix: 'b/', allowDiffMeta: true, allowDevNull: true });
     }
   }
 
@@ -845,8 +920,23 @@ export function extractHarnessApprovalTargets(input: {
       if (t && !targetPaths.includes(t)) targetPaths.push(t);
     }
   };
-  const visitPaths = (obj: Readonly<Record<string, unknown>>, depth: number): void => {
-    if (depth > 4) return;
+  const visitPaths = (obj: Readonly<Record<string, unknown>>, depth: number): number => {
+    if (depth > 4) {
+      if (Object.keys(obj).length > 0) {
+        unverifiableReason ??= 'Tool input exceeded path inspection nesting depth limit';
+      }
+      return 0;
+    }
+    let foundCount = 0;
+    const addPathCounted = (p: unknown): void => {
+      if (typeof p === 'string') {
+        const t = p.trim();
+        if (t) {
+          addPath(t);
+          foundCount += 1;
+        }
+      }
+    };
     for (const k of [
       'path',
       'file_path',
@@ -887,7 +977,7 @@ export function extractHarnessApprovalTargets(input: {
       'glob',
       ...(skipPatternAsPath ? [] : ['pattern']),
     ]) {
-      addPath(obj[k]);
+      addPathCounted(obj[k]);
     }
     for (const k of [
       'paths',
@@ -902,9 +992,9 @@ export function extractHarnessApprovalTargets(input: {
     ]) {
       if (Array.isArray(obj[k])) {
         for (const item of obj[k] as unknown[]) {
-          if (typeof item === 'string') addPath(item);
+          if (typeof item === 'string') addPathCounted(item);
           else if (item && typeof item === 'object' && !Array.isArray(item)) {
-            visitPaths(item as Readonly<Record<string, unknown>>, depth + 1);
+            foundCount += visitPaths(item as Readonly<Record<string, unknown>>, depth + 1);
           }
         }
       }
@@ -914,51 +1004,92 @@ export function extractHarnessApprovalTargets(input: {
       if (Array.isArray(container)) {
         for (const item of container as unknown[]) {
           if (item && typeof item === 'object' && !Array.isArray(item)) {
-            visitPaths(item as Readonly<Record<string, unknown>>, depth + 1);
+            foundCount += visitPaths(item as Readonly<Record<string, unknown>>, depth + 1);
           }
         }
       } else if (container && typeof container === 'object') {
-        visitPaths(container as Readonly<Record<string, unknown>>, depth + 1);
+        foundCount += visitPaths(container as Readonly<Record<string, unknown>>, depth + 1);
       }
     }
     for (const pk of ['patch', 'patches'] as const) {
       const pVal = obj[pk];
-      const extractPatchStrings = (val: unknown, pDepth: number): void => {
+      const extractPatchObject = (rec: Readonly<Record<string, unknown>>, pDepth: number): number => {
         if (pDepth > 4) {
           unverifiableReason ??= `Patch payload "${pk}" exceeded nesting depth limit`;
-          return;
+          return 0;
+        }
+        let subCount = visitPaths(rec, depth + 1);
+        for (const textKey of NESTED_PATCH_TEXT_KEYS) {
+          const tv = rec[textKey];
+          if (typeof tv === 'string' && tv.trim().length > 0) {
+            const parsedPatch = extractPatchTargetsForApproval(tv);
+            for (const p of parsedPatch.paths) {
+              addPath(p);
+              subCount += 1;
+            }
+            if (parsedPatch.unverifiableReason) {
+              unverifiableReason ??= parsedPatch.unverifiableReason;
+            }
+          }
+        }
+        if (subCount === 0) {
+          unverifiableReason ??= `Unverifiable object entry lacking target paths in "${pk}" patch payload`;
+        }
+        return subCount;
+      };
+      const extractPatchStrings = (val: unknown, pDepth: number, inArray: boolean): number => {
+        if (pDepth > 4) {
+          unverifiableReason ??= `Patch payload "${pk}" exceeded nesting depth limit`;
+          return 0;
         }
         if (typeof val === 'string') {
+          if (!val.trim()) {
+            if (inArray) {
+              unverifiableReason ??= `Empty patch string entry in "${pk}" patch array`;
+            }
+            return 0;
+          }
           const parsedPatch = extractPatchTargetsForApproval(val);
-          for (const p of parsedPatch.paths) addPath(p);
+          let added = 0;
+          for (const p of parsedPatch.paths) {
+            addPath(p);
+            added += 1;
+          }
           if (parsedPatch.unverifiableReason) {
             unverifiableReason ??= parsedPatch.unverifiableReason;
           }
+          if (inArray && added === 0) {
+            unverifiableReason ??= `Unverifiable patch entry in "${pk}" patch array`;
+          }
+          return added;
         } else if (Array.isArray(val)) {
+          let total = 0;
           for (const item of val) {
-            if (typeof item === 'string') extractPatchStrings(item, pDepth + 1);
+            if (typeof item === 'string') total += extractPatchStrings(item, pDepth + 1, true);
             else if (item && typeof item === 'object' && !Array.isArray(item)) {
-              visitPaths(item as Readonly<Record<string, unknown>>, depth + 1);
+              total += extractPatchObject(item as Readonly<Record<string, unknown>>, pDepth + 1);
             } else if (Array.isArray(item)) {
-              extractPatchStrings(item, pDepth + 1);
+              total += extractPatchStrings(item, pDepth + 1, true);
             } else {
               unverifiableReason ??= `Malformed entry in "${pk}" patch array`;
             }
           }
+          return total;
         } else if (val && typeof val === 'object') {
-          visitPaths(val as Readonly<Record<string, unknown>>, depth + 1);
+          return extractPatchObject(val as Readonly<Record<string, unknown>>, pDepth + 1);
         } else {
           unverifiableReason ??= `Malformed "${pk}" patch payload (${typeof val})`;
+          return 0;
         }
       };
       if (pVal !== undefined && pVal !== null) {
-        extractPatchStrings(pVal, 0);
+        foundCount += extractPatchStrings(pVal, 0, false);
       }
     }
     if (Array.isArray(obj['commands'])) {
       for (const item of obj['commands'] as unknown[]) {
         if (item && typeof item === 'object' && !Array.isArray(item)) {
-          visitPaths(item as Readonly<Record<string, unknown>>, depth + 1);
+          foundCount += visitPaths(item as Readonly<Record<string, unknown>>, depth + 1);
         }
       }
     }
@@ -971,7 +1102,7 @@ export function extractHarnessApprovalTargets(input: {
           for (const side of ['read', 'write'] as const) {
             const arr = (fsPerms as Record<string, unknown>)[side];
             if (Array.isArray(arr)) {
-              for (const item of arr) addPath(item);
+              for (const item of arr) addPathCounted(item);
             }
           }
         }
@@ -980,9 +1111,10 @@ export function extractHarnessApprovalTargets(input: {
     for (const nestedKey of ['metadata', 'subject'] as const) {
       const nested = obj[nestedKey];
       if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-        visitPaths(nested as Readonly<Record<string, unknown>>, depth + 1);
+        foundCount += visitPaths(nested as Readonly<Record<string, unknown>>, depth + 1);
       }
     }
+    return foundCount;
   };
   if (input.rawInput) {
     visitPaths(input.rawInput, 0);
@@ -1205,7 +1337,7 @@ export function createHarnessApprovalRouter(options: CreateHarnessApprovalRouter
         ...extractCommandCandidatesFromRawInput(normalizedRawInput, req.command),
         ...extraCmds,
       ])];
-      const effectiveCommand = req.command ?? extraCmds[0];
+      const effectiveCommand = req.command ?? extracted.primaryCommand ?? extraCmds[0];
       const mergedTargetPaths = [...new Set([
         ...(req.targetPaths ?? []),
         ...extracted.targetPaths,
@@ -1345,6 +1477,10 @@ export function createHarnessApprovalRouter(options: CreateHarnessApprovalRouter
       const ownerRes = await options.askOwner(
         {
           ...req,
+          riskClass: effectiveRisk,
+          ...(effectiveCommand !== undefined ? { command: effectiveCommand } : {}),
+          ...(effectiveTargetPaths !== undefined ? { targetPaths: effectiveTargetPaths } : {}),
+          ...(normalizedRawInput !== undefined ? { rawInput: normalizedRawInput } : {}),
           policyReason: reach.reachesProduct ? (reach.reason ?? decision.reason) : decision.reason,
           reachesProduct: reach.reachesProduct,
         },

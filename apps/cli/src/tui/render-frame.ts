@@ -1,6 +1,7 @@
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
 import { completeAtFileCandidates } from '../tui-helpers.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
+import { clampTerminalDimension } from './cell-grid.ts';
 import type { CompositorModalState, SlashCompletionOverlayState } from './compositor.ts';
 import {
   buildAutonomyModal,
@@ -135,8 +136,8 @@ export function getContextInspectorData(s: TuiSessionState): {
 
 export function buildWorkspaceModalLayer(s: TuiSessionState, wm: ActiveWorkspaceModal): CompositorModalState {
   const rawSize = s.getSize();
-  const cols = Math.max(1, Math.floor(rawSize.cols));
-  const rows = Math.max(1, Math.floor(rawSize.rows));
+  const cols = clampTerminalDimension(rawSize.cols, 1);
+  const rows = clampTerminalDimension(rawSize.rows, 1);
   const theme = getTuiTheme(s);
   const isLight = isLightTuiTheme(theme);
   const tokens = getThemeTokens(theme);

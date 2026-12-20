@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { accessSync, constants, existsSync, lstatSync, readFileSync, renameSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
 
@@ -253,6 +253,18 @@ export function writePreviousVersionSidecar(targetPath: string, version: string)
     writeFileAtomic(sidecarPath, `${normalizeVersion(version)}\n`, { mode: 0o600, ensurePrivateParent: false });
   } catch {
     // Best-effort sidecar; lifecycle.json also records previousVersion
+  }
+}
+
+function removePreviousVersionSidecarBestEffort(targetPath: string): void {
+  const sidecarPath = `${targetPath}.previous.version`;
+  try {
+    const st = lstatSync(sidecarPath);
+    if (!st.isSymbolicLink() && st.isFile()) {
+      unlinkSync(sidecarPath);
+    }
+  } catch {
+    // Best-effort cleanup; ignore missing or unwritable sidecar
   }
 }
 
@@ -515,10 +527,11 @@ export class BootRollbackCoordinator {
           }),
         };
 
+        const anyHasKeptPrevious = swapped.some((entry) => entry.hadLive);
         const nextMarker: LifecycleMarker = {
           version: previousVersion ?? prev.lastStartedVersion ?? this.currentVersion,
           ...(prev.lastStartedVersion !== undefined ? { lastStartedVersion: prev.lastStartedVersion } : {}),
-          previousVersion: normalizeVersion(this.currentVersion),
+          ...(anyHasKeptPrevious ? { previousVersion: normalizeVersion(this.currentVersion) } : {}),
           failedStartTimestamps: [],
           autoRollbackAt: ts,
           rejectedVersion: this.currentVersion,
@@ -528,9 +541,14 @@ export class BootRollbackCoordinator {
         // the swapped binaries instead of desynchronizing disk binaries from lifecycle.json.
         this.writeMarker(nextMarker);
 
-        // Now `.previous` holds the failing `currentVersion` (best-effort sidecars)
+        // Now `.previous` holds the failing `currentVersion` only for targets that had a live binary;
+        // remove any stale `.previous.version` sidecar where `.previous` was moved into place with no live binary left behind.
         for (const entry of swapped) {
-          writePreviousVersionSidecar(entry.target.path, this.currentVersion);
+          if (entry.hadLive) {
+            writePreviousVersionSidecar(entry.target.path, this.currentVersion);
+          } else {
+            removePreviousVersionSidecarBestEffort(entry.target.path);
+          }
         }
 
         return {

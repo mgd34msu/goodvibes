@@ -1514,10 +1514,12 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
           const noul = param === 'ambiguous' ? 0.5 : (param !== 'tab' && param !== 'note' && param !== 'page') ? 0.98 : 0.02;
           answers['sensitive_param'] = { type: 'noul', noul };
         } else {
+          const subjectsList = (req.state as { subjects?: ReadonlyArray<{ readonly parameter?: string }> }).subjects ?? [];
           for (const [k, q] of questionEntries) {
             const instrJson = typeof q.instructions === 'string' ? q.instructions : JSON.stringify(q.instructions);
-            const match = /"parameter"\s*:\s*"([^"]+)"/.exec(instrJson);
-            const param = (match?.[1] ?? '').toLowerCase();
+            const ptrMatch = /"subject"\s*:\s*"subjects\[(\d+)\]"/.exec(instrJson);
+            const pos = ptrMatch ? Number.parseInt(ptrMatch[1]!, 10) : -1;
+            const param = String(subjectsList[pos]?.parameter ?? '').toLowerCase();
             const noul = param === 'ambiguous' ? 0.5 : (param !== 'tab' && param !== 'note' && param !== 'page') ? 0.98 : 0.02;
             answers[k] = { type: 'noul', noul };
           }

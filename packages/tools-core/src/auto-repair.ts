@@ -1,7 +1,7 @@
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
 import type { JsonSchemaObject } from './json-schema.ts';
-import { booleanValueBattery, paramFillBattery } from './batteries.ts';
+import { booleanValueBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, paramFillBattery, withBatteryAbortSignal } from './batteries.ts';
 
 const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -458,6 +458,7 @@ export async function repairToolCall(
   options?: {
     readonly judgmentPort?: JudgmentPort | undefined;
     readonly secretValues?: readonly string[] | undefined;
+    readonly signal?: AbortSignal | undefined;
   },
 ): Promise<AutoRepairResult> {
   const phase1 = formatRepairs(toolName, rawArgs, schema);
@@ -471,13 +472,23 @@ export async function repairToolCall(
       warnings.push(`Skipped semantic boolean coercion for ${phase1.pendingBooleans.map((b) => b.key).join(', ')} (no decision port configured).`);
     } else {
       for (const item of phase1.pendingBooleans) {
+        if (options.signal?.aborted) break;
         if (FORBIDDEN_PROTO_KEYS.has(item.key)) continue;
         try {
-          const run = await booleanValueBattery.run(options.judgmentPort, {
-            tool: toolName,
-            param: item.key,
-            raw: redactLocalText(item.raw, options.secretValues),
-          });
+          const run = await withBatteryAbortSignal(
+            options.signal,
+            DEFAULT_TOOLS_BATTERY_TIMEOUT_MS,
+            (signal) =>
+              booleanValueBattery.run(
+                options.judgmentPort!,
+                {
+                  tool: toolName,
+                  param: item.key,
+                  raw: redactLocalText(item.raw, options.secretValues),
+                },
+                { site: 'tools-core.auto-repair.boolean', signal },
+              ),
+          );
           const reading = run.readings.value;
           if (reading.outcome === 'act' && (reading.choice === 'true' || reading.choice === 'false')) {
             if (setSafeOwnProp(item.target, item.key, reading.choice === 'true')) {
@@ -493,7 +504,7 @@ export async function repairToolCall(
 
   // Missing required string params with spare unknown string args
   const props = getProperties(schema);
-  if (props && options?.judgmentPort) {
+  if (props && options?.judgmentPort && !options.signal?.aborted) {
     const required = getRequired(schema);
     const missingReqStrings = required.filter(
       (r) => !FORBIDDEN_PROTO_KEYS.has(r) && (!Object.hasOwn(args, r) || args[r] === undefined) && Object.hasOwn(props, r) && getSchemaType(props[r]) === 'string',
@@ -508,11 +519,20 @@ export async function repairToolCall(
       setSafeOwnProp(candidate, targetKey, candidate[spareKey]);
       delete candidate[spareKey];
       try {
-        const run = await paramFillBattery.run(options.judgmentPort, {
-          tool: toolName,
-          original: redactLocalText(JSON.stringify(rawArgs), options.secretValues),
-          repaired: redactLocalText(JSON.stringify(candidate), options.secretValues),
-        });
+        const run = await withBatteryAbortSignal(
+          options.signal,
+          DEFAULT_TOOLS_BATTERY_TIMEOUT_MS,
+          (signal) =>
+            paramFillBattery.run(
+              options.judgmentPort!,
+              {
+                tool: toolName,
+                original: redactLocalText(JSON.stringify(rawArgs), options.secretValues),
+                repaired: redactLocalText(JSON.stringify(candidate), options.secretValues),
+              },
+              { site: 'tools-core.auto-repair.param-fill', signal },
+            ),
+        );
         if (run.readings.preserves_intent.outcome === 'act' && run.readings.preserves_intent.verdict === 'yes') {
           if (setSafeOwnProp(args, targetKey, args[spareKey])) {
             delete args[spareKey];

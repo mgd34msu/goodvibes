@@ -108,6 +108,10 @@ describe('authority member smuggling defense', () => {
         { name: 'state.nodeId "prototype"', id: 'alice', state: { nodeId: 'prototype', ...baseKeys } },
         { name: 'state.nodeId non-string number', id: 'alice', state: { nodeId: 123, ...baseKeys } },
         { name: 'state.nodeId null', id: 'alice', state: { nodeId: null, ...baseKeys } },
+        { name: 'literal @ in state.nodeId alice@laptop', id: 'alice@laptop', state: { nodeId: 'alice@laptop', ...baseKeys } },
+        { name: 'multiple @ in id and state.nodeId alice@a@b', id: 'alice@a@b', state: { nodeId: 'alice@a@b', ...baseKeys } },
+        { name: 'trailing @ in id and state.nodeId alice@', id: 'alice@', state: { nodeId: 'alice@', ...baseKeys } },
+        { name: 'rejoined slot with mismatched state.nodeId', id: 'alice@fp1', state: { nodeId: 'bob', ...baseKeys } },
       ];
 
       for (const tc of badCases) {
@@ -143,10 +147,9 @@ describe('authority member smuggling defense', () => {
         readonly id: string;
         readonly state: Record<string, unknown>;
       }> = [
-        { name: 'literal @ nodeId alice@laptop', id: 'alice@laptop', state: { nodeId: 'alice@laptop', ...baseKeys } },
+        { name: 'plain logical member alice', id: 'alice', state: { nodeId: 'alice', ...baseKeys } },
         { name: 'rejoined slot alice@fp1', id: 'alice@fp1', state: { nodeId: 'alice', ...baseKeys } },
         { name: 'slot with asterisk suffix a@*', id: 'a@*', state: { ...baseKeys } },
-        { name: 'rejoined slot with differing state.nodeId', id: 'alice@fp1', state: { nodeId: 'bob', ...baseKeys } },
       ];
       for (const tc of validCases) {
         expect(
@@ -289,16 +292,6 @@ describe('authority member smuggling defense', () => {
           {
             entry: {
               kind: 'member',
-              id: 'alice@laptop',
-              revision: 1,
-              origin: 'mal',
-              state: { nodeId: 'alice@laptop', ...ghostPub },
-            },
-            evictTarget: 'alice@laptop',
-          },
-          {
-            entry: {
-              kind: 'member',
               id: 'alice@fp1',
               revision: 1,
               origin: 'mal',
@@ -322,7 +315,7 @@ describe('authority member smuggling defense', () => {
               id: 'carol@fp1',
               revision: 1,
               origin: 'mal',
-              state: { nodeId: 'other-node', ...ghostPub },
+              state: { nodeId: 'carol', ...ghostPub },
             },
             evictTarget: 'carol',
           },

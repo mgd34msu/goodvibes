@@ -1,4 +1,5 @@
 import { AUTONOMY_LEVEL_SPECS, type AutonomyLevel } from '@goodvibes/contracts';
+import { redactLocalText } from '@goodvibes/redaction';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { stringToLine, type SurfaceLayer } from './cell-grid.ts';
 import type { PickerItem } from './palette.ts';
@@ -15,6 +16,7 @@ import {
   gradientAt,
   inset,
   insetLines,
+  modalGeometry,
   NARROW_MODAL_BREAKPOINT,
   resolveKitTokens,
   scrollCountText,
@@ -24,6 +26,7 @@ import {
   type KitRow,
 } from './surface-kit.ts';
 import { getThemeTokens, type TuiThemePalette, type TuiThemeTokens } from './themes.ts';
+import { wrapAnsiLine } from './width.ts';
 
 function safeIsoTimestamp(value: unknown): string {
   const d = new Date(typeof value === 'number' || typeof value === 'string' ? value : NaN);
@@ -142,11 +145,36 @@ function drawAutonomyBar(
  */
 export function buildSurfaceModalLayer(opts: SurfaceModalBuildOptions): SurfaceLayer {
   const tokens = resolveKitTokens(opts.tokens, opts.isLight);
+  const geom = modalGeometry(opts.cols, opts.rows, { center: true });
+  const padL = Math.min(4, Math.max(1, Math.floor((geom.w - 6) / 2)));
+  const padR = Math.max(padL, geom.w - padL - 1);
+  const wrapWidth = Math.max(1, padR - padL + 1);
+  const wrappedLines: string[] = [];
+  for (const rawLine of opts.bodyLines) {
+    if (rawLine.length === 0) {
+      wrappedLines.push('');
+      continue;
+    }
+    const hasTwoSpaceIndent = rawLine.startsWith('  ') && wrapWidth >= 6;
+    if (hasTwoSpaceIndent) {
+      const content = rawLine.slice(2);
+      const segs = wrapAnsiLine(content, wrapWidth - 2);
+      if (segs.length === 0) {
+        wrappedLines.push('');
+      } else {
+        for (const seg of segs) wrappedLines.push(`  ${seg}`);
+      }
+    } else {
+      const segs = wrapAnsiLine(rawLine, wrapWidth);
+      if (segs.length === 0) wrappedLines.push('');
+      else for (const seg of segs) wrappedLines.push(seg);
+    }
+  }
   const frame = beginModal(opts.cols, opts.rows, {
     title: opts.title,
     sub: opts.subtitle,
     hints: parseFooterHints(opts.footerHint),
-    height: fitModalHeight(opts.rows, Math.max(6, opts.bodyLines.length)),
+    height: fitModalHeight(opts.rows, Math.max(6, wrappedLines.length)),
     center: true,
     tokens,
     isLight: opts.isLight,
@@ -154,12 +182,21 @@ export function buildSurfaceModalLayer(opts: SurfaceModalBuildOptions): SurfaceL
   const innerW = Math.min(frame.canvas.width - frame.l, frame.r - frame.l + 1);
   const maxRows = Math.min(frame.canvas.height - 1 - frame.top, frame.bottom - frame.top + 1);
   if (innerW > 0 && maxRows > 0 && frame.canvas.width > 0) {
-    const clipped = opts.bodyLines.slice(0, maxRows);
-    for (let i = 0; i < clipped.length; i += 1) {
+    let visibleLines: string[];
+    if (wrappedLines.length > maxRows) {
+      const hiddenCount = wrappedLines.length - (maxRows - 1);
+      visibleLines = [
+        ...wrappedLines.slice(0, maxRows - 1),
+        `… (+${hiddenCount} more ${hiddenCount === 1 ? 'line' : 'lines'} — resize terminal to view full detail)`,
+      ];
+    } else {
+      visibleLines = wrappedLines;
+    }
+    for (let i = 0; i < visibleLines.length; i += 1) {
       const y = frame.top + i;
       const row = frame.canvas.lines[y];
       if (!row || y <= 0 || y >= frame.canvas.height - 1) continue;
-      const parsed = stringToLine(clipped[i]!, { width: innerW, chrome: true });
+      const parsed = stringToLine(visibleLines[i]!, { width: innerW, chrome: true });
       for (let x = 0; x < innerW; x += 1) {
         const cx = frame.l + x;
         if (cx < 0 || cx >= frame.canvas.width) break;
@@ -893,7 +930,7 @@ export function buildMcpWorkspaceModal(input: {
             { text: focused.id, style: { fg: tokens.text, bold: true } },
             { text: `${focused.transport} · ${focused.scope} · ${focused.status}`, style: { fg: tokens.brand } },
             { text: '' },
-            { text: `Target: ${focused.target}`, style: { fg: tokens.textMuted } },
+            { text: `Target: ${redactLocalText(focused.target)}`, style: { fg: tokens.textMuted } },
             { text: `Tools discovered: ${focused.toolCount}`, style: { fg: tokens.textMuted } },
             ...(focused.oauthConnected ? [{ text: 'OAuth: connected', style: { fg: tokens.success } }] : []),
           ]

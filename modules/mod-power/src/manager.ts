@@ -407,81 +407,84 @@ export class PowerManager {
     this.unregisterExitHooks = null;
 
     this.stopPromise = (async () => {
-      for (const unsub of configUnsubs) {
-        try {
-          unsub();
-        } catch {
-          // Best-effort config unsubscribe cleanup
+      try {
+        for (const unsub of configUnsubs) {
+          try {
+            unsub();
+          } catch {
+            // Best-effort config unsubscribe cleanup
+          }
         }
-      }
-      if (unregisterExit) {
         try {
-          unregisterExit();
+          await this.sleepEdge.stop();
         } catch {
-          // Best-effort process exit hook cleanup
+          // Best-effort sleep-edge teardown
         }
-      }
-      try {
-        await this.sleepEdge.stop();
-      } catch {
-        // Best-effort sleep-edge teardown
-      }
-      try {
-        this.leaseStore.dispose();
-      } catch {
-        // Best-effort keep-awake lease store teardown
-      }
-      try {
-        this.workSignals.clear();
-      } catch {
-        // Best-effort work signal cleanup
-      }
-      try {
-        this.cappedWork.clear();
-      } catch {
-        // Best-effort capped-work set cleanup
-      }
-      try {
-        this.clearWorkCapTimer();
-      } catch {
-        // Best-effort work cap timer cleanup
-      }
-      try {
-        this.clearPowerSourcePollTimer();
-      } catch {
-        // Best-effort power source poll timer cleanup
-      }
-
-      await this.enqueue(async () => {
+        try {
+          this.leaseStore.dispose();
+        } catch {
+          // Best-effort keep-awake lease store teardown
+        }
+        try {
+          this.workSignals.clear();
+        } catch {
+          // Best-effort work signal cleanup
+        }
+        try {
+          this.cappedWork.clear();
+        } catch {
+          // Best-effort capped-work set cleanup
+        }
         try {
           this.clearWorkCapTimer();
         } catch {
-          // Best-effort re-clear in case an in-flight transition re-armed the cap timer
+          // Best-effort work cap timer cleanup
         }
         try {
           this.clearPowerSourcePollTimer();
         } catch {
-          // Best-effort re-clear in case an in-flight transition re-armed the poll timer
+          // Best-effort power source poll timer cleanup
         }
-        const w = this.workHandle;
-        const k = this.keepAwakeHandle;
-        this.workHandle = null;
-        this.workHandleMode = null;
-        this.workHandleOnAc = null;
-        this.workHeldSince = null;
-        this.workLossCount = 0;
-        this.workLastLossAt = 0;
-        this.keepAwakeHandle = null;
-        this.keepAwakeHandleMode = null;
-        this.keepAwakeHandleOnAc = null;
-        this.keepAwakeHeldSince = null;
-        this.keepAwakeLossCount = 0;
-        this.keepAwakeLastLossAt = 0;
-        await Promise.all([
-          this.safeReleaseHandle(w),
-          this.safeReleaseHandle(k),
-        ]);
-      });
+
+        await this.enqueue(async () => {
+          try {
+            this.clearWorkCapTimer();
+          } catch {
+            // Best-effort re-clear in case an in-flight transition re-armed the cap timer
+          }
+          try {
+            this.clearPowerSourcePollTimer();
+          } catch {
+            // Best-effort re-clear in case an in-flight transition re-armed the poll timer
+          }
+          const w = this.workHandle;
+          const k = this.keepAwakeHandle;
+          this.workHandle = null;
+          this.workHandleMode = null;
+          this.workHandleOnAc = null;
+          this.workHeldSince = null;
+          this.workLossCount = 0;
+          this.workLastLossAt = 0;
+          this.keepAwakeHandle = null;
+          this.keepAwakeHandleMode = null;
+          this.keepAwakeHandleOnAc = null;
+          this.keepAwakeHeldSince = null;
+          this.keepAwakeLossCount = 0;
+          this.keepAwakeLastLossAt = 0;
+          await Promise.all([
+            this.safeReleaseHandle(w),
+            this.safeReleaseHandle(k),
+          ]);
+        });
+      } finally {
+        if (unregisterExit) {
+          try {
+            unregisterExit();
+          } catch {
+            // Best-effort process exit hook cleanup
+          }
+        }
+      }
     })();
 
     return this.stopPromise;
@@ -1207,7 +1210,6 @@ export class PowerManager {
   private watchHandleLoss(handle: PowerInhibitHandle, kind: 'work' | 'keep-awake'): void {
     handle.onLost?.(() => {
       void this.enqueue(async () => {
-        if (this.stopped) return;
         const nowMs = this.now();
         if (kind === 'work' && this.workHandle === handle) {
           const heldDurationMs = this.workHeldSince !== null ? nowMs - this.workHeldSince : 0;
@@ -1216,6 +1218,8 @@ export class PowerManager {
           this.workHandleOnAc = null;
           this.workHeldSince = null;
           this.clearWorkCapTimer();
+          await this.safeReleaseHandle(handle);
+          if (this.stopped) return;
           if (
             this.workLastLossAt === 0
             || heldDurationMs >= RAPID_HANDLE_LOSS_WINDOW_MS
@@ -1237,6 +1241,8 @@ export class PowerManager {
           this.keepAwakeHandleMode = null;
           this.keepAwakeHandleOnAc = null;
           this.keepAwakeHeldSince = null;
+          await this.safeReleaseHandle(handle);
+          if (this.stopped) return;
           if (
             this.keepAwakeLastLossAt === 0
             || heldDurationMs >= RAPID_HANDLE_LOSS_WINDOW_MS

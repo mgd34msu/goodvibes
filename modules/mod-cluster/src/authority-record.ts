@@ -83,8 +83,7 @@ function isValidAuthorityActorId(value: unknown): value is string {
     trimmed.length <= 256 &&
     value === trimmed &&
     trimmed !== '*' &&
-    !trimmed.startsWith('*@') &&
-    !trimmed.startsWith('@') &&
+    !trimmed.includes('@') &&
     !PROTOTYPE_KEYS.has(trimmed) &&
     !PROTOTYPE_KEYS.has(trimmed.toLowerCase())
   );
@@ -252,8 +251,8 @@ export function isValidAuthorityEntry(value: unknown): value is AuthorityEntry {
   }
   const selfKey = `${value.kind}:${value.id}`;
   if (
-    (value.kind === 'group' || value.kind === 'key-epoch') &&
-    (value.parentKey !== undefined || (Array.isArray(value.parentKeys) && value.parentKeys.length > 0))
+    (value.kind === 'group' || value.kind === 'key-epoch' || value.kind === 'member') &&
+    (value.parentKey !== undefined || value.parentKeys !== undefined)
   ) {
     return false;
   }
@@ -290,12 +289,19 @@ export function isValidAuthorityEntry(value: unknown): value is AuthorityEntry {
   }
   if (value.kind === 'member') {
     const trimmedId = value.id.trim();
+    const atIdx = value.id.indexOf('@');
+    const logicalFromId = atIdx === -1 ? value.id : value.id.slice(0, atIdx);
+    const suffix = atIdx === -1 ? null : value.id.slice(atIdx + 1);
     if (
       trimmedId.length === 0 ||
       value.id !== trimmedId ||
-      trimmedId === '*' ||
-      trimmedId.startsWith('*@') ||
-      trimmedId.startsWith('@')
+      logicalFromId.length === 0 ||
+      logicalFromId !== logicalFromId.trim() ||
+      logicalFromId === '*' ||
+      logicalFromId.includes('@') ||
+      PROTOTYPE_KEYS.has(logicalFromId) ||
+      PROTOTYPE_KEYS.has(logicalFromId.toLowerCase()) ||
+      (suffix !== null && (suffix.length === 0 || suffix !== suffix.trim() || suffix.includes('@')))
     ) {
       return false;
     }
@@ -307,10 +313,10 @@ export function isValidAuthorityEntry(value: unknown): value is AuthorityEntry {
         trimmedStateNodeId.length > 256 ||
         value.state.nodeId !== trimmedStateNodeId ||
         trimmedStateNodeId === '*' ||
-        trimmedStateNodeId.startsWith('*@') ||
-        trimmedStateNodeId.startsWith('@') ||
+        trimmedStateNodeId.includes('@') ||
         PROTOTYPE_KEYS.has(trimmedStateNodeId) ||
-        PROTOTYPE_KEYS.has(trimmedStateNodeId.toLowerCase())
+        PROTOTYPE_KEYS.has(trimmedStateNodeId.toLowerCase()) ||
+        trimmedStateNodeId !== logicalFromId
       ) {
         return false;
       }
@@ -320,9 +326,9 @@ export function isValidAuthorityEntry(value: unknown): value is AuthorityEntry {
     if (
       trimmedLogicalId.length === 0 ||
       logicalId !== trimmedLogicalId ||
+      logicalId !== logicalFromId ||
       trimmedLogicalId === '*' ||
-      trimmedLogicalId.startsWith('*@') ||
-      trimmedLogicalId.startsWith('@') ||
+      trimmedLogicalId.includes('@') ||
       PROTOTYPE_KEYS.has(trimmedLogicalId) ||
       PROTOTYPE_KEYS.has(trimmedLogicalId.toLowerCase())
     ) {
@@ -373,13 +379,17 @@ export function isValidAuthorityEntry(value: unknown): value is AuthorityEntry {
 }
 
 function resolveLogicalMemberNodeId(id: string, state: Record<string, unknown>): string {
-  if (typeof state.nodeId === 'string' && state.nodeId.length > 0) {
-    if (id === state.nodeId || id.startsWith(`${state.nodeId}@`)) {
-      return state.nodeId;
-    }
-  }
   const atIdx = id.indexOf('@');
-  return atIdx > 0 ? id.slice(0, atIdx) : id;
+  const logicalFromId = atIdx > 0 ? id.slice(0, atIdx) : id;
+  if (
+    typeof state.nodeId === 'string' &&
+    state.nodeId.length > 0 &&
+    !state.nodeId.includes('@') &&
+    state.nodeId === logicalFromId
+  ) {
+    return state.nodeId;
+  }
+  return logicalFromId;
 }
 
 /** Extract the logical nodeId for a `member` entry across both `member:<nodeId>` and rejoined `member:<nodeId>@<fp>` slots. */
@@ -652,7 +662,7 @@ export function issueAuthorityEntry(
     throw new Error(`Authority entry "${key}" is terminally revoked and cannot be re-issued`);
   }
   if (input.parentKey !== undefined) {
-    if (input.kind === 'group' || input.kind === 'key-epoch') {
+    if (input.kind === 'group' || input.kind === 'key-epoch' || input.kind === 'member') {
       throw new Error(`Authority entry "${key}" of kind "${input.kind}" cannot have a parentKey`);
     }
     if (input.parentKey.length === 0) {
@@ -1218,10 +1228,20 @@ export function verifyAndApplyAuthorityDelta(params: {
   if (params.delta.groupId !== params.doc.groupId) {
     return { ok: false, doc: params.doc, reason: 'Authority delta groupId mismatch' };
   }
+  const seenPublicKeys = new Set<string>();
   for (const entry of params.delta.entries) {
     if (!isValidAuthorityEntry(entry)) {
       return { ok: false, doc: params.doc, reason: 'Malformed entry in authority delta' };
     }
+    const entryKey = authorityEntryKey(entry.kind, entry.id);
+    if (seenPublicKeys.has(entryKey)) {
+      return {
+        ok: false,
+        doc: params.doc,
+        reason: `Duplicate authority entry key "${entryKey}" in authority delta`,
+      };
+    }
+    seenPublicKeys.add(entryKey);
   }
   if (
     !params.senderKeys ||
@@ -1362,7 +1382,17 @@ export function verifyAndApplyAuthorityDelta(params: {
       ? [...params.delta.entries, ...unsealedSensitiveEntries]
       : params.delta.entries;
 
+  const seenIncomingKeys = new Set<string>();
   for (const incoming of allIncomingEntries) {
+    const key = authorityEntryKey(incoming.kind, incoming.id);
+    if (seenIncomingKeys.has(key)) {
+      return {
+        ok: false,
+        doc: params.doc,
+        reason: `Duplicate authority entry key "${key}" in authority delta`,
+      };
+    }
+    seenIncomingKeys.add(key);
     if (
       params.nowMs !== undefined &&
       Number.isFinite(params.nowMs) &&
@@ -1375,7 +1405,6 @@ export function verifyAndApplyAuthorityDelta(params: {
         reason: `Authority entry "${incoming.kind}:${incoming.id}" revocation timestamp exceeds allowed future clock skew`,
       };
     }
-    const key = authorityEntryKey(incoming.kind, incoming.id);
     const existing = Object.prototype.hasOwnProperty.call(params.doc.entries, key)
       ? params.doc.entries[key]
       : undefined;
@@ -1424,6 +1453,18 @@ export function verifyAndApplyAuthorityDelta(params: {
       .map((e) => e.id),
   );
   const merged = mergeEntryListIntoDocument(params.doc, allIncomingEntries);
+  for (const key of seenIncomingKeys) {
+    const mergedEntry = Object.prototype.hasOwnProperty.call(merged.entries, key)
+      ? merged.entries[key]
+      : undefined;
+    if (!isValidAuthorityEntry(mergedEntry)) {
+      return {
+        ok: false,
+        doc: params.doc,
+        reason: `Merged authority entry "${key}" failed validation`,
+      };
+    }
+  }
   const newlyRevokedMembers = Object.values(merged.entries)
     .filter((e) => e.kind === 'member' && isEffectivelyRevoked(merged, 'member', e.id) && !previouslyRevokedMembers.has(e.id))
     .map((e) => e.id);

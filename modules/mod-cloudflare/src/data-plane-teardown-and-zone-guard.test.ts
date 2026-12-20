@@ -138,9 +138,9 @@ describe('mod-cloudflare', () => {
     expect(deleteOrder).toEqual([
       '/zones/zone_1/dns_records/dns_2',
       '/zones/zone_1/dns_records/dns_1',
+      '/accounts/acc_rev/cfd_tunnel/tun_1',
       '/accounts/acc_rev/access/apps/app_1',
       '/accounts/acc_rev/access/service_tokens/st_1',
-      '/accounts/acc_rev/cfd_tunnel/tun_1',
       '/accounts/acc_rev/secrets_store/stores/ss_1',
       '/accounts/acc_rev/r2/buckets/r2-bucket',
       '/accounts/acc_rev/storage/kv/namespaces/kv_1',

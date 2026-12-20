@@ -279,9 +279,9 @@ describe('mod-cloudflare', () => {
       expect(res.remainingDeployed).toEqual([]);
       expect(deleteOrder).toEqual([
         '/zones/zone_ord/dns_records/dns_ord',
+        '/accounts/acc_dis_ord/cfd_tunnel/tun_ord',
         '/accounts/acc_dis_ord/access/apps/app_ord',
         '/accounts/acc_dis_ord/access/service_tokens/st_ord',
-        '/accounts/acc_dis_ord/cfd_tunnel/tun_ord',
       ]);
 
       await mgr.dispose();

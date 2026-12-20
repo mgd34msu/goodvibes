@@ -289,7 +289,7 @@ export function createGitLabForgeModule(
         const sid = sessionId?.trim();
         if (!sid || !text) return;
         options?.exposure?.record(sid, 'gitlab', origin);
-        options?.taintLedger?.recordRead(sid, 'gitlab', origin, text.slice(0, 32_768));
+        options?.taintLedger?.recordRead(sid, 'gitlab', origin, text);
       };
       ctx.registerRpc({
         method: 'gitlab.mrs.list',

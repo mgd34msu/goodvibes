@@ -1078,6 +1078,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/checkpoint [create|list|restore <id>]',
       complete: (a) => (a.length <= 1 ? ['create', 'list', 'restore'] : []),
       async run(args, ctx) {
+        if (ctx.sshActive) {
+          ctx.write('Refused /checkpoint while --ssh is active: Git checkpoint commands operate on the local repository, not the remote SSH workspace.\n');
+          return;
+        }
         if (args[0] === 'list') {
           if (ctx.openWorkspaceModal) {
             await ctx.openWorkspaceModal('checkpoints');
@@ -1107,15 +1111,23 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'rollback',
       category: 'workspace',
-      summary: 'Restore a Git checkpoint and roll back driver conversation state',
+      summary: 'Restore a Git checkpoint by explicit ID',
       usage: '/rollback <checkpointId>',
       async run(args, ctx) {
-        const id = args[0];
+        if (ctx.sshActive) {
+          ctx.write('Refused /rollback while --ssh is active: Git checkpoint rollback operates on the local repository, not the remote SSH workspace.\n');
+          return;
+        }
+        const id = args[0]?.trim();
+        if (!id) {
+          ctx.write('Usage: /rollback <checkpointId> (run /checkpoint list to see available checkpoints).\n');
+          return;
+        }
         const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
-        const target = id ? cps.find((c) => c.id === id || c.commitSha.startsWith(id)) : cps[0];
-        if (!target) { ctx.write('No matching checkpoint to roll back to.\n'); return; }
+        const target = cps.find((c) => c.id === id || c.commitSha.startsWith(id));
+        if (!target) { ctx.write(`No matching checkpoint to roll back to: ${sanitizeDisplayText(id)}\n`); return; }
         await ctx.client.call('git.checkpoint.restore', { cwd: ctx.cwd, checkpoint: target });
-        ctx.write(`Rolled back workspace & driver to checkpoint ${sanitizeDisplayText(target.id)} (${sanitizeDisplayText(target.commitSha.slice(0, 8))}).\n`);
+        ctx.write(`Restored workspace to checkpoint ${sanitizeDisplayText(target.id)} (${sanitizeDisplayText(target.commitSha.slice(0, 8))}).\n`);
       },
     }),
     defineCommand({
@@ -1125,6 +1137,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/worktrees [list|create <branch>|remove <path>]',
       complete: (a) => (a.length <= 1 ? ['list', 'create', 'remove'] : []),
       async run(args, ctx) {
+        if (ctx.sshActive) {
+          ctx.write('Refused /worktrees while --ssh is active: Git worktree commands operate on the local repository, not the remote SSH workspace.\n');
+          return;
+        }
         if (args[0] === 'create' && args[1]) {
           const safe = args[1].replace(/[^a-zA-Z0-9._/-]/g, '-');
           await ctx.client.call('git.worktree.create', {
@@ -1179,6 +1195,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'add', 'remove', 'import'] : []),
       async run(args, ctx) {
         if (args[0] === 'import') {
+          if (ctx.sshActive) {
+            ctx.write('Refused /mcp import while --ssh is active: local MCP server import would spawn local processes outside the remote SSH workspace.\n');
+            return;
+          }
           const res = await ctx.client.call<{ imported: string[]; warnings: string[] }>('mcp.servers.importProjectConfig', { workspaceRoot: ctx.cwd });
           ctx.write(`Imported ${res.imported.length} MCP server(s) from .mcp.json.${res.warnings.length ? ` Warnings: ${res.warnings.map(sanitizeDisplayText).join('; ')}` : ''}\n`);
           return;
@@ -1189,6 +1209,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'add' && args[1] && args[2]) {
+          if (ctx.sshActive) {
+            ctx.write('Refused /mcp add while --ssh is active: local MCP servers would run on the local machine instead of the remote SSH workspace.\n');
+            return;
+          }
           const isHttp = /^https?:\/\//i.test(args[2]);
           await ctx.client.call('mcp.servers.add', isHttp
             ? { id: args[1], transport: 'http', url: args[2] }
@@ -1869,21 +1893,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
 
-        const initialUrl = ctx.client.getActiveRoute()?.url ?? 'ws://127.0.0.1:4878/ws';
-        const fallbackCtrl = new CliMultiHostController({
-          client: ctx.client,
-          initialWsUrl: initialUrl,
-          token: ctx.client.getAuthToken(),
-        });
-        try {
-          const switched = await fallbackCtrl.switchHost(target);
-          ctx.write(
-            `Switched active host from "${sanitizeDisplayText(switched.previousHostId)}" to "${sanitizeDisplayText(switched.host.id)}" (${sanitizeDisplayText(switched.host.url)}, tier=${switched.host.routeTier}, conn=${sanitizeDisplayText(switched.host.connection)}).\n`,
-          );
-          ctx.refreshStatus?.();
-        } finally {
-          fallbackCtrl.dispose();
-        }
+        ctx.write('Host switching via /hosts <target> requires an interactive CLI/TUI multi-host controller.\n');
       },
     }),
     defineCommand({
@@ -2014,7 +2024,13 @@ export function buildWriteQuitCommitMessage(changes: readonly WriteQuitGitChange
  * builds a descriptive commit message, waits for commit completion, and exits.
  * Non-Git directories quit cleanly; commit failures report the error and keep the session open.
  */
-export async function executeWriteQuit(ctx: Pick<SlashCommandContext, 'client' | 'cwd' | 'write' | 'exit'>): Promise<void> {
+export async function executeWriteQuit(
+  ctx: Pick<SlashCommandContext, 'client' | 'cwd' | 'write' | 'exit' | 'sshActive'>,
+): Promise<void> {
+  if (ctx.sshActive) {
+    ctx.write('[wq] Refused :wq while --ssh is active: local Git commit would target the local directory instead of the remote SSH workspace. Use /quit to exit.\n');
+    return;
+  }
   if (!isInsideGitRepo(ctx.cwd)) {
     ctx.exit();
     return;

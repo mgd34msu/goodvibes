@@ -9,6 +9,7 @@ import {
 } from '@goodvibes/driver-core';
 import { concludedAnswer, type JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
+import { redactLocalText } from '@goodvibes/redaction';
 import { type DnsLookupFn } from '@goodvibes/sandbox';
 import {
   type CoreToolDefinition,
@@ -84,6 +85,7 @@ import {
   isTruncatedStopReason,
   lookupCredentialAsync,
   MAX_COMPLETION_REPAIR_ROUNDS,
+  parseLocalEnvEndpoints,
   parseProviderModel,
   providerCostOrFallback,
   stripProviderPrefix,
@@ -134,9 +136,11 @@ export {
   isUnresolvedSecretRef,
   lookupCredential,
   lookupCredentialAsync,
+  parseLocalEnvEndpoints,
   parseProviderModel,
   qualifyDiscoveredModelId,
   type FetchLike,
+  type LocalEnvEndpointSpec,
   type NativeDriverSession,
   type NativePriorHistoryMessage,
   type NativePriorHistoryToolEntry,
@@ -255,7 +259,7 @@ export class NativeAgentDriver implements AgentDriver {
     usageProbe: false,
   } as const;
 
-  readonly providerHealth = new ProviderHealthTracker();
+  readonly providerHealth: ProviderHealthTracker;
   readonly contextWindows: ContextWindowRegistry;
   readonly compactionSnapshots: CompactionSnapshotStore;
   readonly modelCatalog: ModelCatalogService;
@@ -270,6 +274,9 @@ export class NativeAgentDriver implements AgentDriver {
   private promptCacheWarmingBudgetAlertUsd: number | undefined;
 
   constructor(private readonly options: NativeDriverOptions) {
+    this.providerHealth = new ProviderHealthTracker({
+      secretValuesProvider: options.secretValuesProvider,
+    });
     this.promptCacheWarmingBudgetAlertUsd = options.promptCacheWarmingBudgetAlertUsd;
     this.geminiCache = new GeminiExplicitCacheManager({
       ...(options.dnsLookupFn ? { dnsLookupFn: options.dnsLookupFn } : {}),
@@ -279,6 +286,7 @@ export class NativeAgentDriver implements AgentDriver {
     });
     this.compactionSnapshots = new CompactionSnapshotStore({
       snapshotDir: options.compactionSnapshotDir,
+      secretValuesProvider: options.secretValuesProvider,
     });
     this.modelCatalog = new ModelCatalogService({
       cacheDir: options.modelCatalogCacheDir,
@@ -471,9 +479,13 @@ export class NativeAgentDriver implements AgentDriver {
     return discoverProviderModelsLive(this.discoveryContext(), providerId);
   }
 
-  /** Return lowercased IDs of configured custom providers for prefix parsing. */
+  /** Return lowercased IDs of configured custom providers (including GOODVIBES_LOCAL_ENDPOINTS) for prefix parsing. */
   private getCustomProviderIds(): ReadonlySet<string> {
-    return new Set(this.loadCustomProviders().map((p) => p.id.toLowerCase()));
+    const env = this.options.env ?? process.env;
+    return new Set([
+      ...this.loadCustomProviders().map((p) => p.id.toLowerCase()),
+      ...parseLocalEnvEndpoints(env).map((e) => e.id),
+    ]);
   }
 
   /** Resolve a live endpoint for `model`, transparently exchanging GitHub Copilot OAuth tokens when needed. */
@@ -634,6 +646,7 @@ export class NativeAgentDriver implements AgentDriver {
       sessionId: sessionOpts.sessionId,
       contextWindow: () => this.contextWindows.resolve(currentResolvedModel).tokens,
       snapshotStore: this.compactionSnapshots,
+      secretValuesProvider: this.options.secretValuesProvider,
     });
     const cumulativeTracked = extractCumulativeTrackedFiles(history as readonly CompactableMessage[]);
     const trackedReadFiles = new Set<string>(cumulativeTracked.read);
@@ -717,7 +730,6 @@ export class NativeAgentDriver implements AgentDriver {
         }
       },
     });
-    this.activeWarmers.add(cacheWarmer);
 
     const session: NativeDriverSession = {
       driverId: 'native',
@@ -1852,7 +1864,11 @@ export class NativeAgentDriver implements AgentDriver {
                     }
                     failedModelsThisTurn.add(fbModel);
                     this.providerHealth.recordCallOutcome(providerIdFor(fbModel, fbEp), fbErr);
-                    fallbackErrors.push(`${fbModel}: ${fbErr instanceof Error ? fbErr.message : String(fbErr)}`);
+                    const safeFbMsg = redactLocalText(
+                      fbErr instanceof Error ? fbErr.message : String(fbErr),
+                      this.options.secretValuesProvider?.(),
+                    );
+                    fallbackErrors.push(`${fbModel}: ${safeFbMsg}`);
                   }
                 }
                 if (!recovered) {
@@ -1871,9 +1887,29 @@ export class NativeAgentDriver implements AgentDriver {
                     const remaining = CONSECUTIVE_ERROR_BREAK - errorBreaker.consecutiveErrors;
                     callbacks.onThinkingDelta?.(`[Provider warning: ${errorBreaker.consecutiveErrors} consecutive failures; ${remaining} more will trip the circuit breaker]`);
                   }
+                  const extraSecrets = this.options.secretValuesProvider?.();
                   if (fallbackErrors.length > 0) {
-                    const baseMsg = effectivePrimaryErr instanceof Error ? effectivePrimaryErr.message : String(effectivePrimaryErr);
+                    const baseMsg = redactLocalText(
+                      effectivePrimaryErr instanceof Error ? effectivePrimaryErr.message : String(effectivePrimaryErr),
+                      extraSecrets,
+                    );
                     throw new Error(`${baseMsg} (fallbacks failed: ${fallbackErrors.join('; ')})`);
+                  }
+                  if (effectivePrimaryErr instanceof Error) {
+                    const safePrimaryMsg = redactLocalText(effectivePrimaryErr.message, extraSecrets);
+                    if (safePrimaryMsg !== effectivePrimaryErr.message) {
+                      if (effectivePrimaryErr instanceof ProviderHttpError) {
+                        throw new ProviderHttpError(safePrimaryMsg, {
+                          statusCode: effectivePrimaryErr.statusCode,
+                          body: redactLocalText(effectivePrimaryErr.body, extraSecrets),
+                          ...(effectivePrimaryErr.retryAfterMs !== undefined ? { retryAfterMs: effectivePrimaryErr.retryAfterMs } : {}),
+                          ...(effectivePrimaryErr.errorCode !== undefined ? { errorCode: effectivePrimaryErr.errorCode } : {}),
+                        });
+                      }
+                      const redactedErr = new Error(safePrimaryMsg);
+                      redactedErr.name = effectivePrimaryErr.name;
+                      throw redactedErr;
+                    }
                   }
                   throw effectivePrimaryErr;
                 }
@@ -2403,10 +2439,15 @@ export class NativeAgentDriver implements AgentDriver {
         currentAbort?.abort();
       },
     };
-    const priorSession = this.activeSessions.get(sessionOpts.sessionId);
-    if (priorSession) {
+    while (true) {
+      const priorSession = this.activeSessions.get(sessionOpts.sessionId);
+      if (!priorSession) break;
       await priorSession.stop().catch(() => {});
+      if (this.activeSessions.get(sessionOpts.sessionId) === priorSession) {
+        this.activeSessions.delete(sessionOpts.sessionId);
+      }
     }
+    this.activeWarmers.add(cacheWarmer);
     this.activeSessions.set(sessionOpts.sessionId, session);
     return session;
   }

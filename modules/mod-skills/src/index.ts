@@ -17,7 +17,15 @@ import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { classifyCredentialScope } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
-import { assertSafeWorkspaceDir, assertWithinWorkspace, compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
+import {
+  assertSafeWorkspaceDir,
+  assertWithinWorkspace,
+  compileSafeRegex,
+  FORBIDDEN_SYSTEM_PREFIXES,
+  FORBIDDEN_SYSTEM_ROOTS,
+  resolvePathThroughSymlinks,
+  type SafeRegex,
+} from '@goodvibes/sandbox';
 
 export class SkillNotRewritableError extends Error {
   constructor(message: string) {
@@ -94,6 +102,7 @@ export interface SkillDiscoveryRoot {
   readonly dir: string;
   readonly tier: 'workspace' | 'user' | 'builtin';
   readonly projectRoot?: string | undefined;
+  readonly dataDir?: string | undefined;
 }
 
 export interface MatchTriggeredSkillsOptions {
@@ -171,13 +180,19 @@ export function discoverRoots(opts: DiscoverRootsOptions = {}): SkillDiscoveryRo
     rawDir: string | undefined,
     tier: SkillDiscoveryRoot['tier'],
     projectRoot?: string | undefined,
+    dataDir?: string | undefined,
   ): void => {
     const trimmed = rawDir?.trim();
     if (!trimmed) return;
     const resolved = resolve(trimmed);
     if (seen.has(resolved)) return;
     seen.add(resolved);
-    candidates.push({ dir: resolved, tier, ...(projectRoot ? { projectRoot } : {}) });
+    candidates.push({
+      dir: resolved,
+      tier,
+      ...(projectRoot ? { projectRoot } : {}),
+      ...(dataDir ? { dataDir } : {}),
+    });
   };
 
   const projectRootList: string[] = [];
@@ -208,7 +223,8 @@ export function discoverRoots(opts: DiscoverRootsOptions = {}): SkillDiscoveryRo
     push(join(proj, '.agents', 'skills'), 'workspace', proj);
   }
   if (opts.dataDir?.trim()) {
-    push(join(opts.dataDir.trim(), 'skills'), 'user');
+    const resolvedDataDir = resolve(opts.dataDir.trim());
+    push(join(resolvedDataDir, 'skills'), 'user', undefined, resolvedDataDir);
   }
   for (const extra of opts.extraRoots ?? []) {
     push(extra, 'user');
@@ -1051,13 +1067,44 @@ function escapesSkillRelativePath(rel: string): boolean {
   return rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel);
 }
 
-function canonicalizeSkillParentBestEffort(p: string): string {
-  const abs = normalizeSkillDirPath(p);
-  try {
-    return normalizeSkillDirPath(realpathSync(abs));
-  } catch {
-    return abs;
+function isForbiddenSkillSystemPath(rawPath: string): boolean {
+  const lexNorm = normalizeSkillDirPath(rawPath);
+  const realNorm = normalizeSkillDirPath(resolvePathThroughSymlinks(rawPath));
+  for (const candidate of [lexNorm, realNorm]) {
+    if (
+      FORBIDDEN_SYSTEM_ROOTS.has(candidate)
+      || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => candidate.startsWith(prefix))
+    ) {
+      return true;
+    }
   }
+  return false;
+}
+
+function isSafeTrustedUserDataDir(
+  candidateDataDir: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  const trimmed = candidateDataDir.trim();
+  if (!trimmed) return false;
+  if (isDisallowedV3SkillsDataDir(trimmed, env)) return false;
+  const lexNorm = normalizeSkillDirPath(trimmed);
+  if (isForbiddenSkillSystemPath(lexNorm)) return false;
+  const skillsLex = normalizeSkillDirPath(join(lexNorm, 'skills'));
+  if (isForbiddenSkillSystemPath(skillsLex)) return false;
+  try {
+    const st = lstatSync(lexNorm);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+  } catch {
+    // Non-existent dataDir may still be registered before creation; parent symlink/system checks still apply via resolvePathThroughSymlinks
+  }
+  try {
+    const skillsSt = lstatSync(skillsLex);
+    if (skillsSt.isSymbolicLink() || !skillsSt.isDirectory()) return false;
+  } catch {
+    // skills subdir may not exist yet
+  }
+  return true;
 }
 
 function isDisallowedV3SkillsDataDir(
@@ -1071,13 +1118,13 @@ function isDisallowedV3SkillsDataDir(
   const nextBase = join(v3Base, 'next');
   const v3Roots = new Set<string>([
     normalizeSkillDirPath(v3Base),
-    canonicalizeSkillParentBestEffort(v3Base),
+    normalizeSkillDirPath(resolvePathThroughSymlinks(v3Base)),
   ]);
   const allowedSubRoots = new Set<string>([
     normalizeSkillDirPath(v4Base),
-    canonicalizeSkillParentBestEffort(v4Base),
+    normalizeSkillDirPath(resolvePathThroughSymlinks(v4Base)),
     normalizeSkillDirPath(nextBase),
-    canonicalizeSkillParentBestEffort(nextBase),
+    normalizeSkillDirPath(resolvePathThroughSymlinks(nextBase)),
   ]);
   const isEqualOrInside = (target: string, ancestor: string): boolean => {
     const rel = relative(ancestor, target);
@@ -1085,7 +1132,7 @@ function isDisallowedV3SkillsDataDir(
   };
   const candidates = [
     normalizeSkillDirPath(candidateDataDir),
-    canonicalizeSkillParentBestEffort(candidateDataDir),
+    normalizeSkillDirPath(resolvePathThroughSymlinks(candidateDataDir)),
   ];
   const insideV3 = candidates.some((c) => [...v3Roots].some((r) => isEqualOrInside(c, r)));
   if (!insideV3) return false;
@@ -1282,17 +1329,22 @@ export class SkillRegistry {
   registerTrustedUserDataDir(dataDir: string | undefined): void {
     const trimmed = dataDir?.trim();
     if (!trimmed) return;
-    if (isDisallowedV3SkillsDataDir(trimmed)) return;
+    if (!isSafeTrustedUserDataDir(trimmed)) return;
     this.trustedUserDataDirs.add(normalizeSkillDirPath(trimmed));
   }
 
   private isTrustedUserSkillsRoot(rawRootDir: string, canonicalRoot: string): boolean {
+    if (isForbiddenSkillSystemPath(rawRootDir) || isForbiddenSkillSystemPath(canonicalRoot)) {
+      return false;
+    }
+    const normRawRoot = normalizeSkillDirPath(rawRootDir);
+    const normRoot = normalizeSkillDirPath(canonicalRoot);
     try {
-      if (lstatSync(resolve(rawRootDir)).isSymbolicLink()) return false;
+      const rawSt = lstatSync(normRawRoot);
+      if (rawSt.isSymbolicLink() || !rawSt.isDirectory()) return false;
     } catch {
       return false;
     }
-    const normRoot = normalizeSkillDirPath(canonicalRoot);
     const env = process.env;
     const candidateDataDirs = new Set<string>(this.trustedUserDataDirs);
     const effectiveHome = env['HOME']?.trim() || homedir();
@@ -1305,11 +1357,13 @@ export class SkillRegistry {
       if (raw) candidateDataDirs.add(normalizeSkillDirPath(raw));
     }
     for (const dataDir of candidateDataDirs) {
-      if (isDisallowedV3SkillsDataDir(dataDir, env)) continue;
-      const canonicalDataDir = canonicalizeSkillParentBestEffort(dataDir);
+      if (!isSafeTrustedUserDataDir(dataDir, env)) continue;
+      const canonicalDataDir = normalizeSkillDirPath(resolvePathThroughSymlinks(dataDir));
       const expectedLex = normalizeSkillDirPath(join(dataDir, 'skills'));
       const expectedReal = normalizeSkillDirPath(join(canonicalDataDir, 'skills'));
-      if (normRoot === expectedLex || normRoot === expectedReal) {
+      const rawMatches = normRawRoot === expectedLex || normRawRoot === expectedReal;
+      const canonicalMatches = normRoot === expectedLex || normRoot === expectedReal;
+      if (rawMatches && canonicalMatches) {
         return true;
       }
     }
@@ -1360,7 +1414,10 @@ export class SkillRegistry {
     rootDir: string,
     sourceTier: DiscoveredSkill['sourceTier'] = 'workspace',
     seenIds?: Set<string>,
-    options?: { readonly projectRoot?: string | undefined },
+    options?: {
+      readonly projectRoot?: string | undefined;
+      readonly dataDir?: string | undefined;
+    },
   ): DiscoveredSkill[] {
     this.loadFromDb();
     if (!existsSync(rootDir)) return [];
@@ -1393,6 +1450,13 @@ export class SkillRegistry {
     const useTrustedUserRoot = sourceTier === 'user' && this.isTrustedUserSkillsRoot(resolvedRootDir, canonicalRoot);
     if (!useTrustedUserRoot) {
       try {
+        if (options?.dataDir) {
+          const resolvedDataDir = normalizeSkillDirPath(options.dataDir);
+          const dataDirSt = lstatSync(resolvedDataDir);
+          if (dataDirSt.isSymbolicLink() || !dataDirSt.isDirectory()) return [];
+          assertSafeWorkspaceDir(resolvedDataDir, 'skill data directory');
+          assertNoSymlinkSegments(resolvedDataDir, resolvedRootDir, 'user skill root');
+        }
         assertSafeWorkspaceDir(canonicalRoot, 'skill discovery root');
       } catch {
         return [];
@@ -1583,12 +1647,25 @@ export class SkillRegistry {
       readonly dir: string;
       readonly tier: 'workspace' | 'user' | 'builtin';
       readonly projectRoot?: string | undefined;
+      readonly dataDir?: string | undefined;
     }>,
   ): DiscoveredSkill[] {
     const out: DiscoveredSkill[] = [];
     const seenIds = new Set<string>();
     for (const r of roots) {
-      out.push(...this.discoverInRoot(r.dir, r.tier, seenIds, r.projectRoot ? { projectRoot: r.projectRoot } : undefined));
+      out.push(
+        ...this.discoverInRoot(
+          r.dir,
+          r.tier,
+          seenIds,
+          r.projectRoot || r.dataDir
+            ? {
+                ...(r.projectRoot ? { projectRoot: r.projectRoot } : {}),
+                ...(r.dataDir ? { dataDir: r.dataDir } : {}),
+              }
+            : undefined,
+        ),
+      );
     }
     return out;
   }
@@ -1599,7 +1676,6 @@ export class SkillRegistry {
    * without scanning raw repository root documents like `AGENTS.md` or `CONTRIBUTING.md`.
    */
   autoDiscover(opts: DiscoverRootsOptions = {}): DiscoveredSkill[] {
-    this.registerTrustedUserDataDir(opts.dataDir);
     return this.discoverInRoots(discoverRoots(opts));
   }
 
@@ -2137,6 +2213,7 @@ export function createSkillsModule(
     },
     setup(ctx) {
       const reg = getRegistry();
+      reg.registerTrustedUserDataDir(options?.dataDir);
       ctx.registerRpc({
         method: 'skills.discover',
         riskClass: 'admin',
@@ -2163,7 +2240,6 @@ export function createSkillsModule(
           const projectRoots = p?.projectRoots ?? (p?.projectRoot ? undefined : (hasLiveProjectRoots ? options.getProjectRoots!() : options?.projectRoots));
           const dataDir = p?.dataDir ?? options?.dataDir;
           const extraRoots = p?.extraRoots;
-          reg.registerTrustedUserDataDir(dataDir);
           const roots = discoverRoots({ projectRoot, projectRoots, dataDir, extraRoots });
           if (p?.rootDir) {
             const explicitResolved = resolve(p.rootDir);

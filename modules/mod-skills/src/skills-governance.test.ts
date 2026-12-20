@@ -1032,4 +1032,90 @@ describe('mod-skills', () => {
       rmSync(outside, { recursive: true, force: true });
     }
   });
+
+  test('caller-supplied dataDir in skills.discover never mutates trustedUserDataDirs or bypasses system-root, shared-tmp, or symlink-parent confinement', async () => {
+    const db = new Database(':memory:');
+    const base = mkdtempSync(join(tmpdir(), 'gv-skill-datadir-'));
+    const v4Home = join(process.env['HOME'] || base, '.goodvibes', 'v4');
+    const v4Skills = join(v4Home, 'skills');
+    const safeCustomDataDir = join(base, 'custom-data');
+    const linkToEtc = join(base, 'link-to-etc');
+    const linkToV4 = join(base, 'link-to-v4');
+    const linkToSafe = join(base, 'link-to-safe');
+    try {
+      mkdirSync(join(v4Skills, 'trusted-user-skill'), { recursive: true });
+      writeFileSync(
+        join(v4Skills, 'trusted-user-skill', 'SKILL.md'),
+        '---\nname: trusted-user-skill\ndescription: Legitimate v4 user skill\n---\nTrusted user instructions',
+      );
+      mkdirSync(join(safeCustomDataDir, 'skills', 'custom-skill'), { recursive: true });
+      writeFileSync(
+        join(safeCustomDataDir, 'skills', 'custom-skill', 'SKILL.md'),
+        '---\nname: custom-skill\ndescription: Safe workspace dataDir skill\n---\nCustom dataDir instructions',
+      );
+      symlinkSync('/etc', linkToEtc);
+      symlinkSync(v4Home, linkToV4);
+      symlinkSync(safeCustomDataDir, linkToSafe);
+
+      const reg = new SkillRegistry(db, { dataDir: v4Home });
+      const mod = createSkillsModule(reg, { dataDir: v4Home });
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const ctx: ModuleContext = {
+        registerRpc: (spec) => {
+          rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
+        },
+        registerTool: () => {},
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      };
+      await mod.setup(ctx);
+
+      // 1. Caller-supplied forbidden dataDirs (/tmp, /etc, /, symlink-to-/etc, symlink-to-v4) MUST discover nothing and NEVER mutate trustedUserDataDirs
+      const trustedSet = (reg as unknown as { trustedUserDataDirs: Set<string> }).trustedUserDataDirs;
+      const beforeTrusted = new Set(trustedSet);
+
+      for (const badDataDir of ['/tmp', '/etc', '/', linkToEtc, linkToV4]) {
+        const res = (await rpcs.get('skills.discover')!({ dataDir: badDataDir })) as { skills: Array<{ id: string }> };
+        expect(res.skills, `skills.discover({ dataDir: ${badDataDir} }) must discover nothing`).toEqual([]);
+        expect([...trustedSet]).toEqual([...beforeTrusted]);
+      }
+
+      // 2. Caller-supplied safe workspace dataDir works via standard assertSafeWorkspaceDir WITHOUT polluting trustedUserDataDirs
+      const customRes = (await rpcs.get('skills.discover')!({ dataDir: safeCustomDataDir })) as { skills: Array<{ id: string }> };
+      expect(customRes.skills.map((s) => s.id)).toEqual(['custom-skill']);
+      expect([...trustedSet]).toEqual([...beforeTrusted]);
+
+      // 3. Symlinked parent pointing to safe custom dataDir is rejected by assertNoSymlinkSegments / symlink checks
+      const symlinkSafeRes = (await rpcs.get('skills.discover')!({ dataDir: linkToSafe })) as { skills: Array<{ id: string }> };
+      expect(symlinkSafeRes.skills).toEqual([]);
+      expect([...trustedSet]).toEqual([...beforeTrusted]);
+
+      // 4. Direct registerTrustedUserDataDir rejects forbidden system roots, shared /tmp, and symlinked dataDirs
+      reg.registerTrustedUserDataDir('/tmp');
+      reg.registerTrustedUserDataDir('/etc');
+      reg.registerTrustedUserDataDir('/');
+      reg.registerTrustedUserDataDir(linkToEtc);
+      reg.registerTrustedUserDataDir(linkToV4);
+      reg.registerTrustedUserDataDir(linkToSafe);
+      expect([...trustedSet]).toEqual([...beforeTrusted]);
+
+      // 5. Direct autoDiscover also never mutates trustedUserDataDirs and rejects forbidden dataDirs
+      expect(reg.autoDiscover({ dataDir: '/tmp' })).toEqual([]);
+      expect(reg.autoDiscover({ dataDir: linkToEtc })).toEqual([]);
+      expect(reg.autoDiscover({ dataDir: linkToV4 })).toEqual([]);
+      expect([...trustedSet]).toEqual([...beforeTrusted]);
+
+      // 6. Legitimate server-configured ~/.goodvibes/v4 user skills root STILL discovers and reads cleanly
+      const legitRes = (await rpcs.get('skills.discover')!({})) as { skills: Array<{ id: string }> };
+      expect(legitRes.skills.map((s) => s.id)).toContain('trusted-user-skill');
+      reg.setGovernance('trusted-user-skill', { reviewState: 'approved', enabled: true });
+      const readRes = reg.read('trusted-user-skill');
+      expect(readRes.content).toContain('Trusted user instructions');
+
+      await mod.dispose?.();
+    } finally {
+      db.close();
+      rmSync(base, { recursive: true, force: true });
+      rmSync(v4Home, { recursive: true, force: true });
+    }
+  });
 });

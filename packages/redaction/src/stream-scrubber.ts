@@ -224,7 +224,7 @@ const ACTIVE_WORD_ISSUER_RE =
 
 const ACTIVE_SLACK_WEBHOOK_RE = /https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9/]*$/;
 const ACTIVE_PEM_HEADER_RE = /-----BEGIN [A-Z0-9 ]{0,64}-{0,4}$/;
-const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
+const PEM_BEGIN_GLOBAL_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g;
 const PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 
 const ACTIVE_TELEGRAM_TOKEN_RE = /(?<![A-Za-z0-9])\d{8,10}(:(?:A(?:A[A-Za-z0-9_-]{0,33})?)?)$/;
@@ -266,17 +266,57 @@ const ACTIVE_ASSIGN_DQUOTE_RE = new RegExp(`${ASSIGN_PREFIX_SRC}("(?:\\\\[\\s\\S
 const ACTIVE_ASSIGN_SQUOTE_RE = new RegExp(`${ASSIGN_PREFIX_SRC}('(?:\\\\[\\s\\S]|[^'\\\\])*\\\\?)$`, 'i');
 const ACTIVE_ASSIGN_UNQUOTED_RE = new RegExp(`${ASSIGN_PREFIX_SRC}([^\\s,;}\\]"']+)$`, 'i');
 const ACTIVE_ASSIGN_SPACE_TAIL_RE = new RegExp(`${ASSIGN_PREFIX_DELIM_SRC}(\\s+)$`, 'i');
-const ACTIVE_ASSIGN_PRE_DELIM_SPACE_TAIL_RE = new RegExp(`${ASSIGN_KEY_SRC}(\\s{64,})$`, 'i');
+const ACTIVE_ASSIGN_PRE_DELIM_SPACE_TAIL_RE = new RegExp(`(${ASSIGN_KEY_SRC})(\\s{64,})$`, 'i');
+const QUOTED_ASSIGN_OPEN_RE = new RegExp(`${ASSIGN_PREFIX_SRC}(["'])`, 'gi');
 
-const CVV_DELIM_PREFIX_DELIM_SRC =
-  '(?:["\'])?(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{0,48}[_-])?(?:cvv2?|cvc2?|csc|security[\\s_-]?code|card[\\s_-]?code)\\b(?:["\'])?\\s*[:=]';
-const CVV_CAMEL_PREFIX_DELIM_SRC =
-  '(?:["\'])?(?<![A-Za-z0-9])(?:[a-z][a-z0-9]{0,24}|[A-Z][a-z][a-z0-9]{0,23})(?:[A-Z][a-z][a-z0-9]{0,15}){0,3}(?:Cvv2?|CVV2?|Cvc2?|CVC2?|Csc|CSC|SecurityCode|CardCode)\\b(?:["\'])?\\s*[:=]';
+const CVV_DELIM_KEY_SRC =
+  '(?:["\'])?(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{0,48}[_-])?(?:cvv2?|cvc2?|csc|security[\\s_-]?code|card[\\s_-]?code)\\b(?:["\'])?';
+const CVV_CAMEL_KEY_SRC =
+  '(?:["\'])?(?<![A-Za-z0-9])(?:[a-z][a-z0-9]{0,24}|[A-Z][a-z][a-z0-9]{0,23})(?:[A-Z][a-z][a-z0-9]{0,15}){0,3}(?:Cvv2?|CVV2?|Cvc2?|CVC2?|Csc|CSC|SecurityCode|CardCode)\\b(?:["\'])?';
+const CVV_DELIM_PREFIX_DELIM_SRC = `${CVV_DELIM_KEY_SRC}\\s*[:=]`;
+const CVV_CAMEL_PREFIX_DELIM_SRC = `${CVV_CAMEL_KEY_SRC}\\s*[:=]`;
 
 const ACTIVE_CVV_DELIM_RE = new RegExp(`${CVV_DELIM_PREFIX_DELIM_SRC}\\s*("\\d{0,4}|'\\d{0,4}|\\d{1,4})$`, 'i');
 const ACTIVE_CVV_CAMEL_RE = new RegExp(`${CVV_CAMEL_PREFIX_DELIM_SRC}\\s*("\\d{0,4}|'\\d{0,4}|\\d{1,4})$`);
 const ACTIVE_CVV_DELIM_SPACE_TAIL_RE = new RegExp(`${CVV_DELIM_PREFIX_DELIM_SRC}(\\s+)$`, 'i');
 const ACTIVE_CVV_CAMEL_SPACE_TAIL_RE = new RegExp(`${CVV_CAMEL_PREFIX_DELIM_SRC}(\\s+)$`);
+const ACTIVE_CVV_DELIM_PRE_DELIM_SPACE_TAIL_RE = new RegExp(`${CVV_DELIM_KEY_SRC}(\\s{64,})$`, 'i');
+const ACTIVE_CVV_CAMEL_PRE_DELIM_SPACE_TAIL_RE = new RegExp(`${CVV_CAMEL_KEY_SRC}(\\s{64,})$`);
+
+/**
+ * Returns true iff `targetIdxInCtx` lies strictly inside a (closed or unclosed)
+ * quoted credential assignment in `context`, so embedded `Cookie:`/`Authorization:`
+ * lines or PEM headers inside a multiline quoted secret do not prematurely terminate
+ * or fragment the surrounding quoted credential redaction.
+ */
+function isInsideQuotedCredentialAssignment(context: string, targetIdxInCtx: number): boolean {
+  if (targetIdxInCtx <= 0) return false;
+  QUOTED_ASSIGN_OPEN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = QUOTED_ASSIGN_OPEN_RE.exec(context)) !== null) {
+    const openQuoteIdx = match.index + match[0].length - 1;
+    if (openQuoteIdx >= targetIdxInCtx) break;
+    const quote = match[1]!;
+    let i = openQuoteIdx + 1;
+    let closed = false;
+    while (i < context.length) {
+      const ch = context[i]!;
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        closed = true;
+        if (i >= targetIdxInCtx) return true;
+        QUOTED_ASSIGN_OPEN_RE.lastIndex = i + 1;
+        break;
+      }
+      i += 1;
+    }
+    if (!closed) return true;
+  }
+  return false;
+}
 
 function sliceLastLine(text: string): { readonly line: string; readonly offset: number } {
   const lastLf = text.lastIndexOf('\n');
@@ -478,11 +518,21 @@ export class StreamingSecretScrubber {
         pendingAnsi ? (pendingAnsi.strippedToRaw[idx] ?? this.pending.length) : idx
       );
 
-      // 2a. Check for an early complete PEM private key header so arbitrarily large PEM keys use O(1) memory
-      const pemMatch = PEM_BEGIN_RE.exec(scanPending);
-      if (pemMatch) {
-        const pemIdx = pemMatch.index;
-        const pemHdrLen = pemMatch[0].length;
+      // 2a. Check for an early complete PEM private key header so arbitrarily large PEM keys use O(1) memory,
+      // skipping any PEM header embedded inside a multiline quoted credential assignment.
+      const scanContext = scanLookbehind + scanPending;
+      let standalonePemMatch: RegExpExecArray | null = null;
+      PEM_BEGIN_GLOBAL_RE.lastIndex = 0;
+      let pemCandidate: RegExpExecArray | null;
+      while ((pemCandidate = PEM_BEGIN_GLOBAL_RE.exec(scanPending)) !== null) {
+        if (!isInsideQuotedCredentialAssignment(scanContext, scanLookbehind.length + pemCandidate.index)) {
+          standalonePemMatch = pemCandidate;
+          break;
+        }
+      }
+      if (standalonePemMatch) {
+        const pemIdx = standalonePemMatch.index;
+        const pemHdrLen = standalonePemMatch[0].length;
         // Ensure no exact registered secret spans across `pemIdx`
         const { matches: exactMatches } = this.automaton.analyze(scanPending);
         const spansPem = exactMatches.some((m) => m.start < pemIdx && m.end > pemIdx);
@@ -611,12 +661,21 @@ export class StreamingSecretScrubber {
     return bIdx === b.length;
   }
 
+  private setLookbehind(text: string): void {
+    const visible = text.includes('\x1b') ? stripAnsiSequences(text) : text;
+    this.lookbehind = visible.length > LOOKBEHIND_CHARS ? visible.slice(-LOOKBEHIND_CHARS) : visible;
+  }
+
   private appendLookbehind(emitted: string): void {
     if (emitted.length === 0) return;
-    if (emitted.length >= LOOKBEHIND_CHARS) {
-      this.lookbehind = emitted.slice(-LOOKBEHIND_CHARS);
+    // Bound lookbehind strictly by visible (ANSI-stripped) characters so repeated ANSI
+    // escape sequences can never evict preceding credential prefixes from lookbehind.
+    const visible = emitted.includes('\x1b') ? stripAnsiSequences(emitted) : emitted;
+    if (visible.length === 0) return;
+    if (visible.length >= LOOKBEHIND_CHARS) {
+      this.lookbehind = visible.slice(-LOOKBEHIND_CHARS);
     } else {
-      const combined = this.lookbehind + emitted;
+      const combined = this.lookbehind + visible;
       this.lookbehind = combined.length > LOOKBEHIND_CHARS ? combined.slice(-LOOKBEHIND_CHARS) : combined;
     }
   }
@@ -661,9 +720,7 @@ export class StreamingSecretScrubber {
           emitted = redactedCombined.slice(lcp);
         }
         this.redactedAny = true;
-        this.lookbehind = redactedCombined.length > LOOKBEHIND_CHARS
-          ? redactedCombined.slice(-LOOKBEHIND_CHARS)
-          : redactedCombined;
+        this.setLookbehind(redactedCombined);
       } else {
         // A redaction overlapped the `lookbehind | effectiveChunk` boundary.
         // Emit from the divergence point in `redactedCombined` so the redacted suffix
@@ -671,9 +728,7 @@ export class StreamingSecretScrubber {
         const lcp = commonPrefixLength(redactedLookbehind, redactedCombined);
         emitted = redactedCombined.slice(lcp);
         this.redactedAny = true;
-        this.lookbehind = redactedCombined.length > LOOKBEHIND_CHARS
-          ? redactedCombined.slice(-LOOKBEHIND_CHARS)
-          : redactedCombined;
+        this.setLookbehind(redactedCombined);
       }
     }
     return emitted;
@@ -847,9 +902,12 @@ export class StreamingSecretScrubber {
     mapStrippedToRaw: (idx: number) => number,
   ): string | null {
     const context = scanLookbehind + scanPending;
-    const { line } = sliceLastLine(context);
+    const { line, offset: lineOffset } = sliceLastLine(context);
     const m = ACTIVE_AUTH_COOKIE_LINE_RE.exec(line);
     if (!m) return null;
+    const headerStartInCtx = lineOffset + m.index;
+    // Never prematurely exit a surrounding multiline quoted credential assignment on an embedded header line.
+    if (isInsideQuotedCredentialAssignment(context, headerStartInCtx)) return null;
     const prefix = m[1]!;
     const value = m[2]!;
     // Only enter streaming line-header mode if the value starts within or extends through `scanPending`
@@ -1010,8 +1068,8 @@ export class StreamingSecretScrubber {
       holdValueOrKeyword(assignSpaceTail, assignSpaceTail[1]);
     }
     const assignPreDelimSpaceTail = ACTIVE_ASSIGN_PRE_DELIM_SPACE_TAIL_RE.exec(context);
-    if (assignPreDelimSpaceTail && assignPreDelimSpaceTail[1]) {
-      holdValueOrKeyword(assignPreDelimSpaceTail, assignPreDelimSpaceTail[1]);
+    if (assignPreDelimSpaceTail && assignPreDelimSpaceTail[2]) {
+      holdValueOrKeyword(assignPreDelimSpaceTail, assignPreDelimSpaceTail[2]);
     }
     const dqMatch = ACTIVE_ASSIGN_DQUOTE_RE.exec(context);
     if (dqMatch && dqMatch[1]) {
@@ -1027,6 +1085,14 @@ export class StreamingSecretScrubber {
     }
 
     // 10. Inline CVV / CVC / CSC value & whitespace-tail candidates
+    const cvvDelimPreDelimSpaceTail = ACTIVE_CVV_DELIM_PRE_DELIM_SPACE_TAIL_RE.exec(context);
+    if (cvvDelimPreDelimSpaceTail && cvvDelimPreDelimSpaceTail[1]) {
+      holdValueOrKeyword(cvvDelimPreDelimSpaceTail, cvvDelimPreDelimSpaceTail[1]);
+    }
+    const cvvCamelPreDelimSpaceTail = ACTIVE_CVV_CAMEL_PRE_DELIM_SPACE_TAIL_RE.exec(context);
+    if (cvvCamelPreDelimSpaceTail && cvvCamelPreDelimSpaceTail[1]) {
+      holdValueOrKeyword(cvvCamelPreDelimSpaceTail, cvvCamelPreDelimSpaceTail[1]);
+    }
     const cvvDelimSpaceTail = ACTIVE_CVV_DELIM_SPACE_TAIL_RE.exec(context);
     if (cvvDelimSpaceTail && cvvDelimSpaceTail[1]) {
       holdValueOrKeyword(cvvDelimSpaceTail, cvvDelimSpaceTail[1]);
@@ -1103,8 +1169,22 @@ export class StreamingSecretScrubber {
       return enterWhitespaceWait(context.length - assignWs[1].length, 'secret=', false);
     }
     const assignPreDelimWs = ACTIVE_ASSIGN_PRE_DELIM_SPACE_TAIL_RE.exec(context);
-    if (assignPreDelimWs && assignPreDelimWs[1]) {
-      return enterWhitespaceWait(context.length - assignPreDelimWs[1].length, 'secret ', false);
+    if (assignPreDelimWs && assignPreDelimWs[1] && assignPreDelimWs[2]) {
+      const key = assignPreDelimWs[1];
+      const syntheticPrefix = /^(?:set-)?cookie$/i.test(key)
+        ? 'Cookie '
+        : /^(?:proxy-)?authorization$/i.test(key)
+          ? 'Authorization '
+          : 'secret ';
+      return enterWhitespaceWait(context.length - assignPreDelimWs[2].length, syntheticPrefix, false);
+    }
+    const cvvDelimPreDelimWs = ACTIVE_CVV_DELIM_PRE_DELIM_SPACE_TAIL_RE.exec(context);
+    if (cvvDelimPreDelimWs && cvvDelimPreDelimWs[1]) {
+      return enterWhitespaceWait(context.length - cvvDelimPreDelimWs[1].length, 'cvv ', false);
+    }
+    const cvvCamelPreDelimWs = ACTIVE_CVV_CAMEL_PRE_DELIM_SPACE_TAIL_RE.exec(context);
+    if (cvvCamelPreDelimWs && cvvCamelPreDelimWs[1]) {
+      return enterWhitespaceWait(context.length - cvvCamelPreDelimWs[1].length, 'cvv ', false);
     }
     const cvvDelimWs = ACTIVE_CVV_DELIM_SPACE_TAIL_RE.exec(context);
     if (cvvDelimWs && cvvDelimWs[1]) {
@@ -1234,6 +1314,18 @@ export class StreamingSecretScrubber {
             : (ch) => /[A-Za-z0-9_-]/.test(ch),
       };
       return redactedPending;
+    }
+
+    // 3b. If holdback overflowed solely due to ANSI escape padding inside an active secret candidate,
+    // compact completed ANSI escapes while preserving any trailing incomplete ESC sequence so padding
+    // can never evict held prefix bytes.
+    if (pendingAnsi && scanPending.length < this.pending.length) {
+      const trailingIncomplete = this.pending.slice(pendingAnsi.trailingIncompleteAnsiStart);
+      const compacted = scanPending + trailingIncomplete;
+      if (compacted.length <= effectiveLimit) {
+        this.pending = compacted;
+        return '';
+      }
     }
 
     // 4. Fallback: flush the oldest excess prefix beyond `effectiveLimit` through `redactLocalText`

@@ -109,13 +109,27 @@ export function cellsVisuallyEqual(a: Cell, b: Cell): boolean {
   );
 }
 
-/** Sanitize a single cell glyph so C0/C1/bidi characters can never corrupt terminal cursor position. */
+/** Truncate a single grapheme cluster to `<= MAX_CELL_CLUSTER_LENGTH` UTF-16 code units without splitting surrogate pairs. */
+export function boundCellCluster(cluster: string): string {
+  if (cluster.length <= MAX_CELL_CLUSTER_LENGTH) return cluster;
+  let end = 0;
+  while (end < cluster.length) {
+    const cp = cluster.codePointAt(end)!;
+    const step = cp > 0xffff ? 2 : 1;
+    if (end + step > MAX_CELL_CLUSTER_LENGTH) break;
+    end += step;
+  }
+  return cluster.slice(0, end);
+}
+
+/** Sanitize a single cell glyph so C0/C1/bidi characters and unbounded combining-mark clusters can never corrupt terminal state. */
 export function sanitizeCellChar(raw: string): string {
   if (raw === '') return '';
   const cleaned = raw
     .replace(/[\t\n\r]/g, ' ')
     .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
-  return cleaned.length > 0 ? cleaned : ' ';
+  if (cleaned.length === 0) return ' ';
+  return boundCellCluster(cleaned);
 }
 
 const ANSI_16_HEX: readonly string[] = [
@@ -504,29 +518,27 @@ export function stringToLine(
           continue;
         }
         // Attach standalone combining mark / VS16 / ZWJ to preceding lead cell
-        // (and insert continuation cell / enforce width if 1-col base widens to 2 cols across SGR)
+        // (bounded in length & O(1) to prevent quadratic CPU / unbounded single-cell memory DoS).
         if (cells.length > 0) {
           const last = cells[cells.length - 1]!;
           if (last.char !== '') {
-            const prevW = graphemeDisplayWidth(last.char);
-            const merged = last.char + cluster;
-            const nextW = graphemeDisplayWidth(merged);
-            if (prevW < 2 && nextW >= 2) {
+            const attached = appendZeroWidthCluster(last.char, cluster, false);
+            if (attached.widened) {
               if (opts?.width !== undefined && cells.length + 1 > opts.width) {
                 cells.pop();
                 widthOverflow = true;
                 break;
               }
-              last.char = merged;
+              last.char = attached.char;
               cells.push({
                 ...last,
                 char: '',
               });
             } else {
-              last.char = merged;
+              last.char = attached.char;
             }
           } else if (cells.length >= 2 && cells[cells.length - 2]!.char !== '') {
-            cells[cells.length - 2]!.char += cluster;
+            cells[cells.length - 2]!.char = appendZeroWidthCluster(cells[cells.length - 2]!.char, cluster, true).char;
           }
         }
         continue;
@@ -595,6 +607,67 @@ export function stringToLine(
   return cells;
 }
 
+/** Maximum UTF-16 code units permitted inside a single terminal cell cluster. */
+export const MAX_CELL_CLUSTER_LENGTH = 32;
+
+/** Maximum terminal dimension (cols or rows) accepted by grid/surface allocators. */
+export const MAX_TERMINAL_DIMENSION = 4096;
+
+/** Clamp an untrusted terminal dimension to a finite integer within `[min, max]`. */
+export function clampTerminalDimension(
+  value: number,
+  fallback = 1,
+  max = MAX_TERMINAL_DIMENSION,
+  min = 1,
+): number {
+  if (!Number.isFinite(value)) return Math.max(min, Math.min(max, Math.floor(fallback)));
+  const floored = Math.floor(value);
+  if (floored < min) return min;
+  if (floored > max) return max;
+  return floored;
+}
+
+function clusterMayWidenCell(cluster: string): boolean {
+  for (let i = 0; i < cluster.length; ) {
+    const cp = cluster.codePointAt(i)!;
+    if (
+      cp === 0xfe0f // VS16 (emoji presentation)
+      || cp === 0x200d // ZWJ
+      || cp === 0x20e3 // Combining Enclosing Keycap
+      || (cp >= 0x1f3fb && cp <= 0x1f3ff) // Fitzpatrick skin-tone modifiers
+      || (cp >= 0x1f1e6 && cp <= 0x1f1ff) // Regional Indicator Symbols
+    ) {
+      return true;
+    }
+    i += cp > 0xffff ? 2 : 1;
+  }
+  return false;
+}
+
+/**
+ * Attach a zero-width grapheme cluster onto an existing lead cell character with O(1) bounded
+ * work and bounded per-cell memory (`MAX_CELL_CLUSTER_LENGTH`).
+ */
+export function appendZeroWidthCluster(
+  prevChar: string,
+  cluster: string,
+  alreadyWide: boolean,
+): { readonly char: string; readonly widened: boolean } {
+  if (prevChar.length >= MAX_CELL_CLUSTER_LENGTH || prevChar.length + cluster.length > MAX_CELL_CLUSTER_LENGTH) {
+    return { char: prevChar, widened: false };
+  }
+  const merged = prevChar + cluster;
+  if (alreadyWide || !clusterMayWidenCell(cluster)) {
+    return { char: merged, widened: false };
+  }
+  const prevW = graphemeDisplayWidth(prevChar);
+  if (prevW >= 2) {
+    return { char: merged, widened: false };
+  }
+  const nextW = graphemeDisplayWidth(merged);
+  return { char: merged, widened: nextW >= 2 };
+}
+
 /**
  * Copy-on-Write 2D terminal cell grid.
  * `reset(w, h, source)` aliases unchanged rows with zero per-cell allocation; mutating writes
@@ -608,8 +681,8 @@ export class TerminalBuffer {
   private sharedRows: boolean[];
 
   constructor(width: number, height: number) {
-    this.width = Math.max(1, width);
-    this.height = Math.max(1, height);
+    this.width = clampTerminalDimension(width, 1);
+    this.height = clampTerminalDimension(height, 1);
     this.cells = Array.from({ length: this.height }, () =>
       Array.from({ length: this.width }, () => createEmptyCell()),
     );
@@ -618,8 +691,8 @@ export class TerminalBuffer {
   }
 
   reset(width: number, height: number, source?: TerminalBuffer | null): void {
-    const w = Math.max(1, width);
-    const h = Math.max(1, height);
+    const w = clampTerminalDimension(width, 1);
+    const h = clampTerminalDimension(height, 1);
     if (source && source.width === w && source.height === h) {
       this.width = w;
       this.height = h;

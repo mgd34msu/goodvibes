@@ -69,7 +69,7 @@ function startR14CancelDaemon(dataDir: string, wsDir: string, triggerSigint: () 
     fetch(req, srv) {
       const url = new URL(req.url);
       if (url.pathname === '/health') {
-        return new Response(JSON.stringify({ ok: true }), {
+        return new Response(JSON.stringify({ ok: true, version: '4.0.0-test', cursor: 0 }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
@@ -363,7 +363,7 @@ function startR14UiDaemon(dataDir: string, wsDir: string) {
     fetch(req, srv) {
       const url = new URL(req.url);
       if (url.pathname === '/health') {
-        return new Response(JSON.stringify({ ok: true }), {
+        return new Response(JSON.stringify({ ok: true, version: '4.0.0-test', cursor: 0 }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });

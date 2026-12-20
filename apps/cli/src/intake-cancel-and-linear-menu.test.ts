@@ -117,7 +117,7 @@ function startR11CancelDaemon(dataDir: string, initialMode: R11DaemonMode): R11D
     fetch(req, srv) {
       const url = new URL(req.url);
       if (url.pathname === '/health') {
-        return new Response(JSON.stringify({ ok: true }), {
+        return new Response(JSON.stringify({ ok: true, version: '4.0.0-test', cursor: 0 }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
@@ -649,10 +649,16 @@ describe('intake cancel and linear menu', () => {
           stderr: () => {},
           standaloneDaemonOptions: { dataDir: badDiscDir },
         });
-        expect(code, flag).toBe(0);
         expect(healthHits, flag).toBe(0);
-        const parsed = JSON.parse(out) as { ok?: boolean };
-        expect(parsed.ok, flag).toBe(true);
+        const parsed = JSON.parse(out) as { ok?: boolean; stopReason?: string };
+        if (flag === '--intake-status') {
+          expect(code, flag).toBe(0);
+          expect(parsed.ok, flag).toBe(true);
+        } else {
+          // No pending intake record exists in badDiscDir; fails cleanly with usage_error without probing bad daemon.json
+          expect(code, flag).toBe(2);
+          expect(parsed.stopReason, flag).toBe('usage_error');
+        }
       }
     } finally {
       healthServer.stop(true);

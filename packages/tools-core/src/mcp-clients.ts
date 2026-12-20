@@ -966,6 +966,22 @@ export class McpStdioPluginClient {
   }
 }
 
+function mergeMcpProtocolHeaders(
+  extraHeaders: Readonly<Record<string, string>>,
+  protocolHeaders: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const protocolKeysLower = new Set(Object.keys(protocolHeaders).map((k) => k.toLowerCase()));
+  for (const [k, v] of Object.entries(extraHeaders)) {
+    if (protocolKeysLower.has(k.toLowerCase())) continue;
+    out[k] = v;
+  }
+  for (const [k, v] of Object.entries(protocolHeaders)) {
+    out[k] = v;
+  }
+  return out;
+}
+
 /**
  * Legacy MCP `2024-11-05` HTTP+SSE client:
  * opens `GET` (`Accept: text/event-stream`), receives same-origin validated `event: endpoint`,
@@ -1041,10 +1057,9 @@ export class McpHttpSseClient {
     const openSseStream = async (allowOAuthRetry: boolean): Promise<Response> => {
       const r = await sendMcpHttpRequest(this.fetchImpl, sseDest, {
         method: 'GET',
-        headers: {
+        headers: mergeMcpProtocolHeaders(this.buildAuthHeaders(url), {
           Accept: 'text/event-stream',
-          ...this.buildAuthHeaders(url),
-        },
+        }),
         signal: abort.signal,
       });
       if (r.status >= 300 && r.status < 400) {
@@ -1074,6 +1089,7 @@ export class McpHttpSseClient {
         (timer as unknown as { unref?: () => void }).unref?.();
         void this.consumeSse(
           resp.body!,
+          abort,
           (ep) => {
             clearTimeout(timer);
             resolve(ep);
@@ -1102,6 +1118,7 @@ export class McpHttpSseClient {
 
   private async consumeSse(
     body: ReadableStream<Uint8Array>,
+    abort: AbortController,
     onEndpoint: (endpoint: string) => void,
     onEndpointError: (err: Error) => void,
   ): Promise<void> {
@@ -1110,7 +1127,7 @@ export class McpHttpSseClient {
     const parser = new SseFrameParser(DEFAULT_MAX_SSE_EVENT_BYTES);
     let resolvedEndpoint = false;
     try {
-      while (!this.closed) {
+      while (!this.closed && !abort.signal.aborted) {
         const { value, done } = await reader.read();
         if (done) break;
         if (!value) continue;
@@ -1140,11 +1157,14 @@ export class McpHttpSseClient {
       if (!resolvedEndpoint) onEndpointError(error);
     } finally {
       reader.releaseLock();
-      this.messageEndpoint = undefined;
-      for (const p of this.pending.values()) {
-        p.reject(new Error(`MCP HTTP+SSE "${this.config.id}" stream closed`));
+      if (this.sseAbort === abort) {
+        this.sseAbort = undefined;
+        this.messageEndpoint = undefined;
+        for (const p of this.pending.values()) {
+          p.reject(new Error(`MCP HTTP+SSE "${this.config.id}" stream closed`));
+        }
+        this.pending.clear();
       }
-      this.pending.clear();
     }
   }
 
@@ -1286,7 +1306,7 @@ export class McpHttpSseClient {
   }
 
   getPinEndpoint(): string {
-    return this.sseUrl ?? this.config.url ?? '';
+    return resolveMcpPinEndpoint({ transport: 'sse', url: this.sseUrl ?? this.config.url });
   }
 
   async listRawTools(): Promise<readonly PinnableMcpTool[]> {
@@ -1521,13 +1541,15 @@ export class McpHttpClient {
     for (let attempt = 0; attempt < MAX_POST_SSE_RESUME_ATTEMPTS; attempt += 1) {
       const dest = await this.resolveDestination();
       const url = dest.url.toString();
-      const headers: Record<string, string> = {
-        Accept: 'text/event-stream',
-        'Last-Event-ID': lastEventId,
-        ...(supportsProtocolVersionHeader(this.negotiatedVersion) ? { 'MCP-Protocol-Version': this.negotiatedVersion } : {}),
-        ...(this.mcpSessionId ? { 'Mcp-Session-Id': this.mcpSessionId } : {}),
-        ...mergeOAuthHeader(this.config.headers, this.oauthToken, url),
-      };
+      const headers = mergeMcpProtocolHeaders(
+        mergeOAuthHeader(this.config.headers, this.oauthToken, url),
+        {
+          Accept: 'text/event-stream',
+          'Last-Event-ID': lastEventId,
+          ...(supportsProtocolVersionHeader(this.negotiatedVersion) ? { 'MCP-Protocol-Version': this.negotiatedVersion } : {}),
+          ...(this.mcpSessionId ? { 'Mcp-Session-Id': this.mcpSessionId } : {}),
+        },
+      );
       const resp = await sendMcpHttpRequest(this.fetchImpl, dest, {
         method: 'GET',
         headers,
@@ -1625,7 +1647,12 @@ export class McpHttpClient {
       throw err;
     }
 
-    this.applySessionHeader(resp, isInit);
+    try {
+      this.applySessionHeader(resp, isInit);
+    } catch (err) {
+      await cancelResponseBody(resp);
+      throw err;
+    }
 
     if (resp.status === 202 || resp.status === 204) {
       await cancelResponseBody(resp);
@@ -1796,13 +1823,15 @@ export class McpHttpClient {
           const dest = await this.resolveDestination();
           const url = dest.url.toString();
           const safeLastEventId = sanitizeLastEventIdHeader(lastEventId);
-          const headers: Record<string, string> = {
-            Accept: 'text/event-stream',
-            ...(supportsProtocolVersionHeader(this.negotiatedVersion) ? { 'MCP-Protocol-Version': this.negotiatedVersion } : {}),
-            ...(this.mcpSessionId ? { 'Mcp-Session-Id': this.mcpSessionId } : {}),
-            ...(safeLastEventId ? { 'Last-Event-ID': safeLastEventId } : {}),
-            ...mergeOAuthHeader(this.config.headers, this.oauthToken, url),
-          };
+          const headers = mergeMcpProtocolHeaders(
+            mergeOAuthHeader(this.config.headers, this.oauthToken, url),
+            {
+              Accept: 'text/event-stream',
+              ...(supportsProtocolVersionHeader(this.negotiatedVersion) ? { 'MCP-Protocol-Version': this.negotiatedVersion } : {}),
+              ...(this.mcpSessionId ? { 'Mcp-Session-Id': this.mcpSessionId } : {}),
+              ...(safeLastEventId ? { 'Last-Event-ID': safeLastEventId } : {}),
+            },
+          );
           resp = await sendMcpHttpRequest(this.fetchImpl, dest, { method: 'GET', headers, signal: abort.signal });
         } catch {
           break;
@@ -1906,7 +1935,7 @@ export class McpHttpClient {
   }
 
   getPinEndpoint(): string {
-    return this.legacySseDelegate?.getPinEndpoint() ?? this.config.url ?? '';
+    return this.legacySseDelegate?.getPinEndpoint() ?? resolveMcpPinEndpoint({ transport: 'http', url: this.config.url });
   }
 
   async listRawTools(): Promise<readonly PinnableMcpTool[]> {
@@ -1954,11 +1983,13 @@ export class McpHttpClient {
       try {
         const dest = await this.resolveDestination();
         const url = dest.url.toString();
-        const delHeaders: Record<string, string> = {
-          'Mcp-Session-Id': sessionId,
-          ...(supportsProtocolVersionHeader(this.negotiatedVersion) ? { 'MCP-Protocol-Version': this.negotiatedVersion } : {}),
-          ...mergeOAuthHeader(this.config.headers, this.oauthToken, url),
-        };
+        const delHeaders = mergeMcpProtocolHeaders(
+          mergeOAuthHeader(this.config.headers, this.oauthToken, url),
+          {
+            'Mcp-Session-Id': sessionId,
+            ...(supportsProtocolVersionHeader(this.negotiatedVersion) ? { 'MCP-Protocol-Version': this.negotiatedVersion } : {}),
+          },
+        );
         const delResp = await sendMcpHttpRequest(this.fetchImpl, dest, {
           method: 'DELETE',
           headers: delHeaders,

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, join } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
 import { spawnContainedProcess } from '@goodvibes/sandbox';
+import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import type { Line, TerminalBuffer } from './cell-grid.ts';
 import { getDisplayWidth } from './width.ts';
 
@@ -398,7 +399,8 @@ export class BookmarkStore {
       this.save(data);
       return { bookmarked: false };
     }
-    const rec: BookmarkRecord = { key, label: label.slice(0, 120), createdAt: new Date().toISOString() };
+    const safeLabel = sanitizeDisplayText(redactLocalText(label)).slice(0, 120);
+    const rec: BookmarkRecord = { key, label: safeLabel, createdAt: new Date().toISOString() };
     data.items.unshift(rec);
     this.save(data);
     return { bookmarked: true, record: rec };
@@ -426,11 +428,16 @@ export class BookmarkStore {
       const data = this.load();
       const idx = data.items.findIndex((i) => i.key === key);
       if (idx >= 0) {
-        data.items[idx] = { ...data.items[idx]!, savedPath: outPath };
+        const existing = data.items[idx]!;
+        data.items[idx] = {
+          ...existing,
+          label: sanitizeDisplayText(redactLocalText(existing.label)).slice(0, 120),
+          savedPath: outPath,
+        };
       } else {
         data.items.unshift({
           key,
-          label: sanitized.trim().split('\n', 1)[0]?.slice(0, 80) || key,
+          label: sanitizeDisplayText(redactLocalText(sanitized.trim().split('\n', 1)[0] ?? '')).slice(0, 80) || key,
           savedPath: outPath,
           createdAt: new Date().toISOString(),
         });

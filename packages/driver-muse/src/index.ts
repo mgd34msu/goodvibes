@@ -540,7 +540,13 @@ export class MuseAgentDriver implements AgentDriver {
       const subjectObj = asRecord(params['subject']);
       const toolName = String(params['toolName'] ?? subjectObj?.['kind'] ?? params['kind'] ?? 'muse_action');
       const lowerTool = toolName.toLowerCase();
-      const baseShellTool = /(?:^|[_:\-\s/])(?:exec|bash|shell|sh|command|terminal|run_command|command[_-]?exec(?:ution)?)(?:$|[_:\-\s])/.test(lowerTool);
+      const isMcpTool =
+        lowerTool.startsWith('mcp__')
+        || lowerTool.startsWith('mcp:')
+        || lowerTool.startsWith('mcp/');
+      const baseShellTool =
+        !isMcpTool
+        && /^(?:exec|execute|bash|shell|sh|command|terminal|run_command|execute_command|command[_-]?exec(?:ution)?)$/.test(lowerTool);
       const extracted = extractHarnessApprovalTargets({
         toolName,
         riskClass: baseShellTool ? 'exec' : 'write',
@@ -588,7 +594,9 @@ export class MuseAgentDriver implements AgentDriver {
             // Preserve 'write' riskClass for non-shell tools AND elevate write-bearing shell payloads to 'write'.
             riskClass: effectiveRiskClass,
             kind: (effectiveRiskClass === 'exec' ? 'command' : (targetPaths.length > 0 || carriesWritePayload) ? 'file-change' : 'tool') as 'command' | 'file-change' | 'tool',
-            summary: command ? `Muse: ${redactLocalText(command).slice(0, 80)}` : `Muse ${toolName}`,
+            summary: command
+              ? `Muse: ${redactLocalText(command).slice(0, 80)}`
+              : `Muse ${redactLocalText(toolName).slice(0, 120)}`,
             command,
             ...(targetPaths.length > 0 ? { targetPaths } : {}),
             rawInput: extracted.normalizedRawInput ?? params,
@@ -1496,6 +1504,12 @@ export class MuseAgentDriver implements AgentDriver {
               ? `Muse CLI disconnected${disconnectSuffix()}`
               : `Muse session "${sessionOpts.sessionId}" is closed`,
           );
+        }
+        if (pendingAbortedTurnStarts > 0 || activeAbortedTurnIds.size > 0 || untrackedAbortedTurns > 0) {
+          throw new Error(`Cannot steer Muse session "${sessionOpts.sessionId}" while aborted turn is draining`);
+        }
+        if (!activeTurn) {
+          throw new Error(`Cannot steer Muse session "${sessionOpts.sessionId}": no active turn in flight`);
         }
         await request('turn/steer', {
           sessionId: museSessionId,

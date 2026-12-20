@@ -9,6 +9,7 @@ import {
   MAX_HELLO_REPLIES_PER_CONN,
   MAX_INBOUND_SOCKETS,
   MAX_OUTBOUND_PENDING_QUEUE,
+  MAX_PEER_WRITE_BUFFER_BYTES,
   MAX_UNAUTHENTICATED_INBOUND_PER_IP,
   MAX_UNAUTHENTICATED_INBOUND_SOCKETS,
   MAX_WAIT_FOR_OPEN_MS,
@@ -65,6 +66,7 @@ interface OutboundPeerSocketState {
   readonly peerId: string;
   authenticated: boolean;
   readonly pendingQueue: string[];
+  pendingQueueBytes: number;
   readonly authWaiters: Array<{
     readonly resolve: () => void;
     readonly reject: (err: Error) => void;
@@ -333,6 +335,10 @@ class PinnedTlsWebSocket implements WsLikeSocket {
     return this._readyState;
   }
 
+  get bufferedAmount(): number {
+    return this.socket.writableLength;
+  }
+
   addEventListener(type: string, listener: (ev: { readonly data?: unknown }) => void): void {
     let set = this.listeners.get(type);
     if (!set) {
@@ -345,8 +351,15 @@ class PinnedTlsWebSocket implements WsLikeSocket {
   send(data: string): void {
     if (this._readyState !== 1) return;
     const payload = Buffer.from(data, 'utf8');
+    const frame = encodeMaskedClientFrame(0x1, payload);
+    if (this.socket.writableLength + frame.byteLength > MAX_PEER_WRITE_BUFFER_BYTES) {
+      this.failAndClose();
+      throw new Error(
+        `PinnedTlsWebSocket outbound write buffer exceeded ${MAX_PEER_WRITE_BUFFER_BYTES} bytes`,
+      );
+    }
     try {
-      this.socket.write(encodeMaskedClientFrame(0x1, payload));
+      this.socket.write(frame);
     } catch {
       this.failAndClose();
     }
@@ -779,6 +792,7 @@ export class WsMeshTransport implements ClusterTransport {
         if (state.authenticated) {
           state.authenticated = false;
           state.pendingQueue.length = 0;
+          state.pendingQueueBytes = 0;
           this.outboundSockets.delete(peerId);
           this.rejectOutboundWaiters(state, new Error('Re-authentication required'));
           this.notifyPeerDisconnected(peerId);
@@ -854,6 +868,7 @@ export class WsMeshTransport implements ClusterTransport {
     if (out) {
       out.authenticated = false;
       out.pendingQueue.length = 0;
+      out.pendingQueueBytes = 0;
       this.outboundSockets.delete(peerId);
       this.rejectOutboundWaiters(out, new Error(`Cluster mesh peer "${peerId}" was revoked`));
       this.notifyPeerDisconnected(peerId);
@@ -887,6 +902,7 @@ export class WsMeshTransport implements ClusterTransport {
     for (const [peerId, state] of [...this.outboundSockets.entries()]) {
       state.authenticated = false;
       state.pendingQueue.length = 0;
+      state.pendingQueueBytes = 0;
       this.outboundSockets.delete(peerId);
       this.rejectOutboundWaiters(state, new Error('Cluster group session reset'));
       try {
@@ -1000,60 +1016,128 @@ export class WsMeshTransport implements ClusterTransport {
     }
   }
 
+  private evictOutboundSocket(peerId: string, state: OutboundPeerSocketState, reason: string): void {
+    state.authenticated = false;
+    state.pendingQueue.length = 0;
+    state.pendingQueueBytes = 0;
+    if (this.outboundSockets.get(peerId) === state) {
+      this.outboundSockets.delete(peerId);
+      this.notifyPeerDisconnected(peerId);
+    }
+    this.rejectOutboundWaiters(state, new Error(reason));
+    try {
+      state.ws.close();
+    } catch {
+      // ignore
+    }
+  }
+
   private safeSendOutbound(peerId: string, state: OutboundPeerSocketState, rawEnvelope: string): boolean {
     if (state.ws.readyState !== 1) return false;
+    const frameBytes = Buffer.byteLength(rawEnvelope, 'utf8');
+    const preBuffered =
+      typeof state.ws.bufferedAmount === 'number' && Number.isFinite(state.ws.bufferedAmount)
+        ? state.ws.bufferedAmount
+        : 0;
+    if (preBuffered + frameBytes > MAX_PEER_WRITE_BUFFER_BYTES) {
+      this.evictOutboundSocket(
+        peerId,
+        state,
+        `Outbound WebSocket write buffer exceeded ${MAX_PEER_WRITE_BUFFER_BYTES} bytes for cluster mesh peer "${peerId}"`,
+      );
+      return false;
+    }
     try {
       state.ws.send(rawEnvelope);
+      const postBuffered =
+        typeof state.ws.bufferedAmount === 'number' && Number.isFinite(state.ws.bufferedAmount)
+          ? state.ws.bufferedAmount
+          : 0;
+      if (postBuffered > MAX_PEER_WRITE_BUFFER_BYTES) {
+        this.evictOutboundSocket(
+          peerId,
+          state,
+          `Outbound WebSocket write buffer exceeded ${MAX_PEER_WRITE_BUFFER_BYTES} bytes for cluster mesh peer "${peerId}"`,
+        );
+        return false;
+      }
       return true;
     } catch {
-      state.authenticated = false;
-      state.pendingQueue.length = 0;
-      if (this.outboundSockets.get(peerId) === state) {
-        this.outboundSockets.delete(peerId);
-        this.notifyPeerDisconnected(peerId);
-      }
-      this.rejectOutboundWaiters(state, new Error(`Outbound WebSocket send failed for cluster mesh peer "${peerId}"`));
-      try {
-        state.ws.close();
-      } catch {
-        // ignore
-      }
+      this.evictOutboundSocket(
+        peerId,
+        state,
+        `Outbound WebSocket send failed for cluster mesh peer "${peerId}"`,
+      );
       return false;
     }
   }
 
   private enqueueOutboundPending(state: OutboundPeerSocketState, rawEnvelope: string): void {
-    if (state.pendingQueue.length >= MAX_OUTBOUND_PENDING_QUEUE) {
-      state.pendingQueue.shift();
+    const frameBytes = Buffer.byteLength(rawEnvelope, 'utf8');
+    while (
+      state.pendingQueue.length >= MAX_OUTBOUND_PENDING_QUEUE ||
+      (state.pendingQueue.length > 0 && state.pendingQueueBytes + frameBytes > MAX_PEER_WRITE_BUFFER_BYTES)
+    ) {
+      const dropped = state.pendingQueue.shift();
+      if (dropped !== undefined) {
+        state.pendingQueueBytes = Math.max(0, state.pendingQueueBytes - Buffer.byteLength(dropped, 'utf8'));
+      }
     }
+    if (frameBytes > MAX_PEER_WRITE_BUFFER_BYTES) return;
     state.pendingQueue.push(rawEnvelope);
+    state.pendingQueueBytes += frameBytes;
   }
 
   private flushOutboundPending(peerId: string, state: OutboundPeerSocketState): void {
     if (!state.authenticated || state.ws.readyState !== 1 || state.pendingQueue.length === 0) return;
     const queued = state.pendingQueue.splice(0, state.pendingQueue.length);
+    state.pendingQueueBytes = 0;
     for (const frame of queued) {
       if (this.closed || this.outboundSockets.get(peerId) !== state || !state.authenticated) break;
       if (!this.safeSendOutbound(peerId, state, frame)) break;
     }
   }
 
+  private evictInboundSocket(
+    connId: string,
+    ws: ServerWebSocket<InboundPeerSocketData>,
+    closeCode?: number,
+    closeReason?: string,
+  ): void {
+    ws.data.authenticated = false;
+    ws.data.verifiedPeerId = null;
+    if (this.inboundSockets.get(connId) === ws) {
+      this.inboundSockets.delete(connId);
+    }
+    try {
+      if (closeCode !== undefined) {
+        ws.close(closeCode, closeReason);
+      } else {
+        ws.close();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   private safeSendInbound(connId: string, ws: ServerWebSocket<InboundPeerSocketData>, rawEnvelope: string): boolean {
     if (ws.readyState !== 1) return false;
+    const frameBytes = Buffer.byteLength(rawEnvelope, 'utf8');
+    const preBuffered = typeof ws.getBufferedAmount === 'function' ? ws.getBufferedAmount() : 0;
+    if (preBuffered + frameBytes > MAX_PEER_WRITE_BUFFER_BYTES) {
+      this.evictInboundSocket(connId, ws, 1008, 'Write buffer limit exceeded');
+      return false;
+    }
     try {
-      ws.send(rawEnvelope);
+      const sendResult = ws.send(rawEnvelope);
+      const postBuffered = typeof ws.getBufferedAmount === 'function' ? ws.getBufferedAmount() : 0;
+      if (sendResult === 0 || postBuffered > MAX_PEER_WRITE_BUFFER_BYTES) {
+        this.evictInboundSocket(connId, ws, 1008, 'Write buffer limit exceeded');
+        return false;
+      }
       return true;
     } catch {
-      ws.data.authenticated = false;
-      ws.data.verifiedPeerId = null;
-      if (this.inboundSockets.get(connId) === ws) {
-        this.inboundSockets.delete(connId);
-      }
-      try {
-        ws.close();
-      } catch {
-        // ignore
-      }
+      this.evictInboundSocket(connId, ws);
       return false;
     }
   }
@@ -1129,6 +1213,8 @@ export class WsMeshTransport implements ClusterTransport {
       },
       websocket: {
         maxPayloadLength: MAX_WIRE_FRAME_BYTES,
+        backpressureLimit: MAX_PEER_WRITE_BUFFER_BYTES,
+        closeOnBackpressureLimit: true,
         open(ws) {
           self.pruneStaleUnauthenticatedSockets();
           const unauth = self.countUnauthenticatedInbound(ws.data.remoteIp);
@@ -1486,6 +1572,7 @@ export class WsMeshTransport implements ClusterTransport {
       if (existing) {
         existing.authenticated = false;
         existing.pendingQueue.length = 0;
+        existing.pendingQueueBytes = 0;
         this.outboundSockets.delete(peerId);
         this.rejectOutboundWaiters(
           existing,
@@ -1547,11 +1634,13 @@ export class WsMeshTransport implements ClusterTransport {
           peerId,
           authenticated: this.outboundAuthenticator === null,
           pendingQueue: [],
+          pendingQueueBytes: 0,
           authWaiters: [],
         };
         const cleanupFailedSocket = (reasonErr?: Error): void => {
           state.authenticated = false;
           state.pendingQueue.length = 0;
+          state.pendingQueueBytes = 0;
           const wasActive = this.outboundSockets.get(peerId) === state;
           if (wasActive) {
             this.outboundSockets.delete(peerId);
@@ -1616,6 +1705,7 @@ export class WsMeshTransport implements ClusterTransport {
         ws.addEventListener('close', () => {
           state.authenticated = false;
           state.pendingQueue.length = 0;
+          state.pendingQueueBytes = 0;
           const wasActive = this.outboundSockets.get(peerId) === state;
           if (wasActive) this.outboundSockets.delete(peerId);
           this.rejectOutboundWaiters(state, new Error(`WebSocket closed for cluster mesh peer "${peerId}"`));
@@ -1754,6 +1844,7 @@ export class WsMeshTransport implements ClusterTransport {
     if (out) {
       out.authenticated = false;
       out.pendingQueue.length = 0;
+      out.pendingQueueBytes = 0;
       this.outboundSockets.delete(peerId);
       this.rejectOutboundWaiters(
         out,
@@ -1871,6 +1962,7 @@ export class WsMeshTransport implements ClusterTransport {
     for (const state of this.outboundSockets.values()) {
       state.authenticated = false;
       state.pendingQueue.length = 0;
+      state.pendingQueueBytes = 0;
       this.rejectOutboundWaiters(state, new Error('WsMeshTransport is closed'));
       try {
         state.ws.close();

@@ -284,7 +284,7 @@ export function createJiraTrackerModule(
         const sid = sessionId?.trim();
         if (!sid || !text) return;
         options?.exposure?.record(sid, 'jira', origin);
-        options?.taintLedger?.recordRead(sid, 'jira', origin, text.slice(0, 32_768));
+        options?.taintLedger?.recordRead(sid, 'jira', origin, text);
       };
       ctx.registerRpc({
         method: 'jira.issues.search',

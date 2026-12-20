@@ -400,7 +400,7 @@ const ELECTION_PROTOTYPE_KEYS: ReadonlySet<string> = new Set(['__proto__', 'cons
 
 export const MAX_FENCING_TOKEN_JUMP = 1024;
 export const MAX_FENCING_TOKEN = 1_000_000_000_000;
-export const MAX_CATCHUP_FENCING_TOKEN = MAX_FENCING_TOKEN;
+export const MAX_CATCHUP_FENCING_TOKEN = MAX_FENCING_TOKEN - MAX_FENCING_TOKEN_JUMP;
 
 const SEMVER_VERSION_PATTERN =
   /^v?(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
@@ -424,8 +424,7 @@ export function isValidElectionMessage(value: unknown): value is ElectionMessage
     trimmedNodeId.length > 256 ||
     m.nodeId !== trimmedNodeId ||
     trimmedNodeId === '*' ||
-    trimmedNodeId.startsWith('*@') ||
-    trimmedNodeId.startsWith('@') ||
+    trimmedNodeId.includes('@') ||
     ELECTION_PROTOTYPE_KEYS.has(trimmedNodeId) ||
     ELECTION_PROTOTYPE_KEYS.has(trimmedNodeId.toLowerCase())
   ) {
@@ -809,17 +808,21 @@ export class ElectionNode {
         : 0;
     const tokenAuthoritative =
       msg.type === 'yield' || msg.state === 'holding' || msg.state === 'resigning';
-    const catchUpAuthoritative =
-      msg.type === 'announce' && (msg.state === 'holding' || msg.state === 'resigning');
-    if (peerToken > tracker.highestSeenFencingToken + MAX_FENCING_TOKEN_JUMP) {
-      // Allow legitimate catch-up ONLY from an authoritative holding/resigning peer
-      // (never from standby/contesting/yield frames) up to MAX_CATCHUP_FENCING_TOKEN (=== MAX_FENCING_TOKEN)
-      // so fresh joiners and partitioned nodes converge with zero fencing-token cliff.
-      if (!catchUpAuthoritative || peerToken > MAX_CATCHUP_FENCING_TOKEN) {
-        return;
-      }
+    const catchUpEligible =
+      msg.type === 'announce' &&
+      (msg.state === 'holding' || msg.state === 'resigning') &&
+      tracker.highestSeenFencingToken === 0 &&
+      tracker.state !== 'holding' &&
+      !tracker.starting;
+    if (peerToken > MAX_CATCHUP_FENCING_TOKEN) {
+      return;
     }
-    if (tokenAuthoritative) {
+    if (peerToken > tracker.highestSeenFencingToken + MAX_FENCING_TOKEN_JUMP && !catchUpEligible) {
+      return;
+    }
+    const localHoldsOverOlderPeer =
+      tracker.state === 'holding' && compareVersions(effectiveVersion, this.opts.version) < 0;
+    if (tokenAuthoritative && !localHoldsOverOlderPeer) {
       if (peerToken > tracker.highestSeenFencingToken) {
         tracker.highestSeenFencingToken = peerToken;
         try {
@@ -1017,7 +1020,12 @@ export class ElectionNode {
           tracker.highestSeenFencingToken,
           tracker.highestRemoteFencingToken,
         );
-        const nextToken = maxObserved >= MAX_FENCING_TOKEN ? MAX_FENCING_TOKEN : maxObserved + 1;
+        if (maxObserved >= MAX_FENCING_TOKEN) {
+          // Never reuse an already-issued token at MAX_FENCING_TOKEN — fail closed and fence.
+          void this.enqueueFence(tracker, 'Fencing token space exhausted').catch(() => {});
+          return;
+        }
+        const nextToken = maxObserved + 1;
         if (nextToken !== tracker.fencingToken) {
           tracker.fencingToken = nextToken;
           tracker.highestSeenFencingToken = nextToken;
@@ -1141,6 +1149,37 @@ export class ElectionNode {
   }
 
   /**
+   * Fail-closed terminal fence from `holding`: stops the active gate and transitions
+   * to `fenced` without emitting a `yield` or reusing an exhausted fencing token.
+   */
+  private enqueueFence(tracker: SurfaceTracker, reason: string): Promise<void> {
+    if (tracker.state === 'fenced') {
+      return tracker.transitionChain;
+    }
+    const wasHolding = tracker.state === 'holding';
+    tracker.transitionEpoch += 1;
+    tracker.starting = false;
+    tracker.state = 'resigning';
+    tracker.contestStartedMono = null;
+    tracker.leaseExpiresAtMono = null;
+    if (tracker.holderNodeId === this.opts.nodeId) {
+      tracker.holderNodeId = null;
+    }
+    const run = async (): Promise<void> => {
+      if (wasHolding) {
+        try {
+          await tracker.gate.stop();
+        } catch {
+          // Surface is entering terminal fenced state regardless of stop error.
+        }
+      }
+      this.markFenced(tracker, new Error(reason));
+    };
+    tracker.transitionChain = tracker.transitionChain.then(run, run);
+    return tracker.transitionChain;
+  }
+
+  /**
    * Ordered resignation: transition `holding -> resigning` synchronously, await `gate.stop()` FIRST
    * inside `transitionChain`, and ONLY emit `yield` + transition to `standby` if `gate.stop()` resolves cleanly.
    * If `gate.stop()` rejects, enter terminal `fenced` with `drainFailure` and emit NO `yield`.
@@ -1192,6 +1231,15 @@ export class ElectionNode {
     }
     if (nextState === 'holding') {
       if (tracker.state === 'holding' || tracker.starting) return tracker.transitionChain;
+      const preBaseToken = Math.max(
+        tracker.fencingToken,
+        tracker.highestSeenFencingToken,
+        tracker.highestRemoteFencingToken,
+      );
+      if (preBaseToken >= MAX_FENCING_TOKEN) {
+        this.markFenced(tracker, new Error('Fencing token space exhausted'));
+        return tracker.transitionChain;
+      }
       tracker.starting = true;
       const myEpoch = ++tracker.transitionEpoch;
       const run = async (): Promise<void> => {
@@ -1201,6 +1249,15 @@ export class ElectionNode {
           tracker.transitionEpoch !== myEpoch
         ) {
           if (tracker.transitionEpoch === myEpoch) tracker.starting = false;
+          return;
+        }
+        const preStartToken = Math.max(
+          tracker.fencingToken,
+          tracker.highestSeenFencingToken,
+          tracker.highestRemoteFencingToken,
+        );
+        if (preStartToken >= MAX_FENCING_TOKEN) {
+          this.markFenced(tracker, new Error('Fencing token space exhausted'));
           return;
         }
         try {
@@ -1230,15 +1287,25 @@ export class ElectionNode {
           }
           return;
         }
-        tracker.starting = false;
-        const nowMono = this.opts.clock.monotonicNow();
-        tracker.state = 'holding';
         const baseToken = Math.max(
           tracker.fencingToken,
           tracker.highestSeenFencingToken,
           tracker.highestRemoteFencingToken,
         );
-        tracker.fencingToken = baseToken >= MAX_FENCING_TOKEN ? MAX_FENCING_TOKEN : baseToken + 1;
+        if (baseToken >= MAX_FENCING_TOKEN) {
+          tracker.starting = false;
+          try {
+            await tracker.gate.stop();
+          } catch {
+            // Surface is entering terminal fenced state regardless of stop error.
+          }
+          this.markFenced(tracker, new Error('Fencing token space exhausted'));
+          return;
+        }
+        tracker.starting = false;
+        const nowMono = this.opts.clock.monotonicNow();
+        tracker.state = 'holding';
+        tracker.fencingToken = baseToken + 1;
         tracker.highestSeenFencingToken = tracker.fencingToken;
         try {
           this.opts.onFencingTokenAdvance?.(tracker.surfaceId, tracker.highestSeenFencingToken);

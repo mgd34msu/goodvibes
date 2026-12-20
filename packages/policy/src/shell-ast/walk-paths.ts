@@ -415,6 +415,10 @@ export function createPathWalkHelpers(ctx: WalkContext) {
           seen.add(ident);
           markDynamicVarMutation(targetState);
           noteUnread(`Arithmetic expression references opaque/untracked variable "${ident}"`);
+          const assignedVal = targetState.varValues.get(ident);
+          if (assignedVal !== undefined) {
+            inspectArithmeticExpr(assignedVal, targetState, depth + 1, seen);
+          }
           continue;
         }
         const assignedVal = targetState.varValues.get(ident);
@@ -764,7 +768,10 @@ export function createPathWalkHelpers(ctx: WalkContext) {
                 }
               : (CURL_LONG_VALUE_FLAGS.has(flagName) ? rest[idx + 1] : undefined);
             if (eq < 0 && CURL_LONG_VALUE_FLAGS.has(flagName) && valWord) idx += 1;
-            if (flagName === '--remote-name' || flagName === '--remote-name-all') {
+            if (flagName.startsWith('--expand-')) {
+              targetState.opaqueWrite = true;
+              if (eq < 0 && idx + 1 < rest.length) idx += 1;
+            } else if (flagName === '--remote-name' || flagName === '--remote-name-all') {
               sawRemoteName = true;
             } else if (flagName === '--remote-header-name') {
               sawRemoteHeaderName = true;
@@ -1276,6 +1283,25 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       if (!isDryRun) {
         targetState.opaqueWrite = true;
       }
+      return;
+    }
+    if (prog === 'socat') {
+      for (const w of rest) {
+        if (w.value.startsWith('-')) continue;
+        if (w.built) {
+          targetState.opaqueWrite = true;
+          continue;
+        }
+        for (const segment of w.value.split('!!')) {
+          const m = /^(?:OPEN|CREATE|GOPEN|FILE):([^,]+)/i.exec(segment.trim());
+          if (m?.[1]) {
+            recordWriteWord(
+              { raw: m[1], value: m[1], built: w.built, substitutions: w.substitutions },
+              targetState,
+            );
+          }
+        }
+      }
     }
   };
 
@@ -1338,16 +1364,37 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         if (exportAssigned || targetState.allexport) {
           targetState.exportedVars.add(name);
         }
+        const isArrayElement = rawName.includes('[');
+        const isAppend = a.value.slice(0, eq).endsWith('+');
         let trackedVal = val;
-        if (a.built && targetState.varValues.size > 0) {
+        let builtRemainsOpaque = false;
+        if (a.built) {
+          if (a.substitutions.length > 0) {
+            builtRemainsOpaque = true;
+          }
           trackedVal = val.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g, (match, bVar?: string, sVar?: string) => {
             const ref = bVar ?? sVar ?? '';
-            return targetState.varValues.get(ref) ?? match;
+            if (targetState.opaqueVars.has(ref)) {
+              builtRemainsOpaque = true;
+            }
+            const resolvedRef = targetState.varValues.get(ref);
+            if (resolvedRef === undefined) {
+              builtRemainsOpaque = true;
+              return match;
+            }
+            return resolvedRef;
           });
+          if (trackedVal.includes('$') || trackedVal.includes('`')) {
+            builtRemainsOpaque = true;
+          }
         }
-        if (a.value.slice(0, eq).endsWith('+')) {
+        if (isArrayElement || isAppend) {
           const prev = targetState.varValues.get(name) ?? '';
-          trackedVal = `${prev}${trackedVal}`;
+          if (isArrayElement) {
+            trackedVal = prev ? `${prev}\n${trackedVal}` : trackedVal;
+          } else {
+            trackedVal = `${prev}${trackedVal}`;
+          }
         }
         if (trackedVal.length > MAX_TRACKED_VAR_VALUE_CHARS) {
           targetState.opaqueVars.add(name);
@@ -1358,7 +1405,13 @@ export function createPathWalkHelpers(ctx: WalkContext) {
           }
         } else if (targetState.varValues.size < MAX_TRACKED_VARS || targetState.varValues.has(name)) {
           targetState.varValues.set(name, trackedVal);
-          targetState.opaqueVars.delete(name);
+          if (builtRemainsOpaque) {
+            targetState.opaqueVars.add(name);
+          } else if (!isArrayElement && !isAppend) {
+            // Only a full scalar overwrite with a known literal clears prior `opaqueVars` taint;
+            // array-element (`arr[1]=0`) and append (`x+=0`) assignments preserve prior taint!
+            targetState.opaqueVars.delete(name);
+          }
         } else {
           targetState.varTrackingOverflowed = true;
           targetState.opaqueVars.add(name);

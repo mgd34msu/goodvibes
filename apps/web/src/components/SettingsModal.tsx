@@ -15,6 +15,7 @@ import {
   openExternalUrl,
   type DesktopInfo,
 } from '../lib/desktop-bridge.ts';
+import { renderInModalPortal, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import { dispatchPermissionModeChange } from '../lib/permission-mode-guard.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -275,6 +276,7 @@ export function SettingsModal(props: {
     readonly sessionId?: string | undefined;
     readonly run: () => Promise<void>;
   } | null>(null);
+  const portalTarget = useModalPortalTarget();
   const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
     mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
 
@@ -351,11 +353,24 @@ export function SettingsModal(props: {
       stopActiveAudio();
       setConfirmYoloMode(false);
       setConfirmSecurityAction(null);
+      setEditingKeyEnv(null);
+      setEditingKeyValue('');
+      setJevApiKey('');
     }
     return () => {
       stopActiveAudio();
     };
   }, [open]);
+
+  useEffect(() => {
+    if (section !== 'providers') {
+      setEditingKeyEnv(null);
+      setEditingKeyValue('');
+    }
+    if (section !== 'permissions') {
+      setJevApiKey('');
+    }
+  }, [section]);
 
   useEffect(() => {
     if (open && props.initialSection) setSection(props.initialSection);
@@ -467,10 +482,9 @@ export function SettingsModal(props: {
 
   const activeMeta = SETTINGS_SECTION_META[section];
 
-  return (
-    <>
+  const settingsBackdrop = (
     <div className="gv-modal-backdrop" onClick={onClose}>
-      <div className="gv-modal gv-settings-modal" role="dialog" aria-label="Settings" onClick={(e) => e.stopPropagation()}>
+      <div className="gv-modal gv-settings-modal" role="dialog" aria-modal="true" aria-label="Settings" onClick={(e) => e.stopPropagation()}>
         <div className="gv-settings-body">
           <nav className="gv-settings-nav" aria-label="Settings sections">
             <div className="gv-settings-search">
@@ -1195,19 +1209,24 @@ export function SettingsModal(props: {
                         <button
                           type="button"
                           className="gv-btn gv-btn-danger"
-                          onClick={async () => {
-                            const reqClient = client;
-                            if (!reqClient) return;
-                            const reqHostGen = hostGenRef.current;
-                            try {
-                              await callWithStepUp('permissions.rules.revoke', { id: r.id });
-                              if (!isCurrentHost(reqClient, reqHostGen)) return;
-                              const refreshed = await reqClient.call<{ rules: PolicyRuleEntry[] }>('permissions.rules.list', {});
-                              if (isCurrentHost(reqClient, reqHostGen)) setRules(refreshed.rules);
-                            } catch (err) {
-                              if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                            }
-                          }}
+                          onClick={() => setConfirmSecurityAction({
+                            title: 'Revoke Permission Rule?',
+                            message: `Revoke durable ${r.action} rule for "${r.toolName}" (${r.scope})${r.commandPrefix ? ` [cmd: ${r.commandPrefix}]` : ''}${r.pathPrefix ? ` [path: ${r.pathPrefix}]` : ''}?`,
+                            confirmLabel: 'Revoke Rule',
+                            run: async () => {
+                              const reqClient = client;
+                              if (!reqClient) return;
+                              const reqHostGen = hostGenRef.current;
+                              try {
+                                await callWithStepUp('permissions.rules.revoke', { id: r.id });
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                const refreshed = await reqClient.call<{ rules: PolicyRuleEntry[] }>('permissions.rules.list', {});
+                                if (isCurrentHost(reqClient, reqHostGen)) setRules(refreshed.rules);
+                              } catch (err) {
+                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                              }
+                            },
+                          })}
                         >
                           Revoke
                         </button>
@@ -1673,6 +1692,11 @@ export function SettingsModal(props: {
         </div>
       </div>
     </div>
+  );
+
+  return (
+    <>
+    {renderInModalPortal(settingsBackdrop, portalTarget)}
     <ConfirmDialog
       open={confirmSecurityAction !== null}
       title={confirmSecurityAction?.title ?? ''}

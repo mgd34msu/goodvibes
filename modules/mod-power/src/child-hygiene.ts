@@ -374,8 +374,14 @@ export function untrackSleepWatcher(child: PowerChildHandle): void {
 export function trackInhibitorChild(child: PowerChildHandle): () => void {
   liveInhibitors.add(child);
   void child.exited.then(
-    () => { liveInhibitors.delete(child); },
-    () => { liveInhibitors.delete(child); },
+    () => {
+      closePowerChildStdin(child);
+      liveInhibitors.delete(child);
+    },
+    () => {
+      closePowerChildStdin(child);
+      liveInhibitors.delete(child);
+    },
   );
   return () => {
     liveInhibitors.delete(child);

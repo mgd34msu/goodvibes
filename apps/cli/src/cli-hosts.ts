@@ -1,16 +1,14 @@
 import {
-  applyShellSnapshot,
-  createInitialClientState,
+  GoodVibesClient,
   inferRouteKindFromUrl,
   MultiEnvironmentConnectionPool,
   type ClientRoute,
   type ClientRuntimeState,
   type EnvironmentMembershipNode,
   type EnvironmentPowerState,
-  type GoodVibesClient,
   type RouteKind,
 } from '@goodvibes/client-runtime';
-import type { ShellSnapshot } from '@goodvibes/contracts';
+import type { EventEnvelope, ShellSnapshot } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
 export interface ClusterRouteEntry {
@@ -60,6 +58,80 @@ export interface CliHostSwitchResult {
   readonly previousHostId: string;
   readonly snapshot?: ShellSnapshot | undefined;
   readonly switchedSessionId?: string | undefined;
+  readonly client?: GoodVibesClient | undefined;
+}
+
+export interface SwitchableClientHandle {
+  readonly client: GoodVibesClient;
+  readonly getCurrent: () => GoodVibesClient;
+  readonly swap: (nextClient: GoodVibesClient) => void;
+}
+
+/**
+ * Wraps a `GoodVibesClient` behind a transparent proxy whose backing client can be atomically
+ * swapped on host switch while preserving all `subscribeState()` and `subscribeEvents()` listeners.
+ */
+export function createSwitchableGoodVibesClient(initialClient: GoodVibesClient): SwitchableClientHandle {
+  let current: GoodVibesClient = initialClient;
+  const stateListeners = new Map<(state: ClientRuntimeState) => void, () => void>();
+  const eventListeners = new Map<(env: EventEnvelope) => void, () => void>();
+
+  const subscribeStateProxy = (listener: (state: ClientRuntimeState) => void): (() => void) => {
+    const existing = stateListeners.get(listener);
+    if (existing) {
+      try { existing(); } catch { /* ignore */ }
+    }
+    const unsub = current.subscribeState(listener);
+    stateListeners.set(listener, unsub);
+    return () => {
+      const curUnsub = stateListeners.get(listener);
+      stateListeners.delete(listener);
+      try { curUnsub?.(); } catch { /* ignore */ }
+    };
+  };
+
+  const subscribeEventsProxy = (listener: (env: EventEnvelope) => void): (() => void) => {
+    const existing = eventListeners.get(listener);
+    if (existing) {
+      try { existing(); } catch { /* ignore */ }
+    }
+    const unsub = current.subscribeEvents(listener);
+    eventListeners.set(listener, unsub);
+    return () => {
+      const curUnsub = eventListeners.get(listener);
+      eventListeners.delete(listener);
+      try { curUnsub?.(); } catch { /* ignore */ }
+    };
+  };
+
+  const proxy = new Proxy(initialClient, {
+    get(_target, prop) {
+      if (prop === 'subscribeState') return subscribeStateProxy;
+      if (prop === 'subscribeEvents') return subscribeEventsProxy;
+      const value: unknown = Reflect.get(current, prop, current);
+      if (typeof value === 'function') {
+        return (value as (...args: readonly unknown[]) => unknown).bind(current);
+      }
+      return value;
+    },
+  });
+
+  return {
+    client: proxy,
+    getCurrent: () => current,
+    swap(nextClient: GoodVibesClient): void {
+      if (nextClient === current) return;
+      for (const [listener, unsub] of stateListeners.entries()) {
+        try { unsub(); } catch { /* ignore */ }
+        stateListeners.set(listener, nextClient.subscribeState(listener));
+      }
+      for (const [listener, unsub] of eventListeners.entries()) {
+        try { unsub(); } catch { /* ignore */ }
+        eventListeners.set(listener, nextClient.subscribeEvents(listener));
+      }
+      current = nextClient;
+    },
+  };
 }
 
 const VALID_ROUTE_KINDS = new Set<string>(['loopback', 'lan', 'tailnet', 'public', 'ssh', 'relay']);
@@ -78,81 +150,6 @@ function isPlaintextRemoteDaemonUrl(rawUrl: string): boolean {
     return (proto === 'http:' || proto === 'ws:') && Boolean(parsed.hostname) && !isLoopbackHostName(parsed.hostname);
   } catch {
     return false;
-  }
-}
-
-interface TokenMutableClient {
-  setAuthToken?: ((token: string | undefined) => void) | undefined;
-  setToken?: ((token: string | undefined) => void) | undefined;
-  options?: { token?: string | undefined } | undefined;
-}
-
-function applyClientAuthToken(client: GoodVibesClient, nextToken: string | undefined): boolean {
-  const clean = nextToken?.trim() || undefined;
-  const mutable = client as unknown as TokenMutableClient;
-  if (typeof mutable.setAuthToken === 'function') {
-    mutable.setAuthToken(clean);
-    return true;
-  }
-  if (typeof mutable.setToken === 'function') {
-    mutable.setToken(clean);
-    return true;
-  }
-  if (mutable.options && typeof mutable.options === 'object') {
-    if (!Object.isFrozen(mutable.options)) {
-      mutable.options.token = clean;
-      return true;
-    }
-    try {
-      mutable.options = { ...mutable.options, token: clean };
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  return false;
-}
-
-interface StateMutableClient {
-  resetState?: (() => void) | undefined;
-  state?: ClientRuntimeState | undefined;
-  pendingGapReset?: boolean | undefined;
-  deliveredDeltaLen?: Map<string, number> | undefined;
-  deliveredThinkingLen?: Map<string, number> | undefined;
-  setState?: ((next: ClientRuntimeState) => void) | undefined;
-}
-
-function resetClientStateForHostSwitch(client: GoodVibesClient): void {
-  const mutable = client as unknown as StateMutableClient;
-  if (typeof mutable.resetState === 'function') {
-    mutable.resetState();
-    return;
-  }
-  mutable.pendingGapReset = true;
-  mutable.deliveredDeltaLen?.clear();
-  mutable.deliveredThinkingLen?.clear();
-  const initial = createInitialClientState();
-  if (typeof mutable.setState === 'function') {
-    mutable.setState(initial);
-  } else if ('state' in mutable) {
-    mutable.state = initial;
-  }
-}
-
-function applySnapshotToClientState(client: GoodVibesClient, snapshot: ShellSnapshot): void {
-  const mutable = client as unknown as StateMutableClient;
-  const cur = client.getState();
-  const needsApply = mutable.pendingGapReset === true || cur.cursor < snapshot.cursor;
-  if (!needsApply) return;
-  mutable.pendingGapReset = false;
-  mutable.deliveredDeltaLen?.clear();
-  mutable.deliveredThinkingLen?.clear();
-  const applied = applyShellSnapshot(cur, snapshot, true);
-  const next: ClientRuntimeState = { ...applied, connection: cur.connection };
-  if (typeof mutable.setState === 'function') {
-    mutable.setState(next);
-  } else if ('state' in mutable) {
-    mutable.state = next;
   }
 }
 
@@ -310,19 +307,34 @@ function sameEndpointUrl(a: string, b: string): boolean {
   return a.trim().replace(/\/+$/, '').toLowerCase() === b.trim().replace(/\/+$/, '').toLowerCase();
 }
 
+export type CliHostClientFactory = (opts: {
+  readonly environmentId: string;
+  readonly routes: readonly ClientRoute[];
+  readonly token?: string | undefined;
+}) => GoodVibesClient;
+
+type HostProvenance =
+  | { readonly kind: 'bootstrap' }
+  | { readonly kind: 'user' }
+  | { readonly kind: 'foreign'; readonly sourceHostId: string };
+
 /**
  * Shared CLI/TUI multi-host controller backed by `MultiEnvironmentConnectionPool`,
  * synced with daemon `cluster.routes` and capable of switching the live interactive
- * `GoodVibesClient` between local, cluster peer, and direct daemon URLs with rollback on failure.
+ * `GoodVibesClient` between local, cluster peer, and direct daemon URLs by creating a
+ * dedicated endpoint-bound `GoodVibesClient` per host switch (preserving `boundEndpointKeys`
+ * invariants and atomic rollback on failure).
  */
 export class CliMultiHostController {
   private readonly pool: MultiEnvironmentConnectionPool;
-  private readonly client: GoodVibesClient;
+  private client: GoodVibesClient;
+  private readonly createClient: CliHostClientFactory;
+  private readonly connectTimeoutMs: number;
+  private readonly onClientSwapped?: ((nextClient: GoodVibesClient, prevClient: GoodVibesClient) => void) | undefined;
   private initialHostId: string;
   private readonly initialHostWsUrl: string;
   private activeHostId: string;
   private activeHostLabel: string;
-  private activeHostUrl: string;
   private activeHostWsUrl: string;
   private readonly metaByEnv = new Map<
     string,
@@ -333,6 +345,7 @@ export class CliMultiHostController {
       readonly status: 'online' | 'draining' | 'sleeping' | 'offline';
     }
   >();
+  private readonly provenanceByEnv = new Map<string, HostProvenance>();
   private readonly tokenByEnv = new Map<
     string,
     {
@@ -355,15 +368,26 @@ export class CliMultiHostController {
     readonly peerTokens?: Readonly<Record<string, string | undefined>> | undefined;
     readonly initialHostId?: string | undefined;
     readonly initialLabel?: string | undefined;
+    readonly connectTimeoutMs?: number | undefined;
+    readonly clientFactory?: CliHostClientFactory | undefined;
+    readonly onClientSwapped?: ((nextClient: GoodVibesClient, prevClient: GoodVibesClient) => void) | undefined;
   }) {
     this.client = options.client;
+    this.connectTimeoutMs = options.connectTimeoutMs ?? 10_000;
+    this.onClientSwapped = options.onClientSwapped;
+    this.createClient = options.clientFactory ?? ((opts) => new GoodVibesClient({
+      environmentId: opts.environmentId,
+      routes: opts.routes,
+      ...(opts.token ? { token: opts.token } : {}),
+      reconnect: true,
+      compact: true,
+    }));
     const normalized = normalizeDaemonWsUrl(options.initialWsUrl);
     const initialWsUrl = normalized?.wsUrl ?? options.initialWsUrl;
     const initialHttpUrl = normalized?.httpBaseUrl ?? options.initialWsUrl;
     this.activeHostId = options.initialHostId?.trim() || 'local';
     this.initialHostId = this.activeHostId;
     this.activeHostLabel = options.initialLabel?.trim() || 'Local Daemon';
-    this.activeHostUrl = initialHttpUrl;
     this.activeHostWsUrl = initialWsUrl;
     this.initialHostWsUrl = initialWsUrl;
 
@@ -417,6 +441,11 @@ export class CliMultiHostController {
       wsUrl: initialWsUrl,
       status: 'online',
     });
+    this.provenanceByEnv.set(this.activeHostId, { kind: 'bootstrap' });
+  }
+
+  getActiveClient(): GoodVibesClient {
+    return this.client;
   }
 
   getPool(): MultiEnvironmentConnectionPool {
@@ -434,6 +463,15 @@ export class CliMultiHostController {
   ): Promise<void> {
     const onInitialHost = this.isOnInitialHost();
     const initialHostIdLower = this.initialHostId.toLowerCase();
+    // Snapshot existing environment IDs & labels so foreign daemons can never overwrite
+    // bootstrap/user-added peers or collide case-insensitively with any existing peer ID or label.
+    const existingByLowerId = new Map<string, string>();
+    const existingByLowerLabel = new Map<string, string>();
+    for (const [existingId, existingMeta] of this.metaByEnv.entries()) {
+      existingByLowerId.set(existingId.toLowerCase(), existingId);
+      const lblLower = existingMeta.label.trim().toLowerCase();
+      if (lblLower) existingByLowerLabel.set(lblLower, existingId);
+    }
     const grouped = new Map<
       string,
       {
@@ -451,9 +489,24 @@ export class CliMultiHostController {
       if (!envId) continue;
       const lowerEnvId = envId.toLowerCase();
       // Never allow a foreign daemon's cluster routes to collide with or overwrite the
-      // reserved 'local' alias or the bootstrap initialHostId entry.
-      if (!onInitialHost && (lowerEnvId === 'local' || lowerEnvId === initialHostIdLower)) {
-        continue;
+      // reserved 'local' alias, the bootstrap initialHostId, or ANY previously known
+      // bootstrap/user-added/other-foreign environment (by ID or label).
+      if (!onInitialHost) {
+        if (lowerEnvId === 'local' || lowerEnvId === initialHostIdLower) {
+          continue;
+        }
+        const collidingIdKey = existingByLowerId.get(lowerEnvId);
+        if (collidingIdKey !== undefined) {
+          const prov = this.provenanceByEnv.get(collidingIdKey);
+          const sameForeignOwner = prov?.kind === 'foreign' && prov.sourceHostId === this.activeHostId && collidingIdKey === envId;
+          if (!sameForeignOwner) {
+            continue;
+          }
+        }
+        const collidingLabelOwner = existingByLowerLabel.get(lowerEnvId);
+        if (collidingLabelOwner !== undefined && collidingLabelOwner !== envId) {
+          continue;
+        }
       }
       if (onInitialHost && lowerEnvId === 'local' && initialHostIdLower !== 'local') {
         continue;
@@ -462,12 +515,23 @@ export class CliMultiHostController {
       if (!route) continue;
       const { powerState, status } = resolvePowerAndStatus(entry);
       const rawLabel = entry.label?.trim() || envId;
+      const rawLabelLower = rawLabel.toLowerCase();
       const isInitialEntry = lowerEnvId === initialHostIdLower
         || (onInitialHost && Boolean(localNodeId?.trim()) && lowerEnvId === localNodeId!.trim().toLowerCase());
-      // Never allow a non-local/foreign entry to spoof the reserved 'local' alias via label.
-      const label = !isInitialEntry && (rawLabel.toLowerCase() === 'local' || rawLabel.toLowerCase() === initialHostIdLower)
-        ? envId
-        : rawLabel;
+      // Never allow a non-local/foreign entry to spoof 'local', initialHostId, or any existing peer's ID/label via label.
+      let label = rawLabel;
+      if (!isInitialEntry && (rawLabelLower === 'local' || rawLabelLower === initialHostIdLower)) {
+        label = envId;
+      } else if (!onInitialHost) {
+        const labelHitsId = existingByLowerId.get(rawLabelLower);
+        const labelHitsLabel = existingByLowerLabel.get(rawLabelLower);
+        if (
+          (labelHitsId !== undefined && labelHitsId !== envId)
+          || (labelHitsLabel !== undefined && labelHitsLabel !== envId)
+        ) {
+          label = envId;
+        }
+      }
       const displayUrl = route.httpBaseUrl ?? entry.url;
       const existing = grouped.get(envId);
       if (existing) {
@@ -500,9 +564,11 @@ export class CliMultiHostController {
         this.pool.removeEnvironment('local');
         this.metaByEnv.delete('local');
         this.tokenByEnv.delete('local');
+        this.provenanceByEnv.delete('local');
         if (localMeta) {
           this.metaByEnv.set(cleanLocalNodeId, localMeta);
         }
+        this.provenanceByEnv.set(cleanLocalNodeId, { kind: 'bootstrap' });
         this.tokenByEnv.set(cleanLocalNodeId, {
           token: localEntry?.token,
           wsUrls: matchedLocal.routes.map((r) => r.url),
@@ -523,6 +589,11 @@ export class CliMultiHostController {
         envId.toLowerCase() === effectiveInitialHostIdLower
         && !info.routes.some((r) => sameEndpointUrl(r.url, this.initialHostWsUrl))
       ) {
+        continue;
+      }
+      // Double-check provenance protection before mutating metaByEnv/pool
+      const existingProv = this.provenanceByEnv.get(envId);
+      if (!onInitialHost && existingProv && (existingProv.kind !== 'foreign' || existingProv.sourceHostId !== this.activeHostId)) {
         continue;
       }
       const prevMeta = this.metaByEnv.get(envId);
@@ -565,6 +636,11 @@ export class CliMultiHostController {
         wsUrl: info.wsUrl,
         status: info.status,
       });
+      if (onInitialHost) {
+        this.provenanceByEnv.set(envId, { kind: 'bootstrap' });
+      } else if (!existingProv) {
+        this.provenanceByEnv.set(envId, { kind: 'foreign', sourceHostId: this.activeHostId });
+      }
       const envToken = endpointMatchesPrev ? this.tokenByEnv.get(envId)?.token : undefined;
       membershipNodes.push({
         environmentId: envId,
@@ -739,24 +815,11 @@ export class CliMultiHostController {
     }
 
     const prevHostId = this.activeHostId;
-    const prevHostLabel = this.activeHostLabel;
-    const prevHostUrl = this.activeHostUrl;
     const prevHostWsUrl = this.activeHostWsUrl;
     const prevToken = this.client.getAuthToken();
-    const prevRoutes = this.client.getRouteSelector().getRoutes();
-    const fallbackPrevRoutes: readonly ClientRoute[] = prevRoutes.length > 0
-      ? prevRoutes
-      : [{
-          id: prevHostId,
-          kind: inferRouteKindFromUrl(prevHostWsUrl),
-          url: prevHostWsUrl,
-          httpBaseUrl: prevHostUrl,
-          label: prevHostLabel,
-          primary: true,
-        }];
 
     // Never forward the current daemon's owner bearer token to a different host.
-    // Use an explicitly configured peer token (if any) or clear the token before dialing.
+    // Use an explicitly configured peer token (if any) or omit the token before dialing.
     const isSameHost = targetEnvId === prevHostId
       && targetRoutes.some((r) => sameEndpointUrl(r.url, prevHostWsUrl));
     const cachedTokenEntry = this.tokenByEnv.get(targetEnvId);
@@ -810,44 +873,62 @@ export class CliMultiHostController {
         ? resolvedCachedToken
         : (isSameHost ? prevToken : undefined);
 
-    if (!isSameHost) {
-      const updated = applyClientAuthToken(this.client, targetToken);
-      const effectiveAfter = this.client.getAuthToken()?.trim() || undefined;
-      if (!updated || effectiveAfter !== targetToken) {
-        if (updated && effectiveAfter !== prevToken) {
-          applyClientAuthToken(this.client, prevToken);
-        }
+    const needsNewClient = !isSameHost || (opts?.token !== undefined && targetToken !== prevToken);
+    let nextClient: GoodVibesClient = this.client;
+    if (needsNewClient) {
+      nextClient = this.createClient({
+        environmentId: targetEnvId,
+        routes: targetRoutes,
+        ...(targetToken !== undefined ? { token: targetToken } : {}),
+      });
+      const effectiveToken = nextClient.getAuthToken()?.trim() || undefined;
+      if (effectiveToken !== targetToken) {
+        try { nextClient.dispose(); } catch { /* ignore */ }
         throw new Error(
-          `Refusing to switch to foreign host "${sanitizeDisplayText(targetEnvId)}": could not ${targetToken === undefined ? 'clear' : 'apply'} target bearer token before dialing.`,
-        );
-      }
-    } else if (opts?.token !== undefined) {
-      const updated = applyClientAuthToken(this.client, targetToken);
-      const effectiveAfter = this.client.getAuthToken()?.trim() || undefined;
-      if (!updated || effectiveAfter !== targetToken) {
-        if (updated && effectiveAfter !== prevToken) {
-          applyClientAuthToken(this.client, prevToken);
-        }
-        throw new Error(
-          `Refusing to update bearer token for host "${sanitizeDisplayText(targetEnvId)}": could not apply target bearer token.`,
+          `Refusing to switch to host "${sanitizeDisplayText(targetEnvId)}": dedicated client did not ${targetToken === undefined ? 'clear' : 'apply'} target bearer token before dialing.`,
         );
       }
     }
 
-    if (!isSameHost) {
-      // Reset cursor, pending delta offsets, and cached projection state BEFORE dialing the new host
-      // so `connect()` subscribes with `sinceSeq: 0` and receives a fresh full snapshot instead of
-      // merging Host B's incremental deltas on top of Host A's sessions/approvals/mode.
-      resetClientStateForHostSwitch(this.client);
-    }
-    this.client.setRoutes(targetRoutes);
-    try {
-      await this.client.connect();
-      const snapshot = await this.client.call<ShellSnapshot>('shell.snapshot', {});
-      if (!isSameHost) {
-        applySnapshotToClientState(this.client, snapshot);
+    const connectWithFailFast = async (targetClient: GoodVibesClient): Promise<void> => {
+      let unsubDial: (() => void) | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await new Promise<void>((resolveDial, rejectDial) => {
+          let settled = false;
+          const settleOk = (): void => {
+            if (settled) return;
+            settled = true;
+            resolveDial();
+          };
+          const settleErr = (err: Error): void => {
+            if (settled) return;
+            settled = true;
+            rejectDial(err);
+          };
+          unsubDial = targetClient.subscribeState((st) => {
+            if (st.connection === 'reconnecting' || (st.connection === 'disconnected' && st.lastError)) {
+              settleErr(new Error(st.lastError || 'Host connection failed'));
+            }
+          });
+          timer = setTimeout(() => {
+            settleErr(new Error(`Timed out connecting to host after ${this.connectTimeoutMs}ms`));
+          }, this.connectTimeoutMs);
+          (timer as unknown as { unref?: () => void }).unref?.();
+          void targetClient.connect().then(settleOk, (e: unknown) => {
+            settleErr(e instanceof Error ? e : new Error(String(e)));
+          });
+        });
+      } finally {
+        unsubDial?.();
+        if (timer !== undefined) clearTimeout(timer);
       }
-      const primary = this.client.getActiveRoute() ?? targetRoutes[0]!;
+    };
+
+    try {
+      await connectWithFailFast(nextClient);
+      const snapshot = await nextClient.call<ShellSnapshot>('shell.snapshot', {});
+      const primary = nextClient.getActiveRoute() ?? targetRoutes[0]!;
       const nextDisplayUrl = primary.httpBaseUrl ?? primary.url;
       if (opts?.token !== undefined) {
         this.tokenByEnv.set(targetEnvId, {
@@ -868,6 +949,9 @@ export class CliMultiHostController {
           powerState: 'online',
           ...(targetToken ? { token: targetToken } : { clearToken: true }),
         });
+        if (!this.provenanceByEnv.has(targetEnvId)) {
+          this.provenanceByEnv.set(targetEnvId, { kind: 'user' });
+        }
       } else {
         this.pool.setRoutes(targetEnvId, targetRoutes);
         this.pool.setPowerState(targetEnvId, 'online');
@@ -878,10 +962,19 @@ export class CliMultiHostController {
         wsUrl: primary.url,
         status: 'online',
       });
+      const prevClient = this.client;
+      this.client = nextClient;
       this.activeHostId = targetEnvId;
       this.activeHostLabel = targetLabel;
-      this.activeHostUrl = nextDisplayUrl;
       this.activeHostWsUrl = primary.url;
+      if (needsNewClient) {
+        this.onClientSwapped?.(nextClient, prevClient);
+        try {
+          prevClient.dispose();
+        } catch {
+          // ignore cleanup errors on superseded client
+        }
+      }
 
       const hostSummary = this.listHosts().find((h) => h.id === targetEnvId) ?? {
         id: targetEnvId,
@@ -898,23 +991,16 @@ export class CliMultiHostController {
         host: hostSummary,
         previousHostId: prevHostId,
         snapshot,
+        client: nextClient,
       };
     } catch (err) {
-      // Roll back cleanly to prior host route, token, and fresh projection state so the user is never stranded or contaminated
-      applyClientAuthToken(this.client, prevToken);
-      if (!isSameHost) {
-        resetClientStateForHostSwitch(this.client);
-      }
-      this.client.setRoutes(fallbackPrevRoutes);
-      this.activeHostId = prevHostId;
-      this.activeHostLabel = prevHostLabel;
-      this.activeHostUrl = prevHostUrl;
-      this.activeHostWsUrl = prevHostWsUrl;
-      await this.client.connect().catch(() => {});
-      if (!isSameHost) {
-        const rollbackSnap = await this.client.call<ShellSnapshot>('shell.snapshot', {}).catch(() => null);
-        if (rollbackSnap) {
-          applySnapshotToClientState(this.client, rollbackSnap);
+      // Dedicated target client failed before swap: dispose it and leave the existing host client
+      // completely untouched (preserving its boundEndpointKeys, auth token, cursor, and state).
+      if (needsNewClient && nextClient !== this.client) {
+        try {
+          nextClient.dispose();
+        } catch {
+          // ignore
         }
       }
       throw new Error(

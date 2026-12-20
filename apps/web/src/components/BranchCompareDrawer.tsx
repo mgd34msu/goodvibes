@@ -4,6 +4,7 @@ import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
 import { parseUnifiedDiff } from '../lib/diff-parser.ts';
 import { computeLineDiff } from '../lib/line-diff.ts';
+import { renderInModalPortal, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 
@@ -92,6 +93,7 @@ export function BranchCompareDrawer(props: {
   const [gitDiffText, setGitDiffText] = useState('');
   const [loadingGit, setLoadingGit] = useState(false);
   const [diffRefreshNonce, setDiffRefreshNonce] = useState(0);
+  const portalTarget = useModalPortalTarget();
 
   const gitBranchesGenRef = useRef(0);
   const mountedRef = useRef(true);
@@ -283,9 +285,9 @@ export function BranchCompareDrawer(props: {
 
   if (!open) return null;
 
-  return (
+  const modal = (
     <div className="gv-modal-backdrop" onClick={onClose}>
-      <div className="gv-modal gv-branch-drawer" role="dialog" aria-label="Branch Comparison" onClick={(e) => e.stopPropagation()}>
+      <div className="gv-modal gv-branch-drawer" role="dialog" aria-modal="true" aria-label="Branch Comparison" onClick={(e) => e.stopPropagation()}>
         <div className="gv-row-between">
           <h3><GitBranch size={16} /> Compare Branches</h3>
           <div className="gv-row">
@@ -418,4 +420,5 @@ export function BranchCompareDrawer(props: {
       </div>
     </div>
   );
+  return renderInModalPortal(modal, portalTarget);
 }

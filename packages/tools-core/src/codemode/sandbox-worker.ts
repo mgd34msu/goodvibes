@@ -189,6 +189,29 @@ function sanitizeValue(
   }
 }
 
+interface QuickJsContextInternal {
+  readonly uint32Out?: {
+    readonly alive?: boolean;
+    readonly value?: { typedArray: Uint32Array; readonly ptr: number };
+  };
+  readonly module?: { readonly HEAPU8?: Uint8Array };
+}
+
+/**
+ * Re-attach `ctx.uint32Out.value.typedArray` after WASM `memory.grow` detaches
+ * its underlying `ArrayBuffer` (prevents `getLength()` returning `undefined` and
+ * `getOwnPropertyNames()` hanging/OOMing on `new Uint32Array(buf, ptr, undefined)`).
+ */
+function ensureQuickJsUint32OutAttached(ctx: QuickJSContext): void {
+  const internal = ctx as unknown as QuickJsContextInternal;
+  const out = internal.uint32Out;
+  const heap = internal.module?.HEAPU8;
+  if (!out?.alive || !out.value || !heap) return;
+  if (out.value.typedArray.byteLength === 0 || out.value.typedArray.buffer !== heap.buffer) {
+    out.value.typedArray = new Uint32Array(heap.buffer, out.value.ptr, 1);
+  }
+}
+
 function isQuickJsArray(
   ctx: QuickJSContext,
   handle: QuickJSHandle,
@@ -307,6 +330,7 @@ function dumpHandleBounded(
     ancestors.push(current);
     try {
       if (isQuickJsArray(ctx, current, opts?.intrinsicIsArray)) {
+        ensureQuickJsUint32OutAttached(ctx);
         const rawLen = ctx.getLength(current) ?? 0;
         const len = Math.min(rawLen, MAX_SAFE_DUMP_KEYS);
         const out: unknown[] = [];
@@ -329,6 +353,7 @@ function dumpHandleBounded(
       }
 
       const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+      ensureQuickJsUint32OutAttached(ctx);
       const namesRes = ctx.getOwnPropertyNames(current, { strings: true, numbersAsStrings: true, onlyEnumerable: true });
       let enumeratedCount = 0;
       if (namesRes.error) {
@@ -415,6 +440,9 @@ export function safeDumpQuickJS(
       opts,
     );
   } catch (err) {
+    if (err instanceof WebAssembly.RuntimeError || (err instanceof Error && /out of bounds memory access/i.test(err.message))) {
+      throw err;
+    }
     return `[Unserializable: ${err instanceof Error ? err.message : String(err)}]`;
   }
 }
@@ -548,9 +576,12 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
   const deadline = Date.now() + Math.max(50, params.timeoutMs);
   let timedOut = false;
   let aborted = false;
+  let hostOom = false;
+  let wasmFault = false;
   let disposed = false;
 
   const checkStopped = (): boolean => {
+    if (hostOom) return true;
     if (interruptView) {
       const code = Atomics.load(interruptView, 0);
       if (code === CODEMODE_INTERRUPT_ABORTED) { aborted = true; return true; }
@@ -601,10 +632,105 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     textOutputs,
     images,
     storeUpdates: Object.create(null) as Record<string, unknown>,
-    error: aborted ? 'codemode execution aborted' : `codemode execution timed out after ${params.timeoutMs}ms`,
-    ...(timedOut ? { timedOut: true } : {}),
-    ...(aborted ? { aborted: true } : {}),
+    error: hostOom
+      ? 'codemode execution failed: out of memory'
+      : aborted
+        ? 'codemode execution aborted'
+        : `codemode execution timed out after ${params.timeoutMs}ms`,
+    ...(timedOut && !hostOom ? { timedOut: true } : {}),
+    ...(aborted && !hostOom ? { aborted: true } : {}),
   });
+
+  /**
+   * Allocate an Error inside QuickJS without triggering guest `Error.prototype.message`
+   * accessors and without throwing across the C-to-host FFI boundary on OOM.
+   */
+  const newSafeError = (message: string): QuickJSHandle | null => {
+    if (hostOom || disposed) return null;
+    try {
+      const errH = ctx.newError();
+      if (ctx.typeof(errH) === 'unknown') {
+        try { errH.dispose(); } catch { /* ignore */ }
+        hostOom = true;
+        return null;
+      }
+      const msgH = ctx.newString(message);
+      if (ctx.typeof(msgH) === 'unknown') {
+        try { msgH.dispose(); } catch { /* ignore */ }
+        try { errH.dispose(); } catch { /* ignore */ }
+        hostOom = true;
+        return null;
+      }
+      try {
+        ctx.defineProp(errH, 'message', {
+          value: msgH,
+          enumerable: false,
+          configurable: true,
+        });
+      } finally {
+        msgH.dispose();
+      }
+      return errH;
+    } catch {
+      hostOom = true;
+      return null;
+    }
+  };
+
+  const returnSafeError = (message: string): QuickJSHandle | { error: QuickJSHandle } => {
+    const errH = newSafeError(message);
+    if (!errH) return ctx.undefined;
+    return { error: errH };
+  };
+
+  const toQuickJSValueNoThrow = (val: unknown): QuickJSHandle => {
+    if (hostOom || disposed) return ctx.undefined;
+    try {
+      return toQuickJSValue(ctx, val);
+    } catch {
+      hostOom = true;
+      return ctx.undefined;
+    }
+  };
+
+  interface DeferredPromiseInternal {
+    readonly handle: QuickJSHandle;
+    readonly resolveHandle: QuickJSHandle;
+    readonly rejectHandle: QuickJSHandle;
+  }
+
+  const newCheckedPromise = (): QuickJSDeferredPromise | null => {
+    if (hostOom || disposed) return null;
+    let deferred: QuickJSDeferredPromise;
+    try {
+      deferred = ctx.newPromise();
+    } catch {
+      hostOom = true;
+      return null;
+    }
+    try {
+      const internal = deferred as unknown as DeferredPromiseInternal;
+      if (ctx.typeof(internal.handle) === 'unknown') {
+        // On OOM, QTS_NewPromiseCapability returns JS_EXCEPTION without initializing
+        // resolveHandle/rejectHandle; only dispose the JS_EXCEPTION handle itself.
+        try { if (internal.handle.alive) internal.handle.dispose(); } catch { /* ignore */ }
+        hostOom = true;
+        return null;
+      }
+      if (
+        ctx.typeof(internal.resolveHandle) !== 'function'
+        || ctx.typeof(internal.rejectHandle) !== 'function'
+      ) {
+        try { deferred.dispose(); } catch { /* ignore */ }
+        hostOom = true;
+        return null;
+      }
+      return deferred;
+    } catch {
+      hostOom = true;
+      return null;
+    }
+  };
 
   try {
     if (checkStopped()) {
@@ -824,32 +950,50 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
       textFn.dispose();
     }
 
+    const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
     const imageFn = ctx.newFunction('image', (dataHandle, mimeHandle) => {
       if (images.length >= CODEMODE_MAX_IMAGES) {
-        return { error: ctx.newError(`codemode image cap exceeded (max ${CODEMODE_MAX_IMAGES})`) };
+        return returnSafeError(`codemode image cap exceeded (max ${CODEMODE_MAX_IMAGES})`);
       }
-      const rawData = String(
-        safeDumpQuickJS(ctx, dataHandle, {
-          intrinsicIsArray: intrinsicIsArrayHandle,
-          checkStopped,
-          maxStringChars: CODEMODE_MAX_IMAGE_DATA_CHARS + 64,
-          maxTotalChars: CODEMODE_MAX_IMAGE_DATA_CHARS + 64,
-        }) ?? '',
-      );
-      let mime = mimeHandle ? String(dumpQjs(mimeHandle) ?? '') : '';
+      if (!dataHandle || ctx.typeof(dataHandle) !== 'string') {
+        return returnSafeError('image() requires a non-empty base64 string or data URL');
+      }
+      const dumpedData = safeDumpQuickJS(ctx, dataHandle, {
+        intrinsicIsArray: intrinsicIsArrayHandle,
+        checkStopped,
+        maxStringChars: CODEMODE_MAX_IMAGE_DATA_CHARS + 64,
+        maxTotalChars: CODEMODE_MAX_IMAGE_DATA_CHARS + 64,
+      });
+      if (typeof dumpedData !== 'string') {
+        return returnSafeError('image() requires a valid base64 string or data URL');
+      }
+      const rawData = dumpedData.trim();
+      let mime = '';
+      if (mimeHandle && ctx.typeof(mimeHandle) !== 'undefined') {
+        const dumpedMime = dumpQjs(mimeHandle);
+        if (typeof dumpedMime === 'string') {
+          mime = dumpedMime.trim().toLowerCase();
+        } else if (dumpedMime !== null && dumpedMime !== undefined) {
+          mime = String(dumpedMime).trim().toLowerCase();
+        }
+      }
       let base64 = rawData;
-      const dataUrlMatch = /^data:(image\/[a-z]+);base64,(.+)$/i.exec(rawData);
+      const dataUrlMatch = /^data:(image\/[a-z]+);base64,([\s\S]+)$/i.exec(rawData);
       if (dataUrlMatch) {
         mime = dataUrlMatch[1]!.toLowerCase();
         base64 = dataUrlMatch[2]!;
       } else if (!mime) {
         mime = 'image/png';
       }
+      base64 = base64.replace(/\s+/g, '');
       if (!ALLOWED_IMAGE_MIMES.has(mime)) {
-        return { error: ctx.newError(`Unsupported image mimeType "${mime}" (allowed: png, jpeg, gif, webp)`) };
+        return returnSafeError(`Unsupported image mimeType "${mime}" (allowed: png, jpeg, gif, webp)`);
+      }
+      if (base64.length === 0 || base64.length % 4 !== 0 || !BASE64_RE.test(base64)) {
+        return returnSafeError('image() requires valid non-empty base64 image data');
       }
       if (base64.length > CODEMODE_MAX_IMAGE_DATA_CHARS || totalImageChars + base64.length > CODEMODE_MAX_TOTAL_IMAGE_CHARS) {
-        return { error: ctx.newError('codemode image payload exceeds byte budget') };
+        return returnSafeError('codemode image payload exceeds byte budget');
       }
       images.push({ mimeType: mime, dataBase64: base64 });
       totalImageChars += base64.length;
@@ -865,30 +1009,30 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     const storeFn = ctx.newFunction('store', (keyHandle, valHandle) => {
       const key = String(dumpQjs(keyHandle) ?? '');
       if (!key || key.length > CODEMODE_MAX_STORE_KEY_CHARS || FORBIDDEN_DUMP_KEYS.has(key)) {
-        return { error: ctx.newError(`Invalid store key "${key.slice(0, 40)}"`) };
+        return returnSafeError(`Invalid store key "${key.slice(0, 40)}"`);
       }
       if (storeWrites >= CODEMODE_MAX_STORE_WRITES) {
-        return { error: ctx.newError(`store write cap exceeded (${CODEMODE_MAX_STORE_WRITES})`) };
+        return returnSafeError(`store write cap exceeded (${CODEMODE_MAX_STORE_WRITES})`);
       }
       const val = sanitizeValue(dumpQjs(valHandle));
-      if (checkStopped() || timedOut || aborted) {
-        return { error: ctx.newError('codemode execution interrupted') };
+      if (checkStopped() || timedOut || aborted || hostOom) {
+        return returnSafeError('codemode execution interrupted');
       }
       const encoded = JSON.stringify(val) ?? 'null';
       const bytes = Buffer.byteLength(encoded, 'utf8');
       if (bytes > CODEMODE_MAX_STORE_VALUE_BYTES) {
-        return { error: ctx.newError(`store value exceeds ${CODEMODE_MAX_STORE_VALUE_BYTES} bytes`) };
+        return returnSafeError(`store value exceeds ${CODEMODE_MAX_STORE_VALUE_BYTES} bytes`);
       }
       const prevBytes = key in kvStore ? Buffer.byteLength(JSON.stringify(kvStore[key]) ?? '', 'utf8') : 0;
       const isNewKey = !(key in kvStore);
       if (isNewKey && Object.keys(kvStore).length >= CODEMODE_MAX_STORE_KEYS) {
-        return { error: ctx.newError(`store key count cap exceeded (${CODEMODE_MAX_STORE_KEYS})`) };
+        return returnSafeError(`store key count cap exceeded (${CODEMODE_MAX_STORE_KEYS})`);
       }
       if (storeTotalBytes - prevBytes + bytes > CODEMODE_MAX_STORE_TOTAL_BYTES) {
-        return { error: ctx.newError(`store total size cap exceeded (${CODEMODE_MAX_STORE_TOTAL_BYTES} bytes)`) };
+        return returnSafeError(`store total size cap exceeded (${CODEMODE_MAX_STORE_TOTAL_BYTES} bytes)`);
       }
       if (storeWrittenBytes + bytes > CODEMODE_MAX_STORE_WRITTEN_BYTES) {
-        return { error: ctx.newError(`store per-run write byte cap exceeded (${CODEMODE_MAX_STORE_WRITTEN_BYTES} bytes)`) };
+        return returnSafeError(`store per-run write byte cap exceeded (${CODEMODE_MAX_STORE_WRITTEN_BYTES} bytes)`);
       }
       kvStore[key] = val;
       storeUpdates[key] = val;
@@ -906,7 +1050,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     const loadFn = ctx.newFunction('load', (keyHandle) => {
       const key = String(dumpQjs(keyHandle) ?? '');
       if (!key || FORBIDDEN_DUMP_KEYS.has(key) || !(key in kvStore)) return ctx.undefined;
-      return toQuickJSValue(ctx, kvStore[key]);
+      return toQuickJSValueNoThrow(kvStore[key]);
     });
     try {
       ctx.setProp(ctx.global, 'load', loadFn);
@@ -914,7 +1058,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
       loadFn.dispose();
     }
 
-    const listKeysFn = ctx.newFunction('listStoreKeys', () => toQuickJSValue(ctx, Object.keys(kvStore)));
+    const listKeysFn = ctx.newFunction('listStoreKeys', () => toQuickJSValueNoThrow(Object.keys(kvStore)));
     try {
       ctx.setProp(ctx.global, 'listStoreKeys', listKeysFn);
     } finally {
@@ -922,20 +1066,24 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     }
 
     // 4. Discovery helpers (`ALL_TOOLS`, `searchTools`, `describeTool`, `describeNamespace`)
-    const allToolsHandle = toQuickJSValue(
-      ctx,
+    const allToolsHandle = toQuickJSValueNoThrow(
       params.toolDescriptors.map((d) => ({ name: d.name, description: d.description })),
     );
     try {
-      ctx.setProp(ctx.global, 'ALL_TOOLS', allToolsHandle);
+      if (allToolsHandle !== ctx.undefined) {
+        ctx.setProp(ctx.global, 'ALL_TOOLS', allToolsHandle);
+      }
     } finally {
-      allToolsHandle.dispose();
+      if (allToolsHandle !== ctx.undefined) allToolsHandle.dispose();
+    }
+    if (checkStopped()) {
+      return makeStoppedResult();
     }
 
     const searchToolsFn = ctx.newFunction('searchTools', (qHandle, limitHandle) => {
       const q = String(dumpQjs(qHandle) ?? '');
       const lim = limitHandle ? Number(dumpQjs(limitHandle)) : 10;
-      return toQuickJSValue(ctx, bm25SearchTools(params.toolDescriptors, q, Number.isFinite(lim) ? lim : 10));
+      return toQuickJSValueNoThrow(bm25SearchTools(params.toolDescriptors, q, Number.isFinite(lim) ? lim : 10));
     });
     try {
       ctx.setProp(ctx.global, 'searchTools', searchToolsFn);
@@ -946,7 +1094,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     const describeToolFn = ctx.newFunction('describeTool', (nameHandle) => {
       const name = String(dumpQjs(nameHandle) ?? '');
       const found = params.toolDescriptors.find((d) => d.name === name);
-      return found ? toQuickJSValue(ctx, found) : ctx.undefined;
+      return found ? toQuickJSValueNoThrow(found) : ctx.undefined;
     });
     try {
       ctx.setProp(ctx.global, 'describeTool', describeToolFn);
@@ -959,7 +1107,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
       const matches = params.toolDescriptors.filter(
         (d) => d.name.startsWith(`${prefix}.`) || d.name.startsWith(`${prefix}:`) || d.name.startsWith(`${prefix}_`),
       );
-      return toQuickJSValue(ctx, matches);
+      return toQuickJSValueNoThrow(matches);
     });
     try {
       ctx.setProp(ctx.global, 'describeNamespace', describeNsFn);
@@ -970,23 +1118,26 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     // 5. Host tool bridge (`__gv_call_tool(name, args)`) + `tools.*` & `models.*` proxies
     let totalToolCalls = 0;
     const rejectDeferredImmediate = (message: string): QuickJSHandle => {
-      const err = ctx.newError(message);
-      let deferred: QuickJSDeferredPromise;
-      try {
-        deferred = ctx.newPromise();
-      } catch (allocErr) {
-        err.dispose();
-        throw allocErr;
+      const deferred = newCheckedPromise();
+      if (!deferred) return ctx.undefined;
+      const err = newSafeError(message);
+      if (!err) {
+        try { deferred.dispose(); } catch { /* ignore */ }
+        return ctx.undefined;
       }
       try {
         deferred.reject(err);
+      } catch {
+        hostOom = true;
+        try { deferred.dispose(); } catch { /* ignore */ }
+        return ctx.undefined;
       } finally {
         err.dispose();
       }
       return deferred.handle;
     };
     const callToolHostFn = ctx.newFunction('__gv_call_tool', (nameHandle, argsHandle) => {
-      if (disposed || checkStopped() || timedOut || aborted) {
+      if (disposed || checkStopped() || timedOut || aborted || hostOom) {
         return rejectDeferredImmediate('codemode execution stopped');
       }
       const name = String(dumpQjs(nameHandle) ?? '');
@@ -1004,24 +1155,31 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
         typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs)
           ? (rawArgs as Record<string, unknown>)
           : {};
+      // Allocate and validate the QuickJS deferred promise BEFORE incrementing counters or
+      // dispatching side-effecting host tool calls so QuickJS OOM never fires host side effects.
+      const deferred = newCheckedPromise();
+      if (!deferred) {
+        return ctx.undefined;
+      }
       totalToolCalls += 1;
-      const deferred = ctx.newPromise();
       pendingDeferreds.add(deferred);
       const settleReject = (err: unknown): void => {
         const msg = err instanceof Error ? err.message : String(err);
-        try {
-          const eh = ctx.newError(msg.slice(0, CODEMODE_MAX_ERROR_CHARS));
+        const eh = newSafeError(msg.slice(0, CODEMODE_MAX_ERROR_CHARS));
+        if (eh) {
           try {
             deferred.reject(eh);
+          } catch {
+            try { deferred.dispose(); } catch { /* disposed or OOM */ }
           } finally {
             eh.dispose();
           }
+          return;
+        }
+        try {
+          deferred.reject(ctx.undefined);
         } catch {
-          try {
-            deferred.reject(ctx.undefined);
-          } catch {
-            try { deferred.dispose(); } catch { /* disposed or OOM */ }
-          }
+          try { deferred.dispose(); } catch { /* disposed or OOM */ }
         }
       };
       const p = Promise.resolve()
@@ -1223,7 +1381,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
         checkStopped();
       }
 
-      if (timedOut || aborted) {
+      if (hostOom || timedOut || aborted) {
         return makeStoppedResult();
       }
 
@@ -1296,18 +1454,37 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
         storeUpdates,
       };
     } finally {
-      try { resultHandle.dispose(); } catch { /* ignore */ }
+      if (!wasmFault) {
+        try { resultHandle.dispose(); } catch { /* ignore */ }
+      }
     }
+  } catch (err) {
+    wasmFault = true;
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      consoleLines,
+      textOutputs,
+      images,
+      storeUpdates: Object.create(null) as Record<string, unknown>,
+      error: hostOom || /out of bounds|memory/i.test(msg)
+        ? 'codemode execution failed: out of memory'
+        : msg.slice(0, CODEMODE_MAX_ERROR_CHARS),
+    };
   } finally {
     disposed = true;
-    for (const def of [...pendingDeferreds]) {
-      try { def.dispose(); } catch { /* ignore */ }
+    if (!wasmFault) {
+      for (const def of [...pendingDeferreds]) {
+        try { def.dispose(); } catch { /* ignore */ }
+      }
+      pendingDeferreds.clear();
+      try { if (intrinsicIsArrayHandle?.alive) intrinsicIsArrayHandle.dispose(); } catch { /* ignore */ }
+      try { if (intrinsicPromiseThenHandle?.alive) intrinsicPromiseThenHandle.dispose(); } catch { /* ignore */ }
+      try { ctx.dispose(); } catch { /* ignore */ }
+      try { runtime.dispose(); } catch { /* ignore */ }
+    } else {
+      pendingDeferreds.clear();
     }
-    pendingDeferreds.clear();
-    try { if (intrinsicIsArrayHandle?.alive) intrinsicIsArrayHandle.dispose(); } catch { /* ignore */ }
-    try { if (intrinsicPromiseThenHandle?.alive) intrinsicPromiseThenHandle.dispose(); } catch { /* ignore */ }
-    try { ctx.dispose(); } catch { /* ignore */ }
-    try { runtime.dispose(); } catch { /* ignore */ }
   }
 }
 

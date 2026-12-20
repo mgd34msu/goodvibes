@@ -70,4 +70,38 @@ describe('tracker-linear', () => {
     await expect(rpcs.get('linear.issues.update')!({ id: 'i1', title: 'Unattr' })).rejects.toThrow(/unattributed/i);
     expect(mutations).toBe(1);
   });
+
+  test('passes full untruncated issue summaries (>40,000 chars) to taintLedger.recordRead without pre-truncating at 32 KiB', async () => {
+    const taintReads: Array<{ sessionId: string; surface: string; origin: string; text: string }> = [];
+    const padding = 'z'.repeat(2_000);
+    const tailMarker = 'TAIL_MARKER_UNTRUSTED_LINEAR_7733';
+    const manyIssues = Array.from({ length: 25 }, (_, idx) => ({
+      id: `i-${idx + 1}`,
+      identifier: `ENG-${idx + 1}`,
+      title: idx === 24 ? `${padding} ${tailMarker}` : `${padding} issue-${idx + 1}`,
+      url: `https://linear.app/eng/issue/ENG-${idx + 1}`,
+      state: { name: 'Todo' },
+    }));
+    const svc = new LinearTrackerService(
+      async () => Response.json({ data: { issues: { nodes: manyIssues } } }),
+      { LINEAR_API_KEY: 'lin_api_test_123456' },
+    );
+    const mod = createLinearTrackerModule(svc, {
+      exposure: { record: () => {} },
+      taintLedger: {
+        recordRead: (sessionId, surface, origin, text) => { taintReads.push({ sessionId, surface, origin, text }); },
+      },
+    });
+    const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+    await mod.setup({
+      registerRpc: (def) => {
+        rpcs.set(def.method, async (p) => def.handler((def.inputSchema ? def.inputSchema.parse(p) : p) as never));
+      },
+    } as ModuleContext);
+
+    await rpcs.get('linear.issues.list')!({ teamKey: 'ENG', sessionId: 'sess-large-lin' });
+    expect(taintReads).toHaveLength(1);
+    expect(taintReads[0]!.text.length).toBeGreaterThan(40_000);
+    expect(taintReads[0]!.text).toContain(tailMarker);
+  });
 });

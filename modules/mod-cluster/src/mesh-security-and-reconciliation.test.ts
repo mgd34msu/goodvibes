@@ -29,6 +29,7 @@ import {
   MAX_AUTHORITY_REVOCATION_REASON_LENGTH,
   MAX_CATCHUP_FENCING_TOKEN,
   MAX_FENCING_TOKEN,
+  MAX_FENCING_TOKEN_JUMP,
   MAX_REPLAY_SENDERS,
   MemoryClusterMesh,
   mergeConfigEntry,
@@ -64,8 +65,9 @@ function noopGate(surfaceId: string): ClusterConsumerGate {
 }
 
 describe('cluster mesh security and reconciliation invariants', () => {
-  test('fencing token bounds are unified with zero catch-up cliff and yield cannot forge unbounded jumps', async () => {
-    expect(MAX_FENCING_TOKEN).toBe(MAX_CATCHUP_FENCING_TOKEN);
+  test('fencing token bounds prevent 1-frame saturation, restrict catch-up to uninitialized standbys, and reject yield jumps', async () => {
+    expect(MAX_CATCHUP_FENCING_TOKEN).toBe(MAX_FENCING_TOKEN - MAX_FENCING_TOKEN_JUMP);
+    expect(MAX_CATCHUP_FENCING_TOKEN).toBeLessThan(MAX_FENCING_TOKEN);
     const clock = new FakeClusterClock(1_770_000_000_000);
     const surface = telegramSurface('bot-cliff');
     const sid = surfaceIdFor(surface);
@@ -86,7 +88,6 @@ describe('cluster mesh security and reconciliation invariants', () => {
       nodeA.registerGate({ id: 'g-a', surface, start: async () => {}, stop: async () => {} });
       nodeB.registerGate({ id: 'g-b', surface, start: async () => {}, stop: async () => {} });
       nodeA.start();
-      nodeB.start();
       clock.advance(10_000);
       await nodeA.waitUntilSettled();
       expect(nodeA.holdsSurface(sid)).toBe(true);
@@ -103,7 +104,7 @@ describe('cluster mesh security and reconciliation invariants', () => {
       });
       expect(nodeA.fencingTokenOf(sid)).toBe(beforeYield);
 
-      // Legitimate holding catch-up at MAX_FENCING_TOKEN clamps at MAX_FENCING_TOKEN (never MAX + 1)
+      // Forged holding announce at MAX_FENCING_TOKEN or > MAX_FENCING_TOKEN_JUMP while holding MUST be rejected
       nodeA.handleMessage({
         type: 'announce',
         nodeId: 'node-z',
@@ -113,16 +114,21 @@ describe('cluster mesh security and reconciliation invariants', () => {
         state: 'holding',
         fencingToken: MAX_FENCING_TOKEN,
       });
-      expect(nodeA.fencingTokenOf(sid)).toBeLessThanOrEqual(MAX_FENCING_TOKEN);
-      expect(nodeA.getFencingTokens()[sid]).toBeLessThanOrEqual(MAX_CATCHUP_FENCING_TOKEN);
+      expect(nodeA.fencingTokenOf(sid)).toBe(beforeYield);
+      expect(nodeA.getFencingTokens()[sid]).toBe(beforeYield);
 
-      // Peer sync & AdmissionBundleSchema accept MAX_FENCING_TOKEN cleanly
+      // Fresh uninitialized nodeB (not started/holding, highestSeen === 0) catches up up to MAX_CATCHUP_FENCING_TOKEN
+      nodeB.syncFencingToken(sid, MAX_CATCHUP_FENCING_TOKEN);
+      expect(nodeB.getFencingTokens()[sid]).toBe(MAX_CATCHUP_FENCING_TOKEN);
+      // Attempting to sync MAX_FENCING_TOKEN directly is rejected fail-closed
       nodeB.syncFencingToken(sid, MAX_FENCING_TOKEN);
-      expect(nodeB.getFencingTokens()[sid]).toBe(MAX_FENCING_TOKEN);
-      const parsedTokens = AdmissionBundleSchema.shape.fencingTokens.safeParse({
-        [sid]: MAX_FENCING_TOKEN,
-      });
-      expect(parsedTokens.success).toBe(true);
+      expect(nodeB.getFencingTokens()[sid]).toBe(MAX_CATCHUP_FENCING_TOKEN);
+      expect(
+        AdmissionBundleSchema.shape.fencingTokens.safeParse({ [sid]: MAX_CATCHUP_FENCING_TOKEN }).success,
+      ).toBe(true);
+      expect(
+        AdmissionBundleSchema.shape.fencingTokens.safeParse({ [sid]: MAX_FENCING_TOKEN }).success,
+      ).toBe(false);
     } finally {
       await nodeA.stop();
       await nodeB.stop();
@@ -250,7 +256,7 @@ describe('cluster mesh security and reconciliation invariants', () => {
       localAgreementPrivatePem: keysA.agreementPrivatePem,
     });
     expect(memberInjectRes.ok).toBe(false);
-    expect(memberInjectRes.reason).toMatch(/Illegal parentKey injection/i);
+    expect(memberInjectRes.reason).toMatch(/Malformed entry|Illegal parentKey injection/i);
 
     // Lower-revision non-lifecycle entry cannot inject a new parentKey onto higher-revision entry
     const lowerRevInjectDelta = buildSignedAuthorityDelta({

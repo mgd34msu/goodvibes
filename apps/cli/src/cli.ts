@@ -1,6 +1,6 @@
-import { readFileSync, rmSync } from 'node:fs';
+import { readFileSync, realpathSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface, emitKeypressEvents } from 'node:readline';
 import { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
@@ -101,7 +101,7 @@ import {
   type NativeIntakeStatusReport,
 } from './intake-journal.ts';
 import { handlePluginSubcommand } from './plugin-command.ts';
-import { CliMultiHostController } from './cli-hosts.ts';
+import { CliMultiHostController, createSwitchableGoodVibesClient } from './cli-hosts.ts';
 import {
   buildSshSpawnArgv,
   buildSshToolShimRemoteCommand,
@@ -489,7 +489,12 @@ export async function runCli(options: CliRunOptions): Promise<number> {
   }
 
   if (parsed.command === 'service') {
-    return handleServiceSubcommand(parsed.subArgs, cwd, out, errOut);
+    return handleServiceSubcommand(parsed.subArgs, cwd, out, errOut, {
+      yes: parsed.yes,
+      isTty: options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
+      stdin: options.stdin,
+      output: parsed.output,
+    });
   }
 
   if (parsed.command === 'plugin') {
@@ -600,6 +605,38 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     return 0;
   }
 
+  // Reject --port / --hostname outside server-hosting commands (`daemon`, `web`, `relay`) and offline
+  // intake inspection (`--intake-status`, `--intake-cancel`) so callers cannot silently corrupt live
+  // intake endpoint resolution while `bootstrapDaemonConnection` ignores `--port`.
+  const allowsPortOrHostFlag =
+    parsed.command === 'daemon'
+    || parsed.command === 'web'
+    || parsed.command === 'relay'
+    || (parsed.command === 'run' && Boolean(parsed.intakeStatus || parsed.intakeCancel));
+  if ((parsed.port !== undefined || parsed.hostname !== undefined) && !allowsPortOrHostFlag) {
+    return emitUsageError(
+      '--port and --hostname are only valid with `goodvibes daemon`, `goodvibes web`, `goodvibes relay`, or offline `--intake-status`/`--intake-cancel`.',
+      parsed.output,
+      out,
+      errOut,
+    );
+  }
+
+  // Reject `-c / --config` overrides on subcommands that do not execute a session (prevents silent no-op).
+  const isSessionCommand =
+    parsed.command === 'tui'
+    || parsed.command === 'run'
+    || parsed.command === 'acp'
+    || (parsed.command === 'sessions' && parsed.subArgs[0] === 'resume');
+  if ((parsed.configOverrides?.length ?? 0) > 0 && !isSessionCommand) {
+    return emitUsageError(
+      `-c / --config is not supported for \`goodvibes ${parsed.command}\` (only interactive TUI, \`run\`, and \`acp\`).`,
+      parsed.output,
+      out,
+      errOut,
+    );
+  }
+
   // Non-TTY refusal for interactive TUI BEFORE starting any daemon (requires BOTH stdin and stdout TTY)
   if (parsed.command === 'tui') {
     const tty = options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
@@ -634,6 +671,54 @@ export async function runCli(options: CliRunOptions): Promise<number> {
   } = intakePrep;
 
   if (parsed.command === 'import-v3') {
+    const validateImportV3SourceDir = (rawSourceDir: string | undefined): string | undefined => {
+      if (!rawSourceDir) return undefined;
+      const resolvedSource = resolve(cwd, rawSourceDir);
+      let realSource = resolvedSource;
+      try { realSource = realpathSync(resolvedSource); } catch { /* may not exist yet */ }
+      const homeResolved = resolve(homedir());
+      let homeReal = homeResolved;
+      try { homeReal = realpathSync(homeResolved); } catch { /* ignore */ }
+      const activeDataDirs = new Set<string>([resolve(dataDir)]);
+      const envHome = process.env['GOODVIBES_HOME']?.trim();
+      if (envHome) activeDataDirs.add(resolve(envHome));
+      for (const d of [...activeDataDirs]) {
+        try { activeDataDirs.add(realpathSync(d)); } catch { /* ignore */ }
+      }
+      const isEqualOrInside = (base: string, target: string): boolean => {
+        const b = base.length > 1 ? base.replace(/[\\/]+$/, '') : base;
+        const t = target.length > 1 ? target.replace(/[\\/]+$/, '') : target;
+        return t === b || t.startsWith(`${b}${sep}`);
+      };
+      for (const candidate of [resolvedSource, realSource]) {
+        const norm = candidate.length > 1 ? candidate.replace(/[\\/]+$/, '') : candidate;
+        for (const activeDir of activeDataDirs) {
+          if (isEqualOrInside(activeDir, norm)) {
+            throw new Error(`Refused import-v3 --source "${resolvedSource}": cannot import active v4 / GOODVIBES_HOME data directory`);
+          }
+        }
+        for (const h of [homeResolved, homeReal]) {
+          const relFromHome = relative(h, norm);
+          if (relFromHome && !relFromHome.startsWith('..') && !isAbsolute(relFromHome)) {
+            const parts = relFromHome.split(/[\\/]/);
+            if (parts[0] === '.goodvibes') {
+              const secondSeg = (parts[1] ?? '').toLowerCase();
+              if (secondSeg === 'next' || (/^v\d+$/.test(secondSeg) && secondSeg !== 'v3')) {
+                throw new Error(`Refused import-v3 --source "${resolvedSource}": cannot target versioned ~/.goodvibes/${secondSeg} directory`);
+              }
+            }
+          }
+        }
+      }
+      return resolvedSource;
+    };
+    let validatedSourceDir: string | undefined;
+    try {
+      validatedSourceDir = validateImportV3SourceDir(parsed.sourceDir);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return emitUsageError(msg, parsed.output, out, errOut);
+    }
     let homeLock: HeldHomeLock;
     try {
       homeLock = acquireHomeSingleWriterLock(dataDir);
@@ -642,18 +727,18 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         ? `Cannot run import-v3 while GoodVibes daemon owns "${dataDir}": ${err.message}`
         : (err instanceof Error ? err.message : String(err));
       if (parsed.output === 'json' || parsed.output === 'stream-json') {
-        out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'error', error: msg })}\n`);
+        out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'error', error: redactLocalText(msg) })}\n`);
       } else {
-        errOut(`Error: ${stripAllAnsi(msg)}\n`);
+        errOut(`Error: ${stripAllAnsi(redactLocalText(msg))}\n`);
       }
       return 1;
     }
     let sink: EventSink | null = null;
     try {
       sink = new EventSink(join(dataDir, 'goodvibes.db'));
-      const report = importFromV3({ sourceDir: parsed.sourceDir, sink });
+      const report = importFromV3({ sourceDir: validatedSourceDir, sink });
       const archived = parsed.archiveV3
-        ? archiveLegacyV3ToSubdir(parsed.sourceDir ?? join(homedir(), '.goodvibes'), { activeDataDir: dataDir })
+        ? archiveLegacyV3ToSubdir(validatedSourceDir ?? join(homedir(), '.goodvibes'), { activeDataDir: dataDir })
         : undefined;
       out(`${JSON.stringify(archived ? { ...report, archived } : report, null, 2)}\n`);
       return 0;
@@ -820,13 +905,15 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         return undefined;
       }
     })();
-    const activeClient = new GoodVibesClient({
+    const rawClient = new GoodVibesClient({
       wsUrl,
       ...(derivedHttpBaseUrl ? { httpBaseUrl: derivedHttpBaseUrl } : {}),
       token,
       reconnect: isLongLivedClient,
       compact: true,
     });
+    const switchableClient = createSwitchableGoodVibesClient(rawClient);
+    const activeClient = switchableClient.client;
     client = activeClient;
     await activeClient.connect();
     const snapshot = await activeClient.call<ShellSnapshot>('shell.snapshot', {});
@@ -871,6 +958,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       sortBy: parsed.sortBy,
       timeoutMs: parsed.timeoutMs,
       readStdin: parsed.readStdin,
+      yes: parsed.yes,
       stdin: options.stdin,
       stdinText: options.stdinText,
       isTty: options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
@@ -885,15 +973,44 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     });
     if (extCode !== null) return extCode;
 
-    // Apply explicit `-c/--config` overrides (restored in `finally`), NEVER mutating global mode/effort for transient CLI flags
+    // Apply explicit `-c/--config` overrides (restored in `finally`), NEVER mutating global security-sensitive
+    // settings on a shared daemon where concurrent sessions or SIGKILL/SIGHUP would inherit/persist them.
+    const SHARED_DAEMON_RESTRICTED_CONFIG_PREFIXES = [
+      'permissions.',
+      'autonomy.',
+      'remote.',
+      'policy.',
+      'security.',
+      'sandbox.',
+      'cluster.',
+      'relay.',
+      'auth.',
+    ];
     for (const ov of parsed.configOverrides ?? []) {
+      const lowerKey = ov.key.toLowerCase();
+      if (
+        !parsed.standalone
+        && embeddedDaemon === null
+        && SHARED_DAEMON_RESTRICTED_CONFIG_PREFIXES.some((prefix) => lowerKey.startsWith(prefix))
+      ) {
+        return emitUsageError(
+          `Refused transient -c "${ov.key}" against a shared daemon: global security/permission settings can affect concurrent sessions or persist on abrupt termination. Use --standalone or session-scoped flags (--mode / --autonomy).`,
+          parsed.output,
+          out,
+          errOut,
+        );
+      }
+      let prevBaseline: { readonly exists: boolean; readonly value: unknown } | undefined;
       if (!priorConfigToRestore.has(ov.key)) {
         // Fail closed if baseline cannot be read so a transient RPC error never records
         // `{ exists: false }` and deletes pre-existing user configuration during `finally` cleanup.
         const prev = await activeClient.call<{ exists?: boolean; value: unknown }>('settings.get', { key: ov.key });
-        priorConfigToRestore.set(ov.key, { exists: Boolean(prev.exists), value: prev.value });
+        prevBaseline = { exists: Boolean(prev.exists), value: prev.value };
       }
       await activeClient.call('settings.set', { key: ov.key, value: ov.value });
+      if (prevBaseline !== undefined && !priorConfigToRestore.has(ov.key)) {
+        priorConfigToRestore.set(ov.key, prevBaseline);
+      }
     }
 
     // Handle `goodvibes acp` BEFORE project.upsert(cwd) so GUI IDEs launching from `/` don't fail
@@ -945,8 +1062,8 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     if (parsed.resumeSessionId) {
       const target = existingSessions.find((s) => s.id === parsed.resumeSessionId);
       if (!target) {
-        if (parsed.intakeRetry && !explicitResumeSessionId && resumedIntakeRecord?.sessionId === parsed.resumeSessionId) {
-          session = await client.call<SessionRecord>('session.create', {
+        if ((parsed.intakeRetry || parsed.intakeResume) && !explicitResumeSessionId && resumedIntakeRecord?.sessionId === parsed.resumeSessionId) {
+          session = await activeClient.call<SessionRecord>('session.create', {
             projectId: project.id,
             title: redactedTitle,
             ...(effectiveDriverForCreate ? { driverId: effectiveDriverForCreate } : {}),
@@ -1078,9 +1195,12 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       await activeClient.loadSessionDetail(activeSessionId).catch(() => {});
     }
     const hostController = new CliMultiHostController({
-      client: activeClient,
+      client: switchableClient.getCurrent(),
       initialWsUrl: wsUrl,
       token,
+      onClientSwapped: (nextClient) => {
+        switchableClient.swap(nextClient);
+      },
     });
     isStillOnBootstrapHost = () => hostController.isOnInitialHost();
     const switchInteractiveHost = async (
@@ -1221,6 +1341,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         readonly getSessionId: () => string;
         readonly buildContext: () => SlashCommandContext;
         readonly getApprovalShownAt?: ((approvalId: string) => number | undefined) | undefined;
+        readonly getVisibleApprovalId?: (() => string | undefined) | undefined;
       },
     ): Promise<void> => {
       const trimmed = line.trim();
@@ -1230,15 +1351,28 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       const pendingApproval = activeClient.getState().approvals.find((a) => a.sessionId === curSid);
       if (pendingApproval && (trimmed === 'y' || trimmed === 'a' || trimmed === 'w' || trimmed === 'n')) {
         const now = Date.now();
-        let shownAt = hooks.getApprovalShownAt?.(pendingApproval.id);
-        if (shownAt === undefined || shownAt <= 0) {
-          shownAt = lineApprovalFirstSeenAt.get(pendingApproval.id);
-          if (shownAt === undefined) {
-            shownAt = Math.max(pendingApproval.createdAt, 0) > 0 ? pendingApproval.createdAt : now;
-            lineApprovalFirstSeenAt.set(pendingApproval.id, shownAt);
+        if (hooks.getVisibleApprovalId) {
+          const visibleId = hooks.getVisibleApprovalId();
+          if (visibleId !== pendingApproval.id) {
+            hooks.out(
+              `Approval ${sanitizeDisplayText(pendingApproval.id)} is not currently unobstructed on screen — close overlays or resize terminal to review before resolving.\n`,
+            );
+            return;
           }
         }
-        if (now - shownAt < 600) {
+        let shownAt: number;
+        if (hooks.getApprovalShownAt) {
+          shownAt = hooks.getApprovalShownAt(pendingApproval.id) ?? 0;
+        } else {
+          const seenAt = lineApprovalFirstSeenAt.get(pendingApproval.id);
+          if (seenAt === undefined) {
+            shownAt = now;
+            lineApprovalFirstSeenAt.set(pendingApproval.id, shownAt);
+          } else {
+            shownAt = seenAt;
+          }
+        }
+        if (shownAt <= 0 || now - shownAt < 600) {
           hooks.out(`Approval ${sanitizeDisplayText(pendingApproval.id)} just appeared — review and re-enter "${trimmed}" to confirm.\n`);
           return;
         }
@@ -1441,6 +1575,8 @@ export async function runCli(options: CliRunOptions): Promise<number> {
               out: io.out,
               errOut: io.errOut,
               getSessionId: io.getSessionId,
+              getApprovalShownAt: io.getApprovalShownAt,
+              getVisibleApprovalId: io.getVisibleApprovalId,
               buildContext: () => ({
                 client: activeClient,
                 sessionId: io.getSessionId(),
@@ -1666,7 +1802,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     }
     printStatus();
     if (agentPaneOpen) {
-      const f = await client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {});
+      const f = await activeClient.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {});
       writeInline(renderAgentCockpitPane(true, f.nodes, { approvals: snapshot.approvals, theme: getEffectiveTheme() }));
     }
 
@@ -1685,7 +1821,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     const pendingPluginPrompts: ParsedPluginPromptEvent[] = [];
     const approvalShownAtById = new Map<string, number>();
     let repaintPromptFn: (() => void) | null = null;
-    const unsubInlineEvents = client.subscribeEvents((rawEnv) => {
+    const unsubInlineEvents = activeClient.subscribeEvents((rawEnv) => {
       const env = inlineDeltaDedup.process(rawEnv);
       if (!env) return;
       const pluginNotify = parsePluginNotifyEvent(env.event);
@@ -2470,6 +2606,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
             out: writeInline,
             errOut: writeInlineErr,
             getSessionId: () => activeSessionId,
+            getApprovalShownAt: (id) => approvalShownAtById.get(id),
             buildContext: buildCmdContext,
           });
           if (!inlineAccessible) safePrompt();
@@ -2507,6 +2644,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
             out: writeInline,
             errOut: writeInlineErr,
             getSessionId: () => activeSessionId,
+            getApprovalShownAt: (id) => approvalShownAtById.get(id),
             buildContext: buildCmdContext,
           });
           if (!inlineAccessible) safePrompt();
@@ -2517,24 +2655,31 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       };
 
       const resolvingApprovalIds = new Set<string>();
+      const inlineKeyPasteGuard = createPasteBurstGuard();
+      let inlineKeypressSeq = 0;
       let pendingInlineScopeConfirm: { readonly approvalId: string; readonly scope: 'session' | 'workspace'; readonly expiresAt: number } | null = null;
       // Live keypress shortcuts on interactive TTY (case-sensitive grace-windowed y/a/w/n approval, Shift+Tab w/ 2-step yolo confirm, Ctrl+K/Ctrl+P palette, Ctrl+R history, Ctrl+O/F2 fleet)
       const onKeypress = (ch: string, key?: { name?: string; shift?: boolean; ctrl?: boolean; meta?: boolean }): void => {
         if (rlClosed || modalActive || !key) return;
-        // Case-sensitive, grace-windowed single-key approval resolution when composer line is empty
-        // and no plugin prompt is awaiting input. Persistent scopes (`a`/`w`) require 2-step confirm.
+        inlineKeypressSeq += 1;
+        const myKeypressSeq = inlineKeypressSeq;
+        const now = Date.now();
+        const pasteRes = ch ? trackPasteFloodGuard(inlineKeyPasteGuard, now) : { dispatch: !inlineKeyPasteGuard.suspended, showHintNow: false };
+        // Case-sensitive, grace-windowed, paste-burst-protected single-key approval resolution when
+        // composer line is empty and no plugin prompt is awaiting input. Persistent scopes (`a`/`w`) require 2-step confirm.
         const pendingApproval = activeClient.getState().approvals.find(
           (a) => a.sessionId === activeSessionId && !resolvingApprovalIds.has(a.id),
         );
         if (pendingApproval && !approvalShownAtById.has(pendingApproval.id)) {
-          approvalShownAtById.set(pendingApproval.id, Date.now());
+          approvalShownAtById.set(pendingApproval.id, now);
         }
         const exactCh = ch || '';
         const shownAt = pendingApproval ? (approvalShownAtById.get(pendingApproval.id) ?? 0) : 0;
-        const graceElapsed = shownAt > 0 && Date.now() - shownAt >= 600;
+        const graceElapsed = shownAt > 0 && now - shownAt >= 600;
         if (
           pendingApproval
           && graceElapsed
+          && pasteRes.dispatch
           && pendingPluginPrompts.length === 0
           && !key.ctrl
           && !key.meta
@@ -2542,41 +2687,57 @@ export async function runCli(options: CliRunOptions): Promise<number> {
           && (rl.line === '' || rl.line === exactCh)
           && (exactCh === 'y' || exactCh === 'a' || exactCh === 'w' || exactCh === 'n')
         ) {
-          if (exactCh === 'a' || exactCh === 'w') {
-            const targetScope: 'session' | 'workspace' = exactCh === 'a' ? 'session' : 'workspace';
-            const confirmed =
-              pendingInlineScopeConfirm !== null
-              && pendingInlineScopeConfirm.approvalId === pendingApproval.id
-              && pendingInlineScopeConfirm.scope === targetScope
-              && Date.now() <= pendingInlineScopeConfirm.expiresAt;
-            if (!confirmed) {
-              pendingInlineScopeConfirm = {
-                approvalId: pendingApproval.id,
-                scope: targetScope,
-                expiresAt: Date.now() + 5_000,
-              };
-              rl.write(null, { ctrl: true, name: 'u' });
-              writeInline(`\nPress "${exactCh}" again within 5s to confirm persistent ${targetScope} approval for "${sanitizeDisplayText(pendingApproval.toolName)}" (n to deny).\n`);
-              safePrompt();
+          // Defer resolution to a microtask so synchronous multi-character paste chunks starting with
+          // `y`/`a`/`w`/`n` advance `inlineKeypressSeq` / `rl.line` / `inlineKeyPasteGuard` and cancel it.
+          const candidateApproval = pendingApproval;
+          queueMicrotask(() => {
+            if (
+              rlClosed
+              || modalActive
+              || inlineKeypressSeq !== myKeypressSeq
+              || inlineKeyPasteGuard.suspended
+              || (rl.line !== '' && rl.line !== exactCh)
+              || resolvingApprovalIds.has(candidateApproval.id)
+              || activeClient.getState().approvals.every((a) => a.id !== candidateApproval.id || a.sessionId !== activeSessionId)
+            ) {
               return;
             }
-          }
-          pendingInlineScopeConfirm = null;
-          resolvingApprovalIds.add(pendingApproval.id);
-          rl.write(null, { ctrl: true, name: 'u' });
-          void activeClient.call('approval.resolve', {
-            approvalId: pendingApproval.id,
-            approved: exactCh !== 'n',
-            ...(exactCh === 'a' ? { scope: 'session' } : exactCh === 'w' ? { scope: 'workspace' } : { scope: 'once' }),
-          }).then(() => {
-            writeInline(`\nResolved approval ${pendingApproval.id} (${exactCh === 'n' ? 'denied' : 'approved'}).\n`);
-            safePrompt();
-          }).catch((err) => {
-            writeInlineErr(`\nApproval error: ${err instanceof Error ? err.message : String(err)}\n`);
-            safePrompt();
-          }).finally(() => {
-            resolvingApprovalIds.delete(pendingApproval.id);
-            approvalShownAtById.delete(pendingApproval.id);
+            if (exactCh === 'a' || exactCh === 'w') {
+              const targetScope: 'session' | 'workspace' = exactCh === 'a' ? 'session' : 'workspace';
+              const confirmed =
+                pendingInlineScopeConfirm !== null
+                && pendingInlineScopeConfirm.approvalId === candidateApproval.id
+                && pendingInlineScopeConfirm.scope === targetScope
+                && Date.now() <= pendingInlineScopeConfirm.expiresAt;
+              if (!confirmed) {
+                pendingInlineScopeConfirm = {
+                  approvalId: candidateApproval.id,
+                  scope: targetScope,
+                  expiresAt: Date.now() + 5_000,
+                };
+                rl.write(null, { ctrl: true, name: 'u' });
+                writeInline(`\nPress "${exactCh}" again within 5s to confirm persistent ${targetScope} approval for "${sanitizeDisplayText(candidateApproval.toolName)}" (n to deny).\n`);
+                safePrompt();
+                return;
+              }
+            }
+            pendingInlineScopeConfirm = null;
+            resolvingApprovalIds.add(candidateApproval.id);
+            rl.write(null, { ctrl: true, name: 'u' });
+            void activeClient.call('approval.resolve', {
+              approvalId: candidateApproval.id,
+              approved: exactCh !== 'n',
+              ...(exactCh === 'a' ? { scope: 'session' } : exactCh === 'w' ? { scope: 'workspace' } : { scope: 'once' }),
+            }).then(() => {
+              writeInline(`\nResolved approval ${candidateApproval.id} (${exactCh === 'n' ? 'denied' : 'approved'}).\n`);
+              safePrompt();
+            }).catch((err) => {
+              writeInlineErr(`\nApproval error: ${err instanceof Error ? err.message : String(err)}\n`);
+              safePrompt();
+            }).finally(() => {
+              resolvingApprovalIds.delete(candidateApproval.id);
+              approvalShownAtById.delete(candidateApproval.id);
+            });
           });
           return;
         }
@@ -2687,10 +2848,12 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         }
       };
       const onSigterm = (): void => { rl.close(); };
+      const onSighup = (): void => { rl.close(); };
 
       rl.on('SIGINT', onSigint);
       process.on('SIGINT', onSigint);
       process.on('SIGTERM', onSigterm);
+      process.on('SIGHUP', onSighup);
 
       const processTuiLine = async (line: string): Promise<void> => {
         if (pendingPluginPrompts.length > 0) {
@@ -2744,6 +2907,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         rl.off('SIGINT', onSigint);
         process.off('SIGINT', onSigint);
         process.off('SIGTERM', onSigterm);
+        process.off('SIGHUP', onSighup);
         try { saveCliHistory(dataDir, liveHistory, slashMap); } catch { /* ignore history write errors */ }
         resolveLoop();
       };
@@ -2894,11 +3058,15 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       }
       client.disconnect();
     }
-    if (embeddedDaemon) await embeddedDaemon.stop();
-    if (ephemeralStandaloneDir) rmSync(ephemeralStandaloneDir, { recursive: true, force: true });
+    try {
+      if (embeddedDaemon) await embeddedDaemon.stop();
+    } finally {
+      if (ephemeralStandaloneDir) rmSync(ephemeralStandaloneDir, { recursive: true, force: true });
+    }
   }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const msg = redactLocalText(rawMsg);
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
       out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'error', error: msg })}\n`);
     } else {

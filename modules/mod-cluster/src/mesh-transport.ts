@@ -13,6 +13,7 @@ export {
   DEFAULT_PRE_AUTH_TIMEOUT_MS,
   MAX_INBOUND_SOCKETS,
   MAX_KEY_EPOCH_JUMP,
+  MAX_PEER_WRITE_BUFFER_BYTES,
   MAX_REVISION_JUMP,
   MAX_UNAUTHENTICATED_INBOUND_PER_IP,
   MAX_UNAUTHENTICATED_INBOUND_SOCKETS,
@@ -38,6 +39,8 @@ export {
 } from './mesh-types.ts';
 
 export {
+  computeActiveAudienceDigest,
+  computeRevokedMembersDigest,
   parseValidConfigReplicaEntry,
   parseValidHeldConfigEdit,
 } from './mesh-framing.ts';

@@ -164,9 +164,9 @@ export function AutomationView(props: {
     } catch (err) {
       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
     } finally {
-      if (lockKey && busyActionRef.current === lockKey) {
+      if (lockKey && isCurrentHost(reqClient, reqHostGen) && busyActionRef.current === lockKey) {
         busyActionRef.current = null;
-        if (mountedRef.current) setBusyAction(null);
+        setBusyAction(null);
       }
     }
   };

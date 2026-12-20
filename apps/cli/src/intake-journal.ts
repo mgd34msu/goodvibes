@@ -737,11 +737,12 @@ export class NativeConversationIntakeJournal {
         );
       }
 
-      const full: NativeIntakeJournalRecord = {
+      const candidate: NativeIntakeJournalRecord = {
         ...record,
         binding,
         updatedAt: new Date().toISOString(),
       };
+      const full = validateJournalRecord(candidate);
       if (idx >= 0) data.records[idx] = full;
       else data.records.push(full);
       this.persist(data);

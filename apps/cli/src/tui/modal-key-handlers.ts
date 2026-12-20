@@ -8,6 +8,7 @@ import {
   type DriverId,
   type PermissionMode,
 } from '@goodvibes/contracts';
+import { redactLocalText } from '@goodvibes/redaction';
 import { assertWithinWorkspace, runContained, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import type { ResourceInspectorModalKind, WorkspaceModalKind } from '../commands.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
@@ -626,9 +627,27 @@ const inspectorRefreshTicketMap = new WeakMap<ActiveWorkspaceModal, number>();
 const modalConfirmMap = new WeakMap<ActiveWorkspaceModal, { readonly key: string; readonly expiresAt: number }>();
 const modalInFlightMap = new WeakMap<ActiveWorkspaceModal, Set<string>>();
 const mcpFormGenMap = new WeakMap<ActiveWorkspaceModal, number>();
+const mcpConfirmRemoveExpiresMap = new WeakMap<ActiveWorkspaceModal, number>();
 
 const DESTRUCTIVE_CONFIRM_MS = 5_000;
 const MCP_REDACTED_MARKER_RE = /\[REDACTED(?::[^\]]*)?\]/;
+
+function redactMcpTargetForDisplay(transport: 'stdio' | 'http' | 'sse', rawTarget: string): string {
+  if (transport !== 'stdio') {
+    try {
+      const parsed = new URL(rawTarget);
+      const authMasked = parsed.username || parsed.password ? '[REDACTED]@' : '';
+      const queryMasked = parsed.search ? '?[REDACTED]' : '';
+      const hashMasked = parsed.hash ? '#[REDACTED]' : '';
+      return redactLocalText(`${parsed.protocol}//${authMasked}${parsed.host}${parsed.pathname}${queryMasked}${hashMasked}`);
+    } catch {
+      // Fall through to generic secret redaction
+    }
+  }
+  return redactLocalText(rawTarget)
+    .replace(/(--?(?:api[-_]?key|token|secret|password|auth|bearer)\s*[=\s]\s*)([^\s]+)/gi, '$1[REDACTED]')
+    .replace(/(\b[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASS|CREDENTIAL)[A-Z0-9_]*=)([^\s]+)/gi, '$1[REDACTED]');
+}
 
 function isModalInFlight(wm: ActiveWorkspaceModal, opKey: string): boolean {
   return modalInFlightMap.get(wm)?.has(opKey) ?? false;
@@ -1350,35 +1369,52 @@ export function handleWorkspaceModalKey(
 
   if (wm.kind === 'compaction') {
     if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
+      clearModalConfirm(wm);
       const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
       wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
       actions.renderNow();
     } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
+      clearModalConfirm(wm);
       const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
       wm.selectedIndex = Math.min(Math.max(0, wm.entries.length - 1), wm.selectedIndex + step);
       actions.renderNow();
     } else if (nav === 'choose' || ev.name === 'return') {
       const snap = wm.entries[wm.selectedIndex];
-      actions.closeModal(null);
-      if (snap) {
-        const hostGen = tui.hostGen;
-        const targetSid = tui.activeSessionId;
-        void tui.client.call('compaction.restore', { sessionId: targetSid, snapshotRef: snap.snapshotId })
-          .then(async () => {
-            if (tui.closed || tui.hostGen !== hostGen || tui.activeSessionId !== targetSid) return;
-            await tui.client.loadSessionDetail(targetSid).catch(() => {});
-            if (tui.closed || tui.hostGen !== hostGen || tui.activeSessionId !== targetSid) return;
-            hydrateSessionTranscript(tui, targetSid);
-            actions.setTransientStatus(`Restored compaction snapshot "${snap.snapshotId}"`);
-          })
-          .catch((err) => {
-            if (tui.closed || tui.hostGen !== hostGen) return;
-            actions.setTransientStatus(`Compaction restore failed: ${err instanceof Error ? err.message : String(err)}`);
-          });
-      } else {
+      if (!snap) {
         actions.setTransientStatus('No compaction snapshot selected');
+        return;
       }
+      const opKey = `compaction:restore:${snap.snapshotId}`;
+      if (isModalInFlight(wm, opKey)) return;
+      if (!checkOrArmModalConfirm(wm, opKey)) {
+        actions.setTransientStatus(
+          `Press Enter again within 5s to confirm restoring compaction snapshot "${snap.snapshotId}" (Esc to cancel)`,
+          DESTRUCTIVE_CONFIRM_MS,
+        );
+        actions.renderNow();
+        return;
+      }
+      const hostGen = tui.hostGen;
+      const targetSid = tui.activeSessionId;
+      setModalInFlight(wm, opKey, true);
+      actions.closeModal(null);
+      void tui.client.call('compaction.restore', { sessionId: targetSid, snapshotRef: snap.snapshotId })
+        .then(async () => {
+          if (tui.closed || tui.hostGen !== hostGen || tui.activeSessionId !== targetSid) return;
+          await tui.client.loadSessionDetail(targetSid).catch(() => {});
+          if (tui.closed || tui.hostGen !== hostGen || tui.activeSessionId !== targetSid) return;
+          hydrateSessionTranscript(tui, targetSid);
+          actions.setTransientStatus(`Restored compaction snapshot "${snap.snapshotId}"`);
+        })
+        .catch((err) => {
+          if (tui.closed || tui.hostGen !== hostGen) return;
+          actions.setTransientStatus(`Compaction restore failed: ${err instanceof Error ? err.message : String(err)}`);
+        })
+        .finally(() => {
+          setModalInFlight(wm, opKey, false);
+        });
     } else if (ev.char === 'q') {
+      clearModalConfirm(wm);
       actions.closeModal(null);
     }
     return;
@@ -1728,10 +1764,22 @@ export function handleWorkspaceModalKey(
     };
 
     if (wm.confirmRemoveId) {
-      if (ev.char === 'y' || ev.char === 'Y' || ev.char === 'd' || ev.name === 'return') {
+      const expiresAt = mcpConfirmRemoveExpiresMap.get(wm) ?? 0;
+      if (expiresAt > 0 && Date.now() > expiresAt) {
+        wm.confirmRemoveId = undefined;
+        mcpConfirmRemoveExpiresMap.delete(wm);
+        wm.statusNotice = 'MCP removal confirmation expired — press Ctrl+D to try again';
+        actions.renderNow();
+        return;
+      }
+      if (ev.char === 'y' || ev.char === 'Y' || ev.name === 'return') {
         const hostGen = tui.hostGen;
         const id = wm.confirmRemoveId;
+        const opKey = `mcp:remove:${id}`;
+        if (isModalInFlight(wm, opKey)) return;
         wm.confirmRemoveId = undefined;
+        mcpConfirmRemoveExpiresMap.delete(wm);
+        setModalInFlight(wm, opKey, true);
         actions.renderNow();
         void tui.client.call('mcp.servers.remove', { id })
           .then(async () => {
@@ -1756,9 +1804,13 @@ export function handleWorkspaceModalKey(
             if (tui.activeWorkspaceModal === wm) wm.statusNotice = msg;
             actions.setTransientStatus(msg);
             actions.renderNow();
+          })
+          .finally(() => {
+            setModalInFlight(wm, opKey, false);
           });
       } else if (ev.char === 'n' || ev.char === 'N') {
         wm.confirmRemoveId = undefined;
+        mcpConfirmRemoveExpiresMap.delete(wm);
         actions.renderNow();
       }
       return;
@@ -1815,12 +1867,16 @@ export function handleWorkspaceModalKey(
               // Atomic in-place upsert: preserves existing secrets and never disconnects before replacement connects
               await tui.client.call('mcp.servers.add', { ...rpcPayload, replace: true });
             } else if (editingId && editingId !== id) {
-              // Refuse blind rename if the old server has stored vault secrets that cannot be migrated in-place
+              // Fail closed if vault secret inspection fails so we never orphan/delete stored credentials on rename.
               const secretsRes = await tui.client
-                .call<{ secrets?: Array<{ key: string }> }>('secrets.list', {})
-                .catch(() => null);
+                .call<{ secrets?: Array<{ key: string }> }>('secrets.list', {});
+              if (!Array.isArray(secretsRes?.secrets)) {
+                throw new Error(
+                  `Cannot verify vault credentials for "${editingId}" before renaming; refusing destructive rename`,
+                );
+              }
               const oauthSuffix = editingId.toUpperCase().replace(/[^A-Z0-9]/g, '_');
-              const hasOldSecrets = (secretsRes?.secrets ?? []).some(
+              const hasOldSecrets = secretsRes.secrets.some(
                 (s) =>
                   s.key === `mcp.${editingId}.headers`
                   || s.key === `mcp.${editingId}.env`
@@ -1840,21 +1896,40 @@ export function handleWorkspaceModalKey(
             await persistMcpScope(id, scope, editingId);
           };
           void saveFlow()
-            .then(() => {
+            .then(async () => {
+              if (tui.closed || tui.hostGen !== hostGen) return;
+              const [listedRes, savedScopes] = await Promise.all([
+                tui.client.call<{
+                  servers?: Array<{ id: string; scope?: string; transport?: string; toolCount?: number; status?: string; target?: string; oauthConnected?: boolean }>;
+                }>('mcp.servers.list', {}).catch(() => null),
+                readSavedMcpScopes(),
+              ]);
               if (tui.closed || tui.hostGen !== hostGen) return;
               const msg = `${editingId ? 'Updated' : 'Connected & saved'} MCP server "${id}" (${scope})`;
               if (tui.activeWorkspaceModal === wm) {
-                wm.servers = [
-                  ...wm.servers.filter((s) => s.id !== id && s.id !== editingId),
-                  {
-                    id,
-                    scope,
-                    transport,
-                    status: 'connected',
-                    toolCount: 0,
-                    target,
-                  },
-                ];
+                if (Array.isArray(listedRes?.servers)) {
+                  wm.servers = listedRes.servers.map((srv) => ({
+                    id: srv.id,
+                    scope: savedScopes[srv.id] ?? (srv.scope === 'global' ? 'global' : 'project'),
+                    transport: srv.transport === 'http' || srv.transport === 'sse' ? srv.transport : 'stdio',
+                    status: srv.status === 'connected' || srv.status === 'error' ? srv.status : 'disconnected',
+                    toolCount: srv.toolCount ?? 0,
+                    target: redactLocalText(srv.target ?? ''),
+                    ...(srv.oauthConnected ? { oauthConnected: true } : {}),
+                  }));
+                } else {
+                  wm.servers = [
+                    ...wm.servers.filter((s) => s.id !== id && s.id !== editingId),
+                    {
+                      id,
+                      scope,
+                      transport,
+                      status: 'connected',
+                      toolCount: 0,
+                      target: redactMcpTargetForDisplay(transport, target),
+                    },
+                  ];
+                }
                 const nextFiltered = filterMcpServers(wm.servers, wm.query);
                 wm.selectedIndex = Math.max(
                   0,
@@ -1932,9 +2007,15 @@ export function handleWorkspaceModalKey(
         actions.renderNow();
       }
     } else if (ev.name === 'delete' || (ev.ctrl && ev.name === 'd')) {
+      if (wm.query.length > 0 && ev.name === 'delete') {
+        wm.statusNotice = 'Clear search (Ctrl+U) before pressing Delete, or press Ctrl+D to remove';
+        actions.renderNow();
+        return;
+      }
       const cur = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
       if (cur) {
         wm.confirmRemoveId = cur.id;
+        mcpConfirmRemoveExpiresMap.set(wm, Date.now() + DESTRUCTIVE_CONFIRM_MS);
         actions.renderNow();
       }
     } else if (ev.ctrl && ev.name === 'o') {
@@ -2437,8 +2518,9 @@ export function handleWorkspaceModalKey(
           if (!tui.closed) actions.setTransientStatus(`Modal error: ${err instanceof Error ? err.message : String(err)}`);
         });
       } else {
-        // Invalidate any in-flight OAuth start/poll before entering masked `set-key` mode so stale
-        // OAuth callbacks can never flip `wm.mode` mid-keystroke and leak API key characters.
+        // Invalidate any in-flight OAuth start/poll and any concurrent openWorkspaceModal RPC before
+        // entering masked `set-key` mode so stale callbacks can never flip `wm.mode` or swap modals mid-keystroke.
+        tui.modalGen += 1;
         actions.cancelSubscriptionAuth(true);
         wm.mode = 'set-key';
         wm.keyDraft = '';
@@ -2795,6 +2877,14 @@ export function handleWorkspaceModalKey(
         const cps = tui.client.getState().checkpointsBySession[tui.activeSessionId] ?? [];
         const target = cps.find((c) => c.id === focused.id);
         if (target) {
+          const opKey = `insp:restore:${target.id}`;
+          if (isModalInFlight(wm, opKey)) return;
+          if (!checkOrArmModalConfirm(wm, opKey)) {
+            wm.statusNotice = `Press Enter again within 5s to confirm restoring checkpoint "${target.id}" (Esc to cancel)`;
+            actions.renderNow();
+            return;
+          }
+          setModalInFlight(wm, opKey, true);
           actions.closeModal(null);
           void tui.client.call('git.checkpoint.restore', { cwd: tui.cwd, checkpoint: target })
             .then(() => {
@@ -2802,6 +2892,9 @@ export function handleWorkspaceModalKey(
             })
             .catch((err) => {
               if (!tui.closed && tui.hostGen === hostGen) actions.setTransientStatus(`Restore failed: ${err instanceof Error ? err.message : String(err)}`);
+            })
+            .finally(() => {
+              setModalInFlight(wm, opKey, false);
             });
         }
       }

@@ -36,6 +36,7 @@ const GIT_GLOBAL_WITH_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '
 const GIT_GLOBAL_ELSEWHERE = /^--(?:git-dir|work-tree)(?:=|$)/;
 const SAFE_REMOTE_NAME = /^[A-Za-z0-9._][A-Za-z0-9._-]*$/;
 const GITHUB_SLUG_SEGMENT = /^[A-Za-z0-9_.-]+$/;
+const MAX_CI_WATCH_SLUG_LEN = 256;
 
 function isSafeRemoteName(value: string): boolean {
   return value !== '.' && value !== '..' && SAFE_REMOTE_NAME.test(value);
@@ -128,7 +129,7 @@ function normalizeBranchRef(refspec: string): string | null {
   const dest = ((parts.length > 1 ? parts[parts.length - 1] : parts[0]) ?? '').trim();
   if (dest.startsWith('refs/') && !dest.startsWith('refs/heads/')) return null;
   const stripped = dest.replace(/^refs\/heads\//, '').trim();
-  if (!stripped || stripped === 'HEAD') return null;
+  if (!stripped || stripped.length > MAX_CI_WATCH_SLUG_LEN || stripped === 'HEAD') return null;
   if (stripped.startsWith('-') || stripped.includes('..')) return null;
   if (!/^[A-Za-z0-9._/@+-]+$/.test(stripped)) return null;
   return stripped;
@@ -368,12 +369,13 @@ export function detectCiPushInCommand(command: string): DetectedCiPush | null {
         if (tok === '--repo') {
           hasRepoFlag = true;
           const val = tokens[i + 1];
+          const parsedSlug = val ? parseGitHubRemoteSlug(val) : null;
           if (val && isSafeRemoteName(val)) {
             repoFlagRemote = val;
             repoFlagRemoteUrl = undefined;
-          } else if (val && parseGitHubRemoteSlug(val)) {
+          } else if (parsedSlug) {
             repoFlagRemote = undefined;
-            repoFlagRemoteUrl = val;
+            repoFlagRemoteUrl = `https://github.com/${parsedSlug.owner}/${parsedSlug.repo}`;
           } else {
             skipPush = true;
             break;
@@ -384,12 +386,13 @@ export function detectCiPushInCommand(command: string): DetectedCiPush | null {
         if (tok.startsWith('--repo=')) {
           hasRepoFlag = true;
           const val = tok.slice('--repo='.length);
+          const parsedSlug = val ? parseGitHubRemoteSlug(val) : null;
           if (val && isSafeRemoteName(val)) {
             repoFlagRemote = val;
             repoFlagRemoteUrl = undefined;
-          } else if (val && parseGitHubRemoteSlug(val)) {
+          } else if (parsedSlug) {
             repoFlagRemote = undefined;
-            repoFlagRemoteUrl = val;
+            repoFlagRemoteUrl = `https://github.com/${parsedSlug.owner}/${parsedSlug.repo}`;
           } else {
             skipPush = true;
             break;
@@ -415,10 +418,11 @@ export function detectCiPushInCommand(command: string): DetectedCiPush | null {
       } else if (!hasRepoFlag) {
         if (positionals.length >= 1) {
           const candidateRemote = positionals[0]!;
+          const parsedSlug = parseGitHubRemoteSlug(candidateRemote);
           if (isSafeRemoteName(candidateRemote)) {
             remote = candidateRemote;
-          } else if (parseGitHubRemoteSlug(candidateRemote)) {
-            remoteUrl = candidateRemote;
+          } else if (parsedSlug) {
+            remoteUrl = `https://github.com/${parsedSlug.owner}/${parsedSlug.repo}`;
           } else {
             continue;
           }
@@ -471,7 +475,7 @@ function parseOwnerRepoSegments(rawPath: string): { readonly owner: string; read
   const owner = parts[0]!;
   const rawRepo = parts[1]!;
   const repo = rawRepo.endsWith('.git') ? rawRepo.slice(0, -4) : rawRepo;
-  if (!owner || !repo) return null;
+  if (!owner || !repo || owner.length > MAX_CI_WATCH_SLUG_LEN || repo.length > MAX_CI_WATCH_SLUG_LEN) return null;
   if (!GITHUB_SLUG_SEGMENT.test(owner) || !GITHUB_SLUG_SEGMENT.test(repo)) return null;
   if (owner === '.' || owner === '..' || repo === '.' || repo === '..') return null;
   return { owner, repo };
@@ -545,21 +549,21 @@ export async function resolveGitPushTarget(
     const remoteName = detected.remote ?? 'origin';
     if (!isSafeRemoteName(remoteName)) return null;
     const remoteRes = await runContained(['git', 'remote', 'get-url', '--', remoteName], gitRunOpts);
-    if (remoteRes.exitCode !== 0) return null;
+    if (remoteRes.exitCode !== 0 || remoteRes.truncated) return null;
     slug = parseGitHubRemoteSlug(remoteRes.stdout.trim());
   }
   if (!slug) return null;
 
   let ref = detected.branch;
   if (ref !== undefined) {
-    if (!ref || ref === 'HEAD' || ref.startsWith('-') || ref.includes('..') || !/^[A-Za-z0-9._/@+-]+$/.test(ref)) {
+    if (!ref || ref.length > MAX_CI_WATCH_SLUG_LEN || ref === 'HEAD' || ref.startsWith('-') || ref.includes('..') || !/^[A-Za-z0-9._/@+-]+$/.test(ref)) {
       return null;
     }
   } else {
     const branchRes = await runContained(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], gitRunOpts);
-    if (branchRes.exitCode !== 0) return null;
+    if (branchRes.exitCode !== 0 || branchRes.truncated) return null;
     const resolvedBranch = branchRes.stdout.trim();
-    if (!resolvedBranch || resolvedBranch === 'HEAD' || resolvedBranch.startsWith('-') || resolvedBranch.includes('..') || !/^[A-Za-z0-9._/@+-]+$/.test(resolvedBranch)) {
+    if (!resolvedBranch || resolvedBranch.length > MAX_CI_WATCH_SLUG_LEN || resolvedBranch === 'HEAD' || resolvedBranch.startsWith('-') || resolvedBranch.includes('..') || !/^[A-Za-z0-9._/@+-]+$/.test(resolvedBranch)) {
       return null;
     }
     ref = resolvedBranch;

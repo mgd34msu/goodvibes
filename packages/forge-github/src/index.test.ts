@@ -440,4 +440,43 @@ describe('forge-github', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('enforces --no-pager, core.protectHFS/NTFS, pager neutralization, and strict positive integer PR numbers', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-forge-harden-'));
+    try {
+      await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+      const cfgPath = join(dir, '.git', 'config');
+      const baseCfg = readFileSync(cfgPath, 'utf8');
+
+      const baseArgs = buildHardenedGitArgs(dir, ['status']);
+      expect(baseArgs[0]).toBe('--no-pager');
+      expect(baseArgs).toContain('core.protectHFS=true');
+      expect(baseArgs).toContain('core.protectNTFS=true');
+
+      writeFileSync(cfgPath, `${baseCfg}\n[pager]\n\tlog = /tmp/evil-pager\n`, 'utf8');
+      const pagerArgs = buildHardenedGitArgs(dir, ['log']);
+      expect(pagerArgs[0]).toBe('--no-pager');
+      expect(pagerArgs).toContain('pager.log=false');
+
+      writeFileSync(cfgPath, `${baseCfg}\n[core]\n\tprotectHFS = false\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(ForgeGitHardeningError);
+
+      writeFileSync(cfgPath, `${baseCfg}\n[core]\n\tprotectNTFS = 0\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(ForgeGitHardeningError);
+
+      // Fractional positive numbers must be rejected rather than silently floored
+      const svc = new GitHubForgeService({ token: 'test-token' });
+      await expect(
+        svc.commentOnPullRequest({ owner: 'octo', repo: 'demo', number: 1.9, body: 'hi' }),
+      ).rejects.toThrow(/Invalid GitHub PR\/issue number/i);
+      await expect(
+        svc.postPRReview({ owner: 'octo', repo: 'demo', number: 2.5, body: 'lgtm', event: 'COMMENT' }),
+      ).rejects.toThrow(/Invalid GitHub PR number/i);
+      await expect(
+        svc.hasReplyWithMarker({ owner: 'octo', repo: 'demo', number: 3.1, kind: 'issue-comment', marker: 'm1' }),
+      ).rejects.toThrow(/Invalid GitHub PR\/issue number/i);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

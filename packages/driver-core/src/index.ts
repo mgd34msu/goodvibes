@@ -42,6 +42,7 @@ export {
   getKnownBinarySearchDirs,
   isAntigravityBinaryPath,
   isHarnessPaused,
+  isPausedAntigravityArgv,
   isPausedAntigravityCommand,
   KNOWN_ACP_CANDIDATES,
   resolveHarnessBinary,

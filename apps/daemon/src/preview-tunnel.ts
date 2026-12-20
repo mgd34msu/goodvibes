@@ -35,6 +35,20 @@ export function hasPreviewTunnelScope(principal: PreviewTunnelPrincipal | null |
 }
 
 /**
+ * Determine whether a `/api/preview/tunnel` WebSocket upgrade requires WebAuthn step-up verification.
+ * Preview tunnels open a raw bidirectional TCP write socket to loopback services and must therefore
+ * enforce `remote.requireStepUpForMutations` whenever the connection arrives over a relay or
+ * `remote-unpaired` transport without an already-verified step-up context.
+ */
+export function previewTunnelRequiresStepUp(input: {
+  readonly isRelayed: boolean;
+  readonly requireStepUpForMutations: boolean;
+  readonly stepUpAlreadyVerified?: boolean | undefined;
+}): boolean {
+  return input.isRelayed && input.requireStepUpForMutations && input.stepUpAlreadyVerified !== true;
+}
+
+/**
  * Validate an incoming `/api/preview/tunnel?port=<p>` WebSocket upgrade request:
  * - Requires owner OR paired device with `'terminal:operate'` (or `'admin'`) scope (never peer links)
  * - Enforces `ManagedPolicy` `allowRemoteAccess` when non-owner or relayed

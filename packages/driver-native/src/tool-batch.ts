@@ -114,7 +114,24 @@ function foldedPathsOverlap(na: string, nb: string): boolean {
 
 /** Returns true if two paths are equal, nested inside one another, alias via symlinks/case, or cannot be proven disjoint. */
 export function pathsOverlap(a: string, b: string): boolean {
-  if (isAbsolute(a) !== isAbsolute(b)) return true;
+  const aAbs = isAbsolute(a);
+  const bAbs = isAbsolute(b);
+  if (aAbs !== bAbs) return true;
+  if (!aAbs && !bAbs) {
+    // Normalize relative path pairs against a shared synthetic absolute root deep enough
+    // that leading `..` segments never clip at filesystem root, so `.` and `..` properly
+    // overlap their relative descendants (e.g. `.` vs `src/app.ts`, `..` vs `.`).
+    const countDotDot = (p: string): number =>
+      p.split(/[\\/]+/).filter((part) => part === '..').length;
+    const depth = Math.max(countDotDot(a), countDotDot(b)) + 2;
+    let seg = '__gv_rel__';
+    while (a.includes(seg) || b.includes(seg)) seg += '_';
+    const rootPrefix = process.platform === 'win32' ? 'C:\\' : '/';
+    const syntheticRoot = `${rootPrefix}${Array.from({ length: depth }, (_, i) => `${seg}${i}`).join(sep)}`;
+    const ra = normalize(resolve(syntheticRoot, a)).toLowerCase();
+    const rb = normalize(resolve(syntheticRoot, b)).toLowerCase();
+    return foldedPathsOverlap(ra, rb);
+  }
   const ca = canonicalizeForOverlap(a);
   const cb = canonicalizeForOverlap(b);
   if (ca === null || cb === null) return true;

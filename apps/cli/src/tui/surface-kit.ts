@@ -1,5 +1,5 @@
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { createEmptyCell, type Cell, type Line, type SurfaceLayer } from './cell-grid.ts';
+import { appendZeroWidthCluster, clampTerminalDimension, createEmptyCell, sanitizeCellChar, type Cell, type Line, type SurfaceLayer } from './cell-grid.ts';
 import { DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS, type TuiThemeTokens } from './themes.ts';
 import { getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, truncateDisplay } from './width.ts';
 
@@ -172,15 +172,19 @@ export function scrollCountText(above: number, below: number): string {
 export class SurfaceCanvas {
   readonly hitTargets: SurfaceHitTarget[] = [];
   readonly lines: Line[];
+  readonly width: number;
+  readonly height: number;
   compact = false;
 
   constructor(
-    readonly width: number,
-    readonly height: number,
+    width: number,
+    height: number,
     readonly tokens: TuiThemeTokens,
   ) {
-    this.lines = Array.from({ length: Math.max(0, height) }, () =>
-      Array.from({ length: Math.max(0, width) }, () => ({ ...createEmptyCell(), chrome: true })),
+    this.width = clampTerminalDimension(width, 0, 4096, 0);
+    this.height = clampTerminalDimension(height, 0, 4096, 0);
+    this.lines = Array.from({ length: this.height }, () =>
+      Array.from({ length: this.width }, () => ({ ...createEmptyCell(), chrome: true })),
     );
   }
 
@@ -260,13 +264,11 @@ export class SurfaceCanvas {
         if (attachX >= 0 && attachX < this.width) {
           const prevCell = row[attachX];
           if (prevCell && prevCell.char !== '') {
-            const prevW = graphemeDisplayWidth(prevCell.char);
-            const merged = prevCell.char + cluster;
-            const nextW = graphemeDisplayWidth(merged);
-            if (prevW < 2 && nextW >= 2) {
+            const attached = appendZeroWidthCluster(prevCell.char, cluster, false);
+            if (attached.widened) {
               if (cx < this.width) {
                 clearOrphanWideAt(cx);
-                const updated: Cell = { ...prevCell, char: merged };
+                const updated: Cell = { ...prevCell, char: attached.char };
                 row[attachX] = updated;
                 row[cx] = { ...updated, char: '' };
                 cx += 1;
@@ -274,12 +276,15 @@ export class SurfaceCanvas {
                 row[attachX] = { ...prevCell, char: ' ' };
               }
             } else {
-              row[attachX] = { ...prevCell, char: merged };
+              row[attachX] = { ...prevCell, char: attached.char };
             }
           } else if (attachX > 0) {
             const leadCell = row[attachX - 1];
             if (leadCell && leadCell.char !== '') {
-              row[attachX - 1] = { ...leadCell, char: leadCell.char + cluster };
+              row[attachX - 1] = {
+                ...leadCell,
+                char: appendZeroWidthCluster(leadCell.char, cluster, true).char,
+              };
             }
           }
         }
@@ -291,7 +296,7 @@ export class SurfaceCanvas {
         const prev = row[cx]!;
         const nextBg = style.bg !== undefined ? style.bg : prev.bg;
         row[cx] = {
-          char: cluster,
+          char: sanitizeCellChar(cluster),
           fg: style.fg ?? this.tokens.text,
           bg: nextBg,
           bold: style.bold ?? false,
@@ -365,22 +370,30 @@ export interface ModalFrame {
 }
 
 export function modalGeometry(
-  screenW: number,
-  screenH: number,
+  screenWRaw: number,
+  screenHRaw: number,
   options: Pick<ModalOptions, 'width' | 'height' | 'center'> = {},
 ): ModalGeometry {
-  const maxW = Math.min(screenW, Math.max(4, screenW - 2));
+  const screenW = clampTerminalDimension(screenWRaw, 1);
+  const screenH = clampTerminalDimension(screenHRaw, 1);
+  const optW = options.width !== undefined && Number.isFinite(options.width)
+    ? Math.max(1, Math.floor(options.width))
+    : undefined;
+  const optH = options.height !== undefined && Number.isFinite(options.height)
+    ? Math.max(1, Math.floor(options.height))
+    : undefined;
+  const maxW = Math.max(1, Math.min(screenW, Math.max(4, screenW - 2)));
   const stdW = screenW < NARROW_MODAL_BREAKPOINT
     ? maxW
     : Math.min(MAX_MODAL_WIDTH, Math.round(screenW * 0.86), maxW);
-  const w = Math.min(screenW, Math.max(4, Math.min(options.width ?? stdW, maxW)));
+  const w = Math.max(1, Math.min(screenW, Math.max(Math.min(4, screenW), Math.min(optW ?? stdW, maxW))));
   const x = Math.max(0, Math.floor((screenW - w) / 2));
-  const top = Math.max(1, Math.round(screenH * 0.08));
-  const maxH = Math.max(5, screenH - 2 * top);
-  const h = Math.max(5, Math.min(options.height ?? maxH, maxH));
+  const top = Math.min(Math.max(0, screenH - 1), Math.max(1, Math.round(screenH * 0.08)));
+  const maxH = Math.max(1, Math.min(screenH, Math.max(5, screenH - 2 * top)));
+  const h = Math.max(1, Math.min(screenH, Math.max(Math.min(5, screenH), Math.min(optH ?? maxH, maxH))));
   const y = options.center
-    ? Math.max(top, Math.min(screenH - h - 1, Math.round((screenH - h) / 2)))
-    : top;
+    ? Math.max(0, Math.min(Math.max(0, screenH - h), Math.round((screenH - h) / 2)))
+    : Math.min(top, Math.max(0, screenH - h));
   return { x, y, w, h };
 }
 

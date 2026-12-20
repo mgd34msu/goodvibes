@@ -176,6 +176,7 @@ export function PhoneNodeView(props: {
   const [activity, setActivity] = useState<readonly PhoneNodeActivity[]>(() => executor.getActivity());
   const [executedCount, setExecutedCount] = useState<number>(() => executor.getExecutedCount());
   const [runningCap, setRunningCap] = useState<DeviceCapabilityId | null>(null);
+  const [confirmUnbindNode, setConfirmUnbindNode] = useState<PhoneNodeIdentity | null>(null);
 
   // Reset host-scoped secrets, QR codes, identity, and push state whenever active client or route scope changes
   useEffect(() => {
@@ -196,6 +197,7 @@ export function PhoneNodeView(props: {
       setBusyPush(false);
       setRunningCap(null);
       setConfirmRevokeDevice(null);
+      setConfirmUnbindNode(null);
     }
     setPairingBaseOrigin(getDefaultPairingOrigin(client));
     setSelectedDeviceId(getSavedPushDeviceId(client));
@@ -388,8 +390,8 @@ export function PhoneNodeView(props: {
         notifyRpcErr(err);
       }
     } finally {
-      generatingQrRef.current = false;
       if (isCurrentHost(reqClient, reqHostGen)) {
+        generatingQrRef.current = false;
         setGeneratingQr(false);
       }
     }
@@ -642,7 +644,11 @@ export function PhoneNodeView(props: {
               onChange={(e) => setNodeLabelInput(e.target.value)}
             />
             {nodeIdentity ? (
-              <button type="button" className="gv-btn gv-btn-danger" onClick={unbindThisDeviceNode}>
+              <button
+                type="button"
+                className="gv-btn gv-btn-danger"
+                onClick={() => setConfirmUnbindNode(nodeIdentity)}
+              >
                 Unbind Node
               </button>
             ) : (
@@ -733,6 +739,18 @@ export function PhoneNodeView(props: {
           ))
         )}
       </div>
+      <ConfirmDialog
+        open={confirmUnbindNode !== null}
+        title="Unbind Phone Node?"
+        message={`Unbind "${confirmUnbindNode?.label ?? ''}" as a phone node for this host and clear all locally persisted idempotency markers?`}
+        confirmLabel="Unbind Node"
+        danger
+        onCancel={() => setConfirmUnbindNode(null)}
+        onConfirm={() => {
+          setConfirmUnbindNode(null);
+          unbindThisDeviceNode();
+        }}
+      />
       <ConfirmDialog
         open={confirmRevokeDevice !== null}
         title="Revoke Paired Companion Device?"

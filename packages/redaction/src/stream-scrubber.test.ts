@@ -341,4 +341,154 @@ describe('StreamingSecretScrubber', () => {
     expect(hugeUrlRes.full).toBe('https://[REDACTED]@github.com/org/repo.git');
     expect(hugeUrlRes.full).not.toContain('xxxxx');
   });
+
+  test('ANSI escape padding never evicts lookbehind or held secret prefixes across chunks', () => {
+    const ansiPad = '\x1b[38;2;200;200;200m'.repeat(15); // 285 raw bytes, 0 visible chars
+
+    const assignRes = feedChunks(new StreamingSecretScrubber(), [
+      `password${ansiPad}`,
+      '=MyAnsiBypassSecret123',
+    ]);
+    expect(assignRes.full).not.toContain('MyAnsiBypassSecret123');
+    expect(assignRes.full).toContain('[REDACTED]');
+
+    const bearerRes = feedChunks(new StreamingSecretScrubber(), [
+      `Bearer ${ansiPad}`,
+      'MyAnsiBearerSecret999',
+    ]);
+    expect(bearerRes.full).not.toContain('MyAnsiBearerSecret999');
+
+    const urlRes = feedChunks(new StreamingSecretScrubber(), [
+      `https://user:${ansiPad}`,
+      'MyAnsiUrlPass999@host.internal/app',
+    ]);
+    expect(urlRes.full).not.toContain('MyAnsiUrlPass999');
+
+    const tgSuffix = `:AA${'z'.repeat(33)}`;
+    const tgRes = feedChunks(new StreamingSecretScrubber(), [
+      `123456789${ansiPad}`,
+      tgSuffix,
+    ]);
+    expect(tgRes.full).not.toContain(tgSuffix);
+    expect(tgRes.full).toContain('[REDACTED_TELEGRAM_TOKEN]');
+
+    // ANSI padding exceeding maxHoldbackChars inside a held issuer prefix must not evict `sk-`
+    const skTail = `proj-${'q'.repeat(24)}`;
+    const overflowAnsiRes = feedChunks(new StreamingSecretScrubber({ maxHoldbackChars: 128 }), [
+      `sk-${'\x1b[0m'.repeat(64)}`,
+      skTail,
+    ]);
+    expect(overflowAnsiRes.full).not.toContain(skTail);
+    expect(overflowAnsiRes.full).toContain('[REDACTED_API_KEY]');
+  });
+
+  test('multiline quoted credential assignments never exit early on embedded Cookie, Authorization, or PEM headers', () => {
+    const cookieRes = feedChunks(new StreamingSecretScrubber(), [
+      'password="line1\nLEAKED_LINE_2_SECRET\nCookie: foo=bar',
+      '\nLEAKED_LINE_4_SECRET" after',
+    ]);
+    expect(cookieRes.full).not.toContain('LEAKED_LINE_2_SECRET');
+    expect(cookieRes.full).not.toContain('LEAKED_LINE_4_SECRET');
+    expect(cookieRes.full).toBe('password="[REDACTED]" after');
+
+    const authRes = feedChunks(new StreamingSecretScrubber(), [
+      'password="line1\nLEAKED_AUTH_2\nAuthorization: Bearer tok12345',
+      '\nLEAKED_AUTH_4" done',
+    ]);
+    expect(authRes.full).not.toContain('LEAKED_AUTH_2');
+    expect(authRes.full).not.toContain('LEAKED_AUTH_4');
+    expect(authRes.full).toBe('password="[REDACTED]" done');
+
+    const pemBegin = ['-----BEGIN ', 'PRIVATE KEY-----'].join('');
+    const pemEnd = ['-----END ', 'PRIVATE KEY-----'].join('');
+
+    const pemMultiRes = feedChunks(new StreamingSecretScrubber(), [
+      `password="line1\nLEAKED_PEM_2\n${pemBegin}`,
+      `\nMIIEowIBAAKCAQEA\n${pemEnd}\nLEAKED_PEM_4" end`,
+    ]);
+    expect(pemMultiRes.full).not.toContain('LEAKED_PEM_2');
+    expect(pemMultiRes.full).not.toContain('MIIEowIBAAKCAQEA');
+    expect(pemMultiRes.full).not.toContain('LEAKED_PEM_4');
+    expect(pemMultiRes.full).toBe('password="[REDACTED]" end');
+
+    // Single-chunk closed quoted assignment containing a full PEM block
+    const pemSingleRes = feedChunks(new StreamingSecretScrubber(), [
+      `password="line1\n${pemBegin}\nMIIEowIBAAKCAQEA\n${pemEnd}\nLEAKED_SINGLE_TAIL" ok`,
+    ]);
+    expect(pemSingleRes.full).not.toContain('LEAKED_SINGLE_TAIL');
+    expect(pemSingleRes.full).toBe('password="[REDACTED]" ok');
+
+    // Oversized quoted assignment (> maxHoldbackChars) with embedded Cookie & PEM transitions to quoted swallow
+    const oversizedQuotedRes = feedChunks(new StreamingSecretScrubber({ maxHoldbackChars: 128 }), [
+      `password="${'x'.repeat(200)}\nCookie: a=b\n${pemBegin}\nbody\n${pemEnd}`,
+      '\nLEAKED_OVERFLOW_TAIL" fin',
+    ]);
+    expect(oversizedQuotedRes.full).not.toContain('LEAKED_OVERFLOW_TAIL');
+    expect(oversizedQuotedRes.full).toBe('password="[REDACTED]" fin');
+
+    // Standalone PEM and Cookie headers AFTER a closed quoted assignment still redact normally
+    const afterClosedRes = feedChunks(new StreamingSecretScrubber(), [
+      `password="first"\n${pemBegin}\nSECOND_SECRET\n${pemEnd}\nCookie: sid=THIRD_SECRET\nok`,
+    ]);
+    expect(afterClosedRes.full).not.toContain('first');
+    expect(afterClosedRes.full).not.toContain('SECOND_SECRET');
+    expect(afterClosedRes.full).not.toContain('THIRD_SECRET');
+    expect(afterClosedRes.full).toContain('[REDACTED_PRIVATE_KEY]');
+    expect(afterClosedRes.full).toContain('ok');
+  });
+
+  test('oversized pre-delimiter whitespace gaps still redact Authorization, Cookie, and CVV tails', () => {
+    const authGapRes = feedChunks(new StreamingSecretScrubber(), [
+      `Authorization${' '.repeat(4200)}`,
+      ': CustomScheme MY_SUPER_SECRET_VALUE\n',
+    ]);
+    expect(authGapRes.full).not.toContain('MY_SUPER_SECRET_VALUE');
+    expect(authGapRes.full).not.toContain('CustomScheme');
+
+    const proxyAuthGapRes = feedChunks(new StreamingSecretScrubber(), [
+      `Proxy-Authorization${' '.repeat(4200)}`,
+      ': Digest username="a", response="MY_DIGEST_SECRET"\n',
+    ]);
+    expect(proxyAuthGapRes.full).not.toContain('MY_DIGEST_SECRET');
+
+    const cookieGapRes = feedChunks(new StreamingSecretScrubber(), [
+      `Cookie${' '.repeat(4200)}`,
+      ': a=1; session_id=MY_COOKIE_SECRET_999\n',
+    ]);
+    expect(cookieGapRes.full).not.toContain('MY_COOKIE_SECRET_999');
+
+    const setCookieGapRes = feedChunks(new StreamingSecretScrubber(), [
+      `Set-Cookie${' '.repeat(4200)}`,
+      ': sid=MY_SET_COOKIE_SECRET; HttpOnly\n',
+    ]);
+    expect(setCookieGapRes.full).not.toContain('MY_SET_COOKIE_SECRET');
+
+    const cvvMidGapRes = feedChunks(new StreamingSecretScrubber(), [
+      `cvv${' '.repeat(300)}`,
+      '=789',
+    ]);
+    expect(cvvMidGapRes.full).not.toContain('789');
+    expect(cvvMidGapRes.full).toContain('[REDACTED_CVV]');
+
+    const cvvLargeGapRes = feedChunks(new StreamingSecretScrubber(), [
+      `cvv${' '.repeat(4200)}`,
+      '=789',
+    ]);
+    expect(cvvLargeGapRes.full).not.toContain('789');
+    expect(cvvLargeGapRes.full).toContain('[REDACTED_CVV]');
+
+    const camelCvvMidGapRes = feedChunks(new StreamingSecretScrubber(), [
+      `cardCvv${' '.repeat(300)}`,
+      '=4567',
+    ]);
+    expect(camelCvvMidGapRes.full).not.toContain('4567');
+    expect(camelCvvMidGapRes.full).toContain('[REDACTED_CVV]');
+
+    const camelCvvLargeGapRes = feedChunks(new StreamingSecretScrubber(), [
+      `cardCvv${' '.repeat(4200)}`,
+      '=4567',
+    ]);
+    expect(camelCvvLargeGapRes.full).not.toContain('4567');
+    expect(camelCvvLargeGapRes.full).toContain('[REDACTED_CVV]');
+  });
 });

@@ -1125,6 +1125,7 @@ const SEATBELT_DENIED_HOME_SUBPATHS: readonly string[] = [
   '.cargo/credentials.toml',
   '.config/gh',
   '.config/hub',
+  '.config/git/config',
   '.config/git/credentials',
   '.config/gcloud',
   '.config/fish',
@@ -1179,6 +1180,17 @@ const SEATBELT_ALLOWED_HOME_TOOLCHAINS: readonly string[] = [
   '.local/bin',
   '.pyenv',
   '.rbenv',
+];
+
+/**
+ * Home subpaths that toolchains legitimately need read access to (e.g. Cargo config)
+ * but MUST be write-denied across Seatbelt, bwrap, and Landlock so a command running
+ * with `cwd = $HOME` cannot plant persistent host code-execution hooks (`rustc-wrapper`,
+ * `target.*.runner`, `target.*.linker`).
+ */
+const SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS: readonly string[] = [
+  '.cargo/config.toml',
+  '.cargo/config',
 ];
 
 function escapeSbplString(value: string): string {
@@ -1247,6 +1259,7 @@ const XDG_CONFIG_SENSITIVE_SUBPATHS: ReadonlyArray<{ readonly sub: string; reado
   { sub: 'chromium', kind: 'dir' },
   { sub: 'BraveSoftware', kind: 'dir' },
   { sub: 'microsoft-edge', kind: 'dir' },
+  { sub: 'git/config', kind: 'file' },
   { sub: 'git/credentials', kind: 'file' },
 ];
 
@@ -1320,7 +1333,7 @@ function collectRelocatedSensitiveEnvPaths(
   for (const dirVar of ['GNUPGHOME', 'DOCKER_CONFIG', 'GH_CONFIG_DIR', 'CLOUDSDK_CONFIG', 'AZURE_CONFIG_DIR'] as const) {
     add(resolveEnvTarget(env[dirVar]), 'dir');
   }
-  for (const fileVar of ['AWS_SHARED_CREDENTIALS_FILE', 'AWS_CONFIG_FILE', 'NPM_CONFIG_USERCONFIG', 'HISTFILE'] as const) {
+  for (const fileVar of ['AWS_SHARED_CREDENTIALS_FILE', 'AWS_CONFIG_FILE', 'NPM_CONFIG_USERCONFIG', 'HISTFILE', 'GIT_CONFIG_GLOBAL'] as const) {
     add(resolveEnvTarget(env[fileVar]), 'file');
   }
   const rawKube = env['KUBECONFIG']?.trim();
@@ -1363,6 +1376,46 @@ function collectRelocatedSensitiveEnvPaths(
 }
 
 /**
+ * Collect relocated execution-persistence config paths (e.g. `$CARGO_HOME/config.toml`,
+ * `$CARGO_HOME/config`) that remain readable by toolchains but must be write-denied
+ * across Seatbelt, `bwrap`, and Landlock.
+ */
+function collectRelocatedWriteDeniedEnvPaths(
+  homeDir: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): RelocatedSensitiveEntry[] {
+  const realHome = homeDir ? resolveRealOrParent(homeDir) : '';
+  const lexHome = homeDir ? resolve(homeDir) : '';
+  const isHomeOrAncestor = (candidate: string): boolean => {
+    for (const h of [lexHome, realHome]) {
+      if (!h) continue;
+      if (candidate === h || !escapesRelative(relative(candidate, h))) return true;
+    }
+    return false;
+  };
+  const rawCargo = env['CARGO_HOME']?.trim();
+  if (!rawCargo) return [];
+  let expanded = rawCargo;
+  if (rawCargo === '~' && homeDir) {
+    expanded = homeDir;
+  } else if (rawCargo.startsWith('~/') && homeDir) {
+    expanded = join(homeDir, rawCargo.slice(2));
+  }
+  if (!isAbsolute(expanded)) return [];
+  const abs = resolve(expanded);
+  const cargoHome = abs.length > 1 ? abs.replace(/\/+$/, '') : abs;
+  if (isProtectedCoverRoot(cargoHome) || isHomeOrAncestor(cargoHome)) return [];
+  const entries: RelocatedSensitiveEntry[] = [];
+  for (const cfg of ['config.toml', 'config'] as const) {
+    const target = join(cargoHome, cfg);
+    if (!isProtectedCoverRoot(target) && !isHomeOrAncestor(target)) {
+      entries.push({ path: target, kind: 'file' });
+    }
+  }
+  return entries;
+}
+
+/**
  * Build a strict `(deny default)` macOS Seatbelt SBPL allowlist profile that:
  * - denies reading `$HOME` broadly (only allowing explicit toolchain subpaths + `cwd`)
  * - restricts writes strictly to `cwd` (lexical + canonical `/private/*`), a dedicated
@@ -1401,9 +1454,14 @@ export function buildSeatbeltProfile(
     ...listGoodVibesProductHomes(homeDir),
   ];
   const relocatedEnvTargets = collectRelocatedSensitiveEnvPaths(realHome || homeDir).map((e) => e.path);
+  const relocatedWriteDeniedTargets = collectRelocatedWriteDeniedEnvPaths(realHome || homeDir).map((e) => e.path);
   const nonProductDeniedTargets = [
     ...homeRoots.flatMap((h) => SEATBELT_DENIED_HOME_SUBPATHS.filter((s) => s !== '.goodvibes').map((s) => join(h, s))),
     ...relocatedEnvTargets,
+  ];
+  const writeOnlyDeniedTargets = [
+    ...homeRoots.flatMap((h) => SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS.map((s) => join(h, s))),
+    ...relocatedWriteDeniedTargets,
   ];
   const deniedHomeTargets = [
     ...productHomeTargets,
@@ -1456,7 +1514,7 @@ export function buildSeatbeltProfile(
     const real = resolveRealOrParent(rawPath);
     if (real === '/' || (realHome && (real === realHome || !escapesRelative(relative(real, realHome))))) return [];
     if (isForbiddenSystemTarget(abs, allowSystemRo) || isForbiddenSystemTarget(real, allowSystemRo)) return [];
-    const expandedDeniedTargets = deniedHomeTargets.flatMap((d) => {
+    const expandedDeniedTargets = (allowSystemRo ? deniedHomeTargets : [...deniedHomeTargets, ...writeOnlyDeniedTargets]).flatMap((d) => {
       const list = [d];
       try {
         const resolved = resolveRealOrParent(d);
@@ -1608,6 +1666,13 @@ export function buildSeatbeltProfile(
     otherDenyReadRules.push(`(deny file-read* (subpath "${escaped}") (literal "${escaped}"))`);
     otherDenyWriteRules.push(`(deny file-write* (subpath "${escaped}") (literal "${escaped}"))`);
   }
+  const emittedWriteOnlyTargets = new Set<string>();
+  for (const target of expandDenyTargets(writeOnlyDeniedTargets)) {
+    if (emittedProductTargets.has(target) || emittedOtherTargets.has(target) || emittedWriteOnlyTargets.has(target)) continue;
+    emittedWriteOnlyTargets.add(target);
+    const escaped = escapeSbplString(target);
+    otherDenyWriteRules.push(`(deny file-write* (subpath "${escaped}") (literal "${escaped}"))`);
+  }
 
   const readAllowExpr = [
     ...readAllowSubpaths.map((p) => `(subpath "${escapeSbplString(p)}")`),
@@ -1636,7 +1701,7 @@ export function buildSeatbeltProfile(
     });
   const ancestorUnlinkDenyRules: string[] = [];
   const emittedAncestorUnlinkTargets = new Set<string>();
-  const allDeniedWriteTargets = [...emittedProductTargets, ...emittedOtherTargets];
+  const allDeniedWriteTargets = [...emittedProductTargets, ...emittedOtherTargets, ...emittedWriteOnlyTargets];
   for (const deniedTarget of allDeniedWriteTargets) {
     if (!isStrictlyInsideWritableAllowRoot(deniedTarget)) continue;
     let cur = dirname(deniedTarget);
@@ -1735,28 +1800,36 @@ export function buildLandlockWrappedCommand(
   const realHome = rawHome ? resolveRealOrParent(rawHome) : '';
   const productHomes = listGoodVibesProductHomes(realHome);
   const relocatedEnvEntries = collectRelocatedSensitiveEnvPaths(realHome || rawHome);
+  const relocatedWriteDeniedEntries = collectRelocatedWriteDeniedEnvPaths(realHome || rawHome);
   const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
   const deniedTargets = [
     ...(realHome ? SEATBELT_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
     ...productHomes,
     ...relocatedEnvEntries.map((e) => e.path),
   ];
-  const expandedDenied = deniedTargets.flatMap((d) => {
-    const list = [d];
-    try {
-      const resolved = resolveRealOrParent(d);
-      if (
-        resolved !== d
-        && !isProtectedCoverRoot(resolved)
-        && !(realHome && (resolved === realHome || !escapesRelative(relative(resolved, realHome))))
-      ) {
-        list.push(resolved);
+  const writeOnlyDeniedTargets = [
+    ...(realHome ? SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
+    ...relocatedWriteDeniedEntries.map((e) => e.path),
+  ];
+  const expandLandlockTargets = (targets: readonly string[]): string[] =>
+    targets.flatMap((d) => {
+      const list = [d];
+      try {
+        const resolved = resolveRealOrParent(d);
+        if (
+          resolved !== d
+          && !isProtectedCoverRoot(resolved)
+          && !(realHome && (resolved === realHome || !escapesRelative(relative(resolved, realHome))))
+        ) {
+          list.push(resolved);
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
-    }
-    return list;
-  });
+      return list;
+    });
+  const expandedDenied = expandLandlockTargets(deniedTargets);
+  const expandedWriteDenied = [...expandedDenied, ...expandLandlockTargets(writeOnlyDeniedTargets)];
   if (
     !isRealCwdGoodVibesWorktree
     && expandedDenied.some((d) => !escapesRelative(relative(d, realCwd)))
@@ -1766,6 +1839,8 @@ export function buildLandlockWrappedCommand(
 
   const overlapsDenied = (candidate: string): boolean =>
     expandedDenied.some((d) => !escapesRelative(relative(d, candidate)) || !escapesRelative(relative(candidate, d)));
+  const overlapsWriteDenied = (candidate: string): boolean =>
+    expandedWriteDenied.some((d) => !escapesRelative(relative(d, candidate)) || !escapesRelative(relative(candidate, d)));
 
   const isSafeLandlockExtra = (candidate: string, isWritable: boolean): boolean => {
     const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
@@ -1790,7 +1865,7 @@ export function buildLandlockWrappedCommand(
       return false;
     }
     if (realHome && (norm === realHome || !escapesRelative(relative(norm, realHome)))) return false;
-    if (overlapsDenied(norm)) return false;
+    if (isWritable ? overlapsWriteDenied(norm) : overlapsDenied(norm)) return false;
     if (isWritable && (norm === '/opt' || norm.startsWith('/opt/') || norm === '/nix' || norm.startsWith('/nix/'))) {
       return false;
     }
@@ -1880,7 +1955,7 @@ export function buildLandlockWrappedCommand(
 
   const rwSet = new Set<string>();
   const deniedInsideCwd = !isRealCwdGoodVibesWorktree
-    && expandedDenied.some((d) => {
+    && expandedWriteDenied.some((d) => {
       const rel = relative(realCwd, d);
       return rel !== '' && !escapesRelative(rel);
     });
@@ -1907,7 +1982,7 @@ export function buildLandlockWrappedCommand(
         // Never grant RW to symlink targets outside `realCwd` or pointing back to `realCwd` itself
         continue;
       }
-      if (!overlapsDenied(child) && !overlapsDenied(childReal)) {
+      if (!overlapsWriteDenied(child) && !overlapsWriteDenied(childReal)) {
         rwSet.add(childReal);
       }
     }
@@ -1995,28 +2070,36 @@ export function wrapContainedCommand(
     const realHome = rawHome ? resolveRealOrParent(rawHome) : '';
     const productHomes = listGoodVibesProductHomes(realHome);
     const relocatedEnvEntries = collectRelocatedSensitiveEnvPaths(realHome || rawHome);
+    const relocatedWriteDeniedEntries = collectRelocatedWriteDeniedEnvPaths(realHome || rawHome);
     const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
     const deniedHomeTargets = [
       ...(realHome ? SEATBELT_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
       ...productHomes,
       ...relocatedEnvEntries.map((e) => e.path),
     ];
-    const expandedDeniedTargets = deniedHomeTargets.flatMap((d) => {
-      const list = [d];
-      try {
-        const resolved = resolveRealOrParent(d);
-        if (
-          resolved !== d
-          && !isProtectedCoverRoot(resolved)
-          && !(realHome && (resolved === realHome || !escapesRelative(relative(resolved, realHome))))
-        ) {
-          list.push(resolved);
+    const writeOnlyDeniedTargets = [
+      ...(realHome ? SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
+      ...relocatedWriteDeniedEntries.map((e) => e.path),
+    ];
+    const expandBwrapTargets = (targets: readonly string[]): string[] =>
+      targets.flatMap((d) => {
+        const list = [d];
+        try {
+          const resolved = resolveRealOrParent(d);
+          if (
+            resolved !== d
+            && !isProtectedCoverRoot(resolved)
+            && !(realHome && (resolved === realHome || !escapesRelative(relative(resolved, realHome))))
+          ) {
+            list.push(resolved);
+          }
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
-      }
-      return list;
-    });
+        return list;
+      });
+    const expandedDeniedTargets = expandBwrapTargets(deniedHomeTargets);
+    const expandedWriteDeniedTargets = [...expandedDeniedTargets, ...expandBwrapTargets(writeOnlyDeniedTargets)];
     if (
       !isRealCwdGoodVibesWorktree
       && expandedDeniedTargets.some((d) => !escapesRelative(relative(d, realCwd)))
@@ -2191,7 +2274,8 @@ export function wrapContainedCommand(
           return false;
         }
         if (realHome && (norm === realHome || !escapesRelative(relative(norm, realHome)))) return false;
-        if (expandedDeniedTargets.some((d) => !escapesRelative(relative(d, norm)) || !escapesRelative(relative(norm, d)))) {
+        const blockedTargets = isWritable ? expandedWriteDeniedTargets : expandedDeniedTargets;
+        if (blockedTargets.some((d) => !escapesRelative(relative(d, norm)) || !escapesRelative(relative(norm, d)))) {
           return false;
         }
         if (isWritable && (norm === '/opt' || norm.startsWith('/opt/') || norm === '/nix' || norm.startsWith('/nix/'))) {
@@ -2227,6 +2311,7 @@ export function wrapContainedCommand(
         '.ssh', '.aws', '.gnupg', '.goodvibes', '.kube', '.docker',
         '.azure', '.config/gh', '.config/gcloud', '.config/op', '.password-store',
         '.config/fish', '.config/direnv', '.config/autostart', '.config/systemd', '.config/environment.d',
+        '.local/share/keyrings',
         'Library/LaunchAgents',
       ]);
       const ALWAYS_COVER_HOME_FILES = new Set([
@@ -2234,6 +2319,10 @@ export function wrapContainedCommand(
         '.zshenv', '.zlogin', '.zlogout', '.bash_login', '.bash_logout', '.bash_aliases',
         '.envrc', '.direnvrc',
         '.gitconfig', '.npmrc', '.netrc', '.git-credentials', '.pypirc',
+        '.yarnrc', '.yarnrc.yml',
+        '.gem/credentials',
+        '.cargo/credentials', '.cargo/credentials.toml',
+        '.config/git/config', '.config/git/credentials', '.config/hub',
       ]);
       const hostBoundRoots = [...new Set([realCwd, ...addedRoBinds, ...addedRwBinds])];
       const writableBoundRoots = [...new Set([realCwd, ...addedRwBinds])];
@@ -2261,11 +2350,12 @@ export function wrapContainedCommand(
       }
       const sensitiveCovers: string[] = [];
       const seenCovers = new Set<string>();
-      const addCover = (targetPath: string, isDir: boolean): void => {
+      const addCover = (targetPath: string, isDir: boolean, roBindSource?: string): void => {
         if (isProtectedCoverRoot(targetPath) || targetPath === realCwd) return;
         if (seenCovers.has(targetPath)) return;
         seenCovers.add(targetPath);
-        if (isDir) sensitiveCovers.push('--tmpfs', targetPath);
+        if (roBindSource !== undefined) sensitiveCovers.push('--ro-bind', roBindSource, targetPath);
+        else if (isDir) sensitiveCovers.push('--tmpfs', targetPath);
         else sensitiveCovers.push('--ro-bind', '/dev/null', targetPath);
       };
 
@@ -2282,6 +2372,8 @@ export function wrapContainedCommand(
         readonly target: string;
         readonly alwaysCoverDir: boolean;
         readonly alwaysCoverFile: boolean;
+        /** When true (e.g. ~/.cargo/config.toml), existing files are bound read-only instead of hidden with /dev/null. */
+        readonly readOnlyCover?: boolean | undefined;
       }
       const sensitiveSpecMap = new Map<string, BwrapSensitiveSpec>();
       const upsertSpec = (entry: BwrapSensitiveSpec): void => {
@@ -2289,10 +2381,13 @@ export function wrapContainedCommand(
         if (!prev) {
           sensitiveSpecMap.set(entry.target, entry);
         } else {
+          // A full read+write deny always dominates a read-only cover on the same path.
+          const readOnlyCover = Boolean(prev.readOnlyCover && entry.readOnlyCover);
           sensitiveSpecMap.set(entry.target, {
             target: entry.target,
             alwaysCoverDir: prev.alwaysCoverDir || entry.alwaysCoverDir,
             alwaysCoverFile: prev.alwaysCoverFile || entry.alwaysCoverFile,
+            ...(readOnlyCover ? { readOnlyCover: true } : {}),
           });
         }
       };
@@ -2308,6 +2403,7 @@ export function wrapContainedCommand(
               target: resolved,
               alwaysCoverDir: spec.alwaysCoverDir,
               alwaysCoverFile: spec.alwaysCoverFile || (danglingSymlink && !spec.alwaysCoverDir),
+              ...(spec.readOnlyCover ? { readOnlyCover: true } : {}),
             });
           }
         } catch {
@@ -2322,12 +2418,28 @@ export function wrapContainedCommand(
             alwaysCoverFile: ALWAYS_COVER_HOME_FILES.has(subpath),
           });
         }
+        for (const subpath of SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS) {
+          addSpec({
+            target: join(realHome, subpath),
+            alwaysCoverDir: false,
+            alwaysCoverFile: true,
+            readOnlyCover: true,
+          });
+        }
       }
       for (const envEntry of relocatedEnvEntries) {
         addSpec({
           target: envEntry.path,
           alwaysCoverDir: envEntry.kind === 'dir',
           alwaysCoverFile: envEntry.kind === 'file',
+        });
+      }
+      for (const envEntry of relocatedWriteDeniedEntries) {
+        addSpec({
+          target: envEntry.path,
+          alwaysCoverDir: false,
+          alwaysCoverFile: true,
+          readOnlyCover: true,
         });
       }
       for (const prodHome of productHomes) {
@@ -2551,7 +2663,7 @@ export function wrapContainedCommand(
       }
 
       for (const spec of sensitiveSpecs) {
-        const { target, alwaysCoverDir, alwaysCoverFile } = spec;
+        const { target, alwaysCoverDir, alwaysCoverFile, readOnlyCover } = spec;
         if (!isStrictlyInsideAnyRoot(target, hostBoundRoots)) continue;
         const st = pathEntryLstat(target);
         if (!st) {
@@ -2584,8 +2696,9 @@ export function wrapContainedCommand(
         }
         try {
           if (st.isDirectory() || st.isFile()) {
+            const roSrc = readOnlyCover && st.isFile() ? target : undefined;
             if (!hasUncoveredSymlinkAncestor(target)) {
-              addCover(target, st.isDirectory());
+              addCover(target, st.isDirectory(), roSrc);
             }
             const realTarget = resolveRealOrParent(target);
             const realTargetIsProtectedOrHomeAncestor =
@@ -2597,12 +2710,13 @@ export function wrapContainedCommand(
               && isStrictlyInsideAnyRoot(realTarget, hostBoundRoots)
               && (!pathEntryLstat(realTarget)?.isSymbolicLink() || isInsideAnyOverlay(realTarget))
             ) {
-              addCover(realTarget, st.isDirectory());
+              addCover(realTarget, st.isDirectory(), readOnlyCover && st.isFile() ? realTarget : undefined);
             }
           } else if (st.isSymbolicLink()) {
             // If parent directory was overlaid with `--tmpfs`, cover the symlink path itself on tmpfs so
             // neither writes nor `rm -f <dotfile> && echo evil > <dotfile>` can succeed or persist!
             let coverDirOnOverlay = alwaysCoverDir;
+            let overlayRoSrc: string | undefined;
             const realTarget = resolveRealOrParent(target);
             const targetIsProtectedOrHomeAncestor =
               isProtectedCoverRoot(realTarget)
@@ -2613,13 +2727,16 @@ export function wrapContainedCommand(
               try {
                 const targetStat = statSync(realTarget);
                 coverDirOnOverlay = targetStat.isDirectory();
+                if (readOnlyCover && targetStat.isFile()) {
+                  overlayRoSrc = realTarget;
+                }
                 const realLstat = pathEntryLstat(realTarget);
                 if (
                   (targetStat.isDirectory() || targetStat.isFile())
                   && (realInsideBound || realInRoSystem)
                   && (!realLstat?.isSymbolicLink() || isInsideAnyOverlay(realTarget))
                 ) {
-                  addCover(realTarget, targetStat.isDirectory());
+                  addCover(realTarget, targetStat.isDirectory(), readOnlyCover && targetStat.isFile() ? realTarget : undefined);
                 }
               } catch {
                 // Dangling symlink pointing inside a writable bound root: cover resolved target so writes fail closed
@@ -2632,7 +2749,7 @@ export function wrapContainedCommand(
               }
             }
             if (isDirectChildOfOverlay(target)) {
-              addCover(target, coverDirOnOverlay);
+              addCover(target, coverDirOnOverlay, overlayRoSrc);
             }
           }
         } catch {

@@ -498,8 +498,8 @@ const StrictActorIdSchema = z
   .max(256)
   .refine((id) => id === id.trim() && id.trim().length > 0, 'Identifier must not have leading or trailing whitespace')
   .refine(
-    (id) => id !== '*' && !id.startsWith('*@') && !id.startsWith('@'),
-    'Identifier must not be reserved wildcard "*" or start with "@"',
+    (id) => id !== '*' && !id.includes('@'),
+    'Identifier must not be reserved wildcard "*" or contain "@"',
   )
   .refine(
     (id) => !isPrototypeAuthorityKey(id) && !isPrototypeAuthorityKey(id.toLowerCase()),
@@ -541,7 +541,17 @@ export const SignedAuthorityDeltaSchema = z.object({
   issuedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   compactionHorizonMs: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   signature: z.string().min(1),
-}).strict();
+})
+  .strict()
+  .refine((delta) => {
+    const seen = new Set<string>();
+    for (const entry of delta.entries) {
+      const key = `${entry.kind}:${entry.id}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+    }
+    return true;
+  }, 'Authority delta contains duplicate entry keys');
 
 export const ConfigReplicaEntrySchema = z.object({
   path: z.string().min(1),

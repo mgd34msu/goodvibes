@@ -585,7 +585,7 @@ describe('mod-cluster regression suite', () => {
         origin: 'node-a',
         state: { scope: 'admin' },
       };
-      // Put revoked tombstone FIRST and unrevoked entry SECOND in the same delta -> tombstone MUST win!
+      // Put duplicate entries for the same key in a single delta -> MUST be rejected fail-closed!
       const dupDelta = buildSignedAuthorityDelta({
         groupId: created.groupId,
         senderNodeId: 'node-a',
@@ -602,8 +602,8 @@ describe('mod-cluster regression suite', () => {
         localNodeId: 'node-b',
         localAgreementPrivatePem: keysB.agreementPrivatePem,
       });
-      expect(dupRes.ok).toBe(true);
-      expect(dupRes.doc.entries['device-token:dt-1']?.revoked).toBeDefined();
+      expect(dupRes.ok).toBe(false);
+      expect(dupRes.reason).toMatch(/Duplicate authority entry key/i);
 
       // Malformed entry in delta.entries rejected
       const malformedDelta = buildSignedAuthorityDelta({

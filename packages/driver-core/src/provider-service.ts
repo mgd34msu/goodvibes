@@ -41,6 +41,7 @@ export class HarnessProviderService {
   private readonly generations = new Map<string, number>();
   private readonly usageProbeSeq = new Map<string, number>();
   private readonly modelsProbeSeq = new Map<string, number>();
+  private readonly authFlowProfiles = new Map<string, { readonly profileId?: string | undefined; invalidated: boolean }>();
   private readonly now: () => number;
 
   constructor(
@@ -266,12 +267,44 @@ export class HarnessProviderService {
       throw new Error(`Interactive auth login is not supported for driver "${driverId}"`);
     }
     this.invalidate(driverId, options?.profileId);
-    return driver.startAuthLogin(options);
+    const snap = await driver.startAuthLogin(options);
+    const flowKey = `${driverId}\0${snap.flowId}`;
+    if (this.authFlowProfiles.size >= 256) {
+      const oldest = this.authFlowProfiles.keys().next().value;
+      if (oldest !== undefined) this.authFlowProfiles.delete(oldest);
+    }
+    const alreadySucceeded = snap.status === 'succeeded';
+    this.authFlowProfiles.set(flowKey, {
+      ...(options?.profileId !== undefined ? { profileId: options.profileId } : {}),
+      invalidated: alreadySucceeded,
+    });
+    if (alreadySucceeded) {
+      this.invalidate(driverId, options?.profileId);
+    }
+    return snap;
   }
 
   getAuthFlow(driverId: DriverId, flowId: string): DriverAuthFlowSnapshot | undefined {
     const driver = this.getDriver(driverId);
-    return driver?.getAuthFlow?.(flowId);
+    const snap = driver?.getAuthFlow?.(flowId);
+    if (snap?.status === 'succeeded') {
+      const flowKey = `${driverId}\0${flowId}`;
+      const tracked = this.authFlowProfiles.get(flowKey);
+      if (tracked) {
+        if (!tracked.invalidated) {
+          tracked.invalidated = true;
+          this.invalidate(driverId, tracked.profileId);
+        }
+      } else {
+        if (this.authFlowProfiles.size >= 256) {
+          const oldest = this.authFlowProfiles.keys().next().value;
+          if (oldest !== undefined) this.authFlowProfiles.delete(oldest);
+        }
+        this.authFlowProfiles.set(flowKey, { invalidated: true });
+        this.invalidate(driverId);
+      }
+    }
+    return snap;
   }
 
   async submitAuthCode(driverId: DriverId, flowId: string, code: string, profileId?: string): Promise<DriverAuthFlowSnapshot> {
@@ -281,7 +314,22 @@ export class HarnessProviderService {
     }
     const snap = await driver.submitAuthCode(flowId, code);
     if (snap.status === 'succeeded') {
-      this.invalidate(driverId, profileId);
+      const flowKey = `${driverId}\0${flowId}`;
+      const tracked = this.authFlowProfiles.get(flowKey);
+      const effectiveProfileId = profileId ?? tracked?.profileId;
+      if (tracked) {
+        tracked.invalidated = true;
+      } else {
+        if (this.authFlowProfiles.size >= 256) {
+          const oldest = this.authFlowProfiles.keys().next().value;
+          if (oldest !== undefined) this.authFlowProfiles.delete(oldest);
+        }
+        this.authFlowProfiles.set(flowKey, {
+          ...(effectiveProfileId !== undefined ? { profileId: effectiveProfileId } : {}),
+          invalidated: true,
+        });
+      }
+      this.invalidate(driverId, effectiveProfileId);
     }
     return snap;
   }
@@ -289,7 +337,11 @@ export class HarnessProviderService {
   async cancelAuthLogin(driverId: DriverId, flowId: string): Promise<boolean> {
     const driver = this.getDriver(driverId);
     if (!driver?.cancelAuthLogin) return false;
-    return driver.cancelAuthLogin(flowId);
+    const cancelled = await driver.cancelAuthLogin(flowId);
+    if (cancelled) {
+      this.authFlowProfiles.delete(`${driverId}\0${flowId}`);
+    }
+    return cancelled;
   }
 
   async logoutAuth(driverId: DriverId, profileId?: string): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }> {

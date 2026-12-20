@@ -13,6 +13,7 @@ import {
   listWorktrees,
   removeWorktree,
   restoreHiddenCheckpoint,
+  revertFileChanges,
   revertHunkChanges,
   stageFiles,
   stageHunkChanges,
@@ -374,6 +375,68 @@ describe('vcs-git', () => {
         (n) => (n.startsWith('gv-git-idx-') || n.startsWith('gv-index-') || n.startsWith('gv-restore-index-')) && !beforeEntries.has(n),
       );
       expect(afterEntries).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('applyValidatedSingleHunk rejects untrimmed patch header paths and HFS/NTFS .git path aliases', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-hunk-trim-'));
+    try {
+      await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: dir, workspaceRoot: dir });
+      writeFileSync(join(dir, 'app.txt'), 'line1\nline2\n', 'utf8');
+      await runContained(['git', 'add', '-A'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'commit', '-m', 'init'], { cwd: dir, workspaceRoot: dir });
+      writeFileSync(join(dir, 'app.txt'), 'line1\nline2-mod\n', 'utf8');
+
+      // Leading or trailing whitespace in hunk header paths MUST be rejected
+      const trailingWsPatch = [
+        '--- a/app.txt ',
+        '+++ b/app.txt',
+        '@@ -1,2 +1,2 @@',
+        ' line1',
+        '-line2',
+        '+line2-mod',
+      ].join('\n');
+      await expect(stageHunkChanges(dir, trailingWsPatch)).rejects.toThrow(/Unsafe hunk patch target path/i);
+
+      const leadingWsPatch = [
+        '--- a/ app.txt',
+        '+++ b/app.txt',
+        '@@ -1,2 +1,2 @@',
+        ' line1',
+        '-line2',
+        '+line2-mod',
+      ].join('\n');
+      await expect(stageHunkChanges(dir, leadingWsPatch)).rejects.toThrow(/Unsafe hunk patch target path/i);
+
+      // HFS+ / NTFS `.git` aliases MUST be rejected in both hunk patches and pathspec helpers
+      for (const alias of ['.gi\u200ct/config', '.git./config', 'GIT~1/config', '.git:stream/config']) {
+        const aliasPatch = [
+          `--- a/${alias}`,
+          `+++ b/${alias}`,
+          '@@ -1 +1 @@',
+          '-a',
+          '+b',
+        ].join('\n');
+        await expect(stageHunkChanges(dir, aliasPatch)).rejects.toThrow(/Unsafe hunk patch target path/i);
+        await expect(revertFileChanges(dir, alias)).rejects.toThrow(/Invalid filePath/i);
+      }
+
+      // Clean single-hunk patch stages successfully using reconstructed canonical headers
+      const cleanPatch = [
+        '--- a/app.txt',
+        '+++ b/app.txt',
+        '@@ -1,2 +1,2 @@',
+        ' line1',
+        '-line2',
+        '+line2-mod',
+      ].join('\n');
+      await stageHunkChanges(dir, cleanPatch);
+      const cached = await runContained(['git', 'diff', '--cached'], { cwd: dir, workspaceRoot: dir });
+      expect(cached.stdout).toContain('+line2-mod');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

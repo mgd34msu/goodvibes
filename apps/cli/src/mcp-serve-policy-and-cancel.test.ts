@@ -890,14 +890,16 @@ describe('mcp serve policy and cancel', () => {
       writeFileSync(join(dataDir, 'owner.json'), JSON.stringify({ pid: 424242, claimedAt: Date.now() }), 'utf8');
 
       // 2a. `goodvibes import-v3` MUST refuse cleanly (exit 1) when another process holds the home lock
+      const legacySourceDir = mkdtempSync(join(tmpdir(), 'gv-legacy-v3-src-'));
       let importErr = '';
       const importCode = await runCli({
-        argv: ['import-v3', '--source', dataDir],
+        argv: ['import-v3', '--source', legacySourceDir],
         cwd: dataDir,
         stdout: () => {},
         stderr: (s) => { importErr += s; },
         standaloneDaemonOptions: { dataDir },
       });
+      rmSync(legacySourceDir, { recursive: true, force: true });
       expect(importCode).toBe(1);
       expect(importErr).toMatch(/import-v3|already owned|lock/i);
 

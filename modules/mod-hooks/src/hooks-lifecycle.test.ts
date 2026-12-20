@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ModuleContext } from '@goodvibes/contracts';
+import { createSystemOnePort } from '@goodvibes/judgment';
 import { HookChainEngine, createHooksModule } from './index.ts';
 
 describe('mod-hooks', () => {
@@ -1255,6 +1256,134 @@ describe('mod-hooks', () => {
           })) as unknown as typeof fetch,
       });
       expect(plainPostRes.allowed).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('prompt hooks supply an owning AbortSignal against live createSystemOnePort without no-owner-signal DoS and propagate caller/dispose cancellation', async () => {
+    const db = new Database(':memory:');
+    try {
+      let seenSignals: AbortSignal[] = [];
+      let nextVerdict: 'yes' | 'no' = 'no';
+      const livePortNoOwnerSignal = createSystemOnePort({
+        endpoint: { kind: 'hosted', baseURL: 'https://judge.test', apiKey: 'test-key' },
+        model: 'jev-1.13.0',
+        timeoutMs: 5_000,
+        retry: { backoffInitialMs: 1, backoffMaxMs: 1 },
+        fetch: async (_url, init) => {
+          if (init?.signal) seenSignals.push(init.signal);
+          return new Response(JSON.stringify({
+            model: 'jev-1.13.0',
+            answers: {
+              applies: {
+                type: 'noul',
+                noul: nextVerdict === 'yes' ? 0.99 : 0.01,
+              },
+            },
+            usage: { input_tokens: 10, output_tokens: 2 },
+          }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      });
+
+      const eng = new HookChainEngine(db, {
+        judgmentPort: () => livePortNoOwnerSignal,
+      });
+      eng.register({
+        name: 'prompt-drop-guard',
+        stage: 'pre-tool',
+        toolPattern: 'exec',
+        action: 'deny',
+        message: 'Block schema drop migrations without backup',
+        runner: 'prompt',
+      });
+
+      // 1. Unrelated command MUST be allowed (verdict='no'), NOT fail-closed with no-owner-signal!
+      nextVerdict = 'no';
+      const benign = await eng.dispatchAsync('pre-tool', 'exec', {
+        summary: 'bun run test',
+      });
+      expect(benign.allowed).toBe(true);
+      expect(seenSignals.length).toBe(1);
+      expect(seenSignals[0]!.aborted).toBe(false);
+
+      // 2. Matching command MUST be denied cleanly (verdict='yes')
+      nextVerdict = 'yes';
+      const blocked = await eng.dispatchAsync('pre-tool', 'exec', {
+        summary: 'psql -c "DROP TABLE users;"',
+      });
+      expect(blocked.allowed).toBe(false);
+      expect(blocked.decision).toBe('deny');
+      expect(blocked.deniedBy).toBe('prompt-drop-guard');
+      expect(seenSignals.length).toBe(2);
+
+      // 3. Caller AbortSignal cancellation propagates to System One port and fails closed for deny rule
+      let fetchStarted!: () => void;
+      const fetchEntered = new Promise<void>((r) => { fetchStarted = r; });
+      let observedAborted = false;
+      const slowPort = createSystemOnePort({
+        endpoint: { kind: 'hosted', baseURL: 'https://judge.test', apiKey: 'test-key' },
+        model: 'jev-1.13.0',
+        timeoutMs: 5_000,
+        retry: { backoffInitialMs: 1, backoffMaxMs: 1 },
+        fetch: async (_url, init) => {
+          fetchStarted();
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              observedAborted = true;
+              reject(init.signal?.reason ?? new Error('aborted'));
+            }, { once: true });
+          });
+        },
+      });
+      const engSlow = new HookChainEngine(db, {
+        judgmentPort: () => slowPort,
+      });
+      const callerAbort = new AbortController();
+      const pending = engSlow.dispatchAsync('pre-tool', 'exec', {
+        summary: 'bun run test',
+        signal: callerAbort.signal,
+      });
+      await fetchEntered;
+      callerAbort.abort(new Error('turn cancelled'));
+      const cancelledRes = await pending;
+      expect(observedAborted).toBe(true);
+      expect(cancelledRes.allowed).toBe(false);
+      expect(cancelledRes.decision).toBe('deny');
+
+      // 4. HookChainEngine.dispose() aborts in-flight prompt evaluations
+      let disposeFetchStarted!: () => void;
+      const disposeFetchEntered = new Promise<void>((r) => { disposeFetchStarted = r; });
+      let disposeAborted = false;
+      const disposePort = createSystemOnePort({
+        endpoint: { kind: 'hosted', baseURL: 'https://judge.test', apiKey: 'test-key' },
+        model: 'jev-1.13.0',
+        timeoutMs: 5_000,
+        retry: { backoffInitialMs: 1, backoffMaxMs: 1 },
+        fetch: async (_url, init) => {
+          disposeFetchStarted();
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              disposeAborted = true;
+              reject(init.signal?.reason ?? new Error('disposed'));
+            }, { once: true });
+          });
+        },
+      });
+      const engDispose = new HookChainEngine(db, {
+        judgmentPort: () => disposePort,
+      });
+      const pendingDispose = engDispose.dispatchAsync('pre-tool', 'exec', {
+        summary: 'bun run test',
+      });
+      await disposeFetchEntered;
+      engDispose.dispose();
+      const disposedRes = await pendingDispose;
+      expect(disposeAborted).toBe(true);
+      expect(disposedRes.allowed).toBe(false);
     } finally {
       db.close();
     }

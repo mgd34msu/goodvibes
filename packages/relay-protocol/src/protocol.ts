@@ -26,6 +26,7 @@ const textDecoder = new TextDecoder();
 
 export const RELAY_PROTOCOL_VERSION = 1;
 export const RELAY_PIPE_ID_BYTES = 16;
+export const MAX_RELAY_HANDSHAKE_FRAME_BYTES = 128;
 export const DEFAULT_MAX_RELAY_MESSAGE_BYTES = 4 * 1024 * 1024;
 export const MAX_RELAY_CONTROL_FRAME_BYTES = 64 * 1024;
 export const RELAY_PAIRING_PREFIX = 'gvrelay1.';
@@ -232,6 +233,8 @@ export function parseRelayControlFrame(
   maxBytes: number = MAX_RELAY_CONTROL_FRAME_BYTES,
 ): RelayControlFrame | null {
   const limit = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : MAX_RELAY_CONTROL_FRAME_BYTES;
+  // Every UTF-16 code unit encodes to >= 1 UTF-8 byte, so fast-reject oversized strings before allocating.
+  if (raw.length > limit) return null;
   if (textEncoder.encode(raw).byteLength > limit) return null;
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -487,7 +490,16 @@ export function validateTunnelHeaders(raw: unknown): Record<string, string> {
   return out;
 }
 
-export function decodeTunnelMessage(bytes: Uint8Array): RelayTunnelMessage {
+export function decodeTunnelMessage(
+  bytes: Uint8Array,
+  maxBytes: number = DEFAULT_MAX_TUNNEL_MESSAGE_BYTES,
+): RelayTunnelMessage {
+  const limit = Number.isFinite(maxBytes) && maxBytes > 0
+    ? Math.floor(maxBytes)
+    : DEFAULT_MAX_TUNNEL_MESSAGE_BYTES;
+  if (bytes.byteLength > limit) {
+    throw new Error(`Malformed relay tunnel message: payload (${bytes.byteLength} bytes) exceeds maximum (${limit} bytes)`);
+  }
   const parsed: unknown = JSON.parse(textDecoder.decode(bytes));
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('Malformed relay tunnel message');

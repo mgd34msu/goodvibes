@@ -461,11 +461,11 @@ export async function handlePluginSubcommand(input: {
   }
 
   if (action === 'status') {
-    if (!input.callDaemonRpc) {
+    if (!hasDaemonRpc) {
       return emitError('Plugin status requires a daemon RPC connection.', 1, 'daemon_unavailable');
     }
     try {
-      const res = await input.callDaemonRpc<Record<string, unknown>>('plugins.status', {});
+      const res = await runDaemonSession((rpc) => rpc<Record<string, unknown>>('plugins.status', {}));
       const pluginsList = Array.isArray(res['plugins']) ? (res['plugins'] as Array<Record<string, unknown>>) : [];
       const lines = pluginsList.length === 0
         ? 'No runtime plugins loaded.\n'
@@ -491,11 +491,11 @@ export async function handlePluginSubcommand(input: {
   }
 
   if (action === 'reload') {
-    if (!input.callDaemonRpc) {
+    if (!hasDaemonRpc) {
       return emitError('Plugin reload requires a daemon RPC connection.', 1, 'daemon_unavailable');
     }
     try {
-      const res = await input.callDaemonRpc<Record<string, unknown>>('plugins.reload', {});
+      const res = await runDaemonSession((rpc) => rpc<Record<string, unknown>>('plugins.reload', {}));
       const parsed = summarizePluginsReloadResponse(res);
       const extras: string[] = [];
       if (parsed.failedCount > 0) extras.push(`${parsed.failedCount} failed`);
@@ -663,7 +663,7 @@ export async function handlePluginSubcommand(input: {
   }
 
   if (action === 'unload') {
-    if (!input.callDaemonRpc) {
+    if (!hasDaemonRpc) {
       return emitError('Plugin unload requires a daemon RPC connection.', 1, 'daemon_unavailable');
     }
     const allFlag = readBooleanFlag(rest, ['--all']);
@@ -676,10 +676,10 @@ export async function handlePluginSubcommand(input: {
       return emitError('Usage: goodvibes plugin unload <id> | --all', 2, 'usage_error');
     }
     try {
-      const res = await input.callDaemonRpc<Record<string, unknown>>(
+      const res = await runDaemonSession((rpc) => rpc<Record<string, unknown>>(
         'plugins.unload',
         pluginId ? { id: pluginId } : {},
-      );
+      ));
       const unloaded = Array.isArray(res['unloaded'])
         ? (res['unloaded'] as unknown[]).map((id) => sanitizeDisplayText(String(id)))
         : [];

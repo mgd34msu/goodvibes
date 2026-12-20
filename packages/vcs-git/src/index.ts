@@ -1182,20 +1182,28 @@ function sanitizeCheckpointSessionSegment(sessionId: string): string {
   return seg;
 }
 
+// HFS+ ignorable codepoints stripped during path comparison (CVE-2014-9390 / Git `is_hfs_dotgit`)
+const HFS_IGNORABLE_RE = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
+
+function isDotGitSegmentAlias(segment: string): boolean {
+  const withoutHfsIgnorables = segment.replace(HFS_IGNORABLE_RE, '');
+  // Strip NTFS alternate data stream suffix (`:stream`) and trailing dots/spaces (`is_ntfs_dotgit`)
+  const ntfsStreamBase = withoutHfsIgnorables.split(':', 1)[0] ?? withoutHfsIgnorables;
+  const normalized = ntfsStreamBase.replace(/[. ]+$/, '').toLowerCase();
+  return normalized === '.git' || /^git~\d+$/.test(normalized);
+}
+
 function isSafeRepoRelativePath(absRoot: string, relPath: string): string | null {
   if (!relPath || relPath.includes('\0') || isAbsolute(relPath)) return null;
   const full = resolve(absRoot, relPath);
   const relCheck = relative(absRoot, full);
-  const relCheckLower = relCheck.toLowerCase();
   if (
     !relCheck
     || relCheck === '.'
     || relCheck === '..'
     || relCheck.startsWith('../')
     || isAbsolute(relCheck)
-    || relCheckLower === '.git'
-    || relCheckLower.startsWith('.git/')
-    || relCheckLower.split('/').some((seg) => seg === '.git')
+    || relCheck.split('/').some((seg) => isDotGitSegmentAlias(seg))
   ) {
     return null;
   }
@@ -1567,15 +1575,16 @@ function assertSafeRelativePatchPath(rawPath: string): string {
   const clean = rawPath.trim();
   if (
     !clean
+    || rawPath !== clean
     || clean.startsWith('/')
     || clean.includes('"')
     || clean.includes('\\')
   ) {
-    throw new Error(`Unsafe hunk patch target path: "${clean}"`);
+    throw new Error(`Unsafe hunk patch target path: "${rawPath}"`);
   }
   const segments = clean.split('/');
   for (const seg of segments) {
-    if (!seg || seg === '.' || seg === '..' || seg.toLowerCase() === '.git') {
+    if (!seg || seg === '.' || seg === '..' || isDotGitSegmentAlias(seg)) {
       throw new Error(`Unsafe hunk patch target path: "${clean}"`);
     }
   }
@@ -1624,7 +1633,9 @@ async function applyValidatedSingleHunk(cwd: string, patch: string, applyArgs: r
     }
   }
 
-  const canonicalPatch = `${[oldLine, newLine, hunkLine, ...bodyLines].join('\n')}\n`;
+  const canonicalOldLine = oldPath !== null ? `--- a/${oldPath}` : '--- /dev/null';
+  const canonicalNewLine = newPath !== null ? `+++ b/${newPath}` : '+++ /dev/null';
+  const canonicalPatch = `${[canonicalOldLine, canonicalNewLine, hunkLine, ...bodyLines].join('\n')}\n`;
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const gitDirRes = await git(safeCwd, ['rev-parse', '--git-dir']);
   if (!gitDirRes.ok || gitDirRes.truncated) {

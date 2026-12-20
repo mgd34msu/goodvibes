@@ -707,7 +707,14 @@ export async function callAnthropic(
       const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown>; malformedArgs?: boolean | undefined }> = [];
       type ActiveAnthropicBlock =
         | { readonly kind: 'thinking'; thinking: string; signature: string }
-        | { readonly kind: 'tool_use'; readonly id: string; readonly name: string; json: string };
+        | {
+            readonly kind: 'tool_use';
+            readonly id: string;
+            readonly name: string;
+            json: string;
+            readonly initialInput?: Record<string, unknown> | undefined;
+            readonly initialInputMalformed?: boolean | undefined;
+          };
       const activeBlocks = new Map<number, ActiveAnthropicBlock>();
       const maxActiveBlocks = MAX_STREAM_TOOL_CALLS + MAX_STREAM_THINKING_BLOCKS;
       const setActiveBlock = (index: number, block: ActiveAnthropicBlock): void => {
@@ -734,11 +741,17 @@ export async function callAnthropic(
           }
           let args: Record<string, unknown> = {};
           let malformedArgs = false;
-          try {
-            const parsed = JSON.parse(block.json || '{}') as unknown;
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
-            else malformedArgs = true;
-          } catch {
+          if (block.json.length > 0) {
+            try {
+              const parsed = JSON.parse(block.json) as unknown;
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
+              else malformedArgs = true;
+            } catch {
+              malformedArgs = true;
+            }
+          } else if (block.initialInput) {
+            args = block.initialInput;
+          } else if (block.initialInputMalformed) {
             malformedArgs = true;
           }
           if (block.name) {
@@ -845,11 +858,39 @@ export async function callAnthropic(
             pushThinkingBlock({ thinking: '', redacted: true, data: redactedData });
           }
         } else if (ev.type === 'content_block_start' && blockRec?.['type'] === 'tool_use') {
+          const rawInitialInput = blockRec['input'];
+          let initialInput: Record<string, unknown> | undefined;
+          let initialInputMalformed = false;
+          if (rawInitialInput !== undefined && rawInitialInput !== null) {
+            const inputRec = asRecord(rawInitialInput);
+            if (inputRec) {
+              if (Object.keys(inputRec).length > 0) {
+                chargeAccumulatedChars(JSON.stringify(inputRec).length);
+                initialInput = inputRec;
+              }
+            } else if (typeof rawInitialInput === 'string' && rawInitialInput.trim().length > 0) {
+              chargeAccumulatedChars(rawInitialInput.length);
+              try {
+                const parsed = JSON.parse(rawInitialInput) as unknown;
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                  initialInput = parsed as Record<string, unknown>;
+                } else {
+                  initialInputMalformed = true;
+                }
+              } catch {
+                initialInputMalformed = true;
+              }
+            } else {
+              initialInputMalformed = true;
+            }
+          }
           setActiveBlock(idx, {
             kind: 'tool_use',
             id: nonEmptyString(blockRec['id']) ?? randomUUID(),
             name: typeof blockRec['name'] === 'string' ? blockRec['name'] : '',
             json: '',
+            ...(initialInput ? { initialInput } : {}),
+            ...(initialInputMalformed ? { initialInputMalformed: true } : {}),
           });
         } else if (ev.type === 'content_block_delta' && deltaRec) {
           const deltaType = deltaRec['type'];

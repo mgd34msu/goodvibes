@@ -41,10 +41,21 @@ export interface BrowserHistoryItem {
   readonly browser: string;
 }
 
-const SENSITIVE_QUERY_KEYS = /token|key|secret|auth|session|sid|password|passwd|pwd|passphrase|pass|credential|creds?|ticket|cookie|code|state|jwt|bearer|sig|signature|otp|pin|hmac|nonce/i;
+const SENSITIVE_QUERY_KEYS = /token|key|secret|auth|session|jsessionid|sid|password|passwd|pwd|passphrase|pass|credential|creds?|ticket|cookie|code|state|jwt|bearer|sig|signature|otp|pin|hmac|nonce/i;
 const MAX_URL_DECODE_PASSES = 4;
 const MAX_NESTED_URL_DEPTH = 4;
-const EMBEDDED_HTTP_URL_RE = /https?:\/\/[^\s"'<>]+/gi;
+const SCHEME_OR_ROOT_URL_RE = /^(?:https?:\/\/|\/\/[^/\s]|\/[^\r\n"'<>]*(?:[?#]|;[a-zA-Z0-9_.%-]+=)|[a-z][a-z0-9+.-]*:\/\/)/i;
+const BARE_RELATIVE_NO_SPACE_RE = /^[a-zA-Z0-9._~:/@!$'()*+,;%-]+(?:[?#][^\r\n"'<>]*|;[a-zA-Z0-9_.%-]+=[^\r\n"'<>]*)$/;
+const BARE_RELATIVE_WITH_SLASH_RE = /^[a-zA-Z0-9._~:@!$'()*+,;% -]+\/[a-zA-Z0-9._~:/@!$'()*+,;% -]*(?:\?[^\r\n"'<>]*=|#[^\r\n"'<>]*|;[a-zA-Z0-9_.%-]+=[^\r\n"'<>]*)$/;
+const SCHEMELESS_URL_FULL_RE = /^(?:[a-zA-Z0-9._~%+-]+(?::[^@\s/?#]*)?@)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::\d{1,5})?(?:\/[^\s"'<>]*)?(?:[?#][^\s"'<>]*|;[a-zA-Z0-9_.%-]+=[^\s"'<>]*)$/i;
+const EMBEDDED_SCHEMELESS_URL_RE = /\b(?:[a-zA-Z0-9._~%+-]+(?::[^@\s/?#]*)?@)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::\d{1,5})?(?:\/[^\s"'<>]*)?(?:[?#][^\s"'<>]*|;[a-zA-Z0-9_.%-]+=[^\s"'<>]*)/gi;
+const XML_ENTITIES: Readonly<Record<string, string>> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+};
 const CHROME_EPOCH_OFFSET_MS = 11_644_473_600_000;
 const SAFARI_EPOCH_OFFSET_MS = 978_307_200_000;
 export const MAX_BROWSER_DB_BYTES = 128 * 1024 * 1024; // 128 MiB
@@ -122,13 +133,80 @@ function decodePercentIteratively(value: string, maxPasses = MAX_URL_DECODE_PASS
   return current;
 }
 
+function decodeXmlEntities(text: string): string {
+  return text.replace(/&(amp|lt|gt|quot|apos);/g, (match, entity: string) => XML_ENTITIES[entity] ?? match);
+}
+
+function isBareRelativeUrlLike(trimmed: string): boolean {
+  if (SCHEME_OR_ROOT_URL_RE.test(trimmed) || /^[?#]/.test(trimmed) || /^[a-zA-Z0-9_.%-]+=/.test(trimmed)) {
+    return false;
+  }
+  return BARE_RELATIVE_NO_SPACE_RE.test(trimmed) || BARE_RELATIVE_WITH_SLASH_RE.test(trimmed);
+}
+
+function replaceEmbeddedHttpUrls(
+  text: string,
+  replacer: (rawUrl: string) => string,
+): string {
+  const startRe = /https?:\/\//gi;
+  let out = '';
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = startRe.exec(text)) !== null) {
+    const start = match.index;
+    if (start < lastIndex) continue;
+    let end = start + match[0].length;
+    while (end < text.length && !/[\s"'<>]/.test(text.charAt(end))) {
+      end += 1;
+    }
+    let token = text.slice(start, end);
+    if (end < text.length) {
+      const restLimit = Math.min(text.length, end + 512);
+      let lookEnd = end;
+      while (lookEnd < restLimit && !/[\r\n"'<>]/.test(text.charAt(lookEnd))) {
+        lookEnd += 1;
+      }
+      const lookaheadRaw = text.slice(end, lookEnd);
+      const nextUrlIdx = lookaheadRaw.search(/https?:\/\//i);
+      const lookahead = nextUrlIdx >= 0 ? lookaheadRaw.slice(0, nextUrlIdx) : lookaheadRaw;
+      if (token.includes('?') || token.includes(';')) {
+        const contRe = /(?:[&;][a-zA-Z0-9_.%-]+=[^\s"'<>]*|#[^\s"'<>]*)/g;
+        let contMatch: RegExpExecArray | null;
+        let extendedRelEnd = -1;
+        while ((contMatch = contRe.exec(lookahead)) !== null) {
+          extendedRelEnd = contMatch.index + contMatch[0].length;
+        }
+        if (extendedRelEnd > 0) {
+          end += extendedRelEnd;
+          token = text.slice(start, end);
+        }
+      } else {
+        // Also handle spaces in path before `?key=val` (e.g. `https://s3.../My Report.pdf?X-Amz-Signature=...`)
+        const pathQueryCont = /^ [^\s"'<>?]*\?[a-zA-Z0-9_.%-]+=[^\s"'<>]*/.exec(lookahead);
+        if (pathQueryCont) {
+          end += pathQueryCont[0].length;
+          token = text.slice(start, end);
+        }
+      }
+    }
+    out += text.slice(lastIndex, start);
+    out += replacer(token);
+    lastIndex = end;
+    startRe.lastIndex = end;
+  }
+  if (lastIndex === 0) return text;
+  out += text.slice(lastIndex);
+  return out;
+}
+
 function decodeUntilUrlOrDone(value: string, maxPasses = MAX_URL_DECODE_PASSES): string {
   let current = value;
   for (let i = 0; i < maxPasses; i += 1) {
     const trimmed = current.trim();
     if (
-      /^(?:https?:\/\/|\/\/[^/\s]|\/[^\s]*[?#;]|[?#]|[a-z][a-z0-9+.-]*:\/\/)/i.test(trimmed)
-      || (/^[a-zA-Z0-9._~:/@!$'()*+,;%-]+(?:[?#][^\s]*|;[a-zA-Z0-9_.%-]+=[^\s]*)$/.test(trimmed) && !/^[a-zA-Z0-9_.%-]+=/.test(trimmed))
+      SCHEME_OR_ROOT_URL_RE.test(trimmed)
+      || /^[?#]/.test(trimmed)
+      || isBareRelativeUrlLike(trimmed)
     ) {
       return current;
     }
@@ -140,9 +218,13 @@ function decodeUntilUrlOrDone(value: string, maxPasses = MAX_URL_DECODE_PASSES):
   return current;
 }
 
-function isSensitiveParamKey(key: string): boolean {
+function isSensitiveParamKey(key: string, extraSecrets?: readonly string[]): boolean {
   const decodedKey = decodePercentIteratively(key);
-  return SENSITIVE_QUERY_KEYS.test(key) || SENSITIVE_QUERY_KEYS.test(decodedKey);
+  return (
+    SENSITIVE_QUERY_KEYS.test(key)
+    || SENSITIVE_QUERY_KEYS.test(decodedKey)
+    || redactLocalText(decodedKey, extraSecrets) !== decodedKey
+  );
 }
 
 function scrubSemicolonParts(
@@ -151,9 +233,12 @@ function scrubSemicolonParts(
   extraSecrets?: readonly string[],
   options?: { readonly isPathSegment?: boolean | undefined },
 ): string {
-  if (!rawSegment.includes(';')) return rawSegment;
-  const parts = rawSegment.split(';');
-  const hasKvParam = parts.slice(1).some((p) => p.includes('='));
+  const normalized = options?.isPathSegment && /%3b/i.test(rawSegment)
+    ? rawSegment.replace(/%3b/gi, ';')
+    : rawSegment;
+  if (!normalized.includes(';')) return rawSegment;
+  const parts = normalized.split(';');
+  const hasKvParam = parts.slice(1).some((p) => p.includes('=') || isSensitiveParamKey(p, extraSecrets));
   if (!hasKvParam) return rawSegment;
   const kept: string[] = [];
   const head = parts[0] ?? '';
@@ -164,7 +249,7 @@ function scrubSemicolonParts(
     if (eqIdx > 0) {
       const k = head.slice(0, eqIdx);
       const v = head.slice(eqIdx + 1);
-      if (!isSensitiveParamKey(k)) {
+      if (!isSensitiveParamKey(k, extraSecrets)) {
         kept.push(`${k}=${sanitizeQueryParamValue(v, depth, extraSecrets)}`);
       }
     } else {
@@ -178,10 +263,18 @@ function scrubSemicolonParts(
     if (eqIdx > 0) {
       const k = part.slice(0, eqIdx);
       const v = part.slice(eqIdx + 1);
-      if (isSensitiveParamKey(k)) continue;
-      const safeVal = sanitizeQueryParamValue(v, depth, extraSecrets);
+      if (isSensitiveParamKey(k, extraSecrets)) continue;
+      if (options?.isPathSegment && depth >= MAX_NESTED_URL_DEPTH) {
+        kept.push(`${k}=[REDACTED_NESTED_URL]`);
+        continue;
+      }
+      const nextDepth = options?.isPathSegment ? depth + 1 : depth;
+      const cleanVal = sanitizeQueryParamValue(v, nextDepth, extraSecrets);
+      const safeVal = options?.isPathSegment && cleanVal !== v && /[/?#;]/.test(cleanVal)
+        ? encodeURIComponent(cleanVal)
+        : cleanVal;
       kept.push(`${k}=${safeVal}`);
-    } else if (!isSensitiveParamKey(part)) {
+    } else if (!isSensitiveParamKey(part, extraSecrets)) {
       const decoded = decodePercentIteratively(part);
       const redacted = redactLocalText(decoded, extraSecrets);
       kept.push(redacted !== decoded ? redacted : redactLocalText(part, extraSecrets));
@@ -193,6 +286,30 @@ function scrubSemicolonParts(
 function scrubUrlPath(rawPathname: string, depth: number, extraSecrets?: readonly string[]): string {
   const segments = rawPathname.split('/');
   const scrubbedSegments = segments.map((seg) => {
+    const decodedRaw = decodePercentIteratively(seg);
+    const decodedTrimmed = decodedRaw.trim();
+    // L-1: Recursively scrub percent-encoded nested URLs embedded inside a path segment
+    // (e.g. `/go/https%3A%2F%2Fapp.example%2Fcb%3Fcode%3Dsecret_oauth_code_123`) before matrix splitting.
+    const isFullNestedPathUrl =
+      /^https?:\/\//i.test(decodedTrimmed)
+      || /^\/\/[^/\s]/.test(decodedTrimmed)
+      || /^[a-z][a-z0-9+.-]*:\/\//i.test(decodedTrimmed);
+    const hasMatrixBeforeQuery = (() => {
+      const norm = /%3b/i.test(seg) ? seg.replace(/%3b/gi, ';') : seg;
+      const qIdx = norm.indexOf('?');
+      const semiIdx = norm.indexOf(';');
+      return semiIdx >= 0 && (qIdx === -1 || semiIdx < qIdx);
+    })();
+    const isRelativeNestedPathUrl = !hasMatrixBeforeQuery
+      && ((decodedTrimmed.includes('?') && decodedTrimmed.includes('=')) || decodedTrimmed.includes('#'));
+    if (isFullNestedPathUrl || isRelativeNestedPathUrl) {
+      if (depth >= MAX_NESTED_URL_DEPTH) {
+        return '[REDACTED_NESTED_URL]';
+      }
+      const nestedClean = sanitizeQueryParamValue(seg, depth + 1, extraSecrets);
+      return encodeURIComponent(nestedClean);
+    }
+
     const matrixScrubbed = scrubSemicolonParts(seg, depth, extraSecrets, { isPathSegment: true });
     const decoded = decodePercentIteratively(matrixScrubbed);
     const redacted = redactLocalText(decoded, extraSecrets);
@@ -208,12 +325,13 @@ function scrubUrlQueryString(rawSearch: string, depth: number, extraSecrets?: re
   const stripped = rawSearch.startsWith('?') ? rawSearch.slice(1) : rawSearch;
   if (!stripped) return '';
   const kept = new URLSearchParams();
-  // Split on both '&' and ';' when ';' introduces key=value parameters (e.g. ?a=1;jsessionid=SECRET)
+  // Split on both '&' and ';' when ';' introduces key=value parameters or sensitive flags
   const ampParts = stripped.split('&');
   for (const ampPart of ampParts) {
     if (!ampPart) continue;
-    const semiParts = ampPart.includes(';') && ampPart.split(';').slice(1).some((p) => p.includes('='))
-      ? ampPart.split(';')
+    const semiCandidates = ampPart.includes(';') ? ampPart.split(';') : null;
+    const semiParts = semiCandidates && semiCandidates.slice(1).some((p) => p.includes('=') || isSensitiveParamKey(p, extraSecrets))
+      ? semiCandidates
       : [ampPart];
     for (const piece of semiParts) {
       if (!piece) continue;
@@ -232,7 +350,7 @@ function scrubUrlQueryString(rawSearch: string, depth: number, extraSecrets?: re
       } catch {
         val = rawVal;
       }
-      if (isSensitiveParamKey(rawKey) || isSensitiveParamKey(key)) {
+      if (isSensitiveParamKey(rawKey, extraSecrets) || isSensitiveParamKey(key, extraSecrets)) {
         continue;
       }
       kept.append(key, sanitizeQueryParamValue(val, depth, extraSecrets));
@@ -248,10 +366,10 @@ function scrubUrlQueryParams(params: URLSearchParams, depth: number, extraSecret
     params.delete(key);
   }
   for (const [key, val] of entries) {
-    if (isSensitiveParamKey(key)) {
+    if (isSensitiveParamKey(key, extraSecrets)) {
       continue;
     }
-    if (val.includes(';') && val.split(';').slice(1).some((p) => p.includes('='))) {
+    if (val.includes(';') && val.split(';').slice(1).some((p) => p.includes('=') || isSensitiveParamKey(p, extraSecrets))) {
       const cleaned = scrubSemicolonParts(val, depth, extraSecrets);
       params.append(key, cleaned);
       continue;
@@ -260,53 +378,68 @@ function scrubUrlQueryParams(params: URLSearchParams, depth: number, extraSecret
   }
 }
 
+function parseTolerantQuerySegments(
+  raw: string,
+): Array<{ readonly key: string; readonly value: string | undefined }> | null {
+  if (!raw.includes('=') && !/[&;]/.test(raw)) return null;
+  const parts = raw.split(/[&;]/);
+  const out: Array<{ readonly key: string; readonly value: string | undefined }> = [];
+  let hasKvPair = false;
+  for (const token of parts) {
+    if (!token) continue;
+    const eqIdx = token.indexOf('=');
+    if (eqIdx === 0) return null;
+    if (eqIdx === -1) {
+      if (!/^[a-zA-Z0-9_.%-]{1,128}$/.test(token)) return null;
+      out.push({ key: token, value: undefined });
+      continue;
+    }
+    const key = token.slice(0, eqIdx).trim();
+    if (!/^[a-zA-Z0-9_.%-]{1,128}$/.test(key)) return null;
+    hasKvPair = true;
+    out.push({ key, value: token.slice(eqIdx + 1) });
+  }
+  return out.length > 0 && (hasKvPair || out.length >= 2) ? out : null;
+}
+
 function trySanitizeNestedQueryPairs(
   fullTrimmed: string,
   depth: number,
   extraSecrets?: readonly string[],
 ): string | null {
-  if (!fullTrimmed.includes('=')) return null;
-  const rawParts = fullTrimmed.split(/[&;]/);
-  const parsedPairs: Array<readonly [string, string]> = [];
-  let hasSensitive = false;
-  let hasEmbeddedUrlOrSecret = false;
-  for (const part of rawParts) {
-    if (!part) continue;
-    const eqIdx = part.indexOf('=');
-    if (eqIdx <= 0) return null;
-    const k = part.slice(0, eqIdx).trim();
-    const v = part.slice(eqIdx + 1);
-    if (!/^[a-zA-Z0-9_.%-]{1,128}$/.test(k)) return null;
-    if (isSensitiveParamKey(k)) {
-      hasSensitive = true;
-    }
-    if (/https?:\/\//i.test(v) || redactLocalText(decodePercentIteratively(v), extraSecrets) !== decodePercentIteratively(v)) {
-      hasEmbeddedUrlOrSecret = true;
-    }
-    parsedPairs.push([k, v]);
+  const pairs = parseTolerantQuerySegments(fullTrimmed);
+  if (!pairs) return null;
+  if (depth >= MAX_NESTED_URL_DEPTH) {
+    return pairs.some((p) => isSensitiveParamKey(p.key, extraSecrets)) ? '[REDACTED_NESTED_URL]' : null;
   }
-  if (parsedPairs.length === 0 || (!hasSensitive && !hasEmbeddedUrlOrSecret)) return null;
-  if (depth >= MAX_NESTED_URL_DEPTH) return '[REDACTED_NESTED_URL]';
-  const out = new URLSearchParams();
-  for (const [k, v] of parsedPairs) {
-    if (isSensitiveParamKey(k)) continue;
-    out.append(k, sanitizeQueryParamValue(v, depth + 1, extraSecrets));
+  const rebuilt: string[] = [];
+  let changed = false;
+  for (const pair of pairs) {
+    if (isSensitiveParamKey(pair.key, extraSecrets)) {
+      changed = true;
+      continue;
+    }
+    if (pair.value === undefined) {
+      rebuilt.push(pair.key);
+    } else {
+      const cleanVal = sanitizeQueryParamValue(pair.value, depth + 1, extraSecrets);
+      if (cleanVal !== pair.value) changed = true;
+      rebuilt.push(`${pair.key}=${cleanVal}`);
+    }
   }
-  return redactLocalText(out.toString(), extraSecrets);
+  if (!changed) return null;
+  return redactLocalText(rebuilt.join('&'), extraSecrets);
 }
 
 function sanitizeQueryParamValue(rawValue: string, depth: number, extraSecrets?: readonly string[]): string {
   const stepDecoded = decodeUntilUrlOrDone(rawValue);
   const stepTrimmed = stepDecoded.trim();
   const isBareQueryOrHash = /^[?#]/.test(stepTrimmed);
-  const isSchemeOrRootUrl = /^(?:https?:\/\/|\/\/[^/\s]|\/[^\s]*[?#;]|[a-z][a-z0-9+.-]*:\/\/)/i.test(stepTrimmed);
-  // H-22: Also detect relative URLs without a leading `/` (e.g. `oauth/cb?code=secret`, `cb?ticket=xyz#frag`, `app;jsessionid=1`)
-  const isBareRelativeUrl = !isSchemeOrRootUrl
-    && !isBareQueryOrHash
-    && /^[a-zA-Z0-9._~:/@!$'()*+,;%-]+(?:[?#][^\s]*|;[a-zA-Z0-9_.%-]+=[^\s]*)$/.test(stepTrimmed)
-    && !/^[a-zA-Z0-9_.%-]+=/.test(stepTrimmed);
+  const isRootRelativeUrl = !/^\/\/[^/\s]/.test(stepTrimmed) && /^\/[^\r\n"'<>]*(?:[?#]|;[a-zA-Z0-9_.%-]+=)/.test(stepTrimmed);
+  const isBareRelativeUrl = isBareRelativeUrlLike(stepTrimmed);
+  const isSchemeOrRootUrl = SCHEME_OR_ROOT_URL_RE.test(stepTrimmed);
 
-  if (isSchemeOrRootUrl || isBareQueryOrHash || isBareRelativeUrl) {
+  if (isSchemeOrRootUrl || isBareQueryOrHash || isBareRelativeUrl || isRootRelativeUrl) {
     if (depth >= MAX_NESTED_URL_DEPTH) {
       return '[REDACTED_NESTED_URL]';
     }
@@ -328,7 +461,7 @@ function sanitizeQueryParamValue(rawValue: string, depth: number, extraSecrets?:
       const queryOnly = hashIdx >= 0 ? stepTrimmed.slice(0, hashIdx) : stepTrimmed;
       return redactLocalText(scrubUrlQueryString(queryOnly, depth + 1, extraSecrets), extraSecrets);
     }
-    if (/^\/[^\s]*[?#;]/.test(stepTrimmed) || isBareRelativeUrl) {
+    if (isRootRelativeUrl || isBareRelativeUrl) {
       try {
         const synthetic = isBareRelativeUrl ? `/${stepTrimmed}` : stepTrimmed;
         const rel = new URL(synthetic, 'https://relative.invalid');
@@ -368,7 +501,7 @@ function sanitizeQueryParamValue(rawValue: string, depth: number, extraSecrets?:
     if (depth >= MAX_NESTED_URL_DEPTH) {
       return '[REDACTED_NESTED_URL]';
     }
-    sanitized = sanitized.replace(EMBEDDED_HTTP_URL_RE, (match) => {
+    sanitized = replaceEmbeddedHttpUrls(sanitized, (match) => {
       const nested = sanitizeBrowserHistoryUrlInternal(match, depth + 1, extraSecrets);
       return nested ? nested.url : '[REDACTED_NESTED_URL]';
     });
@@ -407,6 +540,57 @@ export function sanitizeBrowserHistoryUrl(
   extraSecrets?: readonly string[],
 ): { readonly url: string; readonly domain: string } | null {
   return sanitizeBrowserHistoryUrlInternal(rawUrl, 0, extraSecrets);
+}
+
+/**
+ * Scrub URL-borne credentials, sensitive query/matrix parameters, and fragments from browser
+ * history and bookmark titles (browsers routinely store the raw URL as title when a page has
+ * no `<title>`), then apply `redactLocalText`.
+ */
+export function sanitizeBrowserHistoryTitle(
+  rawTitle: string | null | undefined,
+  fallbackDomain: string,
+  extraSecrets?: readonly string[],
+): string {
+  const trimmed = (rawTitle ?? '').trim();
+  if (!trimmed) {
+    return redactLocalText(fallbackDomain, extraSecrets).slice(0, 200);
+  }
+  let out = trimmed;
+  if (!/\s/.test(trimmed)) {
+    if (/^https?:\/\//i.test(trimmed)) {
+      const clean = sanitizeBrowserHistoryUrlInternal(trimmed, 0, extraSecrets);
+      if (clean) return clean.url.slice(0, 200);
+    } else if (/^\/\/[^/\s]/.test(trimmed)) {
+      const clean = sanitizeBrowserHistoryUrlInternal(`https:${trimmed}`, 0, extraSecrets);
+      if (clean) return clean.url.replace(/^https:/i, '').slice(0, 200);
+    } else if (SCHEMELESS_URL_FULL_RE.test(trimmed)) {
+      const clean = sanitizeBrowserHistoryUrlInternal(`https://${trimmed}`, 0, extraSecrets);
+      if (clean) return clean.url.replace(/^https:\/\//i, '').slice(0, 200);
+    } else if (/^\/[^\s"'<>]*(?:[?#]|;[a-zA-Z0-9_.%-]+=)/.test(trimmed)) {
+      return sanitizeQueryParamValue(trimmed, 0, extraSecrets).slice(0, 200);
+    }
+  }
+  if (/https?:\/\//i.test(out)) {
+    out = replaceEmbeddedHttpUrls(out, (match) => {
+      const nested = sanitizeBrowserHistoryUrlInternal(match, 0, extraSecrets);
+      return nested ? nested.url : '[REDACTED_URL]';
+    });
+  }
+  if (/[?#;]/.test(out)) {
+    out = out.replace(EMBEDDED_SCHEMELESS_URL_RE, (match, offset: number, full: string) => {
+      if (offset >= 3 && full.slice(offset - 3, offset) === '://') return match;
+      const nested = sanitizeBrowserHistoryUrlInternal(`https://${match}`, 0, extraSecrets);
+      return nested ? nested.url.replace(/^https:\/\//i, '') : match;
+    });
+  }
+  if (/(?:^|\s)\/[^\s"'<>]*(?:[?#]|;[a-zA-Z0-9_.%-]+=)/.test(out)) {
+    out = out.replace(/(^|\s)(\/[^\s"'<>]*(?:[?#]|;[a-zA-Z0-9_.%-]+=)[^\s"'<>]*)/g, (_m, lead: string, rel: string) => {
+      return `${lead}${sanitizeQueryParamValue(rel, 0, extraSecrets)}`;
+    });
+  }
+  const redacted = redactLocalText(out, extraSecrets).trim();
+  return (redacted || redactLocalText(fallbackDomain, extraSecrets)).slice(0, 200);
 }
 
 function resolveTrustedOsPrefix(absPath: string): { readonly base: string; readonly tailSegments: readonly string[] } {
@@ -813,7 +997,7 @@ export function readLocalBrowserHistory(
             out.push({
               url: safe.url,
               domain: safe.domain,
-              title: redactLocalText((r.title || safe.domain).trim(), extraSecrets).slice(0, 200),
+              title: sanitizeBrowserHistoryTitle(r.title, safe.domain, extraSecrets),
               visitCount: Math.max(1, r.visit_count),
               lastVisitAt,
               ...(r.transition !== null ? { transition: decodeChromiumTransition(r.transition) } : {}),
@@ -846,7 +1030,7 @@ export function readLocalBrowserHistory(
             out.push({
               url: safe.url,
               domain: safe.domain,
-              title: redactLocalText((r.title || safe.domain).trim(), extraSecrets).slice(0, 200),
+              title: sanitizeBrowserHistoryTitle(r.title, safe.domain, extraSecrets),
               visitCount: Math.max(1, r.visit_count),
               lastVisitAt,
               source: 'history',
@@ -887,7 +1071,7 @@ export function readLocalBrowserHistory(
                 out.push({
                   url: safe.url,
                   domain: safe.domain,
-                  title: redactLocalText((r.title || safe.domain).trim(), extraSecrets).slice(0, 200),
+                  title: sanitizeBrowserHistoryTitle(r.title, safe.domain, extraSecrets),
                   visitCount: 1,
                   lastVisitAt: addedAt,
                   source: 'bookmark',
@@ -926,7 +1110,7 @@ export function readLocalBrowserHistory(
             out.push({
               url: safe.url,
               domain: safe.domain,
-              title: redactLocalText((r.title || safe.domain).trim(), extraSecrets).slice(0, 200),
+              title: sanitizeBrowserHistoryTitle(r.title, safe.domain, extraSecrets),
               visitCount: Math.max(1, r.visit_count),
               lastVisitAt,
               source: 'history',
@@ -949,7 +1133,7 @@ export function readLocalBrowserHistory(
         const urlMatches = rawBookmarks.matchAll(/<key>URLString<\/key>\s*<string>([^<]+)<\/string>/g);
         for (const m of urlMatches) {
           if (out.length >= limit) break;
-          const safe = sanitizeBrowserHistoryUrl(m[1] ?? '', extraSecrets);
+          const safe = sanitizeBrowserHistoryUrl(decodeXmlEntities(m[1] ?? ''), extraSecrets);
           if (!safe) continue;
           if (domainFilter && safe.domain !== domainFilter && !safe.domain.endsWith(`.${domainFilter}`)) continue;
           out.push({
@@ -975,7 +1159,7 @@ export function readLocalBrowserHistory(
               out.push({
                 url: safe.url,
                 domain: safe.domain,
-                title: redactLocalText((rec.name || safe.domain).trim(), extraSecrets).slice(0, 200),
+                title: sanitizeBrowserHistoryTitle(rec.name, safe.domain, extraSecrets),
                 visitCount: 1,
                 lastVisitAt,
                 source: 'bookmark',

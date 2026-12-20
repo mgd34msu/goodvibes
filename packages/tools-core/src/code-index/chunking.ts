@@ -105,12 +105,18 @@ interface AstGrepModLike {
   parse(lang: unknown, source: string): { root(): AstGrepNodeLike };
 }
 
+function isAstGrepModLike(mod: unknown): mod is AstGrepModLike {
+  if (!mod || typeof mod !== 'object') return false;
+  const lang: unknown = Reflect.get(mod, 'Lang');
+  return typeof Reflect.get(mod, 'parse') === 'function' && Boolean(lang) && typeof lang === 'object';
+}
+
 let cachedAstGrep: AstGrepModLike | null | undefined;
 async function loadAstGrep(): Promise<AstGrepModLike | null> {
   if (cachedAstGrep !== undefined) return cachedAstGrep;
   try {
-    const mod = (await import('@ast-grep/napi')) as unknown as AstGrepModLike;
-    cachedAstGrep = mod && typeof mod.parse === 'function' ? mod : null;
+    const rawMod: unknown = await import('@ast-grep/napi');
+    cachedAstGrep = isAstGrepModLike(rawMod) ? rawMod : null;
   } catch {
     cachedAstGrep = null;
   }

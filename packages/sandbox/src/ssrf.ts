@@ -1,7 +1,6 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
-import type { LookupAddress } from 'node:dns';
 
 const RESTRICTED_HOSTS = new Set([
   'localhost',
@@ -543,12 +542,12 @@ export function pinnedHttpRequest(
   const hasHost = Object.keys(headers).some((k) => k.toLowerCase() === 'host');
   if (!hasHost) headers['host'] = targetUrl.host;
 
-  const lookup = (
-    _host: string,
-    opts: unknown,
-    cb: (err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void,
+  const lookup: NonNullable<http.RequestOptions['lookup']> = (
+    _host,
+    opts,
+    cb,
   ): void => {
-    const allRequested = typeof opts === 'object' && opts !== null && (opts as { all?: boolean }).all === true;
+    const allRequested = typeof opts === 'object' && opts !== null && opts.all === true;
     if (allRequested) {
       cb(null, [{ address: pinnedAddress, family }]);
     } else {
@@ -609,7 +608,7 @@ export function pinnedHttpRequest(
       method: init?.method ?? 'GET',
       headers,
       agent: false,
-      lookup: lookup as unknown as http.RequestOptions['lookup'],
+      lookup,
       ...(isHttps ? { servername: IP_LITERAL_RE.test(hostname) ? undefined : hostname } : {}),
     };
 

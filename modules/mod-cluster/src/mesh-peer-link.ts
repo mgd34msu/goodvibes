@@ -33,6 +33,7 @@ import {
   isValidTransportPeerId,
   validateMeshNodeId,
 } from './mesh-framing.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 const IP_LITERAL_HOST_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|\[?[0-9a-fA-F:]+\]?)$/;
 
@@ -158,8 +159,6 @@ export class MemoryClusterMesh {
  *   ANY outbound broadcast (`*`) or targeted delivery to that socket.
  * - Wraps every `ws.send(...)` in `try/catch` and cleanly prunes broken sockets so one dead peer never aborts broadcasts.
  */
-type BunWebSocketCtor = new (url: string | URL, options?: Bun.WebSocketOptions) => WebSocket;
-
 const WS_HANDSHAKE_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_WS_HANDSHAKE_HEADER_BYTES = 16 * 1024;
 const MAX_WS_FRAGMENTS = 1024;
@@ -726,8 +725,7 @@ function openBunWebSocket(url: string, options?: Bun.WebSocketOptions): WsLikeSo
   } catch {
     // Fall through to native WebSocket error handling for invalid URLs
   }
-  const Ctor = WebSocket as unknown as BunWebSocketCtor;
-  return (options ? new Ctor(url, options) : new Ctor(url)) as unknown as WsLikeSocket;
+  return Reflect.construct(WebSocket, options ? [url, options] : [url]) as WsLikeSocket;
 }
 
 export class WsMeshTransport implements ClusterTransport {
@@ -864,7 +862,7 @@ export class WsMeshTransport implements ClusterTransport {
       if (this.closed) return;
       this.pruneStaleUnauthenticatedSockets();
     }, pruneIntervalMs);
-    (this.preAuthPruneTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.preAuthPruneTimer);
   }
 
   private armOutboundPreAuthDeadline(peerId: string, state: OutboundPeerSocketState): void {
@@ -1908,7 +1906,7 @@ export class WsMeshTransport implements ClusterTransport {
                 cleanupFailedSocket();
                 rejectPromise(new Error(`Timed out connecting to cluster mesh peer "${peerId}"`));
               }, attemptTimeoutMs);
-              (timer as unknown as { unref?: () => void }).unref?.();
+              unrefTimer(timer);
 
               ws.addEventListener('open', () => {
                 if (settled) return;
@@ -1992,7 +1990,7 @@ export class WsMeshTransport implements ClusterTransport {
             cleanupFailedSocket(err);
             rejectAuth(err);
           }, remainingMs);
-          (timer as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(timer);
           state.authWaiters.push({
             resolve: () => {
               if (settled) return;

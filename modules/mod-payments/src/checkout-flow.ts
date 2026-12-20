@@ -7,6 +7,7 @@ import type { CardMaterialStore } from './card-material.ts';
 import { safeDecodePercent, type CardFieldGuard } from './card-redaction.ts';
 import { extractCanonicalHostname, registrableDomain, type ApprovedCheckoutDecision } from './fill-card.ts';
 import { formatMinorUnits, minorUnitsToUsd, normalizeCurrencyCode, stripInvisibleFormatChars, type MinorUnits } from './money.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export type PaymentEntryTransport = 'local-cli' | 'local-webui' | 'paired-channel' | 'remote-unpaired' | 'agent-tool';
 
@@ -926,7 +927,7 @@ export class PurchaseWindowManager {
         const scrubbedReply = scrubReplyForJudgment(cleanedTrimmed, active.sessionId);
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(new Error('Security code reply classification timed out')), 15_000);
-        (timer as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(timer);
         let run: Awaited<ReturnType<typeof securityCodeReplyBattery.run>> | null = null;
         try {
           run = await securityCodeReplyBattery.run(
@@ -997,7 +998,7 @@ export class PurchaseWindowManager {
       const scrubbedSummary = this.redactor ? this.redactor.redact(redactLocalText(rawSummary, extra), active.sessionId) : redactLocalText(rawSummary, extra);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(new Error('Payment reply classification timed out')), 15_000);
-      (timer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timer);
       let run: Awaited<ReturnType<typeof paymentReplyBattery.run>> | null = null;
       try {
         run = await paymentReplyBattery.run(

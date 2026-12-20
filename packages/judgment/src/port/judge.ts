@@ -159,7 +159,7 @@ function calibratedBandsKey(bands: PortCalibratedBands | undefined): CanonicalCa
 }
 
 /** The decision a cached answer belongs to: site, battery and version, the port's model, revision and calibrated bands, the questions, the caller's key. */
-function cacheKey(site: string, battery: Battery<BatteryItems>, port: JudgmentPort, model: string, asked: readonly string[], key: string): string {
+function cacheKey(site: string, battery: Pick<Battery<BatteryItems>, 'name' | 'version'>, port: JudgmentPort, model: string, asked: readonly string[], key: string): string {
   return JSON.stringify([
     site,
     battery.name,
@@ -237,7 +237,7 @@ async function judgeAsked<Items extends BatteryItems, R>(o: Omit<JudgeOptions<It
   const port = o.port;
   if (port === undefined) return fallback('unavailable', 'no decision model is installed');
 
-  const battery = o.battery as unknown as Battery<BatteryItems>;
+  const battery = o.battery;
   const model = battery.model ?? port.model;
   const cache = o.cache === undefined ? undefined : o.cache.scope === 'process' ? processCache(port) : o.cache.store;
   const key = o.cache === undefined ? undefined : cacheKey(o.site, battery, port, model, asked, o.cache.key);

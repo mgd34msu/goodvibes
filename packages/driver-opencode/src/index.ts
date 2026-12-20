@@ -42,6 +42,7 @@ import {
   type ContainedProcessHandle,
   type SpawnSandboxPolicy,
 } from '@goodvibes/sandbox';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export type OpenCodeFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -383,7 +384,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           }
           await new Promise<void>((r) => {
             const t = setTimeout(r, 100);
-            (t as unknown as { unref?: () => void }).unref?.();
+            unrefTimer(t);
           });
         }
         if (childExited || portConflict || !healthReady) return [];
@@ -609,7 +610,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           }
           await new Promise<void>((r) => {
             const t = setTimeout(r, 150);
-            (t as unknown as { unref?: () => void }).unref?.();
+            unrefTimer(t);
           });
         }
         assertChildAlive();
@@ -1248,7 +1249,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         const turnTimeoutTimer = setTimeout(() => {
           turnTimeoutAbort.abort();
         }, effectiveTurnTimeoutMs);
-        (turnTimeoutTimer as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(turnTimeoutTimer);
         const combinedSignal = AbortSignal.any([
           signal,
           turnInterruptAbort.signal,
@@ -1293,7 +1294,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           resolveEventBusReady();
         };
         eventBusReadyTimer = setTimeout(markEventBusReady, 2_000);
-        (eventBusReadyTimer as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(eventBusReadyTimer);
         if (combinedSignal.aborted) {
           markEventBusReady();
         } else {
@@ -1331,7 +1332,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
                     eventStreamAbort.signal.removeEventListener('abort', onSleepAbort);
                     r();
                   }, delayMs);
-                  (t as unknown as { unref?: () => void }).unref?.();
+                  unrefTimer(t);
                   eventStreamAbort.signal.addEventListener('abort', onSleepAbort, { once: true });
                 });
                 if (eventStreamAbort.signal.aborted) return;

@@ -1,0 +1,730 @@
+import { randomUUID } from 'node:crypto';
+import { compactWireIds } from '@goodvibes/client-runtime';
+import type { RiskClass } from '@goodvibes/contracts';
+import { WebSocketOutbox } from '@goodvibes/kernel';
+import {
+  callNeedsStepUp,
+  describeStepUpRefusal,
+  type RemoteAccessService,
+} from '@goodvibes/mod-remote-access';
+import {
+  authorizePrincipalSessionScope,
+  isPeerPrincipal,
+  isRestrictedDevicePrincipal,
+  isSessionScopedPrincipal,
+  PEER_DENIED_EVENT_DOMAINS,
+  requestOriginStorage,
+  requestPrincipalStorage,
+  requestRelayedStorage,
+  requestRpcTransportStorage,
+  requestTransportStorage,
+  RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS,
+  sanitizeEventEnvelopeForPrincipal,
+  sanitizeSnapshotForPrincipal,
+  toPrincipalIdempotencyScope,
+  type ActiveLiveWsClient,
+  type AuthPrincipal,
+  type DeviceAuthKind,
+  type RequestTransportKind,
+  type SessionScopeLookup,
+  type WsData,
+} from '../auth-principals.ts';
+import type { DaemonContext } from '../daemon-context.ts';
+import {
+  createPreviewTunnelSession,
+  hasPreviewTunnelScope,
+} from '../preview-tunnel.ts';
+
+export function createBunWebsocketHandler(
+  daemon: DaemonContext,
+  sessionScopeLookup: SessionScopeLookup,
+): NonNullable<Parameters<typeof Bun.serve<WsData>>[0]['websocket']> {
+  const { sink, registry, live, auth, activePreviewTunnels, activeRemotePowerIds } = daemon;
+
+  return {
+    maxPayloadLength: 32 * 1024 * 1024,
+    open(ws) {
+      if (live.daemonStopped) {
+        try { ws.close(1001, 'Daemon shutting down'); } catch { /* already closed */ }
+        return;
+      }
+      const principal = ws.data.principal;
+      if (!principal) {
+        try { ws.close(4001, 'Unauthorized'); } catch { /* already closed */ }
+        return;
+      }
+      const closeSocket = (code: number, reason: string): void => {
+        try { ws.close(code, reason); } catch { /* already closed */ }
+      };
+      const detachAndClose = (code: number, reason: string): void => {
+        if (ws.data.tunnelSession) {
+          const ts = ws.data.tunnelSession;
+          ws.data.tunnelSession = undefined;
+          activePreviewTunnels.delete(ts);
+          ts.close(code, reason);
+        }
+        const handlers = ws.data.handlers;
+        ws.data.handlers = undefined;
+        handlers?.onClose();
+        if (ws.data.deviceWsEntry) {
+          auth.activeDeviceWsEntries.delete(ws.data.deviceWsEntry);
+          const remoteSignalId = ws.data.remotePowerSignalId ?? `ws_${ws.data.deviceWsEntry.deviceId}`;
+          ws.data.remotePowerSignalId = undefined;
+          if (activeRemotePowerIds.has(remoteSignalId)) {
+            activeRemotePowerIds.delete(remoteSignalId);
+            if (live.powerManager) {
+              void live.powerManager.setWorkSignal({
+                signal: 'activeRemoteSessions',
+                action: 'decrement',
+                id: remoteSignalId,
+              }).catch(() => {});
+            }
+          }
+          ws.data.deviceWsEntry = undefined;
+        }
+        if (ws.data.relayCodeEntry) {
+          auth.activeRelayCodeWsEntries.delete(ws.data.relayCodeEntry);
+          ws.data.relayCodeEntry = undefined;
+        }
+        if (ws.data.cookieId && ws.data.cookieCloser) {
+          const set = auth.activeCookieWsClosers.get(ws.data.cookieId);
+          if (set) {
+            set.delete(ws.data.cookieCloser);
+            if (set.size === 0) auth.activeCookieWsClosers.delete(ws.data.cookieId);
+          }
+          ws.data.cookieCloser = undefined;
+        }
+        if (ws.data.liveWsClient) {
+          auth.activeLiveWsClients.delete(ws.data.liveWsClient);
+          ws.data.liveWsClient = undefined;
+        }
+        if (ws.data.outbox) {
+          const existingOutbox = ws.data.outbox;
+          ws.data.outbox = undefined;
+          auth.activeWsOutboxes.delete(existingOutbox);
+          existingOutbox.close();
+        }
+        closeSocket(code, reason);
+      };
+      ws.data.closeSocket = detachAndClose;
+      if (!auth.isCookieSessionAlive(ws.data.cookieId)) {
+        detachAndClose(4001, 'Session expired or logged out');
+        return;
+      }
+      if (ws.data.presentedRelayCode) {
+        if (!live.remoteAccessService) {
+          detachAndClose(4001, 'Relay code revoked');
+          return;
+        }
+        live.remoteAccessService.revokeExpiredPairingRelayCodes();
+        if (!live.remoteAccessService.relayCodes.isCodeActive(ws.data.presentedRelayCode)) {
+          detachAndClose(4001, 'Relay code revoked');
+          return;
+        }
+        const relayCodeEntry = {
+          relayCode: ws.data.presentedRelayCode,
+          close: () => detachAndClose(4001, 'Relay code revoked'),
+        };
+        ws.data.relayCodeEntry = relayCodeEntry;
+        auth.activeRelayCodeWsEntries.add(relayCodeEntry);
+      }
+      if (ws.data.kind === 'preview-tunnel') {
+        const target = ws.data.tunnelTarget;
+        if (!target) {
+          detachAndClose(4000, 'Missing preview tunnel target');
+          return;
+        }
+        if (!hasPreviewTunnelScope(principal)) {
+          detachAndClose(4003, 'Preview tunnel scope revoked');
+          return;
+        }
+        if (ws.data.cookieId) {
+          let set = auth.activeCookieWsClosers.get(ws.data.cookieId);
+          if (!set) {
+            set = new Set<() => void>();
+            auth.activeCookieWsClosers.set(ws.data.cookieId, set);
+          }
+          const cookieCloser = (): void => detachAndClose(4001, 'Session logged out');
+          ws.data.cookieCloser = cookieCloser;
+          set.add(cookieCloser);
+        }
+        const peerTunnelWs = isPeerPrincipal(principal);
+        if (principal.kind === 'device') {
+          const deviceWsEntry = {
+            deviceId: principal.deviceId,
+            authKind: (peerTunnelWs ? 'peer' : 'device') as DeviceAuthKind,
+            close: () => detachAndClose(4003, 'Device revoked'),
+          };
+          ws.data.deviceWsEntry = deviceWsEntry;
+          auth.activeDeviceWsEntries.add(deviceWsEntry);
+        }
+        const tunnel = createPreviewTunnelSession({
+          ws: {
+            send: (data) => {
+              if (live.daemonStopped || sink.isClosed()) {
+                detachAndClose(1001, 'Daemon shutting down');
+                return 0;
+              }
+              if (!auth.isCookieSessionAlive(ws.data.cookieId)) {
+                detachAndClose(4001, 'Session expired or logged out');
+                return 0;
+              }
+              if (ws.data.presentedRelayCode && !auth.isPresentedRelayCodeActive(ws.data.presentedRelayCode)) {
+                detachAndClose(4001, 'Relay code revoked');
+                return 0;
+              }
+              const liveTunnelNow = auth.revalidateStoredPrincipal({
+                rawToken: ws.data.rawToken,
+                principal: ws.data.principal,
+                authSource: ws.data.authSource,
+              });
+              if (!liveTunnelNow) {
+                detachAndClose(4001, 'Unauthorized');
+                return 0;
+              }
+              ws.data.principal = liveTunnelNow;
+              if (!hasPreviewTunnelScope(liveTunnelNow)) {
+                detachAndClose(4003, 'Preview tunnel scope revoked');
+                return 0;
+              }
+              return ws.send(data);
+            },
+            close: (code, reason) => closeSocket(code ?? 1000, reason ?? 'Tunnel closed'),
+            getBufferedAmount: () => {
+              const candidate: unknown = Reflect.get(ws, 'getBufferedAmount');
+              if (typeof candidate !== 'function') return 0;
+              const amount: unknown = (candidate as () => unknown).call(ws);
+              return typeof amount === 'number' ? amount : 0;
+            },
+          },
+          target,
+          onTeardown: () => {
+            activePreviewTunnels.delete(tunnel);
+            if (ws.data.tunnelSession === tunnel) {
+              ws.data.tunnelSession = undefined;
+            }
+          },
+        });
+        ws.data.tunnelSession = tunnel;
+        activePreviewTunnels.add(tunnel);
+        return;
+      }
+      const outbox = new WebSocketOutbox({
+        send: (chunk) => ws.send(chunk),
+        close: (code, reason) => {
+          detachAndClose(code ?? 1008, reason ?? 'WebSocket outbox closed');
+        },
+        getBufferedAmount: () => {
+          const candidate: unknown = Reflect.get(ws, 'getBufferedAmount');
+          if (typeof candidate !== 'function') return 0;
+          const amount: unknown = (candidate as () => unknown).call(ws);
+          return typeof amount === 'number' ? amount : 0;
+        },
+        get readyState() {
+          return ws.readyState;
+        },
+      }, undefined, (count) => {
+        for (let i = 0; i < count; i += 1) {
+          auth.incrementWsEventsDropped();
+        }
+      });
+      ws.data.outbox = outbox;
+      auth.activeWsOutboxes.add(outbox);
+      const revalidateWsPrincipal = (): AuthPrincipal | null => {
+        if (!auth.isCookieSessionAlive(ws.data.cookieId)) {
+          detachAndClose(4001, 'Session expired or logged out');
+          return null;
+        }
+        const liveCustomNow = auth.revalidateStoredPrincipal({
+          rawToken: ws.data.rawToken,
+          principal: ws.data.principal,
+          authSource: ws.data.authSource,
+        });
+        if (!liveCustomNow) {
+          detachAndClose(4001, 'Unauthorized');
+          return null;
+        }
+        ws.data.principal = liveCustomNow;
+        if (ws.data.presentedRelayCode && !auth.isPresentedRelayCodeActive(ws.data.presentedRelayCode)) {
+          detachAndClose(4001, 'Relay code revoked');
+          return null;
+        }
+        return liveCustomNow;
+      };
+      const liveWsClient: ActiveLiveWsClient = {
+        getPrincipal: () => ws.data.principal,
+        revalidatePrincipal: revalidateWsPrincipal,
+        sendCustomEvent: (envelope: Readonly<Record<string, unknown>>): boolean => {
+          if (!revalidateWsPrincipal()) return false;
+          const frame = { kind: 'event', envelope };
+          const payload = ws.data.compactWire === true ? compactWireIds(frame) : frame;
+          outbox.send(JSON.stringify(payload));
+          return true;
+        },
+      };
+      ws.data.liveWsClient = liveWsClient;
+      auth.activeLiveWsClients.add(liveWsClient);
+      if (ws.data.cookieId) {
+        let set = auth.activeCookieWsClosers.get(ws.data.cookieId);
+        if (!set) {
+          set = new Set<() => void>();
+          auth.activeCookieWsClosers.set(ws.data.cookieId, set);
+        }
+        const cookieCloser = (): void => detachAndClose(4001, 'Session logged out');
+        ws.data.cookieCloser = cookieCloser;
+        set.add(cookieCloser);
+      }
+      const peerWs = isPeerPrincipal(principal);
+      if (principal.kind === 'device') {
+        const deviceWsEntry = {
+          deviceId: principal.deviceId,
+          authKind: (peerWs ? 'peer' : 'device') as DeviceAuthKind,
+          close: () => detachAndClose(4003, 'Device revoked'),
+        };
+        ws.data.deviceWsEntry = deviceWsEntry;
+        auth.activeDeviceWsEntries.add(deviceWsEntry);
+        const remoteSignalId = `ws_${principal.deviceId}_${randomUUID().slice(0, 8)}`;
+        ws.data.remotePowerSignalId = remoteSignalId;
+        const remoteReason = `Remote device session: ${principal.deviceId}`;
+        activeRemotePowerIds.set(remoteSignalId, remoteReason);
+        if (live.powerManager) {
+          void live.powerManager.setWorkSignal({
+            signal: 'activeRemoteSessions',
+            action: 'increment',
+            id: remoteSignalId,
+            reason: remoteReason,
+          }).catch(() => {});
+        }
+      }
+      const checkWsSessionAndRelayAlive = (): { readonly code: string; readonly message: string; readonly status: number } | null => {
+        if (live.daemonStopped || sink.isClosed()) {
+          detachAndClose(1001, 'Daemon shutting down');
+          return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
+        }
+        if (!auth.isCookieSessionAlive(ws.data.cookieId)) {
+          detachAndClose(4001, 'Session expired or logged out');
+          return { code: 'UNAUTHORIZED', message: 'Session expired or logged out', status: 401 };
+        }
+        if (ws.data.presentedRelayCode) {
+          if (!live.remoteAccessService) {
+            detachAndClose(4001, 'Relay code revoked');
+            return { code: 'RELAY_CODE_REVOKED', message: 'Presented relay code is missing, unknown, or revoked.', status: 401 };
+          }
+          live.remoteAccessService.revokeExpiredPairingRelayCodes();
+          if (!live.remoteAccessService.relayCodes.isCodeActive(ws.data.presentedRelayCode)) {
+            detachAndClose(4001, 'Relay code revoked');
+            return { code: 'RELAY_CODE_REVOKED', message: 'Presented relay code is missing, unknown, or revoked.', status: 401 };
+          }
+        }
+        const liveNow = auth.revalidateStoredPrincipal({
+          rawToken: ws.data.rawToken,
+          principal: ws.data.principal,
+          authSource: ws.data.authSource,
+        });
+        if (!liveNow) {
+          detachAndClose(4001, 'Unauthorized');
+          return { code: 'UNAUTHORIZED', message: 'Unauthorized', status: 401 };
+        }
+        ws.data.principal = liveNow;
+        return null;
+      };
+      ws.data.handlers = live.hub!.attach({
+        send: (frame) => {
+          if (!auth.isCookieSessionAlive(ws.data.cookieId)) {
+            detachAndClose(4001, 'Session expired or logged out');
+            return false;
+          }
+          const liveWsNow = auth.revalidateStoredPrincipal({
+            rawToken: ws.data.rawToken,
+            principal: ws.data.principal,
+            authSource: ws.data.authSource,
+          });
+          if (!liveWsNow) {
+            detachAndClose(4001, 'Unauthorized');
+            return false;
+          }
+          ws.data.principal = liveWsNow;
+          if (ws.data.presentedRelayCode && !auth.isPresentedRelayCodeActive(ws.data.presentedRelayCode)) {
+            detachAndClose(4001, 'Relay code revoked');
+            return false;
+          }
+          let outFrame: unknown = frame;
+          const liveWsPrincipal = ws.data.principal;
+          if (
+            isPeerPrincipal(liveWsPrincipal)
+            || isRestrictedDevicePrincipal(liveWsPrincipal)
+            || isSessionScopedPrincipal(liveWsPrincipal)
+          ) {
+            if (frame.kind === 'event') {
+              const sanitizedEnv = sanitizeEventEnvelopeForPrincipal(frame.envelope, liveWsPrincipal);
+              if (!sanitizedEnv) {
+                return true;
+              }
+              outFrame = sanitizedEnv === frame.envelope
+                ? frame
+                : { ...frame, envelope: sanitizedEnv };
+            } else if (frame.kind === 'snapshot') {
+              outFrame = {
+                ...frame,
+                snapshot: sanitizeSnapshotForPrincipal(frame.snapshot, liveWsPrincipal),
+              };
+            }
+          }
+          const payload = ws.data.compactWire === true ? compactWireIds(outFrame) : outFrame;
+          outbox.send(JSON.stringify(payload));
+          return true;
+        },
+        ...(!peerWs && !isRestrictedDevicePrincipal(principal) && !isSessionScopedPrincipal(principal) && ws.data.compactWire !== true
+          ? {
+              sendRaw: (serialized: string) => {
+                if (!auth.isCookieSessionAlive(ws.data.cookieId)) {
+                  detachAndClose(4001, 'Session expired or logged out');
+                  return false;
+                }
+                const liveRawNow = auth.revalidateStoredPrincipal({
+                  rawToken: ws.data.rawToken,
+                  principal: ws.data.principal,
+                  authSource: ws.data.authSource,
+                });
+                if (!liveRawNow) {
+                  detachAndClose(4001, 'Unauthorized');
+                  return false;
+                }
+                ws.data.principal = liveRawNow;
+                if (
+                  isPeerPrincipal(liveRawNow)
+                  || isRestrictedDevicePrincipal(liveRawNow)
+                  || isSessionScopedPrincipal(liveRawNow)
+                ) {
+                  detachAndClose(4001, 'Principal scope narrowed');
+                  return false;
+                }
+                if (ws.data.presentedRelayCode && !auth.isPresentedRelayCodeActive(ws.data.presentedRelayCode)) {
+                  detachAndClose(4001, 'Relay code revoked');
+                  return false;
+                }
+                outbox.send(serialized);
+                return true;
+              },
+            }
+          : {}),
+        close: () => {
+          detachAndClose(4003, 'Device revoked');
+        },
+        ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
+        ...(principal.sessionId ? { sessionId: principal.sessionId } : {}),
+        getPrincipalScope: () => toPrincipalIdempotencyScope(ws.data.principal),
+        authorize: (method, riskClass) => {
+          const livePrincipal = ws.data.principal;
+          if (!livePrincipal) return 'Unauthorized';
+          return auth.authorizeDaemonRpc(livePrincipal, method, riskClass);
+        },
+        authorizeSubscribe: (domains) => {
+          const livePrincipal = ws.data.principal;
+          if (!livePrincipal) return 'Unauthorized';
+          if (isPeerPrincipal(livePrincipal) && domains?.some((d) => PEER_DENIED_EVENT_DOMAINS.has(d))) {
+            return 'Peer links cannot subscribe to restricted event domains';
+          }
+          if (
+            isRestrictedDevicePrincipal(livePrincipal)
+            && domains?.some((d) => RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS.has(d))
+          ) {
+            return 'Device lacks admin scope to subscribe to restricted event domains';
+          }
+          return null;
+        },
+        beforeRpc: async (frame, rawAssembled) => {
+          const preCheckFailure = checkWsSessionAndRelayAlive();
+          if (preCheckFailure) {
+            return preCheckFailure;
+          }
+          const scopedDeny = authorizePrincipalSessionScope(
+            ws.data.principal,
+            frame.method,
+            frame.params,
+            sessionScopeLookup,
+          );
+          if (scopedDeny) {
+            return { code: 'FORBIDDEN', message: scopedDeny, status: 403 };
+          }
+          if (ws.data.isRelayed !== true) {
+            return null;
+          }
+          let stepUpRequired = false;
+          try {
+            if (live.daemonStopped || sink.isClosed()) {
+              detachAndClose(1001, 'Daemon shutting down');
+              return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
+            }
+            stepUpRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+          } catch {
+            if (live.daemonStopped || sink.isClosed()) {
+              detachAndClose(1001, 'Daemon shutting down');
+              return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
+            }
+            stepUpRequired = true;
+          }
+          if (!stepUpRequired) {
+            return null;
+          }
+          const livePrincipal = ws.data.principal;
+          if (!livePrincipal) {
+            return { code: 'UNAUTHORIZED', message: 'Unauthorized', status: 401 };
+          }
+          const methodName = frame.method;
+          if (methodName === 'stepup.challenge.mint') {
+            return null;
+          }
+          const meta = registry.listMethods().find((m) => m.method === methodName);
+          const riskClass = meta?.riskClass as RiskClass | undefined;
+          if (!meta || !riskClass || !callNeedsStepUp({ riskClass }, 'WS')) {
+            return null;
+          }
+          const authzDenied = auth.authorizeDaemonRpc(livePrincipal, methodName, riskClass);
+          if (authzDenied) {
+            return { code: 'FORBIDDEN', message: authzDenied, status: 403 };
+          }
+          if (!live.remoteAccessService) {
+            const guidance = describeStepUpRefusal('no-credentials-registered');
+            return {
+              code: 'STEP_UP_REQUIRED',
+              refusalCode: 'no-credentials-registered',
+              nextAction: guidance.nextAction,
+              next: guidance.next,
+              message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
+              status: 428,
+            };
+          }
+          const paramsObj = frame.params && typeof frame.params === 'object' && !Array.isArray(frame.params)
+            ? (frame.params as Record<string, unknown>)
+            : undefined;
+          const assertionHeader = frame.stepUpAssertion
+            ?? (typeof rawAssembled['stepUpAssertion'] === 'string'
+              ? rawAssembled['stepUpAssertion']
+              : (typeof paramsObj?.['_stepUpAssertion'] === 'string' ? paramsObj['_stepUpAssertion'] : undefined));
+          const wsBoundPort = ws.data.boundPort ?? daemon.getBoundPort();
+          const { expectedOrigins, expectedRpId } = auth.resolveStepUpWebAuthnExpectations(wsBoundPort, ws.data.allowedOrigin);
+          const paramSessionId = typeof paramsObj?.['sessionId'] === 'string' && paramsObj['sessionId'].trim()
+            ? paramsObj['sessionId'].trim()
+            : undefined;
+          const principalId = livePrincipal.kind === 'owner' ? 'owner' : livePrincipal.deviceId;
+          const activeRid = live.relayReachabilityController?.rendezvousId ?? undefined;
+          let decision: Awaited<ReturnType<RemoteAccessService['stepUp']['evaluateStepUp']>>;
+          try {
+            decision = await live.remoteAccessService.stepUp.evaluateStepUp({
+              viaRelay: true,
+              methodFacts: { riskClass },
+              requireStepUp: true,
+              binding: {
+                method: 'WS',
+                path: methodName,
+                principalId,
+                ...(paramSessionId ? { sessionId: paramSessionId } : {}),
+                ...(activeRid ? { rendezvousId: activeRid } : {}),
+              },
+              expectedOrigin: [...expectedOrigins],
+              expectedRpId,
+              assertionHeader,
+              requireUserVerification: true,
+            });
+          } catch {
+            if (live.daemonStopped || sink.isClosed()) {
+              detachAndClose(1001, 'Daemon shutting down');
+              return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
+            }
+            return { code: 'STEP_UP_REQUIRED', message: 'Step-up verification failed.', status: 428 };
+          }
+          const postCheckFailure = checkWsSessionAndRelayAlive();
+          if (postCheckFailure) {
+            return postCheckFailure;
+          }
+          if (!decision.allowed) {
+            return {
+              code: 'STEP_UP_REQUIRED',
+              message: decision.reason,
+              status: 428,
+              ...(decision.refusalCode ? { refusalCode: decision.refusalCode } : {}),
+              ...(decision.nextAction ? { nextAction: decision.nextAction } : {}),
+              ...(decision.next ? { next: decision.next } : {}),
+            };
+          }
+          let stillRequired = false;
+          try {
+            if (live.daemonStopped || sink.isClosed()) {
+              detachAndClose(1001, 'Daemon shutting down');
+              return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
+            }
+            stillRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+          } catch {
+            if (live.daemonStopped || sink.isClosed()) {
+              detachAndClose(1001, 'Daemon shutting down');
+              return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
+            }
+            stillRequired = true;
+          }
+          if (!live.remoteAccessService && stillRequired) {
+            return {
+              code: 'STEP_UP_REQUIRED',
+              refusalCode: 'no-credentials-registered',
+              ...describeStepUpRefusal('no-credentials-registered'),
+              message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
+              status: 428,
+            };
+          }
+          const postRid = live.relayReachabilityController?.rendezvousId ?? undefined;
+          if (postRid !== activeRid) {
+            return {
+              code: 'STEP_UP_REQUIRED',
+              refusalCode: 'binding-mismatch',
+              ...describeStepUpRefusal('binding-mismatch'),
+              message: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
+              status: 428,
+            };
+          }
+          return null;
+        },
+        runRpc: (fn) => {
+          const livePrincipal = ws.data.principal;
+          if (!livePrincipal) {
+            return fn();
+          }
+          const liveTransport: RequestTransportKind = livePrincipal.kind === 'device'
+            ? 'paired-channel'
+            : ws.data.isRelayed === true
+              ? (ws.data.transport === 'paired-channel' ? 'paired-channel' : 'remote-unpaired')
+              : (ws.data.transport ?? 'remote-unpaired');
+          return requestPrincipalStorage.run(livePrincipal, () =>
+            requestTransportStorage.run(liveTransport, () =>
+              requestRpcTransportStorage.run('ws', () =>
+                requestRelayedStorage.run(ws.data.isRelayed === true, () =>
+                  requestOriginStorage.run(ws.data.allowedOrigin ?? null, fn),
+                ),
+              ),
+            ),
+          );
+        },
+      });
+    },
+    message(ws, message) {
+      const closeNow = (code: number, reason: string): void => {
+        if (ws.data.closeSocket) {
+          ws.data.closeSocket(code, reason);
+        } else {
+          try { ws.close(code, reason); } catch { /* already closed */ }
+        }
+      };
+      if (live.daemonStopped) {
+        closeNow(1001, 'Daemon shutting down');
+        return;
+      }
+      // Re-validate cookie session & live token principal on EVERY incoming WS message so
+      // logout, device revocation, expiry, and live permissions.mode peer-ceiling tightening take effect immediately!
+      if (!auth.isCookieSessionAlive(ws.data.cookieId)) {
+        closeNow(4001, 'Session expired or logged out');
+        return;
+      }
+      if (ws.data.presentedRelayCode) {
+        if (!live.remoteAccessService) {
+          closeNow(4001, 'Relay code revoked');
+          return;
+        }
+        live.remoteAccessService.revokeExpiredPairingRelayCodes();
+        if (!live.remoteAccessService.relayCodes.isCodeActive(ws.data.presentedRelayCode)) {
+          closeNow(4001, 'Relay code revoked');
+          return;
+        }
+      }
+      const livePrincipal = auth.revalidateStoredPrincipal({
+        rawToken: ws.data.rawToken,
+        principal: ws.data.principal,
+        authSource: ws.data.authSource,
+      });
+      if (!livePrincipal) {
+        closeNow(4001, 'Unauthorized');
+        return;
+      }
+      ws.data.principal = livePrincipal;
+      if (ws.data.kind === 'preview-tunnel') {
+        if (!hasPreviewTunnelScope(livePrincipal)) {
+          closeNow(4003, 'Preview tunnel scope revoked');
+          return;
+        }
+        ws.data.tunnelSession?.onWsMessage(message);
+        return;
+      }
+      const transport: RequestTransportKind = livePrincipal.kind === 'device'
+        ? 'paired-channel'
+        : ws.data.isRelayed === true
+          ? (ws.data.transport === 'paired-channel' ? 'paired-channel' : 'remote-unpaired')
+          : (ws.data.transport ?? 'remote-unpaired');
+      const raw = typeof message === 'string' ? message : Buffer.from(message).toString('utf8');
+      void requestPrincipalStorage.run(livePrincipal, () =>
+        requestTransportStorage.run(transport, () =>
+          requestRpcTransportStorage.run('ws', () =>
+            requestRelayedStorage.run(ws.data.isRelayed === true, () =>
+              requestOriginStorage.run(ws.data.allowedOrigin ?? null, () =>
+                ws.data.handlers?.onMessage(raw) ?? Promise.resolve(),
+              ),
+            ),
+          ),
+        ),
+      );
+    },
+    drain(ws) {
+      if (ws.data.kind === 'preview-tunnel') {
+        ws.data.tunnelSession?.onWsDrain();
+        return;
+      }
+      ws.data.outbox?.notifyDrain();
+    },
+    close(ws) {
+      if (ws.data.tunnelSession) {
+        const ts = ws.data.tunnelSession;
+        ws.data.tunnelSession = undefined;
+        activePreviewTunnels.delete(ts);
+        ts.close(1000, 'WebSocket closed');
+      }
+      ws.data.handlers?.onClose();
+      ws.data.handlers = undefined;
+      if (ws.data.deviceWsEntry) {
+        auth.activeDeviceWsEntries.delete(ws.data.deviceWsEntry);
+        const remoteSignalId = ws.data.remotePowerSignalId ?? `ws_${ws.data.deviceWsEntry.deviceId}`;
+        ws.data.remotePowerSignalId = undefined;
+        if (activeRemotePowerIds.has(remoteSignalId)) {
+          activeRemotePowerIds.delete(remoteSignalId);
+          if (live.powerManager) {
+            void live.powerManager.setWorkSignal({
+              signal: 'activeRemoteSessions',
+              action: 'decrement',
+              id: remoteSignalId,
+            }).catch(() => {});
+          }
+        }
+        ws.data.deviceWsEntry = undefined;
+      }
+      if (ws.data.relayCodeEntry) {
+        auth.activeRelayCodeWsEntries.delete(ws.data.relayCodeEntry);
+        ws.data.relayCodeEntry = undefined;
+      }
+      if (ws.data.cookieId) {
+        const set = auth.activeCookieWsClosers.get(ws.data.cookieId);
+        if (set) {
+          if (ws.data.cookieCloser) {
+            set.delete(ws.data.cookieCloser);
+            ws.data.cookieCloser = undefined;
+          }
+          if (set.size === 0) auth.activeCookieWsClosers.delete(ws.data.cookieId);
+        }
+      }
+      if (ws.data.liveWsClient) {
+        auth.activeLiveWsClients.delete(ws.data.liveWsClient);
+        ws.data.liveWsClient = undefined;
+      }
+      if (ws.data.outbox) {
+        auth.activeWsOutboxes.delete(ws.data.outbox);
+        ws.data.outbox.close();
+        ws.data.outbox = undefined;
+      }
+    },
+  };
+}

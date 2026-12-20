@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { DriverIdSchema, type DriverId, type ModuleContext } from '@goodvibes/contracts';
+import { DriverIdSchema, type DriverId, type ModuleContext, unrefTimer } from '@goodvibes/contracts';
 import { ANTIGRAVITY_TESTING_NOTE } from '@goodvibes/driver-antigravity';
 import { assertProviderDriverCompatible, type AgentDriver } from '@goodvibes/driver-core';
 import {
@@ -1661,7 +1661,7 @@ export function registerProviderRpcs(
       }
       pruneSubscriptionFlows();
     }, clampedTtl);
-    (rec.timeoutTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(rec.timeoutTimer);
   };
 
   ctx.registerRpc({

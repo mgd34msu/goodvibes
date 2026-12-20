@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomInt } from 'node:crypto';
 import { redactLocalText } from '@goodvibes/redaction';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Structured provider failure classification, Retry-After + jitter retry policy,
@@ -554,7 +555,7 @@ export class ProviderHealthTracker {
       signal?.addEventListener('abort', onAbort, { once: true });
       if (earliestExpiry !== undefined) {
         timer = setTimeout(onDone, Math.max(1, earliestExpiry - now));
-        (timer as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(timer);
       }
     });
   }

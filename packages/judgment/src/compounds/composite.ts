@@ -63,7 +63,11 @@ export function defineCompositeScore<const D extends string, const P extends str
     checkFixtures: (port, options) => battery.checkFixtures(port, options),
     async score(port, state, options = {}) {
       const run = await battery.run(port, state, { pattern: 'composite', ...options });
-      const dimensions = run.readings as unknown as Record<D, ScoreReading>;
+      const dimensionsRecord: Record<string, ScoreReading> = {};
+      for (const dimension of dimensionNames) {
+        dimensionsRecord[dimension] = run.readings[dimension];
+      }
+      const dimensions = dimensionsRecord as Record<D, ScoreReading>;
       const composites = Object.fromEntries(
         (Object.entries(spec.profiles) as [P, Readonly<Record<D, number>>][]).map(([profile, weights]) => {
           const weighted = dimensionNames.reduce((sum, dimension) => sum + weights[dimension] * dimensions[dimension].normalized, 0);

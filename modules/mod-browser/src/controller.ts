@@ -1,0 +1,903 @@
+import { randomUUID } from 'node:crypto';
+import type { JudgmentPort } from '@goodvibes/judgment';
+import type { ExposureTracker } from '@goodvibes/policy';
+import { redactLocalText } from '@goodvibes/redaction';
+import {
+  assertSafeServiceBaseUrl,
+  pinnedHttpRequestAnyAddress,
+  resolveSafePublicDestination,
+  resolveSafeServiceDestination,
+  type DnsLookupFn,
+  type ResolvedDestination,
+} from '@goodvibes/sandbox';
+import type { CdpSessionClient } from './cdp-client.ts';
+import {
+  ManagedChromiumManager,
+  type ManagedChromiumOptions,
+  type ManagedChromiumStatus,
+} from './chromium-launcher.ts';
+import {
+  actRefInternalImpl,
+  assessPageSafetyImpl,
+  clickInternalImpl,
+  remediateFailureImpl,
+  snapshotControlsInternalImpl,
+  typeImpl,
+} from './controller-actions.ts';
+import type { BrowserControllerHost, CdpTargetEntry } from './controller-host.ts';
+import {
+  clearPagesImpl,
+  closePageImpl,
+  closePagesForSessionImpl,
+  openPageImpl,
+} from './controller-lifecycle.ts';
+import {
+  cookiesImpl,
+  discoverHistoryProfilesImpl,
+  evaluateImpl,
+  fillSecretBatchImpl,
+  readHistoryImpl,
+  screenshotImpl,
+  secretFillImpl,
+  snapshotImpl,
+} from './controller-secrets.ts';
+import type { BrowserHistoryItem, BrowserHistoryProfile } from './history-readers.ts';
+import { markPaymentCheckoutAction } from './order-submission.ts';
+import {
+  DefaultCardFieldGuard,
+  type CardFieldGuard,
+  type SecretFillBatchResult,
+  type SecretFillTarget,
+} from './secret-fill.ts';
+import type { BrowserControlSnapshot, BrowserPageControlSnapshot } from './snapshot.ts';
+import type {
+  BrowserFailureRemediationResult,
+  BrowserFetchLike,
+  BrowserPageSession,
+  BrowserRefActionInput,
+  BrowserTaintLedgerPort,
+} from './url-guard.ts';
+import {
+  assertSafeBrowserUrl,
+  MAX_OPEN_PAGES,
+  parsePinnedHttpsOrigin,
+} from './url-guard.ts';
+
+export class BrowserController {
+  private static readonly MAX_EPOCH_TOMBSTONES = 2_048;
+  private readonly controllerGuardTag = `__gv_net_guard_${randomUUID().replace(/-/g, '')}`;
+  private readonly pages = new Map<string, BrowserPageSession>();
+  private readonly cdpClients = new Map<string, CdpSessionClient>();
+  private readonly cdpTargetIds = new Map<string, CdpTargetEntry>();
+  private readonly ownPrimaryTargetIds = new Set<string>();
+  private readonly ownPrimaryTargetClaimCallbacks = new Set<(targetId: string) => void>();
+  private readonly childTargetOwners = new Map<string, Set<string>>();
+  private readonly cdpSupportsFrameTree = new WeakSet<CdpSessionClient>();
+  private readonly pageCleanupCallbacks = new Map<string, () => Promise<void>>();
+  private readonly pendingCloseCleanups = new Set<Promise<void>>();
+  private readonly internalControlSelectors = new Map<string, Map<string, string>>();
+  private readonly inFlightCdpOpens = new Set<CdpSessionClient>();
+  private readonly rebindingBlockedHosts = new Set<string>();
+  private clearGen = 0;
+  private secretContainmentEpochSeq = 0;
+  private readonly controlSnapshots = new Map<string, BrowserPageControlSnapshot>();
+  private readonly secretFilledPages = new Set<string>();
+  private readonly secretFilledSelectorsByPage = new Map<string, Set<string>>();
+  private readonly secretContainmentEpochByPage = new Map<string, number>();
+  private readonly secretFillChainsByPage = new Map<string, Promise<void>>();
+  private readonly armedSessionsByPage = new Map<string, Set<string>>();
+  private readonly guard: CardFieldGuard;
+  private readonly chromiumManager: ManagedChromiumManager;
+  private configuredCdpBaseUrl?: string | undefined;
+  private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
+  private readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+  private readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+  private readonly taintLedger?: BrowserTaintLedgerPort | undefined;
+  private readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+  private readonly dnsLookupFn?: DnsLookupFn | undefined;
+  private readonly allowPageWebSockets: boolean;
+
+  constructor(
+    private readonly exposure?: ExposureTracker,
+    private readonly fetchImpl: BrowserFetchLike = fetch,
+    options?: {
+      readonly cdpBaseUrl?: string | undefined;
+      readonly secretResolver?: ((key: string) => string | undefined) | undefined;
+      readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+      readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+      readonly taintLedger?: BrowserTaintLedgerPort | undefined;
+      readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+      readonly cardFieldGuard?: CardFieldGuard | undefined;
+      readonly chromiumManager?: ManagedChromiumManager | undefined;
+      readonly dnsLookupFn?: DnsLookupFn | undefined;
+      readonly allowPageWebSockets?: boolean | undefined;
+      readonly isNeverRun?: ((command: string) => boolean) | undefined;
+    },
+  ) {
+    const rawCdp = options?.cdpBaseUrl ?? process.env['GOODVIBES_BROWSER_CDP_URL'];
+    this.configuredCdpBaseUrl = rawCdp?.trim() ? assertSafeServiceBaseUrl(rawCdp, 'GOODVIBES_BROWSER_CDP_URL') : undefined;
+    this.secretResolver = options?.secretResolver;
+    this.secretResolverAsync = options?.secretResolverAsync;
+    this.secretValuesProvider = options?.secretValuesProvider;
+    this.taintLedger = options?.taintLedger;
+    this.judgmentPort = options?.judgmentPort;
+    this.dnsLookupFn = options?.dnsLookupFn;
+    this.allowPageWebSockets = Boolean(options?.allowPageWebSockets);
+    this.guard = options?.cardFieldGuard ?? new DefaultCardFieldGuard();
+    this.chromiumManager = options?.chromiumManager ?? new ManagedChromiumManager({
+      fetchImpl: this.fetchImpl as typeof fetch,
+      ...(this.secretValuesProvider ? { extraSecrets: this.secretValuesProvider } : {}),
+      ...(this.dnsLookupFn ? { dnsLookupFn: this.dnsLookupFn } : {}),
+      ...(options?.isNeverRun ? { isNeverRun: options.isNeverRun } : {}),
+    });
+  }
+
+  /** Expose the shared CardFieldGuard object identity for structural verification by `mod-payments`. */
+  cardFieldGuard(): CardFieldGuard {
+    return this.guard;
+  }
+
+  /** Return the current URL for an open browser page (structural port for `mod-payments`). */
+  getPageUrl(pageId: string): string | undefined {
+    const page = this.pages.get(pageId);
+    if (!page) return undefined;
+    return this.scrubForPage(page.url, pageId, page.sessionId);
+  }
+
+  private async resolveLiveUrlWithUserinfoMarker(
+    rawHref: string,
+    pageId: string,
+    sessionId?: string,
+  ): Promise<{ readonly safe: URL; readonly cleanUrl: string; readonly markedUrl: string }> {
+    let rawHasUserinfo = false;
+    let urlForValidation = rawHref;
+    try {
+      const rawParsed = new URL(rawHref);
+      rawHasUserinfo = Boolean(rawParsed.username || rawParsed.password);
+      if (rawHasUserinfo) {
+        rawParsed.username = '';
+        rawParsed.password = '';
+        urlForValidation = rawParsed.toString();
+      }
+    } catch {
+      // Handled by resolveSafeUrl below
+    }
+    const safe = await this.resolveSafeUrl(urlForValidation);
+    const cleanUrl = this.scrubForPage(safe.toString(), pageId, sessionId);
+    let markedUrl = cleanUrl;
+    if (rawHasUserinfo) {
+      // Preserve a credential-free userinfo marker so secretFill / fillCard / checkout verification
+      // fail closed on URLs carrying embedded userinfo without leaking real credentials.
+      try {
+        const marked = new URL(cleanUrl);
+        marked.username = 'redacted';
+        markedUrl = marked.toString();
+      } catch {
+        const marked = new URL(safe.toString());
+        marked.username = 'redacted';
+        markedUrl = marked.toString();
+      }
+    }
+    return { safe, cleanUrl, markedUrl };
+  }
+
+  /**
+   * Pair every browser exposure with a matching non-empty `taintLedger.recordRead()` entry
+   * so `PolicyGate` step 2b per-field taint clearance never dead-ends on uncovered browser origins.
+   */
+  private recordBrowserExposure(sessionId: string, origin: string, text?: string): void {
+    this.exposure?.record(sessionId, 'browser', origin);
+    const nonEmptyText = text && text.trim().length > 0 ? text : origin;
+    this.taintLedger?.recordRead(sessionId, 'browser', origin, nonEmptyText);
+  }
+
+  private sanitizeUrlForTaint(url: URL, sessionId?: string): string {
+    const clean = new URL(url.toString());
+    clean.username = '';
+    clean.password = '';
+    const redacted = redactLocalText(clean.toString(), this.secretValuesProvider?.());
+    return this.guard.redact(redacted, sessionId);
+  }
+
+  private resolveInternalSelector(pageId: string, ctrl: BrowserControlSnapshot): string {
+    return this.internalControlSelectors.get(pageId)?.get(ctrl.ref) ?? ctrl.selector;
+  }
+
+  private resolvePossiblyRedactedSelector(pageId: string, selector: string): string {
+    if (!selector.includes('[REDACTED_CVV]') && !selector.includes('[REDACTED_CARD_FIELD]')) {
+      return selector;
+    }
+    const snap = this.controlSnapshots.get(pageId);
+    const rawMap = this.internalControlSelectors.get(pageId);
+    if (!snap || !rawMap) return selector;
+    const match = snap.controls.find((c) => c.selector === selector);
+    if (!match) return selector;
+    return rawMap.get(match.ref) ?? selector;
+  }
+
+  private static isCdpMethodNotFoundError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const cdpCode = (err as { cdpCode?: unknown }).cdpCode;
+    if (cdpCode === -32601) return true;
+    const msg = err instanceof Error ? err.message : String(err);
+    return /wasn't found|method not found|not implemented|unknown method/i.test(msg);
+  }
+
+  /**
+   * Query Chromium's authoritative browser/frame tree URL (`Page.getFrameTree`, with `Target.getTargetInfo` fallback
+   * ONLY for endpoints that do not implement `Page.getFrameTree`).
+   * Immune to main-world JavaScript tampering (`window.String`, `location`, `JSON.stringify`, etc.)
+   * and fails CLOSED on transient `Page.getFrameTree` errors instead of downgrading to main-world evaluation.
+   */
+  private async getAuthoritativeFrameInfo(
+    cdp: CdpSessionClient,
+    cdpSessionId?: string,
+  ): Promise<{
+    readonly frameId?: string | undefined;
+    readonly url?: string | undefined;
+    readonly securityOrigin?: string | undefined;
+    readonly hasFrameTree: boolean;
+  }> {
+    let frameTreeSupported = this.cdpSupportsFrameTree.has(cdp);
+    try {
+      const treeRes = await cdp.send('Page.getFrameTree', {}, cdpSessionId);
+      const frameTree = treeRes['frameTree'] as { frame?: { id?: unknown; url?: unknown; securityOrigin?: unknown } } | undefined;
+      const frame = frameTree?.frame;
+      if (frame && typeof frame === 'object') {
+        this.cdpSupportsFrameTree.add(cdp);
+        const frameId = typeof frame.id === 'string' && frame.id ? frame.id : undefined;
+        const url = typeof frame.url === 'string' ? frame.url : undefined;
+        const securityOrigin = typeof frame.securityOrigin === 'string' && frame.securityOrigin ? frame.securityOrigin : undefined;
+        return {
+          ...(frameId ? { frameId } : {}),
+          ...(url !== undefined ? { url } : {}),
+          ...(securityOrigin ? { securityOrigin } : {}),
+          hasFrameTree: true,
+        };
+      }
+      if (frameTreeSupported) {
+        throw new Error('Failed to query authoritative frame tree: Page.getFrameTree returned no frame metadata.');
+      }
+    } catch (err) {
+      if (frameTreeSupported || !BrowserController.isCdpMethodNotFoundError(err)) {
+        throw new Error(
+          `Failed to query authoritative frame tree (Page.getFrameTree): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    try {
+      const targetRes = await cdp.send('Target.getTargetInfo', {}, cdpSessionId);
+      const info = targetRes['targetInfo'] as { url?: unknown } | undefined;
+      if (info && typeof info.url === 'string' && info.url) {
+        return { url: info.url, hasFrameTree: false };
+      }
+    } catch { /* ignore when synthetic CDP mock does not implement Target.getTargetInfo */ }
+    return { hasFrameTree: false };
+  }
+
+  /**
+   * Execute trusted DOM inspection/probing/typing/clicking in a fresh Chromium isolated V8 world
+   * (`Page.createIsolatedWorld` -> `Runtime.evaluate({ contextId })`) so page scripts in the main
+   * world can NEVER spoof `String`, `JSON`, `URL`, `Element.prototype`, or `ownerDocument`.
+   */
+  private async evaluateInIsolatedWorld(
+    cdp: CdpSessionClient,
+    expression: string,
+    options?: { readonly cdpSessionId?: string | undefined; readonly knownFrameId?: string | undefined },
+  ): Promise<{
+    readonly evalRes: Record<string, unknown>;
+    readonly frameUrl?: string | undefined;
+    readonly frameId?: string | undefined;
+    readonly isolated: boolean;
+  }> {
+    const frameInfo = await this.getAuthoritativeFrameInfo(cdp, options?.cdpSessionId);
+    const frameId = frameInfo.frameId ?? options?.knownFrameId;
+    const requireIsolation = frameInfo.hasFrameTree || this.cdpSupportsFrameTree.has(cdp);
+    let contextId: number | undefined;
+    if (requireIsolation && !frameId) {
+      throw new Error('Failed to create isolated V8 world for trusted DOM evaluation (missing frameId).');
+    }
+    if (frameId) {
+      let worldRes: Record<string, unknown> | undefined;
+      try {
+        worldRes = await cdp.send(
+          'Page.createIsolatedWorld',
+          { frameId, worldName: '__gv_trusted_dom' },
+          options?.cdpSessionId,
+        );
+      } catch (err) {
+        if (requireIsolation || !BrowserController.isCdpMethodNotFoundError(err)) {
+          throw new Error(
+            `Failed to create isolated V8 world for trusted DOM evaluation: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+      const rawCtxId = worldRes?.['executionContextId'];
+      if (typeof rawCtxId === 'number' && Number.isFinite(rawCtxId)) {
+        contextId = rawCtxId;
+      } else if (requireIsolation) {
+        throw new Error('Failed to create isolated V8 world for trusted DOM evaluation (missing executionContextId).');
+      }
+    }
+    const evalRes = await cdp.send(
+      'Runtime.evaluate',
+      {
+        expression,
+        returnByValue: true,
+        ...(contextId !== undefined ? { contextId } : {}),
+      },
+      options?.cdpSessionId,
+    );
+    return {
+      evalRes,
+      ...(frameInfo.url !== undefined ? { frameUrl: frameInfo.url } : {}),
+      ...(frameId ? { frameId } : {}),
+      isolated: contextId !== undefined,
+    };
+  }
+
+  /**
+   * Query the LIVE page URL authoritatively from Chromium's frame tree (`Page.getFrameTree`, never
+   * trusting main-world `window.location` when browser frame info is available), re-validate against
+   * `assertSafeBrowserUrl`, update `this.pages`, and record exposure on origin change.
+   */
+  async getLivePageUrl(pageId: string): Promise<string | undefined> {
+    const page = this.pages.get(pageId);
+    if (!page) return undefined;
+    const cdp = this.cdpClients.get(pageId);
+    if (!cdp) return this.scrubForPage(page.url, pageId, page.sessionId);
+
+    const frameInfo = await this.getAuthoritativeFrameInfo(cdp);
+    let rawHref = frameInfo.url ?? '';
+    if (!frameInfo.hasFrameTree && !rawHref) {
+      const res = await cdp.send('Runtime.evaluate', { expression: 'String(location.href || "")', returnByValue: true });
+      rawHref = typeof (res['result'] as { value?: unknown } | undefined)?.value === 'string'
+        ? String((res['result'] as { value?: unknown }).value)
+        : '';
+    }
+    const midPage = this.pages.get(pageId);
+    if (!midPage || this.cdpClients.get(pageId) !== cdp) return undefined;
+    if (!rawHref) return this.scrubForPage(midPage.url, pageId, midPage.sessionId);
+    const { safe, cleanUrl, markedUrl } = await this.resolveLiveUrlWithUserinfoMarker(rawHref, pageId, midPage.sessionId);
+    const livePage = this.pages.get(pageId);
+    if (!livePage || this.cdpClients.get(pageId) !== cdp) return undefined;
+    if (cleanUrl !== livePage.url) {
+      if (livePage.sessionId) {
+        this.recordBrowserExposure(livePage.sessionId, safe.origin, cleanUrl);
+      }
+      this.pages.set(pageId, { ...livePage, url: cleanUrl, updatedAt: Date.now() });
+    }
+    return markedUrl;
+  }
+
+  private getOrInitSecretContainmentEpoch(pageId: string): number {
+    const existing = this.secretContainmentEpochByPage.get(pageId);
+    if (existing !== undefined) return existing;
+    const next = ++this.secretContainmentEpochSeq;
+    this.secretContainmentEpochByPage.set(pageId, next);
+    return next;
+  }
+
+  private bumpSecretContainmentEpoch(pageId: string): number {
+    const next = ++this.secretContainmentEpochSeq;
+    this.secretContainmentEpochByPage.delete(pageId);
+    this.secretContainmentEpochByPage.set(pageId, next);
+    this.pruneClosedEpochTombstones();
+    return next;
+  }
+
+  private pruneClosedEpochTombstones(): void {
+    if (this.secretContainmentEpochByPage.size <= BrowserController.MAX_EPOCH_TOMBSTONES) return;
+    for (const key of this.secretContainmentEpochByPage.keys()) {
+      if (this.secretContainmentEpochByPage.size <= BrowserController.MAX_EPOCH_TOMBSTONES) break;
+      if (!this.pages.has(key)) {
+        this.secretContainmentEpochByPage.delete(key);
+      }
+    }
+  }
+
+  private assertPageLiveAndUncontained(
+    pageId: string,
+    cdp: CdpSessionClient,
+    startEpoch: number,
+    secretErrorMsg: string,
+  ): BrowserPageSession {
+    if (
+      this.hasActiveSecretContainment(pageId)
+      || this.secretContainmentEpochByPage.get(pageId) !== startEpoch
+    ) {
+      throw new Error(secretErrorMsg);
+    }
+    const currentPage = this.pages.get(pageId);
+    if (!currentPage || this.cdpClients.get(pageId) !== cdp) {
+      throw new Error(`Browser page "${pageId}" was closed while operation was in flight.`);
+    }
+    return currentPage;
+  }
+
+  private async withSecretFillLock<T>(pageId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.secretFillChainsByPage.get(pageId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => next, () => next);
+    this.secretFillChainsByPage.set(pageId, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.secretFillChainsByPage.get(pageId) === tail) {
+        this.secretFillChainsByPage.delete(pageId);
+      }
+    }
+  }
+
+  private effectiveCdpBaseUrl(): string | undefined {
+    const managedCdpBaseUrl = this.chromiumManager.getInternalCdpBaseUrl();
+    if (managedCdpBaseUrl) return managedCdpBaseUrl;
+    return this.configuredCdpBaseUrl;
+  }
+
+  isSecretContained(pageId: string): boolean {
+    return this.hasActiveSecretContainment(pageId);
+  }
+
+  private hasActiveSecretContainment(pageId: string): boolean {
+    if (this.secretFilledPages.has(pageId)) return true;
+    const page = this.pages.get(pageId);
+    if (page?.sessionId && this.guard.hasLiveMaterial(page.sessionId, pageId)) return true;
+    const armedSids = this.armedSessionsByPage.get(pageId);
+    if (armedSids) {
+      for (const sid of armedSids) {
+        if (this.guard.hasLiveMaterial(sid, pageId)) return true;
+      }
+    }
+    return this.guard.hasLiveMaterial('', pageId);
+  }
+
+  private resolveSnapshotSessionId(pageId: string, pageSessionId?: string): string | undefined {
+    const armedSids = this.armedSessionsByPage.get(pageId);
+    if (armedSids && armedSids.size > 0 && (!pageSessionId || !armedSids.has(pageSessionId) || armedSids.size > 1)) {
+      // Returning undefined instructs CardFieldGuard.redact to scrub across all armed sessions
+      return undefined;
+    }
+    return pageSessionId;
+  }
+
+  private scrubForPage(text: string, pageId: string, sessionId?: string): string {
+    let out = redactLocalText(text, this.secretValuesProvider?.());
+    out = this.guard.redact(out, sessionId, pageId);
+    const armedSids = this.armedSessionsByPage.get(pageId);
+    if (armedSids) {
+      for (const sid of armedSids) {
+        if (sid !== sessionId) out = this.guard.redact(out, sid, pageId);
+      }
+    }
+    return out;
+  }
+
+  async launchManagedChromium(options?: ManagedChromiumOptions): Promise<ManagedChromiumStatus> {
+    return this.chromiumManager.launch({
+      ...options,
+      judgmentPort: this.judgmentPort?.(),
+      ...(this.secretValuesProvider && !options?.extraSecrets ? { extraSecrets: this.secretValuesProvider } : {}),
+    });
+  }
+
+  getManagedChromiumStatus(): ManagedChromiumStatus {
+    return this.chromiumManager.getStatus();
+  }
+
+  async shutdownManagedChromium(): Promise<void> {
+    await this.chromiumManager.shutdown();
+  }
+
+  private async resolveSafeDestination(rawUrl: string): Promise<ResolvedDestination> {
+    const parsed = assertSafeBrowserUrl(rawUrl);
+    if (this.fetchImpl === fetch || this.dnsLookupFn !== undefined) {
+      return resolveSafePublicDestination(parsed.toString(), this.dnsLookupFn);
+    }
+    return { url: parsed, addresses: [] };
+  }
+
+  private async resolveSafeUrl(rawUrl: string): Promise<URL> {
+    const dest = await this.resolveSafeDestination(rawUrl);
+    return dest.url;
+  }
+
+  private async cdpServiceFetch(
+    rawBaseUrl: string,
+    path: string,
+    init: { readonly method: 'GET' | 'PUT'; readonly timeoutMs: number },
+  ): Promise<{ readonly resp: Response; readonly resolvedBase: string }> {
+    const dest = await resolveSafeServiceDestination(rawBaseUrl, 'GOODVIBES_BROWSER_CDP_URL', {
+      ...(this.dnsLookupFn ? { dnsLookupFn: this.dnsLookupFn } : {}),
+      ...(this.fetchImpl !== fetch && !this.dnsLookupFn ? { allowUnresolvedDns: true } : {}),
+    });
+    const resolvedBase = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
+    const targetUrl = new URL(`${resolvedBase}${path}`);
+    const signal = AbortSignal.timeout(init.timeoutMs);
+    if (this.fetchImpl === fetch && dest.addresses.length > 0) {
+      const resp = await pinnedHttpRequestAnyAddress(targetUrl, dest.addresses, {
+        method: init.method,
+        signal,
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`Unexpected redirect from CDP endpoint (HTTP ${resp.status})`);
+      }
+      return { resp, resolvedBase };
+    }
+    const resp = await this.fetchImpl(targetUrl.toString(), {
+      method: init.method,
+      redirect: 'error',
+      signal,
+    });
+    return { resp, resolvedBase };
+  }
+
+  private registerChildTargetOwner(ownerToken: string, childTargetId: string): void {
+    let owners = this.childTargetOwners.get(childTargetId);
+    if (!owners) {
+      owners = new Set<string>();
+      this.childTargetOwners.set(childTargetId, owners);
+    }
+    owners.add(ownerToken);
+  }
+
+  private releaseSingleChildTargetOwner(ownerToken: string, childTargetId: string): boolean {
+    const owners = this.childTargetOwners.get(childTargetId);
+    if (!owners) return true;
+    owners.delete(ownerToken);
+    if (owners.size === 0) {
+      this.childTargetOwners.delete(childTargetId);
+      return true;
+    }
+    return false;
+  }
+
+  private releaseAllChildTargetOwners(
+    ownerToken: string | undefined,
+    childTargetIds: ReadonlySet<string> | undefined,
+    excludePrimaryTargetId?: string,
+  ): string[] {
+    if (!childTargetIds || childTargetIds.size === 0) return [];
+    const releasable: string[] = [];
+    for (const cid of childTargetIds) {
+      const isLastOwner = ownerToken ? this.releaseSingleChildTargetOwner(ownerToken, cid) : true;
+      if (isLastOwner && cid !== excludePrimaryTargetId && !this.ownPrimaryTargetIds.has(cid)) {
+        releasable.push(cid);
+      }
+    }
+    return releasable;
+  }
+
+  private getHost(): BrowserControllerHost {
+    return {
+      controllerGuardTag: this.controllerGuardTag,
+      pages: this.pages,
+      cdpClients: this.cdpClients,
+      cdpTargetIds: this.cdpTargetIds,
+      ownPrimaryTargetIds: this.ownPrimaryTargetIds,
+      ownPrimaryTargetClaimCallbacks: this.ownPrimaryTargetClaimCallbacks,
+      childTargetOwners: this.childTargetOwners,
+      cdpSupportsFrameTree: this.cdpSupportsFrameTree,
+      pageCleanupCallbacks: this.pageCleanupCallbacks,
+      pendingCloseCleanups: this.pendingCloseCleanups,
+      internalControlSelectors: this.internalControlSelectors,
+      inFlightCdpOpens: this.inFlightCdpOpens,
+      rebindingBlockedHosts: this.rebindingBlockedHosts,
+      controlSnapshots: this.controlSnapshots,
+      secretFilledPages: this.secretFilledPages,
+      secretFilledSelectorsByPage: this.secretFilledSelectorsByPage,
+      secretContainmentEpochByPage: this.secretContainmentEpochByPage,
+      armedSessionsByPage: this.armedSessionsByPage,
+      guard: this.guard,
+      chromiumManager: this.chromiumManager,
+      fetchImpl: this.fetchImpl,
+      secretResolver: this.secretResolver,
+      secretResolverAsync: this.secretResolverAsync,
+      secretValuesProvider: this.secretValuesProvider,
+      judgmentPort: this.judgmentPort,
+      dnsLookupFn: this.dnsLookupFn,
+      allowPageWebSockets: this.allowPageWebSockets,
+      getClearGen: () => this.clearGen,
+      incrementClearGen: () => {
+        this.clearGen += 1;
+        return this.clearGen;
+      },
+      incrementSecretContainmentEpochSeq: () => {
+        this.secretContainmentEpochSeq += 1;
+        return this.secretContainmentEpochSeq;
+      },
+      resolveLiveUrlWithUserinfoMarker: (rawHref, pageId, sessionId) =>
+        this.resolveLiveUrlWithUserinfoMarker(rawHref, pageId, sessionId),
+      recordBrowserExposure: (sessionId, origin, text) => this.recordBrowserExposure(sessionId, origin, text),
+      sanitizeUrlForTaint: (url, sessionId) => this.sanitizeUrlForTaint(url, sessionId),
+      resolveInternalSelector: (pageId, ctrl) => this.resolveInternalSelector(pageId, ctrl),
+      resolvePossiblyRedactedSelector: (pageId, selector) => this.resolvePossiblyRedactedSelector(pageId, selector),
+      getAuthoritativeFrameInfo: (cdp, cdpSessionId) => this.getAuthoritativeFrameInfo(cdp, cdpSessionId),
+      evaluateInIsolatedWorld: (cdp, expression, options) => this.evaluateInIsolatedWorld(cdp, expression, options),
+      getLivePageUrl: (pageId) => this.getLivePageUrl(pageId),
+      getOrInitSecretContainmentEpoch: (pageId) => this.getOrInitSecretContainmentEpoch(pageId),
+      bumpSecretContainmentEpoch: (pageId) => this.bumpSecretContainmentEpoch(pageId),
+      pruneClosedEpochTombstones: () => this.pruneClosedEpochTombstones(),
+      assertPageLiveAndUncontained: (pageId, cdp, startEpoch, secretErrorMsg) =>
+        this.assertPageLiveAndUncontained(pageId, cdp, startEpoch, secretErrorMsg),
+      withSecretFillLock: (pageId, fn) => this.withSecretFillLock(pageId, fn),
+      effectiveCdpBaseUrl: () => this.effectiveCdpBaseUrl(),
+      hasActiveSecretContainment: (pageId) => this.hasActiveSecretContainment(pageId),
+      resolveSnapshotSessionId: (pageId, pageSessionId) => this.resolveSnapshotSessionId(pageId, pageSessionId),
+      scrubForPage: (text, pageId, sessionId) => this.scrubForPage(text, pageId, sessionId),
+      resolveSafeDestination: (rawUrl) => this.resolveSafeDestination(rawUrl),
+      resolveSafeUrl: (rawUrl) => this.resolveSafeUrl(rawUrl),
+      cdpServiceFetch: (rawBaseUrl, path, init) => this.cdpServiceFetch(rawBaseUrl, path, init),
+      registerChildTargetOwner: (ownerToken, childTargetId) => this.registerChildTargetOwner(ownerToken, childTargetId),
+      releaseSingleChildTargetOwner: (ownerToken, childTargetId) =>
+        this.releaseSingleChildTargetOwner(ownerToken, childTargetId),
+      releaseAllChildTargetOwners: (ownerToken, childTargetIds, excludePrimaryTargetId) =>
+        this.releaseAllChildTargetOwners(ownerToken, childTargetIds, excludePrimaryTargetId),
+      storePage: (page) => this.storePage(page),
+      recordUntrustedRead: (page, readerSessionId, rawUrl, taintText) =>
+        this.recordUntrustedRead(page, readerSessionId, rawUrl, taintText),
+      assertPageOwnedBySession: (pageId, callerSessionId) => this.assertPageOwnedBySession(pageId, callerSessionId),
+      requireCdp: (pageId) => this.requireCdp(pageId),
+      snapshotControls: (pageId, readerSessionId) => this.snapshotControls(pageId, readerSessionId),
+      fillSecretBatch: (pageId, targets, options) => this.fillSecretBatch(pageId, targets, options),
+    };
+  }
+
+  private storePage(page: BrowserPageSession): void {
+    if (this.pages.size >= MAX_OPEN_PAGES) {
+      const oldest = this.pages.keys().next().value;
+      if (oldest) this.close(oldest);
+    }
+    this.getOrInitSecretContainmentEpoch(page.pageId);
+    this.pages.set(page.pageId, page);
+  }
+
+  async open(url: string, sessionId?: string): Promise<BrowserPageSession> {
+    return openPageImpl(this.getHost(), url, sessionId);
+  }
+
+  private recordUntrustedRead(
+    page: BrowserPageSession,
+    readerSessionId: string | undefined,
+    rawUrl: string,
+    taintText?: string,
+  ): void {
+    const sids = new Set<string>();
+    if (page.sessionId) sids.add(page.sessionId);
+    if (readerSessionId) sids.add(readerSessionId);
+    if (sids.size === 0) return;
+    const origin = (() => {
+      try {
+        return new URL(rawUrl).origin;
+      } catch {
+        return rawUrl;
+      }
+    })();
+    for (const sid of sids) {
+      this.recordBrowserExposure(sid, origin, taintText);
+    }
+  }
+
+  assertPageOwnedBySession(pageId: string, callerSessionId?: string): void {
+    const page = this.pages.get(pageId);
+    if (!page) throw new Error(`Unknown browser page: ${pageId}`);
+    if (callerSessionId !== undefined && page.sessionId !== callerSessionId) {
+      throw new Error(
+        page.sessionId
+          ? `Refused browser access to page "${pageId}": page belongs to another session.`
+          : `Refused browser access to page "${pageId}": unowned operator page cannot be accessed by a session-scoped caller.`,
+      );
+    }
+  }
+
+  redactActivityText(text: string): string {
+    return redactLocalText(text, this.secretValuesProvider?.());
+  }
+
+  /** Capture a ref-indexed interactive control tree (`e1`, `e2`, ...), scrubbed via `CardFieldGuard`. */
+  async snapshotControls(pageId: string, readerSessionId?: string): Promise<BrowserPageControlSnapshot> {
+    return this.snapshotControlsInternal(pageId, readerSessionId, false);
+  }
+
+  /**
+   * Non-RPC in-process capability for `mod-payments` (`BrowserCheckoutDriver`):
+   * enforces session ownership and returns scrubbed checkout text on secret-contained pages
+   * strictly for internal approved-terms and order-confirmation verification.
+   */
+  async observeCheckoutSnapshot(pageId: string, sessionId: string): Promise<BrowserPageControlSnapshot> {
+    this.assertPageOwnedBySession(pageId, sessionId);
+    return this.snapshotControlsInternal(pageId, sessionId, true);
+  }
+
+  private async snapshotControlsInternal(
+    pageId: string,
+    readerSessionId: string | undefined,
+    allowInternalContainedText: boolean,
+  ): Promise<BrowserPageControlSnapshot> {
+    return snapshotControlsInternalImpl(this.getHost(), pageId, readerSessionId, allowInternalContainedText);
+  }
+
+  async submitApprovedCheckoutRef(
+    pageId: string,
+    ref: string,
+    sessionId?: string,
+    options?: { readonly expectedOrigin?: string | undefined },
+  ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined }> {
+    if (sessionId !== undefined) {
+      this.assertPageOwnedBySession(pageId, sessionId);
+    }
+    let pinnedOrigin: string | undefined;
+    if (options?.expectedOrigin !== undefined) {
+      pinnedOrigin = parsePinnedHttpsOrigin(options.expectedOrigin);
+      if (!pinnedOrigin) {
+        throw new Error('Refused checkout submit: expectedOrigin must be a valid https: origin without URL userinfo.');
+      }
+    }
+    const paymentActionToken = {};
+    markPaymentCheckoutAction(paymentActionToken);
+    return this.actRefInternal(pageId, { ref, action: 'click', confirmed: true }, paymentActionToken, pinnedOrigin);
+  }
+
+  /** Execute a ref-addressed DOM action with identity re-verification and form-submission safety checks. */
+  async actRef(
+    pageId: string,
+    input: BrowserRefActionInput,
+  ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined }> {
+    return this.actRefInternal(pageId, input, undefined, undefined);
+  }
+
+  private async actRefInternal(
+    pageId: string,
+    input: BrowserRefActionInput,
+    paymentActionToken: object | undefined,
+    expectedOrigin?: string | undefined,
+  ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined }> {
+    return actRefInternalImpl(this.getHost(), pageId, input, paymentActionToken, expectedOrigin);
+  }
+
+  async remediateFailure(
+    pageId: string,
+    errorMessage: string,
+  ): Promise<BrowserFailureRemediationResult> {
+    return remediateFailureImpl(this.getHost(), pageId, errorMessage);
+  }
+
+  async assessPageSafety(
+    pageId: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly pageId: string; readonly evaluatedBy: 'system-one' | 'heuristic'; readonly containsInjection: boolean; readonly pageState: string }> {
+    return assessPageSafetyImpl(this.getHost(), pageId, signal);
+  }
+
+  private requireCdp(pageId: string): { page: BrowserPageSession; cdp: CdpSessionClient } {
+    const page = this.pages.get(pageId);
+    if (!page) throw new Error(`Unknown browser page: ${pageId}`);
+    const cdp = this.cdpClients.get(pageId);
+    if (!cdp) {
+      throw new Error(`Page ${pageId} is in static-fetch mode; call browser.launch or set GOODVIBES_BROWSER_CDP_URL for live Chromium DOM actions.`);
+    }
+    return { page, cdp };
+  }
+
+  async click(
+    pageId: string,
+    selector: string,
+    options?: { readonly confirmed?: boolean | undefined },
+  ): Promise<{ readonly ok: boolean; readonly selector: string }> {
+    return this.clickInternal(pageId, selector, { confirmed: options?.confirmed });
+  }
+
+  private async clickInternal(
+    pageId: string,
+    selector: string,
+    options?: {
+      readonly confirmed?: boolean | undefined;
+      readonly skipSafetyCheck?: boolean | undefined;
+      readonly paymentActionToken?: object | undefined;
+      readonly expectedOrigin?: string | undefined;
+      readonly displaySelector?: string | undefined;
+    },
+  ): Promise<{ readonly ok: boolean; readonly selector: string }> {
+    return clickInternalImpl(this.getHost(), pageId, selector, options);
+  }
+
+  async type(pageId: string, selector: string, text: string): Promise<{ readonly ok: boolean; readonly selector: string }> {
+    return typeImpl(this.getHost(), pageId, selector, text);
+  }
+
+  async fillSecretBatch(
+    pageId: string,
+    entries: readonly SecretFillTarget[],
+    sessionIdOrOpts?: string | {
+      readonly sessionId?: string | undefined;
+      readonly secretFieldNames?: readonly string[] | undefined;
+      readonly verifyPaymentFields?: boolean | undefined;
+      readonly requireCredentialInput?: boolean | undefined;
+      readonly expectedOrigin?: string | undefined;
+    },
+  ): Promise<SecretFillBatchResult> {
+    return fillSecretBatchImpl(this.getHost(), pageId, entries, sessionIdOrOpts);
+  }
+
+  async secretFill(
+    pageId: string,
+    selector: string,
+    secretKey: string,
+    options: { readonly expectedSite: string },
+  ): Promise<{ readonly ok: boolean; readonly selector: string; readonly secretKey: string }> {
+    return secretFillImpl(this.getHost(), pageId, selector, secretKey, options);
+  }
+
+  async screenshot(pageId: string, readerSessionId?: string): Promise<{ readonly mimeType: string; readonly dataBase64: string }> {
+    return screenshotImpl(this.getHost(), pageId, readerSessionId);
+  }
+
+  async evaluate(pageId: string, expression: string, readerSessionId?: string): Promise<{ readonly value: unknown }> {
+    return evaluateImpl(this.getHost(), pageId, expression, readerSessionId);
+  }
+
+  async cookies(pageId: string, readerSessionId?: string): Promise<{ readonly cookies: Array<{ readonly name: string; readonly domain: string; readonly path: string; readonly secure: boolean }> }> {
+    return cookiesImpl(this.getHost(), pageId, readerSessionId);
+  }
+
+  snapshot(pageId: string, readerSessionId?: string): BrowserPageSession {
+    return snapshotImpl(this.getHost(), pageId, readerSessionId);
+  }
+
+  discoverHistoryProfiles(homeDir?: string, platform?: NodeJS.Platform): BrowserHistoryProfile[] {
+    return discoverHistoryProfilesImpl(homeDir, platform);
+  }
+
+  readHistory(
+    profileId: string,
+    options?: {
+      readonly limit?: number | undefined;
+      readonly sinceMs?: number | undefined;
+      readonly domain?: string | undefined;
+      readonly sessionId?: string | undefined;
+      readonly homeDir?: string | undefined;
+      readonly platform?: NodeJS.Platform | undefined;
+    },
+  ): { readonly profile: BrowserHistoryProfile; readonly items: readonly BrowserHistoryItem[] } {
+    return readHistoryImpl(this.getHost(), profileId, options);
+  }
+
+  list(sessionId?: string): BrowserPageSession[] {
+    const normalizedSessionId = sessionId?.trim() || undefined;
+    const pages = normalizedSessionId !== undefined
+      ? [...this.pages.values()].filter((p) => p.sessionId === normalizedSessionId)
+      : [...this.pages.values()];
+    return pages.map((p) => {
+      const safeUrl = this.scrubForPage(p.url, p.pageId, p.sessionId);
+      const safeTitle = this.scrubForPage(p.title, p.pageId, p.sessionId);
+      const contained = this.hasActiveSecretContainment(p.pageId);
+      if (normalizedSessionId) {
+        this.recordUntrustedRead(p, normalizedSessionId, p.url, `${safeTitle}\n${safeUrl}`);
+      }
+      return {
+        ...p,
+        url: safeUrl,
+        title: safeTitle,
+        textExcerpt: contained ? '[REDACTED_LIVE_SECRET_PAGE]' : '[OMITTED_USE_SNAPSHOT]',
+      };
+    });
+  }
+
+  close(pageId: string, callerSessionId?: string): boolean {
+    return closePageImpl(this.getHost(), pageId, callerSessionId);
+  }
+
+  closePagesForSession(sessionId: string): number {
+    return closePagesForSessionImpl(this.getHost(), sessionId);
+  }
+
+  async clear(): Promise<void> {
+    return clearPagesImpl(this.getHost());
+  }
+}

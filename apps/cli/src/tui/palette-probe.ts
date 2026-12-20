@@ -1,3 +1,4 @@
+import { unrefTimer } from '@goodvibes/contracts';
 /**
  * OSC 10/11/4 terminal foreground, background, and 16-color palette prober with stream-safe
  * stdin reply filtering and Rec. 601 light/dark luminance detection, lifted from
@@ -598,7 +599,7 @@ export async function probeTerminalPalette(options: {
     }
 
     timer = setTimeout(() => finish(false), timeoutMs);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
 
     try {
       options.write(buildOscPaletteProbeBatch());

@@ -139,6 +139,19 @@ interface WebTreeSitterModuleLike {
   };
 }
 
+function isWebTreeSitterModuleLike(mod: unknown): mod is WebTreeSitterModuleLike {
+  if (!mod || typeof mod !== 'object') return false;
+  const parser: unknown = Reflect.get(mod, 'Parser');
+  const language: unknown = Reflect.get(mod, 'Language');
+  return (
+    typeof parser === 'function'
+    && typeof Reflect.get(parser, 'init') === 'function'
+    && Boolean(language)
+    && (typeof language === 'object' || typeof language === 'function')
+    && typeof Reflect.get(language as object, 'load') === 'function'
+  );
+}
+
 const FUNCTION_DECL_PARENTS = new Set([
   'function_declaration',
   'generator_function_declaration',
@@ -298,11 +311,12 @@ export class TreeSitterService {
         try {
           const req = createRequire(import.meta.url);
           const coreWasmDir = dirname(req.resolve('web-tree-sitter/package.json'));
-          const mod = (await import('web-tree-sitter')) as unknown as WebTreeSitterModuleLike;
-          await mod.Parser.init({
+          const rawMod: unknown = await import('web-tree-sitter');
+          if (!isWebTreeSitterModuleLike(rawMod)) return null;
+          await rawMod.Parser.init({
             locateFile: (file: string) => join(coreWasmDir, file),
           });
-          return mod;
+          return rawMod;
         } catch {
           return null;
         }

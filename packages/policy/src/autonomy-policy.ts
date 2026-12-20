@@ -9,6 +9,7 @@ import {
   type ManagedPolicy,
 } from './managed-policy.ts';
 import { extractCommandCandidatesFromRawInput } from './product-reach.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * HITL Autonomy Profile & Self-Driving Harness Disposition Policy.
@@ -195,7 +196,7 @@ export async function resolveAutonomousAction(
       timedOut = true;
       controller.abort(new Error('Autonomous disposition timed out'));
     }, 30_000);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
     const onAbort = (): void => controller.abort(options.signal?.reason);
     if (options.signal) {
       if (options.signal.aborted) controller.abort(options.signal.reason);

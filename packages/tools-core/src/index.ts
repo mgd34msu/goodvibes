@@ -39,6 +39,7 @@ import {
   sliceUtf16SafeEnd,
   sliceUtf16SafeStart,
 } from './sensitive-files.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export { isSensitiveWorkspaceFilePath, redactTextPreservingLines } from './sensitive-files.ts';
 
@@ -722,7 +723,7 @@ function terminateBgProcess(rec: BackgroundProcessRecord): void {
         rec.streamAbort.abort();
       }
     }, 1_500);
-    (rec.killTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(rec.killTimer);
   }
 }
 
@@ -2761,7 +2762,7 @@ export function createBuiltinCoreTools(options?: {
         const drainGraceTimer = setTimeout(() => {
           streamAbort.abort();
         }, 250);
-        (drainGraceTimer as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(drainGraceTimer);
         try {
           await drainPromise;
         } finally {

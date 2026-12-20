@@ -3,6 +3,7 @@ import { redactLocalText } from '@goodvibes/redaction';
 import { checkoutRepriceBattery } from './batteries.ts';
 import { assertNoRawCardOrCvv } from './checkout-flow.ts';
 import { formatMinorUnits, normalizeCurrencyCode, type MinorUnits } from './money.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export interface RepriceCheckoutInput {
   readonly approvedTotalMinor: MinorUnits;
@@ -141,7 +142,7 @@ export async function repriceCheckout(input: RepriceCheckoutInput): Promise<Repr
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('Checkout repricing evaluation timed out')), 15_000);
-  (timer as unknown as { unref?: () => void }).unref?.();
+  unrefTimer(timer);
   const onAbort = (): void => controller.abort(input.signal?.reason);
   if (input.signal) {
     if (input.signal.aborted) controller.abort(input.signal.reason);

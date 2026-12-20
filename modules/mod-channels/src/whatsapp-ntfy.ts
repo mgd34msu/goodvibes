@@ -7,6 +7,7 @@ import {
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
+import { unrefTimer } from '@goodvibes/contracts';
 
 const MAX_NTFY_LINE_BUFFER_CHARS = 256 * 1024;
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -367,7 +368,7 @@ export class NtfySubscriber {
       timedOut = true;
       try { ac.abort(new Error(`ntfy stream connect/header timeout after ${connectTimeoutMs}ms`)); } catch { /* ignore */ }
     }, connectTimeoutMs);
-    (connectTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(connectTimer);
     const headers: Record<string, string> = {};
     if (accessToken) headers['authorization'] = `Bearer ${accessToken}`;
     let resp: Response;
@@ -427,7 +428,7 @@ export class NtfySubscriber {
       const reader = this.activeReader;
       if (reader) void reader.cancel().catch(() => {});
     }, idleMs);
-    (this.idleTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.idleTimer);
   }
 
   private async pumpStream(resp: Response, gen: number): Promise<void> {
@@ -550,7 +551,7 @@ export class NtfySubscriber {
           if (!this.stopped && gen === this.startGen) this.scheduleReconnect();
         });
     }, delay);
-    (this.reconnectTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.reconnectTimer);
   }
 
   /**

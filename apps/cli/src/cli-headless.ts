@@ -23,6 +23,7 @@ import {
 } from './plugin-ui-events.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 import { sanitizeDisplayText, StreamingAnsiStripper, stripAllAnsi } from './tui/ansi-sanitize.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 function validateHeadlessSchemaOutput(
   finalContent: string,
@@ -499,7 +500,7 @@ function sanitizeStreamJsonValue(value: unknown, insideFreeText = false): unknow
   return value;
 }
 
-function sanitizeStreamJsonObject(raw: Record<string, unknown>, isDeltaEvent: boolean, omitAccumulated: boolean): Record<string, unknown> {
+function sanitizeStreamJsonObject(raw: object, isDeltaEvent: boolean, omitAccumulated: boolean): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(raw)) {
     if (STREAM_JSON_STRIPPED_TOOL_KEYS.has(k)) continue;
@@ -511,7 +512,7 @@ function sanitizeStreamJsonObject(raw: Record<string, unknown>, isDeltaEvent: bo
     } else if (Array.isArray(v)) {
       out[k] = sanitizeStreamJsonValue(v, false);
     } else if (v && typeof v === 'object') {
-      out[k] = sanitizeStreamJsonObject(v as Record<string, unknown>, false, false);
+      out[k] = sanitizeStreamJsonObject(v, false, false);
     } else if (typeof v === 'string') {
       out[k] = redactLocalText(v);
     } else {
@@ -526,7 +527,7 @@ export function sanitizeStreamJsonEnvelope(env: EventEnvelope, omitAccumulated: 
   return {
     schemaVersion: HEADLESS_SCHEMA_VERSION,
     ...env,
-    event: sanitizeStreamJsonObject(env.event as unknown as Record<string, unknown>, isDelta, omitAccumulated),
+    event: sanitizeStreamJsonObject(env.event, isDelta, omitAccumulated),
   };
 }
 
@@ -565,7 +566,7 @@ export async function cancelWithGrace(client: GoodVibesClient, sessionId: string
       ),
       new Promise<boolean>((r) => {
         t = setTimeout(() => r(false), 1_500);
-        (t as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(t);
       }),
     ]);
   } finally {
@@ -589,7 +590,7 @@ async function queueDeleteWithGrace(client: GoodVibesClient, sessionId: string, 
       ),
       new Promise<QueueDeleteOutcome>((r) => {
         t = setTimeout(() => r('unknown'), 1_500);
-        (t as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(t);
       }),
     ]);
   } finally {
@@ -613,7 +614,7 @@ async function sessionDetailWithGrace(client: GoodVibesClient, sessionId: string
       ),
       new Promise<null>((r) => {
         t = setTimeout(() => r(null), 1_500);
-        (t as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(t);
       }),
     ]);
   } finally {
@@ -1023,7 +1024,7 @@ export async function executeHeadlessRun(
             sendPromise.catch(() => null),
             new Promise<null>((r) => {
               ackTimer = setTimeout(() => r(null), 500);
-              (ackTimer as unknown as { unref?: () => void }).unref?.();
+              unrefTimer(ackTimer);
             }),
           ]);
           if (ackTimer !== undefined) clearTimeout(ackTimer);

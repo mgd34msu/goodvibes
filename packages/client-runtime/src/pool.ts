@@ -1,10 +1,10 @@
-import {
-  GoodVibesClient,
-  type ActiveClientTransport,
-  type ConnectionState,
-  type GoodVibesClientOptions,
-  type GoodVibesResumeOptions,
-} from './index.ts';
+import { GoodVibesClient } from './client.ts';
+import type { ConnectionState } from './state-reducer.ts';
+import type {
+  ActiveClientTransport,
+  GoodVibesClientOptions,
+  GoodVibesResumeOptions,
+} from './ws-framing.ts';
 import type { ClientRelayOptions } from './relay-client.ts';
 import {
   MultiRouteSelector,

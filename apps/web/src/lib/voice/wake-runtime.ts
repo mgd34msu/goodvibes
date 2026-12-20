@@ -138,11 +138,13 @@ export interface WebLocksLike {
 }
 
 function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
-  const g = globalThis as unknown as {
-    SpeechRecognition?: SpeechRecognitionCtor;
-    webkitSpeechRecognition?: SpeechRecognitionCtor;
-  };
-  return g.SpeechRecognition ?? g.webkitSpeechRecognition ?? null;
+  const rawCtor: unknown = Reflect.get(globalThis, 'SpeechRecognition') ?? Reflect.get(globalThis, 'webkitSpeechRecognition');
+  return typeof rawCtor === 'function' ? (rawCtor as SpeechRecognitionCtor) : null;
+}
+
+function getAudioContextCtor(): typeof AudioContext | null {
+  const rawCtor: unknown = Reflect.get(globalThis, 'AudioContext');
+  return typeof rawCtor === 'function' ? (rawCtor as typeof AudioContext) : null;
 }
 
 export function detectWakeBackend(localDetector?: LocalWakeDetectorAdapter | null): WakeBackendKind {
@@ -152,7 +154,7 @@ export function detectWakeBackend(localDetector?: LocalWakeDetectorAdapter | nul
 }
 
 function playWakeChime(): void {
-  const AudioCtx = (globalThis as unknown as { AudioContext?: typeof AudioContext }).AudioContext;
+  const AudioCtx = getAudioContextCtor();
   if (!AudioCtx) return;
   try {
     const ctx = new AudioCtx();
@@ -269,11 +271,12 @@ export class WakeWordController {
     const gen = ++this.runGen;
     this.consecutiveRestarts = 0;
 
+    const rawNavigatorLocks: unknown = typeof navigator !== 'undefined' ? Reflect.get(navigator, 'locks') : undefined;
     const locks: WebLocksLike | null | undefined =
       this.options.locks !== undefined
         ? this.options.locks
-        : (typeof navigator !== 'undefined'
-            ? (navigator as unknown as { locks?: WebLocksLike }).locks
+        : (rawNavigatorLocks && typeof rawNavigatorLocks === 'object'
+            ? (rawNavigatorLocks as WebLocksLike)
             : undefined);
 
     const startDetector = async (): Promise<void> => {
@@ -558,7 +561,7 @@ export class WakeWordController {
       // Web Audio AnalyserNode VAD: stop after ~1.3s of silence (or 8s max)
       let silenceMs = 0;
       let elapsedMs = 0;
-      const AudioCtx = (globalThis as unknown as { AudioContext?: typeof AudioContext }).AudioContext;
+      const AudioCtx = getAudioContextCtor();
       if (AudioCtx) {
         const ctx = new AudioCtx();
         this.activeAudioCtx = ctx;

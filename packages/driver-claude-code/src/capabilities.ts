@@ -11,6 +11,7 @@ import {
   type DriverUsageWindow,
 } from '@goodvibes/driver-core';
 import { spawnContainedProcess, stopChildGracefully, type ContainedProcessHandle, type SpawnSandboxPolicy } from '@goodvibes/sandbox';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Claude Code CLI live capabilities, models & usage probe lifted from
@@ -353,7 +354,7 @@ export async function probeClaudeCapabilities(options?: {
       return;
     }
     timer = setTimeout(finish, timeoutMs);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
 
     const readOut = async (): Promise<void> => {
       if (!proc.stdout) { finish(); return; }

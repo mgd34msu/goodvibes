@@ -1,11 +1,13 @@
-import { assertSafeServiceBaseUrl, assertSafeServiceBaseUrlResolved } from '@goodvibes/sandbox';
+import { assertSafeServiceBaseUrl, assertSafeServiceBaseUrlResolved, unrefTimer } from '@goodvibes/sandbox';
 import type {
   ChoiceQuestion,
   ChoiceResponse,
+  EntryType,
   NoulQuestion,
   NoulResponse,
   Question,
   Questions,
+  ResultFor,
   ScoreQuestion,
   ScoreResponse,
   SystemOneRequest,
@@ -453,7 +455,7 @@ function buildQuestionPrompt(
           choice: bestOpt,
           confidence,
           probabilities,
-        } as unknown as ChoiceResponse;
+        };
       },
     };
   }
@@ -498,7 +500,7 @@ function buildQuestionPrompt(
           { reason: 'malformed-response' },
         );
       }
-      const probabilities: Record<string, number> = Object.create(null) as Record<string, number>;
+      const probabilities: Record<number, number> = Object.create(null) as Record<number, number>;
       const weightedTerms: number[] = [];
       let bestRaw = -1;
       const rawDenom = Math.max(1, total);
@@ -506,7 +508,7 @@ function buildQuestionPrompt(
         const lvl = String(idx);
         const raw = rawMass.get(lvl) ?? 0;
         const p = Math.max(0, Math.min(1, raw / total));
-        probabilities[lvl] = p;
+        probabilities[idx] = p;
         weightedTerms.push(idx * p);
         if (raw > bestRaw) {
           bestRaw = raw;
@@ -515,9 +517,9 @@ function buildQuestionPrompt(
       const weightedMean = Math.max(0, Math.min(levelCount - 1, sumAscending(weightedTerms)));
       // Confidence reflects uninflated raw token mass rather than renormalized share.
       const confidence = Math.max(0, Math.min(1, bestRaw / rawDenom));
-      const legend: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+      const legend: Record<number, EntryType> = Object.create(null) as Record<number, EntryType>;
       q.criteria.forEach((desc, idx) => {
-        legend[String(idx)] = desc;
+        legend[idx] = desc;
       });
       return {
         type: 'score',
@@ -525,7 +527,7 @@ function buildQuestionPrompt(
         confidence,
         probabilities,
         legend,
-      } as unknown as ScoreResponse;
+      };
     },
   };
 }
@@ -693,12 +695,9 @@ export async function askOpenAiLogprobs<Q extends Questions>(
       { reason: 'malformed-response' },
     );
   }
-  const answers: Record<string, NoulResponse | ChoiceResponse | ScoreResponse> = Object.create(null) as Record<
-    string,
-    NoulResponse | ChoiceResponse | ScoreResponse
-  >;
+  const answers = Object.create(null) as { [K in keyof Q]: ResultFor<Q[K]> };
   for (const [name, value] of answered) {
-    answers[name] = value;
+    Reflect.set(answers, name, value);
   }
   return {
     model: resolvedModel,
@@ -708,7 +707,7 @@ export async function askOpenAiLogprobs<Q extends Questions>(
       output_tokens: completionTokens,
       truncated: anyTruncated,
     },
-  } as unknown as SystemOneResult<Q>;
+  };
 }
 
 export interface LocalLogprobsProbeResult {
@@ -743,7 +742,7 @@ export async function probeLocalLogprobsTarget(
   }
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new Error('Probe timed out')), Math.min(config.timeoutMs || 5_000, 10_000));
-  (timeout as unknown as { unref?: () => void }).unref?.();
+  unrefTimer(timeout);
   const onAbort = (): void => controller.abort(signal?.reason);
   if (signal) {
     if (signal.aborted) controller.abort(signal.reason);

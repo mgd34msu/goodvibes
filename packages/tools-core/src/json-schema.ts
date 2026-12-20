@@ -23,7 +23,8 @@ interface ZodDefLike {
 }
 
 function getDef(schema: z.ZodTypeAny): ZodDefLike {
-  return (schema as unknown as { _def?: ZodDefLike })._def ?? {};
+  const rawDef: unknown = Reflect.get(schema, '_def');
+  return rawDef && typeof rawDef === 'object' ? (rawDef as ZodDefLike) : {};
 }
 
 function isOptionalSchema(schema: z.ZodTypeAny): boolean {

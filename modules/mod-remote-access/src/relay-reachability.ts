@@ -28,6 +28,7 @@ import {
   type StepUpMethodFacts,
   type StepUpService,
 } from './step-up-service.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Relay Reachability Controller, Status Words, IP-Pinned SSRF-Safe Reachability Probe,
@@ -197,7 +198,7 @@ const DEFAULT_REGISTRATION_TIMEOUT_MS = 15_000;
 const DEFAULT_RELAY_SCHEDULER: RelayReachabilityScheduler = {
   setTimeout(fn, ms) {
     const h = setTimeout(fn, ms);
-    (h as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(h);
     return h;
   },
   clearTimeout(handle) {
@@ -205,7 +206,7 @@ const DEFAULT_RELAY_SCHEDULER: RelayReachabilityScheduler = {
   },
   setInterval(fn, ms) {
     const h = setInterval(fn, ms);
-    (h as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(h);
     return h;
   },
   clearInterval(handle) {

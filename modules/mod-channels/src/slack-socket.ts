@@ -7,6 +7,7 @@ import {
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export interface SlackSocketEnvelope {
   readonly envelope_id?: string | undefined;
@@ -177,7 +178,7 @@ export class SlackSocketModeClient {
     const timer = setTimeout(() => {
       try { ac.abort(new Error('Slack apps.connections.open timed out after 15000ms')); } catch { /* ignore */ }
     }, 15_000);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
     try {
       let resp: Response;
       if (fetchImpl === fetch) {
@@ -290,7 +291,7 @@ export class SlackSocketModeClient {
       if (this.stopped || gen !== this.startGen || this.ws !== wsRef) return;
       this.forceReconnectSocket('idle watchdog timeout');
     }, idleMs);
-    (this.idleTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.idleTimer);
   }
 
   private startPingKeepalive(gen: number, wsRef: WebSocket): void {
@@ -315,7 +316,7 @@ export class SlackSocketModeClient {
         // Ignore ping errors; idle watchdog or close event will trigger reconnect.
       }
     }, pingMs);
-    (this.pingTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.pingTimer);
   }
 
   private forceReconnectSocket(reason?: string): void {
@@ -371,7 +372,7 @@ export class SlackSocketModeClient {
       if (this.stopped || gen !== this.startGen || this.ws !== ws) return;
       this.forceReconnectSocket('connect timeout');
     }, connectMs);
-    (this.connectTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.connectTimer);
 
     ws.addEventListener('open', () => {
       if (this.ws !== ws) return;
@@ -393,7 +394,7 @@ export class SlackSocketModeClient {
         if (this.stopped || gen !== this.startGen || this.ws !== ws || !this.connected) return;
         this.reconnectAttempts = 0;
       }, healthyMs);
-      (this.healthyTimer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(this.healthyTimer);
       this.options.onStateChange?.('connected');
     });
 
@@ -500,7 +501,7 @@ export class SlackSocketModeClient {
         this.scheduleReconnect();
       });
     }, delay);
-    (this.reconnectTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.reconnectTimer);
   }
 
   stop(): void {

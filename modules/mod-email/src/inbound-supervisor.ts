@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { redactLocalText } from '@goodvibes/redaction';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Inbound daemon email triage & expectation supervisor lifted from v3 `platform/email/inbound-supervisor.ts`:
@@ -425,7 +426,7 @@ export class InboundMailSupervisor {
           tickAc.abort(new Error(`Inbound mail poll tick exceeded overall deadline (${tickTimeoutMs}ms)`));
         } catch { /* ignore */ }
       }, tickTimeoutMs);
-      (watchdogTimer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(watchdogTimer);
 
       const runTick = async (): Promise<void> => {
         if (this.options?.warmSecrets) {
@@ -450,7 +451,7 @@ export class InboundMailSupervisor {
           inFlight = false;
         });
     }, clamped);
-    (this.pollTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.pollTimer);
   }
 
   stop(): void {

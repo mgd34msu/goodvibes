@@ -1,0 +1,126 @@
+import { relayBase64UrlEncode } from './relay-client.ts';
+
+export interface GoodVibesRpcErrorFields {
+  readonly code?: string | undefined;
+  readonly status?: number | undefined;
+  readonly retryable?: boolean | undefined;
+  readonly refusalCode?: string | undefined;
+  readonly nextAction?: string | undefined;
+  readonly next?: unknown;
+  readonly challengeId?: string | undefined;
+  readonly rpId?: string | undefined;
+  readonly allowCredentialIds?: readonly string[] | undefined;
+  readonly details?: unknown;
+}
+
+export class GoodVibesRpcError extends Error {
+  readonly code?: string | undefined;
+  readonly status?: number | undefined;
+  readonly retryable?: boolean | undefined;
+  readonly refusalCode?: string | undefined;
+  readonly nextAction?: string | undefined;
+  readonly next?: unknown;
+  readonly challengeId?: string | undefined;
+  readonly rpId?: string | undefined;
+  readonly allowCredentialIds?: readonly string[] | undefined;
+  readonly details?: unknown;
+
+  constructor(message: string, fields: GoodVibesRpcErrorFields = {}) {
+    super(message);
+    this.name = 'GoodVibesRpcError';
+    if (fields.code !== undefined) this.code = fields.code;
+    if (fields.status !== undefined) this.status = fields.status;
+    if (fields.retryable !== undefined) this.retryable = fields.retryable;
+    if (fields.refusalCode !== undefined) this.refusalCode = fields.refusalCode;
+    if (fields.nextAction !== undefined) this.nextAction = fields.nextAction;
+    if (fields.next !== undefined) this.next = fields.next;
+    if (fields.challengeId !== undefined) this.challengeId = fields.challengeId;
+    if (fields.rpId !== undefined) this.rpId = fields.rpId;
+    if (fields.allowCredentialIds !== undefined) this.allowCredentialIds = fields.allowCredentialIds;
+    if (fields.details !== undefined) this.details = fields.details;
+  }
+}
+
+export interface GoodVibesRpcCallOptions {
+  readonly idempotencyKey?: string | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly stepUpAssertion?: unknown;
+  readonly signal?: AbortSignal | undefined;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function readNonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function readStringArray(value: unknown): readonly string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+  return items.length > 0 ? items : undefined;
+}
+
+export function parseStructuredRpcError(
+  payload: unknown,
+  fallbackStatus?: number,
+  rawText?: string,
+): GoodVibesRpcError {
+  const top = asRecord(payload);
+  const nestedErrorObj = asRecord(top?.['error']);
+  const nestedErrorString = readNonEmptyString(top?.['error']);
+
+  const pick = (key: string): unknown => {
+    if (nestedErrorObj && nestedErrorObj[key] !== undefined) return nestedErrorObj[key];
+    if (top && top[key] !== undefined) return top[key];
+    return undefined;
+  };
+
+  const code = readNonEmptyString(pick('code'));
+  const rawStatus = pick('status');
+  const status = typeof rawStatus === 'number' && Number.isFinite(rawStatus)
+    ? rawStatus
+    : fallbackStatus;
+  const rawRetryable = pick('retryable');
+  const retryable = typeof rawRetryable === 'boolean' ? rawRetryable : undefined;
+  const refusalCode = readNonEmptyString(pick('refusalCode'));
+  const nextAction = readNonEmptyString(pick('nextAction'));
+  const next = pick('next');
+  const challengeId = readNonEmptyString(pick('challengeId'));
+  const rpId = readNonEmptyString(pick('rpId'));
+  const allowCredentialIds = readStringArray(pick('allowCredentialIds'));
+  const details = pick('details');
+
+  const message =
+    readNonEmptyString(nestedErrorObj?.['message'])
+    ?? nestedErrorString
+    ?? readNonEmptyString(top?.['message'])
+    ?? code
+    ?? (rawText && rawText.trim().length > 0 ? rawText.trim().slice(0, 200) : undefined)
+    ?? (status !== undefined ? `RPC failed (${status})` : 'RPC error');
+
+  return new GoodVibesRpcError(message, {
+    ...(code !== undefined ? { code } : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(retryable !== undefined ? { retryable } : {}),
+    ...(refusalCode !== undefined ? { refusalCode } : {}),
+    ...(nextAction !== undefined ? { nextAction } : {}),
+    ...(next !== undefined ? { next } : {}),
+    ...(challengeId !== undefined ? { challengeId } : {}),
+    ...(rpId !== undefined ? { rpId } : {}),
+    ...(allowCredentialIds !== undefined ? { allowCredentialIds } : {}),
+    ...(details !== undefined ? { details } : {}),
+  });
+}
+
+export function serializeStepUpAssertion(assertion: unknown): string | undefined {
+  if (assertion === undefined || assertion === null) return undefined;
+  if (typeof assertion === 'string') {
+    const trimmed = assertion.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  return relayBase64UrlEncode(new TextEncoder().encode(JSON.stringify(assertion)));
+}

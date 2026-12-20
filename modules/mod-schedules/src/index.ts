@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, MOD_SCHEDULES_DDL, unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 
 export type ScheduleKind = 'cron' | 'at' | 'every';
@@ -648,24 +648,7 @@ export class ScheduleStore {
     private readonly options?: ScheduleStoreOptions,
   ) {
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_schedules (
-        id TEXT PRIMARY KEY,
-        project_id TEXT,
-        name TEXT NOT NULL,
-        kind TEXT NOT NULL DEFAULT 'cron',
-        cron TEXT NOT NULL DEFAULT '',
-        run_at INTEGER,
-        interval_ms INTEGER,
-        anchor_at INTEGER,
-        timezone TEXT,
-        overlap_policy TEXT NOT NULL DEFAULT 'skip',
-        prompt TEXT NOT NULL,
-        enabled INTEGER NOT NULL DEFAULT 1,
-        last_run_at INTEGER,
-        last_fired_utc_ms INTEGER,
-        last_fired_slot_key TEXT,
-        created_at INTEGER NOT NULL
-      );
+      ${MOD_SCHEDULES_DDL}
       CREATE TABLE IF NOT EXISTS mod_schedule_runs (
         id TEXT PRIMARY KEY,
         schedule_id TEXT NOT NULL,
@@ -1271,7 +1254,7 @@ export class ScheduleTicker {
     const handle = this.options.setTimeoutFn
       ? this.options.setTimeoutFn(cb, delayMs)
       : setTimeout(cb, delayMs);
-    (handle as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(handle);
     this.timer = handle;
   }
 

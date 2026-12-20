@@ -1,5 +1,6 @@
 import { newQuickJSWASMModuleFromVariant, type QuickJSContext, type QuickJSDeferredPromise, type QuickJSHandle } from 'quickjs-emscripten-core';
 import RELEASE_SYNC from '@jitl/quickjs-wasmfile-release-sync';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Isolated QuickJS-WASM Worker for `codemode` execution,
@@ -199,26 +200,19 @@ function sanitizeValue(
   }
 }
 
-interface QuickJsContextInternal {
-  readonly uint32Out?: {
-    readonly alive?: boolean;
-    readonly value?: { typedArray: Uint32Array; readonly ptr: number };
-  };
-  readonly module?: { readonly HEAPU8?: Uint8Array };
-}
-
-/**
- * Re-attach `ctx.uint32Out.value.typedArray` after WASM `memory.grow` detaches
- * its underlying `ArrayBuffer` (prevents `getLength()` returning `undefined` and
- * `getOwnPropertyNames()` hanging/OOMing on `new Uint32Array(buf, ptr, undefined)`).
- */
 function ensureQuickJsUint32OutAttached(ctx: QuickJSContext): void {
-  const internal = ctx as unknown as QuickJsContextInternal;
-  const out = internal.uint32Out;
-  const heap = internal.module?.HEAPU8;
-  if (!out?.alive || !out.value || !heap) return;
-  if (out.value.typedArray.byteLength === 0 || out.value.typedArray.buffer !== heap.buffer) {
-    out.value.typedArray = new Uint32Array(heap.buffer, out.value.ptr, 1);
+  const rawOut: unknown = Reflect.get(ctx, 'uint32Out');
+  const rawMod: unknown = Reflect.get(ctx, 'module');
+  if (!rawOut || typeof rawOut !== 'object' || !rawMod || typeof rawMod !== 'object') return;
+  if (Reflect.get(rawOut, 'alive') !== true) return;
+  const rawVal: unknown = Reflect.get(rawOut, 'value');
+  const rawHeap: unknown = Reflect.get(rawMod, 'HEAPU8');
+  if (!rawVal || typeof rawVal !== 'object' || !(rawHeap instanceof Uint8Array)) return;
+  const typedArray: unknown = Reflect.get(rawVal, 'typedArray');
+  const ptr: unknown = Reflect.get(rawVal, 'ptr');
+  if (!(typedArray instanceof Uint32Array) || typeof ptr !== 'number') return;
+  if (typedArray.byteLength === 0 || typedArray.buffer !== rawHeap.buffer) {
+    Reflect.set(rawVal, 'typedArray', new Uint32Array(rawHeap.buffer, ptr, 1));
   }
 }
 
@@ -750,12 +744,6 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     }
   };
 
-  interface DeferredPromiseInternal {
-    readonly handle: QuickJSHandle;
-    readonly resolveHandle: QuickJSHandle;
-    readonly rejectHandle: QuickJSHandle;
-  }
-
   const newCheckedPromise = (): QuickJSDeferredPromise | null => {
     if (hostOom || disposed) return null;
     let deferred: QuickJSDeferredPromise;
@@ -766,17 +754,20 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
       return null;
     }
     try {
-      const internal = deferred as unknown as DeferredPromiseInternal;
-      if (ctx.typeof(internal.handle) === 'unknown') {
+      if (ctx.typeof(deferred.handle) === 'unknown') {
         // On OOM, QTS_NewPromiseCapability returns JS_EXCEPTION without initializing
         // resolveHandle/rejectHandle; only dispose the JS_EXCEPTION handle itself.
-        try { if (internal.handle.alive) internal.handle.dispose(); } catch { /* ignore */ }
+        try { if (deferred.handle.alive) deferred.handle.dispose(); } catch { /* ignore */ }
         hostOom = true;
         return null;
       }
+      const rawResolve: unknown = Reflect.get(deferred, 'resolveHandle');
+      const rawReject: unknown = Reflect.get(deferred, 'rejectHandle');
       if (
-        ctx.typeof(internal.resolveHandle) !== 'function'
-        || ctx.typeof(internal.rejectHandle) !== 'function'
+        !rawResolve || typeof rawResolve !== 'object'
+        || !rawReject || typeof rawReject !== 'object'
+        || ctx.typeof(rawResolve as QuickJSHandle) !== 'function'
+        || ctx.typeof(rawReject as QuickJSHandle) !== 'function'
       ) {
         try { deferred.dispose(); } catch { /* ignore */ }
         hostOom = true;
@@ -1478,7 +1469,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
           setImmediate(resolveYield);
         } else {
           const t = setTimeout(resolveYield, 0);
-          (t as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(t);
         }
       });
     try {
@@ -1535,12 +1526,12 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
                 timedOut = true;
                 resolveStop();
               }, remainingMs);
-              (deadlineTimer as unknown as { unref?: () => void }).unref?.();
+              unrefTimer(deadlineTimer);
               if (interruptView) {
                 pollTimer = setInterval(() => {
                   if (checkStopped()) resolveStop();
                 }, 15);
-                (pollTimer as unknown as { unref?: () => void }).unref?.();
+                unrefTimer(pollTimer);
               }
             }),
           ]);
@@ -1662,17 +1653,17 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
 }
 
 // Worker thread message bridge (when spawned via `new Worker(new URL('./sandbox-worker.ts', import.meta.url))`)
-const workerScope = globalThis as unknown as {
-  postMessage?: (msg: unknown) => void;
-  onmessage?: ((ev: MessageEvent) => void) | null;
-};
-const isWorkerRuntime = typeof Bun !== 'undefined' && !Bun.isMainThread && typeof workerScope.postMessage === 'function';
+const rawWorkerPostMessage: unknown = Reflect.get(globalThis, 'postMessage');
+const workerPostMessage = typeof rawWorkerPostMessage === 'function'
+  ? (rawWorkerPostMessage as (msg: unknown) => void).bind(globalThis)
+  : undefined;
+const isWorkerRuntime = typeof Bun !== 'undefined' && !Bun.isMainThread && workerPostMessage !== undefined;
 
 if (isWorkerRuntime) {
   const pendingCalls = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   let nextCallId = 1;
 
-  workerScope.onmessage = (ev: MessageEvent) => {
+  Reflect.set(globalThis, 'onmessage', (ev: MessageEvent) => {
     const msg = ev.data as
       | {
           type: 'run';
@@ -1709,12 +1700,12 @@ if (isWorkerRuntime) {
           new Promise<unknown>((resolve, reject) => {
             const callId = nextCallId++;
             pendingCalls.set(callId, { resolve, reject });
-            workerScope.postMessage?.({ type: 'tool-call', callId, name, args });
+            workerPostMessage({ type: 'tool-call', callId, name, args });
           }),
       }).then(
-        (result) => workerScope.postMessage?.({ type: 'done', result }),
+        (result) => workerPostMessage({ type: 'done', result }),
         (err: unknown) =>
-          workerScope.postMessage?.({
+          workerPostMessage({
             type: 'done',
             result: {
               ok: false,
@@ -1727,5 +1718,5 @@ if (isWorkerRuntime) {
           }),
       );
     }
-  };
+  });
 }

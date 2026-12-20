@@ -697,16 +697,10 @@ export interface RelayServerHostHandle {
   stop(): void | Promise<void>;
 }
 
-interface RelayHostModule {
-  readonly startRelayServerHost?: (opts?: {
-    readonly hostname?: string | undefined;
-    readonly port?: number | undefined;
-  }) => Promise<RelayServerHostHandle> | RelayServerHostHandle;
-  readonly createBunRelayServer?: (opts?: {
-    readonly hostname?: string | undefined;
-    readonly port?: number | undefined;
-  }) => RelayServerHostHandle;
-}
+type RelayHostStarter = (opts?: {
+  readonly hostname?: string | undefined;
+  readonly port?: number | undefined;
+}) => Promise<RelayServerHostHandle> | RelayServerHostHandle;
 
 async function loadRelayServerHostStarter(): Promise<
   (opts?: { readonly hostname?: string | undefined; readonly port?: number | undefined }) => Promise<RelayServerHostHandle>
@@ -717,14 +711,17 @@ async function loadRelayServerHostStarter(): Promise<
   ];
   for (const spec of candidates) {
     try {
-      const mod = (await import(spec)) as unknown as RelayHostModule;
-      if (typeof mod.startRelayServerHost === 'function') {
-        const startFn = mod.startRelayServerHost;
-        return async (opts) => startFn(opts);
+      const mod: unknown = await import(spec);
+      if (!mod || typeof mod !== 'object') continue;
+      const startFn: unknown = Reflect.get(mod, 'startRelayServerHost');
+      if (typeof startFn === 'function') {
+        const starter = startFn as RelayHostStarter;
+        return async (opts) => starter(opts);
       }
-      if (typeof mod.createBunRelayServer === 'function') {
-        const createFn = mod.createBunRelayServer;
-        return async (opts) => createFn(opts);
+      const createFn: unknown = Reflect.get(mod, 'createBunRelayServer');
+      if (typeof createFn === 'function') {
+        const creator = createFn as RelayHostStarter;
+        return async (opts) => creator(opts);
       }
     } catch {
       // Try next candidate

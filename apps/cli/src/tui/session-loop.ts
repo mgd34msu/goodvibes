@@ -11,6 +11,7 @@ import {
   type AutonomyLevel,
   type EventEnvelope,
   type PermissionMode,
+  unrefTimer,
 } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { launchDetachedCommand } from '@goodvibes/sandbox';
@@ -191,7 +192,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.statusMessage = undefined;
       renderNow();
     }, ms);
-    (tui.statusClearTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(tui.statusClearTimer);
     renderNow();
   };
 
@@ -205,7 +206,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.compositor.tickSpinner();
         renderNow();
       }, 100);
-      (tui.spinnerInterval as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(tui.spinnerInterval);
     } else if (!running && tui.spinnerInterval) {
       clearInterval(tui.spinnerInterval);
       tui.spinnerInterval = null;
@@ -725,7 +726,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
             .finally(() => { pollBusy = false; });
         }, pollMs);
         tui.subscriptionPollTimer = timer;
-        (timer as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(timer);
       })
       .catch((err) => {
         if (
@@ -2396,7 +2397,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           handleTerminalEvent(tui, actions, ev);
         }
       }, PASTE_INACTIVITY_TIMEOUT_MS);
-      (tui.pasteTimeoutTimer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(tui.pasteTimeoutTimer);
       return;
     }
     const flushDelay = tui.decoder.getPendingFlushDelayMs(
@@ -2415,7 +2416,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         for (const ev of tui.decoder.flushEscape()) handleTerminalEvent(tui, actions, ev);
       }
     }, flushDelay);
-    (tui.escapeFlushTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(tui.escapeFlushTimer);
   };
 
   const feedDecoded = (chunk: string, syncFlushStandaloneEsc = false): void => {

@@ -18,6 +18,7 @@ import {
 import { linkHostBattery } from './batteries/security.ts';
 import type { PolicyRequest } from './index.ts';
 import { extractCommandCandidatesFromRawInput } from './product-reach.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Single-request fused multi-battery Gate Reading lifted & upgraded from
@@ -583,7 +584,7 @@ export async function readGateAction(
     timedOut = true;
     controller.abort(new Error(`Gate reading timed out after ${timeoutMs}ms`));
   }, timeoutMs);
-  (timer as unknown as { unref?: () => void }).unref?.();
+  unrefTimer(timer);
   const onParentAbort = (): void => controller.abort(req.signal?.reason);
   if (req.signal) {
     if (req.signal.aborted) controller.abort(req.signal.reason);

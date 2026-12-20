@@ -41,6 +41,17 @@ import {
   type RelayTunnelMessage,
 } from './protocol.ts';
 
+function unrefTimer(timer: unknown): void {
+  if (
+    typeof timer === 'object'
+    && timer !== null
+    && 'unref' in timer
+    && typeof timer.unref === 'function'
+  ) {
+    timer.unref();
+  }
+}
+
 /**
  * Canonical runtime-neutral client-side Zero-Knowledge E2EE Relay Tunnel session
  * shared across `@goodvibes/client-runtime` (`ClientRelayTunnel`) and
@@ -429,7 +440,7 @@ export class RelayTunnelSession {
         if (this.closed || this.channel !== null) return;
         this.failAndClose(new Error('Relay tunnel handshake timed out'), 1008, 'handshake-timeout');
       }, this.handshakeTimeoutMs);
-      (timer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timer);
       this.handshakeTimer = timer;
 
       const frame: RelayControlFrame = {

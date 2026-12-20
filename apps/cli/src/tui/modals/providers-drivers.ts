@@ -1,0 +1,794 @@
+import { redactLocalText } from '@goodvibes/redaction';
+import type { SurfaceLayer } from '../cell-grid.ts';
+import {
+  beginModal,
+  clipText,
+  drawList,
+  drawTabs,
+  finishModal,
+  inset,
+  insetLines,
+  resolveKitTokens,
+  scrollCountText,
+  searchRow,
+  tailText,
+  wrapLines,
+  type InsetLine,
+  type KitHint,
+  type KitRow,
+} from '../surface-kit.ts';
+import type { TuiThemeTokens } from '../themes.ts';
+import { getDisplayWidth } from '../width.ts';
+import { fitModalHeight, safeIsoTime, safeIsoTimestamp, sanitizeModalInput } from './layout.ts';
+
+// ---------------------------------------------------------------------------
+// 5. Two-Column MCP Workspace Modal
+// ---------------------------------------------------------------------------
+
+export interface McpWorkspaceServerEntry {
+  readonly id: string;
+  readonly transport: 'stdio' | 'http' | 'sse';
+  readonly scope: 'project' | 'global';
+  readonly status: 'connected' | 'disconnected' | 'error';
+  readonly toolCount: number;
+  readonly target: string;
+  readonly oauthConnected?: boolean | undefined;
+}
+
+export function filterMcpServers(
+  servers: readonly McpWorkspaceServerEntry[],
+  query: string,
+): McpWorkspaceServerEntry[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...servers];
+  const score = (s: McpWorkspaceServerEntry): number => {
+    const id = s.id.toLowerCase();
+    const target = s.target.toLowerCase();
+    if (id === q) return 100;
+    if (id.startsWith(q)) return 85;
+    if (id.includes(q)) return 70;
+    if (target.includes(q)) return 40;
+    return 0;
+  };
+  return servers
+    .map((s) => ({ s, sc: score(s) }))
+    .filter((x) => x.sc > 0)
+    .sort((a, b) => b.sc - a.sc)
+    .map((x) => x.s);
+}
+
+export function buildMcpWorkspaceModal(input: {
+  readonly mode: 'browse' | 'form';
+  readonly servers: readonly McpWorkspaceServerEntry[];
+  readonly query: string;
+  readonly selectedIndex: number;
+  readonly confirmRemoveId?: string | undefined;
+  readonly statusNotice?: string | undefined;
+  readonly form?: {
+    readonly editingId?: string | undefined;
+    readonly name: string;
+    readonly scope: 'project' | 'global';
+    readonly transport: 'stdio' | 'http' | 'sse';
+    readonly target: string;
+    readonly focusedField: 0 | 1 | 2 | 3;
+  } | undefined;
+  readonly cols: number;
+  readonly rows: number;
+  readonly isLight?: boolean | undefined;
+  readonly tokens?: TuiThemeTokens | undefined;
+}): SurfaceLayer {
+  const tokens = resolveKitTokens(input.tokens, input.isLight);
+  if (input.mode === 'form' && input.form) {
+    const f = input.form;
+    const noticeText = input.statusNotice ? sanitizeModalInput(input.statusNotice) : '';
+    const frame = beginModal(input.cols, input.rows, {
+      title: 'MCP Workspace',
+      crumbs: [f.editingId ? `Edit ${f.editingId}` : 'Add Server'],
+      hints: [['tab', 'next field'], ['←→', 'cycle'], ['⏎', 'save'], ['esc', 'back']],
+      width: Math.min(76, Math.max(44, input.cols - 6)),
+      height: fitModalHeight(input.rows, noticeText ? 10 : 6),
+      center: true,
+      tokens,
+      isLight: input.isLight,
+    });
+    const innerW = Math.max(12, frame.r - frame.l + 1);
+    const maxValW = Math.max(10, innerW - 20);
+    const formatEditable = (raw: string, focused: boolean): string => {
+      const clean = sanitizeModalInput(raw);
+      if (!clean) return focused ? '(required)▏' : '(required)';
+      if (focused) {
+        const avail = Math.max(1, maxValW - 1);
+        const visible = getDisplayWidth(clean) > avail
+          ? `…${tailText(clean, Math.max(1, avail - 1))}`
+          : clean;
+        return `${visible}▏`;
+      }
+      return clipText(clean, maxValW);
+    };
+    const rows: KitRow[] = [
+      { label: 'Name', right: formatEditable(f.name, f.focusedField === 0), selected: f.focusedField === 0, hitId: 'mcp-field:0' },
+      { label: 'Scope', right: `◀ ${f.scope} ▶`, selected: f.focusedField === 1, hitId: 'mcp-field:1' },
+      { label: 'Transport', right: `◀ ${f.transport} ▶`, selected: f.focusedField === 2, hitId: 'mcp-field:2' },
+      { label: 'Command / URL', right: formatEditable(f.target, f.focusedField === 3), selected: f.focusedField === 3, hitId: 'mcp-field:3' },
+    ];
+    const formBottom = Math.min(frame.bottom, frame.top + rows.length - 1);
+    drawList(frame.canvas, { rows, top: frame.top, bottom: formBottom, x0: frame.l, x1: frame.r });
+    if (noticeText && formBottom + 1 <= frame.bottom) {
+      const noticeFg = /failed|error/i.test(noticeText)
+        ? tokens.error
+        : /redacted|required|warn/i.test(noticeText)
+          ? tokens.warning
+          : /saving|connecting|refresh/i.test(noticeText)
+            ? tokens.brand
+            : tokens.success;
+      const cardTop = formBottom + 2;
+      const cardH = frame.bottom - cardTop + 1;
+      if (cardH >= 3) {
+        const p = inset(frame.canvas, frame.l, cardTop, innerW, cardH);
+        insetLines(frame.canvas, p, p.l, p.top, [
+          { text: noticeText, style: { fg: noticeFg, bold: true } },
+        ]);
+      } else {
+        const noticeRow = Math.min(frame.bottom, formBottom + 1);
+        const wrapped = wrapLines(noticeText, innerW);
+        let y = noticeRow;
+        for (const wl of wrapped) {
+          if (y > frame.bottom) break;
+          frame.canvas.put(frame.l, y, clipText(wl, innerW), { fg: noticeFg, bold: true });
+          y += 1;
+        }
+      }
+    }
+    return finishModal(frame);
+  }
+
+  const filtered = filterMcpServers(input.servers, input.query);
+  const frame = beginModal(input.cols, input.rows, {
+    title: 'MCP Workspace',
+    hints: [['ctrl+n', 'add'], ['ctrl+e', 'edit'], ['ctrl+d', 'del'], ['ctrl+o', 'import'], ['ctrl+r', 'reload'], ['esc', 'close']],
+    height: fitModalHeight(input.rows, Math.max(14, input.servers.length + 5)),
+    center: true,
+    tokens,
+    isLight: input.isLight,
+  });
+  searchRow(frame, frame.top, input.query, 'Filter MCP servers by id or target', `${filtered.length} servers`);
+
+  const bodyTop = frame.top + 2;
+  const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
+  const focused = filtered[clamped];
+  const rows: KitRow[] = filtered.length === 0
+    ? [{ label: 'No MCP servers configured. Press Ctrl+N to add or Ctrl+O to import .mcp.json.', muted: true }]
+    : filtered.map((s, idx) => ({
+        mark: s.status === 'connected' ? '●' : s.status === 'error' ? '✕' : '○',
+        markFg: s.status === 'connected' ? tokens.success : s.status === 'error' ? tokens.error : tokens.textFaint,
+        label: s.id,
+        desc: `${s.transport} · ${s.scope}`,
+        right: `${s.toolCount} tools`,
+        selected: idx === clamped,
+        danger: input.confirmRemoveId === s.id,
+        hitId: `mcp:${idx}`,
+      }));
+
+  const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
+  if (twoCol) {
+    const listX1 = frame.l + Math.floor((frame.r - frame.l + 1) * 0.54);
+    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
+    frame.hintRight = scrollCountText(res.above, res.below);
+    const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(3, frame.bottom - bodyTop + 1));
+    const noticeLines: InsetLine[] = input.statusNotice
+      ? [{ text: `✓ ${sanitizeModalInput(input.statusNotice)}`, style: { fg: tokens.success, bold: true } }, { text: '' }]
+      : [];
+    const confirmLines: InsetLine[] = focused && input.confirmRemoveId === focused.id
+      ? [{ text: `⚠ Remove "${focused.id}"? Press y or Enter to confirm, or n / Esc to cancel.`, style: { fg: tokens.error, bold: true } }, { text: '' }]
+      : [];
+    const lines: InsetLine[] = [
+      ...confirmLines,
+      ...noticeLines,
+      ...(focused
+        ? [
+            { text: focused.id, style: { fg: tokens.text, bold: true } },
+            { text: `${focused.transport} · ${focused.scope} · ${focused.status}`, style: { fg: tokens.brand } },
+            { text: '' },
+            { text: `Target: ${redactLocalText(focused.target)}`, style: { fg: tokens.textMuted } },
+            { text: `Tools discovered: ${focused.toolCount}`, style: { fg: tokens.textMuted } },
+            ...(focused.oauthConnected ? [{ text: 'OAuth: connected', style: { fg: tokens.success } }] : []),
+          ]
+        : [{ text: 'MCP servers run out-of-process and expose tools gated by PolicyGate.', style: { fg: tokens.textFaint } }]),
+    ];
+    insetLines(frame.canvas, p, p.l, p.top, lines);
+  } else {
+    let curTop = bodyTop;
+    const innerW = Math.max(1, frame.r - frame.l + 1);
+    if (input.confirmRemoveId && curTop <= frame.bottom) {
+      const confirmBanner = `⚠ Remove "${input.confirmRemoveId}"? Press y/Enter to confirm, n/Esc to cancel.`;
+      frame.canvas.put(frame.l, curTop, clipText(confirmBanner, innerW), { fg: tokens.error, bold: true });
+      curTop += 1;
+    }
+    if (input.statusNotice && curTop <= frame.bottom) {
+      frame.canvas.put(frame.l, curTop, clipText(`✓ ${sanitizeModalInput(input.statusNotice)}`, innerW), { fg: tokens.success, bold: true });
+      curTop += 1;
+    }
+    const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+    frame.hintRight = scrollCountText(res.above, res.below);
+  }
+  return finishModal(frame);
+}
+
+// ---------------------------------------------------------------------------
+// 15. Providers & Auth Workspace Modal (`/providers`, `/login`)
+// ---------------------------------------------------------------------------
+
+export type ProviderFilterTab = 'all' | 'subscriptions' | 'configured' | 'unconfigured';
+
+export type SubscriptionAuthKind = 'openai-codex' | 'github-copilot' | 'claude-code' | 'codex';
+
+export interface ProviderModalEntry {
+  readonly id: string;
+  readonly displayName: string;
+  readonly protocol?: string | undefined;
+  readonly defaultBaseUrl?: string | undefined;
+  readonly apiKeyEnv?: string | undefined;
+  readonly altApiKeyEnv?: string | undefined;
+  readonly configured: boolean;
+  readonly localOnly?: boolean | undefined;
+  readonly subscriptionProvider?: SubscriptionAuthKind | undefined;
+  readonly defaultModels: readonly string[];
+  readonly modelCount?: number | undefined;
+}
+
+export interface ProviderOAuthModalState {
+  readonly flowId: string;
+  readonly provider: SubscriptionAuthKind;
+  readonly kind: 'pkce' | 'device-code' | 'harness';
+  readonly authorizationUrl?: string | undefined;
+  readonly verificationUri?: string | undefined;
+  readonly userCode?: string | undefined;
+  readonly localCallbackListening?: boolean | undefined;
+  readonly expiresInSec?: number | undefined;
+  readonly message?: string | undefined;
+}
+
+export function filterProviderModalEntries(
+  providers: readonly ProviderModalEntry[],
+  query: string,
+  filter: ProviderFilterTab,
+): ProviderModalEntry[] {
+  const q = query.trim().toLowerCase();
+  const base = providers.filter((p) => {
+    if (filter === 'subscriptions' && !p.subscriptionProvider) return false;
+    if (filter === 'configured' && !p.configured) return false;
+    if (filter === 'unconfigured' && p.configured) return false;
+    if (!q) return true;
+    const displayLabel = (p.displayName ?? p.id).toLowerCase();
+    return (
+      p.id.toLowerCase().includes(q)
+      || displayLabel.includes(q)
+      || (p.apiKeyEnv ?? '').toLowerCase().includes(q)
+      || (p.subscriptionProvider ? 'subscription oauth login'.includes(q) : false)
+      || (p.defaultModels ?? []).some((m) => m.toLowerCase().includes(q))
+    );
+  });
+  const score = (p: ProviderModalEntry): number => {
+    if (!q) return (p.configured ? 10 : 0) + (p.subscriptionProvider ? 5 : 0);
+    const id = p.id.toLowerCase();
+    const name = (p.displayName ?? p.id).toLowerCase();
+    const env = (p.apiKeyEnv ?? '').toLowerCase();
+    if (id === q) return 100;
+    if (id.startsWith(q)) return 90;
+    if (name.startsWith(q)) return 80;
+    if (id.includes(q)) return 70;
+    if (name.includes(q)) return 60;
+    if (env.includes(q)) return 40;
+    return 10;
+  };
+  return [...base].sort((a, b) => score(b) - score(a) || Number(b.configured) - Number(a.configured) || a.id.localeCompare(b.id));
+}
+
+export function buildProvidersModal(input: {
+  readonly providers: readonly ProviderModalEntry[];
+  readonly query: string;
+  readonly filter: ProviderFilterTab;
+  readonly selectedIndex: number;
+  readonly mode: 'browse' | 'set-key' | 'oauth-pending';
+  readonly keyDraft: string;
+  readonly setKeyTarget?: { readonly id: string; readonly displayName: string; readonly apiKeyEnv?: string | undefined } | undefined;
+  readonly codeDraft?: string | undefined;
+  readonly oauthInfo?: ProviderOAuthModalState | undefined;
+  readonly refreshing?: boolean | undefined;
+  readonly statusNotice?: string | undefined;
+  readonly cols: number;
+  readonly rows: number;
+  readonly isLight?: boolean | undefined;
+  readonly tokens?: TuiThemeTokens | undefined;
+}): SurfaceLayer {
+  const tokens = resolveKitTokens(input.tokens, input.isLight);
+  const filtered = filterProviderModalEntries(input.providers, input.query, input.filter);
+  const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
+  const focused = filtered[clamped];
+  const configuredCount = input.providers.filter((p) => p.configured).length;
+  const subCount = input.providers.filter((p) => Boolean(p.subscriptionProvider)).length;
+
+  const rows: KitRow[] = filtered.map((p, idx) => ({
+    mark: p.configured ? '●' : '○',
+    markFg: p.configured ? tokens.success : tokens.textFaint,
+    label: p.id,
+    desc: p.displayName ?? p.id,
+    right: p.subscriptionProvider
+      ? (p.configured ? 'sub · on' : 'OAuth sub')
+      : (p.modelCount && p.modelCount > 0 ? `${p.modelCount} ${p.modelCount === 1 ? 'model' : 'models'}` : p.configured ? 'ready' : 'off'),
+    rightFg: p.configured ? tokens.success : p.subscriptionProvider ? tokens.brand : tokens.textFaint,
+    muted: !p.configured && !p.subscriptionProvider,
+    selected: idx === clamped,
+    hitId: `prov:${idx}`,
+  }));
+  if (rows.length === 0) {
+    rows.push({ label: 'No providers match the active filter.', muted: true });
+  }
+
+  const hints: KitHint[] = input.mode === 'set-key'
+    ? [['⏎', 'save key'], ['esc', 'cancel']]
+    : input.mode === 'oauth-pending'
+      ? (input.oauthInfo?.kind === 'device-code'
+          ? [['ctrl+y', 'copy code'], ['esc', 'cancel']]
+          : [['⏎', 'submit code/url'], ['ctrl+y', 'copy url'], ['esc', 'cancel']])
+      : [['↑↓', 'move'], ['⏎', focused?.subscriptionProvider ? 'sign in' : 'configure'], ['ctrl+o', 'models'], ['ctrl+x', 'sign out'], ['esc', 'close']];
+
+  const frame = beginModal(input.cols, input.rows, {
+    title: 'Providers & Auth',
+    sub: `${configuredCount} of ${input.providers.length} configured${input.refreshing ? ' · refreshing…' : ''}`,
+    hints,
+    height: fitModalHeight(input.rows, Math.max(22, Math.min(28, input.providers.length + 10))),
+    center: true,
+    tokens,
+    isLight: input.isLight,
+  });
+
+  searchRow(frame, frame.top, input.query, 'Search providers, subscriptions, or env keys', `${filtered.length} ${filtered.length === 1 ? 'provider' : 'providers'}`);
+  if (frame.top + 2 <= frame.bottom) {
+    drawTabs(
+      frame.canvas,
+      frame.l,
+      frame.top + 2,
+      [
+        { id: 'pfilt:all', label: `all (${input.providers.length})`, active: input.filter === 'all' },
+        { id: 'pfilt:subscriptions', label: `subscriptions (${subCount})`, active: input.filter === 'subscriptions' },
+        { id: 'pfilt:configured', label: `ready (${configuredCount})`, active: input.filter === 'configured' },
+        { id: 'pfilt:unconfigured', label: `off (${input.providers.length - configuredCount})`, active: input.filter === 'unconfigured' },
+        { id: 'prefresh', label: input.refreshing ? '⟳ refreshing' : '↻ refresh', active: Boolean(input.refreshing) },
+      ],
+      frame.r,
+    );
+  }
+
+  const bodyTop = frame.top + 4;
+  const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
+  const keyTarget = input.setKeyTarget ?? focused;
+  const buildSubmodeLines = (): InsetLine[] => {
+    if (input.mode === 'set-key' && keyTarget) {
+      const masked = input.keyDraft.length > 0 ? '•'.repeat(Math.min(28, input.keyDraft.length)) : '';
+      return [
+        { text: `Configure ${keyTarget.displayName ?? keyTarget.id} (${keyTarget.id})`, style: { fg: tokens.text, bold: true } },
+        { text: `Enter ${keyTarget.apiKeyEnv ?? `${keyTarget.id.toUpperCase()}_API_KEY`}:`, style: { fg: tokens.brand, bold: true } },
+        { text: `▏ ${masked}▌`, style: { fg: tokens.text } },
+        { text: 'Stored encrypted in the local vault; Enter to save, Esc to cancel.', style: { fg: tokens.textFaint } },
+      ];
+    }
+    if (input.mode === 'oauth-pending' && input.oauthInfo) {
+      const oi = input.oauthInfo;
+      if (oi.kind === 'device-code') {
+        return [
+          { text: 'OAuth Device Sign-In (polling automatically…)', style: { fg: tokens.brand, bold: true } },
+          ...(oi.verificationUri ? [{ text: `Open: ${oi.verificationUri}`, style: { fg: tokens.text } }] : []),
+          ...(oi.userCode ? [{ text: `Code: ${oi.userCode}`, style: { fg: tokens.success, bold: true } }] : []),
+          { text: 'Press Ctrl+Y to copy code · Esc to cancel.', style: { fg: tokens.textFaint } },
+        ];
+      }
+      const urlDisplay = oi.authorizationUrl
+        ? (oi.authorizationUrl.length > 84 ? `${oi.authorizationUrl.slice(0, 81)}…` : oi.authorizationUrl)
+        : '';
+      const rawCodeDraft = input.codeDraft ?? '';
+      const maskedCode = rawCodeDraft.length > 0 ? '•'.repeat(Math.min(28, rawCodeDraft.length)) : '';
+      return [
+        { text: oi.localCallbackListening ? '● Browser sign-in open (listening on localhost:1455…)' : 'Open sign-in URL in browser, then paste callback URL/code:', style: { fg: tokens.brand, bold: true } },
+        ...(urlDisplay ? [{ text: urlDisplay, style: { fg: tokens.textMuted } }] : []),
+        { text: `Paste callback URL or code: ▏ ${maskedCode}▌`, style: { fg: tokens.text } },
+        { text: 'Auto-completes on local browser redirect, or press Enter after paste. Ctrl+Y copies full URL.', style: { fg: tokens.textFaint } },
+      ];
+    }
+    return [];
+  };
+  const submodeLines = buildSubmodeLines();
+  if (bodyTop <= frame.bottom && twoCol) {
+    const listX1 = frame.l + Math.floor((frame.r - frame.l + 1) * 0.50);
+    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
+    frame.hintRight = scrollCountText(res.above, res.below);
+    const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(0, frame.bottom - bodyTop + 1));
+    const lines: InsetLine[] = [
+      ...(input.statusNotice
+        ? [{ text: input.statusNotice, style: { fg: tokens.success, bold: true } }, { text: '' }]
+        : []),
+    ];
+    if (submodeLines.length > 0) {
+      if (focused) {
+        lines.push(
+          { text: focused.displayName ?? focused.id, style: { fg: tokens.text, bold: true } },
+          { text: `${focused.id}${focused.subscriptionProvider ? ' · OAuth subscription' : focused.protocol ? ` · ${focused.protocol}` : ''}`, style: { fg: tokens.brand } },
+          { text: '' },
+          { text: `Status: ${focused.configured ? '● signed in / configured' : '○ not configured'}`, style: { fg: focused.configured ? tokens.success : tokens.warning } },
+          { text: '' },
+        );
+      }
+      lines.push(...submodeLines);
+    } else if (focused) {
+      lines.push(
+        { text: focused.displayName ?? focused.id, style: { fg: tokens.text, bold: true } },
+        { text: `${focused.id}${focused.subscriptionProvider ? ' · OAuth subscription' : focused.protocol ? ` · ${focused.protocol}` : ''}`, style: { fg: tokens.brand } },
+        { text: '' },
+        { text: `Status: ${focused.configured ? '● signed in / configured' : '○ not configured'}`, style: { fg: focused.configured ? tokens.success : tokens.warning } },
+      );
+      if (focused.subscriptionProvider) {
+        lines.push({
+          text: focused.subscriptionProvider === 'openai-codex'
+            ? 'Auth: OpenAI ChatGPT / Codex OAuth PKCE (browser sign-in)'
+            : focused.subscriptionProvider === 'github-copilot'
+              ? 'Auth: GitHub Copilot OAuth Device Flow'
+              : 'Auth: Claude Pro / Max CLI OAuth subscription',
+          style: { fg: tokens.textMuted },
+        });
+      } else if (focused.apiKeyEnv) {
+        lines.push({
+          text: `Env key: ${focused.apiKeyEnv}${focused.altApiKeyEnv ? ` / ${focused.altApiKeyEnv}` : ''}`,
+          style: { fg: tokens.textMuted },
+        });
+      } else if (focused.localOnly) {
+        lines.push({ text: 'Auth: local loopback runtime (no API key required)', style: { fg: tokens.textMuted } });
+      }
+      const previewModels = (focused.defaultModels ?? []).slice(0, 3);
+      if (previewModels.length > 0) {
+        lines.push({ text: '' }, { text: 'Featured models:', style: { fg: tokens.textMuted } });
+        for (const m of previewModels) {
+          lines.push({ text: `  ${m}`, style: { fg: tokens.textFaint } });
+        }
+      }
+      lines.push(
+        { text: '' },
+        {
+          text: focused.subscriptionProvider
+            ? (focused.configured
+                ? 'Press Enter to re-authenticate, Ctrl+X to sign out, or Ctrl+O for models.'
+                : 'Press Enter to start OAuth subscription sign-in.')
+            : focused.localOnly
+              ? 'Press Ctrl+R to probe local server, or Ctrl+O to browse models.'
+              : 'Press Enter to set encrypted API key, Ctrl+X to remove, or Ctrl+O for models.',
+          style: { fg: tokens.brand },
+        },
+      );
+    } else {
+      lines.push({ text: 'Select a provider or subscription to sign in or refresh live models.', style: { fg: tokens.textFaint } });
+    }
+    insetLines(frame.canvas, p, p.l, p.top, lines);
+  } else if (bodyTop <= frame.bottom) {
+    let curTop = bodyTop;
+    const innerW = Math.max(1, frame.r - frame.l + 1);
+    if (input.statusNotice && curTop <= frame.bottom) {
+      frame.canvas.put(frame.l, curTop, clipText(input.statusNotice, innerW), { fg: tokens.success, bold: true });
+      curTop += 1;
+    }
+    if (submodeLines.length > 0 && curTop <= frame.bottom) {
+      const promptH = Math.min(Math.max(4, submodeLines.length + 2), frame.bottom - curTop + 1);
+      const p = inset(frame.canvas, frame.l, curTop, innerW, promptH);
+      insetLines(frame.canvas, p, p.l, p.top, submodeLines);
+      const afterPromptTop = curTop + promptH + 1;
+      if (afterPromptTop <= frame.bottom) {
+        const res = drawList(frame.canvas, { rows, top: afterPromptTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+        frame.hintRight = scrollCountText(res.above, res.below);
+      }
+    } else {
+      const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+      frame.hintRight = scrollCountText(res.above, res.below);
+    }
+  }
+  return finishModal(frame);
+}
+
+// ---------------------------------------------------------------------------
+// 16. Drivers & Harnesses Modal (`/drivers`, `/driver`)
+// ---------------------------------------------------------------------------
+
+export interface DriverModalEntry {
+  readonly id: string;
+  readonly displayName: string;
+  readonly installed: boolean;
+  readonly authenticated?: boolean | undefined;
+  readonly e2eTestingPaused?: boolean | undefined;
+  readonly active?: boolean | undefined;
+  readonly models?: readonly string[] | undefined;
+}
+
+export function buildDriversModal(input: {
+  readonly drivers: readonly DriverModalEntry[];
+  readonly selectedIndex: number;
+  readonly statusNotice?: string | undefined;
+  readonly cols: number;
+  readonly rows: number;
+  readonly isLight?: boolean | undefined;
+  readonly tokens?: TuiThemeTokens | undefined;
+}): SurfaceLayer {
+  const tokens = resolveKitTokens(input.tokens, input.isLight);
+  const clamped = input.drivers.length > 0 ? Math.max(0, Math.min(input.drivers.length - 1, input.selectedIndex)) : 0;
+  const focused = input.drivers[clamped];
+
+  const rows: KitRow[] = input.drivers.map((d, idx) => ({
+    mark: d.active ? '★' : d.installed ? '●' : '○',
+    markFg: d.active ? tokens.brand : d.installed ? tokens.success : tokens.textFaint,
+    label: d.displayName,
+    desc: d.id,
+    right: d.e2eTestingPaused ? 'paused' : d.active ? 'active' : d.authenticated ? 'auth' : d.installed ? 'ready' : 'missing',
+    rightFg: d.e2eTestingPaused ? tokens.warning : d.active ? tokens.brand : d.installed ? tokens.success : tokens.textFaint,
+    muted: !d.installed || Boolean(d.e2eTestingPaused),
+    selected: idx === clamped,
+    hitId: `drv:${idx}`,
+  }));
+
+  const frame = beginModal(input.cols, input.rows, {
+    title: 'Agent Drivers & Harnesses',
+    sub: `${input.drivers.filter((d) => d.installed).length} of ${input.drivers.length} installed`,
+    hints: [['↑↓', 'move'], ['⏎', 'switch driver'], ['esc', 'close']],
+    height: fitModalHeight(input.rows, Math.max(17, input.drivers.length + 8)),
+    center: true,
+    tokens,
+    isLight: input.isLight,
+  });
+
+  const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
+  if (twoCol) {
+    const listX1 = frame.l + Math.floor((frame.r - frame.l + 1) * 0.54);
+    const res = drawList(frame.canvas, { rows, top: frame.top, bottom: frame.bottom, x0: frame.l, x1: listX1 });
+    frame.hintRight = scrollCountText(res.above, res.below);
+    const p = inset(frame.canvas, listX1 + 3, frame.top, frame.r - (listX1 + 3) + 1, Math.max(3, frame.bottom - frame.top + 1));
+    const lines: InsetLine[] = [
+      ...(input.statusNotice ? [{ text: input.statusNotice, style: { fg: tokens.warning, bold: true } }, { text: '' }] : []),
+      ...(focused
+        ? [
+            { text: focused.displayName, style: { fg: tokens.text, bold: true } },
+            { text: `ID: ${focused.id}`, style: { fg: tokens.brand } },
+            { text: '' },
+            { text: `Installed: ${focused.installed ? 'yes' : 'no'}`, style: { fg: focused.installed ? tokens.success : tokens.warning } },
+            { text: `Authenticated: ${focused.authenticated ? 'yes' : 'not detected'}`, style: { fg: focused.authenticated ? tokens.success : tokens.textMuted } },
+            ...(focused.active ? [{ text: 'Current active harness for this session.', style: { fg: tokens.brand } }] : []),
+            ...(focused.e2eTestingPaused
+              ? [{ text: '' }, { text: 'Paused: live Antigravity execution is disabled until Google clarifies Terms of Service.', style: { fg: tokens.warning } }]
+              : [{ text: '' }, { text: 'Press Enter to switch this session to this harness.', style: { fg: tokens.textFaint } }]),
+          ]
+        : [{ text: 'No drivers registered.', style: { fg: tokens.textFaint } }]),
+    ];
+    insetLines(frame.canvas, p, p.l, p.top, lines);
+  } else {
+    let curTop = frame.top;
+    const innerW = Math.max(1, frame.r - frame.l + 1);
+    if (input.statusNotice && curTop <= frame.bottom) {
+      frame.canvas.put(frame.l, curTop, clipText(input.statusNotice, innerW), { fg: tokens.warning, bold: true });
+      curTop += 1;
+    }
+    const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+    frame.hintRight = scrollCountText(res.above, res.below);
+  }
+  return finishModal(frame);
+}
+
+// ---------------------------------------------------------------------------
+// 17. Permissions, Rules & Exposure Modal (`/permissions`, `/rules`, `/exposure`)
+// ---------------------------------------------------------------------------
+
+export type PermissionsTab = 'rules' | 'never-run' | 'exposure';
+
+export interface PermissionRuleEntry {
+  readonly id: string;
+  readonly toolName: string;
+  readonly action: string;
+  readonly scope: string;
+}
+
+export interface NeverRunEntry {
+  readonly id: string;
+  readonly pattern: string;
+  readonly label?: string | undefined;
+}
+
+export interface ExposureEntry {
+  readonly surface: string;
+  readonly origin: string;
+  readonly at: number;
+}
+
+export function buildPermissionsModal(input: {
+  readonly tab: PermissionsTab;
+  readonly permissionMode: string;
+  readonly rules: readonly PermissionRuleEntry[];
+  readonly neverRun: readonly NeverRunEntry[];
+  readonly exposures: readonly ExposureEntry[];
+  readonly selectedIndex: number;
+  readonly addingNeverRun: boolean;
+  readonly neverRunDraft: string;
+  readonly statusNotice?: string | undefined;
+  readonly cols: number;
+  readonly rows: number;
+  readonly isLight?: boolean | undefined;
+  readonly tokens?: TuiThemeTokens | undefined;
+}): SurfaceLayer {
+  const tokens = resolveKitTokens(input.tokens, input.isLight);
+  const currentListLen =
+    input.tab === 'rules'
+      ? input.rules.length
+      : input.tab === 'never-run'
+        ? input.neverRun.length
+        : input.exposures.length;
+  const clamped = currentListLen > 0 ? Math.max(0, Math.min(currentListLen - 1, input.selectedIndex)) : 0;
+
+  const rows: KitRow[] =
+    input.tab === 'rules'
+      ? input.rules.map((r, idx) => ({
+          mark: r.action === 'allow' ? '●' : '✕',
+          markFg: r.action === 'allow' ? tokens.success : tokens.error,
+          label: r.toolName,
+          desc: r.scope,
+          right: r.action,
+          rightFg: r.action === 'allow' ? tokens.success : tokens.error,
+          selected: idx === clamped,
+          hitId: `perm:${idx}`,
+        }))
+      : input.tab === 'never-run'
+        ? input.neverRun.map((n, idx) => ({
+            mark: '✕',
+            markFg: tokens.error,
+            label: n.pattern,
+            desc: n.label,
+            right: 'deny',
+            rightFg: tokens.error,
+            selected: idx === clamped,
+            hitId: `perm:${idx}`,
+          }))
+        : input.exposures.map((e, idx) => ({
+            mark: '!',
+            markFg: tokens.warning,
+            label: e.origin,
+            desc: e.surface,
+            right: safeIsoTime(e.at),
+            selected: idx === clamped,
+            hitId: `perm:${idx}`,
+          }));
+
+  if (rows.length === 0) {
+    rows.push({
+      label:
+        input.tab === 'rules'
+          ? 'No remembered permission rules.'
+          : input.tab === 'never-run'
+            ? 'No hard-deny never-run patterns configured.'
+            : 'Session has no untrusted external-content exposure.',
+      muted: true,
+    });
+  }
+
+  const maxRows = Math.max(input.rules.length, input.neverRun.length, input.exposures.length, 6);
+  const hints: KitHint[] = input.addingNeverRun
+    ? [['⏎', 'add pattern'], ['esc', 'cancel']]
+    : input.tab === 'rules'
+      ? [['tab', 'section'], ['↑↓', 'move'], ['d', 'revoke'], ['esc', 'close']]
+      : input.tab === 'never-run'
+        ? [['tab', 'section'], ['↑↓', 'move'], ['a', 'add'], ['d', 'remove'], ['esc', 'close']]
+        : [['tab', 'section'], ['↑↓', 'move'], ['c', 'clear exposure'], ['esc', 'close']];
+
+  const frame = beginModal(input.cols, input.rows, {
+    title: 'Permissions & Safety',
+    sub: `mode: ${input.permissionMode}`,
+    hints,
+    height: fitModalHeight(input.rows, Math.max(18, Math.min(24, maxRows + 9))),
+    center: true,
+    tokens,
+    isLight: input.isLight,
+  });
+
+  drawTabs(
+    frame.canvas,
+    frame.l,
+    frame.top,
+    [
+      { id: 'ptab:rules', label: `Rules (${input.rules.length})`, active: input.tab === 'rules' },
+      { id: 'ptab:never-run', label: `Never-Run (${input.neverRun.length})`, active: input.tab === 'never-run' },
+      { id: 'ptab:exposure', label: `Exposure (${input.exposures.length})`, active: input.tab === 'exposure' },
+    ],
+    frame.r,
+  );
+
+  const bodyTop = frame.top + 2;
+  const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
+  if (twoCol) {
+    const listX1 = frame.l + Math.floor((frame.r - frame.l + 1) * 0.56);
+    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
+    frame.hintRight = scrollCountText(res.above, res.below);
+    const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(3, frame.bottom - bodyTop + 1));
+    const lines: InsetLine[] = [
+      ...(input.statusNotice ? [{ text: input.statusNotice, style: { fg: tokens.success, bold: true } }, { text: '' }] : []),
+    ];
+    if (input.addingNeverRun) {
+      lines.push(
+        { text: 'Add Hard-Deny Pattern', style: { fg: tokens.brand, bold: true } },
+        { text: 'Any matching command is unconditionally blocked across all autonomy levels.', style: { fg: tokens.textMuted } },
+        { text: '' },
+        { text: `▏ ${input.neverRunDraft}▌`, style: { fg: tokens.text } },
+        { text: 'Press Enter to save, Esc to cancel.', style: { fg: tokens.textFaint } },
+      );
+    } else if (input.tab === 'rules') {
+      const r = input.rules[clamped];
+      if (r) {
+        lines.push(
+          { text: r.toolName, style: { fg: tokens.text, bold: true } },
+          { text: `Action: ${r.action} · Scope: ${r.scope}`, style: { fg: r.action === 'allow' ? tokens.success : tokens.error } },
+          { text: `Rule ID: ${r.id}`, style: { fg: tokens.textFaint } },
+          { text: '' },
+          { text: 'Press d to revoke this remembered rule.', style: { fg: tokens.textFaint } },
+        );
+      } else {
+        lines.push({ text: 'Remembered allow/deny decisions appear here.', style: { fg: tokens.textFaint } });
+      }
+    } else if (input.tab === 'never-run') {
+      const n = input.neverRun[clamped];
+      if (n) {
+        lines.push(
+          { text: n.pattern, style: { fg: tokens.error, bold: true } },
+          ...(n.label ? [{ text: n.label, style: { fg: tokens.textMuted } }] : []),
+          { text: `ID: ${n.id}`, style: { fg: tokens.textFaint } },
+          { text: '' },
+          { text: 'Press a to add a new pattern, or d to remove.', style: { fg: tokens.textFaint } },
+        );
+      } else {
+        lines.push(
+          { text: 'Hard-deny patterns block matching shell commands even in max/YOLO autonomy.', style: { fg: tokens.textMuted } },
+          { text: '' },
+          { text: 'Press a to add a never-run pattern.', style: { fg: tokens.brand } },
+        );
+      }
+    } else {
+      const e = input.exposures[clamped];
+      if (e) {
+        lines.push(
+          { text: e.origin, style: { fg: tokens.warning, bold: true } },
+          { text: `Surface: ${e.surface}`, style: { fg: tokens.textMuted } },
+          { text: `Recorded: ${safeIsoTimestamp(e.at)}`, style: { fg: tokens.textFaint } },
+          { text: '' },
+          { text: 'Press c to explicitly clear session exposure.', style: { fg: tokens.brand } },
+        );
+      } else {
+        lines.push({ text: 'Clean session — no untrusted external content has been ingested.', style: { fg: tokens.success } });
+      }
+    }
+    insetLines(frame.canvas, p, p.l, p.top, lines);
+  } else {
+    let curTop = bodyTop;
+    const innerW = Math.max(1, frame.r - frame.l + 1);
+    if (input.statusNotice && curTop <= frame.bottom) {
+      frame.canvas.put(frame.l, curTop, clipText(input.statusNotice, innerW), { fg: tokens.success, bold: true });
+      curTop += 1;
+    }
+    if (input.addingNeverRun && curTop <= frame.bottom) {
+      const promptLines: InsetLine[] = [
+        { text: 'Add Hard-Deny Pattern', style: { fg: tokens.brand, bold: true } },
+        { text: `▏ ${input.neverRunDraft}▌`, style: { fg: tokens.text } },
+        { text: 'Press Enter to save, Esc to cancel.', style: { fg: tokens.textFaint } },
+      ];
+      const promptH = Math.min(5, frame.bottom - curTop + 1);
+      const p = inset(frame.canvas, frame.l, curTop, innerW, promptH);
+      insetLines(frame.canvas, p, p.l, p.top, promptLines);
+      const afterTop = curTop + promptH + 1;
+      if (afterTop <= frame.bottom) {
+        const res = drawList(frame.canvas, { rows, top: afterTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+        frame.hintRight = scrollCountText(res.above, res.below);
+      }
+    } else {
+      const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+      frame.hintRight = scrollCountText(res.above, res.below);
+    }
+  }
+  return finishModal(frame);
+}

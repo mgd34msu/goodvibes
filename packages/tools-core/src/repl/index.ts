@@ -318,6 +318,12 @@ interface AstGrepModLike {
   parse(lang: unknown, source: string): { root(): AstGrepNodeLike };
 }
 
+function isAstGrepModLike(mod: unknown): mod is AstGrepModLike {
+  if (!mod || typeof mod !== 'object') return false;
+  const lang: unknown = Reflect.get(mod, 'Lang');
+  return typeof Reflect.get(mod, 'parse') === 'function' && Boolean(lang) && typeof lang === 'object';
+}
+
 /**
  * Instrument top-level JS/TS statements via `@ast-grep/napi` so the completion value of the
  * last top-level expression statement (including inside `catch`/`finally` and resetting on control-flow)
@@ -336,9 +342,10 @@ async function instrumentJsTsScript(
 
   let instrumented = source;
   try {
-    const astGrep = (await import('@ast-grep/napi')) as unknown as AstGrepModLike;
-    const lang = runtime === 'typescript' ? astGrep.Lang['TypeScript'] : astGrep.Lang['JavaScript'];
-    if (astGrep && typeof astGrep.parse === 'function' && lang !== undefined) {
+    const rawAstGrep: unknown = await import('@ast-grep/napi');
+    const astGrep = isAstGrepModLike(rawAstGrep) ? rawAstGrep : null;
+    const lang = astGrep ? (runtime === 'typescript' ? astGrep.Lang['TypeScript'] : astGrep.Lang['JavaScript']) : undefined;
+    if (astGrep && lang !== undefined) {
       const root = astGrep.parse(lang, source).root();
       const edits: Array<{ readonly start: number; readonly end: number; readonly text: string }> = [];
       const controlKinds = new Set([

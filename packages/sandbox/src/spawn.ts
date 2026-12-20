@@ -1,0 +1,595 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  ContainmentUnavailableError,
+  detectBubblewrapPath,
+  detectLandlockBackend,
+  detectSeatbeltPath,
+  type SandboxBackend,
+  setBackendSyncProbeRunner,
+} from './backends.ts';
+import {
+  buildSanitizedEnv,
+  isDangerousEnvKey,
+  SANDBOX_TLS_OVERRIDE_ENV_KEYS,
+  SECRET_ENV_PATTERN,
+  stripDynamicLinkerEnv,
+} from './env.ts';
+import { assertSafeWorkspaceDir, assertWithinWorkspace } from './paths.ts';
+import { wrapContainedCommand } from './wrap.ts';
+
+// Register the sole Bun.spawnSync probe runner used by backend detection (`backends.ts`)
+// so direct `Bun.spawn` / `Bun.spawnSync` calls in `@goodvibes/sandbox` remain confined to `spawn.ts`.
+setBackendSyncProbeRunner((cmd, options) => {
+  const res = Bun.spawnSync([...cmd], {
+    stdout: options.stdout,
+    stderr: options.stderr,
+  });
+  return {
+    exitCode: res.exitCode,
+    stdout: res.stdout instanceof Uint8Array ? res.stdout : new Uint8Array(),
+  };
+});
+
+/**
+ * Safely unref a Node/Bun timer handle without `as unknown as` double-casts.
+ * Kept local to `@goodvibes/sandbox` so this leaf spine package remains zero-dependency.
+ */
+export function unrefTimer(timer: unknown): void {
+  if (
+    typeof timer === 'object'
+    && timer !== null
+    && 'unref' in timer
+    && typeof timer.unref === 'function'
+  ) {
+    timer.unref();
+  }
+}
+
+export interface ContainedRunOptions {
+  readonly cwd: string;
+  readonly workspaceRoot?: string | undefined;
+  readonly env?: Record<string, string | undefined> | undefined;
+  /** When true, use `options.env` as the complete environment (after dynamic-linker stripping) instead of merging over `process.env`. */
+  readonly replaceEnv?: boolean | undefined;
+  readonly allowSecretEnvKeys?: readonly string[] | undefined;
+  /**
+   * Explicit dangerous-env allowlist for trusted internal callers (e.g. `@goodvibes/vcs-git`
+   * setting `GIT_INDEX_FILE` to an isolated temporary checkpoint index). Matched case-insensitively
+   * ONLY against explicit `options.env` values — never re-opens ambient `process.env` injection.
+   */
+  readonly allowDangerousEnvKeys?: readonly string[] | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly maxOutputBytes?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly boundary?: 'required' | 'host-allowed' | undefined;
+  readonly isolateNetwork?: boolean | undefined;
+  readonly useBubblewrap?: boolean | undefined;
+}
+
+export interface ContainedRunResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+  readonly aborted: boolean;
+  readonly truncated: boolean;
+  readonly durationMs: number;
+  readonly sandboxedWithBwrap: boolean;
+  readonly sandboxBackend?: SandboxBackend | undefined;
+  readonly containmentStatus?: 'active' | 'unavailable' | 'host' | undefined;
+  readonly containmentWarning?: string | undefined;
+}
+
+export async function readStreamBounded(
+  stream: ReadableStream<Uint8Array> | null | undefined,
+  maxBytes: number,
+  killSignal?: AbortSignal,
+): Promise<{ text: string; truncated: boolean }> {
+  if (!stream) return { text: '', truncated: false };
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let truncated = false;
+  const onKill = (): void => {
+    void reader.cancel().catch(() => {});
+  };
+  killSignal?.addEventListener('abort', onKill, { once: true });
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      if (total + value.byteLength <= maxBytes) {
+        chunks.push(value);
+        total += value.byteLength;
+      } else {
+        const remaining = maxBytes - total;
+        if (remaining > 0) {
+          chunks.push(value.subarray(0, remaining));
+          total += remaining;
+        }
+        truncated = true;
+      }
+    }
+  } catch {
+    // Stream cancelled during forced termination
+  } finally {
+    killSignal?.removeEventListener('abort', onKill);
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { text: new TextDecoder().decode(combined), truncated };
+}
+
+/**
+ * Run a subprocess through GoodVibes's contained execution layer:
+ * - enforces workspace root containment when provided
+ * - strips ambient secret environment variables unless explicitly allowlisted
+ * - wraps with Linux `bwrap` or macOS Seatbelt (`sandbox-exec`) when requested and available
+ * - enforces bounded output capture, timeout, and clean AbortSignal termination
+ */
+export async function runContained(
+  argv: readonly string[],
+  options: ContainedRunOptions,
+): Promise<ContainedRunResult> {
+  if (argv.length === 0) throw new Error('runContained requires a non-empty argv');
+  const cwd = options.workspaceRoot
+    ? assertWithinWorkspace(assertSafeWorkspaceDir(options.workspaceRoot, 'workspace root'), options.cwd)
+    : assertSafeWorkspaceDir(options.cwd, 'command working directory');
+  const maxBytes = options.maxOutputBytes ?? 256 * 1024;
+  const startedAt = Date.now();
+
+  const wantsSandbox = Boolean(options.useBubblewrap || options.boundary === 'required' || options.isolateNetwork);
+  const needsPrivateTmp =
+    wantsSandbox
+    && (
+      (process.platform === 'darwin' && detectSeatbeltPath() !== null)
+      || (process.platform === 'linux' && detectBubblewrapPath() === null && detectLandlockBackend() !== null)
+    );
+  const privateTmpDir = needsPrivateTmp ? mkdtempSync(join(tmpdir(), 'gv-sb-')) : undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+
+  try {
+    const privateTmpOverrides = privateTmpDir
+      ? { TMPDIR: privateTmpDir, TEMP: privateTmpDir, TMP: privateTmpDir }
+      : undefined;
+    const env = options.replaceEnv
+      ? stripDynamicLinkerEnv(
+          privateTmpOverrides ? { ...(options.env ?? {}), ...privateTmpOverrides } : (options.env ?? {}),
+          options.allowDangerousEnvKeys,
+        )
+      : buildSanitizedEnv(
+          process.env,
+          privateTmpOverrides ? { ...options.env, ...privateTmpOverrides } : options.env,
+          options.allowSecretEnvKeys,
+          options.allowDangerousEnvKeys,
+        );
+
+    const { cmd, sandboxedWithBwrap, sandboxBackend, containmentStatus, containmentWarning } = wrapContainedCommand(argv, {
+      cwd,
+      useBubblewrap: options.useBubblewrap,
+      boundary: options.boundary,
+      isolateNetwork: options.isolateNetwork,
+      privateTmpDir,
+    });
+
+    let timedOut = false;
+    let aborted = false;
+
+    const setsidBin = !sandboxedWithBwrap && process.platform === 'linux' ? Bun.which('setsid') : null;
+    const spawnCmd = setsidBin ? [setsidBin, '--', ...cmd] : cmd;
+    const proc = Bun.spawn(spawnCmd, {
+      cwd,
+      env,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+
+    let procExited = false;
+    const procExitedPromise = proc.exited.finally(() => {
+      procExited = true;
+    });
+
+    const readerKillController = new AbortController();
+    const signalTree = (sig: NodeJS.Signals): void => {
+      if (procExited || proc.exitCode !== null || proc.signalCode !== null) return;
+      if (process.platform !== 'win32' && proc.pid > 0) {
+        try { process.kill(-proc.pid, sig); } catch { /* not a process group leader; fall back below */ }
+      }
+      try { proc.kill(sig); } catch { /* already exited */ }
+    };
+    const terminateProcess = (): void => {
+      signalTree('SIGTERM');
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          signalTree('SIGKILL');
+          readerKillController.abort();
+        }, 1_500);
+        unrefTimer(killTimer);
+      }
+    };
+
+    onAbort = (): void => {
+      aborted = true;
+      terminateProcess();
+    };
+    if (options.signal) {
+      if (options.signal.aborted) onAbort();
+      else options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (options.timeoutMs && options.timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        terminateProcess();
+      }, options.timeoutMs);
+    }
+
+    const [stdoutRes, stderrRes, exitCode] = await Promise.all([
+      readStreamBounded(proc.stdout, maxBytes, readerKillController.signal),
+      readStreamBounded(proc.stderr, maxBytes, readerKillController.signal),
+      procExitedPromise,
+    ]);
+    return {
+      exitCode,
+      stdout: stdoutRes.text,
+      stderr: stderrRes.text,
+      timedOut,
+      aborted,
+      truncated: stdoutRes.truncated || stderrRes.truncated,
+      durationMs: Date.now() - startedAt,
+      sandboxedWithBwrap,
+      sandboxBackend,
+      containmentStatus,
+      ...(containmentWarning !== undefined ? { containmentWarning } : {}),
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (killTimer) clearTimeout(killTimer);
+    if (onAbort) options.signal?.removeEventListener('abort', onAbort);
+    if (privateTmpDir) {
+      try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* ignore cleanup errors */ }
+    }
+  }
+}
+
+/**
+ * Run an interactive owner-initiated TTY command (such as `$EDITOR` or `xdg-open`)
+ * with inherited stdio and no shell interpolation.
+ */
+export function runInteractiveTtyCommand(
+  cmd: readonly string[],
+  options?: { readonly cwd?: string | undefined; readonly env?: Readonly<Record<string, string | undefined>> | undefined },
+): number {
+  if (cmd.length === 0 || !cmd[0]?.trim()) {
+    throw new Error('Interactive command argv must not be empty');
+  }
+  const proc = Bun.spawnSync([...cmd], {
+    cwd: options?.cwd ?? process.cwd(),
+    env: options?.env ? buildSanitizedEnv(options.env) : buildSanitizedEnv(process.env),
+    stdin: 'inherit',
+    stdout: 'inherit',
+    stderr: 'inherit',
+  });
+  return proc.exitCode ?? 1;
+}
+
+/**
+ * Launch a detached owner-initiated desktop helper (such as `xdg-open` / `open` for `--open`)
+ * with ignored stdio and `unref()` so it never blocks or gets killed after a short timeout.
+ */
+export function launchDetachedCommand(
+  cmd: readonly string[],
+  options?: { readonly cwd?: string | undefined; readonly env?: Readonly<Record<string, string | undefined>> | undefined },
+): void {
+  if (cmd.length === 0 || !cmd[0]?.trim()) return;
+  const proc = Bun.spawn([...cmd], {
+    cwd: options?.cwd ?? process.cwd(),
+    env: options?.env ? buildSanitizedEnv(options.env) : buildSanitizedEnv(process.env),
+    stdin: 'ignore',
+    stdout: 'ignore',
+    stderr: 'ignore',
+  });
+  proc.unref();
+}
+
+// ---------------------------------------------------------------------------
+// Long-Running Contained Process Spawning & Graceful Teardown (CLI Harnesses / ACP)
+// ---------------------------------------------------------------------------
+
+export type SpawnSandboxPolicy = 'contain' | 'host';
+
+export interface ContainedProcessOptions {
+  readonly cwd: string;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  /** Ambient secret env keys explicitly permitted through `buildSanitizedEnv` (default: none). */
+  readonly allowSecretEnvKeys?: readonly string[] | undefined;
+  /** Explicit dangerous-env allowlist honored ONLY when `options.env` is supplied (never from ambient `process.env`). */
+  readonly allowDangerousEnvKeys?: readonly string[] | undefined;
+  readonly stdin?: 'pipe' | 'ignore' | undefined;
+  readonly stdout?: 'pipe' | 'ignore' | undefined;
+  readonly stderr?: 'pipe' | 'ignore' | undefined;
+  /** `'contain'` (default) wraps with OS `bwrap`/Seatbelt via `wrapContainedCommand`; `'host'` runs directly with sanitized env. */
+  readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
+  readonly boundary?: 'host-allowed' | 'required' | undefined;
+  readonly isolateNetwork?: boolean | undefined;
+  readonly extraRoBinds?: readonly string[] | undefined;
+  readonly extraRwBinds?: readonly string[] | undefined;
+  /** Optional observer invoked when `sandboxPolicy: 'contain'` cannot activate OS containment and falls back under `boundary: 'host-allowed'`. */
+  readonly onContainmentFallback?: ((warning: string) => void) | undefined;
+}
+
+export interface ContainedProcessHandle {
+  readonly pid: number;
+  readonly stdin?: { write(data: string | Uint8Array): unknown; flush?: () => unknown; end?: () => unknown } | undefined;
+  readonly stdout?: ReadableStream<Uint8Array> | undefined;
+  readonly stderr?: ReadableStream<Uint8Array> | undefined;
+  readonly exited: Promise<number>;
+  readonly sandboxBackend: SandboxBackend;
+  readonly sandboxedWithBwrap: boolean;
+  readonly wrappedCmd: readonly string[];
+  /** Explicit containment posture: `'active'` (bwrap/seatbelt), `'unavailable'` (`sandboxPolicy: 'contain'` fell back to host), or `'host'`. */
+  readonly containmentStatus: 'active' | 'unavailable' | 'host';
+  /** Populated whenever `containmentStatus === 'unavailable'`. */
+  readonly containmentWarning?: string | undefined;
+  kill(signal?: number | NodeJS.Signals): void;
+}
+
+/**
+ * Single canonical long-running subprocess launcher used by ALL external CLI harnesses
+ * (`claude-code`, `codex`, `opencode`, `muse`, `acp`) and local plugins:
+ * - enforces `assertSafeWorkspaceDir(cwd)`
+ * - strips ambient secret env vars (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, etc.) and dynamic-linker / injection vars via `buildSanitizedEnv` unless explicitly allowlisted
+ * - wraps via `wrapContainedCommand` (`bwrap` / Seatbelt) whenever `sandboxPolicy !== 'host'`
+ * - allocates and cleans up a private Seatbelt `TMPDIR` on macOS.
+ */
+export function spawnContainedProcess(
+  argv: readonly string[],
+  options: ContainedProcessOptions,
+): ContainedProcessHandle {
+  if (argv.length === 0 || !argv[0]?.trim()) {
+    throw new Error('spawnContainedProcess requires a non-empty argv');
+  }
+  const safeCwd = assertSafeWorkspaceDir(options.cwd, 'harness working directory');
+  const policy: SpawnSandboxPolicy = options.sandboxPolicy ?? 'contain';
+  const useSandbox = policy === 'contain';
+  if (!useSandbox && (options.boundary === 'required' || options.isolateNetwork === true)) {
+    throw new ContainmentUnavailableError(
+      'Cannot satisfy boundary="required" or isolateNetwork=true when sandboxPolicy="host".',
+    );
+  }
+
+  const needsPrivateTmp =
+    useSandbox
+    && (
+      (process.platform === 'darwin' && detectSeatbeltPath() !== null)
+      || (process.platform === 'linux' && detectBubblewrapPath() === null && detectLandlockBackend() !== null)
+    );
+  const privateTmpDir = needsPrivateTmp ? mkdtempSync(join(tmpdir(), 'gv-sb-proc-')) : undefined;
+
+  try {
+    let explicitDangerousOverrides: Record<string, string | undefined> | undefined;
+    if (options.env && options.allowDangerousEnvKeys && options.allowDangerousEnvKeys.length > 0) {
+      const allowSecret = new Set(options.allowSecretEnvKeys ?? []);
+      const allowDangerous = new Set(options.allowDangerousEnvKeys.map((k) => k.trim().toUpperCase()).filter(Boolean));
+      for (const [k, v] of Object.entries(options.env)) {
+        if (v === undefined) continue;
+        const upper = k.toUpperCase();
+        if (!(isDangerousEnvKey(k) || SANDBOX_TLS_OVERRIDE_ENV_KEYS.has(upper)) || !allowDangerous.has(upper)) continue;
+        if (!allowSecret.has(k) && SECRET_ENV_PATTERN.test(k)) continue;
+        explicitDangerousOverrides ??= {};
+        explicitDangerousOverrides[k] = v;
+      }
+    }
+    const cleanEnv = buildSanitizedEnv(
+      options.env ? { ...options.env } : process.env,
+      explicitDangerousOverrides,
+      options.allowSecretEnvKeys,
+      explicitDangerousOverrides ? options.allowDangerousEnvKeys : undefined,
+    );
+    if (privateTmpDir) {
+      cleanEnv['TMPDIR'] = privateTmpDir;
+      cleanEnv['TEMP'] = privateTmpDir;
+      cleanEnv['TMP'] = privateTmpDir;
+    }
+
+    const wrapped = useSandbox
+      ? wrapContainedCommand(argv, {
+          cwd: safeCwd,
+          useBubblewrap: true,
+          boundary: options.boundary ?? 'host-allowed',
+          isolateNetwork: options.isolateNetwork ?? false,
+          privateTmpDir,
+          extraRoBinds: options.extraRoBinds,
+          extraRwBinds: options.extraRwBinds,
+        })
+      : {
+          cmd: [...argv],
+          sandboxedWithBwrap: false,
+          sandboxBackend: 'none' as const,
+          containmentStatus: 'host' as const,
+          containmentWarning: undefined,
+        };
+    if (wrapped.containmentStatus === 'unavailable' && wrapped.containmentWarning) {
+      options.onContainmentFallback?.(wrapped.containmentWarning);
+    }
+
+    const setsidBin = !wrapped.sandboxedWithBwrap && process.platform === 'linux' ? Bun.which('setsid') : null;
+    const spawnCmd = setsidBin ? [setsidBin, '--', ...wrapped.cmd] : wrapped.cmd;
+    const proc = Bun.spawn(spawnCmd, {
+      cwd: safeCwd,
+      env: cleanEnv,
+      stdin: options.stdin ?? 'pipe',
+      stdout: options.stdout ?? 'pipe',
+      stderr: options.stderr ?? 'pipe',
+    });
+
+    let procExited = false;
+    const isProcExited = (): boolean => procExited || proc.exitCode !== null || proc.signalCode !== null;
+    let handle!: ContainedProcessHandle;
+    const exited = proc.exited.finally(() => {
+      procExited = true;
+      exitedContainedProcesses.add(handle);
+      if (privateTmpDir) {
+        try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    });
+
+    handle = {
+      pid: proc.pid,
+      stdin: options.stdin === 'ignore' ? undefined : proc.stdin,
+      stdout: options.stdout === 'ignore' ? undefined : proc.stdout,
+      stderr: options.stderr === 'ignore' ? undefined : proc.stderr,
+      exited,
+      sandboxBackend: wrapped.sandboxBackend,
+      sandboxedWithBwrap: wrapped.sandboxedWithBwrap,
+      wrappedCmd: wrapped.cmd,
+      containmentStatus: wrapped.containmentStatus,
+      ...(wrapped.containmentWarning !== undefined ? { containmentWarning: wrapped.containmentWarning } : {}),
+      kill: (sig?: number | NodeJS.Signals) => {
+        if (isProcExited()) return;
+        if (setsidBin && process.platform !== 'win32' && proc.pid > 0) {
+          try {
+            process.kill(-proc.pid, sig ?? 'SIGTERM');
+          } catch {
+            // Process group already exited or not a pgid leader
+          }
+        }
+        try {
+          if (sig !== undefined) proc.kill(sig);
+          else proc.kill();
+        } catch {
+          // Process already exited
+        }
+      },
+    };
+    liveContainedProcessCheck.set(handle, isProcExited);
+    return handle;
+  } catch (err) {
+    if (privateTmpDir) {
+      try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+    throw err;
+  }
+}
+
+const exitedContainedProcesses = new WeakSet<object>();
+const liveContainedProcessCheck = new WeakMap<object, () => boolean>();
+
+function hasSyncChildExitStatus(child: object): boolean {
+  const rec = child as { readonly exitCode?: unknown; readonly signalCode?: unknown };
+  return (
+    typeof rec.exitCode === 'number'
+    || (typeof rec.signalCode === 'string' && rec.signalCode.length > 0)
+    || typeof rec.signalCode === 'number'
+  );
+}
+
+export interface StopChildOptions {
+  readonly cancel?: (() => Promise<void> | void) | undefined;
+  readonly graceMs?: number | undefined;
+  readonly forcedExitMs?: number | undefined;
+}
+
+/**
+ * Deterministic graceful child teardown matching `main`'s `stopAcpChild`:
+ * 1. Observe any already-settled `child.exited` (never signaling a reaped / PID-reusable child)
+ * 2. Optional protocol cancel (bounded by `graceMs`)
+ * 3. Close stdin + send `SIGTERM` + wait up to `graceMs` (default 250ms)
+ * 4. Escalate to `SIGKILL` + wait up to `forcedExitMs` (default 5000ms)
+ */
+export async function stopChildGracefully(
+  child: Pick<ContainedProcessHandle, 'exited' | 'kill'> & { readonly pid?: number | undefined; readonly stdin?: ContainedProcessHandle['stdin'] | undefined },
+  options?: StopChildOptions,
+): Promise<void> {
+  const graceMs = Math.max(10, options?.graceMs ?? 250);
+  const forcedExitMs = Math.max(50, options?.forcedExitMs ?? 5_000);
+
+  const checkSyncExited = liveContainedProcessCheck.get(child);
+  let exited = exitedContainedProcesses.has(child) || (checkSyncExited?.() ?? false) || hasSyncChildExitStatus(child);
+  const markExited = (): void => {
+    exited = true;
+    exitedContainedProcesses.add(child);
+  };
+  const exitDone = child.exited.then(markExited, markExited);
+  const isExited = (): boolean => (
+    exited
+    || exitedContainedProcesses.has(child)
+    || (checkSyncExited?.() ?? false)
+    || hasSyncChildExitStatus(child)
+  );
+
+  // Flush queued microtasks before sending any OS signal so an already-resolved
+  // `child.exited` promise is observed before `process.kill(-pid, ...)` can fire
+  // against an already-reaped (and potentially OS-recycled) PID.
+  if (!isExited()) {
+    await Promise.race([
+      exitDone,
+      Promise.resolve().then(() => undefined),
+    ]);
+  }
+  if (isExited()) {
+    try { child.stdin?.end?.(); } catch { /* ignore */ }
+    return;
+  }
+
+  const waitWithTimer = async (ms: number): Promise<boolean> => {
+    if (isExited()) return true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        exitDone,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, ms);
+          unrefTimer(timer);
+        }),
+      ]);
+      return isExited();
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  if (options?.cancel && !isExited()) {
+    try {
+      let cancelTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.resolve(options.cancel()).catch(() => {}),
+        new Promise<void>((resolve) => {
+          cancelTimer = setTimeout(resolve, graceMs);
+          unrefTimer(cancelTimer);
+        }),
+      ]).finally(() => {
+        if (cancelTimer) clearTimeout(cancelTimer);
+      });
+    } catch {
+      // Ignore cancel errors during teardown
+    }
+  }
+
+  try { child.stdin?.end?.(); } catch { /* ignore */ }
+  if (isExited()) return;
+
+  const signalChild = (sig: NodeJS.Signals): void => {
+    if (isExited()) return;
+    if (process.platform !== 'win32' && typeof child.pid === 'number' && child.pid > 0) {
+      try { process.kill(-child.pid, sig); } catch { /* ignore if not pgid leader */ }
+    }
+    try { child.kill(sig); } catch { /* ignore */ }
+  };
+
+  signalChild('SIGTERM');
+  if (await waitWithTimer(graceMs)) return;
+
+  signalChild('SIGKILL');
+  await waitWithTimer(forcedExitMs);
+}

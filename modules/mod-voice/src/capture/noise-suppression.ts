@@ -55,6 +55,39 @@ interface SpeexModuleExports {
   gv_speex_destroy(handle: number): void;
 }
 
+function validateSpeexExports(raw: WebAssembly.Exports): SpeexModuleExports {
+  const memory = raw['memory'];
+  const gv_speex_abi_version = raw['gv_speex_abi_version'];
+  const gv_speex_create = raw['gv_speex_create'];
+  const gv_speex_block = raw['gv_speex_block'];
+  const gv_speex_block_samples = raw['gv_speex_block_samples'];
+  const gv_speex_noise_suppress_db = raw['gv_speex_noise_suppress_db'];
+  const gv_speex_run = raw['gv_speex_run'];
+  const gv_speex_destroy = raw['gv_speex_destroy'];
+  if (
+    !(memory instanceof WebAssembly.Memory)
+    || typeof gv_speex_abi_version !== 'function'
+    || typeof gv_speex_create !== 'function'
+    || typeof gv_speex_block !== 'function'
+    || typeof gv_speex_block_samples !== 'function'
+    || typeof gv_speex_noise_suppress_db !== 'function'
+    || typeof gv_speex_run !== 'function'
+    || typeof gv_speex_destroy !== 'function'
+  ) {
+    throw new Error('Embedded SpeexDSP WASM module is missing required ABI exports.');
+  }
+  return {
+    memory,
+    gv_speex_abi_version: gv_speex_abi_version as () => number,
+    gv_speex_create: gv_speex_create as (blockSamples: number, sampleRate: number) => number,
+    gv_speex_block: gv_speex_block as (handle: number) => number,
+    gv_speex_block_samples: gv_speex_block_samples as (handle: number) => number,
+    gv_speex_noise_suppress_db: gv_speex_noise_suppress_db as (handle: number) => number,
+    gv_speex_run: gv_speex_run as (handle: number) => number,
+    gv_speex_destroy: gv_speex_destroy as (handle: number) => void,
+  };
+}
+
 const SPEEX_ABI_VERSION = 1;
 let compiledModule: Promise<WebAssembly.Module> | null = null;
 
@@ -106,7 +139,7 @@ export async function createSpeexNoiseSuppression(options: {
   const sampleRate = validateCaptureSampleRate(options.sampleRate ?? CAPTURE_SAMPLE_RATE);
   const mod = await compileSpeexModule();
   const instance = await WebAssembly.instantiate(mod, {});
-  const exports = instance.exports as unknown as SpeexModuleExports;
+  const exports = validateSpeexExports(instance.exports);
   const abi = exports.gv_speex_abi_version();
   if (abi !== SPEEX_ABI_VERSION) {
     throw new Error(`SpeexDSP WASM ABI mismatch: module reports ${abi}, expected ${SPEEX_ABI_VERSION}`);

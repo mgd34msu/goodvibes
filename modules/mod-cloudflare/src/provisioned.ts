@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { DEFAULT_CLOUDFLARE_CONFIG } from './constants.ts';
+import { ensureCloudflareStateSchema } from './schema.ts';
 import type { CloudflareControlPlaneConfig, CloudflareProvisionedResources } from './types.ts';
 
 const STATE_KEY_CONFIG = 'control_plane_config';
@@ -59,12 +60,8 @@ export class CloudflareStateStore {
 
   private ensureSchema(): void {
     if (!this.db || this.schemaReady) return;
+    ensureCloudflareStateSchema(this.db);
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_cloudflare_state (
-        key TEXT PRIMARY KEY,
-        value_json TEXT NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
       CREATE TABLE IF NOT EXISTS mod_cloudflare_tunnels (
         id TEXT PRIMARY KEY,
         account_id TEXT NOT NULL,

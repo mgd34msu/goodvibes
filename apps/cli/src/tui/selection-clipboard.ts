@@ -6,6 +6,7 @@ import { spawnContainedProcess } from '@goodvibes/sandbox';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import type { Line, TerminalBuffer } from './cell-grid.ts';
 import { getDisplayWidth } from './width.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * In-TUI mouse & keyboard text selection (chrome-stripped, soft-wrap-rejoining),
@@ -298,7 +299,7 @@ export async function copyToClipboard(
             child.kill('SIGTERM');
             resolve(124);
           }, 3_000);
-          (timeoutHandle as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(timeoutHandle);
         }),
       ]).finally(() => {
         if (timeoutHandle !== undefined) {

@@ -3,7 +3,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -775,9 +775,9 @@ export class GitHubForgeService {
               handle.kill('SIGKILL');
               readerKillController.abort();
             }, 1_500);
-            (killTimer as unknown as { unref?: () => void }).unref?.();
+            unrefTimer(killTimer);
           }, timeoutMs);
-          (timer as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(timer);
         }
         const [stdoutRes, stderrRes, exitCode] = await Promise.all([
           readStreamBoundedGit(handle.stdout, maxBytes, readerKillController.signal),

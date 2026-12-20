@@ -1,3 +1,4 @@
+import { unrefTimer } from '@goodvibes/contracts';
 /**
  * Dual wall + monotonic clock abstraction lifted from v3 `platform/cluster/clock.ts`:
  * - `now()`: wall-clock epoch ms (envelope timestamps, display)
@@ -23,12 +24,12 @@ export function createSystemClusterClock(): ClusterClock {
     monotonicNow: () => Number((process.hrtime.bigint() - startHr) / 1_000_000n),
     setTimeout(fn, delayMs) {
       const id = setTimeout(fn, Math.max(0, delayMs));
-      (id as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(id);
       return { cancel: () => clearTimeout(id) };
     },
     setInterval(fn, intervalMs) {
       const id = setInterval(fn, Math.max(1, intervalMs));
-      (id as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(id);
       return { cancel: () => clearInterval(id) };
     },
   };

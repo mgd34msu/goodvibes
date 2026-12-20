@@ -1,0 +1,896 @@
+import { existsSync, lstatSync, readdirSync, readlinkSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import {
+  ContainmentUnavailableError,
+  detectBubblewrapNetworkIsolation,
+  detectBubblewrapPath,
+  detectContainmentCapabilities,
+  detectLandlockBackend,
+  detectSeatbeltPath,
+  type SandboxBackend,
+} from './backends.ts';
+import { buildLandlockWrappedCommand } from './landlock.ts';
+import {
+  assertNotForbiddenSystemCwd,
+  collectRelocatedSensitiveEnvPaths,
+  collectRelocatedWriteDeniedEnvPaths,
+  ensurePrivateSafeTmpCwd,
+  escapesRelative,
+  FORBIDDEN_SYSTEM_PREFIXES,
+  FORBIDDEN_SYSTEM_ROOTS,
+  isPathAtOrInside,
+  isPathEqual,
+  isPathStrictlyInside,
+  isProtectedCoverRoot,
+  isV4GoodVibesWorktreePath,
+  listGoodVibesProductHomes,
+  matchesForbiddenSystemPath,
+  pathEntryLstat,
+  resolveRealOrParent,
+  SEATBELT_DENIED_HOME_SUBPATHS,
+  SEATBELT_WRITE_ONLY_DENIED_HOME_ENTRIES,
+  SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
+} from './paths.ts';
+import { buildSeatbeltProfile } from './seatbelt.ts';
+
+/**
+ * Wrap an argv array with the available OS containment backend (Linux `bwrap`,
+ * macOS Seatbelt `sandbox-exec`, or Linux Landlock fallback). Shared by `runContained`
+ * and long-running background commands.
+ */
+export function wrapContainedCommand(
+  argv: readonly string[],
+  options: {
+    readonly cwd: string;
+    readonly useBubblewrap?: boolean | undefined;
+    readonly boundary?: 'host-allowed' | 'required' | undefined;
+    readonly isolateNetwork?: boolean | undefined;
+    readonly privateTmpDir?: string | undefined;
+    readonly extraRoBinds?: readonly string[] | undefined;
+    readonly extraRwBinds?: readonly string[] | undefined;
+  },
+): {
+  readonly cmd: string[];
+  readonly sandboxedWithBwrap: boolean;
+  readonly sandboxBackend: SandboxBackend;
+  readonly containmentStatus: 'active' | 'unavailable' | 'host';
+  readonly containmentWarning?: string | undefined;
+} {
+  const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
+  const wantSandbox = Boolean(options.useBubblewrap || needsBoundary);
+  if (wantSandbox) {
+    assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
+  }
+  const bwrap = wantSandbox ? detectBubblewrapPath() : null;
+  const seatbelt = !bwrap && wantSandbox ? detectSeatbeltPath() : null;
+  const landlock = !bwrap && !seatbelt && wantSandbox ? detectLandlockBackend() : null;
+  if (needsBoundary && !bwrap && !seatbelt && !landlock) {
+    throw new ContainmentUnavailableError(
+      options.isolateNetwork
+        ? 'Refused to run with isolateNetwork=true without full OS network isolation (requires bwrap --unshare-net or macOS Seatbelt).'
+        : 'Refused to run with boundary="required" because no OS sandbox backend (bwrap, seatbelt, or Landlock) is available.',
+    );
+  }
+  if (options.isolateNetwork && bwrap && !detectBubblewrapNetworkIsolation()) {
+    throw new ContainmentUnavailableError(
+      'Refused to run with isolateNetwork=true because bwrap on this host does not support --unshare-net.',
+    );
+  }
+  if (options.isolateNetwork && !bwrap && !seatbelt && landlock) {
+    throw new ContainmentUnavailableError(
+      `Refused to run with isolateNetwork=true because bwrap --unshare-net is unavailable and Linux Landlock (ABI v${landlock.abiVersion}) cannot block UDP/DNS/QUIC egress.`,
+    );
+  }
+  if (bwrap || seatbelt || landlock) {
+    const realCwd = assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
+    const rawHome = process.env['HOME']?.trim() || homedir();
+    const realHome = rawHome ? resolveRealOrParent(rawHome) : '';
+    const productHomes = listGoodVibesProductHomes(realHome);
+    const relocatedEnvEntries = collectRelocatedSensitiveEnvPaths(realHome || rawHome);
+    const relocatedWriteDeniedEntries = collectRelocatedWriteDeniedEnvPaths(realHome || rawHome);
+    const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
+    const deniedHomeTargets = [
+      ...(realHome ? SEATBELT_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
+      ...productHomes,
+      ...relocatedEnvEntries.map((e) => e.path),
+    ];
+    const writeOnlyDeniedTargets = [
+      ...(realHome ? SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
+      ...relocatedWriteDeniedEntries.map((e) => e.path),
+    ];
+    const expandBwrapTargets = (targets: readonly string[]): string[] =>
+      targets.flatMap((d) => {
+        const list = [d];
+        try {
+          const resolved = resolveRealOrParent(d);
+          if (
+            resolved !== d
+            && !isProtectedCoverRoot(resolved)
+            && !(realHome && (resolved === realHome || !escapesRelative(relative(resolved, realHome))))
+          ) {
+            list.push(resolved);
+          }
+        } catch {
+          // ignore
+        }
+        return list;
+      });
+    const expandedDeniedTargets = expandBwrapTargets(deniedHomeTargets);
+    const expandedWriteDeniedTargets = [...expandedDeniedTargets, ...expandBwrapTargets(writeOnlyDeniedTargets)];
+    if (
+      !isRealCwdGoodVibesWorktree
+      && expandedDeniedTargets.some((d) => !escapesRelative(relative(d, realCwd)))
+    ) {
+      throw new Error(`Refused to sandbox command with working directory inside sensitive path (${realCwd}).`);
+    }
+
+    if (bwrap) {
+      // Read-only bind the directory (or safe tool-manager prefix) of argv[0] if it lives outside
+      // standard system prefixes (e.g. ~/.bun, ~/.local/share/mise, ~/.nvm, ~/.volta, ~/.cargo/bin)
+      // while NEVER exposing `/`, `/tmp`, `/run`, `/var/*`, `/dev/shm`, `/sys`, `/root`, `/home`, `/Users`,
+      // $HOME, another user's home, or any sensitive subpath or its ancestors (parity with main:sandbox/backend.ts).
+      const BLOCKED_AUTO_BIND_SUBTREES = ['/tmp', '/private/tmp', '/private/var/tmp', '/run', '/var/run', '/var/log', '/var/lib', '/var/tmp', '/dev/shm', '/sys', '/root', '/home', '/Users'];
+      const HOME_HOSTING_ROOTS = new Set(['/home', '/Users', '/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp']);
+      const isBlockedAutoBindDir = (dir: string): boolean => {
+        for (const blocked of BLOCKED_AUTO_BIND_SUBTREES) {
+          if (dir === blocked) return true;
+          // Allow user-owned tool-manager subdirs strictly INSIDE `realHome` (checked below),
+          // even when an isolated/ephemeral `$HOME` lives under `/tmp`, but NEVER sibling dirs or other users' homes.
+          if (!HOME_HOSTING_ROOTS.has(blocked) && dir.startsWith(`${blocked}/`)) {
+            return true;
+          }
+          if (HOME_HOSTING_ROOTS.has(blocked) && dir.startsWith(`${blocked}/`)) {
+            if (!realHome || dir === realHome || escapesRelative(relative(realHome, dir))) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+      const addedRoBinds: string[] = [];
+      const seenRoBinds = new Set<string>(['/usr', '/bin', '/sbin', '/lib', '/lib64', '/opt', '/nix/store', '/etc', '/tmp', '/proc', '/dev', realCwd]);
+      const effectiveArgv = [...argv];
+      const binArg = effectiveArgv[0];
+      if (binArg === 'bun' && process.execPath && existsSync(process.execPath)) {
+        effectiveArgv[0] = resolveRealOrParent(process.execPath);
+      }
+      const ownExecPath = process.execPath && existsSync(process.execPath) ? process.execPath : '';
+      const ownExecReal = ownExecPath ? resolveRealOrParent(ownExecPath) : '';
+      const isBlockedSingleFileAutoBind = (candidate: string): boolean => {
+        const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
+        if (
+          norm === '/'
+          || norm === '/root' || norm.startsWith('/root/')
+          || norm === '/var/root' || norm.startsWith('/var/root/')
+          || norm === '/private/var/root' || norm.startsWith('/private/var/root/')
+          || norm === '/run' || norm.startsWith('/run/')
+          || norm === '/var/run' || norm.startsWith('/var/run/')
+          || norm === '/private/var/run' || norm.startsWith('/private/var/run/')
+          || norm === '/dev/shm' || norm.startsWith('/dev/shm/')
+          || FORBIDDEN_SYSTEM_ROOTS.has(norm)
+          || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
+        ) {
+          return true;
+        }
+        if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
+          const isOwnRuntimeBinary = Boolean(ownExecPath && (norm === ownExecPath || norm === ownExecReal));
+          if (!isOwnRuntimeBinary && (!realHome || escapesRelative(relative(realHome, norm)))) {
+            return true;
+          }
+        }
+        if (expandedDeniedTargets.some((d) => !escapesRelative(relative(d, norm)) || !escapesRelative(relative(norm, d)))) {
+          return true;
+        }
+        return false;
+      };
+      const effectiveBin = effectiveArgv[0];
+      if (effectiveBin) {
+        const resolvedBin = isAbsolute(effectiveBin) ? effectiveBin : Bun.which(effectiveBin);
+        if (resolvedBin && existsSync(resolvedBin)) {
+          const realBin = resolveRealOrParent(resolvedBin);
+          // If the binary itself lives directly inside /tmp or a blocked subtree, bind only the single executable file (never host dir!),
+          // and NEVER auto-bind if EITHER resolvedBin or realBin lies inside a denied, sensitive, or forbidden subtree.
+          if (!isBlockedSingleFileAutoBind(resolvedBin) && !isBlockedSingleFileAutoBind(realBin)) {
+            for (const p of new Set([resolvedBin, realBin])) {
+              const parentDir = dirname(p);
+              if ((parentDir === '/tmp' || isBlockedAutoBindDir(parentDir)) && !seenRoBinds.has(p)) {
+                seenRoBinds.add(p);
+                addedRoBinds.push(p);
+              }
+            }
+          }
+          const candidates = new Set<string>([dirname(resolvedBin), dirname(realBin)]);
+          const SAFE_HOME_TOOL_MGR_PREFIXES = ['.local/share/mise', '.asdf', '.nvm', '.fnm', '.volta', '.bun', '.cargo/bin', '.rustup'];
+          for (const p of [resolvedBin, realBin]) {
+            if (realHome) {
+              for (const relMgr of SAFE_HOME_TOOL_MGR_PREFIXES) {
+                const mgrPath = join(realHome, relMgr);
+                if (p === mgrPath || p.startsWith(`${mgrPath}/`)) {
+                  candidates.add(mgrPath);
+                  if (relMgr === '.cargo/bin') {
+                    const cargoRoot = join(realHome, '.cargo');
+                    for (const cfg of ['config.toml', 'config']) {
+                      const cfgPath = join(cargoRoot, cfg);
+                      if (existsSync(cfgPath)) candidates.add(cfgPath);
+                    }
+                  }
+                }
+              }
+            }
+          }
+          for (const candidate of candidates) {
+            if (seenRoBinds.has(candidate) || candidate === '/') continue;
+            const realCandidate = resolveRealOrParent(candidate);
+            if (isBlockedAutoBindDir(candidate) || isBlockedAutoBindDir(realCandidate)) continue;
+            if (!escapesRelative(relative(realCwd, candidate)) || !escapesRelative(relative(candidate, realCwd))) continue;
+            if (realHome && (!escapesRelative(relative(candidate, realHome)) || !escapesRelative(relative(realCandidate, realHome)))) continue;
+            if (
+              expandedDeniedTargets.some((d) =>
+                !escapesRelative(relative(d, candidate))
+                || !escapesRelative(relative(candidate, d))
+                || !escapesRelative(relative(d, realCandidate))
+                || !escapesRelative(relative(realCandidate, d)),
+              )
+            ) {
+              continue;
+            }
+            if (['/usr', '/bin', '/sbin', '/lib', '/lib64', '/opt', '/nix/store', '/etc'].some((p) => candidate === p || candidate.startsWith(`${p}/`))) {
+              continue;
+            }
+            seenRoBinds.add(candidate);
+            addedRoBinds.push(candidate);
+          }
+        }
+      }
+
+      // If /etc/resolv.conf is a symlink into /run (e.g. systemd-resolved), bind ONLY that resolved file
+      // when network is not isolated so DNS lookups succeed inside bwrap without exposing /run.
+      if (!options.isolateNetwork && existsSync('/etc/resolv.conf')) {
+        try {
+          const resolvSt = lstatSync('/etc/resolv.conf');
+          if (resolvSt.isSymbolicLink()) {
+            const realResolv = resolveRealOrParent('/etc/resolv.conf');
+            if (realResolv.startsWith('/run/') && existsSync(realResolv) && !seenRoBinds.has(realResolv)) {
+              seenRoBinds.add(realResolv);
+              addedRoBinds.push(realResolv);
+            }
+          }
+        } catch {
+          // Best-effort resolv.conf target bind
+        }
+      }
+
+      // Explicit caller-supplied extra read-only & read-write binds (e.g. vendor CLI config/cache dirs)
+      // Strictly refuses ALL FORBIDDEN_SYSTEM_ROOTS / FORBIDDEN_SYSTEM_PREFIXES, `/tmp`, `$HOME` root/ancestors,
+      // and any sensitive credential/GoodVibes subpath.
+      const extraRwBindsArgs: string[] = [];
+      const addedRwBinds: string[] = [];
+      const seenRwBinds = new Set<string>([realCwd]);
+      const isSafeExtraBind = (candidate: string, isWritable: boolean): boolean => {
+        const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
+        if (
+          norm === '/'
+          || norm === '/tmp'
+          || norm === '/private/tmp'
+          || norm === '/var/tmp'
+          || norm.startsWith('/var/tmp/')
+          || norm === '/private/var/tmp'
+          || norm.startsWith('/private/var/tmp/')
+          || norm === '/dev/shm'
+          || norm.startsWith('/dev/shm/')
+        ) {
+          return false;
+        }
+        if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
+          if (!realHome || escapesRelative(relative(realHome, norm))) return false;
+        }
+        if (
+          FORBIDDEN_SYSTEM_ROOTS.has(norm)
+          || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
+        ) {
+          return false;
+        }
+        if (realHome && (norm === realHome || !escapesRelative(relative(norm, realHome)))) return false;
+        const blockedTargets = isWritable ? expandedWriteDeniedTargets : expandedDeniedTargets;
+        if (blockedTargets.some((d) => !escapesRelative(relative(d, norm)) || !escapesRelative(relative(norm, d)))) {
+          return false;
+        }
+        if (isWritable && (norm === '/opt' || norm.startsWith('/opt/') || norm === '/nix' || norm.startsWith('/nix/'))) {
+          return false;
+        }
+        return true;
+      };
+      for (const rawRo of options.extraRoBinds ?? []) {
+        if (!rawRo || !existsSync(rawRo)) continue;
+        const absRo = resolve(rawRo);
+        const realRo = resolveRealOrParent(rawRo);
+        if (seenRoBinds.has(realRo) || !isSafeExtraBind(absRo, false) || !isSafeExtraBind(realRo, false)) continue;
+        seenRoBinds.add(realRo);
+        addedRoBinds.push(realRo);
+      }
+      for (const rawRw of options.extraRwBinds ?? []) {
+        if (!rawRw || !existsSync(rawRw)) continue;
+        const absRw = resolve(rawRw);
+        const realRw = resolveRealOrParent(rawRw);
+        if (seenRwBinds.has(realRw) || !isSafeExtraBind(absRw, true) || !isSafeExtraBind(realRw, true)) continue;
+        seenRwBinds.add(realRw);
+        addedRwBinds.push(realRw);
+        extraRwBindsArgs.push('--bind', realRw, realRw);
+      }
+
+      // Cover sensitive $HOME subpaths (including ~/.goodvibes, ~/.ssh, ~/.aws, ~/.cargo/credentials*,
+      // browser profiles/caches, shell history, shell rc files, etc.) across ALL bound roots (realCwd,
+      // auto-bound RO dirs, extraRoBinds, extraRwBinds), emitted LAST after all binds.
+      // For high-risk credential directories AND persistence/credential dotfiles under writable bound roots,
+      // cover even when absent on host (and cover dangling symlink targets via lstat) so a process launched
+      // in $HOME cannot plant ~/.ssh/authorized_keys, ~/.bash_profile, ~/.gitconfig, or follow a dangling symlink!
+      const ALWAYS_COVER_HOME_DIRS = new Set([
+        '.ssh', '.aws', '.gnupg', '.goodvibes', '.kube', '.docker',
+        '.azure', '.config/gh', '.config/gcloud', '.config/op', '.password-store',
+        '.config/fish', '.config/direnv', '.config/autostart', '.config/systemd', '.config/environment.d',
+        '.local/share/keyrings',
+        'Library/LaunchAgents',
+      ]);
+      const ALWAYS_COVER_HOME_FILES = new Set([
+        '.bashrc', '.zshrc', '.profile', '.bash_profile', '.zprofile',
+        '.zshenv', '.zlogin', '.zlogout', '.bash_login', '.bash_logout', '.bash_aliases',
+        '.envrc', '.direnvrc',
+        '.gitconfig', '.npmrc', '.netrc', '.git-credentials', '.pypirc',
+        '.yarnrc', '.yarnrc.yml',
+        '.gem/credentials',
+        '.cargo/credentials', '.cargo/credentials.toml',
+        '.config/git/config', '.config/git/credentials', '.config/hub',
+      ]);
+      const hostBoundRoots = [...new Set([realCwd, ...addedRoBinds, ...addedRwBinds])];
+      const writableBoundRoots = [...new Set([realCwd, ...addedRwBinds])];
+      const isStrictlyInsideAnyRoot = (targetPath: string, roots: readonly string[]): boolean =>
+        roots.some((root) => {
+          const rel = relative(root, targetPath);
+          return rel !== '' && !escapesRelative(rel);
+        });
+      // Partition read-only binds so any RO bind strictly inside realCwd (or extraRwBinds) is emitted
+      // AFTER `--bind realCwd realCwd` / `extraRwBindsArgs` (and overlay mounts) and BEFORE `sensitiveCovers`,
+      // preventing the writable root bind from silently overmounting workspace-internal RO binds.
+      const preRwRoBinds: string[] = [];
+      const postRwRoBindPaths: string[] = [];
+      for (const roPath of addedRoBinds) {
+        if (isStrictlyInsideAnyRoot(roPath, writableBoundRoots)) {
+          postRwRoBindPaths.push(roPath);
+        } else {
+          preRwRoBinds.push('--ro-bind', roPath, roPath);
+        }
+      }
+      postRwRoBindPaths.sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
+      const postRwRoBinds: string[] = [];
+      for (const roPath of postRwRoBindPaths) {
+        postRwRoBinds.push('--ro-bind', roPath, roPath);
+      }
+      const sensitiveCovers: string[] = [];
+      const seenCovers = new Set<string>();
+      const addCover = (targetPath: string, isDir: boolean, roBindSource?: string): void => {
+        if (isProtectedCoverRoot(targetPath) || targetPath === realCwd) return;
+        if (seenCovers.has(targetPath)) return;
+        seenCovers.add(targetPath);
+        if (roBindSource !== undefined) sensitiveCovers.push('--ro-bind', roBindSource, targetPath);
+        else if (isDir) sensitiveCovers.push('--tmpfs', targetPath);
+        else sensitiveCovers.push('--ro-bind', '/dev/null', targetPath);
+      };
+
+      const isRealTargetProtectedOrHomeAncestor = (candidate: string): boolean =>
+        isProtectedCoverRoot(candidate)
+        || (realHome !== '' && (candidate === realHome || !escapesRelative(relative(candidate, realHome))));
+
+      // Unified sensitive entry list: $HOME subpaths + relocated env-var credential/state paths + GoodVibes product homes.
+      // Expand each spec with its symlink-resolved target (via `resolveRealOrParent`) so credentials/dotfiles
+      // symlinked into `cwd` or extra binds (e.g. `~/.bashrc -> ~/dotfiles/bashrc`, `~/.ssh -> ~/dotfiles/ssh`,
+      // `~/.config -> ~/dotfiles/config`, `KUBECONFIG=~/link -> ~/project/kube.yaml`) are covered and their
+      // parent directories are overlaid even when the lexical path lies outside `hostBoundRoots`.
+      interface BwrapSensitiveSpec {
+        readonly target: string;
+        readonly alwaysCoverDir: boolean;
+        readonly alwaysCoverFile: boolean;
+        /** When true (e.g. ~/.cargo/config.toml), existing files are bound read-only instead of hidden with /dev/null. */
+        readonly readOnlyCover?: boolean | undefined;
+      }
+      const sensitiveSpecMap = new Map<string, BwrapSensitiveSpec>();
+      const upsertSpec = (entry: BwrapSensitiveSpec): void => {
+        const prev = sensitiveSpecMap.get(entry.target);
+        if (!prev) {
+          sensitiveSpecMap.set(entry.target, entry);
+        } else {
+          // A full read+write deny always dominates a read-only cover on the same path.
+          const readOnlyCover = Boolean(prev.readOnlyCover && entry.readOnlyCover);
+          sensitiveSpecMap.set(entry.target, {
+            target: entry.target,
+            alwaysCoverDir: prev.alwaysCoverDir || entry.alwaysCoverDir,
+            alwaysCoverFile: prev.alwaysCoverFile || entry.alwaysCoverFile,
+            ...(readOnlyCover ? { readOnlyCover: true } : {}),
+          });
+        }
+      };
+      const addSpec = (spec: BwrapSensitiveSpec): void => {
+        upsertSpec(spec);
+        try {
+          const resolved = resolveRealOrParent(spec.target);
+          if (resolved !== spec.target && !isRealTargetProtectedOrHomeAncestor(resolved)) {
+            const origSt = pathEntryLstat(spec.target);
+            const resolvedSt = pathEntryLstat(resolved);
+            const danglingSymlink = Boolean(origSt?.isSymbolicLink() && !resolvedSt);
+            upsertSpec({
+              target: resolved,
+              alwaysCoverDir: spec.alwaysCoverDir,
+              alwaysCoverFile: spec.alwaysCoverFile || (danglingSymlink && !spec.alwaysCoverDir),
+              ...(spec.readOnlyCover ? { readOnlyCover: true } : {}),
+            });
+          }
+        } catch {
+          // Ignore cyclic/unreadable symlink target during sensitive spec expansion
+        }
+      };
+      if (realHome) {
+        for (const subpath of SEATBELT_DENIED_HOME_SUBPATHS) {
+          addSpec({
+            target: join(realHome, subpath),
+            alwaysCoverDir: ALWAYS_COVER_HOME_DIRS.has(subpath),
+            alwaysCoverFile: ALWAYS_COVER_HOME_FILES.has(subpath),
+          });
+        }
+        for (const entry of SEATBELT_WRITE_ONLY_DENIED_HOME_ENTRIES) {
+          addSpec({
+            target: join(realHome, entry.sub),
+            alwaysCoverDir: entry.kind === 'dir',
+            alwaysCoverFile: entry.kind === 'file',
+            readOnlyCover: true,
+          });
+        }
+      }
+      for (const envEntry of relocatedEnvEntries) {
+        addSpec({
+          target: envEntry.path,
+          alwaysCoverDir: envEntry.kind === 'dir',
+          alwaysCoverFile: envEntry.kind === 'file',
+        });
+      }
+      for (const envEntry of relocatedWriteDeniedEntries) {
+        addSpec({
+          target: envEntry.path,
+          alwaysCoverDir: envEntry.kind === 'dir',
+          alwaysCoverFile: envEntry.kind === 'file',
+          readOnlyCover: true,
+        });
+      }
+      for (const prodHome of productHomes) {
+        addSpec({
+          target: prodHome,
+          alwaysCoverDir: true,
+          alwaysCoverFile: false,
+        });
+      }
+      // Sort shallower targets first so deeper full-deny covers always mount on top of shallower read-only covers.
+      const sensitiveSpecs = [...sensitiveSpecMap.values()].sort(
+        (a, b) => a.target.split('/').length - b.target.split('/').length || a.target.localeCompare(b.target),
+      );
+      const sensitiveTargetSet = new Set(sensitiveSpecs.map((s) => s.target));
+
+      // Linux VFS/bwrap hardening:
+      // 1. VFS `rename()` allows renaming a parent directory containing submounts unless the parent
+      //    itself is a mountpoint (returns `EBUSY`). Every intermediate ancestor directory strictly
+      //    inside `writableBoundRoots` leading to ANY multi-segment sensitive cover or symlinked
+      //    dotfile target MUST be overlaid as a `--tmpfs` mountpoint (binding only its non-sensitive
+      //    children), preventing `mv ~/.config ~/.config.moved && mkdir -p ~/.config/autostart` and
+      //    `mv ~/dotfiles ~/dotfiles.moved` escapes!
+      // 2. When a sensitive target (or an intermediate ancestor) does NOT exist on host or is a
+      //    symlink, its parent directory (even if it is a `writableBoundRoot` such as `$HOME`) is
+      //    also overlaid with `--tmpfs` so `bwrap` neither fails on symlink mount destinations nor
+      //    creates and leaves behind empty mountpoint files/directories on host `$HOME`.
+      // 3. Never overlay a sensitive directory itself (e.g. `~/.goodvibes`, `~/.ssh`) with host children.
+      const isAtOrInsideAnyRoot = (targetPath: string, roots: readonly string[]): boolean =>
+        roots.some((root) => isPathAtOrInside(targetPath, root));
+
+      // Identify non-symlink sensitive directory targets so we never overlay a sensitive directory with host children.
+      const sensitiveDirCoverSet = new Set<string>();
+      for (const spec of sensitiveSpecs) {
+        if (!isStrictlyInsideAnyRoot(spec.target, writableBoundRoots)) continue;
+        const st = pathEntryLstat(spec.target);
+        if ((st && st.isDirectory()) || (!st && spec.alwaysCoverDir)) {
+          sensitiveDirCoverSet.add(spec.target);
+        }
+      }
+      const isInsideSensitiveDirCover = (candidate: string): boolean => {
+        for (const dirTarget of sensitiveDirCoverSet) {
+          if (isPathAtOrInside(candidate, dirTarget)) return true;
+        }
+        return false;
+      };
+
+      const overlayDirs = new Map<string, string | null>();
+      const coveredSensitiveTargets = new Set<string>(sensitiveTargetSet);
+      const isSensitivePathOrTarget = (candidate: string): boolean => {
+        if (coveredSensitiveTargets.has(candidate)) return true;
+        return sensitiveSpecs.some((s) => isPathAtOrInside(candidate, s.target));
+      };
+      const isForbiddenOverlaySourceDir = (realDir: string, lexicalCandidate: string): boolean => {
+        const norm = realDir.length > 1 ? realDir.replace(/\/+$/, '') : realDir;
+        if (isProtectedCoverRoot(norm) || matchesForbiddenSystemPath(norm)) return true;
+        if (
+          norm === '/var/tmp'
+          || norm.startsWith('/var/tmp/')
+          || norm === '/private/var/tmp'
+          || norm.startsWith('/private/var/tmp/')
+          || norm === '/dev/shm'
+          || norm.startsWith('/dev/shm/')
+        ) {
+          return true;
+        }
+        if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
+          if (!realHome || !isPathAtOrInside(norm, realHome)) return true;
+        }
+        if (!isAtOrInsideAnyRoot(norm, writableBoundRoots)) return true;
+        if (!isPathEqual(norm, lexicalCandidate) && isPathAtOrInside(lexicalCandidate, norm)) return true;
+        if (isInsideSensitiveDirCover(norm) || isSensitivePathOrTarget(norm)) return true;
+        return false;
+      };
+      const resolveOverlaySourceDir = (candidate: string): string | null => {
+        try {
+          const realDir = resolveRealOrParent(candidate);
+          const dirSt = statSync(realDir);
+          if (!dirSt.isDirectory() || isForbiddenOverlaySourceDir(realDir, candidate)) return null;
+          return realDir;
+        } catch {
+          return null;
+        }
+      };
+
+      const registerOverlayAncestorsForTarget = (targetPath: string, targetSt: ReturnType<typeof pathEntryLstat>): void => {
+        if (!isStrictlyInsideAnyRoot(targetPath, writableBoundRoots)) return;
+        // If a non-symlink ancestor is already a sensitive directory cover (e.g. ~/.goodvibes covers ~/.goodvibes/v4),
+        // that entire subtree is already hidden under an empty --tmpfs; do not overlay inside it.
+        const parentOfTarget = dirname(targetPath);
+        if (isInsideSensitiveDirCover(parentOfTarget)) return;
+
+        // Check whether any intermediate ancestor on host is a regular non-dir file (cannot hold children).
+        const ancestors: string[] = [];
+        let cur = parentOfTarget;
+        while (isStrictlyInsideAnyRoot(cur, writableBoundRoots) && !isProtectedCoverRoot(cur)) {
+          if (isInsideSensitiveDirCover(cur)) {
+            return;
+          }
+          const curSt = pathEntryLstat(cur);
+          if (curSt && !curSt.isDirectory() && !curSt.isSymbolicLink()) {
+            return;
+          }
+          ancestors.push(cur);
+          const next = dirname(cur);
+          if (next === cur) break;
+          cur = next;
+        }
+
+        let hasMissingOrSymlinkInChain = !targetSt || targetSt.isSymbolicLink();
+        let highestSymlink: string | null = null;
+        for (const anc of ancestors) {
+          const ancSt = pathEntryLstat(anc);
+          if (!ancSt || ancSt.isSymbolicLink()) {
+            hasMissingOrSymlinkInChain = true;
+            if (ancSt?.isSymbolicLink()) highestSymlink = anc;
+          }
+          // Every intermediate ancestor strictly inside writableBoundRoots becomes a --tmpfs mountpoint
+          // so Linux VFS blocks `mv <ancestor> <ancestor>.moved` with EBUSY!
+          if (!overlayDirs.has(anc)) {
+            overlayDirs.set(anc, !ancSt ? null : resolveOverlaySourceDir(anc));
+          }
+        }
+
+        if (highestSymlink !== null) {
+          const realParentOfChain = dirname(highestSymlink);
+          if (
+            !isProtectedCoverRoot(realParentOfChain)
+            && !isInsideSensitiveDirCover(realParentOfChain)
+            && isAtOrInsideAnyRoot(realParentOfChain, writableBoundRoots)
+            && !overlayDirs.has(realParentOfChain)
+          ) {
+            overlayDirs.set(realParentOfChain, resolveOverlaySourceDir(realParentOfChain));
+          }
+        }
+
+        // If the target or any intermediate ancestor is absent on host or a symlink, overlay the
+        // enclosing parent directory (including the writable root such as `$HOME`) so `bwrap`
+        // mounts onto tmpfs and NEVER leaves empty host mountpoint dirs/files behind!
+        if (hasMissingOrSymlinkInChain) {
+          const topParent = ancestors.length > 0 ? dirname(ancestors[ancestors.length - 1]!) : parentOfTarget;
+          if (
+            !isProtectedCoverRoot(topParent)
+            && !isInsideSensitiveDirCover(topParent)
+            && isAtOrInsideAnyRoot(topParent, writableBoundRoots)
+            && !overlayDirs.has(topParent)
+          ) {
+            overlayDirs.set(topParent, resolveOverlaySourceDir(topParent));
+          }
+        }
+      };
+
+      for (const spec of sensitiveSpecs) {
+        if (!isStrictlyInsideAnyRoot(spec.target, writableBoundRoots)) continue;
+        const st = pathEntryLstat(spec.target);
+        const needsCover = st !== null || spec.alwaysCoverDir || spec.alwaysCoverFile;
+        if (!needsCover) continue;
+
+        registerOverlayAncestorsForTarget(spec.target, st);
+
+        // Also register overlay ancestors for symlink-resolved targets inside writableBoundRoots
+        // (e.g. `~/.bashrc -> ~/dotfiles/bashrc` overlays `~/dotfiles` so `mv ~/dotfiles ...` returns EBUSY!).
+        try {
+          const realTarget = resolveRealOrParent(spec.target);
+          if (
+            realTarget !== spec.target
+            && !isRealTargetProtectedOrHomeAncestor(realTarget)
+            && isStrictlyInsideAnyRoot(realTarget, writableBoundRoots)
+          ) {
+            coveredSensitiveTargets.add(realTarget);
+            const realSt = pathEntryLstat(realTarget);
+            registerOverlayAncestorsForTarget(realTarget, realSt);
+          }
+        } catch {
+          // Ignore cyclic/unreadable symlink target during overlay discovery
+        }
+      }
+      const sortedParentOverlays = [...overlayDirs.keys()].sort(
+        (a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b),
+      );
+      const isDirectChildOfOverlay = (targetPath: string): boolean => overlayDirs.has(dirname(targetPath));
+      const isInsideAnyOverlay = (targetPath: string): boolean =>
+        sortedParentOverlays.some((overlayDir) => isPathStrictlyInside(targetPath, overlayDir));
+      const hasUncoveredSymlinkAncestor = (targetPath: string): boolean => {
+        let cur = dirname(targetPath);
+        while (isStrictlyInsideAnyRoot(cur, writableBoundRoots) && !isProtectedCoverRoot(cur)) {
+          const curSt = pathEntryLstat(cur);
+          if (curSt?.isSymbolicLink() && !overlayDirs.has(cur)) return true;
+          const next = dirname(cur);
+          if (next === cur) break;
+          cur = next;
+        }
+        return false;
+      };
+      const overlayMounts: string[] = [];
+      for (const overlayDir of sortedParentOverlays) {
+        overlayMounts.push('--tmpfs', overlayDir);
+        const sourceDir = overlayDirs.get(overlayDir) ?? null;
+        if (!sourceDir) continue;
+        // Re-validate sourceDir against the finalized sensitive target set (including symlink-resolved targets).
+        if (isForbiddenOverlaySourceDir(sourceDir, overlayDir)) continue;
+        let children: string[] = [];
+        try {
+          children = readdirSync(sourceDir);
+        } catch {
+          children = [];
+        }
+        for (const name of children) {
+          const childMountPath = join(overlayDir, name);
+          const childHostPath = join(sourceDir, name);
+          if (overlayDirs.has(childMountPath)) continue;
+          if (isSensitivePathOrTarget(childMountPath) || isSensitivePathOrTarget(childHostPath)) continue;
+          const childSt = pathEntryLstat(childHostPath);
+          if (!childSt) continue;
+          if (childSt.isDirectory() || childSt.isFile()) {
+            overlayMounts.push('--bind', childHostPath, childMountPath);
+          } else if (childSt.isSymbolicLink()) {
+            let safeLink = false;
+            try {
+              const resolvedChild = resolveRealOrParent(childHostPath);
+              if (!isSensitivePathOrTarget(resolvedChild)) {
+                safeLink = true;
+              }
+            } catch {
+              safeLink = false;
+            }
+            if (safeLink) {
+              try {
+                const rawLink = readlinkSync(childHostPath);
+                const linkTarget = sourceDir === overlayDir || isAbsolute(rawLink)
+                  ? rawLink
+                  : resolve(sourceDir, rawLink);
+                overlayMounts.push('--symlink', linkTarget, childMountPath);
+              } catch {
+                // Skip unreadable symlink
+              }
+            }
+          }
+        }
+      }
+
+      for (const spec of sensitiveSpecs) {
+        const { target, alwaysCoverDir, alwaysCoverFile, readOnlyCover } = spec;
+        if (!isStrictlyInsideAnyRoot(target, hostBoundRoots)) continue;
+        const st = pathEntryLstat(target);
+        if (!st) {
+          if (!isStrictlyInsideAnyRoot(target, writableBoundRoots)) continue;
+          if (hasUncoveredSymlinkAncestor(target)) continue;
+          const parentSt = pathEntryLstat(dirname(target));
+          const parentCanHoldChild =
+            !parentSt
+            || parentSt.isDirectory()
+            || (parentSt.isSymbolicLink() && overlayDirs.has(dirname(target)));
+          if (parentCanHoldChild && (alwaysCoverDir || alwaysCoverFile)) {
+            addCover(target, alwaysCoverDir);
+            const realTarget = resolveRealOrParent(target);
+            const realTargetIsProtectedOrHomeAncestor =
+              isProtectedCoverRoot(realTarget)
+              || (realHome !== '' && (realTarget === realHome || !escapesRelative(relative(realTarget, realHome))));
+            if (
+              realTarget !== target
+              && !realTargetIsProtectedOrHomeAncestor
+              && isStrictlyInsideAnyRoot(realTarget, writableBoundRoots)
+              && !pathEntryLstat(realTarget)?.isSymbolicLink()
+            ) {
+              const realParentSt = pathEntryLstat(dirname(realTarget));
+              if (!realParentSt || realParentSt.isDirectory()) {
+                addCover(realTarget, alwaysCoverDir);
+              }
+            }
+          }
+          continue;
+        }
+        try {
+          if (st.isDirectory() || st.isFile()) {
+            const roSrc = readOnlyCover && (st.isFile() || st.isDirectory()) ? target : undefined;
+            if (!hasUncoveredSymlinkAncestor(target)) {
+              addCover(target, st.isDirectory(), roSrc);
+            }
+            const realTarget = resolveRealOrParent(target);
+            const realTargetIsProtectedOrHomeAncestor =
+              isProtectedCoverRoot(realTarget)
+              || (realHome !== '' && (realTarget === realHome || !escapesRelative(relative(realTarget, realHome))));
+            if (
+              realTarget !== target
+              && !realTargetIsProtectedOrHomeAncestor
+              && isStrictlyInsideAnyRoot(realTarget, hostBoundRoots)
+              && (!pathEntryLstat(realTarget)?.isSymbolicLink() || isInsideAnyOverlay(realTarget))
+            ) {
+              addCover(realTarget, st.isDirectory(), readOnlyCover && (st.isFile() || st.isDirectory()) ? realTarget : undefined);
+            }
+          } else if (st.isSymbolicLink()) {
+            // If parent directory was overlaid with `--tmpfs`, cover the symlink path itself on tmpfs so
+            // neither writes nor `rm -f <dotfile> && echo evil > <dotfile>` can succeed or persist!
+            let coverDirOnOverlay = alwaysCoverDir;
+            let overlayRoSrc: string | undefined;
+            const realTarget = resolveRealOrParent(target);
+            const targetIsProtectedOrHomeAncestor =
+              isProtectedCoverRoot(realTarget)
+              || (realHome !== '' && (realTarget === realHome || !escapesRelative(relative(realTarget, realHome))));
+            if (!targetIsProtectedOrHomeAncestor) {
+              const realInsideBound = isStrictlyInsideAnyRoot(realTarget, hostBoundRoots);
+              const realInRoSystem = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc', '/opt', '/nix/store'].some((p) => realTarget === p || realTarget.startsWith(`${p}/`));
+              try {
+                const targetStat = statSync(realTarget);
+                coverDirOnOverlay = targetStat.isDirectory();
+                if (readOnlyCover && (targetStat.isFile() || targetStat.isDirectory())) {
+                  overlayRoSrc = realTarget;
+                }
+                const realLstat = pathEntryLstat(realTarget);
+                if (
+                  (targetStat.isDirectory() || targetStat.isFile())
+                  && (realInsideBound || realInRoSystem)
+                  && (!realLstat?.isSymbolicLink() || isInsideAnyOverlay(realTarget))
+                ) {
+                  addCover(realTarget, targetStat.isDirectory(), readOnlyCover && (targetStat.isFile() || targetStat.isDirectory()) ? realTarget : undefined);
+                }
+              } catch {
+                // Dangling symlink pointing inside a writable bound root: cover resolved target so writes fail closed
+                if (isStrictlyInsideAnyRoot(realTarget, writableBoundRoots)) {
+                  const realLstat = pathEntryLstat(realTarget);
+                  if (!realLstat?.isSymbolicLink() || isInsideAnyOverlay(realTarget)) {
+                    addCover(realTarget, alwaysCoverDir);
+                  }
+                }
+              }
+            }
+            if (isDirectChildOfOverlay(target)) {
+              addCover(target, coverDirOnOverlay, overlayRoSrc);
+            }
+          }
+        } catch {
+          // Skip unreadable entry
+        }
+      }
+
+      return {
+        cmd: [
+          bwrap,
+          '--ro-bind', '/usr', '/usr',
+          '--ro-bind', '/bin', '/bin',
+          '--ro-bind-try', '/sbin', '/sbin',
+          '--ro-bind', '/lib', '/lib',
+          ...(existsSync('/lib64') ? ['--ro-bind', '/lib64', '/lib64'] : []),
+          ...(existsSync('/opt') ? ['--ro-bind', '/opt', '/opt'] : []),
+          ...(existsSync('/nix/store') ? ['--ro-bind', '/nix/store', '/nix/store'] : []),
+          '--ro-bind', '/etc', '/etc',
+          '--proc', '/proc',
+          '--dev', '/dev',
+          '--tmpfs', '/tmp',
+          ...preRwRoBinds,
+          ...extraRwBindsArgs,
+          '--bind', realCwd, realCwd,
+          ...overlayMounts,
+          ...postRwRoBinds,
+          ...sensitiveCovers,
+          '--chdir', realCwd,
+          '--unshare-pid',
+          '--unshare-ipc',
+          '--unshare-uts',
+          '--new-session',
+          '--die-with-parent',
+          '--cap-drop', 'ALL',
+          ...(options.isolateNetwork ? ['--unshare-net'] : []),
+          '--',
+          ...effectiveArgv,
+        ],
+        sandboxedWithBwrap: true,
+        sandboxBackend: 'bwrap',
+        containmentStatus: 'active',
+      };
+    }
+    if (seatbelt) {
+      const seatbeltRoFiles: string[] = [];
+      const firstArg = argv[0];
+      if (firstArg) {
+        const resolvedBin = isAbsolute(firstArg) ? firstArg : Bun.which(firstArg);
+        if (resolvedBin && existsSync(resolvedBin)) {
+          seatbeltRoFiles.push(resolvedBin);
+          const realBin = resolveRealOrParent(resolvedBin);
+          if (realBin !== resolvedBin) seatbeltRoFiles.push(realBin);
+        }
+      }
+      const effectivePrivateTmpDir = options.privateTmpDir?.trim()
+        ? options.privateTmpDir.trim()
+        : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+      return {
+        cmd: [
+          seatbelt,
+          '-p',
+          buildSeatbeltProfile(realCwd, Boolean(options.isolateNetwork), rawHome, effectivePrivateTmpDir, {
+            extraRoBinds: options.extraRoBinds,
+            extraRwBinds: options.extraRwBinds,
+            extraRoFiles: seatbeltRoFiles,
+          }),
+          '--',
+          ...argv,
+        ],
+        sandboxedWithBwrap: false,
+        sandboxBackend: 'seatbelt',
+        containmentStatus: 'active',
+      };
+    }
+    if (landlock) {
+      const effectivePrivateTmpDir = options.privateTmpDir?.trim()
+        ? options.privateTmpDir.trim()
+        : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+      return {
+        cmd: buildLandlockWrappedCommand(argv, {
+          python3Path: landlock.python3Path,
+          abiVersion: landlock.abiVersion,
+          cwd: realCwd,
+          isolateNetwork: options.isolateNetwork,
+          privateTmpDir: effectivePrivateTmpDir,
+          extraRoBinds: options.extraRoBinds,
+          extraRwBinds: options.extraRwBinds,
+          homeDir: rawHome,
+        }),
+        sandboxedWithBwrap: false,
+        sandboxBackend: 'landlock',
+        containmentStatus: 'active',
+      };
+    }
+  }
+  if (wantSandbox) {
+    const caps = detectContainmentCapabilities();
+    const detail = caps.unavailableReason ? ` (${caps.unavailableReason})` : '';
+    return {
+      cmd: [...argv],
+      sandboxedWithBwrap: false,
+      sandboxBackend: 'none',
+      containmentStatus: 'unavailable',
+      containmentWarning: `OS containment was requested but is unavailable on ${caps.platform}${detail}; running on host with sanitized environment.`,
+    };
+  }
+  return { cmd: [...argv], sandboxedWithBwrap: false, sandboxBackend: 'none', containmentStatus: 'host' };
+}

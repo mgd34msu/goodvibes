@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
@@ -440,7 +440,7 @@ async function runHookCommandWithStdin(
     timedOut = true;
     terminateChild();
   }, options.timeoutMs);
-  (timer as unknown as { unref?: () => void }).unref?.();
+  unrefTimer(timer);
 
   try {
     const [stdoutRes, stderrRes, exitCode] = await Promise.all([
@@ -752,7 +752,7 @@ export class HookChainEngine {
         controller.abort(new DOMException(timeoutMessage, 'TimeoutError'));
       }
     }, timeoutMs);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
     return {
       signal: controller.signal,
       cleanup: () => {

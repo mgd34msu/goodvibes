@@ -23,6 +23,7 @@ import type {
   PowerSleepEdgeHooks,
   PowerTimerApi,
 } from './types.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /** Consecutive short-lived watcher exits before the OS watcher is left off. */
 export const SLEEP_WATCH_MAX_RESTARTS = 3;
@@ -181,7 +182,7 @@ export function watchSleepEdge(input: WatchSleepEdgeInput): () => Promise<void> 
       }, healthyUptimeMs);
       if (!healthyTimerFired && !stopped && activeChild === child) {
         healthyUptimeTimer = timer;
-        (timer as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(timer);
       } else if (!healthyTimerFired) {
         clearTimer(timer);
       }
@@ -228,7 +229,7 @@ export function watchSleepEdge(input: WatchSleepEdgeInput): () => Promise<void> 
         }
         if (!restartTimerFired && !stopped) {
           restartTimer = nextRestartTimer;
-          (nextRestartTimer as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(nextRestartTimer);
         } else if (!restartTimerFired) {
           clearTimer(nextRestartTimer);
         }
@@ -360,7 +361,7 @@ export function createClockJumpSleepDetector(
       checkNow();
       scheduleNext();
     }, intervalMs);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
   };
 
   scheduleNext();

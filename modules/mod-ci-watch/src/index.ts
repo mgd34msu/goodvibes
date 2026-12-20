@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
 import { GitHubForgeService, type GitHubCheckRun } from '@goodvibes/forge-github';
 import { detectCiPushInCommand, resolveGitPushTarget, type ResolvedGitPushTarget } from './auto-watch.ts';
 import { buildCiRepairPrompt, sanitizeAndRedactLogText, type CiRepairBrief } from './repair-prompt.ts';
@@ -1315,7 +1315,7 @@ export function createCiWatchModule(
             };
             launchNext();
           }, safeIntervalMs);
-          (poller as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(poller);
         }
       }
       ctx.registerRpc({

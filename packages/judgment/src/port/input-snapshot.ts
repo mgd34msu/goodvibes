@@ -1,4 +1,4 @@
-import { toJson, type JudgmentRequest, type Questions } from './types.ts';
+import type { JudgmentRequest, Questions } from './types.ts';
 
 type Input<Q extends Questions> = Pick<JudgmentRequest<Q>, 'state' | 'questions' | 'sharedContext' | 'withoutSharedContext'>;
 // Questions may outlive a call. Their provenance must not keep its private
@@ -36,11 +36,11 @@ export function captureJudgmentInput<Q extends Questions>(request: Input<Q>, opt
   const known = questions !== null && typeof questions === 'object' ? recordedInputs.get(questions)?.deref() : undefined;
   if (known && known.questions === questions && Object.is(known.state, state) && known.sharedContext === sharedContext
     && sameNames(known.withoutSharedContext, withoutSharedContext)) return known as Input<Q>;
-  const input = toJson({
+  const input = JSON.parse(JSON.stringify({
     state, questions,
     ...(sharedContext === undefined ? {} : { sharedContext }),
     ...(withoutSharedContext === undefined ? {} : { withoutSharedContext }),
-  }) as unknown as Input<Q>;
+  })) as Input<Q>;
   if (options.immutable) {
     const pending: object[] = [input];
     while (pending.length > 0) {

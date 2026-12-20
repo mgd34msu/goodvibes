@@ -37,6 +37,7 @@ import {
   type PluginTrustTier,
   resolveCapabilityManifest,
 } from './trust.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Signed/SHA-256 pinned capability bundles, safe USTAR tar unpacker, quarantine planner,
@@ -498,14 +499,14 @@ export async function fetchAndVerifyBundle(
           killTimer = setTimeout(() => {
             try { proc.kill('SIGKILL'); } catch { /* ignore */ }
           }, 1_500);
-          (killTimer as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(killTimer);
         }
       };
       const timeoutTimer = setTimeout(() => {
         timedOut = true;
         terminateProc();
       }, BUNDLE_FETCH_TIMEOUT_MS);
-      (timeoutTimer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timeoutTimer);
 
       const readBoundedStream = async (
         stream: ReadableStream<Uint8Array> | undefined,

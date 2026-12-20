@@ -1056,8 +1056,8 @@ export function ChatView(props: {
       start(): void;
       stop(): void;
     };
-    const w = window as unknown as { SpeechRecognition?: SpeechRecCtor; webkitSpeechRecognition?: SpeechRecCtor };
-    const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+    const rawSpeechCtor: unknown = Reflect.get(window, 'SpeechRecognition') ?? Reflect.get(window, 'webkitSpeechRecognition');
+    const Ctor = typeof rawSpeechCtor === 'function' ? (rawSpeechCtor as SpeechRecCtor) : undefined;
     if (!Ctor) {
       // Real MediaRecorder -> mod-voice `voice.transcribe` STT fallback (works in Linux WebKitGTK & Firefox)
       if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia || !reqClient) {

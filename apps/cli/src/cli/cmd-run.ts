@@ -1,0 +1,361 @@
+import { mkdirSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import {
+  autonomyLevelToPermissionMode,
+  type AutonomyLevel,
+  type DriverId,
+  type PermissionMode,
+  type ReasoningEffort,
+  type SessionRecord,
+  type ShellSnapshot,
+} from '@goodvibes/contracts';
+import { redactLocalText } from '@goodvibes/redaction';
+import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from '../cli-args.ts';
+import {
+  executeHeadlessRun,
+  reconcileHeadlessIntakeResume,
+  type prepareHeadlessIntakeAndPrompt,
+} from '../cli-headless.ts';
+import { handleAcpCommand } from '../cli-management-commands.ts';
+import type { IntakeBinding } from '../intake-journal.ts';
+import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
+import type { CliRunOptions } from './cmd-mcp.ts';
+
+const SHARED_DAEMON_RESTRICTED_CONFIG_PREFIXES = [
+  'permissions.',
+  'autonomy.',
+  'remote.',
+  'policy.',
+  'security.',
+  'sandbox.',
+  'cluster.',
+  'relay.',
+  'auth.',
+  'decision.',
+  'modules.',
+  'embeddings.',
+  'update.',
+  'mcp.',
+  'tailscale.',
+  'cloudflare.',
+  'peers.',
+  'peer.',
+  'peer_link.',
+  'secrets.',
+  'hooks.',
+  'channels.',
+  'email.',
+  'calendar.',
+  'payments.',
+  'push.',
+  'owner.',
+  'v3.',
+  'local.',
+  'session.',
+  'safety.',
+  'drivers.',
+];
+
+export type HeadlessIntakePrepContinue = Extract<
+  Awaited<ReturnType<typeof prepareHeadlessIntakeAndPrompt>>,
+  { readonly kind: 'ready' }
+>;
+
+export type SessionPrepOrRunResult =
+  | { readonly kind: 'exit'; readonly exitCode: number }
+  | {
+      readonly kind: 'interactive';
+      readonly project: { readonly id: string };
+      readonly session: SessionRecord;
+      readonly activeAutonomyLevel: AutonomyLevel | undefined;
+      readonly activeModeOverride: PermissionMode | undefined;
+    };
+
+/**
+ * Apply transient `-c/--config` overrides, handle `acp`, resolve/create session, apply
+ * transient session overrides & tool rules, and execute `goodvibes run` if requested.
+ */
+export async function prepareSessionAndMaybeRunHeadless(input: {
+  readonly parsed: ParsedCliArgs;
+  readonly options: CliRunOptions;
+  readonly cwd: string;
+  readonly dataDir: string;
+  readonly wsUrl: string;
+  readonly activeClient: GoodVibesClient;
+  readonly snapshot: ShellSnapshot;
+  readonly lifecycle: DaemonSessionLifecycleState;
+  readonly intakePrep: HeadlessIntakePrepContinue;
+  readonly out: (s: string) => void;
+  readonly errOut: (s: string) => void;
+}): Promise<SessionPrepOrRunResult> {
+  const {
+    parsed,
+    options,
+    cwd,
+    dataDir,
+    wsUrl,
+    activeClient,
+    snapshot,
+    lifecycle,
+    intakePrep,
+    out,
+    errOut,
+  } = input;
+
+  const {
+    intakeJournal,
+    tryBuildLocalIntakeBinding,
+    resolvedRunPrompt,
+    parsedSchemaObj,
+    resumedIntakeRecord,
+    resolvedIntakeBinding,
+    explicitResumeSessionId,
+  } = intakePrep;
+
+  // Apply explicit `-c/--config` overrides (restored in `finally`), NEVER mutating global security-sensitive
+  // or admin-only runtime settings on a shared daemon where concurrent sessions or SIGKILL/SIGHUP would inherit/persist them.
+  for (const ov of parsed.configOverrides ?? []) {
+    const lowerKey = ov.key.toLowerCase();
+    if (
+      !parsed.standalone
+      && lifecycle.embeddedDaemon === null
+      && SHARED_DAEMON_RESTRICTED_CONFIG_PREFIXES.some((prefix) => lowerKey.startsWith(prefix))
+    ) {
+      return {
+        kind: 'exit',
+        exitCode: emitUsageError(
+          `Refused transient -c "${ov.key}" against a shared daemon: global security/permission settings can affect concurrent sessions or persist on abrupt termination. Use --standalone or session-scoped flags (--mode / --autonomy).`,
+          parsed.output,
+          out,
+          errOut,
+        ),
+      };
+    }
+    let prevBaseline: { readonly exists: boolean; readonly value: unknown } | undefined;
+    if (!lifecycle.priorConfigToRestore.has(ov.key)) {
+      // Fail closed if baseline cannot be read so a transient RPC error never records
+      // `{ exists: false }` and deletes pre-existing user configuration during `finally` cleanup.
+      const prev = await activeClient.call<{ exists?: boolean; value: unknown }>('settings.get', { key: ov.key });
+      prevBaseline = { exists: Boolean(prev.exists), value: prev.value };
+    }
+    await activeClient.call('settings.set', { key: ov.key, value: ov.value });
+    if (prevBaseline !== undefined && !lifecycle.priorConfigToRestore.has(ov.key)) {
+      lifecycle.priorConfigToRestore.set(ov.key, prevBaseline);
+    }
+  }
+
+  // Handle `goodvibes acp` BEFORE project.upsert(cwd) so GUI IDEs launching from `/` don't fail
+  if (parsed.command === 'acp') {
+    const exitCode = await handleAcpCommand({ parsed, client: activeClient, stdin: options.stdin, out });
+    return { kind: 'exit', exitCode };
+  }
+
+  const activeHttpEndpoint = (parsed.standalone || lifecycle.embeddedDaemon !== null)
+    ? `http://${formatHostForUrl(parsed.hostname ?? '127.0.0.1')}:${parsed.port ?? 4878}`
+    : wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '');
+  let effectiveIntakeBinding: IntakeBinding;
+  if (resolvedIntakeBinding) {
+    effectiveIntakeBinding = resolvedIntakeBinding;
+  } else {
+    const bindingRes = await tryBuildLocalIntakeBinding(activeHttpEndpoint);
+    if (!bindingRes.ok) {
+      return {
+        kind: 'exit',
+        exitCode: emitUsageError(`Invalid headless intake binding: ${bindingRes.error}`, parsed.output, out, errOut),
+      };
+    }
+    effectiveIntakeBinding = bindingRes.binding;
+  }
+
+  if (parsed.command === 'run' && parsed.intakeResume && resumedIntakeRecord) {
+    const resumedCode = await reconcileHeadlessIntakeResume({
+      client: activeClient,
+      parsed,
+      intakeJournal,
+      effectiveIntakeBinding,
+      resumedIntakeRecord,
+      parsedSchemaObj,
+      isTty: options.isTty,
+      out,
+      errOut,
+    });
+    if (resumedCode !== null) return { kind: 'exit', exitCode: resumedCode };
+  }
+
+  // In `--ssh` mode, bind the session's project to an empty non-Git directory inside the
+  // ephemeral standalone home so turn auto-checkpointing and `/undo`/`/retry` NEVER create,
+  // prune, or restore Git checkpoints against the operator's local working tree.
+  const projectPathForUpsert = parsed.sshTarget
+    ? (() => {
+        const sshWorkspaceDir = join(lifecycle.ephemeralStandaloneDir ?? dataDir, 'ssh-workspace');
+        mkdirSync(sshWorkspaceDir, { recursive: true, mode: 0o700 });
+        return sshWorkspaceDir;
+      })()
+    : cwd;
+  const project = await activeClient.call<{ id: string }>('project.upsert', {
+    name: parsed.sshTarget ? `ssh:${parsed.sshTarget}` : (basename(cwd) || 'workspace'),
+    path: projectPathForUpsert,
+  });
+
+  // Resolve or create session (explicit error on --continue when no prior session exists)
+  const effectiveDriverForCreate: DriverId | undefined = parsed.sshTarget ? 'native' : parsed.driver;
+  const redactedTitle = resolvedRunPrompt
+    ? redactLocalText(resolvedRunPrompt).slice(0, 48)
+    : (parsed.prompt ? redactLocalText(parsed.prompt).slice(0, 48) : 'Terminal session');
+  let session: SessionRecord;
+  const existingSessions = snapshot.sessions;
+  if (parsed.resumeSessionId) {
+    const target = existingSessions.find((s) => s.id === parsed.resumeSessionId);
+    if (!target) {
+      if ((parsed.intakeRetry || parsed.intakeResume) && !explicitResumeSessionId && resumedIntakeRecord?.sessionId === parsed.resumeSessionId) {
+        session = await activeClient.call<SessionRecord>('session.create', {
+          projectId: project.id,
+          title: redactedTitle,
+          ...(effectiveDriverForCreate ? { driverId: effectiveDriverForCreate } : {}),
+          ...(parsed.model ? { model: parsed.model } : {}),
+        });
+      } else {
+        return {
+          kind: 'exit',
+          exitCode: emitUsageError(`Session not found: ${parsed.resumeSessionId}`, parsed.output, out, errOut),
+        };
+      }
+    } else {
+      if (parsed.sshTarget && target.driverId !== 'native') {
+        return {
+          kind: 'exit',
+          exitCode: emitUsageError(
+            `Cannot resume session "${target.id}" (driver "${target.driverId}") with --ssh: only "native" driver sessions can execute tools over SSH.`,
+            parsed.output,
+            out,
+            errOut,
+          ),
+        };
+      }
+      session = parsed.forkSession
+        ? await activeClient.call<SessionRecord>('session.fork', { sessionId: target.id })
+        : target;
+    }
+  } else if (parsed.continueLast) {
+    if (!existingSessions[0]) {
+      return {
+        kind: 'exit',
+        exitCode: emitUsageError('No prior session exists to --continue', parsed.output, out, errOut),
+      };
+    }
+    if (parsed.sshTarget && existingSessions[0].driverId !== 'native') {
+      return {
+        kind: 'exit',
+        exitCode: emitUsageError(
+          `Cannot --continue session "${existingSessions[0].id}" (driver "${existingSessions[0].driverId}") with --ssh: only "native" driver sessions can execute tools over SSH.`,
+          parsed.output,
+          out,
+          errOut,
+        ),
+      };
+    }
+    session = parsed.forkSession
+      ? await activeClient.call<SessionRecord>('session.fork', { sessionId: existingSessions[0].id })
+      : existingSessions[0];
+  } else {
+    session = await activeClient.call<SessionRecord>('session.create', {
+      projectId: project.id,
+      title: redactedTitle,
+      ...(effectiveDriverForCreate ? { driverId: effectiveDriverForCreate } : {}),
+      ...(parsed.model ? { model: parsed.model } : {}),
+    });
+  }
+  if (parsed.sshTarget && session.driverId !== 'native') {
+    return {
+      kind: 'exit',
+      exitCode: emitUsageError(
+        `Session "${session.id}" resolved to non-native driver "${session.driverId}" while --ssh is active. Refusing to fall back to local CLI tools.`,
+        parsed.output,
+        out,
+        errOut,
+      ),
+    };
+  }
+
+  // Apply transient per-session overrides (`--mode`, `--autonomy`, `--effort`, `--system-prompt`) via owner-only RPCs
+  // (NEVER mutate global daemon autonomy/permission settings for transient CLI flags!)
+  const activeAutonomyLevel: AutonomyLevel | undefined = parsed.autonomy;
+  const activeModeOverride: PermissionMode | undefined = parsed.mode ?? (parsed.autonomy ? autonomyLevelToPermissionMode(parsed.autonomy) : undefined);
+  if (parsed.mode || parsed.autonomy || parsed.effort || parsed.systemPrompt) {
+    const ovRes = await activeClient.call<{
+      ok: boolean;
+      previous?: {
+        permissionMode?: PermissionMode;
+        autonomyLevel?: AutonomyLevel;
+        reasoningEffort?: ReasoningEffort;
+        systemPrompt?: string;
+      } | null;
+    }>('session.setOverrides', {
+      sessionId: session.id,
+      ...(parsed.mode ? { permissionMode: parsed.mode } : {}),
+      ...(parsed.autonomy ? { autonomyLevel: parsed.autonomy } : {}),
+      ...(parsed.effort ? { reasoningEffort: parsed.effort } : {}),
+      ...(parsed.systemPrompt ? { systemPrompt: parsed.systemPrompt } : {}),
+    });
+    lifecycle.overrideSessionToRestore = { sessionId: session.id, previous: ovRes.previous ?? null };
+  }
+
+  // Apply transient session-scoped --allowed-tools / --disallowed-tools rules
+  if ((parsed.allowedTools?.length ?? 0) > 0 || (parsed.disallowedTools?.length ?? 0) > 0) {
+    const beforeRules = await activeClient.call<{ rules: Array<{ id: string; scope?: string; sessionId?: string }> }>('permissions.rules.list', {});
+    const knownSessionRuleIds = new Set(
+      beforeRules.rules
+        .filter((r) => r.scope === 'session' && r.sessionId === session.id)
+        .map((r) => r.id),
+    );
+    const addTransientRule = async (toolName: string, action: 'allow' | 'deny'): Promise<void> => {
+      const res = await activeClient.call<{ rules?: Array<{ id: string; scope?: string; sessionId?: string }> }>('permissions.rules.add', {
+        scope: 'session',
+        sessionId: session.id,
+        toolName,
+        action,
+      });
+      for (const r of res.rules ?? []) {
+        if (r.scope === 'session' && r.sessionId === session.id && !knownSessionRuleIds.has(r.id)) {
+          knownSessionRuleIds.add(r.id);
+          lifecycle.transientRuleIds.push(r.id);
+        }
+      }
+    };
+    for (const toolName of parsed.allowedTools ?? []) {
+      await addTransientRule(toolName, 'allow');
+    }
+    for (const toolName of parsed.disallowedTools ?? []) {
+      await addTransientRule(toolName, 'deny');
+    }
+  }
+
+  if (parsed.command === 'run') {
+    const exitCode = await executeHeadlessRun(
+      activeClient,
+      session.id,
+      { ...parsed, prompt: resolvedRunPrompt.trim() },
+      out,
+      errOut,
+      options.stdinText,
+      parsedSchemaObj,
+      {
+        intakeJournal,
+        binding: effectiveIntakeBinding,
+        resumedRecord: resumedIntakeRecord,
+      },
+      options.isTty,
+      Boolean(parsed.standalone || lifecycle.embeddedDaemon !== null),
+    );
+    return { kind: 'exit', exitCode };
+  }
+
+  return {
+    kind: 'interactive',
+    project,
+    session,
+    activeAutonomyLevel,
+    activeModeOverride,
+  };
+}

@@ -20,6 +20,7 @@ import {
 import { redactLocalText } from '@goodvibes/redaction';
 import { cleanString } from './hostnames.ts';
 import type { CloudflareTunnelConnectorState, CloudflareTunnelConnectorStatus } from './types.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 const CONNECTED_LINE_RE = /Registered tunnel connection/i;
 const ERROR_LINE_RE = /\b(ERR|error|failed)\b/i;
@@ -515,7 +516,7 @@ export class CloudflareTunnelConnector {
         timedOut = true;
         void stopChildGracefully(spawned, { graceMs: 250 });
       }, 5_000);
-      (timer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timer);
 
       const [stdout, stderr, exitCode] = await Promise.all([
         readStreamCappedText(proc.stdout, MAX_PROBE_OUTPUT_BYTES),
@@ -1006,7 +1007,7 @@ export class CloudflareTunnelConnector {
         });
       }
     }, delayMs);
-    (this.restartTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.restartTimer);
   }
 
   /** Wait until connector leaves `starting` state (becomes `connected`, `failed`, `not-installed`, or `stopped`), or times out. */
@@ -1028,7 +1029,7 @@ export class CloudflareTunnelConnector {
       this.waiters.add(onUpdate);
       const safeTimeoutMs = Number.isFinite(timeoutMs) ? Math.max(10, timeoutMs) : 5_000;
       timer = setTimeout(finish, safeTimeoutMs);
-      (timer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timer);
       if (this.current.state !== 'starting') finish();
     });
   }

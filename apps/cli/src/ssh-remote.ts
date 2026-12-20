@@ -7,6 +7,7 @@ import {
   type ContainedProcessHandle,
 } from '@goodvibes/sandbox';
 import { resolveEditText, type CoreToolDefinition, type ToolRegistry } from '@goodvibes/tools-core';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * `--ssh [user@]host[:port][:/remote/dir]` remote tool execution transport:
@@ -1457,7 +1458,7 @@ export class SshToolShimClient {
           reject(new Error(`SSH remote "${method}" timed out after ${effectiveTimeout}ms`));
         }
       }, effectiveTimeout);
-      (timer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timer);
       signal?.addEventListener('abort', onAbort, { once: true });
       this.pending.set(id, {
         resolve: (v) => { cleanup(); resolve(v); },
@@ -1525,7 +1526,7 @@ export class SshToolShimClient {
             proc.exited.then(() => { exitedCleanly = true; }, () => { exitedCleanly = true; }),
             new Promise<void>((resolve) => {
               timer = setTimeout(resolve, 1000);
-              (timer as unknown as { unref?: () => void }).unref?.();
+              unrefTimer(timer);
             }),
           ]);
         } finally {

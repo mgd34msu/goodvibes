@@ -405,20 +405,21 @@ function estimateDataUrlBytes(dataUrl: string): number {
 }
 
 function createCanvasSurface(width: number, height: number): CanvasLike | null {
-  const g = globalThis as unknown as {
-    OffscreenCanvas?: OffscreenCanvasConstructorLike | undefined;
-    document?: { createElement?: ((tag: string) => unknown) | undefined } | undefined;
-  };
-  if (typeof g.document?.createElement === 'function') {
-    const el = g.document.createElement('canvas') as CanvasLike | null;
-    if (el && typeof el.getContext === 'function') {
-      el.width = width;
-      el.height = height;
-      return el;
+  const doc: unknown = Reflect.get(globalThis, 'document');
+  if (doc && typeof doc === 'object') {
+    const createElement: unknown = Reflect.get(doc, 'createElement');
+    if (typeof createElement === 'function') {
+      const el = (createElement as (tag: string) => unknown).call(doc, 'canvas') as CanvasLike | null;
+      if (el && typeof el.getContext === 'function') {
+        el.width = width;
+        el.height = height;
+        return el;
+      }
     }
   }
-  if (typeof g.OffscreenCanvas === 'function') {
-    return new g.OffscreenCanvas(width, height);
+  const OffscreenCtor: unknown = Reflect.get(globalThis, 'OffscreenCanvas');
+  if (typeof OffscreenCtor === 'function') {
+    return new (OffscreenCtor as OffscreenCanvasConstructorLike)(width, height);
   }
   return null;
 }
@@ -609,12 +610,9 @@ async function captureFrameFromStream(
     const fallbackHeight = settings?.height ?? 0;
 
     // 1. Prefer ImageCapture.grabFrame() when available
-    const g = globalThis as unknown as {
-      ImageCapture?: ImageCaptureConstructorLike | undefined;
-      document?: { createElement?: ((tag: string) => unknown) | undefined } | undefined;
-    };
-    if (track && typeof g.ImageCapture === 'function') {
-      const capturer = new g.ImageCapture(track);
+    const ImageCaptureCtor: unknown = Reflect.get(globalThis, 'ImageCapture');
+    if (track && typeof ImageCaptureCtor === 'function') {
+      const capturer = new (ImageCaptureCtor as ImageCaptureConstructorLike)(track);
       const bitmap = await capturer.grabFrame();
       try {
         const srcW = bitmap.width || fallbackWidth;
@@ -628,15 +626,17 @@ async function captureFrameFromStream(
     }
 
     // 2. Fall back to HTMLVideoElement + HTMLCanvasElement/OffscreenCanvas
-    if (typeof g.document?.createElement === 'function') {
-      const video = g.document.createElement('video') as VideoElementLike | null;
+    const doc: unknown = Reflect.get(globalThis, 'document');
+    const createElement: unknown = doc && typeof doc === 'object' ? Reflect.get(doc, 'createElement') : undefined;
+    if (doc && typeof doc === 'object' && typeof createElement === 'function') {
+      const video = (createElement as (tag: string) => unknown).call(doc, 'video') as VideoElementLike | null;
       if (video) {
         video.muted = true;
         video.playsInline = true;
         video.srcObject = stream;
         try {
           await waitForVideoReady(video, {
-            track: track as unknown as TrackEndedLike | undefined,
+            track,
             ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
           });
           const srcW = video.videoWidth || fallbackWidth;
@@ -1263,26 +1263,27 @@ export class PhoneNodeExecutor {
 
     const cleanups: Array<() => void> = [];
     if (opts?.listenWakeEvents !== false) {
-      const g = globalThis as unknown as {
-        window?: {
-          addEventListener?: ((type: string, cb: () => void) => void) | undefined;
-          removeEventListener?: ((type: string, cb: () => void) => void) | undefined;
-        } | undefined;
-        document?: {
-          visibilityState?: string | undefined;
-          addEventListener?: ((type: string, cb: () => void) => void) | undefined;
-          removeEventListener?: ((type: string, cb: () => void) => void) | undefined;
-        } | undefined;
-        navigator?: {
-          serviceWorker?: {
-            addEventListener?: ((type: string, cb: (ev: MessageEvent) => void) => void) | undefined;
-            removeEventListener?: ((type: string, cb: (ev: MessageEvent) => void) => void) | undefined;
-          } | undefined;
-        } | undefined;
+      type WakeEventTargetLike = {
+        addEventListener?: ((type: string, cb: () => void) => void) | undefined;
+        removeEventListener?: ((type: string, cb: () => void) => void) | undefined;
       };
+      type WakeDocumentLike = WakeEventTargetLike & {
+        visibilityState?: string | undefined;
+      };
+      type WakeServiceWorkerLike = {
+        addEventListener?: ((type: string, cb: (ev: MessageEvent) => void) => void) | undefined;
+        removeEventListener?: ((type: string, cb: (ev: MessageEvent) => void) => void) | undefined;
+      };
+      const rawWin: unknown = Reflect.get(globalThis, 'window');
+      const winObj = rawWin && typeof rawWin === 'object' ? (rawWin as WakeEventTargetLike) : undefined;
+      const rawDoc: unknown = Reflect.get(globalThis, 'document');
+      const docObj = rawDoc && typeof rawDoc === 'object' ? (rawDoc as WakeDocumentLike) : undefined;
+      const rawNav: unknown = Reflect.get(globalThis, 'navigator');
+      const rawSw: unknown = rawNav && typeof rawNav === 'object' ? Reflect.get(rawNav, 'serviceWorker') : undefined;
+      const swObj = rawSw && typeof rawSw === 'object' ? (rawSw as WakeServiceWorkerLike) : undefined;
       const onWake = (): void => triggerDrain();
       const onVisibility = (): void => {
-        if (g.document?.visibilityState === 'visible') {
+        if (docObj?.visibilityState === 'visible') {
           triggerDrain();
         }
       };
@@ -1336,24 +1337,24 @@ export class PhoneNodeExecutor {
           triggerDrain();
         }
       };
-      if (typeof g.window?.addEventListener === 'function') {
-        g.window.addEventListener('focus', onWake);
-        g.window.addEventListener('online', onWake);
+      if (typeof winObj?.addEventListener === 'function') {
+        winObj.addEventListener('focus', onWake);
+        winObj.addEventListener('online', onWake);
         cleanups.push(() => {
-          g.window?.removeEventListener?.('focus', onWake);
-          g.window?.removeEventListener?.('online', onWake);
+          winObj.removeEventListener?.('focus', onWake);
+          winObj.removeEventListener?.('online', onWake);
         });
       }
-      if (typeof g.document?.addEventListener === 'function') {
-        g.document.addEventListener('visibilitychange', onVisibility);
+      if (typeof docObj?.addEventListener === 'function') {
+        docObj.addEventListener('visibilitychange', onVisibility);
         cleanups.push(() => {
-          g.document?.removeEventListener?.('visibilitychange', onVisibility);
+          docObj.removeEventListener?.('visibilitychange', onVisibility);
         });
       }
-      if (typeof g.navigator?.serviceWorker?.addEventListener === 'function') {
-        g.navigator.serviceWorker.addEventListener('message', onSwMessage);
+      if (typeof swObj?.addEventListener === 'function') {
+        swObj.addEventListener('message', onSwMessage);
         cleanups.push(() => {
-          g.navigator?.serviceWorker?.removeEventListener?.('message', onSwMessage);
+          swObj.removeEventListener?.('message', onSwMessage);
         });
       }
     }

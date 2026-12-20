@@ -50,6 +50,7 @@ import {
   type McpToolPinStore,
   type PinnableMcpTool,
 } from './mcp/tool-pinning.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export interface McpServerConfig {
   readonly id: string;
@@ -824,7 +825,7 @@ export class McpStdioPluginClient {
         exitPromise,
         new Promise<void>((resolve) => {
           sigkillTimer = setTimeout(resolve, 500);
-          (sigkillTimer as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(sigkillTimer);
         }),
       ]);
       if (sigkillTimer) clearTimeout(sigkillTimer);
@@ -835,7 +836,7 @@ export class McpStdioPluginClient {
           exitPromise,
           new Promise<void>((resolve) => {
             postKillTimer = setTimeout(resolve, 500);
-            (postKillTimer as unknown as { unref?: () => void }).unref?.();
+            unrefTimer(postKillTimer);
           }),
         ]);
         if (postKillTimer) clearTimeout(postKillTimer);
@@ -1077,7 +1078,7 @@ export class McpStdioPluginClient {
           reject(new Error(`MCP server "${this.config.id}" request "${method}" timed out after ${timeoutMs}ms`));
         }
       }, timeoutMs);
-      (timer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timer);
       this.pending.set(id, {
         resolve: (val) => { clearTimeout(timer); resolve(val); },
         reject: (err) => { clearTimeout(timer); reject(err); },
@@ -1298,7 +1299,7 @@ export class McpHttpSseClient {
           () => finishReject(new Error(`MCP HTTP+SSE "${this.config.id}" timed out waiting for endpoint event`)),
           15_000,
         );
-        (timer as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(timer);
         if (abort.signal.aborted) {
           onAbort();
           return;
@@ -1534,7 +1535,7 @@ export class McpHttpSseClient {
           reject(new Error(`MCP HTTP+SSE "${this.config.id}" request "${method}" timed out after ${timeoutMs}ms`));
         }
       }, timeoutMs);
-      (timer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timer);
       this.pending.set(id, {
         resolve: (v) => { if (timer) clearTimeout(timer); resolve(v); },
         reject: (e) => { if (timer) clearTimeout(timer); reject(e); },
@@ -2261,7 +2262,7 @@ export class McpHttpClient {
             abort.signal.removeEventListener('abort', onAbort);
             resolve();
           }, waitMs);
-          (t as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(t);
           abort.signal.addEventListener('abort', onAbort, { once: true });
         });
       }

@@ -228,6 +228,10 @@ export function decodeDaemonPipeFrame(frame: Uint8Array): { readonly pipeId: str
   };
 }
 
+function isRelayErrorCode(value: unknown): value is RelayErrorCode {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(RELAY_ERROR_ADVICE, value);
+}
+
 export function parseRelayControlFrame(
   raw: string,
   maxBytes: number = MAX_RELAY_CONTROL_FRAME_BYTES,
@@ -243,61 +247,116 @@ export function parseRelayControlFrame(
     if (typeof obj['type'] !== 'string') return null;
     const t = obj['type'];
     switch (t) {
-      case 'register':
+      case 'register': {
+        const version = obj['version'];
+        const rid = obj['rid'];
+        const pub = obj['pub'];
         if (
-          typeof obj['version'] !== 'number'
-          || !Number.isFinite(obj['version'])
-          || typeof obj['rid'] !== 'string'
-          || typeof obj['pub'] !== 'string'
+          typeof version !== 'number'
+          || !Number.isFinite(version)
+          || typeof rid !== 'string'
+          || typeof pub !== 'string'
         ) return null;
-        return obj as unknown as RelayControlFrame;
-      case 'challenge':
-        if (typeof obj['nonce'] !== 'string') return null;
-        return obj as unknown as RelayControlFrame;
-      case 'prove':
-        if (typeof obj['rid'] !== 'string' || typeof obj['nonce'] !== 'string' || typeof obj['sig'] !== 'string') return null;
-        return obj as unknown as RelayControlFrame;
-      case 'registered':
-        if (typeof obj['rid'] !== 'string' || typeof obj['replaced'] !== 'boolean') return null;
+        return { type: 'register', version, rid, pub };
+      }
+      case 'challenge': {
+        const nonce = obj['nonce'];
+        if (typeof nonce !== 'string') return null;
+        return { type: 'challenge', nonce };
+      }
+      case 'prove': {
+        const rid = obj['rid'];
+        const nonce = obj['nonce'];
+        const sig = obj['sig'];
+        if (typeof rid !== 'string' || typeof nonce !== 'string' || typeof sig !== 'string') return null;
+        return { type: 'prove', rid, nonce, sig };
+      }
+      case 'registered': {
+        const rid = obj['rid'];
+        const replaced = obj['replaced'];
+        const maxMessageBytes = obj['maxMessageBytes'];
+        if (typeof rid !== 'string' || typeof replaced !== 'boolean') return null;
         if (
-          obj['maxMessageBytes'] !== undefined
-          && (typeof obj['maxMessageBytes'] !== 'number' || !Number.isFinite(obj['maxMessageBytes']) || obj['maxMessageBytes'] <= 0)
+          maxMessageBytes !== undefined
+          && (typeof maxMessageBytes !== 'number' || !Number.isFinite(maxMessageBytes) || maxMessageBytes <= 0)
         ) return null;
-        return obj as unknown as RelayControlFrame;
-      case 'connect':
-        if (typeof obj['version'] !== 'number' || !Number.isFinite(obj['version']) || typeof obj['rid'] !== 'string') return null;
-        if (obj['keyAgreement'] !== undefined && !isRelayKeyAgreement(obj['keyAgreement'])) return null;
-        if (obj['cipherSuite'] !== undefined && !isRelayCipherSuite(obj['cipherSuite'])) return null;
-        return obj as unknown as RelayControlFrame;
-      case 'connected':
-        if (typeof obj['rid'] !== 'string' || typeof obj['pipeId'] !== 'string') return null;
+        return maxMessageBytes === undefined
+          ? { type: 'registered', rid, replaced }
+          : { type: 'registered', rid, replaced, maxMessageBytes };
+      }
+      case 'connect': {
+        const version = obj['version'];
+        const rid = obj['rid'];
+        const keyAgreement = obj['keyAgreement'];
+        const cipherSuite = obj['cipherSuite'];
+        if (typeof version !== 'number' || !Number.isFinite(version) || typeof rid !== 'string') return null;
+        if (keyAgreement !== undefined && !isRelayKeyAgreement(keyAgreement)) return null;
+        if (cipherSuite !== undefined && !isRelayCipherSuite(cipherSuite)) return null;
+        return {
+          type: 'connect',
+          version,
+          rid,
+          ...(keyAgreement === undefined ? {} : { keyAgreement }),
+          ...(cipherSuite === undefined ? {} : { cipherSuite }),
+        };
+      }
+      case 'connected': {
+        const rid = obj['rid'];
+        const pipeId = obj['pipeId'];
+        const maxMessageBytes = obj['maxMessageBytes'];
+        const keyAgreement = obj['keyAgreement'];
+        const cipherSuite = obj['cipherSuite'];
+        if (typeof rid !== 'string' || typeof pipeId !== 'string') return null;
         if (
-          obj['maxMessageBytes'] !== undefined
-          && (typeof obj['maxMessageBytes'] !== 'number' || !Number.isFinite(obj['maxMessageBytes']) || obj['maxMessageBytes'] <= 0)
+          maxMessageBytes !== undefined
+          && (typeof maxMessageBytes !== 'number' || !Number.isFinite(maxMessageBytes) || maxMessageBytes <= 0)
         ) return null;
-        if (obj['keyAgreement'] !== undefined && !isRelayKeyAgreement(obj['keyAgreement'])) return null;
-        if (obj['cipherSuite'] !== undefined && !isRelayCipherSuite(obj['cipherSuite'])) return null;
-        return obj as unknown as RelayControlFrame;
-      case 'pipe-open':
-        if (typeof obj['pipeId'] !== 'string') return null;
-        if (obj['keyAgreement'] !== undefined && !isRelayKeyAgreement(obj['keyAgreement'])) return null;
-        if (obj['cipherSuite'] !== undefined && !isRelayCipherSuite(obj['cipherSuite'])) return null;
-        return obj as unknown as RelayControlFrame;
-      case 'pipe-close':
-        if (typeof obj['pipeId'] !== 'string') return null;
-        if (obj['reason'] !== undefined && typeof obj['reason'] !== 'string') return null;
-        return obj as unknown as RelayControlFrame;
+        if (keyAgreement !== undefined && !isRelayKeyAgreement(keyAgreement)) return null;
+        if (cipherSuite !== undefined && !isRelayCipherSuite(cipherSuite)) return null;
+        return {
+          type: 'connected',
+          rid,
+          pipeId,
+          ...(maxMessageBytes === undefined ? {} : { maxMessageBytes }),
+          ...(keyAgreement === undefined ? {} : { keyAgreement }),
+          ...(cipherSuite === undefined ? {} : { cipherSuite }),
+        };
+      }
+      case 'pipe-open': {
+        const pipeId = obj['pipeId'];
+        const keyAgreement = obj['keyAgreement'];
+        const cipherSuite = obj['cipherSuite'];
+        if (typeof pipeId !== 'string') return null;
+        if (keyAgreement !== undefined && !isRelayKeyAgreement(keyAgreement)) return null;
+        if (cipherSuite !== undefined && !isRelayCipherSuite(cipherSuite)) return null;
+        return {
+          type: 'pipe-open',
+          pipeId,
+          ...(keyAgreement === undefined ? {} : { keyAgreement }),
+          ...(cipherSuite === undefined ? {} : { cipherSuite }),
+        };
+      }
+      case 'pipe-close': {
+        const pipeId = obj['pipeId'];
+        const reason = obj['reason'];
+        if (typeof pipeId !== 'string') return null;
+        if (reason !== undefined && typeof reason !== 'string') return null;
+        return reason === undefined
+          ? { type: 'pipe-close', pipeId }
+          : { type: 'pipe-close', pipeId, reason };
+      }
       case 'ping':
-      case 'pong':
-        if (typeof obj['ts'] !== 'number' || !Number.isFinite(obj['ts'])) return null;
-        return obj as unknown as RelayControlFrame;
-      case 'error':
-        if (
-          typeof obj['code'] !== 'string'
-          || !Object.prototype.hasOwnProperty.call(RELAY_ERROR_ADVICE, obj['code'])
-          || typeof obj['message'] !== 'string'
-        ) return null;
-        return obj as unknown as RelayControlFrame;
+      case 'pong': {
+        const ts = obj['ts'];
+        if (typeof ts !== 'number' || !Number.isFinite(ts)) return null;
+        return { type: t, ts };
+      }
+      case 'error': {
+        const code = obj['code'];
+        const message = obj['message'];
+        if (!isRelayErrorCode(code) || typeof message !== 'string') return null;
+        return { type: 'error', code, message };
+      }
       default:
         return null;
     }

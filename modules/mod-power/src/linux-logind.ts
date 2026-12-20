@@ -43,6 +43,7 @@ import type {
   PowerSourceKind,
   PowerTimerApi,
 } from './types.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /** Default grace window for an inhibitor child to prove it was not refused by polkit/logind. */
 const DEFAULT_START_PROBE_MS = 300;
@@ -599,7 +600,7 @@ function probeSpawnedInhibitor(
       timer = null;
       settle(exitedEarly ? null : { child, untrack });
     }, probeMs);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
   });
 }
 

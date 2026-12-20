@@ -1,0 +1,422 @@
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import {
+  assertNotForbiddenSystemCwd,
+  collectRelocatedSensitiveEnvPaths,
+  collectRelocatedWriteDeniedEnvPaths,
+  ensurePrivateSafeTmpCwd,
+  isPathAtOrInside,
+  isPathEqual,
+  isPathStrictlyInside,
+  isProtectedCoverRoot,
+  isV4GoodVibesWorktreePathImpl,
+  listGoodVibesProductHomes,
+  macPathVariants,
+  matchesForbiddenSystemPath,
+  normalizePathForCompare,
+  resolveRealOrParent,
+  SEATBELT_ALLOWED_HOME_TOOLCHAINS,
+  SEATBELT_DENIED_HOME_SUBPATHS,
+  SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
+} from './paths.ts';
+
+function escapeSbplString(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+/**
+ * Build a strict `(deny default)` macOS Seatbelt SBPL allowlist profile that:
+ * - denies reading `$HOME` broadly (only allowing explicit toolchain subpaths + `cwd`)
+ * - restricts writes strictly to `cwd` (lexical + canonical `/private/*`), a dedicated
+ *   private per-UID temp dir (`privateTmpDir` or auto-provisioned private subdir — never shared host `/tmp`), and `/dev/null`
+ * - explicitly denies reading or writing sensitive credential/keychain/browser/GoodVibes paths
+ * - optionally denies all network access.
+ */
+export function buildSeatbeltProfile(
+  cwd: string,
+  isolateNetwork: boolean,
+  homeDir: string = homedir(),
+  privateTmpDir?: string | undefined,
+  extra?: {
+    readonly extraRoBinds?: readonly string[] | undefined;
+    readonly extraRwBinds?: readonly string[] | undefined;
+    readonly extraRoFiles?: readonly string[] | undefined;
+  },
+): string {
+  const realCwd = assertNotForbiddenSystemCwd(cwd, 'Seatbelt working directory', true);
+  const lexicalCwd = resolve(cwd);
+  const cwdVariants = [...new Set([...macPathVariants(lexicalCwd), ...macPathVariants(realCwd)])];
+  const lexicalHome = homeDir ? resolve(homeDir) : '';
+  const realHome = homeDir ? resolveRealOrParent(homeDir) : '';
+  const homeRoots = [...new Set([lexicalHome, realHome].filter(Boolean))];
+  const effectivePrivateTmpDir = privateTmpDir?.trim()
+    ? privateTmpDir.trim()
+    : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+  const safePrivateTmpReal = assertNotForbiddenSystemCwd(effectivePrivateTmpDir, 'Seatbelt private temp directory', true);
+  const tmpVariants = [...new Set([
+    ...macPathVariants(resolve(effectivePrivateTmpDir)),
+    ...macPathVariants(safePrivateTmpReal),
+  ])];
+
+  const productHomeTargets = [
+    ...homeRoots.map((h) => join(h, '.goodvibes')),
+    ...listGoodVibesProductHomes(homeDir),
+  ];
+  const relocatedEnvTargets = collectRelocatedSensitiveEnvPaths(realHome || homeDir).map((e) => e.path);
+  const relocatedWriteDeniedTargets = collectRelocatedWriteDeniedEnvPaths(realHome || homeDir).map((e) => e.path);
+  const nonProductDeniedTargets = [
+    ...homeRoots.flatMap((h) => SEATBELT_DENIED_HOME_SUBPATHS.filter((s) => s !== '.goodvibes').map((s) => join(h, s))),
+    ...relocatedEnvTargets,
+  ];
+  const writeOnlyDeniedTargets = [
+    ...homeRoots.flatMap((h) => SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS.map((s) => join(h, s))),
+    ...relocatedWriteDeniedTargets,
+  ];
+  const deniedHomeTargets = [
+    ...productHomeTargets,
+    ...nonProductDeniedTargets,
+  ];
+  // macOS APFS/HFS+ is case-insensitive by default; enforce case-insensitive path checks in Seatbelt.
+  const isSystemRoAllowable = (candidate: string): boolean => {
+    const norm = normalizePathForCompare(candidate, true);
+    return (
+      norm === '/opt'
+      || norm.startsWith('/opt/')
+      || norm === '/nix'
+      || norm.startsWith('/nix/')
+      || norm === '/applications'
+      || norm.startsWith('/applications/')
+    );
+  };
+  const isOtherUserHome = (candidate: string): boolean => {
+    const norm = normalizePathForCompare(candidate, true);
+    if (norm.startsWith('/home/') || norm.startsWith('/users/')) {
+      return !realHome || !isPathAtOrInside(candidate, realHome, true);
+    }
+    return false;
+  };
+  const isForbiddenSystemTarget = (candidate: string, allowSystemRo: boolean): boolean => {
+    const norm = normalizePathForCompare(candidate, true);
+    if (
+      norm === '/'
+      || norm === '/tmp'
+      || norm === '/private/tmp'
+      || norm === '/var/tmp'
+      || norm.startsWith('/var/tmp/')
+      || norm === '/private/var/tmp'
+      || norm.startsWith('/private/var/tmp/')
+      || norm === '/dev/shm'
+      || norm.startsWith('/dev/shm/')
+      || isOtherUserHome(norm)
+    ) {
+      return true;
+    }
+    if (isSystemRoAllowable(norm)) {
+      return !allowSystemRo;
+    }
+    return matchesForbiddenSystemPath(candidate, true);
+  };
+  const filterExtraBind = (rawPath: string, allowSystemRo: boolean): string[] => {
+    const abs = resolve(rawPath);
+    const real = resolveRealOrParent(rawPath);
+    if (real === '/' || (realHome && isPathAtOrInside(realHome, real, true))) return [];
+    if (isForbiddenSystemTarget(abs, allowSystemRo) || isForbiddenSystemTarget(real, allowSystemRo)) return [];
+    const expandedDeniedTargets = (allowSystemRo ? deniedHomeTargets : [...deniedHomeTargets, ...writeOnlyDeniedTargets]).flatMap((d) => {
+      const list = [d];
+      try {
+        const resolved = resolveRealOrParent(d);
+        if (resolved !== d) list.push(resolved);
+      } catch {
+        // ignore
+      }
+      return list;
+    });
+    if (
+      expandedDeniedTargets.some((d) =>
+        isPathAtOrInside(real, d, true)
+        || isPathAtOrInside(d, real, true)
+        || isPathAtOrInside(abs, d, true)
+        || isPathAtOrInside(d, abs, true),
+      )
+    ) {
+      return [];
+    }
+    return [...new Set([...macPathVariants(abs), ...macPathVariants(real)])];
+  };
+  const extraRoVariants = (extra?.extraRoBinds ?? []).flatMap((p) => filterExtraBind(p, true));
+  const extraRwVariants = (extra?.extraRwBinds ?? []).flatMap((p) => filterExtraBind(p, false));
+  const ownExecPath = process.execPath ? resolve(process.execPath) : '';
+  const ownExecReal = ownExecPath ? resolveRealOrParent(ownExecPath) : '';
+  const expandedDeniedForFiles = deniedHomeTargets.flatMap((d) => {
+    const list = [d];
+    try {
+      const resolved = resolveRealOrParent(d);
+      if (resolved !== d) list.push(resolved);
+    } catch {
+      // ignore
+    }
+    return list;
+  });
+  const extraRoFileLiterals = [
+    ...new Set(
+      (extra?.extraRoFiles ?? []).flatMap((rawPath) => {
+        const abs = resolve(rawPath);
+        const real = resolveRealOrParent(rawPath);
+        const isOwnRuntime = Boolean(ownExecPath && (isPathEqual(abs, ownExecPath, true) || isPathEqual(real, ownExecReal, true)));
+        if (!isOwnRuntime && (isForbiddenSystemTarget(abs, true) || isForbiddenSystemTarget(real, true))) {
+          return [];
+        }
+        if (
+          expandedDeniedForFiles.some((d) =>
+            isPathAtOrInside(abs, d, true)
+            || isPathAtOrInside(d, abs, true)
+            || isPathAtOrInside(real, d, true)
+            || isPathAtOrInside(d, real, true),
+          )
+        ) {
+          return [];
+        }
+        return [...macPathVariants(abs), ...macPathVariants(real)];
+      }),
+    ),
+  ];
+
+  const filterOwnExecDir = (rawDir: string): string[] => {
+    const abs = resolve(rawDir);
+    const real = resolveRealOrParent(rawDir);
+    if (real === '/' || abs === '/') return [];
+    if (
+      expandedDeniedForFiles.some((d) =>
+        isPathAtOrInside(abs, d, true)
+        || isPathAtOrInside(d, abs, true)
+        || isPathAtOrInside(real, d, true)
+        || isPathAtOrInside(d, real, true),
+      )
+    ) {
+      return [];
+    }
+    return [...new Set([...macPathVariants(abs), ...macPathVariants(real)])];
+  };
+  const ownExecDirVariants = ownExecPath
+    ? [...new Set([...filterOwnExecDir(dirname(ownExecPath)), ...(ownExecReal ? filterOwnExecDir(dirname(ownExecReal)) : [])])]
+    : [];
+
+  const readAllowSubpaths = [
+    ...new Set([
+      '/usr',
+      '/bin',
+      '/sbin',
+      '/lib',
+      '/System',
+      '/Library',
+      '/opt',
+      '/nix',
+      '/etc',
+      '/private/etc',
+      '/dev',
+      '/var/run',
+      '/private/var/run',
+      '/var/db',
+      '/private/var/db',
+      '/var/select',
+      '/private/var/select',
+      '/private/preboot',
+      '/Applications/Xcode.app',
+      ...ownExecDirVariants,
+      ...cwdVariants,
+      ...tmpVariants,
+      ...extraRoVariants,
+      ...extraRwVariants,
+    ]),
+  ];
+  if (homeRoots.length > 0) {
+    const toolchainSeen = new Set<string>(readAllowSubpaths);
+    for (const h of homeRoots) {
+      for (const rel of SEATBELT_ALLOWED_HOME_TOOLCHAINS) {
+        for (const variant of macPathVariants(join(h, rel))) {
+          if (!toolchainSeen.has(variant)) {
+            toolchainSeen.add(variant);
+            readAllowSubpaths.push(variant);
+          }
+        }
+      }
+    }
+  }
+
+  const homeVariants = realHome
+    ? [...new Set([...macPathVariants(resolve(homeDir)), ...macPathVariants(realHome)])]
+    : [];
+  const isHomeAncestor = (candidate: string): boolean =>
+    homeVariants.some((hv) => isPathAtOrInside(hv, candidate, true));
+  const isGoodVibesWorktree = isV4GoodVibesWorktreePathImpl(cwd, homeDir, process.env, true);
+
+  const expandDenyTargets = (rawTargets: readonly string[]): string[] => {
+    const out: string[] = [];
+    for (const rawTarget of rawTargets) {
+      const lexicalVariants = macPathVariants(rawTarget);
+      let resolvedVariants: string[] = [];
+      try {
+        resolvedVariants = macPathVariants(resolveRealOrParent(rawTarget)).filter(
+          (t) => !isProtectedCoverRoot(t, true) && !isHomeAncestor(t),
+        );
+      } catch {
+        // Keep lexical variants only
+      }
+      for (const target of new Set([...lexicalVariants, ...resolvedVariants])) {
+        if (isProtectedCoverRoot(target, true) || isHomeAncestor(target)) continue;
+        out.push(target);
+      }
+    }
+    return out;
+  };
+
+  // Apple SBPL is last-matching-rule-wins:
+  // 1) Deny GoodVibes product homes (`~/.goodvibes`, `~/.goodvibes/v4`, `GOODVIBES_HOME`, `GOODVIBES_DAEMON_HOME`)
+  // 2) Carve out ONLY legitimate v4 worktrees (`~/.goodvibes/v4/worktrees/<id>`, NEVER v3 `~/.goodvibes/worktrees/*`)
+  // 3) Deny all non-product-home credentials/state/dotfiles/relocated env-var paths LAST so they ALWAYS win.
+  const productHomeDenyReadRules: string[] = [];
+  const productHomeDenyWriteRules: string[] = [];
+  const emittedProductTargets = new Set<string>();
+  for (const target of expandDenyTargets(productHomeTargets)) {
+    if (emittedProductTargets.has(target)) continue;
+    emittedProductTargets.add(target);
+    const escaped = escapeSbplString(target);
+    productHomeDenyReadRules.push(`(deny file-read* (subpath "${escaped}") (literal "${escaped}"))`);
+    productHomeDenyWriteRules.push(`(deny file-write* (subpath "${escaped}") (literal "${escaped}"))`);
+  }
+
+  const otherDenyReadRules: string[] = [
+    '(deny file-read* (literal "/etc/shadow") (literal "/etc/master.passwd") (literal "/private/etc/master.passwd"))',
+    '(deny file-read* (literal "/etc/sudoers") (literal "/private/etc/sudoers") (literal "/etc/sudoers.d") (subpath "/etc/sudoers.d") (literal "/private/etc/sudoers.d") (subpath "/private/etc/sudoers.d"))',
+    '(deny file-read* (subpath "/var/root") (literal "/var/root") (subpath "/private/var/root") (literal "/private/var/root"))',
+  ];
+  const otherDenyWriteRules: string[] = [];
+  const emittedOtherTargets = new Set<string>();
+  for (const target of expandDenyTargets(nonProductDeniedTargets)) {
+    if (emittedProductTargets.has(target) || emittedOtherTargets.has(target)) continue;
+    emittedOtherTargets.add(target);
+    const escaped = escapeSbplString(target);
+    otherDenyReadRules.push(`(deny file-read* (subpath "${escaped}") (literal "${escaped}"))`);
+    otherDenyWriteRules.push(`(deny file-write* (subpath "${escaped}") (literal "${escaped}"))`);
+  }
+  const emittedWriteOnlyTargets = new Set<string>();
+  for (const target of expandDenyTargets(writeOnlyDeniedTargets)) {
+    if (emittedProductTargets.has(target) || emittedOtherTargets.has(target) || emittedWriteOnlyTargets.has(target)) continue;
+    emittedWriteOnlyTargets.add(target);
+    const escaped = escapeSbplString(target);
+    otherDenyWriteRules.push(`(deny file-write* (subpath "${escaped}") (literal "${escaped}"))`);
+  }
+
+  const readAllowExpr = [
+    '(literal "/")',
+    ...readAllowSubpaths.map((p) => `(subpath "${escapeSbplString(p)}")`),
+    ...extraRoFileLiterals.map((p) => `(literal "${escapeSbplString(p)}")`),
+  ].join(' ');
+  const writeAllowExpr = [
+    ...cwdVariants.map((p) => `(subpath "${escapeSbplString(p)}")`),
+    ...tmpVariants.map((p) => `(subpath "${escapeSbplString(p)}")`),
+    ...extraRwVariants.map((p) => `(subpath "${escapeSbplString(p)}")`),
+    '(literal "/dev/null")',
+    '(literal "/dev/zero")',
+    '(literal "/dev/dtracehelper")',
+    '(literal "/dev/tty")',
+  ].join(' ');
+  const worktreeAllowExpr = cwdVariants.map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ');
+  const worktreeReadCarveOut = isGoodVibesWorktree ? [`(allow file-read* ${worktreeAllowExpr})`] : [];
+  const worktreeWriteCarveOut = isGoodVibesWorktree ? [`(allow file-write* ${worktreeAllowExpr})`] : [];
+
+  // Prevent parent-directory rename bypasses (e.g. `mv ~/.config ~/.config.moved` or `mv ~/Library ~/Library.moved`):
+  // macOS Sandbox.kext checks `file-write-unlink` only on the renamed directory itself, not on denied descendants.
+  // Deny `file-write-unlink` on every intermediate ancestor strictly inside any writable allow root leading to
+  // any denied target (including resolved symlink/relocated targets and `/var`/`/private/var` aliases).
+  const writableAllowRoots = [...new Set([...cwdVariants, ...tmpVariants, ...extraRwVariants])];
+  const isStrictlyInsideWritableAllowRoot = (candidate: string): boolean =>
+    writableAllowRoots.some((root) => isPathStrictlyInside(candidate, root, true));
+  const ancestorUnlinkDenyRules: string[] = [];
+  const emittedAncestorUnlinkTargets = new Set<string>();
+  const allDeniedWriteTargets = [...emittedProductTargets, ...emittedOtherTargets, ...emittedWriteOnlyTargets];
+  for (const deniedTarget of allDeniedWriteTargets) {
+    if (!isStrictlyInsideWritableAllowRoot(deniedTarget)) continue;
+    let cur = dirname(deniedTarget);
+    while (cur && !isProtectedCoverRoot(cur, true) && isStrictlyInsideWritableAllowRoot(cur)) {
+      for (const variant of macPathVariants(cur)) {
+        if (isProtectedCoverRoot(variant, true) || emittedAncestorUnlinkTargets.has(variant)) continue;
+        emittedAncestorUnlinkTargets.add(variant);
+        ancestorUnlinkDenyRules.push(`(deny file-write-unlink (literal "${escapeSbplString(variant)}"))`);
+      }
+      const next = dirname(cur);
+      if (next === cur) break;
+      cur = next;
+    }
+  }
+
+  const cwdIsAtOrAboveHome = homeVariants.length > 0 && cwdVariants.some((cv) =>
+    homeVariants.some((hv) => isPathAtOrInside(hv, cv, true)),
+  );
+  const homeMaskReadDenyRules = !cwdIsAtOrAboveHome && homeVariants.length > 0
+    ? homeVariants
+      .filter((hv) => !isProtectedCoverRoot(hv, true))
+      .map((hv) => `(deny file-read* (subpath "${escapeSbplString(hv)}"))`)
+    : [];
+
+  const machLookupAllowNames = [
+    'com.apple.system.logger',
+    'com.apple.system.notification_center',
+    'com.apple.system.opendirectoryd.libinfo',
+    'com.apple.system.DirectoryService.libinfo_v1',
+    'com.apple.system.syslogd',
+    'com.apple.bsd.dirhelper',
+    'com.apple.diagnosticd',
+    'com.apple.logd',
+    'com.apple.cfprefsd.daemon',
+    'com.apple.cfprefsd.agent',
+    'com.apple.dyld.closured',
+    'com.apple.trustd.agent',
+    'com.apple.SecurityServer',
+    'com.apple.CoreServices.coreservicesd',
+    ...(!isolateNetwork
+      ? [
+          'com.apple.SystemConfiguration.configd',
+          'com.apple.SystemConfiguration.DNSConfiguration',
+          'com.apple.dnssd.service',
+          'com.apple.mDNSResponder',
+        ]
+      : []),
+  ];
+  const machLookupExpr = machLookupAllowNames.map((n) => `(global-name "${n}")`).join(' ');
+
+  return [
+    '(version 1)',
+    ';; Fail-closed Seatbelt profile: deny all operations unless explicitly allowlisted below.',
+    ';; Apple SBPL evaluates last-matching-rule-wins; sensitive deny rules are emitted last.',
+    '(deny default)',
+    '(import "system.sb")',
+    '(deny file-write*)',
+    '(allow process-exec)',
+    '(allow process-fork)',
+    '(allow process-info* (target same-sandbox))',
+    '(allow sysctl-read)',
+    `(allow mach-lookup ${machLookupExpr})`,
+    '(allow ipc-posix-shm*)',
+    '(allow ipc-posix-sem*)',
+    '(allow pseudo-tty)',
+    '(allow system-fsctl)',
+    '(allow system-sched)',
+    '(allow signal (target same-sandbox))',
+    '(allow file-ioctl)',
+    '(allow file-map-executable)',
+    '(allow user-preference-read)',
+    ...homeMaskReadDenyRules,
+    '(allow file-read-metadata)',
+    `(allow file-read* ${readAllowExpr})`,
+    ...productHomeDenyReadRules,
+    ...worktreeReadCarveOut,
+    ...otherDenyReadRules,
+    `(allow file-write* ${writeAllowExpr})`,
+    ...productHomeDenyWriteRules,
+    ...worktreeWriteCarveOut,
+    ...otherDenyWriteRules,
+    ...ancestorUnlinkDenyRules,
+    isolateNetwork ? '(deny network*)' : '(allow network*)',
+  ].join('\n');
+}

@@ -1,4 +1,5 @@
 import { base64UrlDecode, base64UrlEncode, type RelayCipherSuite } from '@goodvibes/relay-protocol';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * 6-tier multi-route ranking, health/cooldown tracking, and deterministic
@@ -280,7 +281,7 @@ export function createDefaultResumeRaceTimer(): ResumeRaceTimer {
   return {
     schedule(delayMs: number, cb: () => void): () => void {
       const handle = setTimeout(cb, Math.max(0, delayMs));
-      (handle as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(handle);
       return () => {
         clearTimeout(handle);
       };

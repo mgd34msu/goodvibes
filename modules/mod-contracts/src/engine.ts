@@ -1,0 +1,1006 @@
+import type { Database } from 'bun:sqlite';
+import { randomUUID } from 'node:crypto';
+import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import {
+  changedFinalAcceptancePolicy,
+  createAcceptancePolicySnapshot,
+  type AcceptancePolicySnapshot,
+  type ContractStakes,
+  type WorkspaceArtifactProof,
+} from './evidence.ts';
+import {
+  canonicalizeExistingDir,
+  resolveRequireOsContainment,
+} from './git-helpers.ts';
+import { ContractAttemptStore } from './engine-attempts.ts';
+import {
+  isFixRoundBudgetExhausted,
+  isTerminalContractStatus,
+  rowToAttempt,
+  rowToContract,
+  safeParseJson,
+  StaleVerificationError,
+  toStructuredCriteria,
+  type BufferedPostTurn,
+  type BufferedSessionPatch,
+  type ContractAmendmentRecord,
+  type ContractAttemptRecord,
+  type ContractCheckReceipt,
+  type ContractEngineOptions,
+  type ContractPostTurnInput,
+  type ContractProofRecord,
+  type ContractStatus,
+  type ContractTaskRecord,
+  type ContractTaskStatus,
+  type ContractVerificationSnapshot,
+  type ContractWorktreeProvisioner,
+  type PendingSessionAttemptPatch,
+  type PickWinnerResult,
+  type RawAttemptRow,
+  type RawContractRow,
+  type StructuredCriterion,
+  type VerifyAttemptOptions,
+  type VerifyAttemptResult,
+  type WorkContractRecord,
+} from './types.ts';
+import {
+  onPostTurnImpl,
+  pickWinnerImpl,
+  pickWinnerWithMergeImpl,
+  verifyAttemptImpl,
+  verifyExecutionProofImpl,
+  verifyManagedWorktreeStateImpl,
+  verifyWorktreeAttemptArtifactsImpl,
+  type ContractVerificationHost,
+} from './verification.ts';
+
+export class ContractEngine {
+  private readonly pendingSessionPatches = new Map<string, BufferedSessionPatch>();
+  private readonly pendingPostTurns = new Map<string, BufferedPostTurn>();
+  private readonly attempts: ContractAttemptStore;
+  private generation = 0;
+  private readonly inFlightWinnerPicks = new Set<string>();
+  private readonly attemptMutationEpoch = new Map<string, number>();
+  private readonly attemptWorkQueues = new Map<string, Promise<unknown>>();
+  private readonly worktreeProvisioner?: ContractWorktreeProvisioner | undefined;
+  private readonly resolveProjectPath?: ((projectId: string) => string | undefined) | undefined;
+  private readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
+  private readonly requireOsContainment?: boolean | (() => boolean) | undefined;
+
+  constructor(private readonly db: Database, options?: ContractEngineOptions) {
+    this.worktreeProvisioner = options?.worktreeProvisioner;
+    this.resolveProjectPath = options?.resolveProjectPath;
+    this.getSessionProjectId = options?.getSessionProjectId;
+    this.requireOsContainment = options?.requireOsContainment;
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS mod_contracts (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        criteria_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mod_contract_tasks (
+        id TEXT PRIMARY KEY,
+        contract_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        depends_on_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        session_id TEXT,
+        evidence TEXT,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mod_contract_attempts (
+        id TEXT PRIMARY KEY,
+        contract_id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        driver_id TEXT NOT NULL,
+        model TEXT,
+        summary TEXT NOT NULL,
+        score REAL,
+        winner INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mod_contract_checks (
+        id TEXT PRIMARY KEY,
+        contract_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        result TEXT NOT NULL,
+        policy_json TEXT NOT NULL,
+        decision_ids_json TEXT NOT NULL,
+        evidence_digest TEXT,
+        receipt_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mod_contract_amendments (
+        id TEXT PRIMARY KEY,
+        contract_id TEXT NOT NULL,
+        instruction TEXT NOT NULL,
+        notes_json TEXT NOT NULL,
+        before_criteria_json TEXT NOT NULL,
+        after_criteria_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mod_contract_proofs (
+        id TEXT PRIMARY KEY,
+        contract_id TEXT NOT NULL,
+        attempt_id TEXT,
+        workspace_root TEXT NOT NULL,
+        artifacts_json TEXT NOT NULL,
+        decision_ids_json TEXT NOT NULL,
+        verified INTEGER NOT NULL,
+        failure_code TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_contract_checks_ctr ON mod_contract_checks(contract_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_contract_proofs_ctr ON mod_contract_proofs(contract_id, created_at DESC);
+    `);
+    this.migrateColumns();
+    this.attempts = new ContractAttemptStore(
+      this.db,
+      this.getSessionProjectId,
+      (input) => this.onPostTurn(input),
+      this.pendingSessionPatches,
+      this.pendingPostTurns,
+    );
+  }
+
+  private migrateColumns(): void {
+    const cCols = new Set(
+      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_contracts)').all().map((c) => c.name),
+    );
+    const cMigrations: ReadonlyArray<readonly [string, string]> = [
+      ['stakes', "TEXT NOT NULL DEFAULT 'high'"],
+      ['locked', 'INTEGER NOT NULL DEFAULT 0'],
+      ['fix_rounds', 'INTEGER NOT NULL DEFAULT 0'],
+      ['max_fix_rounds', 'INTEGER NOT NULL DEFAULT 3'],
+      ['criteria_structured_json', 'TEXT'],
+      ['expected_artifacts_json', 'TEXT'],
+    ];
+    for (const [col, def] of cMigrations) {
+      if (!cCols.has(col)) this.db.exec(`ALTER TABLE mod_contracts ADD COLUMN ${col} ${def}`);
+    }
+
+    const aCols = new Set(
+      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_contract_attempts)').all().map((c) => c.name),
+    );
+    const aMigrations: ReadonlyArray<readonly [string, string]> = [
+      ['session_id', 'TEXT'],
+      ['worktree_path', 'TEXT'],
+      ['branch_name', 'TEXT'],
+      ['answer', 'TEXT'],
+      ['diff_stat', 'TEXT'],
+      ['unified_diff', 'TEXT'],
+      ['verification_status', "TEXT NOT NULL DEFAULT 'pending'"],
+      ['decision_id', 'TEXT'],
+      ['verified_head_sha', 'TEXT'],
+    ];
+    for (const [col, def] of aMigrations) {
+      if (!aCols.has(col)) this.db.exec(`ALTER TABLE mod_contract_attempts ADD COLUMN ${col} ${def}`);
+    }
+
+    const pCols = new Set(
+      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_contract_proofs)').all().map((c) => c.name),
+    );
+    if (!pCols.has('verified_head_sha')) {
+      this.db.exec('ALTER TABLE mod_contract_proofs ADD COLUMN verified_head_sha TEXT');
+    }
+
+    // Deduplicate any legacy duplicate session_id rows before enforcing atomic uniqueness via partial UNIQUE index
+    this.db.exec(`
+      UPDATE mod_contract_attempts
+      SET session_id = NULL
+      WHERE session_id IS NOT NULL
+        AND rowid NOT IN (
+          SELECT MIN(rowid) FROM mod_contract_attempts WHERE session_id IS NOT NULL GROUP BY session_id
+        );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_contract_attempts_session_id
+        ON mod_contract_attempts(session_id)
+        WHERE session_id IS NOT NULL;
+    `);
+  }
+
+  createContract(input: {
+    readonly projectId: string;
+    readonly title: string;
+    readonly goal: string;
+    readonly criteria?: readonly string[] | undefined;
+    readonly expectedArtifacts?: readonly string[] | undefined;
+    readonly stakes?: ContractStakes | undefined;
+    readonly locked?: boolean | undefined;
+    readonly maxFixRounds?: number | undefined;
+  }): WorkContractRecord {
+    const id = `ctr_${randomUUID().slice(0, 10)}`;
+    const title = redactLocalText(input.title.trim());
+    const goal = redactLocalText(input.goal.trim());
+    if (!title || !goal) throw new Error('Contract title and goal are required');
+    const criteria = (input.criteria ?? []).map((c) => redactLocalText(c.trim())).filter(Boolean);
+    const expectedArtifacts = [...new Set((input.expectedArtifacts ?? []).map((p) => p.trim()).filter(Boolean))];
+    const structuredCriteria: StructuredCriterion[] = criteria.map((text, idx) => ({
+      id: `crit_${idx + 1}`,
+      text,
+      origin: 'initial',
+      disposition: 'judged',
+      status: 'unread',
+    }));
+    const stakes: ContractStakes = input.stakes === 'critical' ? 'critical' : 'high';
+    const locked = input.locked ? 1 : 0;
+    const maxFixRounds = Math.max(0, Math.min(10, Math.floor(input.maxFixRounds ?? 3)));
+    const now = Date.now();
+    this.db.query(`
+      INSERT INTO mod_contracts (
+        id, project_id, title, goal, criteria_json, criteria_structured_json, expected_artifacts_json,
+        stakes, locked, fix_rounds, max_fix_rounds, status, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'draft', ?, ?)
+    `).run(
+      id,
+      input.projectId,
+      title,
+      goal,
+      JSON.stringify(criteria),
+      JSON.stringify(structuredCriteria),
+      expectedArtifacts.length > 0 ? JSON.stringify(expectedArtifacts) : null,
+      stakes,
+      locked,
+      maxFixRounds,
+      now,
+      now,
+    );
+    return this.getContractDetail(id)!.contract;
+  }
+
+  listContracts(limit = 100, projectId?: string): WorkContractRecord[] {
+    const clamped = Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 100)));
+    if (projectId !== undefined) {
+      return this.db.query<RawContractRow, [string, number]>(
+        'SELECT * FROM mod_contracts WHERE project_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?',
+      ).all(projectId, clamped).map(rowToContract);
+    }
+    return this.db.query<RawContractRow, [number]>(
+      'SELECT * FROM mod_contracts ORDER BY updated_at DESC, rowid DESC LIMIT ?',
+    ).all(clamped).map(rowToContract);
+  }
+
+  getContractDetail(contractId: string): {
+    readonly contract: WorkContractRecord;
+    readonly tasks: ContractTaskRecord[];
+    readonly attempts: ContractAttemptRecord[];
+    readonly checks: ContractCheckReceipt[];
+    readonly amendments: ContractAmendmentRecord[];
+    readonly proofs: ContractProofRecord[];
+  } | null {
+    const r = this.db.query<RawContractRow, [string]>('SELECT * FROM mod_contracts WHERE id = ?').get(contractId);
+    if (!r) return null;
+    const tasks = this.db.query<
+      { id: string; contract_id: string; title: string; depends_on_json: string; status: string; session_id: string | null; evidence: string | null; updated_at: number },
+      [string]
+    >('SELECT * FROM mod_contract_tasks WHERE contract_id = ? ORDER BY updated_at ASC, rowid ASC LIMIT 200').all(contractId).map((t) => {
+      const depsRaw = safeParseJson<unknown>(t.depends_on_json, []);
+      const dependsOn = Array.isArray(depsRaw) ? depsRaw.filter((x): x is string => typeof x === 'string') : [];
+      return {
+        id: t.id,
+        contractId: t.contract_id,
+        title: t.title,
+        dependsOn,
+        status: t.status as ContractTaskStatus,
+        ...(t.session_id !== null ? { sessionId: t.session_id } : {}),
+        ...(t.evidence !== null ? { evidence: t.evidence } : {}),
+        updatedAt: t.updated_at,
+      };
+    });
+    const attempts = this.db.query<RawAttemptRow, [string]>(
+      'SELECT * FROM mod_contract_attempts WHERE contract_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 50',
+    ).all(contractId).map(rowToAttempt);
+    return {
+      contract: rowToContract(r),
+      tasks,
+      attempts,
+      checks: this.listChecks(contractId),
+      amendments: this.listAmendments(contractId),
+      proofs: this.listProofs(contractId),
+    };
+  }
+
+  updateCriteriaStatuses(contractId: string, status: 'met' | 'unmet'): boolean {
+    return this.db.transaction(() => {
+      const row = this.db.query<{ status: string; criteria_json: string; criteria_structured_json: string | null }, [string]>(
+        'SELECT status, criteria_json, criteria_structured_json FROM mod_contracts WHERE id = ?',
+      ).get(contractId);
+      if (!row || isTerminalContractStatus(row.status)) return false;
+      const parsedCriteria = safeParseJson<unknown>(row.criteria_json, []);
+      const criteria = Array.isArray(parsedCriteria)
+        ? parsedCriteria.filter((x): x is string => typeof x === 'string')
+        : [];
+      const structured = toStructuredCriteria(criteria, row.criteria_structured_json);
+      const updated: StructuredCriterion[] = structured.map((c) =>
+        c.disposition === 'judged' ? { ...c, status } : c,
+      );
+      return this.db.query("UPDATE mod_contracts SET criteria_structured_json = ?, updated_at = ? WHERE id = ? AND status NOT IN ('cancelled', 'completed')")
+        .run(JSON.stringify(updated), Date.now(), contractId).changes > 0;
+    }).immediate();
+  }
+
+  updateStatus(contractId: string, status: ContractStatus): boolean {
+    if (status === 'completed') return false;
+    return this.db.transaction(() => {
+      const existing = this.db.query<{
+        status: string;
+        fix_rounds: number | null;
+        max_fix_rounds: number | null;
+      }, [string]>(
+        'SELECT status, fix_rounds, max_fix_rounds FROM mod_contracts WHERE id = ?',
+      ).get(contractId);
+      if (!existing) return false;
+      if (isTerminalContractStatus(existing.status)) return false;
+      if (
+        status !== 'cancelled'
+        && isFixRoundBudgetExhausted(existing.status, existing.fix_rounds, existing.max_fix_rounds)
+      ) {
+        return false;
+      }
+      return this.db.query("UPDATE mod_contracts SET status = ?, updated_at = ? WHERE id = ? AND status NOT IN ('cancelled', 'completed')")
+        .run(status, Date.now(), contractId).changes > 0;
+    }).immediate();
+  }
+
+  /**
+   * Owner-driven structured contract amendment:
+   * - Refuses changes when contract is `locked`.
+   * - Preserves prior `status` on criteria whose text stays verbatim identical.
+   * - Stamps added/reworded criteria with `origin: 'owner'` and `status: 'unread'`.
+   * - Resets `fix_rounds` to 0 so the agent gets a fresh verification budget under the new criteria.
+   */
+  amendContract(input: {
+    readonly contractId: string;
+    readonly instruction: string;
+    readonly add?: readonly string[] | undefined;
+    readonly dropIds?: readonly string[] | undefined;
+    readonly reword?: Readonly<Record<string, string>> | undefined;
+    readonly stakes?: ContractStakes | undefined;
+  }): ContractAmendmentRecord {
+    const dropSet = new Set(input.dropIds ?? []);
+    const amendmentId = `amd_${randomUUID().slice(0, 10)}`;
+    const safeInstruction = redactLocalText(input.instruction.trim());
+
+    return this.db.transaction(() => {
+      const currentRow = this.db.query<RawContractRow, [string]>(
+        'SELECT * FROM mod_contracts WHERE id = ?',
+      ).get(input.contractId);
+      if (!currentRow) throw new Error(`Contract not found: ${input.contractId}`);
+      const currentContract = rowToContract(currentRow);
+      if (currentContract.status === 'cancelled') {
+        throw new Error(`Contract "${input.contractId}" is cancelled and cannot be amended`);
+      }
+      if (currentContract.status === 'completed') {
+        throw new Error(`Contract "${input.contractId}" is already completed and cannot be amended`);
+      }
+      if (currentContract.locked) {
+        throw new Error(`Contract "${input.contractId}" is locked and cannot be amended`);
+      }
+
+      const before = currentContract.structuredCriteria;
+      const notes: string[] = [];
+      const after: StructuredCriterion[] = [];
+      let criteriaAddedOrReworded = false;
+
+      for (const crit of before) {
+        if (dropSet.has(crit.id)) {
+          notes.push(`Dropped ${crit.id}: "${crit.text}"`);
+          continue;
+        }
+        const hasReword = input.reword !== undefined && Object.prototype.hasOwnProperty.call(input.reword, crit.id);
+        const reworded = hasReword ? input.reword[crit.id] : undefined;
+        if (typeof reworded === 'string') {
+          const clean = redactLocalText(reworded.trim());
+          if (clean && clean !== crit.text) {
+            notes.push(`Reworded ${crit.id}: "${crit.text}" -> "${clean}"`);
+            after.push({ ...crit, text: clean, origin: 'owner', status: 'unread' });
+            criteriaAddedOrReworded = true;
+            continue;
+          }
+        }
+        // Preserved verbatim — keep existing reading status
+        after.push(crit);
+      }
+
+      let nextIdx = before.reduce((max, c) => {
+        const m = /^crit_(\d+)$/.exec(c.id);
+        return m ? Math.max(max, Number(m[1])) : max;
+      }, 0) + 1;
+      const usedIds = new Set(after.map((c) => c.id));
+      for (const rawAdd of input.add ?? []) {
+        const clean = redactLocalText(rawAdd.trim());
+        if (!clean) continue;
+        while (usedIds.has(`crit_${nextIdx}`)) nextIdx += 1;
+        const cid = `crit_${nextIdx++}`;
+        usedIds.add(cid);
+        notes.push(`Added ${cid}: "${clean}"`);
+        after.push({ id: cid, text: clean, origin: 'owner', disposition: 'judged', status: 'unread' });
+        criteriaAddedOrReworded = true;
+      }
+
+      const newStakes = input.stakes ?? currentContract.stakes;
+      const stakesChanged = newStakes !== currentContract.stakes;
+      if (stakesChanged) {
+        notes.push(`Updated stakes: ${currentContract.stakes} -> ${newStakes}`);
+      }
+
+      const now = Date.now();
+      const flatCriteria = after.map((c) => c.text);
+      this.db.query(`
+        UPDATE mod_contracts
+        SET criteria_json = ?, criteria_structured_json = ?, stakes = ?, fix_rounds = 0,
+            status = CASE WHEN status = 'failed' THEN 'running' ELSE status END,
+            updated_at = ?
+        WHERE id = ? AND status NOT IN ('cancelled', 'completed')
+      `).run(JSON.stringify(flatCriteria), JSON.stringify(after), newStakes, now, input.contractId);
+      if (criteriaAddedOrReworded || stakesChanged) {
+        this.db.query(
+          "UPDATE mod_contract_attempts SET verification_status = 'pending', verified_head_sha = NULL WHERE contract_id = ? AND verification_status = 'passed'",
+        ).run(input.contractId);
+        const affectedAttempts = this.db.query<{ id: string }, [string]>(
+          'SELECT id FROM mod_contract_attempts WHERE contract_id = ?',
+        ).all(input.contractId);
+        for (const att of affectedAttempts) {
+          this.bumpAttemptEpoch(att.id);
+        }
+      }
+      this.db.query(`
+        INSERT INTO mod_contract_amendments (
+          id, contract_id, instruction, notes_json, before_criteria_json, after_criteria_json, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        amendmentId,
+        input.contractId,
+        safeInstruction,
+        JSON.stringify(notes),
+        JSON.stringify(before),
+        JSON.stringify(after),
+        now,
+      );
+
+      return {
+        id: amendmentId,
+        contractId: input.contractId,
+        instruction: safeInstruction,
+        notes,
+        beforeCriteria: before,
+        afterCriteria: after,
+        createdAt: now,
+      };
+    }).immediate();
+  }
+
+  listAmendments(contractId: string, limit = 50): ContractAmendmentRecord[] {
+    return this.db.query<
+      { id: string; contract_id: string; instruction: string; notes_json: string; before_criteria_json: string; after_criteria_json: string; created_at: number },
+      [string, number]
+    >('SELECT * FROM mod_contract_amendments WHERE contract_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(contractId, limit).map((r) => {
+      const notesRaw = safeParseJson<unknown>(r.notes_json, []);
+      const beforeRaw = safeParseJson<unknown>(r.before_criteria_json, []);
+      const afterRaw = safeParseJson<unknown>(r.after_criteria_json, []);
+      return {
+        id: r.id,
+        contractId: r.contract_id,
+        instruction: r.instruction,
+        notes: Array.isArray(notesRaw) ? notesRaw.filter((x): x is string => typeof x === 'string') : [],
+        beforeCriteria: Array.isArray(beforeRaw) ? (beforeRaw as StructuredCriterion[]) : [],
+        afterCriteria: Array.isArray(afterRaw) ? (afterRaw as StructuredCriterion[]) : [],
+        createdAt: r.created_at,
+      };
+    });
+  }
+
+  recordCheck(input: {
+    readonly contractId: string;
+    readonly scope: ContractCheckReceipt['scope'];
+    readonly targetId: string;
+    readonly result: 'pass' | 'fail' | 'escalate';
+    readonly policy: AcceptancePolicySnapshot;
+    readonly decisionIds: readonly string[];
+    readonly evidenceDigest?: string | undefined;
+    readonly receipt: Record<string, unknown>;
+    readonly allowCompletedReceipt?: boolean | undefined;
+  }): ContractCheckReceipt {
+    const contractRow = this.db.query<{ status: string }, [string]>(
+      'SELECT status FROM mod_contracts WHERE id = ?',
+    ).get(input.contractId);
+    if (!contractRow) {
+      throw new Error(`Contract not found: ${input.contractId}`);
+    }
+    if (contractRow.status === 'cancelled') {
+      throw new Error(`Contract "${input.contractId}" is cancelled and cannot record checks`);
+    }
+    if (contractRow.status === 'completed' && input.allowCompletedReceipt !== true) {
+      throw new Error(`Contract "${input.contractId}" is already completed and cannot record checks`);
+    }
+    const id = `chk_${randomUUID().slice(0, 10)}`;
+    const createdAt = Date.now();
+    const safeReceipt = redactValue(input.receipt, 'local') as Record<string, unknown>;
+    this.db.query(`
+      INSERT INTO mod_contract_checks (
+        id, contract_id, scope, target_id, result, policy_json, decision_ids_json, evidence_digest, receipt_json, created_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      input.contractId,
+      input.scope,
+      input.targetId,
+      input.result,
+      JSON.stringify(input.policy),
+      JSON.stringify(input.decisionIds),
+      input.evidenceDigest ?? null,
+      JSON.stringify(safeReceipt),
+      createdAt,
+    );
+    return { ...input, receipt: safeReceipt, id, createdAt };
+  }
+
+  listChecks(contractId: string, limit = 50): ContractCheckReceipt[] {
+    return this.db.query<
+      {
+        id: string;
+        contract_id: string;
+        scope: string;
+        target_id: string;
+        result: string;
+        policy_json: string;
+        decision_ids_json: string;
+        evidence_digest: string | null;
+        receipt_json: string;
+        created_at: number;
+      },
+      [string, number]
+    >('SELECT * FROM mod_contract_checks WHERE contract_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(contractId, limit).map((r) => {
+      const decisionRaw = safeParseJson<unknown>(r.decision_ids_json, []);
+      const receiptRaw = safeParseJson<unknown>(r.receipt_json, {});
+      return {
+        id: r.id,
+        contractId: r.contract_id,
+        scope: r.scope as ContractCheckReceipt['scope'],
+        targetId: r.target_id,
+        result: r.result as ContractCheckReceipt['result'],
+        policy: safeParseJson<AcceptancePolicySnapshot>(r.policy_json, createAcceptancePolicySnapshot('high')),
+        decisionIds: Array.isArray(decisionRaw) ? decisionRaw.filter((x): x is string => typeof x === 'string') : [],
+        ...(r.evidence_digest ? { evidenceDigest: r.evidence_digest } : {}),
+        receipt: receiptRaw && typeof receiptRaw === 'object' && !Array.isArray(receiptRaw)
+          ? (receiptRaw as Record<string, unknown>)
+          : {},
+        createdAt: r.created_at,
+      };
+    });
+  }
+
+  listProofs(contractId: string, limit = 50): ContractProofRecord[] {
+    const cap = Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50)));
+    return this.db.query<
+      {
+        id: string;
+        contract_id: string;
+        attempt_id: string | null;
+        workspace_root: string;
+        verified_head_sha: string | null;
+        artifacts_json: string;
+        decision_ids_json: string;
+        verified: number;
+        failure_code: string | null;
+        created_at: number;
+      },
+      [string, number]
+    >('SELECT * FROM mod_contract_proofs WHERE contract_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(contractId, cap).map((r) => {
+      const artifactsRaw = safeParseJson<unknown>(r.artifacts_json, []);
+      const decisionRaw = safeParseJson<unknown>(r.decision_ids_json, []);
+      return {
+        id: r.id,
+        contractId: r.contract_id,
+        ...(r.attempt_id !== null ? { attemptId: r.attempt_id } : {}),
+        workspaceRoot: r.workspace_root,
+        ...(r.verified_head_sha !== null ? { verifiedHeadSha: r.verified_head_sha } : {}),
+        proof: {
+          verified: r.verified === 1,
+          artifacts: Array.isArray(artifactsRaw) ? (artifactsRaw as WorkspaceArtifactProof['artifacts']) : [],
+          ...(r.failure_code !== null ? { failureCode: r.failure_code } : {}),
+        },
+        decisionIds: Array.isArray(decisionRaw) ? decisionRaw.filter((x): x is string => typeof x === 'string') : [],
+        createdAt: r.created_at,
+      };
+    });
+  }
+
+  needsRecheckForPolicy(contractId: string): boolean {
+    const detail = this.getContractDetail(contractId);
+    if (!detail) return false;
+    const latestDeliverable = detail.checks.find((c) => c.scope === 'deliverable');
+    return changedFinalAcceptancePolicy(
+      latestDeliverable?.policy,
+      createAcceptancePolicySnapshot(detail.contract.stakes),
+    );
+  }
+
+  addTask(input: {
+    readonly contractId: string;
+    readonly title: string;
+    readonly dependsOn?: readonly string[] | undefined;
+    readonly sessionId?: string | undefined;
+  }): ContractTaskRecord {
+    const exists = this.db.query<{ id: string; status: string }, [string]>('SELECT id, status FROM mod_contracts WHERE id = ?').get(input.contractId);
+    if (!exists) throw new Error(`Contract not found: ${input.contractId}`);
+    if (exists.status === 'cancelled') {
+      throw new Error(`Contract "${input.contractId}" is cancelled and cannot add tasks`);
+    }
+    if (exists.status === 'completed') {
+      throw new Error(`Contract "${input.contractId}" is already completed and cannot add tasks`);
+    }
+    const id = `tsk_${randomUUID().slice(0, 10)}`;
+    const title = redactLocalText(input.title.trim());
+    if (!title) throw new Error('Task title cannot be empty');
+    const dependsOn = [...new Set((input.dependsOn ?? []).map((d) => d.trim()).filter(Boolean))];
+    const now = Date.now();
+    this.db.query(
+      'INSERT INTO mod_contract_tasks (id, contract_id, title, depends_on_json, status, session_id, evidence, updated_at) VALUES (?, ?, ?, ?, \'pending\', ?, NULL, ?)',
+    ).run(id, input.contractId, title, JSON.stringify(dependsOn), input.sessionId ?? null, now);
+    return {
+      id,
+      contractId: input.contractId,
+      title,
+      dependsOn,
+      status: 'pending',
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      updatedAt: now,
+    };
+  }
+
+  updateTask(input: { readonly taskId: string; readonly status: ContractTaskStatus; readonly evidence?: string | undefined }): boolean {
+    const row = this.db.query<{ contract_id: string; status: string }, [string]>(
+      'SELECT t.contract_id, c.status FROM mod_contract_tasks t JOIN mod_contracts c ON c.id = t.contract_id WHERE t.id = ?',
+    ).get(input.taskId);
+    if (!row || isTerminalContractStatus(row.status)) return false;
+    const safeEvidence = input.evidence !== undefined ? redactLocalText(input.evidence) : null;
+    return this.db.query('UPDATE mod_contract_tasks SET status = ?, evidence = COALESCE(?, evidence), updated_at = ? WHERE id = ?')
+      .run(input.status, safeEvidence, Date.now(), input.taskId).changes > 0;
+  }
+
+
+  addAttempt(input: Parameters<ContractAttemptStore['addAttempt']>[0]): ContractAttemptRecord {
+    return this.attempts.addAttempt(input);
+  }
+
+  registerExpectedContractSession(sessionId: string): void {
+    this.attempts.registerExpectedContractSession(sessionId);
+  }
+
+  beginContractLaunch(): () => void {
+    return this.attempts.beginContractLaunch();
+  }
+
+  flushPendingPostTurn(sessionId: string): Promise<ContractAttemptRecord | null> {
+    return this.attempts.flushPendingPostTurn(sessionId);
+  }
+
+  getAttempt(attemptId: string): ContractAttemptRecord | null {
+    return this.attempts.getAttempt(attemptId);
+  }
+
+  getAttemptBySession(sessionId: string): ContractAttemptRecord | null {
+    return this.attempts.getAttemptBySession(sessionId);
+  }
+
+  bindAttemptSession(attemptId: string, sessionId: string, summary?: string): ContractAttemptRecord | undefined {
+    return this.attempts.bindAttemptSession(attemptId, sessionId, summary);
+  }
+
+  updateAttempt(attemptId: string, patch: PendingSessionAttemptPatch): boolean {
+    return this.attempts.updateAttempt(attemptId, patch);
+  }
+
+  updateAttemptBySession(sessionId: string, patch: PendingSessionAttemptPatch): boolean {
+    return this.attempts.updateAttemptBySession(sessionId, patch);
+  }
+
+  private isOsContainmentRequired(): boolean {
+    return resolveRequireOsContainment(this.requireOsContainment);
+  }
+
+  getAttemptEpoch(attemptId: string): number {
+    return this.attemptMutationEpoch.get(attemptId) ?? 0;
+  }
+
+  private bumpAttemptEpoch(attemptId: string): number {
+    const next = (this.attemptMutationEpoch.get(attemptId) ?? 0) + 1;
+    this.attemptMutationEpoch.set(attemptId, next);
+    return next;
+  }
+
+  captureContractVerificationSnapshot(contractId: string): ContractVerificationSnapshot | null {
+    const row = this.db.query<{
+      criteria_json: string;
+      stakes: string | null;
+      amendment_count: number;
+    }, [string]>(
+      `SELECT criteria_json, stakes,
+              (SELECT COUNT(*) FROM mod_contract_amendments WHERE contract_id = mod_contracts.id) AS amendment_count
+       FROM mod_contracts WHERE id = ?`,
+    ).get(contractId);
+    if (!row) return null;
+    return {
+      criteriaJson: row.criteria_json,
+      stakes: row.stakes === 'critical' ? 'critical' : 'high',
+      amendmentCount: row.amendment_count,
+    };
+  }
+
+  private matchesContractVerificationSnapshot(
+    contractId: string,
+    snapshot: ContractVerificationSnapshot,
+  ): boolean {
+    const current = this.captureContractVerificationSnapshot(contractId);
+    if (!current) return false;
+    return (
+      current.criteriaJson === snapshot.criteriaJson
+      && current.stakes === snapshot.stakes
+      && current.amendmentCount === snapshot.amendmentCount
+    );
+  }
+
+  private assertContractVerificationSnapshotUnchanged(
+    contractId: string,
+    snapshot: ContractVerificationSnapshot | undefined,
+  ): void {
+    if (!snapshot) return;
+    if (!this.matchesContractVerificationSnapshot(contractId, snapshot)) {
+      throw new StaleVerificationError(
+        `Contract "${contractId}" was amended while verification was in flight; re-run verification against current criteria`,
+      );
+    }
+  }
+
+  private enqueueAttemptWork<T>(attemptId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.attemptWorkQueues.get(attemptId);
+    const run = prev
+      ? prev.catch(() => {}).then(fn)
+      : fn();
+    const settled = run.then(
+      () => {},
+      () => {},
+    );
+    const cleanup = settled.finally(() => {
+      if (this.attemptWorkQueues.get(attemptId) === cleanup) {
+        this.attemptWorkQueues.delete(attemptId);
+      }
+    });
+    this.attemptWorkQueues.set(attemptId, cleanup);
+    return run;
+  }
+
+  private failAttemptAndConsumeFixRound(
+    contractId: string,
+    attemptId: string,
+    patch?: {
+      readonly summary?: string | undefined;
+      readonly answer?: string | undefined;
+      readonly diffStat?: string | undefined;
+      readonly unifiedDiff?: string | undefined;
+    },
+    guards?: {
+      readonly expectedContractSnapshot?: ContractVerificationSnapshot | undefined;
+      readonly expectedAttemptEpoch?: number | undefined;
+    },
+  ): ContractAttemptRecord | null {
+    const now = Date.now();
+    const updated = this.db.transaction(() => {
+      if (guards?.expectedAttemptEpoch !== undefined && this.getAttemptEpoch(attemptId) !== guards.expectedAttemptEpoch) {
+        return false;
+      }
+      if (guards?.expectedContractSnapshot && !this.matchesContractVerificationSnapshot(contractId, guards.expectedContractSnapshot)) {
+        return false;
+      }
+      const current = this.db.query<{
+        status: string;
+        fix_rounds: number | null;
+        max_fix_rounds: number | null;
+      }, [string]>(
+        'SELECT status, fix_rounds, max_fix_rounds FROM mod_contracts WHERE id = ?',
+      ).get(contractId);
+      if (!current || isTerminalContractStatus(current.status)) return false;
+      const maxFixRounds = current.max_fix_rounds ?? 3;
+      let fixRounds = current.fix_rounds ?? 0;
+      if (isFixRoundBudgetExhausted(current.status, fixRounds, maxFixRounds)) return false;
+      fixRounds += 1;
+      if (fixRounds >= maxFixRounds) {
+        this.db.query("UPDATE mod_contracts SET fix_rounds = ?, status = 'failed', updated_at = ? WHERE id = ?")
+          .run(fixRounds, now, contractId);
+      } else {
+        this.db.query('UPDATE mod_contracts SET fix_rounds = ?, updated_at = ? WHERE id = ?')
+          .run(fixRounds, now, contractId);
+      }
+      this.db.query(`
+        UPDATE mod_contract_attempts
+        SET summary = COALESCE(?, summary),
+            answer = COALESCE(?, answer),
+            diff_stat = COALESCE(?, diff_stat),
+            unified_diff = COALESCE(?, unified_diff),
+            verification_status = 'failed',
+            verified_head_sha = NULL
+        WHERE id = ? AND contract_id = ?
+      `).run(
+        patch?.summary !== undefined ? redactLocalText(patch.summary) : null,
+        patch?.answer !== undefined ? redactLocalText(patch.answer) : null,
+        patch?.diffStat !== undefined ? redactLocalText(patch.diffStat) : null,
+        patch?.unifiedDiff !== undefined ? redactLocalText(patch.unifiedDiff) : null,
+        attemptId,
+        contractId,
+      );
+      this.bumpAttemptEpoch(attemptId);
+      return true;
+    }).immediate();
+    return updated ? this.getAttempt(attemptId) : null;
+  }
+
+  /**
+   * Resolve the authoritative project root for `projectId` from `resolveProjectPath`.
+   * Never allows caller-supplied `suppliedProjectPath` to override or escape the registered project root.
+   */
+  resolveAuthoritativeProjectPath(projectId: string, suppliedProjectPath?: string): string | undefined {
+    if (!this.resolveProjectPath) {
+      if (suppliedProjectPath !== undefined) {
+        throw new Error('Forbidden: caller-supplied projectPath is not allowed without a registered project resolver');
+      }
+      return undefined;
+    }
+    const authoritative = this.resolveProjectPath(projectId);
+    if (!authoritative) {
+      if (suppliedProjectPath !== undefined) {
+        throw new Error(`Forbidden: project "${projectId}" is not registered and caller-supplied projectPath is rejected`);
+      }
+      return undefined;
+    }
+    const safeAuthoritative = canonicalizeExistingDir(authoritative, 'Contract registered project root');
+    if (suppliedProjectPath !== undefined) {
+      let safeSupplied: string;
+      try {
+        safeSupplied = canonicalizeExistingDir(suppliedProjectPath, 'Supplied projectPath');
+      } catch (err) {
+        throw new Error(`Forbidden: invalid projectPath: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (safeSupplied !== safeAuthoritative) {
+        throw new Error(`Forbidden: supplied projectPath must match registered project root for "${projectId}"`);
+      }
+    }
+    return safeAuthoritative;
+  }
+
+  /**
+   * Resolve the authoritative workspace root for verification/proofs:
+   * - Bound attempt `worktreePath` takes precedence when present.
+   * - Otherwise the contract's registered project path (`resolveProjectPath(contract.projectId)`).
+   * - Rejects any caller-supplied `suppliedWorkspaceRoot` that does not canonicalize equal to that root.
+   */
+  resolveAuthoritativeWorkspaceRoot(
+    projectId: string,
+    attempt: ContractAttemptRecord | null | undefined,
+    suppliedWorkspaceRoot?: string,
+  ): string {
+    if (attempt?.worktreePath) {
+      const safeWorktree = canonicalizeExistingDir(attempt.worktreePath, 'Contract attempt worktree');
+      if (suppliedWorkspaceRoot !== undefined) {
+        let safeSupplied: string;
+        try {
+          safeSupplied = canonicalizeExistingDir(suppliedWorkspaceRoot, 'Supplied workspaceRoot');
+        } catch (err) {
+          throw new Error(`Forbidden: invalid workspaceRoot: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (safeSupplied !== safeWorktree) {
+          throw new Error(`Forbidden: workspaceRoot must match attempt "${attempt.id}" bound worktree`);
+        }
+      }
+      return safeWorktree;
+    }
+    if (this.resolveProjectPath) {
+      const registered = this.resolveProjectPath(projectId);
+      if (!registered) {
+        throw new Error(`Forbidden: project "${projectId}" is not registered; cannot resolve contract workspaceRoot`);
+      }
+      const safeRegistered = canonicalizeExistingDir(registered, 'Contract registered project workspace');
+      if (suppliedWorkspaceRoot !== undefined) {
+        let safeSupplied: string;
+        try {
+          safeSupplied = canonicalizeExistingDir(suppliedWorkspaceRoot, 'Supplied workspaceRoot');
+        } catch (err) {
+          throw new Error(`Forbidden: invalid workspaceRoot: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (safeSupplied !== safeRegistered) {
+          throw new Error(`Forbidden: workspaceRoot must match registered project workspace for "${projectId}"`);
+        }
+      }
+      return safeRegistered;
+    }
+    if (!suppliedWorkspaceRoot) {
+      throw new Error(`Workspace root is required to verify artifacts for project "${projectId}"`);
+    }
+    return suppliedWorkspaceRoot;
+  }
+
+  private getVerificationHost(): ContractVerificationHost {
+    return {
+      db: this.db,
+      worktreeProvisioner: this.worktreeProvisioner,
+      resolveProjectPath: this.resolveProjectPath,
+      inFlightWinnerPicks: this.inFlightWinnerPicks,
+      pendingPostTurns: this.attempts.pendingPostTurns,
+      getGeneration: () => this.generation,
+      getContractDetail: (contractId) => this.getContractDetail(contractId),
+      getAttempt: (attemptId) => this.getAttempt(attemptId),
+      getAttemptBySession: (sessionId) => this.getAttemptBySession(sessionId),
+      updateAttempt: (attemptId, patch) => this.updateAttempt(attemptId, patch),
+      isExpectedLaunchSession: (sessionId, now) => this.attempts.isExpectedLaunchSession(sessionId, now),
+      sanitizePostTurnForBuffer: (input) => this.attempts.sanitizePostTurnForBuffer(input),
+      isOsContainmentRequired: () => this.isOsContainmentRequired(),
+      getAttemptEpoch: (attemptId) => this.getAttemptEpoch(attemptId),
+      bumpAttemptEpoch: (attemptId) => this.bumpAttemptEpoch(attemptId),
+      captureContractVerificationSnapshot: (contractId) => this.captureContractVerificationSnapshot(contractId),
+      matchesContractVerificationSnapshot: (contractId, snapshot) => this.matchesContractVerificationSnapshot(contractId, snapshot),
+      assertContractVerificationSnapshotUnchanged: (contractId, snapshot) =>
+        this.assertContractVerificationSnapshotUnchanged(contractId, snapshot),
+      enqueueAttemptWork: (attemptId, fn) => this.enqueueAttemptWork(attemptId, fn),
+      failAttemptAndConsumeFixRound: (contractId, attemptId, patch, guards) =>
+        this.failAttemptAndConsumeFixRound(contractId, attemptId, patch, guards),
+      resolveAuthoritativeProjectPath: (projectId, suppliedProjectPath) =>
+        this.resolveAuthoritativeProjectPath(projectId, suppliedProjectPath),
+      resolveAuthoritativeWorkspaceRoot: (projectId, attempt, suppliedWorkspaceRoot) =>
+        this.resolveAuthoritativeWorkspaceRoot(projectId, attempt, suppliedWorkspaceRoot),
+    };
+  }
+
+  verifyManagedWorktreeState(
+    input: Parameters<typeof verifyManagedWorktreeStateImpl>[1],
+  ): ReturnType<typeof verifyManagedWorktreeStateImpl> {
+    return verifyManagedWorktreeStateImpl(this.getVerificationHost(), input);
+  }
+
+  verifyWorktreeAttemptArtifacts(
+    input: Parameters<typeof verifyWorktreeAttemptArtifactsImpl>[1],
+  ): ReturnType<typeof verifyWorktreeAttemptArtifactsImpl> {
+    return verifyWorktreeAttemptArtifactsImpl(this.getVerificationHost(), input);
+  }
+
+  verifyAttempt(attemptId: string, opts?: VerifyAttemptOptions): VerifyAttemptResult {
+    return verifyAttemptImpl(this.getVerificationHost(), attemptId, opts);
+  }
+
+  onPostTurn(input: ContractPostTurnInput): Promise<ContractAttemptRecord | null> {
+    return onPostTurnImpl(this.getVerificationHost(), input);
+  }
+
+  pickWinner(contractId: string, attemptId: string, decisionId?: string): boolean {
+    return pickWinnerImpl(this.getVerificationHost(), contractId, attemptId, decisionId);
+  }
+
+  pickWinnerWithMerge(
+    contractId: string,
+    attemptId: string,
+    opts?: Parameters<typeof pickWinnerWithMergeImpl>[3],
+  ): Promise<PickWinnerResult> {
+    return pickWinnerWithMergeImpl(this.getVerificationHost(), contractId, attemptId, opts);
+  }
+
+  verifyExecutionProof(
+    input: Parameters<typeof verifyExecutionProofImpl>[1],
+  ): ReturnType<typeof verifyExecutionProofImpl> {
+    return verifyExecutionProofImpl(this.getVerificationHost(), input);
+  }
+
+  dispose(): void {
+    this.generation += 1;
+    this.inFlightWinnerPicks.clear();
+    this.attemptMutationEpoch.clear();
+    this.attemptWorkQueues.clear();
+    this.attempts.dispose();
+  }
+}

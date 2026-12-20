@@ -1,0 +1,955 @@
+/**
+ * PolicyGate evaluation pipeline and never-run safety-rail verification.
+ */
+
+import { homedir } from 'node:os';
+import { basename } from 'node:path';
+import type { RiskClass } from '@goodvibes/contracts';
+import type { JudgmentPort } from '@goodvibes/judgment';
+import type { ExposureTracker } from './exposure.ts';
+import { describeModelUnavailableReason } from './gate-reading.ts';
+import { applyManagedPolicyToPermissionMode, type ManagedPolicy } from './managed-policy.ts';
+import {
+  extractCommandCandidatesFromRawInput,
+  isModelNeverCapability,
+  reachesProductPastGate,
+} from './product-reach.ts';
+import { shellQuoteArgv } from './product-reach-paths.ts';
+import { inspectShellSendRecipients, walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
+import {
+  checkOwnerApproval,
+  describeContentTaint,
+  exactMatchFieldsForOutgoing,
+  findContentTaint,
+  type OwnerApproval,
+  type UntrustedContentLedger,
+} from './taint/index.ts';
+import {
+  SEMANTIC_CACHE_MAX,
+  SEMANTIC_CACHE_TTL_MS,
+  type CompiledNeverRunPattern,
+  type CompiledPolicyPackRule,
+  type JevEvaluator,
+  type PolicyDecision,
+  type PolicyRequest,
+  type RememberedRule,
+} from './policy-types.ts';
+import {
+  detectUnrecoverableDeletion,
+  detectUnrecoverableFileOps,
+  hasCatastrophicChmod,
+  hasCatastrophicRm,
+  hasCatastrophicRmInPrograms,
+  hasCatastrophicSystemOpInPrograms,
+} from './destructive-ops.ts';
+import {
+  BUILTIN_NEVER_RUN_PATTERNS,
+  DESTRUCTIVE_COMMAND_PATTERNS,
+  expandCommandPathsForSensitiveCheck,
+  expandShellCommandCandidates,
+  expandTargetPathsWithRealpath,
+  findOpaqueCwdRelativeReason,
+  inspectSedProgramsForShellExec,
+  isSafeReadOnlyShellCommand,
+  OPAQUE_DYNAMIC_EXEC_RE,
+  pathMatchesSensitivePattern,
+  resolveCandidateWorkingDirs,
+  unquoteShellRuleWord,
+} from './command-expansion.ts';
+import { detectRunByItselfMutation } from './run-by-itself-mutation.ts';
+
+export interface SemanticAllowCacheEntry {
+  readonly decision: Extract<PolicyDecision, { action: 'allow' }>;
+  readonly expiresAt: number;
+}
+
+export interface PolicyGateEvalContext {
+  readonly customNeverRun: readonly CompiledNeverRunPattern[];
+  readonly policyPackNeverRun: ReadonlyMap<string, readonly CompiledNeverRunPattern[]>;
+  readonly managedPolicy: ManagedPolicy | undefined;
+  readonly jev: JevEvaluator | undefined;
+  readonly taintPort: JudgmentPort | undefined;
+  readonly exposure: ExposureTracker;
+  readonly taintLedger: UntrustedContentLedger;
+  readonly semanticAllowCache: Map<string, SemanticAllowCacheEntry>;
+  readonly consumeMatchingOwnerApproval: (expected: {
+    readonly action: string;
+    readonly sessionId: string;
+    readonly fields: Readonly<Record<string, string>>;
+    readonly nowMs?: number | undefined;
+  }) => OwnerApproval | undefined;
+  readonly matchMemory: (
+    req: PolicyRequest,
+    filterAction?: 'allow' | 'deny',
+    precomputed?: {
+      readonly cmdCandidates?: readonly string[] | undefined;
+      readonly candidateCwds?: readonly string[] | undefined;
+    },
+  ) => RememberedRule | undefined;
+  readonly matchPolicyPackRules: (
+    req: PolicyRequest,
+    filterAction?: 'allow' | 'deny' | 'ask',
+    precomputed?: {
+      readonly cmdCandidates?: readonly string[] | undefined;
+      readonly candidateCwds?: readonly string[] | undefined;
+    },
+  ) => CompiledPolicyPackRule | undefined;
+}
+
+/** Check whether a shell command violates built-in or owner never-run safety rails (used by both tool policy and command hooks). */
+export function checkNeverRunWithPatterns(
+  customNeverRun: readonly CompiledNeverRunPattern[],
+  policyPackNeverRun: ReadonlyMap<string, readonly CompiledNeverRunPattern[]>,
+  command: string,
+  workspaceRoot?: string,
+  rawInput?: Readonly<Record<string, unknown>>,
+): string | undefined {
+  const { dirs: candidateCwds, hasExplicitWorkingDir } = resolveCandidateWorkingDirs(workspaceRoot, rawInput);
+  const readScripts = Boolean(workspaceRoot) || hasExplicitWorkingDir;
+  const codeSnippets: string[] = [];
+  const allPrograms: WalkedProgram[] = [];
+  let astUnread: string | undefined;
+  const walkedByCwd: Array<{ readonly cwd: string; readonly programs: readonly WalkedProgram[]; readonly assignments: readonly string[] }> = [];
+
+  for (const cwd of candidateCwds) {
+    const walked = walkShellCommand(
+      command,
+      {
+        cwd,
+        readScripts,
+      },
+      {
+        onCode: (info) => {
+          if (info.code.trim()) codeSnippets.push(info.code);
+        },
+        onUnread: (reason) => {
+          astUnread ??= reason;
+        },
+        onScriptTooLarge: (scriptPath) => {
+          astUnread ??= `script too large to inspect: ${scriptPath}`;
+        },
+        onTooDeep: (reason) => {
+          astUnread ??= reason;
+        },
+      },
+    );
+    walkedByCwd.push({ cwd, programs: walked.programs, assignments: walked.assignments });
+    for (const prog of walked.programs) allPrograms.push(prog);
+  }
+
+  const cmdCandidates = expandShellCommandCandidates(command, workspaceRoot, rawInput);
+  if (cmdCandidates.length === 0 && allPrograms.length === 0) return undefined;
+  for (const { cwd, programs, assignments } of walkedByCwd) {
+    if (hasCatastrophicRmInPrograms(programs, cwd, assignments, command) || cmdCandidates.some((c) => hasCatastrophicRm(c, cwd))) {
+      return 'Blocked by never-run hard safety rail: catastrophic recursive deletion of root or home directory.';
+    }
+    const catastrophicSysOp = hasCatastrophicSystemOpInPrograms(programs, cwd, assignments);
+    if (catastrophicSysOp) {
+      return `Blocked by never-run hard safety rail: ${catastrophicSysOp}.`;
+    }
+    for (const candidate of cmdCandidates) {
+      const chmodOp = hasCatastrophicChmod(candidate, cwd);
+      if (chmodOp) {
+        return `Blocked by never-run hard safety rail: ${chmodOp}.`;
+      }
+    }
+  }
+  // Defense-in-depth (D1-44): when a wrapper aborted early on an unrecognized or abbreviated option
+  // (e.g. `nice --10 sh -c 'cd / && rm -rf .'`, `env --ig sh -c ...`, `gdb --ex '!rm -rf /'`),
+  // recover and walk trailing command operands / debugger shell hooks so built-in hard safety rails
+  // still enforce hard `deny` even in default `yolo` mode.
+  if (astUnread) {
+    const WRAPPER_RECOVERY_PROGS = new Set([
+      'nice', 'env', 'sudo', 'doas', 'timeout', 'ionice', 'chrt', 'taskset', 'stdbuf',
+      'nohup', 'setsid', 'strace', 'ltrace', 'bwrap', 'proot', 'firejail', 'unshare',
+      'nsenter', 'chroot', 'systemd-run', 'su', 'runuser', 'watch', 'flock', 'script',
+      'time', 'command', 'builtin', 'exec', 'busybox', 'chronic', 'unbuffer', 'caffeinate',
+    ]);
+    const GDB_RECOVERY_PROGS = new Set(['gdb', 'gdb-multiarch', 'rust-gdb', 'cgdb']);
+    const recoveredWalks: string[] = [];
+    let recoveryBudget = 16;
+    const checkRecoveredCommand = (rawSubCmd: string, baseCwd: string): string | undefined => {
+      const trimmedSub = rawSubCmd.trim();
+      if (!trimmedSub || recoveryBudget <= 0 || recoveredWalks.includes(`${baseCwd}\0${trimmedSub}`)) {
+        return undefined;
+      }
+      recoveredWalks.push(`${baseCwd}\0${trimmedSub}`);
+      recoveryBudget -= 1;
+      const subWalked = walkShellCommand(trimmedSub, { cwd: baseCwd, readScripts });
+      if (
+        hasCatastrophicRmInPrograms(subWalked.programs, baseCwd, subWalked.assignments, trimmedSub)
+        || hasCatastrophicRm(trimmedSub, baseCwd)
+      ) {
+        return 'Blocked by never-run hard safety rail: catastrophic recursive deletion of root or home directory.';
+      }
+      const subSysOp = hasCatastrophicSystemOpInPrograms(subWalked.programs, baseCwd, subWalked.assignments);
+      if (subSysOp) {
+        return `Blocked by never-run hard safety rail: ${subSysOp}.`;
+      }
+      const subChmodOp = hasCatastrophicChmod(trimmedSub, baseCwd);
+      if (subChmodOp) {
+        return `Blocked by never-run hard safety rail: ${subChmodOp}.`;
+      }
+      for (const { test, label } of BUILTIN_NEVER_RUN_PATTERNS) {
+        if (test(trimmedSub)) {
+          return `Blocked by never-run hard safety rail: ${label}.`;
+        }
+      }
+      return undefined;
+    };
+    for (const { cwd, programs } of walkedByCwd) {
+      for (const prog of programs) {
+        const pName = prog.program.toLowerCase();
+        const progCwd = prog.cwd || cwd;
+        if (GDB_RECOVERY_PROGS.has(pName)) {
+          for (let i = 0; i < prog.args.length && recoveryBudget > 0; i += 1) {
+            const a = prog.args[i]!;
+            let expr: string | undefined;
+            if (
+              a === '-ex' || a === '--ex' || a === '-iex' || a === '--iex'
+              || a === '--eval-command' || a === '--init-eval-command'
+            ) {
+              expr = prog.args[i + 1];
+              if (expr !== undefined) i += 1;
+            } else if (
+              a.startsWith('--ex=') || a.startsWith('--iex=')
+              || a.startsWith('--eval-command=') || a.startsWith('--init-eval-command=')
+            ) {
+              expr = a.slice(a.indexOf('=') + 1);
+            }
+            if (expr) {
+              const trimmedExpr = expr.trim();
+              const shellBody = trimmedExpr.startsWith('!')
+                ? trimmedExpr.slice(1)
+                : /^(?:shell|sh)\s+/i.test(trimmedExpr)
+                  ? trimmedExpr.replace(/^(?:shell|sh)\s+/i, '')
+                  : undefined;
+              if (shellBody) {
+                const hit = checkRecoveredCommand(shellBody, progCwd);
+                if (hit) return hit;
+              }
+            }
+          }
+          continue;
+        }
+        if (pName === 'lldb') {
+          for (let i = 0; i < prog.args.length && recoveryBudget > 0; i += 1) {
+            const a = prog.args[i]!;
+            let expr: string | undefined;
+            if (a === '-o' || a === '--one-line' || a === '-O' || a === '--one-line-before-file') {
+              expr = prog.args[i + 1];
+              if (expr !== undefined) i += 1;
+            } else if (a.startsWith('--one-line=') || a.startsWith('--one-line-before-file=')) {
+              expr = a.slice(a.indexOf('=') + 1);
+            }
+            if (expr) {
+              const trimmedExpr = expr.trim();
+              let shellBody: string | undefined;
+              if (trimmedExpr.startsWith('!')) {
+                shellBody = trimmedExpr.slice(1);
+              } else if (/^platform\s+shell\s+/i.test(trimmedExpr)) {
+                let rest = trimmedExpr.replace(/^platform\s+shell\s+/i, '');
+                while (/^-(?:[A-Za-z]\S*|--[A-Za-z-]+(?:=\S+)?)\s+/.test(rest)) {
+                  if (/^--\s+/.test(rest)) {
+                    rest = rest.replace(/^--\s+/, '');
+                    break;
+                  }
+                  rest = rest.replace(/^-(?:[A-Za-z]\S*|--[A-Za-z-]+(?:=\S+)?)\s+/, '');
+                }
+                shellBody = rest;
+              }
+              if (shellBody) {
+                const hit = checkRecoveredCommand(shellBody, progCwd);
+                if (hit) return hit;
+              }
+            }
+          }
+          continue;
+        }
+        if (!WRAPPER_RECOVERY_PROGS.has(pName)) continue;
+        let idx0 = 0;
+        let prevUnknownOpt = false;
+        while (idx0 < prog.args.length) {
+          const a = prog.args[idx0]!;
+          if (a === '--') {
+            idx0 += 1;
+            prevUnknownOpt = false;
+            break;
+          }
+          if ((pName === 'env' || pName === 'sudo') && /^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) {
+            idx0 += 1;
+            prevUnknownOpt = false;
+            continue;
+          }
+          if (!a.startsWith('-') || a === '-') break;
+          prevUnknownOpt = !(pName === 'nice' && /^--?\d+$/.test(a)) && !a.includes('=');
+          idx0 += 1;
+        }
+        if (idx0 < prog.args.length) {
+          const hit0 = checkRecoveredCommand(shellQuoteArgv(prog.args.slice(idx0)), progCwd);
+          if (hit0) return hit0;
+          if (prevUnknownOpt && idx0 + 1 < prog.args.length) {
+            const hit1 = checkRecoveredCommand(shellQuoteArgv(prog.args.slice(idx0 + 1)), progCwd);
+            if (hit1) return hit1;
+          }
+        }
+      }
+    }
+  }
+  for (const { test, label } of BUILTIN_NEVER_RUN_PATTERNS) {
+    if (cmdCandidates.some((c) => test(c))) {
+      return `Blocked by never-run hard safety rail: ${label}.`;
+    }
+  }
+  const activeCustomNeverRun: CompiledNeverRunPattern[] = [...customNeverRun];
+  for (const list of policyPackNeverRun.values()) {
+    for (const item of list) activeCustomNeverRun.push(item);
+  }
+  if (activeCustomNeverRun.length > 0) {
+    for (const { re, pattern, label } of activeCustomNeverRun) {
+      if (cmdCandidates.some((c) => re.test(c))) {
+        return `Blocked by ${label}.`;
+      }
+      // AST program + in-order argument subsequence matching (catches `git -C repo push`, `X=push; git "$X"`, `echo push | xargs git`)
+      const ruleTokens = pattern
+        .trim()
+        .split(/\s+/)
+        .map((tok) => unquoteShellRuleWord(tok).toLowerCase())
+        .filter(Boolean);
+      if (ruleTokens.length > 0) {
+        const ruleProg = basename(ruleTokens[0]!);
+        const ruleArgs = ruleTokens.slice(1);
+        for (const prog of allPrograms) {
+          if (prog.program.toLowerCase() !== ruleProg) continue;
+          if (ruleArgs.length === 0) {
+            return `Blocked by ${label}.`;
+          }
+          // In-order arg subsequence check (skips interleaved flags like `git -C repo push`)
+          let matchedIdx = 0;
+          for (const arg of prog.args) {
+            if (arg.toLowerCase() === ruleArgs[matchedIdx]) {
+              matchedIdx += 1;
+              if (matchedIdx === ruleArgs.length) {
+                return `Blocked by ${label}.`;
+              }
+            }
+          }
+          // Fail closed if the matching program receives any dynamically-built argument (`X=push; git "$X"`, `xargs git`)
+          if (prog.words.slice(1).some((w) => w.built)) {
+            return `Blocked by ${label}: dynamic argument to "${prog.program}" cannot be verified against owner never-run rule.`;
+          }
+        }
+        // Word-window matching inside non-shell embedded code snippets (e.g. `subprocess.run(["npm", "publish", "--access=public"])`)
+        for (const snippet of codeSnippets) {
+          const words = snippet
+            .split(/[^A-Za-z0-9_./+:=@-]+/)
+            .filter((word) => word.length > 0)
+            .map((word) => word.toLowerCase());
+          for (let wi = 0; wi < words.length; wi += 1) {
+            if (basename(words[wi]!) !== ruleProg) continue;
+            let need = 0;
+            for (let look = wi + 1; look < Math.min(words.length, wi + 1 + 12) && need < ruleArgs.length; look += 1) {
+              if (words[look] === ruleArgs[need]) need += 1;
+            }
+            if (need === ruleArgs.length) {
+              return `Blocked by ${label} (matched inside embedded script/code).`;
+            }
+          }
+        }
+      }
+    }
+    // Detect GNU sed/gsed shell execution (`e` / `s///e` / unreadable or same-command-modified `-f`) so piped/scripted sed cannot evade owner never-run rules.
+    if (!astUnread) {
+      const homeDir = process.env['HOME']?.trim() || homedir();
+      astUnread = inspectSedProgramsForShellExec(walkedByCwd, homeDir, workspaceRoot);
+    }
+    if (astUnread || cmdCandidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c))) {
+      return `Blocked by never-run safety rail: opaque dynamic shell evaluation/pipe cannot be verified against owner never-run rules${astUnread ? ` (${astUnread})` : ''}.`;
+    }
+  }
+  return undefined;
+}
+
+export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: PolicyRequest): Promise<PolicyDecision> {
+  // Enforce OS-native ManagedPolicy ceilings BEFORE any mode-based fast-paths (e.g. YOLO or Just-Vibes).
+  const effectiveMode = applyManagedPolicyToPermissionMode(rawReq.mode, ctx.managedPolicy);
+  const req: PolicyRequest = effectiveMode !== rawReq.mode ? { ...rawReq, mode: effectiveMode } : rawReq;
+
+  // 0. Non-overridable capability & boundary guards (enforced unconditionally EVEN IN YOLO MODE):
+  // 0a. MODEL_NEVER: owner-only/self-escalation operations blocked across all modes
+  if (isModelNeverCapability(req.toolName, req.rawInput)) {
+    return {
+      action: 'deny',
+      reason: `Blocked by MODEL_NEVER policy: "${req.toolName}" requires direct owner action.`,
+      decidedBy: 'rule',
+    };
+  }
+
+  // 0b. Unverifiable command input: fail closed unconditionally
+  if (req.rawCommandUnverifiable) {
+    return {
+      action: 'deny',
+      reason: `Blocked unverifiable command input: ${req.rawCommandUnverifiable}`,
+      decidedBy: 'rule',
+    };
+  }
+
+  // Collect ALL command strings up front (`req.command` + polymorphic `req.rawInput` / `metadata` fields).
+  // Any action carrying a shell command cannot fast-path as `riskClass: 'read'` — promote to `'exec'` so
+  // non-owner, exposure, Plan, Ask, and Jev rails inspect all commands uniformly.
+  const allRawCommands = [
+    ...(req.command ? [req.command] : []),
+    ...extractCommandCandidatesFromRawInput(req.rawInput, req.command),
+  ];
+  const hasShellCommands = allRawCommands.length > 0;
+  const hasUnrecoverableFileOps = Boolean(detectUnrecoverableFileOps(req.rawInput));
+  const effectiveRiskClass: RiskClass =
+    req.riskClass === 'read' && hasShellCommands
+      ? 'exec'
+      : req.riskClass === 'read' && hasUnrecoverableFileOps
+        ? 'write'
+        : req.riskClass;
+
+  // 0b2. Managed policy OS containment requirement: fail closed unless `req.sandboxed === true`
+  if (
+    ctx.managedPolicy?.limits?.requireOsContainment === true
+    && (effectiveRiskClass === 'exec' || hasShellCommands)
+    && req.sandboxed !== true
+  ) {
+    return {
+      action: 'deny',
+      reason: `Managed policy (${ctx.managedPolicy.organization}) requires OS sandbox containment for execution; unsandboxed execution is blocked.`,
+      decidedBy: 'rule',
+    };
+  }
+
+  // 0c. Non-owner turn input boundary: non-owner sessions stay strictly read-only in EVERY mode (even yolo)
+  if (req.turnInputParty?.party === 'other' && effectiveRiskClass !== 'read') {
+    const who = req.turnInputParty.who ? ` (${req.turnInputParty.who})` : '';
+    return {
+      action: 'deny',
+      reason: `Non-owner session${who} is restricted to read-only operations; blocked ${req.toolName} (${effectiveRiskClass}).`,
+      decidedBy: 'rule',
+    };
+  }
+
+  // 0d. Owner & built-in NEVER-RUN hard-deny rail: enforced unconditionally EVEN IN YOLO MODE.
+  // Inspect BOTH `req.command` AND all command-bearing fields in `req.rawInput` (`command`, `cmd`, `script`, `commands`)
+  // across BOTH `req.workspaceRoot` AND every candidate working directory from `req.rawInput`.
+  const { dirs: candidateCwds } = resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput);
+  const cmdCandidates: string[] = [];
+  for (const rawCmd of allRawCommands) {
+    const neverRunReason = checkNeverRunWithPatterns(ctx.customNeverRun, ctx.policyPackNeverRun, rawCmd, req.workspaceRoot, req.rawInput);
+    if (neverRunReason) {
+      return { action: 'deny', reason: neverRunReason, decidedBy: 'rule' };
+    }
+    for (const expanded of expandShellCommandCandidates(rawCmd, req.workspaceRoot, req.rawInput)) {
+      if (!cmdCandidates.includes(expanded)) cmdCandidates.push(expanded);
+    }
+  }
+
+  // 0b. Explicit remembered & policy-pack DENY rules MUST run BEFORE Step 0e (`reachesProductPastGate` -> `ask`)
+  //     so an explicit `deny` rule is never downgraded into a user-approvable `ask` (unless yolo).
+  if (req.mode !== 'yolo') {
+    const memDeny = ctx.matchMemory(req, 'deny', { cmdCandidates, candidateCwds });
+    if (memDeny) {
+      return { action: 'deny', reason: `Matched remembered ${memDeny.scope} deny rule for ${req.toolName}.`, decidedBy: 'memory' };
+    }
+    const packDeny = ctx.matchPolicyPackRules(req, 'deny', { cmdCandidates, candidateCwds });
+    if (packDeny) {
+      return {
+        action: 'deny',
+        reason: packDeny.reason || `Blocked by policy pack "${packDeny.packId}" deny rule for ${req.toolName}.`,
+        decidedBy: 'rule',
+      };
+    }
+  }
+
+  // 0e. Product-reach probe: actions touching GoodVibes binaries or ~/.goodvibes state are NEVER auto-approved (even in yolo or just-vibes).
+  //     Pass raw commands (never quote-stripped `cmdCandidates`) so `reachesProductPastGate`'s built-in AST walker preserves POSIX quoting boundaries.
+  const productReach = reachesProductPastGate({
+    toolName: req.toolName,
+    workspaceRoot: req.workspaceRoot,
+    command: req.command,
+    targetPaths: req.targetPaths,
+    rawInput: req.rawInput,
+    goodvibesHomes: req.goodvibesHomes,
+    ...(req.sandboxed !== undefined ? { sandboxed: req.sandboxed } : {}),
+  });
+  if (productReach.reachesProduct) {
+    const isNonOwner = req.turnInputParty?.party === 'other';
+    const mustDeny = req.mode === 'plan' || isNonOwner;
+    return {
+      action: mustDeny ? 'deny' : 'ask',
+      reason: isNonOwner
+        ? `Non-owner session cannot access GoodVibes internals: ${productReach.reason ?? 'Action reaches GoodVibes state.'}`
+        : `Product-reach guard: ${productReach.reason ?? 'Action reaches GoodVibes internals and requires explicit owner confirmation.'}`,
+      decidedBy: 'rule',
+      reachesProduct: true,
+      ...(!mustDeny ? { hardBoundary: true } : {}),
+    };
+  }
+
+  // 1. Destructive command rail (applies BEFORE Plan mode too; yolo may override non-catastrophic commands).
+  if (cmdCandidates.length > 0) {
+    for (const { test, label } of DESTRUCTIVE_COMMAND_PATTERNS) {
+      if (cmdCandidates.some((c) => test(c))) {
+        if (req.mode === 'yolo') {
+          return { action: 'allow', reason: `Allowed in YOLO mode (${label}).`, decidedBy: 'rule' };
+        }
+        if (req.mode === 'plan') {
+          return { action: 'deny', reason: `Requires confirmation: ${label}.`, decidedBy: 'rule' };
+        }
+        return { action: 'ask', reason: `Requires confirmation: ${label}.`, decidedBy: 'rule', hardBoundary: true };
+      }
+    }
+  }
+
+  const expandedTargetPaths = expandTargetPathsWithRealpath(req.workspaceRoot, req.targetPaths, req.rawInput);
+  const expandedCmdPaths = allRawCommands.length > 0
+    ? expandCommandPathsForSensitiveCheck(allRawCommands, req.workspaceRoot, req.rawInput)
+    : [];
+  const touchesSensitivePath =
+    expandedTargetPaths.some((p) => pathMatchesSensitivePattern(p))
+    || expandedCmdPaths.some((p) => pathMatchesSensitivePattern(p))
+    || cmdCandidates.some((c) => pathMatchesSensitivePattern(c));
+  if (touchesSensitivePath) {
+    if (req.turnInputParty?.party === 'other') {
+      return {
+        action: 'deny',
+        reason: 'Non-owner session cannot access sensitive credential or key files.',
+        decidedBy: 'rule',
+      };
+    }
+    if (req.mode !== 'yolo') {
+      if (req.mode === 'plan') {
+        return {
+          action: 'deny',
+          reason: 'Accessing a sensitive credential or key file requires approval.',
+          decidedBy: 'rule',
+        };
+      }
+      return {
+        action: 'ask',
+        reason: 'Accessing a sensitive credential or key file requires approval.',
+        decidedBy: 'rule',
+        hardBoundary: true,
+      };
+    }
+  }
+
+  // Inspect ALL extracted command strings (req.command + polymorphic rawInput fields) for read-only & memory fast-paths
+  const allCommandsReadOnly =
+    allRawCommands.length > 0 && allRawCommands.every((c) => isSafeReadOnlyShellCommand(c));
+  const hasSecondaryDifferingCommand =
+    allRawCommands.length > 1 && new Set(allRawCommands.map((c) => c.trim())).size > 1;
+
+  // 1b. Run-by-itself auto-execution file write rail (`main@0793f5bee:gate/run-by-itself.ts`):
+  //     writing shell startup files, git/husky hooks, direnv configs, MCP/hook configs, `.pth` site hooks,
+  //     cron/systemd/LaunchAgents units, or files on `$PATH` installs code that runs automatically outside the gate.
+  //     Enforced as a hardBoundary rail in `just-vibes`, `jev-decides`, and `ask` (and `deny` in `plan`);
+  //     read-only inspection of `~/.bashrc` stays unaffected.
+  if (
+    req.mode !== 'yolo'
+    && (effectiveRiskClass === 'write' || effectiveRiskClass === 'exec' || effectiveRiskClass === 'admin' || hasShellCommands)
+  ) {
+    const runByItselfTarget = detectRunByItselfMutation(
+      req,
+      effectiveRiskClass,
+      allRawCommands,
+      candidateCwds,
+      allCommandsReadOnly,
+    );
+    if (runByItselfTarget) {
+      if (req.mode === 'plan') {
+        return {
+          action: 'deny',
+          reason: `Modifying auto-execution file "${runByItselfTarget}" is blocked in Plan mode.`,
+          decidedBy: 'rule',
+        };
+      }
+      return {
+        action: 'ask',
+        reason: `Modifying auto-execution file "${runByItselfTarget}" installs code that runs automatically outside the gate; confirm with owner.`,
+        decidedBy: 'rule',
+        hardBoundary: true,
+      };
+    }
+  }
+
+  // 1c. Opaque working directory rail: commands with relative targets or relative redirects after
+  //     dynamic/conditional `cd` must require confirmation in all non-YOLO modes (and deny in Plan).
+  if (req.mode !== 'yolo' && allRawCommands.length > 0) {
+    for (const rawCmd of allRawCommands) {
+      for (const cwd of candidateCwds) {
+        const walked = walkShellCommand(rawCmd, { cwd, readScripts: true });
+        const opaqueReason = findOpaqueCwdRelativeReason(walked.programs);
+        if (opaqueReason) {
+          if (req.mode === 'plan') {
+            return {
+              action: 'deny',
+              reason: `Blocked in Plan mode: ${opaqueReason}.`,
+              decidedBy: 'rule',
+            };
+          }
+          return {
+            action: 'ask',
+            reason: `Confirm ${opaqueReason}.`,
+            decidedBy: 'rule',
+            hardBoundary: true,
+          };
+        }
+      }
+    }
+  }
+
+  // 2. Plan mode strictly permits safe read-only operations (while still honoring policy-pack `ask` rules).
+  if (req.mode === 'plan') {
+    const canAllowRead =
+      (effectiveRiskClass === 'read' && !detectUnrecoverableFileOps(req.rawInput))
+      || (effectiveRiskClass === 'exec' && allCommandsReadOnly);
+    if (canAllowRead) {
+      const planPackAsk = ctx.matchPolicyPackRules(req, 'ask', { cmdCandidates, candidateCwds });
+      if (planPackAsk) {
+        return {
+          action: 'ask',
+          reason: planPackAsk.reason || `Policy pack "${planPackAsk.packId}" requires confirmation for ${req.toolName}.`,
+          decidedBy: 'rule',
+          hardBoundary: true,
+        };
+      }
+      return {
+        action: 'allow',
+        reason: effectiveRiskClass === 'read'
+          ? 'Read-only operation allowed in Plan mode.'
+          : 'Read-only inspection command allowed in Plan mode.',
+        decidedBy: 'rule',
+      };
+    }
+    return { action: 'deny', reason: `Tool "${req.toolName}" (${effectiveRiskClass}) is blocked in Plan mode.`, decidedBy: 'rule' };
+  }
+
+  // 2b. Exposure tightening & semantic per-field content-taint boundary:
+  // A session that read untrusted outside content (web fetch, inbound email, MCP tool output)
+  // requires confirmation on write/exec/network/admin UNLESS per-field `outgoingFields` are
+  // supplied and verified clean (either by a valid single-use payload-bound `ownerApproval` or
+  // by `findContentTaint` proving zero derivation from retained untrusted sources).
+  if (
+    req.mode !== 'yolo'
+    && ctx.exposure.isExposed(req.sessionId)
+    && (effectiveRiskClass === 'write' || effectiveRiskClass === 'exec' || effectiveRiskClass === 'network' || effectiveRiskClass === 'admin')
+  ) {
+    const exposures = ctx.exposure.get(req.sessionId);
+    // Every recorded untrusted exposure MUST have retained text in `taintLedger` AND neither
+    // `exposure` nor `taintLedger` may have dropped/truncated evidence for this session.
+    const allExposuresCovered =
+      !ctx.exposure.isIncomplete(req.sessionId)
+      && !ctx.taintLedger.isIncomplete(req.sessionId)
+      && ctx.taintLedger.hasSources(req.sessionId)
+      && exposures.every((e) => ctx.taintLedger.hasOrigin(req.sessionId, e.surface, e.origin));
+    const hasNonEmptyOutgoingField =
+      req.outgoingFields !== undefined
+      && Object.values(req.outgoingFields).some((v) => typeof v === 'string' && v.trim().length > 0);
+    if (hasNonEmptyOutgoingField && allExposuresCovered && allRawCommands.length === 0) {
+      try {
+        const concreteFields: Record<string, string> = {};
+        for (const [k, v] of Object.entries(req.outgoingFields)) {
+          if (typeof v === 'string') concreteFields[k] = v;
+        }
+        const explicitApprovalCheck = req.ownerApproval
+          ? checkOwnerApproval(req.ownerApproval, {
+              action: req.toolName,
+              sessionId: req.sessionId,
+              fields: concreteFields,
+            })
+          : { ok: false as const, reason: '' };
+        const storedApprovalMatched = !explicitApprovalCheck.ok
+          && ctx.consumeMatchingOwnerApproval({
+            action: req.toolName,
+            sessionId: req.sessionId,
+            fields: concreteFields,
+          }) !== undefined;
+        const approvalOk = explicitApprovalCheck.ok || storedApprovalMatched;
+        if (!approvalOk) {
+          const findings = await findContentTaint(
+            req.outgoingFields,
+            ctx.taintLedger.getSources(req.sessionId),
+            {
+              port: ctx.taintPort,
+              signal: req.signal,
+              exactMatchFields: req.exactMatchFields ?? exactMatchFieldsForOutgoing(req.outgoingFields),
+              replyToEnvelopeSenders: req.replyToEnvelopeSenders,
+              stripQuotedFields: req.stripQuotedFields,
+              ownerAddresses: req.ownerAddresses,
+            },
+          );
+          if (findings.length > 0) {
+            return {
+              action: 'ask',
+              reason: `Untrusted content taint detected on ${req.toolName}: ${describeContentTaint(findings)}.`,
+              decidedBy: 'rule',
+              hardBoundary: true,
+              taintFindings: findings,
+            };
+          }
+        }
+      } catch {
+        // Fail closed on abort, oversize payload, or error during taint verification.
+        return {
+          action: 'ask',
+          reason: `Untrusted content taint verification aborted or failed for ${req.toolName}; confirm with owner.`,
+          decidedBy: 'rule',
+          hardBoundary: true,
+        };
+      }
+      // Per-field taint check proved this outward action is clean (not derived from untrusted text) -> proceed!
+    } else {
+      const origins = exposures.map((e) => `${e.surface}:${e.origin}`).join(', ');
+      let recipientDetail = '';
+      if (allRawCommands.length > 0) {
+        const targets: string[] = [];
+        for (const rawCmd of allRawCommands) {
+          const inspected = inspectShellSendRecipients(rawCmd, req.workspaceRoot);
+          for (const r of inspected.recipients) targets.push(`${r.kind}:${r.target}`);
+          if (inspected.unreadReasons.length > 0) targets.push(`unread:${inspected.unreadReasons[0]}`);
+        }
+        if (targets.length > 0) {
+          recipientDetail = ` [outward targets: ${[...new Set(targets)].slice(0, 4).join(', ')}]`;
+        }
+      }
+      return {
+        action: 'ask',
+        reason: `This conversation read untrusted external content (${origins}); confirm ${req.toolName}${recipientDetail}.`,
+        decidedBy: 'rule',
+        hardBoundary: true,
+      };
+    }
+  }
+
+  // 3. YOLO mode allows everything that passed hard-deny & product-reach rails.
+  if (req.mode === 'yolo') {
+    return { action: 'allow', reason: 'Allowed in YOLO mode.', decidedBy: 'rule' };
+  }
+
+  // 3b. Deterministic hard-boundary rails hoisted to ALL non-YOLO modes (`just-vibes`, `ask`, `jev-decides`):
+  //     security monotonicity requires `ask`/`jev-decides` (and remembered allow rules) to NEVER be looser than `just-vibes`.
+  if (effectiveRiskClass === 'admin') {
+    return { action: 'ask', reason: 'Admin action requires confirmation.', decidedBy: 'rule', hardBoundary: true };
+  }
+  const unrecoverableFileOp = detectUnrecoverableFileOps(req.rawInput);
+  if (unrecoverableFileOp) {
+    return {
+      action: 'ask',
+      reason: `Confirm ${unrecoverableFileOp} (unrecoverable deletion rail).`,
+      decidedBy: 'rule',
+      hardBoundary: true,
+    };
+  }
+  if (allRawCommands.length > 0) {
+    for (const rawCmd of allRawCommands) {
+      for (const cwd of candidateCwds) {
+        const walked = walkShellCommand(rawCmd, { cwd, readScripts: true });
+        const unrecoverable = detectUnrecoverableDeletion(walked.programs, walked.assignments);
+        if (unrecoverable) {
+          return {
+            action: 'ask',
+            reason: `Confirm ${unrecoverable} (unrecoverable deletion rail).`,
+            decidedBy: 'rule',
+            hardBoundary: true,
+          };
+        }
+        const catastrophicSysOp = hasCatastrophicSystemOpInPrograms(walked.programs, cwd, walked.assignments);
+        if (catastrophicSysOp) {
+          return {
+            action: 'ask',
+            reason: `Confirm ${catastrophicSysOp}.`,
+            decidedBy: 'rule',
+            hardBoundary: true,
+          };
+        }
+        if (walked.tooDeep || walked.scriptTooLarge || walked.unreadReasons.length > 0) {
+          const detail = walked.tooDeep
+            ? 'command nested too deeply to inspect'
+            : walked.scriptTooLarge
+              ? 'referenced script exceeds inspection size limit'
+              : walked.unreadReasons[0]!;
+          return {
+            action: 'ask',
+            reason: `Confirm uninspectable command (${detail}).`,
+            decidedBy: 'rule',
+            hardBoundary: true,
+          };
+        }
+      }
+    }
+  }
+
+  // 3b2. Volatile policy-pack ASK rules enforce explicit confirmation even in Just-Vibes mode.
+  const packAsk = ctx.matchPolicyPackRules(req, 'ask', { cmdCandidates, candidateCwds });
+  if (packAsk) {
+    return {
+      action: 'ask',
+      reason: packAsk.reason || `Policy pack "${packAsk.packId}" requires confirmation for ${req.toolName}.`,
+      decidedBy: 'rule',
+      hardBoundary: true,
+    };
+  }
+
+  // 3c. Just-Vibes mode allows remaining workspace actions.
+  if (req.mode === 'just-vibes') {
+    return { action: 'allow', reason: 'Workspace action allowed in Just vibes mode.', decidedBy: 'rule' };
+  }
+
+  // 4. Read-only tools are always low-risk when not touching sensitive paths.
+  if (effectiveRiskClass === 'read') {
+    return { action: 'allow', reason: 'Safe read-only workspace operation.', decidedBy: 'rule' };
+  }
+
+  // 5. Remembered user approval rules (never allow-fast-path when polymorphic rawInput carries a differing secondary command)
+  const mem = ctx.matchMemory(req, undefined, { cmdCandidates, candidateCwds });
+  if (mem && (mem.action === 'deny' || !hasSecondaryDifferingCommand)) {
+    return { action: mem.action, reason: `Matched remembered ${mem.scope} decision for ${req.toolName}.`, decidedBy: 'memory' };
+  }
+  if (!hasSecondaryDifferingCommand) {
+    const packAllow = ctx.matchPolicyPackRules(req, 'allow', { cmdCandidates, candidateCwds });
+    if (packAllow) {
+      return {
+        action: 'allow',
+        reason: packAllow.reason || `Matched trusted policy pack "${packAllow.packId}" allow rule for ${req.toolName}.`,
+        decidedBy: 'rule',
+      };
+    }
+  }
+
+  // 6. Ask mode asks the user directly.
+  if (req.mode === 'ask') {
+    return { action: 'ask', reason: `Confirm ${req.toolName} (${effectiveRiskClass}).`, decidedBy: 'rule' };
+  }
+
+  // 7. Jev decides mode: safe read-only shell commands pass fast, otherwise consult semantic JevEvaluator (fail-ask).
+  if (effectiveRiskClass === 'exec' && allCommandsReadOnly) {
+    return { action: 'allow', reason: 'Read-only inspection command approved by Jev fast-path.', decidedBy: 'rule' };
+  }
+
+  if (ctx.jev) {
+    const normalizedCommand = allRawCommands.length > 0
+      ? [...new Set(allRawCommands.map((c) => c.trim()))].join(' ; ')
+      : req.command;
+    const allowCacheEligible = effectiveRiskClass !== 'exec' && !hasShellCommands;
+    let cacheKey: string | undefined;
+    if (allowCacheEligible) {
+      try {
+        const candidateKey = JSON.stringify([
+          req.sessionId,
+          ctx.exposure.getRevision(req.sessionId),
+          ctx.taintLedger.getRevision(req.sessionId),
+          req.mode,
+          req.workspaceRoot,
+          req.toolName,
+          effectiveRiskClass,
+          req.battery ?? '',
+          normalizedCommand ?? '',
+          expandedTargetPaths,
+          req.summary,
+          req.rawInput ?? null,
+          req.outgoingFields ?? null,
+          req.exactMatchFields ?? null,
+          req.ownerAddresses ?? null,
+          req.replyToEnvelopeSenders ?? null,
+        ]);
+        if (candidateKey.length <= 8_192) {
+          cacheKey = candidateKey;
+        }
+      } catch {
+        cacheKey = undefined;
+      }
+    }
+    const now = Date.now();
+    const cached = cacheKey ? ctx.semanticAllowCache.get(cacheKey) : undefined;
+    if (cached && cached.expiresAt > now) {
+      return { ...cached.decision, cached: true };
+    }
+    if (cached && cacheKey) {
+      ctx.semanticAllowCache.delete(cacheKey);
+    }
+
+    try {
+      const res = await ctx.jev.evaluate({
+        ...req,
+        riskClass: effectiveRiskClass,
+        ...(normalizedCommand !== undefined ? { command: normalizedCommand } : {}),
+      });
+      if (
+        !res
+        || typeof res !== 'object'
+        || (res.verdict !== 'allow' && res.verdict !== 'deny' && res.verdict !== 'ask')
+        || typeof res.reason !== 'string'
+      ) {
+        return {
+          action: 'ask',
+          reason: 'Decision model evaluator returned a malformed verdict; falling back to low autonomy (owner confirmation).',
+          decidedBy: 'jev',
+          hardBoundary: true,
+          fallbackAutonomyLevel: 'low',
+          modelUnavailableReason: 'malformed-response',
+        };
+      }
+      const decision: PolicyDecision = res.verdict === 'ask'
+        ? {
+            action: 'ask',
+            reason: res.reason,
+            decidedBy: 'jev',
+            ...(res.decisionId !== undefined ? { decisionId: res.decisionId } : {}),
+            ...(res.hardBoundary || res.fallbackAutonomyLevel === 'low' ? { hardBoundary: true } : {}),
+            ...(res.fallbackAutonomyLevel !== undefined ? { fallbackAutonomyLevel: res.fallbackAutonomyLevel } : {}),
+            ...(res.modelUnavailableReason !== undefined ? { modelUnavailableReason: res.modelUnavailableReason } : {}),
+            ...(res.isolateNetwork !== undefined ? { isolateNetwork: res.isolateNetwork } : {}),
+          }
+        : res.verdict === 'allow'
+          ? {
+              action: 'allow',
+              reason: res.reason,
+              decidedBy: 'jev',
+              ...(res.decisionId !== undefined ? { decisionId: res.decisionId } : {}),
+              ...(res.isolateNetwork !== undefined ? { isolateNetwork: res.isolateNetwork } : {}),
+            }
+          : {
+              action: 'deny',
+              reason: res.reason,
+              decidedBy: 'jev',
+              ...(res.decisionId !== undefined ? { decisionId: res.decisionId } : {}),
+            };
+      if (decision.action === 'allow' && cacheKey) {
+        if (ctx.semanticAllowCache.size >= SEMANTIC_CACHE_MAX) {
+          const oldestKey = ctx.semanticAllowCache.keys().next().value;
+          if (oldestKey !== undefined) ctx.semanticAllowCache.delete(oldestKey);
+        }
+        ctx.semanticAllowCache.set(cacheKey, {
+          decision,
+          expiresAt: now + SEMANTIC_CACHE_TTL_MS,
+        });
+      }
+      return decision;
+    } catch (err) {
+      const modelUnavailableReason = describeModelUnavailableReason(err);
+      return {
+        action: 'ask',
+        reason: `Decision model evaluator unavailable (${modelUnavailableReason}); falling back to low autonomy (owner confirmation).`,
+        decidedBy: 'jev',
+        hardBoundary: true,
+        fallbackAutonomyLevel: 'low',
+        modelUnavailableReason,
+      };
+    }
+  }
+
+  // Fail-safe when no System One model is configured: fall back cleanly to low autonomy (owner confirmation).
+  return {
+    action: 'ask',
+    reason: `No decision model is configured; falling back to low autonomy — confirm ${req.toolName} (${effectiveRiskClass}).`,
+    decidedBy: 'jev',
+    hardBoundary: true,
+    fallbackAutonomyLevel: 'low',
+    modelUnavailableReason: 'unconfigured',
+  };
+}

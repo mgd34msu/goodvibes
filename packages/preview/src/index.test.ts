@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { parseCrossPlatformListeners, parseProcNetTcpListeners, PreviewRegistry } from './index.ts';
+import type { ModuleContext, PreviewTargetRecord, RiskClass, RpcMethodRegistration, SessionEvent } from '@goodvibes/contracts';
+import { createPreviewModule, parseCrossPlatformListeners, parseProcNetTcpListeners, PreviewRegistry } from './index.ts';
 
 describe('preview', () => {
   test('parses loopback IPv4, IPv6, and dual-stack ::ffff:127.0.0.1 TCP_LISTEN sockets', () => {
@@ -88,5 +89,174 @@ describe('preview', () => {
       allowedPorts: [9999],
     });
     expect(second.map((t) => t.port).sort((a, b) => a - b)).toEqual([3000, 9999]);
+  });
+});
+
+interface PreviewRpcRunner {
+  readonly riskClass: RiskClass;
+  readonly invoke: (rawParams?: unknown) => Promise<unknown>;
+}
+
+function mountPreviewModule(registry: PreviewRegistry): Map<string, PreviewRpcRunner> {
+  const rpcs = new Map<string, PreviewRpcRunner>();
+  const ctx: ModuleContext = {
+    registerRpc: <TInput, TOutput>(reg: RpcMethodRegistration<TInput, TOutput>) => {
+      rpcs.set(reg.method, {
+        riskClass: reg.riskClass,
+        invoke: async (rawParams) => {
+          const parsed = reg.inputSchema.parse(rawParams);
+          return reg.handler(parsed);
+        },
+      });
+    },
+    publishEvent: (event: SessionEvent, sessionId?: string) => ({
+      seq: 0,
+      eventId: 'evt_test',
+      ts: Date.now(),
+      event,
+      ...(sessionId ? { sessionId } : {}),
+    }),
+  };
+  const mod = createPreviewModule(registry);
+  void mod.setup(ctx);
+  return rpcs;
+}
+
+describe('createPreviewModule RPC surface', () => {
+  test('preview.list, preview.register, and preview.remove handle full lifecycle, upsert, events, and validation', async () => {
+    const emitted: SessionEvent[] = [];
+    const registry = new PreviewRegistry(
+      (ev) => {
+        emitted.push(ev);
+      },
+      {
+        maxTargets: 2,
+        daemonServedPort: 4141,
+        dnsLookupFn: async (hostname) => {
+          if (hostname === 'localhost') return [{ address: '127.0.0.1' }];
+          return [{ address: '127.0.0.1' }];
+        },
+      },
+    );
+    const rpcs = mountPreviewModule(registry);
+
+    expect(rpcs.get('preview.list')?.riskClass).toBe('read');
+    expect(rpcs.get('preview.register')?.riskClass).toBe('write');
+    expect(rpcs.get('preview.remove')?.riskClass).toBe('write');
+    expect(rpcs.get('preview.scan')?.riskClass).toBe('write');
+
+    // 1. preview.list starts empty (accepts undefined or {})
+    expect(await rpcs.get('preview.list')!.invoke(undefined)).toEqual({ targets: [] });
+    expect(await rpcs.get('preview.list')!.invoke({})).toEqual({ targets: [] });
+
+    // 2. preview.register registers IPv4 loopback, localhost (DNS-verified), and IPv6 loopback
+    const reg1 = (await rpcs.get('preview.register')!.invoke({
+      projectId: 'proj-alpha',
+      url: 'http://127.0.0.1:5173/app',
+      port: 5173,
+      title: 'Web App',
+    })) as PreviewTargetRecord;
+    expect(reg1.id).toMatch(/^prev_/);
+    expect(reg1.projectId).toBe('proj-alpha');
+    expect(reg1.port).toBe(5173);
+    expect(reg1.title).toBe('Web App');
+    expect(reg1.alive).toBe(true);
+    expect(emitted.length).toBe(1);
+
+    // Upserting same host+port updates existing record in place without increasing count
+    const reg1Updated = (await rpcs.get('preview.register')!.invoke({
+      url: 'http://127.0.0.1:5173/dashboard',
+      port: 5173,
+      title: 'Web App Updated',
+    })) as PreviewTargetRecord;
+    expect(reg1Updated.id).toBe(reg1.id);
+    expect(reg1Updated.title).toBe('Web App Updated');
+    expect(reg1Updated.projectId).toBe('proj-alpha');
+
+    const reg2 = (await rpcs.get('preview.register')!.invoke({
+      url: 'http://localhost:3000',
+      port: 3000,
+      title: 'API Docs',
+    })) as PreviewTargetRecord;
+    expect(reg2.port).toBe(3000);
+    expect(reg2.projectId).toBe('default');
+
+    // preview.list reflects both active targets
+    const listed = (await rpcs.get('preview.list')!.invoke({})) as { targets: PreviewTargetRecord[] };
+    expect(listed.targets.map((t) => t.id).sort()).toEqual([reg1.id, reg2.id].sort());
+
+    // Cap enforcement via preview.register
+    await expect(
+      rpcs.get('preview.register')!.invoke({
+        url: 'http://[::1]:4173',
+        port: 4173,
+        title: 'Overflow',
+      }),
+    ).rejects.toThrow(/Maximum preview targets/i);
+
+    // 3. preview.remove removes existing target and handles missing ID cleanly
+    const removedMissing = (await rpcs.get('preview.remove')!.invoke({ id: 'prev_nonexistent' })) as {
+      removed: boolean;
+      targets: PreviewTargetRecord[];
+    };
+    expect(removedMissing.removed).toBe(false);
+    expect(removedMissing.targets.length).toBe(2);
+
+    const removedFirst = (await rpcs.get('preview.remove')!.invoke({ id: reg1.id })) as {
+      removed: boolean;
+      targets: PreviewTargetRecord[];
+    };
+    expect(removedFirst.removed).toBe(true);
+    expect(removedFirst.targets.map((t) => t.id)).toEqual([reg2.id]);
+
+    // After removing one slot, IPv6 loopback registration succeeds
+    const regV6 = (await rpcs.get('preview.register')!.invoke({
+      url: 'http://[::1]:4173',
+      port: 4173,
+      title: 'IPv6 Preview',
+    })) as PreviewTargetRecord;
+    expect(regV6.port).toBe(4173);
+
+    const afterList = (await rpcs.get('preview.list')!.invoke({})) as { targets: PreviewTargetRecord[] };
+    expect(afterList.targets.map((t) => t.port).sort((a, b) => a - b)).toEqual([3000, 4173]);
+
+    // 4. Schema & security validation errors
+    await expect(rpcs.get('preview.remove')!.invoke({ id: '' })).rejects.toThrow();
+    await expect(
+      rpcs.get('preview.register')!.invoke({ url: 'not-a-url', port: 3000, title: 'Bad' }),
+    ).rejects.toThrow();
+    await expect(
+      rpcs.get('preview.register')!.invoke({ url: 'http://127.0.0.1:4141', port: 4141, title: 'Self port' }),
+    ).rejects.toThrow(/daemon's own port/i);
+    await expect(
+      rpcs.get('preview.register')!.invoke({ url: 'https://example.com:443', port: 443, title: 'Remote' }),
+    ).rejects.toThrow(/local loopback host/i);
+    await expect(
+      rpcs.get('preview.register')!.invoke({ url: 'http://169.254.169.254:80', port: 80, title: 'IMDS' }),
+    ).rejects.toThrow(/metadata/i);
+    await expect(
+      rpcs.get('preview.register')!.invoke({ url: 'http://127.0.0.1:8080', port: 8081, title: 'Mismatch' }),
+    ).rejects.toThrow(/does not match/i);
+    await expect(
+      rpcs.get('preview.register')!.invoke({ url: 'http://127.0.0.1:8080', port: 8080, title: '   ' }),
+    ).rejects.toThrow();
+    await expect(
+      rpcs.get('preview.register')!.invoke({ url: 'http://127.0.0.1:8080', port: 0, title: 'Zero port' }),
+    ).rejects.toThrow();
+  });
+
+  test('preview.register rejects DNS rebinding when localhost resolves to a non-loopback IP', async () => {
+    const registry = new PreviewRegistry(undefined, {
+      dnsLookupFn: async () => [{ address: '93.184.216.34' }],
+    });
+    const rpcs = mountPreviewModule(registry);
+    await expect(
+      rpcs.get('preview.register')!.invoke({
+        url: 'http://localhost:5173',
+        port: 5173,
+        title: 'Rebound',
+      }),
+    ).rejects.toThrow(/non-loopback/i);
+    expect(await rpcs.get('preview.list')!.invoke({})).toEqual({ targets: [] });
   });
 });

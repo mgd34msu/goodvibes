@@ -1,0 +1,1194 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Dispatch,
+  type RefObject,
+  type SetStateAction,
+} from 'react';
+import {
+  GoodVibesClient,
+  MultiEnvironmentConnectionPool,
+  createInitialClientState,
+  parseRelayPairingPayload,
+  relayBase64UrlDecode,
+  type ClientRelayOptions,
+  type ClientRoute,
+  type ClientRuntimeState,
+  type EnvironmentMembershipNode,
+  type EnvironmentPoolRecord,
+  type ParsedRelayPairingPayload,
+} from '@goodvibes/client-runtime';
+import {
+  fetchClusterNodeRoutes,
+  type ClusterNodeRouteEntry,
+} from '../components/InfraView.tsx';
+import type { PluginPromptItem } from '../components/Overlays.tsx';
+import {
+  bootstrapLocalLoopbackSessionDetailed,
+  clearLocalReauthReloadGuard,
+  defaultSameOriginWsUrl,
+  discoverLocalDaemon,
+  isLoopbackBrowserOrigin,
+  isTauriDesktop,
+  parseSafeDaemonUrl,
+  resolveDaemonConnection,
+  triggerGuardedLocalReauthReload,
+  validateDaemonWsUrl,
+  type ResolvedDaemonConnection,
+} from '../lib/desktop-bridge.ts';
+import {
+  attachDaemonDispatch,
+  getSharedPhoneNodeExecutor,
+  loadPhoneNodeIdentity,
+  resolvePhoneNodeHostScope,
+  type PhoneNodeExecutor,
+} from '../lib/phone-node.ts';
+import {
+  getPushOwnerScope,
+  isPushOwnedByClient,
+  reconcilePushSubscriptionOnOpen,
+  resolvePushHostScope,
+} from '../lib/push-client.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
+import {
+  safeGetSessionStorage,
+  safeRemoveSessionStorage,
+  safeSetSessionStorage,
+} from '../lib/safe-browser.ts';
+import {
+  clearCachedStepUpWsTickets,
+  createStepUpAwareClientProxy,
+  createStepUpAwareFetch,
+  type StepUpAssertionPayload,
+  type StepUpChallengeContext,
+} from '../lib/step-up-rpc.ts';
+import { clearPersistedTurnFailures } from '../lib/turn-failure.ts';
+import { performSignOutReset } from './SignedOutGate.tsx';
+import {
+  buildClientRoutes,
+  buildClusterMembershipNodes,
+  isDefaultLocalDaemonTarget,
+  normalizeHttpBaseUrl,
+  resolveClusterPeerEnvironmentId,
+} from './routes-and-cluster.ts';
+
+export interface PendingPairInfo {
+  readonly code: string;
+  readonly daemonUrl?: string;
+  readonly crossOriginWarning?: boolean;
+}
+
+export interface UseClientPoolParams {
+  readonly rawClientRef: RefObject<GoodVibesClient | null>;
+  readonly clientRef: RefObject<GoodVibesClient | null>;
+  readonly activeEnvIdRef: RefObject<string>;
+  readonly hostEpochRef: RefObject<number>;
+  readonly activeClientState: GoodVibesClient | null;
+  readonly setActiveClientState: Dispatch<SetStateAction<GoodVibesClient | null>>;
+  readonly activeEnvId: string;
+  readonly setActiveEnvId: Dispatch<SetStateAction<string>>;
+  readonly setHostEpoch: Dispatch<SetStateAction<number>>;
+  readonly recentlyCreatedSessionRef: RefObject<{ readonly id: string; readonly hostEpoch: number } | null>;
+  readonly prevApprovalsRef: RefObject<number>;
+  readonly initialPairPendingRef: RefObject<boolean>;
+  readonly pendingPair: PendingPairInfo | null;
+  readonly setPendingPair: Dispatch<SetStateAction<PendingPairInfo | null>>;
+  readonly setBlockedExternalNotice: Dispatch<SetStateAction<ResolvedDaemonConnection['blockedExternalWs']>>;
+  readonly setPluginPromptQueue: Dispatch<SetStateAction<readonly PluginPromptItem[]>>;
+  readonly requestGlobalStepUpAssertion: (
+    ctx: StepUpChallengeContext,
+  ) => Promise<StepUpAssertionPayload | null | undefined>;
+  readonly cancelAllGlobalStepUps: () => void;
+  readonly notify: (message: string, tone?: 'info' | 'success' | 'error') => void;
+  readonly onConnectResetUi: (opts: {
+    readonly isInitialBootstrapConnect: boolean;
+    readonly nextEpoch: number;
+  }) => void;
+  readonly onReconnectResetUi: () => void;
+  readonly onSwitchEnvironmentResetUi: () => void;
+  readonly onSignOutResetUi: () => void;
+}
+
+export interface UseClientPoolResult {
+  readonly state: ClientRuntimeState;
+  readonly poolEnvironments: readonly EnvironmentPoolRecord[];
+  readonly poolRef: RefObject<MultiEnvironmentConnectionPool | null>;
+  readonly signedOut: boolean;
+  readonly activePhoneExecutor: PhoneNodeExecutor;
+  readonly syncClusterRoutesToPool: (routes: readonly ClusterNodeRouteEntry[]) => void;
+  readonly handleReconnect: (wsUrl: string, token: string) => void;
+  readonly handleReconnectRelay: (
+    relay: ParsedRelayPairingPayload,
+    token: string,
+    opts?: {
+      readonly environmentId?: string | undefined;
+      readonly routeId?: string | undefined;
+      readonly label?: string | undefined;
+    },
+  ) => void;
+  readonly handleSwitchPoolEnvironment: (envId: string) => void;
+  readonly handleConnectClusterRoute: (route: ClusterNodeRouteEntry) => void;
+  readonly handleDisconnectPoolEnvironment: (envId: string) => void;
+  readonly handleSignOut: () => void;
+}
+
+export function useClientPool(params: UseClientPoolParams): UseClientPoolResult {
+  const {
+    rawClientRef,
+    clientRef,
+    activeEnvIdRef,
+    hostEpochRef,
+    activeClientState,
+    setActiveClientState,
+    activeEnvId,
+    setActiveEnvId,
+    setHostEpoch,
+    recentlyCreatedSessionRef,
+    prevApprovalsRef,
+    initialPairPendingRef,
+    pendingPair,
+    setPendingPair,
+    setBlockedExternalNotice,
+    setPluginPromptQueue,
+    requestGlobalStepUpAssertion,
+    cancelAllGlobalStepUps,
+    notify,
+    onConnectResetUi,
+    onReconnectResetUi,
+    onSwitchEnvironmentResetUi,
+    onSignOutResetUi,
+  } = params;
+
+  const activeConnectionTargetRef = useRef<{
+    readonly envId: string;
+    readonly wsUrl: string;
+    readonly token: string | undefined;
+  } | null>(null);
+  const poolRef = useRef<MultiEnvironmentConnectionPool | null>(null);
+  const poolUnsubRef = useRef<(() => void) | null>(null);
+  const clientUnsubRef = useRef<(() => void) | null>(null);
+  const phoneDispatchDetachRef = useRef<(() => void) | null>(null);
+  const manualRemoteOverrideRef = useRef<boolean>(false);
+  // Track explicit manual bearer-token logins per environment ID so multi-host reconnects
+  // never clobber 'default' loopback auth isolation (M6).
+  const manualExplicitTokenRef = useRef<Set<string>>(new Set());
+  const setManualExplicitTokenForEnv = (envId: string, hasExplicitToken: boolean): void => {
+    if (hasExplicitToken) manualExplicitTokenRef.current.add(envId);
+    else manualExplicitTokenRef.current.delete(envId);
+  };
+  const reconciledPushRef = useRef<boolean>(false);
+  const lastLocalReauthAttemptRef = useRef<number>(0);
+  const signedOutRef = useRef<boolean>(false);
+  const initialBootstrapAbortRef = useRef<AbortController | null>(null);
+
+  const [state, setState] = useState<ClientRuntimeState>(createInitialClientState);
+  const [poolEnvironments, setPoolEnvironments] = useState<readonly EnvironmentPoolRecord[]>([]);
+  const [discoveryPending, setDiscoveryPending] = useState(false);
+  const [signedOut, setSignedOut] = useState(false);
+  const [phoneNodeVersion, setPhoneNodeVersion] = useState(0);
+
+  const activePhoneScope = resolvePhoneNodeHostScope(activeClientState);
+  const activePhoneExecutor = useMemo(
+    () => getSharedPhoneNodeExecutor(activePhoneScope ?? activeClientState),
+    [activeClientState, activePhoneScope],
+  );
+
+  const disposePool = useCallback((): void => {
+    clearCachedStepUpWsTickets();
+    poolUnsubRef.current?.();
+    poolUnsubRef.current = null;
+    poolRef.current?.dispose();
+    poolRef.current = null;
+    setPoolEnvironments([]);
+  }, []);
+
+  const ensurePool = useCallback((): MultiEnvironmentConnectionPool => {
+    if (!poolRef.current || poolRef.current.isDisposed) {
+      poolUnsubRef.current?.();
+      const pool = new MultiEnvironmentConnectionPool({
+        defaultClientOptions: {
+          reconnect: true,
+          transport: 'auto',
+          compact: true,
+          fetchImpl: createStepUpAwareFetch(),
+        },
+      });
+      poolRef.current = pool;
+      poolUnsubRef.current = pool.subscribe((records) => {
+        if (poolRef.current === pool) {
+          setPoolEnvironments(records);
+        }
+      });
+      setPoolEnvironments(pool.listEnvironments());
+    }
+    return poolRef.current;
+  }, []);
+
+  const syncClusterRoutesToPool = useCallback((routes: readonly ClusterNodeRouteEntry[]): void => {
+    const pool = poolRef.current;
+    if (!pool || pool.isDisposed || routes.length === 0) return;
+    const rawNodes = buildClusterMembershipNodes(routes);
+    if (rawNodes.length === 0) return;
+    // Preserve already-bound active/existing routes for registered environments in the pool
+    // so background cluster membership refreshes never trigger spurious token wipes or
+    // disconnect/orphan active or authenticated standby host connections.
+    const existingByEnv = new Map(pool.listEnvironments().map((env) => [env.environmentId, env]));
+    const nodes: EnvironmentMembershipNode[] = rawNodes.map((node) => {
+      const existing = existingByEnv.get(node.environmentId);
+      if (!existing) return node;
+      const mergedRoutes: ClientRoute[] = [...node.routes];
+      const existingRoutesToKeep: readonly ClientRoute[] = existing.activeRoute
+        ? [existing.activeRoute, ...existing.routes]
+        : existing.routes;
+      for (const prevRoute of existingRoutesToKeep) {
+        if (
+          !mergedRoutes.some(
+            (r) =>
+              r.url === prevRoute.url
+              && r.kind === prevRoute.kind
+              && r.relay?.rendezvousId === prevRoute.relay?.rendezvousId,
+          )
+        ) {
+          mergedRoutes.push(prevRoute);
+        }
+      }
+      return {
+        ...node,
+        routes: mergedRoutes,
+      };
+    });
+    void pool.updateClusterMembership(nodes, { pruneMissing: false, autoConnect: false })
+      .then(() => {
+        if (poolRef.current === pool && !pool.isDisposed) {
+          setPoolEnvironments(pool.listEnvironments());
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const connectClient = useCallback((
+    wsUrl: string,
+    token?: string,
+    extraOpts?: {
+      readonly environmentId?: string | undefined;
+      readonly label?: string | undefined;
+      readonly routes?: readonly ClientRoute[] | undefined;
+      readonly relay?: ClientRelayOptions | undefined;
+      readonly clearToken?: boolean | undefined;
+      readonly clearRelay?: boolean | undefined;
+      readonly forceReset?: boolean | undefined;
+      readonly preserveColdStartConfirmDeny?: boolean | undefined;
+    },
+  ) => {
+    const isInitialBootstrapConnect =
+      rawClientRef.current === null && extraOpts?.preserveColdStartConfirmDeny === true;
+    if (!isInitialBootstrapConnect) {
+      initialBootstrapAbortRef.current?.abort();
+    }
+    signedOutRef.current = false;
+    recentlyCreatedSessionRef.current = null;
+    reconciledPushRef.current = false;
+    clearCachedStepUpWsTickets();
+    cancelAllGlobalStepUps();
+    phoneDispatchDetachRef.current?.();
+    phoneDispatchDetachRef.current = null;
+    clientUnsubRef.current?.();
+    clientUnsubRef.current = null;
+    const routes = buildClientRoutes(wsUrl, extraOpts?.routes);
+    const envId = extraOpts?.environmentId?.trim() || 'default';
+    const pool = ensurePool();
+    // Keep other registered environments alive in the pool when switching between cluster peers.
+    // Only evict/reset the SAME environment when explicitly requested (e.g. changing URL/token on reconnect or reauth).
+    if (extraOpts?.forceReset && pool.getClient(envId)) {
+      pool.removeEnvironment(envId);
+    }
+    const rawClient = pool.registerEnvironment({
+      environmentId: envId,
+      ...(extraOpts?.label ? { label: extraOpts.label } : {}),
+      routes,
+      powerState: 'online',
+      ...(token !== undefined
+        ? { token }
+        : (extraOpts?.forceReset || extraOpts?.clearToken)
+          ? { clearToken: true }
+          : {}),
+      ...(extraOpts?.relay !== undefined
+        ? { relay: extraOpts.relay }
+        : (extraOpts?.forceReset || extraOpts?.clearRelay)
+          ? { clearRelay: true }
+          : {}),
+    });
+    const client = createStepUpAwareClientProxy(rawClient, requestGlobalStepUpAssertion);
+    activeEnvIdRef.current = envId;
+    setActiveEnvId(envId);
+    hostEpochRef.current += 1;
+    const nextEpoch = hostEpochRef.current;
+    setHostEpoch(nextEpoch);
+    onConnectResetUi({ isInitialBootstrapConnect, nextEpoch });
+    rawClientRef.current = rawClient;
+    clientRef.current = client;
+    activeConnectionTargetRef.current = {
+      envId,
+      wsUrl: wsUrl.trim(),
+      token: rawClient.getAuthToken?.()?.trim() || (token?.trim() || undefined),
+    };
+    setActiveClientState(client);
+    setState(rawClient.getState());
+    clientUnsubRef.current = rawClient.subscribeState((next) => {
+      if (rawClientRef.current === rawClient) setState(next);
+    });
+    setPoolEnvironments(pool.listEnvironments());
+    if (rawClient.getState().connection === 'disconnected') {
+      void pool.connectEnvironment(envId).catch(() => {});
+    }
+  }, [
+    activeEnvIdRef,
+    cancelAllGlobalStepUps,
+    clientRef,
+    ensurePool,
+    hostEpochRef,
+    onConnectResetUi,
+    rawClientRef,
+    recentlyCreatedSessionRef,
+    requestGlobalStepUpAssertion,
+    setActiveClientState,
+    setActiveEnvId,
+    setHostEpoch,
+  ]);
+
+  // Initial daemon bootstrap on mount
+  useEffect(() => {
+    let active = true;
+    const abortCtrl = new AbortController();
+    initialBootstrapAbortRef.current = abortCtrl;
+    const startEpoch = hostEpochRef.current;
+    const isStaleBootstrap = (): boolean =>
+      !active
+      || abortCtrl.signal.aborted
+      || hostEpochRef.current !== startEpoch
+      || rawClientRef.current !== null
+      || clientRef.current !== null
+      || manualRemoteOverrideRef.current
+      || signedOutRef.current;
+
+    void resolveDaemonConnection({ signal: abortCtrl.signal }).then(async (cfg) => {
+      if (isStaleBootstrap()) return;
+      if (cfg.blockedExternalWs) {
+        setBlockedExternalNotice(cfg.blockedExternalWs);
+      }
+      setDiscoveryPending(Boolean(cfg.discoveryPending));
+      const initialValidated = validateDaemonWsUrl(cfg.wsUrl);
+      const isDefaultLocalTarget = initialValidated.ok && isDefaultLocalDaemonTarget(initialValidated);
+      const isPrimaryDefaultOrigin =
+        isDefaultLocalTarget
+        || (!isTauriDesktop() && initialValidated.ok && initialValidated.isSameOrigin)
+        || Boolean(cfg.discoveryPending);
+      if (!isTauriDesktop() && !cfg.token && !cfg.blockedExternalWs && !initialPairPendingRef.current && isLoopbackBrowserOrigin() && isDefaultLocalTarget) {
+        const boot = await bootstrapLocalLoopbackSessionDetailed({ signal: abortCtrl.signal });
+        if (isStaleBootstrap()) return;
+        if (boot.status === 'stale-nonce' && triggerGuardedLocalReauthReload()) {
+          return;
+        }
+      }
+      manualRemoteOverrideRef.current = !cfg.discoveryPending && !isDefaultLocalTarget;
+      const savedEnvId = safeGetSessionStorage('gv_env_id')?.trim();
+      const savedEnvLabel = safeGetSessionStorage('gv_env_label')?.trim();
+      const initialEnvId = isPrimaryDefaultOrigin
+        ? 'default'
+        : (savedEnvId && savedEnvId.toLowerCase() !== 'default'
+          ? savedEnvId
+          : (initialValidated.ok ? `direct:${initialValidated.httpBaseUrl.toLowerCase()}` : 'remote:custom'));
+      setManualExplicitTokenForEnv(initialEnvId, Boolean(cfg.token?.trim()));
+      const initialLabel = isPrimaryDefaultOrigin
+        ? (isDefaultLocalTarget || isTauriDesktop() ? 'Local Daemon' : 'Primary Daemon')
+        : (savedEnvLabel || (initialValidated.ok ? initialValidated.httpBaseUrl : 'Remote Daemon'));
+      connectClient(cfg.wsUrl, cfg.token, {
+        environmentId: initialEnvId,
+        label: initialLabel,
+        forceReset: true,
+        preserveColdStartConfirmDeny: true,
+      });
+    });
+    return () => {
+      active = false;
+      abortCtrl.abort();
+      if (initialBootstrapAbortRef.current === abortCtrl) {
+        initialBootstrapAbortRef.current = null;
+      }
+      cancelAllGlobalStepUps();
+      phoneDispatchDetachRef.current?.();
+      phoneDispatchDetachRef.current = null;
+      clientUnsubRef.current?.();
+      clientUnsubRef.current = null;
+      rawClientRef.current = null;
+      clientRef.current = null;
+      activeConnectionTargetRef.current = null;
+      disposePool();
+    };
+  }, [
+    cancelAllGlobalStepUps,
+    clientRef,
+    connectClient,
+    disposePool,
+    hostEpochRef,
+    initialPairPendingRef,
+    rawClientRef,
+    setBlockedExternalNotice,
+  ]);
+
+  // Listen for local phone-node bind/unbind changes so daemon command dispatch attaches immediately
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onPhoneNodeChanged = (): void => setPhoneNodeVersion((v) => v + 1);
+    window.addEventListener('goodvibes:phone-node-changed', onPhoneNodeChanged);
+    return () => window.removeEventListener('goodvibes:phone-node-changed', onPhoneNodeChanged);
+  }, []);
+
+  // Attach PhoneNodeExecutor daemon dispatch strictly for hosts explicitly bound as a Phone Node
+  // (never inheriting Host A's identity/grants or Web Push ownership on Host B).
+  useEffect(() => {
+    phoneDispatchDetachRef.current?.();
+    phoneDispatchDetachRef.current = null;
+    const activeClient = activeClientState ?? clientRef.current;
+    if (state.connection !== 'connected' || signedOut || !activeClient) {
+      return undefined;
+    }
+    const hostScope = resolvePhoneNodeHostScope(activeClient);
+    const identity = loadPhoneNodeIdentity(activeClient, {
+      allowLegacyDefault: activeEnvId === 'default',
+    });
+    if (!identity) {
+      return undefined;
+    }
+    const pushOwnerScope = getPushOwnerScope();
+    const isPushOwnerHost = pushOwnerScope
+      ? (hostScope !== null && pushOwnerScope === hostScope)
+      : (activeEnvId === 'default' && isPushOwnedByClient(activeClient));
+    const detach = attachDaemonDispatch(activeClient, {
+      deviceId: identity.nodeId,
+      ...(hostScope ? { hostScope } : {}),
+      isPushOwnerHost,
+      executor: activePhoneExecutor,
+      confirmAsk: async (cap) => {
+        if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+          return window.confirm(`Allow GoodVibes daemon to access "${cap}" on this device?`);
+        }
+        return false;
+      },
+      onOutcome: (outcome, cmd) => {
+        if (outcome.status === 'failed' && outcome.error) {
+          notify(`Phone node (${cmd.capability}): ${outcome.error}`, 'error');
+        }
+      },
+    });
+    phoneDispatchDetachRef.current = detach;
+    return () => {
+      detach();
+      if (phoneDispatchDetachRef.current === detach) {
+        phoneDispatchDetachRef.current = null;
+      }
+    };
+  }, [activeClientState, activeEnvId, activePhoneExecutor, activePhoneScope, clientRef, notify, phoneNodeVersion, signedOut, state.connection]);
+
+  // Sync multi-host cluster membership into MultiEnvironmentConnectionPool on connect and cluster events
+  useEffect(() => {
+    const activeClient = activeClientState ?? clientRef.current;
+    if (state.connection !== 'connected' || signedOut || !activeClient) return undefined;
+    let cancelled = false;
+    const refreshClusterMembership = (): void => {
+      void fetchClusterNodeRoutes(activeClient)
+        .then((res) => {
+          if (!cancelled && res.available && res.routes.length > 0) {
+            syncClusterRoutesToPool(res.routes);
+          }
+        })
+        .catch(() => {});
+    };
+    refreshClusterMembership();
+    const unsubEvents = activeClient.subscribeEvents((env) => {
+      const rawEv = (env as { event?: Record<string, unknown> })?.event;
+      const evType = typeof rawEv?.['type'] === 'string' ? rawEv['type'] : '';
+      if (evType.startsWith('cluster.')) {
+        refreshClusterMembership();
+      } else if (evType === 'plugin.notify' && rawEv) {
+        const message = typeof rawEv['message'] === 'string' ? rawEv['message'].trim() : '';
+        if (message) {
+          const pluginId = typeof rawEv['pluginId'] === 'string' && rawEv['pluginId'].trim()
+            ? rawEv['pluginId'].trim()
+            : 'plugin';
+          const level = typeof rawEv['level'] === 'string' ? rawEv['level'].trim().toLowerCase() : 'info';
+          const tone: 'info' | 'success' | 'error' = level === 'error'
+            ? 'error'
+            : level === 'success'
+              ? 'success'
+              : 'info';
+          notify(`[${pluginId}] ${message}`, tone);
+        }
+      } else if (evType === 'plugin.prompt' && rawEv) {
+        const promptId = typeof rawEv['promptId'] === 'string' ? rawEv['promptId'].trim() : '';
+        const promptText = typeof rawEv['prompt'] === 'string' ? rawEv['prompt'] : '';
+        const rawKind = rawEv['kind'];
+        if (promptId && promptText.trim() && (rawKind === 'select' || rawKind === 'confirm' || rawKind === 'input')) {
+          const pluginId = typeof rawEv['pluginId'] === 'string' && rawEv['pluginId'].trim()
+            ? rawEv['pluginId'].trim()
+            : 'plugin';
+          const choices = rawKind === 'select' && Array.isArray(rawEv['choices'])
+            ? rawEv['choices'].filter((c): c is string => typeof c === 'string')
+            : undefined;
+          const nextItem: PluginPromptItem = {
+            promptId,
+            pluginId,
+            kind: rawKind,
+            prompt: promptText,
+            ...(choices ? { choices } : {}),
+          };
+          setPluginPromptQueue((prev) =>
+            prev.some((p) => p.promptId === promptId) ? prev : [...prev, nextItem],
+          );
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsubEvents();
+    };
+  }, [activeClientState, activeEnvId, clientRef, notify, setPluginPromptQueue, signedOut, state.connection, syncClusterRoutesToPool]);
+
+  // Resume previously activated environments in the pool when the browser tab wakes or regains
+  // network connectivity (never dialing unsolicited sockets to idle background cluster nodes).
+  useEffect(() => {
+    if (typeof window === 'undefined' || signedOut) return undefined;
+    const triggerResume = (): void => {
+      if (signedOut) return;
+      const pool = poolRef.current;
+      if (pool && !pool.isDisposed) {
+        void pool.resumeActive().catch(() => {});
+        return;
+      }
+      const client = clientRef.current;
+      if (client && client.getState().connection !== 'disconnected') {
+        void client.resume().catch(() => {});
+      }
+    };
+    const onVisibility = (): void => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        triggerResume();
+      }
+    };
+    window.addEventListener('online', triggerResume);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('online', triggerResume);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [clientRef, signedOut]);
+
+  useEffect(() => {
+    if (state.connection === 'connected') {
+      clearLocalReauthReloadGuard();
+    }
+  }, [state.connection]);
+
+  // If the local daemon restarts while a loopback browser tab is open, its in-memory session
+  // cookie expires with 401; transparently re-establish a local same-origin session and reconnect.
+  // Never override an explicit manual bearer-token login on loopback (M1).
+  useEffect(() => {
+    if (
+      isTauriDesktop()
+      || !isLoopbackBrowserOrigin()
+      || signedOut
+      || pendingPair !== null
+      || manualRemoteOverrideRef.current
+      || manualExplicitTokenRef.current.has('default')
+      || activeEnvId !== 'default'
+      || activeEnvIdRef.current !== 'default'
+      || state.connection !== 'disconnected'
+    ) {
+      return undefined;
+    }
+    if (!/\b401\b|unauthorized|authentication failed/i.test(state.lastError ?? '')) {
+      return undefined;
+    }
+    const now = Date.now();
+    if (now - lastLocalReauthAttemptRef.current < 5_000) return undefined;
+    lastLocalReauthAttemptRef.current = now;
+    const reqEpoch = hostEpochRef.current;
+    let cancelled = false;
+    void bootstrapLocalLoopbackSessionDetailed({ preferFreshNonce: true }).then((res) => {
+      if (
+        cancelled
+        || hostEpochRef.current !== reqEpoch
+        || signedOutRef.current
+        || manualRemoteOverrideRef.current
+        || manualExplicitTokenRef.current.has('default')
+        || activeEnvIdRef.current !== 'default'
+      ) {
+        return;
+      }
+      if (res.ok) {
+        safeRemoveSessionStorage('gv_ws_token');
+        connectClient(defaultSameOriginWsUrl(), undefined, { forceReset: true });
+      } else if (res.status === 'stale-nonce') {
+        triggerGuardedLocalReauthReload();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeEnvId, activeEnvIdRef, connectClient, hostEpochRef, pendingPair, signedOut, state.connection, state.lastError]);
+
+  // Cold-boot / reconnect desktop daemon re-discovery: if local daemon boots slowly (>4s)
+  // or rotates token on restart, keep polling discover_daemon until connected.
+  useEffect(() => {
+    if (
+      !isTauriDesktop()
+      || state.connection === 'connected'
+      || manualRemoteOverrideRef.current
+      || activeEnvId !== 'default'
+      || activeEnvIdRef.current !== 'default'
+      || signedOut
+    ) {
+      return undefined;
+    }
+    const reqEpoch = hostEpochRef.current;
+    let cancelled = false;
+    let polling = false;
+    const poll = async (): Promise<void> => {
+      if (polling) return;
+      polling = true;
+      try {
+        const info = await discoverLocalDaemon();
+        if (cancelled || hostEpochRef.current !== reqEpoch || signedOutRef.current || manualRemoteOverrideRef.current || activeEnvIdRef.current !== 'default' || !info?.wsUrl) return;
+        setDiscoveryPending(false);
+        const currentRawClient = rawClientRef.current;
+        const trackedTarget = activeConnectionTargetRef.current?.envId === 'default'
+          ? activeConnectionTargetRef.current
+          : null;
+        const currentRouteUrl = trackedTarget?.wsUrl ?? currentRawClient?.getActiveRoute()?.url?.trim() ?? '';
+        const currentNorm = validateDaemonWsUrl(currentRouteUrl);
+        const nextNorm = validateDaemonWsUrl(info.wsUrl);
+        const sameUrl = currentNorm.ok && nextNorm.ok
+          ? currentNorm.wsUrl.toLowerCase() === nextNorm.wsUrl.toLowerCase()
+          : currentRouteUrl.toLowerCase() === info.wsUrl.trim().toLowerCase();
+        const currentToken = currentRawClient?.getAuthToken?.()?.trim() || trackedTarget?.token || undefined;
+        const nextToken = info.token?.trim() || undefined;
+        const sameToken = currentToken === nextToken;
+        if (currentRawClient && sameUrl && sameToken) {
+          return;
+        }
+        connectClient(info.wsUrl, info.token, { label: 'Local Daemon', forceReset: true });
+      } finally {
+        polling = false;
+      }
+    };
+    const interval = setInterval(() => {
+      void poll();
+    }, discoveryPending ? 1000 : 2500);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [activeEnvId, activeEnvIdRef, connectClient, discoveryPending, hostEpochRef, rawClientRef, signedOut, state.connection]);
+
+  // Reconcile Web Push subscription on app startup / reconnect strictly for the push-owning host
+  // (either the explicit `gv_push_owner_scope` owner after `forceTakeover`, or legacy `'default'` when unscoped),
+  // so switching to a non-owning cluster peer never unsubscribes the owning daemon's browser subscription.
+  useEffect(() => {
+    const activeClient = activeClientState ?? clientRef.current;
+    const activeScope = resolvePushHostScope(activeClient);
+    const pushOwnerScope = getPushOwnerScope();
+    const canReconcilePush = pushOwnerScope
+      ? (activeScope !== null && pushOwnerScope === activeScope)
+      : (activeEnvId === 'default' && activeEnvIdRef.current === 'default');
+    if (
+      state.connection !== 'connected'
+      || !activeClient
+      || !canReconcilePush
+    ) {
+      reconciledPushRef.current = false;
+      return;
+    }
+    if (reconciledPushRef.current) return;
+    reconciledPushRef.current = true;
+    void reconcilePushSubscriptionOnOpen(activeClient, { envId: activeEnvId }).catch(() => {});
+  }, [activeClientState, activeEnvId, activeEnvIdRef, activePhoneScope, clientRef, state.connection]);
+
+  const handleReconnect = useCallback((wsUrl: string, token: string) => {
+    const validated = validateDaemonWsUrl(wsUrl);
+    if (!validated.ok) {
+      notify(validated.error, 'error');
+      return;
+    }
+    const pool = poolRef.current;
+    const records = pool && !pool.isDisposed ? pool.listEnvironments() : [];
+    const targetWsLower = validated.wsUrl.toLowerCase();
+    const recordMatchesWs = (rec: EnvironmentPoolRecord): boolean =>
+      rec.routes.some((rt) => {
+        if (rt.kind === 'relay') return false;
+        const parsed = validateDaemonWsUrl(rt.url);
+        return parsed.ok && parsed.wsUrl.toLowerCase() === targetWsLower;
+      });
+
+    let targetEnvId = 'default';
+    let targetLabel: string | undefined;
+    const isDefaultLocal = isDefaultLocalDaemonTarget(validated);
+    if (isDefaultLocal) {
+      targetEnvId = 'default';
+      targetLabel = 'Local Daemon';
+    } else {
+      const activeRecord = records.find((r) => r.environmentId === activeEnvIdRef.current);
+      if (activeRecord && activeRecord.environmentId !== 'default' && (recordMatchesWs(activeRecord) || activeRecord.routes.length === 0)) {
+        targetEnvId = activeRecord.environmentId;
+        targetLabel = activeRecord.label;
+      } else {
+        const matched = records.find(recordMatchesWs);
+        if (matched) {
+          targetEnvId = matched.environmentId;
+          targetLabel = matched.label;
+        } else {
+          const defaultRecord = records.find((r) => r.environmentId === 'default');
+          const defaultIsOtherHost = Boolean(defaultRecord && defaultRecord.routes.length > 0 && !recordMatchesWs(defaultRecord));
+          if (activeEnvIdRef.current !== 'default' || defaultIsOtherHost || !validated.isSameOrigin) {
+            targetEnvId = `direct:${validated.httpBaseUrl.toLowerCase()}`;
+            targetLabel = validated.httpBaseUrl;
+          }
+        }
+      }
+    }
+
+    setSignedOut(false);
+    initialPairPendingRef.current = false;
+    setPendingPair(null);
+    setBlockedExternalNotice(undefined);
+    onReconnectResetUi();
+    setPluginPromptQueue([]);
+    setState(createInitialClientState());
+    clearPersistedTurnFailures();
+    const cleanToken = token.trim();
+    // Keep manualRemoteOverrideRef active whenever connecting to any secondary environment
+    // or any URL other than the browser's own origin (web) / auto-discovered local daemon (Tauri).
+    manualRemoteOverrideRef.current = targetEnvId !== 'default' || !isDefaultLocal;
+    // Track explicit manual bearer-token logins per environment ID so loopback 401 auto-reauth
+    // never silently overrides an explicit bearer login on 'default' and remote connects never clobber it (M6).
+    setManualExplicitTokenForEnv(targetEnvId, Boolean(cleanToken));
+    safeSetSessionStorage('gv_ws_url', validated.wsUrl);
+    if (targetEnvId !== 'default') {
+      safeSetSessionStorage('gv_env_id', targetEnvId);
+      if (targetLabel) safeSetSessionStorage('gv_env_label', targetLabel);
+      else safeRemoveSessionStorage('gv_env_label');
+    } else {
+      safeRemoveSessionStorage('gv_env_id');
+      safeRemoveSessionStorage('gv_env_label');
+    }
+    // Never persist raw long-lived daemon bearer tokens into plaintext sessionStorage (H5):
+    // same-origin exchanges for an HttpOnly `gv_session` cookie; cross-origin stays in client memory.
+    safeRemoveSessionStorage('gv_ws_token');
+    connectClient(validated.wsUrl, cleanToken || undefined, {
+      environmentId: targetEnvId,
+      ...(targetLabel ? { label: targetLabel } : {}),
+      forceReset: true,
+    });
+  }, [
+    activeEnvIdRef,
+    connectClient,
+    initialPairPendingRef,
+    notify,
+    onReconnectResetUi,
+    setBlockedExternalNotice,
+    setPendingPair,
+    setPluginPromptQueue,
+  ]);
+
+  const handleReconnectRelay = useCallback((
+    relay: ParsedRelayPairingPayload,
+    token: string,
+    opts?: {
+      readonly environmentId?: string | undefined;
+      readonly routeId?: string | undefined;
+      readonly label?: string | undefined;
+    },
+  ) => {
+    const validatedRelay = validateDaemonWsUrl(relay.relayUrl);
+    if (!validatedRelay.ok) {
+      notify(validatedRelay.error, 'error');
+      return;
+    }
+    const parsedRelayHost = parseSafeDaemonUrl(relay.relayUrl)?.host.toLowerCase() ?? 'relay';
+    const fullRelayId = `relay:${parsedRelayHost}:${relay.rendezvousId.trim()}`;
+    const targetEnvId = opts?.environmentId?.trim() || fullRelayId;
+    const targetRouteId = opts?.routeId?.trim() || fullRelayId;
+    const targetLabel = opts?.label?.trim() || relay.label || 'Relay Daemon';
+
+    setSignedOut(false);
+    initialPairPendingRef.current = false;
+    setPendingPair(null);
+    setBlockedExternalNotice(undefined);
+    onReconnectResetUi();
+    setPluginPromptQueue([]);
+    setState(createInitialClientState());
+    clearPersistedTurnFailures();
+    manualRemoteOverrideRef.current = true;
+    // Never leave an orphaned unscoped token in sessionStorage when switching to relay mode
+    safeRemoveSessionStorage('gv_ws_url');
+    safeRemoveSessionStorage('gv_ws_token');
+    safeRemoveSessionStorage('gv_env_id');
+    safeRemoveSessionStorage('gv_env_label');
+    const cleanToken = token.trim();
+    setManualExplicitTokenForEnv(targetEnvId, Boolean(cleanToken));
+    const relayOpts: ClientRelayOptions = {
+      relayUrl: relay.relayUrl,
+      rendezvousId: relay.rendezvousId,
+      daemonStaticPub: relay.daemonStaticPub,
+      relayCode: relay.relayCode,
+    };
+    connectClient('', cleanToken || undefined, {
+      environmentId: targetEnvId,
+      label: targetLabel,
+      routes: [{
+        id: targetRouteId,
+        kind: 'relay',
+        url: relay.relayUrl,
+        primary: true,
+      }],
+      relay: relayOpts,
+      forceReset: true,
+    });
+    notify(`Connecting via E2EE relay (${targetLabel})`, 'info');
+  }, [
+    connectClient,
+    initialPairPendingRef,
+    notify,
+    onReconnectResetUi,
+    setBlockedExternalNotice,
+    setPendingPair,
+    setPluginPromptQueue,
+  ]);
+
+  const handleSwitchPoolEnvironment = useCallback((envId: string) => {
+    const pool = poolRef.current;
+    if (!pool || pool.isDisposed) return;
+    const rawClient = pool.getClient(envId);
+    const record = pool.listEnvironments().find((e) => e.environmentId === envId);
+    if (!rawClient || !record) {
+      notify(`Environment "${envId}" is no longer registered in the connection pool`, 'error');
+      return;
+    }
+    if (record.powerState === 'sleeping' || record.powerState === 'offline') {
+      notify(`Host "${record.label ?? envId}" is currently ${record.powerState}`, 'error');
+      return;
+    }
+    const primaryRoute = record.activeRoute ?? record.routes[0] ?? null;
+    if (primaryRoute) {
+      const validatedPrimary = validateDaemonWsUrl(primaryRoute.url);
+      if (!validatedPrimary.ok) {
+        notify(validatedPrimary.error, 'error');
+        return;
+      }
+      // Keep manualRemoteOverrideRef active for ANY secondary host (envId !== 'default') or
+      // any non-default loopback port/URL, only clearing when returning to the default local daemon.
+      manualRemoteOverrideRef.current = envId !== 'default' || primaryRoute.kind === 'relay' || !isDefaultLocalDaemonTarget(validatedPrimary);
+      if (activeEnvIdRef.current !== envId) {
+        safeRemoveSessionStorage('gv_ws_token');
+        if (primaryRoute.kind === 'relay') {
+          safeRemoveSessionStorage('gv_ws_url');
+          safeRemoveSessionStorage('gv_env_id');
+          safeRemoveSessionStorage('gv_env_label');
+        } else {
+          safeSetSessionStorage('gv_ws_url', validatedPrimary.wsUrl);
+          if (envId !== 'default') {
+            safeSetSessionStorage('gv_env_id', envId);
+            if (record.label) safeSetSessionStorage('gv_env_label', record.label);
+            else safeRemoveSessionStorage('gv_env_label');
+          } else {
+            safeRemoveSessionStorage('gv_env_id');
+            safeRemoveSessionStorage('gv_env_label');
+          }
+        }
+      }
+    } else {
+      manualRemoteOverrideRef.current = envId !== 'default';
+      if (activeEnvIdRef.current !== envId) {
+        safeRemoveSessionStorage('gv_ws_url');
+        safeRemoveSessionStorage('gv_ws_token');
+        safeRemoveSessionStorage('gv_env_id');
+        safeRemoveSessionStorage('gv_env_label');
+      }
+    }
+    initialBootstrapAbortRef.current?.abort();
+    signedOutRef.current = false;
+    recentlyCreatedSessionRef.current = null;
+    reconciledPushRef.current = false;
+    clearCachedStepUpWsTickets();
+    cancelAllGlobalStepUps();
+    phoneDispatchDetachRef.current?.();
+    phoneDispatchDetachRef.current = null;
+    clientUnsubRef.current?.();
+    clientUnsubRef.current = null;
+    const client = createStepUpAwareClientProxy(rawClient, requestGlobalStepUpAssertion);
+    activeEnvIdRef.current = envId;
+    setActiveEnvId(envId);
+    hostEpochRef.current += 1;
+    setHostEpoch(hostEpochRef.current);
+    onSwitchEnvironmentResetUi();
+    rawClientRef.current = rawClient;
+    clientRef.current = client;
+    activeConnectionTargetRef.current = {
+      envId,
+      wsUrl: rawClient.getActiveRoute()?.url?.trim() ?? record.routes[0]?.url?.trim() ?? '',
+      token: rawClient.getAuthToken?.()?.trim() || undefined,
+    };
+    setActiveClientState(client);
+    setSignedOut(false);
+    initialPairPendingRef.current = false;
+    setPendingPair(null);
+    setBlockedExternalNotice(undefined);
+    setPluginPromptQueue([]);
+    clearPersistedTurnFailures();
+    setState(rawClient.getState());
+    clientUnsubRef.current = rawClient.subscribeState((next) => {
+      if (rawClientRef.current === rawClient) setState(next);
+    });
+    if (rawClient.getState().connection === 'disconnected') {
+      void pool.connectEnvironment(envId).catch(() => {});
+    }
+    setPoolEnvironments(pool.listEnvironments());
+    notify(`Switched active host to ${record.label ?? envId}`, 'info');
+  }, [
+    activeEnvIdRef,
+    cancelAllGlobalStepUps,
+    clientRef,
+    hostEpochRef,
+    initialPairPendingRef,
+    notify,
+    onSwitchEnvironmentResetUi,
+    rawClientRef,
+    recentlyCreatedSessionRef,
+    requestGlobalStepUpAssertion,
+    setActiveClientState,
+    setActiveEnvId,
+    setBlockedExternalNotice,
+    setHostEpoch,
+    setPendingPair,
+    setPluginPromptQueue,
+  ]);
+
+  const handleConnectClusterRoute = useCallback((route: ClusterNodeRouteEntry) => {
+    // NEVER forward the currently active daemon's bearer token to a foreign cluster peer or relay.
+    const peerEnvId = resolveClusterPeerEnvironmentId(route.nodeId, route.id);
+    if (!peerEnvId) {
+      notify(
+        `Refusing cluster route "${route.label || route.id || 'unknown'}": missing or reserved nodeId`,
+        'error',
+      );
+      return;
+    }
+    const pool = poolRef.current;
+    const existingRecord = pool && !pool.isDisposed
+      ? pool.listEnvironments().find((e) => e.environmentId === peerEnvId)
+      : undefined;
+    if (route.kind === 'relay') {
+      if (existingRecord?.connected && existingRecord.activeRoute?.kind === 'relay') {
+        handleSwitchPoolEnvironment(peerEnvId);
+        return;
+      }
+      const relayTargetOpts = {
+        environmentId: peerEnvId,
+        routeId: route.id,
+        label: route.label,
+      };
+      if (route.relayPayload) {
+        void parseRelayPairingPayload(route.relayPayload)
+          .then((parsed) => handleReconnectRelay(parsed, '', relayTargetOpts))
+          .catch((err) => notify(`Invalid relay route payload: ${errMsg(err)}`, 'error'));
+        return;
+      }
+      if (route.rendezvousId && route.daemonStaticPub && route.relayCode) {
+        try {
+          handleReconnectRelay({
+            relayUrl: route.url,
+            rendezvousId: route.rendezvousId,
+            daemonStaticPub: relayBase64UrlDecode(route.daemonStaticPub),
+            daemonStaticPubBase64Url: route.daemonStaticPub,
+            relayCode: route.relayCode,
+            label: route.label,
+          }, '', relayTargetOpts);
+        } catch (err) {
+          notify(`Invalid relay static public key for "${route.label}": ${errMsg(err)}`, 'error');
+        }
+        return;
+      }
+      notify(
+        `Relay route "${route.label}" has no E2EE pairing credentials (rendezvousId / daemonStaticPub). Connect using a gvrelay1.* payload in Relay mode.`,
+        'error',
+      );
+      return;
+    }
+    const validated = validateDaemonWsUrl(route.url);
+    if (!validated.ok) {
+      notify(validated.error, 'error');
+      return;
+    }
+    // If this peer is already connected in the pool on a matching route, focus the live
+    // authenticated standby connection instead of wiping its token and reconnecting.
+    if (
+      existingRecord?.connected
+      && (
+        existingRecord.activeRoute?.url.toLowerCase() === validated.wsUrl.toLowerCase()
+        || existingRecord.routes.some((rt) => rt.url.toLowerCase() === validated.wsUrl.toLowerCase())
+      )
+    ) {
+      handleSwitchPoolEnvironment(peerEnvId);
+      return;
+    }
+    setSignedOut(false);
+    setPendingPair(null);
+    setBlockedExternalNotice(undefined);
+    onSwitchEnvironmentResetUi();
+    setPluginPromptQueue([]);
+    clearPersistedTurnFailures();
+    // Any secondary host (envId !== 'default'), including loopback peers, must suppress default local auto-reauth/re-discovery.
+    manualRemoteOverrideRef.current = peerEnvId !== 'default' || !validated.isLoopback;
+    const prevStoredWsUrl = safeGetSessionStorage('gv_ws_url');
+    const prevActiveRouteUrl = clientRef.current?.getActiveRoute()?.url;
+    const hostChanged = (prevStoredWsUrl !== null && prevStoredWsUrl.toLowerCase() !== validated.wsUrl.toLowerCase())
+      || (prevActiveRouteUrl !== undefined && prevActiveRouteUrl.toLowerCase() !== validated.wsUrl.toLowerCase());
+    if (hostChanged || prevStoredWsUrl === null) {
+      safeRemoveSessionStorage('gv_ws_token');
+    }
+    safeSetSessionStorage('gv_ws_url', validated.wsUrl);
+    safeSetSessionStorage('gv_env_id', peerEnvId);
+    if (route.label) safeSetSessionStorage('gv_env_label', route.label);
+    else safeRemoveSessionStorage('gv_env_label');
+    connectClient('', undefined, {
+      environmentId: peerEnvId,
+      label: route.label,
+      ...(existingRecord?.activeRoute?.kind === 'relay' ? { clearRelay: true } : {}),
+      routes: [{
+        id: route.id,
+        kind: route.kind,
+        url: validated.wsUrl,
+        httpBaseUrl: normalizeHttpBaseUrl(route.url),
+        primary: true,
+      }],
+    });
+    notify(`Switched active host to ${route.label} (${route.kind})`, 'info');
+  }, [
+    clientRef,
+    connectClient,
+    handleReconnectRelay,
+    handleSwitchPoolEnvironment,
+    notify,
+    onSwitchEnvironmentResetUi,
+    setBlockedExternalNotice,
+    setPendingPair,
+    setPluginPromptQueue,
+  ]);
+
+  const handleDisconnectPoolEnvironment = useCallback((envId: string) => {
+    const pool = poolRef.current;
+    if (!pool || pool.isDisposed) return;
+    if (activeEnvIdRef.current === envId) return;
+    const client = pool.getClient(envId);
+    if (!client) return;
+    client.disconnect();
+    setPoolEnvironments(pool.listEnvironments());
+    notify(`Disconnected standby host "${envId}"`, 'info');
+  }, [activeEnvIdRef, notify]);
+
+  const handleSignOut = useCallback(() => {
+    let detachedPool: MultiEnvironmentConnectionPool | null = null;
+    performSignOutReset({
+      detachClient: () => {
+        cancelAllGlobalStepUps();
+        phoneDispatchDetachRef.current?.();
+        phoneDispatchDetachRef.current = null;
+        clientUnsubRef.current?.();
+        clientUnsubRef.current = null;
+        const prevClient = rawClientRef.current ?? clientRef.current;
+        rawClientRef.current = null;
+        clientRef.current = null;
+        activeConnectionTargetRef.current = null;
+        setActiveClientState(null);
+        prevApprovalsRef.current = 0;
+        reconciledPushRef.current = false;
+        return prevClient;
+      },
+      detachPoolClients: () => {
+        const oldPool = poolRef.current;
+        poolUnsubRef.current?.();
+        poolUnsubRef.current = null;
+        poolRef.current = null;
+        setPoolEnvironments([]);
+        if (!oldPool || oldPool.isDisposed) return [];
+        detachedPool = oldPool;
+        const clients: GoodVibesClient[] = [];
+        for (const env of oldPool.listEnvironments()) {
+          const c = oldPool.getClient(env.environmentId);
+          if (c) clients.push(c);
+        }
+        return clients;
+      },
+      resetUiState: () => {
+        initialBootstrapAbortRef.current?.abort();
+        signedOutRef.current = true;
+        manualExplicitTokenRef.current.clear();
+        initialPairPendingRef.current = false;
+        recentlyCreatedSessionRef.current = null;
+        activeEnvIdRef.current = 'default';
+        setActiveEnvId('default');
+        hostEpochRef.current += 1;
+        setHostEpoch(hostEpochRef.current);
+        setSignedOut(true);
+        setPendingPair(null);
+        setBlockedExternalNotice(undefined);
+        onSignOutResetUi();
+        setPluginPromptQueue([]);
+        setState(createInitialClientState());
+      },
+      onLogoutDone: () => {
+        if (detachedPool && !detachedPool.isDisposed) {
+          detachedPool.dispose();
+        }
+        detachedPool = null;
+        if (!poolRef.current && !clientRef.current) {
+          notify('Signed out and revoked browser session', 'info');
+        }
+      },
+    });
+  }, [
+    activeEnvIdRef,
+    cancelAllGlobalStepUps,
+    clientRef,
+    hostEpochRef,
+    initialPairPendingRef,
+    notify,
+    onSignOutResetUi,
+    prevApprovalsRef,
+    rawClientRef,
+    recentlyCreatedSessionRef,
+    setActiveClientState,
+    setActiveEnvId,
+    setBlockedExternalNotice,
+    setHostEpoch,
+    setPendingPair,
+    setPluginPromptQueue,
+  ]);
+
+  return {
+    state,
+    poolEnvironments,
+    poolRef,
+    signedOut,
+    activePhoneExecutor,
+    syncClusterRoutesToPool,
+    handleReconnect,
+    handleReconnectRelay,
+    handleSwitchPoolEnvironment,
+    handleConnectClusterRoute,
+    handleDisconnectPoolEnvironment,
+    handleSignOut,
+  };
+}

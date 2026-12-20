@@ -75,32 +75,46 @@ function redactCompactableMessage<T extends CompactableMessage>(
       arguments: redactLocalText(tc.arguments, extraSecrets),
     }));
   }
-  const rec = cloned as unknown as Record<string, unknown>;
-  if (Array.isArray(rec['thinkingBlocks'])) {
-    rec['thinkingBlocks'] = (rec['thinkingBlocks'] as unknown[]).map((tb) => {
-      if (tb && typeof tb === 'object' && !Array.isArray(tb)) {
-        const tbRec = { ...(tb as Record<string, unknown>) };
-        if (typeof tbRec['thinking'] === 'string') {
-          const originalThinking = tbRec['thinking'];
-          const redactedThinking = redactLocalText(originalThinking, extraSecrets);
-          tbRec['thinking'] = redactedThinking;
-          if (redactedThinking !== originalThinking) {
-            delete tbRec['signature'];
+  const thinkingBlocks: unknown = Reflect.get(cloned, 'thinkingBlocks');
+  if (Array.isArray(thinkingBlocks)) {
+    Reflect.set(
+      cloned,
+      'thinkingBlocks',
+      thinkingBlocks.map((tb: unknown) => {
+        if (tb && typeof tb === 'object' && !Array.isArray(tb)) {
+          const tbRec = { ...(tb as Record<string, unknown>) };
+          if (typeof tbRec['thinking'] === 'string') {
+            const originalThinking = tbRec['thinking'];
+            const redactedThinking = redactLocalText(originalThinking, extraSecrets);
+            tbRec['thinking'] = redactedThinking;
+            if (redactedThinking !== originalThinking) {
+              delete tbRec['signature'];
+            }
           }
+          return tbRec;
         }
-        return tbRec;
-      }
-      return tb;
-    });
-  }
-  if (Array.isArray(rec['images'])) {
-    rec['images'] = (rec['images'] as unknown[]).map((img) =>
-      redactSnapshotMediaEntry(img, extraSecrets, true),
+        return tb;
+      }),
     );
   }
-  if (Array.isArray(rec['attachments'])) {
-    rec['attachments'] = (rec['attachments'] as unknown[]).map((att) =>
-      redactSnapshotMediaEntry(att, extraSecrets, true),
+  const images: unknown = Reflect.get(cloned, 'images');
+  if (Array.isArray(images)) {
+    Reflect.set(
+      cloned,
+      'images',
+      images.map((img: unknown) =>
+        redactSnapshotMediaEntry(img, extraSecrets, true),
+      ),
+    );
+  }
+  const attachments: unknown = Reflect.get(cloned, 'attachments');
+  if (Array.isArray(attachments)) {
+    Reflect.set(
+      cloned,
+      'attachments',
+      attachments.map((att: unknown) =>
+        redactSnapshotMediaEntry(att, extraSecrets, true),
+      ),
     );
   }
   return cloned;
@@ -614,9 +628,9 @@ export function estimateTextTokens(text: string): number {
 
 export function estimateMessageTokens(msg: CompactableMessage): number {
   let total = estimateTextTokens(msg.content);
-  const rec = msg as unknown as Record<string, unknown>;
-  if (Array.isArray(rec['thinkingBlocks'])) {
-    for (const tb of rec['thinkingBlocks'] as unknown[]) {
+  const thinkingBlocks: unknown = Reflect.get(msg, 'thinkingBlocks');
+  if (Array.isArray(thinkingBlocks)) {
+    for (const tb of thinkingBlocks) {
       if (!tb || typeof tb !== 'object' || Array.isArray(tb)) continue;
       const tbRec = tb as Record<string, unknown>;
       if (typeof tbRec['thinking'] === 'string' && tbRec['thinking'].length > 0) {
@@ -2476,12 +2490,11 @@ export class CompactionManager {
               // Strip thinkingBlocks (extended thinking / redacted thinking) if clipping text/media alone
               // could not reduce tokens (e.g. extended-thinking turns hitting Anthropic context limits).
               trimmedNonSys = trimmedNonSys.map((m) => {
-                const rec = m as unknown as Record<string, unknown>;
-                const tbs = rec['thinkingBlocks'];
+                const tbs: unknown = Reflect.get(m, 'thinkingBlocks');
                 if (!Array.isArray(tbs) || tbs.length === 0) return m;
-                const clone = { ...m } as Record<string, unknown>;
-                delete clone['thinkingBlocks'];
-                return clone as unknown as CompactableMessage;
+                const clone: CompactableMessage = { ...m };
+                Reflect.deleteProperty(clone, 'thinkingBlocks');
+                return clone;
               });
             }
             if (needsMoreReduction([...sys, ...trimmedNonSys])) {

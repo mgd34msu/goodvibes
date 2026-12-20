@@ -2,6 +2,7 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
 import { memoryUsageBattery } from './batteries.ts';
 import type { MemoryConsolidationReceipt, MemoryRecord, MemoryStore } from './index.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Formats a concise one-line consolidation receipt suitable for session attach banners.
@@ -112,7 +113,7 @@ export class MemoryUsageTracker {
         ? Math.max(500, Math.min(60_000, Math.floor(rawTimeoutMs)))
         : 8_000;
       const timer = setTimeout(() => controller.abort(new Error('Memory usage check timed out')), timeoutMs);
-      (timer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timer);
       try {
         const explicitSecrets = this.options.getExtraSecrets?.();
         const storeSecrets = this.options.store.getExtraSecretsValues();
@@ -254,7 +255,7 @@ export class MemoryConsolidationScheduler {
     this.timer = setInterval(() => {
       void this.tick().catch(() => {});
     }, interval);
-    (this.timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.timer);
   }
 
   stop(): void {

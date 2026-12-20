@@ -1,0 +1,364 @@
+import type { SurfaceLayer } from '../cell-grid.ts';
+import type { PickerItem } from '../palette.ts';
+import {
+  beginModal,
+  clipText,
+  drawList,
+  finishModal,
+  inset,
+  insetLines,
+  resolveKitTokens,
+  scrollCountText,
+  searchRow,
+  type InsetLine,
+  type KitRow,
+} from '../surface-kit.ts';
+import type { TuiThemeTokens } from '../themes.ts';
+import { fitModalHeight, sanitizeModalInput } from './layout.ts';
+
+// ---------------------------------------------------------------------------
+// 0. Two-Column Command Palette (`Ctrl+K` / `/menu`) — port of `main:command-palette.ts`
+// ---------------------------------------------------------------------------
+
+export function buildCommandPaletteModal(input: {
+  readonly title: string;
+  readonly placeholder?: string | undefined;
+  readonly query: string;
+  readonly items: readonly PickerItem[];
+  readonly totalItemCount?: number | undefined;
+  readonly selectedIndex: number;
+  readonly cols: number;
+  readonly rows: number;
+  readonly isLight?: boolean | undefined;
+  readonly tokens?: TuiThemeTokens | undefined;
+}): SurfaceLayer {
+  const tokens = resolveKitTokens(input.tokens, input.isLight);
+  const clamped = input.items.length > 0 ? Math.max(0, Math.min(input.items.length - 1, input.selectedIndex)) : 0;
+  const focused = input.items[clamped];
+
+  // Build grouped KitRow list with `✦ section` headers first so modal height fits content tightly
+  const rows: KitRow[] = [];
+  let lastCat: string | undefined;
+  input.items.forEach((item, idx) => {
+    const cat = item.category ?? 'actions';
+    if (cat !== lastCat) {
+      rows.push({ header: cat });
+      lastCat = cat;
+    }
+    const slashMatch = /\(\/([a-z0-9-]+)\)$/.exec(item.label);
+    const cleanLabel = slashMatch ? item.label.slice(0, slashMatch.index).trim() : item.label;
+    const rightText = slashMatch
+      ? `/${slashMatch[1]}`
+      : item.label.startsWith('/')
+        ? undefined
+        : item.id.startsWith('cmd:')
+          ? `/${item.id.slice(4)}`
+          : undefined;
+    rows.push({
+      label: cleanLabel,
+      right: rightText,
+      selected: idx === clamped,
+      hitId: `picker:${idx}`,
+    });
+  });
+  if (rows.length === 0) {
+    rows.push({ label: `Nothing matches "${sanitizeModalInput(input.query)}".`, muted: true });
+  }
+
+  // Lock palette height to the unfiltered pool so typing/clearing search never jumps the modal vertically
+  const stableItemCount = input.totalItemCount ?? input.items.length;
+  const desiredBody = Math.max(12, Math.min(22, stableItemCount + 5));
+  const frame = beginModal(input.cols, input.rows, {
+    title: input.title,
+    hints: [['↑↓', 'move'], ['⏎', 'run'], ['tab', 'fill'], ['ctrl+u', 'clear'], ['esc', 'close']],
+    height: fitModalHeight(input.rows, desiredBody),
+    center: true,
+    tokens,
+    isLight: input.isLight,
+  });
+  const totalCount = `${input.items.length} item${input.items.length === 1 ? '' : 's'}`;
+  searchRow(frame, frame.top, input.query, input.placeholder ?? 'Type a command, modal, setting, or key', totalCount);
+
+  const bodyTop = frame.top + 2;
+
+  const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
+  if (twoCol) {
+    const innerW = frame.r - frame.l + 1;
+    const detailW = Math.max(28, Math.floor(innerW * 0.38));
+    const listX1 = frame.r - detailW - 3;
+    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
+    frame.hintRight = scrollCountText(res.above, res.below);
+
+    const slashMatch = focused ? /\(\/([a-z0-9-]+)\)$/.exec(focused.label) : null;
+    const cleanTitle = focused ? (slashMatch ? focused.label.slice(0, slashMatch.index).trim() : focused.label) : '';
+    const cmdChip = focused
+      ? (slashMatch ? `/${slashMatch[1]}` : focused.id.startsWith('cmd:') ? `/${focused.id.slice(4)}` : focused.label.startsWith('/') ? focused.label : '')
+      : '';
+    const detailLines: InsetLine[] = focused
+      ? [
+          { text: cleanTitle, style: { fg: tokens.text, bold: true } },
+          { text: [focused.category, cmdChip].filter(Boolean).join(' · '), style: { fg: tokens.brand } },
+          { text: '' },
+          { text: focused.detail ?? 'Press Enter to run this action.', style: { fg: tokens.textMuted } },
+        ]
+      : [{ text: 'Type to search commands, modals, settings, and shortcuts.', style: { fg: tokens.textMuted } }];
+    const cardH = Math.min(Math.max(3, frame.bottom - bodyTop + 1), Math.max(7, detailLines.length + 4));
+    const p = inset(frame.canvas, listX1 + 3, bodyTop, detailW, cardH);
+    insetLines(frame.canvas, p, p.l, p.top, detailLines);
+  } else {
+    const summaryRows = focused?.detail ? 2 : 0;
+    const listBottom = Math.max(bodyTop, frame.bottom - summaryRows);
+    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: listBottom, x0: frame.l, x1: frame.r });
+    frame.hintRight = scrollCountText(res.above, res.below);
+    if (focused?.detail && listBottom + 2 <= frame.bottom) {
+      frame.canvas.put(frame.l, frame.bottom, clipText(focused.detail, frame.r - frame.l + 1), { fg: tokens.textMuted });
+    }
+  }
+  return finishModal(frame);
+}
+
+// ---------------------------------------------------------------------------
+// 11. Two-Column Interactive Session Picker Modal (`/sessions`)
+// ---------------------------------------------------------------------------
+
+export interface SessionModalEntry {
+  readonly id: string;
+  readonly title: string;
+  readonly driverId: string;
+  readonly model?: string | undefined;
+  readonly status: string;
+  readonly branchName?: string | undefined;
+  readonly messageCount?: number | undefined;
+  readonly updatedAt?: number | undefined;
+}
+
+export function filterSessionModalEntries(
+  items: readonly SessionModalEntry[],
+  query: string,
+): SessionModalEntry[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...items];
+  const score = (s: SessionModalEntry): number => {
+    const title = s.title.toLowerCase();
+    const branch = (s.branchName ?? '').toLowerCase();
+    const model = (s.model ?? '').toLowerCase();
+    const driver = s.driverId.toLowerCase();
+    const id = s.id.toLowerCase();
+    if (title === q || id === q) return 100;
+    if (title.startsWith(q)) return 90;
+    if (title.includes(q)) return 80;
+    if (branch.includes(q)) return 70;
+    if (model.includes(q) || driver.includes(q)) return 60;
+    if (id.includes(q)) return 40;
+    return 0;
+  };
+  return items
+    .map((item) => ({ item, s: score(item) }))
+    .filter((x) => x.s > 0)
+    .sort((a, b) => b.s - a.s)
+    .map((x) => x.item);
+}
+
+export function buildSessionPickerModal(input: {
+  readonly sessions: readonly SessionModalEntry[];
+  readonly activeSessionId: string;
+  readonly query: string;
+  readonly selectedIndex: number;
+  readonly cols: number;
+  readonly rows: number;
+  readonly isLight?: boolean | undefined;
+  readonly tokens?: TuiThemeTokens | undefined;
+}): SurfaceLayer {
+  const tokens = resolveKitTokens(input.tokens, input.isLight);
+  const filtered = filterSessionModalEntries(input.sessions, input.query);
+  const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
+  const focused = filtered[clamped];
+
+  const frame = beginModal(input.cols, input.rows, {
+    title: 'Sessions',
+    hints: [['↑↓', 'move'], ['⏎', 'switch'], ['ctrl+n', 'new session'], ['esc', 'close']],
+    height: fitModalHeight(input.rows, Math.max(14, input.sessions.length + 4)),
+    center: true,
+    tokens,
+    isLight: input.isLight,
+  });
+  searchRow(frame, frame.top, input.query, 'Search sessions by title, driver, or model', `${filtered.length} sessions`);
+
+  const bodyTop = frame.top + 2;
+  const rows: KitRow[] = filtered.length === 0
+    ? [{ label: 'No sessions found. Press Ctrl+N to start a new session.', muted: true }]
+    : filtered.map((s, idx) => ({
+        mark: s.id === input.activeSessionId ? '●' : undefined,
+        markFg: tokens.success,
+        label: s.title,
+        right: `${s.driverId}${s.model ? `:${s.model}` : ''}`,
+        selected: idx === clamped,
+        current: s.id === input.activeSessionId,
+        hitId: `session:${idx}`,
+      }));
+
+  const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
+  if (twoCol) {
+    const listX1 = frame.l + Math.floor((frame.r - frame.l + 1) * 0.56);
+    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
+    frame.hintRight = scrollCountText(res.above, res.below);
+    const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(4, frame.bottom - bodyTop + 1));
+    const lines: InsetLine[] = focused
+      ? [
+          { text: focused.title, style: { fg: tokens.text, bold: true } },
+          { text: focused.id, style: { fg: tokens.textFaint } },
+          { text: '' },
+          { text: `Driver: ${focused.driverId}`, style: { fg: tokens.brand } },
+          { text: `Model: ${focused.model ?? 'default'}`, style: { fg: tokens.textMuted } },
+          ...(focused.branchName ? [{ text: `Branch: ${focused.branchName}`, style: { fg: tokens.textMuted } }] : []),
+          ...(typeof focused.messageCount === 'number' ? [{ text: `Messages: ${focused.messageCount}`, style: { fg: tokens.textMuted } }] : []),
+          { text: `Status: ${focused.status}`, style: { fg: focused.status === 'running' ? tokens.success : tokens.textMuted } },
+          ...(focused.updatedAt ? [{ text: `Updated: ${new Date(focused.updatedAt).toLocaleString()}`, style: { fg: tokens.textFaint } }] : []),
+        ]
+      : [{ text: 'Select a session to switch to it, or press Ctrl+N to start a new one.', style: { fg: tokens.textFaint } }];
+    insetLines(frame.canvas, p, p.l, p.top, lines);
+  } else {
+    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+    frame.hintRight = scrollCountText(res.above, res.below);
+  }
+  return finishModal(frame);
+}
+
+// ---------------------------------------------------------------------------
+// 12. Two-Column Interactive Modules Modal (`/modules`)
+// ---------------------------------------------------------------------------
+
+export interface ModuleModalEntry {
+  readonly id: string;
+  readonly name: string;
+  readonly category: string;
+  readonly description: string;
+  readonly enabled: boolean;
+}
+
+export function filterModuleModalEntries(
+  items: readonly ModuleModalEntry[],
+  query: string,
+): ModuleModalEntry[] {
+  const q = query.trim().toLowerCase();
+  if (q) {
+    const score = (m: ModuleModalEntry): number => {
+      const id = m.id.toLowerCase();
+      const name = m.name.toLowerCase();
+      const cat = m.category.toLowerCase();
+      const desc = m.description.toLowerCase();
+      if (id === q || name === q) return 100;
+      if (id.startsWith(q) || name.startsWith(q)) return 85;
+      if (id.includes(q) || name.includes(q)) return 70;
+      if (cat.includes(q)) return 50;
+      if (desc.includes(q)) return 30;
+      return 0;
+    };
+    return items
+      .map((m) => ({ m, s: score(m) }))
+      .filter((x) => x.s > 0)
+      .sort((a, b) => b.s - a.s)
+      .map((x) => x.m);
+  }
+  // Group deterministically by category when browsing unfiltered so `✦ category` headers align 1:1 with `selectedIndex`
+  const byCat = new Map<string, ModuleModalEntry[]>();
+  for (const m of items) {
+    const cat = m.category || 'extension';
+    const list = byCat.get(cat) ?? [];
+    list.push(m);
+    byCat.set(cat, list);
+  }
+  const ordered: ModuleModalEntry[] = [];
+  for (const list of byCat.values()) ordered.push(...list);
+  return ordered;
+}
+
+export function buildModulesModal(input: {
+  readonly modules: readonly ModuleModalEntry[];
+  readonly query: string;
+  readonly selectedIndex: number;
+  readonly statusNotice?: string | undefined;
+  readonly cols: number;
+  readonly rows: number;
+  readonly isLight?: boolean | undefined;
+  readonly tokens?: TuiThemeTokens | undefined;
+}): SurfaceLayer {
+  const tokens = resolveKitTokens(input.tokens, input.isLight);
+  const filtered = filterModuleModalEntries(input.modules, input.query);
+  const enabledCount = input.modules.filter((m) => m.enabled).length;
+  const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
+  const focused = filtered[clamped];
+
+  const totalCatCount = new Set(input.modules.map((m) => m.category || 'extension')).size;
+  const frame = beginModal(input.cols, input.rows, {
+    title: 'Opt-In Modules',
+    sub: `${enabledCount}/${input.modules.length} enabled`,
+    hints: [['↑↓', 'move'], [input.query.length > 0 ? '⏎' : 'space/⏎', 'toggle live'], ['ctrl+u', 'clear'], ['esc', 'close']],
+    height: fitModalHeight(input.rows, Math.max(12, input.modules.length + totalCatCount + 3)),
+    center: true,
+    tokens,
+    isLight: input.isLight,
+  });
+  searchRow(frame, frame.top, input.query, 'Search modules by id, category, or capability', `${filtered.length} modules`);
+
+  const bodyTop = frame.top + 2;
+  const searching = input.query.trim().length > 0;
+  const rows: KitRow[] = [];
+  if (filtered.length === 0) {
+    rows.push({ label: 'No matching modules.', muted: true });
+  } else {
+    let lastCat: string | undefined;
+    filtered.forEach((m, idx) => {
+      const cat = m.category || 'extension';
+      if (!searching && cat !== lastCat) {
+        rows.push({ header: cat });
+        lastCat = cat;
+      }
+      rows.push({
+        mark: m.enabled ? '●' : '○',
+        markFg: m.enabled ? tokens.success : tokens.textFaint,
+        label: m.id,
+        desc: searching ? `${m.name} · ${cat}` : m.name,
+        right: m.enabled ? '● on' : '○ off',
+        rightFg: m.enabled ? tokens.success : tokens.textFaint,
+        selected: idx === clamped,
+        hitId: `module:${idx}`,
+      });
+    });
+  }
+
+  const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
+  if (twoCol) {
+    const listX1 = frame.l + Math.floor((frame.r - frame.l + 1) * 0.58);
+    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
+    frame.hintRight = scrollCountText(res.above, res.below);
+    const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(4, frame.bottom - bodyTop + 1));
+    const noticeLines: InsetLine[] = input.statusNotice
+      ? [{ text: `✓ ${sanitizeModalInput(input.statusNotice)}`, style: { fg: tokens.success, bold: true } }, { text: '' }]
+      : [];
+    const lines: InsetLine[] = [
+      ...noticeLines,
+      ...(focused
+        ? [
+            { text: focused.name, style: { fg: tokens.text, bold: true } },
+            { text: `${focused.id} · ${focused.category}`, style: { fg: tokens.brand } },
+            { text: '' },
+            { text: `Status: ${focused.enabled ? 'Enabled (active live)' : 'Disabled (zero tables, timers, or RPCs)'}`, style: { fg: focused.enabled ? tokens.success : tokens.textFaint } },
+            { text: '' },
+            { text: focused.description, style: { fg: tokens.textMuted } },
+          ]
+        : [{ text: 'All opt-in modules load lazily via defineModule(...) with zero overhead when off.', style: { fg: tokens.textFaint } }]),
+    ];
+    insetLines(frame.canvas, p, p.l, p.top, lines);
+  } else {
+    let curTop = bodyTop;
+    const innerW = Math.max(1, frame.r - frame.l + 1);
+    if (input.statusNotice && curTop <= frame.bottom) {
+      frame.canvas.put(frame.l, curTop, clipText(input.statusNotice, innerW), { fg: tokens.success, bold: true });
+      curTop += 1;
+    }
+    const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+    frame.hintRight = scrollCountText(res.above, res.below);
+  }
+  return finishModal(frame);
+}

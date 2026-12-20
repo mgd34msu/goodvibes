@@ -1,0 +1,954 @@
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, type Stats } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+
+function joinRawPath(base: string, tail: string): string {
+  if (!tail) return base;
+  if (isAbsolute(tail)) return tail;
+  if (base.endsWith('/') || (process.platform === 'win32' && base.endsWith('\\'))) {
+    return `${base}${tail}`;
+  }
+  return `${base}/${tail}`;
+}
+
+function splitPathForWalk(rawAbs: string): { readonly root: string; readonly segments: string[] } {
+  if (process.platform === 'win32') {
+    const driveMatch = /^([A-Za-z]:[\\/])(.*)$/.exec(rawAbs);
+    if (driveMatch?.[1]) {
+      return { root: driveMatch[1], segments: (driveMatch[2] ?? '').split(/[\\/]+/).filter(Boolean) };
+    }
+    const uncMatch = /^(\\\\[^\\/]+[\\/][^\\/]+)(?:[\\/](.*))?$/.exec(rawAbs);
+    if (uncMatch?.[1]) {
+      return { root: uncMatch[1], segments: (uncMatch[2] ?? '').split(/[\\/]+/).filter(Boolean) };
+    }
+  }
+  const rest = rawAbs.startsWith('/') ? rawAbs.slice(1) : rawAbs;
+  return { root: '/', segments: rest.split('/').filter(Boolean) };
+}
+
+export function resolveRealOrParent(p: string, hops = 0): string {
+  if (hops > 32) {
+    throw new Error(`Too many symlink hops while resolving "${p}"`);
+  }
+  // Prepare raw absolute path WITHOUT lexically collapsing `..` before OS symlink resolution.
+  let rawAbs: string;
+  if (isAbsolute(p)) {
+    rawAbs = p;
+  } else {
+    let baseCwd: string;
+    try {
+      baseCwd = realpathSync(process.cwd());
+    } catch {
+      baseCwd = process.cwd();
+    }
+    rawAbs = joinRawPath(baseCwd, p);
+  }
+
+  // Only use the `realpathSync` fast path when the path contains NO `..` segments:
+  // Bun 1.3.14 on Linux lexically collapses `<symlink>/..` before calling OS `realpath`
+  // when the lexically-collapsed path exists, diverging from POSIX kernel resolution.
+  if (!/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(rawAbs)) {
+    try {
+      return realpathSync(rawAbs);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw err;
+      }
+    }
+  }
+
+  // Component-by-component resolution so every live or dangling symlink is expanded BEFORE `..` collapses it.
+  const initial = splitPathForWalk(rawAbs);
+  let current = initial.root;
+  const remaining = [...initial.segments];
+  let hopCount = hops;
+  let head = 0;
+
+  while (head < remaining.length) {
+    const seg = remaining[head]!;
+    head += 1;
+    if (seg === '' || seg === '.') {
+      continue;
+    }
+    if (seg === '..') {
+      current = dirname(current);
+      continue;
+    }
+    const nextCandidate = join(current, seg);
+    let st: Stats | null = null;
+    try {
+      st = lstatSync(nextCandidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw err;
+      }
+    }
+    if (st && st.isSymbolicLink()) {
+      hopCount += 1;
+      if (hopCount > 32) {
+        throw new Error(`Too many symlink hops while resolving "${p}"`);
+      }
+      const linkTarget = readlinkSync(nextCandidate);
+      const tail = remaining.slice(head);
+      if (isAbsolute(linkTarget)) {
+        const parsedTarget = splitPathForWalk(linkTarget);
+        current = parsedTarget.root;
+        remaining.length = 0;
+        remaining.push(...parsedTarget.segments, ...tail);
+        head = 0;
+      } else {
+        const targetSegs = process.platform === 'win32'
+          ? linkTarget.split(/[\\/]+/).filter(Boolean)
+          : linkTarget.split('/').filter(Boolean);
+        remaining.length = 0;
+        remaining.push(...targetSegs, ...tail);
+        head = 0;
+      }
+      continue;
+    }
+    current = nextCandidate;
+  }
+
+  // Canonicalize the deepest existing prefix via `realpathSync` so OS-level canonical casing
+  // (e.g. macOS APFS `/ETC` -> `/private/etc`, `/Users/alice/.GoodVibes` -> `/Users/alice/.goodvibes`)
+  // and firmlink/mount targets are applied even after `..` traversal or when trailing segments do not exist yet.
+  const missingTail: string[] = [];
+  let probe = current;
+  while (true) {
+    try {
+      const canonicalPrefix = realpathSync(probe);
+      return missingTail.length > 0 ? join(canonicalPrefix, ...missingTail) : canonicalPrefix;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        return current;
+      }
+    }
+    const parent = dirname(probe);
+    if (parent === probe) {
+      return current;
+    }
+    const base = probe.slice(parent.endsWith('/') || parent.endsWith('\\') ? parent.length : parent.length + 1);
+    if (base) missingTail.unshift(base);
+    probe = parent;
+  }
+}
+
+export function isCaseInsensitivePlatform(): boolean {
+  return process.platform === 'darwin' || process.platform === 'win32';
+}
+
+export function normalizePathForCompare(p: string, caseInsensitive = isCaseInsensitivePlatform()): string {
+  const norm = p.length > 1 ? p.replace(/[\\/]+$/, '') : p;
+  return caseInsensitive ? norm.toLowerCase() : norm;
+}
+
+export function isPathEqual(a: string, b: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {
+  return normalizePathForCompare(a, caseInsensitive) === normalizePathForCompare(b, caseInsensitive);
+}
+
+export function isPathAtOrInside(candidate: string, ancestor: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {
+  const candNorm = normalizePathForCompare(candidate, caseInsensitive);
+  const ancNorm = normalizePathForCompare(ancestor, caseInsensitive);
+  if (candNorm === ancNorm) return true;
+  return !escapesRelative(relative(ancNorm, candNorm));
+}
+
+export function isPathStrictlyInside(candidate: string, ancestor: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {
+  const candNorm = normalizePathForCompare(candidate, caseInsensitive);
+  const ancNorm = normalizePathForCompare(ancestor, caseInsensitive);
+  if (candNorm === ancNorm) return false;
+  const rel = relative(ancNorm, candNorm);
+  return rel !== '' && !escapesRelative(rel);
+}
+
+export function escapesRelative(rel: string): boolean {
+  return rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel);
+}
+
+/** Resolve a path through live and dangling symlinks up to 32 hops. */
+export function resolvePathThroughSymlinks(p: string): string {
+  return resolveRealOrParent(p);
+}
+
+/** Canonical set of system root directories forbidden as workspace or PTY roots. */
+export const FORBIDDEN_SYSTEM_ROOTS: ReadonlySet<string> = new Set([
+  '/',
+  '/etc',
+  '/var',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/lib',
+  '/lib64',
+  '/proc',
+  '/sys',
+  '/dev',
+  '/dev/shm',
+  '/boot',
+  '/root',
+  '/home',
+  '/Users',
+  '/tmp',
+  '/private/tmp',
+  '/var/tmp',
+  '/private/var/tmp',
+  '/run',
+  '/var/run',
+  '/var/log',
+  '/var/lib',
+  '/var/spool',
+  '/var/db',
+  '/System',
+  '/Library',
+  '/Applications',
+  '/private',
+  '/private/etc',
+  '/private/var',
+  '/private/var/run',
+  '/private/var/log',
+  '/private/var/db',
+  '/private/var/root',
+]);
+
+export const FORBIDDEN_SYSTEM_PREFIXES: readonly string[] = [
+  '/etc/',
+  '/usr/',
+  '/bin/',
+  '/sbin/',
+  '/lib/',
+  '/lib64/',
+  '/proc/',
+  '/sys/',
+  '/dev/',
+  '/boot/',
+  '/root/',
+  '/run/',
+  '/var/run/',
+  '/var/log/',
+  '/var/lib/',
+  '/var/spool/',
+  '/var/db/',
+  '/System/',
+  '/Library/',
+  '/Applications/',
+  '/private/etc/',
+  '/private/var/run/',
+  '/private/var/log/',
+  '/private/var/db/',
+  '/private/var/root/',
+];
+
+const FORBIDDEN_SYSTEM_ROOTS_LOWER: ReadonlySet<string> = new Set(
+  [...FORBIDDEN_SYSTEM_ROOTS].map((p) => p.toLowerCase()),
+);
+
+const FORBIDDEN_SYSTEM_PREFIXES_LOWER: readonly string[] = FORBIDDEN_SYSTEM_PREFIXES.map((p) => p.toLowerCase());
+
+export function matchesForbiddenSystemPath(candidate: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {
+  const norm = normalizePathForCompare(candidate, caseInsensitive);
+  const roots = caseInsensitive ? FORBIDDEN_SYSTEM_ROOTS_LOWER : FORBIDDEN_SYSTEM_ROOTS;
+  const prefixes = caseInsensitive ? FORBIDDEN_SYSTEM_PREFIXES_LOWER : FORBIDDEN_SYSTEM_PREFIXES;
+  return roots.has(norm) || prefixes.some((prefix) => norm.startsWith(prefix));
+}
+
+export function macPathVariants(pathStr: string): string[] {
+  const variants = new Set<string>([pathStr]);
+  if (/^\/private\//i.test(pathStr)) {
+    variants.add(pathStr.slice('/private'.length));
+  } else if (/^\/(?:tmp|var|etc)(?:\/|$)/i.test(pathStr)) {
+    variants.add(`/private${pathStr}`);
+  }
+  return [...variants];
+}
+
+/** Return canonical GoodVibes product home roots (`~/.goodvibes`, `~/.goodvibes/v3`, `~/.goodvibes/v4`, `~/.goodvibes/next`, and custom `GOODVIBES_HOME`/`GOODVIBES_DAEMON_HOME`) resolved through symlinks. */
+export function listGoodVibesProductHomes(
+  homeDir?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string[] {
+  const effectiveHome = homeDir ?? (env['HOME']?.trim() || homedir());
+  const set = new Set<string>();
+  if (effectiveHome) {
+    const lexicalHome = resolve(effectiveHome);
+    const realHome = resolveRealOrParent(effectiveHome);
+    for (const baseHome of new Set([lexicalHome, realHome])) {
+      const root = join(baseHome, '.goodvibes');
+      const v3 = join(root, 'v3');
+      const v4 = join(root, 'v4');
+      const next = join(root, 'next');
+      for (const p of [root, v3, v4, next]) {
+        set.add(p);
+        try { set.add(resolveRealOrParent(p)); } catch { /* ignore */ }
+      }
+    }
+  }
+  for (const envKey of ['GOODVIBES_HOME', 'GOODVIBES_DAEMON_HOME'] as const) {
+    const raw = env[envKey]?.trim();
+    if (raw) {
+      const abs = resolve(raw);
+      set.add(abs);
+      try { set.add(resolveRealOrParent(raw)); } catch { /* ignore */ }
+    }
+  }
+  return [...set];
+}
+
+/**
+ * List canonical v4-only GoodVibes worktree root directories (`~/.goodvibes/v4/worktrees`
+ * plus custom `GOODVIBES_HOME`/`GOODVIBES_DAEMON_HOME` worktrees when NOT resolving to v3 `~/.goodvibes` or `~/.goodvibes/v3`).
+ * NEVER includes v3 `~/.goodvibes/worktrees` or `~/.goodvibes/v3/worktrees`.
+ */
+export function listV4GoodVibesWorktreeRoots(
+  homeDir?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const home = homeDir ?? env['HOME'] ?? homedir();
+  const isEqualOrInside = (candidate: string, ancestor: string): boolean =>
+    isPathAtOrInside(candidate, ancestor);
+  const v3Bases = new Set<string>();
+  const v4Bases = new Set<string>();
+  const roots = new Set<string>();
+  if (home) {
+    const v3 = resolve(join(home, '.goodvibes'));
+    const v4 = resolve(join(home, '.goodvibes', 'v4'));
+    for (const variant of macPathVariants(v3)) v3Bases.add(variant);
+    try {
+      for (const variant of macPathVariants(resolveRealOrParent(v3))) v3Bases.add(variant);
+    } catch { /* ignore */ }
+    for (const variant of macPathVariants(v4)) v4Bases.add(variant);
+    try {
+      for (const variant of macPathVariants(resolveRealOrParent(v4))) v4Bases.add(variant);
+    } catch { /* ignore */ }
+    roots.add(join(v4, 'worktrees'));
+    try { roots.add(join(resolveRealOrParent(v4), 'worktrees')); } catch { /* ignore */ }
+  }
+  const isDisallowedV3Location = (candidate: string): boolean => {
+    const variants = macPathVariants(candidate);
+    const insideV3 = variants.some((c) => [...v3Bases].some((v3b) => isEqualOrInside(c, v3b)));
+    if (!insideV3) return false;
+    const insideV4 = variants.some((c) => [...v4Bases].some((v4b) => isEqualOrInside(c, v4b)));
+    return !insideV4;
+  };
+  for (const envKey of ['GOODVIBES_HOME', 'GOODVIBES_DAEMON_HOME'] as const) {
+    const raw = env[envKey]?.trim();
+    if (!raw) continue;
+    const abs = resolve(raw);
+    let real = abs;
+    try { real = resolveRealOrParent(raw); } catch { /* ignore */ }
+    if (isDisallowedV3Location(abs) || isDisallowedV3Location(real)) continue;
+    roots.add(join(abs, 'worktrees'));
+    roots.add(join(real, 'worktrees'));
+  }
+  return [...roots];
+}
+
+export function isV4GoodVibesWorktreePathImpl(
+  rawPath: string,
+  homeDir: string | undefined,
+  env: NodeJS.ProcessEnv,
+  caseInsensitive: boolean,
+): boolean {
+  const abs = resolve(rawPath);
+  const absNorm = abs.length > 1 ? abs.replace(/\/+$/, '') : abs;
+  const real = resolveRealOrParent(rawPath);
+  const realNorm = real.length > 1 ? real.replace(/\/+$/, '') : real;
+  const wtRoots = listV4GoodVibesWorktreeRoots(homeDir, env).flatMap((r) => macPathVariants(r));
+  const insideAnyRoot = (candidate: string): boolean =>
+    wtRoots.some((wtRoot) => isPathStrictlyInside(candidate, wtRoot, caseInsensitive));
+  return insideAnyRoot(absNorm) && insideAnyRoot(realNorm);
+}
+
+/**
+ * Return true ONLY when both the lexical and symlink-resolved forms of `rawPath`
+ * sit strictly inside a v4 GoodVibes worktree root (`~/.goodvibes/v4/worktrees/<id>`).
+ * Never matches v3 `~/.goodvibes/worktrees/*` or the `worktrees` parent directory itself.
+ */
+export function isV4GoodVibesWorktreePath(
+  rawPath: string,
+  homeDir?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return isV4GoodVibesWorktreePathImpl(rawPath, homeDir, env, isCaseInsensitivePlatform());
+}
+
+/**
+ * Refuse any path targeting GoodVibes's own product homes (`~/.goodvibes`, `~/.goodvibes/v4`),
+ * while carving out legitimate v4 worktrees under `~/.goodvibes/v4/worktrees/<id>`.
+ * v3 `~/.goodvibes/worktrees/*` remains strictly refused.
+ */
+export function assertNotGoodVibesProductHome(resolvedPath: string, label = 'path'): void {
+  const realPath = resolveRealOrParent(resolvedPath);
+  if (isV4GoodVibesWorktreePath(resolvedPath) && isV4GoodVibesWorktreePath(realPath)) {
+    return;
+  }
+  const candidates = new Set<string>([
+    resolvedPath.length > 1 ? resolvedPath.replace(/\/+$/, '') : resolvedPath,
+    realPath.length > 1 ? realPath.replace(/\/+$/, '') : realPath,
+  ]);
+  for (const prodHome of listGoodVibesProductHomes()) {
+    const pNorm = prodHome.length > 1 ? prodHome.replace(/\/+$/, '') : prodHome;
+    for (const norm of candidates) {
+      if (isPathAtOrInside(norm, pNorm)) {
+        throw new Error(`Refused access to GoodVibes product home "${pNorm}" via ${label}`);
+      }
+    }
+  }
+}
+
+/**
+ * Resolve `rawPath` through symlinks and reject system root directories, system subtrees,
+ * and shared world-writable temp roots (`/tmp`, `/private/tmp`, `/var/tmp`, `/private/var/tmp`, `/dev/shm`)
+ * so no sandbox backend can overmount host system or shared temp paths.
+ */
+export function assertNotForbiddenSystemCwd(
+  rawPath: string,
+  label = 'working directory',
+  caseInsensitive = isCaseInsensitivePlatform(),
+): string {
+  const abs = resolve(rawPath);
+  const absNorm = abs.length > 1 ? abs.replace(/\/+$/, '') : abs;
+  const real = resolveRealOrParent(rawPath);
+  const realNorm = real.length > 1 ? real.replace(/\/+$/, '') : real;
+  for (const candidate of [absNorm, realNorm]) {
+    if (matchesForbiddenSystemPath(candidate, caseInsensitive)) {
+      throw new Error(`Refused to use system root "${candidate}" as ${label}`);
+    }
+  }
+  return realNorm;
+}
+
+/**
+ * Resolve `rawPath` through symlinks and reject system root directories, system subtrees,
+ * or GoodVibes's own product homes (`~/.goodvibes`, `~/.goodvibes/v4`).
+ * Single canonical home used by daemon, PTY, and policy layers.
+ */
+export function assertSafeWorkspaceDir(rawPath: string, label = 'workspace path'): string {
+  const abs = resolve(rawPath);
+  const absNorm = abs.length > 1 ? abs.replace(/\/+$/, '') : abs;
+  const realNorm = assertNotForbiddenSystemCwd(rawPath, label);
+  for (const candidate of [absNorm, realNorm]) {
+    assertNotGoodVibesProductHome(candidate, label);
+  }
+  return realNorm;
+}
+
+/** Ensure `targetPath` resolves cleanly inside `workspaceRoot` AND never targets GoodVibes's own product home. */
+export function assertWithinWorkspace(workspaceRoot: string, targetPath: string): string {
+  const lexicalRoot = resolve(workspaceRoot);
+  const root = resolveRealOrParent(workspaceRoot);
+  const lexicalFull = isAbsolute(targetPath) ? resolve(targetPath) : resolve(root, targetPath);
+  const lexEscapesReal = !isPathAtOrInside(lexicalFull, root);
+  const lexEscapesLex = !isPathAtOrInside(lexicalFull, lexicalRoot);
+  // On macOS, `/var`, `/tmp`, and `/etc` are OS symlinks to `/private/{var,tmp,etc}`.
+  // When `workspaceRoot` is already canonical (`/private/var/...`) and an absolute `targetPath`
+  // arrives via its lexical alias (`/var/...`), allow the macOS OS-alias variant through lexical
+  // screening — the realpath component check below still enforces strict workspace containment.
+  const lexMatchesMacAlias =
+    process.platform === 'darwin'
+    && isAbsolute(targetPath)
+    && macPathVariants(lexicalFull).some((v) => isPathAtOrInside(v, root) || isPathAtOrInside(v, lexicalRoot));
+  if (lexEscapesReal && lexEscapesLex && !lexMatchesMacAlias) {
+    throw new Error(`Path "${targetPath}" escapes workspace root "${root}"`);
+  }
+  // Resolve symlinks component-by-component BEFORE `..` collapses them!
+  const rawFull = isAbsolute(targetPath) ? targetPath : joinRawPath(root, targetPath);
+  const realFull = resolveRealOrParent(rawFull);
+  if (!isPathAtOrInside(realFull, root)) {
+    throw new Error(`Path "${targetPath}" escapes workspace root "${root}" via symlink`);
+  }
+  if (!isPathEqual(lexicalRoot, root) && !isAbsolute(targetPath)) {
+    const rawLexFull = joinRawPath(lexicalRoot, targetPath);
+    const realLexFull = resolveRealOrParent(rawLexFull);
+    if (!isPathAtOrInside(realLexFull, root)) {
+      throw new Error(`Path "${targetPath}" escapes workspace root "${root}" via symlink`);
+    }
+    assertNotGoodVibesProductHome(realLexFull, `target "${targetPath}"`);
+  }
+  assertNotGoodVibesProductHome(lexicalFull, `target "${targetPath}"`);
+  assertNotGoodVibesProductHome(realFull, `target "${targetPath}"`);
+  return realFull;
+}
+
+const SAFE_TMP_CWD_PREFIX_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const privateSafeTmpCwdCache = new Map<string, string>();
+const fallbackPrivateTmpDirs = new Set<string>();
+let fallbackCleanupRegistered = false;
+
+function registerFallbackPrivateTmpCleanup(dirPath: string): void {
+  fallbackPrivateTmpDirs.add(dirPath);
+  if (fallbackCleanupRegistered) return;
+  fallbackCleanupRegistered = true;
+  process.once('exit', () => {
+    for (const d of fallbackPrivateTmpDirs) {
+      try { rmSync(d, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  });
+}
+
+function tryVerifyPrivateSafeTmpDir(candidate: string): string | null {
+  let st: Stats;
+  try {
+    st = lstatSync(candidate);
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    return null;
+  }
+  if (process.platform !== 'win32' && typeof process.getuid === 'function') {
+    const uid = process.getuid();
+    if (st.uid !== uid) {
+      return null;
+    }
+    if ((st.mode & 0o077) !== 0) {
+      try {
+        chmodSync(candidate, 0o700);
+      } catch {
+        return null;
+      }
+      let after: Stats;
+      try {
+        after = lstatSync(candidate);
+      } catch {
+        return null;
+      }
+      if (after.isSymbolicLink() || !after.isDirectory() || after.uid !== uid || (after.mode & 0o077) !== 0) {
+        return null;
+      }
+    }
+  }
+  try {
+    return assertSafeWorkspaceDir(candidate, 'private safe temporary working directory');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Provision and verify a dedicated, private (`0o700`), per-UID subdirectory under `os.tmpdir()`
+ * suitable as a safe working directory for `runContained` / `spawnContainedProcess` (never `/`,
+ * `/tmp`, another user's directory, a symlink, or GoodVibes's product home).
+ *
+ * Resilient to local multi-user squatting in shared `/tmp`: if the predictable per-UID path is
+ * pre-created by another UID, is a symlink/non-directory, or cannot be tightened to `0o700`,
+ * falls back cleanly to a cryptographically randomized `mkdtempSync` private directory.
+ */
+export function ensurePrivateSafeTmpCwd(prefix: string): string {
+  const cleanPrefix = prefix.trim();
+  if (!SAFE_TMP_CWD_PREFIX_RE.test(cleanPrefix) || cleanPrefix.includes('..')) {
+    throw new Error(`Invalid private safe temp cwd prefix "${prefix}"`);
+  }
+  const baseTmp = tmpdir();
+  const cacheKey = `${baseTmp}\0${cleanPrefix}`;
+  const cached = privateSafeTmpCwdCache.get(cacheKey);
+  if (cached) {
+    const verifiedCached = tryVerifyPrivateSafeTmpDir(cached);
+    if (verifiedCached !== null) return verifiedCached;
+    privateSafeTmpCwdCache.delete(cacheKey);
+  }
+
+  const uidTag = typeof process.getuid === 'function' ? String(process.getuid()) : String(process.pid);
+  const candidate = join(baseTmp, `${cleanPrefix}-${uidTag}`);
+  try {
+    let st: Stats | undefined;
+    try {
+      st = lstatSync(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT') st = undefined;
+    }
+    if (!st) {
+      mkdirSync(candidate, { recursive: true, mode: 0o700 });
+    }
+  } catch {
+    // Predictable path could not be created (e.g. squatted by another UID); fall back to mkdtempSync below.
+  }
+
+  const verifiedPredictable = tryVerifyPrivateSafeTmpDir(candidate);
+  if (verifiedPredictable !== null) {
+    privateSafeTmpCwdCache.set(cacheKey, verifiedPredictable);
+    return verifiedPredictable;
+  }
+
+  // Predictable path is squatted or unusable: allocate an exclusive O_CREAT|O_EXCL 0o700 directory.
+  const fallbackDir = mkdtempSync(join(baseTmp, `${cleanPrefix}-${uidTag}-`));
+  try { chmodSync(fallbackDir, 0o700); } catch { /* verified below */ }
+  const verifiedFallback = tryVerifyPrivateSafeTmpDir(fallbackDir);
+  if (verifiedFallback === null) {
+    try { rmSync(fallbackDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    throw new Error(`Refused private temp cwd "${fallbackDir}": failed ownership/0700 verification`);
+  }
+  registerFallbackPrivateTmpCleanup(verifiedFallback);
+  privateSafeTmpCwdCache.set(cacheKey, verifiedFallback);
+  return verifiedFallback;
+}
+
+export const SEATBELT_DENIED_HOME_SUBPATHS: readonly string[] = [
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.kube',
+  '.docker',
+  '.goodvibes',
+  '.bashrc',
+  '.zshrc',
+  '.profile',
+  '.bash_profile',
+  '.zprofile',
+  '.zshenv',
+  '.zlogin',
+  '.zlogout',
+  '.bash_login',
+  '.bash_logout',
+  '.bash_aliases',
+  '.envrc',
+  '.direnvrc',
+  '.gitconfig',
+  '.npmrc',
+  '.netrc',
+  '.git-credentials',
+  '.pypirc',
+  '.yarnrc',
+  '.yarnrc.yml',
+  '.gem/credentials',
+  '.cargo/credentials',
+  '.cargo/credentials.toml',
+  '.config/gh',
+  '.config/hub',
+  '.config/git/config',
+  '.config/git/credentials',
+  '.config/gcloud',
+  '.config/fish',
+  '.config/direnv',
+  '.config/autostart',
+  '.config/systemd',
+  '.config/environment.d',
+  '.azure',
+  '.config/op',
+  '.password-store',
+  '.local/share/keyrings',
+  '.mozilla',
+  '.cache/mozilla',
+  '.config/google-chrome',
+  '.config/chromium',
+  '.config/BraveSoftware',
+  '.config/microsoft-edge',
+  '.cache/google-chrome',
+  '.cache/chromium',
+  '.cache/BraveSoftware',
+  '.cache/microsoft-edge',
+  '.bash_history',
+  '.zsh_history',
+  '.local/share/fish/fish_history',
+  '.python_history',
+  '.node_repl_history',
+  '.psql_history',
+  '.mysql_history',
+  'Library/Keychains',
+  'Library/Cookies',
+  'Library/Messages',
+  'Library/Mail',
+  'Library/Safari',
+  'Library/LaunchAgents',
+  'Library/Application Support/Firefox',
+  'Library/Application Support/Google/Chrome',
+  'Library/Application Support/Chromium',
+  'Library/Application Support/BraveSoftware',
+];
+
+export const SEATBELT_ALLOWED_HOME_TOOLCHAINS: readonly string[] = [
+  '.bun',
+  '.cargo/bin',
+  '.cargo/config.toml',
+  '.cargo/config',
+  '.rustup',
+  '.nvm',
+  '.fnm',
+  '.volta',
+  '.asdf',
+  '.local/share/mise',
+  '.local/bin',
+  '.pyenv',
+  '.rbenv',
+];
+
+/**
+ * Home subpaths that toolchains legitimately need read/exec access to (e.g. Cargo config,
+ * `$HOME` toolchain & `$PATH` bin directories) but MUST be write-denied across Seatbelt,
+ * bwrap, and Landlock so a command running with `cwd = $HOME` cannot plant persistent
+ * host code-execution hooks (`rustc-wrapper`, `target.*.runner`, `~/.bun/bin/*`, `~/bin/*`, etc.).
+ */
+export const SEATBELT_WRITE_ONLY_DENIED_HOME_ENTRIES: ReadonlyArray<{ readonly sub: string; readonly kind: 'file' | 'dir' }> = [
+  { sub: '.cargo/config.toml', kind: 'file' },
+  { sub: '.cargo/config', kind: 'file' },
+  { sub: '.bun', kind: 'dir' },
+  { sub: '.cargo/bin', kind: 'dir' },
+  { sub: '.rustup', kind: 'dir' },
+  { sub: '.nvm', kind: 'dir' },
+  { sub: '.fnm', kind: 'dir' },
+  { sub: '.volta', kind: 'dir' },
+  { sub: '.asdf', kind: 'dir' },
+  { sub: '.local/share/mise', kind: 'dir' },
+  { sub: '.local/bin', kind: 'dir' },
+  { sub: '.pyenv', kind: 'dir' },
+  { sub: '.rbenv', kind: 'dir' },
+  { sub: 'bin', kind: 'dir' },
+];
+
+export const SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS: readonly string[] =
+  SEATBELT_WRITE_ONLY_DENIED_HOME_ENTRIES.map((e) => e.sub);
+
+const PROTECTED_COVER_ROOTS: ReadonlySet<string> = new Set([
+  '/',
+  '/dev',
+  '/dev/null',
+  '/dev/tty',
+  '/dev/shm',
+  '/proc',
+  '/sys',
+  '/run',
+  '/var/run',
+  '/tmp',
+  '/private/tmp',
+  '/var/tmp',
+  '/private/var/tmp',
+  '/boot',
+  '/root',
+  '/home',
+  '/Users',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/lib',
+  '/lib64',
+  '/System',
+  '/Library',
+  '/etc',
+  '/private',
+  '/private/etc',
+  '/var',
+  '/private/var',
+]);
+
+const PROTECTED_COVER_ROOTS_LOWER: ReadonlySet<string> = new Set(
+  [...PROTECTED_COVER_ROOTS].map((p) => p.toLowerCase()),
+);
+
+export function isProtectedCoverRoot(candidate: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {
+  const norm = normalizePathForCompare(candidate, caseInsensitive);
+  return (caseInsensitive ? PROTECTED_COVER_ROOTS_LOWER : PROTECTED_COVER_ROOTS).has(norm);
+}
+
+export function pathEntryLstat(p: string): ReturnType<typeof lstatSync> | null {
+  try {
+    return lstatSync(p);
+  } catch {
+    return null;
+  }
+}
+
+export interface RelocatedSensitiveEntry {
+  readonly path: string;
+  readonly kind: 'file' | 'dir';
+}
+
+const XDG_CONFIG_SENSITIVE_SUBPATHS: ReadonlyArray<{ readonly sub: string; readonly kind: 'file' | 'dir' }> = [
+  { sub: 'gcloud', kind: 'dir' },
+  { sub: 'gh', kind: 'dir' },
+  { sub: 'hub', kind: 'file' },
+  { sub: 'op', kind: 'dir' },
+  { sub: 'fish', kind: 'dir' },
+  { sub: 'direnv', kind: 'dir' },
+  { sub: 'autostart', kind: 'dir' },
+  { sub: 'systemd', kind: 'dir' },
+  { sub: 'environment.d', kind: 'dir' },
+  { sub: 'google-chrome', kind: 'dir' },
+  { sub: 'chromium', kind: 'dir' },
+  { sub: 'BraveSoftware', kind: 'dir' },
+  { sub: 'microsoft-edge', kind: 'dir' },
+  { sub: 'git/config', kind: 'file' },
+  { sub: 'git/credentials', kind: 'file' },
+];
+
+const XDG_DATA_SENSITIVE_SUBPATHS: ReadonlyArray<{ readonly sub: string; readonly kind: 'file' | 'dir' }> = [
+  { sub: 'keyrings', kind: 'dir' },
+  { sub: 'fish/fish_history', kind: 'file' },
+];
+
+const XDG_CACHE_SENSITIVE_SUBPATHS: ReadonlyArray<{ readonly sub: string; readonly kind: 'file' | 'dir' }> = [
+  { sub: 'google-chrome', kind: 'dir' },
+  { sub: 'chromium', kind: 'dir' },
+  { sub: 'mozilla', kind: 'dir' },
+  { sub: 'BraveSoftware', kind: 'dir' },
+  { sub: 'microsoft-edge', kind: 'dir' },
+];
+
+const ZDOTDIR_SENSITIVE_FILES: readonly string[] = [
+  '.zshrc',
+  '.zprofile',
+  '.zshenv',
+  '.zlogin',
+  '.zlogout',
+];
+
+/**
+ * Collect relocated sensitive credential/state/dotfile paths configured via environment
+ * variables (`GNUPGHOME`, `KUBECONFIG`, `DOCKER_CONFIG`, `AWS_SHARED_CREDENTIALS_FILE`,
+ * `AWS_CONFIG_FILE`, `NPM_CONFIG_USERCONFIG`, `GH_CONFIG_DIR`, `CLOUDSDK_CONFIG`,
+ * `AZURE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `CARGO_HOME`,
+ * `ZDOTDIR`, `HISTFILE`) so both Linux `bwrap` and macOS Seatbelt deny them.
+ */
+export function collectRelocatedSensitiveEnvPaths(
+  homeDir: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): RelocatedSensitiveEntry[] {
+  const realHome = homeDir ? resolveRealOrParent(homeDir) : '';
+  const lexHome = homeDir ? resolve(homeDir) : '';
+  const isHomeOrAncestor = (candidate: string): boolean => {
+    for (const h of [lexHome, realHome]) {
+      if (!h) continue;
+      if (candidate === h || !escapesRelative(relative(candidate, h))) return true;
+    }
+    return false;
+  };
+  const resolveEnvTarget = (raw: string | undefined): string | null => {
+    const trimmed = raw?.trim();
+    if (!trimmed) return null;
+    let expanded = trimmed;
+    if (trimmed === '~' && homeDir) {
+      expanded = homeDir;
+    } else if (trimmed.startsWith('~/') && homeDir) {
+      expanded = join(homeDir, trimmed.slice(2));
+    }
+    if (!isAbsolute(expanded)) return null;
+    const abs = resolve(expanded);
+    const norm = abs.length > 1 ? abs.replace(/\/+$/, '') : abs;
+    if (isProtectedCoverRoot(norm) || isHomeOrAncestor(norm)) return null;
+    return norm;
+  };
+
+  const map = new Map<string, 'file' | 'dir'>();
+  const add = (target: string | null, kind: 'file' | 'dir'): void => {
+    if (!target) return;
+    if (isProtectedCoverRoot(target) || isHomeOrAncestor(target)) return;
+    const prev = map.get(target);
+    if (!prev || (prev === 'file' && kind === 'dir')) {
+      map.set(target, kind);
+    }
+  };
+
+  for (const dirVar of ['GNUPGHOME', 'DOCKER_CONFIG', 'GH_CONFIG_DIR', 'CLOUDSDK_CONFIG', 'AZURE_CONFIG_DIR'] as const) {
+    add(resolveEnvTarget(env[dirVar]), 'dir');
+  }
+  for (const fileVar of ['AWS_SHARED_CREDENTIALS_FILE', 'AWS_CONFIG_FILE', 'NPM_CONFIG_USERCONFIG', 'HISTFILE', 'GIT_CONFIG_GLOBAL'] as const) {
+    add(resolveEnvTarget(env[fileVar]), 'file');
+  }
+  const rawKube = env['KUBECONFIG']?.trim();
+  if (rawKube) {
+    for (const part of rawKube.split(delimiter)) {
+      add(resolveEnvTarget(part), 'file');
+    }
+  }
+  const xdgConfig = resolveEnvTarget(env['XDG_CONFIG_HOME']);
+  if (xdgConfig) {
+    for (const item of XDG_CONFIG_SENSITIVE_SUBPATHS) {
+      add(join(xdgConfig, item.sub), item.kind);
+    }
+  }
+  const xdgData = resolveEnvTarget(env['XDG_DATA_HOME']);
+  if (xdgData) {
+    for (const item of XDG_DATA_SENSITIVE_SUBPATHS) {
+      add(join(xdgData, item.sub), item.kind);
+    }
+  }
+  const xdgCache = resolveEnvTarget(env['XDG_CACHE_HOME']);
+  if (xdgCache) {
+    for (const item of XDG_CACHE_SENSITIVE_SUBPATHS) {
+      add(join(xdgCache, item.sub), item.kind);
+    }
+  }
+  const cargoHome = resolveEnvTarget(env['CARGO_HOME']);
+  if (cargoHome) {
+    add(join(cargoHome, 'credentials'), 'file');
+    add(join(cargoHome, 'credentials.toml'), 'file');
+  }
+  const zdotdir = resolveEnvTarget(env['ZDOTDIR']);
+  if (zdotdir) {
+    for (const rcFile of ZDOTDIR_SENSITIVE_FILES) {
+      add(join(zdotdir, rcFile), 'file');
+    }
+  }
+
+  return [...map.entries()].map(([path, kind]) => ({ path, kind }));
+}
+
+/**
+ * Collect relocated execution-persistence config and executable toolchain paths (e.g.
+ * `$CARGO_HOME/config.toml`, `$CARGO_HOME/config`, `$CARGO_HOME/bin`, `$RUSTUP_HOME`,
+ * `$BUN_INSTALL`, `$GOBIN`, `$NVM_DIR`, `$VOLTA_HOME`, `$PYENV_ROOT`, `$RBENV_ROOT`)
+ * that remain readable by toolchains but must be write-denied across Seatbelt, `bwrap`, and Landlock.
+ */
+export function collectRelocatedWriteDeniedEnvPaths(
+  homeDir: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): RelocatedSensitiveEntry[] {
+  const realHome = homeDir ? resolveRealOrParent(homeDir) : '';
+  const lexHome = homeDir ? resolve(homeDir) : '';
+  const isHomeOrAncestor = (candidate: string): boolean => {
+    for (const h of [lexHome, realHome]) {
+      if (!h) continue;
+      if (isPathAtOrInside(h, candidate)) return true;
+    }
+    return false;
+  };
+  const resolveEnvTarget = (raw: string | undefined): string | null => {
+    const trimmed = raw?.trim();
+    if (!trimmed) return null;
+    let expanded = trimmed;
+    if (trimmed === '~' && homeDir) {
+      expanded = homeDir;
+    } else if (trimmed.startsWith('~/') && homeDir) {
+      expanded = join(homeDir, trimmed.slice(2));
+    }
+    if (!isAbsolute(expanded)) return null;
+    const abs = resolve(expanded);
+    const norm = abs.length > 1 ? abs.replace(/\/+$/, '') : abs;
+    if (isProtectedCoverRoot(norm) || isHomeOrAncestor(norm)) return null;
+    return norm;
+  };
+
+  const map = new Map<string, 'file' | 'dir'>();
+  const add = (target: string | null, kind: 'file' | 'dir'): void => {
+    if (!target) return;
+    if (isProtectedCoverRoot(target) || isHomeOrAncestor(target)) return;
+    const prev = map.get(target);
+    if (!prev || (prev === 'file' && kind === 'dir')) {
+      map.set(target, kind);
+    }
+  };
+
+  const cargoHome = resolveEnvTarget(env['CARGO_HOME']);
+  if (cargoHome) {
+    add(join(cargoHome, 'config.toml'), 'file');
+    add(join(cargoHome, 'config'), 'file');
+    add(join(cargoHome, 'bin'), 'dir');
+  }
+  for (const dirVar of [
+    'RUSTUP_HOME',
+    'BUN_INSTALL',
+    'GOBIN',
+    'NVM_DIR',
+    'FNM_DIR',
+    'VOLTA_HOME',
+    'ASDF_DATA_DIR',
+    'MISE_DATA_DIR',
+    'PYENV_ROOT',
+    'RBENV_ROOT',
+  ] as const) {
+    add(resolveEnvTarget(env[dirVar]), 'dir');
+  }
+  return [...map.entries()].map(([path, kind]) => ({ path, kind }));
+}

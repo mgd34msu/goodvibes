@@ -48,7 +48,16 @@ function continuation(value: unknown): JevContinuation {
 
 function binding(value: unknown): JevDecisionBinding {
   const record = object(value, JEV_DECISION_BINDING_KEYS);
-  return Object.freeze(Object.fromEntries(JEV_DECISION_BINDING_KEYS.map((key) => [key, refString(record[key])]))) as unknown as JevDecisionBinding;
+  return Object.freeze({
+    sourceId: refString(record['sourceId']),
+    inputRevision: refString(record['inputRevision']),
+    actionId: refString(record['actionId']),
+    actionRevision: refString(record['actionRevision']),
+    authorityId: refString(record['authorityId']),
+    authorityRevision: refString(record['authorityRevision']),
+    scopeId: refString(record['scopeId']),
+    scopeRevision: refString(record['scopeRevision']),
+  });
 }
 
 function list<T>(value: unknown, parse: (item: unknown) => T, minimum = 0): readonly T[] {

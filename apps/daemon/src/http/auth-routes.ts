@@ -1,0 +1,478 @@
+import { randomBytes } from 'node:crypto';
+import { z } from 'zod';
+import { STEP_UP_ASSERTION_HEADER } from '@goodvibes/mod-remote-access';
+import {
+  hasRelayedHeader,
+  isAllowedWsOrigin,
+  isLoopbackHostName,
+  isRelayedHttpRequest,
+  makeRoomForSessionEntry,
+  relayStepUpVerifiedStorage,
+  requestRelayedStorage,
+  securityHeaders,
+  toPrincipalKey,
+  type AuthPrincipal,
+} from '../auth-principals.ts';
+import type { DaemonContext } from '../daemon-context.ts';
+import {
+  canUseLocalSessionBootstrap,
+  constantTimeEqualUtf8,
+  LOCAL_BOOTSTRAP_HEADER,
+  type HttpRequestContext,
+} from './loopback-uid.ts';
+import type { HttpRequestHelpers, HttpRouterState } from './shared.ts';
+
+const PairRedeemSchema = z.object({
+  code: z.string().trim().min(4).max(128),
+  deviceName: z.string().trim().min(1).max(120),
+  principalId: z.string().trim().min(1).max(120),
+});
+
+export interface AuthRouteHandlers {
+  readonly handleWsTicket: (req: Request, httpCtx: HttpRequestContext, helpers: HttpRequestHelpers) => Promise<Response>;
+  readonly handleLogout: (req: Request, helpers: HttpRequestHelpers) => Response;
+  readonly handleLocalSession: (req: Request, httpCtx: HttpRequestContext, helpers: HttpRequestHelpers) => Response;
+  readonly handleBrowserSession: (req: Request, httpCtx: HttpRequestContext, helpers: HttpRequestHelpers) => Promise<Response>;
+  readonly handlePairRedeem: (req: Request, helpers: HttpRequestHelpers) => Response | Promise<Response>;
+}
+
+export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouterState): AuthRouteHandlers {
+  const { host, token, clockNow, managedPolicy, sink, live, auth } = daemon;
+
+  // Sliding-window failed-attempt rate limiter for POST /api/pair/redeem (10 failures / 60s per client, bounded to 10k IPs)
+  const pairFailTimestamps = new Map<string, number[]>();
+  const MAX_PAIR_TRACKED_IPS = 10_000;
+  const recordPairFailure = (clientKey: string, nowMs: number): void => {
+    const existing = pairFailTimestamps.get(clientKey);
+    if (existing) {
+      // Refresh LRU insertion order on touch
+      pairFailTimestamps.delete(clientKey);
+    } else if (pairFailTimestamps.size >= MAX_PAIR_TRACKED_IPS) {
+      for (const [k, list] of pairFailTimestamps.entries()) {
+        if (list.every((ts) => nowMs - ts >= 60_000)) pairFailTimestamps.delete(k);
+        if (pairFailTimestamps.size < MAX_PAIR_TRACKED_IPS) break;
+      }
+      if (pairFailTimestamps.size >= MAX_PAIR_TRACKED_IPS) {
+        const oldestKey = pairFailTimestamps.keys().next().value;
+        if (oldestKey !== undefined) pairFailTimestamps.delete(oldestKey);
+      }
+    }
+    const latestFails = (existing ?? []).filter((ts) => nowMs - ts < 60_000);
+    latestFails.push(nowMs);
+    pairFailTimestamps.set(clientKey, latestFails);
+  };
+
+  const handleWsTicket: AuthRouteHandlers['handleWsTicket'] = async (req, httpCtx, helpers) => {
+    const { url, reqOrigin, allowedCorsOrigin, withCors, isAllowedForRequest, classifyRequestTransport, evaluateHttpRouteStepUp } = helpers;
+    const syncAuthRes = auth.resolveRequestAuth(req);
+    const needsAsyncCfAuth = !syncAuthRes && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
+    const authRes = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : syncAuthRes;
+    if (!authRes) return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
+    if (!isAllowedForRequest(authRes.viaCookie)) {
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+    }
+    const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
+    if (badRelayCode) return withCors(badRelayCode);
+    const reqTransport = classifyRequestTransport(authRes);
+    const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
+    if (req.signal.aborted) {
+      return withCors(new Response('Client Closed Request', { status: 499 }));
+    }
+    let liveAuth = authRes;
+    let stepUpVerifiedOnTicketMint = false;
+    if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
+      const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
+        ?? req.headers.get('x-goodvibes-step-up-assertion')
+        ?? undefined;
+      const stepUpBlock = await evaluateHttpRouteStepUp({
+        principal: liveAuth.principal,
+        bindingMethod: 'POST',
+        bindingPath: url.pathname,
+        assertionHeader,
+        validatedOrigin: allowedCorsOrigin,
+        boundPort: httpCtx.boundPort,
+      });
+      if (req.signal.aborted) {
+        return withCors(new Response('Client Closed Request', { status: 499 }));
+      }
+      if (live.daemonStopped || sink.isClosed()) {
+        return withCors(new Response('Service Unavailable', { status: 503 }));
+      }
+      if (stepUpBlock) {
+        return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
+      }
+      const postStepUpAuth = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : auth.resolveRequestAuth(req);
+      if (!auth.isSameAuthContinuity(authRes, postStepUpAuth)) {
+        return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
+      }
+      const postStepUpBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+      if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
+      liveAuth = postStepUpAuth;
+      stepUpVerifiedOnTicketMint = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+    } else if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() === true) {
+      stepUpVerifiedOnTicketMint = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+    }
+    const nowMs = clockNow();
+    const principalKey = toPrincipalKey(liveAuth.principal);
+    if (!makeRoomForSessionEntry(auth.wsTickets, principalKey, auth.MAX_WS_TICKETS, auth.MAX_WS_TICKETS_PER_DEVICE, nowMs)) {
+      return withCors(
+        Response.json(
+          { ok: false, error: 'Too many active sessions', message: 'Too many active sessions', code: 'RATE_LIMITED' },
+          { status: 429, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
+        ),
+      );
+    }
+    const ticket = randomBytes(24).toString('base64url');
+    const rawExpiresAt = nowMs + auth.WS_TICKET_TTL_MS;
+    const expiresAt = liveAuth.principal.credentialExpiresAt !== undefined
+      ? Math.min(rawExpiresAt, liveAuth.principal.credentialExpiresAt)
+      : rawExpiresAt;
+    if (expiresAt <= nowMs) {
+      return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Credential expired' }, { status: 401 }));
+    }
+    auth.wsTickets.set(ticket, {
+      rawToken: liveAuth.rawToken,
+      principal: liveAuth.principal,
+      authSource: liveAuth.authSource ?? 'token',
+      origin: reqOrigin,
+      expiresAt,
+      principalKey,
+      ...(liveAuth.cookieId ? { cookieId: liveAuth.cookieId } : {}),
+    });
+    if (state.stepUpVerifiedWsTickets.size > auth.MAX_WS_TICKETS) {
+      for (const k of state.stepUpVerifiedWsTickets.keys()) {
+        if (!auth.wsTickets.has(k)) state.stepUpVerifiedWsTickets.delete(k);
+      }
+    }
+    if (stepUpVerifiedOnTicketMint) {
+      state.stepUpVerifiedWsTickets.set(ticket, live.relayReachabilityController?.rendezvousId ?? undefined);
+    }
+    return withCors(
+      Response.json(
+        { ok: true, ticket, expiresAt },
+        { status: 200, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
+      ),
+    );
+  };
+
+  const handleLogout: AuthRouteHandlers['handleLogout'] = (req, helpers) => {
+    const { isHttpsRequest, withCors, isAllowedForRequest } = helpers;
+    const authRes = auth.resolveRequestAuth(req);
+    const cookieId = auth.readCookieValue(req, 'gv_session');
+    if (!isAllowedForRequest(Boolean(cookieId))) {
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+    }
+    const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
+    if (badRelayCode) return withCors(badRelayCode);
+    if (cookieId) {
+      auth.browserSessions.delete(cookieId);
+      auth.revokeCookieConnections(cookieId);
+    }
+    if (!authRes && !cookieId) {
+      return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
+    }
+    const secureAttr = isHttpsRequest ? '; Secure' : '';
+    return withCors(
+      Response.json(
+        { ok: true },
+        {
+          status: 200,
+          headers: {
+            'cache-control': 'no-store',
+            'set-cookie': `gv_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureAttr}`,
+            ...securityHeaders(),
+          },
+        },
+      ),
+    );
+  };
+
+  const handleLocalSession: AuthRouteHandlers['handleLocalSession'] = (req, httpCtx, helpers) => {
+    const { isHttpsRequest, withCors } = helpers;
+    const isRelayed = requestRelayedStorage.getStore() === true || hasRelayedHeader(req.headers);
+    const hostHeader = req.headers.get('host');
+    const localReqOrigin = req.headers.get('origin');
+    const secFetchSite = req.headers.get('sec-fetch-site');
+    const secFetchMode = req.headers.get('sec-fetch-mode');
+    const secFetchDest = req.headers.get('sec-fetch-dest');
+    const presentedBootstrap = req.headers.get(LOCAL_BOOTSTRAP_HEADER)?.trim() ?? '';
+    const ct = (req.headers.get('content-type') ?? '').toLowerCase();
+    let originMatchesSelfLoopback = false;
+    if (localReqOrigin && hostHeader) {
+      try {
+        const parsedOrigin = new URL(localReqOrigin);
+        const originPort = parsedOrigin.port || (parsedOrigin.protocol === 'https:' ? '443' : '80');
+        const parsedHost = new URL(`${parsedOrigin.protocol}//${hostHeader.trim()}`);
+        const hostPort = parsedHost.port || (parsedOrigin.protocol === 'https:' ? '443' : '80');
+        originMatchesSelfLoopback =
+          (parsedOrigin.protocol === 'http:' || parsedOrigin.protocol === 'https:')
+          && isLoopbackHostName(parsedOrigin.hostname)
+          && isLoopbackHostName(parsedHost.hostname)
+          && parsedOrigin.hostname.toLowerCase() === parsedHost.hostname.toLowerCase()
+          && originPort === String(httpCtx.boundPort)
+          && hostPort === String(httpCtx.boundPort);
+      } catch {
+        originMatchesSelfLoopback = false;
+      }
+    }
+    const bootstrapTokenValid =
+      presentedBootstrap.length > 0
+      && constantTimeEqualUtf8(presentedBootstrap, state.localSessionBootstrapToken);
+    if (
+      !canUseLocalSessionBootstrap(host, sink, req, httpCtx, isRelayed)
+      || !originMatchesSelfLoopback
+      || secFetchSite !== 'same-origin'
+      || secFetchMode !== 'cors'
+      || secFetchDest !== 'empty'
+      || !bootstrapTokenValid
+      || !ct.startsWith('application/json')
+    ) {
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: 'Local loopback same-origin session bootstrap refused' }, { status: 403 }));
+    }
+    const nowMs = clockNow();
+    const principal: AuthPrincipal = { kind: 'owner' };
+    const principalKey = toPrincipalKey(principal);
+    if (
+      !makeRoomForSessionEntry(
+        auth.browserSessions,
+        principalKey,
+        auth.MAX_BROWSER_SESSIONS,
+        auth.MAX_BROWSER_SESSIONS_PER_DEVICE,
+        nowMs,
+        auth.revokeCookieConnections,
+      )
+    ) {
+      return withCors(
+        Response.json(
+          { ok: false, error: 'Too many active sessions', message: 'Too many active sessions', code: 'RATE_LIMITED' },
+          { status: 429, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
+        ),
+      );
+    }
+    const sessionCookie = randomBytes(24).toString('base64url');
+    auth.browserSessions.set(sessionCookie, {
+      rawToken: token,
+      principal,
+      authSource: 'token',
+      principalKey,
+      expiresAt: nowMs + auth.BROWSER_SESSION_TTL_MS,
+    });
+    const secureAttr = isHttpsRequest ? '; Secure' : '';
+    return withCors(
+      Response.json(
+        { ok: true, principalKind: 'owner', expiresAt: nowMs + auth.BROWSER_SESSION_TTL_MS },
+        {
+          status: 200,
+          headers: {
+            'cache-control': 'no-store',
+            'set-cookie': `gv_session=${sessionCookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(auth.BROWSER_SESSION_TTL_MS / 1000)}${secureAttr}`,
+            ...securityHeaders(),
+          },
+        },
+      ),
+    );
+  };
+
+  const handleBrowserSession: AuthRouteHandlers['handleBrowserSession'] = async (req, httpCtx, helpers) => {
+    const { url, allowedCorsOrigin, isHttpsRequest, withCors, isAllowedForRequest, classifyRequestTransport, evaluateHttpRouteStepUp } = helpers;
+    const syncAuthRes = auth.resolveRequestAuth(req);
+    const needsAsyncCfAuth = !syncAuthRes && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
+    const authRes = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : syncAuthRes;
+    if (!authRes) return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
+    if (!isAllowedForRequest(authRes.viaCookie)) {
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+    }
+    const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
+    if (badRelayCode) return withCors(badRelayCode);
+    const reqTransport = classifyRequestTransport(authRes);
+    const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
+    if (req.signal.aborted) {
+      return withCors(new Response('Client Closed Request', { status: 499 }));
+    }
+    let liveAuth = authRes;
+    if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
+      const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
+        ?? req.headers.get('x-goodvibes-step-up-assertion')
+        ?? undefined;
+      const stepUpBlock = await evaluateHttpRouteStepUp({
+        principal: liveAuth.principal,
+        bindingMethod: 'POST',
+        bindingPath: url.pathname,
+        assertionHeader,
+        validatedOrigin: allowedCorsOrigin,
+        boundPort: httpCtx.boundPort,
+      });
+      if (req.signal.aborted) {
+        return withCors(new Response('Client Closed Request', { status: 499 }));
+      }
+      if (live.daemonStopped || sink.isClosed()) {
+        return withCors(new Response('Service Unavailable', { status: 503 }));
+      }
+      if (stepUpBlock) {
+        return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
+      }
+      const postStepUpAuth = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : auth.resolveRequestAuth(req);
+      if (!auth.isSameAuthContinuity(authRes, postStepUpAuth)) {
+        return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
+      }
+      const postStepUpBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+      if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
+      liveAuth = postStepUpAuth;
+    }
+    const { principal, rawToken } = liveAuth;
+    const nowMs = clockNow();
+    const principalKey = toPrincipalKey(principal);
+    if (
+      !makeRoomForSessionEntry(
+        auth.browserSessions,
+        principalKey,
+        auth.MAX_BROWSER_SESSIONS,
+        auth.MAX_BROWSER_SESSIONS_PER_DEVICE,
+        nowMs,
+        auth.revokeCookieConnections,
+      )
+    ) {
+      return withCors(
+        Response.json(
+          { ok: false, error: 'Too many active sessions', message: 'Too many active sessions', code: 'RATE_LIMITED' },
+          { status: 429, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
+        ),
+      );
+    }
+    const rawCookieExpiresAt = nowMs + auth.BROWSER_SESSION_TTL_MS;
+    const cookieExpiresAt = principal.credentialExpiresAt !== undefined
+      ? Math.min(rawCookieExpiresAt, principal.credentialExpiresAt)
+      : rawCookieExpiresAt;
+    if (cookieExpiresAt <= nowMs) {
+      return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Credential expired' }, { status: 401 }));
+    }
+    const maxAgeSec = Math.max(1, Math.floor((cookieExpiresAt - nowMs) / 1000));
+    const sessionCookie = randomBytes(24).toString('base64url');
+    auth.browserSessions.set(sessionCookie, {
+      rawToken,
+      principal,
+      authSource: liveAuth.authSource ?? 'token',
+      principalKey,
+      ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
+      expiresAt: cookieExpiresAt,
+    });
+    const secureAttr = isHttpsRequest ? '; Secure' : '';
+    return withCors(
+      Response.json(
+        { ok: true, principalKind: principal.kind, expiresAt: cookieExpiresAt },
+        {
+          status: 200,
+          headers: {
+            'cache-control': 'no-store',
+            'set-cookie': `gv_session=${sessionCookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${secureAttr}`,
+            ...securityHeaders(),
+          },
+        },
+      ),
+    );
+  };
+
+  const handlePairRedeem: AuthRouteHandlers['handlePairRedeem'] = (req, helpers) => {
+    const { originCheckOpts, withCors, resolveClientIp } = helpers;
+    if (managedPolicy?.limits?.allowRemoteAccess === false) {
+      return withCors(Response.json({
+        ok: false,
+        code: 'MANAGED_POLICY_DENIED',
+        message: `Managed policy (${managedPolicy.organization}) prohibits remote access pairing.`,
+      }, { status: 403 }));
+    }
+    if (!live.remoteAccessService) {
+      return withCors(Response.json({ ok: false, code: 'MODULE_DISABLED', message: 'Remote access module is not enabled' }, { status: 404 }));
+    }
+    if (!isAllowedWsOrigin(req.headers.get('origin'), originCheckOpts)) {
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+    }
+    const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
+    if (badRelayCode) return withCors(badRelayCode);
+    const ct = (req.headers.get('content-type') ?? '').toLowerCase();
+    if (!ct.startsWith('application/json')) {
+      return withCors(Response.json({ ok: false, code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must be application/json' }, { status: 415 }));
+    }
+    const clientIp = resolveClientIp();
+    const nowMs = Date.now();
+    const existingFails = pairFailTimestamps.get(clientIp);
+    const initialFails = (existingFails ?? []).filter((ts) => nowMs - ts < 60_000);
+    if (initialFails.length >= 10) {
+      // Keep actively rate-limited IPs hot in LRU order
+      pairFailTimestamps.delete(clientIp);
+      pairFailTimestamps.set(clientIp, initialFails);
+      return withCors(Response.json({ ok: false, code: 'RATE_LIMITED', message: 'Too many failed pairing attempts; retry later' }, { status: 429 }));
+    }
+    const pairContentLength = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
+    if (Number.isFinite(pairContentLength) && pairContentLength > 16 * 1024) {
+      recordPairFailure(clientIp, nowMs);
+      return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413 }));
+    }
+    if (req.signal.aborted) {
+      return withCors(new Response('Client Closed Request', { status: 499 }));
+    }
+    return req.text().then(
+      (rawText) => {
+        if (req.signal.aborted) {
+          return withCors(new Response('Client Closed Request', { status: 499 }));
+        }
+        if (live.daemonStopped) {
+          return withCors(new Response('Service Unavailable', { status: 503 }));
+        }
+        if (!live.remoteAccessService) {
+          return withCors(Response.json({ ok: false, code: 'MODULE_DISABLED', message: 'Remote access module is not enabled' }, { status: 404 }));
+        }
+        const postBodyBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+        if (postBodyBadRelay) return withCors(postBodyBadRelay);
+        if (Buffer.byteLength(rawText, 'utf8') > 16 * 1024) {
+          recordPairFailure(clientIp, Date.now());
+          return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413 }));
+        }
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(rawText);
+        } catch {
+          recordPairFailure(clientIp, Date.now());
+          return withCors(Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 }));
+        }
+        const validated = PairRedeemSchema.safeParse(parsedJson);
+        if (!validated.success) {
+          recordPairFailure(clientIp, Date.now());
+          return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: validated.error.issues.map((i) => i.message).join('; ') }, { status: 400 }));
+        }
+        const checkNow = Date.now();
+        const currentFails = (pairFailTimestamps.get(clientIp) ?? []).filter((ts) => checkNow - ts < 60_000);
+        if (currentFails.length >= 10) {
+          pairFailTimestamps.set(clientIp, currentFails);
+          return withCors(Response.json({ ok: false, code: 'RATE_LIMITED', message: 'Too many failed pairing attempts; retry later' }, { status: 429 }));
+        }
+        const preRedeemBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+        if (preRedeemBadRelay) return withCors(preRedeemBadRelay);
+        try {
+          const redeemed = live.remoteAccessService.redeemPairingCode(validated.data);
+          pairFailTimestamps.delete(clientIp);
+          try { daemon.syncClusterDevices(); } catch { /* ignore */ }
+          return withCors(Response.json({ ok: true, ...redeemed }, { status: 200, headers: { 'cache-control': 'no-store', ...securityHeaders() } }));
+        } catch (err) {
+          recordPairFailure(clientIp, Date.now());
+          return withCors(Response.json({ ok: false, code: 'PAIRING_FAILED', message: err instanceof Error ? err.message : String(err) }, { status: 401 }));
+        }
+      },
+      () => {
+        if (req.signal.aborted) {
+          return withCors(new Response('Client Closed Request', { status: 499 }));
+        }
+        recordPairFailure(clientIp, Date.now());
+        return withCors(Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read request body' }, { status: 400 }));
+      },
+    );
+  };
+
+  return {
+    handleWsTicket,
+    handleLogout,
+    handleLocalSession,
+    handleBrowserSession,
+    handlePairRedeem,
+  };
+}

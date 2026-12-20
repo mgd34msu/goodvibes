@@ -19,6 +19,7 @@ import {
   type ContainedRunResult,
   type SpawnSandboxPolicy,
 } from '@goodvibes/sandbox';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Meta Muse Code CLI version check, read-only MSP model discovery, usage normalization,
@@ -191,7 +192,7 @@ export async function probeMuseModels(options?: {
       const timer = setTimeout(() => {
         if (pending.delete(id)) reject(new Error(`Muse probe "${method}" timed out`));
       }, timeoutMs);
-      (timer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timer);
       pending.set(id, { resolve, reject, timer });
       try {
         stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);

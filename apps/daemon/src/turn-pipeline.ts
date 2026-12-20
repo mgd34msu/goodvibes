@@ -10,6 +10,7 @@ import {
   type DriverId,
   type PermissionMode,
   type ReasoningEffort,
+  unrefTimer,
 } from '@goodvibes/contracts';
 import { ANTIGRAVITY_TESTING_NOTE } from '@goodvibes/driver-antigravity';
 import {
@@ -882,7 +883,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const timer = setTimeout(() => {
             finish({ sessionId: child.id, status: 'timeout', content: readLastAssistant().content });
           }, timeoutMs);
-          (timer as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(timer);
           const unsub = sink.subscribe((env) => {
             if (env.sessionId !== child.id && !(env.event.type === 'session.deleted' && env.event.sessionId === child.id)) return;
             if (env.event.type === 'turn.completed') {
@@ -2356,7 +2357,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         safeCancelTurn();
         rejectStep(new Error(`Workflow step "${step.name}" timed out`));
       }, 120_000);
-      (timer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timer);
       effectiveCallerSignal?.addEventListener('abort', onAbort, { once: true });
       daemonShutdownAbort.signal.addEventListener('abort', onAbort, { once: true });
       const unsub = sink.subscribe((envelope) => {

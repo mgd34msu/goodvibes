@@ -401,10 +401,13 @@ describe('Local loopback auto-reauth, nonce refresh, and bearer token isolation'
 
   test('App.tsx never writes gv_ws_token to sessionStorage and suppresses loopback 401 auto-reauth for explicit manual tokens', () => {
     const appSrc = readWebFile('App.tsx');
-    expect(appSrc).not.toContain("safeSetSessionStorage('gv_ws_token'");
-    expect(appSrc).not.toContain('sessionStorage.setItem(\'gv_ws_token\'');
-    expect(appSrc).toContain('manualExplicitTokenRef');
-    expect(appSrc).toContain('bootstrapLocalLoopbackSessionDetailed({ preferFreshNonce: true })');
+    const clientPoolSrc = readWebFile('app/useClientPool.ts');
+    const signedOutSrc = readWebFile('app/SignedOutGate.tsx');
+    const combinedAppSrc = `${appSrc}\n${clientPoolSrc}\n${signedOutSrc}`;
+    expect(combinedAppSrc).not.toContain("safeSetSessionStorage('gv_ws_token'");
+    expect(combinedAppSrc).not.toContain('sessionStorage.setItem(\'gv_ws_token\'');
+    expect(clientPoolSrc).toContain('manualExplicitTokenRef');
+    expect(clientPoolSrc).toContain('bootstrapLocalLoopbackSessionDetailed({ preferFreshNonce: true })');
   });
 });
 
@@ -624,15 +627,16 @@ describe('Modal z-index hierarchy, session fork protection, destructive confirma
     );
     expect(connectedQuiet).toBe('');
 
-    const appSrc = readWebFile('App.tsx');
-    // M2: App.tsx requires explicit action === 'deny' before skipping ConfirmDialog on SW push
-    expect(appSrc).toContain("opts?.originatingPush === true && opts?.originatingPushAction === 'deny'");
+    const deepLinksSrc = readWebFile('app/useDeepLinks.ts');
+    const clientPoolSrc = readWebFile('app/useClientPool.ts');
+    // M2: useDeepLinks requires explicit action === 'deny' before skipping ConfirmDialog on SW push
+    expect(deepLinksSrc).toContain("opts?.originatingPush === true && opts?.originatingPushAction === 'deny'");
     // M5: handleSignOut clears pendingPair and blockedExternalNotice
-    expect(appSrc).toContain('setPendingPair(null);\n        setBlockedExternalNotice(undefined);');
+    expect(clientPoolSrc).toContain('setPendingPair(null);\n        setBlockedExternalNotice(undefined);');
     // M6: manualExplicitTokenRef is keyed per environmentId Set, never a single global boolean
-    expect(appSrc).toContain('const manualExplicitTokenRef = useRef<Set<string>>(new Set())');
-    expect(appSrc).toContain("manualExplicitTokenRef.current.has('default')");
-    expect(appSrc).toContain('setManualExplicitTokenForEnv(targetEnvId, Boolean(cleanToken))');
+    expect(clientPoolSrc).toContain('const manualExplicitTokenRef = useRef<Set<string>>(new Set())');
+    expect(clientPoolSrc).toContain("manualExplicitTokenRef.current.has('default')");
+    expect(clientPoolSrc).toContain('setManualExplicitTokenForEnv(targetEnvId, Boolean(cleanToken))');
   });
 
   test('ArtifactsPanel and ModelPicker use responsive mobile-safe layout classes without hardcoded mobile clipping', () => {

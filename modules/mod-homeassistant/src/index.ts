@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -668,7 +668,7 @@ export class HomeAssistantClient {
     const timer = setTimeout(() => {
       try { ac.abort(new Error('Home Assistant request timed out after 15000ms')); } catch { /* ignore */ }
     }, 15_000);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
     try {
       return await fn(ac.signal, gen);
     } finally {

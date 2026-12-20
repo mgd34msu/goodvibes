@@ -33,6 +33,17 @@ function isTestFileName(name: string): boolean {
   return name.endsWith('.test.ts') || name.endsWith('.test.tsx');
 }
 
+function unrefTimer(timer: unknown): void {
+  if (
+    typeof timer === 'object'
+    && timer !== null
+    && 'unref' in timer
+    && typeof timer.unref === 'function'
+  ) {
+    timer.unref();
+  }
+}
+
 function collectFiles(root: string, predicate: (entry: string) => boolean): string[] {
   const out: string[] = [];
   const walk = (dir: string): void => {
@@ -207,7 +218,7 @@ const drainStreamBounded = async (
     if (finished || !processExited) return;
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(cancelReader, POST_EXIT_STREAM_IDLE_MS);
-    (idleTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(idleTimer);
   };
   onTimeoutRegister(cancelReader);
   void exitedPromise.then(() => {
@@ -215,7 +226,7 @@ const drainStreamBounded = async (
     processExited = true;
     armPostExitIdleTimer();
     maxTimer = setTimeout(cancelReader, POST_EXIT_STREAM_MAX_MS);
-    (maxTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(maxTimer);
   }, () => {});
   try {
     while (true) {
@@ -295,12 +306,12 @@ const runWorker = async (): Promise<void> => {
             if (exited) return;
             try { proc.kill('SIGKILL'); } catch { /* ignore */ }
           }, 3_000);
-          (killTimer as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(killTimer);
         } else {
           for (const cancelFn of streamCancels) cancelFn();
         }
       }, fileTimeoutMs);
-      (timeoutTimer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timeoutTimer);
       const markExited = (): void => {
         exited = true;
         if (killTimer) {

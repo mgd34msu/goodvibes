@@ -39,6 +39,7 @@ import {
   probeMuseModels,
   type MuseCommandRunner,
 } from './capabilities.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export {
   checkMuseStatus,
@@ -518,7 +519,7 @@ export class MuseAgentDriver implements AgentDriver {
             reject(new Error(`Muse request "${method}" timed out after ${timeoutMs}ms`));
           }
         }, timeoutMs);
-        (timer as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(timer);
         pending.set(id, { resolve, reject, timer, onResolveSync: hooks?.onResolveSync, onRejectSync: hooks?.onRejectSync });
         const writeRes = writeMsg({ jsonrpc: '2.0', id, method, params });
         if (!writeRes.ok && pending.delete(id)) {
@@ -1374,7 +1375,7 @@ export class MuseAgentDriver implements AgentDriver {
               // so Turn 2+ never wedges for 10 minutes or blackholes approvals.
               evictWedgedChild('Muse CLI hung after turn/interrupt', turnStartRpcId);
             }, 5_000);
-            (timer as unknown as { unref?: () => void }).unref?.();
+            unrefTimer(timer);
             hardCancelTimer = timer;
             hardCancelTimerBucket = bucket;
             hardCancelTimerTurnId = detachedTurnId;
@@ -1437,7 +1438,7 @@ export class MuseAgentDriver implements AgentDriver {
                   myTurn.resolve({ content: myTurn.output, cancelled: true });
                 }
               }, 2_000);
-              (cancelFallbackTimer as unknown as { unref?: () => void }).unref?.();
+              unrefTimer(cancelFallbackTimer);
             }
           };
           clearTurnTracking();

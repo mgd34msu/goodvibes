@@ -7,6 +7,7 @@ import {
   resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Full prompt-caching capability registry, multi-breakpoint strategy engine,
@@ -1181,7 +1182,7 @@ export class PromptCacheWarmer {
         }
       });
     }, delay);
-    (this.timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.timer);
   }
 
   async tick(): Promise<PromptCacheWarmOutcome> {

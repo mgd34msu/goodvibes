@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, MOD_BOOKMARKS_DDL } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 
 export interface BookmarkExposurePort {
@@ -1018,16 +1018,7 @@ export class BookmarkStore {
     private readonly db: Database,
     private readonly options?: BookmarkStoreOptions,
   ) {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_bookmarks (
-        id TEXT PRIMARY KEY,
-        url TEXT NOT NULL,
-        title TEXT NOT NULL,
-        notes TEXT,
-        tags_json TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-    `);
+    this.db.exec(MOD_BOOKMARKS_DDL);
   }
 
   private hasSessionsTable(): boolean {

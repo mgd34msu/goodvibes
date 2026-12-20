@@ -1,7 +1,13 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import {
+  defineModule,
+  type GoodVibesModule,
+  MOD_KNOWLEDGE_EDGES_DDL,
+  MOD_KNOWLEDGE_NODES_DDL,
+  unrefTimer,
+} from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
@@ -290,25 +296,8 @@ export class KnowledgeGraphStore {
     this.provider = options?.embeddingProvider ?? HASHED_EMBEDDING_PROVIDER;
     this.getExtraSecrets = options?.getExtraSecrets;
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_knowledge_nodes (
-        id TEXT PRIMARY KEY,
-        space TEXT NOT NULL,
-        slug TEXT NOT NULL,
-        title TEXT NOT NULL,
-        body TEXT NOT NULL,
-        source_uri TEXT,
-        written_by TEXT,
-        revision INTEGER NOT NULL DEFAULT 1,
-        updated_at INTEGER NOT NULL,
-        UNIQUE(space, slug)
-      );
-      CREATE TABLE IF NOT EXISTS mod_knowledge_edges (
-        id TEXT PRIMARY KEY,
-        from_id TEXT NOT NULL REFERENCES mod_knowledge_nodes(id) ON DELETE CASCADE,
-        to_id TEXT NOT NULL REFERENCES mod_knowledge_nodes(id) ON DELETE CASCADE,
-        relation TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
+      ${MOD_KNOWLEDGE_NODES_DDL}
+      ${MOD_KNOWLEDGE_EDGES_DDL}
       CREATE TABLE IF NOT EXISTS mod_knowledge_vectors (
         node_id TEXT PRIMARY KEY REFERENCES mod_knowledge_nodes(id) ON DELETE CASCADE,
         embedding BLOB NOT NULL,
@@ -1145,7 +1134,7 @@ export class KnowledgeGraphStore {
           () => controller.abort(new Error('Entity alias resolution timed out')),
           Math.min(8_000, remainingMs),
         );
-        (timer as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(timer);
         try {
           const extraSecrets = this.getExtraSecrets?.();
           const run = await entityAliasBattery.run(
@@ -2229,7 +2218,7 @@ export function createKnowledgeModule(
           const onDisposeAbort = (): void => controller.abort(activeDisposeController.signal.reason ?? new Error('Knowledge module disposed'));
           activeDisposeController.signal.addEventListener('abort', onDisposeAbort, { once: true });
           const timer = setTimeout(() => controller.abort(new Error('Knowledge rank timed out')), 15_000);
-          (timer as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(timer);
           try {
             const scopeRun = await scopeSelectionBattery.run(port, { prompt: redactLocalText(p.query, extraSecrets) }, { site: 'mod-knowledge.rank', signal: controller.signal });
             if (!isActive()) throw new Error('Knowledge module disposed');

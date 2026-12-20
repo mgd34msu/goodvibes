@@ -1,0 +1,1025 @@
+import { redactLocalText } from '@goodvibes/redaction';
+import type { CloudflareApiClient } from './client.ts';
+import {
+  ACCESS_APP_NAME,
+  CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY,
+  CLOUDFLARE_API_TOKEN_KEY,
+  CLOUDFLARE_OPERATIONAL_TOKEN_KEY,
+  CLOUDFLARE_TUNNEL_TOKEN_KEY,
+  CLOUDFLARE_VAULT_SECRET_KEYS,
+  CLOUDFLARE_WORKER_CLIENT_TOKEN_KEY,
+  CLOUDFLARE_WORKER_OPERATOR_TOKEN_KEY,
+  WORKER_OPERATOR_TOKEN_SECRET,
+} from './constants.ts';
+import { cleanString, normalizeHostname } from './hostnames.ts';
+import {
+  buildTokenResolverContext,
+  createClientForToken,
+  createClientWithSecrets,
+  type CloudflareManagerRuntimeContext,
+} from './manager-token-ops.ts';
+import { describeDeployedResources } from './provisioned.ts';
+import { normalizeTunnelIngressForRestore } from './resources.ts';
+import { collectExtraCloudflareSecrets, extractVaultSecretKey } from './token-resolvers.ts';
+import {
+  CloudflareControlPlaneError,
+  type CloudflareDisableInput,
+  type CloudflareDisableResult,
+  type CloudflareProvisionStep,
+} from './types.ts';
+
+/**
+ * Clean deprovisioning & teardown: stops connector, optionally removes Access/DNS/Tunnel/Operational Token & vault secrets.
+ */
+export async function disableOperation(
+  ctx: CloudflareManagerRuntimeContext,
+  input: CloudflareDisableInput = {},
+): Promise<CloudflareDisableResult> {
+  const steps: CloudflareProvisionStep[] = [];
+  await ctx.connector.stop();
+  steps.push({ name: 'tunnel-connector-stop', status: 'ok', message: 'Stopped cloudflared tunnel connector.' });
+
+  const config = ctx.state.readConfig();
+  const provisioned = ctx.state.readProvisioned();
+  const accountId = cleanString(input.accountId) || provisioned?.accountId || config.accountId;
+  const sameAccountProvisioned = provisioned && provisioned.accountId === accountId ? provisioned : null;
+  const sameAccountConfig = config.accountId === accountId ? config : null;
+
+  let client: CloudflareApiClient | undefined;
+  let cachedDisableSecrets: readonly string[] | undefined;
+  const ensureClient = async (): Promise<CloudflareApiClient> => {
+    if (!client) {
+      const created = await createClientWithSecrets(ctx, {
+        ...input,
+        accountId: accountId || undefined,
+      });
+      client = created.client;
+      cachedDisableSecrets = created.baseSecrets;
+    }
+    return client;
+  };
+  const formatDisableErr = async (err: unknown): Promise<string> => {
+    if (!cachedDisableSecrets) {
+      try {
+        cachedDisableSecrets = await collectExtraCloudflareSecrets(buildTokenResolverContext(ctx), [
+          cleanString(input.apiToken),
+          cleanString(input.bootstrapToken),
+        ]);
+      } catch {
+        cachedDisableSecrets = [cleanString(input.apiToken), cleanString(input.bootstrapToken)].filter(Boolean);
+      }
+    }
+    const extra = [
+      ...cachedDisableSecrets,
+      ...(cleanString(input.apiToken) ? [cleanString(input.apiToken)] : []),
+      ...(cleanString(input.bootstrapToken) ? [cleanString(input.bootstrapToken)] : []),
+      ...(ctx.getExtraSecrets ? ctx.getExtraSecrets() : []),
+    ];
+    return redactLocalText(err instanceof Error ? err.message : String(err), extra);
+  };
+
+  const ignoreNotFound = async (op: () => Promise<unknown>): Promise<'deleted' | 'already-missing'> => {
+    try {
+      await op();
+      return 'deleted';
+    } catch (err) {
+      if (err instanceof CloudflareControlPlaneError && err.status === 404) {
+        return 'already-missing';
+      }
+      throw err;
+    }
+  };
+
+  let nextProvisioned = sameAccountProvisioned ? { ...sameAccountProvisioned } : provisioned;
+
+  // Strict reverse creation order after stopping the connector:
+  // 1. Delete public DNS CNAME records FIRST in reverse creation order (before stripping Zero Trust Access)
+  let dnsStillPresent = Boolean(sameAccountProvisioned?.dns && sameAccountProvisioned.dns.length > 0);
+  if (input.deleteDns && sameAccountProvisioned?.dns && sameAccountProvisioned.dns.length > 0) {
+    const remainingDns: NonNullable<typeof sameAccountProvisioned.dns>[number][] = [];
+    for (const entry of [...sameAccountProvisioned.dns].reverse()) {
+      if (!entry.id) {
+        remainingDns.unshift(entry);
+        continue;
+      }
+      if (entry.adopted) {
+        remainingDns.unshift(entry);
+        steps.push({
+          name: 'delete-dns-record',
+          status: 'warning',
+          message: `Skipped deleting adopted DNS record ${entry.name} because it was pre-existing and not created by GoodVibes.`,
+          resourceId: entry.id,
+        });
+        continue;
+      }
+      try {
+        const api = await ensureClient();
+        const dnsRes = await ignoreNotFound(() => api.deleteDnsRecord(entry.zoneId, entry.id!));
+        steps.push({
+          name: 'delete-dns-record',
+          status: 'ok',
+          message:
+            dnsRes === 'deleted'
+              ? `Deleted DNS record ${entry.name}.`
+              : `DNS record ${entry.name} was already removed (404).`,
+          resourceId: entry.id,
+        });
+      } catch (err) {
+        remainingDns.unshift(entry);
+        steps.push({
+          name: 'delete-dns-record',
+          status: 'warning',
+          message: `Failed to delete DNS record ${entry.name}: ${await formatDisableErr(err)}`,
+          resourceId: entry.id,
+        });
+      }
+    }
+    dnsStillPresent = remainingDns.length > 0;
+    if (nextProvisioned) {
+      if (remainingDns.length === 0) {
+        const { dns: _removed, ...rest } = nextProvisioned;
+        void _removed;
+        nextProvisioned = rest;
+      } else {
+        nextProvisioned = { ...nextProvisioned, dns: remainingDns };
+      }
+    }
+  }
+
+  // 2. Remove Tunnel ingress / delete Zero Trust Tunnel STRICTLY BEFORE stripping Zero Trust Access
+  //    so external or cached DNS and tunnel ingress NEVER remain live without edge Access protection.
+  const accessAppId = sameAccountProvisioned?.access?.appId || sameAccountConfig?.accessAppId || '';
+  const accessAppAdopted = Boolean(
+    sameAccountProvisioned?.access?.appAdopted || !sameAccountProvisioned?.access?.appId,
+  );
+  const retiredAccessAppIds = (sameAccountProvisioned?.access?.retiredAppIds ?? []).filter(
+    (id) => Boolean(id) && id !== accessAppId,
+  );
+  const accessServiceTokenId = sameAccountProvisioned?.access?.serviceTokenId || sameAccountConfig?.accessServiceTokenId || '';
+  const accessServiceTokenAdopted = Boolean(
+    sameAccountProvisioned?.access?.serviceTokenAdopted || !sameAccountProvisioned?.access?.serviceTokenId,
+  );
+  const retiredServiceTokenIds = (sameAccountProvisioned?.access?.retiredServiceTokenIds ?? []).filter(
+    (id) => Boolean(id) && id !== accessServiceTokenId,
+  );
+
+  let tunnelDeleted = false;
+  let deletedTunnelId: string | undefined;
+  const targetTunnelId = sameAccountProvisioned?.tunnel?.id || sameAccountConfig?.tunnelId || '';
+  const retiredTunnelIds = (sameAccountProvisioned?.tunnel?.retiredTunnelIds ?? []).filter(
+    (id) => Boolean(id) && id !== targetTunnelId,
+  );
+  const remainingRetiredTunnelIds: string[] = [];
+  const deletedRetiredTunnelIds: string[] = [];
+  const tunnelAdopted = Boolean(
+    sameAccountProvisioned?.tunnel?.adopted || !sameAccountProvisioned?.tunnel?.id,
+  );
+  let targetTunnelIngressStillLive = Boolean(targetTunnelId);
+  let retiredTunnelsIngressStillLive = retiredTunnelIds.length > 0;
+  const retiredAppsBlockedByTunnel = new Set<string>();
+
+  const hostsToStrip = new Set<string>();
+  const managedTunnelHost = normalizeHostname(
+    sameAccountProvisioned?.tunnel?.hostname || sameAccountConfig?.daemonHostname || '',
+  );
+  const managedAccessHost = normalizeHostname(sameAccountProvisioned?.access?.hostname || '');
+  if (managedTunnelHost) hostsToStrip.add(managedTunnelHost);
+  if (managedAccessHost) hostsToStrip.add(managedAccessHost);
+  for (const dnsEntry of sameAccountProvisioned?.dns ?? []) {
+    const normalizedDnsHost = normalizeHostname(dnsEntry.name);
+    if (normalizedDnsHost) hostsToStrip.add(normalizedDnsHost);
+  }
+
+  if (input.deleteTunnel && accountId && targetTunnelId) {
+    const tunnelId = targetTunnelId;
+
+    if (tunnelAdopted) {
+      if (input.deleteAccess && retiredAccessAppIds.length > 0) {
+        for (const retiredId of retiredAccessAppIds) {
+          try {
+            const api = await ensureClient();
+            const retiredApp = await api.getAccessApplication(accountId, retiredId);
+            const retiredHost = normalizeHostname(retiredApp.domain);
+            if (retiredApp.name === ACCESS_APP_NAME && retiredHost) {
+              hostsToStrip.add(retiredHost);
+            } else {
+              retiredAppsBlockedByTunnel.add(retiredId);
+            }
+          } catch (err) {
+            if (!(err instanceof CloudflareControlPlaneError && err.status === 404)) {
+              retiredAppsBlockedByTunnel.add(retiredId);
+            }
+          }
+        }
+      }
+      if (hostsToStrip.size > 0) {
+        try {
+          const api = await ensureClient();
+          const currentCfg = await api.getTunnelConfiguration(accountId, tunnelId);
+          const filteredIngress = currentCfg.ingress.filter(
+            (r) => !hostsToStrip.has(normalizeHostname(r.hostname)),
+          );
+          if (filteredIngress.length !== currentCfg.ingress.length) {
+            await api.updateTunnelConfiguration(accountId, tunnelId, {
+              ingress: normalizeTunnelIngressForRestore(filteredIngress),
+              ...(currentCfg.warpRouting ? { warpRouting: currentCfg.warpRouting } : {}),
+            });
+            steps.push({
+              name: 'delete-tunnel-ingress',
+              status: 'ok',
+              message: `Removed GoodVibes ingress rule for ${[...hostsToStrip].join(', ')} from adopted shared Zero Trust Tunnel ${tunnelId}.`,
+              resourceId: tunnelId,
+            });
+          }
+          targetTunnelIngressStillLive = false;
+        } catch (err) {
+          if (err instanceof CloudflareControlPlaneError && err.status === 404) {
+            targetTunnelIngressStillLive = false;
+          } else {
+            targetTunnelIngressStillLive = true;
+            steps.push({
+              name: 'delete-tunnel-ingress',
+              status: 'warning',
+              message: `Could not strip GoodVibes ingress rule for ${[...hostsToStrip].join(', ')} from adopted Zero Trust Tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
+              resourceId: tunnelId,
+            });
+          }
+        }
+      } else {
+        targetTunnelIngressStillLive = true;
+      }
+      steps.push({
+        name: 'delete-tunnel',
+        status: 'warning',
+        message: `Skipped deleting adopted Zero Trust Tunnel ${tunnelId} because it was pre-existing and not created by GoodVibes.`,
+        resourceId: tunnelId,
+      });
+    } else {
+      // Best-effort strip of GoodVibes ingress rules on owned tunnel prior to deletion so even if
+      // deleteTunnel fails (e.g. HTTP 400 active edge connection), the hostname is unrouted if possible.
+      if (hostsToStrip.size > 0) {
+        try {
+          const api = await ensureClient();
+          const currentCfg = await api.getTunnelConfiguration(accountId, tunnelId);
+          const filteredIngress = currentCfg.ingress.filter(
+            (r) => !hostsToStrip.has(normalizeHostname(r.hostname)),
+          );
+          if (filteredIngress.length !== currentCfg.ingress.length) {
+            await api.updateTunnelConfiguration(accountId, tunnelId, {
+              ingress: normalizeTunnelIngressForRestore(filteredIngress),
+              ...(currentCfg.warpRouting ? { warpRouting: currentCfg.warpRouting } : {}),
+            });
+            steps.push({
+              name: 'delete-tunnel-ingress',
+              status: 'ok',
+              message: `Removed GoodVibes ingress rule for ${[...hostsToStrip].join(', ')} from Zero Trust Tunnel ${tunnelId} prior to deletion.`,
+              resourceId: tunnelId,
+            });
+          }
+        } catch (err) {
+          if (!(err instanceof CloudflareControlPlaneError && err.status === 404)) {
+            steps.push({
+              name: 'delete-tunnel-ingress',
+              status: 'warning',
+              message: `Could not strip GoodVibes ingress rule for ${[...hostsToStrip].join(', ')} from Zero Trust Tunnel ${tunnelId} prior to deletion: ${await formatDisableErr(err)}`,
+              resourceId: tunnelId,
+            });
+          }
+        }
+      }
+      try {
+        const api = await ensureClient();
+        const tunRes = await ignoreNotFound(() => api.deleteTunnel(accountId, tunnelId));
+        tunnelDeleted = true;
+        deletedTunnelId = tunnelId;
+        targetTunnelIngressStillLive = false;
+        steps.push({
+          name: 'delete-tunnel',
+          status: 'ok',
+          message:
+            tunRes === 'deleted'
+              ? `Deleted Zero Trust Tunnel ${tunnelId}.`
+              : `Zero Trust Tunnel ${tunnelId} was already removed (404).`,
+          resourceId: tunnelId,
+        });
+        if (sameAccountProvisioned && nextProvisioned) {
+          const { tunnel: _removed, ...rest } = nextProvisioned;
+          void _removed;
+          nextProvisioned = rest;
+        }
+      } catch (err) {
+        targetTunnelIngressStillLive = true;
+        steps.push({
+          name: 'delete-tunnel',
+          status: 'warning',
+          message: `Failed to delete Zero Trust Tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
+          resourceId: tunnelId,
+        });
+      }
+    }
+  }
+
+  if (input.deleteTunnel && accountId && retiredTunnelIds.length > 0) {
+    for (const retiredTid of retiredTunnelIds) {
+      // Best-effort strip of GoodVibes ingress rules on retired owned tunnel prior to deletion
+      if (hostsToStrip.size > 0) {
+        try {
+          const api = await ensureClient();
+          const currentCfg = await api.getTunnelConfiguration(accountId, retiredTid);
+          const filteredIngress = currentCfg.ingress.filter(
+            (r) => !hostsToStrip.has(normalizeHostname(r.hostname)),
+          );
+          if (filteredIngress.length !== currentCfg.ingress.length) {
+            await api.updateTunnelConfiguration(accountId, retiredTid, {
+              ingress: normalizeTunnelIngressForRestore(filteredIngress),
+              ...(currentCfg.warpRouting ? { warpRouting: currentCfg.warpRouting } : {}),
+            });
+            steps.push({
+              name: 'delete-retired-tunnel-ingress',
+              status: 'ok',
+              message: `Removed GoodVibes ingress rule for ${[...hostsToStrip].join(', ')} from retired Zero Trust Tunnel ${retiredTid} prior to deletion.`,
+              resourceId: retiredTid,
+            });
+          }
+        } catch (err) {
+          if (!(err instanceof CloudflareControlPlaneError && err.status === 404)) {
+            steps.push({
+              name: 'delete-retired-tunnel-ingress',
+              status: 'warning',
+              message: `Could not strip GoodVibes ingress rule for ${[...hostsToStrip].join(', ')} from retired Zero Trust Tunnel ${retiredTid} prior to deletion: ${await formatDisableErr(err)}`,
+              resourceId: retiredTid,
+            });
+          }
+        }
+      }
+      try {
+        const api = await ensureClient();
+        const tunRes = await ignoreNotFound(() => api.deleteTunnel(accountId, retiredTid));
+        deletedRetiredTunnelIds.push(retiredTid);
+        steps.push({
+          name: 'delete-retired-tunnel',
+          status: 'ok',
+          message:
+            tunRes === 'deleted'
+              ? `Deleted retired Zero Trust Tunnel ${retiredTid}.`
+              : `Retired Zero Trust Tunnel ${retiredTid} was already removed (404).`,
+          resourceId: retiredTid,
+        });
+      } catch (err) {
+        remainingRetiredTunnelIds.push(retiredTid);
+        steps.push({
+          name: 'delete-retired-tunnel',
+          status: 'warning',
+          message: `Failed to delete retired Zero Trust Tunnel ${retiredTid}: ${await formatDisableErr(err)}`,
+          resourceId: retiredTid,
+        });
+      }
+    }
+    retiredTunnelsIngressStillLive = remainingRetiredTunnelIds.length > 0;
+    if (sameAccountProvisioned && nextProvisioned) {
+      if (remainingRetiredTunnelIds.length === 0) {
+        if (nextProvisioned.tunnel) {
+          if (!nextProvisioned.tunnel.id) {
+            const { tunnel: _removed, ...rest } = nextProvisioned;
+            void _removed;
+            nextProvisioned = rest;
+          } else {
+            const { retiredTunnelIds: _removedRetired, ...baseTunnel } = nextProvisioned.tunnel;
+            void _removedRetired;
+            nextProvisioned = { ...nextProvisioned, tunnel: baseTunnel };
+          }
+        }
+      } else if (nextProvisioned.tunnel) {
+        nextProvisioned = {
+          ...nextProvisioned,
+          tunnel: {
+            ...nextProvisioned.tunnel,
+            retiredTunnelIds: remainingRetiredTunnelIds,
+          },
+        };
+      } else {
+        nextProvisioned = {
+          ...nextProvisioned,
+          tunnel: {
+            id: '',
+            name: '',
+            retiredTunnelIds: remainingRetiredTunnelIds,
+          },
+        };
+      }
+    }
+  }
+
+  // Fail closed: Access edge protection MUST NOT be stripped while either the active tunnel
+  // or any tracked retired tunnel remains live.
+  const tunnelIngressStillLive = targetTunnelIngressStillLive || retiredTunnelsIngressStillLive;
+
+  // 3. Delete Zero Trust Access ONLY AFTER both DNS deletion AND Tunnel ingress removal / Tunnel deletion
+  //    succeeded (fail closed if DNS or Tunnel ingress remains live, or if adopted/pre-existing).
+  let accessAppDeleted = false;
+  const remainingRetiredAccessAppIds: string[] = [];
+  let accessServiceTokenDeleted = false;
+  const remainingRetiredServiceTokenIds: string[] = [];
+
+  const accessWithholdReason = (): string => {
+    const reasons: string[] = [];
+    if (dnsStillPresent) reasons.push('one or more DNS records could not be deleted');
+    if (tunnelIngressStillLive) {
+      reasons.push(
+        input.deleteTunnel
+          ? 'Zero Trust Tunnel ingress removal or tunnel deletion did not succeed'
+          : 'Zero Trust Tunnel remains active (deleteTunnel was not requested)',
+      );
+    }
+    return reasons.join(' and ');
+  };
+
+  if (input.deleteAccess && accountId) {
+    if (accessAppId) {
+      if (accessAppAdopted) {
+        steps.push({
+          name: 'delete-access-app',
+          status: 'warning',
+          message: `Skipped deleting adopted Access application ${accessAppId} because it was pre-existing and not created by GoodVibes.`,
+          resourceId: accessAppId,
+        });
+      } else if (dnsStillPresent || tunnelIngressStillLive) {
+        steps.push({
+          name: 'delete-access-app',
+          status: 'warning',
+          message: `Withheld deleting Access application ${accessAppId} because ${accessWithholdReason()}.`,
+          resourceId: accessAppId,
+        });
+      } else {
+        try {
+          const api = await ensureClient();
+          const appRes = await ignoreNotFound(() => api.deleteAccessApplication(accountId, accessAppId));
+          accessAppDeleted = true;
+          steps.push({
+            name: 'delete-access-app',
+            status: 'ok',
+            message:
+              appRes === 'deleted'
+                ? `Deleted Access application ${accessAppId}.`
+                : `Access application ${accessAppId} was already removed (404).`,
+            resourceId: accessAppId,
+          });
+        } catch (err) {
+          steps.push({
+            name: 'delete-access-app',
+            status: 'warning',
+            message: `Failed to delete Access application ${accessAppId}: ${await formatDisableErr(err)}`,
+            resourceId: accessAppId,
+          });
+        }
+      }
+    }
+    for (const retiredId of retiredAccessAppIds) {
+      if (dnsStillPresent || tunnelIngressStillLive || retiredAppsBlockedByTunnel.has(retiredId)) {
+        remainingRetiredAccessAppIds.push(retiredId);
+        const reason =
+          dnsStillPresent || tunnelIngressStillLive
+            ? accessWithholdReason()
+            : 'removal of its hostname from the adopted Zero Trust Tunnel ingress could not be verified';
+        steps.push({
+          name: 'delete-retired-access-app',
+          status: 'warning',
+          message: `Withheld deleting retired Access application ${retiredId} because ${reason}.`,
+          resourceId: retiredId,
+        });
+      } else {
+        try {
+          const api = await ensureClient();
+          const appRes = await ignoreNotFound(() => api.deleteAccessApplication(accountId, retiredId));
+          steps.push({
+            name: 'delete-retired-access-app',
+            status: 'ok',
+            message:
+              appRes === 'deleted'
+                ? `Deleted retired Access application ${retiredId}.`
+                : `Retired Access application ${retiredId} was already removed (404).`,
+            resourceId: retiredId,
+          });
+        } catch (err) {
+          remainingRetiredAccessAppIds.push(retiredId);
+          steps.push({
+            name: 'delete-retired-access-app',
+            status: 'warning',
+            message: `Failed to delete retired Access application ${retiredId}: ${await formatDisableErr(err)}`,
+            resourceId: retiredId,
+          });
+        }
+      }
+    }
+    if (accessServiceTokenId) {
+      if (accessServiceTokenAdopted) {
+        steps.push({
+          name: 'delete-access-service-token',
+          status: 'warning',
+          message: `Skipped deleting adopted Access service token ${accessServiceTokenId} because it was pre-existing and not created by GoodVibes.`,
+          resourceId: accessServiceTokenId,
+        });
+      } else {
+        try {
+          const api = await ensureClient();
+          const stRes = await ignoreNotFound(() => api.deleteAccessServiceToken(accountId, accessServiceTokenId));
+          accessServiceTokenDeleted = true;
+          steps.push({
+            name: 'delete-access-service-token',
+            status: 'ok',
+            message:
+              stRes === 'deleted'
+                ? `Deleted Access service token ${accessServiceTokenId}.`
+                : `Access service token ${accessServiceTokenId} was already removed (404).`,
+            resourceId: accessServiceTokenId,
+          });
+        } catch (err) {
+          steps.push({
+            name: 'delete-access-service-token',
+            status: 'warning',
+            message: `Failed to delete Access service token ${accessServiceTokenId}: ${await formatDisableErr(err)}`,
+            resourceId: accessServiceTokenId,
+          });
+        }
+      }
+    }
+    for (const retiredStId of retiredServiceTokenIds) {
+      try {
+        const api = await ensureClient();
+        const stRes = await ignoreNotFound(() => api.deleteAccessServiceToken(accountId, retiredStId));
+        steps.push({
+          name: 'delete-retired-access-service-token',
+          status: 'ok',
+          message:
+            stRes === 'deleted'
+              ? `Deleted retired Access service token ${retiredStId}.`
+              : `Retired Access service token ${retiredStId} was already removed (404).`,
+          resourceId: retiredStId,
+        });
+      } catch (err) {
+        remainingRetiredServiceTokenIds.push(retiredStId);
+        steps.push({
+          name: 'delete-retired-access-service-token',
+          status: 'warning',
+          message: `Failed to delete retired Access service token ${retiredStId}: ${await formatDisableErr(err)}`,
+          resourceId: retiredStId,
+        });
+      }
+    }
+    if (sameAccountProvisioned && nextProvisioned?.access) {
+      const appGone = !accessAppId || accessAppDeleted;
+      const retiredGone = remainingRetiredAccessAppIds.length === 0;
+      const stGone = !accessServiceTokenId || accessServiceTokenDeleted;
+      const retiredStGone = remainingRetiredServiceTokenIds.length === 0;
+      if (appGone && retiredGone && stGone && retiredStGone) {
+        const { access: _removed, ...rest } = nextProvisioned;
+        void _removed;
+        nextProvisioned = rest;
+      } else {
+        const {
+          serviceTokenId: _removedSt,
+          retiredAppIds: _removedRetired,
+          retiredServiceTokenIds: _removedRetiredSt,
+          ...baseAccess
+        } = nextProvisioned.access;
+        void _removedSt;
+        void _removedRetired;
+        void _removedRetiredSt;
+        nextProvisioned = {
+          ...nextProvisioned,
+          access: {
+            ...baseAccess,
+            ...(appGone ? { appId: '' } : {}),
+            ...(!stGone && nextProvisioned.access.serviceTokenId
+              ? { serviceTokenId: nextProvisioned.access.serviceTokenId }
+              : {}),
+            ...(!retiredGone ? { retiredAppIds: remainingRetiredAccessAppIds } : {}),
+            ...(!retiredStGone ? { retiredServiceTokenIds: remainingRetiredServiceTokenIds } : {}),
+          },
+        };
+      }
+    }
+  }
+
+  // 4. Delete data-plane resources in strict reverse creation order (matching rollbackProvisionedResources):
+  //    Secrets Store -> R2 -> KV -> Queues (main queue BEFORE DLQ)
+  let secretsStoreDeleted = false;
+  const targetSecretsStoreId = sameAccountProvisioned?.secretsStore?.storeId || sameAccountConfig?.secretsStoreId || '';
+  const secretsStoreAdopted = Boolean(
+    sameAccountProvisioned?.secretsStore?.adopted || !sameAccountProvisioned?.secretsStore?.storeId,
+  );
+  if (input.deleteSecretsStore && accountId && targetSecretsStoreId) {
+    const storeId = targetSecretsStoreId;
+    if (secretsStoreAdopted) {
+      steps.push({
+        name: 'delete-secrets-store',
+        status: 'warning',
+        message: `Skipped deleting adopted Cloudflare Secrets Store ${sameAccountProvisioned?.secretsStore?.storeName || storeId} (${storeId}) because it was pre-existing and not created by GoodVibes.`,
+        resourceId: storeId,
+      });
+    } else {
+      try {
+        const api = await ensureClient();
+        const ssRes = await ignoreNotFound(() => api.deleteSecretsStore(accountId, storeId));
+        secretsStoreDeleted = true;
+        steps.push({
+          name: 'delete-secrets-store',
+          status: 'ok',
+          message:
+            ssRes === 'deleted'
+              ? `Deleted Secrets Store ${storeId}.`
+              : `Secrets Store ${storeId} was already removed (404).`,
+          resourceId: storeId,
+        });
+        if (sameAccountProvisioned && nextProvisioned) {
+          const { secretsStore: _removed, ...rest } = nextProvisioned;
+          void _removed;
+          nextProvisioned = rest;
+        }
+      } catch (err) {
+        steps.push({
+          name: 'delete-secrets-store',
+          status: 'warning',
+          message: `Failed to delete Secrets Store ${storeId}: ${await formatDisableErr(err)}`,
+          resourceId: storeId,
+        });
+      }
+    }
+  }
+
+  if (input.deleteR2 && accountId && sameAccountProvisioned?.r2?.bucketName) {
+    const bucketName = sameAccountProvisioned.r2.bucketName;
+    if (sameAccountProvisioned.r2.adopted) {
+      steps.push({
+        name: 'delete-r2-bucket',
+        status: 'warning',
+        message: `Skipped deleting adopted R2 bucket ${bucketName} because it was pre-existing and not created by GoodVibes.`,
+        resourceId: bucketName,
+      });
+    } else {
+      try {
+        const api = await ensureClient();
+        const r2Res = await ignoreNotFound(() => api.deleteR2Bucket(accountId, bucketName));
+        steps.push({
+          name: 'delete-r2-bucket',
+          status: 'ok',
+          message:
+            r2Res === 'deleted'
+              ? `Deleted R2 bucket ${bucketName}.`
+              : `R2 bucket ${bucketName} was already removed (404).`,
+          resourceId: bucketName,
+        });
+        if (sameAccountProvisioned && nextProvisioned) {
+          const { r2: _removed, ...rest } = nextProvisioned;
+          void _removed;
+          nextProvisioned = rest;
+        }
+      } catch (err) {
+        steps.push({
+          name: 'delete-r2-bucket',
+          status: 'warning',
+          message: `Failed to delete R2 bucket ${bucketName}: ${await formatDisableErr(err)}`,
+          resourceId: bucketName,
+        });
+      }
+    }
+  }
+
+  let kvDeleted = false;
+  const targetKvId = sameAccountProvisioned?.kv?.namespaceId || sameAccountConfig?.kvNamespaceId || '';
+  const kvAdopted = Boolean(
+    sameAccountProvisioned?.kv?.adopted || !sameAccountProvisioned?.kv?.namespaceId,
+  );
+  if (input.deleteKv && accountId && targetKvId) {
+    const nsId = targetKvId;
+    if (kvAdopted) {
+      steps.push({
+        name: 'delete-kv-namespace',
+        status: 'warning',
+        message: `Skipped deleting adopted KV namespace ${nsId} because it was pre-existing and not created by GoodVibes.`,
+        resourceId: nsId,
+      });
+    } else {
+      try {
+        const api = await ensureClient();
+        const kvRes = await ignoreNotFound(() => api.deleteKvNamespace(accountId, nsId));
+        kvDeleted = true;
+        steps.push({
+          name: 'delete-kv-namespace',
+          status: 'ok',
+          message:
+            kvRes === 'deleted'
+              ? `Deleted KV namespace ${nsId}.`
+              : `KV namespace ${nsId} was already removed (404).`,
+          resourceId: nsId,
+        });
+        if (sameAccountProvisioned && nextProvisioned) {
+          const { kv: _removed, ...rest } = nextProvisioned;
+          void _removed;
+          nextProvisioned = rest;
+        }
+      } catch (err) {
+        steps.push({
+          name: 'delete-kv-namespace',
+          status: 'warning',
+          message: `Failed to delete KV namespace ${nsId}: ${await formatDisableErr(err)}`,
+          resourceId: nsId,
+        });
+      }
+    }
+  }
+
+  if (input.deleteQueues && accountId && sameAccountProvisioned?.queues) {
+    const qInfo = sameAccountProvisioned.queues;
+    let mainDeleted = !qInfo.queueId;
+    let dlqDeleted = !qInfo.deadLetterQueueId;
+    if (qInfo.queueId) {
+      if (qInfo.queueAdopted) {
+        steps.push({
+          name: 'delete-queue',
+          status: 'warning',
+          message: `Skipped deleting adopted Queue ${qInfo.queueName} because it was pre-existing and not created by GoodVibes.`,
+          resourceId: qInfo.queueId,
+        });
+      } else {
+        try {
+          const api = await ensureClient();
+          const qRes = await ignoreNotFound(() => api.deleteQueue(accountId, qInfo.queueId));
+          mainDeleted = true;
+          steps.push({
+            name: 'delete-queue',
+            status: 'ok',
+            message:
+              qRes === 'deleted'
+                ? `Deleted Queue ${qInfo.queueName}.`
+                : `Queue ${qInfo.queueName} was already removed (404).`,
+            resourceId: qInfo.queueId,
+          });
+        } catch (err) {
+          steps.push({
+            name: 'delete-queue',
+            status: 'warning',
+            message: `Failed to delete Queue ${qInfo.queueName}: ${await formatDisableErr(err)}`,
+            resourceId: qInfo.queueId,
+          });
+        }
+      }
+    }
+    if (qInfo.deadLetterQueueId) {
+      if (qInfo.deadLetterQueueAdopted) {
+        steps.push({
+          name: 'delete-dead-letter-queue',
+          status: 'warning',
+          message: `Skipped deleting adopted dead-letter Queue ${qInfo.deadLetterQueueName} because it was pre-existing and not created by GoodVibes.`,
+          resourceId: qInfo.deadLetterQueueId,
+        });
+      } else {
+        try {
+          const api = await ensureClient();
+          const dlqRes = await ignoreNotFound(() => api.deleteQueue(accountId, qInfo.deadLetterQueueId));
+          dlqDeleted = true;
+          steps.push({
+            name: 'delete-dead-letter-queue',
+            status: 'ok',
+            message:
+              dlqRes === 'deleted'
+                ? `Deleted dead-letter Queue ${qInfo.deadLetterQueueName}.`
+                : `Dead-letter Queue ${qInfo.deadLetterQueueName} was already removed (404).`,
+            resourceId: qInfo.deadLetterQueueId,
+          });
+        } catch (err) {
+          steps.push({
+            name: 'delete-dead-letter-queue',
+            status: 'warning',
+            message: `Failed to delete dead-letter Queue ${qInfo.deadLetterQueueName}: ${await formatDisableErr(err)}`,
+            resourceId: qInfo.deadLetterQueueId,
+          });
+        }
+      }
+    }
+    if (sameAccountProvisioned && nextProvisioned?.queues) {
+      if (mainDeleted && dlqDeleted) {
+        const { queues: _removed, ...rest } = nextProvisioned;
+        void _removed;
+        nextProvisioned = rest;
+      } else {
+        nextProvisioned = {
+          ...nextProvisioned,
+          queues: {
+            ...nextProvisioned.queues,
+            ...(mainDeleted ? { queueId: '' } : {}),
+            ...(dlqDeleted ? { deadLetterQueueId: '' } : {}),
+          },
+        };
+      }
+    }
+  }
+
+  if (accountId && (input.disableCron || input.disableWorkerSubdomain)) {
+    const workerName = cleanString(input.workerName) || sameAccountProvisioned?.worker?.name || sameAccountConfig?.workerName || '';
+    const workerAdopted = Boolean(
+      !sameAccountProvisioned?.worker?.name
+        || sameAccountProvisioned.worker.adopted
+        || sameAccountProvisioned.worker.name !== workerName,
+    );
+    if (workerAdopted && workerName) {
+      steps.push({
+        name: 'disable-worker',
+        status: 'warning',
+        message: `Skipped modifying adopted Worker ${workerName} because it was pre-existing and not created by GoodVibes.`,
+        resourceId: workerName,
+      });
+    } else {
+      if (input.disableCron && workerName) {
+        try {
+          const api = await ensureClient();
+          await ignoreNotFound(() => api.updateWorkerSchedules(accountId, workerName, []));
+          steps.push({ name: 'disable-worker-cron', status: 'ok', message: `Cleared cron schedules for ${workerName}.` });
+        } catch (err) {
+          steps.push({
+            name: 'disable-worker-cron',
+            status: 'warning',
+            message: `Failed to clear cron schedules for ${workerName}: ${await formatDisableErr(err)}`,
+          });
+        }
+      }
+      if (input.disableWorkerSubdomain && workerName) {
+        try {
+          const api = await ensureClient();
+          await ignoreNotFound(() => api.disableWorkerSubdomain(accountId, workerName));
+          steps.push({ name: 'disable-worker-subdomain', status: 'ok', message: `Disabled workers.dev subdomain for ${workerName}.` });
+        } catch (err) {
+          steps.push({
+            name: 'disable-worker-subdomain',
+            status: 'warning',
+            message: `Failed to disable workers.dev subdomain for ${workerName}: ${await formatDisableErr(err)}`,
+          });
+        }
+      }
+      if (workerName) {
+        try {
+          const api = await ensureClient();
+          await ignoreNotFound(() => api.deleteWorkerSecret(accountId, workerName, WORKER_OPERATOR_TOKEN_SECRET));
+        } catch (err) {
+          steps.push({
+            name: 'delete-worker-secret',
+            status: 'warning',
+            message: `Failed to delete worker secret for ${workerName}: ${await formatDisableErr(err)}`,
+          });
+        }
+      }
+    }
+  }
+
+  let opTokenRevoked = false;
+  if (input.revokeOperationalToken) {
+    const opRecord = ctx.operationalTokens.readRecord();
+    if (opRecord && (!accountId || opRecord.accountId === accountId)) {
+      try {
+        const bootstrapToken = cleanString(input.bootstrapToken);
+        let revClient: CloudflareApiClient;
+        if (bootstrapToken) {
+          const rev = await createClientForToken(ctx, bootstrapToken);
+          revClient = rev.client;
+          cachedDisableSecrets = rev.baseSecrets;
+        } else {
+          revClient = await ensureClient();
+        }
+        const revRes = await ignoreNotFound(() => revClient.revokeUserToken(opRecord.tokenId));
+        ctx.operationalTokens.clearRecord();
+        await ctx.operationalTokens.deleteSecret(CLOUDFLARE_OPERATIONAL_TOKEN_KEY);
+        opTokenRevoked = true;
+        steps.push({
+          name: 'revoke-operational-token',
+          status: 'ok',
+          message:
+            revRes === 'deleted'
+              ? `Revoked operational token ${opRecord.tokenId}.`
+              : `Operational token ${opRecord.tokenId} was already revoked (404).`,
+          resourceId: opRecord.tokenId,
+        });
+      } catch (err) {
+        steps.push({
+          name: 'revoke-operational-token',
+          status: 'warning',
+          message: `Failed to revoke operational token ${opRecord.tokenId}: ${await formatDisableErr(err)}`,
+          resourceId: opRecord.tokenId,
+        });
+      }
+    }
+  }
+
+  const clearedVaultKeys = new Set<string>();
+  if (input.clearVaultSecrets) {
+    if (!ctx.secretStore?.delete) {
+      steps.push({
+        name: 'clear-vault-secrets',
+        status: 'warning',
+        message: 'Secret vault does not support deletion; Cloudflare secrets were not cleared.',
+      });
+    } else {
+      const keysToClear = new Set<string>(CLOUDFLARE_VAULT_SECRET_KEYS);
+      for (const ref of [
+        config.apiTokenRef,
+        config.tunnelTokenRef,
+        config.accessServiceTokenRef,
+        config.workerTokenRef,
+        config.workerClientTokenRef,
+      ]) {
+        const customKey = extractVaultSecretKey(ref);
+        if (customKey) keysToClear.add(customKey);
+      }
+      const failedKeys: string[] = [];
+      for (const key of keysToClear) {
+        try {
+          await ctx.secretStore.delete(key);
+          clearedVaultKeys.add(key);
+        } catch {
+          failedKeys.push(key);
+        }
+      }
+      const preserveOpRecordForRetry =
+        Boolean(input.revokeOperationalToken) && !opTokenRevoked && ctx.operationalTokens.readRecord() !== null;
+      if (clearedVaultKeys.has(CLOUDFLARE_OPERATIONAL_TOKEN_KEY) && !preserveOpRecordForRetry) {
+        ctx.operationalTokens.clearRecord();
+      }
+      steps.push({
+        name: 'clear-vault-secrets',
+        status: failedKeys.length === 0 ? 'ok' : 'warning',
+        message:
+          failedKeys.length === 0
+            ? 'Cleared Cloudflare secrets from vault.'
+            : `Cleared Cloudflare secrets from vault except: ${failedKeys.join(', ')}.`,
+      });
+    }
+  }
+
+  if (input.persistConfig !== false) {
+    const apiTokenVaultKey = extractVaultSecretKey(config.apiTokenRef);
+    const shouldClearRef = (ref: string, defaultKeys: readonly string[]): boolean => {
+      const refKey = extractVaultSecretKey(ref);
+      if (refKey) return clearedVaultKeys.has(refKey);
+      if (cleanString(ref).length > 0) return false;
+      return defaultKeys.every((k) => clearedVaultKeys.has(k));
+    };
+    const shouldClearApiTokenRef = shouldClearRef(config.apiTokenRef, [
+      CLOUDFLARE_OPERATIONAL_TOKEN_KEY,
+      CLOUDFLARE_API_TOKEN_KEY,
+    ]);
+    const shouldClearTunnelTokenRef = shouldClearRef(config.tunnelTokenRef, [CLOUDFLARE_TUNNEL_TOKEN_KEY]);
+    const shouldClearAccessTokenRef = shouldClearRef(config.accessServiceTokenRef, [CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY]);
+    const shouldClearWorkerOpRef = shouldClearRef(config.workerTokenRef, [CLOUDFLARE_WORKER_OPERATOR_TOKEN_KEY]);
+    const shouldClearWorkerClientRef = shouldClearRef(config.workerClientTokenRef, [CLOUDFLARE_WORKER_CLIENT_TOKEN_KEY]);
+
+    const accessFullyCleared = Boolean(
+      input.deleteAccess
+        && (!accessAppId || accessAppDeleted)
+        && remainingRetiredAccessAppIds.length === 0
+        && (!accessServiceTokenId || accessServiceTokenDeleted)
+        && remainingRetiredServiceTokenIds.length === 0
+        && (!sameAccountProvisioned || !nextProvisioned?.access),
+    );
+
+    ctx.state.runInTransaction(() => {
+      if (tunnelDeleted && deletedTunnelId) {
+        ctx.state.deleteTunnel(deletedTunnelId, accountId || undefined);
+      }
+      for (const retiredTid of deletedRetiredTunnelIds) {
+        ctx.state.deleteTunnel(retiredTid, accountId || undefined);
+      }
+      ctx.state.updateConfig({
+        enabled: false,
+        ...(sameAccountConfig && tunnelDeleted ? { tunnelId: '', tunnelTokenRef: '' } : {}),
+        ...(sameAccountConfig && kvDeleted ? { kvNamespaceId: '' } : {}),
+        ...(sameAccountConfig && secretsStoreDeleted ? { secretsStoreId: '' } : {}),
+        ...(sameAccountConfig && input.deleteAccess && accessAppDeleted ? { accessAppId: '', accessAppAud: '' } : {}),
+        ...(sameAccountConfig && input.deleteAccess && accessServiceTokenDeleted ? { accessServiceTokenId: '', accessServiceTokenRef: '' } : {}),
+        ...(sameAccountConfig && accessFullyCleared ? { accessTeamDomain: '' } : {}),
+        ...(sameAccountConfig
+        && input.revokeOperationalToken
+        && opTokenRevoked
+        && apiTokenVaultKey === CLOUDFLARE_OPERATIONAL_TOKEN_KEY
+          ? { apiTokenRef: '' }
+          : {}),
+        ...(input.clearVaultSecrets
+          ? {
+              ...(shouldClearApiTokenRef ? { apiTokenRef: '' } : {}),
+              ...(shouldClearTunnelTokenRef ? { tunnelTokenRef: '' } : {}),
+              ...(shouldClearAccessTokenRef ? { accessServiceTokenRef: '' } : {}),
+              ...(shouldClearWorkerOpRef ? { workerTokenRef: '' } : {}),
+              ...(shouldClearWorkerClientRef ? { workerClientTokenRef: '' } : {}),
+            }
+          : {}),
+      });
+      if (sameAccountProvisioned !== null) {
+        ctx.state.replaceProvisioned(nextProvisioned);
+      }
+    });
+  }
+
+  return {
+    ok: true,
+    steps,
+    remainingDeployed: describeDeployedResources(nextProvisioned),
+  };
+}

@@ -16,6 +16,7 @@ import {
   tryDecodeMcpRoutingHeaderValue,
   validateMcpSessionId,
 } from './mcp/protocol.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export const DEFAULT_MAX_MCP_LINE_CHARS = 16 * 1024 * 1024;
 export const MAX_HTTP_MCP_BODY_BYTES = 1024 * 1024;
@@ -1191,7 +1192,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
             }
             handle.enqueue(': keepalive\n\n');
           }, keepaliveIntervalMs);
-          (keepaliveTimer as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(keepaliveTimer);
         },
         pull: () => {
           flushInitialFrames();

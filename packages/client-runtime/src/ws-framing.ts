@@ -1,0 +1,282 @@
+import type {
+  EventDomain,
+  EventEnvelope,
+  WsClientFrame,
+  WsServerFrame,
+} from '@goodvibes/contracts';
+import {
+  WEBSOCKET_CHUNK_CHARS,
+  WEBSOCKET_MAX_MESSAGE_CHARS,
+  WsChunkFrameSchema,
+} from '@goodvibes/contracts';
+import type { ClientRelayOptions, RelayTunnelConnection } from './relay-client.ts';
+import type { ClientRoute, MultiRouteSelector, ResumeRaceTimer } from './routes.ts';
+import type { ClientRuntimeState } from './state-reducer.ts';
+import {
+  expandWireIdsWithStats,
+  measureUtf8Bytes,
+  type StreamBudgetOptions,
+  type StreamBudgetSnapshot,
+} from './wire-compact.ts';
+
+export type ClientTransportMode = 'ws' | 'sse' | 'auto';
+export type ActiveClientTransport = 'ws' | 'sse' | 'relay';
+
+export interface GoodVibesClientOptions {
+  readonly wsUrl?: string | undefined;
+  readonly httpBaseUrl?: string | undefined;
+  readonly routes?: readonly ClientRoute[] | undefined;
+  readonly routeSelector?: MultiRouteSelector | undefined;
+  readonly environmentId?: string | undefined;
+  readonly relay?: ClientRelayOptions | undefined;
+  readonly streamBudget?: StreamBudgetOptions | undefined;
+  readonly resumeReplacementAfterMs?: number | undefined;
+  readonly directHeadStartMs?: number | undefined;
+  readonly routeRaceTimer?: ResumeRaceTimer | undefined;
+  readonly onStreamOverflow?: ((snapshot: StreamBudgetSnapshot) => void) | undefined;
+  readonly onEvent?: ((envelope: EventEnvelope) => void) | undefined;
+  readonly token?: string | undefined;
+  readonly transport?: ClientTransportMode | undefined;
+  readonly compact?: boolean | undefined;
+  readonly sessionId?: string | undefined;
+  readonly domains?: readonly EventDomain[] | undefined;
+  readonly reconnect?: boolean | undefined;
+  readonly maxReconnectDelayMs?: number | undefined;
+  readonly rpcTimeoutMs?: number | undefined;
+  readonly heartbeatIntervalMs?: number | undefined;
+  readonly fetchImpl?: typeof fetch | undefined;
+  readonly webSocketImpl?: typeof WebSocket | undefined;
+}
+
+export interface GoodVibesResumeOptions {
+  readonly resumeReplacementAfterMs?: number | undefined;
+  readonly existingProbeTimeoutMs?: number | undefined;
+  readonly timer?: ResumeRaceTimer | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export type StateListener = (state: ClientRuntimeState) => void;
+export type EventListener = (envelope: EventEnvelope) => void;
+
+export interface PendingRpc {
+  readonly resolve: (val: unknown) => void;
+  readonly reject: (err: Error) => void;
+}
+
+export interface PendingChunkStream {
+  id: string | undefined;
+  parts: string[];
+  chars: number;
+}
+
+function arePubKeysEqual(a: Uint8Array | string | undefined, b: Uint8Array | string | undefined): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  if (typeof a === 'string' && typeof b === 'string') return a === b;
+  if (a instanceof Uint8Array && b instanceof Uint8Array) {
+    if (a.byteLength !== b.byteLength) return false;
+    for (let i = 0; i < a.byteLength; i += 1) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function areRoutesEquivalent(a: ClientRoute | null, b: ClientRoute | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.kind !== b.kind || a.url !== b.url || a.httpBaseUrl !== b.httpBaseUrl) return false;
+  const ar = a.relay;
+  const br = b.relay;
+  if (ar === br) return true;
+  if (!ar || !br) return false;
+  return ar.rendezvousId === br.rendezvousId
+    && ar.relayCode === br.relayCode
+    && ar.cipherSuite === br.cipherSuite
+    && ar.keyAgreement === br.keyAgreement
+    && arePubKeysEqual(ar.daemonStaticPub, br.daemonStaticPub)
+    && ar.handshakeTimeoutMs === br.handshakeTimeoutMs;
+}
+
+export function encodeOutboundWsFrames(serialized: string): string[] {
+  if (serialized.length > WEBSOCKET_MAX_MESSAGE_CHARS) {
+    throw new Error(`WebSocket message of ${serialized.length} characters exceeds the ${WEBSOCKET_MAX_MESSAGE_CHARS} character limit`);
+  }
+  if (serialized.length <= WEBSOCKET_CHUNK_CHARS) return [serialized];
+  const id = `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  const out: string[] = [];
+  for (let offset = 0, index = 0; offset < serialized.length; offset += WEBSOCKET_CHUNK_CHARS, index += 1) {
+    out.push(JSON.stringify({
+      type: 'chunk',
+      id,
+      index,
+      final: offset + WEBSOCKET_CHUNK_CHARS >= serialized.length,
+      data: serialized.slice(offset, offset + WEBSOCKET_CHUNK_CHARS),
+    }));
+  }
+  return out;
+}
+
+export function resetChunkState(chunkState: PendingChunkStream): void {
+  chunkState.id = undefined;
+  chunkState.parts = [];
+  chunkState.chars = 0;
+}
+
+export function reassembleIncomingWsMessage(
+  chunkState: PendingChunkStream,
+  raw: string,
+): { readonly frame: unknown; readonly byteLength: number } | undefined {
+  if (raw.length > WEBSOCKET_MAX_MESSAGE_CHARS) return undefined;
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!parsedJson || typeof parsedJson !== 'object' || (parsedJson as { type?: unknown }).type !== 'chunk') {
+    if (chunkState.id !== undefined) {
+      resetChunkState(chunkState);
+    }
+    return { frame: parsedJson, byteLength: measureUtf8Bytes(raw) };
+  }
+  const chunk = WsChunkFrameSchema.safeParse(parsedJson);
+  if (!chunk.success) {
+    resetChunkState(chunkState);
+    return undefined;
+  }
+  const { id, index, final, data } = chunk.data;
+  const maxChunkParts = Math.ceil(WEBSOCKET_MAX_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS) + 16;
+  if (
+    data.length > WEBSOCKET_CHUNK_CHARS
+    || index !== chunkState.parts.length
+    || (chunkState.id !== undefined && id !== chunkState.id)
+    || chunkState.chars + data.length > WEBSOCKET_MAX_MESSAGE_CHARS
+    || (!final && data.length === 0)
+    || chunkState.parts.length >= maxChunkParts
+  ) {
+    resetChunkState(chunkState);
+    return undefined;
+  }
+  chunkState.id = id;
+  chunkState.parts.push(data);
+  chunkState.chars += data.length;
+  if (!final) return undefined;
+  const joined = chunkState.parts.join('');
+  resetChunkState(chunkState);
+  try {
+    return { frame: JSON.parse(joined) as unknown, byteLength: measureUtf8Bytes(joined) };
+  } catch {
+    return undefined;
+  }
+}
+
+export function decodeIncomingWirePayload<T>(
+  compactOption: boolean | undefined,
+  rawPayload: T,
+  rawByteLength: number,
+): { readonly payload: T; readonly effectiveBytes: number } {
+  if (compactOption === false) {
+    return { payload: rawPayload, effectiveBytes: rawByteLength };
+  }
+  if (rawPayload && typeof rawPayload === 'object' && Object.prototype.hasOwnProperty.call(rawPayload, '$ids')) {
+    const res = expandWireIdsWithStats(rawPayload);
+    return {
+      payload: res.value,
+      effectiveBytes: rawByteLength + res.addedBytes,
+    };
+  }
+  return { payload: rawPayload, effectiveBytes: rawByteLength };
+}
+
+export function applyCompactParam(compact: boolean | undefined, rawUrl: string): string {
+  if (!compact) return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    if (!parsed.searchParams.has('compact')) {
+      parsed.searchParams.set('compact', '1');
+    }
+    return parsed.toString();
+  } catch {
+    if (/(?:^|[?&])compact=/.test(rawUrl)) return rawUrl;
+    return `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}compact=1`;
+  }
+}
+
+export function buildRelativeSsePath(
+  options: Pick<GoodVibesClientOptions, 'sessionId' | 'domains' | 'compact'>,
+  cursor: number,
+): string {
+  const params = new URLSearchParams();
+  if (options.sessionId) params.set('sessionId', options.sessionId);
+  if (options.domains && options.domains.length > 0) {
+    params.set('domains', options.domains.join(','));
+  }
+  if (cursor > 0) {
+    params.set('sinceSeq', String(cursor));
+  }
+  if (options.compact) {
+    params.set('compact', '1');
+  }
+  const qs = params.toString();
+  return `/api/events${qs ? `?${qs}` : ''}`;
+}
+
+export interface ClientTransportContext {
+  readonly options: GoodVibesClientOptions;
+  readonly environmentId: string;
+  readonly pendingRpc: Map<string, PendingRpc>;
+  readonly pendingPongWaiters: Set<(alive: boolean) => void>;
+  readonly chunkState: PendingChunkStream;
+  state: ClientRuntimeState;
+  routeSelector: MultiRouteSelector;
+  relayOptions: ClientRelayOptions | undefined;
+  disposed: boolean;
+  activeRoute: ClientRoute | null;
+  ws: WebSocket | null;
+  relayTunnel: RelayTunnelConnection | null;
+  relayCloseUnsub: (() => void) | null;
+  sseAbort: AbortController | null;
+  activeRaceAbort: ((reason?: string) => void) | null;
+  activeTransport: ActiveClientTransport;
+  connectGen: number;
+  closed: boolean;
+  hasOpenedWsOnce: boolean;
+  reconnectAttempt: number;
+  reconnectTimer: ReturnType<typeof setTimeout> | null;
+  heartbeatTimer: ReturnType<typeof setInterval> | null;
+  lastPongAt: number;
+  snapshotResyncInFlight: boolean;
+  openResolve: (() => void) | null;
+  openReject: ((err: Error) => void) | null;
+  setState(next: ClientRuntimeState): void;
+  isRouteAllowedForCredentials(route: ClientRoute | null): boolean;
+  getTokenForRoute(route: ClientRoute | null): string | undefined;
+  resolveCurrentWsUrl(): string;
+  resolveCurrentHttpBaseUrl(): string;
+  hasMultiRouteOrRelay(): boolean;
+  handleFrame(frame: WsServerFrame, rawByteLength?: number): void;
+  sendFrame(frame: WsClientFrame): void;
+  triggerSnapshotResync(): void;
+  scheduleMultiRouteReconnect(): void;
+}
+
+export function detachRelayTunnel(ctx: ClientTransportContext, reason: string): void {
+  if (ctx.relayCloseUnsub) {
+    ctx.relayCloseUnsub();
+    ctx.relayCloseUnsub = null;
+  }
+  if (ctx.relayTunnel) {
+    const prev = ctx.relayTunnel;
+    ctx.relayTunnel = null;
+    try { prev.close(reason); } catch { /* ignore */ }
+  }
+}
+
+export function computeReconnectDelayMs(ctx: ClientTransportContext): number {
+  const maxDelay = ctx.options.maxReconnectDelayMs ?? 10_000;
+  const base = Math.min(maxDelay, 250 * 2 ** Math.min(ctx.reconnectAttempt, 6));
+  const jitter = Math.floor(Math.random() * Math.max(25, Math.floor(base * 0.25)));
+  return Math.min(maxDelay, base + jitter);
+}

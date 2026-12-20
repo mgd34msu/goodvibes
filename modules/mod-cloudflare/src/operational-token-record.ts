@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { CLOUDFLARE_OPERATIONAL_TOKEN_KEY } from './constants.ts';
+import { ensureCloudflareStateSchema } from './schema.ts';
 import { formatVaultSecretRef, isOperationalTokenExpired } from './token-resolvers.ts';
 export { isOperationalTokenExpired };
 import type {
@@ -70,13 +71,7 @@ export class OperationalTokenStore {
 
   private ensureSchema(): void {
     if (!this.db || this.schemaReady) return;
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_cloudflare_state (
-        key TEXT PRIMARY KEY,
-        value_json TEXT NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-    `);
+    ensureCloudflareStateSchema(this.db);
     this.schemaReady = true;
   }
 

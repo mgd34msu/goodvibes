@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { homedir, userInfo } from 'node:os';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, MOD_OWNER_PROFILE_DDL, unrefTimer } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker } from '@goodvibes/policy';
 import { redactExportText, redactLocalText } from '@goodvibes/redaction';
@@ -455,15 +455,7 @@ export class OwnerProfileStore {
     private readonly options?: OwnerProfileStoreOptions,
   ) {
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_owner_profile (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        display_name TEXT NOT NULL,
-        email TEXT,
-        phone TEXT,
-        timezone TEXT,
-        aliases_json TEXT NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
+      ${MOD_OWNER_PROFILE_DDL}
       CREATE TABLE IF NOT EXISTS mod_owner_profile_notes (
         id TEXT PRIMARY KEY,
         section TEXT NOT NULL,
@@ -839,7 +831,7 @@ export class OwnerProfileStore {
         () => controller.abort(new Error('Owner profile note classification timed out')),
         NOTE_CLASSIFICATION_TIMEOUT_MS,
       );
-      (timer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timer);
       const onCallerAbort = (): void => controller.abort(options?.signal?.reason);
       if (options?.signal) {
         if (options.signal.aborted) controller.abort(options.signal.reason);

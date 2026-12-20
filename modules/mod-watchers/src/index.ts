@@ -16,7 +16,7 @@ import {
 import { lstat, open, readdir } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, type SessionEvent } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, MOD_WATCHERS_DDL, type SessionEvent, unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeWorkspaceDir, assertWithinWorkspace } from '@goodvibes/sandbox';
 
@@ -371,23 +371,7 @@ export class WatcherRegistry {
   }
 
   private ensureSchema(db: Database): void {
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_watchers (
-        id TEXT PRIMARY KEY,
-        workspace_root TEXT NOT NULL,
-        path TEXT NOT NULL,
-        label TEXT NOT NULL,
-        kind TEXT NOT NULL DEFAULT 'file',
-        glob_pattern TEXT,
-        recursive INTEGER NOT NULL DEFAULT 1,
-        debounce_ms INTEGER NOT NULL DEFAULT 100,
-        state TEXT NOT NULL DEFAULT 'running',
-        last_hash TEXT,
-        last_event_at INTEGER,
-        last_error TEXT,
-        updated_at INTEGER NOT NULL
-      );
-    `);
+    db.exec(MOD_WATCHERS_DDL);
     const cols = new Set(
       db.query<{ name: string }, []>('PRAGMA table_info(mod_watchers)').all().map((c) => c.name),
     );
@@ -1044,7 +1028,7 @@ export class WatcherRegistry {
       if (!current || current.state === 'paused' || current.state === 'stopped') return;
       fn();
     }, 60);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
     this.startupReconcileTimers.set(key, timer);
   }
 
@@ -1402,7 +1386,7 @@ export class WatcherRegistry {
       return;
     }
     const timer = setTimeout(run, record.debounceMs);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
     this.debounceTimers.set(key, timer);
   }
 
@@ -1431,7 +1415,7 @@ export class WatcherRegistry {
       return;
     }
     const timer = setTimeout(run, record.debounceMs);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
     this.debounceTimers.set(key, timer);
   }
 
@@ -2061,7 +2045,7 @@ export function createWatchersModule(
             if (gen === generation) reconciling = false;
           });
         }, options.pollIntervalMs);
-        (poller as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(poller);
       }
       ctx.registerRpc({
         method: 'watchers.register',

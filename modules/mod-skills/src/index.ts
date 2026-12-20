@@ -14,7 +14,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, MOD_SKILLS_DDL } from '@goodvibes/contracts';
 import { classifyCredentialScope } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -1282,16 +1282,7 @@ export class SkillRegistry {
     this.ledger = new SkillLedger(db);
     if (db) {
       db.exec(`
-        CREATE TABLE IF NOT EXISTS mod_skills (
-          id TEXT PRIMARY KEY,
-          name TEXT NOT NULL,
-          description TEXT NOT NULL,
-          body TEXT NOT NULL,
-          source_path TEXT,
-          root_dir TEXT,
-          source_tier TEXT,
-          updated_at INTEGER NOT NULL
-        );
+        ${MOD_SKILLS_DDL}
         CREATE TABLE IF NOT EXISTS mod_skill_bundles (
           id TEXT PRIMARY KEY,
           name TEXT NOT NULL,

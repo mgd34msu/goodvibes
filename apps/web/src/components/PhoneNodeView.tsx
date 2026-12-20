@@ -65,17 +65,15 @@ interface BrowserCapabilities {
 }
 
 function probeCapabilities(): BrowserCapabilities {
-  const g = globalThis as unknown as {
-    SpeechRecognition?: unknown;
-    webkitSpeechRecognition?: unknown;
-  };
   return {
     secureContext: typeof window !== 'undefined' ? Boolean(window.isSecureContext) : false,
     serviceWorker: typeof navigator !== 'undefined' && 'serviceWorker' in navigator,
     pushManager: typeof window !== 'undefined' && 'PushManager' in window,
     notifications: typeof Notification !== 'undefined' ? Notification.permission : 'unsupported',
     camera: typeof navigator !== 'undefined' && Boolean(navigator.mediaDevices?.getUserMedia),
-    speechRecognition: Boolean(g.SpeechRecognition || g.webkitSpeechRecognition),
+    speechRecognition: Boolean(
+      Reflect.get(globalThis, 'SpeechRecognition') || Reflect.get(globalThis, 'webkitSpeechRecognition'),
+    ),
     webLocks: typeof navigator !== 'undefined' && 'locks' in navigator,
     screenWakeLock: typeof navigator !== 'undefined' && 'wakeLock' in navigator,
   };

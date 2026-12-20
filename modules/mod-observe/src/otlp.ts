@@ -6,6 +6,7 @@ import {
   resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export interface OtlpConfig {
   readonly enabled: boolean;
@@ -408,7 +409,7 @@ export class OtlpExporter {
         signal?.removeEventListener('abort', onAbort);
         resolve();
       }, ms);
-      (t as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(t);
       const onAbort = (): void => {
         clearTimeout(t);
         reject(new Error('OTLP exporter stopped'));
@@ -614,7 +615,7 @@ export class OtlpExporter {
     this.timer = setInterval(() => {
       void this.flush().catch(() => {});
     }, this.config.exportIntervalMs);
-    (this.timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.timer);
   }
 
   start(): void {
@@ -625,7 +626,7 @@ export class OtlpExporter {
     this.timer = setInterval(() => {
       void this.flush().catch(() => {});
     }, this.config.exportIntervalMs);
-    (this.timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.timer);
   }
 
   stop(): void {

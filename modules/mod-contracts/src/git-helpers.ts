@@ -1,0 +1,772 @@
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { unrefTimer } from '@goodvibes/contracts';
+import { redactLocalText } from '@goodvibes/redaction';
+import {
+  assertSafeWorkspaceDir,
+  buildSanitizedEnv,
+  runContained,
+  spawnContainedProcess,
+  stopChildGracefully,
+} from '@goodvibes/sandbox';
+import { buildHardenedGitArgs, buildHardenedGitEnv, GitHardeningError } from '@goodvibes/vcs-git';
+import {
+  MAX_PROOF_FILE_BYTES,
+  MAX_PROOF_PATHS,
+  type AttestedArtifact,
+  type WorkspaceArtifactProof,
+} from './evidence.ts';
+
+export function isSafeGitBranchName(branchName: string): boolean {
+  const trimmed = branchName.trim();
+  if (!trimmed || trimmed !== branchName) return false;
+  if (trimmed.length > 256) return false;
+  if (trimmed.startsWith('-') || trimmed.startsWith('/') || trimmed.endsWith('/') || trimmed.endsWith('.')) {
+    return false;
+  }
+  if (trimmed.includes('..') || trimmed.includes('@{') || trimmed.includes('\\') || trimmed.includes('\0')) {
+    return false;
+  }
+  if (/[\x00-\x1f\x7f ~^:?*[\]]/.test(trimmed)) return false;
+  if (trimmed.endsWith('.lock') || trimmed.includes('/.')) return false;
+  return true;
+}
+
+const GIT_COMMIT_SHA_RE = /^[0-9a-f]{40,64}$/i;
+
+export function isValidGitCommitSha(sha: string | undefined): sha is string {
+  return typeof sha === 'string' && GIT_COMMIT_SHA_RE.test(sha.trim());
+}
+
+const MAX_WORKTREE_GITFILE_BYTES = 8 * 1024;
+
+export function resolveRequireOsContainment(opt: boolean | (() => boolean) | undefined): boolean {
+  return typeof opt === 'function' ? Boolean(opt()) : Boolean(opt);
+}
+
+function readRegularSmallGitPointerFile(filePath: string): string | null {
+  try {
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size === 0 || st.size > MAX_WORKTREE_GITFILE_BYTES) {
+      return null;
+    }
+    return readFileSync(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function isPathEqualOrInside(candidate: string, ancestor: string): boolean {
+  const candNorm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
+  const ancNorm = ancestor.length > 1 ? ancestor.replace(/\/+$/, '') : ancestor;
+  if (candNorm === ancNorm) return true;
+  const rel = relative(ancNorm, candNorm);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel);
+}
+
+function resolveWorktreeGitRoBinds(safeWorktreePath: string): string[] {
+  let realWorktree = resolve(safeWorktreePath);
+  try {
+    realWorktree = realpathSync(realWorktree);
+  } catch {
+    // Keep resolved path
+  }
+  const candidates: string[] = [];
+  const dotGitText = readRegularSmallGitPointerFile(join(realWorktree, '.git'));
+  if (dotGitText !== null) {
+    const firstLine = dotGitText.replace(/\r\n/g, '\n').split('\n')[0]?.trim() ?? '';
+    if (firstLine.startsWith('gitdir:') && !firstLine.includes('\0')) {
+      const rawTarget = firstLine.slice('gitdir:'.length).trim();
+      if (rawTarget) {
+        try {
+          const realGitDir = realpathSync(resolve(realWorktree, rawTarget));
+          candidates.push(realGitDir);
+          const commonDirText = readRegularSmallGitPointerFile(join(realGitDir, 'commondir'));
+          if (commonDirText !== null) {
+            const commonRel = commonDirText.replace(/\r\n/g, '\n').split('\n')[0]?.trim() ?? '';
+            if (commonRel && !commonRel.includes('\0')) {
+              candidates.push(realpathSync(resolve(realGitDir, commonRel)));
+            }
+          }
+        } catch {
+          // Best-effort; git fails closed if worktree metadata is invalid
+        }
+      }
+    }
+  }
+  const uniqueOutside = [...new Set(candidates)].filter((cand) => !isPathEqualOrInside(cand, realWorktree));
+  uniqueOutside.sort((a, b) => a.split(sep).length - b.split(sep).length || a.localeCompare(b));
+  const pruned: string[] = [];
+  for (const cand of uniqueOutside) {
+    if (pruned.some((existing) => isPathEqualOrInside(cand, existing))) continue;
+    pruned.push(cand);
+  }
+  return pruned;
+}
+
+async function readBoundedGitStream(
+  stream: ReadableStream<Uint8Array> | undefined,
+  maxBytes: number,
+  killSignal: AbortSignal,
+): Promise<{ readonly text: string; readonly truncated: boolean; readonly streamError?: unknown }> {
+  if (!stream) return { text: '', truncated: false };
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let truncated = false;
+  let streamError: unknown;
+  const onKill = (): void => {
+    void reader.cancel().catch(() => {});
+  };
+  if (killSignal.aborted) {
+    void reader.cancel().catch(() => {});
+  } else {
+    killSignal.addEventListener('abort', onKill, { once: true });
+  }
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (total + value.byteLength <= maxBytes) {
+        chunks.push(value);
+        total += value.byteLength;
+      } else {
+        truncated = true;
+        const remaining = maxBytes - total;
+        if (remaining > 0) {
+          chunks.push(value.subarray(0, remaining));
+          total += remaining;
+        }
+      }
+    }
+  } catch (err) {
+    if (!killSignal.aborted) {
+      streamError = err;
+    }
+  } finally {
+    killSignal.removeEventListener('abort', onKill);
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return {
+    text: new TextDecoder().decode(combined),
+    truncated,
+    ...(streamError !== undefined ? { streamError } : {}),
+  };
+}
+
+function buildHardenedContractGitEnv(): Record<string, string | undefined> {
+  const baseProcessEnv: Record<string, string | undefined> = { ...process.env };
+  delete baseProcessEnv['GIT_INDEX_FILE'];
+  const sanitizedEnv = buildSanitizedEnv(baseProcessEnv, undefined, []);
+  return buildHardenedGitEnv(sanitizedEnv);
+}
+
+async function runHardenedGit(
+  safeWorktreePath: string,
+  args: readonly string[],
+  opts?: {
+    readonly timeoutMs?: number | undefined;
+    readonly maxOutputBytes?: number | undefined;
+    readonly requireOsContainment?: boolean | undefined;
+  },
+): Promise<{ readonly ok: boolean; readonly stdout: string; readonly stderr: string; readonly exitCode: number; readonly truncated: boolean }> {
+  const hardenedArgs = buildHardenedGitArgs(safeWorktreePath, args);
+  const gitArgv = ['git', '--no-optional-locks', ...hardenedArgs];
+  const hardenedEnv = buildHardenedContractGitEnv();
+  const timeoutMs = opts?.timeoutMs ?? 10_000;
+  const maxOutputBytes = opts?.maxOutputBytes ?? 256 * 1024;
+  const requireContainment = Boolean(opts?.requireOsContainment);
+
+  if (requireContainment) {
+    const extraRoBinds = resolveWorktreeGitRoBinds(safeWorktreePath);
+    const proc = spawnContainedProcess(gitArgv, {
+      cwd: safeWorktreePath,
+      env: hardenedEnv,
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      sandboxPolicy: 'contain',
+      boundary: 'required',
+      ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
+    });
+    const readerKill = new AbortController();
+    let timedOut = false;
+    let terminating = false;
+    const terminateChild = (): void => {
+      if (terminating) return;
+      terminating = true;
+      void stopChildGracefully(proc, { graceMs: 200, forcedExitMs: 1_000 }).finally(() => {
+        readerKill.abort();
+      });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      terminateChild();
+    }, timeoutMs);
+    unrefTimer(timer);
+    try {
+      const [stdoutRes, stderrRes, exitCode] = await Promise.all([
+        readBoundedGitStream(proc.stdout, maxOutputBytes, readerKill.signal),
+        readBoundedGitStream(proc.stderr, maxOutputBytes, readerKill.signal),
+        proc.exited.catch(() => -1),
+      ]);
+      const hadStreamError = stdoutRes.streamError !== undefined || stderrRes.streamError !== undefined;
+      return {
+        ok: !timedOut && !hadStreamError && exitCode === 0,
+        stdout: stdoutRes.text,
+        stderr: timedOut
+          ? 'git command timed out'
+          : hadStreamError
+            ? redactLocalText(String(stdoutRes.streamError ?? stderrRes.streamError))
+            : stderrRes.text,
+        exitCode: timedOut || hadStreamError ? -1 : exitCode,
+        truncated: stdoutRes.truncated || stderrRes.truncated,
+      };
+    } catch (err) {
+      terminateChild();
+      await proc.exited.catch(() => -1);
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const res = await runContained(gitArgv, {
+    cwd: safeWorktreePath,
+    workspaceRoot: safeWorktreePath,
+    timeoutMs,
+    maxOutputBytes,
+    env: hardenedEnv,
+    replaceEnv: true,
+    boundary: 'host-allowed',
+  });
+  return {
+    ok: res.exitCode === 0,
+    stdout: res.stdout,
+    stderr: res.stderr,
+    exitCode: res.exitCode,
+    truncated: res.truncated,
+  };
+}
+
+async function hashHardenedGitBlob(
+  safeWorktreePath: string,
+  blobSha: string,
+  expectedSizeBytes: number,
+  opts?: { readonly timeoutMs?: number | undefined; readonly requireOsContainment?: boolean | undefined },
+): Promise<
+  | { readonly ok: true; readonly sha256: string; readonly sizeBytes: number }
+  | { readonly ok: false; readonly failureCode: string; readonly reason: string }
+> {
+  const timeoutMs = opts?.timeoutMs ?? 10_000;
+  const requireContainment = Boolean(opts?.requireOsContainment);
+  if (!isValidGitCommitSha(blobSha)) {
+    return { ok: false, failureCode: 'read-error', reason: 'Invalid git blob SHA' };
+  }
+  if (!Number.isInteger(expectedSizeBytes) || expectedSizeBytes < 0 || expectedSizeBytes > MAX_PROOF_FILE_BYTES) {
+    return {
+      ok: false,
+      failureCode: 'artifact-too-large',
+      reason: `Committed artifact exceeds ${MAX_PROOF_FILE_BYTES} bytes`,
+    };
+  }
+  let hardenedArgs: readonly string[];
+  try {
+    hardenedArgs = buildHardenedGitArgs(safeWorktreePath, ['cat-file', 'blob', blobSha]);
+  } catch (err) {
+    return {
+      ok: false,
+      failureCode: 'read-error',
+      reason: redactLocalText(err instanceof Error ? err.message : String(err)),
+    };
+  }
+  const hardenedEnv = buildHardenedContractGitEnv();
+  const extraRoBinds = requireContainment ? resolveWorktreeGitRoBinds(safeWorktreePath) : [];
+  let proc: ReturnType<typeof spawnContainedProcess>;
+  try {
+    proc = spawnContainedProcess(['git', '--no-optional-locks', ...hardenedArgs], {
+      cwd: safeWorktreePath,
+      env: hardenedEnv,
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      sandboxPolicy: requireContainment ? 'contain' : 'host',
+      ...(requireContainment ? { boundary: 'required' as const } : {}),
+      ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      failureCode: 'read-error',
+      reason: redactLocalText(err instanceof Error ? err.message : String(err)),
+    };
+  }
+  let timedOut = false;
+  let oversized = false;
+  let terminating = false;
+  let settled = false;
+  const terminateChild = (): void => {
+    if (terminating) return;
+    terminating = true;
+    void stopChildGracefully(proc, { graceMs: 200, forcedExitMs: 1_000 }).catch(() => {});
+  };
+  const timer = setTimeout(() => {
+    timedOut = true;
+    terminateChild();
+  }, timeoutMs);
+  unrefTimer(timer);
+
+  const drainStderr = async (): Promise<void> => {
+    const stderr = proc.stderr;
+    if (!stderr || typeof stderr === 'number') return;
+    const reader = stderr.getReader();
+    try {
+      while (true) {
+        const { done } = await reader.read();
+        if (done) break;
+      }
+    } catch {
+      // ignore stderr cancel/close errors
+    } finally {
+      try { reader.releaseLock(); } catch { /* ignore */ }
+    }
+  };
+
+  let stderrDrainP: Promise<void> = Promise.resolve();
+  try {
+    const stdout = proc.stdout;
+    if (!stdout || typeof stdout === 'number') {
+      terminateChild();
+      await proc.exited.catch(() => {});
+      settled = true;
+      return { ok: false, failureCode: 'read-error', reason: 'Failed to open git blob stdout stream' };
+    }
+    stderrDrainP = drainStderr();
+    const hasher = createHash('sha256');
+    let totalRead = 0;
+    let streamError: unknown;
+    const reader = stdout.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          totalRead += value.byteLength;
+          if (totalRead > MAX_PROOF_FILE_BYTES) {
+            oversized = true;
+            terminateChild();
+            await reader.cancel().catch(() => {});
+            break;
+          }
+          hasher.update(value);
+        }
+      }
+    } catch (err) {
+      streamError = err;
+      terminateChild();
+      await reader.cancel().catch(() => {});
+    } finally {
+      try { reader.releaseLock(); } catch { /* ignore */ }
+    }
+    const [exitCode] = await Promise.all([proc.exited.catch(() => -1), stderrDrainP]);
+    settled = true;
+    if (timedOut) {
+      return { ok: false, failureCode: 'read-error', reason: 'Timed out reading committed git blob' };
+    }
+    if (oversized) {
+      return {
+        ok: false,
+        failureCode: 'artifact-too-large',
+        reason: `Committed artifact exceeded ${MAX_PROOF_FILE_BYTES} bytes while hashing`,
+      };
+    }
+    if (streamError !== undefined) {
+      return {
+        ok: false,
+        failureCode: 'read-error',
+        reason: `Error reading committed git blob stream: ${redactLocalText(streamError instanceof Error ? streamError.message : String(streamError))}`,
+      };
+    }
+    if (exitCode !== 0) {
+      return { ok: false, failureCode: 'read-error', reason: `git cat-file blob exited with code ${exitCode}` };
+    }
+    if (totalRead !== expectedSizeBytes) {
+      return {
+        ok: false,
+        failureCode: 'read-error',
+        reason: `Committed blob byte count mismatch (expected ${expectedSizeBytes}, read ${totalRead})`,
+      };
+    }
+    return { ok: true, sha256: hasher.digest('hex'), sizeBytes: totalRead };
+  } finally {
+    clearTimeout(timer);
+    if (!settled) {
+      terminateChild();
+      await Promise.all([proc.exited.catch(() => -1), stderrDrainP]);
+    }
+  }
+}
+
+function normalizeCommittedGitRelPath(safeWorktreePath: string, rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes('\0')) return null;
+  const normalizedInput = sep === '\\' ? trimmed : trimmed.replace(/\\/g, '/');
+  const candidate = isAbsolute(normalizedInput)
+    ? resolve(normalizedInput)
+    : resolve(safeWorktreePath, normalizedInput);
+  const rel = relative(safeWorktreePath, candidate);
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel)) {
+    return null;
+  }
+  const posixRel = sep === '\\' ? rel.replace(/\\/g, '/') : rel;
+  const segments = posixRel.split('/');
+  if (segments.some((s) => s === '' || s === '.' || s === '..' || s === '.git')) {
+    return null;
+  }
+  return posixRel;
+}
+
+export async function verifyGitHeadArtifacts(
+  safeWorktreePath: string,
+  headSha: string,
+  relPaths: readonly string[],
+  expectedDigests?: Readonly<Record<string, string>>,
+  requireOsContainment?: boolean,
+): Promise<WorkspaceArtifactProof> {
+  if (relPaths.length === 0) {
+    return {
+      verified: false,
+      artifacts: [],
+      failureCode: 'empty-touched-paths',
+      reason: 'At least one touched artifact path is required for execution proof',
+    };
+  }
+  if (relPaths.length > MAX_PROOF_PATHS) {
+    return {
+      verified: false,
+      artifacts: [],
+      failureCode: 'too-many-paths',
+      reason: `Touched artifact paths exceed maximum allowed count (${MAX_PROOF_PATHS})`,
+    };
+  }
+  if (expectedDigests !== undefined && Object.keys(expectedDigests).length > MAX_PROOF_PATHS) {
+    return {
+      verified: false,
+      artifacts: [],
+      failureCode: 'too-many-paths',
+      reason: `expectedDigests exceeds maximum allowed count (${MAX_PROOF_PATHS})`,
+    };
+  }
+
+  const canonicalExpectedDigests = new Map<string, { readonly rawKey: string; readonly digest: string }>();
+  if (expectedDigests !== undefined) {
+    for (const [rawKey, expectedValue] of Object.entries(expectedDigests)) {
+      const canonicalRelKey = normalizeCommittedGitRelPath(safeWorktreePath, rawKey);
+      if (!canonicalRelKey) {
+        return {
+          verified: false,
+          artifacts: [],
+          failureCode: 'path-escape',
+          reason: `Invalid expectedDigests path: ${rawKey}`,
+        };
+      }
+      if (typeof expectedValue !== 'string' || expectedValue.trim().length === 0) {
+        return {
+          verified: false,
+          artifacts: [],
+          failureCode: 'digest-mismatch',
+          reason: `Invalid expected digest for ${rawKey}: digest must be a non-empty string`,
+        };
+      }
+      const existing = canonicalExpectedDigests.get(canonicalRelKey);
+      if (existing && existing.digest.toLowerCase() !== expectedValue.toLowerCase()) {
+        return {
+          verified: false,
+          artifacts: [],
+          failureCode: 'digest-mismatch',
+          reason: `Conflicting expected digests for ${canonicalRelKey}`,
+        };
+      }
+      canonicalExpectedDigests.set(canonicalRelKey, { rawKey, digest: expectedValue });
+    }
+  }
+
+  const artifacts: AttestedArtifact[] = [];
+  const verifiedCanonicalPaths = new Set<string>();
+  for (const rawPath of relPaths) {
+    const canonicalRelPath = normalizeCommittedGitRelPath(safeWorktreePath, rawPath);
+    if (!canonicalRelPath) {
+      return {
+        verified: false,
+        artifacts,
+        failureCode: 'path-escape',
+        reason: `Artifact path escapes worktree root or targets restricted git metadata: ${rawPath}`,
+      };
+    }
+    if (verifiedCanonicalPaths.has(canonicalRelPath)) {
+      continue;
+    }
+
+    let lsTreeRes;
+    try {
+      lsTreeRes = await runHardenedGit(
+        safeWorktreePath,
+        ['-c', 'core.quotepath=false', 'ls-tree', '-z', '-l', headSha, '--', canonicalRelPath],
+        { maxOutputBytes: 64 * 1024, requireOsContainment },
+      );
+    } catch (err) {
+      return {
+        verified: false,
+        artifacts,
+        failureCode: 'read-error',
+        reason: redactLocalText(err instanceof Error ? err.message : String(err)),
+      };
+    }
+    if (!lsTreeRes.ok || lsTreeRes.truncated) {
+      return {
+        verified: false,
+        artifacts,
+        failureCode: 'read-error',
+        reason: `Failed to inspect committed git tree for ${canonicalRelPath}`,
+      };
+    }
+    const entries = lsTreeRes.stdout.split('\0').filter((e) => e.length > 0);
+    if (entries.length !== 1) {
+      return {
+        verified: false,
+        artifacts,
+        failureCode: 'missing-committed-artifact',
+        reason: `Expected artifact is not committed as a regular file at HEAD (${headSha}): ${canonicalRelPath}`,
+      };
+    }
+    const entry = entries[0]!;
+    const tabIdx = entry.indexOf('\t');
+    if (tabIdx <= 0) {
+      return {
+        verified: false,
+        artifacts,
+        failureCode: 'read-error',
+        reason: `Malformed git ls-tree output for ${canonicalRelPath}`,
+      };
+    }
+    const meta = entry.slice(0, tabIdx).trim().split(/\s+/);
+    const entryPath = entry.slice(tabIdx + 1);
+    if (meta.length !== 4 || entryPath !== canonicalRelPath) {
+      return {
+        verified: false,
+        artifacts,
+        failureCode: 'missing-committed-artifact',
+        reason: `Committed git tree entry did not match expected path: ${canonicalRelPath}`,
+      };
+    }
+    const [mode, objType, objSha, sizeStr] = meta;
+    if (objType !== 'blob' || (mode !== '100644' && mode !== '100755')) {
+      return {
+        verified: false,
+        artifacts,
+        failureCode: 'non-regular-file',
+        reason: `Committed artifact must be a regular git blob (got mode ${mode} type ${objType}): ${canonicalRelPath}`,
+      };
+    }
+    const sizeBytes = Number.parseInt(sizeStr ?? '', 10);
+    if (!Number.isInteger(sizeBytes) || sizeBytes < 0 || sizeBytes > MAX_PROOF_FILE_BYTES) {
+      return {
+        verified: false,
+        artifacts,
+        failureCode: 'artifact-too-large',
+        reason: `Committed artifact exceeds ${MAX_PROOF_FILE_BYTES} bytes: ${canonicalRelPath}`,
+      };
+    }
+
+    const blobHash = await hashHardenedGitBlob(safeWorktreePath, objSha!, sizeBytes, {
+      requireOsContainment,
+    });
+    if (!blobHash.ok) {
+      return {
+        verified: false,
+        artifacts,
+        failureCode: blobHash.failureCode,
+        reason: `${blobHash.reason}: ${canonicalRelPath}`,
+      };
+    }
+
+    const expectedEntry = canonicalExpectedDigests.get(canonicalRelPath);
+    if (expectedEntry !== undefined && expectedEntry.digest.toLowerCase() !== blobHash.sha256.toLowerCase()) {
+      return {
+        verified: false,
+        artifacts,
+        failureCode: 'digest-mismatch',
+        reason: `Digest mismatch for committed blob ${canonicalRelPath}: expected ${expectedEntry.digest}, got ${blobHash.sha256}`,
+      };
+    }
+    verifiedCanonicalPaths.add(canonicalRelPath);
+    artifacts.push({
+      path: canonicalRelPath,
+      sha256: blobHash.sha256,
+      sizeBytes: blobHash.sizeBytes,
+      mtimeMs: 0,
+    });
+  }
+
+  for (const [canonicalRelKey, entry] of canonicalExpectedDigests) {
+    if (!verifiedCanonicalPaths.has(canonicalRelKey)) {
+      return {
+        verified: false,
+        artifacts,
+        failureCode: 'missing-expected-digest-artifact',
+        reason: `Expected digest artifact was not referenced in touched paths: ${entry.rawKey}`,
+      };
+    }
+  }
+
+  return { verified: true, artifacts };
+}
+
+export async function inspectGitWorktreeState(
+  safeWorktreePath: string,
+  requireOsContainment?: boolean,
+): Promise<{
+  readonly isGitRepo: boolean;
+  readonly clean: boolean;
+  readonly headSha?: string | undefined;
+  readonly branch?: string | undefined;
+  readonly reason?: string | undefined;
+}> {
+  if (!existsSync(join(safeWorktreePath, '.git'))) {
+    return {
+      isGitRepo: false,
+      clean: false,
+      reason: 'Worktree is missing .git metadata',
+    };
+  }
+  let headRes;
+  let statusRes;
+  let branchRes;
+  let lsFilesRes;
+  try {
+    [headRes, statusRes, branchRes, lsFilesRes] = await Promise.all([
+      runHardenedGit(safeWorktreePath, ['rev-parse', '--verify', 'HEAD'], { requireOsContainment }),
+      runHardenedGit(
+        safeWorktreePath,
+        ['-c', 'core.quotepath=false', 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=all', '-z'],
+        { requireOsContainment },
+      ),
+      runHardenedGit(safeWorktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { requireOsContainment }),
+      runHardenedGit(safeWorktreePath, ['-c', 'core.quotepath=false', 'ls-files', '-v', '-z'], {
+        maxOutputBytes: 4 * 1024 * 1024,
+        requireOsContainment,
+      }),
+    ]);
+  } catch (err) {
+    const detail = err instanceof GitHardeningError
+      ? err.message
+      : (err instanceof Error ? err.message : String(err));
+    return {
+      isGitRepo: true,
+      clean: false,
+      reason: `Hardened git worktree inspection rejected: ${redactLocalText(detail)}`,
+    };
+  }
+  const headSha = headRes.stdout.trim();
+  if (!headRes.ok || !isValidGitCommitSha(headSha)) {
+    return {
+      isGitRepo: true,
+      clean: false,
+      reason: `Failed to resolve committed HEAD SHA in worktree: ${redactLocalText((headRes.stderr || headRes.stdout || 'no HEAD commit').trim())}`,
+    };
+  }
+  if (!statusRes.ok || statusRes.truncated) {
+    return {
+      isGitRepo: true,
+      clean: false,
+      headSha,
+      reason: `Failed to verify clean worktree status${statusRes.truncated ? ' (status output truncated)' : ''}`,
+    };
+  }
+  if (!lsFilesRes.ok || lsFilesRes.truncated) {
+    return {
+      isGitRepo: true,
+      clean: false,
+      headSha,
+      reason: `Failed to inspect git index flags${lsFilesRes.truncated ? ' (index listing truncated)' : ''}`,
+    };
+  }
+  for (const entry of lsFilesRes.stdout.split('\0')) {
+    if (!entry) continue;
+    const tag = entry[0]!;
+    // 'S' = skip-worktree, lowercase a-z = assume-unchanged (both hide working-tree divergence from git status)
+    if (tag === 'S' || (tag >= 'a' && tag <= 'z')) {
+      return {
+        isGitRepo: true,
+        clean: false,
+        headSha,
+        reason: 'Worktree git index contains skip-worktree or assume-unchanged entries; clear index flags and commit cleanly',
+      };
+    }
+  }
+  const clean = statusRes.stdout.length === 0;
+  const branch = branchRes.ok ? branchRes.stdout.trim() || undefined : undefined;
+  if (!clean) {
+    return {
+      isGitRepo: true,
+      clean: false,
+      headSha,
+      ...(branch ? { branch } : {}),
+      reason: 'Worktree has uncommitted or untracked changes; commit all changes on the branch before verification or merge',
+    };
+  }
+  return {
+    isGitRepo: true,
+    clean: true,
+    headSha,
+    ...(branch ? { branch } : {}),
+  };
+}
+
+export function filterNonDeletedWorktreePaths(
+  safeWorktreePath: string,
+  relPaths: readonly string[],
+): string[] {
+  const kept: string[] = [];
+  for (const raw of relPaths) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (trimmed.includes('\0') || isAbsolute(trimmed)) {
+      kept.push(trimmed);
+      continue;
+    }
+    const candidate = resolve(safeWorktreePath, trimmed);
+    const rel = relative(safeWorktreePath, candidate);
+    if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel)) {
+      kept.push(trimmed);
+      continue;
+    }
+    try {
+      lstatSync(candidate);
+      kept.push(trimmed);
+    } catch (err) {
+      const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
+      if (code !== 'ENOENT') {
+        kept.push(trimmed);
+      }
+    }
+  }
+  return kept;
+}
+
+export function canonicalizeExistingDir(rawPath: string, label: string): string {
+  const safe = assertSafeWorkspaceDir(resolve(rawPath), label);
+  try {
+    return realpathSync(safe);
+  } catch {
+    return safe;
+  }
+}

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, constants, lstatSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { WEBSOCKET_CHUNK_CHARS, WEBSOCKET_MAX_MESSAGE_CHARS } from '@goodvibes/contracts';
+import { WEBSOCKET_CHUNK_CHARS, WEBSOCKET_MAX_MESSAGE_CHARS, unrefTimer } from '@goodvibes/contracts';
 
 const OUTBOX_DIR_PREFIX = 'gv-ws-outbox-';
 
@@ -352,7 +352,7 @@ export class WebSocketOutbox {
                 };
                 this.drainWakeup = done;
                 const t = setTimeout(done, waitMs);
-                (t as unknown as { unref?: () => void }).unref?.();
+                unrefTimer(t);
                 this.lifetime.signal.addEventListener('abort', onAbort, { once: true });
               });
             }

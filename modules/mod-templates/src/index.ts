@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, MOD_TEMPLATES_DDL } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 
 export type TemplateScope = 'global' | 'project';
@@ -374,17 +374,7 @@ export class TemplateStore {
   }
 
   private ensureSchema(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_templates (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        scope TEXT NOT NULL DEFAULT 'global',
-        project_id TEXT NOT NULL DEFAULT '',
-        body TEXT NOT NULL,
-        updated_at INTEGER NOT NULL,
-        UNIQUE(scope, project_id, name)
-      );
-    `);
+    this.db.exec(MOD_TEMPLATES_DDL);
 
     // Safe additive migration for legacy/pre-migration DBs missing scope or project_id columns
     const cols = new Set(

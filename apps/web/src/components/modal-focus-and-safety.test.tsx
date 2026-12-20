@@ -449,7 +449,8 @@ describe('WebUI surface safety invariants across ChatView, PlacesView, PhoneNode
     const chatSrc = readWebSrc('components/ChatView.tsx');
     const inspectorSrc = readWebSrc('components/InspectorPanels.tsx');
     const librarySrc = readWebSrc('components/LibraryView.tsx');
-    const appSrc = readWebSrc('App.tsx');
+    const stepUpQueueSrc = readWebSrc('app/useStepUpQueue.ts');
+    const clientPoolSrc = readWebSrc('app/useClientPool.ts');
 
     // MED-5: in-flight check precedes slash-command branch
     const guardIdx = chatSrc.indexOf('if (!client || sending || sendInFlightRef.current) return;');
@@ -469,9 +470,9 @@ describe('WebUI surface safety invariants across ChatView, PlacesView, PhoneNode
     expect(librarySrc).toContain('renderModalGenRef');
     expect(librarySrc).toContain('renderModalGenRef.current !== reqRenderGen');
 
-    // LOW-1: App.tsx guards handleActiveStepUpCancel with activeGlobalStepUpMatchesHost and clears cached WS tickets in connectClient
-    expect(appSrc).toContain('if (activeGlobalStepUp && activeGlobalStepUpMatchesHost) {\n      handleGlobalStepUpCancel(activeGlobalStepUp, cancelledPromptId);');
-    expect(appSrc).toContain('clearCachedStepUpWsTickets();\n    cancelAllGlobalStepUps();');
+    // LOW-1: useStepUpQueue guards handleActiveStepUpCancel with activeGlobalStepUpMatchesHost and useClientPool clears cached WS tickets in connectClient
+    expect(stepUpQueueSrc).toContain('if (activeGlobalStepUp && activeGlobalStepUpMatchesHost) {\n      handleGlobalStepUpCancel(activeGlobalStepUp, cancelledPromptId);');
+    expect(clientPoolSrc).toContain('clearCachedStepUpWsTickets();\n    cancelAllGlobalStepUps();');
   });
 });
 

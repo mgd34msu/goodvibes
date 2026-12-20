@@ -57,6 +57,7 @@ import {
   type PluginTrustTier,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export interface DaemonPluginCommand {
   readonly pluginId: string;
@@ -876,7 +877,7 @@ export class DaemonPluginHost {
         this.pendingUiPrompts.delete(promptId);
         resolvePrompt(undefined);
       }, this.uiPromptTimeoutMs);
-      (timer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timer);
       this.pendingUiPrompts.set(promptId, {
         request: safeRequest,
         resolve: resolvePrompt,

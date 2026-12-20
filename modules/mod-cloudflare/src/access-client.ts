@@ -825,8 +825,20 @@ export class CloudflareAccessJwtVerifier {
         if (use && use !== 'sig') continue;
         if (alg && !ALLOWED_JWT_ALGS.has(alg)) continue;
         try {
+          const jwkKey: JsonWebKeyInput['key'] = kty === 'RSA'
+            ? {
+                kty,
+                ...(typeof jwk['n'] === 'string' ? { n: jwk['n'] } : {}),
+                ...(typeof jwk['e'] === 'string' ? { e: jwk['e'] } : {}),
+              }
+            : {
+                kty,
+                ...(crv ? { crv } : {}),
+                ...(typeof jwk['x'] === 'string' ? { x: jwk['x'] } : {}),
+                ...(typeof jwk['y'] === 'string' ? { y: jwk['y'] } : {}),
+              };
           const publicKey = createPublicKey({
-            key: jwk as unknown as JsonWebKeyInput['key'],
+            key: jwkKey,
             format: 'jwk',
           });
           keysByKid.set(kid, {

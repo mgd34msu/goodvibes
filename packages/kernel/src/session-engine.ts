@@ -19,6 +19,7 @@ import {
   type SessionRecord,
   type ToolActivitySummary,
   type TurnUsage,
+  unrefTimer,
 } from '@goodvibes/contracts';
 import {
   checkOwnerApproval,
@@ -2108,7 +2109,7 @@ export class SessionEngine {
       this.outboxRetryTimer = null;
       void this.drainOutbox();
     }, Math.max(1, delayMs));
-    (this.outboxRetryTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.outboxRetryTimer);
   }
 
   private computeOutboxBackoffMs(attempts: number): number {

@@ -13,6 +13,7 @@ import {
   PERMISSION_OPTIONS,
   type AcpPermissionOption,
 } from './protocol.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Full bidirectional ACP Agent / Server host (`goodvibes acp`) lifted from
@@ -311,7 +312,7 @@ export function createAcpStdioHost(
           reject(new Error(`ACP client request "${method}" timed out after ${timeoutMs}ms`));
         }
       }, timeoutMs);
-      (timer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timer);
       const onAbort = (): void => {
         if (pendingClientResponses.delete(id)) {
           clearTimeout(timer);

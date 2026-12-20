@@ -1,0 +1,460 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
+import {
+  BundleActivationLoader,
+  type ActivatedHookPackBundle,
+  type ActivatedPolicyPackBundle,
+  type ActivatedSkillBundle,
+  type PluginHookStage,
+} from './bundle-activation.ts';
+import {
+  emitPluginEvent,
+  invokePluginCommand,
+  invokePluginPanelAction,
+  releasePluginEventReservations,
+  renderPluginPanel,
+  runPluginHooks,
+  sendPluginChannelMessage,
+} from './host-dispatch.ts';
+import {
+  performPluginReload,
+  performUnloadPlugin,
+  unregisterActiveSynchronously,
+  type PluginHostLifecycleContext,
+} from './host-lifecycle.ts';
+import type {
+  ActivePluginRecord,
+  PluginCommandInvokeContext,
+  PluginCommandInvokeResult,
+  PluginEventEmitResult,
+  PluginHookRunResult,
+  PluginHostEventListener,
+  PluginPanelActionResult,
+  PluginPanelRenderResult,
+  PluginRuntimeChannelRegistration,
+  PluginRuntimeCommandRegistration,
+  PluginRuntimeGatewayMethodRegistration,
+  PluginRuntimeHookRegistration,
+  PluginRuntimeHostCallbacks,
+  PluginRuntimeHostOptions,
+  PluginRuntimePanelRegistration,
+  PluginRuntimeProviderRegistration,
+  PluginRuntimeStatus,
+  PluginRuntimeToolRegistration,
+  PluginRuntimeVirtualModelRegistration,
+} from './schema-zod.ts';
+import {
+  buildInactivePluginStatus,
+  isLiveActive,
+  mapBundleStatusToPluginStatus,
+} from './status-mappers.ts';
+import type { PluginTrustTier } from './trust.ts';
+
+export class PluginRuntimeHost {
+  private readonly ecosystemDir: string;
+  private readonly trustStorePath: string;
+  private readonly workspaceRoot?: string | undefined;
+  private readonly getWorkspaceRootFn?: (() => string) | undefined;
+  private readonly allowThirdPartyPlugins: boolean;
+  private readonly allowUnverifiedTrusted: boolean;
+  private readonly requireOsContainmentOption?: boolean | (() => boolean) | undefined;
+  private readonly timeoutMs?: number | undefined;
+  private readonly uiPromptWaitTimeoutMs?: number | undefined;
+  private readonly memoryBytes?: number | undefined;
+  private readonly callbacks: PluginRuntimeHostCallbacks;
+  private readonly bundleLoader: BundleActivationLoader;
+
+  private readonly activePlugins = new Map<string, ActivePluginRecord>();
+  private readonly statuses = new Map<string, PluginRuntimeStatus>();
+  private readonly hostEventListeners = new Map<string, Set<PluginHostEventListener>>();
+  private readonly pluginEventWindows = new Map<string, { count: number; windowStartMs: number }>();
+  private readonly activeEventReservationsByPlugin = new Map<string, Set<() => void>>();
+  private readonly eventDepthStore = new AsyncLocalStorage<number>();
+  private pendingEventCount = 0;
+  private disposed = false;
+  private pendingOp: Promise<void> = Promise.resolve();
+
+  private readonly internalCtx: PluginHostLifecycleContext;
+
+  constructor(options: PluginRuntimeHostOptions) {
+    this.ecosystemDir = options.ecosystemDir;
+    this.trustStorePath = options.trustStorePath;
+    this.workspaceRoot = options.workspaceRoot;
+    this.getWorkspaceRootFn = options.getWorkspaceRoot;
+    this.allowThirdPartyPlugins = options.allowThirdPartyPlugins !== false;
+    this.allowUnverifiedTrusted = options.allowUnverifiedTrusted === true;
+    this.requireOsContainmentOption = options.requireOsContainment;
+    this.timeoutMs = options.timeoutMs;
+    this.uiPromptWaitTimeoutMs = options.uiPromptWaitTimeoutMs;
+    this.memoryBytes = options.memoryBytes;
+    this.callbacks = options.callbacks;
+    this.bundleLoader = new BundleActivationLoader({
+      ecosystemDir: options.ecosystemDir,
+      trustStorePath: options.trustStorePath,
+      allowThirdPartyPlugins: this.allowThirdPartyPlugins,
+      allowUnverifiedTrusted: this.allowUnverifiedTrusted,
+      callbacks: options.callbacks,
+    });
+
+    this.internalCtx = {
+      ecosystemDir: this.ecosystemDir,
+      trustStorePath: this.trustStorePath,
+      allowThirdPartyPlugins: this.allowThirdPartyPlugins,
+      allowUnverifiedTrusted: this.allowUnverifiedTrusted,
+      ...(this.workspaceRoot !== undefined ? { workspaceRoot: this.workspaceRoot } : {}),
+      ...(this.getWorkspaceRootFn !== undefined ? { getWorkspaceRootFn: this.getWorkspaceRootFn } : {}),
+      ...(this.timeoutMs !== undefined ? { timeoutMs: this.timeoutMs } : {}),
+      ...(this.uiPromptWaitTimeoutMs !== undefined ? { uiPromptWaitTimeoutMs: this.uiPromptWaitTimeoutMs } : {}),
+      ...(this.memoryBytes !== undefined ? { memoryBytes: this.memoryBytes } : {}),
+      callbacks: this.callbacks,
+      bundleLoader: this.bundleLoader,
+      activePlugins: this.activePlugins,
+      statuses: this.statuses,
+      hostEventListeners: this.hostEventListeners,
+      pluginEventWindows: this.pluginEventWindows,
+      activeEventReservationsByPlugin: this.activeEventReservationsByPlugin,
+      eventDepthStore: this.eventDepthStore,
+      isDisposed: () => this.disposed,
+      getPendingEventCount: () => this.pendingEventCount,
+      setPendingEventCount: (next) => {
+        this.pendingEventCount = next;
+      },
+      isOsContainmentRequired: () => this.isOsContainmentRequired(),
+      resolveRawWorkspaceRoot: () => this.resolveRawWorkspaceRoot(),
+      getEffectiveWorkspaceRoot: () => this.getEffectiveWorkspaceRoot(),
+      getStatus: () => this.getStatus(),
+      handlePluginQuarantined: (pluginId, unloadState, reason) =>
+        this.handlePluginQuarantined(pluginId, unloadState, reason),
+    };
+  }
+
+  private isOsContainmentRequired(): boolean {
+    if (typeof this.requireOsContainmentOption === 'function') {
+      return Boolean(this.requireOsContainmentOption());
+    }
+    return this.requireOsContainmentOption === true;
+  }
+
+  private resolveRawWorkspaceRoot(): string {
+    const live = this.getWorkspaceRootFn?.();
+    if (typeof live === 'string' && live.trim().length > 0) {
+      return live.trim();
+    }
+    return this.workspaceRoot ?? process.cwd();
+  }
+
+  private getEffectiveWorkspaceRoot(): string {
+    return assertSafeWorkspaceDir(this.resolveRawWorkspaceRoot(), 'plugin workspace root');
+  }
+
+  private handlePluginQuarantined(pluginId: string, unloadState: { unloaded: boolean }, reason: string): void {
+    if (this.disposed) return;
+    const active = this.activePlugins.get(pluginId);
+    if (!active || active.unloadState !== unloadState) {
+      unloadState.unloaded = true;
+      try { this.callbacks.onPluginUnloaded?.(pluginId, reason); } catch { /* best-effort */ }
+      return;
+    }
+    this.activePlugins.delete(pluginId);
+    unregisterActiveSynchronously(this.internalCtx, active, reason);
+    this.statuses.set(
+      pluginId,
+      buildInactivePluginStatus({
+        id: active.id,
+        displayName: active.displayName,
+        version: active.version,
+        trustTier: active.trustTier,
+        state: 'quarantined',
+        reason,
+      }),
+    );
+  }
+
+  /** Number of currently live QuickJS WASM plugin VMs. */
+  get activeVmCount(): number {
+    let count = 0;
+    for (const active of this.activePlugins.values()) {
+      if (isLiveActive(active)) count += 1;
+    }
+    return count;
+  }
+
+  /**
+   * Load all eligible installed plugin and non-plugin bundles.
+   */
+  async loadAll(): Promise<readonly PluginRuntimeStatus[]> {
+    return this.reload();
+  }
+
+  /**
+   * Atomically reload installed plugin bundles and non-plugin bundles (`skill`, `hook-pack`, `policy-pack`):
+   * - Unloads removed, revoked, or tampered bundles immediately.
+   * - Loads new or changed trusted/limited plugins in fresh QuickJS sandboxes.
+   * - Preserves prior working instances if a reloaded bundle fails to parse or evaluate.
+   */
+  async reload(): Promise<readonly PluginRuntimeStatus[]> {
+    const run = this.pendingOp.then(() => performPluginReload(this.internalCtx));
+    this.pendingOp = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /**
+   * Immediately unload a plugin (or non-plugin bundle): calls `instance.dispose()` to terminate
+   * and free the QuickJS WASM VM immediately, unregisters all 10 callback surfaces owned by the
+   * plugin, removes it from active maps, and marks its status `'disabled'`.
+   */
+  async unloadPlugin(pluginId: string): Promise<boolean> {
+    const run = this.pendingOp.then(() => performUnloadPlugin(this.internalCtx, pluginId));
+    this.pendingOp = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /**
+   * Atomically unload ALL active plugins and non-plugin bundles behind `pendingOp` so
+   * concurrent `reload()` / `loadAll()` calls complete before teardown and cannot race
+   * or leave newly activated bundles running.
+   */
+  async unloadAll(): Promise<readonly string[]> {
+    const run = this.pendingOp.then(async (): Promise<readonly string[]> => {
+      if (this.disposed) return [];
+      const unloaded: string[] = [];
+      for (const activeId of [...this.activePlugins.keys()]) {
+        if (this.disposed) break;
+        const ok = await performUnloadPlugin(this.internalCtx, `plugin:${activeId}`);
+        if (ok) unloaded.push(activeId);
+      }
+      if (!this.disposed) {
+        const bundleIds = [
+          ...this.bundleLoader.listSkillBundles().map((b) => `skill:${b.id}`),
+          ...this.bundleLoader.listHookPackBundles().map((b) => `hook-pack:${b.id}`),
+          ...this.bundleLoader.listPolicyPackBundles().map((b) => `policy-pack:${b.id}`),
+        ];
+        for (const qualified of bundleIds) {
+          if (this.disposed) break;
+          const ok = await this.bundleLoader.unloadBundle(qualified);
+          if (ok) unloaded.push(qualified);
+        }
+      }
+      return unloaded;
+    });
+    this.pendingOp = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /**
+   * Structured per-bundle runtime status sorted deterministically by name.
+   */
+  getStatus(): readonly PluginRuntimeStatus[] {
+    const combined: PluginRuntimeStatus[] = [
+      ...this.statuses.values(),
+      ...this.bundleLoader.getStatuses().map(mapBundleStatusToPluginStatus),
+    ];
+    return combined.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  listTools(): readonly PluginRuntimeToolRegistration[] {
+    const out: PluginRuntimeToolRegistration[] = [];
+    for (const active of this.activePlugins.values()) {
+      if (isLiveActive(active)) out.push(...active.tools);
+    }
+    return out;
+  }
+
+  listCommands(): readonly PluginRuntimeCommandRegistration[] {
+    const out: PluginRuntimeCommandRegistration[] = [];
+    for (const active of this.activePlugins.values()) {
+      if (isLiveActive(active)) out.push(...active.commands);
+    }
+    return out;
+  }
+
+  listHooks(): readonly PluginRuntimeHookRegistration[] {
+    const out: PluginRuntimeHookRegistration[] = [];
+    for (const active of this.activePlugins.values()) {
+      if (isLiveActive(active)) out.push(...active.hooks);
+    }
+    return out;
+  }
+
+  listProviders(): readonly PluginRuntimeProviderRegistration[] {
+    const out: PluginRuntimeProviderRegistration[] = [];
+    for (const active of this.activePlugins.values()) {
+      if (isLiveActive(active)) out.push(...active.providers);
+    }
+    return out;
+  }
+
+  listVirtualModels(): readonly PluginRuntimeVirtualModelRegistration[] {
+    const out: PluginRuntimeVirtualModelRegistration[] = [];
+    for (const active of this.activePlugins.values()) {
+      if (isLiveActive(active)) out.push(...active.virtualModels);
+    }
+    return out;
+  }
+
+  listGatewayMethods(): readonly PluginRuntimeGatewayMethodRegistration[] {
+    const out: PluginRuntimeGatewayMethodRegistration[] = [];
+    for (const active of this.activePlugins.values()) {
+      if (isLiveActive(active)) out.push(...active.gatewayMethods);
+    }
+    return out;
+  }
+
+  listChannelPlugins(): readonly PluginRuntimeChannelRegistration[] {
+    const out: PluginRuntimeChannelRegistration[] = [];
+    for (const active of this.activePlugins.values()) {
+      if (isLiveActive(active)) out.push(...active.channels);
+    }
+    return out;
+  }
+
+  listPanels(): readonly PluginRuntimePanelRegistration[] {
+    const out: PluginRuntimePanelRegistration[] = [];
+    for (const active of this.activePlugins.values()) {
+      if (isLiveActive(active)) out.push(...active.panels);
+    }
+    return out;
+  }
+
+  /**
+   * Render a registered plugin panel (returning both backward-compatible plain text `content`
+   * and optional `structured` sections/actions), redacting vault secrets.
+   */
+  async renderPanel(
+    panelId: string,
+    width = 80,
+    height = 24,
+  ): Promise<PluginPanelRenderResult> {
+    return renderPluginPanel(this.internalCtx, panelId, width, height);
+  }
+
+  /**
+   * Dispatch an interactive panel action to the panel's bridged QuickJS `onAction(actionId, payload)`
+   * handler using 3-tier selector precedence (`pluginId:panelId` -> `panelId` -> case-insensitive)
+   * with local secret redaction on the returned result.
+   */
+  async invokePanelAction(
+    panelId: string,
+    actionId: string,
+    payload?: unknown,
+  ): Promise<PluginPanelActionResult> {
+    return invokePluginPanelAction(this.internalCtx, panelId, actionId, payload);
+  }
+
+  listSkillBundles(): readonly ActivatedSkillBundle[] {
+    return this.bundleLoader.listSkillBundles();
+  }
+
+  listHookPackBundles(): readonly ActivatedHookPackBundle[] {
+    return this.bundleLoader.listHookPackBundles();
+  }
+
+  listPolicyPackBundles(): readonly ActivatedPolicyPackBundle[] {
+    return this.bundleLoader.listPolicyPackBundles();
+  }
+
+  /**
+   * Invoke a registered plugin slash command directly through `PluginRuntimeHost`.
+   */
+  async invokeCommand(
+    name: string,
+    args = '',
+    ctx?: PluginCommandInvokeContext,
+  ): Promise<PluginCommandInvokeResult> {
+    return invokePluginCommand(this.internalCtx, name, args, ctx);
+  }
+
+  /**
+   * Send an outbound message through a registered plugin channel's bridged QuickJS `send(message)` handler.
+   */
+  async sendChannelMessage(
+    channelId: string,
+    message: unknown,
+  ): Promise<{ readonly pluginId: string; readonly channelId: string; readonly result: unknown }> {
+    return sendPluginChannelMessage(this.internalCtx, channelId, message);
+  }
+
+  /**
+   * Execute matching plugin callback hooks AND active `hook-pack` declarative rules across
+   * ALL 9 lifecycle stages directly on `PluginRuntimeHost` without requiring `mod-hooks`.
+   */
+  async runHooks(
+    stage: PluginHookStage,
+    payload: Readonly<Record<string, unknown>> = {},
+  ): Promise<PluginHookRunResult> {
+    return runPluginHooks(this.internalCtx, stage, payload);
+  }
+
+  /**
+   * Subscribe a host-side listener to plugin runtime events.
+   */
+  onEvent(eventName: string, listener: PluginHostEventListener): () => void {
+    const trimmed = eventName.trim();
+    if (!trimmed) {
+      throw new Error('Event name must be non-empty.');
+    }
+    let set = this.hostEventListeners.get(trimmed);
+    if (!set) {
+      set = new Set();
+      this.hostEventListeners.set(trimmed, set);
+    }
+    set.add(listener);
+    return () => {
+      set?.delete(listener);
+      if (set && set.size === 0) {
+        this.hostEventListeners.delete(trimmed);
+      }
+    };
+  }
+
+  /**
+   * Emit an event across the bounded plugin event bus (host callback, host listeners,
+   * and all subscribed active QuickJS plugins) with recursion depth & pending-count bounds.
+   */
+  async emitEvent(
+    eventName: string,
+    payload?: unknown,
+    sourcePluginId = 'host',
+    internalOpts?: {
+      readonly inheritedDepth?: number | undefined;
+      readonly preReservedPending?: boolean | undefined;
+      readonly sourceTrustTier?: PluginTrustTier | undefined;
+      readonly isSystemSource?: boolean | undefined;
+    },
+  ): Promise<PluginEventEmitResult> {
+    return emitPluginEvent(this.internalCtx, eventName, payload, sourcePluginId, internalOpts);
+  }
+
+  /**
+   * Immediately unload all active sandboxed plugins and non-plugin bundles and unregister all surfaces.
+   */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const [pluginId, active] of [...this.activePlugins.entries()]) {
+      unregisterActiveSynchronously(this.internalCtx, active);
+      try {
+        active.instance.dispose();
+      } catch {
+        // ignore disposal errors during teardown
+      }
+      this.activePlugins.delete(pluginId);
+    }
+    for (const pluginId of [...this.activeEventReservationsByPlugin.keys()]) {
+      releasePluginEventReservations(this.internalCtx, pluginId);
+    }
+    this.statuses.clear();
+    this.hostEventListeners.clear();
+    this.pluginEventWindows.clear();
+    this.bundleLoader.dispose();
+  }
+}

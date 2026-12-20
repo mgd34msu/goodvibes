@@ -11,8 +11,8 @@ const UPWARD_PKG_RE = /^@goodvibes\/(?:mod-|forge-|tracker-|secrets-1password|da
  * `wrapContainedCommand` from `@goodvibes/sandbox`.
  */
 const ALLOWED_DIRECT_SPAWN_FILES = new Set([
-  'packages/sandbox/src/index.ts',
-  'packages/pty/src/index.ts',
+  'packages/sandbox/src/spawn.ts',
+  'packages/pty/src/manager.ts',
   'packages/tools-core/src/index.ts',
   'packages/tools-core/src/mcp-clients.ts',
   'modules/mod-power/src/index.ts',
@@ -102,7 +102,7 @@ const ALL_NON_TEST_SOURCES = [
   ...collectTs(resolve('apps')).filter((f) => !f.endsWith('.test.ts') && !f.endsWith('.test.tsx')),
 ];
 const CANONICAL_SSRF_FILE = 'packages/sandbox/src/ssrf.ts';
-const CANONICAL_SANDBOX_FILE = 'packages/sandbox/src/index.ts';
+const CANONICAL_SANDBOX_FILE = 'packages/sandbox/src/paths.ts';
 const FORBIDDEN_SSRF_FN_NAMES = new Set(['isCloudMetadataHost', 'isRestrictedHost', 'isPrivateOrMetadataHost', 'parseIpv6Hextets']);
 const FORBIDDEN_PATH_FN_NAMES = new Set(['resolvePathThroughSymlinks', 'resolveSymlinks']);
 

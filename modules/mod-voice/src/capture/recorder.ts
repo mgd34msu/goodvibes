@@ -12,6 +12,7 @@ import {
   validateCaptureSampleRate,
   type NoiseSuppressionStage,
 } from './noise-suppression.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export type RecorderBackendKind = 'pw-record' | 'parecord' | 'arecord' | 'ffmpeg' | 'sox';
 
@@ -419,7 +420,7 @@ export class PushToTalkSession {
         this.maxDurationTimer = null;
         this.triggerTimeoutOnce();
       }, this.maxDurationMs);
-      (timer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timer);
       this.maxDurationTimer = timer;
 
       const stdout = this.child.stdout;

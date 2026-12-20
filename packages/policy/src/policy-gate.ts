@@ -1,0 +1,601 @@
+/**
+ * Stateful `PolicyGate` orchestrating remembered rules, policy packs, managed policy ceilings,
+ * calibration, owner approvals, never-run rails, and tool/command evaluation.
+ */
+
+import { homedir } from 'node:os';
+import type { ApprovalScope, AutonomyLevel, PermissionMode } from '@goodvibes/contracts';
+import type { JudgmentPort } from '@goodvibes/judgment';
+import {
+  applyCalibratedRecordsToStakesPorts,
+  applyCalibrationToStakesPorts,
+  loadActiveCalibrationRecord,
+  loadAllActiveCalibrationRecords,
+  stripCalibratedBands,
+} from './calibration.ts';
+import { ExposureTracker } from './exposure.ts';
+import { GATE_CALIBRATION_RECORD, type GateCalibrationRecord } from './gate-calibration-record.ts';
+import {
+  applyManagedPolicyToAutonomyLevel,
+  applyManagedPolicyToPermissionMode,
+  type ManagedPolicy,
+} from './managed-policy.ts';
+import {
+  checkOwnerApproval,
+  grantOwnerApproval as mintOwnerApproval,
+  UntrustedContentLedger,
+  type OwnerApproval,
+} from './taint/index.ts';
+import {
+  MAX_OWNER_APPROVALS_PER_SESSION,
+  type CompiledNeverRunPattern,
+  type CompiledPolicyPackRule,
+  type JevEvaluator,
+  type NeverRunPattern,
+  type PolicyCalibrationUpdate,
+  type PolicyDecision,
+  type PolicyPackRule,
+  type PolicyRequest,
+  type PolicyRuleStore,
+  type RememberedRule,
+} from './policy-types.ts';
+import { matchRulesFromList, validateAllowPathPrefix } from './remembered-rules.ts';
+import { checkNeverRunWithPatterns, evaluatePolicyRequest } from './policy-gate-eval.ts';
+
+export class PolicyGate {
+  private readonly remembered: RememberedRule[] = [];
+  private readonly customNeverRun: CompiledNeverRunPattern[] = [];
+  private readonly policyPackRules = new Map<string, readonly CompiledPolicyPackRule[]>();
+  private readonly policyPackNeverRun = new Map<string, readonly CompiledNeverRunPattern[]>();
+  private readonly ownerApprovals = new Map<string, OwnerApproval[]>();
+  private jev?: JevEvaluator | undefined;
+  private rawTaintPort?: JudgmentPort | undefined;
+  private taintPort?: JudgmentPort | undefined;
+  private taintPortEndpoint?: string | undefined;
+  private calibrationRecord: GateCalibrationRecord | null;
+  private calibrationRecords: readonly GateCalibrationRecord[] | undefined;
+  private calibrationEndpoint?: string | undefined;
+  private calibrationExplicitlyCleared = false;
+  private readonly dataDir?: string | undefined;
+  private managedPolicy?: ManagedPolicy | undefined;
+  private readonly ruleStore?: PolicyRuleStore | undefined;
+  private readonly semanticAllowCache = new Map<string, { readonly decision: Extract<PolicyDecision, { action: 'allow' }>; readonly expiresAt: number }>();
+  readonly exposure: ExposureTracker;
+  readonly taintLedger: UntrustedContentLedger;
+
+  constructor(options?: {
+    readonly jev?: JevEvaluator | undefined;
+    readonly taintPort?: JudgmentPort | undefined;
+    readonly exposure?: ExposureTracker | undefined;
+    readonly taintLedger?: UntrustedContentLedger | undefined;
+    readonly ruleStore?: PolicyRuleStore | undefined;
+    readonly neverRunPatterns?: readonly NeverRunPattern[] | undefined;
+    readonly managedPolicy?: ManagedPolicy | null | undefined;
+    readonly calibrationRecord?: GateCalibrationRecord | null | undefined;
+    readonly calibrationRecords?: readonly GateCalibrationRecord[] | undefined;
+    readonly dataDir?: string | undefined;
+    readonly calibrationEndpoint?: string | undefined;
+  }) {
+    this.jev = options?.jev;
+    this.dataDir = options?.dataDir;
+    this.calibrationEndpoint = options?.calibrationEndpoint;
+    if (options?.calibrationRecords !== undefined) {
+      this.calibrationRecords = [...options.calibrationRecords];
+      this.calibrationRecord = options.calibrationRecord !== undefined
+        ? options.calibrationRecord
+        : (this.calibrationRecords.find((r) => r.passed) ?? null);
+    } else if (options?.calibrationRecord !== undefined) {
+      this.calibrationRecord = options.calibrationRecord;
+      this.calibrationRecords = options.calibrationRecord ? [options.calibrationRecord] : undefined;
+      if (options.calibrationRecord === null) {
+        this.calibrationExplicitlyCleared = true;
+      }
+    } else if (options?.dataDir) {
+      const diskRecords = loadAllActiveCalibrationRecords(options.dataDir);
+      this.calibrationRecords = diskRecords.length > 0 ? diskRecords : undefined;
+      this.calibrationRecord = loadActiveCalibrationRecord(options.dataDir);
+    } else {
+      this.calibrationRecord = GATE_CALIBRATION_RECORD;
+      this.calibrationRecords = GATE_CALIBRATION_RECORD ? [GATE_CALIBRATION_RECORD] : undefined;
+    }
+    this.rawTaintPort = options?.taintPort ? stripCalibratedBands(options.taintPort) : undefined;
+    this.taintPort = this.applyActiveCalibrationToPort(
+      this.rawTaintPort,
+      this.calibrationEndpoint,
+      this.calibrationExplicitlyCleared ? undefined : options?.taintPort,
+    );
+    this.managedPolicy = options?.managedPolicy ?? undefined;
+    this.exposure = options?.exposure ?? new ExposureTracker();
+    this.taintLedger = options?.taintLedger ?? new UntrustedContentLedger();
+    this.ruleStore = options?.ruleStore;
+    if (this.ruleStore) {
+      for (const rule of this.ruleStore.load()) {
+        this.upsertRememberedInMemory(rule);
+      }
+    }
+    for (const p of options?.neverRunPatterns ?? []) {
+      this.addNeverRunPattern(p);
+    }
+  }
+
+  private upsertRememberedInMemory(rule: RememberedRule): void {
+    if (rule.id) {
+      const existingIdx = this.remembered.findIndex((r) => r.id === rule.id);
+      if (existingIdx >= 0) {
+        this.remembered[existingIdx] = rule;
+        return;
+      }
+    }
+    this.remembered.push(rule);
+  }
+
+  private applyActiveCalibrationToPort(
+    rawPort: JudgmentPort | undefined,
+    endpointOverride?: string | undefined,
+    initialPort?: JudgmentPort | undefined,
+  ): JudgmentPort | undefined {
+    if (!rawPort) return rawPort;
+    const effectiveEndpoint = endpointOverride ?? this.taintPortEndpoint ?? this.calibrationEndpoint;
+    if (this.calibrationRecords && this.calibrationRecords.length > 0) {
+      const calibrated = applyCalibratedRecordsToStakesPorts(rawPort, this.calibrationRecords, {
+        ...(effectiveEndpoint !== undefined ? { endpoint: effectiveEndpoint } : {}),
+      });
+      if (calibrated !== rawPort) return calibrated;
+      return initialPort ?? rawPort;
+    }
+    if (this.calibrationRecord) {
+      const calibrated = applyCalibrationToStakesPorts(rawPort, this.calibrationRecord, {
+        ...(effectiveEndpoint !== undefined ? { endpoint: effectiveEndpoint } : {}),
+      });
+      if (calibrated !== rawPort) return calibrated;
+      return initialPort ?? rawPort;
+    }
+    return initialPort ?? rawPort;
+  }
+
+  getTaintPort(): JudgmentPort | undefined {
+    return this.taintPort;
+  }
+
+  getCalibrationRecord(): GateCalibrationRecord | null {
+    return this.calibrationRecord;
+  }
+
+  getCalibrationEndpoint(): string | undefined {
+    return this.calibrationEndpoint;
+  }
+
+  setCalibrationRecord(record: GateCalibrationRecord | null | undefined): void {
+    this.calibrationRecord = record ?? null;
+    this.calibrationRecords = record ? [record] : undefined;
+    this.calibrationExplicitlyCleared = record === null || record === undefined;
+    this.taintPort = this.applyActiveCalibrationToPort(this.rawTaintPort);
+    this.semanticAllowCache.clear();
+  }
+
+  /**
+   * Live-update calibration records and/or target endpoint (or reload from `dataDir` on disk)
+   * without restarting the daemon or reconstructing `PolicyGate`.
+   */
+  updateCalibration(update: PolicyCalibrationUpdate): GateCalibrationRecord | null {
+    if ('endpoint' in update) {
+      this.calibrationEndpoint = update.endpoint;
+    }
+    if (update.reloadFromDisk && this.dataDir) {
+      const diskRecords = loadAllActiveCalibrationRecords(this.dataDir);
+      this.calibrationRecords = diskRecords.length > 0 ? diskRecords : undefined;
+      this.calibrationRecord = loadActiveCalibrationRecord(this.dataDir);
+      this.calibrationExplicitlyCleared = this.calibrationRecord === null && !this.calibrationRecords;
+    } else if (update.records !== undefined) {
+      this.calibrationRecords = [...update.records];
+      this.calibrationRecord = update.record !== undefined
+        ? update.record
+        : (this.calibrationRecords.find((r) => r.passed) ?? null);
+      this.calibrationExplicitlyCleared = this.calibrationRecords.length === 0 && this.calibrationRecord === null;
+    } else if ('record' in update) {
+      this.calibrationRecord = update.record ?? null;
+      this.calibrationRecords = update.record ? [update.record] : undefined;
+      this.calibrationExplicitlyCleared = this.calibrationRecord === null;
+    }
+    this.taintPort = this.applyActiveCalibrationToPort(this.rawTaintPort);
+    this.semanticAllowCache.clear();
+    return this.calibrationRecord;
+  }
+
+  /**
+   * Grant and register a single-use, payload-bound `OwnerApproval` for an outward action in a session.
+   * Subsequent `evaluate()` calls matching `(sessionId, toolName, outgoingFields)` consume it once.
+   */
+  grantOwnerApproval(input: {
+    readonly action: string;
+    readonly sessionId: string;
+    readonly fields: Readonly<Record<string, string>>;
+    readonly ttlMs?: number | undefined;
+    readonly nowMs?: number | undefined;
+  }): OwnerApproval {
+    const grant = mintOwnerApproval(input);
+    this.registerOwnerApproval(grant);
+    return grant;
+  }
+
+  /** Register an existing single-use `OwnerApproval` grant for automatic lookup in `evaluate()`. */
+  registerOwnerApproval(approval: OwnerApproval): void {
+    const now = Date.now();
+    if (
+      approval.used
+      || typeof approval.grantedAt !== 'number'
+      || !Number.isFinite(approval.grantedAt)
+      || typeof approval.expiresAt !== 'number'
+      || !Number.isFinite(approval.expiresAt)
+      || approval.expiresAt < now
+    ) {
+      return;
+    }
+    const list = (this.ownerApprovals.get(approval.sessionId) ?? [])
+      .filter((entry) => !entry.used && Number.isFinite(entry.expiresAt) && entry.expiresAt >= now);
+    list.push(approval);
+    if (list.length > MAX_OWNER_APPROVALS_PER_SESSION) {
+      list.splice(0, list.length - MAX_OWNER_APPROVALS_PER_SESSION);
+    }
+    this.ownerApprovals.set(approval.sessionId, list);
+  }
+
+  /** Consume a matching unused, unexpired `OwnerApproval` for `(sessionId, action, fields)`, if any. */
+  consumeMatchingOwnerApproval(expected: {
+    readonly action: string;
+    readonly sessionId: string;
+    readonly fields: Readonly<Record<string, string>>;
+    readonly nowMs?: number | undefined;
+  }): OwnerApproval | undefined {
+    if (expected.nowMs !== undefined && (typeof expected.nowMs !== 'number' || !Number.isFinite(expected.nowMs))) {
+      return undefined;
+    }
+    const list = this.ownerApprovals.get(expected.sessionId);
+    if (!list || list.length === 0) return undefined;
+    const now = expected.nowMs ?? Date.now();
+    let matched: OwnerApproval | undefined;
+    const retained: OwnerApproval[] = [];
+    for (const grant of list) {
+      if (grant.used || !Number.isFinite(grant.expiresAt) || !(now <= grant.expiresAt)) continue;
+      if (!matched) {
+        const res = checkOwnerApproval(grant, {
+          action: expected.action,
+          sessionId: expected.sessionId,
+          fields: expected.fields,
+          consume: true,
+          nowMs: now,
+        });
+        if (res.ok) {
+          matched = grant;
+          continue;
+        }
+      }
+      retained.push(grant);
+    }
+    if (retained.length === 0) {
+      this.ownerApprovals.delete(expected.sessionId);
+    } else {
+      this.ownerApprovals.set(expected.sessionId, retained);
+    }
+    return matched;
+  }
+
+  /** Clear registered single-use `OwnerApproval` grants for a session (or all sessions when omitted). */
+  clearOwnerApprovals(sessionId?: string): void {
+    if (sessionId === undefined) {
+      this.ownerApprovals.clear();
+      return;
+    }
+    this.ownerApprovals.delete(sessionId);
+  }
+
+  getManagedPolicy(): ManagedPolicy | undefined {
+    return this.managedPolicy;
+  }
+
+  setManagedPolicy(policy: ManagedPolicy | null | undefined): void {
+    this.managedPolicy = policy ?? undefined;
+    this.semanticAllowCache.clear();
+  }
+
+  clampPermissionMode(mode: PermissionMode): PermissionMode {
+    return applyManagedPolicyToPermissionMode(mode, this.managedPolicy);
+  }
+
+  clampAutonomyLevel(level: AutonomyLevel): AutonomyLevel {
+    return applyManagedPolicyToAutonomyLevel(level, this.managedPolicy);
+  }
+
+  requiresOsContainment(): boolean {
+    return this.managedPolicy?.limits?.requireOsContainment === true;
+  }
+
+  clearSemanticCache(): void {
+    this.semanticAllowCache.clear();
+  }
+
+  setTaintPort(port: JudgmentPort | undefined, options?: { readonly endpoint?: string | undefined }): void {
+    this.rawTaintPort = port ? stripCalibratedBands(port) : undefined;
+    if (options && 'endpoint' in options) {
+      this.taintPortEndpoint = options.endpoint;
+    }
+    this.taintPort = this.applyActiveCalibrationToPort(
+      this.rawTaintPort,
+      options?.endpoint,
+      this.calibrationExplicitlyCleared ? undefined : port,
+    );
+    this.semanticAllowCache.clear();
+  }
+
+  private compileNeverRunPattern(
+    input: { readonly id?: string | undefined; readonly pattern: string; readonly label?: string | undefined },
+    defaultLabelPrefix: string,
+  ): CompiledNeverRunPattern {
+    const trimmed = input.pattern.trim();
+    if (!trimmed) throw new Error('never-run pattern cannot be empty');
+    // Match as literal substring or prefix case-insensitively without ReDoS risk
+    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(escaped, 'i');
+    const id = input.id?.trim() || `nr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    const label = input.label?.trim() || `${defaultLabelPrefix} "${trimmed}"`;
+    return { id, pattern: trimmed, re, label };
+  }
+
+  addNeverRunPattern(input: { readonly id?: string | undefined; readonly pattern: string; readonly label?: string | undefined }): NeverRunPattern {
+    const compiled = this.compileNeverRunPattern(input, 'owner never-run rule');
+    this.customNeverRun.push(compiled);
+    this.semanticAllowCache.clear();
+    return { id: compiled.id, pattern: compiled.pattern, label: compiled.label };
+  }
+
+  listNeverRunPatterns(): NeverRunPattern[] {
+    return this.customNeverRun.map(({ id, pattern, label }) => ({ id, pattern, label }));
+  }
+
+  removeNeverRunPattern(id: string): boolean {
+    const idx = this.customNeverRun.findIndex((p) => p.id === id);
+    if (idx < 0) return false;
+    this.customNeverRun.splice(idx, 1);
+    this.semanticAllowCache.clear();
+    return true;
+  }
+
+  /**
+   * Register volatile in-memory policy-pack rules and never-run patterns for `packId`.
+   * Never persists rules into `ruleStore` (SQLite `permission_rules`) and never leaks
+   * pack patterns into `listNeverRunPatterns()` (owner `permissions.neverRun` settings).
+   * Packs at trust tier `'limited'` (default) may ONLY register restrictive (`deny`, `ask`, `neverRun`) rules.
+   */
+  setPolicyPackRules(
+    packId: string,
+    rules: readonly PolicyPackRule[],
+    neverRunPatterns?: readonly (string | { readonly id?: string | undefined; readonly pattern: string; readonly label?: string | undefined })[],
+    options?: { readonly trustTier?: 'trusted' | 'limited' | undefined },
+  ): void {
+    const cleanPackId = packId.trim();
+    if (!cleanPackId) throw new Error('policy pack ID cannot be empty');
+    const trustTier = options?.trustTier ?? 'limited';
+
+    const byId = new Map<string, CompiledPolicyPackRule>();
+    let seq = 0;
+    for (const rule of rules) {
+      seq += 1;
+      const toolName = rule.toolName.trim();
+      if (!toolName) continue;
+      if (rule.scope === 'once') continue;
+      if (rule.action === 'allow' && trustTier !== 'trusted') {
+        throw new Error(
+          `Policy pack "${cleanPackId}" at trust tier "${trustTier}" cannot register "allow" rules; only restrictive ("deny", "ask", neverRun) rules are permitted.`,
+        );
+      }
+      const id = rule.id?.trim() || `ppack_${cleanPackId}_${seq}`;
+      const compiled: CompiledPolicyPackRule = {
+        id,
+        packId: cleanPackId,
+        scope: rule.scope ?? 'always',
+        ...(rule.sessionId !== undefined ? { sessionId: rule.sessionId } : {}),
+        ...(rule.workspaceRoot !== undefined ? { workspaceRoot: rule.workspaceRoot } : {}),
+        toolName,
+        ...(rule.commandPrefix !== undefined ? { commandPrefix: rule.commandPrefix } : {}),
+        ...(rule.pathPrefix !== undefined ? { pathPrefix: rule.pathPrefix } : {}),
+        action: rule.action,
+        ...(rule.reason !== undefined ? { reason: rule.reason } : {}),
+      };
+      byId.set(id, compiled);
+    }
+
+    const compiledNeverRun: CompiledNeverRunPattern[] = [];
+    let nrSeq = 0;
+    for (const item of neverRunPatterns ?? []) {
+      nrSeq += 1;
+      const rawPattern = typeof item === 'string' ? item : item.pattern;
+      if (!rawPattern.trim()) continue;
+      const compiled = this.compileNeverRunPattern(
+        typeof item === 'string'
+          ? { id: `ppack_nr_${cleanPackId}_${nrSeq}`, pattern: item, label: `Policy pack ${cleanPackId}` }
+          : {
+              id: item.id?.trim() || `ppack_nr_${cleanPackId}_${nrSeq}`,
+              pattern: item.pattern,
+              label: item.label?.trim() || `Policy pack ${cleanPackId}`,
+            },
+        `policy pack ${cleanPackId} never-run rule`,
+      );
+      compiledNeverRun.push(compiled);
+    }
+
+    if (byId.size > 0) {
+      this.policyPackRules.set(cleanPackId, [...byId.values()]);
+    } else {
+      this.policyPackRules.delete(cleanPackId);
+    }
+    if (compiledNeverRun.length > 0) {
+      this.policyPackNeverRun.set(cleanPackId, compiledNeverRun);
+    } else {
+      this.policyPackNeverRun.delete(cleanPackId);
+    }
+    this.semanticAllowCache.clear();
+  }
+
+  /** Clear all volatile in-memory policy-pack rules and never-run patterns owned by `packId`. */
+  clearPolicyPackRules(packId: string): boolean {
+    const removedRules = this.policyPackRules.delete(packId);
+    const removedNeverRun = this.policyPackNeverRun.delete(packId);
+    if (removedRules || removedNeverRun) {
+      this.semanticAllowCache.clear();
+      return true;
+    }
+    return false;
+  }
+
+  listPolicyPackRules(packId?: string): readonly PolicyPackRule[] {
+    if (packId !== undefined) {
+      return [...(this.policyPackRules.get(packId) ?? [])];
+    }
+    const all: PolicyPackRule[] = [];
+    for (const list of this.policyPackRules.values()) {
+      for (const rule of list) all.push(rule);
+    }
+    return all;
+  }
+
+  listPolicyPackNeverRunPatterns(packId?: string): NeverRunPattern[] {
+    const mapEntry = (list: readonly CompiledNeverRunPattern[]): NeverRunPattern[] =>
+      list.map(({ id, pattern, label }) => ({ id, pattern, label }));
+    if (packId !== undefined) {
+      return mapEntry(this.policyPackNeverRun.get(packId) ?? []);
+    }
+    const all: NeverRunPattern[] = [];
+    for (const list of this.policyPackNeverRun.values()) {
+      for (const item of list) all.push({ id: item.id, pattern: item.pattern, label: item.label });
+    }
+    return all;
+  }
+
+  setJevEvaluator(jev: JevEvaluator | undefined): void {
+    this.jev = jev;
+    this.semanticAllowCache.clear();
+  }
+
+  listRules(): readonly RememberedRule[] {
+    return [...this.remembered];
+  }
+
+  /** Reload durable rules from the backing `ruleStore` (e.g. after `import-v3`), keeping active session-scoped rules intact. */
+  reloadRules(): void {
+    if (!this.ruleStore) return;
+    const sessionRules = this.remembered.filter((r) => r.scope === 'session');
+    this.remembered.length = 0;
+    for (const rule of this.ruleStore.load()) {
+      this.upsertRememberedInMemory(rule);
+    }
+    for (const rule of sessionRules) {
+      this.upsertRememberedInMemory(rule);
+    }
+    this.semanticAllowCache.clear();
+  }
+
+  revokeRule(id: string): boolean {
+    let removedMemory = false;
+    for (let i = this.remembered.length - 1; i >= 0; i -= 1) {
+      if (this.remembered[i]!.id === id) {
+        this.remembered.splice(i, 1);
+        removedMemory = true;
+      }
+    }
+    const removedPersisted = this.ruleStore?.revoke?.(id) ?? false;
+    if (removedMemory || removedPersisted) {
+      this.semanticAllowCache.clear();
+    }
+    return removedMemory || removedPersisted;
+  }
+
+  remember(rule: {
+    readonly id?: string;
+    readonly scope: ApprovalScope;
+    readonly sessionId?: string;
+    readonly workspaceRoot?: string;
+    readonly toolName: string;
+    readonly commandPrefix?: string | undefined;
+    readonly pathPrefix?: string | undefined;
+    readonly action: 'allow' | 'deny';
+  }): void {
+    if (rule.scope === 'once') return;
+    let canonicalPathPrefix = rule.pathPrefix;
+    if (rule.action === 'allow' && rule.pathPrefix !== undefined) {
+      const homeDir = process.env['HOME']?.trim() || homedir();
+      const validated = validateAllowPathPrefix(rule.pathPrefix, rule.workspaceRoot, rule.scope, homeDir);
+      if (!validated.ok) {
+        // Refuse to store overbroad (`/`, `~`, `$HOME`, workspace-root `.`) or unresolved relative `allow` path prefixes.
+        return;
+      }
+      canonicalPathPrefix = validated.lexPrefix;
+    }
+    const stored: RememberedRule = {
+      ...rule,
+      ...(canonicalPathPrefix !== undefined ? { pathPrefix: canonicalPathPrefix } : {}),
+      id: rule.id ?? `rule_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: Date.now(),
+    };
+    this.upsertRememberedInMemory(stored);
+    this.semanticAllowCache.clear();
+    if (stored.scope === 'workspace' || stored.scope === 'always') {
+      this.ruleStore?.save(stored);
+    }
+  }
+
+  private matchMemory(
+    req: PolicyRequest,
+    filterAction?: 'allow' | 'deny',
+    precomputed?: {
+      readonly cmdCandidates?: readonly string[] | undefined;
+      readonly candidateCwds?: readonly string[] | undefined;
+    },
+  ): RememberedRule | undefined {
+    return matchRulesFromList(this.remembered, req, filterAction, precomputed);
+  }
+
+  private matchPolicyPackRules(
+    req: PolicyRequest,
+    filterAction?: 'allow' | 'deny' | 'ask',
+    precomputed?: {
+      readonly cmdCandidates?: readonly string[] | undefined;
+      readonly candidateCwds?: readonly string[] | undefined;
+    },
+  ): CompiledPolicyPackRule | undefined {
+    if (this.policyPackRules.size === 0) return undefined;
+    const allPackRules: CompiledPolicyPackRule[] = [];
+    for (const rules of this.policyPackRules.values()) {
+      for (const rule of rules) allPackRules.push(rule);
+    }
+    if (allPackRules.length === 0) return undefined;
+    return matchRulesFromList(allPackRules, req, filterAction, precomputed);
+  }
+
+  /** Check whether a shell command violates built-in or owner never-run safety rails (used by both tool policy and command hooks). */
+  checkNeverRun(
+    command: string,
+    workspaceRoot?: string,
+    rawInput?: Readonly<Record<string, unknown>>,
+  ): string | undefined {
+    return checkNeverRunWithPatterns(this.customNeverRun, this.policyPackNeverRun, command, workspaceRoot, rawInput);
+  }
+
+  evaluate(rawReq: PolicyRequest): Promise<PolicyDecision> {
+    return evaluatePolicyRequest(
+      {
+        customNeverRun: this.customNeverRun,
+        policyPackNeverRun: this.policyPackNeverRun,
+        managedPolicy: this.managedPolicy,
+        jev: this.jev,
+        taintPort: this.taintPort,
+        exposure: this.exposure,
+        taintLedger: this.taintLedger,
+        semanticAllowCache: this.semanticAllowCache,
+        consumeMatchingOwnerApproval: (expected) => this.consumeMatchingOwnerApproval(expected),
+        matchMemory: (req, filterAction, precomputed) => this.matchMemory(req, filterAction, precomputed),
+        matchPolicyPackRules: (req, filterAction, precomputed) => this.matchPolicyPackRules(req, filterAction, precomputed),
+      },
+      rawReq,
+    );
+  }
+}

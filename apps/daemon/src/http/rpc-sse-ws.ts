@@ -1,0 +1,838 @@
+import { resolve } from 'node:path';
+import { compactWireIds } from '@goodvibes/client-runtime';
+import {
+  EventDomainSchema,
+  getEventDomain,
+  unrefTimer,
+  type EventDomain,
+  type EventEnvelope,
+  type PermissionMode,
+  type RiskClass,
+} from '@goodvibes/contracts';
+import type { JudgmentPort } from '@goodvibes/judgment';
+import {
+  isMutatingMethod,
+  RELAY_CODE_HEADER,
+  STEP_UP_ASSERTION_HEADER,
+} from '@goodvibes/mod-remote-access';
+import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
+import { createUniversalHttpMcpHandler } from '@goodvibes/tools-core';
+import {
+  authorizePrincipalSessionScope,
+  isPeerPrincipal,
+  isRelayedHttpRequest,
+  isRestrictedDevicePrincipal,
+  PEER_DENIED_EVENT_DOMAINS,
+  relayStepUpVerifiedStorage,
+  requestOriginStorage,
+  requestPrincipalStorage,
+  requestRelayedStorage,
+  requestRpcTransportStorage,
+  requestTransportStorage,
+  RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS,
+  sanitizeEventEnvelopeForPrincipal,
+  sanitizeSnapshotForPrincipal,
+  securityHeaders,
+  toPrincipalIdempotencyScope,
+  type ActiveSseClient,
+  type AuthPrincipal,
+  type DeviceAuthKind,
+  type WsData,
+} from '../auth-principals.ts';
+import type { DaemonContext } from '../daemon-context.ts';
+import type { HttpRequestContext } from './loopback-uid.ts';
+import {
+  MAX_RPC_BODY_BYTES,
+  type HttpRequestHelpers,
+  type HttpRouterState,
+} from './shared.ts';
+import { createBunWebsocketHandler } from './ws-handler.ts';
+
+export interface RpcSseWsHandlers {
+  readonly universalHttpMcp: ReturnType<typeof createUniversalHttpMcpHandler>;
+  readonly handleWsUpgrade: (
+    req: Request,
+    httpCtx: HttpRequestContext,
+    helpers: HttpRequestHelpers,
+  ) => Response | Promise<Response | undefined> | undefined;
+  readonly handleSseEvents: (
+    req: Request,
+    helpers: HttpRequestHelpers,
+  ) => Response | Promise<Response>;
+  readonly handleMcpRequest: (
+    req: Request,
+    httpCtx: HttpRequestContext,
+    helpers: HttpRequestHelpers,
+  ) => Promise<Response>;
+  readonly handleRpcPost: (
+    req: Request,
+    httpCtx: HttpRequestContext,
+    helpers: HttpRequestHelpers,
+  ) => Response | Promise<Response>;
+  readonly createBunWebsocketHandler: () => NonNullable<Parameters<typeof Bun.serve<WsData>>[0]['websocket']>;
+}
+
+export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterState): RpcSseWsHandlers {
+  const {
+    dataDir,
+    clockNow,
+    sink,
+    policy,
+    tools,
+    registry,
+    exposure,
+    live,
+    auth,
+    codeIndexSchedulers,
+    hasOsContainment,
+    secretValuesProvider,
+  } = daemon;
+  const { sessionScopeLookup, stepUpVerifiedWsTickets } = state;
+
+  // Universal HTTP MCP endpoint (Streamable HTTP `/mcp`, `/api/mcp` + MCP 2024-11-05 HTTP+SSE `/mcp/sse`, `/mcp/messages`)
+  // Strictly owner-only: paired devices and peer links must use scoped `/api/rpc` & `/ws` subject to `peerCeiling`.
+  const mcpSseClosers = new WeakMap<Request, () => void>();
+  const mcpSseCleanups = new WeakMap<Request, () => void>();
+  const validMcpRiskClasses = new Set<RiskClass>(['read', 'write', 'exec', 'network', 'admin']);
+  const universalHttpMcp = createUniversalHttpMcpHandler({
+    tools,
+    workspaceRoot: process.cwd(),
+    secretValuesProvider,
+    exposure,
+    taintLedger: policy.taintLedger,
+    requireOsContainment: () => policy.requiresOsContainment(),
+    isAllowedHost: auth.isAllowedMcpHost,
+    isAllowedOrigin: auth.isAllowedMcpOrigin,
+    get judgmentPort(): JudgmentPort | undefined {
+      return live.currentJudgmentPort;
+    },
+    resolveOwnerKey: (req) => {
+      const principal = auth.resolveRequestPrincipal(req, false);
+      if (!principal || principal.kind !== 'owner') return undefined;
+      return 'owner';
+    },
+    isRequestStillAuthorized: (req) => {
+      if (req.signal.aborted) return false;
+      if (live.daemonStopped) return false;
+      const liveAuth = auth.resolveRequestAuth(req);
+      if (!liveAuth || liveAuth.principal.kind !== 'owner') return false;
+      if (!auth.isCookieSessionAlive(liveAuth.cookieId)) return false;
+      if (auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false }) !== null) return false;
+      return true;
+    },
+    isStreamAlive: (req) => {
+      const closeTrackedSse = (): false => {
+        mcpSseClosers.get(req)?.();
+        return false;
+      };
+      if (req.signal.aborted || live.daemonStopped) return closeTrackedSse();
+      const liveAuth = auth.resolveRequestAuth(req);
+      if (!liveAuth || liveAuth.principal.kind !== 'owner') {
+        return closeTrackedSse();
+      }
+      if (!auth.isCookieSessionAlive(liveAuth.cookieId)) {
+        return closeTrackedSse();
+      }
+      if (auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false }) !== null) {
+        return closeTrackedSse();
+      }
+      return true;
+    },
+    onStreamClose: (req) => {
+      mcpSseCleanups.get(req)?.();
+    },
+    policyCheck: async (req) => {
+      const riskClass: RiskClass = validMcpRiskClasses.has(req.riskClass as RiskClass)
+        ? (req.riskClass as RiskClass)
+        : 'admin';
+      const argsRec = req.args && typeof req.args === 'object' && !Array.isArray(req.args)
+        ? (req.args as Record<string, unknown>)
+        : {};
+      const cmd = typeof argsRec['command'] === 'string' ? argsRec['command'] : undefined;
+      const targetPaths: string[] = [];
+      for (const k of ['path', 'dir', 'cwd']) {
+        const v = argsRec[k];
+        if (typeof v === 'string' && v.trim()) targetPaths.push(v);
+      }
+      const sid = req.sessionId ?? 'daemon-http-mcp';
+      const mode = sink.getSetting<PermissionMode>('permissions.mode', 'ask');
+      const mcpTaintSpec = extractOutgoingTaintSpecForTool(req.toolName, argsRec);
+      const mcpOwnerEmail = live.ownerProfileStore?.get()?.email?.trim();
+      const dec = await policy.evaluate({
+        sessionId: sid,
+        workspaceRoot: process.cwd(),
+        toolName: req.toolName,
+        riskClass,
+        summary: `HTTP MCP ${req.toolName}`,
+        mode,
+        goodvibesHomes: [dataDir],
+        sandboxed: hasOsContainment(),
+        rawInput: argsRec,
+        ...(mcpTaintSpec && Object.keys(mcpTaintSpec.outgoingFields).length > 0 ? { outgoingFields: mcpTaintSpec.outgoingFields } : {}),
+        ...(mcpTaintSpec && mcpTaintSpec.exactMatchFields.length > 0 ? { exactMatchFields: mcpTaintSpec.exactMatchFields } : {}),
+        ...(mcpTaintSpec && mcpTaintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: mcpTaintSpec.stripQuotedFields } : {}),
+        ...(mcpOwnerEmail ? { ownerAddresses: [mcpOwnerEmail] } : {}),
+        ...(cmd ? { command: cmd } : {}),
+        ...(targetPaths.length > 0 ? { targetPaths } : {}),
+      });
+      return {
+        allowed: dec.action === 'allow',
+        reason: dec.reason,
+        ...(dec.action !== 'deny' && dec.isolateNetwork !== undefined ? { isolateNetwork: dec.isolateNetwork } : {}),
+      };
+    },
+    onToolResult: ({ toolName, args, result, workspaceRoot: wsRoot }) => {
+      if (!result.ok) return;
+      if (toolName === 'write' || toolName === 'edit' || toolName === 'multi_edit' || toolName === 'undo_edit') {
+        const reindexInput = toolName === 'undo_edit' && result.summary ? { path: result.summary } : args;
+        codeIndexSchedulers.get(resolve(wsRoot))?.notifyToolWrite(reindexInput);
+        const argPath = args && typeof args === 'object' && !Array.isArray(args)
+          && typeof (args as Record<string, unknown>)['path'] === 'string'
+          ? (args as Record<string, unknown>)['path'] as string
+          : undefined;
+        const writtenRel = toolName === 'undo_edit' ? (result.summary ?? argPath) : (argPath ?? result.summary);
+        if (writtenRel) live.watchersRegistry?.noteOwnWrite(resolve(wsRoot, writtenRel));
+      }
+    },
+  });
+
+  const handleWsUpgrade: RpcSseWsHandlers['handleWsUpgrade'] = (req, httpCtx, helpers) => {
+    const { url, reqOrigin, allowedCorsOrigin, isAllowedForRequest, classifyRequestTransport } = helpers;
+    const syncAuthRes = auth.resolveRequestAuth(req);
+    const protoHeader = req.headers.get('sec-websocket-protocol') ?? '';
+    const protos = protoHeader.split(',').map((s) => s.trim()).filter(Boolean);
+    const ticketProto = protos.find((p) => p.startsWith('gv-ticket.'));
+    let ticketEntry: ReturnType<typeof auth.wsTickets.get>;
+    if (ticketProto) {
+      const ticketVal = ticketProto.slice('gv-ticket.'.length);
+      ticketEntry = auth.wsTickets.get(ticketVal);
+      auth.wsTickets.delete(ticketVal); // Strictly single-use even when cookie/Bearer auth is also present
+      stepUpVerifiedWsTickets.delete(ticketVal);
+    }
+    const finishWsUpgrade = (initialAuthRes: ReturnType<typeof auth.resolveRequestAuth>): Response | undefined => {
+      let authRes = initialAuthRes;
+      if (!authRes && !auth.hasExplicitBearerAuth(req.headers) && ticketEntry && ticketEntry.expiresAt > clockNow() && ticketEntry.origin === reqOrigin) {
+        const cookieStillValid = !ticketEntry.cookieId
+          || (() => {
+            const s = auth.browserSessions.get(ticketEntry.cookieId);
+            return Boolean(s && clockNow() <= s.expiresAt);
+          })();
+        const p = cookieStillValid ? auth.revalidateStoredPrincipal(ticketEntry) : null;
+        if (p) {
+          authRes = {
+            principal: p,
+            viaCookie: Boolean(ticketEntry.cookieId),
+            rawToken: ticketEntry.rawToken,
+            authSource: ticketEntry.authSource,
+            ...(ticketEntry.cookieId ? { cookieId: ticketEntry.cookieId } : {}),
+          };
+        }
+      }
+      if (!authRes) return new Response('Unauthorized', { status: 401 });
+      if (!isAllowedForRequest(authRes.viaCookie)) {
+        return new Response('Forbidden Origin', { status: 403 });
+      }
+      const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
+      if (badRelayCode) return badRelayCode;
+      const presentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
+      const negotiatedSubprotocol = protos.includes('goodvibes-v4') ? 'goodvibes-v4' : undefined;
+      const compactWireParam = url.searchParams.get('compact')?.trim().toLowerCase();
+      const compactWire = compactWireParam === '1' || compactWireParam === 'true';
+      const wsTransport = classifyRequestTransport(authRes);
+      const wsIsRelayed = isRelayedHttpRequest(req.headers, wsTransport);
+      if (!httpCtx.upgradeWs) {
+        return new Response('WebSocket upgrade not supported on this transport', { status: 400 });
+      }
+      const upgraded = httpCtx.upgradeWs(req, {
+        ...(negotiatedSubprotocol ? { headers: { 'Sec-WebSocket-Protocol': negotiatedSubprotocol } } : {}),
+        data: {
+          principal: authRes.principal,
+          rawToken: authRes.rawToken,
+          ...(authRes.authSource ? { authSource: authRes.authSource } : {}),
+          ...(authRes.cookieId ? { cookieId: authRes.cookieId } : {}),
+          ...(presentedRelayCode ? { presentedRelayCode } : {}),
+          transport: wsTransport,
+          isRelayed: wsIsRelayed,
+          ...(compactWire ? { compactWire: true } : {}),
+          ...(allowedCorsOrigin ? { allowedOrigin: allowedCorsOrigin } : {}),
+          boundPort: httpCtx.boundPort,
+        },
+      });
+      return upgraded ? undefined : new Response('WebSocket upgrade failed', { status: 400 });
+    };
+    const needsAsyncCfAuth = !syncAuthRes && !ticketEntry && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
+    if (needsAsyncCfAuth) {
+      return (async () => finishWsUpgrade(await auth.resolveRequestAuthAsync(req)))();
+    }
+    return finishWsUpgrade(syncAuthRes);
+  };
+
+  const handleSseEvents: RpcSseWsHandlers['handleSseEvents'] = (req, helpers) => {
+    const { url, withCors, isAllowedForRequest } = helpers;
+    const syncAuthRes = auth.resolveRequestAuth(req);
+    const needsAsyncCfAuth = !syncAuthRes && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
+    const finishSseRequest = (authRes: ReturnType<typeof auth.resolveRequestAuth>): Response => {
+      if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
+      if (!isAllowedForRequest(authRes.viaCookie, true)) {
+        return withCors(new Response('Forbidden Origin', { status: 403 }));
+      }
+      const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
+      if (badRelayCode) return withCors(badRelayCode);
+      const ssePresentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
+      const principal = authRes.principal;
+      const denied = auth.authorizeDaemonRpc(principal, 'shell.snapshot', 'read');
+      if (denied) return withCors(new Response(denied, { status: 403 }));
+
+      const compactWireParam = url.searchParams.get('compact')?.trim().toLowerCase();
+      const compactWire = compactWireParam === '1' || compactWireParam === 'true';
+      const encodeSsePayload = (payload: unknown): string =>
+        JSON.stringify(compactWire ? compactWireIds(payload) : payload);
+
+      const requestedSessionFilter = url.searchParams.get('sessionId')?.trim() || undefined;
+      if (principal.sessionId && requestedSessionFilter && requestedSessionFilter !== principal.sessionId) {
+        return withCors(
+          Response.json(
+            { ok: false, code: 'FORBIDDEN', message: `Continuation token is scoped to session "${principal.sessionId}"` },
+            { status: 403 },
+          ),
+        );
+      }
+      const sessionFilter = principal.sessionId ?? requestedSessionFilter;
+      const rawDomains = url.searchParams.get('domains')?.trim();
+      let domainFilter: ReadonlySet<EventDomain> | undefined;
+      if (rawDomains) {
+        const parsedDomains: EventDomain[] = [];
+        for (const part of rawDomains.split(',')) {
+          const candidate = part.trim();
+          if (!candidate) continue;
+          const checked = EventDomainSchema.safeParse(candidate);
+          if (!checked.success) {
+            return withCors(
+              Response.json(
+                { ok: false, code: 'INVALID_PARAMS', message: `Unknown event domain: "${candidate}"` },
+                { status: 400 },
+              ),
+            );
+          }
+          parsedDomains.push(checked.data);
+        }
+        if (parsedDomains.length > 0) domainFilter = new Set<EventDomain>(parsedDomains);
+      }
+      const isPeerSse = isPeerPrincipal(principal);
+      const isRestrictedSse = isRestrictedDevicePrincipal(principal);
+      if (isPeerSse && domainFilter) {
+        for (const d of domainFilter) {
+          if (PEER_DENIED_EVENT_DOMAINS.has(d)) {
+            return withCors(
+              Response.json(
+                { ok: false, code: 'FORBIDDEN', message: `Peer links cannot subscribe to restricted event domain "${d}"` },
+                { status: 403 },
+              ),
+            );
+          }
+        }
+      }
+      if (isRestrictedSse && domainFilter) {
+        for (const d of domainFilter) {
+          if (RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS.has(d)) {
+            return withCors(
+              Response.json(
+                { ok: false, code: 'FORBIDDEN', message: `Device lacks admin scope to subscribe to restricted event domain "${d}"` },
+                { status: 403 },
+              ),
+            );
+          }
+        }
+      }
+
+      const lastEventHeader = req.headers.get('last-event-id');
+      const sinceRaw = lastEventHeader?.trim() || url.searchParams.get('sinceSeq')?.trim() || '0';
+      const sinceSeq = Math.max(0, Number.parseInt(sinceRaw, 10) || 0);
+      const encoder = new TextEncoder();
+      let cleanup = (): void => {};
+
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          let closed = false;
+          const enqueueText = (text: string): void => {
+            if (closed) return;
+            // Drop stalled SSE clients once byte-bounded ReadableStream queue fills past 4 MiB HWM
+            if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+              cleanup();
+              try { controller.close(); } catch { /* already closed */ }
+              return;
+            }
+            try {
+              controller.enqueue(encoder.encode(text));
+            } catch {
+              cleanup();
+            }
+          };
+          let currentPrincipal: AuthPrincipal = principal;
+          const revalidateSsePrincipal = (): AuthPrincipal | null => {
+            if (closed) return null;
+            if (!auth.isCookieSessionAlive(authRes.cookieId)) {
+              clientHandle.close();
+              return null;
+            }
+            const liveSsePrincipal = auth.revalidateStoredPrincipal({
+              rawToken: authRes.rawToken,
+              principal: currentPrincipal,
+              authSource: authRes.authSource,
+            });
+            if (!liveSsePrincipal) {
+              clientHandle.close();
+              return null;
+            }
+            if (ssePresentedRelayCode && !auth.isPresentedRelayCodeActive(ssePresentedRelayCode)) {
+              clientHandle.close();
+              return null;
+            }
+            currentPrincipal = liveSsePrincipal;
+            clientHandle.principal = liveSsePrincipal;
+            return liveSsePrincipal;
+          };
+          const sendEvent = (env: EventEnvelope): boolean => {
+            const liveSsePrincipal = revalidateSsePrincipal();
+            if (!liveSsePrincipal) return false;
+            if (sessionFilter && env.sessionId && env.sessionId !== sessionFilter) return false;
+            if (domainFilter && !domainFilter.has(getEventDomain(env.event))) return false;
+            const sanitizedEnv = sanitizeEventEnvelopeForPrincipal(env, liveSsePrincipal);
+            if (!sanitizedEnv) return false;
+            const idLine = sanitizedEnv.seq > 0 ? `id: ${sanitizedEnv.seq}\n` : '';
+            enqueueText(`event: event\n${idLine}data: ${encodeSsePayload(sanitizedEnv)}\n\n`);
+            return !closed;
+          };
+
+          const clientHandle: ActiveSseClient = {
+            ...(principal.kind === 'device'
+              ? { deviceId: principal.deviceId, authKind: (isPeerSse ? 'peer' : 'device') as DeviceAuthKind }
+              : {}),
+            ...(authRes.cookieId ? { cookieId: authRes.cookieId } : {}),
+            ...(ssePresentedRelayCode ? { relayCode: ssePresentedRelayCode } : {}),
+            principal: currentPrincipal,
+            revalidatePrincipal: revalidateSsePrincipal,
+            sendCustomEvent: (envelope: Readonly<Record<string, unknown>>): boolean => {
+              if (!revalidateSsePrincipal()) return false;
+              enqueueText(`event: event\ndata: ${encodeSsePayload(envelope)}\n\n`);
+              return !closed;
+            },
+            close: () => {
+              if (closed) return;
+              cleanup();
+              try { controller.close(); } catch { /* already closed */ }
+            },
+          };
+
+          let unsubDurable = (): void => {};
+          let unsubLive = (): void => {};
+          let keepAlive: ReturnType<typeof setInterval> | null = null;
+          const onAbort = (): void => { clientHandle.close(); };
+
+          cleanup = (): void => {
+            if (closed) return;
+            closed = true;
+            auth.activeSseClients.delete(clientHandle);
+            unsubDurable();
+            unsubLive();
+            if (keepAlive) {
+              clearInterval(keepAlive);
+              keepAlive = null;
+            }
+            req.signal.removeEventListener('abort', onAbort);
+          };
+
+          if (req.signal.aborted) {
+            cleanup();
+            try { controller.close(); } catch { /* already closed */ }
+            return;
+          }
+
+          auth.activeSseClients.add(clientHandle);
+          req.signal.addEventListener('abort', onAbort, { once: true });
+
+          if (!auth.isCookieSessionAlive(authRes.cookieId)) {
+            clientHandle.close();
+            return;
+          }
+          if (ssePresentedRelayCode) {
+            if (!live.remoteAccessService) {
+              clientHandle.close();
+              return;
+            }
+            live.remoteAccessService.revokeExpiredPairingRelayCodes();
+            if (!live.remoteAccessService.relayCodes.isCodeActive(ssePresentedRelayCode)) {
+              clientHandle.close();
+              return;
+            }
+          }
+
+          if (sinceSeq <= 0) {
+            const snap = sanitizeSnapshotForPrincipal(sink.getShellSnapshot(), principal);
+            enqueueText(`event: snapshot\nid: ${snap.cursor}\ndata: ${encodeSsePayload(snap)}\n\n`);
+          } else {
+            const replay = sink.readEventsSince(sinceSeq, sessionFilter);
+            if (replay.gap) {
+              enqueueText(`event: gap\ndata: ${JSON.stringify({ expectedSeq: sinceSeq + 1, currentSeq: sink.getCurrentSeq() })}\n\n`);
+              const snap = sanitizeSnapshotForPrincipal(sink.getShellSnapshot(), principal);
+              enqueueText(`event: snapshot\nid: ${snap.cursor}\ndata: ${encodeSsePayload(snap)}\n\n`);
+            } else {
+              let wroteAny = false;
+              for (const env of replay.events) {
+                if (closed) break;
+                if (sendEvent(env)) wroteAny = true;
+              }
+              if (!wroteAny && !closed) {
+                enqueueText(': connected\n\n');
+              }
+            }
+          }
+
+          if (closed) return;
+          unsubDurable = sink.subscribe((env) => { sendEvent(env); });
+          unsubLive = sink.subscribeLiveDelta((env) => { sendEvent(env); });
+          keepAlive = setInterval(() => {
+            if (authRes.cookieId) {
+              const entry = auth.browserSessions.get(authRes.cookieId);
+              if (!entry || clockNow() > entry.expiresAt || !auth.revalidateStoredPrincipal(entry)) {
+                if (entry) auth.browserSessions.delete(authRes.cookieId);
+                auth.revokeCookieConnections(authRes.cookieId);
+                clientHandle.close();
+                return;
+              }
+            } else if (!auth.revalidateStoredPrincipal(authRes)) {
+              clientHandle.close();
+              return;
+            }
+            if (ssePresentedRelayCode) {
+              if (!live.remoteAccessService) {
+                clientHandle.close();
+                return;
+              }
+              live.remoteAccessService.revokeExpiredPairingRelayCodes();
+              if (!live.remoteAccessService.relayCodes.isCodeActive(ssePresentedRelayCode)) {
+                clientHandle.close();
+                return;
+              }
+            }
+            enqueueText(': keepalive\n\n');
+          }, 20_000);
+          unrefTimer(keepAlive);
+        },
+        cancel() {
+          cleanup();
+        },
+      }, new ByteLengthQueuingStrategy({ highWaterMark: 4 * 1024 * 1024 }));
+
+      return withCors(
+        new Response(stream, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
+            ...securityHeaders(),
+          },
+        }),
+      );
+    };
+    if (needsAsyncCfAuth) {
+      return (async () => finishSseRequest(await auth.resolveRequestAuthAsync(req)))();
+    }
+    return finishSseRequest(syncAuthRes);
+  };
+
+  const handleMcpRequest: RpcSseWsHandlers['handleMcpRequest'] = async (req, httpCtx, helpers) => {
+    const { url, allowedCorsOrigin, withCors, isAllowedForRequest, classifyRequestTransport, evaluateHttpRouteStepUp } = helpers;
+    const syncAuthRes = auth.resolveRequestAuth(req);
+    const needsAsyncCfAuth = !syncAuthRes && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
+    const authRes = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : syncAuthRes;
+    if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
+    if (!isAllowedForRequest(authRes.viaCookie, req.method === 'GET')) {
+      return withCors(new Response('Forbidden Origin', { status: 403 }));
+    }
+    const principal = authRes.principal;
+    if (principal.kind !== 'owner') {
+      return withCors(new Response('Forbidden: MCP operator endpoint requires owner authentication', { status: 403 }));
+    }
+    const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
+    if (badRelayCode) return withCors(badRelayCode);
+    const presentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
+    const reqTransport = classifyRequestTransport(authRes);
+    const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
+    if (req.signal.aborted) {
+      return withCors(new Response('Client Closed Request', { status: 499 }));
+    }
+    let liveAuth = authRes;
+    if (reqIsRelayed && isMutatingMethod(req.method) && relayStepUpVerifiedStorage.getStore() !== true) {
+      const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
+        ?? req.headers.get('x-goodvibes-step-up-assertion')
+        ?? undefined;
+      const stepUpBlock = await evaluateHttpRouteStepUp({
+        principal: liveAuth.principal,
+        bindingMethod: req.method.toUpperCase(),
+        bindingPath: url.pathname,
+        assertionHeader,
+        validatedOrigin: allowedCorsOrigin,
+        boundPort: httpCtx.boundPort,
+      });
+      if (req.signal.aborted) {
+        return withCors(new Response('Client Closed Request', { status: 499 }));
+      }
+      if (live.daemonStopped || sink.isClosed()) {
+        return withCors(new Response('Service Unavailable', { status: 503 }));
+      }
+      if (stepUpBlock) {
+        return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
+      }
+      const postStepUpAuth = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : auth.resolveRequestAuth(req);
+      if (!auth.isSameAuthContinuity(authRes, postStepUpAuth) || postStepUpAuth.principal.kind !== 'owner') {
+        return withCors(new Response('Unauthorized', { status: 401 }));
+      }
+      const postStepUpBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+      if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
+      liveAuth = postStepUpAuth;
+    }
+    // Bind verified async auth (including Cloudflare Access JWT with expiry/email claims) onto req.headers
+    // so universalHttpMcp's sync re-validation callbacks re-check live expiry/revocation without rejecting CF JWTs.
+    auth.bindResolvedAuthToHeaders(req.headers, liveAuth);
+    const livePrincipal = liveAuth.principal;
+    if (req.method === 'GET') {
+      const streamAbort = new AbortController();
+      const combinedSignal = AbortSignal.any([req.signal, streamAbort.signal]);
+      const mcpReq = new Request(req, { signal: combinedSignal });
+      auth.bindResolvedAuthToHeaders(mcpReq.headers, liveAuth);
+      let cleaned = false;
+      const cleanupMcpSse = (): void => {
+        if (cleaned) return;
+        cleaned = true;
+        mcpSseClosers.delete(mcpReq);
+        mcpSseCleanups.delete(mcpReq);
+        auth.activeSseClients.delete(mcpSseClient);
+        req.signal.removeEventListener('abort', cleanupMcpSse);
+        streamAbort.signal.removeEventListener('abort', cleanupMcpSse);
+      };
+      const mcpSseClient = {
+        ...(liveAuth.cookieId ? { cookieId: liveAuth.cookieId } : {}),
+        ...(presentedRelayCode ? { relayCode: presentedRelayCode } : {}),
+        close: () => {
+          cleanupMcpSse();
+          if (!streamAbort.signal.aborted) {
+            streamAbort.abort();
+          }
+        },
+      };
+      mcpSseClosers.set(mcpReq, () => mcpSseClient.close());
+      mcpSseCleanups.set(mcpReq, cleanupMcpSse);
+      auth.activeSseClients.add(mcpSseClient);
+      req.signal.addEventListener('abort', cleanupMcpSse, { once: true });
+      streamAbort.signal.addEventListener('abort', cleanupMcpSse, { once: true });
+      try {
+        const resp = await requestPrincipalStorage.run(livePrincipal, () =>
+          requestTransportStorage.run('remote-unpaired', () =>
+            requestRelayedStorage.run(reqIsRelayed, () =>
+              requestOriginStorage.run(allowedCorsOrigin, () => universalHttpMcp.handle(mcpReq)),
+            ),
+          ),
+        );
+        const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
+        if (!contentType.includes('text/event-stream') || req.signal.aborted || streamAbort.signal.aborted) {
+          cleanupMcpSse();
+        } else {
+          const relayCodeRevoked = presentedRelayCode
+            ? !auth.isPresentedRelayCodeActive(presentedRelayCode)
+            : false;
+          if (!auth.isCookieSessionAlive(liveAuth.cookieId) || relayCodeRevoked) {
+            mcpSseClient.close();
+          }
+        }
+        return withCors(resp);
+      } catch (err) {
+        cleanupMcpSse();
+        throw err;
+      }
+    }
+    const resp = await requestPrincipalStorage.run(livePrincipal, () =>
+      requestTransportStorage.run('remote-unpaired', () =>
+        requestRelayedStorage.run(reqIsRelayed, () =>
+          requestOriginStorage.run(allowedCorsOrigin, () => universalHttpMcp.handle(req)),
+        ),
+      ),
+    );
+    return withCors(resp);
+  };
+
+  const handleRpcPost: RpcSseWsHandlers['handleRpcPost'] = (req, httpCtx, helpers) => {
+    const { allowedCorsOrigin, withCors, isAllowedForRequest, classifyRequestTransport, evaluateDaemonStepUp } = helpers;
+    const syncAuthRes = auth.resolveRequestAuth(req);
+    const needsAsyncCfAuth = !syncAuthRes && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
+    if (!syncAuthRes && !needsAsyncCfAuth) return withCors(new Response('Unauthorized', { status: 401 }));
+    const headerIdempotencyKey = req.headers.get('x-idempotency-key') ?? undefined;
+    if (req.signal.aborted) {
+      return withCors(new Response('Client Closed Request', { status: 499 }));
+    }
+    return (async () => {
+      const authRes = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : syncAuthRes;
+      if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
+      if (!isAllowedForRequest(authRes.viaCookie)) {
+        return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+      }
+      const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
+      if (badRelayCode) return withCors(badRelayCode);
+      const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
+      if (Number.isFinite(cl) && cl > MAX_RPC_BODY_BYTES) {
+        return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 }));
+      }
+      let rawText: string;
+      try {
+        rawText = await req.text();
+      } catch {
+        if (req.signal.aborted) {
+          return withCors(new Response('Client Closed Request', { status: 499 }));
+        }
+        return withCors(Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read request body' }, { status: 400 }));
+      }
+      if (req.signal.aborted) {
+        return withCors(new Response('Client Closed Request', { status: 499 }));
+      }
+      if (live.daemonStopped) {
+        return withCors(new Response('Service Unavailable', { status: 503 }));
+      }
+      const postBodyAuth = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : auth.resolveRequestAuth(req);
+      if (!auth.isSameAuthContinuity(authRes, postBodyAuth)) {
+        return withCors(new Response('Unauthorized', { status: 401 }));
+      }
+      let liveAuth = postBodyAuth;
+      const postBodyBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+      if (postBodyBadRelay) return withCors(postBodyBadRelay);
+      if (Buffer.byteLength(rawText, 'utf8') > MAX_RPC_BODY_BYTES) {
+        return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 }));
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        return withCors(Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 }));
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'RPC payload must be a JSON object' }, { status: 400 }));
+      }
+      const rec = parsed as Record<string, unknown>;
+      const methodName = rec['method'];
+      if (typeof methodName !== 'string' || methodName.length === 0) {
+        return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'method must be a non-empty string' }, { status: 400 }));
+      }
+      if (rec['idempotencyKey'] !== undefined && typeof rec['idempotencyKey'] !== 'string') {
+        return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'idempotencyKey must be a string' }, { status: 400 }));
+      }
+      const idempotencyKey = (rec['idempotencyKey'] as string | undefined) ?? headerIdempotencyKey;
+      const rawParams = rec['params'];
+      const cleanParams =
+        rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams) && '_stepUpAssertion' in (rawParams as Record<string, unknown>)
+          ? (() => {
+              const { _stepUpAssertion: _ignored, ...rest } = rawParams as Record<string, unknown>;
+              return rest;
+            })()
+          : rawParams;
+      const legacyParamAssertion =
+        rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams)
+        && typeof (rawParams as Record<string, unknown>)['_stepUpAssertion'] === 'string'
+          ? ((rawParams as Record<string, unknown>)['_stepUpAssertion'] as string)
+          : undefined;
+      // Enforce single-session continuation scoping BEFORE WebAuthn step-up so out-of-scope calls
+      // immediately fail closed with 403 Forbidden rather than prompting 428 Step-Up Required.
+      const preStepUpScopeDenied = authorizePrincipalSessionScope(
+        liveAuth.principal,
+        methodName,
+        cleanParams,
+        sessionScopeLookup,
+      );
+      if (preStepUpScopeDenied) {
+        return withCors(
+          Response.json(
+            { ok: false, code: 'FORBIDDEN', message: preStepUpScopeDenied },
+            { status: 403 },
+          ),
+        );
+      }
+      let reqTransport = classifyRequestTransport(liveAuth);
+      let reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
+      if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
+        const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
+          ?? req.headers.get('x-goodvibes-step-up-assertion')
+          ?? (typeof rec['stepUpAssertion'] === 'string' ? rec['stepUpAssertion'] : legacyParamAssertion);
+        const stepUpBlock = await evaluateDaemonStepUp({
+          principal: liveAuth.principal,
+          methodName,
+          params: cleanParams,
+          bindingMethod: 'POST',
+          bindingPath: `/api/rpc/${methodName}`,
+          assertionHeader,
+          validatedOrigin: allowedCorsOrigin,
+          boundPort: httpCtx.boundPort,
+        });
+        if (req.signal.aborted) {
+          return withCors(new Response('Client Closed Request', { status: 499 }));
+        }
+        if (live.daemonStopped || sink.isClosed()) {
+          return withCors(new Response('Service Unavailable', { status: 503 }));
+        }
+        if (stepUpBlock) {
+          return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
+        }
+        const postStepUpAuth = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : auth.resolveRequestAuth(req);
+        if (!auth.isSameAuthContinuity(authRes, postStepUpAuth)) {
+          return withCors(new Response('Unauthorized', { status: 401 }));
+        }
+        const postStepUpBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+        if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
+        liveAuth = postStepUpAuth;
+        reqTransport = classifyRequestTransport(liveAuth);
+        reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
+      }
+      const livePrincipal = liveAuth.principal;
+      const sessionScopeDenied = authorizePrincipalSessionScope(
+        livePrincipal,
+        methodName,
+        cleanParams,
+        sessionScopeLookup,
+      );
+      if (sessionScopeDenied) {
+        return withCors(
+          Response.json(
+            { ok: false, code: 'FORBIDDEN', message: sessionScopeDenied },
+            { status: 403 },
+          ),
+        );
+      }
+      const res = await requestPrincipalStorage.run(livePrincipal, () =>
+        requestTransportStorage.run(reqTransport, () =>
+          requestRpcTransportStorage.run('http', () =>
+            requestRelayedStorage.run(reqIsRelayed, () =>
+              requestOriginStorage.run(allowedCorsOrigin, () =>
+                registry.invoke(
+                  methodName,
+                  cleanParams,
+                  idempotencyKey,
+                  (method, riskClass) => auth.authorizeDaemonRpc(livePrincipal, method, riskClass),
+                  toPrincipalIdempotencyScope(livePrincipal),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      return withCors(Response.json(res, { status: res.ok ? 200 : res.status }));
+    })();
+  };
+
+  return {
+    universalHttpMcp,
+    handleWsUpgrade,
+    handleSseEvents,
+    handleMcpRequest,
+    handleRpcPost,
+    createBunWebsocketHandler: () => createBunWebsocketHandler(daemon, sessionScopeLookup),
+  };
+}

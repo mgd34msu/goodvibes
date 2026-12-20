@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, MOD_CALENDAR_EVENTS_DDL } from '@goodvibes/contracts';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -1127,18 +1127,7 @@ export class CalendarStore {
     },
   ) {
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_calendar_events (
-        id TEXT PRIMARY KEY,
-        calendar_id TEXT NOT NULL,
-        title TEXT NOT NULL,
-        start_ms INTEGER NOT NULL,
-        end_ms INTEGER NOT NULL,
-        start_iso TEXT NOT NULL,
-        end_iso TEXT NOT NULL,
-        location TEXT,
-        notes TEXT,
-        rrule TEXT
-      );
+      ${MOD_CALENDAR_EVENTS_DDL}
       CREATE INDEX IF NOT EXISTS idx_calendar_start ON mod_calendar_events(start_ms);
     `);
     this.ensureAdditiveColumns();

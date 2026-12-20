@@ -64,13 +64,6 @@ export interface StepUpClientCallOptions {
   readonly stepUpAssertion?: string | undefined;
 }
 
-type FlexibleRpcCall = <TResult = unknown>(
-  method: string,
-  params?: unknown,
-  idempotencyKeyOrOptions?: string | StepUpClientCallOptions,
-  timeoutMs?: number,
-) => Promise<TResult>;
-
 export type StepUpRpcClient = Pick<GoodVibesClient, 'call'> & {
   readonly getState?: GoodVibesClient['getState'] | undefined;
   readonly getActiveTransport?: GoodVibesClient['getActiveTransport'] | undefined;
@@ -844,11 +837,10 @@ export async function callRpcWithStepUp<TResult = unknown>(
   const rawClient = unwrapStepUpRawClient(client);
   if (!stepUpAssertion) {
     if (options?.timeoutMs !== undefined || options?.idempotencyKey !== undefined) {
-      const callFn = rawClient.call as unknown as FlexibleRpcCall;
-      return callFn.call(rawClient, rpcMethod, params, {
+      return rawClient.call<TResult>(rpcMethod, params, {
         ...(options.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
         ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-      }) as Promise<TResult>;
+      });
     }
     return rawClient.call<TResult>(rpcMethod, params);
   }
@@ -860,19 +852,17 @@ export async function callRpcWithStepUp<TResult = unknown>(
     return postRpcOverHttpOrRelay<TResult>(rawClient, rpcMethod, params, stepUpAssertion, options);
   }
 
-  const callFn = rawClient.call as unknown as FlexibleRpcCall;
-  return callFn.call(rawClient, rpcMethod, params, {
+  return rawClient.call<TResult>(rpcMethod, params, {
     stepUpAssertion,
     ...(options?.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
     ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-  }) as Promise<TResult>;
+  });
 }
 
-const STEP_UP_PROXY_MARKER = Symbol('goodvibes.stepUpAwareProxy');
-const STEP_UP_RAW_CLIENT = Symbol('goodvibes.stepUpRawClient');
+const stepUpRawClientMap = new WeakMap<object, StepUpRpcClient>();
 
 export function isStepUpAwareClientProxy(client: unknown): boolean {
-  return Boolean(client && typeof client === 'object' && (client as Record<symbol, unknown>)[STEP_UP_PROXY_MARKER] === true);
+  return Boolean(client && typeof client === 'object' && stepUpRawClientMap.has(client));
 }
 
 /**
@@ -880,18 +870,18 @@ export function isStepUpAwareClientProxy(client: unknown): boolean {
  * Returns `client` unchanged if it is not wrapped.
  */
 export function unwrapStepUpRawClient<TClient extends StepUpRpcClient>(client: TClient): TClient {
-  let current: TClient = client;
+  let current: StepUpRpcClient = client;
   for (let depth = 0; depth < 8; depth += 1) {
     if (!current || typeof current !== 'object') {
       break;
     }
-    const raw = (current as unknown as Record<symbol, unknown>)[STEP_UP_RAW_CLIENT] as TClient | undefined;
+    const raw = stepUpRawClientMap.get(current);
     if (!raw || raw === current) {
       break;
     }
     current = raw;
   }
-  return current;
+  return current as TClient;
 }
 
 function encodeAssertionPayload(payload: StepUpAssertionPayload): string {
@@ -948,13 +938,12 @@ export function createStepUpAwareClientProxy(
       );
     }
 
-    const rawCall = underlying.call as unknown as FlexibleRpcCall;
     if (method === 'stepup.challenge.mint') {
-      return rawCall.call(underlying, method, params, idempotencyKeyOrOptions, timeoutMs) as Promise<TResult>;
+      return underlying.call<TResult>(method, params, idempotencyKeyOrOptions, timeoutMs);
     }
 
     try {
-      return await (rawCall.call(underlying, method, params, idempotencyKeyOrOptions, timeoutMs) as Promise<TResult>);
+      return await underlying.call<TResult>(method, params, idempotencyKeyOrOptions, timeoutMs);
     } catch (err) {
       if (isStepUpCancelledError(err) || !isStepUpRequiredError(err)) {
         throw err;
@@ -1014,10 +1003,8 @@ export function createStepUpAwareClientProxy(
     }
   };
 
-  return new Proxy(underlying, {
+  const proxy = new Proxy(underlying, {
     get(target, prop) {
-      if (prop === STEP_UP_PROXY_MARKER) return true;
-      if (prop === STEP_UP_RAW_CLIENT) return target;
       if (prop === 'call') return interceptedCall;
       const value: unknown = Reflect.get(target, prop, target);
       return typeof value === 'function'
@@ -1025,4 +1012,6 @@ export function createStepUpAwareClientProxy(
         : value;
     },
   });
+  stepUpRawClientMap.set(proxy, underlying);
+  return proxy;
 }

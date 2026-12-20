@@ -473,18 +473,13 @@ export class CodeIndexStore {
 
       if (this.vectorBackend === 'sqlite-vec') {
         try {
-          db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS code_vectors USING vec0(embedding float[${this.vectorDims}]);`);
+          this.createCodeVectorsTable(db, this.vectorDims);
         } catch {
           this.vectorBackend = 'pure-ts-cosine';
         }
       }
       if (this.vectorBackend === 'pure-ts-cosine') {
-        db.exec(`
-          CREATE TABLE IF NOT EXISTS code_vectors_fallback (
-            rowid INTEGER PRIMARY KEY,
-            embedding BLOB NOT NULL
-          );
-        `);
+        this.ensureCodeVectorsFallbackTable(db);
       }
 
       // Reconcile vector backend switches: auto-clear stale chunks & build markers when backend changed
@@ -507,6 +502,14 @@ export class CodeIndexStore {
     }
   }
 
+  private createCodeVectorsTable(db: Database, dims: number): void {
+    db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS code_vectors USING vec0(embedding float[${dims}]);`);
+  }
+
+  private ensureCodeVectorsFallbackTable(db: Database): void {
+    db.exec('CREATE TABLE IF NOT EXISTS code_vectors_fallback (rowid INTEGER PRIMARY KEY, embedding BLOB NOT NULL);');
+  }
+
   private resetIndexForProvider(db: Database, dims: number): void {
     this.mutationEpoch += 1;
     const safeDims = Math.max(1, Math.floor(dims || CODE_VECTOR_DIMS));
@@ -516,15 +519,10 @@ export class CodeIndexStore {
       if (safeDims !== this.vectorDims) {
         try { db.exec('DROP TABLE IF EXISTS code_vectors;'); } catch { /* ignore */ }
         try {
-          db.exec(`CREATE VIRTUAL TABLE code_vectors USING vec0(embedding float[${safeDims}]);`);
+          this.createCodeVectorsTable(db, safeDims);
         } catch {
           this.vectorBackend = 'pure-ts-cosine';
-          db.exec(`
-            CREATE TABLE IF NOT EXISTS code_vectors_fallback (
-              rowid INTEGER PRIMARY KEY,
-              embedding BLOB NOT NULL
-            );
-          `);
+          this.ensureCodeVectorsFallbackTable(db);
           this.writeMeta(db, 'vector_backend', this.vectorBackend);
         }
       } else {

@@ -10,6 +10,7 @@ import {
 } from '@goodvibes/client-runtime';
 import type { EventEnvelope, ShellSnapshot } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export interface ClusterRouteEntry {
   readonly id: string;
@@ -914,7 +915,7 @@ export class CliMultiHostController {
           timer = setTimeout(() => {
             settleErr(new Error(`Timed out connecting to host after ${this.connectTimeoutMs}ms`));
           }, this.connectTimeoutMs);
-          (timer as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(timer);
           void targetClient.connect().then(settleOk, (e: unknown) => {
             settleErr(e instanceof Error ? e : new Error(String(e)));
           });

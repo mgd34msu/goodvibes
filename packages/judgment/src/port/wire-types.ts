@@ -97,6 +97,7 @@ export type ResultFor<T extends Question> = T extends NoulQuestion
 export interface Usage {
   readonly input_tokens: number;
   readonly output_tokens: number;
+  readonly truncated?: boolean | number | undefined;
 }
 
 export interface SystemOneResult<Q extends Questions> {

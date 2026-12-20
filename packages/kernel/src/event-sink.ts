@@ -27,6 +27,7 @@ import {
   type ShellSnapshot,
   type ToolActivitySummary,
   type TurnUsage,
+  unrefTimer,
 } from '@goodvibes/contracts';
 
 export type OutboxReplayClass = 'replay_safe' | 'process_bound';
@@ -964,7 +965,7 @@ export class EventSink {
           // Retain pendingDeltas on transient SQLite errors; next boundary/timer will retry
         }
       }, DELTA_FLUSH_INTERVAL_MS);
-      (this.deltaFlushTimer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(this.deltaFlushTimer);
     }
   }
 

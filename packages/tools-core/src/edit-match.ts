@@ -96,13 +96,19 @@ interface AstGrepModuleLike {
   parse(lang: unknown, source: string): { root(): AstGrepNodeLike };
 }
 
+function isAstGrepModuleLike(mod: unknown): mod is AstGrepModuleLike {
+  if (!mod || typeof mod !== 'object') return false;
+  const lang: unknown = Reflect.get(mod, 'Lang');
+  return typeof Reflect.get(mod, 'parse') === 'function' && Boolean(lang) && typeof lang === 'object';
+}
+
 let cachedAstGrep: AstGrepModuleLike | null | undefined;
 
 async function loadAstGrep(): Promise<AstGrepModuleLike | null> {
   if (cachedAstGrep !== undefined) return cachedAstGrep;
   try {
-    const mod = (await import('@ast-grep/napi')) as unknown as AstGrepModuleLike;
-    cachedAstGrep = mod && typeof mod.parse === 'function' ? mod : null;
+    const rawMod: unknown = await import('@ast-grep/napi');
+    cachedAstGrep = isAstGrepModuleLike(rawMod) ? rawMod : null;
   } catch {
     cachedAstGrep = null;
   }

@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, MOD_WORKFLOWS_DDL, unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
 
@@ -321,7 +321,7 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
       signal?.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
     const onAbort = (): void => {
       clearTimeout(timer);
       reject(new Error('Workflow cancelled'));
@@ -390,14 +390,7 @@ export class WorkflowEngine {
     this.resolveParentRunId = options?.resolveParentRunId;
     if (db) {
       db.exec(`
-        CREATE TABLE IF NOT EXISTS mod_workflows (
-          id TEXT PRIMARY KEY,
-          name TEXT NOT NULL,
-          description TEXT NOT NULL,
-          max_concurrency INTEGER,
-          steps_json TEXT NOT NULL,
-          updated_at INTEGER NOT NULL
-        );
+        ${MOD_WORKFLOWS_DDL}
         CREATE TABLE IF NOT EXISTS mod_workflow_runs (
           run_id TEXT PRIMARY KEY,
           workflow_id TEXT NOT NULL,

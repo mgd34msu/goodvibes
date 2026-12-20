@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, MOD_OCCASIONS_DDL, unrefTimer } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -223,15 +223,7 @@ export class OccasionStore {
     },
   ) {
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_occasions (
-        id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        month INTEGER NOT NULL,
-        day INTEGER NOT NULL,
-        year INTEGER,
-        notes TEXT
-      );
+      ${MOD_OCCASIONS_DDL}
       CREATE TABLE IF NOT EXISTS mod_occasion_plans (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
@@ -704,7 +696,7 @@ export class OccasionStore {
             timer = setTimeout(() => {
               reject(new Error(`Occasions onDue callback timed out after ${safeOnDueTimeoutMs}ms`));
             }, safeOnDueTimeoutMs);
-            (timer as unknown as { unref?: () => void }).unref?.();
+            unrefTimer(timer);
             this.activeOnDueTimeout = timer;
           });
           void Promise.race([
@@ -735,7 +727,7 @@ export class OccasionStore {
         // Isolate transient SQLite or close errors inside background ticker
       }
     }, clamped);
-    (this.ticker as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.ticker);
   }
 
   stopTicker(): void {

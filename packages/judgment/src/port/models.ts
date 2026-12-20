@@ -1,3 +1,4 @@
+import { unrefTimer } from '@goodvibes/sandbox';
 import { APIError, type ModelCard } from './wire-types.ts';
 import { requestWithoutDeadline, toJudgmentError } from './client.ts';
 import { judgmentAdapter } from './backends.ts';
@@ -59,7 +60,7 @@ export function createModelCatalog(input: JudgmentConfig): ModelCatalog {
           () => timeoutController.abort(new DOMException('The model catalog request timed out.', 'TimeoutError')),
           timeoutMs,
         );
-        (timer as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(timer);
         const signal = config.signal ? AbortSignal.any([timeoutController.signal, config.signal]) : timeoutController.signal;
         const parsedBase = new URL(config.endpoint.baseURL);
         const cleanPath = parsedBase.pathname.replace(/\/+$/, '');

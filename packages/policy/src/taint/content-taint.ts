@@ -8,6 +8,7 @@ import {
   derivationSource,
   exceedsDerivationBudget,
 } from '../batteries/security.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Semantic per-field content taint analysis lifted from `main@0793f5bee:platform/security/content-taint.ts`.
@@ -375,7 +376,7 @@ export async function findContentTaint(
     const port = options.port;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error('Content taint check timed out')), 30_000);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
     const onAbort = (): void => controller.abort(options.signal?.reason);
     if (options.signal) {
       if (options.signal.aborted) controller.abort(options.signal.reason);

@@ -1,0 +1,1251 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { type SessionEvent, unrefTimer } from '@goodvibes/contracts';
+import { redactLocalText, type StreamingSecretScrubber } from '@goodvibes/redaction';
+import {
+  assertSafeWorkspaceDir,
+  assertWithinWorkspace,
+  buildSanitizedEnv,
+  type SandboxBackend,
+  wrapContainedCommand,
+} from '@goodvibes/sandbox';
+import {
+  collectSessionOrphans,
+  isLinuxRootPidRecycled,
+  isProcessGroupAlive,
+  isRootProcessStillSame,
+  isSameProcessAlive,
+  type PosixPsRunner,
+  readIsolatedPosixSessionIdForPid,
+  readLinuxProcStat,
+  signalProcessSubtree,
+  signalTrackedProcesses,
+  snapshotProcessSubtree,
+  type TrackedProcess,
+  wrapPipeFallbackWithSetsid,
+} from './posix-orphans.ts';
+import {
+  adjustSplitIndexSafeUtf16,
+  type EscapeStripState,
+  sanitizeTerminalOutput,
+  stripDangerousTerminalEscapesStreaming,
+  type VtScreenState,
+} from './sanitizer.ts';
+import { applyStreamingChunkRedaction, flushStreamingChunkRedaction } from './stream-redactor.ts';
+
+export interface PtyAccessContext {
+  /** Authenticated principal identity (e.g. `owner`, `device:<id>`, `session:<id>`). */
+  readonly principalId?: string | undefined;
+  /** Optional conversation/session binding for session-scoped principals or PTYs. */
+  readonly sessionId?: string | undefined;
+  /** True only for trusted owner / admin principals allowed to access any unscoped PTY. */
+  readonly isAdmin?: boolean | undefined;
+  /** Optional registered workspace roots permitted for non-admin callers. */
+  readonly allowedWorkspaceRoots?: readonly string[] | undefined;
+}
+
+export interface PtySessionInfo {
+  readonly ptyId: string;
+  readonly cwd: string;
+  readonly shell: string;
+  readonly cols: number;
+  readonly rows: number;
+  readonly running: boolean;
+  readonly isNativePty: boolean;
+  readonly createdAt: number;
+  readonly exitCode?: number | undefined;
+  readonly sandboxBackend?: SandboxBackend | undefined;
+  readonly containmentStatus?: 'active' | 'unavailable' | 'host' | undefined;
+  readonly ownerPrincipalId?: string | undefined;
+  readonly sessionId?: string | undefined;
+  readonly workspaceRoot?: string | undefined;
+}
+
+export interface PtyManagerOptions {
+  /**
+   * Enforce OS-level containment (`bwrap` / Seatbelt / Landlock) for every PTY spawned by this manager.
+   * Accepts a boolean or a live predicate (e.g. `() => policy.requiresOsContainment()`).
+   * When true, `create()` fails closed with `ContainmentUnavailableError` if no OS sandbox backend is available.
+   */
+  readonly requireOsContainment?: boolean | (() => boolean) | undefined;
+  /** Prefer OS sandbox wrapping (`bwrap` / Seatbelt / Landlock) even when containment is not strictly required. */
+  readonly useBubblewrap?: boolean | undefined;
+  /** Require OS network namespace / sandbox isolation for spawned PTY shells. */
+  readonly isolateNetwork?: boolean | undefined;
+  /**
+   * Optional live resolver returning the caller's principal/session/workspace context
+   * (e.g. backed by `AsyncLocalStorage` in the daemon). When set, every PTY is bound to its
+   * owner principal/session/workspace and cross-session / non-admin hijacking is rejected fail-closed.
+   */
+  readonly resolveCallerContext?: (() => PtyAccessContext | undefined) | undefined;
+}
+
+interface BunTerminalLike {
+  write(data: string | Uint8Array): void;
+  resize(cols: number, rows: number): void;
+  close(): void;
+}
+
+function isBunTerminalLike(value: unknown): value is BunTerminalLike {
+  if (!value || typeof value !== 'object') return false;
+  return (
+    typeof Reflect.get(value, 'write') === 'function'
+    && typeof Reflect.get(value, 'resize') === 'function'
+    && typeof Reflect.get(value, 'close') === 'function'
+  );
+}
+
+interface ActivePty {
+  info: PtySessionInfo;
+  proc: Bun.Subprocess;
+  terminal?: BunTerminalLike | undefined;
+  stdinPipe?: { write(data: string | Uint8Array): unknown; end?: () => unknown } | undefined;
+  buffer: string;
+  /** Retained for state shape compatibility; cross-chunk holdback is managed inside StreamingSecretScrubber. */
+  rawTail: string;
+  totalChars: number;
+  scrubber?: StreamingSecretScrubber | undefined;
+  lineStartScrubber?: StreamingSecretScrubber | undefined;
+  latestSecrets?: readonly string[] | undefined;
+  /** Cross-chunk escape and VT line-edit state for native PTY stream. */
+  pendingEsc?: boolean | undefined;
+  pendingCsi?: string | undefined;
+  pendingCharsetEsc?: '(' | ')' | undefined;
+  inDangerousEscape?: boolean | undefined;
+  inDangerousEscapeIsOsc?: boolean | undefined;
+  dangerousEscapeSawEsc?: boolean | undefined;
+  inC1Csi?: boolean | undefined;
+  vtPendingCr?: boolean | undefined;
+  vtLineRaw?: string | undefined;
+  vtLineEmitted?: string | undefined;
+  vtLineVisibleLen?: number | undefined;
+  vtLineHasEdit?: boolean | undefined;
+  vtLinePushedToScrubber?: boolean | undefined;
+  vtLineTruncated?: boolean | undefined;
+  vtLineEvictedInPem?: boolean | undefined;
+  vtLineEvictedQuoteChar?: '"' | "'" | undefined;
+  vtLineEvictedQuoteEscaped?: boolean | undefined;
+  vtLineStartInPemBlock?: boolean | undefined;
+  vtInPemBlock?: boolean | undefined;
+  vtCommittedTail?: string | undefined;
+  vtOpenQuoteChar?: '"' | "'" | undefined;
+  vtOpenQuoteEscaped?: boolean | undefined;
+  vtPartialPending?: string | undefined;
+  vtScreen?: VtScreenState | undefined;
+  vtScreenUsedVerticalEdit?: boolean | undefined;
+  /** True once any VT-edited line or vertical screen edit triggered redaction (prevents raw pre-`\r` leaks in `vtBuffer`). */
+  hasRedactedVtEdit?: boolean | undefined;
+  /** Active pipe reader cancellation callbacks so kill/exit can never hang drainPromise. */
+  cancelReaders?: Array<() => void> | undefined;
+  /** Active pipe drain promise so kill() can await cancellation before resolving. */
+  drainPromise?: Promise<unknown> | undefined;
+  /** Linux `/proc/<rootPid>/stat` starttime captured at spawn to prevent PID-reuse signaling. */
+  rootStartTime?: string | undefined;
+  /** POSIX session token captured at spawn on macOS/BSD (`ps -o sess=`) for session orphan reaping. */
+  leaderSessionId?: string | undefined;
+  /** True only when `proc.pid` is verified to own its own process group (`setsid` / `pgrp === pid`). */
+  isProcessGroupLeader: boolean;
+  /** Session orphans snapshotted as soon as `proc.exited` fires (before pipe drain completes). */
+  exitOrphans?: TrackedProcess[] | undefined;
+  /** Set synchronously as soon as proc.exited resolves (before pipe drain completes). */
+  exited: boolean;
+  /** Set synchronously at the start of kill() to suppress late output/exit events and archiving. */
+  killed: boolean;
+}
+
+interface ExitedPtySnapshot {
+  readonly info: PtySessionInfo;
+  readonly buffer: string;
+  readonly totalChars: number;
+  readonly hasRedactedVtEdit?: boolean | undefined;
+}
+
+interface KillingPtyEntry {
+  readonly promise: Promise<void>;
+  readonly info: PtySessionInfo;
+  readonly ownerPrincipalId?: string | undefined;
+  readonly sessionId?: string | undefined;
+}
+
+const ALLOWED_SHELL_BASENAMES = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ash', 'ksh', 'nu', 'pwsh']);
+const BUSYBOX_SH_ALIASES = new Set(['sh', 'ash']);
+const MAX_ACTIVE_PTY_SESSIONS = 16;
+const MAX_ACTIVE_PTY_PER_PRINCIPAL = 4;
+const MAX_ACTIVE_PTY_PER_SESSION = 4;
+const MAX_EXITED_PTY_SNAPSHOTS = 32;
+const MAX_EMIT_CHUNK_CHARS = 16 * 1024;
+export const MAX_PTY_WRITE_BYTES = 64 * 1024;
+const DRAIN_AFTER_EXIT_TIMEOUT_MS = 2_000;
+const KILL_GRACE_MS = 1_500;
+const KILL_HARD_WAIT_MS = 3_000;
+
+const SAFE_PTY_ENV_ALLOWLIST = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'TERM',
+  'COLORTERM',
+  'LANG',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'TZ',
+  'EDITOR',
+  'VISUAL',
+  'PAGER',
+  'PWD',
+  'SHLVL',
+  'HOSTNAME',
+  'OSTYPE',
+  'DISPLAY',
+  'WAYLAND_DISPLAY',
+  'COLUMNS',
+  'LINES',
+  'NO_COLOR',
+  'FORCE_COLOR',
+  'CLICOLOR',
+  'CLICOLOR_FORCE',
+]);
+const SAFE_PTY_ENV_PREFIXES = ['LC_', 'XDG_'] as const;
+const URL_EMBEDDED_CREDENTIAL_RE = /[a-z][a-z0-9+.-]*:\/\/[^:@/\s]+:[^@/\s]+@/i;
+
+const TRUSTED_SHELL_PREFIXES = [
+  '/bin/',
+  '/usr/bin/',
+  '/usr/local/bin/',
+  '/opt/homebrew/bin/',
+  '/run/current-system/sw/bin/',
+  '/nix/store/',
+];
+
+const runPosixPsSync: PosixPsRunner = (argv) => {
+  try {
+    const res = Bun.spawnSync([...argv], {
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'ignore',
+    });
+    return {
+      exitCode: res.exitCode,
+      stdout: res.stdout instanceof Uint8Array ? res.stdout : new Uint8Array(),
+    };
+  } catch {
+    return null;
+  }
+};
+
+function isPromiseLike(val: unknown): val is PromiseLike<unknown> {
+  return val !== null && typeof val === 'object' && 'then' in val && typeof (val as { then?: unknown }).then === 'function';
+}
+
+function buildSafePtyEnv(
+  baseEnv: Record<string, string | undefined>,
+  overrides: Record<string, string | undefined>,
+  extraSecrets?: readonly string[],
+): Record<string, string> {
+  const sanitized = buildSanitizedEnv(baseEnv);
+  const filteredBase: Record<string, string> = {};
+  const nonTrivialSecrets = (extraSecrets ?? []).filter((s) => s.length >= 6);
+  for (const [k, v] of Object.entries(sanitized)) {
+    const upper = k.toUpperCase();
+    const allowed =
+      SAFE_PTY_ENV_ALLOWLIST.has(upper)
+      || SAFE_PTY_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix));
+    if (!allowed) continue;
+    if (URL_EMBEDDED_CREDENTIAL_RE.test(v)) continue;
+    if (nonTrivialSecrets.some((sec) => v.includes(sec))) continue;
+    if (redactLocalText(v, extraSecrets) !== v) continue;
+    filteredBase[k] = v;
+  }
+  return buildSanitizedEnv(filteredBase, overrides);
+}
+
+function validatePtyCwd(rawCwd: string): string {
+  const trimmed = rawCwd.trim();
+  if (!trimmed) {
+    throw new Error('PTY working directory cannot be empty.');
+  }
+  const resolved = resolve(trimmed);
+  return assertSafeWorkspaceDir(resolved, 'PTY working directory');
+}
+
+function normalizeDimension(
+  value: number | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+  label: string,
+): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    throw new Error(`Invalid PTY ${label}: expected a finite positive number, received ${String(value)}`);
+  }
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
+function getEtcShells(): Set<string> {
+  const out = new Set<string>();
+  try {
+    if (!existsSync('/etc/shells')) return out;
+    for (const line of readFileSync('/etc/shells', 'utf8').split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      out.add(trimmed);
+      try { out.add(realpathSync(trimmed)); } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+  return out;
+}
+
+function validateShell(rawShell?: string): string {
+  const explicit = Boolean(rawShell?.trim());
+  const candidate = (rawShell?.trim() || process.env['SHELL'] || '/bin/sh').trim();
+  const rejectOrFallback = (message: string): string => {
+    if (explicit) {
+      throw new Error(message);
+    }
+    return '/bin/sh';
+  };
+  if (!candidate) return '/bin/sh';
+  if (candidate.includes('\0')) {
+    return rejectOrFallback(`Invalid PTY shell path: "${candidate}"`);
+  }
+  // Reject relative paths containing directory separators (e.g. `./sh`, `../bash`)
+  if (candidate.includes('/') && !candidate.startsWith('/')) {
+    return rejectOrFallback(`Relative PTY shell path is not allowed: "${candidate}"`);
+  }
+  const base = basename(candidate);
+  if (!ALLOWED_SHELL_BASENAMES.has(base)) {
+    return rejectOrFallback(`Unsupported PTY shell "${base}"; allowed shells: ${[...ALLOWED_SHELL_BASENAMES].join(', ')}`);
+  }
+  const located = candidate.startsWith('/') ? candidate : Bun.which(candidate);
+  if (!located || !existsSync(located)) {
+    return rejectOrFallback(`PTY shell not found: "${candidate}"`);
+  }
+  const normalizedLocated = resolve(located);
+  let canonicalLocated: string;
+  let realShell: string;
+  try {
+    const realParent = realpathSync(dirname(normalizedLocated));
+    canonicalLocated = join(realParent, basename(normalizedLocated));
+    realShell = realpathSync(canonicalLocated);
+  } catch {
+    return rejectOrFallback(`PTY shell could not be resolved: "${candidate}"`);
+  }
+  const realBase = basename(realShell);
+  const etcShells = getEtcShells();
+  const inTrustedDir = TRUSTED_SHELL_PREFIXES.some((p) => realShell.startsWith(p));
+  const locatedInTrustedDir = TRUSTED_SHELL_PREFIXES.some((p) => canonicalLocated.startsWith(p));
+  if (!inTrustedDir && !etcShells.has(canonicalLocated) && !etcShells.has(realShell)) {
+    return rejectOrFallback(`Refused untrusted PTY shell path: "${candidate}"`);
+  }
+  // Support BusyBox/Alpine where `/bin/sh` or `/bin/ash` is a symlink to `/bin/busybox`.
+  // Preserve the canonicalized `canonicalLocated` (verified inside a trusted directory)
+  // so BusyBox dispatches the `sh`/`ash` applet via argv[0] without traversal/TOCTOU risk.
+  if (realBase === 'busybox' && BUSYBOX_SH_ALIASES.has(base) && (locatedInTrustedDir || etcShells.has(canonicalLocated))) {
+    return canonicalLocated;
+  }
+  if (!ALLOWED_SHELL_BASENAMES.has(realBase) && !etcShells.has(realShell)) {
+    return rejectOrFallback(`Unsupported resolved PTY shell "${realBase}"`);
+  }
+  return realShell;
+}
+
+function findContainingWorkspaceRoot(targetPath: string, roots: readonly string[]): string | undefined {
+  for (const root of roots) {
+    const trimmed = root.trim();
+    if (!trimmed) continue;
+    try {
+      const safeRoot = assertSafeWorkspaceDir(trimmed, 'allowed workspace root');
+      assertWithinWorkspace(safeRoot, targetPath);
+      return safeRoot;
+    } catch {
+      // Try next allowed root
+    }
+  }
+  return undefined;
+}
+
+function waitWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return new Promise<boolean>((resolveWait) => {
+    let settled = false;
+    const finish = (completed: boolean): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolveWait(completed);
+    };
+    timer = setTimeout(() => finish(false), timeoutMs);
+    unrefTimer(timer);
+    void promise.then(() => finish(true), () => finish(true));
+  });
+}
+
+export class PtyManager {
+  private readonly sessions = new Map<string, ActivePty>();
+  private readonly killing = new Map<string, KillingPtyEntry>();
+  private readonly exitingCleanups = new Set<Promise<void>>();
+  private readonly exitedSessions = new Map<string, ExitedPtySnapshot>();
+  private readonly maxBufferChars = 128 * 1024;
+
+  constructor(
+    private readonly emitEvent?: (event: SessionEvent) => void,
+    private readonly secretValuesProvider?: () => readonly string[],
+    private readonly options?: PtyManagerOptions | undefined,
+  ) {}
+
+  private resolveCaller(accessContext?: PtyAccessContext): PtyAccessContext | undefined {
+    return accessContext ?? this.options?.resolveCallerContext?.();
+  }
+
+  private canAccessPty(info: PtySessionInfo, caller: PtyAccessContext | undefined): boolean {
+    if (!caller) return true;
+    const callerSessionId = caller.sessionId?.trim() || undefined;
+    const callerPrincipalId = caller.principalId?.trim() || undefined;
+    if (callerSessionId !== undefined) {
+      if (info.sessionId !== callerSessionId) return false;
+      if (caller.isAdmin === true) return true;
+    } else if (caller.isAdmin === true) {
+      return true;
+    }
+    // Non-admin principals must strictly own the PTY (fail closed on unowned/admin PTYs).
+    if (!callerPrincipalId || !info.ownerPrincipalId || info.ownerPrincipalId !== callerPrincipalId) {
+      return false;
+    }
+    if (info.sessionId !== undefined && info.sessionId !== callerSessionId) {
+      return false;
+    }
+    if (caller.allowedWorkspaceRoots !== undefined) {
+      if (findContainingWorkspaceRoot(info.cwd, caller.allowedWorkspaceRoots) === undefined) {
+        return false;
+      }
+      if (
+        info.workspaceRoot !== undefined
+        && findContainingWorkspaceRoot(info.workspaceRoot, caller.allowedWorkspaceRoots) === undefined
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private assertPtyAccess(info: PtySessionInfo, caller: PtyAccessContext | undefined, action: string): void {
+    if (!this.canAccessPty(info, caller)) {
+      throw new Error(`Forbidden: PTY session "${info.ptyId}" is not accessible for ${action}`);
+    }
+  }
+
+  private archiveExitedSession(ptyId: string, entry: ActivePty): void {
+    this.exitedSessions.delete(ptyId);
+    this.exitedSessions.set(ptyId, {
+      info: entry.info,
+      buffer: entry.buffer,
+      totalChars: entry.totalChars,
+      ...(entry.hasRedactedVtEdit ? { hasRedactedVtEdit: true } : {}),
+    });
+    while (this.exitedSessions.size > MAX_EXITED_PTY_SNAPSHOTS) {
+      const oldestKey = this.exitedSessions.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.exitedSessions.delete(oldestKey);
+    }
+  }
+
+  private safeEmitEvent(event: SessionEvent): void {
+    if (!this.emitEvent) return;
+    try {
+      this.emitEvent(event);
+    } catch {
+      // Isolate event sink / listener errors so PTY FDs, slots, and orphan cleanup never leak.
+    }
+  }
+
+  private emitBoundedChunks(ptyId: string, prevTotalChars: number, emittedChunk: string): void {
+    if (!emittedChunk || !this.emitEvent) return;
+    if (emittedChunk.length <= MAX_EMIT_CHUNK_CHARS) {
+      this.safeEmitEvent({ type: 'pty.output', ptyId, chunk: emittedChunk, offset: prevTotalChars + emittedChunk.length });
+      return;
+    }
+    let currentOffset = prevTotalChars;
+    let pos = 0;
+    while (pos < emittedChunk.length) {
+      const rawEnd = Math.min(pos + MAX_EMIT_CHUNK_CHARS, emittedChunk.length);
+      const end = adjustSplitIndexSafeUtf16(emittedChunk, rawEnd, pos + 1);
+      const slice = emittedChunk.slice(pos, end);
+      currentOffset += slice.length;
+      this.safeEmitEvent({ type: 'pty.output', ptyId, chunk: slice, offset: currentOffset });
+      pos = end;
+    }
+  }
+
+  create(
+    input: {
+      readonly cwd: string;
+      readonly shell?: string | undefined;
+      readonly cols?: number | undefined;
+      readonly rows?: number | undefined;
+      readonly forcePipe?: boolean | undefined;
+      readonly requireOsContainment?: boolean | undefined;
+      readonly useBubblewrap?: boolean | undefined;
+      readonly isolateNetwork?: boolean | undefined;
+      readonly sessionId?: string | undefined;
+      readonly workspaceRoot?: string | undefined;
+    },
+    accessContext?: PtyAccessContext,
+  ): PtySessionInfo {
+    const activeTotal = this.sessions.size + this.killing.size;
+    if (activeTotal >= MAX_ACTIVE_PTY_SESSIONS) {
+      throw new Error(`Maximum active PTY sessions (${MAX_ACTIVE_PTY_SESSIONS}) reached; close an existing terminal first.`);
+    }
+    const caller = this.resolveCaller(accessContext);
+    const requestedSessionId = input.sessionId?.trim() || undefined;
+    const callerSessionId = caller?.sessionId?.trim() || undefined;
+    const ownerPrincipalId = caller?.principalId?.trim() || undefined;
+    const isNonAdminCaller = caller !== undefined && caller.isAdmin !== true;
+
+    if (isNonAdminCaller && !ownerPrincipalId) {
+      throw new Error('Forbidden: non-admin PTY creation requires an authenticated principal identity');
+    }
+    if (callerSessionId !== undefined && requestedSessionId !== undefined && requestedSessionId !== callerSessionId) {
+      throw new Error(`Forbidden: cannot create PTY bound to another session "${requestedSessionId}"`);
+    }
+    if (isNonAdminCaller && callerSessionId === undefined && requestedSessionId !== undefined) {
+      throw new Error('Forbidden: non-admin callers without session binding cannot bind a PTY to an explicit sessionId');
+    }
+    const boundSessionId = callerSessionId ?? (isNonAdminCaller ? undefined : requestedSessionId);
+
+    // Enforce per-principal and per-session active caps (counting in-flight kills) so a single
+    // non-admin principal or session cannot exhaust global MAX_ACTIVE_PTY_SESSIONS.
+    if (isNonAdminCaller && ownerPrincipalId !== undefined) {
+      let principalCount = 0;
+      for (const s of this.sessions.values()) {
+        if (s.info.ownerPrincipalId === ownerPrincipalId) principalCount += 1;
+      }
+      for (const k of this.killing.values()) {
+        if (k.ownerPrincipalId === ownerPrincipalId) principalCount += 1;
+      }
+      if (principalCount >= MAX_ACTIVE_PTY_PER_PRINCIPAL) {
+        throw new Error(
+          `Maximum active PTY sessions per principal (${MAX_ACTIVE_PTY_PER_PRINCIPAL}) reached; close an existing terminal first.`,
+        );
+      }
+      if (boundSessionId !== undefined) {
+        let sessionCount = 0;
+        for (const s of this.sessions.values()) {
+          if (s.info.sessionId === boundSessionId) sessionCount += 1;
+        }
+        for (const k of this.killing.values()) {
+          if (k.sessionId === boundSessionId) sessionCount += 1;
+        }
+        if (sessionCount >= MAX_ACTIVE_PTY_PER_SESSION) {
+          throw new Error(
+            `Maximum active PTY sessions per session (${MAX_ACTIVE_PTY_PER_SESSION}) reached; close an existing terminal first.`,
+          );
+        }
+      }
+    }
+
+    const ptyId = `pty_${randomUUID().slice(0, 10)}`;
+    const cwd = validatePtyCwd(input.cwd);
+    const shell = validateShell(input.shell);
+    const cols = normalizeDimension(input.cols, 120, 20, 400, 'cols');
+    const rows = normalizeDimension(input.rows, 32, 5, 200, 'rows');
+
+    let boundWorkspaceRoot: string | undefined;
+    if (input.workspaceRoot !== undefined && input.workspaceRoot.trim().length > 0) {
+      const safeWsRoot = assertSafeWorkspaceDir(input.workspaceRoot, 'PTY workspaceRoot');
+      assertWithinWorkspace(safeWsRoot, cwd);
+      boundWorkspaceRoot = safeWsRoot;
+    }
+    if (caller && caller.isAdmin !== true && caller.allowedWorkspaceRoots !== undefined) {
+      const matchedRoot = findContainingWorkspaceRoot(cwd, caller.allowedWorkspaceRoots);
+      if (matchedRoot === undefined) {
+        throw new Error(`Forbidden: PTY working directory "${cwd}" is outside allowed workspaces`);
+      }
+      if (
+        boundWorkspaceRoot !== undefined
+        && findContainingWorkspaceRoot(boundWorkspaceRoot, caller.allowedWorkspaceRoots) === undefined
+      ) {
+        throw new Error(`Forbidden: PTY workspaceRoot "${boundWorkspaceRoot}" is outside allowed workspaces`);
+      }
+      boundWorkspaceRoot ??= matchedRoot;
+    }
+    boundWorkspaceRoot ??= cwd;
+
+    const managerRequiresContainment =
+      typeof this.options?.requireOsContainment === 'function'
+        ? Boolean(this.options.requireOsContainment())
+        : Boolean(this.options?.requireOsContainment);
+    // Monotonic containment: per-call options may tighten containment, never weaken policy/manager containment.
+    const requireContainment = managerRequiresContainment || Boolean(input.requireOsContainment);
+    const isolateNetwork = Boolean(this.options?.isolateNetwork) || Boolean(input.isolateNetwork);
+    const useBubblewrap =
+      requireContainment
+      || isolateNetwork
+      || Boolean(this.options?.useBubblewrap)
+      || Boolean(input.useBubblewrap);
+
+    // Always route through wrapContainedCommand; fails closed with ContainmentUnavailableError
+    // whenever boundary === 'required' and no OS sandbox backend (bwrap/seatbelt/landlock) is available.
+    const wrapped = wrapContainedCommand([shell], {
+      cwd,
+      useBubblewrap,
+      boundary: requireContainment ? 'required' : 'host-allowed',
+      isolateNetwork,
+    });
+    const spawnArgv = wrapped.cmd;
+
+    const env = buildSafePtyEnv(
+      process.env,
+      { TERM: 'xterm-256color', COLUMNS: String(cols), LINES: String(rows) },
+      this.secretValuesProvider?.(),
+    );
+
+    const emitDecoded = (
+      entry: ActivePty,
+      decoded: string,
+      escapeState?: EscapeStripState,
+      scrubberOverride?: StreamingSecretScrubber,
+    ): void => {
+      if (!decoded || entry.killed) return;
+      const prevTotal = entry.totalChars;
+      const emittedChunk = applyStreamingChunkRedaction(
+        entry,
+        decoded,
+        this.maxBufferChars,
+        this.secretValuesProvider?.(),
+        escapeState,
+        scrubberOverride,
+      );
+      if (emittedChunk && !entry.killed) {
+        this.emitBoundedChunks(ptyId, prevTotal, emittedChunk);
+      }
+    };
+
+    const emitFlush = (
+      entry: ActivePty,
+      escapeState?: EscapeStripState,
+      scrubberOverride?: StreamingSecretScrubber,
+    ): void => {
+      if (entry.killed) return;
+      const prevTotal = entry.totalChars;
+      const flushed = flushStreamingChunkRedaction(
+        entry,
+        this.maxBufferChars,
+        this.secretValuesProvider?.(),
+        scrubberOverride,
+        escapeState,
+      );
+      if (flushed && !entry.killed) {
+        this.emitBoundedChunks(ptyId, prevTotal, flushed);
+      }
+    };
+
+    let entry!: ActivePty;
+    let isNativePty = false;
+    let drainPromise: Promise<unknown> | undefined;
+    let nativeDecoder: TextDecoder | undefined;
+
+    const ownershipFields = {
+      ...(ownerPrincipalId !== undefined ? { ownerPrincipalId } : {}),
+      ...(boundSessionId !== undefined ? { sessionId: boundSessionId } : {}),
+      ...(boundWorkspaceRoot !== undefined ? { workspaceRoot: boundWorkspaceRoot } : {}),
+    };
+
+    const spawnPipeFallback = (): void => {
+      // Wrap non-bwrap POSIX pipe-fallback shells in a new session (`setsid`, or `perl`/`python3`
+      // `POSIX::setsid()` / `os.setsid()` fallback on macOS/BSD and minimal Linux hosts) so they own
+      // a dedicated session/process group and background children can be safely reaped on exit/kill.
+      const wrappedPipe = wrapPipeFallbackWithSetsid(spawnArgv, wrapped.sandboxedWithBwrap);
+      const proc = Bun.spawn([...wrappedPipe.argv], {
+        cwd,
+        env,
+        stdin: 'pipe',
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const rootStat = typeof proc.pid === 'number' && proc.pid > 1 ? readLinuxProcStat(proc.pid) : undefined;
+      const leaderSessionId = typeof proc.pid === 'number' && proc.pid > 1
+        ? readIsolatedPosixSessionIdForPid(proc.pid, runPosixPsSync)
+        : undefined;
+      const isProcessGroupLeader =
+        typeof proc.pid === 'number'
+        && proc.pid > 1
+        && proc.pid !== process.pid
+        && (wrappedPipe.isolatedSession || rootStat?.pgrp === proc.pid);
+      const cancelReaders: Array<() => void> = [];
+      entry = {
+        info: {
+          ptyId,
+          cwd,
+          shell,
+          cols,
+          rows,
+          running: true,
+          isNativePty: false,
+          createdAt: Date.now(),
+          sandboxBackend: wrapped.sandboxBackend,
+          containmentStatus: wrapped.containmentStatus,
+          ...ownershipFields,
+        },
+        proc,
+        stdinPipe: proc.stdin,
+        buffer: '',
+        rawTail: '',
+        totalChars: 0,
+        cancelReaders,
+        ...(rootStat?.startTime !== undefined ? { rootStartTime: rootStat.startTime } : {}),
+        ...(leaderSessionId !== undefined ? { leaderSessionId } : {}),
+        isProcessGroupLeader,
+        exited: false,
+        killed: false,
+      };
+      const pump = async (stream: ReadableStream<Uint8Array>): Promise<void> => {
+        const reader = stream.getReader();
+        const streamDecoder = new TextDecoder();
+        // Dedicated per-stream escape/VT state and scrubbers so stdout/stderr interleaving never corrupts either stream.
+        const streamEscapeState: EscapeStripState = {};
+        let cancelled = false;
+        cancelReaders.push(() => {
+          cancelled = true;
+          try { void reader.cancel().catch(() => {}); } catch { /* ignore */ }
+        });
+        try {
+          while (!cancelled && !entry.killed) {
+            const { value, done } = await reader.read();
+            if (done || cancelled || entry.killed) break;
+            if (value) {
+              const decoded = streamDecoder.decode(value, { stream: true });
+              emitDecoded(entry, decoded, streamEscapeState);
+            }
+          }
+          if (!cancelled && !entry.killed) {
+            const tail = streamDecoder.decode();
+            if (tail) {
+              emitDecoded(entry, tail, streamEscapeState);
+            }
+            emitFlush(entry, streamEscapeState);
+          }
+        } catch {
+          // Stream closed or cancelled during teardown; flush any safe tail only if not explicitly killed
+          if (!cancelled && !entry.killed) {
+            try { emitFlush(entry, streamEscapeState); } catch { /* ignore */ }
+          }
+        } finally {
+          try { reader.releaseLock(); } catch { /* already released */ }
+        }
+      };
+      drainPromise = Promise.allSettled([pump(proc.stdout), pump(proc.stderr)]);
+      entry.drainPromise = drainPromise;
+    };
+
+    if (input.forcePipe) {
+      spawnPipeFallback();
+    } else {
+      let nativeProc: Bun.Subprocess | undefined;
+      try {
+        // Use Bun 1.3+ real kernel PTY (`/dev/pts/N`) with live resize & interactive signals
+        const ptyDecoder = new TextDecoder();
+        nativeDecoder = ptyDecoder;
+        const proc = Bun.spawn(spawnArgv, {
+          cwd,
+          env,
+          terminal: {
+            cols,
+            rows,
+            data(_term: unknown, chunk: Uint8Array) {
+              if (!entry || entry.killed) return;
+              try {
+                const decoded = ptyDecoder.decode(chunk, { stream: true });
+                emitDecoded(entry, decoded);
+              } catch {
+                // Isolate callback errors so native PTY stream never crashes the host process.
+              }
+            },
+          },
+        } as Parameters<typeof Bun.spawn>[1]);
+        nativeProc = proc;
+        const rawTerm: unknown = Reflect.get(proc, 'terminal');
+        const term = isBunTerminalLike(rawTerm) ? rawTerm : undefined;
+        if (!term) {
+          // Native PTY handle unavailable — terminate unusable process and fall back to contained pipe mode
+          const failedStat = typeof proc.pid === 'number' && proc.pid > 1 ? readLinuxProcStat(proc.pid) : undefined;
+          signalProcessSubtree(
+            proc,
+            'SIGKILL',
+            {
+              rootStartTime: failedStat?.startTime,
+              rootAliveAndSame: isRootProcessStillSame(proc, failedStat?.startTime, false),
+              isProcessGroupLeader: typeof proc.pid === 'number' && proc.pid > 1 && proc.pid !== process.pid && failedStat?.pgrp === proc.pid,
+            },
+            runPosixPsSync,
+          );
+          nativeProc = undefined;
+          nativeDecoder = undefined;
+          spawnPipeFallback();
+        } else {
+          isNativePty = true;
+          const rootStat = typeof proc.pid === 'number' && proc.pid > 1 ? readLinuxProcStat(proc.pid) : undefined;
+          const leaderSessionId = typeof proc.pid === 'number' && proc.pid > 1
+            ? readIsolatedPosixSessionIdForPid(proc.pid, runPosixPsSync)
+            : undefined;
+          entry = {
+            info: {
+              ptyId,
+              cwd,
+              shell,
+              cols,
+              rows,
+              running: true,
+              isNativePty,
+              createdAt: Date.now(),
+              sandboxBackend: wrapped.sandboxBackend,
+              containmentStatus: wrapped.containmentStatus,
+              ...ownershipFields,
+            },
+            proc,
+            terminal: term,
+            buffer: '',
+            rawTail: '',
+            totalChars: 0,
+            ...(rootStat?.startTime !== undefined ? { rootStartTime: rootStat.startTime } : {}),
+            ...(leaderSessionId !== undefined ? { leaderSessionId } : {}),
+            isProcessGroupLeader: true,
+            exited: false,
+            killed: false,
+          };
+        }
+      } catch {
+        if (nativeProc) {
+          const failedStat = typeof nativeProc.pid === 'number' && nativeProc.pid > 1 ? readLinuxProcStat(nativeProc.pid) : undefined;
+          signalProcessSubtree(
+            nativeProc,
+            'SIGKILL',
+            {
+              rootStartTime: failedStat?.startTime,
+              rootAliveAndSame: isRootProcessStillSame(nativeProc, failedStat?.startTime, false),
+              isProcessGroupLeader: typeof nativeProc.pid === 'number' && nativeProc.pid > 1 && nativeProc.pid !== process.pid && failedStat?.pgrp === nativeProc.pid,
+            },
+            runPosixPsSync,
+          );
+        }
+        nativeDecoder = undefined;
+        spawnPipeFallback();
+      }
+    }
+
+    this.sessions.set(ptyId, entry);
+    const onProcessExited = async (code: number): Promise<void> => {
+      // Immediately mark exited and non-running before awaiting pipe drain so concurrent write()/resize()
+      // cannot write to a dead pipe during the drain window.
+      entry.exited = true;
+      entry.info = { ...entry.info, running: false, exitCode: code };
+      try {
+        const endRes = entry.stdinPipe?.end?.();
+        if (isPromiseLike(endRes)) {
+          void Promise.resolve(endRes).catch(() => {});
+        }
+      } catch { /* ignore */ }
+      const rootPid = entry.proc.pid;
+      // Snapshot session/PGID orphans immediately upon exit (before pipe drain timeout) so
+      // both normal-exit cleanup and a concurrent kill() see them with verified starttimes.
+      if (
+        !isLinuxRootPidRecycled(rootPid, entry.rootStartTime)
+        && entry.isProcessGroupLeader
+        && typeof rootPid === 'number'
+        && rootPid > 1
+      ) {
+        const earlyOrphans = collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime, entry.leaderSessionId);
+        if (earlyOrphans.length > 0) {
+          entry.exitOrphans = earlyOrphans;
+        }
+      }
+      try {
+        if (entry.killed) {
+          return;
+        }
+        if (drainPromise) {
+          const drained = await waitWithTimeout(drainPromise, DRAIN_AFTER_EXIT_TIMEOUT_MS);
+          if (!drained && entry.cancelReaders) {
+            for (const cancel of entry.cancelReaders) {
+              cancel();
+            }
+            await waitWithTimeout(drainPromise, 250);
+          }
+        }
+        if (entry.killed) {
+          return;
+        }
+        if (nativeDecoder) {
+          try {
+            const tail = nativeDecoder.decode();
+            if (tail) emitDecoded(entry, tail);
+          } catch { /* ignore */ }
+        }
+        try {
+          emitFlush(entry);
+        } catch { /* ignore */ }
+      } finally {
+        entry.info = { ...entry.info, running: false, exitCode: code };
+        entry.rawTail = '';
+        entry.pendingEsc = false;
+        entry.inDangerousEscape = false;
+        entry.inDangerousEscapeIsOsc = false;
+        entry.dangerousEscapeSawEsc = false;
+        entry.inC1Csi = false;
+        entry.vtPendingCr = false;
+        entry.vtLineRaw = '';
+        entry.vtLineEmitted = '';
+        entry.vtLineVisibleLen = 0;
+        entry.vtLineHasEdit = false;
+        entry.vtInPemBlock = false;
+        try { entry.terminal?.close(); } catch { /* already closed */ }
+        if (!entry.killed) {
+          // Reap any orphaned background descendants that outlived a normal shell exit — on both
+          // native PTYs and setsid-wrapped pipe-fallback shells (Linux and macOS/BSD).
+          const orphanMap = new Map<number, TrackedProcess>();
+          if (entry.exitOrphans) {
+            for (const item of entry.exitOrphans) {
+              orphanMap.set(item.pid, item);
+            }
+          }
+          if (
+            !isLinuxRootPidRecycled(rootPid, entry.rootStartTime)
+            && entry.isProcessGroupLeader
+            && typeof rootPid === 'number'
+            && rootPid > 1
+          ) {
+            for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime, entry.leaderSessionId)) {
+              if (!orphanMap.has(item.pid)) orphanMap.set(item.pid, item);
+            }
+          }
+          for (const existing of [...orphanMap.values()]) {
+            if (isSameProcessAlive(existing)) {
+              for (const desc of snapshotProcessSubtree(existing.pid, runPosixPsSync, existing.startTime)) {
+                if (!orphanMap.has(desc.pid)) orphanMap.set(desc.pid, desc);
+              }
+            }
+          }
+          const initialOrphans = [...orphanMap.values()];
+          if (initialOrphans.length > 0) {
+            const orphanCleanup = (async () => {
+              signalTrackedProcesses(initialOrphans, 'SIGTERM');
+              const deadline = Date.now() + 250;
+              while (Date.now() < deadline && initialOrphans.some((o) => isSameProcessAlive(o))) {
+                await new Promise<void>((r) => {
+                  const t = setTimeout(r, 25);
+                  unrefTimer(t);
+                });
+              }
+              // Re-scan after the SIGTERM grace window in case an orphan trapped SIGTERM and
+              // spawned a new child before exiting.
+              if (
+                !isLinuxRootPidRecycled(rootPid, entry.rootStartTime)
+                && entry.isProcessGroupLeader
+                && typeof rootPid === 'number'
+                && rootPid > 1
+              ) {
+                for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime, entry.leaderSessionId)) {
+                  if (!orphanMap.has(item.pid)) orphanMap.set(item.pid, item);
+                }
+              }
+              for (const existing of [...orphanMap.values()]) {
+                if (isSameProcessAlive(existing)) {
+                  for (const desc of snapshotProcessSubtree(existing.pid, runPosixPsSync, existing.startTime)) {
+                    if (!orphanMap.has(desc.pid)) orphanMap.set(desc.pid, desc);
+                  }
+                }
+              }
+              const finalOrphans = [...orphanMap.values()];
+              if (finalOrphans.some((o) => isSameProcessAlive(o))) {
+                signalTrackedProcesses(finalOrphans, 'SIGKILL');
+              }
+            })().catch(() => {});
+            this.exitingCleanups.add(orphanCleanup);
+            void orphanCleanup.finally(() => {
+              this.exitingCleanups.delete(orphanCleanup);
+            });
+          }
+          if (this.sessions.has(ptyId)) {
+            this.archiveExitedSession(ptyId, entry);
+            this.sessions.delete(ptyId);
+          }
+          this.safeEmitEvent({ type: 'pty.exited', ptyId, exitCode: code });
+        }
+      }
+    };
+    void entry.proc.exited.then(onProcessExited, () => onProcessExited(-1)).catch(() => {});
+    return entry.info;
+  }
+
+  getSessionInfo(ptyId: string, accessContext?: PtyAccessContext): PtySessionInfo | undefined {
+    const caller = this.resolveCaller(accessContext);
+    const entry = this.sessions.get(ptyId)?.info ?? this.exitedSessions.get(ptyId)?.info;
+    if (!entry) return undefined;
+    this.assertPtyAccess(entry, caller, 'inspect');
+    return entry;
+  }
+
+  write(ptyId: string, data: string, accessContext?: PtyAccessContext): void {
+    const caller = this.resolveCaller(accessContext);
+    const entry = this.sessions.get(ptyId);
+    if (!entry) throw new Error(`PTY session not active: ${ptyId}`);
+    this.assertPtyAccess(entry.info, caller, 'write');
+    if (!entry.info.running || entry.exited || entry.killed) {
+      throw new Error(`PTY session not active: ${ptyId}`);
+    }
+    const byteLen = Buffer.byteLength(data, 'utf8');
+    if (byteLen > MAX_PTY_WRITE_BYTES) {
+      throw new Error(`PTY write payload exceeds maximum size (${byteLen} > ${MAX_PTY_WRITE_BYTES} bytes)`);
+    }
+    if (entry.terminal) {
+      try {
+        entry.terminal.write(data);
+      } catch (err) {
+        throw new Error(`PTY session write failed (${ptyId}): ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else if (entry.stdinPipe) {
+      try {
+        const res = entry.stdinPipe.write(data);
+        if (isPromiseLike(res)) {
+          void Promise.resolve(res).catch(() => {});
+        }
+      } catch (err) {
+        throw new Error(`PTY session write failed (${ptyId}): ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else {
+      throw new Error(`PTY session has no writable input stream: ${ptyId}`);
+    }
+  }
+
+  resize(ptyId: string, cols: number, rows: number, accessContext?: PtyAccessContext): PtySessionInfo {
+    const caller = this.resolveCaller(accessContext);
+    const entry = this.sessions.get(ptyId);
+    if (!entry) throw new Error(`Unknown PTY session: ${ptyId}`);
+    this.assertPtyAccess(entry.info, caller, 'resize');
+    const safeCols = normalizeDimension(cols, entry.info.cols, 20, 400, 'cols');
+    const safeRows = normalizeDimension(rows, entry.info.rows, 5, 200, 'rows');
+    if (entry.terminal && entry.info.running && !entry.exited && !entry.killed) {
+      try { entry.terminal.resize(safeCols, safeRows); } catch { /* exited */ }
+    }
+    entry.info = { ...entry.info, cols: safeCols, rows: safeRows };
+    return entry.info;
+  }
+
+  readBuffer(ptyId: string, accessContext?: PtyAccessContext): string {
+    const caller = this.resolveCaller(accessContext);
+    const entry = this.sessions.get(ptyId) ?? this.exitedSessions.get(ptyId);
+    if (entry) {
+      this.assertPtyAccess(entry.info, caller, 'readBuffer');
+    }
+    const secrets = this.secretValuesProvider?.();
+    const raw = entry?.buffer ?? '';
+    return redactLocalText(sanitizeTerminalOutput(redactLocalText(raw, secrets)), secrets);
+  }
+
+  readBufferSnapshot(
+    ptyId: string,
+    accessContext?: PtyAccessContext,
+  ): { readonly buffer: string; readonly vtBuffer: string; readonly totalChars: number } {
+    const caller = this.resolveCaller(accessContext);
+    const entry = this.sessions.get(ptyId) ?? this.exitedSessions.get(ptyId);
+    if (entry) {
+      this.assertPtyAccess(entry.info, caller, 'readBuffer');
+    }
+    const secrets = this.secretValuesProvider?.();
+    const redactedRaw = redactLocalText(entry?.buffer ?? '', secrets);
+    const plainBefore = sanitizeTerminalOutput(redactedRaw);
+    const plainBuffer = redactLocalText(plainBefore, secrets);
+    const vtBuffer = entry?.hasRedactedVtEdit || plainBefore !== plainBuffer
+      ? plainBuffer
+      : redactLocalText(stripDangerousTerminalEscapesStreaming({}, redactedRaw), secrets);
+    return {
+      buffer: plainBuffer,
+      vtBuffer,
+      totalChars: entry?.totalChars ?? 0,
+    };
+  }
+
+  list(accessContext?: PtyAccessContext): PtySessionInfo[] {
+    const caller = this.resolveCaller(accessContext);
+    return [...this.sessions.values()]
+      .filter((s) => this.canAccessPty(s.info, caller))
+      .map((s) => s.info);
+  }
+
+  async kill(ptyId: string, accessContext?: PtyAccessContext): Promise<void> {
+    const caller = this.resolveCaller(accessContext);
+    const activeEntry = this.sessions.get(ptyId);
+    const inflightKill = this.killing.get(ptyId);
+    const exitedEntry = this.exitedSessions.get(ptyId);
+    if (activeEntry) {
+      this.assertPtyAccess(activeEntry.info, caller, 'kill');
+    } else if (inflightKill) {
+      this.assertPtyAccess(inflightKill.info, caller, 'kill');
+    } else if (exitedEntry) {
+      this.assertPtyAccess(exitedEntry.info, caller, 'kill');
+    }
+
+    if (inflightKill) {
+      await inflightKill.promise;
+      return;
+    }
+    this.exitedSessions.delete(ptyId);
+    const entry = this.sessions.get(ptyId);
+    if (!entry) return;
+    // Mark killed synchronously so concurrent write(), pump(), and proc.exited callbacks
+    // immediately suppress all output, exit events, and archiving.
+    entry.killed = true;
+    entry.info = { ...entry.info, running: false };
+    this.sessions.delete(ptyId);
+
+    const killPromise = (async () => {
+      try {
+        const endRes = entry.stdinPipe?.end?.();
+        if (isPromiseLike(endRes)) {
+          void Promise.resolve(endRes).catch(() => {});
+        }
+      } catch { /* ignore */ }
+      if (entry.cancelReaders) {
+        for (const cancel of entry.cancelReaders) {
+          cancel();
+        }
+      }
+      const rootPid = entry.proc.pid;
+      const rootAliveBefore = isRootProcessStillSame(entry.proc, entry.rootStartTime, entry.exited);
+      const rootPidRecycledBefore = isLinuxRootPidRecycled(rootPid, entry.rootStartTime);
+      // Snapshot descendant PIDs + Linux starttimes BEFORE SIGTERM while rootPid is still
+      // verified to be the original process, plus any same-session/PGID processes.
+      const trackedMap = new Map<number, TrackedProcess>();
+      if (entry.exitOrphans) {
+        for (const item of entry.exitOrphans) {
+          trackedMap.set(item.pid, item);
+        }
+      }
+      if (rootAliveBefore && typeof rootPid === 'number' && rootPid > 1) {
+        if (entry.leaderSessionId === undefined) {
+          const liveLeaderSess = readIsolatedPosixSessionIdForPid(rootPid, runPosixPsSync);
+          if (liveLeaderSess !== undefined) {
+            entry.leaderSessionId = liveLeaderSess;
+          }
+        }
+        for (const item of snapshotProcessSubtree(rootPid, runPosixPsSync, entry.rootStartTime)) {
+          trackedMap.set(item.pid, item);
+        }
+      }
+      if (!rootPidRecycledBefore && entry.isProcessGroupLeader && typeof rootPid === 'number' && rootPid > 1) {
+        for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime, entry.leaderSessionId)) {
+          if (!trackedMap.has(item.pid)) trackedMap.set(item.pid, item);
+        }
+      }
+      const trackedDescendants = [...trackedMap.values()];
+      signalProcessSubtree(
+        entry.proc,
+        'SIGTERM',
+        {
+          extraTracked: trackedDescendants,
+          rootStartTime: entry.rootStartTime,
+          rootAliveAndSame: rootAliveBefore,
+          isProcessGroupLeader: entry.isProcessGroupLeader,
+        },
+        runPosixPsSync,
+      );
+      const exitedGracefully = rootAliveBefore
+        ? await waitWithTimeout(entry.proc.exited.catch(() => 0), KILL_GRACE_MS)
+        : true;
+
+      // Only re-scan `/proc/<rootPid>` or signal `-rootPid` if rootPid has NOT exited and its
+      // starttime still matches (eliminating PID-reuse kill hazards after reaping).
+      // HOWEVER, always re-scan session/PGID orphans (with PID-reuse starttime checks) and
+      // descendants of any still-live tracked children even when the root exited during the
+      // SIGTERM grace period (e.g. a shell that traps SIGTERM, forks a background child, and exits).
+      const rootAliveAfter = !exitedGracefully && isRootProcessStillSame(entry.proc, entry.rootStartTime, entry.exited);
+      const rootPidRecycledAfter = isLinuxRootPidRecycled(rootPid, entry.rootStartTime);
+      if (rootAliveAfter && typeof rootPid === 'number' && rootPid > 1) {
+        for (const item of snapshotProcessSubtree(rootPid, runPosixPsSync, entry.rootStartTime)) {
+          if (!trackedMap.has(item.pid)) trackedMap.set(item.pid, item);
+        }
+      }
+      if (!rootPidRecycledAfter && entry.isProcessGroupLeader && typeof rootPid === 'number' && rootPid > 1) {
+        for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime, entry.leaderSessionId)) {
+          if (!trackedMap.has(item.pid)) trackedMap.set(item.pid, item);
+        }
+      }
+      for (const existing of [...trackedMap.values()]) {
+        if (isSameProcessAlive(existing)) {
+          for (const desc of snapshotProcessSubtree(existing.pid, runPosixPsSync, existing.startTime)) {
+            if (!trackedMap.has(desc.pid)) trackedMap.set(desc.pid, desc);
+          }
+        }
+      }
+      const allTracked = [...trackedMap.values()];
+      const anyDescendantAlive = allTracked.some((desc) => isSameProcessAlive(desc));
+      const pgidAlive = rootAliveAfter && entry.isProcessGroupLeader && typeof rootPid === 'number' && isProcessGroupAlive(rootPid);
+
+      if (rootAliveAfter || anyDescendantAlive || pgidAlive) {
+        signalProcessSubtree(
+          entry.proc,
+          'SIGKILL',
+          {
+            extraTracked: allTracked,
+            rootStartTime: entry.rootStartTime,
+            rootAliveAndSame: rootAliveAfter,
+            isProcessGroupLeader: entry.isProcessGroupLeader,
+          },
+          runPosixPsSync,
+        );
+        if (rootAliveAfter) {
+          await waitWithTimeout(entry.proc.exited.catch(() => 0), KILL_HARD_WAIT_MS);
+        }
+        // Final straggler sweep in case a child forked during SIGKILL dispatch
+        if (
+          !isLinuxRootPidRecycled(rootPid, entry.rootStartTime)
+          && entry.isProcessGroupLeader
+          && typeof rootPid === 'number'
+          && rootPid > 1
+        ) {
+          const stragglers = collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime, entry.leaderSessionId)
+            .filter((p) => isSameProcessAlive(p));
+          if (stragglers.length > 0) {
+            signalTrackedProcesses(stragglers, 'SIGKILL');
+          }
+        }
+      }
+      if (entry.drainPromise) {
+        await waitWithTimeout(entry.drainPromise, 250);
+      }
+      try { entry.terminal?.close(); } catch { /* already closed */ }
+      entry.info = { ...entry.info, running: false };
+      entry.rawTail = '';
+      entry.scrubber = undefined;
+      this.exitedSessions.delete(ptyId);
+    })();
+
+    this.killing.set(ptyId, {
+      promise: killPromise,
+      info: entry.info,
+      ...(entry.info.ownerPrincipalId !== undefined ? { ownerPrincipalId: entry.info.ownerPrincipalId } : {}),
+      ...(entry.info.sessionId !== undefined ? { sessionId: entry.info.sessionId } : {}),
+    });
+    try {
+      await killPromise;
+    } finally {
+      this.killing.delete(ptyId);
+    }
+  }
+
+  async killAll(): Promise<void> {
+    const activeIds = [...this.sessions.keys()];
+    const inflight = [...this.killing.values()].map((k) => k.promise);
+    const exiting = [...this.exitingCleanups];
+    await Promise.all([
+      ...activeIds.map((id) => this.kill(id, { isAdmin: true })),
+      ...inflight,
+      ...exiting,
+    ]);
+    this.exitedSessions.clear();
+  }
+}

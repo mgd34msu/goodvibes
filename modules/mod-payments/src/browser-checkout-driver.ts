@@ -21,6 +21,7 @@ import {
   MAX_PARSEABLE_MINOR_UNITS,
   stripInvisibleFormatChars,
 } from './money.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export interface SubmitOrderResult {
   readonly status: 'confirmed' | 'failed' | 'verification_required' | 'unclear' | 'refused';
@@ -609,7 +610,7 @@ export class BrowserCheckoutDriver {
       if (port) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(new Error('Order confirmation classification timed out')), 15_000);
-        (timer as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(timer);
         try {
           const run = await confirmationBattery.run(
             port,

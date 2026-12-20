@@ -3,6 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { ModuleContext, RiskClass, RpcMethodRegistration, SessionEvent } from '@goodvibes/contracts';
 import { runContained } from '@goodvibes/sandbox';
 import {
   buildHardenedGitArgs,
@@ -11,6 +12,7 @@ import {
   ForgeGitHardeningError,
 } from './git-hardening.ts';
 import {
+  createForgeGitHubModule,
   GitHubForgeService,
   GitHubWebhookDeduplicator,
   parseGitHubWebhookEvent,
@@ -736,6 +738,268 @@ describe('forge-github', () => {
       }
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+interface RegisteredRpcRunner {
+  readonly riskClass: RiskClass;
+  readonly invoke: (rawParams?: unknown) => Promise<unknown>;
+}
+
+function mountForgeGitHubModule(service: GitHubForgeService): Map<string, RegisteredRpcRunner> {
+  const rpcs = new Map<string, RegisteredRpcRunner>();
+  const ctx: ModuleContext = {
+    registerRpc: <TInput, TOutput>(reg: RpcMethodRegistration<TInput, TOutput>) => {
+      rpcs.set(reg.method, {
+        riskClass: reg.riskClass,
+        invoke: async (rawParams) => {
+          const parsed = reg.inputSchema.parse(rawParams);
+          return reg.handler(parsed);
+        },
+      });
+    },
+    publishEvent: (event: SessionEvent, sessionId?: string) => ({
+      seq: 0,
+      eventId: 'evt_test',
+      ts: Date.now(),
+      event,
+      ...(sessionId ? { sessionId } : {}),
+    }),
+  };
+  const mod = createForgeGitHubModule(service);
+  void mod.setup(ctx);
+  return rpcs;
+}
+
+describe('createForgeGitHubModule RPC surface', () => {
+  test('registers all GitHub forge RPCs with expected risk classes and handles issues & PR comment/review RPCs', async () => {
+    const requests: Array<{ readonly url: string; readonly method: string; readonly body?: string }> = [];
+    const fakeFetch: GitHubFetchLike = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string' ? init.body : undefined;
+      requests.push({ url, method, ...(body !== undefined ? { body } : {}) });
+
+      if (url.includes('/repos/octo/app/issues?state=open') && method === 'GET') {
+        return new Response(
+          JSON.stringify([
+            { number: 11, title: 'First bug', state: 'open', html_url: 'https://github.com/octo/app/issues/11' },
+            { number: 12, title: 'Open PR', state: 'open', html_url: 'https://github.com/octo/app/pull/12', pull_request: {} },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/repos/octo/app/issues?state=closed') && method === 'GET') {
+        return new Response(
+          JSON.stringify([
+            { number: 5, title: 'Closed bug', state: 'closed', html_url: 'https://github.com/octo/app/issues/5' },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/repos/octo/app/issues') && method === 'POST') {
+        const payload = JSON.parse(body ?? '{}') as { title?: string };
+        return new Response(
+          JSON.stringify({
+            number: 77,
+            title: payload.title ?? 'Created',
+            html_url: 'https://github.com/octo/app/issues/77',
+          }),
+          { status: 201 },
+        );
+      }
+      if (url.endsWith('/repos/octo/app/issues/42/comments') && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            id: 501,
+            html_url: 'https://github.com/octo/app/issues/42#issuecomment-501',
+          }),
+          { status: 201 },
+        );
+      }
+      if (url.endsWith('/repos/octo/app/pulls/42/reviews') && method === 'POST') {
+        const payload = JSON.parse(body ?? '{}') as { event?: string };
+        const stateMap: Record<string, string> = {
+          APPROVE: 'APPROVED',
+          REQUEST_CHANGES: 'CHANGES_REQUESTED',
+          COMMENT: 'COMMENTED',
+        };
+        const ev = payload.event ?? 'COMMENT';
+        return new Response(
+          JSON.stringify({
+            id: 601,
+            state: stateMap[ev] ?? ev,
+            html_url: 'https://github.com/octo/app/pull/42#pullrequestreview-601',
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/repos/fail/repo/')) {
+        return new Response(JSON.stringify({ message: 'Unprocessable' }), { status: 422 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const svc = new GitHubForgeService({ token: 'gh-rpc-test-token', fetchImpl: fakeFetch });
+    const rpcs = mountForgeGitHubModule(svc);
+
+    expect(rpcs.get('github.commit')?.riskClass).toBe('write');
+    for (const method of [
+      'github.push',
+      'github.pr.list',
+      'github.pr.create',
+      'github.pr.comment',
+      'github.pr.review',
+      'github.issues.list',
+      'github.issues.create',
+      'github.checks',
+    ]) {
+      expect(rpcs.get(method)?.riskClass).toBe('network');
+    }
+
+    // 1. github.issues.list: default 'open' state + PR filtering + explicit 'closed' state
+    const openIssues = (await rpcs.get('github.issues.list')!.invoke({
+      owner: 'octo',
+      repo: 'app',
+    })) as { issues: Array<{ number: number; title: string; state: string; url: string }> };
+    expect(openIssues.issues).toEqual([
+      { number: 11, title: 'First bug', state: 'open', url: 'https://github.com/octo/app/issues/11' },
+    ]);
+
+    const closedIssues = (await rpcs.get('github.issues.list')!.invoke({
+      owner: 'octo',
+      repo: 'app',
+      state: 'closed',
+    })) as { issues: Array<{ number: number; state: string }> };
+    expect(closedIssues.issues.map((i) => i.number)).toEqual([5]);
+
+    // 2. github.issues.create: happy path with body & labels
+    const createdIssue = (await rpcs.get('github.issues.create')!.invoke({
+      owner: 'octo',
+      repo: 'app',
+      title: 'Fix regression',
+      body: 'Steps to reproduce',
+      labels: ['bug', 'p1'],
+    })) as { number: number; title: string; url: string };
+    expect(createdIssue).toEqual({
+      number: 77,
+      title: 'Fix regression',
+      url: 'https://github.com/octo/app/issues/77',
+    });
+    const issuePost = requests.find((r) => r.url.endsWith('/repos/octo/app/issues') && r.method === 'POST');
+    expect(JSON.parse(issuePost?.body ?? '{}')).toEqual({
+      title: 'Fix regression',
+      body: 'Steps to reproduce',
+      labels: ['bug', 'p1'],
+    });
+
+    // 3. github.pr.comment: happy path
+    const commentRes = (await rpcs.get('github.pr.comment')!.invoke({
+      owner: 'octo',
+      repo: 'app',
+      number: 42,
+      body: 'CI is green.',
+    })) as { id: number; url: string };
+    expect(commentRes).toEqual({
+      id: 501,
+      url: 'https://github.com/octo/app/issues/42#issuecomment-501',
+    });
+
+    // 4. github.pr.review: APPROVE (including empty body), REQUEST_CHANGES, COMMENT
+    const approveRes = (await rpcs.get('github.pr.review')!.invoke({
+      owner: 'octo',
+      repo: 'app',
+      number: 42,
+      body: '',
+      event: 'APPROVE',
+    })) as { id: number; state: string; url: string };
+    expect(approveRes).toEqual({
+      id: 601,
+      state: 'APPROVED',
+      url: 'https://github.com/octo/app/pull/42#pullrequestreview-601',
+    });
+
+    const reqChangesRes = (await rpcs.get('github.pr.review')!.invoke({
+      owner: 'octo',
+      repo: 'app',
+      number: 42,
+      body: 'Please add test coverage',
+      event: 'REQUEST_CHANGES',
+    })) as { id: number; state: string };
+    expect(reqChangesRes.state).toBe('CHANGES_REQUESTED');
+
+    // 5. Validation & error paths for all four issue/PR RPCs
+    await expect(rpcs.get('github.issues.list')!.invoke({ owner: '', repo: 'app' })).rejects.toThrow();
+    await expect(rpcs.get('github.issues.list')!.invoke({ owner: 'octo', repo: 'app', state: 'invalid' })).rejects.toThrow();
+    await expect(rpcs.get('github.issues.list')!.invoke({ owner: '../bad', repo: 'app' })).rejects.toThrow(/Invalid GitHub owner/i);
+    await expect(rpcs.get('github.issues.list')!.invoke({ owner: 'fail', repo: 'repo' })).rejects.toThrow(/HTTP 422/);
+
+    await expect(rpcs.get('github.issues.create')!.invoke({ owner: 'octo', repo: 'app', title: '' })).rejects.toThrow();
+    await expect(rpcs.get('github.issues.create')!.invoke({ owner: 'octo', repo: '../bad', title: 'Hi' })).rejects.toThrow(/Invalid GitHub repo/i);
+    await expect(rpcs.get('github.issues.create')!.invoke({ owner: 'fail', repo: 'repo', title: 'Hi' })).rejects.toThrow(/HTTP 422/);
+
+    await expect(rpcs.get('github.pr.comment')!.invoke({ owner: 'octo', repo: 'app', number: 0, body: 'hi' })).rejects.toThrow();
+    await expect(rpcs.get('github.pr.comment')!.invoke({ owner: 'octo', repo: 'app', number: 42, body: '' })).rejects.toThrow();
+    await expect(rpcs.get('github.pr.comment')!.invoke({ owner: 'fail', repo: 'repo', number: 42, body: 'hi' })).rejects.toThrow(/HTTP 422/);
+
+    await expect(
+      rpcs.get('github.pr.review')!.invoke({ owner: 'octo', repo: 'app', number: -1, body: 'nope', event: 'COMMENT' }),
+    ).rejects.toThrow();
+    await expect(
+      rpcs.get('github.pr.review')!.invoke({ owner: 'octo', repo: 'app', number: 42, body: 'nope', event: 'MERGE' }),
+    ).rejects.toThrow();
+    await expect(
+      rpcs.get('github.pr.review')!.invoke({ owner: 'fail', repo: 'repo', number: 42, body: 'nope', event: 'COMMENT' }),
+    ).rejects.toThrow(/HTTP 422/);
+  });
+
+  test('github.push RPC validates schema, workspace, remote, branch, and blocks unsafe local/non-HTTPS remotes', async () => {
+    const bare = mkdtempSync(join(tmpdir(), 'gv-gh-rpc-bare-'));
+    const work = mkdtempSync(join(tmpdir(), 'gv-gh-rpc-work-'));
+    try {
+      await runContained(['git', 'init', '--bare', bare], { cwd: bare, workspaceRoot: bare });
+      await runContained(['git', 'init', '-b', 'main'], { cwd: work, workspaceRoot: work });
+      await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: work, workspaceRoot: work });
+      await runContained(['git', 'config', 'user.name', 'Test'], { cwd: work, workspaceRoot: work });
+      await runContained(['git', 'remote', 'add', 'origin', bare], { cwd: work, workspaceRoot: work });
+      writeFileSync(join(work, 'readme.md'), 'hello\n', 'utf8');
+
+      const svc = new GitHubForgeService({ token: 'gh-push-rpc-test-token' });
+      const rpcs = mountForgeGitHubModule(svc);
+
+      const committed = (await rpcs.get('github.commit')!.invoke({
+        cwd: work,
+        message: 'commit via RPC',
+      })) as { sha: string };
+      expect(committed.sha).toMatch(/^[0-9a-f]{40}$/i);
+
+      // Schema validation
+      await expect(rpcs.get('github.push')!.invoke({ cwd: '' })).rejects.toThrow();
+      await expect(rpcs.get('github.push')!.invoke({ cwd: work, remote: '' })).rejects.toThrow();
+
+      // Workspace root & safety validation
+      await expect(rpcs.get('github.push')!.invoke({ cwd: '/etc', remote: 'origin', branch: 'main' })).rejects.toThrow(
+        /Refused to use system root/i,
+      );
+      await expect(rpcs.get('github.push')!.invoke({ cwd: work, remote: 'origin', branch: 'main' })).rejects.toThrow(
+        /Refused unsafe git remote protocol/i,
+      );
+      await expect(rpcs.get('github.push')!.invoke({ cwd: work, remote: 'nonexistent', branch: 'main' })).rejects.toThrow(
+        /Unknown git remote/i,
+      );
+      await expect(rpcs.get('github.push')!.invoke({ cwd: work, remote: 'ext::sh', branch: 'main' })).rejects.toThrow(
+        /Invalid git remote name/i,
+      );
+      await expect(rpcs.get('github.push')!.invoke({ cwd: work, remote: 'origin', branch: '+main' })).rejects.toThrow(
+        /Invalid git branch name/i,
+      );
+      await expect(rpcs.get('github.push')!.invoke({ cwd: work, remote: 'origin', branch: 'main:other' })).rejects.toThrow(
+        /Invalid git branch name/i,
+      );
+    } finally {
+      rmSync(bare, { recursive: true, force: true });
+      rmSync(work, { recursive: true, force: true });
     }
   });
 });

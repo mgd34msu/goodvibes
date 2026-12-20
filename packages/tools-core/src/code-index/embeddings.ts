@@ -7,6 +7,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { CODE_VECTOR_DIMS, normalizeVector } from './sqlite-vec-loader.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Shared 384-dim embedding provider registry with deterministic hashed fallback and HTTP batch
@@ -292,7 +293,7 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): E
               signal?.removeEventListener('abort', onWaitAbort);
               resolveWait();
             }, retryAfterMs);
-            (wt as unknown as { unref?: () => void }).unref?.();
+            unrefTimer(wt);
             signal?.addEventListener('abort', onWaitAbort, { once: true });
           });
           if (signal?.aborted) throw new Error('Embedding request aborted');

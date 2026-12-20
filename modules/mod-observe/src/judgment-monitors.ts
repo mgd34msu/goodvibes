@@ -22,6 +22,7 @@ import {
   type StatisticalDriftReport,
   type SweepPoint,
 } from '@goodvibes/judgment';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export interface LoggedReading {
   readonly id: string;
@@ -923,7 +924,7 @@ export class JudgmentVolumeMonitor {
     this.timer = setInterval(() => {
       this.check();
     }, this.settings.intervalMs);
-    (this.timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.timer);
   }
 
   stop(): void {

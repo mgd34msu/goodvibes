@@ -13,6 +13,7 @@ import {
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
+import { unrefTimer } from '@goodvibes/contracts';
 
 function formatSafeOAuthError(json: Record<string, unknown>): string {
   const errCode = typeof json['error'] === 'string' ? json['error'].trim() : '';
@@ -887,7 +888,7 @@ async function withExclusiveFileLock<T>(lockPath: string, fn: () => Promise<T>):
       }
       await new Promise<void>((resolve) => {
         const t = setTimeout(resolve, backoffMs);
-        (t as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(t);
       });
       backoffMs = Math.min(200, backoffMs * 2);
     }

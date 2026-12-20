@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, MOD_MEMORIES_DDL, unrefTimer } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -344,15 +344,7 @@ export class MemoryStore {
     this.provider = options?.embeddingProvider ?? HASHED_EMBEDDING_PROVIDER;
     this.getExtraSecrets = options?.getExtraSecrets;
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_memories (
-        id TEXT PRIMARY KEY,
-        scope TEXT NOT NULL,
-        scope_id TEXT,
-        title TEXT NOT NULL,
-        content TEXT NOT NULL,
-        tags_json TEXT NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
+      ${MOD_MEMORIES_DDL}
       CREATE TABLE IF NOT EXISTS mod_memory_consolidation_runs (
         id TEXT PRIMARY KEY,
         created_at INTEGER NOT NULL,
@@ -1173,7 +1165,7 @@ export class MemoryStore {
       };
       opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
       const timer = setTimeout(() => controller.abort(new Error('Memory rerank timed out')), 8_000);
-      (timer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timer);
       try {
         const extraSecrets = this.getExtraSecrets?.();
         const reranked = await memorySearchRerankBattery.rerank(
@@ -1368,7 +1360,7 @@ export class MemoryStore {
       };
       opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
       const timer = setTimeout(() => controller.abort(new Error('Memory review priority timed out')), Math.min(8_000, remainingMs));
-      (timer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timer);
       try {
         const extraSecrets = this.getExtraSecrets?.();
         const run = await memoryReviewPriorityBattery.run(
@@ -1666,7 +1658,7 @@ export class MemoryStore {
             () => controller.abort(new Error('Memory consolidation judgment timed out')),
             Math.min(10_000, remainingMs),
           );
-          (timer as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(timer);
           try {
             const extraSecrets = this.getExtraSecrets?.();
             const safeItemTitle = redactLocalText(item.title, extraSecrets);
@@ -2310,7 +2302,7 @@ export function createMemoryModule(
           const onDisposeAbort = (): void => controller.abort(activeDisposeController.signal.reason ?? new Error('Memory module disposed'));
           activeDisposeController.signal.addEventListener('abort', onDisposeAbort, { once: true });
           const timer = setTimeout(() => controller.abort(new Error('Memory curation timed out')), 15_000);
-          (timer as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(timer);
           try {
             const [scoreRun, classRun] = await Promise.all([
               curatorScoreBattery.run(port, { text: safe }, { site: 'mod-memory.curate', signal: controller.signal }),

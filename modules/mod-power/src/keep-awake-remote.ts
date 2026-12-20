@@ -12,6 +12,7 @@ import type {
   PowerSourceKind,
   PowerTimerApi,
 } from './types.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /** Hard maximum TTL for any keep-awake lease: 24 hours. */
 export const MAX_LEASE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -300,7 +301,7 @@ export class KeepAwakeLeaseStore {
         this.rearmExpiryTimer();
       }
     }, safeDelayMs);
-    (this.expiryTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.expiryTimer);
   }
 }
 

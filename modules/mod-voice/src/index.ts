@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
@@ -765,7 +765,7 @@ export class VoiceService {
             void current.cancel().catch(() => {});
           }
         }, ABANDONED_CAPTURE_GRACE_MS);
-        (timer as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(timer);
         this.abandonedCaptureTimers.set(captureId, timer);
       },
     };

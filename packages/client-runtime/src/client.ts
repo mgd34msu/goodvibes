@@ -1,0 +1,1175 @@
+import type {
+  EventEnvelope,
+  SessionDetailSnapshot,
+  WsClientFrame,
+  WsServerFrame,
+} from '@goodvibes/contracts';
+import { unrefTimer } from '@goodvibes/contracts';
+import {
+  adoptConnectedSse,
+  connectSse,
+  dialSseRoute,
+  scheduleSseReconnect,
+} from './client-sse.ts';
+import {
+  adoptConnectedWebSocket,
+  attachRelayTunnel,
+  cleanupActiveTransport,
+  connectOrderedRoutes,
+  dialWsRoute,
+  hasLiveTransportForReconnectGuard,
+  openSocket,
+  resolvePendingPongWaiters,
+  resolveRelayDialOptions,
+  scheduleMultiRouteReconnect,
+  scheduleReconnectAfterFailure,
+} from './client-transport.ts';
+import {
+  DefaultRelayTunnelDialer,
+  type ClientRelayOptions,
+  type RelayTunnelConnection,
+} from './relay-client.ts';
+import {
+  DEFAULT_RESUME_REPLACEMENT_AFTER_MS,
+  DEFAULT_ROUTE_ENVIRONMENT,
+  MultiRouteSelector,
+  computeRouteEndpointIdentityKeys,
+  deriveHttpBaseUrl,
+  getRouteEndpointIdentityKey,
+  getRouteKey,
+  inferRouteKindFromUrl,
+  normalizeEndpointUrlForMatch,
+  type CandidateDialer,
+  type ClientRoute,
+  type ResumeProbeResult,
+} from './routes.ts';
+import {
+  GoodVibesRpcError,
+  parseStructuredRpcError,
+  serializeStepUpAssertion,
+  type GoodVibesRpcCallOptions,
+} from './rpc-error.ts';
+import {
+  applyEnvelope,
+  applySessionDetail,
+  applyShellSnapshot,
+  createInitialClientState,
+  getOwn,
+  type ClientRuntimeState,
+} from './state-reducer.ts';
+import {
+  DEFAULT_STREAM_BUDGET_WINDOW_MS,
+  StreamBudgetTracker,
+  type StreamBudgetSnapshot,
+} from './wire-compact.ts';
+import {
+  areRoutesEquivalent,
+  buildRelativeSsePath,
+  detachRelayTunnel,
+  encodeOutboundWsFrames,
+  type ActiveClientTransport,
+  type ClientTransportContext,
+  type EventListener,
+  type GoodVibesClientOptions,
+  type GoodVibesResumeOptions,
+  type PendingChunkStream,
+  type PendingRpc,
+  type StateListener,
+} from './ws-framing.ts';
+
+/**
+ * Single shared WebSocket (+ SSE fallback) cursor-resumable projection client used by
+ * WebUI (`apps/web`), Tauri Desktop (`apps/desktop`), and CLI/TUI (`apps/cli`).
+ */
+export class GoodVibesClient {
+  private readonly listeners = new Set<StateListener>();
+  private readonly eventListeners = new Set<EventListener>();
+  private readonly pendingRpc = new Map<string, PendingRpc>();
+  private readonly pendingPongWaiters = new Set<(alive: boolean) => void>();
+  private readonly chunkState: PendingChunkStream = { id: undefined, parts: [], chars: 0 };
+  private readonly environmentId: string;
+  private readonly streamBudget: StreamBudgetTracker;
+  private authToken: string | undefined;
+  private boundEndpointKeys: ReadonlySet<string> | null = null;
+  private reqCounter = 1;
+  private pendingGapReset = false;
+  private readonly deliveredDeltaLen = new Map<string, number>();
+  private readonly deliveredThinkingLen = new Map<string, number>();
+  private readonly transport: ClientTransportContext;
+
+  constructor(private readonly options: GoodVibesClientOptions) {
+    this.environmentId = options.environmentId ?? DEFAULT_ROUTE_ENVIRONMENT;
+    this.authToken = options.token;
+    this.streamBudget = new StreamBudgetTracker({
+      ...options.streamBudget,
+      windowMs: options.streamBudget?.manualAck
+        ? 0
+        : (options.streamBudget?.windowMs ?? DEFAULT_STREAM_BUDGET_WINDOW_MS),
+    });
+    const routeSelector = options.routeSelector ?? new MultiRouteSelector();
+    if (options.routes && options.routes.length > 0) {
+      routeSelector.setRoutes(options.routes, this.environmentId);
+    } else if (routeSelector.getRoutes(this.environmentId).length === 0) {
+      if (options.wsUrl) {
+        routeSelector.setRoutes(
+          [{
+            id: 'default',
+            kind: inferRouteKindFromUrl(options.wsUrl),
+            url: options.wsUrl,
+            ...(options.httpBaseUrl ? { httpBaseUrl: options.httpBaseUrl } : {}),
+            primary: true,
+          }],
+          this.environmentId,
+        );
+      } else if (options.relay?.relayUrl) {
+        routeSelector.setRoutes(
+          [{
+            id: 'relay',
+            kind: 'relay',
+            url: options.relay.relayUrl,
+            primary: true,
+          }],
+          this.environmentId,
+        );
+      }
+    }
+    const relayOptions: ClientRelayOptions | undefined = options.relay;
+    const initialRoutes = routeSelector.getRoutes(this.environmentId);
+    if (initialRoutes.length > 0) {
+      this.boundEndpointKeys = new Set(computeRouteEndpointIdentityKeys(initialRoutes, relayOptions));
+    } else if (options.httpBaseUrl) {
+      const normHttp = normalizeEndpointUrlForMatch(deriveHttpBaseUrl('', options.httpBaseUrl));
+      this.boundEndpointKeys = normHttp ? new Set([`direct:\0${normHttp}`]) : new Set();
+    }
+    const activeRoute = routeSelector.selectBestRoute({
+      environmentId: this.environmentId,
+      allowCooldownFallback: true,
+    });
+    const activeTransport: ActiveClientTransport = activeRoute?.kind === 'relay'
+      ? 'relay'
+      : (options.transport === 'sse' ? 'sse' : 'ws');
+
+    this.transport = {
+      options,
+      environmentId: this.environmentId,
+      pendingRpc: this.pendingRpc,
+      pendingPongWaiters: this.pendingPongWaiters,
+      chunkState: this.chunkState,
+      state: createInitialClientState(),
+      routeSelector,
+      relayOptions,
+      disposed: false,
+      activeRoute,
+      ws: null,
+      relayTunnel: null,
+      relayCloseUnsub: null,
+      sseAbort: null,
+      activeRaceAbort: null,
+      activeTransport,
+      connectGen: 0,
+      closed: false,
+      hasOpenedWsOnce: false,
+      reconnectAttempt: 0,
+      reconnectTimer: null,
+      heartbeatTimer: null,
+      lastPongAt: 0,
+      snapshotResyncInFlight: false,
+      openResolve: null,
+      openReject: null,
+      setState: (next) => this.setState(next),
+      isRouteAllowedForCredentials: (route) => this.isRouteAllowedForCredentials(route),
+      getTokenForRoute: (route) => this.getTokenForRoute(route),
+      resolveCurrentWsUrl: () => this.resolveCurrentWsUrl(),
+      resolveCurrentHttpBaseUrl: () => this.resolveCurrentHttpBaseUrl(),
+      hasMultiRouteOrRelay: () => this.hasMultiRouteOrRelay(),
+      handleFrame: (frame, rawByteLength) => this.handleFrame(frame, rawByteLength),
+      sendFrame: (frame) => this.sendFrame(frame),
+      triggerSnapshotResync: () => this.triggerSnapshotResync(),
+      scheduleMultiRouteReconnect: () => scheduleMultiRouteReconnect(this.transport),
+    };
+  }
+
+  getState(): ClientRuntimeState {
+    return this.transport.state;
+  }
+
+  get isClosed(): boolean {
+    return this.transport.closed;
+  }
+
+  get isDisposed(): boolean {
+    return this.transport.disposed;
+  }
+
+  getActiveTransport(): ActiveClientTransport {
+    return this.transport.activeTransport;
+  }
+
+  getActiveRoute(): ClientRoute | null {
+    return this.transport.activeRoute;
+  }
+
+  getRouteSelector(): MultiRouteSelector {
+    return this.transport.routeSelector;
+  }
+
+  getRelayTunnel(): RelayTunnelConnection | null {
+    return this.transport.relayTunnel;
+  }
+
+  /** Return the active in-memory bearer token configured on this client, if allowed for the active route. */
+  getAuthToken(): string | undefined {
+    const token = this.getTokenForRoute(this.transport.activeRoute)?.trim();
+    return token ? token : undefined;
+  }
+
+  private isRouteAllowedForCredentials(route: ClientRoute | null): boolean {
+    if (this.transport.disposed) return false;
+    if (this.boundEndpointKeys === null) return true;
+    if (route !== null) {
+      const key = getRouteEndpointIdentityKey(route, this.transport.relayOptions);
+      return key !== null && this.boundEndpointKeys.has(key);
+    }
+    const base = this.resolveCurrentHttpBaseUrl();
+    const normHttp = normalizeEndpointUrlForMatch(base);
+    return normHttp.length > 0 && this.boundEndpointKeys.has(`direct:\0${normHttp}`);
+  }
+
+  private getTokenForRoute(route: ClientRoute | null): string | undefined {
+    if (!this.authToken || this.transport.disposed) return undefined;
+    return this.isRouteAllowedForCredentials(route) ? this.authToken : undefined;
+  }
+
+  getStreamBudgetSnapshot(): StreamBudgetSnapshot {
+    return this.streamBudget.snapshot();
+  }
+
+  ackStreamEvents(count = 1): { readonly items: number; readonly bytes: number } {
+    return this.streamBudget.ack(count);
+  }
+
+  setRoutes(routes: readonly ClientRoute[], opts?: { readonly reconnect?: boolean | undefined }): void {
+    const t = this.transport;
+    if (t.disposed) {
+      throw new Error('GoodVibesClient is disposed');
+    }
+    if (routes.length > 0 && (this.authToken !== undefined || t.relayOptions !== undefined)) {
+      const nextKeys = computeRouteEndpointIdentityKeys(routes, t.relayOptions);
+      if (this.boundEndpointKeys === null) {
+        if (nextKeys.length === routes.length) {
+          this.boundEndpointKeys = new Set(nextKeys);
+        } else {
+          this.authToken = undefined;
+          t.relayOptions = undefined;
+          this.boundEndpointKeys = null;
+        }
+      } else if (nextKeys.length !== routes.length || nextKeys.some((k) => !this.boundEndpointKeys!.has(k))) {
+        // Fail closed against cross-host bearer token / relay credential exfiltration:
+        // switching to any unbound endpoint immediately clears credentials and tears down active transports.
+        this.authToken = undefined;
+        t.relayOptions = undefined;
+        this.boundEndpointKeys = null;
+        cleanupActiveTransport(t, 'Credentials cleared due to endpoint change');
+        this.setState({ ...t.state, connection: 'disconnected' });
+      }
+    }
+    t.routeSelector.setRoutes(routes, this.environmentId);
+    const currentRoutes = t.routeSelector.getRoutes(this.environmentId);
+    const prevActive = t.activeRoute;
+    const matchingUpdated = prevActive
+      ? currentRoutes.find(
+          (r) =>
+            getRouteKey(r) === getRouteKey(prevActive)
+            && r.url === prevActive.url
+            && r.kind === prevActive.kind,
+        )
+      : undefined;
+
+    if (t.state.connection === 'disconnected' || !matchingUpdated) {
+      t.activeRoute = t.routeSelector.selectBestRoute({
+        environmentId: this.environmentId,
+        allowCooldownFallback: true,
+      });
+    } else {
+      t.activeRoute = matchingUpdated;
+    }
+
+    const hasLiveTransport =
+      (t.ws !== null && t.ws.readyState === WebSocket.OPEN)
+      || (t.relayTunnel !== null && t.relayTunnel.isConnected)
+      || t.sseAbort !== null;
+    if (t.state.connection === 'disconnected' || !hasLiveTransport) {
+      t.activeTransport = t.activeRoute?.kind === 'relay'
+        ? 'relay'
+        : (this.options.transport === 'sse' ? 'sse' : 'ws');
+    }
+
+    if (
+      opts?.reconnect
+      && !areRoutesEquivalent(prevActive, t.activeRoute)
+      && t.state.connection !== 'disconnected'
+      && !t.closed
+    ) {
+      const reconnectAttempt = this.connect();
+      const attemptGen = t.connectGen;
+      void reconnectAttempt.catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        scheduleReconnectAfterFailure(t, attemptGen, msg);
+      });
+    }
+  }
+
+  subscribeState(fn: StateListener): () => void {
+    this.listeners.add(fn);
+    return () => { this.listeners.delete(fn); };
+  }
+
+  subscribeEvents(fn: EventListener): () => void {
+    this.eventListeners.add(fn);
+    return () => { this.eventListeners.delete(fn); };
+  }
+
+  private setState(next: ClientRuntimeState): void {
+    this.transport.state = next;
+    for (const fn of this.listeners) fn(next);
+  }
+
+  private resolveCurrentWsUrl(): string {
+    return this.transport.activeRoute?.url ?? this.options.wsUrl ?? '';
+  }
+
+  private resolveCurrentHttpBaseUrl(): string {
+    // Fail closed: NEVER derive a direct HTTP base URL from an untrusted relay server's WebSocket URL
+    // or fall back to single-route `options.httpBaseUrl` when on a relay route or an alternate route.
+    if (this.transport.activeRoute?.kind === 'relay' || this.transport.activeTransport === 'relay') {
+      return '';
+    }
+    if (this.transport.activeRoute) {
+      return deriveHttpBaseUrl(this.transport.activeRoute.url, this.transport.activeRoute.httpBaseUrl);
+    }
+    const wsUrl = this.options.wsUrl ?? '';
+    const override = this.options.httpBaseUrl;
+    if (!wsUrl && override) return deriveHttpBaseUrl('', override);
+    return deriveHttpBaseUrl(wsUrl, override);
+  }
+
+  private hasMultiRouteOrRelay(): boolean {
+    const routes = this.transport.routeSelector.getRoutes(this.environmentId);
+    if (routes.length > 1) return true;
+    return routes[0]?.kind === 'relay';
+  }
+
+  async connect(): Promise<void> {
+    const t = this.transport;
+    if (t.disposed) {
+      throw new Error('GoodVibesClient is disposed');
+    }
+    cleanupActiveTransport(t, 'Superseded by a new connect() call', 'WebSocket reconnecting');
+    t.closed = false;
+
+    if (this.hasMultiRouteOrRelay()) {
+      return connectOrderedRoutes(t);
+    }
+
+    const bestSingleRoute = t.routeSelector.selectBestRoute({
+      environmentId: this.environmentId,
+      allowCooldownFallback: true,
+    });
+    if (bestSingleRoute) {
+      t.activeRoute = bestSingleRoute;
+    }
+
+    const mode = this.options.transport ?? 'ws';
+    if (mode === 'sse') {
+      t.activeTransport = 'sse';
+      return connectSse(t);
+    }
+    t.activeTransport = 'ws';
+    return new Promise<void>((resolve, reject) => {
+      t.openResolve = resolve;
+      t.openReject = reject;
+      openSocket(t);
+    });
+  }
+
+  private deduplicateDeltaForSubscribers(envelope: EventEnvelope): EventEnvelope | null {
+    const ev = envelope.event;
+    if (ev.type === 'turn.started') {
+      this.deliveredDeltaLen.set(ev.assistantMessageId, 0);
+      this.deliveredThinkingLen.set(ev.assistantMessageId, 0);
+      return envelope;
+    }
+    if (ev.type === 'turn.completed' || ev.type === 'turn.cancelled' || ev.type === 'turn.failed') {
+      this.deliveredDeltaLen.delete(ev.assistantMessageId);
+      this.deliveredThinkingLen.delete(ev.assistantMessageId);
+      return envelope;
+    }
+    if (ev.type === 'turn.delta' || ev.type === 'turn.thinking_delta') {
+      const tracker = ev.type === 'turn.delta' ? this.deliveredDeltaLen : this.deliveredThinkingLen;
+      const delivered = tracker.get(ev.assistantMessageId) ?? 0;
+      const offset = ev.offset;
+      if (offset === undefined || typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
+        tracker.set(ev.assistantMessageId, delivered + ev.delta.length);
+        return envelope;
+      }
+      const end = offset + ev.delta.length;
+      if (end <= delivered) return null;
+      if (offset < delivered) {
+        const unseen = ev.delta.slice(delivered - offset);
+        tracker.set(ev.assistantMessageId, end);
+        return { ...envelope, event: { ...ev, delta: unseen, offset: delivered } };
+      }
+      if (offset > delivered) {
+        if (envelope.seq === 0) return null;
+        // Durable delta with offset gap: align with mergeDeltaText(), which appends `delta`
+        // onto `existing` so the resulting length is `delivered + ev.delta.length`.
+        tracker.set(ev.assistantMessageId, delivered + ev.delta.length);
+        return { ...envelope, event: { ...ev, offset: delivered } };
+      }
+      tracker.set(ev.assistantMessageId, end);
+      return envelope;
+    }
+    return envelope;
+  }
+
+  private triggerSnapshotResync(): void {
+    const t = this.transport;
+    this.pendingGapReset = true;
+    this.deliveredDeltaLen.clear();
+    this.deliveredThinkingLen.clear();
+    if (t.state.cursor !== 0) {
+      this.setState({ ...t.state, cursor: 0 });
+    }
+    if (t.snapshotResyncInFlight) {
+      return;
+    }
+    if (t.ws && t.ws.readyState === WebSocket.OPEN) {
+      t.snapshotResyncInFlight = true;
+      try {
+        this.sendFrame({
+          kind: 'subscribe',
+          ...(this.options.sessionId ? { sessionId: this.options.sessionId } : {}),
+          ...(this.options.domains && this.options.domains.length > 0 ? { domains: [...this.options.domains] } : {}),
+          sinceSeq: 0,
+        });
+      } catch {
+        t.snapshotResyncInFlight = false;
+        // Socket close handler will drive reconnect
+      }
+      return;
+    }
+    if (t.sseAbort) {
+      t.snapshotResyncInFlight = true;
+      const prev = t.sseAbort;
+      t.sseAbort = null;
+      try { prev.abort(); } catch { /* ignore */ }
+      if (t.closed) {
+        t.snapshotResyncInFlight = false;
+        return;
+      }
+      if (this.options.reconnect === false) {
+        t.snapshotResyncInFlight = false;
+        if (t.activeTransport === 'relay') {
+          detachRelayTunnel(t, 'sse-resync-aborted');
+        }
+        this.setState({ ...t.state, connection: 'disconnected' });
+        return;
+      }
+      if (t.activeTransport === 'relay' && t.relayTunnel?.isConnected) {
+        const tunnel = t.relayTunnel;
+        const expectedGen = t.connectGen;
+        void connectSse(t, {
+          fetchFn: (input, init) => tunnel.fetch(input, init),
+          transportLabel: 'relay',
+          sseUrl: buildRelativeSsePath(this.options, t.state.cursor),
+        }).catch(() => {
+          if (t.closed || t.connectGen !== expectedGen) return;
+          t.snapshotResyncInFlight = false;
+          if (t.relayTunnel === tunnel) {
+            detachRelayTunnel(t, 'sse-resync-failed');
+          }
+          scheduleMultiRouteReconnect(t);
+        });
+      } else if (t.activeTransport === 'relay' || this.hasMultiRouteOrRelay()) {
+        t.snapshotResyncInFlight = false;
+        detachRelayTunnel(t, 'sse-resync-reconnect');
+        scheduleMultiRouteReconnect(t);
+      } else {
+        t.snapshotResyncInFlight = false;
+        scheduleSseReconnect(t);
+      }
+    }
+  }
+
+  private triggerStreamBudgetResync(snapshot: StreamBudgetSnapshot): void {
+    this.pendingGapReset = true;
+    this.deliveredDeltaLen.clear();
+    this.deliveredThinkingLen.clear();
+    this.setState({ ...this.transport.state, cursor: 0 });
+    try {
+      this.options.onStreamOverflow?.(snapshot);
+    } catch {
+      // Ignore observer errors
+    }
+    this.triggerSnapshotResync();
+  }
+
+  private handleFrame(frame: WsServerFrame, rawByteLength?: number): void {
+    const t = this.transport;
+    switch (frame.kind) {
+      case 'snapshot': {
+        const clearCaches = this.pendingGapReset;
+        this.pendingGapReset = false;
+        t.snapshotResyncInFlight = false;
+        this.streamBudget.reset();
+        this.deliveredDeltaLen.clear();
+        this.deliveredThinkingLen.clear();
+        this.setState(applyShellSnapshot(t.state, frame.snapshot, clearCaches));
+        break;
+      }
+      case 'event': {
+        if (
+          !frame.envelope
+          || !frame.envelope.event
+          || typeof (frame.envelope.event as { type?: unknown }).type !== 'string'
+          || typeof frame.envelope.seq !== 'number'
+          || !Number.isSafeInteger(frame.envelope.seq)
+          || frame.envelope.seq < 0
+        ) {
+          break;
+        }
+        if (this.pendingGapReset) {
+          // A prior `gap` frame has not been followed by a full `snapshot` yet; do not apply
+          // out-of-order live events or advance `cursor` past 0 — force a clean snapshot resync.
+          this.triggerSnapshotResync();
+          break;
+        }
+        const budgetRes = this.streamBudget.push(frame.envelope, rawByteLength);
+        if (!budgetRes.accepted) {
+          if (budgetRes.trippedNow) {
+            this.triggerStreamBudgetResync(this.streamBudget.snapshot());
+          }
+          break;
+        }
+        const isDuplicateDurable = frame.envelope.seq > 0 && frame.envelope.seq <= t.state.cursor;
+        const ev = frame.envelope.event;
+        const prevMessages = ev.type === 'session.deleted' || ev.type === 'session.rewound'
+          ? getOwn(t.state.messagesBySession, ev.sessionId)
+          : undefined;
+        const nextState = applyEnvelope(t.state, frame.envelope);
+        if (nextState !== t.state) {
+          this.setState(nextState);
+        }
+        if (!isDuplicateDurable && prevMessages && prevMessages.length > 0 && (ev.type === 'session.deleted' || ev.type === 'session.rewound')) {
+          const remainingIds = new Set((getOwn(nextState.messagesBySession, ev.sessionId) ?? []).map((m) => m.id));
+          for (const msg of prevMessages) {
+            if (!remainingIds.has(msg.id)) {
+              this.deliveredDeltaLen.delete(msg.id);
+              this.deliveredThinkingLen.delete(msg.id);
+            }
+          }
+        }
+        if (!isDuplicateDurable) {
+          const emitEnv = this.deduplicateDeltaForSubscribers(frame.envelope);
+          if (emitEnv) {
+            if (this.options.onEvent) {
+              try { this.options.onEvent(emitEnv); } catch { /* isolate observer errors */ }
+            }
+            for (const fn of [...this.eventListeners]) {
+              try { fn(emitEnv); } catch { /* isolate observer errors */ }
+            }
+          }
+        }
+        break;
+      }
+      case 'gap':
+        this.pendingGapReset = true;
+        this.deliveredDeltaLen.clear();
+        this.deliveredThinkingLen.clear();
+        this.setState({ ...t.state, cursor: 0 });
+        break;
+      case 'rpc.response': {
+        const p = this.pendingRpc.get(frame.requestId);
+        if (p) {
+          this.pendingRpc.delete(frame.requestId);
+          if (frame.ok) p.resolve(frame.result);
+          else p.reject(parseStructuredRpcError(frame.error ? { error: frame.error } : undefined));
+        }
+        break;
+      }
+      case 'pong': {
+        t.lastPongAt = Date.now();
+        resolvePendingPongWaiters(t, true);
+        break;
+      }
+      case 'error':
+        this.setState({ ...t.state, lastError: `${frame.code}: ${frame.message}` });
+        break;
+    }
+  }
+
+  private sendFrame(frame: WsClientFrame): void {
+    const ws = this.transport.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      throw new Error('GoodVibes client is not connected');
+    }
+    const serialized = JSON.stringify(frame);
+    for (const part of encodeOutboundWsFrames(serialized)) {
+      ws.send(part);
+    }
+  }
+
+  async call<TResult = unknown>(
+    method: string,
+    params?: unknown,
+    idempotencyKeyOrOptions?: string | GoodVibesRpcCallOptions,
+    timeoutMs?: number,
+  ): Promise<TResult> {
+    const t = this.transport;
+    if (t.disposed) {
+      throw new Error('GoodVibesClient is disposed');
+    }
+    if (t.closed) {
+      throw new Error('Client is closed');
+    }
+    const callOptions: GoodVibesRpcCallOptions = typeof idempotencyKeyOrOptions === 'object' && idempotencyKeyOrOptions !== null
+      ? idempotencyKeyOrOptions
+      : {
+          ...(typeof idempotencyKeyOrOptions === 'string' ? { idempotencyKey: idempotencyKeyOrOptions } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        };
+    const idempotencyKey = callOptions.idempotencyKey;
+    const effectiveTimeout = callOptions.timeoutMs ?? timeoutMs ?? this.options.rpcTimeoutMs ?? 30_000;
+    const serializedStepUpAssertion = serializeStepUpAssertion(callOptions.stepUpAssertion);
+    const callerSignal = callOptions.signal;
+
+    if (callerSignal?.aborted) {
+      throw callerSignal.reason instanceof Error ? callerSignal.reason : new Error(`RPC "${method}" aborted`);
+    }
+
+    const hasLiveDirectWs = t.activeTransport === 'ws' && t.ws !== null && t.ws.readyState === WebSocket.OPEN;
+    const useRelayTransport = !hasLiveDirectWs && (
+      t.activeTransport === 'relay'
+      || (t.activeTransport !== 'sse' && t.activeRoute?.kind === 'relay' && t.ws === null)
+    );
+    if (t.activeTransport === 'sse' || useRelayTransport) {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      const routeToken = this.getTokenForRoute(t.activeRoute);
+      if (routeToken) headers['Authorization'] = `Bearer ${routeToken}`;
+      if (idempotencyKey) headers['X-Idempotency-Key'] = idempotencyKey;
+      if (serializedStepUpAssertion) headers['x-goodvibes-stepup-assertion'] = serializedStepUpAssertion;
+      const timeoutSig = effectiveTimeout > 0 ? AbortSignal.timeout(effectiveTimeout) : undefined;
+      const combinedSignal = callerSignal && timeoutSig
+        ? AbortSignal.any([callerSignal, timeoutSig])
+        : (callerSignal ?? timeoutSig);
+      const serializedBody = JSON.stringify({
+        method,
+        ...(params !== undefined ? { params } : {}),
+        ...(serializedStepUpAssertion !== undefined ? { stepUpAssertion: serializedStepUpAssertion } : {}),
+      });
+      let res: Response;
+      if (useRelayTransport) {
+        const tunnel = t.relayTunnel;
+        if (!tunnel || !tunnel.isConnected) {
+          throw new Error('GoodVibes relay tunnel is not connected');
+        }
+        res = await tunnel.fetch('/api/rpc', {
+          method: 'POST',
+          headers,
+          ...(combinedSignal ? { signal: combinedSignal } : {}),
+          body: serializedBody,
+        });
+      } else {
+        const fetchFn = this.options.fetchImpl ?? globalThis.fetch;
+        const base = this.resolveCurrentHttpBaseUrl();
+        if (!base) {
+          throw new Error('GoodVibes HTTP base URL is not configured');
+        }
+        res = await fetchFn(`${base}/api/rpc`, {
+          method: 'POST',
+          headers,
+          ...(typeof globalThis.window !== 'undefined' ? { credentials: 'include' as RequestCredentials } : {}),
+          ...(combinedSignal ? { signal: combinedSignal } : {}),
+          body: serializedBody,
+        });
+      }
+      const rawText = await res.text();
+      let body: Record<string, unknown> | null = null;
+      if (rawText.trim()) {
+        try {
+          const parsed = JSON.parse(rawText) as unknown;
+          body = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? (parsed as Record<string, unknown>)
+            : null;
+        } catch {
+          body = null;
+        }
+      }
+      if (!res.ok || body?.['ok'] === false) {
+        throw parseStructuredRpcError(body, res.status, rawText);
+      }
+      if (!body) {
+        throw new GoodVibesRpcError(`Invalid non-JSON RPC response (${res.status})`, { status: res.status });
+      }
+      return body['result'] as TResult;
+    }
+    const requestId = `req_${this.reqCounter++}`;
+    return new Promise<TResult>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const cleanup = (): void => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        callerSignal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = (): void => {
+        if (this.pendingRpc.delete(requestId)) {
+          cleanup();
+          reject(callerSignal?.reason instanceof Error ? callerSignal.reason : new Error(`RPC "${method}" aborted`));
+        }
+      };
+      callerSignal?.addEventListener('abort', onAbort, { once: true });
+      if (effectiveTimeout > 0) {
+        timer = setTimeout(() => {
+          if (this.pendingRpc.delete(requestId)) {
+            cleanup();
+            reject(new Error(`RPC "${method}" timed out after ${effectiveTimeout}ms`));
+          }
+        }, effectiveTimeout);
+        unrefTimer(timer);
+      }
+      this.pendingRpc.set(requestId, {
+        resolve: (v) => {
+          cleanup();
+          resolve(v as TResult);
+        },
+        reject: (err) => {
+          cleanup();
+          reject(err);
+        },
+      });
+      try {
+        this.sendFrame({
+          kind: 'rpc.request',
+          requestId,
+          method,
+          ...(params !== undefined ? { params } : {}),
+          ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+          ...(serializedStepUpAssertion !== undefined ? { stepUpAssertion: serializedStepUpAssertion } : {}),
+        });
+      } catch (err) {
+        cleanup();
+        this.pendingRpc.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async loadSessionDetail(sessionId: string): Promise<SessionDetailSnapshot> {
+    const t = this.transport;
+    const startGen = t.connectGen;
+    const detail = await this.call<SessionDetailSnapshot>('session.detail', { sessionId });
+    if (t.closed || t.connectGen !== startGen) {
+      return detail;
+    }
+    const nextState = applySessionDetail(t.state, detail);
+    if (nextState === t.state) {
+      return detail;
+    }
+    this.setState(nextState);
+    const mergedMessages = getOwn(nextState.messagesBySession, detail.session.id) ?? [];
+    for (const m of mergedMessages) {
+      if (m.deliveryState === 'streaming') {
+        this.deliveredDeltaLen.set(m.id, Math.max(this.deliveredDeltaLen.get(m.id) ?? 0, m.content.length));
+        const mergedThinking = getOwn(nextState.thinkingByMessage, m.id) ?? m.thinking;
+        if (mergedThinking) {
+          this.deliveredThinkingLen.set(m.id, Math.max(this.deliveredThinkingLen.get(m.id) ?? 0, mergedThinking.length));
+        }
+      }
+    }
+    return detail;
+  }
+
+  /**
+   * Wake/resume handler: probes the existing socket/tunnel and if it does not answer
+   * within `resumeReplacementAfterMs` (default 150ms), races healthy replacement routes
+   * in tier order and cancels losing attempts as soon as the first route wins.
+   */
+  async resume(opts?: GoodVibesResumeOptions): Promise<ClientRoute | null> {
+    const t = this.transport;
+    if (t.disposed) {
+      throw new Error('GoodVibesClient is disposed');
+    }
+    if (t.closed) {
+      throw new Error('Client is closed');
+    }
+    if (t.reconnectTimer) {
+      clearTimeout(t.reconnectTimer);
+      t.reconnectTimer = null;
+    }
+    // Increment connectGen BEFORE aborting any prior in-flight connectOrderedRoutes() race so
+    // stale reconnect `.catch()` handlers see `connectGen !== expectedGen` and never clobber state
+    // or schedule duplicate reconnect timers.
+    t.connectGen += 1;
+    const resumeGen = t.connectGen;
+    type LiveResumeHandle =
+      | { readonly kind: 'existing' }
+      | { readonly kind: 'ws'; readonly ws: WebSocket; readonly route: ClientRoute }
+      | { readonly kind: 'sse'; readonly response: Response; readonly abort: AbortController; readonly route: ClientRoute }
+      | { readonly kind: 'relay'; readonly tunnel: RelayTunnelConnection; readonly route: ClientRoute };
+
+    const disposeHandle = (conn: LiveResumeHandle, reason: string): void => {
+      if (conn.kind === 'ws') {
+        try { conn.ws.close(); } catch { /* ignore */ }
+      } else if (conn.kind === 'sse') {
+        conn.abort.abort();
+        void conn.response.body?.cancel().catch(() => {});
+      } else if (conn.kind === 'relay') {
+        conn.tunnel.close(reason);
+      }
+    };
+
+    const existingProbe = (signal: AbortSignal): Promise<ResumeProbeResult<LiveResumeHandle>> => {
+      if (signal.aborted || t.closed || t.disposed || t.connectGen !== resumeGen) {
+        return Promise.resolve({ ok: false });
+      }
+      if (t.activeTransport === 'relay' && t.relayTunnel?.isConnected && t.sseAbort !== null) {
+        const tunnel = t.relayTunnel;
+        return new Promise<ResumeProbeResult<LiveResumeHandle>>((resolve) => {
+          let done = false;
+          const finish = (result: ResumeProbeResult<LiveResumeHandle>): void => {
+            if (done) return;
+            done = true;
+            signal.removeEventListener('abort', onAbort);
+            resolve(result);
+          };
+          const onAbort = (): void => finish({ ok: false });
+          signal.addEventListener('abort', onAbort, { once: true });
+          void tunnel.ping().then(
+            () => {
+              finish(signal.aborted || t.closed || t.disposed || t.connectGen !== resumeGen
+                ? { ok: false }
+                : { ok: true, connection: { kind: 'existing' } });
+            },
+            () => {
+              finish({ ok: false });
+            },
+          );
+        });
+      }
+      if (t.ws && t.ws.readyState === WebSocket.OPEN) {
+        return new Promise<ResumeProbeResult<LiveResumeHandle>>((resolve) => {
+          const onPong = (alive: boolean): void => {
+            signal.removeEventListener('abort', onAbort);
+            resolve(!alive || signal.aborted || t.closed || t.connectGen !== resumeGen
+              ? { ok: false }
+              : { ok: true, connection: { kind: 'existing' } });
+          };
+          const onAbort = (): void => {
+            this.pendingPongWaiters.delete(onPong);
+            resolve({ ok: false });
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+          this.pendingPongWaiters.add(onPong);
+          try {
+            this.sendFrame({ kind: 'ping', ts: Date.now() });
+          } catch {
+            this.pendingPongWaiters.delete(onPong);
+            signal.removeEventListener('abort', onAbort);
+            resolve({ ok: false });
+          }
+        });
+      }
+      if (t.activeTransport === 'sse' && t.sseAbort !== null && !t.sseAbort.signal.aborted) {
+        const base = this.resolveCurrentHttpBaseUrl();
+        if (!base) return Promise.resolve({ ok: false });
+        const fetchFn = this.options.fetchImpl ?? globalThis.fetch;
+        const activeSseAbort = t.sseAbort;
+        return fetchFn(`${base}/health`, {
+          method: 'GET',
+          ...(typeof globalThis.window !== 'undefined' ? { credentials: 'include' as RequestCredentials } : {}),
+          signal,
+        }).then(
+          async (res) => {
+            await res.body?.cancel().catch(() => {});
+            if (
+              signal.aborted
+              || t.closed
+              || t.disposed
+              || t.connectGen !== resumeGen
+              || t.sseAbort !== activeSseAbort
+              || activeSseAbort.signal.aborted
+            ) {
+              return { ok: false };
+            }
+            return res.ok ? { ok: true, connection: { kind: 'existing' as const } } : { ok: false };
+          },
+          () => ({ ok: false }),
+        );
+      }
+      return Promise.resolve({ ok: false });
+    };
+
+    let candidates = t.routeSelector.listOrderedCandidates({
+      environmentId: this.environmentId,
+      includeInCooldown: false,
+    });
+    if (candidates.length === 0) {
+      candidates = t.routeSelector.listOrderedCandidates({
+        environmentId: this.environmentId,
+        includeInCooldown: true,
+      });
+    }
+
+    const dialers: CandidateDialer<LiveResumeHandle>[] = candidates.map((route) => ({
+      route,
+      dial: async (signal: AbortSignal): Promise<LiveResumeHandle> => {
+        if (signal.aborted) throw new Error('Aborted');
+        if (route.kind === 'relay') {
+          const dialOpts = resolveRelayDialOptions(t, route);
+          const dialer = t.relayOptions?.dialer ?? new DefaultRelayTunnelDialer();
+          const tunnel = await dialer.dial(dialOpts, signal);
+          return { kind: 'relay', tunnel, route };
+        }
+        if (this.options.transport === 'sse') {
+          const sse = await dialSseRoute(t, route, signal);
+          return { kind: 'sse', response: sse.response, abort: sse.abort, route };
+        }
+        if (this.options.transport === 'auto') {
+          try {
+            const ws = await dialWsRoute(t, route, signal);
+            return { kind: 'ws', ws, route };
+          } catch (wsErr) {
+            if (signal.aborted) throw wsErr;
+            const sse = await dialSseRoute(t, route, signal);
+            return { kind: 'sse', response: sse.response, abort: sse.abort, route };
+          }
+        }
+        const ws = await dialWsRoute(t, route, signal);
+        return { kind: 'ws', ws, route };
+      },
+      dispose: (conn) => {
+        disposeHandle(conn, 'resume-loser');
+      },
+    }));
+
+    const resumeAbort = new AbortController();
+    const externalSignal = opts?.signal;
+    const onExternalAbort = (): void => {
+      resumeAbort.abort(externalSignal?.reason);
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        resumeAbort.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    const abortThisResume = (): void => {
+      resumeAbort.abort();
+    };
+    if (t.activeRaceAbort) {
+      const prevAbort = t.activeRaceAbort;
+      t.activeRaceAbort = null;
+      prevAbort('Superseded by resume()');
+    }
+    t.activeRaceAbort = abortThisResume;
+
+    let won: Awaited<ReturnType<typeof t.routeSelector.raceResumeConnection<LiveResumeHandle>>>;
+    try {
+      won = await t.routeSelector.raceResumeConnection(existingProbe, dialers, {
+        environmentId: this.environmentId,
+        resumeReplacementAfterMs: opts?.resumeReplacementAfterMs ?? this.options.resumeReplacementAfterMs ?? DEFAULT_RESUME_REPLACEMENT_AFTER_MS,
+        ...(opts?.existingProbeTimeoutMs !== undefined ? { existingProbeTimeoutMs: opts.existingProbeTimeoutMs } : {}),
+        timer: opts?.timer,
+        signal: resumeAbort.signal,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (t.activeRaceAbort === abortThisResume) {
+        t.activeRaceAbort = null;
+      }
+      if (!resumeAbort.signal.aborted && !t.closed && !t.disposed && t.connectGen === resumeGen) {
+        let reconnectGen = resumeGen;
+        if (hasLiveTransportForReconnectGuard(t)) {
+          // Existing half-open transport failed its wake probe and all replacement routes failed:
+          // tear down the confirmed-dead transport so reconnect is not suppressed and state cannot stick in 'connected'.
+          cleanupActiveTransport(t, msg);
+          reconnectGen = t.connectGen;
+          this.setState({ ...t.state, connection: 'disconnected', lastError: msg });
+        }
+        scheduleReconnectAfterFailure(t, reconnectGen, msg);
+      } else {
+        scheduleReconnectAfterFailure(t, resumeGen, msg);
+      }
+      throw err;
+    } finally {
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+      if (t.activeRaceAbort === abortThisResume) {
+        t.activeRaceAbort = null;
+      }
+    }
+
+    if (t.closed || t.disposed || t.connectGen !== resumeGen) {
+      if (won.source === 'replacement') {
+        disposeHandle(won.connection, t.closed ? 'client-closed' : 'resume-superseded');
+      }
+      throw new Error(
+        t.disposed
+          ? 'GoodVibesClient is disposed'
+          : t.closed
+            ? 'Client is closed'
+            : 'Superseded by disconnect or new connect() call',
+      );
+    }
+
+    if (won.source === 'existing') {
+      if (t.activeRoute) {
+        t.routeSelector.markHealthy(getRouteKey(t.activeRoute), this.environmentId);
+      }
+      return t.activeRoute;
+    }
+
+    const conn = won.connection;
+    if (conn.kind === 'relay') {
+      cleanupActiveTransport(t, 'Connection replaced by resume()');
+      const adoptGen = t.connectGen;
+      attachRelayTunnel(t, conn.tunnel, conn.route);
+      try {
+        await connectSse(t, {
+          fetchFn: (input, init) => conn.tunnel.fetch(input, init),
+          transportLabel: 'relay',
+          sseUrl: buildRelativeSsePath(this.options, t.state.cursor),
+        });
+        if (t.closed || t.disposed || t.connectGen !== adoptGen) {
+          throw new Error('Connection superseded');
+        }
+        t.routeSelector.markHealthy(getRouteKey(conn.route), this.environmentId);
+      } catch (err) {
+        if (t.relayTunnel === conn.tunnel) {
+          detachRelayTunnel(t, 'sse-open-failed');
+        }
+        if (!t.closed && !t.disposed && t.connectGen === adoptGen) {
+          const msg = err instanceof Error ? err.message : String(err);
+          t.routeSelector.markFailed(getRouteKey(conn.route), {
+            reason: msg,
+            environmentId: this.environmentId,
+          });
+          scheduleReconnectAfterFailure(t, adoptGen, msg);
+        }
+        throw err;
+      }
+      return conn.route;
+    }
+    if (conn.kind === 'ws') {
+      cleanupActiveTransport(t, 'Connection replaced by resume()');
+      const adoptGen = t.connectGen;
+      try {
+        adoptConnectedWebSocket(t, conn.ws, conn.route);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        t.routeSelector.markFailed(getRouteKey(conn.route), {
+          reason: msg,
+          environmentId: this.environmentId,
+        });
+        if (!t.closed && !t.disposed && t.connectGen === adoptGen) {
+          this.setState({ ...t.state, connection: 'disconnected', lastError: msg });
+          scheduleReconnectAfterFailure(t, adoptGen, msg);
+        }
+        throw err;
+      }
+      return conn.route;
+    }
+    if (conn.kind === 'sse') {
+      cleanupActiveTransport(t, 'Connection replaced by resume()');
+      const adoptGen = t.connectGen;
+      try {
+        adoptConnectedSse(t, conn.response, conn.abort, conn.route);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        t.routeSelector.markFailed(getRouteKey(conn.route), {
+          reason: msg,
+          environmentId: this.environmentId,
+        });
+        if (!t.closed && !t.disposed && t.connectGen === adoptGen) {
+          this.setState({ ...t.state, connection: 'disconnected', lastError: msg });
+          scheduleReconnectAfterFailure(t, adoptGen, msg);
+        }
+        throw err;
+      }
+      return conn.route;
+    }
+    return t.activeRoute;
+  }
+
+  private teardownTransport(reason: string): void {
+    const t = this.transport;
+    t.closed = true;
+    cleanupActiveTransport(t, reason);
+    this.pendingGapReset = false;
+    t.snapshotResyncInFlight = false;
+    this.streamBudget.reset();
+    this.deliveredDeltaLen.clear();
+    this.deliveredThinkingLen.clear();
+  }
+
+  async logout(): Promise<void> {
+    const t = this.transport;
+    const wasRelay = t.activeTransport === 'relay'
+      || (t.ws === null && t.sseAbort === null && t.activeRoute?.kind === 'relay');
+    const logoutBase = wasRelay ? '' : this.resolveCurrentHttpBaseUrl();
+    const logoutToken = wasRelay ? undefined : this.getTokenForRoute(t.activeRoute);
+    this.authToken = undefined;
+    t.relayOptions = undefined;
+    this.boundEndpointKeys = new Set();
+    this.teardownTransport('Client logged out');
+    t.reconnectAttempt = 0;
+    t.hasOpenedWsOnce = false;
+    this.setState(createInitialClientState());
+    if (wasRelay || !logoutBase || t.disposed) {
+      return;
+    }
+    const fetchFn = this.options.fetchImpl ?? globalThis.fetch;
+    try {
+      const headers: Record<string, string> = {};
+      if (logoutToken) headers['Authorization'] = `Bearer ${logoutToken}`;
+      const res = await fetchFn(`${logoutBase}/api/logout`, {
+        method: 'POST',
+        headers,
+        ...(typeof globalThis.window !== 'undefined' ? { credentials: 'include' as RequestCredentials } : {}),
+        signal: AbortSignal.timeout(3_000),
+      });
+      await res.body?.cancel().catch(() => {});
+    } catch {
+      // Best-effort server logout after immediate local disconnect and state wipe
+    }
+  }
+
+  disconnect(): void {
+    this.teardownTransport('Client disconnected');
+    this.setState({ ...this.transport.state, connection: 'disconnected' });
+  }
+
+  /**
+   * Permanently seal and detach this client from any shared `MultiRouteSelector`, wiping
+   * in-memory bearer/relay credentials so subsequent `connect()` / `resume()` / `call()`
+   * invocations fail closed and can never exfiltrate credentials to reassigned hosts.
+   */
+  dispose(): void {
+    const t = this.transport;
+    if (t.disposed) return;
+    t.disposed = true;
+    this.authToken = undefined;
+    t.relayOptions = undefined;
+    this.boundEndpointKeys = new Set();
+    t.routeSelector = new MultiRouteSelector();
+    t.activeRoute = null;
+    this.teardownTransport('Client disposed');
+    this.setState({ ...t.state, connection: 'disconnected' });
+    this.listeners.clear();
+    this.eventListeners.clear();
+  }
+}

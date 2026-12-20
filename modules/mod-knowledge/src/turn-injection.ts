@@ -4,6 +4,7 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
 import { contentRankBattery, scopeSelectionBattery } from './batteries.ts';
 import type { KnowledgeEdgeProvenance, KnowledgeGraphStore, KnowledgeNode } from './index.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export interface InjectableMemoryRecord {
   readonly id: string;
@@ -360,7 +361,7 @@ export async function buildTurnKnowledgeInjection(
     };
     opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
     const timer = setTimeout(() => controller.abort(new Error('Scope selection timed out')), 4_000);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
     try {
       const run = await scopeSelectionBattery.run(
         opts.judgmentPort,
@@ -586,7 +587,7 @@ export async function buildTurnKnowledgeInjection(
         const timer = setTimeout(() => {
           rankController.abort(new Error('Relevance rank deadline exceeded'));
         }, maxTotalRankMs);
-        (timer as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(timer);
 
         let nextIdx = 0;
         const worker = async (): Promise<void> => {

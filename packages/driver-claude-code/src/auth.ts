@@ -19,6 +19,7 @@ import {
   type ContainedProcessHandle,
   type ContainedRunResult,
 } from '@goodvibes/sandbox';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Claude Code CLI Authentication, Profile Isolation & In-App OAuth Login Manager
@@ -466,7 +467,7 @@ export class ClaudeAuthFlowManager {
     const ttlTimer = setTimeout(() => {
       void this.cancel(flowId);
     }, AUTH_FLOW_TTL_MS);
-    (ttlTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(ttlTimer);
 
     const streamAbort = new AbortController();
     const flow: ActiveAuthFlow = {

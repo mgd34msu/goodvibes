@@ -49,6 +49,7 @@ import {
   probeClaudeCapabilities,
   toClaudeFractionPct,
 } from './capabilities.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export {
   checkClaudeAuthStatus,
@@ -586,7 +587,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
           }
         }, 1_500),
       };
-      (slot.timer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(slot.timer);
       abortedDrainSlots.push(slot);
     };
     let stopPromise: Promise<void> | null = null;

@@ -1,0 +1,454 @@
+import type { Database } from 'bun:sqlite';
+import { z } from 'zod';
+import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import type { ExposureTracker } from '@goodvibes/policy';
+import { redactLocalText } from '@goodvibes/redaction';
+import type {
+  EmailAccountCredentials,
+  EmailAccountProvider,
+  EmailAccountRecord,
+} from './accounts.ts';
+import {
+  MAX_ATTACHMENTS_PER_EMAIL,
+  normalizeEmailSessionId,
+  type EmailFolder,
+  type EmailSenderFn,
+  type EmailTransportOptions,
+} from './headers-and-attachments.ts';
+import { EmailService } from './service.ts';
+
+export function createEmailModule(
+  db: Database,
+  exposure?: ExposureTracker,
+  sender?: EmailSenderFn,
+  transport?: EmailTransportOptions,
+): GoodVibesModule {
+  let service: EmailService | null = null;
+  let disposed = true;
+  const getService = (): EmailService => {
+    if (disposed) throw new Error('mod-email module has been disposed');
+    if (!service) service = new EmailService(db, exposure, sender, transport);
+    return service;
+  };
+  return defineModule({
+    manifest: {
+      id: 'mod-email',
+      name: 'Email (IMAP/SMTP/Gmail)',
+      version: '4.0.0',
+      kind: 'channel',
+      description: 'Read, sync (IMAP/Gmail), and send (SMTP TLS/STARTTLS/Gmail) email with inbound exposure tainting and redaction',
+      capabilities: [
+        'email.ingest', 'email.sync', 'email.list', 'email.read', 'email.send',
+        'email.thread.get', 'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete',
+        'email.attachments.list', 'email.attachments.get',
+        'email.accounts.register', 'email.accounts.list', 'email.accounts.remove', 'email.accounts.sync',
+        'email.expectations.add', 'email.expectations.list', 'email.diagnoseRefusal', 'email.styleProfile',
+      ],
+    },
+    setup(ctx) {
+      disposed = false;
+      getService();
+      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
+        if (sessionId !== undefined && sessionId.trim().length === 0) {
+          throw new Error(`Refused ${method}: sessionId cannot be empty or whitespace-only.`);
+        }
+        const normalized = normalizeEmailSessionId(sessionId);
+        const callerSessionId = normalizeEmailSessionId(transport?.resolveCallerSessionId?.());
+        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
+          throw new Error(
+            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
+          );
+        }
+        const effectiveSessionId = normalized ?? callerSessionId;
+        // Fail closed: ALWAYS invoke isNonOwnerSession even when sessionId is omitted.
+        if (transport?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session${effectiveSessionId ? ` "${effectiveSessionId}"` : ''} cannot access private owner email.`,
+          );
+        }
+        if (effectiveSessionId && getService().hasSessionVerifier() && !getService().isVerifiedSession(effectiveSessionId)) {
+          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
+        }
+        return effectiveSessionId;
+      };
+      ctx.registerRpc({
+        method: 'email.ingest',
+        riskClass: 'admin',
+        description: 'Ingest an inbound email message into the inbox',
+        inputSchema: z.object({
+          fromAddr: z.string().trim().min(1),
+          toAddr: z.string().trim().min(1),
+          subject: z.string().trim().min(1),
+          body: z.string(),
+        }),
+        handler: async (p) => {
+          assertOwnerSession('email.ingest');
+          return getService().ingestInbound(p);
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.sync',
+        riskClass: 'admin',
+        description: 'Sync recent inbox messages via configured IMAP or Gmail REST API',
+        inputSchema: z.object({ limit: z.number().int().min(1).max(25).optional() }).optional(),
+        handler: async (p) => {
+          assertOwnerSession('email.sync');
+          return getService().syncInbound(p?.limit ?? 10);
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.list',
+        riskClass: 'admin',
+        description: 'List email messages by folder (taints session on inbox exposure)',
+        inputSchema: z.object({
+          folder: z.enum(['inbox', 'sent', 'drafts']).optional(),
+          limit: z.number().int().positive().max(200).optional(),
+          sessionId: z.string().trim().min(1).optional(),
+        }).optional(),
+        handler: async (p) => {
+          const sessionId = assertOwnerSession('email.list', p?.sessionId);
+          return { messages: getService().list(p?.folder, p?.limit ?? 50, sessionId) };
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.read',
+        riskClass: 'admin',
+        description: 'Read a single email (taints reading session on inbound mail)',
+        inputSchema: z.object({ id: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
+        handler: async (p) => {
+          const sessionId = assertOwnerSession('email.read', p.sessionId);
+          return getService().read(p.id, sessionId);
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.send',
+        riskClass: 'admin',
+        description: 'Send an outbound email via SMTP/Gmail/relay (supports threading & attachments) and store in Sent folder',
+        inputSchema: z.object({
+          to: z.string().trim().min(1),
+          subject: z.string().trim().min(1),
+          body: z.string(),
+          fromAddr: z.string().trim().optional(),
+          accountId: z.string().trim().min(1).optional(),
+          inReplyTo: z.string().trim().optional(),
+          references: z.array(z.string()).optional(),
+          attachments: z.array(z.object({
+            filename: z.string().trim().min(1).max(255),
+            contentType: z.string().trim().min(1).max(128),
+            contentBase64: z.string().min(1),
+          })).max(MAX_ATTACHMENTS_PER_EMAIL).optional(),
+        }),
+        handler: async (p) => {
+          assertOwnerSession('email.send');
+          return getService().send(p);
+        },
+      });
+      ctx.registerTool?.({
+        name: 'email_list',
+        description: 'List recent emails in inbox, sent, or drafts (reading inbox marks session externally exposed).',
+        riskClass: 'read',
+        inputSchema: z.object({
+          folder: z.enum(['inbox', 'sent', 'drafts']).optional(),
+          limit: z.number().int().min(1).max(50).optional(),
+        }),
+        activityLabel: (input) => `Listing ${(input as { folder?: string }).folder ?? 'all'} emails`,
+        execute: async (input, toolCtx) => {
+          const svc = getService();
+          const toolSessionId = normalizeEmailSessionId(toolCtx?.sessionId);
+          const callerSessionId = normalizeEmailSessionId(transport?.resolveCallerSessionId?.());
+          if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused email_list: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const effectiveSessionId = toolSessionId ?? callerSessionId;
+          if (transport?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
+            return {
+              output: 'Refused email_list: non-owner / peer-exposed session cannot read private owner data.',
+              isError: true,
+            };
+          }
+          if (effectiveSessionId && svc.hasSessionVerifier() && !svc.isVerifiedSession(effectiveSessionId)) {
+            return {
+              output: `Refused email_list: unknown or closed sessionId "${effectiveSessionId}".`,
+              isError: true,
+            };
+          }
+          const p = input as { folder?: EmailFolder; limit?: number };
+          const msgs = svc.list(p.folder, p.limit ?? 20, effectiveSessionId);
+          return {
+            output: msgs.map((m) => `[${m.id}] (${m.folder}) From: ${m.fromAddr} | Subject: ${m.subject}`).join('\n') || '(no messages)',
+            detail: `${msgs.length} emails`,
+          };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'email_read',
+        description: 'Read the full body of an email by ID (marks session exposed for inbound mail).',
+        riskClass: 'read',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        activityLabel: (input) => redactLocalText(`Reading email ${(input as { id?: string }).id ?? ''}`, transport?.getExtraSecrets?.()),
+        execute: async (input, toolCtx) => {
+          const svc = getService();
+          const toolSessionId = normalizeEmailSessionId(toolCtx?.sessionId);
+          const callerSessionId = normalizeEmailSessionId(transport?.resolveCallerSessionId?.());
+          if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused email_read: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const effectiveSessionId = toolSessionId ?? callerSessionId;
+          if (transport?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
+            return {
+              output: 'Refused email_read: non-owner / peer-exposed session cannot read private owner data.',
+              isError: true,
+            };
+          }
+          if (effectiveSessionId && svc.hasSessionVerifier() && !svc.isVerifiedSession(effectiveSessionId)) {
+            return {
+              output: `Refused email_read: unknown or closed sessionId "${effectiveSessionId}".`,
+              isError: true,
+            };
+          }
+          const p = input as { id: string };
+          const m = svc.read(p.id, effectiveSessionId);
+          return { output: `From: ${m.fromAddr}\nTo: ${m.toAddr}\nSubject: ${m.subject}\n\n${m.body}`, detail: m.subject };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'email_send',
+        description: 'Send an outbound email message via configured SMTP/Gmail.',
+        riskClass: 'network',
+        inputSchema: z.object({ to: z.string().min(1), subject: z.string().min(1), body: z.string() }),
+        activityLabel: (input) => `Sending email to ${redactLocalText((input as { to?: string }).to ?? '', transport?.getExtraSecrets?.())}`,
+        execute: async (input, toolCtx) => {
+          const svc = getService();
+          const toolSessionId = normalizeEmailSessionId(toolCtx?.sessionId);
+          const callerSessionId = normalizeEmailSessionId(transport?.resolveCallerSessionId?.());
+          if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused email_send: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const effectiveSessionId = toolSessionId ?? callerSessionId;
+          const sid = effectiveSessionId ?? '';
+          if (transport?.isNonOwnerSession?.(sid)) {
+            return {
+              output: 'Refused email_send: non-owner / peer-exposed session cannot send email on behalf of the owner.',
+              isError: true,
+            };
+          }
+          if (sid && svc.hasSessionVerifier() && !svc.isVerifiedSession(sid)) {
+            return {
+              output: `Refused email_send: unknown or closed sessionId "${sid}".`,
+              isError: true,
+            };
+          }
+          const exposed = Boolean(
+            transport?.isSessionExposed?.(sid)
+            || (sid ? exposure?.isExposed(sid) : exposure?.hasAnyExposed()),
+          );
+          if (exposed) {
+            return {
+              output: 'Refused email_send: session has been exposed to untrusted external content and cannot send email on behalf of the owner.',
+              isError: true,
+            };
+          }
+          const p = input as { to: string; subject: string; body: string };
+          const sent = await svc.send(p);
+          return { output: `Sent email ${sent.id} to ${sent.toAddr} (subject: ${sent.subject})`, detail: sent.toAddr };
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.thread.get',
+        riskClass: 'admin',
+        description: 'Read all messages in an email thread ordered chronologically',
+        inputSchema: z.object({ threadId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
+        handler: async (p) => {
+          const sessionId = assertOwnerSession('email.thread.get', p.sessionId);
+          return { messages: getService().getThread(p.threadId, sessionId) };
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.drafts.save',
+        riskClass: 'admin',
+        description: 'Create or update a local email draft (and sync to IMAP \\Drafts when an IMAP accountId is configured)',
+        inputSchema: z.object({
+          id: z.string().optional(),
+          toAddr: z.string().min(1),
+          subject: z.string().min(1),
+          body: z.string(),
+          fromAddr: z.string().optional(),
+          inReplyTo: z.string().optional(),
+          references: z.string().optional(),
+          accountId: z.string().optional(),
+          syncRemote: z.boolean().optional(),
+        }),
+        handler: async (p) => {
+          assertOwnerSession('email.drafts.save');
+          return getService().saveDraftAndSync(p);
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.drafts.sync',
+        riskClass: 'admin',
+        description: 'Sync a local email draft to the remote IMAP \\Drafts folder via APPEND',
+        inputSchema: z.object({
+          draftId: z.string().min(1),
+          accountId: z.string().min(1).optional(),
+        }),
+        handler: async (p) => {
+          assertOwnerSession('email.drafts.sync');
+          return getService().syncDraftToImap(p.draftId, p.accountId);
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.drafts.delete',
+        riskClass: 'admin',
+        description: 'Delete a local email draft',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => {
+          assertOwnerSession('email.drafts.delete');
+          return { deleted: getService().deleteDraft(p.id) };
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.attachments.list',
+        riskClass: 'admin',
+        description: 'List attachments associated with an email (records untrusted exposure for inbound emails)',
+        inputSchema: z.object({ emailId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
+        handler: async (p) => {
+          const sessionId = assertOwnerSession('email.attachments.list', p.sessionId);
+          return { attachments: getService().listEmailAttachments(p.emailId, sessionId) };
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.attachments.get',
+        riskClass: 'admin',
+        description: 'Download a stored email attachment (records untrusted exposure)',
+        inputSchema: z.object({ attachmentId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
+        handler: async (p) => {
+          const sessionId = assertOwnerSession('email.attachments.get', p.sessionId);
+          return getService().getAttachment(p.attachmentId, sessionId);
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.accounts.register',
+        riskClass: 'admin',
+        description: 'Register an IMAP/SMTP, Gmail OAuth, or Microsoft Graph OAuth email account',
+        inputSchema: z.object({
+          id: z.string().optional(),
+          label: z.string().min(1),
+          provider: z.enum(['imap-smtp', 'gmail-oauth', 'msgraph-oauth']),
+          emailAddress: z.string().min(1),
+          imapHost: z.string().optional(),
+          imapPort: z.number().int().min(1).max(65535).optional(),
+          smtpHost: z.string().optional(),
+          smtpPort: z.number().int().min(1).max(65535).optional(),
+          tokenEndpoint: z.string().optional(),
+          tenantId: z.string().optional(),
+          credentials: z.object({
+            username: z.string().optional(),
+            password: z.string().optional(),
+            accessToken: z.string().optional(),
+            refreshToken: z.string().optional(),
+            clientId: z.string().optional(),
+            clientSecret: z.string().optional(),
+            expiresAt: z.number().optional(),
+          }).optional(),
+        }),
+        handler: async (p): Promise<EmailAccountRecord> => {
+          assertOwnerSession('email.accounts.register');
+          return getService().accounts.registerAccount({
+            ...p,
+            provider: p.provider as EmailAccountProvider,
+            ...(p.credentials ? { credentials: p.credentials as EmailAccountCredentials } : {}),
+          });
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.accounts.list',
+        riskClass: 'admin',
+        description: 'List configured email accounts (metadata only; never returns credentials)',
+        inputSchema: z.object({}).optional(),
+        handler: async () => {
+          assertOwnerSession('email.accounts.list');
+          return { accounts: getService().accounts.listAccounts() };
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.accounts.remove',
+        riskClass: 'admin',
+        description: 'Remove an email account and its encrypted credentials',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => {
+          assertOwnerSession('email.accounts.remove');
+          return { removed: getService().accounts.removeAccount(p.id) };
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.accounts.sync',
+        riskClass: 'admin',
+        description: 'Sync inbox delta for a registered multi-account email provider (Gmail historyId / MS Graph / IMAP)',
+        inputSchema: z.object({ accountId: z.string().min(1), limit: z.number().int().min(1).max(50).optional() }),
+        handler: async (p) => {
+          assertOwnerSession('email.accounts.sync');
+          return getService().syncAccount(p.accountId, p.limit ?? 20);
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.expectations.add',
+        riskClass: 'admin',
+        description: 'Register an inbound email triage expectation (record-before-notice)',
+        inputSchema: z.object({
+          label: z.string().min(1),
+          fromPattern: z.string().optional(),
+          subjectPattern: z.string().optional(),
+          ttlMs: z.number().int().positive().optional(),
+        }),
+        handler: async (p) => {
+          assertOwnerSession('email.expectations.add');
+          return getService().supervisor.addExpectation(p);
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.expectations.list',
+        riskClass: 'admin',
+        description: 'List inbound email triage expectations',
+        inputSchema: z.object({ includeMatched: z.boolean().optional() }).optional(),
+        handler: async (p) => {
+          assertOwnerSession('email.expectations.list');
+          return { expectations: getService().supervisor.listExpectations(p?.includeMatched ?? false) };
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.diagnoseRefusal',
+        riskClass: 'admin',
+        description: 'Diagnose an IMAP/SMTP server refusal line',
+        inputSchema: z.object({ responseLine: z.string().min(1) }),
+        handler: async (p) => {
+          assertOwnerSession('email.diagnoseRefusal');
+          return getService().diagnoseImapRefusal(p.responseLine);
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.styleProfile',
+        riskClass: 'admin',
+        description: 'Classify the owner preferred email reply register from recent sent messages',
+        inputSchema: z.object({ sampleLimit: z.number().int().min(1).max(20).optional() }).optional(),
+        handler: async (p) => {
+          assertOwnerSession('email.styleProfile');
+          return getService().classifyStyleProfile(p?.sampleLimit ?? 5);
+        },
+      });
+    },
+    dispose() {
+      disposed = true;
+      service?.dispose();
+      service = null;
+    },
+  });
+}

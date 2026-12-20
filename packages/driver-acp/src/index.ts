@@ -43,6 +43,7 @@ import {
   type AcpPermissionResponseResult,
 } from './protocol.ts';
 import { hasRawInputCommandPayload, hasRawInputWritePayload, runnerCeilingRefusal, type AcpRunnerCeilingTask } from './runner-ceiling.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export {
   ACP_CHILD_FORCED_EXIT_MS,
@@ -432,7 +433,7 @@ export class AcpAgentDriver implements AgentDriver {
               reject(new Error(`ACP request "${method}" timed out after ${timeoutMs}ms`));
             }
           }, timeoutMs);
-          (timer as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(timer);
         }
         pending.set(id, { resolve, reject, timer, onSettle });
         const writeRes = writeMsg({ jsonrpc: '2.0', id, method, params });
@@ -1007,12 +1008,12 @@ export class AcpAgentDriver implements AgentDriver {
                     void stopChildGracefully(proc, { graceMs: ACP_CHILD_GRACE_MS, forcedExitMs: ACP_CHILD_FORCED_EXIT_MS }).catch(() => {});
                   }
                 }, 5_000);
-                (hardCancelKillTimer as unknown as { unref?: () => void }).unref?.();
+                unrefTimer(hardCancelKillTimer);
               }
               turnSettled = true;
               resolveCancelFallback({ content: activeOutput, cancelled: true });
             }, 2_000);
-            (cancelFallbackTimer as unknown as { unref?: () => void }).unref?.();
+            unrefTimer(cancelFallbackTimer);
           }
         };
         activeTurnInterruptFn = onAbort;

@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type CheckpointRecord, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type CheckpointRecord, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
 import {
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
@@ -536,9 +536,9 @@ async function git(
             handle.kill('SIGKILL');
             readerKillController.abort();
           }, 1_500);
-          (killTimer as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(killTimer);
         }, timeoutMs);
-        (timer as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(timer);
       }
       const [stdoutRes, stderrRes, exitCode] = await Promise.all([
         readStreamBoundedGit(handle.stdout, maxBytes, readerKillController.signal),

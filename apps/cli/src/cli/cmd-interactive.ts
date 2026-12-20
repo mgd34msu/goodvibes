@@ -1,0 +1,650 @@
+import { basename } from 'node:path';
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import {
+  permissionModeToAutonomyLevel,
+  type AutonomyLevel,
+  type PermissionMode,
+  type SessionRecord,
+  type ShellSnapshot,
+} from '@goodvibes/contracts';
+import { redactLocalText } from '@goodvibes/redaction';
+import { runContained } from '@goodvibes/sandbox';
+import {
+  CLI_VERSION,
+  emitUsageError,
+  type ParsedCliArgs,
+} from '../cli-args.ts';
+import {
+  createLiveSshPolicyEvaluator,
+  createSshToolAuthorizer,
+} from '../cli-daemon-bootstrap.ts';
+import {
+  CliMultiHostController,
+  type createSwitchableGoodVibesClient,
+} from '../cli-hosts.ts';
+import {
+  buildSlashCommandMap,
+  createBuiltinSlashCommands,
+  executeWriteQuit,
+  type SlashCommandContext,
+} from '../commands.ts';
+import {
+  installSshToolOverrides,
+  parseSshTarget,
+  SshToolShimClient,
+} from '../ssh-remote.ts';
+import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
+import { runFullScreenTuiSession } from '../tui/session-loop.ts';
+import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
+import { expandAtFileMentions, loadCliHistory } from '../tui-helpers.ts';
+import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
+import {
+  runInlineReplSession,
+  type InteractiveMutableState,
+} from './cmd-interactive-repl.ts';
+import { tryInvokePluginSlashCommand, type CliRunOptions } from './cmd-mcp.ts';
+
+export interface RunInteractiveCliSessionInput {
+  readonly options: CliRunOptions;
+  readonly parsed: ParsedCliArgs;
+  readonly cwd: string;
+  readonly dataDir: string;
+  readonly wsUrl: string;
+  readonly token: string | undefined;
+  readonly switchableClient: ReturnType<typeof createSwitchableGoodVibesClient>;
+  readonly activeClient: GoodVibesClient;
+  readonly snapshot: ShellSnapshot;
+  readonly lifecycle: DaemonSessionLifecycleState;
+  readonly project: { readonly id: string };
+  readonly session: SessionRecord;
+  readonly activeAutonomyLevel: AutonomyLevel | undefined;
+  readonly activeModeOverride: PermissionMode | undefined;
+  readonly out: (s: string) => void;
+  readonly errOut: (s: string) => void;
+}
+
+export async function runInteractiveCliSession(input: RunInteractiveCliSessionInput): Promise<number> {
+  const {
+    options,
+    parsed,
+    cwd,
+    dataDir,
+    wsUrl,
+    token,
+    switchableClient,
+    activeClient,
+    snapshot,
+    lifecycle,
+    project,
+    session,
+    out,
+    errOut,
+  } = input;
+  const embeddedDaemon = lifecycle.embeddedDaemon;
+
+  const state: InteractiveMutableState = {
+    activeProjectId: project.id,
+    activeSessionId: session.id,
+    activeAutonomyLevel: input.activeAutonomyLevel,
+    activeModeOverride: input.activeModeOverride,
+    agentPaneOpen: parsed.agentPane,
+    themeId: 'goodvibes-dark',
+    checkpointCounter: 0,
+    activeConfirmDirectSshExec: null,
+    pendingLineScopeConfirm: null,
+  };
+
+  if (parsed.resumeSessionId || parsed.continueLast) {
+    await activeClient.loadSessionDetail(state.activeSessionId).catch(() => {});
+  }
+  const hostController = new CliMultiHostController({
+    client: switchableClient.getCurrent(),
+    initialWsUrl: wsUrl,
+    token,
+    onClientSwapped: (nextClient) => {
+      switchableClient.swap(nextClient);
+    },
+  });
+  lifecycle.isStillOnBootstrapHost = () => hostController.isOnInitialHost();
+  const switchInteractiveHost = async (
+    target: string,
+    onHostSwitched: (nextSid: string | undefined) => Promise<void> | void,
+  ) => {
+    if (parsed.sshTarget) {
+      throw new Error('Refused switching hosts while --ssh is active: remote-only SSH tool overrides are bound to the local isolated daemon.');
+    }
+    const switched = await hostController.switchHost(target);
+    let switchedSessionId: string | undefined;
+    const peerSessions = switched.snapshot?.sessions ?? activeClient.getState().sessions;
+    const stillExists = peerSessions.some((s) => s.id === state.activeSessionId);
+    let nextSid: string | undefined = stillExists ? state.activeSessionId : undefined;
+    if (!stillExists) {
+      const peerProj = await activeClient.call<{ id: string }>('project.upsert', {
+        name: basename(cwd) || 'workspace',
+        path: cwd,
+      }).catch(() => null);
+      if (peerProj?.id) {
+        state.activeProjectId = peerProj.id;
+      }
+      const candidateSession = peerSessions[0]
+        ?? (await activeClient.call<SessionRecord>('session.create', {
+          projectId: state.activeProjectId,
+          title: 'Terminal session',
+        }).catch(() => null));
+      if (candidateSession?.id) {
+        switchedSessionId = candidateSession.id;
+        nextSid = candidateSession.id;
+      }
+    } else {
+      const matchedPeerSession = peerSessions.find((s) => s.id === state.activeSessionId);
+      if (matchedPeerSession?.projectId) {
+        state.activeProjectId = matchedPeerSession.projectId;
+      }
+    }
+    if (nextSid) {
+      await activeClient.loadSessionDetail(nextSid).catch(() => {});
+    }
+    // Always reset host-bound prompt/command/session state on every host switch,
+    // even when the peer happens to share the same session ID.
+    await onHostSwitched(nextSid);
+    return {
+      ...switched,
+      ...(switchedSessionId ? { switchedSessionId } : {}),
+    };
+  };
+  const savedThemeSetting = await activeClient.call<{ value: unknown }>('settings.get', { key: 'display.theme' }).catch(() => ({ value: null }));
+  const allThemeIds = [...getAllTuiThemes(dataDir).map((t) => t.id), 'system', 'auto'];
+  if (parsed.theme && !allThemeIds.includes(parsed.theme)) {
+    return emitUsageError(`Invalid --theme "${parsed.theme}" (expected one of: ${allThemeIds.join(', ')})`, parsed.output, out, errOut);
+  }
+  state.themeId = parsed.theme
+    ?? (typeof savedThemeSetting.value === 'string' && allThemeIds.includes(savedThemeSetting.value) ? savedThemeSetting.value : 'goodvibes-dark');
+  const getEffectiveTheme = (tid: string = state.themeId, probedMode?: 'light' | 'dark') =>
+    resolveTuiTheme(tid, parsed.noColor ? { ...process.env, NO_COLOR: '1' } : process.env, dataDir, probedMode);
+  const undoStack: string[] = [];
+  const pendingShellContext: string[] = [];
+  const commands = createBuiltinSlashCommands();
+  const slashMap = buildSlashCommandMap(commands);
+  const persistedHistory = loadCliHistory(dataDir);
+  const prevSession = snapshot.sessions.find((s) => s.id !== state.activeSessionId);
+  const liveToolsRes = await activeClient.call<{ tools: unknown[] }>('tools.list', {}).catch(() => null);
+  const liveToolCount = Array.isArray(liveToolsRes?.tools) ? liveToolsRes.tools.length : 16;
+
+  // Optional `--ssh [user@]host[:/path]` remote tool transport:
+  // - Always overrides embedded daemon `ToolRegistry` (`read`, `write`, `edit`, `multi_edit`, `exec`, `glob`, `grep`)
+  //   and unregisters local-only disk/shell tools (fail-closed: refuses to fall back to local tools!)
+  // - Enforces persisted daemon PolicyGate & never-run rules, and NEVER bypasses `ask`-mode confirmation!
+  // - Starts inside `try ... finally { await sshClient.close(); }` so startup failure never leaks an SSH process.
+  let sshClient: SshToolShimClient | undefined;
+  const evaluateSshPolicy = createLiveSshPolicyEvaluator(activeClient, {
+    ...(options.standaloneDaemonOptions?.managedPolicy !== undefined
+      ? { managedPolicy: options.standaloneDaemonOptions.managedPolicy }
+      : {}),
+    ...(options.standaloneDaemonOptions?.managedPolicyPath !== undefined
+      ? { managedPolicyPath: options.standaloneDaemonOptions.managedPolicyPath }
+      : {}),
+  });
+  let sshTargetDestination = '';
+  const confirmDirectSshExec = async (summary: string): Promise<boolean> => {
+    if (state.activeConfirmDirectSshExec) {
+      return state.activeConfirmDirectSshExec(summary);
+    }
+    return false;
+  };
+
+  try {
+  if (parsed.sshTarget) {
+    if (!embeddedDaemon) {
+      throw new Error(`Could not attach --ssh remote tool shim for "${parsed.sshTarget}": isolated daemon unavailable. Refusing to fall back to local tools.`);
+    }
+    const sshTargetParsed = parseSshTarget(parsed.sshTarget);
+    sshTargetDestination = sshTargetParsed.destination;
+    sshClient = new SshToolShimClient(
+      sshTargetParsed,
+      createSshToolAuthorizer({
+        evaluateSshPolicy,
+        getSessionId: () => state.activeSessionId,
+        getMode: () => state.activeModeOverride ?? activeClient.getState().permissionMode,
+        workspaceRoot: cwd,
+        destination: sshTargetParsed.destination,
+      }),
+      {
+        cwd,
+        ...(options.sshSpawnImpl ? { spawnImpl: options.sshSpawnImpl } : {}),
+      },
+    );
+    try {
+      await sshClient.start();
+      installSshToolOverrides(embeddedDaemon.tools, sshClient);
+    } catch (err) {
+      await sshClient.close().catch(() => {});
+      sshClient = undefined;
+      throw new Error(
+        `Could not attach --ssh remote tool shim for "${parsed.sshTarget}": ${err instanceof Error ? err.message : String(err)}. Refusing to fall back to local tools.`,
+      );
+    }
+  }
+
+  const lineApprovalFirstSeenAt = new Map<string, number>();
+
+  const executeSharedInteractiveLine = async (
+    line: string,
+    hooks: {
+      readonly out: (s: string) => void;
+      readonly errOut: (s: string) => void;
+      readonly getSessionId: () => string;
+      readonly buildContext: () => SlashCommandContext;
+      readonly getApprovalShownAt?: ((approvalId: string) => number | undefined) | undefined;
+      readonly markApprovalShown?: ((approvalId: string, at: number) => void) | undefined;
+      readonly onApprovalResolved?: ((approvalId: string) => void) | undefined;
+      readonly getVisibleApprovalId?: (() => string | undefined) | undefined;
+    },
+  ): Promise<void> => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const curSid = hooks.getSessionId();
+
+    const pendingApproval = activeClient.getState().approvals.find((a) => a.sessionId === curSid);
+    if (pendingApproval && (trimmed === 'y' || trimmed === 'a' || trimmed === 'w' || trimmed === 'n')) {
+      const now = Date.now();
+      if (hooks.getVisibleApprovalId) {
+        const visibleId = hooks.getVisibleApprovalId();
+        if (visibleId !== pendingApproval.id) {
+          hooks.out(
+            `Approval ${sanitizeDisplayText(pendingApproval.id)} is not currently unobstructed on screen — close overlays or resize terminal to review before resolving.\n`,
+          );
+          return;
+        }
+      }
+      let shownAt: number;
+      if (hooks.getApprovalShownAt) {
+        const recorded = hooks.getApprovalShownAt(pendingApproval.id);
+        if (recorded === undefined) {
+          shownAt = now;
+          hooks.markApprovalShown?.(pendingApproval.id, shownAt);
+        } else {
+          shownAt = recorded;
+        }
+      } else {
+        const seenAt = lineApprovalFirstSeenAt.get(pendingApproval.id);
+        if (seenAt === undefined) {
+          shownAt = now;
+          lineApprovalFirstSeenAt.set(pendingApproval.id, shownAt);
+        } else {
+          shownAt = seenAt;
+        }
+      }
+      if (shownAt <= 0 || now - shownAt < 600) {
+        hooks.out(`Approval ${sanitizeDisplayText(pendingApproval.id)} just appeared — review and re-enter "${trimmed}" to confirm.\n`);
+        return;
+      }
+      if (trimmed === 'a' || trimmed === 'w') {
+        const targetScope: 'session' | 'workspace' = trimmed === 'a' ? 'session' : 'workspace';
+        const curLineConfirm = state.pendingLineScopeConfirm;
+        const sameArmed =
+          curLineConfirm !== null
+          && curLineConfirm.approvalId === pendingApproval.id
+          && curLineConfirm.scope === targetScope
+          && now <= curLineConfirm.expiresAt;
+        if (!sameArmed) {
+          state.pendingLineScopeConfirm = {
+            approvalId: pendingApproval.id,
+            scope: targetScope,
+            armedAt: now,
+            expiresAt: now + 5_000,
+          };
+          hooks.out(`Submit "${trimmed}" again within 5s to confirm persistent ${targetScope} approval for "${sanitizeDisplayText(pendingApproval.toolName)}" (submit "n" to deny).\n`);
+          return;
+        }
+        if (now - curLineConfirm.armedAt < 250) {
+          hooks.out(`Pause briefly and submit "${trimmed}" again to confirm persistent ${targetScope} approval.\n`);
+          return;
+        }
+      }
+      state.pendingLineScopeConfirm = null;
+      lineApprovalFirstSeenAt.delete(pendingApproval.id);
+      await activeClient.call('approval.resolve', {
+        approvalId: pendingApproval.id,
+        approved: trimmed !== 'n',
+        ...(trimmed === 'a' ? { scope: 'session' } : trimmed === 'w' ? { scope: 'workspace' } : { scope: 'once' }),
+      });
+      hooks.onApprovalResolved?.(pendingApproval.id);
+      hooks.out(`Resolved approval ${pendingApproval.id} (${trimmed === 'n' ? 'denied' : 'approved'}).\n`);
+      return;
+    }
+    state.pendingLineScopeConfirm = null;
+
+    // `!!cmd` runs locally WITHOUT attaching output to model context; `!cmd` attaches `<shell_context>` to next user turn
+    if (trimmed.startsWith('!')) {
+      const isLocalOnly = trimmed.startsWith('!!');
+      const rawCmd = (isLocalOnly ? trimmed.slice(2) : trimmed.replace(/^!(?:shell\s+)?/, '')).trim();
+      if (!rawCmd) { hooks.out('Usage: !<shell command> (attach to next prompt) or !!<shell command> (local only)\n'); return; }
+      const res = sshClient
+        ? await (async () => {
+            const curMode = state.activeModeOverride ?? activeClient.getState().permissionMode;
+            const dec = await evaluateSshPolicy({
+              sessionId: curSid,
+              toolName: 'ssh.exec',
+              riskClass: 'exec',
+              summary: `SSH remote exec on ${sshTargetDestination}`,
+              workspaceRoot: cwd,
+              mode: curMode,
+              command: rawCmd,
+              sandboxed: false,
+              rawInput: { command: rawCmd },
+            });
+            if (dec.action === 'deny') {
+              throw new Error(`SSH policy denied exec: ${dec.reason}`);
+            }
+            if (dec.action === 'ask') {
+              if (curMode === 'plan') {
+                throw new Error('SSH policy denied exec: Blocked in read-only plan mode');
+              }
+              const approved = await confirmDirectSshExec(`Remote exec "${rawCmd.slice(0, 80)}" on ${sshTargetDestination}`);
+              if (!approved) {
+                throw new Error('SSH policy denied exec: Owner declined remote SSH execution in ask mode');
+              }
+            }
+            const outRemote = await sshClient.invokeTool('exec', { command: rawCmd }) as { stdout?: string; stderr?: string; exitCode?: number };
+            return {
+              stdout: typeof outRemote?.stdout === 'string' ? outRemote.stdout : '',
+              stderr: typeof outRemote?.stderr === 'string' ? outRemote.stderr : '',
+              exitCode: typeof outRemote?.exitCode === 'number' ? outRemote.exitCode : 0,
+            };
+          })()
+        : await runContained(['sh', '-c', rawCmd], {
+            cwd,
+            workspaceRoot: cwd,
+            timeoutMs: 60_000,
+            maxOutputBytes: 256 * 1024,
+          });
+      const isRemoteSsh = Boolean(sshClient);
+      const sanitizeShellOut = (text: string): string =>
+        isRemoteSsh ? stripAllAnsi(text) : stripDangerousAnsi(text);
+      const safeStdout = res.stdout ? redactLocalText(sanitizeShellOut(res.stdout)) : '';
+      const safeStderr = res.stderr ? redactLocalText(sanitizeShellOut(res.stderr)) : '';
+      if (safeStdout) hooks.out(`${safeStdout}${safeStdout.endsWith('\n') ? '' : '\n'}`);
+      if (safeStderr) hooks.errOut(`${safeStderr}${safeStderr.endsWith('\n') ? '' : '\n'}`);
+      if (res.exitCode !== 0) hooks.out(`[exit ${res.exitCode}]\n`);
+      if (!isLocalOnly) {
+        const safeCmdAttr = redactLocalText(rawCmd)
+          .replace(/[\r\n]+/g, ' ')
+          .replace(/&/g, '&amp;')
+          .replace(/"/g, '&quot;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;');
+        const combined = [safeStdout, safeStderr]
+          .filter(Boolean)
+          .join('\n')
+          .slice(0, 16 * 1024)
+          .replace(/<\/shell_context>/gi, '<\\/shell_context>');
+        pendingShellContext.push(`<shell_context command="${safeCmdAttr}" exitCode="${res.exitCode}">\n${combined}\n</shell_context>`);
+        if (pendingShellContext.length > 5) pendingShellContext.shift();
+        if (!parsed.quiet) hooks.out('[Shell output buffered for next prompt; use !!cmd to run without attaching]\n');
+      }
+      return;
+    }
+
+    if (trimmed === ':wq') {
+      await executeWriteQuit(hooks.buildContext());
+      return;
+    }
+    if (trimmed === ':q') {
+      const quitCmd = slashMap.get('quit');
+      if (quitCmd) {
+        await quitCmd.run([], hooks.buildContext());
+      } else {
+        hooks.buildContext().exit();
+      }
+      return;
+    }
+
+    if (trimmed.startsWith('/')) {
+      const [cmdName, ...rest] = trimmed.slice(1).split(/\s+/);
+      const cmd = cmdName ? slashMap.get(cmdName.toLowerCase()) : undefined;
+      if (!cmd) {
+        const handledByPlugin = cmdName && !parsed.sshTarget
+          ? await tryInvokePluginSlashCommand({
+              client: activeClient,
+              cmdName,
+              args: rest.join(' '),
+              sessionId: curSid,
+              cwd,
+              out: hooks.out,
+              errOut: hooks.errOut,
+            })
+          : false;
+        if (!handledByPlugin) {
+          hooks.out(`Unknown command "/${sanitizeDisplayText(cmdName ?? '')}". Press Ctrl+K (or /menu) for the Command Palette, or /help.\n`);
+        }
+      } else {
+        await cmd.run(rest, hooks.buildContext());
+      }
+      return;
+    }
+
+    let contentToSend = trimmed;
+    if (parsed.sshTarget) {
+      if (/(?:^|\s)@[A-Za-z0-9._/-]+/.test(trimmed)) {
+        hooks.errOut('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
+      }
+    } else {
+      const expanded = expandAtFileMentions(trimmed, cwd);
+      for (const w of expanded.warnings) hooks.errOut(`${stripAllAnsi(w)}\n`);
+      if (expanded.attachedFiles.length > 0 && !parsed.quiet) {
+        hooks.out(`[attached ${expanded.attachedFiles.map((f) => `@${sanitizeDisplayText(f)}`).join(', ')}]\n`);
+      }
+      contentToSend = expanded.expanded;
+    }
+    const prefix = pendingShellContext.length > 0 ? `${pendingShellContext.splice(0, pendingShellContext.length).join('\n\n')}\n\n` : '';
+    await activeClient.call('turn.send', { sessionId: curSid, content: `${prefix}${contentToSend}` });
+  };
+
+  const isDumbTerm = process.env['TERM'] === 'dumb';
+  const useFullScreenCompositor = (options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY))
+    && !parsed.noAltScreen
+    && !isDumbTerm
+    && !options.stdout;
+
+  if (useFullScreenCompositor) {
+    const initialPluginRes = parsed.sshTarget
+      ? null
+      : await activeClient
+          .call<{
+            readonly commands?: ReadonlyArray<{ readonly name: string; readonly pluginId?: string; readonly description?: string }>;
+          }>('plugins.list', {})
+          .catch(() => null);
+    const initialPluginCommands = Array.isArray(initialPluginRes?.commands)
+      ? initialPluginRes.commands
+          .filter((c): c is { readonly name: string; readonly pluginId?: string; readonly description?: string } => typeof c?.name === 'string' && c.name.trim().length > 0)
+          .map((c) => ({
+            name: c.name.trim().replace(/^\/+/, ''),
+            summary: typeof c.description === 'string' && c.description.trim()
+              ? c.description.trim()
+              : (c.pluginId ? `Plugin command (${c.pluginId})` : 'Plugin command'),
+            ...(c.pluginId ? { pluginId: c.pluginId } : {}),
+          }))
+      : [];
+    await runFullScreenTuiSession({
+      client: activeClient,
+      cwd,
+      dataDir,
+      cliVersion: CLI_VERSION,
+      initialSession: session,
+      initialAgentPaneOpen: state.agentPaneOpen,
+      initialThemeId: state.themeId,
+      initialModeOverride: state.activeModeOverride,
+      initialAutonomyLevel: state.activeAutonomyLevel,
+      noColor: Boolean(parsed.noColor),
+      quiet: Boolean(parsed.quiet),
+      verbose: Boolean(parsed.verbose),
+      sshActive: Boolean(parsed.sshTarget),
+      toolCount: liveToolCount,
+      lastSessionId: prevSession?.id,
+      initialHistory: persistedHistory,
+      commands,
+      slashMap,
+      initialPluginCommands,
+      getEffectiveTheme: (tid, probedMode) => resolveTuiTheme(tid, parsed.noColor ? { ...process.env, NO_COLOR: '1' } : process.env, dataDir, probedMode),
+      executeLine: async (line, io) => {
+        const prevConfirm = state.activeConfirmDirectSshExec;
+        state.activeConfirmDirectSshExec = (summary) => io.confirmAction('SSH Policy Ask — Confirm Remote Command', summary);
+        try {
+          await executeSharedInteractiveLine(line, {
+            out: io.out,
+            errOut: io.errOut,
+            getSessionId: io.getSessionId,
+            getApprovalShownAt: io.getApprovalShownAt,
+            getVisibleApprovalId: io.getVisibleApprovalId,
+            buildContext: () => ({
+              client: activeClient,
+              sessionId: io.getSessionId(),
+              projectId: state.activeProjectId,
+              cwd,
+              dataDir,
+              sshActive: Boolean(parsed.sshTarget),
+              nextCheckpointNum: () => ++state.checkpointCounter,
+              write: io.out,
+              toggleAgentPane: () => {
+                const next = !io.getAgentPaneOpen();
+                io.setAgentPaneOpen(next);
+                return next;
+              },
+              setSessionId: (id) => {
+                state.activeSessionId = id;
+                state.activeModeOverride = undefined;
+                state.activeAutonomyLevel = undefined;
+                state.pendingLineScopeConfirm = null;
+                io.setModeOverride(undefined);
+                pendingShellContext.length = 0;
+                io.setSessionId(id);
+              },
+              getTheme: io.getTheme,
+              setTheme: (nextTheme) => { state.themeId = nextTheme; io.setThemeId(nextTheme); },
+              onModeChanged: async (nextMode) => {
+                const mappedAutonomy = permissionModeToAutonomyLevel(nextMode);
+                const prevMode = state.activeModeOverride;
+                const prevAutonomy = state.activeAutonomyLevel;
+                const prevIoMode = io.getModeOverride();
+                if (prevIoMode !== undefined) {
+                  try {
+                    await activeClient.call('session.setOverrides', {
+                      sessionId: io.getSessionId(),
+                      permissionMode: nextMode,
+                      autonomyLevel: mappedAutonomy,
+                    });
+                    state.activeModeOverride = nextMode;
+                    io.setModeOverride(nextMode);
+                  } catch (err) {
+                    state.activeModeOverride = prevMode;
+                    state.activeAutonomyLevel = prevAutonomy;
+                    io.setModeOverride(prevIoMode);
+                    throw err;
+                  }
+                }
+                state.activeAutonomyLevel = mappedAutonomy;
+                io.setAutonomyLevel(mappedAutonomy, nextMode);
+              },
+              onAutonomyChanged: async (nextLvl, nextMode) => {
+                const prevMode = state.activeModeOverride;
+                const prevAutonomy = state.activeAutonomyLevel;
+                const prevIoMode = io.getModeOverride();
+                if (prevIoMode !== undefined) {
+                  try {
+                    await activeClient.call('session.setOverrides', {
+                      sessionId: io.getSessionId(),
+                      permissionMode: nextMode,
+                      autonomyLevel: nextLvl,
+                    });
+                    state.activeModeOverride = nextMode;
+                    io.setModeOverride(nextMode);
+                  } catch (err) {
+                    state.activeModeOverride = prevMode;
+                    state.activeAutonomyLevel = prevAutonomy;
+                    io.setModeOverride(prevIoMode);
+                    throw err;
+                  }
+                }
+                state.activeAutonomyLevel = nextLvl;
+                io.setAutonomyLevel(nextLvl, nextMode);
+              },
+              pushUndoPrompt: (p) => { undoStack.push(p); },
+              popUndoPrompt: () => undoStack.pop(),
+              openPalette: io.openPalette,
+              openWorkspaceModal: io.openWorkspaceModal,
+              clearScreen: io.clearTranscript,
+              onPluginsReloaded: async () => {
+                await io.refreshTools?.();
+              },
+              listHosts: () => hostController.refreshFromClusterRoutes(),
+              switchHost: (target) => switchInteractiveHost(target, async (nextSid) => {
+                state.activeModeOverride = undefined;
+                state.activeAutonomyLevel = undefined;
+                pendingShellContext.length = 0;
+                io.resetHostState?.();
+                io.setModeOverride(undefined);
+                if (nextSid) {
+                  state.activeSessionId = nextSid;
+                  io.setSessionId(nextSid);
+                }
+                await io.refreshTools?.();
+              }),
+              refreshStatus: () => {},
+              exit: () => io.exitTui(),
+            }),
+          });
+        } catch (err) {
+          io.errOut(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+        } finally {
+          state.activeConfirmDirectSshExec = prevConfirm;
+        }
+      },
+      ...(parsed.prompt?.trim()
+        ? { initialPrompt: parsed.prompt.trim() }
+        : {}),
+      onSessionChanged: (id) => {
+        state.activeSessionId = id;
+        state.activeModeOverride = undefined;
+        state.activeAutonomyLevel = undefined;
+        pendingShellContext.length = 0;
+      },
+      onModeOverrideChanged: (mode) => {
+        state.activeModeOverride = mode;
+      },
+      onAutonomyLevelChanged: (level) => {
+        state.activeAutonomyLevel = level;
+      },
+    });
+    return 0;
+  }
+    return await runInlineReplSession({
+      options,
+      parsed,
+      cwd,
+      dataDir,
+      activeClient,
+      snapshot,
+      session,
+      prevSession,
+      liveToolCount,
+      isDumbTerm,
+      state,
+      hostController,
+      switchInteractiveHost,
+      getEffectiveTheme,
+      executeSharedInteractiveLine,
+      undoStack,
+      pendingShellContext,
+      commands,
+      slashMap,
+      persistedHistory,
+      out,
+      errOut,
+    });
+  } finally {
+    hostController.dispose();
+    if (sshClient) {
+      try { await sshClient.close(); } catch { /* ignore */ }
+    }
+  }
+}

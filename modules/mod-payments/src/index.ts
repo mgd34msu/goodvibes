@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -993,7 +993,7 @@ export function createPaymentsModule(
           }
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(new Error('Checkout verification timed out')), 15_000);
-          (timer as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(timer);
           try {
             const run = await composedCheckoutVerificationBattery.run(port, safeState, {
               site: 'mod-payments.verify-checkout',

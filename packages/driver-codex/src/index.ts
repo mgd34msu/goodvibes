@@ -36,6 +36,7 @@ import {
   type DriverUsageWindow,
 } from '@goodvibes/driver-core';
 import { spawnContainedProcess, stopChildGracefully, type SpawnSandboxPolicy } from '@goodvibes/sandbox';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export interface CodexSubprocessLike {
   readonly pid?: number | undefined;
@@ -228,7 +229,7 @@ export class CodexAgentDriver implements AgentDriver {
         const timer = setTimeout(() => {
           if (pending.delete(id)) reject(new Error(`Codex probe "${m}" timed out`));
         }, timeoutMs);
-        (timer as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(timer);
         pending.set(id, { resolve, reject, timer });
         const writeRes = writeMsg({ jsonrpc: '2.0', id, method: m, params: p });
         if (!writeRes.ok && pending.delete(id)) {
@@ -582,7 +583,7 @@ export class CodexAgentDriver implements AgentDriver {
               reject(new Error(`Codex request "${method}" timed out after ${timeoutMs}ms`));
             }
           }, timeoutMs);
-          (timer as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(timer);
         }
         pending.set(id, { resolve, reject, timer, onResolveSync: hooks?.onResolveSync, onRejectSync: hooks?.onRejectSync });
         const writeRes = writeMsg({ jsonrpc: '2.0', id, method, params });
@@ -1130,7 +1131,7 @@ export class CodexAgentDriver implements AgentDriver {
               // subsequent untagged turns and approvals are NEVER permanently blackholed.
               evictWedgedChild('Codex app-server hung after turn/interrupt', turnStartRpcId);
             }, CODEX_HARD_CANCEL_EVICT_MS);
-            (timer as unknown as { unref?: () => void }).unref?.();
+            unrefTimer(timer);
             hardCancelTimer = timer;
             hardCancelTimerBucket = bucket;
             hardCancelTimerTurnId = detachedTurnId;
@@ -1214,7 +1215,7 @@ export class CodexAgentDriver implements AgentDriver {
                 myTurn.resolve({ content: myTurn.output, cancelled: true });
               }
             }, 2_000);
-            (cancelFallbackTimer as unknown as { unref?: () => void }).unref?.();
+            unrefTimer(cancelFallbackTimer);
           };
           const onAbort = (): void => {
             void triggerInterrupt();

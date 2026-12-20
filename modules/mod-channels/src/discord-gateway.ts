@@ -6,6 +6,7 @@ import {
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
+import { unrefTimer } from '@goodvibes/contracts';
 
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 
@@ -185,7 +186,7 @@ export class DiscordGatewayClient {
     const timer = setTimeout(() => {
       try { ac.abort(new Error('Discord gateway/bot timed out after 15000ms')); } catch { /* ignore */ }
     }, 15_000);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
     try {
       let resp: Response;
       if (fetchImpl === fetch) {
@@ -445,7 +446,7 @@ export class DiscordGatewayClient {
       if (this.stopped || gen !== this.startGen || this.ws !== wsRef) return;
       this.forceReconnectSocket(4000, false);
     }, timeoutMs);
-    (this.helloTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.helloTimer);
   }
 
   private clearHelloTimeout(): void {
@@ -486,9 +487,9 @@ export class DiscordGatewayClient {
       beat();
       if (this.stopped || gen !== this.startGen || this.ws !== wsRef || !this.ws) return;
       this.heartbeatTimer = setInterval(beat, safeIntervalMs);
-      (this.heartbeatTimer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(this.heartbeatTimer);
     }, firstDelay);
-    (this.initialHeartbeatTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.initialHeartbeatTimer);
   }
 
   private clearSessionState(): void {
@@ -560,7 +561,7 @@ export class DiscordGatewayClient {
         this.scheduleReconnect();
       });
     }, delay);
-    (this.reconnectTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.reconnectTimer);
   }
 
   stop(): void {

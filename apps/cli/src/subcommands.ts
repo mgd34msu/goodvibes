@@ -11,6 +11,7 @@ import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { runInteractivePicker } from './tui/palette.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 function escapeXml(value: string): string {
   return value
@@ -859,7 +860,7 @@ export async function handleExtendedSubcommand(input: {
             debounceTimer = null;
             runRefresh();
           }, 100);
-          (debounceTimer as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(debounceTimer);
         };
         const unsub = client.subscribeEvents((env) => {
           if (env.event.type === 'fleet.upserted' || env.event.type === 'fleet.removed') {

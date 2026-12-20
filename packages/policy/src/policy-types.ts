@@ -1,0 +1,163 @@
+/**
+ * Core policy request, decision, rule, and evaluator types for `@goodvibes/policy`.
+ */
+
+import type { ApprovalScope, PermissionMode, RiskClass } from '@goodvibes/contracts';
+import type { GateCalibrationRecord } from './gate-calibration-record.ts';
+import type { TurnInputParty } from './product-reach.ts';
+import type { OwnerApproval, TaintFinding } from './taint/index.ts';
+
+
+export type PolicyBatteryKind =
+  | 'tool'
+  | 'shell-exec'
+  | 'edit-target'
+  | 'link-host'
+  | 'egress'
+  | 'payment'
+  | 'browser-action'
+  | 'memory-promotion';
+
+export interface PolicyRequest {
+  readonly sessionId: string;
+  readonly workspaceRoot: string;
+  readonly toolName: string;
+  readonly riskClass: RiskClass;
+  readonly summary: string;
+  readonly command?: string | undefined;
+  readonly targetPaths?: readonly string[] | undefined;
+  readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
+  readonly rawCommandUnverifiable?: string | undefined;
+  readonly turnInputParty?: TurnInputParty | undefined;
+  readonly goodvibesHomes?: readonly string[] | undefined;
+  readonly sandboxed?: boolean | undefined;
+  readonly mode: PermissionMode;
+  readonly battery?: PolicyBatteryKind | undefined;
+  readonly signal?: AbortSignal | undefined;
+  /** Outgoing payload fields for per-field semantic content-taint checking when a session is exposed. */
+  readonly outgoingFields?: Readonly<Record<string, string | undefined>> | undefined;
+  /** Field names checked first by exact recipient/URL containment (e.g. `to`, `cc`, `bcc`, `url`). */
+  readonly exactMatchFields?: readonly string[] | undefined;
+  /** Delivery-envelope sender addresses permitted on auto-replies (NEVER from `From:` headers). */
+  readonly replyToEnvelopeSenders?: readonly string[] | undefined;
+  /** Reply fields whose quoted parent message is context rather than derivation. */
+  readonly stripQuotedFields?: readonly string[] | undefined;
+  /** Owner-owned addresses exempt from recipient taint when every recipient is owned. */
+  readonly ownerAddresses?: readonly string[] | undefined;
+  /** Single-use payload-bound owner approval grant overriding taint for exact approved fields. */
+  readonly ownerApproval?: OwnerApproval | undefined;
+}
+
+export type PolicyDecision =
+  | {
+      readonly action: 'allow';
+      readonly reason: string;
+      readonly decidedBy: 'rule' | 'memory' | 'jev';
+      readonly reachesProduct?: boolean | undefined;
+      readonly decisionId?: string | undefined;
+      readonly cached?: boolean | undefined;
+      readonly isolateNetwork?: boolean | undefined;
+    }
+  | {
+      readonly action: 'deny';
+      readonly reason: string;
+      readonly decidedBy: 'rule' | 'memory' | 'jev';
+      readonly reachesProduct?: boolean | undefined;
+      readonly decisionId?: string | undefined;
+      readonly taintFindings?: readonly TaintFinding[] | undefined;
+    }
+  | {
+      readonly action: 'ask';
+      readonly reason: string;
+      readonly decidedBy: 'rule' | 'jev';
+      readonly reachesProduct?: boolean | undefined;
+      readonly hardBoundary?: boolean | undefined;
+      readonly decisionId?: string | undefined;
+      readonly taintFindings?: readonly TaintFinding[] | undefined;
+      readonly fallbackAutonomyLevel?: 'low' | undefined;
+      readonly modelUnavailableReason?: string | undefined;
+      readonly isolateNetwork?: boolean | undefined;
+    };
+
+/** Pluggable semantic Jev decision model port (used only when mode === 'jev-decides'). */
+export interface JevEvaluator {
+  evaluate(request: PolicyRequest): Promise<{
+    readonly verdict: 'allow' | 'deny' | 'ask';
+    readonly reason: string;
+    readonly decisionId?: string | undefined;
+    readonly hardBoundary?: boolean | undefined;
+    readonly fallbackAutonomyLevel?: 'low' | undefined;
+    readonly modelUnavailableReason?: string | undefined;
+    readonly isolateNetwork?: boolean | undefined;
+  }>;
+}
+
+export interface NeverRunPattern {
+  readonly id: string;
+  readonly pattern: string;
+  readonly label: string;
+}
+
+
+export interface RememberedRule {
+  readonly id?: string | undefined;
+  readonly scope: ApprovalScope;
+  readonly sessionId?: string | undefined;
+  readonly workspaceRoot?: string | undefined;
+  readonly toolName: string;
+  readonly commandPrefix?: string | undefined;
+  readonly pathPrefix?: string | undefined;
+  readonly action: 'allow' | 'deny';
+  readonly createdAt?: number | undefined;
+}
+
+export interface PolicyPackRule {
+  readonly id?: string | undefined;
+  readonly scope?: ApprovalScope | undefined;
+  readonly sessionId?: string | undefined;
+  readonly workspaceRoot?: string | undefined;
+  readonly toolName: string;
+  readonly commandPrefix?: string | undefined;
+  readonly pathPrefix?: string | undefined;
+  readonly action: 'allow' | 'deny' | 'ask';
+  readonly reason?: string | undefined;
+}
+
+export type PermissionRule = PolicyPackRule;
+
+export interface CompiledPolicyPackRule {
+  readonly id: string;
+  readonly packId: string;
+  readonly scope: ApprovalScope;
+  readonly sessionId?: string | undefined;
+  readonly workspaceRoot?: string | undefined;
+  readonly toolName: string;
+  readonly commandPrefix?: string | undefined;
+  readonly pathPrefix?: string | undefined;
+  readonly action: 'allow' | 'deny' | 'ask';
+  readonly reason?: string | undefined;
+}
+
+export interface CompiledNeverRunPattern {
+  readonly id: string;
+  readonly pattern: string;
+  readonly re: RegExp;
+  readonly label: string;
+}
+
+export interface PolicyRuleStore {
+  load(): RememberedRule[];
+  save(rule: RememberedRule): void;
+  revoke?(id: string): boolean;
+}
+
+export const SEMANTIC_CACHE_MAX = 256;
+export const SEMANTIC_CACHE_TTL_MS = 5 * 60_000;
+export const MAX_OWNER_APPROVALS_PER_SESSION = 64;
+
+export interface PolicyCalibrationUpdate {
+  readonly record?: GateCalibrationRecord | null | undefined;
+  readonly records?: readonly GateCalibrationRecord[] | undefined;
+  readonly endpoint?: string | undefined;
+  readonly reloadFromDisk?: boolean | undefined;
+}

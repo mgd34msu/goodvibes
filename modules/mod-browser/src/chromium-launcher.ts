@@ -30,6 +30,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { browserLaunchCauseBattery, browserProvisionFailureBattery } from './batteries.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export interface ManagedChromiumOptions {
   readonly executablePath?: string | undefined;
@@ -823,7 +824,7 @@ export async function diagnoseLaunchFailure(
   if (judgmentPort) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error('Launch cause diagnosis timed out')), 15_000);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
     try {
       const run = await browserLaunchCauseBattery.run(
         judgmentPort,
@@ -865,7 +866,7 @@ export async function diagnoseProvisionFailure(
   if (judgmentPort) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error('Provision failure diagnosis timed out')), 15_000);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
     try {
       const run = await browserProvisionFailureBattery.run(
         judgmentPort,
@@ -1233,7 +1234,7 @@ export class ManagedChromiumManager {
       if (gen !== this.launchGen) break;
       await new Promise<void>((r) => {
         const t = setTimeout(r, 100);
-        (t as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(t);
       });
     }
 

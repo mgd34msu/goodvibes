@@ -1,3 +1,4 @@
+import { unrefTimer } from './spawn.ts';
 import {
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
@@ -100,7 +101,7 @@ export async function discoverOpenAiModels(
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('Model discovery timed out')), timeoutMs);
-  (timer as unknown as { unref?: () => void }).unref?.();
+  unrefTimer(timer);
   const onParentAbort = (): void => controller.abort(options.signal?.reason);
   if (options.signal) {
     if (options.signal.aborted) controller.abort(options.signal.reason);

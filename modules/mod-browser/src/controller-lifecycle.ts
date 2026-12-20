@@ -1,0 +1,1462 @@
+import { randomUUID } from 'node:crypto';
+import { unrefTimer } from '@goodvibes/contracts';
+import {
+  isRestrictedHost,
+  pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict,
+  readBoundedTextStream,
+} from '@goodvibes/sandbox';
+import { CdpSessionClient } from './cdp-client.ts';
+import type { BrowserControllerHost } from './controller-host.ts';
+import {
+  buildPageNetworkGuardScript,
+  evaluateCdpInterceptedRequest,
+  extractTitleAndText,
+  MAX_BODY_BYTES,
+  MAX_REDIRECTS,
+  type BrowserPageSession,
+} from './url-guard.ts';
+
+export async function tryOpenViaCdpImpl(
+  host: BrowserControllerHost,
+  safeUrl: URL, sessionId?: string): Promise<BrowserPageSession | null> {
+    const cdpBaseUrl = host.effectiveCdpBaseUrl();
+    if (!cdpBaseUrl) return null;
+    const openGen = host.getClearGen();
+    const ownerToken = randomUUID();
+    let cdp: CdpSessionClient | null = null;
+    let targetId: string | undefined;
+    let primarySessionId: string | undefined;
+    let primaryBrowserContextId: string | undefined;
+    let isBrowserSession = false;
+    let resolvedCdpBase: string | undefined;
+    let assignedPageId: string | null = null;
+    let fatalSecurityError: Error | null = null;
+    let blockedRequestReason: string | null = null;
+    let unregisterPrimaryClaimCb: (() => void) | null = null;
+    const preExistingTargetIds = new Set<string>();
+    const childTargetIds = new Set<string>();
+    const childTargetsBySessionId = new Map<
+      string,
+      { readonly targetId?: string | undefined; readonly type?: string | undefined; readonly url?: string | undefined }
+    >();
+    const guardTag = host.controllerGuardTag;
+    const networkGuardScript = buildPageNetworkGuardScript({
+      blockWebSockets: !host.allowPageWebSockets,
+      guardTag,
+    });
+    const closeRemoteTargetsBestEffort = (): void => {
+      unregisterPrimaryClaimCb?.();
+      unregisterPrimaryClaimCb = null;
+      if (targetId) {
+        host.ownPrimaryTargetIds.delete(targetId);
+      }
+      const ownedChildrenToClose = host.releaseAllChildTargetOwners(ownerToken, childTargetIds, targetId);
+      childTargetIds.clear();
+      if (!resolvedCdpBase) return;
+      for (const childId of ownedChildrenToClose) {
+        void host.cdpServiceFetch(resolvedCdpBase, `/json/close/${encodeURIComponent(childId)}`, {
+          method: 'GET',
+          timeoutMs: 2_000,
+        }).then((r) => r.resp.body?.cancel().catch(() => {})).catch(() => {});
+      }
+      if (targetId) {
+        void host.cdpServiceFetch(resolvedCdpBase, `/json/close/${encodeURIComponent(targetId)}`, {
+          method: 'GET',
+          timeoutMs: 2_000,
+        }).then((r) => r.resp.body?.cancel().catch(() => {})).catch(() => {});
+      }
+    };
+    const validateSameOriginCdpWsUrl = (rawWsUrl: string, expectedOrigin: URL): string => {
+      const wsParsed = new URL(rawWsUrl);
+      if (wsParsed.protocol !== 'ws:' && wsParsed.protocol !== 'wss:') {
+        throw new Error(`Blocked non-WebSocket CDP debugger URL scheme: ${wsParsed.protocol}`);
+      }
+      if (wsParsed.username || wsParsed.password) {
+        throw new Error('Blocked CDP debugger URL containing embedded credentials');
+      }
+      if (
+        wsParsed.hostname.toLowerCase() !== expectedOrigin.hostname.toLowerCase()
+        || (wsParsed.port || (wsParsed.protocol === 'wss:' ? '443' : '80')) !== (expectedOrigin.port || (expectedOrigin.protocol === 'https:' ? '443' : '80'))
+      ) {
+        throw new Error(`Blocked cross-origin CDP debugger WebSocket host: ${wsParsed.host}`);
+      }
+      return wsParsed.toString();
+    };
+    const createCdpClient = (wsUrl: string): CdpSessionClient =>
+      new CdpSessionClient(wsUrl, {
+        onUnexpectedClose: () => {
+          // H1: If the DevTools WebSocket disconnects unexpectedly, Chromium drops all session-scoped
+          // Fetch/Target/Network/script guards. Immediately close the page & terminate the remote tab.
+          if (assignedPageId) {
+            closePageImpl(host, assignedPageId);
+          } else {
+            closeRemoteTargetsBestEffort();
+          }
+        },
+      });
+    try {
+      // 1. Prefer a BROWSER-LEVEL CDP session (`/devtools/browser/...`) so `Browser.setDownloadBehavior`
+      //    and browser-level `Target.setAutoAttach({ waitForDebuggerOnStart: true, flatten: true })`
+      //    contain EVERY popup, `target="_blank"` tab (including `noopener`), OOPIF, and worker before any request fires.
+      let browserWsUrl: string | undefined;
+      const managedEndpoints = host.chromiumManager.getInternalEndpoints();
+      const activePinningProxyPort = managedEndpoints?.cdpBaseUrl === cdpBaseUrl
+        ? managedEndpoints.pinningProxyPort
+        : undefined;
+      if (managedEndpoints?.cdpBaseUrl === cdpBaseUrl && managedEndpoints.wsEndpoint) {
+        resolvedCdpBase = cdpBaseUrl;
+        const expectedOrigin = new URL(resolvedCdpBase);
+        browserWsUrl = validateSameOriginCdpWsUrl(managedEndpoints.wsEndpoint, expectedOrigin);
+      } else {
+        try {
+          const verFetch = await host.cdpServiceFetch(cdpBaseUrl, '/json/version', { method: 'GET', timeoutMs: 3_000 });
+          resolvedCdpBase = verFetch.resolvedBase;
+          const expectedOrigin = new URL(resolvedCdpBase);
+          if (verFetch.resp.ok) {
+            const verInfo = (await readBoundedJsonStrict(verFetch.resp, 64 * 1024, 'CDP /json/version')) as {
+              webSocketDebuggerUrl?: string;
+            };
+            if (verInfo.webSocketDebuggerUrl) {
+              browserWsUrl = validateSameOriginCdpWsUrl(verInfo.webSocketDebuggerUrl, expectedOrigin);
+            }
+          } else {
+            await verFetch.resp.body?.cancel().catch(() => {});
+          }
+        } catch (err) {
+          if (
+            err instanceof Error
+            && (
+              err.message.includes('Blocked cross-origin CDP')
+              || err.message.includes('Blocked non-WebSocket CDP')
+              || err.message.includes('Blocked CDP debugger URL')
+              || err.message.includes('Unexpected redirect from CDP')
+            )
+          ) {
+            throw err;
+          }
+          // Fall through to page-level /json/new for page-only CDP mocks
+        }
+      }
+
+      if (browserWsUrl) {
+        const candidateBrowserCdp = createCdpClient(browserWsUrl);
+        host.inFlightCdpOpens.add(candidateBrowserCdp);
+        try {
+          await candidateBrowserCdp.connect();
+          // Snapshot pre-existing targets BEFORE creating ours so external browser user tabs are never touched,
+          // while ANY newly spawned non-primary tab (including rel="noopener" popups) is contained fail-closed.
+          const existingTargetsRes = await candidateBrowserCdp.sendRoot('Target.getTargets', {}).catch(() => null);
+          const existingInfos = Array.isArray(existingTargetsRes?.['targetInfos'])
+            ? (existingTargetsRes['targetInfos'] as Array<{ targetId?: unknown }>)
+            : [];
+          for (const info of existingInfos) {
+            if (typeof info?.targetId === 'string' && info.targetId) {
+              preExistingTargetIds.add(info.targetId);
+            }
+          }
+          const created = await candidateBrowserCdp.sendRoot('Target.createTarget', { url: 'about:blank' });
+          const createdTargetId = typeof created['targetId'] === 'string' && created['targetId']
+            ? created['targetId']
+            : undefined;
+          if (createdTargetId) {
+            targetId = createdTargetId;
+            preExistingTargetIds.delete(createdTargetId);
+            host.ownPrimaryTargetIds.add(createdTargetId);
+            for (const cb of [...host.ownPrimaryTargetClaimCallbacks]) {
+              try { cb(createdTargetId); } catch { /* ignore */ }
+            }
+            const targetInfoRes = await candidateBrowserCdp
+              .sendRoot('Target.getTargetInfo', { targetId: createdTargetId })
+              .catch(() => null);
+            const primaryInfo = targetInfoRes?.['targetInfo'] as { browserContextId?: unknown } | undefined;
+            if (typeof primaryInfo?.browserContextId === 'string' && primaryInfo.browserContextId) {
+              primaryBrowserContextId = primaryInfo.browserContextId;
+            }
+            const attached = await candidateBrowserCdp.sendRoot('Target.attachToTarget', {
+              targetId: createdTargetId,
+              flatten: true,
+            });
+            const attachedSessionId = typeof attached['sessionId'] === 'string' && attached['sessionId']
+              ? attached['sessionId']
+              : undefined;
+            if (attachedSessionId) {
+              primarySessionId = attachedSessionId;
+              candidateBrowserCdp.setDefaultSessionId(attachedSessionId);
+              cdp = candidateBrowserCdp;
+              isBrowserSession = true;
+            } else {
+              await candidateBrowserCdp.sendRoot('Target.closeTarget', { targetId: createdTargetId }).catch(() => {});
+              host.ownPrimaryTargetIds.delete(createdTargetId);
+              targetId = undefined;
+              host.inFlightCdpOpens.delete(candidateBrowserCdp);
+              candidateBrowserCdp.close();
+            }
+          } else {
+            host.inFlightCdpOpens.delete(candidateBrowserCdp);
+            candidateBrowserCdp.close();
+          }
+        } catch {
+          if (targetId) {
+            await candidateBrowserCdp.sendRoot('Target.closeTarget', { targetId }).catch(() => {});
+            host.ownPrimaryTargetIds.delete(targetId);
+            targetId = undefined;
+          }
+          host.inFlightCdpOpens.delete(candidateBrowserCdp);
+          candidateBrowserCdp.close();
+        }
+      }
+
+      // 2. Fallback to page-level `/json/new?about%3Ablank` only when the endpoint does not expose
+      //    a usable `/devtools/browser/...` WebSocket (e.g. legacy page-only CDP mocks).
+      if (!cdp) {
+        const cdpOpen = await host.cdpServiceFetch(cdpBaseUrl, '/json/new?about%3Ablank', { method: 'PUT', timeoutMs: 5_000 });
+        resolvedCdpBase = cdpOpen.resolvedBase;
+        const expectedOrigin = new URL(resolvedCdpBase);
+        const targetResp = cdpOpen.resp;
+        if (!targetResp.ok) {
+          await targetResp.body?.cancel().catch(() => {});
+          return null;
+        }
+        const target = (await readBoundedJsonStrict(targetResp, 64 * 1024, 'CDP target')) as { id?: string; webSocketDebuggerUrl?: string };
+        if (!target.webSocketDebuggerUrl) return null;
+        targetId = target.id;
+        if (targetId) host.ownPrimaryTargetIds.add(targetId);
+        if (openGen !== host.getClearGen()) {
+          throw new Error('Browser controller cleared while opening CDP page');
+        }
+        const pageWsUrl = validateSameOriginCdpWsUrl(target.webSocketDebuggerUrl, expectedOrigin);
+        cdp = createCdpClient(pageWsUrl);
+        host.inFlightCdpOpens.add(cdp);
+      }
+
+      if (openGen !== host.getClearGen()) {
+        throw new Error('Browser controller cleared while opening CDP page');
+      }
+      await cdp.send('Page.enable');
+      await cdp.send('Runtime.enable');
+      if (openGen !== host.getClearGen()) {
+        throw new Error('Browser controller cleared while opening CDP page');
+      }
+
+      // Network-layer SSRF / cloud-metadata / DNS-rebinding / OOPIF / popup / WebSocket / WebTransport / WebRTC guard
+      const activeCdp = cdp;
+      const remotePeerByNetworkId = new Map<string, { readonly ip: string; readonly port?: number | undefined }>();
+      const pausedResponseByNetworkId = new Map<string, { readonly requestId: string; readonly cdpSessionId?: string | undefined }>();
+      const ownedFrameIds = new Set<string>();
+      const ownedOrigins = new Set<string>([safeUrl.origin]);
+      if (targetId) ownedFrameIds.add(targetId);
+      const rememberOwnedFrameId = (fid: string | undefined): void => {
+        if (!fid) return;
+        if (ownedFrameIds.size >= 512) {
+          const oldest = ownedFrameIds.values().next().value;
+          if (oldest !== undefined && oldest !== targetId) ownedFrameIds.delete(oldest);
+        }
+        ownedFrameIds.add(fid);
+      };
+      const rememberOwnedOrigin = (rawOriginOrUrl: string | undefined): void => {
+        if (!rawOriginOrUrl) return;
+        try {
+          const origin = new URL(rawOriginOrUrl).origin;
+          if (!origin || origin === 'null') return;
+          if (ownedOrigins.size >= 128) {
+            const oldest = ownedOrigins.values().next().value;
+            if (oldest !== undefined) ownedOrigins.delete(oldest);
+          }
+          ownedOrigins.add(origin);
+        } catch { /* ignore */ }
+      };
+      const isOwnedUrlOrigin = (rawChildUrl: string | undefined): boolean => {
+        if (!rawChildUrl) return false;
+        try {
+          const origin = new URL(rawChildUrl).origin;
+          return Boolean(origin && origin !== 'null' && ownedOrigins.has(origin));
+        } catch {
+          return false;
+        }
+      };
+      const collectFrameTreeIds = (node: unknown): void => {
+        if (!node || typeof node !== 'object') return;
+        const tree = node as { frame?: { id?: unknown; url?: unknown }; childFrames?: unknown[] };
+        if (tree.frame && typeof tree.frame.id === 'string' && tree.frame.id) {
+          rememberOwnedFrameId(tree.frame.id);
+        }
+        if (tree.frame && typeof tree.frame.url === 'string' && tree.frame.url) {
+          rememberOwnedOrigin(tree.frame.url);
+        }
+        if (Array.isArray(tree.childFrames)) {
+          for (const child of tree.childFrames) collectFrameTreeIds(child);
+        }
+      };
+      const initFrameTree = await activeCdp.send('Page.getFrameTree', {}, primarySessionId).catch(() => null);
+      if (initFrameTree && typeof initFrameTree === 'object') {
+        const ft = initFrameTree['frameTree'] as { frame?: unknown } | undefined;
+        if (ft && typeof ft === 'object' && ft.frame && typeof ft.frame === 'object') {
+          host.cdpSupportsFrameTree.add(activeCdp);
+        }
+        collectFrameTreeIds(initFrameTree['frameTree']);
+      }
+      activeCdp.onEvent('Page.frameAttached', (params, cdpSessionId) => {
+        const isOwnedSession = (!isBrowserSession && !cdpSessionId)
+          || cdpSessionId === primarySessionId
+          || Boolean(cdpSessionId && childTargetsBySessionId.has(cdpSessionId));
+        if (!isOwnedSession) return;
+        const fid = typeof params['frameId'] === 'string' ? params['frameId'] : undefined;
+        rememberOwnedFrameId(fid);
+      });
+      activeCdp.onEvent('Page.frameNavigated', (params, cdpSessionId) => {
+        const isOwnedSession = (!isBrowserSession && !cdpSessionId)
+          || cdpSessionId === primarySessionId
+          || Boolean(cdpSessionId && childTargetsBySessionId.has(cdpSessionId));
+        if (!isOwnedSession) return;
+        const frame = params['frame'] as { id?: unknown; url?: unknown } | undefined;
+        if (frame && typeof frame.id === 'string') rememberOwnedFrameId(frame.id);
+        if (frame && typeof frame.url === 'string') rememberOwnedOrigin(frame.url);
+      });
+      activeCdp.onEvent('Page.frameDetached', (params, cdpSessionId) => {
+        const isOwnedSession = (!isBrowserSession && !cdpSessionId)
+          || cdpSessionId === primarySessionId
+          || Boolean(cdpSessionId && childTargetsBySessionId.has(cdpSessionId));
+        if (!isOwnedSession) return;
+        const fid = typeof params['frameId'] === 'string' ? params['frameId'] : undefined;
+        if (fid && fid !== targetId) ownedFrameIds.delete(fid);
+      });
+
+      let serviceWorkerDomainEnabled = false;
+      const serviceWorkerVersionIds = new Set<string>();
+      const serviceWorkerScopeUrls = new Set<string>();
+
+      const rememberRemotePeer = (key: string, peer: { readonly ip: string; readonly port?: number | undefined }): void => {
+        if (remotePeerByNetworkId.size >= 512) {
+          const oldest = remotePeerByNetworkId.keys().next().value;
+          if (oldest !== undefined) remotePeerByNetworkId.delete(oldest);
+        }
+        remotePeerByNetworkId.set(key, peer);
+      };
+      const rememberPausedResponse = (key: string, entry: { readonly requestId: string; readonly cdpSessionId?: string | undefined }): void => {
+        if (pausedResponseByNetworkId.size >= 512) {
+          const oldest = pausedResponseByNetworkId.keys().next().value;
+          if (oldest !== undefined) pausedResponseByNetworkId.delete(oldest);
+        }
+        pausedResponseByNetworkId.set(key, entry);
+      };
+      const normalizeRemoteIp = (rawIp: string): string => {
+        const trimmed = rawIp.trim();
+        return trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1) : trimmed;
+      };
+      const isManagedPinningProxyPeer = (rawRemoteIp: string, rawRemotePort?: unknown): boolean => {
+        if (activePinningProxyPort === undefined) return false;
+        if (normalizeRemoteIp(rawRemoteIp) !== '127.0.0.1') return false;
+        return typeof rawRemotePort === 'number' && Number.isInteger(rawRemotePort) && rawRemotePort === activePinningProxyPort;
+      };
+      const recordRebindingHostIfRestricted = (
+        rawUrl: string,
+        rawRemoteIp: string,
+        rawRemotePort?: unknown,
+      ): boolean => {
+        const remoteIp = normalizeRemoteIp(rawRemoteIp);
+        if (!remoteIp) return false;
+        // Exempt ONLY our own managed Chromium loopback IP-pinning proxy (which already enforced
+        // resolveSafePublicDestination on the real upstream destination IP), while preserving full
+        // DNS-rebinding enforcement for direct connections and any other loopback IP or port.
+        if (isManagedPinningProxyPeer(remoteIp, rawRemotePort)) return false;
+        if (!isRestrictedHost(remoteIp)) return false;
+        try {
+          const hostname = new URL(rawUrl).hostname.toLowerCase();
+          if (hostname) host.rebindingBlockedHosts.add(hostname);
+        } catch { /* ignore */ }
+        return true;
+      };
+      const validateCdpUrl = async (rawUrl: string): Promise<{ readonly allowed: boolean; readonly reason?: string | undefined }> => {
+        try {
+          const hostname = new URL(rawUrl).hostname.toLowerCase();
+          if (hostname && host.rebindingBlockedHosts.has(hostname)) {
+            return { allowed: false, reason: `Blocked DNS-rebinding host: ${hostname}` };
+          }
+        } catch { /* handled by evaluateCdpInterceptedRequest */ }
+        return evaluateCdpInterceptedRequest(rawUrl, (u) => host.resolveSafeUrl(u));
+      };
+
+      const ensureServiceWorkerDomain = async (): Promise<void> => {
+        if (serviceWorkerDomainEnabled || activeCdp.isClosed()) return;
+        serviceWorkerDomainEnabled = true;
+        await activeCdp.send('ServiceWorker.enable', {}).catch(() => {
+          serviceWorkerDomainEnabled = false;
+        });
+      };
+
+      activeCdp.onEvent('ServiceWorker.workerRegistrationUpdated', (params) => {
+        const regs = Array.isArray(params['registrations']) ? params['registrations'] : [];
+        for (const reg of regs) {
+          if (!reg || typeof reg !== 'object') continue;
+          const r = reg as { scopeURL?: unknown; isDeleted?: unknown };
+          if (typeof r.scopeURL === 'string' && r.scopeURL) {
+            if (r.isDeleted === true) serviceWorkerScopeUrls.delete(r.scopeURL);
+            else if (serviceWorkerScopeUrls.size < 256) serviceWorkerScopeUrls.add(r.scopeURL);
+          }
+        }
+      });
+      activeCdp.onEvent('ServiceWorker.workerVersionUpdated', (params) => {
+        const versions = Array.isArray(params['versions']) ? params['versions'] : [];
+        for (const ver of versions) {
+          if (!ver || typeof ver !== 'object') continue;
+          const v = ver as { versionId?: unknown; runningStatus?: unknown };
+          if (typeof v.versionId === 'string' && v.versionId) {
+            if (v.runningStatus === 'stopped') serviceWorkerVersionIds.delete(v.versionId);
+            else if (serviceWorkerVersionIds.size < 256) serviceWorkerVersionIds.add(v.versionId);
+          }
+        }
+      });
+
+      const stopAndUnregisterServiceWorkers = async (childUrl?: string): Promise<void> => {
+        if (activeCdp.isClosed()) return;
+        await ensureServiceWorkerDomain();
+        const scopes = new Set<string>(serviceWorkerScopeUrls);
+        const origins = new Set<string>();
+        for (const s of serviceWorkerScopeUrls) {
+          try {
+            origins.add(new URL(s).origin);
+          } catch { /* ignore */ }
+        }
+        if (childUrl) {
+          try {
+            const u = new URL(childUrl);
+            scopes.add(new URL('./', u).toString());
+            scopes.add(`${u.origin}/`);
+            origins.add(u.origin);
+          } catch { /* ignore */ }
+        }
+        origins.add(safeUrl.origin);
+        for (const versionId of [...serviceWorkerVersionIds]) {
+          await activeCdp.send('ServiceWorker.stopWorker', { versionId }).catch(() => {});
+        }
+        await activeCdp.send('ServiceWorker.stopAllWorkers', {}).catch(() => {});
+        for (const scopeURL of scopes) {
+          await activeCdp.send('ServiceWorker.unregister', { scopeURL }).catch(() => {});
+        }
+        for (const origin of origins) {
+          await activeCdp.send('Storage.clearDataForOrigin', { origin, storageTypes: 'service_workers' }).catch(() => {});
+        }
+      };
+
+      const WORKER_TEARDOWN_EXPR = `(() => {
+        try {
+          if (typeof self !== "undefined" && self.registration && typeof self.registration.unregister === "function") {
+            void self.registration.unregister();
+          }
+        } catch {}
+        try {
+          if (typeof self !== "undefined" && typeof self.close === "function") {
+            self.close();
+          }
+        } catch {}
+      })()`;
+
+      const terminateChildTarget = async (
+        childSessionId: string | undefined,
+        childTargetId: string | undefined,
+        childType: string | undefined,
+        childUrl?: string,
+      ): Promise<void> => {
+        if (activeCdp.isClosed()) return;
+        const isDocTarget = !childType || childType === 'page' || childType === 'iframe';
+        if (childTargetId) {
+          await activeCdp.sendRoot('Target.closeTarget', { targetId: childTargetId }).catch(() => {});
+        }
+        if (childSessionId) {
+          if (isDocTarget) {
+            await activeCdp.send('Page.stopLoading', {}, childSessionId).catch(() => {});
+            await activeCdp.send('Page.navigate', { url: 'about:blank' }, childSessionId).catch(() => {});
+          } else {
+            await activeCdp.send(
+              'Runtime.evaluate',
+              {
+                expression: WORKER_TEARDOWN_EXPR,
+                awaitPromise: false,
+                returnByValue: true,
+              },
+              childSessionId,
+            ).catch(() => {});
+            if (childType === 'service_worker') {
+              await stopAndUnregisterServiceWorkers(childUrl);
+            }
+          }
+        } else if (childType === 'service_worker') {
+          await stopAndUnregisterServiceWorkers(childUrl);
+        }
+      };
+
+      const abortOffendingTargetForRebinding = (cdpSessionId: string | undefined, remoteIp: string, respUrl: string): void => {
+        const cleanIp = normalizeRemoteIp(remoteIp);
+        const childMeta = cdpSessionId ? childTargetsBySessionId.get(cdpSessionId) : undefined;
+        if (!activeCdp.isClosed()) {
+          if (cdpSessionId && childMeta) {
+            void terminateChildTarget(cdpSessionId, childMeta.targetId, childMeta.type, childMeta.url ?? respUrl);
+          } else if (cdpSessionId) {
+            void activeCdp.send('Page.stopLoading', {}, cdpSessionId).catch(() => {});
+            void activeCdp.send('Page.navigate', { url: 'about:blank' }, cdpSessionId).catch(() => {});
+            void activeCdp.send(
+              'Runtime.evaluate',
+              { expression: WORKER_TEARDOWN_EXPR, awaitPromise: false, returnByValue: true },
+              cdpSessionId,
+            ).catch(() => {});
+            void stopAndUnregisterServiceWorkers(respUrl);
+          }
+          void activeCdp.send('Page.stopLoading', {}).catch(() => {});
+          void activeCdp.send('Page.navigate', { url: 'about:blank' }).catch(() => {});
+        }
+        if (assignedPageId) {
+          closePageImpl(host, assignedPageId);
+        } else {
+          if (!fatalSecurityError) {
+            fatalSecurityError = new Error(`Blocked DNS-rebinding response from restricted IP "${cleanIp}"`);
+          }
+          activeCdp.close();
+          closeRemoteTargetsBestEffort();
+        }
+      };
+
+      activeCdp.onEvent('Network.responseReceived', (params, cdpSessionId) => {
+        const netReqId = typeof params['requestId'] === 'string' ? params['requestId'] : '';
+        const respObj = params['response'] as { remoteIPAddress?: unknown; remotePort?: unknown; url?: unknown } | undefined;
+        const remoteIp = typeof respObj?.remoteIPAddress === 'string' ? respObj.remoteIPAddress.trim() : '';
+        const remotePort = typeof respObj?.remotePort === 'number' ? respObj.remotePort : undefined;
+        const respUrl = typeof respObj?.url === 'string' ? respObj.url : '';
+        const netKey = `${cdpSessionId ?? ''}\0${netReqId}`;
+        if (netReqId && remoteIp) {
+          rememberRemotePeer(netKey, { ip: remoteIp, ...(remotePort !== undefined ? { port: remotePort } : {}) });
+        }
+        if (remoteIp && recordRebindingHostIfRestricted(respUrl, remoteIp, remotePort)) {
+          // H4: Under Chromium CDP event ordering, Network.responseReceived often arrives AFTER
+          // Fetch.requestPaused (Response stage) / Fetch.continueResponse. Fail any paused response
+          // AND immediately abort/close the offending page/target + poison rebindingBlockedHosts!
+          const paused = netReqId ? pausedResponseByNetworkId.get(netKey) : undefined;
+          if (paused && !activeCdp.isClosed()) {
+            pausedResponseByNetworkId.delete(netKey);
+            void activeCdp.send('Fetch.failRequest', { requestId: paused.requestId, errorReason: 'BlockedByClient' }, paused.cdpSessionId).catch(() => {});
+          }
+          abortOffendingTargetForRebinding(cdpSessionId, remoteIp, respUrl);
+        }
+      });
+      activeCdp.onEvent('Network.loadingFinished', (params, cdpSessionId) => {
+        const netReqId = typeof params['requestId'] === 'string' ? params['requestId'] : '';
+        if (netReqId) {
+          const netKey = `${cdpSessionId ?? ''}\0${netReqId}`;
+          remotePeerByNetworkId.delete(netKey);
+          pausedResponseByNetworkId.delete(netKey);
+        }
+      });
+      activeCdp.onEvent('Network.loadingFailed', (params, cdpSessionId) => {
+        const netReqId = typeof params['requestId'] === 'string' ? params['requestId'] : '';
+        if (netReqId) {
+          const netKey = `${cdpSessionId ?? ''}\0${netReqId}`;
+          remotePeerByNetworkId.delete(netKey);
+          pausedResponseByNetworkId.delete(netKey);
+        }
+      });
+
+      const abortOffendingWebSocket = (cdpSessionId?: string): void => {
+        if (activeCdp.isClosed()) return;
+        const childMeta = cdpSessionId ? childTargetsBySessionId.get(cdpSessionId) : undefined;
+        if (cdpSessionId && childMeta) {
+          void terminateChildTarget(cdpSessionId, childMeta.targetId, childMeta.type, childMeta.url);
+          const isDocTarget = !childMeta.type || childMeta.type === 'page' || childMeta.type === 'iframe';
+          if (!isDocTarget) {
+            // Dedicated/shared/service workers lack the Page domain and dedicated workers may ignore Target.closeTarget;
+            // abort the owning root page to guarantee immediate worker teardown.
+            void activeCdp.send('Page.stopLoading', {}).catch(() => {});
+            void activeCdp.send('Page.navigate', { url: 'about:blank' }).catch(() => {});
+          }
+          return;
+        }
+        if (cdpSessionId) {
+          void activeCdp.send('Page.stopLoading', {}, cdpSessionId).catch(() => {});
+          void activeCdp.send('Page.navigate', { url: 'about:blank' }, cdpSessionId).catch(() => {});
+          void activeCdp.send(
+            'Runtime.evaluate',
+            {
+              expression: WORKER_TEARDOWN_EXPR,
+              awaitPromise: false,
+              returnByValue: true,
+            },
+            cdpSessionId,
+          ).catch(() => {});
+          void stopAndUnregisterServiceWorkers();
+          void activeCdp.send('Page.stopLoading', {}).catch(() => {});
+          void activeCdp.send('Page.navigate', { url: 'about:blank' }).catch(() => {});
+          return;
+        }
+        void activeCdp.send('Page.stopLoading', {}).catch(() => {});
+        void activeCdp.send('Page.navigate', { url: 'about:blank' }).catch(() => {});
+      };
+
+      const enforceWebSocketEvent = (rawWsUrl: string, cdpSessionId?: string): void => {
+        if (!rawWsUrl || activeCdp.isClosed()) return;
+        if (!host.allowPageWebSockets) {
+          abortOffendingWebSocket(cdpSessionId);
+          return;
+        }
+        void validateCdpUrl(rawWsUrl).then((verdict) => {
+          if (verdict.allowed || activeCdp.isClosed()) return;
+          // Defense-in-depth: if an unblocked WebSocket targets a restricted/private host, abort the page/target immediately.
+          abortOffendingWebSocket(cdpSessionId);
+        }).catch(() => {
+          abortOffendingWebSocket(cdpSessionId);
+        });
+      };
+      activeCdp.onEvent('Network.webSocketCreated', (params, cdpSessionId) => {
+        const wsUrl = typeof params['url'] === 'string' ? params['url'] : '';
+        enforceWebSocketEvent(wsUrl, cdpSessionId);
+      });
+      activeCdp.onEvent('Network.webSocketWillSendHandshakeRequest', (params, cdpSessionId) => {
+        const reqObj = params['request'] as { url?: unknown } | undefined;
+        const wsUrl = typeof reqObj?.url === 'string' ? reqObj.url : '';
+        enforceWebSocketEvent(wsUrl, cdpSessionId);
+      });
+
+      activeCdp.onEvent('Fetch.requestPaused', (params, cdpSessionId) => {
+        if (activeCdp.isClosed()) return;
+        const requestId = typeof params['requestId'] === 'string' ? params['requestId'] : '';
+        const reqObj = params['request'] as { url?: unknown } | undefined;
+        const reqUrl = typeof reqObj?.url === 'string' ? reqObj.url : '';
+        if (!requestId) return;
+
+        const isResponseStage = params['responseStatusCode'] !== undefined || params['responseErrorReason'] !== undefined;
+        if (isResponseStage) {
+          const networkId = typeof params['networkId'] === 'string' ? params['networkId'] : '';
+          const netKey = `${cdpSessionId ?? ''}\0${networkId}`;
+          const remotePeer = networkId ? remotePeerByNetworkId.get(netKey) : undefined;
+          if (remotePeer && recordRebindingHostIfRestricted(reqUrl, remotePeer.ip, remotePeer.port)) {
+            void activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, cdpSessionId).catch(() => {});
+            abortOffendingTargetForRebinding(cdpSessionId, remotePeer.ip, reqUrl);
+            return;
+          }
+          if (networkId) {
+            rememberPausedResponse(netKey, { requestId, cdpSessionId });
+          }
+          const respHeaders = Array.isArray(params['responseHeaders'])
+            ? (params['responseHeaders'] as Array<{ name?: unknown; value?: unknown }>)
+            : [];
+          const locationHeader = respHeaders.find(
+            (h) => typeof h?.name === 'string' && h.name.toLowerCase() === 'location' && typeof h.value === 'string',
+          );
+          const validateResponseStage = async (): Promise<boolean> => {
+            const urlVerdict = await validateCdpUrl(reqUrl);
+            if (!urlVerdict.allowed) return false;
+            const latestRemotePeer = networkId ? remotePeerByNetworkId.get(netKey) : undefined;
+            if (latestRemotePeer && recordRebindingHostIfRestricted(reqUrl, latestRemotePeer.ip, latestRemotePeer.port)) {
+              return false;
+            }
+            if (locationHeader && typeof locationHeader.value === 'string' && locationHeader.value.trim()) {
+              let redirectTarget: string;
+              try {
+                redirectTarget = new URL(locationHeader.value.trim(), reqUrl).toString();
+              } catch {
+                return false;
+              }
+              const redirVerdict = await validateCdpUrl(redirectTarget);
+              if (!redirVerdict.allowed) return false;
+            }
+            return true;
+          };
+          void validateResponseStage()
+            .then((allowed) => {
+              if (networkId) pausedResponseByNetworkId.delete(netKey);
+              if (activeCdp.isClosed()) return;
+              if (allowed) {
+                return activeCdp.send('Fetch.continueResponse', { requestId }, cdpSessionId).catch(() => {});
+              }
+              blockedRequestReason ??= `Blocked CDP response for "${reqUrl}"`;
+              return activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, cdpSessionId).catch(() => {});
+            })
+            .catch(() => {
+              if (networkId) pausedResponseByNetworkId.delete(netKey);
+              if (activeCdp.isClosed()) return;
+              blockedRequestReason ??= `Blocked CDP response for "${reqUrl}"`;
+              return activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, cdpSessionId).catch(() => {});
+            });
+          return;
+        }
+
+        void validateCdpUrl(reqUrl)
+          .then((verdict) => {
+            if (activeCdp.isClosed()) return;
+            if (verdict.allowed) {
+              return activeCdp.send('Fetch.continueRequest', { requestId }, cdpSessionId).catch(() => {});
+            }
+            blockedRequestReason ??= verdict.reason ?? `Blocked CDP request to "${reqUrl}"`;
+            return activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, cdpSessionId).catch(() => {});
+          })
+          .catch(() => {
+            if (activeCdp.isClosed()) return;
+            blockedRequestReason ??= `Blocked CDP request to "${reqUrl}"`;
+            return activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, cdpSessionId).catch(() => {});
+          });
+      });
+
+      const attachGuardToTargetSession = async (targetSessionId?: string, targetType?: string, isPrimary = false): Promise<void> => {
+        if (activeCdp.isClosed()) return;
+        const isDocTarget = !targetType || targetType === 'page' || targetType === 'iframe';
+        await activeCdp.send('Network.enable', {}, targetSessionId);
+        if (isDocTarget) {
+          if (!isPrimary && targetSessionId) {
+            await activeCdp.send('Page.enable', {}, targetSessionId);
+            await activeCdp.send('Runtime.enable', {}, targetSessionId);
+          }
+          // H5: Deny all drive-by file downloads (Content-Disposition: attachment, <a download>, blob:, data:).
+          // Chromium rejects `Browser.setDownloadBehavior` and `Page.setDownloadBehavior` on OOPIF (`iframe`)
+          // targets ("Not allowed"); download denial is already enforced at the browser root and top-level page.
+          if (targetType !== 'iframe') {
+            await activeCdp.send('Browser.setDownloadBehavior', { behavior: 'deny' }, targetSessionId).catch(async () => {
+              await activeCdp.send('Page.setDownloadBehavior', { behavior: 'deny' }, targetSessionId);
+            });
+          }
+          // H2 & H3: Install network guard (WebSocket/WebSocketStream when disallowed, WebTransport, RTCPeerConnection,
+          // ServiceWorker registration block, window.open popup sealing, iframe/object/window[0] sealing) — fail closed!
+          await activeCdp.send(
+            'Page.addScriptToEvaluateOnNewDocument',
+            { source: networkGuardScript, runImmediately: true },
+            targetSessionId,
+          );
+          if (!isPrimary && targetSessionId) {
+            // Child document targets (e.g. window.open('about:blank') popups / iframes) may already have
+            // a live document before Page.addScriptToEvaluateOnNewDocument runs; evaluate immediately and fail closed.
+            const evalRes = await activeCdp.send(
+              'Runtime.evaluate',
+              { expression: networkGuardScript, awaitPromise: false, returnByValue: true },
+              targetSessionId,
+            );
+            if (evalRes['exceptionDetails']) {
+              throw new Error(`Failed to install network guard on child ${targetType ?? 'document'} target`);
+            }
+          }
+        } else {
+          // Workers / shared_workers lack the Page domain.
+          // Install the network guard in the paused worker global scope BEFORE Runtime.runIfWaitingForDebugger;
+          // fail closed (throw) if injection fails so the target is terminated instead of resumed unguarded.
+          await activeCdp.send('Runtime.enable', {}, targetSessionId);
+          const evalRes = await activeCdp.send(
+            'Runtime.evaluate',
+            { expression: networkGuardScript, awaitPromise: false, returnByValue: true },
+            targetSessionId,
+          );
+          if (evalRes['exceptionDetails']) {
+            throw new Error(`Failed to install network guard on ${targetType ?? 'worker'} target`);
+          }
+        }
+        await activeCdp.send(
+          'Fetch.enable',
+          {
+            patterns: [
+              { urlPattern: '*', requestStage: 'Request' },
+              { urlPattern: '*', requestStage: 'Response' },
+            ],
+          },
+          targetSessionId,
+        );
+        // H2: Do not swallow Target.setAutoAttach errors — fail closed so child frames/popups/workers cannot escape guards.
+        await activeCdp.send(
+          'Target.setAutoAttach',
+          { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
+          targetSessionId,
+        );
+      };
+
+      const releaseChildTargetIdIfUnused = (tid: string | undefined): void => {
+        if (!tid) return;
+        for (const remaining of childTargetsBySessionId.values()) {
+          if (remaining.targetId === tid) return;
+        }
+        if (childTargetIds.delete(tid)) {
+          host.releaseSingleChildTargetOwner(ownerToken, tid);
+        }
+      };
+
+      activeCdp.onEvent('Target.detachedFromTarget', (params) => {
+        const detachedSessionId = typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
+        const detachedTargetId = typeof params['targetId'] === 'string' ? params['targetId'] : undefined;
+        const meta = detachedSessionId ? childTargetsBySessionId.get(detachedSessionId) : undefined;
+        if (detachedSessionId) childTargetsBySessionId.delete(detachedSessionId);
+        releaseChildTargetIdIfUnused(detachedTargetId ?? meta?.targetId);
+      });
+      activeCdp.onEvent('Target.targetDestroyed', (params) => {
+        const destroyedTargetId = typeof params['targetId'] === 'string' ? params['targetId'] : undefined;
+        if (destroyedTargetId) {
+          childTargetIds.delete(destroyedTargetId);
+          host.childTargetOwners.delete(destroyedTargetId);
+        }
+      });
+
+      const onOwnPrimaryTargetClaimed = (claimedTargetId: string): void => {
+        if (!claimedTargetId || claimedTargetId === targetId) return;
+        preExistingTargetIds.add(claimedTargetId);
+        if (childTargetIds.delete(claimedTargetId)) {
+          host.releaseSingleChildTargetOwner(ownerToken, claimedTargetId);
+        }
+        ownedFrameIds.delete(claimedTargetId);
+        if (!isBrowserSession || activeCdp.isClosed()) return;
+        for (const [sid, meta] of [...childTargetsBySessionId.entries()]) {
+          if (meta.targetId === claimedTargetId) {
+            childTargetsBySessionId.delete(sid);
+            void (async () => {
+              await activeCdp.send('Runtime.runIfWaitingForDebugger', {}, sid).catch(() => {});
+              if (!activeCdp.isClosed()) {
+                await activeCdp.sendRoot('Target.detachFromTarget', { sessionId: sid }).catch(() => {});
+              }
+            })();
+          }
+        }
+      };
+      host.ownPrimaryTargetClaimCallbacks.add(onOwnPrimaryTargetClaimed);
+      unregisterPrimaryClaimCb = () => {
+        host.ownPrimaryTargetClaimCallbacks.delete(onOwnPrimaryTargetClaimed);
+      };
+
+      activeCdp.onEvent('Target.attachedToTarget', (params, parentSessionId) => {
+        if (activeCdp.isClosed()) return;
+        const childSessionId = typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
+        const waitingForDebugger = params['waitingForDebugger'] === true;
+        const targetInfo = params['targetInfo'] as {
+          targetId?: unknown;
+          type?: unknown;
+          url?: unknown;
+          openerId?: unknown;
+          openerFrameId?: unknown;
+          parentFrameId?: unknown;
+          browserContextId?: unknown;
+        } | undefined;
+        const childTargetId = typeof targetInfo?.targetId === 'string' ? targetInfo.targetId : undefined;
+        const childType = typeof targetInfo?.type === 'string' ? targetInfo.type : undefined;
+        const childUrl = typeof targetInfo?.url === 'string' ? targetInfo.url : '';
+        const openerId = typeof targetInfo?.openerId === 'string' ? targetInfo.openerId : undefined;
+        const openerFrameId = typeof targetInfo?.openerFrameId === 'string' ? targetInfo.openerFrameId : undefined;
+        const parentFrameId = typeof targetInfo?.parentFrameId === 'string' ? targetInfo.parentFrameId : undefined;
+        const childBrowserContextId = typeof targetInfo?.browserContextId === 'string' && targetInfo.browserContextId
+          ? targetInfo.browserContextId
+          : undefined;
+
+        const releaseUnownedTarget = (): void => {
+          if (!childSessionId || activeCdp.isClosed()) return;
+          void (async () => {
+            if (waitingForDebugger) {
+              await activeCdp.send('Runtime.runIfWaitingForDebugger', {}, childSessionId).catch(() => {});
+            }
+            if (isBrowserSession && childSessionId !== primarySessionId && !activeCdp.isClosed()) {
+              await activeCdp.sendRoot('Target.detachFromTarget', { sessionId: childSessionId }).catch(() => {});
+            }
+          })();
+        };
+
+        // Ignore our own primary managed page targets (handled directly by their own tryOpenViaCdp)
+        // and any pre-existing unrelated tabs captured before this page opened.
+        if (
+          childSessionId === primarySessionId
+          || (childTargetId && (
+            childTargetId === targetId
+            || host.ownPrimaryTargetIds.has(childTargetId)
+            || preExistingTargetIds.has(childTargetId)
+          ))
+        ) {
+          releaseUnownedTarget();
+          return;
+        }
+
+        const isForeignBrowserContext = Boolean(
+          primaryBrowserContextId && childBrowserContextId && childBrowserContextId !== primaryBrowserContextId,
+        );
+        if (isForeignBrowserContext) {
+          releaseUnownedTarget();
+          return;
+        }
+        const matchesOwnBrowserContext = Boolean(
+          primaryBrowserContextId && childBrowserContextId && childBrowserContextId === primaryBrowserContextId,
+        );
+        const isForeignPrimaryOpener = Boolean(
+          openerId
+          && openerId !== targetId
+          && !childTargetIds.has(openerId)
+          && (host.ownPrimaryTargetIds.has(openerId) || preExistingTargetIds.has(openerId)),
+        );
+        if (isForeignPrimaryOpener) {
+          releaseUnownedTarget();
+          return;
+        }
+
+        const attachedFromOwnedSession = Boolean(
+          parentSessionId
+          && (parentSessionId === primarySessionId || childTargetsBySessionId.has(parentSessionId)),
+        );
+        const hasOwnedOpenerTarget = Boolean(
+          openerId && (openerId === targetId || childTargetIds.has(openerId)),
+        );
+        const hasOwnedOpenerFrame = Boolean(
+          openerFrameId && (openerFrameId === targetId || ownedFrameIds.has(openerFrameId)),
+        );
+        const hasOwnedParentFrame = Boolean(
+          parentFrameId && (parentFrameId === targetId || ownedFrameIds.has(parentFrameId)),
+        );
+
+        // Fail closed on persistent Service Workers belonging to this page/origin/context: immediately terminate & unregister
+        if (childType === 'service_worker') {
+          const swOwned = !isBrowserSession
+            || attachedFromOwnedSession
+            || hasOwnedOpenerTarget
+            || hasOwnedOpenerFrame
+            || hasOwnedParentFrame
+            || matchesOwnBrowserContext
+            || isOwnedUrlOrigin(childUrl);
+          if (!swOwned) {
+            releaseUnownedTarget();
+            return;
+          }
+          void (async () => {
+            await terminateChildTarget(childSessionId || undefined, childTargetId, 'service_worker', childUrl);
+            await stopAndUnregisterServiceWorkers(childUrl);
+          })();
+          return;
+        }
+
+        // H-1: Since Chrome 88, `<a target="_blank">` and `window.open(..., "noopener")` strip
+        // `openerId` and `openerFrameId`. Never fail OPEN by detaching & resuming newly spawned
+        // non-primary page targets unguarded — any new non-primary page in our browser context
+        // (not in ownPrimaryTargetIds / preExistingTargetIds / foreign opener) MUST be guarded!
+        let isOwnedByThisPage: boolean;
+        if (isBrowserSession) {
+          if (childType === 'page') {
+            const isNewUnopenedPopup = !openerId && !openerFrameId;
+            isOwnedByThisPage = attachedFromOwnedSession
+              || hasOwnedOpenerTarget
+              || hasOwnedOpenerFrame
+              || isNewUnopenedPopup;
+          } else if (childType === 'iframe') {
+            isOwnedByThisPage = attachedFromOwnedSession || hasOwnedParentFrame || hasOwnedOpenerTarget || hasOwnedOpenerFrame;
+          } else {
+            isOwnedByThisPage = attachedFromOwnedSession
+              || hasOwnedOpenerTarget
+              || hasOwnedOpenerFrame
+              || hasOwnedParentFrame
+              || (childType === 'shared_worker' && (isOwnedUrlOrigin(childUrl) || matchesOwnBrowserContext));
+          }
+        } else {
+          // Page-level CDP session: only targets spawned by this page attach here; foreign openers already excluded above.
+          isOwnedByThisPage = true;
+        }
+        if (!isOwnedByThisPage) {
+          releaseUnownedTarget();
+          return;
+        }
+
+        if (childTargetId) {
+          if (childTargetIds.size >= 256) {
+            const oldest = childTargetIds.values().next().value;
+            if (oldest !== undefined) {
+              childTargetIds.delete(oldest);
+              host.releaseSingleChildTargetOwner(ownerToken, oldest);
+            }
+          }
+          childTargetIds.add(childTargetId);
+          host.registerChildTargetOwner(ownerToken, childTargetId);
+          if (!childType || childType === 'page' || childType === 'iframe') {
+            rememberOwnedFrameId(childTargetId);
+          }
+        }
+        if (childUrl) rememberOwnedOrigin(childUrl);
+        if (!childSessionId) return;
+        childTargetsBySessionId.set(childSessionId, { targetId: childTargetId, type: childType, url: childUrl });
+        void (async () => {
+          try {
+            if (childTargetId && host.ownPrimaryTargetIds.has(childTargetId)) {
+              releaseUnownedTarget();
+              return;
+            }
+            if (childUrl && childUrl !== 'about:blank') {
+              const verdict = await validateCdpUrl(childUrl);
+              if (!verdict.allowed) {
+                if (childTargetId && host.ownPrimaryTargetIds.has(childTargetId)) {
+                  releaseUnownedTarget();
+                  return;
+                }
+                blockedRequestReason ??= verdict.reason ?? `Blocked child target URL "${childUrl}"`;
+                await terminateChildTarget(childSessionId, childTargetId, childType, childUrl);
+                return;
+              }
+            }
+            if (childTargetId && host.ownPrimaryTargetIds.has(childTargetId)) {
+              releaseUnownedTarget();
+              return;
+            }
+            await attachGuardToTargetSession(childSessionId, childType, false);
+            if (!activeCdp.isClosed()) {
+              await activeCdp.send('Runtime.runIfWaitingForDebugger', {}, childSessionId).catch(() => {});
+            }
+          } catch {
+            if (childTargetId && host.ownPrimaryTargetIds.has(childTargetId)) {
+              releaseUnownedTarget();
+              return;
+            }
+            // Fail closed: if Fetch.enable or network guard cannot be attached on a child OOPIF/popup/worker target, terminate it.
+            await terminateChildTarget(childSessionId, childTargetId, childType, childUrl);
+          }
+        })();
+      });
+
+      // Enable global browser-level download denial and browser-level Target.setAutoAttach BEFORE navigation
+      // so EVERY popup / target="_blank" tab (including rel="noopener") is paused and contained before firing requests.
+      if (isBrowserSession) {
+        await activeCdp.sendRoot('Browser.setDownloadBehavior', { behavior: 'deny' }).catch(() => {});
+      }
+      await attachGuardToTargetSession(primarySessionId, 'page', true);
+      if (isBrowserSession) {
+        await activeCdp.sendRoot('Target.setAutoAttach', {
+          autoAttach: true,
+          waitForDebuggerOnStart: true,
+          flatten: true,
+        });
+      }
+      // Proactively stop and unregister any stale Service Workers in the profile before navigating
+      await stopAndUnregisterServiceWorkers(safeUrl.toString()).catch(() => {});
+      if (openGen !== host.getClearGen()) {
+        throw new Error('Browser controller cleared while opening CDP page');
+      }
+
+      // Register bounded primary-session navigation listeners BEFORE Page.navigate so fast commits are never missed
+      let navStarted = false;
+      let nonBlankFrameCommitted = false;
+      let navSettled = false;
+      let resolveNavWait: (() => void) | null = null;
+      let targetFrameId: string | undefined;
+      const markNavSettled = (): void => {
+        if (navSettled) return;
+        navSettled = true;
+        const fn = resolveNavWait;
+        resolveNavWait = null;
+        fn?.();
+      };
+      const offLoad = activeCdp.onEvent('Page.loadEventFired', (_params, cdpSessionId) => {
+        if (cdpSessionId !== primarySessionId || !navStarted) return;
+        markNavSettled();
+      });
+      const offDom = activeCdp.onEvent('Page.domContentEventFired', (_params, cdpSessionId) => {
+        if (cdpSessionId !== primarySessionId || !navStarted) return;
+        markNavSettled();
+      });
+      const offFrame = activeCdp.onEvent('Page.frameNavigated', (params, cdpSessionId) => {
+        if (cdpSessionId !== primarySessionId || !navStarted) return;
+        const frame = params['frame'] as { id?: unknown; parentId?: unknown; url?: unknown } | undefined;
+        if (!frame || frame.parentId) return;
+        const frameUrl = typeof frame.url === 'string' ? frame.url : '';
+        if (!frameUrl || frameUrl === 'about:blank') return;
+        if (targetFrameId && typeof frame.id === 'string' && frame.id !== targetFrameId) return;
+        nonBlankFrameCommitted = true;
+        markNavSettled();
+      });
+
+      let parsedVal: { title?: string; text?: string; href?: string };
+      let authoritativeHref: string | undefined;
+      try {
+        navStarted = true;
+        const navRes = await cdp.send('Page.navigate', { url: safeUrl.toString() });
+        const navError = typeof navRes['errorText'] === 'string' && navRes['errorText'].trim()
+          ? navRes['errorText'].trim()
+          : undefined;
+        if (navError) {
+          throw new Error(`CDP Page.navigate failed: ${navError}`);
+        }
+        targetFrameId = typeof navRes['frameId'] === 'string' ? navRes['frameId'] : undefined;
+        rememberOwnedFrameId(targetFrameId);
+
+        const readPageDoc = async (): Promise<{ title?: string; text?: string; href?: string; frameUrl?: string | undefined }> => {
+          const { evalRes, frameUrl } = await host.evaluateInIsolatedWorld(
+            activeCdp,
+            'JSON.stringify({ title: document.title || "", text: (document.body ? document.body.innerText : "").slice(0, 33792), href: location.href })',
+            { knownFrameId: targetFrameId },
+          );
+          const valStr = ((evalRes['result'] as { value?: unknown } | undefined)?.value ?? '{}') as string;
+          const doc = JSON.parse(valStr) as { title?: string; text?: string; href?: string };
+          return { ...doc, ...(frameUrl !== undefined ? { frameUrl } : {}) };
+        };
+
+        const firstDoc = await readPageDoc();
+        parsedVal = firstDoc;
+        authoritativeHref = firstDoc.frameUrl;
+        const effectiveHref = authoritativeHref || parsedVal.href;
+        const isUncommittedBlank = !effectiveHref || effectiveHref === 'about:blank';
+        if (isUncommittedBlank && targetFrameId) {
+          if (navSettled && !nonBlankFrameCommitted) {
+            // L1: Ignore premature initial about:blank load/domContent events and wait for the real navigation.
+            navSettled = false;
+          }
+          if (!navSettled) {
+            await new Promise<void>((resolve) => {
+              if (navSettled) {
+                resolve();
+                return;
+              }
+              const timer = setTimeout(() => {
+                resolveNavWait = null;
+                resolve();
+              }, 5_000);
+              unrefTimer(timer);
+              resolveNavWait = () => {
+                clearTimeout(timer);
+                resolve();
+              };
+            });
+            const secondDoc = await readPageDoc();
+            parsedVal = secondDoc;
+            authoritativeHref = secondDoc.frameUrl;
+          }
+        }
+      } finally {
+        offLoad();
+        offDom();
+        offFrame();
+      }
+      if (fatalSecurityError) {
+        throw fatalSecurityError;
+      }
+      const finalHref = authoritativeHref || parsedVal.href || safeUrl.toString();
+      const safeFinal = await host.resolveSafeUrl(finalHref);
+      if (fatalSecurityError) {
+        throw fatalSecurityError;
+      }
+      if (openGen !== host.getClearGen()) {
+        throw new Error('Browser controller cleared while opening CDP page');
+      }
+      if (activeCdp.isClosed()) {
+        throw new Error('CDP session closed while opening page');
+      }
+      const pageId = `page_${randomUUID().slice(0, 10)}`;
+      const safeUrlStr = host.scrubForPage(safeFinal.toString(), pageId, sessionId);
+      const safeTitle = host.scrubForPage(parsedVal.title || 'Untitled page', pageId, sessionId).slice(0, 200);
+      const safeText = host.scrubForPage(parsedVal.text || '', pageId, sessionId).slice(0, 32 * 1024);
+      if (sessionId) {
+        host.recordBrowserExposure(sessionId, safeFinal.origin, [safeUrlStr, safeTitle, safeText].filter(Boolean).join('\n'));
+      }
+      const page: BrowserPageSession = {
+        pageId,
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        url: safeUrlStr,
+        title: safeTitle,
+        textExcerpt: safeText,
+        backend: 'cdp',
+        updatedAt: Date.now(),
+      };
+      assignedPageId = pageId;
+      host.inFlightCdpOpens.delete(cdp);
+      host.cdpClients.set(pageId, cdp);
+      host.cdpTargetIds.set(pageId, { targetId, cdpBaseUrl: resolvedCdpBase!, childTargetIds, isBrowserSession, ownerToken });
+      host.pageCleanupCallbacks.set(pageId, async () => {
+        unregisterPrimaryClaimCb?.();
+        unregisterPrimaryClaimCb = null;
+        if (!activeCdp.isClosed() && activeCdp.hasOpenSocket()) {
+          const latestPageUrl = host.pages.get(pageId)?.url ?? safeFinal.toString();
+          await stopAndUnregisterServiceWorkers(latestPageUrl).catch(() => {});
+        }
+      });
+      cdp = null;
+      host.storePage(page);
+      return page;
+    } catch (err) {
+      if (cdp) {
+        const failedCdp = cdp;
+        cdp = null;
+        host.inFlightCdpOpens.delete(failedCdp);
+        if (failedCdp.hasOpenSocket()) {
+          const closeAttempt = targetId
+            ? failedCdp.sendRoot('Target.closeTarget', { targetId }).catch(() => failedCdp.send('Page.close').catch(() => {}))
+            : failedCdp.send('Page.close').catch(() => {});
+          void closeAttempt.finally(() => {
+            failedCdp.close();
+          });
+        } else {
+          failedCdp.close();
+        }
+      }
+      closeRemoteTargetsBestEffort();
+      if (openGen !== host.getClearGen()) {
+        throw new Error('Browser controller cleared while opening CDP page');
+      }
+      if (fatalSecurityError) {
+        throw fatalSecurityError;
+      }
+      if (err instanceof Error) {
+        const msg = err.message;
+        const isSecurityOrBlockError =
+          msg.includes('Blocked ')
+          || msg.includes('Refused ')
+          || msg.includes('ERR_BLOCKED_BY_CLIENT')
+          || msg.includes('ERR_BLOCKED_BY_RESPONSE')
+          || msg.includes('ERR_UNSAFE_REDIRECT')
+          || msg.includes('ERR_DISALLOWED_URL_SCHEME')
+          || msg.includes('ERR_ACCESS_DENIED')
+          || msg.includes('Failed to install network guard')
+          || msg.includes('Failed to create isolated V8 world')
+          || msg.includes('Failed to query authoritative frame tree')
+          || msg.includes('Browser controller cleared')
+          || msg.includes('Unexpected redirect from CDP')
+          || Boolean(blockedRequestReason && msg.includes('Page.navigate failed'));
+        if (isSecurityOrBlockError) {
+          throw err;
+        }
+      }
+      return null;
+    }
+  }
+
+export async function openPageImpl(
+  host: BrowserControllerHost,
+  url: string, sessionId?: string): Promise<BrowserPageSession> {
+    if (sessionId !== undefined && !sessionId.trim()) {
+      throw new Error('Invalid sessionId: must be a non-empty string when provided.');
+    }
+    const openGen = host.getClearGen();
+    const normalizedSessionId = sessionId !== undefined ? sessionId.trim() : undefined;
+    let currentDest = await host.resolveSafeDestination(url);
+    if (openGen !== host.getClearGen()) {
+      throw new Error('Browser controller cleared while opening page');
+    }
+    let currentUrl = currentDest.url;
+    if (normalizedSessionId) {
+      host.recordBrowserExposure(normalizedSessionId, currentUrl.origin, host.sanitizeUrlForTaint(currentUrl, normalizedSessionId));
+    }
+
+    const cdpPage = await tryOpenViaCdpImpl(host, currentUrl, normalizedSessionId);
+    if (cdpPage) return cdpPage;
+    if (openGen !== host.getClearGen()) {
+      throw new Error('Browser controller cleared while opening page');
+    }
+
+    const visited = new Set<string>();
+    let resp: Response | undefined;
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      if (openGen !== host.getClearGen()) {
+        throw new Error('Browser controller cleared while opening page');
+      }
+      const key = currentUrl.toString();
+      if (visited.has(key)) throw new Error('Blocked redirect loop');
+      visited.add(key);
+      if (normalizedSessionId && hop > 0) {
+        host.recordBrowserExposure(normalizedSessionId, currentUrl.origin, host.sanitizeUrlForTaint(currentUrl, normalizedSessionId));
+      }
+      const signal = AbortSignal.timeout(15_000);
+      const headers = { 'user-agent': 'GoodVibes-Browser/4.0.0' };
+      resp = host.fetchImpl === fetch && currentDest.addresses.length > 0
+        ? await pinnedHttpRequestAnyAddress(currentUrl, currentDest.addresses, {
+            method: 'GET',
+            headers,
+            signal,
+          })
+        : await host.fetchImpl(key, {
+            redirect: 'manual',
+            signal,
+            headers,
+          });
+      if (openGen !== host.getClearGen()) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error('Browser controller cleared while opening page');
+      }
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get('location');
+        if (!loc) break;
+        await resp.body?.cancel().catch(() => {});
+        if (hop === MAX_REDIRECTS) throw new Error(`Exceeded maximum redirect limit (${MAX_REDIRECTS})`);
+        currentDest = await host.resolveSafeDestination(new URL(loc, currentUrl).toString());
+        if (openGen !== host.getClearGen()) {
+          throw new Error('Browser controller cleared while opening page');
+        }
+        currentUrl = currentDest.url;
+        continue;
+      }
+      break;
+    }
+
+    if (!resp) throw new Error('Browser request failed');
+    const { text: html } = await readBoundedTextStream(resp, MAX_BODY_BYTES);
+    const { title, text } = extractTitleAndText(html);
+
+    const sanitizedUrl = new URL(currentUrl.toString());
+    sanitizedUrl.username = '';
+    sanitizedUrl.password = '';
+
+    const pageId = `page_${randomUUID().slice(0, 10)}`;
+    const page: BrowserPageSession = {
+      pageId,
+      ...(normalizedSessionId !== undefined ? { sessionId: normalizedSessionId } : {}),
+      url: host.scrubForPage(sanitizedUrl.toString(), pageId, normalizedSessionId),
+      title: host.scrubForPage(title, pageId, normalizedSessionId).slice(0, 200),
+      textExcerpt: host.scrubForPage(text, pageId, normalizedSessionId).slice(0, 32 * 1024),
+      backend: 'fetch',
+      updatedAt: Date.now(),
+    };
+    if (openGen !== host.getClearGen()) {
+      throw new Error('Browser controller cleared while opening page');
+    }
+    if (normalizedSessionId) {
+      const bodyText = [page.url, page.title, page.textExcerpt].filter(Boolean).join('\n').trim();
+      host.recordBrowserExposure(normalizedSessionId, currentUrl.origin, bodyText || currentUrl.origin);
+    }
+    host.storePage(page);
+    return page;
+  }
+
+export function closePageImpl(
+  host: BrowserControllerHost,
+  pageId: string, callerSessionId?: string): boolean {
+    if (callerSessionId !== undefined) {
+      host.assertPageOwnedBySession(pageId, callerSessionId);
+    }
+    const page = host.pages.get(pageId);
+    const wasContained = host.hasActiveSecretContainment(pageId);
+    const armedSids = host.armedSessionsByPage.get(pageId);
+    if (armedSids) {
+      for (const sid of armedSids) host.guard.disarm(sid, pageId);
+      host.armedSessionsByPage.delete(pageId);
+    }
+    if (page?.sessionId) {
+      host.guard.disarm(page.sessionId, pageId);
+    }
+    host.guard.disarm('', pageId);
+    host.secretFilledPages.delete(pageId);
+    host.secretFilledSelectorsByPage.delete(pageId);
+    // C1: Never delete secretContainmentEpochByPage on close(pageId) so in-flight readers
+    // (screenshot/evaluate/cookies/snapshotControls) can never observe (undefined ?? 0) === 0;
+    // bump monotonically if secrets were contained and retain a bounded tombstone.
+    if (wasContained) {
+      host.bumpSecretContainmentEpoch(pageId);
+    } else {
+      host.pruneClosedEpochTombstones();
+    }
+    host.controlSnapshots.delete(pageId);
+    host.internalControlSelectors.delete(pageId);
+    const cleanupCb = host.pageCleanupCallbacks.get(pageId);
+    host.pageCleanupCallbacks.delete(pageId);
+    const cdp = host.cdpClients.get(pageId);
+    const targetInfo = host.cdpTargetIds.get(pageId);
+    host.cdpTargetIds.delete(pageId);
+    if (targetInfo?.targetId) {
+      host.ownPrimaryTargetIds.delete(targetInfo.targetId);
+    }
+    const ownedChildrenToClose = host.releaseAllChildTargetOwners(
+      targetInfo?.ownerToken,
+      targetInfo?.childTargetIds,
+      targetInfo?.targetId,
+    );
+    if (cdp) {
+      host.cdpClients.delete(pageId);
+      const closeHttpTargets = (): void => {
+        if (targetInfo) {
+          for (const cid of ownedChildrenToClose) {
+            if (cid === targetInfo.targetId || host.ownPrimaryTargetIds.has(cid)) continue;
+            void host.cdpServiceFetch(targetInfo.cdpBaseUrl, `/json/close/${encodeURIComponent(cid)}`, {
+              method: 'GET',
+              timeoutMs: 2_000,
+            }).then((r) => r.resp.body?.cancel().catch(() => {})).catch(() => {});
+          }
+        }
+        if (targetInfo?.targetId) {
+          void host.cdpServiceFetch(targetInfo.cdpBaseUrl, `/json/close/${encodeURIComponent(targetInfo.targetId)}`, {
+            method: 'GET',
+            timeoutMs: 2_000,
+          }).then((r) => r.resp.body?.cancel().catch(() => {})).catch(() => {});
+        }
+      };
+      // Stop/unregister persistent Service Workers and close all exclusively owned child/primary targets via CDP
+      // BEFORE closing the CDP WebSocket or firing HTTP `/json/close/` so unregistration is never aborted mid-flight.
+      if (cdp.hasOpenSocket()) {
+        const swCleanup = cleanupCb ? cleanupCb().catch(() => {}) : Promise.resolve();
+        const closeChildren = swCleanup.then(async () => {
+          const children = ownedChildrenToClose.filter(
+            (cid) => cid !== targetInfo?.targetId && !host.ownPrimaryTargetIds.has(cid),
+          );
+          if (children.length > 0) {
+            await Promise.allSettled(
+              children.map((cid) => cdp.sendRoot('Target.closeTarget', { targetId: cid }).catch(() => {})),
+            );
+          }
+        });
+        const closeTab = closeChildren.then(() => (
+          targetInfo?.targetId
+            ? cdp.sendRoot('Target.closeTarget', { targetId: targetInfo.targetId }).catch(() => cdp.send('Page.close').catch(() => {}))
+            : cdp.send('Page.close').catch(() => {})
+        ));
+        const cleanupPromise: Promise<void> = closeTab
+          .then(() => undefined, () => undefined)
+          .finally(() => {
+            cdp.close();
+            closeHttpTargets();
+            host.pendingCloseCleanups.delete(cleanupPromise);
+          });
+        host.pendingCloseCleanups.add(cleanupPromise);
+      } else {
+        // Always run cleanupCb even when the CDP socket is already closed so ownPrimaryTargetClaimCallbacks
+        // and page closures are unregistered immediately and never leaked.
+        if (cleanupCb) {
+          void cleanupCb().catch(() => {});
+        }
+        cdp.close();
+        closeHttpTargets();
+      }
+    } else if (cleanupCb) {
+      void cleanupCb().catch(() => {});
+    }
+    return host.pages.delete(pageId);
+  }
+
+  /** Close all open browser pages owned by `sessionId` and disarm any live guard material armed for `sessionId`. */
+export function closePagesForSessionImpl(
+  host: BrowserControllerHost,
+  sessionId: string): number {
+    let closed = 0;
+    for (const [pageId, page] of [...host.pages.entries()]) {
+      const armedSids = host.armedSessionsByPage.get(pageId);
+      if (page.sessionId === sessionId) {
+        if (closePageImpl(host, pageId)) closed += 1;
+      } else if (armedSids?.has(sessionId)) {
+        host.bumpSecretContainmentEpoch(pageId);
+        host.guard.disarm(sessionId, pageId);
+        armedSids.delete(sessionId);
+        if (armedSids.size === 0) host.armedSessionsByPage.delete(pageId);
+      }
+    }
+    return closed;
+  }
+
+export async function clearPagesImpl(
+  host: BrowserControllerHost,): Promise<void> {
+    host.incrementClearGen();
+    for (const inFlight of [...host.inFlightCdpOpens]) {
+      inFlight.close();
+    }
+    host.inFlightCdpOpens.clear();
+    for (const id of [...host.pages.keys()]) {
+      closePageImpl(host, id);
+    }
+    if (host.pendingCloseCleanups.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...host.pendingCloseCleanups]),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 2_000);
+          unrefTimer(t);
+        }),
+      ]);
+      host.pendingCloseCleanups.clear();
+    }
+    for (const cdp of [...host.cdpClients.values()]) {
+      cdp.close();
+    }
+    host.cdpClients.clear();
+    host.cdpTargetIds.clear();
+    host.ownPrimaryTargetIds.clear();
+    host.ownPrimaryTargetClaimCallbacks.clear();
+    host.childTargetOwners.clear();
+    host.rebindingBlockedHosts.clear();
+    host.pageCleanupCallbacks.clear();
+    host.internalControlSelectors.clear();
+    host.secretFilledPages.clear();
+    host.secretFilledSelectorsByPage.clear();
+    host.incrementSecretContainmentEpochSeq();
+    host.secretContainmentEpochByPage.clear();
+    host.controlSnapshots.clear();
+    await host.chromiumManager.shutdown().catch(() => {});
+  }

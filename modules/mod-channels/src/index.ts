@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, MOD_CHANNEL_PROFILES_DDL, unrefTimer } from '@goodvibes/contracts';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -333,14 +333,7 @@ export class ChannelManager {
     },
   ) {
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_channel_profiles (
-        id TEXT PRIMARY KEY,
-        kind TEXT NOT NULL,
-        label TEXT NOT NULL,
-        target TEXT NOT NULL,
-        enabled INTEGER NOT NULL DEFAULT 1,
-        created_at INTEGER NOT NULL
-      );
+      ${MOD_CHANNEL_PROFILES_DDL}
       CREATE TABLE IF NOT EXISTS mod_channel_messages (
         id TEXT PRIMARY KEY,
         channel_id TEXT NOT NULL,
@@ -1077,7 +1070,7 @@ export class ChannelManager {
           },
         );
       }, clampedDelay);
-      (timer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(timer);
       this.telegramPollTimers.set(channelId, timer);
     };
 

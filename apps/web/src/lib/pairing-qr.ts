@@ -179,11 +179,12 @@ let cachedDetector: NativeBarcodeDetector | null | undefined;
 
 function getNativeQrDetector(): NativeBarcodeDetector | null {
   if (cachedDetector !== undefined) return cachedDetector;
-  const ctor = (globalThis as unknown as { BarcodeDetector?: BarcodeDetectorCtor }).BarcodeDetector;
-  if (typeof ctor !== 'function') {
+  const rawCtor: unknown = Reflect.get(globalThis, 'BarcodeDetector');
+  if (typeof rawCtor !== 'function') {
     cachedDetector = null;
     return null;
   }
+  const ctor = rawCtor as BarcodeDetectorCtor;
   try {
     cachedDetector = new ctor({ formats: ['qr_code'] });
   } catch {

@@ -1,0 +1,394 @@
+import { useEffect, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import type {
+  ClientRuntimeState,
+  GoodVibesClient,
+  MultiEnvironmentConnectionPool,
+} from '@goodvibes/client-runtime';
+import type { InspectorTab } from '../components/InspectorPanels.tsx';
+import type { SettingsSection } from '../components/SettingsModal.tsx';
+import {
+  matchesCurrentSwScope,
+  takePendingDeepLink,
+} from '../lib/desktop-bridge.ts';
+import {
+  getPushOwnerScope,
+  resolvePushHostScope,
+  syncPushSubscriptionChange,
+} from '../lib/push-client.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
+import { isMobileViewport } from '../lib/safe-browser.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import {
+  normalizeDeepLinkPath,
+  parseWorkApprovalParams,
+  type PendingApprovalDeepLink,
+  type TabDeepLinkRequest,
+  type WorkSubTab,
+} from '../lib/work-deeplink.ts';
+import type { Destination } from './routes-and-cluster.ts';
+
+export interface PendingApprovalActionState extends PendingApprovalDeepLink {
+  readonly targetHostScope?: string | null | undefined;
+  readonly targetEnvId?: string | undefined;
+  readonly originatingPush?: boolean | undefined;
+}
+
+export interface ConfirmDenyApprovalState {
+  readonly approvalId: string;
+  readonly targetHostScope: string | null;
+  readonly targetEnvId?: string | undefined;
+  readonly hostEpoch: number;
+  readonly preConnect?: boolean | undefined;
+}
+
+export interface UseDeepLinksParams {
+  readonly rawClientRef: RefObject<GoodVibesClient | null>;
+  readonly clientRef: RefObject<GoodVibesClient | null>;
+  readonly poolRef: RefObject<MultiEnvironmentConnectionPool | null>;
+  readonly activeEnvIdRef: RefObject<string>;
+  readonly hostEpochRef: RefObject<number>;
+  readonly deepLinkSeqRef: RefObject<number>;
+  readonly connection: ClientRuntimeState['connection'];
+  readonly pendingApprovalAction: PendingApprovalActionState | null;
+  readonly setPendingApprovalAction: Dispatch<SetStateAction<PendingApprovalActionState | null>>;
+  readonly setConfirmDenyApproval: Dispatch<SetStateAction<ConfirmDenyApprovalState | null>>;
+  readonly setDestination: Dispatch<SetStateAction<Destination>>;
+  readonly setActiveSessionId: Dispatch<SetStateAction<string | undefined>>;
+  readonly setSidebarOpen: Dispatch<SetStateAction<boolean>>;
+  readonly setPlacesInitialTab: Dispatch<SetStateAction<TabDeepLinkRequest<'mcp' | 'phone'> | undefined>>;
+  readonly setWorkInitialTab: Dispatch<SetStateAction<TabDeepLinkRequest<WorkSubTab> | undefined>>;
+  readonly setFocusApprovalId: Dispatch<SetStateAction<string | undefined>>;
+  readonly openInspector: (tab?: InspectorTab) => void;
+  readonly openSettingsTab: (tab?: SettingsSection) => void;
+  readonly callWithStepUp: <TResult = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+  ) => Promise<TResult>;
+  readonly notify: (message: string, tone?: 'info' | 'success' | 'error') => void;
+}
+
+export function useDeepLinks(params: UseDeepLinksParams): void {
+  const {
+    rawClientRef,
+    clientRef,
+    poolRef,
+    activeEnvIdRef,
+    hostEpochRef,
+    deepLinkSeqRef,
+    connection,
+    pendingApprovalAction,
+    setPendingApprovalAction,
+    setConfirmDenyApproval,
+    setDestination,
+    setActiveSessionId,
+    setSidebarOpen,
+    setPlacesInitialTab,
+    setWorkInitialTab,
+    setFocusApprovalId,
+    openInspector,
+    openSettingsTab,
+    callWithStepUp,
+    notify,
+  } = params;
+
+  // Apply cold-start / runtime `goodvibes://` deep links, Back/Forward history, and SW notification routing
+  useEffect(() => {
+    let cancelled = false;
+    const applyDeepLinkHash = (
+      rawHash: string,
+      opts?: {
+        readonly targetHostScope?: string | null | undefined;
+        readonly targetEnvId?: string | undefined;
+        readonly originatingPush?: boolean | undefined;
+        readonly originatingPushAction?: string | undefined;
+      },
+    ): void => {
+      const stripped = normalizeDeepLinkPath(rawHash);
+      if (!stripped) return;
+      const [cleanPath, queryStr] = stripped.split('?');
+      const clean = (cleanPath ?? '').trim();
+      const params = new URLSearchParams(queryStr ?? '');
+      if (clean === 'settings') {
+        openSettingsTab('harnesses');
+        return;
+      }
+      if (clean.startsWith('session/')) {
+        const sid = clean.slice('session/'.length);
+        if (sid) {
+          setActiveSessionId(sid);
+          setDestination('chat');
+          if (isMobileViewport(960)) setSidebarOpen(false);
+        }
+        return;
+      }
+      if (clean === 'phone') {
+        const seq = ++deepLinkSeqRef.current;
+        setPlacesInitialTab({ tab: 'phone', seq });
+        setDestination('places');
+        if (isMobileViewport(960)) setSidebarOpen(false);
+        return;
+      }
+      if (clean === 'work') {
+        setDestination('work');
+        if (isMobileViewport(960)) setSidebarOpen(false);
+        const parsed = parseWorkApprovalParams(params);
+        if (parsed.initialTab) {
+          const seq = ++deepLinkSeqRef.current;
+          setWorkInitialTab({ tab: parsed.initialTab, seq });
+        }
+        if (parsed.pendingApproval) {
+          setFocusApprovalId(parsed.pendingApproval.approvalId);
+          if (parsed.pendingApproval.action === 'deny') {
+            const fromSwPush = opts?.originatingPush === true && opts?.originatingPushAction === 'deny';
+            const pushOwnerScope = getPushOwnerScope();
+            const rawParamHostScope = params.get('hostScope')?.trim();
+            const paramHostScope = rawParamHostScope ? resolvePushHostScope(rawParamHostScope) : null;
+            // NEVER let untrusted `?hostScope=` URL parameters override `gv_push_owner_scope`.
+            if (pushOwnerScope && paramHostScope && paramHostScope !== pushOwnerScope) {
+              notify(
+                'Ignored approval deny link whose host scope does not match the registered push owner host.',
+                'info',
+              );
+            } else if (fromSwPush) {
+              // Verified Service Worker notificationclick `postMessage` flow: enforce push owner scope strictly.
+              if (pushOwnerScope && opts?.targetHostScope && opts.targetHostScope !== pushOwnerScope) {
+                notify(
+                  'Ignored push notification deny action for a different host — switch back to the originating daemon first.',
+                  'info',
+                );
+              } else {
+                const resolvedTargetScope =
+                  pushOwnerScope
+                  ?? opts?.targetHostScope
+                  ?? resolvePushHostScope(clientRef.current);
+                setPendingApprovalAction({
+                  ...parsed.pendingApproval,
+                  targetHostScope: resolvedTargetScope,
+                  ...(opts?.targetEnvId
+                    ? { targetEnvId: opts.targetEnvId }
+                    : clientRef.current
+                      ? { targetEnvId: activeEnvIdRef.current }
+                      : {}),
+                  originatingPush: true,
+                });
+              }
+            } else {
+              // Untrusted URL hash / `goodvibes://` deep-link: NEVER auto-execute `approval.resolve(approved: false)`
+              // silently. Focus the approval and require explicit user confirmation via ConfirmDialog.
+              const activeScope = resolvePushHostScope(clientRef.current);
+              const isColdPush = params.get('originatingPush') === '1';
+              const authoritativeScope = isColdPush
+                ? (pushOwnerScope ?? activeScope)
+                : activeScope;
+              const isHostMismatch = Boolean(
+                isColdPush && pushOwnerScope && activeScope && pushOwnerScope !== activeScope,
+              );
+              if (isHostMismatch) {
+                notify(
+                  'Ignored push notification deny link for a different host — switch back to the originating daemon first.',
+                  'info',
+                );
+              } else {
+                setConfirmDenyApproval({
+                  approvalId: parsed.pendingApproval.approvalId,
+                  targetHostScope: authoritativeScope,
+                  ...(clientRef.current ? { targetEnvId: activeEnvIdRef.current } : {}),
+                  hostEpoch: hostEpochRef.current,
+                  preConnect: rawClientRef.current === null,
+                });
+              }
+            }
+          }
+        }
+        if (params.has('approvalId') || params.has('approvalAction') || params.has('hostScope') || params.has('originatingPush')) {
+          try {
+            window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#/work`);
+          } catch {
+            // Restricted history API
+          }
+        }
+        return;
+      }
+      if (clean === 'chat') {
+        const sid = params.get('sessionId');
+        if (sid) setActiveSessionId(sid);
+        if (params.get('fleetNode') || params.get('inspector') === 'fleet') {
+          openInspector('fleet');
+        }
+        setDestination('chat');
+        if (isMobileViewport(960)) setSidebarOpen(false);
+        return;
+      }
+      if (clean === 'library' || clean === 'personal' || clean === 'places') {
+        if (clean === 'places') setPlacesInitialTab(undefined);
+        setDestination(clean);
+        if (isMobileViewport(960)) setSidebarOpen(false);
+      }
+    };
+    if (window.location.hash) {
+      applyDeepLinkHash(window.location.hash);
+    }
+    void takePendingDeepLink().then((route) => {
+      if (!cancelled && route) applyDeepLinkHash(route);
+    });
+    const onHashOrPop = (): void => applyDeepLinkHash(window.location.hash || '#/chat');
+    const onDesktopDeepLink = (ev: Event): void => {
+      const detail = (ev as CustomEvent<unknown>).detail;
+      if (typeof detail === 'string' && detail) {
+        applyDeepLinkHash(detail);
+      }
+    };
+    window.addEventListener('hashchange', onHashOrPop);
+    window.addEventListener('popstate', onHashOrPop);
+    window.addEventListener('goodvibes:deep-link', onDesktopDeepLink);
+    // Reconcile SW push subscription rotations & notification click deep-links globally across all routes
+    const onSwMessage = (ev: MessageEvent): void => {
+      const data = ev.data as {
+        type?: string;
+        route?: string;
+        action?: string;
+        hostScope?: string;
+        swScope?: string;
+        originatingPush?: boolean;
+        subscription?: { endpoint?: string; keys?: { p256dh?: string; auth?: string } } | null;
+      } | null;
+      if (!matchesCurrentSwScope(data?.swScope)) {
+        return;
+      }
+      if (data?.type === 'goodvibes-navigate' && typeof data.route === 'string') {
+        const msgScope = typeof data.hostScope === 'string' && data.hostScope.trim()
+          ? resolvePushHostScope(data.hostScope)
+          : null;
+        const pushOwnerScope = getPushOwnerScope();
+        const activeScope = resolvePushHostScope(clientRef.current);
+        const effectiveTargetScope = data.originatingPush
+          ? (pushOwnerScope ?? msgScope)
+          : (msgScope ?? pushOwnerScope);
+        const isHostMismatch = Boolean(
+          (data.originatingPush && pushOwnerScope && msgScope && msgScope !== pushOwnerScope)
+          || (effectiveTargetScope && activeScope && effectiveTargetScope !== activeScope)
+          || (data.originatingPush && !effectiveTargetScope && activeEnvIdRef.current !== 'default'),
+        );
+        if (isHostMismatch) {
+          notify(
+            'Ignored push notification action for a different host — switch back to the originating daemon first.',
+            'info',
+          );
+          return;
+        }
+        applyDeepLinkHash(data.route, {
+          targetHostScope: effectiveTargetScope ?? activeScope,
+          targetEnvId: activeEnvIdRef.current,
+          originatingPush: Boolean(data.originatingPush),
+          originatingPushAction: typeof data.action === 'string' ? data.action : undefined,
+        });
+        return;
+      }
+      if (data?.type === 'goodvibes-push-subscription-changed' && data.subscription?.endpoint) {
+        const ownerScope = getPushOwnerScope();
+        let ownerClient: GoodVibesClient | null = null;
+        let ownerEnvId: string = 'default';
+        if (ownerScope) {
+          if (clientRef.current && resolvePushHostScope(clientRef.current) === ownerScope) {
+            ownerClient = clientRef.current;
+            ownerEnvId = activeEnvIdRef.current;
+          } else if (poolRef.current && !poolRef.current.isDisposed) {
+            for (const env of poolRef.current.listEnvironments()) {
+              const candidate = poolRef.current.getClient(env.environmentId);
+              if (candidate && resolvePushHostScope(candidate) === ownerScope) {
+                ownerClient = candidate;
+                ownerEnvId = env.environmentId;
+                break;
+              }
+            }
+          }
+        } else {
+          ownerClient = activeEnvIdRef.current === 'default'
+            ? clientRef.current
+            : (poolRef.current?.getClient('default') ?? null);
+          ownerEnvId = 'default';
+        }
+        if (ownerClient) {
+          void syncPushSubscriptionChange(ownerClient, data.subscription, { envId: ownerEnvId }).catch(() => {});
+        }
+      }
+    };
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', onSwMessage);
+    }
+    return () => {
+      cancelled = true;
+      window.removeEventListener('hashchange', onHashOrPop);
+      window.removeEventListener('popstate', onHashOrPop);
+      window.removeEventListener('goodvibes:deep-link', onDesktopDeepLink);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', onSwMessage);
+      }
+    };
+  }, [
+    activeEnvIdRef,
+    clientRef,
+    deepLinkSeqRef,
+    hostEpochRef,
+    notify,
+    openInspector,
+    openSettingsTab,
+    poolRef,
+    rawClientRef,
+    setActiveSessionId,
+    setConfirmDenyApproval,
+    setDestination,
+    setFocusApprovalId,
+    setPendingApprovalAction,
+    setPlacesInitialTab,
+    setSidebarOpen,
+    setWorkInitialTab,
+  ]);
+
+  // Execute queued verified Service Worker notification approval 'deny' action once daemon connection is established
+  useEffect(() => {
+    if (!pendingApprovalAction || connection !== 'connected' || !clientRef.current) return;
+    const queued = pendingApprovalAction;
+    setPendingApprovalAction(null);
+    // Only verified Service Worker notificationclick actions may auto-resolve without an extra confirm dialog.
+    if (queued.originatingPush !== true) return;
+    const activeScope = resolvePushHostScope(clientRef.current);
+    const pushOwnerScope = getPushOwnerScope();
+    const effectiveTargetScope = pushOwnerScope ?? queued.targetHostScope ?? null;
+    const isHostMismatch = Boolean(
+      (queued.targetEnvId && activeEnvIdRef.current !== queued.targetEnvId)
+      || (pushOwnerScope && queued.targetHostScope && queued.targetHostScope !== pushOwnerScope)
+      || (effectiveTargetScope && activeScope && activeScope !== effectiveTargetScope)
+      || (effectiveTargetScope && !activeScope)
+      || (!effectiveTargetScope && activeEnvIdRef.current !== 'default'),
+    );
+    if (isHostMismatch) {
+      notify(
+        'Ignored push notification deny action for a different host — switch back to the originating daemon first.',
+        'info',
+      );
+      return;
+    }
+    const reqEpoch = hostEpochRef.current;
+    if (queued.action === 'deny') {
+      void callWithStepUp('approval.resolve', { approvalId: queued.approvalId, approved: false })
+        .then(() => {
+          if (hostEpochRef.current === reqEpoch) {
+            notify('Denied approval from notification action', 'info');
+          }
+        })
+        .catch((err) => {
+          if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
+        });
+    }
+  }, [
+    activeEnvIdRef,
+    callWithStepUp,
+    clientRef,
+    connection,
+    hostEpochRef,
+    notify,
+    pendingApprovalAction,
+    setPendingApprovalAction,
+  ]);
+}

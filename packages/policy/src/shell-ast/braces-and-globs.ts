@@ -1,0 +1,507 @@
+/**
+ * Shell brace-expansion detection/expansion and POSIX glob matching.
+ */
+
+import { findAnsiCQuoteClose, findBacktickClose } from './quoting.ts';
+import { findDollarParenClose, findParamExpansionClose } from './delimiters.ts';
+
+
+export function hasUnquotedBraceExpansionAt(
+  raw: string,
+  openBraceIndex: number,
+  remainingCloseBraces?: Int32Array,
+  budget?: { steps: number; readonly limit: number; exceeded: boolean },
+): boolean {
+  if (remainingCloseBraces && remainingCloseBraces[openBraceIndex + 1]! < 1) return false;
+  let depth = 1;
+  let hasCommaOrRange = false;
+  let i = openBraceIndex + 1;
+  while (i < raw.length && depth > 0) {
+    if (budget) {
+      budget.steps += 1;
+      if (budget.steps > budget.limit) {
+        budget.exceeded = true;
+        return true;
+      }
+    }
+    if (remainingCloseBraces && depth > remainingCloseBraces[i]!) return false;
+    const ch = raw[i]!;
+    if (ch === '\\' && i + 1 < raw.length) { i += 2; continue; }
+    if (ch === "'") {
+      const c = raw.indexOf("'", i + 1);
+      if (c < 0) return false;
+      i = c + 1;
+      continue;
+    }
+    if (ch === '"') {
+      i += 1;
+      while (i < raw.length && raw[i] !== '"') {
+        if (raw[i] === '\\' && i + 1 < raw.length) { i += 2; continue; }
+        if (raw[i] === '$' && raw[i + 1] === '(') {
+          const c = findDollarParenClose(raw, i + 1);
+          if (c < 0) return false;
+          i = c + 1;
+          continue;
+        }
+        if (raw[i] === '$' && raw[i + 1] === '{') {
+          const c = findParamExpansionClose(raw, i + 1, true);
+          if (c < 0) return false;
+          i = c + 1;
+          continue;
+        }
+        if (raw[i] === '`') {
+          const c = findBacktickClose(raw, i + 1);
+          if (c < 0) return false;
+          i = c + 1;
+          continue;
+        }
+        i += 1;
+      }
+      if (i >= raw.length) return false;
+      i += 1;
+      continue;
+    }
+    if (ch === '$') {
+      const next = raw[i + 1];
+      if (next === "'") {
+        const c = findAnsiCQuoteClose(raw, i + 2);
+        if (c < 0) return false;
+        i = c + 1;
+        continue;
+      }
+      if (next === '(') {
+        const c = findDollarParenClose(raw, i + 1);
+        if (c < 0) return false;
+        i = c + 1;
+        continue;
+      }
+      if (next === '{') {
+        const c = findParamExpansionClose(raw, i + 1, false);
+        if (c < 0) return false;
+        i = c + 1;
+        continue;
+      }
+    }
+    if (ch === '`') {
+      const c = findBacktickClose(raw, i + 1);
+      if (c < 0) return false;
+      i = c + 1;
+      continue;
+    }
+    if (ch === '{') {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return hasCommaOrRange;
+      i += 1;
+      continue;
+    }
+    if (depth === 1) {
+      if (ch === ',') hasCommaOrRange = true;
+      else if (ch === '.' && raw[i + 1] === '.') hasCommaOrRange = true;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+export interface BraceExpansionResult {
+  readonly values: readonly string[];
+  readonly truncated: boolean;
+}
+
+function expandBraceSequence(inner: string, maxResults: number): { readonly items: readonly string[]; readonly truncated: boolean } | null {
+  const m = /^(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?$/.exec(inner);
+  if (m) {
+    const startRaw = m[1]!;
+    const endRaw = m[2]!;
+    const start = Number.parseInt(startRaw, 10);
+    const end = Number.parseInt(endRaw, 10);
+    let step = m[3] !== undefined ? Math.abs(Number.parseInt(m[3], 10)) : 1;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(step)) return null;
+    if (step === 0) step = 1;
+    const count = Math.floor(Math.abs(end - start) / step) + 1;
+    if (count > maxResults) return { items: [], truncated: true };
+    const startDigits = startRaw.replace(/^-/, '');
+    const endDigits = endRaw.replace(/^-/, '');
+    const padWidth =
+      (startDigits.length > 1 && startDigits.startsWith('0')) || (endDigits.length > 1 && endDigits.startsWith('0'))
+        ? Math.max(startDigits.length, endDigits.length)
+        : 0;
+    const dir = start <= end ? 1 : -1;
+    const items: string[] = [];
+    for (let k = 0; k < count; k += 1) {
+      const val = start + k * dir * step;
+      if (padWidth > 0) {
+        const neg = val < 0;
+        const absStr = String(Math.abs(val)).padStart(padWidth, '0');
+        items.push(neg ? `-${absStr}` : absStr);
+      } else {
+        items.push(String(val));
+      }
+    }
+    return { items, truncated: false };
+  }
+  const cm = /^([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d+))?$/.exec(inner);
+  if (cm) {
+    const startCode = cm[1]!.charCodeAt(0);
+    const endCode = cm[2]!.charCodeAt(0);
+    let step = cm[3] !== undefined ? Math.abs(Number.parseInt(cm[3], 10)) : 1;
+    if (!Number.isFinite(step) || step === 0) step = 1;
+    const count = Math.floor(Math.abs(endCode - startCode) / step) + 1;
+    if (count > maxResults) return { items: [], truncated: true };
+    const dir = startCode <= endCode ? 1 : -1;
+    const items: string[] = [];
+    for (let k = 0; k < count; k += 1) {
+      items.push(String.fromCharCode(startCode + k * dir * step));
+    }
+    return { items, truncated: false };
+  }
+  return null;
+}
+
+/**
+ * Bounded bash brace expansion supporting comma lists (`{a,b}`, nested `{a,{b,c}}`)
+ * AND sequence expressions (`{s..s}`, `{a..z}`, `{1..10}`, `{01..05..2}`).
+ * Skips `${...}` parameter expansions by default (`options.skipDollarBraces !== false`;
+ * pass `{ skipDollarBraces: false }` for tools like `curl` that expand `{...}` even after `$`).
+ * Sets `truncated: true` when expansion exceeds `maxResults`.
+ */
+export function expandShellBraces(
+  input: string,
+  maxResults = 64,
+  options?: { readonly skipDollarBraces?: boolean | undefined; readonly quoteAware?: boolean | undefined },
+): BraceExpansionResult {
+  if (!input.includes('{') || !input.includes('}')) {
+    return { values: [input], truncated: false };
+  }
+  const skipDollarBraces = options?.skipDollarBraces ?? true;
+  const quoteAware = options?.quoteAware ?? false;
+  let truncated = false;
+  let scanSteps = 0;
+  const maxScanSteps = Math.max(16_384, input.length * 8);
+  const skipQuotedOrExpansion = (text: string, idx: number): number => {
+    const ch = text[idx]!;
+    if (ch === '\\' && idx + 1 < text.length) return idx + 2;
+    if (ch === "'") {
+      const c = text.indexOf("'", idx + 1);
+      return c >= 0 ? c + 1 : text.length;
+    }
+    if (ch === '"') {
+      let k = idx + 1;
+      while (k < text.length && text[k] !== '"') {
+        if (text[k] === '\\' && k + 1 < text.length) { k += 2; continue; }
+        if (text[k] === '$' && text[k + 1] === '(') {
+          const c = findDollarParenClose(text, k + 1);
+          k = c >= 0 ? c + 1 : text.length;
+          continue;
+        }
+        if (text[k] === '$' && text[k + 1] === '{') {
+          const c = findParamExpansionClose(text, k + 1, true);
+          k = c >= 0 ? c + 1 : text.length;
+          continue;
+        }
+        if (text[k] === '`') {
+          const c = findBacktickClose(text, k + 1);
+          k = c >= 0 ? c + 1 : text.length;
+          continue;
+        }
+        k += 1;
+      }
+      return k < text.length ? k + 1 : text.length;
+    }
+    if (ch === '$') {
+      const next = text[idx + 1];
+      if (next === "'") {
+        const c = findAnsiCQuoteClose(text, idx + 2);
+        return c >= 0 ? c + 1 : text.length;
+      }
+      if (next === '(') {
+        const c = findDollarParenClose(text, idx + 1);
+        return c >= 0 ? c + 1 : text.length;
+      }
+      if (next === '{' && skipDollarBraces) {
+        const c = findParamExpansionClose(text, idx + 1, false);
+        return c >= 0 ? c + 1 : text.length;
+      }
+    }
+    if (ch === '`') {
+      const c = findBacktickClose(text, idx + 1);
+      return c >= 0 ? c + 1 : text.length;
+    }
+    return idx;
+  };
+  const expandOne = (text: string, depth: number): string[] => {
+    if (depth > 8 || truncated) {
+      truncated = true;
+      return [text];
+    }
+    const remainingCloseBraces = new Int32Array(text.length + 1);
+    let closeCount = 0;
+    for (let idx = text.length - 1; idx >= 0; idx -= 1) {
+      if (text[idx] === '}') closeCount += 1;
+      remainingCloseBraces[idx] = closeCount;
+    }
+    // Find the first expandable `{...}` (skipping `${...}` when `skipDollarBraces` is enabled).
+    for (let i = 0; i < text.length; i += 1) {
+      scanSteps += 1;
+      if (scanSteps > maxScanSteps) {
+        truncated = true;
+        return [text];
+      }
+      if (quoteAware) {
+        const skipped = skipQuotedOrExpansion(text, i);
+        if (skipped > i) {
+          i = skipped - 1;
+          continue;
+        }
+      } else if (text[i] === '\\' && i + 1 < text.length) {
+        i += 1;
+        continue;
+      }
+      if (text[i] !== '{' || (skipDollarBraces && i > 0 && text[i - 1] === '$')) continue;
+      if (remainingCloseBraces[i + 1]! < 1) break;
+      let braceDepth = 1;
+      let j = i + 1;
+      const parts: string[] = [];
+      let partStart = i + 1;
+      while (j < text.length && braceDepth > 0) {
+        scanSteps += 1;
+        if (scanSteps > maxScanSteps) {
+          truncated = true;
+          return [text];
+        }
+        if (braceDepth > remainingCloseBraces[j]!) break;
+        if (quoteAware) {
+          const skipped = skipQuotedOrExpansion(text, j);
+          if (skipped > j) {
+            j = skipped;
+            continue;
+          }
+        }
+        const ch = text[j]!;
+        if (ch === '\\' && j + 1 < text.length) {
+          j += 2;
+          continue;
+        }
+        if (ch === '{') braceDepth += 1;
+        else if (ch === '}') {
+          braceDepth -= 1;
+          if (braceDepth === 0) {
+            parts.push(text.slice(partStart, j));
+            break;
+          }
+        } else if (ch === ',' && braceDepth === 1) {
+          parts.push(text.slice(partStart, j));
+          partStart = j + 1;
+        }
+        j += 1;
+      }
+      if (braceDepth !== 0) continue;
+      let alternatives: readonly string[] | null = null;
+      if (parts.length > 1) {
+        alternatives = parts;
+      } else {
+        const seq = expandBraceSequence(parts[0] ?? '', maxResults);
+        if (seq) {
+          if (seq.truncated) {
+            truncated = true;
+            return [text];
+          }
+          alternatives = seq.items;
+        }
+      }
+      if (!alternatives) continue;
+      const prefix = text.slice(0, i);
+      const suffix = text.slice(j + 1);
+      const results: string[] = [];
+      for (const alt of alternatives) {
+        const combined = `${prefix}${alt}${suffix}`;
+        for (const sub of expandOne(combined, depth + 1)) {
+          results.push(sub);
+          if (results.length > maxResults) {
+            truncated = true;
+            return results.slice(0, maxResults);
+          }
+        }
+      }
+      return results;
+    }
+    return [text];
+  };
+  const values = expandOne(input, 0);
+  return { values, truncated };
+}
+
+const POSIX_CHAR_CLASSES: Readonly<Record<string, string>> = {
+  alnum: '0-9A-Za-z',
+  alpha: 'A-Za-z',
+  ascii: '\\x00-\\x7f',
+  blank: ' \\t',
+  cntrl: '\\x00-\\x1f\\x7f',
+  digit: '0-9',
+  graph: '\\x21-\\x7e',
+  lower: 'a-z',
+  print: '\\x20-\\x7e',
+  punct: '!"#$%&\'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~',
+  space: ' \\t\\r\\n\\v\\f',
+  upper: 'A-Z',
+  word: '0-9A-Za-z_',
+  xdigit: '0-9A-Fa-f',
+};
+
+function escapeRegexCharClassLiteral(ch: string): string {
+  if (ch === '\\' || ch === ']' || ch === '-' || ch === '^') return `\\${ch}`;
+  return ch;
+}
+
+/**
+ * Parse a POSIX glob bracket expression starting at `openIdx` (`pattern[openIdx] === '['`).
+ * Handles nested `[:class:]`, `[=c=]`, `[.c.]`, leading `]` / `!` / `^`, and inverted ranges
+ * (`[z-av]`, `[a-Z]`). Returns `{ regex, nextIndex }` or `{ failClosed: true }` when an unknown
+ * POSIX/collating class cannot be safely proven non-matching, or `null` if unclosed `[`.
+ */
+function compilePosixGlobBracket(
+  pattern: string,
+  openIdx: number,
+): { readonly regex: string; readonly nextIndex: number } | { readonly failClosed: true } | null {
+  let j = openIdx + 1;
+  if (j >= pattern.length) return null;
+  let negated = false;
+  if (pattern[j] === '!' || pattern[j] === '^') {
+    negated = true;
+    j += 1;
+  }
+  const bodyStart = j;
+  let closeIdx = -1;
+  if (j < pattern.length && pattern[j] === ']') {
+    j += 1;
+  }
+  while (j < pattern.length) {
+    const ch = pattern[j]!;
+    if (ch === '[' && j + 1 < pattern.length && (pattern[j + 1] === ':' || pattern[j + 1] === '=' || pattern[j + 1] === '.')) {
+      const marker = pattern[j + 1]!;
+      const endMarker = pattern.indexOf(`${marker}]`, j + 2);
+      if (endMarker >= 0) {
+        j = endMarker + 2;
+        continue;
+      }
+    }
+    if (ch === ']') {
+      closeIdx = j;
+      break;
+    }
+    j += 1;
+  }
+  if (closeIdx < 0) return null;
+
+  let parts = '';
+  let k = bodyStart;
+  while (k < closeIdx) {
+    const ch = pattern[k]!;
+    // POSIX character class `[:name:]`, equivalence class `[=c=]`, collating symbol `[.c.]`
+    if (ch === '[' && k + 1 < closeIdx && (pattern[k + 1] === ':' || pattern[k + 1] === '=' || pattern[k + 1] === '.')) {
+      const marker = pattern[k + 1]!;
+      const endMarker = pattern.indexOf(`${marker}]`, k + 2);
+      if (endMarker >= 0 && endMarker + 1 < closeIdx) {
+        const inner = pattern.slice(k + 2, endMarker);
+        if (marker === ':') {
+          const mapped = POSIX_CHAR_CLASSES[inner];
+          if (mapped === undefined) return { failClosed: true };
+          parts += mapped;
+        } else {
+          // Single-char equivalence/collating element (`[=v=]`, `[.v.]`); multi-char fails closed.
+          if (inner.length !== 1) return { failClosed: true };
+          parts += escapeRegexCharClassLiteral(inner);
+        }
+        k = endMarker + 2;
+        continue;
+      }
+    }
+    const startChar = ch;
+    const isRange =
+      k + 2 < closeIdx
+      && pattern[k + 1] === '-'
+      && !(
+        pattern[k + 2] === '['
+        && k + 3 < closeIdx
+        && (pattern[k + 3] === ':' || pattern[k + 3] === '=' || pattern[k + 3] === '.')
+      );
+    if (isRange) {
+      const endChar = pattern[k + 2]!;
+      const startCode = startChar.charCodeAt(0);
+      const endCode = endChar.charCodeAt(0);
+      if (startCode <= endCode) {
+        parts += `${escapeRegexCharClassLiteral(startChar)}-${escapeRegexCharClassLiteral(endChar)}`;
+      } else if (!negated) {
+        // Inverted range in positive class (e.g. `[z-av]` or UTF-8 collation `[a-Z]`):
+        // In C locale `z-a` is empty (while following `v` still matches); in UTF-8 collation `a-Z`
+        // spans `a-z` and `A-Z` when lowercase `startChar.toUpperCase() <= endChar`.
+        const isLowerToUpperCollation =
+          startChar >= 'a' && startChar <= 'z'
+          && endChar >= 'A' && endChar <= 'Z'
+          && startChar.toUpperCase() <= endChar;
+        if (isLowerToUpperCollation) {
+          parts += `${escapeRegexCharClassLiteral(startChar)}-zA-${escapeRegexCharClassLiteral(endChar)}`;
+        }
+      }
+      // In negated class, inverted range is conservatively empty (matches more, failing closed).
+      k += 3;
+      continue;
+    }
+    parts += escapeRegexCharClassLiteral(startChar);
+    k += 1;
+  }
+
+  let regex: string;
+  if (negated) {
+    regex = parts.length > 0 ? `[^/${parts}]` : '[^/]';
+  } else {
+    regex = parts.length > 0 ? `(?!/)[${parts}]` : '(?!)';
+  }
+  return { regex, nextIndex: closeIdx };
+}
+
+/**
+ * Test whether a POSIX shell glob pattern (`*`, `?`, `[...]`, `[!...]`, `[[:class:]]`) can match `target`.
+ * `*`, `?`, and `[...]` do not match `/`. Caps pattern length and fails CLOSED on unparseable/unknown classes.
+ */
+export function shellGlobMatches(pattern: string, target: string): boolean {
+  if (pattern === target) return true;
+  if (pattern.length > 512) return true;
+  let rx = '^';
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i]!;
+    if (ch === '*') {
+      while (i + 1 < pattern.length && pattern[i + 1] === '*') i += 1;
+      rx += '[^/]*';
+    } else if (ch === '?') {
+      rx += '[^/]';
+    } else if (ch === '[') {
+      const compiled = compilePosixGlobBracket(pattern, i);
+      if (compiled === null) {
+        rx += '\\[';
+      } else if ('failClosed' in compiled) {
+        return true;
+      } else {
+        rx += compiled.regex;
+        i = compiled.nextIndex;
+      }
+    } else if (/[.+^${}()|\\]/.test(ch)) {
+      rx += `\\${ch}`;
+    } else {
+      rx += ch;
+    }
+    i += 1;
+  }
+  rx += '$';
+  try {
+    return new RegExp(rx).test(target);
+  } catch {
+    return true;
+  }
+}

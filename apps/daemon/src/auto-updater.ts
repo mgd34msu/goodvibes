@@ -18,6 +18,7 @@ import {
   writePreviousVersionSidecar,
   type BootReceipt,
 } from './boot-rollback.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export { compareVersions };
 
@@ -291,7 +292,7 @@ export class DaemonAutoUpdater {
           }
         });
     }, Math.max(10, delayMs));
-    (this.timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.timer);
   }
 
   private async resolvePublicHttpsUrl(url: string): Promise<{ readonly url: URL; readonly addresses: readonly string[] }> {
@@ -480,7 +481,7 @@ export class DaemonAutoUpdater {
           timer = setTimeout(() => {
             reject(new Error(`Orderly shutdown exceeded ${this.handoverStopDeadlineMs}ms deadline`));
           }, this.handoverStopDeadlineMs);
-          (timer as unknown as { unref?: () => void }).unref?.();
+          unrefTimer(timer);
         }),
       ]);
     } finally {

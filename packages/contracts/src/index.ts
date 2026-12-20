@@ -652,9 +652,14 @@ export type WsServerFrame = z.infer<typeof WsServerFrameSchema>;
 // Declarative Module Registry Contract (`defineModule`)
 // ---------------------------------------------------------------------------
 
+export const RPC_EXPOSURES = ['ui', 'agent', 'internal', 'webhook', 'admin'] as const;
+export const RpcExposureSchema = z.enum(RPC_EXPOSURES);
+export type RpcExposure = z.infer<typeof RpcExposureSchema>;
+
 export interface RpcMethodRegistration<TInput = unknown, TOutput = unknown> {
   readonly method: string;
   readonly riskClass: RiskClass;
+  readonly exposure?: RpcExposure | undefined;
   readonly description: string;
   readonly inputSchema: z.ZodType<TInput>;
   readonly handler: (input: TInput) => Promise<TOutput> | TOutput;
@@ -781,3 +786,20 @@ export interface GoodVibesModule {
 export function defineModule(mod: GoodVibesModule): GoodVibesModule {
   return Object.freeze(mod);
 }
+
+/**
+ * Safely calls `.unref()` on a Node/Bun timer handle without requiring
+ * `as unknown as { unref?: () => void }` double-casts across cross-runtime code.
+ */
+export function unrefTimer(timer: unknown): void {
+  if (
+    typeof timer === 'object' &&
+    timer !== null &&
+    'unref' in timer &&
+    typeof timer.unref === 'function'
+  ) {
+    timer.unref();
+  }
+}
+
+export * from './module-ddl.ts';

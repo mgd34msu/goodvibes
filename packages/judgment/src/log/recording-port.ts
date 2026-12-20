@@ -7,7 +7,7 @@ import { types as nodeTypes } from 'node:util';
 import { answersCheckedFor, checkAnswers, projectAnswers } from '../port/answers.ts';
 import { isJudgmentFailureReason, JUDGMENT_FAILURE_REASONS, JudgmentContextLimitError, JudgmentError, type JudgmentErrorKind, type JudgmentFailureReason } from '../port/errors.ts';
 import {
-  toJson, type JsonValue, type JudgmentAttempt, type JudgmentLineage, type JudgmentPort, type JudgmentRequest,
+  toJson, type JudgmentAttempt, type JudgmentLineage, type JudgmentPort, type JudgmentRequest,
   type JudgmentResult, type Questions,
 } from '../port/types.ts';
 import { hashState, isoTime, type DecisionLog, type DecisionNote, type NewDecisionEntry } from './types.ts';
@@ -258,7 +258,7 @@ function captureRequest<Q extends Questions>(
     readonly conclude: JudgmentRequest<Q>['conclude'];
     readonly signal: AbortSignal | undefined;
   },
-): JudgmentRequest<Q> {
+): Partial<JudgmentRequest<Q>> {
   const entries: [PropertyKey, unknown][] = [];
   let hasSignal = false;
   for (const key of Reflect.ownKeys(request)) {
@@ -282,7 +282,7 @@ function captureRequest<Q extends Questions>(
   if (!hasSignal && captured.signal !== undefined) {
     entries.push(['signal', captured.signal]);
   }
-  return Object.fromEntries(entries) as unknown as JudgmentRequest<Q>;
+  return Object.fromEntries(entries) as Partial<JudgmentRequest<Q>>;
 }
 
 /** A borrowed port is as untrusted as a wire response; normalize before writing or returning it. */
@@ -391,7 +391,7 @@ export function withDecisionLog(inner: JudgmentPort, log: DecisionLog, options: 
         at,
         context,
         // Plain JSON already: the capture above is a JSON round trip.
-        questions: questions as unknown as JsonValue,
+        questions: toJson(questions),
         // Stated once for the request; its questions do not repeat it.
         ...(input.sharedContext === undefined ? {} : { sharedContext: input.sharedContext }),
         ...(input.withoutSharedContext === undefined ? {} : { withoutSharedContext: input.withoutSharedContext }),
@@ -436,7 +436,7 @@ export function withDecisionLog(inner: JudgmentPort, log: DecisionLog, options: 
           assertLogCurrent(logAssertion);
           return admitted;
         })();
-        result = projectResult(questions as unknown as Q, requestedModel, response);
+        result = projectResult(questions, requestedModel, response);
         resultToReturn = resultCapture ? response : result;
         // The returned object must freeze cleanly. Learn that now, not after an
         // answered entry is written for a result nobody can receive.

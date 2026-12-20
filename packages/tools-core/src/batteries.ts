@@ -1,5 +1,6 @@
 import { defineBattery, oneOf, STAKES_BANDS, yesNo } from '@goodvibes/judgment';
 import { registerDecisionBatteries } from '@goodvibes/policy';
+import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Developer Tooling System One decision batteries lifted from `main@0793f5bee:platform/tools/**`.
@@ -348,7 +349,7 @@ export async function withBatteryAbortSignal<T>(
   const timer = setTimeout(() => {
     controller.abort(new Error(`Battery call timed out after ${safeTimeoutMs}ms`));
   }, safeTimeoutMs);
-  (timer as unknown as { unref?: () => void }).unref?.();
+  unrefTimer(timer);
   try {
     return await fn(controller.signal);
   } finally {

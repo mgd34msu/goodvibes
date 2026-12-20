@@ -58,13 +58,17 @@ globalThis.WebSocket = GuardedWebSocket as typeof WebSocket;
 // 3. Guard Bun.connect (TCP/TLS sockets)
 const originalBunConnect = Bun.connect;
 if (typeof originalBunConnect === 'function') {
-  (Bun as unknown as { connect: typeof Bun.connect }).connect = ((opts: Parameters<typeof Bun.connect>[0]) => {
-    const host = (opts as { hostname?: string }).hostname;
-    if (host && !isAllowedHost(host)) {
-      throw new Error(`Blocked outbound Bun.connect in isolated test suite: ${host}`);
-    }
-    return originalBunConnect(opts);
-  }) as typeof Bun.connect;
+  Reflect.set(
+    Bun,
+    'connect',
+    ((opts: Parameters<typeof Bun.connect>[0]) => {
+      const host = (opts as { hostname?: string }).hostname;
+      if (host && !isAllowedHost(host)) {
+        throw new Error(`Blocked outbound Bun.connect in isolated test suite: ${host}`);
+      }
+      return originalBunConnect(opts);
+    }) as typeof Bun.connect,
+  );
 }
 
 // 4. Recursively collect ALL destination hosts from node:http / node:https / node:net / node:tls args
@@ -148,52 +152,81 @@ outProto.flushHeaders = function (this: unknown, ...args: unknown[]) {
 
 // Also guard direct default-import calls up front
 const origHttpRequest = http.request;
-(http as unknown as { request: typeof http.request }).request = ((...args: Parameters<typeof http.request>) => {
-  assertLoopbackSocketArgs('node:http request', args);
-  return origHttpRequest(...args);
-}) as typeof http.request;
+Reflect.set(
+  http,
+  'request',
+  ((...args: Parameters<typeof http.request>) => {
+    assertLoopbackSocketArgs('node:http request', args);
+    return origHttpRequest(...args);
+  }) as typeof http.request,
+);
 
 const origHttpGet = http.get;
-(http as unknown as { get: typeof http.get }).get = ((...args: Parameters<typeof http.get>) => {
-  assertLoopbackSocketArgs('node:http get', args);
-  return origHttpGet(...args);
-}) as typeof http.get;
+Reflect.set(
+  http,
+  'get',
+  ((...args: Parameters<typeof http.get>) => {
+    assertLoopbackSocketArgs('node:http get', args);
+    return origHttpGet(...args);
+  }) as typeof http.get,
+);
 
 const origHttpsRequest = https.request;
-(https as unknown as { request: typeof https.request }).request = ((...args: Parameters<typeof https.request>) => {
-  assertLoopbackSocketArgs('node:https request', args);
-  return origHttpsRequest(...args);
-}) as typeof https.request;
+Reflect.set(
+  https,
+  'request',
+  ((...args: Parameters<typeof https.request>) => {
+    assertLoopbackSocketArgs('node:https request', args);
+    return origHttpsRequest(...args);
+  }) as typeof https.request,
+);
 
 const origHttpsGet = https.get;
-(https as unknown as { get: typeof https.get }).get = ((...args: Parameters<typeof https.get>) => {
-  assertLoopbackSocketArgs('node:https get', args);
-  return origHttpsGet(...args);
-}) as typeof https.get;
+Reflect.set(
+  https,
+  'get',
+  ((...args: Parameters<typeof https.get>) => {
+    assertLoopbackSocketArgs('node:https get', args);
+    return origHttpsGet(...args);
+  }) as typeof https.get,
+);
 
 const origSocketConnect = net.Socket.prototype.connect;
-(net.Socket.prototype as unknown as { connect: typeof origSocketConnect }).connect = function (
-  this: net.Socket,
-  ...args: unknown[]
-) {
-  assertLoopbackSocketArgs('node:net socket connect', args);
-  return (origSocketConnect as (...a: unknown[]) => net.Socket).apply(this, args);
-} as typeof origSocketConnect;
+Reflect.set(
+  net.Socket.prototype,
+  'connect',
+  function (this: net.Socket, ...args: unknown[]) {
+    assertLoopbackSocketArgs('node:net socket connect', args);
+    return (origSocketConnect as (...a: unknown[]) => net.Socket).apply(this, args);
+  } as typeof origSocketConnect,
+);
 
 const origNetConnect = net.connect;
-(net as unknown as { connect: typeof net.connect }).connect = ((...args: unknown[]) => {
-  assertLoopbackSocketArgs('node:net connect', args);
-  return (origNetConnect as (...a: unknown[]) => net.Socket)(...args);
-}) as typeof net.connect;
+Reflect.set(
+  net,
+  'connect',
+  ((...args: unknown[]) => {
+    assertLoopbackSocketArgs('node:net connect', args);
+    return (origNetConnect as (...a: unknown[]) => net.Socket)(...args);
+  }) as typeof net.connect,
+);
 
 const origNetCreateConnection = net.createConnection;
-(net as unknown as { createConnection: typeof net.createConnection }).createConnection = ((...args: unknown[]) => {
-  assertLoopbackSocketArgs('node:net createConnection', args);
-  return (origNetCreateConnection as (...a: unknown[]) => net.Socket)(...args);
-}) as typeof net.createConnection;
+Reflect.set(
+  net,
+  'createConnection',
+  ((...args: unknown[]) => {
+    assertLoopbackSocketArgs('node:net createConnection', args);
+    return (origNetCreateConnection as (...a: unknown[]) => net.Socket)(...args);
+  }) as typeof net.createConnection,
+);
 
 const origTlsConnect = tls.connect;
-(tls as unknown as { connect: typeof tls.connect }).connect = ((...args: unknown[]) => {
-  assertLoopbackSocketArgs('node:tls connect', args);
-  return (origTlsConnect as (...a: unknown[]) => tls.TLSSocket)(...args);
-}) as typeof tls.connect;
+Reflect.set(
+  tls,
+  'connect',
+  ((...args: unknown[]) => {
+    assertLoopbackSocketArgs('node:tls connect', args);
+    return (origTlsConnect as (...a: unknown[]) => tls.TLSSocket)(...args);
+  }) as typeof tls.connect,
+);

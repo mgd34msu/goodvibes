@@ -1,0 +1,128 @@
+import type { JudgmentPort } from '@goodvibes/judgment';
+import type { DnsLookupFn, ResolvedDestination } from '@goodvibes/sandbox';
+import type { CdpSessionClient } from './cdp-client.ts';
+import type { ManagedChromiumManager } from './chromium-launcher.ts';
+import type { CardFieldGuard, SecretFillBatchResult, SecretFillTarget } from './secret-fill.ts';
+import type { BrowserControlSnapshot, BrowserPageControlSnapshot } from './snapshot.ts';
+import type { BrowserFetchLike, BrowserPageSession } from './url-guard.ts';
+
+export interface CdpTargetEntry {
+  readonly targetId?: string | undefined;
+  readonly cdpBaseUrl: string;
+  readonly childTargetIds?: Set<string> | undefined;
+  readonly isBrowserSession?: boolean | undefined;
+  readonly ownerToken: string;
+}
+
+export interface BrowserControllerHost {
+  readonly controllerGuardTag: string;
+  readonly pages: Map<string, BrowserPageSession>;
+  readonly cdpClients: Map<string, CdpSessionClient>;
+  readonly cdpTargetIds: Map<string, CdpTargetEntry>;
+  readonly ownPrimaryTargetIds: Set<string>;
+  readonly ownPrimaryTargetClaimCallbacks: Set<(targetId: string) => void>;
+  readonly childTargetOwners: Map<string, Set<string>>;
+  readonly cdpSupportsFrameTree: WeakSet<CdpSessionClient>;
+  readonly pageCleanupCallbacks: Map<string, () => Promise<void>>;
+  readonly pendingCloseCleanups: Set<Promise<void>>;
+  readonly internalControlSelectors: Map<string, Map<string, string>>;
+  readonly inFlightCdpOpens: Set<CdpSessionClient>;
+  readonly rebindingBlockedHosts: Set<string>;
+  readonly controlSnapshots: Map<string, BrowserPageControlSnapshot>;
+  readonly secretFilledPages: Set<string>;
+  readonly secretFilledSelectorsByPage: Map<string, Set<string>>;
+  readonly secretContainmentEpochByPage: Map<string, number>;
+  readonly armedSessionsByPage: Map<string, Set<string>>;
+  readonly guard: CardFieldGuard;
+  readonly chromiumManager: ManagedChromiumManager;
+  readonly fetchImpl: BrowserFetchLike;
+  readonly secretResolver?: ((key: string) => string | undefined) | undefined;
+  readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+  readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly allowPageWebSockets: boolean;
+
+  getClearGen(): number;
+  incrementClearGen(): number;
+  incrementSecretContainmentEpochSeq(): number;
+
+  resolveLiveUrlWithUserinfoMarker(
+    rawHref: string,
+    pageId: string,
+    sessionId?: string,
+  ): Promise<{ readonly safe: URL; readonly cleanUrl: string; readonly markedUrl: string }>;
+  recordBrowserExposure(sessionId: string, origin: string, text?: string): void;
+  sanitizeUrlForTaint(url: URL, sessionId?: string): string;
+  resolveInternalSelector(pageId: string, ctrl: BrowserControlSnapshot): string;
+  resolvePossiblyRedactedSelector(pageId: string, selector: string): string;
+  getAuthoritativeFrameInfo(
+    cdp: CdpSessionClient,
+    cdpSessionId?: string,
+  ): Promise<{
+    readonly frameId?: string | undefined;
+    readonly url?: string | undefined;
+    readonly securityOrigin?: string | undefined;
+    readonly hasFrameTree: boolean;
+  }>;
+  evaluateInIsolatedWorld(
+    cdp: CdpSessionClient,
+    expression: string,
+    options?: { readonly cdpSessionId?: string | undefined; readonly knownFrameId?: string | undefined },
+  ): Promise<{
+    readonly evalRes: Record<string, unknown>;
+    readonly frameUrl?: string | undefined;
+    readonly frameId?: string | undefined;
+    readonly isolated: boolean;
+  }>;
+  getLivePageUrl(pageId: string): Promise<string | undefined>;
+  getOrInitSecretContainmentEpoch(pageId: string): number;
+  bumpSecretContainmentEpoch(pageId: string): number;
+  pruneClosedEpochTombstones(): void;
+  assertPageLiveAndUncontained(
+    pageId: string,
+    cdp: CdpSessionClient,
+    startEpoch: number,
+    secretErrorMsg: string,
+  ): BrowserPageSession;
+  withSecretFillLock<T>(pageId: string, fn: () => Promise<T>): Promise<T>;
+  effectiveCdpBaseUrl(): string | undefined;
+  hasActiveSecretContainment(pageId: string): boolean;
+  resolveSnapshotSessionId(pageId: string, pageSessionId?: string): string | undefined;
+  scrubForPage(text: string, pageId: string, sessionId?: string): string;
+  resolveSafeDestination(rawUrl: string): Promise<ResolvedDestination>;
+  resolveSafeUrl(rawUrl: string): Promise<URL>;
+  cdpServiceFetch(
+    rawBaseUrl: string,
+    path: string,
+    init: { readonly method: 'GET' | 'PUT'; readonly timeoutMs: number },
+  ): Promise<{ readonly resp: Response; readonly resolvedBase: string }>;
+  registerChildTargetOwner(ownerToken: string, childTargetId: string): void;
+  releaseSingleChildTargetOwner(ownerToken: string, childTargetId: string): boolean;
+  releaseAllChildTargetOwners(
+    ownerToken: string | undefined,
+    childTargetIds: ReadonlySet<string> | undefined,
+    excludePrimaryTargetId?: string,
+  ): string[];
+  storePage(page: BrowserPageSession): void;
+  recordUntrustedRead(
+    page: BrowserPageSession,
+    readerSessionId: string | undefined,
+    rawUrl: string,
+    taintText?: string,
+  ): void;
+  assertPageOwnedBySession(pageId: string, callerSessionId?: string): void;
+  requireCdp(pageId: string): { page: BrowserPageSession; cdp: CdpSessionClient };
+  snapshotControls(pageId: string, readerSessionId?: string): Promise<BrowserPageControlSnapshot>;
+  fillSecretBatch(
+    pageId: string,
+    entries: readonly SecretFillTarget[],
+    sessionIdOrOpts?: string | {
+      readonly sessionId?: string | undefined;
+      readonly secretFieldNames?: readonly string[] | undefined;
+      readonly verifyPaymentFields?: boolean | undefined;
+      readonly requireCredentialInput?: boolean | undefined;
+      readonly expectedOrigin?: string | undefined;
+    },
+  ): Promise<SecretFillBatchResult>;
+}

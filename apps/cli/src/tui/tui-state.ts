@@ -672,7 +672,16 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     deps.noColor ? { ...baseCaps, capability: 'none' } : baseCaps,
   );
 
-  const state: TuiSessionState = {
+  let state!: TuiSessionState;
+  // In full-screen alt-screen compositor mode, NEVER write raw out-of-band Kitty/iTerm2 escape sequences
+  // directly to stdout (doing so scrolls/corrupts the alt-screen buffer and desyncs `frontBuffer`).
+  // Markdown already renders sanitized `[Image: <alt>]` placeholders inside the composited cell grid.
+  const mdStream = new StreamingMarkdownRenderer(() => getTuiTheme(state), undefined, {
+    syntaxHighlighter,
+    inlineImages: false,
+  });
+
+  state = {
     deps,
     client,
     cwd,
@@ -727,7 +736,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     streamSegmentSeq: 0,
     streamedRawMarkdown: '',
     activeTools: new Map(),
-    mdStream: undefined as unknown as StreamingMarkdownRenderer,
+    mdStream,
     modal: null,
     activeWorkspaceModal: null,
     modalResolve: null,
@@ -759,15 +768,6 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     pendingApprovalScopeConfirm: null,
     pendingPluginPrompts: [],
   };
-
-  // In full-screen alt-screen compositor mode, NEVER write raw out-of-band Kitty/iTerm2 escape sequences
-  // directly to stdout (doing so scrolls/corrupts the alt-screen buffer and desyncs `frontBuffer`).
-  // Markdown already renders sanitized `[Image: <alt>]` placeholders inside the composited cell grid.
-  const mdStream = new StreamingMarkdownRenderer(() => getTuiTheme(state), undefined, {
-    syntaxHighlighter,
-    inlineImages: false,
-  });
-  (state as { mdStream: StreamingMarkdownRenderer }).mdStream = mdStream;
 
   hydrateSessionFolds(state, state.activeSessionId);
   hydrateSessionTranscript(state, state.activeSessionId);

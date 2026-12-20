@@ -39,6 +39,7 @@ import type {
   PowerSourceKind,
   PowerTimerApi,
 } from './types.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 export const CAFFEINATE_PATH = '/usr/bin/caffeinate';
 export const LOG_PATH = '/usr/bin/log';
@@ -386,7 +387,7 @@ function probeCaffeinateStart(
       timer = null;
       settle(exitedEarly ? null : { child, untrack });
     }, probeMs);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
   });
 }
 

@@ -19,6 +19,7 @@ import {
   type RpcMethodRegistration,
   type SessionEvent,
   type SessionRecord,
+  unrefTimer,
 } from '@goodvibes/contracts';
 import {
   computeFleetAggregateUsage,
@@ -150,9 +151,9 @@ export function bindDualStackLoopbackCallbackServer(
             try { srv.stop(true); } catch { /* ignore */ }
           }
         }, 2_000);
-        (forceTimer as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(forceTimer);
       }, 250);
-      (drainTimer as unknown as { unref?: () => void }).unref?.();
+      unrefTimer(drainTimer);
     } else {
       for (const srv of servers) {
         try { srv.stop(true); } catch { /* ignore */ }

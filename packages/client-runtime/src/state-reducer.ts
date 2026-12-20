@@ -1,0 +1,965 @@
+import type {
+  ApprovalRecord,
+  AutonomyLevel,
+  CheckpointRecord,
+  DriverId,
+  DriverStatusRecord,
+  EventEnvelope,
+  FleetNodeRecord,
+  MessageRecord,
+  PermissionMode,
+  PreviewTargetRecord,
+  ProjectRecord,
+  QueuedMessageRecord,
+  SessionDetailSnapshot,
+  SessionEvent,
+  SessionRecord,
+  ShellSnapshot,
+  TurnUsage,
+} from '@goodvibes/contracts';
+import { permissionModeToAutonomyLevel } from '@goodvibes/contracts';
+
+export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
+
+export interface SessionRewindWatermark {
+  readonly clearedAtCursor?: number | undefined;
+  readonly upToRewinds?: readonly { readonly cursor: number; readonly upToMessageId: string }[] | undefined;
+}
+
+export interface ClientRuntimeState {
+  readonly connection: ConnectionState;
+  readonly cursor: number;
+  readonly permissionMode: PermissionMode;
+  readonly autonomyLevel: AutonomyLevel;
+  readonly defaultDriver: DriverId;
+  readonly providerDrivers: Readonly<Record<string, DriverId>>;
+  readonly drivers: readonly DriverStatusRecord[];
+  readonly projects: readonly ProjectRecord[];
+  readonly sessions: readonly SessionRecord[];
+  readonly approvals: readonly ApprovalRecord[];
+  readonly fleet: readonly FleetNodeRecord[];
+  readonly previews: readonly PreviewTargetRecord[];
+  readonly messagesBySession: Readonly<Record<string, readonly MessageRecord[]>>;
+  readonly queuedBySession: Readonly<Record<string, readonly QueuedMessageRecord[]>>;
+  readonly checkpointsBySession: Readonly<Record<string, readonly CheckpointRecord[]>>;
+  readonly ptyOutputById: Readonly<Record<string, string>>;
+  readonly ptyTotalLenById: Readonly<Record<string, number>>;
+  readonly thinkingByMessage: Readonly<Record<string, string>>;
+  readonly lastUsageBySession: Readonly<Record<string, TurnUsage>>;
+  readonly rewindBySession?: Readonly<Record<string, SessionRewindWatermark>> | undefined;
+  readonly deletedAtCursorBySession?: Readonly<Record<string, number>> | undefined;
+  readonly messageCursorById?: Readonly<Record<string, number>> | undefined;
+  readonly lastError?: string | undefined;
+}
+
+const MAX_DELETED_SESSION_TOMBSTONES = 128;
+const MAX_TRACKED_PTYS = 64;
+
+function hasOwn(record: Readonly<Record<string, unknown>> | undefined, key: string): boolean {
+  return record !== undefined && Object.prototype.hasOwnProperty.call(record, key);
+}
+
+export function getOwn<V>(record: Readonly<Record<string, V>> | undefined, key: string): V | undefined {
+  if (!record || !Object.prototype.hasOwnProperty.call(record, key)) return undefined;
+  return record[key];
+}
+
+function defineOwnProp<V>(target: Record<string, V>, key: string, value: V): void {
+  if (key === '__proto__') {
+    Object.defineProperty(target, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
+function cloneRecord<V>(record: Readonly<Record<string, V>> | undefined): Record<string, V> {
+  const next: Record<string, V> = {};
+  if (!record) return next;
+  for (const k of Object.keys(record)) {
+    defineOwnProp(next, k, record[k]!);
+  }
+  return next;
+}
+
+function setOwnRecordEntry<V>(
+  record: Readonly<Record<string, V>> | undefined,
+  key: string,
+  value: V,
+): Record<string, V> {
+  const next = cloneRecord(record);
+  defineOwnProp(next, key, value);
+  return next;
+}
+
+function deleteOwnRecordEntry<V>(
+  record: Readonly<Record<string, V>>,
+  key: string,
+): Record<string, V> {
+  const next: Record<string, V> = {};
+  for (const k of Object.keys(record)) {
+    if (k === key) continue;
+    defineOwnProp(next, k, record[k]!);
+  }
+  return next;
+}
+
+function recordDeletedSessionCursor(
+  prev: Readonly<Record<string, number>> | undefined,
+  sessionId: string,
+  cursor: number,
+): Record<string, number> {
+  const next = prev ? deleteOwnRecordEntry(prev, sessionId) : {};
+  defineOwnProp(next, sessionId, cursor);
+  const keys = Object.keys(next);
+  if (keys.length > MAX_DELETED_SESSION_TOMBSTONES) {
+    const overflow = keys.length - MAX_DELETED_SESSION_TOMBSTONES;
+    for (let i = 0; i < overflow; i += 1) {
+      delete next[keys[i]!];
+    }
+  }
+  return next;
+}
+
+function recordMessageCursors(
+  prev: Readonly<Record<string, number>> | undefined,
+  messageIds: readonly string[],
+  eventSeq: number | undefined,
+): Record<string, number> | undefined {
+  if (eventSeq === undefined || !Number.isSafeInteger(eventSeq) || eventSeq <= 0 || messageIds.length === 0) {
+    return prev ? cloneRecord(prev) : undefined;
+  }
+  const next = cloneRecord(prev);
+  for (const id of messageIds) {
+    const existing = getOwn(next, id);
+    if (existing === undefined || eventSeq > existing) {
+      defineOwnProp(next, id, eventSeq);
+    }
+  }
+  return next;
+}
+
+export function createInitialClientState(): ClientRuntimeState {
+  return {
+    connection: 'disconnected',
+    cursor: 0,
+    permissionMode: 'jev-decides',
+    autonomyLevel: 'medium',
+    defaultDriver: 'native',
+    providerDrivers: {},
+    drivers: [],
+    projects: [],
+    sessions: [],
+    approvals: [],
+    fleet: [],
+    previews: [],
+    messagesBySession: {},
+    queuedBySession: {},
+    checkpointsBySession: {},
+    ptyOutputById: {},
+    ptyTotalLenById: {},
+    thinkingByMessage: {},
+    lastUsageBySession: {},
+  };
+}
+
+export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapshot, clearDetailCaches = false): ClientRuntimeState {
+  const nextCursor = typeof snap.cursor === 'number' && Number.isSafeInteger(snap.cursor) && snap.cursor >= 0
+    ? snap.cursor
+    : state.cursor;
+  const validSessionIds = new Set(snap.sessions.map((s) => s.id));
+  const messagesBySession: Record<string, readonly MessageRecord[]> = {};
+  const queuedBySession: Record<string, readonly QueuedMessageRecord[]> = {};
+  const checkpointsBySession: Record<string, readonly CheckpointRecord[]> = {};
+  const lastUsageBySession: Record<string, NonNullable<SessionRecord['lastUsage']>> = {};
+  const thinkingByMessage: Record<string, string> = {};
+  let rewindBySession: Record<string, SessionRewindWatermark> | undefined;
+  let messageCursorById: Record<string, number> | undefined;
+  if (!clearDetailCaches) {
+    const validMessageIds = new Set<string>();
+    for (const [sid, msgs] of Object.entries(state.messagesBySession)) {
+      if (validSessionIds.has(sid)) {
+        defineOwnProp(messagesBySession, sid, msgs);
+        for (const msg of msgs) validMessageIds.add(msg.id);
+      }
+    }
+    for (const [sid, q] of Object.entries(state.queuedBySession)) {
+      if (validSessionIds.has(sid)) defineOwnProp(queuedBySession, sid, q);
+    }
+    for (const [sid, cp] of Object.entries(state.checkpointsBySession)) {
+      if (validSessionIds.has(sid)) defineOwnProp(checkpointsBySession, sid, cp);
+    }
+    for (const [sid, u] of Object.entries(state.lastUsageBySession)) {
+      if (validSessionIds.has(sid)) defineOwnProp(lastUsageBySession, sid, u);
+    }
+    for (const [mid, thinking] of Object.entries(state.thinkingByMessage)) {
+      if (validMessageIds.has(mid)) defineOwnProp(thinkingByMessage, mid, thinking);
+    }
+    if (state.rewindBySession) {
+      for (const [sid, rw] of Object.entries(state.rewindBySession)) {
+        if (validSessionIds.has(sid)) {
+          if (!rewindBySession) rewindBySession = {};
+          defineOwnProp(rewindBySession, sid, rw);
+        }
+      }
+    }
+    if (state.messageCursorById) {
+      for (const [mid, seq] of Object.entries(state.messageCursorById)) {
+        if (validMessageIds.has(mid)) {
+          if (!messageCursorById) messageCursorById = {};
+          defineOwnProp(messageCursorById, mid, seq);
+        }
+      }
+    }
+  }
+  let deletedAtCursorBySession: Record<string, number> | undefined = state.deletedAtCursorBySession
+    ? cloneRecord(state.deletedAtCursorBySession)
+    : undefined;
+  if (deletedAtCursorBySession) {
+    for (const sid of validSessionIds) {
+      if (hasOwn(deletedAtCursorBySession, sid)) {
+        deletedAtCursorBySession = deleteOwnRecordEntry(deletedAtCursorBySession, sid);
+      }
+    }
+  }
+  for (const prevSession of state.sessions) {
+    if (!validSessionIds.has(prevSession.id)) {
+      deletedAtCursorBySession = recordDeletedSessionCursor(
+        deletedAtCursorBySession,
+        prevSession.id,
+        nextCursor,
+      );
+    }
+  }
+  if (deletedAtCursorBySession && Object.keys(deletedAtCursorBySession).length === 0) {
+    deletedAtCursorBySession = undefined;
+  }
+  const {
+    rewindBySession: _prevRewind,
+    deletedAtCursorBySession: _prevDeleted,
+    messageCursorById: _prevMsgCursors,
+    ...baseState
+  } = state;
+  return {
+    ...baseState,
+    cursor: nextCursor,
+    permissionMode: snap.permissionMode,
+    autonomyLevel: snap.autonomyLevel ?? permissionModeToAutonomyLevel(snap.permissionMode),
+    defaultDriver: snap.defaultDriver,
+    providerDrivers: snap.providerDrivers,
+    drivers: snap.drivers,
+    projects: snap.projects,
+    sessions: snap.sessions,
+    approvals: snap.approvals,
+    fleet: snap.fleet,
+    previews: snap.previews,
+    messagesBySession,
+    queuedBySession,
+    checkpointsBySession,
+    ptyOutputById: {},
+    ptyTotalLenById: {},
+    thinkingByMessage,
+    lastUsageBySession,
+    ...(rewindBySession ? { rewindBySession } : {}),
+    ...(deletedAtCursorBySession ? { deletedAtCursorBySession } : {}),
+    ...(messageCursorById ? { messageCursorById } : {}),
+  };
+}
+
+export function applySessionDetail(state: ClientRuntimeState, detail: SessionDetailSnapshot): ClientRuntimeState {
+  const sid = detail.session.id;
+  const deletedAt = getOwn(state.deletedAtCursorBySession, sid);
+  if (deletedAt !== undefined && detail.cursor <= deletedAt) {
+    return state;
+  }
+  const isStaleSnapshot = typeof detail.cursor === 'number' && state.cursor > 0 && detail.cursor < state.cursor;
+  const existingMessages = getOwn(state.messagesBySession, sid) ?? [];
+  const existingById = new Map<string, MessageRecord>();
+  for (const existing of existingMessages) {
+    existingById.set(existing.id, existing);
+  }
+  let incomingMessages: readonly MessageRecord[] = detail.messages;
+  const rewind = getOwn(state.rewindBySession, sid);
+  if (isStaleSnapshot && rewind) {
+    if (rewind.clearedAtCursor !== undefined && detail.cursor < rewind.clearedAtCursor) {
+      incomingMessages = [];
+    } else if (rewind.upToRewinds) {
+      for (const rw of rewind.upToRewinds) {
+        if (detail.cursor < rw.cursor) {
+          const idx = incomingMessages.findIndex((m) => m.id === rw.upToMessageId);
+          if (idx !== -1) {
+            incomingMessages = incomingMessages.slice(0, idx + 1);
+          }
+        }
+      }
+    }
+  }
+  const detailIds = new Set<string>(incomingMessages.map((m) => m.id));
+  let thinkingByMessage: Record<string, string> | undefined;
+  let messageCursorById: Record<string, number> | undefined;
+  const mergedMessages = incomingMessages.map((m) => {
+    if (m.deliveryState === 'streaming') {
+      const existing = existingById.get(m.id);
+      if (isStaleSnapshot && existing && existing.turnId === m.turnId && existing.deliveryState !== 'streaming') {
+        if (existing.thinking && !hasOwn(thinkingByMessage ?? state.thinkingByMessage, existing.id)) {
+          if (!thinkingByMessage) thinkingByMessage = cloneRecord(state.thinkingByMessage);
+          defineOwnProp(thinkingByMessage, existing.id, existing.thinking);
+        }
+        return existing;
+      }
+      const keepContent = existing
+        && existing.deliveryState === 'streaming'
+        && existing.turnId === m.turnId
+        && existing.content.length > m.content.length
+        && existing.content.startsWith(m.content)
+        ? existing.content
+        : m.content;
+      const existingThinking = getOwn(state.thinkingByMessage, m.id);
+      const incomingThinking = m.thinking ?? '';
+      const keepThinking = existingThinking
+        && existing?.deliveryState === 'streaming'
+        && existing.turnId === m.turnId
+        && existingThinking.length > incomingThinking.length
+        && existingThinking.startsWith(incomingThinking)
+        ? existingThinking
+        : m.thinking;
+      if (keepThinking) {
+        if (!thinkingByMessage) thinkingByMessage = cloneRecord(state.thinkingByMessage);
+        defineOwnProp(thinkingByMessage, m.id, keepThinking);
+      }
+      let mergedTools = m.tools;
+      if (isStaleSnapshot && existing && existing.turnId === m.turnId && existing.tools && existing.tools.length > 0) {
+        const existingToolsByCallId = new Map(existing.tools.map((t) => [t.callId, t] as const));
+        const seenCallIds = new Set<string>();
+        const combined = (m.tools ?? []).map((t) => {
+          seenCallIds.add(t.callId);
+          return existingToolsByCallId.get(t.callId) ?? t;
+        });
+        for (const t of existing.tools) {
+          if (!seenCallIds.has(t.callId)) {
+            combined.push(t);
+          }
+        }
+        mergedTools = combined;
+      }
+      if (keepContent !== m.content || keepThinking !== m.thinking || mergedTools !== m.tools) {
+        return {
+          ...m,
+          content: keepContent,
+          ...(keepThinking !== undefined ? { thinking: keepThinking } : {}),
+          ...(mergedTools !== undefined ? { tools: mergedTools } : {}),
+        };
+      }
+      return m;
+    }
+    if (isStaleSnapshot) {
+      const existing = existingById.get(m.id);
+      const existingEventSeq = getOwn(state.messageCursorById, m.id);
+      const existingIsNewer = existingEventSeq !== undefined
+        ? existingEventSeq >= detail.cursor
+        : (existing !== undefined && existing.updatedAt >= m.updatedAt);
+      if (existing && existingIsNewer) {
+        if (existing.thinking && !hasOwn(thinkingByMessage ?? state.thinkingByMessage, existing.id)) {
+          if (!thinkingByMessage) thinkingByMessage = cloneRecord(state.thinkingByMessage);
+          defineOwnProp(thinkingByMessage, existing.id, existing.thinking);
+        }
+        return existing;
+      }
+    }
+    if (m.thinking) {
+      if (!thinkingByMessage) thinkingByMessage = cloneRecord(state.thinkingByMessage);
+      defineOwnProp(thinkingByMessage, m.id, m.thinking);
+    } else if (hasOwn(state.thinkingByMessage, m.id)) {
+      if (!thinkingByMessage) thinkingByMessage = cloneRecord(state.thinkingByMessage);
+      thinkingByMessage = deleteOwnRecordEntry(thinkingByMessage, m.id);
+    }
+    return m;
+  });
+  if (isStaleSnapshot) {
+    for (const existing of existingMessages) {
+      if (!detailIds.has(existing.id)) {
+        mergedMessages.push(existing);
+      }
+    }
+  } else {
+    for (const existing of existingMessages) {
+      if (!detailIds.has(existing.id)) {
+        if (hasOwn(thinkingByMessage ?? state.thinkingByMessage, existing.id)) {
+          if (!thinkingByMessage) thinkingByMessage = cloneRecord(state.thinkingByMessage);
+          thinkingByMessage = deleteOwnRecordEntry(thinkingByMessage, existing.id);
+        }
+        if (hasOwn(messageCursorById ?? state.messageCursorById, existing.id)) {
+          if (!messageCursorById) messageCursorById = cloneRecord(state.messageCursorById);
+          messageCursorById = deleteOwnRecordEntry(messageCursorById, existing.id);
+        }
+      }
+    }
+  }
+  const existingSession = state.sessions.find((s) => s.id === sid);
+  const nextSessions = isStaleSnapshot && existingSession
+    ? state.sessions
+    : upsertById(state.sessions, detail.session);
+  const lastUsageBySession = detail.session.lastUsage && !(isStaleSnapshot && hasOwn(state.lastUsageBySession, sid))
+    ? setOwnRecordEntry(state.lastUsageBySession, sid, detail.session.lastUsage)
+    : state.lastUsageBySession;
+  const nextMessageCursorById = messageCursorById !== undefined
+    ? (Object.keys(messageCursorById).length > 0 ? messageCursorById : undefined)
+    : state.messageCursorById;
+  const { messageCursorById: _prevMsgCursors, ...baseState } = state;
+  return {
+    ...baseState,
+    sessions: nextSessions,
+    messagesBySession: setOwnRecordEntry(state.messagesBySession, sid, mergedMessages),
+    queuedBySession: isStaleSnapshot && hasOwn(state.queuedBySession, sid)
+      ? state.queuedBySession
+      : setOwnRecordEntry(state.queuedBySession, sid, detail.queued),
+    checkpointsBySession: isStaleSnapshot && hasOwn(state.checkpointsBySession, sid)
+      ? state.checkpointsBySession
+      : setOwnRecordEntry(state.checkpointsBySession, sid, detail.checkpoints),
+    thinkingByMessage: thinkingByMessage ?? state.thinkingByMessage,
+    lastUsageBySession,
+    ...(nextMessageCursorById ? { messageCursorById: nextMessageCursorById } : {}),
+  };
+}
+
+function upsertById<T extends { readonly id: string }>(list: readonly T[], item: T): T[] {
+  const idx = list.findIndex((x) => x.id === item.id);
+  if (idx === -1) return [item, ...list];
+  const copy = [...list];
+  copy[idx] = item;
+  return copy;
+}
+
+function upsertMessage(list: readonly MessageRecord[], item: MessageRecord): MessageRecord[] {
+  const idx = list.findIndex((x) => x.id === item.id);
+  if (idx === -1) return [...list, item];
+  const copy = [...list];
+  copy[idx] = item;
+  return copy;
+}
+
+function mergeDeltaText(existing: string, delta: string, offset?: number, isEphemeral = false): string {
+  if (offset === undefined || typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
+    return existing + delta;
+  }
+  if (offset === existing.length) return existing + delta;
+  if (offset < existing.length) {
+    if (offset + delta.length <= existing.length) return existing;
+    return existing + delta.slice(existing.length - offset);
+  }
+  // offset > existing.length: drop out-of-order ephemeral chunk so durable catch-up doesn't shift indices
+  if (isEphemeral) return existing;
+  return existing + delta;
+}
+
+export function applyEnvelope(state: ClientRuntimeState, env: EventEnvelope): ClientRuntimeState {
+  if (!env || !env.event || typeof (env.event as { type?: unknown }).type !== 'string') {
+    return state;
+  }
+  const seq = env.seq;
+  if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
+    return state;
+  }
+  const eventTs = typeof env.ts === 'number' && Number.isFinite(env.ts) ? env.ts : undefined;
+  if (seq === 0) {
+    // Ephemeral live streaming delta or custom broadcast event (does not advance durable cursor)
+    return applySessionEvent(state, env.event, true, undefined, eventTs);
+  }
+  if (seq <= state.cursor) return state;
+  const next = applySessionEvent(state, env.event, false, seq, eventTs);
+  return { ...next, cursor: seq };
+}
+
+export function applySessionEvent(
+  state: ClientRuntimeState,
+  ev: SessionEvent,
+  isEphemeral = false,
+  eventSeq?: number,
+  eventTs?: number,
+): ClientRuntimeState {
+  const effectiveTs = typeof eventTs === 'number' && Number.isFinite(eventTs) ? eventTs : Date.now();
+  switch (ev.type) {
+    case 'project.upserted':
+      return { ...state, projects: upsertById(state.projects, ev.project) };
+    case 'project.deleted':
+      return { ...state, projects: state.projects.filter((p) => p.id !== ev.projectId) };
+    case 'session.created': {
+      if (hasOwn(state.deletedAtCursorBySession, ev.session.id)) {
+        const restDeleted = deleteOwnRecordEntry(state.deletedAtCursorBySession!, ev.session.id);
+        const { deletedAtCursorBySession: _prevDel, ...baseState } = state;
+        return {
+          ...baseState,
+          sessions: upsertById(state.sessions, ev.session),
+          ...(Object.keys(restDeleted).length > 0 ? { deletedAtCursorBySession: restDeleted } : {}),
+        };
+      }
+      return { ...state, sessions: upsertById(state.sessions, ev.session) };
+    }
+    case 'session.updated':
+      return { ...state, sessions: upsertById(state.sessions, ev.session) };
+    case 'session.deleted': {
+      const deletedMessages = getOwn(state.messagesBySession, ev.sessionId) ?? [];
+      const restMessages = deleteOwnRecordEntry(state.messagesBySession, ev.sessionId);
+      const restQueued = deleteOwnRecordEntry(state.queuedBySession, ev.sessionId);
+      const restCheckpoints = deleteOwnRecordEntry(state.checkpointsBySession, ev.sessionId);
+      const restUsage = deleteOwnRecordEntry(state.lastUsageBySession, ev.sessionId);
+      let nextThinking = state.thinkingByMessage;
+      let nextMsgCursors = state.messageCursorById;
+      if (deletedMessages.length > 0) {
+        let thinkingCopy = cloneRecord(state.thinkingByMessage);
+        let cursorCopy = state.messageCursorById ? cloneRecord(state.messageCursorById) : undefined;
+        for (const msg of deletedMessages) {
+          if (hasOwn(thinkingCopy, msg.id)) {
+            thinkingCopy = deleteOwnRecordEntry(thinkingCopy, msg.id);
+          }
+          if (cursorCopy && hasOwn(cursorCopy, msg.id)) {
+            cursorCopy = deleteOwnRecordEntry(cursorCopy, msg.id);
+          }
+        }
+        nextThinking = thinkingCopy;
+        nextMsgCursors = cursorCopy && Object.keys(cursorCopy).length > 0 ? cursorCopy : undefined;
+      }
+      let nextRewindBySession: Record<string, SessionRewindWatermark> | undefined;
+      if (state.rewindBySession) {
+        const restRewind = deleteOwnRecordEntry(state.rewindBySession, ev.sessionId);
+        if (Object.keys(restRewind).length > 0) {
+          nextRewindBySession = restRewind;
+        }
+      }
+      const nextDeletedBySession = recordDeletedSessionCursor(
+        state.deletedAtCursorBySession,
+        ev.sessionId,
+        eventSeq ?? state.cursor,
+      );
+      const {
+        rewindBySession: _prevRw,
+        deletedAtCursorBySession: _prevDel,
+        messageCursorById: _prevMsgCursors,
+        ...baseState
+      } = state;
+      return {
+        ...baseState,
+        sessions: state.sessions.filter((s) => s.id !== ev.sessionId),
+        approvals: state.approvals.filter((a) => a.sessionId !== ev.sessionId),
+        fleet: state.fleet.filter((f) => f.sessionId !== ev.sessionId),
+        messagesBySession: restMessages,
+        queuedBySession: restQueued,
+        checkpointsBySession: restCheckpoints,
+        lastUsageBySession: restUsage,
+        thinkingByMessage: nextThinking,
+        ...(nextRewindBySession ? { rewindBySession: nextRewindBySession } : {}),
+        deletedAtCursorBySession: nextDeletedBySession,
+        ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+      };
+    }
+    case 'session.rewound': {
+      const existing = getOwn(state.messagesBySession, ev.sessionId);
+      const cursorAtRewind = eventSeq ?? state.cursor;
+      const prevWatermark = getOwn(state.rewindBySession, ev.sessionId);
+      let nextMessagesBySession = state.messagesBySession;
+      let nextThinking = state.thinkingByMessage;
+      let nextMsgCursors = state.messageCursorById;
+      let nextWatermark: SessionRewindWatermark | undefined;
+
+      if (ev.clearAll) {
+        const removed = existing ?? [];
+        if (removed.length > 0) {
+          let copiedThinking: Record<string, string> | undefined;
+          let copiedCursors: Record<string, number> | undefined;
+          for (const msg of removed) {
+            if (hasOwn(copiedThinking ?? state.thinkingByMessage, msg.id)) {
+              if (!copiedThinking) copiedThinking = cloneRecord(state.thinkingByMessage);
+              copiedThinking = deleteOwnRecordEntry(copiedThinking, msg.id);
+            }
+            if (hasOwn(copiedCursors ?? state.messageCursorById, msg.id)) {
+              if (!copiedCursors) copiedCursors = cloneRecord(state.messageCursorById);
+              copiedCursors = deleteOwnRecordEntry(copiedCursors, msg.id);
+            }
+          }
+          if (copiedThinking) nextThinking = copiedThinking;
+          if (copiedCursors) nextMsgCursors = Object.keys(copiedCursors).length > 0 ? copiedCursors : undefined;
+        }
+        nextMessagesBySession = setOwnRecordEntry(state.messagesBySession, ev.sessionId, []);
+        nextWatermark = { clearedAtCursor: cursorAtRewind };
+      } else if (ev.upToMessageId !== undefined) {
+        const msgs = existing ?? [];
+        const idx = msgs.findIndex((m) => m.id === ev.upToMessageId);
+        if (idx !== -1) {
+          const kept = msgs.slice(0, idx + 1);
+          const removed = msgs.slice(idx + 1);
+          if (removed.length > 0) {
+            let copiedThinking: Record<string, string> | undefined;
+            let copiedCursors: Record<string, number> | undefined;
+            for (const msg of removed) {
+              if (hasOwn(copiedThinking ?? state.thinkingByMessage, msg.id)) {
+                if (!copiedThinking) copiedThinking = cloneRecord(state.thinkingByMessage);
+                copiedThinking = deleteOwnRecordEntry(copiedThinking, msg.id);
+              }
+              if (hasOwn(copiedCursors ?? state.messageCursorById, msg.id)) {
+                if (!copiedCursors) copiedCursors = cloneRecord(state.messageCursorById);
+                copiedCursors = deleteOwnRecordEntry(copiedCursors, msg.id);
+              }
+            }
+            if (copiedThinking) nextThinking = copiedThinking;
+            if (copiedCursors) nextMsgCursors = Object.keys(copiedCursors).length > 0 ? copiedCursors : undefined;
+          }
+          nextMessagesBySession = setOwnRecordEntry(state.messagesBySession, ev.sessionId, kept);
+        }
+        const prevList = prevWatermark?.upToRewinds ?? [];
+        const nextList = [...prevList, { cursor: cursorAtRewind, upToMessageId: ev.upToMessageId }].slice(-32);
+        nextWatermark = {
+          ...(prevWatermark?.clearedAtCursor !== undefined ? { clearedAtCursor: prevWatermark.clearedAtCursor } : {}),
+          upToRewinds: nextList,
+        };
+      } else {
+        return state;
+      }
+
+      const { messageCursorById: _prevMsgCursors, ...baseState } = state;
+      return {
+        ...baseState,
+        messagesBySession: nextMessagesBySession,
+        thinkingByMessage: nextThinking,
+        rewindBySession: setOwnRecordEntry(state.rewindBySession, ev.sessionId, nextWatermark),
+        ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+      };
+    }
+    case 'message.upserted': {
+      const prev = getOwn(state.messagesBySession, ev.message.sessionId) ?? [];
+      const nextThinking = ev.message.thinking !== undefined
+        ? setOwnRecordEntry(state.thinkingByMessage, ev.message.id, ev.message.thinking)
+        : state.thinkingByMessage;
+      const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.message.id], eventSeq);
+      return {
+        ...state,
+        messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.message.sessionId, upsertMessage(prev, ev.message)),
+        thinkingByMessage: nextThinking,
+        ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+      };
+    }
+    case 'queue.enqueued': {
+      const prev = (getOwn(state.queuedBySession, ev.item.sessionId) ?? []).filter((q) => q.id !== ev.item.id);
+      const shifted = ev.item.position === 0
+        ? prev.map((q) => ({ ...q, position: q.position + 1 }))
+        : prev;
+      const next = [...shifted, ev.item].sort((a, b) => a.position - b.position || a.createdAt - b.createdAt);
+      return { ...state, queuedBySession: setOwnRecordEntry(state.queuedBySession, ev.item.sessionId, next) };
+    }
+    case 'queue.edited': {
+      const prev = getOwn(state.queuedBySession, ev.sessionId) ?? [];
+      return {
+        ...state,
+        queuedBySession: setOwnRecordEntry(
+          state.queuedBySession,
+          ev.sessionId,
+          prev.map((q) => (q.id === ev.itemId ? { ...q, content: ev.content } : q)),
+        ),
+      };
+    }
+    case 'queue.deleted':
+    case 'queue.dequeued': {
+      const prev = getOwn(state.queuedBySession, ev.sessionId) ?? [];
+      return {
+        ...state,
+        queuedBySession: setOwnRecordEntry(
+          state.queuedBySession,
+          ev.sessionId,
+          prev.filter((q) => q.id !== ev.itemId),
+        ),
+      };
+    }
+    case 'turn.started': {
+      const prev = getOwn(state.messagesBySession, ev.sessionId) ?? [];
+      const placeholder: MessageRecord = {
+        id: ev.assistantMessageId,
+        sessionId: ev.sessionId,
+        turnId: ev.turnId,
+        role: 'assistant',
+        content: '',
+        driverId: ev.driverId,
+        deliveryState: 'streaming',
+        tools: [],
+        createdAt: effectiveTs,
+        updatedAt: effectiveTs,
+      };
+      const nextThinking = deleteOwnRecordEntry(state.thinkingByMessage, ev.assistantMessageId);
+      const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
+      return {
+        ...state,
+        sessions: state.sessions.map((s) =>
+          s.id === ev.sessionId ? { ...s, status: 'running', activeTurnId: ev.turnId, updatedAt: Math.max(s.updatedAt, effectiveTs) } : s,
+        ),
+        messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, upsertMessage(prev, placeholder)),
+        thinkingByMessage: nextThinking,
+        ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+      };
+    }
+    case 'turn.delta': {
+      const prev = getOwn(state.messagesBySession, ev.sessionId);
+      if (!prev) return state;
+      let changed = false;
+      const updated = prev.map((m) => {
+        if (m.id === ev.assistantMessageId && m.deliveryState === 'streaming') {
+          changed = true;
+          return {
+            ...m,
+            content: mergeDeltaText(m.content, ev.delta, ev.offset, isEphemeral),
+            deliveryState: 'streaming' as const,
+            updatedAt: Math.max(m.updatedAt, effectiveTs),
+          };
+        }
+        return m;
+      });
+      if (!changed) return state;
+      const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
+      return {
+        ...state,
+        messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, updated),
+        ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+      };
+    }
+    case 'turn.thinking_delta': {
+      const sessionKnown = state.sessions.some((s) => s.id === ev.sessionId);
+      const hasMessagesForSession = hasOwn(state.messagesBySession, ev.sessionId);
+      if (!sessionKnown && (state.sessions.length > 0 || (state.cursor > 0 && !hasMessagesForSession))) {
+        return state;
+      }
+      const existingMsg = (getOwn(state.messagesBySession, ev.sessionId) ?? []).find((m) => m.id === ev.assistantMessageId);
+      if (existingMsg && existingMsg.deliveryState !== 'streaming') {
+        return state;
+      }
+      const prev = getOwn(state.thinkingByMessage, ev.assistantMessageId) ?? '';
+      const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
+      return {
+        ...state,
+        thinkingByMessage: setOwnRecordEntry(
+          state.thinkingByMessage,
+          ev.assistantMessageId,
+          mergeDeltaText(prev, ev.delta, ev.offset, isEphemeral),
+        ),
+        ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+      };
+    }
+    case 'turn.usage': {
+      const sessionKnown = state.sessions.some((s) => s.id === ev.sessionId);
+      const hasMessagesForSession = hasOwn(state.messagesBySession, ev.sessionId);
+      if (!sessionKnown && (state.sessions.length > 0 || (state.cursor > 0 && !hasMessagesForSession))) {
+        return state;
+      }
+      return {
+        ...state,
+        lastUsageBySession: setOwnRecordEntry(state.lastUsageBySession, ev.sessionId, ev.usage),
+      };
+    }
+    case 'turn.tool_call': {
+      const prev = getOwn(state.messagesBySession, ev.sessionId);
+      if (!prev) return state;
+      const touchedIds: string[] = [];
+      const updated = prev.map((m) => {
+        if (m.turnId !== ev.turnId || m.role !== 'assistant') return m;
+        touchedIds.push(m.id);
+        const tools = [...(m.tools ?? []).filter((t) => t.callId !== ev.tool.callId), ev.tool];
+        return { ...m, tools, updatedAt: Math.max(m.updatedAt, effectiveTs) };
+      });
+      const nextMsgCursors = recordMessageCursors(state.messageCursorById, touchedIds, eventSeq);
+      return {
+        ...state,
+        messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, updated),
+        ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+      };
+    }
+    case 'turn.tool_result': {
+      const prev = getOwn(state.messagesBySession, ev.sessionId);
+      if (!prev) return state;
+      const touchedIds: string[] = [];
+      const updated = prev.map((m) => {
+        if (m.turnId !== ev.turnId || m.role !== 'assistant') return m;
+        touchedIds.push(m.id);
+        const tools = (m.tools ?? []).map((t) =>
+          t.callId === ev.callId
+            ? {
+                ...t,
+                status: ev.status,
+                ...(ev.detail !== undefined ? { detail: ev.detail } : {}),
+                ...(ev.error !== undefined ? { error: ev.error } : {}),
+                finishedAt: ev.finishedAt,
+              }
+            : t,
+        );
+        return { ...m, tools, updatedAt: Math.max(m.updatedAt, ev.finishedAt, effectiveTs) };
+      });
+      const nextMsgCursors = recordMessageCursors(state.messageCursorById, touchedIds, eventSeq);
+      return {
+        ...state,
+        messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, updated),
+        ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+      };
+    }
+    case 'turn.completed': {
+      const prev = getOwn(state.messagesBySession, ev.sessionId);
+      const nextMessagesBySession = prev
+        ? setOwnRecordEntry(
+            state.messagesBySession,
+            ev.sessionId,
+            prev.map((m) =>
+              m.id === ev.assistantMessageId
+                ? { ...m, content: ev.content, deliveryState: 'sent' as const, updatedAt: Math.max(m.updatedAt, effectiveTs) }
+                : m,
+            ),
+          )
+        : state.messagesBySession;
+      const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
+      return {
+        ...state,
+        sessions: state.sessions.map((s) =>
+          s.id === ev.sessionId && s.activeTurnId === ev.turnId
+            ? { ...s, status: 'idle', activeTurnId: null, updatedAt: Math.max(s.updatedAt, effectiveTs) }
+            : s,
+        ),
+        messagesBySession: nextMessagesBySession,
+        ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+      };
+    }
+    case 'turn.cancelled': {
+      const prev = getOwn(state.messagesBySession, ev.sessionId);
+      const nextMessagesBySession = prev
+        ? setOwnRecordEntry(
+            state.messagesBySession,
+            ev.sessionId,
+            prev.map((m) =>
+              m.id === ev.assistantMessageId
+                ? { ...m, content: ev.partialContent, deliveryState: 'cancelled' as const, updatedAt: Math.max(m.updatedAt, effectiveTs) }
+                : m,
+            ),
+          )
+        : state.messagesBySession;
+      const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
+      return {
+        ...state,
+        sessions: state.sessions.map((s) =>
+          s.id === ev.sessionId && s.activeTurnId === ev.turnId
+            ? { ...s, status: 'idle', activeTurnId: null, updatedAt: Math.max(s.updatedAt, effectiveTs) }
+            : s,
+        ),
+        messagesBySession: nextMessagesBySession,
+        ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+      };
+    }
+    case 'turn.failed': {
+      const prev = getOwn(state.messagesBySession, ev.sessionId);
+      const nextMessagesBySession = prev
+        ? setOwnRecordEntry(
+            state.messagesBySession,
+            ev.sessionId,
+            prev.map((m) =>
+              m.id === ev.assistantMessageId
+                ? {
+                    ...m,
+                    content: m.content
+                      ? (m.content.includes(ev.error) ? m.content : `${m.content}\n\n> **Error:** ${ev.error}`)
+                      : `Error: ${ev.error}`,
+                    deliveryState: 'failed' as const,
+                    updatedAt: Math.max(m.updatedAt, effectiveTs),
+                  }
+                : m,
+            ),
+          )
+        : state.messagesBySession;
+      const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
+      return {
+        ...state,
+        sessions: state.sessions.map((s) =>
+          s.id === ev.sessionId && s.activeTurnId === ev.turnId
+            ? { ...s, status: 'idle', activeTurnId: null, updatedAt: Math.max(s.updatedAt, effectiveTs) }
+            : s,
+        ),
+        messagesBySession: nextMessagesBySession,
+        ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+      };
+    }
+    case 'approval.requested':
+      return {
+        ...state,
+        approvals: upsertById(state.approvals, ev.approval),
+        sessions: state.sessions.map((s) =>
+          s.id === ev.approval.sessionId ? { ...s, status: 'waiting_approval' } : s,
+        ),
+      };
+    case 'approval.resolved': {
+      const remaining = state.approvals.filter((a) => a.id !== ev.approval.id);
+      const stillWaiting = remaining.some((a) => a.sessionId === ev.approval.sessionId);
+      return {
+        ...state,
+        approvals: remaining,
+        sessions: state.sessions.map((s) =>
+          s.id === ev.approval.sessionId && s.status === 'waiting_approval'
+            ? { ...s, status: stillWaiting ? 'waiting_approval' : (s.activeTurnId ? 'running' : 'idle') }
+            : s,
+        ),
+      };
+    }
+    case 'checkpoint.created': {
+      const prev = getOwn(state.checkpointsBySession, ev.checkpoint.sessionId) ?? [];
+      return {
+        ...state,
+        checkpointsBySession: setOwnRecordEntry(
+          state.checkpointsBySession,
+          ev.checkpoint.sessionId,
+          [ev.checkpoint, ...prev.filter((c) => c.id !== ev.checkpoint.id)],
+        ),
+      };
+    }
+    case 'fleet.upserted':
+      return { ...state, fleet: upsertById(state.fleet, ev.node) };
+    case 'fleet.removed':
+      return { ...state, fleet: state.fleet.filter((n) => n.id !== ev.nodeId) };
+    case 'preview.updated':
+      return { ...state, previews: ev.targets };
+    case 'pty.output': {
+      const prev = getOwn(state.ptyOutputById, ev.ptyId) ?? '';
+      const next = (prev + ev.chunk).slice(-64 * 1024);
+      const prevTotal = getOwn(state.ptyTotalLenById, ev.ptyId) ?? 0;
+      const nextOut = deleteOwnRecordEntry(state.ptyOutputById, ev.ptyId);
+      const nextLen = deleteOwnRecordEntry(state.ptyTotalLenById, ev.ptyId);
+      defineOwnProp(nextOut, ev.ptyId, next);
+      defineOwnProp(nextLen, ev.ptyId, prevTotal + ev.chunk.length);
+      const ptyKeys = Object.keys(nextOut);
+      if (ptyKeys.length > MAX_TRACKED_PTYS) {
+        const overflow = ptyKeys.length - MAX_TRACKED_PTYS;
+        for (let i = 0; i < overflow; i += 1) {
+          const evicted = ptyKeys[i]!;
+          delete nextOut[evicted];
+          delete nextLen[evicted];
+        }
+      }
+      return {
+        ...state,
+        ptyOutputById: nextOut,
+        ptyTotalLenById: nextLen,
+      };
+    }
+    case 'pty.exited': {
+      return {
+        ...state,
+        ptyOutputById: deleteOwnRecordEntry(state.ptyOutputById, ev.ptyId),
+        ptyTotalLenById: deleteOwnRecordEntry(state.ptyTotalLenById, ev.ptyId),
+      };
+    }
+    case 'settings.updated':
+      return {
+        ...state,
+        permissionMode: ev.permissionMode,
+        autonomyLevel: ev.autonomyLevel ?? permissionModeToAutonomyLevel(ev.permissionMode),
+        defaultDriver: ev.defaultDriver,
+        providerDrivers: ev.providerDrivers,
+      };
+    default:
+      // Custom broadcast events (e.g. phone.command, plugin.notify, plugin.prompt, plugin.event)
+      // or unknown future event variants leave core ClientRuntimeState intact.
+      return state;
+  }
+}

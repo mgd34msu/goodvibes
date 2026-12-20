@@ -17,7 +17,7 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
 import {
   classifyCredentialScope,
   resolveEffectiveCredentialScope,
@@ -432,6 +432,9 @@ function writeAllSync(fd: number, buf: Uint8Array): void {
   }
 }
 
+const CREATE_SECRETS_LOCK_TABLE_SQL = 'CREATE TABLE IF NOT EXISTS _secrets_lock (id INTEGER PRIMARY KEY CHECK (id = 1), pid INTEGER NOT NULL, updated_at INTEGER NOT NULL);';
+function ensureSecretsLockTable(db: Database): void { db.exec('PRAGMA journal_mode = DELETE;'); db.exec(CREATE_SECRETS_LOCK_TABLE_SQL); }
+function recordSecretsLockHolder(db: Database): void { db.query('INSERT INTO _secrets_lock (id, pid, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET pid = excluded.pid, updated_at = excluded.updated_at').run(process.pid, Date.now()); }
 const inProcessAsyncLockQueues = new Map<string, Promise<void>>();
 const activeInProcessAsyncLocks = new Set<string>();
 const activeInProcessSyncLocks = new Set<string>();
@@ -460,13 +463,11 @@ function withCrossProcessLock<T>(lockDbPath: string, fn: () => T): T {
   try {
     try { chmodSync(lockDbPath, 0o600); } catch { /* ignore */ }
     db.exec('PRAGMA busy_timeout = 15000;');
-    db.exec('PRAGMA journal_mode = DELETE;');
-    db.exec('CREATE TABLE IF NOT EXISTS _secrets_lock (id INTEGER PRIMARY KEY CHECK (id = 1), pid INTEGER NOT NULL, updated_at INTEGER NOT NULL);');
+    ensureSecretsLockTable(db);
     db.exec('BEGIN IMMEDIATE;');
     activeInProcessSyncLocks.add(lockKey);
     try {
-      db.query('INSERT INTO _secrets_lock (id, pid, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET pid = excluded.pid, updated_at = excluded.updated_at')
-        .run(process.pid, Date.now());
+      recordSecretsLockHolder(db);
       const res = fn();
       db.exec('COMMIT;');
       return res;
@@ -511,7 +512,7 @@ function isSqliteBusyError(err: unknown): boolean {
 function sleepAsyncUnref(ms: number): Promise<void> {
   return new Promise((resolveTimer) => {
     const timer = setTimeout(resolveTimer, ms);
-    (timer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
   });
 }
 
@@ -537,8 +538,7 @@ async function withCrossProcessLockAsync<T>(
       let backoffMs = 15;
       while (true) {
         try {
-          db.exec('PRAGMA journal_mode = DELETE;');
-          db.exec('CREATE TABLE IF NOT EXISTS _secrets_lock (id INTEGER PRIMARY KEY CHECK (id = 1), pid INTEGER NOT NULL, updated_at INTEGER NOT NULL);');
+          ensureSecretsLockTable(db);
           db.exec('BEGIN IMMEDIATE;');
           acquired = true;
           break;
@@ -552,8 +552,7 @@ async function withCrossProcessLockAsync<T>(
         }
       }
       try {
-        db.query('INSERT INTO _secrets_lock (id, pid, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET pid = excluded.pid, updated_at = excluded.updated_at')
-          .run(process.pid, Date.now());
+        recordSecretsLockHolder(db);
         activeInProcessAsyncLocks.add(lockKey);
         const res = await fn();
         db.exec('COMMIT;');
@@ -1280,20 +1279,21 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
         withCrossProcessLock(this.lockPath, fn),
       );
     }
-    let needInitLockRetry = false;
-    const result = withCrossProcessLock(this.lockPath, () => {
-      if (this.needsKeychainInitLock()) {
-        needInitLockRetry = true;
-        return undefined as unknown as T;
-      }
-      return fn();
-    });
-    if (needInitLockRetry) {
+    const outcome = withCrossProcessLock(
+      this.lockPath,
+      (): { readonly ok: true; readonly value: T } | { readonly ok: false } => {
+        if (this.needsKeychainInitLock()) {
+          return { ok: false };
+        }
+        return { ok: true, value: fn() };
+      },
+    );
+    if (!outcome.ok) {
       return withCrossProcessLock(this.initLockPath, () =>
         withCrossProcessLock(this.lockPath, fn),
       );
     }
-    return result;
+    return outcome.value;
   }
 
   private writeKeyfileExclusive(keyBytes: Buffer): boolean {

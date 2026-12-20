@@ -49,6 +49,7 @@ import {
   type WorkSignalKind,
 } from './types.ts';
 import { WorkSignalTracker } from './work-signals.ts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 const WORK_CLASSES: readonly PowerInhibitClass[] = ['idle', 'sleep'];
 const KEEP_AWAKE_CLASSES: readonly PowerInhibitClass[] = ['idle', 'sleep', 'handle-lid-switch'];
@@ -1022,7 +1023,7 @@ export class PowerManager {
         }
       });
     }, delayMs);
-    (this.powerSourcePollTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.powerSourcePollTimer);
   }
 
   private computeWorkCapDeadlineMs(): number | null {
@@ -1301,7 +1302,7 @@ export class PowerManager {
         await this.reconcileAll();
       });
     }, delayMs);
-    (this.workCapTimer as unknown as { unref?: () => void }).unref?.();
+    unrefTimer(this.workCapTimer);
   }
 
   private emitState(): void {

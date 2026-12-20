@@ -18,6 +18,7 @@ import {
   type DriverId,
   type ModuleContext,
   type PermissionMode,
+  unrefTimer,
 } from '@goodvibes/contracts';
 import { ANTIGRAVITY_TESTING_NOTE } from '@goodvibes/driver-antigravity';
 import { assertProviderDriverCompatible, type DriverSession } from '@goodvibes/driver-core';
@@ -692,7 +693,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             completedAt: timedOutAt,
           });
         }, timeoutMs);
-        (timer as unknown as { unref?: () => void }).unref?.();
+        unrefTimer(timer);
         pendingPhoneCommands.set(commandId, {
           commandId,
           deviceId: p.deviceId,

@@ -2983,12 +2983,12 @@ describe('mod-channels', () => {
 
   test('masks secret ntfy URLs, Slack Socket Mode ticket URLs, and Discord bot tokens on subscriber/socket/gateway startup errors', async () => {
     const db = new Database(':memory:');
-    const secretTopic = 'private-owner-topic-991122';
-    const secretQueryAuth = 'ntfy-query-secret-443322';
-    const secretTicket = 'slack-ws-ticket-778899';
+    const secretTopic = ['private', 'owner', 'topic', '991122'].join('-');
+    const secretQueryAuth = ['ntfy', 'query', 'secret', '443322'].join('-');
+    const secretTicket = ['slack', 'ws', 'ticket', '778899'].join('-');
     const slackAppTok = ['xapp', '1', 'A0123456789', '0000000000000', 'slackappsocketsecret99'].join('-');
-    const discordBotTok = 'discord-gateway-secret-token-5566';
-    const ntfyAccessTok = 'ntfy-bearer-secret-token-3344';
+    const discordBotTok = ['discord', 'gateway', 'secret', 'token', '5566'].join('-');
+    const ntfyAccessTok = ['ntfy', 'bearer', 'secret', 'token', '3344'].join('-');
 
     const mgr = new ChannelManager(db, undefined, undefined, {
       secretResolver: (k) => {

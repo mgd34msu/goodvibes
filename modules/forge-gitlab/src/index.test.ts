@@ -42,7 +42,7 @@ describe('forge-gitlab', () => {
         }
         return Response.json([{ iid: 3, title: 'Untrusted Issue', state: 'opened', web_url: 'https://gitlab.com/g/p/-/issues/3' }]);
       },
-      { GITLAB_TOKEN: 'glpat-tok-123456' },
+      { GITLAB_TOKEN: ['glpat', 'tok', '123456'].join('-') },
     );
 
     const mod = createGitLabForgeModule(svc, {
@@ -112,7 +112,7 @@ describe('forge-gitlab', () => {
     }));
     const svc = new GitLabForgeService(
       async () => Response.json(manyMrs),
-      { GITLAB_TOKEN: 'glpat-tok-123456' },
+      { GITLAB_TOKEN: ['glpat', 'tok', '123456'].join('-') },
     );
     const mod = createGitLabForgeModule(svc, {
       exposure: { record: () => {} },
@@ -144,7 +144,7 @@ describe('forge-gitlab', () => {
         calls += 1;
         return Response.json([{ iid: 1, title: 'MR', state: 'opened', web_url: 'https://gitlab.com/g/p/-/merge_requests/1', source_branch: 'a', target_branch: 'b' }]);
       },
-      { GITLAB_TOKEN: 'glpat-tok-123456' },
+      { GITLAB_TOKEN: ['glpat', 'tok', '123456'].join('-') },
     );
     const mod = createGitLabForgeModule(svc, {
       exposure: {

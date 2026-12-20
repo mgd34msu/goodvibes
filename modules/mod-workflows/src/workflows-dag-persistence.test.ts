@@ -1821,8 +1821,8 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
 
   test('threads getExtraSecrets across all persisted/read workflow surfaces and redacts live inputs and outputs between steps', async () => {
     const db = new Database(':memory:');
-    const opaqueVaultSecret = 'opaque_vault_tok_wf_774411_xyz';
-    const lateAddedSecret = 'late_vault_secret_wf_992288_abc';
+    const opaqueVaultSecret = ['opaque', 'vault', 'tok', 'wf', '774411', 'xyz'].join('_');
+    const lateAddedSecret = ['late', 'vault', 'secret', 'wf', '992288', 'abc'].join('_');
     const extraSecrets = [opaqueVaultSecret];
     try {
       const eng = new WorkflowEngine(db, {

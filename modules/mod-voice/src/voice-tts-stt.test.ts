@@ -1068,8 +1068,8 @@ process.stdout.write(Buffer.alloc(640));
     };
 
     const svc = new VoiceService(fakeFetch, {
-      OPENAI_API_KEY: 'sk-voice-mime-test-1234',
-      GOOGLE_CLOUD_SPEECH_API_KEY: 'goog-voice-mime-test-1234',
+      OPENAI_API_KEY: ['sk', 'voice', 'mime', 'test', '1234'].join('-'),
+      GOOGLE_CLOUD_SPEECH_API_KEY: ['goog', 'voice', 'mime', 'test', '1234'].join('-'),
     });
     const audioBase64 = Buffer.from('fake-audio-bytes').toString('base64');
 

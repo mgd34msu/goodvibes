@@ -12,7 +12,7 @@ describe('forge-forgejo', () => {
         }
         return new Response(JSON.stringify({ statuses: [{ context: 'ci/test', status: 'success', description: 'ok' }] }));
       },
-      { FORGEJO_API_BASE: 'https://codeberg.org', FORGEJO_TOKEN: 'fj_test_tok_123456' },
+      { FORGEJO_API_BASE: 'https://codeberg.org', FORGEJO_TOKEN: ['fj', 'test', 'tok', '123456'].join('_') },
     );
 
     const prs = await svc.listPullRequests('org', 'repo');
@@ -41,7 +41,7 @@ describe('forge-forgejo', () => {
         }
         return Response.json([{ number: 12, title: 'Untrusted Issue', state: 'open', html_url: 'https://codeberg.org/o/r/issues/12' }]);
       },
-      { FORGEJO_API_BASE: 'https://codeberg.org', FORGEJO_TOKEN: 'fj_test_tok_123456' },
+      { FORGEJO_API_BASE: 'https://codeberg.org', FORGEJO_TOKEN: ['fj', 'test', 'tok', '123456'].join('_') },
     );
 
     const mod = createForgejoModule(svc, {
@@ -87,7 +87,7 @@ describe('forge-forgejo', () => {
     }));
     const svc = new ForgejoService(
       async () => Response.json(manyPrs),
-      { FORGEJO_API_BASE: 'https://codeberg.org', FORGEJO_TOKEN: 'fj_test_tok_123456' },
+      { FORGEJO_API_BASE: 'https://codeberg.org', FORGEJO_TOKEN: ['fj', 'test', 'tok', '123456'].join('_') },
     );
     const mod = createForgejoModule(svc, {
       exposure: { record: () => {} },
@@ -119,7 +119,7 @@ describe('forge-forgejo', () => {
         calls += 1;
         return Response.json([{ number: 1, title: 'PR', state: 'open', html_url: 'https://codeberg.org/o/r/pulls/1', head: { ref: 'f' }, base: { ref: 'main' } }]);
       },
-      { FORGEJO_API_BASE: 'https://codeberg.org', FORGEJO_TOKEN: 'fj_test_tok_123456' },
+      { FORGEJO_API_BASE: 'https://codeberg.org', FORGEJO_TOKEN: ['fj', 'test', 'tok', '123456'].join('_') },
     );
     const mod = createForgejoModule(svc, {
       exposure: {

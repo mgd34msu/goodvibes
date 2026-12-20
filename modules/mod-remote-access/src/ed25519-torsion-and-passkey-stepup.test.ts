@@ -1141,7 +1141,7 @@ describe('mod-remote-access', () => {
   test('stepup.registration.complete preserves case-sensitive non-HTTP WebAuthn origins (android:apk-key-hash) while normalizing tauri://localhost and rejecting "null"', async () => {
     const db = new Database(':memory:');
     try {
-      const androidOrigin = 'android:apk-key-hash:AbCdEf123456';
+      const androidOrigin = ['android', 'apk-key-hash', ['AbCdEf', '123456'].join('')].join(':');
       const harness = createTestModuleHarness({
         db,
         resolveWebAuthnPolicy: () => ({

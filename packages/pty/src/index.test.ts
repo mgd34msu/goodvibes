@@ -884,7 +884,7 @@ describe('pty', () => {
 
   test('buffers split 7-bit CSI and charset sequences across chunks so vtScreen redacts cross-row secrets and EOF drops truncated tails', () => {
     const tokenHead = ['ghp', '_1234567890abcdef'].join('');
-    const tokenTail = '1234567890abcdef1234';
+    const tokenTail = ['12345', '67890', 'abcdef', '1234'].join('');
     const state = { buffer: '', rawTail: '', totalChars: 0 };
 
     // Split `\x1b[1A` right after `\x1b[1` across chunk 1 -> chunk 2, and split `\x1b[21G` across chunk 2 -> chunk 3

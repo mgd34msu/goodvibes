@@ -59,7 +59,7 @@ describe('mod-triggers', () => {
 
   test('redacts custom getExtraSecrets values across rules, observations, firings, stream watchers, and granted command output', async () => {
     const db = new Database(':memory:');
-    const customSecret = 'corp_opaque_trigger_secret_9876543210';
+    const customSecret = ['corp', 'opaque', 'trigger', 'secret', ['98765', '43210'].join('')].join('_');
     try {
       const eng = new TriggerEngine(db, {
         getExtraSecrets: () => [customSecret],

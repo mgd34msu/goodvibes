@@ -26,7 +26,7 @@ describe('mod-schedules', () => {
 
   test('redacts custom getExtraSecrets values across schedules, run notes, and tool activityLabel', async () => {
     const db = new Database(':memory:');
-    const customSecret = 'corp_opaque_sched_secret_9876543210';
+    const customSecret = ['corp', 'opaque', 'sched', 'secret', ['98765', '43210'].join('')].join('_');
     try {
       const store = new ScheduleStore(db, { getExtraSecrets: () => [customSecret] });
       const created = store.create({

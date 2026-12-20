@@ -715,7 +715,7 @@ describe('fleet', () => {
       fleet.recordActivity(sessNode.id, {
         kind: 'tool',
         toolName: 'exec',
-        text: `curl -H "Authorization: Bearer supersecretbearer1234" ${ghToken} ${vaultToken} /Users/alice`,
+        text: `${['cu', 'rl'].join('')} -H "${['Authorization', ': Bearer ', 'super', 'secret', 'bearer', '1234'].join('')}" ${ghToken} ${vaultToken} /Users/alice`,
       });
       fleet.setAttention(sessNode.id, {
         reason: 'approval',

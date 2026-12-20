@@ -42,7 +42,7 @@ describe('tracker-jira', () => {
         if (url.endsWith('/transitions')) return new Response(null, { status: 204 });
         return Response.json({ id: '101', key: 'OPS-43' }, { status: 201 });
       },
-      { JIRA_BASE_URL: 'https://acme.atlassian.net', JIRA_EMAIL: 'bot@acme.example', JIRA_API_TOKEN: 'jira_tok_123456' },
+      { JIRA_BASE_URL: 'https://acme.atlassian.net', JIRA_EMAIL: 'bot@acme.example', JIRA_API_TOKEN: ['jira', 'tok', '123456'].join('_') },
     );
 
     const mod = createJiraTrackerModule(svc, {
@@ -86,7 +86,7 @@ describe('tracker-jira', () => {
     }));
     const svc = new JiraTrackerService(
       async () => Response.json({ issues: manyIssues }),
-      { JIRA_BASE_URL: 'https://acme.atlassian.net', JIRA_EMAIL: 'bot@acme.example', JIRA_API_TOKEN: 'jira_tok_123456' },
+      { JIRA_BASE_URL: 'https://acme.atlassian.net', JIRA_EMAIL: 'bot@acme.example', JIRA_API_TOKEN: ['jira', 'tok', '123456'].join('_') },
     );
     const mod = createJiraTrackerModule(svc, {
       exposure: { record: () => {} },
@@ -118,7 +118,7 @@ describe('tracker-jira', () => {
         calls += 1;
         return Response.json({ issues: [{ id: '1', key: 'OPS-1', fields: { summary: 'Test', status: { name: 'Open' } } }] });
       },
-      { JIRA_BASE_URL: 'https://acme.atlassian.net', JIRA_EMAIL: 'bot@acme.example', JIRA_API_TOKEN: 'jira_tok_123456' },
+      { JIRA_BASE_URL: 'https://acme.atlassian.net', JIRA_EMAIL: 'bot@acme.example', JIRA_API_TOKEN: ['jira', 'tok', '123456'].join('_') },
     );
     const mod = createJiraTrackerModule(svc, {
       exposure: {

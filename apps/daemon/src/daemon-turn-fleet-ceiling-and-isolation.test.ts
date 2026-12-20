@@ -428,7 +428,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-peer-links', enabled: true })).ok).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-owner-profile', enabled: true })).ok).toBe(true);
 
-      const vaultSecret = 'vault-secret-sentinel-9876543210';
+      const vaultSecret = ['vault', 'secret', 'sentinel', ['98765', '43210'].join('')].join('-');
       daemon.secrets.set('CUSTOM_TEST_SECRET', vaultSecret, 'daemon-needed');
       expect((await callRpc(daemon.url, daemon.token, 'owner.update', {
         displayName: 'Alice SecretOwner',

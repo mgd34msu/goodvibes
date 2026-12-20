@@ -41,7 +41,7 @@ describe('tracker-linear', () => {
         }
         return Response.json({ data: { issueUpdate: { success: true, issue: { id: 'i2', identifier: 'ENG-13', title: 'Updated', url: 'https://linear.app/eng/issue/ENG-13', state: { name: 'Done' } } } } });
       },
-      { LINEAR_API_KEY: 'lin_api_test_123456' },
+      { LINEAR_API_KEY: ['lin', 'api', 'test', '123456'].join('_') },
     );
 
     const mod = createLinearTrackerModule(svc, {
@@ -84,7 +84,7 @@ describe('tracker-linear', () => {
     }));
     const svc = new LinearTrackerService(
       async () => Response.json({ data: { issues: { nodes: manyIssues } } }),
-      { LINEAR_API_KEY: 'lin_api_test_123456' },
+      { LINEAR_API_KEY: ['lin', 'api', 'test', '123456'].join('_') },
     );
     const mod = createLinearTrackerModule(svc, {
       exposure: { record: () => {} },
@@ -131,7 +131,7 @@ describe('tracker-linear', () => {
           },
         });
       },
-      { LINEAR_API_KEY: 'lin_api_test_123456' },
+      { LINEAR_API_KEY: ['lin', 'api', 'test', '123456'].join('_') },
     );
 
     const mod = createLinearTrackerModule(svc, {

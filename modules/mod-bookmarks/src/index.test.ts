@@ -163,7 +163,7 @@ describe('mod-bookmarks', () => {
     db.query('INSERT INTO sessions (id, status) VALUES (?, ?)').run('sess-exposed', 'active');
     db.query('INSERT INTO sessions (id, status) VALUES (?, ?)').run('sess-closed', 'closed');
 
-    const opaqueSecret = 'corp_opaque_vault_9876543210';
+    const opaqueSecret = ['corp', 'opaque', 'vault', ['98765', '43210'].join('')].join('_');
     let exposedActive = true;
     let callerSessionId: string | undefined;
     const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();

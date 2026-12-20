@@ -95,3 +95,24 @@ b829896fceda7e9d1154d46df6421ab65cd4c331:packages/engine/platform/src/platform/p
 # two exact published historical findings.
 6a3e55d0b87cfb8f5004e630389c9a4f380c9827:packages/engine/test/r20-track-b-security.test.ts:generic-api-key:382
 6a3e55d0b87cfb8f5004e630389c9a4f380c9827:packages/engine/test/r20-track-b-security.test.ts:generic-api-key:394
+
+# Synthetic unit-test fixtures (redaction/secret-scoping/shell-AST test values,
+# never real credentials). The current tests assemble these strings dynamically
+# at run time; these exempt only the exact published historical findings.
+32f315824cf059373245fa4dc4cba7c5e0f8971c:modules/mod-remote-access/src/ed25519-torsion-and-passkey-stepup.test.ts:generic-api-key:1144
+32f315824cf059373245fa4dc4cba7c5e0f8971c:packages/pty/src/index.test.ts:generic-api-key:887
+33e8f4ea0e909ac98d727689cbae8df3e661b7bf:modules/forge-forgejo/src/index.test.ts:generic-api-key:122
+33e8f4ea0e909ac98d727689cbae8df3e661b7bf:modules/forge-gitlab/src/index.test.ts:generic-api-key:147
+33e8f4ea0e909ac98d727689cbae8df3e661b7bf:modules/mod-bookmarks/src/index.test.ts:generic-api-key:166
+33e8f4ea0e909ac98d727689cbae8df3e661b7bf:modules/mod-triggers/src/index.test.ts:generic-api-key:59
+33e8f4ea0e909ac98d727689cbae8df3e661b7bf:modules/mod-schedules/src/index.test.ts:generic-api-key:29
+33e8f4ea0e909ac98d727689cbae8df3e661b7bf:modules/tracker-jira/src/index.test.ts:generic-api-key:121
+33e8f4ea0e909ac98d727689cbae8df3e661b7bf:modules/mod-workflows/src/workflows-dag-persistence.test.ts:generic-api-key:1824
+33e8f4ea0e909ac98d727689cbae8df3e661b7bf:modules/mod-workflows/src/workflows-dag-persistence.test.ts:generic-api-key:1825
+363a40116fa1022df5d236586bd57a0576df4cd0:modules/mod-channels/src/channels-routing.test.ts:generic-api-key:2960
+363a40116fa1022df5d236586bd57a0576df4cd0:modules/tracker-linear/src/index.test.ts:generic-api-key:134
+363a40116fa1022df5d236586bd57a0576df4cd0:modules/mod-voice/src/voice-tts-stt.test.ts:generic-api-key:1071
+363a40116fa1022df5d236586bd57a0576df4cd0:modules/mod-voice/src/voice-tts-stt.test.ts:generic-api-key:1072
+363a40116fa1022df5d236586bd57a0576df4cd0:packages/fleet/src/index.test.ts:curl-auth-header:718
+363a40116fa1022df5d236586bd57a0576df4cd0:apps/daemon/src/daemon-turn-fleet-ceiling-and-isolation.test.ts:generic-api-key:431
+363a40116fa1022df5d236586bd57a0576df4cd0:packages/policy/src/shell-ast/shell-ast-braces-wrappers-interpreters-and-recipients.test.ts:curl-auth-user:312

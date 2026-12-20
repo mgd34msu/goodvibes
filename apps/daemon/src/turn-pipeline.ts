@@ -1,0 +1,2347 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import {
+  autonomyLevelToPermissionMode,
+  DriverIdSchema,
+  getAutonomyLevelSpec,
+  permissionModeToAutonomyLevel,
+  type AutonomyLevel,
+  type DriverId,
+  type PermissionMode,
+  type ReasoningEffort,
+} from '@goodvibes/contracts';
+import { ANTIGRAVITY_TESTING_NOTE } from '@goodvibes/driver-antigravity';
+import {
+  detectUnverifiableCommand,
+  extractHarnessApprovalTargets,
+  hasHarnessWritePayload,
+  resolveEffectiveHarnessRiskClass,
+  type DriverSession,
+  type DriverTurnUsage,
+} from '@goodvibes/driver-core';
+import {
+  BUILTIN_PROVIDERS,
+  type ContextEditEntry,
+  type DecisionRouterTier,
+  type NativeDriverSession,
+  type NativeDriverTurnCallbacks,
+  type NativePriorHistoryMessage,
+} from '@goodvibes/driver-native';
+import { buildTurnKnowledgeInjection } from '@goodvibes/mod-knowledge';
+import { sanitizeLegacyProfileMarkdown } from '@goodvibes/mod-owner-profile';
+import { intersectModeCeiling } from '@goodvibes/mod-peer-links';
+import { buildAvailableSkillsIndex, SkillsIndexDeltaTracker } from '@goodvibes/mod-skills';
+import type { WorkflowStepDef, WorkflowStepRunContext, WorkflowToolRunner } from '@goodvibes/mod-workflows';
+import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
+import { redactLocalText } from '@goodvibes/redaction';
+import {
+  CodeIndexReindexScheduler,
+  CodeIndexStore,
+  createBuiltinCoreTools,
+  createCodebaseTools,
+  createCodemodeTools,
+  EmbeddingProviderRegistry,
+  RESERVED_BUILTIN_PROVIDER_IDS,
+} from '@goodvibes/tools-core';
+import {
+  createHiddenCheckpoint,
+  createWorktree,
+  pruneHiddenCheckpoints,
+  removeManagedWorktree,
+} from '@goodvibes/vcs-git';
+import { requestPrincipalStorage } from './auth-principals.ts';
+import type {
+  DaemonContext,
+  NarrowSessionCeilingOverrides,
+  SpawnDelegatedSessionRequest,
+  SpawnDelegatedSessionResult,
+} from './daemon-context.ts';
+
+const MAX_DELEGATE_DEPTH = 3;
+const MAX_CONCURRENT_SUBAGENTS = 8;
+
+const BUILTIN_VIRTUAL_ROUTE_RESERVED_PROVIDERS: ReadonlySet<string> = new Set([
+  ...RESERVED_BUILTIN_PROVIDER_IDS,
+  ...BUILTIN_PROVIDERS.map((p) => p.id.toLowerCase()),
+]);
+
+function isExplicitBuiltinProviderModel(modelId: string): boolean {
+  const trimmed = modelId.trim();
+  const slashIdx = trimmed.indexOf('/');
+  if (slashIdx > 0) {
+    return BUILTIN_VIRTUAL_ROUTE_RESERVED_PROVIDERS.has(trimmed.slice(0, slashIdx).toLowerCase());
+  }
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx > 0) {
+    return BUILTIN_VIRTUAL_ROUTE_RESERVED_PROVIDERS.has(trimmed.slice(0, colonIdx).toLowerCase());
+  }
+  return false;
+}
+
+export interface DaemonTurnPipeline {
+  readonly markPeerExposed: (sessionId: string) => void;
+  readonly clearPeerExposed: (sessionId: string) => void;
+  readonly isPeerExposed: (sessionId: string) => boolean;
+  readonly hasPeerExposedSessions: () => boolean;
+  readonly narrowSessionCeiling: (
+    sessionId: string,
+    sourceSessionId?: string,
+    extraOverrides?: NarrowSessionCeilingOverrides,
+  ) => void;
+  readonly spawnDelegatedSession: (req: SpawnDelegatedSessionRequest) => Promise<SpawnDelegatedSessionResult>;
+  readonly wireLifecycleHooks: () => void;
+  readonly registerCoreTools: () => void;
+  readonly wireTurnExecutor: () => void;
+  readonly runWorkflowStepInDaemon: (
+    step: WorkflowStepDef,
+    priorOutputs: Readonly<Record<string, string>>,
+    signal?: AbortSignal,
+    context?: WorkflowStepRunContext,
+  ) => Promise<string>;
+  readonly runWorkflowToolInDaemon: WorkflowToolRunner;
+}
+
+export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipeline {
+  const {
+    options,
+    dataDir,
+    dbPath,
+    daemonShutdownAbort,
+    secrets,
+    sink,
+    policy,
+    engine,
+    tools,
+    drivers,
+    harnessProviderService,
+    fleet,
+    pluginHost,
+    exposure,
+    live,
+    activeDriverSessions,
+    activeTurnPowerReasons,
+    turnVirtualModelOverridesStorage,
+    skillsDeltaTrackers,
+    skillsTurnOneRendered,
+    skillsTurnOneIndex,
+    getTurnInjectionHistory,
+    pausedFleetSessions,
+    pendingContextEdits,
+    delegatedChildSessions,
+    delegationDepth,
+    codeIndexStores,
+    codeIndexSchedulers,
+    hasOsContainment,
+    secretValuesProvider,
+    assertDriverAllowedByManagedPolicy,
+    resolveEmbeddingProvider,
+    resolveTargetProject,
+    resolveSessionCwd,
+    runPreSessionHooks,
+    markTriggerOrigin,
+    isTriggerOrigin,
+    markDelegatedChild,
+    releaseDelegatedChild,
+    deleteSessionProvenance,
+  } = daemon;
+
+  sink.db.exec(`
+    CREATE TABLE IF NOT EXISTS daemon_peer_sessions (
+      session_id TEXT PRIMARY KEY,
+      marked_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS daemon_workflow_run_sessions (
+      run_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (run_id, session_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_daemon_workflow_run_sessions_run
+      ON daemon_workflow_run_sessions (run_id, created_at ASC);
+    CREATE TABLE IF NOT EXISTS daemon_workflow_run_taint (
+      run_id TEXT PRIMARY KEY,
+      exposed INTEGER NOT NULL DEFAULT 0,
+      peer_exposed INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+  const peerExposedSessions = new Set<string>(
+    sink.db.query<{ session_id: string }, []>('SELECT session_id FROM daemon_peer_sessions').all().map((r) => r.session_id),
+  );
+
+  const markPeerExposed = (sessionId: string): void => {
+    if (peerExposedSessions.has(sessionId)) return;
+    peerExposedSessions.add(sessionId);
+    if (!live.daemonStopped && !sink.isClosed()) {
+      try {
+        sink.db.query('INSERT OR IGNORE INTO daemon_peer_sessions (session_id, marked_at) VALUES (?, ?)').run(sessionId, Date.now());
+      } catch { /* ignore if sink closed */ }
+    }
+  };
+
+  const clearPeerExposed = (sessionId: string): void => {
+    peerExposedSessions.delete(sessionId);
+    if (!live.daemonStopped && !sink.isClosed()) {
+      try {
+        sink.db.query('DELETE FROM daemon_peer_sessions WHERE session_id = ?').run(sessionId);
+      } catch { /* ignore if sink closed */ }
+    }
+  };
+
+  const isPeerExposed = (sid: string): boolean =>
+    peerExposedSessions.has(sid)
+    || exposure.get(sid).some((e) => e.surface === 'peer')
+    || exposure.isIncomplete(sid);
+
+  const isAutonomousSession = (sid: string): boolean =>
+    delegatedChildSessions.has(sid) || (delegationDepth.get(sid) ?? 0) > 0 || isTriggerOrigin(sid);
+
+  const effectiveGateTurnInputParty = (sid: string) => {
+    const ovParty = engine.getSessionOverrides(sid)?.turnInputParty;
+    if (ovParty?.party === 'other') return ovParty;
+    if (isPeerExposed(sid)) return { party: 'other' as const, who: 'peer' };
+    return ovParty;
+  };
+
+  const narrowSessionCeiling = (
+    sessionId: string,
+    sourceSessionId?: string,
+    extraOverrides?: NarrowSessionCeilingOverrides,
+  ): void => {
+    if (!sink.getSession(sessionId)) return;
+    const caller = requestPrincipalStorage.getStore();
+    const peerCeiling = caller?.kind === 'device' ? caller.peerCeiling : undefined;
+    if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
+      markPeerExposed(sessionId);
+      exposure.record(sessionId, 'peer', caller.deviceId);
+    }
+    if (sourceSessionId && isPeerExposed(sourceSessionId)) {
+      markPeerExposed(sessionId);
+    }
+    const existing = engine.getSessionOverrides(sessionId);
+    const sourceOverride = sourceSessionId ? engine.getSessionOverrides(sourceSessionId) : undefined;
+    const hostMode = policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'));
+    const hasCeiling = Boolean(
+      peerCeiling || existing?.permissionMode || sourceOverride?.permissionMode || extraOverrides?.permissionMode,
+    );
+    let narrowedPermission: PermissionMode | undefined;
+    if (hasCeiling) {
+      narrowedPermission = hostMode;
+      if (existing?.permissionMode) narrowedPermission = intersectModeCeiling(narrowedPermission, existing.permissionMode);
+      if (sourceOverride?.permissionMode) narrowedPermission = intersectModeCeiling(narrowedPermission, sourceOverride.permissionMode);
+      if (peerCeiling) narrowedPermission = intersectModeCeiling(narrowedPermission, peerCeiling);
+      if (extraOverrides?.permissionMode) narrowedPermission = intersectModeCeiling(narrowedPermission, extraOverrides.permissionMode);
+    }
+    const autonomyCandidates = [
+      existing?.autonomyLevel,
+      sourceOverride?.autonomyLevel,
+      extraOverrides?.autonomyLevel,
+    ].filter((lvl): lvl is AutonomyLevel => lvl !== undefined);
+    if (hasCeiling || autonomyCandidates.length > 0) {
+      autonomyCandidates.push(policy.clampAutonomyLevel(sink.getAutonomyLevel()));
+    }
+    if (peerCeiling) {
+      autonomyCandidates.push(permissionModeToAutonomyLevel(peerCeiling));
+    }
+    let narrowedAutonomy: AutonomyLevel | undefined;
+    if (autonomyCandidates.length > 0) {
+      narrowedAutonomy = autonomyCandidates.reduce((tightest, cur) =>
+        getAutonomyLevelSpec(cur).index < getAutonomyLevelSpec(tightest).index ? cur : tightest,
+      );
+      if (
+        narrowedPermission !== undefined
+        && autonomyLevelToPermissionMode(narrowedAutonomy) !== narrowedPermission
+      ) {
+        const modeAutonomy = permissionModeToAutonomyLevel(narrowedPermission);
+        if (getAutonomyLevelSpec(modeAutonomy).index < getAutonomyLevelSpec(narrowedAutonomy).index) {
+          narrowedAutonomy = modeAutonomy;
+        }
+      }
+    }
+    const peerExposedNow = Boolean(
+      (caller?.kind === 'device' && caller.peerCeiling !== undefined)
+      || isPeerExposed(sessionId),
+    );
+    const peerFallbackParty = peerExposedNow
+      ? {
+          party: 'other' as const,
+          who: caller?.kind === 'device' ? caller.deviceId : 'peer',
+        }
+      : undefined;
+    const mergedParty =
+      existing?.turnInputParty?.party === 'other'
+        ? existing.turnInputParty
+        : sourceOverride?.turnInputParty?.party === 'other'
+          ? sourceOverride.turnInputParty
+          : extraOverrides?.turnInputParty?.party === 'other'
+            ? extraOverrides.turnInputParty
+            : peerFallbackParty
+              ?? extraOverrides?.turnInputParty
+              ?? existing?.turnInputParty
+              ?? sourceOverride?.turnInputParty;
+    const mergedReasoning = extraOverrides?.reasoningEffort ?? existing?.reasoningEffort ?? sourceOverride?.reasoningEffort;
+    const mergedPrompt = extraOverrides?.systemPrompt ?? existing?.systemPrompt ?? sourceOverride?.systemPrompt;
+    if (
+      narrowedPermission !== undefined
+      || narrowedAutonomy !== undefined
+      || mergedParty !== undefined
+      || mergedReasoning !== undefined
+      || mergedPrompt !== undefined
+    ) {
+      engine.setSessionOverrides(sessionId, {
+        ...(narrowedPermission !== undefined ? { permissionMode: narrowedPermission } : {}),
+        ...(narrowedAutonomy !== undefined ? { autonomyLevel: narrowedAutonomy } : {}),
+        ...(mergedParty !== undefined ? { turnInputParty: mergedParty } : {}),
+        ...(mergedReasoning !== undefined ? { reasoningEffort: mergedReasoning } : {}),
+        ...(mergedPrompt !== undefined ? { systemPrompt: mergedPrompt } : {}),
+      });
+    }
+  };
+
+  // In-flight delegation slot reservations (prevents concurrency-cap TOCTOU across async worktree/hook awaits)
+  const pendingDelegateReservations = new Set<string>();
+
+  // Unified subagent delegation helper shared by the `delegate` tool, `mod-contracts`, and `delegate.spawn` RPC
+  const spawnDelegatedSession = async (
+    req: SpawnDelegatedSessionRequest,
+  ): Promise<SpawnDelegatedSessionResult> => {
+    const parentDepth = req.parentSessionId ? (delegationDepth.get(req.parentSessionId) ?? 0) : 0;
+    if (parentDepth >= MAX_DELEGATE_DEPTH) {
+      throw new Error(`Delegation depth limit (${MAX_DELEGATE_DEPTH}) reached; cannot spawn nested subagent`);
+    }
+    const activeOrPendingCount = delegatedChildSessions.size + pendingDelegateReservations.size;
+    if (activeOrPendingCount >= MAX_CONCURRENT_SUBAGENTS) {
+      throw new Error(`Maximum concurrent subagents (${MAX_CONCURRENT_SUBAGENTS}) reached; wait for an active subagent to finish`);
+    }
+    const hasConcurrentSubagent = activeOrPendingCount > 0;
+    const reservationId = `pending_${randomUUID()}`;
+    pendingDelegateReservations.add(reservationId);
+    try {
+      const parent = req.parentSessionId ? sink.getSession(req.parentSessionId) : undefined;
+      const project = resolveTargetProject(req.projectId ?? parent?.projectId, 'spawn delegated subagent');
+      const projectId = project.id;
+      const parsedDriver = req.driverId ? DriverIdSchema.safeParse(req.driverId) : undefined;
+      if (parsedDriver && !parsedDriver.success) {
+        throw new Error(`Invalid driverId for delegate: "${req.driverId}"`);
+      }
+      if (parsedDriver?.data === 'antigravity') {
+        throw new Error('Antigravity driver is paused for live execution pending ToS/AUP clarification');
+      }
+      const effectiveDelegateDriver = parsedDriver?.data ?? sink.getSetting<DriverId>('drivers.default', 'native');
+      assertDriverAllowedByManagedPolicy(effectiveDelegateDriver);
+
+      let effectiveWorktreePath = req.worktreePath;
+      let effectiveBranchName = req.branchName;
+      let provisionedWorktree = false;
+      const shouldProvisionWorktree =
+        !effectiveWorktreePath
+        && (req.worktree === true || (req.worktree !== false && hasConcurrentSubagent))
+        && existsSync(join(project.path, '.git'));
+      if (shouldProvisionWorktree) {
+        const slug = `${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
+        const branch = `gv/subagent-${slug}`;
+        const targetPath = join(dataDir, 'worktrees', `subagent-${slug}`);
+        try {
+          const wt = await createWorktree({
+            repoRoot: project.path,
+            branchName: branch,
+            worktreePath: targetPath,
+          });
+          effectiveWorktreePath = wt.path;
+          effectiveBranchName = wt.branch;
+          provisionedWorktree = true;
+        } catch (err) {
+          if (req.worktree === true) {
+            throw err;
+          }
+          // Best-effort isolation for implicit concurrent subagents if repo has no commits yet
+        }
+      }
+
+      let createdChildId: string | undefined;
+      try {
+        await runPreSessionHooks({
+          projectId,
+          title: req.title,
+          cwd: effectiveWorktreePath ?? project.path,
+          driverId: effectiveDelegateDriver,
+          ...(req.model ? { model: req.model } : {}),
+          source: 'delegate',
+        });
+        const child = engine.createSession({
+          projectId,
+          ...(req.parentSessionId ? { parentSessionId: req.parentSessionId } : {}),
+          title: req.title,
+          ...(parsedDriver?.data ? { driverId: parsedDriver.data } : {}),
+          ...(req.model ? { model: req.model } : {}),
+          ...(effectiveWorktreePath ? { worktreePath: effectiveWorktreePath } : {}),
+          ...(effectiveBranchName ? { branchName: effectiveBranchName } : {}),
+        });
+        createdChildId = child.id;
+        if (req.parentSessionId) {
+          exposure.inherit(req.parentSessionId, child.id);
+          policy.taintLedger.inherit(req.parentSessionId, child.id);
+          if (isPeerExposed(req.parentSessionId)) {
+            markPeerExposed(child.id);
+          }
+          if (isTriggerOrigin(req.parentSessionId)) {
+            markTriggerOrigin(child.id, req.parentSessionId);
+          }
+        }
+        narrowSessionCeiling(child.id, req.parentSessionId);
+        markDelegatedChild(child.id, parentDepth + 1);
+        fleet.upsertNode({
+          id: `sub_${child.id}`,
+          ...(req.parentSessionId ? { parentId: `session:${req.parentSessionId}` } : {}),
+          sessionId: child.id,
+          kind: 'subagent',
+          driverId: child.driverId,
+          label: req.title,
+          status: 'running',
+          isBackgroundService: false,
+        });
+        const safeDelegatedPrompt = redactLocalText(req.prompt, secretValuesProvider());
+        const sent = engine.sendMessage(child.id, safeDelegatedPrompt, { explicitOwnerTurn: false });
+        return {
+          sessionId: child.id,
+          turnId: sent.turnId,
+          status: 'running',
+          summary: req.title,
+          ...(effectiveWorktreePath ? { worktreePath: effectiveWorktreePath } : {}),
+          ...(effectiveBranchName ? { branchName: effectiveBranchName } : {}),
+        };
+      } catch (err) {
+        if (createdChildId) {
+          delegatedChildSessions.delete(createdChildId);
+          delegationDepth.delete(createdChildId);
+          deleteSessionProvenance(createdChildId);
+          try {
+            fleet.finishNode(`sub_${createdChildId}`, 'error', { allowOverwritePaused: true });
+            fleet.pruneBySessionId(createdChildId);
+          } catch { /* ignore */ }
+          try {
+            if (!sink.isClosed() && sink.getSession(createdChildId)) {
+              engine.deleteSession(createdChildId);
+            }
+          } catch { /* ignore */ }
+        }
+        if (provisionedWorktree && effectiveWorktreePath) {
+          await removeManagedWorktree(project.path, effectiveWorktreePath, {
+            deleteBranch: true,
+            ...(effectiveBranchName ? { branchName: effectiveBranchName } : {}),
+            force: true,
+          }).catch(() => {});
+        }
+        throw err;
+      }
+    } finally {
+      pendingDelegateReservations.delete(reservationId);
+    }
+  };
+
+  const wireLifecycleHooks = (): void => {
+    // Wire SessionEngine lifecycle hooks to live `mod-hooks` (async pattern, command, HTTP, and prompt runners)
+    engine.setLifecycleHooks({
+      onPreTurn: async (hctx) => {
+        const res = live.hooksEngine
+          ? await live.hooksEngine.dispatchAsync('pre-turn', 'turn', {
+              cwd: hctx.cwd,
+              sessionId: hctx.sessionId,
+              summary: hctx.prompt.slice(0, 200),
+              input: { prompt: hctx.prompt },
+              eventPath: 'pre:turn:start',
+            })
+          : undefined;
+        if (res && !res.allowed) {
+          return {
+            allow: false,
+            ...(res.decision ? { decision: res.decision } : {}),
+            ...(res.reason ? { reason: res.reason } : {}),
+            ...(res.updatedInput ? { updatedInput: res.updatedInput } : {}),
+            ...(res.additionalContext && res.additionalContext.length > 0 ? { additionalContext: res.additionalContext.join('\n') } : {}),
+          };
+        }
+        const pluginRes = await pluginHost.runHooks('pre-turn', {
+          target: 'turn',
+          cwd: hctx.cwd,
+          sessionId: hctx.sessionId,
+          prompt: hctx.prompt.slice(0, 500),
+        });
+        const preTurnContextParts: string[] = [];
+        if (res?.additionalContext && res.additionalContext.length > 0) {
+          preTurnContextParts.push(res.additionalContext.join('\n'));
+        }
+        if (pluginRes.additionalContext) {
+          preTurnContextParts.push(pluginRes.additionalContext);
+        }
+        const preTurnUpdatedInput =
+          res?.updatedInput || pluginRes.updatedInput
+            ? { ...(res?.updatedInput ?? {}), ...(pluginRes.updatedInput ?? {}) }
+            : undefined;
+        if (!pluginRes.allowed) {
+          return {
+            allow: false,
+            decision: 'deny',
+            ...(pluginRes.reason ? { reason: pluginRes.reason } : {}),
+            ...(preTurnUpdatedInput ? { updatedInput: preTurnUpdatedInput } : {}),
+            ...(preTurnContextParts.length > 0 ? { additionalContext: preTurnContextParts.join('\n') } : {}),
+          };
+        }
+        return {
+          allow: true,
+          ...(res?.decision ? { decision: res.decision } : {}),
+          ...(res?.reason ? { reason: res.reason } : {}),
+          ...(preTurnUpdatedInput ? { updatedInput: preTurnUpdatedInput } : {}),
+          ...(preTurnContextParts.length > 0 ? { additionalContext: preTurnContextParts.join('\n') } : {}),
+        };
+      },
+      onPostTurn: async (hctx) => {
+        const postCwd = resolveSessionCwd(hctx.sessionId);
+        await live.hooksEngine?.dispatchAsync('post-turn', hctx.status, {
+          cwd: postCwd,
+          sessionId: hctx.sessionId,
+          summary: hctx.content.slice(0, 200),
+          eventPath: `post:turn:${hctx.status}`,
+        }).catch(() => {});
+        await pluginHost.runHooks('post-turn', {
+          target: hctx.status,
+          cwd: postCwd,
+          sessionId: hctx.sessionId,
+          status: hctx.status,
+          summary: hctx.content.slice(0, 200),
+        }).catch(() => {});
+        if (hctx.status === 'failed') {
+          await live.hooksEngine?.dispatchAsync('on-error', 'turn', {
+            cwd: postCwd,
+            sessionId: hctx.sessionId,
+            summary: hctx.content.slice(0, 300),
+            eventPath: 'error:turn:failed',
+          }).catch(() => {});
+          await pluginHost.runHooks('on-error', {
+            target: 'turn',
+            cwd: postCwd,
+            sessionId: hctx.sessionId,
+            summary: hctx.content.slice(0, 300),
+          }).catch(() => {});
+        }
+        if (live.memoryHandle) {
+          if (hctx.status === 'completed') {
+            void live.memoryHandle.usageTracker.onTurnCompleted(hctx.turnId, hctx.content).catch(() => {});
+          } else {
+            live.memoryHandle.usageTracker.onTurnAborted(hctx.turnId);
+          }
+        }
+        if (live.contractsEngine) {
+          await live.contractsEngine.onPostTurn({
+            sessionId: hctx.sessionId,
+            status: hctx.status,
+            content: hctx.content,
+            projectPath: resolveSessionCwd(hctx.sessionId),
+          }).catch(() => {});
+        }
+        if (live.ciWatchService) {
+          live.ciWatchService.completeContinuationBySession(
+            hctx.sessionId,
+            hctx.status === 'completed' ? 'completed' : 'failed',
+          );
+        }
+      },
+      onPreTool: async (hctx) => {
+        const toolDef = tools.get(hctx.toolName);
+        const res = live.hooksEngine
+          ? await live.hooksEngine.dispatchAsync('pre-tool', hctx.toolName, {
+              cwd: hctx.workspaceRoot,
+              sessionId: hctx.sessionId,
+              summary: hctx.summary,
+              ...(toolDef?.riskClass ? { effectClass: toolDef.riskClass } : {}),
+              ...(hctx.rawInput ? { input: hctx.rawInput } : {}),
+              eventPath: `pre:tool:${hctx.toolName}`,
+            })
+          : undefined;
+        if (res && !res.allowed) {
+          return {
+            allow: false,
+            ...(res.decision ? { decision: res.decision } : {}),
+            ...(res.reason ? { reason: res.reason } : {}),
+            ...(res.updatedInput ? { updatedInput: res.updatedInput } : {}),
+            ...(res.additionalContext && res.additionalContext.length > 0 ? { additionalContext: res.additionalContext.join('\n') } : {}),
+          };
+        }
+        const effectiveHookInput = res?.updatedInput
+          ? { ...(hctx.rawInput ?? {}), ...res.updatedInput }
+          : hctx.rawInput;
+        const pluginRes = await pluginHost.runHooks('pre-tool', {
+          target: hctx.toolName,
+          cwd: hctx.workspaceRoot,
+          sessionId: hctx.sessionId,
+          toolName: hctx.toolName,
+          summary: hctx.summary,
+          ...(effectiveHookInput ? { input: effectiveHookInput } : {}),
+        });
+        const preToolContextParts: string[] = [];
+        if (res?.additionalContext && res.additionalContext.length > 0) {
+          preToolContextParts.push(res.additionalContext.join('\n'));
+        }
+        if (pluginRes.additionalContext) {
+          preToolContextParts.push(pluginRes.additionalContext);
+        }
+        const mergedUpdatedInput =
+          res?.updatedInput || pluginRes.updatedInput
+            ? { ...(res?.updatedInput ?? {}), ...(pluginRes.updatedInput ?? {}) }
+            : undefined;
+        if (!pluginRes.allowed) {
+          return {
+            allow: false,
+            decision: 'deny',
+            ...(pluginRes.reason ? { reason: pluginRes.reason } : {}),
+            ...(mergedUpdatedInput ? { updatedInput: mergedUpdatedInput } : {}),
+            ...(preToolContextParts.length > 0 ? { additionalContext: preToolContextParts.join('\n') } : {}),
+          };
+        }
+        return {
+          allow: true,
+          ...(res?.decision ? { decision: res.decision } : {}),
+          ...(res?.reason ? { reason: res.reason } : {}),
+          ...(mergedUpdatedInput ? { updatedInput: mergedUpdatedInput } : {}),
+          ...(preToolContextParts.length > 0 ? { additionalContext: preToolContextParts.join('\n') } : {}),
+        };
+      },
+      onPostTool: async (hctx) => {
+        const toolEndMs = Date.now();
+        const cwd = resolveSessionCwd(hctx.sessionId);
+        const effectiveDetail = hctx.callDetail ?? hctx.detail;
+        const toolDef = tools.get(hctx.toolName);
+        const writePath = hctx.toolName === 'undo_edit'
+          ? (hctx.detail ?? hctx.callDetail)
+          : (hctx.callDetail ?? hctx.detail);
+        if (
+          hctx.status === 'done'
+          && cwd
+          && (hctx.toolName === 'write' || hctx.toolName === 'edit' || hctx.toolName === 'multi_edit' || hctx.toolName === 'undo_edit')
+          && writePath
+        ) {
+          codeIndexSchedulers.get(resolve(cwd))?.notifyToolWrite({ path: writePath });
+          live.watchersRegistry?.noteOwnWrite(resolve(cwd, writePath));
+        }
+        const postHookRes = await live.hooksEngine?.dispatchAsync('post-tool', hctx.toolName, {
+          cwd,
+          sessionId: hctx.sessionId,
+          summary: effectiveDetail,
+          ...(toolDef?.riskClass ? { effectClass: toolDef.riskClass } : {}),
+          eventPath: `post:tool:${hctx.toolName}`,
+        }).catch(() => undefined);
+        const pluginPostRes = await pluginHost.runHooks('post-tool', {
+          target: hctx.toolName,
+          cwd,
+          sessionId: hctx.sessionId,
+          toolName: hctx.toolName,
+          status: hctx.status,
+          summary: effectiveDetail,
+        }).catch(() => undefined);
+        if (hctx.status === 'error') {
+          const errSummary = (hctx.error ?? effectiveDetail ?? 'Tool execution error').slice(0, 300);
+          await live.hooksEngine?.dispatchAsync('on-error', hctx.toolName, {
+            cwd,
+            sessionId: hctx.sessionId,
+            summary: errSummary,
+            ...(toolDef?.riskClass ? { effectClass: toolDef.riskClass } : {}),
+            eventPath: `error:tool:${hctx.toolName}`,
+          }).catch(() => {});
+          await pluginHost.runHooks('on-error', {
+            target: hctx.toolName,
+            cwd,
+            sessionId: hctx.sessionId,
+            toolName: hctx.toolName,
+            summary: errSummary,
+            ...(hctx.error !== undefined ? { error: hctx.error } : {}),
+          }).catch(() => {});
+        }
+        const ciCmd = hctx.rawCommand ?? hctx.callDetail;
+        if (hctx.status === 'done' && cwd && hctx.toolName === 'exec' && ciCmd && live.ciWatchService) {
+          const ciCwd = hctx.toolCwd ? resolve(cwd, hctx.toolCwd) : cwd;
+          void live.ciWatchService.autoMintFromCommand(ciCmd, ciCwd).catch(() => {});
+        }
+        if (live.observeService) {
+          live.observeService.recordSpan({
+            name: `tool.${hctx.toolName}`,
+            kind: 'tool',
+            startTimeMs: hctx.startedAt ?? toolEndMs,
+            endTimeMs: toolEndMs,
+            status: hctx.status === 'done' ? 'ok' : 'error',
+            attributes: {
+              'session.id': hctx.sessionId,
+              'tool.name': hctx.toolName,
+              'duration.ms': Math.max(0, toolEndMs - (hctx.startedAt ?? toolEndMs)),
+            },
+          });
+        }
+        const postContextParts: string[] = [];
+        if (postHookRes?.additionalContext && postHookRes.additionalContext.length > 0) {
+          postContextParts.push(postHookRes.additionalContext.join('\n'));
+        }
+        if (pluginPostRes?.additionalContext) {
+          postContextParts.push(pluginPostRes.additionalContext);
+        }
+        if (postContextParts.length > 0) {
+          return { additionalContext: postContextParts.join('\n') };
+        }
+        return undefined;
+      },
+    });
+  };
+
+  const registerCoreTools = (): void => {
+    // Register built-in core tools with live secretResolver (+ async op:// warming for web_search) + bounded `delegate` & `delegate_wait` subagent tools
+    const builtinCoreTools = createBuiltinCoreTools({
+      secretResolver: (k) => secrets.resolveRef(k),
+      onDelegate: async (req) => spawnDelegatedSession(req),
+      onDelegateWait: async (req) => {
+        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+          return { sessionId: req.childSessionId, status: 'cancelled', content: '' };
+        }
+        const child = sink.getSession(req.childSessionId);
+        if (!child) throw new Error(`Unknown child session: ${req.childSessionId}`);
+        // Security invariant: only allow waiting on sessions descended from the calling parent session
+        let isDescendant = false;
+        let cursor: typeof child | undefined = child;
+        for (let depth = 0; depth < 16 && cursor?.parentSessionId; depth += 1) {
+          if (cursor.parentSessionId === req.parentSessionId) {
+            isDescendant = true;
+            break;
+          }
+          cursor = sink.getSession(cursor.parentSessionId);
+        }
+        if (!isDescendant) {
+          throw new Error(`Session "${req.childSessionId}" is not a delegated child of "${req.parentSessionId}"`);
+        }
+        const capDelegateOutput = (raw: string): string => {
+          if (raw.length <= 32 * 1024) return raw;
+          const head = raw.slice(0, 18 * 1024);
+          const tail = raw.slice(raw.length - 12 * 1024);
+          return `${head}\n\n... [${raw.length - 30 * 1024} chars omitted] ...\n\n${tail}`;
+        };
+        const readLastAssistant = (): { readonly content: string; readonly status: 'completed' | 'failed' | 'cancelled' } => {
+          if (live.daemonStopped || sink.isClosed()) {
+            return { content: '', status: 'cancelled' };
+          }
+          try {
+            exposure.inherit(child.id, req.parentSessionId);
+            policy.taintLedger.inherit(child.id, req.parentSessionId);
+            if (isPeerExposed(child.id)) {
+              markPeerExposed(req.parentSessionId);
+            }
+            narrowSessionCeiling(req.parentSessionId, child.id);
+            const msgs = sink.listMessages(req.childSessionId);
+            const last = msgs.findLast((m) => m.role === 'assistant');
+            const status: 'completed' | 'failed' | 'cancelled' =
+              last?.deliveryState === 'failed'
+                ? 'failed'
+                : last?.deliveryState === 'cancelled'
+                  ? 'cancelled'
+                  : 'completed';
+            return { content: capDelegateOutput(last?.content ?? ''), status };
+          } catch {
+            return { content: '', status: 'cancelled' };
+          }
+        };
+        if ((child.status === 'idle' || child.status === 'closed') && !child.activeTurnId) {
+          const last = readLastAssistant();
+          return {
+            sessionId: child.id,
+            status: child.status === 'closed' && last.status !== 'completed' ? 'cancelled' : last.status,
+            content: last.content,
+          };
+        }
+        if (req.signal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped) {
+          return { sessionId: child.id, status: 'cancelled', content: readLastAssistant().content };
+        }
+        const timeoutMs = Math.max(1_000, Math.min(600_000, req.timeoutMs ?? 120_000));
+        return new Promise((resolveWait) => {
+          let settled = false;
+          const finish = (res: { sessionId: string; status: string; content: string }): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            unsub();
+            req.signal?.removeEventListener('abort', onAbort);
+            daemonShutdownAbort.signal.removeEventListener('abort', onAbort);
+            if (!live.daemonStopped && !sink.isClosed()) {
+              try {
+                exposure.inherit(child.id, req.parentSessionId);
+                policy.taintLedger.inherit(child.id, req.parentSessionId);
+                if (isPeerExposed(child.id)) {
+                  markPeerExposed(req.parentSessionId);
+                }
+                narrowSessionCeiling(req.parentSessionId, child.id);
+              } catch { /* ignore if sink closed during shutdown */ }
+            }
+            resolveWait({ ...res, content: capDelegateOutput(res.content) });
+          };
+          const onAbort = (): void => {
+            finish({ sessionId: child.id, status: 'cancelled', content: readLastAssistant().content });
+          };
+          const timer = setTimeout(() => {
+            finish({ sessionId: child.id, status: 'timeout', content: readLastAssistant().content });
+          }, timeoutMs);
+          (timer as unknown as { unref?: () => void }).unref?.();
+          const unsub = sink.subscribe((env) => {
+            if (env.sessionId !== child.id && !(env.event.type === 'session.deleted' && env.event.sessionId === child.id)) return;
+            if (env.event.type === 'turn.completed') {
+              finish({ sessionId: child.id, status: 'completed', content: env.event.content });
+            } else if (env.event.type === 'turn.failed') {
+              finish({ sessionId: child.id, status: 'failed', content: env.event.error });
+            } else if (env.event.type === 'turn.cancelled') {
+              finish({ sessionId: child.id, status: 'cancelled', content: env.event.partialContent });
+            } else if (env.event.type === 'session.deleted') {
+              finish({ sessionId: child.id, status: 'cancelled', content: 'Delegated session deleted' });
+            } else if (
+              env.event.type === 'session.updated'
+              && env.event.session.id === child.id
+              && env.event.session.status === 'closed'
+              && !env.event.session.activeTurnId
+            ) {
+              const last = readLastAssistant();
+              finish({
+                sessionId: child.id,
+                status: last.status === 'completed' ? 'completed' : 'cancelled',
+                content: last.content,
+              });
+            }
+          });
+          req.signal?.addEventListener('abort', onAbort, { once: true });
+          daemonShutdownAbort.signal.addEventListener('abort', onAbort, { once: true });
+          if (req.signal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped) {
+            onAbort();
+            return;
+          }
+          const latestChild = sink.isClosed() ? undefined : sink.getSession(child.id);
+          if (!latestChild) {
+            finish({ sessionId: child.id, status: 'cancelled', content: 'Delegated session deleted' });
+          } else if ((latestChild.status === 'idle' || latestChild.status === 'closed') && !latestChild.activeTurnId) {
+            const last = readLastAssistant();
+            finish({
+              sessionId: child.id,
+              status: latestChild.status === 'closed' && last.status !== 'completed' ? 'cancelled' : last.status,
+              content: last.content,
+            });
+          }
+        });
+      },
+    });
+    tools.registerAll(
+      builtinCoreTools.map((tool) =>
+        tool.name === 'web_search'
+          ? {
+              ...tool,
+              execute: async (input, ctx) => {
+                await secrets.warmExternalRefsAsync(undefined, process.env).catch(() => {});
+                return tool.execute(input, ctx);
+              },
+            }
+          : tool,
+      ),
+    );
+
+    // Workspace-isolated lazy semantic code index stores + debounced incremental reindex schedulers
+    const getCodeIndexForWorkspace = (workspaceRoot: string): CodeIndexStore => {
+      const key = resolve(workspaceRoot);
+      let store = codeIndexStores.get(key);
+      if (!store) {
+        const slug = createHash('sha256').update(key).digest('hex').slice(0, 16);
+        const indexDbPath = dbPath === ':memory:' ? ':memory:' : join(dataDir, 'code-indexes', `${slug}.sqlite`);
+        store = new CodeIndexStore({
+          workspaceRoot: key,
+          dbPath: indexDbPath,
+          embeddings: new EmbeddingProviderRegistry(resolveEmbeddingProvider()),
+        });
+        codeIndexStores.set(key, store);
+        codeIndexSchedulers.set(key, new CodeIndexReindexScheduler(store));
+      }
+      return store;
+    };
+    tools.registerAll(createCodebaseTools(getCodeIndexForWorkspace));
+
+    // QuickJS-WASM codemode tools routed through full `engine.gateToolAction` (hooks, turnInputParty, goodvibesHomes, PolicyGate)
+    // with local secret redaction BEFORE sub-tool outputs enter the QuickJS guest VM.
+    tools.registerAll(
+      createCodemodeTools({
+        registry: tools,
+        invokeTool: async (toolName, args, ctx) => {
+          const tool = tools.get(toolName);
+          if (!tool) throw new Error(`Unknown tool "${toolName}"`);
+          const repaired = await tools.prepareArguments(toolName, args, {
+            judgmentPort: ctx.judgmentPort,
+            secretValues: secretValuesProvider(),
+          });
+          const parsed = tool.inputSchema.parse(repaired.args);
+          const desc = tool.describeActivity(parsed);
+          const sess = sink.getSession(ctx.sessionId);
+          const rawInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? (parsed as Record<string, unknown>)
+            : undefined;
+          const codemodeHasCommands = Boolean(desc.command?.trim()) || extractHarnessApprovalTargets({
+            toolName: tool.name,
+            riskClass: tool.riskClass,
+            command: desc.command,
+            rawInput: rawInputObj,
+          }).commands.length > 0;
+          const codemodeRiskClass = resolveEffectiveHarnessRiskClass(
+            tool.riskClass,
+            codemodeHasCommands,
+            hasHarnessWritePayload(rawInputObj),
+          );
+          const codemodeUnverifiable = detectUnverifiableCommand({
+            toolName: tool.name,
+            riskClass: codemodeRiskClass,
+            command: desc.command,
+            rawInput: rawInputObj,
+          });
+          const taintSpec = rawInputObj ? extractOutgoingTaintSpecForTool(tool.name, rawInputObj) : undefined;
+          const ownerEmail = live.ownerProfileStore?.get()?.email?.trim();
+          const codemodeParty = effectiveGateTurnInputParty(ctx.sessionId);
+          const gate = await engine.gateToolAction({
+            sessionId: ctx.sessionId,
+            turnId: sess?.activeTurnId ?? 'codemode',
+            callId: `cm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+            workspaceRoot: ctx.workspaceRoot,
+            toolName: tool.name,
+            riskClass: codemodeRiskClass,
+            summary: desc.label,
+            ...(desc.command !== undefined ? { command: desc.command } : {}),
+            ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
+            rawInput: rawInputObj,
+            rawCommandUnverifiable: codemodeUnverifiable,
+            ...(codemodeParty ? { turnInputParty: codemodeParty } : {}),
+            ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
+            ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
+            ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
+            ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
+            goodvibesHomes: [dataDir],
+            sandboxed: hasOsContainment(),
+            autonomous: isAutonomousSession(ctx.sessionId),
+            signal: ctx.signal,
+          });
+          if (!gate.allowed) {
+            throw new Error(`Codemode sub-tool "${tool.name}" blocked by policy: ${gate.reason}`);
+          }
+          const effectiveArgs = gate.updatedInput
+            ? tool.inputSchema.parse(gate.updatedInput)
+            : parsed;
+          const requireOsContainment = ctx.requireOsContainment || policy.requiresOsContainment();
+          const effectiveIsolateNetwork =
+            ctx.isolateNetwork === true || gate.isolateNetwork === true
+              ? true
+              : gate.isolateNetwork !== undefined
+                ? gate.isolateNetwork
+                : ctx.isolateNetwork;
+          const subToolStartedAt = Date.now();
+          const extraSecrets = ctx.secretValuesProvider?.();
+          let out: Awaited<ReturnType<typeof tool.execute>>;
+          try {
+            out = await tool.execute(effectiveArgs, {
+              ...ctx,
+              ...(requireOsContainment ? { requireOsContainment: true } : {}),
+              ...(effectiveIsolateNetwork !== undefined ? { isolateNetwork: effectiveIsolateNetwork } : {}),
+            });
+          } catch (execErr) {
+            const toolEndMs = Date.now();
+            const safeThrownMsg = redactLocalText(
+              execErr instanceof Error ? execErr.message : String(execErr),
+              extraSecrets,
+            );
+            await live.hooksEngine?.dispatchAsync('post-tool', tool.name, {
+              cwd: ctx.workspaceRoot,
+              sessionId: ctx.sessionId,
+              summary: safeThrownMsg.slice(0, 300),
+              effectClass: tool.riskClass,
+              eventPath: `post:tool:${tool.name}`,
+            }).catch(() => undefined);
+            await pluginHost.runHooks('post-tool', {
+              target: tool.name,
+              cwd: ctx.workspaceRoot,
+              sessionId: ctx.sessionId,
+              toolName: tool.name,
+              status: 'error',
+              summary: safeThrownMsg.slice(0, 300),
+              error: safeThrownMsg,
+            }).catch(() => undefined);
+            if (live.observeService) {
+              live.observeService.recordSpan({
+                name: `tool.${tool.name}`,
+                kind: 'tool',
+                startTimeMs: subToolStartedAt,
+                endTimeMs: toolEndMs,
+                status: 'error',
+                attributes: {
+                  'session.id': ctx.sessionId,
+                  'tool.name': tool.name,
+                  'duration.ms': Math.max(0, toolEndMs - subToolStartedAt),
+                },
+              });
+            }
+            await live.hooksEngine?.dispatchAsync('on-error', tool.name, {
+              cwd: ctx.workspaceRoot,
+              sessionId: ctx.sessionId,
+              summary: safeThrownMsg.slice(0, 300),
+              effectClass: tool.riskClass,
+              eventPath: `error:tool:${tool.name}`,
+            }).catch(() => {});
+            await pluginHost.runHooks('on-error', {
+              target: tool.name,
+              cwd: ctx.workspaceRoot,
+              sessionId: ctx.sessionId,
+              toolName: tool.name,
+              summary: safeThrownMsg.slice(0, 300),
+              error: safeThrownMsg,
+            }).catch(() => {});
+            throw new Error(safeThrownMsg);
+          }
+          const toolEndMs = Date.now();
+          if (out.ok && (tool.name === 'write' || tool.name === 'edit' || tool.name === 'multi_edit' || tool.name === 'undo_edit')) {
+            const reindexInput = tool.name === 'undo_edit' && out.summary ? { path: out.summary } : effectiveArgs;
+            codeIndexSchedulers.get(resolve(ctx.workspaceRoot))?.notifyToolWrite(reindexInput);
+            const argPath = effectiveArgs && typeof effectiveArgs === 'object' && !Array.isArray(effectiveArgs)
+              && typeof (effectiveArgs as Record<string, unknown>)['path'] === 'string'
+              ? (effectiveArgs as Record<string, unknown>)['path'] as string
+              : undefined;
+            const writtenRel = tool.name === 'undo_edit' ? (out.summary ?? argPath) : (argPath ?? out.summary);
+            if (writtenRel) live.watchersRegistry?.noteOwnWrite(resolve(ctx.workspaceRoot, writtenRel));
+          }
+          const postRes = await live.hooksEngine?.dispatchAsync('post-tool', tool.name, {
+            cwd: ctx.workspaceRoot,
+            sessionId: ctx.sessionId,
+            summary: out.summary ?? desc.detail ?? desc.label,
+            effectClass: tool.riskClass,
+            eventPath: `post:tool:${tool.name}`,
+          }).catch(() => undefined);
+          const pluginPostRes = await pluginHost.runHooks('post-tool', {
+            target: tool.name,
+            cwd: ctx.workspaceRoot,
+            sessionId: ctx.sessionId,
+            toolName: tool.name,
+            status: out.ok ? 'done' : 'error',
+            summary: out.summary ?? desc.detail ?? desc.label,
+          }).catch(() => undefined);
+          if (live.observeService) {
+            live.observeService.recordSpan({
+              name: `tool.${tool.name}`,
+              kind: 'tool',
+              startTimeMs: subToolStartedAt,
+              endTimeMs: toolEndMs,
+              status: out.ok ? 'ok' : 'error',
+              attributes: {
+                'session.id': ctx.sessionId,
+                'tool.name': tool.name,
+                'duration.ms': Math.max(0, toolEndMs - subToolStartedAt),
+              },
+            });
+          }
+          if (!out.ok) {
+            const safeErrMsg = redactLocalText(out.error || out.output || `Tool "${tool.name}" failed`, extraSecrets);
+            await live.hooksEngine?.dispatchAsync('on-error', tool.name, {
+              cwd: ctx.workspaceRoot,
+              sessionId: ctx.sessionId,
+              summary: safeErrMsg.slice(0, 300),
+              effectClass: tool.riskClass,
+              eventPath: `error:tool:${tool.name}`,
+            }).catch(() => {});
+            await pluginHost.runHooks('on-error', {
+              target: tool.name,
+              cwd: ctx.workspaceRoot,
+              sessionId: ctx.sessionId,
+              toolName: tool.name,
+              summary: safeErrMsg.slice(0, 300),
+            }).catch(() => {});
+            throw new Error(safeErrMsg);
+          }
+          if (tool.name === 'exec' && live.ciWatchService) {
+            const effObj = effectiveArgs && typeof effectiveArgs === 'object' && !Array.isArray(effectiveArgs)
+              ? (effectiveArgs as Record<string, unknown>)
+              : undefined;
+            const rawCmd = typeof effObj?.['command'] === 'string' ? effObj['command'] : desc.command;
+            const rawCwd = typeof effObj?.['cwd'] === 'string' && effObj['cwd'].trim() ? effObj['cwd'].trim() : undefined;
+            if (rawCmd) {
+              void live.ciWatchService.autoMintFromCommand(rawCmd, rawCwd ? resolve(ctx.workspaceRoot, rawCwd) : ctx.workspaceRoot).catch(() => {});
+            }
+          }
+          const safeOut = redactLocalText(out.output, extraSecrets);
+          const contextParts: string[] = [];
+          if (gate.additionalContext) contextParts.push(redactLocalText(gate.additionalContext, extraSecrets));
+          if (postRes?.additionalContext && postRes.additionalContext.length > 0) {
+            contextParts.push(redactLocalText(postRes.additionalContext.join('\n'), extraSecrets));
+          }
+          if (pluginPostRes?.additionalContext) {
+            contextParts.push(redactLocalText(pluginPostRes.additionalContext, extraSecrets));
+          }
+          return contextParts.length > 0
+            ? `${safeOut}\n\n[Hook context]\n${contextParts.join('\n')}`
+            : safeOut;
+        },
+      }).filter((t) => t.name !== 'codemode_generate_images'),
+    );
+  };
+
+  const buildSystemPromptForSession = (cwd: string, sessionId?: string): string => {
+    const parts: string[] = [
+      [
+        `You are GoodVibes, an autonomous coding and operations assistant running on ${process.platform}/${process.arch}.`,
+        `Workspace root: ${cwd}`,
+        'Tool guidance: inspect files with `read` (use startLine/endLine for large files) or `grep`/`glob` before editing; prefer targeted `edit`/`multi_edit` over full rewrites; verify changes with `exec` tests/builds; use `delegate` + `delegate_wait` for parallel sub-tasks.',
+      ].join('\n'),
+    ];
+    const isNonOwner = Boolean(
+      sessionId && (engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other' || isPeerExposed(sessionId)),
+    );
+    const isExposed = Boolean(sessionId && (exposure.isExposed(sessionId) || isNonOwner));
+    if (live.ownerProfileStore && !isNonOwner) {
+      const disclosure = isExposed ? 'closed' : 'open';
+      // Never bulk-inject closed-tier identity/contact PII (displayName, email, phone) into turn system prompts.
+      const ownerBlock = live.ownerProfileStore.buildOwnerContextBlock({
+        disclosure,
+        includeIdentity: false,
+        includeClosedNotes: false,
+      });
+      if (ownerBlock.trim()) {
+        parts.push(ownerBlock.trim());
+      }
+    }
+    if (!isNonOwner) {
+      const profileMd = sink.getSetting<string | null>('owner.profileMarkdown', null);
+      if (profileMd && profileMd.trim()) {
+        const disclosure = isExposed ? 'closed' : 'open';
+        const sanitizedProfileMd = live.ownerProfileStore
+          ? live.ownerProfileStore.sanitizeLegacyProfileMarkdownForSession(profileMd, sessionId, {
+              disclosure,
+              includeIdentity: false,
+            })
+          : sanitizeLegacyProfileMarkdown(profileMd, disclosure, {
+              includeIdentity: false,
+              secretValues: secretValuesProvider(),
+            });
+        if (sanitizedProfileMd.trim()) {
+          parts.push(sanitizedProfileMd.trim().slice(0, 2000));
+        }
+      }
+    }
+    // Pure read-only skills index rendering (NEVER mutates `skillsTurnOneRendered` or `skillsDeltaTrackers`
+    // during speculative `readLiveSessionSecurity()` probes; Turn-1 state commits only on actual driver delivery).
+    if (live.skillsRegistry && !isNonOwner) {
+      if (sessionId && skillsTurnOneRendered.has(sessionId)) {
+        const pinnedTurnOne = skillsTurnOneIndex.get(sessionId);
+        if (pinnedTurnOne) {
+          parts.push(pinnedTurnOne);
+        }
+      } else {
+        const activeSkills = live.skillsRegistry.list({ onlyEnabled: true });
+        const indexText = buildAvailableSkillsIndex(activeSkills);
+        if (indexText) parts.push(indexText);
+      }
+    }
+    return parts.join('\n\n');
+  };
+
+  /**
+   * Run provenance-tagged, token-budgeted recall on EVERY turn (1..N) so follow-up turns
+   * receive fresh query-relevant memories/knowledge, track usage per session, and record taint.
+   */
+  const buildTurnRecallBlock = async (turnCtx: {
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly projectId?: string | undefined;
+    readonly queryHint: string;
+  }): Promise<string> => {
+    if (turnCtx.queryHint.trim().length < 3 || (!live.memoryHandle && !live.knowledgeStore)) return '';
+    try {
+      const isNonOwner = engine.getSessionOverrides(turnCtx.sessionId)?.turnInputParty?.party === 'other';
+      const memHandle = live.memoryHandle;
+      const injected = await buildTurnKnowledgeInjection({
+        sessionId: turnCtx.sessionId,
+        turnId: turnCtx.turnId,
+        query: turnCtx.queryHint,
+        projectId: turnCtx.projectId,
+        ownerPrivateAllowed: !isNonOwner && !isPeerExposed(turnCtx.sessionId),
+        searchMemories: memHandle
+          ? async (q, opts) => {
+              const hits = await memHandle.store.hybridSearch(q, {
+                scope: opts.scope,
+                scopeId: opts.scopeId,
+                limit: opts.limit,
+              });
+              return hits.map((h) => ({ record: h.record, score: h.score }));
+            }
+          : undefined,
+        knowledgeStore: live.knowledgeStore,
+        judgmentPort: live.currentJudgmentPort,
+        getExtraSecrets: secretValuesProvider,
+        history: getTurnInjectionHistory(),
+      });
+      if (live.daemonStopped || sink.isClosed() || !sink.getSession(turnCtx.sessionId)) {
+        return '';
+      }
+      if (memHandle && injected.record.memoryIds.length > 0) {
+        memHandle.usageTracker.onComposed(turnCtx.turnId, injected.record.memoryIds, Date.now(), turnCtx.sessionId);
+      }
+      for (const origin of injected.record.untrustedOrigins) {
+        exposure.record(turnCtx.sessionId, 'mcp', origin);
+        // Pass full recalled text so UntrustedContentLedger tracks 40KB truncation & `incomplete` accurately
+        policy.taintLedger.recordRead(turnCtx.sessionId, 'mcp', origin, injected.promptBlock);
+      }
+      return injected.promptBlock;
+    } catch {
+      return '';
+    }
+  };
+
+  const wireTurnExecutor = (): void => {
+    // Wire SessionEngine's TurnExecutor to the unified AgentDriver pipeline
+    engine.setTurnExecutor(async (ctx) => {
+      live.activeTurnCount += 1;
+      const turnPowerReason = `Active turn: ${ctx.session.title}`;
+      activeTurnPowerReasons.set(ctx.turnId, turnPowerReason);
+      if (live.powerManager) {
+        void live.powerManager.setWorkSignal({
+          signal: 'activeTurns',
+          action: 'increment',
+          id: ctx.turnId,
+          reason: turnPowerReason,
+        }).catch(() => {});
+      }
+      let resolvedDriverId: DriverId = ctx.session.driverId;
+      let recordedModel: string | undefined = ctx.session.model;
+      let latestUsage: DriverTurnUsage | undefined;
+      const turnStartedAt = Date.now();
+      let turnSpanStatus: 'ok' | 'error' = 'error';
+      try {
+        if (live.daemonStopped || sink.isClosed() || ctx.signal.aborted) {
+          throw new Error(`Daemon stopped or turn aborted before start: ${ctx.session.id}`);
+        }
+        if (pausedFleetSessions.has(ctx.session.id)) {
+          throw new Error(`Session "${ctx.session.id}" is paused via fleet.pause; call fleet.resume to continue`);
+        }
+        const project = sink.listProjects().find((p) => p.id === ctx.session.projectId);
+        const cwd = ctx.session.worktreePath ?? project?.path;
+        if (!cwd) {
+          throw new Error(`Cannot execute turn: session "${ctx.session.id}" references unregistered project "${ctx.session.projectId}"`);
+        }
+        const providerDrivers = sink.getSetting<Record<string, DriverId>>('drivers.providers', {});
+        const defaultDriver = sink.getSetting<DriverId>('drivers.default', 'native');
+        const rawDefaultModel = sink.getSetting<unknown>('model.default', null);
+        const fallbackDefaultModel = typeof rawDefaultModel === 'string' && rawDefaultModel.trim().length > 0 && rawDefaultModel.trim().toLowerCase() !== 'auto'
+          ? rawDefaultModel.trim()
+          : undefined;
+        let effectiveModel = ctx.session.model ?? fallbackDefaultModel;
+        recordedModel = effectiveModel;
+        // Route plugin virtual models BEFORE `drivers.resolveForTurn` so virtual models work regardless of default driver
+        // and so routed target models resolve to the proper driver & ManagedPolicy checks.
+        // Defense-in-depth: explicit built-in `provider/model` requests NEVER route through plugin virtual models.
+        const virtualRouteCtx = {
+          sessionId: ctx.session.id,
+          prompt: ctx.prompt,
+          cwd,
+        };
+        if (effectiveModel && !isExplicitBuiltinProviderModel(effectiveModel)) {
+          const routedVirtual = await pluginHost.routeVirtualModel(effectiveModel, virtualRouteCtx);
+          if (routedVirtual) {
+            effectiveModel = routedVirtual.targetModel;
+            recordedModel = effectiveModel;
+          }
+        }
+        const driver = drivers.resolveForTurn({
+          sessionDriverId: ctx.session.driverId,
+          model: effectiveModel,
+          defaultDriver,
+          providerDrivers,
+        });
+        resolvedDriverId = driver.id;
+        assertDriverAllowedByManagedPolicy(ctx.session.driverId);
+        assertDriverAllowedByManagedPolicy(driver.id);
+        if (driver.id === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
+          throw new Error(ANTIGRAVITY_TESTING_NOTE);
+        }
+        // Pre-resolve any virtual models configured in `model.fallbackChain` or `routing.tierModels` for this turn
+        let turnVirtualFallbackModels: string[] | undefined;
+        let turnVirtualTierModels: Partial<Record<DecisionRouterTier, string>> | undefined;
+        if (driver.id === 'native' && pluginHost.listVirtualModels().length > 0) {
+          const rawFallbacks = sink.getSetting<unknown>('model.fallbackChain', []);
+          if (Array.isArray(rawFallbacks) && rawFallbacks.length > 0) {
+            const resolvedList: string[] = [];
+            for (const entry of rawFallbacks) {
+              if (typeof entry !== 'string' || !entry.trim()) continue;
+              const routedFb = await pluginHost.routeVirtualModel(entry.trim(), virtualRouteCtx).catch(() => null);
+              resolvedList.push(routedFb ? routedFb.targetModel : entry.trim());
+            }
+            turnVirtualFallbackModels = resolvedList;
+          }
+          const rawTiers = sink.getSetting<unknown>('routing.tierModels', null);
+          if (rawTiers && typeof rawTiers === 'object' && !Array.isArray(rawTiers)) {
+            const rec = rawTiers as Record<string, unknown>;
+            const nextTiers: Partial<Record<DecisionRouterTier, string>> = {};
+            for (const tier of ['fast', 'standard', 'deep'] as const) {
+              if (typeof rec[tier] === 'string' && rec[tier].trim()) {
+                const routedTier = await pluginHost.routeVirtualModel(rec[tier].trim(), virtualRouteCtx).catch(() => null);
+                nextTiers[tier] = routedTier ? routedTier.targetModel : rec[tier].trim();
+              }
+            }
+            if (Object.keys(nextTiers).length > 0) {
+              turnVirtualTierModels = nextTiers;
+            }
+          }
+        }
+
+        // Conversation-level untrusted exposure stays sticky while untrusted content remains
+        // in transcript (persisted across daemon restarts); owners explicitly clear via `exposure.clear`.
+
+        // Automatic hidden-ref git checkpoint anchored to this turn (best-effort when cwd is a git repo)
+        if (existsSync(join(cwd, '.git'))) {
+          try {
+            const turnNum = sink.listCheckpoints(ctx.session.id).length + 1;
+            const cp = await createHiddenCheckpoint({
+              cwd,
+              sessionId: ctx.session.id,
+              turnNumber: turnNum,
+              turnId: ctx.turnId,
+            });
+            if (!live.daemonStopped && !sink.isClosed() && !ctx.signal.aborted && sink.getSession(ctx.session.id)) {
+              sink.commit([{ event: { type: 'checkpoint.created', checkpoint: cp }, sessionId: ctx.session.id }]);
+              void pruneHiddenCheckpoints(cwd).catch(() => {});
+            }
+          } catch {
+            // Non-fatal if git repo is empty or unavailable
+          }
+        }
+
+        // Run turn recall BEFORE evaluating overrides/exposure or starting the driver session so
+        // untrusted recalled items record taint & concurrent override narrowing is observed cleanly.
+        const turnRecallBlock = await buildTurnRecallBlock({
+          sessionId: ctx.session.id,
+          turnId: ctx.turnId,
+          projectId: ctx.session.projectId,
+          queryHint: ctx.prompt,
+        });
+        if (live.daemonStopped || sink.isClosed() || ctx.signal.aborted || !sink.getSession(ctx.session.id)) {
+          throw new Error(`Daemon stopped, session deleted, or turn aborted before driver start: ${ctx.session.id}`);
+        }
+        const readLiveSessionSecurity = () => {
+          const ov = engine.getSessionOverrides(ctx.session.id);
+          const effPermMode = policy.clampPermissionMode(
+            ov?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+          );
+          const nonOwner = ov?.turnInputParty?.party === 'other' || isPeerExposed(ctx.session.id);
+          const exposed = exposure.isExposed(ctx.session.id) || nonOwner;
+          const reasoning = (ov?.reasoningEffort as ReasoningEffort | undefined)
+            ?? sink.getSetting<ReasoningEffort | undefined>('model.reasoningEffort', undefined);
+          const rawDriverProfile = sink.getSetting<unknown>(`drivers.${driver.id}.profileId`, undefined);
+          const rawProfileMap = sink.getSetting<unknown>('drivers.profiles', undefined);
+          const mapProfile =
+            rawProfileMap && typeof rawProfileMap === 'object' && !Array.isArray(rawProfileMap)
+              ? (rawProfileMap as Record<string, unknown>)[driver.id]
+              : undefined;
+          const rawProfileCandidate = typeof rawDriverProfile === 'string'
+            ? rawDriverProfile
+            : typeof mapProfile === 'string'
+              ? mapProfile
+              : undefined;
+          const profileId = rawProfileCandidate?.trim() || undefined;
+          const baseSystemPrompt = buildSystemPromptForSession(cwd, ctx.session.id);
+          const systemPrompt = [baseSystemPrompt, ov?.systemPrompt]
+            .filter((s): s is string => Boolean(s && s.trim()))
+            .join('\n\n') || undefined;
+          return { ov, effPermMode, nonOwner, exposed, reasoning, profileId, systemPrompt };
+        };
+        let liveSec = readLiveSessionSecurity();
+        let cached = activeDriverSessions.get(ctx.session.id);
+        const canReuseCached = (
+          entry: typeof cached,
+          sec: ReturnType<typeof readLiveSessionSecurity>,
+        ): boolean => {
+          if (!entry) return false;
+          const needsReasoningRecreate = entry.reasoningEffort !== sec.reasoning && !entry.session.setReasoningEffort;
+          const needsModelRecreate = entry.model !== effectiveModel && (!effectiveModel || !entry.session.setModel);
+          return (
+            entry.session.driverId === driver.id
+            && (driver.id === 'native' || entry.mcpGeneration === live.mcpConfigGeneration)
+            && entry.cwd === cwd
+            && entry.profileId === sec.profileId
+            && !(!entry.exposed && sec.exposed)
+            && entry.permissionMode === sec.effPermMode
+            && !(!entry.isNonOwner && sec.nonOwner)
+            && entry.systemPrompt === sec.systemPrompt
+            && !needsReasoningRecreate
+            && !needsModelRecreate
+          );
+        };
+        let reusedCached = false;
+        if (cached && canReuseCached(cached, liveSec)) {
+          const candidate = cached;
+          let awaitedUpdate = false;
+          let updateFailedWhileEvicted = false;
+          if (effectiveModel && effectiveModel !== candidate.model) {
+            awaitedUpdate = true;
+            try {
+              await candidate.session.setModel?.(effectiveModel);
+              candidate.model = effectiveModel;
+            } catch (err) {
+              if (activeDriverSessions.get(ctx.session.id) === candidate) {
+                throw err;
+              }
+              updateFailedWhileEvicted = true;
+            }
+          }
+          if (awaitedUpdate) {
+            if (live.daemonStopped || sink.isClosed() || ctx.signal.aborted) {
+              throw new Error(`Daemon stopped or turn aborted during driver update: ${ctx.session.id}`);
+            }
+            if (!sink.getSession(ctx.session.id)) {
+              throw new Error(`Session deleted during driver update: ${ctx.session.id}`);
+            }
+            liveSec = readLiveSessionSecurity();
+          }
+          const stillValidAfterModel =
+            !updateFailedWhileEvicted
+            && activeDriverSessions.get(ctx.session.id) === candidate
+            && canReuseCached(candidate, liveSec);
+          if (stillValidAfterModel) {
+            let awaitedReasoning = false;
+            if (candidate.reasoningEffort !== liveSec.reasoning && candidate.session.setReasoningEffort) {
+              awaitedReasoning = true;
+              try {
+                await candidate.session.setReasoningEffort(liveSec.reasoning);
+                candidate.reasoningEffort = liveSec.reasoning;
+              } catch (err) {
+                if (activeDriverSessions.get(ctx.session.id) === candidate) {
+                  throw err;
+                }
+                updateFailedWhileEvicted = true;
+              }
+            }
+            if (awaitedReasoning) {
+              if (live.daemonStopped || sink.isClosed() || ctx.signal.aborted) {
+                throw new Error(`Daemon stopped or turn aborted during driver update: ${ctx.session.id}`);
+              }
+              if (!sink.getSession(ctx.session.id)) {
+                throw new Error(`Session deleted during driver update: ${ctx.session.id}`);
+              }
+              liveSec = readLiveSessionSecurity();
+            }
+            if (
+              !updateFailedWhileEvicted
+              && activeDriverSessions.get(ctx.session.id) === candidate
+              && canReuseCached(candidate, liveSec)
+              && candidate.reasoningEffort === liveSec.reasoning
+              && (!effectiveModel || candidate.model === effectiveModel)
+            ) {
+              reusedCached = true;
+            }
+          }
+          if (!reusedCached) {
+            if (activeDriverSessions.get(ctx.session.id) === candidate) {
+              activeDriverSessions.delete(ctx.session.id);
+              await candidate.session.stop().catch(() => {});
+            }
+            cached = activeDriverSessions.get(ctx.session.id);
+          }
+        }
+        if (!reusedCached) {
+          if (cached) {
+            activeDriverSessions.delete(ctx.session.id);
+            await cached.session.stop().catch(() => {});
+          }
+          // Carry prior conversation history including preserved `tools` and `attachments` (never dropping tool-only assistant turns),
+          // preserving message IDs so `session.contextEdit` matches on cold/live turns.
+          const allPriorRecords = sink
+            .listMessages(ctx.session.id)
+            .filter(
+              (m) =>
+                m.id !== ctx.assistantMessageId
+                && m.id !== ctx.userMessageId
+                && (
+                  m.content.trim().length > 0
+                  || (m.tools !== undefined && m.tools.length > 0)
+                  || (m.attachments !== undefined && m.attachments.length > 0)
+                ),
+            );
+          const slicedRecords = allPriorRecords.slice(-40);
+          const fullNonSystemRecords = allPriorRecords.filter((m) => m.role !== 'system');
+          const priorMessages: Array<
+            Omit<NativePriorHistoryMessage, 'role'> & { readonly role: 'user' | 'assistant' | 'system' }
+          > = slicedRecords.map((m) => ({
+            id: m.id,
+            role: m.role,
+            content: m.content,
+            ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
+            ...(m.tools && m.tools.length > 0
+              ? {
+                  tools: m.tools.map((t) => ({
+                    callId: t.callId,
+                    toolName: t.toolName,
+                    label: t.label,
+                    ...(t.detail !== undefined ? { detail: t.detail } : {}),
+                    status: t.status,
+                    ...(t.error !== undefined ? { error: t.error } : {}),
+                  })),
+                }
+              : {}),
+          }));
+          const MAX_STARTUP_SECURITY_RETRIES = 2;
+          let startedSession: DriverSession | undefined;
+          let startedMcpGeneration = live.mcpConfigGeneration;
+          for (let attempt = 0; attempt <= MAX_STARTUP_SECURITY_RETRIES; attempt += 1) {
+            if (live.daemonStopped || sink.isClosed() || ctx.signal.aborted) {
+              throw new Error(`Daemon stopped or turn aborted before driver start: ${ctx.session.id}`);
+            }
+            if (pausedFleetSessions.has(ctx.session.id)) {
+              throw new Error(`Session paused via fleet.pause before driver start: ${ctx.session.id}`);
+            }
+            const attemptMcpGen = live.mcpConfigGeneration;
+            const mcpServers = daemon.collectDriverMcpSpecs(driver.id);
+            liveSec = readLiveSessionSecurity();
+            const {
+              ov: attemptOv,
+              effPermMode: attemptPermMode,
+              nonOwner: attemptNonOwner,
+              exposed: attemptExposed,
+              reasoning: attemptReasoning,
+              profileId: attemptProfileId,
+              systemPrompt: attemptSystemPrompt,
+            } = liveSec;
+            const effectiveTurnInputParty =
+              attemptOv?.turnInputParty?.party === 'other'
+                ? attemptOv.turnInputParty
+                : attemptNonOwner
+                  ? { party: 'other' as const, who: 'peer' }
+                  : attemptOv?.turnInputParty;
+            const started = await driver.startSession({
+              sessionId: ctx.session.id,
+              cwd,
+              model: effectiveModel,
+              permissionMode: attemptPermMode,
+              ...(attemptProfileId ? { profileId: attemptProfileId } : {}),
+              ...(effectiveTurnInputParty ? { turnInputParty: effectiveTurnInputParty } : {}),
+              ...(attemptReasoning ? { reasoningEffort: attemptReasoning } : {}),
+              ...(attemptSystemPrompt ? { systemPrompt: attemptSystemPrompt } : {}),
+              ...(mcpServers.length > 0 ? { mcpServers } : {}),
+              ...(priorMessages.length > 0 ? { history: priorMessages } : {}),
+            });
+            let keepStarted = false;
+            try {
+              if (live.daemonStopped || sink.isClosed() || ctx.signal.aborted) {
+                throw new Error(`Daemon stopped or turn aborted during driver startup: ${ctx.session.id}`);
+              }
+              if (pausedFleetSessions.has(ctx.session.id)) {
+                throw new Error(`Session paused via fleet.pause during driver startup: ${ctx.session.id}`);
+              }
+              const liveSessAfterStart = sink.getSession(ctx.session.id);
+              if (!liveSessAfterStart || liveSessAfterStart.status === 'closed') {
+                throw new Error(`Session deleted or closed during driver startup: ${ctx.session.id}`);
+              }
+              if (
+                liveSessAfterStart.worktreePath !== ctx.session.worktreePath
+                || liveSessAfterStart.driverId !== ctx.session.driverId
+                || liveSessAfterStart.model !== ctx.session.model
+              ) {
+                throw new Error(`Session worktree, driver, or model changed during driver startup: ${ctx.session.id}`);
+              }
+              const latest = readLiveSessionSecurity();
+              const boundaryChanged =
+                latest.effPermMode !== attemptPermMode
+                || (!attemptNonOwner && latest.nonOwner)
+                || (!attemptExposed && latest.exposed)
+                || latest.profileId !== attemptProfileId
+                || latest.systemPrompt !== attemptSystemPrompt
+                || latest.reasoning !== attemptReasoning
+                || (driver.id !== 'native' && live.mcpConfigGeneration !== attemptMcpGen);
+              if (boundaryChanged) {
+                if (attempt >= MAX_STARTUP_SECURITY_RETRIES) {
+                  throw new Error(`Session security boundary changed repeatedly during driver startup: ${ctx.session.id}`);
+                }
+                await started.stop().catch(() => {});
+                continue;
+              }
+              keepStarted = true;
+              startedSession = started;
+              startedMcpGeneration = attemptMcpGen;
+              liveSec = {
+                ov: attemptOv,
+                effPermMode: attemptPermMode,
+                nonOwner: attemptNonOwner,
+                exposed: attemptExposed,
+                reasoning: attemptReasoning,
+                profileId: attemptProfileId,
+                systemPrompt: attemptSystemPrompt,
+              };
+            } catch (err) {
+              if (!keepStarted) {
+                await started.stop().catch(() => {});
+              }
+              throw err;
+            }
+            break;
+          }
+          if (!startedSession) {
+            throw new Error(`Failed to start driver session for ${ctx.session.id}`);
+          }
+          cached = {
+            session: startedSession,
+            model: effectiveModel,
+            profileId: liveSec.profileId,
+            cwd,
+            reasoningEffort: liveSec.reasoning,
+            systemPrompt: liveSec.systemPrompt,
+            exposed: liveSec.exposed,
+            permissionMode: liveSec.effPermMode,
+            isNonOwner: liveSec.nonOwner,
+            mcpGeneration: startedMcpGeneration,
+          };
+          activeDriverSessions.set(ctx.session.id, cached);
+          // Replay any pending context edits recorded before this native driver session started,
+          // resolving any remaining `targetIndex` against full hydrated non-system history or mapping
+          // future indices accurately past the expanded hydrated conversation slot count.
+          const pendingEdits = pendingContextEdits.get(ctx.session.id);
+          if (pendingEdits && pendingEdits.length > 0) {
+            const nativeSess = startedSession as NativeDriverSession;
+            if (typeof nativeSess.addContextEdit === 'function') {
+              const expandedHydratedNonSystemCount =
+                nativeSess.getHistoryMessageIds?.().filter((m) => m.role !== 'system').length
+                ?? slicedRecords.reduce((acc, rec) => {
+                  if (rec.role === 'system') return acc;
+                  if (rec.role === 'assistant' && rec.tools && rec.tools.length > 0) {
+                    const hasFinal = rec.content.trim().length > 0 || (rec.attachments !== undefined && rec.attachments.length > 0);
+                    return acc + 1 + rec.tools.length + (hasFinal ? 1 : 0);
+                  }
+                  return acc + 1;
+                }, 0);
+              for (const edit of pendingEdits) {
+                if (edit.targetMessageId === undefined && edit.targetIndex !== undefined) {
+                  if (edit.targetIndex < 0) continue;
+                  const fullTarget = fullNonSystemRecords[edit.targetIndex];
+                  if (fullTarget) {
+                    const resolvedEdit: ContextEditEntry = {
+                      ...edit,
+                      targetMessageId: fullTarget.id,
+                      targetIndex: undefined,
+                    };
+                    nativeSess.addContextEdit(resolvedEdit);
+                    continue;
+                  }
+                  const futureOffset = edit.targetIndex - fullNonSystemRecords.length;
+                  if (futureOffset < 0) continue;
+                  nativeSess.addContextEdit({
+                    ...edit,
+                    targetIndex: expandedHydratedNonSystemCount + futureOffset,
+                  });
+                } else {
+                  nativeSess.addContextEdit(edit);
+                }
+              }
+            }
+          }
+          // Commit Turn-1 skills baseline ONLY once the system prompt is actually delivered to driver.startSession
+          if (live.skillsRegistry && !liveSec.nonOwner && !skillsTurnOneRendered.has(ctx.session.id)) {
+            const activeSkills = live.skillsRegistry.list({ onlyEnabled: true });
+            const tracker = new SkillsIndexDeltaTracker();
+            const snap = tracker.snapshot(activeSkills);
+            skillsDeltaTrackers.set(ctx.session.id, tracker);
+            skillsTurnOneIndex.set(ctx.session.id, snap.renderedIndex);
+            skillsTurnOneRendered.add(ctx.session.id);
+          }
+        }
+        if (live.daemonStopped || sink.isClosed() || ctx.signal.aborted) {
+          throw new Error(`Daemon stopped or turn aborted before sendTurn: ${ctx.session.id}`);
+        }
+        const dSession = cached!.session;
+
+        // Show external harness as active in Fleet while running (keyed per turn so next queued turn is never overwritten)
+        const fleetNodeId = `turn_${ctx.turnId}`;
+        const activeFleetNodeId = driver.id !== 'native'
+          ? fleetNodeId
+          : delegatedChildSessions.has(ctx.session.id)
+            ? `sub_${ctx.session.id}`
+            : undefined;
+        if (driver.id !== 'native') {
+          fleet.upsertNode({
+            id: fleetNodeId,
+            sessionId: ctx.session.id,
+            label: `${driver.displayName}: ${ctx.session.title}`,
+            kind: 'external-harness',
+            driverId: driver.id,
+            status: 'running',
+            isBackgroundService: false,
+          });
+        }
+
+        const emitUsageIfChanged = (u: DriverTurnUsage): void => {
+          if (live.daemonStopped || sink.isClosed()) return;
+          if (
+            latestUsage
+            && latestUsage.inputTokens === u.inputTokens
+            && latestUsage.outputTokens === u.outputTokens
+            && latestUsage.cacheReadTokens === u.cacheReadTokens
+            && latestUsage.costUsd === u.costUsd
+          ) {
+            return;
+          }
+          const prevUsage = latestUsage;
+          latestUsage = u;
+          engine.emitUsage(ctx.session.id, ctx.turnId, {
+            inputTokens: u.inputTokens,
+            outputTokens: u.outputTokens,
+            ...(u.cacheReadTokens !== undefined ? { cacheReadTokens: u.cacheReadTokens } : {}),
+            ...(u.costUsd !== undefined ? { costUsd: u.costUsd } : {}),
+            model: recordedModel ?? driver.id,
+          });
+          if (activeFleetNodeId) {
+            const deltaInput = Math.max(0, u.inputTokens - (prevUsage?.inputTokens ?? 0));
+            const deltaOutput = Math.max(0, u.outputTokens - (prevUsage?.outputTokens ?? 0));
+            const deltaCacheRead = Math.max(0, (u.cacheReadTokens ?? 0) - (prevUsage?.cacheReadTokens ?? 0));
+            const deltaCost = u.costUsd !== undefined
+              ? Math.max(0, u.costUsd - (prevUsage?.costUsd ?? 0))
+              : undefined;
+            fleet.recordUsage(activeFleetNodeId, {
+              inputTokens: deltaInput,
+              outputTokens: deltaOutput,
+              cacheReadTokens: deltaCacheRead,
+              llmCallCount: 1,
+              ...(deltaCost !== undefined ? { costUsd: deltaCost, costSource: 'provider' } : {}),
+            });
+          }
+        };
+
+        try {
+          const isTurnAutonomous = isAutonomousSession(ctx.session.id);
+          const evaluateTurnApproval = async (
+            req: Parameters<NonNullable<Parameters<DriverSession['sendTurn']>[1]['onApprovalDetailed']>>[0],
+            reqSignal?: AbortSignal,
+          ) => {
+            const signals = [ctx.signal, req.signal, reqSignal].filter((s): s is AbortSignal => Boolean(s));
+            const uniqueSignals = [...new Set(signals)];
+            const effectiveSignal = uniqueSignals.length <= 1 ? uniqueSignals[0] : AbortSignal.any(uniqueSignals);
+            if (live.daemonStopped || sink.isClosed() || effectiveSignal?.aborted) {
+              return { approved: false, scope: 'once' as const };
+            }
+            const extractedTargets = extractHarnessApprovalTargets(req);
+            const hasCommands = Boolean(req.command?.trim()) || extractedTargets.commands.length > 0;
+            const effectiveRiskClass = resolveEffectiveHarnessRiskClass(
+              req.riskClass,
+              hasCommands,
+              hasHarnessWritePayload(req.rawInput),
+            );
+            const unverifiable = req.unverifiableReason ?? detectUnverifiableCommand({
+              ...req,
+              riskClass: effectiveRiskClass,
+            });
+            const taintSpec = req.rawInput ? extractOutgoingTaintSpecForTool(req.toolName, req.rawInput) : undefined;
+            const ownerEmail = live.ownerProfileStore?.get()?.email?.trim();
+            const turnGateParty = effectiveGateTurnInputParty(ctx.session.id);
+            const decision = await engine.gateToolAction({
+              sessionId: ctx.session.id,
+              turnId: ctx.turnId,
+              callId: req.callId,
+              toolName: req.toolName,
+              riskClass: effectiveRiskClass,
+              summary: req.summary,
+              workspaceRoot: cwd,
+              command: req.command,
+              targetPaths: req.targetPaths,
+              rawInput: req.rawInput,
+              rawCommandUnverifiable: unverifiable,
+              ...(turnGateParty ? { turnInputParty: turnGateParty } : {}),
+              ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
+              ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
+              ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
+              ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
+              goodvibesHomes: [dataDir],
+              sandboxed: hasOsContainment(),
+              autonomous: isTurnAutonomous,
+              signal: effectiveSignal,
+            });
+            if (live.daemonStopped || sink.isClosed() || effectiveSignal?.aborted) {
+              return { approved: false, scope: 'once' as const };
+            }
+            return {
+              approved: decision.allowed,
+              // Never forward widened `'session' | 'workspace' | 'always'` scopes into external CLI
+              // harnesses: GoodVibes PolicyGate retains persistent allow memory after hard rails,
+              // while external CLIs must stay one-shot so they always call back on subsequent actions.
+              scope: driver.id === 'native' ? decision.scope : ('once' as const),
+              ...(decision.reason ? { reason: decision.reason } : {}),
+              ...(decision.updatedInput ? { updatedInput: decision.updatedInput } : {}),
+              ...(decision.additionalContext ? { additionalContext: decision.additionalContext } : {}),
+              ...(decision.isolateNetwork !== undefined ? { isolateNetwork: decision.isolateNetwork } : {}),
+            };
+          };
+          let skillsDeltaBlock = '';
+          let triggeredSkillsBlock = '';
+          if (live.skillsRegistry && !liveSec.nonOwner) {
+            const tracker = skillsDeltaTrackers.get(ctx.session.id);
+            if (tracker && skillsTurnOneRendered.has(ctx.session.id)) {
+              const delta = tracker.diff(live.skillsRegistry.list({ onlyEnabled: true }));
+              skillsDeltaBlock = delta.renderedDelta;
+            }
+            const triggered = live.skillsRegistry.matchTriggers(ctx.prompt);
+            if (triggered.length > 0) {
+              const lines = triggered.map(
+                (m) => `- **${m.skill.name}** (id: \`${m.skill.id}\`, matched: ${m.matchedTriggers.join(', ')}): ${m.skill.description}`,
+              );
+              triggeredSkillsBlock = `[Triggered Active Skills — call \`skills_read\` to load full instructions]\n${lines.join('\n')}`;
+            }
+          }
+          const promptBlocks: string[] = [];
+          if (turnRecallBlock) promptBlocks.push(`[Turn Recall — Memory & Knowledge]\n${turnRecallBlock}`);
+          if (skillsDeltaBlock) promptBlocks.push(skillsDeltaBlock);
+          if (triggeredSkillsBlock) promptBlocks.push(triggeredSkillsBlock);
+          const turnPrompt = promptBlocks.length > 0
+            ? `${promptBlocks.join('\n\n')}\n\n[User Request]\n${ctx.prompt}`
+            : ctx.prompt;
+          const turnCallbacks: NativeDriverTurnCallbacks = {
+            ...(ctx.attachments && ctx.attachments.length > 0 ? { attachments: ctx.attachments } : {}),
+            userMessageId: ctx.userMessageId,
+            assistantMessageId: ctx.assistantMessageId,
+            onDelta: (delta) => {
+              if (live.daemonStopped || sink.isClosed()) return;
+              engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, delta);
+            },
+            onThinkingDelta: (delta) => {
+              if (live.daemonStopped || sink.isClosed()) return;
+              engine.emitThinkingDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, delta);
+            },
+            onUsage: (u) => {
+              emitUsageIfChanged(u);
+            },
+            onUsageLimitsUpdate: (limits) => {
+              if (live.daemonStopped || sink.isClosed()) return;
+              harnessProviderService.ingestLiveUsage(driver.id, limits);
+            },
+            onToolCall: (tool) => {
+              if (live.daemonStopped || sink.isClosed()) return;
+              engine.emitToolCall(ctx.session.id, ctx.turnId, tool);
+              if (activeFleetNodeId) {
+                fleet.recordActivity(activeFleetNodeId, {
+                  kind: 'tool',
+                  text: tool.label,
+                  toolName: tool.toolName,
+                });
+                fleet.recordUsage(activeFleetNodeId, { toolCallCount: 1 });
+              }
+            },
+            onToolResult: (callId, status, detail, error) => {
+              if (live.daemonStopped || sink.isClosed()) return undefined;
+              return engine.emitToolResultWithHooks(ctx.session.id, ctx.turnId, callId, status, detail, error);
+            },
+            onApproval: async (req, sig) => (await evaluateTurnApproval(req, sig)).approved,
+            onApprovalDetailed: evaluateTurnApproval,
+          };
+          const runDriverTurn = () =>
+            dSession.sendTurn(
+              turnPrompt,
+              turnCallbacks,
+              ctx.signal,
+            );
+          const result =
+            turnVirtualFallbackModels !== undefined || turnVirtualTierModels !== undefined
+              ? await turnVirtualModelOverridesStorage.run(
+                  {
+                    ...(turnVirtualFallbackModels !== undefined ? { fallbackModels: turnVirtualFallbackModels } : {}),
+                    ...(turnVirtualTierModels !== undefined ? { tierModels: turnVirtualTierModels } : {}),
+                  },
+                  runDriverTurn,
+                )
+              : await runDriverTurn();
+          if (!live.daemonStopped && !sink.isClosed()) {
+            if (result.usage) {
+              emitUsageIfChanged(result.usage);
+            }
+            if (driver.id !== 'native') {
+              fleet.finishNode(fleetNodeId);
+            }
+            if (result.cancelled || ctx.signal.aborted) {
+              engine.settleTurnCancelled(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
+            } else {
+              engine.settleTurnCompleted(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
+            }
+          }
+          turnSpanStatus = 'ok';
+        } catch (err) {
+          turnSpanStatus = 'error';
+          if (!live.daemonStopped && !sink.isClosed() && driver.id !== 'native') {
+            try { fleet.finishNode(fleetNodeId, 'error'); } catch { /* ignore */ }
+          }
+          throw err;
+        }
+      } finally {
+        const loggedModel = recordedModel ?? ctx.session.model ?? resolvedDriverId;
+        if (live.observeService && !live.daemonStopped && !sink.isClosed()) {
+          try {
+            const turnEndMs = Date.now();
+            live.observeService.recordSpan({
+              kind: 'turn',
+              name: `turn:${resolvedDriverId}`,
+              startTimeMs: turnStartedAt,
+              endTimeMs: turnEndMs,
+              status: turnSpanStatus,
+              attributes: {
+                'session.id': ctx.session.id,
+                'turn.id': ctx.turnId,
+                'driver.id': resolvedDriverId,
+                model: loggedModel,
+                'duration.ms': Math.max(0, turnEndMs - turnStartedAt),
+                ...(latestUsage ? {
+                  'input.tokens': latestUsage.inputTokens,
+                  'output.tokens': latestUsage.outputTokens,
+                  ...(latestUsage.costUsd !== undefined ? { 'cost.usd': latestUsage.costUsd } : {}),
+                } : {}),
+              },
+            });
+          } catch { /* ignore span write failure */ }
+        }
+        if (!live.daemonStopped && !sink.isClosed() && latestUsage && (latestUsage.inputTokens > 0 || latestUsage.outputTokens > 0)) {
+          try {
+            live.observeService?.recordUsage({
+              sessionId: ctx.session.id,
+              driverId: resolvedDriverId,
+              model: loggedModel,
+              inputTokens: latestUsage.inputTokens,
+              outputTokens: latestUsage.outputTokens,
+              ...(latestUsage.cacheReadTokens !== undefined ? { cacheReadTokens: latestUsage.cacheReadTokens } : {}),
+              ...(latestUsage.costUsd !== undefined ? { costUsd: latestUsage.costUsd } : {}),
+            });
+          } catch { /* ignore ledger write failure */ }
+        }
+        live.activeTurnCount = Math.max(0, live.activeTurnCount - 1);
+        activeTurnPowerReasons.delete(ctx.turnId);
+        if (live.powerManager) {
+          void live.powerManager.setWorkSignal({
+            signal: 'activeTurns',
+            action: 'decrement',
+            id: ctx.turnId,
+          }).catch(() => {});
+        }
+        if (delegatedChildSessions.has(ctx.session.id) && !pausedFleetSessions.has(ctx.session.id)) {
+          const liveSess = !live.daemonStopped && !sink.isClosed() ? sink.getSession(ctx.session.id) : undefined;
+          const hasNextTurnOrQueued = Boolean(
+            liveSess
+            && liveSess.status !== 'closed'
+            && (
+              (Boolean(liveSess.activeTurnId) && liveSess.activeTurnId !== ctx.turnId)
+              || sink.listQueued(ctx.session.id).length > 0
+            ),
+          );
+          if (
+            !hasNextTurnOrQueued
+            && (live.daemonStopped || sink.isClosed() || !liveSess || liveSess.status === 'closed' || liveSess.activeTurnId !== ctx.turnId)
+          ) {
+            if (!live.daemonStopped && !sink.isClosed()) {
+              try { fleet.finishNode(`sub_${ctx.session.id}`); } catch { /* ignore */ }
+            }
+            releaseDelegatedChild(ctx.session.id);
+          }
+        }
+      }
+    });
+  };
+
+  // Durably persist sessions and exposure/taint provenance per workflow run in SQLite so
+  // restarts and concurrent run volume can NEVER evict or launder exposure/taint across steps.
+  const persistWorkflowRunTaint = (runId: string, exposed: boolean, peerExposed: boolean): void => {
+    if (!exposed && !peerExposed) return;
+    if (live.daemonStopped || sink.isClosed()) return;
+    try {
+      sink.db.query(
+        `INSERT INTO daemon_workflow_run_taint (run_id, exposed, peer_exposed, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(run_id) DO UPDATE SET
+           exposed = MAX(exposed, excluded.exposed),
+           peer_exposed = MAX(peer_exposed, excluded.peer_exposed),
+           updated_at = excluded.updated_at`,
+      ).run(runId, exposed || peerExposed ? 1 : 0, peerExposed ? 1 : 0, Date.now());
+    } catch { /* ignore if sink closed */ }
+  };
+
+  const snapshotWorkflowRunExposure = (runId: string | undefined, sessionId: string): void => {
+    if (!runId) return;
+    const wasExposed = exposure.isExposed(sessionId);
+    const wasPeerExposed = isPeerExposed(sessionId);
+    persistWorkflowRunTaint(runId, wasExposed, wasPeerExposed);
+  };
+
+  const registerAndInheritWorkflowSession = (
+    runId: string | undefined,
+    sessionId: string,
+    priorOutputs?: Readonly<Record<string, string>>,
+  ): void => {
+    if (!runId) {
+      narrowSessionCeiling(sessionId);
+      return;
+    }
+    let priorSessions: string[] = [];
+    let persistedTaint: { exposed: number; peer_exposed: number } | null = null;
+    if (!live.daemonStopped && !sink.isClosed()) {
+      try {
+        priorSessions = sink.db.query<{ session_id: string }, [string]>(
+          'SELECT session_id FROM daemon_workflow_run_sessions WHERE run_id = ? ORDER BY created_at ASC',
+        ).all(runId).map((r) => r.session_id);
+        persistedTaint = sink.db.query<{ exposed: number; peer_exposed: number }, [string]>(
+          'SELECT exposed, peer_exposed FROM daemon_workflow_run_taint WHERE run_id = ?',
+        ).get(runId) ?? null;
+      } catch { /* ignore if sink closed */ }
+    }
+    let inheritedExposure = false;
+    let inheritedPeer = false;
+    for (const prevSid of priorSessions) {
+      if (exposure.isExposed(prevSid)) inheritedExposure = true;
+      exposure.inherit(prevSid, sessionId);
+      policy.taintLedger.inherit(prevSid, sessionId);
+      if (isPeerExposed(prevSid)) {
+        markPeerExposed(sessionId);
+        inheritedExposure = true;
+        inheritedPeer = true;
+      }
+      narrowSessionCeiling(sessionId, prevSid);
+    }
+    if (persistedTaint?.peer_exposed === 1) {
+      markPeerExposed(sessionId);
+      if (!exposure.get(sessionId).some((e) => e.surface === 'peer')) {
+        exposure.record(sessionId, 'peer', `workflow:${runId}`);
+      }
+      inheritedExposure = true;
+      inheritedPeer = true;
+    }
+    if (persistedTaint?.exposed === 1) {
+      if (!exposure.isExposed(sessionId)) {
+        exposure.record(sessionId, 'mcp', `workflow:${runId}:inherited`);
+      }
+      inheritedExposure = true;
+    }
+    // Narrow after inheriting all prior step ceilings and peer exposure so Rule 0c & non-owner overrides always apply
+    narrowSessionCeiling(sessionId);
+    if (inheritedExposure && priorOutputs) {
+      const joinedPrior = Object.values(priorOutputs).filter(Boolean).join('\n');
+      if (joinedPrior) {
+        policy.taintLedger.recordRead(sessionId, 'mcp', `workflow:${runId}:prior-outputs`, joinedPrior);
+      }
+    }
+    if (!live.daemonStopped && !sink.isClosed()) {
+      try {
+        sink.db.query(
+          'INSERT OR IGNORE INTO daemon_workflow_run_sessions (run_id, session_id, created_at) VALUES (?, ?, ?)',
+        ).run(runId, sessionId, Date.now());
+      } catch { /* ignore if sink closed */ }
+    }
+    persistWorkflowRunTaint(
+      runId,
+      inheritedExposure || exposure.isExposed(sessionId),
+      inheritedPeer || isPeerExposed(sessionId),
+    );
+  };
+
+  // Real daemon session step runner for `mod-workflows`
+  const runWorkflowStepInDaemon = async (
+    step: WorkflowStepDef,
+    priorOutputs: Readonly<Record<string, string>>,
+    signal?: AbortSignal,
+    context?: WorkflowStepRunContext,
+  ): Promise<string> => {
+    const effectiveCallerSignal = signal ?? context?.signal;
+    if (effectiveCallerSignal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped || sink.isClosed()) {
+      throw new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'Daemon shutting down' : 'Workflow step cancelled');
+    }
+    const project = resolveTargetProject(context?.projectId, `run workflow step "${step.name}"`);
+    const priorSummary = Object.entries(priorOutputs)
+      .map(([k, v]) => `[${k}]: ${v.slice(0, 800)}`)
+      .join('\n');
+    const fullPrompt = priorSummary ? `Previous step outputs:\n${priorSummary}\n\nTask (${step.name}):\n${step.prompt}` : step.prompt;
+    const safeFullPrompt = redactLocalText(fullPrompt, secretValuesProvider());
+    await runPreSessionHooks({
+      projectId: project.id,
+      title: `Workflow: ${step.name}`,
+      cwd: project.path,
+      source: 'workflow',
+    });
+    const sess = engine.createSession({ projectId: project.id, title: `Workflow: ${step.name}` });
+    // Prevent workflow-generated turns from re-triggering `mod-triggers` in a loop
+    markTriggerOrigin(sess.id);
+    registerAndInheritWorkflowSession(context?.runId, sess.id, priorOutputs);
+    return new Promise<string>((resolveStep, rejectStep) => {
+      let settled = false;
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        unsub();
+        effectiveCallerSignal?.removeEventListener('abort', onAbort);
+        daemonShutdownAbort.signal.removeEventListener('abort', onAbort);
+        snapshotWorkflowRunExposure(context?.runId, sess.id);
+      };
+      const safeCancelTurn = (): void => {
+        if (!live.daemonStopped && !sink.isClosed()) {
+          try { engine.cancelTurn(sess.id); } catch { /* ignore if sink closed */ }
+        }
+      };
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        safeCancelTurn();
+        rejectStep(new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'Daemon shutting down' : 'Workflow step cancelled'));
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        safeCancelTurn();
+        rejectStep(new Error(`Workflow step "${step.name}" timed out`));
+      }, 120_000);
+      (timer as unknown as { unref?: () => void }).unref?.();
+      effectiveCallerSignal?.addEventListener('abort', onAbort, { once: true });
+      daemonShutdownAbort.signal.addEventListener('abort', onAbort, { once: true });
+      const unsub = sink.subscribe((envelope) => {
+        if (settled) return;
+        if (envelope.sessionId !== sess.id && !(envelope.event.type === 'session.deleted' && envelope.event.sessionId === sess.id)) return;
+        if (envelope.event.type === 'turn.completed') {
+          settled = true;
+          cleanup();
+          resolveStep(envelope.event.content);
+        } else if (envelope.event.type === 'turn.failed') {
+          settled = true;
+          cleanup();
+          rejectStep(new Error(envelope.event.error));
+        } else if (envelope.event.type === 'turn.cancelled') {
+          settled = true;
+          cleanup();
+          rejectStep(new Error('Workflow step cancelled'));
+        } else if (envelope.event.type === 'session.deleted') {
+          settled = true;
+          cleanup();
+          rejectStep(new Error(`Workflow step "${step.name}" session deleted`));
+        }
+      });
+      if (effectiveCallerSignal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped) {
+        onAbort();
+        return;
+      }
+      try {
+        engine.sendMessage(sess.id, safeFullPrompt, { explicitOwnerTurn: false });
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          rejectStep(err);
+        }
+      }
+    });
+  };
+
+  const runWorkflowToolInDaemon: WorkflowToolRunner = async (step, context) => {
+    const combinedSignal = context.signal
+      ? AbortSignal.any([context.signal, daemonShutdownAbort.signal])
+      : daemonShutdownAbort.signal;
+    if (combinedSignal.aborted || live.daemonStopped || sink.isClosed()) {
+      throw new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'Daemon shutting down' : 'Workflow tool step cancelled');
+    }
+    const toolName = step.toolName?.trim();
+    if (!toolName) {
+      throw new Error(`Workflow tool step "${step.name}" is missing toolName`);
+    }
+    const tool = tools.get(toolName);
+    if (!tool) {
+      throw new Error(`Workflow tool step "${step.name}" references unknown tool "${toolName}"`);
+    }
+    const project = resolveTargetProject(context.projectId, `run workflow tool step "${step.name}"`);
+    const rawArgs = step.toolInput ?? {};
+    const repaired = await tools.prepareArguments(tool.name, rawArgs, {
+      judgmentPort: live.currentJudgmentPort,
+      secretValues: secretValuesProvider(),
+    });
+    const parsed = tool.inputSchema.parse(repaired.args);
+    const desc = tool.describeActivity(parsed);
+    await runPreSessionHooks({
+      projectId: project.id,
+      title: `Workflow tool: ${step.name}`,
+      cwd: project.path,
+      source: 'workflow-tool',
+    });
+    const sess = engine.createSession({ projectId: project.id, title: `Workflow tool: ${step.name}` });
+    markTriggerOrigin(sess.id);
+    registerAndInheritWorkflowSession(context.runId, sess.id, context.priorOutputs);
+    const parsedInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : rawArgs;
+    const wfHasCommands = Boolean(desc.command?.trim()) || extractHarnessApprovalTargets({
+      toolName: tool.name,
+      riskClass: tool.riskClass,
+      command: desc.command,
+      rawInput: parsedInputObj,
+    }).commands.length > 0;
+    const wfRiskClass = resolveEffectiveHarnessRiskClass(
+      tool.riskClass,
+      wfHasCommands,
+      hasHarnessWritePayload(parsedInputObj),
+    );
+    const wfUnverifiable = detectUnverifiableCommand({
+      toolName: tool.name,
+      riskClass: wfRiskClass,
+      command: desc.command,
+      rawInput: parsedInputObj,
+    });
+    const wfTaintSpec = extractOutgoingTaintSpecForTool(tool.name, parsedInputObj);
+    const wfOwnerEmail = live.ownerProfileStore?.get()?.email?.trim();
+    const wfGateParty = effectiveGateTurnInputParty(sess.id);
+    const gate = await engine.gateToolAction({
+      sessionId: sess.id,
+      turnId: `wf_${context.runId}_${step.id}`,
+      callId: `wftool_${Date.now().toString(36)}`,
+      workspaceRoot: project.path,
+      toolName: tool.name,
+      riskClass: wfRiskClass,
+      summary: desc.label,
+      ...(desc.command !== undefined ? { command: desc.command } : {}),
+      ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
+      rawInput: parsedInputObj,
+      rawCommandUnverifiable: wfUnverifiable,
+      ...(wfGateParty ? { turnInputParty: wfGateParty } : {}),
+      ...(wfTaintSpec && Object.keys(wfTaintSpec.outgoingFields).length > 0 ? { outgoingFields: wfTaintSpec.outgoingFields } : {}),
+      ...(wfTaintSpec && wfTaintSpec.exactMatchFields.length > 0 ? { exactMatchFields: wfTaintSpec.exactMatchFields } : {}),
+      ...(wfTaintSpec && wfTaintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: wfTaintSpec.stripQuotedFields } : {}),
+      ...(wfOwnerEmail ? { ownerAddresses: [wfOwnerEmail] } : {}),
+      goodvibesHomes: [dataDir],
+      sandboxed: hasOsContainment(),
+      autonomous: true,
+      signal: combinedSignal,
+    });
+    if (!gate.allowed) {
+      snapshotWorkflowRunExposure(context.runId, sess.id);
+      throw new Error(`Workflow tool "${tool.name}" blocked by policy: ${gate.reason ?? 'denied'}`);
+    }
+    const wfToolStartedAt = Date.now();
+    const secretVals = secretValuesProvider();
+    let result: Awaited<ReturnType<typeof tool.execute>>;
+    try {
+      result = await tool.execute(gate.updatedInput ? tool.inputSchema.parse(gate.updatedInput) : parsed, {
+        sessionId: sess.id,
+        workspaceRoot: project.path,
+        signal: combinedSignal,
+        exposure,
+        taintLedger: policy.taintLedger,
+        secretValuesProvider,
+        judgmentPort: live.currentJudgmentPort,
+        requireOsContainment: policy.requiresOsContainment(),
+        ...(gate.isolateNetwork !== undefined ? { isolateNetwork: gate.isolateNetwork } : {}),
+      });
+    } catch (execErr) {
+      snapshotWorkflowRunExposure(context.runId, sess.id);
+      const wfToolEndMs = Date.now();
+    snapshotWorkflowRunExposure(context.runId, sess.id);
+      const safeErrMsg = redactLocalText(execErr instanceof Error ? execErr.message : String(execErr), secretVals);
+      await live.hooksEngine?.dispatchAsync('post-tool', tool.name, {
+        cwd: project.path,
+        sessionId: sess.id,
+        summary: safeErrMsg.slice(0, 300),
+        effectClass: tool.riskClass,
+        eventPath: `post:tool:${tool.name}`,
+      }).catch(() => undefined);
+      await pluginHost.runHooks('post-tool', {
+        target: tool.name,
+        cwd: project.path,
+        sessionId: sess.id,
+        toolName: tool.name,
+        status: 'error',
+        summary: safeErrMsg.slice(0, 300),
+        error: safeErrMsg,
+      }).catch(() => undefined);
+      await live.hooksEngine?.dispatchAsync('on-error', tool.name, {
+        cwd: project.path,
+        sessionId: sess.id,
+        summary: safeErrMsg.slice(0, 300),
+        effectClass: tool.riskClass,
+        eventPath: `error:tool:${tool.name}`,
+      }).catch(() => {});
+      await pluginHost.runHooks('on-error', {
+        target: tool.name,
+        cwd: project.path,
+        sessionId: sess.id,
+        toolName: tool.name,
+        summary: safeErrMsg.slice(0, 300),
+        error: safeErrMsg,
+      }).catch(() => {});
+      if (live.observeService) {
+        live.observeService.recordSpan({
+          name: `tool.${tool.name}`,
+          kind: 'tool',
+          startTimeMs: wfToolStartedAt,
+          endTimeMs: wfToolEndMs,
+          status: 'error',
+          attributes: {
+            'session.id': sess.id,
+            'tool.name': tool.name,
+            'duration.ms': Math.max(0, wfToolEndMs - wfToolStartedAt),
+          },
+        });
+      }
+      throw new Error(safeErrMsg);
+    }
+    const wfToolEndMs = Date.now();
+    snapshotWorkflowRunExposure(context.runId, sess.id);
+    await live.hooksEngine?.dispatchAsync('post-tool', tool.name, {
+      cwd: project.path,
+      sessionId: sess.id,
+      summary: result.summary ?? desc.detail ?? desc.label,
+      effectClass: tool.riskClass,
+      eventPath: `post:tool:${tool.name}`,
+    }).catch(() => undefined);
+    await pluginHost.runHooks('post-tool', {
+      target: tool.name,
+      cwd: project.path,
+      sessionId: sess.id,
+      toolName: tool.name,
+      status: result.ok ? 'done' : 'error',
+      summary: result.summary ?? desc.detail ?? desc.label,
+      ...(!result.ok && result.error ? { error: redactLocalText(result.error, secretVals) } : {}),
+    }).catch(() => undefined);
+    if (live.observeService) {
+      live.observeService.recordSpan({
+        name: `tool.${tool.name}`,
+        kind: 'tool',
+        startTimeMs: wfToolStartedAt,
+        endTimeMs: wfToolEndMs,
+        status: result.ok ? 'ok' : 'error',
+        attributes: {
+          'session.id': sess.id,
+          'tool.name': tool.name,
+          'duration.ms': Math.max(0, wfToolEndMs - wfToolStartedAt),
+        },
+      });
+    }
+    if (!result.ok) {
+      const safeErrMsg = redactLocalText(result.error || result.output || `Workflow tool "${tool.name}" failed`, secretVals);
+      await live.hooksEngine?.dispatchAsync('on-error', tool.name, {
+        cwd: project.path,
+        sessionId: sess.id,
+        summary: safeErrMsg.slice(0, 300),
+        effectClass: tool.riskClass,
+        eventPath: `error:tool:${tool.name}`,
+      }).catch(() => {});
+      await pluginHost.runHooks('on-error', {
+        target: tool.name,
+        cwd: project.path,
+        sessionId: sess.id,
+        toolName: tool.name,
+        summary: safeErrMsg.slice(0, 300),
+        error: safeErrMsg,
+      }).catch(() => {});
+      throw new Error(safeErrMsg);
+    }
+    return redactLocalText(result.output, secretVals);
+  };
+
+  return {
+    markPeerExposed,
+    clearPeerExposed,
+    isPeerExposed,
+    hasPeerExposedSessions: () => peerExposedSessions.size > 0,
+    narrowSessionCeiling,
+    spawnDelegatedSession,
+    wireLifecycleHooks,
+    registerCoreTools,
+    wireTurnExecutor,
+    runWorkflowStepInDaemon,
+    runWorkflowToolInDaemon,
+  };
+}

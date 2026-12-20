@@ -47,7 +47,7 @@ export function retryDelay(error: unknown, attempt: number, policy: JudgmentRetr
   // Clamp the exponent before multiplication: arbitrarily long outages must not overflow.
   const backoff = Math.max(1, Math.round(Math.min(policy.backoffInitialMs * 2 ** Math.min(attempt, 30), policy.backoffMaxMs)
     * (1 - Math.random() * policy.backoffJitter)));
-  if (!(error instanceof APIError)) return backoff;
+  if (!(error instanceof APIError) || (error.status !== 429 && error.status !== 503)) return backoff;
   const ms = error.headers.get('retry-after-ms');
   const raw = error.headers.get('retry-after');
   const delays = [

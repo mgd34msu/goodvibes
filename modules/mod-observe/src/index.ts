@@ -56,7 +56,8 @@ export interface UsageSummary {
 export interface ObserveServiceOptions {
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly decisionLog?: (() => DecisionLog | undefined) | undefined;
-  readonly getOtlpAuthHeader?: (() => string | undefined) | undefined;
+  readonly getOtlpAuthHeader?: (() => string | undefined | Promise<string | undefined>) | undefined;
+  readonly getOtlpAuthHeaderAsync?: (() => Promise<string | undefined>) | undefined;
   readonly onVolumeAlert?: ((alert: JudgmentVolumeAlert) => void) | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
 }
@@ -95,13 +96,36 @@ function safeParseAttributes(raw: string | null | undefined): Record<string, str
   }
 }
 
+const MAX_RECORDED_TOKENS_PER_TURN = 1_000_000_000;
+const MAX_RECORDED_COST_USD = 1_000_000;
+const MAX_USAGE_LEDGER_ROWS = 50_000;
+const MAX_OBSERVE_EPOCH_MS = 8_640_000_000_000_000;
+const MAX_DRIFT_WINDOW_MS = 365 * 86_400_000;
+
+function normalizeFiniteTimestampMs(value: number, fallbackMs: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallbackMs;
+  return Math.max(0, Math.min(MAX_OBSERVE_EPOCH_MS, Math.floor(value)));
+}
+
+function clampTokenCount(value: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(MAX_RECORDED_TOKENS_PER_TURN, Math.floor(value)));
+}
+
+function clampObserveInt(value: number | undefined, fallback: number, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
 export class ObserveService {
   private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   private readonly getDecisionLog?: (() => DecisionLog | undefined) | undefined;
   private readonly onVolumeAlert?: ((alert: JudgmentVolumeAlert) => void) | undefined;
   readonly otlp: OtlpExporter;
   private disposed = false;
+  private usageWriteCount = 0;
   private volumeMonitor: JudgmentVolumeMonitor | null = null;
+  private volumeMonitorLog: DecisionLog | null = null;
   private volumeSettings: JudgmentVolumeMonitorSettings = {
     enabled: false,
     budgets: [],
@@ -174,6 +198,8 @@ export class ObserveService {
         config: savedOtlp,
         fetchImpl: opts.fetchImpl,
         getAuthHeader: opts.getOtlpAuthHeader,
+        getAuthHeaderAsync: opts.getOtlpAuthHeaderAsync,
+        getExtraSecrets: opts.getExtraSecrets,
       });
     } catch {
       // Fail-safe: never crash ObserveService startup if a persisted OTLP endpoint is corrupted or newly disallowed
@@ -185,6 +211,8 @@ export class ObserveService {
         },
         fetchImpl: opts.fetchImpl,
         getAuthHeader: opts.getOtlpAuthHeader,
+        getAuthHeaderAsync: opts.getOtlpAuthHeaderAsync,
+        getExtraSecrets: opts.getExtraSecrets,
       });
     }
     this.otlp = exporter;
@@ -240,15 +268,9 @@ export class ObserveService {
     } catch {
       corrupted = true;
     }
-    const intervalMs = typeof row.interval_ms === 'number' && Number.isFinite(row.interval_ms)
-      ? Math.max(1_000, Math.min(row.interval_ms, 86_400_000))
-      : 60_000;
-    const windowMs = typeof row.window_ms === 'number' && Number.isFinite(row.window_ms)
-      ? Math.max(1_000, Math.min(row.window_ms, 30 * 86_400_000))
-      : 3_600_000;
-    const limit = typeof row.row_limit === 'number' && Number.isFinite(row.row_limit)
-      ? Math.max(1, Math.min(row.row_limit, 100_000))
-      : 10_000;
+    const intervalMs = clampObserveInt(row.interval_ms, 60_000, 1_000, 86_400_000);
+    const windowMs = clampObserveInt(row.window_ms, 3_600_000, 1_000, 30 * 86_400_000);
+    const limit = clampObserveInt(row.row_limit, 10_000, 1, 100_000);
     return {
       enabled: row.enabled === 1 && !(corrupted && budgets.length === 0),
       budgets,
@@ -258,19 +280,35 @@ export class ObserveService {
     };
   }
 
-  private syncVolumeMonitor(failSafe = false): void {
+  private syncVolumeMonitor(failSafe = false, reconfigure = true): void {
     if (this.disposed) return;
     const log = this.getDecisionLog?.();
-    if (!log) return;
+    if (!log) {
+      if (this.volumeMonitor) {
+        this.volumeMonitor.dispose();
+        this.volumeMonitor = null;
+        this.volumeMonitorLog = null;
+      }
+      return;
+    }
     try {
+      const logChanged = this.volumeMonitor !== null && this.volumeMonitorLog !== log;
+      if (logChanged) {
+        this.volumeMonitor?.dispose();
+        this.volumeMonitor = null;
+        this.volumeMonitorLog = null;
+      }
       if (!this.volumeMonitor) {
         this.volumeMonitor = new JudgmentVolumeMonitor({
           log,
           settings: this.volumeSettings,
           notify: this.onVolumeAlert,
         });
+        this.volumeMonitorLog = log;
+        this.volumeMonitor.configure(this.volumeSettings);
+      } else if (reconfigure) {
+        this.volumeMonitor.configure(this.volumeSettings);
       }
-      this.volumeMonitor.configure(this.volumeSettings);
     } catch (err) {
       if (!failSafe) throw err;
       // Fail-safe: never crash ObserveService startup if persisted volume budgets are corrupted
@@ -284,6 +322,7 @@ export class ObserveService {
         settings: this.volumeSettings,
         notify: this.onVolumeAlert,
       });
+      this.volumeMonitorLog = log;
     }
   }
 
@@ -301,24 +340,39 @@ export class ObserveService {
     }
     const id = `usg_${randomUUID().slice(0, 10)}`;
     const recordedAt = Date.now();
-    const safeInputTokens = Math.max(0, Math.floor(input.inputTokens));
-    const safeOutputTokens = Math.max(0, Math.floor(input.outputTokens));
-    const safeCacheTokens = Math.max(0, Math.floor(input.cacheReadTokens ?? 0));
-    const safeCostUsd = Math.max(0, Number.isFinite(input.costUsd) ? input.costUsd! : 0);
+    const safeSessionId = input.sessionId.trim().slice(0, 256) || 'unknown';
+    const safeDriverId = input.driverId.trim().slice(0, 128) || 'unknown';
+    const safeModel = input.model.trim().slice(0, 256) || 'unknown';
+    const safeInputTokens = clampTokenCount(input.inputTokens);
+    const safeOutputTokens = clampTokenCount(input.outputTokens);
+    const safeCacheTokens = clampTokenCount(input.cacheReadTokens ?? 0);
+    const safeCostUsd = Math.max(0, Math.min(MAX_RECORDED_COST_USD, Number.isFinite(input.costUsd) ? input.costUsd! : 0));
     this.db.query(`
       INSERT INTO mod_usage_ledger (id, session_id, driver_id, model, input_tokens, output_tokens, cache_read_tokens, cost_usd, recorded_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
-      input.sessionId,
-      input.driverId,
-      input.model,
+      safeSessionId,
+      safeDriverId,
+      safeModel,
       safeInputTokens,
       safeOutputTokens,
       safeCacheTokens,
       safeCostUsd,
       recordedAt,
     );
+    this.usageWriteCount += 1;
+    if (this.usageWriteCount % 128 === 0) {
+      const totalRows = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_usage_ledger').get()?.c ?? 0;
+      if (totalRows > MAX_USAGE_LEDGER_ROWS) {
+        const excess = totalRows - MAX_USAGE_LEDGER_ROWS;
+        this.db.query(
+          `DELETE FROM mod_usage_ledger WHERE id IN (
+             SELECT id FROM mod_usage_ledger ORDER BY recorded_at ASC, rowid ASC LIMIT ?
+           )`,
+        ).run(excess);
+      }
+    }
     if (!this.disposed && this.otlp.getConfig().enabled) {
       this.otlp.enqueue(
         'metrics',
@@ -358,6 +412,9 @@ export class ObserveService {
     const validTraceId = normalizeTraceId(input.traceId) ?? generateTraceId();
     const validSpanId = normalizeSpanId(input.spanId) ?? generateSpanId();
     const validParentSpanId = normalizeSpanId(input.parentSpanId);
+    const nowMs = Date.now();
+    const startTimeMs = normalizeFiniteTimestampMs(input.startTimeMs, nowMs);
+    const endTimeMs = Math.max(startTimeMs, normalizeFiniteTimestampMs(input.endTimeMs, startTimeMs));
     if (this.disposed) {
       return {
         id: '',
@@ -366,8 +423,8 @@ export class ObserveService {
         ...(validParentSpanId ? { parentSpanId: validParentSpanId } : {}),
         name: '',
         kind: input.kind,
-        startTimeMs: Math.max(0, Math.floor(input.startTimeMs)),
-        endTimeMs: Math.max(Math.floor(input.startTimeMs), Math.floor(input.endTimeMs)),
+        startTimeMs,
+        endTimeMs,
         status: input.status ?? 'ok',
         attributes: {},
       };
@@ -380,8 +437,8 @@ export class ObserveService {
       ...(validParentSpanId ? { parentSpanId: validParentSpanId } : {}),
       name: redactExportText(input.name, redactionCtx).slice(0, 128),
       kind: input.kind,
-      startTimeMs: Math.max(0, Math.floor(input.startTimeMs)),
-      endTimeMs: Math.max(Math.floor(input.startTimeMs), Math.floor(input.endTimeMs)),
+      startTimeMs,
+      endTimeMs,
       status: input.status ?? 'ok',
       attributes: sanitizeTelemetryAttributes(input.attributes, redactionCtx),
     };
@@ -417,7 +474,7 @@ export class ObserveService {
   }
 
   listSpans(limit = 50): ObserveSpanRecord[] {
-    const cap = Math.max(1, Math.min(limit, 500));
+    const cap = clampObserveInt(limit, 50, 1, 500);
     return this.db.query<
       { id: string; trace_id: string; span_id: string; parent_span_id: string | null; name: string; kind: string; start_time_ms: number; end_time_ms: number; status: string; attributes_json: string },
       [number]
@@ -439,6 +496,7 @@ export class ObserveService {
     if (this.disposed) {
       throw new Error('ObserveService is disposed');
     }
+    const prev = this.otlp.getConfig();
     const next = this.otlp.configure(patch);
     this.db.query(`
       INSERT OR REPLACE INTO mod_observe_otlp_config
@@ -453,10 +511,16 @@ export class ObserveService {
       next.maxQueueSize,
       next.maxRetries,
     );
-    if (next.enabled && next.endpoint) {
-      this.otlp.start();
-    } else {
+    if (!next.enabled || !next.endpoint) {
       this.otlp.stop();
+    } else if (prev.endpoint !== next.endpoint) {
+      // Endpoint changed: abort any in-flight flush targeting the old endpoint and restart
+      this.otlp.start();
+    } else if (!this.otlp.isRunning()) {
+      this.otlp.start();
+    } else if (prev.exportIntervalMs !== next.exportIntervalMs) {
+      // Only the interval changed: reschedule timer without aborting in-flight flushes
+      this.otlp.rescheduleTimer();
     }
     return next;
   }
@@ -476,12 +540,28 @@ export class ObserveService {
   summary(windowHours = 24): UsageSummary {
     const hours = Math.max(1, Math.min(8760, Math.floor(Number.isFinite(windowHours) ? windowHours : 24)));
     const cutoff = Date.now() - hours * 3_600_000;
-    const rows = this.db.query<
-      { model: string; turns: number; inp: number; out: number; cache: number; cost: number },
+    const totals = this.db.query<
+      { total_inp: number | null; total_out: number | null; total_cache: number | null; total_cost: number | null },
       [number]
     >(`
-      SELECT model, COUNT(*) AS turns, SUM(input_tokens) AS inp, SUM(output_tokens) AS out,
-             SUM(cache_read_tokens) AS cache, SUM(cost_usd) AS cost
+      SELECT
+        SUM(CAST(input_tokens AS REAL)) AS total_inp,
+        SUM(CAST(output_tokens AS REAL)) AS total_out,
+        SUM(CAST(cache_read_tokens AS REAL)) AS total_cache,
+        SUM(CAST(cost_usd AS REAL)) AS total_cost
+      FROM mod_usage_ledger
+      WHERE recorded_at >= ?
+    `).get(cutoff);
+
+    const rows = this.db.query<
+      { model: string; turns: number; inp: number | null; out: number | null; cache: number | null; cost: number | null },
+      [number]
+    >(`
+      SELECT model, COUNT(*) AS turns,
+             SUM(CAST(input_tokens AS REAL)) AS inp,
+             SUM(CAST(output_tokens AS REAL)) AS out,
+             SUM(CAST(cache_read_tokens AS REAL)) AS cache,
+             SUM(CAST(cost_usd AS REAL)) AS cost
       FROM mod_usage_ledger
       WHERE recorded_at >= ?
       GROUP BY model
@@ -489,23 +569,19 @@ export class ObserveService {
       LIMIT 100
     `).all(cutoff);
 
-    let totalInputTokens = 0;
-    let totalOutputTokens = 0;
-    let totalCacheReadTokens = 0;
-    let totalCostUsd = 0;
-    const byModel = rows.map((r) => {
-      totalInputTokens += r.inp ?? 0;
-      totalOutputTokens += r.out ?? 0;
-      totalCacheReadTokens += r.cache ?? 0;
-      totalCostUsd += r.cost ?? 0;
-      return {
-        model: r.model,
-        turns: r.turns,
-        inputTokens: r.inp ?? 0,
-        outputTokens: r.out ?? 0,
-        costUsd: Math.round((r.cost ?? 0) * 1_000_000) / 1_000_000,
-      };
-    });
+    const safeNum = (v: number | null | undefined): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+    const byModel = rows.map((r) => ({
+      model: r.model,
+      turns: r.turns,
+      inputTokens: safeNum(r.inp),
+      outputTokens: safeNum(r.out),
+      costUsd: Math.round(safeNum(r.cost) * 1_000_000) / 1_000_000,
+    }));
+
+    const totalInputTokens = safeNum(totals?.total_inp);
+    const totalOutputTokens = safeNum(totals?.total_out);
+    const totalCacheReadTokens = safeNum(totals?.total_cache);
+    const totalCostUsd = safeNum(totals?.total_cost);
 
     return {
       windowHours: hours,
@@ -558,11 +634,15 @@ export class ObserveService {
   // ---- Judgment Accuracy, Drift & Volume Monitors ----
 
   private queryDecisionEntries(windowHours = 168, limit = 5_000) {
+    const effectiveLimit = clampObserveInt(limit, 5_000, 1, 20_000);
     const log = this.getDecisionLog?.();
-    if (!log) return [];
-    const hours = Math.max(1, Math.min(8760, windowHours));
+    if (!log) return { entries: [], truncated: false, entryLimit: effectiveLimit };
+    const hours = clampObserveInt(windowHours, 168, 1, 8760);
     const since = new Date(Date.now() - hours * 3_600_000).toISOString();
-    return log.query({ since, limit: Math.max(1, Math.min(limit, 20_000)) });
+    const fetched = log.query({ since, limit: effectiveLimit + 1 });
+    const truncated = fetched.length > effectiveLimit;
+    const entries = truncated ? fetched.slice(0, effectiveLimit) : fetched;
+    return { entries, truncated, entryLimit: effectiveLimit };
   }
 
   private getRegistryFloors(): Map<string, number> {
@@ -574,13 +654,41 @@ export class ObserveService {
   }
 
   judgmentAccuracy(windowHours = 168): JudgmentAccuracySummary {
-    const entries = this.queryDecisionEntries(windowHours);
-    return computeJudgmentAccuracy(entries, this.getRegistryFloors());
+    const { entries, truncated, entryLimit } = this.queryDecisionEntries(windowHours);
+    const summary = computeJudgmentAccuracy(entries, this.getRegistryFloors());
+    return {
+      ...summary,
+      truncated,
+      entryLimit,
+    };
   }
 
   judgmentDrift(windowHours = 168, options?: DriftWindowOptions): JudgmentDriftSummary {
-    const entries = this.queryDecisionEntries(windowHours);
-    return computeJudgmentDrift(entries, options);
+    const { entries, truncated, entryLimit } = this.queryDecisionEntries(windowHours);
+    const mergedFloors = this.getRegistryFloors();
+    const callerFloors = options?.statistical?.accuracyFloors;
+    if (callerFloors instanceof Map) {
+      for (const [k, v] of callerFloors.entries()) {
+        if (typeof v === 'number' && Number.isFinite(v)) mergedFloors.set(k, v);
+      }
+    } else if (callerFloors && typeof callerFloors === 'object') {
+      for (const [k, v] of Object.entries(callerFloors)) {
+        if (typeof v === 'number' && Number.isFinite(v)) mergedFloors.set(k, v);
+      }
+    }
+    const mergedOptions: DriftWindowOptions = {
+      ...options,
+      statistical: {
+        ...options?.statistical,
+        accuracyFloors: mergedFloors,
+      },
+    };
+    const drift = computeJudgmentDrift(entries, mergedOptions);
+    return {
+      ...drift,
+      truncated,
+      entryLimit,
+    };
   }
 
   configureVolumeMonitor(patch: JudgmentVolumeMonitorSettingsPatch): JudgmentVolumeMonitorSettings {
@@ -593,9 +701,9 @@ export class ObserveService {
     this.volumeSettings = {
       enabled: patch.enabled ?? this.volumeSettings.enabled,
       budgets: patch.budgets ?? this.volumeSettings.budgets,
-      intervalMs: Math.max(1_000, Math.min(patch.intervalMs ?? this.volumeSettings.intervalMs, 86_400_000)),
-      windowMs: Math.max(1_000, Math.min(patch.windowMs ?? this.volumeSettings.windowMs, 30 * 86_400_000)),
-      limit: Math.max(1, Math.min(patch.limit ?? this.volumeSettings.limit, 100_000)),
+      intervalMs: clampObserveInt(patch.intervalMs, this.volumeSettings.intervalMs, 1_000, 86_400_000),
+      windowMs: clampObserveInt(patch.windowMs, this.volumeSettings.windowMs, 1_000, 30 * 86_400_000),
+      limit: clampObserveInt(patch.limit, this.volumeSettings.limit, 1, 100_000),
     };
     this.db.query(`
       INSERT OR REPLACE INTO mod_observe_volume_budgets
@@ -622,7 +730,7 @@ export class ObserveService {
         settings: this.volumeSettings,
       };
     }
-    this.syncVolumeMonitor();
+    this.syncVolumeMonitor(false, false);
     if (!this.volumeMonitor) {
       return {
         alert: { kind: 'unavailable', reason: 'DecisionLogNotConfigured' },
@@ -638,6 +746,7 @@ export class ObserveService {
     this.otlp.dispose();
     this.volumeMonitor?.dispose();
     this.volumeMonitor = null;
+    this.volumeMonitorLog = null;
   }
 }
 
@@ -708,13 +817,13 @@ export function createObserveModule(
         riskClass: 'write',
         description: 'Record token and cost usage for a completed turn',
         inputSchema: z.object({
-          sessionId: z.string().min(1),
-          driverId: z.string().min(1),
-          model: z.string().min(1),
-          inputTokens: z.number().int().nonnegative(),
-          outputTokens: z.number().int().nonnegative(),
-          cacheReadTokens: z.number().int().nonnegative().optional(),
-          costUsd: z.number().nonnegative().optional(),
+          sessionId: z.string().trim().min(1).max(256),
+          driverId: z.string().trim().min(1).max(128),
+          model: z.string().trim().min(1).max(256),
+          inputTokens: z.number().int().min(0).max(MAX_RECORDED_TOKENS_PER_TURN),
+          outputTokens: z.number().int().min(0).max(MAX_RECORDED_TOKENS_PER_TURN),
+          cacheReadTokens: z.number().int().min(0).max(MAX_RECORDED_TOKENS_PER_TURN).optional(),
+          costUsd: z.number().finite().min(0).max(MAX_RECORDED_COST_USD).optional(),
         }),
         handler: async (p) => requireActiveSvc().recordUsage(p),
       });
@@ -784,11 +893,22 @@ export function createObserveModule(
         description: 'Detect System One outcome-mix TVD, mean-signal shift, and statistical calibration drift',
         inputSchema: z.object({
           windowHours: z.number().int().min(1).max(8760).optional(),
-          windowMs: z.number().int().min(1_000).optional(),
+          windowMs: z.number().int().min(1_000).max(MAX_DRIFT_WINDOW_MS).optional(),
           windows: z.number().int().min(1).max(365).optional(),
           minReadings: z.number().int().min(1).max(1_000).optional(),
+          accuracyFloors: z.record(z.string(), z.number().finite().min(0).max(1)).optional(),
         }).optional(),
-        handler: async (p) => requireActiveSvc().judgmentDrift(p?.windowHours ?? 168, p),
+        handler: async (p) => requireActiveSvc().judgmentDrift(
+          p?.windowHours ?? 168,
+          p
+            ? {
+                ...(p.windowMs !== undefined ? { windowMs: p.windowMs } : {}),
+                ...(p.windows !== undefined ? { windows: p.windows } : {}),
+                ...(p.minReadings !== undefined ? { minReadings: p.minReadings } : {}),
+                ...(p.accuracyFloors ? { statistical: { accuracyFloors: p.accuracyFloors } } : {}),
+              }
+            : undefined,
+        ),
       });
       ctx.registerRpc({
         method: 'observe.judgment.volume',

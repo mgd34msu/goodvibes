@@ -1,4 +1,5 @@
-import type { EntryType, JudgmentPort, JudgmentResult, Question, Questions } from '../port/types.ts';
+import { resolveYesNoBandForPort, type EntryType, type JudgmentPort, type JudgmentResult, type Question, type Questions } from '../port/types.ts';
+import { prefixInstructions } from '../port/shared-context.ts';
 import { askAs, recordAction, recordReadings, type CallOptions } from './asking.ts';
 import {
   readItem,
@@ -49,30 +50,47 @@ export function composeBatteries<const Parts extends ComposedBatteryParts>(confi
     throw new Error(`composeBatteries("${config.name}") requires at least one part`);
   }
 
-  const contextSections: string[] = [];
+  // Determine whether all governed items across all parts share one identical context.
+  // When parts have distinct evaluator contexts, keep each context strictly scoped to its
+  // own governed items (via prefixInstructions) rather than merging them into one shared
+  // context that would bleed Part B's rules into Part A's questions.
+  const distinctContexts = new Set<string>();
+  for (const alias of aliases) {
+    const battery = config.parts[alias]!;
+    if (!battery.context) continue;
+    const exempt = new Set<string>(battery.withoutContext ?? []);
+    if (Object.keys(battery.items).some((itemKey) => !exempt.has(itemKey))) {
+      distinctContexts.add(battery.context);
+    }
+  }
+  const sharedContext = distinctContexts.size === 1 ? [...distinctContexts][0] : undefined;
+
   const withoutContext: string[] = [];
   const questions: Record<string, Question> = {};
 
   for (const alias of aliases) {
     const battery = config.parts[alias]!;
-    if (battery.context) {
-      contextSections.push(`[${alias}] ${battery.context}`);
-    }
     const exempt = new Set<string>(battery.withoutContext ?? []);
     for (const [itemKey, item] of Object.entries(battery.items)) {
       const wireKey = `${alias}__${itemKey}`;
       if (Object.hasOwn(questions, wireKey)) {
         throw new Error(`composeBatteries("${config.name}") wire key collision on "${wireKey}"`);
       }
-      questions[wireKey] = item.question;
-      if (exempt.has(itemKey) || !battery.context) {
-        withoutContext.push(wireKey);
+      const isGoverned = Boolean(battery.context) && !exempt.has(itemKey);
+      if (!isGoverned) {
+        questions[wireKey] = item.question;
+        if (sharedContext !== undefined) {
+          withoutContext.push(wireKey);
+        }
+      } else {
+        questions[wireKey] = sharedContext === undefined
+          ? prefixInstructions(item.question, battery.context!)
+          : item.question;
       }
     }
   }
 
   const description = config.description ?? `Composed single-request battery: ${aliases.join(', ')}`;
-  const sharedContext = contextSections.length > 0 ? contextSections.join('\n\n') : undefined;
   const accuracyFloor = Math.max(...aliases.map((alias) => config.parts[alias]!.accuracyFloor));
   const partModels = new Set<string>();
   for (const alias of aliases) {
@@ -112,7 +130,10 @@ export function composeBatteries<const Parts extends ComposedBatteryParts>(confi
           if (!answer) {
             throw new Error(`Composed battery "${config.name}" missing wire answer "${wireKey}"`);
           }
-          partReadings[itemKey] = readItem(item, answer);
+          const bandOverride = item.kind === 'yes-no'
+            ? resolveYesNoBandForPort(port, battery.name, itemKey, item.band)
+            : undefined;
+          partReadings[itemKey] = readItem(item, answer, bandOverride);
         }
         decoded[alias] = partReadings;
       }

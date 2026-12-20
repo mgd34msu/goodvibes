@@ -284,6 +284,7 @@ describe('P0 Critical Fixes', () => {
           });
           return {
             pid: 999999,
+            containmentStatus: 'unavailable' as const,
             stdin: { write() {}, end() {} },
             stdout: stdoutStream,
             stderr: stderrStream,
@@ -342,7 +343,7 @@ describe('P1 High Fixes', () => {
     expect(encodeKittyGraphics('AAAA', { columns: Number.POSITIVE_INFINITY, rows: Number.NaN })).not.toContain('NaN');
     expect(encodeITerm2Image('AAAA', { columns: Number.POSITIVE_INFINITY })).not.toContain('Infinity');
     const kittyPngWithParams = renderInlineImage(
-      { base64: 'AAAA', mediaType: 'image/png; charset=binary', alt: 'chart' },
+      { base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', mediaType: 'image/png; charset=binary', alt: 'chart' },
       { protocol: 'kitty', accessible: false },
     );
     expect(kittyPngWithParams).toContain('\x1b_Ga=T,f=100');

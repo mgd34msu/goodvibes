@@ -398,6 +398,21 @@ const ALLOWED_YIELD_ELECTION_KEYS: ReadonlySet<string> = new Set([
 
 const ELECTION_PROTOTYPE_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
+export const MAX_FENCING_TOKEN_JUMP = 1024;
+export const MAX_FENCING_TOKEN = 1_000_000_000_000;
+export const MAX_CATCHUP_FENCING_TOKEN = MAX_FENCING_TOKEN;
+
+const SEMVER_VERSION_PATTERN =
+  /^v?(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+/** Strict bounded semver validator for cluster member & election versions. */
+export function isValidSemverVersion(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 64 || value !== trimmed) return false;
+  return SEMVER_VERSION_PATTERN.test(trimmed);
+}
+
 /** Strict runtime validator for inbound `ElectionMessage` wire payloads. */
 export function isValidElectionMessage(value: unknown): value is ElectionMessage {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -416,15 +431,16 @@ export function isValidElectionMessage(value: unknown): value is ElectionMessage
   ) {
     return false;
   }
-  if (typeof m.version !== 'string') return false;
-  const trimmedVersion = m.version.trim();
-  if (trimmedVersion.length === 0 || trimmedVersion.length > 64 || m.version !== trimmedVersion) {
+  if (!isValidSemverVersion(m.version)) {
     return false;
   }
   if (!isSurfaceId(m.surfaceId)) return false;
   if (
     m.fencingToken !== undefined &&
-    (typeof m.fencingToken !== 'number' || !Number.isSafeInteger(m.fencingToken) || m.fencingToken < 0)
+    (typeof m.fencingToken !== 'number' ||
+      !Number.isSafeInteger(m.fencingToken) ||
+      m.fencingToken < 0 ||
+      m.fencingToken > MAX_FENCING_TOKEN)
   ) {
     return false;
   }
@@ -507,6 +523,9 @@ export interface ElectionNodeOptions {
   readonly clock: ClusterClock;
   readonly send: (msg: ElectionMessage) => void;
   readonly timing?: Partial<ElectionTiming> | undefined;
+  readonly initialFencingTokens?: Readonly<Record<string, number>> | undefined;
+  readonly onFencingTokenAdvance?: ((surfaceId: string, token: number) => void) | undefined;
+  readonly resolvePeerVersion?: ((nodeId: string, reportedVersion: string) => string | null) | undefined;
 }
 
 export interface SurfaceElectionSnapshot {
@@ -576,6 +595,14 @@ export class ElectionNode {
     if (this.surfaces.has(surfaceId)) {
       throw new Error(`Duplicate cluster gate registered for surface "${surfaceLabel(gate.surface)}"`);
     }
+    const rawInitialToken = this.opts.initialFencingTokens?.[surfaceId];
+    const initialToken =
+      typeof rawInitialToken === 'number' &&
+      Number.isSafeInteger(rawInitialToken) &&
+      rawInitialToken >= 0 &&
+      rawInitialToken <= MAX_FENCING_TOKEN
+        ? rawInitialToken
+        : 0;
     this.surfaces.set(surfaceId, {
       gate,
       surfaceId,
@@ -585,7 +612,7 @@ export class ElectionNode {
       contestStartedMono: null,
       holderNodeId: null,
       fencingToken: 0,
-      highestSeenFencingToken: 0,
+      highestSeenFencingToken: initialToken,
       highestRemoteFencingToken: 0,
       leaseExpiresAtMono: null,
       drainFailure: null,
@@ -623,6 +650,7 @@ export class ElectionNode {
         stops.push(this.enqueueTransition(tracker, 'standby'));
       } else {
         tracker.state = 'standby';
+        tracker.fencingToken = 0;
         tracker.contestStartedMono = null;
         stops.push(tracker.transitionChain);
       }
@@ -631,22 +659,35 @@ export class ElectionNode {
     return this.stopPromise;
   }
 
+  private isHoldingLeaseActive(tracker: SurfaceTracker, nowMono = this.opts.clock.monotonicNow()): boolean {
+    if (tracker.state !== 'holding') return false;
+    if (tracker.leaseExpiresAtMono !== null && nowMono >= tracker.leaseExpiresAtMono) {
+      return false;
+    }
+    return true;
+  }
+
   localHoldingsCount(): number {
+    const nowMono = this.opts.clock.monotonicNow();
     let count = 0;
     for (const tracker of this.surfaces.values()) {
-      if (tracker.state === 'holding') count += 1;
+      if (this.isHoldingLeaseActive(tracker, nowMono)) count += 1;
     }
     return count;
   }
 
   holdsSurface(surfaceId: string): boolean {
-    return this.surfaces.get(surfaceId)?.state === 'holding';
+    const tracker = this.surfaces.get(surfaceId);
+    if (!tracker) return false;
+    return this.isHoldingLeaseActive(tracker);
   }
 
   holderOf(surfaceId: string): string | null {
     const tracker = this.surfaces.get(surfaceId);
     if (!tracker) return null;
-    if (tracker.state === 'holding') return this.opts.nodeId;
+    if (tracker.state === 'holding') {
+      return this.isHoldingLeaseActive(tracker) ? this.opts.nodeId : null;
+    }
     return tracker.holderNodeId;
   }
 
@@ -654,12 +695,40 @@ export class ElectionNode {
     return this.surfaces.get(surfaceId)?.fencingToken ?? 0;
   }
 
+  /** Return highest monotonic fencing tokens observed across registered surfaces (for admission/sync). */
+  getFencingTokens(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const [surfaceId, tracker] of this.surfaces.entries()) {
+      const tok = Math.max(tracker.fencingToken, tracker.highestSeenFencingToken);
+      if (Number.isSafeInteger(tok) && tok > 0 && tok <= MAX_FENCING_TOKEN) {
+        out[surfaceId] = tok;
+      }
+    }
+    return out;
+  }
+
+  /** Advance a surface's monotonic fencing token baseline from an authenticated cluster peer/admission sync. */
+  syncFencingToken(surfaceId: string, token: number): void {
+    if (this.disposed) return;
+    if (!Number.isSafeInteger(token) || token < 1 || token > MAX_CATCHUP_FENCING_TOKEN) return;
+    const tracker = this.surfaces.get(surfaceId);
+    if (!tracker) return;
+    if (token > tracker.highestSeenFencingToken) {
+      tracker.highestSeenFencingToken = token;
+      try {
+        this.opts.onFencingTokenAdvance?.(tracker.surfaceId, tracker.highestSeenFencingToken);
+      } catch {
+        // isolate persistence errors from election state machine
+      }
+    }
+  }
+
   /**
    * Validate a split-brain fencing token for a surface: returns `true` ONLY if `token` is positive
    * and at least the highest monotonic token observed for that surface.
    */
   validateFencingToken(surfaceId: string, token: number): boolean {
-    if (!Number.isSafeInteger(token) || token < 1) return false;
+    if (!Number.isSafeInteger(token) || token < 1 || token > MAX_FENCING_TOKEN) return false;
     const tracker = this.surfaces.get(surfaceId);
     if (!tracker) return false;
     return token >= tracker.highestSeenFencingToken;
@@ -708,6 +777,7 @@ export class ElectionNode {
           void this.enqueueTransition(tracker, 'standby').catch(() => {});
         } else {
           tracker.state = 'standby';
+          tracker.fencingToken = 0;
         }
       }
       return;
@@ -722,14 +792,45 @@ export class ElectionNode {
     const tracker = this.surfaces.get(msg.surfaceId);
     if (!tracker) return;
     const nowMono = this.opts.clock.monotonicNow();
-    const peerToken = typeof msg.fencingToken === 'number' && Number.isSafeInteger(msg.fencingToken) && msg.fencingToken >= 0
-      ? msg.fencingToken
-      : 0;
-    if (peerToken > tracker.highestSeenFencingToken) {
-      tracker.highestSeenFencingToken = peerToken;
+    let effectiveVersion = msg.version;
+    if (this.opts.resolvePeerVersion) {
+      const resolved = this.opts.resolvePeerVersion(msg.nodeId, msg.version);
+      if (resolved === null || !isValidSemverVersion(resolved)) {
+        return;
+      }
+      effectiveVersion = resolved;
     }
-    if (peerToken > tracker.highestRemoteFencingToken) {
-      tracker.highestRemoteFencingToken = peerToken;
+    const peerToken =
+      typeof msg.fencingToken === 'number' &&
+      Number.isSafeInteger(msg.fencingToken) &&
+      msg.fencingToken >= 0 &&
+      msg.fencingToken <= MAX_FENCING_TOKEN
+        ? msg.fencingToken
+        : 0;
+    const tokenAuthoritative =
+      msg.type === 'yield' || msg.state === 'holding' || msg.state === 'resigning';
+    const catchUpAuthoritative =
+      msg.type === 'announce' && (msg.state === 'holding' || msg.state === 'resigning');
+    if (peerToken > tracker.highestSeenFencingToken + MAX_FENCING_TOKEN_JUMP) {
+      // Allow legitimate catch-up ONLY from an authoritative holding/resigning peer
+      // (never from standby/contesting/yield frames) up to MAX_CATCHUP_FENCING_TOKEN (=== MAX_FENCING_TOKEN)
+      // so fresh joiners and partitioned nodes converge with zero fencing-token cliff.
+      if (!catchUpAuthoritative || peerToken > MAX_CATCHUP_FENCING_TOKEN) {
+        return;
+      }
+    }
+    if (tokenAuthoritative) {
+      if (peerToken > tracker.highestSeenFencingToken) {
+        tracker.highestSeenFencingToken = peerToken;
+        try {
+          this.opts.onFencingTokenAdvance?.(tracker.surfaceId, tracker.highestSeenFencingToken);
+        } catch {
+          // isolate persistence errors from election state machine
+        }
+      }
+      if (peerToken > tracker.highestRemoteFencingToken) {
+        tracker.highestRemoteFencingToken = peerToken;
+      }
     }
 
     if (msg.type === 'yield') {
@@ -745,7 +846,7 @@ export class ElectionNode {
 
     tracker.peers.set(msg.nodeId, {
       nodeId: msg.nodeId,
-      version: msg.version,
+      version: effectiveVersion,
       holdings: msg.holdings,
       state: msg.state,
       fencingToken: peerToken,
@@ -777,8 +878,9 @@ export class ElectionNode {
       const wallDelta = nowWall - this.lastTickWallMs;
       const monoDelta = nowMono - this.lastTickMonoMs;
       const suspendGapMs = wallDelta - monoDelta;
-      if (suspendGapMs >= this.timing.peerTimeoutMs) {
-        this.onWakeFromSuspend(suspendGapMs);
+      const effectiveGapMs = Math.max(suspendGapMs, monoDelta);
+      if (effectiveGapMs >= this.timing.peerTimeoutMs) {
+        this.onWakeFromSuspend(effectiveGapMs);
         return;
       }
     }
@@ -792,6 +894,19 @@ export class ElectionNode {
 
   private tickSurface(tracker: SurfaceTracker, nowMono = this.opts.clock.monotonicNow()): void {
     if (!this.started || this.disposed) return;
+    // Strictly enforce holding lease expiration BEFORE evaluating peers or renewing:
+    // if a monotonic stall pushed us to or past `leaseExpiresAtMono`, step down immediately.
+    if (
+      tracker.state === 'holding' &&
+      tracker.leaseExpiresAtMono !== null &&
+      nowMono >= tracker.leaseExpiresAtMono
+    ) {
+      tracker.peers.clear();
+      tracker.holderNodeId = null;
+      tracker.leaseExpiresAtMono = null;
+      void this.enqueueResign(tracker, 'suspend').catch(() => {});
+      return;
+    }
     // Expire dead peers
     for (const [peerId, peer] of tracker.peers.entries()) {
       if (nowMono - peer.lastSeenMono > this.timing.peerTimeoutMs) {
@@ -811,11 +926,19 @@ export class ElectionNode {
       return;
     }
     if (tracker.state === 'holding') {
+      if (tracker.leaseExpiresAtMono !== null && nowMono >= tracker.leaseExpiresAtMono) {
+        tracker.holderNodeId = null;
+        tracker.leaseExpiresAtMono = null;
+        void this.enqueueResign(tracker, 'suspend').catch(() => {});
+        return;
+      }
       tracker.leaseExpiresAtMono = nowMono + this.timing.peerTimeoutMs;
       this.holdingsLedger.noteHolder(tracker.surfaceId, this.opts.nodeId, nowMono);
     } else if (tracker.state === 'standby' || tracker.state === 'contesting') {
       this.holdingsLedger.noteCandidate(tracker.surfaceId, this.opts.nodeId, nowMono);
     }
+    const announceFencingToken =
+      tracker.state === 'holding' || tracker.state === 'resigning' ? tracker.fencingToken : 0;
     this.safeSend({
       type: 'announce',
       nodeId: this.opts.nodeId,
@@ -823,7 +946,7 @@ export class ElectionNode {
       surfaceId: tracker.surfaceId,
       holdings: this.localHoldingsCount(),
       state: tracker.state,
-      fencingToken: tracker.fencingToken,
+      fencingToken: announceFencingToken,
     });
   }
 
@@ -843,9 +966,18 @@ export class ElectionNode {
     const livePeers = [...tracker.peers.values()];
     const activeHolders = livePeers.filter((p) => p.state === 'holding');
     const drainingHolders = livePeers.filter((p) => p.state === 'resigning');
-    const eligiblePeers = livePeers.filter((p) => p.state !== 'fenced' && p.state !== 'resigning');
+    const contestingPeers = livePeers.filter((p) => p.state === 'contesting' || p.state === 'holding');
+    const rebalanceEligiblePeers = livePeers.filter((p) => p.state !== 'fenced' && p.state !== 'resigning');
+    const effectivePeerHoldings = (p: PeerSurfaceObservation): number =>
+      Math.max(p.holdings, this.holdingsLedger.holdingsOf(p.nodeId, nowMono));
 
     if (tracker.state === 'holding') {
+      if (tracker.leaseExpiresAtMono !== null && nowMono >= tracker.leaseExpiresAtMono) {
+        tracker.holderNodeId = null;
+        tracker.leaseExpiresAtMono = null;
+        void this.enqueueResign(tracker, 'suspend').catch(() => {});
+        return;
+      }
       // 1. Split-brain dual-master check using STABLE rank (no holdings tier -> guaranteed agreement)
       for (const other of activeHolders) {
         if (compareStableRank(other, selfRank, tracker.surfaceId) < 0) {
@@ -854,19 +986,19 @@ export class ElectionNode {
           return;
         }
       }
-      // 2. Strict newer-version preemption check
-      for (const peer of eligiblePeers) {
+      // 2. Strict newer-version preemption check (only actively contesting or holding peers may preempt)
+      for (const peer of contestingPeers) {
         if (compareVersions(peer.version, this.opts.version) > 0) {
           void this.enqueueResign(tracker, 'preempted').catch(() => {});
           return;
         }
       }
       // 3. Anti-oscillation rebalance yield ONLY when strictly overloaded by >= yieldRebalanceGap (default 2)
-      //    and the node-wide yield cooldown slot is available (at most ONE rebalance yield per yieldCooldownMs)
-      const sameVersionIdle = eligiblePeers.find(
+      //    against observed ledger holdings floor, and the node-wide yield cooldown slot is available.
+      const sameVersionIdle = rebalanceEligiblePeers.find(
         (p) =>
           compareVersions(p.version, this.opts.version) === 0 &&
-          localHoldings - p.holdings >= this.timing.yieldRebalanceGap,
+          localHoldings - effectivePeerHoldings(p) >= this.timing.yieldRebalanceGap,
       );
       if (sameVersionIdle && this.tryReserveYield(nowMono)) {
         void this.enqueueResign(tracker, 'rebalance').catch(() => {});
@@ -885,10 +1017,15 @@ export class ElectionNode {
           tracker.highestSeenFencingToken,
           tracker.highestRemoteFencingToken,
         );
-        const nextToken = maxObserved >= Number.MAX_SAFE_INTEGER ? Number.MAX_SAFE_INTEGER : maxObserved + 1;
+        const nextToken = maxObserved >= MAX_FENCING_TOKEN ? MAX_FENCING_TOKEN : maxObserved + 1;
         if (nextToken !== tracker.fencingToken) {
           tracker.fencingToken = nextToken;
           tracker.highestSeenFencingToken = nextToken;
+          try {
+            this.opts.onFencingTokenAdvance?.(tracker.surfaceId, tracker.highestSeenFencingToken);
+          } catch {
+            // isolate persistence errors from election state machine
+          }
           tracker.leaseExpiresAtMono = nowMono + this.timing.peerTimeoutMs;
           this.holdingsLedger.noteHolder(tracker.surfaceId, this.opts.nodeId, nowMono);
           this.safeSend({
@@ -918,6 +1055,7 @@ export class ElectionNode {
           void this.enqueueTransition(tracker, 'standby').catch(() => {});
         } else {
           tracker.state = 'standby';
+          tracker.fencingToken = 0;
           tracker.contestStartedMono = null;
         }
         return;
@@ -927,10 +1065,14 @@ export class ElectionNode {
       tracker.leaseExpiresAtMono = null;
     }
 
-    // No active holder (or we have strictly newer version): evaluate spread rank among eligible contestants
+    // No active holder (or we have strictly newer version): evaluate spread rank among active contestants
     const candidates: ClusterSpreadRankable[] = [
       selfRank,
-      ...eligiblePeers.map((p) => ({ nodeId: p.nodeId, version: p.version, holdings: p.holdings })),
+      ...contestingPeers.map((p) => ({
+        nodeId: p.nodeId,
+        version: p.version,
+        holdings: effectivePeerHoldings(p),
+      })),
     ];
     candidates.sort((a, b) => compareSpreadRank(a, b, tracker.surfaceId));
     const best = candidates[0]!;
@@ -940,6 +1082,7 @@ export class ElectionNode {
         void this.enqueueTransition(tracker, 'standby').catch(() => {});
       } else {
         tracker.state = 'standby';
+        tracker.fencingToken = 0;
         tracker.contestStartedMono = null;
       }
       return;
@@ -986,6 +1129,7 @@ export class ElectionNode {
 
   private markFenced(tracker: SurfaceTracker, err: unknown): void {
     tracker.state = 'fenced';
+    tracker.fencingToken = 0;
     tracker.starting = false;
     tracker.drainFailure = err instanceof Error ? err.message : String(err);
     tracker.contestStartedMono = null;
@@ -1023,6 +1167,7 @@ export class ElectionNode {
       }
       this.holdingsLedger.noteReleased(tracker.surfaceId, this.opts.nodeId);
       tracker.state = 'standby';
+      tracker.fencingToken = 0;
       tracker.contestStartedMono = null;
       tracker.leaseExpiresAtMono = null;
       if (tracker.holderNodeId === this.opts.nodeId) {
@@ -1064,6 +1209,7 @@ export class ElectionNode {
           if (tracker.transitionEpoch === myEpoch && !this.isResigningOrFenced(tracker)) {
             tracker.starting = false;
             tracker.state = 'standby';
+            tracker.fencingToken = 0;
             tracker.contestStartedMono = null;
             if (tracker.holderNodeId === this.opts.nodeId) tracker.holderNodeId = null;
             tracker.leaseExpiresAtMono = null;
@@ -1092,8 +1238,13 @@ export class ElectionNode {
           tracker.highestSeenFencingToken,
           tracker.highestRemoteFencingToken,
         );
-        tracker.fencingToken = baseToken >= Number.MAX_SAFE_INTEGER ? Number.MAX_SAFE_INTEGER : baseToken + 1;
+        tracker.fencingToken = baseToken >= MAX_FENCING_TOKEN ? MAX_FENCING_TOKEN : baseToken + 1;
         tracker.highestSeenFencingToken = tracker.fencingToken;
+        try {
+          this.opts.onFencingTokenAdvance?.(tracker.surfaceId, tracker.highestSeenFencingToken);
+        } catch {
+          // isolate persistence errors from election state machine
+        }
         tracker.holderNodeId = this.opts.nodeId;
         tracker.leaseExpiresAtMono = nowMono + this.timing.peerTimeoutMs;
         this.holdingsLedger.noteHolder(tracker.surfaceId, this.opts.nodeId, nowMono);
@@ -1115,6 +1266,7 @@ export class ElectionNode {
     tracker.transitionEpoch += 1;
     tracker.starting = false;
     tracker.state = 'standby';
+    tracker.fencingToken = 0;
     tracker.contestStartedMono = null;
     tracker.leaseExpiresAtMono = null;
     if (tracker.holderNodeId === this.opts.nodeId) {

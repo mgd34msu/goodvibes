@@ -1,11 +1,33 @@
 import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  rmdirSync,
+  rmSync,
+  writeSync,
+} from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { EventSink } from '@goodvibes/kernel';
-import { redactLocalText } from '@goodvibes/redaction';
-import { isRestrictedHost } from '@goodvibes/sandbox';
+import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import {
+  assertSafeWorkspaceDir,
+  assertWithinWorkspace,
+  FORBIDDEN_SYSTEM_PREFIXES,
+  FORBIDDEN_SYSTEM_ROOTS,
+  isRestrictedHost,
+} from '@goodvibes/sandbox';
 
 export interface ImportV3Options {
   /** Source v3 directory (defaults to `~/.goodvibes/v3` if present, else `~/.goodvibes`). Read-only — NEVER mutated. */
@@ -19,22 +41,385 @@ export interface ArchiveV3Result {
   readonly targetDir: string;
   readonly archivedEntries: readonly string[];
   readonly skippedEntries: readonly string[];
+  readonly warnings?: readonly string[] | undefined;
+}
+
+export interface ArchiveV3Options {
+  /** Active v4 daemon dataDir; archiving this path or any descendant of it is strictly refused. */
+  readonly activeDataDir?: string | undefined;
 }
 
 const RESERVED_VERSION_DIR_RE = /^(?:v\d+|next)$/i;
+const SQLITE_SIDECAR_SUFFIXES = ['-wal', '-shm', '-journal'] as const;
+const MAX_IMPORT_JSON_OR_MD_BYTES = 8 * 1024 * 1024;
+const MAX_IMPORT_JSONL_BYTES = 32 * 1024 * 1024;
+const MAX_IMPORT_SQLITE_BYTES = 128 * 1024 * 1024;
+const MAX_IMPORT_SQLITE_ROWS = 50_000;
+const MAX_IMPORT_JSONL_LINES = 50_000;
+const MAX_IMPORT_DIR_ENTRIES = 5_000;
+
+const SENSITIVE_HOME_DIR_NAMES = new Set([
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.gpg',
+  '.kube',
+  '.docker',
+  '.config',
+  '.local',
+  '.cache',
+  '.pki',
+  '.netrc',
+  '.git',
+  '.github',
+  '.npm',
+  '.cargo',
+  '.rustup',
+  '.pyenv',
+  '.rbenv',
+  '.nvm',
+  '.mozilla',
+  '.chrome',
+  '.chromium',
+  '.1password',
+  '.password-store',
+  '.azure',
+  '.gcloud',
+  '.terraform.d',
+  'desktop',
+  'documents',
+  'downloads',
+  'library',
+  'pictures',
+  'movies',
+  'music',
+]);
+
+const GOODVIBES_ARCHIVE_MARKER_ENTRIES = new Set([
+  'settings.json',
+  'config.json',
+  'shared',
+  'daemon',
+  'tui',
+  'agent',
+  'companion-chat',
+  'skills',
+  'templates',
+  'bookmarks',
+  'projects.json',
+  'workspaces.json',
+  'permission-rules.json',
+  'owner-profile.md',
+  'secrets.enc',
+  'v3',
+  'v4',
+  'next',
+]);
+
+const V4_DATA_DIR_MARKER_FILES = new Set(['goodvibes.db', 'daemon.lock', 'v4-meta.json']);
+
+function containsV4DataDirMarker(dirPath: string, maxDepth = 3): boolean {
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(dirPath);
+  } catch {
+    return false;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) return false;
+  let names: string[];
+  try {
+    names = readdirSync(dirPath);
+  } catch {
+    return false;
+  }
+  for (const name of names) {
+    if (V4_DATA_DIR_MARKER_FILES.has(name.toLowerCase())) {
+      return true;
+    }
+  }
+  if (maxDepth <= 0) return false;
+  for (const name of names) {
+    if (containsV4DataDirMarker(join(dirPath, name), maxDepth - 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectActiveV4DataDirs(explicitActiveDataDir?: string): readonly string[] {
+  const dirs = new Set<string>();
+  if (explicitActiveDataDir !== undefined && explicitActiveDataDir.trim().length > 0) {
+    dirs.add(explicitActiveDataDir.trim());
+  }
+  const envHome = process.env['GOODVIBES_HOME'];
+  if (typeof envHome === 'string' && envHome.trim().length > 0) {
+    dirs.add(envHome.trim());
+  }
+  return [...dirs];
+}
+
+function safeErrorSummary(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return redactLocalText(raw).slice(0, 300);
+}
+
+function pathExistsNoFollow(p: string): boolean {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isPathEqualOrInside(basePath: string, candidatePath: string): boolean {
+  const normBase = basePath.length > 1 ? basePath.replace(/\/+$/, '') : basePath;
+  const normCand = candidatePath.length > 1 ? candidatePath.replace(/\/+$/, '') : candidatePath;
+  if (normBase === normCand) return true;
+  const rel = relative(normBase, normCand);
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel);
+}
+
+function resolvePathVariants(rawPath: string): readonly string[] {
+  const resolved = resolve(rawPath);
+  const normResolved = resolved.length > 1 ? resolved.replace(/\/+$/, '') : resolved;
+  const out = new Set<string>([normResolved]);
+  try {
+    const real = realpathSync(normResolved);
+    out.add(real.length > 1 ? real.replace(/\/+$/, '') : real);
+  } catch {
+    // If leaf does not exist yet, canonicalize the nearest existing ancestor so symlinked
+    // prefixes (e.g. /var -> /private/var) still match canonical root paths.
+    let probe = dirname(normResolved);
+    const tail: string[] = [basename(normResolved)];
+    while (probe !== dirname(probe)) {
+      try {
+        const realProbe = realpathSync(probe);
+        const combined = join(realProbe, ...tail.reverse());
+        out.add(combined.length > 1 ? combined.replace(/\/+$/, '') : combined);
+        break;
+      } catch {
+        tail.push(basename(probe));
+        probe = dirname(probe);
+      }
+    }
+  }
+  return [...out];
+}
+
+function isSensitiveHomeSubpath(candidatePath: string): boolean {
+  const homeResolved = resolve(homedir());
+  const homes = new Set<string>([homeResolved]);
+  try { homes.add(realpathSync(homeResolved)); } catch { /* ignore */ }
+  for (const h of homes) {
+    const rel = relative(h, candidatePath);
+    if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel)) {
+      continue;
+    }
+    const firstSeg = rel.split(/[\\/]+/).filter(Boolean)[0]?.toLowerCase();
+    if (firstSeg && SENSITIVE_HOME_DIR_NAMES.has(firstSeg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isInsideGoodVibesVersionedDir(candidatePath: string): { readonly inside: boolean; readonly isExactV3: boolean } {
+  const segments = candidatePath.split(/[\\/]+/).filter(Boolean);
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    if (seg.toLowerCase() === '.goodvibes' && i + 1 < segments.length) {
+      const nextSeg = segments[i + 1]!;
+      if (RESERVED_VERSION_DIR_RE.test(nextSeg)) {
+        const isExactV3 = nextSeg.toLowerCase() === 'v3' && i + 2 === segments.length;
+        return { inside: true, isExactV3 };
+      }
+    }
+  }
+  // Also check any path inside `<home>/.goodvibes/<vN|next>` even if accessed through a different root name
+  const defaultGv = resolve(homedir(), '.goodvibes');
+  const gvRoots = new Set<string>([defaultGv]);
+  try { gvRoots.add(realpathSync(defaultGv)); } catch { /* ignore */ }
+  for (const gvRoot of gvRoots) {
+    if (isPathEqualOrInside(gvRoot, candidatePath) && candidatePath !== gvRoot) {
+      const rel = relative(gvRoot, candidatePath);
+      const firstSeg = rel.split(/[\\/]+/).filter(Boolean)[0] ?? '';
+      if (RESERVED_VERSION_DIR_RE.test(firstSeg)) {
+        const isExactV3 = firstSeg.toLowerCase() === 'v3' && rel.split(/[\\/]+/).filter(Boolean).length === 1;
+        return { inside: true, isExactV3 };
+      }
+    }
+  }
+  return { inside: false, isExactV3: false };
+}
+
+function assertSafeArchiveRoot(candidateRoot: string, activeDataDirs: readonly string[] = []): void {
+  if (!candidateRoot || candidateRoot.includes('\0')) {
+    throw new Error(`Refused to archive legacy v3 state from invalid path "${candidateRoot}"`);
+  }
+  const norm = candidateRoot.length > 1 ? candidateRoot.replace(/\/+$/, '') : candidateRoot;
+  if (
+    FORBIDDEN_SYSTEM_ROOTS.has(norm)
+    || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
+  ) {
+    throw new Error(`Refused to archive legacy v3 state from system path "${candidateRoot}"`);
+  }
+  const homeResolved = resolve(homedir());
+  let homeReal = homeResolved;
+  try { homeReal = realpathSync(homeResolved); } catch { /* ignore */ }
+  const tmpResolved = resolve(tmpdir());
+  let tmpReal = tmpResolved;
+  try { tmpReal = realpathSync(tmpResolved); } catch { /* ignore */ }
+  if (norm === homeResolved || norm === homeReal || norm === tmpResolved || norm === tmpReal) {
+    throw new Error(`Refused to archive legacy v3 state from top-level directory "${candidateRoot}"`);
+  }
+  if (isSensitiveHomeSubpath(norm)) {
+    throw new Error(`Refused to archive legacy v3 state from sensitive user directory "${candidateRoot}"`);
+  }
+  const gvVer = isInsideGoodVibesVersionedDir(norm);
+  if (gvVer.inside && !gvVer.isExactV3) {
+    throw new Error(`Refused to archive legacy v3 state inside versioned GoodVibes directory "${candidateRoot}"`);
+  }
+  for (const activeDataDir of activeDataDirs) {
+    if (!activeDataDir.trim()) continue;
+    const activeCandidates = resolvePathVariants(activeDataDir);
+    for (const activeCand of activeCandidates) {
+      if (isPathEqualOrInside(activeCand, norm)) {
+        throw new Error(`Refused to archive legacy v3 state from active v4 data directory "${candidateRoot}"`);
+      }
+    }
+  }
+}
+
+function looksLikeGoodVibesArchiveRoot(realRoot: string, entries: readonly string[]): boolean {
+  const baseLower = basename(realRoot).toLowerCase();
+  if (baseLower === '.goodvibes' || baseLower.startsWith('goodvibes') || baseLower.startsWith('gv-')) {
+    return true;
+  }
+  return entries.some((name) => GOODVIBES_ARCHIVE_MARKER_ENTRIES.has(name.toLowerCase()));
+}
 
 /**
- * Resolve the default v3 source directory: prefers `~/.goodvibes/v3` when present,
- * falling back to legacy root `~/.goodvibes`.
+ * Validate a project/workspace/watcher root imported from v3 metadata or permission rules.
+ * Rejects relative paths, NUL bytes, system roots/prefixes, GoodVibes product homes (`~/.goodvibes*`),
+ * top-level `$HOME` / `tmpdir()`, sensitive home dotfiles (`~/.ssh`, `~/.aws`, `~/.gnupg`, etc.),
+ * and any path equal to, inside, or containing the v3 `sourceDir` (both lexically and through symlinks).
+ */
+function validateImportedWorkspaceRoot(
+  rawPath: string,
+  sourceDir: string,
+  sourceDirReal: string,
+  label: string,
+): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes('\0') || !isAbsolute(trimmed)) {
+    throw new Error(`${label} must be an absolute path without NUL bytes`);
+  }
+  if (trimmed.split(/[\\/]+/).includes('..')) {
+    throw new Error(`Refused traversal segment ".." in ${label}`);
+  }
+  const safePath = assertSafeWorkspaceDir(trimmed, label);
+  const absNorm = resolve(trimmed).replace(/\/+$/, '') || '/';
+  const safeNorm = safePath.length > 1 ? safePath.replace(/\/+$/, '') : safePath;
+  const homeResolved = resolve(homedir());
+  let homeReal = homeResolved;
+  try { homeReal = realpathSync(homeResolved); } catch { /* ignore */ }
+  const tmpResolved = resolve(tmpdir());
+  let tmpReal = tmpResolved;
+  try { tmpReal = realpathSync(tmpResolved); } catch { /* ignore */ }
+  const srcResolved = resolve(sourceDir);
+  const srcRealNorm = sourceDirReal.length > 1 ? sourceDirReal.replace(/\/+$/, '') : sourceDirReal;
+  const envGvHome = process.env['GOODVIBES_HOME']?.trim();
+  const gvHomeVariants = envGvHome ? resolvePathVariants(envGvHome) : [];
+
+  for (const candidate of [absNorm, safeNorm]) {
+    if (
+      candidate === homeResolved
+      || candidate === homeReal
+      || candidate === tmpResolved
+      || candidate === tmpReal
+    ) {
+      throw new Error(`Refused top-level directory "${candidate}" as ${label}`);
+    }
+    if (isSensitiveHomeSubpath(candidate)) {
+      throw new Error(`Refused sensitive user directory "${candidate}" as ${label}`);
+    }
+    if (isInsideGoodVibesVersionedDir(candidate).inside) {
+      throw new Error(`Refused GoodVibes versioned state directory "${candidate}" as ${label}`);
+    }
+    for (const gvHomeCand of gvHomeVariants) {
+      if (isPathEqualOrInside(gvHomeCand, candidate) || isPathEqualOrInside(candidate, gvHomeCand)) {
+        throw new Error(`Refused GoodVibes active data directory "${candidate}" as ${label}`);
+      }
+    }
+    if (
+      isPathEqualOrInside(srcResolved, candidate)
+      || isPathEqualOrInside(srcRealNorm, candidate)
+      || isPathEqualOrInside(candidate, srcResolved)
+      || isPathEqualOrInside(candidate, srcRealNorm)
+    ) {
+      throw new Error(`Refused v3 state directory "${candidate}" as ${label}`);
+    }
+  }
+  return safeNorm;
+}
+
+function groupArchiveCandidates(candidates: readonly string[]): readonly (readonly string[])[] {
+  const candidateSet = new Set(candidates);
+  const sidecarOwners = new Map<string, string>();
+  for (const name of candidates) {
+    for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
+      if (name.endsWith(suffix) && name.length > suffix.length) {
+        const baseName = name.slice(0, -suffix.length);
+        if (candidateSet.has(baseName)) {
+          sidecarOwners.set(name, baseName);
+        }
+        break;
+      }
+    }
+  }
+
+  const groups: string[][] = [];
+  const emitted = new Set<string>();
+  for (const name of candidates) {
+    if (emitted.has(name) || sidecarOwners.has(name)) continue;
+    const group = [name];
+    emitted.add(name);
+    for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
+      const sidecar = `${name}${suffix}`;
+      if (sidecarOwners.get(sidecar) === name && !emitted.has(sidecar)) {
+        group.push(sidecar);
+        emitted.add(sidecar);
+      }
+    }
+    groups.push(group);
+  }
+  for (const name of candidates) {
+    if (!emitted.has(name)) {
+      groups.push([name]);
+      emitted.add(name);
+    }
+  }
+  return groups;
+}
+
+/**
+ * Resolve the default v3 source directory: prefers `~/.goodvibes/v3` when present
+ * (and is a real non-symlink directory), falling back to legacy root `~/.goodvibes`.
  */
 export function resolveDefaultV3SourceDir(baseRoot = join(homedir(), '.goodvibes')): string {
+  try {
+    const baseSt = lstatSync(baseRoot);
+    if (baseSt.isSymbolicLink()) return baseRoot;
+  } catch {
+    return baseRoot;
+  }
   const archived = join(baseRoot, 'v3');
-  if (existsSync(archived)) {
-    try {
-      if (lstatSync(archived).isDirectory()) return archived;
-    } catch {
-      // Fall back to baseRoot
-    }
+  try {
+    const st = lstatSync(archived);
+    if (!st.isSymbolicLink() && st.isDirectory()) return archived;
+  } catch {
+    // Fall back to baseRoot
   }
   return baseRoot;
 }
@@ -43,38 +428,234 @@ export function resolveDefaultV3SourceDir(baseRoot = join(homedir(), '.goodvibes
  * Explicitly organize loose legacy v3 files and folders at `~/.goodvibes/*` into `~/.goodvibes/v3/`,
  * strictly skipping versioned/reserved subdirectories (`v3`, `v4`, `v5`, ..., `next`).
  * Only invoked when the owner explicitly opts in (e.g. `goodvibes import-v3 --archive-v3`).
+ *
+ * Security & atomicity invariants:
+ * - Canonicalizes `goodvibesRoot` before checking reserved version names (blocks `v3/.`, `v4/*`, `next/*`).
+ * - Rejects symlinked or non-directory `goodvibesRoot` and `v3/` targets, refuses `$HOME`/system roots,
+ *   sensitive home directories (`~/.ssh`, `~/.aws`, etc.), active v4 data directories, and non-GoodVibes directories.
+ * - Groups SQLite databases with their `-wal`/`-shm`/`-journal` sidecars, performs symmetric sidecar
+ *   conflict checks, and rolls back all moves on error so WAL sidecars and v3 state are never split.
  */
-export function archiveLegacyV3ToSubdir(goodvibesRoot = join(homedir(), '.goodvibes')): ArchiveV3Result {
+export function archiveLegacyV3ToSubdir(
+  goodvibesRoot = join(homedir(), '.goodvibes'),
+  options?: ArchiveV3Options,
+): ArchiveV3Result {
   const archivedEntries: string[] = [];
   const skippedEntries: string[] = [];
-  if (RESERVED_VERSION_DIR_RE.test(basename(goodvibesRoot))) {
-    return { rootDir: goodvibesRoot, targetDir: goodvibesRoot, archivedEntries, skippedEntries };
+  const warnings: string[] = [];
+  const resolvedRoot = resolve(goodvibesRoot);
+  const activeDataDirs = collectActiveV4DataDirs(options?.activeDataDir);
+  assertSafeArchiveRoot(resolvedRoot, activeDataDirs);
+  if (RESERVED_VERSION_DIR_RE.test(basename(resolvedRoot))) {
+    if (basename(resolvedRoot).toLowerCase() === 'v3') {
+      return { rootDir: resolvedRoot, targetDir: resolvedRoot, archivedEntries, skippedEntries, warnings };
+    }
+    throw new Error(`Refused to archive legacy v3 state from versioned directory "${resolvedRoot}"`);
   }
-  const targetDir = join(goodvibesRoot, 'v3');
-  if (!existsSync(goodvibesRoot)) {
-    return { rootDir: goodvibesRoot, targetDir, archivedEntries, skippedEntries };
+
+  const targetDir = join(resolvedRoot, 'v3');
+  let rootStat: ReturnType<typeof lstatSync>;
+  try {
+    rootStat = lstatSync(resolvedRoot);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      return { rootDir: resolvedRoot, targetDir, archivedEntries, skippedEntries, warnings };
+    }
+    throw err;
   }
-  const entries = readdirSync(goodvibesRoot);
-  const candidates = entries.filter((name) => !RESERVED_VERSION_DIR_RE.test(name));
-  if (candidates.length === 0) {
-    return { rootDir: goodvibesRoot, targetDir, archivedEntries, skippedEntries };
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error(`Refused to archive legacy v3 from symlinked or non-directory root "${resolvedRoot}"`);
   }
-  mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-  for (const name of candidates) {
-    const src = join(goodvibesRoot, name);
-    const dst = join(targetDir, name);
-    if (existsSync(dst)) {
-      skippedEntries.push(name);
+
+  // Canonicalize through any symlinked ancestors (e.g. `/tmp/link -> /` with `/tmp/link/etc`)
+  // and re-validate both safety and reserved-version checks on the canonical real path.
+  const realRoot = realpathSync(resolvedRoot);
+  assertSafeArchiveRoot(realRoot, activeDataDirs);
+  if (RESERVED_VERSION_DIR_RE.test(basename(realRoot))) {
+    if (basename(realRoot).toLowerCase() === 'v3') {
+      return { rootDir: resolvedRoot, targetDir: resolvedRoot, archivedEntries, skippedEntries, warnings };
+    }
+    throw new Error(`Refused to archive legacy v3 state from versioned directory "${resolvedRoot}"`);
+  }
+  const realTargetDir = join(realRoot, 'v3');
+
+  const entries = readdirSync(realRoot).sort();
+  if (entries.some((name) => V4_DATA_DIR_MARKER_FILES.has(name.toLowerCase()))) {
+    throw new Error(`Refused to archive legacy v3 state from active GoodVibes v4 data directory "${resolvedRoot}"`);
+  }
+  if (entries.length > 0 && !looksLikeGoodVibesArchiveRoot(realRoot, entries)) {
+    throw new Error(`Refused to archive legacy v3 state from unrecognized non-GoodVibes directory "${resolvedRoot}"`);
+  }
+
+  const activePaths: string[] = [];
+  for (const activeDir of activeDataDirs) {
+    for (const variant of resolvePathVariants(activeDir)) {
+      if (!activePaths.includes(variant)) {
+        activePaths.push(variant);
+      }
+    }
+  }
+  for (const activePath of activePaths) {
+    for (const targetCand of [targetDir, realTargetDir]) {
+      if (isPathEqualOrInside(targetCand, activePath) || isPathEqualOrInside(activePath, targetCand)) {
+        throw new Error(
+          `Refused to archive legacy v3 state into target "${targetDir}" overlapping active v4 data directory`,
+        );
+      }
+    }
+  }
+
+  const overlapsActiveDataDir = (entryName: string): boolean => {
+    if (activePaths.length === 0) return false;
+    const candidatePaths = new Set<string>([
+      join(realRoot, entryName),
+      join(resolvedRoot, entryName),
+    ]);
+    try {
+      candidatePaths.add(realpathSync(join(realRoot, entryName)));
+    } catch {
+      // broken symlink or inaccessible entry — lexical paths still checked
+    }
+    for (const candPath of candidatePaths) {
+      for (const activePath of activePaths) {
+        if (isPathEqualOrInside(candPath, activePath) || isPathEqualOrInside(activePath, candPath)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const candidates: string[] = [];
+  for (const name of entries) {
+    if (RESERVED_VERSION_DIR_RE.test(name)) continue;
+    if (overlapsActiveDataDir(name)) {
+      warnings.push(redactLocalText(`Preserved active GoodVibes v4 data directory "${name}" in place.`));
       continue;
     }
+    const fullEntry = join(realRoot, name);
+    let entryStat: ReturnType<typeof lstatSync>;
     try {
-      renameSync(src, dst);
-      archivedEntries.push(name);
+      entryStat = lstatSync(fullEntry);
     } catch {
+      continue;
+    }
+    // Never blindly rename symlinks into `v3/`: moving a relative symlink one directory deeper
+    // silently breaks its target (e.g. `skills -> ../my-skills` or `current -> ./v4`).
+    if (entryStat.isSymbolicLink()) {
       skippedEntries.push(name);
+      warnings.push(redactLocalText(`Skipped symlink "${name}" while archiving legacy v3 state to avoid breaking its target.`));
+      continue;
+    }
+    // Never move any custom-named v4 data directory containing `goodvibes.db`, `daemon.lock`,
+    // or `v4-meta.json` (even if `GOODVIBES_HOME` / `activeDataDir` was not passed).
+    if (entryStat.isDirectory() && containsV4DataDirMarker(fullEntry)) {
+      warnings.push(redactLocalText(`Preserved GoodVibes v4 data directory "${name}" containing live v4 state markers.`));
+      continue;
+    }
+    candidates.push(name);
+  }
+  if (candidates.length === 0) {
+    return { rootDir: resolvedRoot, targetDir, archivedEntries, skippedEntries, warnings };
+  }
+
+  // Validate or create `v3/` without ever following symlinks
+  let createdTargetDir = false;
+  let targetStat: ReturnType<typeof lstatSync> | null = null;
+  try {
+    targetStat = lstatSync(realTargetDir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT') throw err;
+  }
+  if (targetStat !== null) {
+    if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
+      throw new Error(`Refused to archive legacy v3 into symlinked or non-directory target "${targetDir}"`);
+    }
+  } else {
+    mkdirSync(realTargetDir, { mode: 0o700 });
+    createdTargetDir = true;
+    const createdStat = lstatSync(realTargetDir);
+    if (createdStat.isSymbolicLink() || !createdStat.isDirectory()) {
+      throw new Error(`Refused to archive legacy v3 into unsafe target "${targetDir}"`);
     }
   }
-  return { rootDir: goodvibesRoot, targetDir, archivedEntries, skippedEntries };
+
+  const groups = groupArchiveCandidates(candidates);
+  const movedPairs: Array<{ readonly name: string; readonly src: string; readonly dst: string }> = [];
+
+  try {
+    for (const group of groups) {
+      // Never split a SQLite DB from its sidecars or overwrite/mismatch existing entries in `v3/`
+      let hasConflict = false;
+      for (const name of group) {
+        const src = join(realRoot, name);
+        try {
+          if (lstatSync(src).isSymbolicLink()) {
+            hasConflict = true;
+            warnings.push(redactLocalText(`Skipped symlink "${name}" while archiving legacy v3 state.`));
+            break;
+          }
+        } catch {
+          hasConflict = true;
+          break;
+        }
+        if (pathExistsNoFollow(join(realTargetDir, name))) {
+          hasConflict = true;
+          break;
+        }
+        // Symmetric SQLite sidecar conflict check:
+        // (1) Avoid moving an orphaned sidecar onto an already-archived base DB in `v3/`.
+        // (2) Avoid moving a base DB alongside pre-existing stale `-wal`/`-shm`/`-journal` sidecars in `v3/`.
+        for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
+          if (name.endsWith(suffix) && name.length > suffix.length) {
+            const baseName = name.slice(0, -suffix.length);
+            if (!group.includes(baseName) && pathExistsNoFollow(join(realTargetDir, baseName))) {
+              hasConflict = true;
+              break;
+            }
+          }
+          const sidecarName = `${name}${suffix}`;
+          if (!group.includes(sidecarName) && pathExistsNoFollow(join(realTargetDir, sidecarName))) {
+            hasConflict = true;
+            break;
+          }
+        }
+        if (hasConflict) break;
+      }
+      if (hasConflict) {
+        skippedEntries.push(...group);
+        continue;
+      }
+
+      for (const name of group) {
+        const src = join(realRoot, name);
+        const dst = join(realTargetDir, name);
+        renameSync(src, dst);
+        movedPairs.push({ name, src, dst });
+        archivedEntries.push(name);
+      }
+    }
+  } catch (err) {
+    // Roll back every rename performed in this call so v3 state and WAL/SHM sidecars are never split
+    for (let i = movedPairs.length - 1; i >= 0; i -= 1) {
+      const pair = movedPairs[i]!;
+      try {
+        renameSync(pair.dst, pair.src);
+      } catch {
+        // Best-effort rollback
+      }
+    }
+    if (createdTargetDir) {
+      try { rmdirSync(realTargetDir); } catch { /* ignore if non-empty */ }
+    }
+    throw new Error(
+      `Failed to archive legacy v3 entries into "${targetDir}" (rolled back partial moves): ${safeErrorSummary(err)}`,
+    );
+  }
+
+  return { rootDir: resolvedRoot, targetDir, archivedEntries, skippedEntries, warnings };
 }
 
 export interface ImportV3Report {
@@ -100,8 +681,8 @@ export interface ImportV3Report {
   readonly warnings: readonly string[];
 }
 
-const SENSITIVE_SETTING_RE = /(?:secret|token|api[_-]?key|key$|password|passwd|credential|auth|private[_-]?key|cookie|bearer)/i;
-const SENSITIVE_QUERY_PARAM_RE = /(?:token|api[_-]?key|key|secret|password|passwd|auth|access[_-]?token|session|sig|signature)/i;
+const SENSITIVE_SETTING_RE = /(?:secret|token|api[_-]?key|access[_-]?key|signing[_-]?key|master[_-]?key|encryption[_-]?key|private[_-]?key|key$|password|passwd|passphrase|credential|auth|cookie|bearer|jwt|oauth|cvv|cvc|pan$|card[_-]?number|ssn|pin$)/i;
+const SENSITIVE_QUERY_PARAM_RE = /(?:token|api[_-]?key|key|secret|password|passwd|passphrase|auth|access[_-]?token|session|sig|signature)/i;
 const VALID_OCCASION_KINDS = new Set(['birthday', 'anniversary', 'holiday', 'other']);
 const VALID_CHANNEL_KINDS = new Set(['telegram', 'slack', 'discord', 'webhook']);
 const MAX_DAYS_PER_MONTH = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
@@ -155,25 +736,160 @@ function isSafeContainedDir(sourceRoot: string, sourceRootReal: string, dirPath:
   }
 }
 
+function readContainedFileBytesNoFollow(
+  sourceRoot: string,
+  sourceRootReal: string,
+  filePath: string,
+  maxBytes: number,
+): Buffer {
+  if (!isSafeContainedFile(sourceRoot, sourceRootReal, filePath)) {
+    throw new Error(`Refused unreadable or uncontained file "${basename(filePath)}"`);
+  }
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(filePath, openFlags);
+  } catch (err) {
+    throw new Error(`Refused unreadable or symlinked file "${basename(filePath)}": ${safeErrorSummary(err)}`);
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`Refused non-regular file "${basename(filePath)}"`);
+    }
+    if (st.size > maxBytes) {
+      throw new Error(`File "${basename(filePath)}" exceeds import size limit (${st.size} > ${maxBytes} bytes)`);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(64 * 1024, Math.max(4096, maxBytes));
+    while (true) {
+      const buf = Buffer.allocUnsafe(chunkSize);
+      const n = readSync(fd, buf, 0, chunkSize, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxBytes) {
+        throw new Error(`File "${basename(filePath)}" exceeds import size limit (${total} > ${maxBytes} bytes)`);
+      }
+      chunks.push(n === chunkSize ? buf : buf.subarray(0, n));
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+function copyContainedFileNoFollow(
+  sourceRoot: string,
+  sourceRootReal: string,
+  srcPath: string,
+  dstPath: string,
+  maxBytes: number,
+): number {
+  if (!isSafeContainedFile(sourceRoot, sourceRootReal, srcPath)) {
+    throw new Error(`Refused unreadable or uncontained file "${basename(srcPath)}"`);
+  }
+  const readFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  const writeFlags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL;
+  let srcFd: number;
+  try {
+    srcFd = openSync(srcPath, readFlags);
+  } catch (err) {
+    throw new Error(`Refused unreadable or symlinked file "${basename(srcPath)}": ${safeErrorSummary(err)}`);
+  }
+  let dstFd: number | undefined;
+  try {
+    const st = fstatSync(srcFd);
+    if (!st.isFile()) {
+      throw new Error(`Refused non-regular file "${basename(srcPath)}"`);
+    }
+    if (st.size > maxBytes) {
+      throw new Error(`File "${basename(srcPath)}" exceeds import size limit (${st.size} > ${maxBytes} bytes)`);
+    }
+    dstFd = openSync(dstPath, writeFlags, 0o600);
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    let total = 0;
+    while (true) {
+      const n = readSync(srcFd, buf, 0, buf.byteLength, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxBytes) {
+        throw new Error(`File "${basename(srcPath)}" exceeds import size limit (${total} > ${maxBytes} bytes)`);
+      }
+      let offset = 0;
+      while (offset < n) {
+        offset += writeSync(dstFd, buf, offset, n - offset);
+      }
+    }
+    return total;
+  } finally {
+    if (dstFd !== undefined) {
+      try { closeSync(dstFd); } catch { /* ignore */ }
+    }
+    try { closeSync(srcFd); } catch { /* ignore */ }
+  }
+}
+
+function readBoundedContainedTextFile(
+  sourceRoot: string,
+  sourceRootReal: string,
+  filePath: string,
+  maxBytes: number,
+): string {
+  return readContainedFileBytesNoFollow(sourceRoot, sourceRootReal, filePath, maxBytes).toString('utf8');
+}
+
 function openReadOnlyStagedSqlite(
   sourceRoot: string,
   sourceRootReal: string,
   dbFile: string,
 ): { readonly db: Database; readonly cleanup: () => void } {
+  const dbStat = lstatSync(dbFile);
+  if (dbStat.isSymbolicLink() || !dbStat.isFile()) {
+    throw new Error(`Refused non-regular SQLite database "${basename(dbFile)}"`);
+  }
+  let totalBytes = dbStat.size;
+  const sidecarsToCopy: string[] = [];
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    const sidecar = `${dbFile}${suffix}`;
+    if (isSafeContainedFile(sourceRoot, sourceRootReal, sidecar)) {
+      totalBytes += lstatSync(sidecar).size;
+      sidecarsToCopy.push(suffix);
+    }
+  }
+  if (totalBytes > MAX_IMPORT_SQLITE_BYTES) {
+    throw new Error(
+      `SQLite database "${basename(dbFile)}" (including sidecars) exceeds import size limit (${totalBytes} > ${MAX_IMPORT_SQLITE_BYTES} bytes)`,
+    );
+  }
   const stageDir = mkdtempSync(join(tmpdir(), 'gv-import-v3-sqlite-'));
+  try { chmodSync(stageDir, 0o700); } catch { /* ignore */ }
   let db: Database | null = null;
   try {
     const base = basename(dbFile);
     const stagedDb = join(stageDir, base);
-    copyFileSync(dbFile, stagedDb);
+    let remaining = MAX_IMPORT_SQLITE_BYTES;
+    const copiedMain = copyContainedFileNoFollow(sourceRoot, sourceRootReal, dbFile, stagedDb, remaining);
+    remaining -= copiedMain;
     try { chmodSync(stagedDb, 0o600); } catch { /* ignore */ }
-    for (const suffix of ['-wal', '-shm']) {
+    for (const suffix of sidecarsToCopy) {
       const sidecar = `${dbFile}${suffix}`;
-      if (isSafeContainedFile(sourceRoot, sourceRootReal, sidecar)) {
-        const stagedSidecar = `${stagedDb}${suffix}`;
-        copyFileSync(sidecar, stagedSidecar);
-        try { chmodSync(stagedSidecar, 0o600); } catch { /* ignore */ }
-      }
+      const stagedSidecar = `${stagedDb}${suffix}`;
+      const copiedSidecar = copyContainedFileNoFollow(sourceRoot, sourceRootReal, sidecar, stagedSidecar, remaining);
+      remaining -= copiedSidecar;
+      try { chmodSync(stagedSidecar, 0o600); } catch { /* ignore */ }
+    }
+    // Recover and checkpoint any uncheckpointed WAL / missing -shm on the private staged copy
+    // (source v3 files are NEVER touched), then reopen strictly `{ readonly: true }`.
+    let recoveryDb: Database | null = null;
+    try {
+      recoveryDb = new Database(stagedDb);
+      recoveryDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      recoveryDb.exec('PRAGMA journal_mode = DELETE;');
+    } catch {
+      // If the staged copy is already non-WAL or read-only compatible, proceed to readonly open
+    } finally {
+      try { recoveryDb?.close(); } catch { /* ignore */ }
     }
     db = new Database(stagedDb, { readonly: true });
     return {
@@ -202,7 +918,8 @@ function knowledgeDbSpacePrefix(sqliteRel: string): string {
 function readJsonRecordSafe(sourceRoot: string, sourceRootReal: string, path: string): Record<string, unknown> | null {
   if (!isSafeContainedFile(sourceRoot, sourceRootReal, path)) return null;
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+    const raw = readBoundedContainedTextFile(sourceRoot, sourceRootReal, path, MAX_IMPORT_JSON_OR_MD_BYTES);
+    const parsed = JSON.parse(raw) as unknown;
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : null;
@@ -222,18 +939,23 @@ function extractArrayFromJson(parsed: unknown, keys: readonly string[]): unknown
   return [];
 }
 
-function sanitizeSettingValue(val: unknown): unknown {
+function stripSensitiveSettingKeys(val: unknown, depth = 0): unknown {
+  if (depth > 32) return '[REDACTED_DEPTH_LIMIT]';
   if (typeof val === 'string') return redactLocalText(val);
-  if (Array.isArray(val)) return val.map(sanitizeSettingValue);
+  if (Array.isArray(val)) return val.map((item) => stripSensitiveSettingKeys(item, depth + 1));
   if (val && typeof val === 'object') {
     const clean: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
       if (SENSITIVE_SETTING_RE.test(k)) continue;
-      clean[k] = sanitizeSettingValue(v);
+      clean[k] = stripSensitiveSettingKeys(v, depth + 1);
     }
     return clean;
   }
   return val;
+}
+
+function sanitizeSettingValue(val: unknown): unknown {
+  return redactValue(stripSensitiveSettingKeys(val), 'local');
 }
 
 function sanitizeHttpUrl(rawUrl: string, blockPrivateHosts = false): string | null {
@@ -261,6 +983,15 @@ function sanitizeHttpUrl(rawUrl: string, blockPrivateHosts = false): string | nu
     return null;
   }
 }
+
+const PERMISSION_MODE_STRICTNESS: Readonly<Record<string, number>> = {
+  plan: 5,
+  ask: 4,
+  'jev-decides': 3,
+  'just-vibes': 2,
+  yolo: 1,
+};
+const DEFAULT_V4_PERMISSION_MODE_STRICTNESS = PERMISSION_MODE_STRICTNESS['jev-decides']!;
 
 function normalizeV3PermissionMode(raw: string): string | undefined {
   const m = raw.trim().toLowerCase();
@@ -303,6 +1034,9 @@ function parseMarkdownFrontmatter(raw: string): { readonly meta: Record<string, 
 export function importFromV3(options: ImportV3Options): ImportV3Report {
   const sourceDir = options.sourceDir ?? resolveDefaultV3SourceDir();
   const warnings: string[] = [];
+  const addWarning = (msg: string): void => {
+    warnings.push(redactLocalText(msg));
+  };
   let settingsImported = 0;
   let projectsImported = 0;
   let sessionsImported = 0;
@@ -322,7 +1056,35 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
   let channelsImported = 0;
   let ownerProfileImported = false;
 
-  if (!existsSync(sourceDir)) {
+  let sourceStat: ReturnType<typeof lstatSync>;
+  try {
+    sourceStat = lstatSync(sourceDir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      return {
+        sourceDir,
+        settingsImported,
+        projectsImported,
+        sessionsImported,
+        messagesImported,
+        memoriesImported,
+        calendarEventsImported,
+        permissionRulesImported,
+        knowledgeNodesImported,
+        knowledgeEdgesImported,
+        skillsImported,
+        templatesImported,
+        bookmarksImported,
+        schedulesImported,
+        workflowsImported,
+        occasionsImported,
+        watchersImported,
+        channelsImported,
+        ownerProfileImported,
+        warnings: [redactLocalText(`v3 directory does not exist: ${sourceDir}`)],
+      };
+    }
     return {
       sourceDir,
       settingsImported,
@@ -343,17 +1105,67 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
       watchersImported,
       channelsImported,
       ownerProfileImported,
-      warnings: [`v3 directory does not exist: ${sourceDir}`],
+      warnings: [redactLocalText(`Could not access v3 directory "${sourceDir}": ${safeErrorSummary(err)}`)],
     };
   }
+  if (sourceStat.isSymbolicLink() || !sourceStat.isDirectory()) {
+    throw new Error(`Refused symlinked or non-directory v3 sourceDir: "${sourceDir}"`);
+  }
 
-  const sourceDirReal = realpathSync(sourceDir);
-  const safeFile = (fullPath: string): boolean => isSafeContainedFile(sourceDir, sourceDirReal, fullPath);
-  const safeDir = (fullPath: string): boolean => isSafeContainedDir(sourceDir, sourceDirReal, fullPath);
+  let sourceDirReal: string;
+  try {
+    sourceDirReal = realpathSync(sourceDir);
+  } catch (err) {
+    return {
+      sourceDir,
+      settingsImported,
+      projectsImported,
+      sessionsImported,
+      messagesImported,
+      memoriesImported,
+      calendarEventsImported,
+      permissionRulesImported,
+      knowledgeNodesImported,
+      knowledgeEdgesImported,
+      skillsImported,
+      templatesImported,
+      bookmarksImported,
+      schedulesImported,
+      workflowsImported,
+      occasionsImported,
+      watchersImported,
+      channelsImported,
+      ownerProfileImported,
+      warnings: [redactLocalText(`Could not access v3 directory "${sourceDir}": ${safeErrorSummary(err)}`)],
+    };
+  }
+  const normSourceReal = sourceDirReal.length > 1 ? sourceDirReal.replace(/\/+$/, '') : sourceDirReal;
+  const homeResolved = resolve(homedir());
+  let homeReal = homeResolved;
+  try { homeReal = realpathSync(homeResolved); } catch { /* ignore */ }
+  const tmpResolved = resolve(tmpdir());
+  let tmpReal = tmpResolved;
+  try { tmpReal = realpathSync(tmpResolved); } catch { /* ignore */ }
+  if (
+    FORBIDDEN_SYSTEM_ROOTS.has(normSourceReal)
+    || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => normSourceReal.startsWith(prefix))
+    || normSourceReal === homeResolved
+    || normSourceReal === homeReal
+    || normSourceReal === tmpResolved
+    || normSourceReal === tmpReal
+    || isSensitiveHomeSubpath(normSourceReal)
+  ) {
+    throw new Error(`Refused unsafe v3 sourceDir: "${sourceDir}"`);
+  }
+  const safeFile = (fullPath: string): boolean => isSafeContainedFile(sourceDirReal, sourceDirReal, fullPath);
+  const safeDir = (fullPath: string): boolean => isSafeContainedDir(sourceDirReal, sourceDirReal, fullPath);
+  const readSafeText = (fullPath: string, maxBytes = MAX_IMPORT_JSON_OR_MD_BYTES): string =>
+    readBoundedContainedTextFile(sourceDirReal, sourceDirReal, fullPath, maxBytes);
+  const resolveSrc = (...parts: string[]): string => join(sourceDirReal, ...parts);
 
   // Warn explicitly if v3 encrypted secrets exist (never auto-decrypted across major versions)
   for (const rel of [join('daemon', 'secrets.enc'), join('shared', 'secrets.enc'), 'secrets.enc']) {
-    if (safeFile(join(sourceDir, rel))) {
+    if (safeFile(resolveSrc(rel))) {
       warnings.push(
         `Detected v3 encrypted secrets (${rel}); secrets are intentionally not auto-migrated across versions. Re-add API keys via "goodvibes secrets set <KEY>" or WebUI Settings.`,
       );
@@ -362,6 +1174,19 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
   }
 
   // 1. Settings across real v3 tiers AND flat settings.json/config.json — map known v4 keys cleanly
+  //    Idempotent, atomic, & fail-safe: compute merged `v3.*`, `permissions.mode`, and theme values
+  //    across ALL v3 settings files in memory before committing in a single SQLite transaction so
+  //    interrupted retries can NEVER corrupt `permissions.mode` precedence, never clobber existing v4
+  //    settings, and never downgrade default (`jev-decides`) or stricter v4 modes.
+  const existingV4PermMode = options.sink.getSetting<string | undefined>('permissions.mode', undefined);
+  const hadV4PermMode = existingV4PermMode !== undefined;
+  let currentPermMode = existingV4PermMode;
+  let pendingPermMode: string | undefined;
+  const hadUiTheme = options.sink.getSetting<string | undefined>('ui.theme', undefined) !== undefined;
+  const hadDisplayTheme = options.sink.getSetting<string | undefined>('display.theme', undefined) !== undefined;
+  let pendingUiTheme: string | undefined;
+  let pendingDisplayTheme: string | undefined;
+  const pendingV3Settings = new Map<string, unknown>();
   const settingPaths = [
     'settings.json',
     'config.json',
@@ -371,36 +1196,76 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     join('agent', 'settings.json'),
   ];
   for (const rel of settingPaths) {
-    const cfg = readJsonRecordSafe(sourceDir, sourceDirReal, join(sourceDir, rel));
+    const cfg = readJsonRecordSafe(sourceDirReal, sourceDirReal, resolveSrc(rel));
     if (!cfg) continue;
     for (const [k, v] of Object.entries(cfg)) {
       if (SENSITIVE_SETTING_RE.test(k)) continue;
       const safeVal = sanitizeSettingValue(v);
-      options.sink.setSetting(`v3.${k}`, safeVal);
+      const v3Key = `v3.${k}`;
+      if (!pendingV3Settings.has(v3Key) && options.sink.getSetting<unknown>(v3Key, undefined) === undefined) {
+        pendingV3Settings.set(v3Key, safeVal);
+      }
       if (k === 'permissions' && safeVal && typeof safeVal === 'object') {
         const rawMode = (safeVal as Record<string, unknown>)['mode'];
         if (typeof rawMode === 'string') {
           const normalized = normalizeV3PermissionMode(rawMode);
-          if (normalized) options.sink.setSetting('permissions.mode', normalized);
+          if (normalized) {
+            const baselineStrictness = currentPermMode
+              ? (PERMISSION_MODE_STRICTNESS[currentPermMode] ?? DEFAULT_V4_PERMISSION_MODE_STRICTNESS)
+              : DEFAULT_V4_PERMISSION_MODE_STRICTNESS;
+            const nextStrictness = PERMISSION_MODE_STRICTNESS[normalized] ?? 0;
+            if (!hadV4PermMode && nextStrictness >= DEFAULT_V4_PERMISSION_MODE_STRICTNESS && (currentPermMode === undefined || nextStrictness > baselineStrictness)) {
+              pendingPermMode = normalized;
+              currentPermMode = normalized;
+            } else if (currentPermMode !== normalized) {
+              addWarning(
+                `Preserved ${currentPermMode ? `existing permissions.mode "${currentPermMode}"` : 'default permissions.mode "jev-decides"'} instead of downgrading to v3 mode "${normalized}" from ${rel}.`,
+              );
+            }
+          }
         }
       }
       if (k === 'theme' && typeof safeVal === 'string') {
-        options.sink.setSetting('ui.theme', safeVal);
-        options.sink.setSetting('display.theme', safeVal);
+        if (!hadUiTheme) pendingUiTheme = safeVal;
+        if (!hadDisplayTheme) pendingDisplayTheme = safeVal;
       }
       if (k === 'display' && safeVal && typeof safeVal === 'object') {
         const dTheme = (safeVal as Record<string, unknown>)['theme'];
         if (typeof dTheme === 'string') {
-          options.sink.setSetting('ui.theme', dTheme);
-          options.sink.setSetting('display.theme', dTheme);
+          if (!hadUiTheme) pendingUiTheme = dTheme;
+          if (!hadDisplayTheme) pendingDisplayTheme = dTheme;
         }
       }
-      settingsImported += 1;
     }
+  }
+  if (
+    pendingV3Settings.size > 0
+    || pendingPermMode !== undefined
+    || pendingUiTheme !== undefined
+    || pendingDisplayTheme !== undefined
+  ) {
+    const commitSettingsTx = options.sink.db.transaction(() => {
+      for (const [v3Key, safeVal] of pendingV3Settings) {
+        options.sink.setSetting(v3Key, safeVal);
+        settingsImported += 1;
+      }
+      if (pendingPermMode !== undefined) {
+        options.sink.setSetting('permissions.mode', pendingPermMode);
+      }
+      if (pendingUiTheme !== undefined) {
+        options.sink.setSetting('ui.theme', pendingUiTheme);
+      }
+      if (pendingDisplayTheme !== undefined) {
+        options.sink.setSetting('display.theme', pendingDisplayTheme);
+      }
+    });
+    commitSettingsTx();
   }
 
   // 2. Workspaces / projects (includes real v3 `shared/workspace-registrations.json`)
-  const existingByPath = new Map(options.sink.listProjects().map((p) => [p.path, p.id]));
+  const existingProjects = options.sink.listProjects();
+  const existingByPath = new Map(existingProjects.map((p) => [p.path, p.id]));
+  const existingById = new Map(existingProjects.map((p) => [p.id, p.path]));
   const importedProjectIds = new Map<string, string>();
   const projectPaths = [
     'projects.json',
@@ -410,24 +1275,51 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     join('daemon', 'workspaces.json'),
   ];
   for (const rel of projectPaths) {
-    const full = join(sourceDir, rel);
+    const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
     try {
-      const parsed = JSON.parse(readFileSync(full, 'utf8')) as unknown;
+      const parsed = JSON.parse(readSafeText(full)) as unknown;
       const list = extractArrayFromJson(parsed, ['registrations', 'workspaces', 'projects']);
       for (const item of list) {
         if (!item || typeof item !== 'object') continue;
         const r = item as Record<string, unknown>;
-        const rootPath = typeof r['rootPath'] === 'string'
+        const rawRootPath = typeof r['rootPath'] === 'string'
           ? r['rootPath']
           : typeof r['path'] === 'string'
             ? r['path']
             : typeof r['cwd'] === 'string'
               ? r['cwd']
               : undefined;
-        if (!rootPath) continue;
-        const id = existingByPath.get(rootPath)
-          ?? (typeof r['id'] === 'string' && r['id'].trim() ? r['id'].trim() : deterministicId('proj', rootPath));
+        if (!rawRootPath) continue;
+        let rootPath: string;
+        try {
+          rootPath = validateImportedWorkspaceRoot(rawRootPath, sourceDir, sourceDirReal, 'imported project root');
+        } catch (err) {
+          addWarning(
+            `Skipped unsafe v3 project root "${rawRootPath}" in ${rel}: ${safeErrorSummary(err)}`,
+          );
+          continue;
+        }
+        const existingProjectId = existingByPath.get(rootPath) ?? existingByPath.get(rawRootPath);
+        if (existingProjectId !== undefined) {
+          // Idempotent: never overwrite existing v4 project metadata on re-import
+          importedProjectIds.set(rootPath, existingProjectId);
+          continue;
+        }
+        const rawId = typeof r['id'] === 'string' && r['id'].trim() ? r['id'].trim() : undefined;
+        let id = rawId ?? deterministicId('proj', rootPath);
+        // Never allow an imported v3 project to collide with and overwrite an existing v4 project ID
+        // (which would overwrite its path/metadata and mutate `allowedWorkspaceRoots`).
+        if (existingById.has(id)) {
+          const namespaced = rawId
+            ? (rawId.startsWith('v3_') ? deterministicId('proj', `${rawId}:${rootPath}`) : `v3_${rawId}`)
+            : deterministicId('proj', `${id}:${rootPath}`);
+          id = existingById.has(namespaced) ? deterministicId('proj', `${id}:${rootPath}`) : namespaced;
+        }
+        if (existingById.has(id)) {
+          addWarning(`Skipped v3 project "${rootPath}" in ${rel}: colliding project id`);
+          continue;
+        }
         const label = typeof r['name'] === 'string'
           ? redactLocalText(r['name'])
           : typeof r['label'] === 'string'
@@ -447,11 +1339,12 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
           },
         }]);
         existingByPath.set(rootPath, id);
+        existingById.set(id, rootPath);
         importedProjectIds.set(rootPath, id);
         projectsImported += 1;
       }
     } catch (err) {
-      warnings.push(`Could not parse ${rel}: ${err instanceof Error ? err.message : String(err)}`);
+      addWarning(`Could not parse ${rel}: ${safeErrorSummary(err)}`);
     }
   }
 
@@ -464,14 +1357,19 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     join('agent', 'sessions'),
   ];
   const seenSessions = new Set<string>();
+  let warnedPlaceholderDefaultProject = false;
   for (const sub of chatDirs) {
-    const dir = join(sourceDir, sub);
+    const dir = resolveSrc(sub);
     if (!safeDir(dir)) continue;
     let files: string[];
     try {
       files = readdirSync(dir).filter((f) => f.endsWith('.jsonl')).sort();
     } catch {
       continue;
+    }
+    if (files.length > MAX_IMPORT_DIR_ENTRIES) {
+      warnings.push(`Truncated session listing in ${sub} at ${MAX_IMPORT_DIR_ENTRIES} files`);
+      files = files.slice(0, MAX_IMPORT_DIR_ENTRIES);
     }
     const surfaceTag = sub.replace(/[^a-z0-9]+/gi, '_').replace(/^_+|_+$/g, '');
     for (const file of files) {
@@ -483,10 +1381,21 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         sessionId = `v3_${surfaceTag}_${stem}`;
       }
       if (seenSessions.has(sessionId)) continue;
-      const meta = readJsonRecordSafe(sourceDir, sourceDirReal, join(dir, `${stem}.meta.json`));
+      const meta = readJsonRecordSafe(sourceDirReal, sourceDirReal, join(dir, `${stem}.meta.json`));
       const metaTitle = typeof meta?.['title'] === 'string' ? redactLocalText(meta['title']) : `Imported: ${stem}`;
-      const rawLines = readFileSync(fullChat, 'utf8').split('\n').filter((l) => l.trim());
+      let rawChatContent: string;
+      try {
+        rawChatContent = readSafeText(fullChat, MAX_IMPORT_JSONL_BYTES);
+      } catch (err) {
+        addWarning(`Could not read ${join(sub, file)}: ${safeErrorSummary(err)}`);
+        continue;
+      }
+      let rawLines = rawChatContent.split('\n').filter((l) => l.trim());
       if (rawLines.length === 0) continue;
+      if (rawLines.length > MAX_IMPORT_JSONL_LINES) {
+        warnings.push(`Truncated ${join(sub, file)} at ${MAX_IMPORT_JSONL_LINES} JSONL lines`);
+        rawLines = rawLines.slice(0, MAX_IMPORT_JSONL_LINES);
+      }
 
       const dedupedMessages = new Map<string, {
         readonly id: string;
@@ -529,36 +1438,46 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
       const now = Date.now();
       let firstProject = importedProjectIds.values().next().value;
       if (!firstProject) {
-        firstProject = existingByPath.get(sourceDir) ?? 'proj_v3_default';
-        options.sink.commit([{
-          event: {
-            type: 'project.upserted',
-            project: { id: firstProject, name: 'Imported v3', path: sourceDir, createdAt: now, updatedAt: now },
-          },
-        }]);
-        existingByPath.set(sourceDir, firstProject);
-        importedProjectIds.set(sourceDir, firstProject);
+        // Never register `sourceDir` (e.g. `~/.goodvibes` or `~/.goodvibes/v3`) as a v4 project
+        // workspace, as `sink.listProjects()` feeds non-admin workspace containment. Attach
+        // orphaned v3 sessions to the logical placeholder ID without upserting a project row.
+        firstProject = 'proj_v3_default';
+        if (!warnedPlaceholderDefaultProject) {
+          warnedPlaceholderDefaultProject = true;
+          warnings.push(
+            'Imported v3 sessions without a valid workspace registration were attached to placeholder projectId "proj_v3_default" without registering the v3 state directory as a workspace.',
+          );
+        }
       }
-      options.sink.commit([{
-        event: {
-          type: 'session.created',
-          session: {
-            id: sessionId,
-            projectId: firstProject,
-            title: metaTitle,
-            driverId: 'native',
-            status: 'idle',
-            activeTurnId: null,
-            createdAt: now,
-            updatedAt: now,
-          },
-        },
-      }]);
-      seenSessions.add(sessionId);
-      sessionsImported += 1;
 
+      const existingSession = options.sink.getSessionDetail(sessionId);
+      const sessionEvents: Array<Parameters<EventSink['commit']>[0][number]> = [];
+      let createdNewSession = false;
+      if (!existingSession) {
+        sessionEvents.push({
+          event: {
+            type: 'session.created',
+            session: {
+              id: sessionId,
+              projectId: firstProject,
+              title: metaTitle,
+              driverId: 'native',
+              status: 'idle',
+              activeTurnId: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+        });
+        createdNewSession = true;
+      }
+      seenSessions.add(sessionId);
+
+      const existingMsgIds = new Set(existingSession?.messages.map((m) => m.id) ?? []);
+      let newMessagesForSession = 0;
       for (const msg of dedupedMessages.values()) {
-        options.sink.commit([{
+        if (existingMsgIds.has(msg.id)) continue;
+        sessionEvents.push({
           event: {
             type: 'message.upserted',
             message: {
@@ -571,8 +1490,14 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
               updatedAt: msg.createdAt,
             },
           },
-        }]);
-        messagesImported += 1;
+        });
+        existingMsgIds.add(msg.id);
+        newMessagesForSession += 1;
+      }
+      if (sessionEvents.length > 0) {
+        options.sink.commit(sessionEvents);
+        if (createdNewSession) sessionsImported += 1;
+        messagesImported += newMessagesForSession;
       }
     }
   }
@@ -621,11 +1546,11 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     join('daemon', 'knowledge-home-graph.sqlite'),
     join('daemon', 'knowledge-agent.sqlite'),
   ]) {
-    const dbFile = join(sourceDir, sqliteRel);
+    const dbFile = resolveSrc(sqliteRel);
     if (!safeFile(dbFile)) continue;
     let staged: { readonly db: Database; readonly cleanup: () => void } | null = null;
     try {
-      staged = openReadOnlyStagedSqlite(sourceDir, sourceDirReal, dbFile);
+      staged = openReadOnlyStagedSqlite(sourceDirReal, sourceDirReal, dbFile);
       const srcDb = staged.db;
       const tables = new Set(
         srcDb.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'").all().map((t) => t.name),
@@ -635,7 +1560,10 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
       const memTable = tables.has('memory_records') ? 'memory_records' : tables.has('memories') ? 'memories' : undefined;
       if (memTable) {
         ensureMemoryTable();
-        const rows = srcDb.query<Record<string, unknown>, []>(`SELECT * FROM "${memTable}"`).all();
+        const rows = srcDb.query<Record<string, unknown>, [number]>(`SELECT * FROM "${memTable}" LIMIT ?`).all(MAX_IMPORT_SQLITE_ROWS);
+        if (rows.length >= MAX_IMPORT_SQLITE_ROWS) {
+          warnings.push(`Truncated ${sqliteRel} (${memTable}) import at ${MAX_IMPORT_SQLITE_ROWS} rows`);
+        }
         const insert = options.sink.db.query(
           'INSERT OR IGNORE INTO mod_memories (id, scope, scope_id, title, content, tags_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
         );
@@ -700,7 +1628,10 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         ensureKnowledgeTables();
         const dbSpace = knowledgeDbSpacePrefix(sqliteRel);
         const nodeIdMap = new Map<string, string>();
-        const nodes = srcDb.query<Record<string, unknown>, []>('SELECT * FROM knowledge_nodes').all();
+        const nodes = srcDb.query<Record<string, unknown>, [number]>('SELECT * FROM knowledge_nodes LIMIT ?').all(MAX_IMPORT_SQLITE_ROWS);
+        if (nodes.length >= MAX_IMPORT_SQLITE_ROWS) {
+          warnings.push(`Truncated ${sqliteRel} (knowledge_nodes) import at ${MAX_IMPORT_SQLITE_ROWS} rows`);
+        }
         const insertNode = options.sink.db.query(
           'INSERT OR IGNORE INTO mod_knowledge_nodes (id, space, slug, title, body, source_uri, revision, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         );
@@ -746,7 +1677,10 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
           }
         }
         if (tables.has('knowledge_edges')) {
-          const edges = srcDb.query<Record<string, unknown>, []>('SELECT * FROM knowledge_edges').all();
+          const edges = srcDb.query<Record<string, unknown>, [number]>('SELECT * FROM knowledge_edges LIMIT ?').all(MAX_IMPORT_SQLITE_ROWS);
+          if (edges.length >= MAX_IMPORT_SQLITE_ROWS) {
+            warnings.push(`Truncated ${sqliteRel} (knowledge_edges) import at ${MAX_IMPORT_SQLITE_ROWS} rows`);
+          }
           const insertEdge = options.sink.db.query(
             'INSERT OR IGNORE INTO mod_knowledge_edges (id, from_id, to_id, relation, created_at) VALUES (?, ?, ?, ?, ?)',
           );
@@ -769,7 +1703,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         }
       }
     } catch (err) {
-      warnings.push(`Could not import ${sqliteRel}: ${err instanceof Error ? err.message : String(err)}`);
+      addWarning(`Could not import ${sqliteRel}: ${safeErrorSummary(err)}`);
     } finally {
       staged?.cleanup();
     }
@@ -777,10 +1711,10 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
 
   // 5. Calendar events (`daemon/calendar/events.json`, `agent/calendar/events.json` — supports `{ version, events }` and arrays)
   for (const calRel of [join('daemon', 'calendar', 'events.json'), join('agent', 'calendar', 'events.json')]) {
-    const v3CalPath = join(sourceDir, calRel);
+    const v3CalPath = resolveSrc(calRel);
     if (!safeFile(v3CalPath)) continue;
     try {
-      const parsed = JSON.parse(readFileSync(v3CalPath, 'utf8')) as unknown;
+      const parsed = JSON.parse(readSafeText(v3CalPath)) as unknown;
       const list = extractArrayFromJson(parsed, ['events', 'items']);
       if (list.length > 0) {
         options.sink.db.exec(`
@@ -825,55 +1759,170 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         }
       }
     } catch (err) {
-      warnings.push(`Could not import v3 calendar events (${calRel}): ${err instanceof Error ? err.message : String(err)}`);
+      addWarning(`Could not import v3 calendar events (${calRel}): ${safeErrorSummary(err)}`);
     }
   }
 
   // 6. Durable Permission Rules (`shared/permission-rules.json`, `tui/permission-rules.json`, `agent/permission-rules.json`)
+  const existingRuleIds = new Set(options.sink.listPermissionRules().map((r) => r.id));
   for (const rel of [
     join('shared', 'permission-rules.json'),
     join('tui', 'permission-rules.json'),
     join('agent', 'permission-rules.json'),
     'permission-rules.json',
   ]) {
-    const full = join(sourceDir, rel);
+    const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
     try {
-      const parsed = JSON.parse(readFileSync(full, 'utf8')) as unknown;
+      const parsed = JSON.parse(readSafeText(full)) as unknown;
       const list = extractArrayFromJson(parsed, ['rules', 'items']);
       for (let idx = 0; idx < list.length; idx += 1) {
         const item = list[idx];
         if (!item || typeof item !== 'object') continue;
         const r = item as Record<string, unknown>;
-        const toolName = typeof r['toolName'] === 'string' ? r['toolName'] : typeof r['tool'] === 'string' ? r['tool'] : undefined;
+        const rawToolName = typeof r['toolName'] === 'string' ? r['toolName'] : typeof r['tool'] === 'string' ? r['tool'] : undefined;
+        const toolName = rawToolName?.trim();
         const action = r['action'] === 'allow' || r['action'] === 'deny'
           ? r['action']
           : r['decision'] === 'allow' || r['decision'] === 'deny'
             ? r['decision']
             : undefined;
         if (!toolName || !action) continue;
-        const rawScope = typeof r['scope'] === 'string' ? r['scope'] : 'always';
-        const scope = rawScope === 'workspace' || rawScope === 'session' || rawScope === 'always' ? rawScope : 'always';
-        const workspaceRoot = typeof r['workspaceRoot'] === 'string' ? r['workspaceRoot'] : undefined;
-        const commandPrefix = typeof r['commandPrefix'] === 'string' ? redactLocalText(r['commandPrefix']) : undefined;
-        const pathPrefix = typeof r['pathPrefix'] === 'string' ? r['pathPrefix'] : undefined;
+        // Reject wildcard tool names on `'allow'` rules so imported v3 rules can never install
+        // a broad catch-all auto-allow bypass across v4 tools.
+        if (action === 'allow' && (toolName === '*' || toolName.includes('*'))) {
+          addWarning(`Skipped overly broad wildcard v3 allow permission rule for "${toolName}" in ${rel}`);
+          continue;
+        }
+        if (typeof r['scope'] !== 'string' || !r['scope'].trim()) {
+          addWarning(`Skipped v3 permission rule for "${toolName}" in ${rel}: missing scope`);
+          continue;
+        }
+        const rawScope = r['scope'].trim().toLowerCase();
+        let scope: 'workspace' | 'session' | 'always';
+        if (rawScope === 'workspace' || rawScope === 'project') {
+          scope = 'workspace';
+        } else if (rawScope === 'session') {
+          scope = 'session';
+        } else if (rawScope === 'always') {
+          scope = 'always';
+        } else {
+          // Never escalate ephemeral (`once`, `turn`, `request`) or unrecognized scopes to global `'always'`.
+          addWarning(`Skipped non-durable or unsupported v3 permission rule scope "${r['scope']}" for "${toolName}" in ${rel}`);
+          continue;
+        }
+
+        const rawWorkspaceRoot =
+          typeof r['workspaceRoot'] === 'string' && r['workspaceRoot'].trim()
+            ? r['workspaceRoot'].trim()
+            : typeof r['projectRoot'] === 'string' && r['projectRoot'].trim()
+              ? r['projectRoot'].trim()
+              : typeof r['projectPath'] === 'string' && r['projectPath'].trim()
+                ? r['projectPath'].trim()
+                : rawScope === 'project' && typeof r['path'] === 'string' && r['path'].trim()
+                  ? r['path'].trim()
+                  : undefined;
+
+        let workspaceRoot: string | undefined;
+        if (rawWorkspaceRoot !== undefined) {
+          try {
+            workspaceRoot = validateImportedWorkspaceRoot(
+              rawWorkspaceRoot,
+              sourceDir,
+              sourceDirReal,
+              'permission rule workspaceRoot',
+            );
+          } catch (err) {
+            addWarning(
+              `Skipped v3 permission rule for "${toolName}" in ${rel}: unsafe workspaceRoot "${rawWorkspaceRoot}" (${safeErrorSummary(err)})`,
+            );
+            continue;
+          }
+        }
+        if (scope === 'workspace' && workspaceRoot === undefined) {
+          addWarning(`Skipped ${rawScope}-scoped v3 permission rule for "${toolName}" in ${rel}: missing workspaceRoot`);
+          continue;
+        }
+
+        const rawSessionId = typeof r['sessionId'] === 'string' && r['sessionId'].trim()
+          ? r['sessionId'].trim()
+          : undefined;
+        if (scope === 'session' && rawSessionId === undefined) {
+          addWarning(`Skipped session-scoped v3 permission rule for "${toolName}" in ${rel}: missing sessionId`);
+          continue;
+        }
+        // Always normalize imported session IDs to the `v3_` namespace and require session-scoped
+        // rules to bind only to an actually imported v3 session (never a live v4 session ID).
+        let sessionId: string | undefined;
+        if (rawSessionId !== undefined) {
+          const normalizedSessionId = rawSessionId.startsWith('v3_') ? rawSessionId : `v3_${rawSessionId}`;
+          if (
+            scope === 'session'
+            && !seenSessions.has(normalizedSessionId)
+            && !options.sink.getSessionDetail(normalizedSessionId)
+          ) {
+            addWarning(
+              `Skipped session-scoped v3 permission rule for "${toolName}" in ${rel}: session "${rawSessionId}" was not imported`,
+            );
+            continue;
+          }
+          sessionId = normalizedSessionId;
+        }
+
+        const commandPrefix = typeof r['commandPrefix'] === 'string' && r['commandPrefix'].trim()
+          ? redactLocalText(r['commandPrefix'])
+          : undefined;
+        const rawPathPrefix = typeof r['pathPrefix'] === 'string' && r['pathPrefix'].trim()
+          ? r['pathPrefix'].trim()
+          : undefined;
+        let pathPrefix: string | undefined;
+        if (rawPathPrefix !== undefined) {
+          if (
+            rawPathPrefix.includes('\0')
+            || rawPathPrefix.startsWith('~')
+            || rawPathPrefix.includes('$HOME')
+            || rawPathPrefix.split(/[\\/]+/).includes('..')
+          ) {
+            addWarning(`Skipped v3 permission rule for "${toolName}" in ${rel}: unsafe pathPrefix`);
+            continue;
+          }
+          try {
+            pathPrefix = validateImportedWorkspaceRoot(
+              rawPathPrefix,
+              sourceDir,
+              sourceDirReal,
+              'permission rule pathPrefix',
+            );
+          } catch (err) {
+            addWarning(
+              `Skipped v3 permission rule for "${toolName}" in ${rel}: unsafe pathPrefix (${safeErrorSummary(err)})`,
+            );
+            continue;
+          }
+        }
         const id = typeof r['id'] === 'string' && r['id'].trim()
           ? `v3_${r['id'].trim()}`
-          : deterministicId('rule', `${rel}:${idx}:${scope}:${toolName}:${action}:${commandPrefix ?? ''}:${pathPrefix ?? ''}`);
+          : deterministicId(
+              'rule',
+              `${rel}:${idx}:${scope}:${sessionId ?? ''}:${workspaceRoot ?? ''}:${toolName}:${action}:${commandPrefix ?? ''}:${pathPrefix ?? ''}`,
+            );
+        if (existingRuleIds.has(id)) continue;
         options.sink.savePermissionRule({
           id,
           scope,
           toolName,
           action,
+          ...(sessionId ? { sessionId } : {}),
           ...(workspaceRoot ? { workspaceRoot } : {}),
           ...(commandPrefix ? { commandPrefix } : {}),
           ...(pathPrefix ? { pathPrefix } : {}),
           createdAt: typeof r['createdAt'] === 'number' ? r['createdAt'] : Date.now(),
         });
+        existingRuleIds.add(id);
         permissionRulesImported += 1;
       }
     } catch (err) {
-      warnings.push(`Could not import ${rel}: ${err instanceof Error ? err.message : String(err)}`);
+      addWarning(`Could not import ${rel}: ${safeErrorSummary(err)}`);
     }
   }
 
@@ -894,7 +1943,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     `);
   };
   for (const rel of ownerJsonPaths) {
-    const rec = readJsonRecordSafe(sourceDir, sourceDirReal, join(sourceDir, rel));
+    const rec = readJsonRecordSafe(sourceDirReal, sourceDirReal, resolveSrc(rel));
     if (!rec) continue;
     const displayName = typeof rec['displayName'] === 'string'
       ? rec['displayName']
@@ -904,8 +1953,8 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     if (!displayName.trim()) continue;
     ensureOwnerProfileTable();
     const aliases = Array.isArray(rec['aliases']) ? rec['aliases'].filter((a): a is string => typeof a === 'string') : [];
-    options.sink.db.query(
-      'INSERT OR REPLACE INTO mod_owner_profile (id, display_name, email, phone, timezone, aliases_json, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?)',
+    const res = options.sink.db.query(
+      'INSERT OR IGNORE INTO mod_owner_profile (id, display_name, email, phone, timezone, aliases_json, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?)',
     ).run(
       redactLocalText(displayName.trim()),
       typeof rec['email'] === 'string' ? redactLocalText(rec['email'].trim()) : null,
@@ -914,22 +1963,30 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
       JSON.stringify(aliases.map((a) => redactLocalText(a))),
       Date.now(),
     );
-    ownerProfileImported = true;
+    if (res.changes > 0) ownerProfileImported = true;
     break;
   }
   for (const rel of ownerMdPaths) {
-    const full = join(sourceDir, rel);
+    const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
-    const md = readFileSync(full, 'utf8').trim();
+    let md: string;
+    try {
+      md = readSafeText(full).trim();
+    } catch (err) {
+      addWarning(`Could not read ${rel}: ${safeErrorSummary(err)}`);
+      continue;
+    }
     if (!md) continue;
     const safeMd = redactLocalText(md);
-    options.sink.setSetting('owner.profileMarkdown', safeMd);
+    if (options.sink.getSetting<string | undefined>('owner.profileMarkdown', undefined) === undefined) {
+      options.sink.setSetting('owner.profileMarkdown', safeMd);
+    }
     if (!ownerProfileImported) {
       ensureOwnerProfileTable();
       const nameMatch = /^(?:#\s+|Name:\s*)(.+)$/im.exec(safeMd);
       const emailMatch = /^Email:\s*([^\s]+@[^\s]+)$/im.exec(safeMd);
       const tzMatch = /^Timezone:\s*(.+)$/im.exec(safeMd);
-      options.sink.db.query(
+      const res = options.sink.db.query(
         'INSERT OR IGNORE INTO mod_owner_profile (id, display_name, email, phone, timezone, aliases_json, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?)',
       ).run(
         nameMatch?.[1]?.trim() || 'Owner',
@@ -939,18 +1996,77 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         '[]',
         Date.now(),
       );
-      ownerProfileImported = true;
+      if (res.changes > 0) ownerProfileImported = true;
     }
     break;
   }
 
   // 8. Skills (`skills/*.md`, `skills/<name>/SKILL.md`, `shared/skills/...`) -> matches live `mod-skills` SQLite schema
+  const ensureSkillsTable = (): void => {
+    options.sink.db.exec(`
+      CREATE TABLE IF NOT EXISTS mod_skills (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        body TEXT NOT NULL,
+        source_path TEXT,
+        root_dir TEXT,
+        source_tier TEXT,
+        updated_at INTEGER NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        review_state TEXT NOT NULL DEFAULT 'draft',
+        triggers_json TEXT NOT NULL DEFAULT '[]',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        requires_env_json TEXT NOT NULL DEFAULT '[]',
+        requires_cmds_json TEXT NOT NULL DEFAULT '[]'
+      );
+    `);
+    const cols = new Set(
+      options.sink.db.query<{ name: string }, []>('PRAGMA table_info(mod_skills)').all().map((c) => c.name),
+    );
+    if (!cols.has('root_dir')) options.sink.db.exec('ALTER TABLE mod_skills ADD COLUMN root_dir TEXT');
+    if (!cols.has('source_tier')) options.sink.db.exec('ALTER TABLE mod_skills ADD COLUMN source_tier TEXT');
+    if (!cols.has('enabled')) options.sink.db.exec('ALTER TABLE mod_skills ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1');
+    if (!cols.has('review_state')) options.sink.db.exec("ALTER TABLE mod_skills ADD COLUMN review_state TEXT NOT NULL DEFAULT 'draft'");
+    if (!cols.has('triggers_json')) options.sink.db.exec("ALTER TABLE mod_skills ADD COLUMN triggers_json TEXT NOT NULL DEFAULT '[]'");
+    if (!cols.has('tags_json')) options.sink.db.exec("ALTER TABLE mod_skills ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'");
+    if (!cols.has('requires_env_json')) options.sink.db.exec("ALTER TABLE mod_skills ADD COLUMN requires_env_json TEXT NOT NULL DEFAULT '[]'");
+    if (!cols.has('requires_cmds_json')) options.sink.db.exec("ALTER TABLE mod_skills ADD COLUMN requires_cmds_json TEXT NOT NULL DEFAULT '[]'");
+  };
+  const parseFrontmatterList = (rawVal: string | undefined): string[] => {
+    if (!rawVal) return [];
+    const trimmed = rawVal.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      return trimmed
+        .slice(1, -1)
+        .split(',')
+        .map((s) => s.trim().replace(/^["']|["']$/g, ''))
+        .filter(Boolean);
+    }
+    return [trimmed.replace(/^["']|["']$/g, '')].filter(Boolean);
+  };
+  const resolveImportedSkillGovernance = (
+    meta: Readonly<Record<string, string>>,
+  ): { readonly reviewState: 'draft' | 'rejected'; readonly sourceTier: 'db'; readonly enabled: number } => {
+    // NEVER trust self-attested v3 Markdown frontmatter to grant `source_tier: 'builtin'` or
+    // `review_state: 'approved'`. Imported skills are always third-party (`db`) and require
+    // explicit owner review (`draft`), unless explicitly marked `rejected`.
+    const rawState = (meta['review_state'] ?? meta['reviewstate'] ?? '').trim().toLowerCase();
+    const reviewState: 'draft' | 'rejected' = rawState === 'rejected' ? 'rejected' : 'draft';
+    const enabled = (meta['enabled'] ?? '').trim().toLowerCase() === 'false' ? 0 : 1;
+    return {
+      reviewState,
+      sourceTier: 'db',
+      enabled,
+    };
+  };
   const skillDirs = ['skills', join('shared', 'skills')];
   for (const sub of skillDirs) {
-    const dir = join(sourceDir, sub);
+    const dir = resolveSrc(sub);
     if (!safeDir(dir)) continue;
     let entries: string[];
-    try { entries = readdirSync(dir).sort(); } catch { continue; }
+    try { entries = readdirSync(dir).sort().slice(0, MAX_IMPORT_DIR_ENTRIES); } catch { continue; }
     const candidates: Array<{ name: string; filePath: string }> = [];
     for (const entry of entries) {
       const full = join(dir, entry);
@@ -962,29 +2078,37 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
       }
     }
     if (candidates.length > 0) {
-      options.sink.db.exec(`
-        CREATE TABLE IF NOT EXISTS mod_skills (
-          id TEXT PRIMARY KEY,
-          name TEXT NOT NULL UNIQUE,
-          description TEXT NOT NULL,
-          body TEXT NOT NULL,
-          source_path TEXT,
-          updated_at INTEGER NOT NULL
-        );
-      `);
+      ensureSkillsTable();
       const insert = options.sink.db.query(
-        'INSERT OR IGNORE INTO mod_skills (id, name, description, body, source_path, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+        `INSERT OR IGNORE INTO mod_skills
+         (id, name, description, body, source_path, root_dir, source_tier, updated_at, enabled, review_state, triggers_json, tags_json, requires_env_json, requires_cmds_json)
+         VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, '[]', '[]')`,
       );
       for (const c of candidates) {
         try {
-          const raw = readFileSync(c.filePath, 'utf8');
+          const raw = readSafeText(c.filePath);
           const { meta, body } = parseMarkdownFrontmatter(raw);
           const name = meta['name'] || c.name;
           const desc = meta['description'] || body.split('\n')[0]?.slice(0, 140) || `Imported skill ${name}`;
-          const res = insert.run(`v3_skill_${slugify(name)}`, redactLocalText(name), redactLocalText(desc), redactLocalText(body), c.filePath, Date.now());
+          const gov = resolveImportedSkillGovernance(meta);
+          const triggers = parseFrontmatterList(meta['triggers']).map((t) => redactLocalText(t));
+          const tags = parseFrontmatterList(meta['tags']).map((t) => redactLocalText(t));
+          const res = insert.run(
+            `v3_skill_${slugify(name)}`,
+            redactLocalText(name),
+            redactLocalText(desc),
+            redactLocalText(body),
+            c.filePath,
+            gov.sourceTier,
+            Date.now(),
+            gov.enabled,
+            gov.reviewState,
+            JSON.stringify(triggers),
+            JSON.stringify(tags),
+          );
           if (res.changes > 0) skillsImported += 1;
         } catch (err) {
-          warnings.push(`Could not import skill ${c.filePath}: ${err instanceof Error ? err.message : String(err)}`);
+          addWarning(`Could not import skill ${basename(c.filePath)}: ${safeErrorSummary(err)}`);
         }
       }
     }
@@ -995,41 +2119,59 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     options.sink.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_templates (
         id TEXT PRIMARY KEY,
-        name TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'global',
+        project_id TEXT NOT NULL DEFAULT '',
         body TEXT NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        UNIQUE(scope, project_id, name)
       );
     `);
+    const cols = new Set(
+      options.sink.db.query<{ name: string }, []>('PRAGMA table_info(mod_templates)').all().map((c) => c.name),
+    );
+    if (!cols.has('scope')) {
+      options.sink.db.exec("ALTER TABLE mod_templates ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'");
+    }
+    if (!cols.has('project_id')) {
+      options.sink.db.exec("ALTER TABLE mod_templates ADD COLUMN project_id TEXT NOT NULL DEFAULT ''");
+    }
   };
   for (const sub of ['templates', join('shared', 'templates')]) {
-    const dir = join(sourceDir, sub);
+    const dir = resolveSrc(sub);
     if (!safeDir(dir)) continue;
     let entries: string[];
-    try { entries = readdirSync(dir).filter((f) => f.endsWith('.md') || f.endsWith('.txt')).sort(); } catch { continue; }
+    try { entries = readdirSync(dir).filter((f) => f.endsWith('.md') || f.endsWith('.txt')).sort().slice(0, MAX_IMPORT_DIR_ENTRIES); } catch { continue; }
     if (entries.length === 0) continue;
     ensureTemplatesTable();
     const insert = options.sink.db.query(
-      'INSERT OR IGNORE INTO mod_templates (id, name, body, updated_at) VALUES (?, ?, ?, ?)',
+      'INSERT OR IGNORE INTO mod_templates (id, name, scope, project_id, body, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
     );
     for (const entry of entries) {
       const fullTpl = join(dir, entry);
       if (!safeFile(fullTpl)) continue;
       const name = basename(entry, extname(entry));
-      const body = readFileSync(fullTpl, 'utf8').trim();
+      let body: string;
+      try {
+        body = readSafeText(fullTpl).trim();
+      } catch (err) {
+        addWarning(`Could not read template ${join(sub, entry)}: ${safeErrorSummary(err)}`);
+        continue;
+      }
       if (!body) continue;
-      const res = insert.run(`v3_tpl_${slugify(name)}`, redactLocalText(name), redactLocalText(body), Date.now());
+      const res = insert.run(`v3_tpl_${slugify(name)}`, redactLocalText(name), 'global', '', redactLocalText(body), Date.now());
       if (res.changes > 0) templatesImported += 1;
     }
   }
   for (const rel of ['templates.json', join('shared', 'templates.json')]) {
-    const full = join(sourceDir, rel);
+    const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
     try {
-      const list = extractArrayFromJson(JSON.parse(readFileSync(full, 'utf8')), ['templates', 'items']);
+      const list = extractArrayFromJson(JSON.parse(readSafeText(full)), ['templates', 'items']);
       if (list.length > 0) {
         ensureTemplatesTable();
         const insert = options.sink.db.query(
-          'INSERT OR IGNORE INTO mod_templates (id, name, body, updated_at) VALUES (?, ?, ?, ?)',
+          'INSERT OR IGNORE INTO mod_templates (id, name, scope, project_id, body, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
         );
         for (const item of list) {
           if (!item || typeof item !== 'object') continue;
@@ -1038,12 +2180,21 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
           const body = typeof r['body'] === 'string' ? r['body'] : typeof r['content'] === 'string' ? r['content'] : '';
           if (!name || !body.trim()) continue;
           const id = typeof r['id'] === 'string' && r['id'].trim() ? `v3_${r['id'].trim()}` : `v3_tpl_${slugify(name)}`;
-          const res = insert.run(id, redactLocalText(name), redactLocalText(body), Date.now());
+          const rawScope = typeof r['scope'] === 'string' ? r['scope'].trim().toLowerCase() : 'global';
+          const rawProjectId =
+            typeof r['projectId'] === 'string'
+              ? r['projectId'].trim()
+              : typeof r['project_id'] === 'string'
+                ? r['project_id'].trim()
+                : '';
+          const scope = rawScope === 'project' || Boolean(rawProjectId) ? 'project' : 'global';
+          const projectId = scope === 'project' ? (rawProjectId || 'default') : '';
+          const res = insert.run(id, redactLocalText(name), scope, projectId, redactLocalText(body), Date.now());
           if (res.changes > 0) templatesImported += 1;
         }
       }
     } catch (err) {
-      warnings.push(`Could not import ${rel}: ${err instanceof Error ? err.message : String(err)}`);
+      addWarning(`Could not import ${rel}: ${safeErrorSummary(err)}`);
     }
   }
 
@@ -1072,14 +2223,21 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     if (res.changes > 0) bookmarksImported += 1;
   };
   for (const sub of ['bookmarks', join('shared', 'bookmarks')]) {
-    const dir = join(sourceDir, sub);
+    const dir = resolveSrc(sub);
     if (!safeDir(dir)) continue;
     let entries: string[];
-    try { entries = readdirSync(dir).filter((f) => f.endsWith('.txt')).sort(); } catch { continue; }
+    try { entries = readdirSync(dir).filter((f) => f.endsWith('.txt')).sort().slice(0, MAX_IMPORT_DIR_ENTRIES); } catch { continue; }
     for (const entry of entries) {
       const fullBm = join(dir, entry);
       if (!safeFile(fullBm)) continue;
-      const lines = readFileSync(fullBm, 'utf8').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      let rawBm: string;
+      try {
+        rawBm = readSafeText(fullBm);
+      } catch (err) {
+        addWarning(`Could not read bookmark ${join(sub, entry)}: ${safeErrorSummary(err)}`);
+        continue;
+      }
+      const lines = rawBm.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
       const urlLine = lines.find((l) => /^https?:\/\//i.test(l));
       if (!urlLine) continue;
       const title = basename(entry, '.txt');
@@ -1088,10 +2246,10 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     }
   }
   for (const rel of ['bookmarks.json', join('shared', 'bookmarks.json')]) {
-    const full = join(sourceDir, rel);
+    const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
     try {
-      const list = extractArrayFromJson(JSON.parse(readFileSync(full, 'utf8')), ['bookmarks', 'items']);
+      const list = extractArrayFromJson(JSON.parse(readSafeText(full)), ['bookmarks', 'items']);
       for (let idx = 0; idx < list.length; idx += 1) {
         const item = list[idx];
         if (!item || typeof item !== 'object') continue;
@@ -1106,7 +2264,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         insertSafeBookmark(id, url, title, notes, ['v3-import', ...tags]);
       }
     } catch (err) {
-      warnings.push(`Could not import ${rel}: ${err instanceof Error ? err.message : String(err)}`);
+      addWarning(`Could not import ${rel}: ${safeErrorSummary(err)}`);
     }
   }
 
@@ -1117,10 +2275,10 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     join('schedules', 'jobs.json'),
     'jobs.json',
   ]) {
-    const full = join(sourceDir, rel);
+    const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
     try {
-      const list = extractArrayFromJson(JSON.parse(readFileSync(full, 'utf8')), ['jobs', 'schedules', 'items']);
+      const list = extractArrayFromJson(JSON.parse(readSafeText(full)), ['jobs', 'schedules', 'items']);
       if (list.length > 0) {
         options.sink.db.exec(`
           CREATE TABLE IF NOT EXISTS mod_schedules (
@@ -1166,16 +2324,16 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         }
       }
     } catch (err) {
-      warnings.push(`Could not import ${rel}: ${err instanceof Error ? err.message : String(err)}`);
+      addWarning(`Could not import ${rel}: ${safeErrorSummary(err)}`);
     }
   }
 
   // 12. Workflows / Routines (`agent/routines/routines.json`, `daemon/workflows.json`) -> matches live `mod-workflows` schema
   for (const rel of [join('agent', 'routines', 'routines.json'), join('daemon', 'workflows.json'), 'workflows.json']) {
-    const full = join(sourceDir, rel);
+    const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
     try {
-      const list = extractArrayFromJson(JSON.parse(readFileSync(full, 'utf8')), ['routines', 'workflows', 'items']);
+      const list = extractArrayFromJson(JSON.parse(readSafeText(full)), ['routines', 'workflows', 'items']);
       if (list.length > 0) {
         options.sink.db.exec(`
           CREATE TABLE IF NOT EXISTS mod_workflows (
@@ -1229,16 +2387,16 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         }
       }
     } catch (err) {
-      warnings.push(`Could not import ${rel}: ${err instanceof Error ? err.message : String(err)}`);
+      addWarning(`Could not import ${rel}: ${safeErrorSummary(err)}`);
     }
   }
 
   // 13. Occasions (`daemon/occasions-state.json`, `occasions-state.json`, `daemon/occasions.json`)
   for (const rel of [join('daemon', 'occasions-state.json'), 'occasions-state.json', join('daemon', 'occasions.json')]) {
-    const full = join(sourceDir, rel);
+    const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
     try {
-      const list = extractArrayFromJson(JSON.parse(readFileSync(full, 'utf8')), ['occasions', 'items']);
+      const list = extractArrayFromJson(JSON.parse(readSafeText(full)), ['occasions', 'items']);
       if (list.length > 0) {
         options.sink.db.exec(`
           CREATE TABLE IF NOT EXISTS mod_occasions (
@@ -1275,16 +2433,16 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         }
       }
     } catch (err) {
-      warnings.push(`Could not import ${rel}: ${err instanceof Error ? err.message : String(err)}`);
+      addWarning(`Could not import ${rel}: ${safeErrorSummary(err)}`);
     }
   }
 
   // 14. Watchers (`shared/watchers.json`, `daemon/watchers.json`, `watchers.json`) -> matches live `mod-watchers` schema
   for (const rel of [join('shared', 'watchers.json'), join('daemon', 'watchers.json'), 'watchers.json']) {
-    const full = join(sourceDir, rel);
+    const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
     try {
-      const list = extractArrayFromJson(JSON.parse(readFileSync(full, 'utf8')), ['watchers', 'items']);
+      const list = extractArrayFromJson(JSON.parse(readSafeText(full)), ['watchers', 'items']);
       if (list.length > 0) {
         options.sink.db.exec(`
           CREATE TABLE IF NOT EXISTS mod_watchers (
@@ -1304,22 +2462,67 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
           if (!item || typeof item !== 'object') continue;
           const r = item as Record<string, unknown>;
           const rawTarget = typeof r['path'] === 'string' ? r['path'].trim() : typeof r['targetPath'] === 'string' ? r['targetPath'].trim() : '';
-          if (!rawTarget) continue;
-          const workspaceRoot = typeof r['workspaceRoot'] === 'string' && r['workspaceRoot'].trim()
+          if (!rawTarget || rawTarget.includes('\0')) continue;
+          const explicitWsRoot = typeof r['workspaceRoot'] === 'string' && r['workspaceRoot'].trim()
             ? r['workspaceRoot'].trim()
-            : isAbsolute(rawTarget)
-              ? dirname(rawTarget)
-              : sourceDir;
-          const relFromWs = isAbsolute(rawTarget) ? relative(workspaceRoot, rawTarget) : undefined;
-          const escapesWs =
-            relFromWs === undefined
-            || relFromWs === '..'
-            || relFromWs.startsWith(`..${sep}`)
-            || relFromWs.startsWith('../')
-            || isAbsolute(relFromWs);
-          const relTarget = !escapesWs
-            ? relFromWs || basename(rawTarget)
-            : rawTarget;
+            : undefined;
+          let candidateWsRoot = explicitWsRoot;
+          if (!candidateWsRoot) {
+            if (isAbsolute(rawTarget)) {
+              // Prefer the longest matching registered project root containing `rawTarget`.
+              // NEVER fall back to `dirname(absTarget)` (prevents admitting `$HOME`, `~/.ssh`, `~/.aws`, or `tmpdir()`).
+              const absTarget = resolve(rawTarget);
+              let bestMatch = '';
+              for (const projPath of existingByPath.keys()) {
+                const absProj = resolve(projPath);
+                const relFromProj = relative(absProj, absTarget);
+                if (
+                  relFromProj
+                  && relFromProj !== '..'
+                  && !relFromProj.startsWith(`..${sep}`)
+                  && !relFromProj.startsWith('../')
+                  && !isAbsolute(relFromProj)
+                  && absProj.length > bestMatch.length
+                ) {
+                  bestMatch = absProj;
+                }
+              }
+              if (!bestMatch) {
+                warnings.push(`Skipped watcher "${rawTarget}" in ${rel}: missing workspaceRoot and outside registered projects`);
+                continue;
+              }
+              candidateWsRoot = bestMatch;
+            } else {
+              // Relative watcher target without workspaceRoot: only bind to an imported/registered project
+              const firstKnownProject = existingByPath.keys().next().value;
+              if (!firstKnownProject) {
+                warnings.push(`Skipped watcher "${rawTarget}" in ${rel}: missing workspaceRoot`);
+                continue;
+              }
+              candidateWsRoot = firstKnownProject;
+            }
+          }
+          let safeWsRoot: string;
+          let safeTarget: string;
+          try {
+            safeWsRoot = validateImportedWorkspaceRoot(candidateWsRoot, sourceDir, sourceDirReal, 'watcher workspaceRoot');
+            safeTarget = assertWithinWorkspace(safeWsRoot, rawTarget);
+          } catch (err) {
+            addWarning(`Rejected unsafe watcher path "${rawTarget}" in ${rel}: ${safeErrorSummary(err)}`);
+            continue;
+          }
+          const relTarget = relative(safeWsRoot, safeTarget);
+          if (
+            !relTarget
+            || relTarget === '.'
+            || relTarget === '..'
+            || relTarget.startsWith(`..${sep}`)
+            || relTarget.startsWith('../')
+            || isAbsolute(relTarget)
+          ) {
+            warnings.push(`Rejected escaping watcher path "${rawTarget}" outside workspace "${safeWsRoot}" in ${rel}`);
+            continue;
+          }
           const label = typeof r['label'] === 'string' && r['label'].trim()
             ? r['label'].trim()
             : typeof r['name'] === 'string' && r['name'].trim()
@@ -1327,22 +2530,22 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
               : `Watch ${basename(relTarget)}`;
           const id = typeof r['id'] === 'string' && r['id'].trim()
             ? `v3_${r['id'].trim()}`
-            : deterministicId('watch', `${rel}:${idx}:${workspaceRoot}:${relTarget}`);
-          const res = insert.run(id, workspaceRoot, relTarget, redactLocalText(label), null, Date.now());
+            : deterministicId('watch', `${rel}:${idx}:${safeWsRoot}:${relTarget}`);
+          const res = insert.run(id, safeWsRoot, relTarget, redactLocalText(label), null, Date.now());
           if (res.changes > 0) watchersImported += 1;
         }
       }
     } catch (err) {
-      warnings.push(`Could not import ${rel}: ${err instanceof Error ? err.message : String(err)}`);
+      addWarning(`Could not import ${rel}: ${safeErrorSummary(err)}`);
     }
   }
 
   // 15. Notes (`agent/notes/notes.json`, `shared/notes.json`) -> `mod_memories` tagged `["v3-import","note"]`
   for (const rel of [join('agent', 'notes', 'notes.json'), join('shared', 'notes.json')]) {
-    const full = join(sourceDir, rel);
+    const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
     try {
-      const list = extractArrayFromJson(JSON.parse(readFileSync(full, 'utf8')), ['notes', 'items']);
+      const list = extractArrayFromJson(JSON.parse(readSafeText(full)), ['notes', 'items']);
       if (list.length > 0) {
         ensureMemoryTable();
         const insert = options.sink.db.query(
@@ -1363,7 +2566,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         }
       }
     } catch (err) {
-      warnings.push(`Could not import ${rel}: ${err instanceof Error ? err.message : String(err)}`);
+      addWarning(`Could not import ${rel}: ${safeErrorSummary(err)}`);
     }
   }
 
@@ -1374,10 +2577,10 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     join('shared', 'channels.json'),
     'channels.json',
   ]) {
-    const full = join(sourceDir, rel);
+    const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
     try {
-      const list = extractArrayFromJson(JSON.parse(readFileSync(full, 'utf8')), ['bindings', 'channels', 'profiles', 'items']);
+      const list = extractArrayFromJson(JSON.parse(readSafeText(full)), ['bindings', 'channels', 'profiles', 'items']);
       if (list.length > 0) {
         options.sink.db.exec(`
           CREATE TABLE IF NOT EXISTS mod_channel_profiles (
@@ -1437,7 +2640,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         }
       }
     } catch (err) {
-      warnings.push(`Could not import ${rel}: ${err instanceof Error ? err.message : String(err)}`);
+      addWarning(`Could not import ${rel}: ${safeErrorSummary(err)}`);
     }
   }
 
@@ -1461,6 +2664,6 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     watchersImported,
     channelsImported,
     ownerProfileImported,
-    warnings,
+    warnings: warnings.map((w) => redactLocalText(w)),
   };
 }

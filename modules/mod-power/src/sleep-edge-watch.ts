@@ -14,6 +14,7 @@ import {
   readStdoutLinesBounded,
   stopPowerChildGracefully,
   trackSleepWatcher,
+  untrackSleepWatcher,
   type PowerChildHandle,
 } from './child-hygiene.ts';
 import type {
@@ -57,7 +58,7 @@ export interface WatchSleepEdgeInput {
  * Supervise a long-lived OS sleep-edge watcher child process with bounded line
  * reading, bounded restart backoff, and clean graceful teardown.
  */
-export function watchSleepEdge(input: WatchSleepEdgeInput): () => void {
+export function watchSleepEdge(input: WatchSleepEdgeInput): () => Promise<void> {
   const maxRestarts =
     input.maxRestarts !== undefined && Number.isFinite(input.maxRestarts) && input.maxRestarts >= 0
       ? Math.floor(input.maxRestarts)
@@ -76,10 +77,10 @@ export function watchSleepEdge(input: WatchSleepEdgeInput): () => void {
   const clearTimer = input.timers?.clearTimeout ?? clearTimeout;
 
   let stopped = false;
+  let stopPromise: Promise<void> | null = null;
   let notifiedOff = false;
   let restarts = 0;
   let activeChild: PowerChildHandle | null = null;
-  let untrackChild: (() => void) | null = null;
   let cancelReader: (() => void) | null = null;
   let restartTimer: ReturnType<typeof setTimeout> | null = null;
   let healthyUptimeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -108,18 +109,22 @@ export function watchSleepEdge(input: WatchSleepEdgeInput): () => void {
     }
   };
 
-  const cleanupCurrent = (graceful: boolean): void => {
+  const cleanupCurrent = (graceful: boolean): Promise<void> => {
     clearHealthyUptimeTimer();
     cancelReader?.();
     cancelReader = null;
     const child = activeChild;
     activeChild = null;
-    const untrack = untrackChild;
-    untrackChild = null;
-    untrack?.();
-    if (graceful && child) {
-      void stopPowerChildGracefully(child).catch(() => undefined);
+    if (!child) return Promise.resolve();
+    if (!graceful) {
+      untrackSleepWatcher(child);
+      return Promise.resolve();
     }
+    return stopPowerChildGracefully(child)
+      .catch(() => undefined)
+      .finally(() => {
+        untrackSleepWatcher(child);
+      });
   };
 
   const start = (): void => {
@@ -138,17 +143,20 @@ export function watchSleepEdge(input: WatchSleepEdgeInput): () => void {
     }
 
     if (stopped) {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // already exited
-      }
-      void stopPowerChildGracefully(child).catch(() => undefined);
+      trackSleepWatcher(child);
+      const teardown = stopPowerChildGracefully(child)
+        .catch(() => undefined)
+        .finally(() => {
+          untrackSleepWatcher(child);
+        });
+      stopPromise = stopPromise
+        ? Promise.all([stopPromise, teardown]).then(() => undefined)
+        : teardown;
       return;
     }
 
     activeChild = child;
-    untrackChild = trackSleepWatcher(child);
+    trackSleepWatcher(child);
 
     let handleLine: (line: string) => void;
     try {
@@ -178,7 +186,7 @@ export function watchSleepEdge(input: WatchSleepEdgeInput): () => void {
         clearTimer(timer);
       }
     } catch {
-      cleanupCurrent(true);
+      void cleanupCurrent(true);
       if (!stopped) {
         notifyOff(
           `GoodVibes cannot start ${input.label} to watch for system sleep; falling back to clock-jump wake detection.`,
@@ -190,7 +198,7 @@ export function watchSleepEdge(input: WatchSleepEdgeInput): () => void {
     void child.exited.then(
       () => {
         if (stopped || activeChild !== child) return;
-        cleanupCurrent(false);
+        void cleanupCurrent(false);
         if (restarts >= maxRestarts) {
           notifyOff(
             `GoodVibes stopped watching OS sleep transitions after ${input.label} exited repeatedly; falling back to clock-jump wake detection.`,
@@ -227,7 +235,7 @@ export function watchSleepEdge(input: WatchSleepEdgeInput): () => void {
       },
       () => {
         if (stopped || activeChild !== child) return;
-        cleanupCurrent(false);
+        void cleanupCurrent(false);
         notifyOff(
           `GoodVibes lost the ${input.label} sleep-edge watcher; falling back to clock-jump wake detection.`,
         );
@@ -237,11 +245,12 @@ export function watchSleepEdge(input: WatchSleepEdgeInput): () => void {
 
   start();
 
-  return () => {
-    if (stopped) return;
+  return (): Promise<void> => {
+    if (stopPromise) return stopPromise;
     stopped = true;
     clearRestartTimer();
-    cleanupCurrent(true);
+    stopPromise = cleanupCurrent(true);
+    return stopPromise;
   };
 }
 
@@ -408,7 +417,8 @@ export class SleepEdgeCoordinator {
   private readonly debounceMs: number;
   private readonly now: () => number;
 
-  private unsubscribeOs: (() => void) | null = null;
+  private unsubscribeOs: (() => void | Promise<void>) | null = null;
+  private pendingOsStop: Promise<void> | null = null;
   private clockDetector: ClockJumpSleepDetector | null = null;
   private osWatcherOffNote: string | null = null;
   private lastSleepAt: number | null = null;
@@ -436,6 +446,23 @@ export class SleepEdgeCoordinator {
     this.now = options.now ?? Date.now;
   }
 
+  private chainOsStop(unsub?: (() => void | Promise<void>) | null): Promise<void> | null {
+    const prevPending = this.pendingOsStop;
+    if (!prevPending && !unsub) return null;
+    if (!unsub) return prevPending;
+    const combined = Promise.all([
+      prevPending ?? Promise.resolve(),
+      Promise.resolve().then(() => unsub()).catch(() => undefined),
+    ]).then(() => undefined);
+    this.pendingOsStop = combined;
+    void combined.finally(() => {
+      if (this.pendingOsStop === combined) {
+        this.pendingOsStop = null;
+      }
+    });
+    return combined;
+  }
+
   private emitStatusChange(): void {
     try {
       this.options.onStatusChange?.();
@@ -451,7 +478,7 @@ export class SleepEdgeCoordinator {
     this.started = true;
     this.osWatcherOffNote = null;
 
-    let localUnsubOs: (() => void) | null = null;
+    let localUnsubOs: (() => void | Promise<void>) | null = null;
     try {
       if (this.options.seam?.onPrepareForSleep) {
         let off = false;
@@ -482,11 +509,7 @@ export class SleepEdgeCoordinator {
           },
         );
         if (!this.started || this.startGen !== gen) {
-          try {
-            unsub();
-          } catch {
-            // Isolate cleanup of superseded OS watcher
-          }
+          this.chainOsStop(unsub);
           return;
         }
         if (!off) {
@@ -528,7 +551,7 @@ export class SleepEdgeCoordinator {
         const detectorToClean = this.clockDetector;
         this.clockDetector = null;
         if (unsubToClean) {
-          try { unsubToClean(); } catch { /* isolate */ }
+          this.chainOsStop(unsubToClean);
         }
         if (detectorToClean) {
           try { detectorToClean.stop(); } catch { /* isolate */ }
@@ -542,9 +565,14 @@ export class SleepEdgeCoordinator {
     }
   }
 
-  /** Stop OS watcher and clock-jump detector cleanly. Idempotent. */
-  stop(): void {
-    if (!this.started) return;
+  /** Stop OS watcher and clock-jump detector cleanly and await child teardown. Idempotent. */
+  async stop(): Promise<void> {
+    if (!this.started) {
+      while (!this.started && this.pendingOsStop) {
+        await this.pendingOsStop;
+      }
+      return;
+    }
     this.started = false;
     this.startGen += 1;
     const unsubOs = this.unsubscribeOs;
@@ -552,18 +580,21 @@ export class SleepEdgeCoordinator {
     const detector = this.clockDetector;
     this.clockDetector = null;
 
-    if (unsubOs) {
-      try {
-        unsubOs();
-      } catch {
-        // Isolate OS watcher unsubscribe failures so clock detector still stops
-      }
-    }
+    const osStopPromise = this.chainOsStop(unsubOs);
     if (detector) {
       try {
         detector.stop();
       } catch {
         // Isolate clock-jump detector stop failures
+      }
+    }
+    if (osStopPromise) {
+      try {
+        await osStopPromise;
+      } finally {
+        if (this.pendingOsStop === osStopPromise) {
+          this.pendingOsStop = null;
+        }
       }
     }
     this.emitStatusChange();

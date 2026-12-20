@@ -1,17 +1,22 @@
 import { randomUUID } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, type PreviewTargetRecord, type SessionEvent } from '@goodvibes/contracts';
-import { assertSafeServiceBaseUrl, runContained } from '@goodvibes/sandbox';
+import {
+  assertSafeServiceBaseUrl,
+  ensurePrivateSafeTmpCwd,
+  resolveSafeServiceDestination,
+  runContained,
+  type DnsLookupFn,
+} from '@goodvibes/sandbox';
 
-const LOOPBACK_OR_WILDCARD_HEX = new Set([
+const LOOPBACK_OR_WILDCARD_IPV4_HEX = new Set([
   // IPv4: 127.0.0.1 (LE & BE), 0.0.0.0
   '0100007F',
   '7F000001',
   '00000000',
-  // IPv6: ::1 (LE & BE), ::
-  '00000000000000000000000001000000',
-  '00000000000000000000000000000001',
+  // IPv6 wildcard :: (dual-stack reachable on IPv4/IPv6)
   '00000000000000000000000000000000',
   // IPv4-mapped IPv6: ::ffff:127.0.0.1 (LE & BE) and ::ffff:0.0.0.0
   '0000000000000000FFFF00000100007F',
@@ -20,13 +25,35 @@ const LOOPBACK_OR_WILDCARD_HEX = new Set([
   '00000000000000000000FFFF00000000',
 ]);
 
+const LOOPBACK_IPV6_ONLY_HEX = new Set([
+  // IPv6: ::1 (LE & BE)
+  '00000000000000000000000001000000',
+  '00000000000000000000000000000001',
+]);
+
+export interface DetectedListener {
+  readonly port: number;
+  readonly host: '127.0.0.1' | '[::1]';
+}
+
+function normalizePreviewLoopbackHost(rawHostname: string): string | null {
+  const bare = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (bare === 'localhost') return 'localhost';
+  if (bare === '::1' || bare === '0:0:0:0:0:0:0:1') return '[::1]';
+  if (/^127\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/.test(bare)) {
+    return bare;
+  }
+  const mapped = /^::ffff:(127\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))$/.exec(bare);
+  if (mapped?.[1]) return mapped[1];
+  return null;
+}
+
 /**
- * Parse Linux `/proc/net/tcp` (and `/proc/net/tcp6`) LISTEN sockets on loopback
- * (including dual-stack IPv4-mapped IPv6 `::ffff:127.0.0.1`) so GoodVibes can detect
- * active local dev servers without shelling out.
+ * Parse Linux `/proc/net/tcp` (and `/proc/net/tcp6`) LISTEN sockets on loopback,
+ * preserving IPv6-only `[::1]` vs IPv4-reachable `127.0.0.1` host selection.
  */
-export function parseProcNetTcpListeners(content: string): number[] {
-  const ports = new Set<number>();
+export function parseProcNetTcpListenerDetails(content: string): DetectedListener[] {
+  const byPort = new Map<number, '127.0.0.1' | '[::1]'>();
   const lines = content.split('\n').slice(1);
   for (const line of lines) {
     const cols = line.trim().split(/\s+/);
@@ -38,27 +65,58 @@ export function parseProcNetTcpListeners(content: string): number[] {
     if (colon === -1) continue;
     const ipHex = localAddr.slice(0, colon).toUpperCase();
     const portHex = localAddr.slice(colon + 1);
-    if (!LOOPBACK_OR_WILDCARD_HEX.has(ipHex)) {
+    const isV4 = LOOPBACK_OR_WILDCARD_IPV4_HEX.has(ipHex);
+    const isV6Only = LOOPBACK_IPV6_ONLY_HEX.has(ipHex);
+    if (!isV4 && !isV6Only) {
       continue;
     }
+    if (!/^[0-9A-Fa-f]{1,4}$/.test(portHex)) continue;
     const port = Number.parseInt(portHex, 16);
-    if (port >= 1024 && port <= 65535) ports.add(port);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) continue;
+    const existing = byPort.get(port);
+    if (isV4 || existing === undefined) {
+      byPort.set(port, isV4 ? '127.0.0.1' : '[::1]');
+    }
   }
-  return [...ports].sort((a, b) => a - b);
+  return [...byPort.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([port, host]) => ({ port, host }));
+}
+
+/**
+ * Parse Linux `/proc/net/tcp` (and `/proc/net/tcp6`) LISTEN sockets on loopback
+ * (including dual-stack IPv4-mapped IPv6 `::ffff:127.0.0.1`) so GoodVibes can detect
+ * active local dev servers without shelling out.
+ */
+export function parseProcNetTcpListeners(content: string): number[] {
+  return parseProcNetTcpListenerDetails(content).map((d) => d.port);
+}
+
+/** Parse macOS/BSD `lsof -iTCP -sTCP:LISTEN -P -n` or Windows `netstat -ano` output for local LISTEN sockets with address family. */
+export function parseCrossPlatformListenerDetails(output: string): DetectedListener[] {
+  const byPort = new Map<number, '127.0.0.1' | '[::1]'>();
+  for (const line of output.split(/\r?\n/)) {
+    if (!/\bLISTEN(?:ING)?\b/i.test(line)) continue;
+    const matches = line.matchAll(/(?:^|\s)(127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]|\[::ffff:127\.0\.0\.1\]|::ffff:127\.0\.0\.1|\*|localhost):(\d{4,5})\b/gi);
+    for (const m of matches) {
+      const matchedHost = (m[1] ?? '').toLowerCase();
+      const port = Number.parseInt(m[2]!, 10);
+      if (!Number.isInteger(port) || port < 1024 || port > 65535) continue;
+      const isV6Only = matchedHost === '[::1]';
+      const existing = byPort.get(port);
+      if (!isV6Only || existing === undefined) {
+        byPort.set(port, isV6Only ? '[::1]' : '127.0.0.1');
+      }
+    }
+  }
+  return [...byPort.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([port, host]) => ({ port, host }));
 }
 
 /** Parse macOS/BSD `lsof -iTCP -sTCP:LISTEN -P -n` or Windows `netstat -ano` output for local LISTEN ports. */
 export function parseCrossPlatformListeners(output: string): number[] {
-  const ports = new Set<number>();
-  for (const line of output.split(/\r?\n/)) {
-    if (!/\bLISTEN(?:ING)?\b/i.test(line)) continue;
-    const matches = line.matchAll(/(?:127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]|\[::ffff:127\.0\.0\.1\]|::ffff:127\.0\.0\.1|\*|localhost):(\d{4,5})\b/gi);
-    for (const m of matches) {
-      const port = Number.parseInt(m[1]!, 10);
-      if (port >= 1024 && port <= 65535) ports.add(port);
-    }
-  }
-  return [...ports].sort((a, b) => a - b);
+  return parseCrossPlatformListenerDetails(output).map((d) => d.port);
 }
 
 export const COMMON_DEV_PORTS: ReadonlySet<number> = new Set([
@@ -71,6 +129,9 @@ export const COMMON_DEV_PORTS: ReadonlySet<number> = new Set([
 ]);
 
 const DEFAULT_MAX_PREVIEW_TARGETS = 64;
+export const MAX_PREVIEW_URL_LENGTH = 2048;
+export const MAX_PREVIEW_TITLE_LENGTH = 200;
+export const MAX_PREVIEW_PROJECT_ID_LENGTH = 128;
 
 export interface PreviewScanOptions {
   readonly excludePorts?: readonly number[] | undefined;
@@ -83,29 +144,84 @@ export interface PreviewScanOptions {
   readonly procNetSources?: readonly string[] | undefined;
 }
 
+export interface PreviewRegistryOptions {
+  readonly maxTargets?: number | undefined;
+  /** Optional daemon listening port (or getter) that must NEVER be registered or auto-scanned as a preview target. */
+  readonly daemonServedPort?: number | (() => number | undefined) | undefined;
+  /** Optional DNS lookup function passed through to `@goodvibes/sandbox` destination validation. */
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
+}
+
 export class PreviewRegistry {
   private readonly targets = new Map<string, PreviewTargetRecord>();
   private readonly maxTargets: number;
+  private daemonServedPort: number | (() => number | undefined) | undefined;
+  private readonly dnsLookupFn: DnsLookupFn | undefined;
 
   constructor(
     private readonly emitEvent?: (event: SessionEvent) => void,
-    options?: { readonly maxTargets?: number | undefined },
+    options?: PreviewRegistryOptions,
   ) {
     this.maxTargets = Math.max(1, options?.maxTargets ?? DEFAULT_MAX_PREVIEW_TARGETS);
+    this.daemonServedPort = options?.daemonServedPort;
+    this.dnsLookupFn = options?.dnsLookupFn;
   }
 
-  register(input: { readonly projectId?: string | undefined; readonly url: string; readonly port: number; readonly title: string }): PreviewTargetRecord {
-    if (this.targets.size >= this.maxTargets) {
-      throw new Error(`Maximum preview targets (${this.maxTargets}) reached; remove an existing preview first.`);
-    }
+  /** Configure or update the daemon's own served port so self-port previews are blocked. */
+  setDaemonServedPort(port: number | (() => number | undefined) | undefined): void {
+    this.daemonServedPort = port;
+  }
+
+  private resolveDaemonServedPort(): number | undefined {
+    const raw = typeof this.daemonServedPort === 'function' ? this.daemonServedPort() : this.daemonServedPort;
+    return typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 65535 ? raw : undefined;
+  }
+
+  private validateAndNormalizeTarget(input: {
+    readonly projectId?: string | undefined;
+    readonly url: string;
+    readonly port: number;
+    readonly title: string;
+  }): { readonly normalizedUrl: string; readonly normalizedHost: string; readonly port: number; readonly title: string; readonly projectId: string | undefined } {
     if (!Number.isInteger(input.port) || input.port < 1 || input.port > 65535) {
       throw new Error(`Invalid preview port: ${String(input.port)}`);
     }
-    const normalizedUrl = assertSafeServiceBaseUrl(input.url, 'Preview URL', {
+    const trimmedUrl = input.url.trim();
+    if (trimmedUrl.length > MAX_PREVIEW_URL_LENGTH) {
+      throw new Error(`Preview URL exceeds maximum length of ${MAX_PREVIEW_URL_LENGTH} characters`);
+    }
+    const trimmedTitle = input.title.trim();
+    if (!trimmedTitle) {
+      throw new Error('Preview title must not be empty');
+    }
+    if (trimmedTitle.length > MAX_PREVIEW_TITLE_LENGTH) {
+      throw new Error(`Preview title exceeds maximum length of ${MAX_PREVIEW_TITLE_LENGTH} characters`);
+    }
+    let normalizedProjectId: string | undefined;
+    if (input.projectId !== undefined) {
+      const trimmedProjectId = input.projectId.trim();
+      if (!trimmedProjectId) {
+        throw new Error('Preview projectId must not be empty');
+      }
+      if (trimmedProjectId.length > MAX_PREVIEW_PROJECT_ID_LENGTH) {
+        throw new Error(`Preview projectId exceeds maximum length of ${MAX_PREVIEW_PROJECT_ID_LENGTH} characters`);
+      }
+      normalizedProjectId = trimmedProjectId;
+    }
+    const normalizedUrl = assertSafeServiceBaseUrl(trimmedUrl, 'Preview URL', {
       allowQuery: true,
       preserveTrailingSlash: true,
     });
+    if (normalizedUrl.length > MAX_PREVIEW_URL_LENGTH) {
+      throw new Error(`Preview URL exceeds maximum length of ${MAX_PREVIEW_URL_LENGTH} characters`);
+    }
     const parsed = new URL(normalizedUrl);
+    const normalizedHost = normalizePreviewLoopbackHost(parsed.hostname);
+    if (!normalizedHost) {
+      throw new Error(
+        `Preview URL must target a local loopback host (localhost, 127.0.0.1, or [::1]); got "${parsed.hostname}"`,
+      );
+    }
     const effectivePort = parsed.port
       ? Number.parseInt(parsed.port, 10)
       : parsed.protocol === 'https:'
@@ -114,13 +230,61 @@ export class PreviewRegistry {
     if (effectivePort !== input.port) {
       throw new Error(`Preview URL port (${effectivePort}) does not match declared port (${input.port})`);
     }
+    const servedPort = this.resolveDaemonServedPort();
+    if (servedPort !== undefined && effectivePort === servedPort) {
+      throw new Error(`Preview URL cannot target the GoodVibes daemon's own port (${servedPort})`);
+    }
+    return { normalizedUrl, normalizedHost, port: effectivePort, title: trimmedTitle, projectId: normalizedProjectId };
+  }
+
+  private findTargetByHostPort(normalizedHost: string, port: number): PreviewTargetRecord | undefined {
+    for (const existing of this.targets.values()) {
+      if (existing.port !== port) continue;
+      try {
+        const existingHost = normalizePreviewLoopbackHost(new URL(existing.url).hostname);
+        if (existingHost === normalizedHost) return existing;
+      } catch {
+        // ignore malformed legacy entry
+      }
+    }
+    return undefined;
+  }
+
+  private upsertValidatedTarget(
+    validated: {
+      readonly normalizedUrl: string;
+      readonly normalizedHost: string;
+      readonly port: number;
+      readonly title: string;
+      readonly projectId: string | undefined;
+    },
+  ): PreviewTargetRecord {
+    const existing = this.findTargetByHostPort(validated.normalizedHost, validated.port);
+    if (existing) {
+      const updated: PreviewTargetRecord = {
+        ...existing,
+        projectId: validated.projectId ?? existing.projectId,
+        url: validated.normalizedUrl,
+        port: validated.port,
+        title: validated.title,
+        alive: true,
+        detectedAt: Date.now(),
+      };
+      this.targets.set(existing.id, updated);
+      this.emitEvent?.({ type: 'preview.updated', targets: this.list() });
+      return updated;
+    }
+
+    if (this.targets.size >= this.maxTargets) {
+      throw new Error(`Maximum preview targets (${this.maxTargets}) reached; remove an existing preview first.`);
+    }
     const id = `prev_${randomUUID().slice(0, 8)}`;
     const record: PreviewTargetRecord = {
       id,
-      projectId: input.projectId ?? 'default',
-      url: normalizedUrl,
-      port: input.port,
-      title: input.title,
+      projectId: validated.projectId ?? 'default',
+      url: validated.normalizedUrl,
+      port: validated.port,
+      title: validated.title,
       alive: true,
       detectedAt: Date.now(),
     };
@@ -129,40 +293,113 @@ export class PreviewRegistry {
     return record;
   }
 
-  remove(id: string): void {
-    this.targets.delete(id);
-    this.emitEvent?.({ type: 'preview.updated', targets: this.list() });
+  register(input: { readonly projectId?: string | undefined; readonly url: string; readonly port: number; readonly title: string }): PreviewTargetRecord {
+    const validated = this.validateAndNormalizeTarget(input);
+    return this.upsertValidatedTarget(validated);
+  }
+
+  /**
+   * Async registration path that additionally runs `@goodvibes/sandbox`'s DNS-resolved
+   * destination check (`resolveSafeServiceDestination`) and verifies every resolved IP is loopback.
+   */
+  async registerResolved(input: {
+    readonly projectId?: string | undefined;
+    readonly url: string;
+    readonly port: number;
+    readonly title: string;
+  }): Promise<PreviewTargetRecord> {
+    const validated = this.validateAndNormalizeTarget(input);
+    const resolved = await resolveSafeServiceDestination(validated.normalizedUrl, 'Preview URL', {
+      allowQuery: true,
+      preserveTrailingSlash: true,
+      ...(this.dnsLookupFn ? { dnsLookupFn: this.dnsLookupFn } : {}),
+    });
+    const addressesToVerify: string[] = [...resolved.addresses];
+    if (validated.normalizedHost === 'localhost') {
+      const lookupFn = this.dnsLookupFn ?? ((h: string) => dnsLookup(h, { all: true }));
+      let records: ReadonlyArray<{ readonly address: string }>;
+      try {
+        records = await lookupFn('localhost');
+      } catch (err) {
+        throw new Error(
+          `DNS resolution failed for Preview URL host "localhost": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (records.length === 0) {
+        throw new Error('Blocked Preview URL host "localhost": DNS resolution returned no addresses');
+      }
+      for (const rec of records) {
+        addressesToVerify.push(rec.address);
+      }
+    }
+    for (const addr of addressesToVerify) {
+      if (!normalizePreviewLoopbackHost(addr)) {
+        throw new Error(`Preview URL resolved to non-loopback address "${addr}"`);
+      }
+    }
+    return this.upsertValidatedTarget(validated);
+  }
+
+  remove(id: string): boolean {
+    const existed = this.targets.delete(id);
+    if (existed) {
+      this.emitEvent?.({ type: 'preview.updated', targets: this.list() });
+    }
+    return existed;
   }
 
   list(): PreviewTargetRecord[] {
     return [...this.targets.values()];
   }
 
-  private applyDetectedPorts(detectedPorts: Set<number>, projectId: string): PreviewTargetRecord[] {
+  private applyDetectedPorts(detected: ReadonlyMap<number, '127.0.0.1' | '[::1]'>, projectId: string): PreviewTargetRecord[] {
+    let changed = false;
     // Remove stale auto-detected ports that stopped listening
     for (const [id, target] of this.targets.entries()) {
-      if (id.startsWith('prev_port_') && !detectedPorts.has(target.port)) {
+      if (id.startsWith('prev_port_') && !detected.has(target.port)) {
         this.targets.delete(id);
+        changed = true;
       }
     }
     const existingByPort = new Map([...this.targets.values()].map((t) => [t.port, t]));
-    for (const port of detectedPorts) {
-      if (!existingByPort.has(port) && this.targets.size < this.maxTargets) {
+    for (const [port, host] of detected.entries()) {
+      const existing = existingByPort.get(port);
+      const nextUrl = `http://${host}:${port}`;
+      if (!existing && this.targets.size < this.maxTargets) {
         const record: PreviewTargetRecord = {
           id: `prev_port_${port}`,
           projectId,
-          url: `http://127.0.0.1:${port}`,
+          url: nextUrl,
           port,
           title: `Local dev server :${port}`,
           alive: true,
           detectedAt: Date.now(),
         };
         this.targets.set(record.id, record);
+        changed = true;
+      } else if (existing && existing.id.startsWith('prev_port_') && existing.url !== nextUrl) {
+        this.targets.set(existing.id, {
+          ...existing,
+          url: nextUrl,
+          detectedAt: Date.now(),
+        });
+        changed = true;
       }
     }
     const list = this.list();
-    this.emitEvent?.({ type: 'preview.updated', targets: list });
+    if (changed) {
+      this.emitEvent?.({ type: 'preview.updated', targets: list });
+    }
     return list;
+  }
+
+  private buildEffectiveExcludeSet(excludePorts: readonly number[]): Set<number> {
+    const exclude = new Set(excludePorts);
+    const servedPort = this.resolveDaemonServedPort();
+    if (servedPort !== undefined) {
+      exclude.add(servedPort);
+    }
+    return exclude;
   }
 
   private isAcceptedDevPort(port: number, exclude: ReadonlySet<number>, options?: PreviewScanOptions): boolean {
@@ -174,33 +411,54 @@ export class PreviewRegistry {
     return COMMON_DEV_PORTS.has(port);
   }
 
+  private mergeDetectedListener(
+    detected: Map<number, '127.0.0.1' | '[::1]'>,
+    listener: DetectedListener,
+    exclude: ReadonlySet<number>,
+    scanOpts: PreviewScanOptions,
+  ): void {
+    if (!this.isAcceptedDevPort(listener.port, exclude, scanOpts)) return;
+    const existing = detected.get(listener.port);
+    if (listener.host === '127.0.0.1' || existing === undefined) {
+      detected.set(listener.port, listener.host);
+    }
+  }
+
   scanLocalDevPorts(
     excludePorts: readonly number[] = [],
     projectId = 'default',
     options?: Omit<PreviewScanOptions, 'excludePorts' | 'projectId'>,
   ): PreviewTargetRecord[] {
-    const exclude = new Set(excludePorts);
-    const detectedPorts = new Set<number>();
-    const scanOpts: PreviewScanOptions = { ...options, excludePorts, projectId };
+    const normalizedProjectId = projectId.trim().slice(0, MAX_PREVIEW_PROJECT_ID_LENGTH) || 'default';
+    const exclude = this.buildEffectiveExcludeSet(excludePorts);
+    const detected = new Map<number, '127.0.0.1' | '[::1]'>();
+    const scanOpts: PreviewScanOptions = { ...options, excludePorts, projectId: normalizedProjectId };
     if (options?.procNetSources) {
       for (const content of options.procNetSources) {
-        for (const p of parseProcNetTcpListeners(content)) {
-          if (this.isAcceptedDevPort(p, exclude, scanOpts)) detectedPorts.add(p);
+        for (const listener of parseProcNetTcpListenerDetails(content)) {
+          this.mergeDetectedListener(detected, listener, exclude, scanOpts);
         }
       }
     } else {
+      let readableSources = 0;
+      let hadReadFailure = false;
       for (const file of ['/proc/net/tcp', '/proc/net/tcp6']) {
         if (!existsSync(file)) continue;
         try {
-          for (const p of parseProcNetTcpListeners(readFileSync(file, 'utf8'))) {
-            if (this.isAcceptedDevPort(p, exclude, scanOpts)) detectedPorts.add(p);
+          const content = readFileSync(file, 'utf8');
+          readableSources += 1;
+          for (const listener of parseProcNetTcpListenerDetails(content)) {
+            this.mergeDetectedListener(detected, listener, exclude, scanOpts);
           }
         } catch {
-          // ignore unreadable procfs
+          hadReadFailure = true;
         }
       }
+      if (hadReadFailure || readableSources === 0) {
+        return this.list();
+      }
     }
-    return this.applyDetectedPorts(detectedPorts, projectId);
+    return this.applyDetectedPorts(detected, normalizedProjectId);
   }
 
   async scanLocalDevPortsAsync(
@@ -208,26 +466,32 @@ export class PreviewRegistry {
     projectId = 'default',
     options?: Omit<PreviewScanOptions, 'excludePorts' | 'projectId'>,
   ): Promise<PreviewTargetRecord[]> {
+    const normalizedProjectId = projectId.trim().slice(0, MAX_PREVIEW_PROJECT_ID_LENGTH) || 'default';
     if (options?.procNetSources || (process.platform === 'linux' && existsSync('/proc/net/tcp'))) {
-      return this.scanLocalDevPorts(excludePorts, projectId, options);
+      return this.scanLocalDevPorts(excludePorts, normalizedProjectId, options);
     }
-    const exclude = new Set(excludePorts);
-    const detectedPorts = new Set<number>();
-    const scanOpts: PreviewScanOptions = { ...options, excludePorts, projectId };
+    const exclude = this.buildEffectiveExcludeSet(excludePorts);
+    const detected = new Map<number, '127.0.0.1' | '[::1]'>();
+    const scanOpts: PreviewScanOptions = { ...options, excludePorts, projectId: normalizedProjectId };
     try {
       const cmd = process.platform === 'win32'
         ? ['netstat', '-ano']
         : ['lsof', '-iTCP', '-sTCP:LISTEN', '-P', '-n'];
-      const res = await runContained(cmd, { cwd: process.cwd(), timeoutMs: 4_000, maxOutputBytes: 128 * 1024 });
-      if (res.exitCode === 0) {
-        for (const p of parseCrossPlatformListeners(res.stdout)) {
-          if (this.isAcceptedDevPort(p, exclude, scanOpts)) detectedPorts.add(p);
-        }
+      const res = await runContained(cmd, {
+        cwd: ensurePrivateSafeTmpCwd('goodvibes-preview'),
+        timeoutMs: 4_000,
+        maxOutputBytes: 128 * 1024,
+      });
+      if (res.exitCode !== 0 || res.timedOut || res.aborted || res.truncated) {
+        return this.list();
+      }
+      for (const listener of parseCrossPlatformListenerDetails(res.stdout)) {
+        this.mergeDetectedListener(detected, listener, exclude, scanOpts);
       }
     } catch {
-      // Best-effort cross-platform scan
+      return this.list();
     }
-    return this.applyDetectedPorts(detectedPorts, projectId);
+    return this.applyDetectedPorts(detected, normalizedProjectId);
   }
 }
 
@@ -239,7 +503,7 @@ export function createPreviewModule(registry: PreviewRegistry): GoodVibesModule 
       version: '4.0.0-alpha.1',
       kind: 'core',
       description: 'Detect local dev server ports and manage embedded live preview targets',
-      capabilities: ['preview.list', 'preview.scan', 'preview.register'],
+      capabilities: ['preview.list', 'preview.scan', 'preview.register', 'preview.remove'],
     },
     setup(ctx) {
       ctx.registerRpc({
@@ -251,17 +515,32 @@ export function createPreviewModule(registry: PreviewRegistry): GoodVibesModule 
       });
       ctx.registerRpc({
         method: 'preview.scan',
-        riskClass: 'read',
+        riskClass: 'write',
         description: 'Scan local loopback ports for dev servers',
-        inputSchema: z.object({ excludePorts: z.array(z.number().int()).optional(), projectId: z.string().optional() }).optional(),
+        inputSchema: z.object({
+          excludePorts: z.array(z.number().int().min(1).max(65535)).max(1024).optional(),
+          projectId: z.string().trim().min(1).max(MAX_PREVIEW_PROJECT_ID_LENGTH).optional(),
+        }).optional(),
         handler: async (p) => ({ targets: await registry.scanLocalDevPortsAsync(p?.excludePorts ?? [], p?.projectId) }),
       });
       ctx.registerRpc({
         method: 'preview.register',
         riskClass: 'write',
-        description: 'Register a preview URL target',
-        inputSchema: z.object({ projectId: z.string().optional(), url: z.string().url(), port: z.number().int().positive(), title: z.string().min(1) }),
-        handler: async (p) => registry.register(p),
+        description: 'Register a loopback preview URL target',
+        inputSchema: z.object({
+          projectId: z.string().trim().min(1).max(MAX_PREVIEW_PROJECT_ID_LENGTH).optional(),
+          url: z.string().trim().max(MAX_PREVIEW_URL_LENGTH).url(),
+          port: z.number().int().min(1).max(65535),
+          title: z.string().trim().min(1).max(MAX_PREVIEW_TITLE_LENGTH),
+        }),
+        handler: async (p) => registry.registerResolved(p),
+      });
+      ctx.registerRpc({
+        method: 'preview.remove',
+        riskClass: 'write',
+        description: 'Remove a registered preview target by ID',
+        inputSchema: z.object({ id: z.string().min(1).max(128) }),
+        handler: async (p) => ({ removed: registry.remove(p.id), targets: registry.list() }),
       });
     },
   });

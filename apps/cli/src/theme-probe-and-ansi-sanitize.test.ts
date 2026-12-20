@@ -140,6 +140,7 @@ function makeFakeSshShimHandle(remoteExecResult: { stdout: string; stderr: strin
   return {
     pid: 99999,
     sandboxBackend: 'none',
+    containmentStatus: 'unavailable',
     sandboxedWithBwrap: false,
     wrappedCmd: ['ssh', 'fake'],
     stdin: {
@@ -391,8 +392,8 @@ describe('theme probe and ansi sanitize', () => {
         if (method === 'ssh.exec') {
           return { exitCode: 0, stdout: `remote ${osc8Evil} ${redSgr}`, stderr: `err ${clearScreenEsc}` };
         }
-        if (method === 'auth.deviceFlow.start') {
-          return { userCode: `ABCD\n${clearScreenEsc}1234`, verificationUri: `https://github.com/login/device${osc8Evil}`, expiresInSec: 900 };
+        if (method === 'auth.subscription.start') {
+          return { flowId: 'sub_test123', userCode: `ABCD\n${clearScreenEsc}1234`, verificationUri: `https://github.com/login/device${osc8Evil}`, expiresInSec: 900 };
         }
         return {};
       },
@@ -447,9 +448,10 @@ describe('theme probe and ansi sanitize', () => {
     const subHarness = makeHarnessClient(
       createInitialClientState(),
       async (method) => {
-        if (method === 'auth.deviceFlow.start') {
+        if (method === 'auth.subscription.start') {
           return {
-            deviceCode: `dev-${clearScreenEsc}\nspoof`,
+            flowId: `sub-${clearScreenEsc}\nspoof`,
+            deviceCode: 'SECRET_DEVICE_CODE_MUST_NOT_LEAK',
             userCode: `CODE-${osc8Evil}`,
             verificationUri: `https://auth.example/${clearScreenEsc}\nfake`,
             expiresInSec: 300,

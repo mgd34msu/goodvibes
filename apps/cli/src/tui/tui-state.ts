@@ -1,0 +1,952 @@
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import {
+  autonomyLevelToPermissionMode,
+  permissionModeToAutonomyLevel,
+  type ApprovalRecord,
+  type AutonomyLevel,
+  type PermissionMode,
+  type SessionRecord,
+} from '@goodvibes/contracts';
+import type {
+  ResourceInspectorModalKind,
+  SlashCommandContext,
+  SlashCommandDef,
+  WorkspaceModalKind,
+  WorkspaceModalOptions,
+} from '../commands.ts';
+import type { ParsedPluginPromptEvent } from '../plugin-ui-events.ts';
+import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
+import { sanitizeStyledAnsi, stripAllAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
+import { probeTermCaps } from './cell-grid.ts';
+import { ComposerBuffer, createPasteBurstGuard } from './composer.ts';
+import {
+  renderUserMessageCard,
+  TerminalInputDecoder,
+  TuiCompositor,
+  type CompositorModalState,
+  type CompositorSearchState,
+  type ScreenFrame,
+} from './compositor.ts';
+import { sanitizeImageAlt } from './inline-images.ts';
+import { KeybindingsManager } from './keybindings.ts';
+import type {
+  ChangedFileEntry,
+  ChangesViewScope,
+  CompactionHistoryEntry,
+  DriverModalEntry,
+  ExposureEntry,
+  McpWorkspaceServerEntry,
+  ModelCatalogEntry,
+  ModelCategoryFilter,
+  ModelGroupBy,
+  ModuleModalEntry,
+  NeverRunEntry,
+  OnboardingField,
+  OnboardingTopic,
+  PermissionRuleEntry,
+  PermissionsTab,
+  ProviderFilterTab,
+  ProviderModalEntry,
+  ProviderOAuthModalState,
+  ResourceInspectorItem,
+  SessionModalEntry,
+  SettingsModalEntry,
+  SubscriptionAuthKind,
+} from './modals.ts';
+import type { PickerItem } from './palette.ts';
+import {
+  createBracketedPasteTrackerState,
+  type BracketedPasteTrackerState,
+  type TerminalPalette,
+} from './palette-probe.ts';
+import { renderMarkdownAnsi, StreamingMarkdownRenderer } from './renderer.ts';
+import { BookmarkStore, SelectionManager, type CopyOutcome } from './selection-clipboard.ts';
+import { SyntaxHighlighter } from './syntax-highlighter.ts';
+import { ansiWrap, type TuiThemePalette } from './themes.ts';
+import {
+  WorkTreeFocusController,
+  WorkTreeFoldStore,
+  type LaneEvent,
+  type PaintedWorkTree,
+} from './work-tree.ts';
+
+export const MAX_TRANSCRIPT_LINES = 10_000;
+export const MAX_WORK_TREE_EVENTS = 500;
+export const ESCAPE_DISAMBIGUATION_MS = 25;
+export const ESCAPE_SEQUENCE_CONTINUATION_MS = 1_000;
+export const PASTE_INACTIVITY_TIMEOUT_MS = 10_000;
+
+export type { WorkspaceModalKind } from '../commands.ts';
+
+export type ActiveWorkspaceModal =
+  | {
+      readonly kind: 'context';
+      scrollBack: number;
+    }
+  | {
+      readonly kind: 'compaction';
+      entries: readonly CompactionHistoryEntry[];
+      selectedIndex: number;
+    }
+  | {
+      readonly kind: 'changes';
+      scope: ChangesViewScope;
+      files: ChangedFileEntry[];
+      recentCommits: string[];
+      selectedIndex: number;
+      diffScrollOffset: number;
+      commentMode: boolean;
+      commentDraft: string;
+      commitMode: boolean;
+      commitDraft: string;
+      comments: Array<{ readonly path: string; readonly comment: string }>;
+      statusNotice?: string | undefined;
+    }
+  | {
+      readonly kind: 'bookmarks';
+      query: string;
+      selectedIndex: number;
+    }
+  | {
+      readonly kind: 'mcp';
+      mode: 'browse' | 'form';
+      servers: McpWorkspaceServerEntry[];
+      query: string;
+      selectedIndex: number;
+      confirmRemoveId?: string | undefined;
+      editingId?: string | undefined;
+      formField: 0 | 1 | 2 | 3;
+      form: { name: string; scope: 'project' | 'global'; transport: 'stdio' | 'http' | 'sse'; target: string };
+      statusNotice?: string | undefined;
+    }
+  | {
+      readonly kind: 'model';
+      models: readonly ModelCatalogEntry[];
+      providerNames: Readonly<Record<string, string>>;
+      selectedProvider: string | null;
+      query: string;
+      categoryFilter: ModelCategoryFilter;
+      availableOnly: boolean;
+      groupBy: ModelGroupBy;
+      selectedIndex: number;
+      refreshing: boolean;
+      statusNotice?: string | undefined;
+      fetchedAt?: number | null | undefined;
+      loadTicket: number;
+    }
+  | {
+      readonly kind: 'providers';
+      providers: ProviderModalEntry[];
+      query: string;
+      filter: ProviderFilterTab;
+      selectedIndex: number;
+      mode: 'browse' | 'set-key' | 'oauth-pending';
+      keyDraft: string;
+      codeDraft: string;
+      setKeyTarget?: { readonly id: string; readonly displayName: string; readonly apiKeyEnv?: string | undefined } | undefined;
+      oauthInfo?: ProviderOAuthModalState | undefined;
+      refreshing: boolean;
+      statusNotice?: string | undefined;
+      loadTicket: number;
+    }
+  | {
+      readonly kind: 'drivers';
+      drivers: DriverModalEntry[];
+      selectedIndex: number;
+      statusNotice?: string | undefined;
+    }
+  | {
+      readonly kind: 'permissions';
+      tab: PermissionsTab;
+      rules: PermissionRuleEntry[];
+      neverRun: NeverRunEntry[];
+      exposures: ExposureEntry[];
+      selectedIndex: number;
+      addingNeverRun: boolean;
+      neverRunDraft: string;
+      statusNotice?: string | undefined;
+    }
+  | {
+      readonly kind: 'inspector';
+      readonly resourceKind: ResourceInspectorModalKind;
+      title: string;
+      subtitle?: string | undefined;
+      emptyMessage: string;
+      primaryHint?: string | undefined;
+      deleteHint?: string | undefined;
+      items: ResourceInspectorItem[];
+      query: string;
+      selectedIndex: number;
+      statusNotice?: string | undefined;
+    }
+  | {
+      readonly kind: 'setup';
+      topicIndex: number;
+      selectedIndex: number;
+      fieldsByTopic: Record<OnboardingTopic, OnboardingField[]>;
+      pendingYoloConfirm?: boolean | undefined;
+    }
+  | {
+      readonly kind: 'settings';
+      entries: SettingsModalEntry[];
+      query: string;
+      selectedIndex: number;
+      topicIndex: number;
+      focusRegion: 'topics' | 'rows';
+      statusNotice?: string | undefined;
+      pendingYoloConfirm?: boolean | undefined;
+      providers?: ReadonlyArray<{ readonly id: string; readonly configured: boolean }> | undefined;
+      decisionModelAvailable?: boolean | undefined;
+      mcpServerCount?: number | undefined;
+      modulesEnabled?: number | undefined;
+      modulesTotal?: number | undefined;
+    }
+  | {
+      readonly kind: 'autonomy';
+      selectedIndex: number;
+      confirmingYolo: boolean;
+      decisionModelAvailable?: boolean | undefined;
+      fallbackActive?: boolean | undefined;
+      fallbackReason?: string | undefined;
+    }
+  | {
+      readonly kind: 'theme';
+      themes: readonly TuiThemePalette[];
+      originalThemeId: string;
+      selectedIndex: number;
+    }
+  | {
+      readonly kind: 'sessions';
+      sessions: SessionModalEntry[];
+      query: string;
+      selectedIndex: number;
+    }
+  | {
+      readonly kind: 'modules';
+      modules: ModuleModalEntry[];
+      query: string;
+      selectedIndex: number;
+      statusNotice?: string | undefined;
+    };
+
+export type TranscriptBlock =
+  | { readonly kind: 'lines'; readonly lines: readonly string[]; renderedCount: number; readonly streamSegmentId?: number | undefined }
+  | { readonly kind: 'markdown'; readonly source: string; renderedCount: number; readonly streamSegmentId?: number | undefined };
+
+export interface FullScreenTuiController {
+  readonly getLastFrame: () => ScreenFrame | null;
+  readonly feedInput: (raw: string) => void;
+  readonly openWorkspaceModal: (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions) => Promise<void>;
+  readonly exit: () => void;
+}
+
+export interface PluginSlashCommandEntry {
+  readonly name: string;
+  readonly summary: string;
+  readonly pluginId?: string | undefined;
+}
+
+export interface FullScreenTuiDeps {
+  readonly client: GoodVibesClient;
+  readonly cwd: string;
+  readonly dataDir: string;
+  readonly cliVersion: string;
+  readonly initialSession: SessionRecord;
+  readonly initialAgentPaneOpen: boolean;
+  readonly initialThemeId: string;
+  readonly initialModeOverride: PermissionMode | undefined;
+  readonly initialAutonomyLevel?: AutonomyLevel | undefined;
+  readonly noColor: boolean;
+  readonly quiet: boolean;
+  readonly verbose: boolean;
+  readonly sshActive?: boolean | undefined;
+  readonly toolCount: number;
+  readonly lastSessionId?: string | undefined;
+  readonly initialHistory: readonly string[];
+  readonly commands: readonly SlashCommandDef[];
+  readonly slashMap: ReadonlyMap<string, SlashCommandDef>;
+  readonly initialPluginCommands?: readonly PluginSlashCommandEntry[] | undefined;
+  readonly getEffectiveTheme: (themeId: string, probedMode?: 'light' | 'dark') => TuiThemePalette;
+  readonly executeLine: (
+    line: string,
+    io: {
+      readonly out: (s: string) => void;
+      readonly errOut: (s: string) => void;
+      readonly getSessionId: () => string;
+      readonly setSessionId: (id: string) => void;
+      readonly getThemeId: () => string;
+      readonly getTheme: () => TuiThemePalette;
+      readonly setThemeId: (id: string) => void;
+      readonly getModeOverride: () => PermissionMode | undefined;
+      readonly setModeOverride: (m: PermissionMode | undefined) => void;
+      readonly setAutonomyLevel: (lvl: AutonomyLevel, m?: PermissionMode) => void;
+      readonly getAgentPaneOpen: () => boolean;
+      readonly setAgentPaneOpen: (v: boolean) => void;
+      readonly clearTranscript: () => void;
+      readonly openPalette: () => Promise<void>;
+      readonly openWorkspaceModal: (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions) => Promise<void>;
+      readonly confirmAction: (title: string, detail?: string) => Promise<boolean>;
+      readonly refreshTools?: (() => Promise<void>) | undefined;
+      readonly resetHostState?: (() => void) | undefined;
+      readonly exitTui: () => void;
+    },
+  ) => Promise<void>;
+  readonly initialPrompt?: string | undefined;
+  readonly onSessionChanged?: ((id: string) => void) | undefined;
+  readonly onModeOverrideChanged?: ((mode: PermissionMode | undefined) => void) | undefined;
+  readonly onAutonomyLevelChanged?: ((level: AutonomyLevel | undefined) => void) | undefined;
+  readonly buildCmdContext?: (() => SlashCommandContext) | undefined;
+  /** Optional testable I/O hooks (defaulting to `process.stdout`/`process.stdin`). */
+  readonly writeStdout?: ((ansi: string) => void) | undefined;
+  readonly getSize?: (() => { readonly cols: number; readonly rows: number }) | undefined;
+  readonly subscribeStdin?: ((listener: (chunk: string) => void) => () => void) | undefined;
+  readonly paletteProbeTimeoutMs?: number | undefined;
+  readonly onReadyController?: ((ctrl: FullScreenTuiController) => void) | undefined;
+}
+
+export interface RpcModelCatalogItem {
+  readonly id: string;
+  readonly bareModelName?: string | undefined;
+  readonly provider: string;
+  readonly displayName?: string | undefined;
+  readonly family?: string | undefined;
+  readonly pricingTier?: 'free' | 'paid' | 'subscription' | 'unknown' | undefined;
+  readonly qualityTier?: 'frontier' | 'strong' | 'fast' | 'unknown' | undefined;
+  readonly contextWindow?: number | undefined;
+  readonly maxOutputTokens?: number | undefined;
+  readonly inputPerMTok?: number | undefined;
+  readonly outputPerMTok?: number | undefined;
+  readonly capabilities?: {
+    readonly toolCalling?: boolean | undefined;
+    readonly reasoning?: boolean | undefined;
+    readonly multimodal?: boolean | undefined;
+  } | undefined;
+  readonly source?: 'live' | 'models.dev' | 'cache' | 'builtin' | 'synthetic' | undefined;
+  readonly listedAt?: number | undefined;
+  readonly available: boolean;
+  readonly synthetic?: {
+    readonly canonicalId: string;
+    readonly backendCount: number;
+    readonly configuredBackendCount: number;
+    readonly backends: readonly { readonly id: string; readonly provider: string; readonly available: boolean }[];
+  } | undefined;
+}
+
+export interface RpcModelCatalogResponse {
+  readonly models: readonly RpcModelCatalogItem[];
+  readonly fetchedAt?: number | null | undefined;
+  readonly stale?: boolean | undefined;
+  readonly refreshedProviders?: number | undefined;
+  readonly modelsDevStatus?: string | undefined;
+  readonly sources?: { readonly modelsDev?: number; readonly liveProviders?: number; readonly builtin?: number } | undefined;
+}
+
+export interface ActiveToolInfo {
+  toolName: string;
+  arg: string;
+  label: string;
+  lane: string;
+  startedAt: number;
+  beadIndex: number;
+}
+
+export interface TuiSessionState {
+  readonly deps: FullScreenTuiDeps;
+  readonly client: GoodVibesClient;
+  readonly cwd: string;
+  readonly dataDir: string;
+  readonly commands: readonly SlashCommandDef[];
+  readonly slashMap: ReadonlyMap<string, SlashCommandDef>;
+  pluginCommands: PluginSlashCommandEntry[];
+  readonly writeStdout: (ansi: string) => void;
+  readonly getSize: () => { readonly cols: number; readonly rows: number };
+
+  activeSessionId: string;
+  themeId: string;
+  toolCount: number;
+  activeModeOverride: PermissionMode | undefined;
+  explicitAutonomyOverride: AutonomyLevel | undefined;
+  sawSettingsUpdate: boolean;
+  fleetPaneOpen: boolean;
+  showThinking: boolean;
+  showUsage: boolean;
+  statusMessage: string | undefined;
+  statusClearTimer: ReturnType<typeof setTimeout> | null;
+  escapeFlushTimer: ReturnType<typeof setTimeout> | null;
+  pasteTimeoutTimer: ReturnType<typeof setTimeout> | null;
+  pendingYoloConfirmUntil: number;
+
+  readonly liveHistory: string[];
+  readonly composer: ComposerBuffer;
+  readonly decoder: TerminalInputDecoder;
+  readonly deltaDedup: StreamingDeltaDeduplicator;
+  readonly pasteGuard: ReturnType<typeof createPasteBurstGuard>;
+  readonly syntaxHighlighter: SyntaxHighlighter;
+  readonly selection: SelectionManager;
+  kbSelCursor: { row: number; col: number } | null;
+  readonly bookmarks: BookmarkStore;
+  readonly foldStore: WorkTreeFoldStore;
+  readonly workTreeFocus: WorkTreeFocusController;
+  readonly workTreeEvents: LaneEvent[];
+  workTreeEventSeq: number;
+  readonly childSessionLanes: Map<string, { readonly lane: string; readonly title: string }>;
+  readonly sessionTouchedPaths: Set<string>;
+  cachedWorkTree: PaintedWorkTree;
+  readonly compactionHistory: CompactionHistoryEntry[];
+  readonly keybindings: KeybindingsManager;
+  probedPalette: TerminalPalette | undefined;
+  readonly compositor: TuiCompositor;
+
+  readonly transcriptBlocks: TranscriptBlock[];
+  readonly transcriptLines: string[];
+  thinkingPartialLine: string;
+  turnHadAnyStreamedDelta: boolean;
+  turnActive: boolean;
+  pendingTurnUsage: { readonly inputTokens: number; readonly outputTokens: number; readonly costUsd?: number | undefined } | null;
+  activeStreamSegmentId: number | null;
+  streamSegmentSeq: number;
+  streamedRawMarkdown: string;
+  readonly activeTools: Map<string, ActiveToolInfo>;
+  readonly mdStream: StreamingMarkdownRenderer;
+
+  modal: CompositorModalState | null;
+  activeWorkspaceModal: ActiveWorkspaceModal | null;
+  modalResolve: ((picked: PickerItem | null) => void) | null;
+  search: CompositorSearchState;
+  slashCompletionIndex: number;
+  slashSelectionMoved: boolean;
+  autonomyFallbackActive: boolean;
+  gitDirty: boolean;
+  lastSlashQuery: string;
+  turnStartedAt: number | null;
+  activeToolThrobber: string | undefined;
+  closed: boolean;
+  spinnerInterval: ReturnType<typeof setInterval> | null;
+  subscriptionPollTimer: ReturnType<typeof setInterval> | null;
+  modelCatalogLoadSeq: number;
+  hostGen: number;
+  modalGen: number;
+  sessionSwitchGen: number;
+  changesLoadSeq: number;
+  mcpLoadSeq: number;
+  finishLoop: (() => void) | null;
+  lineChain: Promise<void>;
+  paletteProbeListener: ((chunk: string) => void) | null;
+  paletteProbeRunning: boolean;
+  readonly pasteTrackerState: BracketedPasteTrackerState;
+  readonly resolvingApprovalIds: Set<string>;
+  shownApprovalId: string | undefined;
+  shownApprovalAt: number;
+  pendingApprovalScopeConfirm: {
+    readonly approvalId: string;
+    readonly scope: 'session' | 'workspace';
+    readonly expiresAt: number;
+  } | null;
+  readonly pendingPluginPrompts: ParsedPluginPromptEvent[];
+}
+
+export interface TuiSessionActions {
+  readonly renderNow: () => void;
+  readonly setTransientStatus: (msg: string, ms?: number) => void;
+  readonly syncSpinner: () => void;
+  readonly stopSubscriptionPoll: () => void;
+  readonly cancelSubscriptionAuth: (cancelRemote?: boolean) => void;
+  readonly closeModal: (picked: PickerItem | null) => void;
+  readonly openWorkspaceModal: (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions) => Promise<void>;
+  readonly openShortcutsModal: () => void;
+  readonly openApprovalDetailModal: (approval: ApprovalRecord) => void;
+  readonly applyAutonomyLevel: (nextLvl: AutonomyLevel) => Promise<void>;
+  readonly triggerModelWorkspaceRefresh: (wm: Extract<ActiveWorkspaceModal, { kind: 'model' }>, force: boolean) => void;
+  readonly loadProvidersForModal: () => Promise<ProviderModalEntry[]>;
+  readonly startSubscriptionAuthFlow: (wm: Extract<ActiveWorkspaceModal, { kind: 'providers' }>, subProvider: SubscriptionAuthKind) => void;
+  readonly refreshGitDirty: () => void;
+  readonly refreshAutonomyFallback: () => void;
+  readonly resyncActiveSession: (notice?: string) => void;
+  readonly setThemeId: (id: string) => void;
+  readonly setSessionId: (id: string) => void;
+  readonly executeSlashLine: (line: string) => Promise<void>;
+  readonly runWithSuspendedTty: (fn: () => void) => void;
+  readonly completeComposerToken: () => void;
+  readonly submitPromptText: (rawText: string) => void;
+  readonly submitComposer: () => void;
+  readonly openCommandPalette: () => Promise<void>;
+  readonly openHistorySearch: () => Promise<void>;
+  readonly openBlockActionsModal: () => Promise<void>;
+  readonly openExternalEditorNow: () => void;
+  readonly copyActiveSelection: () => boolean;
+}
+
+/**
+ * Fixed-point VT500 sanitizer preserving non-concealing SGR colors (`\x1b[...m`)
+ * and validated OSC 8 hyperlinks while blocking nested escape smuggling, conceal (`\x1b[8m`),
+ * private CSI (`\x1b[>4;2m`), DCS/PM/SOS/APC, unterminated OSC, C0/C1 controls, and bidi overrides.
+ */
+export function sanitizeTranscriptAnsi(raw: string): string {
+  return sanitizeStyledAnsi(raw);
+}
+
+export function formatCopyReceipt(outcome: CopyOutcome, label: string): string {
+  if (outcome === 'copied') return `Copied ${label} to clipboard`;
+  if (outcome === 'sent') return `Sent ${label} to terminal clipboard (OSC 52)`;
+  return `Clipboard copy failed for ${label} — no clipboard tool or TTY available`;
+}
+
+export function extractTranscriptActionBlocks(
+  blocks: readonly TranscriptBlock[],
+): Array<{ readonly id: string; readonly kind: 'code' | 'prose'; readonly label: string; readonly ext: string; readonly content: string }> {
+  const out: Array<{ readonly id: string; readonly kind: 'code' | 'prose'; readonly label: string; readonly ext: string; readonly content: string }> = [];
+  let seq = 0;
+  for (const blk of blocks) {
+    if (blk.kind !== 'markdown' || !blk.source.trim()) continue;
+    seq += 1;
+    const firstLine = blk.source.trim().split('\n', 1)[0]?.replace(/\s+/g, ' ').slice(0, 60) || `Reply #${seq}`;
+    out.push({ id: `prose:${seq}`, kind: 'prose', label: `Assistant reply #${seq}: ${firstLine}`, ext: 'md', content: blk.source });
+    const fenceRe = /```([A-Za-z0-9_+-]*)\n([\s\S]*?)```/g;
+    let m: RegExpExecArray | null;
+    let codeSeq = 0;
+    while ((m = fenceRe.exec(blk.source)) !== null) {
+      codeSeq += 1;
+      const lang = (m[1] || 'txt').toLowerCase();
+      const body = m[2] ?? '';
+      if (!body.trim()) continue;
+      const preview = body.trim().split('\n', 1)[0]?.slice(0, 48) || lang;
+      out.push({
+        id: `code:${seq}:${codeSeq}`,
+        kind: 'code',
+        label: `Code block (${lang}): ${preview}`,
+        ext: lang === 'typescript' ? 'ts' : lang === 'javascript' ? 'js' : lang === 'python' ? 'py' : lang || 'txt',
+        content: body,
+      });
+    }
+  }
+  return out.reverse();
+}
+
+const DATA_IMAGE_INLINE_RE = /data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]{16,})/g;
+
+/**
+ * Never write raw Kitty/iTerm2 sequences or base64 image payloads out-of-band into an
+ * alt-screen compositor; replace inline `data:image/...;base64,...` URIs with sanitized
+ * `[Image: <alt>]` placeholders instead.
+ */
+export function replaceInlineDataImages(rawDetail: string, fallbackLabel: string): string {
+  return rawDetail.includes('data:image/')
+    ? rawDetail.replace(DATA_IMAGE_INLINE_RE, () => `[Image: ${sanitizeImageAlt(fallbackLabel)}]`)
+    : rawDetail;
+}
+
+/**
+ * Safely read a saved bookmark file inside `savedDir` (which legitimately resides under
+ * `~/.goodvibes/v4/saved-blocks`, so `assertWithinWorkspace` must NOT be used on it).
+ * Rejects `..` escapes, absolute escapes, symlinks along any segment, and non-regular files.
+ */
+export function readSafeSavedBookmarkFile(savedDir: string, savedPath: string): string {
+  const declaredDir = resolve(savedDir);
+  const declaredTarget = resolve(declaredDir, savedPath);
+  const relFromDeclared = relative(declaredDir, declaredTarget);
+  if (!relFromDeclared || relFromDeclared.startsWith('..') || isAbsolute(relFromDeclared)) {
+    throw new Error('Bookmark path escapes saved-blocks directory');
+  }
+  const dirReal = realpathSync(declaredDir);
+  const segments = relFromDeclared.split(sep).filter(Boolean);
+  let cur = dirReal;
+  for (const seg of segments) {
+    if (seg === '.' || seg === '..') {
+      throw new Error('Bookmark path contains invalid traversal segment');
+    }
+    cur = join(cur, seg);
+    const lst = lstatSync(cur);
+    if (lst.isSymbolicLink()) {
+      throw new Error('Bookmark path must not traverse or target a symlink');
+    }
+  }
+  const finalStat = lstatSync(cur);
+  if (!finalStat.isFile()) {
+    throw new Error('Bookmark path must be a regular file');
+  }
+  const targetReal = realpathSync(cur);
+  const relReal = relative(dirReal, targetReal);
+  if (!relReal || relReal.startsWith('..') || isAbsolute(relReal)) {
+    throw new Error('Bookmark realpath escapes saved-blocks directory');
+  }
+  return readFileSync(targetReal, 'utf8');
+}
+
+export function mapRpcModelToEntry(m: RpcModelCatalogItem, curModel: string | undefined): ModelCatalogEntry {
+  return {
+    id: m.id,
+    ...(m.bareModelName ? { bareModelName: m.bareModelName } : {}),
+    provider: m.provider,
+    ...(m.displayName ? { displayName: m.displayName } : {}),
+    ...(m.family ? { family: m.family } : {}),
+    ...(m.pricingTier ? { pricingTier: m.pricingTier } : {}),
+    ...(m.qualityTier ? { qualityTier: m.qualityTier } : {}),
+    ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
+    ...(m.maxOutputTokens ? { maxOutputTokens: m.maxOutputTokens } : {}),
+    ...(m.inputPerMTok !== undefined ? { inputPerMTok: m.inputPerMTok } : {}),
+    ...(m.outputPerMTok !== undefined ? { outputPerMTok: m.outputPerMTok } : {}),
+    ...(m.capabilities ? { capabilities: m.capabilities } : {}),
+    ...(m.source ? { source: m.source } : {}),
+    ...(m.listedAt !== undefined ? { listedAt: m.listedAt } : {}),
+    ...(m.synthetic ? { synthetic: m.synthetic } : {}),
+    available: m.available,
+    ...(m.id === curModel ? { pinned: true } : {}),
+  };
+}
+
+export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState {
+  const { client, cwd, dataDir, commands, slashMap } = deps;
+  const writeStdout = deps.writeStdout ?? ((ansi: string) => { process.stdout.write(ansi); });
+  const getSize = deps.getSize ?? (() => ({
+    cols: process.stdout.columns ?? 100,
+    rows: process.stdout.rows ?? 30,
+  }));
+
+  const liveHistory = [...deps.initialHistory];
+  const composer = new ComposerBuffer(liveHistory);
+  const decoder = new TerminalInputDecoder();
+  const deltaDedup = new StreamingDeltaDeduplicator();
+  const pasteGuard = createPasteBurstGuard();
+  const syntaxHighlighter = new SyntaxHighlighter();
+  const selection = new SelectionManager();
+  const bookmarks = new BookmarkStore(join(dataDir, 'bookmarks.json'), join(dataDir, 'saved-blocks'));
+  const foldStore = new WorkTreeFoldStore(join(dataDir, 'worktree-folds.json'));
+  const workTreeFocus = new WorkTreeFocusController();
+  const keybindings = new KeybindingsManager(join(dataDir, 'keybindings.json'));
+  keybindings.registerContext({
+    id: 'composer',
+    title: 'Composer & Navigation',
+    global: true,
+    actions: [
+      { id: 'composer.line-start', label: 'Move to line start', defaultBindings: ['ctrl+a', 'home'] },
+      { id: 'composer.line-end', label: 'Move to line end', defaultBindings: ['ctrl+e', 'end'] },
+      { id: 'composer.undo', label: 'Undo composer edit', defaultBindings: ['ctrl+z'] },
+      { id: 'composer.word-left', label: 'Move word left', defaultBindings: ['alt+b', 'alt+left', 'ctrl+left'] },
+      { id: 'composer.word-right', label: 'Move word right', defaultBindings: ['alt+f', 'alt+right', 'ctrl+right'] },
+      { id: 'scroll.page-up', label: 'Scroll transcript page up', defaultBindings: ['pageup'] },
+      { id: 'scroll.page-down', label: 'Scroll transcript page down', defaultBindings: ['pagedown', 'alt+down'] },
+      { id: 'scroll.bottom', label: 'Scroll transcript to bottom', defaultBindings: ['ctrl+end'] },
+      { id: 'scroll.top', label: 'Scroll transcript to top', defaultBindings: ['ctrl+home'] },
+      { id: 'blocks.actions', label: 'Open transcript block actions', defaultBindings: ['alt+a'] },
+    ],
+  });
+
+  const baseCaps = probeTermCaps(process.stdout.isTTY ? process.stdout : undefined, process.env);
+  const compositor = new TuiCompositor(
+    writeStdout,
+    getSize,
+    deps.noColor ? { ...baseCaps, capability: 'none' } : baseCaps,
+  );
+
+  const state: TuiSessionState = {
+    deps,
+    client,
+    cwd,
+    dataDir,
+    commands,
+    slashMap,
+    pluginCommands: deps.initialPluginCommands ? [...deps.initialPluginCommands] : [],
+    writeStdout,
+    getSize,
+    activeSessionId: deps.initialSession.id,
+    themeId: deps.initialThemeId,
+    toolCount: deps.toolCount,
+    activeModeOverride: deps.initialModeOverride,
+    explicitAutonomyOverride: deps.initialAutonomyLevel,
+    sawSettingsUpdate: false,
+    fleetPaneOpen: deps.initialAgentPaneOpen,
+    showThinking: deps.verbose,
+    showUsage: !deps.quiet,
+    statusMessage: undefined,
+    statusClearTimer: null,
+    escapeFlushTimer: null,
+    pasteTimeoutTimer: null,
+    pendingYoloConfirmUntil: 0,
+    liveHistory,
+    composer,
+    decoder,
+    deltaDedup,
+    pasteGuard,
+    syntaxHighlighter,
+    selection,
+    kbSelCursor: null,
+    bookmarks,
+    foldStore,
+    workTreeFocus,
+    workTreeEvents: [],
+    workTreeEventSeq: 0,
+    childSessionLanes: new Map(),
+    sessionTouchedPaths: new Set(),
+    cachedWorkTree: { lines: [], blocks: [] },
+    compactionHistory: [],
+    keybindings,
+    probedPalette: undefined,
+    compositor,
+    transcriptBlocks: [],
+    transcriptLines: [],
+    thinkingPartialLine: '',
+    turnHadAnyStreamedDelta: false,
+    turnActive: false,
+    pendingTurnUsage: null,
+    activeStreamSegmentId: null,
+    streamSegmentSeq: 0,
+    streamedRawMarkdown: '',
+    activeTools: new Map(),
+    mdStream: undefined as unknown as StreamingMarkdownRenderer,
+    modal: null,
+    activeWorkspaceModal: null,
+    modalResolve: null,
+    search: { active: false, query: '', matchIndex: 0 },
+    slashCompletionIndex: 0,
+    slashSelectionMoved: false,
+    autonomyFallbackActive: false,
+    gitDirty: false,
+    lastSlashQuery: '',
+    turnStartedAt: null,
+    activeToolThrobber: undefined,
+    closed: false,
+    spinnerInterval: null,
+    subscriptionPollTimer: null,
+    modelCatalogLoadSeq: 0,
+    hostGen: 0,
+    modalGen: 0,
+    sessionSwitchGen: 0,
+    changesLoadSeq: 0,
+    mcpLoadSeq: 0,
+    finishLoop: null,
+    lineChain: Promise.resolve(),
+    paletteProbeListener: null,
+    paletteProbeRunning: false,
+    pasteTrackerState: createBracketedPasteTrackerState(),
+    resolvingApprovalIds: new Set(),
+    shownApprovalId: undefined,
+    shownApprovalAt: 0,
+    pendingApprovalScopeConfirm: null,
+    pendingPluginPrompts: [],
+  };
+
+  // In full-screen alt-screen compositor mode, NEVER write raw out-of-band Kitty/iTerm2 escape sequences
+  // directly to stdout (doing so scrolls/corrupts the alt-screen buffer and desyncs `frontBuffer`).
+  // Markdown already renders sanitized `[Image: <alt>]` placeholders inside the composited cell grid.
+  const mdStream = new StreamingMarkdownRenderer(() => getTuiTheme(state), undefined, {
+    syntaxHighlighter,
+    inlineImages: false,
+  });
+  (state as { mdStream: StreamingMarkdownRenderer }).mdStream = mdStream;
+
+  hydrateSessionFolds(state, state.activeSessionId);
+  hydrateSessionTranscript(state, state.activeSessionId);
+  return state;
+}
+
+export function getTuiTheme(s: TuiSessionState): TuiThemePalette {
+  return s.deps.getEffectiveTheme(s.themeId, s.probedPalette?.background ? s.probedPalette.mode : undefined);
+}
+
+export function getActiveSession(s: TuiSessionState): SessionRecord {
+  return s.client.getState().sessions.find((sess) => sess.id === s.activeSessionId) ?? s.deps.initialSession;
+}
+
+export function isTurnRunning(s: TuiSessionState): boolean {
+  const cur = getActiveSession(s);
+  return cur.status === 'running' || cur.status === 'waiting_approval' || Boolean(cur.activeTurnId);
+}
+
+export function getCurrentAutonomyLevel(s: TuiSessionState): AutonomyLevel {
+  const st = s.client.getState();
+  const effectiveMode = s.activeModeOverride ?? st.permissionMode;
+  if (s.explicitAutonomyOverride && autonomyLevelToPermissionMode(s.explicitAutonomyOverride) === effectiveMode) {
+    return s.explicitAutonomyOverride;
+  }
+  if (s.activeModeOverride !== undefined) {
+    return permissionModeToAutonomyLevel(s.activeModeOverride);
+  }
+  return st.autonomyLevel ?? permissionModeToAutonomyLevel(effectiveMode);
+}
+
+export function hydrateSessionFolds(s: TuiSessionState, sessionId: string): void {
+  s.workTreeFocus.resetFolds();
+  for (const [key, val] of Object.entries(s.foldStore.loadForSession(sessionId))) {
+    if (key.startsWith('fold:')) s.workTreeFocus.setFolded(key.slice(5), val);
+    else s.workTreeFocus.setExpanded(key, val);
+  }
+}
+
+export function persistSessionFolds(s: TuiSessionState, sessionId: string): void {
+  const folds: Record<string, boolean> = {};
+  for (const id of s.workTreeFocus.getExpandedIds()) folds[id] = true;
+  for (const id of s.workTreeFocus.getFoldedIds()) folds[`fold:${id}`] = true;
+  for (const id of s.workTreeFocus.getUnfoldedIds()) folds[`fold:${id}`] = false;
+  try { s.foldStore.saveForSession(sessionId, folds); } catch { /* ignore */ }
+}
+
+export function pushWorkTreeEvent(s: TuiSessionState, ev: LaneEvent): number {
+  s.workTreeEvents.push(ev);
+  if (s.workTreeEvents.length > MAX_WORK_TREE_EVENTS) {
+    const overflow = s.workTreeEvents.length - MAX_WORK_TREE_EVENTS;
+    s.workTreeEvents.splice(0, overflow);
+    for (const info of s.activeTools.values()) {
+      info.beadIndex -= overflow;
+    }
+  }
+  return s.workTreeEvents.length - 1;
+}
+
+export function clearLaneTools(s: TuiSessionState, lane: string): void {
+  for (const [callId, info] of s.activeTools) {
+    if (info.lane === lane) {
+      s.activeTools.delete(callId);
+    }
+  }
+}
+
+export function pushRenderedLines(s: TuiSessionState, raw: string, isError = false, allowOsc8 = false): string[] {
+  const theme = getTuiTheme(s);
+  // Strip untrusted OSC 8 hyperlinks by default (preventing `!cmd` / plugin / external output
+  // from injecting spoofed clickable hyperlinks); preserve validated OSC 8 only for trusted markdown renders.
+  const normalized = (allowOsc8 ? sanitizeTranscriptAnsi(raw) : stripDangerousAnsi(raw)).replace(/\r\n?/g, '\n');
+  const pieces = normalized.split('\n');
+  if (pieces.length > 1 && pieces[pieces.length - 1] === '') pieces.pop();
+  return pieces.map((piece) => (isError ? ansiWrap(theme.danger, piece) : piece));
+}
+
+export function pruneTranscriptOverflow(s: TuiSessionState): void {
+  if (s.transcriptLines.length > MAX_TRANSCRIPT_LINES) {
+    let excess = s.transcriptLines.length - MAX_TRANSCRIPT_LINES;
+    s.transcriptLines.splice(0, excess);
+    while (excess > 0 && s.transcriptBlocks.length > 0) {
+      const oldest = s.transcriptBlocks[0]!;
+      const count = oldest.kind === 'lines' ? oldest.lines.length : oldest.renderedCount;
+      if (count <= excess && s.transcriptBlocks.length > 1) {
+        s.transcriptBlocks.shift();
+        excess -= count;
+      } else if (oldest.kind === 'lines') {
+        const remaining = oldest.lines.slice(excess);
+        s.transcriptBlocks[0] = { ...oldest, lines: remaining, renderedCount: remaining.length };
+        excess = 0;
+      } else {
+        const remainingCount = Math.max(0, count - excess);
+        const materialized = s.transcriptLines.slice(0, remainingCount);
+        s.transcriptBlocks[0] = { kind: 'lines', lines: materialized, renderedCount: materialized.length };
+        excess = 0;
+      }
+    }
+  }
+  if (s.transcriptBlocks.length > MAX_TRANSCRIPT_LINES) {
+    s.transcriptBlocks.splice(0, s.transcriptBlocks.length - MAX_TRANSCRIPT_LINES);
+  }
+}
+
+export function rebuildTranscriptLines(s: TuiSessionState): void {
+  const theme = getTuiTheme(s);
+  const cols = Math.max(40, s.getSize().cols - 4);
+  s.transcriptLines.length = 0;
+  for (const blk of s.transcriptBlocks) {
+    if (blk.kind === 'lines') {
+      blk.renderedCount = blk.lines.length;
+      s.transcriptLines.push(...blk.lines);
+    } else {
+      const rendered = renderMarkdownAnsi(blk.source, theme, cols, {
+        syntaxHighlighter: s.syntaxHighlighter,
+        inlineImages: false,
+      });
+      const renderedLines = pushRenderedLines(s, rendered, false, true);
+      blk.renderedCount = renderedLines.length;
+      s.transcriptLines.push(...renderedLines);
+    }
+  }
+  pruneTranscriptOverflow(s);
+}
+
+export function appendTextToTranscript(
+  s: TuiSessionState,
+  raw: string,
+  isError = false,
+  streamSegmentId?: number,
+  allowOsc8 = false,
+): void {
+  const lines = pushRenderedLines(s, raw, isError, allowOsc8);
+  s.transcriptBlocks.push({
+    kind: 'lines',
+    lines,
+    renderedCount: lines.length,
+    ...(streamSegmentId !== undefined ? { streamSegmentId } : {}),
+  });
+  s.transcriptLines.push(...lines);
+  pruneTranscriptOverflow(s);
+}
+
+/** Replace ONLY the blocks tagged with `segId` in-place so `[usage: ...]` and other non-stream blocks are preserved. */
+export function commitStreamedSegment(s: TuiSessionState, segId: number, markdownSource: string): void {
+  const firstIdx = s.transcriptBlocks.findIndex((b) => b.streamSegmentId === segId);
+  const kept = s.transcriptBlocks.filter((b) => b.streamSegmentId !== segId);
+  s.transcriptBlocks.length = 0;
+  s.transcriptBlocks.push(...kept);
+  if (markdownSource.length > 0) {
+    const insertAt = firstIdx >= 0 ? Math.min(firstIdx, s.transcriptBlocks.length) : s.transcriptBlocks.length;
+    s.transcriptBlocks.splice(insertAt, 0, { kind: 'markdown', source: markdownSource, renderedCount: 0 });
+  }
+  rebuildTranscriptLines(s);
+}
+
+export function appendMarkdownBlock(s: TuiSessionState, markdownSource: string): void {
+  const theme = getTuiTheme(s);
+  const cols = Math.max(40, s.getSize().cols - 4);
+  const rendered = renderMarkdownAnsi(markdownSource, theme, cols, {
+    syntaxHighlighter: s.syntaxHighlighter,
+    inlineImages: false,
+  });
+  const lines = pushRenderedLines(s, rendered);
+  s.transcriptBlocks.push({ kind: 'markdown', source: markdownSource, renderedCount: lines.length });
+  s.transcriptLines.push(...lines);
+  pruneTranscriptOverflow(s);
+}
+
+export function appendStyledLines(s: TuiSessionState, raw: string, styleLine: (line: string) => string): void {
+  const clean = stripAllAnsi(raw).replace(/\r\n?/g, '\n');
+  const lines = clean.split('\n');
+  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+  const styled = lines.map(styleLine);
+  s.transcriptBlocks.push({ kind: 'lines', lines: styled, renderedCount: styled.length });
+  s.transcriptLines.push(...styled);
+  pruneTranscriptOverflow(s);
+}
+
+export function resetMidStreamBuffers(s: TuiSessionState): void {
+  clearLaneTools(s, 'spine');
+  s.thinkingPartialLine = '';
+  s.turnHadAnyStreamedDelta = false;
+  s.turnActive = false;
+  s.turnStartedAt = null;
+  s.activeToolThrobber = undefined;
+  s.pendingTurnUsage = null;
+  s.activeStreamSegmentId = null;
+  s.streamedRawMarkdown = '';
+  s.activeTools.clear();
+  s.childSessionLanes.clear();
+  s.deltaDedup.reset();
+  s.mdStream.reset();
+}
+
+export function hydrateSessionTranscript(s: TuiSessionState, sessionId: string): void {
+  s.workTreeFocus.leaveFocus();
+  s.selection.clear();
+  s.kbSelCursor = null;
+  s.transcriptBlocks.length = 0;
+  s.transcriptLines.length = 0;
+  s.workTreeEvents.length = 0;
+  const initialMessages = s.client.getState().messagesBySession[sessionId] ?? [];
+  const theme = getTuiTheme(s);
+  const { cols } = s.getSize();
+  for (const m of initialMessages) {
+    if (m.role === 'user') {
+      const cardLines = renderUserMessageCard(m.content, cols, theme, s.deps.noColor);
+      for (const l of cardLines) appendTextToTranscript(s, l);
+    } else if (m.role === 'assistant' && m.content) {
+      appendMarkdownBlock(s, m.content);
+      appendTextToTranscript(s, '');
+    }
+  }
+}

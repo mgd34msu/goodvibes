@@ -1,5 +1,5 @@
 import { createEmptyCell, safeTerminalLink, stringToLine, type Line } from './cell-grid.ts';
-import { getDisplayWidth, stripAnsi, truncateDisplay } from './width.ts';
+import { getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, stripAnsi, truncateDisplay } from './width.ts';
 
 /**
  * Pure TypeScript native terminal ASCII Mermaid diagram renderer (`flowchart`/`graph`,
@@ -115,7 +115,22 @@ interface ParsedArrowHit {
  * - Bracket/quote nesting so arrows inside node labels (`A["a --> b"] --> B`) never split early.
  */
 class LineTokenScanner {
+  private nextCloserPos: Record<'-->' | '==>' | '.->', number> = {
+    '-->': -2,
+    '==>': -2,
+    '.->': -2,
+  };
+
   constructor(private readonly line: string) {}
+
+  private findCloserFrom(closer: '-->' | '==>' | '.->', from: number): number {
+    const cached = this.nextCloserPos[closer];
+    if (cached === -1) return -1;
+    if (cached >= from) return cached;
+    const next = this.line.indexOf(closer, from);
+    this.nextCloserPos[closer] = next;
+    return next;
+  }
 
   findNextArrow(from: number): ParsedArrowHit | null {
     const s = this.line;
@@ -179,12 +194,23 @@ class LineTokenScanner {
       ) {
         const isDashed = s.startsWith('-. ', i);
         const isThick = s.startsWith('== ', i);
-        const closer = isDashed ? '.->' : isThick ? '==>' : '-->';
-        const closeIdx = s.indexOf(closer, i + 3);
+        const closer: '-->' | '==>' | '.->' = isDashed ? '.->' : isThick ? '==>' : '-->';
+        const closeIdx = this.findCloserFrom(closer, i + 3);
         if (closeIdx !== -1) {
-          const label = s.slice(i + 3, closeIdx).trim();
-          if (label.length > 0 && !label.includes('-->') && !label.includes('==>') && !label.includes('.->')) {
-            return { start: i, end: closeIdx + closer.length, label, dashed: isDashed };
+          // Verify in O(1) amortized time using cached closer positions that no other arrow
+          // closer intervenes before `closeIdx`, eliminating quadratic slicing/scanning.
+          const other1: '-->' | '==>' | '.->' = closer === '-->' ? '==>' : '-->';
+          const other2: '-->' | '==>' | '.->' = closer === '.->' ? '==>' : '.->';
+          const o1Idx = this.findCloserFrom(other1, i + 3);
+          const o2Idx = this.findCloserFrom(other2, i + 3);
+          const hasInterveningArrow =
+            (o1Idx !== -1 && o1Idx < closeIdx)
+            || (o2Idx !== -1 && o2Idx < closeIdx);
+          if (!hasInterveningArrow) {
+            const label = s.slice(i + 3, closeIdx).trim();
+            if (label.length > 0) {
+              return { start: i, end: closeIdx + closer.length, label, dashed: isDashed };
+            }
           }
         }
       }
@@ -401,12 +427,37 @@ function renderFlowchart(
   return { rows, links };
 }
 
-/** Place display-width-aware text into a column-indexed character array (wide glyphs occupy 2 slots: [ch, '']). */
+/** Place display-width-aware text into a column-indexed character array (wide glyphs occupy 2 slots: [cluster, '']). */
 export function placeDisplayText(base: string[], startCol: number, text: string): void {
   let col = startCol;
-  for (const ch of text) {
-    const w = getDisplayWidth(ch);
-    if (w === 0) continue;
+  for (const cluster of segmentGraphemes(text)) {
+    const w = graphemeDisplayWidth(cluster);
+    if (w === 0) {
+      // Attach combining mark / VS16 / ZWJ to preceding placed glyph instead of dropping it
+      const attachCol = col - 1;
+      if (attachCol >= 0 && attachCol < base.length) {
+        const leadCol = base[attachCol] === '' && attachCol > 0 ? attachCol - 1 : attachCol;
+        const prev = base[leadCol];
+        if (prev && prev !== '') {
+          const prevW = graphemeDisplayWidth(prev);
+          const merged = prev + cluster;
+          const nextW = graphemeDisplayWidth(merged);
+          if (prevW < 2 && nextW >= 2) {
+            if (col < base.length) {
+              if (base[col] !== undefined && getDisplayWidth(base[col]!) > 1 && col + 1 < base.length && base[col + 1] === '') {
+                base[col + 1] = ' ';
+              }
+              base[leadCol] = merged;
+              base[col] = '';
+              col += 1;
+            }
+          } else {
+            base[leadCol] = merged;
+          }
+        }
+      }
+      continue;
+    }
     if (col + w > base.length) break;
     if (col >= 0) {
       // Repair any pre-existing wide glyph overwritten at col (either its continuation cell or its lead cell)
@@ -417,7 +468,7 @@ export function placeDisplayText(base: string[], startCol: number, text: string)
       if (w === 2 && col + 1 < base.length && base[col + 1] !== undefined && getDisplayWidth(base[col + 1]!) > 1 && col + 2 < base.length && base[col + 2] === '') {
         base[col + 2] = ' ';
       }
-      base[col] = ch;
+      base[col] = cluster;
       if (w === 2 && col + 1 < base.length) {
         base[col + 1] = '';
       }
@@ -565,7 +616,12 @@ function renderPieChart(rawLines: readonly string[], width: number): MermaidRend
   const total = slices.reduce((a, b) => a + b.value, 0);
   if (total <= 0) return null;
 
-  const maxLabel = Math.min(24, Math.max(...slices.map((s) => getDisplayWidth(s.label))));
+  let widestLabel = 0;
+  for (const s of slices) {
+    const w = getDisplayWidth(s.label);
+    if (w > widestLabel) widestLabel = w;
+  }
+  const maxLabel = Math.min(24, widestLabel);
   const barWidth = Math.max(10, Math.min(30, width - maxLabel - 20));
   const rows: MermaidRenderedRow[] = [];
   if (title) rows.push({ text: truncateDisplay(title, Math.max(10, width - 4)) });

@@ -70,14 +70,30 @@ function normalizeAddress(value: string): string {
 }
 
 const URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+const URL_EXACT_FIELD_NAMES: ReadonlySet<string> = new Set([
+  'url',
+  'urls',
+  'uri',
+  'endpoint',
+  'webhook',
+  'webhookurl',
+  'webhook_url',
+  'href',
+  'baseurl',
+  'base_url',
+  'origin',
+  'host',
+  'hostname',
+]);
 const ADDRESS_HINT_RE = /@|<[^<>]+>/;
 const BARE_ADDRESS_TOKEN_RE = /^(?:<[^<>\s@]+@[^<>\s@]+>|[^<>\s@]+@[^<>\s@]+)$/;
 const CLEARED_SOURCE_MEMO_MAX_PER_SOURCE = 256;
 const clearedSourceMemo = new WeakMap<JudgmentPort, WeakMap<TaintSource, Set<string>>>();
 
 /**
- * Split a recipient list on `,` (and `;` for non-URL address strings) respecting quotes and `<...>`.
- * Unclosed quotes or angle brackets fall back to unconditional splitting so attackers cannot
+ * Split a recipient list on `,`, `\r`, `\n` (and `;` for non-URL address strings) respecting quotes and `<...>`.
+ * Line breaks always split unconditionally (RFC 5322 header injection & merged multi-line `setField` values),
+ * and unclosed quotes or angle brackets fall back to unconditional splitting so attackers cannot
  * hide extra recipients behind dangling delimiters.
  */
 export function splitRecipientTokens(raw: string): string[] {
@@ -91,6 +107,14 @@ export function splitRecipientTokens(raw: string): string[] {
 
   for (let i = 0; i < raw.length; i += 1) {
     const ch = raw[i]!;
+    if (ch === '\r' || ch === '\n') {
+      if (inQuotes || angleDepth > 0) {
+        return splitSemicolon ? raw.split(/[,;\r\n]/) : raw.split(/[,\r\n]/);
+      }
+      tokens.push(current);
+      current = '';
+      continue;
+    }
     if (inQuotes) {
       current += ch;
       if (escaped) escaped = false;
@@ -121,23 +145,37 @@ export function splitRecipientTokens(raw: string): string[] {
     current += ch;
   }
   if (inQuotes || angleDepth > 0) {
-    return splitSemicolon ? raw.split(/[,;]/) : raw.split(',');
+    return splitSemicolon ? raw.split(/[,;\r\n]/) : raw.split(/[,\r\n]/);
   }
   tokens.push(current);
   return tokens;
 }
 
+const INLINE_EMAIL_IN_ENTRY_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+
 export function extractEntryAddresses(entry: string): string[] {
   const trimmed = entry.trim();
   if (trimmed.length === 0) return [];
+  const out: string[] = [];
+  const add = (addr: string): void => {
+    const clean = addr.trim().toLowerCase();
+    if (clean.length > 0 && !out.includes(clean)) out.push(clean);
+  };
   const angledMatches = [...trimmed.matchAll(/<([^<>]+)>/g)];
-  if (angledMatches.length > 1) {
-    return angledMatches
-      .map((m) => (m[1] ?? '').trim().toLowerCase())
-      .filter((addr) => addr.length > 0);
+  if (angledMatches.length > 0) {
+    for (const m of angledMatches) {
+      add(m[1] ?? '');
+    }
+    // Also capture any bare email address embedded outside `<...>` (e.g. display-name spoofing)
+    const outsideAngled = trimmed.replace(/<[^<>]+>/g, ' ');
+    for (const m of outsideAngled.matchAll(INLINE_EMAIL_IN_ENTRY_RE)) {
+      add(m[0]);
+    }
+    return out;
   }
   const normalized = normalizeAddress(trimmed);
-  return normalized.length > 0 ? [normalized] : [];
+  if (normalized.length > 0) add(normalized);
+  return out;
 }
 
 export function extractExactMatchAddresses(raw: string, forceSplit: boolean): readonly string[] {
@@ -264,11 +302,27 @@ export async function findContentTaint(
       throw new JudgmentError('aborted', 'Content taint verification aborted mid-scan');
     }
 
+    if (exceedsDerivationBudget(value)) {
+      const firstSrc = activeSources[0]!;
+      findings.push({
+        field,
+        surface: firstSrc.surface,
+        origin: firstSrc.origin,
+        excerpt: truncate(value),
+        kind: 'budget-exceeded',
+      });
+      continue;
+    }
+
     if (exactFields.has(field)) {
-      const trimmedVal = value.trim();
-      const isUrlField = field.toLowerCase() === 'url' || URL_SCHEME_RE.test(trimmedVal);
+      const leafField = field.split('.').pop()?.toLowerCase() ?? field.toLowerCase();
+      const urlLines = value
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+      const isUrlField = URL_EXACT_FIELD_NAMES.has(leafField) || urlLines.some((line) => URL_SCHEME_RE.test(line));
       const addresses = isUrlField
-        ? [trimmedVal.toLowerCase()]
+        ? [...new Set(urlLines.map((line) => line.toLowerCase()))]
         : extractExactMatchAddresses(value, allowedAddresses.size > 0);
       let hitExact = false;
       for (const addr of addresses) {
@@ -303,18 +357,6 @@ export async function findContentTaint(
       } else if (addresses.length > 0 && addresses.every((a) => allowedAddresses.has(a))) {
         continue;
       }
-    }
-
-    if (exceedsDerivationBudget(value)) {
-      const firstSrc = activeSources[0]!;
-      findings.push({
-        field,
-        surface: firstSrc.surface,
-        origin: firstSrc.origin,
-        excerpt: truncate(value),
-        kind: 'budget-exceeded',
-      });
-      continue;
     }
 
     semanticTasks.push({ field, value, stripQuoted: stripQuotedFields.has(field) });

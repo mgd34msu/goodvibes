@@ -425,27 +425,32 @@ describe('@goodvibes/sandbox', () => {
     expect(m20?.groups[19]).toBe('t');
   });
 
-  test('blocks /run, /var/{run,log,lib}, /home, /Users in workspace & extraRwBinds and strips RIPGREP_CONFIG_PATH', () => {
-    for (const bad of ['/run', '/var/run', '/var/log', '/var/lib', '/home', '/Users']) {
+  test('blocks /run, /var/{run,log,lib}, /home, /Users, /tmp in workspace & extraRwBinds and strips RIPGREP_CONFIG_PATH', () => {
+    for (const bad of ['/run', '/var/run', '/var/log', '/var/lib', '/home', '/Users', '/tmp', '/var/tmp', '/dev/shm']) {
       expect(() => assertSafeWorkspaceDir(bad)).toThrow();
     }
-    const wrapped = wrapContainedCommand(['echo', 'hi'], {
-      cwd: '/tmp',
-      useBubblewrap: true,
-      extraRwBinds: ['/run', '/var/run', '/var/log', '/var/lib', '/home'],
-    });
-    expect(wrapped.cmd).not.toContain('/run');
-    expect(wrapped.cmd).not.toContain('/var/run');
-    expect(wrapped.cmd).not.toContain('/var/log');
-    expect(wrapped.cmd).not.toContain('/var/lib');
-    expect(wrapped.cmd).not.toContain('/home');
+    const work = mkdtempSync(join(tmpdir(), 'gv-sb-badbind-'));
+    try {
+      const wrapped = wrapContainedCommand(['echo', 'hi'], {
+        cwd: work,
+        useBubblewrap: true,
+        extraRwBinds: ['/run', '/var/run', '/var/log', '/var/lib', '/home'],
+      });
+      expect(wrapped.cmd).not.toContain('/run');
+      expect(wrapped.cmd).not.toContain('/var/run');
+      expect(wrapped.cmd).not.toContain('/var/log');
+      expect(wrapped.cmd).not.toContain('/var/lib');
+      expect(wrapped.cmd).not.toContain('/home');
 
-    const sbProfile = buildSeatbeltProfile('/tmp', false, undefined, undefined, {
-      extraRwBinds: ['/run', '/var/run', '/var/log', '/home', '/Users'],
-    });
-    expect(sbProfile).not.toContain('"/run"');
-    expect(sbProfile).not.toContain('"/var/log"');
-    expect(sbProfile).not.toContain('"/home"');
+      const sbProfile = buildSeatbeltProfile(work, false, undefined, undefined, {
+        extraRwBinds: ['/run', '/var/run', '/var/log', '/home', '/Users'],
+      });
+      expect(sbProfile).not.toContain('"/run"');
+      expect(sbProfile).not.toContain('"/var/log"');
+      expect(sbProfile).not.toContain('"/home"');
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
 
     const cleanedEnv = buildSanitizedEnv({
       PATH: '/usr/bin',

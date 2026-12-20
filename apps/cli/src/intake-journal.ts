@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
@@ -455,8 +455,14 @@ export class NativeConversationIntakeJournal {
     }
     mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
     const tmp = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
-    writeFileSync(tmp, serialized, { mode: 0o600 });
-    renameSync(tmp, this.filePath);
+    try {
+      writeFileSync(tmp, serialized, { mode: 0o600, flag: 'wx' });
+      chmodSync(tmp, 0o600);
+      renameSync(tmp, this.filePath);
+    } catch (err) {
+      try { unlinkSync(tmp); } catch { /* ignore */ }
+      throw err;
+    }
   }
 
   get(rawBinding: IntakeBinding): NativeIntakeJournalRecord | undefined {
@@ -468,35 +474,234 @@ export class NativeConversationIntakeJournal {
   private withLock<T>(fn: () => T): T {
     mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
     const lockPath = `${this.filePath}.lock`;
+    const reclaimPath = `${this.filePath}.lock.reclaim`;
+    const staleMs = 10_000;
     let fd: number | undefined;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    let lockDev = -1;
+    let lockIno = -1;
+
+    const recordOwnedFd = (openedFd: number): void => {
+      fd = openedFd;
+      const owned = fstatSync(openedFd);
+      lockDev = owned.dev;
+      lockIno = owned.ino;
+    };
+
+    try {
+      recordOwnedFd(openSync(lockPath, 'wx', 0o600));
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'EEXIST') throw err;
+
+      // Check whether the existing lock appears stale before entering serialized reclamation.
+      let initiallyStale = false;
       try {
-        fd = openSync(lockPath, 'wx', 0o600);
-        break;
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== 'EEXIST') throw err;
-        // Reclaim stale lock older than 10s
-        try {
-          const st = statSync(lockPath);
-          if (Date.now() - st.mtimeMs > 10_000) {
-            unlinkSync(lockPath);
-            continue;
+        const st = lstatSync(lockPath);
+        initiallyStale = Date.now() - st.mtimeMs > staleMs;
+      } catch (statErr) {
+        if ((statErr as NodeJS.ErrnoException).code === 'ENOENT') {
+          try {
+            recordOwnedFd(openSync(lockPath, 'wx', 0o600));
+          } catch (retryErr) {
+            if ((retryErr as NodeJS.ErrnoException).code === 'EEXIST') {
+              throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
+            }
+            throw retryErr;
           }
-        } catch {
-          continue;
+        } else {
+          throw statErr;
         }
-        throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
+      }
+
+      if (fd === undefined) {
+        if (!initiallyStale) {
+          throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
+        }
+
+        // Serialize stale-lock reclamation via an exclusive `.lock.reclaim` gate so two processes
+        // cannot simultaneously observe the same stale lock and unlink each other's fresh lock.
+        let reclaimFd: number | undefined;
+        let reclaimDev = -1;
+        let reclaimIno = -1;
+        try {
+          reclaimFd = openSync(reclaimPath, 'wx', 0o600);
+        } catch (rErr) {
+          if ((rErr as NodeJS.ErrnoException).code !== 'EEXIST') throw rErr;
+          let reclaimedStaleGate = false;
+          try {
+            const rst = lstatSync(reclaimPath);
+            if (Date.now() - rst.mtimeMs > staleMs) {
+              // Serialize reclamation of this specific stale `(dev, ino)` gate so two processes
+              // observing the same stale `.lock.reclaim` cannot race and unlink each other's fresh gate.
+              const cleanGatePath = `${reclaimPath}.clean.${rst.dev}.${rst.ino}`;
+              let cleanGateFd: number | undefined;
+              try {
+                cleanGateFd = openSync(cleanGatePath, 'wx', 0o600);
+              } catch (cErr) {
+                if ((cErr as NodeJS.ErrnoException).code !== 'EEXIST') throw cErr;
+                // Only clear an abandoned `.clean.<dev>.<ino>` if it is itself stale while the same
+                // stale `(dev, ino)` reclaim gate is still present.
+                try {
+                  const cst = lstatSync(cleanGatePath);
+                  const curRst = lstatSync(reclaimPath);
+                  if (
+                    Date.now() - cst.mtimeMs > staleMs
+                    && curRst.dev === rst.dev
+                    && curRst.ino === rst.ino
+                  ) {
+                    const staleCleanTombstone = `${cleanGatePath}.stale.${process.pid}.${randomUUID()}`;
+                    renameSync(cleanGatePath, staleCleanTombstone);
+                    try {
+                      const movedClean = lstatSync(staleCleanTombstone);
+                      if (movedClean.dev === cst.dev && movedClean.ino === cst.ino) {
+                        unlinkSync(staleCleanTombstone);
+                      } else {
+                        try { linkSync(staleCleanTombstone, cleanGatePath); } catch { /* ignore */ }
+                        try { unlinkSync(staleCleanTombstone); } catch { /* ignore */ }
+                      }
+                    } catch { /* ignore */ }
+                    cleanGateFd = openSync(cleanGatePath, 'wx', 0o600);
+                  }
+                } catch {
+                  // Another process is actively cleaning or finished
+                }
+              }
+              if (cleanGateFd !== undefined) {
+                const cleanSt = fstatSync(cleanGateFd);
+                try {
+                  const curRst = lstatSync(reclaimPath);
+                  if (
+                    curRst.dev === rst.dev
+                    && curRst.ino === rst.ino
+                    && Date.now() - curRst.mtimeMs > staleMs
+                  ) {
+                    const staleGateTombstone = `${reclaimPath}.stale.${process.pid}.${randomUUID()}`;
+                    renameSync(reclaimPath, staleGateTombstone);
+                    try {
+                      const movedSt = lstatSync(staleGateTombstone);
+                      if (movedSt.dev === rst.dev && movedSt.ino === rst.ino) {
+                        unlinkSync(staleGateTombstone);
+                        reclaimedStaleGate = true;
+                      } else {
+                        // Inode changed between stat and rename — restore peer's fresh gate and abort.
+                        try { linkSync(staleGateTombstone, reclaimPath); } catch { /* ignore */ }
+                        try { unlinkSync(staleGateTombstone); } catch { /* ignore */ }
+                      }
+                    } catch { /* ignore */ }
+                  }
+                } catch {
+                  // Reclaim gate disappeared concurrently
+                } finally {
+                  try {
+                    const curClean = lstatSync(cleanGatePath);
+                    if (curClean.dev === cleanSt.dev && curClean.ino === cleanSt.ino) {
+                      unlinkSync(cleanGatePath);
+                    }
+                  } catch { /* ignore */ }
+                  try { closeSync(cleanGateFd); } catch { /* ignore */ }
+                }
+              }
+            }
+          } catch {
+            // Reclaim gate disappeared or was moved concurrently
+          }
+          if (!reclaimedStaleGate) {
+            throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
+          }
+          try {
+            reclaimFd = openSync(reclaimPath, 'wx', 0o600);
+          } catch (rErr2) {
+            if ((rErr2 as NodeJS.ErrnoException).code === 'EEXIST') {
+              throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
+            }
+            throw rErr2;
+          }
+        }
+        const reclaimSt = fstatSync(reclaimFd);
+        reclaimDev = reclaimSt.dev;
+        reclaimIno = reclaimSt.ino;
+
+        try {
+          // Verify our reclaim gate is still intact and re-verify lock staleness INSIDE the serialized gate.
+          const verifyReclaimOwned = (): boolean => {
+            try {
+              const curR = lstatSync(reclaimPath);
+              return curR.dev === reclaimDev && curR.ino === reclaimIno;
+            } catch {
+              return false;
+            }
+          };
+          if (!verifyReclaimOwned()) {
+            throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
+          }
+          let currentSt: ReturnType<typeof lstatSync> | null = null;
+          try {
+            currentSt = lstatSync(lockPath);
+          } catch (stErr) {
+            if ((stErr as NodeJS.ErrnoException).code !== 'ENOENT') throw stErr;
+          }
+          if (currentSt !== null) {
+            if (Date.now() - currentSt.mtimeMs <= staleMs) {
+              throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
+            }
+            const tombstone = `${lockPath}.stale.${process.pid}.${randomUUID()}`;
+            try {
+              renameSync(lockPath, tombstone);
+              try {
+                const movedSt = lstatSync(tombstone);
+                if (movedSt.dev === currentSt.dev && movedSt.ino === currentSt.ino) {
+                  unlinkSync(tombstone);
+                } else {
+                  try { linkSync(tombstone, lockPath); } catch { /* ignore */ }
+                  try { unlinkSync(tombstone); } catch { /* ignore */ }
+                  throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
+                }
+              } catch (mvCheckErr) {
+                if (mvCheckErr instanceof NativeIntakeJournalError) throw mvCheckErr;
+              }
+            } catch (mvErr) {
+              if (mvErr instanceof NativeIntakeJournalError) throw mvErr;
+              if ((mvErr as NodeJS.ErrnoException).code !== 'ENOENT') throw mvErr;
+            }
+          }
+          if (!verifyReclaimOwned()) {
+            throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
+          }
+          try {
+            recordOwnedFd(openSync(lockPath, 'wx', 0o600));
+          } catch (acqErr) {
+            if ((acqErr as NodeJS.ErrnoException).code === 'EEXIST') {
+              throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
+            }
+            throw acqErr;
+          }
+        } finally {
+          try {
+            const curReclaim = lstatSync(reclaimPath);
+            if (curReclaim.dev === reclaimDev && curReclaim.ino === reclaimIno) {
+              unlinkSync(reclaimPath);
+            }
+          } catch { /* ignore */ }
+          try { closeSync(reclaimFd); } catch { /* ignore */ }
+        }
       }
     }
+
     if (fd === undefined) {
       throw new NativeIntakeJournalError('conflict', 'Unable to acquire headless intake journal lock.');
     }
     try {
       return fn();
     } finally {
+      // Verify inode identity BEFORE unlinking (while keeping `fd` open so the inode cannot be recycled)
+      // so a slow process can never delete a peer's freshly reclaimed lock.
+      try {
+        const curLock = lstatSync(lockPath);
+        if (curLock.dev === lockDev && curLock.ino === lockIno) {
+          unlinkSync(lockPath);
+        }
+      } catch { /* ignore */ }
       try { closeSync(fd); } catch { /* ignore */ }
-      try { unlinkSync(lockPath); } catch { /* ignore */ }
     }
   }
 

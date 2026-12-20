@@ -4,9 +4,9 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
 import { paymentReplyBattery, securityCodeReplyBattery } from './batteries.ts';
 import type { CardMaterialStore } from './card-material.ts';
-import type { CardFieldGuard } from './card-redaction.ts';
+import { safeDecodePercent, type CardFieldGuard } from './card-redaction.ts';
 import { extractCanonicalHostname, registrableDomain, type ApprovedCheckoutDecision } from './fill-card.ts';
-import { formatMinorUnits, minorUnitsToUsd, type MinorUnits } from './money.ts';
+import { formatMinorUnits, minorUnitsToUsd, normalizeCurrencyCode, stripInvisibleFormatChars, type MinorUnits } from './money.ts';
 
 export type PaymentEntryTransport = 'local-cli' | 'local-webui' | 'paired-channel' | 'remote-unpaired' | 'agent-tool';
 
@@ -15,6 +15,7 @@ export type PurchaseWindowState =
   | 'approved'
   | 'awaiting_security_code'
   | 'filling'
+  | 'filled'
   | 'submitted'
   | 'confirmed'
   | 'denied'
@@ -84,14 +85,30 @@ export interface OwnerReplyOutcome {
 
 const TRUSTED_CARD_ENTRY_TRANSPORTS = new Set<PaymentEntryTransport>(['local-cli', 'local-webui']);
 const TRUSTED_APPROVAL_TRANSPORTS = new Set<PaymentEntryTransport>(['local-cli', 'local-webui', 'paired-channel']);
-const RAW_PAN_GLOBAL_RE = /\d(?:[\s\u00A0.\-\u2010-\u2015\u2212_]{0,3}\d){11,18}/g;
+const RAW_PAN_SEP = '(?:%(?:25)?(?:20|2[dDbBfFcCeE]|5[fF]|7[cC])|[\\s\\u00A0.\\-\\u2010-\\u2015\\u2212_+/|,\\u00AD\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF\\p{Cf}])';
+const RAW_PAN_GLOBAL_RE = new RegExp(`\\d(?:${RAW_PAN_SEP}{0,3}\\d){11,18}`, 'giu');
 const IPV4_QUAD_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
-const CVV_MARKER_REPLY_RE = /\b(?:cvv2?|cvc2?|csc|cid|security\s*code)\b/i;
+const CVV_MARKER_REPLY_RE = /(?:^|[^a-z0-9])(?:cvv2?|cvc2?|csc|cid|security[\s_-]*code)(?:$|[^a-z0-9]|(?=\d{3,4}(?:$|[^0-9])))/i;
 const STANDALONE_CODE_PUNCT_RE = /^\d{3,4}[.!?]*$/;
+const OTP_OR_CVV_DIGITS_RE = /(?<![\d$€£¥₹₩]|\d[.,])\d{3,8}(?!\d|[.,]\d)/g;
+const OTP_GROUPED_DIGITS_RE = /(?<![\d$€£¥₹₩]|\d[.,])(?:\d{3,4}[\s-]\d{3,4}|\d(?:[\s-]\d){2,7})(?!\d|[.,]\d)/g;
+
+function safeDecodePercentForPan(value: string): string {
+  return safeDecodePercent(value, 3);
+}
 
 function hasRawPan(value: string): boolean {
-  for (const m of value.matchAll(RAW_PAN_GLOBAL_RE)) {
-    if (!IPV4_QUAD_RE.test(m[0])) return true;
+  const candidates = [value];
+  const cleaned = stripInvisibleFormatChars(value);
+  if (cleaned !== value) candidates.push(cleaned);
+  const decodedRaw = safeDecodePercentForPan(cleaned);
+  if (decodedRaw !== cleaned && decodedRaw !== value) candidates.push(decodedRaw);
+  const decodedClean = stripInvisibleFormatChars(decodedRaw);
+  if (decodedClean !== decodedRaw && decodedClean !== cleaned && decodedClean !== value) candidates.push(decodedClean);
+  for (const candidate of candidates) {
+    for (const m of candidate.matchAll(RAW_PAN_GLOBAL_RE)) {
+      if (!IPV4_QUAD_RE.test(m[0])) return true;
+    }
   }
   return false;
 }
@@ -108,7 +125,8 @@ const ALLOWED_WINDOW_TRANSITIONS: Readonly<Record<PurchaseWindowState, ReadonlyS
   pending_approval: new Set<PurchaseWindowState>(['approved', 'awaiting_security_code', 'denied', 'cancelled', 'expired']),
   awaiting_security_code: new Set<PurchaseWindowState>(['approved', 'denied', 'cancelled', 'expired']),
   approved: new Set<PurchaseWindowState>(['filling', 'submitted', 'awaiting_security_code', 'denied', 'cancelled', 'expired']),
-  filling: new Set<PurchaseWindowState>(['approved', 'submitted', 'awaiting_security_code', 'denied', 'cancelled', 'aborted_on_boot']),
+  filling: new Set<PurchaseWindowState>(['approved', 'filled', 'submitted', 'awaiting_security_code', 'denied', 'cancelled', 'aborted_on_boot']),
+  filled: new Set<PurchaseWindowState>(['filling', 'submitted', 'awaiting_security_code', 'denied', 'cancelled', 'expired']),
   submitted: new Set<PurchaseWindowState>(['confirmed', 'approved', 'awaiting_security_code', 'cancelled', 'aborted_on_boot']),
   confirmed: new Set<PurchaseWindowState>(),
   denied: new Set<PurchaseWindowState>(),
@@ -122,10 +140,18 @@ const CANCELLABLE_WINDOW_STATES: readonly PurchaseWindowState[] = [
   'awaiting_security_code',
   'approved',
   'filling',
+  'filled',
 ];
 
 export function assertNoRawCardOrCvv(value: string, field: string): void {
-  if (hasRawPan(value) || CVV_MARKER_REPLY_RE.test(value)) {
+  const cleaned = stripInvisibleFormatChars(value);
+  const decoded = stripInvisibleFormatChars(safeDecodePercentForPan(cleaned));
+  if (
+    hasRawPan(value)
+    || CVV_MARKER_REPLY_RE.test(value)
+    || CVV_MARKER_REPLY_RE.test(cleaned)
+    || CVV_MARKER_REPLY_RE.test(decoded)
+  ) {
     throw new Error(`Refused sensitive payment card PAN or CVV data in "${field}"`);
   }
 }
@@ -135,9 +161,18 @@ export function assertNoRawCardOrCvv(value: string, field: string): void {
  * can never fail to persist into `mod_payment_ledger` due to PAN/CVV-like patterns.
  */
 export function sanitizePaymentLedgerText(value: string, extraSecrets?: readonly string[]): string {
-  return redactLocalText(value, extraSecrets)
-    .replace(RAW_PAN_GLOBAL_RE, (m) => (IPV4_QUAD_RE.test(m) ? m : '[REDACTED_CARD]'))
-    .replace(/\b(?:cvv2?|cvc2?|csc|cid|security\s*code)\b/gi, '[REDACTED_CODE]')
+  const cleaned = stripInvisibleFormatChars(redactLocalText(value, extraSecrets));
+  let out = cleaned.replace(RAW_PAN_GLOBAL_RE, (m) => (IPV4_QUAD_RE.test(m) ? m : '[REDACTED_CARD]'));
+  if (/%[0-9a-fA-F]{2}/.test(out)) {
+    const decoded = stripInvisibleFormatChars(safeDecodePercentForPan(out));
+    if (decoded !== out && (hasRawPan(decoded) || CVV_MARKER_REPLY_RE.test(decoded))) {
+      out = decoded.replace(RAW_PAN_GLOBAL_RE, (m) => (IPV4_QUAD_RE.test(m) ? m : '[REDACTED_CARD]'));
+    }
+  }
+  return out
+    .replace(/(?:^|[^a-z0-9])(?:cvv2?|cvc2?|csc|cid|security[\s_-]*code)(?:$|[^a-z0-9])/gi, (m) =>
+      m.replace(/(?:cvv2?|cvc2?|csc|cid|security[\s_-]*code)/gi, '[REDACTED_CODE]'),
+    )
     .trim();
 }
 
@@ -326,7 +361,7 @@ export class PurchaseWindowManager {
     // Prune expired verification rows on write so the table stays bounded
     this.db.query('DELETE FROM mod_payment_verifications WHERE expires_at <= ?').run(now);
     const expiresAt = now + Math.max(60_000, Math.min(input.ttlMs ?? 15 * 60_000, 60 * 60_000));
-    const currency = (input.currency ?? 'USD').trim().toUpperCase() || 'USD';
+    const currency = normalizeCurrencyCode(input.currency);
     const merchantDomain = input.merchantDomain.trim().toLowerCase();
     const rawMerchantName = redactLocalText(input.merchantName.trim(), this.getExtraSecrets?.());
     const merchantName = this.redactor ? this.redactor.redact(rawMerchantName) : rawMerchantName;
@@ -407,7 +442,7 @@ export class PurchaseWindowManager {
            WHERE profile_id = ? AND id != ?
              AND (
                state IN ('filling', 'submitted')
-               OR (state IN ('pending_approval', 'approved', 'awaiting_security_code') AND expires_at > ?)
+               OR (state IN ('pending_approval', 'approved', 'awaiting_security_code', 'filled') AND expires_at > ?)
              )`,
         ).get(profileId, excludeWindowId, nowMs)
       : this.db.query<{ total: number | null }, [string, number]>(
@@ -415,10 +450,11 @@ export class PurchaseWindowManager {
            WHERE profile_id = ?
              AND (
                state IN ('filling', 'submitted')
-               OR (state IN ('pending_approval', 'approved', 'awaiting_security_code') AND expires_at > ?)
+               OR (state IN ('pending_approval', 'approved', 'awaiting_security_code', 'filled') AND expires_at > ?)
              )`,
         ).get(profileId, nowMs);
-    return Math.round((row?.total ?? 0) * 100) / 100;
+    const rawTotal = row?.total ?? 0;
+    return rawTotal <= 0 ? 0 : Math.ceil(rawTotal * 100 - 1e-9) / 100;
   }
 
   recordJournal(windowId: string, sessionId: string, phase: string, detail: string): CheckoutJournalEntry {
@@ -469,7 +505,7 @@ export class PurchaseWindowManager {
     const now = Date.now();
     const ttlMs = Math.max(30_000, Math.min(input.ttlMs ?? 15 * 60_000, 60 * 60_000));
     const expiresAt = now + ttlMs;
-    const currency = (input.currency ?? 'USD').trim().toUpperCase() || 'USD';
+    const currency = normalizeCurrencyCode(input.currency);
     const amountUsd = input.amountUsd ?? (currency === 'USD' ? minorUnitsToUsd(input.totalMinor) : 0);
     assertNoRawCardOrCvv(input.merchantName, 'merchantName');
     assertNoRawCardOrCvv(input.merchantDomain, 'merchantDomain');
@@ -598,6 +634,9 @@ export class PurchaseWindowManager {
       );
     }
     const updated = this.getWindow(windowId)!;
+    if (terminal) {
+      this.cardStore?.clearEphemeralSecurityCode(updated.sessionId, updated.profileId);
+    }
     this.recordJournal(windowId, updated.sessionId, `state:${toState}`, safeNote ?? `Transitioned to ${toState}`);
     return updated;
   }
@@ -683,14 +722,14 @@ export class PurchaseWindowManager {
     }
     const openRows = this.db.query<{ id: string; profile_id: string }, [string]>(
       `SELECT id, profile_id FROM mod_payment_windows
-       WHERE session_id = ? AND state IN ('pending_approval', 'awaiting_security_code', 'approved')`,
+       WHERE session_id = ? AND state IN ('pending_approval', 'awaiting_security_code', 'approved', 'filled')`,
     ).all(cleanSessionId);
     let cancelledWindows = 0;
     for (const row of openRows) {
       try {
         this.claimTransition(
           row.id,
-          ['pending_approval', 'awaiting_security_code', 'approved'],
+          ['pending_approval', 'awaiting_security_code', 'approved', 'filled'],
           'cancelled',
           'Session deleted',
         );
@@ -720,14 +759,14 @@ export class PurchaseWindowManager {
     }
     const openRows = this.db.query<{ id: string; session_id: string }, [string]>(
       `SELECT id, session_id FROM mod_payment_windows
-       WHERE profile_id = ? AND state IN ('pending_approval', 'awaiting_security_code', 'approved')`,
+       WHERE profile_id = ? AND state IN ('pending_approval', 'awaiting_security_code', 'approved', 'filled')`,
     ).all(cleanProfileId);
     let cancelledWindows = 0;
     for (const row of openRows) {
       try {
         this.claimTransition(
           row.id,
-          ['pending_approval', 'awaiting_security_code', 'approved'],
+          ['pending_approval', 'awaiting_security_code', 'approved', 'filled'],
           'cancelled',
           'Payment profile deleted',
         );
@@ -737,13 +776,19 @@ export class PurchaseWindowManager {
       }
       this.cardStore?.clearEphemeralSecurityCode(row.session_id, cleanProfileId);
     }
+    const fillingSessionRows = this.db.query<{ session_id: string }, [string]>(
+      `SELECT DISTINCT session_id FROM mod_payment_windows WHERE profile_id = ? AND state = 'filling'`,
+    ).all(cleanProfileId);
+    for (const row of fillingSessionRows) {
+      this.cardStore?.clearEphemeralSecurityCode(row.session_id, cleanProfileId);
+    }
     return { cancelledWindows };
   }
 
   toApprovedDecision(windowId: string): ApprovedCheckoutDecision | null {
     const win = this.getWindow(windowId);
     if (!win) return null;
-    const active = (win.state === 'approved' || win.state === 'filling') && win.expiresAt > Date.now();
+    const active = (win.state === 'approved' || win.state === 'filling' || win.state === 'filled') && win.expiresAt > Date.now();
     return {
       decisionId: win.id,
       sessionId: win.sessionId,
@@ -778,9 +823,21 @@ export class PurchaseWindowManager {
       active = this.getWindow(params.windowId);
     } else {
       const now = Date.now();
-      const candidates = this.listWindows().filter(
-        (w) => (w.state === 'pending_approval' || w.state === 'awaiting_security_code') && w.expiresAt > now,
-      );
+      const rows = this.db.query<
+        {
+          id: string; session_id: string; profile_id: string; merchant_name: string; merchant_domain: string;
+          summary: string; total_minor: number; currency: string; amount_usd: number | null; fx_rate_to_usd: number | null;
+          verification_id: string | null; shipping_address_id: string | null; standing_rule_id: string | null;
+          exposed_session: number | null; state: string; created_at: number;
+          expires_at: number; resolved_at: number | null; resolution_note: string | null;
+        },
+        [number]
+      >(
+        `SELECT * FROM mod_payment_windows
+         WHERE state IN ('pending_approval', 'awaiting_security_code') AND expires_at > ?
+         ORDER BY created_at DESC`,
+      ).all(now);
+      const candidates = rows.map((r) => this.mapWindow(r));
       if (candidates.length > 1) {
         return {
           handled: false,
@@ -801,13 +858,32 @@ export class PurchaseWindowManager {
     }
 
     // NEVER forward raw PAN sequences or live card/CVV material to any external classifier or transcript
-    if (hasRawPan(trimmed)) {
+    const cleanedTrimmed = stripInvisibleFormatChars(trimmed);
+    if (hasRawPan(trimmed) || hasRawPan(cleanedTrimmed)) {
       throw new Error('Refused raw payment card number in owner reply; card numbers must never be sent via chat replies.');
     }
     const isBareSecurityCodeReply = active.state === 'awaiting_security_code' && /^\d{3,4}$/.test(trimmed);
-    if (!isBareSecurityCodeReply && this.redactor?.containsLiveMaterial(trimmed, active.sessionId)) {
+    if (
+      !isBareSecurityCodeReply
+      && (
+        this.redactor?.containsLiveMaterial(trimmed, active.sessionId)
+        || (cleanedTrimmed !== trimmed && this.redactor?.containsLiveMaterial(cleanedTrimmed, active.sessionId))
+      )
+    ) {
       throw new Error('Refused live payment card or security code material in owner reply.');
     }
+
+    // H-7: Build external-LLM reply payloads from invisible-stripped text AND redact both 3-4 digit
+    // unarmed CVVs and 5-8 digit 3DS bank OTP codes (contiguous or space/dash-grouped) before judgmentPort.
+    const scrubReplyForJudgment = (cleanedInput: string, sessionId: string): string => {
+      const extra = this.getExtraSecrets?.();
+      const base = this.redactor
+        ? this.redactor.redact(redactLocalText(cleanedInput, extra), sessionId)
+        : redactLocalText(cleanedInput, extra);
+      return base
+        .replace(OTP_GROUPED_DIGITS_RE, '[REDACTED_CODE]')
+        .replace(OTP_OR_CVV_DIGITS_RE, '[REDACTED_CODE]');
+    };
 
     // Security code step
     if (active.state === 'awaiting_security_code') {
@@ -829,16 +905,39 @@ export class PurchaseWindowManager {
         };
       }
       // Refuse trailing-punctuated standalone 3-4 digit codes or CVV/security-code markers BEFORE calling judgmentPort
-      if (STANDALONE_CODE_PUNCT_RE.test(trimmed) || CVV_MARKER_REPLY_RE.test(trimmed)) {
+      if (
+        STANDALONE_CODE_PUNCT_RE.test(trimmed)
+        || STANDALONE_CODE_PUNCT_RE.test(cleanedTrimmed)
+        || CVV_MARKER_REPLY_RE.test(trimmed)
+        || CVV_MARKER_REPLY_RE.test(cleanedTrimmed)
+      ) {
         throw new Error('Refused security code or CVV marker in owner reply; enter only the bare 3–4 digit code over local-cli or local-webui.');
+      }
+      // Run deterministic owner abort BEFORE calling System One so "no"/"cancel"/"stop"/"abort"
+      // always cancels cleanly even when System One is unavailable or times out.
+      if (/^(no|cancel|stop|abort)\b/i.test(cleanedTrimmed)) {
+        this.claimTransition(active.id, ['awaiting_security_code'], 'denied', 'Owner aborted verification');
+        return { handled: true, windowId: active.id, action: 'aborted', evaluatedBy: 'deterministic', reason: 'Owner aborted purchase verification.' };
       }
       const port = this.judgmentPort?.();
       if (port) {
-        const extra = this.getExtraSecrets?.();
-        const scrubbedReply = (this.redactor ? this.redactor.redact(redactLocalText(trimmed, extra), active.sessionId) : redactLocalText(trimmed, extra))
-          .replace(/\b\d{3,4}\b/g, '[REDACTED_CODE]');
-        const run = await securityCodeReplyBattery.run(port, { reply: scrubbedReply }, { site: 'mod-payments.security-code-reply' });
-        if (run.readings.action.outcome === 'act') {
+        const scrubbedReply = scrubReplyForJudgment(cleanedTrimmed, active.sessionId);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(new Error('Security code reply classification timed out')), 15_000);
+        (timer as unknown as { unref?: () => void }).unref?.();
+        let run: Awaited<ReturnType<typeof securityCodeReplyBattery.run>> | null = null;
+        try {
+          run = await securityCodeReplyBattery.run(
+            port,
+            { reply: scrubbedReply },
+            { site: 'mod-payments.security-code-reply', signal: controller.signal },
+          );
+        } catch {
+          run = null;
+        } finally {
+          clearTimeout(timer);
+        }
+        if (run && run.readings.action.outcome === 'act') {
           if (run.readings.action.choice === 'abort') {
             this.claimTransition(active.id, ['awaiting_security_code'], 'denied', 'Owner aborted during verification');
             return { handled: true, windowId: active.id, action: 'aborted', evaluatedBy: 'system-one', reason: 'Owner aborted purchase verification.' };
@@ -859,29 +958,31 @@ export class PurchaseWindowManager {
           }
         }
       }
-      if (/^(no|cancel|stop|abort)\b/i.test(trimmed)) {
-        this.claimTransition(active.id, ['awaiting_security_code'], 'denied', 'Owner aborted verification');
-        return { handled: true, windowId: active.id, action: 'aborted', evaluatedBy: 'deterministic', reason: 'Owner aborted purchase verification.' };
-      }
       return { handled: false, windowId: active.id, action: 'ignored', evaluatedBy: 'deterministic', reason: 'Reply did not resolve security verification.' };
     }
 
+    const cleanedApprovalReply = stripInvisibleFormatChars(trimmed);
     // Refuse raw CVV/security-code markers and standalone 3-4 digit codes during purchase approval
-    if (STANDALONE_CODE_PUNCT_RE.test(trimmed) || CVV_MARKER_REPLY_RE.test(trimmed)) {
+    if (
+      STANDALONE_CODE_PUNCT_RE.test(trimmed)
+      || STANDALONE_CODE_PUNCT_RE.test(cleanedApprovalReply)
+      || CVV_MARKER_REPLY_RE.test(trimmed)
+      || CVV_MARKER_REPLY_RE.test(cleanedApprovalReply)
+    ) {
       throw new Error('Refused security code or CVV marker in purchase approval reply.');
     }
 
     // Pending owner approval step — only accept unambiguous plain approvals deterministically;
     // conditional, hedged, or extra-clause replies fall through to System One (or stay pending).
-    const hasNegationOrHedge = /\?|\b(no|not|wait|hold|stop|cancel|abort|decline|don't|dont|actually|never\s*mind)\b/i.test(trimmed);
+    const hasNegationOrHedge = /\?|\b(no|not|wait|hold|stop|cancel|abort|decline|don't|dont|actually|never\s*mind)\b/i.test(cleanedApprovalReply);
     if (
       !hasNegationOrHedge
-      && /^(?:yes|approve|approved|confirm|confirmed|go ahead)(?:[,\s]+(?:please|thanks|thank you|go ahead|place (?:the )?order|buy it|do it))?[.!]*$/i.test(trimmed)
+      && /^(?:yes|approve|approved|confirm|confirmed|go ahead)(?:[,\s]+(?:please|thanks|thank you|go ahead|place (?:the )?order|buy it|do it))?[.!]*$/i.test(cleanedApprovalReply)
     ) {
       this.approvePendingWindow(active.id, 'Approved via owner reply');
       return { handled: true, windowId: active.id, action: 'approved', evaluatedBy: 'deterministic', reason: 'Owner approved purchase.' };
     }
-    if (/^(no|deny|denied|cancel|stop|abort|decline)\b/i.test(trimmed)) {
+    if (/^(no|deny|denied|cancel|stop|abort|decline)\b/i.test(cleanedApprovalReply)) {
       this.claimTransition(active.id, ['pending_approval'], 'denied', 'Declined via owner reply');
       return { handled: true, windowId: active.id, action: 'denied', evaluatedBy: 'deterministic', reason: 'Owner declined purchase.' };
     }
@@ -889,16 +990,25 @@ export class PurchaseWindowManager {
     const port = this.judgmentPort?.();
     if (port) {
       const extra = this.getExtraSecrets?.();
-      const scrubbedReply = (this.redactor ? this.redactor.redact(redactLocalText(trimmed, extra), active.sessionId) : redactLocalText(trimmed, extra))
-        .replace(/\b\d{3,4}\b/g, '[REDACTED_CODE]');
+      const scrubbedReply = scrubReplyForJudgment(cleanedApprovalReply, active.sessionId);
       const rawSummary = `${active.merchantName} ${formatMinorUnits(active.totalMinor, active.currency)} — ${active.summary}`;
       const scrubbedSummary = this.redactor ? this.redactor.redact(redactLocalText(rawSummary, extra), active.sessionId) : redactLocalText(rawSummary, extra);
-      const run = await paymentReplyBattery.run(
-        port,
-        { summary: scrubbedSummary, reply: scrubbedReply },
-        { site: 'mod-payments.payment-reply' },
-      );
-      if (run.readings.decision.outcome === 'act') {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(new Error('Payment reply classification timed out')), 15_000);
+      (timer as unknown as { unref?: () => void }).unref?.();
+      let run: Awaited<ReturnType<typeof paymentReplyBattery.run>> | null = null;
+      try {
+        run = await paymentReplyBattery.run(
+          port,
+          { summary: scrubbedSummary, reply: scrubbedReply },
+          { site: 'mod-payments.payment-reply', signal: controller.signal },
+        );
+      } catch {
+        run = null;
+      } finally {
+        clearTimeout(timer);
+      }
+      if (run && run.readings.decision.outcome === 'act') {
         if (run.readings.decision.choice === 'approve') {
           this.approvePendingWindow(active.id, 'Approved via System One reply classification');
           return { handled: true, windowId: active.id, action: 'approved', evaluatedBy: 'system-one', reason: 'Owner approved purchase.' };
@@ -919,16 +1029,32 @@ export class PurchaseWindowManager {
    *   so the operator knows to check merchant receipt/email before retrying (prevents double-charging).
    * - Marks any past-expiry `pending_approval` / `awaiting_security_code` / `approved` windows as `expired`.
    */
-  runRecoverySweep(nowMs = Date.now()): {
+  runRecoverySweep(
+    nowMs = Date.now(),
+    options?: { readonly excludeWindowIds?: ReadonlySet<string> | undefined },
+  ): {
     readonly expiredCount: number;
     readonly abortedInFlightIds: readonly string[];
   } {
+    const excluded = options?.excludeWindowIds;
     const expiredRows = this.db.query<{ id: string; session_id: string }, [number]>(
       `SELECT id, session_id FROM mod_payment_windows
-       WHERE state IN ('pending_approval', 'awaiting_security_code', 'approved') AND expires_at <= ?`,
+       WHERE state IN ('pending_approval', 'awaiting_security_code', 'approved', 'filled') AND expires_at <= ?`,
     ).all(nowMs);
+    let expiredCount = 0;
     for (const r of expiredRows) {
-      this.transitionWindow(r.id, 'expired', 'Expired during boot recovery sweep');
+      if (excluded?.has(r.id)) continue;
+      try {
+        this.claimTransition(
+          r.id,
+          ['pending_approval', 'awaiting_security_code', 'approved', 'filled'],
+          'expired',
+          'Expired during boot recovery sweep',
+        );
+        expiredCount += 1;
+      } catch {
+        // Concurrently transitioned out of pre-fill state
+      }
     }
 
     const inFlightRows = this.db.query<{ id: string; session_id: string }, []>(
@@ -936,14 +1062,20 @@ export class PurchaseWindowManager {
     ).all();
     const abortedIds: string[] = [];
     for (const r of inFlightRows) {
-      this.transitionWindow(
-        r.id,
-        'aborted_on_boot',
-        'Daemon restarted while checkout was in progress; verify merchant confirmation before retrying to avoid duplicate charge.',
-      );
-      abortedIds.push(r.id);
+      if (excluded?.has(r.id)) continue;
+      try {
+        this.claimTransition(
+          r.id,
+          ['filling', 'submitted'],
+          'aborted_on_boot',
+          'Daemon restarted while checkout was in progress; verify merchant confirmation before retrying to avoid duplicate charge.',
+        );
+        abortedIds.push(r.id);
+      } catch {
+        // Concurrently transitioned out of in-flight state
+      }
     }
 
-    return { expiredCount: expiredRows.length, abortedInFlightIds: abortedIds };
+    return { expiredCount, abortedInFlightIds: abortedIds };
   }
 }

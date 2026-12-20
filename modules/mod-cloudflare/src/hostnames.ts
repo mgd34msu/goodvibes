@@ -117,6 +117,20 @@ export function assertValidHostname(raw: string, label = 'hostname'): string {
 }
 
 /**
+ * Validate a Cloudflare Tunnel ingress rule hostname.
+ * Accepts either a standard FQDN (`assertValidHostname`) or a valid single-leading-wildcard
+ * ingress pattern (`*.example.com`) so pre-existing wildcard rules on reused tunnels can be preserved.
+ */
+export function assertValidTunnelIngressHostname(raw: string, label = 'tunnel ingress hostname'): string {
+  const trimmed = cleanString(raw);
+  if (trimmed.startsWith('*.') && !trimmed.slice(2).includes('*')) {
+    const suffix = assertValidHostname(trimmed.slice(2), label);
+    return `*.${suffix}`;
+  }
+  return assertValidHostname(trimmed, label);
+}
+
+/**
  * Validate a DNS record name for general DNS upsert operations:
  * - rejects wildcards, schemes, ports, paths, spaces, traversal, IP literals, restricted hosts, and all-numeric TLDs
  * - permits RFC 8552 underscore-prefixed non-TLD labels (e.g. `_acme-challenge.example.com`, `_dmarc.example.com`)
@@ -272,7 +286,8 @@ export function deriveZoneHostname(label: string, zoneName: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 63) || 'daemon';
+    .slice(0, 63)
+    .replace(/-+$/g, '') || 'daemon';
   const safeZone = normalizeHostname(zoneName);
   return `${safeLabel}.${safeZone}`;
 }

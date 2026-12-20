@@ -135,7 +135,8 @@ export const AUTONOMY_LEVEL_SPECS: readonly AutonomyLevelSpec[] = Object.freeze(
 ]);
 
 export function getAutonomyLevelSpec(level: AutonomyLevel): AutonomyLevelSpec {
-  return AUTONOMY_LEVEL_SPECS.find((s) => s.level === level) ?? AUTONOMY_LEVEL_SPECS[2]!;
+  // Fail closed to 'off' (plan-only) on any unrecognized runtime value.
+  return AUTONOMY_LEVEL_SPECS.find((s) => s.level === level) ?? AUTONOMY_LEVEL_SPECS[0]!;
 }
 
 export function autonomyLevelToPermissionMode(level: AutonomyLevel): PermissionMode {
@@ -157,6 +158,8 @@ export function permissionModeToAutonomyLevel(
       return 'max';
     case 'yolo':
       return 'yolo';
+    default:
+      return 'off';
   }
 }
 
@@ -187,13 +190,16 @@ export const REASONING_EFFORTS = ['none', 'low', 'medium', 'high', 'max'] as con
 export const ReasoningEffortSchema = z.enum(REASONING_EFFORTS);
 export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
 
+export const MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024;
+export const MAX_ATTACHMENT_BASE64_CHARS = 24 * 1024 * 1024;
+
 export const AttachmentRecordSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
-  mimeType: z.string().min(1),
-  sizeBytes: z.number().int().nonnegative(),
-  dataBase64: z.string().optional(),
-  path: z.string().optional(),
+  id: z.string().min(1).max(256),
+  name: z.string().min(1).max(512),
+  mimeType: z.string().min(1).max(256),
+  sizeBytes: z.number().int().nonnegative().max(MAX_ATTACHMENT_BYTES),
+  dataBase64: z.string().max(MAX_ATTACHMENT_BASE64_CHARS).optional(),
+  path: z.string().max(4096).optional(),
 });
 export type AttachmentRecord = z.infer<typeof AttachmentRecordSchema>;
 
@@ -260,7 +266,7 @@ export const MessageRecordSchema = z.object({
   driverId: DriverIdSchema.optional(),
   deliveryState: MessageDeliveryStateSchema,
   tools: z.array(ToolActivitySummarySchema).optional(),
-  attachments: z.array(AttachmentRecordSchema).optional(),
+  attachments: z.array(AttachmentRecordSchema).max(32).optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });
@@ -270,6 +276,7 @@ export const QueuedMessageRecordSchema = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),
   content: z.string().min(1),
+  attachments: z.array(AttachmentRecordSchema).max(32).optional(),
   position: z.number().int().nonnegative(),
   createdAt: z.number().int(),
 });
@@ -316,11 +323,25 @@ export const FleetNodeRecordSchema = z.object({
 export type FleetNodeRecord = z.infer<typeof FleetNodeRecordSchema>;
 
 export const PreviewTargetRecordSchema = z.object({
-  id: z.string().min(1),
-  projectId: z.string().min(1),
-  port: z.number().int().positive(),
-  url: z.string().url(),
-  title: z.string(),
+  id: z.string().min(1).max(256),
+  projectId: z.string().min(1).max(256),
+  port: z.number().int().min(1).max(65535),
+  url: z
+    .string()
+    .url()
+    .max(2048)
+    .refine(
+      (raw) => {
+        try {
+          const parsed = new URL(raw);
+          return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+        } catch {
+          return false;
+        }
+      },
+      { message: 'Preview URL must use http:// or https://' },
+    ),
+  title: z.string().max(1024),
   alive: z.boolean(),
   detectedAt: z.number().int(),
 });
@@ -567,10 +588,12 @@ export function getEventDomain(event: SessionEvent): EventDomain {
 export const WEBSOCKET_CHUNK_CHARS = 64 * 1024;
 export const WEBSOCKET_MAX_MESSAGE_CHARS = 64 * 1024 * 1024;
 
+export const WEBSOCKET_MAX_CHUNKS = Math.ceil(WEBSOCKET_MAX_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS);
+
 export const WsChunkFrameSchema = z.object({
   type: z.literal('chunk'),
-  id: z.string().min(1),
-  index: z.number().int().nonnegative(),
+  id: z.string().min(1).max(256),
+  index: z.number().int().nonnegative().max(WEBSOCKET_MAX_CHUNKS),
   final: z.boolean(),
   data: z.string().max(WEBSOCKET_CHUNK_CHARS),
 });
@@ -579,21 +602,21 @@ export type WsChunkFrame = z.infer<typeof WsChunkFrameSchema>;
 export const WsClientFrameSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('rpc.request'),
-    requestId: z.string().min(1),
-    method: z.string().min(1),
+    requestId: z.string().min(1).max(256),
+    method: z.string().min(1).max(256),
     params: z.unknown().optional(),
-    idempotencyKey: z.string().optional(),
-    stepUpAssertion: z.string().optional(),
+    idempotencyKey: z.string().max(256).optional(),
+    stepUpAssertion: z.string().max(4096).optional(),
   }),
   z.object({
     kind: z.literal('subscribe'),
-    sinceSeq: z.number().int().nonnegative().optional(),
-    sessionId: z.string().optional(),
-    domains: z.array(EventDomainSchema).optional(),
+    sinceSeq: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+    sessionId: z.string().max(256).optional(),
+    domains: z.array(EventDomainSchema).max(EVENT_DOMAINS.length).optional(),
   }),
   z.object({
     kind: z.literal('unsubscribe'),
-    sessionId: z.string().optional(),
+    sessionId: z.string().max(256).optional(),
   }),
   z.object({ kind: z.literal('ping'), ts: z.number().int() }),
 ]);
@@ -655,10 +678,90 @@ export interface ModuleToolRegistration {
   readonly execute: (input: unknown, ctx: { readonly cwd: string; readonly workspaceRoot: string; readonly sessionId: string }) => Promise<{ readonly output: string; readonly isError?: boolean; readonly detail?: string }>;
 }
 
+export interface ModuleEventFilter {
+  readonly domains?: readonly EventDomain[] | undefined;
+  readonly sessionId?: string | undefined;
+}
+
+export const OUTBOX_REPLAY_CLASSES = ['replay_safe', 'process_bound'] as const;
+export const OutboxReplayClassSchema = z.enum(OUTBOX_REPLAY_CLASSES);
+export type OutboxReplayClass = z.infer<typeof OutboxReplayClassSchema>;
+
+export interface ModuleOutboxHandlerOptions {
+  readonly replayClass?: OutboxReplayClass | undefined;
+}
+
+export type ModuleOutboxHandler = (payload: unknown) => Promise<void>;
+
+export const MODULE_HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'] as const;
+export const ModuleHttpMethodSchema = z.enum(MODULE_HTTP_METHODS);
+export type ModuleHttpMethod = z.infer<typeof ModuleHttpMethodSchema>;
+
+export const MODULE_HTTP_AUTH_MODES = ['owner', 'device', 'public'] as const;
+export const ModuleHttpAuthModeSchema = z.enum(MODULE_HTTP_AUTH_MODES);
+export type ModuleHttpAuthMode = z.infer<typeof ModuleHttpAuthModeSchema>;
+
+export interface ModuleHttpRequest {
+  readonly method: ModuleHttpMethod;
+  readonly path: string;
+  readonly query?: Readonly<Record<string, string>> | undefined;
+  readonly params?: Readonly<Record<string, string>> | undefined;
+  readonly headers?: Readonly<Record<string, string>> | undefined;
+  readonly body?: unknown;
+  readonly rawBody?: string | undefined;
+  readonly principal?: string | undefined;
+}
+
+export interface ModuleHttpResponse {
+  readonly status: number;
+  readonly headers?: Readonly<Record<string, string>> | undefined;
+  readonly body?: unknown;
+}
+
+export interface ModuleHttpRouteRegistration {
+  readonly method: ModuleHttpMethod;
+  readonly path: string;
+  readonly auth?: ModuleHttpAuthMode | undefined;
+  readonly description?: string | undefined;
+  readonly handler: (req: ModuleHttpRequest) => Promise<ModuleHttpResponse> | ModuleHttpResponse;
+}
+
+/** Strict SQLite identifier pattern for module storage suffixes and sanitized module IDs. */
+export const MODULE_STORAGE_IDENTIFIER_PATTERN = /^[a-z][a-z0-9_]{0,47}$/;
+
+export interface ModuleStorageNamespace {
+  readonly moduleId: string;
+  readonly tablePrefix: string;
+  readonly tableName: (suffix: string) => string;
+}
+
+export interface ModuleOutboxEnqueueOptions {
+  readonly sessionId?: string | undefined;
+  readonly replayClass?: OutboxReplayClass | undefined;
+  readonly maxAttempts?: number | undefined;
+  readonly idempotencyKey?: string | undefined;
+}
+
 export interface ModuleContext {
   readonly registerRpc: <TInput, TOutput>(reg: RpcMethodRegistration<TInput, TOutput>) => void;
   readonly registerTool?: ((tool: ModuleToolRegistration) => void) | undefined;
   readonly publishEvent: (event: SessionEvent, sessionId?: string) => EventEnvelope;
+  readonly subscribeEvents?: ((
+    handler: (envelope: EventEnvelope) => void,
+    filter?: ModuleEventFilter,
+  ) => () => void) | undefined;
+  readonly registerOutboxHandler?: ((
+    kind: string,
+    handler: ModuleOutboxHandler,
+    opts?: ModuleOutboxHandlerOptions,
+  ) => void) | undefined;
+  readonly enqueueOutbox?: ((
+    kind: string,
+    payload: Readonly<Record<string, unknown>>,
+    idempotencyKeyOrOpts?: string | ModuleOutboxEnqueueOptions,
+  ) => string) | undefined;
+  readonly registerHttpRoute?: ((route: ModuleHttpRouteRegistration) => void) | undefined;
+  readonly getStorageNamespace?: (() => ModuleStorageNamespace) | undefined;
 }
 
 export interface GoodVibesModule {

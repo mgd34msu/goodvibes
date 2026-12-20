@@ -64,6 +64,8 @@ function parseProtectedHttpsUrl(input: string | URL | Request, host: string): UR
     const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const parsed = new URL(raw);
     if (parsed.protocol !== 'https:') return null;
+    if (parsed.port !== '') return null;
+    if (parsed.username !== '' || parsed.password !== '') return null;
     if (normalizeHostname(parsed.hostname) !== host) return null;
     return parsed;
   } catch {
@@ -149,6 +151,9 @@ export function withCloudflareAccess(
 
       const sameProtectedHttpsOrigin =
         nextUrl.protocol === 'https:'
+        && nextUrl.port === ''
+        && nextUrl.username === ''
+        && nextUrl.password === ''
         && normalizeHostname(nextUrl.hostname) === host
         && nextUrl.origin === initialUrl.origin;
 
@@ -335,8 +340,9 @@ export class CloudflareAccessManager {
 
   /**
    * Ensure a GoodVibes-managed Access Application protects `domain`.
-   * Foreign Access Applications (whose `name !== ACCESS_APP_NAME` and not explicitly targeted by `appId`)
-   * are NEVER overwritten so we never lock out existing operators.
+   * Foreign Access Applications (whose `name !== appName`) and applications protecting a
+   * different domain are NEVER mutated in place so we never lock out existing operators or
+   * strip Zero Trust Access from another live hostname.
    */
   async ensureManagedApp(
     accountId: string,
@@ -345,6 +351,7 @@ export class CloudflareAccessManager {
       readonly appId?: string | undefined;
       readonly appName?: string | undefined;
       readonly policies?: readonly CloudflareAccessPolicyInput[] | undefined;
+      readonly prefetchedApp?: CloudflareAccessAppRecord | null | undefined;
       readonly onAppCreated?: ((app: CloudflareAccessAppRecord) => void) | undefined;
     },
   ): Promise<{
@@ -352,22 +359,62 @@ export class CloudflareAccessManager {
     readonly policies: readonly CloudflareAccessPolicyRecord[];
     readonly skippedForeignApp?: CloudflareAccessAppRecord | undefined;
     readonly created: boolean;
+    readonly previousApp?: CloudflareAccessAppRecord | undefined;
+    readonly previousPolicies?: readonly CloudflareAccessPolicyRecord[] | undefined;
   }> {
     const domain = assertValidHostname(input.domain, 'Access application domain');
     const appName = cleanString(input.appName) || ACCESS_APP_NAME;
     const validatedPolicies = (input.policies ?? []).map((p) => validateAccessPolicyInput(p));
+    const seenPolicyNames = new Set<string>();
+    for (const policy of validatedPolicies) {
+      const normalizedName = policy.name.trim().toLowerCase();
+      if (seenPolicyNames.has(normalizedName)) {
+        throw new CloudflareControlPlaneError(
+          `Duplicate Cloudflare Access policy name "${policy.name}" is not allowed.`,
+          'CLOUDFLARE_DUPLICATE_ACCESS_POLICY',
+          400,
+        );
+      }
+      seenPolicyNames.add(normalizedName);
+    }
 
     let app: CloudflareAccessAppRecord | undefined;
     let created = false;
+    let previousApp: CloudflareAccessAppRecord | undefined;
+    let previousPolicies: readonly CloudflareAccessPolicyRecord[] | undefined;
+
     if (input.appId) {
-      app = await this.client.updateAccessApplication(accountId, input.appId, { name: appName, domain });
+      const existingApp =
+        input.prefetchedApp !== undefined && input.prefetchedApp !== null && input.prefetchedApp.id === input.appId
+          ? input.prefetchedApp
+          : await this.client.getAccessApplication(accountId, input.appId);
+      if (existingApp.name !== appName) {
+        return { policies: [], skippedForeignApp: existingApp, created: false };
+      }
+      const existingDomain = normalizeHostname(existingApp.domain);
+      if (!existingDomain || existingDomain !== domain) {
+        throw new CloudflareControlPlaneError(
+          `Refusing to mutate Cloudflare Access application "${existingApp.id}" in place because its current domain "${existingApp.domain || 'unknown'}" does not match target domain "${domain}".`,
+          'CLOUDFLARE_ACCESS_APP_DOMAIN_MISMATCH',
+          409,
+        );
+      }
+      previousApp = existingApp;
+      previousPolicies = await this.client.listAccessPolicies(accountId, existingApp.id);
+      app = await this.client.updateAccessApplication(accountId, existingApp.id, { name: appName, domain });
     } else {
-      const existing = await this.client.listAccessApplications(accountId, { domain });
-      const match = existing.find((a) => normalizeHostname(a.domain) === domain);
+      const match =
+        input.prefetchedApp !== undefined
+          ? (input.prefetchedApp ?? undefined)
+          : (await this.client.listAccessApplications(accountId, { domain })).find(
+              (a) => normalizeHostname(a.domain) === domain,
+            );
       if (match && match.name !== appName) {
         return { policies: [], skippedForeignApp: match, created: false };
       }
       if (match) {
+        previousApp = match;
+        previousPolicies = await this.client.listAccessPolicies(accountId, match.id);
         app = await this.client.updateAccessApplication(accountId, match.id, { name: appName, domain });
       } else {
         app = await this.client.createAccessApplication(accountId, { name: appName, domain });
@@ -376,25 +423,111 @@ export class CloudflareAccessManager {
     }
 
     try {
-      const existingPolicies = await this.client.listAccessPolicies(accountId, app.id);
+      const existingPolicies = previousPolicies ?? (await this.client.listAccessPolicies(accountId, app.id));
       const ensuredPolicies: CloudflareAccessPolicyRecord[] = [];
+      const keptPolicyIds = new Set<string>();
       for (const desired of validatedPolicies) {
-        const matchPolicy = existingPolicies.find((p) => p.name === desired.name);
+        const matchPolicy = existingPolicies.find((p) => !keptPolicyIds.has(p.id) && p.name === desired.name);
         if (matchPolicy) {
-          ensuredPolicies.push(await this.client.updateAccessPolicy(accountId, app.id, matchPolicy.id, desired));
+          const updated = await this.client.updateAccessPolicy(accountId, app.id, matchPolicy.id, desired);
+          ensuredPolicies.push(updated);
+          keptPolicyIds.add(matchPolicy.id);
+          if (updated.id) keptPolicyIds.add(updated.id);
         } else {
-          ensuredPolicies.push(await this.client.createAccessPolicy(accountId, app.id, desired));
+          const createdPolicy = await this.client.createAccessPolicy(accountId, app.id, desired);
+          ensuredPolicies.push(createdPolicy);
+          if (createdPolicy.id) keptPolicyIds.add(createdPolicy.id);
+        }
+      }
+      if (input.policies !== undefined) {
+        for (const stale of existingPolicies) {
+          if (stale.id && !keptPolicyIds.has(stale.id)) {
+            try {
+              await this.client.deleteAccessPolicy(accountId, app.id, stale.id);
+            } catch (delErr) {
+              if (!(delErr instanceof CloudflareControlPlaneError && delErr.status === 404)) {
+                throw delErr;
+              }
+            }
+          }
         }
       }
       if (created && app.id) {
         input.onAppCreated?.(app);
       }
-      return { app, policies: ensuredPolicies, created };
+      return {
+        app,
+        policies: ensuredPolicies,
+        created,
+        ...(!created && previousApp ? { previousApp } : {}),
+        ...(!created && previousPolicies ? { previousPolicies } : {}),
+      };
     } catch (err) {
       if (created && app.id) {
         await this.client.deleteAccessApplication(accountId, app.id).catch(() => {});
+      } else if (!created && previousApp && previousPolicies) {
+        await restoreAccessApplicationState(this.client, accountId, previousApp, previousPolicies).catch(() => {});
       }
       throw err;
+    }
+  }
+}
+
+/** Restore a previously mutated Cloudflare Access application and its policies to their prior state. */
+export async function restoreAccessApplicationState(
+  client: CloudflareApiClient,
+  accountId: string,
+  previousApp: CloudflareAccessAppRecord,
+  previousPolicies: readonly CloudflareAccessPolicyRecord[],
+): Promise<void> {
+  const previousType =
+    previousApp.type === 'self_hosted'
+    || previousApp.type === 'saas'
+    || previousApp.type === 'ssh'
+    || previousApp.type === 'vnc'
+    || previousApp.type === 'app_launcher'
+      ? previousApp.type
+      : undefined;
+  await client.updateAccessApplication(accountId, previousApp.id, {
+    name: previousApp.name,
+    domain: previousApp.domain,
+    ...(previousType ? { type: previousType } : {}),
+    ...(previousApp.sessionDuration ? { sessionDuration: previousApp.sessionDuration } : {}),
+  });
+
+  const currentPolicies = await client.listAccessPolicies(accountId, previousApp.id);
+  const keptPolicyIds = new Set<string>();
+
+  for (const prev of previousPolicies) {
+    const policyInput: CloudflareAccessPolicyInput = {
+      name: prev.name,
+      decision: prev.decision,
+      ...(prev.precedence !== undefined ? { precedence: prev.precedence } : {}),
+      include: prev.include,
+      ...(prev.exclude && prev.exclude.length > 0 ? { exclude: prev.exclude } : {}),
+      ...(prev.require && prev.require.length > 0 ? { require: prev.require } : {}),
+      ...(prev.sessionDuration ? { sessionDuration: prev.sessionDuration } : {}),
+    };
+    const existing = currentPolicies.find((p) => p.id === prev.id && !keptPolicyIds.has(p.id));
+    if (existing) {
+      const updated = await client.updateAccessPolicy(accountId, previousApp.id, existing.id, policyInput);
+      keptPolicyIds.add(existing.id);
+      if (updated.id) keptPolicyIds.add(updated.id);
+    } else {
+      const recreated = await client.createAccessPolicy(accountId, previousApp.id, policyInput);
+      if (recreated.id) keptPolicyIds.add(recreated.id);
+    }
+  }
+
+  for (const current of currentPolicies) {
+    if (current.id && !keptPolicyIds.has(current.id)) {
+      try {
+        await client.deleteAccessPolicy(accountId, previousApp.id, current.id);
+      } catch (delErr) {
+        if (!(delErr instanceof CloudflareControlPlaneError && delErr.status === 404)) {
+          throw delErr;
+        }
+      }
     }
   }
 }
@@ -851,7 +984,10 @@ export function extractAccessJwtFromHeaders(
   options?: { readonly allowCookieFallback?: boolean | undefined },
 ): string | null {
   const readHeader = (name: string): string | null => {
-    if (headers instanceof Headers) return headers.get(name);
+    if (headers instanceof Headers) {
+      const val = headers.get(name)?.trim() ?? '';
+      return val || null;
+    }
     const lower = name.toLowerCase();
     for (const [k, v] of Object.entries(headers)) {
       if (k.toLowerCase() === lower && typeof v === 'string' && v.trim()) return v.trim();

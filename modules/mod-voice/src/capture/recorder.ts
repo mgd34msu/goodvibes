@@ -1,4 +1,6 @@
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
 import { buildSanitizedEnv, spawnContainedProcess, stopChildGracefully, type ContainedProcessHandle } from '@goodvibes/sandbox';
 import {
@@ -7,6 +9,7 @@ import {
   computePcmRms,
   createSpeexNoiseSuppression,
   encodePcm16ToWav,
+  validateCaptureSampleRate,
   type NoiseSuppressionStage,
 } from './noise-suppression.ts';
 
@@ -46,19 +49,80 @@ function buildAudioRecorderChildEnv(sourceEnv: Readonly<Record<string, string | 
   return buildSanitizedEnv(sourceEnv, preserved);
 }
 
+const MAX_AUDIO_DEVICE_LEN = 128;
+const PIPEWIRE_PULSE_DEVICE_RE = /^[A-Za-z0-9@][A-Za-z0-9@._:,=-]{0,127}$/;
+const ALSA_SAFE_DEVICE_RE = /^(?:default|sysdefault|pulse|pipewire|hw|plughw|dsnoop|dmix|asym|front|rear|center_lfe|side|surround(?:21|40|41|50|51|71)|iec958|spdif|hdmi)(?::[A-Za-z0-9_.,=-]{1,96})?$/;
+// macOS avfoundation audio-only device syntax: `:N`, `:<audioName>`, `none:N`, or `none:<audioName>`
+// Strictly rejects video/screen-capture prefixes such as `0:0`, `1:0`, or bare `0`.
+const DARWIN_AVFOUNDATION_DEVICE_RE = /^(?:none)?:(?:\d{1,4}|[A-Za-z0-9][A-Za-z0-9 _.,()-]{0,95})$/i;
+const PLATFORM_AUDIO_DEVICE_RE = /^(?:audio=)?[A-Za-z0-9][A-Za-z0-9 _.,:()-]{0,127}$/;
+const FORBIDDEN_DEVICE_CHAR_RE = /[|!&;$`'"\\/<>{}[\]*?~]/;
+const FORBIDDEN_ALSA_PLUGIN_PREFIX_RE = /^(?:file|tee|extplug|ioplug|ladspa|null|shm|hooks|multi|route|plug|rate|copy|linear|alaw|mulaw|adpcm|lfloat|meter|mmap_emul)\s*:/i;
+
+export function validateAudioCaptureDevice(
+  device: string | undefined,
+  backend?: RecorderBackendKind,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  if (device === undefined) return undefined;
+  if (/[\x00-\x1f\x7f]/.test(device)) {
+    throw new Error('Invalid audio capture device identifier: control characters are not allowed.');
+  }
+  const dev = device.trim();
+  if (!dev) return undefined;
+  if (dev.length > MAX_AUDIO_DEVICE_LEN) {
+    throw new Error(`Invalid audio capture device identifier: exceeds maximum length (${MAX_AUDIO_DEVICE_LEN}).`);
+  }
+  if (dev.startsWith('-')) {
+    throw new Error(`Invalid audio capture device identifier "${redactLocalText(dev)}": must not start with "-".`);
+  }
+  if (FORBIDDEN_DEVICE_CHAR_RE.test(dev)) {
+    throw new Error(`Invalid audio capture device identifier "${redactLocalText(dev)}": shell/pipe metacharacters and quotes are not allowed.`);
+  }
+  if (FORBIDDEN_ALSA_PLUGIN_PREFIX_RE.test(dev)) {
+    throw new Error(`Invalid audio capture device identifier "${redactLocalText(dev)}": ALSA virtual plugin specifications are not allowed.`);
+  }
+  if (!backend) {
+    if (platform === 'darwin' && dev.includes(':') && !DARWIN_AVFOUNDATION_DEVICE_RE.test(dev)) {
+      throw new Error(`Invalid avfoundation audio capture device identifier "${redactLocalText(dev)}": audio-only specification (":<index|name>" or "none:<index|name>") is required.`);
+    }
+    if (!PIPEWIRE_PULSE_DEVICE_RE.test(dev) && !DARWIN_AVFOUNDATION_DEVICE_RE.test(dev) && !PLATFORM_AUDIO_DEVICE_RE.test(dev)) {
+      throw new Error(`Invalid audio capture device identifier "${redactLocalText(dev)}".`);
+    }
+    return dev;
+  }
+  if (backend === 'pw-record' || backend === 'parecord') {
+    if (!PIPEWIRE_PULSE_DEVICE_RE.test(dev)) {
+      throw new Error(`Invalid ${backend} audio capture device identifier "${redactLocalText(dev)}".`);
+    }
+    return dev;
+  }
+  const usesAlsa = backend === 'arecord' || (platform !== 'darwin' && platform !== 'win32');
+  if (usesAlsa) {
+    if (!ALSA_SAFE_DEVICE_RE.test(dev)) {
+      throw new Error(`Invalid ALSA audio capture device identifier "${redactLocalText(dev)}": only safe hardware/default ALSA PCM names are allowed.`);
+    }
+    return dev;
+  }
+  if (backend === 'ffmpeg' && platform === 'darwin') {
+    if (!DARWIN_AVFOUNDATION_DEVICE_RE.test(dev)) {
+      throw new Error(`Invalid avfoundation audio capture device identifier "${redactLocalText(dev)}": audio-only specification (":<index|name>" or "none:<index|name>") is required.`);
+    }
+    return dev;
+  }
+  if (!PLATFORM_AUDIO_DEVICE_RE.test(dev)) {
+    throw new Error(`Invalid ${backend} audio capture device identifier "${redactLocalText(dev)}".`);
+  }
+  return dev;
+}
+
 export function buildRecorderCommand(
   backend: RecorderBackendKind,
   options?: { readonly sampleRate?: number | undefined; readonly device?: string | undefined; readonly platform?: NodeJS.Platform | undefined },
 ): RecorderCommandSpec {
-  const rate = options?.sampleRate ?? CAPTURE_SAMPLE_RATE;
-  if (options?.device !== undefined && /[\r\n\0]/.test(options.device)) {
-    throw new Error('Invalid audio capture device identifier: control characters are not allowed.');
-  }
-  const dev = options?.device?.trim();
-  if (dev && dev.startsWith('-')) {
-    throw new Error(`Invalid audio capture device identifier "${redactLocalText(dev)}": must not start with "-".`);
-  }
+  const rate = validateCaptureSampleRate(options?.sampleRate ?? CAPTURE_SAMPLE_RATE);
   const platform = options?.platform ?? process.platform;
+  const dev = validateAudioCaptureDevice(options?.device, backend, platform);
 
   if (backend === 'pw-record') {
     const args = ['pw-record', '--format=s16', `--rate=${rate}`, '--channels=1'];
@@ -151,10 +215,42 @@ export interface PushToTalkResult {
  * - Computes RMS silence floor so accidental key-presses with no speech aren't billed to cloud STT
  * - Encodes clean mono 16kHz RIFF WAV on `stop()` and tears down child process via `stopChildGracefully`
  */
+function resolveVoiceRecorderCwd(): { readonly cwd: string; readonly ephemeral: boolean } {
+  const baseTmp = tmpdir();
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  const candidate = join(baseTmp, uid !== null ? `goodvibes-voice-${uid}` : 'goodvibes-voice');
+  try {
+    try {
+      mkdirSync(candidate, { mode: 0o700 });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== 'EEXIST') throw err;
+    }
+    const st = lstatSync(candidate);
+    const uidMatches = uid === null || st.uid === uid;
+    if (!st.isSymbolicLink() && st.isDirectory() && uidMatches) {
+      if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+        chmodSync(candidate, 0o700);
+      }
+      return { cwd: candidate, ephemeral: false };
+    }
+  } catch {
+    // Fall through to an atomic private per-session temp directory
+  }
+  const fallback = mkdtempSync(join(baseTmp, 'goodvibes-voice-'));
+  if (process.platform !== 'win32') {
+    try { chmodSync(fallback, 0o700); } catch { /* ignore */ }
+  }
+  return { cwd: fallback, ephemeral: true };
+}
+
 export class PushToTalkSession {
   private child: ContainedProcessHandle | null = null;
+  private ephemeralCwd: string | null = null;
   private stdoutDone: Promise<void> | null = null;
   private stderrDone: Promise<void> | null = null;
+  private stdoutReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  private stderrReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   private stderrText = '';
   private noiseStage: NoiseSuppressionStage | null = null;
   private readonly chunks: Float32Array[] = [];
@@ -166,7 +262,10 @@ export class PushToTalkSession {
   private readonly sampleRate: number;
   private maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
   private stopInFlight: Promise<void> | null = null;
+  private starting = false;
   private cancelled = false;
+  private finishing = false;
+  private timedOut = false;
 
   constructor(
     private readonly options?: {
@@ -179,12 +278,33 @@ export class PushToTalkSession {
       readonly stopChild?: typeof stopChildGracefully | undefined;
       readonly discoverBackends?: typeof discoverRecorderBackends | undefined;
       readonly createNoiseSuppression?: typeof createSpeexNoiseSuppression | undefined;
+      readonly onTimeout?: (() => void) | undefined;
     },
   ) {
-    this.sampleRate = options?.sampleRate ?? CAPTURE_SAMPLE_RATE;
-    this.maxDurationMs = Math.max(1_000, Math.min(options?.maxDurationMs ?? 60_000, 120_000));
+    this.sampleRate = validateCaptureSampleRate(options?.sampleRate ?? CAPTURE_SAMPLE_RATE);
+    const rawMaxDurationMs = options?.maxDurationMs ?? 60_000;
+    if (typeof rawMaxDurationMs !== 'number' || !Number.isFinite(rawMaxDurationMs) || rawMaxDurationMs <= 0) {
+      throw new RangeError(`Invalid maxDurationMs: ${String(rawMaxDurationMs)} (expected finite positive number)`);
+    }
+    this.maxDurationMs = Math.floor(Math.max(1_000, Math.min(rawMaxDurationMs, 120_000)));
     this.maxSamples = Math.floor((this.sampleRate * this.maxDurationMs) / 1000);
-    this.silenceRmsFloor = options?.silenceRmsFloor ?? 120;
+    const rawSilenceRmsFloor = options?.silenceRmsFloor ?? 120;
+    if (typeof rawSilenceRmsFloor !== 'number' || !Number.isFinite(rawSilenceRmsFloor) || rawSilenceRmsFloor < 0) {
+      throw new RangeError(`Invalid silenceRmsFloor: ${String(rawSilenceRmsFloor)} (expected finite non-negative number)`);
+    }
+    this.silenceRmsFloor = rawSilenceRmsFloor;
+  }
+
+  private cleanupEphemeralCwd(): void {
+    const dir = this.ephemeralCwd;
+    this.ephemeralCwd = null;
+    if (dir) {
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
+
+  hasTimedOut(): boolean {
+    return this.timedOut;
   }
 
   private clearMaxDurationTimer(): void {
@@ -209,10 +329,18 @@ export class PushToTalkSession {
     return this.stopInFlight;
   }
 
+  private triggerTimeoutOnce(): void {
+    if (this.timedOut || this.cancelled || this.finishing) return;
+    this.timedOut = true;
+    void this.stopActiveChild();
+    try { this.options?.onTimeout?.(); } catch { /* ignore */ }
+  }
+
   /** Feed raw 16-bit little-endian signed PCM bytes (used by live subprocess stdout AND deterministic unit tests). */
   pushRawPcm16Bytes(buf: Uint8Array): void {
+    if (this.cancelled) return;
     if (this.totalSamples >= this.maxSamples) {
-      if (this.child) void this.stopActiveChild();
+      this.triggerTimeoutOnce();
       return;
     }
     if (buf.length === 0) return;
@@ -237,32 +365,33 @@ export class PushToTalkSession {
     }
     this.chunks.push(frame);
     this.totalSamples += count;
-    if (this.totalSamples >= this.maxSamples && this.child) {
-      void this.stopActiveChild();
+    if (this.totalSamples >= this.maxSamples) {
+      this.triggerTimeoutOnce();
     }
   }
 
   async start(options?: { readonly backend?: RecorderBackendKind | undefined; readonly device?: string | undefined }): Promise<RecorderCommandSpec> {
-    if (this.cancelled) {
+    if (this.cancelled || this.finishing) {
       throw new Error('Capture cancelled');
     }
-    if (this.child) {
+    if (this.child || this.starting) {
       throw new Error('PushToTalkSession is already active.');
     }
-    if (this.options?.enableNoiseSuppression ?? true) {
-      const createNs = this.options?.createNoiseSuppression ?? createSpeexNoiseSuppression;
-      this.noiseStage = await createNs({
-        frameSamples: SPEEX_BLOCK_SAMPLES,
-        sampleRate: this.sampleRate,
-      });
-      if (this.cancelled) {
-        this.noiseStage.close();
-        this.noiseStage = null;
-        throw new Error('Capture cancelled');
-      }
-    }
+    this.starting = true;
     try {
-      if (this.cancelled) {
+      if (this.options?.enableNoiseSuppression ?? true) {
+        const createNs = this.options?.createNoiseSuppression ?? createSpeexNoiseSuppression;
+        const stage = await createNs({
+          frameSamples: SPEEX_BLOCK_SAMPLES,
+          sampleRate: this.sampleRate,
+        });
+        if (this.cancelled || this.finishing) {
+          stage.close();
+          throw new Error('Capture cancelled');
+        }
+        this.noiseStage = stage;
+      }
+      if (this.cancelled || this.finishing) {
         throw new Error('Capture cancelled');
       }
       const discover = this.options?.discoverBackends ?? discoverRecorderBackends;
@@ -273,8 +402,12 @@ export class PushToTalkSession {
       }
       const spec = buildRecorderCommand(chosen, { sampleRate: this.sampleRate, device: options?.device });
       const spawnFn = this.options?.spawnProcess ?? spawnContainedProcess;
+      const resolvedCwd = resolveVoiceRecorderCwd();
+      if (resolvedCwd.ephemeral) {
+        this.ephemeralCwd = resolvedCwd.cwd;
+      }
       this.child = spawnFn(spec.command, {
-        cwd: tmpdir(),
+        cwd: resolvedCwd.cwd,
         env: buildAudioRecorderChildEnv(process.env),
         sandboxPolicy: 'host',
         stdout: 'pipe',
@@ -284,7 +417,7 @@ export class PushToTalkSession {
       this.clearMaxDurationTimer();
       const timer = setTimeout(() => {
         this.maxDurationTimer = null;
-        void this.stopActiveChild();
+        this.triggerTimeoutOnce();
       }, this.maxDurationMs);
       (timer as unknown as { unref?: () => void }).unref?.();
       this.maxDurationTimer = timer;
@@ -293,15 +426,20 @@ export class PushToTalkSession {
       if (stdout && typeof stdout !== 'number') {
         this.stdoutDone = (async () => {
           const reader = stdout.getReader();
+          this.stdoutReader = reader;
           try {
-            while (true) {
+            while (!this.cancelled) {
               const { done, value } = await reader.read();
-              if (done) break;
+              if (done || this.cancelled) break;
               if (value) this.pushRawPcm16Bytes(value);
-              if (this.totalSamples >= this.maxSamples) break;
+              if (this.totalSamples >= this.maxSamples) {
+                await reader.cancel().catch(() => {});
+                break;
+              }
             }
           } catch { /* closed */ } finally {
-            reader.releaseLock();
+            if (this.stdoutReader === reader) this.stdoutReader = null;
+            try { reader.releaseLock(); } catch { /* ignore */ }
           }
         })();
       }
@@ -309,33 +447,54 @@ export class PushToTalkSession {
       if (stderr && typeof stderr !== 'number') {
         this.stderrDone = (async () => {
           const reader = stderr.getReader();
+          this.stderrReader = reader;
           const decoder = new TextDecoder();
           try {
-            while (true) {
+            while (!this.cancelled) {
               const { done, value } = await reader.read();
-              if (done) break;
+              if (done || this.cancelled) break;
               if (value && this.stderrText.length < 16_384) {
                 this.stderrText += decoder.decode(value, { stream: true });
                 if (this.stderrText.length > 16_384) this.stderrText = this.stderrText.slice(0, 16_384);
               }
             }
           } catch { /* closed */ } finally {
-            reader.releaseLock();
+            if (this.stderrReader === reader) this.stderrReader = null;
+            try { reader.releaseLock(); } catch { /* ignore */ }
           }
         })();
       }
       return spec;
     } catch (err) {
       await this.stopActiveChild();
+      this.cleanupEphemeralCwd();
       this.noiseStage?.close();
       this.noiseStage = null;
       throw err;
+    } finally {
+      this.starting = false;
     }
   }
 
   async cancel(): Promise<void> {
     this.cancelled = true;
-    await this.stopActiveChild();
+    this.chunks.length = 0;
+    this.totalSamples = 0;
+    this.carryByte = null;
+    await Promise.allSettled([
+      this.stdoutReader?.cancel(),
+      this.stderrReader?.cancel(),
+      this.stopActiveChild(),
+    ]);
+    if (this.stdoutDone) {
+      await this.stdoutDone.catch(() => {});
+      this.stdoutDone = null;
+    }
+    if (this.stderrDone) {
+      await this.stderrDone.catch(() => {});
+      this.stderrDone = null;
+    }
+    this.cleanupEphemeralCwd();
     this.noiseStage?.close();
     this.noiseStage = null;
     this.chunks.length = 0;
@@ -344,7 +503,7 @@ export class PushToTalkSession {
   }
 
   async finish(): Promise<PushToTalkResult> {
-    this.cancelled = true;
+    this.finishing = true;
     await this.stopActiveChild();
     if (this.stdoutDone) {
       await this.stdoutDone.catch(() => {});
@@ -354,6 +513,7 @@ export class PushToTalkSession {
       await this.stderrDone.catch(() => {});
       this.stderrDone = null;
     }
+    this.cleanupEphemeralCwd();
 
     const merged = new Float32Array(this.totalSamples);
     let offset = 0;

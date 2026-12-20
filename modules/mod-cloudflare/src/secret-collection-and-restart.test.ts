@@ -177,6 +177,9 @@ describe('mod-cloudflare', () => {
             },
           });
         }
+        if (method === 'GET' && path === '/user/tokens/verify') {
+          return Response.json({ success: true, result: { id: `tok_op_${createCount}`, status: 'active' } });
+        }
         if (method === 'DELETE' && path.startsWith('/user/tokens/')) {
           revokedIds.push(path.slice('/user/tokens/'.length));
           return Response.json({ success: true, result: { id: path.slice('/user/tokens/'.length) } });
@@ -230,10 +233,10 @@ describe('mod-cloudflare', () => {
       zoneId: 'zone_B',
       zoneName: 'beta.example.com',
       tunnelId: 'tun_B',
-      tunnelTokenRef: formatVaultSecretRef('TUN_B_TOK'),
+      tunnelTokenRef: formatVaultSecretRef('CLOUDFLARE_TUN_B_TOK'),
       accessAppId: 'app_B',
       kvNamespaceId: 'kv_B',
-      apiTokenRef: formatVaultSecretRef('CUSTOM_B_TOK'),
+      apiTokenRef: formatVaultSecretRef('CLOUDFLARE_CUSTOM_B_TOK'),
     });
 
     const switchedBack = await mgr.createOperationalToken({
@@ -329,11 +332,11 @@ describe('mod-cloudflare', () => {
     const envAccessId = ['cf', 'r9', 'env', 'accid', '3004'].join('_');
     const envAccessSecret = ['cf', 'r9', 'env', 'accsec', '3005'].join('_');
 
-    vault.set('CUSTOM_API', customApi);
-    vault.set('CUSTOM_TUNNEL', customTunnel);
-    vault.set('CUSTOM_ACCESS', JSON.stringify({ clientId: customAccessId, clientSecret: customAccessSecret }));
-    vault.set('CUSTOM_WOP', customWorkerOp);
-    vault.set('CUSTOM_WCLI', customWorkerClient);
+    vault.set('CLOUDFLARE_CUSTOM_API', customApi);
+    vault.set('CLOUDFLARE_CUSTOM_TUNNEL', customTunnel);
+    vault.set('CLOUDFLARE_CUSTOM_ACCESS', JSON.stringify({ clientId: customAccessId, clientSecret: customAccessSecret }));
+    vault.set('CLOUDFLARE_CUSTOM_WOP', customWorkerOp);
+    vault.set('CLOUDFLARE_CUSTOM_WCLI', customWorkerClient);
 
     vault.set(CLOUDFLARE_OPERATIONAL_TOKEN_KEY, defaultOp);
     vault.set(CLOUDFLARE_API_TOKEN_KEY, defaultApi);
@@ -385,11 +388,11 @@ describe('mod-cloudflare', () => {
 
     mgr.state.updateConfig({
       accountId: 'acc_shadow',
-      apiTokenRef: formatVaultSecretRef('CUSTOM_API'),
-      tunnelTokenRef: formatVaultSecretRef('CUSTOM_TUNNEL'),
-      accessServiceTokenRef: formatVaultSecretRef('CUSTOM_ACCESS'),
-      workerTokenRef: formatVaultSecretRef('CUSTOM_WOP'),
-      workerClientTokenRef: formatVaultSecretRef('CUSTOM_WCLI'),
+      apiTokenRef: formatVaultSecretRef('CLOUDFLARE_CUSTOM_API'),
+      tunnelTokenRef: formatVaultSecretRef('CLOUDFLARE_CUSTOM_TUNNEL'),
+      accessServiceTokenRef: formatVaultSecretRef('CLOUDFLARE_CUSTOM_ACCESS'),
+      workerTokenRef: formatVaultSecretRef('CLOUDFLARE_CUSTOM_WOP'),
+      workerClientTokenRef: formatVaultSecretRef('CLOUDFLARE_CUSTOM_WCLI'),
     });
 
     // 1. With allowEnvFallback: true -> EVERY custom vault, shadowed default vault, and env secret MUST be collected

@@ -1,0 +1,994 @@
+import { Database } from 'bun:sqlite';
+import { closeSync, constants, existsSync, fchmodSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+
+function writeRestrictedExportFile(dest: string, content: string): void {
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0);
+  const fd = openSync(dest, flags, 0o600);
+  try {
+    try { fchmodSync(fd, 0o600); } catch { /* ignore on platforms without fchmod */ }
+    writeFileSync(fd, content, { encoding: 'utf8' });
+  } finally {
+    closeSync(fd);
+  }
+}
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import {
+  autonomyLevelToPermissionMode,
+  type AutonomyLevel,
+  type EventEnvelope,
+  type PermissionMode,
+  type ReasoningEffort,
+  type RiskClass,
+  type SessionRecord,
+  type ShellSnapshot,
+} from '@goodvibes/contracts';
+import { acpConnectionParty, createAcpStdioHost } from '@goodvibes/driver-acp';
+import type { DriverMcpServerSpec } from '@goodvibes/driver-core';
+import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
+import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/policy';
+import { detectContainmentCapabilities, stripDynamicLinkerEnv } from '@goodvibes/sandbox';
+import { CLI_VERSION, emitUsageError, type ParsedCliArgs } from './cli-args.ts';
+import {
+  loadPersistedPolicyState,
+  readLiveDiscovery,
+  type PersistedPolicyState,
+} from './cli-daemon-bootstrap.ts';
+import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
+import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
+
+export async function handleDoctorCommand(input: {
+  readonly parsed: ParsedCliArgs;
+  readonly cwd: string;
+  readonly dataDir: string;
+  readonly out: (s: string) => void;
+  readonly errOut: (s: string) => void;
+}): Promise<number> {
+  const { parsed, cwd, dataDir, out, errOut } = input;
+  const discovery = await readLiveDiscovery(dataDir);
+  const subView = parsed.subArgs[0]?.toLowerCase();
+  const configuredProviders = BUILTIN_PROVIDERS.filter((p) => Boolean(
+    (p.apiKeyEnv && process.env[p.apiKeyEnv]) || (p.altApiKeyEnv && process.env[p.altApiKeyEnv]),
+  )).map((p) => p.id);
+  if (subView === 'explain') {
+    const targetExpr = parsed.subArgs.slice(1).join(' ').trim();
+    if (!targetExpr) {
+      return emitUsageError('Usage: goodvibes doctor explain <tool-name | shell-command>', parsed.output, out, errOut);
+    }
+    let persisted: PersistedPolicyState = {
+      savedMode: 'jev-decides',
+      neverRunPatterns: [],
+      rules: [],
+    };
+    try {
+      persisted = loadPersistedPolicyState(dataDir);
+    } catch {
+      // Fall back to default policy if DB is unreadable
+    }
+    let managedPolicy: ManagedPolicy | null = null;
+    try {
+      managedPolicy = loadManagedPolicy();
+    } catch {
+      // Surface fallback evaluation if managed policy file is absent/unreadable in doctor explain
+    }
+    const gate = new PolicyGate({
+      neverRunPatterns: persisted.neverRunPatterns,
+      ...(managedPolicy ? { managedPolicy } : {}),
+      ruleStore: {
+        load: () => persisted.rules,
+        save: () => {},
+        revoke: () => false,
+      },
+    });
+    const mode: PermissionMode = parsed.mode ?? (parsed.autonomy ? autonomyLevelToPermissionMode(parsed.autonomy) : persisted.savedMode);
+    const tokens = targetExpr.split(/\s+/);
+    const knownToolNames = new Set(['read', 'write', 'edit', 'multi_edit', 'exec', 'glob', 'grep', 'fetch', 'web_search', 'repo_map', 'todo', 'artifacts', 'bg_exec', 'delegate', 'delegate_wait']);
+    const isToolName = knownToolNames.has(tokens[0]!);
+    const toolName = isToolName ? tokens[0]! : 'exec';
+    const riskClass: RiskClass = toolName === 'read' || toolName === 'glob' || toolName === 'grep' || toolName === 'repo_map' || toolName === 'todo'
+      ? 'read'
+      : toolName === 'fetch' || toolName === 'web_search'
+        ? 'network'
+        : toolName === 'exec' || toolName === 'bg_exec'
+          ? 'exec'
+          : 'write';
+    const dec = await gate.evaluate({
+      sessionId: 'doctor-explain',
+      workspaceRoot: cwd,
+      toolName,
+      riskClass,
+      summary: targetExpr,
+      mode,
+      ...(toolName === 'exec' || toolName === 'bg_exec' ? { command: isToolName ? tokens.slice(1).join(' ') : targetExpr } : {}),
+      ...(!isToolName ? {} : tokens[1] ? { targetPaths: [tokens[1]] } : {}),
+    });
+    const result = { target: targetExpr, toolName, riskClass, mode, decision: dec.action, decidedBy: dec.decidedBy, reason: dec.reason };
+    out(parsed.output === 'json'
+      ? `${JSON.stringify(result, null, 2)}\n`
+      : `Policy Explain (${sanitizeDisplayText(mode)}):\n  Target:   ${sanitizeDisplayText(targetExpr)}\n  Tool:     ${sanitizeDisplayText(toolName)} (${sanitizeDisplayText(riskClass)})\n  Decision: ${sanitizeDisplayText(dec.action).toUpperCase()} (${sanitizeDisplayText(dec.decidedBy)})\n  Reason:   ${sanitizeDisplayText(dec.reason)}\n`);
+    return 0;
+  }
+
+  const containmentCaps = detectContainmentCapabilities();
+  const report = {
+    version: CLI_VERSION,
+    runtime: `bun ${Bun.version}`,
+    platform: process.platform,
+    stateDir: dataDir,
+    daemonRunning: Boolean(discovery),
+    daemonUrl: discovery?.url ?? null,
+    providersCount: BUILTIN_PROVIDERS.length,
+    configuredProvidersFromEnv: configuredProviders,
+    driversInstalled: {
+      native: true,
+      'claude-code': Boolean(Bun.which('claude')),
+      codex: Boolean(Bun.which('codex')),
+      opencode: Boolean(Bun.which('opencode')),
+      muse: Boolean(Bun.which('muse')),
+      acp: Boolean(Bun.which('acp')),
+      antigravity: 'paused (unit-tested locally only pending Google ToS/AUP clarification)',
+    },
+    sandbox: {
+      bwrap: Boolean(containmentCaps.bubblewrapPath),
+      seatbelt: Boolean(containmentCaps.seatbeltPath),
+      landlock: containmentCaps.landlockSupported,
+      available: containmentCaps.available,
+      preferredBackend: containmentCaps.preferredBackend,
+    },
+    ...(subView ? { view: subView } : {}),
+  };
+  if (parsed.output === 'json') {
+    out(`${JSON.stringify(report, null, 2)}\n`);
+  } else if (subView === 'routing') {
+    out([
+      'Driver & Provider Routing:',
+      '  Default unmapped providers: GoodVibes Native',
+      `  Env-configured providers:   ${configuredProviders.length > 0 ? configuredProviders.join(', ') : '(none in process env; check encrypted store via `goodvibes auth`)'}`,
+      `  CLI harnesses installed:    ${Object.entries(report.driversInstalled).filter(([, v]) => v === true).map(([k]) => k).join(', ')}`,
+      '  Antigravity (agy):          paused pending Google ToS/AUP clarification',
+      '',
+    ].join('\n'));
+  } else if (subView === 'hooks') {
+    const dbPath = join(dataDir, 'goodvibes.db');
+    let hookCount = 0;
+    if (existsSync(dbPath)) {
+      try {
+        const db = new Database(dbPath, { readonly: true });
+        try {
+          db.exec('PRAGMA busy_timeout = 2000;');
+          const hasTable = Boolean(
+            db.query<{ name: string }, []>(
+              "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mod_hooks'",
+            ).get(),
+          );
+          if (hasTable) {
+            const rows = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_hooks').get();
+            hookCount = rows?.c ?? 0;
+          }
+        } catch { /* mod_hooks table not enabled yet */ }
+        finally { db.close(); }
+      } catch { /* ignore */ }
+    }
+    out(`Lifecycle Hooks: ${hookCount} registered hook rule(s) in ${sanitizeDisplayText(dataDir)} (stages: pre-turn, post-turn, pre-tool, post-tool). Manage via \`goodvibes hooks\`.\n`);
+  } else {
+    out([
+      `GoodVibes Doctor (${report.version})`,
+      `  Runtime:   ${report.runtime} (${report.platform})`,
+      `  State dir: ${sanitizeDisplayText(report.stateDir)}`,
+      `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : 'not running'}`,
+      `  Providers: ${report.providersCount} built-in native providers (${configuredProviders.length} configured in env)`,
+      `  Sandbox:   bwrap=${report.sandbox.bwrap}, seatbelt=${report.sandbox.seatbelt}, landlock=${report.sandbox.landlock} (preferred=${report.sandbox.preferredBackend})`,
+      '',
+    ].join('\n'));
+  }
+  if (parsed.strict && (!report.daemonRunning || !report.sandbox.available)) return 1;
+  return 0;
+}
+
+export type DaemonManagementResult =
+  | { readonly kind: 'handled'; readonly exitCode: number }
+  | { readonly kind: 'resume-tui'; readonly resumeSessionId: string }
+  | { readonly kind: 'unhandled' };
+
+export async function handleDaemonManagementCommand(input: {
+  readonly parsed: ParsedCliArgs;
+  readonly cwd: string;
+  readonly wsUrl: string;
+  readonly client: GoodVibesClient;
+  readonly snapshot: ShellSnapshot;
+  readonly isTty?: boolean | undefined;
+  readonly stdinText?: string | undefined;
+  readonly out: (s: string) => void;
+  readonly errOut: (s: string) => void;
+}): Promise<DaemonManagementResult> {
+  const { parsed, cwd, wsUrl, client, snapshot, isTty, stdinText, out, errOut } = input;
+  const options = { isTty, stdinText };
+
+  const run = async (): Promise<number | { readonly resumeTui: string } | null> => {
+  if (parsed.command === 'status') {
+    if (parsed.subArgs.length > 0) {
+      return emitUsageError(`Unexpected argument "${parsed.subArgs[0]}" for status. Usage: goodvibes status`, parsed.output, out, errOut);
+    }
+    const summary = {
+      connected: true,
+      cursor: snapshot.cursor,
+      permissionMode: snapshot.permissionMode,
+      defaultDriver: snapshot.defaultDriver,
+      sessions: snapshot.sessions.length,
+      activeFleet: snapshot.fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length,
+      pendingApprovals: snapshot.approvals.length,
+    };
+    out(parsed.output === 'json'
+      ? `${JSON.stringify(summary, null, 2)}\n`
+      : `Daemon: connected (cursor ${summary.cursor}) | Mode: ${summary.permissionMode} | Driver: ${summary.defaultDriver} | Sessions: ${summary.sessions} | Active Fleet: ${summary.activeFleet}\n`);
+    return 0;
+  }
+
+  if (parsed.command === 'providers') {
+    const sub = parsed.subArgs[0];
+    if (sub === 'current') {
+      const cur = await client.call<{ value: unknown }>('settings.get', { key: 'model.default' }).catch(() => ({ value: null }));
+      out(parsed.output === 'json' ? `${JSON.stringify({ defaultModel: cur.value, defaultDriver: snapshot.defaultDriver })}\n` : `Default model: ${sanitizeDisplayText(String(cur.value ?? '(auto)'))} · Default driver: ${sanitizeDisplayText(snapshot.defaultDriver)}\n`);
+      return 0;
+    }
+    if (sub === 'use') {
+      if (!parsed.subArgs[1]) {
+        return emitUsageError('Usage: goodvibes providers use <model>', parsed.output, out, errOut);
+      }
+      await client.call('settings.set', { key: 'model.default', value: parsed.subArgs[1] });
+      out(`Default model set to ${sanitizeDisplayText(parsed.subArgs[1])}.\n`);
+      return 0;
+    }
+    if (sub === 'discover') {
+      if (!parsed.subArgs[1]) {
+        return emitUsageError('Usage: goodvibes providers discover <providerId>', parsed.output, out, errOut);
+      }
+      const res = await client.call<{ models: string[] }>('providers.discoverModels', { providerId: parsed.subArgs[1] });
+      out(parsed.output === 'json' ? `${JSON.stringify(res, null, 2)}\n` : `${res.models.map(sanitizeDisplayText).join('\n')}\n`);
+      return 0;
+    }
+    if (sub !== undefined && sub !== 'list') {
+      return emitUsageError(`Unknown providers subcommand "${sub}". Usage: goodvibes providers [list|current|use <model>|discover <providerId>]`, parsed.output, out, errOut);
+    }
+    const res = await client.call<{ providers: Array<{ id: string; displayName: string; configured: boolean; defaultModels: readonly string[] }> }>('providers.list', {});
+    if (parsed.output === 'json') { out(`${JSON.stringify(res, null, 2)}\n`); return 0; }
+    for (const p of res.providers) {
+      out(`[${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(p.displayName).padEnd(26)} ${sanitizeDisplayText(p.defaultModels[0] ?? '')}\n`);
+    }
+    return 0;
+  }
+
+  if (parsed.command === 'drivers') {
+    const sub = parsed.subArgs[0];
+    if (sub !== undefined && sub !== 'status' && sub !== 'list') {
+      return emitUsageError(`Unknown drivers subcommand "${sub}". Usage: goodvibes drivers [status|list]`, parsed.output, out, errOut);
+    }
+    const res = await client.call<{ drivers: Array<{ id: string; displayName: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {});
+    if (parsed.output === 'json') { out(`${JSON.stringify(res, null, 2)}\n`); return 0; }
+    for (const d of res.drivers) {
+      out(`${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(d.displayName)}${d.authenticated ? ' [auth]' : ''}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
+    }
+    return 0;
+  }
+
+  if (parsed.command === 'sessions') {
+    const sub = parsed.subArgs[0];
+    if (sub === 'resume') {
+      const targetId = parsed.subArgs[1];
+      if (!targetId) {
+        return emitUsageError('Usage: goodvibes sessions resume <sessionId>', parsed.output, out, errOut);
+      }
+      const detail = await client.call<{ session?: SessionRecord }>('session.detail', { sessionId: targetId }).catch(() => null);
+      if (!detail) {
+        return emitUsageError(`Session not found: ${targetId}`, parsed.output, out, errOut);
+      }
+      if (options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)) {
+        return { resumeTui: targetId };
+      } else {
+        const safeTargetId = sanitizeDisplayText(targetId);
+        out(`Session ${safeTargetId} ready. Resume in an interactive terminal with: goodvibes --resume ${safeTargetId}\n`);
+        return 0;
+      }
+    }
+    if (sub === 'show') {
+      if (!parsed.subArgs[1]) {
+        return emitUsageError('Usage: goodvibes sessions show <sessionId>', parsed.output, out, errOut);
+      }
+      const detail = await client.call('session.detail', { sessionId: parsed.subArgs[1] });
+      out(`${JSON.stringify(detail, null, 2)}\n`);
+      return 0;
+    }
+    if (sub === 'export') {
+      if (!parsed.subArgs[1]) {
+        return emitUsageError('Usage: goodvibes sessions export <sessionId> [json|markdown] [outFile]', parsed.output, out, errOut);
+      }
+      const arg2 = parsed.subArgs[2];
+      const isExplicitFormat = arg2 === 'json' || arg2 === 'markdown' || arg2 === 'md';
+      const outFile = isExplicitFormat ? parsed.subArgs[3] : arg2;
+      const format = isExplicitFormat
+        ? (arg2 === 'json' ? 'json' : 'markdown')
+        : (outFile?.toLowerCase().endsWith('.json') ? 'json' : 'markdown');
+      const res = await client.call<{ content: string }>('session.export', { sessionId: parsed.subArgs[1], format, redactForExport: true });
+      if (outFile) {
+        const dest = resolve(cwd, outFile);
+        writeRestrictedExportFile(dest, `${res.content}\n`);
+        out(parsed.output === 'json'
+          ? `${JSON.stringify({ ok: true, sessionId: parsed.subArgs[1], format, path: dest })}\n`
+          : `Exported session ${sanitizeDisplayText(parsed.subArgs[1])} (${format}) to ${sanitizeDisplayText(dest)}\n`);
+        return 0;
+      }
+      const exportIsTty = options.isTty ?? Boolean(process.stdout.isTTY);
+      out(`${exportIsTty ? stripAllAnsi(res.content) : res.content}\n`);
+      return 0;
+    }
+    if (sub !== undefined && sub !== 'list') {
+      return emitUsageError(`Unknown sessions subcommand "${sub}". Usage: goodvibes sessions [list|show <id>|resume <id>|export <id> [json|markdown] [file]]`, parsed.output, out, errOut);
+    }
+    const sessions = snapshot.sessions;
+    if (parsed.output === 'json') { out(`${JSON.stringify({ sessions }, null, 2)}\n`); return 0; }
+    for (const s of sessions) {
+      out(`${sanitizeDisplayText(s.id)}  [${sanitizeDisplayText(s.driverId)}]  ${sanitizeDisplayText(s.status).padEnd(8)}  ${sanitizeDisplayText(s.title)}\n`);
+    }
+    return 0;
+  }
+
+  if (parsed.command === 'modules') {
+    const sub = parsed.subArgs[0];
+    if (sub === 'enable' || sub === 'disable') {
+      if (!parsed.subArgs[1]) {
+        return emitUsageError(`Usage: goodvibes modules ${sub} <moduleId>`, parsed.output, out, errOut);
+      }
+      const res = await client.call('modules.setEnabled', {
+        moduleId: parsed.subArgs[1],
+        enabled: sub === 'enable',
+      });
+      out(parsed.output === 'json' ? `${JSON.stringify(res)}\n` : `Module "${sanitizeDisplayText(parsed.subArgs[1])}" ${sub}d.\n`);
+      return 0;
+    }
+    if (sub !== undefined && sub !== 'list') {
+      return emitUsageError(`Unknown modules subcommand "${sub}". Usage: goodvibes modules [list|enable <moduleId>|disable <moduleId>]`, parsed.output, out, errOut);
+    }
+    const res = await client.call<{ modules: Array<{ id: string; name: string; enabled: boolean }> }>('modules.list', {});
+    if (parsed.output === 'json') { out(`${JSON.stringify(res, null, 2)}\n`); return 0; }
+    for (const m of res.modules) out(`[${m.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(m.id).padEnd(22)} ${sanitizeDisplayText(m.name)}\n`);
+    return 0;
+  }
+
+  if (parsed.command === 'secrets') {
+    const sub = parsed.subArgs[0];
+    if (sub === 'set') {
+      if (!parsed.subArgs[1]) {
+        return emitUsageError('Usage: goodvibes secrets set <KEY> <VALUE> (or --stdin)', parsed.output, out, errOut);
+      }
+      const val = parsed.readStdin
+        ? (options.stdinText ?? await new Response(Bun.stdin.stream()).text()).trim()
+        : parsed.subArgs.slice(2).join(' ');
+      if (!val) return emitUsageError('Usage: goodvibes secrets set <KEY> <VALUE> (or --stdin)', parsed.output, out, errOut);
+      await client.call('secrets.set', { key: parsed.subArgs[1], value: val });
+      out(`Stored encrypted secret "${sanitizeDisplayText(parsed.subArgs[1])}".\n`);
+      return 0;
+    }
+    if (sub === 'delete') {
+      if (!parsed.subArgs[1]) {
+        return emitUsageError('Usage: goodvibes secrets delete <KEY>', parsed.output, out, errOut);
+      }
+      await client.call('secrets.delete', { key: parsed.subArgs[1] });
+      out(`Deleted secret "${sanitizeDisplayText(parsed.subArgs[1])}".\n`);
+      return 0;
+    }
+    if (sub !== undefined && sub !== 'list') {
+      return emitUsageError(`Unknown secrets subcommand "${sub}". Usage: goodvibes secrets [list|set <KEY> <VALUE>|delete <KEY>]`, parsed.output, out, errOut);
+    }
+    const res = await client.call<{ secrets: Array<{ key: string; scope: string }> }>('secrets.list', {});
+    out(parsed.output === 'json'
+      ? `${JSON.stringify(res, null, 2)}\n`
+      : res.secrets.map((s) => `${sanitizeDisplayText(s.key)} (${sanitizeDisplayText(s.scope)})`).join('\n') + '\n');
+    return 0;
+  }
+
+  if (parsed.command === 'config') {
+    if (parsed.subArgs[0] === 'set' && parsed.subArgs[1] && parsed.subArgs[2] !== undefined) {
+      let val: unknown = parsed.subArgs[2];
+      try { val = JSON.parse(parsed.subArgs[2]); } catch { /* plain string */ }
+      await client.call('settings.set', { key: parsed.subArgs[1], value: val });
+      out(`Updated setting "${sanitizeDisplayText(parsed.subArgs[1])}".\n`);
+      return 0;
+    }
+    if (parsed.subArgs[0] === 'get' && parsed.subArgs[1]) {
+      const res = await client.call('settings.get', { key: parsed.subArgs[1] });
+      out(`${JSON.stringify(res, null, 2)}\n`);
+      return 0;
+    }
+    return emitUsageError('Usage: goodvibes config <get|set> <key> [value]', parsed.output, out, errOut);
+  }
+
+  if (parsed.command === 'work') {
+    const sub = parsed.subArgs[0] ?? 'list';
+    if (sub === 'show') {
+      if (!parsed.subArgs[1]) {
+        return emitUsageError('Usage: goodvibes work show <contractId>', parsed.output, out, errOut);
+      }
+      await client.call('modules.setEnabled', { moduleId: 'mod-contracts', enabled: true }).catch(() => {});
+      const res = await client.call('contracts.detail', { contractId: parsed.subArgs[1] });
+      out(`${JSON.stringify(res, null, 2)}\n`);
+      return 0;
+    }
+    if (sub === 'create') {
+      if (!parsed.subArgs[1] || !parsed.subArgs[2]) {
+        return emitUsageError('Usage: goodvibes work create <title> <goal>', parsed.output, out, errOut);
+      }
+      await client.call('modules.setEnabled', { moduleId: 'mod-contracts', enabled: true }).catch(() => {});
+      const proj = await client.call<{ id: string }>('project.upsert', { name: basename(cwd) || 'workspace', path: cwd });
+      const res = await client.call('contracts.create', { projectId: proj.id, title: parsed.subArgs[1], goal: parsed.subArgs.slice(2).join(' ') });
+      out(`${JSON.stringify(res, null, 2)}\n`);
+      return 0;
+    }
+    if (sub !== 'list') {
+      return emitUsageError(`Unknown work subcommand "${sub}". Usage: goodvibes work [list|show <contractId>|create <title> <goal>]`, parsed.output, out, errOut);
+    }
+    await client.call('modules.setEnabled', { moduleId: 'mod-contracts', enabled: true }).catch(() => {});
+    const res = await client.call('contracts.list', {});
+    out(`${JSON.stringify(res, null, 2)}\n`);
+    return 0;
+  }
+
+  if (parsed.command === 'remote') {
+    const sub = parsed.subArgs[0];
+    if (sub !== undefined && sub !== 'discover' && sub !== 'pair') {
+      return emitUsageError(
+        `Unknown remote subcommand "${sub}". Usage: goodvibes remote [discover|pair]`,
+        parsed.output,
+        out,
+        errOut,
+      );
+    }
+  }
+  if (parsed.command === 'pair' && parsed.subArgs.length > 0) {
+    return emitUsageError(
+      `Unexpected argument "${parsed.subArgs[0]}" for pair. Usage: goodvibes pair`,
+      parsed.output,
+      out,
+      errOut,
+    );
+  }
+
+  if (parsed.command === 'remote' && parsed.subArgs[0] === 'discover') {
+    const httpBase = wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '');
+    const sshConfigHosts: string[] = [];
+    const sshConfigPath = join(homedir(), '.ssh', 'config');
+    if (existsSync(sshConfigPath)) {
+      try {
+        const rawSsh = readFileSync(sshConfigPath, 'utf8');
+        for (const line of rawSsh.split(/\r?\n/)) {
+          const m = /^\s*Host\s+(.+)$/i.exec(line);
+          if (!m) continue;
+          const hostPart = m[1]!.replace(/#.*$/, '').trim();
+          for (const token of hostPart.split(/\s+/)) {
+            if (token && !token.includes('*') && !token.includes('?') && !token.startsWith('!') && !sshConfigHosts.includes(token)) {
+              sshConfigHosts.push(token);
+            }
+          }
+        }
+      } catch { /* ignore unreadable ~/.ssh/config */ }
+    }
+    const [devices, tailscale, cluster] = await Promise.all([
+      client.call<{ devices: unknown[] }>('remote.listDevices', {}).catch(() => ({ devices: [] })),
+      client.call<{ installed?: boolean; online?: boolean; self?: { hostName?: string } }>('tailscale.status', {}).catch(() => null),
+      client.call<{ nodes: Array<{ id: string; name: string; status: string }> }>('cluster.listNodes', {}).catch(() => ({ nodes: [] })),
+    ]);
+    const report = {
+      daemonUrl: httpBase,
+      wsUrl,
+      pairedDevices: devices.devices.length,
+      sshConfigHosts,
+      tailscale: tailscale ? { installed: Boolean(tailscale.installed), online: Boolean(tailscale.online), host: tailscale.self?.hostName ?? null } : null,
+      clusterNodes: cluster.nodes.length,
+    };
+    out(parsed.output === 'json'
+      ? `${JSON.stringify(report, null, 2)}\n`
+      : [
+          `Daemon URL:   ${sanitizeDisplayText(httpBase)}`,
+          `WebSocket:    ${sanitizeDisplayText(wsUrl)}`,
+          `Paired:       ${report.pairedDevices} device(s)`,
+          `SSH Config:   ${sshConfigHosts.length > 0 ? sshConfigHosts.map(sanitizeDisplayText).join(', ') : '(none)'}`,
+          `Tailscale:    ${report.tailscale ? (report.tailscale.online ? `online (${sanitizeDisplayText(report.tailscale.host ?? 'ready')})` : 'offline') : 'module disabled'}`,
+          `Cluster:      ${report.clusterNodes} node(s)`,
+          '',
+        ].join('\n'));
+    return 0;
+  }
+
+  if (parsed.command === 'pair' || parsed.command === 'remote') {
+    await client.call('modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true }).catch(() => {});
+    const baseUrl = wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '');
+    const qr = await client.call<{ code: string; url: string; ascii: string; expiresAt: number }>('remote.pairingQr', {
+      baseUrl,
+      ttlMs: 300_000,
+    });
+    if (parsed.output === 'json') {
+      out(`${JSON.stringify(qr, null, 2)}\n`);
+    } else {
+      out(`Single-use pairing code: ${sanitizeDisplayText(qr.code)} (expires ${new Date(qr.expiresAt).toISOString()})\nURL: ${sanitizeDisplayText(qr.url)}\n\n${stripAllAnsi(qr.ascii)}\n`);
+    }
+    return 0;
+  }
+
+  if (parsed.command === 'support-bundle') {
+    const sub = parsed.subArgs[0];
+    if (sub === 'export') {
+      if (!parsed.subArgs[1]) {
+        return emitUsageError('Usage: goodvibes support-bundle export <file>', parsed.output, out, errOut);
+      }
+      await client.call('modules.setEnabled', { moduleId: 'mod-observe', enabled: true }).catch(() => {});
+      const res = await client.call<{ bundle: Record<string, unknown> }>('support.bundle', { note: 'Generated by CLI' });
+      const outJson = `${JSON.stringify(res.bundle, null, 2)}\n`;
+      const dest = resolve(cwd, parsed.subArgs[1]);
+      writeRestrictedExportFile(dest, outJson);
+      out(`Exported redacted support bundle to ${sanitizeDisplayText(dest)}\n`);
+      return 0;
+    }
+    if (sub === 'inspect' || sub === 'import') {
+      return emitUsageError(`Usage: goodvibes support-bundle ${sub} <file>`, parsed.output, out, errOut);
+    }
+    if (sub !== undefined && sub !== 'generate' && sub !== 'create') {
+      return emitUsageError(`Unknown support-bundle subcommand "${sub}". Usage: goodvibes support-bundle [export <file>|inspect <file>|import <file>]`, parsed.output, out, errOut);
+    }
+    await client.call('modules.setEnabled', { moduleId: 'mod-observe', enabled: true }).catch(() => {});
+    const res = await client.call<{ bundle: Record<string, unknown> }>('support.bundle', { note: 'Generated by CLI' });
+    const outJson = `${JSON.stringify(res.bundle, null, 2)}\n`;
+    out(outJson);
+    return 0;
+  }
+
+    return null;
+  };
+
+  const result = await run();
+  if (result === null) return { kind: 'unhandled' };
+  if (typeof result === 'number') return { kind: 'handled', exitCode: result };
+  return { kind: 'resume-tui', resumeSessionId: result.resumeTui };
+}
+
+const ACP_FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const ACP_FORBIDDEN_MCP_ENV_KEYS_UPPER = new Set([
+  'PATH',
+  'HOME',
+  'USERPROFILE',
+  'SHELL',
+  'IFS',
+  'COMSPEC',
+  'PATHEXT',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'XDG_CACHE_HOME',
+  'CLAUDE_CONFIG_DIR',
+  'OPENCODE_CONFIG',
+  'OPENCODE_CONFIG_DIR',
+  'OPENCODE_CONFIG_CONTENT',
+  'OPENCODE_PERMISSION',
+]);
+
+function isForbiddenAcpMcpEnvName(rawName: string): boolean {
+  const name = rawName.trim();
+  if (!name || name !== rawName) return true;
+  if (ACP_FORBIDDEN_RECORD_KEYS.has(name)) return true;
+  if (name.includes('=') || /[\x00-\x1f\x7f]/.test(name)) return true;
+  const upper = name.toUpperCase();
+  if (ACP_FORBIDDEN_MCP_ENV_KEYS_UPPER.has(upper)) return true;
+  if (upper.startsWith('GOODVIBES_')) return true;
+  const sanitized = stripDynamicLinkerEnv({ [name]: '1' });
+  return !Object.hasOwn(sanitized, name);
+}
+
+function validateAcpMcpServers(mcpServers: readonly DriverMcpServerSpec[]): void {
+  for (const server of mcpServers) {
+    if (
+      !server.id
+      || ACP_FORBIDDEN_RECORD_KEYS.has(server.id)
+      || /[\x00-\x1f\x7f]/.test(server.id)
+    ) {
+      throw new Error(`Invalid ACP MCP server name "${sanitizeDisplayText(server.id || 'unnamed')}"`);
+    }
+    if (server.command) {
+      for (const arg of server.command) {
+        if (typeof arg !== 'string' || arg.includes('\0')) {
+          throw new Error(`Invalid ACP MCP server command argument for "${sanitizeDisplayText(server.id)}"`);
+        }
+      }
+    }
+    if (server.env) {
+      for (const [k, v] of Object.entries(server.env)) {
+        if (isForbiddenAcpMcpEnvName(k)) {
+          throw new Error(`Forbidden or invalid ACP MCP env name "${sanitizeDisplayText(k.trim())}" for "${sanitizeDisplayText(server.id)}"`);
+        }
+        if (typeof v !== 'string' || v.includes('\0')) {
+          throw new Error(`Invalid ACP MCP env value for "${sanitizeDisplayText(k)}" on "${sanitizeDisplayText(server.id)}"`);
+        }
+      }
+    }
+  }
+}
+
+export async function handleAcpCommand(input: {
+  readonly parsed: ParsedCliArgs;
+  readonly client: GoodVibesClient;
+  readonly out: (s: string) => void;
+}): Promise<number> {
+  const { parsed, client, out } = input;
+  // Protect ACP JSON-RPC stdout framing by diverting stray console logs to stderr
+  const origLog = console.log;
+  const origInfo = console.info;
+  const origDebug = console.debug;
+  console.log = (...a: unknown[]) => console.error(...a);
+  console.info = (...a: unknown[]) => console.error(...a);
+  console.debug = (...a: unknown[]) => console.error(...a);
+  type AcpOverrideSnapshot = {
+    readonly permissionMode?: PermissionMode | undefined;
+    readonly autonomyLevel?: AutonomyLevel | undefined;
+    readonly reasoningEffort?: ReasoningEffort | undefined;
+    readonly systemPrompt?: string | undefined;
+  };
+  const loadedSessionOverridesToRestore = new Map<string, AcpOverrideSnapshot | null>();
+  try {
+  const acpParty = acpConnectionParty(process.env);
+  const requestedMode: PermissionMode | undefined =
+    parsed.mode ?? (parsed.autonomy ? autonomyLevelToPermissionMode(parsed.autonomy) : undefined);
+  const hasOwnerCliOverrides = Boolean(
+    parsed.mode || parsed.autonomy || parsed.effort || parsed.systemPrompt,
+  );
+  const activeAcpTurns = new Map<string, {
+    readonly sessionId: string;
+    readonly cancelRemote: () => Promise<void>;
+    readonly abort: () => void;
+  }>();
+  const host = createAcpStdioHost(
+    {
+      async createSession(sessionCwd, mcpServers) {
+        if (mcpServers && mcpServers.length > 0) {
+          validateAcpMcpServers(mcpServers);
+          const safeIds = mcpServers.map((s) => sanitizeDisplayText(s.id).slice(0, 64) || 'unnamed').join(', ');
+          throw new Error(
+            `Per-session ACP MCP servers (${safeIds}) are not yet supported by the GoodVibes daemon; configure MCP servers via 'goodvibes mcp'.`,
+          );
+        }
+        const p = await client!.call<{ id: string }>('project.upsert', { name: basename(sessionCwd) || 'workspace', path: sessionCwd });
+        // Non-owner ACP invocations always tighten to read-only plan ceiling;
+        // owner invocations apply explicit CLI --mode / --autonomy / --effort / --system-prompt overrides.
+        const createPermissionMode: PermissionMode | undefined =
+          acpParty.party === 'other' ? 'plan' : requestedMode;
+        const s = await client!.call<SessionRecord>('session.create', {
+          projectId: p.id,
+          title: acpParty.party === 'other' ? `ACP session (${acpParty.who ?? 'external'})` : 'ACP session',
+          ...(parsed.driver ? { driverId: parsed.driver } : {}),
+          ...(parsed.model ? { model: parsed.model } : {}),
+          turnInputParty: acpParty,
+          ...(createPermissionMode ? { permissionMode: createPermissionMode } : {}),
+          ...(parsed.effort ? { reasoningEffort: parsed.effort } : {}),
+          ...(parsed.systemPrompt ? { systemPrompt: parsed.systemPrompt } : {}),
+        });
+        if (acpParty.party === 'owner' && hasOwnerCliOverrides) {
+          await client!.call('session.setOverrides', {
+            sessionId: s.id,
+            ...(parsed.mode ? { permissionMode: parsed.mode } : {}),
+            ...(parsed.autonomy ? { autonomyLevel: parsed.autonomy } : {}),
+            ...(parsed.effort ? { reasoningEffort: parsed.effort } : {}),
+            ...(parsed.systemPrompt ? { systemPrompt: parsed.systemPrompt } : {}),
+          });
+        }
+        return s.id;
+      },
+      async loadSession(sid) {
+        const res = await client!.call<{ session?: SessionRecord }>('session.detail', { sessionId: sid }).catch(() => null);
+        if (!res?.session) return false;
+        if (acpParty.party === 'other') {
+          await client!.call('session.tightenCeiling', {
+            sessionId: sid,
+            permissionMode: 'plan',
+            turnInputParty: acpParty,
+          });
+        } else if (hasOwnerCliOverrides) {
+          const ovRes = await client!.call<{
+            ok: boolean;
+            previous?: AcpOverrideSnapshot | null;
+          }>('session.setOverrides', {
+            sessionId: sid,
+            ...(parsed.mode ? { permissionMode: parsed.mode } : {}),
+            ...(parsed.autonomy ? { autonomyLevel: parsed.autonomy } : {}),
+            ...(parsed.effort ? { reasoningEffort: parsed.effort } : {}),
+            ...(parsed.systemPrompt ? { systemPrompt: parsed.systemPrompt } : {}),
+          });
+          if (!loadedSessionOverridesToRestore.has(sid)) {
+            loadedSessionOverridesToRestore.set(sid, ovRes.previous ?? null);
+          }
+        }
+        return true;
+      },
+      async cancelSession(sid) {
+        const tracked = activeAcpTurns.get(sid);
+        if (tracked) {
+          await tracked.cancelRemote();
+          return;
+        }
+        await client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
+      },
+      async closeSession(sid) {
+        const tracked = activeAcpTurns.get(sid);
+        if (tracked) {
+          await tracked.cancelRemote();
+          return;
+        }
+        await client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
+      },
+      async runPrompt(sid, prompt, onDelta, onToolUpdate, extra) {
+        return new Promise((resolveTurn, rejectTurn) => {
+          let done = false;
+          let cancelRequested = Boolean(extra?.signal?.aborted);
+          let targetTurnId: string | undefined;
+          let queuedMessageId: string | undefined;
+          let turnSendAcked = false;
+          let queueDeleteSent = false;
+          let turnCancelSent = false;
+
+          const dispatchRemoteCancel = async (): Promise<void> => {
+            cancelRequested = true;
+            if (done || !turnSendAcked) return;
+            if (queuedMessageId && !targetTurnId) {
+              if (queueDeleteSent) return;
+              queueDeleteSent = true;
+              await client!.call('queue.delete', { sessionId: sid, itemId: queuedMessageId }).catch(() => {});
+              return;
+            }
+            if (turnCancelSent) return;
+            turnCancelSent = true;
+            await client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
+          };
+
+          const entry = {
+            sessionId: sid,
+            cancelRemote: dispatchRemoteCancel,
+            abort: () => {
+              if (!done) {
+                done = true;
+                cleanup();
+                resolveTurn({ outcome: 'cancelled' });
+              }
+            },
+          };
+          let cancelAbortTimer: ReturnType<typeof setTimeout> | null = null;
+          const cleanup = (): void => {
+            if (cancelAbortTimer) {
+              clearTimeout(cancelAbortTimer);
+              cancelAbortTimer = null;
+            }
+            if (activeAcpTurns.get(sid) === entry) {
+              activeAcpTurns.delete(sid);
+            }
+            unsub();
+            unsubState();
+            extra?.signal?.removeEventListener('abort', onExternalCancel);
+          };
+          const onExternalCancel = (): void => {
+            void dispatchRemoteCancel().finally(() => {
+              if (done) return;
+              if (cancelAbortTimer) clearTimeout(cancelAbortTimer);
+              cancelAbortTimer = setTimeout(() => entry.abort(), 1500);
+              cancelAbortTimer.unref?.();
+            });
+          };
+          extra?.signal?.addEventListener('abort', onExternalCancel, { once: true });
+          activeAcpTurns.set(sid, entry);
+          const unsubState = client!.subscribeState((st) => {
+            if (!done && st.connection === 'disconnected') {
+              done = true;
+              cleanup();
+              rejectTurn(new Error('Daemon disconnected during ACP prompt'));
+            }
+          });
+          const acpDeltaDedup = new StreamingDeltaDeduplicator();
+          const bufferedEnvelopes: EventEnvelope[] = [];
+          const MAX_BUFFERED_ENVELOPES = 512;
+
+          const extractEventTurnId = (ev: EventEnvelope['event']): string | undefined => {
+            if (ev.type === 'approval.requested') return ev.approval.turnId;
+            if ('turnId' in ev) return (ev as { turnId?: string }).turnId;
+            return undefined;
+          };
+
+          const processEnvelope = (rawEnv: EventEnvelope): void => {
+            if (done) return;
+            if (rawEnv.sessionId !== sid) return;
+            const env = acpDeltaDedup.process(rawEnv);
+            if (!env) return;
+
+            if (queuedMessageId && !targetTurnId) {
+              if (env.event.type === 'queue.dequeued' && env.event.itemId === queuedMessageId) {
+                targetTurnId = env.event.turnId;
+                if (cancelRequested && !turnCancelSent) {
+                  turnCancelSent = true;
+                  void client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
+                }
+              } else if (env.event.type === 'queue.deleted' && env.event.itemId === queuedMessageId) {
+                if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'cancelled' }); }
+              }
+              return;
+            }
+
+            const evTurnId = extractEventTurnId(env.event);
+            if (targetTurnId && evTurnId && evTurnId !== targetTurnId) return;
+
+            if (env.event.type === 'turn.delta') {
+              onDelta(env.event.delta);
+            } else if (env.event.type === 'turn.thinking_delta') {
+              extra?.onThinkingDelta?.(env.event.delta);
+            } else if (env.event.type === 'turn.tool_call') {
+              onToolUpdate?.({
+                callId: env.event.tool.callId,
+                title: env.event.tool.label,
+                kind: env.event.tool.toolName,
+                status: 'in_progress',
+                isStart: true,
+              });
+            } else if (env.event.type === 'turn.tool_result') {
+              onToolUpdate?.({
+                callId: env.event.callId,
+                title: env.event.detail ?? env.event.callId,
+                status: env.event.status === 'done' ? 'completed' : 'failed',
+                ...(env.event.error ? { error: env.event.error } : {}),
+              });
+            } else if (env.event.type === 'approval.requested') {
+              const appr = env.event.approval;
+              const acpKind =
+                appr.riskClass === 'exec' || appr.riskClass === 'admin'
+                  ? 'execute'
+                  : appr.riskClass === 'write'
+                    ? 'edit'
+                    : appr.riskClass === 'network'
+                      ? 'fetch'
+                      : 'read';
+              const rawInput = appr.detail
+                ? (acpKind === 'execute' ? { command: appr.detail } : { detail: appr.detail })
+                : undefined;
+              void (async () => {
+                const decision = extra?.requestPermission
+                  ? await extra.requestPermission({
+                      sessionId: sid,
+                      toolCallId: appr.callId,
+                      title: appr.summary,
+                      kind: acpKind,
+                      ...(rawInput ? { rawInput } : {}),
+                    })
+                  : { approved: false, scope: 'once' as const };
+                await client!.call('approval.resolve', {
+                  approvalId: appr.id,
+                  approved: decision.approved,
+                  scope: decision.scope,
+                  reason: decision.approved ? 'Approved via ACP client' : 'Denied via ACP client',
+                }).catch(() => {});
+              })();
+            } else if (env.event.type === 'turn.completed') {
+              if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'completed' }); }
+            } else if (env.event.type === 'turn.cancelled') {
+              if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'cancelled' }); }
+            } else if (env.event.type === 'turn.failed') {
+              if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'failed', error: env.event.error }); }
+            }
+          };
+
+          const unsub = client!.subscribeEvents((rawEnv) => {
+            if (done) return;
+            if (rawEnv.sessionId !== sid) return;
+            if (!turnSendAcked) {
+              if (bufferedEnvelopes.length < MAX_BUFFERED_ENVELOPES) {
+                bufferedEnvelopes.push(rawEnv);
+              }
+              return;
+            }
+            processEnvelope(rawEnv);
+          });
+          if (cancelRequested) {
+            if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'cancelled' }); }
+            return;
+          }
+          void client!.call<{ queued?: boolean; messageId?: string; turnId?: string } | null>(
+            'turn.send',
+            { sessionId: sid, content: prompt },
+          ).then((sendRes) => {
+            turnSendAcked = true;
+            if (sendRes?.queued && sendRes.messageId) {
+              queuedMessageId = sendRes.messageId;
+            } else if (sendRes?.turnId) {
+              targetTurnId = sendRes.turnId;
+            }
+            for (const buffered of bufferedEnvelopes) {
+              if (done) break;
+              processEnvelope(buffered);
+            }
+            bufferedEnvelopes.length = 0;
+            if (cancelRequested && !done) {
+              void dispatchRemoteCancel();
+            }
+          }).catch((e) => {
+            if (!done) { done = true; cleanup(); rejectTurn(e instanceof Error ? e : new Error(String(e))); }
+          });
+        });
+      },
+    },
+    { writeLine: (line) => out(`${line}\n`) },
+  );
+
+  const inflightLines = new Set<Promise<void>>();
+  let acpShuttingDown = false;
+  const abortActiveTurns = (): void => {
+    for (const cur of [...activeAcpTurns.values()]) {
+      if (client) {
+        void Promise.race([
+          cur.cancelRemote(),
+          new Promise<void>((r) => {
+            const t = setTimeout(r, 1500);
+            t.unref?.();
+          }),
+        ]).finally(() => cur.abort());
+      } else {
+        cur.abort();
+      }
+    }
+  };
+  await new Promise<void>((resolveAcp) => {
+    const rl = createInterface({ input: process.stdin });
+    const onSig = (): void => {
+      acpShuttingDown = true;
+      abortActiveTurns();
+      rl.close();
+    };
+    process.on('SIGINT', onSig);
+    process.on('SIGTERM', onSig);
+    rl.on('line', (line) => {
+      if (acpShuttingDown) return;
+      // Dispatch concurrently so `session/cancel` and bidirectional `session/request_permission`
+      // responses are processed immediately while `session/prompt` is in flight.
+      const p = host.handleLine(line).catch(() => {}).finally(() => {
+        inflightLines.delete(p);
+      });
+      inflightLines.add(p);
+    });
+    rl.on('close', () => {
+      acpShuttingDown = true;
+      process.off('SIGINT', onSig);
+      process.off('SIGTERM', onSig);
+      abortActiveTurns();
+      const shutdownDrain = host.dispose().catch(() => {}).then(() => Promise.allSettled([...inflightLines]));
+      const shutdownTimeout = new Promise<void>((r) => {
+        const t = setTimeout(r, 2500);
+        t.unref?.();
+      });
+      void Promise.race([shutdownDrain, shutdownTimeout]).finally(resolveAcp);
+    });
+  });
+  return 0;
+  } finally {
+    if (loadedSessionOverridesToRestore.size > 0 && client.getState().connection === 'connected') {
+      for (const [sid, prev] of loadedSessionOverridesToRestore) {
+        if (prev) {
+          await client.call('session.setOverrides', {
+            sessionId: sid,
+            replace: true,
+            ...(prev.permissionMode ? { permissionMode: prev.permissionMode } : {}),
+            ...(prev.autonomyLevel ? { autonomyLevel: prev.autonomyLevel } : {}),
+            ...(prev.reasoningEffort ? { reasoningEffort: prev.reasoningEffort } : {}),
+            ...(prev.systemPrompt ? { systemPrompt: prev.systemPrompt } : {}),
+          }).catch(() => {});
+        } else {
+          await client.call('session.setOverrides', { sessionId: sid, clear: true }).catch(() => {});
+        }
+      }
+    }
+    console.log = origLog;
+    console.info = origInfo;
+    console.debug = origDebug;
+  }
+}

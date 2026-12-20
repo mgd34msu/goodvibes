@@ -120,29 +120,50 @@ export async function discoverOpenAiModels(
     };
 
     for (const modelsUrl of candidates) {
-      const resp = usePinnedRealSocket && dest.addresses.length > 0
-        ? await pinnedHttpRequestAnyAddress(new URL(modelsUrl), dest.addresses, {
-            method: 'GET',
-            headers,
-            signal: controller.signal,
-          })
-        : await fetchImpl(modelsUrl, {
-            redirect: 'error',
-            headers,
-            signal: controller.signal,
-          });
+      let resp: Response;
+      try {
+        resp = usePinnedRealSocket && dest.addresses.length > 0
+          ? await pinnedHttpRequestAnyAddress(new URL(modelsUrl), dest.addresses, {
+              method: 'GET',
+              headers,
+              signal: controller.signal,
+            })
+          : await fetchImpl(modelsUrl, {
+              redirect: 'error',
+              headers,
+              signal: controller.signal,
+            });
+      } catch (err) {
+        if (controller.signal.aborted) throw err;
+        continue;
+      }
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
         continue;
       }
-      const data = (await readBoundedJsonStrict(resp, 4 * 1024 * 1024, 'OpenAI models')) as {
-        data?: Array<{ id?: string }>;
-        models?: Array<{ id?: string; name?: string }>;
-      };
-      const rawList = Array.isArray(data.data)
-        ? data.data.map((m) => (typeof m.id === 'string' ? m.id.trim() : ''))
-        : Array.isArray(data.models)
-          ? data.models.map((m) => (typeof m.id === 'string' ? m.id.trim() : typeof m.name === 'string' ? m.name.trim() : ''))
+      let data: unknown;
+      try {
+        data = await readBoundedJsonStrict(resp, 4 * 1024 * 1024, 'OpenAI models');
+      } catch (err) {
+        if (controller.signal.aborted) throw err;
+        continue;
+      }
+      if (!data || typeof data !== 'object') {
+        continue;
+      }
+      const record = data as { data?: unknown; models?: unknown };
+      const rawList = Array.isArray(record.data)
+        ? record.data.map((m) => (m && typeof m === 'object' && typeof (m as { id?: unknown }).id === 'string' ? (m as { id: string }).id.trim() : ''))
+        : Array.isArray(record.models)
+          ? record.models.map((m) => {
+              if (!m || typeof m !== 'object') return '';
+              const item = m as { id?: unknown; name?: unknown };
+              return typeof item.id === 'string'
+                ? item.id.trim()
+                : typeof item.name === 'string'
+                  ? item.name.trim()
+                  : '';
+            })
           : [];
       const filtered = rawList.filter(Boolean).slice(0, maxModels);
       if (filtered.length > 0) return filtered;

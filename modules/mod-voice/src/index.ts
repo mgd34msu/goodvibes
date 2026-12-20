@@ -17,11 +17,14 @@ import {
   PushToTalkSession,
   diagnoseRecorderFailure,
   discoverRecorderBackends,
+  validateAudioCaptureDevice,
   type PushToTalkResult,
   type RecorderBackendKind,
   type RecorderCommandSpec,
 } from './capture/recorder.ts';
 import {
+  SAFE_VOICE_AUDIO_MIME_RE,
+  sanitizeTtsResponseMimeType,
   synthesizeAzureSpeech,
   synthesizeElevenLabs,
   synthesizeGoogleCloud,
@@ -29,7 +32,12 @@ import {
   transcribeDeepgram,
   transcribeGoogleCloud,
 } from './providers/cloud-providers.ts';
-import { MAX_SPOKEN_DELTA_CHARS, StreamingVoiceSessionManager, stripMarkdownForSpeech } from './spoken-turn.ts';
+import {
+  MAX_SPOKEN_DELTA_CHARS,
+  MAX_SPOKEN_SESSION_CHARS,
+  StreamingVoiceSessionManager,
+  stripMarkdownForSpeech,
+} from './spoken-turn.ts';
 
 export * from './capture/noise-suppression.ts';
 export * from './capture/recorder.ts';
@@ -50,6 +58,29 @@ const MAX_JSON_RESPONSE_BYTES = 256 * 1024;
 const MAX_AUDIO_INPUT_B64_CHARS = 5_500_000;
 const MAX_CONCURRENT_CAPTURES = 4;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const SAFE_VOICE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:@ -]{0,127}$/;
+/**
+ * External secret references: any non-http(s) URI scheme (`op://`, `vault://`, `aws-sm://`,
+ * `secret://`, `goodvibes://`, etc.) or `env:` / `file:` secret refs.
+ */
+const EXTERNAL_SECRET_REF_RE = /^(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+/**
+ * Strict unresolved secret-ref guard for API keys / non-URL secret values: rejects ANY URI scheme
+ * (including `http://`/`https://` and custom external schemes) as well as `env:` / `file:` refs.
+ */
+const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+const URL_CONFIG_KEYS = new Set(['OPENAI_BASE_URL', 'GOODVIBES_WHISPER_URL', 'GOODVIBES_PIPER_URL']);
+
+function failClosedSecretValue(raw: string | undefined, isUrlKey = false): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed || /[\r\n\0]/.test(trimmed)) return undefined;
+  if (isUrlKey) {
+    if (EXTERNAL_SECRET_REF_RE.test(trimmed)) return undefined;
+    return trimmed;
+  }
+  if (UNRESOLVED_SECRET_REF_RE.test(trimmed)) return undefined;
+  return trimmed;
+}
 
 async function resolveProviderDestination(
   raw: string,
@@ -79,10 +110,30 @@ async function resolvePublicHttpsProviderDestination(
   return { url: parsed, addresses: [] };
 }
 
+export type VoiceTtsProvider = 'openai' | 'elevenlabs' | 'google' | 'azure' | 'local-piper';
+
+function normalizeVoiceTtsProvider(raw?: string): VoiceTtsProvider | undefined {
+  const trimmed = raw?.trim().toLowerCase();
+  if (
+    trimmed === 'openai'
+    || trimmed === 'elevenlabs'
+    || trimmed === 'google'
+    || trimmed === 'azure'
+    || trimmed === 'local-piper'
+  ) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+const ABANDONED_CAPTURE_GRACE_MS = 60_000;
+
 export class VoiceService {
   readonly spokenSessions: StreamingVoiceSessionManager;
   private readonly captureSessions = new Map<string, PushToTalkSession>();
+  private readonly abandonedCaptureTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly extraSecrets?: (() => readonly string[]) | undefined;
+  private disposeController = new AbortController();
   private disposed = false;
 
   constructor(
@@ -92,45 +143,165 @@ export class VoiceService {
     private readonly createCaptureSession?: (options: ConstructorParameters<typeof PushToTalkSession>[0]) => PushToTalkSession,
     private readonly dnsLookupFn?: DnsLookupFn,
     private readonly secretResolver?: (key: string) => string | undefined,
+    private readonly secretResolverAsync?: (key: string) => Promise<string | undefined>,
+    private readonly vaultSecretResolverAsync?: (key: string) => Promise<string | undefined>,
   ) {
     this.extraSecrets = extraSecrets;
+    const validateSpokenProvider = (raw?: string): VoiceTtsProvider | undefined => {
+      if (raw === undefined || raw.trim() === '') return undefined;
+      const normalized = normalizeVoiceTtsProvider(raw);
+      if (!normalized) {
+        throw new Error(
+          `Unsupported voice TTS provider "${raw}" (expected one of: openai, elevenlabs, google, azure, local-piper)`,
+        );
+      }
+      return normalized;
+    };
     this.spokenSessions = new StreamingVoiceSessionManager(
-      (text, voice) => this.synthesize({ text, ...(voice ? { voice } : {}) }),
+      (text, voice, provider, signal) => {
+        const resolvedProvider = validateSpokenProvider(provider);
+        return this.synthesize({
+          text,
+          ...(voice ? { voice } : {}),
+          ...(resolvedProvider ? { provider: resolvedProvider } : {}),
+          ...(signal ? { signal } : {}),
+        });
+      },
       extraSecrets,
+      {
+        assertActive: () => this.assertNotDisposed(),
+        validateProvider: validateSpokenProvider,
+      },
     );
   }
 
-  private lookupVault(key: string): string | undefined {
-    return this.secretResolver?.(key)?.trim() || undefined;
+  private assertNotDisposed(): void {
+    if (this.disposed) {
+      throw new Error('VoiceService has been disposed');
+    }
+  }
+
+  private requestSignal(extraSignal?: AbortSignal): AbortSignal {
+    const signals: AbortSignal[] = [this.disposeController.signal, AbortSignal.timeout(30_000)];
+    if (extraSignal) signals.push(extraSignal);
+    return AbortSignal.any(signals);
+  }
+
+  /** Re-arm a reused VoiceService instance when mod-voice is re-enabled after dispose(). */
+  reopen(): void {
+    if (!this.disposed) return;
+    this.disposed = false;
+    this.disposeController = new AbortController();
+  }
+
+  private async resolveExternalRefAsync(raw: string | undefined, isUrlKey = false): Promise<string | undefined> {
+    const trimmed = raw?.trim();
+    if (!trimmed) return undefined;
+    if (EXTERNAL_SECRET_REF_RE.test(trimmed)) {
+      const resolver = this.secretResolverAsync ?? this.vaultSecretResolverAsync;
+      if (!resolver) return undefined;
+      const resolved = (await resolver(trimmed))?.trim();
+      return failClosedSecretValue(resolved, isUrlKey);
+    }
+    return failClosedSecretValue(trimmed, isUrlKey);
+  }
+
+  private async lookupVaultDetailedAsync(
+    key: string,
+    isUrlKey = URL_CONFIG_KEYS.has(key),
+  ): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
+    if (this.vaultSecretResolverAsync) {
+      const raw = (await this.vaultSecretResolverAsync(key))?.trim();
+      if (raw) {
+        const resolved = await this.resolveExternalRefAsync(raw, isUrlKey);
+        return { present: true, value: resolved };
+      }
+    }
+    const syncRaw = this.secretResolver?.(key)?.trim();
+    if (syncRaw) {
+      const resolved = await this.resolveExternalRefAsync(syncRaw, isUrlKey);
+      return { present: true, value: resolved };
+    }
+    if (!this.vaultSecretResolverAsync && this.secretResolverAsync) {
+      const rawAsync = (await this.secretResolverAsync(key))?.trim();
+      if (rawAsync) {
+        const resolved = await this.resolveExternalRefAsync(rawAsync, isUrlKey);
+        return { present: true, value: resolved };
+      }
+    }
+    return { present: false, value: undefined };
   }
 
   private lookupEnv(key: string): string | undefined {
-    return this.env[key]?.trim() || undefined;
+    const isUrlKey = URL_CONFIG_KEYS.has(key);
+    return failClosedSecretValue(this.env[key], isUrlKey);
+  }
+
+  private async lookupEnvAsync(key: string): Promise<string | undefined> {
+    const isUrlKey = URL_CONFIG_KEYS.has(key);
+    return this.resolveExternalRefAsync(this.env[key], isUrlKey);
   }
 
   private lookup(key: string): string | undefined {
-    return this.lookupVault(key) ?? this.lookupEnv(key);
+    const isUrlKey = URL_CONFIG_KEYS.has(key);
+    const syncVaultRaw = this.secretResolver?.(key)?.trim();
+    if (syncVaultRaw) {
+      return failClosedSecretValue(syncVaultRaw, isUrlKey);
+    }
+    return this.lookupEnv(key);
   }
 
-  private resolveOpenAiConfig(actionLabel: 'TTS' | 'STT'): { readonly apiKey: string; readonly baseUrl: string } {
-    const vaultKey = this.lookupVault('OPENAI_API_KEY');
-    if (vaultKey) {
-      const vaultBaseUrl = this.lookupVault('OPENAI_BASE_URL');
-      if (vaultBaseUrl) {
-        return { apiKey: vaultKey, baseUrl: vaultBaseUrl };
+  private async lookupAsync(key: string): Promise<string | undefined> {
+    const isUrlKey = URL_CONFIG_KEYS.has(key);
+    const vault = await this.lookupVaultDetailedAsync(key, isUrlKey);
+    if (vault.present) return vault.value;
+    return this.lookupEnvAsync(key);
+  }
+
+  private async resolveOpenAiConfigAsync(actionLabel: 'TTS' | 'STT'): Promise<{ readonly apiKey: string; readonly baseUrl: string }> {
+    const vaultKey = await this.lookupVaultDetailedAsync('OPENAI_API_KEY', false);
+    if (vaultKey.present) {
+      if (!vaultKey.value) {
+        throw new Error(`OPENAI_API_KEY in vault is malformed or contains an unresolved secret reference for OpenAI ${actionLabel}`);
       }
-      if (this.lookupEnv('OPENAI_BASE_URL')) {
+      const vaultBaseUrl = await this.lookupVaultDetailedAsync('OPENAI_BASE_URL', true);
+      if (vaultBaseUrl.present) {
+        if (!vaultBaseUrl.value) {
+          throw new Error(`OPENAI_BASE_URL in vault is malformed or contains an unresolved secret reference for OpenAI ${actionLabel}`);
+        }
+        return { apiKey: vaultKey.value, baseUrl: vaultBaseUrl.value };
+      }
+      if (this.env['OPENAI_BASE_URL']?.trim()) {
         throw new Error(
           `Refused OpenAI ${actionLabel}: vault OPENAI_API_KEY cannot be paired with process.env OPENAI_BASE_URL (store OPENAI_BASE_URL in the vault or unset the environment override)`,
         );
       }
-      return { apiKey: vaultKey, baseUrl: 'https://api.openai.com/v1' };
+      return { apiKey: vaultKey.value, baseUrl: 'https://api.openai.com/v1' };
     }
-    const envKey = this.lookupEnv('OPENAI_API_KEY');
+
+    const envKey = await this.lookupEnvAsync('OPENAI_API_KEY');
     if (!envKey) throw new Error(`OPENAI_API_KEY is required for OpenAI ${actionLabel}`);
+
+    const vaultBaseUrl = await this.lookupVaultDetailedAsync('OPENAI_BASE_URL', true);
+    if (vaultBaseUrl.present) {
+      if (!vaultBaseUrl.value) {
+        throw new Error(`OPENAI_BASE_URL in vault is malformed or contains an unresolved secret reference for OpenAI ${actionLabel}`);
+      }
+      return { apiKey: envKey, baseUrl: vaultBaseUrl.value };
+    }
+
+    const rawEnvBaseUrl = this.env['OPENAI_BASE_URL']?.trim();
+    if (rawEnvBaseUrl) {
+      const resolvedEnvBaseUrl = await this.lookupEnvAsync('OPENAI_BASE_URL');
+      if (!resolvedEnvBaseUrl) {
+        throw new Error(`OPENAI_BASE_URL is malformed or contains an unresolved secret reference for OpenAI ${actionLabel}`);
+      }
+      return { apiKey: envKey, baseUrl: resolvedEnvBaseUrl };
+    }
+
     return {
       apiKey: envKey,
-      baseUrl: this.lookupEnv('OPENAI_BASE_URL') || 'https://api.openai.com/v1',
+      baseUrl: 'https://api.openai.com/v1',
     };
   }
 
@@ -189,6 +360,30 @@ export class VoiceService {
     ];
   }
 
+  async listProvidersAsync(): Promise<VoiceProviderStatus[]> {
+    this.assertNotDisposed();
+    const [openai, elevenlabs, deepgram, gSpeech, gApi, azKey, azReg, whisper, piper] = await Promise.all([
+      this.lookupAsync('OPENAI_API_KEY'),
+      this.lookupAsync('ELEVENLABS_API_KEY'),
+      this.lookupAsync('DEEPGRAM_API_KEY'),
+      this.lookupAsync('GOOGLE_CLOUD_SPEECH_API_KEY'),
+      this.lookupAsync('GOOGLE_API_KEY'),
+      this.lookupAsync('AZURE_SPEECH_KEY'),
+      this.lookupAsync('AZURE_SPEECH_REGION'),
+      this.lookupAsync('GOODVIBES_WHISPER_URL'),
+      this.lookupAsync('GOODVIBES_PIPER_URL'),
+    ]);
+    return [
+      { id: 'openai', supportsStt: true, supportsTts: true, available: Boolean(openai) },
+      { id: 'elevenlabs', supportsStt: false, supportsTts: true, available: Boolean(elevenlabs) },
+      { id: 'deepgram', supportsStt: true, supportsTts: false, available: Boolean(deepgram) },
+      { id: 'google', supportsStt: true, supportsTts: true, available: Boolean(gSpeech || gApi) },
+      { id: 'azure', supportsStt: true, supportsTts: true, available: Boolean(azKey && azReg) },
+      { id: 'local-whisper', supportsStt: true, supportsTts: false, available: Boolean(whisper) },
+      { id: 'local-piper', supportsStt: false, supportsTts: true, available: Boolean(piper) },
+    ];
+  }
+
   private scrub(text: string, ...additional: Array<string | undefined>): string {
     const extra = [...(this.extraSecrets?.() ?? []), ...additional.filter((s): s is string => Boolean(s))];
     return redactLocalText(text, extra.length > 0 ? extra : undefined);
@@ -198,31 +393,51 @@ export class VoiceService {
     readonly text: string;
     readonly voice?: string | undefined;
     readonly provider?: 'openai' | 'elevenlabs' | 'google' | 'azure' | 'local-piper' | undefined;
+    readonly signal?: AbortSignal | undefined;
   }): Promise<{ readonly mimeType: string; readonly audioBase64: string }> {
+    this.assertNotDisposed();
+    if (input.signal?.aborted) {
+      throw new Error('Voice synthesis aborted');
+    }
+    const opSignal = input.signal
+      ? AbortSignal.any([this.disposeController.signal, input.signal])
+      : this.disposeController.signal;
     // ALWAYS redact local secrets/PANs before forwarding text to any cloud or local TTS endpoint
     const safeText = redactLocalText(input.text, this.extraSecrets?.());
+    if (input.voice !== undefined) {
+      const trimmedVoice = input.voice.trim();
+      if (!trimmedVoice || trimmedVoice.length > 128 || !SAFE_VOICE_NAME_RE.test(trimmedVoice)) {
+        throw new Error('Invalid voice parameter: must be 1-128 safe characters');
+      }
+    }
 
-    const provider = input.provider
-      ?? (this.lookup('GOODVIBES_PIPER_URL')
-        ? 'local-piper'
-        : this.lookup('ELEVENLABS_API_KEY')
-          ? 'elevenlabs'
-          : (this.lookup('GOOGLE_CLOUD_SPEECH_API_KEY') || this.lookup('GOOGLE_API_KEY'))
-            ? 'google'
-            : this.lookup('AZURE_SPEECH_KEY') && this.lookup('AZURE_SPEECH_REGION')
-              ? 'azure'
-              : 'openai');
+    let provider = input.provider;
+    if (!provider) {
+      if (await this.lookupAsync('GOODVIBES_PIPER_URL')) provider = 'local-piper';
+      else if (await this.lookupAsync('ELEVENLABS_API_KEY')) provider = 'elevenlabs';
+      else if ((await this.lookupAsync('GOOGLE_CLOUD_SPEECH_API_KEY')) || (await this.lookupAsync('GOOGLE_API_KEY'))) provider = 'google';
+      else if ((await this.lookupAsync('AZURE_SPEECH_KEY')) && (await this.lookupAsync('AZURE_SPEECH_REGION'))) provider = 'azure';
+      else provider = 'openai';
+    }
+    this.assertNotDisposed();
+    if (opSignal.aborted) {
+      throw new Error('Voice synthesis aborted');
+    }
 
     if (provider === 'elevenlabs') {
-      const apiKey = this.lookup('ELEVENLABS_API_KEY');
+      const apiKey = await this.lookupAsync('ELEVENLABS_API_KEY');
+      this.assertNotDisposed();
+      if (opSignal.aborted) throw new Error('Voice synthesis aborted');
       if (!apiKey) throw new Error('ELEVENLABS_API_KEY is required for ElevenLabs TTS');
+      const providerSafeText = this.scrub(safeText, apiKey);
       try {
         return await synthesizeElevenLabs({
           apiKey,
-          text: safeText,
+          text: providerSafeText,
           ...(input.voice ? { voiceId: input.voice } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
+          signal: opSignal,
         });
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err), apiKey));
@@ -230,15 +445,19 @@ export class VoiceService {
     }
 
     if (provider === 'google') {
-      const apiKey = this.lookup('GOOGLE_CLOUD_SPEECH_API_KEY') ?? this.lookup('GOOGLE_API_KEY');
+      const apiKey = (await this.lookupAsync('GOOGLE_CLOUD_SPEECH_API_KEY')) ?? (await this.lookupAsync('GOOGLE_API_KEY'));
+      this.assertNotDisposed();
+      if (opSignal.aborted) throw new Error('Voice synthesis aborted');
       if (!apiKey) throw new Error('GOOGLE_CLOUD_SPEECH_API_KEY or GOOGLE_API_KEY is required for Google Cloud TTS');
+      const providerSafeText = this.scrub(safeText, apiKey);
       try {
         return await synthesizeGoogleCloud({
           apiKey,
-          text: safeText,
+          text: providerSafeText,
           ...(input.voice ? { voiceName: input.voice } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
+          signal: opSignal,
         });
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err), apiKey));
@@ -246,17 +465,21 @@ export class VoiceService {
     }
 
     if (provider === 'azure') {
-      const apiKey = this.lookup('AZURE_SPEECH_KEY');
-      const region = this.lookup('AZURE_SPEECH_REGION');
+      const apiKey = await this.lookupAsync('AZURE_SPEECH_KEY');
+      const region = await this.lookupAsync('AZURE_SPEECH_REGION');
+      this.assertNotDisposed();
+      if (opSignal.aborted) throw new Error('Voice synthesis aborted');
       if (!apiKey || !region) throw new Error('AZURE_SPEECH_KEY and AZURE_SPEECH_REGION are required for Azure Speech TTS');
+      const providerSafeText = this.scrub(safeText, apiKey);
       try {
         return await synthesizeAzureSpeech({
           apiKey,
           region,
-          text: safeText,
+          text: providerSafeText,
           ...(input.voice ? { voiceName: input.voice } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
+          signal: opSignal,
         });
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err), apiKey));
@@ -264,32 +487,50 @@ export class VoiceService {
     }
 
     if (provider === 'local-piper') {
-      const rawUrl = this.lookup('GOODVIBES_PIPER_URL');
+      const rawUrl = await this.lookupAsync('GOODVIBES_PIPER_URL');
+      this.assertNotDisposed();
+      if (opSignal.aborted) throw new Error('Voice synthesis aborted');
       if (!rawUrl) throw new Error('GOODVIBES_PIPER_URL is not configured');
       const dest = await resolveProviderDestination(rawUrl, 'GOODVIBES_PIPER_URL', this.fetchImpl, this.dnsLookupFn);
+      this.assertNotDisposed();
+      if (opSignal.aborted) throw new Error('Voice synthesis aborted');
       try {
         const resp = await this.postServiceEndpoint(dest, '', {
           headers: { 'content-type': 'application/json' },
-          signal: AbortSignal.timeout(30_000),
+          signal: this.requestSignal(input.signal),
           body: JSON.stringify({ text: safeText, voice: input.voice ?? 'default' }),
         });
-        if (!resp.ok) throw new Error(`Local Piper TTS failed: HTTP ${resp.status}`);
+        if (!resp.ok) {
+          await resp.body?.cancel().catch(() => {});
+          throw new Error(`Local Piper TTS failed: HTTP ${resp.status}`);
+        }
         const bytes = await readBoundedBytesStrict(resp, MAX_AUDIO_RESPONSE_BYTES, 'Voice provider response');
-        return { mimeType: resp.headers.get('content-type') ?? 'audio/wav', audioBase64: Buffer.from(bytes).toString('base64') };
+        return {
+          mimeType: sanitizeTtsResponseMimeType(resp.headers.get('content-type'), 'audio/wav'),
+          audioBase64: Buffer.from(bytes).toString('base64'),
+        };
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err)));
       }
     }
 
-    const { apiKey, baseUrl } = this.resolveOpenAiConfig('TTS');
+    const { apiKey, baseUrl } = await this.resolveOpenAiConfigAsync('TTS');
+    this.assertNotDisposed();
+    if (opSignal.aborted) throw new Error('Voice synthesis aborted');
     const openaiDest = await resolvePublicHttpsProviderDestination(baseUrl, this.fetchImpl, this.dnsLookupFn);
+    this.assertNotDisposed();
+    if (opSignal.aborted) throw new Error('Voice synthesis aborted');
+    const openaiSafeText = this.scrub(safeText, apiKey);
     try {
       const resp = await this.postServiceEndpoint(openaiDest, '/audio/speech', {
         headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
-        signal: AbortSignal.timeout(30_000),
-        body: JSON.stringify({ model: 'gpt-4o-mini-tts', voice: input.voice ?? 'alloy', input: safeText }),
+        signal: this.requestSignal(input.signal),
+        body: JSON.stringify({ model: 'gpt-4o-mini-tts', voice: input.voice ?? 'alloy', input: openaiSafeText }),
       });
-      if (!resp.ok) throw new Error(`OpenAI TTS failed: HTTP ${resp.status}`);
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`OpenAI TTS failed: HTTP ${resp.status}`);
+      }
       const bytes = await readBoundedBytesStrict(resp, MAX_AUDIO_RESPONSE_BYTES, 'Voice provider response');
       return { mimeType: 'audio/mpeg', audioBase64: Buffer.from(bytes).toString('base64') };
     } catch (err) {
@@ -302,29 +543,40 @@ export class VoiceService {
     readonly mimeType?: string | undefined;
     readonly provider?: 'openai' | 'deepgram' | 'google' | 'azure' | 'local-whisper' | undefined;
   }): Promise<{ readonly text: string }> {
+    this.assertNotDisposed();
     const cleanB64 = input.audioBase64.replace(/\s+/g, '');
     if (!cleanB64 || cleanB64.length > MAX_AUDIO_INPUT_B64_CHARS || cleanB64.length % 4 !== 0 || !BASE64_RE.test(cleanB64)) {
       throw new Error('Invalid or oversized base64 audio payload');
     }
+    if (input.mimeType !== undefined) {
+      const trimmedMime = input.mimeType.trim();
+      if (!trimmedMime || trimmedMime.length > 128 || /[\r\n\0]/.test(trimmedMime) || !SAFE_VOICE_AUDIO_MIME_RE.test(trimmedMime)) {
+        throw new Error('Invalid audio mimeType parameter');
+      }
+    }
 
-    const provider = input.provider
-      ?? (this.lookup('GOODVIBES_WHISPER_URL')
-        ? 'local-whisper'
-        : this.lookup('DEEPGRAM_API_KEY')
-          ? 'deepgram'
-          : (this.lookup('GOOGLE_CLOUD_SPEECH_API_KEY') || this.lookup('GOOGLE_API_KEY'))
-            ? 'google'
-            : this.lookup('AZURE_SPEECH_KEY') && this.lookup('AZURE_SPEECH_REGION')
-              ? 'azure'
-              : this.lookup('OPENAI_API_KEY')
-                ? 'openai'
-                : undefined);
+    let provider = input.provider;
+    if (!provider) {
+      if (await this.lookupAsync('GOODVIBES_WHISPER_URL')) provider = 'local-whisper';
+      else if (await this.lookupAsync('DEEPGRAM_API_KEY')) provider = 'deepgram';
+      else if ((await this.lookupAsync('GOOGLE_CLOUD_SPEECH_API_KEY')) || (await this.lookupAsync('GOOGLE_API_KEY'))) provider = 'google';
+      else if ((await this.lookupAsync('AZURE_SPEECH_KEY')) && (await this.lookupAsync('AZURE_SPEECH_REGION'))) provider = 'azure';
+      else if (await this.lookupAsync('OPENAI_API_KEY')) provider = 'openai';
+    }
+    this.assertNotDisposed();
 
     if (provider === 'google') {
-      const apiKey = this.lookup('GOOGLE_CLOUD_SPEECH_API_KEY') ?? this.lookup('GOOGLE_API_KEY');
+      const apiKey = (await this.lookupAsync('GOOGLE_CLOUD_SPEECH_API_KEY')) ?? (await this.lookupAsync('GOOGLE_API_KEY'));
+      this.assertNotDisposed();
       if (!apiKey) throw new Error('GOOGLE_CLOUD_SPEECH_API_KEY or GOOGLE_API_KEY is required for Google Cloud STT');
       try {
-        const res = await transcribeGoogleCloud({ apiKey, audioBase64: cleanB64, fetchImpl: this.fetchImpl, dnsLookupFn: this.dnsLookupFn });
+        const res = await transcribeGoogleCloud({
+          apiKey,
+          audioBase64: cleanB64,
+          fetchImpl: this.fetchImpl,
+          dnsLookupFn: this.dnsLookupFn,
+          signal: this.disposeController.signal,
+        });
         return { text: this.scrub(res.text, apiKey) };
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err), apiKey));
@@ -332,8 +584,9 @@ export class VoiceService {
     }
 
     if (provider === 'azure') {
-      const apiKey = this.lookup('AZURE_SPEECH_KEY');
-      const region = this.lookup('AZURE_SPEECH_REGION');
+      const apiKey = await this.lookupAsync('AZURE_SPEECH_KEY');
+      const region = await this.lookupAsync('AZURE_SPEECH_REGION');
+      this.assertNotDisposed();
       if (!apiKey || !region) throw new Error('AZURE_SPEECH_KEY and AZURE_SPEECH_REGION are required for Azure Speech STT');
       try {
         const res = await transcribeAzureSpeech({
@@ -343,6 +596,7 @@ export class VoiceService {
           ...(input.mimeType ? { mimeType: input.mimeType } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
+          signal: this.disposeController.signal,
         });
         return { text: this.scrub(res.text, apiKey) };
       } catch (err) {
@@ -351,7 +605,8 @@ export class VoiceService {
     }
 
     if (provider === 'deepgram') {
-      const apiKey = this.lookup('DEEPGRAM_API_KEY');
+      const apiKey = await this.lookupAsync('DEEPGRAM_API_KEY');
+      this.assertNotDisposed();
       if (!apiKey) throw new Error('DEEPGRAM_API_KEY is required for Deepgram STT');
       try {
         const res = await transcribeDeepgram({
@@ -360,6 +615,7 @@ export class VoiceService {
           ...(input.mimeType ? { mimeType: input.mimeType } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
+          signal: this.disposeController.signal,
         });
         return { text: this.scrub(res.text, apiKey) };
       } catch (err) {
@@ -368,45 +624,89 @@ export class VoiceService {
     }
 
     if (provider === 'local-whisper') {
-      const rawWhisper = this.lookup('GOODVIBES_WHISPER_URL');
+      const rawWhisper = await this.lookupAsync('GOODVIBES_WHISPER_URL');
+      this.assertNotDisposed();
       if (!rawWhisper) throw new Error('GOODVIBES_WHISPER_URL is not configured');
       const whisperDest = await resolveProviderDestination(rawWhisper, 'GOODVIBES_WHISPER_URL', this.fetchImpl, this.dnsLookupFn);
+      this.assertNotDisposed();
       try {
         const resp = await this.postServiceEndpoint(whisperDest, '', {
           headers: { 'content-type': 'application/json' },
-          signal: AbortSignal.timeout(30_000),
+          signal: this.requestSignal(),
           body: JSON.stringify({ audioBase64: cleanB64, mimeType: input.mimeType ?? 'audio/wav' }),
         });
-        if (!resp.ok) throw new Error(`Local Whisper STT failed: HTTP ${resp.status}`);
+        if (!resp.ok) {
+          await resp.body?.cancel().catch(() => {});
+          throw new Error(`Local Whisper STT failed: HTTP ${resp.status}`);
+        }
         const bytes = await readBoundedBytesStrict(resp, MAX_JSON_RESPONSE_BYTES, 'Voice provider response');
-        const json = JSON.parse(new TextDecoder().decode(bytes)) as { text?: unknown };
-        return { text: this.scrub(typeof json.text === 'string' ? json.text : '') };
+        const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+        const text = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          && typeof (parsed as { text?: unknown }).text === 'string'
+          ? (parsed as { text: string }).text
+          : '';
+        return { text: this.scrub(text) };
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err)));
       }
     }
 
     if (provider === 'openai') {
-      const { apiKey, baseUrl } = this.resolveOpenAiConfig('STT');
+      const { apiKey, baseUrl } = await this.resolveOpenAiConfigAsync('STT');
+      this.assertNotDisposed();
       const openaiDest = await resolvePublicHttpsProviderDestination(baseUrl, this.fetchImpl, this.dnsLookupFn);
+      this.assertNotDisposed();
       const form = new FormData();
       form.append('model', 'gpt-4o-mini-transcribe');
       form.append('file', new Blob([Buffer.from(cleanB64, 'base64')], { type: input.mimeType ?? 'audio/wav' }), 'audio.wav');
       try {
         const resp = await this.postServiceEndpoint(openaiDest, '/audio/transcriptions', {
           headers: { authorization: `Bearer ${apiKey}` },
-          signal: AbortSignal.timeout(30_000),
+          signal: this.requestSignal(),
           formData: form,
         });
-        if (!resp.ok) throw new Error(`OpenAI STT failed: HTTP ${resp.status}`);
+        if (!resp.ok) {
+          await resp.body?.cancel().catch(() => {});
+          throw new Error(`OpenAI STT failed: HTTP ${resp.status}`);
+        }
         const bytes = await readBoundedBytesStrict(resp, MAX_JSON_RESPONSE_BYTES, 'Voice provider response');
-        const json = JSON.parse(new TextDecoder().decode(bytes)) as { text?: unknown };
-        return { text: this.scrub(typeof json.text === 'string' ? json.text : '', apiKey) };
+        const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+        const text = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          && typeof (parsed as { text?: unknown }).text === 'string'
+          ? (parsed as { text: string }).text
+          : '';
+        return { text: this.scrub(text, apiKey) };
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err), apiKey));
       }
     }
     throw new Error('Configure GOODVIBES_WHISPER_URL, DEEPGRAM_API_KEY, GOOGLE_CLOUD_SPEECH_API_KEY/GOOGLE_API_KEY, AZURE_SPEECH_KEY+AZURE_SPEECH_REGION, or OPENAI_API_KEY for speech transcription');
+  }
+
+  private clearAbandonedCaptureTimer(captureId: string): void {
+    const timer = this.abandonedCaptureTimers.get(captureId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.abandonedCaptureTimers.delete(captureId);
+    }
+  }
+
+  private async evictTimedOutCapturesForCapacity(): Promise<void> {
+    if (this.captureSessions.size < MAX_CONCURRENT_CAPTURES) return;
+    const stale: Array<[string, PushToTalkSession]> = [];
+    for (const [id, session] of this.captureSessions.entries()) {
+      if (typeof session.hasTimedOut === 'function' && session.hasTimedOut()) {
+        stale.push([id, session]);
+      }
+    }
+    for (const [id, session] of stale) {
+      if (this.captureSessions.size < MAX_CONCURRENT_CAPTURES) break;
+      this.clearAbandonedCaptureTimer(id);
+      if (this.captureSessions.get(id) === session) {
+        this.captureSessions.delete(id);
+        await session.cancel().catch(() => {});
+      }
+    }
   }
 
   async startCapture(options?: {
@@ -419,21 +719,43 @@ export class VoiceService {
       throw new Error('Capture cancelled');
     }
     if (this.captureSessions.size >= MAX_CONCURRENT_CAPTURES) {
+      await this.evictTimedOutCapturesForCapacity();
+    }
+    if (this.disposed) {
+      throw new Error('Capture cancelled');
+    }
+    if (this.captureSessions.size >= MAX_CONCURRENT_CAPTURES) {
       throw new Error(
         `Maximum concurrent voice capture sessions (${MAX_CONCURRENT_CAPTURES}) reached; stop or cancel an active capture first.`,
       );
     }
     const captureId = `vcap_${randomUUID().slice(0, 10)}`;
+    let ptt: PushToTalkSession | undefined;
     const sessionOpts: ConstructorParameters<typeof PushToTalkSession>[0] = {
       enableNoiseSuppression: options?.enableNoiseSuppression,
       maxDurationMs: options?.maxDurationMs,
       ...(this.extraSecrets ? { extraSecrets: this.extraSecrets } : {}),
+      onTimeout: () => {
+        if (this.disposed || !ptt || this.captureSessions.get(captureId) !== ptt) return;
+        this.clearAbandonedCaptureTimer(captureId);
+        const timer = setTimeout(() => {
+          this.abandonedCaptureTimers.delete(captureId);
+          const current = this.captureSessions.get(captureId);
+          if (current && current === ptt) {
+            this.captureSessions.delete(captureId);
+            void current.cancel().catch(() => {});
+          }
+        }, ABANDONED_CAPTURE_GRACE_MS);
+        (timer as unknown as { unref?: () => void }).unref?.();
+        this.abandonedCaptureTimers.set(captureId, timer);
+      },
     };
-    const ptt = this.createCaptureSession ? this.createCaptureSession(sessionOpts) : new PushToTalkSession(sessionOpts);
+    ptt = this.createCaptureSession ? this.createCaptureSession(sessionOpts) : new PushToTalkSession(sessionOpts);
     this.captureSessions.set(captureId, ptt);
     try {
       const spec = await ptt.start({ backend: options?.backend, device: options?.device });
       if (this.disposed || this.captureSessions.get(captureId) !== ptt) {
+        this.clearAbandonedCaptureTimer(captureId);
         if (this.captureSessions.get(captureId) === ptt) {
           this.captureSessions.delete(captureId);
         }
@@ -442,6 +764,7 @@ export class VoiceService {
       }
       return { captureId, spec };
     } catch (err) {
+      this.clearAbandonedCaptureTimer(captureId);
       if (this.captureSessions.get(captureId) === ptt) {
         this.captureSessions.delete(captureId);
       }
@@ -450,6 +773,7 @@ export class VoiceService {
   }
 
   async stopCapture(captureId: string): Promise<PushToTalkResult> {
+    this.clearAbandonedCaptureTimer(captureId);
     const ptt = this.captureSessions.get(captureId);
     if (!ptt) throw new Error(`Unknown voice capture session: ${captureId}`);
     this.captureSessions.delete(captureId);
@@ -457,6 +781,7 @@ export class VoiceService {
   }
 
   async cancelCapture(captureId: string): Promise<boolean> {
+    this.clearAbandonedCaptureTimer(captureId);
     const ptt = this.captureSessions.get(captureId);
     if (!ptt) return false;
     this.captureSessions.delete(captureId);
@@ -466,7 +791,14 @@ export class VoiceService {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    try {
+      this.disposeController.abort(new Error('VoiceService disposed'));
+    } catch { /* ignore */ }
     this.spokenSessions.dispose();
+    for (const timer of this.abandonedCaptureTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.abandonedCaptureTimers.clear();
     const active = [...this.captureSessions.values()];
     this.captureSessions.clear();
     await Promise.allSettled(active.map((p) => p.cancel()));
@@ -477,7 +809,10 @@ export function createVoiceModule(
   serviceOrFactory: VoiceService | (() => VoiceService) = () => new VoiceService(),
 ): GoodVibesModule {
   let service: VoiceService | null = typeof serviceOrFactory === 'function' ? null : serviceOrFactory;
+  let disposed = true;
+  let generation = 0;
   const getService = (): VoiceService => {
+    if (disposed) throw new Error('mod-voice module has been disposed');
     if (!service) service = typeof serviceOrFactory === 'function' ? serviceOrFactory() : serviceOrFactory;
     return service;
   };
@@ -496,13 +831,16 @@ export function createVoiceModule(
       ],
     },
     setup(ctx) {
-      const svc = getService();
+      generation += 1;
+      disposed = false;
+      const initialSvc = getService();
+      initialSvc.reopen();
       ctx.registerRpc({
         method: 'voice.providers',
         riskClass: 'admin',
         description: 'List available STT/TTS voice runtimes',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ providers: svc.listProviders() }),
+        handler: async () => ({ providers: await getService().listProvidersAsync() }),
       });
       ctx.registerRpc({
         method: 'voice.synthesize',
@@ -510,10 +848,10 @@ export function createVoiceModule(
         description: 'Synthesize speech audio from redacted text (OpenAI, ElevenLabs, Google, Azure, or local Piper)',
         inputSchema: z.object({
           text: z.string().trim().min(1).max(4096),
-          voice: z.string().optional(),
+          voice: z.string().trim().min(1).max(128).regex(SAFE_VOICE_NAME_RE, 'Invalid voice identifier').optional(),
           provider: z.enum(['openai', 'elevenlabs', 'google', 'azure', 'local-piper']).optional(),
         }),
-        handler: async (p) => svc.synthesize(p),
+        handler: async (p) => getService().synthesize(p),
       });
       ctx.registerRpc({
         method: 'voice.transcribe',
@@ -521,10 +859,10 @@ export function createVoiceModule(
         description: 'Transcribe base64 audio to text (OpenAI, Deepgram, Google, Azure, or local Whisper)',
         inputSchema: z.object({
           audioBase64: z.string().min(1).max(MAX_AUDIO_INPUT_B64_CHARS),
-          mimeType: z.string().optional(),
+          mimeType: z.string().trim().min(1).max(128).regex(SAFE_VOICE_AUDIO_MIME_RE, 'Invalid audio MIME type').optional(),
           provider: z.enum(['openai', 'deepgram', 'google', 'azure', 'local-whisper']).optional(),
         }),
-        handler: async (p) => svc.transcribe(p),
+        handler: async (p) => getService().transcribe(p),
       });
       ctx.registerRpc({
         method: 'voice.capture.start',
@@ -532,86 +870,124 @@ export function createVoiceModule(
         description: 'Start a local push-to-talk microphone capture session',
         inputSchema: z.object({
           backend: z.enum(['pw-record', 'parecord', 'arecord', 'ffmpeg', 'sox']).optional(),
-          device: z.string().optional(),
+          device: z.string().max(128).optional(),
           enableNoiseSuppression: z.boolean().optional(),
           maxDurationMs: z.number().int().min(1000).max(120000).optional(),
+        }).superRefine((val, ctx) => {
+          if (val.device !== undefined) {
+            try {
+              validateAudioCaptureDevice(val.device, val.backend);
+            } catch (err) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ['device'],
+                message: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }
         }).optional(),
-        handler: async (p) => svc.startCapture(p),
+        handler: async (p) => getService().startCapture(p),
       });
       ctx.registerRpc({
         method: 'voice.capture.stop',
         riskClass: 'admin',
         description: 'Stop an active push-to-talk capture session and return WAV + silence/stderr diagnostics',
         inputSchema: z.object({ captureId: z.string().min(1) }),
-        handler: async (p) => svc.stopCapture(p.captureId),
+        handler: async (p) => getService().stopCapture(p.captureId),
       });
       ctx.registerRpc({
         method: 'voice.capture.cancel',
         riskClass: 'admin',
         description: 'Cancel and clean up an active push-to-talk capture session',
         inputSchema: z.object({ captureId: z.string().min(1) }),
-        handler: async (p) => ({ cancelled: await svc.cancelCapture(p.captureId) }),
+        handler: async (p) => ({ cancelled: await getService().cancelCapture(p.captureId) }),
       });
       ctx.registerRpc({
         method: 'voice.capture.backends',
         riskClass: 'admin',
         description: 'Discover available host audio capture backends (pw-record, parecord, arecord, ffmpeg, sox)',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ backends: discoverRecorderBackends() }),
+        handler: async () => {
+          getService();
+          return { backends: discoverRecorderBackends() };
+        },
       });
       ctx.registerRpc({
         method: 'voice.capture.noiseSuppressionSupport',
         riskClass: 'admin',
         description: 'Check embedded SpeexDSP 1.2.1 WASM noise-suppression support',
         inputSchema: z.object({}).optional(),
-        handler: async () => noiseSuppressionSupport(),
+        handler: async () => {
+          getService();
+          return noiseSuppressionSupport();
+        },
       });
       ctx.registerRpc({
         method: 'voice.capture.diagnoseFailure',
         riskClass: 'admin',
         description: 'Diagnose a local audio recorder stderr message',
-        inputSchema: z.object({ stderr: z.string() }),
-        handler: async (p) => diagnoseRecorderFailure(p.stderr),
+        inputSchema: z.object({ stderr: z.string().max(MAX_SPOKEN_SESSION_CHARS) }),
+        handler: async (p) => {
+          getService();
+          return diagnoseRecorderFailure(p.stderr);
+        },
       });
       ctx.registerRpc({
         method: 'voice.spoken.stripMarkdown',
         riskClass: 'admin',
         description: 'Convert markdown text into clean spoken-turn prose',
-        inputSchema: z.object({ text: z.string() }),
-        handler: async (p) => ({ spoken: stripMarkdownForSpeech(p.text) }),
+        inputSchema: z.object({ text: z.string().max(MAX_SPOKEN_SESSION_CHARS) }),
+        handler: async (p) => {
+          getService();
+          return { spoken: stripMarkdownForSpeech(p.text) };
+        },
       });
       ctx.registerRpc({
         method: 'voice.spoken.start',
         riskClass: 'admin',
         description: 'Start a streaming spoken-turn TTS session',
-        inputSchema: z.object({ voice: z.string().optional() }).optional(),
-        handler: async (p) => ({ sessionId: svc.spokenSessions.start(p?.voice) }),
+        inputSchema: z.object({
+          voice: z.string().trim().min(1).max(128).regex(SAFE_VOICE_NAME_RE, 'Invalid voice identifier').optional(),
+          provider: z.enum(['openai', 'elevenlabs', 'google', 'azure', 'local-piper']).optional(),
+        }).optional(),
+        handler: async (p) => ({
+          sessionId: getService().spokenSessions.start({
+            ...(p?.voice ? { voice: p.voice } : {}),
+            ...(p?.provider ? { provider: p.provider } : {}),
+          }),
+        }),
       });
       ctx.registerRpc({
         method: 'voice.spoken.push',
         riskClass: 'admin',
         description: 'Push a streaming text delta into an active spoken-turn session',
         inputSchema: z.object({ sessionId: z.string().min(1), delta: z.string().max(MAX_SPOKEN_DELTA_CHARS) }),
-        handler: async (p) => ({ queuedChunks: await svc.spokenSessions.pushDelta(p.sessionId, p.delta) }),
+        handler: async (p) => ({ queuedChunks: await getService().spokenSessions.pushDelta(p.sessionId, p.delta) }),
       });
       ctx.registerRpc({
         method: 'voice.spoken.interrupt',
         riskClass: 'admin',
         description: 'Immediately barge-in / cancel an active spoken-turn synthesis session',
         inputSchema: z.object({ sessionId: z.string().min(1) }),
-        handler: async (p) => ({ interrupted: svc.spokenSessions.interrupt(p.sessionId) }),
+        handler: async (p) => ({ interrupted: getService().spokenSessions.interrupt(p.sessionId) }),
       });
       ctx.registerRpc({
         method: 'voice.spoken.finish',
         riskClass: 'admin',
         description: 'Flush remaining speech chunks and close a spoken-turn session',
         inputSchema: z.object({ sessionId: z.string().min(1) }),
-        handler: async (p) => svc.spokenSessions.finish(p.sessionId),
+        handler: async (p) => getService().spokenSessions.finish(p.sessionId),
       });
     },
     async dispose() {
-      await service?.dispose();
+      const myGen = ++generation;
+      disposed = true;
+      const target = service;
       if (typeof serviceOrFactory === 'function') service = null;
+      await target?.dispose();
+      if (generation === myGen && typeof serviceOrFactory === 'function') {
+        service = null;
+      }
     },
   });
 }

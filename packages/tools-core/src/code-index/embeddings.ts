@@ -1,3 +1,4 @@
+import { redactLocalText } from '@goodvibes/redaction';
 import {
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
@@ -195,7 +196,8 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): E
               await res.body?.cancel().catch(() => {});
               return { text: '', truncated: false };
             });
-            throw new Error(`Embedding HTTP ${res.status}: ${errBody.text.slice(0, 240)}`);
+            const safeErr = redactLocalText(errBody.text.slice(0, 240), cfg.apiKey ? [cfg.apiKey] : undefined);
+            throw new Error(`Embedding HTTP ${res.status}: ${safeErr}`);
           } else {
             const json = (await readBoundedJsonStrict(res, 16 * 1024 * 1024, 'Embedding response')) as Record<string, unknown>;
             let rawVectors: number[][] = [];

@@ -1,5 +1,6 @@
 import { checkEachFixture, decisionHeader, fixtureCheck, type NamedDecision } from '../batteries/decision.ts';
 import { noul, type EntryType, type JsonValue, type JudgmentPort, type NoulQuestion } from '../port/types.ts';
+import { captureNoulAnswer } from '../port/answers.ts';
 import { askAs, recordReadings, type CallOptions, type PatternHeader } from '../batteries/asking.ts';
 
 /** One per-field check, framed so that yes means something is wrong. */
@@ -130,12 +131,21 @@ export function defineExtractionVerifier(spec: ExtractionVerifierSpec): Extracti
       // while the result still reads as a complete verification.
       const unlisted = Object.keys(input.record).filter((key) => !Object.hasOwn(input.fields, key));
       if (unlisted.length > 0) throw new RangeError(`extraction verifier ${spec.name}: record has keys with no field spec: ${unlisted.join(', ')}; give each a field spec or leave it out of the record`);
-      const questions = Object.fromEntries(
-        Object.entries(input.fields).flatMap(([name, field]) => fieldQuestions(name, field, input.record[name])),
-      );
+      const questions: Record<string, NoulQuestion> = Object.create(null) as Record<string, NoulQuestion>;
+      for (const [name, field] of Object.entries(input.fields)) {
+        const value = Object.hasOwn(input.record, name) ? input.record[name] : undefined;
+        for (const [key, question] of fieldQuestions(name, field, value)) {
+          questions[key] = question;
+        }
+      }
       const state = { instruction: input.instruction, source_text: input.source, extraction: input.record } as EntryType;
       const result = await askAs(port, spec, 'extraction', state, questions, options);
-      const checks = Object.entries(result.answers).map(([key, answer]) => toFieldCheck([key, (answer as { noul: number }).noul]));
+      const rawAnswers = result.answers as Readonly<Record<string, unknown>>;
+      const checks = Object.keys(questions).map((key) => {
+        const raw = Object.hasOwn(rawAnswers, key) ? rawAnswers[key] : undefined;
+        const p = captureNoulAnswer(raw as Parameters<typeof captureNoulAnswer>[0]);
+        return toFieldCheck([key, p]);
+      });
       const fired = checks.filter(({ p }) => p >= spec.fireAt).sort((a, b) => b.p - a.p);
       const verified = { escalate: fired.length > 0, fired, checks };
       recordReadings(port, result, verified);
@@ -144,7 +154,7 @@ export function defineExtractionVerifier(spec: ExtractionVerifierSpec): Extracti
     checkFixtures: (port, options = {}) =>
       checkEachFixture(spec.fixtures, options, async (fixture, run) => {
         const got = await verifier.verify(port, fixture, run);
-        const strongest = Math.max(...got.checks.map(({ p }) => p));
+        const strongest = got.checks.length === 0 ? 0 : Math.max(...got.checks.map(({ p }) => p));
         const signal = got.escalate ? strongest : 1 - strongest;
         return fixtureCheck(fixture.name, 'escalate', String(fixture.expect.escalate), String(got.escalate), signal, 'act', { answers: ['true', 'false'] });
       }),

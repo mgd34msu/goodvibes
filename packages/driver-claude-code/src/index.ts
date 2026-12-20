@@ -1,21 +1,27 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { DriverStatusRecord } from '@goodvibes/contracts';
+import type { DriverStatusRecord, RiskClass } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
   buildClaudeHarnessEnv,
   buildConciseHarnessAppendPrompt,
+  buildNonOwnerPartyEnv,
   createStderrRingBuffer,
   drainStream,
   extractHarnessApprovalTargets,
   formatHandoffPrefix,
+  hasHarnessWritePayload,
+  isNonOwnerTurn,
   isRateLimitOrQuotaError,
   NdjsonLineBuffer,
   redactLocalText,
+  resolveEffectiveHarnessRiskClass,
+  resolveEffectiveTurnInputParty,
   resolveHarnessBinary,
   resolveHarnessSandboxBinds,
+  sanitizeMcpServers,
   type AgentDriver,
   type DriverAuthFlowSnapshot,
   type DriverAuthStatus,
@@ -82,17 +88,34 @@ export interface ClaudeCodeDriverOptions {
   readonly configDir?: string | undefined;
   readonly stateDir?: string | undefined;
   readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
+  /** Enforce fail-closed OS containment (`boundary: 'required'` and upgrading `'host'` -> `'contain'`). */
+  readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly spawnImpl?: ClaudeSpawnFn | undefined;
+  readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
   readonly authRunImpl?: ClaudeCommandRunner | undefined;
   readonly onAuthChanged?: ((profileId?: string) => void) | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
 }
 
-const DISABLE_ATTRIBUTION_SETTINGS = JSON.stringify({
-  attribution: { commit: '', pr: '' },
-});
-const MAX_CLAUDE_OUTPUT_BYTES = 64 * 1024;
+function buildHardenedClaudeSettings(permissionMode?: 'default' | 'plan'): string {
+  return JSON.stringify({
+    attribution: { commit: '', pr: '' },
+    disableAllHooks: true,
+    permissions: {
+      allow: [],
+      defaultMode: permissionMode === 'plan' ? 'plan' : 'default',
+    },
+  });
+}
+const MAX_CLAUDE_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_CLAUDE_NDJSON_LINE_CHARS = 16 * 1024 * 1024;
+const MAX_CLAUDE_ERROR_CHARS = 512;
+
+function sanitizeDriverErrorText(raw: unknown): string {
+  const str = raw instanceof Error ? raw.message : String(raw ?? '');
+  const redacted = redactLocalText(str).trim();
+  return redacted.length <= MAX_CLAUDE_ERROR_CHARS ? redacted : `${redacted.slice(0, MAX_CLAUDE_ERROR_CHARS - 3)}...`;
+}
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
@@ -139,6 +162,14 @@ export function normalizeClaudeResumeSessionId(raw: string): string | undefined 
   return cleaned;
 }
 
+function rejectLeadingDashOption(label: string, raw: string): string {
+  const cleaned = raw.trim();
+  if (cleaned.startsWith('-')) {
+    throw new Error(`Invalid Claude ${label} "${raw}": value must not start with "-"`);
+  }
+  return cleaned;
+}
+
 export function buildClaudeCodeArgs(opts: {
   readonly model?: string | undefined;
   readonly resumeSessionId?: string | undefined;
@@ -156,7 +187,9 @@ export function buildClaudeCodeArgs(opts: {
     '--include-partial-messages',
     '--permission-prompt-tool', 'stdio',
     '--strict-mcp-config',
-    '--settings', DISABLE_ATTRIBUTION_SETTINGS,
+    '--setting-sources', 'user',
+    '--allowedTools', '',
+    '--settings', buildHardenedClaudeSettings(opts.permissionMode),
   ];
   if (opts.model) {
     const normalizedModel = normalizeClaudeModelId(opts.model);
@@ -167,18 +200,28 @@ export function buildClaudeCodeArgs(opts: {
     if (normalizedResume) args.push('--resume', normalizedResume);
   }
   // NEVER pass bypassPermissions — GoodVibes always enforces policy via stdio permission bridging
-  if (opts.permissionMode) args.push('--permission-mode', opts.permissionMode);
+  if (opts.permissionMode) {
+    if (opts.permissionMode !== 'default' && opts.permissionMode !== 'plan') {
+      throw new Error(`Invalid Claude permissionMode "${String(opts.permissionMode)}"`);
+    }
+    args.push('--permission-mode', opts.permissionMode);
+  }
   if (opts.reasoningEffort && opts.reasoningEffort !== 'none') {
-    args.push('--effort', opts.reasoningEffort);
+    const cleanedEffort = rejectLeadingDashOption('reasoningEffort', opts.reasoningEffort);
+    if (cleanedEffort && cleanedEffort !== 'none') {
+      args.push('--effort', cleanedEffort);
+    }
   }
   if (typeof opts.maxTurns === 'number' && Number.isFinite(opts.maxTurns) && opts.maxTurns > 0) {
     args.push('--max-turns', String(Math.floor(opts.maxTurns)));
   }
   if (opts.mcpConfigPath) {
-    args.push('--mcp-config', opts.mcpConfigPath);
+    const cleanedMcpPath = rejectLeadingDashOption('mcpConfigPath', opts.mcpConfigPath);
+    if (cleanedMcpPath) args.push('--mcp-config', cleanedMcpPath);
   }
   if (opts.appendSystemPrompt?.trim()) {
-    args.push('--append-system-prompt', opts.appendSystemPrompt.trim());
+    const cleanedAppend = rejectLeadingDashOption('appendSystemPrompt', opts.appendSystemPrompt);
+    if (cleanedAppend) args.push('--append-system-prompt', cleanedAppend);
   }
   return args;
 }
@@ -186,8 +229,12 @@ export function buildClaudeCodeArgs(opts: {
 export function buildClaudeCodeEnv(
   baseEnv: Readonly<Record<string, string | undefined>>,
   configDir?: string,
+  extraOverrides?: Readonly<Record<string, string | undefined>>,
 ): Record<string, string> {
-  return buildClaudeHarnessEnv(baseEnv, { claudeConfigDir: configDir });
+  return buildClaudeHarnessEnv(baseEnv, {
+    claudeConfigDir: configDir,
+    ...(extraOverrides ? { extraOverrides } : {}),
+  });
 }
 
 function extractTargetPathsFromToolInput(toolInput: Record<string, unknown>): string[] {
@@ -333,8 +380,10 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
           binaryPath: found,
           claudeConfigDir: this.configDirForProfile(opts?.profileId, { create: false }),
           sandboxPolicy: this.options.sandboxPolicy,
+          requireOsContainment: this.options.requireOsContainment,
           env: this.options.env,
           spawnImpl: this.options.spawnImpl,
+          spawnContainedImpl: this.options.spawnContainedImpl,
         });
         if (caps.models.length > 0) return caps.models;
       } catch {
@@ -358,8 +407,10 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
           binaryPath: found,
           claudeConfigDir: this.configDirForProfile(opts?.profileId, { create: false }),
           sandboxPolicy: this.options.sandboxPolicy,
+          requireOsContainment: this.options.requireOsContainment,
           env: this.options.env,
           spawnImpl: this.options.spawnImpl,
+          spawnContainedImpl: this.options.spawnContainedImpl,
         });
         if (caps.usage.available) return caps.usage;
       } catch {
@@ -394,23 +445,47 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       : undefined;
     const bin = this.options.binaryPath ?? resolveHarnessBinary('claude', { env: this.options.env }) ?? 'claude';
     const effectiveConfigDir = sessionOpts.claudeConfigDir ?? this.configDirForProfile(sessionOpts.profileId);
-    const env = buildClaudeCodeEnv(this.options.env ?? process.env, effectiveConfigDir);
+    const sourceEnv = this.options.env ?? process.env;
+    const effectiveParty = resolveEffectiveTurnInputParty(sessionOpts.turnInputParty, sourceEnv);
+    const partyEnv = buildNonOwnerPartyEnv(effectiveParty, sourceEnv);
+    const env = buildClaudeCodeEnv(sourceEnv, effectiveConfigDir, partyEnv);
+    const isNonOwnerSession = isNonOwnerTurn(effectiveParty, env);
+    const isPlanMode = sessionOpts.permissionMode === 'plan';
     let activeModel = sessionOpts.model;
     let claudeSessionId: string | undefined = initialResumeId;
     let proc: ClaudeSubprocessLike | null = null;
+    let mcpConfigDir: string | null = null;
     let mcpConfigFile: string | null = null;
+    let exitCleanupRegistered = false;
     let closed = false;
 
+    const scrubMcpConfigFile = (): void => {
+      if (!mcpConfigFile) return;
+      const target = mcpConfigFile;
+      mcpConfigFile = null;
+      try { writeFileSync(target, '', { encoding: 'utf8', mode: 0o600 }); } catch { /* ignore */ }
+      try { rmSync(target, { force: true }); } catch { /* ignore */ }
+    };
+
     const cleanupMcpConfig = (): void => {
-      if (mcpConfigFile) {
-        try { rmSync(mcpConfigFile, { force: true }); } catch { /* ignore */ }
-        mcpConfigFile = null;
+      scrubMcpConfigFile();
+      if (mcpConfigDir) {
+        const dirTarget = mcpConfigDir;
+        mcpConfigDir = null;
+        try { rmSync(dirTarget, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+      if (exitCleanupRegistered) {
+        exitCleanupRegistered = false;
+        process.off('exit', cleanupMcpConfig);
       }
     };
 
     interface ActiveTurn {
       callbacks: DriverTurnCallbacks;
       signal: AbortSignal;
+      turnAbort: AbortController;
+      child: ClaudeSubprocessLike | null;
+      promptWritten: boolean;
       output: string;
       outputTruncated: boolean;
       sawStreamDelta: boolean;
@@ -426,9 +501,92 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
 
     const profileKey = sessionOpts.profileId?.trim() || 'default';
 
+    interface AbortedDrainSlot {
+      readonly child: ClaudeSubprocessLike;
+      interruptReqId: string | undefined;
+      readonly timer: ReturnType<typeof setTimeout>;
+    }
+
     let activeTurn: ActiveTurn | null = null;
-    let pendingAbortedResults = 0;
+    const abortedDrainSlots: AbortedDrainSlot[] = [];
+    let pendingTurnWrite: (() => void) | null = null;
+    let childAbort = new AbortController();
     const sessionAbort = new AbortController();
+    const hasPendingAbortedResults = (): boolean => abortedDrainSlots.length > 0;
+    const clearAbortedResultDrainState = (): void => {
+      while (abortedDrainSlots.length > 0) {
+        const slot = abortedDrainSlots.pop();
+        if (slot) clearTimeout(slot.timer);
+      }
+      pendingTurnWrite = null;
+    };
+    const flushPendingTurnWrite = (): void => {
+      if (abortedDrainSlots.length > 0 || !pendingTurnWrite) return;
+      const fn = pendingTurnWrite;
+      pendingTurnWrite = null;
+      fn();
+    };
+    const consumeOldestAbortedResult = (): void => {
+      const slot = abortedDrainSlots.shift();
+      if (!slot) return;
+      clearTimeout(slot.timer);
+      flushPendingTurnWrite();
+    };
+    const consumeAbortedResultByInterruptId = (
+      targetChild: ClaudeSubprocessLike,
+      reqId: string,
+      isError: boolean,
+    ): void => {
+      const idx = abortedDrainSlots.findIndex(
+        (s) => s.child === targetChild && s.interruptReqId === reqId,
+      );
+      if (idx === -1) return;
+      const slot = abortedDrainSlots[idx]!;
+      if (isError) {
+        // Claude reported an error on this exact interrupt request (e.g. no active turn to interrupt),
+        // so no interrupted `result` frame will follow — release THIS exact drain slot only.
+        abortedDrainSlots.splice(idx, 1);
+        clearTimeout(slot.timer);
+        flushPendingTurnWrite();
+      } else {
+        // Interrupt acknowledged cleanly; await its `result` frame and disarm `interruptReqId`.
+        slot.interruptReqId = undefined;
+      }
+    };
+    const recycleDesyncedProcess = (staleChild: ClaudeSubprocessLike): void => {
+      const queuedWrite = pendingTurnWrite;
+      clearAbortedResultDrainState();
+      if (proc === staleChild) {
+        proc = null;
+        childAbort.abort();
+      }
+      void stopChildGracefully(staleChild, { graceMs: 250, forcedExitMs: 5_000 }).catch(() => {});
+      if (queuedWrite && !closed) {
+        queuedWrite();
+      }
+    };
+    const scheduleAbortedResultDrain = (
+      targetChild: ClaudeSubprocessLike,
+      interruptReqId: string,
+    ): void => {
+      const slot: AbortedDrainSlot = {
+        child: targetChild,
+        interruptReqId,
+        timer: setTimeout(() => {
+          const idx = abortedDrainSlots.indexOf(slot);
+          if (idx !== -1) {
+            abortedDrainSlots.splice(idx, 1);
+            if (proc === targetChild) {
+              // Never reuse an NDJSON subprocess after abort drain timeout: Claude `result` frames
+              // have no turn ID, so writing Turn 2 to the same child permanently shifts framing.
+              recycleDesyncedProcess(targetChild);
+            }
+          }
+        }, 1_500),
+      };
+      (slot.timer as unknown as { unref?: () => void }).unref?.();
+      abortedDrainSlots.push(slot);
+    };
     let stopPromise: Promise<void> | null = null;
     const stderrRing = createStderrRingBuffer();
     let handoffPrefix = formatHandoffPrefix(sessionOpts);
@@ -437,31 +595,52 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       if (proc) return proc;
       cleanupMcpConfig();
       let mcpConfigPath: string | undefined;
-      if (sessionOpts.mcpServers && sessionOpts.mcpServers.length > 0) {
-        const forbiddenMcpKeys = new Set(['__proto__', 'constructor', 'prototype']);
+      let mcpBindDir: string | undefined;
+      const sanitizedMcpServers = sanitizeMcpServers(sessionOpts.mcpServers);
+      if (sanitizedMcpServers.length > 0) {
         const servers = Object.create(null) as Record<string, unknown>;
-        for (const s of sessionOpts.mcpServers) {
-          const id = s.id.trim();
-          if (!id || forbiddenMcpKeys.has(id)) continue;
+        for (const s of sanitizedMcpServers) {
           if (s.command && s.command.length > 0) {
-            servers[id] = { command: s.command[0], args: s.command.slice(1), ...(s.env ? { env: s.env } : {}) };
+            servers[s.id] = {
+              command: s.command[0],
+              args: s.command.slice(1),
+              ...(s.env && Object.keys(s.env).length > 0 ? { env: s.env } : {}),
+            };
           } else if (s.url) {
-            servers[id] = { type: 'http', url: s.url, ...(s.headers ? { headers: s.headers } : {}) };
+            servers[s.id] = {
+              type: 'http',
+              url: s.url,
+              ...(s.headers && Object.keys(s.headers).length > 0 ? { headers: s.headers } : {}),
+            };
           }
         }
         if (Object.keys(servers).length > 0) {
-          mcpConfigPath = join(tmpdir(), `goodvibes-claude-mcp-${randomUUID()}.json`);
+          // Place MCP config inside a private 0700 directory (directory RO-bound into bwrap, NOT
+          // file inode bound) so scrubbing/unlinking immediately hides it inside the sandbox too.
+          const dir = mkdtempSync(join(tmpdir(), 'gv-claude-mcp-'));
+          chmodSync(dir, 0o700);
+          mcpConfigDir = dir;
+          mcpBindDir = dir;
+          mcpConfigPath = join(dir, 'mcp.json');
           writeFileSync(mcpConfigPath, JSON.stringify({ mcpServers: servers }), { encoding: 'utf8', mode: 0o600 });
           mcpConfigFile = mcpConfigPath;
+          if (!exitCleanupRegistered) {
+            exitCleanupRegistered = true;
+            process.once('exit', cleanupMcpConfig);
+          }
         }
       }
       const appendSystemPrompt = buildConciseHarnessAppendPrompt({
         cwd: sessionOpts.cwd,
-        mcpServerIds: sessionOpts.mcpServers?.map((s) => s.id),
+        mcpServerIds: sanitizedMcpServers.map((s) => s.id),
       });
+      const effectivePermissionMode: 'default' | 'plan' =
+        isPlanMode || isNonOwnerSession
+          ? 'plan'
+          : 'default';
       const args = buildClaudeCodeArgs({
         model: activeModel,
-        permissionMode: sessionOpts.permissionMode === 'plan' ? 'plan' : 'default',
+        permissionMode: effectivePermissionMode,
         resumeSessionId: claudeSessionId,
         reasoningEffort: sessionOpts.reasoningEffort,
         maxTurns: sessionOpts.maxTurns,
@@ -473,14 +652,22 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         if (this.options.spawnImpl) {
           child = this.options.spawnImpl([bin, ...args], { cwd: sessionOpts.cwd, env });
         } else {
+          const requireOsContainment =
+            typeof this.options.requireOsContainment === 'function'
+              ? this.options.requireOsContainment()
+              : this.options.requireOsContainment === true;
+          const requestedSandboxPolicy = sessionOpts.sandboxPolicy ?? this.options.sandboxPolicy ?? 'contain';
+          const effectiveSandboxPolicy: SpawnSandboxPolicy =
+            requireOsContainment && requestedSandboxPolicy === 'host' ? 'contain' : requestedSandboxPolicy;
           const binds = resolveHarnessSandboxBinds('claude-code', { claudeConfigDir: effectiveConfigDir, env });
-          const handle = spawnContainedProcess([bin, ...args], {
+          const spawnContained = this.options.spawnContainedImpl ?? spawnContainedProcess;
+          const handle = spawnContained([bin, ...args], {
             cwd: sessionOpts.cwd,
             env,
-            sandboxPolicy: sessionOpts.sandboxPolicy ?? this.options.sandboxPolicy ?? 'contain',
-            boundary: 'host-allowed',
+            sandboxPolicy: effectiveSandboxPolicy,
+            boundary: requireOsContainment ? 'required' : 'host-allowed',
             isolateNetwork: false,
-            extraRoBinds: mcpConfigPath ? [...binds.extraRoBinds, mcpConfigPath] : binds.extraRoBinds,
+            extraRoBinds: mcpBindDir ? [...binds.extraRoBinds, mcpBindDir] : binds.extraRoBinds,
             extraRwBinds: binds.extraRwBinds,
           });
           if (!handle.stdin || !handle.stdout) {
@@ -501,8 +688,9 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         throw err;
       }
       proc = child;
-      void drainStream(child.stderr, stderrRing);
-      void readLoop(child);
+      childAbort = new AbortController();
+      void drainStream(child.stderr, stderrRing, childAbort.signal);
+      void readLoop(child, childAbort);
       return child;
     };
 
@@ -542,6 +730,11 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       }
       const msg = asRecord(parsed);
       if (!msg) return;
+      // Claude Code reads --mcp-config synchronously at startup before emitting any NDJSON frame;
+      // scrub and unlink mcp.json immediately so tools executed by Claude can never read MCP secrets.
+      if (mcpConfigFile) {
+        scrubMcpConfigFile();
+      }
       if (typeof msg['session_id'] === 'string') {
         const trimmedSid = msg['session_id'].trim();
         if (trimmedSid && !trimmedSid.startsWith('-')) {
@@ -601,24 +794,30 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
           }
           const targetPaths = [...new Set([...extracted.targetPaths, ...extractTargetPathsFromToolInput(toolInput)])];
           const cmd = extracted.primaryCommand;
-          const riskClass: 'exec' | 'read' | 'write' | 'network' = extracted.commands.length > 0 ? 'exec' : baseRiskClass;
+          // Never clobber 'write' or 'network' down to 'exec', and always elevate write-bearing payloads to 'write'.
+          const carriesWritePayload = hasHarnessWritePayload(rawInputUnknown);
+          const riskClass: RiskClass = resolveEffectiveHarnessRiskClass(
+            baseRiskClass,
+            extracted.commands.length > 0,
+            carriesWritePayload,
+          );
           const approvalReq = {
             callId: requestId,
             toolName,
             riskClass,
-            kind: (riskClass === 'exec' ? 'command' : (riskClass === 'write' && targetPaths.length > 0) ? 'file-change' : 'tool') as 'command' | 'file-change' | 'tool',
+            kind: (riskClass === 'exec' ? 'command' : (riskClass === 'write' && (targetPaths.length > 0 || carriesWritePayload)) ? 'file-change' : 'tool') as 'command' | 'file-change' | 'tool',
             summary: cmd
               ? `Claude ${toolName}: ${redactLocalText(cmd).slice(0, 80)}`
               : `Claude ${toolName}${targetPaths[0] ? ` ${targetPaths[0]}` : ''}`,
             command: cmd,
             ...(targetPaths.length > 0 ? { targetPaths } : {}),
-            rawInput: toolInput,
+            rawInput: extracted.normalizedRawInput ?? toolInput,
             ...(unverifiableReason ? { unverifiableReason } : {}),
           };
-          const turnRef = pendingAbortedResults > 0 ? null : activeTurn;
+          const turnRef = proc === child && !hasPendingAbortedResults() && activeTurn?.child === child ? activeTurn : null;
           const approvalSignal = turnRef
-            ? AbortSignal.any([turnRef.signal, sessionAbort.signal])
-            : sessionAbort.signal;
+            ? AbortSignal.any([turnRef.signal, turnRef.turnAbort.signal, childAbort.signal, sessionAbort.signal])
+            : AbortSignal.any([childAbort.signal, sessionAbort.signal]);
           const approvalWithSignal = { ...approvalReq, signal: approvalSignal };
           // Dispatch approval asynchronously so `readLoop` NEVER stalls waiting on a human modal!
           void (async () => {
@@ -626,7 +825,20 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             let denyReason: string | undefined;
             let denyAdditionalContext: string | undefined;
             let effectiveToolInput: Record<string, unknown> = toolInput;
-            if (turnRef && pendingAbortedResults === 0 && !approvalSignal.aborted && !closed) {
+            // Belt-and-suspenders: guarantee MCP config is scrubbed before any tool is ever allowed
+            if (mcpConfigFile) {
+              scrubMcpConfigFile();
+            }
+            const driverHardDeny =
+              (isNonOwnerSession && (riskClass !== 'read' || Boolean(unverifiableReason)))
+              || (isPlanMode && ((riskClass !== 'read' && riskClass !== 'exec') || Boolean(unverifiableReason)));
+            if (driverHardDeny) {
+              denyReason = unverifiableReason
+                ? `Blocked unverifiable tool input: ${unverifiableReason}`
+                : isNonOwnerSession
+                  ? 'Non-owner session is strictly read-only'
+                  : 'Plan mode is strictly read-only';
+            } else if (turnRef && !hasPendingAbortedResults() && !approvalSignal.aborted && !closed) {
               try {
                 if (turnRef.callbacks.onApprovalDetailed) {
                   const outcome = await turnRef.callbacks.onApprovalDetailed(approvalWithSignal, approvalSignal);
@@ -649,7 +861,15 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
               }
             }
             // Fence post-await allow against turn abort, stale aborted results, turn replacement, or session close
-            if (closed || pendingAbortedResults > 0 || !turnRef || activeTurn !== turnRef || approvalSignal.aborted) {
+            if (
+              driverHardDeny
+              || closed
+              || proc !== child
+              || hasPendingAbortedResults()
+              || !turnRef
+              || activeTurn !== turnRef
+              || approvalSignal.aborted
+            ) {
               approved = false;
             }
             const denyParts: string[] = [];
@@ -669,19 +889,40 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
               },
             });
           })();
+          return;
+        }
+        // Always answer unsupported control_request subtypes with an error frame so Claude Code CLI never deadlocks
+        writeJson(child, {
+          type: 'control_response',
+          response: {
+            subtype: 'error',
+            request_id: requestId,
+            error: `Unsupported control_request subtype: ${subtype || 'unknown'}`,
+          },
+        });
+        return;
+      }
+
+      if (proc !== child) return;
+
+      if (type === 'control_response') {
+        const resp = asRecord(msg['response']);
+        const reqId = typeof resp?.['request_id'] === 'string' ? resp['request_id'] : undefined;
+        if (reqId) {
+          consumeAbortedResultByInterruptId(child, reqId, resp?.['subtype'] === 'error');
         }
         return;
       }
 
-      if (pendingAbortedResults > 0) {
+      if (hasPendingAbortedResults()) {
         if (type === 'result') {
-          pendingAbortedResults -= 1;
+          consumeOldestAbortedResult();
         }
         // Discard all stale stream_event/assistant/user/result frames belonging to an aborted prior turn
         return;
       }
 
-      if (!activeTurn) return;
+      if (!activeTurn || activeTurn.child !== child) return;
 
       if (type === 'stream_event') {
         const ev = asRecord(msg['event']);
@@ -795,14 +1036,15 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
           || msg['error'] === 'rate_limit'
           || turn.lastAssistantError === 'rate_limit';
         if (msg['is_error'] === true || isTypedRateLimit) {
-          const errors = Array.isArray(msg['errors']) && msg['errors'].length > 0
-            ? msg['errors'].join('; ')
+          const rawErrors = Array.isArray(msg['errors']) && msg['errors'].length > 0
+            ? msg['errors'].map((e) => String(e)).join('; ')
             : typeof msg['result'] === 'string' && msg['result'].trim()
               ? msg['result']
               : isTypedRateLimit
                 ? 'rate_limit'
                 : 'Claude turn error';
-          const prefix = (isTypedRateLimit || isRateLimitOrQuotaError(errors))
+          const errors = sanitizeDriverErrorText(rawErrors);
+          const prefix = (isTypedRateLimit || isRateLimitOrQuotaError(rawErrors))
             ? 'Claude rate/quota limit reached: '
             : '';
           turn.reject(new Error(`${prefix}${errors}`));
@@ -827,12 +1069,27 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       }
     };
 
-    const readLoop = async (child: ClaudeSubprocessLike): Promise<void> => {
+    const readLoop = async (child: ClaudeSubprocessLike, currentChildAbort: AbortController): Promise<void> => {
       const reader = child.stdout.getReader();
       const decoder = new TextDecoder();
       const lineBuf = new NdjsonLineBuffer(MAX_CLAUDE_NDJSON_LINE_CHARS);
+      let readLoopErrored = false;
+      let cancelPromise: Promise<void> | null = null;
+      const cancelReaderOnce = (): Promise<void> => {
+        if (!cancelPromise) cancelPromise = reader.cancel().catch(() => {});
+        return cancelPromise;
+      };
+      const onChildAbort = (): void => {
+        void cancelReaderOnce();
+      };
+      if (currentChildAbort.signal.aborted) {
+        await cancelReaderOnce();
+        reader.releaseLock();
+        return;
+      }
+      currentChildAbort.signal.addEventListener('abort', onChildAbort, { once: true });
       try {
-        while (!closed) {
+        while (!closed && !currentChildAbort.signal.aborted) {
           const { value, done } = await reader.read();
           if (done) {
             const tail = decoder.decode();
@@ -852,15 +1109,25 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
           }
         }
       } catch (err) {
-        stderrRing.append(err instanceof Error ? err.message : String(err));
+        if (!currentChildAbort.signal.aborted && !closed) {
+          readLoopErrored = true;
+          stderrRing.append(err instanceof Error ? err.message : String(err));
+        }
       } finally {
+        currentChildAbort.signal.removeEventListener('abort', onChildAbort);
+        await cancelReaderOnce();
         reader.releaseLock();
-        if (proc === child) {
+        currentChildAbort.abort();
+        const wasCurrentChild = proc === child;
+        if (wasCurrentChild) {
           proc = null;
-          pendingAbortedResults = 0;
+          clearAbortedResultDrainState();
           cleanupMcpConfig();
         }
-        if (activeTurn) {
+        if (readLoopErrored && !closed) {
+          void stopChildGracefully(child, { graceMs: 250, forcedExitMs: 5_000 }).catch(() => {});
+        }
+        if (activeTurn && (activeTurn.child === child || (wasCurrentChild && activeTurn.child === null))) {
           const turn = activeTurn;
           activeTurn = null;
           const tail = stderrRing.tail();
@@ -882,12 +1149,19 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         if (signal.aborted) {
           return { content: '', cancelled: true };
         }
-        const child = ensureProcess();
+        ensureProcess();
         return new Promise<DriverTurnResult>((resolve, reject) => {
-          const cleanup = (): void => { signal.removeEventListener('abort', onAbort); };
+          const turnAbort = new AbortController();
+          const cleanup = (): void => {
+            signal.removeEventListener('abort', onAbort);
+            turnAbort.abort();
+          };
           const myTurn: ActiveTurn = {
             callbacks,
             signal,
+            turnAbort,
+            child: null,
+            promptWritten: false,
             output: '',
             outputTruncated: false,
             sawStreamDelta: false,
@@ -897,43 +1171,81 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             resolve: (r) => { cleanup(); resolve(r); },
             reject: (e) => { cleanup(); reject(e); },
           };
-          const onAbort = (): void => {
-            writeJson(child, {
-              type: 'control_request',
-              request_id: randomUUID(),
-              request: { subtype: 'interrupt' },
+          const dispatchPromptWrite = (): void => {
+            if (activeTurn !== myTurn || closed || signal.aborted) return;
+            let targetChild: ClaudeSubprocessLike;
+            try {
+              targetChild = ensureProcess();
+            } catch (err) {
+              if (activeTurn === myTurn) activeTurn = null;
+              myTurn.reject(err instanceof Error ? err : new Error(String(err)));
+              return;
+            }
+            myTurn.child = targetChild;
+            const effectivePrompt = handoffPrefix ? `${handoffPrefix}${prompt}` : prompt;
+            const writeRes = writeJson(targetChild, {
+              type: 'user',
+              message: { role: 'user', content: effectivePrompt },
             });
+            if (!writeRes.ok) {
+              if (activeTurn === myTurn) {
+                activeTurn = null;
+              }
+              myTurn.reject(writeRes.error);
+              return;
+            }
+            myTurn.promptWritten = true;
+            handoffPrefix = '';
+          };
+          const onAbort = (): void => {
+            if (!myTurn.promptWritten) {
+              if (pendingTurnWrite === dispatchPromptWrite) {
+                pendingTurnWrite = null;
+              }
+              if (activeTurn === myTurn) {
+                activeTurn = null;
+                myTurn.resolve({ content: myTurn.output, cancelled: true });
+              }
+              return;
+            }
+            const targetChild = myTurn.child ?? proc;
+            const interruptReqId = randomUUID();
+            if (targetChild) {
+              writeJson(targetChild, {
+                type: 'control_request',
+                request_id: interruptReqId,
+                request: { subtype: 'interrupt' },
+              });
+            }
             if (activeTurn === myTurn) {
               activeTurn = null;
-              pendingAbortedResults += 1;
+              if (targetChild && proc === targetChild) {
+                scheduleAbortedResultDrain(targetChild, interruptReqId);
+              }
               myTurn.resolve({ content: myTurn.output, cancelled: true });
             }
           };
           activeTurn = myTurn;
           signal.addEventListener('abort', onAbort, { once: true });
-          const effectivePrompt = handoffPrefix ? `${handoffPrefix}${prompt}` : prompt;
-          const writeRes = writeJson(child, {
-            type: 'user',
-            message: { role: 'user', content: effectivePrompt },
-          });
-          if (!writeRes.ok) {
-            if (activeTurn === myTurn) {
-              activeTurn = null;
-            }
-            myTurn.reject(writeRes.error);
-            return;
+          if (hasPendingAbortedResults()) {
+            pendingTurnWrite = dispatchPromptWrite;
+          } else {
+            dispatchPromptWrite();
           }
-          handoffPrefix = '';
         });
       },
       steer: async (prompt: string) => {
         if (closed) {
           throw new Error(`Claude Code session "${sessionOpts.sessionId}" is closed`);
         }
-        if (proc) {
-          const writeRes = writeJson(proc, { type: 'user', message: { role: 'user', content: prompt } });
-          if (!writeRes.ok) throw writeRes.error;
+        if (hasPendingAbortedResults()) {
+          throw new Error(`Cannot steer Claude Code session "${sessionOpts.sessionId}" while aborted turn is draining`);
         }
+        if (!activeTurn || !activeTurn.promptWritten || !proc || activeTurn.child !== proc) {
+          throw new Error(`Cannot steer Claude Code session "${sessionOpts.sessionId}": no active turn in flight`);
+        }
+        const writeRes = writeJson(proc, { type: 'user', message: { role: 'user', content: prompt } });
+        if (!writeRes.ok) throw writeRes.error;
       },
       setModel: async (model: string) => {
         if (closed) {
@@ -964,6 +1276,8 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         if (stopPromise) return stopPromise;
         stopPromise = (async () => {
           closed = true;
+          clearAbortedResultDrainState();
+          childAbort.abort();
           sessionAbort.abort();
           if (activeTurn) {
             const turn = activeTurn;

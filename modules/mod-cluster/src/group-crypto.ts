@@ -394,28 +394,78 @@ function assertNonZeroSharedSecret(shared: Buffer): void {
   }
 }
 
+const STRICT_BASE64URL_PATTERN = /^[A-Za-z0-9_-]*$/;
+
+function decodeStrictBase64Url(raw: string, label: string): Buffer {
+  if (typeof raw !== 'string' || !STRICT_BASE64URL_PATTERN.test(raw)) {
+    throw new Error(`Malformed canonical base64url ${label}`);
+  }
+  const decoded = Buffer.from(raw, 'base64url');
+  if (decoded.toString('base64url') !== raw) {
+    throw new Error(`Non-canonical base64url ${label}`);
+  }
+  return decoded;
+}
+
+function buildSealTranscript(
+  context: string,
+  ephSpkiDer: Buffer,
+  recipientSpkiDer: Buffer,
+  additionalAad?: string,
+): Buffer {
+  const parts: Buffer[] = [
+    Buffer.from(context, 'utf8'),
+    Buffer.from([0]),
+    ephSpkiDer,
+    recipientSpkiDer,
+  ];
+  if (additionalAad !== undefined && additionalAad.length > 0) {
+    parts.push(Buffer.from([0]), Buffer.from(additionalAad, 'utf8'));
+  }
+  return Buffer.concat(parts);
+}
+
 /**
  * Seal a payload specifically for one cluster member's X25519 public key using ephemeral-static
- * X25519 -> HKDF-SHA-256 (domain-separated by `context`) -> AES-256-GCM (AAD = `context`).
+ * X25519 -> HKDF-SHA-256 (domain-separated by `context`, ephemeral & recipient SPKI keys, and optional `additionalAad`)
+ * -> AES-256-GCM (AAD bound to `context`, ephemeral & recipient SPKI keys, and optional `additionalAad`).
  */
 export function sealForMember(
   recipientAgreementPublicPem: string,
   plaintext: Uint8Array | string,
   context: string,
+  additionalAad?: string,
 ): WrappedKeyEnvelope {
+  if (!isValidX25519PublicPem(recipientAgreementPublicPem)) {
+    throw new Error('Invalid or low-order X25519 recipient public key PEM');
+  }
   const eph = generateKeyPairSync('x25519', {
     publicKeyEncoding: { type: 'spki', format: 'pem' },
     privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
   });
+  const recipientPubKey = createPublicKey(recipientAgreementPublicPem);
+  const ephPrivKey = createPrivateKey(eph.privateKey);
+  const ephPubKey = createPublicKey(eph.publicKey);
   const shared = diffieHellman({
-    privateKey: createPrivateKey(eph.privateKey),
-    publicKey: createPublicKey(recipientAgreementPublicPem),
+    privateKey: ephPrivKey,
+    publicKey: recipientPubKey,
   });
   assertNonZeroSharedSecret(shared);
-  const key = Buffer.from(hkdfSync('sha256', shared, Buffer.from(context, 'utf8'), Buffer.from(`gv-seal:${context}`, 'utf8'), 32));
+  const ephSpkiDer = ephPubKey.export({ type: 'spki', format: 'der' });
+  const recipientSpkiDer = recipientPubKey.export({ type: 'spki', format: 'der' });
+  const transcript = buildSealTranscript(context, ephSpkiDer, recipientSpkiDer, additionalAad);
+  const key = Buffer.from(
+    hkdfSync(
+      'sha256',
+      shared,
+      Buffer.from(context, 'utf8'),
+      Buffer.concat([Buffer.from('gv-seal:', 'utf8'), transcript]),
+      32,
+    ),
+  );
   const iv = randomBytes(12);
   const cipher = createCipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
-  cipher.setAAD(Buffer.from(context, 'utf8'));
+  cipher.setAAD(transcript);
   const data = typeof plaintext === 'string' ? Buffer.from(plaintext, 'utf8') : Buffer.from(plaintext);
   const ct = Buffer.concat([cipher.update(data), cipher.final()]);
   const tag = cipher.getAuthTag();
@@ -433,24 +483,44 @@ export function openSealedEnvelope(
   recipientAgreementPrivatePem: string,
   envelope: WrappedKeyEnvelope,
   expectedContext: string,
+  expectedAdditionalAad?: string,
 ): Buffer {
   if (envelope.version !== 1 || envelope.context !== expectedContext) {
     throw new Error(`Sealed envelope context mismatch (expected "${expectedContext}", got "${envelope.context}")`);
   }
+  if (!isValidX25519PublicPem(envelope.ephemeralPublicPem)) {
+    throw new Error('Invalid or low-order X25519 ephemeral public key PEM in sealed envelope');
+  }
+  const recipientPrivKey = createPrivateKey(recipientAgreementPrivatePem);
+  if (recipientPrivKey.type !== 'private' || recipientPrivKey.asymmetricKeyType !== 'x25519') {
+    throw new Error('Invalid X25519 recipient private key');
+  }
+  const ephPubKey = createPublicKey(envelope.ephemeralPublicPem);
   const shared = diffieHellman({
-    privateKey: createPrivateKey(recipientAgreementPrivatePem),
-    publicKey: createPublicKey(envelope.ephemeralPublicPem),
+    privateKey: recipientPrivKey,
+    publicKey: ephPubKey,
   });
   assertNonZeroSharedSecret(shared);
-  const iv = Buffer.from(envelope.ivBase64Url, 'base64url');
-  const tag = Buffer.from(envelope.tagBase64Url, 'base64url');
+  const iv = decodeStrictBase64Url(envelope.ivBase64Url, 'AES-256-GCM IV or authentication tag');
+  const tag = decodeStrictBase64Url(envelope.tagBase64Url, 'AES-256-GCM IV or authentication tag');
   if (iv.length !== 12 || tag.length !== 16) {
     throw new Error('Malformed AES-256-GCM IV or authentication tag');
   }
-  const key = Buffer.from(hkdfSync('sha256', shared, Buffer.from(expectedContext, 'utf8'), Buffer.from(`gv-seal:${expectedContext}`, 'utf8'), 32));
-  const ct = Buffer.from(envelope.ciphertextBase64Url, 'base64url');
+  const ct = decodeStrictBase64Url(envelope.ciphertextBase64Url, 'AES-256-GCM ciphertext');
+  const ephSpkiDer = ephPubKey.export({ type: 'spki', format: 'der' });
+  const recipientSpkiDer = createPublicKey(recipientPrivKey).export({ type: 'spki', format: 'der' });
+  const transcript = buildSealTranscript(expectedContext, ephSpkiDer, recipientSpkiDer, expectedAdditionalAad);
+  const key = Buffer.from(
+    hkdfSync(
+      'sha256',
+      shared,
+      Buffer.from(expectedContext, 'utf8'),
+      Buffer.concat([Buffer.from('gv-seal:', 'utf8'), transcript]),
+      32,
+    ),
+  );
   const decipher = createDecipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
-  decipher.setAAD(Buffer.from(expectedContext, 'utf8'));
+  decipher.setAAD(transcript);
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(ct), decipher.final()]);
 }
@@ -530,12 +600,12 @@ export function decryptGroupPayload(params: {
     throw new Error('Unsupported encrypted group payload version');
   }
   const subkey = deriveEpochSubkey(params.groupKeyBase64Url, params.groupId, params.gen, 'aead');
-  const iv = Buffer.from(params.encrypted.ivBase64Url, 'base64url');
-  const tag = Buffer.from(params.encrypted.tagBase64Url, 'base64url');
-  const ct = Buffer.from(params.encrypted.ciphertextBase64Url, 'base64url');
+  const iv = decodeStrictBase64Url(params.encrypted.ivBase64Url, 'AES-256-GCM IV or authentication tag');
+  const tag = decodeStrictBase64Url(params.encrypted.tagBase64Url, 'AES-256-GCM IV or authentication tag');
   if (iv.length !== 12 || tag.length !== 16) {
     throw new Error('Malformed AES-256-GCM IV or authentication tag');
   }
+  const ct = decodeStrictBase64Url(params.encrypted.ciphertextBase64Url, 'AES-256-GCM ciphertext');
   const decipher = createDecipheriv('aes-256-gcm', subkey, iv, { authTagLength: 16 });
   decipher.setAAD(Buffer.from(params.aad, 'utf8'));
   decipher.setAuthTag(tag);

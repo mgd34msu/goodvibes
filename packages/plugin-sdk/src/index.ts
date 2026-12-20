@@ -1,0 +1,425 @@
+/**
+ * `@goodvibes/plugin-sdk` — Zero-dependency typed SDK for authoring GoodVibes v4 plugins.
+ *
+ * Plugins run inside an isolated QuickJS-WASM sandbox (with capability-enforced host bridges)
+ * and expose `activate(api)` / optional `deactivate()` lifecycle functions.
+ */
+
+// ---------------------------------------------------------------------------
+// Capabilities, Trust Tiers, Risk Classes, and Manifests
+// ---------------------------------------------------------------------------
+
+export const SAFE_PLUGIN_CAPABILITIES = ['register.panel', 'filesystem.read'] as const;
+
+export const LIMITED_PLUGIN_CAPABILITIES = [
+  'register.command',
+  'register.tool',
+  'register.provider',
+  'register.hook',
+  'register.gateway',
+  'register.channel',
+] as const;
+
+export const HIGH_RISK_PLUGIN_CAPABILITIES = [
+  'filesystem.write',
+  'network.outbound',
+  'shell.exec',
+  'events:read',
+] as const;
+
+export const ALL_PLUGIN_CAPABILITIES = [
+  ...SAFE_PLUGIN_CAPABILITIES,
+  ...LIMITED_PLUGIN_CAPABILITIES,
+  ...HIGH_RISK_PLUGIN_CAPABILITIES,
+] as const;
+
+export type PluginCapability = (typeof ALL_PLUGIN_CAPABILITIES)[number];
+export type PluginTrustTier = 'untrusted' | 'limited' | 'trusted';
+export type PluginRiskClass = 'read' | 'write' | 'exec' | 'network' | 'admin';
+export type BundleKind = 'plugin' | 'skill' | 'hook-pack' | 'policy-pack';
+
+export interface PluginManifest {
+  readonly name: string;
+  readonly version: string;
+  readonly description: string;
+  readonly author?: string | undefined;
+  readonly main?: string | undefined;
+  readonly capabilities?: readonly PluginCapability[] | undefined;
+  readonly minRuntimeVersion?: string | undefined;
+  readonly codeDigests?: Readonly<Record<string, string>> | undefined;
+  readonly signature?: string | undefined;
+}
+
+export interface BundleCapabilities {
+  readonly runtime: readonly PluginCapability[];
+  readonly tools: readonly string[];
+  readonly hooks: readonly string[];
+  readonly configDomains: readonly string[];
+  readonly channels: readonly string[];
+}
+
+export interface BundleManifestV1 {
+  readonly schemaVersion: 1;
+  readonly id: string;
+  readonly name: string;
+  readonly version: string;
+  readonly description: string;
+  readonly kind: BundleKind;
+  readonly author: string;
+  readonly minRuntimeVersion?: string | undefined;
+  readonly entry?: string | undefined;
+  readonly main?: string | undefined;
+  readonly capabilities: BundleCapabilities;
+}
+
+// ---------------------------------------------------------------------------
+// Guarded Host I/O Bridges (fs, fetch, exec)
+// ---------------------------------------------------------------------------
+
+/**
+ * Workspace-confined, capability-enforced filesystem bridge.
+ * - `readText`, `listDir`, and `exists` require the `filesystem.read` capability.
+ * - `writeText` requires `trusted` tier and the `filesystem.write` capability.
+ * All paths are confined to the workspace root, symlinks are checked, `~/.goodvibes`
+ * product homes and sensitive dotfiles are denied, sizes are bounded, and vault secrets
+ * are redacted from reads.
+ */
+export interface PluginFsAPI {
+  readText(relPath: string): Promise<string>;
+  writeText(relPath: string, content: string): Promise<void>;
+  listDir(relPath?: string): Promise<string[]>;
+  exists(relPath: string): Promise<boolean>;
+}
+
+export interface PluginFetchInit {
+  readonly method?: string | undefined;
+  readonly headers?: Readonly<Record<string, string>> | undefined;
+  readonly body?: string | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
+export interface PluginFetchResponse {
+  readonly status: number;
+  readonly ok: boolean;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly text: string;
+}
+
+export interface PluginExecOptions {
+  readonly cwd?: string | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
+export interface PluginExecResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------
+
+export type JsonSchemaObject = Record<string, unknown>;
+
+export interface PluginToolOptions {
+  readonly description?: string | undefined;
+  readonly riskClass?: PluginRiskClass | undefined;
+}
+
+export type PluginToolHandler = (args: Readonly<Record<string, unknown>>) => unknown | Promise<unknown>;
+
+// ---------------------------------------------------------------------------
+// Slash Commands
+// ---------------------------------------------------------------------------
+
+export interface PluginCommandContext {
+  readonly sessionId?: string | undefined;
+  readonly workspaceRoot?: string | undefined;
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined;
+  print(line: string): void;
+}
+
+export type PluginCommandHandler = (
+  args: string,
+  ctx: PluginCommandContext,
+) => unknown | Promise<unknown>;
+
+// ---------------------------------------------------------------------------
+// Lifecycle Hooks
+// ---------------------------------------------------------------------------
+
+export const PLUGIN_HOOK_STAGES = [
+  'pre-tool',
+  'post-tool',
+  'pre-turn',
+  'post-turn',
+  'pre-session',
+  'post-session',
+  'pre-compact',
+  'post-compact',
+  'on-error',
+] as const;
+
+export type PluginHookStage = (typeof PLUGIN_HOOK_STAGES)[number];
+export type PluginHookAction = 'allow' | 'deny' | 'warn' | 'log';
+
+export interface PluginHookMatchPredicate {
+  readonly [field: string]: unknown;
+}
+
+export interface PluginHookResult {
+  readonly allow?: boolean | undefined;
+  readonly decision?: 'allow' | 'deny' | undefined;
+  readonly blocked?: boolean | undefined;
+  readonly reason?: string | undefined;
+  readonly additionalContext?: string | undefined;
+  readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
+}
+
+export interface PluginCallbackHookDefinition {
+  readonly type: 'callback';
+  readonly match?: PluginHookMatchPredicate | undefined;
+  readonly callback: (payload: Readonly<Record<string, unknown>>) => PluginHookResult | unknown | Promise<PluginHookResult | unknown>;
+}
+
+/** Command hooks require `trusted` tier and run through contained execution + never-run checks. */
+export interface PluginCommandHookDefinition {
+  readonly type: 'command';
+  readonly command: string;
+  readonly match?: PluginHookMatchPredicate | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly action?: PluginHookAction | undefined;
+  readonly message?: string | undefined;
+}
+
+/** Prompt hooks require `trusted` tier and inject bounded context (or deny on `action: 'deny'`). */
+export interface PluginPromptHookDefinition {
+  readonly type: 'prompt';
+  readonly prompt: string;
+  readonly match?: PluginHookMatchPredicate | undefined;
+  readonly action?: PluginHookAction | undefined;
+  readonly message?: string | undefined;
+}
+
+export type PluginHookDefinition =
+  | PluginCallbackHookDefinition
+  | PluginCommandHookDefinition
+  | PluginPromptHookDefinition;
+
+// ---------------------------------------------------------------------------
+// Providers & Virtual Models
+// ---------------------------------------------------------------------------
+
+export interface PluginProviderModelSpec {
+  readonly id: string;
+  readonly displayName?: string | undefined;
+  readonly contextWindow?: number | undefined;
+  readonly maxOutputTokens?: number | undefined;
+  readonly [key: string]: unknown;
+}
+
+export interface PluginProviderConfig {
+  readonly baseURL: string;
+  readonly models: readonly (string | PluginProviderModelSpec)[];
+  readonly apiKey?: string | undefined;
+  readonly apiKeyEnv?: string | undefined;
+  readonly headers?: Readonly<Record<string, string>> | undefined;
+  readonly [key: string]: unknown;
+}
+
+export interface PluginVirtualModelRouteContext {
+  readonly sessionId?: string | undefined;
+  readonly prompt?: string | undefined;
+  readonly messages?: readonly unknown[] | undefined;
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined;
+  readonly [key: string]: unknown;
+}
+
+export interface PluginVirtualModelRouteResult {
+  readonly model?: string | undefined;
+  readonly provider?: string | undefined;
+  readonly [key: string]: unknown;
+}
+
+export interface PluginVirtualModelSpec {
+  readonly id: string;
+  readonly displayName?: string | undefined;
+  readonly description?: string | undefined;
+  readonly providerName?: string | undefined;
+  route(ctx: PluginVirtualModelRouteContext): PluginVirtualModelRouteResult | string | Promise<PluginVirtualModelRouteResult | string>;
+}
+
+// ---------------------------------------------------------------------------
+// Gateway RPC Methods
+// ---------------------------------------------------------------------------
+
+export type PluginGatewayAccess = 'public' | 'authenticated' | 'operator' | 'internal';
+export type PluginGatewayTransport = 'internal' | 'http' | 'ws' | 'ipc';
+
+export interface PluginGatewayMethodDescriptor {
+  readonly id?: string | undefined;
+  readonly method?: string | undefined;
+  readonly description?: string | undefined;
+  readonly access?: PluginGatewayAccess | undefined;
+  readonly transport?: readonly PluginGatewayTransport[] | undefined;
+  readonly [key: string]: unknown;
+}
+
+export type PluginGatewayMethodHandler = (args: unknown) => unknown | Promise<unknown>;
+
+// ---------------------------------------------------------------------------
+// Channel Plugins
+// ---------------------------------------------------------------------------
+
+export interface PluginChannelPluginSpec {
+  readonly id: string;
+  readonly surface: string;
+  /** Must start with `/api/plugins/channels/`. */
+  readonly webhookPath: string;
+  handleWebhook(body: string, headers: Readonly<Record<string, string>>): unknown | Promise<unknown>;
+  send?(message: unknown): unknown | Promise<unknown>;
+}
+
+// ---------------------------------------------------------------------------
+// Interactive Structured Panels
+// ---------------------------------------------------------------------------
+
+export interface PluginPanelSection {
+  readonly heading?: string | undefined;
+  readonly body: string;
+}
+
+export type PluginPanelActionStyle = 'default' | 'primary' | 'danger';
+
+export interface PluginPanelAction {
+  readonly id: string;
+  readonly label: string;
+  readonly style?: PluginPanelActionStyle | undefined;
+}
+
+export interface PluginStructuredPanelContent {
+  readonly title?: string | undefined;
+  readonly text?: string | undefined;
+  readonly sections?: readonly PluginPanelSection[] | undefined;
+  readonly actions?: readonly PluginPanelAction[] | undefined;
+}
+
+export type PluginPanelRenderValue = string | PluginStructuredPanelContent;
+
+export interface PluginPanelSpec {
+  readonly id: string;
+  readonly title: string;
+  render(width: number, height: number): PluginPanelRenderValue | Promise<PluginPanelRenderValue>;
+  onAction?(actionId: string, payload?: unknown): unknown | Promise<unknown>;
+}
+
+// ---------------------------------------------------------------------------
+// UI Notifications & Interactive Prompts
+// ---------------------------------------------------------------------------
+
+export type PluginUiLogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+export interface PluginUiAPI {
+  notify(message: string, level?: PluginUiLogLevel | string): void;
+  setStatus(key: string, text: string): void;
+  setWidget(id: string, content: string): void;
+  select(prompt: string, choices: readonly string[]): Promise<string | undefined>;
+  confirm(prompt: string): Promise<boolean>;
+  input(prompt: string): Promise<string | undefined>;
+}
+
+// ---------------------------------------------------------------------------
+// Events & Top-Level Plugin API
+// ---------------------------------------------------------------------------
+
+export type PluginEventHandler = (payload: unknown) => void | Promise<void>;
+export type UnregisterFn = () => void;
+
+/**
+ * Full runtime API injected into a plugin's `activate(api)` entrypoint.
+ */
+export interface PluginAPI {
+  log(level: PluginUiLogLevel | string, message: string): void;
+  getConfig(key: string): unknown;
+
+  /** Workspace-confined, capability-enforced filesystem API. */
+  readonly fs: PluginFsAPI;
+
+  /**
+   * SSRF-guarded, DNS-pinned outbound HTTP fetch.
+   * Requires `trusted` tier and the `network.outbound` capability.
+   */
+  fetch(url: string, init?: PluginFetchInit): Promise<PluginFetchResponse>;
+
+  /**
+   * OS-contained subprocess execution with never-run policy enforcement and secret redaction.
+   * Requires `trusted` tier and the `shell.exec` capability.
+   */
+  exec(command: string, args?: readonly string[], opts?: PluginExecOptions): Promise<PluginExecResult>;
+
+  /** Register an LLM-callable tool (`register.tool`). */
+  registerTool(
+    name: string,
+    schema: JsonSchemaObject,
+    handler: PluginToolHandler,
+    opts?: PluginToolOptions,
+  ): UnregisterFn;
+
+  /** Register a user slash command (`register.command`). */
+  registerCommand(name: string, description: string, handler: PluginCommandHandler): UnregisterFn;
+
+  /** Register a lifecycle hook (`register.hook`). Non-callback hooks require `trusted` tier. */
+  registerHook(pattern: string, definition: PluginHookDefinition): UnregisterFn;
+
+  /** Register an OpenAI/Anthropic-compatible model provider (`register.provider`). */
+  registerProvider(name: string, config: PluginProviderConfig): UnregisterFn;
+
+  /** Register a virtual model router (`register.provider`). */
+  registerVirtualModel(spec: PluginVirtualModelSpec): UnregisterFn;
+
+  /** Register a gateway RPC method (`register.gateway`). */
+  registerGatewayMethod(
+    descriptor: PluginGatewayMethodDescriptor,
+    handler: PluginGatewayMethodHandler,
+  ): UnregisterFn;
+
+  /** Register an inbound/outbound channel bridge (`register.channel`). */
+  registerChannelPlugin(plugin: PluginChannelPluginSpec): UnregisterFn;
+
+  /** Register a plain-text or interactive structured UI panel (`register.panel`). */
+  registerPanel(spec: PluginPanelSpec): UnregisterFn;
+
+  /** Host UI notifications, status/widget updates, and interactive prompts. */
+  readonly ui: PluginUiAPI;
+
+  /** Subscribe to `plugin:*` events (or any event with `trusted` tier / `events:read`). */
+  onEvent(eventName: string, handler: PluginEventHandler): UnregisterFn;
+
+  /** Emit a bounded event on the plugin runtime event bus. */
+  emitEvent(eventName: string, payload?: unknown): Promise<void>;
+}
+
+// ---------------------------------------------------------------------------
+// Plugin Authoring Entrypoint Helper
+// ---------------------------------------------------------------------------
+
+export interface PluginDefinition {
+  readonly name?: string | undefined;
+  readonly version?: string | undefined;
+  readonly description?: string | undefined;
+  activate(api: PluginAPI): void | Promise<void>;
+  deactivate?(): void | Promise<void>;
+}
+
+/**
+ * Type-safe helper for defining a GoodVibes v4 plugin with full autocomplete
+ * across every `PluginAPI` surface.
+ */
+export function definePlugin<T extends PluginDefinition>(plugin: T): T {
+  if (!plugin || typeof plugin.activate !== 'function') {
+    throw new Error('definePlugin requires an object with an activate(api) function.');
+  }
+  return plugin;
+}

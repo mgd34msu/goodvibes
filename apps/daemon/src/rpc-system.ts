@@ -1,0 +1,1594 @@
+import { randomBytes } from 'node:crypto';
+import { lstatSync, readdirSync, realpathSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { z } from 'zod';
+import {
+  ApprovalScopeSchema,
+  AUTONOMY_LEVEL_SPECS,
+  AutonomyLevelSchema,
+  autonomyLevelToPermissionMode,
+  DriverIdSchema,
+  getAutonomyLevelSpec,
+  parseAutonomyLevel,
+  PermissionModeSchema,
+  permissionModeToAutonomyLevel,
+  ReasoningEffortSchema,
+  type AutonomyLevel,
+  type DriverId,
+  type ModuleContext,
+  type PermissionMode,
+} from '@goodvibes/contracts';
+import { ANTIGRAVITY_TESTING_NOTE } from '@goodvibes/driver-antigravity';
+import { assertProviderDriverCompatible, type DriverSession } from '@goodvibes/driver-core';
+import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
+import { validateRelayUrl } from '@goodvibes/mod-remote-access';
+import { findLocalCalibrationRecord, gateRegistry, platformDecisionRegistry } from '@goodvibes/policy';
+import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved } from '@goodvibes/sandbox';
+import {
+  computeFleetAggregateForNodes,
+  isPeerPrincipal,
+  isValidWildcardOriginPattern,
+  requestPrincipalStorage,
+  sanitizeSnapshotForPrincipal,
+  validateWorkspacePath,
+  withKeyedLock,
+} from './auth-principals.ts';
+import type { DaemonContext, PhoneCommandResultRecord } from './daemon-context.ts';
+import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
+
+const ADMIN_ONLY_SETTING_PREFIXES = [
+  'owner.',
+  'cloudflare.',
+  'session.overrides.',
+  'remote.',
+  'cluster.',
+  'peers.',
+  'peer.',
+  'peer_link.',
+  'embeddings.',
+  'decision.',
+  'mcp.',
+  'v3.',
+  'auth.',
+  'security.',
+  'secrets.',
+  'tailscale.',
+  'update.',
+  'hooks.',
+  'channels.',
+  'email.',
+  'calendar.',
+  'payments.',
+  'push.',
+] as const;
+
+function isAdminOnlySettingKey(key: string): boolean {
+  const normalized = key.trim().toLowerCase();
+  if (normalized === 'owner.profilemarkdown' || normalized === 'session.overrides') return true;
+  return ADMIN_ONLY_SETTING_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
+
+const V3_FORBIDDEN_SYSTEM_ROOTS = new Set([
+  '/', '/etc', '/usr', '/var', '/bin', '/sbin', '/lib', '/lib64', '/boot', '/root',
+  '/proc', '/sys', '/dev', '/run', '/System', '/Library', '/Applications', '/private',
+  '/private/etc', '/private/var',
+]);
+
+const V3_FORBIDDEN_SYSTEM_PREFIXES = [
+  '/etc/', '/usr/', '/bin/', '/sbin/', '/lib/', '/lib64/', '/boot/', '/proc/', '/sys/',
+  '/dev/', '/System/', '/Library/', '/private/etc/', '/private/var/db/',
+];
+
+const V3_SENSITIVE_HOME_DIRS = new Set([
+  '.ssh', '.aws', '.gnupg', '.gpg', '.kube', '.docker', '.npm', '.netrc',
+  '.config', '.local', '.claude', '.codex', '.cursor', '.password-store', '.1password',
+]);
+
+function isPathEqualOrInside(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function validateV3ImportSourceDir(rawSourceDir: string, activeDataDir: string): string {
+  const trimmed = rawSourceDir.trim();
+  if (!trimmed || trimmed.includes('\0') || !isAbsolute(trimmed)) {
+    throw new Error('v3.import sourceDir must be an absolute path without NUL bytes');
+  }
+  const resolved = resolve(trimmed);
+  let realResolved = resolved;
+  try {
+    const st = lstatSync(resolved);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Refused v3.import sourceDir "${resolved}": symlinks and non-directories are not permitted`);
+    }
+    realResolved = realpathSync(resolved);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+  const homeResolved = resolve(homedir());
+  let homeReal = homeResolved;
+  try { homeReal = realpathSync(homeResolved); } catch { /* ignore */ }
+  const tmpResolved = resolve(tmpdir());
+  let tmpReal = tmpResolved;
+  try { tmpReal = realpathSync(tmpResolved); } catch { /* ignore */ }
+  const activeDataResolved = resolve(activeDataDir);
+  let activeDataReal = activeDataResolved;
+  try { activeDataReal = realpathSync(activeDataResolved); } catch { /* ignore */ }
+
+  for (const candidate of [resolved, realResolved]) {
+    const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
+    if (
+      V3_FORBIDDEN_SYSTEM_ROOTS.has(norm)
+      || V3_FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
+    ) {
+      throw new Error(`Refused v3.import sourceDir "${resolved}": system paths are not permitted`);
+    }
+    if (norm === homeResolved || norm === homeReal || norm === tmpResolved || norm === tmpReal) {
+      throw new Error(`Refused v3.import sourceDir "${resolved}": top-level home/tmp directory is not permitted`);
+    }
+    if (isPathEqualOrInside(activeDataResolved, norm) || isPathEqualOrInside(activeDataReal, norm)) {
+      throw new Error(`Refused v3.import sourceDir "${resolved}": cannot import/archive active v4 data directory`);
+    }
+    for (const h of [homeResolved, homeReal]) {
+      const relFromHome = relative(h, norm);
+      if (relFromHome && !relFromHome.startsWith('..') && !isAbsolute(relFromHome)) {
+        const firstSeg = relFromHome.split(/[\\/]/)[0] ?? '';
+        if (V3_SENSITIVE_HOME_DIRS.has(firstSeg)) {
+          throw new Error(`Refused v3.import sourceDir "${resolved}": sensitive home directory is not permitted`);
+        }
+        if (firstSeg === '.goodvibes') {
+          const secondSeg = (relFromHome.split(/[\\/]/)[1] ?? '').toLowerCase();
+          if (secondSeg === 'next' || (/^v\d+$/.test(secondSeg) && secondSeg !== 'v3')) {
+            throw new Error(`Refused v3.import sourceDir "${resolved}": cannot target versioned ~/.goodvibes/${secondSeg} directory`);
+          }
+        }
+      }
+    }
+  }
+  return resolved;
+}
+
+export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
+  const {
+    version: DAEMON_VERSION,
+    dataDir,
+    options,
+    clockNow,
+    managedPolicy,
+    allowThirdPartyPlugins,
+    daemonShutdownAbort,
+    secrets,
+    sink,
+    policy,
+    engine,
+    registry,
+    nativeDriver,
+    fleet,
+    exposure,
+    bootRollback,
+    autoUpdater,
+    live,
+    auth,
+    containment,
+    activeDriverSessions,
+    pausedFleetSessions,
+    phoneCommandStore,
+    pendingPhoneCommands,
+    phoneCommandResults,
+    failedBootModules,
+    optInMap,
+    moduleLifecycleLocks,
+    secretValuesProvider,
+    assertDriverAllowedByManagedPolicy,
+    assertModuleAllowedByManagedPolicy,
+    buildManagedPolicySummary,
+    refreshJudgmentAndCalibration,
+    reloadCalibrationIfDiskChanged,
+    computeDecisionDrift,
+    refreshEmbeddingProvidersAsync,
+    updatePromptCacheWarming,
+    updateTierModels,
+    syncObservedFleetProcesses,
+    notifySettingChanged,
+    syncClusterSetting,
+    syncClusterNeverRunRules,
+    reconcileRelayReachability,
+    getEnabledModules,
+    createContainedOptInModule,
+  } = daemon;
+
+  ctx.registerRpc({
+    method: 'shell.snapshot',
+    riskClass: 'read',
+    description: 'Fetch full materialized shell snapshot',
+    inputSchema: z.object({}).optional(),
+    handler: async () => sanitizeSnapshotForPrincipal(sink.getShellSnapshot(), requestPrincipalStorage.getStore()),
+  });
+
+  ctx.registerRpc({
+    method: 'project.upsert',
+    riskClass: 'admin',
+    description: 'Add or update a workspace project',
+    inputSchema: z.object({
+      id: z.string().optional(),
+      name: z.string().min(1),
+      path: z.string().min(1),
+      defaultBranch: z.string().optional(),
+    }),
+    handler: async (p) => {
+      const upserted = engine.upsertProject({
+        name: p.name,
+        path: validateWorkspacePath(p.path),
+        ...(p.id !== undefined ? { id: p.id } : {}),
+        ...(p.defaultBranch !== undefined ? { defaultBranch: p.defaultBranch } : {}),
+      });
+      if (live.skillsRegistry) {
+        try {
+          const sortedRoots = [...new Set(sink.listProjects().map((pr) => resolve(pr.path)))].sort((a, b) =>
+            a.localeCompare(b),
+          );
+          live.skillsRegistry.autoDiscover({
+            projectRoots: sortedRoots,
+            dataDir,
+          });
+        } catch {
+          // Auto-discovery is fail-safe and must not block project registration
+        }
+      }
+      return upserted;
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'workspace.files',
+    riskClass: 'read',
+    description: 'List non-ignored relative file paths under a workspace directory for @file mentions',
+    inputSchema: z.object({
+      cwd: z.string().min(1),
+      query: z.string().optional(),
+      limit: z.number().int().min(1).max(400).optional(),
+    }),
+    handler: async (p) => {
+      const root = containment.assertContainedInRegisteredProject(p.cwd, 'workspace.files');
+      const maxFiles = p.limit ?? 120;
+      const q = (p.query ?? '').trim().toLowerCase();
+      const ignore = new Set(['.git', 'node_modules', 'dist', 'dist-types', 'target', '.next', '.turbo', 'build']);
+      const out: string[] = [];
+      let visited = 0;
+      const MAX_VISITED = 5_000;
+      const walk = (dir: string, depth: number): void => {
+        if (out.length >= maxFiles || visited >= MAX_VISITED || depth > 6) return;
+        let entries: string[];
+        try { entries = readdirSync(dir); } catch { return; }
+        for (const name of entries) {
+          if (out.length >= maxFiles || visited >= MAX_VISITED) return;
+          visited += 1;
+          if (ignore.has(name)) continue;
+          const full = join(dir, name);
+          let st: ReturnType<typeof lstatSync>;
+          try { st = lstatSync(full); } catch { continue; }
+          if (st.isSymbolicLink()) continue;
+          if (st.isDirectory()) {
+            walk(full, depth + 1);
+          } else if (st.isFile()) {
+            const relPath = relative(root, full).replace(/\\/g, '/');
+            if (!q || relPath.toLowerCase().includes(q)) {
+              out.push(relPath);
+            }
+          }
+        }
+      };
+      walk(root, 0);
+      return { files: out };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'permissions.setMode',
+    riskClass: 'admin',
+    description: 'Set active permission mode (ask, jev-decides, plan, just-vibes, yolo)',
+    inputSchema: z.object({ mode: PermissionModeSchema }),
+    handler: async (p) => {
+      const clampedMode = policy.clampPermissionMode(p.mode);
+      const clampedAutonomy = policy.clampAutonomyLevel(permissionModeToAutonomyLevel(clampedMode));
+      sink.setSetting('autonomy.level', clampedAutonomy);
+      const mode = engine.setPermissionMode(clampedMode, clampedAutonomy);
+      // Evict cached external driver sessions so CLI permission flags (e.g. --permission-mode plan) never stay stale
+      for (const [sid, active] of [...activeDriverSessions.entries()]) {
+        if (active.session.driverId !== 'native') {
+          if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
+          await active.session.stop().catch(() => {});
+        }
+      }
+      notifySettingChanged('permissions.mode', clampedMode);
+      notifySettingChanged('autonomy.level', clampedAutonomy);
+      syncClusterSetting('permissions.mode', clampedMode);
+      syncClusterSetting('autonomy.level', clampedAutonomy);
+      return { mode };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'permissions.rules.list',
+    riskClass: 'read',
+    description: 'List durable permission allow/deny rules',
+    inputSchema: z.object({}).optional(),
+    handler: async () => ({ rules: policy.listRules() }),
+  });
+
+  ctx.registerRpc({
+    method: 'permissions.rules.add',
+    riskClass: 'admin',
+    description: 'Add a remembered permission rule (optionally scoped by commandPrefix or pathPrefix)',
+    inputSchema: z.object({
+      scope: ApprovalScopeSchema,
+      toolName: z.string().min(1),
+      action: z.enum(['allow', 'deny']),
+      sessionId: z.string().optional(),
+      workspaceRoot: z.string().optional(),
+      commandPrefix: z.string().min(1).optional(),
+      pathPrefix: z.string().min(1).optional(),
+    }),
+    handler: async (p) => {
+      if (p.scope === 'workspace' && !p.workspaceRoot?.trim()) {
+        throw new Error('workspace-scoped permission rule requires workspaceRoot');
+      }
+      if (p.scope === 'session' && !p.sessionId?.trim()) {
+        throw new Error('session-scoped permission rule requires sessionId');
+      }
+      policy.remember({
+        scope: p.scope,
+        toolName: p.toolName,
+        action: p.action,
+        ...(p.sessionId ? { sessionId: p.sessionId } : {}),
+        ...(p.workspaceRoot ? { workspaceRoot: p.workspaceRoot } : {}),
+        ...(p.commandPrefix ? { commandPrefix: p.commandPrefix } : {}),
+        ...(p.pathPrefix ? { pathPrefix: p.pathPrefix } : {}),
+      });
+      return { rules: policy.listRules() };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'permissions.rules.revoke',
+    riskClass: 'admin',
+    description: 'Revoke a stored permission rule by ID',
+    inputSchema: z.object({ id: z.string().min(1) }),
+    handler: async (p) => ({ revoked: policy.revokeRule(p.id) }),
+  });
+
+  ctx.registerRpc({
+    method: 'permissions.neverRun.list',
+    riskClass: 'read',
+    description: 'List owner never-run hard-deny shell patterns (enforced even in YOLO mode)',
+    inputSchema: z.object({}).optional(),
+    handler: async () => ({ patterns: policy.listNeverRunPatterns() }),
+  });
+
+  ctx.registerRpc({
+    method: 'permissions.neverRun.add',
+    riskClass: 'admin',
+    description: 'Add an owner never-run hard-deny shell pattern (enforced even in YOLO mode)',
+    inputSchema: z.object({ pattern: z.string().trim().min(1).max(200), label: z.string().trim().max(120).optional() }),
+    handler: async (p) => {
+      const added = policy.addNeverRunPattern({ pattern: p.pattern, ...(p.label ? { label: p.label } : {}) });
+      sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
+      syncClusterNeverRunRules();
+      return { pattern: added, patterns: policy.listNeverRunPatterns() };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'permissions.neverRun.remove',
+    riskClass: 'admin',
+    description: 'Remove a custom owner never-run pattern by ID',
+    inputSchema: z.object({ id: z.string().min(1) }),
+    handler: async (p) => {
+      const removed = policy.removeNeverRunPattern(p.id);
+      if (removed) {
+        sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
+        syncClusterNeverRunRules();
+      }
+      return { removed, patterns: policy.listNeverRunPatterns() };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'exposure.list',
+    riskClass: 'read',
+    description: 'List untrusted external-content exposures recorded for a session',
+    inputSchema: z.object({ sessionId: z.string().min(1) }),
+    handler: async (p) => ({ sessionId: p.sessionId, exposures: exposure.get(p.sessionId) }),
+  });
+
+  ctx.registerRpc({
+    method: 'exposure.clear',
+    riskClass: 'admin',
+    description: 'Explicitly clear untrusted external-content exposure for a session',
+    inputSchema: z.object({ sessionId: z.string().min(1) }),
+    handler: async (p) => {
+      const cleared = exposure.resetOnOwnerTurn(p.sessionId, true);
+      policy.taintLedger.clear(p.sessionId);
+      policy.clearSemanticCache();
+      return { cleared };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'decision.calibration',
+    riskClass: 'read',
+    description: 'Inspect configured System One / Jev decision model target and local calibration status',
+    inputSchema: z.object({}).optional(),
+    handler: async () => {
+      await reloadCalibrationIfDiskChanged().catch(() => false);
+      const record = live.currentDecisionTarget
+        ? findLocalCalibrationRecord(dataDir, [{ endpoint: live.currentDecisionTarget.endpoint, model: live.currentDecisionTarget.model }])
+        : null;
+      return {
+        configured: Boolean(live.currentDecisionTarget),
+        target: live.currentDecisionTarget ?? null,
+        calibrated: Boolean(record),
+        calibrationRecord: record,
+        gateBatteryCount: gateRegistry.list().length,
+        platformBatteryCount: platformDecisionRegistry.list().length,
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'calibration.reload',
+    riskClass: 'admin',
+    description: 'Reload System One / Jev calibration files from disk into the live PolicyGate without restarting the daemon',
+    inputSchema: z.object({}).optional(),
+    handler: async () => {
+      await refreshJudgmentAndCalibration();
+      const record = live.currentDecisionTarget
+        ? findLocalCalibrationRecord(dataDir, [{ endpoint: live.currentDecisionTarget.endpoint, model: live.currentDecisionTarget.model }])
+        : null;
+      return {
+        ok: true,
+        configured: Boolean(live.currentDecisionTarget),
+        target: live.currentDecisionTarget ?? null,
+        calibrated: Boolean(record),
+        calibrationRecord: record,
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'decision.drift',
+    riskClass: 'read',
+    description: 'Summarize recent System One decision log entries and owner override rates',
+    inputSchema: z.object({ limit: z.number().int().min(1).max(500).optional() }).optional(),
+    handler: async (p) => computeDecisionDrift(p?.limit ?? 100),
+  });
+
+  const buildAutonomyFallbackMeta = (configuredLevel: AutonomyLevel) => {
+    const decisionModelAvailable = Boolean(live.currentJudgmentPort);
+    const requiresDecisionModel = configuredLevel === 'medium' || configuredLevel === 'high';
+    const fallbackActive = requiresDecisionModel && !decisionModelAvailable;
+    const effectiveLevel: AutonomyLevel = fallbackActive ? 'low' : configuredLevel;
+    return {
+      configuredLevel,
+      effectiveLevel,
+      decisionModelAvailable,
+      fallbackActive,
+      ...(fallbackActive
+        ? {
+            fallbackReason:
+              'No decision model configured; running at highest model-free autonomy (low / HITL)',
+          }
+        : {}),
+    };
+  };
+
+  ctx.registerRpc({
+    method: 'autonomy.get',
+    riskClass: 'read',
+    description: 'Get the active Autonomy Slider level (off|low|medium|high|max|yolo) and full slider specification',
+    inputSchema: z.object({}).optional(),
+    handler: async () => {
+      const saved = sink.getSetting<unknown>('autonomy.level', null);
+      const rawMode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
+      const mode = policy.clampPermissionMode(rawMode);
+      const rawLevel: AutonomyLevel =
+        typeof saved === 'string' && AutonomyLevelSchema.safeParse(saved).success
+          ? (saved as AutonomyLevel)
+          : permissionModeToAutonomyLevel(rawMode);
+      const level = policy.clampAutonomyLevel(rawLevel);
+      const fallbackMeta = buildAutonomyFallbackMeta(level);
+      return {
+        level,
+        ...fallbackMeta,
+        spec: getAutonomyLevelSpec(level),
+        effectiveSpec: getAutonomyLevelSpec(fallbackMeta.effectiveLevel),
+        levels: AUTONOMY_LEVEL_SPECS,
+        permissionMode: mode,
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'autonomy.set',
+    riskClass: 'admin',
+    description: 'Set the unified Autonomy Slider level (off|low|medium|high|max|yolo) and sync permission mode',
+    inputSchema: z.object({ level: z.string().min(1) }),
+    handler: async (p) => {
+      const parsed = parseAutonomyLevel(p.level);
+      if (!parsed) throw new Error('autonomy.set level must be one of off, low, medium, high, max, yolo');
+      const clampedLevel = policy.clampAutonomyLevel(parsed);
+      const spec = getAutonomyLevelSpec(clampedLevel);
+      const clampedMode = policy.clampPermissionMode(spec.permissionMode);
+      engine.setPermissionMode(clampedMode, clampedLevel);
+      for (const [sid, active] of [...activeDriverSessions.entries()]) {
+        if (active.session.driverId !== 'native') {
+          if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
+          await active.session.stop().catch(() => {});
+        }
+      }
+      notifySettingChanged('autonomy.level', clampedLevel);
+      notifySettingChanged('permissions.mode', clampedMode);
+      syncClusterSetting('autonomy.level', clampedLevel);
+      syncClusterSetting('permissions.mode', clampedMode);
+      const fallbackMeta = buildAutonomyFallbackMeta(clampedLevel);
+      return {
+        ok: true,
+        level: clampedLevel,
+        ...fallbackMeta,
+        spec,
+        effectiveSpec: getAutonomyLevelSpec(fallbackMeta.effectiveLevel),
+        permissionMode: clampedMode,
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'outbox.listUnknown',
+    riskClass: 'admin',
+    description: 'List process-bound outbox rows left in unknown state after an unclean daemon restart',
+    inputSchema: z.object({ limit: z.number().int().min(1).max(200).optional() }).optional(),
+    handler: async (p) => ({
+      rows: engine.listUnknownOutboxRows(p?.limit ?? 50),
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'outbox.resolveUnknown',
+    riskClass: 'admin',
+    description: 'Resolve an unknown outbox row by re-queuing or abandoning it',
+    inputSchema: z.object({
+      id: z.number().int().positive(),
+      resolution: z.enum(['requeue', 'abandon']),
+    }),
+    handler: async (p) => ({
+      ok: engine.resolveUnknownOutboxRow(p.id, p.resolution),
+      id: p.id,
+      resolution: p.resolution,
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'phone.dispatch',
+    riskClass: 'admin',
+    description: 'Dispatch a command to a paired phone node and wait for or track its result',
+    inputSchema: z.object({
+      deviceId: z.string().min(1),
+      command: z.string().min(1).max(128),
+      args: z.record(z.string(), z.unknown()).optional(),
+      timeoutMs: z.number().int().min(250).max(60_000).optional(),
+      awaitResult: z.boolean().optional(),
+    }),
+    handler: async (p) => {
+      const caller = requestPrincipalStorage.getStore();
+      if (caller?.kind === 'device') {
+        if (isPeerPrincipal(caller) || !caller.scopes.includes('admin')) {
+          throw new Error(`Forbidden: device "${caller.deviceId}" requires admin scope to dispatch phone commands`);
+        }
+      }
+      const createdAt = clockNow();
+      const commandId = `phcmd_${createdAt.toString(36)}_${randomBytes(4).toString('hex')}`;
+      const timeoutMs = p.timeoutMs ?? 15_000;
+      const expiresAtMs = createdAt + timeoutMs;
+      phoneCommandStore.insertPending({
+        commandId,
+        deviceId: p.deviceId,
+        command: p.command,
+        ...(p.args ? { args: p.args } : {}),
+        issuedAtMs: createdAt,
+        expiresAtMs,
+      });
+      if (live.remoteAccessService) {
+        void live.remoteAccessService.dispatchPush({
+          deviceId: p.deviceId,
+          title: `Phone command: ${p.command}`,
+          body: `Command ${p.command} dispatched to ${p.deviceId}`,
+          data: {
+            kind: 'phone.command',
+            commandId,
+            deviceId: p.deviceId,
+            command: p.command,
+            ...(p.args ? { args: p.args } : {}),
+            issuedAtMs: createdAt,
+            expiresAtMs,
+          },
+        }).catch(() => {});
+      }
+      const resultPromise = new Promise<PhoneCommandResultRecord>((resolveCmd) => {
+        const timer = setTimeout(() => {
+          pendingPhoneCommands.delete(commandId);
+          const timedOutAt = clockNow();
+          if (!live.daemonStopped && !sink.isClosed()) {
+            try {
+              phoneCommandStore.markExpired(commandId, timedOutAt);
+            } catch {
+              // ignore if DB closed during shutdown
+            }
+          }
+          resolveCmd({
+            commandId,
+            deviceId: p.deviceId,
+            command: p.command,
+            ok: false,
+            error: 'Phone command timed out waiting for device result',
+            completedAt: timedOutAt,
+          });
+        }, timeoutMs);
+        (timer as unknown as { unref?: () => void }).unref?.();
+        pendingPhoneCommands.set(commandId, {
+          commandId,
+          deviceId: p.deviceId,
+          command: p.command,
+          ...(p.args ? { args: p.args } : {}),
+          createdAt,
+          resolve: resolveCmd,
+          timer,
+        });
+      });
+      // Immediately deliver live `phone.command` over connected WS & SSE streams targeting this device (and owner)
+      auth.broadcastCustomEvent(
+        {
+          type: 'phone.command',
+          event: 'phone.command',
+          commandId,
+          deviceId: p.deviceId,
+          command: p.command,
+          ...(p.args ? { args: p.args } : {}),
+          issuedAtMs: createdAt,
+          expiresAtMs,
+          createdAt,
+        },
+        { targetDeviceId: p.deviceId },
+      );
+      if (p.awaitResult) {
+        const res = await resultPromise;
+        return { dispatched: true, ...res };
+      }
+      return {
+        dispatched: true,
+        event: 'phone.command',
+        commandId,
+        deviceId: p.deviceId,
+        command: p.command,
+        ...(p.args ? { args: p.args } : {}),
+        issuedAtMs: createdAt,
+        expiresAtMs,
+        createdAt,
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'phone.pendingCommands',
+    riskClass: 'read',
+    description: 'List pending commands dispatched to a phone node',
+    inputSchema: z.object({ deviceId: z.string().min(1).optional() }).optional(),
+    handler: async (p) => {
+      const caller = requestPrincipalStorage.getStore();
+      const targetDeviceId = caller?.kind === 'device' ? caller.deviceId : p?.deviceId;
+      const commands = phoneCommandStore.listPending(targetDeviceId, clockNow()).map((c) => ({
+        event: 'phone.command' as const,
+        commandId: c.commandId,
+        deviceId: c.deviceId,
+        command: c.command,
+        ...(c.args ? { args: c.args } : {}),
+        issuedAtMs: c.issuedAtMs,
+        expiresAtMs: c.expiresAtMs,
+        createdAt: c.issuedAtMs,
+      }));
+      return { commands };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'phone.commands.list',
+    riskClass: 'read',
+    description: 'List persisted phone node commands (pending, completed, failed, or expired)',
+    inputSchema: z.object({
+      deviceId: z.string().min(1).optional(),
+      status: z.enum(['pending', 'completed', 'failed', 'expired']).optional(),
+      limit: z.number().int().min(1).max(256).optional(),
+    }).optional(),
+    handler: async (p) => {
+      const caller = requestPrincipalStorage.getStore();
+      const targetDeviceId = caller?.kind === 'device' ? caller.deviceId : p?.deviceId;
+      const commands = phoneCommandStore.list(
+        {
+          ...(targetDeviceId ? { deviceId: targetDeviceId } : {}),
+          ...(p?.status ? { status: p.status } : {}),
+          ...(p?.limit !== undefined ? { limit: p.limit } : {}),
+        },
+        clockNow(),
+      );
+      return { commands };
+    },
+  });
+
+  const handlePhoneCommandResult = async (p: {
+    readonly commandId: string;
+    readonly ok: boolean;
+    readonly output?: unknown;
+    readonly error?: string | undefined;
+    readonly deviceId?: string | undefined;
+  }) => {
+    const caller = requestPrincipalStorage.getStore();
+    const nowMs = clockNow();
+    const pending = pendingPhoneCommands.get(p.commandId);
+    const stored = phoneCommandStore.get(p.commandId, nowMs);
+    if (!pending && !stored) {
+      throw new Error(`Unknown phone command "${p.commandId}"`);
+    }
+    const trackedOwnerDeviceId = pending?.deviceId ?? stored!.deviceId;
+    if (caller?.kind === 'device') {
+      if (isPeerPrincipal(caller)) {
+        throw new Error(`Forbidden: peer link "${caller.deviceId}" cannot report phone command results`);
+      }
+      if (trackedOwnerDeviceId !== caller.deviceId) {
+        throw new Error(`Forbidden: device "${caller.deviceId}" cannot report result for command owned by "${trackedOwnerDeviceId}"`);
+      }
+      if (p.deviceId !== undefined && p.deviceId !== caller.deviceId) {
+        throw new Error(`Forbidden: device "${caller.deviceId}" cannot report command result as device "${p.deviceId}"`);
+      }
+    }
+    if (stored && stored.status !== 'pending') {
+      throw new Error(`Phone command "${p.commandId}" is already ${stored.status} and cannot be overwritten`);
+    }
+    const ownerDeviceId = caller?.kind === 'device'
+      ? caller.deviceId
+      : trackedOwnerDeviceId;
+    const safeOutput = p.output !== undefined
+      ? redactValue(p.output, 'local', { secretValues: secretValuesProvider() })
+      : undefined;
+    const safeError = p.error !== undefined ? redactLocalText(p.error, secretValuesProvider()) : undefined;
+    const persisted = phoneCommandStore.recordResult({
+      commandId: p.commandId,
+      deviceId: ownerDeviceId,
+      command: pending?.command ?? stored!.command,
+      ok: p.ok,
+      ...(safeOutput !== undefined ? { output: safeOutput } : {}),
+      ...(safeError !== undefined ? { error: safeError } : {}),
+      completedAt: nowMs,
+    });
+    const record: PhoneCommandResultRecord = persisted.record;
+    if (pending) {
+      clearTimeout(pending.timer);
+      pendingPhoneCommands.delete(p.commandId);
+      pending.resolve(record);
+    }
+    phoneCommandResults.push(record);
+    while (phoneCommandResults.length > 128) {
+      phoneCommandResults.shift();
+    }
+    return { ok: true, resolved: Boolean(pending) || persisted.resolvedPending, result: record };
+  };
+
+  ctx.registerRpc({
+    method: 'phone.commandResult',
+    riskClass: 'write',
+    description: 'Report the execution result of a dispatched phone node command',
+    inputSchema: z.object({
+      commandId: z.string().min(1),
+      ok: z.boolean(),
+      output: z.unknown().optional(),
+      error: z.string().optional(),
+      deviceId: z.string().min(1).optional(),
+    }),
+    handler: handlePhoneCommandResult,
+  });
+
+  ctx.registerRpc({
+    method: 'phone.result',
+    riskClass: 'write',
+    description: 'Report the execution result of a dispatched phone node command',
+    inputSchema: z.object({
+      commandId: z.string().min(1),
+      ok: z.boolean(),
+      output: z.unknown().optional(),
+      error: z.string().optional(),
+      deviceId: z.string().min(1).optional(),
+    }),
+    handler: handlePhoneCommandResult,
+  });
+
+  ctx.registerRpc({
+    method: 'device.commandResult',
+    riskClass: 'write',
+    description: 'Report the execution result of a dispatched device/phone node command',
+    inputSchema: z.object({
+      commandId: z.string().min(1),
+      ok: z.boolean(),
+      output: z.unknown().optional(),
+      error: z.string().optional(),
+      deviceId: z.string().min(1).optional(),
+    }),
+    handler: handlePhoneCommandResult,
+  });
+
+  ctx.registerRpc({
+    method: 'settings.get',
+    riskClass: 'read',
+    description: 'Read a daemon setting',
+    inputSchema: z.object({ key: z.string().min(1) }),
+    handler: async (p) => {
+      if (isAdminOnlySettingKey(p.key)) {
+        const caller = requestPrincipalStorage.getStore();
+        if (caller?.kind === 'device' && (caller.peerCeiling !== undefined || !caller.scopes.includes('admin'))) {
+          throw new Error(`Forbidden: paired device "${caller.deviceId}" cannot read restricted setting "${p.key}"`);
+        }
+      }
+      return {
+        key: p.key,
+        exists: sink.hasSetting(p.key),
+        value: sink.getSetting<unknown>(p.key, null),
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'settings.delete',
+    riskClass: 'admin',
+    description: 'Remove a persisted daemon setting so its built-in default applies',
+    inputSchema: z.object({ key: z.string().min(1) }),
+    handler: async (p) => {
+      if (p.key === 'permissions.neverRun') {
+        throw new Error('Use permissions.neverRun.remove to modify never-run patterns');
+      }
+      if (p.key.startsWith('session.overrides.')) {
+        throw new Error('session.overrides.* must be updated via session.setOverrides');
+      }
+      if (p.key === 'modules.enabled') {
+        let remoteAccessDisabled = false;
+        const hadSetting = sink.hasSetting('modules.enabled');
+        try {
+          for (const modId of optInMap.keys()) {
+            if (!registry.has(modId)) continue;
+            await withKeyedLock(moduleLifecycleLocks, modId, async () => {
+              if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+                throw new Error('Daemon is shutting down');
+              }
+              if (registry.has(modId)) {
+                await registry.unregister(modId);
+                failedBootModules.delete(modId);
+                if (modId === 'mod-remote-access') remoteAccessDisabled = true;
+              }
+            });
+          }
+        } catch (err) {
+          if (!live.daemonStopped && !sink.isClosed()) {
+            const remainingEnabled = [...optInMap.keys()].filter((modId) => registry.has(modId));
+            if (remainingEnabled.length > 0) {
+              sink.setSetting('modules.enabled', remainingEnabled);
+              notifySettingChanged('modules.enabled', remainingEnabled);
+              syncClusterSetting('modules.enabled', remainingEnabled);
+            } else {
+              sink.deleteSetting('modules.enabled');
+              notifySettingChanged('modules.enabled', undefined);
+              syncClusterSetting('modules.enabled', undefined);
+            }
+            if (remoteAccessDisabled) {
+              await reconcileRelayReachability().catch(() => {});
+            }
+            sink.commit([{
+              event: {
+                type: 'settings.updated',
+                permissionMode: policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides')),
+                autonomyLevel: policy.clampAutonomyLevel(sink.getAutonomyLevel()),
+                defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
+                providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
+              },
+            }]);
+          }
+          throw err;
+        }
+        const deleted = sink.deleteSetting('modules.enabled') || hadSetting;
+        if (remoteAccessDisabled) {
+          await reconcileRelayReachability();
+        }
+        notifySettingChanged('modules.enabled', undefined);
+        syncClusterSetting('modules.enabled', undefined);
+        sink.commit([{
+          event: {
+            type: 'settings.updated',
+            permissionMode: policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides')),
+            autonomyLevel: policy.clampAutonomyLevel(sink.getAutonomyLevel()),
+            defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
+            providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
+          },
+        }]);
+        return { ok: true, deleted };
+      }
+      const deleted = sink.deleteSetting(p.key);
+      if (p.key === 'permissions.mode') {
+        sink.deleteSetting('autonomy.level');
+      } else if (p.key === 'autonomy.level') {
+        sink.deleteSetting('permissions.mode');
+      }
+      if (p.key === 'permissions.mode' || p.key === 'autonomy.level') {
+        for (const [sid, active] of [...activeDriverSessions.entries()]) {
+          if (active.session.driverId !== 'native') {
+            if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
+            await active.session.stop().catch(() => {});
+          }
+        }
+      }
+      if (p.key === 'update.releasesUrl') {
+        if (autoUpdater.isEnabled()) {
+          autoUpdater.start();
+        } else {
+          autoUpdater.pause();
+        }
+      }
+      if (p.key.startsWith('decision.')) {
+        await refreshJudgmentAndCalibration();
+      }
+      if (p.key.startsWith('embeddings.')) {
+        await refreshEmbeddingProvidersAsync();
+      }
+      if (p.key.startsWith('promptCache.warming.')) {
+        updatePromptCacheWarming();
+      }
+      if (p.key === 'routing.tierModels') {
+        updateTierModels();
+      }
+      notifySettingChanged(p.key, undefined);
+      syncClusterSetting(p.key, undefined);
+      if (p.key === 'permissions.mode') {
+        notifySettingChanged('autonomy.level', undefined);
+        syncClusterSetting('autonomy.level', undefined);
+      } else if (p.key === 'autonomy.level') {
+        notifySettingChanged('permissions.mode', undefined);
+        syncClusterSetting('permissions.mode', undefined);
+      }
+      if (p.key.startsWith('remote.relay')) {
+        await reconcileRelayReachability();
+      }
+      const effectivePermMode = policy.clampPermissionMode(
+        sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+      );
+      const effectiveAutonomy = policy.clampAutonomyLevel(sink.getAutonomyLevel());
+      sink.commit([{
+        event: {
+          type: 'settings.updated',
+          permissionMode: effectivePermMode,
+          autonomyLevel: effectiveAutonomy,
+          defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
+          providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
+        },
+      }]);
+      return { ok: true, deleted };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'settings.set',
+    riskClass: 'admin',
+    description: 'Write a validated daemon setting and broadcast settings.updated',
+    inputSchema: z.object({ key: z.string().min(1), value: z.unknown().refine((v) => v !== undefined, 'value is required') }),
+    handler: async (p) => {
+      if (p.key === 'modules.enabled') {
+        if (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string')) {
+          throw new Error('modules.enabled must be an array of module IDs');
+        }
+        const desiredList: string[] = [];
+        for (const modId of p.value) {
+          if (!optInMap.has(modId)) {
+            throw new Error(`Unknown opt-in module: ${modId}`);
+          }
+          assertModuleAllowedByManagedPolicy(modId);
+          if (!desiredList.includes(modId)) desiredList.push(modId);
+        }
+        const desiredSet = new Set(desiredList);
+        let remoteAccessToggled = false;
+        let loopErr: unknown;
+        try {
+          for (const [modId, entry] of optInMap.entries()) {
+            const wantEnabled = desiredSet.has(modId);
+            if (wantEnabled === registry.has(modId)) continue;
+            await withKeyedLock(moduleLifecycleLocks, modId, async () => {
+              if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+                throw new Error('Daemon is shutting down');
+              }
+              if (wantEnabled) {
+                assertModuleAllowedByManagedPolicy(modId);
+                await registry.ensureRegistered(modId, () => createContainedOptInModule(entry));
+                if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+                  await registry.unregister(modId).catch(() => {});
+                  throw new Error('Daemon is shutting down');
+                }
+                failedBootModules.delete(modId);
+              } else {
+                await registry.unregister(modId);
+                failedBootModules.delete(modId);
+              }
+              if (modId === 'mod-remote-access') remoteAccessToggled = true;
+            });
+          }
+        } catch (err) {
+          loopErr = err;
+        }
+        if (!live.daemonStopped && !sink.isClosed()) {
+          const effectiveEnabled = [...optInMap.keys()].filter((modId) => registry.has(modId));
+          sink.setSetting('modules.enabled', effectiveEnabled);
+          notifySettingChanged('modules.enabled', effectiveEnabled);
+          syncClusterSetting('modules.enabled', effectiveEnabled);
+          if (remoteAccessToggled) {
+            if (loopErr !== undefined) {
+              await reconcileRelayReachability().catch(() => {});
+            } else {
+              await reconcileRelayReachability();
+            }
+          }
+          sink.commit([{
+            event: {
+              type: 'settings.updated',
+              permissionMode: policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides')),
+              autonomyLevel: policy.clampAutonomyLevel(sink.getAutonomyLevel()),
+              defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
+              providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
+            },
+          }]);
+        }
+        if (loopErr !== undefined) {
+          throw loopErr;
+        }
+        return { ok: true };
+      }
+      if (p.key === 'decision.fallbacks') {
+        if (!Array.isArray(p.value)) {
+          throw new Error('decision.fallbacks must be an array of fallback target objects');
+        }
+        for (const item of p.value) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            throw new Error('Each decision.fallbacks entry must be an object');
+          }
+          const rec = item as Record<string, unknown>;
+          if (rec['secretKey'] !== undefined) {
+            if (typeof rec['secretKey'] !== 'string' || !isAllowedDecisionSecretKey(rec['secretKey'])) {
+              throw new Error(
+                `Disallowed secretKey "${String(rec['secretKey'])}" in decision.fallbacks: only decision/judgment and built-in LLM provider API keys are permitted`,
+              );
+            }
+          }
+        }
+      }
+      if (p.key === 'decision.secretKey') {
+        if (typeof p.value !== 'string' || !isAllowedDecisionSecretKey(p.value)) {
+          throw new Error(
+            `Disallowed decision.secretKey "${String(p.value)}": only decision/judgment and built-in LLM provider API keys are permitted`,
+          );
+        }
+      }
+      if (p.key === 'embeddings.secretKey') {
+        if (typeof p.value !== 'string' || !isAllowedEmbeddingsSecretKey(p.value)) {
+          throw new Error(
+            `Disallowed embeddings.secretKey "${String(p.value)}": only embeddings/decision/LLM provider API keys are permitted`,
+          );
+        }
+      }
+      if (p.key === 'autonomy.level') {
+        const parsed = typeof p.value === 'string' ? parseAutonomyLevel(p.value) : undefined;
+        if (!parsed) throw new Error('autonomy.level must be one of off, low, medium, high, max, yolo');
+        const clampedLevel = policy.clampAutonomyLevel(parsed);
+        const clampedMode = policy.clampPermissionMode(autonomyLevelToPermissionMode(clampedLevel));
+        engine.setPermissionMode(clampedMode, clampedLevel);
+        for (const [sid, active] of [...activeDriverSessions.entries()]) {
+          if (active.session.driverId !== 'native') {
+            if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
+            await active.session.stop().catch(() => {});
+          }
+        }
+        notifySettingChanged(p.key, clampedLevel);
+        notifySettingChanged('permissions.mode', clampedMode);
+        syncClusterSetting(p.key, clampedLevel);
+        syncClusterSetting('permissions.mode', clampedMode);
+        return { ok: true };
+      }
+      if (p.key === 'permissions.mode') {
+        const parsed = PermissionModeSchema.safeParse(p.value);
+        if (!parsed.success) throw new Error('permissions.mode must be one of ask, jev-decides, plan, just-vibes, yolo');
+        const clampedMode = policy.clampPermissionMode(parsed.data);
+        const clampedAutonomy = policy.clampAutonomyLevel(permissionModeToAutonomyLevel(clampedMode));
+        sink.setSetting('autonomy.level', clampedAutonomy);
+        engine.setPermissionMode(clampedMode, clampedAutonomy);
+        for (const [sid, active] of [...activeDriverSessions.entries()]) {
+          if (active.session.driverId !== 'native') {
+            if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
+            await active.session.stop().catch(() => {});
+          }
+        }
+        notifySettingChanged(p.key, clampedMode);
+        notifySettingChanged('autonomy.level', clampedAutonomy);
+        syncClusterSetting(p.key, clampedMode);
+        syncClusterSetting('autonomy.level', clampedAutonomy);
+        return { ok: true };
+      }
+      if (p.key === 'drivers.default') {
+        const parsed = DriverIdSchema.safeParse(p.value);
+        if (!parsed.success) throw new Error('Invalid drivers.default driver ID');
+        if (parsed.data === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
+          throw new Error(ANTIGRAVITY_TESTING_NOTE);
+        }
+        assertDriverAllowedByManagedPolicy(parsed.data);
+        engine.setDefaultDriver(parsed.data);
+        notifySettingChanged(p.key, parsed.data);
+        syncClusterSetting(p.key, parsed.data);
+        return { ok: true };
+      }
+      let valueToStore: unknown = p.value;
+      if (p.key === 'drivers.providers') {
+        if (!p.value || typeof p.value !== 'object' || Array.isArray(p.value)) {
+          throw new Error('drivers.providers must be a map of provider -> driverId');
+        }
+        const allowStubAgy = Boolean(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'));
+        const canonicalMap: Record<string, DriverId> = {};
+        for (const [prov, val] of Object.entries(p.value as Record<string, unknown>)) {
+          const parsed = DriverIdSchema.safeParse(val);
+          if (!parsed.success) throw new Error(`Invalid driverId for provider "${prov}"`);
+          if (parsed.data === 'antigravity' && !allowStubAgy) {
+            throw new Error(ANTIGRAVITY_TESTING_NOTE);
+          }
+          assertDriverAllowedByManagedPolicy(parsed.data);
+          const canonical = assertProviderDriverCompatible(prov, parsed.data);
+          canonicalMap[canonical] = parsed.data;
+        }
+        valueToStore = canonicalMap;
+      }
+      if (p.key === 'permissions.neverRun') {
+        throw new Error('Use permissions.neverRun.add / permissions.neverRun.remove to modify never-run patterns');
+      }
+      if (p.key === 'model.default') {
+        if (p.value !== null && typeof p.value !== 'string') {
+          throw new Error('model.default must be a string or null');
+        }
+        const nextDefault = engine.setDefaultModel(p.value);
+        notifySettingChanged(p.key, nextDefault);
+        syncClusterSetting(p.key, nextDefault);
+        return { ok: true };
+      }
+      if (p.key === 'model.reasoningEffort') {
+        const parsed = ReasoningEffortSchema.safeParse(p.value);
+        if (!parsed.success) throw new Error('model.reasoningEffort must be one of none, low, medium, high, max');
+      }
+      if (p.key === 'decision.baseUrl' || p.key === 'decision.lowStakesBaseUrl' || p.key === 'embeddings.baseUrl') {
+        if (p.value !== null && typeof p.value !== 'string') {
+          throw new Error(`${p.key} must be a string or null`);
+        }
+        if (typeof p.value === 'string' && p.value.trim()) {
+          await assertSafeServiceBaseUrlResolved(p.value.trim(), p.key);
+        }
+      }
+      if (p.key === 'decision.model') {
+        if (p.value !== null && typeof p.value !== 'string') {
+          throw new Error('decision.model must be a string or null');
+        }
+      }
+      if (p.key === 'decision.fallbacks') {
+        if (!Array.isArray(p.value)) throw new Error('decision.fallbacks must be an array');
+        for (const entry of p.value) {
+          if (!entry || typeof entry !== 'object' || typeof (entry as Record<string, unknown>)['baseUrl'] !== 'string') {
+            throw new Error('Each decision.fallbacks entry must include a string baseUrl');
+          }
+          await assertSafeServiceBaseUrlResolved(((entry as Record<string, unknown>)['baseUrl'] as string).trim(), 'decision.fallbacks[].baseUrl');
+        }
+      }
+      if (p.key.startsWith('session.overrides.')) {
+        throw new Error('session.overrides.* must be updated via session.setOverrides');
+      }
+      if (p.key === 'remote.trustProxy' && typeof p.value !== 'boolean') {
+        throw new Error('remote.trustProxy must be a boolean');
+      }
+      if (p.key === 'remote.relayEnabled') {
+        if (typeof p.value !== 'boolean') {
+          throw new Error('remote.relayEnabled must be a boolean');
+        }
+        if (p.value === true && managedPolicy?.limits?.allowRemoteAccess === false) {
+          throw new Error(
+            `Managed policy (${managedPolicy.organization}) prohibits remote access; cannot enable remote relay.`,
+          );
+        }
+      }
+      if (p.key === 'remote.relayLabel' && p.value !== null && typeof p.value !== 'string') {
+        throw new Error('remote.relayLabel must be a string or null');
+      }
+      if (p.key === 'remote.relayUrl') {
+        if (p.value !== null && typeof p.value !== 'string') {
+          throw new Error('remote.relayUrl must be a string or null');
+        }
+        if (typeof p.value === 'string' && p.value.trim()) {
+          validateRelayUrl(p.value.trim(), { allowLoopback: options.relayAllowLoopback === true });
+        }
+      }
+      if (p.key === 'remote.stepUpRpId' && p.value !== null && typeof p.value !== 'string') {
+        throw new Error('remote.stepUpRpId must be a string or null');
+      }
+      if (p.key === 'remote.requireStepUpForMutations') {
+        if (typeof p.value !== 'boolean') {
+          throw new Error('remote.requireStepUpForMutations must be a boolean');
+        }
+        if (p.value === true) {
+          if (!live.remoteAccessService) {
+            throw new Error('Refused enabling remote.requireStepUpForMutations while mod-remote-access is disabled.');
+          }
+          const admission = live.remoteAccessService.stepUp.admitStepUpRequirement(true);
+          if (!admission.admitted) {
+            throw new Error(admission.reason);
+          }
+        }
+      }
+      if (p.key === 'remote.allowedOrigins') {
+        if (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string')) {
+          throw new Error('remote.allowedOrigins must be an array of origin strings');
+        }
+        for (const entry of p.value) {
+          if (!isValidWildcardOriginPattern(entry)) {
+            throw new Error(`Overbroad wildcard origin refused: "${entry}"`);
+          }
+        }
+      }
+      if (p.key === 'update.releasesUrl') {
+        if (p.value !== null && typeof p.value !== 'string') {
+          throw new Error('update.releasesUrl must be a string or null');
+        }
+        if (typeof p.value === 'string' && p.value.trim()) {
+          await assertSafePublicHttpsUrlResolved(p.value.trim());
+        }
+      }
+      if (
+        (p.key === 'power.keepAwake'
+          || p.key === 'power.allowOnBattery'
+          || p.key === 'power.inhibitWhileWorking'
+          || p.key === 'power.remoteEnabled')
+        && typeof p.value !== 'boolean'
+      ) {
+        throw new Error(`${p.key} must be a boolean`);
+      }
+      if (
+        p.key === 'power.mode'
+        && p.value !== 'off'
+        && p.value !== 'while-active'
+        && p.value !== 'always-while-remote-enabled'
+        && p.value !== 'manual'
+      ) {
+        throw new Error('power.mode must be one of off, while-active, always-while-remote-enabled, manual');
+      }
+      if (
+        p.key === 'power.workInhibitMaxMinutes'
+        && (typeof p.value !== 'number' || !Number.isInteger(p.value) || p.value < 1 || p.value > 1440)
+      ) {
+        throw new Error('power.workInhibitMaxMinutes must be a finite integer between 1 and 1440');
+      }
+      if (
+        (p.key === 'power.defaultLeaseTtlMs' || p.key === 'power.maxLeaseTtlMs')
+        && (typeof p.value !== 'number' || !Number.isInteger(p.value) || p.value < 1_000 || p.value > 86_400_000)
+      ) {
+        throw new Error(`${p.key} must be a finite integer between 1000 and 86400000`);
+      }
+      if (p.key === 'power.inhibitMode' && p.value !== 'block' && p.value !== 'delay') {
+        throw new Error('power.inhibitMode must be one of block, delay');
+      }
+      sink.setSetting(p.key, valueToStore);
+      if (p.key === 'update.releasesUrl') {
+        if (typeof p.value === 'string' && p.value.trim() && autoUpdater.isEnabled()) {
+          autoUpdater.start();
+        } else {
+          autoUpdater.pause();
+        }
+      }
+      if (p.key.startsWith('decision.')) {
+        await refreshJudgmentAndCalibration();
+      }
+      if (p.key.startsWith('embeddings.')) {
+        await refreshEmbeddingProvidersAsync();
+      }
+      if (p.key.startsWith('promptCache.warming.')) {
+        updatePromptCacheWarming();
+      }
+      if (p.key === 'routing.tierModels') {
+        updateTierModels();
+      }
+      notifySettingChanged(p.key, valueToStore);
+      syncClusterSetting(p.key, valueToStore);
+      if (p.key.startsWith('remote.relay')) {
+        await reconcileRelayReachability();
+      }
+      sink.commit([{
+        event: {
+          type: 'settings.updated',
+          permissionMode: policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides')),
+          autonomyLevel: policy.clampAutonomyLevel(sink.getAutonomyLevel()),
+          defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
+          providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
+        },
+      }]);
+      return { ok: true };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'modules.list',
+    riskClass: 'read',
+    description: 'List active built-in modules and available opt-in modules',
+    inputSchema: z.object({}).optional(),
+    handler: async () => {
+      const active = registry.listManifests().map((m) => ({ ...m, enabled: true, builtIn: !optInMap.has(m.id) }));
+      const optIn = [...optInMap.values()]
+        .filter((e) => !registry.has(e.manifest.id))
+        .map((e) => {
+          const bootError = failedBootModules.get(e.manifest.id);
+          return {
+            ...e.manifest,
+            enabled: false,
+            builtIn: false,
+            ...(bootError !== undefined ? { bootError } : {}),
+          };
+        });
+      return { modules: [...active, ...optIn] };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'modules.setEnabled',
+    riskClass: 'admin',
+    description: 'Enable or disable an opt-in module live',
+    inputSchema: z.object({ moduleId: z.string().min(1), enabled: z.boolean() }),
+    handler: async (p) => {
+      const entry = optInMap.get(p.moduleId);
+      if (!entry) throw new Error(`Unknown opt-in module: ${p.moduleId}`);
+      return withKeyedLock(moduleLifecycleLocks, p.moduleId, async () => {
+        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+          throw new Error('Daemon is shutting down');
+        }
+        if (p.enabled) {
+          assertModuleAllowedByManagedPolicy(p.moduleId);
+          await registry.ensureRegistered(p.moduleId, () => createContainedOptInModule(entry));
+          if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+            await registry.unregister(p.moduleId).catch(() => {});
+            throw new Error('Daemon is shutting down');
+          }
+          failedBootModules.delete(p.moduleId);
+          const enabledSet = new Set(getEnabledModules());
+          enabledSet.add(p.moduleId);
+          const nextEnabled = [...enabledSet];
+          sink.setSetting('modules.enabled', nextEnabled);
+          notifySettingChanged('modules.enabled', nextEnabled);
+          syncClusterSetting('modules.enabled', nextEnabled);
+          if (p.moduleId === 'mod-remote-access') {
+            await reconcileRelayReachability();
+          }
+        } else {
+          await registry.unregister(p.moduleId);
+          if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+            throw new Error('Daemon is shutting down');
+          }
+          failedBootModules.delete(p.moduleId);
+          const enabledSet = new Set(getEnabledModules());
+          enabledSet.delete(p.moduleId);
+          const nextEnabled = [...enabledSet];
+          sink.setSetting('modules.enabled', nextEnabled);
+          notifySettingChanged('modules.enabled', nextEnabled);
+          syncClusterSetting('modules.enabled', nextEnabled);
+          if (p.moduleId === 'mod-remote-access') {
+            await reconcileRelayReachability();
+          }
+        }
+        return { ok: true, moduleId: p.moduleId, enabled: p.enabled };
+      });
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'v3.import',
+    riskClass: 'admin',
+    description: 'Run explicit one-way read-only import from GoodVibes v3 (~/.goodvibes/v3 or ~/.goodvibes), with optional archiveV3 organization',
+    inputSchema: z.object({ sourceDir: z.string().optional(), archiveV3: z.boolean().optional() }).optional(),
+    handler: async (p) => {
+      const validatedSourceDir = p?.sourceDir !== undefined
+        ? validateV3ImportSourceDir(p.sourceDir, dataDir)
+        : undefined;
+      const prevMode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
+      const report = importFromV3({ sourceDir: validatedSourceDir, sink });
+      const archived = p?.archiveV3
+        ? archiveLegacyV3ToSubdir(validatedSourceDir ?? join(homedir(), '.goodvibes'), { activeDataDir: dataDir })
+        : undefined;
+      policy.reloadRules();
+      const rawNextMode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
+      const clampedNextMode = policy.clampPermissionMode(rawNextMode);
+      const clampedNextAutonomy = policy.clampAutonomyLevel(permissionModeToAutonomyLevel(clampedNextMode));
+      if (clampedNextMode !== rawNextMode && sink.hasSetting('permissions.mode')) {
+        sink.setSetting('permissions.mode', clampedNextMode);
+      }
+      if (clampedNextMode !== prevMode || rawNextMode !== clampedNextMode) {
+        sink.setSetting('autonomy.level', clampedNextAutonomy);
+        notifySettingChanged('permissions.mode', clampedNextMode);
+        notifySettingChanged('autonomy.level', clampedNextAutonomy);
+        syncClusterSetting('permissions.mode', clampedNextMode);
+        syncClusterSetting('autonomy.level', clampedNextAutonomy);
+        const toStop: Array<{ readonly session: DriverSession }> = [];
+        for (const [sid, active] of [...activeDriverSessions.entries()]) {
+          if (active.session.driverId !== 'native') {
+            if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
+            toStop.push(active);
+          }
+        }
+        sink.commit([{
+          event: {
+            type: 'settings.updated',
+            permissionMode: clampedNextMode,
+            autonomyLevel: clampedNextAutonomy,
+            defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
+            providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
+          },
+        }]);
+        for (const active of toStop) {
+          await active.session.stop().catch(() => {});
+        }
+      }
+      return archived ? { ...report, archived } : report;
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'daemon.status',
+    riskClass: 'read',
+    description: 'Inspect daemon status, active managed policy summary, vault key storage status, and plugin posture',
+    inputSchema: z.object({}).optional(),
+    handler: async () => ({
+      ok: true,
+      version: DAEMON_VERSION,
+      cursor: sink.getCurrentSeq(),
+      managedPolicy: buildManagedPolicySummary(),
+      allowThirdPartyPlugins,
+      vaultKeyStorage: secrets.masterKeyStorageStatus(),
+      ...(failedBootModules.size > 0 ? { failedBootModules: Object.fromEntries(failedBootModules.entries()) } : {}),
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'daemon.health',
+    riskClass: 'read',
+    description: 'Inspect daemon health along with managed policy summary and vault key storage status',
+    inputSchema: z.object({}).optional(),
+    handler: async () => ({
+      ok: true,
+      version: DAEMON_VERSION,
+      cursor: sink.getCurrentSeq(),
+      managedPolicy: buildManagedPolicySummary(),
+      allowThirdPartyPlugins,
+      vaultKeyStorage: secrets.masterKeyStorageStatus(),
+      ...(failedBootModules.size > 0 ? { failedBootModules: Object.fromEntries(failedBootModules.entries()) } : {}),
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'daemon.update.status',
+    riskClass: 'read',
+    description: 'Return auto-updater state, rejected version, and update/rollback receipts',
+    inputSchema: z.object({}).optional(),
+    handler: async () => ({
+      ...autoUpdater.getStatus(),
+      receipts: bootRollback.getReceipts(),
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'daemon.update.check',
+    riskClass: 'admin',
+    description: 'Trigger an immediate daemon update check against the configured release feed',
+    inputSchema: z.object({}).optional(),
+    handler: async () => autoUpdater.checkNow(),
+  });
+
+  ctx.registerRpc({
+    method: 'daemon.boot.status',
+    riskClass: 'read',
+    description: 'Inspect crash-loop rollback lifecycle marker and boot receipts',
+    inputSchema: z.object({}).optional(),
+    handler: async () => bootRollback.readMarker(),
+  });
+
+  ctx.registerRpc({
+    method: 'daemon.outbox.deadLetters',
+    riskClass: 'admin',
+    description: 'List dead-lettered outbox side effects for operator inspection',
+    inputSchema: z.object({ limit: z.number().int().min(1).max(200).optional() }).optional(),
+    handler: async (p) => ({ rows: sink.listDeadLetterOutbox(p?.limit ?? 50) }),
+  });
+
+  ctx.registerRpc({
+    method: 'daemon.outbox.requeue',
+    riskClass: 'admin',
+    description: 'Requeue a dead-lettered outbox side effect and trigger the EffectWorker',
+    inputSchema: z.object({ id: z.number().int().positive() }),
+    handler: async (p) => {
+      const requeued = sink.requeueDeadLetterOutbox(p.id);
+      if (requeued) void engine.drainOutbox();
+      return { ok: requeued };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'daemon.transport.metrics',
+    riskClass: 'read',
+    description: 'Inspect WebSocket fanout memoization, SSE stream count, and EffectWorker concurrency metrics',
+    inputSchema: z.object({}).optional(),
+    handler: async () => ({
+      ws: live.hub?.getMetrics() ?? {
+        connectedClients: 0,
+        subscribedClients: 0,
+        memoizedSerializationHits: 0,
+        memoizedSerializationMisses: 0,
+        broadcastDeliveries: 0,
+      },
+      sseClients: auth.activeSseClients.size,
+      wsOutboxes: auth.activeWsOutboxes.size,
+      wsEventsDropped: auth.getWsEventsDropped(),
+      outboxWorker: engine.getOutboxWorkerStats(),
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'cache.metrics',
+    riskClass: 'read',
+    description: 'Return prompt-cache hit-rate and token savings telemetry across native turns',
+    inputSchema: z.object({}).optional(),
+    handler: async () => ({
+      metrics: nativeDriver?.cacheHits.getMetrics() ?? {
+        turnsRecorded: 0,
+        totalFreshInputTokens: 0,
+        totalCacheReadTokens: 0,
+        totalCacheWriteTokens: 0,
+        totalCacheWriteLongTokens: 0,
+        hitRate: 0,
+      },
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'fleet.status',
+    riskClass: 'read',
+    description: 'Synchronize externally observed CLI harnesses and return fleet process status, aggregate usage, and paused sessions',
+    inputSchema: z.object({ includeBackground: z.boolean().optional() }).optional(),
+    handler: async (p) => {
+      await syncObservedFleetProcesses();
+      const includeBackground = p?.includeBackground ?? false;
+      const caller = requestPrincipalStorage.getStore();
+      if (caller?.sessionId) {
+        const allowedSid = caller.sessionId;
+        const scopedNodes = fleet.listProcessNodes(includeBackground).filter((n) => n.sessionId === allowedSid);
+        return {
+          nodes: scopedNodes,
+          aggregate: computeFleetAggregateForNodes(scopedNodes),
+          pausedSessions: pausedFleetSessions.has(allowedSid) ? [allowedSid] : [],
+        };
+      }
+      return {
+        nodes: fleet.listProcessNodes(includeBackground),
+        aggregate: fleet.getAggregateUsage(includeBackground),
+        pausedSessions: [...pausedFleetSessions],
+      };
+    },
+  });
+}

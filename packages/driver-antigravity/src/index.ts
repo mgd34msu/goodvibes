@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { DriverStatusRecord } from '@goodvibes/contracts';
-import { AcpAgentDriver, type AcpSpawnFn } from '@goodvibes/driver-acp';
+import { AcpAgentDriver, type AcpDriverOptions, type AcpSpawnFn } from '@goodvibes/driver-acp';
 import {
   assertDriverModelCompatible,
+  resolveIsolatedHarnessProfileDir,
   sanitizeSubscriptionCliEnv,
   type AgentDriver,
   type DriverSession,
@@ -53,10 +54,15 @@ export function isAntigravityGeminiModel(modelId: string): boolean {
   return /^gemini(?:[-._\s]|$)/.test(lower);
 }
 
+function isAntigravityDefaultModelAlias(raw: string): boolean {
+  const lower = raw.trim().toLowerCase();
+  return lower === 'default' || /^(?:google-gemini|google-ai|google|gemini|antigravity)[/:]default$/.test(lower);
+}
+
 function assertAndNormalizeAntigravityModel(model?: string): string | undefined {
   if (!model) return undefined;
   const trimmed = model.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed || isAntigravityDefaultModelAlias(trimmed)) return undefined;
   const normalized = normalizeAntigravityModelSlug(trimmed);
   if (!normalized || !isAntigravityGeminiModel(trimmed)) {
     assertDriverModelCompatible('antigravity', trimmed);
@@ -151,7 +157,9 @@ export function resolveAntigravityProfilePaths(
   const safeId = normalized === 'default'
     ? 'default'
     : `p-${createHash('sha256').update(normalized).digest('hex').slice(0, 16)}`;
-  const profileDir = join(baseHome, 'profiles', 'antigravity', safeId);
+  // Place Antigravity profile state outside ~/.goodvibes when baseHome resolves inside a GoodVibes
+  // product home so OS sandboxes (bwrap/Seatbelt) can RW-bind only this profile dir without touching ~/.goodvibes.
+  const profileDir = resolveIsolatedHarnessProfileDir('antigravity', baseHome, safeId);
   return {
     profileDir,
     appDataDir: join(profileDir, 'app-data'),
@@ -190,9 +198,9 @@ export function parseAntigravityUsageJson(raw: string): DriverUsageLimits {
     const dataRec = asRecord(parsed['data']);
     const rawGroups = cmdDataRec?.['groups'] ?? cmdRec?.['groups'] ?? dataRec?.['groups'] ?? parsed['groups'];
     const groups = Array.isArray(rawGroups) ? rawGroups : [];
-    const rawQuotas = cmdDataRec?.['quotas'] ?? cmdRec?.['quotas'] ?? dataRec?.['quotas'];
+    const rawQuotas = cmdDataRec?.['quotas'] ?? cmdRec?.['quotas'] ?? dataRec?.['quotas'] ?? parsed['quotas'];
     const quotas = Array.isArray(rawQuotas) ? rawQuotas : [];
-    const toUsedPct = (w: Record<string, unknown>): number => {
+    const toUsedPct = (w: Record<string, unknown>): number | null => {
       if (typeof w['usedPct'] === 'number' && Number.isFinite(w['usedPct'])) return Math.max(0, Math.min(100, w['usedPct']));
       if (typeof w['usedPercent'] === 'number' && Number.isFinite(w['usedPercent'])) return Math.max(0, Math.min(100, w['usedPercent']));
       if (typeof w['remainingPct'] === 'number' && Number.isFinite(w['remainingPct'])) return Math.max(0, Math.min(100, 100 - w['remainingPct']));
@@ -202,7 +210,7 @@ export function parseAntigravityUsageJson(raw: string): DriverUsageLimits {
           ? w['remainingFraction']
           : undefined;
       if (remFrac !== undefined) return Math.max(0, Math.min(100, (1 - remFrac) * 100));
-      return 0;
+      return null;
     };
     const windows: DriverUsageWindow[] = [];
     for (const rawGroup of groups) {
@@ -214,10 +222,12 @@ export function parseAntigravityUsageJson(raw: string): DriverUsageLimits {
       for (const rawItem of items) {
         const w = asRecord(rawItem);
         if (!w) continue;
+        const usedPct = toUsedPct(w);
+        if (usedPct === null) continue;
         const resetsAt = firstString(w['resetsAt'], w['reset_time'], w['resetTime']);
         windows.push({
           label: firstString(w['label'], w['name'], w['window'], group['label'], group['name']) ?? 'quota',
-          usedPct: Math.round(toUsedPct(w)),
+          usedPct: Math.round(usedPct),
           ...(resetsAt ? { resetsAt } : {}),
         });
       }
@@ -225,10 +235,12 @@ export function parseAntigravityUsageJson(raw: string): DriverUsageLimits {
     for (const rawQ of quotas) {
       const q = asRecord(rawQ);
       if (!q) continue;
+      const usedPct = toUsedPct(q);
+      if (usedPct === null) continue;
       const resetsAt = firstString(q['resetsAt'], q['reset_time'], q['resetTime']);
       windows.push({
         label: firstString(q['label'], q['name'], q['model'], q['window']) ?? 'quota',
-        usedPct: Math.round(toUsedPct(q)),
+        usedPct: Math.round(usedPct),
         ...(resetsAt ? { resetsAt } : {}),
       });
     }
@@ -260,6 +272,10 @@ export interface AntigravityDriverOptions {
   readonly binaryPath?: string | undefined;
   readonly profileId?: string | undefined;
   readonly baseHome?: string | undefined;
+  readonly sandboxPolicy?: AcpDriverOptions['sandboxPolicy'];
+  /** Enforce fail-closed OS containment (`boundary: 'required'` and upgrading `'host'` -> `'contain'`). */
+  readonly requireOsContainment?: AcpDriverOptions['requireOsContainment'];
+  readonly spawnContainedImpl?: AcpDriverOptions['spawnContainedImpl'];
   readonly spawnImpl?: AcpSpawnFn | undefined;
   /** Injectable usage JSON probe for unit testing without spawning real `agy`. */
   readonly usageJsonProvider?: (() => Promise<string>) | undefined;
@@ -284,29 +300,42 @@ export class AntigravityAgentDriver implements AgentDriver {
     usageProbe: true,
   } as const;
 
+  private readonly driverOptions: AntigravityDriverOptions;
   private readonly acp: AcpAgentDriver;
-  private readonly paths: AntigravityProfilePaths;
   private readonly usageJsonProvider?: (() => Promise<string>) | undefined;
   private readonly hasStubSpawn: boolean;
 
   constructor(options: AntigravityDriverOptions = {}) {
-    this.paths = resolveAntigravityProfilePaths(options.profileId, options.baseHome);
+    this.driverOptions = options;
     this.usageJsonProvider = options.usageJsonProvider;
-    this.hasStubSpawn = Boolean(options.spawnImpl);
-    const bin = options.binaryPath ?? 'agy';
-    this.acp = new AcpAgentDriver({
+    this.hasStubSpawn = Boolean(options.spawnImpl || options.spawnContainedImpl);
+    const defaultPaths = resolveAntigravityProfilePaths(options.profileId, options.baseHome);
+    this.acp = this.createAcpDriverForPaths(defaultPaths);
+  }
+
+  private createAcpDriverForPaths(paths: AntigravityProfilePaths): AcpAgentDriver {
+    const bin = this.driverOptions.binaryPath ?? 'agy';
+    return new AcpAgentDriver({
       id: 'antigravity',
       displayName: this.displayName,
-      command: [bin, ...buildAntigravityAcpArgs(this.paths)],
+      command: [bin, ...buildAntigravityAcpArgs(paths)],
       buildEnv: (hostEnv, partyEnv) => sanitizeAntigravityHostEnvironment(hostEnv, partyEnv),
       extraStripEnv: FORBIDDEN_ANTIGRAVITY_ENV_VARS,
-      spawnImpl: options.spawnImpl,
+      extraRwBinds: [paths.appDataDir, paths.geminiDir],
+      sandboxPolicy: this.driverOptions.sandboxPolicy,
+      requireOsContainment: this.driverOptions.requireOsContainment,
+      spawnContainedImpl: this.driverOptions.spawnContainedImpl,
+      spawnImpl: this.driverOptions.spawnImpl,
       e2eTestingPaused: true,
       testingNote: ANTIGRAVITY_TESTING_NOTE,
       beforeStart: (sessionOpts) => {
         assertAndNormalizeAntigravityModel(sessionOpts.model);
-        mkdirSync(this.paths.appDataDir, { recursive: true, mode: 0o700 });
-        mkdirSync(this.paths.geminiDir, { recursive: true, mode: 0o700 });
+        mkdirSync(paths.profileDir, { recursive: true, mode: 0o700 });
+        mkdirSync(paths.appDataDir, { recursive: true, mode: 0o700 });
+        mkdirSync(paths.geminiDir, { recursive: true, mode: 0o700 });
+        try { chmodSync(paths.profileDir, 0o700); } catch { /* ignore */ }
+        try { chmodSync(paths.appDataDir, 0o700); } catch { /* ignore */ }
+        try { chmodSync(paths.geminiDir, 0o700); } catch { /* ignore */ }
       },
     });
   }
@@ -340,7 +369,10 @@ export class AntigravityAgentDriver implements AgentDriver {
       throw new Error(ANTIGRAVITY_TESTING_NOTE);
     }
     const normalizedModel = assertAndNormalizeAntigravityModel(options.model);
-    const inner = await this.acp.startSession({
+    const effectiveProfileId = options.profileId ?? this.driverOptions.profileId;
+    const sessionPaths = resolveAntigravityProfilePaths(effectiveProfileId, this.driverOptions.baseHome);
+    const acpForSession = this.createAcpDriverForPaths(sessionPaths);
+    const inner = await acpForSession.startSession({
       ...options,
       model: normalizedModel,
     });

@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { CLOUDFLARE_OPERATIONAL_TOKEN_KEY } from './constants.ts';
-import { formatVaultSecretRef } from './token-resolvers.ts';
+import { formatVaultSecretRef, isOperationalTokenExpired } from './token-resolvers.ts';
+export { isOperationalTokenExpired };
 import type {
   CloudflareComponent,
   CloudflareOperationalTokenRecord,

@@ -12,6 +12,7 @@ const RESTRICTED_HOSTS = new Set([
   'instance-data.ec2.internal',
   '0.0.0.0',
   '100.100.100.200',
+  '168.63.129.16',
 ]);
 
 const EGRESS_REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
@@ -50,7 +51,11 @@ function isPrivateIpv4(a: number, b: number, c = 0): boolean {
 }
 
 function isMetadataIpv4(a: number, b: number, c: number, d: number): boolean {
-  return (a === 169 && b === 254) || (a === 100 && b === 100 && c === 100 && d === 200);
+  return (
+    (a === 169 && b === 254) // AWS/GCP/Azure/DO/Oracle IMDS + ECS/EKS link-local
+    || (a === 100 && b === 100 && c === 100 && d === 200) // Alibaba Cloud IMDS
+    || (a === 168 && b === 63 && c === 129 && d === 16) // Azure WireServer / HostGAPlugin
+  );
 }
 
 /**
@@ -101,14 +106,15 @@ function parseIpv4AnyForm(host: string): [number, number, number, number] | null
 function parseIpv6Hextets(host: string): number[] | null {
   const parts = host.split('::');
   if (parts.length > 2) return null;
-  const parseSide = (s: string): number[] | null => {
+  const parseSide = (s: string, allowEmbeddedIpv4: boolean): number[] | null => {
     if (!s) return [];
     const tokens = s.split(':');
     const out: number[] = [];
     for (let i = 0; i < tokens.length; i += 1) {
       const tok = tokens[i]!;
-      if (tok.includes('.') && i === tokens.length - 1) {
-        const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(tok);
+      if (tok.includes('.') && allowEmbeddedIpv4 && i === tokens.length - 1) {
+        // Strict canonical dotted-decimal IPv4 (reject leading zeros like `012` which are ambiguous octal/decimal)
+        const m = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/.exec(tok);
         if (!m) return null;
         const o = m.slice(1).map((x) => Number.parseInt(x, 10));
         if (o.some((v) => v > 255)) return null;
@@ -121,8 +127,8 @@ function parseIpv6Hextets(host: string): number[] | null {
     }
     return out;
   };
-  const left = parseSide(parts[0] ?? '');
-  const right = parts.length === 2 ? parseSide(parts[1] ?? '') : [];
+  const left = parseSide(parts[0] ?? '', parts.length === 1);
+  const right = parts.length === 2 ? parseSide(parts[1] ?? '', true) : [];
   if (!left || !right) return null;
   if (parts.length === 1) return left.length === 8 ? left : null;
   const missing = 8 - (left.length + right.length);
@@ -132,7 +138,8 @@ function parseIpv6Hextets(host: string): number[] | null {
 
 /**
  * Canonical cloud-metadata endpoint detector for the entire GoodVibes monorepo.
- * Blocks AWS/GCP/Azure `169.254.169.254`, Alibaba `100.100.100.200`, AWS IPv6 `fd00:ec2::254`,
+ * Blocks AWS/GCP/Azure `169.254.169.254`, Azure WireServer `168.63.129.16`,
+ * Alibaba `100.100.100.200`, AWS IPv6 `fd00:ec2::/32` (IMDS `::254`, EKS/ECS `::23`, DNS `::253`),
  * GCP `metadata.google.internal` / `metadata.goog`, non-canonical IPv4 forms, Teredo XOR-encoded
  * IPv4, and IPv6-embedded/NAT64/6to4 forms.
  */
@@ -140,6 +147,7 @@ export function isCloudMetadataHost(rawHost: string): boolean {
   const host = normalizeHostForSsrf(rawHost);
   if (
     host === '169.254.169.254'
+    || host === '168.63.129.16'
     || host === '100.100.100.200'
     || host === 'metadata.google.internal'
     || host === 'metadata.goog'
@@ -147,6 +155,7 @@ export function isCloudMetadataHost(rawHost: string): boolean {
     || host === 'instance-data'
     || host === 'instance-data.ec2.internal'
     || host === 'fd00:ec2::254'
+    || host === 'fd00:ec2::23'
   ) {
     return true;
   }
@@ -157,8 +166,8 @@ export function isCloudMetadataHost(rawHost: string): boolean {
   if (host.includes(':')) {
     const h = parseIpv6Hextets(host);
     if (!h) return true; // fail closed on unparseable IPv6
-    // AWS IPv6 IMDS fd00:ec2::254 in any non-canonical representation
-    if (h[0] === 0xfd00 && h[1] === 0x0ec2 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0 && h[6] === 0 && h[7] === 0x0254) {
+    // AWS IPv6 EC2 instance-local prefix fd00:ec2::/32 (IMDS ::254, EKS/ECS ::23, DNS ::253, NTP ::123)
+    if (h[0] === 0xfd00 && h[1] === 0x0ec2) {
       return true;
     }
     const isEmbeddedV4 =

@@ -133,19 +133,19 @@ describe('mod-cloudflare', () => {
     expect(res.steps.some((s) => s.name === 'tunnel-connector' && s.status === 'warning')).toBe(true);
     expect(res.steps.some((s) => s.name === 'switch-on' && s.status === 'warning')).toBe(true);
 
-    // 3. Integration MUST NOT be enabled, yet newly minted service token MUST appear in status().deployed
+    // 3. Integration MUST NOT be enabled, and foreign Access app MUST prevent eagerly minting a service token
     const st = await mgr.status();
     expect(st.enabled).toBe(false);
     expect(st.config.enabled).toBe(false);
     expect(st.configured.access).toBe(false);
-    expect(st.deployed.some((d) => d.kind === 'access-service-token' && d.id === 'st_r4_minted')).toBe(true);
+    expect(callOrder.some((c) => c === 'POST /accounts/acc_r4/access/service_tokens')).toBe(false);
+    expect(st.deployed.some((d) => d.kind === 'access-service-token')).toBe(false);
     expect(st.deployed.some((d) => d.kind === 'access-application')).toBe(false);
     expect(st.deployed.some((d) => d.kind === 'dns-record')).toBe(false);
 
-    // 4. disable({ deleteAccess: true }) cleanly removes the tracked service token
+    // 4. disable({ deleteAccess: true, deleteTunnel: true }) cleanly removes the tracked tunnel
     const dis = await mgr.disable({ deleteAccess: true, deleteTunnel: true });
     expect(dis.ok).toBe(true);
-    expect(deletedPaths).toContain('/accounts/acc_r4/access/service_tokens/st_r4_minted');
     expect(deletedPaths).toContain('/accounts/acc_r4/cfd_tunnel/tun_r4');
     expect(dis.remainingDeployed).toEqual([]);
 

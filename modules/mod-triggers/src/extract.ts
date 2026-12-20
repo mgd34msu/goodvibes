@@ -77,7 +77,7 @@ export function redactJsonScalars(value: unknown, depth = 0, jsonUnwrapDepth = 0
     }
     return redactLocalText(value);
   }
-  if (depth >= 8) {
+  if (depth >= MAX_OBSERVED_DEPTH) {
     return '[...]';
   }
   if (Array.isArray(value)) {
@@ -249,7 +249,10 @@ function parseJsonPath(expr: string): PathStep[] {
   }
   let pos = trimmed.startsWith('$') ? 1 : 0;
   const steps: PathStep[] = [];
-  while (pos < trimmed.length && steps.length < MAX_OBSERVED_DEPTH) {
+  while (pos < trimmed.length) {
+    if (steps.length >= MAX_OBSERVED_DEPTH) {
+      throw new Error(`JSONPath exceeded maximum depth (${MAX_OBSERVED_DEPTH}): ${expr}`);
+    }
     const ch = trimmed[pos];
     if (ch === '.') {
       pos += 1;
@@ -526,8 +529,20 @@ function evalJqStage(value: TriggerValue, stage: string): TriggerValue {
   }
   const joinMatch = JQ_JOIN_RE.exec(s);
   if (joinMatch) {
+    const sep = joinMatch[1]!;
     if (!Array.isArray(value)) return stableText(value);
-    return value.map(stableText).join(joinMatch[1]!);
+    const parts: string[] = [];
+    let totalLen = 0;
+    for (let i = 0; i < value.length; i += 1) {
+      const piece = stableText(value[i]!);
+      const added = piece.length + (i > 0 ? sep.length : 0);
+      if (totalLen + added > MAX_TRIGGER_PAYLOAD_CHARS) {
+        throw new Error(`jq join() output exceeded maximum length (${MAX_TRIGGER_PAYLOAD_CHARS} chars)`);
+      }
+      parts.push(piece);
+      totalLen += added;
+    }
+    return parts.join(sep);
   }
   const selectMatch = JQ_SELECT_RE.exec(s);
   if (selectMatch) {
@@ -535,7 +550,7 @@ function evalJqStage(value: TriggerValue, stage: string): TriggerValue {
     const rhsTrim = rawRhs!.trim();
     const rhs = (rhsTrim.startsWith('"') && rhsTrim.endsWith('"')) || (rhsTrim.startsWith("'") && rhsTrim.endsWith("'"))
       ? rhsTrim.slice(1, -1)
-      : rhsTrim === 'true' ? true : rhsTrim === 'false' ? false : rhsTrim === 'null' ? null : Number.isFinite(Number(rhsTrim)) ? Number(rhsTrim) : rhsTrim;
+      : rhsTrim === 'true' ? true : rhsTrim === 'false' ? false : rhsTrim === 'null' ? null : (rhsTrim.length > 0 && Number.isFinite(Number(rhsTrim))) ? Number(rhsTrim) : rhsTrim;
     const steps = parseJsonPath(fieldExpr!);
     const testItem = (item: TriggerValue): boolean => {
       const lhs = applyPathSteps(item, steps);
@@ -601,13 +616,22 @@ export function matchesCondition(params: {
         ? true
         : current.text.includes(targetValue);
     case 'equals':
-      return targetValue !== undefined && current.text === targetValue;
+      if (targetValue === undefined) return false;
+      return current.truncated === true
+        ? observationHash(current) === textHash(targetValue)
+        : current.text === targetValue;
     case 'changed':
       return previous !== undefined && observationHash(current) !== observationHash(previous);
     case 'transition': {
       if (!previous) return false;
-      const fromMatches = fromValue === undefined || fromValue === '' || previous.text === fromValue;
-      const toMatches = targetValue === undefined || targetValue === '' || current.text === targetValue;
+      const fromMatches = fromValue === undefined || fromValue === ''
+        || (previous.truncated === true
+          ? observationHash(previous) === textHash(fromValue)
+          : previous.text === fromValue);
+      const toMatches = targetValue === undefined || targetValue === ''
+        || (current.truncated === true
+          ? observationHash(current) === textHash(targetValue)
+          : current.text === targetValue);
       return fromMatches && toMatches && observationHash(current) !== observationHash(previous);
     }
     case 'gt':
@@ -615,8 +639,8 @@ export function matchesCondition(params: {
     case 'lt':
     case 'lte': {
       if (current.numeric === null || targetValue === undefined) return false;
-      const threshold = Number(targetValue);
-      if (!Number.isFinite(threshold)) return false;
+      const threshold = numericOf(targetValue);
+      if (threshold === null) return false;
       if (operator === 'gt') return current.numeric > threshold;
       if (operator === 'gte') return current.numeric >= threshold;
       if (operator === 'lt') return current.numeric < threshold;

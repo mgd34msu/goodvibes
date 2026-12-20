@@ -1,4 +1,5 @@
-import { noul, score, type EntryType, type JudgmentResult, type NoulResponse, type Question, type Questions, type ScoreCriteria, type ScoreResponse } from '../port/types.ts';
+import { noul, score, type EntryType, type JudgmentResult, type Question, type Questions, type ScoreCriteria } from '../port/types.ts';
+import { captureNoulAnswer, captureScoreAnswer } from '../port/answers.ts';
 
 /** What a screening asks: one yes/no per hazard, each naming the action it triggers, and one score on severity. */
 export interface PolicyQuestionsSpec<H extends string, A extends string> {
@@ -15,8 +16,6 @@ export interface Screening<H extends string> {
 }
 
 type HazardKey = `hazard_${string}`;
-/** The answers a screening request returns: the severity score and one yes/no per hazard. */
-type PolicyAnswers = { readonly severity: ScoreResponse } & { readonly [hazard: HazardKey]: NoulResponse };
 /** The question name a hazard's yes/no is asked under. */
 const hazardKey = (hazard: string): HazardKey => `hazard_${hazard}`;
 
@@ -31,9 +30,19 @@ export function policyQuestions<H extends string, A extends string>(spec: Policy
 }
 
 /** The hazard probabilities and severity a screening's answers carry. */
-export function readScreening<H extends string>(answers: JudgmentResult<Questions>['answers'], hazards: readonly H[]): Screening<H> {
-  const typed = answers as PolicyAnswers;
-  const probabilities = Object.fromEntries(hazards.map((hazard) => [hazard, typed[hazardKey(hazard)]!.noul])) as Record<H, number>;
-  const { score: level, confidence } = typed.severity;
-  return { probabilities, severity: { score: level, confidence } };
+export function readScreening<H extends string>(
+  answers: JudgmentResult<Questions>['answers'],
+  hazards: readonly H[],
+  expectedSeverityLevels?: number,
+): Screening<H> {
+  const rawAnswers = answers && typeof answers === 'object' ? (answers as Readonly<Record<string, unknown>>) : undefined;
+  const probabilities: Record<string, number> = Object.create(null) as Record<string, number>;
+  for (const hazard of hazards) {
+    const key = hazardKey(hazard);
+    const raw = rawAnswers && Object.hasOwn(rawAnswers, key) ? rawAnswers[key] : undefined;
+    probabilities[hazard] = captureNoulAnswer(raw as Parameters<typeof captureNoulAnswer>[0]);
+  }
+  const rawSeverity = rawAnswers && Object.hasOwn(rawAnswers, 'severity') ? rawAnswers['severity'] : undefined;
+  const { score: level, confidence } = captureScoreAnswer(rawSeverity as Parameters<typeof captureScoreAnswer>[0], expectedSeverityLevels);
+  return { probabilities: probabilities as Record<H, number>, severity: { score: level, confidence } };
 }

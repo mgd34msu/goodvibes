@@ -4,14 +4,15 @@ import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   buildClaudeHarnessEnv,
+  redactLocalText,
   resolveHarnessBinary,
+  resolvePathPreservingSymlinksBeforeDotDot,
   resolveSafeProbeCwd,
   type DriverAuthFlowSnapshot,
   type DriverAuthStatus,
 } from '@goodvibes/driver-core';
 import {
   listGoodVibesProductHomes,
-  resolvePathThroughSymlinks,
   runContained,
   spawnContainedProcess,
   stopChildGracefully,
@@ -41,6 +42,13 @@ const AUTH_FLOW_TTL_MS = 300_000;
 const FINISHED_FLOW_TTL_MS = 300_000;
 const MAX_AUTH_CODE_CHARS = 4_096;
 const MAX_SIGNIN_URL_CHARS = 16_384;
+const MAX_AUTH_ERROR_CHARS = 512;
+
+function sanitizeDriverErrorText(raw: unknown): string {
+  const str = raw instanceof Error ? raw.message : String(raw ?? '');
+  const redacted = redactLocalText(str).trim();
+  return redacted.length <= MAX_AUTH_ERROR_CHARS ? redacted : `${redacted.slice(0, MAX_AUTH_ERROR_CHARS - 3)}...`;
+}
 const ALLOWED_CLAUDE_AUTH_HOST_RE = /(?:^|\.)(?:claude\.ai|claude\.com|anthropic\.com)$/i;
 const URL_EXTRACT_RE = /https:\/\/[^\s"'<>]+/gi;
 
@@ -72,9 +80,9 @@ export function resolveClaudeProfileDir(
     return undefined;
   }
   const digest = createHash('sha256').update(clean).digest('hex').slice(0, 32);
-  const resolvedState = resolvePathThroughSymlinks(resolve(stateDir));
+  const resolvedState = resolvePathPreservingSymlinksBeforeDotDot(stateDir.trim());
   const home = homedir();
-  const gvHomes = listGoodVibesProductHomes(home).map((h) => resolvePathThroughSymlinks(resolve(h)));
+  const gvHomes = listGoodVibesProductHomes(home).map((h) => resolvePathPreservingSymlinksBeforeDotDot(h));
   const insideGoodVibes = gvHomes.some((gvRoot) => {
     const relToGv = relative(gvRoot, resolvedState);
     return relToGv === '' || (relToGv !== '..' && !relToGv.startsWith(`..${sep}`) && !isAbsolute(relToGv));
@@ -156,18 +164,21 @@ export async function checkClaudeAuthStatus(options?: {
         // Fall through to exit-code reporting
       }
     }
+    const errDetail = res.stderr.trim()
+      ? sanitizeDriverErrorText(res.stderr)
+      : `claude auth status exited ${res.exitCode}`;
     return {
       driverId: 'claude-code',
       loggedIn: false,
       supported: true,
-      detail: res.stderr.trim() || `claude auth status exited ${res.exitCode}`,
+      detail: errDetail,
     };
   } catch (err) {
     return {
       driverId: 'claude-code',
       loggedIn: false,
       supported: true,
-      detail: err instanceof Error ? err.message : String(err),
+      detail: sanitizeDriverErrorText(err),
     };
   }
 }
@@ -199,12 +210,13 @@ export async function logoutClaudeAuth(options?: {
       timeoutMs: AUTH_CMD_TIMEOUT_MS,
       maxOutputBytes: AUTH_CMD_MAX_BYTES,
     });
+    const rawDetail = res.stdout.trim() || res.stderr.trim();
     return {
       ok: res.exitCode === 0 && !res.timedOut,
-      detail: (res.stdout.trim() || res.stderr.trim()) || undefined,
+      detail: rawDetail ? sanitizeDriverErrorText(rawDetail) : undefined,
     };
   } catch (err) {
-    return { ok: false, detail: err instanceof Error ? err.message : String(err) };
+    return { ok: false, detail: sanitizeDriverErrorText(err) };
   }
 }
 
@@ -212,9 +224,11 @@ interface ActiveAuthFlow {
   snapshot: DriverAuthFlowSnapshot;
   readonly profileKey: string;
   readonly proc: Pick<ContainedProcessHandle, 'stdin' | 'stdout' | 'stderr' | 'exited' | 'kill'>;
+  readonly streamAbort: AbortController;
   readonly tempDir?: string | undefined;
   watcher?: FSWatcher | undefined;
   readonly ttlTimer: ReturnType<typeof setTimeout>;
+  teardownPromise?: Promise<void> | undefined;
   finishedAt?: number | undefined;
   codeSubmitted: boolean;
   cleanedUp: boolean;
@@ -222,6 +236,7 @@ interface ActiveAuthFlow {
 
 export class ClaudeAuthFlowManager {
   private readonly flows = new Map<string, ActiveAuthFlow>();
+  private readonly profileLocks = new Map<string, Promise<void>>();
 
   constructor(private readonly options?: {
     readonly binaryPath?: string | undefined;
@@ -250,9 +265,29 @@ export class ClaudeAuthFlowManager {
     if (flow.cleanedUp) return;
     flow.cleanedUp = true;
     clearTimeout(flow.ttlTimer);
+    flow.streamAbort.abort();
     try { flow.watcher?.close(); } catch { /* ignore */ }
     if (flow.tempDir) {
       try { rmSync(flow.tempDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
+
+  private async withProfileLock<T>(profileKey: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.profileLocks.get(profileKey) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const chained = prev.then(() => gate);
+    this.profileLocks.set(profileKey, chained);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.profileLocks.get(profileKey) === chained) {
+        this.profileLocks.delete(profileKey);
+      }
     }
   }
 
@@ -263,25 +298,37 @@ export class ClaudeAuthFlowManager {
     readonly remote?: boolean | undefined;
     readonly cwd?: string | undefined;
   }): Promise<DriverAuthFlowSnapshot> {
-    this.pruneFinishedFlows();
     const profileKey = input?.profileId?.trim() || 'default';
-    // Cancel any existing active login flow for the same profile (looping in case concurrent startLogin arrived during await)
-    for (;;) {
-      let existingActiveId: string | undefined;
-      for (const [existingId, existingFlow] of this.flows.entries()) {
+    return this.withProfileLock(profileKey, async () => {
+      this.pruneFinishedFlows();
+      // Cancel any existing active login flow for the same profile and wait for any in-flight
+      // teardown to complete BEFORE spawning a new `claude auth login` against the same config dir.
+      for (const [existingId, existingFlow] of [...this.flows.entries()]) {
+        if (existingFlow.profileKey !== profileKey) continue;
         if (
-          existingFlow.profileKey === profileKey
-          && existingFlow.snapshot.status !== 'succeeded'
+          existingFlow.snapshot.status !== 'succeeded'
           && existingFlow.snapshot.status !== 'failed'
           && existingFlow.snapshot.status !== 'cancelled'
         ) {
-          existingActiveId = existingId;
-          break;
+          await this.cancel(existingId);
+        } else if (existingFlow.teardownPromise) {
+          await existingFlow.teardownPromise;
         }
       }
-      if (!existingActiveId) break;
-      await this.cancel(existingActiveId);
-    }
+      return this.spawnLoginFlow(profileKey, input);
+    });
+  }
+
+  private spawnLoginFlow(
+    profileKey: string,
+    input?: {
+      readonly method?: string | undefined;
+      readonly profileId?: string | undefined;
+      readonly claudeConfigDir?: string | undefined;
+      readonly remote?: boolean | undefined;
+      readonly cwd?: string | undefined;
+    },
+  ): DriverAuthFlowSnapshot {
     const rawMethod = (input?.method ?? 'claudeai').trim().toLowerCase();
     const method: ClaudeAuthMethod = (CLAUDE_AUTH_METHODS as readonly string[]).includes(rawMethod)
       ? (rawMethod as ClaudeAuthMethod)
@@ -397,10 +444,12 @@ export class ClaudeAuthFlowManager {
     }, AUTH_FLOW_TTL_MS);
     (ttlTimer as unknown as { unref?: () => void }).unref?.();
 
+    const streamAbort = new AbortController();
     const flow: ActiveAuthFlow = {
       snapshot: initial,
       profileKey,
       proc,
+      streamAbort,
       tempDir,
       watcher,
       ttlTimer,
@@ -418,6 +467,15 @@ export class ClaudeAuthFlowManager {
       const reader = stream.getReader();
       const decoder = new TextDecoder();
       let lineBuf = '';
+      const onStreamAbort = (): void => {
+        void reader.cancel().catch(() => {});
+      };
+      if (streamAbort.signal.aborted) {
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
+        return;
+      }
+      streamAbort.signal.addEventListener('abort', onStreamAbort, { once: true });
       const scanText = (text: string, allowTrailingMatch: boolean): void => {
         for (const m of text.matchAll(URL_EXTRACT_RE)) {
           if (!m[0]) continue;
@@ -429,7 +487,7 @@ export class ClaudeAuthFlowManager {
         }
       };
       try {
-        while (true) {
+        while (!streamAbort.signal.aborted) {
           const { value, done } = await reader.read();
           if (done) {
             const rem = `${lineBuf}${decoder.decode()}`;
@@ -450,6 +508,8 @@ export class ClaudeAuthFlowManager {
       } catch {
         // stream closed
       } finally {
+        streamAbort.signal.removeEventListener('abort', onStreamAbort);
+        await reader.cancel().catch(() => {});
         reader.releaseLock();
       }
     };
@@ -472,7 +532,7 @@ export class ClaudeAuthFlowManager {
         if ((flow.snapshot as DriverAuthFlowSnapshot).status === 'cancelled') return;
         flow.snapshot = verified.loggedIn
           ? { ...flow.snapshot, status: 'succeeded' }
-          : { ...flow.snapshot, status: 'failed', error: verified.detail ?? 'Login process exited 0 but auth status remained logged out' };
+          : { ...flow.snapshot, status: 'failed', error: sanitizeDriverErrorText(verified.detail ?? 'Login process exited 0 but auth status remained logged out') };
         if (verified.loggedIn) {
           try { this.options?.onChanged?.(input?.profileId); } catch { /* ignore */ }
         }
@@ -483,7 +543,7 @@ export class ClaudeAuthFlowManager {
       this.cleanupFlow(flow);
       flow.finishedAt = Date.now();
       if (flow.snapshot.status !== 'cancelled') {
-        flow.snapshot = { ...flow.snapshot, status: 'failed', error: err instanceof Error ? err.message : String(err) };
+        flow.snapshot = { ...flow.snapshot, status: 'failed', error: sanitizeDriverErrorText(err) };
       }
     });
 
@@ -523,6 +583,10 @@ export class ClaudeAuthFlowManager {
   async cancel(flowId: string): Promise<boolean> {
     const flow = this.flows.get(flowId);
     if (!flow) return false;
+    if (flow.teardownPromise) {
+      await flow.teardownPromise;
+      return false;
+    }
     if (
       flow.snapshot.status === 'succeeded'
       || flow.snapshot.status === 'failed'
@@ -533,7 +597,15 @@ export class ClaudeAuthFlowManager {
     flow.snapshot = { ...flow.snapshot, status: 'cancelled' };
     flow.finishedAt = Date.now();
     this.cleanupFlow(flow);
-    await stopChildGracefully(flow.proc, { graceMs: 250, forcedExitMs: 2_000 });
+    const teardown = stopChildGracefully(flow.proc, { graceMs: 250, forcedExitMs: 2_000 })
+      .catch(() => {})
+      .finally(() => {
+        if (flow.teardownPromise === teardown) {
+          flow.teardownPromise = undefined;
+        }
+      });
+    flow.teardownPromise = teardown;
+    await teardown;
     return true;
   }
 

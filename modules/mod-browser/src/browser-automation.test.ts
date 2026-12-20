@@ -2642,8 +2642,9 @@ exec tail -f /dev/null
         expect(elements[badCredSel]!.value).toBe('');
       }
 
-      // After fillSecretBatch arms secret containment on page, cookies() MUST fail closed!
-      await expect(ctrl.cookies(page.pageId)).rejects.toThrow(/Refused browser\.cookies while secret containment is active/i);
+      // L1: Failed preflight (0 fields filled) rolls back containment so cookies() still works until a real fill occurs
+      const postFailedCookies = await ctrl.cookies(page.pageId);
+      expect(postFailedCookies.cookies.length).toBe(1);
 
       // fillSecretBatch with verifyPaymentFields rejects reset/image/month-for-number, allows month-for-expiry & tel-for-number
       for (const badPaySel of ['#reset-pan', '#image-pan', '#month-pan']) {
@@ -2666,6 +2667,9 @@ exec tail -f /dev/null
       expect(okPayRes.ok).toBe(true);
       expect(elements['#ok-pan']!.value).toBe(armedPan);
       expect(elements['#month-exp']!.value).toBe('2029-11');
+
+      // After fillSecretBatch actually fills and arms secret containment on page, cookies() MUST fail closed!
+      await expect(ctrl.cookies(page.pageId)).rejects.toThrow(/Refused browser\.cookies while secret containment is active/i);
 
       const okCredRes = await ctrl.fillSecretBatch(
         page.pageId,
@@ -4803,73 +4807,89 @@ exec tail -f /dev/null
 
   test('raw CDP DevTools URLs (cdpWsUrl, wsEndpoint, cdpBaseUrl) are stripped from public RPC responses', async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), 'gv-r22-cdp-strip-'));
-    const server = Bun.serve<{ id: string }>({
-      port: 0,
-      fetch(req, srv) {
-        const url = new URL(req.url);
-        if (url.pathname === '/json/version') {
-          return new Response(
-            JSON.stringify({
-              Browser: 'Chrome/130.0.0.0',
-              webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/devtools/browser/secret-browser-guid`,
-            }),
-            { headers: { 'content-type': 'application/json' } },
-          );
-        }
-        if (url.pathname === '/json/new') {
-          return new Response(
-            JSON.stringify({
-              id: 'target-r22',
-              webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/devtools/page/secret-page-guid`,
-            }),
-            { headers: { 'content-type': 'application/json' } },
-          );
-        }
-        if (url.pathname.startsWith('/json/close/')) {
-          return new Response('Target is closing');
-        }
-        if (url.pathname === '/devtools/page/secret-page-guid') {
-          if (srv.upgrade(req, { data: { id: 'cdp' } })) return undefined;
-          return new Response('Upgrade failed', { status: 400 });
-        }
-        return new Response('not found', { status: 404 });
-      },
-      websocket: {
-        open() {},
-        message(ws, raw) {
-          const msg = JSON.parse(String(raw)) as { id: number; method: string };
-          if (msg.method === 'Runtime.evaluate') {
-            ws.send(JSON.stringify({
-              id: msg.id,
-              result: {
-                result: {
-                  value: JSON.stringify({
-                    href: 'https://example.com/r22',
-                    title: 'R22 CDP Strip Check',
-                    text: 'Clean public page',
-                  }),
-                },
-              },
-            }));
-            return;
-          }
-          ws.send(JSON.stringify({ id: msg.id, result: {} }));
-        },
-      },
-    });
+    const probeSrv = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('ok') });
+    const debugPort = probeSrv.port!;
+    probeSrv.stop(true);
 
-    const fakeBin = join(tmpDir, 'fake-chromium.sh');
+    const fakeScript = join(tmpDir, 'fake-chromium-r22.ts');
     writeFileSync(
-      fakeBin,
-      `#!/bin/sh
-if [ "$1" = "--version" ]; then
-  echo "Chromium 130.0.0.0"
-  exit 0
-fi
-trap 'exit 0' TERM INT
-exec tail -f /dev/null
+      fakeScript,
+      `const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  console.log('Chromium 130.0.0.0');
+  process.exit(0);
+}
+const portArg = args.find((a) => a.startsWith('--remote-debugging-port='));
+const port = portArg ? Number(portArg.split('=')[1]) : 0;
+const srv = Bun.serve<{ id: string }>({
+  hostname: '127.0.0.1',
+  port,
+  fetch(req, s) {
+    const url = new URL(req.url);
+    if (url.pathname === '/json/version') {
+      return new Response(
+        JSON.stringify({
+          Browser: 'Chrome/130.0.0.0',
+          webSocketDebuggerUrl: 'ws://127.0.0.1:' + s.port + '/devtools/browser/secret-browser-guid',
+        }),
+        { headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url.pathname === '/json/new') {
+      return new Response(
+        JSON.stringify({
+          id: 'target-r22',
+          webSocketDebuggerUrl: 'ws://127.0.0.1:' + s.port + '/devtools/page/secret-page-guid',
+        }),
+        { headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url.pathname.startsWith('/json/close/')) {
+      return new Response('Target is closing');
+    }
+    if (url.pathname === '/devtools/page/secret-page-guid' || url.pathname === '/devtools/browser/secret-browser-guid') {
+      if (s.upgrade(req, { data: { id: 'cdp' } })) return undefined;
+      return new Response('Upgrade failed', { status: 400 });
+    }
+    return new Response('not found', { status: 404 });
+  },
+  websocket: {
+    open() {},
+    message(ws, raw) {
+      const msg = JSON.parse(String(raw)) as { id: number; method: string };
+      if (msg.method === 'Target.createTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: 'target-r22' } }));
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: 'sess-target-r22' } }));
+        return;
+      }
+      if (msg.method === 'Runtime.evaluate') {
+        ws.send(JSON.stringify({
+          id: msg.id,
+          result: {
+            result: {
+              value: JSON.stringify({
+                href: 'https://example.com/r22',
+                title: 'R22 CDP Strip Check',
+                text: 'Clean public page',
+              }),
+            },
+          },
+        }));
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    },
+  },
+});
+process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
 `,
+      'utf8',
     );
+    const fakeBin = join(tmpDir, 'fake-chromium.sh');
+    writeFileSync(fakeBin, `#!/bin/sh\nexec "${process.execPath}" "${fakeScript}" "$@"\n`, 'utf8');
     chmodSync(fakeBin, 0o755);
 
     const ctrl = new BrowserController(new ExposureTracker(), fetch, {
@@ -4887,14 +4907,14 @@ exec tail -f /dev/null
       const launchRes = (await rpcs.get('browser.launch')!({
         executablePath: fakeBin,
         profileName: 'r22check',
-        debugPort: server.port,
+        debugPort,
       })) as Record<string, unknown>;
       expect(launchRes['running']).toBe(true);
       expect(launchRes['cdpConnected']).toBe(true);
       expect('wsEndpoint' in launchRes).toBe(false);
       expect('cdpBaseUrl' in launchRes).toBe(false);
       expect(JSON.stringify(launchRes)).not.toContain('devtools/browser');
-      expect(JSON.stringify(launchRes)).not.toContain(`127.0.0.1:${server.port}`);
+      expect(JSON.stringify(launchRes)).not.toContain(`127.0.0.1:${debugPort}`);
 
       const statusRes = (await rpcs.get('browser.status')!(undefined)) as { managed: Record<string, unknown>; openPages: number };
       expect(statusRes.managed['running']).toBe(true);
@@ -4902,7 +4922,7 @@ exec tail -f /dev/null
       expect('wsEndpoint' in statusRes.managed).toBe(false);
       expect('cdpBaseUrl' in statusRes.managed).toBe(false);
       expect(JSON.stringify(statusRes)).not.toContain('devtools/browser');
-      expect(JSON.stringify(statusRes)).not.toContain(`127.0.0.1:${server.port}`);
+      expect(JSON.stringify(statusRes)).not.toContain(`127.0.0.1:${debugPort}`);
 
       // Opening a page still connects internally via ManagedChromiumManager.getInternalCdpBaseUrl()
       const openRes = (await rpcs.get('browser.open')!({ url: 'https://example.com/r22', sessionId: 'sess-r22' })) as Record<string, unknown>;
@@ -4925,7 +4945,6 @@ exec tail -f /dev/null
       ctrl.close(String(openRes['pageId']));
     } finally {
       await ctrl.shutdownManagedChromium();
-      server.stop(true);
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });

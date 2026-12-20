@@ -1,5 +1,5 @@
 import { safeTerminalLink } from './ansi-sanitize.ts';
-import { getDisplayWidth, TAB_WIDTH } from './width.ts';
+import { getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
 
 export { safeTerminalLink };
 
@@ -459,17 +459,103 @@ export function stringToLine(
       continue;
     }
 
-    const cp = text.codePointAt(i)!;
-    const ch = String.fromCodePoint(cp);
-    i += ch.length;
+    const nextEsc = text.indexOf('\x1b', i);
+    const spanEnd = nextEsc === -1 ? text.length : nextEsc;
+    const span = text.slice(i, spanEnd);
+    i = spanEnd;
+    let widthOverflow = false;
 
-    if (cp === 0x09) {
+    for (const cluster of segmentGraphemes(span)) {
+      const cp = cluster.codePointAt(0)!;
+      if (cp === 0x09) {
+        const effectiveFg = reverse ? (bg || '#111111') : fg;
+        const effectiveBg = reverse ? (fg || '#e5e7eb') : bg;
+        for (let t = 0; t < TAB_WIDTH; t += 1) {
+          if (opts?.width !== undefined && cells.length + 1 > opts.width) {
+            widthOverflow = true;
+            break;
+          }
+          cells.push({
+            char: ' ',
+            fg: effectiveFg,
+            bg: effectiveBg,
+            bold,
+            dim,
+            underline,
+            italic,
+            strikethrough,
+            ...(link !== undefined ? { link } : {}),
+            ...(opts?.chrome ? { chrome: true } : {}),
+          });
+        }
+        if (widthOverflow) break;
+        continue;
+      }
+
+      const w = graphemeDisplayWidth(cluster);
+      if (w === 0) {
+        // Drop C0/C1 control chars and Unicode bidi overrides so they never leak into cells/clipboard
+        if (
+          cp < 0x20
+          || (cp >= 0x7f && cp < 0xa0)
+          || (cp >= 0x202a && cp <= 0x202e)
+          || (cp >= 0x2066 && cp <= 0x2069)
+        ) {
+          continue;
+        }
+        // Attach standalone combining mark / VS16 / ZWJ to preceding lead cell
+        // (and insert continuation cell / enforce width if 1-col base widens to 2 cols across SGR)
+        if (cells.length > 0) {
+          const last = cells[cells.length - 1]!;
+          if (last.char !== '') {
+            const prevW = graphemeDisplayWidth(last.char);
+            const merged = last.char + cluster;
+            const nextW = graphemeDisplayWidth(merged);
+            if (prevW < 2 && nextW >= 2) {
+              if (opts?.width !== undefined && cells.length + 1 > opts.width) {
+                cells.pop();
+                widthOverflow = true;
+                break;
+              }
+              last.char = merged;
+              cells.push({
+                ...last,
+                char: '',
+              });
+            } else {
+              last.char = merged;
+            }
+          } else if (cells.length >= 2 && cells[cells.length - 2]!.char !== '') {
+            cells[cells.length - 2]!.char += cluster;
+          }
+        }
+        continue;
+      }
+
+      if (opts?.width !== undefined && cells.length + w > opts.width) {
+        widthOverflow = true;
+        break;
+      }
+
+      const safeCh = sanitizeCellChar(cluster);
       const effectiveFg = reverse ? (bg || '#111111') : fg;
       const effectiveBg = reverse ? (fg || '#e5e7eb') : bg;
-      for (let t = 0; t < TAB_WIDTH; t += 1) {
-        if (opts?.width !== undefined && cells.length + 1 > opts.width) break;
+      const cell: Cell = {
+        char: safeCh,
+        fg: effectiveFg,
+        bg: effectiveBg,
+        bold,
+        dim,
+        underline,
+        italic,
+        strikethrough,
+        ...(link !== undefined ? { link } : {}),
+        ...(opts?.chrome ? { chrome: true } : {}),
+      };
+      cells.push(cell);
+      if (w === 2) {
         cells.push({
-          char: ' ',
+          char: '',
           fg: effectiveFg,
           bg: effectiveBg,
           bold,
@@ -481,66 +567,8 @@ export function stringToLine(
           ...(opts?.chrome ? { chrome: true } : {}),
         });
       }
-      continue;
     }
-
-    const w = getDisplayWidth(ch);
-    if (w === 0) {
-      // Drop C0/C1 control chars and Unicode bidi overrides so they never leak into cells/clipboard
-      if (
-        cp < 0x20
-        || (cp >= 0x7f && cp < 0xa0)
-        || (cp >= 0x202a && cp <= 0x202e)
-        || (cp >= 0x2066 && cp <= 0x2069)
-      ) {
-        continue;
-      }
-      // Attach combining mark to preceding lead cell (including wide glyphs whose last cell is '' continuation)
-      if (cells.length > 0) {
-        const last = cells[cells.length - 1]!;
-        if (last.char !== '') {
-          last.char += ch;
-        } else if (cells.length >= 2 && cells[cells.length - 2]!.char !== '') {
-          cells[cells.length - 2]!.char += ch;
-        }
-      }
-      continue;
-    }
-
-    if (opts?.width !== undefined && cells.length + w > opts.width) {
-      break;
-    }
-
-    const safeCh = sanitizeCellChar(ch);
-    const effectiveFg = reverse ? (bg || '#111111') : fg;
-    const effectiveBg = reverse ? (fg || '#e5e7eb') : bg;
-    const cell: Cell = {
-      char: safeCh,
-      fg: effectiveFg,
-      bg: effectiveBg,
-      bold,
-      dim,
-      underline,
-      italic,
-      strikethrough,
-      ...(link !== undefined ? { link } : {}),
-      ...(opts?.chrome ? { chrome: true } : {}),
-    };
-    cells.push(cell);
-    if (w === 2) {
-      cells.push({
-        char: '',
-        fg: effectiveFg,
-        bg: effectiveBg,
-        bold,
-        dim,
-        underline,
-        italic,
-        strikethrough,
-        ...(link !== undefined ? { link } : {}),
-        ...(opts?.chrome ? { chrome: true } : {}),
-      });
-    }
+    if (widthOverflow) break;
   }
 
   if (opts?.width !== undefined) {

@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Award, FileDiff, Scale } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { parseUnifiedDiff } from '../lib/diff-parser.ts';
 import { computeLineDiff } from '../lib/line-diff.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 
 export interface ContractAttemptView {
@@ -74,12 +75,50 @@ export function AttemptComparison(props: {
   const [rightId, setRightId] = useState<string>('');
   const [expandedDiffId, setExpandedDiffId] = useState<string | null>(null);
   const [confirmPick, setConfirmPick] = useState<ContractAttemptView | null>(null);
-  const [judgingId, setJudgingId] = useState<string | null>(null);
+  const [promoting, setPromoting] = useState(false);
+  const promotingRef = useRef(false);
+  const promoteGenRef = useRef(0);
+  const [judgingIds, setJudgingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [verdicts, setVerdicts] = useState<Record<string, JudgeVerdict>>({});
+  const mountedRef = useRef(true);
+  const activeClientRef = useRef<GoodVibesClient | null>(client);
+  activeClientRef.current = client;
+  const activeContractIdRef = useRef<string>(contractId);
+  activeContractIdRef.current = contractId;
+  const isCurrentContext = (reqClient: GoodVibesClient | null, reqContractId: string): boolean =>
+    mountedRef.current && activeClientRef.current === reqClient && activeContractIdRef.current === reqContractId;
 
-  // Re-sync selected winner whenever async attempts arrive or winner changes
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      promoteGenRef.current += 1;
+      promotingRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    promoteGenRef.current += 1;
+    promotingRef.current = false;
+    setPromoting(false);
+    setConfirmPick(null);
+    setJudgingIds(new Set());
+    setVerdicts({});
+    setExpandedDiffId(null);
+    setLeftId('');
+    setRightId('');
+  }, [client, contractId]);
+
+  // Re-sync selected winner whenever async attempts arrive or winner changes,
+  // and reconcile/close confirmPick if the staged candidate becomes ineligible (failed/cancelled/winner/removed).
   useEffect(() => {
     setSelectedWinnerId((prev) => resolveInitialWinnerId(attempts, prev));
+    setConfirmPick((prev) => {
+      if (!prev) return null;
+      const latest = attempts.find((a) => a.id === prev.id);
+      if (!latest || latest.winner || isAttemptFailed(latest)) return null;
+      return latest;
+    });
   }, [attempts]);
 
   const effectiveLeft = attempts.find((a) => a.id === leftId) ?? attempts[0];
@@ -95,16 +134,23 @@ export function AttemptComparison(props: {
   }, [effectiveLeft, effectiveRight]);
 
   const askJudge = async (att: ContractAttemptView): Promise<void> => {
-    if (!client) return;
-    setJudgingId(att.id);
+    const reqClient = client;
+    const reqContractId = contractId;
+    if (!reqClient || judgingIds.has(att.id)) return;
+    setJudgingIds((prev) => {
+      const next = new Set(prev);
+      next.add(att.id);
+      return next;
+    });
     try {
-      const res = await client.call<JudgeVerdict>('contracts.judgeDeliverable', {
-        contractId,
+      const res = await reqClient.call<JudgeVerdict>('contracts.judgeDeliverable', {
+        contractId: reqContractId,
         acceptanceCriteria: [contractGoal || 'Deliverable satisfies contract goal'],
         summary: att.summary,
         evidence: `${att.label} (${att.driverId}${att.model ? ` / ${att.model}` : ''}): ${att.summary}`,
         finalAnswer: att.summary,
       });
+      if (!isCurrentContext(reqClient, reqContractId)) return;
       setVerdicts((prev) => ({ ...prev, [att.id]: res }));
       onNotify(
         res.evaluatedBy === 'system-one'
@@ -113,9 +159,18 @@ export function AttemptComparison(props: {
         res.satisfied ? 'success' : 'info',
       );
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (isCurrentContext(reqClient, reqContractId) && !isStepUpCancelledError(err)) {
+        onNotify(errMsg(err), 'error');
+      }
     } finally {
-      setJudgingId(null);
+      if (isCurrentContext(reqClient, reqContractId)) {
+        setJudgingIds((prev) => {
+          if (!prev.has(att.id)) return prev;
+          const next = new Set(prev);
+          next.delete(att.id);
+          return next;
+        });
+      }
     }
   };
 
@@ -206,10 +261,10 @@ export function AttemptComparison(props: {
                 <button
                   type="button"
                   className="gv-btn"
-                  disabled={judgingId === att.id}
+                  disabled={judgingIds.has(att.id)}
                   onClick={() => void askJudge(att)}
                 >
-                  <Scale size={12} /> {judgingId === att.id ? 'Judging…' : 'Ask the Judge'}
+                  <Scale size={12} /> {judgingIds.has(att.id) ? 'Judging…' : 'Ask the Judge'}
                 </button>
                 {verdict && (
                   <span className={`gv-pill ${verdict.satisfied ? 'gv-pill-ok' : 'gv-pill-warn'}`}>
@@ -231,10 +286,14 @@ export function AttemptComparison(props: {
         <button
           type="button"
           className="gv-btn gv-btn-accent"
-          disabled={chosenAttempt.winner || isAttemptFailed(chosenAttempt)}
-          onClick={() => setConfirmPick(chosenAttempt)}
+          disabled={promoting || chosenAttempt.winner || isAttemptFailed(chosenAttempt)}
+          onClick={() => {
+            if (!promotingRef.current && !chosenAttempt.winner && !isAttemptFailed(chosenAttempt)) {
+              setConfirmPick(chosenAttempt);
+            }
+          }}
         >
-          <Award size={13} /> {chosenAttempt.winner ? 'Current Winner' : `Promote ${chosenAttempt.label} as Winner`}
+          <Award size={13} /> {promoting ? 'Promoting…' : chosenAttempt.winner ? 'Current Winner' : `Promote ${chosenAttempt.label} as Winner`}
         </button>
       </div>
 
@@ -274,18 +333,59 @@ export function AttemptComparison(props: {
         confirmLabel="Promote Winner"
         onCancel={() => setConfirmPick(null)}
         onConfirm={async () => {
-          if (!client || !confirmPick) return;
-          const target = confirmPick;
+          const reqClient = client;
+          const reqContractId = contractId;
+          if (!reqClient || !confirmPick || promotingRef.current) return;
+          const latestTarget = attempts.find((a) => a.id === confirmPick.id);
+          if (!latestTarget || latestTarget.winner || isAttemptFailed(latestTarget)) {
+            setConfirmPick(null);
+            onNotify('Selected attempt is no longer eligible to be promoted as winner', 'info');
+            return;
+          }
+          const target = latestTarget;
+          const reqPromoteGen = ++promoteGenRef.current;
+          promotingRef.current = true;
+          setPromoting(true);
           setConfirmPick(null);
           try {
-            await client.call('contracts.attempts.pickWinner', {
-              contractId,
+            const res = await reqClient.call<{
+              readonly ok?: boolean | undefined;
+              readonly merged?: boolean | undefined;
+              readonly conflicted?: boolean | undefined;
+              readonly conflictFiles?: readonly string[] | undefined;
+              readonly error?: string | undefined;
+            }>('contracts.attempts.pickWinner', {
+              contractId: reqContractId,
               attemptId: target.id,
             });
+            if (!isCurrentContext(reqClient, reqContractId)) return;
+            if (!res || res.ok !== true) {
+              const conflictDetail = res?.conflicted && Array.isArray(res.conflictFiles) && res.conflictFiles.length > 0
+                ? ` (${res.conflictFiles.slice(0, 5).join(', ')}${res.conflictFiles.length > 5 ? ', …' : ''})`
+                : '';
+              const failureText = (typeof res?.error === 'string' && res.error.trim())
+                ? `${res.error.trim()}${conflictDetail}`
+                : (res?.conflicted
+                  ? `Worktree merge failed due to conflicts${conflictDetail}`
+                  : `Failed to promote ${target.label} as contract winner`);
+              onNotify(failureText, 'error');
+              return;
+            }
             await onWinnerPicked();
-            onNotify(`Promoted ${target.label} as contract winner`, 'success');
+            if (isCurrentContext(reqClient, reqContractId)) {
+              onNotify(`Promoted ${target.label} as contract winner`, 'success');
+            }
           } catch (err) {
-            onNotify(errMsg(err), 'error');
+            if (isCurrentContext(reqClient, reqContractId) && !isStepUpCancelledError(err)) {
+              onNotify(errMsg(err), 'error');
+            }
+          } finally {
+            if (promoteGenRef.current === reqPromoteGen) {
+              promotingRef.current = false;
+              if (isCurrentContext(reqClient, reqContractId)) {
+                setPromoting(false);
+              }
+            }
           }
         }}
       />

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { GitLabForgeService } from './index.ts';
+import type { ModuleContext } from '@goodvibes/contracts';
+import { createGitLabForgeModule, GitLabForgeService } from './index.ts';
 
 describe('forge-gitlab', () => {
   test('lists/creates MRs, fetches pipelines, validates projectPath, and redacts token on errors', async () => {
@@ -20,5 +21,80 @@ describe('forge-gitlab', () => {
     const pipes = await svc.listPipelineChecks('group/proj', 'main');
     expect(pipes[0]?.status).toBe('success');
     await expect(svc.listMergeRequests('group/../escape')).rejects.toThrow();
+  });
+
+  test('read RPCs record exposure & taintLedger and mutation RPCs block exposed / unattributed sessions', async () => {
+    const exposed = new Set<string>();
+    const taintReads: Array<{ sessionId: string; surface: string; origin: string; text: string }> = [];
+    let createCalls = 0;
+    const svc = new GitLabForgeService(
+      async (input, init) => {
+        const url = String(input);
+        if (init?.method === 'POST') {
+          createCalls += 1;
+          return Response.json({ iid: 8, title: 'New MR', state: 'opened', web_url: 'https://gitlab.com/g/p/-/merge_requests/8', source_branch: 'feat', target_branch: 'main' });
+        }
+        if (url.includes('/merge_requests')) {
+          return Response.json([{ iid: 7, title: 'Untrusted MR', state: 'opened', web_url: 'https://gitlab.com/g/p/-/merge_requests/7', source_branch: 'feat', target_branch: 'main' }]);
+        }
+        if (url.includes('/pipelines')) {
+          return Response.json([{ id: 99, status: 'failed', ref: 'feat', web_url: 'https://gitlab.com/g/p/-/pipelines/99' }]);
+        }
+        return Response.json([{ iid: 3, title: 'Untrusted Issue', state: 'opened', web_url: 'https://gitlab.com/g/p/-/issues/3' }]);
+      },
+      { GITLAB_TOKEN: 'glpat-tok-123456' },
+    );
+
+    const mod = createGitLabForgeModule(svc, {
+      exposure: {
+        record: (sid) => { exposed.add(sid); },
+        isExposed: (sid) => exposed.has(sid),
+        hasAnyExposed: () => exposed.size > 0,
+      },
+      taintLedger: {
+        recordRead: (sessionId, surface, origin, text) => { taintReads.push({ sessionId, surface, origin, text }); },
+      },
+    });
+    const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+    await mod.setup({
+      registerRpc: (def) => {
+        rpcs.set(def.method, async (p) => def.handler((def.inputSchema ? def.inputSchema.parse(p) : p) as never));
+      },
+    } as ModuleContext);
+
+    // Clean session can create MR before any exposure
+    await rpcs.get('gitlab.mrs.create')!({
+      projectPath: 'g/p',
+      sourceBranch: 'feat',
+      targetBranch: 'main',
+      title: 'Clean MR',
+      sessionId: 'sess-clean',
+    });
+    expect(createCalls).toBe(1);
+
+    // All 3 read RPCs record exposure + taint
+    await rpcs.get('gitlab.mrs.list')!({ projectPath: 'g/p', sessionId: 'sess-mrs' });
+    await rpcs.get('gitlab.pipelines.list')!({ projectPath: 'g/p', sessionId: 'sess-pipes' });
+    await rpcs.get('gitlab.issues.list')!({ projectPath: 'g/p', sessionId: 'sess-issues' });
+    expect(exposed.has('sess-mrs')).toBe(true);
+    expect(exposed.has('sess-pipes')).toBe(true);
+    expect(exposed.has('sess-issues')).toBe(true);
+    expect(taintReads.map((t) => t.sessionId)).toEqual(['sess-mrs', 'sess-pipes', 'sess-issues']);
+
+    // Exposed session and unattributed call are refused on gitlab.mrs.create
+    await expect(rpcs.get('gitlab.mrs.create')!({
+      projectPath: 'g/p',
+      sourceBranch: 'feat',
+      targetBranch: 'main',
+      title: 'Injected MR',
+      sessionId: 'sess-mrs',
+    })).rejects.toThrow(/exposed/i);
+    await expect(rpcs.get('gitlab.mrs.create')!({
+      projectPath: 'g/p',
+      sourceBranch: 'feat',
+      targetBranch: 'main',
+      title: 'Unattributed MR',
+    })).rejects.toThrow(/unattributed/i);
+    expect(createCalls).toBe(1);
   });
 });

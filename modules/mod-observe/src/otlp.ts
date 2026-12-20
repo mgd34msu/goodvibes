@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { redactExportText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
+import { redactExportText, redactLocalText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   pinnedHttpRequestAnyAddress,
@@ -144,6 +144,36 @@ function toOtlpAttributes(
   });
 }
 
+// Maximum epoch milliseconds representable as unsigned 64-bit nanoseconds
+// (uint64 max = 18_446_744_073_709_551_615 ns -> 18_446_744_073_709 ms).
+const MAX_OTLP_EPOCH_MS = 18_446_744_073_709;
+const MAX_OTLP_EXPORT_INTERVAL_MS = 3_600_000;
+
+function clampFiniteEpochMs(value: number, fallbackMs: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallbackMs;
+  return Math.max(0, Math.min(MAX_OTLP_EPOCH_MS, Math.floor(value)));
+}
+
+function formatEpochMsAsUnixNano(epochMs: number): string {
+  if (epochMs <= 0) return '0';
+  return (BigInt(epochMs) * 1_000_000n).toString();
+}
+
+function clampFiniteIntRange(value: number | undefined, fallback: number, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
+function clampFiniteInt(value: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(value)));
+}
+
+function clampFiniteNonNegDouble(value: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 0;
+  return value;
+}
+
 export function buildOtlpTracesPayload(
   spans: readonly ObserveSpanRecord[],
   serviceName = 'goodvibes-daemon',
@@ -166,14 +196,17 @@ export function buildOtlpTracesPayload(
             scope: { name: 'goodvibes.observe' },
             spans: spans.map((sp) => {
               const parentSpanId = normalizeSpanId(sp.parentSpanId);
+              const fallbackNow = Date.now();
+              const startClamped = clampFiniteEpochMs(sp.startTimeMs, fallbackNow);
+              const endClamped = Math.max(startClamped, clampFiniteEpochMs(sp.endTimeMs, startClamped));
               return {
                 traceId: normalizeTraceId(sp.traceId) ?? generateTraceId(),
                 spanId: normalizeSpanId(sp.spanId) ?? generateSpanId(),
                 ...(parentSpanId ? { parentSpanId } : {}),
                 name: redactExportText(sp.name, redactionContext).slice(0, 128),
                 kind: 1,
-                startTimeUnixNano: `${Math.max(0, Math.floor(sp.startTimeMs))}000000`,
-                endTimeUnixNano: `${Math.max(0, Math.floor(sp.endTimeMs))}000000`,
+                startTimeUnixNano: formatEpochMsAsUnixNano(startClamped),
+                endTimeUnixNano: formatEpochMsAsUnixNano(endClamped),
                 attributes: toOtlpAttributes(sp.attributes, redactionContext),
                 status: { code: sp.status === 'ok' ? 1 : 2 },
               };
@@ -199,8 +232,14 @@ export function buildOtlpDeltaMetricsPayload(
   serviceVersion = '4.0.0-alpha.1',
   redactionContext?: ExportRedactionContext,
 ): Record<string, unknown> {
-  const startNano = `${Math.max(0, Math.floor(params.startMs))}000000`;
-  const endNano = `${Math.max(Math.floor(params.startMs), Math.floor(params.endMs))}000000`;
+  const fallbackNow = Date.now();
+  const startClamped = clampFiniteEpochMs(params.startMs, fallbackNow);
+  const endClamped = Math.max(startClamped, clampFiniteEpochMs(params.endMs, startClamped));
+  const startNano = formatEpochMsAsUnixNano(startClamped);
+  const endNano = formatEpochMsAsUnixNano(endClamped);
+  const safeInputTokens = clampFiniteInt(params.inputTokens);
+  const safeOutputTokens = clampFiniteInt(params.outputTokens);
+  const safeCostUsd = clampFiniteNonNegDouble(params.costUsd);
   const safeServiceName = redactExportText(serviceName, redactionContext).slice(0, 128);
   const safeServiceVersion = redactExportText(serviceVersion, redactionContext).slice(0, 128);
   return {
@@ -221,7 +260,7 @@ export function buildOtlpDeltaMetricsPayload(
                 sum: {
                   aggregationTemporality: 1, // AGGREGATION_TEMPORALITY_DELTA (rolling window / per-turn delta)
                   isMonotonic: true,
-                  dataPoints: [{ startTimeUnixNano: startNano, timeUnixNano: endNano, asInt: String(params.inputTokens) }],
+                  dataPoints: [{ startTimeUnixNano: startNano, timeUnixNano: endNano, asInt: String(safeInputTokens) }],
                 },
               },
               {
@@ -229,13 +268,13 @@ export function buildOtlpDeltaMetricsPayload(
                 sum: {
                   aggregationTemporality: 1, // AGGREGATION_TEMPORALITY_DELTA
                   isMonotonic: true,
-                  dataPoints: [{ startTimeUnixNano: startNano, timeUnixNano: endNano, asInt: String(params.outputTokens) }],
+                  dataPoints: [{ startTimeUnixNano: startNano, timeUnixNano: endNano, asInt: String(safeOutputTokens) }],
                 },
               },
               {
                 name: 'goodvibes.cost.usd',
                 gauge: {
-                  dataPoints: [{ timeUnixNano: endNano, asDouble: params.costUsd }],
+                  dataPoints: [{ timeUnixNano: endNano, asDouble: safeCostUsd }],
                 },
               },
             ],
@@ -244,6 +283,36 @@ export function buildOtlpDeltaMetricsPayload(
       },
     ],
   };
+}
+
+function isStrictLoopbackAddress(rawAddr: string): boolean {
+  const stripped = rawAddr.trim().replace(/^\[|\]$/g, '').split('%')[0]?.toLowerCase() ?? '';
+  if (!stripped) return false;
+  if (/^127\.(?:\d{1,3})\.(?:\d{1,3})\.(?:\d{1,3})$/.test(stripped)) {
+    const octets = stripped.split('.').map(Number);
+    return octets.length === 4 && octets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255);
+  }
+  if (!stripped.includes(':')) return false;
+  let canonical = stripped;
+  try {
+    canonical = new URL(`http://[${stripped}]`).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  } catch {
+    return false;
+  }
+  if (canonical === '::1') return true;
+  if (canonical.startsWith('::ffff:')) {
+    const tail = canonical.slice('::ffff:'.length);
+    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+    if (hexMatch) {
+      const hi = Number.parseInt(hexMatch[1]!, 16);
+      return ((hi >> 8) & 0xff) === 127;
+    }
+    if (/^127\.(?:\d{1,3})\.(?:\d{1,3})\.(?:\d{1,3})$/.test(tail)) {
+      const octets = tail.split('.').map(Number);
+      return octets.length === 4 && octets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255);
+    }
+  }
+  return false;
 }
 
 function normalizeSafeOtlpEndpoint(raw: string): string {
@@ -267,6 +336,23 @@ function resolveOtlpSignalUrl(endpoint: string, signal: 'metrics' | 'traces'): s
   return `${base}/v1/${signal}`;
 }
 
+/**
+ * Matches any external URI secret reference (`op://`, `vault://`, `aws-sm://`, etc.)
+ * as well as `env:` and `file:` secret references inside an Authorization header.
+ */
+const UNRESOLVED_AUTH_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+
+function extractAuthSecrets(auth: string | undefined): string[] {
+  if (!auth) return [];
+  const secrets: string[] = [auth];
+  const spaceIdx = auth.indexOf(' ');
+  if (spaceIdx > 0) {
+    const tokenPart = auth.slice(spaceIdx + 1).trim();
+    if (tokenPart.length >= 4) secrets.push(tokenPart);
+  }
+  return secrets;
+}
+
 export class OtlpExporter {
   private config: OtlpConfig;
   private readonly queue: QueuedExport[] = [];
@@ -281,14 +367,18 @@ export class OtlpExporter {
   private timer: ReturnType<typeof setInterval> | null = null;
   private stopController: AbortController | null = null;
   private readonly fetchImpl: typeof fetch;
-  private readonly getAuthHeader?: (() => string | undefined) | undefined;
+  private readonly getAuthHeader?: (() => string | undefined | Promise<string | undefined>) | undefined;
+  private readonly getAuthHeaderAsync?: (() => Promise<string | undefined>) | undefined;
+  private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   private readonly sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly dnsLookupFn?: DnsLookupFn | undefined;
 
   constructor(options?: {
     readonly config?: Partial<OtlpConfig> | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
-    readonly getAuthHeader?: (() => string | undefined) | undefined;
+    readonly getAuthHeader?: (() => string | undefined | Promise<string | undefined>) | undefined;
+    readonly getAuthHeaderAsync?: (() => Promise<string | undefined>) | undefined;
+    readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly sleepImpl?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
   }) {
@@ -297,13 +387,15 @@ export class OtlpExporter {
       enabled: options?.config?.enabled ?? false,
       endpoint: initialEndpoint,
       serviceName: options?.config?.serviceName ?? 'goodvibes-daemon',
-      exportIntervalMs: Math.max(1_000, options?.config?.exportIntervalMs ?? 30_000),
-      timeoutMs: Math.max(500, Math.min(options?.config?.timeoutMs ?? 10_000, 60_000)),
-      maxQueueSize: Math.max(10, Math.min(options?.config?.maxQueueSize ?? 200, 2_000)),
-      maxRetries: Math.max(0, Math.min(options?.config?.maxRetries ?? 2, 5)),
+      exportIntervalMs: clampFiniteIntRange(options?.config?.exportIntervalMs, 30_000, 1_000, MAX_OTLP_EXPORT_INTERVAL_MS),
+      timeoutMs: clampFiniteIntRange(options?.config?.timeoutMs, 10_000, 500, 60_000),
+      maxQueueSize: clampFiniteIntRange(options?.config?.maxQueueSize, 200, 10, 2_000),
+      maxRetries: clampFiniteIntRange(options?.config?.maxRetries, 2, 0, 5),
     };
     this.fetchImpl = options?.fetchImpl ?? fetch;
     this.getAuthHeader = options?.getAuthHeader;
+    this.getAuthHeaderAsync = options?.getAuthHeaderAsync;
+    this.getExtraSecrets = options?.getExtraSecrets;
     this.dnsLookupFn = options?.dnsLookupFn;
     this.sleepImpl = options?.sleepImpl ?? ((ms, signal) => new Promise((resolve, reject) => {
       if (signal?.aborted) {
@@ -331,10 +423,10 @@ export class OtlpExporter {
       enabled: patch.enabled ?? this.config.enabled,
       endpoint,
       serviceName: patch.serviceName ?? this.config.serviceName,
-      exportIntervalMs: Math.max(1_000, patch.exportIntervalMs ?? this.config.exportIntervalMs),
-      timeoutMs: Math.max(500, Math.min(patch.timeoutMs ?? this.config.timeoutMs, 60_000)),
-      maxQueueSize: Math.max(10, Math.min(patch.maxQueueSize ?? this.config.maxQueueSize, 2_000)),
-      maxRetries: Math.max(0, Math.min(patch.maxRetries ?? this.config.maxRetries, 5)),
+      exportIntervalMs: clampFiniteIntRange(patch.exportIntervalMs, this.config.exportIntervalMs, 1_000, MAX_OTLP_EXPORT_INTERVAL_MS),
+      timeoutMs: clampFiniteIntRange(patch.timeoutMs, this.config.timeoutMs, 500, 60_000),
+      maxQueueSize: clampFiniteIntRange(patch.maxQueueSize, this.config.maxQueueSize, 10, 2_000),
+      maxRetries: clampFiniteIntRange(patch.maxRetries, this.config.maxRetries, 0, 5),
     };
     return this.config;
   }
@@ -354,14 +446,41 @@ export class OtlpExporter {
     return true;
   }
 
+  private redactError(raw: string, auth?: string): string {
+    const extra: string[] = [...extractAuthSecrets(auth)];
+    const vaultSecrets = this.getExtraSecrets?.();
+    if (vaultSecrets) {
+      for (const s of vaultSecrets) {
+        if (s) extra.push(s);
+      }
+    }
+    return redactLocalText(raw, extra.length > 0 ? extra : undefined);
+  }
+
   private async postItem(item: QueuedExport, stopSignal?: AbortSignal): Promise<{ readonly ok: boolean; readonly error?: string }> {
     const targetUrl = resolveOtlpSignalUrl(this.config.endpoint, item.signal);
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
-    const auth = this.getAuthHeader?.();
-    if (auth) headers['Authorization'] = auth;
+    let auth: string | undefined;
+    try {
+      const rawAuth = this.getAuthHeaderAsync
+        ? await this.getAuthHeaderAsync()
+        : await this.getAuthHeader?.();
+      auth = rawAuth?.trim() || undefined;
+    } catch (err) {
+      return { ok: false, error: this.redactError(err instanceof Error ? err.message : String(err)) };
+    }
+    if (auth) {
+      if (/[\r\n\0]/.test(auth)) {
+        return { ok: false, error: 'OTLP auth header contains invalid control characters' };
+      }
+      if (UNRESOLVED_AUTH_SECRET_REF_RE.test(auth)) {
+        return { ok: false, error: 'OTLP auth header contains an unresolved secret reference' };
+      }
+      headers['Authorization'] = auth;
+    }
 
     let lastErr = 'Unknown OTLP export error';
     const attempts = this.config.maxRetries + 1;
@@ -376,7 +495,16 @@ export class OtlpExporter {
           ...(this.dnsLookupFn ? { dnsLookupFn: this.dnsLookupFn } : {}),
         });
       } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        return { ok: false, error: this.redactError(err instanceof Error ? err.message : String(err), auth) };
+      }
+      if (auth && dest.url.protocol === 'http:') {
+        const allLoopback = dest.addresses.length > 0 && dest.addresses.every((addr) => isStrictLoopbackAddress(addr));
+        if (!allLoopback) {
+          return {
+            ok: false,
+            error: 'Refusing to send OTLP Authorization header over cleartext http:// to a non-loopback endpoint; use https://',
+          };
+        }
       }
       try {
         const timeoutSig = AbortSignal.timeout(this.config.timeoutMs);
@@ -407,7 +535,7 @@ export class OtlpExporter {
           return { ok: false, error: lastErr };
         }
       } catch (err) {
-        lastErr = err instanceof Error ? err.message : String(err);
+        lastErr = this.redactError(err instanceof Error ? err.message : String(err), auth);
       }
       if (attempt < attempts - 1) {
         try {
@@ -425,7 +553,9 @@ export class OtlpExporter {
       return { exported: 0, failed: 0 };
     }
     this.flushing = true;
-    const ctrl = this.stopController ?? new AbortController();
+    const ctrl = (this.stopController && !this.stopController.signal.aborted)
+      ? this.stopController
+      : new AbortController();
     this.stopController = ctrl;
     let exported = 0;
     let failed = 0;
@@ -433,7 +563,21 @@ export class OtlpExporter {
       while (this.queue.length > 0 && !ctrl.signal.aborted && !this.disposed) {
         const item = this.queue.shift()!;
         const res = await this.postItem(item, ctrl.signal);
-        if (this.disposed || ctrl.signal.aborted) break;
+        if (this.disposed) break;
+        if (ctrl.signal.aborted) {
+          if (res.ok) {
+            exported += 1;
+            this.exportedTotal += 1;
+            this.lastExportAt = Date.now();
+            this.lastError = undefined;
+          } else if (this.queue.length < this.config.maxQueueSize) {
+            // Re-queue the interrupted item at the front so stop/reconfigure never silently drops telemetry
+            this.queue.unshift(item);
+          } else {
+            this.droppedTotal += 1;
+          }
+          break;
+        }
         if (res.ok) {
           exported += 1;
           this.exportedTotal += 1;
@@ -442,13 +586,33 @@ export class OtlpExporter {
         } else {
           failed += 1;
           this.failedTotal += 1;
-          this.lastError = res.error;
+          this.lastError = res.error !== undefined ? this.redactError(res.error) : undefined;
         }
       }
     } finally {
       this.flushing = false;
     }
     return { exported, failed };
+  }
+
+  isRunning(): boolean {
+    return this.timer !== null;
+  }
+
+  rescheduleTimer(): void {
+    if (this.disposed) return;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (!this.config.enabled || !this.config.endpoint) return;
+    if (!this.stopController || this.stopController.signal.aborted) {
+      this.stopController = new AbortController();
+    }
+    this.timer = setInterval(() => {
+      void this.flush().catch(() => {});
+    }, this.config.exportIntervalMs);
+    (this.timer as unknown as { unref?: () => void }).unref?.();
   }
 
   start(): void {
@@ -490,7 +654,7 @@ export class OtlpExporter {
       failedTotal: this.failedTotal,
       droppedTotal: this.droppedTotal,
       ...(this.lastExportAt !== undefined ? { lastExportAt: this.lastExportAt } : {}),
-      ...(this.lastError !== undefined ? { lastError: this.lastError } : {}),
+      ...(this.lastError !== undefined ? { lastError: this.redactError(this.lastError) } : {}),
     };
   }
 }

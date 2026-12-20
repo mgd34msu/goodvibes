@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { createWorkflowsModule, WorkflowEngine } from './index.ts';
+import { createWorkflowsModule, MAX_WORKFLOW_STEPS, sortWorkflowSteps, WorkflowEngine } from './index.ts';
 
 describe('mod-workflows SQLite persistence, parallel DAG, file serialization, conditionals, retries & cancel', () => {
   test('executes independent DAG branches in parallel while serializing overlapping file targets', async () => {
@@ -151,7 +151,7 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
 
     const engine2 = new WorkflowEngine(db);
     const recovered = engine2.getRunDetail('wfr_orphan')!;
-    expect(recovered.status).toBe('failed');
+    expect(recovered.status).toBe('interrupted');
 
     // Live cancellation aborts active step via AbortSignal
     let sawAbort = false;
@@ -320,6 +320,7 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
 
       // 4. Corrupted results_json in mod_workflow_runs does not crash listRuns / getRunDetail (Finding #17)
       db.query('DELETE FROM mod_workflow_step_runs WHERE run_id = ?').run(secRun.runId);
+      db.query('DELETE FROM mod_workflow_step_checkpoints WHERE run_id = ?').run(secRun.runId);
       db.query('UPDATE mod_workflow_runs SET results_json = ? WHERE run_id = ?').run('{broken-json', secRun.runId);
       const detail = engine.getRunDetail(secRun.runId)!;
       expect(detail.results).toEqual([]);
@@ -415,11 +416,11 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       const recoveredEngine = new WorkflowEngine(db);
       const recDetail = recoveredEngine.getRunDetail(crashRunId)!;
       const recList = recoveredEngine.listRuns('wf_live_hydrate').find((r) => r.runId === crashRunId)!;
-      expect(recDetail.status).toBe('failed');
-      expect(recList.status).toBe('failed');
+      expect(recDetail.status).toBe('interrupted');
+      expect(recList.status).toBe('interrupted');
       expect(recList.results).toEqual(recDetail.results);
       expect(recList.results.find((r) => r.stepId === 'step_a')?.status).toBe('done');
-      expect(recList.results.find((r) => r.stepId === 'step_b')?.status).toBe('failed');
+      expect(recList.results.find((r) => r.stepId === 'step_b')?.status).toBe('pending');
     } finally {
       db.close();
     }
@@ -828,12 +829,14 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       runnerGate = null;
       await expect(inFlight).rejects.toThrow(/disposed/i);
 
-      // 2. Post-dispose: all 6 RPCs + workflows_run tool reject with /disposed/i
-      expect(gen1.rpcs.size).toBe(6);
+      // 2. Post-dispose: all 8 RPCs + workflows_run tool reject with /disposed/i
+      expect(gen1.rpcs.size).toBe(8);
       const rpcCalls: Array<[string, unknown]> = [
         ['workflows.define', { id: 'wf_post', name: 'Post', steps: [{ id: 's1', name: 'S', prompt: 'p' }] }],
         ['workflows.list', {}],
         ['workflows.run', { workflowId: 'wf_r19_6' }],
+        ['workflows.start', { workflowId: 'wf_r19_6' }],
+        ['workflows.approveStep', { runId: initialRun.runId, stepId: 's1', decision: 'approve' }],
         ['workflows.runs', {}],
         ['workflows.runDetail', { runId: initialRun.runId }],
         ['workflows.cancel', { runId: initialRun.runId }],
@@ -851,6 +854,282 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
         await expect(gen1.rpcs.get(method)!(input)).rejects.toThrow(/disposed/i);
       }
       await expect(gen1.tools.get('workflows_run')!({ workflowId: 'wf_r19_6' })).rejects.toThrow(/disposed/i);
+
+      mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Wave 5B: supports tool steps, durable approval pause/resume across restarts, checkpoint resumeInterruptedRuns, non-blocking start, and explicit projectId', async () => {
+    const db = new Database(':memory:');
+    try {
+      const observedProjectIds: Array<string | undefined> = [];
+      const executedSteps: string[] = [];
+
+      const mod = createWorkflowsModule(
+        db,
+        async (step, prior, _sig, ctx) => {
+          executedSteps.push(`prompt:${step.id}`);
+          observedProjectIds.push(ctx?.projectId);
+          return `prompt-out:${step.id}:${prior.gate ?? prior.tool_step ?? ''}`;
+        },
+        {
+          toolRunner: async (step, ctx) => {
+            executedSteps.push(`tool:${step.id}:${step.toolName ?? ''}`);
+            observedProjectIds.push(ctx.projectId);
+            return `tool-ok:${step.toolName ?? 'none'}`;
+          },
+        },
+      );
+
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      mod.setup({
+        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        registerTool: () => {},
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      await rpcs.get('workflows.define')!({
+        id: 'wf_wave5b',
+        name: 'Deploy with Tool & Approval',
+        steps: [
+          { id: 'tool_step', name: 'Run Build Tool', kind: 'tool', toolName: 'run_tests', prompt: 'Execute tests' },
+          {
+            id: 'gate',
+            name: 'Production Approval',
+            kind: 'approval',
+            prompt: 'Approve deployment for {{env}}?',
+            choices: ['deploy-canary', 'deploy-full'],
+            dependsOn: ['tool_step'],
+          },
+          { id: 'deploy', name: 'Deploy Release', kind: 'prompt', prompt: 'Ship release', dependsOn: ['gate'] },
+        ],
+      });
+
+      // 1. Run pauses durably at 'gate' approval step with explicit projectId
+      const paused = (await rpcs.get('workflows.run')!({
+        workflowId: 'wf_wave5b',
+        projectId: 'proj_alpha',
+        inputs: { env: 'prod' },
+      })) as {
+        runId: string;
+        projectId?: string;
+        status: string;
+        pendingApprovals?: Array<{ stepId: string; prompt: string; choices?: string[] }>;
+      };
+
+      expect(paused.status).toBe('waiting_approval');
+      expect(paused.projectId).toBe('proj_alpha');
+      expect(paused.pendingApprovals).toHaveLength(1);
+      expect(paused.pendingApprovals![0]!.stepId).toBe('gate');
+      expect(paused.pendingApprovals![0]!.prompt).toBe('Approve deployment for prod?');
+      expect(paused.pendingApprovals![0]!.choices).toEqual(['deploy-canary', 'deploy-full']);
+      expect(executedSteps).toEqual(['tool:tool_step:run_tests']);
+      expect(observedProjectIds).toEqual(['proj_alpha']);
+
+      // Simulate daemon restart — new module instance loads waiting_approval run and resumes via workflows.approveStep
+      mod.dispose?.();
+      const mod2 = createWorkflowsModule(
+        db,
+        async (step, prior, _sig, ctx) => {
+          executedSteps.push(`prompt:${step.id}`);
+          observedProjectIds.push(ctx?.projectId);
+          return `shipped:${prior.gate ?? ''}`;
+        },
+        {
+          toolRunner: async (step) => {
+            executedSteps.push(`tool-rerun:${step.id}`);
+            return 'unexpected';
+          },
+        },
+      );
+      const rpcs2 = new Map<string, (p: unknown) => Promise<unknown>>();
+      let eng2: WorkflowEngine | null = null;
+      mod2.setup({
+        registerRpc: (spec) => { rpcs2.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        registerTool: () => {},
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      const approved = (await rpcs2.get('workflows.approveStep')!({
+        runId: paused.runId,
+        stepId: 'gate',
+        decision: 'approve',
+        choice: 'deploy-canary',
+        note: 'Looks good',
+      })) as { status: string; projectId?: string; results: Array<{ stepId: string; status: string; output?: string }> };
+
+      expect(approved.status).toBe('completed');
+      expect(approved.projectId).toBe('proj_alpha');
+      // tool_step MUST NOT re-execute on resume!
+      expect(executedSteps).toEqual(['tool:tool_step:run_tests', 'prompt:deploy']);
+      expect(approved.results.find((r) => r.stepId === 'deploy')?.output).toBe('shipped:deploy-canary');
+      expect(observedProjectIds).toEqual(['proj_alpha', 'proj_alpha']);
+
+      // 2. Non-blocking workflows.start returns immediately while DAG executes asynchronously
+      let releaseAsync!: (v: string) => void;
+      let asyncStarted!: () => void;
+      const startedGate = new Promise<void>((r) => { asyncStarted = r; });
+      const asyncStepPromise = new Promise<string>((r) => { releaseAsync = r; });
+
+      mod2.dispose?.();
+      const mod3 = createWorkflowsModule(
+        db,
+        async (step) => {
+          if (step.id === 'a1') {
+            asyncStarted();
+            return asyncStepPromise;
+          }
+          return `done:${step.id}`;
+        },
+        { onReady: (e) => { eng2 = e; } },
+      );
+      const rpcs3 = new Map<string, (p: unknown) => Promise<unknown>>();
+      mod3.setup({
+        registerRpc: (spec) => { rpcs3.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        registerTool: () => {},
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+      await rpcs3.get('workflows.define')!({
+        id: 'wf_async_start',
+        name: 'Async Start',
+        steps: [
+          { id: 'a1', name: 'Async 1', prompt: 'run a1' },
+          { id: 'a2', name: 'Async 2', prompt: 'run a2', dependsOn: ['a1'] },
+        ],
+      });
+      const started = (await rpcs3.get('workflows.start')!({
+        workflowId: 'wf_async_start',
+        projectId: 'proj_bg',
+      })) as { runId: string; status: string; projectId?: string };
+      expect(started.status).toBe('running');
+      expect(started.projectId).toBe('proj_bg');
+      await startedGate;
+      releaseAsync('a1-result');
+      const finishedAsync = await eng2!.waitForRun(started.runId);
+      expect(finishedAsync?.status).toBe('completed');
+      expect(finishedAsync?.results.find((r) => r.stepId === 'a2')?.output).toBe('done:a2');
+
+      // 3. Checkpoint-backed resumeInterruptedRuns() resumes from first unfinished DAG frontier
+      const interruptedRunId = 'wfrun_interrupted_5b';
+      const now = Date.now();
+      db.query(`
+        INSERT INTO mod_workflow_runs (run_id, workflow_id, project_id, status, started_at, finished_at, results_json, context_json)
+        VALUES (?, 'wf_async_start', 'proj_resume', 'running', ?, NULL, '[]', '{}')
+      `).run(interruptedRunId, now);
+      db.query(`
+        INSERT INTO mod_workflow_step_runs (run_id, step_id, status, attempts, output, error, started_at, finished_at)
+        VALUES (?, 'a1', 'done', 1, 'checkpointed-a1', NULL, ?, ?),
+               (?, 'a2', 'running', 1, NULL, NULL, ?, NULL)
+      `).run(interruptedRunId, now, now + 5, interruptedRunId, now + 5);
+      db.query(`
+        INSERT INTO mod_workflow_step_checkpoints (run_id, step_id, status, output_json, updated_at)
+        VALUES (?, 'a1', 'done', ?, ?),
+               (?, 'a2', 'running', ?, ?)
+      `).run(interruptedRunId, JSON.stringify({ output: 'checkpointed-a1', attempts: 1 }), now + 5, interruptedRunId, JSON.stringify({ attempts: 1 }), now + 5);
+
+      const resumedSteps: string[] = [];
+      const resumedEngine = new WorkflowEngine(db);
+      expect(resumedEngine.getRunDetail(interruptedRunId)?.status).toBe('interrupted');
+      const resumedRuns = await resumedEngine.resumeInterruptedRuns(async (step, prior, _sig, ctx) => {
+        resumedSteps.push(`${step.id}:${prior.a1 ?? ''}:${ctx?.projectId ?? ''}`);
+        return `resumed-${step.id}`;
+      });
+      expect(resumedRuns).toHaveLength(1);
+      expect(resumedRuns[0]!.runId).toBe(interruptedRunId);
+      expect(resumedRuns[0]!.status).toBe('completed');
+      // Only unfinished frontier step 'a2' ran — 'a1' was hydrated from checkpoint!
+      expect(resumedSteps).toEqual(['a2:checkpointed-a1:proj_resume']);
+
+      mod3.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('C8 #11 & #27: workflows.define requires admin riskClass, caps steps at MAX_WORKFLOW_STEPS, sortWorkflowSteps is iterative on deep chains, and cancelling a queued interrupted run preserves cancelled status', async () => {
+    const db = new Database(':memory:');
+    try {
+      // 1. Finding #11: workflows.define MUST have riskClass === 'admin' (not 'write')
+      const riskByMethod = new Map<string, string>();
+      const schemaByMethod = new Map<string, { safeParse: (v: unknown) => { success: boolean } }>();
+      const mod = createWorkflowsModule(db);
+      await mod.setup({
+        registerRpc: (spec) => {
+          riskByMethod.set(spec.method, spec.riskClass);
+          schemaByMethod.set(spec.method, spec.inputSchema);
+        },
+        registerTool: () => {},
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      });
+      expect(riskByMethod.get('workflows.define')).toBe('admin');
+      expect(riskByMethod.get('workflows.approveStep')).toBe('admin');
+
+      // 2. Finding #27: workflows.define Zod schema & WorkflowEngine.define reject > MAX_WORKFLOW_STEPS
+      const tooManySteps = Array.from({ length: MAX_WORKFLOW_STEPS + 1 }, (_, i) => ({
+        id: `s${i}`,
+        name: `Step ${i}`,
+        prompt: `Do ${i}`,
+        ...(i > 0 ? { dependsOn: [`s${i - 1}`] } : {}),
+      }));
+      expect(schemaByMethod.get('workflows.define')!.safeParse({
+        id: 'wf_too_many',
+        name: 'Too Many',
+        steps: tooManySteps,
+      }).success).toBe(false);
+
+      const eng = new WorkflowEngine(db);
+      expect(() => eng.define({ id: 'wf_too_many', name: 'Too Many', steps: tooManySteps })).toThrow(/maximum allowed steps/i);
+
+      // 3. Finding #27: iterative Kahn sortWorkflowSteps handles a 10,000-step chain without stack overflow
+      const deepChain = Array.from({ length: 10_000 }, (_, i) => ({
+        id: `n${i}`,
+        name: `Node ${i}`,
+        prompt: 'p',
+        ...(i > 0 ? { dependsOn: [`n${i - 1}`] } : {}),
+      }));
+      const sorted = sortWorkflowSteps(deepChain);
+      expect(sorted.length).toBe(10_000);
+      expect(sorted[0]!.id).toBe('n0');
+      expect(sorted[9_999]!.id).toBe('n9999');
+
+      // 4. Finding #27: cancelling queued interrupted run R2 while R1 is awaiting during resumeInterruptedRuns
+      //    preserves status='cancelled' in both SQLite and in-memory state (never corrupted to 'failed')
+      eng.define({
+        id: 'wf_cancel_race',
+        name: 'Cancel Race',
+        steps: [{ id: 's1', name: 'Step 1', prompt: 'run' }],
+      });
+      const now = Date.now();
+      for (const rid of ['wfrun_r1', 'wfrun_r2']) {
+        db.query(`
+          INSERT INTO mod_workflow_runs (run_id, workflow_id, status, started_at, finished_at, results_json, context_json)
+          VALUES (?, 'wf_cancel_race', 'running', ?, NULL, '[]', '{}')
+        `).run(rid, now);
+        db.query(`
+          INSERT INTO mod_workflow_step_runs (run_id, step_id, status, attempts, output, error, started_at, finished_at)
+          VALUES (?, 's1', 'running', 1, NULL, NULL, ?, NULL)
+        `).run(rid, now);
+      }
+
+      const restarted = new WorkflowEngine(db);
+      expect(restarted.getRunDetail('wfrun_r1')?.status).toBe('interrupted');
+      expect(restarted.getRunDetail('wfrun_r2')?.status).toBe('interrupted');
+
+      const resumed = await restarted.resumeInterruptedRuns(async (_step, _prior, _sig, ctx) => {
+        if (ctx?.runId === 'wfrun_r1') {
+          // Cancel queued wfrun_r2 while wfrun_r1 is running!
+          expect(restarted.cancelRun('wfrun_r2')).toBe(true);
+        }
+        return 'ok';
+      });
+      expect(resumed.map((r) => r.runId)).toEqual(['wfrun_r1']);
+      expect(restarted.getRunDetail('wfrun_r1')?.status).toBe('completed');
+      expect(restarted.getRunDetail('wfrun_r2')?.status).toBe('cancelled');
+      // Verify in-memory list also agrees (not corrupted to 'failed')
+      const memR2 = restarted.listRuns('wf_cancel_race', 10).find((r) => r.runId === 'wfrun_r2');
+      expect(memR2?.status).toBe('cancelled');
 
       mod.dispose?.();
     } finally {

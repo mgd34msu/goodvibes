@@ -84,7 +84,23 @@ const MODEL_CATALOG: readonly CatalogEntry[] = [
   { provider: 'moonshot', match: /kimi-k2|kimi-for-coding/i, pricing: { inputPerMTok: 0.6, outputPerMTok: 2.5, contextWindow: 262_144, maxOutputTokens: 32_768, asOf: CATALOG_AS_OF } },
   { provider: 'groq', match: /llama-3\.3-70b/i, pricing: { inputPerMTok: 0.59, outputPerMTok: 0.79, contextWindow: 128_000, maxOutputTokens: 32_768, asOf: CATALOG_AS_OF } },
   { provider: 'github-copilot', match: /.+/i, pricing: { inputPerMTok: 0, outputPerMTok: 0, contextWindow: 128_000, maxOutputTokens: 16_384, tier: 'subscription', asOf: CATALOG_AS_OF } },
+  { provider: 'qwen-token-plan', match: /.+/i, pricing: { inputPerMTok: 0, outputPerMTok: 0, contextWindow: 262_144, maxOutputTokens: 32_768, tier: 'subscription', asOf: CATALOG_AS_OF } },
+  { provider: 'kimi-code', match: /.+/i, pricing: { inputPerMTok: 0, outputPerMTok: 0, contextWindow: 262_144, maxOutputTokens: 32_768, tier: 'subscription', asOf: CATALOG_AS_OF } },
+  { provider: 'zai-coding', match: /.+/i, pricing: { inputPerMTok: 0, outputPerMTok: 0, contextWindow: 200_000, maxOutputTokens: 32_768, tier: 'subscription', asOf: CATALOG_AS_OF } },
+  { provider: 'xiaomi-token-plan', match: /.+/i, pricing: { inputPerMTok: 0, outputPerMTok: 0, contextWindow: 131_072, maxOutputTokens: 16_384, tier: 'subscription', asOf: CATALOG_AS_OF } },
+  { provider: 'opencode-go', match: /.+/i, pricing: { inputPerMTok: 0, outputPerMTok: 0, contextWindow: 200_000, maxOutputTokens: 32_768, tier: 'subscription', asOf: CATALOG_AS_OF } },
 ];
+
+const SUBSCRIPTION_CATALOG_PROVIDERS: ReadonlySet<string> = new Set([
+  'openai-codex',
+  'github-copilot',
+  'copilot',
+  'qwen-token-plan',
+  'kimi-code',
+  'zai-coding',
+  'xiaomi-token-plan',
+  'opencode-go',
+]);
 
 const LOCAL_UNPRICED_PROVIDERS: ReadonlySet<string> = new Set([
   'ollama',
@@ -243,11 +259,40 @@ export function resolveModelPricing(rawModel: string, options?: ResolvePricingOp
       if (hit) return { status: 'priced', source: 'provider', rates: hit, ...(provider ? { provider } : {}) };
     }
   }
-  // 3. Own-provider catalog match
+  // 3. Own-provider catalog match (local/custom, subscription plans, and `:free` aggregator tiers
+  //    MUST resolve before falling through to paid cross-provider pricing).
   if (provider) {
-    if (LOCAL_UNPRICED_PROVIDERS.has(provider)) {
+    if (LOCAL_UNPRICED_PROVIDERS.has(provider) || provider.startsWith('custom:')) {
       return { status: 'unknown' };
     }
+    if (SUBSCRIPTION_CATALOG_PROVIDERS.has(provider)) {
+      return { status: 'subscription', source: 'catalog' };
+    }
+  }
+  if (/:free$/i.test(model.trim())) {
+    const baseModel = model.trim().replace(/:free$/i, '');
+    const normalizedProvider = provider === 'gemini' ? 'google' : provider;
+    const baseMatch =
+      (normalizedProvider
+        ? MODEL_CATALOG.find((e) => e.provider === normalizedProvider && e.pricing.tier !== 'subscription' && e.match.test(baseModel))
+        : undefined)
+      ?? MODEL_CATALOG.find((e) => e.pricing.tier !== 'subscription' && e.match.test(baseModel));
+    return {
+      status: 'priced',
+      source: 'catalog',
+      rates: {
+        inputPerMTok: 0,
+        outputPerMTok: 0,
+        cacheReadPerMTok: 0,
+        cacheWritePerMTok: 0,
+        contextWindow: baseMatch?.pricing.contextWindow ?? FALLBACK_CONTEXT_WINDOW,
+        maxOutputTokens: baseMatch?.pricing.maxOutputTokens ?? 16_384,
+        asOf: CATALOG_AS_OF,
+      },
+      ...(provider ? { provider } : {}),
+    };
+  }
+  if (provider) {
     const normalizedProvider = provider === 'gemini' ? 'google' : provider;
     const own = MODEL_CATALOG.find((e) => e.provider === normalizedProvider && e.match.test(model));
     if (own) {
@@ -405,7 +450,6 @@ export class ContextWindowRegistry {
 
   private persist(): void {
     if (!this.persistPath) return;
-    mkdirSync(dirname(this.persistPath), { recursive: true, mode: 0o700 });
     const payload: PersistedContextWindowState = {
       version: 2,
       overrides: Object.fromEntries(this.overrides),
@@ -414,6 +458,7 @@ export class ContextWindowRegistry {
     };
     const tmp = `${this.persistPath}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}`;
     try {
+      mkdirSync(dirname(this.persistPath), { recursive: true, mode: 0o700 });
       writeFileSync(tmp, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
       renameSync(tmp, this.persistPath);
     } catch {

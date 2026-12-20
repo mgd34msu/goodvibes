@@ -765,6 +765,7 @@ describe('mod-cluster regression suite', () => {
                 origin: 'node-a',
               }),
               CONFIG_SECRET_SEAL_CONTEXT,
+              'node-a:push.vapid.keypair:999',
             ),
           },
         },

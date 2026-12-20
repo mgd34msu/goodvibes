@@ -5,18 +5,23 @@ import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
-  assertSafeServiceBaseUrlResolved,
+  pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
+  resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import {
   AUTHORITY_KINDS,
+  isBoundedAuthorityState,
   isPrototypeAuthorityKey,
   isValidAuthorityEntry,
+  MAX_AUTHORITY_ENTRY_STATE_BYTES,
+  MAX_AUTHORITY_ENTRY_STATE_DEPTH,
   MUTABLE_AUTHORITY_KINDS,
 } from './authority-record.ts';
 import type { ClusterClock } from './clock.ts';
 import { assertValidConfigReplicaEntry } from './config-replication.ts';
+import { isSurfaceId, MAX_CATCHUP_FENCING_TOKEN } from './election.ts';
 import {
   isValidEd25519KeyPair,
   isValidEd25519PublicPem,
@@ -222,24 +227,43 @@ export class ClusterCoordinator {
   }): Promise<{ readonly node: ClusterNodeRecord; readonly result: unknown }> {
     const node = this.routeJob({ requiredCapabilities: input.requiredCapabilities });
     if (!node) throw new Error('No online non-draining cluster node satisfies requiredCapabilities');
-    const fetchImpl = input.fetchImpl ?? fetch;
     const dnsLookupFn = input.dnsLookupFn ?? this.dnsLookupFn;
-    const safeEndpoint = await assertSafeServiceBaseUrlResolved(
+    const resolved = await resolveSafeServiceDestination(
       node.endpoint,
       `cluster node "${node.label}" endpoint`,
       dnsLookupFn ? { dnsLookupFn } : undefined,
     );
-    const resp = await fetchImpl(`${safeEndpoint}/api/rpc`, {
-      method: 'POST',
-      redirect: 'error',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${input.bearerToken}`,
-      },
-      signal: AbortSignal.timeout(20_000),
-      body: JSON.stringify({ method: input.method, params: input.params ?? {} }),
-    });
-    if (!resp.ok) throw new Error(`Cluster dispatch to "${node.label}" failed: HTTP ${resp.status}`);
+    const basePath = resolved.url.pathname.replace(/\/+$/, '');
+    const targetUrl = new URL(`${resolved.url.origin}${basePath}/api/rpc`);
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      authorization: `Bearer ${input.bearerToken}`,
+    };
+    const serializedBody = JSON.stringify({ method: input.method, params: input.params ?? {} });
+    const signal = AbortSignal.timeout(20_000);
+    const resp =
+      input.fetchImpl !== undefined
+        ? await input.fetchImpl(targetUrl.toString(), {
+            method: 'POST',
+            redirect: 'error',
+            headers,
+            signal,
+            body: serializedBody,
+          })
+        : await pinnedHttpRequestAnyAddress(targetUrl, resolved.addresses, {
+            method: 'POST',
+            headers,
+            body: serializedBody,
+            signal,
+          });
+    if (resp.status >= 300 && resp.status < 400) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`Cluster dispatch to "${node.label}" refused unexpected HTTP ${resp.status} redirect`);
+    }
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`Cluster dispatch to "${node.label}" failed: HTTP ${resp.status}`);
+    }
     const result = await readBoundedJsonStrict(resp, 1024 * 1024, 'Cluster dispatch response');
     return { node, result };
   }
@@ -337,6 +361,9 @@ export class ClusterService {
   async connectMeshPeer(peer: WsMeshPeerConfig): Promise<void> {
     if (this.disposed) {
       throw new Error('ClusterService is disposed');
+    }
+    if (this.group.isMemberRevoked(peer.peerId)) {
+      throw new Error(`Refusing outbound mesh connection to revoked cluster member "${peer.peerId}"`);
     }
     const mesh = this.ensureWsMesh();
     await mesh.connectPeer(peer, { localNodeId: this.group.nodeId });
@@ -497,12 +524,22 @@ export const AuthorityEntrySchema = z.object({
   .strict()
   .refine(isValidAuthorityEntry, 'Invalid authority entry');
 
+const EncryptedGroupPayloadSchema = z.object({
+  v: z.literal(1),
+  ivBase64Url: z.string().min(1),
+  tagBase64Url: z.string().min(1),
+  ciphertextBase64Url: z.string(),
+}).strict();
+
 export const SignedAuthorityDeltaSchema = z.object({
   groupId: z.string().min(1),
   senderNodeId: StrictActorIdSchema,
   entries: z.array(AuthorityEntrySchema),
   sealedEntries: z.record(WrappedKeyEnvelopeSchema).optional(),
+  sealedEntriesCiphertext: EncryptedGroupPayloadSchema.optional(),
   sealedKeyEpochs: z.record(WrappedKeyEnvelopeSchema).optional(),
+  issuedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  compactionHorizonMs: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   signature: z.string().min(1),
 }).strict();
 
@@ -539,6 +576,13 @@ export const AdmissionBundleSchema = z.object({
   authorityDelta: SignedAuthorityDeltaSchema,
   senderPublicKeys: NodePublicKeysSchema,
   configSnapshot: ConfigReplicaStateSchema,
+  fencingTokens: z
+    .record(z.number().int().min(1).max(MAX_CATCHUP_FENCING_TOKEN))
+    .refine(
+      (rec) => Object.keys(rec).every((k) => isSurfaceId(k) && !isPrototypeAuthorityKey(k)),
+      'Invalid surfaceId in fencingTokens',
+    )
+    .optional(),
 }).strict();
 
 const CLUSTER_CAPABILITIES = [
@@ -815,7 +859,12 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
             kind: MutableAuthorityKindSchema,
             id: AuthorityEntryIdSchema,
             parentKey: z.string().trim().min(1).optional(),
-            state: z.record(z.unknown()),
+            state: z
+              .record(z.unknown())
+              .refine(
+                (val) => isBoundedAuthorityState(val),
+                `Authority entry state exceeds maximum size (${MAX_AUTHORITY_ENTRY_STATE_BYTES} bytes) or nesting depth (${MAX_AUTHORITY_ENTRY_STATE_DEPTH})`,
+              ),
           }).strict(),
           z.object({
             action: z.literal('revoke'),

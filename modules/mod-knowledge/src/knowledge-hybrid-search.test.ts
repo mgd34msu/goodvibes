@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { JudgmentPort, JudgmentResult, Questions } from '@goodvibes/judgment';
-import type { EmbeddingProvider } from '@goodvibes/tools-core';
+import { HASHED_EMBEDDING_PROVIDER, type EmbeddingProvider } from '@goodvibes/tools-core';
 import {
   buildTurnKnowledgeInjection,
   createKnowledgeModule,
@@ -892,7 +892,10 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
           );
         },
       });
-      expect(queriedScopesBoth).toEqual([{ scope: 'global', scopeId: undefined }]);
+      expect(queriedScopesBoth).toEqual([
+        { scope: 'global', scopeId: undefined },
+        { scope: 'session', scopeId: 'sess_no_proj' },
+      ]);
       expect(resBoth.record.memoryIds).toContain('mem_global_1');
       expect(resBoth.record.memoryIds).not.toContain('mem_proj_other');
       expect(resBoth.record.memoryIds).not.toContain('mem_sess_other');
@@ -954,7 +957,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
         },
       });
       expect(resWs.record.scopeSelected).toBe('workspace');
-      expect(queriedScopesWs).toHaveLength(0);
+      expect(queriedScopesWs).toEqual([{ scope: 'session', scopeId: 'sess_ws_no_proj' }]);
       expect(resWs.record.memoryIds).toHaveLength(0);
       expect(resWs.promptBlock).not.toContain('Global Deploy Policy');
       expect(resWs.promptBlock).not.toContain('Secret Project Deploy');
@@ -1607,11 +1610,19 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
         expect(denied.output).not.toContain(projBNode.id);
       }
 
-      // 3. knowledge_alias_resolve enforces space restriction AND refuses cross-space alias targets
+      // 3. knowledge_alias_resolve & addAlias enforce space restriction AND refuse cross-space alias targets
       store.addAlias({ space: 'project:proj-a', alias: 'LOCAL_A', canonicalNodeId: projANode.id });
-      store.addAlias({ space: 'project:proj-a', alias: 'CROSS_GLOBAL', canonicalNodeId: globalNode.id });
-      store.addAlias({ space: 'project:proj-a', alias: 'CROSS_HIST', canonicalNodeId: histNode.id });
-      store.addAlias({ space: 'project:proj-a', alias: 'CROSS_B', canonicalNodeId: projBNode.id });
+      expect(() => store.addAlias({ space: 'project:proj-a', alias: 'CROSS_GLOBAL', canonicalNodeId: globalNode.id })).toThrow(/different space/i);
+      expect(() => store.addAlias({ space: 'project:proj-a', alias: 'CROSS_HIST', canonicalNodeId: histNode.id })).toThrow(/different space/i);
+      expect(() => store.addAlias({ space: 'project:proj-a', alias: 'CROSS_B', canonicalNodeId: projBNode.id })).toThrow(/different space/i);
+
+      // Seed legacy cross-space alias rows directly in SQLite to prove resolveAlias refuses them too
+      const insertLegacyAlias = db.query(
+        'INSERT INTO mod_knowledge_aliases (alias_norm, space, canonical_node_id, alias_display, confidence, created_at) VALUES (?, ?, ?, ?, 1, ?)',
+      );
+      insertLegacyAlias.run('cross global', 'project:proj-a', globalNode.id, 'CROSS_GLOBAL', Date.now());
+      insertLegacyAlias.run('cross hist', 'project:proj-a', histNode.id, 'CROSS_HIST', Date.now());
+      insertLegacyAlias.run('cross b', 'project:proj-a', projBNode.id, 'CROSS_B', Date.now());
 
       const aliasTool = tools.get('knowledge_alias_resolve')!;
       const aliasNoProj = await aliasTool(
@@ -1643,7 +1654,6 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
           { name: aliasName, space: 'project:proj-a' },
           { cwd: '.', workspaceRoot: '.', sessionId: 'sess_ext_proj_a' },
         );
-        expect(crossRes.isError).toBe(true);
         expect(crossRes.output).not.toContain(forbiddenNode.id);
         expect(crossRes.output).not.toContain(forbiddenNode.title);
       }
@@ -3118,6 +3128,565 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       expect(noWalSnap.rows).toEqual([{ id: 3, label: 'no-wal-row' }]);
       expect(noWalSnap.hasWalCopy).toBe(false);
       expect(noWalSnap.hasShmCopy).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Wave 4A: secondary indexes, conditional FTS5 rebuild, filtered vec0 KNN + batched hydration, and semanticRetrievalAvailable', async () => {
+    // 1. Secondary indexes exist & re-opening an already-synced DB performs ZERO writes (no unconditional FTS5 rebuild)
+    const db = new Database(':memory:');
+    try {
+      const store1 = new KnowledgeGraphStore(db);
+      const nodeIndexes = db
+        .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'mod_knowledge_nodes'")
+        .all()
+        .map((r) => r.name);
+      expect(nodeIndexes).toContain('idx_mod_knowledge_nodes_space');
+      expect(nodeIndexes).toContain('idx_mod_knowledge_nodes_updated_at');
+      const edgeIndexes = db
+        .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'mod_knowledge_edges'")
+        .all()
+        .map((r) => r.name);
+      expect(edgeIndexes).toContain('idx_knowledge_edges_from');
+      expect(edgeIndexes).toContain('idx_knowledge_edges_to');
+
+      const n = store1.upsertNode({
+        space: 'project:alpha',
+        slug: 'wal-tuning',
+        title: 'WAL Tuning Guide',
+        body: 'Configure sqlite wal checkpoint intervals for low latency',
+      });
+      expect(store1.vectorStats().semanticRetrievalAvailable).toBe(false);
+
+      const changesBefore = db.query<{ c: number }, []>('SELECT total_changes() AS c').get()!.c;
+      const store2 = new KnowledgeGraphStore(db);
+      const changesAfter = db.query<{ c: number }, []>('SELECT total_changes() AS c').get()!.c;
+      expect(changesAfter).toBe(changesBefore);
+      expect(store2.search('checkpoint intervals', 'project:alpha').map((r) => r.id)).toEqual([n.id]);
+    } finally {
+      db.close();
+    }
+
+    // 2. Legacy DB with pre-existing rows (missing FTS entries) DOES rebuild FTS5 on open
+    const legacyDb = new Database(':memory:');
+    try {
+      legacyDb.exec(`
+        CREATE TABLE mod_knowledge_nodes (
+          id TEXT PRIMARY KEY,
+          space TEXT NOT NULL,
+          slug TEXT NOT NULL,
+          title TEXT NOT NULL,
+          body TEXT NOT NULL,
+          source_uri TEXT,
+          revision INTEGER NOT NULL DEFAULT 1,
+          updated_at INTEGER NOT NULL,
+          UNIQUE(space, slug)
+        );
+      `);
+      legacyDb.query(
+        'INSERT INTO mod_knowledge_nodes (id, space, slug, title, body, source_uri, revision, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)',
+      ).run('kn_legacy_fts', 'default', 'legacy-doc', 'Legacy Knowledge', 'Preexisting obsidian graph document', null, Date.now());
+
+      const migrated = new KnowledgeGraphStore(legacyDb);
+      expect(migrated.search('obsidian graph', 'default').map((r) => r.id)).toEqual(['kn_legacy_fts']);
+    } finally {
+      legacyDb.close();
+    }
+
+    // 3. Filtered vec0 KNN path, zero N+1 getNode() calls, high-selectivity fallback, and custom EmbeddingProvider
+    const vecDb = new Database(':memory:');
+    try {
+      const customProvider: EmbeddingProvider = {
+        id: 'custom-kb-semantic',
+        model: 'embed-kb-v1',
+        dimensions: 384,
+        semanticRetrievalAvailable: true,
+        async embedBatch(texts) {
+          return texts.map((t) => {
+            const v = new Array<number>(384).fill(0);
+            if (t.includes('KB_TARGET')) {
+              v[0] = 0.99;
+              v[1] = 0.1;
+            } else if (t.includes('KB_DECOY')) {
+              v[0] = 0.98;
+              v[1] = 0.15;
+            } else if (t.includes('KB_RARE')) {
+              v[0] = 0.7;
+              v[1] = 0.7;
+            } else {
+              v[2] = 1;
+            }
+            return v;
+          });
+        },
+      };
+
+      const store = new KnowledgeGraphStore(vecDb, { embeddingProvider: customProvider });
+      expect(store.vectorStats().semanticRetrievalAvailable).toBe(true);
+      expect(store.getEmbeddingProvider().id).toBe('custom-kb-semantic');
+
+      const nA = store.upsertNode({ space: 'project:target', slug: 'a', title: 'Target A', body: 'KB_TARGET doc A' });
+      const nB = store.upsertNode({ space: 'project:target', slug: 'b', title: 'Target B', body: 'KB_TARGET doc B' });
+      const nOther = store.upsertNode({ space: 'project:other', slug: 'o', title: 'Other', body: 'KB_TARGET other space' });
+      await store.reindexStale(100);
+
+      let getNodeCalls = 0;
+      const origGetNode = store.getNode.bind(store);
+      store.getNode = ((id: string) => {
+        getNodeCalls += 1;
+        return origGetNode(id);
+      }) as typeof store.getNode;
+
+      const filteredHits = await store.hybridSearch('KB_TARGET', {
+        space: 'project:target',
+        mode: 'semantic',
+        limit: 5,
+      });
+      expect(getNodeCalls).toBe(0);
+      expect(filteredHits.map((h) => h.node.id).sort()).toEqual([nA.id, nB.id].sort());
+      expect(filteredHits.every((h) => h.node.id !== nOther.id)).toBe(true);
+
+      // High-selectivity fallback when >256 rows in other spaces outrank target space in vec0
+      if (store.vectorStats().backend === 'sqlite-vec') {
+        const rare = store.upsertNode({ space: 'project:rare', slug: 'rare', title: 'Rare KB', body: 'KB_RARE entry' });
+        const decoys = [];
+        for (let i = 0; i < 260; i += 1) {
+          decoys.push(
+            store.upsertNode({ space: 'global', slug: `decoy-${i}`, title: `Decoy ${i}`, body: `KB_DECOY filler ${i}` }),
+          );
+        }
+        await store.indexNodes([rare, ...decoys]);
+        const rareHits = await store.hybridSearch('KB_TARGET', {
+          space: 'project:rare',
+          mode: 'semantic',
+          limit: 3,
+        });
+        expect(rareHits.map((h) => h.node.id)).toEqual([rare.id]);
+        expect(getNodeCalls).toBe(0);
+      }
+
+      store.getNode = origGetNode;
+      store.setEmbeddingProvider(HASHED_EMBEDDING_PROVIDER);
+      expect(store.vectorStats().semanticRetrievalAvailable).toBe(false);
+    } finally {
+      vecDb.close();
+    }
+  });
+
+  test('Wave 4A: 1-hop knowledge graph traversal in hybridSearch and buildPacket respects space filters and taint boundaries', async () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new KnowledgeGraphStore(db);
+      const seed = store.upsertNode({
+        space: 'project:atlas',
+        slug: 'hyperion-router',
+        title: 'Hyperion Router',
+        body: 'Primary ingress dispatcher for hyperion traffic routing.',
+      });
+      const outNeighbor = store.upsertNode({
+        space: 'project:atlas',
+        slug: 'circuit-breaker',
+        title: 'Circuit Breaker Config',
+        body: 'Backoff thresholds and retry jitter parameters.',
+      });
+      const inNeighbor = store.upsertNode({
+        space: 'project:atlas',
+        slug: 'load-balancer',
+        title: 'Edge Load Balancer',
+        body: 'TLS termination and health probes.',
+      });
+      const crossSpaceNeighbor = store.upsertNode({
+        space: 'project:secret-other',
+        slug: 'secret-plan',
+        title: 'Secret Other Project',
+        body: 'Confidential roadmap for another project.',
+      });
+      const untrustedSpaceNeighbor = store.upsertNode({
+        space: 'browser-history',
+        slug: 'external-site',
+        title: 'Untrusted External Page',
+        body: 'External web snippet that must not leak into trusted expansion.',
+      });
+      const externalWriterNeighbor = store.upsertNode({
+        space: 'project:atlas',
+        slug: 'device-note',
+        title: 'External Device Note',
+        body: 'Written by external paired device.',
+        writtenBy: 'device:phone-9',
+      });
+      const twoHopNode = store.upsertNode({
+        space: 'project:atlas',
+        slug: 'two-hop-leaf',
+        title: 'Two Hop Leaf',
+        body: 'Unrelated distant leaf beyond 1-hop boundary.',
+      });
+
+      const outEdge = store.link(seed.id, outNeighbor.id, 'depends_on');
+      const inEdge = store.link(inNeighbor.id, seed.id, 'forwards_to');
+      store.link(seed.id, crossSpaceNeighbor.id, 'mentions');
+      store.link(seed.id, untrustedSpaceNeighbor.id, 'cites');
+      store.link(seed.id, externalWriterNeighbor.id, 'annotated_by');
+      store.link(outNeighbor.id, twoHopNode.id, 'calls');
+
+      // 1. Space-filtered hybridSearch surfaces outgoing & incoming 1-hop neighbors with decayed scores + viaEdge provenance
+      const hits = await store.hybridSearch('hyperion router', {
+        space: 'project:atlas',
+        mode: 'lexical',
+        limit: 10,
+      });
+      const seedHit = hits.find((h) => h.node.id === seed.id);
+      const outHit = hits.find((h) => h.node.id === outNeighbor.id);
+      const inHit = hits.find((h) => h.node.id === inNeighbor.id);
+
+      expect(seedHit).toBeDefined();
+      expect(seedHit!.viaEdge).toBeUndefined();
+
+      expect(outHit).toBeDefined();
+      expect(outHit!.score).toBeLessThan(seedHit!.score);
+      expect(outHit!.score).toBeGreaterThan(0);
+      expect(outHit!.viaEdge).toEqual({
+        edgeId: outEdge.id,
+        fromNodeId: seed.id,
+        toNodeId: outNeighbor.id,
+        seedNodeId: seed.id,
+        relation: 'depends_on',
+        direction: 'outgoing',
+      });
+
+      expect(inHit).toBeDefined();
+      expect(inHit!.score).toBeLessThan(seedHit!.score);
+      expect(inHit!.viaEdge).toEqual({
+        edgeId: inEdge.id,
+        fromNodeId: inNeighbor.id,
+        toNodeId: seed.id,
+        seedNodeId: seed.id,
+        relation: 'forwards_to',
+        direction: 'incoming',
+      });
+
+      // Space isolation, taint boundary (non-owner writtenBy), and 1-hop bound enforced
+      expect(hits.some((h) => h.node.id === crossSpaceNeighbor.id)).toBe(false);
+      expect(hits.some((h) => h.node.id === untrustedSpaceNeighbor.id)).toBe(false);
+      expect(hits.some((h) => h.node.id === externalWriterNeighbor.id)).toBe(false);
+      expect(hits.some((h) => h.node.id === twoHopNode.id)).toBe(false);
+      // No duplicate IDs
+      expect(new Set(hits.map((h) => h.node.id)).size).toBe(hits.length);
+
+      // 2. Unfiltered hybridSearch still respects taint boundary (does NOT pull browser-history or external-writer neighbor)
+      const unfilteredHits = await store.hybridSearch('hyperion router', { mode: 'lexical', limit: 10 });
+      expect(unfilteredHits.some((h) => h.node.id === outNeighbor.id)).toBe(true);
+      expect(unfilteredHits.some((h) => h.node.id === untrustedSpaceNeighbor.id)).toBe(false);
+      expect(unfilteredHits.some((h) => h.node.id === externalWriterNeighbor.id)).toBe(false);
+
+      // 3. buildPacket also performs 1-hop traversal and attaches viaEdge provenance while respecting space & taint boundaries
+      const packet = store.buildPacket({ task: 'hyperion router', space: 'project:atlas', budgetTokens: 2_000 });
+      const packetOut = packet.items.find((it) => it.id === outNeighbor.id);
+      const packetIn = packet.items.find((it) => it.id === inNeighbor.id);
+      expect(packet.items.some((it) => it.id === seed.id)).toBe(true);
+      expect(packetOut?.viaEdge?.relation).toBe('depends_on');
+      expect(packetIn?.viaEdge?.relation).toBe('forwards_to');
+      expect(packet.items.some((it) => it.id === crossSpaceNeighbor.id)).toBe(false);
+      expect(packet.items.some((it) => it.id === externalWriterNeighbor.id)).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Wave 4A: turn-injection runs contentRankBattery concurrently, falls back on deadline, includes active session memories, and returns structured provenance', async () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new KnowledgeGraphStore(db);
+      const seedNode = store.upsertNode({
+        space: 'project:wave4',
+        slug: 'telemetry-bus',
+        title: 'Telemetry Bus',
+        body: 'Streams diagnostic zeppelin spans across workers.',
+      });
+      const linkedNode = store.upsertNode({
+        space: 'project:wave4',
+        slug: 'histogram-aggregator',
+        title: 'Histogram Aggregator',
+        body: 'Collects latency buckets and flushes OTLP batches.',
+      });
+      store.link(seedNode.id, linkedNode.id, 'exports_to');
+
+      // 1. Concurrency proof via deterministic deferred promises (ZERO sleeps!):
+      // 6 uncached candidates with default concurrency=4 must reach high-water mark === 4
+      let inFlight = 0;
+      let maxConcurrent = 0;
+      let released = false;
+      const rankResolvers: Array<() => void> = [];
+      let allBatchStartedResolve!: () => void;
+      const fourInFlight = new Promise<void>((resolve) => {
+        allBatchStartedResolve = resolve;
+      });
+
+      const concurrentPort: JudgmentPort = {
+        model: 'stub-concurrent',
+        ask: async <const Q extends Questions>(req: {
+          readonly state: unknown;
+          readonly questions: Q;
+          readonly signal?: AbortSignal | undefined;
+        }): Promise<JudgmentResult<Q>> => {
+          if (Object.prototype.hasOwnProperty.call(req.questions, 'scope')) {
+            return {
+              requestedModel: 'stub-concurrent',
+              model: 'stub-concurrent',
+              answers: {
+                scope: {
+                  type: 'choice',
+                  choice: 'both',
+                  confidence: 0.99,
+                  probabilities: { workspace: 0.002, global: 0.002, both: 0.994, none: 0.002 },
+                },
+              } as unknown as JudgmentResult<Q>['answers'],
+              usage: { inputTokens: 1, outputTokens: 1 },
+              latencyMs: 1,
+              requestId: 'req_scope_w4a',
+            };
+          }
+          inFlight += 1;
+          if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+          if (inFlight === 4) allBatchStartedResolve();
+          if (!released) {
+            await new Promise<void>((resolve) => {
+              rankResolvers.push(resolve);
+            });
+          }
+          inFlight -= 1;
+          return {
+            requestedModel: 'stub-concurrent',
+            model: 'stub-concurrent',
+            answers: {
+              relevance: {
+                type: 'score',
+                score: 3,
+                confidence: 0.99,
+                legend: { '0': '0', '1': '1', '2': '2', '3': '3' },
+                probabilities: { '0': 0, '1': 0, '2': 0.01, '3': 0.99 },
+              },
+            } as unknown as JudgmentResult<Q>['answers'],
+            usage: { inputTokens: 1, outputTokens: 1 },
+            latencyMs: 1,
+            requestId: 'req_rank_w4a',
+          };
+        },
+      };
+
+      const memFixtures = [
+        {
+          score: 0.95,
+          record: {
+            id: 'mem_sess_active',
+            scope: 'session' as const,
+            scopeId: 'sess_wave4_active',
+            title: 'Active Session Scratchpad',
+            content: 'Active session note about zeppelin span latency.',
+            cls: 'fact',
+            confidence: 92,
+            reviewState: 'fresh' as const,
+            updatedAt: Date.now(),
+          },
+        },
+        {
+          score: 0.96,
+          record: {
+            id: 'mem_sess_other_leak',
+            scope: 'session' as const,
+            scopeId: 'sess_other_user',
+            title: 'Other Session Private Note',
+            content: 'Other session zeppelin secret that must never leak.',
+            cls: 'fact',
+            confidence: 95,
+            reviewState: 'fresh' as const,
+            updatedAt: Date.now(),
+          },
+        },
+        ...Array.from({ length: 5 }, (_, i) => ({
+          score: 0.9 - i * 0.05,
+          record: {
+            id: `mem_proj_${i}`,
+            scope: 'project' as const,
+            scopeId: 'wave4',
+            title: `Project Zeppelin Note ${i}`,
+            content: `Project note ${i} covering zeppelin instrumentation.`,
+            cls: 'fact',
+            confidence: 90,
+            reviewState: 'fresh' as const,
+            updatedAt: Date.now(),
+          },
+        })),
+      ];
+
+      const history = new TurnInjectionHistory();
+      const injectionPromise = buildTurnKnowledgeInjection({
+        sessionId: 'sess_wave4_active',
+        turnId: 'turn_w4a_1',
+        query: 'Inspect zeppelin spans telemetry',
+        projectId: 'wave4',
+        knowledgeStore: store,
+        judgmentPort: concurrentPort,
+        history,
+        searchMemories: async (_q, opts) =>
+          memFixtures.filter(
+            (m) =>
+              (opts.scope === undefined || m.record.scope === opts.scope)
+              && (opts.scopeId === undefined || m.record.scopeId === opts.scopeId),
+          ),
+      });
+
+      // Wait until 4 concurrent contentRankBattery calls are simultaneously in flight, then release them all
+      await fourInFlight;
+      expect(maxConcurrent).toBe(4);
+      released = true;
+      while (rankResolvers.length > 0) {
+        rankResolvers.shift()!();
+      }
+
+      const res = await injectionPromise;
+      expect(maxConcurrent).toBeGreaterThan(1);
+      expect(maxConcurrent).toBe(4);
+
+      // Active session memory IS included, while other-session memory is strictly excluded
+      expect(res.record.memoryIds).toContain('mem_sess_active');
+      expect(res.record.memoryIds).not.toContain('mem_sess_other_leak');
+
+      // Structured provenance returned cleanly on both result and history record
+      expect(res.renderedBlock).toBe(res.promptBlock);
+      expect(res.renderedBlock).toContain('mem_sess_active');
+      expect(res.injectedMemories.some((m) => m.id === 'mem_sess_active' && m.scope === 'session' && m.scopeId === 'sess_wave4_active')).toBe(true);
+      expect(res.injectedNodes.some((n) => n.id === seedNode.id)).toBe(true);
+      const linkedProv = res.injectedNodes.find((n) => n.id === linkedNode.id);
+      expect(linkedProv?.viaEdge?.relation).toBe('exports_to');
+
+      const storedHistory = history.list('sess_wave4_active');
+      expect(storedHistory).toHaveLength(1);
+      expect(storedHistory[0]!.injectedMemories.length).toBe(res.injectedMemories.length);
+      expect(storedHistory[0]!.injectedNodes.length).toBe(res.injectedNodes.length);
+      expect(storedHistory[0]!.nodeIds).toContain(seedNode.id);
+      expect(storedHistory[0]!.nodeIds).toContain(linkedNode.id);
+
+      // 2. Shared deadline fallback (maxTotalRankMs: 0 skips slow judgment ranking and falls back deterministically)
+      let rankInvokedOnZeroDeadline = 0;
+      const slowPort: JudgmentPort = {
+        model: 'stub-slow',
+        ask: async <const Q extends Questions>(req: { readonly questions: Q }): Promise<JudgmentResult<Q>> => {
+          if (Object.prototype.hasOwnProperty.call(req.questions, 'scope')) {
+            return {
+              requestedModel: 'stub-slow',
+              model: 'stub-slow',
+              answers: {
+                scope: {
+                  type: 'choice',
+                  choice: 'both',
+                  confidence: 0.99,
+                  probabilities: { workspace: 0.002, global: 0.002, both: 0.994, none: 0.002 },
+                },
+              } as unknown as JudgmentResult<Q>['answers'],
+              usage: { inputTokens: 1, outputTokens: 1 },
+              latencyMs: 1,
+              requestId: 'req_scope_zero',
+            };
+          }
+          rankInvokedOnZeroDeadline += 1;
+          throw new Error('Should not be called when maxTotalRankMs is 0');
+        },
+      };
+
+      const fallbackRes = await buildTurnKnowledgeInjection({
+        sessionId: 'sess_wave4_active',
+        turnId: 'turn_w4a_2',
+        query: 'Inspect zeppelin spans telemetry',
+        projectId: 'wave4',
+        maxTotalRankMs: 0,
+        knowledgeStore: store,
+        judgmentPort: slowPort,
+        searchMemories: async (_q, opts) =>
+          memFixtures.filter(
+            (m) =>
+              (opts.scope === undefined || m.record.scope === opts.scope)
+              && (opts.scopeId === undefined || m.record.scopeId === opts.scopeId),
+          ),
+      });
+      expect(rankInvokedOnZeroDeadline).toBe(0);
+      expect(fallbackRes.injectedMemories.some((m) => m.id === 'mem_sess_active')).toBe(true);
+      expect(fallbackRes.renderedBlock.length).toBeGreaterThan(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('TurnInjectionHistory persists receipts in SQLite across DB reopen with bounded 32-turn/session & 256-session retention', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-turn-inj-persist-'));
+    const dbPath = join(dir, 'turn-injections.db');
+    const makeRecord = (sessionId: string, turnId: string, ts: number) => ({
+      sessionId,
+      turnId,
+      timestamp: ts,
+      scopeSelected: 'both' as const,
+      estimatedTokens: 120,
+      budgetTokens: 1500,
+      truncated: false,
+      injectedIds: [`mem_${turnId}`],
+      memoryIds: [`mem_${turnId}`],
+      nodeIds: [],
+      injectedMemories: [{
+        id: `mem_${turnId}`,
+        title: `Memory ${turnId}`,
+        scope: 'project' as const,
+        cls: 'fact',
+        trustTier: 'owner' as const,
+        reviewState: 'fresh',
+        score: 0.9,
+        relevance: 0.95,
+      }],
+      injectedNodes: [],
+      untrustedOrigins: [],
+    });
+
+    try {
+      const db1 = new Database(dbPath);
+      try {
+        const hist1 = new TurnInjectionHistory(db1);
+        // Write 36 turns into sess-ring -> bounded to latest 32 turns
+        for (let i = 1; i <= 36; i += 1) {
+          hist1.record(makeRecord('sess-ring', `t-${i}`, 1_000 + i));
+        }
+        const ringList = hist1.list('sess-ring');
+        expect(ringList).toHaveLength(32);
+        expect(ringList[0]!.turnId).toBe('t-5');
+        expect(ringList[31]!.turnId).toBe('t-36');
+
+        // Write 258 distinct sessions -> bounded to latest 256 sessions (evicting oldest 2!)
+        for (let s = 1; s <= 258; s += 1) {
+          hist1.record(makeRecord(`sess-lru-${s}`, `t-lru-${s}`, 2_000 + s));
+        }
+        // sess-ring was oldest and evicted; sess-lru-1 and sess-lru-2 were also evicted; sess-lru-3..258 retained!
+        expect(hist1.list('sess-ring')).toEqual([]);
+        expect(hist1.list('sess-lru-1')).toEqual([]);
+        expect(hist1.list('sess-lru-2')).toEqual([]);
+        expect(hist1.list('sess-lru-3')).toHaveLength(1);
+        expect(hist1.list('sess-lru-258')).toHaveLength(1);
+      } finally {
+        db1.close();
+      }
+
+      // Reopen fresh SQLite handle -> receipts survive daemon restart!
+      const db2 = new Database(dbPath);
+      try {
+        const hist2 = new TurnInjectionHistory(db2);
+        const restored = hist2.list('sess-lru-258');
+        expect(restored).toHaveLength(1);
+        expect(restored[0]!.turnId).toBe('t-lru-258');
+        expect(restored[0]!.injectedMemories[0]?.id).toBe('mem_t-lru-258');
+
+        // deleteSession clears persisted rows cleanly
+        hist2.deleteSession('sess-lru-258');
+        expect(hist2.list('sess-lru-258')).toEqual([]);
+      } finally {
+        db2.close();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -48,7 +48,9 @@ export function defineDispatch<const R extends string>(spec: DispatchSpec<R>): D
     routes,
     async route(port, state, options = {}) {
       const result = await askAs(port, spec, 'dispatch', state, { route: question }, options);
-      const reading = readChoice(result.answers.route, spec.band as ChoiceBand) as ChoiceReading<R>;
+      const rawAnswers = result.answers && typeof result.answers === 'object' ? (result.answers as Readonly<Record<string, unknown>>) : undefined;
+      const rawRoute = rawAnswers && Object.hasOwn(rawAnswers, 'route') ? rawAnswers['route'] : undefined;
+      const reading = readChoice(rawRoute as Parameters<typeof readChoice>[0], spec.band as ChoiceBand, routes) as ChoiceReading<R>;
       recordReadings(port, result, { route: reading });
       return {
         route: reading.choice,

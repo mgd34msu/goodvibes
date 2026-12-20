@@ -190,6 +190,26 @@ export interface WakeControllerOptions {
 const DEFAULT_MAX_CONSECUTIVE_RESTARTS = 8;
 const DEFAULT_BASE_RESTART_DELAY_MS = 400;
 const MAX_RESTART_DELAY_MS = 15_000;
+const WAKE_LOCK_NAME = 'goodvibes-wake-word-owner';
+
+interface PendingWakeLockEntry {
+  readonly promise: Promise<void>;
+  releasing: boolean;
+}
+
+// Track outgoing/active Web Lock lifecycles at module scope (keyed by lock provider + lock name)
+// so re-instantiating WakeWordController (e.g. phrase change, route navigation, React StrictMode)
+// awaits the prior instance's releasing Web Lock instead of self-colliding into 'blocked-other-tab'.
+const pendingLocksByProvider = new WeakMap<WebLocksLike, Map<string, PendingWakeLockEntry>>();
+
+function getProviderLockMap(locks: WebLocksLike): Map<string, PendingWakeLockEntry> {
+  let map = pendingLocksByProvider.get(locks);
+  if (!map) {
+    map = new Map<string, PendingWakeLockEntry>();
+    pendingLocksByProvider.set(locks, map);
+  }
+  return map;
+}
 
 /**
  * Coordinates single-tab wake-word detection using `navigator.locks`,
@@ -198,10 +218,12 @@ const MAX_RESTART_DELAY_MS = 15_000;
  */
 export class WakeWordController {
   private running = false;
+  private runGen = 0;
   private capturing = false;
   private recognition: SpeechRecognitionLike | null = null;
   private activeLocalDetector: LocalWakeDetectorAdapter | null = null;
   private lockRelease: (() => void) | null = null;
+  private activeLockEntry: PendingWakeLockEntry | null = null;
   private activeStream: MediaStream | null = null;
   private activeRecorder: MediaRecorder | null = null;
   private activeAudioCtx: AudioContext | null = null;
@@ -244,6 +266,7 @@ export class WakeWordController {
     }
 
     this.running = true;
+    const gen = ++this.runGen;
     this.consecutiveRestarts = 0;
 
     const locks: WebLocksLike | null | undefined =
@@ -254,60 +277,105 @@ export class WakeWordController {
             : undefined);
 
     const startDetector = async (): Promise<void> => {
+      if (!this.running || this.runGen !== gen) return;
       if (localDetector) {
-        await this.beginLocalDetector(localDetector);
+        await this.beginLocalDetector(localDetector, gen);
       } else if (Ctor) {
-        this.beginRecognition(Ctor);
+        this.beginRecognition(Ctor, gen);
       }
     };
 
     if (locks?.request) {
-      void locks
-        .request('goodvibes-wake-word-owner', { ifAvailable: true }, async (lock) => {
-          if (!this.running) return;
+      const lockMap = getProviderLockMap(locks);
+      // Wait for any prior instance's releasing Web Lock to settle before requesting `{ ifAvailable: true }`
+      // so stop() -> new WakeWordController().start() never self-collides into 'blocked-other-tab'.
+      while (true) {
+        const existing = lockMap.get(WAKE_LOCK_NAME);
+        if (!existing || !existing.releasing) break;
+        await existing.promise.catch(() => {});
+        if (!this.running || this.runGen !== gen) return;
+      }
+      let entry!: PendingWakeLockEntry;
+      const lockPromise = locks
+        .request(WAKE_LOCK_NAME, { ifAvailable: true }, async (lock) => {
+          if (!this.running || this.runGen !== gen) return;
           if (!lock) {
-            this.running = false;
-            this.options.onStateChange('blocked-other-tab', 'Wake word active in another tab');
+            if (this.runGen === gen) {
+              this.running = false;
+              this.options.onStateChange('blocked-other-tab', 'Wake word active in another tab');
+            }
             return;
           }
           await startDetector();
-          if (!this.running) return;
+          if (!this.running || this.runGen !== gen) {
+            // Torn down while detector was initializing; release lock cleanly without dangling detector
+            this.detachRecognition();
+            if (this.activeLocalDetector) {
+              try { this.activeLocalDetector.stop(); } catch { /* ignore */ }
+              this.activeLocalDetector = null;
+            }
+            return;
+          }
           await new Promise<void>((resolve) => {
+            if (!this.running || this.runGen !== gen) {
+              resolve();
+              return;
+            }
             this.lockRelease = resolve;
           });
         })
         .catch((err: unknown) => {
-          if (this.running) {
+          if (this.running && this.runGen === gen) {
             this.failFatally(err instanceof Error ? err.message : 'Wake lock failed');
           }
+        })
+        .finally(() => {
+          if (lockMap.get(WAKE_LOCK_NAME) === entry) {
+            lockMap.delete(WAKE_LOCK_NAME);
+          }
+          if (this.activeLockEntry === entry) {
+            this.activeLockEntry = null;
+          }
         });
+      entry = { promise: lockPromise, releasing: !this.running || this.runGen !== gen };
+      this.activeLockEntry = entry;
+      // Only claim the shared slot if no non-releasing holder is currently registered
+      if (!lockMap.has(WAKE_LOCK_NAME)) {
+        lockMap.set(WAKE_LOCK_NAME, entry);
+      }
     } else {
       await startDetector();
     }
   }
 
-  private async beginLocalDetector(detector: LocalWakeDetectorAdapter): Promise<void> {
-    if (!this.running || this.capturing) return;
+  private async beginLocalDetector(detector: LocalWakeDetectorAdapter, gen: number): Promise<void> {
+    if (!this.running || this.capturing || this.runGen !== gen) return;
     this.activeLocalDetector = detector;
     this.options.onStateChange('armed', 'Local on-device wake detector active');
     try {
       await detector.start(
         (remainder) => {
-          if (!this.running || this.capturing) return;
+          if (!this.running || this.capturing || this.runGen !== gen) return;
           if (remainder && remainder.trim()) {
             playWakeChime();
             this.options.onTranscript(remainder.trim());
           } else {
-            void this.captureVoiceCommand(null, detector);
+            void this.captureVoiceCommand(null, detector, gen);
           }
         },
         (msg) => {
-          if (!this.running) return;
+          if (!this.running || this.runGen !== gen) return;
           this.failFatally(msg || 'Local wake detector error');
         },
       );
+      if (!this.running || this.runGen !== gen) {
+        try { detector.stop(); } catch { /* ignore */ }
+        if (this.activeLocalDetector === detector) this.activeLocalDetector = null;
+      }
     } catch (err) {
-      this.failFatally(err instanceof Error ? err.message : 'Local wake detector failed to start');
+      if (this.running && this.runGen === gen) {
+        this.failFatally(err instanceof Error ? err.message : 'Local wake detector failed to start');
+      }
     }
   }
 
@@ -332,16 +400,16 @@ export class WakeWordController {
     this.options.onStateChange('error', detail);
   }
 
-  private beginRecognition(Ctor: SpeechRecognitionCtor): void {
-    if (!this.running || this.capturing) return;
+  private beginRecognition(Ctor: SpeechRecognitionCtor, gen: number): void {
+    if (!this.running || this.capturing || this.runGen !== gen) return;
     this.detachRecognition();
     this.clearVisibilityListener();
 
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
       const onVisible = (): void => {
-        if (document.visibilityState === 'visible' && this.running && !this.capturing) {
+        if (document.visibilityState === 'visible' && this.running && !this.capturing && this.runGen === gen) {
           this.clearVisibilityListener();
-          this.beginRecognition(Ctor);
+          this.beginRecognition(Ctor, gen);
         }
       };
       this.visibilityListener = onVisible;
@@ -358,7 +426,7 @@ export class WakeWordController {
       this.options.onStateChange('armed');
 
       rec.onresult = (ev) => {
-        if (!this.running || this.capturing) return;
+        if (!this.running || this.capturing || this.runGen !== gen) return;
         this.consecutiveRestarts = 0;
         for (let i = ev.resultIndex; i < ev.results.length; i += 1) {
           const res = ev.results[i];
@@ -367,11 +435,11 @@ export class WakeWordController {
           if (match.matched) {
             if (match.remainder && res?.isFinal) {
               playWakeChime();
-              if (this.running) this.options.onTranscript(match.remainder);
+              if (this.running && this.runGen === gen) this.options.onTranscript(match.remainder);
               return;
             }
             if (res?.isFinal && !match.remainder) {
-              void this.captureVoiceCommand(Ctor, null);
+              void this.captureVoiceCommand(Ctor, null, gen);
               return;
             }
           }
@@ -379,7 +447,7 @@ export class WakeWordController {
       };
 
       rec.onerror = (ev) => {
-        if (!this.running) return;
+        if (!this.running || this.runGen !== gen) return;
         if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
           this.failFatally('Microphone permission denied');
           return;
@@ -395,9 +463,9 @@ export class WakeWordController {
       };
 
       rec.onend = () => {
-        if (!this.running || this.capturing || this.activeRecorder) return;
+        if (!this.running || this.capturing || this.activeRecorder || this.runGen !== gen) return;
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-          this.beginRecognition(Ctor);
+          this.beginRecognition(Ctor, gen);
           return;
         }
         const maxRestarts = this.options.maxConsecutiveRestarts ?? DEFAULT_MAX_CONSECUTIVE_RESTARTS;
@@ -414,23 +482,26 @@ export class WakeWordController {
         if (this.restartTimer) clearTimeout(this.restartTimer);
         this.restartTimer = setTimeout(() => {
           this.restartTimer = null;
-          if (this.running && !this.capturing && !this.activeRecorder) {
-            this.beginRecognition(Ctor);
+          if (this.running && !this.capturing && !this.activeRecorder && this.runGen === gen) {
+            this.beginRecognition(Ctor, gen);
           }
         }, delayMs);
       };
 
       rec.start();
     } catch (err) {
-      this.failFatally(err instanceof Error ? err.message : 'Wake start failed');
+      if (this.running && this.runGen === gen) {
+        this.failFatally(err instanceof Error ? err.message : 'Wake start failed');
+      }
     }
   }
 
   private async captureVoiceCommand(
     Ctor: SpeechRecognitionCtor | null,
     localDetector: LocalWakeDetectorAdapter | null,
+    gen: number,
   ): Promise<void> {
-    if (!this.running || this.capturing || !this.options.transcribeAudio) return;
+    if (!this.running || this.capturing || this.runGen !== gen || !this.options.transcribeAudio) return;
     this.capturing = true;
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
@@ -444,12 +515,13 @@ export class WakeWordController {
     this.options.onStateChange('capturing', 'Listening for command…');
 
     const resumeListening = (): void => {
+      if (this.runGen !== gen) return;
       this.capturing = false;
       if (!this.running) return;
       if (localDetector) {
-        void this.beginLocalDetector(localDetector);
+        void this.beginLocalDetector(localDetector, gen);
       } else if (Ctor) {
-        this.beginRecognition(Ctor);
+        this.beginRecognition(Ctor, gen);
       }
     };
 
@@ -458,8 +530,8 @@ export class WakeWordController {
         this.options.getUserMedia ??
         ((c: MediaStreamConstraints) => navigator.mediaDevices.getUserMedia(c));
       const stream = await getUserMedia({ audio: true });
-      if (!this.running) {
-        this.capturing = false;
+      if (!this.running || this.runGen !== gen) {
+        if (this.runGen === gen) this.capturing = false;
         for (const t of stream.getTracks()) t.stop();
         return;
       }
@@ -510,6 +582,7 @@ export class WakeWordController {
       };
 
       recorder.onerror = () => {
+        if (this.runGen !== gen) return;
         this.cleanupCapture();
         if (this.running) {
           this.options.onStateChange('error', 'Audio capture error');
@@ -520,6 +593,7 @@ export class WakeWordController {
       };
 
       recorder.onstop = () => {
+        if (this.runGen !== gen) return;
         const effectiveMime = negotiatedMime || recorder.mimeType || 'audio/webm';
         this.cleanupCapture();
         if (!this.running) {
@@ -530,8 +604,8 @@ export class WakeWordController {
         this.options.onStateChange('transcribing', 'Transcribing…');
         const reader = new FileReader();
         reader.onloadend = () => {
-          if (!this.running) {
-            this.capturing = false;
+          if (!this.running || this.runGen !== gen) {
+            if (this.runGen === gen) this.capturing = false;
             return;
           }
           const dataUrl = typeof reader.result === 'string' ? reader.result : '';
@@ -540,7 +614,7 @@ export class WakeWordController {
             void this.options
               .transcribeAudio(base64, effectiveMime)
               .then((text) => {
-                if (this.running && text.trim()) this.options.onTranscript(text.trim());
+                if (this.running && this.runGen === gen && text.trim()) this.options.onTranscript(text.trim());
               })
               .catch(() => {})
               .finally(() => {
@@ -555,6 +629,7 @@ export class WakeWordController {
 
       recorder.start();
     } catch (err) {
+      if (this.runGen !== gen) return;
       this.capturing = false;
       this.cleanupCapture();
       // Always release the Web Lock on fatal capture errors so wake-word is never permanently wedged across tabs
@@ -590,6 +665,7 @@ export class WakeWordController {
   }
 
   private teardown(emitOff: boolean): void {
+    this.runGen += 1;
     this.running = false;
     this.capturing = false;
     this.consecutiveRestarts = 0;
@@ -603,6 +679,9 @@ export class WakeWordController {
     if (this.activeLocalDetector) {
       try { this.activeLocalDetector.stop(); } catch { /* ignore */ }
       this.activeLocalDetector = null;
+    }
+    if (this.activeLockEntry) {
+      this.activeLockEntry.releasing = true;
     }
     if (this.lockRelease) {
       const release = this.lockRelease;

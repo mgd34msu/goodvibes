@@ -17,6 +17,20 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
+import {
+  CliMultiHostController,
+  formatCliHostList,
+  type CliHostsListResult,
+  type CliHostSwitchResult,
+} from './cli-hosts.ts';
+import {
+  extractPluginPanelsFromList,
+  formatPluginPanelActionResult,
+  formatPluginPanelList,
+  formatRenderedPluginPanel,
+  summarizePluginsReloadResponse,
+  type RenderedPluginPanelData,
+} from './plugin-command.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import { getAllTuiThemes, TUI_THEME_IDS, type TuiThemePalette } from './tui/themes.ts';
@@ -110,6 +124,7 @@ export interface SlashCommandContext {
   readonly projectId: string;
   readonly cwd: string;
   readonly dataDir?: string | undefined;
+  readonly sshActive?: boolean | undefined;
   readonly nextCheckpointNum: () => number;
   readonly write: (text: string) => void;
   readonly toggleAgentPane: () => boolean;
@@ -123,6 +138,9 @@ export interface SlashCommandContext {
   readonly clearScreen?: (() => void) | undefined;
   readonly pushUndoPrompt?: (prompt: string) => void;
   readonly popUndoPrompt?: () => string | undefined;
+  readonly onPluginsReloaded?: (() => Promise<void> | void) | undefined;
+  readonly listHosts?: (() => Promise<CliHostsListResult>) | undefined;
+  readonly switchHost?: ((target: string) => Promise<CliHostSwitchResult>) | undefined;
   readonly refreshStatus?: () => void;
   readonly exit: () => void;
 }
@@ -247,6 +265,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const created = await ctx.client.call<SessionRecord>('session.create', {
           projectId: ctx.projectId,
           title,
+          ...(ctx.sshActive ? { driverId: 'native' } : {}),
         });
         ctx.setSessionId(created.id);
         ctx.refreshStatus?.();
@@ -281,7 +300,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const id = args[0];
         if (!id) { ctx.write('Usage: /switch <sessionId>\n'); return; }
-        await ctx.client.loadSessionDetail(id);
+        const detail = await ctx.client.loadSessionDetail(id);
+        const targetSess = detail?.session ?? ctx.client.getState().sessions.find((s) => s.id === id);
+        if (ctx.sshActive && (!targetSess || targetSess.driverId !== 'native')) {
+          const driverLabel = targetSess ? `"${sanitizeDisplayText(targetSess.driverId)}"` : 'unknown';
+          ctx.write(`Refused switching to session ${sanitizeDisplayText(id)} (driver ${driverLabel}) while --ssh is active: only "native" driver sessions can run tools over SSH.\n`);
+          return;
+        }
         ctx.setSessionId(id);
         ctx.refreshStatus?.();
         ctx.write(`Switched to session ${sanitizeDisplayText(id)}.\n`);
@@ -311,6 +336,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const fresh = await ctx.client.call<SessionRecord>('session.create', {
             projectId: ctx.projectId,
             title: 'New terminal chat',
+            ...(ctx.sshActive ? { driverId: 'native' } : {}),
           });
           ctx.setSessionId(fresh.id);
           ctx.refreshStatus?.();
@@ -349,6 +375,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const compacted = await ctx.client.call<SessionRecord>('session.create', {
           projectId: ctx.projectId,
           title: `Compacted (${msgs.length} msgs)`,
+          ...(ctx.sshActive ? { driverId: 'native' } : {}),
         });
         ctx.setSessionId(compacted.id);
         ctx.refreshStatus?.();
@@ -564,6 +591,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const fresh = await ctx.client.call<SessionRecord>('session.create', {
           projectId: ctx.projectId,
           title: 'New terminal chat',
+          ...(ctx.sshActive ? { driverId: 'native' } : {}),
         });
         ctx.setSessionId(fresh.id);
         if (ctx.clearScreen) {
@@ -584,10 +612,17 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const sub = args[0] ?? 'show';
         if (sub === 'goto' && args[1]) {
-          await ctx.client.loadSessionDetail(args[1]);
-          ctx.setSessionId(args[1]);
+          const targetId = args[1];
+          const detail = await ctx.client.loadSessionDetail(targetId);
+          const targetSess = detail?.session ?? ctx.client.getState().sessions.find((s) => s.id === targetId);
+          if (ctx.sshActive && (!targetSess || targetSess.driverId !== 'native')) {
+            const drv = targetSess?.driverId ?? 'unknown';
+            ctx.write(`Refused switching to session ${sanitizeDisplayText(targetId)} (driver "${sanitizeDisplayText(drv)}") while --ssh is active: only "native" driver sessions can run tools over SSH.\n`);
+            return;
+          }
+          ctx.setSessionId(targetId);
           ctx.refreshStatus?.();
-          ctx.write(`Switched to branch session ${sanitizeDisplayText(args[1])}.\n`);
+          ctx.write(`Switched to branch session ${sanitizeDisplayText(targetId)}.\n`);
           return;
         }
         if (sub === 'label' && args.length >= 2) {
@@ -641,6 +676,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'Spawn a parallel subagent task in Fleet',
       usage: '/delegate <title> :: <prompt>',
       async run(args, ctx) {
+        if (ctx.sshActive) {
+          ctx.write('Refused /delegate while --ssh is active: local subagent delegation and worktrees are disabled to preserve SSH remote-only execution isolation.\n');
+          return;
+        }
         const raw = args.join(' ');
         const sepIdx = raw.indexOf('::');
         const title = sepIdx >= 0 ? raw.slice(0, sepIdx).trim() : '';
@@ -710,6 +749,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         if (!DRIVER_IDS.includes(next)) {
           ctx.write(`Usage: /driver <${DRIVER_IDS.join('|')}>\n`);
+          return;
+        }
+        if (ctx.sshActive && next !== 'native') {
+          ctx.write(`Refused switching to driver "${next}" while --ssh is active: only the "native" driver supports remote SSH tool execution.\n`);
           return;
         }
         await ctx.client.call('session.update', { sessionId: ctx.sessionId, driverId: next });
@@ -830,13 +873,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const res = await ctx.client.call<{ level: string; spec: { label: string }; permissionMode: PermissionMode }>('autonomy.set', { level });
+        const appliedLevel = parseAutonomyLevel(res.level) ?? level;
         if (ctx.onAutonomyChanged) {
-          await ctx.onAutonomyChanged(level, res.permissionMode);
+          await ctx.onAutonomyChanged(appliedLevel, res.permissionMode);
         } else {
           await ctx.onModeChanged?.(res.permissionMode);
         }
         ctx.refreshStatus?.();
-        ctx.write(`Autonomy set to ${res.spec.label} (${res.level}).\n`);
+        ctx.write(`Autonomy set to ${res.spec.label} (${appliedLevel}).\n`);
       },
     }),
     defineCommand({
@@ -859,10 +903,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`Usage: /mode <${PERMISSION_MODES.join('|')}>\n`);
           return;
         }
-        await ctx.client.call('permissions.setMode', { mode });
-        await ctx.onModeChanged?.(mode);
+        const modeRes = await ctx.client.call<{ mode?: PermissionMode } | null>('permissions.setMode', { mode });
+        const appliedMode = modeRes?.mode ?? mode;
+        await ctx.onModeChanged?.(appliedMode);
         ctx.refreshStatus?.();
-        ctx.write(`Permission mode set to "${mode}".\n`);
+        ctx.write(`Permission mode set to "${appliedMode}".\n`);
       },
     }),
     defineCommand({
@@ -1199,6 +1244,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (args[0] === 'set' && args[1] && args[2] !== undefined) {
           let val: unknown = args.slice(2).join(' ');
           try { val = JSON.parse(String(val)); } catch { /* string */ }
+          if (ctx.sshActive && args[1] === 'drivers.default' && val !== 'native') {
+            ctx.write(`Refused setting "drivers.default" to "${sanitizeDisplayText(String(val))}" while --ssh is active: only "native" driver can execute tools over SSH.\n`);
+            return;
+          }
           await ctx.client.call('settings.set', { key: args[1], value: val });
           ctx.write(`Updated setting "${sanitizeDisplayText(args[1])}".\n`);
           return;
@@ -1284,7 +1333,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'discover', 'read'] : []),
       async run(args, ctx) {
         if (args[0] === 'discover') {
-          const res = await callWithAutoEnable<{ skills: Array<{ id: string; name: string }> }>(ctx, 'mod-skills', 'skills.discover', { rootDir: ctx.cwd });
+          const res = await callWithAutoEnable<{ skills: Array<{ id: string; name: string }> }>(ctx, 'mod-skills', 'skills.discover', { projectRoot: ctx.cwd });
           ctx.write(`Discovered ${res.skills.length} skill(s).\n`);
           return;
         }
@@ -1330,9 +1379,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('hooks');
           return;
         }
-        const res = await callWithAutoEnable<{ hooks: Array<{ id: string; stage: string; toolPattern: string; action: string }> }>(ctx, 'mod-hooks', 'hooks.list', {});
-        if (res.hooks.length === 0) { ctx.write('No lifecycle hooks registered.\n'); return; }
-        for (const h of res.hooks) ctx.write(`  ${sanitizeDisplayText(h.id)}  [${sanitizeDisplayText(h.stage)}] ${sanitizeDisplayText(h.toolPattern)} -> ${sanitizeDisplayText(h.action)}\n`);
+        const res = await callWithAutoEnable<{
+          rules?: Array<{ id: string; stage: string; toolPattern: string; action: string }>;
+          hooks?: Array<{ id: string; stage: string; toolPattern: string; action: string }>;
+        }>(ctx, 'mod-hooks', 'hooks.list', {});
+        const rules = res.rules ?? res.hooks ?? [];
+        if (rules.length === 0) { ctx.write('No lifecycle hooks registered.\n'); return; }
+        for (const h of rules) ctx.write(`  ${sanitizeDisplayText(h.id)}  [${sanitizeDisplayText(h.stage)}] ${sanitizeDisplayText(h.toolPattern)} -> ${sanitizeDisplayText(h.action)}\n`);
       },
     }),
     defineCommand({
@@ -1581,8 +1634,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (lower === 'github-copilot') {
-          const flow = await ctx.client.call<{ userCode: string; verificationUri: string; expiresInSec: number }>('auth.deviceFlow.start', { provider: 'github-copilot' });
-          ctx.write(`Open ${sanitizeDisplayText(flow.verificationUri)} and enter code: ${sanitizeDisplayText(flow.userCode)} (expires in ${flow.expiresInSec}s)\n`);
+          const flow = await ctx.client.call<{ flowId?: string; userCode?: string; verificationUri?: string; expiresInSec?: number }>('auth.subscription.start', { provider: 'github-copilot' });
+          const flowSuffix = flow.flowId ? ` (flow ${sanitizeDisplayText(flow.flowId)})` : '';
+          ctx.write(`Open ${sanitizeDisplayText(flow.verificationUri ?? '')} and enter code: ${sanitizeDisplayText(flow.userCode ?? '')} (expires in ${flow.expiresInSec ?? 900}s)${flowSuffix}\n`);
           return;
         }
         if (lower === 'openai-codex' || lower === 'codex' || lower === 'chatgpt') {
@@ -1595,14 +1649,33 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     }),
     defineCommand({
       name: 'reload',
-      category: 'system',
-      summary: 'Reload live daemon snapshot, settings, and active module state',
+      category: 'session',
+      summary: 'Hot-reload plugins and refresh live daemon, tool, and session state',
       usage: '/reload',
       async run(_args, ctx) {
+        let pluginSummary = '';
+        try {
+          const res = await ctx.client.call<Record<string, unknown>>('plugins.reload', {});
+          const parsed = summarizePluginsReloadResponse(res);
+          const detailParts: string[] = [];
+          if (parsed.failedCount > 0) detailParts.push(`${parsed.failedCount} failed`);
+          if (parsed.quarantinedCount > 0) detailParts.push(`${parsed.quarantinedCount} quarantined`);
+          const statusExtras = detailParts.length > 0 ? `, ${detailParts.join(', ')}` : '';
+          const detail = parsed.detail ? ` (${parsed.detail})` : '';
+          pluginSummary = parsed.count !== undefined
+            ? `plugins: ${parsed.count} reloaded${statusExtras}${detail}; `
+            : `plugins reloaded${detail}; `;
+        } catch (err) {
+          const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+          if (!msg.includes('unknown rpc') && !msg.includes('unknown method') && !msg.includes('method not found')) {
+            throw err;
+          }
+        }
         const snap = await ctx.client.call<{ cursor?: number; sessions?: unknown[]; permissionMode?: string }>('shell.snapshot', {});
         await ctx.client.loadSessionDetail(ctx.sessionId).catch(() => {});
+        await ctx.onPluginsReloaded?.();
         ctx.refreshStatus?.();
-        ctx.write(`Reloaded live daemon state (cursor ${snap.cursor ?? 0}, ${snap.sessions?.length ?? 0} sessions, mode ${snap.permissionMode ?? ctx.client.getState().permissionMode}).\n`);
+        ctx.write(`Reloaded live daemon state (${pluginSummary}cursor ${snap.cursor ?? 0}, ${snap.sessions?.length ?? 0} sessions, mode ${snap.permissionMode ?? ctx.client.getState().permissionMode}).\n`);
       },
     }),
     defineCommand({
@@ -1686,6 +1759,131 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         ctx.write('Bookmarks are stored in ~/.goodvibes/v4/bookmarks.json.\n');
+      },
+    }),
+    defineCommand({
+      name: 'panels',
+      aliases: ['panel'],
+      category: 'modules',
+      summary: 'List, render, or invoke actions on registered plugin UI panels',
+      usage: '/panels [panelId] [actionId]',
+      async run(args, ctx) {
+        const panelId = args[0]?.trim();
+        const actionId = args[1]?.trim();
+        const rawCols = typeof process.stdout.columns === 'number' && Number.isFinite(process.stdout.columns)
+          ? process.stdout.columns
+          : 80;
+        const rawRows = typeof process.stdout.rows === 'number' && Number.isFinite(process.stdout.rows)
+          ? process.stdout.rows
+          : 24;
+        const width = Math.max(40, Math.min(200, Math.floor(rawCols)));
+        const height = Math.max(10, Math.min(80, Math.floor(rawRows)));
+
+        if (!panelId) {
+          const res = await ctx.client.call<Record<string, unknown>>('plugins.list', {});
+          const panels = extractPluginPanelsFromList(res);
+          ctx.write(formatPluginPanelList(panels, '/panels'));
+          return;
+        }
+
+        if (!actionId) {
+          const rendered = await ctx.client.call<RenderedPluginPanelData>('plugins.renderPanel', {
+            panelId,
+            width,
+            height,
+          });
+          ctx.write(formatRenderedPluginPanel(rendered, '/panels'));
+          return;
+        }
+
+        const extraPayloadRaw = args.slice(2).join(' ').trim();
+        let payload: unknown;
+        if (extraPayloadRaw) {
+          try {
+            payload = JSON.parse(extraPayloadRaw);
+          } catch {
+            payload = extraPayloadRaw;
+          }
+        }
+        const invoked = await ctx.client.call<Record<string, unknown>>('plugins.invokePanelAction', {
+          panelId,
+          actionId,
+          ...(payload !== undefined ? { payload } : {}),
+        });
+        ctx.write(formatPluginPanelActionResult(panelId, actionId, invoked));
+        try {
+          const updated = await ctx.client.call<RenderedPluginPanelData>('plugins.renderPanel', {
+            panelId,
+            width,
+            height,
+          });
+          ctx.write(formatRenderedPluginPanel(updated, '/panels'));
+        } catch {
+          // Panel may have been unregistered after invoking the action
+        }
+      },
+    }),
+    defineCommand({
+      name: 'hosts',
+      aliases: ['host'],
+      category: 'fleet',
+      summary: 'List discovered cluster daemon hosts or switch the active daemon host',
+      usage: '/hosts [nodeId|url]',
+      async run(args, ctx) {
+        const target = args.join(' ').trim();
+        if (!target) {
+          if (ctx.listHosts) {
+            const listRes = await ctx.listHosts();
+            ctx.write(formatCliHostList(listRes));
+            return;
+          }
+          const initialUrl = ctx.client.getActiveRoute()?.url ?? 'ws://127.0.0.1:4878/ws';
+          const fallbackCtrl = new CliMultiHostController({
+            client: ctx.client,
+            initialWsUrl: initialUrl,
+            token: ctx.client.getAuthToken(),
+          });
+          try {
+            const listRes = await fallbackCtrl.refreshFromClusterRoutes();
+            ctx.write(formatCliHostList(listRes));
+          } finally {
+            fallbackCtrl.dispose();
+          }
+          return;
+        }
+
+        if (ctx.sshActive) {
+          ctx.write('Refused switching hosts via /hosts while --ssh is active: remote-only SSH tool overrides are bound to the local isolated daemon.\n');
+          return;
+        }
+
+        if (ctx.switchHost) {
+          const switched = await ctx.switchHost(target);
+          const sessionSuffix = switched.switchedSessionId
+            ? ` · session=${sanitizeDisplayText(switched.switchedSessionId)}`
+            : '';
+          ctx.write(
+            `Switched active host from "${sanitizeDisplayText(switched.previousHostId)}" to "${sanitizeDisplayText(switched.host.id)}" (${sanitizeDisplayText(switched.host.url)}, tier=${switched.host.routeTier}, conn=${sanitizeDisplayText(switched.host.connection)}${sessionSuffix}).\n`,
+          );
+          ctx.refreshStatus?.();
+          return;
+        }
+
+        const initialUrl = ctx.client.getActiveRoute()?.url ?? 'ws://127.0.0.1:4878/ws';
+        const fallbackCtrl = new CliMultiHostController({
+          client: ctx.client,
+          initialWsUrl: initialUrl,
+          token: ctx.client.getAuthToken(),
+        });
+        try {
+          const switched = await fallbackCtrl.switchHost(target);
+          ctx.write(
+            `Switched active host from "${sanitizeDisplayText(switched.previousHostId)}" to "${sanitizeDisplayText(switched.host.id)}" (${sanitizeDisplayText(switched.host.url)}, tier=${switched.host.routeTier}, conn=${sanitizeDisplayText(switched.host.connection)}).\n`,
+          );
+          ctx.refreshStatus?.();
+        } finally {
+          fallbackCtrl.dispose();
+        }
       },
     }),
     defineCommand({

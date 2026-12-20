@@ -3,7 +3,19 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { z } from 'zod';
 import { defineModule, PermissionModeSchema, type GoodVibesModule, type PermissionMode } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
-import { assertSafeServiceBaseUrl, assertSafeServiceBaseUrlResolved, readBoundedJsonStrict } from '@goodvibes/sandbox';
+import {
+  assertSafeServiceBaseUrl,
+  pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict,
+  resolveSafeServiceDestination,
+  type DnsLookupFn,
+} from '@goodvibes/sandbox';
+
+export const MAX_ACTIVE_PEER_LINKS = 256;
+export const MAX_TOTAL_PEER_LINKS = 1_000;
+const MAX_PEER_LABEL_LENGTH = 128;
+const MAX_PEER_URL_LENGTH = 2048;
+const MAX_PEER_ORIGIN_LENGTH = 256;
 
 export interface PeerLinkRecord {
   readonly id: string;
@@ -14,6 +26,7 @@ export interface PeerLinkRecord {
   readonly enabled: boolean;
   readonly createdAt: number;
   readonly revokedAt?: number | undefined;
+  readonly allowInsecureHttp?: boolean | undefined;
 }
 
 const MODE_RANK: Record<PermissionMode, number> = {
@@ -36,8 +49,57 @@ function sha256Hex(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-function validatePeerUrl(raw: string): string {
-  return assertSafeServiceBaseUrl(raw, 'peer link URL');
+function isLoopbackHost(rawHost: string): boolean {
+  const bare = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (bare === 'localhost' || bare === '::1' || bare === '0:0:0:0:0:0:0:1') return true;
+  if (/^127\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/.test(bare)) {
+    return true;
+  }
+  if (/^::ffff:127\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/.test(bare)) {
+    return true;
+  }
+  return false;
+}
+
+function validatePeerUrl(raw: string, options?: { readonly allowInsecureHttp?: boolean | undefined }): string {
+  const trimmed = raw.trim();
+  if (trimmed.length > MAX_PEER_URL_LENGTH) {
+    throw new Error(`Peer link URL exceeds maximum length of ${MAX_PEER_URL_LENGTH} characters`);
+  }
+  const normalized = assertSafeServiceBaseUrl(trimmed, 'peer link URL');
+  const parsed = new URL(normalized);
+  if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname) && !options?.allowInsecureHttp) {
+    throw new Error(
+      `Remote peer links must use https:// (got http:// for "${parsed.hostname}"). Pass allowInsecureHttp: true to explicitly opt in to plaintext HTTP.`,
+    );
+  }
+  return normalized;
+}
+
+interface PeerLinkRow {
+  id: string;
+  label: string;
+  url: string;
+  link_origin: string;
+  mode_ceiling: string;
+  enabled: number;
+  created_at: number;
+  revoked_at: number | null;
+  allow_insecure_http: number;
+}
+
+function mapPeerLinkRow(r: PeerLinkRow): PeerLinkRecord {
+  return {
+    id: r.id,
+    label: r.label,
+    url: r.url,
+    linkOrigin: r.link_origin,
+    modeCeiling: r.mode_ceiling as PermissionMode,
+    enabled: r.enabled === 1,
+    createdAt: r.created_at,
+    ...(r.revoked_at !== null ? { revokedAt: r.revoked_at } : {}),
+    ...(r.allow_insecure_http === 1 ? { allowInsecureHttp: true } : {}),
+  };
 }
 
 export class PeerLinkStore {
@@ -52,9 +114,36 @@ export class PeerLinkStore {
         token_hash TEXT NOT NULL,
         enabled INTEGER NOT NULL DEFAULT 1,
         created_at INTEGER NOT NULL,
-        revoked_at INTEGER
+        revoked_at INTEGER,
+        allow_insecure_http INTEGER NOT NULL DEFAULT 0
       );
     `);
+    const cols = this.db.query<{ name: string }, []>('PRAGMA table_info(mod_peer_links)').all();
+    if (!cols.some((c) => c.name === 'allow_insecure_http')) {
+      this.db.exec('ALTER TABLE mod_peer_links ADD COLUMN allow_insecure_http INTEGER NOT NULL DEFAULT 0;');
+    }
+    this.db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_mod_peer_links_token_hash
+        ON mod_peer_links(token_hash);
+      CREATE INDEX IF NOT EXISTS idx_mod_peer_links_active_created
+        ON mod_peer_links(enabled, revoked_at, created_at DESC);
+    `);
+  }
+
+  private pruneExcessRevokedRows(): void {
+    const totalRow = this.db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM mod_peer_links').get();
+    const total = totalRow?.count ?? 0;
+    if (total < MAX_TOTAL_PEER_LINKS) return;
+    const toRemove = total - MAX_TOTAL_PEER_LINKS + 1;
+    this.db.query(`
+      DELETE FROM mod_peer_links
+      WHERE id IN (
+        SELECT id FROM mod_peer_links
+        WHERE enabled = 0 OR revoked_at IS NOT NULL
+        ORDER BY COALESCE(revoked_at, created_at) ASC, created_at ASC
+        LIMIT ?
+      )
+    `).run(toRemove);
   }
 
   createLink(input: {
@@ -63,51 +152,74 @@ export class PeerLinkStore {
     readonly linkOrigin: string;
     readonly requestedCeiling: PermissionMode;
     readonly hostCeiling: PermissionMode;
+    readonly allowInsecureHttp?: boolean | undefined;
   }): { readonly link: PeerLinkRecord; readonly bearerToken: string } {
-    const id = `peer_${randomUUID().slice(0, 10)}`;
     const label = redactLocalText(input.label.trim());
     if (!label) throw new Error('Peer link label cannot be empty');
-    const url = validatePeerUrl(input.url);
+    if (label.length > MAX_PEER_LABEL_LENGTH) {
+      throw new Error(`Peer link label exceeds maximum length of ${MAX_PEER_LABEL_LENGTH} characters`);
+    }
+    const allowInsecureHttp = input.allowInsecureHttp === true;
+    const url = validatePeerUrl(input.url, { allowInsecureHttp });
     const linkOrigin = redactLocalText(input.linkOrigin.trim());
     if (!linkOrigin) throw new Error('linkOrigin cannot be empty');
+    if (linkOrigin.length > MAX_PEER_ORIGIN_LENGTH) {
+      throw new Error(`linkOrigin exceeds maximum length of ${MAX_PEER_ORIGIN_LENGTH} characters`);
+    }
     const modeCeiling = intersectModeCeiling(input.hostCeiling, input.requestedCeiling);
+
+    const activeRow = this.db.query<{ count: number }, []>(
+      'SELECT COUNT(*) AS count FROM mod_peer_links WHERE enabled = 1 AND revoked_at IS NULL',
+    ).get();
+    if ((activeRow?.count ?? 0) >= MAX_ACTIVE_PEER_LINKS) {
+      throw new Error(`Maximum active peer links (${MAX_ACTIVE_PEER_LINKS}) reached; revoke an unused link first.`);
+    }
+    this.pruneExcessRevokedRows();
+    const totalAfterPrune = this.db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM mod_peer_links').get()?.count ?? 0;
+    if (totalAfterPrune >= MAX_TOTAL_PEER_LINKS) {
+      throw new Error(`Maximum stored peer links (${MAX_TOTAL_PEER_LINKS}) reached.`);
+    }
+
+    const id = `peer_${randomUUID().slice(0, 10)}`;
     const bearerToken = `gvpeer_${randomBytes(24).toString('base64url')}`;
     const tokenHash = sha256Hex(bearerToken);
     const createdAt = Date.now();
     this.db.query(`
-      INSERT INTO mod_peer_links (id, label, url, link_origin, mode_ceiling, token_hash, enabled, created_at, revoked_at)
-      VALUES (?, ?, ?, ?, ?, ?, 1, ?, NULL)
-    `).run(id, label, url, linkOrigin, modeCeiling, tokenHash, createdAt);
+      INSERT INTO mod_peer_links (id, label, url, link_origin, mode_ceiling, token_hash, enabled, created_at, revoked_at, allow_insecure_http)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?, NULL, ?)
+    `).run(id, label, url, linkOrigin, modeCeiling, tokenHash, createdAt, allowInsecureHttp ? 1 : 0);
     return {
-      link: { id, label, url, linkOrigin, modeCeiling, enabled: true, createdAt },
+      link: {
+        id,
+        label,
+        url,
+        linkOrigin,
+        modeCeiling,
+        enabled: true,
+        createdAt,
+        ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
+      },
       bearerToken,
     };
   }
 
-  listLinks(limit = 200): PeerLinkRecord[] {
+  listLinks(
+    limit = 200,
+    options?: { readonly includeRevoked?: boolean | undefined },
+  ): PeerLinkRecord[] {
     const clamped = Math.max(1, Math.min(500, Math.floor(Number.isFinite(limit) ? limit : 200)));
-    return this.db.query<
-      {
-        id: string;
-        label: string;
-        url: string;
-        link_origin: string;
-        mode_ceiling: string;
-        enabled: number;
-        created_at: number;
-        revoked_at: number | null;
-      },
-      [number]
-    >('SELECT id, label, url, link_origin, mode_ceiling, enabled, created_at, revoked_at FROM mod_peer_links ORDER BY created_at DESC LIMIT ?').all(clamped).map((r) => ({
-      id: r.id,
-      label: r.label,
-      url: r.url,
-      linkOrigin: r.link_origin,
-      modeCeiling: r.mode_ceiling as PermissionMode,
-      enabled: r.enabled === 1,
-      createdAt: r.created_at,
-      ...(r.revoked_at !== null ? { revokedAt: r.revoked_at } : {}),
-    }));
+    const includeRevoked = options?.includeRevoked !== false;
+    const sql = includeRevoked
+      ? `SELECT id, label, url, link_origin, mode_ceiling, enabled, created_at, revoked_at, allow_insecure_http
+         FROM mod_peer_links
+         ORDER BY (CASE WHEN enabled = 1 AND revoked_at IS NULL THEN 0 ELSE 1 END) ASC, created_at DESC
+         LIMIT ?`
+      : `SELECT id, label, url, link_origin, mode_ceiling, enabled, created_at, revoked_at, allow_insecure_http
+         FROM mod_peer_links
+         WHERE enabled = 1 AND revoked_at IS NULL
+         ORDER BY created_at DESC
+         LIMIT ?`;
+    return this.db.query<PeerLinkRow, [number]>(sql).all(clamped).map(mapPeerLinkRow);
   }
 
   verifyToken(
@@ -135,23 +247,33 @@ export class PeerLinkStore {
   ): { readonly valid: boolean; readonly linkId?: string | undefined; readonly effectiveCeiling?: PermissionMode | undefined; readonly linkOrigin?: string | undefined } {
     const trimmed = presentedToken.trim();
     if (!trimmed.startsWith('gvpeer_')) return { valid: false };
-    const presentedHash = Buffer.from(sha256Hex(trimmed), 'utf8');
-    const rows = this.db.query<
+    const presentedHashHex = sha256Hex(trimmed);
+    const r = this.db.query<
       { id: string; token_hash: string; mode_ceiling: string; link_origin: string },
-      []
-    >('SELECT id, token_hash, mode_ceiling, link_origin FROM mod_peer_links WHERE enabled = 1 AND revoked_at IS NULL').all();
-    for (const r of rows) {
-      const storedHash = Buffer.from(r.token_hash, 'utf8');
-      if (presentedHash.length === storedHash.length && timingSafeEqual(presentedHash, storedHash)) {
-        return {
-          valid: true,
-          linkId: r.id,
-          effectiveCeiling: intersectModeCeiling(currentHostCeiling, r.mode_ceiling as PermissionMode),
-          linkOrigin: r.link_origin,
-        };
-      }
+      [string]
+    >(
+      'SELECT id, token_hash, mode_ceiling, link_origin FROM mod_peer_links WHERE token_hash = ? AND enabled = 1 AND revoked_at IS NULL LIMIT 1',
+    ).get(presentedHashHex);
+    if (!r) return { valid: false };
+    const presentedHash = Buffer.from(presentedHashHex, 'utf8');
+    const storedHash = Buffer.from(r.token_hash, 'utf8');
+    if (presentedHash.length !== storedHash.length || !timingSafeEqual(presentedHash, storedHash)) {
+      return { valid: false };
     }
-    return { valid: false };
+    return {
+      valid: true,
+      linkId: r.id,
+      effectiveCeiling: intersectModeCeiling(currentHostCeiling, r.mode_ceiling as PermissionMode),
+      linkOrigin: r.link_origin,
+    };
+  }
+
+  getLinkById(linkId: string): PeerLinkRecord | null {
+    const r = this.db.query<PeerLinkRow, [string]>(
+      'SELECT id, label, url, link_origin, mode_ceiling, enabled, created_at, revoked_at, allow_insecure_http FROM mod_peer_links WHERE id = ?',
+    ).get(linkId);
+    if (!r) return null;
+    return mapPeerLinkRow(r);
   }
 
   /** Forward a JSON-RPC call to an active peer daemon link over HTTP `/api/rpc`. */
@@ -161,26 +283,59 @@ export class PeerLinkStore {
     readonly params?: unknown;
     readonly bearerToken: string;
     readonly fetchImpl?: typeof fetch | undefined;
+    readonly dnsLookupFn?: DnsLookupFn | undefined;
+    readonly allowInsecureHttp?: boolean | undefined;
   }): Promise<unknown> {
-    const link = this.listLinks(500).find((l) => l.id === input.linkId);
+    const link = this.getLinkById(input.linkId);
     if (!link || !link.enabled || link.revokedAt !== undefined) {
       throw new Error(`Active peer link not found: ${input.linkId}`);
     }
+    const allowInsecureHttp = link.allowInsecureHttp === true || input.allowInsecureHttp === true;
+    const validatedUrl = validatePeerUrl(link.url, { allowInsecureHttp });
     const fetchImpl = input.fetchImpl ?? fetch;
-    const base = await assertSafeServiceBaseUrlResolved(link.url, 'peer link URL', {
-      ...(fetchImpl !== fetch ? { dnsLookupFn: async () => [] } : {}),
+    const usePinnedTransport = fetchImpl === fetch;
+    const dest = await resolveSafeServiceDestination(validatedUrl, 'peer link URL', {
+      ...(input.dnsLookupFn
+        ? { dnsLookupFn: input.dnsLookupFn }
+        : !usePinnedTransport
+          ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
+          : {}),
     });
-    const resp = await fetchImpl(`${base}/api/rpc`, {
-      method: 'POST',
-      redirect: 'error',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${input.bearerToken}`,
-      },
-      signal: AbortSignal.timeout(20_000),
-      body: JSON.stringify({ method: input.method, params: input.params ?? {} }),
-    });
-    if (!resp.ok) throw new Error(`Peer RPC "${input.method}" failed: HTTP ${resp.status}`);
+    if (dest.url.protocol === 'http:' && !allowInsecureHttp) {
+      for (const addr of dest.addresses) {
+        if (!isLoopbackHost(addr)) {
+          throw new Error(
+            `Blocked plaintext http:// peer link "${dest.url.hostname}" resolving to non-loopback address "${addr}"`,
+          );
+        }
+      }
+    }
+    const basePath = dest.url.pathname.replace(/\/$/, '');
+    const rpcUrl = new URL(`${dest.url.origin}${basePath}/api/rpc`);
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      authorization: `Bearer ${input.bearerToken}`,
+    };
+    const body = JSON.stringify({ method: input.method, params: input.params ?? {} });
+    const signal = AbortSignal.timeout(20_000);
+    const resp = usePinnedTransport && dest.addresses.length > 0
+      ? await pinnedHttpRequestAnyAddress(rpcUrl, dest.addresses, {
+          method: 'POST',
+          headers,
+          body,
+          signal,
+        })
+      : await fetchImpl(rpcUrl.toString(), {
+          method: 'POST',
+          redirect: 'error',
+          headers,
+          signal,
+          body,
+        });
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`Peer RPC "${input.method}" failed: HTTP ${resp.status}`);
+    }
     return readBoundedJsonStrict(resp, 1024 * 1024, 'Peer RPC response');
   }
 
@@ -214,13 +369,14 @@ export function createPeerLinksModule(
       onStoreReady?.(getStore());
       ctx.registerRpc({
         method: 'peers.rpc',
-        riskClass: 'network',
+        riskClass: 'admin',
         description: 'Forward a JSON-RPC request to an active linked peer daemon',
         inputSchema: z.object({
-          linkId: z.string().min(1),
-          method: z.string().min(1),
+          linkId: z.string().min(1).max(128),
+          method: z.string().min(1).max(128),
           params: z.unknown().optional(),
           bearerToken: z.string().min(1),
+          allowInsecureHttp: z.boolean().optional(),
         }),
         handler: async (p) => getStore().forwardRpc(p),
       });
@@ -229,11 +385,12 @@ export function createPeerLinksModule(
         riskClass: 'admin',
         description: 'Create a peer link with hashed bearer token and narrowed permission ceiling',
         inputSchema: z.object({
-          label: z.string().trim().min(1),
-          url: z.string().min(1),
-          linkOrigin: z.string().trim().min(1),
+          label: z.string().trim().min(1).max(MAX_PEER_LABEL_LENGTH),
+          url: z.string().min(1).max(MAX_PEER_URL_LENGTH),
+          linkOrigin: z.string().trim().min(1).max(MAX_PEER_ORIGIN_LENGTH),
           requestedCeiling: PermissionModeSchema,
           hostCeiling: PermissionModeSchema.optional(),
+          allowInsecureHttp: z.boolean().optional(),
         }),
         handler: async (p) => {
           const liveHostCeiling = getHostCeiling();
@@ -246,22 +403,28 @@ export function createPeerLinksModule(
             linkOrigin: p.linkOrigin,
             requestedCeiling: p.requestedCeiling,
             hostCeiling: effectiveHostCeiling,
+            ...(p.allowInsecureHttp !== undefined ? { allowInsecureHttp: p.allowInsecureHttp } : {}),
           });
         },
       });
       ctx.registerRpc({
         method: 'peers.listLinks',
-        riskClass: 'read',
+        riskClass: 'admin',
         description: 'List peer daemon links (never returns bearer tokens or hashes)',
-        inputSchema: z.object({}).optional(),
-        handler: async () => ({ links: getStore().listLinks() }),
+        inputSchema: z.object({
+          limit: z.number().int().min(1).max(500).optional(),
+          includeRevoked: z.boolean().optional(),
+        }).optional(),
+        handler: async (p) => ({
+          links: getStore().listLinks(p?.limit, p?.includeRevoked !== undefined ? { includeRevoked: p.includeRevoked } : undefined),
+        }),
       });
       ctx.registerRpc({
         method: 'peers.verifyToken',
-        riskClass: 'read',
+        riskClass: 'admin',
         description: 'Verify a presented peer bearer token in constant time',
         inputSchema: z.object({
-          linkId: z.string().min(1),
+          linkId: z.string().min(1).max(128),
           presentedToken: z.string().min(1),
           currentHostCeiling: PermissionModeSchema.optional(),
         }),
@@ -277,7 +440,7 @@ export function createPeerLinksModule(
         method: 'peers.revokeLink',
         riskClass: 'admin',
         description: 'Revoke a peer daemon link',
-        inputSchema: z.object({ linkId: z.string().min(1) }),
+        inputSchema: z.object({ linkId: z.string().min(1).max(128) }),
         handler: async (p) => {
           const revoked = getStore().revokeLink(p.linkId);
           if (revoked) onLinkRevoked?.(p.linkId);

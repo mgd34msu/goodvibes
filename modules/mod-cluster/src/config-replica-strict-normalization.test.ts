@@ -928,6 +928,7 @@ describe('Fail-closed config replica & sibling strict normalization', () => {
         extra: 'smuggled-inner',
       }),
       CONFIG_SECRET_SEAL_CONTEXT,
+      'node-a:OPENAI_CUSTOM_SYNTHETIC:1',
     );
     expect(() =>
       openReplicatedSecretForMember({

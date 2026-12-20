@@ -10,9 +10,565 @@ import {
   Terminal,
   Trash2,
 } from 'lucide-react';
-import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import {
+  inferRouteKindFromUrl,
+  type ClientRuntimeState,
+  type EnvironmentPoolRecord,
+  type GoodVibesClient,
+  type RouteKind,
+} from '@goodvibes/client-runtime';
 import { PERMISSION_MODES, type PermissionMode } from '@goodvibes/contracts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
+import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
+
+export interface ClusterNodeRouteEntry {
+  readonly id: string;
+  readonly nodeId: string;
+  readonly label: string;
+  readonly url: string;
+  readonly kind: RouteKind;
+  readonly online: boolean;
+  readonly draining: boolean;
+  readonly awake?: boolean | undefined;
+  readonly powerState?: string | undefined;
+  readonly loadScore?: number | undefined;
+  readonly relayPayload?: string | undefined;
+  readonly rendezvousId?: string | undefined;
+  readonly daemonStaticPub?: string | undefined;
+  readonly relayCode?: string | undefined;
+}
+
+export interface ClusterPowerSummary {
+  readonly active?: boolean | undefined;
+  readonly powerSource?: string | undefined;
+  readonly lowPower?: boolean | undefined;
+  readonly blockedByBattery?: boolean | undefined;
+  readonly keepAwakeState?: string | undefined;
+  readonly keepAwakeHeld?: boolean | undefined;
+  readonly backend?: string | undefined;
+  readonly label: string;
+}
+
+export interface ClusterRoutesFetchResult {
+  readonly available: boolean;
+  readonly source: 'cluster.routes' | 'cluster.listNodes' | 'disabled';
+  readonly routes: readonly ClusterNodeRouteEntry[];
+  readonly power?: ClusterPowerSummary | undefined;
+}
+
+function parseTopLevelPowerStatus(raw: unknown): ClusterPowerSummary | undefined {
+  if (!raw) return undefined;
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    return { powerSource: raw.trim().toLowerCase(), label: raw.trim() };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const active = typeof obj['active'] === 'boolean' ? obj['active'] : undefined;
+  const powerSource = typeof obj['powerSource'] === 'string' && obj['powerSource'].trim()
+    ? obj['powerSource'].trim().toLowerCase()
+    : undefined;
+  const blockedByBattery = obj['blockedByBattery'] === true;
+  const lowPower = obj['lowPower'] === true || obj['lowPowerMode'] === true || blockedByBattery;
+  const backend = typeof obj['backend'] === 'string' && obj['backend'].trim() ? obj['backend'].trim() : undefined;
+  const keepAwakeRec = obj['keepAwake'] && typeof obj['keepAwake'] === 'object' && !Array.isArray(obj['keepAwake'])
+    ? (obj['keepAwake'] as Record<string, unknown>)
+    : undefined;
+  const keepAwakeHeld = typeof keepAwakeRec?.['held'] === 'boolean'
+    ? keepAwakeRec['held']
+    : active;
+  const keepAwakeState = typeof keepAwakeRec?.['state'] === 'string' && keepAwakeRec['state'].trim()
+    ? keepAwakeRec['state'].trim().toLowerCase()
+    : keepAwakeHeld === true
+      ? 'held'
+      : undefined;
+
+  const parts: string[] = [];
+  if (powerSource === 'ac') parts.push('AC');
+  else if (powerSource === 'battery') parts.push('Battery');
+  else if (powerSource === 'ups') parts.push('UPS');
+  else if (powerSource) parts.push(powerSource);
+  if (blockedByBattery) parts.push('paused on battery');
+  else if (lowPower) parts.push('low-power');
+  if (keepAwakeState && keepAwakeState !== 'off') parts.push(`keep-awake: ${keepAwakeState}`);
+  else if (keepAwakeHeld === true) parts.push('awake');
+  const label = parts.length > 0 ? parts.join(' · ') : (active ? 'awake' : 'normal');
+  return {
+    ...(active !== undefined ? { active } : {}),
+    ...(powerSource ? { powerSource } : {}),
+    ...(lowPower ? { lowPower } : {}),
+    ...(blockedByBattery ? { blockedByBattery } : {}),
+    ...(keepAwakeState ? { keepAwakeState } : {}),
+    ...(keepAwakeHeld !== undefined ? { keepAwakeHeld } : {}),
+    ...(backend ? { backend } : {}),
+    label,
+  };
+}
+
+function normalizeUrlForCompare(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  try {
+    const u = new URL(trimmed);
+    const proto = u.protocol === 'ws:' ? 'http:' : u.protocol === 'wss:' ? 'https:' : u.protocol;
+    const path = u.pathname === '/ws' || u.pathname === '/ws/' ? '' : u.pathname.replace(/\/+$/, '');
+    return `${proto}//${u.host.toLowerCase()}${path}`;
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+const KNOWN_ROUTE_KINDS = new Set<RouteKind>(['loopback', 'lan', 'tailnet', 'public', 'ssh', 'relay']);
+
+function normalizeRouteKind(raw: unknown, url: string): RouteKind {
+  if (typeof raw === 'string') {
+    const lower = raw.trim().toLowerCase() as RouteKind;
+    if (KNOWN_ROUTE_KINDS.has(lower)) return lower;
+  }
+  return inferRouteKindFromUrl(url);
+}
+
+function normalizePowerState(raw: Record<string, unknown>): {
+  readonly awake?: boolean | undefined;
+  readonly powerState?: string | undefined;
+} {
+  const rawPower = typeof raw['powerState'] === 'string'
+    ? raw['powerState'].trim().toLowerCase()
+    : typeof raw['power'] === 'string'
+      ? raw['power'].trim().toLowerCase()
+      : undefined;
+  const keepAwake = raw['keepAwake'] === true;
+  const awake = typeof raw['awake'] === 'boolean'
+    ? raw['awake']
+    : keepAwake
+      ? true
+      : rawPower === 'awake' || rawPower === 'online' || rawPower === 'held'
+        ? true
+        : rawPower === 'asleep' || rawPower === 'sleeping' || rawPower === 'offline'
+          ? false
+          : undefined;
+  const powerState = rawPower ?? (keepAwake ? 'keep-awake' : awake === true ? 'awake' : awake === false ? 'asleep' : undefined);
+  return {
+    ...(awake !== undefined ? { awake } : {}),
+    ...(powerState ? { powerState } : {}),
+  };
+}
+
+/**
+ * Query multi-host cluster routes via `cluster.routes`, gracefully falling back to
+ * `cluster.listNodes` (or returning `available: false` when `mod-cluster` is disabled).
+ */
+export async function fetchClusterNodeRoutes(
+  client: Pick<GoodVibesClient, 'call'>,
+): Promise<ClusterRoutesFetchResult> {
+  try {
+    const res = await client.call<{
+      readonly nodeId?: string | undefined;
+      readonly routes?: readonly Record<string, unknown>[] | undefined;
+      readonly nodes?: readonly Record<string, unknown>[] | undefined;
+      readonly power?: unknown;
+    }>('cluster.routes', {});
+
+    const topPower = parseTopLevelPowerStatus(res.power);
+    const localNodeId = typeof res.nodeId === 'string' && res.nodeId.trim() ? res.nodeId.trim() : undefined;
+    const out: ClusterNodeRouteEntry[] = [];
+    const seen = new Set<string>();
+
+    const pushEntry = (raw: Record<string, unknown>, idx: number, parent?: Record<string, unknown>): void => {
+      const url = typeof raw['url'] === 'string' && raw['url'].trim()
+        ? raw['url'].trim()
+        : typeof raw['endpoint'] === 'string' && raw['endpoint'].trim()
+          ? raw['endpoint'].trim()
+          : typeof parent?.['endpoint'] === 'string' && parent['endpoint'].trim()
+            ? parent['endpoint'].trim()
+            : '';
+      if (!url) return;
+      const nodeId = typeof raw['nodeId'] === 'string' && raw['nodeId'].trim()
+        ? raw['nodeId'].trim()
+        : typeof raw['id'] === 'string' && raw['id'].trim()
+          ? raw['id'].trim()
+          : typeof parent?.['id'] === 'string' && parent['id'].trim()
+            ? parent['id'].trim()
+            : `node_${idx}`;
+      const label = typeof raw['label'] === 'string' && raw['label'].trim()
+        ? raw['label'].trim()
+        : typeof raw['name'] === 'string' && raw['name'].trim()
+          ? raw['name'].trim()
+          : typeof parent?.['label'] === 'string' && parent['label'].trim()
+            ? parent['label'].trim()
+            : nodeId;
+      const kind = normalizeRouteKind(raw['kind'] ?? raw['routeKind'] ?? raw['transport'], url);
+      const id = typeof raw['id'] === 'string' && raw['id'].trim() ? raw['id'].trim() : `${nodeId}:${kind}:${url}`;
+      const dedupKey = `${nodeId}:${kind}:${url}`;
+      if (seen.has(dedupKey)) return;
+      seen.add(dedupKey);
+      const isLocalEntry = (localNodeId !== undefined && nodeId === localNodeId) || kind === 'loopback';
+      const entryPower = normalizePowerState({ ...(parent ?? {}), ...raw });
+      const power = (!entryPower.powerState && entryPower.awake === undefined && isLocalEntry && topPower)
+        ? {
+            ...(topPower.keepAwakeHeld !== undefined ? { awake: topPower.keepAwakeHeld } : topPower.active !== undefined ? { awake: topPower.active } : {}),
+            powerState: topPower.blockedByBattery
+              ? 'paused'
+              : topPower.keepAwakeState && topPower.keepAwakeState !== 'off'
+                ? topPower.keepAwakeState
+                : topPower.powerSource ?? (topPower.active ? 'awake' : 'online'),
+          }
+        : entryPower;
+      const online = typeof raw['online'] === 'boolean'
+        ? raw['online']
+        : typeof parent?.['online'] === 'boolean'
+          ? parent['online']
+          : true;
+      const draining = raw['draining'] === true || parent?.['draining'] === true;
+      const loadScore = typeof raw['loadScore'] === 'number'
+        ? raw['loadScore']
+        : typeof parent?.['loadScore'] === 'number'
+          ? parent['loadScore']
+          : undefined;
+      const relayObj = raw['relay'] && typeof raw['relay'] === 'object' && !Array.isArray(raw['relay'])
+        ? (raw['relay'] as Record<string, unknown>)
+        : parent?.['relay'] && typeof parent['relay'] === 'object' && !Array.isArray(parent['relay'])
+          ? (parent['relay'] as Record<string, unknown>)
+          : undefined;
+      const readRelayStr = (k: string): string | undefined => {
+        const direct = raw[k] ?? relayObj?.[k] ?? parent?.[k];
+        return typeof direct === 'string' && direct.trim().length > 0 ? direct.trim() : undefined;
+      };
+      const relayPayload = readRelayStr('relayPayload');
+      const rendezvousId = readRelayStr('rendezvousId');
+      const daemonStaticPub = readRelayStr('daemonStaticPub');
+      const relayCode = readRelayStr('relayCode');
+      out.push({
+        id,
+        nodeId,
+        label,
+        url,
+        kind,
+        online,
+        draining,
+        ...power,
+        ...(loadScore !== undefined ? { loadScore } : {}),
+        ...(relayPayload ? { relayPayload } : {}),
+        ...(rendezvousId ? { rendezvousId } : {}),
+        ...(daemonStaticPub ? { daemonStaticPub } : {}),
+        ...(relayCode ? { relayCode } : {}),
+      });
+    };
+
+    if (Array.isArray(res?.routes)) {
+      res.routes.forEach((entry, idx) => {
+        if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+          pushEntry(entry, idx);
+        }
+      });
+    }
+    if (Array.isArray(res?.nodes)) {
+      res.nodes.forEach((node, idx) => {
+        if (!node || typeof node !== 'object' || Array.isArray(node)) return;
+        const nestedRoutes = Array.isArray(node['routes'])
+          ? (node['routes'] as readonly unknown[]).filter(
+              (r): r is Record<string, unknown> => Boolean(r && typeof r === 'object' && !Array.isArray(r)),
+            )
+          : undefined;
+        if (nestedRoutes && nestedRoutes.length > 0) {
+          nestedRoutes.forEach((r, rIdx) => pushEntry(r, idx * 10 + rIdx, node));
+        } else {
+          pushEntry(node, idx);
+        }
+      });
+    }
+
+    return {
+      available: true,
+      source: 'cluster.routes',
+      routes: out,
+      ...(topPower ? { power: topPower } : {}),
+    };
+  } catch (err) {
+    if (!isRpcNotFound(err)) {
+      throw err;
+    }
+  }
+
+  try {
+    const [listRes, powerRes] = await Promise.all([
+      client.call<{
+        nodes?: readonly {
+          readonly id: string;
+          readonly label: string;
+          readonly endpoint: string;
+          readonly loadScore: number;
+          readonly draining: boolean;
+          readonly online: boolean;
+        }[];
+      }>('cluster.listNodes', {}),
+      client
+        .call<{ active?: boolean; powerSource?: string; keepAwake?: { state?: string; held?: boolean } }>('power.status', {})
+        .catch(() => null),
+    ]);
+    const localAwake = powerRes ? Boolean(powerRes.active || powerRes.keepAwake?.held) : undefined;
+    const localPowerLabel = powerRes?.keepAwake?.state && powerRes.keepAwake.state !== 'off'
+      ? powerRes.keepAwake.state
+      : powerRes?.active
+        ? 'awake'
+        : undefined;
+    const rawNodes = Array.isArray(listRes?.nodes) ? listRes.nodes : [];
+    const mapped: ClusterNodeRouteEntry[] = [];
+    for (const n of rawNodes) {
+      if (!n || typeof n !== 'object') continue;
+      const endpoint = typeof n.endpoint === 'string' ? n.endpoint.trim() : '';
+      const nodeId = typeof n.id === 'string' ? n.id.trim() : '';
+      if (!endpoint || !nodeId) continue;
+      const label = typeof n.label === 'string' && n.label.trim() ? n.label.trim() : nodeId;
+      const online = Boolean(n.online);
+      const draining = Boolean(n.draining);
+      const loadScore = typeof n.loadScore === 'number' ? n.loadScore : 0;
+      const kind = inferRouteKindFromUrl(endpoint);
+      const isLocal = kind === 'loopback';
+      mapped.push({
+        id: `${nodeId}:${kind}`,
+        nodeId,
+        label,
+        url: endpoint,
+        kind,
+        online,
+        draining,
+        loadScore,
+        ...(isLocal && localAwake !== undefined ? { awake: localAwake } : online ? { awake: true } : {}),
+        ...(isLocal && localPowerLabel ? { powerState: localPowerLabel } : online ? { powerState: 'awake' } : { powerState: 'stale' }),
+      });
+    }
+    const fallbackPower = parseTopLevelPowerStatus(powerRes);
+    return {
+      available: true,
+      source: 'cluster.listNodes',
+      routes: mapped,
+      ...(fallbackPower ? { power: fallbackPower } : {}),
+    };
+  } catch (err) {
+    if (isRpcNotFound(err)) {
+      return { available: false, source: 'disabled', routes: [] };
+    }
+    throw err;
+  }
+}
+
+export function ClusterRoutesCard(props: {
+  readonly routes: readonly ClusterNodeRouteEntry[];
+  readonly available: boolean;
+  readonly power?: ClusterPowerSummary | undefined;
+  readonly activeRouteUrl?: string | undefined;
+  readonly poolEnvironments?: readonly EnvironmentPoolRecord[] | undefined;
+  readonly activeEnvironmentId?: string | undefined;
+  readonly title?: string | undefined;
+  readonly onRefresh?: (() => void) | undefined;
+  readonly onConnectRoute?: ((route: ClusterNodeRouteEntry) => void) | undefined;
+  readonly onSelectEnvironment?: ((environmentId: string) => void) | undefined;
+  readonly onDisconnectEnvironment?: ((environmentId: string) => void) | undefined;
+}) {
+  const poolEnvs = props.poolEnvironments ?? [];
+  const poolById = new Map(poolEnvs.map((env) => [env.environmentId, env]));
+  const liveConnectedCount = poolEnvs.filter((env) => env.connected).length;
+  const renderPoolSection = () => {
+    if (poolEnvs.length === 0) return null;
+    return (
+      <div
+        data-pool-environments={poolEnvs.length}
+        style={{
+          marginTop: 8,
+          paddingTop: 8,
+          borderTop: '1px solid var(--border-subtle, rgba(255,255,255,0.08))',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 6,
+        }}
+      >
+        <div className="gv-row-between" style={{ fontSize: 12 }}>
+          <strong>Live Host Pool ({liveConnectedCount}/{poolEnvs.length} connected)</strong>
+        </div>
+        {poolEnvs.map((env) => {
+          const isActiveEnv = props.activeEnvironmentId === env.environmentId;
+          const connTone = env.connected
+            ? 'gv-pill-ok'
+            : env.connection === 'connecting' || env.connection === 'reconnecting'
+              ? 'gv-pill-warn'
+              : '';
+          const routePreview = env.activeRoute?.url ?? env.routes[0]?.url ?? 'no route';
+          const routeKind = env.activeRoute?.kind ?? env.routes[0]?.kind;
+          const cannotSwitch = env.powerState === 'sleeping' || env.powerState === 'offline';
+          return (
+            <div
+              key={env.environmentId}
+              className="gv-row-between"
+              data-pool-env-id={env.environmentId}
+              data-pool-env-connection={env.connection}
+              style={{ fontSize: 12, gap: 8 }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div>
+                  <strong>{env.label ?? env.environmentId}</strong>
+                  {env.label && env.label !== env.environmentId && (
+                    <span className="gv-muted"> · {env.environmentId}</span>
+                  )}
+                </div>
+                <div className="gv-muted gv-mono" style={{ fontSize: 11, wordBreak: 'break-all' }}>
+                  {routePreview}
+                  {env.activeTransport ? ` (${env.activeTransport})` : ''}
+                </div>
+                {env.lastError && !env.connected && (
+                  <div className="gv-muted" style={{ fontSize: 11, color: 'var(--warn, #e5a93b)' }}>
+                    {env.lastError}
+                  </div>
+                )}
+              </div>
+              <div className="gv-row-wrap" style={{ gap: 4, flexShrink: 0, alignItems: 'center' }}>
+                {routeKind && <span className="gv-pill">{routeKind}</span>}
+                <span className={`gv-pill ${connTone}`}>{env.connection}</span>
+                {env.powerState !== 'online' && (
+                  <span className="gv-pill gv-pill-warn">{env.powerState}</span>
+                )}
+                {isActiveEnv ? (
+                  <span className="gv-pill gv-pill-ok">Active</span>
+                ) : (
+                  <>
+                    {props.onSelectEnvironment && (
+                      <button
+                        type="button"
+                        className="gv-btn"
+                        disabled={cannotSwitch}
+                        title={cannotSwitch ? `Host is ${env.powerState}` : undefined}
+                        onClick={() => props.onSelectEnvironment?.(env.environmentId)}
+                      >
+                        {env.connected ? 'Focus' : 'Switch'}
+                      </button>
+                    )}
+                    {env.connected && props.onDisconnectEnvironment && (
+                      <button
+                        type="button"
+                        className="gv-btn"
+                        onClick={() => props.onDisconnectEnvironment?.(env.environmentId)}
+                      >
+                        Disconnect
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  if (!props.available) {
+    return (
+      <div className="gv-card" data-cluster-routes="disabled">
+        <strong>{props.title ?? 'Multi-Host Cluster Routes'}</strong>
+        <div className="gv-muted" style={{ fontSize: 12 }}>
+          Cluster routing unavailable (enable <code>mod-cluster</code> in Infra &amp; Mesh to discover multi-host routes).
+        </div>
+        {renderPoolSection()}
+      </div>
+    );
+  }
+  const normalizedActive = props.activeRouteUrl ? normalizeUrlForCompare(props.activeRouteUrl) : null;
+  const powerToneHeader = props.power?.lowPower || props.power?.blockedByBattery || props.power?.powerSource === 'battery'
+    ? 'gv-pill-warn'
+    : props.power?.keepAwakeHeld || props.power?.powerSource === 'ac'
+      ? 'gv-pill-ok'
+      : '';
+  return (
+    <div className="gv-card" data-cluster-routes="available">
+      <div className="gv-row-between">
+        <div className="gv-row-wrap" style={{ gap: 6, alignItems: 'center' }}>
+          <strong>{props.title ?? `Multi-Host Cluster Routes (${props.routes.length})`}</strong>
+          {props.power && (
+            <span className={`gv-pill ${powerToneHeader}`} data-cluster-power={props.power.powerSource ?? 'unknown'}>
+              Power: {props.power.label}
+            </span>
+          )}
+        </div>
+        {props.onRefresh && (
+          <button type="button" className="gv-btn" onClick={props.onRefresh}>
+            Refresh Routes
+          </button>
+        )}
+      </div>
+      {props.routes.length === 0 ? (
+        <div className="gv-muted" style={{ fontSize: 12 }}>No cluster node routes discovered yet.</div>
+      ) : (
+        props.routes.map((r) => {
+          const kindTone = r.kind === 'loopback' || r.kind === 'lan' || r.kind === 'tailnet'
+            ? 'gv-pill-ok'
+            : r.kind === 'relay'
+              ? 'gv-pill-warn'
+              : '';
+          const powerBadge = r.powerState ?? (r.awake === true ? 'awake' : r.awake === false ? 'asleep' : r.online ? 'online' : 'stale');
+          const powerTone = powerBadge === 'awake' || powerBadge === 'keep-awake' || powerBadge === 'held' || powerBadge === 'online'
+            ? 'gv-pill-ok'
+            : powerBadge === 'asleep' || powerBadge === 'stale' || powerBadge === 'paused'
+              ? 'gv-pill-warn'
+              : '';
+          const poolRecord = poolById.get(r.nodeId);
+          const isActive =
+            (props.activeEnvironmentId !== undefined && props.activeEnvironmentId === r.nodeId && (normalizedActive === null || normalizeUrlForCompare(r.url) === normalizedActive))
+            || (normalizedActive !== null && normalizeUrlForCompare(r.url) === normalizedActive);
+          const isPoolStandbyConnected = !isActive && Boolean(poolRecord?.connected);
+          return (
+            <div key={r.id} className="gv-row-between" data-cluster-route-kind={r.kind} style={{ fontSize: 12, gap: 8 }}>
+              <div style={{ minWidth: 0 }}>
+                <div>
+                  <strong>{r.label}</strong>
+                  {r.loadScore !== undefined && <span className="gv-muted"> · load {r.loadScore}</span>}
+                </div>
+                <div className="gv-muted gv-mono" style={{ fontSize: 11, wordBreak: 'break-all' }}>{r.url}</div>
+              </div>
+              <div className="gv-row-wrap" style={{ gap: 4, flexShrink: 0, alignItems: 'center' }}>
+                <span className={`gv-pill ${kindTone}`}>{r.kind}</span>
+                <span className={`gv-pill ${powerTone}`}>{powerBadge}</span>
+                {poolRecord && !isActive && poolRecord.connection !== 'disconnected' && (
+                  <span className={`gv-pill ${poolRecord.connected ? 'gv-pill-ok' : 'gv-pill-warn'}`}>
+                    pool: {poolRecord.connection}
+                  </span>
+                )}
+                {r.draining && <span className="gv-pill gv-pill-warn">draining</span>}
+                {(props.onConnectRoute || (isPoolStandbyConnected && props.onSelectEnvironment)) && (
+                  isActive ? (
+                    <span className="gv-pill gv-pill-ok">Connected</span>
+                  ) : isPoolStandbyConnected && props.onSelectEnvironment ? (
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      onClick={() => props.onSelectEnvironment?.(r.nodeId)}
+                    >
+                      Focus
+                    </button>
+                  ) : props.onConnectRoute ? (() => {
+                    const hasRelayCreds = r.kind !== 'relay' || Boolean(r.relayPayload || (r.rendezvousId && r.daemonStaticPub && r.relayCode));
+                    const switchDisabled = r.kind === 'relay' ? !hasRelayCreds : !r.online;
+                    return (
+                      <button
+                        type="button"
+                        className="gv-btn"
+                        disabled={switchDisabled}
+                        title={r.kind === 'relay' && !hasRelayCreds ? 'Relay route requires a gvrelay1.* pairing payload (use Relay mode to connect)' : undefined}
+                        onClick={() => props.onConnectRoute?.(r)}
+                      >
+                        {isPoolStandbyConnected ? 'Focus' : 'Switch'}
+                      </button>
+                    );
+                  })() : null
+                )}
+              </div>
+            </div>
+          );
+        })
+      )}
+      {renderPoolSection()}
+    </div>
+  );
+}
 
 export type InfraSubTab =
   | 'browser'
@@ -38,9 +594,31 @@ const INFRA_MOD: Record<InfraSubTab, string> = {
 export function InfraView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
+  readonly activeRouteUrl?: string | undefined;
+  readonly poolEnvironments?: readonly EnvironmentPoolRecord[] | undefined;
+  readonly activeEnvironmentId?: string | undefined;
+  readonly onConnectClusterRoute?: ((route: ClusterNodeRouteEntry) => void) | undefined;
+  readonly onClusterRoutesLoaded?: ((routes: readonly ClusterNodeRouteEntry[]) => void) | undefined;
+  readonly onSelectEnvironment?: ((environmentId: string) => void) | undefined;
+  readonly onDisconnectEnvironment?: ((environmentId: string) => void) | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, state, onNotify } = props;
+  const {
+    client,
+    state,
+    activeRouteUrl,
+    poolEnvironments,
+    activeEnvironmentId,
+    onConnectClusterRoute,
+    onClusterRoutesLoaded,
+    onSelectEnvironment,
+    onDisconnectEnvironment,
+    onNotify,
+  } = props;
+  const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
+  const notifyRpcErr = (err: unknown): void => {
+    if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
+  };
   const [tab, setTab] = useState<InfraSubTab>('browser');
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
 
@@ -86,6 +664,9 @@ export function InfraView(props: {
 
   // Cluster
   const [nodes, setNodes] = useState<Array<{ id: string; label: string; endpoint: string; loadScore: number; draining: boolean; online: boolean }>>([]);
+  const [clusterRoutes, setClusterRoutes] = useState<readonly ClusterNodeRouteEntry[]>([]);
+  const [clusterRoutesAvailable, setClusterRoutesAvailable] = useState(true);
+  const [clusterPower, setClusterPower] = useState<ClusterPowerSummary | undefined>(undefined);
   const [nodeLabel, setNodeLabel] = useState('');
   const [nodeEndpoint, setNodeEndpoint] = useState('');
   const [nodeCaps, setNodeCaps] = useState('gpu,linux');
@@ -95,9 +676,47 @@ export function InfraView(props: {
   const [opItems, setOpItems] = useState<Array<{ id: string; title: string; category?: string }>>([]);
   const [opRef, setOpRef] = useState('');
   const [opRefStatus, setOpRefStatus] = useState('');
+  const [sshRunning, setSshRunning] = useState(false);
+  const [creatingPeerLink, setCreatingPeerLink] = useState(false);
+  const [ttsBusy, setTtsBusy] = useState(false);
   const loadGenRef = useRef(0);
+  const ttsGenRef = useRef(0);
+  const cfListGenRef = useRef(0);
+  const sshExecGenRef = useRef(0);
+  const opListGenRef = useRef(0);
+  const opVerifyGenRef = useRef(0);
+  const sshRunningRef = useRef(false);
+  const creatingPeerLinkRef = useRef(false);
+  const peerTokenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   const mountedRef = useRef(true);
+  const activeClientRef = useRef<GoodVibesClient | null>(client);
+  activeClientRef.current = client;
+  const activeTabRef = useRef<InfraSubTab>(tab);
+  activeTabRef.current = tab;
+  const prevClientRef = useRef<GoodVibesClient | null>(client);
+  const hostGenRef = useRef(0);
+  const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
+    mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+
+  const clearIssuedPeerToken = (): void => {
+    if (peerTokenTimerRef.current !== null) {
+      clearTimeout(peerTokenTimerRef.current);
+      peerTokenTimerRef.current = null;
+    }
+    setIssuedPeerToken('');
+  };
+
+  const showIssuedPeerToken = (token: string): void => {
+    if (peerTokenTimerRef.current !== null) {
+      clearTimeout(peerTokenTimerRef.current);
+    }
+    setIssuedPeerToken(token);
+    peerTokenTimerRef.current = setTimeout(() => {
+      peerTokenTimerRef.current = null;
+      if (mountedRef.current) setIssuedPeerToken('');
+    }, 300_000);
+  };
 
   const stopActiveAudio = (): void => {
     if (activeAudioRef.current) {
@@ -112,78 +731,197 @@ export function InfraView(props: {
   };
 
   useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
+    if (prevClientRef.current !== client) {
+      prevClientRef.current = client;
+      hostGenRef.current += 1;
+      loadGenRef.current += 1;
+      ttsGenRef.current += 1;
+      cfListGenRef.current += 1;
+      sshExecGenRef.current += 1;
+      opListGenRef.current += 1;
+      opVerifyGenRef.current += 1;
+      sshRunningRef.current = false;
+      creatingPeerLinkRef.current = false;
+      setSshRunning(false);
+      setCreatingPeerLink(false);
+      setTtsBusy(false);
       stopActiveAudio();
-    };
-  }, []);
+      clearIssuedPeerToken();
+      setDisabledMod(null);
+      setBrowserUrl('');
+      setPages([]);
+      setVoiceProviders([]);
+      setTtsProvider('');
+      setTsStatus(null);
+      setTsPeers([]);
+      setCfAccountId('');
+      setCfTunnels([]);
+      setCfTunnelName('');
+      setSshHosts([]);
+      setSshCmdHostId('');
+      setSshCmd('');
+      setSshOut('');
+      setPeers([]);
+      setPeerLabel('');
+      setPeerUrl('');
+      setPeerOrigin('');
+      setNodes([]);
+      setClusterRoutes([]);
+      setClusterRoutesAvailable(true);
+      setClusterPower(undefined);
+      setOpVault('');
+      setOpItems([]);
+      setOpRef('');
+      setOpRefStatus('');
+      setConfirmAction(null);
+    }
+  }, [client]);
 
-  const loadTab = async (): Promise<void> => {
-    if (!client) return;
-    const targetTab = tab;
-    const reqGen = ++loadGenRef.current;
-    setDisabledMod(null);
+  const [confirmAction, setConfirmAction] = useState<{
+    readonly title: string;
+    readonly message: string;
+    readonly confirmLabel: string;
+    readonly danger?: boolean | undefined;
+    readonly run: () => Promise<void>;
+  } | null>(null);
+
+  const runGuardedStepUp = async (
+    method: string,
+    params: Record<string, unknown>,
+    onSuccess?: () => void | Promise<void>,
+  ): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
     try {
-      if (targetTab === 'browser') {
-        const res = await client.call<{ pages: typeof pages }>('browser.list', {});
-        if (reqGen !== loadGenRef.current) return;
-        setPages(res.pages ?? []);
-      } else if (targetTab === 'voice') {
-        const res = await client.call<{ providers: typeof voiceProviders }>('voice.providers', {});
-        if (reqGen !== loadGenRef.current) return;
-        setVoiceProviders(res.providers ?? []);
-      } else if (targetTab === 'tailscale') {
-        const st = await client.call<NonNullable<typeof tsStatus>>('tailscale.status', {});
-        if (reqGen !== loadGenRef.current) return;
-        setTsStatus(st);
-        const pr = await client.call<{ peers: typeof tsPeers }>('tailscale.peers', {}).catch(() => ({ peers: [] }));
-        if (reqGen !== loadGenRef.current) return;
-        setTsPeers(pr.peers ?? []);
-      } else if (targetTab === 'cloudflare') {
-        const mods = await client.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
-        if (reqGen !== loadGenRef.current) return;
-        if (!mods.modules.find((m) => m.id === 'mod-cloudflare')?.enabled) setDisabledMod('mod-cloudflare');
-      } else if (targetTab === 'ssh') {
-        const res = await client.call<{ hosts: typeof sshHosts }>('ssh.hosts.list', {});
-        if (reqGen !== loadGenRef.current) return;
-        setSshHosts(res.hosts ?? []);
-        if (!sshCmdHostId && res.hosts?.[0]) setSshCmdHostId(res.hosts[0].id);
-      } else if (targetTab === 'peers') {
-        const res = await client.call<{ links: typeof peers }>('peers.listLinks', {});
-        if (reqGen !== loadGenRef.current) return;
-        setPeers(res.links ?? []);
-      } else if (targetTab === 'cluster') {
-        const res = await client.call<{ nodes: typeof nodes }>('cluster.listNodes', {});
-        if (reqGen !== loadGenRef.current) return;
-        setNodes(res.nodes ?? []);
-      } else if (targetTab === 'onepassword') {
-        const mods = await client.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
-        if (reqGen !== loadGenRef.current) return;
-        if (!mods.modules.find((m) => m.id === 'secrets-1password')?.enabled) setDisabledMod('secrets-1password');
-      }
+      await callWithStepUp(method, params);
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
+      if (onSuccess) await onSuccess();
     } catch (err) {
-      if (reqGen !== loadGenRef.current) return;
-      if (isRpcNotFound(err)) setDisabledMod(INFRA_MOD[targetTab]);
-      else onNotify(errMsg(err), 'error');
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
     }
   };
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      hostGenRef.current += 1;
+      loadGenRef.current += 1;
+      ttsGenRef.current += 1;
+      cfListGenRef.current += 1;
+      sshExecGenRef.current += 1;
+      opListGenRef.current += 1;
+      opVerifyGenRef.current += 1;
+      sshRunningRef.current = false;
+      creatingPeerLinkRef.current = false;
+      if (peerTokenTimerRef.current !== null) {
+        clearTimeout(peerTokenTimerRef.current);
+        peerTokenTimerRef.current = null;
+      }
+      stopActiveAudio();
+    };
+  }, []);
+
+  const loadTab = async (expectedTab: InfraSubTab = tab): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient || activeClientRef.current !== reqClient) return;
+    if (activeTabRef.current !== expectedTab) return;
+    const reqHostGen = hostGenRef.current;
+    const targetTab = expectedTab;
+    const reqGen = ++loadGenRef.current;
+    setDisabledMod(null);
+    try {
+      if (targetTab === 'browser') {
+        const res = await reqClient.call<{ pages: typeof pages }>('browser.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+        setPages(res.pages ?? []);
+      } else if (targetTab === 'voice') {
+        const res = await reqClient.call<{ providers: typeof voiceProviders }>('voice.providers', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+        const providers = res.providers ?? [];
+        setVoiceProviders(providers);
+        setTtsProvider((prev) => (prev && providers.some((v) => v.supportsTts && v.id === prev) ? prev : ''));
+      } else if (targetTab === 'tailscale') {
+        const st = await reqClient.call<NonNullable<typeof tsStatus>>('tailscale.status', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+        setTsStatus(st);
+        const pr = await reqClient.call<{ peers: typeof tsPeers }>('tailscale.peers', {}).catch(() => ({ peers: [] }));
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+        setTsPeers(pr.peers ?? []);
+      } else if (targetTab === 'cloudflare') {
+        const mods = await reqClient.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+        if (!mods.modules.find((m) => m.id === 'mod-cloudflare')?.enabled) setDisabledMod('mod-cloudflare');
+      } else if (targetTab === 'ssh') {
+        const res = await reqClient.call<{ hosts: typeof sshHosts }>('ssh.hosts.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+        const hosts = res.hosts ?? [];
+        setSshHosts(hosts);
+        setSshCmdHostId((prev) => (prev && hosts.some((h) => h.id === prev) ? prev : (hosts[0]?.id ?? '')));
+      } else if (targetTab === 'peers') {
+        const res = await reqClient.call<{ links: typeof peers }>('peers.listLinks', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+        setPeers(res.links ?? []);
+      } else if (targetTab === 'cluster') {
+        const [nodesRes, routesRes] = await Promise.all([
+          reqClient.call<{ nodes: typeof nodes }>('cluster.listNodes', {}),
+          fetchClusterNodeRoutes(reqClient).catch(() => ({ available: false, source: 'disabled' as const, routes: [] })),
+        ]);
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+        setNodes(nodesRes.nodes ?? []);
+        setClusterRoutes(routesRes.routes);
+        setClusterRoutesAvailable(routesRes.available);
+        setClusterPower('power' in routesRes ? routesRes.power : undefined);
+        if (routesRes.available) {
+          onClusterRoutesLoaded?.(routesRes.routes);
+        }
+      } else if (targetTab === 'onepassword') {
+        const mods = await reqClient.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+        if (!mods.modules.find((m) => m.id === 'secrets-1password')?.enabled) setDisabledMod('secrets-1password');
+      }
+    } catch (err) {
+      if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+      if (isRpcNotFound(err)) setDisabledMod(INFRA_MOD[targetTab]);
+      else notifyRpcErr(err);
+    }
+  };
+
+  useEffect(() => {
+    setConfirmAction(null);
+    ttsGenRef.current += 1;
+    cfListGenRef.current += 1;
+    sshExecGenRef.current += 1;
+    opListGenRef.current += 1;
+    opVerifyGenRef.current += 1;
+    if (tab !== 'voice') {
+      stopActiveAudio();
+      setTtsBusy(false);
+    }
+    if (tab !== 'peers') {
+      clearIssuedPeerToken();
+    }
     if (state.connection === 'connected') void loadTab();
     return () => {
       loadGenRef.current += 1;
     };
   }, [tab, state.connection, client]);
 
+  const parsedTsPort = tsPort.trim() ? Number(tsPort) : NaN;
+  const tsPortValid = Number.isInteger(parsedTsPort) && parsedTsPort >= 1 && parsedTsPort <= 65535;
+
   const enableMod = async (modId: string): Promise<void> => {
-    if (!client) return;
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
     try {
-      await client.call('modules.setEnabled', { moduleId: modId, enabled: true });
+      await callWithStepUp('modules.setEnabled', { moduleId: modId, enabled: true });
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
       onNotify(`Enabled ${modId}`, 'success');
       await loadTab();
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
     }
   };
 
@@ -226,15 +964,15 @@ export function InfraView(props: {
                     type="button"
                     className="gv-btn gv-btn-accent"
                     disabled={!browserUrl.trim()}
-                    onClick={async () => {
-                      if (!client) return;
-                      try {
-                        await client.call('browser.open', { url: browserUrl.trim() });
+                    onClick={() => void runGuardedStepUp(
+                      'browser.open',
+                      { url: browserUrl.trim() },
+                      async () => {
                         setBrowserUrl('');
                         await loadTab();
                         onNotify('Opened browser page', 'success');
-                      } catch (err) { onNotify(errMsg(err), 'error'); }
-                    }}
+                      },
+                    )}
                   >
                     Open
                   </button>
@@ -246,7 +984,7 @@ export function InfraView(props: {
                   <div key={p.pageId} className="gv-card">
                     <div className="gv-row-between">
                       <strong>{p.title}</strong>
-                      <button type="button" className="gv-icon-btn" onClick={() => void client?.call('browser.close', { pageId: p.pageId }).then(loadTab).catch((e) => onNotify(errMsg(e), 'error'))}>
+                      <button type="button" className="gv-icon-btn" onClick={() => void runGuardedStepUp('browser.close', { pageId: p.pageId }, () => loadTab())}>
                         <Trash2 size={13} />
                       </button>
                     </div>
@@ -284,16 +1022,20 @@ export function InfraView(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!ttsText.trim()}
+                  disabled={ttsBusy || !ttsText.trim()}
                   onClick={async () => {
-                    if (!client) return;
+                    const reqClient = client;
+                    if (!reqClient) return;
+                    const reqHostGen = hostGenRef.current;
+                    const reqGen = ++ttsGenRef.current;
+                    setTtsBusy(true);
                     try {
-                      const res = await client.call<{ mimeType: string; audioBase64: string }>('voice.synthesize', {
+                      const res = await reqClient.call<{ mimeType: string; audioBase64: string }>('voice.synthesize', {
                         text: ttsText.trim(),
                         ...(ttsProvider ? { provider: ttsProvider } : {}),
                         ...(ttsVoice.trim() ? { voice: ttsVoice.trim() } : {}),
                       });
-                      if (!mountedRef.current) return;
+                      if (reqGen !== ttsGenRef.current || activeTabRef.current !== 'voice' || !isCurrentHost(reqClient, reqHostGen)) return;
                       stopActiveAudio();
                       const audio = new Audio(`data:${res.mimeType};base64,${res.audioBase64}`);
                       activeAudioRef.current = audio;
@@ -301,15 +1043,19 @@ export function InfraView(props: {
                         if (activeAudioRef.current === audio) activeAudioRef.current = null;
                       };
                       await audio.play();
-                      if (mountedRef.current) {
+                      if (reqGen === ttsGenRef.current && activeTabRef.current === 'voice' && isCurrentHost(reqClient, reqHostGen)) {
                         onNotify('Played synthesized speech', 'success');
                       }
                     } catch (err) {
-                      if (mountedRef.current) onNotify(errMsg(err), 'error');
+                      if (reqGen === ttsGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                    } finally {
+                      if (reqGen === ttsGenRef.current && isCurrentHost(reqClient, reqHostGen)) {
+                        setTtsBusy(false);
+                      }
                     }
                   }}
                 >
-                  Synthesize &amp; Play
+                  {ttsBusy ? 'Synthesizing…' : 'Synthesize & Play'}
                 </button>
               </div>
             </div>
@@ -323,11 +1069,39 @@ export function InfraView(props: {
                   State: {tsStatus?.backendState ?? 'unknown'} · Online: {String(Boolean(tsStatus?.self?.online))} · DNS: {tsStatus?.self?.dnsName ?? '—'}
                 </div>
                 <div className="gv-row">
-                  <input className="gv-input" style={{ width: 90 }} value={tsPort} onChange={(e) => setTsPort(e.target.value)} />
-                  <button type="button" className="gv-btn gv-btn-accent" onClick={() => void client?.call('tailscale.serveEnable', { port: Number(tsPort) || 4878 }).then(() => onNotify('Enabled Tailscale Serve', 'success')).catch((e) => onNotify(errMsg(e), 'error'))}>
+                  <input className="gv-input" type="number" min={1} max={65535} style={{ width: 90 }} value={tsPort} onChange={(e) => setTsPort(e.target.value)} />
+                  <button
+                    type="button"
+                    className="gv-btn gv-btn-accent"
+                    disabled={!tsPortValid}
+                    onClick={() => {
+                      if (!tsPortValid) {
+                        onNotify('Enter a valid TCP port (1–65535)', 'error');
+                        return;
+                      }
+                      const targetPort = parsedTsPort;
+                      setConfirmAction({
+                        title: 'Enable Tailscale Serve?',
+                        message: `Expose local port ${targetPort} over Tailnet HTTPS via Tailscale Serve? Devices on your Tailnet will be able to reach this endpoint.`,
+                        confirmLabel: 'Enable Serve',
+                        danger: true,
+                        run: () => runGuardedStepUp('tailscale.serveEnable', { port: targetPort }, () => onNotify(`Enabled Tailscale Serve on port ${targetPort}`, 'success')),
+                      });
+                    }}
+                  >
                     Enable Serve
                   </button>
-                  <button type="button" className="gv-btn gv-btn-danger" onClick={() => void client?.call('tailscale.serveDisable', {}).then(() => onNotify('Disabled Tailscale Serve', 'info')).catch((e) => onNotify(errMsg(e), 'error'))}>
+                  <button
+                    type="button"
+                    className="gv-btn gv-btn-danger"
+                    onClick={() => setConfirmAction({
+                      title: 'Disable Tailscale Serve?',
+                      message: 'Stop exposing this daemon via Tailscale Serve? Remote devices using the Tailnet HTTPS URL will lose connectivity.',
+                      confirmLabel: 'Disable Serve',
+                      danger: true,
+                      run: () => runGuardedStepUp('tailscale.serveDisable', {}, () => onNotify('Disabled Tailscale Serve', 'info')),
+                    })}
+                  >
                     Disable Serve
                   </button>
                 </div>
@@ -354,11 +1128,18 @@ export function InfraView(props: {
                   className="gv-btn"
                   disabled={!cfAccountId.trim()}
                   onClick={async () => {
-                    if (!client) return;
+                    const reqClient = client;
+                    if (!reqClient) return;
+                    const reqHostGen = hostGenRef.current;
+                    const reqGen = ++cfListGenRef.current;
                     try {
-                      const res = await client.call<{ tunnels: typeof cfTunnels }>('cloudflare.tunnels.list', { accountId: cfAccountId.trim() });
-                      setCfTunnels(res.tunnels ?? []);
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
+                      const res = await reqClient.call<{ tunnels: typeof cfTunnels }>('cloudflare.tunnels.list', { accountId: cfAccountId.trim() });
+                      if (reqGen === cfListGenRef.current && activeTabRef.current === 'cloudflare' && isCurrentHost(reqClient, reqHostGen)) {
+                        setCfTunnels(res.tunnels ?? []);
+                      }
+                    } catch (err) {
+                      if (reqGen === cfListGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                    }
                   }}
                 >
                   Load Tunnels
@@ -370,14 +1151,14 @@ export function InfraView(props: {
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={!cfAccountId.trim() || !cfTunnelName.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('cloudflare.tunnels.create', { accountId: cfAccountId.trim(), name: cfTunnelName.trim() });
+                  onClick={() => void runGuardedStepUp(
+                    'cloudflare.tunnels.create',
+                    { accountId: cfAccountId.trim(), name: cfTunnelName.trim() },
+                    () => {
                       setCfTunnelName('');
                       onNotify('Created Cloudflare tunnel', 'success');
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
-                  }}
+                    },
+                  )}
                 >
                   Create Tunnel
                 </button>
@@ -402,15 +1183,15 @@ export function InfraView(props: {
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={!sshLabel.trim() || !sshHost.trim() || !sshUser.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('ssh.hosts.upsert', { label: sshLabel.trim(), host: sshHost.trim(), username: sshUser.trim() });
+                  onClick={() => void runGuardedStepUp(
+                    'ssh.hosts.upsert',
+                    { label: sshLabel.trim(), host: sshHost.trim(), username: sshUser.trim() },
+                    async () => {
                       setSshLabel(''); setSshHost(''); setSshUser('');
                       await loadTab();
                       onNotify('Saved SSH host', 'success');
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
-                  }}
+                    },
+                  )}
                 >
                   Save Host
                 </button>
@@ -420,7 +1201,18 @@ export function InfraView(props: {
                 {sshHosts.map((h) => (
                   <div key={h.id} className="gv-row-between" style={{ fontSize: 12 }}>
                     <span><strong>{h.label}</strong> ({h.username}@{h.host}:{h.port})</span>
-                    <button type="button" className="gv-icon-btn" onClick={() => void client?.call('ssh.hosts.delete', { id: h.id }).then(loadTab).catch((e) => onNotify(errMsg(e), 'error'))}>
+                    <button
+                      type="button"
+                      className="gv-icon-btn"
+                      aria-label={`Delete SSH host ${h.label}`}
+                      onClick={() => setConfirmAction({
+                        title: 'Delete SSH Host?',
+                        message: `Remove SSH host "${h.label}" (${h.username}@${h.host}:${h.port}) from configuration?`,
+                        confirmLabel: 'Delete Host',
+                        danger: true,
+                        run: () => runGuardedStepUp('ssh.hosts.delete', { id: h.id }, () => loadTab()),
+                      })}
+                    >
                       <Trash2 size={12} />
                     </button>
                   </div>
@@ -435,16 +1227,29 @@ export function InfraView(props: {
                       <button
                         type="button"
                         className="gv-btn"
-                        disabled={!sshCmdHostId || !sshCmd.trim()}
+                        disabled={sshRunning || !sshCmdHostId || !sshCmd.trim()}
                         onClick={async () => {
-                          if (!client) return;
+                          const reqClient = client;
+                          if (!reqClient || sshRunningRef.current) return;
+                          const reqHostGen = hostGenRef.current;
+                          const reqGen = ++sshExecGenRef.current;
+                          sshRunningRef.current = true;
+                          setSshRunning(true);
                           try {
-                            const res = await client.call<{ stdout: string; stderr: string; exitCode: number }>('ssh.exec', { hostId: sshCmdHostId, command: sshCmd.trim() });
+                            const res = await callWithStepUp<{ stdout: string; stderr: string; exitCode: number }>('ssh.exec', { hostId: sshCmdHostId, command: sshCmd.trim() });
+                            if (reqGen !== sshExecGenRef.current || activeTabRef.current !== 'ssh' || !isCurrentHost(reqClient, reqHostGen)) return;
                             setSshOut(`[exit ${res.exitCode}]\n${res.stdout}${res.stderr ? `\n${res.stderr}` : ''}`);
-                          } catch (err) { onNotify(errMsg(err), 'error'); }
+                          } catch (err) {
+                            if (reqGen === sshExecGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                          } finally {
+                            if (reqGen === sshExecGenRef.current) {
+                              sshRunningRef.current = false;
+                              if (isCurrentHost(reqClient, reqHostGen)) setSshRunning(false);
+                            }
+                          }
                         }}
                       >
-                        Run
+                        {sshRunning ? 'Running…' : 'Run'}
                       </button>
                     </div>
                     {sshOut && <pre className="gv-code">{sshOut}</pre>}
@@ -467,26 +1272,46 @@ export function InfraView(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!peerLabel.trim() || !peerUrl.trim() || !peerOrigin.trim()}
+                  disabled={creatingPeerLink || !peerLabel.trim() || !peerUrl.trim() || !peerOrigin.trim()}
                   onClick={async () => {
-                    if (!client) return;
+                    const reqClient = client;
+                    if (!reqClient || creatingPeerLinkRef.current) return;
+                    const reqHostGen = hostGenRef.current;
+                    creatingPeerLinkRef.current = true;
+                    setCreatingPeerLink(true);
                     try {
-                      const res = await client.call<{ bearerToken: string }>('peers.createLink', {
+                      const res = await callWithStepUp<{ bearerToken: string }>('peers.createLink', {
                         label: peerLabel.trim(),
                         url: peerUrl.trim(),
                         linkOrigin: peerOrigin.trim(),
                         requestedCeiling: peerCeiling,
                       });
-                      setIssuedPeerToken(res.bearerToken);
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
+                      if (activeTabRef.current === 'peers') {
+                        showIssuedPeerToken(res.bearerToken);
+                      }
                       setPeerLabel(''); setPeerUrl(''); setPeerOrigin('');
                       await loadTab();
-                      onNotify('Created peer link (save token now)', 'success');
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
+                      if (isCurrentHost(reqClient, reqHostGen)) onNotify('Created peer link (save token now — auto-clears in 5 min)', 'success');
+                    } catch (err) {
+                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                    } finally {
+                      creatingPeerLinkRef.current = false;
+                      if (isCurrentHost(reqClient, reqHostGen)) setCreatingPeerLink(false);
+                    }
                   }}
                 >
-                  Create Link
+                  {creatingPeerLink ? 'Creating…' : 'Create Link'}
                 </button>
-                {issuedPeerToken && <pre className="gv-code">{issuedPeerToken}</pre>}
+                {issuedPeerToken && (
+                  <div className="gv-dest-stack">
+                    <div className="gv-row-between">
+                      <span className="gv-muted" style={{ fontSize: 11 }}>One-time peer bearer token (auto-clears on tab switch or after 5 min)</span>
+                      <button type="button" className="gv-btn" onClick={clearIssuedPeerToken}>Dismiss Token</button>
+                    </div>
+                    <pre className="gv-code">{issuedPeerToken}</pre>
+                  </div>
+                )}
               </div>
               <div className="gv-card">
                 <strong>Peer Links ({peers.length})</strong>
@@ -494,7 +1319,17 @@ export function InfraView(props: {
                   <div key={p.id} className="gv-row-between" style={{ fontSize: 12 }}>
                     <span><strong>{p.label}</strong> ({p.modeCeiling}) · {p.url}</span>
                     {p.enabled ? (
-                      <button type="button" className="gv-btn gv-btn-danger" onClick={() => void client?.call('peers.revokeLink', { linkId: p.id }).then(loadTab).catch((e) => onNotify(errMsg(e), 'error'))}>
+                      <button
+                        type="button"
+                        className="gv-btn gv-btn-danger"
+                        onClick={() => setConfirmAction({
+                          title: 'Revoke Peer Daemon Link?',
+                          message: `Revoke peer link "${p.label}" (${p.url})? Delegated access from this peer will be immediately terminated.`,
+                          confirmLabel: 'Revoke Link',
+                          danger: true,
+                          run: () => runGuardedStepUp('peers.revokeLink', { linkId: p.id }, () => loadTab()),
+                        })}
+                      >
                         Revoke
                       </button>
                     ) : <span className="gv-pill">revoked</span>}
@@ -515,19 +1350,19 @@ export function InfraView(props: {
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={!nodeLabel.trim() || !nodeEndpoint.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('cluster.registerNode', {
-                        label: nodeLabel.trim(),
-                        endpoint: nodeEndpoint.trim(),
-                        capabilities: nodeCaps.split(',').map((s) => s.trim()).filter(Boolean),
-                      });
+                  onClick={() => void runGuardedStepUp(
+                    'cluster.registerNode',
+                    {
+                      label: nodeLabel.trim(),
+                      endpoint: nodeEndpoint.trim(),
+                      capabilities: nodeCaps.split(',').map((s) => s.trim()).filter(Boolean),
+                    },
+                    async () => {
                       setNodeLabel(''); setNodeEndpoint('');
                       await loadTab();
                       onNotify('Registered cluster node', 'success');
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
-                  }}
+                    },
+                  )}
                 >
                   Register Node
                 </button>
@@ -538,16 +1373,39 @@ export function InfraView(props: {
                   <div key={n.id} className="gv-row-between" style={{ fontSize: 12 }}>
                     <span><strong>{n.label}</strong> · load {n.loadScore} · {n.online ? 'online' : 'stale'}</span>
                     <div className="gv-row">
-                      <button type="button" className="gv-btn" onClick={() => void client?.call('cluster.setDraining', { id: n.id, draining: !n.draining }).then(loadTab).catch((e) => onNotify(errMsg(e), 'error'))}>
+                      <button type="button" className="gv-btn" onClick={() => void runGuardedStepUp('cluster.setDraining', { id: n.id, draining: !n.draining }, () => loadTab())}>
                         {n.draining ? 'Resume' : 'Drain'}
                       </button>
-                      <button type="button" className="gv-icon-btn" onClick={() => void client?.call('cluster.removeNode', { id: n.id }).then(loadTab).catch((e) => onNotify(errMsg(e), 'error'))}>
+                      <button
+                        type="button"
+                        className="gv-icon-btn"
+                        aria-label={`Remove cluster node ${n.label}`}
+                        onClick={() => setConfirmAction({
+                          title: 'Remove Cluster Worker Node?',
+                          message: `Remove worker node "${n.label}" from the cluster registry?`,
+                          confirmLabel: 'Remove Node',
+                          danger: true,
+                          run: () => runGuardedStepUp('cluster.removeNode', { id: n.id }, () => loadTab()),
+                        })}
+                      >
                         <Trash2 size={12} />
                       </button>
                     </div>
                   </div>
                 ))}
               </div>
+              <ClusterRoutesCard
+                routes={clusterRoutes}
+                available={clusterRoutesAvailable}
+                power={clusterPower}
+                activeRouteUrl={activeRouteUrl}
+                poolEnvironments={poolEnvironments}
+                activeEnvironmentId={activeEnvironmentId}
+                onConnectRoute={onConnectClusterRoute}
+                onSelectEnvironment={onSelectEnvironment}
+                onDisconnectEnvironment={onDisconnectEnvironment}
+                onRefresh={() => void loadTab()}
+              />
             </div>
           )}
 
@@ -561,11 +1419,18 @@ export function InfraView(props: {
                     type="button"
                     className="gv-btn gv-btn-accent"
                     onClick={async () => {
-                      if (!client) return;
+                      const reqClient = client;
+                      if (!reqClient) return;
+                      const reqHostGen = hostGenRef.current;
+                      const reqGen = ++opListGenRef.current;
                       try {
-                        const res = await client.call<{ items: typeof opItems }>('onepassword.listItems', opVault.trim() ? { vault: opVault.trim() } : {});
-                        setOpItems(res.items ?? []);
-                      } catch (err) { onNotify(errMsg(err), 'error'); }
+                        const res = await reqClient.call<{ items: typeof opItems }>('onepassword.listItems', opVault.trim() ? { vault: opVault.trim() } : {});
+                        if (reqGen === opListGenRef.current && activeTabRef.current === 'onepassword' && isCurrentHost(reqClient, reqHostGen)) {
+                          setOpItems(res.items ?? []);
+                        }
+                      } catch (err) {
+                        if (reqGen === opListGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                      }
                     }}
                   >
                     List Items
@@ -578,11 +1443,18 @@ export function InfraView(props: {
                     className="gv-btn"
                     disabled={!opRef.trim()}
                     onClick={async () => {
-                      if (!client) return;
+                      const reqClient = client;
+                      if (!reqClient) return;
+                      const reqHostGen = hostGenRef.current;
+                      const reqGen = ++opVerifyGenRef.current;
                       try {
-                        const res = await client.call<{ present: boolean; ref: string; fingerprint?: string }>('onepassword.verifyRef', { ref: opRef.trim() });
-                        setOpRefStatus(res.present ? `Verified: ${res.ref}${res.fingerprint ? ` (${res.fingerprint.slice(0, 12)})` : ''}` : `Not found: ${res.ref}`);
-                      } catch (err) { onNotify(errMsg(err), 'error'); }
+                        const res = await reqClient.call<{ present: boolean; ref: string; fingerprint?: string }>('onepassword.verifyRef', { ref: opRef.trim() });
+                        if (reqGen === opVerifyGenRef.current && activeTabRef.current === 'onepassword' && isCurrentHost(reqClient, reqHostGen)) {
+                          setOpRefStatus(res.present ? `Verified: ${res.ref}${res.fingerprint ? ` (${res.fingerprint.slice(0, 12)})` : ''}` : `Not found: ${res.ref}`);
+                        }
+                      } catch (err) {
+                        if (reqGen === opVerifyGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                      }
                     }}
                   >
                     Verify Ref
@@ -603,6 +1475,26 @@ export function InfraView(props: {
           )}
         </>
       )}
+      <ConfirmDialog
+        open={confirmAction !== null}
+        title={confirmAction?.title ?? ''}
+        message={confirmAction?.message ?? ''}
+        confirmLabel={confirmAction?.confirmLabel ?? 'Confirm'}
+        danger={confirmAction?.danger}
+        onCancel={() => setConfirmAction(null)}
+        onConfirm={() => {
+          const pending = confirmAction;
+          setConfirmAction(null);
+          if (pending) void pending.run();
+        }}
+      />
+      <StepUpVerificationModal
+        open={pendingPrompt !== null}
+        prompt={pendingPrompt}
+        client={client}
+        onCancel={handleCancel}
+        onVerified={handleVerified}
+      />
     </div>
   );
 }

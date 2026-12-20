@@ -1,0 +1,286 @@
+import type { Database } from 'bun:sqlite';
+import type { ClusterClock } from './clock.ts';
+import type { ClusterRoleName, SurfaceElectionSnapshot } from './election.ts';
+import type { NodeKeyBundle } from './group-crypto.ts';
+import { MAX_ENVELOPE_BYTES, type KeyEpochEntry } from './protocol-envelope.ts';
+
+export type ClusterSecretScope = 'daemon-needed' | 'surface-local';
+
+export interface ClusterSecretStore {
+  get(key: string): string | null;
+  set(key: string, value: string, scope?: ClusterSecretScope): void;
+  delete(key: string): boolean;
+}
+
+/** Ephemeral in-memory secret store used ONLY when no external encrypted vault is injected (never touches SQLite). */
+export function createEphemeralClusterSecretStore(): ClusterSecretStore {
+  const map = new Map<string, string>();
+  return {
+    get: (key) => map.get(key) ?? null,
+    set: (key, value) => {
+      map.set(key, value);
+    },
+    delete: (key) => map.delete(key),
+  };
+}
+
+export interface InboundAuthAttempt {
+  readonly connId: string;
+  readonly claimedPeerId: string;
+  readonly challenge: string;
+  readonly raw: string;
+}
+
+export interface InboundAuthDecision {
+  readonly authenticated: boolean;
+  readonly peerId?: string | undefined;
+  readonly consumed: boolean;
+  /** When true, drop the frame without counting toward pre-auth disconnect (e.g. local node has not joined a group yet). */
+  readonly deferClose?: boolean | undefined;
+  /** Optional server-signed `mesh.auth.ok` frame sent immediately on successful inbound authentication. */
+  readonly authAckRaw?: string | undefined;
+  /** Optional signed notice (e.g. member revocation tombstone) sent before closing a revoked peer. */
+  readonly rejectionNoticeRaw?: string | undefined;
+  /** When true alongside `rejectionNoticeRaw`, immediately close the inbound socket (`1008`) after sending the notice. */
+  readonly closeAfterNotice?: boolean | undefined;
+}
+
+export type InboundPeerAuthenticator = (attempt: InboundAuthAttempt) => InboundAuthDecision;
+
+export interface OutboundAuthAttempt {
+  readonly expectedPeerId: string;
+  readonly raw: string;
+}
+
+export interface OutboundAuthDecision {
+  readonly authenticated: boolean;
+  readonly peerId?: string | undefined;
+  readonly consumed: boolean;
+}
+
+export type OutboundPeerAuthenticator = (attempt: OutboundAuthAttempt) => OutboundAuthDecision;
+
+export interface ClusterTransport {
+  send(peerId: string | '*', rawEnvelope: string): void;
+  onMessage(handler: (fromPeerId: string, rawEnvelope: string) => void): () => void;
+  close(): void;
+  setInboundAuthenticator?(authenticator: InboundPeerAuthenticator | null): void;
+  setOutboundAuthenticator?(authenticator: OutboundPeerAuthenticator | null): void;
+  setCanAuthenticateOutboundPeer?(checker: ((peerId: string) => boolean) | null): void;
+  onPeerAuthenticated?(handler: (peerId: string) => void): () => void;
+  onPeerDisconnected?(handler: (peerId: string) => void): () => void;
+  sendHandshakeFrame?(peerId: string, rawFrame: string): void;
+  revokePeerAuth?(peerId: string): void;
+  revokeAllPeers?(): void;
+  rechallengeUnauthenticatedPeers?(): void;
+  isOutboundPeer?(peerId: string): boolean;
+  isOutboundPeerAuthenticated?(peerId: string): boolean;
+}
+
+export interface WsMeshPeerConfig {
+  readonly peerId: string;
+  readonly url: string;
+}
+
+export interface WsMeshListenOptions {
+  readonly host?: string | undefined;
+  readonly port?: number | undefined;
+  readonly localNodeId?: string | undefined;
+}
+
+export interface WsMeshListeningInfo {
+  readonly host: string;
+  readonly port: number;
+  readonly url: string;
+}
+
+export interface WsLikeSocket {
+  readonly readyState: number;
+  send(data: string): void;
+  close(): void;
+  addEventListener(type: string, listener: (ev: { readonly data?: unknown }) => void): void;
+}
+
+export const MAX_WIRE_FRAME_BYTES = MAX_ENVELOPE_BYTES * 4; // 128 KiB hard ceiling for signed authority deltas + sealed epochs
+export const MAX_INBOUND_SOCKETS = 64;
+export const MAX_UNAUTHENTICATED_INBOUND_SOCKETS = 16;
+export const MAX_UNAUTHENTICATED_INBOUND_PER_IP = 4;
+export const MAX_OUTBOUND_PENDING_QUEUE = 64;
+export const DEFAULT_PRE_AUTH_TIMEOUT_MS = 15_000;
+export const MAX_HELLO_REPLIES_PER_CONN = 5;
+export const MAX_AUTH_FAILURES_PER_CONN = 5;
+export const MAX_CANDIDATE_NODE_ID_LENGTH = 128;
+export const MAX_FORGET_NODE_ID_LENGTH = 256;
+export const MAX_WAIT_FOR_OPEN_MS = 2_147_483_647;
+export const MAX_ADMISSION_FAILURE_KEYS = 1024;
+export const MAX_AUTHORITY_CHUNK_PAYLOAD_BYTES = 64 * 1024;
+export const MAX_AUTHORITY_CHUNKS_PER_TRANSFER = 64;
+export const MAX_AUTHORITY_CHUNK_TRANSFERS = 16;
+export const MAX_AUTHORITY_CHUNK_TRANSFERS_PER_SENDER = 4;
+export const MAX_RETIRED_AUTHORITY_TRANSFERS = 256;
+export const MAX_AUTHORITY_REASSEMBLED_BYTES =
+  MAX_AUTHORITY_CHUNK_PAYLOAD_BYTES * MAX_AUTHORITY_CHUNKS_PER_TRANSFER;
+export const AUTHORITY_CHUNK_TTL_MS = 60_000;
+export const MAX_OUTBOUND_CHALLENGES_PER_PEER = 4;
+
+export const ALLOWED_AUTHORITY_SIGNED_FRAME_KEYS: ReadonlySet<string> = new Set(['kind', 'delta']);
+export const ALLOWED_AUTHORITY_SIGNED_CHUNK_FRAME_KEYS: ReadonlySet<string> = new Set([
+  'kind',
+  'transferId',
+  'groupId',
+  'senderNodeId',
+  'index',
+  'total',
+  'sha256',
+  'dataBase64Url',
+  'signature',
+]);
+export const ALLOWED_MESH_CHALLENGE_FRAME_KEYS: ReadonlySet<string> = new Set(['kind', 'challenge']);
+export const ALLOWED_MESH_HELLO_FRAME_KEYS: ReadonlySet<string> = new Set(['kind']);
+
+/**
+ * Wire `kind` values strictly reserved for unencrypted/Ed25519 transport control frames.
+ * Symmetric application envelopes (`sendEnvelope`) MUST NEVER use these kinds.
+ */
+export const RESERVED_MESH_CONTROL_KINDS: ReadonlySet<string> = new Set([
+  'mesh.challenge',
+  'mesh.hello',
+  'mesh.auth',
+  'mesh.auth.ok',
+  'authority.signed',
+  'authority.signed.chunk',
+]);
+
+export interface WsMeshTransportOptions {
+  readonly preAuthTimeoutMs?: number | undefined;
+  readonly nowFn?: (() => number) | undefined;
+  readonly maxUnauthenticatedSockets?: number | undefined;
+  readonly maxUnauthenticatedPerIp?: number | undefined;
+}
+
+export interface InboundPeerSocketData {
+  readonly connId: string;
+  readonly peerId: string;
+  readonly remoteIp: string;
+  readonly challenge: string;
+  readonly connectedAt: number;
+  authenticated: boolean;
+  verifiedPeerId: string | null;
+  helloReplies: number;
+  authFailures: number;
+}
+
+export interface PersistedGroupMaterial {
+  readonly groupId: string;
+  readonly groupName: string;
+  readonly joinKeyFingerprint: string;
+  readonly joinVerifier: string;
+  readonly nodeKeys: NodeKeyBundle;
+  readonly keyEpochs: readonly KeyEpochEntry[];
+}
+
+export interface ClusterMemberView {
+  readonly nodeId: string;
+  readonly label: string;
+  readonly version: string;
+  readonly identityPublicPem: string;
+  readonly agreementPublicPem: string;
+  readonly revoked: boolean;
+  readonly removedUnder?: string | undefined;
+}
+
+export interface ClusterGroupStatus {
+  readonly inGroup: boolean;
+  readonly nodeId: string;
+  readonly label: string;
+  readonly version: string;
+  readonly groupId: string | null;
+  readonly groupName: string | null;
+  readonly keyGeneration: number;
+  readonly authorityDigest: string | null;
+  readonly members: readonly ClusterMemberView[];
+  readonly replicatedConfigCount: number;
+  readonly heldConfigEditCount: number;
+  readonly synced: boolean;
+  readonly elections: readonly SurfaceElectionSnapshot[];
+  readonly roles: Readonly<Record<ClusterRoleName, { readonly held: boolean; readonly holder: string | null }>>;
+}
+
+export interface ClusterGroupRuntimeOptions {
+  readonly db: Database;
+  readonly nodeId?: string | undefined;
+  readonly label?: string | undefined;
+  readonly version?: string | undefined;
+  readonly secretStore?: ClusterSecretStore | undefined;
+  readonly clock?: ClusterClock | undefined;
+  readonly transport?: ClusterTransport | undefined;
+  readonly graceWindowMs?: number | undefined;
+}
+
+export interface ClusterRuntimeTelemetry {
+  readonly acceptedFrames: number;
+  readonly rejectedFrames: number;
+  readonly lastRejectionReason: string | null;
+}
+
+export const MAX_KEY_EPOCH_JUMP = 1024;
+export const MAX_REVISION_JUMP = 1024;
+
+export const ADMISSION_WINDOW_MS = 60_000;
+export const ADMISSION_MAX_FAILURES = 5;
+export const ADMISSION_GLOBAL_MAX_FAILURES = 20;
+export const ADMISSION_GLOBAL_MAX_IN_FLIGHT = 4;
+export const CANONICAL_KEY_EPOCH_ID_PATTERN = /^[1-9]\d*$/;
+
+export const ALLOWED_PERSISTED_GROUP_MATERIAL_KEYS: ReadonlySet<string> = new Set([
+  'groupId',
+  'groupName',
+  'joinKeyFingerprint',
+  'joinVerifier',
+  'nodeKeys',
+  'keyEpochs',
+]);
+
+export const ALLOWED_NODE_KEY_BUNDLE_KEYS: ReadonlySet<string> = new Set([
+  'identityPublicPem',
+  'identityPrivatePem',
+  'agreementPublicPem',
+  'agreementPrivatePem',
+]);
+
+export const ALLOWED_KEY_EPOCH_ENTRY_KEYS: ReadonlySet<string> = new Set([
+  'gen',
+  'keyBase64Url',
+  'createdAt',
+  'rotatedOutAt',
+  'revoked',
+]);
+
+export const ALLOWED_MESH_AUTH_FRAME_KEYS: ReadonlySet<string> = new Set([
+  'kind',
+  'groupId',
+  'nodeId',
+  'targetNodeId',
+  'challenge',
+  'clientChallenge',
+  'ts',
+  'signature',
+]);
+
+export const ALLOWED_MESH_AUTH_OK_FRAME_KEYS: ReadonlySet<string> = new Set([
+  'kind',
+  'groupId',
+  'nodeId',
+  'targetNodeId',
+  'challenge',
+  'clientChallenge',
+  'ts',
+  'signature',
+]);
+
+export const ALLOWED_CONFIG_SECRET_BUNDLE_KEYS: ReadonlySet<string> = new Set([
+  'secretKey',
+  'revision',
+  'origin',
+  'sealedByMember',
+]);

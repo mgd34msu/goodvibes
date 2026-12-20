@@ -1,11 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, ShieldAlert, Smartphone, Trash2, Upload } from 'lucide-react';
-import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient } from '@goodvibes/client-runtime';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
-import { sendTestPush, subscribeDevicePush, unsubscribeDevicePush } from '../lib/push-client.ts';
+import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
+import { inspectBrowserPushState, sendTestPush, subscribeDevicePush, unsubscribeDevicePush } from '../lib/push-client.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { resolveTabDeepLink, type TabDeepLinkRequest } from '../lib/work-deeplink.ts';
-import { InfraView } from './InfraView.tsx';
+import {
+  ClusterRoutesCard,
+  InfraView,
+  fetchClusterNodeRoutes,
+  type ClusterNodeRouteEntry,
+  type ClusterPowerSummary,
+} from './InfraView.tsx';
+import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PhoneNodeView } from './PhoneNodeView.tsx';
 
 export type PlacesTab = 'mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'phone' | 'power' | 'infra';
@@ -39,9 +49,31 @@ export function PlacesView(props: {
   readonly state: ClientRuntimeState;
   readonly activeCwd?: string | undefined;
   readonly initialTab?: PlacesTab | TabDeepLinkRequest<PlacesTab> | undefined;
+  readonly phoneExecutor?: PhoneNodeExecutor | undefined;
+  readonly activeRouteUrl?: string | undefined;
+  readonly poolEnvironments?: readonly EnvironmentPoolRecord[] | undefined;
+  readonly activeEnvironmentId?: string | undefined;
+  readonly onConnectClusterRoute?: ((route: ClusterNodeRouteEntry) => void) | undefined;
+  readonly onClusterRoutesLoaded?: ((routes: readonly ClusterNodeRouteEntry[]) => void) | undefined;
+  readonly onSelectEnvironment?: ((environmentId: string) => void) | undefined;
+  readonly onDisconnectEnvironment?: ((environmentId: string) => void) | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, state, activeCwd, initialTab, onNotify } = props;
+  const {
+    client,
+    state,
+    activeCwd,
+    initialTab,
+    phoneExecutor,
+    activeRouteUrl,
+    poolEnvironments,
+    activeEnvironmentId,
+    onConnectClusterRoute,
+    onClusterRoutesLoaded,
+    onSelectEnvironment,
+    onDisconnectEnvironment,
+    onNotify,
+  } = props;
   const { tab: requestedTab, seq: requestedSeq } = resolveTabDeepLink(initialTab);
   const [tab, setTab] = useState<PlacesTab>(requestedTab ?? 'mcp');
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
@@ -66,61 +98,252 @@ export function PlacesView(props: {
   const [chLabel, setChLabel] = useState('');
   const [chTarget, setChTarget] = useState('');
 
-  const [pairingBaseOrigin, setPairingBaseOrigin] = useState<string>(getDefaultPairingOrigin);
+  const [pairingBaseOrigin, setPairingBaseOrigin] = useState<string>(() => getDefaultPairingOrigin(client));
   const [pairingCode, setPairingCode] = useState<string | null>(null);
   const [pairingQrSvg, setPairingQrSvg] = useState('');
   const [pairingUrl, setPairingUrl] = useState('');
   const [pairedDevices, setPairedDevices] = useState<Array<{ id: string; name: string; principalId: string; scopes: readonly string[]; revokedAt?: number }>>([]);
+  const [relayStatus, setRelayStatus] = useState<{
+    readonly enabled: boolean;
+    readonly status: string;
+    readonly relayUrl?: string | undefined;
+    readonly rendezvousId?: string | null | undefined;
+    readonly activePipes?: number | undefined;
+    readonly words?: string | undefined;
+  } | null>(null);
+  const [relayCodes, setRelayCodes] = useState<Array<{ id: string; deviceId: string; name: string; revokedAt?: number }>>([]);
+  const [relayDeviceId, setRelayDeviceId] = useState('');
+  const [relayLabel, setRelayLabel] = useState('');
+  const [relayUrlInput, setRelayUrlInput] = useState('wss://relay.goodvibes.dev/ws');
+  const [mintedRelayPayload, setMintedRelayPayload] = useState('');
+  const [mintedRelayQrSvg, setMintedRelayQrSvg] = useState('');
+  const [passkeyCount, setPasskeyCount] = useState<number | null>(null);
+  const [clusterRoutes, setClusterRoutes] = useState<readonly ClusterNodeRouteEntry[]>([]);
+  const [clusterRoutesAvailable, setClusterRoutesAvailable] = useState(false);
+  const [clusterPower, setClusterPower] = useState<ClusterPowerSummary | undefined>(undefined);
+  const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
+  const notifyRpcErr = (err: unknown): void => {
+    if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
+  };
   const [pushDeviceId, setPushDeviceId] = useState('');
   const [pushEndpoint, setPushEndpoint] = useState('');
+  const [pushBusy, setPushBusy] = useState(false);
+  const [mintingPairing, setMintingPairing] = useState(false);
+  const [mintingRelay, setMintingRelay] = useState(false);
   const [powerStatus, setPowerStatus] = useState<PowerStatusView | null>(null);
   const [powerBusy, setPowerBusy] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<{
+    readonly title: string;
+    readonly message: string;
+    readonly confirmLabel: string;
+    readonly danger?: boolean | undefined;
+    readonly run: () => Promise<void>;
+  } | null>(null);
   const loadGenRef = useRef(0);
+  const pushBusyRef = useRef(false);
+  const mintingPairingRef = useRef(false);
+  const mintingRelayRef = useRef(false);
+  const pairingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const relayMintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+  const activeClientRef = useRef<GoodVibesClient | null>(client);
+  activeClientRef.current = client;
+  const activeTabRef = useRef<PlacesTab>(tab);
+  activeTabRef.current = tab;
+  const prevClientRef = useRef<GoodVibesClient | null>(client);
+  const hostGenRef = useRef(0);
+  const clientHostKeyRef = useRef<{ client: GoodVibesClient | null; key: number }>({ client, key: 0 });
+  if (clientHostKeyRef.current.client !== client) {
+    clientHostKeyRef.current = { client, key: clientHostKeyRef.current.key + 1 };
+  }
+  const clientHostKey = clientHostKeyRef.current.key;
+  const hostChangedSinceEffect = prevClientRef.current !== client;
+  const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
+    mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+
+  const clearPairingSecret = (): void => {
+    if (pairingTimerRef.current !== null) {
+      clearTimeout(pairingTimerRef.current);
+      pairingTimerRef.current = null;
+    }
+    setPairingCode(null);
+    setPairingQrSvg('');
+    setPairingUrl('');
+  };
+
+  const showPairingSecret = (code: string, url: string, svg: string, ttlMs = 300_000): void => {
+    if (pairingTimerRef.current !== null) {
+      clearTimeout(pairingTimerRef.current);
+    }
+    setPairingCode(code);
+    setPairingUrl(url);
+    setPairingQrSvg(svg);
+    pairingTimerRef.current = setTimeout(() => {
+      pairingTimerRef.current = null;
+      if (mountedRef.current) {
+        setPairingCode(null);
+        setPairingUrl('');
+        setPairingQrSvg('');
+      }
+    }, ttlMs);
+  };
+
+  const clearMintedRelaySecret = (): void => {
+    if (relayMintTimerRef.current !== null) {
+      clearTimeout(relayMintTimerRef.current);
+      relayMintTimerRef.current = null;
+    }
+    setMintedRelayPayload('');
+    setMintedRelayQrSvg('');
+  };
+
+  const showMintedRelaySecret = (payload: string, qrSvg: string, ttlMs = 300_000): void => {
+    if (relayMintTimerRef.current !== null) {
+      clearTimeout(relayMintTimerRef.current);
+    }
+    setMintedRelayPayload(payload);
+    setMintedRelayQrSvg(qrSvg);
+    relayMintTimerRef.current = setTimeout(() => {
+      relayMintTimerRef.current = null;
+      if (mountedRef.current) {
+        setMintedRelayPayload('');
+        setMintedRelayQrSvg('');
+      }
+    }, ttlMs);
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      hostGenRef.current += 1;
+      loadGenRef.current += 1;
+      pushBusyRef.current = false;
+      mintingPairingRef.current = false;
+      mintingRelayRef.current = false;
+      if (pairingTimerRef.current !== null) {
+        clearTimeout(pairingTimerRef.current);
+        pairingTimerRef.current = null;
+      }
+      if (relayMintTimerRef.current !== null) {
+        clearTimeout(relayMintTimerRef.current);
+        relayMintTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (prevClientRef.current !== client) {
+      prevClientRef.current = client;
+      hostGenRef.current += 1;
+      loadGenRef.current += 1;
+      pushBusyRef.current = false;
+      mintingPairingRef.current = false;
+      mintingRelayRef.current = false;
+      setPushBusy(false);
+      setMintingPairing(false);
+      setMintingRelay(false);
+      clearPairingSecret();
+      clearMintedRelaySecret();
+      setDisabledMod(null);
+      setConfirmAction(null);
+      setRemoteReady(false);
+      setMcpServers([]);
+      setSecretKeys([]);
+      setSecKey('');
+      setSecVal('');
+      setSchedules([]);
+      setChannels([]);
+      setPairingBaseOrigin(getDefaultPairingOrigin(client));
+      setPairedDevices([]);
+      setRelayStatus(null);
+      setRelayCodes([]);
+      setRelayDeviceId('');
+      setRelayLabel('');
+      setPasskeyCount(null);
+      setClusterRoutes([]);
+      setClusterRoutesAvailable(false);
+      setClusterPower(undefined);
+      setPushDeviceId('');
+      setPushEndpoint('');
+      setPowerStatus(null);
+      setPowerBusy(false);
+    }
+  }, [client]);
 
   const pairingAssessment = useMemo(() => assessPairingOrigin(pairingBaseOrigin), [pairingBaseOrigin]);
 
-  const loadTab = async (): Promise<void> => {
-    if (!client) return;
-    const targetTab = tab;
+  const loadTab = async (expectedTab: PlacesTab = tab): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient || activeClientRef.current !== reqClient) return;
+    if (activeTabRef.current !== expectedTab) return;
+    const reqHostGen = hostGenRef.current;
+    const targetTab = expectedTab;
     const reqGen = ++loadGenRef.current;
     setDisabledMod(null);
     try {
       if (targetTab === 'mcp') {
-        const res = await client.call<{ servers: typeof mcpServers }>('mcp.servers.list', {});
-        if (reqGen !== loadGenRef.current) return;
+        const res = await reqClient.call<{ servers: typeof mcpServers }>('mcp.servers.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setMcpServers(res.servers ?? []);
       } else if (targetTab === 'secrets') {
-        const res = await client.call<{ secrets: typeof secretKeys }>('secrets.list', {});
-        if (reqGen !== loadGenRef.current) return;
+        const res = await reqClient.call<{ secrets: typeof secretKeys }>('secrets.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setSecretKeys(res.secrets ?? []);
       } else if (targetTab === 'schedules') {
-        const res = await client.call<{ schedules: typeof schedules }>('schedules.list', {});
-        if (reqGen !== loadGenRef.current) return;
+        const res = await reqClient.call<{ schedules: typeof schedules }>('schedules.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setSchedules(res.schedules ?? []);
       } else if (targetTab === 'channels') {
-        const res = await client.call<{ profiles: typeof channels }>('channels.listProfiles', {});
-        if (reqGen !== loadGenRef.current) return;
+        const res = await reqClient.call<{ profiles: typeof channels }>('channels.listProfiles', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setChannels(res.profiles ?? []);
       } else if (targetTab === 'power') {
         setPowerBusy(true);
         try {
-          const res = await client.call<PowerStatusView>('power.status', {});
-          if (reqGen !== loadGenRef.current) return;
+          const res = await reqClient.call<PowerStatusView>('power.status', {});
+          if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
           setPowerStatus(res);
         } finally {
-          if (reqGen === loadGenRef.current) {
+          if (reqGen === loadGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeTabRef.current === targetTab) {
             setPowerBusy(false);
           }
         }
       } else if (targetTab === 'remote' || targetTab === 'phone') {
         setRemoteReady(false);
-        const res = await client.call<{ devices: typeof pairedDevices }>('remote.listDevices', {});
-        if (reqGen !== loadGenRef.current) return;
-        setPairedDevices(res.devices ?? []);
+        const res = await reqClient.call<{ devices: typeof pairedDevices }>('remote.listDevices', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+        const devs = res.devices ?? [];
+        const activeDevs = devs.filter((d) => !d.revokedAt);
+        setPairedDevices(devs);
+        setRelayDeviceId((prev) => (prev && activeDevs.some((d) => d.id === prev) ? prev : (activeDevs[0]?.id ?? '')));
+        setPushDeviceId((prev) => (prev && activeDevs.some((d) => d.id === prev) ? prev : (activeDevs[0]?.id ?? '')));
         setRemoteReady(true);
+
+        if (targetTab === 'remote') {
+          const [relayRes, codesRes, credsRes, routesRes] = await Promise.all([
+            reqClient.call<NonNullable<typeof relayStatus>>('relay.reachability.status', {}).catch(() => null),
+            reqClient.call<{ codes?: typeof relayCodes }>('relay.codes.list', {}).catch(() => null),
+            reqClient.call<{ credentials?: readonly unknown[] }>('stepup.credentials.list', {}).catch(() => null),
+            fetchClusterNodeRoutes(reqClient).catch(() => ({ available: false, source: 'disabled' as const, routes: [] })),
+          ]);
+          if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+          setRelayStatus(relayRes);
+          if (relayRes?.relayUrl) {
+            setRelayUrlInput(relayRes.relayUrl);
+          }
+          setRelayCodes(codesRes?.codes ?? []);
+          setPasskeyCount(Array.isArray(credsRes?.credentials) ? credsRes.credentials.length : null);
+          setClusterRoutes(routesRes.routes);
+          setClusterRoutesAvailable(routesRes.available);
+          setClusterPower('power' in routesRes ? routesRes.power : undefined);
+          if (routesRes.available) {
+            onClusterRoutesLoaded?.(routesRes.routes);
+          }
+        }
       }
     } catch (err) {
-      if (reqGen !== loadGenRef.current) return;
+      if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
       const modMap: Partial<Record<PlacesTab, string>> = {
         schedules: 'mod-schedules',
         channels: 'mod-channels',
@@ -129,7 +352,7 @@ export function PlacesView(props: {
         power: 'mod-power',
       };
       if (isRpcNotFound(err) && modMap[targetTab]) setDisabledMod(modMap[targetTab]!);
-      else onNotify(errMsg(err), 'error');
+      else notifyRpcErr(err);
     }
   };
 
@@ -138,6 +361,11 @@ export function PlacesView(props: {
   }, [requestedTab, requestedSeq]);
 
   useEffect(() => {
+    setConfirmAction(null);
+    if (tab !== 'remote') {
+      clearPairingSecret();
+      clearMintedRelaySecret();
+    }
     if (state.connection === 'connected') void loadTab();
     return () => {
       loadGenRef.current += 1;
@@ -146,13 +374,34 @@ export function PlacesView(props: {
   }, [tab, state.connection, client]);
 
   const enableMod = async (modId: string): Promise<void> => {
-    if (!client) return;
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
     try {
-      await client.call('modules.setEnabled', { moduleId: modId, enabled: true });
+      await callWithStepUp('modules.setEnabled', { moduleId: modId, enabled: true });
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
       onNotify(`Enabled ${modId}`, 'success');
       await loadTab();
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+    }
+  };
+
+  const runStepUpAwareRemoteRpc = async (
+    method: string,
+    params: Record<string, unknown>,
+    successMessage: string,
+  ): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
+    try {
+      await callWithStepUp(method, params);
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
+      await loadTab();
+      if (isCurrentHost(reqClient, reqHostGen)) onNotify(successMessage, 'info');
+    } catch (err) {
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
     }
   };
 
@@ -190,8 +439,15 @@ export function PlacesView(props: {
         </div>
       ) : (
         <>
-          {tab === 'phone' && remoteReady && (
-            <PhoneNodeView client={client} initialDevices={pairedDevices} onNotify={onNotify} />
+          {tab === 'phone' && remoteReady && !hostChangedSinceEffect && (
+            <PhoneNodeView
+              key={activeEnvironmentId ?? clientHostKey}
+              client={client}
+              executor={phoneExecutor}
+              initialDevices={pairedDevices}
+              isPrimaryHost={activeEnvironmentId === undefined || activeEnvironmentId === 'default'}
+              onNotify={onNotify}
+            />
           )}
 
           {tab === 'mcp' && (
@@ -206,21 +462,24 @@ export function PlacesView(props: {
                   className="gv-btn gv-btn-accent"
                   disabled={!mcpId.trim() || (!mcpCmd.trim() && !mcpUrl.trim())}
                   onClick={async () => {
-                    if (!client) return;
+                    const reqClient = client;
+                    if (!reqClient) return;
+                    const reqHostGen = hostGenRef.current;
                     try {
-                      await client.call('mcp.servers.add', {
+                      await callWithStepUp('mcp.servers.add', {
                         id: mcpId.trim(),
                         ...(mcpUrl.trim()
                           ? { transport: 'http', url: mcpUrl.trim() }
                           : { transport: 'stdio', command: mcpCmd.trim().split(/\s+/) }),
                       });
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setMcpId('');
                       setMcpCmd('');
                       setMcpUrl('');
                       await loadTab();
-                      onNotify('Connected MCP server & pinned tool digest', 'success');
+                      if (isCurrentHost(reqClient, reqHostGen)) onNotify('Connected MCP server & pinned tool digest', 'success');
                     } catch (err) {
-                      onNotify(errMsg(err), 'error');
+                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                     }
                   }}
                 >
@@ -229,17 +488,29 @@ export function PlacesView(props: {
                 <button
                   type="button"
                   className="gv-btn"
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      const res = await client.call<{ imported: string[]; warnings: string[] }>('mcp.servers.importProjectConfig', {
-                        workspaceRoot: activeCwd || '.',
-                      });
-                      await loadTab();
-                      onNotify(`Imported ${res.imported.length} server(s) from .mcp.json`, 'success');
-                    } catch (err) {
-                      onNotify(errMsg(err), 'error');
-                    }
+                  onClick={() => {
+                    const workspacePath = activeCwd || '.';
+                    setConfirmAction({
+                      title: 'Import Workspace .mcp.json?',
+                      message: `Importing "${workspacePath}/.mcp.json" registers and may execute configured local stdio commands or remote MCP endpoints. Only import from repositories you trust.`,
+                      confirmLabel: 'Import & Connect',
+                      danger: true,
+                      run: async () => {
+                        const reqClient = client;
+                        if (!reqClient) return;
+                        const reqHostGen = hostGenRef.current;
+                        try {
+                          const res = await callWithStepUp<{ imported: string[]; warnings: string[] }>('mcp.servers.importProjectConfig', {
+                            workspaceRoot: workspacePath,
+                          });
+                          if (!isCurrentHost(reqClient, reqHostGen)) return;
+                          await loadTab();
+                          if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Imported ${res.imported.length} server(s) from .mcp.json`, 'success');
+                        } catch (err) {
+                          if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                        }
+                      },
+                    });
                   }}
                 >
                   <Upload size={13} /> Import Workspace .mcp.json
@@ -256,15 +527,23 @@ export function PlacesView(props: {
                     <button
                       type="button"
                       className="gv-btn gv-btn-danger"
-                      onClick={async () => {
-                        if (!client) return;
-                        try {
-                          await client.call('mcp.servers.remove', { id: s.id });
-                          await loadTab();
-                        } catch (err) {
-                          onNotify(errMsg(err), 'error');
-                        }
-                      }}
+                      onClick={() => setConfirmAction({
+                        title: 'Disconnect MCP Server?',
+                        message: `Remove MCP server "${s.id}" (${s.transport}) and revoke its pinned tool digest?`,
+                        confirmLabel: 'Disconnect',
+                        danger: true,
+                        run: async () => {
+                          const reqClient = client;
+                          if (!reqClient) return;
+                          const reqHostGen = hostGenRef.current;
+                          try {
+                            await callWithStepUp('mcp.servers.remove', { id: s.id });
+                            if (isCurrentHost(reqClient, reqHostGen)) await loadTab();
+                          } catch (err) {
+                            if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                          }
+                        },
+                      })}
                     >
                       Disconnect
                     </button>
@@ -285,15 +564,18 @@ export function PlacesView(props: {
                   className="gv-btn gv-btn-accent"
                   disabled={!secKey.trim() || !secVal.trim()}
                   onClick={async () => {
-                    if (!client) return;
+                    const reqClient = client;
+                    if (!reqClient) return;
+                    const reqHostGen = hostGenRef.current;
                     try {
-                      await client.call('secrets.set', { key: secKey.trim(), value: secVal.trim() });
+                      await callWithStepUp('secrets.set', { key: secKey.trim(), value: secVal.trim() });
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setSecKey('');
                       setSecVal('');
                       await loadTab();
-                      onNotify('Encrypted and stored secret', 'success');
+                      if (isCurrentHost(reqClient, reqHostGen)) onNotify('Encrypted and stored secret', 'success');
                     } catch (err) {
-                      onNotify(errMsg(err), 'error');
+                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                     }
                   }}
                 >
@@ -308,15 +590,24 @@ export function PlacesView(props: {
                     <button
                       type="button"
                       className="gv-icon-btn"
-                      onClick={async () => {
-                        if (!client) return;
-                        try {
-                          await client.call('secrets.delete', { key: k.key });
-                          await loadTab();
-                        } catch (err) {
-                          onNotify(errMsg(err), 'error');
-                        }
-                      }}
+                      aria-label={`Delete secret ${k.key}`}
+                      onClick={() => setConfirmAction({
+                        title: 'Delete Encrypted Secret?',
+                        message: `Permanently delete secret "${k.key}" (${k.scope}) from encrypted storage? This cannot be undone.`,
+                        confirmLabel: 'Delete Secret',
+                        danger: true,
+                        run: async () => {
+                          const reqClient = client;
+                          if (!reqClient) return;
+                          const reqHostGen = hostGenRef.current;
+                          try {
+                            await callWithStepUp('secrets.delete', { key: k.key });
+                            if (isCurrentHost(reqClient, reqHostGen)) await loadTab();
+                          } catch (err) {
+                            if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                          }
+                        },
+                      })}
                     >
                       <Trash2 size={13} />
                     </button>
@@ -338,15 +629,18 @@ export function PlacesView(props: {
                   className="gv-btn gv-btn-accent"
                   disabled={!schName.trim() || !schPrompt.trim()}
                   onClick={async () => {
-                    if (!client) return;
+                    const reqClient = client;
+                    if (!reqClient) return;
+                    const reqHostGen = hostGenRef.current;
                     try {
-                      await client.call('schedules.create', { name: schName.trim(), cron: schCron.trim(), prompt: schPrompt.trim() });
+                      await callWithStepUp('schedules.create', { name: schName.trim(), cron: schCron.trim(), prompt: schPrompt.trim() });
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setSchName('');
                       setSchPrompt('');
                       await loadTab();
-                      onNotify('Scheduled cron job', 'success');
+                      if (isCurrentHost(reqClient, reqHostGen)) onNotify('Scheduled cron job', 'success');
                     } catch (err) {
-                      onNotify(errMsg(err), 'error');
+                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                     }
                   }}
                 >
@@ -365,12 +659,14 @@ export function PlacesView(props: {
                       type="checkbox"
                       checked={s.enabled}
                       onChange={async (e) => {
-                        if (!client) return;
+                        const reqClient = client;
+                        if (!reqClient) return;
+                        const reqHostGen = hostGenRef.current;
                         try {
-                          await client.call('schedules.toggle', { id: s.id, enabled: e.target.checked });
-                          await loadTab();
+                          await callWithStepUp('schedules.toggle', { id: s.id, enabled: e.target.checked });
+                          if (isCurrentHost(reqClient, reqHostGen)) await loadTab();
                         } catch (err) {
-                          onNotify(errMsg(err), 'error');
+                          if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                         }
                       }}
                     />
@@ -397,15 +693,18 @@ export function PlacesView(props: {
                   className="gv-btn gv-btn-accent"
                   disabled={!chLabel.trim() || !chTarget.trim()}
                   onClick={async () => {
-                    if (!client) return;
+                    const reqClient = client;
+                    if (!reqClient) return;
+                    const reqHostGen = hostGenRef.current;
                     try {
-                      await client.call('channels.upsertProfile', { kind: chKind, label: chLabel.trim(), target: chTarget.trim() });
+                      await callWithStepUp('channels.upsertProfile', { kind: chKind, label: chLabel.trim(), target: chTarget.trim() });
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setChLabel('');
                       setChTarget('');
                       await loadTab();
-                      onNotify('Saved channel profile', 'success');
+                      if (isCurrentHost(reqClient, reqHostGen)) onNotify('Saved channel profile', 'success');
                     } catch (err) {
-                      onNotify(errMsg(err), 'error');
+                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                     }
                   }}
                 >
@@ -452,40 +751,55 @@ export function PlacesView(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={pairingAssessment.posture === 'invalid'}
+                  disabled={mintingPairing || pairingAssessment.posture === 'invalid'}
                   onClick={async () => {
-                    if (!client) return;
+                    const reqClient = client;
+                    if (!reqClient || mintingPairingRef.current) return;
+                    const reqHostGen = hostGenRef.current;
                     const assessment = assessPairingOrigin(pairingBaseOrigin);
                     if (assessment.posture === 'invalid') {
                       onNotify(assessment.warning ?? 'Enter a valid http:// or https:// pairing origin', 'error');
                       return;
                     }
-                    const effectiveOrigin = savePairingOrigin(assessment.origin) ?? assessment.origin;
+                    const effectiveOrigin = savePairingOrigin(assessment.origin, reqClient) ?? assessment.origin;
+                    mintingPairingRef.current = true;
+                    setMintingPairing(true);
                     try {
                       try {
-                        const qr = await client.call<{ code: string; url: string; svg: string }>('remote.pairingQr', {
+                        const qr = await callWithStepUp<{ code: string; url: string; svg: string }>('remote.pairingQr', {
                           baseUrl: effectiveOrigin,
                           ttlMs: 300_000,
                         });
-                        setPairingCode(qr.code);
-                        setPairingUrl(qr.url);
-                        setPairingQrSvg(qr.svg);
-                      } catch {
-                        const res = await client.call<{ code: string }>('remote.createPairingCode', { ttlMs: 300_000 });
-                        setPairingCode(res.code);
-                        setPairingQrSvg('');
-                        setPairingUrl('');
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        if (activeTabRef.current === 'remote') {
+                          showPairingSecret(qr.code, qr.url, qr.svg, 300_000);
+                        }
+                      } catch (qrErr) {
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        if (isStepUpCancelledError(qrErr)) throw qrErr;
+                        const res = await callWithStepUp<{ code: string }>('remote.createPairingCode', { ttlMs: 300_000 });
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        if (activeTabRef.current === 'remote') {
+                          showPairingSecret(res.code, '', '', 300_000);
+                        }
                       }
                       onNotify('Issued 5-minute single-use pairing code', 'success');
                     } catch (err) {
-                      onNotify(errMsg(err), 'error');
+                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                    } finally {
+                      mintingPairingRef.current = false;
+                      if (isCurrentHost(reqClient, reqHostGen)) setMintingPairing(false);
                     }
                   }}
                 >
-                  Generate Pairing Code &amp; QR
+                  {mintingPairing ? 'Generating…' : 'Generate Pairing Code & QR'}
                 </button>
                 {pairingCode && (
                   <div className="gv-dest-stack" style={{ alignItems: 'center' }}>
+                    <div className="gv-row-between" style={{ width: '100%' }}>
+                      <span className="gv-muted" style={{ fontSize: 11 }}>Expires in 5 min (auto-clears on tab switch)</span>
+                      <button type="button" className="gv-btn" onClick={clearPairingSecret}>Dismiss</button>
+                    </div>
                     <pre className="gv-code" style={{ fontSize: 18, letterSpacing: '0.15em', textAlign: 'center', width: '100%' }}>{pairingCode}</pre>
                     {pairingQrSvg && (
                       <img
@@ -504,11 +818,29 @@ export function PlacesView(props: {
                   <button
                     type="button"
                     className="gv-btn gv-btn-accent"
-                    disabled={!pushDeviceId.trim()}
+                    disabled={pushBusy || !pushDeviceId.trim()}
                     onClick={async () => {
-                      if (!client) return;
+                      const reqClient = client;
+                      if (!reqClient || pushBusyRef.current) return;
+                      const reqHostGen = hostGenRef.current;
+                      pushBusyRef.current = true;
+                      setPushBusy(true);
                       try {
-                        const res = await subscribeDevicePush(client, pushDeviceId.trim());
+                        const inspected = await inspectBrowserPushState(reqClient);
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        let forceTakeover = false;
+                        if (inspected.ownedByOtherHost) {
+                          const confirmed =
+                            typeof window !== 'undefined' && typeof window.confirm === 'function'
+                              ? window.confirm(
+                                  `Web Push is currently bound to another daemon host (${inspected.ownerScope ?? 'another host'}). Switching this browser's push subscription to the current host will stop push notifications from the previous host. Continue?`,
+                                )
+                              : false;
+                          if (!confirmed) return;
+                          forceTakeover = true;
+                        }
+                        const res = await subscribeDevicePush(reqClient, pushDeviceId.trim(), { forceTakeover });
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
                         onNotify(
                           res.rotated
                             ? 'Rotated VAPID key and subscribed this browser to Web Push'
@@ -516,23 +848,33 @@ export function PlacesView(props: {
                           'success',
                         );
                       } catch (err) {
-                        onNotify(errMsg(err), 'error');
+                        if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                      } finally {
+                        pushBusyRef.current = false;
+                        if (isCurrentHost(reqClient, reqHostGen)) setPushBusy(false);
                       }
                     }}
                   >
-                    Subscribe This Browser (VAPID)
+                    {pushBusy ? 'Working…' : 'Subscribe This Browser (VAPID)'}
                   </button>
                   <button
                     type="button"
                     className="gv-btn"
-                    disabled={!pushDeviceId.trim()}
+                    disabled={pushBusy || !pushDeviceId.trim()}
                     onClick={async () => {
-                      if (!client) return;
+                      const reqClient = client;
+                      if (!reqClient || pushBusyRef.current) return;
+                      const reqHostGen = hostGenRef.current;
+                      pushBusyRef.current = true;
+                      setPushBusy(true);
                       try {
-                        await sendTestPush(client, pushDeviceId.trim());
-                        onNotify('Sent test Web Push notification', 'success');
+                        await sendTestPush(reqClient, pushDeviceId.trim());
+                        if (isCurrentHost(reqClient, reqHostGen)) onNotify('Sent test Web Push notification', 'success');
                       } catch (err) {
-                        onNotify(errMsg(err), 'error');
+                        if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                      } finally {
+                        pushBusyRef.current = false;
+                        if (isCurrentHost(reqClient, reqHostGen)) setPushBusy(false);
                       }
                     }}
                   >
@@ -541,9 +883,22 @@ export function PlacesView(props: {
                   <button
                     type="button"
                     className="gv-btn gv-btn-danger"
+                    disabled={pushBusy}
                     onClick={async () => {
-                      await unsubscribeDevicePush(client, pushDeviceId.trim() || undefined);
-                      onNotify('Unsubscribed browser from Web Push', 'info');
+                      const reqClient = client;
+                      if (pushBusyRef.current) return;
+                      const reqHostGen = hostGenRef.current;
+                      pushBusyRef.current = true;
+                      setPushBusy(true);
+                      try {
+                        await unsubscribeDevicePush(reqClient, pushDeviceId.trim() || undefined);
+                        if (isCurrentHost(reqClient, reqHostGen)) onNotify('Unsubscribed browser from Web Push', 'info');
+                      } catch (err) {
+                        if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                      } finally {
+                        pushBusyRef.current = false;
+                        if (isCurrentHost(reqClient, reqHostGen)) setPushBusy(false);
+                      }
                     }}
                   >
                     Unsubscribe
@@ -555,12 +910,17 @@ export function PlacesView(props: {
                   className="gv-btn"
                   disabled={!pushDeviceId.trim() || !pushEndpoint.trim()}
                   onClick={async () => {
-                    if (!client) return;
+                    const reqClient = client;
+                    if (!reqClient) return;
+                    const reqHostGen = hostGenRef.current;
                     try {
-                      await client.call('remote.registerPush', { deviceId: pushDeviceId.trim(), endpoint: pushEndpoint.trim() });
+                      await callWithStepUp('remote.registerPush', { deviceId: pushDeviceId.trim(), endpoint: pushEndpoint.trim() });
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setPushEndpoint('');
                       onNotify('Registered push notification endpoint', 'success');
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
+                    } catch (err) {
+                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                    }
                   }}
                 >
                   Register Manual Endpoint
@@ -568,7 +928,14 @@ export function PlacesView(props: {
               </div>
 
               <div className="gv-card">
-                <strong>Paired Devices ({pairedDevices.length})</strong>
+                <div className="gv-row-between">
+                  <strong>Paired Devices ({pairedDevices.length})</strong>
+                  {passkeyCount !== null && (
+                    <span className={`gv-pill ${passkeyCount > 0 ? 'gv-pill-ok' : ''}`}>
+                      {passkeyCount} step-up passkey{passkeyCount === 1 ? '' : 's'}
+                    </span>
+                  )}
+                </div>
                 {pairedDevices.length === 0 ? (
                   <div className="gv-muted" style={{ fontSize: 12 }}>No paired remote devices yet.</div>
                 ) : (
@@ -584,14 +951,13 @@ export function PlacesView(props: {
                         <button
                           type="button"
                           className="gv-btn gv-btn-danger"
-                          onClick={async () => {
-                            if (!client) return;
-                            try {
-                              await client.call('remote.revokeDevice', { deviceId: d.id });
-                              await loadTab();
-                              onNotify(`Revoked ${d.name}`, 'info');
-                            } catch (err) { onNotify(errMsg(err), 'error'); }
-                          }}
+                          onClick={() => setConfirmAction({
+                            title: 'Revoke Paired Device?',
+                            message: `Revoke access for paired device "${d.name}" (${d.id})? Any active sessions from this device will be disconnected.`,
+                            confirmLabel: 'Revoke Device',
+                            danger: true,
+                            run: () => runStepUpAwareRemoteRpc('remote.revokeDevice', { deviceId: d.id }, `Revoked ${d.name}`),
+                          })}
                         >
                           Revoke
                         </button>
@@ -600,11 +966,161 @@ export function PlacesView(props: {
                   ))
                 )}
               </div>
+
+              <div className="gv-card" data-relay-pairing-panel="true">
+                <div className="gv-row-between">
+                  <strong>E2EE Relay Connection &amp; Pairing</strong>
+                  <span className={`gv-pill ${relayStatus?.status === 'registered' ? 'gv-pill-ok' : relayStatus?.enabled ? 'gv-pill-warn' : ''}`}>
+                    {relayStatus?.status ?? 'unavailable'}
+                  </span>
+                </div>
+                <div className="gv-muted" style={{ fontSize: 12 }}>
+                  {relayStatus?.words ?? 'Mint a per-device gvrelay1.* payload to connect through a zero-knowledge E2EE relay when direct LAN/Tailnet access is unavailable.'}
+                </div>
+                {relayStatus?.rendezvousId && (
+                  <div className="gv-row-wrap" style={{ fontSize: 11, gap: 6 }}>
+                    <span className="gv-pill gv-mono">rid: {relayStatus.rendezvousId.slice(0, 18)}…</span>
+                    <span className="gv-pill">pipes: {relayStatus.activePipes ?? 0}</span>
+                  </div>
+                )}
+                <input
+                  className="gv-input"
+                  aria-label="Relay WebSocket URL"
+                  placeholder="wss://relay.goodvibes.dev/ws"
+                  value={relayUrlInput}
+                  onChange={(e) => setRelayUrlInput(e.target.value)}
+                />
+                <div className="gv-row">
+                  <input
+                    className="gv-input"
+                    style={{ flex: 1 }}
+                    aria-label="Relay target device ID"
+                    placeholder="Paired Device ID"
+                    value={relayDeviceId}
+                    onChange={(e) => setRelayDeviceId(e.target.value)}
+                  />
+                  <input
+                    className="gv-input"
+                    style={{ flex: 1 }}
+                    aria-label="Relay pairing label"
+                    placeholder="Label (optional)"
+                    value={relayLabel}
+                    onChange={(e) => setRelayLabel(e.target.value)}
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="gv-btn gv-btn-accent"
+                  disabled={mintingRelay || !relayDeviceId.trim() || !relayUrlInput.trim()}
+                  onClick={async () => {
+                    const reqClient = client;
+                    if (!reqClient || mintingRelayRef.current) return;
+                    const reqHostGen = hostGenRef.current;
+                    const dev = pairedDevices.find((d) => d.id === relayDeviceId.trim());
+                    mintingRelayRef.current = true;
+                    setMintingRelay(true);
+                    try {
+                      const res = await callWithStepUp<{
+                        payload: string;
+                        qr?: { readonly svg?: string };
+                      }>('relay.pairing.mint', {
+                        deviceId: relayDeviceId.trim(),
+                        name: dev?.name ?? 'Relay Client',
+                        relayUrl: relayUrlInput.trim(),
+                        ...(relayLabel.trim() ? { label: relayLabel.trim() } : {}),
+                      });
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
+                      if (activeTabRef.current === 'remote') {
+                        showMintedRelaySecret(res.payload, res.qr?.svg ?? '', 300_000);
+                      }
+                      await loadTab();
+                      if (isCurrentHost(reqClient, reqHostGen)) onNotify('Minted E2EE relay pairing payload (auto-clears in 5 min)', 'success');
+                    } catch (err) {
+                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                    } finally {
+                      mintingRelayRef.current = false;
+                      if (isCurrentHost(reqClient, reqHostGen)) setMintingRelay(false);
+                    }
+                  }}
+                >
+                  {mintingRelay ? 'Minting…' : 'Mint Relay Pairing (gvrelay1)'}
+                </button>
+                {mintedRelayPayload && (
+                  <div className="gv-dest-stack" style={{ alignItems: 'center' }}>
+                    <div className="gv-row-between" style={{ width: '100%' }}>
+                      <span className="gv-muted" style={{ fontSize: 11 }}>Sensitive E2EE relay credential (auto-clears on tab switch or after 5 min)</span>
+                      <button type="button" className="gv-btn" onClick={clearMintedRelaySecret}>Dismiss</button>
+                    </div>
+                    <pre className="gv-code" style={{ width: '100%', fontSize: 11, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
+                      {mintedRelayPayload}
+                    </pre>
+                    {mintedRelayQrSvg && (
+                      <img
+                        src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(mintedRelayQrSvg)}`}
+                        alt="Relay Pairing QR Code"
+                        style={{ width: 160, height: 160, borderRadius: 8, background: '#fff', padding: 6 }}
+                      />
+                    )}
+                  </div>
+                )}
+                {relayCodes.length > 0 && (
+                  <>
+                    <div className="gv-section-label">Active Relay Codes ({relayCodes.length})</div>
+                    {relayCodes.map((c) => (
+                      <div key={c.id} className="gv-row-between" style={{ fontSize: 12 }}>
+                        <span><strong>{c.name}</strong> <code>({c.deviceId})</code></span>
+                        {c.revokedAt ? (
+                          <span className="gv-pill">revoked</span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="gv-btn gv-btn-danger"
+                            onClick={() => setConfirmAction({
+                              title: 'Revoke Relay Code?',
+                              message: `Revoke E2EE relay pairing code for "${c.name}" (${c.deviceId})?`,
+                              confirmLabel: 'Revoke Code',
+                              danger: true,
+                              run: () => runStepUpAwareRemoteRpc('relay.codes.revoke', { id: c.id }, `Revoked relay code for ${c.name}`),
+                            })}
+                          >
+                            Revoke
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </>
+                )}
+              </div>
+
+              <ClusterRoutesCard
+                routes={clusterRoutes}
+                available={clusterRoutesAvailable}
+                power={clusterPower}
+                activeRouteUrl={activeRouteUrl}
+                poolEnvironments={poolEnvironments}
+                activeEnvironmentId={activeEnvironmentId}
+                onConnectRoute={onConnectClusterRoute}
+                onSelectEnvironment={onSelectEnvironment}
+                onDisconnectEnvironment={onDisconnectEnvironment}
+                onRefresh={() => void loadTab()}
+              />
             </div>
           )}
 
           {tab === 'infra' && (
-            <InfraView client={client} state={state} onNotify={onNotify} />
+            <InfraView
+              key={activeEnvironmentId ?? clientHostKey}
+              client={client}
+              state={state}
+              activeRouteUrl={activeRouteUrl}
+              poolEnvironments={poolEnvironments}
+              activeEnvironmentId={activeEnvironmentId}
+              onConnectClusterRoute={onConnectClusterRoute}
+              onClusterRoutesLoaded={onClusterRoutesLoaded}
+              onSelectEnvironment={onSelectEnvironment}
+              onDisconnectEnvironment={onDisconnectEnvironment}
+              onNotify={onNotify}
+            />
           )}
 
           {tab === 'power' && (() => {
@@ -627,20 +1143,22 @@ export function PlacesView(props: {
                     className={`gv-btn ${hasActiveLeases ? 'gv-btn-danger' : 'gv-btn-accent'}`}
                     disabled={powerBusy || disconnected}
                     onClick={async () => {
-                      if (!client || powerBusy || state.connection !== 'connected') return;
+                      const reqClient = client;
+                      if (!reqClient || powerBusy || state.connection !== 'connected') return;
+                      const reqHostGen = hostGenRef.current;
                       const opGen = ++loadGenRef.current;
                       setPowerBusy(true);
                       try {
                         const res = hasActiveLeases
-                          ? await client.call<{ released: number; status: PowerStatusView }>('power.keepAwake.release', { all: true })
-                          : await client.call<{ status: PowerStatusView }>('power.keepAwake.acquire', { reason: 'GoodVibes WebUI keep-awake', source: 'webui' });
-                        if (opGen !== loadGenRef.current) return;
+                          ? await callWithStepUp<{ released: number; status: PowerStatusView }>('power.keepAwake.release', { all: true })
+                          : await callWithStepUp<{ status: PowerStatusView }>('power.keepAwake.acquire', { reason: 'GoodVibes WebUI keep-awake', source: 'webui' });
+                        if (opGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'power') return;
                         setPowerStatus(res.status);
                       } catch (err) {
-                        if (opGen !== loadGenRef.current) return;
-                        onNotify(errMsg(err), 'error');
+                        if (opGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'power') return;
+                        notifyRpcErr(err);
                       } finally {
-                        if (opGen === loadGenRef.current) {
+                        if (opGen === loadGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeTabRef.current === 'power') {
                           setPowerBusy(false);
                         }
                       }
@@ -669,6 +1187,26 @@ export function PlacesView(props: {
           })()}
         </>
       )}
+      <ConfirmDialog
+        open={confirmAction !== null}
+        title={confirmAction?.title ?? ''}
+        message={confirmAction?.message ?? ''}
+        confirmLabel={confirmAction?.confirmLabel ?? 'Confirm'}
+        danger={confirmAction?.danger}
+        onCancel={() => setConfirmAction(null)}
+        onConfirm={() => {
+          const pending = confirmAction;
+          setConfirmAction(null);
+          if (pending) void pending.run();
+        }}
+      />
+      <StepUpVerificationModal
+        open={pendingPrompt !== null}
+        prompt={pendingPrompt}
+        client={client}
+        onCancel={handleCancel}
+        onVerified={handleVerified}
+      />
     </div>
   );
 }

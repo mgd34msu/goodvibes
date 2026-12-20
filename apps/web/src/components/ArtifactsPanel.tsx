@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Copy, Download, FileCode2, X } from 'lucide-react';
 import type { MessageRecord } from '@goodvibes/contracts';
-import { safeAtob } from '../lib/safe-browser.ts';
+import { safeAtob, safeCopyText } from '../lib/safe-browser.ts';
 import { HighlightedCodeBlock } from '../lib/syntax.tsx';
 import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
 
@@ -11,6 +11,7 @@ export interface SessionArtifact {
   readonly language: string;
   readonly content: string;
   readonly messageId: string;
+  readonly isAttachment?: boolean | undefined;
 }
 
 /** Extract fenced code/SVG/JSON/Markdown artifacts AND file attachments from session messages cleanly. */
@@ -18,16 +19,20 @@ export function extractSessionArtifacts(messages: readonly MessageRecord[]): Ses
   const out: SessionArtifact[] = [];
   const fenceRe = /```([a-zA-Z0-9_+-]*)(?:[ \t]+([^\n]+))?\n([\s\S]*?)```/g;
   for (const msg of messages) {
-    for (const att of msg.attachments ?? []) {
+    for (const att of Array.isArray(msg.attachments) ? msg.attachments : []) {
+      if (!att || typeof att !== 'object') continue;
+      const mime = typeof att.mimeType === 'string' ? att.mimeType.trim() : '';
+      const name = typeof att.name === 'string' && att.name.trim() ? att.name : 'attachment';
       out.push({
         id: `${msg.id}_att_${att.id}`,
-        title: `Attachment: ${att.name}`,
-        language: att.mimeType === 'application/pdf' ? 'pdf' : isSafeAttachmentImageMime(att.mimeType) ? 'image' : 'text',
-        content: att.dataBase64 ? `data:${att.mimeType};base64,${att.dataBase64}` : (att.path ?? att.name),
+        title: `Attachment: ${name}`,
+        language: mime === 'application/pdf' ? 'pdf' : isSafeAttachmentImageMime(mime) ? 'image' : 'text',
+        content: typeof att.dataBase64 === 'string' && att.dataBase64 ? `data:${mime || 'application/octet-stream'};base64,${att.dataBase64}` : (att.path ?? name),
         messageId: msg.id,
+        isAttachment: true,
       });
     }
-    if (msg.role !== 'assistant' || !msg.content) continue;
+    if (msg.role !== 'assistant' || typeof msg.content !== 'string' || !msg.content) continue;
     let match: RegExpExecArray | null;
     let idx = 0;
     while ((match = fenceRe.exec(msg.content)) !== null) {
@@ -42,6 +47,7 @@ export function extractSessionArtifacts(messages: readonly MessageRecord[]): Ses
         language: lang,
         content: body,
         messageId: msg.id,
+        isAttachment: false,
       });
     }
   }
@@ -63,7 +69,7 @@ export function ArtifactsPanel(props: {
   const active = artifacts.find((a) => a.id === selectedId) ?? artifacts[artifacts.length - 1];
 
   const downloadArtifact = (art: SessionArtifact): void => {
-    const dataUriMatch = /^data:([^;,]+);base64,(.+)$/.exec(art.content);
+    const dataUriMatch = art.isAttachment ? /^data:([^;,]+);base64,([\s\S]+)$/i.exec(art.content) : null;
     let blob: Blob;
     let ext = art.language === 'typescript' || art.language === 'ts' ? 'ts'
       : art.language === 'javascript' || art.language === 'js' ? 'js'
@@ -75,8 +81,11 @@ export function ArtifactsPanel(props: {
       : art.language === 'pdf' ? 'pdf'
       : 'txt';
     if (dataUriMatch) {
-      const mime = dataUriMatch[1] ?? 'application/octet-stream';
-      const b64 = dataUriMatch[2] ?? '';
+      const rawMime = (dataUriMatch[1] ?? 'application/octet-stream').trim().toLowerCase();
+      const safeMime = rawMime === 'application/pdf' || isSafeAttachmentImageMime(rawMime)
+        ? rawMime
+        : 'application/octet-stream';
+      const b64 = (dataUriMatch[2] ?? '').replace(/\s+/g, '');
       const raw = safeAtob(b64);
       if (raw === null) {
         onNotify('Could not decode malformed base64 artifact payload', 'error');
@@ -84,12 +93,12 @@ export function ArtifactsPanel(props: {
       }
       const bytes = new Uint8Array(raw.length);
       for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
-      blob = new Blob([bytes], { type: mime });
-      if (mime === 'application/pdf') ext = 'pdf';
-      else if (mime === 'image/png') ext = 'png';
-      else if (mime === 'image/jpeg') ext = 'jpg';
-      else if (mime === 'image/webp') ext = 'webp';
-      else if (mime === 'image/gif') ext = 'gif';
+      blob = new Blob([bytes], { type: safeMime });
+      if (safeMime === 'application/pdf') ext = 'pdf';
+      else if (safeMime === 'image/png') ext = 'png';
+      else if (safeMime === 'image/jpeg') ext = 'jpg';
+      else if (safeMime === 'image/webp') ext = 'webp';
+      else if (safeMime === 'image/gif') ext = 'gif';
     } else {
       blob = new Blob([art.content], { type: 'text/plain;charset=utf-8' });
     }
@@ -160,8 +169,12 @@ export function ArtifactsPanel(props: {
                       type="button"
                       className="gv-btn"
                       onClick={() => {
-                        void navigator.clipboard.writeText(active.content).catch(() => {});
-                        onNotify('Copied artifact', 'info');
+                        void safeCopyText(active.content).then((ok) => {
+                          onNotify(
+                            ok ? 'Copied artifact' : 'Clipboard unavailable in this browser context',
+                            ok ? 'info' : 'error',
+                          );
+                        });
                       }}
                     >
                       <Copy size={12} /> Copy

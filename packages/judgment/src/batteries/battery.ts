@@ -9,7 +9,7 @@ import type {
   ScoreCriteria,
   ScoreQuestion,
 } from '../port/types.ts';
-import { choice, noul, score } from '../port/types.ts';
+import { choice, noul, resolveYesNoBandForPort, score } from '../port/types.ts';
 import {
   assertBand,
   assertChoiceBand,
@@ -155,11 +155,11 @@ export interface Battery<Items extends BatteryItems> extends BatteryDefinition<I
 
 export type AnyReading = YesNoReading | ChoiceReading | ScoreReading;
 
-/** Reads one answer through its item's band. */
-export function readItem(item: BatteryItem, answer: unknown): AnyReading {
-  if (item.kind === 'yes-no') return readYesNo(answer as Parameters<typeof readYesNo>[0], item.band);
-  if (item.kind === 'choice') return readChoice(answer as Parameters<typeof readChoice>[0], item.band as ChoiceBand);
-  return readScore(answer as Parameters<typeof readScore>[0], item.band);
+/** Reads one answer through its item's band (or an optional calibrated yes/no band override). */
+export function readItem(item: BatteryItem, answer: unknown, yesNoBandOverride?: YesNoBand): AnyReading {
+  if (item.kind === 'yes-no') return readYesNo(answer as Parameters<typeof readYesNo>[0], yesNoBandOverride ?? item.band);
+  if (item.kind === 'choice') return readChoice(answer as Parameters<typeof readChoice>[0], item.band as ChoiceBand, Object.keys(item.question.criteria));
+  return readScore(answer as Parameters<typeof readScore>[0], item.band, item.question.criteria.length);
 }
 
 /** The answer a reading settles on: the likelier side of a yes/no, the chosen option, the nearest level. */
@@ -200,7 +200,7 @@ function assertItemBands(battery: string, itemName: string, item: BatteryItem): 
 /** Whether an expectation is an answer the question could give. */
 function isPossibleAnswer(item: BatteryItem, expected: unknown): boolean {
   if (item.kind === 'yes-no') return expected === 'yes' || expected === 'no';
-  if (item.kind === 'choice') return typeof expected === 'string' && expected in item.question.criteria;
+  if (item.kind === 'choice') return typeof expected === 'string' && Object.hasOwn(item.question.criteria, expected);
   const levels = item.question.criteria.length;
   return typeof expected === 'number' && Number.isInteger(expected) && expected >= 0 && expected < levels;
 }
@@ -210,7 +210,7 @@ function assertFixturesCover<Items extends BatteryItems>(battery: string, items:
   const covered = new Set<string>();
   for (const fixture of fixtures) {
     for (const [itemName, expected] of Object.entries(fixture.expect)) {
-      const item = items[itemName];
+      const item = Object.hasOwn(items, itemName) ? items[itemName] : undefined;
       if (item === undefined) throw new RangeError(`battery ${battery}: fixture ${fixture.name} expects unknown question "${itemName}"`);
       if (!isPossibleAnswer(item, expected)) throw new RangeError(`battery ${battery}: fixture ${fixture.name} expects an impossible answer for "${itemName}"`);
       covered.add(itemName);
@@ -223,7 +223,7 @@ function assertFixturesCover<Items extends BatteryItems>(battery: string, items:
 function questionsFor<Items extends BatteryItems>(battery: string, items: Items, asked: readonly string[]): Questions {
   return Object.fromEntries(
     asked.map((itemName) => {
-      const item = items[itemName];
+      const item = Object.hasOwn(items, itemName) ? items[itemName] : undefined;
       if (item === undefined) throw new RangeError(`battery ${battery}: no question "${itemName}"`);
       return [itemName, item.question];
     }),
@@ -247,7 +247,17 @@ export function defineBattery<const Items extends BatteryItems>(definition: Batt
 
   const ask = async (port: JudgmentPort, state: EntryType, asked: readonly string[], options: RunOptions) => {
     const { answers, ...result } = await askAs(port, definition, options.pattern ?? 'battery', state, questionsFor(name, items, asked), options);
-    const readings = Object.fromEntries(asked.map((itemName) => [itemName, readItem(items[itemName]!, answers[itemName])]));
+    const rawAnswers = answers && typeof answers === 'object' ? (answers as Readonly<Record<string, unknown>>) : undefined;
+    const readings = Object.fromEntries(
+      asked.map((itemName) => {
+        const item = items[itemName]!;
+        const bandOverride = item.kind === 'yes-no'
+          ? resolveYesNoBandForPort(port, name, itemName, item.band)
+          : undefined;
+        const answer = rawAnswers && Object.hasOwn(rawAnswers, itemName) ? rawAnswers[itemName] : undefined;
+        return [itemName, readItem(item, answer, bandOverride)];
+      }),
+    );
     recordReadings(port, result, readings);
     return { readings, result, recordAction: (action: string) => recordAction(port, result.decisionId, action) };
   };

@@ -2,7 +2,7 @@ import { assertSynchronousJudgmentGuard } from './attempt-guard.ts';
 import { APIError, APITimeoutError, type Questions } from './wire-types.ts';
 import { checkAnswers, markCheckedAnswers, projectAnswers } from './answers.ts';
 import { PreparedBody, toJudgmentError } from './client.ts';
-import { acceptsBackendModel, askBackend, cloudflareContextFits, judgmentAdapter, sharedContextForm, validateBackendInput } from './backends.ts';
+import { acceptsBackendModel, askBackend, CLOUDFLARE_MAX_QUESTIONS, cloudflareContextFits, judgmentAdapter, sharedContextForm, validateBackendInput } from './backends.ts';
 import { DEFAULT_ATTEMPT_TIMEOUT_MS, validateJudgmentConfig, type JudgmentConfig, type JudgmentEndpoint } from './config.ts';
 import { DEADLINE_COOLDOWN_MS, DEADLINE_MISSES_BEFORE_COOLDOWN } from './deadline.ts';
 import { JudgmentContextLimitError, JudgmentError, type JudgmentFailureReason } from './errors.ts';
@@ -15,7 +15,7 @@ import { connectionRefused, delay, interruptible, retryable, retryDelay, retryPo
 import { observeJudgmentModel, recordNativeModelObservation } from './model-observation.ts';
 import { captureJudgmentInput } from './input-snapshot.ts';
 import { cooldownNotice, DECISION_MODELS_UNAVAILABLE_NOTICE, missedDeadlineNotice, slowTargetsNotice } from './availability-notice.ts';
-import type { EntryType, JudgmentAttempt, JudgmentEndpointHealth, JudgmentPort, JudgmentRequest, JudgmentResult } from './types.ts';
+import type { EntryType, JudgmentAttempt, JudgmentEndpointHealth, JudgmentLineage, JudgmentPort, JudgmentRequest, JudgmentResult } from './types.ts';
 
 /** Optional ambient provider supplying W3C trace headers (`traceparent`, `tracestate`) for outbound judgment requests. */
 export type JudgmentTraceHeaderProvider = () => Readonly<Record<string, string>> | undefined;
@@ -57,9 +57,10 @@ function readAmbientTraceHeaders(): Record<string, string> | undefined {
   return out['traceparent'] ? out : undefined;
 }
 
-/** The reason AbortSignal.timeout gives; the owner's deadline passed. */
+/** The reason AbortSignal.timeout (or an enclosing deadline abort) gives; the owner's deadline passed. */
 function isTimeoutReason(reason: unknown): boolean {
-  return reason instanceof DOMException && reason.name === 'TimeoutError';
+  return (reason instanceof DOMException && reason.name === 'TimeoutError')
+    || (reason instanceof JudgmentError && reason.kind === 'unavailable' && reason.reason === 'deadline-missed');
 }
 
 function needsContextUpgrade(error: unknown): boolean {
@@ -114,17 +115,15 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
     return value;
   };
 
-  const whole: JudgmentPort = {
-    model: defaultModel,
-    health: () => health.map((item, index) => {
-      const remaining = Math.max(0, (cooldowns[index] ?? 0) - Date.now());
-      return { ...item, ...(remaining > 0 ? { cooldownRemainingMs: remaining } : {}) };
-    }),
-    async ask<const Q extends Questions>(request: JudgmentRequest<Q>): Promise<JudgmentResult<Q>> {
+  const askOnce: AskOnce = async <const Q extends Questions>(
+    request: JudgmentRequest<Q>,
+    deadlineCountedForEndpoint?: Set<number>,
+  ): Promise<JudgmentResult<Q>> => {
       const started = performance.now();
       const logicalRequestId = crypto.randomUUID();
       const attempts: JudgmentAttempt[] = [];
       let attemptCount = 0;
+      const countedDeadlineMisses = deadlineCountedForEndpoint ?? new Set<number>();
       const lineage = () => ({ logicalRequestId, attempts: [...attempts],
         ...(attemptCount > attempts.length ? { omittedAttempts: attemptCount - attempts.length } : {}) });
       const remember = (attempt: JudgmentAttempt) => {
@@ -184,7 +183,6 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
           }
           return serialized;
         };
-        serializedFor(targets[0]!.endpoint);
         let lastFailure: JudgmentError | undefined;
         // What the last failed attempt ran into, for the terminal message.
         let lastReason: JudgmentFailureReason | undefined;
@@ -200,9 +198,7 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
           const { target, endpointIndex } = entry;
           if (cooldowns[endpointIndex]! > Date.now()) { skippedForCooldown = true; continue; }
           const targetModel = endpointIndex === 0 ? requestedModel : target.model;
-          const serialized = serializedFor(target.endpoint);
-          let headers = judgmentAdapter(target.endpoint) === 'system-one' && requiresLongContextFor(serialized)
-            ? { 'TypeSafe-Danger-Zone-Long-Context': 'true' } : undefined;
+          let headers: Readonly<Record<string, string>> | undefined;
           let contextUpgrade = false;
           let retried = false;
           for (;;) {
@@ -240,6 +236,10 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
             const stopAttemptTimer = timeoutMs > 0 ? startAttemptTimer(timeoutMs, () => { attemptTimedOut = true; attemptController.abort(new APITimeoutError(timeoutMs)); }) : undefined;
             let failure: unknown;
             try {
+              const serialized = serializedFor(target.endpoint);
+              if (headers === undefined && judgmentAdapter(target.endpoint) === 'system-one' && requiresLongContextFor(serialized)) {
+                headers = { 'TypeSafe-Danger-Zone-Long-Context': 'true' };
+              }
               validateBackendInput(target.endpoint, targetModel, { questions }, wireBodyBytes(serialized, targetModel));
               const body = new PreparedBody(wireBody(serialized, targetModel));
               if (target.endpoint.authentication !== 'none' && !target.endpoint.apiKey.trim()) {
@@ -310,7 +310,10 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
               health[endpointIndex] = { ...health[endpointIndex]!, attempts: health[endpointIndex]!.attempts + 1, consecutiveFailures: health[endpointIndex]!.consecutiveFailures + 1, lastOutcome: last.kind };
               // A target that keeps missing deadlines is skipped for a while, so
               // the next decisions take their fallback, or the next target, at once.
-              if (pastDeadline() || attemptTimedOut) {
+              // Count at most one deadline miss per endpoint per logical ask() call so
+              // concurrent split parts (or a retry) do not trip cooldown on a single timeout.
+              if ((pastDeadline() || attemptTimedOut) && !countedDeadlineMisses.has(endpointIndex)) {
+                countedDeadlineMisses.add(endpointIndex);
                 deadlineMisses[endpointIndex] = deadlineMisses[endpointIndex]! + 1;
                 if (deadlineMisses[endpointIndex]! >= DEADLINE_MISSES_BEFORE_COOLDOWN) {
                   deadlineMisses[endpointIndex] = 0;
@@ -328,8 +331,20 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
               }
               // Host admission failures run outside this catch. A valid semantic
               // refusal or abstention is final; HTTP/config/response failures
-              // belong to this target and may advance to another configured model.
-              if (last.kind === 'internal' || last.kind === 'aborted' || failure instanceof JudgmentError && last.kind === 'rejected') throw last;
+              // (including HTTP 3xx redirects on this target) belong to this
+              // target and may advance to another configured model.
+              const isTargetHttpRedirect =
+                failure instanceof JudgmentError
+                && last.kind === 'rejected'
+                && last.reason === 'endpoint-status'
+                && last.status !== undefined
+                && last.status >= 300
+                && last.status < 400;
+              if (
+                last.kind === 'internal'
+                || last.kind === 'aborted'
+                || (failure instanceof JudgmentError && last.kind === 'rejected' && !isTargetHttpRedirect)
+              ) throw last;
               // One further attempt on the same target for a transient failure,
               // when no other target is ready to take the call and the wait fits
               // inside both the backoff ceiling and the remaining deadline.
@@ -338,7 +353,12 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                 const wait = retryDelay(failure, 0, policy);
                 if (wait <= policy.backoffMaxMs && (deadlineAt === undefined || wait < deadlineAt - performance.now())) retryWaitMs = wait;
               }
-              if (retryWaitMs === undefined && failure instanceof APIError && (failure.headers.has('retry-after') || failure.headers.has('retry-after-ms'))) {
+              if (
+                retryWaitMs === undefined
+                && failure instanceof APIError
+                && (failure.status === 429 || failure.status === 503)
+                && (failure.headers.has('retry-after') || failure.headers.has('retry-after-ms'))
+              ) {
                 cooldowns[endpointIndex] = Date.now() + retryDelay(failure, 0, policy);
                 cooledFor[endpointIndex] = 'retry-after';
                 cooledStatus[endpointIndex] = failure.status;
@@ -452,56 +472,78 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
         clearTimeout(deadlineTimer);
         for (const owner of owners) owner.removeEventListener('abort', cancelled);
       }
-    },
   };
   const limit = requestLimit(targets);
   return {
-    ...whole,
+    model: defaultModel,
+    health: () => health.map((item, index) => {
+      const remaining = Math.max(0, (cooldowns[index] ?? 0) - Date.now());
+      return { ...item, ...(remaining > 0 ? { cooldownRemainingMs: remaining } : {}) };
+    }),
     ask<const Q extends Questions>(request: JudgmentRequest<Q>): Promise<JudgmentResult<Q>> {
-      return askInParts(whole, limit, request);
+      return askInParts(askOnce, limit, request, ownerSignal);
     },
   };
 }
 
+type AskOnce = <const Q extends Questions>(
+  request: JudgmentRequest<Q>,
+  deadlineCountedForEndpoint?: Set<number>,
+) => Promise<JudgmentResult<Q>>;
+
 /** Requests split from one run side by side, at most this many at once. */
 const PARTS_AT_ONCE = 8;
+const MAX_MERGED_ATTEMPTS = 128;
 
 /**
- * What every target accepts in one request, in their documented limits: a
- * System One target (and the servers on its wire) without its long-context
- * mode, so a request stays within the small context a fast decision model
- * has; a Cloudflare target within its context budget; and any target within
- * its configured maxInputBytes and maxQuestions.
+ * What every target accepts in one request, in their documented limits:
+ * - A System One target natively accepts long-context mode (`TypeSafe-Danger-Zone-Long-Context: true`)
+ *   up to `LIMITS.maxRequestBytes`, so `fits()` must not intercept it early on `requiresLongContextFor`.
+ * - A Cloudflare target enforces its 64-question cap (`CLOUDFLARE_MAX_QUESTIONS`) and conservative 64k-token context budget (`cloudflareContextFits`).
+ * - Any target enforces its configured `maxInputBytes` and `maxQuestions`.
  */
 function requestLimit(targets: readonly { readonly model: string; readonly endpoint: JudgmentEndpoint }[]): (sharedContext: string | undefined, without: readonly string[] | undefined) => RequestLimit {
   return (sharedContext, without) => {
-    const wire = (state: EntryType, questions: Questions) => {
+    const wire = (form: SharedContextForm, state: EntryType, questions: Questions) => {
       const asked = without?.filter(name => Object.hasOwn(questions, name));
-      const placed = placeSharedContext('state-head', state, questions, sharedContext, asked);
+      const placed = placeSharedContext(form, state, questions, sharedContext, asked);
       return serializeInput(placed.state, placed.questions);
     };
     return {
       fits(state, questions) {
-        const serialized = wire(state, questions);
-        if (serialized.bytes > LIMITS.maxRequestBytes) return false;
         const count = Object.keys(questions).length;
+        const byForm = new Map<SharedContextForm, SerializedInput>();
         return targets.every(({ model, endpoint }) => {
+          const form = sharedContextForm(endpoint);
+          let serialized = byForm.get(form);
+          if (serialized === undefined) {
+            serialized = wire(form, state, questions);
+            byForm.set(form, serialized);
+          }
+          if (serialized.bytes > LIMITS.maxRequestBytes) return false;
           const bytes = wireBodyBytes(serialized, model);
           if (endpoint.maxInputBytes !== undefined && bytes > endpoint.maxInputBytes) return false;
           if (endpoint.maxQuestions !== undefined && count > endpoint.maxQuestions) return false;
-          return judgmentAdapter(endpoint) === 'cloudflare-workers-ai' ? cloudflareContextFits(bytes, count) : !requiresLongContextFor(serialized);
+          if (judgmentAdapter(endpoint) === 'cloudflare-workers-ai') {
+            return count <= CLOUDFLARE_MAX_QUESTIONS && cloudflareContextFits(bytes, count);
+          }
+          return true;
         });
       },
       stateChars(questions) {
-        const serialized = wire({}, questions);
-        const overhead = serialized.bytes;
-        const questionTokens = serialized.questionLengths.map(chars => Math.ceil(chars / 3));
-        const count = questionTokens.length;
+        const byForm = new Map<SharedContextForm, SerializedInput>();
         return Math.max(0, Math.min(...targets.map(({ model, endpoint }) => {
+          const form = sharedContextForm(endpoint);
+          let serialized = byForm.get(form);
+          if (serialized === undefined) {
+            serialized = wire(form, {}, questions);
+            byForm.set(form, serialized);
+          }
+          const overhead = serialized.bytes;
+          const count = serialized.questionLengths.length;
           const room = judgmentAdapter(endpoint) === 'cloudflare-workers-ai'
             ? Math.floor((65_536 - 4096 - count * 512) / 4) - overhead - model.length
-            : 3 * Math.min(LIMITS.maxRequestTokens - questionTokens.reduce((sum, tokens) => sum + tokens, 0),
-              LIMITS.maxStateWithQuestionTokens - Math.max(0, ...questionTokens)) - (sharedContext?.length ?? 0);
+            : LIMITS.maxRequestBytes - overhead - model.length;
           return endpoint.maxInputBytes === undefined ? room : Math.min(room, endpoint.maxInputBytes - overhead - model.length);
         })));
       },
@@ -509,41 +551,193 @@ function requestLimit(targets: readonly { readonly model: string; readonly endpo
   };
 }
 
+function mergePartLineage(results: readonly JudgmentResult<Questions>[]): JudgmentLineage | undefined {
+  const allAttempts: JudgmentAttempt[] = [];
+  let omitted = 0;
+  let sawLineage = false;
+  for (const result of results) {
+    if (!result.lineage) continue;
+    sawLineage = true;
+    omitted += result.lineage.omittedAttempts ?? 0;
+    for (const attempt of result.lineage.attempts) {
+      allAttempts.push(attempt);
+    }
+  }
+  if (!sawLineage) return undefined;
+  const overflow = Math.max(0, allAttempts.length - MAX_MERGED_ATTEMPTS);
+  const kept = overflow > 0 ? allAttempts.slice(overflow) : allAttempts;
+  const totalOmitted = omitted + overflow;
+  const renumbered: JudgmentAttempt[] = kept.map((attempt, index) => ({
+    ...attempt,
+    attempt: index + 1,
+  }));
+  return {
+    logicalRequestId: crypto.randomUUID(),
+    attempts: renumbered,
+    ...(totalOmitted > 0 ? { omittedAttempts: totalOmitted } : {}),
+  };
+}
+
 /**
- * Sends a request whole when it fits every target, else as the parts
- * `partitionJudgmentInput` splits it into, side by side, and answers with
- * every part's answers together: one result, its usage the sum of the parts'.
+ * Sends a request whole when it fits every target (or cannot be losslessly
+ * split by question alone), else as the lossless question-batch parts
+ * `partitionJudgmentInput` splits it into, sharing a single deadline and
+ * cancellation controller across all waves, merging lineage across every part,
+ * and preserving native model provenance only when all parts agree.
  */
-async function askInParts<const Q extends Questions>(whole: JudgmentPort, limit: ReturnType<typeof requestLimit>, request: JudgmentRequest<Q>): Promise<JudgmentResult<Q>> {
+async function askInParts<const Q extends Questions>(
+  askOnce: AskOnce,
+  limit: ReturnType<typeof requestLimit>,
+  request: JudgmentRequest<Q>,
+  ownerSignal: AbortSignal | undefined,
+): Promise<JudgmentResult<Q>> {
+  // Delegate malformed signal/deadline requests directly to `askOnce` so exact validation errors apply.
+  if (request.signal === undefined && ownerSignal === undefined) return askOnce(request);
+  if ('totalTimeoutMs' in request) return askOnce(request);
+  if (request.deadlineMs !== undefined && (!Number.isInteger(request.deadlineMs) || request.deadlineMs < 1 || request.deadlineMs > 2_147_483_647)) {
+    return askOnce(request);
+  }
+
+  let capturedInput: Pick<JudgmentRequest<Q>, 'state' | 'questions' | 'sharedContext' | 'withoutSharedContext'> | undefined;
   let parts: readonly JudgmentPart[] | undefined;
   try {
-    const input = captureJudgmentInput(request);
-    validateQuestions(input.questions);
-    parts = partitionJudgmentInput(input.state, input.questions, limit(input.sharedContext, input.withoutSharedContext));
+    capturedInput = captureJudgmentInput(request);
+    validateQuestions(capturedInput.questions);
+    parts = partitionJudgmentInput(
+      capturedInput.state,
+      capturedInput.questions,
+      limit(capturedInput.sharedContext, capturedInput.withoutSharedContext),
+    );
   } catch {
     // The whole request reports what is wrong with it.
     parts = undefined;
   }
-  if (parts === undefined) return whole.ask(request);
-  const results = await mapLimit(parts, PARTS_AT_ONCE, part => whole.ask({
-    ...request,
-    state: part.state,
-    questions: part.questions,
-    ...(request.withoutSharedContext === undefined ? {} : { withoutSharedContext: request.withoutSharedContext.filter(name => Object.hasOwn(part.questions, name)) }),
-  }));
+  if (parts === undefined || parts.length <= 1 || capturedInput === undefined) {
+    return askOnce(request);
+  }
+
+  const frozenInput = capturedInput;
+  const {
+    state: _state,
+    questions: _questions,
+    sharedContext: _sharedContext,
+    withoutSharedContext: _withoutSharedContext,
+    signal: requestSignal,
+    deadlineMs: totalDeadlineMs,
+    ...baseRequest
+  } = request;
+  const startedAt = performance.now();
+  const deadlineAt = totalDeadlineMs !== undefined ? startedAt + totalDeadlineMs : undefined;
+  const batchController = new AbortController();
+  const parentSignals = [...new Set([requestSignal, ownerSignal].filter((s): s is AbortSignal => s !== undefined))];
+  const missedDeadline = new JudgmentError('unavailable', missedDeadlineNotice(totalDeadlineMs), { reason: 'deadline-missed' });
+  const normalizeParentAbort = (): JudgmentError =>
+    parentSignals.some((s) => s.aborted && isTimeoutReason(s.reason))
+      ? missedDeadline
+      : new JudgmentError('aborted', 'the judgment call was cancelled');
+  const normalizeBatchAbortReason = (reason: unknown): JudgmentError => {
+    if (reason instanceof JudgmentError) return reason;
+    if (isTimeoutReason(reason)) return missedDeadline;
+    return new JudgmentError('aborted', 'the judgment call was cancelled');
+  };
+  const onParentAbort = (): void => {
+    if (!batchController.signal.aborted) {
+      batchController.abort(normalizeParentAbort());
+    }
+  };
+  for (const parent of parentSignals) {
+    if (parent.aborted) {
+      onParentAbort();
+      break;
+    }
+    parent.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  const deadlineCountedForEndpoint = new Set<number>();
+  let results: JudgmentResult<Questions>[];
+  try {
+    results = await mapLimit(parts, PARTS_AT_ONCE, async (part) => {
+      if (parentSignals.some((s) => s.aborted)) {
+        onParentAbort();
+      }
+      if (batchController.signal.aborted) {
+        throw normalizeBatchAbortReason(batchController.signal.reason);
+      }
+      let remainingDeadlineMs: number | undefined;
+      if (deadlineAt !== undefined) {
+        remainingDeadlineMs = Math.ceil(deadlineAt - performance.now());
+        if (remainingDeadlineMs <= 0) {
+          if (!batchController.signal.aborted) batchController.abort(missedDeadline);
+          throw missedDeadline;
+        }
+      }
+      try {
+        const partWithout = frozenInput.withoutSharedContext?.filter((name) => Object.hasOwn(part.questions, name));
+        return await askOnce({
+          ...baseRequest,
+          state: part.state,
+          questions: part.questions,
+          ...(frozenInput.sharedContext === undefined ? {} : { sharedContext: frozenInput.sharedContext }),
+          ...(partWithout === undefined || partWithout.length === 0 ? {} : { withoutSharedContext: partWithout }),
+          signal: batchController.signal,
+          ...(remainingDeadlineMs === undefined ? {} : { deadlineMs: remainingDeadlineMs }),
+        }, deadlineCountedForEndpoint);
+      } catch (error) {
+        const normalized = toJudgmentError(error);
+        if (!batchController.signal.aborted) {
+          batchController.abort(normalized);
+        }
+        throw normalized;
+      }
+    });
+  } finally {
+    for (const parent of parentSignals) {
+      parent.removeEventListener('abort', onParentAbort);
+    }
+  }
+
   const first = results[0]!;
-  const answers = Object.fromEntries(Object.keys(request.questions).map(name => [name,
-    results.find(result => Object.hasOwn(result.answers, name))!.answers[name]])) as JudgmentResult<Q>['answers'];
+  const mergedLineage = mergePartLineage(results);
+  if (results.some((result) => result.model !== first.model)) {
+    throw new JudgmentError(
+      'invalid-response',
+      'split judgment parts were answered by inconsistent models',
+      {
+        reason: 'model-mismatch',
+        ...(mergedLineage === undefined ? {} : { lineage: mergedLineage }),
+      },
+    );
+  }
+
+  const answers = Object.fromEntries(Object.keys(frozenInput.questions).map((name) => [
+    name,
+    results.find((result) => Object.hasOwn(result.answers, name))!.answers[name],
+  ])) as JudgmentResult<Q>['answers'];
+
   const merged: JudgmentResult<Q> = {
     answers,
     requestedModel: first.requestedModel,
     model: first.model,
-    usage: { inputTokens: results.reduce((sum, result) => sum + result.usage.inputTokens, 0), outputTokens: results.reduce((sum, result) => sum + result.usage.outputTokens, 0) },
-    latencyMs: Math.max(...results.map(result => result.latencyMs)),
+    usage: {
+      inputTokens: results.reduce((sum, result) => sum + result.usage.inputTokens, 0),
+      outputTokens: results.reduce((sum, result) => sum + result.usage.outputTokens, 0),
+    },
+    latencyMs: Math.max(0, performance.now() - startedAt),
     requestId: first.requestId,
-    ...(first.lineage === undefined ? {} : { lineage: first.lineage }),
+    ...(mergedLineage === undefined ? {} : { lineage: mergedLineage }),
   };
-  markCheckedAnswers(request.questions, merged.answers);
-  const observed = observeJudgmentModel(first);
-  return observed === undefined ? merged : recordNativeModelObservation(merged, observed);
+  markCheckedAnswers(frozenInput.questions, merged.answers);
+
+  // Only retain native model observation when EVERY part came from the exact same
+  // native model observation (requestedModel, model, targetModel, endpointIndex).
+  const firstObserved = observeJudgmentModel(first);
+  const uniformObservation = firstObserved !== undefined && results.every((result) => {
+    const obs = observeJudgmentModel(result);
+    return obs !== undefined
+      && obs.requestedModel === firstObserved.requestedModel
+      && obs.model === firstObserved.model
+      && obs.targetModel === firstObserved.targetModel
+      && obs.endpointIndex === firstObserved.endpointIndex;
+  });
+  return uniformObservation ? recordNativeModelObservation(merged, firstObserved) : merged;
 }

@@ -1,5 +1,6 @@
 import { checkEachFixture, decisionHeader, fixtureCheck, NONE, type FixtureCheck, type NamedDecision } from '../batteries/decision.ts';
 import { choice, type ChoiceQuestion, type JudgmentPort } from '../port/types.ts';
+import { captureChoiceAnswer } from '../port/answers.ts';
 import { assertBand, outcomeForConfidence, type ConfidenceBand, type Outcome } from '../readings/bands.ts';
 import { askAs, recordAction, recordReadings, type CallOptions, type PatternHeader } from '../batteries/asking.ts';
 
@@ -164,7 +165,7 @@ const ANCHOR_OFFSETS: Readonly<Record<string, number>> = { today: 0, tomorrow: 1
 function assembleRelative(parts: Parts, today: Date): Assembled {
   const anchor = parts.day_anchor?.choice;
   if (anchor === undefined) return { note: 'relative day not read' };
-  const offset = ANCHOR_OFFSETS[anchor];
+  const offset = Object.hasOwn(ANCHOR_OFFSETS, anchor) ? ANCHOR_OFFSETS[anchor] : undefined;
   if (offset !== undefined) return { date: addDays(today, offset) };
   if (anchor !== 'weekday') return { note: 'relative day not read' };
   const weekday = WEEKDAYS.find(day => day === parts.weekday?.choice);
@@ -179,7 +180,8 @@ const PARTS_USED: Readonly<Record<string, readonly (keyof Parts)[]>> = {
 };
 
 function partsUsed(parts: Parts): readonly (keyof Parts)[] {
-  const used = PARTS_USED[parts.mode?.choice ?? ''] ?? ['mode'];
+  const modeKey = parts.mode?.choice ?? '';
+  const used: readonly (keyof Parts)[] = Object.hasOwn(PARTS_USED, modeKey) ? PARTS_USED[modeKey]! : ['mode'];
   const namesWeekday = parts.mode?.choice === 'relative' && parts.day_anchor?.choice === 'weekday';
   return namesWeekday ? [...used, 'weekday', 'week_offset'] : used;
 }
@@ -197,7 +199,11 @@ export function assembleDate(
       : mode === 'relative'
         ? assembleRelative(parts, today)
         : { note: mode === 'none' ? 'no such date stated' : `unrecognized mode: ${mode}` };
-  const confidence = Math.min(...partsUsed(parts).map((part) => parts[part]?.confidence ?? 0));
+  const confidences = partsUsed(parts).map((part) => {
+    const c = parts[part]?.confidence;
+    return typeof c === 'number' && Number.isFinite(c) && c >= 0 && c <= 1 ? c : 0;
+  });
+  const confidence = Math.min(...confidences);
   if ('note' in assembled) return { date: null, confidence, outcome: 'escalate', note: assembled.note };
   return { date: isoDay(assembled.date), confidence, outcome: outcomeForConfidence(confidence, band), note: '' };
 }
@@ -222,11 +228,12 @@ export function defineDatePartsReader(spec: DatePartsSpec): DatePartsReader {
       // go in one request; code then reads only the parts the mode needs.
       const questions = dateQuestions(role, todayDate.getUTCFullYear());
       const result = await askAs(port, spec, 'date-parts', document, questions, options);
+      const rawAnswers = result.answers && typeof result.answers === 'object' ? (result.answers as Readonly<Record<string, unknown>>) : undefined;
       const parts: Partial<Record<PartName, Part>> = {};
       for (const name of Object.keys(questions) as PartName[]) {
-        const answer = result.answers[name];
-        if (answer === undefined || answer.type !== 'choice') throw new TypeError('Missing or invalid date part');
-        parts[name] = { choice: answer.choice, confidence: answer.confidence };
+        const raw = rawAnswers && Object.hasOwn(rawAnswers, name) ? rawAnswers[name] : undefined;
+        const captured = captureChoiceAnswer(raw as Parameters<typeof captureChoiceAnswer>[0], Object.keys(questions[name].criteria));
+        parts[name] = { choice: captured.choice, confidence: captured.confidence };
       }
       const assembled = assembleDate(parts, todayDate, spec.band);
       const { decisionId } = result;

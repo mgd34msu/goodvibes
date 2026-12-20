@@ -13,13 +13,36 @@ export interface WallClockParts {
   readonly second: number; // 0..59
 }
 
+const MAX_FORMATTER_CACHE_SIZE = 128;
+const MAX_SAFE_DATE_MS = 8_639_000_000_000_000;
+const MAX_SAFE_MONTH_OFFSET = 200_000 * 12;
+// M-16: Require valid IANA zone names (reject raw numeric/colon-bearing offset strings like "+05:30"
+// that would emit unquoted colons in `DTSTART;TZID=+05:30:...` and break ICS round-trips).
+const SAFE_IANA_TZ_NAME_RE = /^[A-Za-z][A-Za-z0-9_+-]{0,63}(?:\/[A-Za-z0-9_+-]{1,64}){0,4}$/;
+
+/**
+ * L-4: Safe UTC epoch constructor that uses `setUTCFullYear` so years `0..99` are NEVER
+ * silently shifted `+1900` by JavaScript's legacy `Date.UTC` two-digit year behavior.
+ */
+function safeUtcMs(year: number, monthIndex: number, day: number, hour = 0, minute = 0, second = 0): number {
+  const d = new Date(0);
+  d.setUTCFullYear(year, monthIndex, day);
+  d.setUTCHours(hour, minute, second, 0);
+  return d.getTime();
+}
+
 const formatterCache = new Map<string, Intl.DateTimeFormat>();
 
 function getFormatter(timeZone: string): Intl.DateTimeFormat {
-  let fmt = formatterCache.get(timeZone);
+  const trimmed = timeZone.trim();
+  if (!SAFE_IANA_TZ_NAME_RE.test(trimmed)) {
+    throw new RangeError(`Invalid IANA timeZone: "${timeZone}"`);
+  }
+  const key = trimmed.toLowerCase();
+  let fmt = formatterCache.get(key);
   if (!fmt) {
     fmt = new Intl.DateTimeFormat('en-US', {
-      timeZone,
+      timeZone: trimmed,
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
@@ -28,15 +51,20 @@ function getFormatter(timeZone: string): Intl.DateTimeFormat {
       second: '2-digit',
       hourCycle: 'h23',
     });
-    formatterCache.set(timeZone, fmt);
+    if (formatterCache.size >= MAX_FORMATTER_CACHE_SIZE) {
+      const oldestKey = formatterCache.keys().next().value;
+      if (oldestKey !== undefined) formatterCache.delete(oldestKey);
+    }
+    formatterCache.set(key, fmt);
   }
   return fmt;
 }
 
 export function isValidIanaTimeZone(timeZone: string | undefined): boolean {
-  if (!timeZone?.trim()) return false;
+  const trimmed = timeZone?.trim();
+  if (!trimmed || !SAFE_IANA_TZ_NAME_RE.test(trimmed)) return false;
   try {
-    getFormatter(timeZone.trim());
+    getFormatter(trimmed);
     return true;
   } catch {
     return false;
@@ -62,11 +90,19 @@ export function utcToZonedWallClock(utcMs: number, timeZone: string): WallClockP
  * Iteratively refines offset so DST transition days resolve accurately without third-party tzlibs.
  */
 export function zonedWallClockToUtcMs(parts: WallClockParts, timeZone: string): number {
-  const targetUtcGuess = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+  const targetUtcGuess = safeUtcMs(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+  if (!Number.isFinite(targetUtcGuess) || Math.abs(targetUtcGuess) > MAX_SAFE_DATE_MS) {
+    return Number.NaN;
+  }
   let guess = targetUtcGuess;
-  for (let i = 0; i < 3; i++) {
+  const seen = new Set<number>();
+  for (let i = 0; i < 4; i++) {
+    if (!Number.isFinite(guess) || Math.abs(guess) > MAX_SAFE_DATE_MS) {
+      return Number.NaN;
+    }
+    seen.add(guess);
     const observed = utcToZonedWallClock(guess, timeZone);
-    const observedAsUtc = Date.UTC(
+    const observedAsUtc = safeUtcMs(
       observed.year,
       observed.month - 1,
       observed.day,
@@ -74,9 +110,19 @@ export function zonedWallClockToUtcMs(parts: WallClockParts, timeZone: string): 
       observed.minute,
       observed.second,
     );
+    if (!Number.isFinite(observedAsUtc)) return Number.NaN;
     const diff = targetUtcGuess - observedAsUtc;
     if (diff === 0) break;
-    guess += diff;
+    const next = guess + diff;
+    if (!Number.isFinite(next) || Math.abs(next) > MAX_SAFE_DATE_MS) {
+      return Number.NaN;
+    }
+    if (seen.has(next)) {
+      // Non-existent DST spring-forward wall time oscillates between pre-gap (earlier) and post-gap (later).
+      // Pick the later UTC instant so wall times consistently shift forward across the gap in both UTC- and UTC+ zones.
+      return Math.max(guess, next);
+    }
+    guess = next;
   }
   return guess;
 }
@@ -94,7 +140,7 @@ export function isValidCalendarDate(year: number, month: number, day: number): b
 /**
  * Parse an RFC 5545 datetime value with optional `TZID` parameter (`20260308T090000`, `TZID=America/New_York`).
  */
-export function parseIcsZonedDateTime(raw: string, tzid?: string): { readonly iso: string; readonly timeZone?: string | undefined } | null {
+export function parseIcsZonedDateTime(raw: string, tzid?: string): { readonly iso: string; readonly timeZone?: string | undefined; readonly dateOnly?: boolean | undefined } | null {
   const clean = raw.trim();
   const dt = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/.exec(clean);
   if (dt) {
@@ -124,7 +170,7 @@ export function parseIcsZonedDateTime(raw: string, tzid?: string): { readonly is
     const month = Number.parseInt(dateOnly[2]!, 10);
     const day = Number.parseInt(dateOnly[3]!, 10);
     if (!isValidCalendarDate(year, month, day)) return null;
-    return { iso: `${dateOnly[1]}-${dateOnly[2]}-${dateOnly[3]}T00:00:00Z` };
+    return { iso: `${dateOnly[1]}-${dateOnly[2]}-${dateOnly[3]}T00:00:00Z`, dateOnly: true };
   }
   return null;
 }
@@ -138,22 +184,32 @@ export function stepZonedWallClock(
   delta: number,
   timeZone: string,
 ): number {
+  if (!Number.isFinite(delta)) return Number.NaN;
   let targetYear = base.year;
   let targetMonth = base.month;
   let targetDay = base.day;
 
   if (unit === 'DAILY' || unit === 'WEEKLY') {
-    const probe = new Date(Date.UTC(base.year, base.month - 1, base.day, 12, 0, 0));
-    probe.setUTCDate(probe.getUTCDate() + (unit === 'WEEKLY' ? delta * 7 : delta));
+    const baseNoonMs = safeUtcMs(base.year, base.month - 1, base.day, 12, 0, 0);
+    const stepDays = unit === 'WEEKLY' ? delta * 7 : delta;
+    const targetMs = baseNoonMs + stepDays * 86_400_000;
+    if (!Number.isFinite(targetMs) || Math.abs(targetMs) > MAX_SAFE_DATE_MS) {
+      return Number.NaN;
+    }
+    const probe = new Date(targetMs);
     targetYear = probe.getUTCFullYear();
     targetMonth = probe.getUTCMonth() + 1;
     targetDay = probe.getUTCDate();
   } else if (unit === 'MONTHLY' || unit === 'YEARLY') {
     const totalMonths = (base.year * 12 + (base.month - 1)) + (unit === 'YEARLY' ? delta * 12 : delta);
+    if (!Number.isFinite(totalMonths) || Math.abs(totalMonths) > MAX_SAFE_MONTH_OFFSET) {
+      return Number.NaN;
+    }
     targetYear = Math.floor(totalMonths / 12);
     targetMonth = ((totalMonths % 12) + 12) % 12 + 1;
     // Clamp month-end days safely (e.g. Jan 31 + 1 month -> Feb 28/29, never March 3)
-    const daysInTargetMonth = new Date(Date.UTC(targetYear, targetMonth, 0)).getUTCDate();
+    const daysInTargetMonth = new Date(safeUtcMs(targetYear, targetMonth, 0)).getUTCDate();
+    if (!Number.isFinite(daysInTargetMonth)) return Number.NaN;
     targetDay = Math.min(base.day, daysInTargetMonth);
   }
 

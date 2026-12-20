@@ -61,17 +61,24 @@ const SUPPLEMENTAL_PRIVATE_MULTI_LABEL: readonly string[] = [
 ];
 
 const NON_ASCII = /[^\x00-\x7f]/;
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const IPV4_PART_RE = /^(?:0x[0-9a-f]+|0[0-7]*|\d+)$/i;
+
+function isIpv4NumericForm(hostname: string): boolean {
+  const parts = hostname.split('.');
+  if (parts.length < 1 || parts.length > 4) return false;
+  return parts.every((p) => p.length > 0 && IPV4_PART_RE.test(p));
+}
 
 /**
- * Normalize a host or suffix to lowercase ASCII / punycode (`xn--`), or `null`
- * if invalid. ASCII inputs are lowercased without URL parsing.
+ * Normalize a host or suffix to lowercase ASCII / punycode (`xn--`) using WHATWG URL
+ * (UTS #46 IDNA), or `null` if invalid.
  */
 function asciiHost(value: string): string | null {
-  const lowered = value.toLowerCase();
-  if (/[\s/?#:@\\*[\]]/.test(lowered)) return null;
-  if (!NON_ASCII.test(lowered)) return lowered;
+  if (value.length === 0 || value.length > 512) return null;
+  if (/[\x00-\x20\x7f/?#:@\\*[\]%]/.test(value)) return null;
   try {
-    const hostname = new URL(`http://${lowered}`).hostname;
+    const hostname = new URL(`http://${value}`).hostname.toLowerCase();
     return hostname.length > 0 && !NON_ASCII.test(hostname) ? hostname : null;
   } catch {
     return null;
@@ -124,15 +131,20 @@ export function isPublicSuffix(host: string): boolean {
  * `null` is strictly a refusal, never a fallback to the whole host.
  */
 export function registrableDomain(host: string): string | null {
-  const trimmed = host.trim().replace(/\.+$/, '');
+  if (/[\x00-\x1f\x7f]/.test(host)) return null;
+  const trimmed = host.trim();
   if (trimmed.length === 0) return null;
-  const normalized = asciiHost(trimmed.normalize('NFKC'));
-  if (normalized === null || normalized.length === 0 || normalized.length > 253) return null;
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(normalized)) return null;
+  // Let WHATWG URL perform strict UTS #46 IDNA normalization (no pre-NFKC that turns U+2024 into `.`),
+  // then strip a single trailing FQDN root dot (including fullwidth dots mapped to `.` by IDNA).
+  const rawNormalized = asciiHost(trimmed);
+  if (rawNormalized === null) return null;
+  const normalized = rawNormalized.endsWith('.') ? rawNormalized.slice(0, -1) : rawNormalized;
+  if (normalized.length === 0 || normalized.length > 253) return null;
+  if (isIpv4NumericForm(normalized)) return null;
   const labels = normalized.split('.');
-  if (labels.length < 2 || labels.some((label) => label.length === 0)) return null;
+  if (labels.length < 2 || labels.some((label) => !DNS_LABEL_RE.test(label))) return null;
   const tld = labels[labels.length - 1] ?? '';
-  if (!/[a-z]/.test(tld) && !tld.startsWith('xn--')) return null;
+  if (!/^[a-z]{2,}$/.test(tld) && !tld.startsWith('xn--')) return null;
 
   // PSL order: an `!exception` rule wins over every other rule. `!city.kobe.jp`
   // makes `city.kobe.jp` the registrable domain of itself and every host below it.

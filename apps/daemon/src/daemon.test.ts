@@ -390,9 +390,12 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
 
   test('cookie-bound ws-tickets revoke on logout, Bearer-only logout checks Origin, CSP allows https images, and conflicting session overrides fail', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'gv-daemon-ar6-'));
+    const webDistDir = mkdtempSync(join(tmpdir(), 'gv-web-ar6-'));
+    writeFileSync(join(webDistDir, 'index.html'), '<!doctype html><html><head><title>Test</title></head><body>OK</body></html>');
     const daemon = await startDaemon({
       port: 0,
       dataDir,
+      webDistDir,
       writeDiscoveryFile: false,
     });
     try {
@@ -479,12 +482,53 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
       const conflictBody = await conflictRes.json() as { ok: boolean; error?: string | { message?: string }; message?: string };
       expect(conflictBody.ok).toBe(false);
 
-      // 6. Local loopback same-origin browser bootstrap mints HttpOnly owner cookie & rejects cross-site/proxied callers
+      // 6. Local loopback same-origin browser bootstrap requires per-boot nonce from loopback HTML + Fetch Metadata headers
+      const indexRes = await fetch(`${daemon.url}/`, {
+        headers: { 'Sec-Fetch-Dest': 'document', 'Sec-Fetch-Mode': 'navigate' },
+      });
+      expect(indexRes.status).toBe(200);
+      expect(indexRes.headers.get('cache-control')).toBe('no-store');
+      const indexHtml = await indexRes.text();
+      const nonceMatch = /<meta\s+name="gv-local-bootstrap"\s+content="([^"]+)">/i.exec(indexHtml);
+      expect(nonceMatch?.[1]).toBeTruthy();
+      const bootstrapNonce = nonceMatch![1]!;
+
+      // Missing bootstrap nonce or wrong Fetch Metadata MUST fail closed with 403
+      const noNonceLocal = await fetch(`${daemon.url}/api/local-session`, {
+        method: 'POST',
+        headers: {
+          Origin: daemon.url,
+          'Sec-Fetch-Site': 'same-origin',
+          'Sec-Fetch-Mode': 'cors',
+          'Sec-Fetch-Dest': 'empty',
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+      });
+      expect(noNonceLocal.status).toBe(403);
+
+      const badModeLocal = await fetch(`${daemon.url}/api/local-session`, {
+        method: 'POST',
+        headers: {
+          Origin: daemon.url,
+          'Sec-Fetch-Site': 'same-origin',
+          'Sec-Fetch-Mode': 'no-cors',
+          'Sec-Fetch-Dest': 'empty',
+          'X-GoodVibes-Local-Bootstrap': bootstrapNonce,
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+      });
+      expect(badModeLocal.status).toBe(403);
+
       const localOk = await fetch(`${daemon.url}/api/local-session`, {
         method: 'POST',
         headers: {
           Origin: daemon.url,
           'Sec-Fetch-Site': 'same-origin',
+          'Sec-Fetch-Mode': 'cors',
+          'Sec-Fetch-Dest': 'empty',
+          'X-GoodVibes-Local-Bootstrap': bootstrapNonce,
           'Content-Type': 'application/json',
         },
         body: '{}',
@@ -501,13 +545,27 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
       // Cross-site Origin, missing Sec-Fetch-Site, or forwarded proxy header MUST fail closed with 403
       const badOriginLocal = await fetch(`${daemon.url}/api/local-session`, {
         method: 'POST',
-        headers: { Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/json' },
+        headers: {
+          Origin: 'https://evil.example',
+          'Sec-Fetch-Site': 'cross-site',
+          'Sec-Fetch-Mode': 'cors',
+          'Sec-Fetch-Dest': 'empty',
+          'X-GoodVibes-Local-Bootstrap': bootstrapNonce,
+          'Content-Type': 'application/json',
+        },
         body: '{}',
       });
       expect(badOriginLocal.status).toBe(403);
       const badFetchSite = await fetch(`${daemon.url}/api/local-session`, {
         method: 'POST',
-        headers: { Origin: daemon.url, 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/json' },
+        headers: {
+          Origin: daemon.url,
+          'Sec-Fetch-Site': 'cross-site',
+          'Sec-Fetch-Mode': 'cors',
+          'Sec-Fetch-Dest': 'empty',
+          'X-GoodVibes-Local-Bootstrap': bootstrapNonce,
+          'Content-Type': 'application/json',
+        },
         body: '{}',
       });
       expect(badFetchSite.status).toBe(403);
@@ -516,6 +574,9 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
         headers: {
           Origin: daemon.url,
           'Sec-Fetch-Site': 'same-origin',
+          'Sec-Fetch-Mode': 'cors',
+          'Sec-Fetch-Dest': 'empty',
+          'X-GoodVibes-Local-Bootstrap': bootstrapNonce,
           'Content-Type': 'application/json',
           'X-Forwarded-For': '203.0.113.42',
         },
@@ -525,6 +586,7 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
     } finally {
       await daemon.stop();
       rmSync(dataDir, { recursive: true, force: true });
+      rmSync(webDistDir, { recursive: true, force: true });
     }
   });
 

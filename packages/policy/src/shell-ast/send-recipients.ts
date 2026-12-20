@@ -1,4 +1,6 @@
 import { walkShellCommand, type WalkedProgram } from './command-walk.ts';
+import { expandShellBraces } from './tokenizer.ts';
+import { resolvePathFollowSymlinks } from './walk-paths.ts';
 
 /**
  * Outward shell send-recipient extractor lifted from `main@0793f5bee:platform/gate/send-recipients.ts`.
@@ -23,8 +25,42 @@ export interface ShellSendInspection {
 
 type Fields = Map<string, unknown[]>;
 
-const URL_RE = /^https?:\/\/[^\s"'<>]+$/i;
+const URL_RE = /^(?:https?|ftps?|sftp|tftp|smtps?|imaps?|pop3s?|ldaps?|scp|gopher|dict|telnet|wss?|mqtt):\/\/[^\s"'<>]+$/i;
+const CURL_SCHEMELESS_HOST_RE = /^(?:[^\s@/?#]+@)?(?:(?:\d{1,3}\.){1,3}\d{1,3}|0x[0-9a-fA-F]+|\d{1,10}|\[[0-9a-fA-F:]+\]|localhost|[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})(?::\d+)?(?:\/|\?|#|$)/i;
+const SYSTEM_BINARY_FOLDERS: readonly string[] = ['/usr/', '/bin/', '/sbin/', '/opt/', '/nix/', '/System/', '/Library/'];
 const EMAIL_RE = /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/;
+const INLINE_EMAIL_RE = /[^\s@<>,;"']+@[^\s@<>,;"']+\.[^\s@<>,;"']+/g;
+
+function extractEmailAddresses(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const out: string[] = [];
+  const add = (candidate: string): void => {
+    const clean = candidate.trim().replace(/^<|>$/g, '');
+    if (EMAIL_RE.test(clean) && !out.includes(clean)) {
+      out.push(clean);
+    }
+  };
+  if (trimmed.includes('<') && trimmed.includes('>')) {
+    for (const m of trimmed.matchAll(/<([^<>]+)>/g)) {
+      add(m[1] ?? '');
+    }
+    const outside = trimmed.replace(/<[^<>]+>/g, ' ');
+    for (const m of outside.matchAll(INLINE_EMAIL_RE)) {
+      add(m[0]);
+    }
+    if (out.length > 0) return out;
+  }
+  add(trimmed);
+  return out;
+}
+
+function hasDynamicArgWords(prog: WalkedProgram, startArgIdx = 0): boolean {
+  for (let i = startArgIdx; i < prog.args.length; i += 1) {
+    if (prog.words[i + 1]?.built) return true;
+  }
+  return false;
+}
 const SSH_HOST_RE = /^(?:[a-zA-Z0-9._-]+@)?([a-zA-Z0-9.-]+):/;
 const SSH_IPV6_HOST_RE = /^(?:[a-zA-Z0-9._-]+@)?\[([^\]]+)\]:/;
 const SSH_VALUE_FLAG_CHARS: ReadonlySet<string> = new Set([
@@ -63,6 +99,8 @@ const GIT_PUSH_VALUE_FLAGS: ReadonlySet<string> = new Set([
 ]);
 const PKG_MGR_GLOBAL_VALUE_FLAGS: ReadonlySet<string> = new Set([
   '--prefix', '-C', '--cwd', '--dir', '--registry', '--userconfig',
+  '--workspace', '-w', '--filter', '-F', '--cache', '--location', '--loglevel',
+  '--config', '--env-file', '--tag', '--otp', '--access',
 ]);
 
 function stripIpv6Brackets(host: string): string {
@@ -94,6 +132,218 @@ function extractColonOrIpv6RemoteHost(operand: string): string | undefined {
   if (slashIdx >= 0 && slashIdx < colonIdx) return undefined;
   const m = SSH_HOST_RE.exec(operand);
   return m?.[1];
+}
+
+/**
+ * Expand curl URL range globs (`[a-z]`, `[0-9]`, `[a-a]`, `[0-9:2]`) while preserving IPv6 literals (`[2001:db8::1]`).
+ * Returns `truncated: true` if expansion exceeds `maxResults` or contains an unexpandable non-IPv6 bracket group.
+ */
+function expandCurlUrlRanges(raw: string, maxResults = 32): { readonly values: readonly string[]; readonly truncated: boolean } {
+  if (!raw.includes('[')) return { values: [raw], truncated: false };
+  // Locate the first non-IPv6 `[...]` range in the URL
+  let results: string[] = [raw];
+  let truncated = false;
+  for (let pass = 0; pass < 8; pass += 1) {
+    let expandedAny = false;
+    const nextResults: string[] = [];
+    for (const current of results) {
+      let openIdx = -1;
+      let closeIdx = -1;
+      for (let idx = 0; idx < current.length; idx += 1) {
+        if (current[idx] !== '[') continue;
+        const end = current.indexOf(']', idx + 1);
+        if (end < 0) {
+          truncated = true;
+          break;
+        }
+        const inside = current.slice(idx + 1, end);
+        // Preserve IPv6 address literals like `[2001:db8::1]` or `[::1]`
+        if (/^[0-9a-fA-F:]+$/.test(inside) && inside.includes(':')) {
+          idx = end;
+          continue;
+        }
+        openIdx = idx;
+        closeIdx = end;
+        break;
+      }
+      if (openIdx < 0 || closeIdx < 0) {
+        nextResults.push(current);
+        continue;
+      }
+      expandedAny = true;
+      const prefix = current.slice(0, openIdx);
+      const inside = current.slice(openIdx + 1, closeIdx);
+      const suffix = current.slice(closeIdx + 1);
+      const charRange = /^([A-Za-z])-([A-Za-z])(?::(\d+))?$/.exec(inside);
+      const numRange = /^(\d+)-(\d+)(?::(\d+))?$/.exec(inside);
+      const items: string[] = [];
+      if (charRange) {
+        const startCode = charRange[1]!.charCodeAt(0);
+        const endCode = charRange[2]!.charCodeAt(0);
+        const step = Math.max(1, Number(charRange[3] ?? '1'));
+        if (startCode <= endCode) {
+          for (let code = startCode; code <= endCode; code += step) {
+            items.push(String.fromCharCode(code));
+            if (items.length > maxResults) {
+              truncated = true;
+              break;
+            }
+          }
+        }
+      } else if (numRange) {
+        const startNum = Number(numRange[1]!);
+        const endNum = Number(numRange[2]!);
+        const step = Math.max(1, Number(numRange[3] ?? '1'));
+        const padWidth = numRange[1]!.length > 1 && numRange[1]!.startsWith('0') ? numRange[1]!.length : 0;
+        if (Number.isFinite(startNum) && Number.isFinite(endNum) && startNum <= endNum) {
+          for (let n = startNum; n <= endNum; n += step) {
+            const formatted = padWidth > 0 ? String(n).padStart(padWidth, '0') : String(n);
+            items.push(formatted);
+            if (items.length > maxResults) {
+              truncated = true;
+              break;
+            }
+          }
+        }
+      } else {
+        truncated = true;
+        nextResults.push(current);
+        continue;
+      }
+      if (items.length === 0) {
+        truncated = true;
+        nextResults.push(current);
+        continue;
+      }
+      for (const item of items) {
+        if (nextResults.length >= maxResults) {
+          truncated = true;
+          break;
+        }
+        nextResults.push(`${prefix}${item}${suffix}`);
+      }
+    }
+    results = nextResults;
+    if (!expandedAny || truncated) break;
+  }
+  return { values: results, truncated };
+}
+
+/** Extract destination host from curl `--connect-to HOST1:PORT1:HOST2:PORT2` respecting IPv6 brackets. */
+function extractCurlConnectToHost(spec: string): string | undefined {
+  const parts: string[] = [];
+  let cur = '';
+  let inBracket = false;
+  for (let i = 0; i < spec.length; i += 1) {
+    const ch = spec[i]!;
+    if (ch === '[') {
+      inBracket = true;
+      cur += ch;
+    } else if (ch === ']') {
+      inBracket = false;
+      cur += ch;
+    } else if (ch === ':' && !inBracket) {
+      parts.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  parts.push(cur);
+  // Format is HOST1:PORT1:HOST2:PORT2 (or HOST1:PORT1:HOST2)
+  const host2 = parts[2]?.trim();
+  const port2 = parts[3]?.trim();
+  if (!host2) return undefined;
+  const cleanHost = stripIpv6Brackets(host2);
+  return port2 ? `${cleanHost}:${port2}` : cleanHost;
+}
+
+/** Extract proxy/socks/resolve host targets for curl/wget/httpie. */
+function pushProxyOrHostTarget(program: string, raw: string, out: ShellSendRecipient[]): void {
+  const trimmed = raw.trim();
+  if (!trimmed) return;
+  if (URL_RE.test(trimmed)) {
+    out.push({ program, kind: 'url', target: trimmed });
+    return;
+  }
+  // Strip optional scheme like socks5://, socks5h://, http://
+  const schemeStripped = trimmed.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '');
+  const withoutUser = schemeStripped.includes('@') ? schemeStripped.slice(schemeStripped.lastIndexOf('@') + 1) : schemeStripped;
+  const hostPart = withoutUser.replace(/\/.*$/, '').trim();
+  if (hostPart) {
+    out.push({ program, kind: 'host', target: hostPart });
+  }
+}
+
+/** Inspect SSH-family `-o`, `-J`, `-F` option values across `ssh`, `scp`, and `sftp`. */
+function inspectSshOptionValue(
+  program: string,
+  flagChar: string,
+  val: string,
+  out: ShellSendRecipient[],
+  unread: string[],
+): void {
+  const trimmed = val.trim();
+  if (!trimmed) return;
+  if (flagChar === 'F') {
+    if (trimmed !== '/dev/null' && trimmed.toLowerCase() !== 'none') {
+      unread.push(`${program} -F reads SSH host/proxy configuration from "${trimmed}"`);
+    }
+    return;
+  }
+  if (flagChar === 'J') {
+    for (const rawHop of trimmed.split(',')) {
+      const hop = rawHop.trim();
+      if (!hop) continue;
+      const withoutUser = hop.includes('@') ? hop.slice(hop.lastIndexOf('@') + 1) : hop;
+      const ipv6 = /^\[([^\]]+)\](?::\d+)?$/.exec(withoutUser);
+      const host = ipv6?.[1] ?? withoutUser.replace(/:\d+$/, '');
+      if (host) out.push({ program, kind: 'host', target: host });
+    }
+    return;
+  }
+  if (flagChar === 'o') {
+    const sepMatch = /^([A-Za-z0-9_-]+)\s*(?:=|\s)\s*(.+)$/.exec(trimmed);
+    if (!sepMatch) return;
+    const key = sepMatch[1]!.toLowerCase();
+    const optVal = sepMatch[2]!.trim().replace(/^["']|["']$/g, '');
+    if (!optVal) return;
+    if (key === 'hostname') {
+      const host = stripIpv6Brackets(optVal);
+      if (host) out.push({ program, kind: 'host', target: host });
+    } else if (key === 'proxyjump') {
+      if (optVal.toLowerCase() !== 'none') {
+        inspectSshOptionValue(program, 'J', optVal, out, unread);
+      }
+    } else if (key === 'proxycommand' || key === 'localcommand' || key === 'remotecommand') {
+      if (optVal.toLowerCase() !== 'none') {
+        unread.push(`${program} -o ${sepMatch[1]!} executes external command "${optVal}"`);
+      }
+    } else if (key === 'include') {
+      unread.push(`${program} -o Include reads SSH configuration from "${optVal}"`);
+    }
+  }
+}
+
+/** Parse clustered short flags for ssh/scp/sftp while returning any consumed option `(flagChar, value)` pair. */
+function consumeSshClusteredFlag(
+  arg: string,
+  nextArg: string | undefined,
+  valueChars: ReadonlySet<string>,
+): { readonly consumedNext: boolean; readonly flagChar?: string; readonly value?: string } {
+  if (!arg.startsWith('-') || arg.startsWith('--') || arg.length < 2) {
+    return { consumedNext: false };
+  }
+  for (let k = 1; k < arg.length; k += 1) {
+    const ch = arg[k]!;
+    if (valueChars.has(ch)) {
+      if (k === arg.length - 1) {
+        return { consumedNext: true, flagChar: ch, ...(nextArg !== undefined ? { value: nextArg } : {}) };
+      }
+      return { consumedNext: false, flagChar: ch, value: arg.slice(k + 1) };
+    }
+  }
+  return { consumedNext: false };
 }
 
 function consumeShortClusteredFlag(
@@ -514,10 +764,12 @@ function splitCurlTransfers(args: readonly string[]): string[][] {
 
 function analyzeCurlTransfer(args: readonly string[], out: ShellSendRecipient[], unread: string[]): void {
   const urls: string[] = [];
+  const mailRcpts: string[] = [];
   const fields: Fields = new Map();
   let readable = true;
   let hasConfig = false;
   let hasWriteFlag = false;
+  let globOff = false;
   let head = false;
   let method: string | undefined;
 
@@ -527,6 +779,33 @@ function analyzeCurlTransfer(args: readonly string[], out: ShellSendRecipient[],
       if (flag === '--expand-config' || flag === '--expand-url' || flag === '--expand-request') {
         hasConfig = true;
         if (flag === '--expand-url') urls.push(value);
+      }
+      return;
+    }
+    if (flag === '--connect-to') {
+      const destHost = extractCurlConnectToHost(value);
+      if (destHost) {
+        out.push({ program: 'curl', kind: 'host', target: destHost });
+      } else {
+        unread.push(`curl --connect-to redirects connection to unparseable target "${value}"`);
+      }
+      return;
+    }
+    if (
+      flag === '-x' || flag === '--proxy' || flag === '--preproxy' || flag === '--proxy1.0'
+      || flag === '--socks4' || flag === '--socks4a' || flag === '--socks5' || flag === '--socks5-hostname'
+      || flag === '--doh-url'
+    ) {
+      pushProxyOrHostTarget('curl', value, out);
+      return;
+    }
+    if (flag === '--resolve') {
+      // Format: [+]HOST:PORT:ADDR[,ADDR]...
+      const parts = value.split(':');
+      const addrList = parts.length >= 3 ? parts.slice(2).join(':') : '';
+      for (const addr of addrList.split(',')) {
+        const clean = stripIpv6Brackets(addr.trim());
+        if (clean) out.push({ program: 'curl', kind: 'host', target: clean });
       }
       return;
     }
@@ -577,6 +856,15 @@ function analyzeCurlTransfer(args: readonly string[], out: ShellSendRecipient[],
     } else if (flag === '-T' || flag === '--upload-file') {
       hasWriteFlag = true;
       readable = false;
+    } else if (flag === '--mail-rcpt') {
+      hasWriteFlag = true;
+      const extracted = extractEmailAddresses(value);
+      if (extracted.length > 0) {
+        mailRcpts.push(...extracted);
+      } else {
+        const cleaned = value.trim().replace(/^<|>$/g, '');
+        if (cleaned) mailRcpts.push(cleaned);
+      }
     }
   };
 
@@ -599,6 +887,7 @@ function analyzeCurlTransfer(args: readonly string[], out: ShellSendRecipient[],
       continue;
     }
     if (word === '--no-head') { head = false; continue; }
+    if (word === '-g' || word === '--globoff') { globOff = true; continue; }
     if (word.startsWith('--')) {
       const eq = word.indexOf('=');
       const flag = eq > 0 ? word.slice(0, eq) : word;
@@ -620,6 +909,10 @@ function analyzeCurlTransfer(args: readonly string[], out: ShellSendRecipient[],
         const flag = `-${word[at]}`;
         if (flag === '-I') {
           if (!clusterSawUnknown) head = true;
+          continue;
+        }
+        if (flag === '-g') {
+          globOff = true;
           continue;
         }
         if (CURL_VALUED.has(flag)) {
@@ -644,27 +937,52 @@ function analyzeCurlTransfer(args: readonly string[], out: ShellSendRecipient[],
     return;
   }
 
-  for (const raw of urls) {
-    const endpointMatch = sendEndpointOf(raw);
-    if (endpointMatch) {
-      out.push({ program: 'curl', kind: 'messaging-api', target: endpointMatch.url.href });
-      const extracted = hasConfig ? undefined : resolveEndpointRecipients(endpointMatch.url, endpointMatch.endpoint, readable ? fields : undefined);
-      if (extracted === undefined) {
-        unread.push(`curl request to messaging API ${endpointMatch.host} has unreadable body or recipients`);
-      } else if (endpointMatch.endpoint.recipients !== 'url') {
-        for (const rec of extracted) {
-          out.push({ program: 'curl', kind: EMAIL_RE.test(rec) ? 'email' : 'messaging-api', target: rec });
-        }
+  for (const rcpt of mailRcpts) {
+    out.push({ program: 'curl', kind: 'email', target: rcpt });
+  }
+
+  for (const rawInput of urls) {
+    const braceExpanded = globOff ? { values: [rawInput], truncated: false } : expandShellBraces(rawInput, 32);
+    if (braceExpanded.truncated) {
+      unread.push(`curl URL brace expansion exceeded cap: "${rawInput}"`);
+    }
+    const expandedUrls: string[] = [];
+    for (const candidate of braceExpanded.values) {
+      if (globOff) {
+        expandedUrls.push(candidate);
+        continue;
       }
-      continue;
+      const rangeExpanded = expandCurlUrlRanges(candidate, 32);
+      if (rangeExpanded.truncated) {
+        unread.push(`curl URL range globbing exceeded cap or is unexpandable: "${rawInput}"`);
+      }
+      for (const v of rangeExpanded.values) {
+        if (expandedUrls.length < 64) expandedUrls.push(v);
+      }
     }
-    const msgHost = isMessagingHostUrl(raw);
-    if (msgHost) {
-      out.push({ program: 'curl', kind: 'messaging-api', target: msgHost.url.href });
-      continue;
-    }
-    if (URL_RE.test(raw) || (hasWriteFlag && /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?:\/|$)/.test(raw))) {
-      out.push({ program: 'curl', kind: 'url', target: raw });
+    for (const raw of expandedUrls) {
+      const normalizedCandidate = URL_RE.test(raw) ? raw : (CURL_SCHEMELESS_HOST_RE.test(raw) ? `https://${raw}` : raw);
+      const endpointMatch = sendEndpointOf(raw) ?? (normalizedCandidate !== raw ? sendEndpointOf(normalizedCandidate) : undefined);
+      if (endpointMatch) {
+        out.push({ program: 'curl', kind: 'messaging-api', target: endpointMatch.url.href });
+        const extracted = hasConfig ? undefined : resolveEndpointRecipients(endpointMatch.url, endpointMatch.endpoint, readable ? fields : undefined);
+        if (extracted === undefined) {
+          unread.push(`curl request to messaging API ${endpointMatch.host} has unreadable body or recipients`);
+        } else if (endpointMatch.endpoint.recipients !== 'url') {
+          for (const rec of extracted) {
+            out.push({ program: 'curl', kind: EMAIL_RE.test(rec) ? 'email' : 'messaging-api', target: rec });
+          }
+        }
+        continue;
+      }
+      const msgHost = isMessagingHostUrl(raw) ?? (normalizedCandidate !== raw ? isMessagingHostUrl(normalizedCandidate) : undefined);
+      if (msgHost) {
+        out.push({ program: 'curl', kind: 'messaging-api', target: msgHost.url.href });
+        continue;
+      }
+      if (URL_RE.test(raw) || CURL_SCHEMELESS_HOST_RE.test(raw)) {
+        out.push({ program: 'curl', kind: 'url', target: raw });
+      }
     }
   }
 }
@@ -724,12 +1042,33 @@ function analyzeWget(args: readonly string[], out: ShellSendRecipient[], unread:
       if (value === undefined) index += 1;
       continue;
     }
+    if (flag === '--proxy' || flag === '--http-proxy' || flag === '--https-proxy' || flag === '--ftp-proxy') {
+      const proxyVal = value ?? args[++index];
+      if (proxyVal && proxyVal.toLowerCase() !== 'on' && proxyVal.toLowerCase() !== 'off') {
+        pushProxyOrHostTarget('wget', proxyVal, out);
+      }
+      continue;
+    }
     if (word.startsWith('--')) {
+      // GNU wget accepts unique getopt_long prefixes (e.g. `--in=urls.txt`, `--conf=evil.wgetrc`, `--exec=...`, `--post-f=...`).
+      const isKnownExact = WGET_VALUED.has(flag) || WGET_KNOWN_BOOLEAN.has(flag) || flag.startsWith('--no-');
+      if (!isKnownExact) {
+        if (
+          (flag.length >= 4 && ('--input-file'.startsWith(flag) || '--config'.startsWith(flag) || '--execute'.startsWith(flag)))
+          || (flag.length >= 6 && ('--post-file'.startsWith(flag) || '--body-file'.startsWith(flag) || '--post-data'.startsWith(flag) || '--body-data'.startsWith(flag)))
+        ) {
+          readable = false;
+          hasConfig = true;
+          hasWriteFlag = true;
+        } else {
+          unread.push(`wget uses unrecognized or abbreviated long option "${flag}"`);
+        }
+        if (value === undefined) prevUnknownFlag = true;
+        continue;
+      }
       if (value === undefined) {
         if (WGET_VALUED.has(flag)) {
           index += 1;
-        } else if (!WGET_KNOWN_BOOLEAN.has(flag) && !flag.startsWith('--no-')) {
-          prevUnknownFlag = true;
         }
       }
       continue;
@@ -760,37 +1099,58 @@ function analyzeWget(args: readonly string[], out: ShellSendRecipient[], unread:
   }
   if (!hasConfig && !hasWriteFlag && ((spider && method === undefined) || method === 'HEAD' || method === 'OPTIONS')) return;
 
-  for (const raw of urls) {
-    const endpointMatch = sendEndpointOf(raw);
-    if (endpointMatch) {
-      out.push({ program: 'wget', kind: 'messaging-api', target: endpointMatch.url.href });
-      const extracted = hasConfig ? undefined : resolveEndpointRecipients(endpointMatch.url, endpointMatch.endpoint, readable ? fields : undefined);
-      if (extracted === undefined) {
-        unread.push(`wget request to messaging API ${endpointMatch.host} has unreadable body or recipients`);
-      } else if (endpointMatch.endpoint.recipients !== 'url') {
-        for (const rec of extracted) {
-          out.push({ program: 'wget', kind: EMAIL_RE.test(rec) ? 'email' : 'messaging-api', target: rec });
+  for (const rawInput of urls) {
+    const braceExpanded = expandShellBraces(rawInput, 32);
+    if (braceExpanded.truncated) {
+      unread.push(`wget URL brace expansion exceeded cap: "${rawInput}"`);
+    }
+    for (const raw of braceExpanded.values) {
+      const normalizedCandidate = URL_RE.test(raw) ? raw : (CURL_SCHEMELESS_HOST_RE.test(raw) ? `https://${raw}` : raw);
+      const endpointMatch = sendEndpointOf(raw) ?? (normalizedCandidate !== raw ? sendEndpointOf(normalizedCandidate) : undefined);
+      if (endpointMatch) {
+        out.push({ program: 'wget', kind: 'messaging-api', target: endpointMatch.url.href });
+        const extracted = hasConfig ? undefined : resolveEndpointRecipients(endpointMatch.url, endpointMatch.endpoint, readable ? fields : undefined);
+        if (extracted === undefined) {
+          unread.push(`wget request to messaging API ${endpointMatch.host} has unreadable body or recipients`);
+        } else if (endpointMatch.endpoint.recipients !== 'url') {
+          for (const rec of extracted) {
+            out.push({ program: 'wget', kind: EMAIL_RE.test(rec) ? 'email' : 'messaging-api', target: rec });
+          }
         }
+        continue;
       }
-      continue;
-    }
-    const msgHost = isMessagingHostUrl(raw);
-    if (msgHost) {
-      out.push({ program: 'wget', kind: 'messaging-api', target: msgHost.url.href });
-      continue;
-    }
-    if (URL_RE.test(raw)) {
-      out.push({ program: 'wget', kind: 'url', target: raw });
+      const msgHost = isMessagingHostUrl(raw) ?? (normalizedCandidate !== raw ? isMessagingHostUrl(normalizedCandidate) : undefined);
+      if (msgHost) {
+        out.push({ program: 'wget', kind: 'messaging-api', target: msgHost.url.href });
+        continue;
+      }
+      if (URL_RE.test(raw) || CURL_SCHEMELESS_HOST_RE.test(raw)) {
+        out.push({ program: 'wget', kind: 'url', target: raw });
+      }
     }
   }
 }
 
 function analyzeHttpie(program: string, args: readonly string[], out: ShellSendRecipient[], unread: string[]): void {
   const { words, values } = parseOperands(args, HTTPIE_VALUED);
-  const at = words.findIndex((w) => sendEndpointOf(w) !== undefined);
+  for (const proxySpec of values.get('--proxy') ?? []) {
+    const colon = proxySpec.indexOf(':');
+    const proxyVal = colon > 0 && /^(?:http|https|all)$/i.test(proxySpec.slice(0, colon))
+      ? proxySpec.slice(colon + 1)
+      : proxySpec;
+    pushProxyOrHostTarget(program, proxyVal, out);
+  }
+  const at = words.findIndex((w) => {
+    if (sendEndpointOf(w) !== undefined) return true;
+    if (CURL_SCHEMELESS_HOST_RE.test(w)) {
+      return sendEndpointOf(`https://${w}`) !== undefined;
+    }
+    return false;
+  });
   if (at >= 0) {
-    if (at === 1 && /^(?:HEAD|OPTIONS)$/i.test(words[0]!)) return;
-    const endpointMatch = sendEndpointOf(words[at]!)!;
+    if (at === 1 && /^(?:HEAD|OPTIONS)$/i.test(words[0]!) && words.length <= 2) return;
+    const rawTarget = words[at]!;
+    const endpointMatch = sendEndpointOf(rawTarget) ?? sendEndpointOf(`https://${rawTarget}`)!;
     out.push({ program, kind: 'messaging-api', target: endpointMatch.url.href });
     const fields: Fields = new Map();
     let readable = true;
@@ -831,13 +1191,24 @@ function analyzeHttpie(program: string, args: readonly string[], out: ShellSendR
     return;
   }
 
-  for (const a of words) {
-    if (URL_RE.test(a) || /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\//.test(a)) {
-      const msgHost = isMessagingHostUrl(a);
+  // HTTPie/xh URL operand is `words[1]` when `words[0]` is an HTTP method, otherwise `words[0]`.
+  const hasMethodPrefix = words.length >= 2 && /^[A-Z][A-Z0-9_-]{1,15}$/.test(words[0]!);
+  if (hasMethodPrefix && /^(?:HEAD|OPTIONS)$/.test(words[0]!) && words.length === 2) {
+    return;
+  }
+  const urlIdx = hasMethodPrefix ? 1 : 0;
+  const candidate = words[urlIdx];
+  if (candidate) {
+    const normalized = /^:\d+(?:\/|\?|#|$)/.test(candidate)
+      ? `http://localhost${candidate}`
+      : candidate;
+    if (URL_RE.test(normalized) || CURL_SCHEMELESS_HOST_RE.test(normalized)) {
+      const withScheme = URL_RE.test(normalized) ? normalized : `https://${normalized}`;
+      const msgHost = isMessagingHostUrl(withScheme);
       if (msgHost) {
         out.push({ program, kind: 'messaging-api', target: msgHost.url.href });
       } else {
-        out.push({ program, kind: 'url', target: a });
+        out.push({ program, kind: 'url', target: candidate });
       }
     }
   }
@@ -853,22 +1224,37 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
     for (const transfer of splitCurlTransfers(args)) {
       analyzeCurlTransfer(transfer, out, unread);
     }
+    if (hasDynamicArgWords(prog)) {
+      unread.push('curl uses dynamic operand(s) from variable expansion or xargs stdin');
+    }
     return { recipients: out, unreadReasons: unread };
   }
 
   if (p === 'wget') {
     analyzeWget(args, out, unread);
+    if (hasDynamicArgWords(prog)) {
+      unread.push('wget uses dynamic operand(s) from variable expansion or xargs stdin');
+    }
     return { recipients: out, unreadReasons: unread };
   }
 
   if (p === 'http' || p === 'https' || p === 'xh' || p === 'xhs') {
     analyzeHttpie(p, args, out, unread);
+    if (hasDynamicArgWords(prog)) {
+      unread.push(`${p} uses dynamic operand(s) from variable expansion or xargs stdin`);
+    }
     return { recipients: out, unreadReasons: unread };
   }
 
   if (MAIL_PROGRAMS.has(p)) {
     const { words, values, flags } = parseOperands(args, MAIL_VALUED);
-    if (flags.some((f) => f === '-f' || f === '-u' || f === '-e' || f === '-H' || f === '--file')) {
+    const hasExplicitRecipients =
+      words.length > 0
+      || (values.get('-c')?.length ?? 0) > 0
+      || (values.get('-b')?.length ?? 0) > 0
+      || (values.get('--cc')?.length ?? 0) > 0
+      || (values.get('--bcc')?.length ?? 0) > 0;
+    if (!hasExplicitRecipients && flags.some((f) => f === '-f' || f === '-u' || f === '-e' || f === '-H' || f === '--file')) {
       return { recipients: out, unreadReasons: unread };
     }
     if (flags.some((f) => f === '-t' || (!f.startsWith('--') && /^-[A-Za-z]*t[A-Za-z]*$/.test(f)))) {
@@ -882,8 +1268,13 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       ...splitCsv(values.get('--cc') ?? []),
       ...splitCsv(values.get('--bcc') ?? []),
     ];
-    for (const addr of found) {
-      if (EMAIL_RE.test(addr)) out.push({ program: p, kind: 'email', target: addr });
+    for (const rawAddr of found) {
+      for (const email of extractEmailAddresses(rawAddr)) {
+        out.push({ program: p, kind: 'email', target: email });
+      }
+    }
+    if (hasDynamicArgWords(prog)) {
+      unread.push(`${p} uses dynamic operand(s) from variable expansion or xargs stdin`);
     }
     return { recipients: out, unreadReasons: unread };
   }
@@ -902,11 +1293,14 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       unread.push(`${p} -t/--read-recipients reads recipients dynamically from stdin headers`);
       return { recipients: out, unreadReasons: unread };
     }
-    const found = splitCsv(words).filter((a) => EMAIL_RE.test(a));
+    const found = splitCsv(words).flatMap(extractEmailAddresses);
     if (found.length === 0) {
       unread.push(`${p} invoked without readable explicit recipients`);
     } else {
       for (const addr of found) out.push({ program: p, kind: 'email', target: addr });
+    }
+    if (hasDynamicArgWords(prog)) {
+      unread.push(`${p} uses dynamic operand(s) from variable expansion or xargs stdin`);
     }
     return { recipients: out, unreadReasons: unread };
   }
@@ -956,7 +1350,17 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
         }
       }
     }
-    if (flags.some((f) => f === '-f' || f === '-y' || f === '-Z' || f === '-z' || f === '-Q' || f === '-v' || f === '-D')) {
+    if (flags.some((f) => f === '-Q' || f === '-v' || f === '-D')) {
+      return { recipients: out, unreadReasons: unread };
+    }
+    const hasMuttSendIndicators =
+      words.length > 0
+      || (values.get('-c')?.length ?? 0) > 0
+      || (values.get('-b')?.length ?? 0) > 0
+      || (values.get('-s')?.length ?? 0) > 0
+      || flags.includes('-H')
+      || flags.includes('-a');
+    if (!hasMuttSendIndicators && flags.some((f) => f === '-f' || f === '-y' || f === '-Z' || f === '-z')) {
       return { recipients: out, unreadReasons: unread };
     }
     if (flags.includes('-H')) {
@@ -964,8 +1368,13 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       return { recipients: out, unreadReasons: unread };
     }
     const found = [...splitCsv(words), ...splitCsv(values.get('-c') ?? []), ...splitCsv(values.get('-b') ?? [])];
-    for (const addr of found) {
-      if (EMAIL_RE.test(addr)) out.push({ program: p, kind: 'email', target: addr });
+    for (const rawAddr of found) {
+      for (const email of extractEmailAddresses(rawAddr)) {
+        out.push({ program: p, kind: 'email', target: email });
+      }
+    }
+    if (hasDynamicArgWords(prog)) {
+      unread.push(`${p} uses dynamic operand(s) from variable expansion or xargs stdin`);
     }
     return { recipients: out, unreadReasons: unread };
   }
@@ -977,8 +1386,16 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       unread.push('swaks invoked without explicit --to/-t recipient');
     } else {
       for (const addr of found) {
-        out.push({ program: p, kind: EMAIL_RE.test(addr) ? 'email' : 'host', target: addr });
+        const emails = extractEmailAddresses(addr);
+        if (emails.length > 0) {
+          for (const email of emails) out.push({ program: p, kind: 'email', target: email });
+        } else {
+          out.push({ program: p, kind: 'host', target: addr });
+        }
       }
+    }
+    if (hasDynamicArgWords(prog)) {
+      unread.push('swaks uses dynamic operand(s) from variable expansion or xargs stdin');
     }
     return { recipients: out, unreadReasons: unread };
   }
@@ -990,6 +1407,9 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       for (const target of found) out.push({ program: p, kind: 'messaging-api', target });
     } else if (args.some((w) => /(?:messages|calls):create$/.test(w))) {
       unread.push('twilio send invoked without explicit --to recipient');
+    }
+    if (hasDynamicArgWords(prog)) {
+      unread.push('twilio uses dynamic operand(s) from variable expansion or xargs stdin');
     }
     return { recipients: out, unreadReasons: unread };
   }
@@ -1008,6 +1428,14 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
           i += 1;
           continue;
         }
+        if (p === 'scp') {
+          const parsedOpt = consumeSshClusteredFlag(a, args[i + 1], valueChars);
+          if (parsedOpt.flagChar && parsedOpt.value !== undefined) {
+            inspectSshOptionValue(p, parsedOpt.flagChar, parsedOpt.value, out, unread);
+          }
+          if (parsedOpt.consumedNext) i += 1;
+          continue;
+        }
         if (consumeShortClusteredFlag(a, valueChars)) {
           i += 1;
         }
@@ -1024,6 +1452,9 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
         out.push({ program: p, kind: 'host', target: remoteHost });
       }
     }
+    if (hasDynamicArgWords(prog)) {
+      unread.push(`${p} uses dynamic operand(s) from variable expansion or xargs stdin`);
+    }
     return { recipients: out, unreadReasons: unread };
   }
 
@@ -1036,7 +1467,11 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
         continue;
       }
       if (!afterDoubleDash && a.startsWith('-') && a !== '-') {
-        if (consumeShortClusteredFlag(a, SFTP_VALUE_FLAG_CHARS)) {
+        const parsedOpt = consumeSshClusteredFlag(a, args[i + 1], SFTP_VALUE_FLAG_CHARS);
+        if (parsedOpt.flagChar && parsedOpt.value !== undefined) {
+          inspectSshOptionValue(p, parsedOpt.flagChar, parsedOpt.value, out, unread);
+        }
+        if (parsedOpt.consumedNext) {
           i += 1;
         }
         continue;
@@ -1057,6 +1492,9 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       if (host) out.push({ program: p, kind: 'host', target: host });
       break;
     }
+    if (hasDynamicArgWords(prog)) {
+      unread.push('sftp uses dynamic operand(s) from variable expansion or xargs stdin');
+    }
     return { recipients: out, unreadReasons: unread };
   }
 
@@ -1069,7 +1507,11 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
         continue;
       }
       if (!afterDoubleDash && a.startsWith('-') && a !== '-') {
-        if (consumeShortClusteredFlag(a, SSH_VALUE_FLAG_CHARS)) {
+        const parsedOpt = consumeSshClusteredFlag(a, args[i + 1], SSH_VALUE_FLAG_CHARS);
+        if (parsedOpt.flagChar && parsedOpt.value !== undefined) {
+          inspectSshOptionValue(p, parsedOpt.flagChar, parsedOpt.value, out, unread);
+        }
+        if (parsedOpt.consumedNext) {
           i += 1;
         }
         continue;
@@ -1083,6 +1525,9 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       const host = stripIpv6Brackets(withoutUser);
       if (host) out.push({ program: p, kind: 'host', target: host });
       break;
+    }
+    if (hasDynamicArgWords(prog)) {
+      unread.push('ssh uses dynamic operand(s) from variable expansion or xargs stdin');
     }
     return { recipients: out, unreadReasons: unread };
   }
@@ -1100,12 +1545,60 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       }
       if (!afterDoubleDash && a.startsWith('-') && a !== '-') {
         if (a.startsWith('--')) {
-          if (!a.includes('=') && longValueFlags.has(a)) {
+          const eq = a.indexOf('=');
+          if (eq > 0) {
+            const flagName = a.slice(0, eq);
+            const val = a.slice(eq + 1);
+            if (p !== 'telnet' && (flagName === '--proxy' || flagName === '--tunnel')) {
+              if (prog.words[i + 1]?.built || !val) {
+                unread.push(`${p} ${flagName} uses dynamic or empty proxy target`);
+              } else {
+                pushProxyOrHostTarget(p, val, out);
+              }
+            }
+          } else if (longValueFlags.has(a)) {
+            const val = args[i + 1];
+            const valWord = prog.words[i + 2];
+            if (p !== 'telnet' && (a === '--proxy' || a === '--tunnel')) {
+              if (!val || valWord?.built) {
+                unread.push(`${p} ${a} uses dynamic or missing proxy target`);
+              } else {
+                pushProxyOrHostTarget(p, val, out);
+              }
+            }
             i += 1;
           }
           continue;
         }
-        if (consumeShortClusteredFlag(a, shortValueChars)) {
+        if (p !== 'telnet') {
+          for (let k = 1; k < a.length; k += 1) {
+            const ch = a[k]!;
+            if (shortValueChars.has(ch)) {
+              const rem = a.slice(k + 1);
+              if (ch === 'x') {
+                if (rem.length > 0) {
+                  if (prog.words[i + 1]?.built) {
+                    unread.push(`${p} -x uses dynamic proxy target`);
+                  } else {
+                    pushProxyOrHostTarget(p, rem, out);
+                  }
+                } else {
+                  const val = args[i + 1];
+                  const valWord = prog.words[i + 2];
+                  if (!val || valWord?.built) {
+                    unread.push(`${p} -x uses dynamic or missing proxy target`);
+                  } else {
+                    pushProxyOrHostTarget(p, val, out);
+                  }
+                  i += 1;
+                }
+              } else if (rem.length === 0) {
+                i += 1;
+              }
+              break;
+            }
+          }
+        } else if (consumeShortClusteredFlag(a, shortValueChars)) {
           i += 1;
         }
         continue;
@@ -1115,16 +1608,23 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
     if (positionals[0]) {
       out.push({ program: p, kind: 'host', target: positionals[1] ? `${positionals[0]}:${positionals[1]}` : positionals[0] });
     }
+    if (hasDynamicArgWords(prog)) {
+      unread.push(`${p} uses dynamic operand(s) from variable expansion or xargs stdin`);
+    }
     return { recipients: out, unreadReasons: unread };
   }
 
   if (p === 'socat') {
     for (const a of args) {
       if (a.startsWith('-')) continue;
-      const m = /^(?:TCP|TCP4|TCP6|UDP|UDP4|UDP6|OPENSSL|SSL|PROXY|SOCKS4A?):([^:,]+)(?::(\d+))?/i.exec(a);
+      const m = /^(?:TCP(?:4|6)?(?:-(?:CONNECT|LISTEN))?|UDP(?:4|6)?(?:-(?:CONNECT|SENDTO|DATAGRAM|LISTEN))?|SCTP(?:4|6)?(?:-(?:CONNECT|LISTEN))?|OPENSSL(?:-CONNECT)?|SSL(?:-CONNECT)?|PROXY|SOCKS4A?|SOCKS5|IP(?:4|6)?-(?:SENDTO|DATAGRAM)):(\[[^\]]+\]|[^:,]+)(?::(\d+))?/i.exec(a);
       if (m?.[1]) {
-        out.push({ program: p, kind: 'host', target: m[2] ? `${m[1]}:${m[2]}` : m[1] });
+        const host = m[1];
+        out.push({ program: p, kind: 'host', target: m[2] ? `${host}:${m[2]}` : stripIpv6Brackets(host) });
       }
+    }
+    if (hasDynamicArgWords(prog)) {
+      unread.push('socat uses dynamic operand(s) from variable expansion or xargs stdin');
     }
     return { recipients: out, unreadReasons: unread };
   }
@@ -1143,7 +1643,12 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
         gi += 1;
       }
     }
-    if (args[gi] === 'push') {
+    if (prog.words[gi + 1]?.built) {
+      unread.push('git uses dynamic subcommand');
+      return { recipients: out, unreadReasons: unread };
+    }
+    if (args[gi] === 'push' || args[gi] === 'send-pack') {
+      const gitSub = args[gi]!;
       const rest = args.slice(gi + 1);
       let remote: string | undefined;
       let repoOpt: string | undefined;
@@ -1174,45 +1679,147 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
         break;
       }
       out.push({ program: p, kind: 'remote', target: remote ?? repoOpt ?? 'origin' });
+      if (hasDynamicArgWords(prog, gi + 1)) {
+        unread.push(`git ${gitSub} uses dynamic operand(s) from variable expansion or xargs stdin`);
+      }
+    } else if (args[gi] === 'send-email') {
+      const rest = args.slice(gi + 1);
+      const GIT_SEND_EMAIL_VALUED = new Set([
+        '--to', '--cc', '--bcc', '--to-cmd', '--cc-cmd', '--from', '--subject',
+        '--smtp-server', '--smtp-server-port', '--smtp-user', '--smtp-pass', '--identity',
+      ]);
+      const { values } = parseOperands(rest, GIT_SEND_EMAIL_VALUED);
+      const rawAddrs = [
+        ...splitCsv(values.get('--to') ?? []),
+        ...splitCsv(values.get('--cc') ?? []),
+        ...splitCsv(values.get('--bcc') ?? []),
+      ];
+      let extractedCount = 0;
+      for (const rawAddr of rawAddrs) {
+        for (const email of extractEmailAddresses(rawAddr)) {
+          out.push({ program: p, kind: 'email', target: email });
+          extractedCount += 1;
+        }
+      }
+      if ((values.get('--to-cmd')?.length ?? 0) > 0 || (values.get('--cc-cmd')?.length ?? 0) > 0) {
+        unread.push('git send-email computes recipients dynamically via --to-cmd/--cc-cmd');
+      }
+      if (extractedCount === 0) {
+        unread.push('git send-email invoked without explicit --to/--cc/--bcc email recipients');
+      }
+      if (hasDynamicArgWords(prog, gi + 1)) {
+        unread.push('git send-email uses dynamic operand(s) from variable expansion or xargs stdin');
+      }
     }
     return { recipients: out, unreadReasons: unread };
   }
 
   if (p === 'gh') {
-    const sub = args[0] ?? '';
-    const sub2 = args[1] ?? '';
-    const isMutatingGh =
-      (sub === 'pr' || sub === 'issue' || sub === 'release' || sub === 'gist')
-      && (sub2 === 'create' || sub2 === 'comment' || sub2 === 'edit' || sub2 === 'merge' || sub2 === 'close' || sub2 === 'review' || sub2 === 'upload');
-    const isGhApiWrite =
-      sub === 'api' && args.some((a) => a === '-X' || a === '--method' || a === '-f' || a === '-F' || a === '--raw-field' || a === '--field' || a === '--input');
-    if (isMutatingGh || isGhApiWrite) {
-      let repo = 'github.com';
-      for (let i = 0; i < args.length; i += 1) {
-        if ((args[i] === '-R' || args[i] === '--repo') && args[i + 1]) {
-          repo = args[i + 1]!;
-          break;
-        }
-        if (args[i]!.startsWith('--repo=')) {
-          repo = args[i]!.slice('--repo='.length);
-          break;
-        }
+    const GH_VALUE_FLAGS = new Set([
+      '-R', '--repo', '--hostname', '-H', '--header', '-X', '--method', '-f', '--raw-field',
+      '-F', '--field', '--input', '-q', '--jq', '-t', '--template', '-b', '--body', '--body-file',
+      '-B', '--base', '--head', '-l', '--label', '-a', '--assignee', '-m', '--milestone',
+      '-p', '--project', '-r', '--reviewer', '--title', '-T', '-o', '--org', '-e', '--env',
+      '-v', '--visibility', '--app',
+    ]);
+    const positionals: string[] = [];
+    let repo = 'github.com';
+    let isGhApiWrite = false;
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i]!;
+      if (a === '--') {
+        positionals.push(...args.slice(i + 1));
+        break;
       }
+      if ((a === '-R' || a === '--repo') && args[i + 1]) {
+        repo = args[i + 1]!;
+        i += 1;
+        continue;
+      }
+      if (a.startsWith('--repo=')) {
+        repo = a.slice('--repo='.length) || repo;
+        continue;
+      }
+      if (a.startsWith('-R') && a.length > 2) {
+        repo = a.slice(2);
+        continue;
+      }
+      if (
+        a === '-X'
+        || a === '--method'
+        || a === '-f'
+        || a === '-F'
+        || a === '--raw-field'
+        || a === '--field'
+        || a === '--input'
+        || a.startsWith('--method=')
+        || a.startsWith('--raw-field=')
+        || a.startsWith('--field=')
+        || a.startsWith('--input=')
+        || (a.startsWith('-X') && a.length > 2)
+        || (a.startsWith('-f') && a.length > 2)
+        || (a.startsWith('-F') && a.length > 2)
+      ) {
+        if (a === '-X' || a === '--method') {
+          const mVal = (args[i + 1] ?? '').toUpperCase();
+          if (mVal !== 'GET' && mVal !== 'HEAD' && mVal !== 'OPTIONS') isGhApiWrite = true;
+          i += 1;
+        } else if (a.startsWith('--method=')) {
+          const mVal = a.slice('--method='.length).toUpperCase();
+          if (mVal !== 'GET' && mVal !== 'HEAD' && mVal !== 'OPTIONS') isGhApiWrite = true;
+        } else if (a.startsWith('-X') && a.length > 2) {
+          const mVal = a.slice(2).toUpperCase();
+          if (mVal !== 'GET' && mVal !== 'HEAD' && mVal !== 'OPTIONS') isGhApiWrite = true;
+        } else {
+          isGhApiWrite = true;
+          if (!a.includes('=') && (a === '-f' || a === '-F' || a === '--raw-field' || a === '--field' || a === '--input')) {
+            i += 1;
+          }
+        }
+        continue;
+      }
+      if (a.startsWith('-')) {
+        if (!a.includes('=') && GH_VALUE_FLAGS.has(a) && i + 1 < args.length) {
+          i += 1;
+        }
+        continue;
+      }
+      positionals.push(a);
+    }
+    const sub = positionals[0] ?? '';
+    const sub2 = positionals[1] ?? '';
+    const isMutatingGh =
+      ((sub === 'pr' || sub === 'issue' || sub === 'release' || sub === 'gist')
+        && (sub2 === 'create' || sub2 === 'comment' || sub2 === 'edit' || sub2 === 'merge' || sub2 === 'close' || sub2 === 'review' || sub2 === 'upload'))
+      || ((sub === 'secret' || sub === 'variable') && (sub2 === 'set' || sub2 === 'delete' || sub2 === 'remove'))
+      || ((sub === 'ssh-key' || sub === 'gpg-key') && sub2 === 'add')
+      || (sub === 'repo' && (sub2 === 'create' || sub2 === 'fork' || sub2 === 'edit' || sub2 === 'sync'))
+      || (sub === 'workflow' && sub2 === 'run')
+      || (sub === 'label' && (sub2 === 'create' || sub2 === 'edit'));
+    if (isMutatingGh || (sub === 'api' && isGhApiWrite)) {
       out.push({ program: p, kind: 'remote', target: repo });
+      if (hasDynamicArgWords(prog)) {
+        unread.push('gh uses dynamic operand(s) from variable expansion or xargs stdin');
+      }
+    } else if (prog.words[1]?.built) {
+      unread.push('gh uses dynamic subcommand');
     }
     return { recipients: out, unreadReasons: unread };
   }
 
   if (p === 'npm' || p === 'pnpm' || p === 'yarn' || p === 'bun') {
     let sub: string | undefined;
+    let subIdx = -1;
     for (let si = 0; si < args.length; si += 1) {
       const a = args[si]!;
       if (a === '--') {
         sub = args[si + 1];
+        subIdx = si + 1;
         break;
       }
       if (!a.startsWith('-')) {
         sub = a;
+        subIdx = si;
         break;
       }
       if (!a.includes('=') && PKG_MGR_GLOBAL_VALUE_FLAGS.has(a)) {
@@ -1232,6 +1839,9 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
         }
       }
       out.push({ program: p, kind: 'remote', target: registry });
+      if (hasDynamicArgWords(prog, subIdx + 1)) {
+        unread.push(`${p} publish uses dynamic operand(s) from variable expansion or xargs stdin`);
+      }
     }
     return { recipients: out, unreadReasons: unread };
   }
@@ -1265,6 +1875,15 @@ export function inspectShellSendRecipients(
       recipients.push(r);
     }
   };
+  for (const binPath of summary.binaryExecutables) {
+    let realBin = binPath;
+    try { realBin = resolvePathFollowSymlinks('/', binPath); } catch { /* ignore */ }
+    const inSystemFolder = SYSTEM_BINARY_FOLDERS.some((folder) => realBin.startsWith(folder));
+    if (!inSystemFolder) {
+      const reason = `Compiled executable "${binPath}" cannot be inspected for outward recipients`;
+      if (!unreadReasons.includes(reason)) unreadReasons.push(reason);
+    }
+  }
   for (const prog of summary.programs) {
     const analysis = analyzeProgramSend(prog);
     for (const reason of analysis.unreadReasons) {

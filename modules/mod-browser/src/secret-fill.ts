@@ -15,9 +15,12 @@ export interface CardFieldGuard {
   disarmSession(sessionId: string): void;
 }
 
-const MASK_SEPARATOR = '[\\s\\u00A0.\\-\\u2010-\\u2015\\u2212_]';
-const MASKED_DIGITS_ONLY_RE = new RegExp(`^(?:\\d|${MASK_SEPARATOR})+$`);
-const DIGIT_RUN_RE = new RegExp(`\\d(?:${MASK_SEPARATOR}*\\d)*`, 'g');
+const INVISIBLE_FORMAT_RE = /[\p{Cf}\u00AD]/gu;
+const INVISIBLE_FORMAT_TEST_RE = /[\p{Cf}\u00AD]/u;
+const INVISIBLE_FORMAT_OPT = '[\\p{Cf}\\u00AD]*';
+const MASK_SEPARATOR = '[\\s\\u00A0.\\-\\u2010-\\u2015\\u2212_\\u00AD\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF\\p{Cf}]';
+const MASKED_DIGITS_ONLY_RE = new RegExp(`^(?:\\d|${MASK_SEPARATOR})+$`, 'u');
+const DIGIT_RUN_RE = new RegExp(`\\d(?:${MASK_SEPARATOR}*\\d)*`, 'gu');
 
 function digitRuns(text: string): Array<{ readonly run: string; readonly digits: string }> {
   const runs: Array<{ readonly run: string; readonly digits: string }> = [];
@@ -96,19 +99,27 @@ export class DefaultCardFieldGuard implements CardFieldGuard {
     return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
 
-  private static cvvBoundaryRegex(secret: string, flags = ''): RegExp {
-    const escaped = DefaultCardFieldGuard.escapeRegex(secret);
-    return new RegExp(`(?<![\\d$€£¥₹₩]|\\d[.,])${escaped}(?!\\d|[.,]\\d)`, flags);
+  private static flexInvisibleRegex(secret: string, flags = 'u'): RegExp {
+    const joined = [...secret].map((ch) => DefaultCardFieldGuard.escapeRegex(ch)).join(INVISIBLE_FORMAT_OPT);
+    return new RegExp(joined, flags);
+  }
+
+  private static cvvBoundaryRegex(secret: string, flags = 'u'): RegExp {
+    const flex = [...secret].map((ch) => DefaultCardFieldGuard.escapeRegex(ch)).join(INVISIBLE_FORMAT_OPT);
+    const mergedFlags = flags.includes('u') ? flags : `${flags}u`;
+    return new RegExp(`(?<![\\d$€£¥₹₩]|\\d[.,])${flex}(?!\\d|[.,]\\d)`, mergedFlags);
   }
 
   containsLiveMaterial(text: string, sessionId?: string, pageId?: string): boolean {
     if (!text) return false;
+    const stripped = INVISIBLE_FORMAT_TEST_RE.test(text) ? text.replace(INVISIBLE_FORMAT_RE, '') : text;
     const longDigitSecrets: string[] = [];
     for (const secret of this.collectSecrets(sessionId, pageId)) {
       if (/^\d{3,4}$/.test(secret)) {
         if (DefaultCardFieldGuard.cvvBoundaryRegex(secret).test(text)) return true;
+        if (stripped !== text && DefaultCardFieldGuard.cvvBoundaryRegex(secret).test(stripped)) return true;
       } else if (secret.length >= 3) {
-        if (text.includes(secret)) return true;
+        if (text.includes(secret) || (stripped !== text && stripped.includes(secret))) return true;
         if (MASKED_DIGITS_ONLY_RE.test(secret)) {
           const secretDigits = secret.replace(/[^\d]/g, '');
           if (secretDigits.length >= 12) longDigitSecrets.push(secretDigits);
@@ -130,11 +141,15 @@ export class DefaultCardFieldGuard implements CardFieldGuard {
     let out = redactLocalText(text);
     const longDigitSecrets: string[] = [];
     const cvvSecrets: string[] = [];
+    const hasInvisible = INVISIBLE_FORMAT_TEST_RE.test(out);
     for (const secret of this.collectSecrets(sessionId, pageId)) {
       if (/^\d{3,4}$/.test(secret)) {
         cvvSecrets.push(secret);
       } else if (secret.length >= 3) {
         out = out.split(secret).join('[REDACTED_CARD_FIELD]');
+        if (hasInvisible && secret.length <= 256) {
+          out = out.replace(DefaultCardFieldGuard.flexInvisibleRegex(secret, 'gu'), '[REDACTED_CARD_FIELD]');
+        }
         if (MASKED_DIGITS_ONLY_RE.test(secret)) {
           const digits = secret.replace(/[^\d]/g, '');
           if (digits.length >= 12) longDigitSecrets.push(digits);
@@ -150,7 +165,7 @@ export class DefaultCardFieldGuard implements CardFieldGuard {
     }
     for (const cvv of cvvSecrets) {
       // Currency-safe standalone 3- or 4-digit CVV/CVC: never corrupts £742, €742,00, $1,742, or $1234.56
-      out = out.replace(DefaultCardFieldGuard.cvvBoundaryRegex(cvv, 'g'), '[REDACTED_CVV]');
+      out = out.replace(DefaultCardFieldGuard.cvvBoundaryRegex(cvv, 'gu'), '[REDACTED_CVV]');
     }
     return out;
   }
@@ -165,6 +180,7 @@ export interface SecretFillTarget {
 export interface SecretFillBatchResult {
   readonly ok: boolean;
   readonly filled: readonly string[];
+  readonly typedAny?: boolean | undefined;
   readonly failedField?: string | undefined;
   readonly reason?: string | undefined;
 }
@@ -185,7 +201,7 @@ export async function executeSecretFillBatch(
   entries: readonly SecretFillTarget[],
 ): Promise<SecretFillBatchResult> {
   if (entries.length === 0) {
-    return { ok: false, filled: [], reason: 'No secret fields supplied' };
+    return { ok: false, filled: [], typedAny: false, reason: 'No secret fields supplied' };
   }
 
   // Phase 1: Preflight probe every selector before typing any character
@@ -197,6 +213,7 @@ export async function executeSecretFillBatch(
       return {
         ok: false,
         filled: [],
+        typedAny: false,
         failedField: entry.fieldName,
         reason: `Target input for "${entry.fieldName}" could not be probed`,
       };
@@ -205,6 +222,7 @@ export async function executeSecretFillBatch(
       return {
         ok: false,
         filled: [],
+        typedAny: false,
         failedField: entry.fieldName,
         reason: `Target input for "${entry.fieldName}" was not found on page`,
       };
@@ -220,6 +238,7 @@ export async function executeSecretFillBatch(
         return {
           ok: false,
           filled,
+          typedAny: true,
           failedField: entry.fieldName,
           reason: `Target input for "${entry.fieldName}" rejected fill`,
         };
@@ -229,11 +248,12 @@ export async function executeSecretFillBatch(
       return {
         ok: false,
         filled,
+        typedAny: true,
         failedField: entry.fieldName,
         reason: `Driver error while filling "${entry.fieldName}" (details withheld for secret containment)`,
       };
     }
   }
 
-  return { ok: true, filled };
+  return { ok: true, filled, typedAny: true };
 }

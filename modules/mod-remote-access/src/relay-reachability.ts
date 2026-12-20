@@ -1,5 +1,7 @@
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
+  assertSafePublicHttpsUrl,
   pinnedHttpRequestAnyAddress,
   resolveSafePublicDestination,
   type DnsLookupFn,
@@ -214,7 +216,10 @@ export interface RelayReachabilityControllerOptions {
   readonly config: RelayReachabilityConfig | (() => RelayReachabilityConfig);
   readonly featureFlagEnabled: boolean | (() => boolean);
   readonly identityStore: RelayIdentityStore;
-  readonly openSocket: (url: string) => Promise<RelaySocket>;
+  readonly openSocket: (
+    url: string,
+    options?: { readonly pinnedAddresses?: readonly string[] | undefined },
+  ) => Promise<RelaySocket>;
   readonly verifyRelayCode?: ((code: string) => boolean) | undefined;
   readonly dispatchLocalRequest: (req: {
     readonly method: string;
@@ -565,16 +570,39 @@ export class RelayReachabilityController {
           permanentError = true;
           throw err;
         }
+        let pinnedAddresses: readonly string[] | undefined;
         if (!(this.options.allowLoopback && isLoopbackRelayHost(parsed.hostname))) {
           const httpsUrl = new URL(parsed.toString());
           httpsUrl.protocol = 'https:';
           try {
-            await resolveSafePublicDestination(httpsUrl.toString(), this.options.dnsLookupFn, {
+            assertSafePublicHttpsUrl(httpsUrl.toString());
+          } catch (err) {
+            permanentError = true;
+            throw err;
+          }
+          const dnsOutcome = { threw: false, recordCount: -1 };
+          const baseLookup: DnsLookupFn = this.options.dnsLookupFn ?? ((host) => dnsLookup(host, { all: true }));
+          const observedLookup: DnsLookupFn = async (host) => {
+            try {
+              const recs = await baseLookup(host);
+              dnsOutcome.recordCount = recs.length;
+              return recs;
+            } catch (err) {
+              dnsOutcome.threw = true;
+              throw err;
+            }
+          };
+          try {
+            const dest = await resolveSafePublicDestination(httpsUrl.toString(), observedLookup, {
               requireHttps: true,
             });
+            pinnedAddresses = dest.addresses;
           } catch (err) {
-            const m = err instanceof Error ? err.message : String(err);
-            if (/blocked|restricted|metadata|loopback|private|credentials|https:/i.test(m)) {
+            // Only mark permanent when DNS returned >= 1 address and resolveSafePublicDestination
+            // rejected a restricted/loopback/private/metadata IP. Transient DNS failures (EAI_AGAIN,
+            // ENOTFOUND, ETIMEDOUT, or empty DNS records) remain retryable even when the hostname
+            // itself contains tokens like "private" or "blocked".
+            if (!dnsOutcome.threw && dnsOutcome.recordCount > 0) {
               permanentError = true;
             }
             throw err;
@@ -583,7 +611,10 @@ export class RelayReachabilityController {
         }
         const identity = await this.options.identityStore.getOrCreate();
         if (isStale()) return;
-        const socket = await this.options.openSocket(targetUrl);
+        const socket = await this.options.openSocket(
+          targetUrl,
+          pinnedAddresses ? { pinnedAddresses } : undefined,
+        );
         if (isStale()) {
           try { socket.close(1000, 'superseded'); } catch { /* ignore */ }
           return;
@@ -776,12 +807,18 @@ export interface StepUpDispatchGate {
 
 export interface RelayRequestFactsProvider {
   methodFacts(req: { readonly method: string; readonly path: string }): StepUpMethodFacts | null;
-  principalId(headers: Readonly<Record<string, string | undefined>>): string | null;
+  principalId(
+    headers: Readonly<Record<string, string | undefined>>,
+    canonicalHeaders?: Headers,
+    requestContext?: Map<string, unknown>,
+  ): string | null | Promise<string | null>;
   readonly authorize?: ((req: {
     readonly method: string;
     readonly path: string;
     readonly headers: Readonly<Record<string, string | undefined>>;
-  }) => string | null) | undefined;
+    readonly canonicalHeaders?: Headers | undefined;
+    readonly requestContext?: Map<string, unknown> | undefined;
+  }) => string | null | Promise<string | null>) | undefined;
 }
 
 export const STEP_UP_CHALLENGE_MINT_PATH = '/api/stepup/challenge';
@@ -798,6 +835,7 @@ const SECURITY_HEADER_NAMES: readonly string[] = [
   'x-forwarded-host',
   'x-forwarded-proto',
   'x-goodvibes-device-token',
+  'cf-access-jwt-assertion',
 ];
 
 function lookupHeaderCaseInsensitive(
@@ -890,6 +928,8 @@ export function wrapDispatchWithStepUp(
     readonly method: string;
     readonly path: string;
     readonly headers: Record<string, string>;
+    readonly canonicalHeaders?: Headers | undefined;
+    readonly requestContext?: Map<string, unknown> | undefined;
     readonly body?: Uint8Array | undefined;
     readonly signal: AbortSignal;
   }) => Promise<DaemonLocalResponse>,
@@ -965,7 +1005,18 @@ export function wrapDispatchWithStepUp(
       };
     }
 
-    const rawPrincipal = facts ? facts.principalId(req.headers) : null;
+    // Share ONE canonical Headers object and per-request context across principalId, authorize,
+    // post-step-up re-checks, and local dispatch so single-use gvcont_ continuations redeem ONCE
+    // and async Cloudflare Access JWT verification works seamlessly over E2EE relay tunnels.
+    const canonicalHeaders = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (v !== undefined) canonicalHeaders.set(k, v);
+    }
+    const requestContext = new Map<string, unknown>();
+    const dispatchWithContext = (): Promise<DaemonLocalResponse> =>
+      dispatch({ ...req, canonicalHeaders, requestContext });
+
+    const rawPrincipal = facts ? await facts.principalId(req.headers, canonicalHeaders, requestContext) : null;
     const principalId = rawPrincipal?.trim() || null;
     if (!principalId) {
       return {
@@ -995,7 +1046,7 @@ export function wrapDispatchWithStepUp(
     // Session-termination exemption:
     // Allow POST /api/logout so users can always terminate their own browser session without needing authorization or a passkey
     if (pathname === '/api/logout' && normalizedMethod === 'POST') {
-      return dispatch(req);
+      return dispatchWithContext();
     }
 
     let bindingPath = pathname;
@@ -1025,11 +1076,15 @@ export function wrapDispatchWithStepUp(
       }
     }
 
-    const denyMessage = facts?.authorize?.({
-      method: normalizedMethod,
-      path: bindingPath,
-      headers: req.headers,
-    });
+    const denyMessage = facts?.authorize
+      ? await facts.authorize({
+          method: normalizedMethod,
+          path: bindingPath,
+          headers: req.headers,
+          canonicalHeaders,
+          requestContext,
+        })
+      : null;
     if (denyMessage !== null && denyMessage !== undefined) {
       return {
         status: 403,
@@ -1043,7 +1098,7 @@ export function wrapDispatchWithStepUp(
     // Bootstrap step-up exemption (after authorization):
     // Allow authorized relayed clients to mint a step-up challenge without step-up deadlock
     if (isStepUpChallengeMintRequest({ method: normalizedMethod, pathname, body: req.body })) {
-      return dispatch(req);
+      return dispatchWithContext();
     }
 
     const methodFacts = facts?.methodFacts({ method: normalizedMethod, path: bindingPath }) ?? null;
@@ -1165,7 +1220,7 @@ export function wrapDispatchWithStepUp(
       }
     }
 
-    const postRawPrincipal = facts ? facts.principalId(req.headers) : null;
+    const postRawPrincipal = facts ? await facts.principalId(req.headers, canonicalHeaders, requestContext) : null;
     const postPrincipalId = postRawPrincipal?.trim() || null;
     if (!postPrincipalId || postPrincipalId !== principalId) {
       return {
@@ -1178,11 +1233,15 @@ export function wrapDispatchWithStepUp(
       };
     }
 
-    const postDenyMessage = facts?.authorize?.({
-      method: normalizedMethod,
-      path: bindingPath,
-      headers: req.headers,
-    });
+    const postDenyMessage = facts?.authorize
+      ? await facts.authorize({
+          method: normalizedMethod,
+          path: bindingPath,
+          headers: req.headers,
+          canonicalHeaders,
+          requestContext,
+        })
+      : null;
     if (postDenyMessage !== null && postDenyMessage !== undefined) {
       return {
         status: 403,
@@ -1193,6 +1252,6 @@ export function wrapDispatchWithStepUp(
       };
     }
 
-    return dispatch(req);
+    return dispatchWithContext();
   };
 }

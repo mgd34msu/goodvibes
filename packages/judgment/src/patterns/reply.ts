@@ -47,9 +47,10 @@ export interface ReplyReader<R extends string> extends NamedDecision {
 export function defineReplyReader<const R extends string = ReplyReadingName>(spec: ReplySpec<R>): ReplyReader<R> {
   const header = decisionHeader(spec);
   const readings = (spec.readings ?? REPLY_READINGS) as Readonly<Record<string, EntryType>>;
-  assertChoiceBand(`reply ${spec.name}`, spec.band as ChoiceBand, Object.keys(readings));
+  const readingKeys = Object.keys(readings);
+  assertChoiceBand(`reply ${spec.name}`, spec.band as ChoiceBand, readingKeys);
   for (const fixture of spec.fixtures) {
-    if (!(fixture.expect in readings)) {
+    if (!Object.hasOwn(readings, fixture.expect)) {
       throw new RangeError(`reply ${spec.name}: fixture ${fixture.name} expects unknown reading "${fixture.expect}"`);
     }
   }
@@ -59,7 +60,9 @@ export function defineReplyReader<const R extends string = ReplyReadingName>(spe
     ...header,
     async read(port, proposal, reply, options = {}) {
       const result = await askAs(port, spec, 'reply', { proposal, reply }, { reading: question }, options);
-      const reading = readChoice(result.answers.reading, spec.band as ChoiceBand) as ChoiceReading<R>;
+      const rawAnswers = result.answers && typeof result.answers === 'object' ? (result.answers as Readonly<Record<string, unknown>>) : undefined;
+      const rawReading = rawAnswers && Object.hasOwn(rawAnswers, 'reading') ? rawAnswers['reading'] : undefined;
+      const reading = readChoice(rawReading as Parameters<typeof readChoice>[0], spec.band as ChoiceBand, readingKeys) as ChoiceReading<R>;
       recordReadings(port, result, { reading });
       return { reading, decisionId: result.decisionId, recordAction: (action) => recordAction(port, result.decisionId, action) };
     },

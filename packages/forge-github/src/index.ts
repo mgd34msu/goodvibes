@@ -1,10 +1,13 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { isIP } from 'node:net';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   assertSafeWorkspaceDir,
+  buildSanitizedEnv,
+  isRestrictedHost,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafePublicDestination,
@@ -12,9 +15,23 @@ import {
   runContained,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
+import { buildHardenedGitArgs, buildHardenedGitEnv, ForgeGitHardeningError } from './git-hardening.ts';
+
+export { ForgeGitHardeningError };
 
 const MAX_GITHUB_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_FORGE_REMOTE_URL_LENGTH = 2048;
+const MAX_FORGE_PUSH_URLS = 16;
+const MAX_REMOTE_URL_LIST_BYTES = 64 * 1024;
 const GITHUB_REQUEST_TIMEOUT_MS = 15_000;
+const MAX_MARKER_PAGINATION_PAGES = 25;
+const MAX_ISSUES_PAGINATION_PAGES = 10;
+const DEFAULT_ISSUES_PAGE_TARGET = 30;
+const DEFAULT_PUBLIC_GITHUB_API_HOSTS = new Set(['api.github.com', 'uploads.github.com']);
+
+function canonicalizeGitHubHost(hostname: string): string {
+  return hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+}
 
 export interface GitHubPullRequest {
   readonly number: number;
@@ -51,6 +68,13 @@ export interface GitHubForgeOptions {
   readonly fetchImpl?: GitHubFetchLike | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
+  /**
+   * Enforce OS-level containment (`bwrap` / Seatbelt / Landlock) for git subprocesses
+   * (`commit()` / `push()`). Accepts a boolean or live predicate (e.g. `() => policy.requiresOsContainment()`).
+   */
+  readonly requireOsContainment?: boolean | (() => boolean) | undefined;
+  /** Prefer OS sandbox wrapping for git subprocesses even when containment is not strictly required. */
+  readonly useBubblewrap?: boolean | undefined;
 }
 
 function safeSlug(value: string, label: string): string {
@@ -60,12 +84,192 @@ function safeSlug(value: string, label: string): string {
   return encodeURIComponent(value);
 }
 
-function safeGitRef(value: string, label: string): string {
+function safeGitHubState(state: string): 'open' | 'closed' | 'all' {
+  if (state === 'open' || state === 'closed' || state === 'all') {
+    return state;
+  }
+  throw new Error(`Invalid GitHub state filter: "${state}"`);
+}
+
+const SAFE_GIT_REMOTE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SAFE_GIT_BRANCH_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
+
+/**
+ * Strictly validate a git remote name: rejects raw URLs, schemes (`ext::`, `https://`),
+ * colons, slashes, backslashes, `..`, leading `-`, `.lock`, whitespace, and control chars.
+ */
+function safeGitRemoteName(value: string): string {
   const trimmed = value.trim();
-  if (!trimmed || trimmed.startsWith('-') || /[\s\0]/.test(trimmed)) {
-    throw new Error(`Invalid git ${label}: "${value}"`);
+  if (
+    !trimmed
+    || /[\x00-\x20\x7f]/.test(value)
+    || !SAFE_GIT_REMOTE_NAME_RE.test(trimmed)
+    || trimmed.includes('..')
+    || trimmed.endsWith('.')
+    || /\.lock$/i.test(trimmed)
+  ) {
+    throw new Error(`Invalid git remote name: "${value}"`);
   }
   return trimmed;
+}
+
+/**
+ * Strictly validate a plain git branch name: rejects `+` force-push prefix, `:` refspec/deletion
+ * syntax, `..`, `@{`, leading `-`, `//`, `.lock`, whitespace, and control chars.
+ */
+function safeGitBranchName(value: string): string {
+  const trimmed = value.trim();
+  if (
+    !trimmed
+    || /[\x00-\x20\x7f]/.test(value)
+    || !SAFE_GIT_BRANCH_NAME_RE.test(trimmed)
+    || trimmed.includes('..')
+    || trimmed.includes('@{')
+    || trimmed.includes('//')
+    || trimmed.startsWith('/')
+    || trimmed.endsWith('/')
+    || trimmed.endsWith('.')
+  ) {
+    throw new Error(`Invalid git branch name: "${value}"`);
+  }
+  for (const seg of trimmed.split('/')) {
+    if (!seg || seg === '.' || seg === '..' || seg.startsWith('.') || seg.endsWith('.') || /\.lock$/i.test(seg)) {
+      throw new Error(`Invalid git branch name: "${value}"`);
+    }
+  }
+  return trimmed;
+}
+
+interface ParsedForgeRemoteUrl {
+  readonly kind: 'https';
+  readonly host: string;
+  readonly port: string;
+  readonly origin: string;
+}
+
+/**
+ * Only allow `https://` remote URLs without embedded credentials targeting non-restricted
+ * public hosts (or the explicitly configured custom GHES API hostname).
+ * Rejects SSH (`ssh://`, SCP-style `user@host:path`, which cannot enforce SSRF DNS validation
+ * and are blocked by `-c core.sshCommand=false` / `-c protocol.allow=never`), embedded
+ * `user[:pass]@` credentials, local filesystem paths, `file://`, `ext::`, `fd::`, arbitrary
+ * `helper::` remote helpers, plaintext `http://`, loopback, RFC1918, link-local, and cloud
+ * metadata hosts via `@goodvibes/sandbox`'s `isRestrictedHost`.
+ */
+function parseAllowedForgeRemoteUrl(
+  rawUrl: string,
+  allowedCustomHost?: string,
+): ParsedForgeRemoteUrl | null {
+  const trimmed = rawUrl.trim();
+  if (
+    !trimmed
+    || trimmed.length > MAX_FORGE_REMOTE_URL_LENGTH
+    || trimmed.startsWith('-')
+    || /[\x00-\x20\x7f]/.test(trimmed)
+  ) {
+    return null;
+  }
+  if (/^[A-Za-z0-9+.-]+::/i.test(trimmed)) {
+    return null;
+  }
+  const isPermittedHost = (host: string): boolean => {
+    const cleanHost = canonicalizeGitHubHost(host);
+    if (!cleanHost) return false;
+    if (allowedCustomHost !== undefined && cleanHost === allowedCustomHost) {
+      return true;
+    }
+    return !isRestrictedHost(cleanHost);
+  };
+  if (!/^https:\/\//i.test(trimmed)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol !== 'https:'
+      || !parsed.hostname
+      || parsed.hostname.endsWith('.')
+      || parsed.username.length > 0
+      || parsed.password.length > 0
+      || !isPermittedHost(parsed.hostname)
+    ) {
+      return null;
+    }
+    return {
+      kind: 'https',
+      host: parsed.hostname,
+      port: parsed.port || '443',
+      origin: `${parsed.protocol}//${parsed.host}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Format verified DNS resolution results into a libcurl `CURLOPT_RESOLVE` entry
+ * (`<host>:<port>:<ip1>[,<ip2>...]`) so `git-remote-https` connects strictly to the
+ * pre-validated IP addresses instead of performing a second unpinned DNS lookup.
+ * Returns `null` when `host` is already an IP literal (no DNS resolution occurs).
+ */
+function formatPinnedCurloptResolve(
+  host: string,
+  port: string,
+  addresses: readonly string[],
+): string | null {
+  const cleanHost = host.replace(/^\[|\]$/g, '').toLowerCase();
+  if (isIP(cleanHost) !== 0) {
+    return null;
+  }
+  const formattedAddrs: string[] = [];
+  const seen = new Set<string>();
+  for (const rawAddr of addresses) {
+    const cleanAddr = rawAddr.replace(/^\[|\]$/g, '').trim();
+    const family = isIP(cleanAddr);
+    if (family === 4) {
+      if (!seen.has(cleanAddr)) {
+        seen.add(cleanAddr);
+        formattedAddrs.push(cleanAddr);
+      }
+    } else if (family === 6) {
+      const bracketed = `[${cleanAddr}]`;
+      if (!seen.has(bracketed)) {
+        seen.add(bracketed);
+        formattedAddrs.push(bracketed);
+      }
+    } else {
+      throw new Error(`Refused invalid resolved IP address "${rawAddr}" for git remote host "${cleanHost}"`);
+    }
+  }
+  if (formattedAddrs.length === 0) {
+    throw new Error(`DNS resolution returned no valid IP addresses for git remote host "${cleanHost}"`);
+  }
+  return `${cleanHost}:${port}:${formattedAddrs.join(',')}`;
+}
+
+function extractNextPagePath(linkHeader: string | null, apiBaseUrl: string): string | null {
+  if (!linkHeader) return null;
+  const baseUrl = new URL(apiBaseUrl);
+  const basePathPrefix = baseUrl.pathname.replace(/\/+$/, '');
+  for (const part of linkHeader.split(',')) {
+    const m = /<([^>]+)>\s*;\s*rel="next"/i.exec(part.trim());
+    if (!m?.[1]) continue;
+    let nextUrl: URL;
+    try {
+      nextUrl = new URL(m[1]);
+    } catch {
+      continue;
+    }
+    if (nextUrl.origin !== baseUrl.origin) {
+      throw new Error(`Refused cross-origin GitHub pagination link: "${nextUrl.origin}"`);
+    }
+    if (basePathPrefix && nextUrl.pathname !== basePathPrefix && !nextUrl.pathname.startsWith(`${basePathPrefix}/`)) {
+      throw new Error(`Refused out-of-scope GitHub pagination link: "${nextUrl.pathname}"`);
+    }
+    const relPath = basePathPrefix ? nextUrl.pathname.slice(basePathPrefix.length) : nextUrl.pathname;
+    return `${relPath}${nextUrl.search}`;
+  }
+  return null;
 }
 
 function assertPositiveInt(value: number, label: string): number {
@@ -206,30 +410,91 @@ export class GitHubWebhookDeduplicator {
   }
 }
 
+const UNRESOLVED_SECRET_REF_RE = /^(?:(?:Bearer|Basic|Token)\s+)?(?:op|secret|goodvibes):\/\//i;
+
+function isUnresolvedSecretRef(value: string): boolean {
+  return UNRESOLVED_SECRET_REF_RE.test(value.trim());
+}
+
 export class GitHubForgeService {
   private readonly apiBaseUrl: string;
   private readonly isCustomApiBaseUrl: boolean;
+  private readonly customApiHostname?: string | undefined;
   private readonly fetchImpl: GitHubFetchLike;
   private readonly dnsLookupFn?: DnsLookupFn | undefined;
   private readonly tokenOverride?: string | undefined;
   private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
+  private readonly requireOsContainment?: boolean | (() => boolean) | undefined;
+  private readonly useBubblewrap: boolean;
 
   constructor(options: GitHubForgeOptions = {}) {
     const rawBase = options.apiBaseUrl ?? 'https://api.github.com';
-    this.isCustomApiBaseUrl = options.apiBaseUrl !== undefined;
-    this.apiBaseUrl = assertSafeServiceBaseUrl(rawBase, 'GitHub API base URL');
+    const validatedBase = assertSafeServiceBaseUrl(rawBase, 'GitHub API base URL');
+    const parsedBase = new URL(validatedBase);
+    const canonicalHost = canonicalizeGitHubHost(parsedBase.hostname);
+    if (!canonicalHost) {
+      throw new Error(`Invalid GitHub API base URL hostname: "${rawBase}"`);
+    }
+    if (parsedBase.hostname.endsWith('.')) {
+      parsedBase.hostname = canonicalHost;
+      this.apiBaseUrl = assertSafeServiceBaseUrl(parsedBase.toString(), 'GitHub API base URL');
+    } else {
+      this.apiBaseUrl = validatedBase;
+    }
+    const isDefaultPublicHost = DEFAULT_PUBLIC_GITHUB_API_HOSTS.has(canonicalHost);
+    if (isDefaultPublicHost && parsedBase.protocol !== 'https:') {
+      throw new Error(`Public GitHub API base URL must use HTTPS: "${rawBase}"`);
+    }
+    this.isCustomApiBaseUrl = !isDefaultPublicHost;
+    this.customApiHostname = this.isCustomApiBaseUrl ? canonicalHost : undefined;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.dnsLookupFn = options.dnsLookupFn;
     this.tokenOverride = options.token;
     this.secretResolver = options.secretResolver;
+    this.requireOsContainment = options.requireOsContainment;
+    this.useBubblewrap = Boolean(options.useBubblewrap);
+  }
+
+  private resolveSafeTokenCandidate(raw: string | undefined): string | undefined {
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    if (isUnresolvedSecretRef(trimmed)) {
+      if (this.secretResolver) {
+        try {
+          const resolved = this.secretResolver(trimmed)?.trim();
+          if (resolved && !isUnresolvedSecretRef(resolved)) {
+            return resolved;
+          }
+        } catch {
+          // Fail closed when an external secret ref cannot be resolved synchronously
+        }
+      }
+      return undefined;
+    }
+    return trimmed;
   }
 
   private getToken(): string | undefined {
-    return this.tokenOverride
-      ?? this.secretResolver?.('GITHUB_TOKEN')
-      ?? this.secretResolver?.('GH_TOKEN')
-      ?? process.env['GITHUB_TOKEN']
-      ?? process.env['GH_TOKEN'];
+    const fromOverride = this.resolveSafeTokenCandidate(this.tokenOverride);
+    if (fromOverride !== undefined) return fromOverride;
+    if (this.tokenOverride !== undefined && this.tokenOverride.trim().length > 0) {
+      // Explicit token override was an unresolved secret reference: fail closed instead of falling back to ambient env
+      return undefined;
+    }
+    const safeResolveKey = (key: string): string | undefined => {
+      try {
+        return this.resolveSafeTokenCandidate(this.secretResolver?.(key));
+      } catch {
+        return undefined;
+      }
+    };
+    return (
+      safeResolveKey('GITHUB_TOKEN')
+      ?? safeResolveKey('GH_TOKEN')
+      ?? this.resolveSafeTokenCandidate(process.env['GITHUB_TOKEN'])
+      ?? this.resolveSafeTokenCandidate(process.env['GH_TOKEN'])
+    );
   }
 
   private secretValues(): string[] {
@@ -249,11 +514,11 @@ export class GitHubForgeService {
     return h;
   }
 
-  private async requestJson<T>(
+  private async requestJsonWithHeaders<T>(
     path: string,
     init: { readonly method?: string | undefined; readonly body?: string | undefined },
     label: string,
-  ): Promise<T> {
+  ): Promise<{ readonly data: T; readonly headers: Headers }> {
     const targetUrl = `${this.apiBaseUrl}${path}`;
     const useRealTransport = this.fetchImpl === fetch;
     let resp: Response;
@@ -297,26 +562,138 @@ export class GitHubForgeService {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`${label} failed: HTTP ${resp.status}`);
     }
-    return (await readBoundedJsonStrict(resp, MAX_GITHUB_RESPONSE_BYTES, label)) as T;
+    const data = (await readBoundedJsonStrict(resp, MAX_GITHUB_RESPONSE_BYTES, label)) as T;
+    return { data, headers: resp.headers };
+  }
+
+  private async requestJson<T>(
+    path: string,
+    init: { readonly method?: string | undefined; readonly body?: string | undefined },
+    label: string,
+  ): Promise<T> {
+    const res = await this.requestJsonWithHeaders<T>(path, init, label);
+    return res.data;
+  }
+
+  private async runHardenedGit(
+    safeCwd: string,
+    args: readonly string[],
+    timeoutMs = 30_000,
+    maxOutputBytes?: number,
+    options?: {
+      readonly allowHttpsProtocol?: boolean | undefined;
+      readonly pinnedCurloptResolves?: readonly string[] | undefined;
+    },
+  ): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly truncated: boolean }> {
+    const requireContainment =
+      typeof this.requireOsContainment === 'function'
+        ? Boolean(this.requireOsContainment())
+        : Boolean(this.requireOsContainment);
+    const allowHttpsProtocol = options?.allowHttpsProtocol ?? false;
+    const hardenedArgs = buildHardenedGitArgs(safeCwd, args, {
+      allowHttpsProtocol,
+      ...(options?.pinnedCurloptResolves !== undefined
+        ? { pinnedCurloptResolves: options.pinnedCurloptResolves }
+        : {}),
+    });
+    const sanitizedBase = buildSanitizedEnv(process.env);
+    const hardenedEnv = buildHardenedGitEnv(sanitizedBase, { allowHttpsProtocol });
+    return runContained(['git', ...hardenedArgs], {
+      cwd: safeCwd,
+      workspaceRoot: safeCwd,
+      env: hardenedEnv,
+      replaceEnv: true,
+      timeoutMs,
+      ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
+      boundary: requireContainment ? 'required' : 'host-allowed',
+      useBubblewrap: requireContainment || this.useBubblewrap,
+    });
   }
 
   async commit(cwd: string, message: string, stageAll = true): Promise<{ sha: string }> {
     const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
+    const cleanMsg = message.trim();
+    if (!cleanMsg) {
+      throw new Error('Commit message cannot be empty');
+    }
     if (stageAll) {
-      const add = await runContained(['git', 'add', '-A'], { cwd: safeCwd, workspaceRoot: safeCwd });
+      const add = await this.runHardenedGit(safeCwd, ['add', '-A']);
       if (add.exitCode !== 0) throw new Error(`git add failed: ${redactLocalText(add.stderr, this.secretValues())}`);
     }
-    const c = await runContained(['git', 'commit', '-m', message], { cwd: safeCwd, workspaceRoot: safeCwd });
+    const c = await this.runHardenedGit(safeCwd, ['commit', '--no-gpg-sign', '-m', cleanMsg]);
     if (c.exitCode !== 0) throw new Error(`git commit failed: ${redactLocalText(c.stderr || c.stdout, this.secretValues())}`);
-    const rev = await runContained(['git', 'rev-parse', 'HEAD'], { cwd: safeCwd, workspaceRoot: safeCwd });
+    const rev = await this.runHardenedGit(safeCwd, ['rev-parse', 'HEAD']);
+    if (rev.exitCode !== 0 || rev.truncated) {
+      throw new Error(`git rev-parse HEAD failed: ${redactLocalText(rev.stderr || rev.stdout, this.secretValues())}`);
+    }
     return { sha: rev.stdout.trim() };
   }
 
   async push(cwd: string, remote = 'origin', branch?: string): Promise<{ ok: true; output: string }> {
     const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
-    const args = ['git', 'push', '--', safeGitRef(remote, 'remote')];
-    if (branch) args.push(safeGitRef(branch, 'branch'));
-    const res = await runContained(args, { cwd: safeCwd, workspaceRoot: safeCwd, timeoutMs: 60_000 });
+    const safeRemote = safeGitRemoteName(remote);
+    const safeBranch = branch !== undefined ? safeGitBranchName(branch) : undefined;
+    // Verify ALL effective push URLs (`--push --all`) for `safeRemote` so repo-local `pushurl`
+    // overrides cannot redirect `git push` to local paths, `file://`, `ext::`, `fd::`, SSH,
+    // embedded-credential URLs, or internal/metadata hosts. Fail closed on output truncation.
+    const remoteUrlRes = await this.runHardenedGit(
+      safeCwd,
+      ['remote', 'get-url', '--push', '--all', '--', safeRemote],
+      30_000,
+      MAX_REMOTE_URL_LIST_BYTES,
+    );
+    if (remoteUrlRes.truncated) {
+      throw new Error(`Refused git push: remote URL listing for "${safeRemote}" exceeded output limit and was truncated`);
+    }
+    if (remoteUrlRes.exitCode !== 0 || !remoteUrlRes.stdout.trim()) {
+      throw new Error(`Unknown git remote "${safeRemote}"`);
+    }
+    const configuredUrls = remoteUrlRes.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    if (configuredUrls.length === 0) {
+      throw new Error(`Unknown git remote "${safeRemote}"`);
+    }
+    if (configuredUrls.length > MAX_FORGE_PUSH_URLS) {
+      throw new Error(`Refused git push: remote "${safeRemote}" has too many push URLs (${configuredUrls.length} > ${MAX_FORGE_PUSH_URLS})`);
+    }
+    const pinnedByHostPort = new Map<string, string>();
+    for (const configuredUrl of configuredUrls) {
+      const parsedRemote = parseAllowedForgeRemoteUrl(configuredUrl, this.customApiHostname);
+      if (!parsedRemote) {
+        throw new Error(`Refused unsafe git remote protocol or host for "${safeRemote}"`);
+      }
+      const canonicalRemoteHost = canonicalizeGitHubHost(parsedRemote.host);
+      const hostPortKey = `${canonicalRemoteHost}:${parsedRemote.port}`;
+      if (pinnedByHostPort.has(hostPortKey)) {
+        continue;
+      }
+      const dest =
+        this.customApiHostname !== undefined && canonicalRemoteHost === this.customApiHostname
+          ? await resolveSafeServiceDestination(parsedRemote.origin, `git remote "${safeRemote}"`, {
+              dnsLookupFn: this.dnsLookupFn,
+            })
+          : await resolveSafePublicDestination(parsedRemote.origin, this.dnsLookupFn, { requireHttps: true });
+      const pin = formatPinnedCurloptResolve(parsedRemote.host, parsedRemote.port, dest.addresses);
+      if (pin !== null) {
+        pinnedByHostPort.set(hostPortKey, pin);
+      }
+    }
+    let targetBranch = safeBranch;
+    if (targetBranch === undefined) {
+      const headRefRes = await this.runHardenedGit(safeCwd, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+      if (headRefRes.exitCode !== 0 || headRefRes.truncated || !headRefRes.stdout.trim()) {
+        throw new Error('Cannot push detached HEAD without an explicit branch name');
+      }
+      targetBranch = safeGitBranchName(headRefRes.stdout.trim());
+    }
+    const refspec = `refs/heads/${targetBranch}:refs/heads/${targetBranch}`;
+    const args = ['push', '--no-force', '--no-mirror', '--no-follow-tags', '--no-signed', '--', safeRemote, refspec];
+    const res = await this.runHardenedGit(safeCwd, args, 60_000, undefined, {
+      allowHttpsProtocol: true,
+      pinnedCurloptResolves: [...pinnedByHostPort.values()],
+    });
     const secrets = this.secretValues();
     if (res.exitCode !== 0) {
       throw new Error(`git push failed: ${redactLocalText(res.stderr || res.stdout, secrets)}`);
@@ -367,6 +744,7 @@ export class GitHubForgeService {
   }
 
   async listPullRequests(owner: string, repo: string, state: 'open' | 'closed' | 'all' = 'open'): Promise<GitHubPullRequest[]> {
+    const safeState = encodeURIComponent(safeGitHubState(state));
     const list = await this.requestJson<Array<{
       number: number;
       title: string;
@@ -375,7 +753,7 @@ export class GitHubForgeService {
       head?: { ref?: string };
       base?: { ref?: string };
     }>>(
-      `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/pulls?state=${state}`,
+      `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/pulls?state=${safeState}`,
       {},
       'GitHub PR list',
     );
@@ -410,12 +788,23 @@ export class GitHubForgeService {
   }
 
   async listIssues(owner: string, repo: string, state: 'open' | 'closed' | 'all' = 'open'): Promise<Array<{ readonly number: number; readonly title: string; readonly state: string; readonly url: string }>> {
-    const list = await this.requestJson<Array<{ number: number; title: string; state: string; html_url: string; pull_request?: unknown }>>(
-      `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/issues?state=${state}&per_page=30`,
-      {},
-      'GitHub issues list',
-    );
-    return list.filter((i) => !i.pull_request).map((i) => ({ number: i.number, title: i.title, state: i.state, url: i.html_url }));
+    const safeState = encodeURIComponent(safeGitHubState(state));
+    const out: Array<{ readonly number: number; readonly title: string; readonly state: string; readonly url: string }> = [];
+    let nextPath: string | null = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/issues?state=${safeState}&per_page=100`;
+    for (let page = 0; page < MAX_ISSUES_PAGINATION_PAGES && nextPath !== null; page += 1) {
+      const { data: list, headers } = await this.requestJsonWithHeaders<
+        Array<{ number: number; title: string; state: string; html_url: string; pull_request?: unknown }>
+      >(nextPath, {}, 'GitHub issues list');
+      if (!Array.isArray(list)) break;
+      for (const i of list) {
+        if (!i.pull_request) {
+          out.push({ number: i.number, title: i.title, state: i.state, url: i.html_url });
+        }
+      }
+      if (out.length >= DEFAULT_ISSUES_PAGE_TARGET) break;
+      nextPath = extractNextPagePath(headers.get('link'), this.apiBaseUrl);
+    }
+    return out;
   }
 
   async createIssue(input: { readonly owner: string; readonly repo: string; readonly title: string; readonly body?: string | undefined; readonly labels?: readonly string[] | undefined }): Promise<{ readonly number: number; readonly title: string; readonly url: string }> {
@@ -478,16 +867,36 @@ export class GitHubForgeService {
     readonly marker: string;
     readonly sinceMs?: number | undefined;
   }): Promise<boolean> {
+    if (!input.marker) {
+      throw new Error('Invalid GitHub reply marker: marker cannot be empty');
+    }
+    let sinceIso: string | undefined;
+    if (input.sinceMs !== undefined) {
+      if (typeof input.sinceMs !== 'number' || !Number.isFinite(input.sinceMs)) {
+        throw new Error(`Invalid sinceMs timestamp: ${String(input.sinceMs)}`);
+      }
+      const d = new Date(input.sinceMs);
+      if (Number.isNaN(d.getTime())) {
+        throw new Error(`Invalid sinceMs timestamp: ${String(input.sinceMs)}`);
+      }
+      sinceIso = d.toISOString();
+    }
     const num = assertPositiveInt(Math.floor(input.number), 'GitHub PR/issue number');
     const owner = safeSlug(input.owner, 'owner');
     const repo = safeSlug(input.repo, 'repo');
-    const path = input.kind === 'pr-review'
+    let nextPath: string | null = input.kind === 'pr-review'
       ? `/repos/${owner}/${repo}/pulls/${num}/reviews?per_page=100`
-      : `/repos/${owner}/${repo}/issues/${num}/comments?per_page=100${input.sinceMs !== undefined ? `&since=${encodeURIComponent(new Date(input.sinceMs).toISOString())}` : ''}`;
-    const items = await this.requestJson<unknown>(path, {}, 'GitHub marker check');
-    return Array.isArray(items) && items.some(
-      (item) => Boolean(item) && typeof item === 'object' && typeof (item as { body?: unknown }).body === 'string' && ((item as { body: string }).body).includes(input.marker),
-    );
+      : `/repos/${owner}/${repo}/issues/${num}/comments?per_page=100${sinceIso !== undefined ? `&since=${encodeURIComponent(sinceIso)}` : ''}`;
+    for (let page = 0; page < MAX_MARKER_PAGINATION_PAGES && nextPath !== null; page += 1) {
+      const { data: items, headers } = await this.requestJsonWithHeaders<unknown>(nextPath, {}, 'GitHub marker check');
+      if (!Array.isArray(items)) return false;
+      const found = items.some(
+        (item) => Boolean(item) && typeof item === 'object' && typeof (item as { body?: unknown }).body === 'string' && ((item as { body: string }).body).includes(input.marker),
+      );
+      if (found) return true;
+      nextPath = extractNextPagePath(headers.get('link'), this.apiBaseUrl);
+    }
+    return false;
   }
 }
 

@@ -10,14 +10,28 @@ import { redactLocalText } from '@goodvibes/redaction';
  *   explicitly approves (`release`) or denies (`discard`) them.
  */
 
-const RAW_PAN_GLOBAL_RE = /\d(?:[\s\u00A0.\-\u2010-\u2015\u2212_]{0,3}\d){11,18}/g;
+const INVISIBLE_FORMAT_CHARS_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+const RAW_PAN_GLOBAL_RE = /\d(?:[\s\u00A0.\-\u2010-\u2015\u2212_+/]{0,3}\d){11,18}/g;
 const IPV4_QUAD_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 const STANDALONE_CVV_RE = /^\d{3,4}[.!?]*$/;
-const LABELED_CVV_RE =
-  /\b(?:cvv2?|cvc2?|csc|cid|security\s*code)\b[\s\S]*\b\d{3,4}\b|\b\d{3,4}\b[\s\S]*\b(?:cvv2?|cvc2?|csc|cid|security\s*code)\b/i;
+// Use non-letter boundaries so `cvv123`, `cvv_123`, `card_cvv 742` cannot bypass `\b`.
+const CVV_LABEL_RE = /(?:^|[^a-zA-Z])(?:cvv2?|cvc2?|csc|cid|security[\s_-]*code)(?=$|[^a-zA-Z])/i;
+const CVV_LABEL_GLOBAL_RE = /(^|[^a-zA-Z])(?:cvv2?|cvc2?|csc|cid|security[\s_-]*code)(?=$|[^a-zA-Z])/gi;
+const CVV_DIGITS_RE = /(?<!\d)\d{3,4}(?!\d)/;
+const CVV_DIGITS_GLOBAL_RE = /(?<!\d)\d{3,4}(?!\d)/g;
+
+function stripInvisibleFormatChars(text: string): string {
+  return text.replace(INVISIBLE_FORMAT_CHARS_RE, '');
+}
+
+function hasLabeledCvv(text: string): boolean {
+  const cleaned = stripInvisibleFormatChars(text);
+  return CVV_LABEL_RE.test(cleaned) && CVV_DIGITS_RE.test(cleaned);
+}
 
 function hasRawPan(text: string): boolean {
-  for (const m of text.matchAll(RAW_PAN_GLOBAL_RE)) {
+  const cleaned = stripInvisibleFormatChars(text);
+  for (const m of cleaned.matchAll(RAW_PAN_GLOBAL_RE)) {
     if (!IPV4_QUAD_RE.test(m[0])) return true;
   }
   return false;
@@ -25,8 +39,8 @@ function hasRawPan(text: string): boolean {
 
 /** Detect raw 12–19 digit PANs (excluding IPv4 dotted quads), standalone 3–4 digit security codes, or labeled CVV/CVC/CSC/CID patterns. */
 export function containsSensitivePaymentMaterial(text: string): boolean {
-  const trimmed = text.trim();
-  return STANDALONE_CVV_RE.test(trimmed) || LABELED_CVV_RE.test(trimmed) || hasRawPan(trimmed);
+  const trimmed = stripInvisibleFormatChars(text).trim();
+  return STANDALONE_CVV_RE.test(trimmed) || hasLabeledCvv(trimmed) || hasRawPan(trimmed);
 }
 
 /**
@@ -35,18 +49,18 @@ export function containsSensitivePaymentMaterial(text: string): boolean {
  * numbers (e.g. years, ports) that carry no CVV label.
  */
 export function scrubLabeledPaymentMaterial(text: string): string {
-  let out = text.replace(RAW_PAN_GLOBAL_RE, (m) => (IPV4_QUAD_RE.test(m) ? m : '[REDACTED_CARD]'));
-  if (LABELED_CVV_RE.test(out)) {
+  let out = stripInvisibleFormatChars(text).replace(RAW_PAN_GLOBAL_RE, (m) => (IPV4_QUAD_RE.test(m) ? m : '[REDACTED_CARD]'));
+  if (hasLabeledCvv(out)) {
     out = out
-      .replace(/\b(?:cvv2?|cvc2?|csc|cid|security\s*code)\b/gi, '[REDACTED_CODE]')
-      .replace(/\b\d{3,4}\b/g, '[REDACTED_CODE]');
+      .replace(CVV_LABEL_GLOBAL_RE, '$1[REDACTED_CODE]')
+      .replace(CVV_DIGITS_GLOBAL_RE, '[REDACTED_CODE]');
   }
   return out;
 }
 
 /** Scrub raw 12–19 digit PANs (excluding IPv4 dotted quads) and standalone/labeled CVV patterns before SQLite persistence. */
 export function scrubSensitivePaymentMaterial(text: string): string {
-  const trimmed = text.trim();
+  const trimmed = stripInvisibleFormatChars(text).trim();
   if (STANDALONE_CVV_RE.test(trimmed)) return '[REDACTED_CODE]';
   return scrubLabeledPaymentMaterial(text);
 }
@@ -90,7 +104,15 @@ export class DurableChannelOffsetStore {
          updated_at = excluded.updated_at`,
     ).run(channelId, nextOffset, Date.now());
   }
+
+  deleteOffset(channelId: string): void {
+    this.db.query('DELETE FROM mod_channel_offsets WHERE channel_id = ?').run(channelId);
+  }
 }
+
+const MAX_DELEGATED_REVIEW_ROWS = 1_000;
+const MAX_DELEGATED_SENDER_CHARS = 128;
+const MAX_DELEGATED_CONTENT_CHARS = 32_768;
 
 export class DelegatedTelegramReviewQueue {
   constructor(
@@ -114,13 +136,32 @@ export class DelegatedTelegramReviewQueue {
   enqueue(input: { readonly channelId: string; readonly sender: string; readonly content: string }): DelegatedReviewRecord {
     const id = `drev_${randomUUID().slice(0, 10)}`;
     const extra = this.getExtraSecrets?.();
-    const sender = redactLocalText(input.sender.trim(), extra);
-    const content = scrubSensitivePaymentMaterial(redactLocalText(input.content, extra));
+    const sender = redactLocalText(input.sender.trim(), extra).replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').slice(0, MAX_DELEGATED_SENDER_CHARS).trim() || 'unknown-sender';
+    const content = scrubSensitivePaymentMaterial(redactLocalText(input.content, extra)).slice(0, MAX_DELEGATED_CONTENT_CHARS);
     const createdAt = Date.now();
     this.db.query(
       "INSERT INTO mod_channel_delegated_reviews (id, channel_id, sender, content, state, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
     ).run(id, input.channelId, sender, content, createdAt);
+    this.pruneOverflow();
     return { id, channelId: input.channelId, sender, content, state: 'pending', createdAt };
+  }
+
+  private pruneOverflow(): void {
+    const total = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_channel_delegated_reviews').get()?.c ?? 0;
+    if (total <= MAX_DELEGATED_REVIEW_ROWS) return;
+    const excess = total - MAX_DELEGATED_REVIEW_ROWS;
+    // Prefer pruning resolved reviews first, then oldest pending rows to prevent unbounded growth
+    this.db.query(
+      `DELETE FROM mod_channel_delegated_reviews WHERE id IN (
+         SELECT id FROM mod_channel_delegated_reviews
+         ORDER BY CASE WHEN state = 'pending' THEN 1 ELSE 0 END ASC, created_at ASC, rowid ASC
+         LIMIT ?
+       )`,
+    ).run(excess);
+  }
+
+  deleteByChannel(channelId: string): void {
+    this.db.query('DELETE FROM mod_channel_delegated_reviews WHERE channel_id = ?').run(channelId);
   }
 
   list(state?: DelegatedReviewState): DelegatedReviewRecord[] {

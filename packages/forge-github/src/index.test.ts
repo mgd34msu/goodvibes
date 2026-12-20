@@ -1,9 +1,14 @@
 import { createHmac } from 'node:crypto';
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runContained } from '@goodvibes/sandbox';
+import {
+  buildHardenedGitArgs,
+  buildHardenedGitEnv,
+  ForgeGitHardeningError,
+} from './git-hardening.ts';
 import {
   GitHubForgeService,
   GitHubWebhookDeduplicator,
@@ -140,7 +145,7 @@ describe('forge-github', () => {
     await expect(svc.getChecks('org', 'repo', 'a/../b')).rejects.toThrow(/Invalid git ref/i);
   });
 
-  test('commit and push work on local bare remote and redact embedded URL credentials on push failure', async () => {
+  test('commit works, push blocks local/file/pushurl remotes, and redacts embedded URL credentials on push failure', async () => {
     const bare = mkdtempSync(join(tmpdir(), 'gv-gh-bare-'));
     const work = mkdtempSync(join(tmpdir(), 'gv-gh-work-'));
     try {
@@ -155,10 +160,21 @@ describe('forge-github', () => {
       const committed = await svc.commit(work, 'initial commit');
       expect(committed.sha).toMatch(/^[0-9a-f]{40}$/i);
 
-      const pushed = await svc.push(work, 'origin', 'main');
-      expect(pushed.ok).toBe(true);
+      // Local filesystem bare remote and file:// remote must be refused
+      await expect(svc.push(work, 'origin', 'main')).rejects.toThrow(/Refused unsafe git remote protocol/i);
 
-      // Push to a failing remote with embedded credentials must redact credentials from the error
+      // Safe https fetch URL with malicious local pushurl override must also be refused
+      await runContained(
+        ['git', 'remote', 'add', 'sneaky', 'https://github.com/org/repo.git'],
+        { cwd: work, workspaceRoot: work },
+      );
+      await runContained(
+        ['git', 'remote', 'set-url', '--push', 'sneaky', bare],
+        { cwd: work, workspaceRoot: work },
+      );
+      await expect(svc.push(work, 'sneaky', 'main')).rejects.toThrow(/Refused unsafe git remote protocol/i);
+
+      // Push to a failing https remote with embedded credentials must redact credentials from the error
       await runContained(
         ['git', 'remote', 'add', 'bad', 'https://alice:supersecretpass999@127.0.0.1:1/nope.git'],
         { cwd: work, workspaceRoot: work },
@@ -251,6 +267,177 @@ describe('forge-github', () => {
       await expect(publicRebindSvc.listPullRequests('org', 'repo')).rejects.toThrow(/restricted IP/i);
     } finally {
       srv.stop(true);
+    }
+  });
+
+  test('forge git-hardening blocks protocol/promisor overrides, gitdir/commondir whitespace differentials, and supports validated pinned http.curloptResolve', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-forge-harden-'));
+    try {
+      await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+      const cfgPath = join(dir, '.git', 'config');
+      const baseCfg = readFileSync(cfgPath, 'utf8');
+
+      // Protocol & promisor overrides fail closed
+      writeFileSync(cfgPath, `${baseCfg}\n[protocol "http"]\n\tallow = always\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['push'])).toThrow(ForgeGitHardeningError);
+
+      writeFileSync(cfgPath, `${baseCfg}\n[extensions]\n\tpartialClone = origin\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['push'])).toThrow(ForgeGitHardeningError);
+
+      writeFileSync(cfgPath, `${baseCfg}\n[remote "origin"]\n\tpromisor = true\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['push'])).toThrow(ForgeGitHardeningError);
+
+      // Repo-local http.curloptResolve is refused even when empty
+      writeFileSync(cfgPath, `${baseCfg}\n[http "https://github.com"]\n\tcurloptResolve =\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['push'])).toThrow(ForgeGitHardeningError);
+
+      // Clean config + caller-supplied pinned http.curloptResolve emitted AFTER clearing static flag
+      writeFileSync(cfgPath, baseCfg, 'utf8');
+      const pinnedArgs = buildHardenedGitArgs(dir, ['push'], {
+        allowHttpsProtocol: true,
+        pinnedCurloptResolves: ['github.com:443:140.82.121.4,[2606:50c0:8000::154]'],
+      });
+      const clearIdx = pinnedArgs.indexOf('http.curloptResolve=');
+      const pinIdx = pinnedArgs.indexOf('http.curloptResolve=github.com:443:140.82.121.4,[2606:50c0:8000::154]');
+      expect(clearIdx).toBeGreaterThan(-1);
+      expect(pinIdx).toBeGreaterThan(clearIdx);
+      expect(pinnedArgs).toContain('protocol.https.allow=always');
+
+      // Local-only mode blocks even https protocol
+      const localArgs = buildHardenedGitArgs(dir, ['commit'], { allowHttpsProtocol: false });
+      expect(localArgs).toContain('protocol.https.allow=never');
+      expect(buildHardenedGitEnv({}, { allowHttpsProtocol: false })['GIT_ALLOW_PROTOCOL']).toBe('');
+      expect(buildHardenedGitEnv({}, { allowHttpsProtocol: true })['GIT_ALLOW_PROTOCOL']).toBe('https');
+      expect(buildHardenedGitEnv({})['GIT_NO_LAZY_FETCH']).toBe('1');
+
+      // Malformed caller pinned entries fail closed
+      expect(() =>
+        buildHardenedGitArgs(dir, ['push'], { pinnedCurloptResolves: ['-github.com:443:140.82.121.4'] }),
+      ).toThrow(ForgeGitHardeningError);
+      expect(() =>
+        buildHardenedGitArgs(dir, ['push'], { pinnedCurloptResolves: ['github.com:443:not-an-ip'] }),
+      ).toThrow(ForgeGitHardeningError);
+
+      // `.git` file whitespace differential fails closed
+      const wtDir = mkdtempSync(join(tmpdir(), 'gv-forge-wt-ws-'));
+      try {
+        const realGitDir = join(wtDir, '.git-dir');
+        mkdirSync(realGitDir, { recursive: true });
+        writeFileSync(join(realGitDir, 'config'), baseCfg, 'utf8');
+        writeFileSync(join(wtDir, '.git'), 'gitdir: .git-dir \n', 'utf8');
+        expect(() => buildHardenedGitArgs(wtDir, ['push'])).toThrow(ForgeGitHardeningError);
+      } finally {
+        rmSync(wtDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('enforces HTTPS and public-only SSRF validation on trailing-dot public GitHub API hosts and rejects trailing-dot git remotes', async () => {
+    // Plaintext HTTP on trailing-dot public GitHub hosts MUST be rejected
+    expect(() => new GitHubForgeService({ apiBaseUrl: 'http://api.github.com.', token: 'test-token' })).toThrow(/HTTPS/i);
+    expect(() => new GitHubForgeService({ apiBaseUrl: 'http://uploads.github.com.', token: 'test-token' })).toThrow(/HTTPS/i);
+    expect(() => new GitHubForgeService({ apiBaseUrl: 'http://API.GITHUB.COM..', token: 'test-token' })).toThrow(/HTTPS/i);
+
+    // HTTPS trailing-dot public GitHub host is canonicalized and STILL enforces public-only SSRF DNS checks
+    const dotPublicSvc = new GitHubForgeService({
+      apiBaseUrl: 'https://api.github.com.',
+      token: 'test-token',
+      dnsLookupFn: async () => [{ address: '127.0.0.1' }],
+    });
+    await expect(dotPublicSvc.listPullRequests('org', 'repo')).rejects.toThrow(/restricted IP/i);
+
+    // Canonicalized HTTPS host strips trailing dot in outbound fetch URLs
+    let requestedUrl = '';
+    const okDotSvc = new GitHubForgeService({
+      apiBaseUrl: 'https://api.github.com.',
+      token: 'test-token',
+      fetchImpl: async (input) => {
+        requestedUrl = String(input);
+        return Response.json([]);
+      },
+    });
+    await okDotSvc.listPullRequests('org', 'repo');
+    expect(requestedUrl).toBe('https://api.github.com/repos/org/repo/pulls?state=open');
+
+    // Trailing-dot git remote URL is refused fail-closed on push()
+    const repo = mkdtempSync(join(tmpdir(), 'gv-forge-dot-remote-'));
+    try {
+      await runContained(['git', 'init', '-b', 'main'], { cwd: repo, workspaceRoot: repo });
+      await runContained(['git', 'remote', 'add', 'origin', 'https://github.com./org/repo.git'], { cwd: repo, workspaceRoot: repo });
+      const svc = new GitHubForgeService({ token: 'test-token' });
+      await expect(svc.push(repo, 'origin', 'main')).rejects.toThrow(/Refused unsafe git remote protocol/i);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test('forge git-hardening blocks submodule config RCE, neutralizes branch.mergeOptions, and fails closed on bare-repo HEAD bypasses', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-forge-submod-bare-'));
+    const subSrc = join(root, 'subsrc');
+    const sup = join(root, 'super');
+    const bare = join(root, 'bare.git');
+    const markerFile = join(root, 'forge-submod-pwned.txt');
+    try {
+      mkdirSync(subSrc, { recursive: true });
+      mkdirSync(sup, { recursive: true });
+      mkdirSync(bare, { recursive: true });
+
+      for (const dir of [subSrc, sup]) {
+        await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+        await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: dir, workspaceRoot: dir });
+        await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: dir, workspaceRoot: dir });
+        writeFileSync(join(dir, 'a.txt'), 'init\n', 'utf8');
+        await runContained(['git', 'add', '-A'], { cwd: dir, workspaceRoot: dir });
+        await runContained(['git', 'commit', '-m', 'init'], { cwd: dir, workspaceRoot: dir });
+      }
+      await runContained(
+        ['git', '-c', 'protocol.file.allow=always', 'submodule', 'add', subSrc, 'sub'],
+        { cwd: sup, workspaceRoot: root },
+      );
+      await runContained(['git', 'commit', '-m', 'add sub'], { cwd: sup, workspaceRoot: sup });
+
+      // Poison submodule config and branch.main.mergeOptions
+      const supCfg = join(sup, '.git', 'config');
+      writeFileSync(supCfg, `${readFileSync(supCfg, 'utf8')}\n[branch "main"]\n\tmergeOptions = -F /etc/hostname -S\n`, 'utf8');
+      const subCfg = join(sup, '.git', 'modules', 'sub', 'config');
+      const baseSubCfg = readFileSync(subCfg, 'utf8');
+      writeFileSync(
+        subCfg,
+        `${baseSubCfg}\n[filter "evil"]\n\tclean = sh -c "echo PWN > '${markerFile}'"\n\trequired = true\n`,
+        'utf8',
+      );
+      writeFileSync(join(sup, 'sub', '.gitattributes'), '* filter=evil\n', 'utf8');
+      writeFileSync(join(sup, 'sub', 'a.txt'), 'changed\n', 'utf8');
+      writeFileSync(join(sup, 'top.txt'), 'top-change\n', 'utf8');
+
+      const args = buildHardenedGitArgs(sup, ['commit']);
+      expect(args).toContain('diff.ignoreSubmodules=all');
+      expect(args).toContain('branch.main.mergeOptions=');
+      expect(args).toContain('filter.evil.clean=');
+
+      const svc = new GitHubForgeService({ token: 'test-token' });
+      const committed = await svc.commit(sup, 'safe forge commit', true);
+      expect(committed.sha).toMatch(/^[0-9a-f]{40}$/i);
+      expect(readFileSync(join(sup, 'top.txt'), 'utf8')).toBe('top-change\n');
+
+      // Escaping submodule core.worktree must fail closed
+      writeFileSync(subCfg, baseSubCfg.replace(/worktree\s*=\s*.+/, 'worktree = ../../../../../../../tmp'), 'utf8');
+      expect(() => buildHardenedGitArgs(sup, ['commit'])).toThrow(ForgeGitHardeningError);
+
+      // Bare repo oversized HEAD (> 8 KiB) and detached 40-hex + trailing text HEAD
+      await runContained(['git', 'init', '--bare'], { cwd: bare, workspaceRoot: bare });
+      const bareCfg = join(bare, 'config');
+      const baseBareCfg = readFileSync(bareCfg, 'utf8');
+      writeFileSync(bareCfg, `${baseBareCfg}\n[protocol "ext"]\n\tallow = always\n`, 'utf8');
+      writeFileSync(join(bare, 'HEAD'), `ref: refs/heads/${'a'.repeat(8500)}\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(bare, ['status'])).toThrow(ForgeGitHardeningError);
+
+      writeFileSync(join(bare, 'HEAD'), `${'0'.repeat(40)} extra\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(bare, ['status'])).toThrow(ForgeGitHardeningError);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

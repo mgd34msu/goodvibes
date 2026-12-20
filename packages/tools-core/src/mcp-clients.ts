@@ -39,7 +39,14 @@ import {
   parseElicitationParams,
   validateElicitationContent,
 } from './mcp/elicitation.ts';
-import { canonicalToolSchemaHash, type McpToolPinStore, type PinnableMcpTool } from './mcp/tool-pinning.ts';
+import {
+  canonicalToolSchemaHash,
+  formatMcpToolName,
+  resolveMcpPinEndpoint,
+  toPinnableMcpTool,
+  type McpToolPinStore,
+  type PinnableMcpTool,
+} from './mcp/tool-pinning.ts';
 
 export interface McpServerConfig {
   readonly id: string;
@@ -79,7 +86,7 @@ interface PendingRpc {
   readonly reject: (err: Error) => void;
 }
 
-interface RawMcpTool {
+export interface RawMcpTool {
   readonly name: string;
   readonly description?: string | undefined;
   readonly inputSchema?: Record<string, unknown> | undefined;
@@ -132,9 +139,22 @@ const CLIENT_INFO = { name: 'GoodVibes', version: '4.0.0' } as const;
 
 function computeToolsDigest(tools: ReadonlyArray<PinnableMcpTool>): string {
   const canonical = [...tools]
-    .sort((a, b) => a.name.localeCompare(b.name))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     .map((t) => ({ name: t.name, hash: canonicalToolSchemaHash(t) }));
   return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+function validateRawMcpToolNames(serverId: string, rawTools: readonly RawMcpTool[]): void {
+  const seen = new Set<string>();
+  for (const tool of rawTools) {
+    if (typeof tool.name !== 'string' || tool.name.length === 0) {
+      throw new Error(`MCP server "${serverId}" returned a tool with an empty or invalid name`);
+    }
+    if (seen.has(tool.name)) {
+      throw new Error(`MCP server "${serverId}" returned duplicate tool name "${tool.name}"`);
+    }
+    seen.add(tool.name);
+  }
 }
 
 function verifyToolPins(
@@ -144,6 +164,7 @@ function verifyToolPins(
   pinnedDigest: string | undefined,
   pinStore: McpToolPinStore | undefined,
 ): string {
+  validateRawMcpToolNames(serverId, rawTools);
   if (pinStore) {
     const check = pinStore.verifyOrAutoPin(serverId, endpoint, rawTools);
     if (check.status === 'drifted') {
@@ -224,6 +245,186 @@ async function handleServerInitiatedRequest(
   }
 }
 
+export type McpToolExposure = 'direct' | 'codemode';
+
+export interface McpSchemaDeclarabilityResult {
+  readonly declarable: boolean;
+  readonly reason?: string | undefined;
+}
+
+export interface McpToolDescriptor {
+  readonly name: string;
+  readonly description?: string | undefined;
+  readonly inputSchema?: Record<string, unknown> | undefined;
+  readonly exposure?: McpToolExposure | undefined;
+  readonly exposureReason?: string | undefined;
+}
+
+const DECLARABLE_PROPERTY_KEY_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+const FORBIDDEN_SCHEMA_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const TOP_LEVEL_DISALLOWED_COMBINATORS = ['oneOf', 'anyOf', 'allOf', 'not'] as const;
+const MAX_SCHEMA_WALK_DEPTH = 32;
+
+/**
+ * Determine whether an MCP tool JSON Schema is declarable directly to major LLM
+ * provider tool APIs (OpenAI, Anthropic, Gemini). Non-declarable schemas — such as
+ * `$`-prefixed property keys (e.g. `$vectorSearch`), keys violating
+ * `^[A-Za-z0-9_.-]{1,64}$`, top-level `oneOf`/`anyOf`/`allOf`/`not`, or a
+ * non-`object` root — are tagged `exposure: 'codemode'` so direct provider tool
+ * declarations skip them while QuickJS `codemode` can still invoke them safely.
+ */
+export function isMcpInputSchemaDeclarable(schema: unknown): McpSchemaDeclarabilityResult {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+    return { declarable: false, reason: 'Input schema must be a non-null JSON object.' };
+  }
+  const root = schema as Record<string, unknown>;
+
+  for (const kw of TOP_LEVEL_DISALLOWED_COMBINATORS) {
+    if (Object.hasOwn(root, kw) && root[kw] !== undefined) {
+      return {
+        declarable: false,
+        reason: `Top-level schema uses unsupported combinator "${kw}".`,
+      };
+    }
+  }
+
+  if (root['type'] !== 'object') {
+    const actualType = Array.isArray(root['type'])
+      ? `[${root['type'].map(String).join(', ')}]`
+      : root['type'] === undefined
+        ? 'undefined'
+        : String(root['type']);
+    return {
+      declarable: false,
+      reason: `Top-level schema must have type "object" (got ${actualType}).`,
+    };
+  }
+
+  const seen = new WeakSet<object>();
+
+  const walk = (node: unknown, depth: number, path: string): McpSchemaDeclarabilityResult | undefined => {
+    if (node === null || node === undefined || typeof node !== 'object') return undefined;
+    if (depth > MAX_SCHEMA_WALK_DEPTH) {
+      return {
+        declarable: false,
+        reason: `Input schema exceeds maximum nesting depth (${MAX_SCHEMA_WALK_DEPTH}) at "${path}".`,
+      };
+    }
+    if (seen.has(node)) {
+      return {
+        declarable: false,
+        reason: `Input schema contains circular reference at "${path}".`,
+      };
+    }
+    seen.add(node);
+    try {
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i += 1) {
+          const bad = walk(node[i], depth + 1, `${path}[${i}]`);
+          if (bad) return bad;
+        }
+        return undefined;
+      }
+
+      const rec = node as Record<string, unknown>;
+
+      if (Object.hasOwn(rec, 'properties') && rec['properties'] !== undefined) {
+        const props = rec['properties'];
+        if (!props || typeof props !== 'object' || Array.isArray(props)) {
+          return {
+            declarable: false,
+            reason: `Schema "properties" at "${path}" must be a plain object.`,
+          };
+        }
+        for (const [key, propSchema] of Object.entries(props as Record<string, unknown>)) {
+          if (FORBIDDEN_SCHEMA_KEYS.has(key)) {
+            return {
+              declarable: false,
+              reason: `Property key "${key}" at "${path}" is a forbidden prototype property name.`,
+            };
+          }
+          if (key.startsWith('$')) {
+            return {
+              declarable: false,
+              reason: `Property key "${key}" at "${path}" starts with "$" and is rejected by provider tool APIs.`,
+            };
+          }
+          if (!DECLARABLE_PROPERTY_KEY_RE.test(key)) {
+            return {
+              declarable: false,
+              reason: `Property key "${key}" at "${path}" violates ^[A-Za-z0-9_.-]{1,64}$.`,
+            };
+          }
+          if (!propSchema || typeof propSchema !== 'object' || Array.isArray(propSchema)) {
+            return {
+              declarable: false,
+              reason: `Property schema for "${key}" at "${path}" must be a non-null JSON object.`,
+            };
+          }
+          const bad = walk(propSchema, depth + 1, `${path}.properties.${key}`);
+          if (bad) return bad;
+        }
+      }
+
+      for (const containerKey of [
+        'items',
+        'prefixItems',
+        'additionalProperties',
+        'contains',
+        'if',
+        'then',
+        'else',
+        'not',
+        'anyOf',
+        'oneOf',
+        'allOf',
+      ] as const) {
+        if (Object.hasOwn(rec, containerKey) && rec[containerKey] !== undefined && typeof rec[containerKey] === 'object') {
+          const bad = walk(rec[containerKey], depth + 1, `${path}.${containerKey}`);
+          if (bad) return bad;
+        }
+      }
+
+      for (const mapKey of ['$defs', 'definitions', 'patternProperties', 'dependentSchemas'] as const) {
+        const subMap = Object.hasOwn(rec, mapKey) ? rec[mapKey] : undefined;
+        if (subMap && typeof subMap === 'object' && !Array.isArray(subMap)) {
+          for (const [subName, subSchema] of Object.entries(subMap as Record<string, unknown>)) {
+            const bad = walk(subSchema, depth + 1, `${path}.${mapKey}.${subName}`);
+            if (bad) return bad;
+          }
+        }
+      }
+
+      return undefined;
+    } finally {
+      seen.delete(node);
+    }
+  };
+
+  return walk(root, 0, '$') ?? { declarable: true };
+}
+
+function extractToolsArray(res: unknown): RawMcpTool[] {
+  if (!res || typeof res !== 'object' || Array.isArray(res)) return [];
+  const raw = (res as { tools?: unknown }).tools;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is RawMcpTool => Boolean(item && typeof item === 'object' && !Array.isArray(item)));
+}
+
+function isValidJsonRpcRequest(msg: JsonRpcMessage): boolean {
+  return msg.jsonrpc === '2.0' && typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null;
+}
+
+function isValidJsonRpcResponse(msg: JsonRpcMessage): boolean {
+  return msg.jsonrpc === '2.0' && (msg.error !== undefined || Object.hasOwn(msg, 'result'));
+}
+
+function sanitizeLastEventIdHeader(raw: string | undefined): string | undefined {
+  if (raw === undefined || raw.length === 0 || raw.length > 4096) return undefined;
+  if (!/^[\t\x20-\x7e]+$/.test(raw)) return undefined;
+  return raw;
+}
+
 function buildCoreTools(
   serverId: string,
   riskClass: 'exec' | 'network',
@@ -233,27 +434,45 @@ function buildCoreTools(
     readonly isError?: boolean | undefined;
   }>,
 ): CoreToolDefinition[] {
-  return rawTools.map((t): CoreToolDefinition => ({
-    name: `mcp:${serverId}:${t.name}`,
-    riskClass,
-    description: t.description ?? `MCP tool ${t.name} from ${serverId}`,
-    inputSchema: z.record(z.string(), z.unknown()),
-    ...(t.inputSchema ? { rawJsonSchema: t.inputSchema } : {}),
-    describeActivity: () => ({ label: `MCP ${serverId}:${t.name}`, detail: t.name }),
-    execute: async (input, ctx) => {
-      // Record untrusted MCP exposure BEFORE awaiting response so errors returned to history still taint the session
-      ctx.exposure?.record(ctx.sessionId, 'mcp', serverId);
-      const callRes = await callTool(t.name, input);
-      const text = (callRes.content ?? []).map((c) => c.text ?? '').filter(Boolean).join('\n');
-      const safeText = redactLocalText(text, ctx.secretValuesProvider?.());
-      ctx.taintLedger?.recordRead(ctx.sessionId, 'mcp', serverId, safeText);
-      return {
-        ok: !callRes.isError,
-        output: safeText,
-        ...(callRes.isError ? { error: safeText || 'MCP tool failed' } : {}),
-      };
-    },
-  }));
+  validateRawMcpToolNames(serverId, rawTools);
+  return rawTools.map((t): CoreToolDefinition => {
+    const declarability =
+      t.inputSchema !== undefined
+        ? isMcpInputSchemaDeclarable(t.inputSchema)
+        : { declarable: true as const };
+    const exposure: McpToolExposure = declarability.declarable ? 'direct' : 'codemode';
+    return {
+      name: formatMcpToolName(serverId, t.name),
+      riskClass,
+      description: t.description ?? `MCP tool ${t.name} from ${serverId}`,
+      inputSchema: z.record(z.string(), z.unknown()),
+      ...(t.inputSchema ? { rawJsonSchema: t.inputSchema } : {}),
+      exposure,
+      ...(!declarability.declarable && declarability.reason ? { exposureReason: declarability.reason } : {}),
+      describeActivity: () => ({ label: `MCP ${serverId}:${t.name}`, detail: t.name }),
+      execute: async (input, ctx) => {
+        // Record untrusted MCP exposure BEFORE awaiting response so errors returned to history still taint the session
+        ctx.exposure?.record(ctx.sessionId, 'mcp', serverId);
+        const rawRes: unknown = await callTool(t.name, input);
+        const callRes = rawRes && typeof rawRes === 'object' && !Array.isArray(rawRes)
+          ? (rawRes as { content?: unknown; isError?: unknown })
+          : {};
+        const contentItems = Array.isArray(callRes.content) ? callRes.content : [];
+        const text = contentItems
+          .map((c) => (c && typeof c === 'object' && typeof (c as { text?: unknown }).text === 'string' ? (c as { text: string }).text : ''))
+          .filter(Boolean)
+          .join('\n');
+        const safeText = redactLocalText(text, ctx.secretValuesProvider?.());
+        ctx.taintLedger?.recordRead(ctx.sessionId, 'mcp', serverId, safeText);
+        const isError = callRes.isError === true;
+        return {
+          ok: !isError,
+          output: safeText,
+          ...(isError ? { error: safeText || 'MCP tool failed' } : {}),
+        };
+      },
+    };
+  });
 }
 
 interface ParsedSseEvent {
@@ -265,6 +484,7 @@ interface ParsedSseEvent {
 
 export class SseFrameParser {
   private buf = '';
+  private pendingCr = false;
   private eventName = 'message';
   private dataLines: string[] = [];
   private lastId: string | undefined;
@@ -275,17 +495,40 @@ export class SseFrameParser {
   constructor(private readonly maxEventBytes = DEFAULT_MAX_SSE_EVENT_BYTES) {}
 
   push(chunk: string): ParsedSseEvent[] {
-    this.buf += chunk;
+    let incoming = chunk;
+    if (this.pendingCr) {
+      this.pendingCr = false;
+      if (incoming.startsWith('\n')) {
+        incoming = incoming.slice(1);
+      }
+    }
+    this.buf += incoming;
     if (Buffer.byteLength(this.buf, 'utf8') > this.maxEventBytes) {
       this.buf = '';
       throw new Error(`MCP SSE stream line exceeded ${this.maxEventBytes} byte cap`);
     }
     const out: ParsedSseEvent[] = [];
     while (true) {
-      const idx = this.buf.indexOf('\n');
+      const nlIdx = this.buf.indexOf('\n');
+      const crIdx = this.buf.indexOf('\r');
+      let idx = -1;
+      if (nlIdx !== -1 && crIdx !== -1) idx = Math.min(nlIdx, crIdx);
+      else if (nlIdx !== -1) idx = nlIdx;
+      else if (crIdx !== -1) idx = crIdx;
       if (idx === -1) break;
-      const line = this.buf.slice(0, idx).replace(/\r$/, '');
-      this.buf = this.buf.slice(idx + 1);
+      const line = this.buf.slice(0, idx);
+      if (this.buf[idx] === '\r') {
+        if (idx + 1 < this.buf.length && this.buf[idx + 1] === '\n') {
+          this.buf = this.buf.slice(idx + 2);
+        } else {
+          if (idx + 1 === this.buf.length) {
+            this.pendingCr = true;
+          }
+          this.buf = this.buf.slice(idx + 1);
+        }
+      } else {
+        this.buf = this.buf.slice(idx + 1);
+      }
       const evt = this.processLine(line);
       if (evt) out.push(evt);
     }
@@ -293,6 +536,7 @@ export class SseFrameParser {
   }
 
   flush(): ParsedSseEvent[] {
+    this.pendingCr = false;
     const out: ParsedSseEvent[] = [];
     if (this.buf.length > 0) {
       const evt = this.processLine(this.buf.replace(/\r$/, ''));
@@ -453,6 +697,7 @@ async function cancelResponseBody(resp: Response | undefined): Promise<void> {
  */
 export class McpStdioPluginClient {
   private proc?: Bun.Subprocess<'pipe', 'pipe', 'pipe'> | undefined;
+  private mcpTmpDir?: string | undefined;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
   private closed = false;
@@ -472,6 +717,7 @@ export class McpStdioPluginClient {
     const [bin, ...args] = this.config.command ?? [];
     if (!bin) throw new Error(`MCP server "${this.config.id}" command is empty`);
     const mcpTmpDir = mkdtempSync(join(tmpdir(), 'gv-mcp-'));
+    let keepHostTmpDir = true;
     let proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>;
     try {
       const wrapped = wrapContainedCommand([bin, ...args], {
@@ -481,20 +727,42 @@ export class McpStdioPluginClient {
         isolateNetwork: this.config.isolateNetwork,
         privateTmpDir: mcpTmpDir,
       });
-      proc = Bun.spawn(wrapped.cmd, {
+      // Under Linux bwrap, wrapContainedCommand mounts a fresh empty `--tmpfs /tmp` and does NOT
+      // bind the host privateTmpDir; pointing TMPDIR at the unmounted host path fails with ENOENT.
+      const effectiveTmpDir = wrapped.sandboxedWithBwrap ? '/tmp' : mcpTmpDir;
+      if (wrapped.sandboxedWithBwrap) {
+        keepHostTmpDir = false;
+        try { rmSync(mcpTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+      const setsidBin = !wrapped.sandboxedWithBwrap && process.platform === 'linux' ? Bun.which('setsid') : null;
+      const spawnCmd = setsidBin ? [setsidBin, '--', ...wrapped.cmd] : wrapped.cmd;
+      proc = Bun.spawn(spawnCmd, {
         cwd: this.config.cwd,
-        env: buildSanitizedEnv(process.env, this.config.env),
+        env: buildSanitizedEnv(process.env, {
+          ...(this.config.env ?? {}),
+          TMPDIR: effectiveTmpDir,
+          TEMP: effectiveTmpDir,
+          TMP: effectiveTmpDir,
+        }),
         stdin: 'pipe',
         stdout: 'pipe',
         stderr: 'pipe',
       });
     } catch (err) {
-      try { rmSync(mcpTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      if (keepHostTmpDir) {
+        try { rmSync(mcpTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
       throw err;
     }
-    void proc.exited.finally(() => {
-      try { rmSync(mcpTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
-    });
+    if (keepHostTmpDir) {
+      this.mcpTmpDir = mcpTmpDir;
+      void proc.exited.finally(() => {
+        if (this.mcpTmpDir === mcpTmpDir) {
+          this.mcpTmpDir = undefined;
+        }
+        try { rmSync(mcpTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      });
+    }
     this.proc = proc;
     void this.drainStderr(proc.stderr);
     void this.readLoop(proc, proc.stdout);
@@ -545,8 +813,10 @@ export class McpStdioPluginClient {
           buf = buf.slice(idx + 1);
           if (!line) continue;
           try {
-            const msg = JSON.parse(line) as JsonRpcMessage;
-            if (typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null) {
+            const parsed: unknown = JSON.parse(line);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+            const msg = parsed as JsonRpcMessage;
+            if (isValidJsonRpcRequest(msg)) {
               void handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation)
                 .then((reply) => {
                   if (reply && this.proc === proc && !this.closed) {
@@ -562,7 +832,7 @@ export class McpStdioPluginClient {
                 });
               continue;
             }
-            if (typeof msg.id === 'number') {
+            if (typeof msg.id === 'number' && isValidJsonRpcResponse(msg)) {
               const p = this.pending.get(msg.id);
               if (p) {
                 this.pending.delete(msg.id);
@@ -623,10 +893,19 @@ export class McpStdioPluginClient {
     });
   }
 
+  getPinEndpoint(): string {
+    return resolveMcpPinEndpoint({ transport: 'stdio', command: this.config.command ?? [] });
+  }
+
+  async listRawTools(): Promise<readonly PinnableMcpTool[]> {
+    const res = await this.request('tools/list', {});
+    return extractToolsArray(res).map(toPinnableMcpTool);
+  }
+
   async listTools(): Promise<CoreToolDefinition[]> {
-    const res = (await this.request('tools/list', {})) as { tools?: RawMcpTool[] };
-    const rawTools = res.tools ?? [];
-    const endpoint = `stdio:${(this.config.command ?? []).join(' ')}`;
+    const res = await this.request('tools/list', {});
+    const rawTools = extractToolsArray(res);
+    const endpoint = this.getPinEndpoint();
     this.pinnedDigest = verifyToolPins(this.config.id, endpoint, rawTools, this.pinnedDigest, this.config.pinStore);
     return buildCoreTools(this.config.id, 'exec', rawTools, (name, args) =>
       this.request('tools/call', { name, arguments: args }) as Promise<{
@@ -639,13 +918,50 @@ export class McpStdioPluginClient {
   async stop(): Promise<void> {
     this.closed = true;
     const proc = this.proc;
+    const tmpDirToClean = this.mcpTmpDir;
     this.proc = undefined;
+    this.mcpTmpDir = undefined;
     for (const p of this.pending.values()) {
       p.reject(new Error(`MCP plugin "${this.config.id}" stopped`));
     }
     this.pending.clear();
     if (proc) {
-      try { proc.kill('SIGTERM'); } catch { /* exited */ }
+      const signalChild = (sig: NodeJS.Signals): void => {
+        if (process.platform !== 'win32' && proc.pid > 0) {
+          try { process.kill(-proc.pid, sig); } catch { /* not a process group leader */ }
+        }
+        try { proc.kill(sig); } catch { /* exited */ }
+      };
+      try { proc.stdin.end(); } catch { /* ignore */ }
+      signalChild('SIGTERM');
+      let exited = false;
+      const exitPromise = proc.exited.then(() => {
+        exited = true;
+      });
+      let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        exitPromise,
+        new Promise<void>((resolve) => {
+          sigkillTimer = setTimeout(resolve, 500);
+          (sigkillTimer as unknown as { unref?: () => void }).unref?.();
+        }),
+      ]);
+      if (sigkillTimer) clearTimeout(sigkillTimer);
+      if (!exited) {
+        signalChild('SIGKILL');
+        let postKillTimer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          exitPromise,
+          new Promise<void>((resolve) => {
+            postKillTimer = setTimeout(resolve, 500);
+            (postKillTimer as unknown as { unref?: () => void }).unref?.();
+          }),
+        ]);
+        if (postKillTimer) clearTimeout(postKillTimer);
+      }
+    }
+    if (tmpDirToClean) {
+      try { rmSync(tmpDirToClean, { recursive: true, force: true }); } catch { /* ignore */ }
     }
   }
 }
@@ -718,6 +1034,7 @@ export class McpHttpSseClient {
     });
     const url = sseDest.url.toString();
     this.sseUrl = url;
+    this.sseAbort?.abort();
     const abort = new AbortController();
     this.sseAbort = abort;
 
@@ -823,6 +1140,7 @@ export class McpHttpSseClient {
       if (!resolvedEndpoint) onEndpointError(error);
     } finally {
       reader.releaseLock();
+      this.messageEndpoint = undefined;
       for (const p of this.pending.values()) {
         p.reject(new Error(`MCP HTTP+SSE "${this.config.id}" stream closed`));
       }
@@ -833,13 +1151,15 @@ export class McpHttpSseClient {
   private handleSsePayload(rawData: string): void {
     const trimmed = rawData.trim();
     if (!trimmed || trimmed === '[DONE]') return;
-    let msg: JsonRpcMessage;
+    let parsed: unknown;
     try {
-      msg = JSON.parse(trimmed) as JsonRpcMessage;
+      parsed = JSON.parse(trimmed);
     } catch {
       return;
     }
-    if (typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null) {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    const msg = parsed as JsonRpcMessage;
+    if (isValidJsonRpcRequest(msg)) {
       void handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation).then((reply) => {
         if (reply && this.messageEndpoint && !this.closed) {
           void this.postRaw(reply).then((r) => cancelResponseBody(r)).catch(() => {});
@@ -847,7 +1167,7 @@ export class McpHttpSseClient {
       });
       return;
     }
-    if (typeof msg.id === 'number') {
+    if (typeof msg.id === 'number' && isValidJsonRpcResponse(msg)) {
       const p = this.pending.get(msg.id);
       if (p) {
         this.pending.delete(msg.id);
@@ -942,13 +1262,16 @@ export class McpHttpSseClient {
         if (body.truncated) {
           throw new Error(`MCP HTTP+SSE "${this.config.id}" JSON response exceeded ${MAX_JSON_RESPONSE_BYTES} byte cap`);
         }
-        const parsed = JSON.parse(body.text || '{}') as JsonRpcMessage;
-        if (parsed.result !== undefined || parsed.error !== undefined) {
-          const p = this.pending.get(id);
-          if (p) {
-            this.pending.delete(id);
-            if (parsed.error) p.reject(new Error(redactLocalText(parsed.error.message ?? 'MCP HTTP+SSE error')));
-            else p.resolve(parsed.result);
+        const parsedRaw: unknown = JSON.parse(body.text || '{}');
+        if (parsedRaw && typeof parsedRaw === 'object' && !Array.isArray(parsedRaw)) {
+          const parsed = parsedRaw as JsonRpcMessage;
+          if (parsed.id === id && isValidJsonRpcResponse(parsed)) {
+            const p = this.pending.get(id);
+            if (p) {
+              this.pending.delete(id);
+              if (parsed.error) p.reject(new Error(redactLocalText(parsed.error.message ?? 'MCP HTTP+SSE error')));
+              else p.resolve(parsed.result);
+            }
           }
         }
       } catch (err) {
@@ -962,12 +1285,21 @@ export class McpHttpSseClient {
     return waitPromise;
   }
 
+  getPinEndpoint(): string {
+    return this.sseUrl ?? this.config.url ?? '';
+  }
+
+  async listRawTools(): Promise<readonly PinnableMcpTool[]> {
+    const res = await this.request('tools/list', {});
+    return extractToolsArray(res).map(toPinnableMcpTool);
+  }
+
   async listTools(): Promise<CoreToolDefinition[]> {
-    const res = (await this.request('tools/list', {})) as { tools?: RawMcpTool[] };
-    const rawTools = res.tools ?? [];
+    const res = await this.request('tools/list', {});
+    const rawTools = extractToolsArray(res);
     this.pinnedDigest = verifyToolPins(
       this.config.id,
-      this.sseUrl ?? this.config.url ?? '',
+      this.getPinEndpoint(),
       rawTools,
       this.pinnedDigest,
       this.config.pinStore,
@@ -1142,18 +1474,20 @@ export class McpHttpClient {
       if (evt.id !== undefined) lastEventId = evt.id;
       const payload = evt.data.trim();
       if (!payload || payload === '[DONE]') return;
-      let msg: JsonRpcMessage;
+      let parsed: unknown;
       try {
-        msg = JSON.parse(payload) as JsonRpcMessage;
+        parsed = JSON.parse(payload);
       } catch {
         return;
       }
-      if (typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null) {
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+      const msg = parsed as JsonRpcMessage;
+      if (isValidJsonRpcRequest(msg)) {
         const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
         if (reply) await this.postJsonRpcResponse(reply).catch(() => {});
         return;
       }
-      if (msg.id === targetId || (msg.id === undefined && matched === undefined && (msg.result !== undefined || msg.error !== undefined))) {
+      if (isValidJsonRpcResponse(msg) && (msg.id === targetId || (msg.id === undefined && matched === undefined))) {
         matched = msg;
       }
     };
@@ -1182,7 +1516,8 @@ export class McpHttpClient {
   }
 
   private async resumePostSse(targetId: number, initialLastEventId: string): Promise<JsonRpcMessage | undefined> {
-    let lastEventId = initialLastEventId;
+    let lastEventId = sanitizeLastEventIdHeader(initialLastEventId);
+    if (!lastEventId) return undefined;
     for (let attempt = 0; attempt < MAX_POST_SSE_RESUME_ATTEMPTS; attempt += 1) {
       const dest = await this.resolveDestination();
       const url = dest.url.toString();
@@ -1209,8 +1544,9 @@ export class McpHttpClient {
       }
       const res = await this.readPostSseForId(resp, targetId);
       if (res.matched) return res.matched;
-      if (!res.lastEventId) return undefined;
-      lastEventId = res.lastEventId;
+      const nextLastEventId = sanitizeLastEventIdHeader(res.lastEventId);
+      if (!nextLastEventId) return undefined;
+      lastEventId = nextLastEventId;
     }
     return undefined;
   }
@@ -1415,7 +1751,7 @@ export class McpHttpClient {
     try {
       await this.performLegacyInitialize();
       if (this.config.enableStandaloneSse && this.mcpSessionId) {
-        void this.openStandaloneSseStream();
+        void this.openStandaloneSseStream().catch(() => {});
       }
       return;
     } catch (err) {
@@ -1439,128 +1775,157 @@ export class McpHttpClient {
    * Open optional standalone GET SSE stream for stateful Streamable HTTP servers, with bounded reconnect backoff.
    */
   async openStandaloneSseStream(): Promise<void> {
-    if (this.closed || !this.mcpSessionId) return;
+    if (this.closed || !this.mcpSessionId || this.lifecycleAbort.signal.aborted) return;
+    this.standaloneSseAbort?.abort();
     const abort = new AbortController();
     this.standaloneSseAbort = abort;
+    const onLifecycleAbort = (): void => {
+      abort.abort(this.lifecycleAbort.signal.reason);
+    };
+    this.lifecycleAbort.signal.addEventListener('abort', onLifecycleAbort, { once: true });
 
     let consecutive = 0;
     let delayMs = 100;
     let lastEventId: string | undefined;
     const reconnectTimestamps: number[] = [];
 
-    while (!this.closed && !abort.signal.aborted) {
-      const dest = await this.resolveDestination();
-      const url = dest.url.toString();
-      const headers: Record<string, string> = {
-        Accept: 'text/event-stream',
-        ...(supportsProtocolVersionHeader(this.negotiatedVersion) ? { 'MCP-Protocol-Version': this.negotiatedVersion } : {}),
-        ...(this.mcpSessionId ? { 'Mcp-Session-Id': this.mcpSessionId } : {}),
-        ...(lastEventId ? { 'Last-Event-ID': lastEventId } : {}),
-        ...mergeOAuthHeader(this.config.headers, this.oauthToken, url),
-      };
-      let resp: Response;
-      try {
-        resp = await sendMcpHttpRequest(this.fetchImpl, dest, { method: 'GET', headers, signal: abort.signal });
-      } catch {
-        break;
-      }
-      if (resp.status === 405) {
-        await cancelResponseBody(resp);
-        this.standaloneSseStatus = 'unsupported';
-        return;
-      }
-      if (!resp.ok || !resp.body) {
-        await cancelResponseBody(resp);
-        this.standaloneSseStatus = 'closed';
-        return;
-      }
-      this.standaloneSseStatus = 'open';
-      const openedAt = Date.now();
-      let receivedAnyEvent = false;
-      let serverRetryMs: number | undefined;
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder();
-      const parser = new SseFrameParser(DEFAULT_MAX_SSE_EVENT_BYTES);
-      const handleStandaloneEvent = async (evt: ParsedSseEvent): Promise<void> => {
-        receivedAnyEvent = true;
-        if (evt.id !== undefined) lastEventId = evt.id;
-        if (evt.retryMs !== undefined) serverRetryMs = evt.retryMs;
-        const trimmed = evt.data.trim();
-        if (!trimmed) return;
+    try {
+      while (!this.closed && !abort.signal.aborted) {
+        let resp: Response;
         try {
-          const msg = JSON.parse(trimmed) as JsonRpcMessage;
-          if (typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null) {
-            const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
-            if (reply) await this.postJsonRpcResponse(reply).catch(() => {});
-          }
-        } catch { /* ignore */ }
-      };
-      try {
-        while (!this.closed && !abort.signal.aborted) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          if (!value) continue;
-          for (const evt of parser.push(decoder.decode(value, { stream: true }))) {
-            await handleStandaloneEvent(evt);
-          }
+          const dest = await this.resolveDestination();
+          const url = dest.url.toString();
+          const safeLastEventId = sanitizeLastEventIdHeader(lastEventId);
+          const headers: Record<string, string> = {
+            Accept: 'text/event-stream',
+            ...(supportsProtocolVersionHeader(this.negotiatedVersion) ? { 'MCP-Protocol-Version': this.negotiatedVersion } : {}),
+            ...(this.mcpSessionId ? { 'Mcp-Session-Id': this.mcpSessionId } : {}),
+            ...(safeLastEventId ? { 'Last-Event-ID': safeLastEventId } : {}),
+            ...mergeOAuthHeader(this.config.headers, this.oauthToken, url),
+          };
+          resp = await sendMcpHttpRequest(this.fetchImpl, dest, { method: 'GET', headers, signal: abort.signal });
+        } catch {
+          break;
         }
-        if (!this.closed && !abort.signal.aborted) {
-          const tail = decoder.decode();
-          if (tail) {
-            for (const evt of parser.push(tail)) {
+        if (resp.status === 405) {
+          await cancelResponseBody(resp);
+          this.standaloneSseStatus = 'unsupported';
+          return;
+        }
+        if (!resp.ok || !resp.body) {
+          await cancelResponseBody(resp);
+          this.standaloneSseStatus = 'closed';
+          return;
+        }
+        this.standaloneSseStatus = 'open';
+        const openedAt = Date.now();
+        let receivedAnyEvent = false;
+        let serverRetryMs: number | undefined;
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        const parser = new SseFrameParser(DEFAULT_MAX_SSE_EVENT_BYTES);
+        const handleStandaloneEvent = async (evt: ParsedSseEvent): Promise<void> => {
+          receivedAnyEvent = true;
+          if (evt.id !== undefined) lastEventId = evt.id;
+          if (evt.retryMs !== undefined) serverRetryMs = evt.retryMs;
+          const trimmed = evt.data.trim();
+          if (!trimmed) return;
+          try {
+            const parsed: unknown = JSON.parse(trimmed);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+            const msg = parsed as JsonRpcMessage;
+            if (isValidJsonRpcRequest(msg)) {
+              const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
+              if (reply) await this.postJsonRpcResponse(reply).catch(() => {});
+            }
+          } catch { /* ignore */ }
+        };
+        try {
+          while (!this.closed && !abort.signal.aborted) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            for (const evt of parser.push(decoder.decode(value, { stream: true }))) {
               await handleStandaloneEvent(evt);
             }
           }
-          for (const evt of parser.flush()) {
-            await handleStandaloneEvent(evt);
+          if (!this.closed && !abort.signal.aborted) {
+            const tail = decoder.decode();
+            if (tail) {
+              for (const evt of parser.push(tail)) {
+                await handleStandaloneEvent(evt);
+              }
+            }
+            for (const evt of parser.flush()) {
+              await handleStandaloneEvent(evt);
+            }
           }
+        } catch {
+          // Do not retry read errors
+          this.standaloneSseStatus = 'closed';
+          return;
+        } finally {
+          reader.releaseLock();
         }
-      } catch {
-        // Do not retry read errors
-        this.standaloneSseStatus = 'closed';
-        return;
-      } finally {
-        reader.releaseLock();
+        // Do not retry 0-event streams
+        if (!receivedAnyEvent || this.closed || abort.signal.aborted) {
+          this.standaloneSseStatus = 'closed';
+          return;
+        }
+        if (Date.now() - openedAt >= 30_000) {
+          consecutive = 0;
+          delayMs = 100;
+        }
+        consecutive += 1;
+        const now = Date.now();
+        while (reconnectTimestamps.length > 0 && now - reconnectTimestamps[0]! > 60_000) {
+          reconnectTimestamps.shift();
+        }
+        reconnectTimestamps.push(now);
+        if (consecutive > 10 || reconnectTimestamps.length > 10) {
+          this.standaloneSseStatus = 'closed';
+          return;
+        }
+        const waitMs = serverRetryMs !== undefined ? Math.min(60_000, serverRetryMs) : Math.min(30_000, delayMs);
+        delayMs = Math.min(30_000, delayMs * 2);
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, waitMs);
+          (t as unknown as { unref?: () => void }).unref?.();
+          abort.signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+        });
       }
-      // Do not retry 0-event streams
-      if (!receivedAnyEvent || this.closed || abort.signal.aborted) {
-        this.standaloneSseStatus = 'closed';
-        return;
+    } finally {
+      this.lifecycleAbort.signal.removeEventListener('abort', onLifecycleAbort);
+      if (this.standaloneSseAbort === abort) {
+        this.standaloneSseAbort = undefined;
+        if (this.standaloneSseStatus !== 'unsupported') {
+          this.standaloneSseStatus = 'closed';
+        }
       }
-      if (Date.now() - openedAt >= 30_000) {
-        consecutive = 0;
-        delayMs = 100;
-      }
-      consecutive += 1;
-      const now = Date.now();
-      while (reconnectTimestamps.length > 0 && now - reconnectTimestamps[0]! > 60_000) {
-        reconnectTimestamps.shift();
-      }
-      reconnectTimestamps.push(now);
-      if (consecutive > 10 || reconnectTimestamps.length > 10) {
-        this.standaloneSseStatus = 'closed';
-        return;
-      }
-      const waitMs = serverRetryMs !== undefined ? Math.min(60_000, serverRetryMs) : Math.min(30_000, delayMs);
-      delayMs = Math.min(30_000, delayMs * 2);
-      await new Promise<void>((resolve) => {
-        const t = setTimeout(resolve, waitMs);
-        (t as unknown as { unref?: () => void }).unref?.();
-        abort.signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
-      });
     }
-    this.standaloneSseStatus = 'closed';
+  }
+
+  getPinEndpoint(): string {
+    return this.legacySseDelegate?.getPinEndpoint() ?? this.config.url ?? '';
+  }
+
+  async listRawTools(): Promise<readonly PinnableMcpTool[]> {
+    if (this.legacySseDelegate) {
+      return this.legacySseDelegate.listRawTools();
+    }
+    const res = await this.request('tools/list', {});
+    return extractToolsArray(res).map(toPinnableMcpTool);
   }
 
   async listTools(): Promise<CoreToolDefinition[]> {
     if (this.legacySseDelegate) {
       return this.legacySseDelegate.listTools();
     }
-    const res = (await this.request('tools/list', {})) as { tools?: RawMcpTool[] };
-    const rawTools = res.tools ?? [];
+    const res = await this.request('tools/list', {});
+    const rawTools = extractToolsArray(res);
     this.pinnedDigest = verifyToolPins(
       this.config.id,
-      this.config.url ?? '',
+      this.getPinEndpoint(),
       rawTools,
       this.pinnedDigest,
       this.config.pinStore,

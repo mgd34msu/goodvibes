@@ -1,5 +1,5 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { readFileSync, rmSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { createInterface, emitKeypressEvents } from 'node:readline';
 import { GoodVibesClient } from '@goodvibes/client-runtime';
@@ -7,30 +7,75 @@ import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
   DRIVER_IDS,
-  parseAutonomyLevel,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
   REASONING_EFFORTS,
   type AutonomyLevel,
   type DriverId,
-  type EventEnvelope,
   type FleetNodeRecord,
   type PermissionMode,
   type ReasoningEffort,
-  type RiskClass,
   type SessionRecord,
   type ShellSnapshot,
-  type TurnUsage,
 } from '@goodvibes/contracts';
-import { resolveGoodVibesV4Home, startDaemon, type DaemonOptions, type RunningDaemon } from '@goodvibes/daemon';
-import { acpConnectionParty, createAcpStdioHost } from '@goodvibes/driver-acp';
+import { resolveGoodVibesV4Home, type DaemonOptions, type RunningDaemon } from '@goodvibes/daemon';
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
-import { EventSink } from '@goodvibes/kernel';
-import { ExposureTracker, PolicyGate, UntrustedContentLedger, type PolicyDecision, type PolicyRequest } from '@goodvibes/policy';
+import {
+  acquireHomeSingleWriterLock,
+  EventSink,
+  HomeLockBusyError,
+  HomeLockUnavailableError,
+  type HeldHomeLock,
+} from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
-import { launchDetachedCommand, runContained, type ContainedProcessHandle } from '@goodvibes/sandbox';
-import { createBuiltinCoreTools, McpStdioServer, stopAllBackgroundProcesses, ToolRegistry } from '@goodvibes/tools-core';
+import { runContained, type ContainedProcessHandle } from '@goodvibes/sandbox';
+import {
+  CLI_VERSION,
+  createInlineLineCompleter,
+  emitUsageError,
+  formatCliHelpText,
+  formatHostForUrl,
+  generateShellCompletion,
+  parseCliArgs,
+  parseDurationMs,
+  type CliCommand,
+  type ParsedCliArgs,
+} from './cli-args.ts';
+import {
+  bootstrapDaemonConnection,
+  createLiveSshPolicyEvaluator,
+  createSshToolAuthorizer,
+  extractCommandFromParams,
+  extractTargetPathsFromParams,
+  handleDaemonOrWebCommand,
+  handleRelayCommand,
+  invokeOneShotDaemonRpc,
+  loadPersistedPolicyState,
+  readLiveDiscovery,
+  validatePolicyLists,
+  withDaemonRpcSession,
+  type PersistedPolicyState,
+  type RelayServerHostHandle,
+} from './cli-daemon-bootstrap.ts';
+import {
+  classifyTurnFailureStopReason,
+  executeHeadlessRun,
+  prepareHeadlessIntakeAndPrompt,
+  reconcileHeadlessIntakeResume,
+  sanitizeStreamJsonEnvelope,
+} from './cli-headless.ts';
+import {
+  handleAcpCommand,
+  handleDaemonManagementCommand,
+  handleDoctorCommand,
+} from './cli-management-commands.ts';
+import {
+  handleMcpRepinCommand,
+  handleMcpServeCommand,
+  handleMcpSubcommand,
+  repinMcpServerOffline,
+} from './cli-mcp-commands.ts';
 import {
   buildSlashCommandMap,
   CORE_SLASH_COMMANDS,
@@ -44,7 +89,6 @@ import {
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
 } from './commands.ts';
-import { generateServiceConfig, handleExtendedSubcommand, handleServiceSubcommand } from './subcommands.ts';
 import {
   exitCodeForStopReason,
   HEADLESS_SCHEMA_VERSION,
@@ -57,6 +101,7 @@ import {
   type NativeIntakeStatusReport,
 } from './intake-journal.ts';
 import { handlePluginSubcommand } from './plugin-command.ts';
+import { CliMultiHostController } from './cli-hosts.ts';
 import {
   buildSshSpawnArgv,
   buildSshToolShimRemoteCommand,
@@ -69,14 +114,23 @@ import {
   validatePtyOpenOptions,
   type ParsedSshTarget,
 } from './ssh-remote.ts';
+import {
+  formatPluginNotifyLine,
+  formatPluginPromptLines,
+  parsePluginNotifyEvent,
+  parsePluginPromptAnswer,
+  parsePluginPromptEvent,
+  type ParsedPluginPromptEvent,
+} from './plugin-ui-events.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
-import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from './tui/ansi-sanitize.ts';
+import { generateServiceConfig, handleExtendedSubcommand, handleServiceSubcommand } from './subcommands.ts';
 import {
   CURSOR_MARKER,
   extractCursorMarkerPosition,
   InlineViewportRenderer,
   sanitizeTerminalPlainText,
 } from './tui/accessible.ts';
+import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from './tui/ansi-sanitize.ts';
 import {
   composeLayers,
   createEmptyCell,
@@ -176,7 +230,6 @@ import {
   expandAtFileMentions,
   loadCliHistory,
   saveCliHistory,
-  UNSAFE_COMPLETION_CHARS_RE,
 } from './tui-helpers.ts';
 
 export {
@@ -313,1118 +366,82 @@ export {
   type TerminalCapabilities,
 };
 
-export const CLI_VERSION = '4.0.0-alpha.1';
-
-/**
- * Readline tab-completer for inline / accessible TUI sessions.
- * Completes `@file` mentions (via `completeAtFileCandidates`) and `/slash` commands while
- * rejecting/stripping ANSI escape, control, and Unicode BiDi characters so untrusted
- * filenames or dynamic command suggestions can never inject raw terminal escapes.
- */
-export function createInlineLineCompleter(options: {
-  readonly cwd: string;
-  readonly commands: readonly SlashCommandDef[];
-  readonly slashMap: ReadonlyMap<string, SlashCommandDef>;
-}): (line: string) => [string[], string] {
-  const { cwd, commands, slashMap } = options;
-  return (line: string): [string[], string] => {
-    const atMatch = /(?:^|\s)@([A-Za-z0-9._/-]*)$/.exec(line);
-    if (atMatch) {
-      const partial = atMatch[1] ?? '';
-      const entries = completeAtFileCandidates(partial, cwd);
-      const prefix = line.slice(0, line.length - partial.length);
-      return [entries.map((e) => `${prefix}${e}`), line];
-    }
-    if (!line.startsWith('/')) return [[], line];
-    const spaceIdx = line.indexOf(' ');
-    if (spaceIdx === -1) {
-      const coreNames = commands.filter((c) => CORE_SLASH_COMMANDS.has(c.name)).map((c) => `/${c.name}`);
-      const allKeys = [...slashMap.keys()].map((k) => `/${k}`);
-      const coreHits = coreNames.filter((n) => n.startsWith(line));
-      if (coreHits.length > 0) return [coreHits, line];
-      const allHits = allKeys.filter((n) => n.startsWith(line));
-      return [allHits.length ? allHits : coreNames, line];
-    }
-    const cmdName = line.slice(1, spaceIdx).toLowerCase();
-    const cmd = slashMap.get(cmdName);
-    if (!cmd?.complete) return [[], line];
-    const afterSpace = line.slice(spaceIdx + 1);
-    const partialArgs = afterSpace.split(/\s+/);
-    const currentArg = partialArgs[partialArgs.length - 1] ?? '';
-    const suggestions = cmd.complete(partialArgs);
-    const prefix = line.slice(0, line.length - currentArg.length);
-    const hits = suggestions
-      .filter((s) => s.startsWith(currentArg) && !UNSAFE_COMPLETION_CHARS_RE.test(s))
-      .map((s) => `${prefix}${stripAllAnsi(s)}`)
-      .filter((s) => !UNSAFE_COMPLETION_CHARS_RE.test(s));
-    return [hits, line];
-  };
-}
-
-export type CliCommand =
-  | 'tui'
-  | 'run'
-  | 'daemon'
-  | 'web'
-  | 'acp'
-  | 'status'
-  | 'doctor'
-  | 'setup'
-  | 'auth'
-  | 'service'
-  | 'providers'
-  | 'drivers'
-  | 'sessions'
-  | 'fleet'
-  | 'modules'
-  | 'mcp'
-  | 'secrets'
-  | 'config'
-  | 'work'
-  | 'pair'
-  | 'remote'
-  | 'open'
-  | 'memory'
-  | 'knowledge'
-  | 'skills'
-  | 'hooks'
-  | 'schedules'
-  | 'workflows'
-  | 'channels'
-  | 'tailscale'
-  | 'ssh'
-  | 'cluster'
-  | 'browser'
-  | 'ci'
-  | 'support-bundle'
-  | 'plugin'
-  | 'import-v3'
-  | 'completion'
-  | 'version'
-  | 'help';
-
-const SUBCOMMAND_ALIASES: Readonly<Record<string, CliCommand>> = {
-  tui: 'tui',
-  run: 'run',
-  exec: 'run',
-  daemon: 'daemon',
-  serve: 'daemon',
-  web: 'web',
-  acp: 'acp',
-  status: 'status',
-  doctor: 'doctor',
-  setup: 'setup',
-  auth: 'auth',
-  service: 'service',
-  providers: 'providers',
-  models: 'providers',
-  drivers: 'drivers',
-  sessions: 'sessions',
-  ps: 'fleet',
-  fleet: 'fleet',
-  modules: 'modules',
-  mcp: 'mcp',
-  secrets: 'secrets',
-  config: 'config',
-  work: 'work',
-  tasks: 'work',
-  pair: 'pair',
-  remote: 'remote',
-  open: 'open',
-  memory: 'memory',
-  knowledge: 'knowledge',
-  skills: 'skills',
-  hooks: 'hooks',
-  schedules: 'schedules',
-  workflows: 'workflows',
-  channels: 'channels',
-  tailscale: 'tailscale',
-  ssh: 'ssh',
-  cluster: 'cluster',
-  browser: 'browser',
-  ci: 'ci',
-  'support-bundle': 'support-bundle',
-  plugin: 'plugin',
-  plugins: 'plugin',
-  'import-v3': 'import-v3',
-  completion: 'completion',
-  version: 'version',
-  help: 'help',
+export {
+  bootstrapDaemonConnection,
+  classifyTurnFailureStopReason,
+  CLI_VERSION,
+  createInlineLineCompleter,
+  createLiveSshPolicyEvaluator,
+  createSshToolAuthorizer,
+  extractCommandFromParams,
+  extractTargetPathsFromParams,
+  handleRelayCommand,
+  loadPersistedPolicyState,
+  parseCliArgs,
+  parseDurationMs,
+  repinMcpServerOffline,
+  sanitizeStreamJsonEnvelope,
+  validatePolicyLists,
+  type CliCommand,
+  type ParsedCliArgs,
+  type PersistedPolicyState,
+  type RelayServerHostHandle,
 };
 
-const MAX_DURATION_MS = 2_147_483_647;
-
-/** Parse a duration string (`500ms`, `30s`, `2m`, `1h`, or bare seconds) into positive integer milliseconds (>= 1, <= 2^31-1). */
-export function parseDurationMs(raw: string): number {
-  const s = raw.trim().toLowerCase();
-  const m = /^(\d+(?:\.\d+)?)(ms|s|m|h)?$/.exec(s);
-  if (!m) throw new Error(`Invalid duration "${raw}" (expected e.g. 500ms, 30s, 2m, 1h)`);
-  const val = Number.parseFloat(m[1]!);
-  if (!Number.isFinite(val) || val <= 0) throw new Error(`Duration must be > 0 (got "${raw}")`);
-  const unit = m[2] ?? 's';
-  const rawMs = unit === 'ms' ? val : unit === 'm' ? val * 60_000 : unit === 'h' ? val * 3_600_000 : val * 1_000;
-  const rounded = Math.round(rawMs);
-  if (rounded < 1) throw new Error(`Duration must be at least 1ms (got "${raw}")`);
-  if (rounded > MAX_DURATION_MS) throw new Error(`Duration "${raw}" exceeds maximum supported timeout (~24.8 days)`);
-  return rounded;
-}
-
-export interface ParsedCliArgs {
-  readonly command: CliCommand;
-  readonly prompt?: string | undefined;
-  readonly subArgs: readonly string[];
-  readonly output: 'text' | 'json' | 'stream-json';
-  readonly standalone: boolean;
-  readonly agentPane: boolean;
-  readonly driver?: DriverId | undefined;
-  readonly model?: string | undefined;
-  readonly effort?: ReasoningEffort | undefined;
-  readonly mode?: PermissionMode | undefined;
-  readonly autonomy?: AutonomyLevel | undefined;
-  readonly answerPermissions?: 'allow' | 'deny' | 'stdin' | undefined;
-  readonly cwd?: string | undefined;
-  readonly promptFile?: string | undefined;
-  readonly resumeSessionId?: string | undefined;
-  readonly continueLast?: boolean | undefined;
-  readonly forkSession?: boolean | undefined;
-  readonly maxTurns?: number | undefined;
-  readonly maxBudgetUsd?: number | undefined;
-  readonly systemPrompt?: string | undefined;
-  readonly allowedTools?: readonly string[] | undefined;
-  readonly disallowedTools?: readonly string[] | undefined;
-  readonly schema?: string | undefined;
-  readonly configOverrides?: readonly { readonly key: string; readonly value: unknown }[] | undefined;
-  readonly noColor?: boolean | undefined;
-  readonly noAltScreen?: boolean | undefined;
-  readonly accessible?: boolean | undefined;
-  readonly intakeStatus?: boolean | undefined;
-  readonly intakeRetry?: boolean | undefined;
-  readonly intakeResume?: boolean | undefined;
-  readonly intakeCancel?: boolean | undefined;
-  readonly omitAccumulated?: boolean | undefined;
-  readonly sshTarget?: string | undefined;
-  readonly verbose?: boolean | undefined;
-  readonly quiet?: boolean | undefined;
-  readonly theme?: string | undefined;
-  readonly port?: number | undefined;
-  readonly hostname?: string | undefined;
-  readonly openBrowser?: boolean | undefined;
-  readonly watch?: boolean | undefined;
-  readonly sourceDir?: string | undefined;
-  readonly archiveV3?: boolean | undefined;
-  readonly timeoutMs?: number | undefined;
-  readonly showAll?: boolean | undefined;
-  readonly wide?: boolean | undefined;
-  readonly flat?: boolean | undefined;
-  readonly sortBy?: string | undefined;
-  readonly strict?: boolean | undefined;
-  readonly readStdin?: boolean | undefined;
-  readonly helpTarget?: CliCommand | undefined;
-  readonly parseError?: string | undefined;
-}
-
-/** Strict single-slip detector (adjacent transposition or single doubled character) to catch typos like `stauts` without rejecting valid English prompts (`books`, `works`, `modes`, `states`, `remove`). */
-function isOneSlip(candidate: string, target: string): boolean {
-  if (candidate === target) return false;
-  if (candidate.length === target.length) {
-    let diffs = 0;
-    let first = -1;
-    for (let i = 0; i < candidate.length; i += 1) {
-      if (candidate[i] !== target[i]) {
-        diffs += 1;
-        if (first < 0) first = i;
-      }
+/**
+ * Attempt to dispatch an unknown `/<name>` slash command to a plugin command registered
+ * on the connected daemon via `plugins.list` + `plugins.invokeCommand`.
+ * Returns `true` if a matching plugin command was found (and invoked), `false` otherwise.
+ */
+export async function tryInvokePluginSlashCommand(input: {
+  readonly client: Pick<GoodVibesClient, 'call'>;
+  readonly cmdName: string;
+  readonly args: string;
+  readonly sessionId?: string | undefined;
+  readonly cwd: string;
+  readonly out: (s: string) => void;
+  readonly errOut: (s: string) => void;
+}): Promise<boolean> {
+  const normalizedTarget = input.cmdName.trim().replace(/^\/+/, '').toLowerCase();
+  if (!normalizedTarget) return false;
+  let registered: ReadonlyArray<{ readonly name: string; readonly pluginId?: string; readonly description?: string }> = [];
+  try {
+    const listRes = await input.client.call<{
+      readonly commands?: ReadonlyArray<{ readonly name: string; readonly pluginId?: string; readonly description?: string }>;
+    }>('plugins.list', {});
+    if (Array.isArray(listRes?.commands)) {
+      registered = listRes.commands;
     }
-    if (diffs === 2 && first >= 0 && first + 1 < candidate.length
-      && candidate[first] === target[first + 1] && candidate[first + 1] === target[first]) {
-      return true;
-    }
+  } catch {
     return false;
   }
-  if (candidate.length === target.length + 1) {
-    for (let i = 0; i < candidate.length - 1; i += 1) {
-      if (candidate[i] === candidate[i + 1] && candidate.slice(0, i) + candidate.slice(i + 1) === target) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
-  run: [
-    'goodvibes run|exec|-p "<prompt>" — Headless non-interactive turn execution',
-    'Flags: --output text|json|stream-json|--json, --omit-accumulated, --timeout <dur>, --max-turns <n>, --max-budget-usd <usd>,',
-    '       --schema <json|file>, --mode <mode>|--autonomy <level>|--just-vibes|--yolo, --answer-permissions[=allow|deny|stdin],',
-    '       --prompt-file <path|->, --continue|-r|--resume <id>|--fork, --driver <id>, --model <id>, --effort <lvl>,',
-    '       --intake-status|--intake-retry|--intake-resume|--intake-cancel,',
-    '       --system-prompt <text>, --allowed-tools <csv>, --disallowed-tools <csv>, -c|--config k=v, --standalone',
-    'Example: goodvibes run "Summarize git status" --output json --max-turns 5',
-  ].join('\n'),
-  fleet: [
-    'goodvibes ps|fleet [list|inspect <id>|stop <id>|clean|wait <id>] — Inspect and manage active agents & harnesses',
-    'Flags: --all (include background services), -w|--wide, --flat, --sort status|label|kind, -q|--quiet, --timeout <dur>, --json',
-    'Example: goodvibes ps --wide',
-  ].join('\n'),
-  doctor: [
-    'goodvibes doctor [explain <tool|cmd>|routing|hooks] [--strict] [--json] — Diagnostics & live policy inspection',
-    'Examples:',
-    '  goodvibes doctor --strict',
-    '  goodvibes doctor explain "rm -rf build"',
-    '  goodvibes doctor routing',
-  ].join('\n'),
-  service: [
-    'goodvibes service <print|status|check|install|start|stop|restart|uninstall> [systemd|launchd]',
-    'Manages the user-level background daemon service.',
-  ].join('\n'),
-  mcp: [
-    'goodvibes mcp [list|serve|import|remove <id>] — Manage MCP servers or expose GoodVibes core tools over MCP stdio',
-    'Example: goodvibes mcp serve --mode plan',
-  ].join('\n'),
-  sessions: [
-    'goodvibes sessions [list|show <id>|export <id> [markdown|json]|resume <id>] [--json]',
-    'Inspect, export (redacted), or resume persisted WAL SQLite sessions.',
-  ].join('\n'),
-  auth: [
-    'goodvibes auth [status|set <KEY> [<VALUE>|--stdin]|delete <KEY>|login github-copilot|poll github-copilot <codeId>]',
-    'Manage encrypted credentials and OAuth device-code sign-in.',
-  ].join('\n'),
-  secrets: [
-    'goodvibes secrets [list|set <KEY> [<VALUE>|--stdin]|delete <KEY>]',
-    'Manage AES-256-GCM encrypted secrets in ~/.goodvibes/v4/secrets.enc.',
-  ].join('\n'),
-  remote: [
-    'goodvibes remote [discover|pair] | goodvibes pair — Pair mobile/remote devices via single-use QR code',
-  ].join('\n'),
-  'support-bundle': [
-    'goodvibes support-bundle [export [path]|inspect <path>|import <path>] — Export or inspect redacted diagnostic bundles',
-  ].join('\n'),
-  plugin: [
-    'goodvibes plugin <bundles|init|validate|sign|verify|trust> — Manage signed SHA-256 capability bundles and plugin trust',
-    '  goodvibes plugin bundles browse <index-url-or-file>',
-    '  goodvibes plugin bundles install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]',
-    '  goodvibes plugin bundles list | uninstall <id>',
-    '  goodvibes plugin init --id <id> [--kind plugin|skill|hook-pack|policy-pack] [--out <dir>]',
-    '  goodvibes plugin validate --manifest <path> | --index <path>',
-    '  goodvibes plugin sign --dir <dir> --key <ed25519.pem>',
-    '  goodvibes plugin verify --dir <dir> --pubkey <ed25519.pub.pem> [--require-code-digests]',
-    '  goodvibes plugin trust <id> <untrusted|limited|trusted> [--dir <pluginDir>]',
-  ].join('\n'),
-};
-
-function formatHostForUrl(host: string): string {
-  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
-}
-
-export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, dataDir?: string): ParsedCliArgs {
-  const args = [...argv];
-  let command: CliCommand = 'tui';
-  let output: ParsedCliArgs['output'] = 'text';
-  let printMode = false;
-  let explicitPrompt: string | undefined;
-  let helpRequested = false;
-  let standalone = false;
-  let agentPane = defaultAgentPane;
-  let driver: DriverId | undefined;
-  let model: string | undefined;
-  let effort: ReasoningEffort | undefined;
-  let mode: PermissionMode | undefined;
-  let autonomy: AutonomyLevel | undefined;
-  let answerPermissions: 'allow' | 'deny' | 'stdin' | undefined;
-  let cwd: string | undefined;
-  let promptFile: string | undefined;
-  let resumeSessionId: string | undefined;
-  let continueLast = false;
-  let forkSession = false;
-  let maxTurns: number | undefined;
-  let maxBudgetUsd: number | undefined;
-  let systemPrompt: string | undefined;
-  let allowedTools: string[] | undefined;
-  let disallowedTools: string[] | undefined;
-  let schema: string | undefined;
-  const configOverrides: Array<{ readonly key: string; readonly value: unknown }> = [];
-  let noColor = false;
-  let noAltScreen = false;
-  let accessible = false;
-  let intakeStatus = false;
-  let intakeRetry = false;
-  let intakeResume = false;
-  let intakeCancel = false;
-  let omitAccumulated = false;
-  let sshTarget: string | undefined;
-  let verbose = false;
-  let quiet = false;
-  let theme: string | undefined;
-  let port: number | undefined;
-  let hostname: string | undefined;
-  let openBrowser = false;
-  let watch = false;
-  let sourceDir: string | undefined;
-  let archiveV3 = false;
-  let timeoutMs: number | undefined;
-  let showAll = false;
-  let wide = false;
-  let flat = false;
-  let sortBy: string | undefined;
-  let strict = false;
-  let readStdin = false;
-  const positional: string[] = [];
-
-  const detectRequestedOutput = (): ParsedCliArgs['output'] => {
-    if (output !== 'text') return output;
-    for (let j = 0; j < args.length; j += 1) {
-      const tok = args[j]!;
-      if (tok === '--') break;
-      if (tok === '--json' || tok === '--output=json' || tok === '-o=json') return 'json';
-      if (tok === '--output=stream-json' || tok === '-o=stream-json') return 'stream-json';
-      if ((tok === '--output' || tok === '-o') && j + 1 < args.length) {
-        const v = args[j + 1]!.toLowerCase();
-        if (v === 'json' || v === 'stream-json') return v;
-      }
-    }
-    return output;
-  };
-  const fail = (msg: string): ParsedCliArgs => ({
-    command,
-    subArgs: [],
-    output: detectRequestedOutput(),
-    standalone,
-    agentPane,
-    parseError: msg,
-  });
-
-  let stopFlags = false;
-  let firstPosAfterDashDash = false;
-  for (let i = 0; i < args.length; i += 1) {
-    const raw = args[i]!;
-    if (stopFlags) {
-      if (positional.length === 0) firstPosAfterDashDash = true;
-      positional.push(raw);
-      continue;
-    }
-    if (raw === '--') {
-      stopFlags = true;
-      continue;
-    }
-    if (raw === '--help' || raw === '-h') {
-      helpRequested = true;
-      continue;
-    }
-    if (raw === '--version' || raw === '-V' || raw === '-v') {
-      return { command: 'version', subArgs: [], output, standalone, agentPane };
-    }
-    if (!raw.startsWith('-')) {
-      positional.push(raw);
-      continue;
-    }
-
-    // Forward plugin-specific flags directly into subArgs (keep global --json, --output, and --cwd handled below)
-    if (
-      (positional[0] === 'plugin' || positional[0] === 'plugins')
-      && raw !== '--json'
-      && !raw.startsWith('--json=')
-      && raw !== '--output'
-      && !raw.startsWith('--output=')
-      && raw !== '-o'
-      && raw !== '--cwd'
-      && !raw.startsWith('--cwd=')
-    ) {
-      positional.push(raw);
-      continue;
-    }
-
-    const eqIdx = raw.indexOf('=');
-    const flag = eqIdx >= 0 ? raw.slice(0, eqIdx) : raw;
-    const inlineVal = eqIdx >= 0 ? raw.slice(eqIdx + 1) : undefined;
-    const assertNoValue = (): void => {
-      if (inlineVal !== undefined) throw new Error(`Flag "${flag}" does not accept a value`);
-    };
-    const takeVal = (): string => {
-      if (inlineVal !== undefined) {
-        if (inlineVal.length === 0) throw new Error(`Flag "${flag}" requires a non-empty value`);
-        return inlineVal;
-      }
-      const next = args[++i];
-      if (next === undefined || next.length === 0) throw new Error(`Flag "${flag}" requires a value`);
-      return next;
-    };
-
-    try {
-      switch (flag) {
-        case '--standalone': assertNoValue(); standalone = true; break;
-        case '--agent': assertNoValue(); agentPane = true; break;
-        case '--continue': assertNoValue(); continueLast = true; break;
-        case '--fork': assertNoValue(); forkSession = true; break;
-        case '--just-vibes': assertNoValue(); mode = 'just-vibes'; break;
-        case '--yolo': assertNoValue(); mode = 'yolo'; break;
-        case '--json': assertNoValue(); output = 'json'; break;
-        case '--print': assertNoValue(); printMode = true; break;
-        case '--no-color': assertNoValue(); noColor = true; break;
-        case '--no-alt-screen':
-        case '--inline':
-          assertNoValue();
-          noAltScreen = true;
-          break;
-        case '--accessible':
-          assertNoValue();
-          accessible = true;
-          noAltScreen = true;
-          noColor = true;
-          break;
-        case '--intake-status':
-          assertNoValue();
-          intakeStatus = true;
-          break;
-        case '--intake-retry':
-          assertNoValue();
-          intakeRetry = true;
-          break;
-        case '--intake-resume':
-          assertNoValue();
-          intakeResume = true;
-          break;
-        case '--intake-cancel':
-          assertNoValue();
-          intakeCancel = true;
-          break;
-        case '--omit-accumulated':
-          assertNoValue();
-          omitAccumulated = true;
-          break;
-        case '--ssh': {
-          const rawSsh = takeVal();
-          parseSshTarget(rawSsh);
-          sshTarget = rawSsh;
-          break;
-        }
-        case '--verbose': assertNoValue(); verbose = true; break;
-        case '--all':
-        case '-a':
-          assertNoValue();
-          showAll = true;
-          break;
-        case '--watch': assertNoValue(); watch = true; break;
-        case '--open': assertNoValue(); openBrowser = true; break;
-        case '--hostname':
-        case '--host': {
-          const h = takeVal().trim();
-          if (!h || /[\s/?#@\\\x00-\x1f\x7f]/.test(h)) {
-            return fail(`Invalid --hostname "${h}" (must be a valid hostname or IP address)`);
-          }
-          try {
-            const probe = new URL(`http://${formatHostForUrl(h)}:4878`);
-            if (
-              !probe.hostname
-              || probe.port !== '4878'
-              || probe.pathname !== '/'
-              || probe.username
-              || probe.password
-              || probe.search
-              || probe.hash
-            ) {
-              return fail(`Invalid --hostname "${h}" (must be a valid hostname or IP address)`);
-            }
-          } catch {
-            return fail(`Invalid --hostname "${h}" (must be a valid hostname or IP address)`);
-          }
-          hostname = h;
-          break;
-        }
-        case '--wide':
-        case '-w':
-          assertNoValue();
-          wide = true;
-          break;
-        case '--flat': assertNoValue(); flat = true; break;
-        case '--strict': assertNoValue(); strict = true; break;
-        case '--stdin': assertNoValue(); readStdin = true; break;
-        case '--sort': {
-          const s = takeVal().toLowerCase();
-          if (s !== 'status' && s !== 'label' && s !== 'kind') {
-            return fail(`Invalid --sort "${s}" (expected status, label, or kind)`);
-          }
-          sortBy = s;
-          break;
-        }
-        case '--quiet':
-        case '-q':
-          assertNoValue();
-          quiet = true;
-          break;
-        case '--prompt':
-        case '-p': {
-          explicitPrompt = takeVal();
-          printMode = true;
-          break;
-        }
-        case '--output':
-        case '-o': {
-          const v = takeVal();
-          if (v !== 'text' && v !== 'json' && v !== 'stream-json') {
-            return fail(`Invalid --output "${v}" (expected text, json, or stream-json)`);
-          }
-          output = v;
-          break;
-        }
-        case '--driver': {
-          const v = takeVal() as DriverId;
-          if (!DRIVER_IDS.includes(v)) return fail(`Invalid --driver "${v}" (expected ${DRIVER_IDS.join(', ')})`);
-          driver = v;
-          break;
-        }
-        case '--model':
-        case '-m':
-          model = takeVal();
-          break;
-        case '--effort': {
-          const v = takeVal() as ReasoningEffort;
-          if (!REASONING_EFFORTS.includes(v)) return fail(`Invalid --effort "${v}" (expected ${REASONING_EFFORTS.join(', ')})`);
-          effort = v;
-          break;
-        }
-        case '--mode': {
-          const v = takeVal() as PermissionMode;
-          if (!PERMISSION_MODES.includes(v)) return fail(`Invalid --mode "${v}" (expected ${PERMISSION_MODES.join(', ')})`);
-          mode = v;
-          break;
-        }
-        case '--autonomy': {
-          const rawVal = takeVal();
-          const parsedLvl = parseAutonomyLevel(rawVal);
-          if (!parsedLvl) return fail(`Invalid --autonomy "${rawVal}" (expected ${AUTONOMY_LEVELS.join(', ')})`);
-          autonomy = parsedLvl;
-          break;
-        }
-        case '--answer-permissions': {
-          if (inlineVal !== undefined) {
-            if (inlineVal !== 'allow' && inlineVal !== 'deny' && inlineVal !== 'stdin') {
-              return fail(`Invalid --answer-permissions "${inlineVal}" (expected allow, deny, or stdin)`);
-            }
-            answerPermissions = inlineVal;
-          } else {
-            const peek = args[i + 1];
-            if (peek === 'allow' || peek === 'deny' || peek === 'stdin') {
-              answerPermissions = peek;
-              i += 1;
-            } else {
-              // Bare `--answer-permissions` enables interactive stdin NDJSON approval protocol in stream-json
-              answerPermissions = 'stdin';
-            }
-          }
-          break;
-        }
-        case '--cwd':
-        case '--working-dir':
-        case '--cd':
-        case '-C':
-          cwd = takeVal();
-          break;
-        case '--prompt-file':
-          promptFile = takeVal();
-          break;
-        case '--resume':
-        case '-r':
-        case '--session':
-        case '-s':
-          resumeSessionId = takeVal();
-          break;
-        case '--max-turns': {
-          const rawTurns = takeVal();
-          if (!/^\d+$/.test(rawTurns)) return fail(`Invalid --max-turns "${rawTurns}" (expected integer 1..500)`);
-          const n = Number.parseInt(rawTurns, 10);
-          if (n < 1 || n > 500) return fail('Invalid --max-turns (expected integer 1..500)');
-          maxTurns = n;
-          break;
-        }
-        case '--max-budget-usd': {
-          const rawBudget = takeVal().trim();
-          if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(rawBudget)) {
-            return fail(`Invalid --max-budget-usd "${rawBudget}" (expected positive USD number)`);
-          }
-          const num = Number.parseFloat(rawBudget);
-          if (!Number.isFinite(num) || num <= 0) return fail(`Invalid --max-budget-usd "${rawBudget}" (expected positive USD number)`);
-          maxBudgetUsd = num;
-          break;
-        }
-        case '--system-prompt':
-          systemPrompt = takeVal();
-          break;
-        case '--allowed-tools':
-          allowedTools = takeVal().split(',').map((s) => s.trim()).filter(Boolean);
-          break;
-        case '--disallowed-tools':
-          disallowedTools = takeVal().split(',').map((s) => s.trim()).filter(Boolean);
-          break;
-        case '--schema':
-          schema = takeVal();
-          break;
-        case '--config':
-        case '-c': {
-          const kv = takeVal();
-          const eq = kv.indexOf('=');
-          if (eq <= 0) return fail(`Invalid --config "${kv}" (expected key=value)`);
-          const key = kv.slice(0, eq).trim();
-          if (!key) return fail(`Invalid --config "${kv}" (expected non-empty key=value)`);
-          const rawVal = kv.slice(eq + 1);
-          let val: unknown = rawVal;
-          try { val = JSON.parse(rawVal); } catch { /* plain string */ }
-          configOverrides.push({ key, value: val });
-          break;
-        }
-        case '--theme': {
-          const val = takeVal().toLowerCase();
-          const allowedIds = ['system', 'auto', ...getAllTuiThemes(dataDir ?? resolveGoodVibesV4Home()).map((t) => t.id)];
-          if (!allowedIds.includes(val)) {
-            return fail(`Invalid --theme "${val}" (expected one of: ${allowedIds.join(', ')})`);
-          }
-          theme = val;
-          break;
-        }
-        case '--port': {
-          const rawPort = takeVal();
-          if (!/^\d+$/.test(rawPort)) return fail(`Invalid --port "${rawPort}" (expected integer 0..65535)`);
-          const p = Number.parseInt(rawPort, 10);
-          if (p < 0 || p > 65535) return fail('Invalid --port (expected 0..65535)');
-          port = p;
-          break;
-        }
-        case '--source':
-          sourceDir = takeVal();
-          break;
-        case '--archive-v3':
-          archiveV3 = true;
-          break;
-        case '--timeout':
-          timeoutMs = parseDurationMs(takeVal());
-          break;
-        default:
-          return fail(`Unknown option: "${flag}" (run \`goodvibes --help\` for supported flags)`);
-      }
-    } catch (err) {
-      return fail(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  const firstPos = positional[0];
-  if (printMode) {
-    command = 'run';
-    if (!firstPosAfterDashDash && (firstPos === 'run' || firstPos === 'exec')) {
-      positional.shift();
-    }
-  } else if (!firstPosAfterDashDash && firstPos && Object.hasOwn(SUBCOMMAND_ALIASES, firstPos)) {
-    command = SUBCOMMAND_ALIASES[firstPos]!;
-    positional.shift();
-  } else if (
-    !firstPosAfterDashDash
-    && !helpRequested
-    && positional.length === 1
-    && firstPos
-    && firstPos.length >= 4
-    && /^[a-z][a-z0-9-]+$/i.test(firstPos)
-  ) {
-    const candidate = firstPos.toLowerCase();
-    let best: { cmd: string; dist: number } | null = null;
-    for (const alias of Object.keys(SUBCOMMAND_ALIASES)) {
-      if (alias.length < 4) continue;
-      if (isOneSlip(candidate, alias)) {
-        best = { cmd: alias, dist: 1 };
-        break;
-      }
-    }
-    if (best) {
-      return fail(`Unknown command "${firstPos}". Did you mean "${best.cmd}"? (Pass \`-- "${firstPos}"\` to send as a prompt.)`);
-    }
-  }
-
-  if (helpRequested) {
-    return {
-      command: 'help',
-      helpTarget: command !== 'tui' && command !== 'help' ? command : undefined,
-      subArgs: positional,
-      output,
-      standalone,
-      agentPane,
-    };
-  }
-
-  const intakeFlagsUsed = [
-    intakeStatus ? '--intake-status' : null,
-    intakeRetry ? '--intake-retry' : null,
-    intakeResume ? '--intake-resume' : null,
-    intakeCancel ? '--intake-cancel' : null,
-  ].filter((x): x is string => x !== null);
-  if (intakeFlagsUsed.length > 1) {
-    return fail(`Cannot combine intake recovery flags: ${intakeFlagsUsed.join(', ')}`);
-  }
-  if (intakeFlagsUsed.length === 1 && command === 'tui') {
-    command = 'run';
-  }
-
-  // Strict flag conflict validation (all exit code 2)
-  if (autonomy !== undefined && mode !== undefined) {
-    return fail('Cannot combine --autonomy with --mode, --just-vibes, or --yolo');
-  }
-  if (continueLast && resumeSessionId) {
-    return fail('Cannot combine --continue with --resume/--session');
-  }
-  const combinedPosPrompt = positional.length > 0 ? positional.join(' ') : undefined;
-  const resolvedPrompt = explicitPrompt ?? combinedPosPrompt;
-  if (intakeFlagsUsed.length === 1 && (resolvedPrompt !== undefined || promptFile !== undefined)) {
-    return fail(`Cannot combine ${intakeFlagsUsed[0]!} with a replacement prompt or --prompt-file`);
-  }
-  if (command === 'run' && explicitPrompt !== undefined && combinedPosPrompt !== undefined) {
-    return fail('Cannot combine -p/--prompt with a positional prompt');
-  }
-  if (command === 'run' && promptFile !== undefined && resolvedPrompt !== undefined) {
-    return fail('Cannot combine --prompt-file with an inline or positional prompt');
-  }
-  if (answerPermissions === 'stdin' && output !== 'stream-json') {
-    return fail('Bare --answer-permissions (stdin protocol) requires --output stream-json');
-  }
-  if (promptFile === '-' && answerPermissions === 'stdin') {
-    return fail('Cannot combine --prompt-file - with bare --answer-permissions (both read stdin)');
-  }
-  if (sshTarget && command !== 'tui') {
-    return fail('--ssh is only valid for interactive TUI sessions');
-  }
-  if (command !== 'run') {
-    const runOnlyUsed = [
-      maxTurns !== undefined ? '--max-turns' : null,
-      maxBudgetUsd !== undefined ? '--max-budget-usd' : null,
-      schema !== undefined ? '--schema' : null,
-      promptFile !== undefined ? '--prompt-file' : null,
-      answerPermissions !== undefined ? '--answer-permissions' : null,
-      allowedTools !== undefined ? '--allowed-tools' : null,
-      disallowedTools !== undefined ? '--disallowed-tools' : null,
-      omitAccumulated ? '--omit-accumulated' : null,
-      ...intakeFlagsUsed,
-    ].filter((x): x is string => x !== null);
-    if (runOnlyUsed.length > 0) {
-      return fail(`Flag(s) ${runOnlyUsed.join(', ')} are only valid with \`goodvibes run\` (or \`-p\` / \`--print\`)`);
-    }
-  }
-
-  return {
-    command,
-    prompt: resolvedPrompt,
-    subArgs: positional,
-    output,
-    standalone,
-    agentPane,
-    driver,
-    model,
-    effort,
-    mode,
-    ...(autonomy ? { autonomy } : {}),
-    answerPermissions,
-    cwd,
-    promptFile,
-    resumeSessionId,
-    continueLast,
-    forkSession,
-    maxTurns,
-    maxBudgetUsd,
-    systemPrompt,
-    allowedTools,
-    disallowedTools,
-    schema,
-    ...(configOverrides.length > 0 ? { configOverrides } : {}),
-    noColor,
-    noAltScreen,
-    accessible,
-    intakeStatus,
-    intakeRetry,
-    intakeResume,
-    intakeCancel,
-    omitAccumulated,
-    sshTarget,
-    verbose,
-    quiet,
-    theme,
-    port,
-    hostname,
-    openBrowser,
-    watch,
-    sourceDir,
-    ...(archiveV3 ? { archiveV3: true } : {}),
-    timeoutMs,
-    showAll,
-    wide,
-    flat,
-    sortBy,
-    strict,
-    readStdin,
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Daemon Discovery & Connection
-// ---------------------------------------------------------------------------
-
-interface DiscoveryFile {
-  readonly pid?: number | undefined;
-  readonly url?: string | undefined;
-  readonly wsUrl: string;
-  readonly token: string;
-}
-
-async function readLiveDiscovery(dataDir: string): Promise<DiscoveryFile | null> {
-  const path = join(dataDir, 'daemon.json');
-  if (!existsSync(path)) return null;
+  const match = registered.find((c) => c.name.trim().replace(/^\/+/, '').toLowerCase() === normalizedTarget);
+  if (!match) return false;
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<DiscoveryFile>;
-    if (!parsed.wsUrl || !parsed.token) return null;
-    const healthUrl = parsed.url
-      ? `${parsed.url.replace(/\/$/, '')}/health`
-      : parsed.wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '/health');
-    const resp = await fetch(healthUrl, { signal: AbortSignal.timeout(1_500) });
-    if (resp.ok) return { pid: parsed.pid, url: parsed.url, wsUrl: parsed.wsUrl, token: parsed.token };
-  } catch {
-    // Stale discovery file from dead daemon
-  }
-  return null;
-}
-
-function generateShellCompletion(shell: string): string {
-  const cmds = Object.keys(SUBCOMMAND_ALIASES).join(' ');
-  const flags = '--output --json --omit-accumulated --standalone --driver --model --effort --mode --autonomy --just-vibes --yolo --prompt --prompt-file --continue --resume --fork --max-turns --max-budget-usd --system-prompt --allowed-tools --disallowed-tools --schema --intake-status --intake-retry --intake-resume --intake-cancel --ssh --accessible --timeout --theme --no-color --no-alt-screen --inline --port --hostname --open --watch --wide --flat --sort --strict --stdin --all --quiet --verbose --help --version';
-  if (shell === 'zsh') {
-    return `#compdef goodvibes\n_goodvibes() {\n  local -a subcmds=(${cmds})\n  local -a opts=(${flags})\n  _arguments "1:command:(\${subcmds})" "*:arg:(\${opts})"\n}\ncompdef _goodvibes goodvibes\n`;
-  }
-  if (shell === 'fish') {
-    return [
-      ...Object.keys(SUBCOMMAND_ALIASES).map((c) => `complete -c goodvibes -n "__fish_use_subcommand" -a "${c}"`),
-      'complete -c goodvibes -n "__fish_seen_subcommand_from service" -a "print status check install start stop restart uninstall"',
-      'complete -c goodvibes -n "__fish_seen_subcommand_from ps fleet" -a "list inspect stop clean wait"',
-      'complete -c goodvibes -n "__fish_seen_subcommand_from mcp" -a "list serve import remove"',
-      'complete -c goodvibes -n "__fish_seen_subcommand_from remote" -a "discover pair"',
-    ].join('\n') + '\n';
-  }
-  return `_goodvibes_completions() {\n  local cur="\${COMP_WORDS[COMP_CWORD]}"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=($(compgen -W "${cmds} ${flags}" -- "$cur"))\n  else\n    COMPREPLY=($(compgen -W "${flags} list show export create print status check install start stop restart uninstall serve import remove discover pair inspect clean wait" -- "$cur"))\n  fi\n}\ncomplete -F _goodvibes_completions goodvibes\n`;
-}
-
-export interface PersistedPolicyState {
-  readonly savedMode: PermissionMode;
-  readonly neverRunPatterns: Array<{ readonly id: string; readonly pattern: string; readonly label: string }>;
-  readonly rules: ReturnType<EventSink['listPermissionRules']>;
-}
-
-const VALID_RULE_SCOPES: ReadonlySet<string> = new Set(['once', 'session', 'workspace', 'always']);
-
-export function validatePolicyLists(
-  rawNeverRun: unknown,
-  rawRules: unknown,
-  idPrefix = 'nr_persisted',
-): {
-  readonly neverRunPatterns: Array<{ readonly id: string; readonly pattern: string; readonly label: string }>;
-  readonly rules: ReturnType<EventSink['listPermissionRules']>;
-} {
-  if (!Array.isArray(rawNeverRun)) {
-    throw new Error('Malformed permissions.neverRun setting');
-  }
-  const neverRunPatterns: Array<{ readonly id: string; readonly pattern: string; readonly label: string }> = [];
-  for (const item of rawNeverRun) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      throw new Error('Malformed permissions.neverRun entry');
-    }
-    const rec = item as Record<string, unknown>;
-    if (typeof rec['pattern'] !== 'string' || rec['pattern'].trim().length === 0) {
-      throw new Error('Malformed permissions.neverRun pattern');
-    }
-    if (rec['id'] !== undefined && typeof rec['id'] !== 'string') {
-      throw new Error('Malformed permissions.neverRun id');
-    }
-    if (rec['label'] !== undefined && typeof rec['label'] !== 'string') {
-      throw new Error('Malformed permissions.neverRun label');
-    }
-    const id = typeof rec['id'] === 'string' && rec['id'].trim().length > 0
-      ? rec['id']
-      : `${idPrefix}_${neverRunPatterns.length}`;
-    const label = typeof rec['label'] === 'string' && rec['label'].trim().length > 0
-      ? rec['label']
-      : `owner never-run rule "${rec['pattern']}"`;
-    neverRunPatterns.push({ id, pattern: rec['pattern'], label });
-  }
-
-  if (!Array.isArray(rawRules)) {
-    throw new Error('Malformed permission rules list');
-  }
-  const rules: ReturnType<EventSink['listPermissionRules']> = [];
-  for (const item of rawRules) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      throw new Error('Malformed permission rule entry');
-    }
-    const rec = item as Record<string, unknown>;
-    if (
-      typeof rec['toolName'] !== 'string'
-      || rec['toolName'].trim().length === 0
-      || (rec['action'] !== 'allow' && rec['action'] !== 'deny')
-      || typeof rec['scope'] !== 'string'
-      || !VALID_RULE_SCOPES.has(rec['scope'])
-    ) {
-      throw new Error('Malformed permission rule');
-    }
-    rules.push(item as ReturnType<EventSink['listPermissionRules']>[number]);
-  }
-
-  return { neverRunPatterns, rules };
-}
-
-/**
- * Load persisted `permissions.mode`, `permissions.neverRun`, and `permission_rules` from
- * `join(dataDir, 'goodvibes.db')` via `EventSink`, closing the handle promptly in `finally`.
- * Throws if `goodvibes.db` exists but cannot be opened/parsed or contains malformed policy entries
- * so security-sensitive callers (`goodvibes mcp serve`) can fail closed.
- */
-export function loadPersistedPolicyState(dataDir: string): PersistedPolicyState {
-  const dbPath = join(dataDir, 'goodvibes.db');
-  let savedMode: PermissionMode = 'jev-decides';
-  if (!existsSync(dbPath)) {
-    return { savedMode, neverRunPatterns: [], rules: [] };
-  }
-  const sink = new EventSink(dbPath);
-  try {
-    const rawMode = sink.getSetting<unknown>('permissions.mode', 'jev-decides');
-    if (typeof rawMode === 'string' && (PERMISSION_MODES as readonly string[]).includes(rawMode)) {
-      savedMode = rawMode as PermissionMode;
-    }
-
-    const rawNever = sink.getSetting<unknown>('permissions.neverRun', []);
-    const rawRules = sink.listPermissionRules();
-    const { neverRunPatterns, rules } = validatePolicyLists(rawNever, rawRules, 'nr_persisted');
-
-    return { savedMode, neverRunPatterns, rules };
-  } finally {
-    sink.close();
-  }
-}
-
-export function extractTargetPathsFromParams(params: Readonly<Record<string, unknown>>): string[] {
-  const targetPaths: string[] = [];
-  for (const k of ['path', 'dir', 'cwd']) {
-    const v = params[k];
-    if (typeof v === 'string' && v.trim()) targetPaths.push(v);
-  }
-  return targetPaths;
-}
-
-export function extractCommandFromParams(params: Readonly<Record<string, unknown>>): string | undefined {
-  if (typeof params['command'] === 'string' && params['command'].trim()) {
-    return params['command'];
-  }
-  const rawArgv = params['argv'];
-  if (Array.isArray(rawArgv)) {
-    const parts = rawArgv.filter((el): el is string => typeof el === 'string' && el.trim().length > 0);
-    if (parts.length > 0) return parts.join(' ');
-  }
-  return undefined;
-}
-
-export function createSshToolAuthorizer(opts: {
-  readonly evaluateSshPolicy: (req: PolicyRequest) => Promise<PolicyDecision>;
-  readonly getSessionId: () => string;
-  readonly getMode: () => PermissionMode;
-  readonly workspaceRoot: string;
-  readonly destination: string;
-}): (tool: string, params: Record<string, unknown>) => Promise<{ readonly allowed: boolean; readonly reason?: string }> {
-  return async (tool, params) => {
-    const risk: RiskClass =
-      tool === 'read' || tool === 'find' || tool === 'grep'
-        ? 'read'
-        : tool === 'write' || tool === 'edit' || tool === 'multi_edit'
-          ? 'write'
-          : 'exec';
-    const targetPaths = extractTargetPathsFromParams(params);
-    const cmd = extractCommandFromParams(params);
-    const curMode = opts.getMode();
-    const dec = await opts.evaluateSshPolicy({
-      sessionId: opts.getSessionId(),
-      toolName: `ssh.${tool}`,
-      riskClass: risk,
-      summary: `SSH remote ${tool} on ${opts.destination}`,
-      workspaceRoot: opts.workspaceRoot,
-      mode: curMode,
-      rawInput: params,
-      ...(targetPaths.length > 0 ? { targetPaths } : {}),
-      ...(cmd ? { command: cmd } : {}),
+    const res = await input.client.call<{
+      readonly output?: readonly string[];
+      readonly result?: unknown;
+    }>('plugins.invokeCommand', {
+      name: match.name,
+      ...(input.args ? { args: input.args } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      workspaceRoot: input.cwd,
     });
-    if (dec.action === 'allow') return { allowed: true };
-    if (dec.action === 'deny') return { allowed: false, reason: dec.reason };
-    // `ask` decision: refuse in read-only `plan` mode; daemon-gated agent tools already
-    // ran PolicyGate + owner approval via SessionEngine.gateToolAction before tool.execute(),
-    // and direct `!cmd` shell calls explicitly evaluate `evaluateSshPolicy` + `confirmDirectSshExec`
-    // per-call before invoking `sshClient.invokeTool`.
-    if (curMode === 'plan' && risk !== 'read') {
-      return { allowed: false, reason: 'Blocked in read-only plan mode' };
+    const lines = Array.isArray(res?.output)
+      ? res.output.map((line) => sanitizeDisplayText(String(line)))
+      : [];
+    if (lines.length > 0) {
+      input.out(`${lines.join('\n')}\n`);
+    } else if (res?.result !== undefined) {
+      const formatted = typeof res.result === 'string'
+        ? sanitizeDisplayText(res.result)
+        : sanitizeDisplayText(JSON.stringify(res.result, null, 2));
+      input.out(`${formatted}\n`);
     }
-    return { allowed: true };
-  };
-}
-
-/**
- * Live fail-closed SSH policy evaluator.
- * Fetches current `permissions.neverRun.list` and `permissions.rules.list` from the daemon on every evaluation
- * so mid-session `/permissions never-run add` and `/rules add deny` take effect immediately, and fails closed
- * if the daemon RPC fails or returns malformed policy state.
- */
-export function createLiveSshPolicyEvaluator(
-  client: Pick<GoodVibesClient, 'call'>,
-): (req: PolicyRequest) => Promise<PolicyDecision> {
-  const failClosed = (): PolicyDecision => ({
-    action: 'deny',
-    reason: 'Failed to refresh SSH policy state',
-    decidedBy: 'rule',
-  });
-
-  return async (req: PolicyRequest): Promise<PolicyDecision> => {
-    let neverRunRes: { patterns?: unknown } | null;
-    let rulesRes: { rules?: unknown } | null;
-    try {
-      [neverRunRes, rulesRes] = await Promise.all([
-        client.call<{ patterns?: unknown }>('permissions.neverRun.list', {}),
-        client.call<{ rules?: unknown }>('permissions.rules.list', {}),
-      ]);
-    } catch {
-      return failClosed();
-    }
-    if (!neverRunRes || !rulesRes) {
-      return failClosed();
-    }
-
-    let loadedNeverRun: Array<{ readonly id: string; readonly pattern: string; readonly label: string }>;
-    let loadedRules: ReturnType<EventSink['listPermissionRules']>;
-    try {
-      const validated = validatePolicyLists(neverRunRes.patterns, rulesRes.rules, 'nr_live');
-      loadedNeverRun = validated.neverRunPatterns;
-      loadedRules = validated.rules;
-    } catch {
-      return failClosed();
-    }
-
-    try {
-      const liveGate = new PolicyGate({
-        neverRunPatterns: loadedNeverRun,
-        ruleStore: { load: () => loadedRules, save: () => {} },
-      });
-      const dec = await liveGate.evaluate(req);
-      if (dec.action === 'deny') {
-        return dec;
-      }
-      if (req.toolName.startsWith('ssh.')) {
-        const baseTool = req.toolName.slice(4);
-        const baseDec = await liveGate.evaluate({
-          ...req,
-          toolName: baseTool === 'find' ? 'glob' : baseTool,
-        });
-        if (baseDec.action === 'deny') {
-          return baseDec;
-        }
-      }
-      return dec;
-    } catch {
-      return failClosed();
-    }
-  };
+  } catch (err) {
+    input.errOut(`Plugin command "/${sanitizeDisplayText(match.name)}" failed: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`);
+  }
+  return true;
 }
 
 export interface CliRunOptions {
@@ -1441,20 +458,6 @@ export interface CliRunOptions {
   readonly sshSpawnImpl?: ((argv: readonly string[]) => ContainedProcessHandle) | undefined;
 }
 
-function emitUsageError(
-  message: string,
-  output: 'text' | 'json' | 'stream-json',
-  out: (s: string) => void,
-  errOut: (s: string) => void,
-): number {
-  if (output === 'json' || output === 'stream-json') {
-    out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'usage_error', error: message })}\n`);
-  } else {
-    errOut(`Error: ${sanitizeDisplayText(message)}\n`);
-  }
-  return 2;
-}
-
 /**
  * Unified GoodVibes v4 CLI entry point (`goodvibes` + `goodvibes-agent` alias).
  */
@@ -1468,6 +471,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     return emitUsageError(parsed.parseError, parsed.output, out, errOut);
   }
 
+  try {
   const cwd = resolve(parsed.cwd ?? options.cwd ?? process.cwd());
 
   if (parsed.command === 'version') {
@@ -1496,6 +500,29 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       output: parsed.output,
       out,
       errOut,
+      ...(options.standaloneDaemonOptions?.managedPolicy !== undefined
+        ? { managedPolicy: options.standaloneDaemonOptions.managedPolicy }
+        : {}),
+      ...(options.standaloneDaemonOptions?.managedPolicyPath !== undefined
+        ? { managedPolicyPath: options.standaloneDaemonOptions.managedPolicyPath }
+        : {}),
+      callDaemonRpc: <T>(method: string, params: Record<string, unknown>) =>
+        invokeOneShotDaemonRpc<T>({
+          method,
+          params,
+          standalone: parsed.standalone,
+          dataDir,
+          standaloneDaemonOptions: options.standaloneDaemonOptions,
+        }),
+      withDaemonRpc: <T>(fn: (callRpc: <R>(method: string, params: Record<string, unknown>) => Promise<R>) => Promise<T>) =>
+        withDaemonRpcSession<T>(
+          {
+            standalone: parsed.standalone,
+            dataDir,
+            standaloneDaemonOptions: options.standaloneDaemonOptions,
+          },
+          fn,
+        ),
     });
   }
 
@@ -1528,144 +555,48 @@ export async function runCli(options: CliRunOptions): Promise<number> {
   }
 
   if (parsed.command === 'mcp' && parsed.subArgs[0] === 'serve') {
-    // Protect MCP JSON-RPC stdout framing by diverting stray console logs to stderr
-    const origLog = console.log;
-    const origInfo = console.info;
-    const origDebug = console.debug;
-    console.log = (...a: unknown[]) => console.error(...a);
-    console.info = (...a: unknown[]) => console.error(...a);
-    console.debug = (...a: unknown[]) => console.error(...a);
-    try {
-      const tools = new ToolRegistry();
-      tools.registerAll(createBuiltinCoreTools());
-      const mcpExposure = new ExposureTracker();
-      const mcpTaintLedger = new UntrustedContentLedger();
-      const mcpMode: PermissionMode = parsed.mode ?? (parsed.autonomy ? autonomyLevelToPermissionMode(parsed.autonomy) : 'ask');
-      const validRiskClasses = new Set<RiskClass>(['read', 'write', 'exec', 'network', 'admin']);
-      const mcpServer = new McpStdioServer({
-        tools,
-        workspaceRoot: cwd,
-        exposure: mcpExposure,
-        taintLedger: mcpTaintLedger,
-        writeLine: (line) => out(`${line}\n`),
-        policyCheck: async (req) => {
-          let persisted: PersistedPolicyState;
-          let policy: PolicyGate;
-          try {
-            persisted = loadPersistedPolicyState(dataDir);
-            policy = new PolicyGate({
-              exposure: mcpExposure,
-              taintLedger: mcpTaintLedger,
-              neverRunPatterns: persisted.neverRunPatterns,
-              ruleStore: {
-                load: () => persisted.rules,
-                save: () => {},
-                revoke: () => false,
-              },
-            });
-          } catch {
-            return { allowed: false, reason: 'Failed to load persisted policy state' };
-          }
-          const riskClass: RiskClass = validRiskClasses.has(req.riskClass as RiskClass)
-            ? (req.riskClass as RiskClass)
-            : 'admin';
-          const argsRec = req.args && typeof req.args === 'object' && !Array.isArray(req.args)
-            ? (req.args as Record<string, unknown>)
-            : {};
-          const cmd = extractCommandFromParams(argsRec);
-          const targetPaths = extractTargetPathsFromParams(argsRec);
-          const sid = req.sessionId ?? 'mcp-stdio';
-          const dec = await policy.evaluate({
-            sessionId: sid,
-            toolName: req.toolName,
-            riskClass,
-            summary: `MCP ${req.toolName}`,
-            workspaceRoot: cwd,
-            mode: mcpMode,
-            rawInput: argsRec,
-            ...(cmd ? { command: cmd } : {}),
-            ...(targetPaths.length > 0 ? { targetPaths } : {}),
-          });
-          if (dec.action === 'allow' && riskClass === 'network') {
-            policy.exposure.record(sid, 'mcp', req.toolName);
-          }
-          return { allowed: dec.action === 'allow', reason: dec.reason };
-        },
-      });
-      if (options.stdinText !== undefined) {
-        for (const line of options.stdinText.split('\n')) {
-          if (line.trim()) await mcpServer.handleLine(line);
+    return handleMcpServeCommand({
+      parsed,
+      cwd,
+      dataDir,
+      stdin: options.stdin,
+      stdinText: options.stdinText,
+      out,
+    });
+  }
+
+  // Offline `goodvibes mcp repin <serverName>` updates mcp-tool-pins.json directly without starting an embedded daemon
+  if (
+    parsed.command === 'mcp'
+    && parsed.subArgs[0] === 'repin'
+    && !parsed.standalone
+    && !options.standaloneDaemonOptions
+  ) {
+    const live = await readLiveDiscovery(dataDir);
+    if (!live) {
+      try {
+        return await handleMcpRepinCommand({
+          serverName: parsed.subArgs[1],
+          dataDir,
+          output: parsed.output,
+          client: null,
+          out,
+          errOut,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (parsed.output === 'json' || parsed.output === 'stream-json') {
+          out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'error', error: msg })}\n`);
+        } else {
+          errOut(`Error: ${stripAllAnsi(msg)}\n`);
         }
-        return 0;
+        return 1;
       }
-      const inflightLines = new Set<Promise<void>>();
-      await new Promise<void>((resolveMcp) => {
-        const rl = createInterface({ input: options.stdin ?? process.stdin });
-        const onSig = (): void => { rl.close(); };
-        process.on('SIGINT', onSig);
-        process.on('SIGTERM', onSig);
-        rl.on('line', (line) => {
-          // Dispatch concurrently so `notifications/cancelled` aborts in-flight `tools/call` immediately
-          const p = mcpServer.handleLine(line).catch(() => {}).finally(() => {
-            inflightLines.delete(p);
-          });
-          inflightLines.add(p);
-        });
-        rl.on('close', () => {
-          process.off('SIGINT', onSig);
-          process.off('SIGTERM', onSig);
-          void Promise.allSettled([...inflightLines]).finally(resolveMcp);
-        });
-      });
-      return 0;
-    } finally {
-      console.log = origLog;
-      console.info = origInfo;
-      console.debug = origDebug;
-      stopAllBackgroundProcesses();
     }
   }
 
   if (parsed.command === 'help') {
-    const requestedTarget = parsed.helpTarget ?? (parsed.subArgs[0] ? SUBCOMMAND_ALIASES[parsed.subArgs[0].toLowerCase()] : undefined);
-    if (requestedTarget) {
-      const detail = COMMAND_HELP_DOCS[requestedTarget];
-      if (detail) {
-        out(`${detail}\n`);
-      } else {
-        out(`GoodVibes v4 — \`goodvibes ${requestedTarget}\`\nRun \`goodvibes --help\` for full command overview and exit codes.\n`);
-      }
-      return 0;
-    }
-    out(
-      [
-        `GoodVibes v4 (${CLI_VERSION}) — Unified Terminal Coding & Autonomy CLI`,
-        '',
-        'Usage:',
-        '  goodvibes [tui] ["<prompt>"] [--agent] [--standalone] [--driver <id>] [--model <id>] [--autonomy <level>] [--theme <name>] [--no-color]',
-        '  goodvibes run|exec|-p|--prompt|--print "<prompt>" [--output text|json|stream-json|--json] [--timeout 30s] [--max-turns 20]',
-        '                     [--max-budget-usd <num>] [--system-prompt <text>] [--allowed-tools <csv>] [--disallowed-tools <csv>]',
-        '                     [--schema <json|file>] [--mode <mode>|--autonomy <level>|--just-vibes|--yolo] [--answer-permissions[=allow|deny|stdin]]',
-        '                     [--prompt-file <path|->] [--continue|-r|--resume <id>|--fork] [-c|--config k=v] [--standalone]',
-        '  goodvibes daemon|serve [--port 4878]       Start local GoodVibes v4 daemon',
-        '  goodvibes web [--port 4878]                Start daemon serving WebUI',
-        '  goodvibes acp                              Run GoodVibes as an ACP stdio host for IDEs',
-        '  goodvibes mcp [list|serve|import|remove]   Manage MCP servers or run GoodVibes as an MCP stdio server',
-        '  goodvibes setup | auth | doctor [explain|routing|hooks] [--strict] | status',
-        '  goodvibes service <print|status|check|install|start|stop|restart|uninstall>',
-        '  goodvibes providers|models [list|current|use <m>|discover <p>] | drivers | sessions [list|show|export|resume]',
-        '  goodvibes ps|fleet [list|inspect|stop|clean|wait] [-w|--wide|--flat|--sort <k>|-q|--all]',
-        '  goodvibes modules | secrets [list|set [--stdin]|delete] | config | work [list|show|create]',
-        '  goodvibes remote [discover|pair] | pair | support-bundle [export [path]|inspect <path>] | open goodvibes://...',
-        '  goodvibes memory | knowledge | skills | hooks | schedules | workflows | channels | tailscale | ssh | cluster | browser | ci',
-        '  goodvibes import-v3 [--source <dir>] [--archive-v3] One-way read-only migration from v3 (optional archive to ~/.goodvibes/v3)',
-        '  goodvibes completion <bash|zsh|fish>       Print shell completions',
-        '',
-        'Interactive TUI Shortcuts: Ctrl+K Palette/Modals · Ctrl+R History · Shift+Tab Mode · Ctrl+O Fleet · !cmd Shell · /help',
-        'Exit codes: 0 success, 1 error, 2 invalid usage, 3 unsettled/budget, 124 timeout, 130 cancelled.',
-        '',
-      ].join('\n'),
-    );
+    out(formatCliHelpText(parsed));
     return 0;
   }
 
@@ -1682,354 +613,76 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     }
   }
 
-  // Durable headless intake journal (`~/.goodvibes/v4/headless-intake-journal.json`)
-  const intakeJournal = new NativeConversationIntakeJournal(join(dataDir, 'headless-intake-journal.json'));
-  const resolveIntakeEndpoint = async (explicitEndpoint?: string): Promise<string> => {
-    if (explicitEndpoint) return explicitEndpoint;
-    if (!parsed.standalone && parsed.port === undefined && parsed.hostname === undefined) {
-      const disc = await readLiveDiscovery(dataDir);
-      if (disc) {
-        return disc.url ?? disc.wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '');
-      }
-    }
-    return `http://${formatHostForUrl(parsed.hostname ?? '127.0.0.1')}:${parsed.port ?? 4878}`;
-  };
-  const buildLocalIntakeBinding = (endpointOverride: string): IntakeBinding =>
-    validateIntakeBinding({
-      endpoint: endpointOverride,
-      projectId: basename(cwd) || 'workspace',
-      workspace: cwd,
-      principalId: process.env['USER']?.trim() || process.env['USERNAME']?.trim() || 'owner',
-    });
-  const tryBuildLocalIntakeBinding = async (
-    explicitEndpoint?: string,
-  ): Promise<{ readonly ok: true; readonly binding: IntakeBinding } | { readonly ok: false; readonly error: string }> => {
-    try {
-      const endpoint = await resolveIntakeEndpoint(explicitEndpoint);
-      return { ok: true, binding: buildLocalIntakeBinding(endpoint) };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
-    }
-  };
-  const emitIntakeUnknownError = (msg: string): number => {
-    if (parsed.output === 'json' || parsed.output === 'stream-json') {
-      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', error: msg })}\n`);
-    } else {
-      errOut(`Error: ${sanitizeDisplayText(msg)}\n`);
-    }
-    return exitCodeForStopReason('native-unknown');
-  };
-
-  if (parsed.intakeStatus) {
-    const bindingRes = await tryBuildLocalIntakeBinding();
-    if (!bindingRes.ok) {
-      return emitUsageError(`Invalid headless intake binding: ${bindingRes.error}`, parsed.output, out, errOut);
-    }
-    const report = intakeJournal.inspectStatus(bindingRes.binding);
-    const failed = report.status === 'invalid' || report.status === 'unavailable';
-    if (parsed.output === 'json' || parsed.output === 'stream-json') {
-      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: !failed, stopReason: 'completed', intake: report })}\n`);
-    } else {
-      out(`Intake status: ${report.status} (next=${report.nextStep})${report.record ? ` [request=${sanitizeDisplayText(report.record.command.requestId)}, state=${report.record.state}]` : ''}\n${sanitizeDisplayText(report.message)}\n`);
-    }
-    return failed ? 1 : 0;
-  }
-
-  if (parsed.intakeCancel) {
-    const bindingRes = await tryBuildLocalIntakeBinding();
-    if (!bindingRes.ok) {
-      return emitUsageError(`Invalid headless intake binding: ${bindingRes.error}`, parsed.output, out, errOut);
-    }
-    const binding = bindingRes.binding;
-    let existing: NativeIntakeJournalRecord | undefined;
-    try {
-      existing = intakeJournal.get(binding);
-    } catch (err) {
-      // ONLY unlink/reset under the journal lock when `get()` failed due to journal corruption/oversize.
-      if (err instanceof NativeIntakeJournalError && (err.code === 'oversize' || err.code === 'mismatch')) {
-        let didReset = false;
-        try {
-          didReset = intakeJournal.resetCorruptJournal();
-        } catch (resetErr) {
-          return emitIntakeUnknownError(
-            `Failed to reset corrupt headless intake journal: ${resetErr instanceof Error ? resetErr.message : String(resetErr)}`,
-          );
-        }
-        if (!didReset) {
-          return emitIntakeUnknownError(
-            'Headless intake journal changed concurrently while resetting; re-run --intake-status or --intake-cancel.',
-          );
-        }
-        if (parsed.output === 'json' || parsed.output === 'stream-json') {
-          out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-cancelled', cancelled: true, resetJournal: true })}\n`);
-        } else {
-          out('Cleared unreadable/oversize headless intake journal.\n');
-        }
-        return exitCodeForStopReason('native-cancelled');
-      }
-      return emitIntakeUnknownError(
-        `Failed to read headless intake journal: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-    if (!existing) {
-      return emitUsageError('No pending headless intake record to cancel.', parsed.output, out, errOut);
-    }
-    // NEVER unlink the shared journal file on `remove()` errors (`conflict`, CAS `mismatch`, or I/O errors):
-    // fail closed and preserve other workspaces' records intact.
-    try {
-      intakeJournal.remove(binding, existing.command.requestId, existing.command.inputId);
-    } catch (err) {
-      return emitIntakeUnknownError(
-        `Failed to cancel headless intake "${sanitizeDisplayText(existing.command.requestId)}": ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-    if (parsed.output === 'json' || parsed.output === 'stream-json') {
-      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-cancelled', cancelled: true, requestId: existing.command.requestId })}\n`);
-    } else {
-      out(`Cancelled pending headless intake "${sanitizeDisplayText(existing.command.requestId)}".\n`);
-    }
-    return exitCodeForStopReason('native-cancelled');
-  }
-
-  // Validate and read headless prompt BEFORE starting daemon or creating any session
-  let resolvedRunPrompt = '';
-  let parsedSchemaObj: Record<string, unknown> | undefined;
-  let resumedIntakeRecord: NativeIntakeJournalRecord | undefined;
-  let resolvedIntakeBinding: IntakeBinding | undefined;
-  const explicitResumeSessionId = parsed.resumeSessionId;
-  if (parsed.command === 'run') {
-    if (parsed.intakeRetry || parsed.intakeResume) {
-      const bindingRes = await tryBuildLocalIntakeBinding();
-      if (!bindingRes.ok) {
-        return emitUsageError(`Invalid headless intake binding: ${bindingRes.error}`, parsed.output, out, errOut);
-      }
-      resolvedIntakeBinding = bindingRes.binding;
-      let existing: NativeIntakeJournalRecord | undefined;
-      try {
-        existing = intakeJournal.get(resolvedIntakeBinding);
-      } catch (err) {
-        return emitUsageError(
-          `Cannot load headless intake journal: ${err instanceof Error ? err.message : String(err)}`,
-          parsed.output,
-          out,
-          errOut,
-        );
-      }
-      if (!existing) {
-        return emitUsageError(
-          `No pending headless intake record found for ${parsed.intakeRetry ? '--intake-retry' : '--intake-resume'}.`,
-          parsed.output,
-          out,
-          errOut,
-        );
-      }
-      if (parsed.intakeRetry && existing.state !== 'captured') {
-        return emitUsageError(
-          `Intake "${sanitizeDisplayText(existing.command.requestId)}" was already dispatched (state="${existing.state}"). Use --intake-resume to inspect/reconcile or --intake-cancel to clear.`,
-          parsed.output,
-          out,
-          errOut,
-        );
-      }
-      resumedIntakeRecord = existing;
-      resolvedRunPrompt = existing.command.text;
-      if (!parsed.resumeSessionId && existing.sessionId) {
-        parsed = { ...parsed, resumeSessionId: existing.sessionId };
-      }
-    } else {
-      try {
-        if (parsed.promptFile) {
-          resolvedRunPrompt = parsed.promptFile === '-'
-            ? (options.stdinText ?? await new Response(Bun.stdin.stream()).text())
-            : readFileSync(resolve(cwd, parsed.promptFile), 'utf8');
-        } else {
-          resolvedRunPrompt = parsed.prompt ?? '';
-        }
-      } catch (err) {
-        return emitUsageError(
-          `Error reading --prompt-file: ${err instanceof Error ? err.message : String(err)}`,
-          parsed.output,
-          out,
-          errOut,
-        );
-      }
-    }
-    if (!resolvedRunPrompt.trim()) {
-      return emitUsageError(
-        '`goodvibes run` requires a prompt or `--prompt-file <path|->`.',
-        parsed.output,
-        out,
-        errOut,
-      );
-    }
-    if (parsed.schema) {
-      let schemaText = parsed.schema.trim();
-      if (!schemaText.startsWith('{')) {
-        try {
-          schemaText = readFileSync(resolve(cwd, schemaText), 'utf8').trim();
-        } catch (err) {
-          return emitUsageError(
-            `Error reading --schema file: ${err instanceof Error ? err.message : String(err)}`,
-            parsed.output,
-            out,
-            errOut,
-          );
-        }
-      }
-      try {
-        const sObj = JSON.parse(schemaText) as unknown;
-        if (!sObj || typeof sObj !== 'object' || Array.isArray(sObj)) {
-          return emitUsageError('--schema must be a JSON Schema object', parsed.output, out, errOut);
-        }
-        parsedSchemaObj = sObj as Record<string, unknown>;
-      } catch {
-        return emitUsageError('Invalid JSON passed to --schema', parsed.output, out, errOut);
-      }
-      resolvedRunPrompt = `${resolvedRunPrompt}\n\nRespond ONLY with valid JSON conforming to this schema:\n${schemaText}`;
-    }
-  }
+  const intakePrep = await prepareHeadlessIntakeAndPrompt({
+    parsed,
+    cwd,
+    dataDir,
+    stdinText: options.stdinText,
+    out,
+    errOut,
+  });
+  if (intakePrep.kind === 'exit') return intakePrep.exitCode;
+  parsed = intakePrep.parsed;
+  const {
+    intakeJournal,
+    tryBuildLocalIntakeBinding,
+    resolvedRunPrompt,
+    parsedSchemaObj,
+    resumedIntakeRecord,
+    resolvedIntakeBinding,
+    explicitResumeSessionId,
+  } = intakePrep;
 
   if (parsed.command === 'import-v3') {
-    const sink = new EventSink(join(dataDir, 'goodvibes.db'));
+    let homeLock: HeldHomeLock;
     try {
+      homeLock = acquireHomeSingleWriterLock(dataDir);
+    } catch (err) {
+      const msg = err instanceof HomeLockBusyError || err instanceof HomeLockUnavailableError
+        ? `Cannot run import-v3 while GoodVibes daemon owns "${dataDir}": ${err.message}`
+        : (err instanceof Error ? err.message : String(err));
+      if (parsed.output === 'json' || parsed.output === 'stream-json') {
+        out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'error', error: msg })}\n`);
+      } else {
+        errOut(`Error: ${stripAllAnsi(msg)}\n`);
+      }
+      return 1;
+    }
+    let sink: EventSink | null = null;
+    try {
+      sink = new EventSink(join(dataDir, 'goodvibes.db'));
       const report = importFromV3({ sourceDir: parsed.sourceDir, sink });
       const archived = parsed.archiveV3
-        ? archiveLegacyV3ToSubdir(parsed.sourceDir ?? join(homedir(), '.goodvibes'))
+        ? archiveLegacyV3ToSubdir(parsed.sourceDir ?? join(homedir(), '.goodvibes'), { activeDataDir: dataDir })
         : undefined;
       out(`${JSON.stringify(archived ? { ...report, archived } : report, null, 2)}\n`);
       return 0;
     } finally {
-      sink.close();
+      sink?.close();
+      homeLock.release();
     }
   }
 
-  if (parsed.command === 'providers' && parsed.standalone && !options.standaloneDaemonOptions) {
+  if (parsed.command === 'providers' && parsed.standalone && !options.standaloneDaemonOptions && parsed.subArgs.length === 0) {
+    if (parsed.output === 'json' || parsed.output === 'stream-json') {
+      const providers = BUILTIN_PROVIDERS.map((p) => ({
+        id: p.id,
+        displayName: p.displayName,
+        configured: Boolean((p.apiKeyEnv && process.env[p.apiKeyEnv]) || (p.altApiKeyEnv && process.env[p.altApiKeyEnv])),
+        defaultModels: p.defaultModels,
+      }));
+      out(`${JSON.stringify({ providers }, null, 2)}\n`);
+      return 0;
+    }
     for (const p of BUILTIN_PROVIDERS) {
       out(`${p.id.padEnd(20)} ${p.displayName.padEnd(26)} ${p.defaultModels[0] ?? ''}\n`);
     }
     return 0;
   }
 
-  if (parsed.command === 'doctor') {
-    const discovery = await readLiveDiscovery(dataDir);
-    const subView = parsed.subArgs[0]?.toLowerCase();
-    const configuredProviders = BUILTIN_PROVIDERS.filter((p) => Boolean(
-      (p.apiKeyEnv && process.env[p.apiKeyEnv]) || (p.altApiKeyEnv && process.env[p.altApiKeyEnv]),
-    )).map((p) => p.id);
-    if (subView === 'explain') {
-      const targetExpr = parsed.subArgs.slice(1).join(' ').trim();
-      if (!targetExpr) {
-        return emitUsageError('Usage: goodvibes doctor explain <tool-name | shell-command>', parsed.output, out, errOut);
-      }
-      let persisted: PersistedPolicyState = {
-        savedMode: 'jev-decides',
-        neverRunPatterns: [],
-        rules: [],
-      };
-      try {
-        persisted = loadPersistedPolicyState(dataDir);
-      } catch {
-        // Fall back to default policy if DB is unreadable
-      }
-      const gate = new PolicyGate({
-        neverRunPatterns: persisted.neverRunPatterns,
-        ruleStore: {
-          load: () => persisted.rules,
-          save: () => {},
-          revoke: () => false,
-        },
-      });
-      const mode: PermissionMode = parsed.mode ?? (parsed.autonomy ? autonomyLevelToPermissionMode(parsed.autonomy) : persisted.savedMode);
-      const tokens = targetExpr.split(/\s+/);
-      const knownToolNames = new Set(['read', 'write', 'edit', 'multi_edit', 'exec', 'glob', 'grep', 'fetch', 'web_search', 'repo_map', 'todo', 'artifacts', 'bg_exec', 'delegate', 'delegate_wait']);
-      const isToolName = knownToolNames.has(tokens[0]!);
-      const toolName = isToolName ? tokens[0]! : 'exec';
-      const riskClass: RiskClass = toolName === 'read' || toolName === 'glob' || toolName === 'grep' || toolName === 'repo_map' || toolName === 'todo'
-        ? 'read'
-        : toolName === 'fetch' || toolName === 'web_search'
-          ? 'network'
-          : toolName === 'exec' || toolName === 'bg_exec'
-            ? 'exec'
-            : 'write';
-      const dec = await gate.evaluate({
-        sessionId: 'doctor-explain',
-        workspaceRoot: cwd,
-        toolName,
-        riskClass,
-        summary: targetExpr,
-        mode,
-        ...(toolName === 'exec' ? { command: isToolName ? tokens.slice(1).join(' ') : targetExpr } : {}),
-        ...(!isToolName ? {} : tokens[1] ? { targetPaths: [tokens[1]] } : {}),
-      });
-      const result = { target: targetExpr, toolName, riskClass, mode, decision: dec.action, decidedBy: dec.decidedBy, reason: dec.reason };
-      out(parsed.output === 'json'
-        ? `${JSON.stringify(result, null, 2)}\n`
-        : `Policy Explain (${sanitizeDisplayText(mode)}):\n  Target:   ${sanitizeDisplayText(targetExpr)}\n  Tool:     ${sanitizeDisplayText(toolName)} (${sanitizeDisplayText(riskClass)})\n  Decision: ${sanitizeDisplayText(dec.action).toUpperCase()} (${sanitizeDisplayText(dec.decidedBy)})\n  Reason:   ${sanitizeDisplayText(dec.reason)}\n`);
-      return 0;
-    }
 
-    const report = {
-      version: CLI_VERSION,
-      runtime: `bun ${Bun.version}`,
-      platform: process.platform,
-      stateDir: dataDir,
-      daemonRunning: Boolean(discovery),
-      daemonUrl: discovery?.url ?? null,
-      providersCount: BUILTIN_PROVIDERS.length,
-      configuredProvidersFromEnv: configuredProviders,
-      driversInstalled: {
-        native: true,
-        'claude-code': Boolean(Bun.which('claude')),
-        codex: Boolean(Bun.which('codex')),
-        opencode: Boolean(Bun.which('opencode')),
-        muse: Boolean(Bun.which('muse')),
-        acp: Boolean(Bun.which('acp')),
-        antigravity: 'paused (unit-tested locally only pending Google ToS/AUP clarification)',
-      },
-      sandbox: {
-        bwrap: Boolean(Bun.which('bwrap')),
-        seatbelt: process.platform === 'darwin' && Boolean(Bun.which('sandbox-exec')),
-      },
-      ...(subView ? { view: subView } : {}),
-    };
-    if (parsed.output === 'json') {
-      out(`${JSON.stringify(report, null, 2)}\n`);
-    } else if (subView === 'routing') {
-      out([
-        'Driver & Provider Routing:',
-        '  Default unmapped providers: GoodVibes Native',
-        `  Env-configured providers:   ${configuredProviders.length > 0 ? configuredProviders.join(', ') : '(none in process env; check encrypted store via `goodvibes auth`)'}`,
-        `  CLI harnesses installed:    ${Object.entries(report.driversInstalled).filter(([, v]) => v === true).map(([k]) => k).join(', ')}`,
-        '  Antigravity (agy):          paused pending Google ToS/AUP clarification',
-        '',
-      ].join('\n'));
-    } else if (subView === 'hooks') {
-      const dbPath = join(dataDir, 'goodvibes.db');
-      let hookCount = 0;
-      if (existsSync(dbPath)) {
-        try {
-          const sink = new EventSink(dbPath);
-          try {
-            const rows = sink.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_hooks').get();
-            hookCount = rows?.c ?? 0;
-          } catch { /* mod_hooks table not enabled yet */ }
-          finally { sink.close(); }
-        } catch { /* ignore */ }
-      }
-      out(`Lifecycle Hooks: ${hookCount} registered hook rule(s) in ${sanitizeDisplayText(dataDir)} (stages: pre-turn, post-turn, pre-tool, post-tool). Manage via \`goodvibes hooks\`.\n`);
-    } else {
-      out([
-        `GoodVibes Doctor (${report.version})`,
-        `  Runtime:   ${report.runtime} (${report.platform})`,
-        `  State dir: ${sanitizeDisplayText(report.stateDir)}`,
-        `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : 'not running'}`,
-        `  Providers: ${report.providersCount} built-in native providers (${configuredProviders.length} configured in env)`,
-        `  Sandbox:   bwrap=${report.sandbox.bwrap}, seatbelt=${report.sandbox.seatbelt}`,
-        '',
-      ].join('\n'));
-    }
-    if (parsed.strict && (!report.daemonRunning || (!report.sandbox.bwrap && !report.sandbox.seatbelt))) return 1;
-    return 0;
+  if (parsed.command === 'doctor') {
+    return handleDoctorCommand({ parsed, cwd, dataDir, out, errOut });
   }
 
   // `goodvibes ps` / `fleet` when listing stopped state MUST NOT spin up an embedded daemon
@@ -2047,7 +700,10 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     }
   }
 
-  if (parsed.command === 'support-bundle' && (parsed.subArgs[0] === 'inspect' || parsed.subArgs[0] === 'import') && parsed.subArgs[1]) {
+  if (parsed.command === 'support-bundle' && (parsed.subArgs[0] === 'inspect' || parsed.subArgs[0] === 'import')) {
+    if (!parsed.subArgs[1]) {
+      return emitUsageError(`Usage: goodvibes support-bundle ${parsed.subArgs[0]} <file>`, parsed.output, out, errOut);
+    }
     try {
       const raw = readFileSync(resolve(cwd, parsed.subArgs[1]), 'utf8');
       const parsedBundle = JSON.parse(raw) as unknown;
@@ -2070,57 +726,58 @@ export async function runCli(options: CliRunOptions): Promise<number> {
   }
 
   if (parsed.command === 'daemon' || parsed.command === 'web') {
-    if (parsed.command === 'web' && !parsed.standalone && parsed.port === undefined && parsed.hostname === undefined) {
-      const existing = await readLiveDiscovery(dataDir);
-      if (existing?.url) {
-        const webUrl = `${existing.url.replace(/\/$/, '')}/?token=${existing.token}`;
-        out(`GoodVibes v4 daemon is already running on ${existing.url}\n`);
-        out(`WebUI available at ${webUrl}\n`);
-        if (parsed.openBrowser) {
-          const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
-          if (Bun.which(opener)) {
-            try { launchDetachedCommand([opener, webUrl], { cwd }); } catch { /* best effort */ }
-          }
-        }
-        return 0;
-      }
-    }
-    const defaultWebDist = resolve(import.meta.dir, '../../web/dist');
-    const webDistDir = options.standaloneDaemonOptions?.webDistDir
-      ?? (parsed.command === 'web' || existsSync(defaultWebDist) ? defaultWebDist : undefined);
-    const running = await startDaemon({
-      host: parsed.hostname ?? '127.0.0.1',
-      port: parsed.port ?? 4878,
+    return handleDaemonOrWebCommand({
+      parsed,
+      cwd,
       dataDir,
-      ...(webDistDir ? { webDistDir } : {}),
-      ...options.standaloneDaemonOptions,
+      standaloneDaemonOptions: options.standaloneDaemonOptions,
+      out,
     });
-    out(`GoodVibes v4 daemon listening on ${running.url}${parsed.hostname && parsed.hostname !== running.host ? ` (bound ${parsed.hostname})` : ''}\n`);
-    if (parsed.command === 'web' || webDistDir) {
-      const webUrl = `${running.url}/?token=${running.token}`;
-      out(`WebUI available at ${webUrl}\n`);
-      if (parsed.command === 'web' && parsed.openBrowser) {
-        const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
-        if (Bun.which(opener)) {
-          try { launchDetachedCommand([opener, webUrl], { cwd }); } catch { /* best effort */ }
-        }
-      }
+  }
+
+  if (parsed.command === 'relay') {
+    return handleRelayCommand({
+      parsed,
+      out,
+      errOut,
+      ...(options.standaloneDaemonOptions?.managedPolicy !== undefined
+        ? { managedPolicy: options.standaloneDaemonOptions.managedPolicy }
+        : {}),
+      ...(options.standaloneDaemonOptions?.managedPolicyPath !== undefined
+        ? { managedPolicyPath: options.standaloneDaemonOptions.managedPolicyPath }
+        : {}),
+    });
+  }
+
+  // Fail-closed `--ssh` driver enforcement: remote SSH tool overrides only wrap NativeAgentDriver.
+  if (parsed.sshTarget) {
+    if (parsed.driver && parsed.driver !== 'native') {
+      return emitUsageError(
+        `--ssh requires the "native" driver (got "${parsed.driver}"). External CLI harnesses run tools locally and cannot execute over SSH.`,
+        parsed.output,
+        out,
+        errOut,
+      );
     }
-    await new Promise<void>((resolveStop) => {
-      const stop = (): void => {
-        process.off('SIGINT', stop);
-        process.off('SIGTERM', stop);
-        void running.stop().finally(resolveStop);
-      };
-      process.on('SIGINT', stop);
-      process.on('SIGTERM', stop);
-    });
-    return 0;
+    const invalidDriverConfig = (parsed.configOverrides ?? []).find(
+      (ov) => ov.key === 'drivers.default' && ov.value !== 'native',
+    );
+    if (invalidDriverConfig) {
+      return emitUsageError(
+        `--ssh requires drivers.default="native" (got "${String(invalidDriverConfig.value)}"). External CLI harnesses cannot execute over SSH.`,
+        parsed.output,
+        out,
+        errOut,
+      );
+    }
   }
 
   let embeddedDaemon: RunningDaemon | null = null;
   let ephemeralStandaloneDir: string | null = null;
   let client: GoodVibesClient | null = null;
+  let bootstrapHostWsUrl: string | null = null;
+  let bootstrapHostToken: string | undefined;
+  let isStillOnBootstrapHost: () => boolean = () => true;
   let overrideSessionToRestore: {
     readonly sessionId: string;
     readonly previous: {
@@ -2134,317 +791,72 @@ export async function runCli(options: CliRunOptions): Promise<number> {
   const transientRuleIds: string[] = [];
 
   try {
-    let wsUrl: string;
-    let token: string;
+    const conn = await bootstrapDaemonConnection({
+      standalone: parsed.standalone,
+      sshTarget: parsed.sshTarget,
+      dataDir,
+      standaloneDaemonOptions: options.standaloneDaemonOptions,
+    });
+    const wsUrl = conn.wsUrl;
+    const token = conn.token;
+    bootstrapHostWsUrl = wsUrl;
+    bootstrapHostToken = token;
+    embeddedDaemon = conn.embeddedDaemon;
+    ephemeralStandaloneDir = conn.ephemeralStandaloneDir;
 
-    if (parsed.standalone) {
-      if (!options.standaloneDaemonOptions?.dataDir) {
-        ephemeralStandaloneDir = mkdtempSync(join(tmpdir(), 'gv-standalone-'));
+    const isLongLivedClient =
+      parsed.command === 'tui'
+      || (parsed.command === 'sessions' && parsed.subArgs[0] === 'resume')
+      || Boolean(parsed.watch);
+    const derivedHttpBaseUrl = (() => {
+      try {
+        const u = new URL(wsUrl);
+        if (u.protocol === 'ws:') u.protocol = 'http:';
+        else if (u.protocol === 'wss:') u.protocol = 'https:';
+        else return undefined;
+        const cleanPath = u.pathname.replace(/\/+$/, '').replace(/\/ws$/i, '');
+        return `${u.origin}${cleanPath}`.replace(/\/+$/, '');
+      } catch {
+        return undefined;
       }
-      embeddedDaemon = await startDaemon({
-        port: 0,
-        writeDiscoveryFile: false,
-        ...(ephemeralStandaloneDir ? { dataDir: ephemeralStandaloneDir } : {}),
-        ...options.standaloneDaemonOptions,
-      });
-      wsUrl = embeddedDaemon.wsUrl;
-      token = embeddedDaemon.token;
-    } else if (parsed.sshTarget) {
-      // Isolated embedded daemon for --ssh so tool registry overrides never mutate a shared daemon,
-      // while keeping the real persistent dataDir (~/.goodvibes/v4) intact (never ephemeral/deleted).
-      embeddedDaemon = await startDaemon({
-        port: 0,
-        dataDir,
-        writeDiscoveryFile: false,
-        ...options.standaloneDaemonOptions,
-      });
-      wsUrl = embeddedDaemon.wsUrl;
-      token = embeddedDaemon.token;
-    } else {
-      const existing = await readLiveDiscovery(dataDir);
-      if (existing) {
-        wsUrl = existing.wsUrl;
-        token = existing.token;
-      } else {
-        embeddedDaemon = await startDaemon({
-          port: 0,
-          dataDir,
-          writeDiscoveryFile: false,
-          ...options.standaloneDaemonOptions,
-        });
-        wsUrl = embeddedDaemon.wsUrl;
-        token = embeddedDaemon.token;
-      }
-    }
-
-    const activeClient = new GoodVibesClient({ wsUrl, token, reconnect: false });
+    })();
+    const activeClient = new GoodVibesClient({
+      wsUrl,
+      ...(derivedHttpBaseUrl ? { httpBaseUrl: derivedHttpBaseUrl } : {}),
+      token,
+      reconnect: isLongLivedClient,
+      compact: true,
+    });
     client = activeClient;
     await activeClient.connect();
     const snapshot = await activeClient.call<ShellSnapshot>('shell.snapshot', {});
 
-    if (parsed.command === 'status') {
-      const summary = {
-        connected: true,
-        cursor: snapshot.cursor,
-        permissionMode: snapshot.permissionMode,
-        defaultDriver: snapshot.defaultDriver,
-        sessions: snapshot.sessions.length,
-        activeFleet: snapshot.fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length,
-        pendingApprovals: snapshot.approvals.length,
-      };
-      out(parsed.output === 'json'
-        ? `${JSON.stringify(summary, null, 2)}\n`
-        : `Daemon: connected (cursor ${summary.cursor}) | Mode: ${summary.permissionMode} | Driver: ${summary.defaultDriver} | Sessions: ${summary.sessions} | Active Fleet: ${summary.activeFleet}\n`);
-      return 0;
-    }
-
-    if (parsed.command === 'providers') {
-      const sub = parsed.subArgs[0];
-      if (sub === 'current') {
-        const cur = await client.call<{ value: unknown }>('settings.get', { key: 'model.default' }).catch(() => ({ value: null }));
-        out(parsed.output === 'json' ? `${JSON.stringify({ defaultModel: cur.value, defaultDriver: snapshot.defaultDriver })}\n` : `Default model: ${sanitizeDisplayText(String(cur.value ?? '(auto)'))} · Default driver: ${sanitizeDisplayText(snapshot.defaultDriver)}\n`);
-        return 0;
-      }
-      if (sub === 'use' && parsed.subArgs[1]) {
-        await client.call('settings.set', { key: 'model.default', value: parsed.subArgs[1] });
-        out(`Default model set to ${sanitizeDisplayText(parsed.subArgs[1])}.\n`);
-        return 0;
-      }
-      if (sub === 'discover' && parsed.subArgs[1]) {
-        const res = await client.call<{ models: string[] }>('providers.discoverModels', { providerId: parsed.subArgs[1] });
-        out(parsed.output === 'json' ? `${JSON.stringify(res, null, 2)}\n` : `${res.models.map(sanitizeDisplayText).join('\n')}\n`);
-        return 0;
-      }
-      const res = await client.call<{ providers: Array<{ id: string; displayName: string; configured: boolean; defaultModels: readonly string[] }> }>('providers.list', {});
-      if (parsed.output === 'json') { out(`${JSON.stringify(res, null, 2)}\n`); return 0; }
-      for (const p of res.providers) {
-        out(`[${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(p.displayName).padEnd(26)} ${sanitizeDisplayText(p.defaultModels[0] ?? '')}\n`);
-      }
-      return 0;
-    }
-
-    if (parsed.command === 'drivers') {
-      const res = await client.call<{ drivers: Array<{ id: string; displayName: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {});
-      if (parsed.output === 'json') { out(`${JSON.stringify(res, null, 2)}\n`); return 0; }
-      for (const d of res.drivers) {
-        out(`${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(d.displayName)}${d.authenticated ? ' [auth]' : ''}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
-      }
-      return 0;
-    }
-
-    if (parsed.command === 'sessions') {
-      const sub = parsed.subArgs[0];
-      if (sub === 'resume' && parsed.subArgs[1]) {
-        const targetId = parsed.subArgs[1];
-        const detail = await client.call<{ session?: SessionRecord }>('session.detail', { sessionId: targetId }).catch(() => null);
-        if (!detail) {
-          return emitUsageError(`Session not found: ${targetId}`, parsed.output, out, errOut);
-        }
-        if (options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)) {
-          parsed = { ...parsed, command: 'tui', resumeSessionId: targetId, prompt: undefined };
-        } else {
-          const safeTargetId = sanitizeDisplayText(targetId);
-          out(`Session ${safeTargetId} ready. Resume in an interactive terminal with: goodvibes --resume ${safeTargetId}\n`);
-          return 0;
-        }
-      }
-      if (parsed.command === 'sessions') {
-        if (sub === 'show' && parsed.subArgs[1]) {
-          const detail = await client.call('session.detail', { sessionId: parsed.subArgs[1] });
-          out(`${JSON.stringify(detail, null, 2)}\n`);
-          return 0;
-        }
-        if (sub === 'export' && parsed.subArgs[1]) {
-          const arg2 = parsed.subArgs[2];
-          const isExplicitFormat = arg2 === 'json' || arg2 === 'markdown' || arg2 === 'md';
-          const outFile = isExplicitFormat ? parsed.subArgs[3] : arg2;
-          const format = isExplicitFormat
-            ? (arg2 === 'json' ? 'json' : 'markdown')
-            : (outFile?.toLowerCase().endsWith('.json') ? 'json' : 'markdown');
-          const res = await client.call<{ content: string }>('session.export', { sessionId: parsed.subArgs[1], format, redactForExport: true });
-          if (outFile) {
-            const dest = resolve(cwd, outFile);
-            writeFileSync(dest, `${res.content}\n`, { encoding: 'utf8', mode: 0o600 });
-            try { chmodSync(dest, 0o600); } catch { /* ignore */ }
-            out(parsed.output === 'json'
-              ? `${JSON.stringify({ ok: true, sessionId: parsed.subArgs[1], format, path: dest })}\n`
-              : `Exported session ${sanitizeDisplayText(parsed.subArgs[1])} (${format}) to ${sanitizeDisplayText(dest)}\n`);
-            return 0;
-          }
-          const exportIsTty = options.isTty ?? Boolean(process.stdout.isTTY);
-          out(`${exportIsTty ? stripAllAnsi(res.content) : res.content}\n`);
-          return 0;
-        }
-        const sessions = snapshot.sessions;
-        if (parsed.output === 'json') { out(`${JSON.stringify({ sessions }, null, 2)}\n`); return 0; }
-        for (const s of sessions) {
-          out(`${sanitizeDisplayText(s.id)}  [${sanitizeDisplayText(s.driverId)}]  ${sanitizeDisplayText(s.status).padEnd(8)}  ${sanitizeDisplayText(s.title)}\n`);
-        }
-        return 0;
-      }
-    }
-
-    if (parsed.command === 'modules') {
-      if ((parsed.subArgs[0] === 'enable' || parsed.subArgs[0] === 'disable') && parsed.subArgs[1]) {
-        const res = await client.call('modules.setEnabled', {
-          moduleId: parsed.subArgs[1],
-          enabled: parsed.subArgs[0] === 'enable',
-        });
-        out(parsed.output === 'json' ? `${JSON.stringify(res)}\n` : `Module "${sanitizeDisplayText(parsed.subArgs[1])}" ${parsed.subArgs[0]}d.\n`);
-        return 0;
-      }
-      const res = await client.call<{ modules: Array<{ id: string; name: string; enabled: boolean }> }>('modules.list', {});
-      if (parsed.output === 'json') { out(`${JSON.stringify(res, null, 2)}\n`); return 0; }
-      for (const m of res.modules) out(`[${m.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(m.id).padEnd(22)} ${sanitizeDisplayText(m.name)}\n`);
-      return 0;
-    }
-
     if (parsed.command === 'mcp') {
-      if (parsed.subArgs[0] === 'import') {
-        const res = await client.call('mcp.servers.importProjectConfig', { workspaceRoot: cwd });
-        out(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
-      }
-      if (parsed.subArgs[0] === 'remove' && parsed.subArgs[1]) {
-        const res = await client.call('mcp.servers.remove', { id: parsed.subArgs[1] });
-        out(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
-      }
-      const res = await client.call<{ servers: Array<{ id: string; transport: string; toolCount: number }> }>('mcp.servers.list', {});
-      out(`${JSON.stringify(res, null, 2)}\n`);
-      return 0;
-    }
-
-    if (parsed.command === 'secrets') {
-      if (parsed.subArgs[0] === 'set' && parsed.subArgs[1]) {
-        const val = parsed.readStdin
-          ? (options.stdinText ?? await new Response(Bun.stdin.stream()).text()).trim()
-          : parsed.subArgs.slice(2).join(' ');
-        if (!val) return emitUsageError('Usage: goodvibes secrets set <KEY> <VALUE> (or --stdin)', parsed.output, out, errOut);
-        await client.call('secrets.set', { key: parsed.subArgs[1], value: val });
-        out(`Stored encrypted secret "${sanitizeDisplayText(parsed.subArgs[1])}".\n`);
-        return 0;
-      }
-      if (parsed.subArgs[0] === 'delete' && parsed.subArgs[1]) {
-        await client.call('secrets.delete', { key: parsed.subArgs[1] });
-        out(`Deleted secret "${sanitizeDisplayText(parsed.subArgs[1])}".\n`);
-        return 0;
-      }
-      const res = await client.call<{ secrets: Array<{ key: string; scope: string }> }>('secrets.list', {});
-      out(parsed.output === 'json'
-        ? `${JSON.stringify(res, null, 2)}\n`
-        : res.secrets.map((s) => `${sanitizeDisplayText(s.key)} (${sanitizeDisplayText(s.scope)})`).join('\n') + '\n');
-      return 0;
-    }
-
-    if (parsed.command === 'config') {
-      if (parsed.subArgs[0] === 'set' && parsed.subArgs[1] && parsed.subArgs[2] !== undefined) {
-        let val: unknown = parsed.subArgs[2];
-        try { val = JSON.parse(parsed.subArgs[2]); } catch { /* plain string */ }
-        await client.call('settings.set', { key: parsed.subArgs[1], value: val });
-        out(`Updated setting "${sanitizeDisplayText(parsed.subArgs[1])}".\n`);
-        return 0;
-      }
-      if (parsed.subArgs[0] === 'get' && parsed.subArgs[1]) {
-        const res = await client.call('settings.get', { key: parsed.subArgs[1] });
-        out(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
-      }
-      return emitUsageError('Usage: goodvibes config <get|set> <key> [value]', parsed.output, out, errOut);
-    }
-
-    if (parsed.command === 'work') {
-      await client.call('modules.setEnabled', { moduleId: 'mod-contracts', enabled: true }).catch(() => {});
-      const sub = parsed.subArgs[0] ?? 'list';
-      if (sub === 'show' && parsed.subArgs[1]) {
-        const res = await client.call('contracts.detail', { contractId: parsed.subArgs[1] });
-        out(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
-      }
-      if (sub === 'create' && parsed.subArgs[1] && parsed.subArgs[2]) {
-        const proj = await client.call<{ id: string }>('project.upsert', { name: basename(cwd) || 'workspace', path: cwd });
-        const res = await client.call('contracts.create', { projectId: proj.id, title: parsed.subArgs[1], goal: parsed.subArgs.slice(2).join(' ') });
-        out(`${JSON.stringify(res, null, 2)}\n`);
-        return 0;
-      }
-      const res = await client.call('contracts.list', {});
-      out(`${JSON.stringify(res, null, 2)}\n`);
-      return 0;
-    }
-
-    if (parsed.command === 'remote' && parsed.subArgs[0] === 'discover') {
-      const httpBase = wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '');
-      const sshConfigHosts: string[] = [];
-      const sshConfigPath = join(homedir(), '.ssh', 'config');
-      if (existsSync(sshConfigPath)) {
-        try {
-          const rawSsh = readFileSync(sshConfigPath, 'utf8');
-          for (const line of rawSsh.split(/\r?\n/)) {
-            const m = /^\s*Host\s+(.+)$/i.exec(line);
-            if (!m) continue;
-            const hostPart = m[1]!.replace(/#.*$/, '').trim();
-            for (const token of hostPart.split(/\s+/)) {
-              if (token && !token.includes('*') && !token.includes('?') && !token.startsWith('!') && !sshConfigHosts.includes(token)) {
-                sshConfigHosts.push(token);
-              }
-            }
-          }
-        } catch { /* ignore unreadable ~/.ssh/config */ }
-      }
-      const [devices, tailscale, cluster] = await Promise.all([
-        client.call<{ devices: unknown[] }>('remote.listDevices', {}).catch(() => ({ devices: [] })),
-        client.call<{ installed?: boolean; online?: boolean; self?: { hostName?: string } }>('tailscale.status', {}).catch(() => null),
-        client.call<{ nodes: Array<{ id: string; name: string; status: string }> }>('cluster.listNodes', {}).catch(() => ({ nodes: [] })),
-      ]);
-      const report = {
-        daemonUrl: httpBase,
+      return await handleMcpSubcommand({
+        parsed,
+        cwd,
+        dataDir,
+        client: activeClient,
         wsUrl,
-        pairedDevices: devices.devices.length,
-        sshConfigHosts,
-        tailscale: tailscale ? { installed: Boolean(tailscale.installed), online: Boolean(tailscale.online), host: tailscale.self?.hostName ?? null } : null,
-        clusterNodes: cluster.nodes.length,
-      };
-      out(parsed.output === 'json'
-        ? `${JSON.stringify(report, null, 2)}\n`
-        : [
-            `Daemon URL:   ${sanitizeDisplayText(httpBase)}`,
-            `WebSocket:    ${sanitizeDisplayText(wsUrl)}`,
-            `Paired:       ${report.pairedDevices} device(s)`,
-            `SSH Config:   ${sshConfigHosts.length > 0 ? sshConfigHosts.map(sanitizeDisplayText).join(', ') : '(none)'}`,
-            `Tailscale:    ${report.tailscale ? (report.tailscale.online ? `online (${sanitizeDisplayText(report.tailscale.host ?? 'ready')})` : 'offline') : 'module disabled'}`,
-            `Cluster:      ${report.clusterNodes} node(s)`,
-            '',
-          ].join('\n'));
-      return 0;
-    }
-
-    if (parsed.command === 'pair' || parsed.command === 'remote') {
-      await client.call('modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true }).catch(() => {});
-      const baseUrl = wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '');
-      const qr = await client.call<{ code: string; url: string; ascii: string; expiresAt: number }>('remote.pairingQr', {
-        baseUrl,
-        ttlMs: 300_000,
+        out,
+        errOut,
       });
-      if (parsed.output === 'json') {
-        out(`${JSON.stringify(qr, null, 2)}\n`);
-      } else {
-        out(`Single-use pairing code: ${sanitizeDisplayText(qr.code)} (expires ${new Date(qr.expiresAt).toISOString()})\nURL: ${sanitizeDisplayText(qr.url)}\n\n${stripAllAnsi(qr.ascii)}\n`);
-      }
-      return 0;
     }
 
-    if (parsed.command === 'support-bundle') {
-      await client.call('modules.setEnabled', { moduleId: 'mod-observe', enabled: true }).catch(() => {});
-      const res = await client.call<{ bundle: Record<string, unknown> }>('support.bundle', { note: 'Generated by CLI' });
-      const outJson = `${JSON.stringify(res.bundle, null, 2)}\n`;
-      if (parsed.subArgs[0] === 'export' && parsed.subArgs[1]) {
-        const dest = resolve(cwd, parsed.subArgs[1]);
-        writeFileSync(dest, outJson, { encoding: 'utf8', mode: 0o600 });
-        out(`Exported redacted support bundle to ${sanitizeDisplayText(dest)}\n`);
-        return 0;
-      }
-      out(outJson);
-      return 0;
+    const mgmtResult = await handleDaemonManagementCommand({
+      parsed,
+      cwd,
+      wsUrl,
+      client: activeClient,
+      snapshot,
+      isTty: options.isTty,
+      stdinText: options.stdinText,
+      out,
+      errOut,
+    });
+    if (mgmtResult.kind === 'handled') return mgmtResult.exitCode;
+    if (mgmtResult.kind === 'resume-tui') {
+      parsed = { ...parsed, command: 'tui', resumeSessionId: mgmtResult.resumeSessionId, prompt: undefined };
     }
 
     // Extended subcommands (`setup`, `auth`, `ps`/`fleet`, `memory`, `knowledge`, `skills`, `hooks`, `schedules`, `workflows`, `channels`, `tailscale`, `ssh`, `cluster`, `browser`, `ci`)
@@ -2467,7 +879,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       pickerImpl: options.pickerImpl,
       output: parsed.output,
       cwd,
-      client,
+      client: activeClient,
       out,
       errOut,
     });
@@ -2476,216 +888,17 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     // Apply explicit `-c/--config` overrides (restored in `finally`), NEVER mutating global mode/effort for transient CLI flags
     for (const ov of parsed.configOverrides ?? []) {
       if (!priorConfigToRestore.has(ov.key)) {
-        const prev = await client.call<{ exists?: boolean; value: unknown }>('settings.get', { key: ov.key }).catch(() => ({ exists: false, value: null }));
+        // Fail closed if baseline cannot be read so a transient RPC error never records
+        // `{ exists: false }` and deletes pre-existing user configuration during `finally` cleanup.
+        const prev = await activeClient.call<{ exists?: boolean; value: unknown }>('settings.get', { key: ov.key });
         priorConfigToRestore.set(ov.key, { exists: Boolean(prev.exists), value: prev.value });
       }
-      await client.call('settings.set', { key: ov.key, value: ov.value });
+      await activeClient.call('settings.set', { key: ov.key, value: ov.value });
     }
 
     // Handle `goodvibes acp` BEFORE project.upsert(cwd) so GUI IDEs launching from `/` don't fail
     if (parsed.command === 'acp') {
-      // Protect ACP JSON-RPC stdout framing by diverting stray console logs to stderr
-      const origLog = console.log;
-      const origInfo = console.info;
-      const origDebug = console.debug;
-      console.log = (...a: unknown[]) => console.error(...a);
-      console.info = (...a: unknown[]) => console.error(...a);
-      console.debug = (...a: unknown[]) => console.error(...a);
-      try {
-      const acpParty = acpConnectionParty(process.env);
-      const activeAcpTurns = new Map<string, { readonly sessionId: string; readonly abort: () => void }>();
-      const host = createAcpStdioHost(
-        {
-          async createSession(sessionCwd, mcpServers) {
-            if (mcpServers && mcpServers.length > 0) {
-              throw new Error(
-                `Per-session ACP MCP servers (${mcpServers.map((s) => s.id).join(', ')}) are not yet supported by the GoodVibes daemon; configure MCP servers via 'goodvibes mcp'.`,
-              );
-            }
-            const p = await client!.call<{ id: string }>('project.upsert', { name: basename(sessionCwd) || 'workspace', path: sessionCwd });
-            const s = await client!.call<SessionRecord>('session.create', {
-              projectId: p.id,
-              title: acpParty.party === 'other' ? `ACP session (${acpParty.who ?? 'external'})` : 'ACP session',
-              ...(parsed.driver ? { driverId: parsed.driver } : {}),
-              ...(parsed.model ? { model: parsed.model } : {}),
-              turnInputParty: acpParty,
-              // Non-owner ACP invocations tighten to read-only plan ceiling
-              ...(acpParty.party === 'other' ? { permissionMode: 'plan' } : {}),
-            });
-            return s.id;
-          },
-          async loadSession(sid) {
-            const res = await client!.call<{ session?: SessionRecord }>('session.detail', { sessionId: sid }).catch(() => null);
-            if (!res?.session) return false;
-            if (acpParty.party === 'other') {
-              await client!.call('session.tightenCeiling', {
-                sessionId: sid,
-                permissionMode: 'plan',
-                turnInputParty: acpParty,
-              });
-            }
-            return true;
-          },
-          async cancelSession(sid) {
-            await client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
-          },
-          async closeSession(sid) {
-            await client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
-          },
-          async runPrompt(sid, prompt, onDelta, onToolUpdate, extra) {
-            return new Promise((resolveTurn, rejectTurn) => {
-              let done = false;
-              let cancelRequested = Boolean(extra?.signal?.aborted);
-              const cleanup = (): void => {
-                if (activeAcpTurns.get(sid)?.sessionId === sid) {
-                  activeAcpTurns.delete(sid);
-                }
-                unsub();
-                unsubState();
-                extra?.signal?.removeEventListener('abort', onExternalCancel);
-              };
-              const onExternalCancel = (): void => {
-                cancelRequested = true;
-                void client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
-              };
-              extra?.signal?.addEventListener('abort', onExternalCancel, { once: true });
-              activeAcpTurns.set(sid, {
-                sessionId: sid,
-                abort: () => {
-                  if (!done) {
-                    done = true;
-                    cleanup();
-                    resolveTurn({ outcome: 'cancelled' });
-                  }
-                },
-              });
-              const unsubState = client!.subscribeState((st) => {
-                if (!done && st.connection === 'disconnected') {
-                  done = true;
-                  cleanup();
-                  rejectTurn(new Error('Daemon disconnected during ACP prompt'));
-                }
-              });
-              const acpDeltaDedup = new StreamingDeltaDeduplicator();
-              const unsub = client!.subscribeEvents((rawEnv) => {
-                const env = acpDeltaDedup.process(rawEnv);
-                if (!env) return;
-                if (env.sessionId && env.sessionId !== sid) return;
-                if (env.event.type === 'turn.delta') {
-                  onDelta(env.event.delta);
-                } else if (env.event.type === 'turn.thinking_delta') {
-                  extra?.onThinkingDelta?.(env.event.delta);
-                } else if (env.event.type === 'turn.tool_call') {
-                  onToolUpdate?.({
-                    callId: env.event.tool.callId,
-                    title: env.event.tool.label,
-                    kind: env.event.tool.toolName,
-                    status: 'in_progress',
-                    isStart: true,
-                  });
-                } else if (env.event.type === 'turn.tool_result') {
-                  onToolUpdate?.({
-                    callId: env.event.callId,
-                    title: env.event.detail ?? env.event.callId,
-                    status: env.event.status === 'done' ? 'completed' : 'failed',
-                    ...(env.event.error ? { error: env.event.error } : {}),
-                  });
-                } else if (env.event.type === 'approval.requested') {
-                  const appr = env.event.approval;
-                  const acpKind =
-                    appr.riskClass === 'exec' || appr.riskClass === 'admin'
-                      ? 'execute'
-                      : appr.riskClass === 'write'
-                        ? 'edit'
-                        : appr.riskClass === 'network'
-                          ? 'fetch'
-                          : 'read';
-                  const rawInput = appr.detail
-                    ? (acpKind === 'execute' ? { command: appr.detail } : { detail: appr.detail })
-                    : undefined;
-                  void (async () => {
-                    const decision = extra?.requestPermission
-                      ? await extra.requestPermission({
-                          sessionId: sid,
-                          toolCallId: appr.callId,
-                          title: appr.summary,
-                          kind: acpKind,
-                          ...(rawInput ? { rawInput } : {}),
-                        })
-                      : { approved: false, scope: 'once' as const };
-                    await client!.call('approval.resolve', {
-                      approvalId: appr.id,
-                      approved: decision.approved,
-                      scope: decision.scope,
-                      reason: decision.approved ? 'Approved via ACP client' : 'Denied via ACP client',
-                    }).catch(() => {});
-                  })();
-                } else if (env.event.type === 'turn.completed') {
-                  if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'completed' }); }
-                } else if (env.event.type === 'turn.cancelled') {
-                  if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'cancelled' }); }
-                } else if (env.event.type === 'turn.failed') {
-                  if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'failed', error: env.event.error }); }
-                }
-              });
-              if (cancelRequested) {
-                if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'cancelled' }); }
-                return;
-              }
-              void client!.call('turn.send', { sessionId: sid, content: prompt }).then(() => {
-                if (cancelRequested && !done) {
-                  void client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
-                }
-              }).catch((e) => {
-                if (!done) { done = true; cleanup(); rejectTurn(e instanceof Error ? e : new Error(String(e))); }
-              });
-            });
-          },
-        },
-        { writeLine: (line) => out(`${line}\n`) },
-      );
-
-      const inflightLines = new Set<Promise<void>>();
-      let acpShuttingDown = false;
-      await new Promise<void>((resolveAcp) => {
-        const rl = createInterface({ input: process.stdin });
-        const onSig = (): void => {
-          acpShuttingDown = true;
-          for (const cur of [...activeAcpTurns.values()]) {
-            if (client) {
-              void cancelWithGrace(client, cur.sessionId).finally(() => cur.abort());
-            } else {
-              cur.abort();
-            }
-          }
-          rl.close();
-        };
-        process.on('SIGINT', onSig);
-        process.on('SIGTERM', onSig);
-        rl.on('line', (line) => {
-          if (acpShuttingDown) return;
-          // Dispatch concurrently so `session/cancel` and bidirectional `session/request_permission`
-          // responses are processed immediately while `session/prompt` is in flight.
-          const p = host.handleLine(line).catch(() => {}).finally(() => {
-            inflightLines.delete(p);
-          });
-          inflightLines.add(p);
-        });
-        rl.on('close', () => {
-          acpShuttingDown = true;
-          process.off('SIGINT', onSig);
-          process.off('SIGTERM', onSig);
-          void host.dispose().catch(() => {}).finally(() => {
-            void Promise.allSettled([...inflightLines]).finally(resolveAcp);
-          });
-        });
-      });
-      return 0;
-      } finally {
-        console.log = origLog;
-        console.info = origInfo;
-        console.debug = origDebug;
-      }
+      return await handleAcpCommand({ parsed, client: activeClient, out });
     }
 
     const activeHttpEndpoint = (parsed.standalone || embeddedDaemon !== null)
@@ -2702,113 +915,19 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       effectiveIntakeBinding = bindingRes.binding;
     }
 
-    // Run `--intake-resume` reconciliation BEFORE `session.fork`, `session.setOverrides`, or `permissions.rules.add`
-    // so an in-flight driver turn is NEVER stopped or mutated before checking its live status, and an already-dispatched
-    // intake (`state: 'turn' | 'processing'`) NEVER silently falls through to re-dispatch duplicate side effects!
     if (parsed.command === 'run' && parsed.intakeResume && resumedIntakeRecord) {
-      if (resumedIntakeRecord.state === 'blocked' || resumedIntakeRecord.state === 'refused') {
-        const stopReason = resumedIntakeRecord.state === 'blocked' ? 'native-blocked' : 'native-refused';
-        const safeRequestId = sanitizeDisplayText(resumedIntakeRecord.command.requestId);
-        const safeReason = resumedIntakeRecord.reason ? sanitizeDisplayText(resumedIntakeRecord.reason) : '';
-        const msg = `Intake "${safeRequestId}" is ${resumedIntakeRecord.state}${safeReason ? ` (${safeReason})` : ''}. Run --intake-cancel to clear.`;
-        if (parsed.output === 'json' || parsed.output === 'stream-json') {
-          out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason, ...(resumedIntakeRecord.sessionId ? { sessionId: resumedIntakeRecord.sessionId } : {}), error: msg })}\n`);
-        } else {
-          errOut(`Error: ${msg}\n`);
-        }
-        return exitCodeForStopReason(stopReason);
-      }
-      if (resumedIntakeRecord.state === 'cancelled' || resumedIntakeRecord.state === 'associated') {
-        const stopReason = resumedIntakeRecord.state === 'cancelled' ? 'native-cancelled' : 'native-associated';
-        try {
-          intakeJournal.remove(
-            effectiveIntakeBinding,
-            resumedIntakeRecord.command.requestId,
-            resumedIntakeRecord.command.inputId,
-          );
-        } catch { /* ignore */ }
-        if (parsed.output === 'json' || parsed.output === 'stream-json') {
-          out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason, ...(resumedIntakeRecord.sessionId ? { sessionId: resumedIntakeRecord.sessionId } : {}), requestId: resumedIntakeRecord.command.requestId })}\n`);
-        } else {
-          out(`Intake "${sanitizeDisplayText(resumedIntakeRecord.command.requestId)}" already ${resumedIntakeRecord.state}.\n`);
-        }
-        return exitCodeForStopReason(stopReason);
-      }
-      const alreadyDispatched = resumedIntakeRecord.state === 'turn' || resumedIntakeRecord.state === 'processing';
-      if (alreadyDispatched && resumedIntakeRecord.sessionId) {
-        const detail = await client.call<{
-          session?: SessionRecord;
-          messages?: Array<{ role: string; content: string; turnId?: string; deliveryState?: string }>;
-        }>('session.detail', { sessionId: resumedIntakeRecord.sessionId }).catch(() => null);
-        if (
-          detail?.session
-          && (detail.session.status === 'running' || detail.session.status === 'waiting_approval' || Boolean(detail.session.activeTurnId))
-        ) {
-          const msg = `Original turn is still active on session "${sanitizeDisplayText(resumedIntakeRecord.sessionId)}". Wait for completion or run --intake-cancel.`;
-          if (parsed.output === 'json' || parsed.output === 'stream-json') {
-            out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', sessionId: resumedIntakeRecord.sessionId, error: msg })}\n`);
-          } else {
-            errOut(`Error: ${msg}\n`);
-          }
-          return exitCodeForStopReason('native-unknown');
-        }
-        const msgs = detail?.messages ?? [];
-        const isDeliveredAssistant = (m: { role: string; content: string; deliveryState?: string }): boolean =>
-          m.role === 'assistant'
-          && m.content.trim().length > 0
-          && (m.deliveryState === undefined || m.deliveryState === 'sent');
-        let recordedAssistant: { role: string; content: string; turnId?: string; deliveryState?: string } | undefined;
-        if (detail?.session) {
-          if (resumedIntakeRecord.turnId !== undefined) {
-            recordedAssistant = msgs.find(
-              (m) => m.turnId === resumedIntakeRecord!.turnId && isDeliveredAssistant(m),
-            );
-          } else {
-            const matchedUserIdx = [...msgs].reverse().findIndex(
-              (m) => m.role === 'user' && m.content.trim() === resumedIntakeRecord!.command.text.trim(),
-            );
-            if (matchedUserIdx >= 0) {
-              const absUserIdx = msgs.length - 1 - matchedUserIdx;
-              for (let i = absUserIdx + 1; i < msgs.length; i += 1) {
-                const candidate = msgs[i]!;
-                if (candidate.role === 'user') break;
-                if (isDeliveredAssistant(candidate)) {
-                  recordedAssistant = candidate;
-                  break;
-                }
-              }
-            }
-          }
-        }
-        if (recordedAssistant) {
-          try {
-            intakeJournal.remove(
-              effectiveIntakeBinding,
-              resumedIntakeRecord.command.requestId,
-              resumedIntakeRecord.command.inputId,
-            );
-          } catch { /* ignore */ }
-          if (parsed.output === 'json') {
-            out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-recorded', sessionId: resumedIntakeRecord.sessionId, content: recordedAssistant.content })}\n`);
-          } else if (parsed.output === 'stream-json') {
-            out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ok: true, stopReason: 'native-recorded', sessionId: resumedIntakeRecord.sessionId, content: recordedAssistant.content })}\n`);
-          } else {
-            out(`${recordedAssistant.content}\n`);
-          }
-          return exitCodeForStopReason('native-recorded');
-        }
-      }
-      // Fail-closed idempotency invariant: if the intake was already dispatched to the daemon (`turn` or `processing`),
-      // NEVER silently re-dispatch a second `turn.send`!
-      if (alreadyDispatched) {
-        const msg = `Intake "${sanitizeDisplayText(resumedIntakeRecord.command.requestId)}" was already dispatched (state=${resumedIntakeRecord.state}) with no recorded assistant reply. Refusing to re-dispatch duplicate side effects; inspect session or run --intake-cancel.`;
-        if (parsed.output === 'json' || parsed.output === 'stream-json') {
-          out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', ...(resumedIntakeRecord.sessionId ? { sessionId: resumedIntakeRecord.sessionId } : {}), error: msg })}\n`);
-        } else {
-          errOut(`Error: ${msg}\n`);
-        }
-        return exitCodeForStopReason('native-unknown');
-      }
+      const resumedCode = await reconcileHeadlessIntakeResume({
+        client: activeClient,
+        parsed,
+        intakeJournal,
+        effectiveIntakeBinding,
+        resumedIntakeRecord,
+        parsedSchemaObj,
+        isTty: options.isTty,
+        out,
+        errOut,
+      });
+      if (resumedCode !== null) return resumedCode;
     }
 
     const project = await client.call<{ id: string }>('project.upsert', {
@@ -2817,6 +936,10 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     });
 
     // Resolve or create session (explicit error on --continue when no prior session exists)
+    const effectiveDriverForCreate: DriverId | undefined = parsed.sshTarget ? 'native' : parsed.driver;
+    const redactedTitle = resolvedRunPrompt
+      ? redactLocalText(resolvedRunPrompt).slice(0, 48)
+      : (parsed.prompt ? redactLocalText(parsed.prompt).slice(0, 48) : 'Terminal session');
     let session: SessionRecord;
     const existingSessions = snapshot.sessions;
     if (parsed.resumeSessionId) {
@@ -2825,14 +948,22 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         if (parsed.intakeRetry && !explicitResumeSessionId && resumedIntakeRecord?.sessionId === parsed.resumeSessionId) {
           session = await client.call<SessionRecord>('session.create', {
             projectId: project.id,
-            title: resolvedRunPrompt ? resolvedRunPrompt.slice(0, 48) : 'Terminal session',
-            ...(parsed.driver ? { driverId: parsed.driver } : {}),
+            title: redactedTitle,
+            ...(effectiveDriverForCreate ? { driverId: effectiveDriverForCreate } : {}),
             ...(parsed.model ? { model: parsed.model } : {}),
           });
         } else {
           return emitUsageError(`Session not found: ${parsed.resumeSessionId}`, parsed.output, out, errOut);
         }
       } else {
+        if (parsed.sshTarget && target.driverId !== 'native') {
+          return emitUsageError(
+            `Cannot resume session "${target.id}" (driver "${target.driverId}") with --ssh: only "native" driver sessions can execute tools over SSH.`,
+            parsed.output,
+            out,
+            errOut,
+          );
+        }
         session = parsed.forkSession
           ? await client.call<SessionRecord>('session.fork', { sessionId: target.id })
           : target;
@@ -2841,16 +972,32 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       if (!existingSessions[0]) {
         return emitUsageError('No prior session exists to --continue', parsed.output, out, errOut);
       }
+      if (parsed.sshTarget && existingSessions[0].driverId !== 'native') {
+        return emitUsageError(
+          `Cannot --continue session "${existingSessions[0].id}" (driver "${existingSessions[0].driverId}") with --ssh: only "native" driver sessions can execute tools over SSH.`,
+          parsed.output,
+          out,
+          errOut,
+        );
+      }
       session = parsed.forkSession
         ? await client.call<SessionRecord>('session.fork', { sessionId: existingSessions[0].id })
         : existingSessions[0];
     } else {
       session = await client.call<SessionRecord>('session.create', {
         projectId: project.id,
-        title: resolvedRunPrompt ? resolvedRunPrompt.slice(0, 48) : (parsed.prompt ? parsed.prompt.slice(0, 48) : 'Terminal session'),
-        ...(parsed.driver ? { driverId: parsed.driver } : {}),
+        title: redactedTitle,
+        ...(effectiveDriverForCreate ? { driverId: effectiveDriverForCreate } : {}),
         ...(parsed.model ? { model: parsed.model } : {}),
       });
+    }
+    if (parsed.sshTarget && session.driverId !== 'native') {
+      return emitUsageError(
+        `Session "${session.id}" resolved to non-native driver "${session.driverId}" while --ssh is active. Refusing to fall back to local CLI tools.`,
+        parsed.output,
+        out,
+        errOut,
+      );
     }
 
     // Apply transient per-session overrides (`--mode`, `--autonomy`, `--effort`, `--system-prompt`) via owner-only RPCs
@@ -2920,14 +1067,68 @@ export async function runCli(options: CliRunOptions): Promise<number> {
           binding: effectiveIntakeBinding,
           resumedRecord: resumedIntakeRecord,
         },
+        options.isTty,
       );
     }
 
     // Interactive ANSI TUI loop
+    let activeProjectId = project.id;
     let activeSessionId = session.id;
     if (parsed.resumeSessionId || parsed.continueLast) {
       await activeClient.loadSessionDetail(activeSessionId).catch(() => {});
     }
+    const hostController = new CliMultiHostController({
+      client: activeClient,
+      initialWsUrl: wsUrl,
+      token,
+    });
+    isStillOnBootstrapHost = () => hostController.isOnInitialHost();
+    const switchInteractiveHost = async (
+      target: string,
+      onHostSwitched: (nextSid: string | undefined) => Promise<void> | void,
+    ) => {
+      if (parsed.sshTarget) {
+        throw new Error('Refused switching hosts while --ssh is active: remote-only SSH tool overrides are bound to the local isolated daemon.');
+      }
+      const switched = await hostController.switchHost(target);
+      let switchedSessionId: string | undefined;
+      const peerSessions = switched.snapshot?.sessions ?? activeClient.getState().sessions;
+      const stillExists = peerSessions.some((s) => s.id === activeSessionId);
+      let nextSid: string | undefined = stillExists ? activeSessionId : undefined;
+      if (!stillExists) {
+        const peerProj = await activeClient.call<{ id: string }>('project.upsert', {
+          name: basename(cwd) || 'workspace',
+          path: cwd,
+        }).catch(() => null);
+        if (peerProj?.id) {
+          activeProjectId = peerProj.id;
+        }
+        const candidateSession = peerSessions[0]
+          ?? (await activeClient.call<SessionRecord>('session.create', {
+            projectId: activeProjectId,
+            title: 'Terminal session',
+          }).catch(() => null));
+        if (candidateSession?.id) {
+          switchedSessionId = candidateSession.id;
+          nextSid = candidateSession.id;
+        }
+      } else {
+        const matchedPeerSession = peerSessions.find((s) => s.id === activeSessionId);
+        if (matchedPeerSession?.projectId) {
+          activeProjectId = matchedPeerSession.projectId;
+        }
+      }
+      if (nextSid) {
+        await activeClient.loadSessionDetail(nextSid).catch(() => {});
+      }
+      // Always reset host-bound prompt/command/session state on every host switch,
+      // even when the peer happens to share the same session ID.
+      await onHostSwitched(nextSid);
+      return {
+        ...switched,
+        ...(switchedSessionId ? { switchedSessionId } : {}),
+      };
+    };
     let agentPaneOpen = parsed.agentPane;
     const savedThemeSetting = await client.call<{ value: unknown }>('settings.get', { key: 'display.theme' }).catch(() => ({ value: null }));
     const allThemeIds = [...getAllTuiThemes(dataDir).map((t) => t.id), 'system', 'auto'];
@@ -2955,7 +1156,14 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     // - Enforces persisted daemon PolicyGate & never-run rules, and NEVER bypasses `ask`-mode confirmation!
     // - Starts inside `try ... finally { await sshClient.close(); }` so startup failure never leaks an SSH process.
     let sshClient: SshToolShimClient | undefined;
-    const evaluateSshPolicy = createLiveSshPolicyEvaluator(activeClient);
+    const evaluateSshPolicy = createLiveSshPolicyEvaluator(activeClient, {
+      ...(options.standaloneDaemonOptions?.managedPolicy !== undefined
+        ? { managedPolicy: options.standaloneDaemonOptions.managedPolicy }
+        : {}),
+      ...(options.standaloneDaemonOptions?.managedPolicyPath !== undefined
+        ? { managedPolicyPath: options.standaloneDaemonOptions.managedPolicyPath }
+        : {}),
+    });
     let sshTargetDestination = '';
     let activeConfirmDirectSshExec: ((summary: string) => Promise<boolean>) | null = null;
     const confirmDirectSshExec = async (summary: string): Promise<boolean> => {
@@ -2998,6 +1206,13 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       }
     }
 
+    let pendingLineScopeConfirm: {
+      readonly approvalId: string;
+      readonly scope: 'session' | 'workspace';
+      readonly expiresAt: number;
+    } | null = null;
+    const lineApprovalFirstSeenAt = new Map<string, number>();
+
     const executeSharedInteractiveLine = async (
       line: string,
       hooks: {
@@ -3005,6 +1220,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         readonly errOut: (s: string) => void;
         readonly getSessionId: () => string;
         readonly buildContext: () => SlashCommandContext;
+        readonly getApprovalShownAt?: ((approvalId: string) => number | undefined) | undefined;
       },
     ): Promise<void> => {
       const trimmed = line.trim();
@@ -3012,16 +1228,48 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       const curSid = hooks.getSessionId();
 
       const pendingApproval = activeClient.getState().approvals.find((a) => a.sessionId === curSid);
-      if (pendingApproval && ['y', 'a', 'w', 'n'].includes(trimmed.toLowerCase())) {
-        const key = trimmed.toLowerCase();
+      if (pendingApproval && (trimmed === 'y' || trimmed === 'a' || trimmed === 'w' || trimmed === 'n')) {
+        const now = Date.now();
+        let shownAt = hooks.getApprovalShownAt?.(pendingApproval.id);
+        if (shownAt === undefined || shownAt <= 0) {
+          shownAt = lineApprovalFirstSeenAt.get(pendingApproval.id);
+          if (shownAt === undefined) {
+            shownAt = Math.max(pendingApproval.createdAt, 0) > 0 ? pendingApproval.createdAt : now;
+            lineApprovalFirstSeenAt.set(pendingApproval.id, shownAt);
+          }
+        }
+        if (now - shownAt < 600) {
+          hooks.out(`Approval ${sanitizeDisplayText(pendingApproval.id)} just appeared — review and re-enter "${trimmed}" to confirm.\n`);
+          return;
+        }
+        if (trimmed === 'a' || trimmed === 'w') {
+          const targetScope: 'session' | 'workspace' = trimmed === 'a' ? 'session' : 'workspace';
+          const confirmed =
+            pendingLineScopeConfirm !== null
+            && pendingLineScopeConfirm.approvalId === pendingApproval.id
+            && pendingLineScopeConfirm.scope === targetScope
+            && now <= pendingLineScopeConfirm.expiresAt;
+          if (!confirmed) {
+            pendingLineScopeConfirm = {
+              approvalId: pendingApproval.id,
+              scope: targetScope,
+              expiresAt: now + 5_000,
+            };
+            hooks.out(`Submit "${trimmed}" again within 5s to confirm persistent ${targetScope} approval for "${sanitizeDisplayText(pendingApproval.toolName)}" (submit "n" to deny).\n`);
+            return;
+          }
+        }
+        pendingLineScopeConfirm = null;
+        lineApprovalFirstSeenAt.delete(pendingApproval.id);
         await activeClient.call('approval.resolve', {
           approvalId: pendingApproval.id,
-          approved: key !== 'n',
-          ...(key === 'a' ? { scope: 'session' } : key === 'w' ? { scope: 'workspace' } : { scope: 'once' }),
+          approved: trimmed !== 'n',
+          ...(trimmed === 'a' ? { scope: 'session' } : trimmed === 'w' ? { scope: 'workspace' } : { scope: 'once' }),
         });
-        hooks.out(`Resolved approval ${pendingApproval.id} (${key === 'n' ? 'denied' : 'approved'}).\n`);
+        hooks.out(`Resolved approval ${pendingApproval.id} (${trimmed === 'n' ? 'denied' : 'approved'}).\n`);
         return;
       }
+      pendingLineScopeConfirm = null;
 
       // `!!cmd` runs locally WITHOUT attaching output to model context; `!cmd` attaches `<shell_context>` to next user turn
       if (trimmed.startsWith('!')) {
@@ -3039,6 +1287,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
                 workspaceRoot: cwd,
                 mode: curMode,
                 command: rawCmd,
+                sandboxed: false,
                 rawInput: { command: rawCmd },
               });
               if (dec.action === 'deny') {
@@ -3111,7 +1360,20 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         const [cmdName, ...rest] = trimmed.slice(1).split(/\s+/);
         const cmd = cmdName ? slashMap.get(cmdName.toLowerCase()) : undefined;
         if (!cmd) {
-          hooks.out(`Unknown command "/${sanitizeDisplayText(cmdName ?? '')}". Press Ctrl+K (or /menu) for the Command Palette, or /help.\n`);
+          const handledByPlugin = cmdName
+            ? await tryInvokePluginSlashCommand({
+                client: activeClient,
+                cmdName,
+                args: rest.join(' '),
+                sessionId: curSid,
+                cwd,
+                out: hooks.out,
+                errOut: hooks.errOut,
+              })
+            : false;
+          if (!handledByPlugin) {
+            hooks.out(`Unknown command "/${sanitizeDisplayText(cmdName ?? '')}". Press Ctrl+K (or /menu) for the Command Palette, or /help.\n`);
+          }
         } else {
           await cmd.run(rest, hooks.buildContext());
         }
@@ -3134,6 +1396,22 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       && !options.stdout;
 
     if (useFullScreenCompositor) {
+      const initialPluginRes = await activeClient
+        .call<{
+          readonly commands?: ReadonlyArray<{ readonly name: string; readonly pluginId?: string; readonly description?: string }>;
+        }>('plugins.list', {})
+        .catch(() => null);
+      const initialPluginCommands = Array.isArray(initialPluginRes?.commands)
+        ? initialPluginRes.commands
+            .filter((c): c is { readonly name: string; readonly pluginId?: string; readonly description?: string } => typeof c?.name === 'string' && c.name.trim().length > 0)
+            .map((c) => ({
+              name: c.name.trim().replace(/^\/+/, ''),
+              summary: typeof c.description === 'string' && c.description.trim()
+                ? c.description.trim()
+                : (c.pluginId ? `Plugin command (${c.pluginId})` : 'Plugin command'),
+              ...(c.pluginId ? { pluginId: c.pluginId } : {}),
+            }))
+        : [];
       await runFullScreenTuiSession({
         client: activeClient,
         cwd,
@@ -3147,11 +1425,13 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         noColor: Boolean(parsed.noColor),
         quiet: Boolean(parsed.quiet),
         verbose: Boolean(parsed.verbose),
+        sshActive: Boolean(parsed.sshTarget),
         toolCount: liveToolCount,
         lastSessionId: prevSession?.id,
         initialHistory: persistedHistory,
         commands,
         slashMap,
+        initialPluginCommands,
         getEffectiveTheme: (tid, probedMode) => resolveTuiTheme(tid, parsed.noColor ? { ...process.env, NO_COLOR: '1' } : process.env, dataDir, probedMode),
         executeLine: async (line, io) => {
           const prevConfirm = activeConfirmDirectSshExec;
@@ -3164,9 +1444,10 @@ export async function runCli(options: CliRunOptions): Promise<number> {
               buildContext: () => ({
                 client: activeClient,
                 sessionId: io.getSessionId(),
-                projectId: project.id,
+                projectId: activeProjectId,
                 cwd,
                 dataDir,
+                sshActive: Boolean(parsed.sshTarget),
                 nextCheckpointNum: () => ++checkpointCounter,
                 write: io.out,
                 toggleAgentPane: () => {
@@ -3178,6 +1459,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
                   activeSessionId = id;
                   activeModeOverride = undefined;
                   activeAutonomyLevel = undefined;
+                  pendingLineScopeConfirm = null;
                   io.setModeOverride(undefined);
                   pendingShellContext.length = 0;
                   io.setSessionId(id);
@@ -3186,31 +1468,72 @@ export async function runCli(options: CliRunOptions): Promise<number> {
                 setTheme: (nextTheme) => { themeId = nextTheme; io.setThemeId(nextTheme); },
                 onModeChanged: async (nextMode) => {
                   const mappedAutonomy = permissionModeToAutonomyLevel(nextMode);
+                  const prevMode = activeModeOverride;
+                  const prevAutonomy = activeAutonomyLevel;
+                  const prevIoMode = io.getModeOverride();
+                  if (prevIoMode !== undefined) {
+                    try {
+                      await activeClient.call('session.setOverrides', {
+                        sessionId: io.getSessionId(),
+                        permissionMode: nextMode,
+                        autonomyLevel: mappedAutonomy,
+                      });
+                      activeModeOverride = nextMode;
+                      io.setModeOverride(nextMode);
+                    } catch (err) {
+                      activeModeOverride = prevMode;
+                      activeAutonomyLevel = prevAutonomy;
+                      io.setModeOverride(prevIoMode);
+                      throw err;
+                    }
+                  }
                   activeAutonomyLevel = mappedAutonomy;
                   io.setAutonomyLevel(mappedAutonomy, nextMode);
-                  if (io.getModeOverride() !== undefined) {
-                    activeModeOverride = nextMode;
-                    io.setModeOverride(nextMode);
-                    await activeClient.call('session.setOverrides', { sessionId: io.getSessionId(), permissionMode: nextMode }).catch(() => {});
-                  }
                 },
                 onAutonomyChanged: async (nextLvl, nextMode) => {
+                  const prevMode = activeModeOverride;
+                  const prevAutonomy = activeAutonomyLevel;
+                  const prevIoMode = io.getModeOverride();
+                  if (prevIoMode !== undefined) {
+                    try {
+                      await activeClient.call('session.setOverrides', {
+                        sessionId: io.getSessionId(),
+                        permissionMode: nextMode,
+                        autonomyLevel: nextLvl,
+                      });
+                      activeModeOverride = nextMode;
+                      io.setModeOverride(nextMode);
+                    } catch (err) {
+                      activeModeOverride = prevMode;
+                      activeAutonomyLevel = prevAutonomy;
+                      io.setModeOverride(prevIoMode);
+                      throw err;
+                    }
+                  }
                   activeAutonomyLevel = nextLvl;
                   io.setAutonomyLevel(nextLvl, nextMode);
-                  if (io.getModeOverride() !== undefined) {
-                    activeModeOverride = nextMode;
-                    await activeClient.call('session.setOverrides', {
-                      sessionId: io.getSessionId(),
-                      permissionMode: nextMode,
-                      autonomyLevel: nextLvl,
-                    }).catch(() => {});
-                  }
                 },
                 pushUndoPrompt: (p) => { undoStack.push(p); },
                 popUndoPrompt: () => undoStack.pop(),
                 openPalette: io.openPalette,
                 openWorkspaceModal: io.openWorkspaceModal,
                 clearScreen: io.clearTranscript,
+                onPluginsReloaded: async () => {
+                  await io.refreshTools?.();
+                },
+                listHosts: () => hostController.refreshFromClusterRoutes(),
+                switchHost: (target) => switchInteractiveHost(target, async (nextSid) => {
+                  activeModeOverride = undefined;
+                  activeAutonomyLevel = undefined;
+                  pendingShellContext.length = 0;
+                  io.resetHostState?.();
+                  io.setModeOverride(undefined);
+                  if (nextSid) {
+                    activeSessionId = nextSid;
+                    io.setSessionId(nextSid);
+                  }
+                  await io.refreshTools?.();
+                }),
                 refreshStatus: () => {},
                 exit: () => io.exitTui(),
               }),
@@ -3359,10 +1682,29 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       pendingInlineUsage = null;
       writeInline(usageLine);
     };
+    const pendingPluginPrompts: ParsedPluginPromptEvent[] = [];
+    const approvalShownAtById = new Map<string, number>();
     let repaintPromptFn: (() => void) | null = null;
     const unsubInlineEvents = client.subscribeEvents((rawEnv) => {
       const env = inlineDeltaDedup.process(rawEnv);
       if (!env) return;
+      const pluginNotify = parsePluginNotifyEvent(env.event);
+      if (pluginNotify) {
+        writeInline(`\n${formatPluginNotifyLine(pluginNotify)}\n`);
+        repaintPromptFn?.();
+        return;
+      }
+      const pluginPrompt = parsePluginPromptEvent(env.event);
+      if (pluginPrompt) {
+        if (!pendingPluginPrompts.some((p) => p.promptId === pluginPrompt.promptId)) {
+          pendingPluginPrompts.push(pluginPrompt);
+          if (pendingPluginPrompts.length === 1) {
+            writeInline(`\n${formatPluginPromptLines(pluginPrompt)}\n`);
+            repaintPromptFn?.();
+          }
+        }
+        return;
+      }
       if (env.event.type === 'settings.updated') {
         if (activeModeOverride === undefined) {
           activeAutonomyLevel = undefined;
@@ -3419,6 +1761,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
           }
         }
       } else if (env.event.type === 'approval.requested') {
+        approvalShownAtById.set(env.event.approval.id, Date.now());
         writeInline(renderApprovalCard(env.event.approval, theme));
         repaintPromptFn?.();
       } else if (env.event.type === 'queue.enqueued') {
@@ -3695,9 +2038,10 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       const buildCmdContext = (): SlashCommandContext => ({
         client: activeClient,
         sessionId: activeSessionId,
-        projectId: project.id,
+        projectId: activeProjectId,
         cwd,
         dataDir,
+        sshActive: Boolean(parsed.sshTarget),
         nextCheckpointNum: () => ++checkpointCounter,
         write: writeInline,
         toggleAgentPane: () => { agentPaneOpen = !agentPaneOpen; return agentPaneOpen; },
@@ -3705,6 +2049,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
           activeSessionId = id;
           activeModeOverride = undefined;
           activeAutonomyLevel = undefined;
+          pendingLineScopeConfirm = null;
           pendingShellContext.length = 0;
           streamedRawTurn = false;
           inlineTurnActive = false;
@@ -3716,25 +2061,67 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         getTheme: () => getEffectiveTheme(),
         setTheme: (nextTheme) => { themeId = nextTheme; },
         onModeChanged: async (nextMode) => {
-          activeAutonomyLevel = permissionModeToAutonomyLevel(nextMode);
-          if (activeModeOverride !== undefined) {
-            activeModeOverride = nextMode;
-            await activeClient.call('session.setOverrides', { sessionId: activeSessionId, permissionMode: nextMode }).catch(() => {});
+          const mappedAutonomy = permissionModeToAutonomyLevel(nextMode);
+          const prevMode = activeModeOverride;
+          const prevAutonomy = activeAutonomyLevel;
+          if (prevMode !== undefined) {
+            try {
+              await activeClient.call('session.setOverrides', {
+                sessionId: activeSessionId,
+                permissionMode: nextMode,
+                autonomyLevel: mappedAutonomy,
+              });
+              activeModeOverride = nextMode;
+            } catch (err) {
+              activeModeOverride = prevMode;
+              activeAutonomyLevel = prevAutonomy;
+              throw err;
+            }
           }
+          activeAutonomyLevel = mappedAutonomy;
         },
         onAutonomyChanged: async (nextLvl, nextMode) => {
-          activeAutonomyLevel = nextLvl;
-          if (activeModeOverride !== undefined) {
-            activeModeOverride = nextMode;
-            await activeClient.call('session.setOverrides', {
-              sessionId: activeSessionId,
-              permissionMode: nextMode,
-              autonomyLevel: nextLvl,
-            }).catch(() => {});
+          const prevMode = activeModeOverride;
+          const prevAutonomy = activeAutonomyLevel;
+          if (prevMode !== undefined) {
+            try {
+              await activeClient.call('session.setOverrides', {
+                sessionId: activeSessionId,
+                permissionMode: nextMode,
+                autonomyLevel: nextLvl,
+              });
+              activeModeOverride = nextMode;
+            } catch (err) {
+              activeModeOverride = prevMode;
+              activeAutonomyLevel = prevAutonomy;
+              throw err;
+            }
           }
+          activeAutonomyLevel = nextLvl;
         },
         openPalette: openCommandPaletteModal,
         openWorkspaceModal: openInlineWorkspaceSummary,
+        onPluginsReloaded: async () => {
+          await activeClient.call<{ tools?: unknown[] }>('tools.list', {}).catch(() => null);
+        },
+        listHosts: () => hostController.refreshFromClusterRoutes(),
+        switchHost: (target) => switchInteractiveHost(target, async (nextSid) => {
+          // Clear host-scoped prompts and streaming/tool state without sending Host A's prompt cancels to Host B.
+          pendingPluginPrompts.length = 0;
+          activeModeOverride = undefined;
+          activeAutonomyLevel = undefined;
+          pendingShellContext.length = 0;
+          streamedRawTurn = false;
+          inlineTurnActive = false;
+          pendingInlineUsage = null;
+          activeTools.clear();
+          inlineDeltaDedup.reset();
+          mdStream.reset();
+          if (nextSid) {
+            buildCmdContext().setSessionId(nextSid);
+          }
+          await activeClient.call<{ tools?: unknown[] }>('tools.list', {}).catch(() => null);
+        }),
         clearScreen: () => {
           inlineViewport.clearInline();
           if (!inlineAccessible) out('\x1b[2J\x1b[H');
@@ -3852,19 +2239,30 @@ export async function runCli(options: CliRunOptions): Promise<number> {
                   return null;
                 }
               }
-              activeAutonomyLevel = nextLvl;
-              const mapped = autonomyLevelToPermissionMode(nextLvl);
-              await activeClient.call('autonomy.set', { level: nextLvl }).catch(() => {});
-              if (activeModeOverride !== undefined) {
-                activeModeOverride = mapped;
-                await activeClient.call('session.setOverrides', {
-                  sessionId: activeSessionId,
-                  permissionMode: mapped,
-                  autonomyLevel: nextLvl,
-                }).catch(() => {});
+              const prevAutonomy = activeAutonomyLevel;
+              const prevMode = activeModeOverride;
+              try {
+                const res = await activeClient.call<{ level?: AutonomyLevel; permissionMode?: PermissionMode } | null>('autonomy.set', { level: nextLvl });
+                const appliedLvl = res?.level ?? nextLvl;
+                const appliedMode = res?.permissionMode ?? autonomyLevelToPermissionMode(appliedLvl);
+                if (activeModeOverride !== undefined) {
+                  await activeClient.call('session.setOverrides', {
+                    sessionId: activeSessionId,
+                    permissionMode: appliedMode,
+                    autonomyLevel: appliedLvl,
+                  });
+                  activeModeOverride = appliedMode;
+                }
+                activeAutonomyLevel = appliedLvl;
+                printStatus();
+                const clampedNote = appliedLvl !== nextLvl ? ` (clamped by policy from "${nextLvl}")` : '';
+                writeInline(`Autonomy set to "${appliedLvl}" (${appliedMode})${clampedNote}.\n`);
+              } catch (err) {
+                activeAutonomyLevel = prevAutonomy;
+                activeModeOverride = prevMode;
+                printStatus();
+                writeInline(`Failed to set autonomy to "${nextLvl}": ${err instanceof Error ? err.message : String(err)}\n`);
               }
-              printStatus();
-              writeInline(`Autonomy set to "${nextLvl}" (${mapped}).\n`);
             }
             return null;
           }
@@ -3873,6 +2271,10 @@ export async function runCli(options: CliRunOptions): Promise<number> {
             return null;
           }
           if (picked.id === '__modal:driver') {
+            if (parsed.sshTarget) {
+              writeInline('Driver switching is locked to "native" while --ssh is active (external harnesses run tools locally).\n');
+              return null;
+            }
             const dPicked = await invokePicker({
               title: 'Switch Session Harness / Driver',
               items: DRIVER_IDS.filter((id) => id !== 'antigravity').map((id) => ({
@@ -3924,15 +2326,30 @@ export async function runCli(options: CliRunOptions): Promise<number> {
                   return null;
                 }
               }
-              activeAutonomyLevel = permissionModeToAutonomyLevel(nextMode);
-              if (activeModeOverride !== undefined) {
-                activeModeOverride = nextMode;
-                await activeClient.call('session.setOverrides', { sessionId: activeSessionId, permissionMode: nextMode });
-              } else {
-                await activeClient.call('permissions.setMode', { mode: nextMode });
+              const prevAutonomy = activeAutonomyLevel;
+              const prevMode = activeModeOverride;
+              try {
+                const modeRes = await activeClient.call<{ mode?: PermissionMode } | null>('permissions.setMode', { mode: nextMode });
+                const appliedMode = modeRes?.mode ?? nextMode;
+                const appliedAutonomy = permissionModeToAutonomyLevel(appliedMode);
+                if (activeModeOverride !== undefined) {
+                  await activeClient.call('session.setOverrides', {
+                    sessionId: activeSessionId,
+                    permissionMode: appliedMode,
+                    autonomyLevel: appliedAutonomy,
+                  });
+                  activeModeOverride = appliedMode;
+                }
+                activeAutonomyLevel = appliedAutonomy;
+                printStatus();
+                const clampedNote = appliedMode !== nextMode ? ` (clamped by policy from "${nextMode}")` : '';
+                writeInline(`Permission mode set to "${appliedMode}"${clampedNote}.\n`);
+              } catch (err) {
+                activeAutonomyLevel = prevAutonomy;
+                activeModeOverride = prevMode;
+                printStatus();
+                writeInline(`Failed to set permission mode to "${nextMode}": ${err instanceof Error ? err.message : String(err)}\n`);
               }
-              printStatus();
-              writeInline(`Permission mode set to "${nextMode}".\n`);
             }
             return null;
           }
@@ -3968,7 +2385,15 @@ export async function runCli(options: CliRunOptions): Promise<number> {
               accessible: inlineAccessible,
             });
             if (sPicked) {
-              await activeClient.loadSessionDetail(sPicked.id);
+              const detail = await activeClient.loadSessionDetail(sPicked.id);
+              const targetSess = detail?.session
+                ?? activeClient.getState().sessions.find((s) => s.id === sPicked.id)
+                ?? sessions.find((s) => s.id === sPicked.id);
+              if (parsed.sshTarget && (!targetSess || targetSess.driverId !== 'native')) {
+                const driverLabel = targetSess ? `"${sanitizeDisplayText(targetSess.driverId)}"` : 'unknown';
+                writeInline(`Refused switching to session "${sanitizeDisplayText(sPicked.id)}" (driver ${driverLabel}) while --ssh is active: only "native" sessions are permitted.\n`);
+                return null;
+              }
               buildCmdContext().setSessionId(sPicked.id);
               printStatus();
             }
@@ -4092,31 +2517,71 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       };
 
       const resolvingApprovalIds = new Set<string>();
-      // Live keypress shortcuts on interactive TTY (instant y/a/w/n approval, Shift+Tab w/ 2-step yolo confirm, Ctrl+K/Ctrl+P palette, Ctrl+R history, Ctrl+O/F2 fleet)
+      let pendingInlineScopeConfirm: { readonly approvalId: string; readonly scope: 'session' | 'workspace'; readonly expiresAt: number } | null = null;
+      // Live keypress shortcuts on interactive TTY (case-sensitive grace-windowed y/a/w/n approval, Shift+Tab w/ 2-step yolo confirm, Ctrl+K/Ctrl+P palette, Ctrl+R history, Ctrl+O/F2 fleet)
       const onKeypress = (ch: string, key?: { name?: string; shift?: boolean; ctrl?: boolean; meta?: boolean }): void => {
         if (rlClosed || modalActive || !key) return;
-        // Instant single-key approval resolution when an approval is pending and the prompt line is empty
+        // Case-sensitive, grace-windowed single-key approval resolution when composer line is empty
+        // and no plugin prompt is awaiting input. Persistent scopes (`a`/`w`) require 2-step confirm.
         const pendingApproval = activeClient.getState().approvals.find(
           (a) => a.sessionId === activeSessionId && !resolvingApprovalIds.has(a.id),
         );
-        const lowered = (ch || '').toLowerCase();
-        if (pendingApproval && !key.ctrl && !key.meta && (rl.line === '' || rl.line === ch) && ['y', 'a', 'w', 'n'].includes(lowered)) {
+        if (pendingApproval && !approvalShownAtById.has(pendingApproval.id)) {
+          approvalShownAtById.set(pendingApproval.id, Date.now());
+        }
+        const exactCh = ch || '';
+        const shownAt = pendingApproval ? (approvalShownAtById.get(pendingApproval.id) ?? 0) : 0;
+        const graceElapsed = shownAt > 0 && Date.now() - shownAt >= 600;
+        if (
+          pendingApproval
+          && graceElapsed
+          && pendingPluginPrompts.length === 0
+          && !key.ctrl
+          && !key.meta
+          && !key.shift
+          && (rl.line === '' || rl.line === exactCh)
+          && (exactCh === 'y' || exactCh === 'a' || exactCh === 'w' || exactCh === 'n')
+        ) {
+          if (exactCh === 'a' || exactCh === 'w') {
+            const targetScope: 'session' | 'workspace' = exactCh === 'a' ? 'session' : 'workspace';
+            const confirmed =
+              pendingInlineScopeConfirm !== null
+              && pendingInlineScopeConfirm.approvalId === pendingApproval.id
+              && pendingInlineScopeConfirm.scope === targetScope
+              && Date.now() <= pendingInlineScopeConfirm.expiresAt;
+            if (!confirmed) {
+              pendingInlineScopeConfirm = {
+                approvalId: pendingApproval.id,
+                scope: targetScope,
+                expiresAt: Date.now() + 5_000,
+              };
+              rl.write(null, { ctrl: true, name: 'u' });
+              writeInline(`\nPress "${exactCh}" again within 5s to confirm persistent ${targetScope} approval for "${sanitizeDisplayText(pendingApproval.toolName)}" (n to deny).\n`);
+              safePrompt();
+              return;
+            }
+          }
+          pendingInlineScopeConfirm = null;
           resolvingApprovalIds.add(pendingApproval.id);
           rl.write(null, { ctrl: true, name: 'u' });
           void activeClient.call('approval.resolve', {
             approvalId: pendingApproval.id,
-            approved: lowered !== 'n',
-            ...(lowered === 'a' ? { scope: 'session' } : lowered === 'w' ? { scope: 'workspace' } : { scope: 'once' }),
+            approved: exactCh !== 'n',
+            ...(exactCh === 'a' ? { scope: 'session' } : exactCh === 'w' ? { scope: 'workspace' } : { scope: 'once' }),
           }).then(() => {
-            writeInline(`\nResolved approval ${pendingApproval.id} (${lowered === 'n' ? 'denied' : 'approved'}).\n`);
+            writeInline(`\nResolved approval ${pendingApproval.id} (${exactCh === 'n' ? 'denied' : 'approved'}).\n`);
             safePrompt();
           }).catch((err) => {
             writeInlineErr(`\nApproval error: ${err instanceof Error ? err.message : String(err)}\n`);
             safePrompt();
           }).finally(() => {
             resolvingApprovalIds.delete(pendingApproval.id);
+            approvalShownAtById.delete(pendingApproval.id);
           });
           return;
+        }
+        if (pendingInlineScopeConfirm) {
+          pendingInlineScopeConfirm = null;
         }
         if (key.ctrl && (key.name === 'k' || key.name === 'p')) {
           void openCommandPaletteModal().catch((err) => {
@@ -4134,9 +2599,9 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         }
         if (key.name === 'tab' && key.shift) {
           const curLevel = getInlineAutonomyLevel();
-          const nextIdx = (AUTONOMY_LEVELS.indexOf(curLevel) + 1) % AUTONOMY_LEVELS.length;
+          const curIdx = AUTONOMY_LEVELS.indexOf(curLevel);
+          const nextIdx = (curIdx + 1) % AUTONOMY_LEVELS.length;
           const nextLevel = AUTONOMY_LEVELS[nextIdx]!;
-          const mappedMode = autonomyLevelToPermissionMode(nextLevel);
           if (nextLevel === 'yolo' && Date.now() > pendingYoloConfirmUntil) {
             pendingYoloConfirmUntil = Date.now() + 5_000;
             writeInline('\n[Warning] Entering YOLO! autonomy skips confirmations. Press Shift+Tab again within 5s to confirm.\n');
@@ -4144,25 +2609,36 @@ export async function runCli(options: CliRunOptions): Promise<number> {
             return;
           }
           pendingYoloConfirmUntil = 0;
-          activeAutonomyLevel = nextLevel;
-          const applyAutonomy = activeClient.call('autonomy.set', { level: nextLevel }).then(async () => {
-            if (activeModeOverride !== undefined) {
-              activeModeOverride = mappedMode;
-              await activeClient.call('session.setOverrides', {
-                sessionId: activeSessionId,
-                permissionMode: mappedMode,
-                autonomyLevel: nextLevel,
-              }).catch(() => {});
-            }
-          });
+          const prevAutonomy = activeAutonomyLevel;
+          const prevMode = activeModeOverride;
+          const applyAutonomy = activeClient
+            .call<{ level?: AutonomyLevel; permissionMode?: PermissionMode } | null>('autonomy.set', { level: nextLevel })
+            .then(async (res) => {
+              const appliedLevel = res?.level ?? nextLevel;
+              const appliedMode = res?.permissionMode ?? autonomyLevelToPermissionMode(appliedLevel);
+              if (activeModeOverride !== undefined) {
+                await activeClient.call('session.setOverrides', {
+                  sessionId: activeSessionId,
+                  permissionMode: appliedMode,
+                  autonomyLevel: appliedLevel,
+                });
+                activeModeOverride = appliedMode;
+              }
+              activeAutonomyLevel = appliedLevel;
+              return { appliedLevel, appliedMode };
+            });
           void applyAutonomy
-            .then(() => {
-              writeInline(`\n[Autonomy cycled to ${nextLevel} (${mappedMode})]\n`);
+            .then(({ appliedLevel, appliedMode }) => {
+              const clampedNote = appliedLevel !== nextLevel ? ` (clamped by policy from ${nextLevel})` : '';
+              writeInline(`\n[Autonomy cycled to ${appliedLevel} (${appliedMode})${clampedNote}]\n`);
               printStatus();
               safePrompt();
             })
             .catch((err) => {
+              activeAutonomyLevel = prevAutonomy;
+              activeModeOverride = prevMode;
               writeInlineErr(`\nAutonomy switch error: ${err instanceof Error ? err.message : String(err)}\n`);
+              printStatus();
               safePrompt();
             });
         } else if ((key.ctrl && key.name === 'o') || key.name === 'f2') {
@@ -4217,12 +2693,37 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       process.on('SIGTERM', onSigterm);
 
       const processTuiLine = async (line: string): Promise<void> => {
+        if (pendingPluginPrompts.length > 0) {
+          const activePrompt = pendingPluginPrompts[0]!;
+          const parsedAnswer = parsePluginPromptAnswer(activePrompt, line);
+          if (parsedAnswer.invalidReason) {
+            writeInline(`${parsedAnswer.invalidReason}\n`);
+            safePrompt();
+            return;
+          }
+          pendingPluginPrompts.shift();
+          try {
+            await activeClient.call('plugins.respondPrompt', {
+              promptId: activePrompt.promptId,
+              ...(parsedAnswer.cancelled ? { cancelled: true } : { value: parsedAnswer.value, cancelled: false }),
+            });
+            writeInline(parsedAnswer.cancelled ? '[Cancelled plugin prompt]\n' : '[Responded to plugin prompt]\n');
+          } catch (err) {
+            writeInlineErr(`Plugin prompt response failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+          }
+          if (pendingPluginPrompts.length > 0) {
+            writeInline(`\n${formatPluginPromptLines(pendingPluginPrompts[0]!)}\n`);
+          }
+          safePrompt();
+          return;
+        }
         try {
           await executeSharedInteractiveLine(line, {
             out: writeInline,
             errOut: writeInlineErr,
             getSessionId: () => activeSessionId,
             buildContext: buildCmdContext,
+            getApprovalShownAt: (id) => approvalShownAtById.get(id),
           });
         } catch (err) {
           writeInlineErr(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
@@ -4235,6 +2736,10 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         if (loopResolved) return;
         loopResolved = true;
         unsubInlineEvents();
+        while (pendingPluginPrompts.length > 0) {
+          const unanswered = pendingPluginPrompts.shift()!;
+          void activeClient.call('plugins.respondPrompt', { promptId: unanswered.promptId, cancelled: true }).catch(() => {});
+        }
         process.stdin.off('keypress', onKeypress);
         rl.off('SIGINT', onSigint);
         process.off('SIGINT', onSigint);
@@ -4253,6 +2758,9 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         processingAccessibleLine = true;
         lineChain = lineChain
           .then(() => processTuiLine(next))
+          .catch((err) => {
+            writeInlineErr(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+          })
           .finally(() => {
             processingAccessibleLine = false;
             if (queuedAccessibleLines.length > 0 && !pendingAccessibleLineResolver) {
@@ -4274,7 +2782,12 @@ export async function runCli(options: CliRunOptions): Promise<number> {
           drainAccessibleLines();
           return;
         }
-        lineChain = lineChain.then(() => processTuiLine(line));
+        lineChain = lineChain
+          .then(() => processTuiLine(line))
+          .catch((err) => {
+            writeInlineErr(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+            safePrompt();
+          });
       });
       rl.on('close', () => {
         rlClosed = true;
@@ -4295,10 +2808,95 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     });
     return 0;
     } finally {
+      hostController.dispose();
       if (sshClient) {
         try { await sshClient.close(); } catch { /* ignore */ }
       }
     }
+  } finally {
+    const hasTransientCleanup =
+      transientRuleIds.length > 0
+      || priorConfigToRestore.size > 0
+      || overrideSessionToRestore !== null;
+    if (client) {
+      let cleanupClient: GoodVibesClient | null = null;
+      let ownsCleanupClient = false;
+      if (hasTransientCleanup) {
+        if (isStillOnBootstrapHost() && client.getState().connection === 'connected') {
+          cleanupClient = client;
+        } else if (bootstrapHostWsUrl) {
+          // Never mutate a foreign peer host with the original host's transient rules/config/overrides,
+          // and recover when the main client disconnected (e.g. `goodvibes run` with `reconnect: false`):
+          // reconnect briefly to the original bootstrap host to restore cleanly instead.
+          const candidate = new GoodVibesClient({
+            wsUrl: bootstrapHostWsUrl,
+            token: bootstrapHostToken,
+            reconnect: false,
+            compact: true,
+          });
+          const connected = await candidate.connect().then(() => true).catch(() => false);
+          if (connected) {
+            cleanupClient = candidate;
+            ownsCleanupClient = true;
+          } else {
+            candidate.disconnect();
+          }
+        }
+      }
+      const cleanupFailures: string[] = [];
+      if (cleanupClient) {
+        try {
+          for (const ruleId of transientRuleIds) {
+            await cleanupClient.call('permissions.rules.revoke', { id: ruleId }).catch(() => {
+              cleanupFailures.push(`revoke transient rule ${ruleId}`);
+            });
+          }
+          const configEntries = [...priorConfigToRestore.entries()].reverse();
+          for (const [key, prior] of configEntries) {
+            if (!prior.exists) {
+              await cleanupClient.call('settings.delete', { key }).catch(() => {
+                cleanupFailures.push(`delete transient config "${key}"`);
+              });
+            } else {
+              await cleanupClient.call('settings.set', { key, value: prior.value }).catch(() => {
+                cleanupFailures.push(`restore config "${key}"`);
+              });
+            }
+          }
+          if (overrideSessionToRestore) {
+            if (overrideSessionToRestore.previous) {
+              await cleanupClient.call('session.setOverrides', {
+                sessionId: overrideSessionToRestore.sessionId,
+                replace: true,
+                ...(overrideSessionToRestore.previous.permissionMode ? { permissionMode: overrideSessionToRestore.previous.permissionMode } : {}),
+                ...(overrideSessionToRestore.previous.autonomyLevel ? { autonomyLevel: overrideSessionToRestore.previous.autonomyLevel } : {}),
+                ...(overrideSessionToRestore.previous.reasoningEffort ? { reasoningEffort: overrideSessionToRestore.previous.reasoningEffort } : {}),
+                ...(overrideSessionToRestore.previous.systemPrompt ? { systemPrompt: overrideSessionToRestore.previous.systemPrompt } : {}),
+              }).catch(() => {
+                cleanupFailures.push(`restore session overrides on ${overrideSessionToRestore!.sessionId}`);
+              });
+            } else {
+              await cleanupClient.call('session.setOverrides', { sessionId: overrideSessionToRestore.sessionId, clear: true }).catch(() => {
+                cleanupFailures.push(`clear session overrides on ${overrideSessionToRestore!.sessionId}`);
+              });
+            }
+          }
+        } finally {
+          if (ownsCleanupClient) {
+            cleanupClient.disconnect();
+          }
+        }
+      } else if (hasTransientCleanup && !embeddedDaemon) {
+        cleanupFailures.push('could not reconnect to daemon to restore transient CLI overrides/rules/config');
+      }
+      if (cleanupFailures.length > 0 && !embeddedDaemon) {
+        errOut(`Warning: Failed to clean up transient CLI overrides on daemon: ${stripAllAnsi(cleanupFailures.join('; '))}\n`);
+      }
+      client.disconnect();
+    }
+    if (embeddedDaemon) await embeddedDaemon.stop();
+    if (ephemeralStandaloneDir) rmSync(ephemeralStandaloneDir, { recursive: true, force: true });
+  }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
@@ -4307,1043 +2905,5 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       errOut(`Error: ${stripAllAnsi(msg)}\n`);
     }
     return 1;
-  } finally {
-    if (client) {
-      for (const ruleId of transientRuleIds) {
-        await client.call('permissions.rules.revoke', { id: ruleId }).catch(() => {});
-      }
-      const configEntries = [...priorConfigToRestore.entries()].reverse();
-      for (const [key, prior] of configEntries) {
-        if (!prior.exists) {
-          await client.call('settings.delete', { key }).catch(() => {});
-        } else {
-          await client.call('settings.set', { key, value: prior.value }).catch(() => {});
-        }
-      }
-      if (overrideSessionToRestore) {
-        if (overrideSessionToRestore.previous) {
-          await client.call('session.setOverrides', {
-            sessionId: overrideSessionToRestore.sessionId,
-            replace: true,
-            ...(overrideSessionToRestore.previous.permissionMode ? { permissionMode: overrideSessionToRestore.previous.permissionMode } : {}),
-            ...(overrideSessionToRestore.previous.autonomyLevel ? { autonomyLevel: overrideSessionToRestore.previous.autonomyLevel } : {}),
-            ...(overrideSessionToRestore.previous.reasoningEffort ? { reasoningEffort: overrideSessionToRestore.previous.reasoningEffort } : {}),
-            ...(overrideSessionToRestore.previous.systemPrompt ? { systemPrompt: overrideSessionToRestore.previous.systemPrompt } : {}),
-          }).catch(() => {});
-        } else {
-          await client.call('session.setOverrides', { sessionId: overrideSessionToRestore.sessionId, clear: true }).catch(() => {});
-        }
-      }
-      client.disconnect();
-    }
-    if (embeddedDaemon) await embeddedDaemon.stop();
-    if (ephemeralStandaloneDir) rmSync(ephemeralStandaloneDir, { recursive: true, force: true });
   }
-}
-
-const MAX_STREAM_JSON_FREE_TEXT_CHARS = 1000;
-const STREAM_JSON_FREE_TEXT_KEYS = new Set(['error', 'reason', 'question', 'summary', 'detail', 'label']);
-const STREAM_JSON_STRIPPED_TOOL_KEYS = new Set(['args', 'rawArgs', 'arguments', 'input', 'params']);
-
-function boundStreamJsonFreeText(value: unknown): unknown {
-  if (typeof value !== 'string') return value;
-  const masked = redactLocalText(value);
-  return masked.length > MAX_STREAM_JSON_FREE_TEXT_CHARS
-    ? `${masked.slice(0, MAX_STREAM_JSON_FREE_TEXT_CHARS)}...`
-    : masked;
-}
-
-function sanitizeStreamJsonObject(raw: Record<string, unknown>, isDeltaEvent: boolean, omitAccumulated: boolean): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(raw)) {
-    if (STREAM_JSON_STRIPPED_TOOL_KEYS.has(k)) continue;
-    if (isDeltaEvent && omitAccumulated && (k === 'accumulated' || k === 'content')) continue;
-    if (k === 'delta' && typeof v === 'string') {
-      out[k] = redactLocalText(v);
-    } else if (STREAM_JSON_FREE_TEXT_KEYS.has(k)) {
-      out[k] = boundStreamJsonFreeText(v);
-    } else if (v && typeof v === 'object' && !Array.isArray(v)) {
-      out[k] = sanitizeStreamJsonObject(v as Record<string, unknown>, false, false);
-    } else {
-      out[k] = v;
-    }
-  }
-  return out;
-}
-
-export function sanitizeStreamJsonEnvelope(env: EventEnvelope, omitAccumulated: boolean): Record<string, unknown> {
-  const isDelta = env.event.type === 'turn.delta' || env.event.type === 'turn.thinking_delta';
-  return {
-    schemaVersion: HEADLESS_SCHEMA_VERSION,
-    ...env,
-    event: sanitizeStreamJsonObject(env.event as unknown as Record<string, unknown>, isDelta, omitAccumulated),
-  };
-}
-
-export function classifyTurnFailureStopReason(errorMessage: string): HeadlessStopReason {
-  const lower = errorMessage.toLowerCase();
-  if (
-    lower.includes('context_overflow')
-    || lower.includes('context length')
-    || lower.includes('context window')
-    || lower.includes('maximum context')
-    || lower.includes('too many tokens')
-    || lower.includes('prompt is too long')
-  ) {
-    return 'context_overflow';
-  }
-  if (
-    lower.includes('preflight')
-    || lower.includes('api key')
-    || lower.includes('not authenticated')
-    || lower.includes('no provider')
-    || lower.includes('missing credentials')
-    || lower.includes('unauthorized')
-  ) {
-    return 'preflight_failed';
-  }
-  return 'error';
-}
-
-async function cancelWithGrace(client: GoodVibesClient, sessionId: string): Promise<boolean> {
-  let t: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      client.call<{ ok?: boolean; cancelled?: boolean } | null>('turn.cancel', { sessionId }).then(
-        (res) => res?.cancelled === true,
-        () => false,
-      ),
-      new Promise<boolean>((r) => {
-        t = setTimeout(() => r(false), 1_500);
-        (t as unknown as { unref?: () => void }).unref?.();
-      }),
-    ]);
-  } finally {
-    if (t !== undefined) clearTimeout(t);
-  }
-}
-
-type QueueDeleteOutcome = 'deleted' | 'not_found' | 'unknown';
-
-async function queueDeleteWithGrace(client: GoodVibesClient, sessionId: string, itemId: string): Promise<QueueDeleteOutcome> {
-  let t: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      client.call<{ ok?: boolean; deleted?: boolean } | null>('queue.delete', { sessionId, itemId }).then(
-        (res): QueueDeleteOutcome => {
-          if (res?.deleted === true) return 'deleted';
-          if (res?.ok === true && res?.deleted === false) return 'not_found';
-          return 'unknown';
-        },
-        (): QueueDeleteOutcome => 'unknown',
-      ),
-      new Promise<QueueDeleteOutcome>((r) => {
-        t = setTimeout(() => r('unknown'), 1_500);
-        (t as unknown as { unref?: () => void }).unref?.();
-      }),
-    ]);
-  } finally {
-    if (t !== undefined) clearTimeout(t);
-  }
-}
-
-interface CancelDetailSnapshot {
-  readonly session?: { readonly activeTurnId?: string | null | undefined } | null | undefined;
-  readonly messages?: readonly { readonly id?: string | undefined; readonly role?: string | undefined; readonly turnId?: string | undefined }[] | undefined;
-  readonly queued?: readonly { readonly id?: string | undefined }[] | undefined;
-}
-
-async function sessionDetailWithGrace(client: GoodVibesClient, sessionId: string): Promise<CancelDetailSnapshot | null> {
-  let t: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      client.call<CancelDetailSnapshot | null>('session.detail', { sessionId }).then(
-        (res) => (res && typeof res === 'object' ? res : null),
-        () => null,
-      ),
-      new Promise<null>((r) => {
-        t = setTimeout(() => r(null), 1_500);
-        (t as unknown as { unref?: () => void }).unref?.();
-      }),
-    ]);
-  } finally {
-    if (t !== undefined) clearTimeout(t);
-  }
-}
-
-const READONLY_FS_ERRNO_CODES: ReadonlySet<string> = new Set(['EROFS', 'EACCES', 'EPERM']);
-
-function isReadOnlyFilesystemError(err: unknown): boolean {
-  if (!err || typeof err !== 'object' || err instanceof NativeIntakeJournalError) {
-    return false;
-  }
-  const code = (err as NodeJS.ErrnoException).code;
-  return typeof code === 'string' && READONLY_FS_ERRNO_CODES.has(code);
-}
-
-function isConfirmedPreStartRpcRefusal(
-  err: unknown,
-  client: GoodVibesClient,
-  bufferedEnvelopes: readonly EventEnvelope[],
-  sessionId: string,
-): boolean {
-  if (client.getState().connection !== 'connected') {
-    return false;
-  }
-  const sawTurnActivity = bufferedEnvelopes.some(
-    (env) =>
-      env.sessionId === sessionId
-      && (env.event.type === 'turn.started'
-        || env.event.type === 'turn.delta'
-        || env.event.type === 'turn.tool_call'
-        || env.event.type === 'turn.completed'
-        || env.event.type === 'turn.failed'
-        || env.event.type === 'turn.cancelled'
-        || env.event.type === 'queue.enqueued'),
-  );
-  if (sawTurnActivity) {
-    return false;
-  }
-  const name = err instanceof Error ? err.name : '';
-  if (name === 'AbortError' || name === 'TimeoutError' || name === 'TypeError') {
-    return false;
-  }
-  const msg = err instanceof Error ? err.message : String(err);
-  if (
-    /^RPC\s+"[^"]+"\s+timed out\b/i.test(msg)
-    || /\b(WebSocket disconnected|GoodVibes client is not connected|Client disconnected|Client logged out|WebSocket failed to connect|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|socket hang up|network error|fetch failed)\b/i.test(msg)
-  ) {
-    return false;
-  }
-  return true;
-}
-
-async function executeHeadlessRun(
-  client: GoodVibesClient,
-  sessionId: string,
-  parsed: ParsedCliArgs,
-  out: (s: string) => void,
-  errOut: (s: string) => void,
-  stdinOverrideText?: string | undefined,
-  parsedSchemaObj?: Record<string, unknown> | undefined,
-  intakeMeta?: {
-    readonly intakeJournal: NativeConversationIntakeJournal;
-    readonly binding: IntakeBinding;
-    readonly resumedRecord?: NativeIntakeJournalRecord | undefined;
-  } | undefined,
-): Promise<number> {
-  // Capture durable intake record BEFORE dispatching `turn.send` so crashes/disconnects are recoverable.
-  // Fail closed on EVERY `NativeIntakeJournalError` and any non-ROFS persistence error (`exitCodeForStopReason('native-unknown')`);
-  // allow best-effort fallback strictly for read-only filesystem errno codes (`EROFS`, `EACCES`, `EPERM`).
-  let intakeRecord: NativeIntakeJournalRecord | undefined;
-  if (intakeMeta) {
-    try {
-      const now = Date.now();
-      const requestId = intakeMeta.resumedRecord?.command.requestId ?? `req_${now}_${Math.random().toString(36).slice(2, 8)}`;
-      const inputId = intakeMeta.resumedRecord?.command.inputId ?? `inp_${now}_${Math.random().toString(36).slice(2, 8)}`;
-      const expectedRequestId = intakeMeta.resumedRecord ? intakeMeta.resumedRecord.command.requestId : null;
-      intakeRecord = intakeMeta.intakeJournal.save(
-        intakeMeta.binding,
-        {
-          command: {
-            requestId,
-            inputId,
-            text: parsed.prompt ?? '',
-          },
-          sessionId,
-          state: intakeMeta.resumedRecord?.state ?? 'captured',
-          stage: 'routing',
-          route: null,
-          reason: null,
-        },
-        expectedRequestId,
-      );
-    } catch (err) {
-      if (!isReadOnlyFilesystemError(err)) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (parsed.output === 'json' || parsed.output === 'stream-json') {
-          out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', sessionId, error: msg })}\n`);
-        } else {
-          errOut(`Error: ${stripAllAnsi(msg)}\n`);
-        }
-        return exitCodeForStopReason('native-unknown');
-      }
-      // Read-only filesystem fallback: proceed best-effort strictly for EROFS / EACCES / EPERM
-    }
-  }
-
-  return new Promise<number>((resolveRun) => {
-    let settled = false;
-    let cancelling = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let sendResolved = false;
-    let targetTurnId: string | undefined;
-    let queuedMessageId: string | undefined;
-    let modelTurnsObserved = 0;
-    const activeToolWave = new Set<string>();
-    const usageByTurnKey = new Map<string, TurnUsage>();
-    const headlessDeltaDedup = new StreamingDeltaDeduplicator();
-    let emittedTextDelta = false;
-
-    const recordTurnUsage = (sid: string, turnId: string | undefined, u: TurnUsage): TurnUsage => {
-      const key = `${sid}:${turnId ?? 'default'}`;
-      const prev = usageByTurnKey.get(key);
-      // Within a single `(sessionId, turnId)`, drivers may emit cumulative step updates (take max so
-      // `--max-budget-usd` never double-counts); across distinct turns & child sessions, sum totals!
-      const merged: TurnUsage = prev
-        ? {
-            inputTokens: Math.max(prev.inputTokens, u.inputTokens),
-            outputTokens: Math.max(prev.outputTokens, u.outputTokens),
-            ...(prev.cacheReadTokens !== undefined || u.cacheReadTokens !== undefined
-              ? { cacheReadTokens: Math.max(prev.cacheReadTokens ?? 0, u.cacheReadTokens ?? 0) }
-              : {}),
-            ...(prev.cacheWriteTokens !== undefined || u.cacheWriteTokens !== undefined
-              ? { cacheWriteTokens: Math.max(prev.cacheWriteTokens ?? 0, u.cacheWriteTokens ?? 0) }
-              : {}),
-            ...(prev.costUsd !== undefined || u.costUsd !== undefined
-              ? { costUsd: Math.max(prev.costUsd ?? 0, u.costUsd ?? 0) }
-              : {}),
-          }
-        : u;
-      usageByTurnKey.set(key, merged);
-      return getAggregateUsage()!;
-    };
-
-    const getAggregateUsage = (): TurnUsage | undefined => {
-      if (usageByTurnKey.size === 0) return undefined;
-      let inputTokens = 0;
-      let outputTokens = 0;
-      let cacheReadTokens = 0;
-      let cacheWriteTokens = 0;
-      let hasCacheRead = false;
-      let hasCacheWrite = false;
-      let costUsd = 0;
-      let hasCost = false;
-      for (const u of usageByTurnKey.values()) {
-        inputTokens += u.inputTokens;
-        outputTokens += u.outputTokens;
-        if (u.cacheReadTokens !== undefined) { cacheReadTokens += u.cacheReadTokens; hasCacheRead = true; }
-        if (u.cacheWriteTokens !== undefined) { cacheWriteTokens += u.cacheWriteTokens; hasCacheWrite = true; }
-        if (u.costUsd !== undefined) { costUsd += u.costUsd; hasCost = true; }
-      }
-      return {
-        inputTokens,
-        outputTokens,
-        ...(hasCacheRead ? { cacheReadTokens } : {}),
-        ...(hasCacheWrite ? { cacheWriteTokens } : {}),
-        ...(hasCost ? { costUsd } : {}),
-      };
-    };
-    const bufferedEnvelopes: EventEnvelope[] = [];
-    let stdinPermRl: ReturnType<typeof createInterface> | null = null;
-    let stdinClosed = false;
-    const pendingApprovalIds = new Set<string>();
-    const preloadedDecisions = new Map<string, { readonly approved: boolean; readonly scope: 'once' | 'session' | 'workspace'; readonly reason?: string | undefined }>();
-    const wildcardDecisions: Array<{ readonly approved: boolean; readonly scope: 'once' | 'session' | 'workspace'; readonly reason?: string | undefined }> = [];
-    const trackedChildSessions = new Set<string>();
-    const runningChildSessions = new Set<string>();
-    const childFailures: string[] = [];
-    let pendingParentCompletion: { readonly finalContent: string } | null = null;
-
-    // Seed any pre-existing descendant sessions (including multi-level grandchildren on --resume)
-    {
-      const allSessions = client.getState().sessions;
-      let added = true;
-      while (added) {
-        added = false;
-        for (const s of allSessions) {
-          if (
-            !trackedChildSessions.has(s.id)
-            && s.parentSessionId
-            && (s.parentSessionId === sessionId || trackedChildSessions.has(s.parentSessionId))
-          ) {
-            trackedChildSessions.add(s.id);
-            if (s.status === 'running' || s.status === 'waiting_approval' || Boolean(s.activeTurnId)) {
-              runningChildSessions.add(s.id);
-            }
-            added = true;
-          }
-        }
-      }
-    }
-
-    const cancelRunningChildren = async (): Promise<void> => {
-      if (runningChildSessions.size === 0) return;
-      const targets = [...runningChildSessions];
-      runningChildSessions.clear();
-      await Promise.all(targets.map((cid) => cancelWithGrace(client, cid)));
-    };
-
-    const finish = (code: number, keepIntakeForRecovery = false): void => {
-      if (settled) return;
-      settled = true;
-      if (timer) { clearTimeout(timer); timer = null; }
-      if (stdinPermRl) { try { stdinPermRl.close(); } catch { /* ignore */ } stdinPermRl = null; }
-      process.off('SIGINT', onSignal);
-      process.off('SIGTERM', onSignal);
-      unsub();
-      unsubState();
-      if (intakeMeta && !keepIntakeForRecovery && intakeRecord) {
-        try {
-          intakeMeta.intakeJournal.remove(
-            intakeMeta.binding,
-            intakeRecord.command.requestId,
-            intakeRecord.command.inputId,
-          );
-        } catch { /* ignore */ }
-      }
-      resolveRun(code);
-    };
-
-    const resolveApprovalNow = (
-      approvalId: string,
-      approved: boolean,
-      scope: 'once' | 'session' | 'workspace',
-      reason?: string,
-    ): void => {
-      pendingApprovalIds.delete(approvalId);
-      void client.call('approval.resolve', {
-        approvalId,
-        approved,
-        scope,
-        ...(reason ? { reason } : {}),
-      }).catch(() => {});
-    };
-
-    const handleInteractivePermissionLine = (line: string, deferIfUnknown = false): void => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      try {
-        const msg = JSON.parse(trimmed) as { approvalId?: unknown; approved?: unknown; scope?: unknown; reason?: unknown };
-        if (typeof msg.approved === 'boolean') {
-          const scope = msg.scope === 'session' || msg.scope === 'workspace' ? msg.scope : 'once';
-          const reason = typeof msg.reason === 'string' ? msg.reason : undefined;
-          if (msg.approvalId === '*' || msg.approvalId === undefined) {
-            const nextPending = pendingApprovalIds.values().next().value as string | undefined;
-            if (nextPending) {
-              resolveApprovalNow(nextPending, msg.approved, scope, reason);
-            } else {
-              wildcardDecisions.push({ approved: msg.approved, scope, reason });
-            }
-            return;
-          }
-          if (typeof msg.approvalId === 'string') {
-            if (deferIfUnknown && !pendingApprovalIds.has(msg.approvalId)) {
-              preloadedDecisions.set(msg.approvalId, { approved: msg.approved, scope, reason });
-            } else {
-              resolveApprovalNow(msg.approvalId, msg.approved, scope, reason);
-            }
-          }
-        }
-      } catch { /* ignore malformed stdin line */ }
-    };
-
-    // Interactive stdin NDJSON permission responses in stream-json when bare `--answer-permissions` is passed
-    if (parsed.answerPermissions === 'stdin' && parsed.output === 'stream-json') {
-      if (stdinOverrideText !== undefined) {
-        for (const line of stdinOverrideText.split('\n')) {
-          handleInteractivePermissionLine(line, true);
-        }
-        stdinClosed = true;
-      } else {
-        stdinPermRl = createInterface({ input: process.stdin });
-        stdinPermRl.on('line', (line) => handleInteractivePermissionLine(line, false));
-        stdinPermRl.on('close', () => {
-          stdinClosed = true;
-          for (const approvalId of [...pendingApprovalIds]) {
-            resolveApprovalNow(approvalId, false, 'once', 'Permission stdin closed before approval response');
-          }
-        });
-      }
-    }
-
-    const finishAfterCancellingChildren = (code: number, emit: () => void): void => {
-      if (settled || cancelling) return;
-      cancelling = true;
-      if (timer) { clearTimeout(timer); timer = null; }
-      unsub();
-      unsubState();
-      void cancelRunningChildren().finally(() => {
-        if (settled) return;
-        emit();
-        finish(code);
-      });
-    };
-
-    const promoteIntakeRecord = (ack: { readonly queued: boolean; readonly messageId: string; readonly turnId?: string }): void => {
-      if (!intakeMeta || !intakeRecord) return;
-      try {
-        intakeRecord = intakeMeta.intakeJournal.save(
-          intakeMeta.binding,
-          {
-            command: intakeRecord.command,
-            sessionId,
-            ...(ack.turnId ? { turnId: ack.turnId } : {}),
-            state: ack.turnId ? 'turn' : 'processing',
-            stage: 'deciding',
-            route: 'converse',
-            reason: null,
-            ...(ack.turnId
-              ? { execution: { sourceRevision: 1, target: ack.turnId } }
-              : { dispatch: { sourceRevision: 1 } }),
-          },
-          intakeRecord.command.requestId,
-        );
-      } catch { /* ignore journal update errors */ }
-    };
-
-    const cancelAndFinish = (stopReason: HeadlessStopReason, emit: () => void, keepIfUnconfirmed = true): void => {
-      if (settled || cancelling) return;
-      cancelling = true;
-      if (timer) { clearTimeout(timer); timer = null; }
-      unsubState();
-      const cancelTurnIfStillActive = async (expectedTurnId: string): Promise<boolean> => {
-        const hasBufferedTerminal = bufferedEnvelopes.some(
-          (env) =>
-            env.sessionId === sessionId
-            && (env.event.type === 'turn.completed' || env.event.type === 'turn.failed' || env.event.type === 'turn.cancelled')
-            && env.event.turnId === expectedTurnId,
-        );
-        if (hasBufferedTerminal) {
-          return false;
-        }
-        const detail = await sessionDetailWithGrace(client, sessionId);
-        const activeTurnId = detail?.session?.activeTurnId;
-        if (typeof activeTurnId === 'string' && activeTurnId.length > 0 && activeTurnId !== expectedTurnId) {
-          return false;
-        }
-        if (
-          activeTurnId === null
-          && detail?.messages?.some((m) => m.turnId === expectedTurnId && m.role === 'assistant')
-        ) {
-          return false;
-        }
-        return cancelWithGrace(client, sessionId);
-      };
-      const cancelQueuedItemSafely = async (itemId: string): Promise<boolean> => {
-        const outcome = await queueDeleteWithGrace(client, sessionId, itemId);
-        if (outcome === 'deleted') return true;
-        if (outcome === 'unknown') return false;
-        const detail = await sessionDetailWithGrace(client, sessionId);
-        if (!detail || !Array.isArray(detail.messages) || !Array.isArray(detail.queued)) {
-          return false;
-        }
-        const userMsg = detail.messages.find(
-          (m) => m.role === 'user' && m.id === itemId && typeof m.turnId === 'string' && m.turnId.length > 0,
-        );
-        if (userMsg?.turnId) {
-          if (detail.session?.activeTurnId === userMsg.turnId) {
-            const cancelled = await cancelWithGrace(client, sessionId);
-            if (!cancelled) {
-              promoteIntakeRecord({ queued: false, messageId: itemId, turnId: userMsg.turnId });
-              return false;
-            }
-            return true;
-          }
-          promoteIntakeRecord({ queued: false, messageId: itemId, turnId: userMsg.turnId });
-          return false;
-        }
-        const inQueued = detail.queued.some((q) => q.id === itemId);
-        const inMessages = detail.messages.some((m) => m.id === itemId);
-        if (!inQueued && !inMessages) {
-          return true;
-        }
-        return false;
-      };
-      const performCancel = async (): Promise<boolean> => {
-        await cancelRunningChildren();
-        if (!sendResolved) {
-          let ackTimer: ReturnType<typeof setTimeout> | undefined;
-          const ack = await Promise.race([
-            sendPromise.catch(() => null),
-            new Promise<null>((r) => {
-              ackTimer = setTimeout(() => r(null), 500);
-              (ackTimer as unknown as { unref?: () => void }).unref?.();
-            }),
-          ]);
-          if (ackTimer !== undefined) clearTimeout(ackTimer);
-          unsub();
-          if (ack?.queued && !ack.turnId) {
-            const dequeuedEnv = bufferedEnvelopes.find(
-              (env) =>
-                env.sessionId === sessionId
-                && env.event.type === 'queue.dequeued'
-                && env.event.itemId === ack.messageId,
-            );
-            if (dequeuedEnv && dequeuedEnv.event.type === 'queue.dequeued') {
-              promoteIntakeRecord({ queued: false, messageId: ack.messageId, turnId: dequeuedEnv.event.turnId });
-              return cancelTurnIfStillActive(dequeuedEnv.event.turnId);
-            }
-            return cancelQueuedItemSafely(ack.messageId);
-          }
-          if (ack?.turnId) {
-            const cancelled = await cancelTurnIfStillActive(ack.turnId);
-            if (!cancelled) {
-              promoteIntakeRecord(ack);
-            }
-            return cancelled;
-          }
-          // `turn.send` never acknowledged before cancellation timeout: server state is unknown!
-          return false;
-        }
-        unsub();
-        if (queuedMessageId && !targetTurnId) {
-          return cancelQueuedItemSafely(queuedMessageId);
-        }
-        return targetTurnId ? cancelTurnIfStillActive(targetTurnId) : cancelWithGrace(client, sessionId);
-      };
-      void performCancel().then((confirmed) => {
-        if (settled) return;
-        emit();
-        finish(exitCodeForStopReason(stopReason), keepIfUnconfirmed && !confirmed);
-      });
-    };
-
-    const emitFinalFrame = (payload: Record<string, unknown>): void => {
-      const aggregateUsage = getAggregateUsage();
-      if (parsed.output === 'json') {
-        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ...payload, ...(aggregateUsage ? { usage: aggregateUsage } : {}) })}\n`);
-      } else if (parsed.output === 'stream-json') {
-        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ...payload, ...(aggregateUsage ? { usage: aggregateUsage } : {}) })}\n`);
-      }
-    };
-
-    const onSignal = (): void => {
-      cancelAndFinish('cancelled', () => {
-        emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: '' });
-      }, true);
-    };
-
-    process.on('SIGINT', onSignal);
-    process.on('SIGTERM', onSignal);
-
-    const unsubState = client.subscribeState((st) => {
-      if (st.connection === 'disconnected' && !settled && !cancelling) {
-        if (parsed.output === 'json' || parsed.output === 'stream-json') {
-          emitFinalFrame({ ok: false, stopReason: 'disconnected', sessionId, error: 'Daemon connection lost during headless run' });
-        } else {
-          errOut('Daemon connection lost during headless run.\n');
-        }
-        finish(exitCodeForStopReason('disconnected'), true);
-      }
-    });
-
-    if (parsed.timeoutMs && parsed.timeoutMs > 0) {
-      timer = setTimeout(() => {
-        cancelAndFinish('timeout', () => {
-          if (parsed.output === 'json' || parsed.output === 'stream-json') {
-            emitFinalFrame({ ok: false, stopReason: 'timeout', sessionId, error: 'Timed out waiting for turn completion' });
-          } else {
-            errOut('Timed out waiting for turn completion.\n');
-          }
-        }, true);
-      }, parsed.timeoutMs);
-    }
-
-    const extractEventTurnId = (ev: EventEnvelope['event']): string | undefined => {
-      if (ev.type === 'approval.requested') return ev.approval.turnId;
-      if ('turnId' in ev) return (ev as { turnId?: string }).turnId;
-      return undefined;
-    };
-
-    const processEnvelope = (rawEnv: EventEnvelope): void => {
-      if (settled || cancelling) return;
-      if (rawEnv.sessionId !== sessionId) return;
-
-      const env = headlessDeltaDedup.process(rawEnv);
-      if (!env) return;
-
-      if (queuedMessageId && !targetTurnId) {
-        if (env.event.type === 'queue.dequeued' && env.event.itemId === queuedMessageId) {
-          targetTurnId = env.event.turnId;
-          promoteIntakeRecord({ queued: false, messageId: queuedMessageId, turnId: env.event.turnId });
-        } else if (env.event.type === 'queue.deleted' && env.event.itemId === queuedMessageId) {
-          emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: '' });
-          finish(exitCodeForStopReason('cancelled'));
-        }
-        return;
-      }
-
-      const evTurnId = extractEventTurnId(env.event);
-      if (targetTurnId && evTurnId && evTurnId !== targetTurnId) return;
-
-      if (parsed.output === 'stream-json') {
-        out(`${JSON.stringify(sanitizeStreamJsonEnvelope(env, Boolean(parsed.omitAccumulated)))}\n`);
-      } else if (parsed.output === 'text' && env.event.type === 'turn.delta') {
-        emittedTextDelta = true;
-        out(env.event.delta);
-      }
-
-      if (env.event.type === 'turn.usage') {
-        const agg = recordTurnUsage(sessionId, evTurnId, env.event.usage);
-        if (agg.costUsd !== undefined && parsed.maxBudgetUsd !== undefined && agg.costUsd > parsed.maxBudgetUsd) {
-          cancelAndFinish('budget_exceeded', () => {
-            if (parsed.output === 'json' || parsed.output === 'stream-json') {
-              emitFinalFrame({ ok: false, stopReason: 'budget_exceeded', sessionId, error: `Exceeded --max-budget-usd ($${parsed.maxBudgetUsd})` });
-            } else {
-              errOut(`Exceeded --max-budget-usd ($${parsed.maxBudgetUsd}).\n`);
-            }
-          }, true);
-          return;
-        }
-      }
-
-      if (env.event.type === 'turn.tool_call' && env.event.tool.status === 'running') {
-        // Only trip --max-turns when a NEW tool wave begins after maxTurns waves already completed,
-        // so `--max-turns 1` allows 1 tool wave AND lets the model synthesize its final text answer!
-        if (activeToolWave.size === 0 && parsed.maxTurns !== undefined && modelTurnsObserved >= parsed.maxTurns) {
-          cancelAndFinish('max_turns', () => {
-            if (parsed.output === 'json' || parsed.output === 'stream-json') {
-              emitFinalFrame({ ok: false, stopReason: 'max_turns', sessionId, error: `Exceeded --max-turns (${parsed.maxTurns})` });
-            } else {
-              errOut(`Exceeded --max-turns (${parsed.maxTurns}).\n`);
-            }
-          }, true);
-          return;
-        }
-        activeToolWave.add(env.event.tool.callId);
-      }
-
-      if (env.event.type === 'turn.tool_result') {
-        activeToolWave.delete(env.event.callId);
-        // Count completed tool-call waves (not individual parallel tool calls)
-        if (activeToolWave.size === 0) {
-          modelTurnsObserved += 1;
-        }
-      }
-
-      if (env.event.type === 'approval.resolved') {
-        pendingApprovalIds.delete(env.event.approval.id);
-      } else if (env.event.type === 'approval.requested') {
-        // In interactive stdin mode under stream-json, use preloaded/live stdin NDJSON responses or fail-closed on EOF
-        if (parsed.answerPermissions === 'stdin' && parsed.output === 'stream-json') {
-          const approvalId = env.event.approval.id;
-          const exact = preloadedDecisions.get(approvalId);
-          if (exact) {
-            preloadedDecisions.delete(approvalId);
-            resolveApprovalNow(approvalId, exact.approved, exact.scope, exact.reason);
-            return;
-          }
-          const wildcard = wildcardDecisions.shift();
-          if (wildcard) {
-            resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason);
-            return;
-          }
-          if (stdinClosed) {
-            resolveApprovalNow(approvalId, false, 'once', 'Permission stdin closed before approval response');
-            return;
-          }
-          pendingApprovalIds.add(approvalId);
-          return;
-        }
-        const allow = parsed.answerPermissions === 'allow';
-        void client.call('approval.resolve', {
-          approvalId: env.event.approval.id,
-          approved: allow,
-          scope: 'once',
-          reason: allow
-            ? 'Allowed via --answer-permissions=allow'
-            : 'Headless run requires explicit permission mode or --answer-permissions=allow',
-        }).catch(() => {});
-      } else if (env.event.type === 'turn.completed') {
-        const finalContent = env.event.content ?? '';
-        const failEarly = (stopReason: HeadlessStopReason, msg: string, content?: string): void => {
-          finishAfterCancellingChildren(exitCodeForStopReason(stopReason), () => {
-            if (parsed.output === 'json' || parsed.output === 'stream-json') {
-              emitFinalFrame({ ok: false, stopReason, sessionId, ...(content !== undefined ? { content } : {}), error: msg });
-            } else {
-              errOut(`Error: ${stripAllAnsi(msg)}.\n`);
-            }
-          });
-        };
-        if (!finalContent.trim()) {
-          failEarly('empty_response', 'Model returned an empty response');
-          return;
-        }
-        if (parsedSchemaObj) {
-          let parsedJson: unknown;
-          try {
-            parsedJson = JSON.parse(finalContent.trim());
-          } catch {
-            failEarly('schema_error', 'Model output is not valid JSON matching --schema', finalContent);
-            return;
-          }
-          const expectedType = typeof parsedSchemaObj['type'] === 'string' ? parsedSchemaObj['type'] : undefined;
-          const matchesSchemaType = (val: unknown, t: string): boolean => {
-            if (t === 'object') return Boolean(val && typeof val === 'object' && !Array.isArray(val));
-            if (t === 'array') return Array.isArray(val);
-            if (t === 'string') return typeof val === 'string';
-            if (t === 'boolean') return typeof val === 'boolean';
-            if (t === 'null') return val === null;
-            if (t === 'number') return typeof val === 'number' && Number.isFinite(val);
-            if (t === 'integer') return typeof val === 'number' && Number.isInteger(val);
-            return true;
-          };
-          if (expectedType && !matchesSchemaType(parsedJson, expectedType)) {
-            failEarly('schema_error', `Model output does not match --schema type "${expectedType}"`, finalContent);
-            return;
-          }
-          if (Array.isArray(parsedSchemaObj['required']) && parsedSchemaObj['required'].length > 0) {
-            if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
-              failEarly('schema_error', 'Model output must be a JSON object to satisfy --schema required fields', finalContent);
-              return;
-            }
-            const rec = parsedJson as Record<string, unknown>;
-            const missing = parsedSchemaObj['required'].filter((k): k is string => typeof k === 'string' && !Object.hasOwn(rec, k));
-            if (missing.length > 0) {
-              failEarly('schema_error', `Missing required --schema fields: ${missing.join(', ')}`, finalContent);
-              return;
-            }
-          }
-        }
-        const settleParentCompletion = (content: string): void => {
-          if (childFailures.length > 0) {
-            const childErr = `Delegated child session(s) failed: ${childFailures.join('; ')}`;
-            if (parsed.output === 'json' || parsed.output === 'stream-json') {
-              emitFinalFrame({ ok: false, stopReason: 'error', sessionId, content, error: childErr });
-            } else {
-              if (!emittedTextDelta && content) out(`${content}\n`);
-              errOut(`Error: ${stripAllAnsi(childErr)}\n`);
-            }
-            finish(1);
-            return;
-          }
-          if (parsed.output === 'json' || parsed.output === 'stream-json') {
-            emitFinalFrame({ ok: true, stopReason: 'completed', sessionId, content });
-          } else if (parsed.output === 'text') {
-            if (!emittedTextDelta && content) {
-              out(content);
-            }
-            out('\n');
-          }
-          finish(0);
-        };
-        if (runningChildSessions.size > 0) {
-          pendingParentCompletion = { finalContent };
-          return;
-        }
-        settleParentCompletion(finalContent);
-      } else if (env.event.type === 'turn.cancelled') {
-        const partialContent = env.event.partialContent;
-        finishAfterCancellingChildren(exitCodeForStopReason('cancelled'), () => {
-          emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: partialContent });
-        });
-      } else if (env.event.type === 'turn.failed') {
-        const turnError = env.event.error;
-        const stopReason = classifyTurnFailureStopReason(turnError);
-        finishAfterCancellingChildren(exitCodeForStopReason(stopReason), () => {
-          if (parsed.output === 'json' || parsed.output === 'stream-json') {
-            emitFinalFrame({ ok: false, stopReason, sessionId, error: turnError });
-          } else {
-            errOut(`Error: ${stripAllAnsi(turnError)}\n`);
-          }
-        });
-      }
-    };
-
-    const handleChildApprovalEvent = (env: EventEnvelope): void => {
-      if (env.event.type === 'approval.resolved') {
-        pendingApprovalIds.delete(env.event.approval.id);
-        return;
-      }
-      if (env.event.type !== 'approval.requested') return;
-      if (parsed.output === 'stream-json') {
-        out(`${JSON.stringify(sanitizeStreamJsonEnvelope(env, Boolean(parsed.omitAccumulated)))}\n`);
-      }
-      if (parsed.answerPermissions === 'stdin' && parsed.output === 'stream-json') {
-        const approvalId = env.event.approval.id;
-        const exact = preloadedDecisions.get(approvalId);
-        if (exact) {
-          preloadedDecisions.delete(approvalId);
-          resolveApprovalNow(approvalId, exact.approved, exact.scope, exact.reason);
-          return;
-        }
-        const wildcard = wildcardDecisions.shift();
-        if (wildcard) {
-          resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason);
-          return;
-        }
-        if (stdinClosed) {
-          resolveApprovalNow(approvalId, false, 'once', 'Permission stdin closed before approval response');
-          return;
-        }
-        pendingApprovalIds.add(approvalId);
-        return;
-      }
-      const allow = parsed.answerPermissions === 'allow';
-      void client.call('approval.resolve', {
-        approvalId: env.event.approval.id,
-        approved: allow,
-        scope: 'once',
-        reason: allow
-          ? 'Allowed via --answer-permissions=allow'
-          : 'Headless run requires explicit permission mode or --answer-permissions=allow',
-      }).catch(() => {});
-    };
-
-    const maybeFinishAfterChildSettled = (): void => {
-      if (!pendingParentCompletion || runningChildSessions.size > 0 || settled || cancelling) return;
-      const content = pendingParentCompletion.finalContent;
-      pendingParentCompletion = null;
-      if (childFailures.length > 0) {
-        const childErr = `Delegated child session(s) failed: ${childFailures.join('; ')}`;
-        if (parsed.output === 'json' || parsed.output === 'stream-json') {
-          emitFinalFrame({ ok: false, stopReason: 'error', sessionId, content, error: childErr });
-        } else {
-          if (!emittedTextDelta && content) out(`${content}\n`);
-          errOut(`Error: ${stripAllAnsi(childErr)}\n`);
-        }
-        finish(1);
-        return;
-      }
-      if (parsed.output === 'json' || parsed.output === 'stream-json') {
-        emitFinalFrame({ ok: true, stopReason: 'completed', sessionId, content });
-      } else if (parsed.output === 'text') {
-        if (!emittedTextDelta && content) {
-          out(content);
-        }
-        out('\n');
-      }
-      finish(0);
-    };
-
-    const unsub = client.subscribeEvents((env: EventEnvelope) => {
-      if (settled) return;
-      if (cancelling) {
-        if (env.sessionId === sessionId) {
-          bufferedEnvelopes.push(env);
-        }
-        return;
-      }
-      if (
-        env.event.type === 'session.created'
-        && env.event.session.parentSessionId
-        && (env.event.session.parentSessionId === sessionId || trackedChildSessions.has(env.event.session.parentSessionId))
-      ) {
-        trackedChildSessions.add(env.event.session.id);
-        return;
-      }
-      if (env.sessionId && trackedChildSessions.has(env.sessionId)) {
-        if (env.event.type === 'approval.requested' || env.event.type === 'approval.resolved') {
-          handleChildApprovalEvent(env);
-        } else if (env.event.type === 'turn.usage') {
-          const childTurnId = extractEventTurnId(env.event);
-          const agg = recordTurnUsage(env.sessionId, childTurnId, env.event.usage);
-          if (agg.costUsd !== undefined && parsed.maxBudgetUsd !== undefined && agg.costUsd > parsed.maxBudgetUsd) {
-            cancelAndFinish('budget_exceeded', () => {
-              if (parsed.output === 'json' || parsed.output === 'stream-json') {
-                emitFinalFrame({ ok: false, stopReason: 'budget_exceeded', sessionId, error: `Exceeded --max-budget-usd ($${parsed.maxBudgetUsd})` });
-              } else {
-                errOut(`Exceeded --max-budget-usd ($${parsed.maxBudgetUsd}).\n`);
-              }
-            }, true);
-          }
-        } else if (env.event.type === 'turn.started') {
-          runningChildSessions.add(env.sessionId);
-        } else if (env.event.type === 'turn.completed') {
-          runningChildSessions.delete(env.sessionId);
-          maybeFinishAfterChildSettled();
-        } else if (env.event.type === 'turn.cancelled') {
-          runningChildSessions.delete(env.sessionId);
-          childFailures.push(`${env.sessionId}: cancelled`);
-          maybeFinishAfterChildSettled();
-        } else if (env.event.type === 'turn.failed') {
-          runningChildSessions.delete(env.sessionId);
-          childFailures.push(`${env.sessionId}: ${env.event.error}`);
-          maybeFinishAfterChildSettled();
-        }
-        return;
-      }
-      if (env.sessionId !== sessionId) return;
-      if (!sendResolved) {
-        bufferedEnvelopes.push(env);
-        return;
-      }
-      processEnvelope(env);
-    });
-
-    // Pre-dispatch claim: transition `captured` -> `processing` (with `dispatch` fence) on disk BEFORE
-    // calling `turn.send` so timeouts, signals, or disconnects while `turn.send` is in flight never
-    // leave the journal falsely claiming `state: 'captured'` (`notSent: true` / `nextStep: 'retry'`).
-    if (intakeMeta && intakeRecord) {
-      try {
-        intakeRecord = intakeMeta.intakeJournal.save(
-          intakeMeta.binding,
-          {
-            command: intakeRecord.command,
-            sessionId,
-            state: 'processing',
-            stage: 'deciding',
-            route: 'converse',
-            reason: null,
-            dispatch: { sourceRevision: 1 },
-          },
-          intakeRecord.command.requestId,
-        );
-      } catch (err) {
-        if (!isReadOnlyFilesystemError(err)) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (parsed.output === 'json' || parsed.output === 'stream-json') {
-            emitFinalFrame({ ok: false, stopReason: 'native-unknown', sessionId, error: msg });
-          } else {
-            errOut(`Error: ${stripAllAnsi(msg)}\n`);
-          }
-          finish(exitCodeForStopReason('native-unknown'), true);
-          return;
-        }
-      }
-    }
-
-    const sendPromise = client.call<{ queued: boolean; messageId: string; turnId?: string }>('turn.send', {
-      sessionId,
-      content: parsed.prompt!,
-    });
-
-    void sendPromise
-      .then((res) => {
-        if (settled || cancelling) return;
-        if (res.turnId) targetTurnId = res.turnId;
-        else if (res.queued) queuedMessageId = res.messageId;
-        promoteIntakeRecord(res);
-        sendResolved = true;
-        for (const env of bufferedEnvelopes) {
-          if (settled || cancelling) break;
-          processEnvelope(env);
-        }
-        bufferedEnvelopes.length = 0;
-      })
-      .catch((e: unknown) => {
-        if (settled || cancelling) return;
-        const msg = e instanceof Error ? e.message : String(e);
-        // Only downgrade back to `captured` when the daemon explicitly refused `turn.send` via an RPC
-        // error while connected and before any turn activity started; NEVER downgrade on disconnect,
-        // timeout, signal, or transport error!
-        if (
-          intakeMeta
-          && intakeRecord
-          && isConfirmedPreStartRpcRefusal(e, client, bufferedEnvelopes, sessionId)
-        ) {
-          try {
-            intakeRecord = intakeMeta.intakeJournal.save(
-              intakeMeta.binding,
-              {
-                command: intakeRecord.command,
-                sessionId,
-                state: 'captured',
-                stage: 'routing',
-                route: null,
-                reason: null,
-              },
-              intakeRecord.command.requestId,
-            );
-          } catch { /* keep safer `processing` state on downgrade write failure */ }
-        }
-        if (parsed.output === 'json' || parsed.output === 'stream-json') {
-          emitFinalFrame({ ok: false, stopReason: 'error', sessionId, error: msg });
-        } else {
-          errOut(`${stripAllAnsi(msg)}\n`);
-        }
-        finish(1, true);
-      });
-  });
 }

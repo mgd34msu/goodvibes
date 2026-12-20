@@ -178,7 +178,8 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     );
     expect(turn.content).toBe('muse done');
     expect(sawTokens).toBe(165);
-    expect(sawApprovalResult).toEqual({ decision: 'approvedForSession', choiceId: 'ch_sess', requirementId: 'req_7' });
+    // H7: Even when PolicyGate grants `scope: 'session'`, Muse MUST only receive single-use `approved` + `ch_once`
+    expect(sawApprovalResult).toEqual({ decision: 'approved', choiceId: 'ch_once', requirementId: 'req_7' });
     await sess.stop();
 
     // Real Muse MSP notification-mode `approval/requested` -> client sends `approval/decide` RPC, plus pre-aborted turn check

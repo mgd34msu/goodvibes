@@ -409,6 +409,8 @@ describe('driver-claude-code', () => {
     const closeStreams: Array<() => void> = [];
     let throwOnSteer = false;
     let throwOnSetModel = false;
+    let holdResult = false;
+    const heldState: { finish: (() => void) | null } = { finish: null };
 
     const getModelArg = (cmd: readonly string[]): string | undefined => {
       const idx = cmd.indexOf('--model');
@@ -439,8 +441,15 @@ describe('driver-claude-code', () => {
                   if (throwOnSteer) {
                     throw new Error('EPIPE-claude-steer');
                   }
-                  emit({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'ok' } } });
-                  emit({ type: 'result', session_id: 'cl-r10', is_error: false });
+                  const emitDone = (): void => {
+                    emit({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'ok' } } });
+                    emit({ type: 'result', session_id: 'cl-r10', is_error: false });
+                  };
+                  if (holdResult) {
+                    heldState.finish = emitDone;
+                  } else {
+                    emitDone();
+                  }
                 }
               }
               return txt.length;
@@ -465,10 +474,18 @@ describe('driver-claude-code', () => {
     expect(spawnedCmds).toHaveLength(1);
     expect(getModelArg(spawnedCmds[0]!)).toBe('claude-sonnet-4-5');
 
-    // steer() rejects when stdin.write throws synchronously
+    // steer() rejects when no turn is in flight
+    await expect(session.steer!('orphan nudge')).rejects.toThrow(/no active turn/i);
+
+    // steer() rejects when stdin.write throws synchronously during an active turn
+    holdResult = true;
+    const heldTurnPromise = session.sendTurn('turn held', cbs, new AbortController().signal);
     throwOnSteer = true;
     await expect(session.steer!('nudge')).rejects.toThrow(/EPIPE-claude-steer/);
     throwOnSteer = false;
+    holdResult = false;
+    heldState.finish?.();
+    await heldTurnPromise;
 
     // setModel() rejects when stdin.write throws synchronously AND does not mutate activeModel
     throwOnSetModel = true;

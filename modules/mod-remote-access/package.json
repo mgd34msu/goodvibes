@@ -9,6 +9,7 @@
   "dependencies": {
     "@goodvibes/contracts": "workspace:*",
     "@goodvibes/redaction": "workspace:*",
+    "@goodvibes/relay-protocol": "workspace:*",
     "@goodvibes/sandbox": "workspace:*",
     "zod": "^3.24.2"
   }

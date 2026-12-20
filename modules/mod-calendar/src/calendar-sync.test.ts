@@ -10,7 +10,9 @@ import {
   expandRruleOccurrences,
   exportEventsToIcs,
   foldIcsLine,
+  gcalEventId,
   icsEventId,
+  msgraphEventId,
   isValidCalendarDate,
   maskSubscriptionUrl,
   parseICalDuration,
@@ -330,7 +332,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     // Google sync + remote RSVP propagation
     const gSync = await store.syncGoogleCalendar('primary', 'g-single');
     expect(gSync.synced).toBe(1);
-    await store.rsvpWithSync('gcal_gev1', 'me@example.test', 'ACCEPTED');
+    await store.rsvpWithSync(gcalEventId('primary', 'gev1', 'g-single'), 'me@example.test', 'ACCEPTED');
     expect(remoteOps.some((op) => op.startsWith('PATCH https://www.googleapis.com/calendar/v3/calendars/primary/events/gev1'))).toBe(true);
 
     // MS Graph sync + RSVP + Delete propagation
@@ -343,9 +345,9 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     });
     const msSync = await store.syncMicrosoftGraphCalendar('ms1');
     expect(msSync.synced).toBe(1);
-    await store.rsvpWithSync('msgraph_msev1', 'me@outlook.test', 'ACCEPTED');
+    await store.rsvpWithSync(msgraphEventId('msgraph', 'msev1', 'ms1'), 'me@outlook.test', 'ACCEPTED');
     expect(remoteOps.some((op) => op.includes('/events/msev1/accept'))).toBe(true);
-    expect(await store.deleteWithSync('msgraph_msev1')).toBe(true);
+    expect(await store.deleteWithSync(msgraphEventId('msgraph', 'msev1', 'ms1'))).toBe(true);
     expect(remoteOps.some((op) => op.startsWith('DELETE https://graph.microsoft.com/v1.0/me/events/msev1'))).toBe(true);
 
     // CalDAV account-backed sync preserves remoteHref, propagates PUT on RSVP & DELETE on deleteWithSync
@@ -602,8 +604,8 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
       credentials: { accessToken: 'g-tok', expiresAt: Date.now() + 600_000 },
     });
     await store.syncGoogleCalendar('team@group.calendar.google.com', 'gcal-team');
-    await store.rsvpWithSync('gcal_ev_team_1', 'me@example.test', 'ACCEPTED');
-    await store.deleteWithSync('gcal_ev_team_1');
+    await store.rsvpWithSync(gcalEventId('team@group.calendar.google.com', 'ev_team_1', 'gcal-team'), 'me@example.test', 'ACCEPTED');
+    await store.deleteWithSync(gcalEventId('team@group.calendar.google.com', 'ev_team_1', 'gcal-team'));
     expect(calls.some((c) => c.method === 'PATCH' && c.url.includes('/calendars/team%40group.calendar.google.com/events/ev_team_1'))).toBe(true);
     expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/calendars/team%40group.calendar.google.com/events/ev_team_1'))).toBe(true);
 
@@ -618,7 +620,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     await store.syncMicrosoftGraphCalendar('ms-tz', 'work', 10);
     const graphCall = calls.find((c) => c.url.includes('graph.microsoft.com/v1.0/me/events'));
     expect(graphCall?.headers?.['prefer']).toBe('outlook.timezone="UTC"');
-    const msEv = store.get('msgraph_ms_tz_1');
+    const msEv = store.get(msgraphEventId('work', 'ms_tz_1', 'ms-tz'));
     expect(msEv?.startIso).toBe('2026-06-15T14:00:00.000Z');
     expect(msEv?.endIso).toBe('2026-06-15T15:00:00.000Z');
     await expect(store.accounts.rsvpMicrosoftGraphEvent('ms-tz', 'ms_tz_1', 'NEEDS-ACTION')).rejects.toThrow(/NEEDS-ACTION/i);
@@ -1507,7 +1509,7 @@ END:VCALENDAR</c:calendar-data>
       // Google & Microsoft Graph sync skip non-email attendees without aborting sync
       const gSync = await store.syncGoogleCalendar('primary');
       expect(gSync.synced).toBe(1);
-      expect(store.get('gcal_g-1')?.attendees).toEqual([{ email: 'bob@example.test', name: 'Bob', status: 'ACCEPTED' }]);
+      expect(store.get(gcalEventId('primary', 'g-1'))?.attendees).toEqual([{ email: 'bob@example.test', name: 'Bob', status: 'ACCEPTED' }]);
 
       store.accounts.registerAccount({
         id: 'ms-r17',
@@ -1518,7 +1520,7 @@ END:VCALENDAR</c:calendar-data>
       });
       const msSync = await store.syncMicrosoftGraphCalendar('ms-r17');
       expect(msSync.synced).toBe(1);
-      expect(store.get('msgraph_ms-1')?.attendees).toEqual([{ email: 'carol@example.test', name: 'Carol', status: 'TENTATIVE' }]);
+      expect(store.get(msgraphEventId('msgraph', 'ms-1', 'ms-r17'))?.attendees).toEqual([{ email: 'carol@example.test', name: 'Carol', status: 'TENTATIVE' }]);
 
       // --- Finding 3 [P2]: In-flight OAuth refresh MUST NOT resurrect deleted credentials or overwrite rotated ones ---
       store.accounts.registerAccount({
@@ -1714,7 +1716,17 @@ END:VCALENDAR</c:calendar-data>
       expect(putBodyReceived).toContain('mailto:boss@acme.test');
       expect(putBodyReceived).toContain('ATTENDEE;CN="Me";PARTSTAT=ACCEPTED:mailto:me@acme.test');
 
-      // P1-2: External CalDAV hostname with default fetch routes through pinned node:http request (not unpinned fetch)
+      // P1-2: External CalDAV hostname over https:// with default fetch routes through pinned node:https request (not unpinned fetch)
+      await expect(
+        reportCaldavEvents({
+          baseUrl: 'https://caldav-ext.example.test/cal/',
+          username: 'me',
+          password: 'pw',
+          dnsLookupFn: async () => [{ address: '93.184.216.34' }],
+        }),
+      ).rejects.toThrow(/Blocked outbound node:https request/);
+
+      // Finding 8: Cleartext http:// CalDAV to public internet hosts or DNS resolving to public IPs is refused before any dial
       await expect(
         reportCaldavEvents({
           baseUrl: 'http://caldav-ext.example.test/cal/',
@@ -1722,7 +1734,31 @@ END:VCALENDAR</c:calendar-data>
           password: 'pw',
           dnsLookupFn: async () => [{ address: '93.184.216.34' }],
         }),
-      ).rejects.toThrow(/Blocked outbound node:http request/);
+      ).rejects.toThrow(/cleartext http:\/\//i);
+      await expect(
+        reportCaldavEvents({
+          baseUrl: 'http://caldav.local/cal/',
+          username: 'me',
+          password: 'pw',
+          dnsLookupFn: async () => [{ address: '93.184.216.34' }],
+        }),
+      ).rejects.toThrow(/cleartext http:\/\//i);
+      expect(() =>
+        store.accounts.registerAccount({
+          id: 'cd-pub-http',
+          label: 'Public Cleartext CalDAV',
+          provider: 'caldav',
+          emailOrUser: 'me@acme.test',
+          caldavUrl: 'http://caldav.example.com/dav/',
+          credentials: { username: 'me', password: 'pw' },
+        }),
+      ).toThrow(/cleartext http:\/\//i);
+      expect(() =>
+        store.accounts.addSubscription({
+          label: 'Cleartext Secret Feed',
+          url: 'http://cal.example.com/private/secret-token/basic.ics',
+        }),
+      ).toThrow(/https/i);
 
       // P2-4b: range() indexes RECURRENCE-ID overrides by BOTH baseId AND remote_uid (even when override id doesn't share master id prefix)
       store.upsert({

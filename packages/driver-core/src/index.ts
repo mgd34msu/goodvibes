@@ -2,24 +2,39 @@ import type { AttachmentRecord, DriverId, DriverStatusRecord, PermissionMode, Re
 import type { TurnInputParty } from '@goodvibes/policy';
 import type { SpawnSandboxPolicy } from '@goodvibes/sandbox';
 import { redactLocalText } from '@goodvibes/redaction';
+import type { DriverMcpServerSpec } from './env.ts';
 export { redactLocalText };
 
 export {
+  ACP_STARTED_FOR_ENV,
   AMBIENT_API_KEY_STRIP_KEYS,
   buildAcpHarnessEnv,
   buildClaudeHarnessEnv,
   buildCodexHarnessEnv,
   buildConciseHarnessAppendPrompt,
   buildMuseHarnessEnv,
+  buildNonOwnerPartyEnv,
   buildOpenCodeAcpHarnessEnv,
   buildOpenCodeHarnessEnv,
   CLAUDE_SUBSCRIPTION_STRIP_KEYS,
+  collectAllowedSecretEnvKeys,
+  collectPreservedSecretEnvKeys,
+  FORBIDDEN_MCP_ENV_KEYS_UPPER,
+  FORBIDDEN_MCP_RECORD_KEYS,
+  isForbiddenMcpEnvName,
+  isNonOwnerTurn,
   isRateLimitOrQuotaError,
   MAX_HARNESS_APPEND_PROMPT_CHARS,
   NESTED_HOST_SESSION_ENV_KEYS,
+  OPENCODE_ALLOWED_LLM_API_KEYS,
+  resolveEffectiveTurnInputParty,
+  resolvePathPreservingSymlinksBeforeDotDot,
   resolveHarnessSandboxBinds,
+  resolveIsolatedHarnessProfileDir,
   resolveSafeProbeCwd,
+  sanitizeMcpServers,
   sanitizeSubscriptionCliEnv,
+  type DriverMcpServerSpec,
 } from './env.ts';
 export {
   ANTIGRAVITY_HARNESS_PAUSED,
@@ -37,6 +52,9 @@ export {
   detectUnverifiableCommand,
   evaluateHostedHarnessPolicyDeny,
   extractHarnessApprovalTargets,
+  hasHarnessWritePayload,
+  normalizeHarnessRawInputForPolicy,
+  resolveEffectiveHarnessRiskClass,
   type CreateHarnessApprovalRouterOptions,
   type HarnessApprovalDecision,
   type HarnessApprovalInput,
@@ -70,6 +88,7 @@ export interface DriverApprovalOutcome {
   readonly reason?: string | undefined;
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
   readonly additionalContext?: string | undefined;
+  readonly isolateNetwork?: boolean | undefined;
 }
 
 export interface DriverTurnUsage {
@@ -107,14 +126,6 @@ export interface DriverTurnResult {
   readonly content: string;
   readonly cancelled: boolean;
   readonly usage?: DriverTurnUsage | undefined;
-}
-
-export interface DriverMcpServerSpec {
-  readonly id: string;
-  readonly command?: readonly string[] | undefined;
-  readonly url?: string | undefined;
-  readonly headers?: Record<string, string> | undefined;
-  readonly env?: Record<string, string> | undefined;
 }
 
 export interface DriverSessionOptions {
@@ -314,6 +325,17 @@ const MODEL_FAMILY_TOKEN_RE = /(?:claude|gpt-|gemini|llama|muse|codex)|^o[134](?
 const BARE_MODEL_TAG_SUFFIX_RE =
   /^(?:latest|free|beta|extended|online|nitro|floor|exacto|thinking|preview|instruct|chat|base|code|vision|text|cloud|\d+(?:\.\d+)?[bm](?:-[a-z0-9._-]+)?|q\d[a-z0-9._-]*|fp\d+|bf\d+|f(?:16|32)|int\d+|v\d+(?:\.\d+)*|\d+)$/i;
 
+function inferBareModelFamily(m: string): string | undefined {
+  if (!m || BEDROCK_MODEL_RE.test(m)) return undefined;
+  if (m.includes('claude')) return 'anthropic';
+  if (m.startsWith('gpt-') || /^o[134](?:$|[-.])/.test(m) || m.includes('codex')) {
+    return 'openai';
+  }
+  if (m.includes('gemini')) return 'google';
+  if (m.includes('llama') || m.includes('muse')) return 'meta';
+  return undefined;
+}
+
 export function inferProviderFamily(model?: string): string | undefined {
   if (!model) return undefined;
   const m = model.trim().toLowerCase();
@@ -321,9 +343,28 @@ export function inferProviderFamily(model?: string): string | undefined {
   const slashIdx = m.indexOf('/');
   if (slashIdx > 0) {
     const prefix = m.slice(0, slashIdx);
-    return Object.hasOwn(DIRECT_VENDOR_PREFIX_FAMILY, prefix)
-      ? DIRECT_VENDOR_PREFIX_FAMILY[prefix]
-      : undefined;
+    const rest = m.slice(slashIdx + 1);
+    if (!Object.hasOwn(DIRECT_VENDOR_PREFIX_FAMILY, prefix)) return undefined;
+    const prefixFamily = DIRECT_VENDOR_PREFIX_FAMILY[prefix]!;
+    if (!rest || rest.includes('/') || BEDROCK_MODEL_RE.test(rest)) return undefined;
+    const colonIdx = rest.indexOf(':');
+    if (colonIdx !== -1) {
+      const colonPrefix = rest.slice(0, colonIdx);
+      const colonSuffix = rest.slice(colonIdx + 1);
+      if (
+        !colonPrefix
+        || !colonSuffix
+        || colonPrefix === 'hf'
+        || Object.hasOwn(DIRECT_VENDOR_PREFIX_FAMILY, colonPrefix)
+        || COLON_NON_DIRECT_PROVIDERS.has(colonPrefix)
+        || !BARE_MODEL_TAG_SUFFIX_RE.test(colonSuffix)
+      ) {
+        return undefined;
+      }
+    }
+    const suffixFamily = inferBareModelFamily(rest);
+    if (suffixFamily && suffixFamily !== prefixFamily) return undefined;
+    return prefixFamily;
   }
   const colonMatch = COLON_PROVIDER_PREFIX_RE.exec(m);
   if (colonMatch) {
@@ -332,7 +373,11 @@ export function inferProviderFamily(model?: string): string | undefined {
     if (prefix === 'hf') return undefined;
     // Treat `<provider>:<model>` as an explicit provider prefix unless the suffix is a bare model tag (`:latest`, `:1.5b`, `:q4_k_m`, `:0`)
     if (Object.hasOwn(DIRECT_VENDOR_PREFIX_FAMILY, prefix) && !BARE_MODEL_TAG_SUFFIX_RE.test(suffix)) {
-      return DIRECT_VENDOR_PREFIX_FAMILY[prefix];
+      const prefixFamily = DIRECT_VENDOR_PREFIX_FAMILY[prefix]!;
+      if (suffix.includes('/')) return undefined;
+      const suffixFamily = inferBareModelFamily(suffix);
+      if (suffixFamily && suffixFamily !== prefixFamily) return undefined;
+      return prefixFamily;
     }
     if (
       !BEDROCK_MODEL_RE.test(m)
@@ -346,14 +391,7 @@ export function inferProviderFamily(model?: string): string | undefined {
       return undefined;
     }
   }
-  if (BEDROCK_MODEL_RE.test(m)) return undefined;
-  if (m.includes('claude')) return 'anthropic';
-  if (m.startsWith('gpt-') || /^o[134](?:$|[-.])/.test(m) || m.includes('codex')) {
-    return 'openai';
-  }
-  if (m.includes('gemini')) return 'google';
-  if (m.includes('llama') || m.includes('muse')) return 'meta';
-  return undefined;
+  return inferBareModelFamily(m);
 }
 
 const DRIVER_ALLOWED_FAMILIES: Readonly<Partial<Record<DriverId, readonly string[]>>> = {
@@ -555,13 +593,45 @@ export function formatHandoffPrefix(
   return sections.length > 0 ? `${sections.join('\n\n')}\n\n` : '';
 }
 
-/** Drain a child stderr/stdout stream quietly (optionally capturing a bounded tail into `ringBuffer`) so OS pipe buffers never deadlock. */
-export async function drainStream(stream?: ReadableStream<Uint8Array>, ringBuffer?: StderrRingBuffer): Promise<void> {
+export const MAX_DRIVER_ERROR_CHARS = 512;
+
+/** Redact local secrets and bound length on driver CLI / RPC / auth error messages before surfacing. */
+export function sanitizeDriverErrorText(raw: unknown, maxChars = MAX_DRIVER_ERROR_CHARS): string {
+  const str = raw instanceof Error ? raw.message : String(raw ?? '');
+  const redacted = redactLocalText(str).trim();
+  const limit = Math.max(16, maxChars);
+  return redacted.length <= limit ? redacted : `${redacted.slice(0, limit - 3)}...`;
+}
+
+/** Drain a child stderr/stdout stream quietly (optionally capturing a bounded tail into `ringBuffer`) so OS pipe buffers never deadlock. Cancels the reader immediately when `signal` aborts so inherited pipe FDs never leak locks/closures. */
+export async function drainStream(
+  stream?: ReadableStream<Uint8Array>,
+  ringBuffer?: StderrRingBuffer,
+  signal?: AbortSignal,
+): Promise<void> {
   if (!stream) return;
   const reader = stream.getReader();
   const decoder = ringBuffer ? new TextDecoder() : null;
+  let cancelPromise: Promise<void> | null = null;
+  const cancelOnce = (): Promise<void> => {
+    if (!cancelPromise) {
+      cancelPromise = reader.cancel().catch(() => {});
+    }
+    return cancelPromise;
+  };
+  const onAbort = (): void => {
+    void cancelOnce();
+  };
+  if (signal) {
+    if (signal.aborted) {
+      await cancelOnce();
+      reader.releaseLock();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
   try {
-    while (true) {
+    while (!signal?.aborted) {
       const { value, done } = await reader.read();
       if (done) break;
       if (value && ringBuffer && decoder) {
@@ -569,8 +639,10 @@ export async function drainStream(stream?: ReadableStream<Uint8Array>, ringBuffe
       }
     }
   } catch {
-    // stream closed on kill
+    // stream closed on kill or cancelled on abort
   } finally {
+    if (signal) signal.removeEventListener('abort', onAbort);
+    await cancelOnce();
     reader.releaseLock();
   }
 }

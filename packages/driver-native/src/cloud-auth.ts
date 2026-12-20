@@ -4,11 +4,13 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
-  assertSafePublicHttpUrlResolved,
-  assertSafeServiceBaseUrlResolved,
+  pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   readBoundedTextStrict,
+  resolveSafePublicDestination,
+  resolveSafeServiceDestination,
   type DnsLookupFn,
+  type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import { ProviderHttpError } from './retry.ts';
 
@@ -21,6 +23,42 @@ import { ProviderHttpError } from './retry.ts';
  */
 
 export type CloudAuthFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+async function fetchPinnedDestination(
+  dest: ResolvedDestination,
+  fetchFn: CloudAuthFetchLike,
+  init: {
+    readonly method?: string | undefined;
+    readonly headers?: Record<string, string> | undefined;
+    readonly body?: string | undefined;
+    readonly signal?: AbortSignal | undefined;
+    readonly redirect?: 'error' | 'manual' | undefined;
+  },
+  targetUrl?: URL,
+): Promise<Response> {
+  const url = targetUrl ?? dest.url;
+  const redirectMode = init.redirect ?? 'error';
+  if (fetchFn === fetch && dest.addresses.length > 0) {
+    const resp = await pinnedHttpRequestAnyAddress(url, dest.addresses, {
+      method: init.method ?? 'GET',
+      headers: init.headers,
+      body: init.body,
+      signal: init.signal,
+    });
+    if (redirectMode === 'error' && resp.status >= 300 && resp.status < 400) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`Unexpected redirect (HTTP ${resp.status}) from ${url.origin}`);
+    }
+    return resp;
+  }
+  return fetchFn(url.toString(), {
+    method: init.method ?? 'GET',
+    redirect: redirectMode,
+    ...(init.headers !== undefined ? { headers: init.headers } : {}),
+    ...(init.body !== undefined ? { body: init.body } : {}),
+    ...(init.signal !== undefined ? { signal: init.signal } : {}),
+  });
+}
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
@@ -272,11 +310,12 @@ export async function listBedrockModels(options: {
   const fetchFn = options.fetchImpl ?? fetch;
   const idPrefix = options.idPrefix?.trim() || 'amazon-bedrock';
   const safeRegion = assertValidCloudRegion(options.region, 'AWS region');
-  const baseUrl = await assertSafeServiceBaseUrlResolved(
+  const dest = await resolveSafeServiceDestination(
     options.controlPlaneBaseUrl ?? `https://bedrock.${safeRegion}.amazonaws.com`,
     'Bedrock control plane URL',
     { dnsLookupFn: options.dnsLookupFn },
   );
+  const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
 
   const authHeadersFor = (url: string): Record<string, string> => {
     if (options.bearerToken) {
@@ -296,12 +335,12 @@ export async function listBedrockModels(options: {
   };
 
   const fmUrl = `${baseUrl}/foundation-models`;
-  const fmRes = await fetchFn(fmUrl, {
+  const fmRes = await fetchPinnedDestination(dest, fetchFn, {
     method: 'GET',
     headers: authHeadersFor(fmUrl),
     redirect: 'manual',
     signal: combineTimeoutSignal(15_000, options.signal),
-  });
+  }, new URL(fmUrl));
   if (!fmRes.ok) {
     await fmRes.body?.cancel().catch(() => {});
     throw new ProviderHttpError(`Bedrock foundation-models returned HTTP ${fmRes.status}`, { statusCode: fmRes.status });
@@ -358,12 +397,12 @@ export async function listBedrockModels(options: {
   // Best-effort system-defined inference profiles (preferred when lower rank e.g. global.* / us.*)
   try {
     const ipUrl = `${baseUrl}/inference-profiles?typeEquals=SYSTEM_DEFINED&maxResults=1000`;
-    const ipRes = await fetchFn(ipUrl, {
+    const ipRes = await fetchPinnedDestination(dest, fetchFn, {
       method: 'GET',
       headers: authHeadersFor(ipUrl),
       redirect: 'manual',
       signal: combineTimeoutSignal(15_000, options.signal),
-    });
+    }, new URL(ipUrl));
     if (ipRes.ok) {
       const ipRaw = await readBoundedJsonStrict(ipRes, 16 * 1024 * 1024, 'Bedrock inference-profiles');
       const ipJson = asRecord(ipRaw);
@@ -493,6 +532,36 @@ export interface VertexAccessToken {
   readonly quotaProjectId?: string | undefined;
 }
 
+const ALLOWED_GOOGLE_OAUTH_TOKEN_URIS: ReadonlySet<string> = new Set([
+  'https://oauth2.googleapis.com/token',
+  'https://www.googleapis.com/oauth2/v4/token',
+]);
+
+export function assertAllowedGoogleTokenUri(rawUri: string): string {
+  const trimmed = rawUri.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid Google ADC token_uri: "${trimmed}"`);
+  }
+  if (
+    parsed.protocol !== 'https:'
+    || parsed.port !== ''
+    || parsed.username !== ''
+    || parsed.password !== ''
+    || parsed.search !== ''
+    || parsed.hash !== ''
+  ) {
+    throw new Error(`Disallowed Google ADC token_uri "${trimmed}": must be an exact HTTPS Google OAuth token endpoint`);
+  }
+  const normalized = `${parsed.origin.toLowerCase()}${parsed.pathname}`;
+  if (!ALLOWED_GOOGLE_OAUTH_TOKEN_URIS.has(normalized)) {
+    throw new Error(`Disallowed Google ADC token_uri "${normalized}": only official Google OAuth token endpoints are permitted`);
+  }
+  return normalized;
+}
+
 export class GoogleVertexAuthManager {
   private cached: { readonly token: VertexAccessToken; readonly adcStamp: string; readonly generation: number } | null = null;
   private inflight: { readonly adcStamp: string; readonly generation: number; readonly promise: Promise<VertexAccessToken> } | null = null;
@@ -586,22 +655,25 @@ export class GoogleVertexAuthManager {
     const fetchFn = this.options?.fetchImpl ?? fetch;
 
     const adcType = typeof raw['type'] === 'string' ? raw['type'] : undefined;
-    const adcTokenUri = typeof raw['token_uri'] === 'string' && raw['token_uri'].trim() ? raw['token_uri'] : undefined;
-    const rawTokenUrl = this.options?.tokenEndpoint
-      ?? (adcType === 'service_account' && adcTokenUri ? adcTokenUri : 'https://oauth2.googleapis.com/token');
-    // Validate external token_uri strictly via public HTTPS SSRF check; allow explicit test override via service base check
-    let validatedTokenUrl: string;
+    const adcTokenUri = typeof raw['token_uri'] === 'string' && raw['token_uri'].trim() ? raw['token_uri'].trim() : undefined;
+    let rawTokenUrl: string;
     if (this.options?.tokenEndpoint) {
-      validatedTokenUrl = await assertSafeServiceBaseUrlResolved(rawTokenUrl, 'Google OAuth token endpoint', {
+      rawTokenUrl = this.options.tokenEndpoint;
+    } else if (adcType === 'service_account' && adcTokenUri) {
+      rawTokenUrl = assertAllowedGoogleTokenUri(adcTokenUri);
+    } else {
+      rawTokenUrl = 'https://oauth2.googleapis.com/token';
+    }
+    // Validate external token_uri strictly via public HTTPS SSRF check; allow explicit test override via service base check
+    let tokenDest: ResolvedDestination;
+    if (this.options?.tokenEndpoint) {
+      tokenDest = await resolveSafeServiceDestination(rawTokenUrl, 'Google OAuth token endpoint', {
         dnsLookupFn: this.options?.dnsLookupFn,
       });
     } else {
-      const parsed = await assertSafePublicHttpUrlResolved(rawTokenUrl, this.options?.dnsLookupFn);
-      if (parsed.protocol !== 'https:') {
-        throw new Error(`Google ADC token_uri must use https:// (got ${parsed.protocol})`);
-      }
-      validatedTokenUrl = parsed.toString();
+      tokenDest = await resolveSafePublicDestination(rawTokenUrl, this.options?.dnsLookupFn, { requireHttps: true });
     }
+    const validatedTokenUrl = tokenDest.url.toString();
 
     const form = new URLSearchParams();
     let projectId = resolveVertexProjectId(env);
@@ -641,7 +713,7 @@ export class GoogleVertexAuthManager {
       throw new Error(`Unsupported Google ADC credential type "${String(raw['type'] ?? 'unknown')}"`);
     }
 
-    const res = await fetchFn(validatedTokenUrl, {
+    const res = await fetchPinnedDestination(tokenDest, fetchFn, {
       method: 'POST',
       redirect: 'error',
       signal: AbortSignal.timeout(15_000),
@@ -717,12 +789,13 @@ export async function listVertexAnthropicModels(options: {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
 }): Promise<string[]> {
   const fetchFn = options.fetchImpl ?? fetch;
-  const baseUrl = await assertSafeServiceBaseUrlResolved(
+  const dest = await resolveSafeServiceDestination(
     resolveVertexBaseUrl(options.region, options.baseUrlOverride),
     'Vertex AI base URL',
     { dnsLookupFn: options.dnsLookupFn },
   );
-  const res = await fetchFn(`${baseUrl}/publishers/anthropic/models`, {
+  const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
+  const res = await fetchPinnedDestination(dest, fetchFn, {
     method: 'GET',
     headers: {
       Authorization: `Bearer ${options.accessToken}`,
@@ -731,7 +804,7 @@ export async function listVertexAnthropicModels(options: {
     },
     redirect: 'manual',
     signal: combineTimeoutSignal(15_000, options.signal),
-  });
+  }, new URL(`${baseUrl}/publishers/anthropic/models`));
   if (!res.ok) {
     await res.body?.cancel().catch(() => {});
     throw new ProviderHttpError(`Vertex model listing returned HTTP ${res.status}`, { statusCode: res.status });
@@ -821,18 +894,18 @@ export function parseOpenAiCodexCallbackInput(
   if (!trimmed) {
     throw new Error('Authorization code or callback URL is empty');
   }
-  if (/^https?:\/\//i.test(trimmed) || trimmed.includes('code=')) {
+  if (/^https?:\/\//i.test(trimmed) || trimmed.includes('code=') || trimmed.includes('error=') || trimmed.includes('state=')) {
     const parsed = /^https?:\/\//i.test(trimmed)
       ? new URL(trimmed)
       : new URL(`http://localhost:1455/auth/callback?${trimmed.replace(/^\?/, '')}`);
+    const state = parsed.searchParams.get('state');
+    if (!state || state !== expectedState) {
+      throw new Error('OAuth state mismatch — please restart sign-in');
+    }
     const errCode = parsed.searchParams.get('error');
     if (errCode) {
       const desc = parsed.searchParams.get('error_description') ?? errCode;
       throw new Error(`OAuth sign-in declined: ${desc}`);
-    }
-    const state = parsed.searchParams.get('state');
-    if (state && state !== expectedState) {
-      throw new Error('OAuth state mismatch — please restart sign-in');
     }
     const code = parsed.searchParams.get('code')?.trim();
     if (!code) {
@@ -856,7 +929,7 @@ export async function exchangeOpenAiCodexAuthCode(input: {
 }): Promise<CodexTokenBundle> {
   const fetchFn = input.fetchImpl ?? fetch;
   const tokenUrl = input.tokenUrl ?? OPENAI_CODEX_TOKEN_URL;
-  const validatedUrl = await assertSafePublicHttpUrlResolved(tokenUrl, input.dnsLookupFn);
+  const tokenDest = await resolveSafePublicDestination(tokenUrl, input.dnsLookupFn, { requireHttps: true });
   const form = new URLSearchParams({
     grant_type: 'authorization_code',
     client_id: input.clientId ?? OPENAI_CODEX_OAUTH_CLIENT_ID,
@@ -864,7 +937,7 @@ export async function exchangeOpenAiCodexAuthCode(input: {
     code_verifier: input.codeVerifier,
     redirect_uri: input.redirectUri ?? OPENAI_CODEX_REDIRECT_URI,
   });
-  const res = await fetchFn(validatedUrl, {
+  const res = await fetchPinnedDestination(tokenDest, fetchFn, {
     method: 'POST',
     redirect: 'error',
     signal: AbortSignal.timeout(15_000),
@@ -941,7 +1014,12 @@ export class OpenAiCodexAuthManager {
     readonly initialAccessToken: string;
     readonly bundle: CodexTokenBundle;
   } | null = null;
-  private readonly inflightByKey = new Map<string, Promise<CodexRefreshOutcome>>();
+  private inflight: {
+    readonly refreshToken: string;
+    readonly initialAccessToken: string;
+    readonly originKeys: Set<string>;
+    readonly promise: Promise<CodexRefreshOutcome>;
+  } | null = null;
   private generation = 0;
 
   constructor(private readonly options?: {
@@ -956,7 +1034,7 @@ export class OpenAiCodexAuthManager {
   invalidate(): void {
     this.generation += 1;
     this.current = null;
-    this.inflightByKey.clear();
+    this.inflight = null;
   }
 
   private sourceKeyFor(stored: CodexTokenBundle): string {
@@ -968,7 +1046,26 @@ export class OpenAiCodexAuthManager {
     return (
       this.current.originKeys.has(key)
       || this.current.bundle.accessToken === stored.accessToken
+      || this.current.initialAccessToken === stored.accessToken
       || (Boolean(stored.refreshToken) && this.current.bundle.refreshToken === stored.refreshToken)
+    );
+  }
+
+  private matchesInflight(
+    key: string,
+    stored: CodexTokenBundle,
+    active: CodexTokenBundle,
+    rejectedAccessToken?: string,
+  ): boolean {
+    const cur = this.inflight;
+    if (!cur) return false;
+    return (
+      (Boolean(active.refreshToken) && cur.refreshToken === active.refreshToken)
+      || (Boolean(stored.refreshToken) && cur.refreshToken === stored.refreshToken)
+      || cur.initialAccessToken === active.accessToken
+      || cur.initialAccessToken === stored.accessToken
+      || (rejectedAccessToken !== undefined && cur.initialAccessToken === rejectedAccessToken)
+      || cur.originKeys.has(key)
     );
   }
 
@@ -977,24 +1074,33 @@ export class OpenAiCodexAuthManager {
     const key = this.sourceKeyFor(stored);
     const sameAccount = this.matchesCurrent(key, stored);
     const active = sameAccount && this.current ? this.current.bundle : stored;
-    const incomingInflightKey = active.refreshToken ? `rt:${active.refreshToken}` : undefined;
-    if (
-      (this.current && !sameAccount)
-      || (this.inflightByKey.size > 0 && (!incomingInflightKey || !this.inflightByKey.has(incomingInflightKey)))
-    ) {
+    const sameInflight = this.matchesInflight(key, stored, active);
+
+    // Only invalidate/reset generation when switching to a genuinely different account (never when
+    // a concurrent same-account call arrives with a transiently missing refreshToken).
+    if ((this.current && !sameAccount) || (this.inflight && !sameInflight)) {
       this.generation += 1;
       this.current = null;
-      this.inflightByKey.clear();
+      this.inflight = null;
     }
+
+    // Coalesce onto an already-in-flight same-account refresh (including an active 401/403
+    // `refreshAfterRejection` for a non-expired token) before returning `active`.
+    if (this.inflight && sameInflight) {
+      this.inflight.originKeys.add(key);
+      const joined = await raceWithAbortSignal(this.inflight.promise, signal);
+      return joined.status === 'refreshed' ? joined.bundle : active;
+    }
+
     const now = (this.options?.now ?? Date.now)();
     const expiresAt = active.expiresAt ?? extractJwtExpiryMs(active.accessToken);
     if (!expiresAt || now + SUBSCRIPTION_EXPIRY_SKEW_MS < expiresAt) {
       return active;
     }
+
     if (!active.refreshToken) return active;
     const originKeys = sameAccount && this.current ? new Set([...this.current.originKeys, key]) : new Set([key]);
-    const inflightKey = `rt:${active.refreshToken}`;
-    const refreshed = await this.refresh(inflightKey, originKeys, active.accessToken, active, signal);
+    const refreshed = await this.refresh(originKeys, active.accessToken, active, signal);
     if (refreshed.status === 'refreshed') return refreshed.bundle;
     return active;
   }
@@ -1006,15 +1112,14 @@ export class OpenAiCodexAuthManager {
       this.matchesCurrent(key, stored)
       || Boolean(this.current && this.current.initialAccessToken === rejectedAccessToken);
     const active = sameAccount && this.current ? this.current.bundle : stored;
-    const incomingInflightKey = active.refreshToken ? `rt:${active.refreshToken}` : undefined;
-    if (
-      (this.current && !sameAccount)
-      || (this.inflightByKey.size > 0 && (!incomingInflightKey || !this.inflightByKey.has(incomingInflightKey)))
-    ) {
+    const sameInflight = this.matchesInflight(key, stored, active, rejectedAccessToken);
+
+    if ((this.current && !sameAccount) || (this.inflight && !sameInflight)) {
       this.generation += 1;
       this.current = null;
-      this.inflightByKey.clear();
+      this.inflight = null;
     }
+
     if (
       sameAccount
       && this.current
@@ -1022,36 +1127,55 @@ export class OpenAiCodexAuthManager {
     ) {
       return { status: 'refreshed', bundle: this.current.bundle };
     }
+
+    if (this.inflight && sameInflight) {
+      this.inflight.originKeys.add(key);
+      return raceWithAbortSignal(this.inflight.promise, signal);
+    }
+
     if (!active.refreshToken) {
       return { status: 'session-dead', reason: 'No refresh token available for OpenAI Codex subscription' };
     }
     // Preserve ALL prior originKeys so a post-refresh 401 never forgets the original env sourceKey
     // and never reverts to an already-spent rotating refresh token!
     const originKeys = sameAccount && this.current ? new Set([...this.current.originKeys, key]) : new Set([key]);
-    const inflightKey = `rt:${active.refreshToken}`;
-    return this.refresh(inflightKey, originKeys, rejectedAccessToken, active, signal);
+    return this.refresh(originKeys, rejectedAccessToken, active, signal);
   }
 
   private async refresh(
-    inflightKey: string,
     originKeys: Set<string>,
     initialAccessToken: string,
     bundle: CodexTokenBundle,
     signal?: AbortSignal,
   ): Promise<CodexRefreshOutcome> {
-    const existing = this.inflightByKey.get(inflightKey);
-    if (existing) return raceWithAbortSignal(existing, signal);
+    const rt = bundle.refreshToken ?? '';
+    if (this.inflight && this.inflight.refreshToken === rt) {
+      for (const ok of originKeys) this.inflight.originKeys.add(ok);
+      return raceWithAbortSignal(this.inflight.promise, signal);
+    }
     if (signal?.aborted) {
       throw createAbortError(signal);
     }
     const startGen = this.generation;
+    const entry: {
+      readonly refreshToken: string;
+      readonly initialAccessToken: string;
+      readonly originKeys: Set<string>;
+      promise: Promise<CodexRefreshOutcome>;
+    } = {
+      refreshToken: rt,
+      initialAccessToken,
+      originKeys,
+      promise: Promise.resolve({ status: 'unavailable', reason: 'initializing' }),
+    };
     const promise = this.doRefresh(originKeys, initialAccessToken, bundle, startGen).finally(() => {
-      if (this.inflightByKey.get(inflightKey) === promise) {
-        this.inflightByKey.delete(inflightKey);
+      if (this.inflight === entry) {
+        this.inflight = null;
       }
     });
+    entry.promise = promise;
     void promise.catch(() => {});
-    this.inflightByKey.set(inflightKey, promise);
+    this.inflight = entry;
     return raceWithAbortSignal(promise, signal);
   }
 
@@ -1063,16 +1187,14 @@ export class OpenAiCodexAuthManager {
   ): Promise<CodexRefreshOutcome> {
     const fetchFn = this.options?.fetchImpl ?? fetch;
     const rawTokenUrl = this.options?.tokenUrl ?? OPENAI_CODEX_TOKEN_URL;
-    let validatedUrl: string;
+    let tokenDest: ResolvedDestination;
     try {
       if (this.options?.tokenUrl) {
-        validatedUrl = await assertSafeServiceBaseUrlResolved(rawTokenUrl, 'OpenAI OAuth tokenUrl', {
+        tokenDest = await resolveSafeServiceDestination(rawTokenUrl, 'OpenAI OAuth tokenUrl', {
           dnsLookupFn: this.options?.dnsLookupFn,
         });
       } else {
-        const parsed = await assertSafePublicHttpUrlResolved(rawTokenUrl, this.options?.dnsLookupFn);
-        if (parsed.protocol !== 'https:') throw new Error('OpenAI OAuth tokenUrl must use https://');
-        validatedUrl = parsed.toString();
+        tokenDest = await resolveSafePublicDestination(rawTokenUrl, this.options?.dnsLookupFn, { requireHttps: true });
       }
     } catch (err) {
       return { status: 'unavailable', reason: err instanceof Error ? err.message : String(err) };
@@ -1085,7 +1207,7 @@ export class OpenAiCodexAuthManager {
     });
     let res: Response;
     try {
-      res = await fetchFn(validatedUrl, {
+      res = await fetchPinnedDestination(tokenDest, fetchFn, {
         method: 'POST',
         redirect: 'error',
         signal: AbortSignal.timeout(15_000),
@@ -1130,7 +1252,11 @@ export class OpenAiCodexAuthManager {
     if (this.generation === startGen) {
       originKeys.add(this.sourceKeyFor(updated));
       this.current = { originKeys, initialAccessToken, bundle: updated };
-      this.options?.onTokensUpdated?.(updated);
+      try {
+        this.options?.onTokensUpdated?.(updated);
+      } catch {
+        // Never discard an already-rotated single-use refresh token if the persistence hook throws
+      }
     }
     return { status: 'refreshed', bundle: updated };
   }
@@ -1292,10 +1418,18 @@ export class GitHubCopilotSessionManager {
     const startGen = this.generation;
 
     if (sourceToken.startsWith('tid=')) {
+      if (signal?.aborted) {
+        throw createAbortError(signal);
+      }
       const proxyBase = extractCopilotProxyEndpoint(sourceToken, domain);
+      const apiBaseUrl = proxyBase ?? resolveCopilotDomainEndpoints(domain).defaultApiBase;
+      await raceWithAbortSignal(
+        resolveSafePublicDestination(apiBaseUrl, this.options?.dnsLookupFn, { requireHttps: true }),
+        signal,
+      );
       return {
         token: sourceToken,
-        apiBaseUrl: proxyBase ?? resolveCopilotDomainEndpoints(domain).defaultApiBase,
+        apiBaseUrl,
         expiresAt: now + COPILOT_DIRECT_SESSION_WINDOW_MS,
         direct: false,
       };
@@ -1335,7 +1469,7 @@ export class GitHubCopilotSessionManager {
   ): Promise<CopilotSessionCredentials> {
     const fetchFn = this.options?.fetchImpl ?? fetch;
     const endpoints = resolveCopilotDomainEndpoints(domain);
-    const tokenUrl = (await assertSafePublicHttpUrlResolved(endpoints.tokenUrl, this.options?.dnsLookupFn)).toString();
+    const tokenDest = await resolveSafePublicDestination(endpoints.tokenUrl, this.options?.dnsLookupFn, { requireHttps: true });
     const commonHeaders = {
       Authorization: `Bearer ${sourceToken}`,
       Accept: 'application/json',
@@ -1344,7 +1478,7 @@ export class GitHubCopilotSessionManager {
       'X-Github-Api-Version': '2025-04-01',
     };
 
-    const res = await fetchFn(tokenUrl, {
+    const res = await fetchPinnedDestination(tokenDest, fetchFn, {
       method: 'GET',
       headers: commonHeaders,
       redirect: 'manual',
@@ -1382,6 +1516,7 @@ export class GitHubCopilotSessionManager {
           // Keep validated default
         }
       }
+      await resolveSafePublicDestination(apiBaseUrl, this.options?.dnsLookupFn, { requireHttps: true });
       const session: CopilotSessionCredentials = { token: tokenVal, apiBaseUrl, expiresAt, direct: false };
       if (this.generation === startGen) {
         this.cached = { sourceKey: cacheKey, generation: startGen, session };
@@ -1393,8 +1528,8 @@ export class GitHubCopilotSessionManager {
 
     // 403/404 direct-token fallback (e.g., gho_ user OAuth tokens)
     if (COPILOT_DIRECT_TOKEN_STATUSES.has(res.status)) {
-      const acctUrl = (await assertSafePublicHttpUrlResolved(endpoints.accountUrl, this.options?.dnsLookupFn)).toString();
-      const acctRes = await fetchFn(acctUrl, {
+      const acctDest = await resolveSafePublicDestination(endpoints.accountUrl, this.options?.dnsLookupFn, { requireHttps: true });
+      const acctRes = await fetchPinnedDestination(acctDest, fetchFn, {
         method: 'GET',
         headers: commonHeaders,
         redirect: 'manual',
@@ -1421,6 +1556,7 @@ export class GitHubCopilotSessionManager {
           // Keep validated default
         }
       }
+      await resolveSafePublicDestination(apiBaseUrl, this.options?.dnsLookupFn, { requireHttps: true });
       const session: CopilotSessionCredentials = {
         token: sourceToken,
         apiBaseUrl,
@@ -1453,8 +1589,8 @@ export async function startCopilotDeviceAuth(options?: {
 }> {
   const domain = normalizeGitHubDomain(options?.domain);
   const fetchFn = options?.fetchImpl ?? fetch;
-  const deviceUrl = (await assertSafePublicHttpUrlResolved(`https://${domain}/login/device/code`, options?.dnsLookupFn)).toString();
-  const res = await fetchFn(deviceUrl, {
+  const deviceDest = await resolveSafePublicDestination(`https://${domain}/login/device/code`, options?.dnsLookupFn, { requireHttps: true });
+  const res = await fetchPinnedDestination(deviceDest, fetchFn, {
     method: 'POST',
     redirect: 'error',
     signal: combineTimeoutSignal(15_000, options?.signal),
@@ -1515,8 +1651,8 @@ export async function pollCopilotDeviceAuth(input: {
 > {
   const domain = normalizeGitHubDomain(input.domain);
   const fetchFn = input.fetchImpl ?? fetch;
-  const tokenUrl = (await assertSafePublicHttpUrlResolved(`https://${domain}/login/oauth/access_token`, input.dnsLookupFn)).toString();
-  const res = await fetchFn(tokenUrl, {
+  const tokenDest = await resolveSafePublicDestination(`https://${domain}/login/oauth/access_token`, input.dnsLookupFn, { requireHttps: true });
+  const res = await fetchPinnedDestination(tokenDest, fetchFn, {
     method: 'POST',
     redirect: 'error',
     signal: combineTimeoutSignal(15_000, input.signal),

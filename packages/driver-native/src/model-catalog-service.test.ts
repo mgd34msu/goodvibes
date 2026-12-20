@@ -266,7 +266,9 @@ describe('ModelCatalogService (models.dev + live provider refresh + disk TTL cac
     expect(parseOpenAiCodexCallbackInput(`http://localhost:1455/auth/callback?code=auth-code-123&state=${flow.state}`, flow.state)).toEqual({ code: 'auth-code-123' });
     expect(parseOpenAiCodexCallbackInput('bare-code-456', flow.state)).toEqual({ code: 'bare-code-456' });
     expect(() => parseOpenAiCodexCallbackInput('http://localhost:1455/auth/callback?code=abc&state=wrong-state', flow.state)).toThrow(/state mismatch/i);
-    expect(() => parseOpenAiCodexCallbackInput('http://localhost:1455/auth/callback?error=access_denied', flow.state)).toThrow(/declined/i);
+    expect(() => parseOpenAiCodexCallbackInput('http://localhost:1455/auth/callback?code=abc', flow.state)).toThrow(/state mismatch/i);
+    expect(() => parseOpenAiCodexCallbackInput('http://localhost:1455/auth/callback?error=access_denied', flow.state)).toThrow(/state mismatch/i);
+    expect(() => parseOpenAiCodexCallbackInput(`http://localhost:1455/auth/callback?error=access_denied&state=${flow.state}`, flow.state)).toThrow(/declined/i);
 
     let capturedBody = '';
     const bundle = await exchangeOpenAiCodexAuthCode({

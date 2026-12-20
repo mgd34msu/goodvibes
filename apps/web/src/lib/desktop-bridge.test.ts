@@ -101,14 +101,30 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
     const badRemote = validateDaemonWsUrl('ws://attacker.example/ws');
     expect(badRemote.ok).toBe(false);
 
-    // Loopback plaintext is allowed without cross-origin warning
+    // Cross-origin loopback plaintext is allowed ONLY with crossOriginWarning in HTTP(S) browsers
     const loopback = validateDaemonWsUrl('http://127.0.0.1:4878');
     expect(loopback.ok).toBe(true);
     if (loopback.ok) {
       expect(loopback.wsUrl).toBe('ws://127.0.0.1:4878/ws');
       expect(loopback.isLoopback).toBe(true);
-      expect(loopback.crossOriginWarning).toBe(false);
+      expect(loopback.crossOriginWarning).toBe(true);
     }
+
+    // Same-origin loopback has no cross-origin warning, while cross-port loopback warns
+    installFakeWindow('http://127.0.0.1:4878/');
+    const sameLoopback = validateDaemonWsUrl('http://127.0.0.1:4878/index.html');
+    expect(sameLoopback.ok).toBe(true);
+    if (sameLoopback.ok) {
+      expect(sameLoopback.wsUrl).toBe('ws://127.0.0.1:4878/ws');
+      expect(sameLoopback.httpBaseUrl).toBe('http://127.0.0.1:4878');
+      expect(sameLoopback.crossOriginWarning).toBe(false);
+    }
+    const crossPortLoopback = validateDaemonWsUrl('ws://127.0.0.1:9999/ws');
+    expect(crossPortLoopback.ok).toBe(true);
+    if (crossPortLoopback.ok) {
+      expect(crossPortLoopback.crossOriginWarning).toBe(true);
+    }
+    installFakeWindow('https://app.goodvibes.test/');
 
     // Same-origin HTTPS normalizes cleanly without cross-origin warning
     const sameOrigin = validateDaemonWsUrl('https://app.goodvibes.test/api');
@@ -187,8 +203,8 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
     expect(https.supportsSecureMobileApis).toBe(true);
     expect(https.warning).toBeUndefined();
 
-    expect(savePairingOrigin('https://devbox.tailnet.ts.net/sub')).toBe('https://devbox.tailnet.ts.net');
-    expect(getDefaultPairingOrigin()).toBe('https://devbox.tailnet.ts.net');
+    expect(savePairingOrigin('https://devbox.tailnet.ts.net/sub')).toBe('https://devbox.tailnet.ts.net/sub');
+    expect(getDefaultPairingOrigin()).toBe('https://devbox.tailnet.ts.net/sub');
   });
 
   test('safe-browser helpers never throw on restricted storage or malformed base64', () => {

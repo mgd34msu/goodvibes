@@ -187,6 +187,20 @@ export interface JudgmentResult<Q extends Questions> {
 }
 
 import type { DecisionTruth } from '../log/types.ts';
+import { assertBand, type YesNoBand } from '../readings/bands.ts';
+
+/**
+ * Calibrated yes/no confidence bands attached to a `JudgmentPort`.
+ * Lookup order for a battery item `(batteryName, itemName)`:
+ * 1. `byDecision["<batteryName>.<itemName>"]`
+ * 2. `byDecision["<batteryName>"]`
+ * 3. `default`
+ * 4. The item's compiled-in band.
+ */
+export interface PortCalibratedBands {
+  readonly default?: YesNoBand | undefined;
+  readonly byDecision?: Readonly<Record<string, YesNoBand>> | undefined;
+}
 
 /**
  * Attaches what happened after a call to its decision log entry: the banded
@@ -217,6 +231,85 @@ export interface JudgmentPort {
   readonly health?: () => readonly JudgmentEndpointHealth[];
   /** Moves up when what decides this port's answers changes (targets, models, credentials); `judge` keys cached answers by it. */
   readonly revision?: (() => number) | undefined;
+  /** Optional calibrated yes/no confidence bands applied automatically when reading battery answers on this port. */
+  readonly calibratedBands?: PortCalibratedBands | undefined;
+}
+
+/**
+ * Resolve the effective yes/no confidence band for a battery item on `port`.
+ * Preserves `actAt: null` (never auto-act) on any critical side of `fallback`.
+ */
+export function resolveYesNoBandForPort(
+  port: JudgmentPort | undefined,
+  batteryName: string,
+  itemName: string,
+  fallback: YesNoBand,
+): YesNoBand {
+  const calibrated = port?.calibratedBands;
+  if (!calibrated) return fallback;
+  const byDecision = calibrated.byDecision;
+  const itemKey = `${batteryName}.${itemName}`;
+  const override = (byDecision && Object.hasOwn(byDecision, itemKey) ? byDecision[itemKey] : undefined)
+    ?? (byDecision && Object.hasOwn(byDecision, batteryName) ? byDecision[batteryName] : undefined)
+    ?? calibrated.default;
+  if (!override) return fallback;
+  assertBand(override);
+  const yes = fallback.yes.actAt === null
+    ? { actAt: null, confirmAt: Math.max(fallback.yes.confirmAt, override.yes.confirmAt) }
+    : override.yes;
+  const no = fallback.no.actAt === null
+    ? { actAt: null, confirmAt: Math.max(fallback.no.confirmAt, override.no.confirmAt) }
+    : override.no;
+  const resolved: YesNoBand = { yes, no };
+  assertBand(resolved);
+  return resolved;
+}
+
+/**
+ * Decorate a `JudgmentPort` with validated calibrated yes/no confidence bands.
+ * All batteries (single, composed, and `judge(...)`) read answers through the calibrated bands automatically.
+ */
+export function withCalibratedBands(
+  port: JudgmentPort,
+  bands: PortCalibratedBands,
+): JudgmentPort {
+  if (bands.default !== undefined) {
+    assertBand(bands.default);
+  }
+  const cleanByDecision: Record<string, YesNoBand> = Object.create(null) as Record<string, YesNoBand>;
+  let hasByDecision = false;
+  if (bands.byDecision !== undefined) {
+    for (const [key, band] of Object.entries(bands.byDecision)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      assertBand(band);
+      cleanByDecision[key] = Object.freeze({
+        yes: Object.freeze({ actAt: band.yes.actAt, confirmAt: band.yes.confirmAt }),
+        no: Object.freeze({ actAt: band.no.actAt, confirmAt: band.no.confirmAt }),
+      });
+      hasByDecision = true;
+    }
+  }
+  const normalized: PortCalibratedBands = Object.freeze({
+    ...(bands.default !== undefined
+      ? {
+          default: Object.freeze({
+            yes: Object.freeze({ actAt: bands.default.yes.actAt, confirmAt: bands.default.yes.confirmAt }),
+            no: Object.freeze({ actAt: bands.default.no.actAt, confirmAt: bands.default.no.confirmAt }),
+          }),
+        }
+      : {}),
+    ...(hasByDecision ? { byDecision: Object.freeze(cleanByDecision) } : {}),
+  });
+  return {
+    get model() {
+      return port.model;
+    },
+    ask: <const Q extends Questions>(request: JudgmentRequest<Q>) => port.ask(request),
+    ...(port.recorder !== undefined ? { recorder: port.recorder } : {}),
+    ...(port.health !== undefined ? { health: () => port.health!() } : {}),
+    ...(port.revision !== undefined ? { revision: () => port.revision!() } : {}),
+    calibratedBands: normalized,
+  };
 }
 
 /** Question builders with the same shapes the wire expects. */

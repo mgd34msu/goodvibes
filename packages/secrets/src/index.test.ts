@@ -1,9 +1,18 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { EncryptedSecretsStore, SecretStoreUnreadableError } from './index.ts';
+import {
+  decryptSecretEntryValue,
+  EncryptedSecretsStore,
+  encryptSecretEntryValue,
+  MemoryAsyncKeychainBackend,
+  MemoryKeychainBackend,
+  SecretStoreUnreadableError,
+  type AsyncOsKeychainBackend,
+} from './index.ts';
 
 describe('@goodvibes/secrets', () => {
   test('encrypts secrets at rest with AES-256-GCM, enforces credential scope, and reloads cleanly', () => {
@@ -317,6 +326,392 @@ describe('@goodvibes/secrets', () => {
       expect(values).toContain(basicBare);
       expect(values).toContain(rawBearerBare);
       expect(values).not.toContain('plain');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('writes AAD-bound v2 envelopes, rejects cross-key ciphertext substitution and downgrade, and decrypts legacy un-AAD v1 vaults', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-aad-'));
+    try {
+      // 1. Hand-craft a legacy v1 un-AAD secrets.enc + secrets.key and verify backward-compatible decrypt
+      const legacyKey = randomBytes(32);
+      const legacyVal = ['legacy', 'v1', 'secret', '4242'].join('_');
+      const v1Iv = randomBytes(12);
+      const v1Cipher = createCipheriv('aes-256-gcm', legacyKey, v1Iv, { authTagLength: 16 });
+      const v1Plain = Buffer.from(
+        JSON.stringify({
+          OPENAI_API_KEY: { value: legacyVal, scope: 'daemon-needed', updatedAt: 1700000000000 },
+        }),
+        'utf8',
+      );
+      const v1Ct = Buffer.concat([v1Cipher.update(v1Plain), v1Cipher.final()]);
+      const v1Tag = v1Cipher.getAuthTag();
+      writeFileSync(join(dir, 'secrets.key'), legacyKey.toString('hex'), 'utf8');
+      writeFileSync(
+        join(dir, 'secrets.enc'),
+        JSON.stringify({
+          version: 1,
+          iv: v1Iv.toString('base64'),
+          tag: v1Tag.toString('base64'),
+          ciphertext: v1Ct.toString('base64'),
+        }),
+        'utf8',
+      );
+
+      const store = new EncryptedSecretsStore(dir);
+      expect(store.get('OPENAI_API_KEY')).toBe(legacyVal);
+
+      // 2. Writing any secret transparently upgrades the vault to AAD-bound v2
+      const v2Val = ['upgraded', 'v2', 'secret', '9191'].join('_');
+      store.set('ANTHROPIC_API_KEY', v2Val);
+
+      const rawV2 = JSON.parse(readFileSync(join(dir, 'secrets.enc'), 'utf8')) as {
+        version: number;
+        aad: string;
+        iv: string;
+        tag: string;
+        ciphertext: string;
+      };
+      expect(rawV2.version).toBe(2);
+      expect(rawV2.aad).toBe('goodvibes.secrets.v2');
+
+      // 3. Downgrading version: 2 -> version: 1 fails outer AAD verification
+      writeFileSync(join(dir, 'secrets.enc'), JSON.stringify({ ...rawV2, version: 1 }), 'utf8');
+      expect(() => new EncryptedSecretsStore(dir)).toThrow(SecretStoreUnreadableError);
+
+      // 4. Cross-key entry ciphertext substitution fails per-entry AAD ['goodvibes.secrets.v1', key] verification!
+      const sealedForKeyA = encryptSecretEntryValue(legacyKey, 'OPENAI_API_KEY', legacyVal);
+      expect(decryptSecretEntryValue(legacyKey, 'OPENAI_API_KEY', sealedForKeyA)).toBe(legacyVal);
+      expect(() => decryptSecretEntryValue(legacyKey, 'ANTHROPIC_API_KEY', sealedForKeyA)).toThrow(SecretStoreUnreadableError);
+
+      // Also verify tampering inside the outer v2 payload by swapping two entries' encrypted records under different keys
+      const outerDecipher = createDecipheriv('aes-256-gcm', legacyKey, Buffer.from(rawV2.iv, 'base64'), { authTagLength: 16 });
+      outerDecipher.setAAD(Buffer.from('goodvibes.secrets.v2', 'utf8'));
+      outerDecipher.setAuthTag(Buffer.from(rawV2.tag, 'base64'));
+      const innerMap = JSON.parse(
+        Buffer.concat([
+          outerDecipher.update(Buffer.from(rawV2.ciphertext, 'base64')),
+          outerDecipher.final(),
+        ]).toString('utf8'),
+      ) as Record<string, unknown>;
+      const swappedInner = {
+        OPENAI_API_KEY: innerMap['ANTHROPIC_API_KEY'],
+        ANTHROPIC_API_KEY: innerMap['OPENAI_API_KEY'],
+      };
+      const reIv = randomBytes(12);
+      const reCipher = createCipheriv('aes-256-gcm', legacyKey, reIv, { authTagLength: 16 });
+      reCipher.setAAD(Buffer.from('goodvibes.secrets.v2', 'utf8'));
+      const reCt = Buffer.concat([reCipher.update(Buffer.from(JSON.stringify(swappedInner), 'utf8')), reCipher.final()]);
+      writeFileSync(
+        join(dir, 'secrets.enc'),
+        JSON.stringify({
+          version: 2,
+          aad: 'goodvibes.secrets.v2',
+          iv: reIv.toString('base64'),
+          tag: reCipher.getAuthTag().toString('base64'),
+          ciphertext: reCt.toString('base64'),
+        }),
+        'utf8',
+      );
+      expect(() => new EncryptedSecretsStore(dir)).toThrow(SecretStoreUnreadableError);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('supports pluggable external secret reference resolvers via resolveRefAsync with clean registration and unregistration', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-extref-'));
+    try {
+      const store = new EncryptedSecretsStore(dir);
+      const opSecret = ['ext', 'op', 'secret', '7744'].join('_');
+      const syncSecret = ['ext', 'sync', 'secret', '8855'].join('_');
+      const localSecret = ['local', 'vault', 'secret', '9966'].join('_');
+      store.set('LOCAL_KEY', localSecret);
+      store.set('DB_PASSWORD_REF', 'op://Ops/Prod DB/password');
+
+      // Built-in vault schemes cannot be hijacked
+      expect(() => store.registerExternalRefResolver('secret', () => 'hijack')).toThrow();
+      expect(() => store.registerExternalRefResolver('goodvibes', () => 'hijack')).toThrow();
+
+      // Unregistered external scheme resolves to undefined via resolveRefAsync
+      expect(await store.resolveRefAsync('op://Ops/Prod DB/password')).toBeUndefined();
+
+      // Register async 'op' resolver and sync 'custom' resolver
+      const opResolver = async (ref: string): Promise<string | undefined> => {
+        if (ref === 'op://Ops/Prod DB/password') return opSecret;
+        return undefined;
+      };
+      const customSyncResolver = (ref: string): string | undefined => {
+        if (ref === 'custom://item/key') return syncSecret;
+        return undefined;
+      };
+      store.registerExternalRefResolver('op', opResolver);
+      store.registerExternalRefResolver('custom', customSyncResolver);
+      expect(store.hasExternalRefResolver('op')).toBe(true);
+      expect(store.listExternalRefSchemes()).toEqual(['custom', 'op']);
+
+      // Direct async external resolution + built-in vault resolution + single-hop indirection (vault/env -> op://)
+      expect(await store.resolveRefAsync('op://Ops/Prod DB/password')).toBe(opSecret);
+      expect(await store.resolveRefAsync('op://Ops/Missing/field')).toBeUndefined();
+      expect(await store.resolveRefAsync('secret://LOCAL_KEY')).toBe(localSecret);
+      expect(await store.resolveRefAsync('secret://DB_PASSWORD_REF')).toBe(opSecret);
+      expect(await store.resolveRefAsync('DB_PASSWORD_REF', { DB_PASSWORD_REF: 'op://Ops/Prod DB/password' })).toBe(opSecret);
+
+      // Sync resolveRef returns cached external ref values when warm (both direct and indirect),
+      // works with sync external resolvers, and rejects uncached async external refs cleanly.
+      expect(store.resolveRef('custom://item/key')).toBe(syncSecret);
+      expect(store.resolveRef('op://Ops/Prod DB/password')).toBe(opSecret);
+      expect(store.resolveRef('DB_PASSWORD_REF', {})).toBe(opSecret);
+      expect(store.resolveRef('secret://DB_PASSWORD_REF')).toBe(opSecret);
+
+      store.clearExternalRefCache('op');
+      expect(() => store.resolveRef('op://Ops/Prod DB/password')).toThrow('resolveRefAsync');
+      expect(store.resolveRef('DB_PASSWORD_REF', {})).toBeUndefined();
+      expect(store.resolveRef('secret://DB_PASSWORD_REF')).toBeUndefined();
+
+      // Guarded unregistration: mismatched resolver reference does NOT remove active resolver
+      const otherResolver = async (): Promise<string> => 'other';
+      expect(store.unregisterExternalRefResolver('op', otherResolver)).toBe(false);
+      expect(store.hasExternalRefResolver('op')).toBe(true);
+
+      // Matching resolver reference unregisters cleanly
+      expect(store.unregisterExternalRefResolver('op', opResolver)).toBe(true);
+      expect(store.hasExternalRefResolver('op')).toBe(false);
+      expect(await store.resolveRefAsync('op://Ops/Prod DB/password')).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('resolveRefAsync caches external op:// refs with bounded TTL, LRU eviction, invalidation, and redaction coverage', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-extref-ttl-'));
+    try {
+      let nowMs = 1_000_000;
+      const store = new EncryptedSecretsStore(dir, {
+        externalRefCacheTtlMs: 30_000,
+        externalRefCacheMaxEntries: 2,
+        now: () => nowMs,
+      });
+
+      const localVaultVal = ['vault', 'direct', 'token', '1010'].join('_');
+      const envPlainVal = ['env', 'plain', 'token', '2020'].join('_');
+      store.set('DIRECT_VAULT', localVaultVal);
+      store.set('INDIRECT_OP', 'op://Ops/App/token');
+
+      let opCalls = 0;
+      let version = 1;
+      store.registerExternalRefResolver('op', async (ref) => {
+        opCalls += 1;
+        return `${ref}#v${version}`;
+      });
+
+      // Built-in vault URIs + plain env precedence still work seamlessly
+      expect(await store.resolveRefAsync('secret://DIRECT_VAULT')).toBe(localVaultVal);
+      expect(await store.resolveRefAsync('goodvibes://secrets/DIRECT_VAULT')).toBe(localVaultVal);
+      expect(await store.resolveRefAsync('goodvibes://secrets/goodvibes/DIRECT_VAULT')).toBe(localVaultVal);
+      expect(await store.resolveRefAsync('DIRECT_VAULT', { DIRECT_VAULT: envPlainVal })).toBe(envPlainVal);
+      expect(await store.resolveRefAsync('DIRECT_VAULT', { DIRECT_VAULT: '   ' })).toBe(localVaultVal);
+
+      // Direct op:// and single-hop vault -> op:// share the bounded TTL cache (resolver called once!)
+      const first = await store.resolveRefAsync('op://Ops/App/token');
+      expect(first).toBe('op://Ops/App/token#v1');
+      expect(opCalls).toBe(1);
+
+      const second = await store.resolveRefAsync('secret://INDIRECT_OP');
+      expect(second).toBe('op://Ops/App/token#v1');
+      expect(opCalls).toBe(1);
+
+      // Cached external ref value is included in allSecretValuesForRedaction() while valid
+      expect(store.allSecretValuesForRedaction()).toContain('op://Ops/App/token#v1');
+
+      // bypassCache forces a fresh lookup
+      version = 2;
+      const refreshed = await store.resolveRefAsync('op://Ops/App/token', process.env, { bypassCache: true });
+      expect(refreshed).toBe('op://Ops/App/token#v2');
+      expect(opCalls).toBe(2);
+
+      // Advancing clock past TTL expires cached entry without needing any real sleep
+      nowMs += 35_000;
+      version = 3;
+      const afterExpiry = await store.resolveRefAsync('op://Ops/App/token');
+      expect(afterExpiry).toBe('op://Ops/App/token#v3');
+      expect(opCalls).toBe(3);
+
+      // Bounded LRU maxEntries=2 evicts oldest entry cleanly
+      await store.resolveRefAsync('op://Ops/Item2/key');
+      await store.resolveRefAsync('op://Ops/Item3/key');
+      expect(opCalls).toBe(5);
+      // Item1 was evicted by Item3 -> re-fetches
+      await store.resolveRefAsync('op://Ops/App/token');
+      expect(opCalls).toBe(6);
+
+      // clearExternalRefCache invalidates cached values immediately
+      store.clearExternalRefCache('op');
+      await store.resolveRefAsync('op://Ops/App/token');
+      expect(opCalls).toBe(7);
+
+      store.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('async-opened keychain vault restores secrets.key.meta without dumping plaintext secrets.key on write', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-async-kc-meta-'));
+    try {
+      const asyncKeychain = new MemoryAsyncKeychainBackend();
+      const store = await EncryptedSecretsStore.open(dir, {
+        keyStorage: 'keychain',
+        asyncKeychain,
+      });
+      expect(store.masterKeyStorageStatus()).toEqual({
+        storage: 'keychain',
+        backend: asyncKeychain.name,
+        hardened: true,
+      });
+      expect(existsSync(join(dir, 'secrets.key'))).toBe(false);
+      expect(existsSync(join(dir, 'secrets.key.meta'))).toBe(true);
+
+      // Remove secrets.key.meta while the async-opened store holds the cached master key in memory
+      unlinkSync(join(dir, 'secrets.key.meta'));
+      expect(existsSync(join(dir, 'secrets.key.meta'))).toBe(false);
+
+      const secretVal = ['kc', 'protected', 'value', '9911'].join('_');
+      store.set('ANTHROPIC_API_KEY', secretVal);
+
+      // Must restore secrets.key.meta and NEVER dump plaintext secrets.key
+      expect(existsSync(join(dir, 'secrets.key'))).toBe(false);
+      expect(existsSync(join(dir, 'secrets.key.meta'))).toBe(true);
+      expect(store.masterKeyStorageStatus().storage).toBe('keychain');
+      store.dispose();
+
+      // Reopening via async keychain decrypts the written secret cleanly
+      const reopened = await EncryptedSecretsStore.open(dir, {
+        keyStorage: 'keychain',
+        asyncKeychain,
+      });
+      expect(reopened.get('ANTHROPIC_API_KEY')).toBe(secretVal);
+      reopened.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('resolveSecretStringAsync, Bearer op:// headers, fail-closed unregistered op://, and warmExternalRefsAsync', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-op-warm-'));
+    try {
+      const store = new EncryptedSecretsStore(dir);
+      const tokenVal = ['resolved', 'op', 'bearer', '4242'].join('_');
+      store.set('ANTHROPIC_API_KEY', 'op://Vault/Anthropic/api-key');
+      store.set('MCP_AUTH_HEADER', 'Bearer op://Vault/Anthropic/api-key');
+
+      // With no op:// resolver registered, NEVER return literal "op://..." strings (fail closed)
+      expect(store.resolveRef('ANTHROPIC_API_KEY', {})).toBeUndefined();
+      expect(await store.resolveRefAsync('ANTHROPIC_API_KEY', {})).toBeUndefined();
+      expect(await store.resolveRefAsync('MCP_AUTH_HEADER', {})).toBeUndefined();
+      expect(await store.resolveSecretStringAsync('Bearer op://Vault/Anthropic/api-key')).toBeUndefined();
+
+      let calls = 0;
+      store.registerExternalRefResolver('op', async (ref) => {
+        calls += 1;
+        return ref === 'op://Vault/Anthropic/api-key' ? tokenVal : undefined;
+      });
+
+      // warmExternalRefsAsync pre-warms all vault-stored op:// references
+      await store.warmExternalRefsAsync();
+      expect(calls).toBe(1);
+      expect(store.resolveRef('ANTHROPIC_API_KEY', {})).toBe(tokenVal);
+      expect(store.resolveRef('MCP_AUTH_HEADER', {})).toBe(`Bearer ${tokenVal}`);
+      expect(await store.resolveSecretStringAsync('Bearer op://Vault/Anthropic/api-key')).toBe(`Bearer ${tokenVal}`);
+      expect(await store.resolveSecretStringAsync('plain-literal-header')).toBe('plain-literal-header');
+      expect(calls).toBe(1);
+      store.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('coordinates EncryptedSecretsStore.open() with concurrent sync keychain writes on initLockPath without overwriting master key', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-init-race-'));
+    try {
+      const sharedSyncKeychain = new MemoryKeychainBackend();
+      let resolveEntered!: () => void;
+      let releaseSetMasterKey!: () => void;
+      const enteredSetMasterKey = new Promise<void>((resolve) => {
+        resolveEntered = resolve;
+      });
+      const waitGate = new Promise<void>((resolve) => {
+        releaseSetMasterKey = resolve;
+      });
+      const gatedAsyncKeychain: AsyncOsKeychainBackend = {
+        name: sharedSyncKeychain.name,
+        isAvailable: async () => sharedSyncKeychain.isAvailable(),
+        getMasterKey: async () => sharedSyncKeychain.getMasterKey(),
+        setMasterKey: async (key: Buffer) => {
+          resolveEntered();
+          await waitGate;
+          sharedSyncKeychain.setMasterKey(key);
+        },
+        deleteMasterKey: async () => sharedSyncKeychain.deleteMasterKey(),
+      };
+
+      // Start async open() on a brand-new vault; it acquires initLockPath and pauses before writing keychain.
+      const openPromise = EncryptedSecretsStore.open(dir, {
+        keyStorage: 'keychain',
+        keychain: sharedSyncKeychain,
+        asyncKeychain: gatedAsyncKeychain,
+      });
+
+      await enteredSetMasterKey;
+
+      // Concurrent sync writer in same process must coordinate on initLockPath (fail fast instead of
+      // minting K_sync under lockPath alone and having open() permanently overwrite K_sync).
+      const racingSync = new EncryptedSecretsStore(dir, {
+        keyStorage: 'keychain',
+        keychain: sharedSyncKeychain,
+      });
+      expect(() => racingSync.set('OPENAI_API_KEY', ['race', 'val', '1'].join('_'))).toThrow(/lock/i);
+      racingSync.dispose();
+
+      releaseSetMasterKey();
+      const opened = await openPromise;
+      const valA = ['synced', 'vault', 'val', '101'].join('_');
+      const valB = ['synced', 'vault', 'val', '202'].join('_');
+      opened.set('OPENAI_API_KEY', valA);
+
+      // Subsequent sync writer adopts the exact same keychain master key cleanly
+      const syncStore = new EncryptedSecretsStore(dir, {
+        keyStorage: 'keychain',
+        keychain: sharedSyncKeychain,
+      });
+      expect(syncStore.get('OPENAI_API_KEY')).toBe(valA);
+      syncStore.set('ANTHROPIC_API_KEY', valB);
+      expect(opened.get('ANTHROPIC_API_KEY')).toBe(valB);
+
+      // Re-opening asynchronously adopts the existing keychain key without overwriting
+      let asyncSetCalls = 0;
+      const readonlyAsyncKeychain: AsyncOsKeychainBackend = {
+        name: sharedSyncKeychain.name,
+        isAvailable: async () => sharedSyncKeychain.isAvailable(),
+        getMasterKey: async () => sharedSyncKeychain.getMasterKey(),
+        setMasterKey: async (key: Buffer) => {
+          asyncSetCalls += 1;
+          sharedSyncKeychain.setMasterKey(key);
+        },
+        deleteMasterKey: async () => sharedSyncKeychain.deleteMasterKey(),
+      };
+      const reopened = await EncryptedSecretsStore.open(dir, {
+        keyStorage: 'keychain',
+        asyncKeychain: readonlyAsyncKeychain,
+      });
+      expect(asyncSetCalls).toBe(0);
+      expect(reopened.get('OPENAI_API_KEY')).toBe(valA);
+      expect(reopened.get('ANTHROPIC_API_KEY')).toBe(valB);
+
+      opened.dispose();
+      syncStore.dispose();
+      reopened.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

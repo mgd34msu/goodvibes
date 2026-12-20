@@ -15,19 +15,23 @@
  *   prior owners without touching live owners or unrelated processes.
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import {
+  closePowerChildStdin,
   defaultPowerChildSpawner,
   defaultPowerCommandRunner,
   defaultWhich,
-  pidIsAlive,
+  isOwnerDeadOrRecycled,
+  pidIsOwnedAndAlive,
   sanitizeInhibitText,
   stopPowerChildGracefully,
   trackInhibitorChild,
+  untrackInhibitorChild,
   type OrphanReaperDeps,
   type PowerChildHandle,
   type PowerChildSpawner,
   type PowerCommandRunner,
+  type ProcessListEntry,
   type WhichFn,
 } from './child-hygiene.ts';
 import { watchSleepEdge } from './sleep-edge-watch.ts';
@@ -44,7 +48,9 @@ import type {
 const DEFAULT_START_PROBE_MS = 300;
 
 const OWNER_PID_STAMP = /\[owner-pid (\d+)\]/;
-const SLEEP_WATCH_OWNER_PID = /GoodvibesSleepWatchOwner(\d+)/;
+const SLEEP_WATCH_OWNER_PID = /GoodvibesSleepWatchOwner(\d+)(?:['"\s;,)]|$)/;
+const LOGIN1_SIGNAL_MATCH =
+  "type='signal',sender='org.freedesktop.login1',path='/org/freedesktop/login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'";
 
 export type LinuxMonitorTool = 'dbus-monitor' | 'gdbus' | 'busctl';
 
@@ -57,12 +63,30 @@ export interface LinuxPowerCapabilities {
   readonly monitorPath: string | null;
 }
 
-/** Probe available Linux D-Bus / logind helper binaries via `whichFn`. */
-export function detectLinuxPowerCapabilities(whichFn: WhichFn = defaultWhich): LinuxPowerCapabilities {
+function resolveEffectiveUid(explicitUid?: number | undefined): number | undefined {
+  if (explicitUid !== undefined && Number.isInteger(explicitUid) && explicitUid >= 0) {
+    return explicitUid;
+  }
+  if (typeof process.geteuid === 'function') return process.geteuid();
+  if (typeof process.getuid === 'function') return process.getuid();
+  return undefined;
+}
+
+/**
+ * Probe available Linux D-Bus / logind helper binaries via `whichFn`.
+ * Note: `busctl --system monitor` invokes `org.freedesktop.DBus.Monitoring.BecomeMonitor`,
+ * which is restricted to root (`uid === 0`) under standard Linux D-Bus policy, so `busctl`
+ * is only auto-selected when running as root.
+ */
+export function detectLinuxPowerCapabilities(
+  whichFn: WhichFn = defaultWhich,
+  options?: { readonly uid?: number | undefined },
+): LinuxPowerCapabilities {
   const systemdInhibitPath = whichFn('systemd-inhibit');
   const dbusMonitorPath = whichFn('dbus-monitor');
   const gdbusPath = whichFn('gdbus');
   const busctlPath = whichFn('busctl');
+  const effectiveUid = resolveEffectiveUid(options?.uid);
 
   let monitorTool: LinuxMonitorTool | null = null;
   let monitorPath: string | null = null;
@@ -72,7 +96,7 @@ export function detectLinuxPowerCapabilities(whichFn: WhichFn = defaultWhich): L
   } else if (gdbusPath) {
     monitorTool = 'gdbus';
     monitorPath = gdbusPath;
-  } else if (busctlPath) {
+  } else if (busctlPath && effectiveUid === 0) {
     monitorTool = 'busctl';
     monitorPath = busctlPath;
   }
@@ -93,12 +117,24 @@ export function stampLinuxWho(who: string, ownerPid: number): string {
   return `${cleanWho} [owner-pid ${ownerPid}]`;
 }
 
-/** Inert dbus-monitor match rule encoding our owning PID for orphan detection. */
+/**
+ * Legacy helper returning a login1-pinned inert match rule encoding an owning PID.
+ * `linuxSleepMonitorArgs` no longer subscribes to this rule (owner identity is passed
+ * via `GOODVIBES_POWER_OWNER_PID` / `GOODVIBES_POWER_OWNER_START` in child env), and
+ * pinning `sender='org.freedesktop.login1'` ensures unprivileged local users cannot
+ * emit matching signals even if this helper is invoked directly.
+ */
 export function linuxSleepWatchOwnerMatchRule(ownerPid: number): string {
-  return `type='signal',interface='org.goodvibes.SleepWatch',member='GoodvibesSleepWatchOwner${ownerPid}'`;
+  return `type='signal',sender='org.freedesktop.login1',path='/org/freedesktop/login1',interface='org.goodvibes.SleepWatch',member='GoodvibesSleepWatchOwner${ownerPid}'`;
 }
 
-/** Build exact `systemd-inhibit` argv for one inhibitor class. */
+/**
+ * Build exact `systemd-inhibit` argv for one inhibitor class.
+ * Runs `cat` with piped stdin (rather than `sleep infinity` with ignored stdin) so that
+ * if the parent daemon is terminated by `SIGKILL`/OOM, the kernel immediately closes the
+ * pipe write-end, `cat` observes EOF and exits, and `systemd-inhibit` releases the
+ * logind inhibitor lock immediately.
+ */
 export function linuxInhibitChildArgs(
   cls: PowerInhibitClass,
   who: string,
@@ -112,19 +148,21 @@ export function linuxInhibitChildArgs(
     `--why=${safeWhy}`,
     `--mode=${mode}`,
     '--no-ask-password',
-    'sleep',
-    'infinity',
+    'cat',
   ];
 }
 
-/** Build exact monitor argv for `dbus-monitor`, `gdbus`, or `busctl`. */
-export function linuxSleepMonitorArgs(tool: LinuxMonitorTool, ownerPid: number): string[] {
+/**
+ * Build exact monitor argv for `dbus-monitor`, `gdbus`, or `busctl`.
+ * Subscribes exclusively to `org.freedesktop.login1` `PrepareForSleep` signals so
+ * unprivileged local users cannot inject spoofed signals into the monitor stream.
+ */
+export function linuxSleepMonitorArgs(tool: LinuxMonitorTool, _ownerPid: number): string[] {
   switch (tool) {
     case 'dbus-monitor':
       return [
         '--system',
-        "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
-        linuxSleepWatchOwnerMatchRule(ownerPid),
+        LOGIN1_SIGNAL_MATCH,
       ];
     case 'gdbus':
       return [
@@ -139,51 +177,83 @@ export function linuxSleepMonitorArgs(tool: LinuxMonitorTool, ownerPid: number):
       return [
         '--system',
         'monitor',
-        "--match=type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
-        `--match=${linuxSleepWatchOwnerMatchRule(ownerPid)}`,
+        `--match=${LOGIN1_SIGNAL_MATCH}`,
       ];
   }
 }
 
 /**
- * Stateful line parser handling `PrepareForSleep(true|false)` output from all
- * three Linux D-Bus monitor tools (`dbus-monitor`, `gdbus monitor`, `busctl monitor`).
+ * Strict fail-closed stateful line parser handling `PrepareForSleep(true|false)` output
+ * from all three Linux D-Bus monitor tools (`dbus-monitor`, `gdbus monitor`, `busctl monitor`).
+ * Requires exact `/org/freedesktop/login1` object path (when present in headers, always
+ * required for `gdbus`) and exact `org.freedesktop.login1.Manager` interface, and rejects
+ * indented/quoted string body lines so embedded newlines cannot spoof sleep transitions.
  */
 export function createLinuxPrepareForSleepParser(
   onEdge: (sleeping: boolean) => void,
 ): (line: string) => void {
   let sawSignalHeader = false;
+  let inBusctlNonSignal = false;
   return (line: string): void => {
     const trimmed = line.trim();
     if (!trimmed) return;
 
-    // 1. Single-line `gdbus monitor` format:
+    // 1. Single-line `gdbus monitor` format (must start at column 0 with exact path & interface):
     //    /org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (true,)
-    const gdbusMatch = /PrepareForSleep\s*\(\s*(true|false)\s*,?\s*\)/i.exec(trimmed);
+    const gdbusMatch =
+      /^\/org\/freedesktop\/login1:\s+org\.freedesktop\.login1\.Manager\.PrepareForSleep\s*\(\s*(true|false)\s*,?\s*\)$/.exec(line);
     if (gdbusMatch) {
       sawSignalHeader = false;
+      inBusctlNonSignal = false;
       onEdge(gdbusMatch[1]!.toLowerCase() === 'true');
       return;
     }
 
-    // 2. Header line from `dbus-monitor` (`member=PrepareForSleep`) or `busctl monitor` (`Member=PrepareForSleep`)
-    if (/\bmember=PrepareForSleep\b/i.test(trimmed)) {
-      sawSignalHeader = true;
+    // 2a. `busctl monitor` message start marker (`‣ Type=signal ...`)
+    if (trimmed.startsWith('‣ Type=')) {
+      sawSignalHeader = false;
+      inBusctlNonSignal = !/^‣\s+Type=signal\b/.test(trimmed);
+      return;
+    }
+
+    // 2b. `dbus-monitor` header line (must begin at column 0 with `signal ` and require exact interface + member)
+    if (/^signal\s+/.test(line)) {
+      inBusctlNonSignal = false;
+      const hasIface = /\binterface=org\.freedesktop\.login1\.Manager(?:;|\s|$)/.test(line);
+      const hasMember = /\bmember=PrepareForSleep(?:\s|$)/.test(line);
+      const pathMatch = /\bpath=([^\s;]+)/.exec(line);
+      const pathOk = !pathMatch || pathMatch[1] === '/org/freedesktop/login1';
+      sawSignalHeader = hasIface && hasMember && pathOk;
+      return;
+    }
+
+    // Reset state on any other column-0 `dbus-monitor` message header
+    if (/^(?:method call|method return|error)\s+/i.test(line)) {
+      sawSignalHeader = false;
+      inBusctlNonSignal = false;
+      return;
+    }
+
+    // 2c. `busctl monitor` metadata line (`  [Sender=...] [Path=/org/freedesktop/login1] Interface=org.freedesktop.login1.Manager  Member=PrepareForSleep`)
+    if (/^\s+(?:Sender=\S+\s+)?(?:Path=(\S+)\s+)?Interface=org\.freedesktop\.login1\.Manager\s+Member=PrepareForSleep(?:\s|$)/.test(line)) {
+      const pathMatch = /\bPath=(\S+)/.exec(line);
+      const pathOk = !pathMatch || pathMatch[1] === '/org/freedesktop/login1';
+      sawSignalHeader = !inBusctlNonSignal && pathOk;
       return;
     }
 
     if (!sawSignalHeader) return;
 
-    // 3. Payload line from `dbus-monitor` (`boolean true`) or `busctl monitor` (`BOOLEAN true;` / `b true`)
-    const boolMatch = /\b(?:boolean|b)\s+(true|false)\b/i.exec(trimmed);
+    // 3. Indented boolean payload line from `dbus-monitor` (`   boolean true`) or `busctl monitor` (`          BOOLEAN true;` / `  b true`)
+    const boolMatch = /^\s+(?:boolean\s+(true|false)|BOOLEAN\s+(true|false);|b\s+(true|false))\s*$/.exec(line);
     if (boolMatch) {
       sawSignalHeader = false;
-      onEdge(boolMatch[1]!.toLowerCase() === 'true');
+      const rawBool = boolMatch[1] ?? boolMatch[2] ?? boolMatch[3]!;
+      onEdge(rawBool.toLowerCase() === 'true');
       return;
     }
 
-    // Reset header state if a different D-Bus signal/message header begins
-    if (/^(?:signal|method call|method return|error)\b/i.test(trimmed) || trimmed.startsWith('‣ Type=')) {
+    if (trimmed === '};') {
       sawSignalHeader = false;
     }
   };
@@ -237,9 +307,58 @@ export function readLinuxPowerSource(powerSupplyDir = '/sys/class/power_supply')
   return 'unknown';
 }
 
-function defaultListLinuxProcesses(): ReadonlyArray<{ pid: number; args: string }> {
+function readProcOwnerEnv(pidEntry: string): {
+  readonly ownerPidEnv?: number | undefined;
+  readonly ownerStartTime?: string | undefined;
+} {
+  let ownerPidEnv: number | undefined;
+  let ownerStartTime: string | undefined;
+  try {
+    const raw = readFileSync(`/proc/${pidEntry}/environ`, 'utf8');
+    for (const pair of raw.split('\0')) {
+      if (pair.startsWith('GOODVIBES_POWER_OWNER_PID=')) {
+        const num = Number(pair.slice('GOODVIBES_POWER_OWNER_PID='.length).trim());
+        if (Number.isInteger(num) && num > 1) ownerPidEnv = num;
+      } else if (pair.startsWith('GOODVIBES_POWER_OWNER_START=')) {
+        const val = pair.slice('GOODVIBES_POWER_OWNER_START='.length).trim();
+        if (/^\d+$/.test(val)) ownerStartTime = val;
+      }
+    }
+  } catch {
+    // Unreadable or exited process
+  }
+  return {
+    ...(ownerPidEnv !== undefined ? { ownerPidEnv } : {}),
+    ...(ownerStartTime !== undefined ? { ownerStartTime } : {}),
+  };
+}
+
+/** Read field 22 (`starttime`, monotonic clock ticks since boot) from `/proc/<pid>/stat`. */
+export function readLinuxProcessStartTime(pid: number): string | null {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const closeParen = stat.lastIndexOf(')');
+    if (closeParen === -1) return null;
+    const fields = stat.slice(closeParen + 1).trim().split(/\s+/);
+    // After ')': fields[0] = state (field 3), ..., fields[19] = starttime (field 22)
+    const starttime = fields[19];
+    return starttime !== undefined && /^\d+$/.test(starttime) ? starttime : null;
+  } catch {
+    return null;
+  }
+}
+
+const LINUX_POWER_CHILD_EXECS: ReadonlySet<string> = new Set([
+  'systemd-inhibit',
+  'dbus-monitor',
+  'gdbus',
+  'busctl',
+]);
+
+function defaultListLinuxProcesses(): ReadonlyArray<ProcessListEntry> {
   if (!existsSync('/proc')) return [];
-  const rows: Array<{ pid: number; args: string }> = [];
+  const rows: ProcessListEntry[] = [];
   let entries: string[];
   try {
     entries = readdirSync('/proc');
@@ -249,11 +368,24 @@ function defaultListLinuxProcesses(): ReadonlyArray<{ pid: number; args: string 
   for (const entry of entries) {
     if (!/^\d+$/.test(entry)) continue;
     try {
-      const args = readFileSync(`/proc/${entry}/cmdline`, 'utf8')
-        .replace(/\0+$/, '')
-        .split('\0')
-        .join(' ');
-      if (args) rows.push({ pid: Number(entry), args });
+      const raw = readFileSync(`/proc/${entry}/cmdline`, 'utf8').replace(/\0+$/, '');
+      if (!raw) continue;
+      const argv = raw.split('\0').filter((part) => part.length > 0);
+      if (argv.length === 0) continue;
+      const args = argv.join(' ');
+      const execName = basename(argv[0] ?? '');
+      const pid = Number(entry);
+      const isPowerChild = LINUX_POWER_CHILD_EXECS.has(execName);
+      const envMeta = isPowerChild ? readProcOwnerEnv(entry) : {};
+      const startTime = isPowerChild ? (readLinuxProcessStartTime(pid) ?? undefined) : undefined;
+      rows.push({
+        pid,
+        args,
+        argv,
+        ...(envMeta.ownerPidEnv !== undefined ? { ownerPidEnv: envMeta.ownerPidEnv } : {}),
+        ...(envMeta.ownerStartTime !== undefined ? { ownerStartTime: envMeta.ownerStartTime } : {}),
+        ...(startTime !== undefined ? { startTime } : {}),
+      });
     } catch {
       // Process exited between readdir and read
     }
@@ -261,46 +393,134 @@ function defaultListLinuxProcesses(): ReadonlyArray<{ pid: number; args: string 
   return rows;
 }
 
-function stampedLinuxOwnerPid(args: string, whoPrefix: string): number | null {
-  if (
-    args.includes('systemd-inhibit')
-    && (args.includes(`--who=${whoPrefix} `) || args.includes(`--who=${whoPrefix} [`))
-  ) {
-    const match = OWNER_PID_STAMP.exec(args);
-    if (match) return Number(match[1]);
+function extractArgv0Basename(row: ProcessListEntry): string {
+  if (row.argv && row.argv.length > 0) {
+    return basename(row.argv[0] ?? '');
   }
-  if ((args.includes('dbus-monitor') || args.includes('busctl')) && args.includes('PrepareForSleep')) {
-    const match = SLEEP_WATCH_OWNER_PID.exec(args);
-    if (match) return Number(match[1]);
+  const firstToken = row.args.trim().split(/\s+/)[0] ?? '';
+  return basename(firstToken);
+}
+
+function stampedLinuxOwnerPid(row: ProcessListEntry, whoPrefix: string): number | null {
+  const execName = extractArgv0Basename(row);
+  const args = row.args;
+  if (execName === 'systemd-inhibit') {
+    const hasMatchingWho = row.argv
+      ? row.argv.some((a) => a.startsWith(`--who=${whoPrefix} `) || a.startsWith(`--who=${whoPrefix} [`))
+      : (args.includes(`--who=${whoPrefix} `) || args.includes(`--who=${whoPrefix} [`));
+    if (hasMatchingWho) {
+      if (row.ownerPidEnv !== undefined) return row.ownerPidEnv;
+      const match = OWNER_PID_STAMP.exec(args);
+      if (match) return Number(match[1]);
+    }
+    return null;
+  }
+  if (execName === 'dbus-monitor' || execName === 'busctl') {
+    const hasSystem = row.argv ? row.argv.includes('--system') : /(?:^|\s)--system(?:\s|$)/.test(args);
+    if (hasSystem && args.includes('PrepareForSleep')) {
+      if (row.ownerPidEnv !== undefined) return row.ownerPidEnv;
+      const match = SLEEP_WATCH_OWNER_PID.exec(args);
+      if (match) return Number(match[1]);
+    }
+    return null;
+  }
+  if (execName === 'gdbus') {
+    const tokens = row.argv ?? args.trim().split(/\s+/);
+    const isLogin1Monitor =
+      tokens[1] === 'monitor'
+      && tokens.includes('--system')
+      && tokens.includes('org.freedesktop.login1')
+      && tokens.includes('/org/freedesktop/login1');
+    if (isLogin1Monitor) {
+      if (row.ownerPidEnv !== undefined) return row.ownerPidEnv;
+      const match = SLEEP_WATCH_OWNER_PID.exec(args);
+      if (match) return Number(match[1]);
+    }
+    return null;
   }
   return null;
 }
 
+function readLinuxProcessGroupId(pid: number): number | null {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const closeParen = stat.lastIndexOf(')');
+    if (closeParen === -1) return null;
+    const fields = stat.slice(closeParen + 1).trim().split(/\s+/);
+    // After ')': fields[0] = state, fields[1] = ppid, fields[2] = pgrp
+    const pgrp = Number(fields[2]);
+    return Number.isInteger(pgrp) && pgrp > 1 ? pgrp : null;
+  } catch {
+    return null;
+  }
+}
+
+function defaultKillLinuxOrphan(pid: number): void {
+  // Inhibitors spawned via `setsid` (`systemd-inhibit ... cat` or legacy `sleep infinity`)
+  // are process-group leaders (pgid === pid). Signal the entire process group so
+  // child commands are terminated alongside `systemd-inhibit` rather than reparenting to PID 1.
+  const pgid = readLinuxProcessGroupId(pid);
+  if (pgid === pid) {
+    try {
+      process.kill(-pid, 'SIGTERM');
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ESRCH') {
+        throw err;
+      }
+    }
+  }
+  process.kill(pid, 'SIGTERM');
+}
+
 /**
- * Kill stamped GoodVibes-owned `systemd-inhibit` and `dbus-monitor` children
- * whose owning PID is dead. Never touches live owners or unrelated processes.
+ * Kill stamped GoodVibes-owned `systemd-inhibit`, `dbus-monitor`, `busctl`, and `gdbus`
+ * children whose owning PID is dead or recycled (different UID or mismatched/newer
+ * `/proc/<pid>/stat` starttime). Matches strictly on `argv[0]` executable basename
+ * so unrelated same-user processes are never signaled.
  */
 export async function reapOrphanedLinuxPowerChildren(
   whoPrefix = 'GoodVibes',
   deps: OrphanReaperDeps = {},
 ): Promise<number> {
   const listProcesses = deps.listProcesses ?? defaultListLinuxProcesses;
-  const isAlive = deps.isAlive ?? pidIsAlive;
-  const kill = deps.kill ?? ((pid: number) => { process.kill(pid, 'SIGTERM'); });
+  const isAlive = deps.isAlive ?? pidIsOwnedAndAlive;
+  const kill = deps.kill ?? defaultKillLinuxOrphan;
   const selfPid = deps.selfPid ?? process.pid;
 
-  let rows: ReadonlyArray<{ pid: number; args: string }>;
+  let rows: ReadonlyArray<ProcessListEntry>;
   try {
     rows = await listProcesses();
   } catch {
     return 0;
   }
 
+  const startTimeByPid = new Map<number, string>();
+  for (const row of rows) {
+    if (row.startTime !== undefined) startTimeByPid.set(row.pid, row.startTime);
+  }
+  const getStartTime = deps.getProcessStartTime ?? (
+    deps.listProcesses
+      ? ((pid: number) => startTimeByPid.get(pid) ?? null)
+      : ((pid: number) => startTimeByPid.get(pid) ?? readLinuxProcessStartTime(pid))
+  );
+
   let reaped = 0;
   for (const row of rows) {
     if (row.pid === selfPid || row.pid <= 1) continue;
-    const ownerPid = stampedLinuxOwnerPid(row.args, whoPrefix);
-    if (ownerPid === null || ownerPid === selfPid || isAlive(ownerPid)) continue;
+    const ownerPid = stampedLinuxOwnerPid(row, whoPrefix);
+    if (ownerPid === null || ownerPid === selfPid) continue;
+    const liveOwnerStartTime = isAlive(ownerPid) ? getStartTime(ownerPid) : null;
+    if (!isOwnerDeadOrRecycled({
+      ownerPid,
+      isAlive,
+      ownerStartTime: row.ownerStartTime,
+      childStartTime: row.startTime,
+      liveOwnerStartTime,
+    })) {
+      continue;
+    }
     try {
       kill(row.pid);
       reaped += 1;
@@ -382,6 +602,7 @@ export interface LinuxLogindSeamOptions {
   readonly reaper?: OrphanReaperDeps | undefined;
   readonly startProbeMs?: number | undefined;
   readonly monitorTool?: LinuxMonitorTool | undefined;
+  readonly uid?: number | undefined;
   readonly maxMonitorRestarts?: number | undefined;
   readonly monitorRestartBackoffMs?: number | undefined;
   readonly timers?: PowerTimerApi | undefined;
@@ -439,14 +660,21 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
           ? rawLabel
           : whoPrefix;
       const stampedWho = stampLinuxWho(effectiveLabel, process.pid);
+      const ownerStart = readLinuxProcessStartTime(process.pid);
+      const childEnv: Record<string, string | undefined> = {
+        ...(options.env ?? process.env),
+        GOODVIBES_POWER_OWNER_PID: String(process.pid),
+        ...(ownerStart !== null ? { GOODVIBES_POWER_OWNER_START: ownerStart } : {}),
+      };
       const uniqueClasses = [...new Set(input.classes)];
 
       for (const cls of uniqueClasses) {
         const args = linuxInhibitChildArgs(cls, stampedWho, input.why, mode);
         const probed = await probeSpawnedInhibitor(
           () => spawnInhibitor(binPath, args, {
-            env: options.env,
+            env: childEnv,
             cwd: options.cwd,
+            stdin: 'pipe',
             stdout: 'ignore',
             stderr: 'ignore',
           }),
@@ -477,8 +705,12 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
       const stopAllGracefully = async (): Promise<void> => {
         await Promise.all(
           children.map(async (item) => {
-            item.untrack();
-            await stopPowerChildGracefully(item.child).catch(() => undefined);
+            try {
+              await stopPowerChildGracefully(item.child).catch(() => undefined);
+            } finally {
+              closePowerChildStdin(item.child);
+              untrackInhibitorChild(item.child);
+            }
           }),
         );
       };
@@ -529,8 +761,8 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
       };
     },
 
-    onPrepareForSleep(callback, onWatcherOff): () => void {
-      const caps = detectLinuxPowerCapabilities(whichFn);
+    onPrepareForSleep(callback, onWatcherOff): () => void | Promise<void> {
+      const caps = detectLinuxPowerCapabilities(whichFn, { uid: options.uid });
       let tool: LinuxMonitorTool | null = options.monitorTool ?? caps.monitorTool;
       let binPath: string | null = null;
       if (tool === 'dbus-monitor') binPath = caps.dbusMonitorPath;
@@ -544,9 +776,10 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
 
       if (!tool || !binPath) {
         try {
-          onWatcherOff?.(
-            'No Linux D-Bus monitor tool (dbus-monitor, gdbus, or busctl) found; falling back to clock-jump wake detection.',
-          );
+          const reason = caps.busctlPath
+            ? 'Only busctl is installed, which requires root privileges (D-Bus BecomeMonitor) on standard Linux systems; install dbus-monitor or gdbus for before-sleep notifications. Falling back to clock-jump wake detection.'
+            : 'No Linux D-Bus monitor tool (dbus-monitor or gdbus) found; falling back to clock-jump wake detection.';
+          onWatcherOff?.(reason);
         } catch {
           // isolate
         }
@@ -555,6 +788,7 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
 
       const resolvedTool = tool;
       const resolvedBin = binPath;
+      const ownerStart = readLinuxProcessStartTime(process.pid);
       return watchSleepEdge({
         label: resolvedTool,
         onWatcherOff,
@@ -565,7 +799,11 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
           resolvedBin,
           linuxSleepMonitorArgs(resolvedTool, process.pid),
           {
-            env: options.env,
+            env: {
+              ...(options.env ?? process.env),
+              GOODVIBES_POWER_OWNER_PID: String(process.pid),
+              ...(ownerStart !== null ? { GOODVIBES_POWER_OWNER_START: ownerStart } : {}),
+            },
             cwd: options.cwd,
             stdout: 'pipe',
             stderr: 'ignore',

@@ -79,8 +79,9 @@ describe('OpenCode Loopback Guard, Ephemeral Port, SSE Recovery, Permission Scop
 
     expect(res.content).toBe('tests passed');
     expect(approvalCalls).toBe(1);
+    // H7: OpenCode MUST always receive single-use `'once'` (never `'always'`) so GoodVibes PolicyGate enforces hard rails on subsequent calls
     expect(permissionPosts).toEqual([
-      { url: 'http://127.0.0.1:4096/session/oc_sess_1/permissions/p_1', body: JSON.stringify({ response: 'always' }) },
+      { url: 'http://127.0.0.1:4096/session/oc_sess_1/permissions/p_1', body: JSON.stringify({ response: 'once' }) },
     ]);
     expect(seenRedirects.every((r) => r === 'error')).toBe(true);
     expect(seenHeaders.some((h) => h['x-opencode-directory'] === '/tmp/ws')).toBe(true);
@@ -295,7 +296,7 @@ describe('OpenCode Loopback Guard, Ephemeral Port, SSE Recovery, Permission Scop
       new AbortController().signal,
     );
     expect(seenFilePaths).toContain('/etc/hosts');
-    expect(seenBothCmd).toBe('echo a && echo b');
+    expect(seenBothCmd).toBe('echo a\necho b');
     await sess5.stop();
 
     // C-R4 #5: session.stop() immediately aborts an in-flight OpenCode sendTurn

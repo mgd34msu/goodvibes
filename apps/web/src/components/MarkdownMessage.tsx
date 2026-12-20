@@ -2,13 +2,14 @@ import { createContext, memo, useContext, useState } from 'react';
 import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Image as ImageIcon } from 'lucide-react';
-import { openExternalUrl } from '../lib/desktop-bridge.ts';
+import { openExternalUrl, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import { HighlightedCodeBlock } from '../lib/syntax.tsx';
 
 const SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/=\s]+$/i;
 const SAFE_ATTACHMENT_IMAGE_MIME_RE = /^image\/(?:png|jpeg|jpg|gif|webp|avif|bmp)$/i;
 
-export function isSafeAttachmentImageMime(mimeType: string): boolean {
+export function isSafeAttachmentImageMime(mimeType: string | null | undefined): boolean {
+  if (typeof mimeType !== 'string') return false;
   return SAFE_ATTACHMENT_IMAGE_MIME_RE.test(mimeType.trim());
 }
 
@@ -64,14 +65,18 @@ export function classifyMarkdownImageSource(
   }
 
   try {
-    const pageOrigin = new URL(baseHref).origin;
+    const pageUrl = new URL(baseHref);
+    const pageBasePath = pageUrl.pathname
+      .replace(/\/index\.html?$/i, '')
+      .replace(/\/+$/, '');
+    const artifactPrefix = `${pageBasePath}/api/artifacts/`;
     if (
-      resolved.origin === pageOrigin &&
-      resolved.pathname.startsWith('/api/artifacts/')
+      resolved.origin === pageUrl.origin &&
+      resolved.pathname.startsWith(artifactPrefix)
     ) {
       return { kind: 'inline', url: resolved.toString() };
     }
-    if (resolved.origin === pageOrigin) {
+    if (resolved.origin === pageUrl.origin) {
       return { kind: 'blocked', reason: 'non-artifact same-origin path' };
     }
   } catch {
@@ -85,10 +90,31 @@ export function classifyMarkdownImageSource(
   };
 }
 
+/**
+ * Strictly allowlist `<a href>` targets in rendered Markdown:
+ * ONLY clean `http:` / `https:` URLs with a hostname and no embedded credentials.
+ * Rejects `javascript:`, `data:`, `vbscript:`, `file:`, `mailto:`, `tel:`,
+ * `#pair=...` fragments, relative paths, and `//` protocol-relative URLs so
+ * middle-click or "Open link in new tab" can never bypass `openExternalUrl`.
+ */
+export function sanitizeMarkdownHref(rawHref: string | undefined): string | null {
+  if (typeof rawHref !== 'string') return null;
+  const trimmed = rawHref.trim();
+  if (!trimmed) return null;
+  const parsed = parseSafeDaemonUrl(trimmed);
+  if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+    return null;
+  }
+  return parsed.toString();
+}
+
 export const markdownUrlTransform: UrlTransform = (url, key, node) => {
   if (key === 'src' && node.tagName === 'img') {
     const trimmed = url.trim();
     if (SAFE_RASTER_DATA_IMAGE_RE.test(trimmed)) return trimmed;
+  }
+  if (key === 'href' && node.tagName === 'a') {
+    return sanitizeMarkdownHref(url) ?? '';
   }
   return defaultUrlTransform(url);
 };
@@ -155,16 +181,22 @@ const REMARK_PLUGINS = [remarkGfm];
 
 const MARKDOWN_COMPONENTS: Components = {
   a({ href, children }) {
+    const safeHref = sanitizeMarkdownHref(href);
+    if (!safeHref) {
+      return (
+        <span className="gv-blocked-link" title="Blocked unsafe link">
+          {children}
+        </span>
+      );
+    }
     return (
       <a
-        href={href}
+        href={safeHref}
         target="_blank"
         rel="noopener noreferrer"
         onClick={(e) => {
-          if (href) {
-            e.preventDefault();
-            void openExternalUrl(href);
-          }
+          e.preventDefault();
+          void openExternalUrl(safeHref);
         }}
       >
         {children}

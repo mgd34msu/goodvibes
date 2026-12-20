@@ -1,8 +1,13 @@
 import type { JsonValue, JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
 import { autonomousDispositionBattery } from './batteries/gate.ts';
-import { describeModelUnavailableReason, hasSensitiveStructuredRawInput } from './gate-reading.ts';
+import { describeModelUnavailableReason, hasSensitiveStructuredRawInput, MAX_GATE_RAW_INPUT_CHARS } from './gate-reading.ts';
 import type { PolicyDecision, PolicyRequest } from './index.ts';
+import {
+  AUTONOMY_LEVEL_RANK,
+  applyManagedPolicyToAutonomyLevel,
+  type ManagedPolicy,
+} from './managed-policy.ts';
 import { extractCommandCandidatesFromRawInput } from './product-reach.ts';
 
 /**
@@ -21,7 +26,7 @@ import { extractCommandCandidatesFromRawInput } from './product-reach.ts';
 export type HitlProfile = 'supervised' | 'assisted' | 'autonomous' | 'unattended-strict';
 
 export type AutonomyResolution =
-  | { readonly kind: 'act'; readonly reason: string; readonly decisionId?: string | undefined }
+  | { readonly kind: 'act'; readonly reason: string; readonly decisionId?: string | undefined; readonly isolateNetwork?: boolean | undefined }
   | {
       readonly kind: 'ask';
       readonly reason: string;
@@ -52,6 +57,8 @@ export interface AutonomyResolutionOptions {
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   /** True when live `SqliteDecisionLog` drift monitoring detected accuracy/ECE degradation -> tightens back to human review. */
   readonly driftTightened?: boolean | undefined;
+  /** Optional OS-native managed policy enforcing `maxAutonomyLevel` / `maxPermissionMode` ceilings. */
+  readonly managedPolicy?: ManagedPolicy | null | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -68,7 +75,12 @@ export async function resolveAutonomousAction(
 
   // 1. Hard rules & explicit allows/denies are authoritative
   if (decision.action === 'allow') {
-    return { ...decisionMeta, kind: 'act', reason: decision.reason };
+    return {
+      ...decisionMeta,
+      ...(decision.isolateNetwork !== undefined ? { isolateNetwork: decision.isolateNetwork } : {}),
+      kind: 'act',
+      reason: decision.reason,
+    };
   }
   if (decision.action === 'deny') {
     return { ...decisionMeta, kind: 'reject', reason: decision.reason };
@@ -80,10 +92,26 @@ export async function resolveAutonomousAction(
   const isHardBoundary =
     Boolean(decision.hardBoundary)
     || Boolean(decision.reachesProduct)
-    || Boolean(decision.taintFindings && decision.taintFindings.length > 0);
-  const effectiveProfile: HitlProfile = options.driftTightened && options.profile === 'autonomous'
+    || Boolean(decision.taintFindings && decision.taintFindings.length > 0)
+    || decision.fallbackAutonomyLevel === 'low'
+    || req.mode === 'ask'
+    || req.mode === 'plan';
+  let effectiveProfile: HitlProfile = options.driftTightened && options.profile === 'autonomous'
     ? 'assisted'
     : options.profile;
+
+  if (options.managedPolicy?.limits) {
+    const maxLevel = applyManagedPolicyToAutonomyLevel('yolo', options.managedPolicy);
+    if (AUTONOMY_LEVEL_RANK[maxLevel] <= AUTONOMY_LEVEL_RANK['low']) {
+      if (effectiveProfile === 'autonomous' || effectiveProfile === 'assisted') {
+        effectiveProfile = 'supervised';
+      }
+    } else if (AUTONOMY_LEVEL_RANK[maxLevel] <= AUTONOMY_LEVEL_RANK['medium']) {
+      if (effectiveProfile === 'autonomous') {
+        effectiveProfile = 'assisted';
+      }
+    }
+  }
 
   const fallbackMeta = decision.fallbackAutonomyLevel !== undefined
     ? {
@@ -152,6 +180,14 @@ export async function resolveAutonomousAction(
         requiresOwnerApproval: true,
       };
     }
+    if (safeRawInputJson !== undefined && safeRawInputJson.length > MAX_GATE_RAW_INPUT_CHARS) {
+      return {
+        ...decisionMeta,
+        kind: 'defer',
+        reason: `Autonomous disposition withheld oversized tool input (${safeRawInputJson.length} chars > ${MAX_GATE_RAW_INPUT_CHARS}); owner approval required.`,
+        requiresOwnerApproval: true,
+      };
+    }
 
     const controller = new AbortController();
     let timedOut = false;
@@ -170,14 +206,10 @@ export async function resolveAutonomousAction(
       const extraCommands = safeRawCommands.filter((c) => c !== effectiveCommand);
       let safeRawInputValue: JsonValue | undefined;
       if (safeRawInputJson !== undefined) {
-        if (safeRawInputJson.length <= 12_000) {
-          try {
-            safeRawInputValue = JSON.parse(safeRawInputJson) as JsonValue;
-          } catch {
-            safeRawInputValue = safeRawInputJson;
-          }
-        } else {
-          safeRawInputValue = `${safeRawInputJson.slice(0, 12_000)}…[truncated ${safeRawInputJson.length - 12_000} chars]`;
+        try {
+          safeRawInputValue = JSON.parse(safeRawInputJson) as JsonValue;
+        } catch {
+          safeRawInputValue = safeRawInputJson;
         }
       }
       const run = await autonomousDispositionBattery.run(
@@ -241,6 +273,7 @@ export async function resolveAutonomousAction(
           run.recordAction('autonomy:act');
           return {
             ...runDecisionMeta,
+            ...(decision.isolateNetwork !== undefined ? { isolateNetwork: decision.isolateNetwork } : {}),
             kind: 'act',
             reason: `Autonomous System One approved bounded action (p=${disp.confidence.toFixed(2)}).`,
           };

@@ -13,6 +13,7 @@ export interface SecretFillExecutionResult {
   readonly filled: readonly string[];
   readonly failedField?: string | undefined;
   readonly reason?: string | undefined;
+  readonly typedAny?: boolean | undefined;
 }
 
 /**
@@ -120,6 +121,7 @@ export interface FillCardResult {
   readonly filled: readonly string[];
   readonly failedField?: string | undefined;
   readonly reason?: string | undefined;
+  readonly mayHaveTyped?: boolean | undefined;
 }
 
 /**
@@ -274,6 +276,7 @@ export async function fillCard(params: {
   readonly pageId: string;
   readonly selectors: CardFieldSelectors;
   readonly nowMs?: number | undefined;
+  readonly assertStillAuthorized?: (() => string | null) | undefined;
 }): Promise<FillCardResult> {
   const now = params.nowMs ?? Date.now();
   const { engine, redactor, cardStore, decision, sessionId, pageId, selectors } = params;
@@ -397,7 +400,10 @@ export async function fillCard(params: {
     }
   }
   let pinnedUrl = currentUrl;
-  let resolvedEntries: SecretFillTargetSpec[] = entries;
+  let resolvedEntries: Array<{ readonly entry: SecretFillTargetSpec; readonly isMonthInput: boolean }> = entries.map((entry) => ({
+    entry,
+    isMonthInput: false,
+  }));
   if (engine.snapshotControls) {
     const snap = await engine.snapshotControls(pageId);
     if (!parseHttpsUrlWithoutUserinfo(snap.url)) {
@@ -440,9 +446,16 @@ export async function fillCard(params: {
             reason: `Refused card fill: target control for "${entry.fieldName}" failed payment-field identity verification (not a payment input).`,
           };
         }
-        resolvedEntries.push({ ...entry, selector: matched.selector });
+        const isMonthInput = entry.fieldName === 'expiry' && (matched.inputType ?? '').trim().toLowerCase() === 'month';
+        const resolvedValue = isMonthInput
+          ? `${yyyy.padStart(4, '0')}-${mm}`
+          : entry.value;
+        resolvedEntries.push({ entry: { ...entry, selector: matched.selector, value: resolvedValue }, isMonthInput });
       } else {
-        resolvedEntries.push(matched && matched.selector.trim() ? { ...entry, selector: matched.selector } : entry);
+        resolvedEntries.push({
+          entry: matched && matched.selector.trim() ? { ...entry, selector: matched.selector } : entry,
+          isMonthInput: false,
+        });
       }
     }
   }
@@ -452,41 +465,139 @@ export async function fillCard(params: {
     return {
       ok: false,
       filled: [],
+      mayHaveTyped: false,
       reason: 'Refused card fill: checkout/credential page must use https: without URL userinfo.',
     };
   }
   const expectedOrigin = pinnedParsed.origin;
 
+  // Hard Refusal 6 (TOCTOU guard): Re-verify window approval, expiry, profile existence, and card material
+  // immediately BEFORE arming redactor or injecting any PAN/CVV bytes into the DOM.
+  const recheckNow = params.nowMs ?? Date.now();
+  if (decision.expiresAt <= recheckNow) {
+    return {
+      ok: false,
+      filled: [],
+      mayHaveTyped: false,
+      reason: 'Refused card fill: checkout approval decision expired before card injection.',
+    };
+  }
+  const authRefusal = params.assertStillAuthorized?.();
+  if (authRefusal) {
+    return {
+      ok: false,
+      filled: [],
+      mayHaveTyped: false,
+      reason: authRefusal,
+    };
+  }
+  const latestMaterial = cardStore.readForFill(decision.profileId, sessionId);
+  if (!latestMaterial) {
+    return {
+      ok: false,
+      filled: [],
+      mayHaveTyped: false,
+      reason: 'Refused card fill: stored card material is missing or was deleted before card injection.',
+    };
+  }
+  if (selectors.securityCode && !latestMaterial.securityCode) {
+    return {
+      ok: false,
+      filled: [],
+      mayHaveTyped: false,
+      failedField: 'securityCode',
+      reason: 'Refused card fill: security code (CVV/CVC) is no longer available before card injection.',
+    };
+  }
+
+  // Rebuild fill entries and armed secrets from `latestMaterial` so concurrent updates/rotations
+  // during async snapshot capture never arm or inject stale card material.
+  const latestMm = String(latestMaterial.expMonth).padStart(2, '0');
+  const latestYy = String(latestMaterial.expYear).slice(-2);
+  const latestYyyy = String(latestMaterial.expYear);
+  const finalEntries: SecretFillTargetSpec[] = [];
+  for (const { entry, isMonthInput } of resolvedEntries) {
+    let latestValue: string | undefined;
+    switch (entry.fieldName) {
+      case 'number':
+        latestValue = latestMaterial.number;
+        break;
+      case 'cardholderName':
+        latestValue = latestMaterial.cardholderName;
+        break;
+      case 'expiry':
+        latestValue = isMonthInput ? `${latestYyyy.padStart(4, '0')}-${latestMm}` : `${latestMm}/${latestYy}`;
+        break;
+      case 'expMonth':
+        latestValue = latestMm;
+        break;
+      case 'expYear':
+        latestValue = latestYyyy;
+        break;
+      case 'securityCode':
+        latestValue = latestMaterial.securityCode;
+        break;
+      case 'postalCode':
+        latestValue = latestMaterial.postalCode;
+        break;
+      default:
+        latestValue = entry.value;
+        break;
+    }
+    if (latestValue !== undefined) {
+      finalEntries.push({ fieldName: entry.fieldName, selector: entry.selector, value: latestValue });
+    }
+  }
+
   // Arm redactor BEFORE typing a single character
   const wasAlreadyArmed = redactor.hasLiveMaterial(sessionId, pageId);
-  const liveSecrets: string[] = [material.number];
-  if (material.securityCode) liveSecrets.push(material.securityCode);
+  const liveSecrets: string[] = [latestMaterial.number];
+  if (latestMaterial.securityCode) liveSecrets.push(latestMaterial.securityCode);
   redactor.arm(sessionId, pageId, liveSecrets);
 
   if (!redactor.hasLiveMaterial(sessionId, pageId)) {
     return {
       ok: false,
       filled: [],
+      mayHaveTyped: false,
       reason: 'Refused card fill: redactor failed to arm live card material guard.',
     };
   }
 
   try {
-    const res = await engine.fillSecretBatch(pageId, resolvedEntries, {
+    const res = await engine.fillSecretBatch(pageId, finalEntries, {
       sessionId,
       secretFieldNames: ['number', 'securityCode'],
       verifyPaymentFields: true,
       expectedOrigin,
     });
-    if (res.filled.length === 0 && !wasAlreadyArmed) {
-      redactor.disarm(sessionId, pageId);
+    const safeFilled = res.filled.filter((f) => ALLOWED_CARD_FIELD_NAMES.has(f));
+    const mayHaveTyped = res.filled.length > 0 || res.typedAny !== false;
+    if (!res.ok) {
+      redactor.clearFilledCardBinding?.(sessionId, pageId);
+      // Fail-closed: NEVER disarm CardMaterialRedactor unless the browser driver explicitly proved
+      // zero typing occurred (typedAny === false && filled.length === 0) and page was not previously armed.
+      if (!mayHaveTyped && !wasAlreadyArmed) {
+        redactor.disarm(sessionId, pageId);
+      }
+    } else if (safeFilled.length > 0) {
+      redactor.bindFilledCard?.(sessionId, pageId, {
+        windowId: decision.decisionId,
+        profileId: decision.profileId,
+      });
+    } else {
+      redactor.clearFilledCardBinding?.(sessionId, pageId);
+      if (!mayHaveTyped && !wasAlreadyArmed) {
+        redactor.disarm(sessionId, pageId);
+      }
     }
     const safeFailedField = res.failedField && ALLOWED_CARD_FIELD_NAMES.has(res.failedField)
       ? res.failedField
       : undefined;
     return {
       ok: res.ok,
-      filled: res.filled.filter((f) => ALLOWED_CARD_FIELD_NAMES.has(f)),
+      filled: safeFilled,
+      ...(!res.ok ? { mayHaveTyped } : {}),
       ...(safeFailedField ? { failedField: safeFailedField } : {}),
       ...(!res.ok
         ? {
@@ -497,13 +608,9 @@ export async function fillCard(params: {
         : {}),
     };
   } catch {
-    if (!wasAlreadyArmed) {
-      redactor.disarm(sessionId, pageId);
-    }
-    return {
-      ok: false,
-      filled: [],
-      reason: 'Card fill failed inside browser driver (raw error discarded for card containment).',
-    };
+    // Fail-closed: live PAN/CVV may already have been typed into the DOM before the driver threw.
+    // NEVER disarm CardMaterialRedactor and NEVER swallow the throw (caller must mark partialFillFailed*).
+    redactor.clearFilledCardBinding?.(sessionId, pageId);
+    throw new Error('Card fill failed inside browser driver (raw error discarded for card containment).');
   }
 }

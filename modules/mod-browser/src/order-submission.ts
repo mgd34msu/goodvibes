@@ -39,13 +39,20 @@ export function isPaymentCheckoutAction(ownership: object | undefined): boolean 
   return ownership !== undefined && paymentFlowActions.has(ownership);
 }
 
+const INVISIBLE_FORMAT_RE = /[\p{Cf}\u00AD]/gu;
+
+/** Strip invisible Unicode format characters (ZWSP, ZWNJ, ZWJ, WJ, BOM, soft hyphen, bidi controls). */
+export function stripInvisibleFormatChars(text: string): string {
+  return text.replace(INVISIBLE_FORMAT_RE, '');
+}
+
 /**
  * Whether a control's label says that activating it places an order. Code
  * only; no page reading. A link labelled only "Checkout now" goes to the
  * checkout, where the order itself is placed through the payment flow.
  */
 export function placesOrder(element: { readonly name: string; readonly role?: string | undefined }): boolean {
-  const label = element.name.normalize('NFKC');
+  const label = stripInvisibleFormatChars(element.name.normalize('NFKC'));
   if (!ORDER_LABEL.test(label) && !ORDER_LABEL_OTHER.test(label)) return false;
   if (element.role === 'link' && CHECKOUT_ENTRY.test(label)) {
     return ORDER_LABEL.test(label.replace(CHECKOUT_ENTRY, ' ')) || ORDER_LABEL_OTHER.test(label);

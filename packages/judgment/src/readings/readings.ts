@@ -50,12 +50,17 @@ export const likelierSide = (p: number): number => Math.max(p, 1 - p);
 
 type YesNoConclusion = Pick<YesNoReading, 'verdict' | 'outcome'>;
 
-/** Where a probability falls in a yes/no band: each side acts or confirms on its own confidence, and the middle escalates. */
+/** Where a probability falls in a yes/no band: each side acts or confirms only when p leans its way, and ties/middle/invalid escalate. */
 function concludeYesNo(p: number, band: YesNoBand): YesNoConclusion {
-  const onYes = outcomeForConfidence(p, band.yes);
-  if (onYes !== 'escalate') return { verdict: 'yes', outcome: onYes };
-  const onNo = outcomeForConfidence(1 - p, band.no);
-  if (onNo !== 'escalate') return { verdict: 'no', outcome: onNo };
+  if (!Number.isFinite(p) || p < 0 || p > 1) return { verdict: 'uncertain', outcome: 'escalate' };
+  if (p > 0.5) {
+    const onYes = outcomeForConfidence(p, band.yes);
+    return onYes === 'escalate' ? { verdict: 'uncertain', outcome: 'escalate' } : { verdict: 'yes', outcome: onYes };
+  }
+  if (p < 0.5) {
+    const onNo = outcomeForConfidence(1 - p, band.no);
+    return onNo === 'escalate' ? { verdict: 'uncertain', outcome: 'escalate' } : { verdict: 'no', outcome: onNo };
+  }
   return { verdict: 'uncertain', outcome: 'escalate' };
 }
 
@@ -76,21 +81,27 @@ export function readYesNo(answer: NoulResponse, band: YesNoBand): YesNoReading {
 export function readChoice<T extends ChoiceCriteria>(
   answer: ChoiceResponse<T>,
   band: ChoiceBand<keyof T & string>,
+  allowedOptions?: readonly (keyof T & string)[],
 ): ChoiceReading<keyof T & string> {
   assertBand(band);
-  const captured = captureChoiceAnswer(answer);
+  const captured = captureChoiceAnswer(answer, allowedOptions);
   const choice = captured.choice as keyof T & string;
+  const optionBand = band.perOption && Object.hasOwn(band.perOption, choice) ? band.perOption[choice] : undefined;
   return {
     kind: 'choice',
     choice,
     probabilities: captured.probabilities as Readonly<Record<keyof T & string, number>>,
-    ...confident(captured.confidence, band.perOption?.[choice] ?? band),
+    ...confident(captured.confidence, optionBand ?? band),
   };
 }
 
 /** Reads a score through a confidence band. */
-export function readScore<T extends ScoreCriteria>(answer: ScoreResponse<T>, band: ConfidenceBand): ScoreReading {
-  const captured = captureScoreAnswer(answer);
+export function readScore<T extends ScoreCriteria>(
+  answer: ScoreResponse<T>,
+  band: ConfidenceBand,
+  expectedLevels?: number,
+): ScoreReading {
+  const captured = captureScoreAnswer(answer, expectedLevels);
   const top = captured.probabilities.length - 1;
   return {
     kind: 'score',

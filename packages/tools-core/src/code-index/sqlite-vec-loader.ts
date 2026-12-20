@@ -81,6 +81,9 @@ export function encodeEmbeddingBlob(vec: readonly number[], dims = CODE_VECTOR_D
 }
 
 export function decodeEmbeddingBlob(blob: Uint8Array): Float32Array {
+  if (blob.byteLength === 0 || blob.byteLength % 4 !== 0) {
+    return new Float32Array(0);
+  }
   const copy = new Uint8Array(blob.byteLength);
   copy.set(blob);
   return new Float32Array(copy.buffer);
@@ -116,6 +119,7 @@ export function topKCosineSearch(
   const scored: Array<{ readonly rowid: number; readonly distance: number; readonly similarity: number }> = [];
   for (const row of rows) {
     const vec = decodeEmbeddingBlob(row.embedding);
+    if (vec.length === 0) continue;
     const len = Math.min(q.length, vec.length);
     let dot = 0;
     let qNorm = 0;

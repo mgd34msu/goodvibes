@@ -298,22 +298,24 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     const placed = applyAnthropicCacheBreakpoints(body, strat);
     expect(placed.needsExtendedTtlBeta).toBe(true);
     expect(placed.appliedBreakpoints).toBe(4);
-    expect(body.system[0]?.cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
+    // Input body must NOT be mutated in place
+    expect(body.system[0]?.cache_control).toBeUndefined();
+    expect(placed.body.system?.[0]?.cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
     // BP2 attached to text block, NEVER to thinking block!
-    const asstBlocks = body.messages[3]!.content as Array<{ type: string; cache_control?: unknown }>;
+    const asstBlocks = placed.body.messages[3]!.content as Array<{ type: string; cache_control?: unknown }>;
     expect(asstBlocks[0]?.cache_control).toEqual({ type: 'ephemeral' });
     expect(asstBlocks[1]?.cache_control).toBeUndefined();
     // BP3 attached to large tool_result at distance > 2 from BP2
-    const toolResBlock = (body.messages[0]!.content as Array<{ cache_control?: unknown }>)[0];
+    const toolResBlock = (placed.body.messages[0]!.content as Array<{ cache_control?: unknown }>)[0];
     expect(toolResBlock?.cache_control).toEqual({ type: 'ephemeral' });
     // BP4 ('dynamic') attached to uncached midpoint message when hit rate < 30%
-    const midBlocks = body.messages[1]!.content as Array<{ cache_control?: unknown }>;
+    const midBlocks = placed.body.messages[1]!.content as Array<{ cache_control?: unknown }>;
     expect(midBlocks[0]?.cache_control).toEqual({ type: 'ephemeral' });
 
     // Stable OpenAI key & CacheHitTracker
     expect(computeStablePromptCacheKey('openai', 'gpt-5', 'sys')).toBe(computeStablePromptCacheKey('OPENAI', 'gpt-5', 'sys'));
     const tracker = new CacheHitTracker();
-    expect(tracker.recordTurn({ inputTokens: 1_000, cacheReadTokens: 3_000, cacheWriteTokens: 500 })).toBeCloseTo(0.75, 4);
+    expect(tracker.recordTurn({ inputTokens: 1_000, cacheReadTokens: 3_000, cacheWriteTokens: 500 })).toBeCloseTo(3_000 / 4_500, 4);
 
     // Gemini explicit cache: 1st hit records seenOnce, 2nd hit creates resource, 3rd reuses, dispose DELETEs
     const deleted: string[] = [];
@@ -1283,12 +1285,14 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       const res = await abortSess.sendTurn('cancel me', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, ac.signal);
       expect(res.cancelled).toBe(true);
     }
+    let activeMidAbortCtrl: AbortController | null = null;
     const midAbortDriver = new NativeAgentDriver({
       tools: new ToolRegistry(),
       maxRetries: 0,
       dnsLookupFn: publicDns,
       resolveEndpoint: () => ({ kind: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-test' }),
       fetchImpl: async () => {
+        activeMidAbortCtrl?.abort();
         const e = new Error('The operation was aborted.');
         e.name = 'AbortError';
         throw e;
@@ -1296,8 +1300,9 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     });
     const midAbortSess = await midAbortDriver.startSession({ sessionId: 's-mid-abort', cwd: '/tmp', model: 'openai/gpt-4.1' });
     for (let i = 0; i < 11; i += 1) {
+      activeMidAbortCtrl = new AbortController();
       await expect(
-        midAbortSess.sendTurn('mid abort', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal),
+        midAbortSess.sendTurn('mid abort', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, activeMidAbortCtrl.signal),
       ).rejects.toThrow(/aborted/i);
     }
     const afterAbort = await abortSess.sendTurn('now succeed', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal);
@@ -1882,7 +1887,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     expect(brRes.usage?.outputTokens).toBe(5);
     // P1-9: anthropic-beta MUST NOT be in HTTP headers and MUST be in JSON body anthropic_beta array!
     expect(Object.keys(capturedBedrockHeaders).some((k) => k.toLowerCase() === 'anthropic-beta')).toBe(false);
-    expect(capturedBedrockBody['anthropic_beta']).toEqual(['prompt-caching-2025-04-14', 'interleaved-thinking-2025-05-14']);
+    expect(capturedBedrockBody['anthropic_beta']).toEqual(['extended-cache-ttl-2025-04-11', 'interleaved-thinking-2025-05-14']);
     // P3-1: custom resolveEndpoint awsSigV4 was NOT overwritten by env AWS_ACCESS_KEY_ID!
     expect(capturedBedrockHeaders['authorization']).toContain('Credential=AKIAEXAMPLE/');
 

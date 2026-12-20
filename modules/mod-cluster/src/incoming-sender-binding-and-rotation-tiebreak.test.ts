@@ -750,6 +750,8 @@ describe('security & convergence regressions', () => {
         await ovfNode.waitUntilSettled();
         expect(ovfNode.holdsSurface(ovfSurface)).toBe(true);
 
+        // Unbounded MAX_SAFE_INTEGER or excessive fencingToken jump MUST be rejected rather than saturating fencing!
+        const tokenBeforeAttack = ovfNode.fencingTokenOf(ovfSurface);
         ovfNode.handleMessage({
           type: 'announce',
           nodeId: 'node-z',
@@ -760,8 +762,8 @@ describe('security & convergence regressions', () => {
           fencingToken: Number.MAX_SAFE_INTEGER,
         });
         expect(Number.isSafeInteger(ovfNode.fencingTokenOf(ovfSurface))).toBe(true);
-        expect(ovfNode.fencingTokenOf(ovfSurface)).toBe(Number.MAX_SAFE_INTEGER);
-        expect(ovfNode.validateFencingToken(ovfSurface, Number.MAX_SAFE_INTEGER)).toBe(true);
+        expect(ovfNode.fencingTokenOf(ovfSurface)).toBe(tokenBeforeAttack);
+        expect(ovfNode.validateFencingToken(ovfSurface, Number.MAX_SAFE_INTEGER)).toBe(false);
         expect(ovfNode.validateFencingToken(ovfSurface, Number.MAX_SAFE_INTEGER + 1)).toBe(false);
       } finally {
         await ovfNode.stop();

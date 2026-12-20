@@ -1,9 +1,11 @@
 import { Database } from 'bun:sqlite';
 import {
+  chmodSync,
   closeSync,
   constants as fsConstants,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdtempSync,
   openSync,
   readdirSync,
@@ -12,7 +14,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
 
 /**
@@ -44,28 +46,360 @@ export interface BrowserHistoryEntry {
   readonly browser: string;
 }
 
-const SENSITIVE_QUERY_KEYS = /token|key|secret|auth|session|sid|password|passwd|code|jwt|bearer|sig|signature/i;
+const SENSITIVE_QUERY_KEYS = /token|key|secret|auth|session|sid|password|passwd|pwd|passphrase|pass|credential|creds?|ticket|cookie|code|state|jwt|bearer|sig|signature|otp|pin|hmac|nonce/i;
+const MAX_URL_DECODE_PASSES = 4;
+const MAX_NESTED_URL_DEPTH = 4;
+const EMBEDDED_HTTP_URL_RE = /https?:\/\/[^\s"'<>]+/gi;
 
-export function sanitizeHistoryUrl(rawUrl: string): { readonly url: string; readonly domain: string } | null {
+function safeDecodePercentRun(run: string): string {
+  try {
+    return decodeURIComponent(run);
+  } catch {
+    let out = '';
+    for (let i = 0; i < run.length; ) {
+      let decoded: string | null = null;
+      for (const bytes of [4, 3, 2, 1]) {
+        const end = i + bytes * 3;
+        if (end > run.length) continue;
+        try {
+          decoded = decodeURIComponent(run.slice(i, end));
+          i = end;
+          break;
+        } catch {
+          // try shorter UTF-8 byte sequence
+        }
+      }
+      if (decoded !== null) {
+        out += decoded;
+      } else {
+        out += run.slice(i, i + 3);
+        i += 3;
+      }
+    }
+    return out;
+  }
+}
+
+function decodePercentOnceSafe(value: string): string {
+  return value.replace(/(?:%[0-9a-fA-F]{2})+/g, safeDecodePercentRun);
+}
+
+function decodePercentIteratively(value: string, maxPasses = MAX_URL_DECODE_PASSES): string {
+  let current = value;
+  for (let i = 0; i < maxPasses; i += 1) {
+    if (!/%[0-9a-fA-F]{2}/.test(current)) break;
+    const decoded = decodePercentOnceSafe(current);
+    if (decoded === current) break;
+    current = decoded;
+  }
+  return current;
+}
+
+const SCHEME_OR_ROOT_URL_RE = /^(?:https?:\/\/|\/\/[^/\s]|\/[^\s]*[?#;]|[a-z][a-z0-9+.-]*:\/\/)/i;
+const BARE_RELATIVE_URL_RE = /^[a-zA-Z0-9._~:/@!$'()*+,;%-]+(?:[?#][^\s]*|;[a-zA-Z0-9_.%-]+=[^\s]*)$/;
+
+function isBareRelativeUrlLike(trimmed: string): boolean {
+  return !SCHEME_OR_ROOT_URL_RE.test(trimmed)
+    && BARE_RELATIVE_URL_RE.test(trimmed)
+    && !/^[a-zA-Z0-9_.%-]+=/.test(trimmed);
+}
+
+function decodeUntilUrlOrDone(value: string, maxPasses = MAX_URL_DECODE_PASSES): string {
+  let current = value;
+  for (let i = 0; i < maxPasses; i += 1) {
+    const trimmed = current.trim();
+    if (
+      SCHEME_OR_ROOT_URL_RE.test(trimmed)
+      || /^[?#]/.test(trimmed)
+      || isBareRelativeUrlLike(trimmed)
+    ) {
+      return current;
+    }
+    if (!/%[0-9a-fA-F]{2}/.test(current)) break;
+    const decoded = decodePercentOnceSafe(current);
+    if (decoded === current) break;
+    current = decoded;
+  }
+  return current;
+}
+
+function isSensitiveParamKey(key: string, extraSecrets?: readonly string[]): boolean {
+  const decodedKey = decodePercentIteratively(key);
+  return (
+    SENSITIVE_QUERY_KEYS.test(key)
+    || SENSITIVE_QUERY_KEYS.test(decodedKey)
+    || redactLocalText(decodedKey, extraSecrets) !== decodedKey
+  );
+}
+
+function scrubMatrixParamsInPathname(pathname: string, extraSecrets?: readonly string[]): string {
+  if (!pathname.includes(';')) return pathname;
+  return pathname
+    .split('/')
+    .map((segment) => {
+      if (!segment.includes(';')) return segment;
+      const parts = segment.split(';');
+      const base = parts[0] ?? '';
+      const kept: string[] = [base];
+      for (let i = 1; i < parts.length; i += 1) {
+        const part = parts[i] ?? '';
+        const eqIdx = part.indexOf('=');
+        const key = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
+        const decodedKey = decodePercentIteratively(key);
+        if (
+          SENSITIVE_QUERY_KEYS.test(key)
+          || SENSITIVE_QUERY_KEYS.test(decodedKey)
+          || redactLocalText(decodedKey, extraSecrets) !== decodedKey
+        ) {
+          continue;
+        }
+        if (eqIdx >= 0) {
+          const val = part.slice(eqIdx + 1);
+          const decodedVal = decodePercentIteratively(val);
+          const redactedVal = redactLocalText(decodedVal, extraSecrets);
+          kept.push(redactedVal !== decodedVal ? `${key}=${redactedVal}` : part);
+        } else {
+          kept.push(part);
+        }
+      }
+      return kept.join(';');
+    })
+    .join('/');
+}
+
+function scrubUrlQueryString(rawSearch: string, depth: number, extraSecrets?: readonly string[]): string {
+  const stripped = rawSearch.startsWith('?') ? rawSearch.slice(1) : rawSearch;
+  if (!stripped) return '';
+  const kept = new URLSearchParams();
+  // Split on both '&' and ';' when ';' introduces key=value parameters or sensitive flags
+  // (e.g. ?q=hello;session=SECRET;code=123 or ?a=1;token).
+  const ampParts = stripped.split('&');
+  for (const ampPart of ampParts) {
+    if (!ampPart) continue;
+    const semiCandidates = ampPart.includes(';') ? ampPart.split(';') : null;
+    const semiParts = semiCandidates && semiCandidates.slice(1).some((p) => p.includes('=') || isSensitiveParamKey(p, extraSecrets))
+      ? semiCandidates
+      : [ampPart];
+    for (const piece of semiParts) {
+      if (!piece) continue;
+      const eqIdx = piece.indexOf('=');
+      const rawKey = eqIdx === -1 ? piece : piece.slice(0, eqIdx);
+      const rawVal = eqIdx === -1 ? '' : piece.slice(eqIdx + 1);
+      let key: string;
+      let val: string;
+      try {
+        key = decodeURIComponent(rawKey.replace(/\+/g, ' '));
+      } catch {
+        key = rawKey;
+      }
+      try {
+        val = decodeURIComponent(rawVal.replace(/\+/g, ' '));
+      } catch {
+        val = rawVal;
+      }
+      if (isSensitiveParamKey(rawKey, extraSecrets) || isSensitiveParamKey(key, extraSecrets)) {
+        continue;
+      }
+      kept.append(key, sanitizeQueryParamValue(val, depth, extraSecrets));
+    }
+  }
+  const out = kept.toString();
+  return out ? `?${out}` : '';
+}
+
+function scrubUrlQueryParams(params: URLSearchParams, depth: number, extraSecrets?: readonly string[]): void {
+  const entries = [...params.entries()];
+  for (const key of [...new Set(params.keys())]) {
+    params.delete(key);
+  }
+  for (const [key, val] of entries) {
+    if (isSensitiveParamKey(key, extraSecrets)) {
+      continue;
+    }
+    params.append(key, sanitizeQueryParamValue(val, depth, extraSecrets));
+  }
+}
+
+function parseTolerantQuerySegments(
+  raw: string,
+): Array<{ readonly key: string; readonly value: string | undefined; readonly sep: string }> | null {
+  if (!raw.includes('=') && !/[&;]/.test(raw)) return null;
+  const parts = raw.split(/([&;])/);
+  const out: Array<{ readonly key: string; readonly value: string | undefined; readonly sep: string }> = [];
+  let pendingSep = '';
+  let hasKvPair = false;
+  for (let i = 0; i < parts.length; i += 1) {
+    const token = parts[i] ?? '';
+    if (i % 2 === 1) {
+      pendingSep = token;
+      continue;
+    }
+    if (!token) continue;
+    const eqIdx = token.indexOf('=');
+    if (eqIdx === 0) return null;
+    if (eqIdx === -1) {
+      // Tolerate valueless flag segments (e.g. `debug&code=SECRET` or `hello;session=SECRET`)
+      if (!/^[a-zA-Z0-9_.%-]{1,128}$/.test(token)) return null;
+      out.push({ key: token, value: undefined, sep: pendingSep });
+      pendingSep = '';
+      continue;
+    }
+    const key = token.slice(0, eqIdx);
+    if (!/^[a-zA-Z0-9_.%-]{1,128}$/.test(key)) return null;
+    const value = token.slice(eqIdx + 1);
+    hasKvPair = true;
+    out.push({ key, value, sep: pendingSep });
+    pendingSep = '';
+  }
+  return out.length > 0 && (hasKvPair || out.length >= 2) ? out : null;
+}
+
+function sanitizeQueryParamValue(rawValue: string, depth: number, extraSecrets?: readonly string[]): string {
+  const stepDecoded = decodeUntilUrlOrDone(rawValue);
+  const stepTrimmed = stepDecoded.trim();
+  const isBareQueryOrHash = /^[?#]/.test(stepTrimmed);
+  const isRootRelativeUrl = !/^\/\/[^/\s]/.test(stepTrimmed) && /^\/[^\s]*[?#;]/.test(stepTrimmed);
+  const isBareRelativeUrl = isBareRelativeUrlLike(stepTrimmed);
+  const isRelativeWithQueryOrHash = isRootRelativeUrl || isBareRelativeUrl;
+  const isUrlLike = SCHEME_OR_ROOT_URL_RE.test(stepTrimmed)
+    || isBareQueryOrHash
+    || isRelativeWithQueryOrHash;
+
+  if (isUrlLike) {
+    if (depth >= MAX_NESTED_URL_DEPTH) {
+      return '[REDACTED_NESTED_URL]';
+    }
+    if (/^https?:\/\//i.test(stepTrimmed)) {
+      const nested = sanitizeHistoryUrlInternal(stepTrimmed, depth + 1, extraSecrets);
+      if (nested) return nested.url;
+      return '[REDACTED_NESTED_URL]';
+    }
+    if (/^\/\/[^/\s]/.test(stepTrimmed)) {
+      const nested = sanitizeHistoryUrlInternal(`https:${stepTrimmed}`, depth + 1, extraSecrets);
+      if (nested) return nested.url.replace(/^https:/i, '');
+      return '[REDACTED_NESTED_URL]';
+    }
+    if (isBareQueryOrHash) {
+      if (stepTrimmed.startsWith('#')) {
+        // Strip fragment-only redirect targets (e.g. `#/callback?code=...`, `#access_token=...`)
+        return '';
+      }
+      const hashIdx = stepTrimmed.indexOf('#');
+      const queryOnly = hashIdx >= 0 ? stepTrimmed.slice(0, hashIdx) : stepTrimmed;
+      return redactLocalText(scrubUrlQueryString(queryOnly, depth + 1, extraSecrets), extraSecrets);
+    }
+    if (isRelativeWithQueryOrHash) {
+      try {
+        const hadLeadingSlash = stepTrimmed.startsWith('/');
+        const rel = new URL(hadLeadingSlash ? stepTrimmed : `/${stepTrimmed}`, 'https://relative.invalid');
+        rel.hash = '';
+        rel.pathname = scrubMatrixParamsInPathname(rel.pathname, extraSecrets);
+        rel.search = scrubUrlQueryString(rel.search, depth + 1, extraSecrets);
+        const decodedPath = decodePercentIteratively(rel.pathname);
+        const redactedPath = redactLocalText(decodedPath, extraSecrets);
+        if (redactedPath !== decodedPath) {
+          rel.pathname = redactedPath;
+        }
+        const pathPart = hadLeadingSlash ? rel.pathname : rel.pathname.replace(/^\//, '');
+        return redactLocalText(`${pathPart}${rel.search}`, extraSecrets);
+      } catch {
+        return '[REDACTED_NESTED_URL]';
+      }
+    }
+    try {
+      const custom = new URL(stepTrimmed);
+      custom.username = '';
+      custom.password = '';
+      custom.hash = '';
+      custom.pathname = scrubMatrixParamsInPathname(custom.pathname, extraSecrets);
+      const scrubbedSearch = scrubUrlQueryString(custom.search, depth + 1, extraSecrets);
+      custom.search = scrubbedSearch;
+      if (!scrubbedSearch) scrubUrlQueryParams(custom.searchParams, depth + 1, extraSecrets);
+      return redactLocalText(custom.toString(), extraSecrets);
+    } catch {
+      return '[REDACTED_NESTED_URL]';
+    }
+  }
+
+  const fullyDecoded = decodePercentIteratively(stepDecoded);
+  const fullTrimmed = fullyDecoded.trim();
+  const tolerantPairs = parseTolerantQuerySegments(fullTrimmed);
+  if (tolerantPairs) {
+    let hasSensitiveKey = false;
+    for (const pair of tolerantPairs) {
+      if (isSensitiveParamKey(pair.key, extraSecrets)) {
+        hasSensitiveKey = true;
+        break;
+      }
+    }
+    if (hasSensitiveKey) {
+      if (depth >= MAX_NESTED_URL_DEPTH) return '[REDACTED_NESTED_URL]';
+      const rebuilt: string[] = [];
+      for (const pair of tolerantPairs) {
+        if (isSensitiveParamKey(pair.key, extraSecrets)) {
+          continue;
+        }
+        if (pair.value === undefined) {
+          rebuilt.push(pair.key);
+        } else {
+          const cleanVal = sanitizeQueryParamValue(pair.value, depth + 1, extraSecrets);
+          rebuilt.push(`${pair.key}=${cleanVal}`);
+        }
+      }
+      return redactLocalText(rebuilt.join('&'), extraSecrets);
+    }
+  }
+
+  let sanitized = fullyDecoded;
+  if (/https?:\/\//i.test(sanitized)) {
+    if (depth >= MAX_NESTED_URL_DEPTH) {
+      return '[REDACTED_NESTED_URL]';
+    }
+    sanitized = sanitized.replace(EMBEDDED_HTTP_URL_RE, (match) => {
+      const nested = sanitizeHistoryUrlInternal(match, depth + 1, extraSecrets);
+      return nested ? nested.url : '[REDACTED_NESTED_URL]';
+    });
+  }
+  const redacted = redactLocalText(sanitized, extraSecrets);
+  if (sanitized !== fullyDecoded || redacted !== sanitized) {
+    return redacted;
+  }
+  return redactLocalText(rawValue, extraSecrets);
+}
+
+function sanitizeHistoryUrlInternal(
+  rawUrl: string,
+  depth: number,
+  extraSecrets?: readonly string[],
+): { readonly url: string; readonly domain: string } | null {
   try {
     const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    // Strip embedded credentials & sensitive query parameters
+    // Strip embedded credentials, fragment, matrix params, & sensitive/nested query parameters
     parsed.username = '';
     parsed.password = '';
-    for (const key of [...parsed.searchParams.keys()]) {
-      if (SENSITIVE_QUERY_KEYS.test(key)) {
-        parsed.searchParams.delete(key);
-      }
-    }
     parsed.hash = '';
+    parsed.pathname = scrubMatrixParamsInPathname(parsed.pathname, extraSecrets);
+    parsed.search = scrubUrlQueryString(parsed.search, depth, extraSecrets);
+    const decodedPath = decodePercentIteratively(parsed.pathname);
+    const redactedPath = redactLocalText(decodedPath, extraSecrets);
+    if (redactedPath !== decodedPath) {
+      parsed.pathname = redactedPath;
+    }
     return {
-      url: redactLocalText(parsed.toString()),
+      url: redactLocalText(parsed.toString(), extraSecrets),
       domain: parsed.hostname.toLowerCase(),
     };
   } catch {
     return null;
   }
+}
+
+export function sanitizeHistoryUrl(
+  rawUrl: string,
+  extraSecrets?: readonly string[],
+): { readonly url: string; readonly domain: string } | null {
+  return sanitizeHistoryUrlInternal(rawUrl, 0, extraSecrets);
 }
 
 function chromeTimestampToUnixMs(webkitMicros: number): number {
@@ -86,12 +420,67 @@ const COPY_CHUNK_BYTES = 65_536;
 const O_NOFOLLOW_FLAG = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
 const O_NONBLOCK_FLAG = typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
 
+function assertRegularFileNoSymlinkAncestors(filePath: string, trustedRoot?: string): { readonly dev: number; readonly ino: number } {
+  const resolvedTarget = resolve(filePath);
+  const candidates = [trustedRoot, homedir(), tmpdir()]
+    .filter((p): p is string => typeof p === 'string' && p.length > 0)
+    .map((p) => resolve(p));
+  let baseDir: string | undefined;
+  for (const cand of candidates) {
+    const rel = relative(cand, resolvedTarget);
+    if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+      if (!baseDir || cand.length > baseDir.length) {
+        baseDir = cand;
+      }
+    }
+  }
+
+  // Verify every traversed directory segment below the trusted base is a real non-symlink directory
+  if (baseDir) {
+    const relDir = relative(baseDir, dirname(resolvedTarget));
+    if (relDir && relDir !== '.' && !relDir.startsWith('..')) {
+      let cur = baseDir;
+      for (const seg of relDir.split(sep).filter(Boolean)) {
+        cur = join(cur, seg);
+        const st = lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new Error(`Refusing to traverse symlinked or non-directory ancestor: ${cur}`);
+        }
+      }
+    }
+  } else {
+    // Fallback when target is outside homedir()/tmpdir(): check immediate parent chain (up to 4 levels above root)
+    const root = parse(resolvedTarget).root;
+    let cur = dirname(resolvedTarget);
+    for (let depth = 0; depth < 4 && cur && cur !== root; depth += 1) {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`Refusing to traverse symlinked or non-directory ancestor: ${cur}`);
+      }
+      const next = dirname(cur);
+      if (next === cur) break;
+      cur = next;
+    }
+  }
+
+  // Always verify leaf via lstatSync (defends Windows where O_NOFOLLOW === 0 as well as POSIX)
+  const leafStat = lstatSync(resolvedTarget);
+  if (leafStat.isSymbolicLink() || !leafStat.isFile()) {
+    throw new Error(`Refusing to read symlink or non-regular file: ${filePath}`);
+  }
+  return { dev: leafStat.dev, ino: leafStat.ino };
+}
+
 function readBoundedFileBytes(filePath: string, maxBytes: number): Buffer {
+  const preStat = assertRegularFileNoSymlinkAncestors(filePath);
   const fd = openSync(filePath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) {
       throw new Error(`Refusing to read non-regular file: ${filePath}`);
+    }
+    if (preStat.ino !== 0 && (st.ino !== preStat.ino || st.dev !== preStat.dev)) {
+      throw new Error(`Refusing to read file swapped during open: ${filePath}`);
     }
     if (st.size > maxBytes) {
       throw new Error(`File exceeds maximum allowed size (${maxBytes} bytes): ${filePath}`);
@@ -115,12 +504,16 @@ function readBoundedFileBytes(filePath: string, maxBytes: number): Buffer {
 }
 
 function copyBoundedFile(srcPath: string, destPath: string, maxBytes: number): number {
+  const preStat = assertRegularFileNoSymlinkAncestors(srcPath);
   const srcFd = openSync(srcPath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
   let destFd: number | undefined;
   try {
     const st = fstatSync(srcFd);
     if (!st.isFile()) {
       throw new Error(`Refusing to copy non-regular file: ${srcPath}`);
+    }
+    if (preStat.ino !== 0 && (st.ino !== preStat.ino || st.dev !== preStat.dev)) {
+      throw new Error(`Refusing to copy file swapped during open: ${srcPath}`);
     }
     if (st.size > maxBytes) {
       throw new Error(`Browser database exceeds maximum allowed size (${maxBytes} bytes): ${srcPath}`);
@@ -149,9 +542,44 @@ function copyBoundedFile(srcPath: string, destPath: string, maxBytes: number): n
   }
 }
 
+function openCopiedSqliteReadOnlyWithWalRecovery(target: string): Database {
+  let db: Database | null = null;
+  try {
+    db = new Database(target, { readonly: true });
+    db.query('SELECT 1 FROM sqlite_master LIMIT 1').get();
+    return db;
+  } catch (readonlyErr) {
+    try { db?.close(); } catch { /* ignore */ }
+    db = null;
+    // Isolated temp copy may be a WAL-mode DB with missing/stale `-shm`, where SQLite
+    // throws SQLITE_READONLY_RECOVERY under SQLITE_OPEN_READONLY. Recover/checkpoint on
+    // the isolated temp copy, then re-open strictly read-only.
+    try { rmSync(`${target}-shm`, { force: true }); } catch { /* ignore */ }
+    let rw: Database | null = null;
+    try {
+      rw = new Database(target);
+      rw.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      rw.exec('PRAGMA journal_mode = DELETE;');
+    } catch {
+      try { rw?.close(); } catch { /* ignore */ }
+      throw readonlyErr;
+    }
+    try { rw.close(); } catch { /* ignore */ }
+    const recovered = new Database(target, { readonly: true });
+    try {
+      recovered.query('SELECT 1 FROM sqlite_master LIMIT 1').get();
+      return recovered;
+    } catch (err) {
+      try { recovered.close(); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+}
+
 /**
  * Copy a potentially-locked SQLite database (+ optional `-wal` and `-shm` sidecars)
- * to a temp dir with strict regular-file and size caps, run `reader`, and always delete the temp dir.
+ * to a temp dir with strict regular-file and size caps, perform isolated WAL recovery
+ * if `-shm` is absent/stale, run `reader` strictly read-only, and always delete the temp dir.
  */
 export function withLockedSqliteCopy<T>(
   dbPath: string,
@@ -159,6 +587,7 @@ export function withLockedSqliteCopy<T>(
   maxBytes = MAX_BROWSER_DB_BYTES,
 ): T {
   const dir = mkdtempSync(join(tmpdir(), 'gv-browser-db-'));
+  try { chmodSync(dir, 0o700); } catch { /* ignore */ }
   const target = join(dir, 'copy.sqlite');
   try {
     let remaining = Math.max(0, maxBytes);
@@ -186,7 +615,7 @@ export function withLockedSqliteCopy<T>(
       }
     }
     copyBoundedFile(dbPath, target, remaining);
-    const db = new Database(target, { readonly: true });
+    const db = openCopiedSqliteReadOnlyWithWalRecovery(target);
     try {
       return reader(db);
     } finally {
@@ -302,6 +731,7 @@ function readChromiumBookmarks(
   limit: number,
   sinceMs = 0,
   maxBytes = MAX_BOOKMARKS_FILE_BYTES,
+  extraSecrets?: readonly string[],
 ): BrowserHistoryEntry[] {
   const entries: BrowserHistoryEntry[] = [];
   try {
@@ -313,7 +743,7 @@ function readChromiumBookmarks(
       if (!node || typeof node !== 'object' || entries.length >= MAX_BOOKMARK_WALK_ENTRIES || depth > 32) return;
       const obj = node as Record<string, unknown>;
       if (obj['type'] === 'url' && typeof obj['url'] === 'string') {
-        const clean = sanitizeHistoryUrl(obj['url']);
+        const clean = sanitizeHistoryUrl(obj['url'], extraSecrets);
         if (clean) {
           const lastVisitAt = typeof obj['date_added'] === 'string'
             ? chromeTimestampToUnixMs(Number(obj['date_added']))
@@ -324,7 +754,7 @@ function readChromiumBookmarks(
             entries.push({
               url: clean.url,
               domain: clean.domain,
-              title: redactLocalText(typeof obj['name'] === 'string' && obj['name'].trim() ? obj['name'].trim() : clean.domain),
+              title: redactLocalText(typeof obj['name'] === 'string' && obj['name'].trim() ? obj['name'].trim() : clean.domain, extraSecrets),
               visitCount: 1,
               lastVisitAt,
               source: 'bookmark',
@@ -571,6 +1001,7 @@ function readSafariBookmarks(
   limit: number,
   sinceMs = 0,
   maxBytes = MAX_BOOKMARKS_FILE_BYTES,
+  extraSecrets?: readonly string[],
 ): BrowserHistoryEntry[] {
   const entries: BrowserHistoryEntry[] = [];
   try {
@@ -582,7 +1013,7 @@ function readSafariBookmarks(
       if (!node || typeof node !== 'object' || entries.length >= MAX_BOOKMARK_WALK_ENTRIES || depth > 32) return;
       const obj = node as Record<string, unknown>;
       if (obj['WebBookmarkType'] === 'WebBookmarkTypeLeaf' && typeof obj['URLString'] === 'string') {
-        const clean = sanitizeHistoryUrl(obj['URLString']);
+        const clean = sanitizeHistoryUrl(obj['URLString'], extraSecrets);
         if (clean) {
           const uriDict = obj['URIDictionary'] && typeof obj['URIDictionary'] === 'object'
             ? (obj['URIDictionary'] as Record<string, unknown>)
@@ -603,7 +1034,7 @@ function readSafariBookmarks(
             entries.push({
               url: clean.url,
               domain: clean.domain,
-              title: redactLocalText(rawTitle),
+              title: redactLocalText(rawTitle, extraSecrets),
               visitCount: 1,
               lastVisitAt: added,
               source: 'bookmark',
@@ -625,12 +1056,24 @@ function readSafariBookmarks(
 
 export function readBrowserProfileEntries(
   profile: DiscoveredBrowserProfile,
-  opts?: { readonly limit?: number | undefined; readonly sinceMs?: number | undefined; readonly maxFileBytes?: number | undefined },
+  opts?: {
+    readonly limit?: number | undefined;
+    readonly sinceMs?: number | undefined;
+    readonly maxFileBytes?: number | undefined;
+    readonly extraSecrets?: readonly string[] | undefined;
+  },
 ): BrowserHistoryEntry[] {
-  const limit = Math.max(1, Math.min(2000, opts?.limit ?? 200));
-  const sinceMs = opts?.sinceMs ?? 0;
-  const maxDbBytes = opts?.maxFileBytes ?? MAX_BROWSER_DB_BYTES;
-  const maxBookmarksBytes = opts?.maxFileBytes ?? MAX_BOOKMARKS_FILE_BYTES;
+  const rawLimit = typeof opts?.limit === 'number' && Number.isFinite(opts.limit) ? opts.limit : 200;
+  const limit = Math.max(1, Math.min(2000, Math.floor(rawLimit)));
+  const sinceMs = typeof opts?.sinceMs === 'number' && Number.isFinite(opts.sinceMs) && opts.sinceMs > 0
+    ? Math.floor(opts.sinceMs)
+    : 0;
+  const rawMaxBytes = typeof opts?.maxFileBytes === 'number' && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes > 0
+    ? Math.floor(opts.maxFileBytes)
+    : undefined;
+  const maxDbBytes = rawMaxBytes !== undefined ? Math.min(rawMaxBytes, MAX_BROWSER_DB_BYTES) : MAX_BROWSER_DB_BYTES;
+  const maxBookmarksBytes = rawMaxBytes !== undefined ? Math.min(rawMaxBytes, MAX_BOOKMARKS_FILE_BYTES) : MAX_BOOKMARKS_FILE_BYTES;
+  const extraSecrets = opts?.extraSecrets;
   const results: BrowserHistoryEntry[] = [];
 
   if (profile.historyDbPath && existsSync(profile.historyDbPath)) {
@@ -644,12 +1087,12 @@ export function readBrowserProfileEntries(
           return rows.flatMap((r) => {
             const ts = chromeTimestampToUnixMs(r.last_visit_time);
             if (sinceMs > 0 && ts < sinceMs) return [];
-            const clean = sanitizeHistoryUrl(r.url);
+            const clean = sanitizeHistoryUrl(r.url, extraSecrets);
             if (!clean) return [];
             return [{
               url: clean.url,
               domain: clean.domain,
-              title: redactLocalText((r.title ?? '').trim() || clean.domain),
+              title: redactLocalText((r.title ?? '').trim() || clean.domain, extraSecrets),
               visitCount: Math.max(1, r.visit_count || 1),
               lastVisitAt: ts,
               source: 'history' as const,
@@ -666,12 +1109,12 @@ export function readBrowserProfileEntries(
           for (const r of rows) {
             const ts = r.last_visit_date ? Math.floor(r.last_visit_date / 1000) : 0;
             if (sinceMs > 0 && ts < sinceMs) continue;
-            const clean = sanitizeHistoryUrl(r.url);
+            const clean = sanitizeHistoryUrl(r.url, extraSecrets);
             if (!clean) continue;
             out.push({
               url: clean.url,
               domain: clean.domain,
-              title: redactLocalText((r.title ?? '').trim() || clean.domain),
+              title: redactLocalText((r.title ?? '').trim() || clean.domain, extraSecrets),
               visitCount: Math.max(1, r.visit_count ?? 1),
               lastVisitAt: ts,
               source: 'history',
@@ -695,12 +1138,12 @@ export function readBrowserProfileEntries(
               if (!b.url) continue;
               const ts = b.date_added ? Math.floor(b.date_added / 1000) : 0;
               if (sinceMs > 0 && (ts === 0 || ts < sinceMs)) continue;
-              const clean = sanitizeHistoryUrl(b.url);
+              const clean = sanitizeHistoryUrl(b.url, extraSecrets);
               if (!clean) continue;
               out.push({
                 url: clean.url,
                 domain: clean.domain,
-                title: redactLocalText((b.btitle ?? b.ptitle ?? '').trim() || clean.domain),
+                title: redactLocalText((b.btitle ?? b.ptitle ?? '').trim() || clean.domain, extraSecrets),
                 visitCount: 1,
                 lastVisitAt: ts,
                 source: 'bookmark',
@@ -727,12 +1170,12 @@ export function readBrowserProfileEntries(
         return rows.flatMap((r) => {
           const ts = safariTimestampToUnixMs(r.visit_time);
           if (sinceMs > 0 && ts < sinceMs) return [];
-          const clean = sanitizeHistoryUrl(r.url);
+          const clean = sanitizeHistoryUrl(r.url, extraSecrets);
           if (!clean) return [];
           return [{
             url: clean.url,
             domain: clean.domain,
-            title: redactLocalText((r.title ?? '').trim() || clean.domain),
+            title: redactLocalText((r.title ?? '').trim() || clean.domain, extraSecrets),
             visitCount: Math.max(1, r.visit_count || 1),
             lastVisitAt: ts,
             source: 'history' as const,
@@ -748,9 +1191,9 @@ export function readBrowserProfileEntries(
 
   if (profile.bookmarksPath && existsSync(profile.bookmarksPath)) {
     if (profile.family === 'safari') {
-      results.push(...readSafariBookmarks(profile.bookmarksPath, profile.browser, limit, sinceMs, maxBookmarksBytes));
+      results.push(...readSafariBookmarks(profile.bookmarksPath, profile.browser, limit, sinceMs, maxBookmarksBytes, extraSecrets));
     } else if (profile.family === 'chromium') {
-      results.push(...readChromiumBookmarks(profile.bookmarksPath, profile.browser, limit, sinceMs, maxBookmarksBytes));
+      results.push(...readChromiumBookmarks(profile.bookmarksPath, profile.browser, limit, sinceMs, maxBookmarksBytes, extraSecrets));
     }
   }
 

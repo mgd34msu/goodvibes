@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { NetworkInterfaceInfo } from 'node:os';
@@ -30,6 +30,25 @@ async function callRpc<T = unknown>(
 }
 
 describe('origin and transport security', () => {
+  // Isolate tests from any ambient host shell decision-model env vars so offline network-blocked tests
+  // run deterministically in classic mode unless a test explicitly configures a decision target.
+  const savedDecisionEnv: Record<string, string | undefined> = {};
+  const ISOLATED_DECISION_ENV_KEYS = ['TYPESAFE_API_KEY', 'GOODVIBES_DECISION_API_KEY', 'TYPESAFE_BASE_URL'] as const;
+
+  beforeAll(() => {
+    for (const k of ISOLATED_DECISION_ENV_KEYS) {
+      savedDecisionEnv[k] = process.env[k];
+      delete process.env[k];
+    }
+  });
+
+  afterAll(() => {
+    for (const k of ISOLATED_DECISION_ENV_KEYS) {
+      if (savedDecisionEnv[k] !== undefined) process.env[k] = savedDecisionEnv[k];
+      else delete process.env[k];
+    }
+  });
+
   test('ownBrowserOrigins expands wildcard LAN interfaces, strips IPv6 zones, and avoids double-bracketing IPv6', () => {
     const fakeIfaces = (): NodeJS.Dict<NetworkInterfaceInfo[]> => ({
       lo: [
@@ -6025,10 +6044,10 @@ describe('origin and transport security', () => {
       expect(cleanPrompt).not.toContain('WORK_CLOSED_MARKER_R30');
       expect(cleanPrompt).not.toContain('ADDR_CLOSED_MARKER_R30');
 
-      // 2. P1-1: Exposed owner (closed disclosure) receives ONLY timezone + open preference (NO displayName/email/phone/closed sections)
+      // 2. P1-1: Exposed owner (closed disclosure) withholds ALL personal owner profile fields (timezone, preference notes, displayName, email, phone, and closed sections)
       const exposedPrompt = capturedSystemPrompts.get(exposedOwner.id) ?? '';
-      expect(exposedPrompt).toContain('Timezone: America/Denver');
-      expect(exposedPrompt).toContain('PREF_OPEN_MARKER_R30');
+      expect(exposedPrompt).not.toContain('Timezone: America/Denver');
+      expect(exposedPrompt).not.toContain('PREF_OPEN_MARKER_R30');
       expect(exposedPrompt).not.toContain('Clara VaultOwner');
       expect(exposedPrompt).not.toContain('clara@private.example.test');
       expect(exposedPrompt).not.toContain('+1-555-0188');

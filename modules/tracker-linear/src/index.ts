@@ -1,7 +1,16 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
-import { assertSafeServiceBaseUrl, readBoundedTextStrict } from '@goodvibes/sandbox';
+import {
+  assertSafeServiceBaseUrl,
+  isCloudMetadataHost,
+  isRestrictedHost,
+  pinnedHttpRequestAnyAddress,
+  readBoundedTextStrict,
+  resolveSafeServiceDestination,
+  type DnsLookupFn,
+  type ResolvedDestination,
+} from '@goodvibes/sandbox';
 
 export interface LinearIssueRecord {
   readonly id: string;
@@ -15,32 +24,105 @@ export type LinearFetchLike = (input: string | URL | Request, init?: RequestInit
 
 const MAX_LINEAR_RESPONSE_BYTES = 2 * 1024 * 1024;
 const TEAM_KEY_RE = /^[A-Z0-9_-]{1,20}$/;
+const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+
+function assertResolvedToken(raw: string | undefined, envKey: string): string {
+  if (raw !== undefined && /[\r\n\0]/.test(raw)) {
+    throw new Error(`${envKey} contains invalid control characters`);
+  }
+  const token = raw?.trim();
+  if (!token) throw new Error(`${envKey} is not configured`);
+  if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
+    throw new Error(`${envKey} contains an unresolved secret reference`);
+  }
+  return token;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
 
 function validateLinearUrl(raw: string): string {
-  return assertSafeServiceBaseUrl(raw, 'Linear API URL', { preserveTrailingSlash: true });
+  if (/[\r\n\0]/.test(raw)) {
+    throw new Error('LINEAR_API_URL contains invalid control characters');
+  }
+  if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
+    throw new Error('LINEAR_API_URL contains an unresolved secret reference');
+  }
+  const safe = assertSafeServiceBaseUrl(raw, 'Linear API URL', { preserveTrailingSlash: true });
+  const parsed = new URL(safe);
+  if (parsed.protocol === 'http:') {
+    const host = parsed.hostname;
+    const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
+    if (isIpLiteral && (!isRestrictedHost(host) || isCloudMetadataHost(host))) {
+      throw new Error(`Refusing to send Linear API key over cleartext http:// to public host "${host}"; use https://`);
+    }
+  }
+  return safe;
+}
+
+export interface LinearTrackerServiceOptions {
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
 }
 
 export class LinearTrackerService {
   constructor(
     private readonly fetchImpl: LinearFetchLike = fetch,
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
+    private readonly options?: LinearTrackerServiceOptions,
   ) {}
 
-  private async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
-    const apiKey = this.env['LINEAR_API_KEY']?.trim();
-    if (!apiKey) throw new Error('LINEAR_API_KEY is not configured');
-    const url = validateLinearUrl(this.env['LINEAR_API_URL']?.trim() || 'https://api.linear.app/graphql');
-    try {
-      const resp = await this.fetchImpl(url, {
-        method: 'POST',
-        redirect: 'error',
-        headers: {
-          authorization: apiKey,
-          'content-type': 'application/json',
-        },
-        signal: AbortSignal.timeout(15_000),
-        body: JSON.stringify({ query, variables }),
+  private async resolveDestination(rawUrl: string): Promise<ResolvedDestination> {
+    const safeUrl = validateLinearUrl(rawUrl);
+    if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
+      return resolveSafeServiceDestination(safeUrl, 'Linear API URL', {
+        preserveTrailingSlash: true,
+        ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
       });
+    }
+    return { url: new URL(safeUrl), addresses: [] };
+  }
+
+  private async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
+    const apiKey = assertResolvedToken(this.env['LINEAR_API_KEY'], 'LINEAR_API_KEY');
+    const rawUrl = this.env['LINEAR_API_URL']?.trim() || 'https://api.linear.app/graphql';
+    try {
+      const dest = await this.resolveDestination(rawUrl);
+      if (dest.url.protocol === 'http:') {
+        const isPrivateTarget = dest.addresses.length > 0
+          ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
+          : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
+        if (!isPrivateTarget) {
+          throw new Error(
+            `Refusing to send Linear API key over cleartext http:// to public host "${dest.url.hostname}"; use https://`,
+          );
+        }
+      }
+      const headers: Record<string, string> = {
+        authorization: apiKey,
+        'content-type': 'application/json',
+      };
+      const bodyStr = JSON.stringify({ query, variables });
+      const signal = AbortSignal.timeout(15_000);
+      const resp = this.fetchImpl === fetch && dest.addresses.length > 0
+        ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
+            method: 'POST',
+            headers,
+            signal,
+            body: bodyStr,
+          })
+        : await this.fetchImpl(dest.url.toString(), {
+            method: 'POST',
+            redirect: 'error',
+            headers,
+            signal,
+            body: bodyStr,
+          });
+      if (resp.status >= 300 && resp.status < 400) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`Linear API redirect rejected: HTTP ${resp.status}`);
+      }
       const rawText = await readBoundedTextStrict(resp, MAX_LINEAR_RESPONSE_BYTES, 'Linear response');
       let rawParsed: unknown = {};
       if (rawText.trim()) {
@@ -83,10 +165,11 @@ export class LinearTrackerService {
         nodes { id identifier title url state { name } }
       }
     }`;
-    const data = await this.graphql<{ issues?: { nodes?: Array<Record<string, unknown>> } }>(query, { first, filter });
-    const nodes = data.issues?.nodes ?? [];
+    const data = await this.graphql<unknown>(query, { first, filter });
+    const issuesObj = isRecord(data) && isRecord(data['issues']) ? data['issues'] : undefined;
+    const nodes = Array.isArray(issuesObj?.['nodes']) ? issuesObj['nodes'].filter(isRecord) : [];
     return nodes.map((n) => {
-      const stateObj = (n['state'] ?? {}) as Record<string, unknown>;
+      const stateObj = isRecord(n['state']) ? n['state'] : {};
       return {
         id: String(n['id'] ?? ''),
         identifier: String(n['identifier'] ?? ''),
@@ -109,7 +192,7 @@ export class LinearTrackerService {
         issue { id identifier title url state { name } }
       }
     }`;
-    const data = await this.graphql<{ issueCreate?: { success?: boolean; issue?: Record<string, unknown> } }>(mutation, {
+    const data = await this.graphql<unknown>(mutation, {
       input: {
         teamId: input.teamId.trim(),
         title: input.title.trim(),
@@ -117,11 +200,12 @@ export class LinearTrackerService {
         ...(input.priority !== undefined ? { priority: input.priority } : {}),
       },
     });
-    if (!data.issueCreate?.success || !data.issueCreate.issue) {
+    const issueCreate = isRecord(data) && isRecord(data['issueCreate']) ? data['issueCreate'] : undefined;
+    const issue = issueCreate?.['success'] === true && isRecord(issueCreate['issue']) ? issueCreate['issue'] : undefined;
+    if (!issue) {
       throw new Error('Linear issueCreate did not succeed');
     }
-    const issue = data.issueCreate.issue;
-    const stateObj = (issue['state'] ?? {}) as Record<string, unknown>;
+    const stateObj = isRecord(issue['state']) ? issue['state'] : {};
     return {
       id: String(issue['id'] ?? ''),
       identifier: String(issue['identifier'] ?? ''),
@@ -147,15 +231,16 @@ export class LinearTrackerService {
     if (input.title !== undefined) patch['title'] = input.title.trim();
     if (input.description !== undefined) patch['description'] = input.description;
     if (input.stateId !== undefined) patch['stateId'] = input.stateId.trim();
-    const data = await this.graphql<{ issueUpdate?: { success?: boolean; issue?: Record<string, unknown> } }>(mutation, {
+    const data = await this.graphql<unknown>(mutation, {
       id: input.id.trim(),
       input: patch,
     });
-    if (!data.issueUpdate?.success || !data.issueUpdate.issue) {
+    const issueUpdate = isRecord(data) && isRecord(data['issueUpdate']) ? data['issueUpdate'] : undefined;
+    const issue = issueUpdate?.['success'] === true && isRecord(issueUpdate['issue']) ? issueUpdate['issue'] : undefined;
+    if (!issue) {
       throw new Error('Linear issueUpdate did not succeed');
     }
-    const issue = data.issueUpdate.issue;
-    const stateObj = (issue['state'] ?? {}) as Record<string, unknown>;
+    const stateObj = isRecord(issue['state']) ? issue['state'] : {};
     return {
       id: String(issue['id'] ?? input.id),
       identifier: String(issue['identifier'] ?? ''),
@@ -166,7 +251,22 @@ export class LinearTrackerService {
   }
 }
 
-export function createLinearTrackerModule(service = new LinearTrackerService()): GoodVibesModule {
+export interface LinearTrackerModuleOptions {
+  readonly exposure?: {
+    record(sessionId: string, surface: string, origin: string): void;
+    isExposed?(sessionId: string): boolean;
+    hasAnyExposed?(): boolean;
+  } | undefined;
+  readonly taintLedger?: { recordRead(sessionId: string, surface: string, origin: string, text: string): unknown } | undefined;
+  readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+  readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
+  readonly hasAnyExposedSession?: (() => boolean) | undefined;
+}
+
+export function createLinearTrackerModule(
+  service = new LinearTrackerService(),
+  options?: LinearTrackerModuleOptions,
+): GoodVibesModule {
   return defineModule({
     manifest: {
       id: 'tracker-linear',
@@ -177,47 +277,118 @@ export function createLinearTrackerModule(service = new LinearTrackerService()):
       capabilities: ['linear.issues.list', 'linear.issues.create', 'linear.issues.update'],
     },
     setup(ctx) {
+      const assertOwnerSession = (method: string, sessionId?: string): void => {
+        const normalized = sessionId?.trim() ?? '';
+        if (options?.isNonOwnerSession?.(normalized)) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session "${normalized || '(unattributed)'}" cannot access owner Linear credentials.`,
+          );
+        }
+      };
+      const assertNotExposed = (method: string, sessionId?: string): void => {
+        const normalized = sessionId?.trim() ?? '';
+        const checkSessionExposed =
+          options?.isSessionExposed
+          ?? (options?.exposure?.isExposed ? (sid: string) => options.exposure!.isExposed!(sid) : undefined);
+        const checkAnyExposed =
+          options?.hasAnyExposedSession
+          ?? (options?.exposure?.hasAnyExposed ? () => options.exposure!.hasAnyExposed!() : undefined);
+        if (normalized) {
+          if (checkSessionExposed?.(normalized)) {
+            throw new Error(
+              `Refused ${method}: session "${normalized}" has been exposed to untrusted external content; refusing external Linear mutation.`,
+            );
+          }
+        } else if (checkAnyExposed?.()) {
+          throw new Error(
+            `Refused ${method}: unattributed call while another session is exposed to untrusted external content; supply a clean sessionId.`,
+          );
+        }
+      };
+      const recordRead = (sessionId: string | undefined, origin: string, text: string): void => {
+        const sid = sessionId?.trim();
+        if (!sid || !text) return;
+        options?.exposure?.record(sid, 'linear', origin);
+        options?.taintLedger?.recordRead(sid, 'linear', origin, text.slice(0, 32_768));
+      };
       ctx.registerRpc({
         method: 'linear.issues.list',
-        riskClass: 'read',
+        riskClass: 'network',
         description: 'List Linear issues optionally filtered by team key',
-        inputSchema: z.object({ teamKey: z.string().optional(), limit: z.number().int().min(1).max(100).optional() }).optional(),
-        handler: async (p) => ({ issues: await service.listIssues(p ?? {}) }),
+        inputSchema: z.object({
+          teamKey: z.string().max(20).optional(),
+          limit: z.number().int().min(1).max(100).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }).optional(),
+        handler: async (p) => {
+          assertOwnerSession('linear.issues.list', p?.sessionId);
+          const issues = await service.listIssues(p ?? {});
+          if (issues.length > 0) {
+            const summary = issues
+              .map((iss) => `${iss.identifier} [${iss.state}] ${iss.title} ${iss.url}`)
+              .join('\n');
+            recordRead(p?.sessionId, `linear:${p?.teamKey?.trim() || 'all'}`, summary);
+          }
+          return { issues };
+        },
       });
       ctx.registerRpc({
         method: 'linear.issues.create',
         riskClass: 'network',
         description: 'Create a Linear issue',
         inputSchema: z.object({
-          teamId: z.string().trim().min(1),
-          title: z.string().trim().min(1),
-          description: z.string().optional(),
+          teamId: z.string().trim().min(1).max(128),
+          title: z.string().trim().min(1).max(512),
+          description: z.string().max(65_536).optional(),
           priority: z.number().int().min(0).max(4).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => service.createIssue(p),
+        handler: async (p) => {
+          assertOwnerSession('linear.issues.create', p.sessionId);
+          assertNotExposed('linear.issues.create', p.sessionId);
+          return service.createIssue(p);
+        },
       });
       ctx.registerRpc({
         method: 'linear.issues.update',
         riskClass: 'network',
         description: 'Update a Linear issue',
         inputSchema: z.object({
-          id: z.string().trim().min(1),
-          title: z.string().trim().min(1).optional(),
-          description: z.string().optional(),
-          stateId: z.string().trim().min(1).optional(),
+          id: z.string().trim().min(1).max(128),
+          title: z.string().trim().min(1).max(512).optional(),
+          description: z.string().max(65_536).optional(),
+          stateId: z.string().trim().min(1).max(128).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => service.updateIssue(p),
+        handler: async (p) => {
+          assertOwnerSession('linear.issues.update', p.sessionId);
+          assertNotExposed('linear.issues.update', p.sessionId);
+          return service.updateIssue(p);
+        },
       });
       ctx.registerTool?.({
         name: 'linear_issues',
         description: 'List or search Linear issues.',
-        riskClass: 'read',
-        inputSchema: z.object({ teamKey: z.string().optional(), limit: z.number().int().min(1).max(50).optional() }),
+        riskClass: 'network',
+        inputSchema: z.object({ teamKey: z.string().max(20).optional(), limit: z.number().int().min(1).max(50).optional() }),
         activityLabel: () => 'Querying Linear issues',
-        execute: async (i) => {
+        execute: async (i, toolCtx) => {
+          const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
+          if (options?.isNonOwnerSession?.(toolSessionId)) {
+            return {
+              output: 'Refused linear_issues: non-owner / peer-exposed session cannot access owner Linear credentials.',
+              isError: true,
+            };
+          }
           const p = i as { teamKey?: string; limit?: number };
           const issues = await service.listIssues(p);
-          return { output: issues.map((x) => `- ${x.identifier} [${x.state}]: ${x.title}`).join('\n') || '(no issues)', detail: `${issues.length} issues` };
+          const output = issues.map((x) => `- ${x.identifier} [${x.state}]: ${x.title}`).join('\n') || '(no issues)';
+          if (toolSessionId) {
+            const origin = `linear:${p.teamKey?.trim() || 'all'}`;
+            options?.exposure?.record(toolSessionId, 'linear', origin);
+            options?.taintLedger?.recordRead(toolSessionId, 'linear', origin, output);
+          }
+          return { output, detail: `${issues.length} issues` };
         },
       });
     },

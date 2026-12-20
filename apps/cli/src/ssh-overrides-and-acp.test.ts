@@ -170,7 +170,7 @@ describe('ssh overrides and acp', () => {
       const registry = new ToolRegistry();
       registry.registerAll(createBuiltinCoreTools());
       registry.registerAll(createCodebaseTools(indexStore));
-      registry.registerAll(createCodemodeTools({ registry }));
+      registry.registerAll(createCodemodeTools({ registry, generateImages: async () => [] }));
 
       // Verify all local-only tools exist before override
       const disabledNames = [
@@ -1238,8 +1238,15 @@ describe('ssh overrides and acp', () => {
     expect(afterLeaderCancel).toContain('┃  m');
     expect(afterLeaderCancel).not.toContain('Model Workspace');
 
-    // 12d: Changes modal 'r' revert (opens in 'working' scope) -> git.revertHunk fails -> MUST surface error and NEVER call git.revertFile!
+    // 12d: Changes modal 'r' revert (opens in 'working' scope) requires 2-step confirmation,
+    // then calls git.revertHunk and surfaces error without calling git.revertFile!
     await ctrl!.openWorkspaceModal('changes');
+    ctrl!.feedInput('r');
+    await flushMicrotasks();
+    expect(calls.some((c) => c.method === 'git.revertHunk')).toBe(false);
+    expect(calls.some((c) => c.method === 'git.revertFile')).toBe(false);
+    expect(gridText()).toContain('Press "r" again within 5s');
+
     ctrl!.feedInput('r');
     await flushMicrotasks();
     await flushMicrotasks();

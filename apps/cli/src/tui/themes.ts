@@ -2,6 +2,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isSafeSgrSequence, stripAllAnsi } from './ansi-sanitize.ts';
 import { interpolateHexRgb } from './splash.ts';
+import { segmentGraphemes } from './width.ts';
 
 /**
  * Full resolved truecolor design tokens matching GoodVibes v3 (`main:GOODVIBES_THEME`).
@@ -128,17 +129,17 @@ export function hexToBgSgr(hex: string): string {
 /** Paint `text` with a smooth horizontal RGB gradient from `startHex` to `endHex`. */
 export function paintGradientText(text: string, startHex: string, endHex: string, opts?: { readonly bold?: boolean | undefined; readonly noColor?: boolean | undefined }): string {
   if (!text || opts?.noColor) return text;
-  const chars = [...text];
-  const denom = Math.max(1, chars.length - 1);
+  const clusters = segmentGraphemes(text);
+  const denom = Math.max(1, clusters.length - 1);
   let out = '';
-  for (let i = 0; i < chars.length; i += 1) {
-    const ch = chars[i]!;
-    if (ch === ' ') {
+  for (let i = 0; i < clusters.length; i += 1) {
+    const cluster = clusters[i]!;
+    if (cluster === ' ') {
       out += ' ';
       continue;
     }
     const rgb = interpolateHexRgb(startHex, endHex, i / denom);
-    out += `\x1b[${opts?.bold ? '1;' : ''}38;2;${rgb.r};${rgb.g};${rgb.b}m${ch}`;
+    out += `\x1b[${opts?.bold ? '1;' : ''}38;2;${rgb.r};${rgb.g};${rgb.b}m${cluster}`;
   }
   return `${out}${RESET}`;
 }

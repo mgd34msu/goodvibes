@@ -40,13 +40,118 @@ export interface InboundTriageNotice {
   readonly receivedAt: number;
 }
 
+export interface InboundMailSupervisorOptions {
+  readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+  readonly warmSecrets?: (() => Promise<void>) | undefined;
+}
+
+const MAX_EMAIL_EXPECTATIONS = 1_000;
+const MAX_EXPECTATION_TEXT_CHARS = 256;
+const UNRESOLVED_SUPERVISOR_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+const CANONICAL_ADDR_SPEC_RE = /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\=?]+\.[^\s@<>(),;:"\\=?]+$/;
+
+/**
+ * Extract the canonical RFC 5322 addr-spec (`local@domain`) from a RAW (pre-RFC-2047) `From:` header,
+ * stripping quoted display names and comments so `"billing@stripe.com" <spam@evil.org>` or
+ * RFC 2047 encoded angle-brackets/comments can never spoof the sender address.
+ */
+export function extractCanonicalEmailAddress(rawFrom: string): string {
+  const clean = rawFrom.replace(/[\r\n\0]+/g, ' ').trim();
+  if (!clean) return '';
+  // Strip RFC 5322 quoted strings and parenthesized comments so embedded `<...>` or `@` in display names are ignored.
+  let unquoted = '';
+  let inQuote = false;
+  let commentDepth = 0;
+  for (let i = 0; i < clean.length; i += 1) {
+    const ch = clean[i]!;
+    if (inQuote) {
+      if (ch === '\\' && i + 1 < clean.length) {
+        i += 1;
+      } else if (ch === '"') {
+        inQuote = false;
+      }
+      continue;
+    }
+    if (commentDepth > 0) {
+      if (ch === '\\' && i + 1 < clean.length) {
+        i += 1;
+      } else if (ch === '(') {
+        commentDepth += 1;
+      } else if (ch === ')') {
+        commentDepth -= 1;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuote = true;
+      continue;
+    }
+    if (ch === '(') {
+      commentDepth = 1;
+      continue;
+    }
+    if (ch === ')') {
+      return '';
+    }
+    unquoted += ch;
+  }
+  // Fail closed on unclosed quoted strings or comments at EOF
+  if (inQuote || commentDepth > 0) return '';
+  const trimmed = unquoted.trim();
+  if (!trimmed) return '';
+  // Prefer angle-addr `<local@domain>` when present (RFC 5322 §3.4)
+  const firstLt = trimmed.indexOf('<');
+  const lastLt = trimmed.lastIndexOf('<');
+  const firstGt = trimmed.indexOf('>');
+  const lastGt = trimmed.lastIndexOf('>');
+  if (firstLt !== -1 || firstGt !== -1) {
+    if (
+      firstLt === -1
+      || firstGt === -1
+      || firstLt !== lastLt
+      || firstGt !== lastGt
+      || lastGt <= lastLt
+      || lastGt !== trimmed.length - 1
+    ) {
+      return '';
+    }
+    const candidate = trimmed.slice(lastLt + 1, lastGt).trim().toLowerCase();
+    return CANONICAL_ADDR_SPEC_RE.test(candidate) ? candidate : '';
+  }
+  const bare = trimmed.toLowerCase();
+  return CANONICAL_ADDR_SPEC_RE.test(bare) ? bare : '';
+}
+
+function matchesFromPattern(canonicalAddr: string, pattern: string): boolean {
+  if (!canonicalAddr) return false;
+  const normalizedPattern = pattern.trim().toLowerCase();
+  if (!normalizedPattern) return false;
+  if (normalizedPattern.startsWith('@')) {
+    const targetDomain = normalizedPattern.slice(1);
+    if (!targetDomain) return false;
+    const atIdx = canonicalAddr.lastIndexOf('@');
+    const addrDomain = atIdx !== -1 ? canonicalAddr.slice(atIdx + 1) : '';
+    return addrDomain === targetDomain;
+  }
+  if (normalizedPattern.includes('@')) {
+    return canonicalAddr === normalizedPattern;
+  }
+  const atIdx = canonicalAddr.lastIndexOf('@');
+  const addrDomain = atIdx !== -1 ? canonicalAddr.slice(atIdx + 1) : '';
+  return addrDomain === normalizedPattern || addrDomain.endsWith(`.${normalizedPattern}`);
+}
+
 export class InboundMailSupervisor {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private activeTickAbort: AbortController | null = null;
+  private pollGen = 0;
+  private stopped = false;
 
   constructor(
     private readonly db: Database,
     private readonly onNotice?: (notice: InboundTriageNotice) => void,
     private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
+    private readonly options?: InboundMailSupervisorOptions,
   ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_email_cursors (
@@ -96,27 +201,62 @@ export class InboundMailSupervisor {
   }): EmailSyncCursor {
     const mailbox = input.mailbox ?? 'INBOX';
     const now = Date.now();
-    const hasHistoryId = input.historyId !== undefined ? 1 : 0;
-    const hasUidValidity = input.uidValidity !== undefined ? 1 : 0;
-    const hasLastUid = input.lastUid !== undefined ? 1 : 0;
+    const existing = this.getCursor(input.accountId, mailbox);
+
+    // Prevent backward cursor races on concurrent/out-of-order sync completions:
+    // - Numeric Gmail historyId only moves forward unless explicitly cleared (`null` on 404 reset).
+    // - IMAP lastUid only moves forward unless uidValidity rotated or explicitly cleared (`null`).
+    let effectiveHistoryId: string | null = existing?.historyId ?? null;
+    if (input.historyId !== undefined) {
+      if (input.historyId === null) {
+        effectiveHistoryId = null;
+      } else if (
+        existing?.historyId
+        && /^\d+$/.test(existing.historyId)
+        && /^\d+$/.test(input.historyId)
+      ) {
+        effectiveHistoryId = BigInt(input.historyId) >= BigInt(existing.historyId)
+          ? input.historyId
+          : existing.historyId;
+      } else {
+        effectiveHistoryId = input.historyId;
+      }
+    }
+
+    const uidValidityChanged =
+      input.uidValidity !== undefined
+      && input.uidValidity !== null
+      && existing?.uidValidity !== undefined
+      && existing.uidValidity !== input.uidValidity;
+
+    const effectiveUidValidity: number | null = input.uidValidity !== undefined
+      ? input.uidValidity
+      : (existing?.uidValidity ?? null);
+
+    let effectiveLastUid: number | null = existing?.lastUid ?? null;
+    if (input.lastUid !== undefined) {
+      if (input.lastUid === null || uidValidityChanged || existing?.lastUid === undefined) {
+        effectiveLastUid = input.lastUid;
+      } else {
+        effectiveLastUid = Math.max(existing.lastUid, input.lastUid);
+      }
+    }
+
     this.db.query(
       `INSERT INTO mod_email_cursors (account_id, mailbox, history_id, uid_validity, last_uid, updated_at)
        VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(account_id, mailbox) DO UPDATE SET
-         history_id = CASE WHEN ? THEN excluded.history_id ELSE mod_email_cursors.history_id END,
-         uid_validity = CASE WHEN ? THEN excluded.uid_validity ELSE mod_email_cursors.uid_validity END,
-         last_uid = CASE WHEN ? THEN excluded.last_uid ELSE mod_email_cursors.last_uid END,
+         history_id = excluded.history_id,
+         uid_validity = excluded.uid_validity,
+         last_uid = excluded.last_uid,
          updated_at = excluded.updated_at`,
     ).run(
       input.accountId,
       mailbox,
-      input.historyId ?? null,
-      input.uidValidity ?? null,
-      input.lastUid ?? null,
+      effectiveHistoryId,
+      effectiveUidValidity,
+      effectiveLastUid,
       now,
-      hasHistoryId,
-      hasUidValidity,
-      hasLastUid,
     );
     return this.getCursor(input.accountId, mailbox)!;
   }
@@ -129,10 +269,20 @@ export class InboundMailSupervisor {
   }): EmailExpectation {
     const id = `eexp_${randomUUID().slice(0, 10)}`;
     const now = Date.now();
-    const expiresAt = now + Math.max(60_000, Math.min(input.ttlMs ?? 7 * 24 * 3600_000, 30 * 24 * 3600_000));
-    const label = redactLocalText(input.label.trim(), this.getExtraSecrets?.());
-    const fromPattern = input.fromPattern?.trim().toLowerCase() || null;
-    const subjectPattern = input.subjectPattern?.trim().toLowerCase() || null;
+    const ttl = typeof input.ttlMs === 'number' && Number.isFinite(input.ttlMs)
+      ? input.ttlMs
+      : 7 * 24 * 3600_000;
+    const expiresAt = now + Math.max(60_000, Math.min(ttl, 30 * 24 * 3600_000));
+    const label = redactLocalText(input.label.trim(), this.getExtraSecrets?.()).slice(0, MAX_EXPECTATION_TEXT_CHARS);
+    if (!label) {
+      throw new Error('Email expectation label cannot be empty');
+    }
+    const fromPattern = input.fromPattern?.trim().toLowerCase().slice(0, MAX_EXPECTATION_TEXT_CHARS) || null;
+    const subjectPattern = input.subjectPattern?.trim().toLowerCase().slice(0, MAX_EXPECTATION_TEXT_CHARS) || null;
+    if (!fromPattern && !subjectPattern) {
+      throw new Error('Email expectation requires at least one of fromPattern or subjectPattern (wildcard expectations are disallowed)');
+    }
+    this.pruneExpiredExpectations(now);
     this.db.query(
       `INSERT INTO mod_email_expectations (id, label, from_pattern, subject_pattern, expires_at, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
@@ -147,13 +297,35 @@ export class InboundMailSupervisor {
     };
   }
 
-  listExpectations(includeMatched = false): EmailExpectation[] {
-    const rows = this.db.query<
-      { id: string; label: string; from_pattern: string | null; subject_pattern: string | null; expires_at: number; matched_email_id: string | null; matched_at: number | null; created_at: number },
-      []
-    >(includeMatched
-      ? 'SELECT * FROM mod_email_expectations ORDER BY created_at DESC LIMIT 100'
-      : 'SELECT * FROM mod_email_expectations WHERE matched_email_id IS NULL ORDER BY created_at DESC LIMIT 100').all();
+  pruneExpiredExpectations(now = Date.now()): void {
+    this.db.query(
+      'DELETE FROM mod_email_expectations WHERE matched_email_id IS NULL AND expires_at <= ?',
+    ).run(now);
+    const total = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_email_expectations').get()?.c ?? 0;
+    if (total > MAX_EMAIL_EXPECTATIONS) {
+      const excess = total - MAX_EMAIL_EXPECTATIONS;
+      this.db.query(
+        `DELETE FROM mod_email_expectations WHERE id IN (
+           SELECT id FROM mod_email_expectations
+           ORDER BY CASE WHEN matched_email_id IS NULL THEN 1 ELSE 0 END ASC, created_at ASC, rowid ASC
+           LIMIT ?
+         )`,
+      ).run(excess);
+    }
+  }
+
+  listExpectations(includeMatched = false, limit = 100): EmailExpectation[] {
+    const now = Date.now();
+    const clampedLimit = Math.max(1, Math.min(MAX_EMAIL_EXPECTATIONS, Math.floor(Number.isFinite(limit) ? limit : 100)));
+    const rows = includeMatched
+      ? this.db.query<
+          { id: string; label: string; from_pattern: string | null; subject_pattern: string | null; expires_at: number; matched_email_id: string | null; matched_at: number | null; created_at: number },
+          [number]
+        >('SELECT * FROM mod_email_expectations ORDER BY created_at DESC LIMIT ?').all(clampedLimit)
+      : this.db.query<
+          { id: string; label: string; from_pattern: string | null; subject_pattern: string | null; expires_at: number; matched_email_id: string | null; matched_at: number | null; created_at: number },
+          [number, number]
+        >('SELECT * FROM mod_email_expectations WHERE matched_email_id IS NULL AND expires_at > ? ORDER BY created_at DESC LIMIT ?').all(now, clampedLimit);
     return rows.map((r) => ({
       id: r.id,
       label: r.label,
@@ -173,23 +345,29 @@ export class InboundMailSupervisor {
     readonly emailId: string;
     readonly accountId: string;
     readonly fromAddr: string;
+    readonly rawFromAddr?: string | undefined;
     readonly subject: string;
     readonly receivedAt: number;
   }): InboundTriageNotice {
     const now = Date.now();
-    const active = this.listExpectations(false).filter((e) => e.expiresAt > now);
-    const fromLower = msg.fromAddr.toLowerCase();
+    this.pruneExpiredExpectations(now);
+    const active = this.listExpectations(false, MAX_EMAIL_EXPECTATIONS);
+    const canonicalFrom = extractCanonicalEmailAddress(msg.rawFromAddr ?? msg.fromAddr);
     const subjLower = msg.subject.toLowerCase();
     const matchedIds: string[] = [];
 
     for (const exp of active) {
-      const fromOk = !exp.fromPattern || fromLower.includes(exp.fromPattern);
+      // Skip malformed legacy wildcard rows that have neither pattern
+      if (!exp.fromPattern && !exp.subjectPattern) continue;
+      const fromOk = !exp.fromPattern || matchesFromPattern(canonicalFrom, exp.fromPattern);
       const subjOk = !exp.subjectPattern || subjLower.includes(exp.subjectPattern);
       if (fromOk && subjOk) {
-        this.db.query(
+        const res = this.db.query(
           'UPDATE mod_email_expectations SET matched_email_id = ?, matched_at = ? WHERE id = ? AND matched_email_id IS NULL',
         ).run(msg.emailId, now, exp.id);
-        matchedIds.push(exp.id);
+        if (res.changes > 0) {
+          matchedIds.push(exp.id);
+        }
       }
     }
 
@@ -207,27 +385,77 @@ export class InboundMailSupervisor {
     return notice;
   }
 
-  startPolling(intervalMs: number, tick: () => Promise<void>): void {
+  /** Resolve a secret asynchronously (refreshing external `op://` / `secret://` refs across TTLs). */
+  async getSecret(key: string): Promise<string | undefined> {
+    if (!this.options?.secretResolverAsync) return undefined;
+    const resolved = await this.options.secretResolverAsync(key);
+    const trimmed = resolved?.trim();
+    if (!trimmed || /[\r\n\0]/.test(trimmed) || UNRESOLVED_SUPERVISOR_SECRET_REF_RE.test(trimmed)) return undefined;
+    return trimmed;
+  }
+
+  startPolling(
+    intervalMs: number,
+    tick: (signal: AbortSignal) => Promise<void>,
+    options?: { readonly tickTimeoutMs?: number | undefined },
+  ): void {
     this.stop();
-    const clamped = Math.max(15_000, intervalMs);
+    this.stopped = false;
+    const gen = ++this.pollGen;
+    const clamped = Math.max(15_000, Number.isFinite(intervalMs) ? Math.floor(intervalMs) : 60_000);
+    const tickTimeoutMs = Math.max(
+      15_000,
+      options?.tickTimeoutMs !== undefined && Number.isFinite(options.tickTimeoutMs)
+        ? Math.floor(options.tickTimeoutMs)
+        : Math.max(120_000, clamped * 2),
+    );
     let inFlight = false;
     this.pollTimer = setInterval(() => {
-      if (inFlight) return;
+      if (inFlight || this.stopped || gen !== this.pollGen) return;
       inFlight = true;
-      try {
-        void Promise.resolve(tick())
-          .catch(() => { /* resilient background poll */ })
-          .finally(() => {
-            inFlight = false;
-          });
-      } catch {
-        inFlight = false;
-      }
+      const tickAc = new AbortController();
+      this.activeTickAbort = tickAc;
+      let watchdogTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+        watchdogTimer = null;
+        try {
+          tickAc.abort(new Error(`Inbound mail poll tick exceeded overall deadline (${tickTimeoutMs}ms)`));
+        } catch { /* ignore */ }
+      }, tickTimeoutMs);
+      (watchdogTimer as unknown as { unref?: () => void }).unref?.();
+
+      const runTick = async (): Promise<void> => {
+        if (this.options?.warmSecrets) {
+          await this.options.warmSecrets().catch(() => { /* best-effort secret warm before poll */ });
+        }
+        if (this.stopped || gen !== this.pollGen || tickAc.signal.aborted) return;
+        await tick(tickAc.signal);
+      };
+
+      // Keep `inFlight = true` until `runTick()` settles (watchdog aborts `tickAc` to cancel sockets/fetches)
+      // so overlapping background poll storms can never accumulate across ticks.
+      void runTick()
+        .catch(() => { /* resilient background poll */ })
+        .finally(() => {
+          if (watchdogTimer) {
+            clearTimeout(watchdogTimer);
+            watchdogTimer = null;
+          }
+          if (this.activeTickAbort === tickAc) {
+            this.activeTickAbort = null;
+          }
+          inFlight = false;
+        });
     }, clamped);
     (this.pollTimer as unknown as { unref?: () => void }).unref?.();
   }
 
   stop(): void {
+    this.stopped = true;
+    this.pollGen += 1;
+    if (this.activeTickAbort) {
+      try { this.activeTickAbort.abort(new Error('InboundMailSupervisor stopped')); } catch { /* ignore */ }
+      this.activeTickAbort = null;
+    }
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;

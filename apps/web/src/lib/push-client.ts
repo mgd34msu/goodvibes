@@ -8,6 +8,7 @@ import {
 
 export const PUSH_DEVICE_ID_KEY = 'gv_push_device_id';
 export const PUSH_ENDPOINT_KEY = 'gv_push_last_endpoint';
+export const PUSH_OWNER_SCOPE_KEY = 'gv_push_owner_scope';
 
 export interface BrowserPushState {
   readonly supported: boolean;
@@ -15,15 +16,95 @@ export interface BrowserPushState {
   readonly permission: NotificationPermission | 'unsupported';
   readonly subscribed: boolean;
   readonly endpoint?: string | undefined;
+  readonly ownedByOtherHost?: boolean | undefined;
+  readonly ownerScope?: string | undefined;
 }
 
-export function getSavedPushDeviceId(): string {
-  return safeGetLocalStorage(PUSH_DEVICE_ID_KEY) ?? '';
+export interface SubscribeDevicePushOptions {
+  readonly forceTakeover?: boolean | undefined;
 }
 
-export function savePushDeviceId(deviceId: string): void {
-  if (deviceId) safeSetLocalStorage(PUSH_DEVICE_ID_KEY, deviceId);
-  else safeRemoveLocalStorage(PUSH_DEVICE_ID_KEY);
+export interface PushHostReconcileOptions {
+  readonly envId?: string | undefined;
+}
+
+function normalizePushScopeString(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const proto = parsed.protocol.toLowerCase();
+    if (proto === 'http:' || proto === 'https:' || proto === 'ws:' || proto === 'wss:') {
+      const httpProto = proto === 'https:' || proto === 'wss:' ? 'https:' : 'http:';
+      const basePath = parsed.pathname.replace(/\/+$/, '').replace(/\/ws$/i, '');
+      return `${httpProto}//${parsed.host.toLowerCase()}${basePath}`;
+    }
+  } catch {
+    // Non-URL scope identifier (e.g. relay:<id>)
+  }
+  return trimmed.toLowerCase();
+}
+
+/**
+ * Derive a stable storage scope key for a daemon host/origin (or relay route) so push device IDs
+ * and last-registered endpoints never collide across cluster peers. Returns `null` when no route
+ * metadata is attached to the client (preserving unscoped legacy keys for minimal test stubs).
+ */
+export function resolvePushHostScope(
+  clientOrScope?: Pick<GoodVibesClient, 'getActiveRoute'> | string | null,
+): string | null {
+  if (typeof clientOrScope === 'string') {
+    return normalizePushScopeString(clientOrScope);
+  }
+  if (!clientOrScope || typeof clientOrScope.getActiveRoute !== 'function') {
+    return null;
+  }
+  const route = clientOrScope.getActiveRoute();
+  if (!route) return null;
+  if (route.kind === 'relay') {
+    const rid = route.relay?.rendezvousId?.trim();
+    const relayUrl = (route.url || '').trim().toLowerCase();
+    const relayId = rid
+      ? `${relayUrl ? `${relayUrl}:` : ''}${rid}`
+      : (route.id || route.url || '').trim();
+    return relayId ? `relay:${relayId.toLowerCase()}` : null;
+  }
+  const raw = route.httpBaseUrl || route.url;
+  return raw ? normalizePushScopeString(raw) : null;
+}
+
+function pushDeviceIdStorageKey(scope: string | null): string {
+  return scope ? `${PUSH_DEVICE_ID_KEY}:${scope}` : PUSH_DEVICE_ID_KEY;
+}
+
+function pushEndpointStorageKey(scope: string | null): string {
+  return scope ? `${PUSH_ENDPOINT_KEY}:${scope}` : PUSH_ENDPOINT_KEY;
+}
+
+export function getSavedPushDeviceId(
+  clientOrScope?: Pick<GoodVibesClient, 'getActiveRoute'> | string | null,
+): string {
+  const scope = resolvePushHostScope(clientOrScope);
+  if (!scope) {
+    return safeGetLocalStorage(PUSH_DEVICE_ID_KEY) ?? '';
+  }
+  const scoped = safeGetLocalStorage(pushDeviceIdStorageKey(scope));
+  if (scoped) return scoped;
+  const ownerScope = safeGetLocalStorage(PUSH_OWNER_SCOPE_KEY);
+  if (ownerScope === scope) {
+    return safeGetLocalStorage(PUSH_DEVICE_ID_KEY) ?? '';
+  }
+  return '';
+}
+
+export function savePushDeviceId(
+  deviceId: string,
+  clientOrScope?: Pick<GoodVibesClient, 'getActiveRoute'> | string | null,
+): void {
+  const scope = resolvePushHostScope(clientOrScope);
+  const key = pushDeviceIdStorageKey(scope);
+  if (deviceId) safeSetLocalStorage(key, deviceId);
+  else safeRemoveLocalStorage(key);
 }
 
 async function unregisterStalePushEndpoints(
@@ -54,7 +135,22 @@ export function applicationServerKeysEqual(
   return true;
 }
 
-export async function inspectBrowserPushState(): Promise<BrowserPushState> {
+export function getPushOwnerScope(): string | null {
+  return safeGetLocalStorage(PUSH_OWNER_SCOPE_KEY)?.trim() || null;
+}
+
+export function isPushOwnedByClient(
+  clientOrScope?: Pick<GoodVibesClient, 'getActiveRoute'> | string | null,
+): boolean {
+  const scope = resolvePushHostScope(clientOrScope);
+  const ownerScope = getPushOwnerScope();
+  if (!scope || !ownerScope) return true;
+  return ownerScope === scope;
+}
+
+export async function inspectBrowserPushState(
+  clientOrScope?: Pick<GoodVibesClient, 'getActiveRoute'> | string | null,
+): Promise<BrowserPushState> {
   const secureContext = typeof window !== 'undefined' && Boolean(window.isSecureContext);
   const supported =
     typeof navigator !== 'undefined' &&
@@ -71,12 +167,26 @@ export async function inspectBrowserPushState(): Promise<BrowserPushState> {
   try {
     const reg = await navigator.serviceWorker.ready;
     const sub = await reg.pushManager.getSubscription();
+    const scope = resolvePushHostScope(clientOrScope);
+    const ownerScope = getPushOwnerScope();
+    const ownedByOtherHost = Boolean(sub && scope && ownerScope && ownerScope !== scope);
+    if (ownedByOtherHost) {
+      return {
+        supported,
+        secureContext,
+        permission,
+        subscribed: false,
+        ownedByOtherHost: true,
+        ...(ownerScope ? { ownerScope } : {}),
+      };
+    }
     return {
       supported,
       secureContext,
       permission,
       subscribed: Boolean(sub),
       ...(sub?.endpoint ? { endpoint: sub.endpoint } : {}),
+      ...(ownerScope ? { ownerScope } : {}),
     };
   } catch {
     return { supported, secureContext, permission, subscribed: false };
@@ -86,6 +196,7 @@ export async function inspectBrowserPushState(): Promise<BrowserPushState> {
 export async function subscribeDevicePush(
   client: GoodVibesClient,
   deviceId: string,
+  options?: SubscribeDevicePushOptions,
 ): Promise<{ readonly endpoint: string; readonly rotated: boolean }> {
   if (typeof window === 'undefined' || !window.isSecureContext) {
     throw new Error('Web Push requires a secure context (HTTPS or localhost).');
@@ -95,6 +206,18 @@ export async function subscribeDevicePush(
   }
   if (!deviceId.trim()) {
     throw new Error('Select or pair a device before enabling Web Push.');
+  }
+
+  const scope = resolvePushHostScope(client);
+  const ownerScope = getPushOwnerScope();
+  const ownedByOtherHost = Boolean(scope && ownerScope && ownerScope !== scope);
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+
+  if (sub && ownedByOtherHost && !options?.forceTakeover) {
+    throw new Error(
+      `This browser's Web Push subscription is currently bound to another daemon host (${ownerScope}). Unsubscribe from that host or confirm switching Web Push ownership to this host.`,
+    );
   }
 
   const perm = await Notification.requestPermission();
@@ -108,39 +231,64 @@ export async function subscribeDevicePush(
     throw new Error('Daemon returned an invalid VAPID public key.');
   }
 
-  const savedEndpoint = safeGetLocalStorage(PUSH_ENDPOINT_KEY);
-  const savedDeviceId = getSavedPushDeviceId();
-  const reg = await navigator.serviceWorker.ready;
-  let sub = await reg.pushManager.getSubscription();
-  const priorSubEndpoint = sub?.endpoint;
+  const deviceIdKey = pushDeviceIdStorageKey(scope);
+  const endpointKey = pushEndpointStorageKey(scope);
+  const savedEndpoint = safeGetLocalStorage(endpointKey);
+  const savedDeviceId = getSavedPushDeviceId(client);
+  const priorSubEndpoint = ownedByOtherHost ? undefined : sub?.endpoint;
   let rotated = false;
+  let unsubscribedPriorSub = false;
 
-  if (sub && !applicationServerKeysEqual(sub.options?.applicationServerKey, vapidBytes)) {
+  if (sub && (ownedByOtherHost || !applicationServerKeysEqual(sub.options?.applicationServerKey, vapidBytes))) {
     await sub.unsubscribe().catch(() => {});
     sub = null;
     rotated = true;
+    unsubscribedPriorSub = true;
+    if (ownedByOtherHost) {
+      safeRemoveLocalStorage(PUSH_OWNER_SCOPE_KEY);
+    }
   }
 
   if (!sub) {
-    sub = await reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: vapidBytes,
-    });
+    try {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: vapidBytes,
+      });
+    } catch (err) {
+      if (unsubscribedPriorSub) {
+        safeRemoveLocalStorage(PUSH_OWNER_SCOPE_KEY);
+      }
+      throw err;
+    }
   }
 
   const json = sub.toJSON();
   const p256dh = json.keys?.['p256dh'];
   const auth = json.keys?.['auth'];
 
-  await client.call('remote.registerPush', {
-    deviceId,
-    endpoint: sub.endpoint,
-    ...(p256dh && p256dh.length >= 16 ? { p256dh } : {}),
-    ...(auth && auth.length >= 8 ? { auth } : {}),
-  });
+  try {
+    await client.call('remote.registerPush', {
+      deviceId,
+      endpoint: sub.endpoint,
+      ...(p256dh && p256dh.length >= 16 ? { p256dh } : {}),
+      ...(auth && auth.length >= 8 ? { auth } : {}),
+    });
+  } catch (err) {
+    // If registration on the new host failed after rotating/replacing a browser subscription,
+    // clean up the orphaned subscription so PUSH_OWNER_SCOPE_KEY never misreports ownership.
+    if (unsubscribedPriorSub) {
+      await sub.unsubscribe().catch(() => {});
+      safeRemoveLocalStorage(PUSH_OWNER_SCOPE_KEY);
+    }
+    throw err;
+  }
 
-  safeSetLocalStorage(PUSH_DEVICE_ID_KEY, deviceId);
-  safeSetLocalStorage(PUSH_ENDPOINT_KEY, sub.endpoint);
+  safeSetLocalStorage(deviceIdKey, deviceId);
+  safeSetLocalStorage(endpointKey, sub.endpoint);
+  if (scope) {
+    safeSetLocalStorage(PUSH_OWNER_SCOPE_KEY, scope);
+  }
   await unregisterStalePushEndpoints(client, deviceId, sub.endpoint, [
     priorSubEndpoint,
     !savedDeviceId || savedDeviceId === deviceId ? savedEndpoint : null,
@@ -152,24 +300,35 @@ export async function unsubscribeDevicePush(
   client?: GoodVibesClient | null,
   deviceId?: string | null,
 ): Promise<boolean> {
-  const savedEndpoint = safeGetLocalStorage(PUSH_ENDPOINT_KEY);
-  const targetDeviceId = deviceId?.trim() || getSavedPushDeviceId();
+  const scope = resolvePushHostScope(client);
+  const endpointKey = pushEndpointStorageKey(scope);
+  const ownerScope = safeGetLocalStorage(PUSH_OWNER_SCOPE_KEY);
+  const ownsBrowserSub = !scope || !ownerScope || ownerScope === scope;
+  const savedEndpoint = safeGetLocalStorage(endpointKey)
+    ?? (ownsBrowserSub ? safeGetLocalStorage(PUSH_ENDPOINT_KEY) : null);
+  const targetDeviceId = deviceId?.trim() || getSavedPushDeviceId(client);
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
     if (client && targetDeviceId && savedEndpoint) {
       await client.call('remote.unregisterPush', { deviceId: targetDeviceId, endpoint: savedEndpoint }).catch(() => {});
     }
-    safeRemoveLocalStorage(PUSH_ENDPOINT_KEY);
+    safeRemoveLocalStorage(endpointKey);
+    if (ownsBrowserSub) {
+      safeRemoveLocalStorage(PUSH_OWNER_SCOPE_KEY);
+    }
     return false;
   }
   try {
     const reg = await navigator.serviceWorker.ready;
     const sub = await reg.pushManager.getSubscription();
-    const endpointToRemove = sub?.endpoint ?? savedEndpoint;
-    const unsubbed = sub ? await sub.unsubscribe() : false;
+    const endpointToRemove = (ownsBrowserSub ? sub?.endpoint : undefined) ?? savedEndpoint;
+    const unsubbed = ownsBrowserSub && sub ? await sub.unsubscribe() : false;
     if (client && targetDeviceId && endpointToRemove) {
       await client.call('remote.unregisterPush', { deviceId: targetDeviceId, endpoint: endpointToRemove }).catch(() => {});
     }
-    safeRemoveLocalStorage(PUSH_ENDPOINT_KEY);
+    safeRemoveLocalStorage(endpointKey);
+    if (ownsBrowserSub) {
+      safeRemoveLocalStorage(PUSH_OWNER_SCOPE_KEY);
+    }
     return unsubbed;
   } catch {
     return false;
@@ -189,14 +348,33 @@ export async function sendTestPush(client: GoodVibesClient, deviceId: string): P
 
 /**
  * Called on app open / daemon reconnect to heal any push endpoint or VAPID key rotation
- * that happened while the app was closed. Never prompts for permissions.
+ * that happened while the app was closed. Never prompts for permissions, and never runs
+ * against secondary cluster peers or non-owning daemons (which would destroy the primary
+ * daemon's active browser PushSubscription via `sub.unsubscribe()`).
  */
-export async function reconcilePushSubscriptionOnOpen(client: GoodVibesClient): Promise<'noop' | 'reconciled' | 'rotated'> {
+export async function reconcilePushSubscriptionOnOpen(
+  client: GoodVibesClient,
+  opts?: PushHostReconcileOptions,
+): Promise<'noop' | 'reconciled' | 'rotated'> {
   if (typeof window === 'undefined' || !window.isSecureContext) return 'noop';
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || !('PushManager' in window)) return 'noop';
   if (typeof Notification !== 'undefined' && Notification.permission !== 'granted') return 'noop';
 
-  const deviceId = getSavedPushDeviceId();
+  const scope = resolvePushHostScope(client);
+  const ownerScope = safeGetLocalStorage(PUSH_OWNER_SCOPE_KEY);
+  if (ownerScope) {
+    // Once push ownership is explicitly scoped (including after `forceTakeover` to a
+    // secondary host), ONLY the owning host reconciles and rotates the subscription.
+    if (!scope || ownerScope !== scope) {
+      return 'noop';
+    }
+  } else if (opts?.envId !== undefined && opts.envId !== 'default') {
+    return 'noop';
+  }
+
+  const allowLegacyMigration = !ownerScope && (opts?.envId === undefined || opts.envId === 'default');
+  const deviceId = getSavedPushDeviceId(client)
+    || (allowLegacyMigration ? (safeGetLocalStorage(PUSH_DEVICE_ID_KEY) ?? '') : '');
   if (!deviceId) return 'noop';
 
   try {
@@ -208,7 +386,9 @@ export async function reconcilePushSubscriptionOnOpen(client: GoodVibesClient): 
     const vapidBytes = safeBase64UrlToUint8Array(vapid.publicKeyBase64Url);
     if (!vapidBytes) return 'noop';
 
-    const lastEndpoint = safeGetLocalStorage(PUSH_ENDPOINT_KEY);
+    const endpointKey = pushEndpointStorageKey(scope);
+    const lastEndpoint = safeGetLocalStorage(endpointKey)
+      ?? (allowLegacyMigration ? safeGetLocalStorage(PUSH_ENDPOINT_KEY) : null);
     const priorSubEndpoint = sub.endpoint;
     let rotated = false;
     if (!applicationServerKeysEqual(sub.options?.applicationServerKey, vapidBytes)) {
@@ -220,7 +400,15 @@ export async function reconcilePushSubscriptionOnOpen(client: GoodVibesClient): 
       rotated = true;
     }
 
+    if (scope) {
+      safeSetLocalStorage(pushDeviceIdStorageKey(scope), deviceId);
+      safeSetLocalStorage(PUSH_OWNER_SCOPE_KEY, scope);
+    }
+
     if (!rotated && lastEndpoint === sub.endpoint) {
+      if (scope && !safeGetLocalStorage(endpointKey)) {
+        safeSetLocalStorage(endpointKey, sub.endpoint);
+      }
       return 'noop';
     }
 
@@ -233,7 +421,7 @@ export async function reconcilePushSubscriptionOnOpen(client: GoodVibesClient): 
       ...(p256dh && p256dh.length >= 16 ? { p256dh } : {}),
       ...(auth && auth.length >= 8 ? { auth } : {}),
     });
-    safeSetLocalStorage(PUSH_ENDPOINT_KEY, sub.endpoint);
+    safeSetLocalStorage(endpointKey, sub.endpoint);
     await unregisterStalePushEndpoints(client, deviceId, sub.endpoint, [
       lastEndpoint,
       priorSubEndpoint,
@@ -246,7 +434,7 @@ export async function reconcilePushSubscriptionOnOpen(client: GoodVibesClient): 
 
 /**
  * Reconciles a live Service Worker `pushsubscriptionchange` rotation: registers the new endpoint,
- * persists it, and removes the prior stale endpoint from the daemon.
+ * persists it, and removes the prior stale endpoint from the owning daemon.
  */
 export async function syncPushSubscriptionChange(
   client: GoodVibesClient,
@@ -254,12 +442,29 @@ export async function syncPushSubscriptionChange(
     readonly endpoint?: string;
     readonly keys?: { readonly p256dh?: string; readonly auth?: string };
   } | null | undefined,
+  opts?: PushHostReconcileOptions,
 ): Promise<boolean> {
   const newEndpoint = subscription?.endpoint;
-  const deviceId = getSavedPushDeviceId();
-  if (!deviceId || !newEndpoint) return false;
+  if (!newEndpoint) return false;
 
-  const previousEndpoint = safeGetLocalStorage(PUSH_ENDPOINT_KEY);
+  const scope = resolvePushHostScope(client);
+  const ownerScope = safeGetLocalStorage(PUSH_OWNER_SCOPE_KEY);
+  if (ownerScope) {
+    if (!scope || ownerScope !== scope) {
+      return false;
+    }
+  } else if (opts?.envId !== undefined && opts.envId !== 'default') {
+    return false;
+  }
+
+  const allowLegacyMigration = !ownerScope && (opts?.envId === undefined || opts.envId === 'default');
+  const deviceId = getSavedPushDeviceId(client)
+    || (allowLegacyMigration ? (safeGetLocalStorage(PUSH_DEVICE_ID_KEY) ?? '') : '');
+  if (!deviceId) return false;
+
+  const endpointKey = pushEndpointStorageKey(scope);
+  const previousEndpoint = safeGetLocalStorage(endpointKey)
+    ?? (allowLegacyMigration ? safeGetLocalStorage(PUSH_ENDPOINT_KEY) : null);
   const p256dh = subscription.keys?.p256dh;
   const auth = subscription.keys?.auth;
   await client.call('remote.registerPush', {
@@ -268,7 +473,11 @@ export async function syncPushSubscriptionChange(
     ...(p256dh && p256dh.length >= 16 ? { p256dh } : {}),
     ...(auth && auth.length >= 8 ? { auth } : {}),
   });
-  safeSetLocalStorage(PUSH_ENDPOINT_KEY, newEndpoint);
+  if (scope) {
+    safeSetLocalStorage(pushDeviceIdStorageKey(scope), deviceId);
+    safeSetLocalStorage(PUSH_OWNER_SCOPE_KEY, scope);
+  }
+  safeSetLocalStorage(endpointKey, newEndpoint);
   await unregisterStalePushEndpoints(client, deviceId, newEndpoint, [previousEndpoint]);
   return true;
 }

@@ -7,7 +7,64 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 
+const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+
+function isUnresolvedSecretValue(value: string): boolean {
+  return /[\r\n\0]/.test(value) || UNRESOLVED_SECRET_REF_RE.test(value);
+}
+
+async function readBoundedJsonWithAbort(
+  resp: Response,
+  maxBytes: number,
+  label: string,
+  signal: AbortSignal,
+): Promise<unknown> {
+  if (signal.aborted) {
+    await resp.body?.cancel().catch(() => {});
+    throw signal.reason instanceof Error ? signal.reason : new Error(`${label} aborted`);
+  }
+  return new Promise<unknown>((resolve, reject) => {
+    let settled = false;
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      void resp.body?.cancel().catch(() => {});
+      reject(signal.reason instanceof Error ? signal.reason : new Error(`${label} aborted`));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    readBoundedJsonStrict(resp, maxBytes, label).then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 export const DISCORD_FATAL_CLOSE_CODES = new Set([4004, 4010, 4011, 4012, 4013, 4014]);
+export const DISCORD_SESSION_RESET_CLOSE_CODES = new Set([1000, 1001, 4007, 4009]);
+const DISCORD_RECONNECT_BASE_MS = 3_000;
+const DISCORD_RECONNECT_MAX_MS = 60_000;
+const DISCORD_HEARTBEAT_MIN_MS = 5_000;
+const DISCORD_HEARTBEAT_MAX_MS = 120_000;
+const DISCORD_HELLO_TIMEOUT_MS = 15_000;
+
+class DiscordFatalAuthError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'DiscordFatalAuthError';
+    this.status = status;
+  }
+}
 
 export interface DiscordGatewayPayload {
   readonly op: number;
@@ -23,6 +80,7 @@ export interface DiscordInboundMessage {
   readonly authorName: string;
   readonly content: string;
   readonly isBot: boolean;
+  readonly isSystem?: boolean | undefined;
 }
 
 /**
@@ -35,21 +93,28 @@ export interface DiscordInboundMessage {
  */
 export class DiscordGatewayClient {
   private ws: WebSocket | null = null;
+  private bootstrapAbort: AbortController | null = null;
   private stopped = false;
   private startGen = 0;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private initialHeartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+  private helloTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSeq: number | null = null;
   private sessionId: string | null = null;
   private resumeGatewayUrl: string | null = null;
+  private usedResumeUrl = false;
+  private attemptedResumeHandshake = false;
+  private currentConnectionEstablished = false;
   private awaitingAck = false;
   private fatalCloseCode: number | null = null;
+  private reconnectAttempts = 0;
 
   constructor(
     private readonly options: {
       readonly botToken: string;
       readonly intents?: number | undefined;
+      readonly helloTimeoutMs?: number | undefined;
       readonly fetchImpl?: typeof fetch | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly webSocketFactory?: ((url: string) => WebSocket) | undefined;
@@ -106,32 +171,68 @@ export class DiscordGatewayClient {
   }
 
   async resolveGatewayUrl(): Promise<string> {
+    const botToken = this.options.botToken.trim();
+    if (!botToken || isUnresolvedSecretValue(botToken)) {
+      throw new Error('Discord botToken is missing, malformed, or contains an unresolved secret reference');
+    }
     if (this.resumeGatewayUrl) return this.validateResolvedGatewayWsUrl(this.resumeGatewayUrl);
     const fetchImpl = this.options.fetchImpl ?? fetch;
     const gatewayApiUrl = 'https://discord.com/api/v10/gateway/bot';
-    const headers = { authorization: `Bot ${this.options.botToken}` };
-    const signal = AbortSignal.timeout(15_000);
-    let resp: Response;
-    if (fetchImpl === fetch) {
-      const dest = await resolveSafePublicDestination(gatewayApiUrl, this.options.dnsLookupFn, { requireHttps: true });
-      resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'GET', headers, signal });
-      if (resp.status >= 300 && resp.status < 400) {
-        await resp.body?.cancel().catch(() => {});
-        throw new Error(`Discord gateway/bot redirect rejected (HTTP ${resp.status})`);
+    const headers = { authorization: `Bot ${botToken}` };
+    try { this.bootstrapAbort?.abort(); } catch { /* ignore */ }
+    const ac = new AbortController();
+    this.bootstrapAbort = ac;
+    const timer = setTimeout(() => {
+      try { ac.abort(new Error('Discord gateway/bot timed out after 15000ms')); } catch { /* ignore */ }
+    }, 15_000);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    try {
+      let resp: Response;
+      if (fetchImpl === fetch) {
+        const dest = await resolveSafePublicDestination(gatewayApiUrl, this.options.dnsLookupFn, { requireHttps: true });
+        if (ac.signal.aborted) throw new Error('Discord gateway/bot aborted');
+        resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'GET', headers, signal: ac.signal });
+        if (resp.status >= 300 && resp.status < 400) {
+          await resp.body?.cancel().catch(() => {});
+          throw new Error(`Discord gateway/bot redirect rejected (HTTP ${resp.status})`);
+        }
+      } else {
+        resp = await fetchImpl(gatewayApiUrl, {
+          redirect: 'error',
+          headers,
+          signal: ac.signal,
+        });
       }
-    } else {
-      resp = await fetchImpl(gatewayApiUrl, {
-        redirect: 'error',
-        headers,
-        signal,
-      });
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        if (resp.status === 401 || resp.status === 403) {
+          throw new DiscordFatalAuthError(resp.status, `Discord gateway/bot auth failed: HTTP ${resp.status}`);
+        }
+        throw new Error(`Discord gateway/bot failed: HTTP ${resp.status}`);
+      }
+      const rawData = await readBoundedJsonWithAbort(resp, 64 * 1024, 'Discord gateway', ac.signal);
+      const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))
+        ? (rawData as { url?: unknown })
+        : {};
+      const wsUrl = await this.validateResolvedGatewayWsUrl(
+        typeof data.url === 'string' && data.url ? data.url : 'wss://gateway.discord.gg',
+      );
+      if (ac.signal.aborted) throw new Error('Discord gateway/bot aborted');
+      return wsUrl;
+    } finally {
+      clearTimeout(timer);
+      if (this.bootstrapAbort === ac) this.bootstrapAbort = null;
     }
-    if (!resp.ok) throw new Error(`Discord gateway/bot failed: HTTP ${resp.status}`);
-    const data = (await readBoundedJsonStrict(resp, 64 * 1024, 'Discord gateway')) as { url?: string };
-    return this.validateResolvedGatewayWsUrl(data.url || 'wss://gateway.discord.gg');
   }
 
   async start(): Promise<void> {
+    this.reconnectAttempts = 0;
+    return this.connectInternal();
+  }
+
+  private async connectInternal(): Promise<void> {
+    try { this.bootstrapAbort?.abort(); } catch { /* ignore */ }
+    this.bootstrapAbort = null;
     this.clearHeartbeat();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -144,20 +245,36 @@ export class DiscordGatewayClient {
     this.stopped = false;
     this.fatalCloseCode = null;
     const gen = ++this.startGen;
+    const attemptedResume = Boolean(this.resumeGatewayUrl);
+    this.usedResumeUrl = attemptedResume;
+    this.attemptedResumeHandshake = false;
+    this.currentConnectionEstablished = false;
     let url: string;
     try {
       url = await this.resolveGatewayUrl();
     } catch (err) {
+      if (this.stopped || gen !== this.startGen) return;
       this.resumeGatewayUrl = null;
+      this.usedResumeUrl = false;
       throw err;
     }
     if (this.stopped || gen !== this.startGen) return;
-    const ws = this.options.webSocketFactory ? this.options.webSocketFactory(url) : new WebSocket(url);
+    let ws: WebSocket;
+    try {
+      ws = this.options.webSocketFactory ? this.options.webSocketFactory(url) : new WebSocket(url);
+    } catch (err) {
+      if (attemptedResume) {
+        this.resumeGatewayUrl = null;
+        this.usedResumeUrl = false;
+      }
+      throw err;
+    }
     if (this.stopped || gen !== this.startGen) {
       try { ws.close(1000); } catch { /* ignore */ }
       return;
     }
     this.ws = ws;
+    this.startHelloTimeout(gen, ws);
 
     ws.addEventListener('message', (ev) => {
       if (this.ws !== ws) return;
@@ -168,10 +285,19 @@ export class DiscordGatewayClient {
 
     ws.addEventListener('close', (ev) => {
       if (this.ws !== ws) return;
+      this.clearHelloTimeout();
       this.clearHeartbeat();
       this.ws = null;
       const code = (ev as CloseEvent).code ?? 1000;
+      const failedResumeAttempt = (this.usedResumeUrl || this.attemptedResumeHandshake) && !this.currentConnectionEstablished;
+      if (DISCORD_SESSION_RESET_CLOSE_CODES.has(code) || failedResumeAttempt) {
+        this.clearSessionState();
+      }
+      this.usedResumeUrl = false;
+      this.attemptedResumeHandshake = false;
+      this.currentConnectionEstablished = false;
       if (DISCORD_FATAL_CLOSE_CODES.has(code)) {
+        this.clearSessionState();
         this.fatalCloseCode = code;
         this.stopped = true;
         this.options.onStateChange?.('fatal', `Discord fatal close code ${code}`);
@@ -186,30 +312,40 @@ export class DiscordGatewayClient {
    * Pure state-machine payload processor — directly testable without live sockets.
    */
   handleRawPayload(raw: string, send: (payload: DiscordGatewayPayload) => void): void {
-    let pkt: DiscordGatewayPayload;
+    let parsed: unknown;
     try {
-      pkt = JSON.parse(raw) as DiscordGatewayPayload;
+      parsed = JSON.parse(raw) as unknown;
     } catch {
       return;
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    const pkt = parsed as DiscordGatewayPayload;
     if (typeof pkt.s === 'number') this.lastSeq = pkt.s;
 
     // Op 10: Hello
     if (pkt.op === 10) {
-      const raw = Number((pkt.d as { heartbeat_interval?: number } | undefined)?.heartbeat_interval);
-      const intervalMs = Number.isFinite(raw) ? Math.max(5_000, raw) : 41_250;
+      this.clearHelloTimeout();
+      const helloData = (pkt.d && typeof pkt.d === 'object' && !Array.isArray(pkt.d))
+        ? (pkt.d as { heartbeat_interval?: number })
+        : undefined;
+      const rawInterval = Number(helloData?.heartbeat_interval);
+      const intervalMs = Number.isFinite(rawInterval)
+        ? Math.min(DISCORD_HEARTBEAT_MAX_MS, Math.max(DISCORD_HEARTBEAT_MIN_MS, Math.floor(rawInterval)))
+        : 41_250;
       this.startHeartbeat(intervalMs, send);
+      const botToken = this.options.botToken.trim();
       if (this.sessionId && this.lastSeq !== null) {
+        this.attemptedResumeHandshake = true;
         send({
           op: 6,
-          d: { token: this.options.botToken, session_id: this.sessionId, seq: this.lastSeq },
+          d: { token: botToken, session_id: this.sessionId, seq: this.lastSeq },
         });
       } else {
         // Default intents: GUILDS (1) | GUILD_MESSAGES (512) | DIRECT_MESSAGES (4096) | MESSAGE_CONTENT (32768)
         send({
           op: 2,
           d: {
-            token: this.options.botToken,
+            token: botToken,
             intents: this.options.intents ?? (1 | 512 | 4096 | 32768),
             properties: { os: process.platform, browser: 'goodvibes', device: 'goodvibes' },
           },
@@ -232,62 +368,111 @@ export class DiscordGatewayClient {
 
     // Op 7: Reconnect
     if (pkt.op === 7) {
-      try { this.ws?.close(4000); } catch { /* ignore */ }
+      this.clearHeartbeat();
+      this.forceReconnectSocket(4000, this.currentConnectionEstablished);
       return;
     }
 
     // Op 9: Invalid Session (d === true means resumable; false means drop session)
     if (pkt.op === 9) {
+      this.clearHeartbeat();
       if (pkt.d !== true) {
-        this.sessionId = null;
-        this.resumeGatewayUrl = null;
-        this.lastSeq = null;
+        this.clearSessionState();
       }
-      try { this.ws?.close(4000); } catch { /* ignore */ }
+      // If Invalid Session occurs during a Resume handshake (not yet established), never preserve stale session state.
+      this.forceReconnectSocket(4000, pkt.d === true && this.currentConnectionEstablished);
       return;
     }
 
     // Op 0: Dispatch
     if (pkt.op === 0) {
       if (pkt.t === 'READY') {
-        const d = (pkt.d as { session_id?: string; resume_gateway_url?: string } | undefined) ?? {};
-        if (d.session_id) this.sessionId = d.session_id;
-        if (d.resume_gateway_url) {
+        const d = (pkt.d && typeof pkt.d === 'object' && !Array.isArray(pkt.d))
+          ? (pkt.d as { session_id?: unknown; resume_gateway_url?: unknown })
+          : {};
+        if (typeof d.session_id === 'string' && d.session_id) this.sessionId = d.session_id;
+        if (typeof d.resume_gateway_url === 'string' && d.resume_gateway_url) {
           try { this.resumeGatewayUrl = this.formatGatewayWsUrl(d.resume_gateway_url); } catch { this.resumeGatewayUrl = null; }
         }
+        this.attemptedResumeHandshake = false;
+        this.currentConnectionEstablished = true;
+        this.reconnectAttempts = 0;
         this.options.onStateChange?.('ready');
       } else if (pkt.t === 'RESUMED') {
+        this.attemptedResumeHandshake = false;
+        this.currentConnectionEstablished = true;
+        this.reconnectAttempts = 0;
         this.options.onStateChange?.('resumed');
       } else if (pkt.t === 'MESSAGE_CREATE') {
-        const d = (pkt.d as {
-          id?: string;
-          channel_id?: string;
-          content?: string;
-          author?: { id?: string; username?: string; bot?: boolean };
-        } | undefined) ?? {};
-        if (d.id && d.channel_id && typeof d.content === 'string') {
+        const d = (pkt.d && typeof pkt.d === 'object' && !Array.isArray(pkt.d))
+          ? (pkt.d as {
+              id?: unknown;
+              channel_id?: unknown;
+              content?: unknown;
+              author?: { id?: unknown; username?: unknown; bot?: unknown; system?: unknown } | null;
+            })
+          : {};
+        const author = (d.author && typeof d.author === 'object' && !Array.isArray(d.author)) ? d.author : undefined;
+        const authorId = typeof author?.id === 'string' ? author.id.trim() : '';
+        if (
+          typeof d.id === 'string' && d.id
+          && typeof d.channel_id === 'string' && d.channel_id
+          && typeof d.content === 'string' && d.content.trim().length > 0
+          && authorId.length > 0
+        ) {
           this.options.onMessage({
             id: d.id,
             channelId: d.channel_id,
-            authorId: d.author?.id ?? 'unknown',
-            authorName: d.author?.username ?? 'discord-user',
+            authorId,
+            authorName: typeof author?.username === 'string' && author.username.trim() ? author.username : authorId,
             content: d.content,
-            isBot: Boolean(d.author?.bot),
+            isBot: Boolean(author?.bot),
+            isSystem: Boolean(author?.system),
           });
         }
       }
     }
   }
 
+  private startHelloTimeout(gen: number, wsRef: WebSocket): void {
+    this.clearHelloTimeout();
+    const rawTimeout = this.options.helloTimeoutMs ?? DISCORD_HELLO_TIMEOUT_MS;
+    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
+      ? Math.min(DISCORD_HEARTBEAT_MAX_MS, Math.max(50, Math.floor(rawTimeout)))
+      : DISCORD_HELLO_TIMEOUT_MS;
+    this.helloTimer = setTimeout(() => {
+      this.helloTimer = null;
+      if (this.stopped || gen !== this.startGen || this.ws !== wsRef) return;
+      this.forceReconnectSocket(4000, false);
+    }, timeoutMs);
+    (this.helloTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  private clearHelloTimeout(): void {
+    if (this.helloTimer) {
+      clearTimeout(this.helloTimer);
+      this.helloTimer = null;
+    }
+  }
+
   private startHeartbeat(intervalMs: number, send: (payload: DiscordGatewayPayload) => void): void {
     this.clearHeartbeat();
     this.awaitingAck = false;
-    const safeIntervalMs = Number.isFinite(intervalMs) ? Math.max(5_000, intervalMs) : 41_250;
+    const safeIntervalMs = Number.isFinite(intervalMs)
+      ? Math.min(DISCORD_HEARTBEAT_MAX_MS, Math.max(DISCORD_HEARTBEAT_MIN_MS, Math.floor(intervalMs)))
+      : 41_250;
+    const gen = this.startGen;
+    const wsRef = this.ws;
     const beat = (): void => {
+      if (this.stopped || gen !== this.startGen || this.ws !== wsRef || !this.ws) {
+        this.clearHeartbeat();
+        return;
+      }
       if (this.awaitingAck) {
-        // Missed Heartbeat ACK -> zombie connection; force reconnect and clear stale resume URL
+        // Missed Heartbeat ACK -> zombie connection; stop heartbeat timer, force reconnect and clear stale resume URL
+        this.clearHeartbeat();
         this.resumeGatewayUrl = null;
-        try { this.ws?.close(4000); } catch { /* ignore */ }
+        this.forceReconnectSocket(4000, this.currentConnectionEstablished);
         return;
       }
       this.awaitingAck = true;
@@ -297,11 +482,49 @@ export class DiscordGatewayClient {
     const firstDelay = Math.max(50, Math.floor(safeIntervalMs * Math.random()));
     this.initialHeartbeatTimer = setTimeout(() => {
       this.initialHeartbeatTimer = null;
+      if (this.stopped || gen !== this.startGen || this.ws !== wsRef || !this.ws) return;
       beat();
+      if (this.stopped || gen !== this.startGen || this.ws !== wsRef || !this.ws) return;
       this.heartbeatTimer = setInterval(beat, safeIntervalMs);
       (this.heartbeatTimer as unknown as { unref?: () => void }).unref?.();
     }, firstDelay);
     (this.initialHeartbeatTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  private clearSessionState(): void {
+    this.sessionId = null;
+    this.lastSeq = null;
+    this.resumeGatewayUrl = null;
+  }
+
+  private forceReconnectSocket(code = 4000, preserveSession = false): void {
+    this.clearHelloTimeout();
+    this.clearHeartbeat();
+    const sock = this.ws;
+    const failedResumeAttempt = (this.usedResumeUrl || this.attemptedResumeHandshake) && !this.currentConnectionEstablished;
+    if (!preserveSession && (DISCORD_SESSION_RESET_CLOSE_CODES.has(code) || failedResumeAttempt)) {
+      this.clearSessionState();
+    }
+    if (!sock) {
+      this.usedResumeUrl = false;
+      this.attemptedResumeHandshake = false;
+      this.currentConnectionEstablished = false;
+      if (!this.stopped) this.scheduleReconnect();
+      return;
+    }
+    // Detach immediately before calling sock.close(code) so half-open TCP drops cannot
+    // stall reconnect waiting for a WebSocket close handshake that never arrives.
+    this.ws = null;
+    this.usedResumeUrl = false;
+    this.attemptedResumeHandshake = false;
+    this.currentConnectionEstablished = false;
+    try {
+      if (sock.readyState !== 3) {
+        sock.close(code);
+      }
+    } catch { /* ignore */ }
+    this.options.onStateChange?.('disconnected', `forced close ${code}`);
+    if (!this.stopped) this.scheduleReconnect();
   }
 
   private clearHeartbeat(): void {
@@ -318,20 +541,35 @@ export class DiscordGatewayClient {
   private scheduleReconnect(): void {
     if (this.stopped || this.reconnectTimer) return;
     const gen = this.startGen;
+    const expDelay = Math.min(DISCORD_RECONNECT_MAX_MS, DISCORD_RECONNECT_BASE_MS * (2 ** Math.min(this.reconnectAttempts, 6)));
+    const delay = Math.max(50, Math.round(expDelay * (0.5 + Math.random() * 0.5)));
+    this.reconnectAttempts += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.stopped || gen !== this.startGen) return;
       const attemptGen = this.startGen + 1;
-      void this.start().catch(() => {
-        if (!this.stopped && this.startGen === attemptGen) this.scheduleReconnect();
+      void this.connectInternal().catch((err) => {
+        if (this.stopped || this.startGen !== attemptGen) return;
+        if (err instanceof DiscordFatalAuthError) {
+          this.clearSessionState();
+          this.fatalCloseCode = 4004;
+          this.stopped = true;
+          this.options.onStateChange?.('fatal', err.message);
+          return;
+        }
+        this.scheduleReconnect();
       });
-    }, 3_000);
+    }, delay);
     (this.reconnectTimer as unknown as { unref?: () => void }).unref?.();
   }
 
   stop(): void {
     this.stopped = true;
     this.startGen += 1;
+    this.reconnectAttempts = 0;
+    try { this.bootstrapAbort?.abort(); } catch { /* ignore */ }
+    this.bootstrapAbort = null;
+    this.clearHelloTimeout();
     this.clearHeartbeat();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -339,5 +577,9 @@ export class DiscordGatewayClient {
     }
     try { this.ws?.close(1000); } catch { /* ignore */ }
     this.ws = null;
+    this.clearSessionState();
+    this.usedResumeUrl = false;
+    this.attemptedResumeHandshake = false;
+    this.currentConnectionEstablished = false;
   }
 }

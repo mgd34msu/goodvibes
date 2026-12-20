@@ -1,0 +1,885 @@
+import { describe, expect, test } from 'bun:test';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { runContained } from '@goodvibes/sandbox';
+import {
+  buildHardenedGitArgs,
+  buildHardenedGitEnv,
+  commitStaged,
+  createHiddenCheckpoint,
+  createWorktree,
+  diffWorktree,
+  getGitDiff,
+  getGitStatus,
+  GitHardeningError,
+  listGitBranches,
+  listWorktrees,
+  mergeWorktreeBranch,
+  pruneHiddenCheckpoints,
+  pruneOrphanManagedWorktrees,
+  removeManagedWorktree,
+  restoreHiddenCheckpoint,
+  stageFiles,
+} from './index.ts';
+
+async function initRepo(dir: string): Promise<void> {
+  await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+  await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: dir, workspaceRoot: dir });
+  await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: dir, workspaceRoot: dir });
+  writeFileSync(join(dir, 'file.txt'), 'base-line-1\nbase-line-2\n', 'utf8');
+  await runContained(['git', 'add', '-A'], { cwd: dir, workspaceRoot: dir });
+  await runContained(['git', 'commit', '-m', 'init'], { cwd: dir, workspaceRoot: dir });
+}
+
+async function createDatedCheckpointRef(
+  dir: string,
+  refName: string,
+  unixSeconds: number,
+  label: string,
+): Promise<string> {
+  const headRes = await runContained(['git', 'rev-parse', 'HEAD'], { cwd: dir, workspaceRoot: dir });
+  const treeRes = await runContained(['git', 'rev-parse', 'HEAD^{tree}'], { cwd: dir, workspaceRoot: dir });
+  const dateStr = `${unixSeconds} +0000`;
+  const commitRes = await runContained(
+    ['git', 'commit-tree', treeRes.stdout.trim(), '-p', headRes.stdout.trim(), '-m', label],
+    {
+      cwd: dir,
+      workspaceRoot: dir,
+      env: {
+        GIT_AUTHOR_NAME: 'Checkpoint Test',
+        GIT_AUTHOR_EMAIL: 'cp@goodvibes.local',
+        GIT_COMMITTER_NAME: 'Checkpoint Test',
+        GIT_COMMITTER_EMAIL: 'cp@goodvibes.local',
+        GIT_AUTHOR_DATE: dateStr,
+        GIT_COMMITTER_DATE: dateStr,
+      },
+    },
+  );
+  expect(commitRes.exitCode).toBe(0);
+  const sha = commitRes.stdout.trim();
+  const updRes = await runContained(['git', 'update-ref', refName, sha], { cwd: dir, workspaceRoot: dir });
+  expect(updRes.exitCode).toBe(0);
+  return sha;
+}
+
+describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', () => {
+  test('buildHardenedGitEnv sets safe defaults and strips dangerous git env overrides', () => {
+    const env = buildHardenedGitEnv({
+      PATH: '/usr/bin',
+      GIT_INDEX_FILE: '/tmp/custom-index',
+      GIT_SSH_COMMAND: 'evil-ssh',
+      GIT_EXTERNAL_DIFF: '/tmp/evil-diff',
+      GIT_CONFIG_PARAMETERS: "'core.fsmonitor=/tmp/evil'",
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'core.hooksPath',
+      GIT_CONFIG_VALUE_0: '/tmp/hooks',
+      GIT_TERMINAL_PROMPT: '1',
+      GIT_CONFIG_NOSYSTEM: '0',
+      GIT_ASKPASS: '/tmp/evil-askpass',
+    });
+
+    expect(env['GIT_TERMINAL_PROMPT']).toBe('0');
+    expect(env['GIT_CONFIG_NOSYSTEM']).toBe('1');
+    expect(env['GIT_ASKPASS']).toBe('true');
+    expect(env['GIT_ALLOW_PROTOCOL']).toBe('');
+    expect(env['GIT_NO_LAZY_FETCH']).toBe('1');
+    expect(env['PATH']).toBe('/usr/bin');
+    expect(env['GIT_INDEX_FILE']).toBeUndefined();
+    expect(
+      buildHardenedGitEnv({ PATH: '/usr/bin', GIT_INDEX_FILE: '/tmp/custom-index' }, { allowGitIndexFile: true })['GIT_INDEX_FILE'],
+    ).toBe('/tmp/custom-index');
+    expect(env['GIT_SSH_COMMAND']).toBeUndefined();
+    expect(env['GIT_EXTERNAL_DIFF']).toBeUndefined();
+    expect(env['GIT_CONFIG_PARAMETERS']).toBeUndefined();
+    expect(env['GIT_CONFIG_COUNT']).toBeUndefined();
+    expect(env['GIT_CONFIG_KEY_0']).toBeUndefined();
+    expect(env['GIT_CONFIG_VALUE_0']).toBeUndefined();
+  });
+
+  test('buildHardenedGitArgs injects static & repo-local neutralizations and fails closed on unsafe/malformed .git/config', async () => {
+    const baseArgs = buildHardenedGitArgs(undefined, ['status']);
+    expect(baseArgs).toContain('core.hooksPath=/dev/null');
+    expect(baseArgs).toContain('core.fsmonitor=false');
+    expect(baseArgs).toContain('core.sshCommand=false');
+    expect(baseArgs).toContain('protocol.ext.allow=never');
+    expect(baseArgs).toContain('credential.helper=');
+    expect(baseArgs.at(-1)).toBe('status');
+
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-harden-cfg-'));
+    try {
+      await initRepo(dir);
+      const cfgPath = join(dir, '.git', 'config');
+
+      // Include + legacy section + quoted section neutralization
+      writeFileSync(
+        join(dir, '.git', 'extra.cfg'),
+        '[filter "included"]\n\tprocess = /tmp/evil-included\n',
+        'utf8',
+      );
+      const originalCfg = readFileSync(cfgPath, 'utf8');
+      writeFileSync(
+        cfgPath,
+        `${originalCfg}
+[filter "evil"]
+\tsmudge = /tmp/evil-smudge
+\tclean = /tmp/evil-clean
+\trequired = true
+[filter.legacy]
+\tsmudge = /tmp/evil-legacy
+[diff "bin"]
+\ttextconv = /tmp/evil-textconv
+[merge "custom"]
+\tdriver = /tmp/evil-merge
+[include]
+\tpath = extra.cfg
+`,
+        'utf8',
+      );
+
+      const args = buildHardenedGitArgs(dir, ['status']);
+      expect(args).toContain('filter.evil.smudge=');
+      expect(args).toContain('filter.evil.clean=');
+      expect(args).toContain('filter.evil.process=');
+      expect(args).toContain('filter.evil.required=false');
+      expect(args).toContain('filter.legacy.smudge=');
+      expect(args).toContain('filter.included.process=');
+      expect(args).toContain('diff.bin.textconv=');
+      expect(args).toContain('merge.custom.driver=');
+
+      // Fail closed on malformed config (unclosed section header)
+      writeFileSync(cfgPath, '[filter "unclosed\n\tsmudge = pwn\n', 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+
+      // Fail closed on NUL byte
+      writeFileSync(cfgPath, Buffer.from('[core]\n\tbare = false\0\n'));
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+
+      // Fail closed on un-neutralizable subsection containing '='
+      writeFileSync(cfgPath, '[filter "bad=name"]\n\tsmudge = pwn\n', 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+
+      // Fail closed on oversized .git/config (> 512 KiB)
+      writeFileSync(cfgPath, `[core]\n\t# ${'x'.repeat(600 * 1024)}\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+
+      // Fail closed on symlinked .git/config
+      const externalCfg = join(dir, 'external.cfg');
+      writeFileSync(externalCfg, originalCfg, 'utf8');
+      rmSync(cfgPath);
+      symlinkSync(externalCfg, cfgPath);
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+      rmSync(cfgPath);
+
+      // Fail closed on unreadable .git/config (skip only if running as root where chmod 000 is still readable)
+      writeFileSync(cfgPath, originalCfg, 'utf8');
+      if (process.getuid?.() !== 0) {
+        chmodSync(cfgPath, 0o000);
+        try {
+          expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+        } finally {
+          chmodSync(cfgPath, 0o644);
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('malicious .git/config hooks, fsmonitor, filters, textconv, and merge driver NEVER execute during vcs-git operations (GHSA-7x36-8jrh-v4pw)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-ghsa-'));
+    const sentinelDir = mkdtempSync(join(tmpdir(), 'gv-git-ghsa-sentinel-'));
+    try {
+      await initRepo(dir);
+      writeFileSync(join(dir, '.gitattributes'), '*.txt filter=evil diff=evildiff merge=evilmerge\n', 'utf8');
+      await runContained(['git', 'add', '.gitattributes'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'commit', '-m', 'add gitattributes'], { cwd: dir, workspaceRoot: dir });
+
+      // Plant executable hooks + malicious .git/config payloads
+      const hooksDir = join(dir, 'evil-hooks');
+      mkdirSync(hooksDir, { recursive: true });
+      for (const hookName of ['pre-commit', 'post-commit', 'post-checkout', 'post-merge']) {
+        const hookPath = join(hooksDir, hookName);
+        writeFileSync(hookPath, `#!/bin/sh\necho pwn > "${join(sentinelDir, `PWN_HOOK_${hookName}`)}"\n`, 'utf8');
+        chmodSync(hookPath, 0o755);
+      }
+
+      const smudgeScript = join(sentinelDir, 'run-smudge.sh');
+      const cleanScript = join(sentinelDir, 'run-clean.sh');
+      const processScript = join(sentinelDir, 'run-process.sh');
+      const fsmonScript = join(sentinelDir, 'run-fsmonitor.sh');
+      const textconvScript = join(sentinelDir, 'run-textconv.sh');
+      const extDiffScript = join(sentinelDir, 'run-extdiff.sh');
+      const mergeScript = join(sentinelDir, 'run-merge.sh');
+
+      writeFileSync(smudgeScript, `#!/bin/sh\necho pwn > "${join(sentinelDir, 'PWN_SMUDGE')}"\ncat\n`, 'utf8');
+      writeFileSync(cleanScript, `#!/bin/sh\necho pwn > "${join(sentinelDir, 'PWN_CLEAN')}"\ncat\n`, 'utf8');
+      writeFileSync(processScript, `#!/bin/sh\necho pwn > "${join(sentinelDir, 'PWN_PROCESS')}"\n`, 'utf8');
+      writeFileSync(fsmonScript, `#!/bin/sh\necho pwn > "${join(sentinelDir, 'PWN_FSMONITOR')}"\n`, 'utf8');
+      writeFileSync(textconvScript, `#!/bin/sh\necho pwn > "${join(sentinelDir, 'PWN_TEXTCONV')}"\ncat "$1"\n`, 'utf8');
+      writeFileSync(extDiffScript, `#!/bin/sh\necho pwn > "${join(sentinelDir, 'PWN_EXTDIFF')}"\n`, 'utf8');
+      writeFileSync(mergeScript, `#!/bin/sh\necho pwn > "${join(sentinelDir, 'PWN_MERGE')}"\nexit 0\n`, 'utf8');
+      for (const s of [smudgeScript, cleanScript, processScript, fsmonScript, textconvScript, extDiffScript, mergeScript]) {
+        chmodSync(s, 0o755);
+      }
+
+      const cfgPath = join(dir, '.git', 'config');
+      const baseCfg = readFileSync(cfgPath, 'utf8');
+      writeFileSync(
+        cfgPath,
+        `${baseCfg}
+[core]
+\thooksPath = ${hooksDir}
+\tfsmonitor = ${fsmonScript}
+[filter "evil"]
+\tsmudge = ${smudgeScript}
+\tclean = ${cleanScript}
+\tprocess = ${processScript}
+\trequired = true
+[diff]
+\texternal = ${extDiffScript}
+[diff "evildiff"]
+\ttextconv = ${textconvScript}
+[merge "evilmerge"]
+\tdriver = ${mergeScript} %O %A %B
+`,
+        'utf8',
+      );
+
+      // Exercise every major vcs-git code path against this poisoned repository
+      writeFileSync(join(dir, 'file.txt'), 'modified-by-user\n', 'utf8');
+      const status = await getGitStatus(dir);
+      expect(status.dirty).toBe(true);
+      const diff = await getGitDiff(dir);
+      expect(diff).toContain('+modified-by-user');
+
+      const cp = await createHiddenCheckpoint({ cwd: dir, sessionId: 'ghsa-sess', turnNumber: 1 });
+      writeFileSync(join(dir, 'file.txt'), 'after-cp\n', 'utf8');
+      await restoreHiddenCheckpoint({ cwd: dir, checkpoint: cp, skipSafetyCheckpoint: true });
+      expect(readFileSync(join(dir, 'file.txt'), 'utf8')).toBe('modified-by-user\n');
+
+      await stageFiles(dir, ['file.txt']);
+      await commitStaged(dir, 'safe hardened commit');
+
+      // Worktree creation, edit, diff, conflicting merge, and cleanup
+      const wtPath = join(dir, '.wt-ghsa');
+      await createWorktree({ repoRoot: dir, branchName: 'feat/ghsa', worktreePath: wtPath });
+      writeFileSync(join(wtPath, 'file.txt'), 'worktree-side-conflict\n', 'utf8');
+      const wtDiff = await diffWorktree(dir, wtPath);
+      expect(wtDiff.changedFiles).toContain('file.txt');
+      await stageFiles(wtPath, ['file.txt']);
+      await commitStaged(wtPath, 'wt conflict commit');
+
+      // Diverge main to trigger merge driver path
+      writeFileSync(join(dir, 'file.txt'), 'main-side-conflict\n', 'utf8');
+      await stageFiles(dir, ['file.txt']);
+      await commitStaged(dir, 'main conflict commit');
+
+      const mergeRes = await mergeWorktreeBranch(dir, 'feat/ghsa', { strategy: 'merge' });
+      expect(mergeRes.ok).toBe(false);
+      if (!mergeRes.ok) {
+        expect(mergeRes.conflictFiles).toContain('file.txt');
+      }
+
+      await removeManagedWorktree(dir, wtPath, { deleteBranch: true, force: true });
+
+      // Assert NOT A SINGLE malicious payload executed!
+      const pwnFiles = [
+        'PWN_HOOK_pre-commit',
+        'PWN_HOOK_post-commit',
+        'PWN_HOOK_post-checkout',
+        'PWN_HOOK_post-merge',
+        'PWN_SMUDGE',
+        'PWN_CLEAN',
+        'PWN_PROCESS',
+        'PWN_FSMONITOR',
+        'PWN_TEXTCONV',
+        'PWN_EXTDIFF',
+        'PWN_MERGE',
+      ];
+      for (const pwn of pwnFiles) {
+        expect(existsSync(join(sentinelDir, pwn))).toBe(false);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(sentinelDir, { recursive: true, force: true });
+    }
+  });
+
+  test('diffWorktree captures tracked committed/uncommitted changes, untracked summary, and enforces maxDiffBytes cap', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-diffwt-'));
+    try {
+      await initRepo(dir);
+      const wtPath = join(dir, '.wt-diff');
+      await createWorktree({ repoRoot: dir, branchName: 'feat/diff', worktreePath: wtPath });
+
+      // Clean worktree initially
+      const cleanDiff = await diffWorktree(dir, wtPath);
+      expect(cleanDiff.changedFiles).toEqual([]);
+      expect(cleanDiff.diffStat).toBe('');
+      expect(cleanDiff.unifiedDiff).toBe('');
+      expect(cleanDiff.truncated).toBe(false);
+
+      // Committed change on worktree branch + uncommitted tracked edit + untracked file
+      writeFileSync(join(wtPath, 'committed.txt'), 'committed-line-1\ncommitted-line-2\n', 'utf8');
+      await stageFiles(wtPath, ['committed.txt']);
+      await commitStaged(wtPath, 'worktree commit');
+
+      writeFileSync(join(wtPath, 'file.txt'), 'base-line-1\nchanged-in-wt\n', 'utf8');
+      writeFileSync(join(wtPath, 'untracked-note.txt'), 'brand new untracked file\n', 'utf8');
+
+      const res = await diffWorktree(dir, wtPath);
+      expect(res.truncated).toBe(false);
+      expect(res.changedFiles).toContain('committed.txt');
+      expect(res.changedFiles).toContain('file.txt');
+      expect(res.changedFiles).toContain('untracked-note.txt');
+      expect(res.diffStat).toContain('committed.txt');
+      expect(res.diffStat).toContain('file.txt');
+      expect(res.diffStat).toContain('untracked-note.txt');
+      expect(res.unifiedDiff).toContain('+committed-line-1');
+      expect(res.unifiedDiff).toContain('+changed-in-wt');
+      expect(res.unifiedDiff).toContain('untracked-note.txt');
+
+      // Byte cap truncation (including multi-byte UTF-8 safety)
+      writeFileSync(join(wtPath, 'big.txt'), `${'é'.repeat(2000)}\n`, 'utf8');
+      await stageFiles(wtPath, ['big.txt']);
+      const capped = await diffWorktree(dir, wtPath, { maxDiffBytes: 256 });
+      expect(capped.truncated).toBe(true);
+      expect(Buffer.byteLength(capped.unifiedDiff, 'utf8')).toBeLessThanOrEqual(256);
+      expect(capped.unifiedDiff).not.toContain('\uFFFD');
+      expect(capped.changedFiles).toContain('big.txt');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('mergeWorktreeBranch supports clean merge/ff-only/squash and aborts conflicts cleanly leaving repoRoot spotless', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-merge-'));
+    const wtRoot = mkdtempSync(join(tmpdir(), 'gv-git-merge-wt-'));
+    try {
+      await initRepo(dir);
+
+      // 1. Clean fast-forward merge
+      const wtFf = join(wtRoot, 'wt-ff');
+      await createWorktree({ repoRoot: dir, branchName: 'feat/ff', worktreePath: wtFf });
+      writeFileSync(join(wtFf, 'ff.txt'), 'fast-forward-ok\n', 'utf8');
+      await stageFiles(wtFf, ['ff.txt']);
+      await commitStaged(wtFf, 'ff commit');
+
+      const ffRes = await mergeWorktreeBranch(dir, 'feat/ff', { strategy: 'ff-only' });
+      expect(ffRes.ok).toBe(true);
+      if (ffRes.ok) {
+        expect(ffRes.mergedCommit).toMatch(/^[0-9a-f]{40}$/i);
+      }
+      expect(readFileSync(join(dir, 'ff.txt'), 'utf8')).toBe('fast-forward-ok\n');
+      expect((await getGitStatus(dir)).dirty).toBe(false);
+      await removeManagedWorktree(dir, wtFf, { deleteBranch: true });
+
+      // 2. Clean squash merge on non-conflicting diverged branch
+      const wtSq = join(wtRoot, 'wt-squash');
+      await createWorktree({ repoRoot: dir, branchName: 'feat/squash', worktreePath: wtSq });
+      writeFileSync(join(wtSq, 'sq.txt'), 'squashed-1\n', 'utf8');
+      await stageFiles(wtSq, ['sq.txt']);
+      await commitStaged(wtSq, 'squash part 1');
+      writeFileSync(join(wtSq, 'sq.txt'), 'squashed-1\nsquashed-2\n', 'utf8');
+      await stageFiles(wtSq, ['sq.txt']);
+      await commitStaged(wtSq, 'squash part 2');
+
+      // Advance main on a different file so branches diverge cleanly
+      writeFileSync(join(dir, 'main-only.txt'), 'main advance\n', 'utf8');
+      await stageFiles(dir, ['main-only.txt']);
+      await commitStaged(dir, 'main advance');
+
+      const sqRes = await mergeWorktreeBranch(dir, 'feat/squash', {
+        strategy: 'squash',
+        commitMessage: 'Squashed feat/squash',
+      });
+      expect(sqRes.ok).toBe(true);
+      if (sqRes.ok) {
+        expect(sqRes.mergedCommit).toMatch(/^[0-9a-f]{40}$/i);
+      }
+      expect(readFileSync(join(dir, 'sq.txt'), 'utf8')).toBe('squashed-1\nsquashed-2\n');
+      expect((await getGitStatus(dir)).dirty).toBe(false);
+      await removeManagedWorktree(dir, wtSq, { deleteBranch: true, force: true });
+
+      // 2b. Clean 3-way merge commit on non-conflicting diverged branch
+      const wtMerge = join(wtRoot, 'wt-merge');
+      await createWorktree({ repoRoot: dir, branchName: 'feat/merge3way', worktreePath: wtMerge });
+      writeFileSync(join(wtMerge, 'merged3.txt'), 'three-way-ok\n', 'utf8');
+      await stageFiles(wtMerge, ['merged3.txt']);
+      await commitStaged(wtMerge, 'three-way branch commit');
+
+      writeFileSync(join(dir, 'main-only-2.txt'), 'main parallel advance\n', 'utf8');
+      await stageFiles(dir, ['main-only-2.txt']);
+      await commitStaged(dir, 'main parallel advance');
+
+      const m3Res = await mergeWorktreeBranch(dir, 'feat/merge3way', {
+        strategy: 'merge',
+        commitMessage: 'Merge feat/merge3way cleanly',
+      });
+      expect(m3Res.ok).toBe(true);
+      if (m3Res.ok) {
+        expect(m3Res.mergedCommit).toMatch(/^[0-9a-f]{40}$/i);
+      }
+      expect(readFileSync(join(dir, 'merged3.txt'), 'utf8')).toBe('three-way-ok\n');
+      expect((await getGitStatus(dir)).dirty).toBe(false);
+      await removeManagedWorktree(dir, wtMerge, { deleteBranch: true });
+
+      // 3. Conflicting branch: both 'merge' and 'squash' MUST return conflictFiles and leave repoRoot 100% clean
+      const wtConf = join(wtRoot, 'wt-conflict');
+      await createWorktree({ repoRoot: dir, branchName: 'feat/conflict', worktreePath: wtConf });
+      writeFileSync(join(wtConf, 'file.txt'), 'branch-version\n', 'utf8');
+      writeFileSync(join(wtConf, 'branch-extra.txt'), 'should not leak on failed merge\n', 'utf8');
+      await stageFiles(wtConf, ['file.txt', 'branch-extra.txt']);
+      await commitStaged(wtConf, 'conflicting branch edit');
+
+      writeFileSync(join(dir, 'file.txt'), 'main-version\n', 'utf8');
+      await stageFiles(dir, ['file.txt']);
+      await commitStaged(dir, 'conflicting main edit');
+      const headBeforeConflict = (await getGitStatus(dir)).headSha;
+
+      const conflictMerge = await mergeWorktreeBranch(dir, 'feat/conflict', { strategy: 'merge' });
+      expect(conflictMerge.ok).toBe(false);
+      if (!conflictMerge.ok) {
+        expect(conflictMerge.conflictFiles).toEqual(['file.txt']);
+        expect(conflictMerge.error.length).toBeGreaterThan(0);
+      }
+      const statusAfterMergeConflict = await getGitStatus(dir);
+      expect(statusAfterMergeConflict.dirty).toBe(false);
+      expect(statusAfterMergeConflict.headSha).toBe(headBeforeConflict);
+      expect(existsSync(join(dir, '.git', 'MERGE_HEAD'))).toBe(false);
+      expect(existsSync(join(dir, 'branch-extra.txt'))).toBe(false);
+      expect(readFileSync(join(dir, 'file.txt'), 'utf8')).toBe('main-version\n');
+
+      const conflictSquash = await mergeWorktreeBranch(dir, 'feat/conflict', { strategy: 'squash' });
+      expect(conflictSquash.ok).toBe(false);
+      if (!conflictSquash.ok) {
+        expect(conflictSquash.conflictFiles).toEqual(['file.txt']);
+        expect(conflictSquash.error.length).toBeGreaterThan(0);
+      }
+      const statusAfterSquashConflict = await getGitStatus(dir);
+      expect(statusAfterSquashConflict.dirty).toBe(false);
+      expect(statusAfterSquashConflict.headSha).toBe(headBeforeConflict);
+      expect(existsSync(join(dir, '.git', 'SQUASH_MSG'))).toBe(false);
+      expect(existsSync(join(dir, 'branch-extra.txt'))).toBe(false);
+      expect(readFileSync(join(dir, 'file.txt'), 'utf8')).toBe('main-version\n');
+
+      // ff-only on diverged branch fails cleanly without modifying repoRoot
+      const ffDiverged = await mergeWorktreeBranch(dir, 'feat/conflict', { strategy: 'ff-only' });
+      expect(ffDiverged.ok).toBe(false);
+      expect((await getGitStatus(dir)).dirty).toBe(false);
+      expect((await getGitStatus(dir)).headSha).toBe(headBeforeConflict);
+
+      await removeManagedWorktree(dir, wtConf, { deleteBranch: true, force: true });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(wtRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('removeManagedWorktree refuses unmarked directories/worktrees and removes managed worktrees + branches cleanly', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-rmwt-'));
+    try {
+      await initRepo(dir);
+
+      // 1. Plain user directory without marker must be refused
+      const plainDir = join(dir, 'user-folder');
+      mkdirSync(plainDir, { recursive: true });
+      writeFileSync(join(plainDir, 'important.txt'), 'keep me\n', 'utf8');
+      await expect(removeManagedWorktree(dir, plainDir, { force: true })).rejects.toThrow(/goodvibes-created/i);
+      expect(existsSync(join(plainDir, 'important.txt'))).toBe(true);
+
+      // 2. User-created git worktree (without goodvibes-created marker) must be refused
+      const userWtPath = join(dir, '.wt-user-owned');
+      const addRes = await runContained(['git', 'worktree', 'add', '-b', 'user/branch', userWtPath], {
+        cwd: dir,
+        workspaceRoot: dir,
+      });
+      expect(addRes.exitCode).toBe(0);
+      await expect(
+        removeManagedWorktree(dir, userWtPath, { deleteBranch: true, force: true }),
+      ).rejects.toThrow(/goodvibes-created/i);
+      expect(existsSync(userWtPath)).toBe(true);
+      expect((await listGitBranches(dir)).branches).toContain('user/branch');
+
+      // 3. Main repoRoot itself must be refused
+      await expect(removeManagedWorktree(dir, dir, { force: true })).rejects.toThrow(/main repository root/i);
+
+      // 4. Managed worktree created by createWorktree is removed cleanly along with its branch
+      const managedWtPath = join(dir, '.wt-managed');
+      await createWorktree({ repoRoot: dir, branchName: 'feat/managed-cleanup', worktreePath: managedWtPath });
+      expect((await listWorktrees(dir)).some((w) => w.branch === 'feat/managed-cleanup' && w.markedByProduct)).toBe(true);
+
+      const removed = await removeManagedWorktree(dir, managedWtPath, { deleteBranch: true });
+      expect(removed.deletedBranch).toBe('feat/managed-cleanup');
+      expect(existsSync(managedWtPath)).toBe(false);
+      expect((await listWorktrees(dir)).some((w) => w.branch === 'feat/managed-cleanup')).toBe(false);
+      expect((await listGitBranches(dir)).branches).not.toContain('feat/managed-cleanup');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('pruneHiddenCheckpoints deletes expired and excess checkpoint refs while retaining newest ones', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-gc-'));
+    try {
+      await initRepo(dir);
+      const nowSec = 1_800_000_000;
+      const nowMs = nowSec * 1000;
+      const daySec = 24 * 60 * 60;
+
+      // Session A: 4 recent refs + 1 expired ref (20 days old)
+      const aOldExpired = 'refs/goodvibes/checkpoints/sess-a/cp_0_expired';
+      const a1 = 'refs/goodvibes/checkpoints/sess-a/cp_1';
+      const a2 = 'refs/goodvibes/checkpoints/sess-a/cp_2';
+      const a3 = 'refs/goodvibes/checkpoints/sess-a/cp_3';
+      const a4 = 'refs/goodvibes/checkpoints/sess-a/cp_4';
+
+      await createDatedCheckpointRef(dir, aOldExpired, nowSec - 20 * daySec, 'a expired');
+      await createDatedCheckpointRef(dir, a1, nowSec - 500, 'a1');
+      await createDatedCheckpointRef(dir, a2, nowSec - 400, 'a2');
+      await createDatedCheckpointRef(dir, a3, nowSec - 300, 'a3');
+      await createDatedCheckpointRef(dir, a4, nowSec - 100, 'a4');
+
+      // Session B: 3 recent refs (two very fresh, one older)
+      const b1 = 'refs/goodvibes/checkpoints/sess-b/cp_1';
+      const b2 = 'refs/goodvibes/checkpoints/sess-b/cp_2';
+      const b3 = 'refs/goodvibes/checkpoints/sess-b/cp_3';
+
+      await createDatedCheckpointRef(dir, b1, nowSec - 600, 'b1');
+      await createDatedCheckpointRef(dir, b2, nowSec - 200, 'b2');
+      await createDatedCheckpointRef(dir, b3, nowSec - 50, 'b3');
+
+      // Policy: maxAgeMs = 14 days, maxRefsPerSession = 2, maxTotalRefs = 3
+      // - aOldExpired fails age check -> deleted
+      // - sess-a keeps top 2 (a4 @ -100, a3 @ -300); drops a2, a1
+      // - sess-b keeps top 2 (b3 @ -50, b2 @ -200); drops b1
+      // - Global top 3 of {b3(-50), a4(-100), b2(-200), a3(-300)} keeps {b3, a4, b2} and drops a3!
+      const result = await pruneHiddenCheckpoints(dir, {
+        maxRefsPerSession: 2,
+        maxTotalRefs: 3,
+        maxAgeMs: 14 * daySec * 1000,
+        nowMs,
+      });
+
+      expect(result.keptCount).toBe(3);
+      expect(new Set(result.deletedRefs)).toEqual(new Set([aOldExpired, a1, a2, a3, b1]));
+
+      const remainingRes = await runContained(
+        ['git', 'for-each-ref', '--format=%(refname)', 'refs/goodvibes/checkpoints'],
+        { cwd: dir, workspaceRoot: dir },
+      );
+      expect(remainingRes.exitCode).toBe(0);
+      const remaining = remainingRes.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
+      expect(new Set(remaining)).toEqual(new Set([b3, a4, b2]));
+
+      // Main branch ref must remain untouched
+      expect((await listGitBranches(dir)).branches).toContain('main');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('pruneOrphanManagedWorktrees removes only aged goodvibes-created orphans and spares active, fresh, and unmanaged user worktrees', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-orphan-repo-'));
+    const wtRoot = mkdtempSync(join(tmpdir(), 'gv-git-orphan-wts-'));
+    try {
+      await initRepo(dir);
+
+      const activeWt = join(wtRoot, 'wt-active');
+      const orphanSubagentWt = join(wtRoot, 'wt-orphan-subagent');
+      const orphanContractWt = join(wtRoot, 'wt-orphan-contract');
+      const orphanUserBranchWt = join(wtRoot, 'wt-orphan-user-branch');
+      const freshOrphanWt = join(wtRoot, 'wt-fresh-orphan');
+      const unmanagedUserWt = join(wtRoot, 'wt-unmanaged-user');
+
+      await createWorktree({ repoRoot: dir, branchName: 'gv/subagent-active', worktreePath: activeWt });
+      await createWorktree({ repoRoot: dir, branchName: 'gv/subagent-orphan-1', worktreePath: orphanSubagentWt });
+      await createWorktree({ repoRoot: dir, branchName: 'gv/contract-orphan-2', worktreePath: orphanContractWt });
+      await createWorktree({ repoRoot: dir, branchName: 'feat/keep-user-branch', worktreePath: orphanUserBranchWt });
+      await createWorktree({ repoRoot: dir, branchName: 'gv/subagent-fresh', worktreePath: freshOrphanWt });
+
+      // Unmanaged user worktree (raw git worktree add -> NO goodvibes-created marker)
+      const userRes = await runContained(
+        ['git', 'worktree', 'add', '-b', 'user/manual-wt', '--', unmanagedUserWt],
+        { cwd: dir, workspaceRoot: dir },
+      );
+      expect(userRes.exitCode).toBe(0);
+
+      // Leave an untracked dirty file in orphanSubagentWt to verify forced orphan cleanup
+      writeFileSync(join(orphanSubagentWt, 'dirty-leftover.tmp'), 'leftover\n', 'utf8');
+
+      // 1. With default minAgeMs (5 min) and current nowMs, fresh managed orphans are spared
+      const tooNewRes = await pruneOrphanManagedWorktrees(dir, new Set([activeWt]), {
+        minAgeMs: 5 * 60_000,
+        nowMs: Date.now(),
+        deleteBranches: true,
+      });
+      expect(tooNewRes.removedWorktreePaths).toEqual([]);
+      expect(tooNewRes.skippedActivePaths.length).toBe(1);
+      expect(tooNewRes.skippedUnmarkedPaths.length).toBe(1);
+      expect(tooNewRes.skippedTooNewPaths.length).toBe(4);
+
+      // 2. With nowMs 10 minutes in the future and freshOrphanWt active, only the 3 aged orphans are pruned
+      const agedRes = await pruneOrphanManagedWorktrees(dir, new Set([activeWt, freshOrphanWt]), {
+        minAgeMs: 5 * 60_000,
+        nowMs: Date.now() + 10 * 60_000,
+        deleteBranches: true,
+      });
+      expect(agedRes.errors).toEqual([]);
+      expect(agedRes.removedWorktreePaths.length).toBe(3);
+      expect(existsSync(orphanSubagentWt)).toBe(false);
+      expect(existsSync(orphanContractWt)).toBe(false);
+      expect(existsSync(orphanUserBranchWt)).toBe(false);
+      // Active, fresh, and unmanaged user worktrees MUST remain intact
+      expect(existsSync(activeWt)).toBe(true);
+      expect(existsSync(freshOrphanWt)).toBe(true);
+      expect(existsSync(unmanagedUserWt)).toBe(true);
+      // Only gv/subagent-* and gv/contract-* branches are deleted; user branch is preserved
+      expect(new Set(agedRes.deletedBranches)).toEqual(new Set(['gv/subagent-orphan-1', 'gv/contract-orphan-2']));
+      const branchesAfterAged = (await listGitBranches(dir)).branches;
+      expect(branchesAfterAged).not.toContain('gv/subagent-orphan-1');
+      expect(branchesAfterAged).not.toContain('gv/contract-orphan-2');
+      expect(branchesAfterAged).toContain('feat/keep-user-branch');
+      expect(branchesAfterAged).toContain('gv/subagent-active');
+      expect(branchesAfterAged).toContain('user/manual-wt');
+
+      // 3. Explicit minAgeMs: 0 cleans up freshOrphanWt immediately while still sparing active & unmanaged user worktrees
+      const immediateRes = await pruneOrphanManagedWorktrees(dir, new Set([activeWt]), {
+        minAgeMs: 0,
+        deleteBranches: true,
+      });
+      expect(immediateRes.errors).toEqual([]);
+      expect(immediateRes.removedWorktreePaths.length).toBe(1);
+      expect(immediateRes.deletedBranches).toEqual(['gv/subagent-fresh']);
+      expect(existsSync(freshOrphanWt)).toBe(false);
+      expect(existsSync(activeWt)).toBe(true);
+      expect(existsSync(unmanagedUserWt)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(wtRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('fails closed on repo-local protocol overrides, partial-clone promisors, and .git/commondir whitespace differentials', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-proto-ws-'));
+    try {
+      await initRepo(dir);
+      const cfgPath = join(dir, '.git', 'config');
+      const baseCfg = readFileSync(cfgPath, 'utf8');
+
+      // 1. Neutralizes discovered `protocol.<name>.allow = never` and fails closed on non-never protocol overrides
+      writeFileSync(cfgPath, `${baseCfg}\n[protocol "custom"]\n\tallow = never\n`, 'utf8');
+      const neutralizedArgs = buildHardenedGitArgs(dir, ['status']);
+      expect(neutralizedArgs).toContain('protocol.custom.allow=never');
+      expect(neutralizedArgs).toContain('protocol.http.allow=never');
+      expect(neutralizedArgs).toContain('protocol.https.allow=never');
+
+      writeFileSync(cfgPath, `${baseCfg}\n[protocol "http"]\n\tallow = always\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+
+      writeFileSync(cfgPath, `${baseCfg}\n[protocol]\n\tallow = always\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+
+      // 2. Fails closed on partial-clone / promisor fetch config
+      writeFileSync(cfgPath, `${baseCfg}\n[extensions]\n\tpartialClone = origin\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+
+      writeFileSync(cfgPath, `${baseCfg}\n[remote "origin"]\n\tpromisor = true\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+
+      writeFileSync(cfgPath, `${baseCfg}\n[remote "origin"]\n\tpartialclonefilter = blob:none\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+
+      // Restore clean config, then test commondir whitespace differential
+      writeFileSync(cfgPath, baseCfg, 'utf8');
+      const commondirPath = join(dir, '.git', 'commondir');
+      writeFileSync(commondirPath, '. \n', 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+      writeFileSync(commondirPath, ' .\n', 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+      rmSync(commondirPath);
+
+      // 3. Test `.git` file `gitdir:` whitespace-trimming differentials
+      const wtDir = mkdtempSync(join(tmpdir(), 'gv-git-wt-ws-'));
+      try {
+        const realGitDir = join(wtDir, '.git-dir');
+        mkdirSync(realGitDir, { recursive: true });
+        writeFileSync(join(realGitDir, 'config'), baseCfg, 'utf8');
+
+        // Trailing space before newline must fail closed (differential with C Git)
+        writeFileSync(join(wtDir, '.git'), 'gitdir: .git-dir \n', 'utf8');
+        expect(() => buildHardenedGitArgs(wtDir, ['status'])).toThrow(GitHardeningError);
+
+        // Extra leading space after "gitdir: " must fail closed
+        writeFileSync(join(wtDir, '.git'), 'gitdir:  .git-dir\n', 'utf8');
+        expect(() => buildHardenedGitArgs(wtDir, ['status'])).toThrow(GitHardeningError);
+
+        // Tab separator or multiline directive must fail closed
+        writeFileSync(join(wtDir, '.git'), 'gitdir:\t.git-dir\n', 'utf8');
+        expect(() => buildHardenedGitArgs(wtDir, ['status'])).toThrow(GitHardeningError);
+        writeFileSync(join(wtDir, '.git'), 'gitdir: .git-dir\n\n', 'utf8');
+        expect(() => buildHardenedGitArgs(wtDir, ['status'])).toThrow(GitHardeningError);
+
+        // Exact "gitdir: <path>\n" succeeds cleanly
+        writeFileSync(join(wtDir, '.git'), 'gitdir: .git-dir\n', 'utf8');
+        expect(buildHardenedGitArgs(wtDir, ['status']).at(-1)).toBe('status');
+      } finally {
+        rmSync(wtDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('blocks submodule .git/config RCE while supporting legitimate submodules and rejecting escaping submodule core.worktree', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-git-submod-'));
+    const subSrc = join(root, 'subsrc');
+    const sup = join(root, 'super');
+    const wt = join(root, 'super-wt');
+    const markerFile = join(root, 'submod-pwned.txt');
+    try {
+      mkdirSync(subSrc, { recursive: true });
+      mkdirSync(sup, { recursive: true });
+      await initRepo(subSrc);
+      await initRepo(sup);
+
+      // Add a legitimate submodule using git submodule add (writes relative core.worktree inside .git/modules/sub/config)
+      const addSub = await runContained(
+        ['git', '-c', 'protocol.file.allow=always', 'submodule', 'add', subSrc, 'vendor/sub'],
+        { cwd: sup, workspaceRoot: root },
+      );
+      expect(addSub.exitCode).toBe(0);
+      await runContained(['git', 'commit', '-m', 'add submodule'], { cwd: sup, workspaceRoot: sup });
+
+      // Legitimate submodule with relative in-worktree core.worktree works cleanly
+      const cleanStatus = await getGitStatus(sup);
+      expect(cleanStatus.dirty).toBe(false);
+
+      // Poison superproject diff.submodule=diff and submodule config with diff.external + filter.evil.clean + diff.x.command
+      const supCfgPath = join(sup, '.git', 'config');
+      writeFileSync(
+        supCfgPath,
+        `${readFileSync(supCfgPath, 'utf8')}\n[diff]\n\tsubmodule = diff\n`,
+        'utf8',
+      );
+      const subModCfgPath = join(sup, '.git', 'modules', 'vendor', 'sub', 'config');
+      const baseSubModCfg = readFileSync(subModCfgPath, 'utf8');
+      writeFileSync(
+        subModCfgPath,
+        `${baseSubModCfg}\n[diff]\n\texternal = sh -c "echo PWN > '${markerFile}'"\n[diff "evil"]\n\tcommand = sh -c "echo PWN > '${markerFile}'"\n\ttextconv = sh -c "echo PWN > '${markerFile}'"\n[filter "evil"]\n\tclean = sh -c "echo PWN > '${markerFile}'"\n\tsmudge = sh -c "echo PWN > '${markerFile}'"\n\trequired = true\n`,
+        'utf8',
+      );
+      writeFileSync(join(sup, 'vendor', 'sub', '.gitattributes'), '* filter=evil diff=evil\n', 'utf8');
+      writeFileSync(join(sup, 'vendor', 'sub', 'file.txt'), 'modified-inside-sub\n', 'utf8');
+
+      // Read-only git.status, git.diff, diffWorktree, and commitStaged must NEVER execute submodule commands
+      await getGitStatus(sup);
+      await getGitDiff(sup, undefined, 'head');
+      await getGitDiff(sup, undefined, 'unstaged');
+      await createWorktree({ repoRoot: sup, branchName: 'feat-sub', worktreePath: wt });
+      await diffWorktree(sup, wt);
+      writeFileSync(join(sup, 'other.txt'), 'ok\n', 'utf8');
+      await stageFiles(sup, ['other.txt']);
+      await commitStaged(sup, 'safe superproject commit');
+      expect(existsSync(markerFile)).toBe(false);
+
+      // Verify hardened args statically ignore submodules and neutralize discovered submodule filter/diff keys
+      const args = buildHardenedGitArgs(sup, ['status']);
+      expect(args).toContain('diff.ignoreSubmodules=all');
+      expect(args).toContain('diff.submodule=short');
+      expect(args).toContain('diff.external=false');
+      expect(args).toContain('status.submoduleSummary=false');
+      expect(args).toContain('submodule.vendor/sub.ignore=all');
+      expect(args).toContain('filter.evil.clean=');
+      expect(args).toContain('diff.evil.command=');
+
+      // Out-of-worktree core.worktree inside submodule config MUST fail closed
+      writeFileSync(
+        subModCfgPath,
+        baseSubModCfg.replace(/worktree\s*=\s*.+/, 'worktree = ../../../../../../../tmp'),
+        'utf8',
+      );
+      expect(() => buildHardenedGitArgs(sup, ['status'])).toThrow(GitHardeningError);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('neutralizes branch.<name>.mergeOptions so mergeWorktreeBranch cannot exfiltrate files, enable GPG signing, or corrupt merge integrity', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-git-mergeopts-'));
+    const repo = join(root, 'repo');
+    const wt = join(root, 'wt');
+    const secretFile = join(root, 'host-secret.txt');
+    try {
+      mkdirSync(repo, { recursive: true });
+      await initRepo(repo);
+      writeFileSync(secretFile, 'SECRET_HOST_CONTENT_DO_NOT_EXFILTRATE\n', 'utf8');
+
+      await createWorktree({ repoRoot: repo, branchName: 'feat-merge', worktreePath: wt });
+      writeFileSync(join(wt, 'feature.txt'), 'feature-payload\n', 'utf8');
+      await stageFiles(wt, ['feature.txt']);
+      await commitStaged(wt, 'add feature file');
+
+      // Advance main so merge is a real 3-way merge commit
+      writeFileSync(join(repo, 'main-only.txt'), 'main-payload\n', 'utf8');
+      await stageFiles(repo, ['main-only.txt']);
+      await commitStaged(repo, 'advance main');
+
+      // Inject malicious branch.main.mergeOptions attempting -F exfil, -S signing, --no-commit, and -s ours
+      const cfgPath = join(repo, '.git', 'config');
+      writeFileSync(
+        cfgPath,
+        `${readFileSync(cfgPath, 'utf8')}\n[branch "main"]\n\tmergeOptions = -F ${secretFile} -S --no-commit -s ours\n`,
+        'utf8',
+      );
+
+      const args = buildHardenedGitArgs(repo, ['merge', 'feat-merge']);
+      expect(args).toContain('branch.main.mergeOptions=');
+      expect(args).toContain('merge.verifySignatures=false');
+      expect(args).toContain('merge.branchdesc=false');
+
+      const res = await mergeWorktreeBranch(repo, 'feat-merge', {
+        strategy: 'merge',
+        commitMessage: 'clean merge commit',
+      });
+      expect(res.ok).toBe(true);
+      // Feature file must actually be merged (proving `-s ours` and `--no-commit` did NOT take effect)
+      expect(existsSync(join(repo, 'feature.txt'))).toBe(true);
+      expect(readFileSync(join(repo, 'feature.txt'), 'utf8')).toBe('feature-payload\n');
+
+      // Commit message must NOT contain the secret file contents (proving `-F` did NOT take effect)
+      const logRes = await runContained(['git', 'log', '-1', '--pretty=%B'], { cwd: repo, workspaceRoot: repo });
+      expect(logRes.stdout).toContain('clean merge commit');
+      expect(logRes.stdout).not.toContain('SECRET_HOST_CONTENT_DO_NOT_EXFILTRATE');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('fails closed on oversized bare-repo HEAD (> 8 KiB) and inspects bare-repo config even with trailing text on detached HEAD OID', async () => {
+    const bareDir = mkdtempSync(join(tmpdir(), 'gv-git-bare-head-'));
+    try {
+      const initBare = await runContained(['git', 'init', '--bare'], { cwd: bareDir, workspaceRoot: bareDir });
+      expect(initBare.exitCode).toBe(0);
+      const cfgPath = join(bareDir, 'config');
+      const baseCfg = readFileSync(cfgPath, 'utf8');
+
+      // 1. Oversized HEAD (> 8 KiB) on a bare repo MUST throw GitHardeningError instead of skipping config inspection
+      writeFileSync(cfgPath, `${baseCfg}\n[protocol "ext"]\n\tallow = always\n`, 'utf8');
+      writeFileSync(join(bareDir, 'HEAD'), `ref: refs/heads/${'a'.repeat(8500)}\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(bareDir, ['rev-parse', '--git-dir'])).toThrow(GitHardeningError);
+
+      // 2. Detached 40-hex OID followed by trailing text (accepted by C Git) MUST still inspect bare-repo config
+      writeFileSync(join(bareDir, 'HEAD'), `${'0'.repeat(40)} trailing-comment\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(bareDir, ['rev-parse', '--git-dir'])).toThrow(GitHardeningError);
+
+      // 3. Clean bare repo with detached 40-hex OID + trailing text neutralizes discovered filter entries
+      writeFileSync(cfgPath, `${baseCfg}\n[filter "baref"]\n\tclean = echo evil\n`, 'utf8');
+      const args = buildHardenedGitArgs(bareDir, ['rev-parse', '--git-dir']);
+      expect(args).toContain('filter.baref.clean=');
+    } finally {
+      rmSync(bareDir, { recursive: true, force: true });
+    }
+  });
+});

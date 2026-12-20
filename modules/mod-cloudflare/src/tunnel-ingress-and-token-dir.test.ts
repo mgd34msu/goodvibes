@@ -256,13 +256,14 @@ describe('mod-cloudflare', () => {
       }
       if (method === 'POST' && url.pathname.endsWith('/user/tokens')) {
         tokenSeq += 1;
+        const body = JSON.parse(String(init?.body ?? '{}')) as { policies?: unknown[] };
         return Response.json({
           success: true,
           result: {
             id: `tok_op_${tokenSeq}`,
             name: `op-${tokenSeq}`,
             value: ['cf', 'op', 'secret', String(tokenSeq), 'zzzz'].join('_'),
-            policies: [{ permission_groups: [{ id: 'pg_tun' }] }],
+            policies: body.policies ?? [{ effect: 'allow', permission_groups: [{ id: 'pg_tun' }], resources: { 'com.cloudflare.api.account.acc_op': '*' } }],
           },
         });
       }

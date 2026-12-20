@@ -1,5 +1,6 @@
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { loadManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
 import {
   assertSafePublicHttpUrl,
   pinnedHttpRequestAnyAddress,
@@ -37,6 +38,7 @@ const MAX_KEY_FILE_BYTES = 64 * 1024;
 function readFlag(args: readonly string[], name: string): string | undefined {
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i]!;
+    if (a === '--') break;
     if (a === name) return args[i + 1];
     if (a.startsWith(`${name}=`)) return a.slice(name.length + 1);
   }
@@ -45,7 +47,11 @@ function readFlag(args: readonly string[], name: string): string | undefined {
 
 /** Match any form of a flag (`--name` or `--name=...`); use ONLY for forbidden-flag rejection. */
 function hasAnyFlagForm(args: readonly string[], name: string): boolean {
-  return args.some((a) => a === name || a.startsWith(`${name}=`));
+  for (const a of args) {
+    if (a === '--') break;
+    if (a === name || a.startsWith(`${name}=`)) return true;
+  }
+  return false;
 }
 
 /**
@@ -59,6 +65,7 @@ function readBooleanFlag(
 ): { readonly value: boolean; readonly error?: string | undefined } {
   let present = false;
   for (const a of args) {
+    if (a === '--') break;
     for (const name of names) {
       if (a === name) {
         present = true;
@@ -74,6 +81,10 @@ function positionalArgs(args: readonly string[], valueFlags: ReadonlySet<string>
   const out: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i]!;
+    if (a === '--') {
+      out.push(...args.slice(i + 1));
+      break;
+    }
     if (a.startsWith('-')) {
       const eq = a.indexOf('=');
       const flag = eq >= 0 ? a.slice(0, eq) : a;
@@ -127,7 +138,204 @@ const VALUE_FLAGS = new Set([
   '--key',
   '--pubkey',
   '--trust-tier',
+  '--width',
+  '--height',
 ]);
+
+export interface PluginPanelListEntry {
+  readonly pluginId: string;
+  readonly id: string;
+  readonly title: string;
+  readonly hasActions?: boolean | undefined;
+}
+
+export interface RenderedPluginPanelSection {
+  readonly heading?: string | undefined;
+  readonly body: string;
+}
+
+export interface RenderedPluginPanelAction {
+  readonly id: string;
+  readonly label: string;
+  readonly style?: string | undefined;
+}
+
+export interface RenderedPluginPanelData {
+  readonly pluginId?: string | undefined;
+  readonly id?: string | undefined;
+  readonly title?: string | undefined;
+  readonly content?: string | undefined;
+  readonly structured?: {
+    readonly title?: string | undefined;
+    readonly text?: string | undefined;
+    readonly sections?: readonly RenderedPluginPanelSection[] | undefined;
+    readonly actions?: readonly RenderedPluginPanelAction[] | undefined;
+  } | undefined;
+  readonly hasActions?: boolean | undefined;
+  readonly width?: number | undefined;
+  readonly height?: number | undefined;
+}
+
+export function extractPluginPanelsFromList(res: Record<string, unknown> | null | undefined): PluginPanelListEntry[] {
+  const surfaces = res && typeof res === 'object' ? (res['surfaces'] as Record<string, unknown> | undefined) : undefined;
+  const rawPanels = surfaces && Array.isArray(surfaces['panels']) ? (surfaces['panels'] as unknown[]) : [];
+  const panels: PluginPanelListEntry[] = [];
+  for (const item of rawPanels) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const pluginId = typeof rec['pluginId'] === 'string' ? rec['pluginId'].trim() : '';
+    const id = typeof rec['id'] === 'string' ? rec['id'].trim() : '';
+    if (!id) continue;
+    const title = typeof rec['title'] === 'string' && rec['title'].trim() ? rec['title'].trim() : id;
+    const hasActions = rec['hasActions'] === true;
+    panels.push({ pluginId, id, title, hasActions });
+  }
+  return panels;
+}
+
+export function formatPluginPanelList(
+  panels: readonly PluginPanelListEntry[],
+  commandPrefix = '/panels',
+): string {
+  if (panels.length === 0) {
+    return 'No plugin panels registered.\n';
+  }
+  const lines = panels.map((p) => {
+    const key = p.pluginId ? `${p.pluginId}:${p.id}` : p.id;
+    const interactiveBadge = p.hasActions ? ' [interactive]' : '';
+    return `  ${sanitizeDisplayText(key)} — ${sanitizeDisplayText(p.title)}${interactiveBadge}`;
+  });
+  return [
+    `Plugin Panels (${panels.length}):`,
+    ...lines,
+    `Use ${commandPrefix} <panelId> to render a panel, or ${commandPrefix} <panelId> <actionId> to invoke an action.`,
+    '',
+  ].join('\n');
+}
+
+export function formatRenderedPluginPanel(
+  panel: RenderedPluginPanelData,
+  commandPrefix = '/panels',
+): string {
+  const panelKey = panel.pluginId && panel.id
+    ? `${panel.pluginId}:${panel.id}`
+    : (panel.id ?? '');
+  const headerTitle = sanitizeDisplayText(panel.structured?.title || panel.title || panelKey || 'Plugin Panel');
+  const lines: string[] = [];
+  lines.push(panelKey ? `=== ${headerTitle} (${sanitizeDisplayText(panelKey)}) ===` : `=== ${headerTitle} ===`);
+
+  const structured = panel.structured;
+  const bodyParts: string[] = [];
+  if (structured && (structured.text || (structured.sections && structured.sections.length > 0))) {
+    if (typeof structured.text === 'string' && structured.text.length > 0) {
+      bodyParts.push(sanitizeDisplayText(structured.text));
+    }
+    if (Array.isArray(structured.sections)) {
+      for (const sec of structured.sections) {
+        if (sec.heading && sec.heading.trim()) {
+          bodyParts.push(`## ${sanitizeDisplayText(sec.heading.trim())}\n${sanitizeDisplayText(sec.body)}`);
+        } else {
+          bodyParts.push(sanitizeDisplayText(sec.body));
+        }
+      }
+    }
+  } else if (typeof panel.content === 'string' && panel.content.length > 0) {
+    bodyParts.push(sanitizeDisplayText(panel.content));
+  }
+
+  if (bodyParts.length > 0) {
+    lines.push(bodyParts.join('\n\n'));
+  } else {
+    lines.push('(empty panel)');
+  }
+
+  const actions = Array.isArray(structured?.actions) ? structured.actions : [];
+  if (actions.length > 0) {
+    lines.push('');
+    lines.push('Actions:');
+    actions.forEach((act, idx) => {
+      const styleTag = act.style && act.style !== 'default' ? ` (${sanitizeDisplayText(act.style)})` : '';
+      lines.push(`  ${idx + 1}. ${sanitizeDisplayText(act.label)} [${sanitizeDisplayText(act.id)}]${styleTag}`);
+    });
+    if (panelKey) {
+      lines.push(`Use ${commandPrefix} ${sanitizeDisplayText(panelKey)} <actionId>`);
+    }
+  } else if (panel.hasActions && panelKey) {
+    lines.push('');
+    lines.push(`Interactive panel — use ${commandPrefix} ${sanitizeDisplayText(panelKey)} <actionId>`);
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
+export function formatPluginPanelActionResult(
+  panelId: string,
+  actionId: string,
+  invoked: Record<string, unknown>,
+): string {
+  const safePanel = sanitizeDisplayText(panelId);
+  const safeAction = sanitizeDisplayText(actionId);
+  if (typeof invoked['message'] === 'string' && invoked['message'].trim()) {
+    return `Panel "${safePanel}" action "${safeAction}": ${sanitizeDisplayText(invoked['message'].trim())}\n`;
+  }
+  if (invoked['result'] !== undefined) {
+    const formatted = typeof invoked['result'] === 'string'
+      ? sanitizeDisplayText(invoked['result'])
+      : sanitizeDisplayText(JSON.stringify(invoked['result'], null, 2));
+    return `Panel "${safePanel}" action "${safeAction}": ${formatted}\n`;
+  }
+  return `Invoked action "${safeAction}" on panel "${safePanel}".\n`;
+}
+
+export interface PluginReloadSummary {
+  readonly count?: number | undefined;
+  readonly activeCount?: number | undefined;
+  readonly failedCount: number;
+  readonly quarantinedCount: number;
+  readonly detail?: string | undefined;
+}
+
+/**
+ * Parse both the canonical daemon `plugins.reload` response (`{ plugins: PluginRuntimeStatus[] }`)
+ * and legacy shapes (`{ reloaded, loaded, failed, count }`) into a consistent summary.
+ */
+export function summarizePluginsReloadResponse(res: Record<string, unknown>): PluginReloadSummary {
+  const detail = typeof res['message'] === 'string' && res['message'].trim()
+    ? sanitizeDisplayText(res['message'].trim())
+    : undefined;
+  if (Array.isArray(res['plugins'])) {
+    const plugins = res['plugins'] as Array<Record<string, unknown>>;
+    let activeCount = 0;
+    let failedCount = 0;
+    let quarantinedCount = 0;
+    for (const p of plugins) {
+      const st = String(p['state'] ?? p['status'] ?? '').toLowerCase();
+      if (st === 'active' || st === 'loaded') activeCount += 1;
+      else if (st === 'error' || st === 'failed') failedCount += 1;
+      else if (st === 'quarantined') quarantinedCount += 1;
+    }
+    return {
+      count: activeCount,
+      activeCount,
+      failedCount,
+      quarantinedCount,
+      ...(detail ? { detail } : {}),
+    };
+  }
+  const reloadedList = Array.isArray(res['reloaded']) ? res['reloaded'] : undefined;
+  const loadedList = Array.isArray(res['loaded']) ? res['loaded'] : undefined;
+  const failedList = Array.isArray(res['failed']) ? res['failed'] : undefined;
+  const count = typeof res['count'] === 'number'
+    ? res['count']
+    : (reloadedList?.length ?? loadedList?.length);
+  const failedCount = failedList?.length ?? 0;
+  return {
+    ...(count !== undefined ? { count } : {}),
+    failedCount,
+    quarantinedCount: 0,
+    ...(detail ? { detail } : {}),
+  };
+}
 
 /**
  * Local CLI handler for `goodvibes plugin ...` and `goodvibes plugin bundles ...`.
@@ -150,6 +358,10 @@ export async function handlePluginSubcommand(input: {
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly pinnedRequestImpl?: typeof pinnedHttpRequestAnyAddress | undefined;
+  readonly managedPolicy?: ManagedPolicy | null | undefined;
+  readonly managedPolicyPath?: string | undefined;
+  readonly callDaemonRpc?: (<T>(method: string, params: Record<string, unknown>) => Promise<T>) | undefined;
+  readonly withDaemonRpc?: (<T>(fn: (callRpc: <R>(method: string, params: Record<string, unknown>) => Promise<R>) => Promise<T>) => Promise<T>) | undefined;
 }): Promise<number> {
   const { subArgs, cwd, dataDir, output, out, errOut } = input;
   const jsonFlag = readBooleanFlag(subArgs, ['--json']);
@@ -179,6 +391,47 @@ export async function handlePluginSubcommand(input: {
     return emitError(jsonFlag.error, 2, 'usage_error');
   }
 
+  let managedPolicy: ManagedPolicy | null = null;
+  try {
+    managedPolicy = input.managedPolicy !== undefined
+      ? input.managedPolicy
+      : loadManagedPolicy(input.managedPolicyPath ? { policyPath: input.managedPolicyPath } : undefined);
+  } catch (err) {
+    return emitError(err instanceof Error ? err.message : String(err), 1, 'managed_policy_error');
+  }
+
+  const enforceThirdPartyPluginsAllowed = (operation: string, pluginId?: string): number | null => {
+    if (managedPolicy?.limits?.allowThirdPartyPlugins === false) {
+      return emitError(
+        `Third-party plugin operation "${operation}" is disabled by enterprise managed policy (${managedPolicy.organization}: limits.allowThirdPartyPlugins = false).`,
+        1,
+        'managed_policy_refusal',
+      );
+    }
+    if (pluginId && managedPolicy?.lockedSettings) {
+      const rawAllowlist = managedPolicy.lockedSettings['plugins.allowed'] ?? managedPolicy.lockedSettings['plugins.allowlist'];
+      if (Array.isArray(rawAllowlist) && rawAllowlist.every((entry): entry is string => typeof entry === 'string')) {
+        if (!rawAllowlist.includes(pluginId)) {
+          return emitError(
+            `Plugin "${pluginId}" is not permitted by enterprise managed policy allowlist (${managedPolicy.organization}).`,
+            1,
+            'managed_policy_refusal',
+          );
+        }
+      }
+    }
+    return null;
+  };
+
+  const hasDaemonRpc = Boolean(input.withDaemonRpc || input.callDaemonRpc);
+  const runDaemonSession = async <T>(
+    fn: (rpc: <R>(method: string, params: Record<string, unknown>) => Promise<R>) => Promise<T>,
+  ): Promise<T> => {
+    if (input.withDaemonRpc) return input.withDaemonRpc(fn);
+    if (input.callDaemonRpc) return fn(input.callDaemonRpc);
+    throw new Error('Daemon RPC connection is unavailable.');
+  };
+
   const action = (subArgs[0] ?? 'help').toLowerCase();
   const rest = subArgs.slice(1);
 
@@ -196,10 +449,255 @@ export async function handlePluginSubcommand(input: {
         '  goodvibes plugin verify --dir <dir> --pubkey <ed25519.pub.pem> [--require-code-digests]',
         '  goodvibes plugin trust <id> <untrusted|limited|trusted> [--dir <pluginDir>] [--pubkey <ed25519.pub.pem>] [--yes]',
         '  goodvibes plugin trust list | revoke <id>',
+        '  goodvibes plugin status [--json]',
+        '  goodvibes plugin reload [--json]',
+        '  goodvibes plugin run|invoke <command-name> [args...] [--json]',
+        '  goodvibes plugin panel [<panelId> [actionId]] [--width <n>] [--height <n>] [--json]',
+        '  goodvibes plugin unload <id>|--all [--json]',
         '',
       ].join('\n'),
     );
     return 0;
+  }
+
+  if (action === 'status') {
+    if (!input.callDaemonRpc) {
+      return emitError('Plugin status requires a daemon RPC connection.', 1, 'daemon_unavailable');
+    }
+    try {
+      const res = await input.callDaemonRpc<Record<string, unknown>>('plugins.status', {});
+      const pluginsList = Array.isArray(res['plugins']) ? (res['plugins'] as Array<Record<string, unknown>>) : [];
+      const lines = pluginsList.length === 0
+        ? 'No runtime plugins loaded.\n'
+        : `${pluginsList.map((p) => {
+            const pid = sanitizeDisplayText(String(p['id'] ?? p['name'] ?? 'unknown'));
+            const st = sanitizeDisplayText(String(p['state'] ?? p['status'] ?? (p['enabled'] === false ? 'disabled' : 'loaded')));
+            const ver = p['version'] ? `@${sanitizeDisplayText(String(p['version']))}` : '';
+            const tier = p['trustTier'] ? ` tier=${sanitizeDisplayText(String(p['trustTier']))}` : '';
+            const reason = typeof p['reason'] === 'string' && p['reason'].trim()
+              ? ` (${sanitizeDisplayText(p['reason'].trim())})`
+              : '';
+            return `${pid}${ver} [${st}]${tier}${reason}`;
+          }).join('\n')}\n`;
+      emit({ ok: true, ...res }, lines);
+      return 0;
+    } catch (err) {
+      return emitError(
+        `Failed to query plugin status: ${err instanceof Error ? err.message : String(err)}`,
+        1,
+        'plugin_status_failed',
+      );
+    }
+  }
+
+  if (action === 'reload') {
+    if (!input.callDaemonRpc) {
+      return emitError('Plugin reload requires a daemon RPC connection.', 1, 'daemon_unavailable');
+    }
+    try {
+      const res = await input.callDaemonRpc<Record<string, unknown>>('plugins.reload', {});
+      const parsed = summarizePluginsReloadResponse(res);
+      const extras: string[] = [];
+      if (parsed.failedCount > 0) extras.push(`${parsed.failedCount} failed`);
+      if (parsed.quarantinedCount > 0) extras.push(`${parsed.quarantinedCount} quarantined`);
+      const extraText = extras.length > 0 ? ` (${extras.join(', ')})` : '';
+      const summary = parsed.count !== undefined
+        ? `Reloaded ${parsed.count} plugin(s)${extraText}.\n`
+        : 'Reloaded plugins.\n';
+      emit({ ok: true, ...res }, summary);
+      return 0;
+    } catch (err) {
+      return emitError(
+        `Failed to reload plugins: ${err instanceof Error ? err.message : String(err)}`,
+        1,
+        'plugin_reload_failed',
+      );
+    }
+  }
+
+  if (action === 'run' || action === 'invoke') {
+    const policyRefusal = enforceThirdPartyPluginsAllowed('plugin run');
+    if (policyRefusal !== null) return policyRefusal;
+    if (!hasDaemonRpc) {
+      return emitError('Plugin command invocation requires a daemon RPC connection.', 1, 'daemon_unavailable');
+    }
+    const filteredArgs: string[] = [];
+    let afterSeparator = false;
+    for (const a of rest) {
+      if (!afterSeparator && a === '--') {
+        afterSeparator = true;
+        continue;
+      }
+      if (!afterSeparator && a === '--json') continue;
+      filteredArgs.push(a);
+    }
+    const rawName = filteredArgs[0]?.trim().replace(/^\/+/, '');
+    if (!rawName) {
+      return emitError('Usage: goodvibes plugin run <command-name> [args...]', 2, 'usage_error');
+    }
+    const cmdArgs = filteredArgs.slice(1).join(' ');
+    try {
+      const res = await runDaemonSession((rpc) => rpc<Record<string, unknown>>('plugins.invokeCommand', {
+        name: rawName,
+        ...(cmdArgs ? { args: cmdArgs } : {}),
+        workspaceRoot: cwd,
+      }));
+      const outputLines = Array.isArray(res['output'])
+        ? (res['output'] as unknown[]).map((line) => sanitizeDisplayText(String(line)))
+        : [];
+      let textOut = outputLines.length > 0 ? `${outputLines.join('\n')}\n` : '';
+      if (!textOut && res['result'] !== undefined) {
+        const formattedResult = typeof res['result'] === 'string'
+          ? sanitizeDisplayText(res['result'])
+          : sanitizeDisplayText(JSON.stringify(res['result'], null, 2));
+        textOut = `${formattedResult}\n`;
+      }
+      if (!textOut) {
+        textOut = `Ran plugin command "/${sanitizeDisplayText(rawName)}".\n`;
+      }
+      emit({ ok: true, ...res }, textOut);
+      return 0;
+    } catch (err) {
+      return emitError(
+        `Failed to run plugin command "${rawName}": ${err instanceof Error ? err.message : String(err)}`,
+        1,
+        'plugin_command_failed',
+      );
+    }
+  }
+
+  if (action === 'panel' || action === 'panels') {
+    if (!hasDaemonRpc) {
+      return emitError('Plugin panels require a daemon RPC connection.', 1, 'daemon_unavailable');
+    }
+    const rawWidth = readFlag(rest, '--width');
+    const rawHeight = readFlag(rest, '--height');
+    let width = 80;
+    let height = 24;
+    if (rawWidth !== undefined) {
+      const parsedW = Number.parseInt(rawWidth, 10);
+      if (!Number.isFinite(parsedW) || parsedW < 10 || parsedW > 400) {
+        return emitError('Flag "--width" must be an integer between 10 and 400.', 2, 'usage_error');
+      }
+      width = parsedW;
+    }
+    if (rawHeight !== undefined) {
+      const parsedH = Number.parseInt(rawHeight, 10);
+      if (!Number.isFinite(parsedH) || parsedH < 4 || parsedH > 200) {
+        return emitError('Flag "--height" must be an integer between 4 and 200.', 2, 'usage_error');
+      }
+      height = parsedH;
+    }
+    const pos = positionalArgs(rest, VALUE_FLAGS);
+    const panelId = pos[0]?.trim();
+    const actionId = pos[1]?.trim();
+
+    if (!panelId) {
+      try {
+        const res = await runDaemonSession((rpc) => rpc<Record<string, unknown>>('plugins.list', {}));
+        const panels = extractPluginPanelsFromList(res);
+        emit({ ok: true, panels }, formatPluginPanelList(panels, 'goodvibes plugin panel'));
+        return 0;
+      } catch (err) {
+        return emitError(
+          `Failed to list plugin panels: ${err instanceof Error ? err.message : String(err)}`,
+          1,
+          'plugin_panel_list_failed',
+        );
+      }
+    }
+
+    if (!actionId) {
+      try {
+        const rendered = await runDaemonSession((rpc) => rpc<RenderedPluginPanelData>('plugins.renderPanel', {
+          panelId,
+          width,
+          height,
+        }));
+        emit({ ok: true, ...rendered }, formatRenderedPluginPanel(rendered, 'goodvibes plugin panel'));
+        return 0;
+      } catch (err) {
+        return emitError(
+          `Failed to render plugin panel "${panelId}": ${err instanceof Error ? err.message : String(err)}`,
+          1,
+          'plugin_panel_render_failed',
+        );
+      }
+    }
+
+    const panelPolicyRefusal = enforceThirdPartyPluginsAllowed('plugin panel action');
+    if (panelPolicyRefusal !== null) return panelPolicyRefusal;
+
+    try {
+      const { invoked, rendered } = await runDaemonSession(async (rpc) => {
+        const actionRes = await rpc<Record<string, unknown>>('plugins.invokePanelAction', {
+          panelId,
+          actionId,
+        });
+        let panelRes: RenderedPluginPanelData | undefined;
+        try {
+          panelRes = await rpc<RenderedPluginPanelData>('plugins.renderPanel', {
+            panelId,
+            width,
+            height,
+          });
+        } catch {
+          // Panel may have been unregistered or closed by the action itself
+        }
+        return { invoked: actionRes, rendered: panelRes };
+      });
+      const actionText = formatPluginPanelActionResult(panelId, actionId, invoked);
+      const renderedText = rendered ? `\n${formatRenderedPluginPanel(rendered, 'goodvibes plugin panel')}` : '';
+      emit(
+        { ok: true, action: invoked, ...(rendered ? { panel: rendered } : {}) },
+        `${actionText}${renderedText}`,
+      );
+      return 0;
+    } catch (err) {
+      return emitError(
+        `Failed to invoke action "${actionId}" on plugin panel "${panelId}": ${err instanceof Error ? err.message : String(err)}`,
+        1,
+        'plugin_panel_action_failed',
+      );
+    }
+  }
+
+  if (action === 'unload') {
+    if (!input.callDaemonRpc) {
+      return emitError('Plugin unload requires a daemon RPC connection.', 1, 'daemon_unavailable');
+    }
+    const allFlag = readBooleanFlag(rest, ['--all']);
+    if (allFlag.error) {
+      return emitError(allFlag.error, 2, 'usage_error');
+    }
+    const pos = positionalArgs(rest, VALUE_FLAGS);
+    const pluginId = pos[0]?.trim();
+    if (!pluginId && !allFlag.value) {
+      return emitError('Usage: goodvibes plugin unload <id> | --all', 2, 'usage_error');
+    }
+    try {
+      const res = await input.callDaemonRpc<Record<string, unknown>>(
+        'plugins.unload',
+        pluginId ? { id: pluginId } : {},
+      );
+      const unloaded = Array.isArray(res['unloaded'])
+        ? (res['unloaded'] as unknown[]).map((id) => sanitizeDisplayText(String(id)))
+        : [];
+      const vmSuffix = typeof res['activeVmCount'] === 'number'
+        ? ` (${res['activeVmCount']} active VM(s) remaining)`
+        : '';
+      const summary = unloaded.length > 0
+        ? `Unloaded plugin(s): ${unloaded.join(', ')}${vmSuffix}.\n`
+        : `No active plugins unloaded${vmSuffix}.\n`;
+      emit({ ok: true, ...res }, summary);
+      return 0;
+    } catch (err) {
+      return emitError(
+        `Failed to unload plugin: ${err instanceof Error ? err.message : String(err)}`,
+        1,
+        'plugin_unload_failed',
+      );
+    }
   }
 
   if (action === 'bundles') {
@@ -235,6 +733,8 @@ export async function handlePluginSubcommand(input: {
     }
 
     if (sub === 'browse') {
+      const policyRefusal = enforceThirdPartyPluginsAllowed('plugin bundles browse');
+      if (policyRefusal !== null) return policyRefusal;
       if (hasAnyFlagForm(subRest, '--allow-localhost')) {
         return emitError(
           'Flag "--allow-localhost" is forbidden: marketplace URLs must pass public SSRF validation.',
@@ -304,6 +804,8 @@ export async function handlePluginSubcommand(input: {
     }
 
     if (sub === 'install') {
+      const policyRefusal = enforceThirdPartyPluginsAllowed('plugin bundles install');
+      if (policyRefusal !== null) return policyRefusal;
       if (hasAnyFlagForm(subRest, '--allow-localhost')) {
         return emitError(
           'Flag "--allow-localhost" is forbidden: bundle URLs must pass public SSRF validation.',
@@ -341,6 +843,8 @@ export async function handlePluginSubcommand(input: {
       try {
         const verified = await fetchAndVerifyBundle(source, { allowLocalhostUrl: false, cwd });
         const unpacked = unpackBundleArchive(verified.bytes);
+        const allowlistRefusal = enforceThirdPartyPluginsAllowed('plugin bundles install', unpacked.manifest.id);
+        if (allowlistRefusal !== null) return allowlistRefusal;
         const plan = planBundleActivation(unpacked.manifest, { trustTier });
 
         if (!confirmYes) {
@@ -394,6 +898,8 @@ export async function handlePluginSubcommand(input: {
     }
     try {
       mkdirSync(outDir, { recursive: true });
+      const toolName = `${id.replace(/-/g, '_')}_status`.slice(0, 64);
+      const defaultPluginCaps = ['register.panel', 'register.command', 'register.tool', 'filesystem.read'] as const;
       const bundleManifest: BundleManifestV1 = {
         schemaVersion: 1,
         id,
@@ -403,8 +909,8 @@ export async function handlePluginSubcommand(input: {
         kind: kindRaw as BundleKind,
         author: 'local',
         capabilities: {
-          runtime: kindRaw === 'plugin' ? ['register.panel'] : [],
-          tools: [],
+          runtime: kindRaw === 'plugin' ? [...defaultPluginCaps] : [],
+          tools: kindRaw === 'plugin' ? [toolName] : [],
           hooks: [],
           configDomains: [],
           channels: [],
@@ -414,14 +920,192 @@ export async function handlePluginSubcommand(input: {
       if (kindRaw === 'plugin') {
         writeFileSync(
           join(outDir, 'manifest.json'),
-          `${JSON.stringify({ name: id, version: '0.1.0', description: bundleManifest.description, main: 'index.js', capabilities: ['register.panel'] }, null, 2)}\n`,
+          `${JSON.stringify(
+            {
+              name: id,
+              version: '0.1.0',
+              description: bundleManifest.description,
+              main: 'index.ts',
+              capabilities: [...defaultPluginCaps],
+            },
+            null,
+            2,
+          )}\n`,
           'utf8',
         );
         writeFileSync(
-          join(outDir, 'index.js'),
-          `exports.activate = function activate(api) {\n  api.log('info', '${id} activated');\n};\n`,
+          join(outDir, 'package.json'),
+          `${JSON.stringify(
+            {
+              name: `@goodvibes-plugin/${id}`,
+              version: '0.1.0',
+              private: true,
+              type: 'module',
+              main: 'index.ts',
+              devDependencies: {
+                '@goodvibes/plugin-sdk': '^4.0.0-alpha.1',
+              },
+            },
+            null,
+            2,
+          )}\n`,
           'utf8',
         );
+        writeFileSync(
+          join(outDir, 'tsconfig.json'),
+          `${JSON.stringify(
+            {
+              compilerOptions: {
+                target: 'ES2022',
+                module: 'ESNext',
+                moduleResolution: 'bundler',
+                strict: true,
+                noEmit: true,
+                skipLibCheck: true,
+              },
+              include: ['index.ts'],
+            },
+            null,
+            2,
+          )}\n`,
+          'utf8',
+        );
+        const pluginSource = [
+          `/**`,
+          ` * GoodVibes v4 Plugin: ${id}`,
+          ` *`,
+          ` * Typed against \`@goodvibes/plugin-sdk\`. Uses type-only imports so this plugin runs`,
+          ` * cleanly across all trust tiers (including QuickJS-sandboxed \`untrusted\` & \`limited\` tiers)`,
+          ` * without external runtime bundle dependencies.`,
+          ` *`,
+          ` * Trust tiers:`,
+          ` * - untrusted: register.panel, filesystem.read`,
+          ` * - limited:   + register.command, register.tool, register.hook, register.provider, register.gateway, register.channel`,
+          ` * - trusted:   + filesystem.write, network.outbound, shell.exec, events:read`,
+          ` */`,
+          `import type {`,
+          `  PluginAPI,`,
+          `  PluginCommandContext,`,
+          `  PluginDefinition,`,
+          `  PluginPanelRenderValue,`,
+          `} from '@goodvibes/plugin-sdk';`,
+          ``,
+          `/**`,
+          ` * Typed identity helper matching \`@goodvibes/plugin-sdk\`'s \`definePlugin\`.`,
+          ` * Keeps zero bare runtime imports so QuickJS sandboxes load this file directly.`,
+          ` */`,
+          `function definePlugin<T extends PluginDefinition>(definition: T): T {`,
+          `  return definition;`,
+          `}`,
+          ``,
+          `let actionCount = 0;`,
+          `let lastMessage = 'Ready';`,
+          ``,
+          `const plugin = definePlugin({`,
+          `  name: '${id}',`,
+          `  version: '0.1.0',`,
+          `  description: ${JSON.stringify(bundleManifest.description)},`,
+          ``,
+          `  activate(api: PluginAPI) {`,
+          `    api.log('info', '${id} activated');`,
+          ``,
+          `    // 1. Interactive Panel (safe capability: \`register.panel\`, works in all tiers)`,
+          `    api.registerPanel({`,
+          `      id: 'overview',`,
+          `      title: '${id}',`,
+          `      render(_width: number, _height: number): PluginPanelRenderValue {`,
+          `        return {`,
+          `          title: '${id} Overview',`,
+          `          text: \`Status: \${lastMessage} (actions run: \${actionCount})\`,`,
+          `          sections: [`,
+          `            {`,
+          `              heading: 'Capabilities',`,
+          `              body: 'Panel active. Promote to \`limited\` trust for tools/commands, or \`trusted\` for outbound network.',`,
+          `            },`,
+          `          ],`,
+          `          actions: [`,
+          `            { id: 'ping', label: 'Ping Plugin', style: 'primary' },`,
+          `            { id: 'reset', label: 'Reset Counter', style: 'default' },`,
+          `          ],`,
+          `        };`,
+          `      },`,
+          `      async onAction(actionId: string) {`,
+          `        if (actionId === 'ping') {`,
+          `          actionCount += 1;`,
+          `          lastMessage = \`Ping #\${actionCount} handled\`;`,
+          `          return { ok: true, message: lastMessage };`,
+          `        }`,
+          `        if (actionId === 'reset') {`,
+          `          actionCount = 0;`,
+          `          lastMessage = 'Counter reset';`,
+          `          return { ok: true, message: lastMessage };`,
+          `        }`,
+          `        return { ok: false, message: \`Unknown action: \${actionId}\` };`,
+          `      },`,
+          `    });`,
+          ``,
+          `    // 2. Slash Command (requires \`register.command\` + \`limited\` or \`trusted\` tier)`,
+          `    try {`,
+          `      api.registerCommand('${id}', 'Show status for ${id}', async (args: string, ctx: PluginCommandContext) => {`,
+          `        const note = args.trim();`,
+          `        if (note) lastMessage = note;`,
+          `        const line = \`${id}: \${lastMessage} (actions: \${actionCount})\`;`,
+          `        ctx.print(line);`,
+          `        return line;`,
+          `      });`,
+          `    } catch {`,
+          `      api.log('info', 'registerCommand skipped until plugin is granted "limited" trust tier');`,
+          `    }`,
+          ``,
+          `    // 3. Agent Tool (requires \`register.tool\` + tool name in goodvibes-bundle.json + \`limited\`/\`trusted\` tier)`,
+          `    try {`,
+          `      api.registerTool(`,
+          `        '${toolName}',`,
+          `        {`,
+          `          type: 'object',`,
+          `          properties: {`,
+          `            readPath: { type: 'string', description: 'Optional relative workspace file to inspect via api.fs.readText' },`,
+          `          },`,
+          `        },`,
+          `        async (input: Readonly<Record<string, unknown>>) => {`,
+          `          // Capability-declared workspace-confined filesystem read (\`filesystem.read\`)`,
+          `          const readPath = typeof input['readPath'] === 'string' ? input['readPath'].trim() : '';`,
+          `          let preview: string | undefined;`,
+          `          if (readPath && await api.fs.exists(readPath)) {`,
+          `            const content = await api.fs.readText(readPath);`,
+          `            preview = content.slice(0, 200);`,
+          `          }`,
+          `          // Capability-declared SSRF-guarded outbound fetch (declare \`network.outbound\` & promote to \`trusted\` tier):`,
+          `          // const resp = await api.fetch('https://example.com/status');`,
+          `          // api.log('info', \`Remote status: \${resp.status} (\${resp.text.slice(0, 80)})\`);`,
+          `          return {`,
+          `            plugin: '${id}',`,
+          `            status: lastMessage,`,
+          `            actionCount,`,
+          `            ...(preview !== undefined ? { preview } : {}),`,
+          `          };`,
+          `        },`,
+          `        {`,
+          `          description: 'Inspect ${id} plugin state and optional workspace file metadata.',`,
+          `          riskClass: 'read',`,
+          `        },`,
+          `      );`,
+          `    } catch {`,
+          `      api.log('info', 'registerTool skipped until plugin is granted "limited" trust tier');`,
+          `    }`,
+          `  },`,
+          ``,
+          `  deactivate() {`,
+          `    lastMessage = 'Deactivated';`,
+          `  },`,
+          `});`,
+          ``,
+          `export const activate = plugin.activate;`,
+          `export const deactivate = plugin.deactivate;`,
+          `export default plugin;`,
+          ``,
+        ].join('\n');
+        writeFileSync(join(outDir, 'index.ts'), pluginSource, 'utf8');
       }
       emit({ ok: true, id, kind: kindRaw, dir: outDir }, `Initialized ${kindRaw} "${sanitizeDisplayText(id)}" in ${sanitizeDisplayText(outDir)}\n`);
       return 0;
@@ -613,6 +1297,10 @@ export async function handlePluginSubcommand(input: {
     const tier = pos[1]?.trim().toLowerCase() ?? '';
     if (!id || (tier !== 'untrusted' && tier !== 'limited' && tier !== 'trusted')) {
       return emitError('Usage: goodvibes plugin trust <id> <untrusted|limited|trusted> [--dir <pluginDir>] [--pubkey <ed25519.pub.pem>] [--yes]', 2, 'usage_error');
+    }
+    if (tier !== 'untrusted') {
+      const policyRefusal = enforceThirdPartyPluginsAllowed(`plugin trust ${tier}`, id);
+      if (policyRefusal !== null) return policyRefusal;
     }
     const dirFlag = readFlag(rest, '--dir');
     const pubKeyFlag = readFlag(rest, '--pubkey');

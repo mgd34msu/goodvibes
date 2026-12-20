@@ -1,0 +1,1763 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { z } from 'zod';
+import { DriverIdSchema, type ModuleContext } from '@goodvibes/contracts';
+import { ANTIGRAVITY_TESTING_NOTE } from '@goodvibes/driver-antigravity';
+import { assertProviderDriverCompatible, type AgentDriver } from '@goodvibes/driver-core';
+import {
+  BUILTIN_PROVIDERS,
+  createOpenAiCodexPkceFlow,
+  exchangeOpenAiCodexAuthCode,
+  parseOpenAiCodexCallbackInput,
+  pollCopilotDeviceAuth,
+  pollDeviceCodeOAuth,
+  startCopilotDeviceAuth,
+  startDeviceCodeOAuth,
+} from '@goodvibes/driver-native';
+import { endpointKind } from '@goodvibes/judgment';
+import { redactLocalText } from '@goodvibes/redaction';
+import { assertWithinWorkspace, discoverLocalOpenAiRuntimes, ensurePrivateSafeTmpCwd } from '@goodvibes/sandbox';
+import {
+  buildMcpOAuthPkceAuthorization,
+  canonicalToolSchemaHash,
+  discoverAuthorizationServerMetadata,
+  discoverProtectedResourceMetadata,
+  exchangeMcpOAuthCode,
+  McpHttpClient,
+  mcpOAuthSecretKey,
+  McpStdioPluginClient,
+  registerMcpOAuthClient,
+  RESERVED_BUILTIN_PROVIDER_IDS,
+  type McpOAuthClientRegistration,
+  type McpOAuthTokenRecord,
+  type PinnableMcpTool,
+} from '@goodvibes/tools-core';
+import {
+  bindDualStackLoopbackCallbackServer,
+  isPeerPrincipal,
+  isSessionScopedPrincipal,
+  requestPrincipalStorage,
+  requestRpcTransportStorage,
+  validateWorkspacePath,
+  withKeyedLock,
+} from './auth-principals.ts';
+import type { ActiveSubscriptionFlow, DaemonContext } from './daemon-context.ts';
+import { resolveMcpRecordSecretRefs } from './mcp-manager.ts';
+
+const MAX_SUBSCRIPTION_FLOWS = 64;
+const TERMINAL_SUBSCRIPTION_FLOW_RETENTION_MS = 5 * 60 * 1000;
+
+function constantTimeEqualUtf8(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function registerProviderRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
+  const {
+    allowThirdPartyPlugins,
+    daemonShutdownAbort,
+    secrets,
+    sink,
+    policy,
+    engine,
+    tools,
+    drivers,
+    nativeDriver,
+    harnessProviderService,
+    pluginHost,
+    live,
+    activeSubscriptionFlows,
+    cleanupSubscriptionFlow,
+    pendingMcpOAuthFlows,
+    mcpClients,
+    mcpServerLocks,
+    mcpPinStore,
+    assertDriverAllowedByManagedPolicy,
+    notifySettingChanged,
+    syncClusterSetting,
+  } = daemon;
+
+  ctx.registerRpc({
+    method: 'providers.list',
+    riskClass: 'read',
+    description: 'List all built-in and plugin-registered native model providers and live configuration status',
+    inputSchema: z.object({}).optional(),
+    handler: async () => {
+      const baseProviders = nativeDriver
+        ? await nativeDriver.listProvidersAsync()
+        : BUILTIN_PROVIDERS.map((p) => ({ ...p, configured: false }));
+      const seenIds = new Set([...baseProviders.map((p) => p.id.toLowerCase()), ...RESERVED_BUILTIN_PROVIDER_IDS]);
+      const pluginProviders = pluginHost.listProviders()
+        .filter((p) => !seenIds.has(p.name.toLowerCase()))
+        .map((p) => {
+          const defaultModels = p.models
+            .map((m) => {
+              if (typeof m === 'string') return m;
+              if (m && typeof m === 'object' && !Array.isArray(m)) {
+                const rec = m as Record<string, unknown>;
+                if (typeof rec['id'] === 'string') return rec['id'];
+                if (typeof rec['name'] === 'string') return rec['name'];
+              }
+              return '';
+            })
+            .filter((s) => s.length > 0);
+          return {
+            id: p.name,
+            name: `${p.name} (plugin:${p.pluginId})`,
+            protocol: (typeof p.config['protocol'] === 'string' ? p.config['protocol'] : 'openai-compatible') as 'openai-compatible',
+            baseUrl: p.baseURL,
+            apiKeyEnv: typeof p.config['apiKeyEnv'] === 'string' ? p.config['apiKeyEnv'] : '',
+            defaultModels,
+            configured: true,
+            pluginId: p.pluginId,
+          };
+        });
+      return {
+        providers: [...baseProviders, ...pluginProviders],
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'drivers.usage',
+    riskClass: 'read',
+    description: 'Probe live subscription usage/rate-limit windows for external harnesses (generation-cached)',
+    inputSchema: z.object({
+      driverId: DriverIdSchema.optional(),
+      profileId: z.string().min(1).optional(),
+      forceRefresh: z.boolean().optional(),
+    }).optional(),
+    handler: async (p) => {
+      const targets = p?.driverId
+        ? [drivers.get(p.driverId)].filter((d): d is AgentDriver => Boolean(d && !d.e2eTestingPaused))
+        : drivers.list().filter((d) => typeof d.probeUsage === 'function' && !d.e2eTestingPaused);
+      const results = await Promise.all(
+        targets.map((d) => harnessProviderService.getUsage(d.id, { profileId: p?.profileId, forceRefresh: p?.forceRefresh })),
+      );
+      return { usage: results };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'drivers.models',
+    riskClass: 'read',
+    description: 'Probe live model catalog and reasoning effort levels for a harness driver (generation-cached)',
+    inputSchema: z.object({
+      driverId: DriverIdSchema,
+      profileId: z.string().min(1).optional(),
+      forceRefresh: z.boolean().optional(),
+    }),
+    handler: async (p) => {
+      if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      const models = await harnessProviderService.getModels(p.driverId, {
+        profileId: p.profileId,
+        forceRefresh: p.forceRefresh,
+      });
+      return { driverId: p.driverId, models };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'drivers.auth.status',
+    riskClass: 'read',
+    description: 'Probe live CLI harness authentication status (e.g. claude auth status --json / codex account/read)',
+    inputSchema: z.object({
+      driverId: DriverIdSchema,
+      profileId: z.string().min(1).optional(),
+    }),
+    handler: async (p) => {
+      if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      return harnessProviderService.authStatus(p.driverId, p.profileId);
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'drivers.auth.start',
+    riskClass: 'admin',
+    description: 'Start an in-app CLI harness OAuth login flow (e.g. Claude Code claudeai/console/sso)',
+    inputSchema: z.object({
+      driverId: DriverIdSchema,
+      method: z.string().min(1).optional(),
+      profileId: z.string().min(1).optional(),
+      remote: z.boolean().optional(),
+    }),
+    handler: async (p) => {
+      if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      return harnessProviderService.startAuthLogin(p.driverId, {
+        method: p.method,
+        profileId: p.profileId,
+        remote: p.remote,
+      });
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'drivers.auth.flow',
+    riskClass: 'read',
+    description: 'Inspect an in-progress or recently finished CLI harness OAuth login flow snapshot',
+    inputSchema: z.object({
+      driverId: DriverIdSchema,
+      flowId: z.string().min(1),
+    }),
+    handler: async (p) => {
+      if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      return { flow: harnessProviderService.getAuthFlow(p.driverId, p.flowId) ?? null };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'drivers.auth.submitCode',
+    riskClass: 'admin',
+    description: 'Submit an OAuth authorization code for a remote/code-paste harness login flow',
+    inputSchema: z.object({
+      driverId: DriverIdSchema,
+      flowId: z.string().min(1),
+      code: z.string().min(1),
+      profileId: z.string().min(1).optional(),
+    }),
+    handler: async (p) => {
+      if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      return harnessProviderService.submitAuthCode(p.driverId, p.flowId, p.code, p.profileId);
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'drivers.auth.cancel',
+    riskClass: 'admin',
+    description: 'Cancel an in-progress CLI harness login flow',
+    inputSchema: z.object({
+      driverId: DriverIdSchema,
+      flowId: z.string().min(1),
+    }),
+    handler: async (p) => {
+      if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      return { cancelled: await harnessProviderService.cancelAuthLogin(p.driverId, p.flowId) };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'drivers.auth.logout',
+    riskClass: 'admin',
+    description: 'Log out of a CLI harness subscription profile and invalidate cached usage/models',
+    inputSchema: z.object({
+      driverId: DriverIdSchema,
+      profileId: z.string().min(1).optional(),
+    }),
+    handler: async (p) => {
+      if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      return harnessProviderService.logoutAuth(p.driverId, p.profileId);
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'tools.list',
+    riskClass: 'read',
+    description: 'List all registered agent tools (built-in, opt-in modules, plugins, and MCP servers)',
+    inputSchema: z.object({ directOnly: z.boolean().optional() }).optional(),
+    handler: async (p) => {
+      const list = p?.directOnly ? tools.listDirectTools() : tools.list();
+      return {
+        tools: list.map((t) => ({
+          name: t.name,
+          riskClass: t.riskClass,
+          description: t.description,
+          exposure: t.exposure ?? 'direct',
+          ...(t.exposureReason ? { exposureReason: t.exposureReason } : {}),
+        })),
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'mcp.servers.list',
+    riskClass: 'read',
+    description: 'List connected out-of-process MCP servers and their pinned tool digests',
+    inputSchema: z.object({}).optional(),
+    handler: async () => ({
+      servers: [...mcpClients.entries()].map(([id, entry]) => {
+        let target = '';
+        if (entry.client.config.url) {
+          try {
+            const u = new URL(entry.client.config.url);
+            target = `${u.origin}${u.pathname}`;
+          } catch {
+            target = redactLocalText(entry.client.config.url);
+          }
+        } else if (entry.client.config.command && entry.client.config.command.length > 0) {
+          target = redactLocalText(entry.client.config.command.join(' '));
+        }
+        return {
+          id,
+          transport: entry.client.config.transport ?? (entry.client.config.url ? 'http' : 'stdio'),
+          target,
+          toolCount: entry.toolNames.length,
+          tools: entry.toolNames,
+          digest: entry.client.getToolsDigest(),
+        };
+      }),
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'mcp.servers.add',
+    riskClass: 'admin',
+    description: 'Connect an out-of-process stdio or HTTP MCP server, persist config, and register its tools',
+    inputSchema: z.object({
+      id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
+      transport: z.enum(['stdio', 'http', 'sse']).optional(),
+      command: z.array(z.string().min(1)).optional(),
+      url: z.string().url().optional(),
+      headers: z.record(z.string(), z.string()).optional(),
+      env: z.record(z.string(), z.string()).optional(),
+      cwd: z.string().optional(),
+      useBubblewrap: z.boolean().optional(),
+      boundary: z.enum(['host-allowed', 'required']).optional(),
+      isolateNetwork: z.boolean().optional(),
+      expectedToolsDigest: z.string().optional(),
+      replace: z.boolean().optional(),
+    }),
+    handler: async (p) => daemon.connectAndPersistMcpServer(p),
+  });
+
+  ctx.registerRpc({
+    method: 'mcp.servers.importProjectConfig',
+    riskClass: 'admin',
+    description: 'Load and connect MCP servers declared in a workspace .mcp.json file',
+    inputSchema: z.object({ workspaceRoot: z.string().min(1) }),
+    handler: async (p) => {
+      const safeRoot = validateWorkspacePath(p.workspaceRoot);
+      const cfgPath = assertWithinWorkspace(safeRoot, '.mcp.json');
+      if (!existsSync(cfgPath)) return { imported: [], warnings: ['No .mcp.json found in workspace'] };
+      const st = statSync(cfgPath);
+      if (!st.isFile() || st.size > 256 * 1024) {
+        throw new Error('.mcp.json must be a regular file under 256 KB');
+      }
+      const ProjectMcpConfigSchema = z.object({
+        mcpServers: z.record(
+          z.string(),
+          z.object({
+            command: z.string().min(1).optional(),
+            args: z.array(z.string()).optional(),
+            url: z.string().url().optional(),
+            headers: z.record(z.string(), z.string()).optional(),
+            env: z.record(z.string(), z.string()).optional(),
+          }),
+        ).optional(),
+      });
+      const parsedCfg = ProjectMcpConfigSchema.parse(JSON.parse(readFileSync(cfgPath, 'utf8')));
+      const imported: string[] = [];
+      const warnings: string[] = [];
+      for (const [id, spec] of Object.entries(parsedCfg.mcpServers ?? {})) {
+        if (!/^[A-Za-z0-9._-]{1,64}$/.test(id)) {
+          warnings.push(`Skipped invalid MCP server ID "${id}"`);
+          continue;
+        }
+        if (mcpClients.has(id)) continue;
+        try {
+          const command = spec.command ? [spec.command, ...(spec.args ?? [])] : undefined;
+          await daemon.connectAndPersistMcpServer({
+            id,
+            transport: spec.url ? 'http' : 'stdio',
+            command,
+            url: spec.url,
+            headers: spec.headers,
+            env: spec.env,
+            cwd: safeRoot,
+            useBubblewrap: true,
+          });
+          imported.push(id);
+        } catch (err) {
+          warnings.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      return { imported, warnings };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'mcp.servers.remove',
+    riskClass: 'admin',
+    description: 'Disconnect an MCP server, remove persisted config & secrets, and unregister its tools',
+    inputSchema: z.object({ id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/) }),
+    handler: async (p) => withKeyedLock(mcpServerLocks, p.id, async () => {
+      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+        throw new Error('Daemon shutting down');
+      }
+      const dbDeleted = sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(p.id).changes > 0;
+      const headersDeleted = secrets.delete(`mcp.${p.id}.headers`);
+      const envDeleted = secrets.delete(`mcp.${p.id}.env`);
+      const oauthDeleted = secrets.delete(mcpOAuthSecretKey(p.id));
+      const secretsDeleted = headersDeleted || envDeleted || oauthDeleted;
+      const entry = mcpClients.get(p.id);
+      if (!entry) return { removed: dbDeleted || secretsDeleted };
+      mcpClients.delete(p.id);
+      for (const name of entry.toolNames) tools.unregister(name);
+      await daemon.evictExternalDriverSessionsForMcpChange();
+      await entry.client.stop().catch(() => {});
+      return { removed: true };
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'mcp.repin',
+    riskClass: 'admin',
+    description: 'Explicitly repin MCP tool schemas for a server after reviewing schema drift',
+    inputSchema: z.object({
+      id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
+      endpoint: z.string().min(1).optional(),
+      tools: z.array(z.object({
+        name: z.string().min(1),
+        description: z.string().optional(),
+        inputSchema: z.unknown().optional(),
+        annotations: z.unknown().optional(),
+        outputSchema: z.unknown().optional(),
+        title: z.string().optional(),
+        _meta: z.unknown().optional(),
+      })).optional(),
+      reconnect: z.boolean().optional(),
+    }),
+    handler: async (p) => {
+      const { pinResult, reconnectCfg } = await withKeyedLock(mcpServerLocks, p.id, async () => {
+        const liveClient = mcpClients.get(p.id);
+        const persisted = sink.db.query<{
+          id: string;
+          transport: string;
+          command_json: string | null;
+          url: string | null;
+          cwd: string;
+          use_bubblewrap: number;
+          boundary: string | null;
+          isolate_network: number;
+          explicit_tools_pin: number;
+        }, [string]>(
+          'SELECT id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, explicit_tools_pin FROM mcp_servers WHERE id = ?',
+        ).get(p.id);
+
+        const transport: 'stdio' | 'http' | 'sse' =
+          liveClient?.client.config.transport
+          ?? (persisted?.transport === 'sse' ? 'sse' : persisted?.transport === 'http' ? 'http' : 'stdio');
+        const url = liveClient?.client.config.url ?? persisted?.url ?? undefined;
+        const command = liveClient?.client.config.command
+          ?? (persisted?.command_json ? (JSON.parse(persisted.command_json) as string[]) : undefined);
+        const persistedBoundary: 'host-allowed' | 'required' | undefined =
+          persisted?.boundary === 'required' || persisted?.boundary === 'host-allowed'
+            ? persisted.boundary
+            : undefined;
+
+        let resolvedEndpoint =
+          p.endpoint
+          ?? liveClient?.client.getPinEndpoint()
+          ?? persisted?.url
+          ?? (command && command.length > 0 ? `stdio:${command.join(' ')}` : undefined)
+          ?? '';
+
+        const liveHeaders = liveClient?.client.config.headers;
+        let liveEnv: Record<string, string> | undefined;
+        if (liveClient?.client.config.env) {
+          const clean: Record<string, string> = {};
+          for (const [k, v] of Object.entries(liveClient.client.config.env)) {
+            if (typeof v === 'string') clean[k] = v;
+          }
+          if (Object.keys(clean).length > 0) liveEnv = clean;
+        }
+
+        let toolsToPin: PinnableMcpTool[] = [];
+        if (p.tools !== undefined) {
+          toolsToPin = p.tools.map((t) => ({
+            name: t.name,
+            ...(t.description !== undefined ? { description: t.description } : {}),
+            ...(t.inputSchema !== undefined ? { inputSchema: t.inputSchema } : {}),
+            ...(t.annotations !== undefined ? { annotations: t.annotations } : {}),
+            ...(t.outputSchema !== undefined ? { outputSchema: t.outputSchema } : {}),
+            ...(t.title !== undefined ? { title: t.title } : {}),
+            ...(t._meta !== undefined ? { _meta: t._meta } : {}),
+          }));
+        } else {
+          // Probe live schemas from the server without pinStore so drifted schemas can be explicitly re-pinned
+          if (!url && (!command || command.length === 0)) {
+            throw new Error(`Cannot repin MCP server "${p.id}": provide explicit tools or configure/connect the server first`);
+          }
+          const savedHeadersRaw = secrets.get(`mcp.${p.id}.headers`);
+          const savedEnvRaw = secrets.get(`mcp.${p.id}.env`);
+          let savedHeaders: Record<string, string> | undefined;
+          let savedEnv: Record<string, string> | undefined;
+          if (savedHeadersRaw) {
+            try { savedHeaders = JSON.parse(savedHeadersRaw) as Record<string, string>; } catch { /* ignore */ }
+          }
+          if (savedEnvRaw) {
+            try { savedEnv = JSON.parse(savedEnvRaw) as Record<string, string>; } catch { /* ignore */ }
+          }
+          const resolvedHeaders = await resolveMcpRecordSecretRefs(secrets, p.id, savedHeaders ?? liveHeaders, 'header');
+          const resolvedEnv = await resolveMcpRecordSecretRefs(secrets, p.id, savedEnv ?? liveEnv, 'env');
+          const oauthKeySuffix = mcpOAuthSecretKey(p.id).slice('GOODVIBES_MCP_OAUTH_'.length);
+          const loadLatestOAuthToken = (): McpOAuthTokenRecord | undefined => {
+            const raw = secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
+            if (!raw) return undefined;
+            try {
+              return JSON.parse(raw) as McpOAuthTokenRecord;
+            } catch {
+              return undefined;
+            }
+          };
+          const savedOAuthToken = loadLatestOAuthToken() ?? liveClient?.client.config.oauthToken;
+          const requireOsContainment = policy.requiresOsContainment();
+          const effectiveCwd = liveClient?.client.config.cwd ?? persisted?.cwd ?? ensurePrivateSafeTmpCwd('goodvibes-mcp');
+          const effectiveBoundary: 'host-allowed' | 'required' | undefined =
+            requireOsContainment ? 'required' : (liveClient?.client.config.boundary ?? persistedBoundary);
+          const effectiveUseBubblewrap = requireOsContainment
+            ? true
+            : (liveClient?.client.config.useBubblewrap ?? (persisted ? persisted.use_bubblewrap !== 0 : true));
+          const effectiveIsolateNetwork =
+            liveClient?.client.config.isolateNetwork ?? (persisted?.isolate_network === 1);
+          let probeActive = true;
+          const probeClient = transport === 'http' || transport === 'sse'
+            ? new McpHttpClient({
+                id: p.id,
+                transport,
+                url,
+                headers: resolvedHeaders,
+                cwd: effectiveCwd,
+                ...(savedOAuthToken ? { oauthToken: savedOAuthToken } : {}),
+                onOAuthTokenRefreshed: (refreshed) => {
+                  if (!probeActive || !persisted || live.daemonStopped || sink.isClosed()) return;
+                  secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, JSON.stringify(refreshed), 'daemon-needed');
+                },
+                oauthOptions: {
+                  ...(daemon.dbPath !== ':memory:' ? { lockDir: join(daemon.dataDir, 'locks') } : {}),
+                  loadLatestToken: () => (probeActive ? loadLatestOAuthToken() : undefined),
+                },
+              })
+            : new McpStdioPluginClient({
+                id: p.id,
+                transport: 'stdio',
+                command,
+                env: resolvedEnv,
+                cwd: effectiveCwd,
+                useBubblewrap: effectiveUseBubblewrap,
+                boundary: effectiveBoundary,
+                isolateNetwork: effectiveIsolateNetwork,
+              });
+          try {
+            await probeClient.start();
+            if (!p.endpoint) {
+              resolvedEndpoint = probeClient.getPinEndpoint();
+            }
+            toolsToPin = [...(await probeClient.listRawTools())];
+          } finally {
+            probeActive = false;
+            await probeClient.stop().catch(() => {});
+          }
+        }
+
+        const pin = mcpPinStore.repinServerToolSchemas(p.id, resolvedEndpoint, toolsToPin);
+        const repinnedDigest = createHash('sha256')
+          .update(
+            JSON.stringify(
+              [...toolsToPin]
+                .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+                .map((t) => ({ name: t.name, hash: canonicalToolSchemaHash(t) })),
+            ),
+          )
+          .digest('hex');
+        if (persisted) {
+          // Persist the exact repinned tools digest (never clearing to NULL) so `reconnect: false`
+          // keeps both server-level digest pinning and per-tool McpToolPinStore enforcement intact.
+          sink.db.query('UPDATE mcp_servers SET expected_digest = ?, updated_at = ? WHERE id = ?').run(repinnedDigest, Date.now(), p.id);
+        }
+
+        const canReconnect = Boolean((liveClient || persisted) && (url || (command && command.length > 0)));
+        if (p.reconnect === true && !canReconnect) {
+          throw new Error(`Cannot reconnect MCP server "${p.id}": server is neither connected nor persisted`);
+        }
+        const nextReconnectCfg = p.reconnect !== false && canReconnect
+          ? {
+              id: p.id,
+              transport,
+              ...(url !== undefined ? { url } : {}),
+              ...(command !== undefined ? { command } : {}),
+              ...(!persisted && liveHeaders !== undefined ? { headers: liveHeaders } : {}),
+              ...(!persisted && liveEnv !== undefined ? { env: liveEnv } : {}),
+              cwd: liveClient?.client.config.cwd ?? persisted?.cwd ?? ensurePrivateSafeTmpCwd('goodvibes-mcp'),
+              expectedToolsDigest: repinnedDigest,
+              hasExplicitToolsPin: liveClient?.hasExplicitToolsPin ?? (persisted?.explicit_tools_pin === 1),
+              useBubblewrap: liveClient?.client.config.useBubblewrap ?? (persisted ? persisted.use_bubblewrap !== 0 : true),
+              ...(liveClient?.client.config.boundary ?? persistedBoundary
+                ? { boundary: liveClient?.client.config.boundary ?? persistedBoundary }
+                : {}),
+              isolateNetwork: liveClient?.client.config.isolateNetwork ?? (persisted?.isolate_network === 1),
+              persist: Boolean(persisted),
+              isPersistedServer: Boolean(persisted),
+              replace: true,
+            }
+          : null;
+
+        return { pinResult: pin, reconnectCfg: nextReconnectCfg };
+      });
+
+      if (reconnectCfg) {
+        const reconnected = await daemon.connectAndPersistMcpServer(reconnectCfg);
+        return { ok: true, ...pinResult, reconnected: true, toolNames: reconnected.toolNames };
+      }
+      return { ok: true, ...pinResult, reconnected: false };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'mcp.oauthStart',
+    riskClass: 'admin',
+    description: 'Start OAuth 2.1 PKCE + RFC 9728/8414/7591 discovery flow for a remote MCP server',
+    inputSchema: z.object({
+      id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
+      serverUrl: z.string().url(),
+      redirectUri: z.string().url(),
+      scope: z.string().optional(),
+      clientId: z.string().min(1).optional(),
+      clientName: z.string().min(1).optional(),
+      allowHttp: z.boolean().optional(),
+    }),
+    handler: async (p) => {
+      const fetchOpts = { ...(p.allowHttp ? { allowHttp: true } : {}) };
+      const prm = await discoverProtectedResourceMetadata(p.serverUrl, fetchOpts);
+      const authServerUrl = prm.authorization_servers[0];
+      if (!authServerUrl) {
+        throw new Error(`Protected resource metadata for "${p.serverUrl}" returned no authorization_servers`);
+      }
+      const asMetadata = await discoverAuthorizationServerMetadata(authServerUrl, fetchOpts);
+      let registration: McpOAuthClientRegistration;
+      if (p.clientId) {
+        registration = {
+          clientId: p.clientId,
+          tokenEndpointAuthMethod: 'none',
+          redirectUris: [p.redirectUri],
+        };
+      } else {
+        registration = await registerMcpOAuthClient(
+          asMetadata,
+          {
+            clientName: p.clientName ?? 'GoodVibes',
+            redirectUris: [p.redirectUri],
+            ...(p.scope ? { scope: p.scope } : {}),
+          },
+          fetchOpts,
+        );
+      }
+      const auth = buildMcpOAuthPkceAuthorization({
+        asMetadata,
+        clientId: registration.clientId,
+        redirectUri: p.redirectUri,
+        resourceUrl: prm.resource,
+        ...(p.scope ? { callerScope: p.scope } : {}),
+        ...(prm.scopes_supported ? { prmScopes: prm.scopes_supported } : {}),
+      });
+      // Prune expired flows (>10 min) and bound map size
+      const now = Date.now();
+      for (const [st, entry] of [...pendingMcpOAuthFlows.entries()]) {
+        if (now - entry.createdAt > 10 * 60_000) pendingMcpOAuthFlows.delete(st);
+      }
+      while (pendingMcpOAuthFlows.size >= 64) {
+        const oldest = pendingMcpOAuthFlows.keys().next().value;
+        if (oldest === undefined) break;
+        pendingMcpOAuthFlows.delete(oldest);
+      }
+      pendingMcpOAuthFlows.set(auth.state, {
+        serverId: p.id,
+        serverUrl: prm.resource,
+        redirectUri: p.redirectUri,
+        codeVerifier: auth.codeVerifier,
+        asMetadata,
+        registration,
+        createdAt: now,
+      });
+      return {
+        state: auth.state,
+        authorizationUrl: auth.authorizationUrl,
+        issuer: asMetadata.issuer,
+        resource: auth.resource,
+        clientId: registration.clientId,
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'mcp.oauthComplete',
+    riskClass: 'admin',
+    description: 'Complete OAuth 2.1 PKCE token exchange for a remote MCP server and store tokens in encrypted vault',
+    inputSchema: z.object({
+      state: z.string().min(1),
+      code: z.string().min(1),
+      iss: z.string().optional(),
+      allowHttp: z.boolean().optional(),
+    }),
+    handler: async (p) => {
+      const pending = pendingMcpOAuthFlows.get(p.state);
+      pendingMcpOAuthFlows.delete(p.state);
+      if (!pending || Date.now() - pending.createdAt > 10 * 60_000) {
+        throw new Error('Invalid or expired MCP OAuth state');
+      }
+      const token = await exchangeMcpOAuthCode(
+        {
+          asMetadata: pending.asMetadata,
+          registration: pending.registration,
+          code: p.code,
+          codeVerifier: pending.codeVerifier,
+          redirectUri: pending.redirectUri,
+          resourceUrl: pending.serverUrl,
+          ...(p.iss !== undefined ? { callbackIss: p.iss } : {}),
+        },
+        { ...(p.allowHttp ? { allowHttp: true } : {}) },
+      );
+      const oauthSuffix = mcpOAuthSecretKey(pending.serverId).slice('GOODVIBES_MCP_OAUTH_'.length);
+      secrets.set(`GOODVIBES_MCP_OAUTH_${oauthSuffix}`, JSON.stringify(token), 'daemon-needed');
+      return {
+        ok: true,
+        serverId: pending.serverId,
+        issuer: token.issuer,
+        resource: token.resource,
+        ...(token.expiresAt !== undefined ? { expiresAt: token.expiresAt } : {}),
+        hasRefreshToken: Boolean(token.refreshToken),
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'plugins.status',
+    riskClass: 'admin',
+    description: 'Inspect sandboxed third-party plugin runtime statuses, trust tiers, active VM count, and all 10 bridged surfaces',
+    inputSchema: z.object({ includeLogs: z.boolean().optional() }).optional(),
+    handler: async (p) => ({
+      allowThirdPartyPlugins,
+      activeVmCount: pluginHost.activeVmCount,
+      plugins: pluginHost.getStatus(),
+      commands: pluginHost.listCommands(),
+      surfaces: pluginHost.getSurfaces(),
+      ...(p?.includeLogs ? { logs: pluginHost.getLogs(50) } : {}),
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'plugins.list',
+    riskClass: 'admin',
+    description: 'List installed sandboxed plugins and their registered tools, commands, hooks, and surfaces',
+    inputSchema: z.object({}).optional(),
+    handler: async () => ({
+      allowThirdPartyPlugins,
+      activeVmCount: pluginHost.activeVmCount,
+      plugins: pluginHost.getStatus(),
+      commands: pluginHost.listCommands(),
+      surfaces: pluginHost.getSurfaces(),
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'plugins.reload',
+    riskClass: 'admin',
+    description: 'Atomically reload installed sandboxed plugins in fresh QuickJS-WASM sandboxes',
+    inputSchema: z.object({}).optional(),
+    handler: async () => {
+      const plugins = await pluginHost.reload();
+      return {
+        ok: true,
+        allowThirdPartyPlugins,
+        activeVmCount: pluginHost.activeVmCount,
+        plugins,
+        commands: pluginHost.listCommands(),
+        surfaces: pluginHost.getSurfaces(),
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'plugins.unload',
+    riskClass: 'admin',
+    description: 'Unload a sandboxed plugin (or all plugins), freeing QuickJS WASM VMs immediately and unregistering all bridged surfaces',
+    inputSchema: z.object({ id: z.string().min(1).optional() }).optional(),
+    handler: async (p) => {
+      const res = await pluginHost.unload(p?.id);
+      return {
+        ok: true,
+        unloaded: res.unloaded,
+        activeVmCount: pluginHost.activeVmCount,
+        plugins: res.statuses,
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'plugins.invokeCommand',
+    riskClass: 'admin',
+    description: 'Invoke a registered sandboxed plugin slash command directly through PluginRuntimeHost',
+    inputSchema: z.object({
+      name: z.string().trim().min(1),
+      args: z.string().optional(),
+      sessionId: z.string().min(1).optional(),
+      workspaceRoot: z.string().min(1).optional(),
+    }),
+    handler: async (p) => {
+      const invoked = await pluginHost.invokeCommand(p.name, p.args ?? '', {
+        ...(p.sessionId ? { sessionId: p.sessionId } : {}),
+        ...(p.workspaceRoot ? { workspaceRoot: validateWorkspacePath(p.workspaceRoot) } : {}),
+      });
+      return { ok: true, ...invoked };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'plugins.invokeGatewayMethod',
+    riskClass: 'write',
+    description: 'Execute a sandboxed plugin-registered gateway method handler',
+    inputSchema: z.object({
+      method: z.string().trim().min(1),
+      args: z.unknown().optional(),
+    }),
+    handler: async (p) => {
+      const rpcTransport = requestRpcTransportStorage.getStore() ?? 'internal';
+      const caller = requestPrincipalStorage.getStore();
+      if (isPeerPrincipal(caller) || isSessionScopedPrincipal(caller)) {
+        throw new Error('Forbidden: peer-link and single-session principals cannot invoke plugin gateway methods.');
+      }
+      const accessLevel: 'public' | 'authenticated' | 'operator' | 'internal' =
+        rpcTransport === 'internal' && !caller
+          ? 'internal'
+          : caller?.kind === 'owner' || (caller?.kind === 'device' && caller.scopes.includes('admin'))
+            ? 'operator'
+            : caller
+              ? 'authenticated'
+              : 'public';
+      const invoked = await pluginHost.invokeGatewayMethod(p.method, p.args, {
+        transport: rpcTransport,
+        accessLevel,
+      });
+      return { ok: true, ...invoked };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'plugins.renderPanel',
+    riskClass: 'read',
+    description: 'Render a sandboxed plugin-registered UI panel',
+    inputSchema: z.object({
+      panelId: z.string().trim().min(1),
+      width: z.number().int().min(10).max(400).optional(),
+      height: z.number().int().min(4).max(200).optional(),
+    }),
+    handler: async (p) => {
+      const caller = requestPrincipalStorage.getStore();
+      if (isPeerPrincipal(caller) || isSessionScopedPrincipal(caller)) {
+        throw new Error('Forbidden: peer-link and single-session principals cannot render plugin panels.');
+      }
+      const rendered = await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24);
+      return { ok: true, ...rendered };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'plugins.invokePanelAction',
+    riskClass: 'write',
+    description: 'Invoke an interactive action on a sandboxed plugin-registered UI panel',
+    inputSchema: z.object({
+      panelId: z.string().trim().min(1),
+      actionId: z.string().trim().min(1),
+      payload: z.unknown().optional(),
+    }),
+    handler: async (p) => {
+      const caller = requestPrincipalStorage.getStore();
+      if (isPeerPrincipal(caller) || isSessionScopedPrincipal(caller)) {
+        throw new Error('Forbidden: peer-link and single-session principals cannot invoke plugin panel actions.');
+      }
+      const invoked = await pluginHost.invokePanelAction(p.panelId, p.actionId, p.payload);
+      const rawResult = invoked.result;
+      const msg =
+        typeof rawResult === 'string'
+          ? rawResult
+          : rawResult && typeof rawResult === 'object' && !Array.isArray(rawResult) && typeof (rawResult as Record<string, unknown>)['message'] === 'string'
+            ? ((rawResult as Record<string, unknown>)['message'] as string)
+            : undefined;
+      return {
+        ok: true,
+        ...invoked,
+        ...(typeof msg === 'string' ? { message: msg } : {}),
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'plugins.sendChannelMessage',
+    riskClass: 'admin',
+    description: 'Send a message through a sandboxed plugin-registered channel',
+    inputSchema: z.object({
+      channelId: z.string().trim().min(1),
+      payload: z.record(z.string(), z.unknown()).optional(),
+      content: z.string().optional(),
+      target: z.string().optional(),
+    }),
+    handler: async (p) => {
+      const messagePayload: Record<string, unknown> = {
+        ...(p.payload ?? {}),
+        ...(p.content !== undefined ? { content: p.content } : {}),
+        ...(p.target !== undefined ? { target: p.target } : {}),
+      };
+      const sent = await pluginHost.sendChannelMessage(p.channelId, messagePayload);
+      return { ok: true, ...sent };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'plugins.respondPrompt',
+    riskClass: 'admin',
+    description: 'Respond to an active interactive plugin UI prompt (select, confirm, or input)',
+    inputSchema: z.object({
+      promptId: z.string().trim().min(1),
+      value: z.union([z.string(), z.boolean()]).optional(),
+      cancelled: z.boolean().optional(),
+    }),
+    handler: async (p) => {
+      const resolved = pluginHost.respondPrompt(p.promptId, p.value, p.cancelled);
+      return { ok: resolved, promptId: p.promptId, resolved };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'providers.discoverModels',
+    riskClass: 'network',
+    description: 'Query live /models endpoint for a provider and return available model IDs',
+    inputSchema: z.object({ providerId: z.string().min(1) }),
+    handler: async (p) => {
+      const spec = BUILTIN_PROVIDERS.find((b) => b.id === p.providerId);
+      if (spec?.apiKeyEnv) {
+        await secrets.resolveRefAsync(spec.apiKeyEnv).catch(() => undefined);
+      }
+      if (spec?.altApiKeyEnv) {
+        await secrets.resolveRefAsync(spec.altApiKeyEnv).catch(() => undefined);
+      }
+      await secrets.warmExternalRefsAsync(undefined, process.env).catch(() => {});
+      const discovered = nativeDriver ? await nativeDriver.discoverProviderModels(p.providerId) : [];
+      if (discovered.length > 0 || spec) {
+        return {
+          providerId: p.providerId,
+          models: discovered,
+        };
+      }
+      // Include declared models for plugin-registered providers instead of returning `[]`
+      const pluginProv = pluginHost.listProviders().find(
+        (prov) => prov.name.toLowerCase() === p.providerId.trim().toLowerCase(),
+      );
+      if (pluginProv) {
+        const pluginModels = pluginProv.models
+          .map((m) => {
+            if (typeof m === 'string') return m.trim();
+            if (m && typeof m === 'object' && !Array.isArray(m)) {
+              const rec = m as Record<string, unknown>;
+              if (typeof rec['id'] === 'string') return rec['id'].trim();
+              if (typeof rec['name'] === 'string') return rec['name'].trim();
+            }
+            return '';
+          })
+          .filter((id) => id.length > 0);
+        return {
+          providerId: p.providerId,
+          models: [...new Set(pluginModels)],
+        };
+      }
+      return {
+        providerId: p.providerId,
+        models: [],
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'models.catalog',
+    riskClass: 'read',
+    description: 'Return unified model catalog merged from live provider discovery, models.dev cache, built-in defaults, and plugin providers/virtual models',
+    inputSchema: z.object({
+      providerId: z.string().min(1).optional(),
+      includeUnconfigured: z.boolean().optional(),
+    }).optional(),
+    handler: async (p) => {
+      const base = nativeDriver
+        ? nativeDriver.modelCatalog.getSnapshot({
+            ...(p?.providerId ? { providerId: p.providerId } : {}),
+            ...(p?.includeUnconfigured !== undefined ? { includeUnconfigured: p.includeUnconfigured } : {}),
+          })
+        : {
+            models: [],
+            fetchedAt: null,
+            stale: false,
+            sources: { modelsDev: 0, liveProviders: 0, builtin: 0 },
+            reports: [],
+          };
+      const existingIds = new Set(base.models.map((m) => m.id));
+      const reservedCatalogPrefixes = new Set<string>([
+        ...RESERVED_BUILTIN_PROVIDER_IDS,
+        ...BUILTIN_PROVIDERS.map((bp) => bp.id.toLowerCase()),
+        'multi',
+      ]);
+      const hasReservedBuiltinPrefix = (rawModelId: string): boolean => {
+        const trimmedId = rawModelId.trim();
+        const slashIdx = trimmedId.indexOf('/');
+        if (slashIdx > 0 && reservedCatalogPrefixes.has(trimmedId.slice(0, slashIdx).toLowerCase())) {
+          return true;
+        }
+        const colonIdx = trimmedId.indexOf(':');
+        if (colonIdx > 0 && reservedCatalogPrefixes.has(trimmedId.slice(0, colonIdx).toLowerCase())) {
+          return true;
+        }
+        return false;
+      };
+      const extraModels: Array<typeof base.models[number]> = [];
+      for (const prov of pluginHost.listProviders()) {
+        if (reservedCatalogPrefixes.has(prov.name.toLowerCase())) continue;
+        if (p?.providerId && prov.name !== p.providerId) continue;
+        for (const rawModel of prov.models) {
+          const rawId = (typeof rawModel === 'string'
+            ? rawModel
+            : rawModel && typeof rawModel === 'object' && !Array.isArray(rawModel)
+              ? (typeof (rawModel as Record<string, unknown>)['id'] === 'string'
+                  ? ((rawModel as Record<string, unknown>)['id'] as string)
+                  : typeof (rawModel as Record<string, unknown>)['name'] === 'string'
+                    ? ((rawModel as Record<string, unknown>)['name'] as string)
+                    : '')
+              : '').trim();
+          if (!rawId) continue;
+          if (hasReservedBuiltinPrefix(rawId)) continue;
+          const slashIdx = rawId.indexOf('/');
+          const alreadyOwnedPrefix =
+            slashIdx > 0 && rawId.slice(0, slashIdx).toLowerCase() === prov.name.toLowerCase();
+          const qualifiedId = alreadyOwnedPrefix ? rawId : `${prov.name}/${rawId}`;
+          if (existingIds.has(qualifiedId)) continue;
+          existingIds.add(qualifiedId);
+          extraModels.push({
+            id: qualifiedId,
+            rawId,
+            bareModelName: rawId,
+            provider: prov.name,
+            displayName: `${rawId} (${prov.name})`,
+            pricingTier: 'unknown',
+            qualityTier: 'unknown',
+            source: 'live',
+            available: true,
+          });
+        }
+      }
+      for (const vm of pluginHost.listVirtualModels()) {
+        if (hasReservedBuiltinPrefix(vm.id)) continue;
+        if (vm.providerName && reservedCatalogPrefixes.has(vm.providerName.toLowerCase())) continue;
+        const providerName = vm.providerName ?? `plugin:${vm.pluginId}`;
+        if (p?.providerId && providerName !== p.providerId && vm.pluginId !== p.providerId) continue;
+        if (existingIds.has(vm.id)) continue;
+        existingIds.add(vm.id);
+        extraModels.push({
+          id: vm.id,
+          rawId: vm.id,
+          bareModelName: vm.id,
+          provider: providerName,
+          displayName: vm.displayName ?? vm.id,
+          pricingTier: 'unknown',
+          qualityTier: 'unknown',
+          source: 'synthetic',
+          available: true,
+        });
+      }
+      if (extraModels.length === 0) return base;
+      return {
+        ...base,
+        models: [...base.models, ...extraModels],
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'models.refresh',
+    riskClass: 'network',
+    description: 'Refresh live models from models.dev, all configured providers, and local OpenAI-compatible runtimes',
+    inputSchema: z.object({
+      force: z.boolean().optional(),
+      providerId: z.string().min(1).optional(),
+      includeModelsDev: z.boolean().optional(),
+    }).optional(),
+    handler: async (p) => {
+      if (!nativeDriver) {
+        return {
+          models: [],
+          fetchedAt: null,
+          stale: false,
+          sources: { modelsDev: 0, liveProviders: 0, builtin: 0 },
+          reports: [],
+          refreshedProviders: 0,
+          added: 0,
+          removed: 0,
+          modelsDevStatus: 'unavailable' as const,
+        };
+      }
+      await secrets.warmExternalRefsAsync().catch(() => {});
+      return nativeDriver.modelCatalog.refresh({
+        ...(p?.force !== undefined ? { force: p.force } : {}),
+        ...(p?.providerId ? { providerId: p.providerId } : {}),
+        ...(p?.includeModelsDev !== undefined ? { includeModelsDev: p.includeModelsDev } : {}),
+      });
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'providers.discoverLocal',
+    riskClass: 'read',
+    description: 'Open local runtime discovery across loopback OpenAI-compatible servers (defaults + custom endpoints) for both main LLMs and local System One models',
+    inputSchema: z.object({
+      timeoutMs: z.number().int().min(250).max(10_000).optional(),
+      includeDefaults: z.boolean().optional(),
+      extraEndpoints: z.array(z.object({
+        id: z.string().optional(),
+        displayName: z.string().optional(),
+        baseUrl: z.string().url(),
+      })).max(24).optional(),
+    }).optional(),
+    handler: async (p) => {
+      if (Array.isArray(p?.extraEndpoints) && p.extraEndpoints.length > 0) {
+        const caller = requestPrincipalStorage.getStore();
+        if (
+          caller?.kind === 'device'
+          && !caller.scopes.includes('admin')
+          && !caller.scopes.includes('network')
+        ) {
+          throw new Error('Forbidden: providers.discoverLocal with extraEndpoints requires owner, admin, or network scope');
+        }
+      }
+      // Also include any custom endpoints saved in daemon settings (`providers.localEndpoints`) or `decision.baseUrl`
+      const savedExtras = sink.getSetting<unknown>('providers.localEndpoints', []);
+      const extraEndpoints: Array<{ readonly id?: string | undefined; readonly displayName?: string | undefined; readonly baseUrl: string }> = [
+        ...(p?.extraEndpoints ?? []),
+      ];
+      if (Array.isArray(savedExtras)) {
+        for (const entry of savedExtras) {
+          if (typeof entry === 'string' && entry.trim()) {
+            extraEndpoints.push({ baseUrl: entry.trim() });
+          } else if (entry && typeof entry === 'object' && typeof (entry as Record<string, unknown>)['baseUrl'] === 'string') {
+            const rec = entry as Record<string, unknown>;
+            extraEndpoints.push({
+              ...(typeof rec['id'] === 'string' ? { id: rec['id'] } : {}),
+              ...(typeof rec['displayName'] === 'string' ? { displayName: rec['displayName'] } : {}),
+              baseUrl: (rec['baseUrl'] as string).trim(),
+            });
+          }
+        }
+      }
+      if (live.currentDecisionTarget?.endpoint && endpointKind(live.currentDecisionTarget.endpoint) === 'local') {
+        extraEndpoints.push({
+          id: 'decision-target',
+          displayName: 'Configured Local Decision Target',
+          baseUrl: live.currentDecisionTarget.endpoint,
+        });
+      }
+      return {
+        runtimes: await discoverLocalOpenAiRuntimes({
+          timeoutMs: p?.timeoutMs,
+          includeDefaults: p?.includeDefaults,
+          extraEndpoints,
+        }),
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'auth.deviceFlow.start',
+    riskClass: 'admin',
+    description: 'Initiate an RFC 8628 OAuth 2.0 Device Authorization Grant flow (e.g. GitHub Copilot / GitHub Enterprise / OpenAI)',
+    inputSchema: z.union([
+      z.object({
+        provider: z.enum(['github-copilot']),
+        domain: z.string().min(1).optional(),
+        scope: z.string().optional(),
+      }),
+      z.object({
+        deviceAuthUrl: z.string().url(),
+        clientId: z.string().min(1),
+        scope: z.string().optional(),
+      }),
+    ]),
+    handler: async (p) => {
+      if ('provider' in p && p.provider === 'github-copilot') {
+        return startCopilotDeviceAuth({ domain: p.domain });
+      }
+      return startDeviceCodeOAuth(p as { deviceAuthUrl: string; clientId: string; scope?: string });
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'auth.deviceFlow.poll',
+    riskClass: 'admin',
+    description: 'Poll an RFC 8628 OAuth 2.0 Device Authorization Grant and store the resulting provider token encrypted at rest',
+    inputSchema: z.union([
+      z.object({
+        provider: z.enum(['github-copilot']),
+        domain: z.string().min(1).optional(),
+        deviceCode: z.string().min(1),
+      }),
+      z.object({
+        tokenUrl: z.string().url(),
+        clientId: z.string().min(1),
+        deviceCode: z.string().min(1),
+        secretKey: z.string().min(1).optional(),
+      }),
+    ]),
+    handler: async (p) => {
+      if ('provider' in p) {
+        const res = await pollCopilotDeviceAuth({ domain: p.domain, deviceCode: p.deviceCode });
+        if (res.status === 'authorized') {
+          const targetKey = 'GITHUB_COPILOT_TOKEN';
+          const valueToStore = res.domain !== 'github.com'
+            ? JSON.stringify({ token: res.accessToken, domain: res.domain })
+            : res.accessToken;
+          secrets.set(targetKey, valueToStore, 'daemon-needed');
+          nativeDriver?.providerHealth.clearProvider('github-copilot');
+          return { status: 'authorized' as const, storedKey: targetKey, domain: res.domain };
+        }
+        return res;
+      }
+      const res = await pollDeviceCodeOAuth(p);
+      if (res.status === 'authorized') {
+        const targetKey = p.secretKey ?? 'GITHUB_COPILOT_TOKEN';
+        secrets.set(targetKey, res.accessToken, 'daemon-needed');
+        nativeDriver?.providerHealth.clearAll();
+        return { status: 'authorized' as const, storedKey: targetKey };
+      }
+      return res;
+    },
+  });
+
+  const pruneSubscriptionFlows = (nowMs = Date.now(), reserveSlot = false): void => {
+    for (const [id, flow] of activeSubscriptionFlows.entries()) {
+      if (flow.status === 'pending' && nowMs > flow.expiresAt) {
+        flow.status = 'expired';
+        flow.completedAt = flow.completedAt ?? nowMs;
+        flow.message = flow.message ?? 'Sign-in flow expired; restart to try again.';
+        cleanupSubscriptionFlow(id);
+      }
+    }
+    for (const [id, flow] of activeSubscriptionFlows.entries()) {
+      if (flow.status !== 'pending') {
+        const terminalAt = flow.completedAt ?? flow.expiresAt;
+        if (nowMs - terminalAt >= TERMINAL_SUBSCRIPTION_FLOW_RETENTION_MS) {
+          cleanupSubscriptionFlow(id);
+          activeSubscriptionFlows.delete(id);
+        }
+      }
+    }
+    const maxAllowed = reserveSlot ? Math.max(0, MAX_SUBSCRIPTION_FLOWS - 1) : MAX_SUBSCRIPTION_FLOWS;
+    while (activeSubscriptionFlows.size > maxAllowed) {
+      let evictId: string | undefined;
+      for (const [id, flow] of activeSubscriptionFlows.entries()) {
+        if (flow.status !== 'pending') {
+          evictId = id;
+          break;
+        }
+      }
+      if (!evictId) {
+        evictId = activeSubscriptionFlows.keys().next().value;
+      }
+      if (!evictId) break;
+      const evicted = activeSubscriptionFlows.get(evictId);
+      if (evicted && evicted.status === 'pending') {
+        evicted.status = 'expired';
+        evicted.completedAt = nowMs;
+      }
+      cleanupSubscriptionFlow(evictId);
+      activeSubscriptionFlows.delete(evictId);
+    }
+  };
+
+  const attachSubscriptionFlowExpiryTimer = (
+    flowId: string,
+    rec: ActiveSubscriptionFlow,
+    ttlMs: number,
+  ): void => {
+    const clampedTtl = Math.max(1_000, Math.min(30 * 60 * 1000, Math.floor(ttlMs)));
+    rec.timeoutTimer = setTimeout(() => {
+      if (rec.status === 'pending') {
+        rec.status = 'expired';
+        rec.completedAt = Date.now();
+        rec.message = 'Sign-in flow expired; restart to try again.';
+      }
+      cleanupSubscriptionFlow(flowId);
+      pruneSubscriptionFlows();
+    }, clampedTtl);
+    (rec.timeoutTimer as unknown as { unref?: () => void }).unref?.();
+  };
+
+  ctx.registerRpc({
+    method: 'auth.subscription.start',
+    riskClass: 'admin',
+    description: 'Start a subscription OAuth sign-in flow (OpenAI ChatGPT/Codex PKCE + local callback, GitHub Copilot device flow, or Claude Code / Codex CLI harness)',
+    inputSchema: z.object({
+      provider: z.enum(['openai-codex', 'github-copilot', 'claude-code', 'codex']),
+      domain: z.string().min(1).optional(),
+      remote: z.boolean().optional(),
+    }),
+    handler: async (p) => {
+      pruneSubscriptionFlows(Date.now(), true);
+      const flowId = `sub_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      if (p.provider === 'openai-codex') {
+        // Release any prior pending OpenAI Codex callback listener on port 1455 so retries never hit EADDRINUSE or stale state
+        for (const [oldId, oldRec] of activeSubscriptionFlows.entries()) {
+          if (oldRec.provider === 'openai-codex') {
+            if (oldRec.status === 'pending') {
+              oldRec.status = 'cancelled';
+              oldRec.completedAt = Date.now();
+              oldRec.message = 'Superseded by a newer sign-in attempt.';
+            }
+            cleanupSubscriptionFlow(oldId);
+          }
+        }
+        const pkce = createOpenAiCodexPkceFlow();
+        const rec: ActiveSubscriptionFlow & {
+          readonly provider: 'openai-codex';
+          readonly kind: 'pkce';
+          authorizationUrl: string;
+          redirectUri: string;
+          localCallbackListening: boolean;
+          readonly state: string;
+          readonly codeVerifier: string;
+        } = {
+          flowId,
+          provider: 'openai-codex',
+          kind: 'pkce',
+          status: 'pending',
+          authorizationUrl: pkce.authorizationUrl,
+          redirectUri: pkce.redirectUri,
+          localCallbackListening: false,
+          expiresAt: pkce.expiresAt,
+          state: pkce.state,
+          codeVerifier: pkce.codeVerifier,
+        };
+        // Bind dual-stack loopback listeners (127.0.0.1:1455 + [::1]:1455) so `http://localhost:1455/auth/callback`
+        // works in every browser regardless of IPv4 vs IPv6 localhost resolution (falls back to paste if port busy).
+        if (!p.remote) {
+          let handlingCallback = false;
+          const handleOAuthCallback = async (req: Request): Promise<Response> => {
+            const url = new URL(req.url);
+            if (url.pathname === '/favicon.ico') {
+              return new Response(null, { status: 204, headers: { connection: 'close' } });
+            }
+            if (url.pathname !== '/auth/callback') {
+              return new Response('Not found', { status: 404, headers: { connection: 'close' } });
+            }
+            if (rec.status === 'authorized') {
+              return new Response(
+                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Signed in to GoodVibes</h2><p>OpenAI ChatGPT / Codex subscription connected. You can close this browser tab.</p></body></html>',
+                { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
+              );
+            }
+            // Validate `state` BEFORE mutating flow state or shutting down the listener so bogus
+            // or unauthenticated loopback requests can NEVER abort an active OAuth sign-in flow.
+            const presentedState = url.searchParams.get('state')?.trim() ?? '';
+            if (!presentedState || !constantTimeEqualUtf8(presentedState, rec.state)) {
+              return new Response(
+                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Invalid sign-in state</h2><p>Missing or mismatched OAuth state parameter.</p></body></html>',
+                { status: 400, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
+              );
+            }
+            if (rec.status !== 'pending' || Date.now() > rec.expiresAt) {
+              if (rec.status === 'pending') {
+                rec.status = 'expired';
+                rec.completedAt = Date.now();
+                rec.message = 'Sign-in flow expired; restart to try again.';
+                cleanupSubscriptionFlow(flowId, { graceful: true });
+              }
+              return new Response(
+                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Sign-in flow expired</h2><p>This sign-in attempt is no longer active. Please restart sign-in from GoodVibes.</p></body></html>',
+                { status: 400, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
+              );
+            }
+            if (handlingCallback || rec.completing) {
+              return new Response(
+                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Completing sign-in…</h2><p>GoodVibes is finishing your OpenAI ChatGPT / Codex sign-in. You can return to GoodVibes.</p></body></html>',
+                { status: 202, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
+              );
+            }
+            handlingCallback = true;
+            rec.completing = true;
+            try {
+              const parsed = parseOpenAiCodexCallbackInput(url.toString(), rec.state);
+              const bundle = await exchangeOpenAiCodexAuthCode({
+                code: parsed.code,
+                codeVerifier: rec.codeVerifier,
+                redirectUri: rec.redirectUri,
+              });
+              secrets.set('OPENAI_CODEX_ACCESS_TOKEN', bundle.accessToken, 'daemon-needed');
+              if (bundle.refreshToken) {
+                secrets.set('OPENAI_CODEX_REFRESH_TOKEN', bundle.refreshToken, 'daemon-needed');
+              }
+              nativeDriver?.providerHealth.clearProvider('openai-codex');
+              rec.status = 'authorized';
+              rec.completedAt = Date.now();
+              rec.message = 'Signed in to OpenAI ChatGPT / Codex subscription.';
+              void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'openai-codex' }).catch(() => {});
+              cleanupSubscriptionFlow(flowId, { graceful: true });
+              return new Response(
+                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Signed in to GoodVibes</h2><p>OpenAI ChatGPT / Codex subscription connected. You can close this browser tab.</p></body></html>',
+                { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
+              );
+            } catch (err) {
+              const rawMsg = err instanceof Error ? err.message : String(err);
+              const safeMsg = redactLocalText(rawMsg, daemon.secretValuesProvider());
+              rec.status = 'error';
+              rec.completedAt = Date.now();
+              rec.message = safeMsg;
+              cleanupSubscriptionFlow(flowId, { graceful: true });
+              return new Response(
+                `<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Sign-in failed</h2><p>${escapeHtml(safeMsg)}</p></body></html>`,
+                { status: 400, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
+              );
+            } finally {
+              handlingCallback = false;
+              rec.completing = false;
+            }
+          };
+          const bound = bindDualStackLoopbackCallbackServer(1455, handleOAuthCallback);
+          if (bound.servers.length > 0) {
+            rec.callbackServers = bound.servers;
+            rec.localCallbackListening = true;
+          } else {
+            rec.localCallbackListening = false;
+          }
+        }
+        attachSubscriptionFlowExpiryTimer(flowId, rec, Math.max(1_000, pkce.expiresAt - Date.now()));
+        activeSubscriptionFlows.set(flowId, rec);
+        return {
+          flowId,
+          provider: rec.provider,
+          kind: rec.kind,
+          status: rec.status,
+          authorizationUrl: rec.authorizationUrl,
+          redirectUri: rec.redirectUri,
+          localCallbackListening: rec.localCallbackListening,
+          expiresInSec: 600,
+        };
+      }
+
+      if (p.provider === 'github-copilot') {
+        const flow = await startCopilotDeviceAuth({ domain: p.domain });
+        const ttlMs = flow.expiresInSec * 1000;
+        const rec: ActiveSubscriptionFlow = {
+          flowId,
+          provider: 'github-copilot',
+          kind: 'device-code',
+          status: 'pending',
+          verificationUri: flow.verificationUri,
+          userCode: flow.userCode,
+          deviceCode: flow.deviceCode,
+          domain: p.domain,
+          expiresAt: Date.now() + ttlMs,
+        };
+        attachSubscriptionFlowExpiryTimer(flowId, rec, ttlMs);
+        activeSubscriptionFlows.set(flowId, rec);
+        return {
+          flowId,
+          provider: 'github-copilot' as const,
+          kind: 'device-code' as const,
+          status: 'pending' as const,
+          verificationUri: flow.verificationUri,
+          userCode: flow.userCode,
+          intervalSec: flow.intervalSec,
+          expiresInSec: flow.expiresInSec,
+        };
+      }
+
+      const started = await harnessProviderService.startAuthLogin(p.provider, { remote: p.remote });
+      const harnessStatus = started.status === 'succeeded' ? 'authorized' : started.status === 'failed' ? 'error' : 'pending';
+      const harnessTtlMs = 10 * 60 * 1000;
+      const harnessRec: ActiveSubscriptionFlow = {
+        flowId,
+        provider: p.provider,
+        kind: 'harness',
+        status: harnessStatus,
+        ...(harnessStatus !== 'pending' ? { completedAt: Date.now() } : {}),
+        authorizationUrl: started.authUrl,
+        message: started.error,
+        harnessFlowId: started.flowId,
+        expiresAt: Date.now() + harnessTtlMs,
+      };
+      if (harnessStatus === 'pending') {
+        attachSubscriptionFlowExpiryTimer(flowId, harnessRec, harnessTtlMs);
+      }
+      activeSubscriptionFlows.set(flowId, harnessRec);
+      return {
+        flowId,
+        provider: p.provider,
+        kind: 'harness' as const,
+        status: harnessStatus,
+        authorizationUrl: started.authUrl,
+        message: started.error,
+        expiresInSec: 600,
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'auth.subscription.status',
+    riskClass: 'admin',
+    description: 'Poll or read the live state of an active subscription OAuth sign-in flow',
+    inputSchema: z.object({ flowId: z.string().min(1) }),
+    handler: async (p) => {
+      pruneSubscriptionFlows();
+      const rec = activeSubscriptionFlows.get(p.flowId);
+      if (!rec) {
+        return { flowId: p.flowId, status: 'expired' as const, message: 'Sign-in flow not found or expired.' };
+      }
+      if (rec.status === 'pending' && Date.now() > rec.expiresAt) {
+        rec.status = 'expired';
+        rec.completedAt = Date.now();
+        rec.message = 'Sign-in flow expired.';
+        cleanupSubscriptionFlow(p.flowId);
+      }
+      if (rec.status === 'pending' && rec.kind === 'device-code' && rec.deviceCode) {
+        const polled = await pollCopilotDeviceAuth({ domain: rec.domain, deviceCode: rec.deviceCode }).catch((err) => ({
+          status: 'error' as const,
+          error: err instanceof Error ? err.message : String(err),
+        }));
+        if (polled.status === 'authorized') {
+          const targetKey = 'GITHUB_COPILOT_TOKEN';
+          const valueToStore = polled.domain !== 'github.com'
+            ? JSON.stringify({ token: polled.accessToken, domain: polled.domain })
+            : polled.accessToken;
+          secrets.set(targetKey, valueToStore, 'daemon-needed');
+          nativeDriver?.providerHealth.clearProvider('github-copilot');
+          rec.status = 'authorized';
+          rec.completedAt = Date.now();
+          rec.message = 'Signed in to GitHub Copilot.';
+          cleanupSubscriptionFlow(p.flowId);
+          void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'github-copilot' }).catch(() => {});
+        } else if (polled.status === 'error') {
+          rec.status = 'error';
+          rec.completedAt = Date.now();
+          rec.message = polled.error || 'GitHub Copilot sign-in failed.';
+          cleanupSubscriptionFlow(p.flowId);
+        }
+      } else if (rec.status === 'pending' && rec.kind === 'harness' && rec.harnessFlowId && (rec.provider === 'claude-code' || rec.provider === 'codex')) {
+        const snap = harnessProviderService.getAuthFlow(rec.provider, rec.harnessFlowId);
+        if (snap) {
+          if (snap.authUrl) rec.authorizationUrl = snap.authUrl;
+          if (snap.status === 'succeeded') {
+            rec.status = 'authorized';
+            rec.completedAt = Date.now();
+            rec.message = `Signed in to ${rec.provider}.`;
+            cleanupSubscriptionFlow(p.flowId);
+          } else if (snap.status === 'failed') {
+            rec.status = 'error';
+            rec.completedAt = Date.now();
+            rec.message = snap.error ?? 'Sign-in failed.';
+            cleanupSubscriptionFlow(p.flowId);
+          } else if (snap.status === 'cancelled') {
+            rec.status = 'cancelled';
+            rec.completedAt = Date.now();
+            rec.message = 'Sign-in cancelled.';
+            cleanupSubscriptionFlow(p.flowId);
+          }
+        }
+      }
+      return {
+        flowId: rec.flowId,
+        provider: rec.provider,
+        kind: rec.kind,
+        status: rec.status,
+        ...(rec.message ? { message: rec.message } : {}),
+        ...(rec.authorizationUrl ? { authorizationUrl: rec.authorizationUrl } : {}),
+        ...(rec.verificationUri ? { verificationUri: rec.verificationUri } : {}),
+        ...(rec.userCode ? { userCode: rec.userCode } : {}),
+        ...(rec.localCallbackListening !== undefined ? { localCallbackListening: rec.localCallbackListening } : {}),
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'auth.subscription.complete',
+    riskClass: 'admin',
+    description: 'Complete a subscription OAuth flow by submitting a pasted callback URL or authorization code',
+    inputSchema: z.object({
+      flowId: z.string().min(1),
+      codeOrUrl: z.string().min(1),
+    }),
+    handler: async (p) => {
+      pruneSubscriptionFlows();
+      const rec = activeSubscriptionFlows.get(p.flowId);
+      if (!rec) throw new Error('Sign-in flow not found or expired');
+      if (Date.now() > rec.expiresAt) {
+        if (rec.status === 'pending') {
+          rec.status = 'expired';
+          rec.completedAt = Date.now();
+          rec.message = 'Sign-in flow expired; restart to try again.';
+          cleanupSubscriptionFlow(p.flowId);
+        }
+        throw new Error('Sign-in flow has expired; restart to try again');
+      }
+      if (rec.status !== 'pending') {
+        throw new Error(`Sign-in flow "${p.flowId}" is no longer pending (status: ${rec.status})`);
+      }
+      if (rec.completing) {
+        throw new Error(`Sign-in flow "${p.flowId}" is already being completed`);
+      }
+      rec.completing = true;
+      try {
+        if (rec.kind === 'pkce' && rec.provider === 'openai-codex' && rec.state && rec.codeVerifier) {
+          const parsed = parseOpenAiCodexCallbackInput(p.codeOrUrl, rec.state);
+          const bundle = await exchangeOpenAiCodexAuthCode({
+            code: parsed.code,
+            codeVerifier: rec.codeVerifier,
+            redirectUri: rec.redirectUri,
+          });
+          secrets.set('OPENAI_CODEX_ACCESS_TOKEN', bundle.accessToken, 'daemon-needed');
+          if (bundle.refreshToken) {
+            secrets.set('OPENAI_CODEX_REFRESH_TOKEN', bundle.refreshToken, 'daemon-needed');
+          }
+          nativeDriver?.providerHealth.clearProvider('openai-codex');
+          rec.status = 'authorized';
+          rec.completedAt = Date.now();
+          rec.message = 'Signed in to OpenAI ChatGPT / Codex subscription.';
+          cleanupSubscriptionFlow(p.flowId);
+          void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'openai-codex' }).catch(() => {});
+          return { status: 'authorized' as const, provider: rec.provider, message: rec.message };
+        }
+        if (rec.kind === 'harness' && rec.harnessFlowId && (rec.provider === 'claude-code' || rec.provider === 'codex')) {
+          const res = await harnessProviderService.submitAuthCode(rec.provider, rec.harnessFlowId, p.codeOrUrl.trim());
+          rec.status = res.status === 'succeeded' ? 'authorized' : res.status === 'failed' ? 'error' : 'pending';
+          if (rec.status !== 'pending') {
+            rec.completedAt = Date.now();
+            cleanupSubscriptionFlow(p.flowId);
+          }
+          rec.message = res.error ?? (rec.status === 'authorized' ? `Signed in to ${rec.provider}.` : undefined);
+          return { status: rec.status, provider: rec.provider, ...(rec.message ? { message: rec.message } : {}) };
+        }
+        throw new Error(`Flow "${p.flowId}" does not accept manual code completion`);
+      } finally {
+        rec.completing = false;
+      }
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'auth.subscription.cancel',
+    riskClass: 'admin',
+    description: 'Cancel an active subscription OAuth sign-in flow and close any callback listener',
+    inputSchema: z.object({ flowId: z.string().min(1) }),
+    handler: async (p) => {
+      const rec = activeSubscriptionFlows.get(p.flowId);
+      if (!rec) return { cancelled: false };
+      rec.status = 'cancelled';
+      cleanupSubscriptionFlow(p.flowId);
+      if (rec.kind === 'harness' && rec.harnessFlowId && (rec.provider === 'claude-code' || rec.provider === 'codex')) {
+        await harnessProviderService.cancelAuthLogin(rec.provider, rec.harnessFlowId).catch(() => {});
+      }
+      activeSubscriptionFlows.delete(p.flowId);
+      return { cancelled: true };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'auth.subscription.logout',
+    riskClass: 'admin',
+    description: 'Sign out of a subscription provider and remove stored encrypted tokens',
+    inputSchema: z.object({
+      provider: z.enum(['openai-codex', 'github-copilot', 'claude-code', 'codex']),
+    }),
+    handler: async (p) => {
+      if (p.provider === 'openai-codex') {
+        secrets.delete('OPENAI_CODEX_ACCESS_TOKEN');
+        secrets.delete('OPENAI_CODEX_REFRESH_TOKEN');
+        nativeDriver?.providerHealth.clearProvider('openai-codex');
+        return { loggedOut: true, provider: p.provider };
+      }
+      if (p.provider === 'github-copilot') {
+        secrets.delete('GITHUB_COPILOT_TOKEN');
+        nativeDriver?.providerHealth.clearProvider('github-copilot');
+        return { loggedOut: true, provider: p.provider };
+      }
+      await harnessProviderService.logoutAuth(p.provider);
+      return { loggedOut: true, provider: p.provider };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'drivers.status',
+    riskClass: 'read',
+    description: 'Probe status of all registered AgentDrivers',
+    inputSchema: z.object({}).optional(),
+    handler: async () => {
+      const statuses = await drivers.probeAll();
+      sink.setDriverStatuses(statuses);
+      return { drivers: statuses };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'drivers.setDefault',
+    riskClass: 'admin',
+    description: 'Set the default driver for unmapped providers (recommended: native)',
+    inputSchema: z.object({ driverId: DriverIdSchema }),
+    handler: async (p) => {
+      if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      assertDriverAllowedByManagedPolicy(p.driverId);
+      const next = engine.setDefaultDriver(p.driverId);
+      notifySettingChanged('drivers.default', next);
+      syncClusterSetting('drivers.default', next);
+      return { defaultDriver: next };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'drivers.setProvider',
+    riskClass: 'admin',
+    description: 'Map a provider family (anthropic, openai, google, meta) to a concurrent CLI harness',
+    inputSchema: z.object({ provider: z.string().min(1), driverId: DriverIdSchema }),
+    handler: async (p) => {
+      if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      assertDriverAllowedByManagedPolicy(p.driverId);
+      const canonical = assertProviderDriverCompatible(p.provider, p.driverId);
+      const next = engine.setProviderDriver(canonical, p.driverId);
+      notifySettingChanged('drivers.providers', next);
+      syncClusterSetting('drivers.providers', next);
+      return { providerDrivers: next };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'providers.health',
+    riskClass: 'read',
+    description: 'Inspect live provider health holds (rate limits, auth errors, transient outages)',
+    inputSchema: z.object({}).optional(),
+    handler: async () => ({ health: nativeDriver?.providerHealth.readHealth() ?? {} }),
+  });
+
+  ctx.registerRpc({
+    method: 'providers.contextWindows',
+    riskClass: 'read',
+    description: 'Inspect learned, overridden, and resolved model context windows',
+    inputSchema: z.object({ model: z.string().min(1).optional() }).optional(),
+    handler: async (p) => ({
+      ...(p?.model && nativeDriver ? { resolved: nativeDriver.contextWindows.resolve(p.model) } : {}),
+      registry: nativeDriver?.contextWindows.snapshot() ?? { overrides: {}, observed: {}, accepted: {} },
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'providers.contextWindows.setOverride',
+    riskClass: 'admin',
+    description: 'Set or clear a user context window override for a model',
+    inputSchema: z.object({ model: z.string().min(1), tokens: z.number().int().nullable() }),
+    handler: async (p) => {
+      if (!nativeDriver) throw new Error('Native driver is not active');
+      nativeDriver.contextWindows.setOverride(p.model, p.tokens);
+      return { ok: true, resolved: nativeDriver.contextWindows.resolve(p.model) };
+    },
+  });
+}

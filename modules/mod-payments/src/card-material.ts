@@ -222,8 +222,24 @@ export class CardMaterialStore {
       const digits = mat.number.replace(/[\s-]/g, '');
       if (digits.length >= 12 && /^\d+$/.test(digits)) {
         out.add(digits);
-        out.add(digits.replace(/(.{4})(?=.)/g, '$1 '));
-        out.add(digits.replace(/(.{4})(?=.)/g, '$1-'));
+        const delims = [' ', '-', '+', '/', '%20', '%2D'] as const;
+        for (const delim of delims) {
+          out.add(digits.replace(/(.{4})(?=.)/g, `$1${delim}`));
+        }
+        // AMEX 15-digit 4-6-5 grouping
+        if (digits.length === 15) {
+          const parts = [digits.slice(0, 4), digits.slice(4, 10), digits.slice(10, 15)];
+          for (const delim of delims) {
+            out.add(parts.join(delim));
+          }
+        }
+        // Diners Club 14-digit 4-6-4 grouping
+        if (digits.length === 14) {
+          const parts = [digits.slice(0, 4), digits.slice(4, 10), digits.slice(10, 14)];
+          for (const delim of delims) {
+            out.add(parts.join(delim));
+          }
+        }
       }
     }
     return [...out];

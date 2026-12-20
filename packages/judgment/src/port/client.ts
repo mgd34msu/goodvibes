@@ -201,6 +201,7 @@ export async function requestWithoutDeadline(
       await response.body?.cancel().catch(() => undefined);
       throw new JudgmentError('rejected', `Redirect rejected for judgment endpoint (HTTP ${response.status})`, {
         status: response.status,
+        reason: 'endpoint-status',
       });
     }
     text = await interruptible(readTextBounded(response, MAX_RESPONSE_BYTES, signal), signal);

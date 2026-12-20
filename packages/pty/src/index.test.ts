@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { applyStreamingChunkRedaction, PtyManager, sanitizeTerminalOutput } from './index.ts';
+import { applyStreamingChunkRedaction, flushStreamingChunkRedaction, PtyManager, sanitizeTerminalOutput } from './index.ts';
 
 describe('pty', () => {
   test('spawns interactive shell, captures output events, resizes, and terminates cleanly', async () => {
@@ -17,14 +17,19 @@ describe('pty', () => {
       }
     });
 
-    const info = mgr.create({ cwd: tmpdir(), shell: '/bin/sh', cols: 100, rows: 30 });
-    expect(mgr.list().length).toBe(1);
-    mgr.resize(info.ptyId, 140, 40);
-    mgr.write(info.ptyId, 'echo GV_PTY_OK\n');
-    await gotOutput;
-    expect(mgr.readBuffer(info.ptyId)).toContain('GV_PTY_OK');
-    await mgr.kill(info.ptyId);
-    expect(mgr.list().length).toBe(0);
+    const cwd = mkdtempSync(join(tmpdir(), 'gv-pty-basic-'));
+    try {
+      const info = mgr.create({ cwd, shell: '/bin/sh', cols: 100, rows: 30 });
+      expect(mgr.list().length).toBe(1);
+      mgr.resize(info.ptyId, 140, 40);
+      mgr.write(info.ptyId, 'echo GV_PTY_OK\n');
+      await gotOutput;
+      expect(mgr.readBuffer(info.ptyId)).toContain('GV_PTY_OK');
+      await mgr.kill(info.ptyId);
+      expect(mgr.list().length).toBe(0);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 
   test('rejects disallowed shells, relative paths, non-existent explicit shells, untrusted paths, and restricted cwds', () => {
@@ -35,10 +40,10 @@ describe('pty', () => {
       writeFileSync(untrustedSh, '#!/bin/sh\necho hi\n', 'utf8');
       chmodSync(untrustedSh, 0o755);
 
-      expect(() => mgr.create({ cwd: tmpdir(), shell: '/usr/bin/python3' })).toThrow(/Unsupported PTY shell/i);
-      expect(() => mgr.create({ cwd: tmpdir(), shell: './sh' })).toThrow(/Relative PTY shell path/i);
-      expect(() => mgr.create({ cwd: tmpdir(), shell: '/tmp/nonexistent-dir-999/sh' })).toThrow(/PTY shell not found/i);
-      expect(() => mgr.create({ cwd: tmpdir(), shell: untrustedSh })).toThrow(/untrusted PTY shell/i);
+      expect(() => mgr.create({ cwd: fakeDir, shell: '/usr/bin/python3' })).toThrow(/Unsupported PTY shell/i);
+      expect(() => mgr.create({ cwd: fakeDir, shell: './sh' })).toThrow(/Relative PTY shell path/i);
+      expect(() => mgr.create({ cwd: fakeDir, shell: '/tmp/nonexistent-dir-999/sh' })).toThrow(/PTY shell not found/i);
+      expect(() => mgr.create({ cwd: fakeDir, shell: untrustedSh })).toThrow(/untrusted PTY shell/i);
       expect(() => mgr.create({ cwd: '/', shell: '/bin/sh' })).toThrow(/system root/i);
       expect(() => mgr.create({ cwd: '/etc', shell: '/bin/sh' })).toThrow(/system root/i);
       expect(() => mgr.create({ cwd: '/etc/ssl', shell: '/bin/sh' })).toThrow(/system root/i);
@@ -115,22 +120,24 @@ describe('pty', () => {
     const p1 = `prefix:${customSecret.slice(0, 34)}`;
     const c1 = applyStreamingChunkRedaction(customState, p1, 64 * 1024, [customSecret]);
     const o1 = customState.totalChars;
+    expect(c1).toBe('prefix:');
+    expect(c1).not.toContain(customSecret.slice(0, 10));
     expect(o1).toBe(c1.length);
     customEvents.push({ chunk: c1, offset: o1 });
 
     const p2 = `${customSecret.slice(34)}\nDONE_TAIL\n`;
     const c2 = applyStreamingChunkRedaction(customState, p2, 64 * 1024, [customSecret]);
     const o2 = customState.totalChars;
-    // staleSuffix (34) > newSuffix (c2.length), yet offset MUST stay strictly monotonic
+    // StreamingSecretScrubber holds back the partial secret across chunk 1 so chunk 2 emits the redaction cleanly
     expect(c2.length).toBeLessThan(34);
     expect(o2).toBeGreaterThan(o1);
     expect(o2 - c2.length).toBe(o1);
     customEvents.push({ chunk: c2, offset: o2 });
 
-    // Capture reconnect snapshot right after cross-chunk redaction (buffer.length < totalChars)
+    // Capture reconnect snapshot right after cross-chunk redaction (buffer.length stays aligned with totalChars)
     const snapBuffer = customState.buffer;
     const snapTotalChars = customState.totalChars;
-    expect(snapBuffer.length).toBeLessThan(snapTotalChars);
+    expect(snapBuffer.length).toBe(snapTotalChars);
     expect(snapBuffer).not.toContain(customSecret);
     expect(snapBuffer).toContain('[REDACTED');
     expect(snapBuffer).toContain('\nDONE_TAIL\n');
@@ -200,28 +207,33 @@ describe('pty', () => {
       if (ev.type === 'pty.exited') resolveExited();
     });
 
-    const pipeInfo = mgr.create({ cwd: tmpdir(), shell: '/bin/sh', forcePipe: true });
-    expect(pipeInfo.isNativePty).toBe(false);
-    mgr.write(pipeInfo.ptyId, 'echo FINAL_PIPE_LINE\nexit 0\n');
-    await exited;
-
-    // Buffer remains readable AFTER `pty.exited`!
-    expect(mgr.list().length).toBe(0);
-    const snap = mgr.readBufferSnapshot(pipeInfo.ptyId);
-    expect(snap.buffer).toContain('FINAL_PIPE_LINE');
-    expect(snap.totalChars).toBeGreaterThan(0);
-
-    // Enforce 16 active session cap
-    const opened: string[] = [];
+    const cwd = mkdtempSync(join(tmpdir(), 'gv-pty-pipe-'));
     try {
-      for (let i = 0; i < 16; i += 1) {
-        opened.push(mgr.create({ cwd: tmpdir(), shell: '/bin/sh', forcePipe: true }).ptyId);
+      const pipeInfo = mgr.create({ cwd, shell: '/bin/sh', forcePipe: true });
+      expect(pipeInfo.isNativePty).toBe(false);
+      mgr.write(pipeInfo.ptyId, 'echo FINAL_PIPE_LINE\nexit 0\n');
+      await exited;
+
+      // Buffer remains readable AFTER `pty.exited`!
+      expect(mgr.list().length).toBe(0);
+      const snap = mgr.readBufferSnapshot(pipeInfo.ptyId);
+      expect(snap.buffer).toContain('FINAL_PIPE_LINE');
+      expect(snap.totalChars).toBeGreaterThan(0);
+
+      // Enforce 16 active session cap
+      const opened: string[] = [];
+      try {
+        for (let i = 0; i < 16; i += 1) {
+          opened.push(mgr.create({ cwd, shell: '/bin/sh', forcePipe: true }).ptyId);
+        }
+        expect(() => mgr.create({ cwd, shell: '/bin/sh', forcePipe: true })).toThrow(/Maximum active PTY sessions \(16\)/i);
+      } finally {
+        await mgr.killAll();
       }
-      expect(() => mgr.create({ cwd: tmpdir(), shell: '/bin/sh', forcePipe: true })).toThrow(/Maximum active PTY sessions \(16\)/i);
+      expect(mgr.list().length).toBe(0);
     } finally {
-      await mgr.killAll();
+      rmSync(cwd, { recursive: true, force: true });
     }
-    expect(mgr.list().length).toBe(0);
   });
 
   test('readBufferSnapshot vtBuffer preserves CRLF and SGR colors while stripping OSC 52 and redacting secrets', async () => {
@@ -237,30 +249,35 @@ describe('pty', () => {
       () => [customSecret],
     );
 
-    const info = mgr.create({ cwd: tmpdir(), shell: '/bin/sh', forcePipe: true });
-    mgr.write(
-      info.ptyId,
-      `printf '\\033[32mGREEN_OK\\033[0m\\r\\n\\033]52;c;c2VjcmV0X2NsaXA=\\007custom=${customSecret} api=${syntheticApiKey}\\r\\nDONE_VT\\r\\n'\nexit 0\n`,
-    );
-    await exited;
+    const cwd = mkdtempSync(join(tmpdir(), 'gv-pty-vt-'));
+    try {
+      const info = mgr.create({ cwd, shell: '/bin/sh', forcePipe: true });
+      mgr.write(
+        info.ptyId,
+        `printf '\\033[32mGREEN_OK\\033[0m\\r\\n\\033]52;c;c2VjcmV0X2NsaXA=\\007custom=${customSecret} api=${syntheticApiKey}\\r\\nDONE_VT\\r\\n'\nexit 0\n`,
+      );
+      await exited;
 
-    const snap = mgr.readBufferSnapshot(info.ptyId);
-    // vtBuffer preserves ANSI SGR color sequences and CRLF line breaks for xterm.js hydration
-    expect(snap.vtBuffer).toContain('\x1b[32mGREEN_OK\x1b[0m\r\n');
-    expect(snap.vtBuffer).toContain('DONE_VT\r\n');
-    // vtBuffer strips dangerous OSC 52 clipboard injection and redacts both custom and pattern secrets
-    expect(snap.vtBuffer).not.toContain('\x1b]52');
-    expect(snap.vtBuffer).not.toContain('c2VjcmV0X2NsaXA=');
-    expect(snap.vtBuffer).not.toContain(customSecret);
-    expect(snap.vtBuffer).not.toContain(syntheticApiKey);
-    expect(snap.vtBuffer).toContain('[REDACTED');
+      const snap = mgr.readBufferSnapshot(info.ptyId);
+      // vtBuffer preserves ANSI SGR color sequences and CRLF line breaks for xterm.js hydration
+      expect(snap.vtBuffer).toContain('\x1b[32mGREEN_OK\x1b[0m\r\n');
+      expect(snap.vtBuffer).toContain('DONE_VT\r\n');
+      // vtBuffer strips dangerous OSC 52 clipboard injection and redacts both custom and pattern secrets
+      expect(snap.vtBuffer).not.toContain('\x1b]52');
+      expect(snap.vtBuffer).not.toContain('c2VjcmV0X2NsaXA=');
+      expect(snap.vtBuffer).not.toContain(customSecret);
+      expect(snap.vtBuffer).not.toContain(syntheticApiKey);
+      expect(snap.vtBuffer).toContain('[REDACTED');
 
-    // Plain sanitized buffer strips ANSI SGR escapes as well as OSC 52 and secrets
-    expect(snap.buffer).toContain('GREEN_OK');
-    expect(snap.buffer).not.toContain('\x1b');
-    expect(snap.buffer).not.toContain('c2VjcmV0X2NsaXA=');
-    expect(snap.buffer).not.toContain(customSecret);
-    expect(snap.buffer).not.toContain(syntheticApiKey);
+      // Plain sanitized buffer strips ANSI SGR escapes as well as OSC 52 and secrets
+      expect(snap.buffer).toContain('GREEN_OK');
+      expect(snap.buffer).not.toContain('\x1b');
+      expect(snap.buffer).not.toContain('c2VjcmV0X2NsaXA=');
+      expect(snap.buffer).not.toContain(customSecret);
+      expect(snap.buffer).not.toContain(syntheticApiKey);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 
   test('pipe fallback drains stdout and stderr completely before archiving and emitting pty.exited', async () => {
@@ -277,25 +294,180 @@ describe('pty', () => {
       }
     });
 
-    const info = mgr.create({ cwd: tmpdir(), shell: '/bin/sh', forcePipe: true });
-    // Burst output to both stdout and stderr right before immediate exit
-    mgr.write(
-      info.ptyId,
-      'i=1; while [ "$i" -le 40 ]; do echo "OUT_LINE_$i"; echo "ERR_LINE_$i" >&2; i=$((i+1)); done; echo "FINAL_SENTINEL_OUT"; echo "FINAL_SENTINEL_ERR" >&2; exit 0\n',
-    );
-    await exited;
+    const cwd = mkdtempSync(join(tmpdir(), 'gv-pty-drain-'));
+    try {
+      const info = mgr.create({ cwd, shell: '/bin/sh', forcePipe: true });
+      // Burst output to both stdout and stderr right before immediate exit
+      mgr.write(
+        info.ptyId,
+        'i=1; while [ "$i" -le 40 ]; do echo "OUT_LINE_$i"; echo "ERR_LINE_$i" >&2; i=$((i+1)); done; echo "FINAL_SENTINEL_OUT"; echo "FINAL_SENTINEL_ERR" >&2; exit 0\n',
+      );
+      await exited;
 
-    const exitIdx = events.findIndex((e) => e.type === 'pty.exited');
-    expect(exitIdx).toBeGreaterThan(0);
-    // Zero output events emitted after pty.exited
-    expect(events.slice(exitIdx + 1)).toEqual([]);
+      const exitIdx = events.findIndex((e) => e.type === 'pty.exited');
+      expect(exitIdx).toBeGreaterThan(0);
+      // Zero output events emitted after pty.exited
+      expect(events.slice(exitIdx + 1)).toEqual([]);
 
-    const snap = mgr.readBufferSnapshot(info.ptyId);
-    expect(snap.buffer).toContain('OUT_LINE_1');
-    expect(snap.buffer).toContain('OUT_LINE_40');
-    expect(snap.buffer).toContain('ERR_LINE_1');
-    expect(snap.buffer).toContain('ERR_LINE_40');
-    expect(snap.buffer).toContain('FINAL_SENTINEL_OUT');
-    expect(snap.buffer).toContain('FINAL_SENTINEL_ERR');
+      const snap = mgr.readBufferSnapshot(info.ptyId);
+      expect(snap.buffer).toContain('OUT_LINE_1');
+      expect(snap.buffer).toContain('OUT_LINE_40');
+      expect(snap.buffer).toContain('ERR_LINE_1');
+      expect(snap.buffer).toContain('ERR_LINE_40');
+      expect(snap.buffer).toContain('FINAL_SENTINEL_OUT');
+      expect(snap.buffer).toContain('FINAL_SENTINEL_ERR');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test('reaps orphaned background children on pipe-fallback normal exit and when spawned during kill() SIGTERM grace period', async () => {
+    if (process.platform !== 'linux' || !Bun.which('setsid')) {
+      return;
+    }
+    const isLiveNonZombie = (pid: number): boolean => {
+      if (!Number.isInteger(pid) || pid <= 1) return false;
+      try {
+        process.kill(pid, 0);
+      } catch {
+        return false;
+      }
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const closeParen = stat.lastIndexOf(')');
+        const state = closeParen >= 0 ? stat.slice(closeParen + 1).trim().charAt(0) : '';
+        return state !== 'Z' && state !== 'X' && state !== 'x';
+      } catch {
+        return false;
+      }
+    };
+
+    const tmpDir = mkdtempSync(join(tmpdir(), 'gv-pty-orphan-'));
+    const trapPidFile = join(tmpDir, 'trap-child.pid');
+    let normalBgPid = 0;
+    let trapBgPid = 0;
+    try {
+      // 1. Pipe-fallback normal exit with surviving background child
+      let normalBuf = '';
+      let resolveNormalExited!: () => void;
+      const normalExited = new Promise<void>((r) => { resolveNormalExited = r; });
+      const mgr1 = new PtyManager((ev) => {
+        if (ev.type === 'pty.output') {
+          normalBuf += ev.chunk;
+        } else if (ev.type === 'pty.exited') {
+          resolveNormalExited();
+        }
+      });
+      const info1 = mgr1.create({ cwd: tmpDir, shell: '/bin/sh', forcePipe: true });
+      mgr1.write(info1.ptyId, 'sleep 60 >/dev/null 2>&1 & echo "BG_PID:$!"; exit 0\n');
+      await normalExited;
+      const bgMatch = /BG_PID:(\d+)/.exec(normalBuf);
+      expect(bgMatch?.[1]).toBeDefined();
+      normalBgPid = Number.parseInt(bgMatch![1]!, 10);
+      // killAll() awaits exitingCleanups (normal-exit orphan reaper)
+      await mgr1.killAll();
+      expect(isLiveNonZombie(normalBgPid)).toBe(false);
+
+      // 2. Shell traps SIGTERM, forks a background child, and exits within kill() grace period
+      let readyBuf = '';
+      let resolveReady!: () => void;
+      const ready = new Promise<void>((r) => { resolveReady = r; });
+      const mgr2 = new PtyManager((ev) => {
+        if (ev.type === 'pty.output') {
+          readyBuf += ev.chunk;
+          if (readyBuf.includes('TRAP_READY')) resolveReady();
+        }
+      });
+      const info2 = mgr2.create({ cwd: tmpDir, shell: '/bin/sh', forcePipe: true });
+      mgr2.write(
+        info2.ptyId,
+        `trap 'sleep 60 >/dev/null 2>&1 & echo "$!" > "${trapPidFile}"; exit 0' TERM; echo TRAP_READY; sleep 60 >/dev/null 2>&1 & wait\n`,
+      );
+      await ready;
+      await mgr2.kill(info2.ptyId);
+      if (existsSync(trapPidFile)) {
+        const rawPid = readFileSync(trapPidFile, 'utf8').trim();
+        trapBgPid = Number.parseInt(rawPid, 10);
+        expect(trapBgPid).toBeGreaterThan(1);
+        expect(isLiveNonZombie(trapBgPid)).toBe(false);
+      }
+    } finally {
+      for (const pid of [normalBgPid, trapBgPid]) {
+        if (pid > 1) {
+          try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+        }
+      }
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('redacts cross-chunk VT line-editing secrets (\\b, standalone \\r, split CSI cursor-left, and split PEM header + \\b body)', () => {
+    const ghPrefix = 'ghp' + '_';
+    const ghTail = '123456789012345678901234567890123456';
+    const fullGhToken = `${ghPrefix}${ghTail}`;
+
+    // 1. Cross-chunk `\b` backspace reconstruction
+    const bsState = { buffer: '', rawTail: '', totalChars: 0 };
+    const bs1 = applyStreamingChunkRedaction(bsState, `${ghPrefix}${ghTail.slice(0, 20)}X`, 64 * 1024);
+    const bs2 = applyStreamingChunkRedaction(bsState, `\b${ghTail.slice(20)}\n`, 64 * 1024);
+    const bs3 = flushStreamingChunkRedaction(bsState, 64 * 1024);
+    const bsAll = bs1 + bs2 + bs3;
+    expect(bsAll).toContain('[REDACTED');
+    expect(bsAll).not.toContain(fullGhToken);
+    expect(bsAll).not.toContain(`${ghPrefix}${ghTail.slice(0, 20)}`);
+    expect(bsState.buffer).not.toContain(fullGhToken);
+    expect(sanitizeTerminalOutput(bsState.buffer)).not.toContain(fullGhToken);
+    expect(bsState.totalChars).toBe(bsAll.length);
+
+    // 2. Cross-chunk standalone `\r` overwrite reconstruction
+    const crState = { buffer: '', rawTail: '', totalChars: 0 };
+    const cr1 = applyStreamingChunkRedaction(crState, `xxxx${ghTail}`, 64 * 1024);
+    const cr2 = applyStreamingChunkRedaction(crState, `\r${ghPrefix}\n`, 64 * 1024);
+    const cr3 = flushStreamingChunkRedaction(crState, 64 * 1024);
+    const crAll = cr1 + cr2 + cr3;
+    expect(crAll).toContain('[REDACTED');
+    expect(crAll).not.toContain(ghPrefix);
+    expect(crAll).not.toContain(fullGhToken);
+    expect(sanitizeTerminalOutput(crState.buffer)).not.toContain(fullGhToken);
+    expect(crState.totalChars).toBe(crAll.length);
+
+    // 3. Split CSI horizontal cursor-left (`\x1b[` + `1D`) across chunks
+    const csiState = { buffer: '', rawTail: '', totalChars: 0 };
+    const csi1 = applyStreamingChunkRedaction(csiState, `${ghPrefix}${ghTail.slice(0, 20)}X\x1b[`, 64 * 1024);
+    const csi2 = applyStreamingChunkRedaction(csiState, `1D${ghTail.slice(20)}\n`, 64 * 1024);
+    const csi3 = flushStreamingChunkRedaction(csiState, 64 * 1024);
+    const csiAll = csi1 + csi2 + csi3;
+    expect(csiAll).toContain('[REDACTED');
+    expect(csiAll).not.toContain(fullGhToken);
+    expect(csiAll).not.toContain(`${ghPrefix}${ghTail.slice(0, 20)}`);
+    expect(csiState.totalChars).toBe(csiAll.length);
+
+    // 4. Split PEM private key header across chunks followed by `\b` in PEM body must stay inside PEM swallow state
+    const pemBeginA = '-----BEGIN ';
+    const pemBeginB = 'PRIVATE KEY-----\n';
+    const pemBodySecret = 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCX';
+    const pemEnd = '-----END PRIVATE KEY-----\n';
+    const pemState = { buffer: '', rawTail: '', totalChars: 0 };
+    const p1 = applyStreamingChunkRedaction(pemState, pemBeginA, 64 * 1024);
+    const p2 = applyStreamingChunkRedaction(pemState, pemBeginB, 64 * 1024);
+    const p3 = applyStreamingChunkRedaction(pemState, `${pemBodySecret}Z\bY\n`, 64 * 1024);
+    const p4 = applyStreamingChunkRedaction(pemState, `${pemEnd}AFTER_PEM\n`, 64 * 1024);
+    const p5 = flushStreamingChunkRedaction(pemState, 64 * 1024);
+    const pemAll = p1 + p2 + p3 + p4 + p5;
+    expect(pemAll).toContain('[REDACTED_PRIVATE_KEY]');
+    expect(pemAll).toContain('AFTER_PEM');
+    expect(pemAll).not.toContain(pemBodySecret);
+    expect(pemState.totalChars).toBe(pemAll.length);
+
+    // 5. Vault extraSecret split across `\b` across chunks
+    const vaultSecret = 'vault-cross-chunk-secret-value-998877';
+    const vState = { buffer: '', rawTail: '', totalChars: 0 };
+    const v1 = applyStreamingChunkRedaction(vState, `tok=${vaultSecret.slice(0, 18)}Q`, 64 * 1024, [vaultSecret]);
+    const v2 = applyStreamingChunkRedaction(vState, `\b${vaultSecret.slice(18)}\n`, 64 * 1024, [vaultSecret]);
+    const v3 = flushStreamingChunkRedaction(vState, 64 * 1024, [vaultSecret]);
+    const vAll = v1 + v2 + v3;
+    expect(vAll).toContain('[REDACTED');
+    expect(vAll).not.toContain(vaultSecret);
+    expect(vState.totalChars).toBe(vAll.length);
   });
 });

@@ -19,10 +19,16 @@ export interface WorkflowRetryPolicy {
   readonly multiplier?: number | undefined;
 }
 
+export type WorkflowStepKind = 'prompt' | 'tool' | 'approval';
+
 export interface WorkflowStepDef {
   readonly id: string;
   readonly name: string;
+  readonly kind?: WorkflowStepKind | undefined;
   readonly prompt: string;
+  readonly toolName?: string | undefined;
+  readonly toolInput?: Readonly<Record<string, unknown>> | undefined;
+  readonly choices?: readonly string[] | undefined;
   readonly dependsOn?: readonly string[] | undefined;
   readonly when?: WorkflowCondition | undefined;
   readonly onDependencyFailure?: 'skip' | 'run' | 'fail' | undefined;
@@ -37,27 +43,64 @@ export interface WorkflowDefinition {
   readonly steps: readonly WorkflowStepDef[];
 }
 
+export interface WorkflowPendingApproval {
+  readonly stepId: string;
+  readonly stepName: string;
+  readonly prompt: string;
+  readonly choices?: readonly string[] | undefined;
+  readonly requestedAt: number;
+}
+
+export interface WorkflowStepApprovalDecision {
+  readonly decision: 'approve' | 'reject';
+  readonly choice?: string | undefined;
+  readonly note?: string | undefined;
+  readonly decidedAt: number;
+}
+
 export interface WorkflowStepResult {
   readonly stepId: string;
-  readonly status: 'pending' | 'running' | 'done' | 'failed' | 'skipped';
+  readonly status: 'pending' | 'running' | 'waiting_approval' | 'done' | 'failed' | 'skipped';
   readonly attempts: number;
   readonly output?: string | undefined;
   readonly error?: string | undefined;
+  readonly approval?: WorkflowStepApprovalDecision | undefined;
   readonly startedAt?: number | undefined;
   readonly finishedAt?: number | undefined;
 }
 
+export type WorkflowRunStatus = 'running' | 'waiting_approval' | 'interrupted' | 'completed' | 'failed' | 'cancelled';
+
 export interface WorkflowRunRecord {
   readonly runId: string;
   readonly workflowId: string;
-  readonly status: 'running' | 'completed' | 'failed' | 'cancelled';
+  readonly projectId?: string | undefined;
+  readonly status: WorkflowRunStatus;
   readonly startedAt: number;
   readonly finishedAt: number;
   readonly results: readonly WorkflowStepResult[];
   readonly inputs?: Readonly<Record<string, string>> | undefined;
+  readonly pendingApprovals?: readonly WorkflowPendingApproval[] | undefined;
 }
 
-/** Topological sort with strict non-empty, duplicate-ID, cycle, and unknown-dependency validation. */
+export interface WorkflowStartResult {
+  readonly runId: string;
+  readonly workflowId: string;
+  readonly projectId?: string | undefined;
+  readonly status: WorkflowRunStatus;
+}
+
+export interface WorkflowApproveStepInput {
+  readonly runId: string;
+  readonly stepId: string;
+  readonly decision: 'approve' | 'reject';
+  readonly choice?: string | undefined;
+  readonly note?: string | undefined;
+}
+
+export const MAX_WORKFLOW_STEPS = 256;
+
+/** Iterative Kahn topological sort with strict non-empty, duplicate-ID, cycle, and unknown-dependency validation. */
 export function sortWorkflowSteps(steps: readonly WorkflowStepDef[]): WorkflowStepDef[] {
   if (steps.length === 0) {
     throw new Error('Workflow must contain at least one step');
@@ -78,26 +121,51 @@ export function sortWorkflowSteps(steps: readonly WorkflowStepDef[]): WorkflowSt
     }
   }
 
-  const state = new Map<string, 'visiting' | 'visited'>();
-  const ordered: WorkflowStepDef[] = [];
-
-  const visit = (step: WorkflowStepDef): void => {
-    const st = state.get(step.id);
-    if (st === 'visited') return;
-    if (st === 'visiting') throw new Error(`Workflow cycle detected at step "${step.id}"`);
-    state.set(step.id, 'visiting');
-    const deps = new Set(step.dependsOn ?? []);
-    if (step.when) deps.add(step.when.stepId);
+  const inDegree = new Map<string, number>();
+  const dependents = new Map<string, string[]>();
+  for (const s of steps) {
+    inDegree.set(s.id, 0);
+    dependents.set(s.id, []);
+  }
+  for (const s of steps) {
+    const deps = new Set(s.dependsOn ?? []);
+    if (s.when) deps.add(s.when.stepId);
     for (const depId of deps) {
-      const dep = byId.get(depId);
-      if (!dep) throw new Error(`Workflow step "${step.id}" depends on unknown step "${depId}"`);
-      visit(dep);
+      if (!byId.has(depId)) {
+        throw new Error(`Workflow step "${s.id}" depends on unknown step "${depId}"`);
+      }
+      dependents.get(depId)!.push(s.id);
     }
-    state.set(step.id, 'visited');
-    ordered.push(step);
-  };
+    inDegree.set(s.id, deps.size);
+  }
 
-  for (const s of steps) visit(s);
+  const queue: WorkflowStepDef[] = [];
+  for (const s of steps) {
+    if (inDegree.get(s.id) === 0) {
+      queue.push(s);
+    }
+  }
+
+  const ordered: WorkflowStepDef[] = [];
+  let head = 0;
+  while (head < queue.length) {
+    const cur = queue[head]!;
+    head += 1;
+    ordered.push(cur);
+    for (const nextId of dependents.get(cur.id)!) {
+      const nextDeg = inDegree.get(nextId)! - 1;
+      inDegree.set(nextId, nextDeg);
+      if (nextDeg === 0) {
+        queue.push(byId.get(nextId)!);
+      }
+    }
+  }
+
+  if (ordered.length !== steps.length) {
+    const cycleStep = steps.find((s) => (inDegree.get(s.id) ?? 0) > 0) ?? steps[0]!;
+    throw new Error(`Workflow cycle detected at step "${cycleStep.id}"`);
+  }
+
   return ordered;
 }
 
@@ -136,17 +204,38 @@ function evaluateCondition(
   }
 }
 
+export interface WorkflowStepRunContext {
+  readonly runId: string;
+  readonly workflowId: string;
+  readonly projectId?: string | undefined;
+  readonly priorOutputs: Readonly<Record<string, string>>;
+  readonly inputs?: Readonly<Record<string, string>> | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
 export type WorkflowStepRunner = (
   step: WorkflowStepDef,
   priorOutputs: Readonly<Record<string, string>>,
   signal?: AbortSignal,
+  context?: WorkflowStepRunContext,
+) => Promise<string>;
+
+export type WorkflowToolRunner = (
+  step: WorkflowStepDef,
+  context: WorkflowStepRunContext,
 ) => Promise<string>;
 
 export interface WorkflowRunOptions {
+  readonly projectId?: string | undefined;
   readonly inputs?: Readonly<Record<string, string>> | undefined;
   readonly maxConcurrency?: number | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly sleep?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
+  readonly toolRunner?: WorkflowToolRunner | undefined;
+}
+
+export interface WorkflowEngineOptions {
+  readonly toolRunner?: WorkflowToolRunner | undefined;
 }
 
 const MAX_RETAINED_RUNS = 500;
@@ -210,15 +299,54 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+interface RawWorkflowRunRow {
+  readonly run_id: string;
+  readonly workflow_id: string;
+  readonly project_id: string | null;
+  readonly status: string;
+  readonly started_at: number;
+  readonly finished_at: number | null;
+  readonly results_json: string;
+  readonly context_json: string;
+  readonly pending_approvals_json: string | null;
+  readonly max_concurrency: number | null;
+  readonly definition_json: string | null;
+}
+
+function snapshotWorkflowDefinition(def: WorkflowDefinition): WorkflowDefinition {
+  return JSON.parse(JSON.stringify(def)) as WorkflowDefinition;
+}
+
+interface StepCheckpointPayload {
+  readonly output?: string | undefined;
+  readonly error?: string | undefined;
+  readonly attempts?: number | undefined;
+  readonly approval?: WorkflowStepApprovalDecision | undefined;
+  readonly pendingApproval?: WorkflowPendingApproval | undefined;
+}
+
+function safeParseJsonValue<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 export class WorkflowEngine {
   private readonly defs = new Map<string, WorkflowDefinition>();
+  private readonly runDefinitions = new Map<string, WorkflowDefinition>();
   private readonly runs: WorkflowRunRecord[] = [];
   private readonly activeControllers = new Map<string, AbortController>();
+  private readonly activeRunPromises = new Map<string, Promise<WorkflowRunRecord>>();
   private readonly db?: Database | undefined;
+  private readonly defaultToolRunner?: WorkflowToolRunner | undefined;
   private disposed = false;
 
-  constructor(db?: Database) {
+  constructor(db?: Database, options?: WorkflowEngineOptions) {
     this.db = db;
+    this.defaultToolRunner = options?.toolRunner;
     if (db) {
       db.exec(`
         CREATE TABLE IF NOT EXISTS mod_workflows (
@@ -232,11 +360,15 @@ export class WorkflowEngine {
         CREATE TABLE IF NOT EXISTS mod_workflow_runs (
           run_id TEXT PRIMARY KEY,
           workflow_id TEXT NOT NULL,
+          project_id TEXT,
           status TEXT NOT NULL,
           started_at INTEGER NOT NULL,
           finished_at INTEGER,
           results_json TEXT NOT NULL,
-          context_json TEXT NOT NULL
+          context_json TEXT NOT NULL,
+          pending_approvals_json TEXT,
+          max_concurrency INTEGER,
+          definition_json TEXT
         );
         CREATE TABLE IF NOT EXISTS mod_workflow_step_runs (
           run_id TEXT NOT NULL,
@@ -249,7 +381,16 @@ export class WorkflowEngine {
           finished_at INTEGER,
           PRIMARY KEY (run_id, step_id)
         );
+        CREATE TABLE IF NOT EXISTS mod_workflow_step_checkpoints (
+          run_id TEXT NOT NULL,
+          step_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          output_json TEXT,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (run_id, step_id)
+        );
         CREATE INDEX IF NOT EXISTS idx_workflow_runs_wf_started ON mod_workflow_runs(workflow_id, started_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_workflow_checkpoints_run ON mod_workflow_step_checkpoints(run_id, updated_at DESC);
       `);
       const wfCols = new Set(
         db.query<{ name: string }, []>('PRAGMA table_info(mod_workflows)').all().map((c) => c.name),
@@ -257,27 +398,93 @@ export class WorkflowEngine {
       if (!wfCols.has('max_concurrency')) {
         db.exec('ALTER TABLE mod_workflows ADD COLUMN max_concurrency INTEGER');
       }
-      // Recover orphaned 'running' runs from unclean daemon restart
+      const runCols = new Set(
+        db.query<{ name: string }, []>('PRAGMA table_info(mod_workflow_runs)').all().map((c) => c.name),
+      );
+      if (!runCols.has('project_id')) {
+        db.exec('ALTER TABLE mod_workflow_runs ADD COLUMN project_id TEXT');
+      }
+      if (!runCols.has('pending_approvals_json')) {
+        db.exec('ALTER TABLE mod_workflow_runs ADD COLUMN pending_approvals_json TEXT');
+      }
+      if (!runCols.has('max_concurrency')) {
+        db.exec('ALTER TABLE mod_workflow_runs ADD COLUMN max_concurrency INTEGER');
+      }
+      if (!runCols.has('definition_json')) {
+        db.exec('ALTER TABLE mod_workflow_runs ADD COLUMN definition_json TEXT');
+      }
+
+      this.loadFromDb();
+
+      // Mark orphaned 'running' runs from unclean daemon restart as 'interrupted' (resumable via resumeInterruptedRuns)
+      // instead of permanently failing them — only mark 'failed' if the workflow definition no longer exists.
       const now = Date.now();
-      const orphanedRuns = db.query<{ run_id: string }, []>(
-        "SELECT run_id FROM mod_workflow_runs WHERE status = 'running'",
+      const orphanedRuns = db.query<{
+        run_id: string;
+        workflow_id: string;
+        started_at: number;
+        context_json: string;
+        pending_approvals_json: string | null;
+        definition_json: string | null;
+      }, []>(
+        "SELECT run_id, workflow_id, started_at, context_json, pending_approvals_json, definition_json FROM mod_workflow_runs WHERE status = 'running'",
       ).all();
-      db.query(
-        "UPDATE mod_workflow_runs SET status = 'failed', finished_at = COALESCE(finished_at, ?) WHERE status = 'running'",
-      ).run(now);
-      db.query(
-        "UPDATE mod_workflow_step_runs SET status = 'failed', error = COALESCE(error, 'Daemon restarted while workflow run was in progress'), finished_at = COALESCE(finished_at, ?) WHERE status = 'running'",
-      ).run(now);
       for (const orphan of orphanedRuns) {
+        let orphanDef: WorkflowDefinition | undefined;
+        try {
+          orphanDef = orphan.definition_json !== null
+            ? this.parseRunDefinitionSnapshot(orphan.definition_json, orphan.run_id)
+            : this.defs.get(orphan.workflow_id);
+        } catch {
+          orphanDef = undefined;
+        }
+        const hasDef = Boolean(orphanDef);
+        if (orphanDef) {
+          this.runDefinitions.set(orphan.run_id, orphanDef);
+        }
+        if (hasDef) {
+          db.query(
+            "UPDATE mod_workflow_runs SET status = 'interrupted', finished_at = NULL WHERE run_id = ?",
+          ).run(orphan.run_id);
+          db.query(
+            "UPDATE mod_workflow_step_runs SET status = 'pending', finished_at = NULL WHERE run_id = ? AND status = 'running'",
+          ).run(orphan.run_id);
+          db.query(
+            "UPDATE mod_workflow_step_checkpoints SET status = 'pending', updated_at = ? WHERE run_id = ? AND status = 'running'",
+          ).run(now, orphan.run_id);
+        } else {
+          db.query(
+            "UPDATE mod_workflow_runs SET status = 'failed', finished_at = COALESCE(finished_at, ?) WHERE run_id = ?",
+          ).run(now, orphan.run_id);
+          db.query(
+            "UPDATE mod_workflow_step_runs SET status = 'failed', error = COALESCE(error, 'Workflow definition missing on restart'), finished_at = COALESCE(finished_at, ?) WHERE run_id = ? AND status = 'running'",
+          ).run(now, orphan.run_id);
+        }
         const steps = this.loadRunSteps(orphan.run_id, '[]');
+        const inputs = safeParseJsonValue<Record<string, string> | undefined>(orphan.context_json, undefined);
+        const existingPendingRaw = safeParseJsonValue<unknown>(orphan.pending_approvals_json, []);
+        const existingPending = Array.isArray(existingPendingRaw)
+          ? (existingPendingRaw as WorkflowPendingApproval[])
+          : undefined;
+        const reconciledPending = hasDef
+          ? this.reconcilePendingApprovals(orphan.run_id, orphan.workflow_id, steps, existingPending, inputs, orphan.started_at)
+          : [];
+        const pendingJson = reconciledPending.length > 0
+          ? JSON.stringify(redactValue(reconciledPending, 'local'))
+          : null;
         if (steps.length > 0) {
-          db.query('UPDATE mod_workflow_runs SET results_json = ? WHERE run_id = ?').run(
+          db.query('UPDATE mod_workflow_runs SET results_json = ?, pending_approvals_json = ? WHERE run_id = ?').run(
             JSON.stringify(redactValue(steps, 'local')),
+            pendingJson,
+            orphan.run_id,
+          );
+        } else if (pendingJson !== null) {
+          db.query('UPDATE mod_workflow_runs SET pending_approvals_json = ? WHERE run_id = ?').run(
+            pendingJson,
             orphan.run_id,
           );
         }
       }
-      this.loadFromDb();
     }
   }
 
@@ -308,6 +515,9 @@ export class WorkflowEngine {
 
   define(def: WorkflowDefinition): WorkflowDefinition {
     if (this.disposed) throw new Error('WorkflowEngine is disposed');
+    if (def.steps.length > MAX_WORKFLOW_STEPS) {
+      throw new Error(`Workflow exceeds maximum allowed steps (${MAX_WORKFLOW_STEPS})`);
+    }
     sortWorkflowSteps(def.steps);
     for (const step of def.steps) {
       if (step.prompt.length > MAX_WORKFLOW_PROMPT_CHARS) {
@@ -376,16 +586,175 @@ export class WorkflowEngine {
       { step_id: string; status: string; attempts: number; output: string | null; error: string | null; started_at: number | null; finished_at: number | null },
       [string]
     >('SELECT step_id, status, attempts, output, error, started_at, finished_at FROM mod_workflow_step_runs WHERE run_id = ? ORDER BY rowid ASC').all(runId);
-    if (stepRows.length === 0) return safeParseStepResults(fallbackResultsJson);
-    return stepRows.map((s) => ({
-      stepId: s.step_id,
-      status: s.status as WorkflowStepResult['status'],
-      attempts: s.attempts,
-      ...(s.output !== null ? { output: s.output } : {}),
-      ...(s.error !== null ? { error: s.error } : {}),
-      ...(s.started_at !== null ? { startedAt: s.started_at } : {}),
-      ...(s.finished_at !== null ? { finishedAt: s.finished_at } : {}),
-    }));
+    const checkpointRows = this.db.query<
+      { step_id: string; status: string; output_json: string | null; updated_at: number },
+      [string]
+    >('SELECT step_id, status, output_json, updated_at FROM mod_workflow_step_checkpoints WHERE run_id = ?').all(runId);
+    const checkpointByStep = new Map<string, StepCheckpointPayload>();
+    for (const cp of checkpointRows) {
+      const payload = safeParseJsonValue<StepCheckpointPayload | null>(cp.output_json, null);
+      if (payload) checkpointByStep.set(cp.step_id, payload);
+    }
+    if (stepRows.length === 0) {
+      if (checkpointRows.length === 0) return safeParseStepResults(fallbackResultsJson);
+      return checkpointRows.map((cp) => {
+        const payload = checkpointByStep.get(cp.step_id);
+        return {
+          stepId: cp.step_id,
+          status: cp.status as WorkflowStepResult['status'],
+          attempts: payload?.attempts ?? 0,
+          ...(payload?.output !== undefined ? { output: payload.output } : {}),
+          ...(payload?.error !== undefined ? { error: payload.error } : {}),
+          ...(payload?.approval ? { approval: payload.approval } : {}),
+          finishedAt: cp.updated_at,
+        };
+      });
+    }
+    return stepRows.map((s) => {
+      const payload = checkpointByStep.get(s.step_id);
+      return {
+        stepId: s.step_id,
+        status: s.status as WorkflowStepResult['status'],
+        attempts: s.attempts,
+        ...(s.output !== null ? { output: s.output } : {}),
+        ...(s.error !== null ? { error: s.error } : {}),
+        ...(payload?.approval ? { approval: payload.approval } : {}),
+        ...(s.started_at !== null ? { startedAt: s.started_at } : {}),
+        ...(s.finished_at !== null ? { finishedAt: s.finished_at } : {}),
+      };
+    });
+  }
+
+  private loadCheckpointPendingApprovals(runId: string): Map<string, WorkflowPendingApproval> {
+    const out = new Map<string, WorkflowPendingApproval>();
+    if (this.disposed || !this.db) return out;
+    try {
+      const rows = this.db.query<
+        { step_id: string; output_json: string | null },
+        [string]
+      >("SELECT step_id, output_json FROM mod_workflow_step_checkpoints WHERE run_id = ? AND status = 'waiting_approval'").all(runId);
+      for (const row of rows) {
+        const payload = safeParseJsonValue<StepCheckpointPayload | null>(row.output_json, null);
+        if (payload?.pendingApproval && typeof payload.pendingApproval.stepId === 'string') {
+          out.set(row.step_id, payload.pendingApproval);
+        }
+      }
+    } catch {
+      // Ignore closed/missing checkpoint query errors
+    }
+    return out;
+  }
+
+  private buildFallbackPendingApproval(
+    stepDef: WorkflowStepDef | undefined,
+    stepRes: WorkflowStepResult,
+    inputs: Readonly<Record<string, string>> | undefined,
+    fallbackRequestedAt: number,
+  ): WorkflowPendingApproval {
+    let promptText = `Approve step ${stepRes.stepId}`;
+    if (stepDef) {
+      try {
+        promptText = redactLocalText(interpolateWorkflowPrompt(stepDef.prompt, inputs));
+      } catch {
+        promptText = redactLocalText(stepDef.prompt);
+      }
+    }
+    return {
+      stepId: stepRes.stepId,
+      stepName: stepDef?.name ?? stepRes.stepId,
+      prompt: promptText,
+      ...(stepDef?.choices && stepDef.choices.length > 0 ? { choices: stepDef.choices } : {}),
+      requestedAt: stepRes.startedAt ?? stepRes.finishedAt ?? fallbackRequestedAt,
+    };
+  }
+
+  private reconcilePendingApprovals(
+    runId: string,
+    workflowId: string,
+    results: readonly WorkflowStepResult[],
+    rawPendingApprovals: readonly WorkflowPendingApproval[] | undefined,
+    inputs: Readonly<Record<string, string>> | undefined,
+    fallbackRequestedAt: number,
+  ): WorkflowPendingApproval[] {
+    const waitingSteps = results.filter((r) => r.status === 'waiting_approval');
+    if (waitingSteps.length === 0) return [];
+    const byHeader = new Map<string, WorkflowPendingApproval>();
+    for (const pa of rawPendingApprovals ?? []) {
+      if (pa && typeof pa.stepId === 'string') {
+        byHeader.set(pa.stepId, pa);
+      }
+    }
+    const byCheckpoint = this.loadCheckpointPendingApprovals(runId);
+    const def = this.resolveRunDefinitionBestEffort(runId, workflowId);
+    const stepDefById = def ? new Map(def.steps.map((s) => [s.id, s])) : undefined;
+    const reconciled: WorkflowPendingApproval[] = [];
+    for (const stepRes of waitingSteps) {
+      const recovered =
+        byHeader.get(stepRes.stepId)
+        ?? byCheckpoint.get(stepRes.stepId)
+        ?? this.buildFallbackPendingApproval(stepDefById?.get(stepRes.stepId), stepRes, inputs, fallbackRequestedAt);
+      reconciled.push(recovered);
+    }
+    return reconciled;
+  }
+
+  private persistPendingApprovals(
+    runId: string,
+    ordered: readonly WorkflowStepDef[],
+    stepState: ReadonlyMap<string, WorkflowStepResult>,
+    pendingApprovals: ReadonlyMap<string, WorkflowPendingApproval>,
+  ): void {
+    if (this.disposed || !this.db) return;
+    try {
+      const list = [...pendingApprovals.values()];
+      const pendingJson = list.length > 0
+        ? JSON.stringify(redactValue(list, 'local'))
+        : null;
+      const results = ordered.map((s) => stepState.get(s.id) ?? { stepId: s.id, status: 'pending' as const, attempts: 0 });
+      this.db.query(
+        'UPDATE mod_workflow_runs SET pending_approvals_json = ?, results_json = ? WHERE run_id = ?',
+      ).run(
+        pendingJson,
+        JSON.stringify(redactValue(results, 'local')),
+        runId,
+      );
+    } catch (err) {
+      if (this.disposed || (err instanceof Error && /closed/i.test(err.message))) return;
+      throw err;
+    }
+  }
+
+  private hydrateRunRow(r: RawWorkflowRunRow): WorkflowRunRecord {
+    const results = this.loadRunSteps(r.run_id, r.results_json);
+    let inputs: Record<string, string> | undefined;
+    try {
+      const parsed = JSON.parse(r.context_json) as Record<string, string>;
+      if (parsed && Object.keys(parsed).length > 0) inputs = parsed;
+    } catch { /* ignore */ }
+    const pendingRaw = safeParseJsonValue<unknown>(r.pending_approvals_json, []);
+    const headerPending = Array.isArray(pendingRaw)
+      ? (pendingRaw as WorkflowPendingApproval[])
+      : undefined;
+    const reconciled = this.reconcilePendingApprovals(
+      r.run_id,
+      r.workflow_id,
+      results,
+      headerPending,
+      inputs,
+      r.started_at,
+    );
+    const pendingApprovals = reconciled.length > 0 ? reconciled : undefined;
+    return {
+      runId: r.run_id,
+      workflowId: r.workflow_id,
+      ...(r.project_id !== null && r.project_id !== '' ? { projectId: r.project_id } : {}),
+      status: r.status as WorkflowRunStatus,
+      startedAt: r.started_at,
+      finishedAt: r.finished_at ?? r.started_at,
+      results,
+      ...(inputs ? { inputs } : {}),
+      ...(pendingApprovals ? { pendingApprovals } : {}),
+    };
   }
 
   listRuns(workflowId?: string, limit = 50): WorkflowRunRecord[] {
@@ -393,31 +762,13 @@ export class WorkflowEngine {
     const clamped = Math.max(1, Math.min(MAX_RETAINED_RUNS, Math.floor(limit)));
     if (this.db) {
       const rows = workflowId
-        ? this.db.query<
-            { run_id: string; workflow_id: string; status: string; started_at: number; finished_at: number | null; results_json: string; context_json: string },
-            [string, number]
-          >('SELECT * FROM mod_workflow_runs WHERE workflow_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ?').all(workflowId, clamped)
-        : this.db.query<
-            { run_id: string; workflow_id: string; status: string; started_at: number; finished_at: number | null; results_json: string; context_json: string },
-            [number]
-          >('SELECT * FROM mod_workflow_runs ORDER BY started_at DESC, rowid DESC LIMIT ?').all(clamped);
-      return rows.map((r) => {
-        const results = this.loadRunSteps(r.run_id, r.results_json);
-        let inputs: Record<string, string> | undefined;
-        try {
-          const parsed = JSON.parse(r.context_json) as Record<string, string>;
-          if (parsed && Object.keys(parsed).length > 0) inputs = parsed;
-        } catch { /* ignore */ }
-        return {
-          runId: r.run_id,
-          workflowId: r.workflow_id,
-          status: r.status as WorkflowRunRecord['status'],
-          startedAt: r.started_at,
-          finishedAt: r.finished_at ?? r.started_at,
-          results,
-          ...(inputs ? { inputs } : {}),
-        };
-      });
+        ? this.db.query<RawWorkflowRunRow, [string, number]>(
+            'SELECT * FROM mod_workflow_runs WHERE workflow_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ?',
+          ).all(workflowId, clamped)
+        : this.db.query<RawWorkflowRunRow, [number]>(
+            'SELECT * FROM mod_workflow_runs ORDER BY started_at DESC, rowid DESC LIMIT ?',
+          ).all(clamped);
+      return rows.map((r) => this.hydrateRunRow(r));
     }
     const filtered = workflowId ? this.runs.filter((r) => r.workflowId === workflowId) : this.runs;
     return filtered.slice(0, clamped);
@@ -426,35 +777,116 @@ export class WorkflowEngine {
   getRunDetail(runId: string): WorkflowRunRecord | null {
     if (this.disposed) return null;
     if (this.db) {
-      const r = this.db.query<
-        { run_id: string; workflow_id: string; status: string; started_at: number; finished_at: number | null; results_json: string; context_json: string },
-        [string]
-      >('SELECT * FROM mod_workflow_runs WHERE run_id = ?').get(runId);
+      const r = this.db.query<RawWorkflowRunRow, [string]>(
+        'SELECT * FROM mod_workflow_runs WHERE run_id = ?',
+      ).get(runId);
       if (!r) return null;
-      const results = this.loadRunSteps(r.run_id, r.results_json);
-      let parsedInputs: Record<string, string> | undefined;
-      try {
-        const raw = JSON.parse(r.context_json) as Record<string, string>;
-        if (raw && Object.keys(raw).length > 0) parsedInputs = raw;
-      } catch { /* ignore */ }
-      return {
-        runId: r.run_id,
-        workflowId: r.workflow_id,
-        status: r.status as WorkflowRunRecord['status'],
-        startedAt: r.started_at,
-        finishedAt: r.finished_at ?? r.started_at,
-        results,
-        ...(parsedInputs ? { inputs: parsedInputs } : {}),
-      };
+      return this.hydrateRunRow(r);
     }
     return this.runs.find((r) => r.runId === runId) ?? null;
   }
 
   cancelRun(runId: string): boolean {
     const ctrl = this.activeControllers.get(runId);
-    if (!ctrl) return false;
-    ctrl.abort(new Error('Cancelled by operator'));
+    if (ctrl) {
+      ctrl.abort(new Error('Cancelled by operator'));
+      return true;
+    }
+    // Also allow cancelling durably paused ('waiting_approval') or 'interrupted' runs
+    const existing = this.getRunDetail(runId);
+    if (!existing || (existing.status !== 'waiting_approval' && existing.status !== 'interrupted')) {
+      return false;
+    }
+    const now = Date.now();
+    const updatedResults: WorkflowStepResult[] = existing.results.map((r) =>
+      r.status === 'pending' || r.status === 'waiting_approval' || r.status === 'running'
+        ? { ...r, status: 'skipped', error: 'Cancelled by operator', finishedAt: now }
+        : r,
+    );
+    for (const step of updatedResults) {
+      this.persistStepState(runId, step);
+    }
+    const cancelledRecord: WorkflowRunRecord = {
+      runId: existing.runId,
+      workflowId: existing.workflowId,
+      ...(existing.projectId !== undefined ? { projectId: existing.projectId } : {}),
+      status: 'cancelled',
+      startedAt: existing.startedAt,
+      finishedAt: now,
+      results: updatedResults,
+      ...(existing.inputs ? { inputs: existing.inputs } : {}),
+    };
+    this.persistRunHeader(cancelledRecord, false);
+    this.upsertInMemoryRun(cancelledRecord);
     return true;
+  }
+
+  waitForRun(runId: string): Promise<WorkflowRunRecord | null> {
+    const active = this.activeRunPromises.get(runId);
+    if (active) return active;
+    return Promise.resolve(this.getRunDetail(runId));
+  }
+
+  private parseRunDefinitionSnapshot(raw: string, runId: string): WorkflowDefinition {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error(`Corrupt workflow definition snapshot for run "${runId}"`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`Corrupt workflow definition snapshot for run "${runId}"`);
+    }
+    const candidate = parsed as Partial<WorkflowDefinition>;
+    if (
+      typeof candidate.id !== 'string'
+      || !candidate.id.trim()
+      || typeof candidate.name !== 'string'
+      || !Array.isArray(candidate.steps)
+      || candidate.steps.length === 0
+      || candidate.steps.length > MAX_WORKFLOW_STEPS
+    ) {
+      throw new Error(`Corrupt workflow definition snapshot for run "${runId}"`);
+    }
+    sortWorkflowSteps(candidate.steps);
+    for (const step of candidate.steps) {
+      if (step.when?.op === 'matches') {
+        compileSafeWorkflowRegex(step.when.value ?? '');
+      }
+    }
+    return snapshotWorkflowDefinition({
+      id: candidate.id,
+      name: candidate.name,
+      ...(typeof candidate.maxConcurrency === 'number' && candidate.maxConcurrency > 0
+        ? { maxConcurrency: candidate.maxConcurrency }
+        : {}),
+      steps: candidate.steps,
+    });
+  }
+
+  private resolveRunDefinition(runId: string, workflowId: string): WorkflowDefinition | undefined {
+    const cached = this.runDefinitions.get(runId);
+    if (cached) return snapshotWorkflowDefinition(cached);
+    if (this.db) {
+      const row = this.db.query<{ definition_json: string | null }, [string]>(
+        'SELECT definition_json FROM mod_workflow_runs WHERE run_id = ?',
+      ).get(runId);
+      if (row && row.definition_json !== null) {
+        const snap = this.parseRunDefinitionSnapshot(row.definition_json, runId);
+        this.runDefinitions.set(runId, snap);
+        return snapshotWorkflowDefinition(snap);
+      }
+    }
+    const live = this.defs.get(workflowId);
+    return live ? snapshotWorkflowDefinition(live) : undefined;
+  }
+
+  private resolveRunDefinitionBestEffort(runId: string, workflowId: string): WorkflowDefinition | undefined {
+    try {
+      return this.resolveRunDefinition(runId, workflowId);
+    } catch {
+      return undefined;
+    }
   }
 
   dispose(): void {
@@ -463,7 +895,9 @@ export class WorkflowEngine {
       ctrl.abort(new Error('Workflow engine disposed'));
     }
     this.activeControllers.clear();
+    this.activeRunPromises.clear();
     this.defs.clear();
+    this.runDefinitions.clear();
     this.runs.length = 0;
   }
 
@@ -471,26 +905,62 @@ export class WorkflowEngine {
     this.dispose();
   }
 
-  private persistRunHeader(record: WorkflowRunRecord, isRunning = false): void {
+  private upsertInMemoryRun(record: WorkflowRunRecord): void {
+    const idx = this.runs.findIndex((r) => r.runId === record.runId);
+    if (idx >= 0) {
+      this.runs[idx] = record;
+    } else {
+      this.runs.unshift(record);
+      if (this.runs.length > MAX_RETAINED_RUNS) {
+        const dropped = this.runs.splice(MAX_RETAINED_RUNS);
+        for (const d of dropped) {
+          this.runDefinitions.delete(d.runId);
+        }
+      }
+    }
+  }
+
+  private persistRunHeader(
+    record: WorkflowRunRecord,
+    isActive = false,
+    maxConcurrency?: number,
+    definitionSnapshot?: WorkflowDefinition,
+  ): void {
     if (this.disposed || !this.db) return;
     try {
+      const pendingJson = record.pendingApprovals && record.pendingApprovals.length > 0
+        ? JSON.stringify(redactValue(record.pendingApprovals, 'local'))
+        : null;
+      const definitionJson = definitionSnapshot
+        ? JSON.stringify(redactValue(definitionSnapshot, 'local'))
+        : null;
       this.db.query(`
-        INSERT INTO mod_workflow_runs (run_id, workflow_id, status, started_at, finished_at, results_json, context_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO mod_workflow_runs (
+          run_id, workflow_id, project_id, status, started_at, finished_at, results_json, context_json, pending_approvals_json, max_concurrency, definition_json
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(run_id) DO UPDATE SET
+          project_id = COALESCE(excluded.project_id, mod_workflow_runs.project_id),
           status = excluded.status,
           finished_at = excluded.finished_at,
-          results_json = excluded.results_json
+          results_json = excluded.results_json,
+          pending_approvals_json = excluded.pending_approvals_json,
+          max_concurrency = COALESCE(excluded.max_concurrency, mod_workflow_runs.max_concurrency),
+          definition_json = COALESCE(mod_workflow_runs.definition_json, excluded.definition_json)
       `).run(
         record.runId,
         record.workflowId,
+        record.projectId ?? null,
         record.status,
         record.startedAt,
-        isRunning ? null : record.finishedAt,
+        isActive ? null : record.finishedAt,
         JSON.stringify(redactValue(record.results, 'local')),
         JSON.stringify(redactValue(record.inputs ?? {}, 'local')),
+        pendingJson,
+        maxConcurrency ?? null,
+        definitionJson,
       );
-      // Bound retained runs per workflow and cascade-delete orphaned step rows
+      // Bound retained runs per workflow and cascade-delete orphaned step & checkpoint rows
       const pruned = this.db.query<{ run_id: string }, [string, string, number]>(`
         SELECT run_id FROM mod_workflow_runs
         WHERE workflow_id = ?
@@ -501,6 +971,8 @@ export class WorkflowEngine {
       if (pruned.length > 0) {
         const tx = this.db.transaction(() => {
           for (const p of pruned) {
+            this.runDefinitions.delete(p.run_id);
+            this.db!.query('DELETE FROM mod_workflow_step_checkpoints WHERE run_id = ?').run(p.run_id);
             this.db!.query('DELETE FROM mod_workflow_step_runs WHERE run_id = ?').run(p.run_id);
             this.db!.query('DELETE FROM mod_workflow_runs WHERE run_id = ?').run(p.run_id);
           }
@@ -513,9 +985,15 @@ export class WorkflowEngine {
     }
   }
 
-  private persistStepState(runId: string, step: WorkflowStepResult): void {
+  private persistStepState(
+    runId: string,
+    step: WorkflowStepResult,
+    pendingApproval?: WorkflowPendingApproval,
+  ): void {
     if (this.disposed || !this.db) return;
     try {
+      const safeOutput = step.output !== undefined ? redactLocalText(step.output) : null;
+      const safeError = step.error !== undefined ? redactLocalText(step.error) : null;
       this.db.query(`
         INSERT INTO mod_workflow_step_runs (run_id, step_id, status, attempts, output, error, started_at, finished_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -531,10 +1009,31 @@ export class WorkflowEngine {
         step.stepId,
         step.status,
         step.attempts,
-        step.output !== undefined ? redactLocalText(step.output) : null,
-        step.error !== undefined ? redactLocalText(step.error) : null,
+        safeOutput,
+        safeError,
         step.startedAt ?? null,
         step.finishedAt ?? null,
+      );
+      const checkpointPayload: StepCheckpointPayload = {
+        attempts: step.attempts,
+        ...(safeOutput !== null ? { output: safeOutput } : {}),
+        ...(safeError !== null ? { error: safeError } : {}),
+        ...(step.approval ? { approval: redactValue(step.approval, 'local') as WorkflowStepApprovalDecision } : {}),
+        ...(pendingApproval ? { pendingApproval: redactValue(pendingApproval, 'local') as WorkflowPendingApproval } : {}),
+      };
+      this.db.query(`
+        INSERT INTO mod_workflow_step_checkpoints (run_id, step_id, status, output_json, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(run_id, step_id) DO UPDATE SET
+          status = excluded.status,
+          output_json = excluded.output_json,
+          updated_at = excluded.updated_at
+      `).run(
+        runId,
+        step.stepId,
+        step.status,
+        JSON.stringify(checkpointPayload),
+        Date.now(),
       );
     } catch (err) {
       if (this.disposed || (err instanceof Error && /closed/i.test(err.message))) return;
@@ -542,17 +1041,62 @@ export class WorkflowEngine {
     }
   }
 
-  async run(
+  private prepareRun(
     workflowId: string,
+    opts?: WorkflowRunOptions,
+  ): {
+    readonly def: WorkflowDefinition;
+    readonly ordered: WorkflowStepDef[];
+    readonly runId: string;
+    readonly startedAt: number;
+    readonly initialState: Map<string, WorkflowStepResult>;
+    readonly maxConcurrency: number;
+    readonly redactedInputs?: Record<string, string> | undefined;
+  } {
+    if (this.disposed) throw new Error('WorkflowEngine is disposed');
+    this.loadFromDb();
+    const liveDef = this.defs.get(workflowId);
+    if (!liveDef) throw new Error(`Unknown workflow: ${workflowId}`);
+    const def = snapshotWorkflowDefinition(liveDef);
+    const ordered = sortWorkflowSteps(def.steps);
+    const runId = `wfrun_${randomUUID().slice(0, 10)}`;
+    const startedAt = Date.now();
+    const maxConcurrency = Math.max(1, Math.min(16, Math.floor(opts?.maxConcurrency ?? def.maxConcurrency ?? 4)));
+    this.runDefinitions.set(runId, def);
+    const initialState = new Map<string, WorkflowStepResult>();
+    for (const step of ordered) {
+      const initial: WorkflowStepResult = { stepId: step.id, status: 'pending', attempts: 0 };
+      initialState.set(step.id, initial);
+      this.persistStepState(runId, initial);
+    }
+    const redactedInputs = opts?.inputs
+      ? (redactValue(opts.inputs, 'local') as Record<string, string>)
+      : undefined;
+    const initialRecord: WorkflowRunRecord = {
+      runId,
+      workflowId,
+      ...(opts?.projectId !== undefined ? { projectId: opts.projectId } : {}),
+      status: 'running',
+      startedAt,
+      finishedAt: startedAt,
+      results: ordered.map((s) => initialState.get(s.id)!),
+      ...(redactedInputs ? { inputs: redactedInputs } : {}),
+    };
+    this.persistRunHeader(initialRecord, true, maxConcurrency, def);
+    this.upsertInMemoryRun(initialRecord);
+    return { def, ordered, runId, startedAt, initialState, maxConcurrency, redactedInputs };
+  }
+
+  private async executeDag(
+    def: WorkflowDefinition,
+    ordered: readonly WorkflowStepDef[],
+    runId: string,
+    startedAt: number,
+    stepState: Map<string, WorkflowStepResult>,
+    pendingApprovals: Map<string, WorkflowPendingApproval>,
     runner: WorkflowStepRunner,
     opts?: WorkflowRunOptions,
   ): Promise<WorkflowRunRecord> {
-    if (this.disposed) throw new Error('WorkflowEngine is disposed');
-    this.loadFromDb();
-    const def = this.defs.get(workflowId);
-    if (!def) throw new Error(`Unknown workflow: ${workflowId}`);
-    const ordered = sortWorkflowSteps(def.steps);
-
     // Build effective dependency graph including `when.stepId` and non-cyclic file-conflict serialization
     const effDeps = new Map<string, Set<string>>();
     const lastWriterByFile = new Map<string, string>();
@@ -569,8 +1113,6 @@ export class WorkflowEngine {
       effDeps.set(step.id, deps);
     }
 
-    const runId = `wfrun_${randomUUID().slice(0, 10)}`;
-    const startedAt = Date.now();
     const controller = new AbortController();
     const onExternalAbort = (): void => controller.abort(opts?.signal?.reason ?? new Error('Workflow aborted'));
     if (opts?.signal) {
@@ -581,41 +1123,55 @@ export class WorkflowEngine {
 
     const maxConcurrency = Math.max(1, Math.min(16, Math.floor(opts?.maxConcurrency ?? def.maxConcurrency ?? 4)));
     const sleepFn = opts?.sleep ?? defaultSleep;
+    const toolRunner = opts?.toolRunner ?? this.defaultToolRunner;
     const outputs = Object.create(null) as Record<string, string>;
     for (const [k, v] of Object.entries(opts?.inputs ?? {})) {
       Object.defineProperty(outputs, `__input_${k}`, { value: v, enumerable: true, writable: true, configurable: true });
     }
-
-    const stepState = new Map<string, WorkflowStepResult>();
+    // Hydrate checkpointed outputs for already-completed steps (on resume / approval continuation)
     for (const step of ordered) {
-      const initial: WorkflowStepResult = { stepId: step.id, status: 'pending', attempts: 0 };
-      stepState.set(step.id, initial);
-      this.persistStepState(runId, initial);
+      const existing = stepState.get(step.id);
+      if (existing?.status === 'done' && existing.output !== undefined) {
+        Object.defineProperty(outputs, step.id, { value: existing.output, enumerable: true, writable: true, configurable: true });
+      }
     }
-    this.persistRunHeader(
-      {
-        runId,
-        workflowId,
-        status: 'running',
-        startedAt,
-        finishedAt: startedAt,
-        results: ordered.map((s) => stepState.get(s.id)!),
-        ...(opts?.inputs ? { inputs: opts.inputs } : {}),
-      },
-      true,
-    );
 
     const isTerminal = (status: WorkflowStepResult['status']): boolean =>
       status === 'done' || status === 'failed' || status === 'skipped';
 
     const inFlight = new Map<string, Promise<void>>();
-    const pendingSteps = new Set<string>(ordered.map((s) => s.id));
+    const pendingSteps = new Set<string>(
+      ordered
+        .filter((s) => {
+          const st = stepState.get(s.id)?.status ?? 'pending';
+          return !isTerminal(st) && st !== 'waiting_approval';
+        })
+        .map((s) => s.id),
+    );
     const stepById = new Map(ordered.map((s) => [s.id, s]));
 
-    const finishStep = (res: WorkflowStepResult): void => {
+    // Reconcile pendingApprovals against stepState + persisted checkpoints on DAG entry so a resumed
+    // run with any `waiting_approval` step can never lose its approval gate or deadlock-fail.
+    const checkpointApprovals = this.loadCheckpointPendingApprovals(runId);
+    for (const stepId of [...pendingApprovals.keys()]) {
+      if (stepState.get(stepId)?.status !== 'waiting_approval') {
+        pendingApprovals.delete(stepId);
+      }
+    }
+    for (const step of ordered) {
+      const st = stepState.get(step.id);
+      if (st?.status === 'waiting_approval' && !pendingApprovals.has(step.id)) {
+        const recovered =
+          checkpointApprovals.get(step.id)
+          ?? this.buildFallbackPendingApproval(step, st, opts?.inputs, startedAt);
+        pendingApprovals.set(step.id, recovered);
+      }
+    }
+
+    const finishStep = (res: WorkflowStepResult, pendingApproval?: WorkflowPendingApproval): void => {
       if (this.disposed) return;
       stepState.set(res.stepId, res);
-      this.persistStepState(runId, res);
+      this.persistStepState(runId, res, pendingApproval);
     };
 
     const launchStep = (step: WorkflowStepDef): void => {
@@ -625,6 +1181,7 @@ export class WorkflowEngine {
         const baseBackoff = Math.max(0, Math.min(MAX_RETRY_BACKOFF_MS, Math.floor(step.retry?.backoffMs ?? 250)));
         const maxBackoff = Math.max(baseBackoff, Math.min(MAX_RETRY_BACKOFF_MS, Math.floor(step.retry?.maxBackoffMs ?? 10_000)));
         const mult = Math.max(1, Math.min(5, step.retry?.multiplier ?? 2));
+        const kind: WorkflowStepKind = step.kind ?? 'prompt';
 
         let lastError = 'Unknown step failure';
         let attemptsRun = 0;
@@ -647,7 +1204,23 @@ export class WorkflowEngine {
             const effectiveStep: WorkflowStepDef = interpolatedPrompt !== step.prompt
               ? { ...step, prompt: interpolatedPrompt }
               : step;
-            const out = await runner(effectiveStep, { ...outputs }, controller.signal);
+            const stepContext: WorkflowStepRunContext = {
+              runId,
+              workflowId: def.id,
+              ...(opts?.projectId !== undefined ? { projectId: opts.projectId } : {}),
+              priorOutputs: { ...outputs },
+              ...(opts?.inputs ? { inputs: opts.inputs } : {}),
+              signal: controller.signal,
+            };
+            let out: string;
+            if (kind === 'tool') {
+              if (!toolRunner) {
+                throw new Error(`No toolRunner configured for tool step "${step.id}"`);
+              }
+              out = await toolRunner(effectiveStep, stepContext);
+            } else {
+              out = await runner(effectiveStep, { ...outputs }, controller.signal, stepContext);
+            }
             if (this.disposed) return;
             if (controller.signal.aborted) {
               finishStep({
@@ -722,6 +1295,8 @@ export class WorkflowEngine {
       );
     };
 
+    let internalFailureError: string | undefined;
+
     try {
       while (pendingSteps.size > 0 || inFlight.size > 0) {
         let progressed = false;
@@ -734,7 +1309,13 @@ export class WorkflowEngine {
 
           if (controller.signal.aborted) {
             pendingSteps.delete(stepId);
-            finishStep({ stepId, status: 'skipped', attempts: 0, error: 'Workflow cancelled', finishedAt: Date.now() });
+            finishStep({
+              stepId,
+              status: 'skipped',
+              attempts: 0,
+              error: internalFailureError !== undefined ? 'Workflow failed' : 'Workflow cancelled',
+              finishedAt: Date.now(),
+            });
             progressed = true;
             continue;
           }
@@ -774,6 +1355,66 @@ export class WorkflowEngine {
             continue;
           }
 
+          // Durable human-in-the-loop pause for approval steps
+          if (step.kind === 'approval') {
+            pendingSteps.delete(stepId);
+            const requestedAt = Date.now();
+            try {
+              const interpolatedPrompt = redactLocalText(interpolateWorkflowPrompt(step.prompt, opts?.inputs));
+              const pendingApproval: WorkflowPendingApproval = {
+                stepId: step.id,
+                stepName: step.name,
+                prompt: interpolatedPrompt,
+                ...(step.choices && step.choices.length > 0 ? { choices: step.choices } : {}),
+                requestedAt,
+              };
+              pendingApprovals.set(step.id, pendingApproval);
+              finishStep(
+                { stepId: step.id, status: 'waiting_approval', attempts: 1, startedAt: requestedAt },
+                pendingApproval,
+              );
+              // Persist pending_approvals_json immediately on mod_workflow_runs so a crash/restart
+              // while sibling parallel branches are still running never drops the approval gate.
+              this.persistPendingApprovals(runId, ordered, stepState, pendingApprovals);
+              if (!this.disposed) {
+                const liveInputs = opts?.inputs
+                  ? (redactValue(opts.inputs, 'local') as Record<string, string>)
+                  : undefined;
+                this.upsertInMemoryRun({
+                  runId,
+                  workflowId: def.id,
+                  ...(opts?.projectId !== undefined ? { projectId: opts.projectId } : {}),
+                  status: 'running',
+                  startedAt,
+                  finishedAt: startedAt,
+                  results: ordered.map((s) => stepState.get(s.id)!),
+                  ...(liveInputs ? { inputs: liveInputs } : {}),
+                  pendingApprovals: [...pendingApprovals.values()],
+                });
+              }
+            } catch (err) {
+              pendingApprovals.delete(step.id);
+              const errMsg = redactLocalText(err instanceof Error ? err.message : String(err));
+              finishStep({
+                stepId: step.id,
+                status: 'failed',
+                attempts: 1,
+                error: errMsg,
+                startedAt: requestedAt,
+                finishedAt: Date.now(),
+              });
+              const handledByDownstream = ordered.some(
+                (s) => s.when?.op === 'failed' && s.when.stepId === step.id,
+              );
+              if (!handledByDownstream && inFlight.size > 0) {
+                internalFailureError = errMsg;
+                if (!controller.signal.aborted) controller.abort(err);
+              }
+            }
+            progressed = true;
+            continue;
+          }
+
           if (inFlight.size < maxConcurrency) {
             pendingSteps.delete(stepId);
             launchStep(step);
@@ -784,6 +1425,13 @@ export class WorkflowEngine {
         if (inFlight.size > 0) {
           await Promise.race(inFlight.values());
         } else if (!progressed && pendingSteps.size > 0) {
+          const hasWaitingApproval =
+            pendingApprovals.size > 0
+            || ordered.some((s) => stepState.get(s.id)?.status === 'waiting_approval');
+          if (hasWaitingApproval) {
+            // Remaining pending steps are gated on one or more human approval steps — pause durably
+            break;
+          }
           // Deadlock safety guard (unreachable for valid DAGs)
           for (const rem of pendingSteps) {
             finishStep({ stepId: rem, status: 'failed', attempts: 0, error: 'Unresolvable step dependencies', finishedAt: Date.now() });
@@ -791,53 +1439,472 @@ export class WorkflowEngine {
           pendingSteps.clear();
         }
       }
+    } catch (err) {
+      const errMsg = redactLocalText(err instanceof Error ? err.message : String(err));
+      internalFailureError = errMsg;
+      if (!controller.signal.aborted) {
+        controller.abort(err);
+      }
+      if (inFlight.size > 0) {
+        await Promise.allSettled([...inFlight.values()]);
+      }
+      const failTs = Date.now();
+      for (const step of ordered) {
+        const cur = stepState.get(step.id);
+        if (cur && (cur.status === 'pending' || cur.status === 'running')) {
+          finishStep({
+            ...cur,
+            status: 'failed',
+            error: errMsg,
+            finishedAt: failTs,
+          });
+        } else if (cur && cur.status === 'waiting_approval') {
+          finishStep({
+            ...cur,
+            status: 'skipped',
+            error: 'Workflow failed',
+            finishedAt: failTs,
+          });
+        }
+      }
+      pendingApprovals.clear();
     } finally {
-      this.activeControllers.delete(runId);
+      if (this.activeControllers.get(runId) === controller) {
+        this.activeControllers.delete(runId);
+      }
       if (opts?.signal) opts.signal.removeEventListener('abort', onExternalAbort);
     }
 
+    if (internalFailureError !== undefined) {
+      const failTs = Date.now();
+      for (const step of ordered) {
+        const cur = stepState.get(step.id);
+        if (cur && (cur.status === 'waiting_approval' || cur.status === 'pending' || cur.status === 'running')) {
+          finishStep({
+            ...cur,
+            status: 'skipped',
+            error: 'Workflow failed',
+            finishedAt: failTs,
+          });
+        }
+      }
+      pendingApprovals.clear();
+    } else if (controller.signal.aborted) {
+      const cancelTs = Date.now();
+      for (const step of ordered) {
+        const cur = stepState.get(step.id);
+        if (cur && (cur.status === 'waiting_approval' || cur.status === 'pending')) {
+          finishStep({
+            ...cur,
+            status: 'skipped',
+            error: 'Workflow cancelled',
+            finishedAt: cancelTs,
+          });
+        }
+      }
+      pendingApprovals.clear();
+    } else {
+      for (const step of ordered) {
+        const cur = stepState.get(step.id);
+        if (cur?.status === 'waiting_approval' && !pendingApprovals.has(step.id)) {
+          pendingApprovals.set(step.id, this.buildFallbackPendingApproval(step, cur, opts?.inputs, startedAt));
+        }
+      }
+    }
+
     const finalResults = ordered.map((s) => stepState.get(s.id)!);
-    const anyFailed = finalResults.some((r) => r.status === 'failed');
-    const finalStatus: WorkflowRunRecord['status'] = controller.signal.aborted
-      ? 'cancelled'
-      : anyFailed
-        ? 'failed'
-        : 'completed';
+    const anyFailed = internalFailureError !== undefined || finalResults.some((r) => r.status === 'failed');
+    const waitingApprovals = [...pendingApprovals.values()];
+    const hasWaitingApproval = waitingApprovals.length > 0 || finalResults.some((r) => r.status === 'waiting_approval');
+    const finalStatus: WorkflowRunStatus = internalFailureError !== undefined
+      ? 'failed'
+      : controller.signal.aborted
+        ? 'cancelled'
+        : hasWaitingApproval
+          ? 'waiting_approval'
+          : anyFailed
+            ? 'failed'
+            : 'completed';
 
     const redactedInputs = opts?.inputs
       ? (redactValue(opts.inputs, 'local') as Record<string, string>)
       : undefined;
     const record: WorkflowRunRecord = {
       runId,
-      workflowId,
+      workflowId: def.id,
+      ...(opts?.projectId !== undefined ? { projectId: opts.projectId } : {}),
       status: finalStatus,
       startedAt,
       finishedAt: Date.now(),
       results: finalResults,
       ...(redactedInputs ? { inputs: redactedInputs } : {}),
+      ...(waitingApprovals.length > 0 ? { pendingApprovals: waitingApprovals } : {}),
     };
     if (!this.disposed) {
-      this.persistRunHeader(record);
-      this.runs.unshift(record);
-      if (this.runs.length > MAX_RETAINED_RUNS) {
-        this.runs.length = MAX_RETAINED_RUNS;
-      }
+      this.persistRunHeader(record, finalStatus === 'waiting_approval', maxConcurrency);
+      this.upsertInMemoryRun(record);
     }
     return record;
   }
+
+  async run(
+    workflowId: string,
+    runner: WorkflowStepRunner,
+    opts?: WorkflowRunOptions,
+  ): Promise<WorkflowRunRecord> {
+    const prep = this.prepareRun(workflowId, opts);
+    const execPromise = this.executeDag(
+      prep.def,
+      prep.ordered,
+      prep.runId,
+      prep.startedAt,
+      prep.initialState,
+      new Map<string, WorkflowPendingApproval>(),
+      runner,
+      { ...opts, maxConcurrency: prep.maxConcurrency },
+    );
+    this.activeRunPromises.set(prep.runId, execPromise);
+    try {
+      return await execPromise;
+    } finally {
+      if (this.activeRunPromises.get(prep.runId) === execPromise) {
+        this.activeRunPromises.delete(prep.runId);
+      }
+    }
+  }
+
+  /**
+   * Non-blocking workflow launch: persists initial run state immediately and executes the DAG asynchronously.
+   */
+  start(
+    workflowId: string,
+    runner: WorkflowStepRunner,
+    opts?: WorkflowRunOptions,
+  ): WorkflowStartResult {
+    const prep = this.prepareRun(workflowId, opts);
+    const execPromise = this.executeDag(
+      prep.def,
+      prep.ordered,
+      prep.runId,
+      prep.startedAt,
+      prep.initialState,
+      new Map<string, WorkflowPendingApproval>(),
+      runner,
+      { ...opts, maxConcurrency: prep.maxConcurrency },
+    );
+    const tracked = execPromise.finally(() => {
+      if (this.activeRunPromises.get(prep.runId) === tracked) {
+        this.activeRunPromises.delete(prep.runId);
+      }
+    });
+    this.activeRunPromises.set(prep.runId, tracked);
+    void tracked.catch(() => {});
+    return {
+      runId: prep.runId,
+      workflowId: prep.def.id,
+      ...(opts?.projectId !== undefined ? { projectId: opts.projectId } : {}),
+      status: 'running',
+    };
+  }
+
+  /**
+   * Resume a durably paused `'waiting_approval'` workflow run after an operator approves or rejects a step.
+   */
+  async approveStep(
+    input: WorkflowApproveStepInput,
+    runner: WorkflowStepRunner,
+    opts?: WorkflowRunOptions,
+  ): Promise<WorkflowRunRecord> {
+    if (this.disposed) throw new Error('WorkflowEngine is disposed');
+    if (this.activeRunPromises.has(input.runId) || this.activeControllers.has(input.runId)) {
+      throw new Error(`Workflow run "${input.runId}" is already executing`);
+    }
+    this.loadFromDb();
+    const existing = this.getRunDetail(input.runId);
+    if (!existing) throw new Error(`Workflow run not found: ${input.runId}`);
+    if (existing.status !== 'waiting_approval') {
+      throw new Error(`Workflow run "${input.runId}" is not waiting for approval (status: ${existing.status})`);
+    }
+    const def = this.resolveRunDefinition(existing.runId, existing.workflowId);
+    if (!def) throw new Error(`Unknown workflow: ${existing.workflowId}`);
+    const ordered = sortWorkflowSteps(def.steps);
+
+    const stepState = new Map<string, WorkflowStepResult>();
+    for (const s of ordered) {
+      const prior = existing.results.find((r) => r.stepId === s.id);
+      stepState.set(s.id, prior ?? { stepId: s.id, status: 'pending', attempts: 0 });
+    }
+    const targetStep = stepState.get(input.stepId);
+    if (!targetStep || targetStep.status !== 'waiting_approval') {
+      throw new Error(`Step "${input.stepId}" is not awaiting approval on run "${input.runId}"`);
+    }
+
+    const decidedAt = Date.now();
+    const safeChoice = input.choice !== undefined ? redactLocalText(input.choice.trim()) : undefined;
+    const safeNote = input.note !== undefined ? redactLocalText(input.note.trim()) : undefined;
+    const approvalDecision: WorkflowStepApprovalDecision = {
+      decision: input.decision,
+      ...(safeChoice ? { choice: safeChoice } : {}),
+      ...(safeNote ? { note: safeNote } : {}),
+      decidedAt,
+    };
+
+    const resolvedStep: WorkflowStepResult = input.decision === 'approve'
+      ? {
+          stepId: input.stepId,
+          status: 'done',
+          attempts: Math.max(1, targetStep.attempts),
+          output: safeChoice || safeNote || 'approved',
+          approval: approvalDecision,
+          ...(targetStep.startedAt !== undefined ? { startedAt: targetStep.startedAt } : {}),
+          finishedAt: decidedAt,
+        }
+      : {
+          stepId: input.stepId,
+          status: 'failed',
+          attempts: Math.max(1, targetStep.attempts),
+          error: safeNote ? `Approval rejected: ${safeNote}` : 'Approval rejected',
+          approval: approvalDecision,
+          ...(targetStep.startedAt !== undefined ? { startedAt: targetStep.startedAt } : {}),
+          finishedAt: decidedAt,
+        };
+
+    stepState.set(input.stepId, resolvedStep);
+    this.persistStepState(input.runId, resolvedStep);
+
+    const pendingApprovals = new Map<string, WorkflowPendingApproval>();
+    const reconciledRemaining = this.reconcilePendingApprovals(
+      existing.runId,
+      existing.workflowId,
+      ordered.map((s) => stepState.get(s.id)!),
+      existing.pendingApprovals,
+      opts?.inputs ?? existing.inputs,
+      existing.startedAt,
+    );
+    for (const pa of reconciledRemaining) {
+      if (pa.stepId !== input.stepId) pendingApprovals.set(pa.stepId, pa);
+    }
+
+    const runRow = this.db?.query<{ max_concurrency: number | null }, [string]>(
+      'SELECT max_concurrency FROM mod_workflow_runs WHERE run_id = ?',
+    ).get(input.runId);
+    const mergedOpts: WorkflowRunOptions = {
+      ...opts,
+      ...(existing.projectId !== undefined ? { projectId: opts?.projectId ?? existing.projectId } : {}),
+      ...(existing.inputs !== undefined ? { inputs: opts?.inputs ?? existing.inputs } : {}),
+      ...(runRow?.max_concurrency ? { maxConcurrency: opts?.maxConcurrency ?? runRow.max_concurrency } : {}),
+    };
+
+    const resumingRecord: WorkflowRunRecord = {
+      runId: existing.runId,
+      workflowId: existing.workflowId,
+      ...(mergedOpts.projectId !== undefined ? { projectId: mergedOpts.projectId } : {}),
+      status: 'running',
+      startedAt: existing.startedAt,
+      finishedAt: existing.startedAt,
+      results: ordered.map((s) => stepState.get(s.id)!),
+      ...(mergedOpts.inputs ? { inputs: mergedOpts.inputs } : {}),
+      ...(pendingApprovals.size > 0 ? { pendingApprovals: [...pendingApprovals.values()] } : {}),
+    };
+    this.persistRunHeader(resumingRecord, true, mergedOpts.maxConcurrency);
+    this.upsertInMemoryRun(resumingRecord);
+
+    const execPromise = this.executeDag(
+      def,
+      ordered,
+      existing.runId,
+      existing.startedAt,
+      stepState,
+      pendingApprovals,
+      runner,
+      mergedOpts,
+    );
+    this.activeRunPromises.set(existing.runId, execPromise);
+    try {
+      return await execPromise;
+    } finally {
+      if (this.activeRunPromises.get(existing.runId) === execPromise) {
+        this.activeRunPromises.delete(existing.runId);
+      }
+    }
+  }
+
+  /**
+   * Resume a single interrupted run from its persisted step checkpoints.
+   */
+  async resumeRun(
+    runId: string,
+    runner: WorkflowStepRunner,
+    opts?: WorkflowRunOptions,
+  ): Promise<WorkflowRunRecord> {
+    if (this.disposed) throw new Error('WorkflowEngine is disposed');
+    if (this.activeRunPromises.has(runId) || this.activeControllers.has(runId)) {
+      throw new Error(`Workflow run "${runId}" is already executing`);
+    }
+    this.loadFromDb();
+    const existing = this.getRunDetail(runId);
+    if (!existing) throw new Error(`Workflow run not found: ${runId}`);
+    if (existing.status !== 'interrupted') {
+      throw new Error(`Workflow run "${runId}" is not interrupted (status: ${existing.status})`);
+    }
+    const def = this.resolveRunDefinition(existing.runId, existing.workflowId);
+    if (!def) throw new Error(`Unknown workflow: ${existing.workflowId}`);
+    const ordered = sortWorkflowSteps(def.steps);
+
+    const stepState = new Map<string, WorkflowStepResult>();
+    for (const s of ordered) {
+      const prior = existing.results.find((r) => r.stepId === s.id);
+      if (prior && prior.status !== 'running') {
+        stepState.set(s.id, prior);
+      } else {
+        const reset: WorkflowStepResult = { stepId: s.id, status: 'pending', attempts: prior?.attempts ?? 0 };
+        stepState.set(s.id, reset);
+        this.persistStepState(runId, reset);
+      }
+    }
+
+    const runRow = this.db?.query<{ max_concurrency: number | null }, [string]>(
+      'SELECT max_concurrency FROM mod_workflow_runs WHERE run_id = ?',
+    ).get(runId);
+    const mergedOpts: WorkflowRunOptions = {
+      ...opts,
+      ...(existing.projectId !== undefined ? { projectId: opts?.projectId ?? existing.projectId } : {}),
+      ...(existing.inputs !== undefined ? { inputs: opts?.inputs ?? existing.inputs } : {}),
+      ...(runRow?.max_concurrency ? { maxConcurrency: opts?.maxConcurrency ?? runRow.max_concurrency } : {}),
+    };
+
+    const pendingApprovals = new Map<string, WorkflowPendingApproval>();
+    const reconciledPending = this.reconcilePendingApprovals(
+      existing.runId,
+      existing.workflowId,
+      ordered.map((s) => stepState.get(s.id)!),
+      existing.pendingApprovals,
+      mergedOpts.inputs,
+      existing.startedAt,
+    );
+    for (const pa of reconciledPending) {
+      pendingApprovals.set(pa.stepId, pa);
+    }
+
+    const resumingRecord: WorkflowRunRecord = {
+      runId: existing.runId,
+      workflowId: existing.workflowId,
+      ...(mergedOpts.projectId !== undefined ? { projectId: mergedOpts.projectId } : {}),
+      status: 'running',
+      startedAt: existing.startedAt,
+      finishedAt: existing.startedAt,
+      results: ordered.map((s) => stepState.get(s.id)!),
+      ...(mergedOpts.inputs ? { inputs: mergedOpts.inputs } : {}),
+      ...(pendingApprovals.size > 0 ? { pendingApprovals: [...pendingApprovals.values()] } : {}),
+    };
+    this.persistRunHeader(resumingRecord, true, mergedOpts.maxConcurrency);
+    this.upsertInMemoryRun(resumingRecord);
+
+    const execPromise = this.executeDag(
+      def,
+      ordered,
+      existing.runId,
+      existing.startedAt,
+      stepState,
+      pendingApprovals,
+      runner,
+      mergedOpts,
+    );
+    this.activeRunPromises.set(existing.runId, execPromise);
+    try {
+      return await execPromise;
+    } finally {
+      if (this.activeRunPromises.get(existing.runId) === execPromise) {
+        this.activeRunPromises.delete(existing.runId);
+      }
+    }
+  }
+
+  private markInterruptedRunFailed(runId: string, errMsg: string): void {
+    if (this.disposed) return;
+    const now = Date.now();
+    if (this.db) {
+      try {
+        this.db.query(
+          "UPDATE mod_workflow_runs SET status = 'failed', finished_at = ?, pending_approvals_json = NULL WHERE run_id = ? AND status IN ('interrupted', 'running')",
+        ).run(now, runId);
+      } catch {
+        // Ignore DB error if closed during teardown
+      }
+    }
+    const existingIdx = this.runs.findIndex((r) => r.runId === runId);
+    if (existingIdx >= 0) {
+      const existing = this.runs[existingIdx]!;
+      if (existing.status !== 'interrupted' && existing.status !== 'running') {
+        return;
+      }
+      const updatedResults = existing.results.map((r) =>
+        r.status === 'pending' || r.status === 'running' || r.status === 'waiting_approval'
+          ? { ...r, status: 'failed' as const, error: r.error ?? errMsg, finishedAt: now }
+          : r,
+      );
+      const { pendingApprovals: _dropped, ...rest } = existing;
+      this.runs[existingIdx] = {
+        ...rest,
+        status: 'failed',
+        finishedAt: now,
+        results: updatedResults,
+      };
+    }
+  }
+
+  /**
+   * Resume all interrupted runs from the first unfinished DAG frontier using persisted checkpoints.
+   */
+  async resumeInterruptedRuns(
+    runner: WorkflowStepRunner,
+    opts?: WorkflowRunOptions,
+  ): Promise<WorkflowRunRecord[]> {
+    if (this.disposed) return [];
+    this.loadFromDb();
+    const interruptedIds = this.db
+      ? this.db.query<{ run_id: string }, []>(
+          "SELECT run_id FROM mod_workflow_runs WHERE status = 'interrupted' ORDER BY started_at ASC, rowid ASC",
+        ).all().map((r) => r.run_id)
+      : this.runs.filter((r) => r.status === 'interrupted').map((r) => r.runId);
+
+    const resumed: WorkflowRunRecord[] = [];
+    for (const runId of interruptedIds) {
+      if (this.disposed) break;
+      if (this.activeRunPromises.has(runId) || this.activeControllers.has(runId)) continue;
+      // Re-check live status before attempting resume so runs cancelled while an earlier run awaited are skipped cleanly
+      const live = this.getRunDetail(runId);
+      if (!live || live.status !== 'interrupted') continue;
+      try {
+        const rec = await this.resumeRun(runId, runner, opts);
+        resumed.push(rec);
+      } catch (err) {
+        const errMsg = redactLocalText(err instanceof Error ? err.message : String(err));
+        this.markInterruptedRunFailed(runId, errMsg);
+      }
+    }
+    return resumed;
+  }
+}
+
+export interface WorkflowsModuleOptions {
+  readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+  readonly toolRunner?: WorkflowToolRunner | undefined;
+  readonly onReady?: ((engine: WorkflowEngine | null) => void) | undefined;
+  readonly autoResumeInterrupted?: boolean | undefined;
 }
 
 export function createWorkflowsModule(
   engineOrDb?: WorkflowEngine | Database,
   defaultRunner: WorkflowStepRunner = async (step) => `Completed: ${step.name}`,
-  options?: { readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined },
+  options?: WorkflowsModuleOptions,
 ): GoodVibesModule {
   let engine: WorkflowEngine | undefined = engineOrDb instanceof WorkflowEngine ? engineOrDb : undefined;
   const db = engineOrDb && !(engineOrDb instanceof WorkflowEngine) ? engineOrDb : undefined;
   let disposed = false;
   let generation = 0;
   const getEngine = (): WorkflowEngine => {
-    engine ??= new WorkflowEngine(db);
+    engine ??= new WorkflowEngine(db, { toolRunner: options?.toolRunner });
     return engine;
   };
   return defineModule({
@@ -846,8 +1913,17 @@ export function createWorkflowsModule(
       name: 'DAG Workflows',
       version: '4.0.0-alpha.1',
       kind: 'tool-pack',
-      description: 'SQLite-persisted parallel DAG workflows with conditional branching, file-conflict serialization, and per-step retries',
-      capabilities: ['workflows.define', 'workflows.list', 'workflows.run', 'workflows.runs', 'workflows.runDetail', 'workflows.cancel'],
+      description: 'SQLite-persisted resumable parallel DAG workflows with prompt/tool/approval steps, step checkpoints, conditional branching, file-conflict serialization, and per-step retries',
+      capabilities: [
+        'workflows.define',
+        'workflows.list',
+        'workflows.run',
+        'workflows.start',
+        'workflows.approveStep',
+        'workflows.runs',
+        'workflows.runDetail',
+        'workflows.cancel',
+      ],
     },
     setup(ctx) {
       disposed = false;
@@ -860,10 +1936,14 @@ export function createWorkflowsModule(
         }
         return eng;
       };
+      options?.onReady?.(eng);
+      if (options?.autoResumeInterrupted) {
+        void eng.resumeInterruptedRuns(defaultRunner, { toolRunner: options.toolRunner }).catch(() => {});
+      }
       ctx.registerRpc({
         method: 'workflows.define',
-        riskClass: 'write',
-        description: 'Define or update a parallel DAG workflow with optional conditions, retries, and file locks',
+        riskClass: 'admin',
+        description: 'Define or update a parallel DAG workflow with prompt/tool/approval steps, optional conditions, retries, and file locks',
         inputSchema: z.object({
           id: z.string().trim().min(1),
           name: z.string().trim().min(1),
@@ -871,7 +1951,11 @@ export function createWorkflowsModule(
           steps: z.array(z.object({
             id: z.string().trim().min(1),
             name: z.string().trim().min(1),
+            kind: z.enum(['prompt', 'tool', 'approval']).optional(),
             prompt: z.string().trim().min(1).max(MAX_WORKFLOW_PROMPT_CHARS),
+            toolName: z.string().trim().min(1).optional(),
+            toolInput: z.record(z.unknown()).optional(),
+            choices: z.array(z.string().trim().min(1)).optional(),
             dependsOn: z.array(z.string()).optional(),
             when: z.object({
               stepId: z.string().min(1),
@@ -886,7 +1970,7 @@ export function createWorkflowsModule(
               multiplier: z.number().min(1).max(5).optional(),
             }).optional(),
             files: z.array(z.string().min(1)).optional(),
-          })).min(1),
+          })).min(1).max(MAX_WORKFLOW_STEPS),
         }),
         handler: async (p) => assertActive().define(p),
       });
@@ -903,12 +1987,58 @@ export function createWorkflowsModule(
         description: 'Execute a defined workflow with parallel DAG scheduling and SQLite run persistence',
         inputSchema: z.object({
           workflowId: z.string().min(1),
+          projectId: z.string().min(1).optional(),
           inputs: z.record(z.string()).optional(),
           maxConcurrency: z.number().int().min(1).max(16).optional(),
         }),
         handler: async (p) => {
           const active = assertActive();
-          const record = await active.run(p.workflowId, defaultRunner, { inputs: p.inputs, maxConcurrency: p.maxConcurrency });
+          const record = await active.run(p.workflowId, defaultRunner, {
+            projectId: p.projectId,
+            inputs: p.inputs,
+            maxConcurrency: p.maxConcurrency,
+            toolRunner: options?.toolRunner,
+          });
+          assertActive();
+          return record;
+        },
+      });
+      ctx.registerRpc({
+        method: 'workflows.start',
+        riskClass: 'exec',
+        description: 'Start a defined workflow asynchronously and return its runId and status immediately',
+        inputSchema: z.object({
+          workflowId: z.string().min(1),
+          projectId: z.string().min(1).optional(),
+          inputs: z.record(z.string()).optional(),
+          maxConcurrency: z.number().int().min(1).max(16).optional(),
+        }),
+        handler: async (p) => {
+          const active = assertActive();
+          return active.start(p.workflowId, defaultRunner, {
+            projectId: p.projectId,
+            inputs: p.inputs,
+            maxConcurrency: p.maxConcurrency,
+            toolRunner: options?.toolRunner,
+          });
+        },
+      });
+      ctx.registerRpc({
+        method: 'workflows.approveStep',
+        riskClass: 'admin',
+        description: 'Approve or reject a pending workflow approval step and resume the DAG',
+        inputSchema: z.object({
+          runId: z.string().min(1),
+          stepId: z.string().min(1),
+          decision: z.enum(['approve', 'reject']),
+          choice: z.string().optional(),
+          note: z.string().optional(),
+        }),
+        handler: async (p) => {
+          const active = assertActive();
+          const record = await active.approveStep(p, defaultRunner, {
+            toolRunner: options?.toolRunner,
+          });
           assertActive();
           return record;
         },
@@ -934,7 +2064,7 @@ export function createWorkflowsModule(
       ctx.registerRpc({
         method: 'workflows.cancel',
         riskClass: 'write',
-        description: 'Cancel an in-flight workflow run',
+        description: 'Cancel an in-flight, paused, or interrupted workflow run',
         inputSchema: z.object({ runId: z.string().min(1) }),
         handler: async (p) => ({ cancelled: assertActive().cancelRun(p.runId) }),
       });
@@ -942,7 +2072,11 @@ export function createWorkflowsModule(
         name: 'workflows_run',
         description: 'Run a registered multi-step parallel DAG workflow by ID.',
         riskClass: 'exec',
-        inputSchema: z.object({ workflowId: z.string().min(1), inputs: z.record(z.string()).optional() }),
+        inputSchema: z.object({
+          workflowId: z.string().min(1),
+          projectId: z.string().min(1).optional(),
+          inputs: z.record(z.string()).optional(),
+        }),
         activityLabel: (i) => `Running workflow ${(i as { workflowId?: string }).workflowId ?? ''}`,
         execute: async (i, toolCtx) => {
           const active = assertActive();
@@ -952,8 +2086,12 @@ export function createWorkflowsModule(
               isError: true,
             };
           }
-          const parsed = i as { workflowId: string; inputs?: Record<string, string> };
-          const run = await active.run(parsed.workflowId, defaultRunner, { inputs: parsed.inputs });
+          const parsed = i as { workflowId: string; projectId?: string; inputs?: Record<string, string> };
+          const run = await active.run(parsed.workflowId, defaultRunner, {
+            projectId: parsed.projectId,
+            inputs: parsed.inputs,
+            toolRunner: options?.toolRunner,
+          });
           assertActive();
           return { output: `Workflow ${run.workflowId} ${run.status} (${run.results.length} steps)`, detail: run.runId, isError: run.status === 'failed' };
         },
@@ -962,6 +2100,7 @@ export function createWorkflowsModule(
     dispose() {
       disposed = true;
       generation += 1;
+      options?.onReady?.(null);
       engine?.dispose();
       if (!(engineOrDb instanceof WorkflowEngine)) {
         engine = undefined;

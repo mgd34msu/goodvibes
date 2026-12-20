@@ -1,4 +1,4 @@
-import { formatMinorUnits, parseDiscountMinorUnits, parseMinorUnits, parseQuantity, type MinorUnits } from './money.ts';
+import { formatMinorUnits, normalizeCurrencyCode, parseDiscountMinorUnits, parseMinorUnits, parseQuantity, type MinorUnits } from './money.ts';
 
 export interface RawCheckoutLineItem {
   readonly name: string;
@@ -54,7 +54,7 @@ export interface ExtractedCheckoutReceipt {
  * must re-read or ask the owner rather than silently approving an inconsistent checkout total.
  */
 export function extractAndVerifyCheckout(raw: RawCheckoutSummary): ExtractedCheckoutReceipt {
-  const currency = (raw.currency ?? 'USD').trim().toUpperCase() || 'USD';
+  const currency = normalizeCurrencyCode(raw.currency);
   const issues: string[] = [];
   const items: VerifiedCheckoutLineItem[] = [];
   let itemsSubtotalMinor = 0;

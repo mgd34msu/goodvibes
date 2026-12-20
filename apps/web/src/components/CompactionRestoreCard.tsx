@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, History, RotateCcw } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 
 export interface CompactionSnapshotSummary {
@@ -62,6 +63,40 @@ export function CompactionRestoreCard(props: {
   const [expanded, setExpanded] = useState(false);
   const [confirmSnap, setConfirmSnap] = useState<CompactionSnapshotSummary | null>(null);
   const [restoring, setRestoring] = useState(false);
+  const restoringRef = useRef(false);
+  const restoreGenRef = useRef(0);
+  const mountedRef = useRef(true);
+  const activeClientRef = useRef<GoodVibesClient | null>(client);
+  activeClientRef.current = client;
+  const activeSessionIdRef = useRef<string | undefined>(sessionId);
+  activeSessionIdRef.current = sessionId;
+  const isCurrentContext = (reqClient: GoodVibesClient | null, reqSessionId: string | undefined): boolean =>
+    mountedRef.current && activeClientRef.current === reqClient && activeSessionIdRef.current === reqSessionId;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      restoreGenRef.current += 1;
+      restoringRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    // Never retain a pending compaction restore confirmation or in-flight state across host or session switches
+    restoreGenRef.current += 1;
+    restoringRef.current = false;
+    setConfirmSnap(null);
+    setRestoring(false);
+    setExpanded(false);
+  }, [client, sessionId]);
+
+  useEffect(() => {
+    // Reconcile open restore confirmation modal if a turn begins running
+    if (disabled) {
+      setConfirmSnap(null);
+    }
+  }, [disabled]);
 
   useEffect(() => {
     if (snapshotsOverride !== undefined) {
@@ -175,24 +210,41 @@ export function CompactionRestoreCard(props: {
       </div>
 
       <ConfirmDialog
-        open={confirmSnap !== null}
+        open={confirmSnap !== null && !disabled}
         title="Restore Pre-Compaction Context?"
         message={`This restores the ${confirmSnap?.messagesBefore ?? 0}-message transcript captured before the ${confirmSnap?.strategy ?? ''} compaction snapshot (${confirmSnap?.snapshotId ?? ''}).`}
         confirmLabel="Restore Context"
+        confirmDisabled={disabled || restoring}
         onCancel={() => setConfirmSnap(null)}
         onConfirm={async () => {
-          if (!client || !sessionId || !confirmSnap || disabled) return;
+          const reqClient = client;
+          const reqSessionId = sessionId;
+          if (!reqClient || !reqSessionId || !confirmSnap || disabled || restoringRef.current) return;
           const target = confirmSnap;
+          const reqGen = ++restoreGenRef.current;
+          restoringRef.current = true;
           setConfirmSnap(null);
           setRestoring(true);
           try {
-            await client.call('compaction.restore', { sessionId, snapshotRef: target.snapshotId });
+            await reqClient.call('compaction.restore', { sessionId: reqSessionId, snapshotRef: target.snapshotId });
+            if (restoreGenRef.current !== reqGen || !isCurrentContext(reqClient, reqSessionId)) return;
             onNotify('Restored pre-compaction context snapshot', 'success');
             onRestored();
           } catch (err) {
-            onNotify(errMsg(err), 'error');
+            if (
+              restoreGenRef.current === reqGen
+              && isCurrentContext(reqClient, reqSessionId)
+              && !isStepUpCancelledError(err)
+            ) {
+              onNotify(errMsg(err), 'error');
+            }
           } finally {
-            setRestoring(false);
+            if (restoreGenRef.current === reqGen) {
+              restoringRef.current = false;
+              if (isCurrentContext(reqClient, reqSessionId)) {
+                setRestoring(false);
+              }
+            }
           }
         }}
       />

@@ -13,18 +13,30 @@ const MAX_TRACKED_STREAMS = 512;
  */
 export class StreamingDeltaDeduplicator {
   private readonly delivered = new Map<string, number>();
+  private readonly lastDurableSeq = new Map<string, number>();
 
   process(envelope: EventEnvelope): EventEnvelope | null {
     const ev = envelope.event;
     if (ev.type === 'turn.started') {
-      this.delivered.set(`turn.delta:${ev.turnId}:${ev.assistantMessageId}`, 0);
-      this.delivered.set(`turn.thinking_delta:${ev.turnId}:${ev.assistantMessageId}`, 0);
+      const deltaKey = `turn.delta:${ev.turnId}:${ev.assistantMessageId}`;
+      const thinkKey = `turn.thinking_delta:${ev.turnId}:${ev.assistantMessageId}`;
+      // Do not reset an already-tracked stream offset if `turn.started` is replayed after reconnect.
+      if (!this.delivered.has(deltaKey)) {
+        this.delivered.set(deltaKey, 0);
+      }
+      if (!this.delivered.has(thinkKey)) {
+        this.delivered.set(thinkKey, 0);
+      }
       this.prune();
       return envelope;
     }
     if (ev.type === 'turn.completed' || ev.type === 'turn.cancelled' || ev.type === 'turn.failed') {
-      this.delivered.delete(`turn.delta:${ev.turnId}:${ev.assistantMessageId}`);
-      this.delivered.delete(`turn.thinking_delta:${ev.turnId}:${ev.assistantMessageId}`);
+      const deltaKey = `turn.delta:${ev.turnId}:${ev.assistantMessageId}`;
+      const thinkKey = `turn.thinking_delta:${ev.turnId}:${ev.assistantMessageId}`;
+      this.delivered.delete(deltaKey);
+      this.delivered.delete(thinkKey);
+      this.lastDurableSeq.delete(deltaKey);
+      this.lastDurableSeq.delete(thinkKey);
       return envelope;
     }
     if (ev.type !== 'turn.delta' && ev.type !== 'turn.thinking_delta') {
@@ -37,8 +49,18 @@ export class StreamingDeltaDeduplicator {
     const offset = ev.offset;
 
     if (offset === undefined) {
-      // Legacy / synthetic envelope without explicit offset: drop ephemeral duplicates if durable already started,
-      // otherwise advance sequentially.
+      // Legacy / synthetic envelope without explicit offset:
+      // - Drop duplicate/replayed durable frames (`seq <= lastDurableSeq`).
+      // - Drop ephemeral frames (`seq === 0`) once durable delivery has already started for this stream.
+      const prevSeq = this.lastDurableSeq.get(key);
+      if (envelope.seq > 0) {
+        if (prevSeq !== undefined && envelope.seq <= prevSeq) {
+          return null;
+        }
+        this.lastDurableSeq.set(key, envelope.seq);
+      } else if (prevSeq !== undefined) {
+        return null;
+      }
       this.delivered.set(key, already + ev.delta.length);
       this.prune();
       return envelope;
@@ -46,12 +68,20 @@ export class StreamingDeltaDeduplicator {
 
     const end = offset + ev.delta.length;
     if (end <= already) {
+      if (envelope.seq > 0) {
+        const prevSeq = this.lastDurableSeq.get(key) ?? 0;
+        if (envelope.seq > prevSeq) this.lastDurableSeq.set(key, envelope.seq);
+      }
       return null;
     }
     if (offset < already) {
       const unseen = ev.delta.slice(already - offset);
       if (!unseen) return null;
       this.delivered.set(key, end);
+      if (envelope.seq > 0) {
+        const prevSeq = this.lastDurableSeq.get(key) ?? 0;
+        if (envelope.seq > prevSeq) this.lastDurableSeq.set(key, envelope.seq);
+      }
       this.prune();
       return {
         ...envelope,
@@ -67,12 +97,17 @@ export class StreamingDeltaDeduplicator {
       return null;
     }
     this.delivered.set(key, end);
+    if (envelope.seq > 0) {
+      const prevSeq = this.lastDurableSeq.get(key) ?? 0;
+      if (envelope.seq > prevSeq) this.lastDurableSeq.set(key, envelope.seq);
+    }
     this.prune();
     return envelope;
   }
 
   reset(): void {
     this.delivered.clear();
+    this.lastDurableSeq.clear();
   }
 
   private prune(): void {
@@ -80,6 +115,7 @@ export class StreamingDeltaDeduplicator {
       const oldest = this.delivered.keys().next().value;
       if (oldest === undefined) break;
       this.delivered.delete(oldest);
+      this.lastDurableSeq.delete(oldest);
     }
   }
 }

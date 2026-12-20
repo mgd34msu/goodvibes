@@ -1,4 +1,5 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
 import { assertWithinWorkspace } from '@goodvibes/sandbox';
@@ -140,9 +141,15 @@ export function saveCliHistory(
     .map((line) => redactCommandLineForHistory(line, slashMap))
     .filter((line) => line.trim().length > 0)
     .slice(0, MAX_HISTORY_ENTRIES);
-  const tmpPath = `${histPath}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmpPath, `${JSON.stringify(sanitized, null, 2)}\n`, { mode: 0o600 });
-  renameSync(tmpPath, histPath);
+  const tmpPath = `${histPath}.tmp.${process.pid}.${randomUUID()}`;
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify(sanitized, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, histPath);
+  } catch (err) {
+    try { unlinkSync(tmpPath); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 /**

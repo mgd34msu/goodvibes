@@ -1,8 +1,10 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
+import { existsSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { chmodPrivateFile, ensurePrivateDir } from '@goodvibes/sandbox';
+import { detectFilesystemTypeForPath, isWalUnsafeFilesystem } from './home-lock.ts';
 import {
   AUTONOMY_LEVELS,
   permissionModeToAutonomyLevel,
@@ -27,9 +29,13 @@ import {
   type TurnUsage,
 } from '@goodvibes/contracts';
 
+export type OutboxReplayClass = 'replay_safe' | 'process_bound';
+
 export interface OutboxEffectInput {
   readonly kind: string;
   readonly payload: Record<string, unknown>;
+  readonly sessionId?: string | undefined;
+  readonly replayClass?: OutboxReplayClass | undefined;
   readonly maxAttempts?: number | undefined;
 }
 
@@ -38,12 +44,38 @@ export interface OutboxRow {
   readonly eventSeq: number;
   readonly kind: string;
   readonly payload: Record<string, unknown>;
+  readonly sessionId?: string | undefined;
+  readonly replayClass: OutboxReplayClass;
+  readonly ownerEpoch?: number | undefined;
   readonly attempts: number;
   readonly maxAttempts: number;
   readonly nextAttemptAt: number;
   readonly lastError?: string | undefined;
   readonly deadLetteredAt?: number | undefined;
 }
+
+export interface EventSinkOptions {
+  /** Override detected filesystem type (primarily for deterministic testing). */
+  readonly filesystemType?: string | null | undefined;
+  /** Override platform check (defaults to `process.platform`). */
+  readonly platform?: NodeJS.Platform | undefined;
+  /** Override `/proc/self/mountinfo` content (primarily for deterministic testing). */
+  readonly mountInfoContent?: string | undefined;
+}
+
+export interface EventSinkDiagnostics {
+  readonly journalMode: string;
+  readonly synchronousMode: 'FULL' | 'NORMAL';
+  readonly filesystemType: string | null;
+  readonly runtimeEpoch: number;
+  readonly checkpointFullfsync: boolean;
+  readonly fts5Enabled: boolean;
+  readonly integrityWarning: string | null;
+}
+
+export type QueuedMessageWithAttachments = QueuedMessageRecord & {
+  readonly attachments?: readonly AttachmentRecord[] | undefined;
+};
 
 export interface PendingStreamingDelta {
   readonly kind: 'turn.delta' | 'turn.thinking_delta';
@@ -62,6 +94,13 @@ const DELTA_FLUSH_MAX_CHARS = 512;
 
 export class EventSink {
   readonly db: Database;
+  readonly journalMode: string;
+  readonly synchronousMode: 'FULL' | 'NORMAL';
+  readonly filesystemType: string | null;
+  private readonly checkpointFullfsync: boolean;
+  private integrityWarning: string | null = null;
+  private runtimeEpoch = 0;
+  private fts5Enabled = false;
   private readonly subscribers = new Set<EventSubscriber>();
   private readonly liveDeltaSubscribers = new Set<EventSubscriber>();
   private previewTargets: PreviewTargetRecord[] = [];
@@ -72,20 +111,192 @@ export class EventSink {
   private deltaFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options?: EventSinkOptions) {
+    const effectivePlatform = options?.platform ?? process.platform;
+    let dbAlreadyExists = false;
+    let walSidecarExists = false;
     if (dbPath !== ':memory:') {
       ensurePrivateDir(dirname(dbPath));
+      try {
+        dbAlreadyExists = existsSync(dbPath) && statSync(dbPath).size > 0;
+      } catch {
+        dbAlreadyExists = false;
+      }
+      walSidecarExists = existsSync(`${dbPath}-wal`);
+      this.filesystemType = options?.filesystemType !== undefined
+        ? options.filesystemType
+        : detectFilesystemTypeForPath(dbPath, {
+            platform: effectivePlatform,
+            mountInfoContent: options?.mountInfoContent,
+          });
+    } else {
+      this.filesystemType = null;
     }
+
     this.db = new Database(dbPath);
     this.db.exec('PRAGMA busy_timeout = 5000;');
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA synchronous = NORMAL;');
+
+    const existingMode = this.db.query<{ journal_mode: string }, []>('PRAGMA journal_mode').get()?.journal_mode?.toLowerCase();
+    const isExistingWalDb = dbPath !== ':memory:' && (walSidecarExists || (dbAlreadyExists && existingMode === 'wal'));
+    const refuseWal =
+      dbPath !== ':memory:'
+      && effectivePlatform === 'linux'
+      && isWalUnsafeFilesystem(this.filesystemType)
+      && !isExistingWalDb;
+
+    if (refuseWal) {
+      this.db.exec('PRAGMA journal_mode = DELETE;');
+    } else if (!isExistingWalDb) {
+      this.db.exec('PRAGMA journal_mode = WAL;');
+    }
+
+    this.journalMode =
+      this.db.query<{ journal_mode: string }, []>('PRAGMA journal_mode').get()?.journal_mode?.toLowerCase()
+      ?? (refuseWal ? 'delete' : 'wal');
+
+    if (effectivePlatform === 'darwin' && this.journalMode === 'wal') {
+      this.db.exec('PRAGMA checkpoint_fullfsync = ON;');
+      this.checkpointFullfsync = true;
+    } else {
+      this.checkpointFullfsync = false;
+    }
+
+    this.synchronousMode = this.journalMode === 'delete' ? 'FULL' : 'NORMAL';
+    this.db.exec(`PRAGMA synchronous = ${this.synchronousMode};`);
     this.db.exec('PRAGMA foreign_keys = ON;');
+    this.runBoundedQuickCheck(dbPath);
     this.initSchema();
+    this.bumpRuntimeEpoch();
+    this.initFts5();
     if (dbPath !== ':memory:') {
       chmodPrivateFile(dbPath);
       chmodPrivateFile(`${dbPath}-wal`);
       chmodPrivateFile(`${dbPath}-shm`);
+    }
+  }
+
+  getRuntimeEpoch(): number {
+    return this.runtimeEpoch;
+  }
+
+  getIntegrityWarning(): string | null {
+    return this.integrityWarning;
+  }
+
+  getDiagnostics(): EventSinkDiagnostics {
+    return {
+      journalMode: this.journalMode,
+      synchronousMode: this.synchronousMode,
+      filesystemType: this.filesystemType,
+      runtimeEpoch: this.runtimeEpoch,
+      checkpointFullfsync: this.checkpointFullfsync,
+      fts5Enabled: this.fts5Enabled,
+      integrityWarning: this.integrityWarning,
+    };
+  }
+
+  private runBoundedQuickCheck(dbPath: string): void {
+    try {
+      const row = this.db.query<{ quick_check: string }, []>('PRAGMA quick_check(1)').get();
+      const status = row?.quick_check?.trim();
+      if (status && status.toLowerCase() !== 'ok') {
+        this.integrityWarning = status;
+        console.error(`[goodvibes:event-sink] SQLite quick_check(1) reported integrity issue on ${dbPath}: ${status}`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.integrityWarning = msg;
+      console.error(`[goodvibes:event-sink] SQLite quick_check(1) failed on ${dbPath}: ${msg}`);
+    }
+  }
+
+  private bumpRuntimeEpoch(): void {
+    const now = Date.now();
+    this.runtimeEpoch = this.db.transaction(() => {
+      this.db.query(`
+        INSERT INTO runtime_meta (key, value_int, updated_at)
+        VALUES ('runtime_epoch', 1, ?)
+        ON CONFLICT(key) DO UPDATE SET
+          value_int = runtime_meta.value_int + 1,
+          updated_at = excluded.updated_at
+      `).run(now);
+      const row = this.db.query<{ value_int: number }, []>(
+        "SELECT value_int FROM runtime_meta WHERE key = 'runtime_epoch'",
+      ).get();
+      return row?.value_int ?? 1;
+    })();
+  }
+
+  private disableBrokenFts5Triggers(): void {
+    try {
+      this.db.exec(`
+        DROP TRIGGER IF EXISTS trg_messages_fts_ai;
+        DROP TRIGGER IF EXISTS trg_messages_fts_au;
+        DROP TRIGGER IF EXISTS trg_messages_fts_au_reset;
+        DROP TRIGGER IF EXISTS trg_messages_fts_ad;
+        DELETE FROM runtime_meta WHERE key = 'messages_fts_backfilled';
+      `);
+    } catch {
+      // Best-effort cleanup so writes continue fail-open
+    }
+  }
+
+  private initFts5(): void {
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+          content,
+          session_id UNINDEXED,
+          message_id UNINDEXED,
+          tokenize='unicode61'
+        );
+        DROP TRIGGER IF EXISTS trg_messages_fts_ai;
+        DROP TRIGGER IF EXISTS trg_messages_fts_au;
+        DROP TRIGGER IF EXISTS trg_messages_fts_au_reset;
+        DROP TRIGGER IF EXISTS trg_messages_fts_ad;
+        CREATE TRIGGER trg_messages_fts_ai
+        AFTER INSERT ON messages
+        WHEN new.delivery_state != 'streaming'
+        BEGIN
+          INSERT OR REPLACE INTO messages_fts(rowid, content, session_id, message_id)
+          VALUES (new.rowid, new.content, new.session_id, new.id);
+        END;
+        CREATE TRIGGER trg_messages_fts_au
+        AFTER UPDATE OF content, delivery_state ON messages
+        WHEN new.delivery_state != 'streaming'
+        BEGIN
+          DELETE FROM messages_fts WHERE rowid = old.rowid;
+          INSERT OR REPLACE INTO messages_fts(rowid, content, session_id, message_id)
+          VALUES (new.rowid, new.content, new.session_id, new.id);
+        END;
+        CREATE TRIGGER trg_messages_fts_au_reset
+        AFTER UPDATE OF delivery_state ON messages
+        WHEN old.delivery_state != 'streaming' AND new.delivery_state = 'streaming'
+        BEGIN
+          DELETE FROM messages_fts WHERE rowid = old.rowid;
+        END;
+        CREATE TRIGGER trg_messages_fts_ad AFTER DELETE ON messages BEGIN
+          DELETE FROM messages_fts WHERE rowid = old.rowid;
+        END;
+      `);
+      const backfilled = this.db.query<{ value_int: number }, []>(
+        "SELECT value_int FROM runtime_meta WHERE key = 'messages_fts_backfilled'",
+      ).get()?.value_int === 1;
+      if (!backfilled) {
+        this.db.transaction(() => {
+          this.db.exec('DELETE FROM messages_fts');
+          this.db.exec(
+            "INSERT INTO messages_fts(rowid, content, session_id, message_id) SELECT rowid, content, session_id, id FROM messages WHERE delivery_state != 'streaming'",
+          );
+          this.db.query(
+            "INSERT OR REPLACE INTO runtime_meta (key, value_int, updated_at) VALUES ('messages_fts_backfilled', 1, ?)",
+          ).run(Date.now());
+        })();
+      }
+      this.fts5Enabled = true;
+    } catch {
+      this.fts5Enabled = false;
+      this.disableBrokenFts5Triggers();
     }
   }
 
@@ -101,11 +312,20 @@ export class EventSink {
       );
       CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq);
 
+      CREATE TABLE IF NOT EXISTS runtime_meta (
+        key TEXT PRIMARY KEY,
+        value_int INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS outbox (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         event_seq INTEGER NOT NULL,
         kind TEXT NOT NULL,
         payload_json TEXT NOT NULL,
+        session_id TEXT,
+        replay_class TEXT NOT NULL DEFAULT 'process_bound',
+        owner_epoch INTEGER,
         status TEXT NOT NULL DEFAULT 'pending',
         attempts INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
@@ -166,11 +386,13 @@ export class EventSink {
         updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_messages_streaming ON messages(id) WHERE delivery_state = 'streaming';
 
       CREATE TABLE IF NOT EXISTS queued_messages (
         id TEXT PRIMARY KEY,
         session_id TEXT NOT NULL,
         content TEXT NOT NULL,
+        attachments_json TEXT,
         position INTEGER NOT NULL,
         created_at INTEGER NOT NULL
       );
@@ -277,6 +499,23 @@ export class EventSink {
     if (!outboxCols.has('dead_lettered_at')) {
       this.db.exec('ALTER TABLE outbox ADD COLUMN dead_lettered_at INTEGER');
     }
+    if (!outboxCols.has('session_id')) {
+      this.db.exec('ALTER TABLE outbox ADD COLUMN session_id TEXT');
+    }
+    if (!outboxCols.has('replay_class')) {
+      this.db.exec("ALTER TABLE outbox ADD COLUMN replay_class TEXT NOT NULL DEFAULT 'process_bound'");
+    }
+    if (!outboxCols.has('owner_epoch')) {
+      this.db.exec('ALTER TABLE outbox ADD COLUMN owner_epoch INTEGER');
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_outbox_session_id ON outbox(session_id)');
+
+    const queuedCols = new Set(
+      this.db.query<{ name: string }, []>('PRAGMA table_info(queued_messages)').all().map((c) => c.name),
+    );
+    if (!queuedCols.has('attachments_json')) {
+      this.db.exec('ALTER TABLE queued_messages ADD COLUMN attachments_json TEXT');
+    }
   }
 
   /**
@@ -284,9 +523,16 @@ export class EventSink {
    * - Emits real domain events (`approval.resolved`, `turn.cancelled`, `session.updated`, `fleet.upserted`)
    *   so cursor-resumable clients synchronize cleanly on reconnect instead of staying stuck in `running`.
    * - Leaves unstarted `pending` outbox rows intact so they execute after restart.
-   * - Moves interrupted `running` outbox rows to `dead_letter` with `last_error` so operators can inspect/requeue.
+   * - Re-queues prior-epoch `running` outbox rows marked `'replay_safe'` back to `'pending'`.
+   * - Fencing: transitions prior-epoch `running` outbox rows marked `'process_bound'` to `'unknown'`
+   *   (never blindly replaying side-effecting work whose external outcome is ambiguous).
    */
-  recoverInterruptedWork(secretValues?: readonly string[]): { readonly recoveredSessions: number; readonly recoveredOutbox: number } {
+  recoverInterruptedWork(secretValues?: readonly string[]): {
+    readonly recoveredSessions: number;
+    readonly recoveredOutbox: number;
+    readonly requeuedOutbox: number;
+    readonly unknownOutbox: number;
+  } {
     const now = Date.now();
     const eventsToCommit: Array<{ readonly event: SessionEvent; readonly sessionId?: string | undefined }> = [];
 
@@ -327,12 +573,60 @@ export class EventSink {
       });
     }
 
-    const stuckSessions = this.listSessions().filter((s) => s.status === 'running' || s.status === 'waiting_approval');
+    const sessionsWithPendingApproval = new Set<string>(pendingApprovals.map((a) => a.session_id));
+    const allSessions = this.listSessions();
+    const sessionById = new Map<string, SessionRecord>(allSessions.map((s) => [s.id, s]));
+
+    // Preserve unstarted & retry-scheduled `pending` `run_turn` rows (as well as any live
+    // current-epoch `running` or prior-epoch `replay_safe` `run_turn` rows that will execute)
+    // so daemon restart NEVER cancels queued/retry-backoff turns before `drainOutbox()` claims them.
+    const preservedRunTurnRows = this.db.query<{ session_id: string | null; payload_json: string }, [number]>(
+      `SELECT session_id, payload_json FROM outbox
+       WHERE kind = 'run_turn'
+         AND (
+           status = 'pending'
+           OR (status = 'running' AND owner_epoch >= ?)
+           OR (status = 'running' AND replay_class = 'replay_safe')
+         )`,
+    ).all(this.runtimeEpoch);
+    const preservedSessionIds = new Set<string>();
+    const preservedTurnKeys = new Set<string>();
+    const preservedMessageIds = new Set<string>();
+    for (const row of preservedRunTurnRows) {
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const sessionId = typeof parsed['sessionId'] === 'string' && parsed['sessionId']
+        ? parsed['sessionId']
+        : (row.session_id ?? '');
+      const turnId = typeof parsed['turnId'] === 'string' ? parsed['turnId'] : '';
+      const assistantMessageId = typeof parsed['assistantMessageId'] === 'string' ? parsed['assistantMessageId'] : '';
+      if (!sessionId || !turnId) continue;
+      if (sessionsWithPendingApproval.has(sessionId)) continue;
+      const sess = sessionById.get(sessionId);
+      if (!sess || sess.status !== 'running' || sess.activeTurnId !== turnId) continue;
+      preservedSessionIds.add(sessionId);
+      preservedTurnKeys.add(`${sessionId}:${turnId}`);
+      if (assistantMessageId) {
+        preservedMessageIds.add(assistantMessageId);
+      }
+    }
+
+    const stuckSessions = allSessions.filter(
+      (s) => (s.status === 'running' || s.status === 'waiting_approval') && !preservedSessionIds.has(s.id),
+    );
     const activeTurnBySession = new Map<string, string | null>(stuckSessions.map((s) => [s.id, s.activeTurnId]));
     const streamingMsgs = this.db.query<
       { id: string; session_id: string; turn_id: string | null; content: string; thinking: string | null },
       []
     >("SELECT id, session_id, turn_id, content, thinking FROM messages WHERE delivery_state = 'streaming'").all();
+    const isPreservedStreamingMsg = (m: { readonly id: string; readonly session_id: string; readonly turn_id: string | null }): boolean =>
+      preservedMessageIds.has(m.id)
+      || (m.turn_id !== null && preservedTurnKeys.has(`${m.session_id}:${m.turn_id}`));
+    const interruptedStreamingMsgs = streamingMsgs.filter((m) => !isPreservedStreamingMsg(m));
     const settledSessions = new Set<string>();
     const updateMsgContent = this.db.query('UPDATE messages SET content = ? WHERE id = ?');
     const updateMsgThinking = this.db.query('UPDATE messages SET thinking = ? WHERE id = ?');
@@ -340,7 +634,7 @@ export class EventSink {
       "SELECT seq, type, payload_json FROM events WHERE session_id = ? AND type IN ('turn.delta', 'turn.thinking_delta')",
     );
     const updateEventPayload = this.db.query('UPDATE events SET payload_json = ? WHERE seq = ?');
-    for (const m of streamingMsgs) {
+    for (const m of interruptedStreamingMsgs) {
       const safeContent = redactLocalText(m.content, secretValues);
       const safeThinking = m.thinking ? redactLocalText(m.thinking, secretValues) : m.thinking;
       const contentScrubbed = safeContent !== m.content;
@@ -405,7 +699,9 @@ export class EventSink {
       }
     }
 
-    const stuckFleet = this.listFleetNodes().filter((f) => f.status === 'running' && !f.isBackgroundService);
+    const stuckFleet = this.listFleetNodes().filter(
+      (f) => f.status === 'running' && !f.isBackgroundService && !(f.sessionId !== undefined && preservedSessionIds.has(f.sessionId)),
+    );
     for (const f of stuckFleet) {
       eventsToCommit.push({
         sessionId: f.sessionId,
@@ -420,18 +716,32 @@ export class EventSink {
       this.commit(eventsToCommit);
     }
 
-    const recoveredOutbox = this.db.transaction(() => {
-      // Clean any streaming messages without a turn_id
-      this.db.query(
-        "UPDATE messages SET delivery_state = 'cancelled', updated_at = ? WHERE delivery_state = 'streaming'",
-      ).run(now);
-      // Only dead-letter actively interrupted `running` outbox rows; leave `pending` rows to execute cleanly
-      return this.db.query(
-        "UPDATE outbox SET status = 'dead_letter', last_error = 'Interrupted by daemon restart', dead_lettered_at = ? WHERE status = 'running'",
-      ).run(now).changes;
+    const cancelMsgStmt = this.db.query(
+      "UPDATE messages SET delivery_state = 'cancelled', updated_at = ? WHERE id = ? AND delivery_state = 'streaming'",
+    );
+    const outboxRecovery = this.db.transaction(() => {
+      // Clean only genuinely interrupted streaming messages (including any without a turn_id),
+      // NEVER touching preserved pending/retry-scheduled streaming assistant messages.
+      for (const m of interruptedStreamingMsgs) {
+        cancelMsgStmt.run(now, m.id);
+      }
+      // Prior-epoch `replay_safe` running rows can be safely re-queued to `pending`
+      const requeued = this.db.query(
+        "UPDATE outbox SET status = 'pending', next_attempt_at = 0, owner_epoch = NULL, last_error = NULL WHERE status = 'running' AND replay_class = 'replay_safe' AND (owner_epoch IS NULL OR owner_epoch < ?)",
+      ).run(this.runtimeEpoch).changes;
+      // Prior-epoch `process_bound` running rows transition to `unknown` so external side effects are never blindly replayed
+      const unknown = this.db.query(
+        "UPDATE outbox SET status = 'unknown', last_error = 'Interrupted by daemon restart (outcome unknown)' WHERE status = 'running' AND replay_class != 'replay_safe' AND (owner_epoch IS NULL OR owner_epoch < ?)",
+      ).run(this.runtimeEpoch).changes;
+      return { requeued, unknown };
     })();
 
-    return { recoveredSessions: stuckSessions.length, recoveredOutbox };
+    return {
+      recoveredSessions: stuckSessions.length,
+      recoveredOutbox: outboxRecovery.requeued + outboxRecovery.unknown,
+      requeuedOutbox: outboxRecovery.requeued,
+      unknownOutbox: outboxRecovery.unknown,
+    };
   }
 
   listPermissionRules(): Array<{
@@ -538,6 +848,13 @@ export class EventSink {
       if (this.deltaFlushTimer) {
         clearTimeout(this.deltaFlushTimer);
         this.deltaFlushTimer = null;
+      }
+      if (this.journalMode === 'wal') {
+        try {
+          this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        } catch {
+          // Best-effort WAL truncate on close (concurrent readers or busy handles may prevent full truncate)
+        }
       }
       this.closed = true;
       this.db.close();
@@ -729,10 +1046,42 @@ export class EventSink {
     return this.commitRaw(entries, effects);
   }
 
+  /**
+   * Atomically enqueue a queued message (including optional attachments persisted in `queued_messages.attachments_json`)
+   * in a single SQLite transaction.
+   */
+  enqueueQueuedMessage(
+    item: QueuedMessageRecord,
+    attachments?: readonly AttachmentRecord[] | undefined,
+  ): EventEnvelope[] {
+    if (this.closed) {
+      throw new Error('EventSink is closed');
+    }
+    this.flushStreamingDeltas();
+    const effectiveAttachments = attachments && attachments.length > 0
+      ? [...attachments]
+      : (item.attachments && item.attachments.length > 0 ? [...item.attachments] : undefined);
+    const enrichedItem: QueuedMessageRecord = effectiveAttachments
+      ? { ...item, attachments: effectiveAttachments }
+      : item;
+    return this.commitRaw(
+      [{ event: { type: 'queue.enqueued', item: enrichedItem }, sessionId: item.sessionId }],
+      [],
+      undefined,
+      effectiveAttachments
+        ? () => {
+            this.db.query('UPDATE queued_messages SET attachments_json = ? WHERE id = ? AND session_id = ?')
+              .run(JSON.stringify(effectiveAttachments), item.id, item.sessionId);
+          }
+        : undefined,
+    );
+  }
+
   private commitRaw(
     entries: ReadonlyArray<{ readonly event: SessionEvent; readonly sessionId?: string | undefined }>,
     effects: ReadonlyArray<OutboxEffectInput>,
     onAfterTx?: () => void,
+    inTxAfterProjections?: () => void,
   ): EventEnvelope[] {
     const now = Date.now();
     const committed: EventEnvelope[] = [];
@@ -765,13 +1114,25 @@ export class EventSink {
         });
       }
 
+      inTxAfterProjections?.();
+
       if (effects.length > 0) {
         const insertOutbox = this.db.query(
-          'INSERT INTO outbox (event_seq, kind, payload_json, status, attempts, next_attempt_at, max_attempts, created_at) VALUES (?, ?, ?, \'pending\', 0, 0, ?, ?)',
+          'INSERT INTO outbox (event_seq, kind, payload_json, session_id, replay_class, status, attempts, next_attempt_at, max_attempts, created_at) VALUES (?, ?, ?, ?, ?, \'pending\', 0, 0, ?, ?)',
         );
         for (const eff of effects) {
           const maxAttempts = Math.max(1, Math.min(10, Math.floor(eff.maxAttempts ?? 3)));
-          insertOutbox.run(lastSeq, eff.kind, JSON.stringify(eff.payload), maxAttempts, now);
+          const effSessionId = eff.sessionId ?? inferOutboxSessionId(eff.payload);
+          const replayClass: OutboxReplayClass = eff.replayClass ?? 'process_bound';
+          insertOutbox.run(
+            lastSeq,
+            eff.kind,
+            JSON.stringify(eff.payload),
+            effSessionId ?? null,
+            replayClass,
+            maxAttempts,
+            now,
+          );
         }
       }
 
@@ -848,7 +1209,9 @@ export class EventSink {
         this.db.query('DELETE FROM fleet_nodes WHERE session_id = ?').run(event.sessionId);
         this.db.query('DELETE FROM session_exposure WHERE session_id = ?').run(event.sessionId);
         this.db.query('DELETE FROM permission_rules WHERE session_id = ?').run(event.sessionId);
-        this.db.query("DELETE FROM outbox WHERE status IN ('pending', 'dead_letter') AND INSTR(payload_json, ?) > 0").run(`"sessionId":"${event.sessionId}"`);
+        this.db.query(
+          "DELETE FROM outbox WHERE status IN ('pending', 'dead_letter', 'unknown', 'abandoned', 'failed') AND (session_id = ? OR INSTR(payload_json, ?) > 0)",
+        ).run(event.sessionId, `"sessionId":"${event.sessionId}"`);
         break;
       case 'session.rewound': {
         if (event.clearAll) {
@@ -886,14 +1249,15 @@ export class EventSink {
         break;
       }
       case 'queue.enqueued': {
-        const q = event.item;
+        const q = event.item as QueuedMessageWithAttachments;
         // Event-sourced steer priority: inserting at position 0 shifts existing queued items atomically
         if (q.position === 0) {
           this.db.query('UPDATE queued_messages SET position = position + 1 WHERE session_id = ?').run(q.sessionId);
         }
+        const attsJson = Array.isArray(q.attachments) && q.attachments.length > 0 ? JSON.stringify(q.attachments) : null;
         this.db.query(
-          'INSERT OR REPLACE INTO queued_messages (id, session_id, content, position, created_at) VALUES (?, ?, ?, ?, ?)',
-        ).run(q.id, q.sessionId, q.content, q.position, q.createdAt);
+          'INSERT OR REPLACE INTO queued_messages (id, session_id, content, attachments_json, position, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        ).run(q.id, q.sessionId, q.content, attsJson, q.position, q.createdAt);
         break;
       }
       case 'queue.edited':
@@ -909,8 +1273,17 @@ export class EventSink {
         this.db.query('UPDATE sessions SET status = ?, active_turn_id = ?, updated_at = ? WHERE id = ?')
           .run('running', event.turnId, now, event.sessionId);
         this.db.query(`
-          INSERT OR REPLACE INTO messages (id, session_id, turn_id, role, content, driver_id, delivery_state, tools_json, created_at, updated_at)
+          INSERT INTO messages (id, session_id, turn_id, role, content, driver_id, delivery_state, tools_json, created_at, updated_at)
           VALUES (?, ?, ?, 'assistant', '', ?, 'streaming', '[]', ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            session_id = excluded.session_id,
+            turn_id = excluded.turn_id,
+            role = excluded.role,
+            content = excluded.content,
+            driver_id = excluded.driver_id,
+            delivery_state = excluded.delivery_state,
+            tools_json = excluded.tools_json,
+            updated_at = excluded.updated_at
         `).run(event.assistantMessageId, event.sessionId, event.turnId, event.driverId, now, now);
         break;
       case 'turn.delta':
@@ -1051,30 +1424,63 @@ export class EventSink {
   // Outbox & Idempotency
   // -------------------------------------------------------------------------
 
-  claimPendingOutbox(limit = 16, now = Date.now()): OutboxRow[] {
+  enqueueOutboxEffect(effect: OutboxEffectInput, eventSeq?: number): number {
+    if (this.closed) {
+      throw new Error('EventSink is closed');
+    }
+    const now = Date.now();
+    const seq = eventSeq ?? this.getCurrentSeq();
+    const maxAttempts = Math.max(1, Math.min(10, Math.floor(effect.maxAttempts ?? 3)));
+    const sessionId = effect.sessionId ?? inferOutboxSessionId(effect.payload);
+    const replayClass: OutboxReplayClass = effect.replayClass ?? 'process_bound';
+    const res = this.db.query(
+      'INSERT INTO outbox (event_seq, kind, payload_json, session_id, replay_class, status, attempts, next_attempt_at, max_attempts, created_at) VALUES (?, ?, ?, ?, ?, \'pending\', 0, 0, ?, ?)',
+    ).run(seq, effect.kind, JSON.stringify(effect.payload), sessionId ?? null, replayClass, maxAttempts, now);
+    return Number(res.lastInsertRowid);
+  }
+
+  claimPendingOutbox(
+    limit = 16,
+    now = Date.now(),
+    options?: { readonly excludeKinds?: readonly string[] | undefined },
+  ): OutboxRow[] {
     if (this.closed) return [];
+    const excludeKinds = options?.excludeKinds?.filter((k) => k.length > 0) ?? [];
     return this.db.transaction(() => {
-      const rows = this.db.query<
-        {
-          id: number;
-          event_seq: number;
-          kind: string;
-          payload_json: string;
-          attempts: number;
-          max_attempts: number;
-          next_attempt_at: number;
-          last_error: string | null;
-        },
-        [number, number]
-      >('SELECT id, event_seq, kind, payload_json, attempts, max_attempts, next_attempt_at, last_error FROM outbox WHERE status = \'pending\' AND next_attempt_at <= ? ORDER BY id ASC LIMIT ?')
-        .all(now, limit);
-      const mark = this.db.query('UPDATE outbox SET status = \'running\', attempts = attempts + 1 WHERE id = ?');
-      for (const r of rows) mark.run(r.id);
+      type RawOutboxDbRow = {
+        id: number;
+        event_seq: number;
+        kind: string;
+        payload_json: string;
+        session_id: string | null;
+        replay_class: string | null;
+        owner_epoch: number | null;
+        attempts: number;
+        max_attempts: number;
+        next_attempt_at: number;
+        last_error: string | null;
+      };
+      let rows: RawOutboxDbRow[];
+      if (excludeKinds.length === 0) {
+        rows = this.db.query<RawOutboxDbRow, [number, number]>(
+          'SELECT id, event_seq, kind, payload_json, session_id, replay_class, owner_epoch, attempts, max_attempts, next_attempt_at, last_error FROM outbox WHERE status = \'pending\' AND next_attempt_at <= ? ORDER BY id ASC LIMIT ?',
+        ).all(now, limit);
+      } else {
+        const placeholders = excludeKinds.map(() => '?').join(', ');
+        rows = this.db.query<RawOutboxDbRow, (number | string)[]>(
+          `SELECT id, event_seq, kind, payload_json, session_id, replay_class, owner_epoch, attempts, max_attempts, next_attempt_at, last_error FROM outbox WHERE status = 'pending' AND next_attempt_at <= ? AND kind NOT IN (${placeholders}) ORDER BY id ASC LIMIT ?`,
+        ).all(now, ...excludeKinds, limit);
+      }
+      const mark = this.db.query('UPDATE outbox SET status = \'running\', attempts = attempts + 1, owner_epoch = ? WHERE id = ?');
+      for (const r of rows) mark.run(this.runtimeEpoch, r.id);
       return rows.map((r) => ({
         id: r.id,
         eventSeq: r.event_seq,
         kind: r.kind,
         payload: JSON.parse(r.payload_json) as Record<string, unknown>,
+        ...(r.session_id ? { sessionId: r.session_id } : {}),
+        replayClass: normalizeReplayClass(r.replay_class),
+        ownerEpoch: this.runtimeEpoch,
         attempts: r.attempts + 1,
         maxAttempts: r.max_attempts,
         nextAttemptAt: r.next_attempt_at,
@@ -1090,14 +1496,16 @@ export class EventSink {
 
   markOutboxFailed(id: number, error?: string): void {
     if (this.closed) return;
-    this.db.query('UPDATE outbox SET status = \'failed\', last_error = ? WHERE id = ?').run(error ?? null, id);
+    const safeError = error !== undefined ? redactLocalText(error) : null;
+    this.db.query('UPDATE outbox SET status = \'failed\', last_error = ? WHERE id = ?').run(safeError, id);
   }
 
   deadLetterOutbox(id: number, error: string, now = Date.now()): void {
     if (this.closed) return;
+    const safeError = redactLocalText(error);
     this.db.query(
       'UPDATE outbox SET status = \'dead_letter\', last_error = ?, dead_lettered_at = ? WHERE id = ?',
-    ).run(error, now, id);
+    ).run(safeError, now, id);
   }
 
   /**
@@ -1111,6 +1519,7 @@ export class EventSink {
     now = Date.now(),
   ): { readonly status: 'pending' | 'dead_letter'; readonly nextAttemptAt?: number | undefined } {
     if (this.closed) return { status: 'dead_letter' as const };
+    const safeError = redactLocalText(error);
     return this.db.transaction(() => {
       const row = this.db.query<{ attempts: number; max_attempts: number }, [number]>(
         'SELECT attempts, max_attempts FROM outbox WHERE id = ?',
@@ -1119,22 +1528,30 @@ export class EventSink {
       if (row.attempts >= row.max_attempts) {
         this.db.query(
           'UPDATE outbox SET status = \'dead_letter\', last_error = ?, dead_lettered_at = ? WHERE id = ?',
-        ).run(error, now, id);
+        ).run(safeError, now, id);
         return { status: 'dead_letter' as const };
       }
       const nextAttemptAt = now + Math.max(0, Math.floor(backoffMs));
       this.db.query(
         'UPDATE outbox SET status = \'pending\', next_attempt_at = ?, last_error = ? WHERE id = ?',
-      ).run(nextAttemptAt, error, id);
+      ).run(nextAttemptAt, safeError, id);
       return { status: 'pending' as const, nextAttemptAt };
     })();
   }
 
-  getNextOutboxDelayMs(now = Date.now()): number | null {
+  getNextOutboxDelayMs(
+    now = Date.now(),
+    options?: { readonly excludeKinds?: readonly string[] | undefined },
+  ): number | null {
     if (this.closed) return null;
-    const row = this.db.query<{ next_at: number | null }, []>(
-      'SELECT MIN(next_attempt_at) AS next_at FROM outbox WHERE status = \'pending\'',
-    ).get();
+    const excludeKinds = options?.excludeKinds?.filter((k) => k.length > 0) ?? [];
+    const row = excludeKinds.length === 0
+      ? this.db.query<{ next_at: number | null }, []>(
+          'SELECT MIN(next_attempt_at) AS next_at FROM outbox WHERE status = \'pending\'',
+        ).get()
+      : this.db.query<{ next_at: number | null }, string[]>(
+          `SELECT MIN(next_attempt_at) AS next_at FROM outbox WHERE status = 'pending' AND kind NOT IN (${excludeKinds.map(() => '?').join(', ')})`,
+        ).get(...excludeKinds);
     if (!row || row.next_at === null) return null;
     return Math.max(0, row.next_at - now);
   }
@@ -1147,6 +1564,9 @@ export class EventSink {
         event_seq: number;
         kind: string;
         payload_json: string;
+        session_id: string | null;
+        replay_class: string | null;
+        owner_epoch: number | null;
         attempts: number;
         max_attempts: number;
         next_attempt_at: number;
@@ -1154,19 +1574,71 @@ export class EventSink {
         dead_lettered_at: number | null;
       },
       [number]
-    >('SELECT id, event_seq, kind, payload_json, attempts, max_attempts, next_attempt_at, last_error, dead_lettered_at FROM outbox WHERE status = \'dead_letter\' ORDER BY dead_lettered_at DESC, id DESC LIMIT ?')
+    >('SELECT id, event_seq, kind, payload_json, session_id, replay_class, owner_epoch, attempts, max_attempts, next_attempt_at, last_error, dead_lettered_at FROM outbox WHERE status = \'dead_letter\' ORDER BY dead_lettered_at DESC, id DESC LIMIT ?')
       .all(clamped)
       .map((r) => ({
         id: r.id,
         eventSeq: r.event_seq,
         kind: r.kind,
-        payload: JSON.parse(r.payload_json) as Record<string, unknown>,
+        payload: redactValue(JSON.parse(r.payload_json), 'local') as Record<string, unknown>,
+        ...(r.session_id ? { sessionId: r.session_id } : {}),
+        replayClass: normalizeReplayClass(r.replay_class),
+        ...(r.owner_epoch !== null ? { ownerEpoch: r.owner_epoch } : {}),
         attempts: r.attempts,
         maxAttempts: r.max_attempts,
         nextAttemptAt: r.next_attempt_at,
-        ...(r.last_error ? { lastError: r.last_error } : {}),
+        ...(r.last_error ? { lastError: redactLocalText(r.last_error) } : {}),
         ...(r.dead_lettered_at !== null ? { deadLetteredAt: r.dead_lettered_at } : {}),
       }));
+  }
+
+  /** List `process_bound` outbox rows whose prior-epoch execution outcome is unknown after an unclean restart. */
+  listUnknownOutboxRows(limit = 50): OutboxRow[] {
+    const clamped = Math.max(1, Math.min(200, Math.floor(limit)));
+    return this.db.query<
+      {
+        id: number;
+        event_seq: number;
+        kind: string;
+        payload_json: string;
+        session_id: string | null;
+        replay_class: string | null;
+        owner_epoch: number | null;
+        attempts: number;
+        max_attempts: number;
+        next_attempt_at: number;
+        last_error: string | null;
+        dead_lettered_at: number | null;
+      },
+      [number]
+    >('SELECT id, event_seq, kind, payload_json, session_id, replay_class, owner_epoch, attempts, max_attempts, next_attempt_at, last_error, dead_lettered_at FROM outbox WHERE status = \'unknown\' ORDER BY id ASC LIMIT ?')
+      .all(clamped)
+      .map((r) => ({
+        id: r.id,
+        eventSeq: r.event_seq,
+        kind: r.kind,
+        payload: redactValue(JSON.parse(r.payload_json), 'local') as Record<string, unknown>,
+        ...(r.session_id ? { sessionId: r.session_id } : {}),
+        replayClass: normalizeReplayClass(r.replay_class),
+        ...(r.owner_epoch !== null ? { ownerEpoch: r.owner_epoch } : {}),
+        attempts: r.attempts,
+        maxAttempts: r.max_attempts,
+        nextAttemptAt: r.next_attempt_at,
+        ...(r.last_error ? { lastError: redactLocalText(r.last_error) } : {}),
+        ...(r.dead_lettered_at !== null ? { deadLetteredAt: r.dead_lettered_at } : {}),
+      }));
+  }
+
+  /** Explicitly resolve an `'unknown'` outbox row by either re-queuing it or abandoning it permanently. */
+  resolveUnknownOutboxRow(id: number, resolution: 'requeue' | 'abandon'): boolean {
+    if (this.closed) return false;
+    if (resolution === 'abandon') {
+      const res = this.db.query(
+        "UPDATE outbox SET status = 'abandoned', owner_epoch = NULL, last_error = 'Abandoned after unknown daemon restart outcome' WHERE id = ? AND status = 'unknown'",
+      ).run(id);
+      return res.changes > 0;
+    }
+    return this.requeueOutboxRowFromStatus(id, 'unknown');
   }
 
   /** Reset a partial streaming assistant message before an outbox retry attempt so attempt 2 starts cleanly. */
@@ -1197,12 +1669,16 @@ export class EventSink {
   }
 
   requeueDeadLetterOutbox(id: number): boolean {
+    return this.requeueOutboxRowFromStatus(id, 'dead_letter');
+  }
+
+  private requeueOutboxRowFromStatus(id: number, expectedStatus: 'dead_letter' | 'unknown'): boolean {
     if (this.closed) return false;
     let turnRestartInfo: { sessionId: string; turnId: string; userMessageId: string; assistantMessageId: string; driverId: SessionRecord['driverId'] } | null = null;
     const ok = this.db.transaction(() => {
-      const row = this.db.query<{ kind: string; payload_json: string }, [number]>(
-        'SELECT kind, payload_json FROM outbox WHERE id = ? AND status = \'dead_letter\'',
-      ).get(id);
+      const row = this.db.query<{ kind: string; payload_json: string }, [number, string]>(
+        'SELECT kind, payload_json FROM outbox WHERE id = ? AND status = ?',
+      ).get(id, expectedStatus);
       if (!row) return false;
       if (row.kind === 'run_turn') {
         const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
@@ -1214,8 +1690,8 @@ export class EventSink {
         const sess = this.db.query<{ status: string; active_turn_id: string | null; driver_id: string }, [string]>(
           'SELECT status, active_turn_id, driver_id FROM sessions WHERE id = ?',
         ).get(sessionId);
-        // Refuse requeue if session was deleted or is busy running a different turn
-        if (!sess || (sess.active_turn_id !== null && sess.active_turn_id !== turnId)) {
+        // Refuse requeue if session was deleted, closed, or is busy running a different turn
+        if (!sess || sess.status === 'closed' || (sess.active_turn_id !== null && sess.active_turn_id !== turnId)) {
           return false;
         }
         const now = Date.now();
@@ -1238,8 +1714,8 @@ export class EventSink {
         }
       }
       const res = this.db.query(
-        'UPDATE outbox SET status = \'pending\', attempts = 0, next_attempt_at = 0, last_error = NULL, dead_lettered_at = NULL WHERE id = ? AND status = \'dead_letter\'',
-      ).run(id);
+        'UPDATE outbox SET status = \'pending\', attempts = 0, next_attempt_at = 0, owner_epoch = NULL, last_error = NULL, dead_lettered_at = NULL WHERE id = ? AND status = ?',
+      ).run(id, expectedStatus);
       return res.changes > 0;
     })();
     if (ok && turnRestartInfo) {
@@ -1272,10 +1748,25 @@ export class EventSink {
   }
 
   saveIdempotentResponse(key: string, method: string, response: unknown): void {
+    const serialized = JSON.stringify(response ?? null);
+    // Bound entry size (64 KB) and total rows (512) so idempotency never causes unbounded SQLite growth,
+    // and refuse persisting responses containing unredacted secrets or GoodVibes bearer tokens.
+    if (Buffer.byteLength(serialized, 'utf8') > 64 * 1024) return;
+    if (
+      /\bgv(?:dev|cont|pair|tok|sess)?_[A-Za-z0-9_-]{8,}/.test(serialized)
+      || redactLocalText(serialized) !== serialized
+    ) {
+      return;
+    }
     const now = Date.now();
-    this.db.query('INSERT OR REPLACE INTO idempotency (key, method, response_json, created_at) VALUES (?, ?, ?, ?)')
-      .run(key, method, JSON.stringify(response ?? null), now);
-    this.db.query('DELETE FROM idempotency WHERE created_at < ?').run(now - 24 * 60 * 60 * 1000);
+    this.db.transaction(() => {
+      this.db.query('INSERT OR REPLACE INTO idempotency (key, method, response_json, created_at) VALUES (?, ?, ?, ?)')
+        .run(key, method, serialized, now);
+      this.db.query('DELETE FROM idempotency WHERE created_at < ?').run(now - 24 * 60 * 60 * 1000);
+      this.db.query(
+        'DELETE FROM idempotency WHERE rowid IN (SELECT rowid FROM idempotency ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 512)',
+      ).run();
+    })();
   }
 
   getApproval(approvalId: string): ApprovalRecord | undefined {
@@ -1313,14 +1804,15 @@ export class EventSink {
     };
   }
 
-  /** Cross-session search over session titles and message content using literal case-insensitive substring matching. */
+  /** Cross-session search over session titles and FTS5-indexed message content (with fail-open substring fallback). */
   searchSessionsAndMessages(query: string, limit = 50): {
     readonly sessions: SessionRecord[];
     readonly messages: Array<{ readonly sessionId: string; readonly sessionTitle: string; readonly message: MessageRecord }>;
   } {
     this.flushStreamingDeltas();
     const clamped = Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50)));
-    const needle = query.trim().toLowerCase();
+    const trimmed = query.trim();
+    const needle = trimmed.toLowerCase();
     if (!needle) return { sessions: this.listSessions().slice(0, clamped), messages: [] };
     const sessions = this.db.query<
       {
@@ -1354,24 +1846,24 @@ export class EventSink {
       createdAt: r.created_at,
       updatedAt: r.updated_at,
     }));
-    const msgRows = this.db.query<
-      {
-        id: string;
-        session_id: string;
-        session_title: string;
-        turn_id: string | null;
-        role: string;
-        content: string;
-        thinking: string | null;
-        driver_id: string | null;
-        delivery_state: string;
-        tools_json: string | null;
-        attachments_json: string | null;
-        created_at: number;
-        updated_at: number;
-      },
-      [string, number]
-    >(`
+
+    type SearchMsgRow = {
+      id: string;
+      session_id: string;
+      session_title: string;
+      turn_id: string | null;
+      role: string;
+      content: string;
+      thinking: string | null;
+      driver_id: string | null;
+      delivery_state: string;
+      tools_json: string | null;
+      attachments_json: string | null;
+      created_at: number;
+      updated_at: number;
+    };
+
+    const runFallbackScan = (): SearchMsgRow[] => this.db.query<SearchMsgRow, [string, number]>(`
       SELECT m.*, s.title AS session_title
       FROM messages m
       JOIN sessions s ON s.id = m.session_id
@@ -1379,6 +1871,54 @@ export class EventSink {
       ORDER BY m.created_at DESC
       LIMIT ?
     `).all(needle, clamped);
+
+    let msgRows: SearchMsgRow[] = [];
+    const ftsQuery = buildFts5MatchQuery(trimmed);
+    if (this.fts5Enabled && ftsQuery !== null) {
+      try {
+        msgRows = this.db.query<SearchMsgRow, [string, number]>(`
+          SELECT m.*, s.title AS session_title
+          FROM messages_fts
+          JOIN messages m ON m.rowid = messages_fts.rowid AND m.id = messages_fts.message_id
+          JOIN sessions s ON s.id = m.session_id
+          WHERE messages_fts MATCH ?
+          ORDER BY bm25(messages_fts) ASC, m.created_at DESC
+          LIMIT ?
+        `).all(ftsQuery, clamped);
+        // Active in-flight streaming rows are intentionally excluded from messages_fts to avoid
+        // per-delta FTS5 write amplification; inspect the tiny partial-indexed streaming set directly.
+        if (msgRows.length < clamped) {
+          const streamingRows = this.db.query<SearchMsgRow, []>(`
+            SELECT m.*, s.title AS session_title
+            FROM messages m
+            JOIN sessions s ON s.id = m.session_id
+            WHERE m.delivery_state = 'streaming'
+            ORDER BY m.created_at DESC
+          `).all();
+          if (streamingRows.length > 0) {
+            const tokens = needle.split(/\s+/).filter((tok) => /[\p{L}\p{N}]/u.test(tok));
+            const seenIds = new Set(msgRows.map((r) => r.id));
+            for (const row of streamingRows) {
+              if (msgRows.length >= clamped) break;
+              if (seenIds.has(row.id)) continue;
+              const lower = row.content.toLowerCase();
+              if (tokens.every((tok) => lower.includes(tok))) {
+                msgRows.push(row);
+                seenIds.add(row.id);
+              }
+            }
+          }
+        }
+      } catch {
+        // Fail-open on FTS5 corruption or missing virtual table
+        this.fts5Enabled = false;
+        this.disableBrokenFts5Triggers();
+        msgRows = runFallbackScan();
+      }
+    } else {
+      msgRows = runFallbackScan();
+    }
+
     const messages = msgRows.map((r) => ({
       sessionId: r.session_id,
       sessionTitle: r.session_title,
@@ -1604,19 +2144,49 @@ export class EventSink {
     }));
   }
 
-  listQueued(sessionId: string): QueuedMessageRecord[] {
+  getQueuedAttachments(itemId: string): AttachmentRecord[] | undefined {
+    const row = this.db.query<{ attachments_json: string | null }, [string]>(
+      'SELECT attachments_json FROM queued_messages WHERE id = ?',
+    ).get(itemId);
+    if (!row?.attachments_json) return undefined;
+    try {
+      const parsed = JSON.parse(row.attachments_json) as unknown;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed as AttachmentRecord[];
+      }
+    } catch {
+      // ignore malformed attachments JSON
+    }
+    return undefined;
+  }
+
+  listQueued(sessionId: string): QueuedMessageWithAttachments[] {
     return this.db.query<
-      { id: string; session_id: string; content: string; position: number; created_at: number },
+      { id: string; session_id: string; content: string; attachments_json: string | null; position: number; created_at: number },
       [string]
-    >('SELECT * FROM queued_messages WHERE session_id = ? ORDER BY position ASC, created_at ASC')
+    >('SELECT id, session_id, content, attachments_json, position, created_at FROM queued_messages WHERE session_id = ? ORDER BY position ASC, created_at ASC')
       .all(sessionId)
-      .map((r) => ({
-        id: r.id,
-        sessionId: r.session_id,
-        content: r.content,
-        position: r.position,
-        createdAt: r.created_at,
-      }));
+      .map((r) => {
+        let attachments: AttachmentRecord[] | undefined;
+        if (r.attachments_json) {
+          try {
+            const parsed = JSON.parse(r.attachments_json) as unknown;
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              attachments = parsed as AttachmentRecord[];
+            }
+          } catch {
+            // ignore malformed JSON
+          }
+        }
+        return {
+          id: r.id,
+          sessionId: r.session_id,
+          content: r.content,
+          ...(attachments ? { attachments } : {}),
+          position: r.position,
+          createdAt: r.created_at,
+        };
+      });
   }
 
   listApprovals(pendingOnly = true): ApprovalRecord[] {
@@ -1757,4 +2327,47 @@ function inferSessionId(event: SessionEvent): string | undefined {
   if (event.type === 'checkpoint.created') return event.checkpoint.sessionId;
   if (event.type === 'fleet.upserted') return event.node.sessionId;
   return undefined;
+}
+
+function inferOutboxSessionId(payload: Record<string, unknown>): string | undefined {
+  const raw = payload['sessionId'];
+  return typeof raw === 'string' && raw.length > 0 ? raw : undefined;
+}
+
+function normalizeReplayClass(raw: string | null | undefined): OutboxReplayClass {
+  return raw === 'replay_safe' ? 'replay_safe' : 'process_bound';
+}
+
+const MAX_FTS5_QUERY_CHARS = 2048;
+const MAX_FTS5_QUERY_TOKENS = 32;
+const MAX_FTS5_TOKEN_CHARS = 128;
+
+/**
+ * Safely split arbitrary user input into bounded token-based FTS5 prefix `MATCH` terms
+ * (`"foo"* AND "bar"*`), neutralizing FTS5 operators (`AND`, `OR`, `NOT`, `NEAR`, `:`, `^`, `*`, `(`, `)`, `-`, `+`),
+ * enforcing bounded query/token limits to prevent synchronous event-loop DoS,
+ * and returning `null` when the input contains no indexable unicode61 letter/number tokens
+ * or exceeds safe FTS5 bounds (allowing callers to fall back safely).
+ */
+export function buildFts5MatchQuery(rawQuery: string): string | null {
+  const cleaned = rawQuery.replace(/\0/g, '').trim();
+  if (!cleaned || cleaned.length > MAX_FTS5_QUERY_CHARS) {
+    return null;
+  }
+  const tokens = cleaned.split(/\s+/).filter((tok) => /[\p{L}\p{N}]/u.test(tok));
+  if (tokens.length === 0 || tokens.length > MAX_FTS5_QUERY_TOKENS) {
+    return null;
+  }
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const tok of tokens) {
+    if (tok.length > MAX_FTS5_TOKEN_CHARS) {
+      return null;
+    }
+    const key = tok.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(tok);
+  }
+  return deduped.map((tok) => `"${tok.replaceAll('"', '""')}"*`).join(' AND ');
 }

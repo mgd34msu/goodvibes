@@ -56,14 +56,71 @@ function extractSymbols(source: string): Map<string, ExtractedSymbol> {
   return out;
 }
 
+const SINGLE_LINE_SIDE_EFFECT_IMPORT_RE = /^\s*import\s+['"]([^'"]+)['"]/;
+const SINGLE_LINE_FROM_RE = /\bfrom\s+['"]([^'"]+)['"]/;
+const MULTILINE_IMPORT_START_RE = /^\s*import\b/;
+const MULTILINE_IMPORT_ABORT_RE = /^\s*(?:import|export|function|class|interface|type|const|let|var|def|fn|pub)\b/;
+const PYTHON_FROM_IMPORT_RE = /^\s*from\s+([A-Za-z0-9_.]+)\s+import\b/;
+const PYTHON_IMPORT_RE = /^\s*import\s+([A-Za-z0-9_.]+)(?:\s*(?:$|#|as\b|,))/;
+const MAX_MULTILINE_IMPORT_LINES = 64;
+
 function extractImports(source: string): Set<string> {
   const out = new Set<string>();
-  const re = /^\s*(?:import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|from\s+([A-Za-z0-9_.]+)\s+import\b|import\s+([A-Za-z0-9_.]+))/gm;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(source)) !== null) {
-    const spec = m[1] ?? m[2] ?? m[3];
-    if (spec) out.add(spec);
+  const lines = source.split('\n');
+  let inMultilineImport = false;
+  let multilineLines = 0;
+
+  for (const line of lines) {
+    if (inMultilineImport) {
+      multilineLines += 1;
+      if (multilineLines > MAX_MULTILINE_IMPORT_LINES || MULTILINE_IMPORT_ABORT_RE.test(line)) {
+        inMultilineImport = false;
+        multilineLines = 0;
+        // Fall through to inspect this line as a fresh statement (never swallow subsequent imports)
+      } else {
+        const fromMatch = SINGLE_LINE_FROM_RE.exec(line);
+        if (fromMatch?.[1]) {
+          out.add(fromMatch[1]);
+          inMultilineImport = false;
+          multilineLines = 0;
+        } else if (line.includes(';')) {
+          inMultilineImport = false;
+          multilineLines = 0;
+        }
+        continue;
+      }
+    }
+
+    const sideEffect = SINGLE_LINE_SIDE_EFFECT_IMPORT_RE.exec(line);
+    if (sideEffect?.[1]) {
+      out.add(sideEffect[1]);
+      continue;
+    }
+
+    const pyFrom = PYTHON_FROM_IMPORT_RE.exec(line);
+    if (pyFrom?.[1]) {
+      out.add(pyFrom[1]);
+      continue;
+    }
+
+    if (MULTILINE_IMPORT_START_RE.test(line)) {
+      const fromMatch = SINGLE_LINE_FROM_RE.exec(line);
+      if (fromMatch?.[1]) {
+        out.add(fromMatch[1]);
+        continue;
+      }
+      const pyImport = PYTHON_IMPORT_RE.exec(line);
+      if (pyImport?.[1] && pyImport[1] !== 'type' && pyImport[1] !== 'default') {
+        out.add(pyImport[1]);
+        continue;
+      }
+      if (!line.includes(';') && (line.includes('{') || line.trimEnd().endsWith(','))) {
+        inMultilineImport = true;
+        multilineLines = 0;
+      }
+    }
   }
+
   return out;
 }
 

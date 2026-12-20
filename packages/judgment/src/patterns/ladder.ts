@@ -1,5 +1,6 @@
 import { checkEachFixture, decisionHeader, fixtureCheck, type NamedDecision } from '../batteries/decision.ts';
 import { noul, type EntryType, type JudgmentPort } from '../port/types.ts';
+import { captureNoulAnswer } from '../port/answers.ts';
 import { askAs, recordReadings, type CallOptions, type PatternHeader } from '../batteries/asking.ts';
 
 /** One rung: when question `ask` is above (or below) `at`, the item takes `route`. */
@@ -60,6 +61,15 @@ export function defineRuleLadder<const Q extends string, const R extends string>
   const routes = { answers: [...new Set([...spec.rungs.map((rung) => rung.route), spec.otherwise])] };
 
   const climb = (probabilities: Readonly<Record<Q, number>>) => {
+    for (const name of names) {
+      if (!Object.hasOwn(probabilities, name)) {
+        throw new RangeError(`ladder ${spec.name}: missing probability for question "${name}"`);
+      }
+      const p = probabilities[name];
+      if (typeof p !== 'number' || !Number.isFinite(p) || p < 0 || p > 1) {
+        throw new RangeError(`ladder ${spec.name}: invalid probability for question "${name}"`);
+      }
+    }
     const index = spec.rungs.findIndex((rung) => matches(probabilities[rung.ask], rung));
     return index < 0 ? { route: spec.otherwise, rung: undefined } : { route: spec.rungs[index]!.route, rung: index };
   };
@@ -69,11 +79,16 @@ export function defineRuleLadder<const Q extends string, const R extends string>
     climb,
     async route(port, state, options = {}) {
       const result = await askAs(port, spec, 'ladder', state, questions, options);
-      const answers = result.answers as Record<string, { type: 'noul'; noul: number }>;
-      const probabilities = Object.fromEntries(names.map((name) => [name, answers[name]!.noul])) as Record<Q, number>;
-      const { route, rung } = climb(probabilities);
-      recordReadings(port, result, { route, rung: rung ?? null, probabilities });
-      return { route, rung, probabilities };
+      const rawAnswers = result.answers as Readonly<Record<string, unknown>>;
+      const probabilities: Record<string, number> = Object.create(null) as Record<string, number>;
+      for (const name of names) {
+        const raw = Object.hasOwn(rawAnswers, name) ? rawAnswers[name] : undefined;
+        probabilities[name] = captureNoulAnswer(raw as Parameters<typeof captureNoulAnswer>[0]);
+      }
+      const typed = probabilities as Record<Q, number>;
+      const { route, rung } = climb(typed);
+      recordReadings(port, result, { route, rung: rung ?? null, probabilities: typed });
+      return { route, rung, probabilities: typed };
     },
     checkFixtures: (port, options = {}) =>
       checkEachFixture(spec.fixtures, options, async (fixture, run) => {

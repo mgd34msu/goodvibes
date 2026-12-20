@@ -188,10 +188,12 @@ export class SelectionManager {
       }
 
       const head = line[0];
-      const isVerbatim = head?.verbatim === true;
-      const wrapJoin = head?.wrapJoin;
+      const firstContent = line.find((c) => c.chrome !== true);
+      const isVerbatim = head?.verbatim === true || firstContent?.verbatim === true;
+      const wrapJoin = head?.wrapJoin ?? firstContent?.wrapJoin;
       const nextLine = r < endRow ? history[r + 1] : undefined;
-      const nextContinuesRaw = nextLine?.[0]?.wrapJoin === '';
+      const nextFirstContent = nextLine?.find((c) => c.chrome !== true);
+      const nextContinuesRaw = (nextLine?.[0]?.wrapJoin ?? nextFirstContent?.wrapJoin) === '';
 
       if (r > startRow && wrapJoin !== undefined && outLines.length > 0) {
         const prev = outLines[outLines.length - 1]!;
@@ -237,8 +239,22 @@ export function clipboardWritePrograms(
   return progs;
 }
 
-export function encodeOsc52Copy(text: string): string {
-  return `\x1b]52;c;${Buffer.from(text, 'utf8').toString('base64')}\x07`;
+export const MAX_OSC52_PAYLOAD_BYTES = 256 * 1024;
+
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  const raw = Buffer.from(text, 'utf8');
+  if (raw.byteLength <= maxBytes) return text;
+  let end = maxBytes;
+  // Walk back past UTF-8 continuation bytes (10xxxxxx) so we never cut mid-character
+  while (end > 0 && (raw[end]! & 0b1100_0000) === 0b1000_0000) {
+    end -= 1;
+  }
+  return raw.subarray(0, end).toString('utf8');
+}
+
+export function encodeOsc52Copy(text: string, maxBytes = MAX_OSC52_PAYLOAD_BYTES): string {
+  const bounded = truncateUtf8Bytes(text, maxBytes);
+  return `\x1b]52;c;${Buffer.from(bounded, 'utf8').toString('base64')}\x07`;
 }
 
 /**
@@ -296,7 +312,7 @@ export async function copyToClipboard(
 
   if (options?.writeTerminal) {
     try {
-      options.writeTerminal(encodeOsc52Copy(text));
+      options.writeTerminal(encodeOsc52Copy(text, MAX_OSC52_PAYLOAD_BYTES));
       return 'sent';
     } catch {
       return 'failed';

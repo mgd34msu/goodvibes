@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
 import {
+  decryptGroupPayload,
+  encryptGroupPayload,
+  generateSymmetricGroupKey,
   isValidEd25519PublicPem,
   isValidSymmetricGroupKey,
   isValidX25519KeyPair,
@@ -9,6 +12,7 @@ import {
   sealForMember,
   signWithIdentity,
   verifyWithIdentity,
+  type EncryptedGroupPayload,
   type NodePublicKeys,
   type WrappedKeyEnvelope,
 } from './group-crypto.ts';
@@ -68,7 +72,7 @@ const PROTOTYPE_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor',
 const CANONICAL_KEY_EPOCH_ID_PATTERN = /^[1-9]\d*$/;
 
 export function isPrototypeAuthorityKey(value: string): boolean {
-  return PROTOTYPE_KEYS.has(value);
+  return PROTOTYPE_KEYS.has(value.trim().toLowerCase());
 }
 
 function isValidAuthorityActorId(value: unknown): value is string {
@@ -113,9 +117,109 @@ const ALLOWED_SIGNED_AUTHORITY_DELTA_KEYS: ReadonlySet<string> = new Set([
   'senderNodeId',
   'entries',
   'sealedEntries',
+  'sealedEntriesCiphertext',
   'sealedKeyEpochs',
+  'issuedAt',
+  'compactionHorizonMs',
   'signature',
 ]);
+
+const ALLOWED_ENCRYPTED_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
+  'v',
+  'ivBase64Url',
+  'tagBase64Url',
+  'ciphertextBase64Url',
+]);
+
+export const MAX_AUTHORITY_ENTRY_STATE_BYTES = 16 * 1024;
+export const MAX_AUTHORITY_ENTRY_STATE_DEPTH = 16;
+export const MAX_AUTHORITY_PARENT_KEYS = 8;
+export const MAX_AUTHORITY_PARENT_KEY_LENGTH = 300;
+export const MAX_AUTHORITY_REVOCATION_REASON_LENGTH = 512;
+export const MAX_AUTHORITY_REMOVED_UNDER_LENGTH = 128;
+export const MAX_AUTHORITY_CLOCK_SKEW_MS = 5 * 60_000;
+export const DEFAULT_AUTHORITY_COMPACTION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+function isValidAuthorityParentKey(value: unknown, selfKey?: string): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (
+    trimmed.length === 0 ||
+    value !== trimmed ||
+    trimmed.length > MAX_AUTHORITY_PARENT_KEY_LENGTH
+  ) {
+    return false;
+  }
+  const sep = trimmed.indexOf(':');
+  if (sep <= 0 || sep === trimmed.length - 1) return false;
+  const parentKind = trimmed.slice(0, sep);
+  const parentId = trimmed.slice(sep + 1);
+  if (!AUTHORITY_KIND_SET.has(parentKind)) return false;
+  if (
+    parentId.trim().length === 0 ||
+    parentId !== parentId.trim() ||
+    parentId.length > 256 ||
+    PROTOTYPE_KEYS.has(parentId) ||
+    PROTOTYPE_KEYS.has(parentId.toLowerCase())
+  ) {
+    return false;
+  }
+  if (selfKey !== undefined && trimmed === selfKey) return false;
+  return true;
+}
+
+/**
+ * Verify that an authority entry `state` object stays within both `MAX_AUTHORITY_ENTRY_STATE_DEPTH`
+ * (preventing recursive `canonicalJson` / JSON serialization stack overflow) and
+ * `MAX_AUTHORITY_ENTRY_STATE_BYTES` (preventing authority sync wedge).
+ */
+export function isBoundedAuthorityState(state: Record<string, unknown>): boolean {
+  const seen = new Set<object>();
+  const checkDepth = (node: unknown, depth: number): boolean => {
+    if (depth > MAX_AUTHORITY_ENTRY_STATE_DEPTH) return false;
+    if (node === null || typeof node !== 'object') return true;
+    if (seen.has(node)) return false;
+    seen.add(node);
+    try {
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i += 1) {
+          if (!checkDepth(node[i], depth + 1)) return false;
+        }
+        return true;
+      }
+      const rec = node as Record<string, unknown>;
+      for (const k of Object.keys(rec)) {
+        if (!checkDepth(rec[k], depth + 1)) return false;
+      }
+      return true;
+    } finally {
+      seen.delete(node);
+    }
+  };
+  if (!checkDepth(state, 0)) return false;
+  try {
+    const serialized = JSON.stringify(state);
+    if (typeof serialized !== 'string') return false;
+    return Buffer.byteLength(serialized, 'utf8') <= MAX_AUTHORITY_ENTRY_STATE_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+function isValidEncryptedPayload(value: unknown): value is EncryptedGroupPayload {
+  if (!isPlainRecord(value)) return false;
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (!ALLOWED_ENCRYPTED_PAYLOAD_KEYS.has(key)) return false;
+  }
+  return (
+    value.v === 1 &&
+    typeof value.ivBase64Url === 'string' &&
+    value.ivBase64Url.length > 0 &&
+    typeof value.tagBase64Url === 'string' &&
+    value.tagBase64Url.length > 0 &&
+    typeof value.ciphertextBase64Url === 'string'
+  );
+}
 
 const ALLOWED_SEALED_KEY_EPOCH_KEYS: ReadonlySet<string> = new Set([
   'gen',
@@ -146,21 +250,30 @@ export function isValidAuthorityEntry(value: unknown): value is AuthorityEntry {
   if (!isValidAuthorityActorId(value.origin)) {
     return false;
   }
+  const selfKey = `${value.kind}:${value.id}`;
   if (
-    value.parentKey !== undefined &&
-    (typeof value.parentKey !== 'string' ||
-      value.parentKey.trim().length === 0 ||
-      value.parentKey !== value.parentKey.trim())
+    (value.kind === 'group' || value.kind === 'key-epoch') &&
+    (value.parentKey !== undefined || (Array.isArray(value.parentKeys) && value.parentKeys.length > 0))
   ) {
     return false;
   }
+  const uniqueParents = new Set<string>();
+  if (value.parentKey !== undefined) {
+    if (!isValidAuthorityParentKey(value.parentKey, selfKey)) {
+      return false;
+    }
+    uniqueParents.add(value.parentKey);
+  }
   if (value.parentKeys !== undefined) {
-    if (!Array.isArray(value.parentKeys)) return false;
+    if (!Array.isArray(value.parentKeys) || value.parentKeys.length > MAX_AUTHORITY_PARENT_KEYS) return false;
     for (const pk of value.parentKeys) {
-      if (typeof pk !== 'string' || pk.trim().length === 0 || pk !== pk.trim()) return false;
+      if (!isValidAuthorityParentKey(pk, selfKey)) return false;
+      uniqueParents.add(pk);
     }
   }
+  if (uniqueParents.size > MAX_AUTHORITY_PARENT_KEYS) return false;
   if (!isPlainRecord(value.state)) return false;
+  if (!isBoundedAuthorityState(value.state)) return false;
   if (value.kind === 'key-epoch') {
     if (!CANONICAL_KEY_EPOCH_ID_PATTERN.test(value.id)) return false;
     const parsedEpochId = Number(value.id);
@@ -222,9 +335,26 @@ export function isValidAuthorityEntry(value: unknown): value is AuthorityEntry {
       if (!ALLOWED_AUTHORITY_REVOCATION_KEYS.has(key)) return false;
     }
     if (!isValidAuthorityActorId(value.revoked.revokedBy)) return false;
-    if (typeof value.revoked.reason !== 'string') return false;
-    if (typeof value.revoked.at !== 'number' || !Number.isFinite(value.revoked.at)) return false;
-    if (value.revoked.removedUnder !== undefined && typeof value.revoked.removedUnder !== 'string') return false;
+    if (
+      typeof value.revoked.reason !== 'string' ||
+      value.revoked.reason.length > MAX_AUTHORITY_REVOCATION_REASON_LENGTH
+    ) {
+      return false;
+    }
+    if (
+      typeof value.revoked.at !== 'number' ||
+      !Number.isSafeInteger(value.revoked.at) ||
+      value.revoked.at < 0
+    ) {
+      return false;
+    }
+    if (
+      value.revoked.removedUnder !== undefined &&
+      (typeof value.revoked.removedUnder !== 'string' ||
+        value.revoked.removedUnder.length > MAX_AUTHORITY_REMOVED_UNDER_LENGTH)
+    ) {
+      return false;
+    }
   } else if (value.kind === 'member') {
     if (
       typeof value.state.identityPublicPem !== 'string' ||
@@ -271,12 +401,12 @@ export function memberEntriesForNode(doc: AuthorityDocument, nodeId: string): Au
 }
 
 /**
- * Deterministic priority ordering across multiple `member` slots belonging to the same logical `nodeId`:
+ * Deterministic purely logical priority ordering across multiple `member` slots belonging to the same logical `nodeId`:
  * 1. Active (non-effectively-revoked) slots strictly beat revoked slots.
  * 2. Higher `revision` wins.
- * 3. Higher finite `state.updatedAt` wins.
- * 4. Lexicographically greater `origin` wins.
- * 5. Lexicographically greater slot `id` wins.
+ * 3. Lexicographically greater `origin` wins.
+ * 4. Lexicographically greater slot `id` wins.
+ * Wall-clock `state.updatedAt` is NEVER used for conflict resolution.
  */
 export function compareMemberSlotPriority(
   doc: AuthorityDocument,
@@ -287,9 +417,6 @@ export function compareMemberSlotPriority(
   const bRev = isEffectivelyRevoked(doc, 'member', b.id);
   if (aRev !== bRev) return aRev ? 1 : -1;
   if (a.revision !== b.revision) return b.revision - a.revision;
-  const aUpdated = typeof a.state.updatedAt === 'number' && Number.isFinite(a.state.updatedAt) ? a.state.updatedAt : 0;
-  const bUpdated = typeof b.state.updatedAt === 'number' && Number.isFinite(b.state.updatedAt) ? b.state.updatedAt : 0;
-  if (aUpdated !== bUpdated) return bUpdated - aUpdated;
   if (a.origin !== b.origin) return a.origin > b.origin ? -1 : 1;
   if (a.id !== b.id) return a.id > b.id ? -1 : 1;
   return 0;
@@ -524,8 +651,16 @@ export function issueAuthorityEntry(
   if (existing && isEffectivelyRevoked(doc, input.kind, input.id)) {
     throw new Error(`Authority entry "${key}" is terminally revoked and cannot be re-issued`);
   }
-  if (input.parentKey !== undefined && input.parentKey.length === 0) {
-    throw new Error(`Authority entry "${key}" parentKey cannot be empty`);
+  if (input.parentKey !== undefined) {
+    if (input.kind === 'group' || input.kind === 'key-epoch') {
+      throw new Error(`Authority entry "${key}" of kind "${input.kind}" cannot have a parentKey`);
+    }
+    if (input.parentKey.length === 0) {
+      throw new Error(`Authority entry "${key}" parentKey cannot be empty`);
+    }
+    if (!isValidAuthorityParentKey(input.parentKey, key)) {
+      throw new Error(`Authority entry "${key}" has invalid parentKey "${input.parentKey}"`);
+    }
   }
   const existingParents = existing ? collectEntryParentKeys(existing) : [];
   if (existing && input.parentKey !== undefined) {
@@ -721,17 +856,57 @@ export function detectAuthorityRollbacks(
 }
 
 /**
+ * Authority kinds whose revocation tombstones MUST be retained indefinitely so historical delta
+ * replays can never resurrect revoked credentials, grants, identities, routing, or membership slots.
+ */
+export const NON_COMPACTABLE_AUTHORITY_KINDS: ReadonlySet<AuthorityKind> = new Set<AuthorityKind>([
+  'member',
+  'key-epoch',
+  'group',
+  'device-token',
+  'user',
+  'peer-token',
+  'device-grant',
+  'passkey',
+  'relay-route',
+  'push-endpoint',
+]);
+
+/**
  * Compact old revoked tombstones while preserving:
  * - all active (non-revoked) entries,
- * - all `member` and `key-epoch` tombstones, and
+ * - all structural and security-bearing credential/grant/routing tombstones (`NON_COMPACTABLE_AUTHORITY_KINDS`), and
  * - all revoked ancestors transitively referenced via `collectEntryParentKeys` from any non-revoked entry
  *   so cascade-revoked children can never be resurrected.
  */
-export function compactAuthority(
+export function compactAuthorityWithStats(
   doc: AuthorityDocument,
   retentionMs: number,
   nowMs: number,
-): AuthorityDocument {
+  options?: {
+    readonly observedRevokedAtMs?: ReadonlyMap<string, number> | undefined;
+    readonly skewMarginMs?: number | undefined;
+  },
+): {
+  readonly doc: AuthorityDocument;
+  readonly compactedCount: number;
+  readonly maxCompactedRevokedAt: number;
+  readonly maxCompactedObservedAt: number;
+  readonly recommendedHorizonMs: number;
+} {
+  if (!Number.isFinite(retentionMs) || retentionMs < 0 || !Number.isFinite(nowMs)) {
+    return {
+      doc,
+      compactedCount: 0,
+      maxCompactedRevokedAt: 0,
+      maxCompactedObservedAt: 0,
+      recommendedHorizonMs: 0,
+    };
+  }
+  const skewMarginMs =
+    options?.skewMarginMs !== undefined && Number.isFinite(options.skewMarginMs) && options.skewMarginMs >= 0
+      ? Math.floor(options.skewMarginMs)
+      : MAX_AUTHORITY_CLOCK_SKEW_MS;
   const referencedAncestors = new Set<string>();
   for (const entry of Object.values(doc.entries)) {
     if (entry.revoked) continue;
@@ -753,20 +928,60 @@ export function compactAuthority(
     }
   }
 
+  const observedMap = options?.observedRevokedAtMs;
   const kept: Record<string, AuthorityEntry> = {};
+  let compactedCount = 0;
+  let maxCompactedRevokedAt = 0;
+  let maxCompactedObservedAt = 0;
   for (const [key, entry] of Object.entries(doc.entries)) {
     if (
       entry.revoked &&
-      entry.kind !== 'member' &&
-      entry.kind !== 'key-epoch' &&
+      !NON_COMPACTABLE_AUTHORITY_KINDS.has(entry.kind) &&
       !referencedAncestors.has(key) &&
+      Number.isSafeInteger(entry.revoked.at) &&
+      entry.revoked.at >= 0 &&
       nowMs - entry.revoked.at > retentionMs
     ) {
+      const observedAt = observedMap?.get(key);
+      if (
+        observedMap !== undefined &&
+        (observedAt === undefined ||
+          !Number.isSafeInteger(observedAt) ||
+          observedAt < 0 ||
+          nowMs - observedAt <= retentionMs)
+      ) {
+        kept[key] = entry;
+        continue;
+      }
+      compactedCount += 1;
+      if (entry.revoked.at > maxCompactedRevokedAt) {
+        maxCompactedRevokedAt = entry.revoked.at;
+      }
+      if (observedAt !== undefined && observedAt > maxCompactedObservedAt) {
+        maxCompactedObservedAt = observedAt;
+      }
       continue;
     }
     kept[key] = entry;
   }
-  return { groupId: doc.groupId, entries: kept };
+  const maxCompactedAt = Math.max(maxCompactedRevokedAt, maxCompactedObservedAt);
+  const recommendedHorizonMs =
+    compactedCount > 0 ? Math.min(Number.MAX_SAFE_INTEGER - 1, maxCompactedAt + skewMarginMs) : 0;
+  return {
+    doc: { groupId: doc.groupId, entries: kept },
+    compactedCount,
+    maxCompactedRevokedAt,
+    maxCompactedObservedAt,
+    recommendedHorizonMs,
+  };
+}
+
+export function compactAuthority(
+  doc: AuthorityDocument,
+  retentionMs: number,
+  nowMs: number,
+): AuthorityDocument {
+  return compactAuthorityWithStats(doc, retentionMs, nowMs).doc;
 }
 
 export interface SignedAuthorityDelta {
@@ -774,7 +989,10 @@ export interface SignedAuthorityDelta {
   readonly senderNodeId: string;
   readonly entries: readonly AuthorityEntry[];
   readonly sealedEntries?: Readonly<Record<string, WrappedKeyEnvelope>> | undefined;
+  readonly sealedEntriesCiphertext?: EncryptedGroupPayload | undefined;
   readonly sealedKeyEpochs?: Readonly<Record<string, WrappedKeyEnvelope>> | undefined;
+  readonly issuedAt?: number | undefined;
+  readonly compactionHorizonMs?: number | undefined;
   readonly signature: string;
 }
 
@@ -820,11 +1038,14 @@ export function buildSignedAuthorityDelta(params: {
   readonly entries: readonly AuthorityEntry[];
   readonly currentKeyEpoch?: SealedKeyEpochMaterial | undefined;
   readonly activeMembers?: ReadonlyArray<{ readonly nodeId: string; readonly agreementPublicPem: string }> | undefined;
+  readonly issuedAt?: number | undefined;
+  readonly compactionHorizonMs?: number | undefined;
 }): SignedAuthorityDelta {
   const hasActiveMembersList = params.activeMembers !== undefined;
   const hasActiveMembers = Boolean(params.activeMembers && params.activeMembers.length > 0);
   let clearEntries: readonly AuthorityEntry[] = params.entries;
   let sealedEntries: Record<string, WrappedKeyEnvelope> | undefined;
+  let sealedEntriesCiphertext: EncryptedGroupPayload | undefined;
 
   if (hasActiveMembersList) {
     const publicEntries: AuthorityEntry[] = [];
@@ -838,13 +1059,25 @@ export function buildSignedAuthorityDelta(params: {
     }
     clearEntries = publicEntries;
     if (hasActiveMembers && sensitiveEntries.length > 0) {
-      sealedEntries = {};
+      // Envelope encryption: encrypt sensitive entries ONCE with a fresh 32-byte DEK,
+      // then X25519-wrap ONLY the 32-byte DEK per active member (O(S + N) wire size).
+      const dek = generateSymmetricGroupKey();
       const sensitivePayload = JSON.stringify(sensitiveEntries);
+      sealedEntriesCiphertext = encryptGroupPayload({
+        groupKeyBase64Url: dek,
+        groupId: params.groupId,
+        gen: 1,
+        plaintext: sensitivePayload,
+        aad: `${AUTHORITY_SEAL_CONTEXT}:${params.groupId}:${params.senderNodeId}`,
+      });
+      sealedEntries = {};
+      const sealBindingAad = `${params.groupId}:${params.senderNodeId}`;
       for (const m of params.activeMembers!) {
         sealedEntries[m.nodeId] = sealForMember(
           m.agreementPublicPem,
-          sensitivePayload,
+          dek,
           AUTHORITY_SEAL_CONTEXT,
+          sealBindingAad,
         );
       }
     }
@@ -861,8 +1094,14 @@ export function buildSignedAuthorityDelta(params: {
         : {}),
     };
     const keyPayload = JSON.stringify(epochPayload);
+    const epochBindingAad = `${params.groupId}:${params.senderNodeId}`;
     for (const m of params.activeMembers!) {
-      sealedKeyEpochs[m.nodeId] = sealForMember(m.agreementPublicPem, keyPayload, AUTHORITY_KEY_EPOCH_CONTEXT);
+      sealedKeyEpochs[m.nodeId] = sealForMember(
+        m.agreementPublicPem,
+        keyPayload,
+        AUTHORITY_KEY_EPOCH_CONTEXT,
+        epochBindingAad,
+      );
     }
   }
   const unsigned = {
@@ -870,7 +1109,16 @@ export function buildSignedAuthorityDelta(params: {
     senderNodeId: params.senderNodeId,
     entries: clearEntries,
     ...(sealedEntries ? { sealedEntries } : {}),
+    ...(sealedEntriesCiphertext ? { sealedEntriesCiphertext } : {}),
     ...(sealedKeyEpochs ? { sealedKeyEpochs } : {}),
+    ...(params.issuedAt !== undefined && Number.isSafeInteger(params.issuedAt) && params.issuedAt >= 0
+      ? { issuedAt: params.issuedAt }
+      : {}),
+    ...(params.compactionHorizonMs !== undefined &&
+    Number.isSafeInteger(params.compactionHorizonMs) &&
+    params.compactionHorizonMs > 0
+      ? { compactionHorizonMs: params.compactionHorizonMs }
+      : {}),
   };
   const signature = signWithIdentity(params.senderIdentityPrivatePem, canonicalJson(unsigned));
   return { ...unsigned, signature };
@@ -888,6 +1136,8 @@ export function verifyAndApplyAuthorityDelta(params: {
   readonly localNodeId: string;
   readonly localAgreementPrivatePem: string;
   readonly rejectRollback?: boolean | undefined;
+  readonly localCompactionHorizonMs?: number | undefined;
+  readonly nowMs?: number | undefined;
 }): {
   readonly ok: boolean;
   readonly doc: AuthorityDocument;
@@ -913,11 +1163,57 @@ export function verifyAndApplyAuthorityDelta(params: {
       return { ok: false, doc: params.doc, reason: `Unexpected property "${key}" on authority delta` };
     }
   }
-  if (params.delta.sealedEntries !== undefined && !isPlainRecord(params.delta.sealedEntries)) {
-    return { ok: false, doc: params.doc, reason: 'Malformed sealedEntries in authority delta' };
+  if (params.delta.sealedEntries !== undefined) {
+    if (!isPlainRecord(params.delta.sealedEntries)) {
+      return { ok: false, doc: params.doc, reason: 'Malformed sealedEntries in authority delta' };
+    }
+    if (params.delta.sealedEntriesCiphertext === undefined) {
+      return {
+        ok: false,
+        doc: params.doc,
+        reason: 'sealedEntries requires sealedEntriesCiphertext (legacy unbound sealedEntries rejected)',
+      };
+    }
+  }
+  if (params.delta.sealedEntriesCiphertext !== undefined) {
+    if (!isValidEncryptedPayload(params.delta.sealedEntriesCiphertext)) {
+      return { ok: false, doc: params.doc, reason: 'Malformed sealedEntriesCiphertext in authority delta' };
+    }
+    if (!params.delta.sealedEntries) {
+      return { ok: false, doc: params.doc, reason: 'sealedEntriesCiphertext requires sealedEntries key envelopes' };
+    }
   }
   if (params.delta.sealedKeyEpochs !== undefined && !isPlainRecord(params.delta.sealedKeyEpochs)) {
     return { ok: false, doc: params.doc, reason: 'Malformed sealedKeyEpochs in authority delta' };
+  }
+  if (
+    params.delta.issuedAt !== undefined &&
+    (typeof params.delta.issuedAt !== 'number' ||
+      !Number.isSafeInteger(params.delta.issuedAt) ||
+      params.delta.issuedAt < 0 ||
+      params.delta.issuedAt >= Number.MAX_SAFE_INTEGER - MAX_AUTHORITY_CLOCK_SKEW_MS)
+  ) {
+    return { ok: false, doc: params.doc, reason: 'Malformed or out-of-bounds issuedAt in authority delta' };
+  }
+  if (
+    params.nowMs !== undefined &&
+    Number.isFinite(params.nowMs) &&
+    params.delta.issuedAt !== undefined &&
+    params.delta.issuedAt > params.nowMs + MAX_AUTHORITY_CLOCK_SKEW_MS
+  ) {
+    return {
+      ok: false,
+      doc: params.doc,
+      reason: 'Authority delta issuedAt exceeds allowed future clock skew',
+    };
+  }
+  if (
+    params.delta.compactionHorizonMs !== undefined &&
+    (typeof params.delta.compactionHorizonMs !== 'number' ||
+      !Number.isSafeInteger(params.delta.compactionHorizonMs) ||
+      params.delta.compactionHorizonMs < 0)
+  ) {
+    return { ok: false, doc: params.doc, reason: 'Malformed compactionHorizonMs in authority delta' };
   }
   if (params.delta.groupId !== params.doc.groupId) {
     return { ok: false, doc: params.doc, reason: 'Authority delta groupId mismatch' };
@@ -957,8 +1253,30 @@ export function verifyAndApplyAuthorityDelta(params: {
     }
   }
   const { signature, ...unsigned } = params.delta;
-  if (!verifyWithIdentity(params.senderKeys.identityPublicPem, canonicalJson(unsigned), signature)) {
+  let canonicalUnsigned: string;
+  try {
+    canonicalUnsigned = canonicalJson(unsigned);
+  } catch {
+    return { ok: false, doc: params.doc, reason: 'Authority delta could not be canonicalized within nesting bounds' };
+  }
+  if (!verifyWithIdentity(params.senderKeys.identityPublicPem, canonicalUnsigned, signature)) {
     return { ok: false, doc: params.doc, reason: 'Invalid Ed25519 signature on authority delta' };
+  }
+  if (
+    typeof params.localCompactionHorizonMs === 'number' &&
+    Number.isSafeInteger(params.localCompactionHorizonMs) &&
+    params.localCompactionHorizonMs > 0
+  ) {
+    if (
+      params.delta.issuedAt === undefined ||
+      params.delta.issuedAt <= params.localCompactionHorizonMs
+    ) {
+      return {
+        ok: false,
+        doc: params.doc,
+        reason: 'Authority delta predates local compaction horizon',
+      };
+    }
   }
 
   // Preview public structural entries to determine whether localNodeId's agreement key was revoked or superseded
@@ -974,10 +1292,12 @@ export function verifyAndApplyAuthorityDelta(params: {
     );
 
   // Unseal sensitive authority entries addressed to `localNodeId` under `AUTHORITY_SEAL_CONTEXT`
+  const deltaSealBindingAad = `${params.delta.groupId}:${params.delta.senderNodeId}`;
   const unsealedSensitiveEntries: AuthorityEntry[] = [];
   if (
     !localAgreementSupersededOrRevoked &&
     params.delta.sealedEntries &&
+    params.delta.sealedEntriesCiphertext &&
     Object.prototype.hasOwnProperty.call(params.delta.sealedEntries, params.localNodeId)
   ) {
     const sealedEnvelope = params.delta.sealedEntries[params.localNodeId];
@@ -986,11 +1306,26 @@ export function verifyAndApplyAuthorityDelta(params: {
     }
     let openedText: string;
     try {
-      openedText = openSealedEnvelope(
+      const openedRaw = openSealedEnvelope(
         params.localAgreementPrivatePem,
         sealedEnvelope,
         AUTHORITY_SEAL_CONTEXT,
+        deltaSealBindingAad,
       ).toString('utf8');
+      if (!isValidSymmetricGroupKey(openedRaw)) {
+        return {
+          ok: false,
+          doc: params.doc,
+          reason: 'Invalid DEK in sealedEntries envelope',
+        };
+      }
+      openedText = decryptGroupPayload({
+        groupKeyBase64Url: openedRaw,
+        groupId: params.delta.groupId,
+        gen: 1,
+        encrypted: params.delta.sealedEntriesCiphertext,
+        aad: `${AUTHORITY_SEAL_CONTEXT}:${params.delta.groupId}:${params.delta.senderNodeId}`,
+      }).toString('utf8');
     } catch {
       return {
         ok: false,
@@ -1026,6 +1361,53 @@ export function verifyAndApplyAuthorityDelta(params: {
     unsealedSensitiveEntries.length > 0
       ? [...params.delta.entries, ...unsealedSensitiveEntries]
       : params.delta.entries;
+
+  for (const incoming of allIncomingEntries) {
+    if (
+      params.nowMs !== undefined &&
+      Number.isFinite(params.nowMs) &&
+      incoming.revoked !== undefined &&
+      incoming.revoked.at > params.nowMs + MAX_AUTHORITY_CLOCK_SKEW_MS
+    ) {
+      return {
+        ok: false,
+        doc: params.doc,
+        reason: `Authority entry "${incoming.kind}:${incoming.id}" revocation timestamp exceeds allowed future clock skew`,
+      };
+    }
+    const key = authorityEntryKey(incoming.kind, incoming.id);
+    const existing = Object.prototype.hasOwnProperty.call(params.doc.entries, key)
+      ? params.doc.entries[key]
+      : undefined;
+    if (!existing) continue;
+    const existingParents = collectEntryParentKeys(existing);
+    const incomingParents = collectEntryParentKeys(incoming);
+    const addsNewParent = incomingParents.some((p) => !existingParents.includes(p));
+    if (addsNewParent) {
+      if (existing.kind === 'member' || existing.kind === 'group' || existing.kind === 'key-epoch') {
+        return {
+          ok: false,
+          doc: params.doc,
+          reason: `Illegal parentKey injection on existing lifecycle authority entry "${key}"`,
+        };
+      }
+      if (incoming.revision < existing.revision) {
+        return {
+          ok: false,
+          doc: params.doc,
+          reason: `Illegal parentKey injection from lower-revision authority entry "${key}"`,
+        };
+      }
+      const unionCount = new Set([...existingParents, ...incomingParents]).size;
+      if (unionCount > MAX_AUTHORITY_PARENT_KEYS) {
+        return {
+          ok: false,
+          doc: params.doc,
+          reason: `Merged parentKeys count for "${key}" exceeds MAX_AUTHORITY_PARENT_KEYS (${MAX_AUTHORITY_PARENT_KEYS})`,
+        };
+      }
+    }
+  }
 
   const rollbackViolations = detectAuthorityRollbacks(params.doc, allIncomingEntries);
   if (params.rejectRollback && rollbackViolations.length > 0) {
@@ -1069,7 +1451,12 @@ export function verifyAndApplyAuthorityDelta(params: {
     }
     let pt: string;
     try {
-      pt = openSealedEnvelope(params.localAgreementPrivatePem, sealed, AUTHORITY_KEY_EPOCH_CONTEXT).toString('utf8');
+      pt = openSealedEnvelope(
+        params.localAgreementPrivatePem,
+        sealed,
+        AUTHORITY_KEY_EPOCH_CONTEXT,
+        deltaSealBindingAad,
+      ).toString('utf8');
     } catch {
       return { ok: false, doc: params.doc, reason: 'Failed to unseal key epoch addressed to local node' };
     }
@@ -1097,7 +1484,9 @@ export function verifyAndApplyAuthorityDelta(params: {
     }
     if (
       parsedRaw.joinVerifier !== undefined &&
-      (typeof parsedRaw.joinVerifier !== 'string' || parsedRaw.joinVerifier.length === 0)
+      (typeof parsedRaw.joinVerifier !== 'string' ||
+        parsedRaw.joinVerifier.trim().length === 0 ||
+        parsedRaw.joinVerifier !== parsedRaw.joinVerifier.trim())
     ) {
       return { ok: false, doc: params.doc, reason: 'Invalid joinVerifier in sealed key epoch payload' };
     }

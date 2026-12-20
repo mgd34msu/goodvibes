@@ -2,20 +2,22 @@ import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
+  constants,
   existsSync,
+  fchmodSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeSync,
   type Stats,
 } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 /** Write all bytes of `buf` to file descriptor `fd`, looping to prevent POSIX short-write truncation. */
 export function writeAllSync(fd: number, buf: Uint8Array): void {
@@ -43,29 +45,140 @@ export function syncDirectoryBestEffort(dirPath: string): void {
   }
 }
 
-/** Ensure a directory exists with private `0700` permissions (tightening pre-existing directories too). */
+/**
+ * Ensure a directory exists with private `0700` permissions (tightening pre-existing directories too).
+ * Closes TOCTOU races between `verifyHomeCustody` and creation by pre-checking and post-verifying
+ * via `lstatSync` that the directory (and any newly created intermediate directories) is not a
+ * symlink, is a directory, is owned by the current UID, and has strictly private (`0700`) mode.
+ */
 export function ensurePrivateDir(dirPath: string): void {
-  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(dirPath, 0o700);
-  } catch {
-    // Ignore on filesystems without POSIX chmod
+  const abs = resolve(dirPath);
+  const checkUid = process.platform !== 'win32' && typeof process.getuid === 'function' ? process.getuid() : null;
+
+  // Enforce full ancestor & intermediate symlink-hop custody BEFORE creating or tightening any directory.
+  const preCustodyRefusal = verifyHomeCustody(dirPath);
+  if (preCustodyRefusal !== null) {
+    throw new Error(preCustodyRefusal);
+  }
+
+  // Record which directories in the ancestor chain did not yet exist so we verify every newly created level too.
+  const chain = ancestorChain(abs);
+  const newlyExpected: string[] = [];
+  for (const dir of chain) {
+    let st: Stats | undefined;
+    try {
+      st = lstatSync(dir);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        newlyExpected.push(dir);
+        continue;
+      }
+      throw err;
+    }
+    if (dir === abs) {
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refused private directory "${abs}": path must not be a symlink`);
+      }
+      if (!st.isDirectory()) {
+        throw new Error(`Refused private directory "${abs}": path exists and is not a directory`);
+      }
+      if (checkUid !== null && st.uid !== checkUid) {
+        throw new Error(`Refused private directory "${abs}": owned by UID ${st.uid}, expected current UID ${checkUid}`);
+      }
+    }
+  }
+
+  mkdirSync(abs, { recursive: true, mode: 0o700 });
+
+  const tightenPrivateDir = (target: string): void => {
+    if (process.platform !== 'win32' && constants.O_NOFOLLOW !== undefined && constants.O_DIRECTORY !== undefined) {
+      const fd = openSync(target, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+      try {
+        fchmodSync(fd, 0o700);
+      } finally {
+        closeSync(fd);
+      }
+      return;
+    }
+    chmodSync(target, 0o700);
+  };
+
+  const verifyPrivateLevel = (target: string): void => {
+    const st = lstatSync(target);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refused private directory "${target}": path must not be a symlink`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`Refused private directory "${target}": path exists and is not a directory`);
+    }
+    if (checkUid !== null) {
+      if (st.uid !== checkUid) {
+        throw new Error(`Refused private directory "${target}": owned by UID ${st.uid}, expected current UID ${checkUid}`);
+      }
+      if ((st.mode & 0o077) !== 0) {
+        try {
+          tightenPrivateDir(target);
+        } catch {
+          // Re-check below; fail closed if permissions remain exposed
+        }
+        const after = lstatSync(target);
+        if (after.isSymbolicLink() || !after.isDirectory() || after.uid !== checkUid || (after.mode & 0o077) !== 0) {
+          throw new Error(`Refused private directory "${target}": permissions are not private (expected 0700)`);
+        }
+      }
+    } else {
+      try {
+        chmodSync(target, 0o700);
+      } catch {
+        // Ignore on filesystems without POSIX chmod
+      }
+    }
+  };
+
+  for (const createdDir of newlyExpected) {
+    if (createdDir !== abs) {
+      verifyPrivateLevel(createdDir);
+    }
+  }
+  verifyPrivateLevel(abs);
+
+  const postCustodyRefusal = verifyHomeCustody(dirPath);
+  if (postCustodyRefusal !== null) {
+    throw new Error(postCustodyRefusal);
   }
 }
 
-/** Best-effort tighten a private state file (e.g. SQLite DB, WAL, SHM, token file) to `0600`. */
+/** Best-effort tighten a private state file (e.g. SQLite DB, WAL, SHM, token file) to `0600` without following symlinks. */
 export function chmodPrivateFile(filePath: string): void {
   if (!existsSync(filePath)) return;
+  if (process.platform !== 'win32' && constants.O_NOFOLLOW !== undefined) {
+    try {
+      const fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        fchmodSync(fd, 0o600);
+      } finally {
+        closeSync(fd);
+      }
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ELOOP' || code === 'EMLINK' || code === 'ENOENT') return;
+    }
+  }
   try {
-    chmodSync(filePath, 0o600);
+    const st = lstatSync(filePath);
+    if (!st.isSymbolicLink()) {
+      chmodSync(filePath, 0o600);
+    }
   } catch {
     // Ignore on filesystems without POSIX chmod
   }
 }
 
 /**
- * Atomically write a file with `0600` (or specified) mode using a unique temp file + write-all loop + `fsync` + `rename` + dir `fsync`.
- * Prevents half-written JSON reads, POSIX short writes, and tightens permissions on existing files.
+ * Atomically write a file with `0600` (or specified) mode using a unique temp file + write-all loop + `fchmod` + `fsync` + `rename` + dir `fsync`.
+ * Prevents half-written JSON reads, POSIX short writes, umask drift, and post-rename symlink-swap chmod races.
  */
 export function writeFileAtomic(
   filePath: string,
@@ -85,16 +198,16 @@ export function writeFileAtomic(
     const fd = openSync(tmpPath, 'wx', mode);
     try {
       writeAllSync(fd, bytes);
+      try {
+        fchmodSync(fd, mode);
+      } catch {
+        // Ignore on filesystems without POSIX fchmod
+      }
       fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
     renameSync(tmpPath, filePath);
-    try {
-      chmodSync(filePath, mode);
-    } catch {
-      // Ignore on filesystems without POSIX chmod
-    }
     syncDirectoryBestEffort(dir);
   } catch (err) {
     try {
@@ -144,60 +257,226 @@ function safeRealpath(targetPath: string): string | undefined {
   }
 }
 
-function walkCustodyChain(targetPath: string, absDisplay: string, uid: number, systemOwners: ReadonlySet<number>): string | null {
-  const folders = ancestorChain(targetPath);
+function joinRawPath(base: string, tail: string): string {
+  if (!tail) return base;
+  if (isAbsolute(tail)) return tail;
+  if (base.endsWith('/') || (process.platform === 'win32' && base.endsWith('\\'))) {
+    return `${base}${tail}`;
+  }
+  return `${base}${sep}${tail}`;
+}
+
+function splitRawSegments(rawAbs: string): { readonly root: string; readonly segments: string[] } {
+  if (process.platform === 'win32') {
+    const driveMatch = /^([A-Za-z]:[\\/])(.*)$/.exec(rawAbs);
+    if (driveMatch?.[1]) {
+      return { root: driveMatch[1], segments: (driveMatch[2] ?? '').split(/[\\/]+/).filter(Boolean) };
+    }
+  }
+  const rest = rawAbs.startsWith('/') ? rawAbs.slice(1) : rawAbs;
+  return { root: '/', segments: rest.split('/').filter(Boolean) };
+}
+
+interface CustodyWalkResult {
+  readonly refusal: string | null;
+  readonly finalStats?: Stats | undefined;
+  readonly finalPath?: string | undefined;
+}
+
+/**
+ * Walk a raw path component-by-component verifying ownership and non-world-writable custody at
+ * EVERY ancestor AND EVERY intermediate symlink hop (`readlinkSync` + `lstatSync`) BEFORE `..`
+ * can lexically collapse a symlink or `statSync` can skip intermediate hops.
+ */
+function walkCustodyRawPath(
+  rawPath: string,
+  absDisplay: string,
+  uid: number,
+  systemOwners: ReadonlySet<number>,
+  options?: {
+    readonly allowLeafSymlink?: boolean | undefined;
+    readonly hopsRemaining?: number | undefined;
+    readonly activeLinks?: ReadonlySet<string> | undefined;
+  },
+): CustodyWalkResult {
+  const allowLeafSymlink = options?.allowLeafSymlink ?? false;
+  const hopsRemaining = options?.hopsRemaining ?? 32;
+  const activeLinks = options?.activeLinks ?? new Set<string>();
+
+  const parsed = splitRawSegments(rawPath);
+  // Inspect root first
+  let current = parsed.root;
   let afterSticky = false;
-  for (let i = 0; i < folders.length; i += 1) {
-    const folder = folders[i]!;
-    let entry: Stats;
+  let lastStats: Stats | undefined;
+
+  const inspectRoot = (): string | null => {
+    let rootSt: Stats;
     try {
-      entry = statSync(folder);
+      rootSt = lstatSync(current);
+    } catch (err) {
+      return `Refused daemon home "${absDisplay}": cannot inspect ancestor "${current}" (${err instanceof Error ? err.message : String(err)})`;
+    }
+    const ownerOk = parsed.segments.length === 0 && !allowLeafSymlink
+      ? rootSt.uid === uid
+      : systemOwners.has(rootSt.uid) || rootSt.uid === uid;
+    if (!ownerOk) {
+      return `Refused daemon home "${absDisplay}": directory "${current}" is owned by UID ${rootSt.uid}, expected current UID ${uid}`;
+    }
+    if (!rootSt.isDirectory()) {
+      return `Refused daemon home "${absDisplay}": ancestor "${current}" is not a directory`;
+    }
+    const othersWrite = (rootSt.mode & 0o022) !== 0;
+    const sticky = (rootSt.mode & 0o1000) !== 0;
+    if (othersWrite && ((parsed.segments.length === 0 && !allowLeafSymlink) || !sticky)) {
+      return `Refused daemon home "${absDisplay}": directory "${current}" is group- or world-writable (fix with: chmod go-w "${current}")`;
+    }
+    afterSticky = othersWrite && sticky;
+    lastStats = rootSt;
+    return null;
+  };
+
+  const rootRefusal = inspectRoot();
+  if (rootRefusal !== null) return { refusal: rootRefusal };
+
+  // Filter out empty / `.` segments while preserving `..` in exact traversal order
+  const segs = parsed.segments.filter((s) => s !== '' && s !== '.');
+  let missingTail = false;
+
+  for (let i = 0; i < segs.length; i += 1) {
+    const seg = segs[i]!;
+    const isLast = i === segs.length - 1;
+
+    if (seg === '..') {
+      current = dirname(current);
+      // Recompute `afterSticky` and `lastStats` for the parent directory we stepped up into
+      try {
+        const upSt = lstatSync(current);
+        lastStats = upSt;
+        afterSticky = (upSt.mode & 0o022) !== 0 && (upSt.mode & 0o1000) !== 0;
+        missingTail = false;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          lastStats = undefined;
+          missingTail = true;
+          continue;
+        }
+        return {
+          refusal: `Refused daemon home "${absDisplay}": cannot inspect ancestor "${current}" (${err instanceof Error ? err.message : String(err)})`,
+        };
+      }
+      continue;
+    }
+
+    const folder = join(current, seg);
+    let lstatEntry: Stats;
+    try {
+      lstatEntry = lstatSync(folder);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT') {
-        // Check lstatSync so a dangling symlink at an ancestor segment is refused rather than skipped
-        try {
-          const lst = lstatSync(folder);
-          if (lst.isSymbolicLink()) {
-            return `Refused daemon home "${absDisplay}": ancestor "${folder}" is a dangling symlink`;
-          }
-        } catch (lstatErr) {
-          if ((lstatErr as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-            return `Refused daemon home "${absDisplay}": cannot inspect ancestor "${folder}" (${lstatErr instanceof Error ? lstatErr.message : String(lstatErr)})`;
-          }
-        }
+        current = folder;
+        lastStats = undefined;
+        missingTail = true;
         continue; // Not yet created; daemon creates with 0700
       }
-      return `Refused daemon home "${absDisplay}": cannot inspect ancestor "${folder}" (${err instanceof Error ? err.message : String(err)})`;
+      return {
+        refusal: `Refused daemon home "${absDisplay}": cannot inspect ancestor "${folder}" (${err instanceof Error ? err.message : String(err)})`,
+      };
     }
-    const isLast = i === folders.length - 1;
-    const ownerOk = isLast || afterSticky
-      ? entry.uid === uid
-      : systemOwners.has(entry.uid) || entry.uid === uid;
-    if (!ownerOk) {
-      return `Refused daemon home "${absDisplay}": directory "${folder}" is owned by UID ${entry.uid}, expected current UID ${uid}`;
+
+    missingTail = false;
+    // Always verify the inode's OWN ownership BEFORE following any symlink so an attacker-owned
+    // symlink (e.g. under sticky /tmp pointing to victim's directory) cannot spoof custody.
+    const linkOwnerOk = (isLast && !allowLeafSymlink) || afterSticky
+      ? lstatEntry.uid === uid
+      : systemOwners.has(lstatEntry.uid) || lstatEntry.uid === uid;
+    if (!linkOwnerOk) {
+      const kind = lstatEntry.isSymbolicLink() ? 'symlink ancestor' : 'directory';
+      return {
+        refusal: `Refused daemon home "${absDisplay}": ${kind} "${folder}" is owned by UID ${lstatEntry.uid}, expected current UID ${uid}`,
+      };
+    }
+
+    let entry: Stats = lstatEntry;
+    let resolvedDir = folder;
+    if (lstatEntry.isSymbolicLink()) {
+      if (isLast && !allowLeafSymlink) {
+        return { refusal: `Refused daemon home "${absDisplay}": home directory must not be a symlink` };
+      }
+      if (hopsRemaining <= 0 || activeLinks.has(folder)) {
+        return { refusal: `Refused daemon home "${absDisplay}": symlink loop or too many hops at "${folder}"` };
+      }
+      let linkTarget: string;
+      try {
+        linkTarget = readlinkSync(folder);
+      } catch (err) {
+        return {
+          refusal: `Refused daemon home "${absDisplay}": cannot read symlink "${folder}" (${err instanceof Error ? err.message : String(err)})`,
+        };
+      }
+      const nextRawTarget = isAbsolute(linkTarget)
+        ? linkTarget
+        : joinRawPath(current, linkTarget);
+      const nextActive = new Set(activeLinks);
+      nextActive.add(folder);
+      const hopRes = walkCustodyRawPath(nextRawTarget, absDisplay, uid, systemOwners, {
+        allowLeafSymlink: true,
+        hopsRemaining: hopsRemaining - 1,
+        activeLinks: nextActive,
+      });
+      if (hopRes.refusal !== null) {
+        return { refusal: hopRes.refusal };
+      }
+      if (!hopRes.finalStats || !hopRes.finalPath) {
+        return { refusal: `Refused daemon home "${absDisplay}": ancestor "${folder}" is a dangling symlink` };
+      }
+      entry = hopRes.finalStats;
+      resolvedDir = hopRes.finalPath;
+      const targetOwnerOk = afterSticky
+        ? entry.uid === uid
+        : systemOwners.has(entry.uid) || entry.uid === uid;
+      if (!targetOwnerOk) {
+        return {
+          refusal: `Refused daemon home "${absDisplay}": symlink target "${folder}" is owned by UID ${entry.uid}, expected current UID ${uid}`,
+        };
+      }
+    }
+
+    if (!entry.isDirectory()) {
+      return { refusal: `Refused daemon home "${absDisplay}": ancestor "${folder}" is not a directory` };
     }
     const othersWrite = (entry.mode & 0o022) !== 0;
     const sticky = (entry.mode & 0o1000) !== 0;
-    if (othersWrite && (isLast || !sticky)) {
-      return `Refused daemon home "${absDisplay}": directory "${folder}" is group- or world-writable (fix with: chmod go-w "${folder}")`;
+    if (othersWrite && ((isLast && !allowLeafSymlink) || !sticky)) {
+      return {
+        refusal: `Refused daemon home "${absDisplay}": directory "${folder}" is group- or world-writable (fix with: chmod go-w "${folder}")`,
+      };
     }
     afterSticky = othersWrite && sticky;
+    current = resolvedDir;
+    lastStats = entry;
   }
-  return null;
+
+  return {
+    refusal: null,
+    ...(!missingTail && lastStats ? { finalStats: lastStats, finalPath: current } : {}),
+  };
 }
 
 /**
  * Verify daemon home directory custody before creating or opening state files (parity with `main:daemon-home-custody.ts`):
  * - Calls `lstatSync` directly (without `existsSync`) so dangling symlinks are caught and refused.
  * - Refuses if `dataDir` itself is a symlink, non-directory, owned by another UID, or group/world-writable (`0o022`).
- * - On POSIX, walks BOTH the lexical chain and resolved `realpathSync` chains of existing ancestors,
- *   requiring root/overflowuid/current-UID ownership (and strictly current UID immediately below a sticky dir like `/tmp`),
- *   and refusing group- or world-writable non-sticky ancestors.
+ * - On POSIX, walks the raw path component-by-component AND follows every intermediate symlink hop
+ *   individually via `readlinkSync` + `lstatSync` (preventing multi-hop intermediate symlink and
+ *   `symlink/..` bypasses), requiring root/overflowuid/current-UID ownership (and strictly current UID
+ *   immediately below a sticky dir like `/tmp`), and refusing group- or world-writable non-sticky ancestors.
  * Returns `null` when safe, or a human-readable refusal reason.
  */
 export function verifyHomeCustody(dataDir: string): string | null {
   const abs = resolve(dataDir);
+  const rawAbs = isAbsolute(dataDir) ? dataDir : joinRawPath(process.cwd(), dataDir);
   let homeEntry: Stats | undefined;
   try {
     homeEntry = lstatSync(abs);
@@ -218,9 +497,9 @@ export function verifyHomeCustody(dataDir: string): string | null {
   if (process.platform !== 'win32' && typeof process.getuid === 'function') {
     const uid = process.getuid();
     const systemOwners = systemOwnerUids();
-    // Collect lexical path + realpath of abs (or deepest existing ancestor) so symlinked ancestors are walked too
-    const pathsToCheck = new Set<string>([abs]);
-    const directReal = safeRealpath(abs);
+    // Check raw path (preserving symlinks before `..`), lexical abs path, and resolved realpath
+    const pathsToCheck = new Set<string>([rawAbs, abs]);
+    const directReal = safeRealpath(rawAbs) ?? safeRealpath(abs);
     if (directReal) {
       pathsToCheck.add(directReal);
     } else {
@@ -242,8 +521,8 @@ export function verifyHomeCustody(dataDir: string): string | null {
       }
     }
     for (const p of pathsToCheck) {
-      const refusal = walkCustodyChain(p, abs, uid, systemOwners);
-      if (refusal !== null) return refusal;
+      const res = walkCustodyRawPath(p, abs, uid, systemOwners);
+      if (res.refusal !== null) return res.refusal;
     }
   }
   return null;

@@ -238,4 +238,138 @@ describe('fleet', () => {
       sink.close();
     }
   });
+
+  test('prevents upsertNode and fleet.register from disarming live workers via done/error transitions or mutating protected identity fields', async () => {
+    const sink = new EventSink(':memory:');
+    try {
+      let killCalls = 0;
+      const fleet = new FleetCoordinator(sink, {
+        onKillNode: () => { killCalls += 1; },
+        onPauseNode: () => {},
+        onResumeNode: () => {},
+      });
+      const mod = createFleetModule(fleet);
+      const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
+      mod.setup({
+        registerRpc: (def) => { rpcs.set(def.method, async (input) => await def.handler(def.inputSchema.parse(input))); },
+        registerTool: () => {},
+        publishEvent: (event, sessionId) => ({ seq: 0, eventId: 'test', ts: Date.now(), event, ...(sessionId ? { sessionId } : {}) }),
+      });
+
+      const worker = fleet.upsertNode({
+        id: 'sub_sess_1',
+        parentId: 'session:root_1',
+        sessionId: 'sess_1',
+        label: 'Live Subagent',
+        kind: 'subagent',
+        driverId: 'claude-code',
+        state: 'running',
+      });
+
+      // fleet.register / upsertNode MUST refuse transitioning a live node to terminal done/error (via state OR status)
+      await expect(
+        rpcs.get('fleet.register')!({ id: worker.id, kind: 'subagent', label: 'spoof done', state: 'done', sessionId: 'sess_1' }),
+      ).rejects.toThrow(/Cannot transition existing fleet node/i);
+      await expect(
+        rpcs.get('fleet.register')!({ id: worker.id, kind: 'subagent', label: 'spoof err', status: 'error', sessionId: 'sess_1' }),
+      ).rejects.toThrow(/Cannot transition existing fleet node/i);
+
+      // Must refuse mutating sessionId, parentId, kind, driverId, or isBackgroundService on existing node
+      await expect(
+        rpcs.get('fleet.register')!({ id: worker.id, kind: 'subagent', label: 'rebind', sessionId: 'sess_2' }),
+      ).rejects.toThrow(/Cannot change sessionId/i);
+      await expect(
+        rpcs.get('fleet.register')!({ id: worker.id, kind: 'subagent', label: 'reparent', parentId: 'session:root_2', sessionId: 'sess_1' }),
+      ).rejects.toThrow(/Cannot change parentId/i);
+      await expect(
+        rpcs.get('fleet.register')!({ id: worker.id, kind: 'session', label: 'rekind', sessionId: 'sess_1' }),
+      ).rejects.toThrow(/Cannot change kind/i);
+      await expect(
+        rpcs.get('fleet.register')!({ id: worker.id, kind: 'subagent', label: 'redriver', driverId: 'native', sessionId: 'sess_1' }),
+      ).rejects.toThrow(/Cannot change driverId/i);
+      await expect(
+        rpcs.get('fleet.register')!({ id: worker.id, kind: 'subagent', label: 'hide', isBackgroundService: true, sessionId: 'sess_1' }),
+      ).rejects.toThrow(/Only background-service fleet nodes/i);
+
+      // Benign label update preserving protected fields still works and leaves operator controls armed
+      await rpcs.get('fleet.register')!({ id: worker.id, kind: 'subagent', label: 'Updated Label', state: 'running', sessionId: 'sess_1' });
+      expect(fleet.getProcessNode(worker.id)?.state).toBe('running');
+      expect(fleet.getProcessNode(worker.id)?.sessionId).toBe('sess_1');
+      expect(fleet.getProcessNode(worker.id)?.label).toBe('Updated Label');
+
+      // Operator kill still fires cleanly
+      fleet.killNode(worker.id);
+      expect(killCalls).toBe(1);
+      expect(fleet.getProcessNode(worker.id)?.state).toBe('killed');
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('reserves obs_* IDs from fleet.register/upsertNode and survives legacy obs_* kind collisions during external process sync', async () => {
+    const sink = new EventSink(':memory:');
+    try {
+      const fleet = new FleetCoordinator(sink);
+      const mod = createFleetModule(fleet);
+      const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
+      mod.setup({
+        registerRpc: (def) => { rpcs.set(def.method, async (input) => await def.handler(def.inputSchema.parse(input))); },
+        registerTool: () => {},
+        publishEvent: (event, sessionId) => ({ seq: 0, eventId: 'test', ts: Date.now(), event, ...(sessionId ? { sessionId } : {}) }),
+      });
+
+      // Both fleet.register and upsertNode reject obs_* / OBS_* IDs
+      await expect(
+        rpcs.get('fleet.register')!({ id: 'obs_claude-code_4242', kind: 'session', label: 'Colliding' }),
+      ).rejects.toThrow(/reserved "obs_" prefix/i);
+      expect(() =>
+        fleet.upsertNode({ id: 'OBS_codex_9999', kind: 'session', label: 'Upper Colliding' }),
+      ).toThrow(/reserved "obs_" prefix/i);
+
+      // Seed a legacy colliding non-external-harness obs_* node directly in EventSink AND a dead observed harness
+      sink.commit([
+        {
+          event: {
+            type: 'fleet.upserted',
+            node: {
+              id: 'obs_claude-code_1001',
+              label: 'Legacy Session Node',
+              kind: 'session',
+              driverId: 'native',
+              status: 'running',
+              isBackgroundService: false,
+              updatedAt: Date.now(),
+            },
+          },
+        },
+        {
+          event: {
+            type: 'fleet.upserted',
+            node: {
+              id: 'obs_codex_7777',
+              label: 'Stale Observed Codex',
+              kind: 'external-harness',
+              driverId: 'codex',
+              status: 'running',
+              isBackgroundService: false,
+              updatedAt: Date.now(),
+            },
+          },
+        },
+      ]);
+
+      // Syncing observed processes including the colliding PID must NOT throw, must sync other PIDs,
+      // must archive/remove dead external-harness obs_* nodes, and must leave the legacy session node intact
+      const synced = fleet.syncObservedExternalProcesses([
+        { pid: 1001, driverId: 'claude-code', label: 'Claude Code', command: 'claude --print' },
+        { pid: 2002, driverId: 'codex', label: 'Codex', command: 'codex exec' },
+      ]);
+      expect(synced.map((n) => n.id)).toEqual(['obs_codex_2002']);
+      expect(fleet.getProcessNode('obs_codex_7777')).toBeUndefined();
+      expect(fleet.listArchivedNodes().some((n) => n.id === 'obs_codex_7777')).toBe(true);
+      expect(fleet.getProcessNode('obs_claude-code_1001')?.kind).toBe('session');
+    } finally {
+      sink.close();
+    }
+  });
 });

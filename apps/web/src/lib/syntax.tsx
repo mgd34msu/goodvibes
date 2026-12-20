@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, WrapText } from 'lucide-react';
 import { highlightCodeLines } from './highlight.ts';
+import { safeCopyText } from './safe-browser.ts';
 
 export function HighlightedCodeBlock(props: {
   readonly code: string;
@@ -29,17 +30,14 @@ export function HighlightedCodeBlock(props: {
   const displayLang = (props.language ?? '').trim().toLowerCase().replace(/^language-/, '') || highlighted.language;
 
   const handleCopy = async (): Promise<void> => {
-    try {
-      await navigator.clipboard.writeText(props.code);
-      setCopied(true);
-      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = setTimeout(() => {
-        copyTimerRef.current = null;
-        setCopied(false);
-      }, 1800);
-    } catch {
-      // ignore clipboard errors in restricted contexts
-    }
+    const ok = await safeCopyText(props.code);
+    if (!ok) return;
+    setCopied(true);
+    if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopied(false);
+    }, 1800);
   };
 
   return (

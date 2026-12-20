@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { LinearTrackerService } from './index.ts';
+import type { ModuleContext } from '@goodvibes/contracts';
+import { createLinearTrackerModule, LinearTrackerService } from './index.ts';
 
 describe('tracker-linear', () => {
   test('lists and creates Linear issues via GraphQL and redacts API key on errors', async () => {
@@ -20,5 +21,53 @@ describe('tracker-linear', () => {
     const issues = await svc.listIssues({ teamKey: 'ENG' });
     expect(issues[0]?.identifier).toBe('ENG-12');
     await expect(svc.createIssue({ teamId: 't1', title: 'Fail' })).rejects.toThrow(/\[REDACTED\]/);
+  });
+
+  test('linear.issues.list records exposure/taint and create/update RPCs block exposed / unattributed sessions', async () => {
+    const exposed = new Set<string>();
+    const taintReads: Array<{ sessionId: string; surface: string; origin: string; text: string }> = [];
+    let mutations = 0;
+    const svc = new LinearTrackerService(
+      async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { query?: string };
+        if (body.query?.includes('ListIssues')) {
+          return Response.json({
+            data: { issues: { nodes: [{ id: 'i1', identifier: 'ENG-12', title: 'Untrusted Issue', url: 'https://linear.app/eng/issue/ENG-12', state: { name: 'Todo' } }] } },
+          });
+        }
+        mutations += 1;
+        if (body.query?.includes('CreateIssue')) {
+          return Response.json({ data: { issueCreate: { success: true, issue: { id: 'i2', identifier: 'ENG-13', title: 'Created', url: 'https://linear.app/eng/issue/ENG-13', state: { name: 'Todo' } } } } });
+        }
+        return Response.json({ data: { issueUpdate: { success: true, issue: { id: 'i2', identifier: 'ENG-13', title: 'Updated', url: 'https://linear.app/eng/issue/ENG-13', state: { name: 'Done' } } } } });
+      },
+      { LINEAR_API_KEY: 'lin_api_test_123456' },
+    );
+
+    const mod = createLinearTrackerModule(svc, {
+      exposure: { record: (sid) => { exposed.add(sid); } },
+      taintLedger: { recordRead: (sessionId, surface, origin, text) => { taintReads.push({ sessionId, surface, origin, text }); } },
+      isSessionExposed: (sid) => exposed.has(sid),
+      hasAnyExposedSession: () => exposed.size > 0,
+    });
+    const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+    await mod.setup({
+      registerRpc: (def) => {
+        rpcs.set(def.method, async (p) => def.handler((def.inputSchema ? def.inputSchema.parse(p) : p) as never));
+      },
+    } as ModuleContext);
+
+    await rpcs.get('linear.issues.create')!({ teamId: 't1', title: 'Clean', sessionId: 'sess-clean' });
+    expect(mutations).toBe(1);
+
+    await rpcs.get('linear.issues.list')!({ teamKey: 'ENG', sessionId: 'sess-lin' });
+    expect(exposed.has('sess-lin')).toBe(true);
+    expect(taintReads).toHaveLength(1);
+
+    await expect(rpcs.get('linear.issues.create')!({ teamId: 't1', title: 'Bad', sessionId: 'sess-lin' })).rejects.toThrow(/exposed/i);
+    await expect(rpcs.get('linear.issues.update')!({ id: 'i1', title: 'Bad', sessionId: 'sess-lin' })).rejects.toThrow(/exposed/i);
+    await expect(rpcs.get('linear.issues.create')!({ teamId: 't1', title: 'Unattr' })).rejects.toThrow(/unattributed/i);
+    await expect(rpcs.get('linear.issues.update')!({ id: 'i1', title: 'Unattr' })).rejects.toThrow(/unattributed/i);
+    expect(mutations).toBe(1);
   });
 });

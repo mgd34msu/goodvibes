@@ -3,7 +3,15 @@ import { describe, expect, test } from 'bun:test';
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, type FSWatcher } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createWatchersModule, probeRegularFileSafe, WatcherRegistry, type ProbeRegularFileFsOps, type WatcherChange } from './index.ts';
+import {
+  createWatchersModule,
+  probeRegularFileSafe,
+  probeRegularFileSafeAsync,
+  WatcherRegistry,
+  type ProbeRegularFileFsOps,
+  type WatcherChange,
+  type WatcherChangeEvent,
+} from './index.ts';
 
 describe('mod-watchers native fs.watch, glob/directory watching, own-write suppression & pause/resume', () => {
   test('watches directories and globs while excluding node_modules/.git and suppressing own tool writes', () => {
@@ -1160,7 +1168,7 @@ describe('mod-watchers native fs.watch, glob/directory watching, own-write suppr
     }
   });
 
-  test('regression: clear() prevents SQLite resurrection, redacts label/lastError, and createWatchersModule clears poller & preserves injected registry', () => {
+  test('regression: clear() prevents SQLite resurrection, redacts label/lastError, and createWatchersModule clears poller & preserves injected registry', async () => {
     const db = new Database(':memory:');
     const rootTmp = realpathSync(mkdtempSync(join(tmpdir(), 'gv-watch-r15-')));
     const origSetInterval = globalThis.setInterval;
@@ -1252,15 +1260,15 @@ describe('mod-watchers native fs.watch, glob/directory watching, own-write suppr
       capturedIntervals[0]!.fn();
       expect(seenChanges).toHaveLength(0);
 
-      // Invoking current gen-2 callback detects change
-      capturedIntervals[1]!.fn();
+      // Invoking current gen-2 callback detects change asynchronously
+      await capturedIntervals[1]!.fn();
       expect(seenChanges).toHaveLength(1);
 
       // After dispose(), interval #2 is cleared and invoking gen-2 callback is a no-op
       modDb.dispose?.();
       expect(clearedIds).toContain(2);
       writeFileSync(watchedFile, 'v3\n');
-      capturedIntervals[1]!.fn();
+      await capturedIntervals[1]!.fn();
       expect(seenChanges).toHaveLength(1);
 
       // Re-setup DB-backed module constructs a fresh usable WatcherRegistry
@@ -1359,6 +1367,113 @@ describe('mod-watchers native fs.watch, glob/directory watching, own-write suppr
       mod.dispose?.();
     } finally {
       rmSync(rootTmp, { recursive: true, force: true });
+      db.close();
+    }
+  });
+
+  test('Wave 5B: async chunked hashing yields every 16 files, degradedOnly skips healthy fs.watch watchers, and events emit without mod-triggers', async () => {
+    const db = new Database(':memory:');
+    const ws = mkdtempSync(join(tmpdir(), 'gv-watch-5b-'));
+    try {
+      const healthyDir = join(ws, 'healthy');
+      const degradedDir = join(ws, 'degraded');
+      mkdirSync(healthyDir, { recursive: true });
+      mkdirSync(degradedDir, { recursive: true });
+
+      // Create 36 files inside degradedDir so chunked async walk yields at least twice (every 16 files)
+      for (let i = 0; i < 36; i += 1) {
+        writeFileSync(join(degradedDir, `file_${String(i).padStart(2, '0')}.txt`), `initial-${i}\n`);
+      }
+      writeFileSync(join(healthyDir, 'live.txt'), 'live-v1\n');
+
+      // 1. probeRegularFileSafeAsync matches sync SHA-256 hash
+      const syncProbe = probeRegularFileSafe(join(healthyDir, 'live.txt'));
+      const asyncProbe = await probeRegularFileSafeAsync(join(healthyDir, 'live.txt'));
+      expect(asyncProbe).toEqual(syncProbe);
+
+      // 2. Async chunked walk yields every 16 files and detects changes
+      const regDegraded = new WatcherRegistry(db, { enableLiveWatch: false });
+      const wDeg = regDegraded.register({ workspaceRoot: ws, path: 'degraded', kind: 'directory' });
+      expect(regDegraded.isWatcherDegradedOrUnwatched(wDeg.id)).toBe(true);
+
+      writeFileSync(join(degradedDir, 'file_05.txt'), 'updated-05\n');
+      writeFileSync(join(degradedDir, 'file_30.txt'), 'updated-30\n');
+      const yieldMarks: number[] = [];
+      const degChanges = await regDegraded.pollAsync({
+        degradedOnly: true,
+        onYield: (count) => yieldMarks.push(count),
+      });
+      expect(yieldMarks).toEqual([16, 32]);
+      expect(degChanges.map((c) => c.path).sort()).toEqual(['degraded/file_05.txt', 'degraded/file_30.txt']);
+      regDegraded.clear();
+
+      // 3. degradedOnly: true SKIPS healthy live fs.watch watchers
+      const dbLive = new Database(':memory:');
+      try {
+        const regLive = new WatcherRegistry(dbLive, { enableLiveWatch: true });
+        const wLive = regLive.register({ workspaceRoot: ws, path: 'healthy', kind: 'directory', debounceMs: 5_000 });
+        expect(regLive.isWatcherDegradedOrUnwatched(wLive.id)).toBe(false);
+        writeFileSync(join(healthyDir, 'live.txt'), 'live-v2\n');
+        // Periodic degradedOnly scan skips healthy fs.watch watcher completely!
+        const skipped = await regLive.pollAsync({ degradedOnly: true });
+        expect(skipped).toEqual([]);
+        // Full explicit pollAsync() still finds the change
+        const full = await regLive.pollAsync({ degradedOnly: false });
+        expect(full.map((c) => c.path)).toEqual(['healthy/live.txt']);
+        regLive.clear();
+      } finally {
+        dbLive.close();
+      }
+
+      // 4. Watcher change events emit via subscribe / onChange / publishWatcherEvent / ModuleContext.publishEvent
+      //    EVEN WHEN mod-triggers (onChanges) is NOT wired!
+      const dbBus = new Database(':memory:');
+      try {
+        const observedOnChange: WatcherChange[] = [];
+        const observedBusEvents: WatcherChangeEvent[] = [];
+        const observedSubscribed: WatcherChangeEvent[] = [];
+        const publishedSessionEvents: unknown[] = [];
+        let readyReg: WatcherRegistry | null = null;
+        const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+
+        const modNoTriggers = createWatchersModule(dbBus, {
+          enableLiveWatch: false,
+          // Deliberately OMIT onChanges (mod-triggers disabled)
+          onChange: (ch) => { observedOnChange.push(ch); },
+          publishWatcherEvent: (ev) => { observedBusEvents.push(ev); },
+          mapToSessionEvent: (ev) => ({
+            type: 'fleet.removed',
+            nodeId: `watcher:${ev.changes[0]?.path ?? 'none'}`,
+          }),
+          onReady: (r) => { readyReg = r; },
+        });
+        modNoTriggers.setup({
+          registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+          publishEvent: (event) => {
+            publishedSessionEvents.push(event);
+            return { seq: publishedSessionEvents.length, eventId: `e${publishedSessionEvents.length}`, ts: Date.now(), event };
+          },
+        });
+
+        const unsub = readyReg!.subscribe((ev) => { observedSubscribed.push(ev); });
+        await rpcs.get('watchers.register')!({ workspaceRoot: ws, path: 'healthy/live.txt', kind: 'file' });
+        writeFileSync(join(healthyDir, 'live.txt'), 'live-v3\n');
+        const pollRes = (await rpcs.get('watchers.poll')!({})) as { changes: WatcherChange[] };
+        expect(pollRes.changes).toHaveLength(1);
+        expect(observedOnChange).toHaveLength(1);
+        expect(observedBusEvents).toHaveLength(1);
+        expect(observedBusEvents[0]!.type).toBe('watcher.changed');
+        expect(observedSubscribed).toHaveLength(1);
+        expect(publishedSessionEvents).toEqual([{ type: 'fleet.removed', nodeId: 'watcher:healthy/live.txt' }]);
+        expect(readyReg!.getRecentEvents()).toHaveLength(1);
+
+        unsub();
+        modNoTriggers.dispose?.();
+      } finally {
+        dbBus.close();
+      }
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
       db.close();
     }
   });

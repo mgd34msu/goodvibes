@@ -28,9 +28,22 @@ export const CONFIG_SECRET_SEAL_CONTEXT = 'goodvibes-cluster-config-secret-v1';
 export const SECRET_POINTER_PREFIX = 'goodvibes://secrets/goodvibes/';
 
 export const REPLICATED_CONFIG_DOMAINS: readonly string[] = Object.freeze([
+  // v4 core daemon settings domains
+  'permissions.',
+  'drivers.',
+  'model.',
+  'routing.',
+  'promptCache.',
+  'embeddings.',
+  'modules.',
+  'autonomy.',
+  'ui.',
+  'voice.',
+  'decision.',
+  'automation.',
+  // v3-compatible group-owned domains
   'surfaces.',
   'conversationGate.',
-  'automation.',
   'checkin.',
   'watchers.',
   'integrations.',
@@ -41,7 +54,6 @@ export const REPLICATED_CONFIG_DOMAINS: readonly string[] = Object.freeze([
   'google.oauth.',
   'ownerProfile.',
   'occasions.',
-  'voice.',
   'browser.',
   'skills.',
   'memory.',
@@ -68,11 +80,24 @@ export const MACHINE_LOCAL_DOMAINS: readonly string[] = Object.freeze([
   'web.',
   'secureAddress.',
   'relay.',
+  'remote.',
+  'power.',
+  'update.',
+  'identity.',
+  'auth.',
+  'secrets.',
+  'tokens.',
+  'tailscale.',
+  'ssh.',
   'cloudflare.',
   'push.',
   'judgment.',
   'service.',
   'voice.local.',
+  'drivers.local.',
+  'embeddings.local.',
+  'decision.local.',
+  'ui.local.',
 ]);
 
 /** Exact config keys that are strictly machine-local even inside an otherwise replicated parent domain. */
@@ -80,9 +105,15 @@ export const MACHINE_LOCAL_CONFIG_KEYS: readonly string[] = Object.freeze([
   'ownerProfile.path',
   'profile.path',
   'hostedSessions.maxSessions',
+  'decision.calibrationPath',
+  'drivers.binaryPaths',
+  'embeddings.localPath',
+  'voice.inputDevice',
+  'voice.outputDevice',
 ]);
 
-const MACHINE_LOCAL_KEY_PATTERN = /(?:^|\.)(?:listenPort|bindPort|port|bindHost|listenHost|socketPath|pidFile|dataDir|homeDir|binaryPath)$/i;
+const MACHINE_LOCAL_KEY_PATTERN =
+  /(?:^|\.)(?:listenPort|bindPort|port|bindHost|listenHost|socketPath|pidFile|dataDir|homeDir|binaryPath|executablePath|cliPath|modelPath|certFile|keyFile|caFile|deviceId|nodeId|machineId|hostId|instanceId)$/i;
 
 export type ConfigPathClassification =
   | { readonly replicate: true; readonly domain: string }
@@ -142,14 +173,17 @@ export function classifyConfigPath(path: string): ConfigPathClassification {
   if (REPLICATED_CONFIG_KEYS.includes(normalized)) {
     return { replicate: true, domain: 'daemon.' };
   }
+  const normalizedLower = normalized.toLowerCase();
   for (const localKey of MACHINE_LOCAL_CONFIG_KEYS) {
-    if (normalized === localKey || normalized.startsWith(`${localKey}.`)) {
+    const localKeyLower = localKey.toLowerCase();
+    if (normalizedLower === localKeyLower || normalizedLower.startsWith(`${localKeyLower}.`)) {
       return { replicate: false, reason: `Machine-local config key "${normalized}" never replicates` };
     }
   }
   for (const prefix of MACHINE_LOCAL_DOMAINS) {
-    const bareDomain = prefix.endsWith('.') ? prefix.slice(0, -1) : prefix;
-    if (normalized.startsWith(prefix) || normalized === bareDomain) {
+    const prefixLower = prefix.toLowerCase();
+    const bareDomainLower = prefixLower.endsWith('.') ? prefixLower.slice(0, -1) : prefixLower;
+    if (normalizedLower.startsWith(prefixLower) || normalizedLower === bareDomainLower) {
       return { replicate: false, reason: `Machine-local domain "${prefix}" never replicates` };
     }
   }
@@ -167,29 +201,34 @@ export function classifyConfigPath(path: string): ConfigPathClassification {
 const RAW_SECRET_PATTERNS: readonly RegExp[] = [
   /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/,
   /\bsk-(?:live|test|proj|ant-api03)-[A-Za-z0-9_-]{12,}\b/,
+  /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/,
   /\bsk-[A-Za-z0-9]{20,}\b/,
   /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
+  /\bglpat-[A-Za-z0-9_-]{16,}\b/,
   /\bxox[baprs]-[A-Za-z0-9-]{16,}\b/,
+  /\bxapp-[0-9]+-[A-Za-z0-9-]+-[0-9]+-[A-Za-z0-9]+\b/,
   /\bAIza[0-9A-Za-z_-]{30,}\b/,
-  /\bAKIA[0-9A-Z]{16}\b/,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
+  /\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b/,
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
   /\b\d{6,12}:[A-Za-z0-9_-]{30,}\b/, // Telegram bot token shape
-  /\b(?:https?|wss?|postgres(?:ql)?|mysql|redis|amqps?|smtp|imap):\/\/[^/\s:@]+:[^/\s@]+@/i, // URL with embedded password
-  /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}/,
-  /\bgv(?:dev|rc|cont)_[A-Za-z0-9_-]{6,}\b/,
+  /\b(?:https?|wss?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?|smtps?|imaps?):\/\/[^/\s:@]+:[^/\s@]+@/i, // URL with embedded password
+  /\b(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{16,}/i,
+  /\bgv(?:dev|rc|cont|peer)_[A-Za-z0-9_-]{6,}\b/,
   /\bgvj1-[A-Za-z0-9-]{6,}\b/i,
   /\bgv_[A-Za-z0-9_-]{6,}\b/,
 ];
 
 const SENSITIVE_FIELD_NAME_PATTERN =
-  /(?:^|[._-])(?:token|secret|password|passwd|apiKey|api_key|privateKey|private_key|clientSecret|client_secret|accessToken|access_token|refreshToken|refresh_token|authHeader|authorization|cookie|cvv|pan|passphrase|seedPhrase|mnemonic|ssn)$/i;
+  /(?:^|[._-])(?:tokens?|secrets?|passwords?|passwd|api[_-]?keys?|private[_-]?keys?|client[_-]?secrets?|access[_-]?tokens?|refresh[_-]?tokens?|auth[_-]?headers?|authorization|cookies?|cvv|pan|passphrases?|seed[_-]?phrases?|mnemonics?|ssn|credentials?)$/i;
 
 const SENSITIVE_CAMEL_SUFFIX_PATTERN =
-  /(?:^|[a-z0-9])(?:Token|Secret|Password|Passwd|Passphrase|ApiKey|PrivateKey|Cookie|AuthHeader|Authorization|SeedPhrase|Mnemonic)$/;
+  /(?:^|[a-z0-9])(?:Tokens?|Secrets?|Passwords?|Passwd|Passphrases?|ApiKeys?|APIKeys?|PrivateKeys?|Cookies?|AuthHeaders?|Authorization|SeedPhrases?|Mnemonics?|Credentials?)$/;
 
 function hasSensitivePathSegment(path: string): boolean {
   for (const rawSegment of path.split('.')) {
-    const cleaned = rawSegment.replace(/\[\d+\]/g, '');
+    const cleaned = rawSegment.replace(/\[\d+\]/g, '').trim();
     if (
       cleaned.length > 0 &&
       (SENSITIVE_FIELD_NAME_PATTERN.test(cleaned) || SENSITIVE_CAMEL_SUFFIX_PATTERN.test(cleaned))
@@ -221,6 +260,9 @@ const DISALLOWED_REPLICATED_SECRET_PREFIXES: readonly string[] = [
   'home_assistant_',
   'homeassistant_',
   'ha_',
+  'peer.',
+  'peers.',
+  'peer_link.',
 ];
 
 /**
@@ -256,14 +298,8 @@ export function isSecretPointerRef(value: unknown): boolean {
     return false;
   }
   const key = value.slice(SECRET_POINTER_PREFIX.length);
-  if (!/^[A-Z0-9_.-]{2,128}$/i.test(key)) return false;
-  if (key.startsWith('.') || key.endsWith('.') || key.includes('..')) return false;
-  const lower = key.toLowerCase();
-  if (PROTOTYPE_SECRET_KEYS.has(lower)) return false;
-  for (const seg of lower.split('.')) {
-    if (PROTOTYPE_SECRET_KEYS.has(seg)) return false;
-  }
-  return true;
+  if (key.length < 2) return false;
+  return isReplicableConfigSecretKey(key);
 }
 
 /**
@@ -274,7 +310,12 @@ export function assertNoRawSecretInReplica(path: string, value: unknown): void {
   const visit = (currentPath: string, node: unknown, depth: number): void => {
     if (depth > 16) throw new Error(`Replicated config "${currentPath}" exceeds max nesting depth`);
     if (typeof node === 'string') {
-      if (isSecretPointerRef(node)) return;
+      if (node.toLowerCase().startsWith('goodvibes://secrets/')) {
+        if (isSecretPointerRef(node)) return;
+        throw new Error(
+          `Disallowed or malformed secret pointer reference refused in replicated config "${currentPath}"`,
+        );
+      }
       for (const pattern of RAW_SECRET_PATTERNS) {
         if (pattern.test(node)) {
           throw new Error(
@@ -302,7 +343,24 @@ export function assertNoRawSecretInReplica(path: string, value: unknown): void {
       return;
     }
     if (node && typeof node === 'object') {
-      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      if (typeof (node as { toJSON?: unknown }).toJSON === 'function') {
+        throw new Error(
+          `Custom toJSON() object refused in replicated config "${currentPath}" — replicated values must be plain JSON data`,
+        );
+      }
+      const record = node as Record<string, unknown>;
+      for (const k of Object.getOwnPropertyNames(record)) {
+        const trimmedKey = k.trim();
+        if (PROTOTYPE_SECRET_KEYS.has(trimmedKey.toLowerCase())) {
+          throw new Error(
+            `Prototype pollution key "${k}" refused in replicated config "${currentPath}"`,
+          );
+        }
+        if (MACHINE_LOCAL_KEY_PATTERN.test(trimmedKey)) {
+          throw new Error(
+            `Machine-specific key "${k}" refused inside replicated config "${currentPath}"`,
+          );
+        }
         for (const pattern of RAW_SECRET_PATTERNS) {
           if (pattern.test(k)) {
             throw new Error(
@@ -310,7 +368,7 @@ export function assertNoRawSecretInReplica(path: string, value: unknown): void {
             );
           }
         }
-        visit(`${currentPath}.${k}`, v, depth + 1);
+        visit(`${currentPath}.${k}`, record[k], depth + 1);
       }
     }
   };
@@ -422,9 +480,16 @@ export function mergeConfigEntry(a: ConfigReplicaEntry, b: ConfigReplicaEntry): 
   if (a.revision !== b.revision) return a.revision > b.revision ? a : b;
   if (a.deleted !== b.deleted) return a.deleted ? a : b;
   if (a.origin !== b.origin) return a.origin > b.origin ? a : b;
-  const aVal = canonicalJson(a.value ?? null);
-  const bVal = canonicalJson(b.value ?? null);
-  return aVal >= bVal ? a : b;
+  const aHasValue = a.value !== undefined;
+  const bHasValue = b.value !== undefined;
+  if (aHasValue !== bHasValue) return aHasValue ? a : b;
+  if (aHasValue) {
+    const aVal = canonicalJson(a.value);
+    const bVal = canonicalJson(b.value);
+    if (aVal !== bVal) return aVal > bVal ? a : b;
+  }
+  if (a.updatedAt !== b.updatedAt) return a.updatedAt > b.updatedAt ? a : b;
+  return a;
 }
 
 export function assertValidConfigReplicaEntry(
@@ -578,11 +643,13 @@ export function sealReplicatedSecretForMembers(params: {
     revision: params.revision,
     origin: params.origin,
   } satisfies SealedConfigSecretPayload);
+  const sealAad = `${params.origin}:${params.secretKey}:${params.revision}`;
   for (const member of params.members) {
     sealedByMember[member.nodeId] = sealForMember(
       member.agreementPublicPem,
       payload,
       CONFIG_SECRET_SEAL_CONTEXT,
+      sealAad,
     );
   }
   return {
@@ -620,7 +687,23 @@ export function openReplicatedSecretForMember(params: {
   if (!isWrappedKeyEnvelope(env)) {
     throw new Error('Malformed wrapped key envelope in sealed config secret bundle');
   }
-  const raw = openSealedEnvelope(params.localAgreementPrivatePem, env, CONFIG_SECRET_SEAL_CONTEXT).toString('utf8');
+  if (
+    typeof params.bundle.secretKey !== 'string' ||
+    typeof params.bundle.origin !== 'string' ||
+    params.bundle.origin.length === 0 ||
+    typeof params.bundle.revision !== 'number' ||
+    !Number.isSafeInteger(params.bundle.revision) ||
+    params.bundle.revision < 0
+  ) {
+    throw new Error('Malformed sealed config secret bundle metadata');
+  }
+  const sealAad = `${params.bundle.origin}:${params.bundle.secretKey}:${params.bundle.revision}`;
+  const raw = openSealedEnvelope(
+    params.localAgreementPrivatePem,
+    env,
+    CONFIG_SECRET_SEAL_CONTEXT,
+    sealAad,
+  ).toString('utf8');
   const parsedRaw = JSON.parse(raw) as unknown;
   if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
     throw new Error('Malformed sealed config secret payload');
@@ -817,7 +900,13 @@ interface PendingTransfer {
 
 export type SnapshotReceiveResult =
   | { readonly status: 'pending'; readonly received: number; readonly total: number }
-  | { readonly status: 'complete'; readonly snapshot: ConfigReplicaState; readonly epoch: number }
+  | {
+      readonly status: 'complete';
+      readonly snapshot: ConfigReplicaState;
+      readonly epoch: number;
+      readonly commit?: (() => void) | undefined;
+      readonly abort?: (() => void) | undefined;
+    }
   | { readonly status: 'rejected'; readonly reason: string };
 
 /**
@@ -924,7 +1013,10 @@ export class ConfigSnapshotTransfers {
     this.recordRetired(key, senderId, now);
   }
 
-  receiveChunk(chunk: ConfigSnapshotChunk): SnapshotReceiveResult {
+  receiveChunk(
+    chunk: ConfigSnapshotChunk,
+    options?: { readonly deferCommit?: boolean | undefined },
+  ): SnapshotReceiveResult {
     const now = this.nowFn();
     this.pruneExpired(now);
     if (
@@ -1031,24 +1123,29 @@ export class ConfigSnapshotTransfers {
         this.retire(key, chunk.senderId, now);
         return { status: 'rejected', reason: 'Conflicting duplicate snapshot chunk; transfer retired' };
       }
-      return { status: 'pending', received: state.chunks.size, total: state.totalChunks };
-    }
+      if (state.chunks.size < state.totalChunks) {
+        return { status: 'pending', received: state.chunks.size, total: state.totalChunks };
+      }
+      // All chunks are already buffered (e.g. a previous `deferCommit: true` call completed
+      // reassembly but persistence threw before `commit()` and the sender retransmitted).
+      // Fall through to reassemble, validate, and re-return `{ status: 'complete', ... }`.
+    } else {
+      if (this.senderBytes(chunk.senderId) + decoded.length > SNAPSHOT_MAX_SENDER_BYTES) {
+        this.retire(key, chunk.senderId, now);
+        return { status: 'rejected', reason: 'Per-sender snapshot buffer limit exceeded' };
+      }
+      if (this.totalBytesBuffered + decoded.length > SNAPSHOT_MAX_TOTAL_BYTES) {
+        this.retire(key, chunk.senderId, now);
+        return { status: 'rejected', reason: 'Total snapshot buffer limit exceeded' };
+      }
 
-    if (this.senderBytes(chunk.senderId) + decoded.length > SNAPSHOT_MAX_SENDER_BYTES) {
-      this.retire(key, chunk.senderId, now);
-      return { status: 'rejected', reason: 'Per-sender snapshot buffer limit exceeded' };
-    }
-    if (this.totalBytesBuffered + decoded.length > SNAPSHOT_MAX_TOTAL_BYTES) {
-      this.retire(key, chunk.senderId, now);
-      return { status: 'rejected', reason: 'Total snapshot buffer limit exceeded' };
-    }
+      state.chunks.set(chunk.index, decoded);
+      state.bytesBuffered += decoded.length;
+      this.totalBytesBuffered += decoded.length;
 
-    state.chunks.set(chunk.index, decoded);
-    state.bytesBuffered += decoded.length;
-    this.totalBytesBuffered += decoded.length;
-
-    if (state.chunks.size < state.totalChunks) {
-      return { status: 'pending', received: state.chunks.size, total: state.totalChunks };
+      if (state.chunks.size < state.totalChunks) {
+        return { status: 'pending', received: state.chunks.size, total: state.totalChunks };
+      }
     }
 
     // Reassemble in exact order and verify SHA-256
@@ -1057,10 +1154,10 @@ export class ConfigSnapshotTransfers {
       ordered.push(state.chunks.get(i)!);
     }
     const full = Buffer.concat(ordered);
-    this.retire(key, chunk.senderId, now);
 
     const actualHash = createHash('sha256').update(full).digest('hex');
     if (actualHash !== state.sha256) {
+      this.retire(key, chunk.senderId, now);
       return { status: 'rejected', reason: 'Snapshot SHA-256 checksum mismatch' };
     }
     try {
@@ -1072,6 +1169,7 @@ export class ConfigSnapshotTransfers {
         const normalized = normalizeConfigReplicaEntry(entry, path);
         const cls = classifyConfigPath(path);
         if (!cls.replicate) {
+          this.retire(key, chunk.senderId, now);
           return { status: 'rejected', reason: `Snapshot contains disallowed config path "${path}": ${cls.reason}` };
         }
         if (normalized.value !== undefined) {
@@ -1079,11 +1177,37 @@ export class ConfigSnapshotTransfers {
         }
         normalizedEntries[path] = normalized;
       }
-      if (state.epoch > this.minAcceptedEpoch) {
-        this.minAcceptedEpoch = state.epoch;
+      let finalized = false;
+      const commitTransfer = (): void => {
+        if (finalized) return;
+        finalized = true;
+        this.retire(key, chunk.senderId, this.nowFn());
+        if (state.epoch > this.minAcceptedEpoch) {
+          this.minAcceptedEpoch = state.epoch;
+        }
+      };
+      const abortTransfer = (): void => {
+        if (finalized) return;
+        finalized = true;
+        const existing = this.pending.get(key);
+        if (existing === state) {
+          this.totalBytesBuffered = Math.max(0, this.totalBytesBuffered - existing.bytesBuffered);
+          this.pending.delete(key);
+        }
+      };
+      if (options?.deferCommit) {
+        return {
+          status: 'complete',
+          snapshot: { entries: normalizedEntries },
+          epoch: state.epoch,
+          commit: commitTransfer,
+          abort: abortTransfer,
+        };
       }
+      commitTransfer();
       return { status: 'complete', snapshot: { entries: normalizedEntries }, epoch: state.epoch };
     } catch (err) {
+      this.retire(key, chunk.senderId, now);
       return {
         status: 'rejected',
         reason: err instanceof Error ? err.message : 'Failed to parse reassembled config snapshot JSON',

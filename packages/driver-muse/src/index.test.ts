@@ -352,12 +352,14 @@ describe('driver-muse', () => {
       new AbortController().signal,
     );
 
-    expect(rpcReplies.get(301)).toEqual({ decision: 'approvedForSession', choiceId: 'c-once' });
+    // H7: Muse MUST always receive single-use `'approved'` (never `'approvedForSession'`),
+    // and choices lacking any one-shot allow MUST fail closed to deny.
+    expect(rpcReplies.get(301)).toEqual({ decision: 'approved', choiceId: 'c-once' });
     expect(rpcReplies.get(302)).toEqual({ decision: 'denied', choiceId: 'c-deny-only' });
     expect(rpcReplies.get(303)).toEqual({ decision: 'denied', choiceId: 'c-deny-3' });
     expect(rpcReplies.get(304)).toEqual({ decision: 'denied', choiceId: 'c-deny-4' });
     expect(rpcReplies.get(305)).toEqual({ decision: 'approved', choiceId: 'c-once' });
-    expect(rpcReplies.get(306)).toEqual({ decision: 'approvedForSession', choiceId: 'c-ws-6' });
+    expect(rpcReplies.get(306)).toEqual({ decision: 'deny' });
     expect(rpcReplies.get(307)).toEqual({ decision: 'denied', choiceId: 'c-deny-7' });
     await session.stop();
   });
@@ -694,7 +696,7 @@ describe('driver-muse', () => {
     expect(fallbackFromSpawn).toEqual([]);
   });
 
-  test('startSession rejects when Muse disconnects during resumed session/setApprovalMode, while ignoring non-fatal RPC errors', async () => {
+  test('startSession fails closed when resumed session/setApprovalMode disconnects or returns an RPC error', async () => {
     const makeDriver = (mode: 'crash' | 'rpc-error') => {
       let killed = 0;
       const driver = new MuseAgentDriver({
@@ -747,12 +749,12 @@ describe('driver-muse', () => {
     expect(crashCase.getKilled()).toBeGreaterThan(0);
 
     const errCase = makeDriver('rpc-error');
-    const session = await errCase.driver.startSession({
-      sessionId: 's-muse-r12-ok',
+    await expect(errCase.driver.startSession({
+      sessionId: 's-muse-r12-err',
       resumeSessionId: 'muse-resumed-1',
       cwd: '/tmp',
-    });
-    await session.stop();
+    })).rejects.toThrow(/Method not found/i);
+    expect(errCase.getKilled()).toBeGreaterThan(0);
   });
 
   test('sessionId scoping, view/gap recovery failure, and bounded item text/map tracking', async () => {

@@ -672,8 +672,8 @@ describe('mod-cloudflare', () => {
     expect((await mgr.status()).configured.operationalToken).toBe(false);
 
     // 4. Symmetry check: a non-operational custom apiTokenRef is preserved across cross-account provision()
-    const customRef = formatVaultSecretRef('CUSTOM_MULTI_ACCOUNT_CF_TOKEN');
-    vault.set('CUSTOM_MULTI_ACCOUNT_CF_TOKEN', bootstrap);
+    const customRef = formatVaultSecretRef('CF_CUSTOM_MULTI_ACCOUNT_TOKEN');
+    vault.set('CF_CUSTOM_MULTI_ACCOUNT_TOKEN', bootstrap);
     mgr.state.updateConfig({ apiTokenRef: customRef });
     await mgr.provision({
       accountId: 'acc_A',

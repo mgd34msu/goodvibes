@@ -13,11 +13,19 @@ function sanitizePartyLabel(raw: string): string {
   return raw.replace(/[^\x20-\x7E]/g, '').trim().slice(0, MAX_PARTY_WHO_CHARS);
 }
 
-/** Inspect process environment to determine whether this ACP host was started for a non-owner party. */
+/** Inspect process environment (case-insensitively) to determine whether this ACP host was started for a non-owner party. */
 export function acpConnectionParty(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): TurnInputParty {
-  const raw = env[ACP_STARTED_FOR_ENV];
+  let raw = env[ACP_STARTED_FOR_ENV];
+  if (typeof raw !== 'string') {
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toUpperCase() === ACP_STARTED_FOR_ENV && typeof v === 'string') {
+        raw = v;
+        break;
+      }
+    }
+  }
   if (typeof raw !== 'string') return { party: 'owner' };
   const cleaned = sanitizePartyLabel(raw);
   return { party: 'other', who: cleaned || 'a caller the daemon started this agent for' };
@@ -36,6 +44,11 @@ export function acpChildEnvironment(
     if (v !== undefined) out[k] = v;
   }
   if (party.party === 'other') {
+    for (const existing of Object.keys(out)) {
+      if (existing.toUpperCase() === ACP_STARTED_FOR_ENV) {
+        delete out[existing];
+      }
+    }
     const label = sanitizePartyLabel(party.who ?? 'external');
     out[ACP_STARTED_FOR_ENV] = label || 'external';
   }

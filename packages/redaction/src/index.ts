@@ -23,21 +23,21 @@ export interface ExportRedactionContext {
 }
 
 const ISSUER_PATTERNS: ReadonlyArray<{ readonly pattern: RegExp; readonly replacement: string }> = [
-  { pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b/g, replacement: '[REDACTED_GITHUB_TOKEN]' },
-  { pattern: /\bgithub_pat_[A-Za-z0-9_]{36,}\b/g, replacement: '[REDACTED_GITHUB_TOKEN]' },
-  { pattern: /\bglpat-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_GITLAB_TOKEN]' },
-  { pattern: /\bxox[baprs]-[A-Za-z0-9-]{24,}(?![A-Za-z0-9-])/g, replacement: '[REDACTED_SLACK_TOKEN]' },
-  { pattern: /\bxapp-[A-Za-z0-9-]{24,}(?![A-Za-z0-9-])/g, replacement: '[REDACTED_SLACK_TOKEN]' },
+  { pattern: /(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}(?![A-Za-z0-9])/g, replacement: '[REDACTED_GITHUB_TOKEN]' },
+  { pattern: /(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{36,}(?![A-Za-z0-9_])/g, replacement: '[REDACTED_GITHUB_TOKEN]' },
+  { pattern: /(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_GITLAB_TOKEN]' },
+  { pattern: /(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{24,}(?![A-Za-z0-9-])/g, replacement: '[REDACTED_SLACK_TOKEN]' },
+  { pattern: /(?<![A-Za-z0-9])xapp-[A-Za-z0-9-]{24,}(?![A-Za-z0-9-])/g, replacement: '[REDACTED_SLACK_TOKEN]' },
   { pattern: /https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{20,}(?![A-Za-z0-9])/g, replacement: '[REDACTED_SLACK_WEBHOOK]' },
-  { pattern: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, replacement: '[REDACTED_AWS_KEY]' },
-  { pattern: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{24,}\b/g, replacement: '[REDACTED_STRIPE_KEY]' },
-  { pattern: /\b\d{8,10}:AA[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_TELEGRAM_TOKEN]' },
-  { pattern: /\bSG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{40,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_SENDGRID_KEY]' },
-  { pattern: /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_API_KEY]' },
-  { pattern: /\bkey-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_API_KEY]' },
-  { pattern: /\bAIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_API_KEY]' },
+  { pattern: /(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])/g, replacement: '[REDACTED_AWS_KEY]' },
+  { pattern: /(?<![A-Za-z0-9])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{24,}(?![A-Za-z0-9])/g, replacement: '[REDACTED_STRIPE_KEY]' },
+  { pattern: /(?<![A-Za-z0-9])\d{8,10}:AA[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_TELEGRAM_TOKEN]' },
+  { pattern: /(?<![A-Za-z0-9])SG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{40,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_SENDGRID_KEY]' },
+  { pattern: /(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_API_KEY]' },
+  { pattern: /(?<![A-Za-z0-9])key-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_API_KEY]' },
+  { pattern: /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_API_KEY]' },
   { pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[\s\S]*$)/g, replacement: '[REDACTED_PRIVATE_KEY]' },
-  { pattern: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_JWT]' },
+  { pattern: /(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_JWT]' },
 ];
 
 const BEARER_SCAN_RE = /\b(Bearer\s+)((?=[A-Za-z0-9._~+/:=-]{8,})[A-Za-z0-9._~+/-]+(?:[:=]+[A-Za-z0-9._~+/-]+)*(?:=+(?![A-Za-z0-9_~+/:=-]))?)/gi;
@@ -49,9 +49,157 @@ const TRAILING_CREDENTIAL_KEY_CAMEL_RE =
   /(?<![A-Za-z0-9])(?:[a-z][a-z0-9]{0,24}|[A-Z][a-z][a-z0-9]{0,23})(?:[A-Z][a-z][a-z0-9]{0,15}){0,3}(?=[A-Z])(?:Authorization|ProxyAuthorization|Cookie|SetCookie|ApiKey|APIKey|Password|Passwd|Passphrase|ClientSecret|AccessToken|RefreshToken|AuthToken|PrivateKey|SecretKey|SigningKey|Credentials?|Secret|Token|Cvv2?|CVV2?|Cvc2?|CVC2?|Csc|CSC|SecurityCode|CardCode)$/;
 const KNOWN_AUTH_HEADER_KEY_RE = /^(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie)$/i;
 const TRAILING_KEY_CONTINUATION_RE = /^([_-][A-Za-z0-9_-]{1,64}|\s+code)(?=\s*[:=])/i;
-const URL_CREDENTIALS_RE = /\b(https?|wss?|ftp|sftp|imap|imaps|smtp|smtps|postgres|postgresql|mysql|redis|rediss|mongodb(?:\+srv)?|amqps?|socks5h?|ldaps?|ssh|nats):\/\/([^:@/\s]{0,128}):([^@/\s]{1,4096})@/gi;
+const URL_CREDENTIALS_RE = /\b(https?|wss?|ftp|sftp|imap|imaps|smtp|smtps|postgres|postgresql|mysql|redis|rediss|mongodb(?:\+srv)?|amqps?|socks5h?|ldaps?|ssh|nats):\/\/([^:@/\s]{0,128}):([^@/\s]+)@/gi;
+const URL_SINGLE_USERINFO_RE = /\b(https?|wss?|ftp|sftp|imap|imaps|smtp|smtps|postgres|postgresql|mysql|redis|rediss|mongodb(?:\+srv)?|amqps?|socks5h?|ldaps?|ssh|nats):\/\/([^:@/\s?#\\]{8,})@(?=[^@\s/?#\\])/gi;
 const COOKIE_HEADER_RE = /\b((?:set-)?cookie\s*:\s*)([^\r\n]+)/gi;
 const AUTH_HEADER_RE = /\b((?:proxy-)?authorization\s*:\s*)([^\r\n]+)/gi;
+
+/** Maximum lookback window needed for TRAILING_CREDENTIAL_KEY_* / TRAILING_AUTH_SCHEME_RE (max match length <= 95). */
+const MAX_CRED_KEY_LOOKBACK = 128;
+
+function isAsciiAlphaNum(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+/**
+ * Scan an ANSI escape sequence starting at `text[start] === '\x1b'`.
+ * Returns `{ kind: 'complete', end }` for a complete CSI/OSC/DCS/charset/2-byte ESC sequence,
+ * `{ kind: 'incomplete' }` if truncated at EOF, or `{ kind: 'invalid' }` if not a valid escape sequence.
+ */
+export function scanAnsiEscapeAt(
+  text: string,
+  start: number,
+): { readonly kind: 'complete'; readonly end: number } | { readonly kind: 'incomplete' } | { readonly kind: 'invalid' } {
+  const len = text.length;
+  const i = start + 1;
+  if (i >= len) return { kind: 'incomplete' };
+  const c1 = text.charCodeAt(i);
+  // CSI: ESC [ params(0x30-0x3f)* intermediates(0x20-0x2f)* final(0x40-0x7e)
+  if (c1 === 0x5b) {
+    let j = i + 1;
+    const limit = Math.min(len, start + 128);
+    while (j < limit) {
+      const c = text.charCodeAt(j);
+      if (c >= 0x30 && c <= 0x3f) {
+        j += 1;
+        continue;
+      }
+      break;
+    }
+    while (j < limit) {
+      const c = text.charCodeAt(j);
+      if (c >= 0x20 && c <= 0x2f) {
+        j += 1;
+        continue;
+      }
+      break;
+    }
+    if (j >= len) return j - start <= 128 ? { kind: 'incomplete' } : { kind: 'invalid' };
+    if (j >= limit) return { kind: 'invalid' };
+    const finalByte = text.charCodeAt(j);
+    if (finalByte >= 0x40 && finalByte <= 0x7e) {
+      return { kind: 'complete', end: j + 1 };
+    }
+    return { kind: 'invalid' };
+  }
+  // OSC (]) or DCS (P) / SOS (X) / PM (^) / APC (_)
+  if (c1 === 0x5d || c1 === 0x50 || c1 === 0x58 || c1 === 0x5e || c1 === 0x5f) {
+    const isOsc = c1 === 0x5d;
+    const limit = Math.min(len, start + 4096);
+    for (let j = i + 1; j < limit; j += 1) {
+      const c = text.charCodeAt(j);
+      if (isOsc && c === 0x07) {
+        return { kind: 'complete', end: j + 1 };
+      }
+      if (c === 0x1b) {
+        if (j + 1 >= len) return { kind: 'incomplete' };
+        if (text.charCodeAt(j + 1) === 0x5c) {
+          return { kind: 'complete', end: j + 2 };
+        }
+        return { kind: 'invalid' };
+      }
+    }
+    return len - start <= 4096 ? { kind: 'incomplete' } : { kind: 'invalid' };
+  }
+  // 3-byte charset designation / DEC private sequences: ESC [()*+-./#%] <byte>
+  if (
+    c1 === 0x28 || c1 === 0x29 || c1 === 0x2a || c1 === 0x2b
+    || c1 === 0x2d || c1 === 0x2e || c1 === 0x2f || c1 === 0x23 || c1 === 0x25
+  ) {
+    if (i + 1 >= len) return { kind: 'incomplete' };
+    const c2 = text.charCodeAt(i + 1);
+    if (c2 >= 0x20 && c2 <= 0x7e) {
+      return { kind: 'complete', end: i + 2 };
+    }
+    return { kind: 'invalid' };
+  }
+  // Standard 2-byte ESC sequence: ESC [@-~]
+  if (c1 >= 0x40 && c1 <= 0x7e) {
+    return { kind: 'complete', end: i + 1 };
+  }
+  return { kind: 'invalid' };
+}
+
+export interface AnsiStripResult {
+  readonly stripped: string;
+  /** Maps each index in `stripped` to its starting index in raw `text`; final entry is `trailingIncompleteAnsiStart`. */
+  readonly strippedToRaw: readonly number[];
+  readonly trailingIncompleteAnsiStart: number;
+}
+
+/** Strip ANSI escape sequences in O(N) time while recording a raw-index map and trailing incomplete ESC boundary. */
+export function stripAnsiWithMap(text: string): AnsiStripResult {
+  if (!text.includes('\x1b')) {
+    const map = new Array<number>(text.length + 1);
+    for (let i = 0; i <= text.length; i += 1) map[i] = i;
+    return { stripped: text, strippedToRaw: map, trailingIncompleteAnsiStart: text.length };
+  }
+  let stripped = '';
+  const strippedToRaw: number[] = [];
+  let trailingIncompleteAnsiStart = text.length;
+  let i = 0;
+  while (i < text.length) {
+    if (text.charCodeAt(i) === 0x1b) {
+      const scan = scanAnsiEscapeAt(text, i);
+      if (scan.kind === 'complete') {
+        i = scan.end;
+        continue;
+      }
+      if (scan.kind === 'incomplete') {
+        trailingIncompleteAnsiStart = i;
+        break;
+      }
+    }
+    strippedToRaw.push(i);
+    stripped += text[i]!;
+    i += 1;
+  }
+  strippedToRaw.push(trailingIncompleteAnsiStart);
+  return { stripped, strippedToRaw, trailingIncompleteAnsiStart };
+}
+
+/** Fast O(N) ANSI escape stripper (removes all complete CSI/OSC/DCS/charset/2-byte ESC sequences). */
+export function stripAnsiSequences(text: string): string {
+  if (!text.includes('\x1b')) return text;
+  let out = '';
+  let chunkStart = 0;
+  let i = 0;
+  while (i < text.length) {
+    if (text.charCodeAt(i) === 0x1b) {
+      const scan = scanAnsiEscapeAt(text, i);
+      if (scan.kind === 'complete') {
+        if (i > chunkStart) out += text.slice(chunkStart, i);
+        i = scan.end;
+        chunkStart = i;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if (chunkStart === 0) return text;
+  if (chunkStart < text.length) out += text.slice(chunkStart);
+  return out;
+}
 
 function matchTrailingCredentialKey(value: string): RegExpExecArray | null {
   const delimMatch = TRAILING_CREDENTIAL_KEY_DELIM_RE.exec(value);
@@ -67,6 +215,7 @@ function isPlainCredentialKey(key: string): boolean {
 }
 
 function isPlainWordAssignment(token: string): boolean {
+  if (token.length > 24) return false;
   if (!token.includes('=')) return false;
   if (token.includes(':')) return false;
   const trimmed = token.replace(/=+$/, '');
@@ -83,6 +232,38 @@ function isPlainWordAssignment(token: string): boolean {
   );
 }
 
+function matchTrailingCredentialKeyInSlice(
+  token: string,
+  endIdx: number,
+): { readonly key: string; readonly index: number } | null {
+  const winStart = Math.max(0, endIdx - MAX_CRED_KEY_LOOKBACK);
+  const windowStr = winStart === 0 && endIdx === token.length ? token : token.slice(winStart, endIdx);
+  const m = matchTrailingCredentialKey(windowStr);
+  if (!m) return null;
+  // If we sliced mid-token and the match anchored at index 0 of the artificial window,
+  // verify the lookbehind against the actual preceding character.
+  if (winStart > 0 && m.index === 0) {
+    const prevCh = token[winStart - 1]!;
+    if (/[A-Za-z0-9_-]/.test(prevCh)) return null;
+  }
+  return { key: m[0], index: winStart + m.index };
+}
+
+function matchTrailingAuthSchemeInSlice(
+  token: string,
+  endIdx: number,
+): { readonly key: string; readonly index: number } | null {
+  const winStart = Math.max(0, endIdx - 16);
+  const windowStr = winStart === 0 && endIdx === token.length ? token : token.slice(winStart, endIdx);
+  const m = TRAILING_AUTH_SCHEME_RE.exec(windowStr);
+  if (!m) return null;
+  if (winStart > 0 && m.index === 0) {
+    const prevCh = token[winStart - 1]!;
+    if (/[A-Za-z0-9_]/.test(prevCh)) return null;
+  }
+  return { key: m[0], index: winStart + m.index };
+}
+
 function redactAuthSchemeRuns(text: string, schemeRe: RegExp, minLength = 8): string {
   schemeRe.lastIndex = 0;
   let out = '';
@@ -94,27 +275,27 @@ function redactAuthSchemeRuns(text: string, schemeRe: RegExp, minLength = 8): st
     const token = match[2]!;
     const start = match.index;
     const end = start + full.length;
-    const after = text.slice(end);
-    let trailing: RegExpExecArray | null = null;
-    // Check internal `:` or `=` separators left-to-right for an embedded credential key (e.g. `Bearer ab/password=secret` or `Bearer tok/card_cvv=123`)
+    let trailing: { readonly key: string; readonly index: number } | null = null;
+    // Check internal `:` or `=` separators left-to-right in O(N) time using bounded lookback windows
+    // (e.g. `Bearer ab/password=secret` or `Bearer tok/card_cvv=123`).
     for (let i = 1; i < token.length; i += 1) {
-      const ch = token[i];
-      if (ch !== '=' && ch !== ':') continue;
-      const beforeSep = token.slice(0, i);
-      const afterSep = token.slice(i);
-      const credMatch = matchTrailingCredentialKey(beforeSep);
+      const ch = token.charCodeAt(i);
+      if (ch !== 0x3d && ch !== 0x3a) continue; // '=' or ':'
+      // All credential keys and auth schemes end in ASCII alphanumeric chars; skip runs like `====` or `:::`
+      if (!isAsciiAlphaNum(token.charCodeAt(i - 1))) continue;
+      const isEq = ch === 0x3d;
+      const credMatch = matchTrailingCredentialKeyInSlice(token, i);
       if (credMatch) {
-        const matchedKey = credMatch[0];
-        const allowFullRewind = ch === '='
-          || KNOWN_AUTH_HEADER_KEY_RE.test(matchedKey)
-          || isPlainCredentialKey(matchedKey);
+        const allowFullRewind = isEq
+          || KNOWN_AUTH_HEADER_KEY_RE.test(credMatch.key)
+          || isPlainCredentialKey(credMatch.key);
         if (credMatch.index > 0 || allowFullRewind) {
           trailing = credMatch;
           break;
         }
       }
-      if (afterSep.startsWith('=') && TRAILING_AUTH_SCHEME_RE.test(beforeSep)) {
-        const authMatch = TRAILING_AUTH_SCHEME_RE.exec(beforeSep);
+      if (isEq) {
+        const authMatch = matchTrailingAuthSchemeInSlice(token, i);
         if (authMatch) {
           trailing = authMatch;
           break;
@@ -122,28 +303,40 @@ function redactAuthSchemeRuns(text: string, schemeRe: RegExp, minLength = 8): st
       }
     }
     if (!trailing) {
-      trailing = TRAILING_AUTH_SCHEME_RE.exec(token);
+      trailing = matchTrailingAuthSchemeInSlice(token, token.length);
     }
     if (!trailing) {
-      let credTrailing: RegExpExecArray | null = null;
-      let afterKey = after;
-      if (/^\s*[:=]/.test(after)) {
-        credTrailing = matchTrailingCredentialKey(token);
+      let credTrailing: { readonly key: string; readonly index: number } | null = null;
+      // Bounded slice after `end` avoids copying the entire remainder of large strings
+      let afterStart = end;
+      while (afterStart < text.length && /\s/.test(text[afterStart]!)) afterStart += 1;
+      const nextNonWs = afterStart < text.length ? text[afterStart] : undefined;
+      let isEqAfter = false;
+      if (nextNonWs === ':' || nextNonWs === '=') {
+        credTrailing = matchTrailingCredentialKeyInSlice(token, token.length);
+        isEqAfter = nextNonWs === '=';
       } else {
-        const cont = TRAILING_KEY_CONTINUATION_RE.exec(after);
+        const afterPreview = text.slice(end, end + 128);
+        const cont = TRAILING_KEY_CONTINUATION_RE.exec(afterPreview);
         if (cont) {
-          const combinedMatch = matchTrailingCredentialKey(token + cont[1]!);
-          if (combinedMatch && combinedMatch.index < token.length) {
-            credTrailing = combinedMatch;
-            afterKey = after.slice(cont[1]!.length);
+          const contStr = cont[1]!;
+          const tailWinStart = Math.max(0, token.length - MAX_CRED_KEY_LOOKBACK);
+          const combinedTail = token.slice(tailWinStart) + contStr;
+          const combinedMatch = matchTrailingCredentialKey(combinedTail);
+          if (combinedMatch && tailWinStart + combinedMatch.index < token.length) {
+            if (!(tailWinStart > 0 && combinedMatch.index === 0 && /[A-Za-z0-9_-]/.test(token[tailWinStart - 1]!))) {
+              credTrailing = { key: combinedMatch[0], index: tailWinStart + combinedMatch.index };
+              let afterCont = end + contStr.length;
+              while (afterCont < text.length && /\s/.test(text[afterCont]!)) afterCont += 1;
+              isEqAfter = text[afterCont] === '=';
+            }
           }
         }
       }
       if (credTrailing) {
-        const matchedKey = credTrailing[0];
-        const allowFullRewind = /^\s*=/.test(afterKey)
-          || KNOWN_AUTH_HEADER_KEY_RE.test(matchedKey)
-          || isPlainCredentialKey(matchedKey);
+        const allowFullRewind = isEqAfter
+          || KNOWN_AUTH_HEADER_KEY_RE.test(credTrailing.key)
+          || isPlainCredentialKey(credTrailing.key);
         if (credTrailing.index > 0 || allowFullRewind) {
           trailing = credTrailing;
         }
@@ -292,8 +485,20 @@ function isPlainEnglishWord(token: string): boolean {
   return /^[A-Za-z][a-z]{1,18}$/.test(token) && /[aeiouy]/i.test(token);
 }
 
-/** Mask verified credentials and payment cards in plain text without ever throwing on truncated quotes. */
-export function redactLocalText(text: string, secretValues: readonly string[] = []): string {
+function shouldRedactSingleUrlUserinfo(scheme: string, userinfo: string): boolean {
+  if (userinfo.startsWith('[REDACTED')) return false;
+  if (isPlainEnglishWord(userinfo)) return false;
+  const lowerScheme = scheme.toLowerCase();
+  if (lowerScheme === 'ssh' || lowerScheme === 'sftp') {
+    // Preserve ordinary lowercase Unix usernames on ssh/sftp unless token-shaped (hex >= 8 or mixed/long)
+    if (/^[a-z][a-z0-9._-]{0,15}$/.test(userinfo) && !/^[a-f0-9]{8,}$/.test(userinfo)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function redactLocalTextCore(text: string, secretValues: readonly string[]): string {
   if (text.length === 0) return text;
   let out = text;
   if (secretValues.length > 0) {
@@ -302,8 +507,11 @@ export function redactLocalText(text: string, secretValues: readonly string[] = 
       out = out.split(secret).join('[REDACTED]');
     }
   }
-  // Mask embedded URL passwords while preserving scheme/user/host
+  // Mask embedded URL passwords (`user:pass@`) and single-token URL credentials (`<pat>@`) while preserving scheme/host
   out = out.replace(URL_CREDENTIALS_RE, (_full, scheme: string, user: string) => `${scheme}://${user}:[REDACTED]@`);
+  out = out.replace(URL_SINGLE_USERINFO_RE, (full, scheme: string, userinfo: string) => (
+    shouldRedactSingleUrlUserinfo(scheme, userinfo) ? `${scheme}://[REDACTED]@` : full
+  ));
   for (const { pattern, replacement } of ISSUER_PATTERNS) {
     out = out.replace(pattern, () => replacement);
   }
@@ -311,9 +519,9 @@ export function redactLocalText(text: string, secretValues: readonly string[] = 
   out = redactAuthSchemeRuns(out, BASIC_SCAN_RE, 4);
   out = out.replace(AUTH_HEADER_RE, (_full, prefix: string) => `${prefix}[REDACTED_AUTH]`);
   out = out.replace(COOKIE_HEADER_RE, (_full, prefix: string) => `${prefix}[REDACTED_COOKIE]`);
-  // Explicit credential-named inline assignments (supports prefixed keys like OPENAI_API_KEY=, database_password=, x-auth-token:, JSON "cookie"/"authorization"/"credentials":, escaped & truncated quotes)
+  // Explicit credential-named inline assignments (supports prefixed keys like OPENAI_API_KEY=, database_password=, x-auth-token:, JSON "cookie"/"authorization"/"credentials":, multiline closed quotes, escaped & truncated quotes)
   out = out.replace(
-    /((?:["'])?(?:[A-Za-z0-9_-]{0,48}[_-])?(?:api[_-]?key|password|passwd|passphrase|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key|signing[_-]?key|(?:set[_-])?cookie|(?:proxy[_-])?authorization|credentials?|secret|token)\b(?:["'])?\s*[:=]\s*)(\[REDACTED(?:_[A-Z]+)*\][^\s,;}\]]*|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])*\\?|'(?:\\.|[^'\\\r\n])*\\?|[^\s,;}\]]+)/gi,
+    /((?:["'])?(?:[A-Za-z0-9_-]{0,48}[_-])?(?:api[_-]?key|password|passwd|passphrase|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key|signing[_-]?key|(?:set[_-])?cookie|(?:proxy[_-])?authorization|credentials?|secret|token)\b(?:["'])?\s*[:=]\s*)(\[REDACTED(?:_[A-Z]+)*\][^\s,;}\]]*|"(?:\\[\s\S]|[^"\\]){0,8192}"|'(?:\\[\s\S]|[^'\\]){0,8192}'|"(?:\\.|[^"\\\r\n])*\\?|'(?:\\.|[^'\\\r\n])*\\?|[^\s,;}\]]+)/gi,
     (_full, prefix: string, val: string) => {
       if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) return `${prefix}"[REDACTED]"`;
       if (val.startsWith("'") && val.endsWith("'") && val.length >= 2) return `${prefix}'[REDACTED]'`;
@@ -337,9 +545,26 @@ export function redactLocalText(text: string, secretValues: readonly string[] = 
   return out;
 }
 
-/** Mask credentials/cards PLUS owner identity (home directory, username, profile values) for outbound export. */
-export function redactExportText(text: string, ctx: ExportRedactionContext = {}): string {
-  let out = redactLocalText(text, ctx.secretValues);
+/** Mask verified credentials and payment cards in plain text without ever throwing on truncated quotes. */
+export function redactLocalText(text: string, secretValues: readonly string[] = []): string {
+  if (text.length === 0) return text;
+  if (!text.includes('\x1b')) {
+    return redactLocalTextCore(text, secretValues);
+  }
+  // Inspect the ANSI-stripped ORIGINAL text first so colorized assignments & JSON (`jq -C`, `bat`,
+  // `rich`, `pino-pretty`, `grep --color=always`) never let ANSI escape sequences detach keys from
+  // their values or break quoted strings, while preserving benign colored text untouched.
+  const stripped = stripAnsiSequences(text);
+  const redactedStripped = redactLocalTextCore(stripped, secretValues);
+  if (redactedStripped !== stripped) {
+    return redactedStripped;
+  }
+  const hasAnsiSecretValue = secretValues.some((s) => s.length >= 4 && s.includes('\x1b'));
+  return hasAnsiSecretValue ? redactLocalTextCore(text, secretValues) : text;
+}
+
+function applyExportIdentityRedaction(text: string, ctx: ExportRedactionContext): string {
+  let out = text;
   // Mask longer/specific profile values (e.g. email addresses) BEFORE shorter username tokens, case-insensitively.
   if (ctx.profileValues) {
     const sorted = [...ctx.profileValues].filter((v) => v.length >= 2).sort((a, b) => b.length - a.length);
@@ -365,6 +590,24 @@ export function redactExportText(text: string, ctx: ExportRedactionContext = {})
     out = out.replace(new RegExp(`(?<![\\p{L}\\p{N}_.-])${escapeRegExp(u)}(?![\\p{L}\\p{N}_.-])`, 'giu'), () => '[REDACTED]');
   }
   return out;
+}
+
+/** Mask credentials/cards PLUS owner identity (home directory, username, profile values) for outbound export. */
+export function redactExportText(text: string, ctx: ExportRedactionContext = {}): string {
+  const local = redactLocalText(text, ctx.secretValues);
+  if (!local.includes('\x1b')) {
+    return applyExportIdentityRedaction(local, ctx);
+  }
+  const stripped = stripAnsiSequences(local);
+  const redactedStripped = applyExportIdentityRedaction(stripped, ctx);
+  if (redactedStripped !== stripped) {
+    return redactedStripped;
+  }
+  const hasAnsiExportValue =
+    Boolean(ctx.homeDirectory?.includes('\x1b'))
+    || Boolean(ctx.userName?.includes('\x1b'))
+    || Boolean(ctx.profileValues?.some((v) => v.includes('\x1b')));
+  return hasAnsiExportValue ? applyExportIdentityRedaction(local, ctx) : local;
 }
 
 function splitKeyWords(key: string): string[] {
@@ -757,3 +1000,5 @@ export function redactValue(
     seen: new WeakSet<object>(),
   });
 }
+
+export { StreamingSecretScrubber, type StreamingSecretScrubberOptions } from './stream-scrubber.ts';

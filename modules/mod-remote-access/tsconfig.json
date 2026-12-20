@@ -15,6 +15,9 @@
       "path": "../../packages/redaction"
     },
     {
+      "path": "../../packages/relay-protocol"
+    },
+    {
       "path": "../../packages/sandbox"
     }
   ]

@@ -58,7 +58,7 @@ export const endsSentence = (text: string): boolean => TERMINAL.test(text);
 export function splitLines(text: string): Line[] {
   const lines: Line[] = [];
   let gap = false;
-  for (const raw of text.split('\n')) {
+  for (const raw of text.split(/\r\n|\r|\n/)) {
     const stripped = raw.replace(/[\t ]+/g, ' ').trim();
     gap ||= stripped.length === 0 && lines.length > 0;
     if (stripped.length === 0) continue;

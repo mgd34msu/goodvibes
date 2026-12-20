@@ -1,4 +1,4 @@
-import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
+import { assertSafeServiceBaseUrlResolved, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
   ACCESS_APP_NAME,
   ACCESS_SERVICE_TOKEN_NAME,
@@ -6,14 +6,16 @@ import {
   CLOUDFLARE_TUNNEL_TOKEN_KEY,
   DNS_RECORD_COMMENT,
 } from './constants.ts';
-import { CloudflareAccessManager, validateAccessPolicyInput } from './access-client.ts';
+import { CloudflareAccessManager, restoreAccessApplicationState, validateAccessPolicyInput } from './access-client.ts';
 import type { CloudflareApiClient } from './client.ts';
 import { assertValidHostname, cleanString, hostnameBelongsToZone, isPlaceholderHostname, normalizeHostname } from './hostnames.ts';
-import { extractVaultSecretKey, formatVaultSecretRef } from './token-resolvers.ts';
+import { assertAllowedCloudflareSecretRef, extractVaultSecretKey, formatVaultSecretRef } from './token-resolvers.ts';
 import {
   CloudflareControlPlaneError,
+  type CloudflareAccessAppRecord,
   type CloudflareAccessCredentials,
   type CloudflareAccessPolicyInput,
+  type CloudflareAccessPolicyRecord,
   type CloudflareDnsRecord,
   type CloudflareKvNamespaceRecord,
   type CloudflareProvisionStep,
@@ -31,10 +33,65 @@ export interface VaultSecretRollbackEntry {
   readonly previousValue: string | undefined;
 }
 
+export interface UpdatedDnsRollbackEntry {
+  readonly zoneId: string;
+  readonly recordId: string;
+  readonly name: string;
+  readonly previousContent: string;
+  readonly previousProxied: boolean;
+  readonly previousTtl?: number | undefined;
+  readonly previousComment?: string | undefined;
+}
+
+export interface DeletedDnsRollbackEntry {
+  readonly zoneId: string;
+  readonly name: string;
+  readonly content: string;
+  readonly proxied: boolean;
+  readonly ttl?: number | undefined;
+  readonly comment?: string | undefined;
+}
+
+export interface UpdatedTunnelConfigRollbackEntry {
+  readonly accountId: string;
+  readonly tunnelId: string;
+  readonly hostname: string;
+  readonly previousIngress: readonly CloudflareTunnelIngressRule[];
+  readonly previousWarpRouting?: { readonly enabled: boolean } | undefined;
+}
+
+const DEFAULT_CATCH_ALL_INGRESS_RULE: CloudflareTunnelIngressRule = { service: 'http_status:404' };
+
+/**
+ * Normalize tunnel ingress rules before a revert or rollback `PUT` so they always end with a
+ * valid Cloudflare catch-all rule (e.g., `[{ service: 'http_status:404' }]` when prior ingress
+ * was empty or lacked a trailing catch-all), ensuring unprotected daemon rules are always removed.
+ */
+export function normalizeTunnelIngressForRestore(
+  ingress: readonly CloudflareTunnelIngressRule[],
+): CloudflareTunnelIngressRule[] {
+  const isCatchAll = (r: CloudflareTunnelIngressRule): boolean => r.hostname === undefined && r.path === undefined;
+  const nonCatchAll = ingress.filter((r) => !isCatchAll(r));
+  const existingCatchAll = ingress.find(isCatchAll) ?? DEFAULT_CATCH_ALL_INGRESS_RULE;
+  return [...nonCatchAll, existingCatchAll];
+}
+
+export interface UpdatedAccessAppRollbackEntry {
+  readonly accountId: string;
+  readonly appId: string;
+  readonly previousApp: CloudflareAccessAppRecord;
+  readonly previousPolicies: readonly CloudflareAccessPolicyRecord[];
+}
+
 export interface ProvisionRollbackTracker {
   createdTunnel?: { readonly accountId: string; readonly tunnelId: string } | undefined;
   readonly createdDnsRecords: Array<{ readonly zoneId: string; readonly recordId: string; readonly name: string }>;
-  createdAccessApp?: { readonly accountId: string; readonly appId: string } | undefined;
+  readonly updatedDnsRecords: UpdatedDnsRollbackEntry[];
+  readonly deletedDnsRecords: DeletedDnsRollbackEntry[];
+  readonly adoptedDnsRecords: Array<{ readonly zoneId: string; readonly recordId: string; readonly name: string }>;
+  readonly updatedTunnelConfigs: UpdatedTunnelConfigRollbackEntry[];
+  createdAccessApp?: { readonly accountId: string; readonly appId: string; readonly hostname?: string | undefined } | undefined;
+  readonly updatedAccessApps: UpdatedAccessAppRollbackEntry[];
   createdAccessServiceToken?: { readonly accountId: string; readonly tokenId: string } | undefined;
   readonly createdQueues: Array<{ readonly accountId: string; readonly queueId: string; readonly queueName: string }>;
   readonly createdKvNamespaces: Array<{ readonly accountId: string; readonly namespaceId: string; readonly title: string }>;
@@ -46,6 +103,11 @@ export interface ProvisionRollbackTracker {
 export function createRollbackTracker(): ProvisionRollbackTracker {
   return {
     createdDnsRecords: [],
+    updatedDnsRecords: [],
+    deletedDnsRecords: [],
+    adoptedDnsRecords: [],
+    updatedTunnelConfigs: [],
+    updatedAccessApps: [],
     createdQueues: [],
     createdKvNamespaces: [],
     createdR2Buckets: [],
@@ -58,12 +120,15 @@ export async function rollbackProvisionedResources(
   client: CloudflareApiClient,
   tracker: ProvisionRollbackTracker,
   secretStore?: CloudflareSecretStorePort,
+  options?: {
+    readonly onRetiredDnsRecreated?: ((entry: DeletedDnsRollbackEntry, recreatedId: string) => void) | undefined;
+  },
 ): Promise<CloudflareProvisionStep[]> {
   const steps: CloudflareProvisionStep[] = [];
 
   // Strict reverse creation order:
-  // 1. Delete public DNS CNAME records FIRST (before stripping Zero Trust Access)
-  let dnsRollbackFailed = false;
+  // 1a. Delete newly created public DNS CNAME records FIRST (before stripping Zero Trust Access)
+  let dnsOrIngressRollbackFailed = false;
   for (const dns of [...tracker.createdDnsRecords].reverse()) {
     try {
       await client.deleteDnsRecord(dns.zoneId, dns.recordId);
@@ -74,7 +139,7 @@ export async function rollbackProvisionedResources(
         resourceId: dns.recordId,
       });
     } catch (err) {
-      dnsRollbackFailed = true;
+      dnsOrIngressRollbackFailed = true;
       steps.push({
         name: 'rollback-dns-record',
         status: 'warning',
@@ -83,13 +148,105 @@ export async function rollbackProvisionedResources(
     }
   }
 
-  // 2. Remove Access application ONLY AFTER DNS deletion succeeded
+  // 1b. Restore updated GoodVibes DNS CNAME records BEFORE stripping Access
+  for (const dns of [...tracker.updatedDnsRecords].reverse()) {
+    try {
+      await client.updateDnsRecord(dns.zoneId, dns.recordId, {
+        type: 'CNAME',
+        name: dns.name,
+        content: dns.previousContent,
+        proxied: dns.previousProxied,
+        ...(dns.previousTtl !== undefined ? { ttl: dns.previousTtl } : { ttl: 1 }),
+        ...(dns.previousComment !== undefined ? { comment: dns.previousComment } : {}),
+      });
+      steps.push({
+        name: 'rollback-dns-record',
+        status: 'ok',
+        message: `Restored previous DNS record ${dns.name} -> ${dns.previousContent}.`,
+        resourceId: dns.recordId,
+      });
+    } catch (err) {
+      dnsOrIngressRollbackFailed = true;
+      steps.push({
+        name: 'rollback-dns-record',
+        status: 'warning',
+        message: `Failed to restore previous DNS record ${dns.name}: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  }
+
+  // 1c. Restore mutated ingress on reused tunnels BEFORE stripping Access
+  for (const cfg of [...tracker.updatedTunnelConfigs].reverse()) {
+    try {
+      await client.updateTunnelConfiguration(cfg.accountId, cfg.tunnelId, {
+        ingress: normalizeTunnelIngressForRestore(cfg.previousIngress),
+        ...(cfg.previousWarpRouting ? { warpRouting: cfg.previousWarpRouting } : {}),
+      });
+      steps.push({
+        name: 'rollback-tunnel-config',
+        status: 'ok',
+        message: `Restored previous Tunnel ingress configuration for tunnel ${cfg.tunnelId}.`,
+        resourceId: cfg.tunnelId,
+      });
+    } catch (err) {
+      dnsOrIngressRollbackFailed = true;
+      steps.push({
+        name: 'rollback-tunnel-config',
+        status: 'warning',
+        message: `Failed to restore Tunnel ingress configuration for tunnel ${cfg.tunnelId}: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  }
+
+  // 1d. Recreate any retired previous DNS CNAME records deleted during hostname rotation
+  for (const dns of [...tracker.deletedDnsRecords].reverse()) {
+    try {
+      const recreated = await client.createDnsRecord({
+        zoneId: dns.zoneId,
+        type: 'CNAME',
+        name: dns.name,
+        content: dns.content,
+        proxied: dns.proxied,
+        ...(dns.ttl !== undefined ? { ttl: dns.ttl } : { ttl: 1 }),
+        ...(dns.comment !== undefined ? { comment: dns.comment } : {}),
+      });
+      if (recreated.id) {
+        options?.onRetiredDnsRecreated?.(dns, recreated.id);
+      }
+      steps.push({
+        name: 'rollback-retired-dns-record',
+        status: 'ok',
+        message: `Recreated retired DNS record ${dns.name} -> ${dns.content}.`,
+        resourceId: recreated.id,
+      });
+    } catch (err) {
+      steps.push({
+        name: 'rollback-retired-dns-record',
+        status: 'warning',
+        message: `Failed to recreate retired DNS record ${dns.name}: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  }
+
+  // 2. Remove Access application ONLY AFTER DNS & reused-tunnel ingress rollback succeeded
+  //    AND no adopted/existing live DNS CNAME remains active for the protected hostname.
   if (tracker.createdAccessApp) {
-    if (dnsRollbackFailed) {
+    const appHost = normalizeHostname(tracker.createdAccessApp.hostname);
+    const hasAdoptedDnsForApp = tracker.adoptedDnsRecords.some(
+      (rec) => !appHost || normalizeHostname(rec.name) === appHost,
+    );
+    if (dnsOrIngressRollbackFailed) {
       steps.push({
         name: 'rollback-access-app',
         status: 'warning',
-        message: `Withheld rolling back Access application ${tracker.createdAccessApp.appId} because DNS record rollback failed.`,
+        message: `Withheld rolling back Access application ${tracker.createdAccessApp.appId} because DNS or tunnel ingress rollback failed.`,
+        resourceId: tracker.createdAccessApp.appId,
+      });
+    } else if (hasAdoptedDnsForApp) {
+      steps.push({
+        name: 'rollback-access-app',
+        status: 'warning',
+        message: `Withheld rolling back Access application ${tracker.createdAccessApp.appId} because an existing DNS CNAME remains active for ${appHost || 'the daemon hostname'}.`,
         resourceId: tracker.createdAccessApp.appId,
       });
     } else {
@@ -108,6 +265,31 @@ export async function rollbackProvisionedResources(
           message: `Failed to roll back Access application ${tracker.createdAccessApp.appId}: ${err instanceof Error ? err.message : String(err)}`,
         });
       }
+    }
+  }
+
+  // 2b. Restore any previously mutated Access applications & policies
+  for (const appEntry of [...tracker.updatedAccessApps].reverse()) {
+    try {
+      await restoreAccessApplicationState(
+        client,
+        appEntry.accountId,
+        appEntry.previousApp,
+        appEntry.previousPolicies,
+      );
+      steps.push({
+        name: 'rollback-access-app-update',
+        status: 'ok',
+        message: `Restored previous Access application ${appEntry.appId} and policies.`,
+        resourceId: appEntry.appId,
+      });
+    } catch (err) {
+      steps.push({
+        name: 'rollback-access-app-update',
+        status: 'warning',
+        message: `Failed to restore Access application ${appEntry.appId}: ${err instanceof Error ? err.message : String(err)}`,
+        resourceId: appEntry.appId,
+      });
     }
   }
 
@@ -254,11 +436,159 @@ export async function rollbackProvisionedResources(
   return steps;
 }
 
+export interface ConfigureTunnelIngressOutcome {
+  readonly updated: boolean;
+  readonly retiredHostnameConfirmed: boolean;
+  readonly ingressBlocked?: boolean | undefined;
+}
+
+export async function configureTunnelIngress(
+  client: CloudflareApiClient,
+  input: {
+    readonly accountId: string;
+    readonly tunnelId: string;
+    readonly created: boolean;
+    readonly daemonHostname?: string | undefined;
+    readonly retireHostname?: string | undefined;
+    readonly serviceUrl?: string | undefined;
+    readonly steps: CloudflareProvisionStep[];
+    readonly rollback?: ProvisionRollbackTracker | undefined;
+  },
+): Promise<ConfigureTunnelIngressOutcome> {
+  const daemonHostname = cleanString(input.daemonHostname);
+  const serviceUrl = cleanString(input.serviceUrl);
+  const retireHost = normalizeHostname(input.retireHostname);
+  if (!daemonHostname || !serviceUrl) {
+    input.steps.push({
+      name: 'zero-trust-tunnel-config',
+      status: 'warning',
+      message: 'Tunnel was provisioned without daemonHostname/tunnelServiceUrl; ingress rules were not updated.',
+    });
+    return { updated: false, retiredHostnameConfirmed: false };
+  }
+
+  const validHost = assertValidHostname(daemonHostname, 'daemonHostname');
+  const rule: CloudflareTunnelIngressRule = { hostname: validHost, service: serviceUrl };
+  const catchAll: CloudflareTunnelIngressRule = { service: 'http_status:404' };
+  let ingress: CloudflareTunnelIngressRule[] | undefined = [rule, catchAll];
+  let warpRouting: { readonly enabled: boolean } | undefined;
+  let previousCfg: {
+    readonly ingress: readonly CloudflareTunnelIngressRule[];
+    readonly warpRouting?: { readonly enabled: boolean } | undefined;
+  } | undefined;
+
+  if (!input.created) {
+    try {
+      const currentCfg = await client.getTunnelConfiguration(input.accountId, input.tunnelId);
+      previousCfg = currentCfg;
+      const isCatchAll = (r: CloudflareTunnelIngressRule): boolean => r.hostname === undefined && r.path === undefined;
+      const others = currentCfg.ingress.filter((r) => {
+        if (isCatchAll(r)) return false;
+        const rHost = normalizeHostname(r.hostname);
+        if (rHost === validHost) return false;
+        if (retireHost && retireHost !== validHost && rHost === retireHost) return false;
+        return true;
+      });
+      const existingFallback = currentCfg.ingress.find(isCatchAll) ?? catchAll;
+      ingress = [rule, ...others, existingFallback];
+      warpRouting = currentCfg.warpRouting;
+    } catch {
+      ingress = undefined;
+    }
+  }
+
+  if (!ingress) {
+    input.steps.push({
+      name: 'zero-trust-tunnel-config',
+      status: 'warning',
+      message: `Existing Tunnel ingress rules could not be read; left unchanged to avoid overwriting unrelated hostnames.`,
+    });
+    return { updated: false, retiredHostnameConfirmed: false, ingressBlocked: true };
+  }
+
+  await client.updateTunnelConfiguration(input.accountId, input.tunnelId, {
+    ingress,
+    ...(warpRouting ? { warpRouting } : {}),
+  });
+  if (input.rollback) {
+    input.rollback.updatedTunnelConfigs.push({
+      accountId: input.accountId,
+      tunnelId: input.tunnelId,
+      hostname: validHost,
+      previousIngress:
+        !input.created && previousCfg
+          ? normalizeTunnelIngressForRestore(previousCfg.ingress)
+          : normalizeTunnelIngressForRestore([]),
+      ...(!input.created && previousCfg?.warpRouting ? { previousWarpRouting: previousCfg.warpRouting } : {}),
+    });
+  }
+  const retiredHostnameConfirmed = Boolean(retireHost && retireHost !== validHost);
+  input.steps.push({
+    name: 'zero-trust-tunnel-config',
+    status: 'ok',
+    message: retiredHostnameConfirmed
+      ? `Configured Tunnel ingress for ${validHost} -> ${serviceUrl} and retired previous hostname ${retireHost}.`
+      : `Configured Tunnel ingress for ${validHost} -> ${serviceUrl}.`,
+  });
+  return { updated: true, retiredHostnameConfirmed };
+}
+
+export async function persistTunnelTokenToVault(input: {
+  readonly token: string;
+  readonly created: boolean;
+  readonly tokenRef?: string | undefined;
+  readonly persist: boolean;
+  readonly secretStore?: CloudflareSecretStorePort | undefined;
+  readonly steps: CloudflareProvisionStep[];
+  readonly rollback?: ProvisionRollbackTracker | undefined;
+}): Promise<string | undefined> {
+  const validatedTokenRef = cleanString(input.tokenRef);
+  if (validatedTokenRef) {
+    assertAllowedCloudflareSecretRef(validatedTokenRef, 'tunnelTokenRef');
+  }
+  let tokenRef: string | undefined = validatedTokenRef || undefined;
+
+  if (
+    input.persist
+    && input.secretStore
+    && (input.created || !tokenRef || extractVaultSecretKey(tokenRef) === CLOUDFLARE_TUNNEL_TOKEN_KEY)
+  ) {
+    const prevRaw = await input.secretStore.get(CLOUDFLARE_TUNNEL_TOKEN_KEY);
+    const previousValue = typeof prevRaw === 'string' ? prevRaw : undefined;
+    await input.secretStore.set(CLOUDFLARE_TUNNEL_TOKEN_KEY, input.token, 'daemon-needed');
+    if (input.rollback && !input.rollback.vaultSecretBackups.some((e) => e.key === CLOUDFLARE_TUNNEL_TOKEN_KEY)) {
+      input.rollback.vaultSecretBackups.push({ key: CLOUDFLARE_TUNNEL_TOKEN_KEY, previousValue });
+    }
+    tokenRef = formatVaultSecretRef(CLOUDFLARE_TUNNEL_TOKEN_KEY);
+    input.steps.push({
+      name: 'zero-trust-tunnel-token',
+      status: 'ok',
+      message: 'Stored Tunnel connector token in the encrypted GoodVibes secret vault.',
+    });
+  } else if (tokenRef) {
+    input.steps.push({
+      name: 'zero-trust-tunnel-token',
+      status: 'ok',
+      message: `Tunnel connector uses existing token reference ${tokenRef}.`,
+    });
+  } else {
+    input.steps.push({
+      name: 'zero-trust-tunnel-token',
+      status: 'skipped',
+      message: 'Vault storage skipped (persistConfig is false or no secretStore provided).',
+    });
+  }
+  return tokenRef;
+}
+
 export interface EnsureTunnelOutcome {
   readonly id: string;
   readonly name: string;
   readonly cnameTarget: string;
   readonly created: boolean;
+  readonly ingressUpdated: boolean;
+  readonly ingressBlocked?: boolean | undefined;
+  readonly retiredHostnameConfirmed: boolean;
   readonly serviceUrl?: string | undefined;
   readonly tokenRef?: string | undefined;
   /** Publicly returned token ONLY when `returnGeneratedSecrets` is true. */
@@ -274,8 +604,12 @@ export async function ensureTunnel(
     readonly tunnelName: string;
     readonly tunnelId?: string | undefined;
     readonly daemonHostname?: string | undefined;
+    readonly retireHostname?: string | undefined;
     readonly tunnelServiceUrl?: string | undefined;
+    readonly dnsLookupFn?: DnsLookupFn | undefined;
     readonly tokenRef?: string | undefined;
+    readonly skipIngressConfig?: boolean | undefined;
+    readonly skipVaultTokenWrite?: boolean | undefined;
     readonly persist: boolean;
     readonly returnGeneratedSecrets?: boolean | undefined;
     readonly secretStore?: CloudflareSecretStorePort | undefined;
@@ -288,7 +622,11 @@ export async function ensureTunnel(
   let serviceUrl = '';
   if (rawServiceUrl) {
     try {
-      serviceUrl = assertSafeServiceBaseUrl(rawServiceUrl, 'tunnelServiceUrl');
+      serviceUrl = await assertSafeServiceBaseUrlResolved(
+        rawServiceUrl,
+        'tunnelServiceUrl',
+        input.dnsLookupFn ? { dnsLookupFn: input.dnsLookupFn } : undefined,
+      );
     } catch (err) {
       throw new CloudflareControlPlaneError(
         err instanceof Error ? err.message : String(err),
@@ -303,6 +641,13 @@ export async function ensureTunnel(
 
   if (cleanString(input.tunnelId)) {
     tunnel = await client.getTunnel(input.accountId, cleanString(input.tunnelId));
+    if (tunnel.deletedAt) {
+      throw new CloudflareControlPlaneError(
+        `Configured Zero Trust Tunnel "${tunnel.id}" was deleted (${tunnel.deletedAt}). Clear tunnelId or specify an active tunnel.`,
+        'CLOUDFLARE_TUNNEL_DELETED',
+        410,
+      );
+    }
     input.steps.push({
       name: 'zero-trust-tunnel',
       status: 'ok',
@@ -342,98 +687,72 @@ export async function ensureTunnel(
     );
   }
 
-  // Configure ingress rules while preserving other hostnames on reused tunnels
-  const daemonHostname = cleanString(input.daemonHostname);
-  if (daemonHostname && serviceUrl) {
-    const validHost = assertValidHostname(daemonHostname, 'daemonHostname');
-    const rule: CloudflareTunnelIngressRule = { hostname: validHost, service: serviceUrl };
-    const catchAll: CloudflareTunnelIngressRule = { service: 'http_status:404' };
-    let ingress: CloudflareTunnelIngressRule[] | undefined = [rule, catchAll];
-    let warpRouting: { readonly enabled: boolean } | undefined;
-
-    if (!created) {
-      try {
-        const currentCfg = await client.getTunnelConfiguration(input.accountId, tunnel.id);
-        const isCatchAll = (r: CloudflareTunnelIngressRule): boolean => r.hostname === undefined && r.path === undefined;
-        const others = currentCfg.ingress.filter((r) => !isCatchAll(r) && normalizeHostname(r.hostname) !== validHost);
-        const existingFallback = currentCfg.ingress.find(isCatchAll) ?? catchAll;
-        ingress = [...others, rule, existingFallback];
-        warpRouting = currentCfg.warpRouting;
-      } catch {
-        ingress = undefined;
-      }
-    }
-
-    if (ingress) {
-      await client.updateTunnelConfiguration(input.accountId, tunnel.id, {
-        ingress,
-        ...(warpRouting ? { warpRouting } : {}),
-      });
-      input.steps.push({
-        name: 'zero-trust-tunnel-config',
-        status: 'ok',
-        message: `Configured Tunnel ingress for ${validHost} -> ${serviceUrl}.`,
-      });
-    } else {
-      input.steps.push({
-        name: 'zero-trust-tunnel-config',
-        status: 'warning',
-        message: `Existing Tunnel ingress rules could not be read; left unchanged to avoid overwriting unrelated hostnames.`,
-      });
-    }
-  } else {
-    input.steps.push({
-      name: 'zero-trust-tunnel-config',
-      status: 'warning',
-      message: 'Tunnel was provisioned without daemonHostname/tunnelServiceUrl; ingress rules were not updated.',
+  let ingressOutcome: ConfigureTunnelIngressOutcome = { updated: false, retiredHostnameConfirmed: false };
+  if (!input.skipIngressConfig) {
+    ingressOutcome = await configureTunnelIngress(client, {
+      accountId: input.accountId,
+      tunnelId: tunnel.id,
+      created,
+      daemonHostname: input.daemonHostname,
+      retireHostname: input.retireHostname,
+      serviceUrl: serviceUrl || undefined,
+      steps: input.steps,
+      rollback: input.rollback,
     });
   }
 
   const token = await client.getTunnelToken(input.accountId, tunnel.id);
   input.onSecret?.(token);
-  let tokenRef: string | undefined = cleanString(input.tokenRef) || undefined;
-
-  if (
-    input.persist
-    && input.secretStore
-    && (created || !tokenRef || extractVaultSecretKey(tokenRef) === CLOUDFLARE_TUNNEL_TOKEN_KEY)
-  ) {
-    const prevRaw = await input.secretStore.get(CLOUDFLARE_TUNNEL_TOKEN_KEY);
-    const previousValue = typeof prevRaw === 'string' ? prevRaw : undefined;
-    await input.secretStore.set(CLOUDFLARE_TUNNEL_TOKEN_KEY, token, 'daemon-needed');
-    if (input.rollback && !input.rollback.vaultSecretBackups.some((e) => e.key === CLOUDFLARE_TUNNEL_TOKEN_KEY)) {
-      input.rollback.vaultSecretBackups.push({ key: CLOUDFLARE_TUNNEL_TOKEN_KEY, previousValue });
-    }
-    tokenRef = formatVaultSecretRef(CLOUDFLARE_TUNNEL_TOKEN_KEY);
-    input.steps.push({
-      name: 'zero-trust-tunnel-token',
-      status: 'ok',
-      message: 'Stored Tunnel connector token in the encrypted GoodVibes secret vault.',
-    });
-  } else if (tokenRef) {
-    input.steps.push({
-      name: 'zero-trust-tunnel-token',
-      status: 'ok',
-      message: `Tunnel connector uses existing token reference ${tokenRef}.`,
-    });
-  } else {
-    input.steps.push({
-      name: 'zero-trust-tunnel-token',
-      status: 'skipped',
-      message: 'Vault storage skipped (persistConfig is false or no secretStore provided).',
-    });
+  const validatedTokenRef = cleanString(input.tokenRef);
+  if (validatedTokenRef) {
+    assertAllowedCloudflareSecretRef(validatedTokenRef, 'tunnelTokenRef');
   }
+  const tokenRef = input.skipVaultTokenWrite
+    ? validatedTokenRef || undefined
+    : await persistTunnelTokenToVault({
+        token,
+        created,
+        tokenRef: validatedTokenRef || undefined,
+        persist: input.persist,
+        secretStore: input.secretStore,
+        steps: input.steps,
+        rollback: input.rollback,
+      });
 
   return {
     id: tunnel.id,
     name: tunnel.name || input.tunnelName,
     cnameTarget: `${tunnel.id}.cfargotunnel.com`,
     created,
+    ingressUpdated: ingressOutcome.updated,
+    ...(ingressOutcome.ingressBlocked ? { ingressBlocked: true } : {}),
+    retiredHostnameConfirmed: ingressOutcome.retiredHostnameConfirmed,
     ...(serviceUrl ? { serviceUrl } : {}),
     ...(tokenRef ? { tokenRef } : {}),
     ...(input.returnGeneratedSecrets ? { token } : {}),
     connectorToken: token,
   };
+}
+
+export interface EnsureCnameRecordOutcome extends CloudflareDnsRecord {
+  readonly adopted?: boolean | undefined;
+}
+
+export interface EnsureQueueOutcome extends CloudflareQueueRecord {
+  readonly created: boolean;
+}
+
+export interface EnsureKvNamespaceOutcome extends CloudflareKvNamespaceRecord {
+  readonly created: boolean;
+}
+
+export interface EnsureR2BucketOutcome extends CloudflareR2BucketRecord {
+  readonly created: boolean;
+}
+
+export interface EnsureSecretsStoreOutcome extends CloudflareSecretsStoreRecord {
+  readonly created: boolean;
+  readonly adopted?: boolean | undefined;
 }
 
 export async function ensureCnameRecord(
@@ -446,7 +765,7 @@ export async function ensureCnameRecord(
     readonly stepName?: string | undefined;
     readonly rollback?: ProvisionRollbackTracker | undefined;
   },
-): Promise<CloudflareDnsRecord | null> {
+): Promise<EnsureCnameRecordOutcome | null> {
   const stepName = input.stepName ?? 'dns-cname';
   const hostname = assertValidHostname(input.hostname, 'DNS CNAME hostname');
   const existing = await client.listDnsRecords(input.zoneId, { type: 'CNAME', name: hostname });
@@ -454,13 +773,17 @@ export async function ensureCnameRecord(
 
   if (match?.id) {
     if (normalizeHostname(match.content) === normalizeHostname(input.target) && match.proxied) {
+      const isAdopted = match.comment !== DNS_RECORD_COMMENT;
+      if (input.rollback) {
+        input.rollback.adoptedDnsRecords.push({ zoneId: input.zoneId, recordId: match.id, name: hostname });
+      }
       input.steps.push({
         name: stepName,
         status: 'ok',
         message: `Using existing CNAME ${hostname} -> ${input.target}.`,
         resourceId: match.id,
       });
-      return match;
+      return isAdopted ? { ...match, adopted: true } : match;
     }
     if (match.comment !== DNS_RECORD_COMMENT) {
       input.steps.push({
@@ -479,6 +802,17 @@ export async function ensureCnameRecord(
       ttl: 1,
       comment: DNS_RECORD_COMMENT,
     });
+    if (input.rollback) {
+      input.rollback.updatedDnsRecords.push({
+        zoneId: input.zoneId,
+        recordId: match.id,
+        name: hostname,
+        previousContent: match.content,
+        previousProxied: match.proxied,
+        ...(match.ttl !== undefined ? { previousTtl: match.ttl } : {}),
+        ...(match.comment !== undefined ? { previousComment: match.comment } : {}),
+      });
+    }
     input.steps.push({
       name: stepName,
       status: 'ok',
@@ -509,13 +843,53 @@ export async function ensureCnameRecord(
   return created;
 }
 
+export async function persistAccessServiceTokenToVault(input: {
+  readonly credentials: CloudflareAccessCredentials;
+  readonly serviceTokenRef?: string | undefined;
+  readonly persist: boolean;
+  readonly secretStore?: CloudflareSecretStorePort | undefined;
+  readonly steps: CloudflareProvisionStep[];
+  readonly rollback?: ProvisionRollbackTracker | undefined;
+}): Promise<string | undefined> {
+  const validatedRef = cleanString(input.serviceTokenRef);
+  if (validatedRef) {
+    assertAllowedCloudflareSecretRef(validatedRef, 'accessServiceTokenRef');
+  }
+  let serviceTokenRef: string | undefined = validatedRef || undefined;
+  if (input.persist && input.secretStore) {
+    const prevRaw = await input.secretStore.get(CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY);
+    const previousValue = typeof prevRaw === 'string' ? prevRaw : undefined;
+    await input.secretStore.set(CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY, JSON.stringify(input.credentials), 'daemon-needed');
+    if (input.rollback && !input.rollback.vaultSecretBackups.some((e) => e.key === CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY)) {
+      input.rollback.vaultSecretBackups.push({ key: CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY, previousValue });
+    }
+    serviceTokenRef = formatVaultSecretRef(CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY);
+    input.steps.push({
+      name: 'zero-trust-access-service-token-secret',
+      status: 'ok',
+      message: 'Stored Access service token credentials in the encrypted GoodVibes secret vault.',
+    });
+  } else {
+    input.steps.push({
+      name: 'zero-trust-access-service-token-secret',
+      status: 'skipped',
+      message: 'Access service token credentials were not persisted to vault.',
+    });
+  }
+  return serviceTokenRef;
+}
+
 export interface EnsureAccessOutcome {
   readonly appId?: string | undefined;
+  readonly appCreated: boolean;
   readonly aud?: string | undefined;
   readonly serviceTokenId?: string | undefined;
+  readonly serviceTokenCreated: boolean;
   readonly serviceTokenRef?: string | undefined;
   readonly policyIds: readonly string[];
   readonly credentials?: CloudflareAccessCredentials | undefined;
+  /** Internal generated credentials so the manager can defer vault writes until Access + Ingress + DNS all succeed. Never exposed publicly. */
+  readonly generatedCredentials?: CloudflareAccessCredentials | undefined;
   /** Internal secret captured so manager error/API redaction covers newly minted service token secrets even when `returnGeneratedSecrets` is false. */
   readonly generatedClientSecret?: string | undefined;
 }
@@ -532,6 +906,7 @@ export async function ensureAccess(
     readonly allowedDomains?: readonly string[] | undefined;
     readonly policies?: readonly CloudflareAccessPolicyInput[] | undefined;
     readonly zone?: CloudflareZoneRecord | undefined;
+    readonly skipVaultTokenWrite?: boolean | undefined;
     readonly persist: boolean;
     readonly returnGeneratedSecrets?: boolean | undefined;
     readonly secretStore?: CloudflareSecretStorePort | undefined;
@@ -542,18 +917,161 @@ export async function ensureAccess(
 ): Promise<EnsureAccessOutcome> {
   const accessMgr = new CloudflareAccessManager(client);
 
-  // 1. Ensure service token
+  // 1. Validate secret ref, hostname, zone ownership, policy inputs, and target Access app
+  //    STRICTLY BEFORE creating any remote Access service token or writing vault secrets.
+  const validatedServiceTokenRef = cleanString(input.accessServiceTokenRef);
+  if (validatedServiceTokenRef) {
+    assertAllowedCloudflareSecretRef(validatedServiceTokenRef, 'accessServiceTokenRef');
+  }
+  const daemonHostname = cleanString(input.daemonHostname);
+  if (!daemonHostname) {
+    input.steps.push({
+      name: 'zero-trust-access-app',
+      status: 'warning',
+      message: 'Access application was skipped because daemonHostname is missing.',
+    });
+    return {
+      appCreated: false,
+      serviceTokenCreated: false,
+      ...(validatedServiceTokenRef ? { serviceTokenRef: validatedServiceTokenRef } : {}),
+      policyIds: [],
+    };
+  }
+  if (!input.zone && isPlaceholderHostname(daemonHostname)) {
+    input.steps.push({
+      name: 'zero-trust-access-app',
+      status: 'warning',
+      message: `Access application skipped because ${daemonHostname} is a placeholder hostname.`,
+    });
+    return {
+      appCreated: false,
+      serviceTokenCreated: false,
+      ...(validatedServiceTokenRef ? { serviceTokenRef: validatedServiceTokenRef } : {}),
+      policyIds: [],
+    };
+  }
+  if (input.zone && !hostnameBelongsToZone(daemonHostname, input.zone.name)) {
+    input.steps.push({
+      name: 'zero-trust-access-app',
+      status: 'warning',
+      message: `Access application skipped because ${daemonHostname} does not belong to zone ${input.zone.name}.`,
+    });
+    return {
+      appCreated: false,
+      serviceTokenCreated: false,
+      ...(validatedServiceTokenRef ? { serviceTokenRef: validatedServiceTokenRef } : {}),
+      policyIds: [],
+    };
+  }
+
+  const normalizedDomain = assertValidHostname(daemonHostname, 'Access application domain');
+
+  // Pre-validate operator & custom policies before any remote mutation
+  const identityRules = [
+    ...(input.allowedEmails ?? []).map((email) => ({ email: { email } })),
+    ...(input.allowedDomains ?? []).map((domain) => ({ email_domain: { domain } })),
+  ];
+  const prevalidatedExtraPolicies: CloudflareAccessPolicyInput[] = [];
+  if (identityRules.length > 0) {
+    prevalidatedExtraPolicies.push(
+      validateAccessPolicyInput({
+        name: 'GoodVibes Authorized Operators',
+        decision: 'allow',
+        precedence: 2,
+        include: identityRules,
+      }),
+    );
+  }
+  const reservedGoodVibesPolicyNames = new Set([
+    'goodvibes service token',
+    'goodvibes authorized operators',
+  ]);
+  const seenExtraPolicyNames = new Set<string>(
+    prevalidatedExtraPolicies.map((p) => p.name.trim().toLowerCase()),
+  );
+  for (const extra of input.policies ?? []) {
+    const validatedExtra = validateAccessPolicyInput(extra);
+    const normalizedPolicyName = validatedExtra.name.trim().toLowerCase();
+    if (reservedGoodVibesPolicyNames.has(normalizedPolicyName)) {
+      throw new CloudflareControlPlaneError(
+        `Custom Cloudflare Access policy name "${validatedExtra.name}" conflicts with a reserved GoodVibes-managed policy name.`,
+        'CLOUDFLARE_RESERVED_ACCESS_POLICY_NAME',
+        400,
+      );
+    }
+    if (seenExtraPolicyNames.has(normalizedPolicyName)) {
+      throw new CloudflareControlPlaneError(
+        `Duplicate Cloudflare Access policy name "${validatedExtra.name}" is not allowed.`,
+        'CLOUDFLARE_DUPLICATE_ACCESS_POLICY',
+        400,
+      );
+    }
+    seenExtraPolicyNames.add(normalizedPolicyName);
+    prevalidatedExtraPolicies.push(validatedExtra);
+  }
+
+  // Pre-check target Access app BEFORE creating any remote service token
+  const explicitAppId = cleanString(input.accessAppId);
+  let prefetchedApp: CloudflareAccessAppRecord | null = null;
+  if (explicitAppId) {
+    const existingApp = await client.getAccessApplication(input.accountId, explicitAppId);
+    if (existingApp.name !== ACCESS_APP_NAME) {
+      input.steps.push({
+        name: 'zero-trust-access-app',
+        status: 'warning',
+        message: `Access application "${existingApp.name || 'unnamed'}" (${existingApp.id}) was not created by GoodVibes, so it was left unchanged.`,
+        resourceId: existingApp.id,
+      });
+      return {
+        appCreated: false,
+        serviceTokenCreated: false,
+        ...(validatedServiceTokenRef ? { serviceTokenRef: validatedServiceTokenRef } : {}),
+        policyIds: [],
+      };
+    }
+    const existingDomain = normalizeHostname(existingApp.domain);
+    if (!existingDomain || existingDomain !== normalizedDomain) {
+      throw new CloudflareControlPlaneError(
+        `Refusing to mutate Cloudflare Access application "${existingApp.id}" in place because its current domain "${existingApp.domain || 'unknown'}" does not match target domain "${normalizedDomain}".`,
+        'CLOUDFLARE_ACCESS_APP_DOMAIN_MISMATCH',
+        409,
+      );
+    }
+    prefetchedApp = existingApp;
+  } else {
+    const existingApps = await client.listAccessApplications(input.accountId, { domain: normalizedDomain });
+    const match = existingApps.find((a) => normalizeHostname(a.domain) === normalizedDomain);
+    if (match && match.name !== ACCESS_APP_NAME) {
+      input.steps.push({
+        name: 'zero-trust-access-app',
+        status: 'warning',
+        message: `An Access application named "${match.name || 'unnamed'}" already protects ${daemonHostname} and was not created by GoodVibes, so it was left unchanged.`,
+        resourceId: match.id,
+      });
+      return {
+        appCreated: false,
+        serviceTokenCreated: false,
+        ...(validatedServiceTokenRef ? { serviceTokenRef: validatedServiceTokenRef } : {}),
+        policyIds: [],
+      };
+    }
+    prefetchedApp = match ?? null;
+  }
+
+  // 2. Ensure service token (only after hostname, policies, and target Access app checks succeeded)
   let serviceToken = cleanString(input.accessServiceTokenId)
     ? { id: cleanString(input.accessServiceTokenId), name: ACCESS_SERVICE_TOKEN_NAME }
     : (await client.listAccessServiceTokens(input.accountId)).find((st) => st.name === ACCESS_SERVICE_TOKEN_NAME);
 
   let credentials: CloudflareAccessCredentials | undefined;
+  let serviceTokenCreated = false;
   if (!serviceToken) {
     const createdSt = await client.createAccessServiceToken(input.accountId, {
       name: ACCESS_SERVICE_TOKEN_NAME,
       duration: '8760h',
     });
     serviceToken = createdSt;
+    serviceTokenCreated = true;
     if (input.rollback && createdSt.id) {
       input.rollback.createdAccessServiceToken = { accountId: input.accountId, tokenId: createdSt.id };
     }
@@ -578,73 +1096,36 @@ export async function ensureAccess(
     });
   }
 
-  let serviceTokenRef: string | undefined = cleanString(input.accessServiceTokenRef) || undefined;
-  if (credentials && input.persist && input.secretStore) {
-    const prevRaw = await input.secretStore.get(CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY);
-    const previousValue = typeof prevRaw === 'string' ? prevRaw : undefined;
-    await input.secretStore.set(CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY, JSON.stringify(credentials), 'daemon-needed');
-    if (input.rollback && !input.rollback.vaultSecretBackups.some((e) => e.key === CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY)) {
-      input.rollback.vaultSecretBackups.push({ key: CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY, previousValue });
-    }
-    serviceTokenRef = formatVaultSecretRef(CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY);
-    input.steps.push({
-      name: 'zero-trust-access-service-token-secret',
-      status: 'ok',
-      message: 'Stored Access service token credentials in the encrypted GoodVibes secret vault.',
-    });
-  } else if (credentials) {
-    input.steps.push({
-      name: 'zero-trust-access-service-token-secret',
-      status: 'skipped',
-      message: 'Access service token credentials were not persisted to vault.',
-    });
-  }
-
-  const daemonHostname = cleanString(input.daemonHostname);
-  if (!daemonHostname || !serviceToken.id) {
+  if (!serviceToken.id) {
     input.steps.push({
       name: 'zero-trust-access-app',
       status: 'warning',
-      message: 'Access application was skipped because daemonHostname or service token id is missing.',
+      message: 'Access application was skipped because service token id is missing.',
     });
     return {
-      serviceTokenId: serviceToken.id,
-      ...(serviceTokenRef ? { serviceTokenRef } : {}),
+      appCreated: false,
+      serviceTokenCreated,
+      ...(validatedServiceTokenRef ? { serviceTokenRef: validatedServiceTokenRef } : {}),
       policyIds: [],
       ...(input.returnGeneratedSecrets && credentials ? { credentials } : {}),
-      ...(credentials?.clientSecret ? { generatedClientSecret: credentials.clientSecret } : {}),
-    };
-  }
-  if (!input.zone && isPlaceholderHostname(daemonHostname)) {
-    input.steps.push({
-      name: 'zero-trust-access-app',
-      status: 'warning',
-      message: `Access application skipped because ${daemonHostname} is a placeholder hostname.`,
-    });
-    return {
-      serviceTokenId: serviceToken.id,
-      ...(serviceTokenRef ? { serviceTokenRef } : {}),
-      policyIds: [],
-      ...(input.returnGeneratedSecrets && credentials ? { credentials } : {}),
-      ...(credentials?.clientSecret ? { generatedClientSecret: credentials.clientSecret } : {}),
-    };
-  }
-  if (input.zone && !hostnameBelongsToZone(daemonHostname, input.zone.name)) {
-    input.steps.push({
-      name: 'zero-trust-access-app',
-      status: 'warning',
-      message: `Access application skipped because ${daemonHostname} does not belong to zone ${input.zone.name}.`,
-    });
-    return {
-      serviceTokenId: serviceToken.id,
-      ...(serviceTokenRef ? { serviceTokenRef } : {}),
-      policyIds: [],
-      ...(input.returnGeneratedSecrets && credentials ? { credentials } : {}),
+      ...(credentials ? { generatedCredentials: credentials } : {}),
       ...(credentials?.clientSecret ? { generatedClientSecret: credentials.clientSecret } : {}),
     };
   }
 
-  // 2. Build desired policies (service token non_identity + optional email/domain allow policies)
+  let serviceTokenRef: string | undefined = validatedServiceTokenRef || undefined;
+  if (credentials && !input.skipVaultTokenWrite) {
+    serviceTokenRef = await persistAccessServiceTokenToVault({
+      credentials,
+      serviceTokenRef,
+      persist: input.persist,
+      secretStore: input.secretStore,
+      steps: input.steps,
+      rollback: input.rollback,
+    });
+  }
+
+  // 3. Build desired policies (service token non_identity + prevalidated operator/custom policies)
   const desiredPolicies: CloudflareAccessPolicyInput[] = [
     validateAccessPolicyInput({
       name: 'GoodVibes Service Token',
@@ -652,32 +1133,16 @@ export async function ensureAccess(
       precedence: 1,
       include: [{ service_token: { token_id: serviceToken.id } }],
     }),
+    ...prevalidatedExtraPolicies,
   ];
 
-  const identityRules = [
-    ...(input.allowedEmails ?? []).map((email) => ({ email: { email } })),
-    ...(input.allowedDomains ?? []).map((domain) => ({ email_domain: { domain } })),
-  ];
-  if (identityRules.length > 0) {
-    desiredPolicies.push(
-      validateAccessPolicyInput({
-        name: 'GoodVibes Authorized Operators',
-        decision: 'allow',
-        precedence: 2,
-        include: identityRules,
-      }),
-    );
-  }
-  for (const extra of input.policies ?? []) {
-    desiredPolicies.push(validateAccessPolicyInput(extra));
-  }
-
-  // 3. Ensure Access App & Policies (never overwrite foreign apps!)
+  // 4. Ensure Access App & Policies (never overwrite foreign apps or cross-domain apps!)
   const ensured = await accessMgr.ensureManagedApp(input.accountId, {
     domain: daemonHostname,
-    appId: cleanString(input.accessAppId) || undefined,
+    appId: explicitAppId || undefined,
     appName: ACCESS_APP_NAME,
     policies: desiredPolicies,
+    prefetchedApp,
   });
 
   if (ensured.skippedForeignApp) {
@@ -688,16 +1153,30 @@ export async function ensureAccess(
       resourceId: ensured.skippedForeignApp.id,
     });
     return {
+      appCreated: false,
       serviceTokenId: serviceToken.id,
+      serviceTokenCreated,
       ...(serviceTokenRef ? { serviceTokenRef } : {}),
       policyIds: [],
       ...(input.returnGeneratedSecrets && credentials ? { credentials } : {}),
+      ...(credentials ? { generatedCredentials: credentials } : {}),
       ...(credentials?.clientSecret ? { generatedClientSecret: credentials.clientSecret } : {}),
     };
   }
 
   if (ensured.app && ensured.created && input.rollback) {
-    input.rollback.createdAccessApp = { accountId: input.accountId, appId: ensured.app.id };
+    input.rollback.createdAccessApp = {
+      accountId: input.accountId,
+      appId: ensured.app.id,
+      hostname: daemonHostname,
+    };
+  } else if (ensured.app && !ensured.created && ensured.previousApp && ensured.previousPolicies && input.rollback) {
+    input.rollback.updatedAccessApps.push({
+      accountId: input.accountId,
+      appId: ensured.app.id,
+      previousApp: ensured.previousApp,
+      previousPolicies: ensured.previousPolicies,
+    });
   }
 
   input.steps.push({
@@ -711,11 +1190,14 @@ export async function ensureAccess(
 
   return {
     ...(ensured.app?.id ? { appId: ensured.app.id } : {}),
+    appCreated: Boolean(ensured.created),
     ...(ensured.app?.aud ? { aud: ensured.app.aud } : {}),
     serviceTokenId: serviceToken.id,
+    serviceTokenCreated,
     ...(serviceTokenRef ? { serviceTokenRef } : {}),
     policyIds: ensured.policies.map((p) => p.id),
     ...(input.returnGeneratedSecrets && credentials ? { credentials } : {}),
+    ...(credentials ? { generatedCredentials: credentials } : {}),
     ...(credentials?.clientSecret ? { generatedClientSecret: credentials.clientSecret } : {}),
   };
 }
@@ -729,7 +1211,7 @@ export async function ensureQueue(
     readonly steps: CloudflareProvisionStep[];
     readonly rollback?: ProvisionRollbackTracker | undefined;
   },
-): Promise<CloudflareQueueRecord> {
+): Promise<EnsureQueueOutcome> {
   const existing = (await client.listQueues(input.accountId)).find((q) => q.queueName === input.queueName);
   if (existing && existing.queueId) {
     input.steps.push({
@@ -738,7 +1220,7 @@ export async function ensureQueue(
       message: `Using existing Cloudflare Queue ${input.queueName}.`,
       resourceId: existing.queueId,
     });
-    return existing;
+    return { ...existing, created: false };
   }
 
   try {
@@ -763,7 +1245,7 @@ export async function ensureQueue(
       message: `Created Cloudflare Queue ${input.queueName}.`,
       resourceId: created.queueId,
     });
-    return created;
+    return { ...created, created: true };
   } catch (err) {
     const recovered = (await client.listQueues(input.accountId).catch(() => [])).find(
       (q) => q.queueName === input.queueName && q.queueId,
@@ -775,7 +1257,7 @@ export async function ensureQueue(
         message: `Using existing Cloudflare Queue ${input.queueName} after create retry.`,
         resourceId: recovered.queueId,
       });
-      return recovered;
+      return { ...recovered, created: false };
     }
     throw err;
   }
@@ -790,7 +1272,7 @@ export async function ensureKvNamespace(
     readonly steps: CloudflareProvisionStep[];
     readonly rollback?: ProvisionRollbackTracker | undefined;
   },
-): Promise<CloudflareKvNamespaceRecord> {
+): Promise<EnsureKvNamespaceOutcome> {
   const configuredId = cleanString(input.configuredNamespaceId);
   const list = await client.listKvNamespaces(input.accountId);
   const existing = list.find(
@@ -803,7 +1285,7 @@ export async function ensureKvNamespace(
       message: `Using existing KV namespace ${existing.title || input.namespaceName}.`,
       resourceId: existing.id,
     });
-    return existing;
+    return { ...existing, created: false };
   }
 
   if (configuredId) {
@@ -813,7 +1295,7 @@ export async function ensureKvNamespace(
       message: `Using configured KV namespace id ${configuredId}; it was not visible during account discovery.`,
       resourceId: configuredId,
     });
-    return { id: configuredId, title: input.namespaceName };
+    return { id: configuredId, title: input.namespaceName, created: false };
   }
 
   try {
@@ -838,7 +1320,7 @@ export async function ensureKvNamespace(
       message: `Created KV namespace ${input.namespaceName}.`,
       resourceId: created.id,
     });
-    return created;
+    return { ...created, created: true };
   } catch (err) {
     const recovered = (await client.listKvNamespaces(input.accountId).catch(() => [])).find(
       (ns) => (ns.title === input.namespaceName || (configuredId.length > 0 && ns.id === configuredId)) && ns.id,
@@ -850,7 +1332,7 @@ export async function ensureKvNamespace(
         message: `Using existing KV namespace ${recovered.title || input.namespaceName} after create retry.`,
         resourceId: recovered.id,
       });
-      return recovered;
+      return { ...recovered, created: false };
     }
     throw err;
   }
@@ -864,7 +1346,7 @@ export async function ensureR2Bucket(
     readonly steps: CloudflareProvisionStep[];
     readonly rollback?: ProvisionRollbackTracker | undefined;
   },
-): Promise<CloudflareR2BucketRecord> {
+): Promise<EnsureR2BucketOutcome> {
   const existing = (await client.listR2Buckets(input.accountId)).find((b) => b.name === input.bucketName);
   if (existing && existing.name) {
     input.steps.push({
@@ -873,7 +1355,7 @@ export async function ensureR2Bucket(
       message: `Using existing R2 bucket ${existing.name}.`,
       resourceId: existing.name,
     });
-    return existing;
+    return { ...existing, created: false };
   }
 
   try {
@@ -888,7 +1370,7 @@ export async function ensureR2Bucket(
       message: `Created R2 bucket ${name}.`,
       resourceId: name,
     });
-    return { ...created, name };
+    return { ...created, name, created: true };
   } catch (err) {
     const recovered = (await client.listR2Buckets(input.accountId).catch(() => [])).find(
       (b) => b.name === input.bucketName,
@@ -900,7 +1382,7 @@ export async function ensureR2Bucket(
         message: `Using existing R2 bucket ${recovered.name} after create retry.`,
         resourceId: recovered.name,
       });
-      return recovered;
+      return { ...recovered, created: false };
     }
     throw err;
   }
@@ -915,7 +1397,7 @@ export async function ensureSecretsStore(
     readonly steps: CloudflareProvisionStep[];
     readonly rollback?: ProvisionRollbackTracker | undefined;
   },
-): Promise<CloudflareSecretsStoreRecord> {
+): Promise<EnsureSecretsStoreOutcome> {
   const configuredId = cleanString(input.configuredStoreId);
   const existing = (await client.listSecretsStores(input.accountId)).find(
     (s) => s.name === input.storeName || (configuredId.length > 0 && s.id === configuredId),
@@ -927,7 +1409,7 @@ export async function ensureSecretsStore(
       message: `Using existing Cloudflare Secrets Store ${existing.name || input.storeName}.`,
       resourceId: existing.id,
     });
-    return existing;
+    return { ...existing, created: false, adopted: true };
   }
 
   if (configuredId) {
@@ -937,7 +1419,7 @@ export async function ensureSecretsStore(
       message: `Using configured Cloudflare Secrets Store id ${configuredId}; it was not visible during account discovery.`,
       resourceId: configuredId,
     });
-    return { id: configuredId, name: input.storeName };
+    return { id: configuredId, name: input.storeName, created: false, adopted: true };
   }
 
   try {
@@ -962,7 +1444,7 @@ export async function ensureSecretsStore(
       message: `Created Cloudflare Secrets Store ${created.name}.`,
       resourceId: created.id,
     });
-    return created;
+    return { ...created, created: true };
   } catch (err) {
     const stores = await client.listSecretsStores(input.accountId).catch(() => []);
     const exact = stores.find(
@@ -974,13 +1456,14 @@ export async function ensureSecretsStore(
         : undefined;
     const recovered = exact ?? maxExceeded;
     if (recovered && recovered.id) {
+      const nameMismatch = !exact || recovered.name !== input.storeName;
       input.steps.push({
         name: 'secrets-store',
-        status: recovered.name === input.storeName ? 'ok' : 'warning',
+        status: nameMismatch ? 'warning' : 'ok',
         message: `Using existing Cloudflare Secrets Store ${recovered.name} after create retry.`,
         resourceId: recovered.id,
       });
-      return recovered;
+      return { ...recovered, created: false, adopted: true };
     }
     throw err;
   }

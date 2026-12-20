@@ -1,5 +1,71 @@
 import { describe, expect, test } from 'bun:test';
-import { OnePasswordService, validateOpSecretRef } from './index.ts';
+import type { ModuleContext, RpcMethodRegistration } from '@goodvibes/contracts';
+import {
+  createOnePasswordModule,
+  OnePasswordService,
+  validateOpSecretRef,
+  type OnePasswordSecretRefRegistry,
+} from './index.ts';
+
+function createStubModuleContext(): {
+  readonly ctx: ModuleContext;
+  readonly rpcs: Map<string, RpcMethodRegistration>;
+} {
+  const rpcs = new Map<string, RpcMethodRegistration>();
+  const ctx: ModuleContext = {
+    registerRpc(reg) {
+      rpcs.set(reg.method, reg as RpcMethodRegistration);
+    },
+    publishEvent(event, sessionId) {
+      return {
+        seq: 1,
+        eventId: 'evt-test-1',
+        ts: Date.now(),
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        event,
+      };
+    },
+  };
+  return { ctx, rpcs };
+}
+
+class StubSecretsStoreRegistry implements OnePasswordSecretRefRegistry {
+  private readonly resolvers = new Map<
+    string,
+    (ref: string) => Promise<string | undefined> | string | undefined
+  >();
+
+  registerExternalRefResolver(
+    scheme: string,
+    resolver: (ref: string) => Promise<string | undefined> | string | undefined,
+  ): void {
+    this.resolvers.set(scheme.toLowerCase(), resolver);
+  }
+
+  unregisterExternalRefResolver(
+    scheme: string,
+    resolver?: (ref: string) => Promise<string | undefined> | string | undefined,
+  ): boolean {
+    const key = scheme.toLowerCase();
+    const existing = this.resolvers.get(key);
+    if (!existing) return false;
+    if (resolver !== undefined && existing !== resolver) return false;
+    return this.resolvers.delete(key);
+  }
+
+  async resolveRefAsync(ref: string): Promise<string | undefined> {
+    const idx = ref.indexOf('://');
+    if (idx <= 0) return undefined;
+    const scheme = ref.slice(0, idx).toLowerCase();
+    const resolver = this.resolvers.get(scheme);
+    if (!resolver) return undefined;
+    return await resolver(ref);
+  }
+
+  hasScheme(scheme: string): boolean {
+    return this.resolvers.has(scheme.toLowerCase());
+  }
+}
 
 describe('secrets-1password', () => {
   test('validates op:// refs strictly, lists metadata, and verifies refs without leaking plaintext', async () => {
@@ -26,5 +92,60 @@ describe('secrets-1password', () => {
     expect(verified.present).toBe(true);
     expect(verified.length).toBe(secretValue.length);
     expect(JSON.stringify(verified)).not.toContain(secretValue);
+  });
+
+  test('wires op:// external reference resolver into secretsStore on setup() and unregisters cleanly on dispose()', async () => {
+    const dbSecret = ['op', 'resolved', 'db', 'pass', '31337'].join('_');
+    const runnerCalls: Array<readonly string[]> = [];
+    const svc = new OnePasswordService(async (args) => {
+      runnerCalls.push(args);
+      if (args[0] === 'read' && args[3] === 'op://Ops/Prod DB/password') {
+        return { exitCode: 0, stdout: dbSecret, stderr: '' };
+      }
+      return { exitCode: 1, stdout: '', stderr: 'item not found' };
+    });
+
+    const secretsStore = new StubSecretsStoreRegistry();
+    const mod = createOnePasswordModule(svc, { secretsStore });
+    const { ctx, rpcs } = createStubModuleContext();
+
+    // Before setup(), op:// is not registered
+    expect(secretsStore.hasScheme('op')).toBe(false);
+    expect(await secretsStore.resolveRefAsync('op://Ops/Prod DB/password')).toBeUndefined();
+
+    // setup() registers RPCs and the 'op' scheme resolver
+    await mod.setup(ctx);
+    expect(rpcs.has('onepassword.listItems')).toBe(true);
+    expect(rpcs.has('onepassword.verifyRef')).toBe(true);
+    expect(secretsStore.hasScheme('op')).toBe(true);
+
+    // Resolving op:// delegates to OnePasswordService.readSecret()
+    expect(await secretsStore.resolveRefAsync('op://Ops/Prod DB/password')).toBe(dbSecret);
+    expect(runnerCalls[0]).toEqual(['read', '--no-newline', '--', 'op://Ops/Prod DB/password']);
+
+    // Malformed / traversal op:// refs are rejected cleanly
+    await expect(secretsStore.resolveRefAsync('op://Ops/../password')).rejects.toThrow('Invalid segment');
+
+    // dispose() cleanly unregisters the 'op' resolver
+    await mod.dispose?.();
+    expect(secretsStore.hasScheme('op')).toBe(false);
+    expect(await secretsStore.resolveRefAsync('op://Ops/Prod DB/password')).toBeUndefined();
+
+    // If a newer module instance registers a replacement 'op' resolver, disposing an older instance does NOT clobber it
+    const replacementMod = createOnePasswordModule(svc, { secretsStore });
+    await replacementMod.setup(createStubModuleContext().ctx);
+    expect(secretsStore.hasScheme('op')).toBe(true);
+    await mod.dispose?.();
+    expect(secretsStore.hasScheme('op')).toBe(true);
+    expect(await secretsStore.resolveRefAsync('op://Ops/Prod DB/password')).toBe(dbSecret);
+
+    // Disposing the active replacement module removes it cleanly
+    await replacementMod.dispose?.();
+    expect(secretsStore.hasScheme('op')).toBe(false);
+
+    // Calling createOnePasswordModule without options remains backward-compatible
+    const standalone = createOnePasswordModule(svc);
+    await standalone.setup(createStubModuleContext().ctx);
+    await standalone.dispose?.();
   });
 });

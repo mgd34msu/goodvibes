@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactLocalText, StreamingSecretScrubber } from '@goodvibes/redaction';
 
 /**
  * Streaming spoken-turn pipeline lifted from v3 `platform/voice/spoken-turn/`:
@@ -76,8 +76,8 @@ export function stripMarkdownForSpeech(raw: string): string {
   return raw
     .replace(/```[\s\S]*?```/g, ' (code omitted) ')
     .replace(/`([^`]+)`/g, '$1')
-    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/!\[([^\[\]\r\n]*)\]\([^()\r\n]+\)/g, '$1')
+    .replace(/\[([^\[\]\r\n]+)\]\([^()\r\n]+\)/g, '$1')
     .replace(/^#{1,6}\s+/gm, '')
     .replace(/^>\s+/gm, '')
     .replace(/^[-*+]\s+/gm, '')
@@ -89,27 +89,36 @@ export function stripMarkdownForSpeech(raw: string): string {
 
 export class TtsTextChunker {
   private readonly fenceFilter = new StreamingCodeFenceFilter();
+  private readonly scrubber: StreamingSecretScrubber;
   private buffer = '';
 
-  constructor(private readonly extraSecrets?: () => readonly string[]) {}
+  constructor(private readonly extraSecrets?: () => readonly string[]) {
+    this.scrubber = new StreamingSecretScrubber({
+      ...(extraSecrets ? { getSecretValues: extraSecrets } : {}),
+    });
+  }
 
   push(delta: string): string[] {
     const filtered = this.fenceFilter.push(delta);
     if (!filtered) return [];
-    this.buffer += filtered;
+    const safe = this.scrubber.push(filtered);
+    if (!safe) return [];
+    this.buffer += safe;
     return this.extractChunks(false);
   }
 
   flush(): string[] {
-    this.buffer += this.fenceFilter.flush();
+    const tail = this.fenceFilter.flush();
+    const safeTail = tail ? this.scrubber.push(tail) : '';
+    const flushed = this.scrubber.flush();
+    this.buffer += safeTail + flushed;
     return this.extractChunks(true);
   }
 
   private extractChunks(final: boolean): string[] {
     const chunks: string[] = [];
-    // Redact the complete accumulated buffer BEFORE cutting chunks so split credentials
-    // (built-in patterns or extraSecrets) can never leak in plaintext halves.
-    this.buffer = redactLocalText(this.buffer, this.extraSecrets?.());
+    // `this.buffer` receives only already-scrubbed safe prefixes from `StreamingSecretScrubber`,
+    // never mutating incomplete secrets or PEM blocks in place across chunk boundaries.
     const sentenceRe = final ? /[.!?](?:\s+|$)/ : /[.!?]\s+/;
     while (true) {
       const match = sentenceRe.exec(this.buffer);
@@ -127,8 +136,7 @@ export class TtsTextChunker {
         if (cut > 40) {
           idx = cut;
         } else {
-          // A long non-whitespace token (e.g., an in-flight API key or JWT) may be
-          // straddling index 200; wait until whitespace arrives or the safety cap is hit.
+          // A long non-whitespace token may be straddling index 200; wait until whitespace arrives or the safety cap is hit.
           const nextWs = nextWhitespaceIndex(this.buffer, 200);
           if (nextWs !== -1 && nextWs <= 512) {
             idx = nextWs;
@@ -153,8 +161,8 @@ export class TtsTextChunker {
     return chunks;
   }
 
-  private prepareForSpeech(alreadyRedacted: string): string {
-    return stripMarkdownForSpeech(alreadyRedacted);
+  private prepareForSpeech(alreadyScrubbed: string): string {
+    return redactLocalText(stripMarkdownForSpeech(alreadyScrubbed), this.extraSecrets?.());
   }
 }
 
@@ -187,39 +195,117 @@ export interface StreamingVoiceSession {
   readonly chunks: readonly SpokenAudioChunk[];
 }
 
-export type ChunkSynthesizerFn = (text: string, voice?: string) => Promise<{ readonly mimeType: string; readonly audioBase64: string }>;
+export type ChunkSynthesizerFn = (
+  text: string,
+  voice?: string,
+  provider?: string,
+  signal?: AbortSignal,
+) => Promise<{ readonly mimeType: string; readonly audioBase64: string }>;
 
 export const MAX_SPOKEN_DELTA_CHARS = 8_192;
 export const MAX_SPOKEN_SESSION_CHARS = 65_536;
 export const MAX_SPOKEN_SESSION_CHUNKS = 64;
 export const MAX_SPOKEN_SESSION_AUDIO_BYTES = 16 * 1024 * 1024;
+export const MAX_SPOKEN_TOTAL_AUDIO_BYTES = 64 * 1024 * 1024;
+export const SPOKEN_SESSION_IDLE_TTL_MS = 5 * 60_000;
+
+interface InternalSpokenSession {
+  readonly id: string;
+  readonly voice?: string | undefined;
+  readonly provider?: string | undefined;
+  readonly chunker: TtsTextChunker;
+  readonly chunks: SpokenAudioChunk[];
+  readonly pending: Array<Promise<void>>;
+  readonly abortController: AbortController;
+  opQueue: Promise<void>;
+  interrupted: boolean;
+  finishRequested: boolean;
+  finishing: boolean;
+  nextIndex: number;
+  totalChars: number;
+  bufferedAudioBytes: number;
+  lastActivityAt: number;
+  bufferError?: Error | undefined;
+}
 
 export class StreamingVoiceSessionManager {
-  private readonly sessions = new Map<string, {
-    readonly id: string;
-    readonly voice?: string | undefined;
-    readonly chunker: TtsTextChunker;
-    readonly chunks: SpokenAudioChunk[];
-    readonly pending: Array<Promise<void>>;
-    interrupted: boolean;
-    finishing: boolean;
-    nextIndex: number;
-    totalChars: number;
-    bufferedAudioBytes: number;
-    bufferError?: Error | undefined;
-  }>();
+  private readonly sessions = new Map<string, InternalSpokenSession>();
+  private totalBufferedAudioBytes = 0;
+
+  private releaseSessionChunks(s: InternalSpokenSession): void {
+    if (s.bufferedAudioBytes > 0) {
+      this.totalBufferedAudioBytes = Math.max(0, this.totalBufferedAudioBytes - s.bufferedAudioBytes);
+      s.bufferedAudioBytes = 0;
+    }
+    if (s.chunks.length > 0) {
+      s.chunks.length = 0;
+    }
+  }
+
+  private abortSession(s: InternalSpokenSession, reason: string): void {
+    s.interrupted = true;
+    this.releaseSessionChunks(s);
+    try {
+      if (!s.abortController.signal.aborted) {
+        s.abortController.abort(new Error(reason));
+      }
+    } catch { /* ignore */ }
+  }
+
+  private idleTtlMs(): number {
+    const configured = this.hooks?.idleTtlMs;
+    return typeof configured === 'number' && Number.isFinite(configured) && configured > 0
+      ? configured
+      : SPOKEN_SESSION_IDLE_TTL_MS;
+  }
+
+  /** Evict idle/abandoned spoken sessions past the idle TTL and release their buffered audio. */
+  pruneIdleSessions(nowMs = Date.now()): number {
+    const ttlMs = this.idleTtlMs();
+    let evicted = 0;
+    for (const [id, s] of this.sessions.entries()) {
+      if (s.finishing) continue;
+      if (nowMs - s.lastActivityAt > ttlMs) {
+        this.abortSession(s, 'Voice session expired due to inactivity');
+        this.sessions.delete(id);
+        evicted += 1;
+      }
+    }
+    return evicted;
+  }
 
   constructor(
     private readonly synthesizeChunk: ChunkSynthesizerFn,
     private readonly extraSecrets?: () => readonly string[],
+    private readonly hooks?: {
+      readonly assertActive?: (() => void) | undefined;
+      readonly validateProvider?: ((provider: string | undefined) => string | undefined) | undefined;
+      readonly idleTtlMs?: number | undefined;
+      readonly nowFn?: (() => number) | undefined;
+    },
   ) {}
 
-  start(voice?: string): string {
+  private nowMs(): number {
+    return this.hooks?.nowFn ? this.hooks.nowFn() : Date.now();
+  }
+
+  start(
+    voiceOrOptions?: string | { readonly voice?: string | undefined; readonly provider?: string | undefined },
+    providerArg?: string,
+  ): string {
+    this.hooks?.assertActive?.();
+    const now = this.nowMs();
+    this.pruneIdleSessions(now);
+    const voice = typeof voiceOrOptions === 'string' ? voiceOrOptions : voiceOrOptions?.voice;
+    const rawProvider = typeof voiceOrOptions === 'string'
+      ? providerArg
+      : (voiceOrOptions?.provider ?? providerArg);
+    const provider = this.hooks?.validateProvider ? this.hooks.validateProvider(rawProvider) : rawProvider;
     if (this.sessions.size >= 64) {
       const oldest = this.sessions.keys().next().value;
       if (oldest !== undefined) {
         const prev = this.sessions.get(oldest);
-        if (prev) prev.interrupted = true;
+        if (prev) this.abortSession(prev, 'Voice session evicted');
         this.sessions.delete(oldest);
       }
     }
@@ -227,122 +313,161 @@ export class StreamingVoiceSessionManager {
     this.sessions.set(id, {
       id,
       ...(voice ? { voice } : {}),
+      ...(provider ? { provider } : {}),
       chunker: new TtsTextChunker(this.extraSecrets),
       chunks: [],
       pending: [],
+      abortController: new AbortController(),
+      opQueue: Promise.resolve(),
       interrupted: false,
+      finishRequested: false,
       finishing: false,
       nextIndex: 0,
       totalChars: 0,
       bufferedAudioBytes: 0,
+      lastActivityAt: now,
     });
     return id;
   }
 
+  private bufferChunkOrFail(s: InternalSpokenSession, idx: number, text: string, res: { readonly mimeType: string; readonly audioBase64: string }): void {
+    if (s.interrupted || s.bufferError) return;
+    const chunkBytes = Buffer.byteLength(res.audioBase64, 'utf8');
+    if (s.bufferedAudioBytes + chunkBytes > MAX_SPOKEN_SESSION_AUDIO_BYTES) {
+      const err = new Error(
+        `Voice session "${s.id}" exceeded maximum buffered audio size (${MAX_SPOKEN_SESSION_AUDIO_BYTES} bytes).`,
+      );
+      s.bufferError = err;
+      this.abortSession(s, err.message);
+      return;
+    }
+    if (this.totalBufferedAudioBytes + chunkBytes > MAX_SPOKEN_TOTAL_AUDIO_BYTES) {
+      this.pruneIdleSessions(this.nowMs());
+    }
+    if (this.totalBufferedAudioBytes + chunkBytes > MAX_SPOKEN_TOTAL_AUDIO_BYTES) {
+      const err = new Error(
+        `Voice session manager exceeded global buffered audio cap (${MAX_SPOKEN_TOTAL_AUDIO_BYTES} bytes).`,
+      );
+      s.bufferError = err;
+      this.abortSession(s, err.message);
+      return;
+    }
+    s.bufferedAudioBytes += chunkBytes;
+    this.totalBufferedAudioBytes += chunkBytes;
+    s.chunks.push({ index: idx, text, mimeType: res.mimeType, audioBase64: res.audioBase64 });
+    s.chunks.sort((a, b) => a.index - b.index);
+  }
+
   async pushDelta(sessionId: string, delta: string): Promise<number> {
+    this.hooks?.assertActive?.();
+    const now = this.nowMs();
+    this.pruneIdleSessions(now);
     if (delta.length > MAX_SPOKEN_DELTA_CHARS) {
       throw new Error(`Voice spoken delta exceeds maximum length (${MAX_SPOKEN_DELTA_CHARS} chars).`);
     }
     const s = this.sessions.get(sessionId);
     if (!s) return 0;
+    s.lastActivityAt = now;
     if (s.bufferError) throw s.bufferError;
-    if (s.interrupted || s.finishing) return 0;
-    if (s.totalChars + delta.length > MAX_SPOKEN_SESSION_CHARS) {
-      throw new Error(
-        `Voice session "${sessionId}" exceeded maximum cumulative text length (${MAX_SPOKEN_SESSION_CHARS} chars).`,
-      );
-    }
-    s.totalChars += delta.length;
-    const readyTexts = s.chunker.push(delta);
-    for (const text of readyTexts) {
-      // Bounded 2-slot synthesis concurrency
-      while (s.pending.length >= 2 && !s.interrupted && !s.finishing && !s.bufferError) {
-        await Promise.race(s.pending);
-      }
+    if (s.interrupted || s.finishRequested || s.finishing) return 0;
+
+    const run = async (): Promise<number> => {
+      this.hooks?.assertActive?.();
+      s.lastActivityAt = this.nowMs();
       if (s.bufferError) throw s.bufferError;
-      if (s.interrupted || s.finishing) break;
-      if (s.nextIndex >= MAX_SPOKEN_SESSION_CHUNKS) {
+      if (s.interrupted || s.finishing) return 0;
+      if (s.totalChars + delta.length > MAX_SPOKEN_SESSION_CHARS) {
         const err = new Error(
-          `Voice session "${sessionId}" exceeded maximum buffered audio chunks (${MAX_SPOKEN_SESSION_CHUNKS}).`,
+          `Voice session "${sessionId}" exceeded maximum cumulative text length (${MAX_SPOKEN_SESSION_CHARS} chars).`,
         );
         s.bufferError = err;
-        s.interrupted = true;
+        this.abortSession(s, err.message);
         throw err;
       }
-      const idx = s.nextIndex++;
-      const task = this.synthesizeChunk(text, s.voice)
-        .then((res) => {
-          if (!s.interrupted && !s.bufferError) {
-            const chunkBytes = Buffer.byteLength(res.audioBase64, 'utf8');
-            if (s.bufferedAudioBytes + chunkBytes > MAX_SPOKEN_SESSION_AUDIO_BYTES) {
-              s.bufferError = new Error(
-                `Voice session "${sessionId}" exceeded maximum buffered audio size (${MAX_SPOKEN_SESSION_AUDIO_BYTES} bytes).`,
-              );
-              s.interrupted = true;
-              return;
-            }
-            s.bufferedAudioBytes += chunkBytes;
-            s.chunks.push({ index: idx, text, mimeType: res.mimeType, audioBase64: res.audioBase64 });
-            s.chunks.sort((a, b) => a.index - b.index);
-          }
-        })
-        .catch(() => { /* drop failed chunk gracefully without crashing turn */ })
-        .finally(() => {
-          const pos = s.pending.indexOf(task);
-          if (pos !== -1) s.pending.splice(pos, 1);
-        });
-      s.pending.push(task);
-    }
-    if (s.bufferError) throw s.bufferError;
-    return readyTexts.length;
+      s.totalChars += delta.length;
+      const readyTexts = s.chunker.push(delta);
+      let queued = 0;
+      for (const text of readyTexts) {
+        // Bounded 2-slot synthesis concurrency
+        while (s.pending.length >= 2 && !s.interrupted && !s.bufferError) {
+          await Promise.race(s.pending);
+        }
+        if (s.bufferError) throw s.bufferError;
+        if (s.interrupted) break;
+        if (s.nextIndex >= MAX_SPOKEN_SESSION_CHUNKS) {
+          const err = new Error(
+            `Voice session "${sessionId}" exceeded maximum buffered audio chunks (${MAX_SPOKEN_SESSION_CHUNKS}).`,
+          );
+          s.bufferError = err;
+          this.abortSession(s, err.message);
+          throw err;
+        }
+        const idx = s.nextIndex++;
+        queued += 1;
+        const task = this.synthesizeChunk(text, s.voice, s.provider, s.abortController.signal)
+          .then((res) => {
+            this.bufferChunkOrFail(s, idx, text, res);
+          })
+          .catch(() => { /* drop failed chunk gracefully without crashing turn */ })
+          .finally(() => {
+            const pos = s.pending.indexOf(task);
+            if (pos !== -1) s.pending.splice(pos, 1);
+          });
+        s.pending.push(task);
+      }
+      if (s.bufferError) throw s.bufferError;
+      return queued;
+    };
+
+    const prev = s.opQueue;
+    const resultPromise = prev.then(run, run);
+    s.opQueue = resultPromise.then(() => undefined, () => undefined);
+    return resultPromise;
   }
 
   interrupt(sessionId: string): boolean {
+    this.pruneIdleSessions(this.nowMs());
     const s = this.sessions.get(sessionId);
     if (!s) return false;
-    s.interrupted = true;
+    s.lastActivityAt = this.nowMs();
+    this.abortSession(s, 'Voice session interrupted');
     return true;
   }
 
   async finish(sessionId: string): Promise<StreamingVoiceSession> {
+    this.pruneIdleSessions(this.nowMs());
     const s = this.sessions.get(sessionId);
     if (!s) throw new Error(`Unknown voice session: ${sessionId}`);
-    if (s.finishing) throw new Error(`Voice session "${sessionId}" is already finishing`);
-    s.finishing = true;
+    if (s.finishRequested || s.finishing) throw new Error(`Voice session "${sessionId}" is already finishing`);
+    s.finishRequested = true;
+    s.lastActivityAt = this.nowMs();
+    const waitForPrior = s.opQueue;
     try {
+      await waitForPrior;
+      s.finishing = true;
       if (s.bufferError) {
         await Promise.allSettled(s.pending);
         throw s.bufferError;
       }
       if (!s.interrupted) {
         for (const text of s.chunker.flush()) {
-          while (s.pending.length >= 2 && !s.bufferError) {
+          while (s.pending.length >= 2 && !s.interrupted && !s.bufferError) {
             await Promise.race(s.pending);
           }
           if (s.bufferError) break;
           if (s.interrupted) break;
           if (s.nextIndex >= MAX_SPOKEN_SESSION_CHUNKS) {
-            s.bufferError = new Error(
+            const err = new Error(
               `Voice session "${sessionId}" exceeded maximum buffered audio chunks (${MAX_SPOKEN_SESSION_CHUNKS}).`,
             );
-            s.interrupted = true;
+            s.bufferError = err;
+            this.abortSession(s, err.message);
             break;
           }
           const idx = s.nextIndex++;
-          const task = this.synthesizeChunk(text, s.voice)
+          const task = this.synthesizeChunk(text, s.voice, s.provider, s.abortController.signal)
             .then((res) => {
-              if (!s.interrupted && !s.bufferError) {
-                const chunkBytes = Buffer.byteLength(res.audioBase64, 'utf8');
-                if (s.bufferedAudioBytes + chunkBytes > MAX_SPOKEN_SESSION_AUDIO_BYTES) {
-                  s.bufferError = new Error(
-                    `Voice session "${sessionId}" exceeded maximum buffered audio size (${MAX_SPOKEN_SESSION_AUDIO_BYTES} bytes).`,
-                  );
-                  s.interrupted = true;
-                  return;
-                }
-                s.bufferedAudioBytes += chunkBytes;
-                s.chunks.push({ index: idx, text, mimeType: res.mimeType, audioBase64: res.audioBase64 });
-              }
+              this.bufferChunkOrFail(s, idx, text, res);
             })
             .catch(() => { /* drop failed trailing chunk gracefully */ })
             .finally(() => {
@@ -361,12 +486,14 @@ export class StreamingVoiceSessionManager {
         chunks: [...s.chunks],
       };
     } finally {
+      this.releaseSessionChunks(s);
       this.sessions.delete(sessionId);
     }
   }
 
   dispose(): void {
-    for (const s of this.sessions.values()) s.interrupted = true;
+    for (const s of this.sessions.values()) this.abortSession(s, 'Voice session manager disposed');
     this.sessions.clear();
+    this.totalBufferedAudioBytes = 0;
   }
 }

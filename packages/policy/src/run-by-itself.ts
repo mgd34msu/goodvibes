@@ -1,5 +1,7 @@
 import { delimiter, isAbsolute, resolve } from 'node:path';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { expandShellBraces, shellGlobMatches } from './shell-ast/tokenizer.ts';
+import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
 
 /**
  * `run-by-itself.ts` lifted from `main@0793f5bee:packages/engine/platform/src/platform/gate/run-by-itself.ts`:
@@ -45,6 +47,8 @@ const NAMES: ReadonlySet<string> = new Set([
   'mcp.json',
   '.mcp.json',
   'claude_desktop_config.json',
+  // Git config files (core.fsmonitor / core.hooksPath / core.sshCommand auto-execute on git status).
+  '.gitconfig',
   // System timers.
   'crontab',
   'anacrontab',
@@ -56,6 +60,9 @@ const ENDINGS: readonly string[] = ['.pth'];
 /** Folders (as path segments) whose files run automatically on OS/git/GoodVibes startup. */
 const FOLDERS: readonly (readonly string[])[] = [
   ['.git', 'hooks'],
+  ['.git', 'config'],
+  ['.config', 'git', 'config'],
+  ['etc', 'gitconfig'],
   ['.husky'],
   ['.githooks'],
   ['.ssh'],
@@ -80,6 +87,8 @@ const FOLDERS: readonly (readonly string[])[] = [
   ['.goodvibes'],
 ];
 
+const FOLDERS_LOWER: readonly (readonly string[])[] = FOLDERS.map((run) => run.map((word) => word.toLowerCase()));
+
 function segmentsOf(rawPath: string): string[] {
   return rawPath.replace(/\\/g, '/').split('/').filter((segment) => segment !== '' && segment !== '.');
 }
@@ -94,16 +103,17 @@ function containsRun(segments: readonly string[], run: readonly string[]): boole
 /**
  * Whether a file at `targetPath` is one a program runs by itself later (by its name, its ending,
  * a folder it resides in, or directly inside a directory on `searchPath`).
+ * Matching is case-insensitive so auto-execution guards hold on case-insensitive filesystems (APFS/NTFS).
  */
 export function pathRunsByItself(targetPath: string, searchPath: readonly string[] = []): boolean {
-  const segments = segmentsOf(targetPath);
+  const segments = segmentsOf(targetPath).map((segment) => segment.toLowerCase());
   const name = segments.at(-1);
   if (name === undefined) return false;
   if (NAMES.has(name) || ENDINGS.some((ending) => name.endsWith(ending) && name.length > ending.length)) return true;
-  if (FOLDERS.some((run) => containsRun(segments, run))) return true;
+  if (FOLDERS_LOWER.some((run) => containsRun(segments, run))) return true;
   const normal = `/${segments.join('/')}`;
   return searchPath.some((folder) => {
-    const at = `/${segmentsOf(folder).join('/')}`;
+    const at = `/${segmentsOf(folder).map((segment) => segment.toLowerCase()).join('/')}`;
     return at !== '/' && (normal === at || (normal.startsWith(`${at}/`) && !normal.slice(at.length + 1).includes('/')));
   });
 }
@@ -117,8 +127,49 @@ export function parseSearchPath(pathEnv?: string): string[] {
     .filter((entry) => entry.length > 0 && isAbsolute(entry));
 }
 
+function posixGlobMatchesSegment(patternSeg: string, targetSeg: string): boolean {
+  // POSIX glob does not match a leading `.` unless the pattern segment explicitly starts with `.`.
+  if (targetSeg.startsWith('.') && !patternSeg.startsWith('.')) return false;
+  return shellGlobMatches(patternSeg, targetSeg);
+}
+
+function globPathCanRunByItself(targetPath: string, searchPath: readonly string[] = []): boolean {
+  const segments = segmentsOf(targetPath).map((segment) => segment.toLowerCase());
+  const name = segments.at(-1);
+  if (name === undefined) return false;
+  for (const autoName of NAMES) {
+    if (posixGlobMatchesSegment(name, autoName)) return true;
+  }
+  for (const ending of ENDINGS) {
+    if (posixGlobMatchesSegment(name, `x${ending}`)) return true;
+  }
+  for (const run of FOLDERS_LOWER) {
+    for (let at = 0; at + run.length <= segments.length; at += 1) {
+      if (run.every((word, offset) => posixGlobMatchesSegment(segments[at + offset]!, word))) {
+        return true;
+      }
+    }
+  }
+  // Check if parent directory matches a directory on $PATH
+  if (segments.length >= 2) {
+    const parentSegs = segments.slice(0, -1);
+    for (const folder of searchPath) {
+      const folderSegs = segmentsOf(folder).map((s) => s.toLowerCase());
+      if (
+        folderSegs.length > 0
+        && folderSegs.length === parentSegs.length
+        && folderSegs.every((fSeg, idx) => posixGlobMatchesSegment(parentSegs[idx]!, fSeg))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
- * Inspect candidate target paths (expanding `~`, `$HOME`, resolving against `directory`, and following symlinks)
+ * Inspect candidate target paths (expanding `~`, `$HOME`, braces `{a,b}` / `{x..y}`, checking globs,
+ * resolving against `directory`, and following symlinks)
  * and return the first path that installs an auto-executed file (`pathRunsByItself`), or `undefined` if none match.
  */
 export function writesRunByItself(
@@ -143,32 +194,49 @@ export function writesRunByItself(
   for (const rawInputPath of paths) {
     const raw = rawInputPath.trim().replace(/^["']|["']$/g, '');
     if (!raw) continue;
-    let given: string;
-    if (raw === '~' || raw === '$HOME' || raw === '${HOME}') {
-      if (!homeDir) return raw;
-      given = resolve(homeDir);
-    } else if (raw.startsWith('~/')) {
-      if (!homeDir) return raw;
-      given = resolve(homeDir, raw.slice(2));
-    } else if (raw.startsWith('$HOME/')) {
-      if (!homeDir) return raw;
-      given = resolve(homeDir, raw.slice(6));
-    } else if (raw.startsWith('${HOME}/')) {
-      if (!homeDir) return raw;
-      given = resolve(homeDir, raw.slice(8));
-    } else if (raw.startsWith('~')) {
-      // `~otheruser/...`: fail closed
-      return raw;
-    } else {
-      given = directory ? resolve(directory, raw) : resolve(raw);
-    }
+    const braceRes = expandShellBraces(raw, 64);
+    if (braceRes.truncated) return raw;
+    for (const variant of braceRes.values) {
+      let rawBase = directory ?? process.cwd();
+      let rawUnresolved = variant;
+      let given: string;
+      if (variant === '~' || variant === '$HOME' || variant === '${HOME}') {
+        if (!homeDir) return raw;
+        rawBase = homeDir;
+        rawUnresolved = '.';
+        given = resolve(homeDir);
+      } else if (variant.startsWith('~/')) {
+        if (!homeDir) return raw;
+        rawBase = homeDir;
+        rawUnresolved = variant.slice(2);
+        given = resolve(homeDir, rawUnresolved);
+      } else if (variant.startsWith('$HOME/')) {
+        if (!homeDir) return raw;
+        rawBase = homeDir;
+        rawUnresolved = variant.slice(6);
+        given = resolve(homeDir, rawUnresolved);
+      } else if (variant.startsWith('${HOME}/')) {
+        if (!homeDir) return raw;
+        rawBase = homeDir;
+        rawUnresolved = variant.slice(8);
+        given = resolve(homeDir, rawUnresolved);
+      } else if (variant.startsWith('~')) {
+        // `~otheruser/...`: fail closed
+        return raw;
+      } else {
+        given = directory ? resolve(directory, variant) : resolve(variant);
+      }
 
-    if (pathRunsByItself(given, folders)) return raw;
-    try {
-      const real = resolvePathThroughSymlinks(given);
-      if (real !== given && pathRunsByItself(real, folders)) return raw;
-    } catch {
-      // keep lexical check
+      if (pathRunsByItself(given, folders)) return raw;
+      if (/[*?[]/.test(variant) && globPathCanRunByItself(given, folders)) return raw;
+      try {
+        const followed = resolvePathFollowSymlinks(rawBase, rawUnresolved);
+        if (followed !== given && pathRunsByItself(followed, folders)) return raw;
+        const real = resolvePathThroughSymlinks(given);
+        if (real !== given && real !== followed && pathRunsByItself(real, folders)) return raw;
+      } catch {
+        // keep lexical check
+      }
     }
   }
   return undefined;

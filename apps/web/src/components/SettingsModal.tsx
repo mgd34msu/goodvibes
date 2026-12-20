@@ -9,21 +9,51 @@ import {
   type PermissionMode,
   type ReasoningEffort,
 } from '@goodvibes/contracts';
-import { getDesktopInfo, type DesktopInfo } from '../lib/desktop-bridge.ts';
+import {
+  getDesktopInfo,
+  isLoopbackHostName,
+  openExternalUrl,
+  type DesktopInfo,
+} from '../lib/desktop-bridge.ts';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import { dispatchPermissionModeChange } from '../lib/permission-mode-guard.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import {
   getStoredWakePhrase,
   isWakeEnabledInStorage,
   setWakeSettingsInStorage,
 } from '../lib/voice/wake-runtime.ts';
 import { AutonomySlider } from './AutonomySlider.tsx';
-import { ConfirmDialog } from './Overlays.tsx';
+import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 
 export type UiTheme = 'dark' | 'light' | 'auto' | 'neon';
 export type UiDensity = 'comfortable' | 'compact';
+
+/**
+ * Strictly validate an OAuth `authorizationUrl` returned by the daemon before rendering or opening:
+ * permits `https:` strictly, or `http:` ONLY for loopback hosts (`127.0.0.1`, `localhost`, `::1`),
+ * and rejects embedded credentials or non-HTTP(S) schemes such as `javascript:` or `data:`.
+ */
+export function validateOAuthAuthorizationUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password || !parsed.hostname) return null;
+    if (parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    if (parsed.protocol === 'http:' && isLoopbackHostName(parsed.hostname)) {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 interface ModuleEntry {
   readonly id: string;
@@ -159,12 +189,17 @@ export function SettingsModal(props: {
   } = props;
 
   const [section, setSection] = useState<SettingsSection>(props.initialSection ?? 'harnesses');
+  const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
+  const notifyRpcErr = (err: unknown): void => {
+    if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
+  };
   const [search, setSearch] = useState('');
   const [modules, setModules] = useState<ModuleEntry[]>([]);
   const [providers, setProviders] = useState<ProviderEntry[]>([]);
   const [rules, setRules] = useState<PolicyRuleEntry[]>([]);
   const [neverRunPatterns, setNeverRunPatterns] = useState<NeverRunEntry[]>([]);
-  const [sessionExposures, setSessionExposures] = useState<Array<{ surface: string; origin: string; at: number }>>([]);
+  const [sessionExposuresBySession, setSessionExposuresBySession] = useState<Record<string, Array<{ surface: string; origin: string; at: number }>>>({});
+  const sessionExposures = activeSessionId ? (sessionExposuresBySession[activeSessionId] ?? []) : [];
   const [driverUsage, setDriverUsage] = useState<DriverUsageEntry[]>([]);
   const [desktopInfo, setDesktopInfo] = useState<DesktopInfo | null>(null);
   const [importStatus, setImportStatus] = useState('');
@@ -194,18 +229,26 @@ export function SettingsModal(props: {
   const [voiceProviders, setVoiceProviders] = useState<Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }>>([]);
   const [voicePrefProvider, setVoicePrefProvider] = useState('');
   const [voicePrefName, setVoicePrefName] = useState('alloy');
+  const [savingVoice, setSavingVoice] = useState(false);
   const [wakeWordEnabled, setWakeWordEnabled] = useState<boolean>(isWakeEnabledInStorage);
   const [wakeWordPhrase, setWakeWordPhrase] = useState<string>(getStoredWakePhrase);
   const [showMemProvenance, setShowMemProvenance] = useState<boolean>(() => safeGetLocalStorage('gv_show_memory_provenance') === '1');
   const [copilotFlow, setCopilotFlow] = useState<{ deviceCode: string; userCode: string; verificationUri: string } | null>(null);
   const [codexSubFlow, setCodexSubFlow] = useState<{ flowId: string; authorizationUrl: string; localCallbackListening?: boolean | undefined } | null>(null);
   const [codexSubCode, setCodexSubCode] = useState('');
-  const [pairingBaseOrigin, setPairingBaseOrigin] = useState<string>(getDefaultPairingOrigin);
+  const [pairingBaseOrigin, setPairingBaseOrigin] = useState<string>(() => getDefaultPairingOrigin(client));
   const [pairCode, setPairCode] = useState('');
   const [pairQrSvg, setPairQrSvg] = useState('');
   const [pairUrl, setPairUrl] = useState('');
   const usageReqGenRef = useRef(0);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
+  const activeClientRef = useRef<GoodVibesClient | null>(client);
+  activeClientRef.current = client;
+  const activeSessionIdRef = useRef<string | undefined>(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
+  const prevClientRef = useRef<GoodVibesClient | null>(client);
+  const hostGenRef = useRef(0);
+  const [hostEpoch, setHostEpoch] = useState(0);
 
   const pairingAssessment = useMemo(() => assessPairingOrigin(pairingBaseOrigin), [pairingBaseOrigin]);
 
@@ -224,19 +267,90 @@ export function SettingsModal(props: {
   const mountedRef = useRef(true);
   const openRef = useRef(open);
   openRef.current = open;
+  const activeCodexFlowRef = useRef<{ readonly flowId: string; readonly client: GoodVibesClient } | null>(null);
+  const [confirmSecurityAction, setConfirmSecurityAction] = useState<{
+    readonly title: string;
+    readonly message: string;
+    readonly confirmLabel: string;
+    readonly sessionId?: string | undefined;
+    readonly run: () => Promise<void>;
+  } | null>(null);
+  const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
+    mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+
+  const cancelCodexSubFlow = (notifyUser = false): void => {
+    const active = activeCodexFlowRef.current;
+    activeCodexFlowRef.current = null;
+    if (active) {
+      void active.client.call('auth.subscription.cancel', { flowId: active.flowId }).catch(() => {});
+    }
+    if (mountedRef.current) {
+      setCodexSubFlow(null);
+      setCodexSubCode('');
+      if (notifyUser && active) {
+        onNotify('Cancelled OpenAI sign-in flow and closed localhost callback listener.', 'info');
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (prevClientRef.current !== client) {
+      prevClientRef.current = client;
+      hostGenRef.current += 1;
+      setHostEpoch(hostGenRef.current);
+      usageReqGenRef.current += 1;
+      stopActiveAudio();
+      cancelCodexSubFlow(false);
+      setConfirmSecurityAction(null);
+      setModules([]);
+      setProviders([]);
+      setRules([]);
+      setNeverRunPatterns([]);
+      setSessionExposuresBySession({});
+      setDriverUsage([]);
+      setImportStatus('');
+      setConfirmYoloMode(false);
+      setEditingKeyEnv(null);
+      setEditingKeyValue('');
+      setJevEndpoint('');
+      setJevModel('');
+      setJevApiKey('');
+      setJevFallbacks([]);
+      setFbBaseUrl('');
+      setFbModel('');
+      setVoiceProviders([]);
+      setVoicePrefProvider('');
+      setVoicePrefName('alloy');
+      setSavingVoice(false);
+      setCopilotFlow(null);
+      setCodexSubFlow(null);
+      setCodexSubCode('');
+      setPairingBaseOrigin(getDefaultPairingOrigin(client));
+      setPairCode('');
+      setPairQrSvg('');
+      setPairUrl('');
+    }
+  }, [client]);
+
+  useEffect(() => {
+    setConfirmSecurityAction((prev) => (prev?.sessionId && prev.sessionId !== activeSessionId ? null : prev));
+  }, [activeSessionId]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      cancelCodexSubFlow(false);
       stopActiveAudio();
     };
   }, []);
 
   useEffect(() => {
     if (!open) {
+      cancelCodexSubFlow(false);
       stopActiveAudio();
       setConfirmYoloMode(false);
+      setConfirmSecurityAction(null);
     }
     return () => {
       stopActiveAudio();
@@ -248,11 +362,13 @@ export function SettingsModal(props: {
   }, [open, props.initialSection]);
 
   const refreshUsage = async (): Promise<void> => {
-    if (!client) return;
+    const reqClient = client;
+    if (!reqClient || activeClientRef.current !== reqClient) return;
+    const reqHostGen = hostGenRef.current;
     const reqGen = ++usageReqGenRef.current;
     try {
-      const res = await client.call<{ usage: DriverUsageEntry[] }>('drivers.usage', {});
-      if (reqGen !== usageReqGenRef.current) return;
+      const res = await reqClient.call<{ usage: DriverUsageEntry[] }>('drivers.usage', {});
+      if (reqGen !== usageReqGenRef.current || !isCurrentHost(reqClient, reqHostGen)) return;
       setDriverUsage(res.usage ?? []);
     } catch { /* ignore */ }
   };
@@ -281,16 +397,22 @@ export function SettingsModal(props: {
       if (!cancelled) setNeverRunPatterns(r.patterns ?? []);
     }).catch(() => {});
     if (activeSessionId) {
-      void client
-        .call<{ sessionId: string; exposures: Array<{ surface: string; origin: string; at: number }> }>('exposure.list', { sessionId: activeSessionId })
+      const reqClient = client;
+      const reqHostGen = hostGenRef.current;
+      const reqSessionId = activeSessionId;
+      void reqClient
+        .call<{ sessionId?: string; exposures?: Array<{ surface: string; origin: string; at: number }> }>('exposure.list', { sessionId: reqSessionId })
         .then((r) => {
-          if (!cancelled) setSessionExposures(r.exposures ?? []);
+          if (!cancelled && isCurrentHost(reqClient, reqHostGen)) {
+            const list = Array.isArray(r?.exposures) ? r.exposures : [];
+            setSessionExposuresBySession((prev) => ({ ...prev, [reqSessionId]: list }));
+          }
         })
         .catch(() => {
-          if (!cancelled) setSessionExposures([]);
+          if (!cancelled && isCurrentHost(reqClient, reqHostGen)) {
+            setSessionExposuresBySession((prev) => ({ ...prev, [reqSessionId]: [] }));
+          }
         });
-    } else {
-      setSessionExposures([]);
     }
     void client.call<{ value: unknown }>('settings.get', { key: 'decision.baseUrl' }).then((r) => {
       if (!cancelled) setJevEndpoint(typeof r.value === 'string' ? r.value : '');
@@ -299,14 +421,19 @@ export function SettingsModal(props: {
       if (!cancelled) setJevModel(typeof r.value === 'string' ? r.value : '');
     }).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: 'decision.fallbacks' }).then((r) => {
-      if (!cancelled && Array.isArray(r.value)) {
+      if (cancelled) return;
+      if (Array.isArray(r.value)) {
         setJevFallbacks(
           r.value
             .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object' && typeof (x as Record<string, unknown>)['baseUrl'] === 'string'))
             .map((x) => ({ baseUrl: String(x['baseUrl']), ...(typeof x['model'] === 'string' ? { model: x['model'] } : {}) })),
         );
+      } else {
+        setJevFallbacks([]);
       }
-    }).catch(() => {});
+    }).catch(() => {
+      if (!cancelled) setJevFallbacks([]);
+    });
     void client.call<{ providers: Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }> }>('voice.providers', {})
       .then((r) => {
         if (!cancelled) setVoiceProviders(r.providers ?? []);
@@ -507,7 +634,15 @@ export function SettingsModal(props: {
                   <select
                     className="gv-select"
                     value={state.defaultDriver}
-                    onChange={(e) => void client?.call('drivers.setDefault', { driverId: e.target.value as DriverId }).catch((err) => onNotify(errMsg(err), 'error'))}
+                    disabled={!client || state.connection !== 'connected'}
+                    onChange={(e) => {
+                      const reqClient = client;
+                      if (!reqClient || state.connection !== 'connected') return;
+                      const reqHostGen = hostGenRef.current;
+                      void callWithStepUp('drivers.setDefault', { driverId: e.target.value as DriverId }).catch((err) => {
+                        if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                      });
+                    }}
                   >
                     {DRIVER_IDS.map((id) => <option key={id} value={id}>{id}</option>)}
                   </select>
@@ -524,7 +659,15 @@ export function SettingsModal(props: {
                       <select
                         className="gv-select"
                         value={state.providerDrivers[prov] ?? 'native'}
-                        onChange={(e) => void client?.call('drivers.setProvider', { provider: prov, driverId: e.target.value as DriverId }).catch((err) => onNotify(errMsg(err), 'error'))}
+                        disabled={!client || state.connection !== 'connected'}
+                        onChange={(e) => {
+                          const reqClient = client;
+                          if (!reqClient || state.connection !== 'connected') return;
+                          const reqHostGen = hostGenRef.current;
+                          void callWithStepUp('drivers.setProvider', { provider: prov, driverId: e.target.value as DriverId }).catch((err) => {
+                            if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                          });
+                        }}
                       >
                         {DRIVER_IDS.map((id) => <option key={id} value={id}>{id}</option>)}
                       </select>
@@ -593,13 +736,17 @@ export function SettingsModal(props: {
                           type="button"
                           className="gv-btn"
                           onClick={async () => {
-                            if (!client) return;
+                            const reqClient = client;
+                            if (!reqClient) return;
+                            const reqHostGen = hostGenRef.current;
                             try {
-                              await client.call('auth.subscription.logout', { provider: 'openai-codex' });
-                              const refreshed = await client.call<{ providers: ProviderEntry[] }>('providers.list', {});
+                              await callWithStepUp('auth.subscription.logout', { provider: 'openai-codex' });
+                              if (!isCurrentHost(reqClient, reqHostGen)) return;
+                              const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', {});
+                              if (!isCurrentHost(reqClient, reqHostGen)) return;
                               setProviders(refreshed.providers);
                               onNotify('Signed out of OpenAI Codex subscription.', 'info');
-                            } catch (err) { onNotify(errMsg(err), 'error'); }
+                            } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                           }}
                         >
                           Sign Out
@@ -609,16 +756,39 @@ export function SettingsModal(props: {
                         type="button"
                         className="gv-btn gv-btn-accent"
                         onClick={async () => {
-                          if (!client) return;
+                          const reqClient = client;
+                          if (!reqClient) return;
+                          const reqHostGen = hostGenRef.current;
+                          // Cancel any prior pending OpenAI OAuth PKCE listener before starting a new flow
+                          cancelCodexSubFlow(false);
                           try {
-                            const flow = await client.call<{ flowId: string; authorizationUrl?: string; localCallbackListening?: boolean }>('auth.subscription.start', { provider: 'openai-codex' });
-                            if (flow.authorizationUrl) {
-                              setCodexSubFlow({ flowId: flow.flowId, authorizationUrl: flow.authorizationUrl, localCallbackListening: flow.localCallbackListening });
-                              setCodexSubCode('');
-                              window.open(flow.authorizationUrl, '_blank', 'noopener,noreferrer');
-                              onNotify('Opened OpenAI sign-in in a new tab. Complete sign-in or paste the callback URL below.', 'info');
+                            const flow = await reqClient.call<{ flowId: string; authorizationUrl?: string; localCallbackListening?: boolean }>('auth.subscription.start', { provider: 'openai-codex' });
+                            if (!isCurrentHost(reqClient, reqHostGen) || !openRef.current) {
+                              if (flow?.flowId) {
+                                void reqClient.call('auth.subscription.cancel', { flowId: flow.flowId }).catch(() => {});
+                              }
+                              return;
                             }
-                          } catch (err) { onNotify(errMsg(err), 'error'); }
+                            if (flow.authorizationUrl) {
+                              const safeAuthUrl = validateOAuthAuthorizationUrl(flow.authorizationUrl);
+                              if (!safeAuthUrl) {
+                                void reqClient.call('auth.subscription.cancel', { flowId: flow.flowId }).catch(() => {});
+                                onNotify('Refused unsafe OAuth authorization URL (must be https:// or loopback http://).', 'error');
+                                return;
+                              }
+                              activeCodexFlowRef.current = { flowId: flow.flowId, client: reqClient };
+                              setCodexSubFlow({ flowId: flow.flowId, authorizationUrl: safeAuthUrl, localCallbackListening: flow.localCallbackListening });
+                              setCodexSubCode('');
+                              const opened = await openExternalUrl(safeAuthUrl);
+                              if (!isCurrentHost(reqClient, reqHostGen) || !openRef.current) return;
+                              onNotify(
+                                opened
+                                  ? 'Opened OpenAI sign-in in your browser. Complete sign-in or paste the callback URL below.'
+                                  : 'Could not launch browser automatically. Use the OpenAI sign-in link below or paste the callback URL.',
+                                'info',
+                              );
+                            }
+                          } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                         }}
                       >
                         Sign In with OpenAI
@@ -628,7 +798,17 @@ export function SettingsModal(props: {
                   {codexSubFlow && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12, marginTop: 6 }}>
                       <div>
-                        <a href={codexSubFlow.authorizationUrl} target="_blank" rel="noreferrer">Open OpenAI Sign-In Link</a>
+                        <a
+                          href={codexSubFlow.authorizationUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            void openExternalUrl(codexSubFlow.authorizationUrl);
+                          }}
+                        >
+                          Open OpenAI Sign-In Link
+                        </a>
                         {codexSubFlow.localCallbackListening ? ' · Listening on localhost:1455/auth/callback' : ''}
                       </div>
                       <div className="gv-row">
@@ -643,26 +823,39 @@ export function SettingsModal(props: {
                           type="button"
                           className="gv-btn gv-btn-accent"
                           onClick={async () => {
-                            if (!client) return;
+                            const reqClient = client;
+                            if (!reqClient) return;
+                            const reqHostGen = hostGenRef.current;
                             try {
                               if (codexSubCode.trim()) {
-                                await client.call('auth.subscription.complete', { flowId: codexSubFlow.flowId, codeOrUrl: codexSubCode.trim() });
+                                await reqClient.call('auth.subscription.complete', { flowId: codexSubFlow.flowId, codeOrUrl: codexSubCode.trim() });
                               } else {
-                                const st = await client.call<{ status: string; message?: string }>('auth.subscription.status', { flowId: codexSubFlow.flowId });
+                                const st = await reqClient.call<{ status: string; message?: string }>('auth.subscription.status', { flowId: codexSubFlow.flowId });
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
                                 if (st.status !== 'authorized') {
                                   onNotify(`Sign-in status: ${st.status}${st.message ? ` (${st.message})` : ''}`, 'info');
                                   return;
                                 }
                               }
+                              if (!isCurrentHost(reqClient, reqHostGen)) return;
+                              activeCodexFlowRef.current = null;
                               setCodexSubFlow(null);
                               setCodexSubCode('');
-                              const refreshed = await client.call<{ providers: ProviderEntry[] }>('providers.list', {});
+                              const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', {});
+                              if (!isCurrentHost(reqClient, reqHostGen)) return;
                               setProviders(refreshed.providers);
                               onNotify('OpenAI ChatGPT / Codex subscription connected!', 'success');
-                            } catch (err) { onNotify(errMsg(err), 'error'); }
+                            } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                           }}
                         >
                           {codexSubCode.trim() ? 'Complete Sign-In' : 'Check Status'}
+                        </button>
+                        <button
+                          type="button"
+                          className="gv-btn"
+                          onClick={() => cancelCodexSubFlow(true)}
+                        >
+                          Cancel
                         </button>
                       </div>
                     </div>
@@ -675,12 +868,15 @@ export function SettingsModal(props: {
                       type="button"
                       className="gv-btn gv-btn-accent"
                       onClick={async () => {
-                        if (!client) return;
+                        const reqClient = client;
+                        if (!reqClient) return;
+                        const reqHostGen = hostGenRef.current;
                         try {
-                          const flow = await client.call<{ deviceCode: string; userCode: string; verificationUri: string }>('auth.deviceFlow.start', { provider: 'github-copilot' });
+                          const flow = await reqClient.call<{ deviceCode: string; userCode: string; verificationUri: string }>('auth.deviceFlow.start', { provider: 'github-copilot' });
+                          if (!isCurrentHost(reqClient, reqHostGen)) return;
                           setCopilotFlow(flow);
                           onNotify(`Enter code ${flow.userCode} at ${flow.verificationUri}`, 'info');
-                        } catch (err) { onNotify(errMsg(err), 'error'); }
+                        } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                       }}
                     >
                       Start Device Sign-In
@@ -695,21 +891,25 @@ export function SettingsModal(props: {
                         type="button"
                         className="gv-btn"
                         onClick={async () => {
-                          if (!client) return;
+                          const reqClient = client;
+                          if (!reqClient) return;
+                          const reqHostGen = hostGenRef.current;
                           try {
-                            const poll = await client.call<{ status: string; error?: string }>('auth.deviceFlow.poll', {
+                            const poll = await reqClient.call<{ status: string; error?: string }>('auth.deviceFlow.poll', {
                               provider: 'github-copilot',
                               deviceCode: copilotFlow.deviceCode,
                             });
+                            if (!isCurrentHost(reqClient, reqHostGen)) return;
                             if (poll.status === 'authorized') {
                               setCopilotFlow(null);
-                              const refreshed = await client.call<{ providers: ProviderEntry[] }>('providers.list', {});
+                              const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', {});
+                              if (!isCurrentHost(reqClient, reqHostGen)) return;
                               setProviders(refreshed.providers);
                               onNotify('GitHub Copilot authenticated and saved securely!', 'success');
                             } else {
                               onNotify(`Device flow status: ${poll.status}${poll.error ? ` (${poll.error})` : ''}`, 'info');
                             }
-                          } catch (err) { onNotify(errMsg(err), 'error'); }
+                          } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                         }}
                       >
                         Verify Sign-In
@@ -757,15 +957,19 @@ export function SettingsModal(props: {
                             className="gv-btn gv-btn-accent"
                             disabled={!editingKeyValue.trim()}
                             onClick={async () => {
-                              if (!client) return;
+                              const reqClient = client;
+                              if (!reqClient) return;
+                              const reqHostGen = hostGenRef.current;
                               try {
-                                await client.call('secrets.set', { key: p.apiKeyEnv!, value: editingKeyValue.trim() });
+                                await callWithStepUp('secrets.set', { key: p.apiKeyEnv!, value: editingKeyValue.trim() });
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
                                 setEditingKeyEnv(null);
                                 setEditingKeyValue('');
-                                const refreshed = await client.call<{ providers: ProviderEntry[] }>('providers.list', {});
+                                const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', {});
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
                                 setProviders(refreshed.providers ?? []);
                                 onNotify(`Stored encrypted key ${p.apiKeyEnv}`, 'success');
-                              } catch (err) { onNotify(errMsg(err), 'error'); }
+                              } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                             }}
                           >
                             Save
@@ -782,16 +986,21 @@ export function SettingsModal(props: {
               <div className="gv-dest-stack">
                 <div className="gv-card">
                   <AutonomySlider
+                    hostEpoch={hostEpoch}
                     value={state.autonomyLevel}
                     variant="full"
                     disabled={state.connection !== 'connected'}
                     onChange={async (level) => {
-                      if (!client) return;
+                      const reqClient = client;
+                      if (!reqClient || state.connection !== 'connected') return;
+                      const reqHostGen = hostGenRef.current;
                       try {
-                        await client.call('autonomy.set', { level });
-                        onNotify(`Autonomy level set to ${level === 'yolo' ? 'YOLO!' : level}`, 'success');
+                        await callWithStepUp('autonomy.set', { level });
+                        if (isCurrentHost(reqClient, reqHostGen)) {
+                          onNotify(`Autonomy level set to ${level === 'yolo' ? 'YOLO!' : level}`, 'success');
+                        }
                       } catch (err) {
-                        onNotify(errMsg(err), 'error');
+                        if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                       }
                     }}
                   />
@@ -808,10 +1017,18 @@ export function SettingsModal(props: {
                           currentMode: state.permissionMode,
                           onConfirmYolo: () => setConfirmYoloMode(true),
                           onApply: (mode) => {
-                            void client
-                              ?.call('permissions.setMode', { mode })
-                              .then(() => onNotify(`Permission mode set to ${mode}`, 'success'))
-                              .catch((err) => onNotify(errMsg(err), 'error'));
+                            const reqClient = client;
+                            if (!reqClient || state.connection !== 'connected') return;
+                            const reqHostGen = hostGenRef.current;
+                            void callWithStepUp('permissions.setMode', { mode })
+                              .then(() => {
+                                if (isCurrentHost(reqClient, reqHostGen)) {
+                                  onNotify(`Permission mode set to ${mode}`, 'success');
+                                }
+                              })
+                              .catch((err) => {
+                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                              });
                           },
                         });
                       }}
@@ -893,17 +1110,22 @@ export function SettingsModal(props: {
                     type="button"
                     className="gv-btn gv-btn-accent"
                     onClick={async () => {
-                      if (!client) return;
+                      const reqClient = client;
+                      if (!reqClient) return;
+                      const reqHostGen = hostGenRef.current;
                       try {
                         if (jevApiKey.trim()) {
-                          await client.call('secrets.set', { key: 'GOODVIBES_DECISION_API_KEY', value: jevApiKey.trim() });
+                          await callWithStepUp('secrets.set', { key: 'GOODVIBES_DECISION_API_KEY', value: jevApiKey.trim() });
+                          if (!isCurrentHost(reqClient, reqHostGen)) return;
                           setJevApiKey('');
                         }
-                        await client.call('settings.set', { key: 'decision.baseUrl', value: jevEndpoint.trim() });
-                        await client.call('settings.set', { key: 'decision.model', value: jevModel.trim() });
-                        await client.call('settings.set', { key: 'decision.fallbacks', value: jevFallbacks });
-                        onNotify('Saved & reloaded Decisions System + fallbacks', 'success');
-                      } catch (err) { onNotify(errMsg(err), 'error'); }
+                        await callWithStepUp('settings.set', { key: 'decision.baseUrl', value: jevEndpoint.trim() });
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        await callWithStepUp('settings.set', { key: 'decision.model', value: jevModel.trim() });
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        await callWithStepUp('settings.set', { key: 'decision.fallbacks', value: jevFallbacks });
+                        if (isCurrentHost(reqClient, reqHostGen)) onNotify('Saved & reloaded Decisions System + fallbacks', 'success');
+                      } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                     }}
                   >
                     Save Decision Model Settings
@@ -932,13 +1154,15 @@ export function SettingsModal(props: {
                       className="gv-btn gv-btn-accent"
                       disabled={!ruleTool.trim()}
                       onClick={async () => {
-                        if (!client) return;
+                        const reqClient = client;
+                        if (!reqClient) return;
+                        const reqHostGen = hostGenRef.current;
                         if (ruleScope === 'session' && !activeSessionId) {
                           onNotify('Open a chat session first to add a session-scoped rule', 'error');
                           return;
                         }
                         try {
-                          const res = await client.call<{ rules: PolicyRuleEntry[] }>('permissions.rules.add', {
+                          const res = await callWithStepUp<{ rules: PolicyRuleEntry[] }>('permissions.rules.add', {
                             scope: ruleScope,
                             toolName: ruleTool.trim(),
                             action: ruleAction,
@@ -947,11 +1171,12 @@ export function SettingsModal(props: {
                             ...(ruleCmdPrefix.trim() ? { commandPrefix: ruleCmdPrefix.trim() } : {}),
                             ...(rulePathPrefix.trim() ? { pathPrefix: rulePathPrefix.trim() } : {}),
                           });
+                          if (!isCurrentHost(reqClient, reqHostGen)) return;
                           setRules(res.rules ?? []);
                           setRuleCmdPrefix('');
                           setRulePathPrefix('');
                           onNotify('Added durable permission rule', 'success');
-                        } catch (err) { onNotify(errMsg(err), 'error'); }
+                        } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                       }}
                     >
                       <Plus size={12} /> Add
@@ -971,13 +1196,16 @@ export function SettingsModal(props: {
                           type="button"
                           className="gv-btn gv-btn-danger"
                           onClick={async () => {
-                            if (!client) return;
+                            const reqClient = client;
+                            if (!reqClient) return;
+                            const reqHostGen = hostGenRef.current;
                             try {
-                              await client.call('permissions.rules.revoke', { id: r.id });
-                              const refreshed = await client.call<{ rules: PolicyRuleEntry[] }>('permissions.rules.list', {});
-                              setRules(refreshed.rules);
+                              await callWithStepUp('permissions.rules.revoke', { id: r.id });
+                              if (!isCurrentHost(reqClient, reqHostGen)) return;
+                              const refreshed = await reqClient.call<{ rules: PolicyRuleEntry[] }>('permissions.rules.list', {});
+                              if (isCurrentHost(reqClient, reqHostGen)) setRules(refreshed.rules);
                             } catch (err) {
-                              onNotify(errMsg(err), 'error');
+                              if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                             }
                           }}
                         >
@@ -1001,17 +1229,20 @@ export function SettingsModal(props: {
                       className="gv-btn gv-btn-danger"
                       disabled={!neverRunInput.trim()}
                       onClick={async () => {
-                        if (!client) return;
+                        const reqClient = client;
+                        if (!reqClient) return;
+                        const reqHostGen = hostGenRef.current;
                         try {
-                          const res = await client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.add', {
+                          const res = await callWithStepUp<{ patterns: NeverRunEntry[] }>('permissions.neverRun.add', {
                             pattern: neverRunInput.trim(),
                             ...(neverRunLabel.trim() ? { label: neverRunLabel.trim() } : {}),
                           });
+                          if (!isCurrentHost(reqClient, reqHostGen)) return;
                           setNeverRunPatterns(res.patterns ?? []);
                           setNeverRunInput('');
                           setNeverRunLabel('');
                           onNotify('Added never-run safety pattern', 'success');
-                        } catch (err) { onNotify(errMsg(err), 'error'); }
+                        } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                       }}
                     >
                       Block
@@ -1026,13 +1257,21 @@ export function SettingsModal(props: {
                         <button
                           type="button"
                           className="gv-icon-btn"
-                          onClick={async () => {
-                            if (!client) return;
-                            try {
-                              const res = await client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.remove', { id: p.id });
-                              setNeverRunPatterns(res.patterns ?? []);
-                            } catch (err) { onNotify(errMsg(err), 'error'); }
-                          }}
+                          aria-label={`Remove never-run pattern ${p.pattern}`}
+                          onClick={() => setConfirmSecurityAction({
+                            title: 'Remove Never-Run Safety Rail?',
+                            message: `Remove hard-deny shell pattern "${p.pattern}"${p.label ? ` (${p.label})` : ''}? Never-Run patterns remain enforced even in YOLO! mode.`,
+                            confirmLabel: 'Remove Pattern',
+                            run: async () => {
+                              const reqClient = client;
+                              if (!reqClient) return;
+                              const reqHostGen = hostGenRef.current;
+                              try {
+                                const res = await callWithStepUp<{ patterns: NeverRunEntry[] }>('permissions.neverRun.remove', { id: p.id });
+                                if (isCurrentHost(reqClient, reqHostGen)) setNeverRunPatterns(res.patterns ?? []);
+                              } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
+                            },
+                          })}
                         >
                           <Trash2 size={12} />
                         </button>
@@ -1048,15 +1287,32 @@ export function SettingsModal(props: {
                       <button
                         type="button"
                         className="gv-btn gv-btn-danger"
-                        onClick={async () => {
-                          if (!client || !activeSessionId) return;
-                          try {
-                            await client.call('exposure.clear', { sessionId: activeSessionId });
-                            setSessionExposures([]);
-                            onNotify('Cleared untrusted-content exposure for active session', 'success');
-                          } catch (err) {
-                            onNotify(errMsg(err), 'error');
-                          }
+                        onClick={() => {
+                          const targetSessionId = activeSessionId;
+                          if (!targetSessionId) return;
+                          const reqClient = client;
+                          const reqHostGen = hostGenRef.current;
+                          setConfirmSecurityAction({
+                            title: 'Clear Untrusted-Content Exposure?',
+                            message: `Clear all ${sessionExposures.length} untrusted external-content taint marker(s) for session "${targetSessionId}"? Only clear exposure after verifying the conversation context is safe from prompt injection.`,
+                            confirmLabel: 'Clear Exposure',
+                            sessionId: targetSessionId,
+                            run: async () => {
+                              if (!reqClient || !isCurrentHost(reqClient, reqHostGen)) return;
+                              if (activeSessionIdRef.current !== targetSessionId) return;
+                              try {
+                                await callWithStepUp('exposure.clear', { sessionId: targetSessionId });
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                setSessionExposuresBySession((prev) => ({
+                                  ...prev,
+                                  [targetSessionId]: [],
+                                }));
+                                onNotify(`Cleared untrusted-content exposure for session ${targetSessionId}`, 'success');
+                              } catch (err) {
+                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                              }
+                            },
+                          });
                         }}
                       >
                         Clear Untrusted Exposure
@@ -1105,10 +1361,21 @@ export function SettingsModal(props: {
                     <select
                       className="gv-select"
                       value={voicePrefProvider}
-                      onChange={(e) => {
+                      onChange={async (e) => {
+                        const prev = voicePrefProvider;
                         const v = e.target.value;
+                        const reqClient = client;
+                        const reqHostGen = hostGenRef.current;
                         setVoicePrefProvider(v);
-                        void client?.call('settings.set', { key: 'voice.ttsProvider', value: v }).catch(() => {});
+                        if (!reqClient) return;
+                        try {
+                          await callWithStepUp('settings.set', { key: 'voice.ttsProvider', value: v });
+                        } catch (err) {
+                          if (isCurrentHost(reqClient, reqHostGen)) {
+                            setVoicePrefProvider(prev);
+                            notifyRpcErr(err);
+                          }
+                        }
                       }}
                     >
                       <option value="">Auto TTS provider</option>
@@ -1120,34 +1387,48 @@ export function SettingsModal(props: {
                       placeholder="Voice name (e.g. alloy)"
                       value={voicePrefName}
                       onChange={(e) => setVoicePrefName(e.target.value)}
-                      onBlur={() => void client?.call('settings.set', { key: 'voice.ttsVoice', value: voicePrefName.trim() || 'alloy' }).catch(() => {})}
                     />
                     <button
                       type="button"
                       className="gv-btn"
+                      disabled={!client || state.connection !== 'connected' || savingVoice}
                       onClick={async () => {
-                        if (!client) return;
+                        const reqClient = client;
+                        if (!reqClient || state.connection !== 'connected' || savingVoice) return;
+                        const reqHostGen = hostGenRef.current;
+                        const nextProvider = voicePrefProvider;
+                        const nextVoice = voicePrefName.trim() || 'alloy';
+                        setSavingVoice(true);
                         try {
-                          await client.call('settings.set', { key: 'voice.ttsProvider', value: voicePrefProvider });
-                          await client.call('settings.set', { key: 'voice.ttsVoice', value: voicePrefName.trim() || 'alloy' });
-                          onNotify('Saved voice preferences', 'success');
-                        } catch (err) { onNotify(errMsg(err), 'error'); }
+                          await callWithStepUp('settings.set', { key: 'voice.ttsProvider', value: nextProvider });
+                          if (!isCurrentHost(reqClient, reqHostGen)) return;
+                          await callWithStepUp('settings.set', { key: 'voice.ttsVoice', value: nextVoice });
+                          if (isCurrentHost(reqClient, reqHostGen)) {
+                            onNotify('Saved voice preferences', 'success');
+                          }
+                        } catch (err) {
+                          if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                        } finally {
+                          if (isCurrentHost(reqClient, reqHostGen)) setSavingVoice(false);
+                        }
                       }}
                     >
-                      Save
+                      {savingVoice ? 'Saving…' : 'Save'}
                     </button>
                     <button
                       type="button"
                       className="gv-btn gv-btn-accent"
                       onClick={async () => {
-                        if (!client) return;
+                        const reqClient = client;
+                        if (!reqClient) return;
+                        const reqHostGen = hostGenRef.current;
                         try {
-                          const res = await client.call<{ mimeType: string; audioBase64: string }>('voice.synthesize', {
+                          const res = await reqClient.call<{ mimeType: string; audioBase64: string }>('voice.synthesize', {
                             text: 'GoodVibes voice is ready.',
                             ...(voicePrefProvider ? { provider: voicePrefProvider } : {}),
                             ...(voicePrefName.trim() ? { voice: voicePrefName.trim() } : {}),
                           });
-                          if (!mountedRef.current || !openRef.current) return;
+                          if (!isCurrentHost(reqClient, reqHostGen) || !openRef.current) return;
                           stopActiveAudio();
                           const audio = new Audio(`data:${res.mimeType};base64,${res.audioBase64}`);
                           activeAudioRef.current = audio;
@@ -1155,11 +1436,11 @@ export function SettingsModal(props: {
                             if (activeAudioRef.current === audio) activeAudioRef.current = null;
                           };
                           await audio.play();
-                          if (mountedRef.current && openRef.current) {
+                          if (isCurrentHost(reqClient, reqHostGen) && openRef.current) {
                             onNotify('Voice test succeeded', 'success');
                           }
                         } catch (err) {
-                          if (mountedRef.current && openRef.current) onNotify(errMsg(err), 'error');
+                          if (isCurrentHost(reqClient, reqHostGen) && openRef.current) notifyRpcErr(err);
                         }
                       }}
                     >
@@ -1180,7 +1461,7 @@ export function SettingsModal(props: {
                         const next = e.target.checked;
                         setWakeWordEnabled(next);
                         setWakeSettingsInStorage(next, wakeWordPhrase);
-                        void client?.call('settings.set', { key: 'voice.wake.enabled', value: next }).catch(() => {});
+                        void callWithStepUp('settings.set', { key: 'voice.wake.enabled', value: next }).catch(() => {});
                       }}
                     />
                     Enable wake-word listening in this browser
@@ -1238,23 +1519,28 @@ export function SettingsModal(props: {
                       className="gv-btn gv-btn-accent"
                       disabled={pairingAssessment.posture === 'invalid'}
                       onClick={async () => {
-                        if (!client) return;
+                        const reqClient = client;
+                        if (!reqClient) return;
+                        const reqHostGen = hostGenRef.current;
                         const assessment = assessPairingOrigin(pairingBaseOrigin);
                         if (assessment.posture === 'invalid') {
                           onNotify(assessment.warning ?? 'Enter a valid http:// or https:// pairing origin', 'error');
                           return;
                         }
-                        const effectiveOrigin = savePairingOrigin(assessment.origin) ?? assessment.origin;
+                        const effectiveOrigin = savePairingOrigin(assessment.origin, reqClient) ?? assessment.origin;
                         try {
-                          const qr = await client.call<{ code: string; url: string; svg: string }>('remote.pairingQr', {
+                          const qr = await callWithStepUp<{ code: string; url: string; svg: string }>('remote.pairingQr', {
                             baseUrl: effectiveOrigin,
                             ttlMs: 300_000,
                           });
+                          if (!isCurrentHost(reqClient, reqHostGen)) return;
                           setPairCode(qr.code);
                           setPairUrl(qr.url);
                           setPairQrSvg(qr.svg);
                           onNotify('Generated pairing QR code', 'success');
-                        } catch (err) { onNotify(errMsg(err), 'error'); }
+                        } catch (err) {
+                          if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                        }
                       }}
                     >
                       <QrCode size={13} /> Generate Pairing QR
@@ -1305,14 +1591,19 @@ export function SettingsModal(props: {
                         checked={m.enabled}
                         disabled={m.builtIn}
                         onChange={async (e) => {
-                          if (!client) return;
+                          const reqClient = client;
+                          if (!reqClient) return;
+                          const reqHostGen = hostGenRef.current;
+                          const checked = e.target.checked;
                           try {
-                            await client.call('modules.setEnabled', { moduleId: m.id, enabled: e.target.checked });
-                            const refreshed = await client.call<{ modules: ModuleEntry[] }>('modules.list', {});
+                            await callWithStepUp('modules.setEnabled', { moduleId: m.id, enabled: checked });
+                            if (!isCurrentHost(reqClient, reqHostGen)) return;
+                            const refreshed = await reqClient.call<{ modules: ModuleEntry[] }>('modules.list', {});
+                            if (!isCurrentHost(reqClient, reqHostGen)) return;
                             setModules(refreshed.modules);
-                            onNotify(`${e.target.checked ? 'Enabled' : 'Disabled'} ${m.name}`, 'info');
+                            onNotify(`${checked ? 'Enabled' : 'Disabled'} ${m.name}`, 'info');
                           } catch (err) {
-                            onNotify(errMsg(err), 'error');
+                            if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                           }
                         }}
                       />
@@ -1341,21 +1632,24 @@ export function SettingsModal(props: {
                     type="button"
                     className="gv-btn gv-btn-accent"
                     onClick={async () => {
-                      if (!client) return;
+                      const reqClient = client;
+                      if (!reqClient) return;
+                      const reqHostGen = hostGenRef.current;
                       try {
-                        const rep = await client.call<{
+                        const rep = await callWithStepUp<{
                           projectsImported: number;
                           sessionsImported: number;
                           memoriesImported: number;
                           archived?: { archivedEntries: string[] };
                         }>('v3.import', archiveV3AfterImport ? { archiveV3: true } : {});
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
                         const archivedNote = rep.archived && rep.archived.archivedEntries.length > 0
                           ? ` · archived ${rep.archived.archivedEntries.length} legacy v3 items to ~/.goodvibes/v3`
                           : '';
                         setImportStatus(`Imported ${rep.projectsImported} projects, ${rep.sessionsImported} sessions, ${rep.memoriesImported} memories${archivedNote}`);
                         onNotify('Completed GoodVibes v3 import', 'success');
                       } catch (err) {
-                        onNotify(errMsg(err), 'error');
+                        if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                       }
                     }}
                   >
@@ -1380,6 +1674,19 @@ export function SettingsModal(props: {
       </div>
     </div>
     <ConfirmDialog
+      open={confirmSecurityAction !== null}
+      title={confirmSecurityAction?.title ?? ''}
+      message={confirmSecurityAction?.message ?? ''}
+      confirmLabel={confirmSecurityAction?.confirmLabel ?? 'Confirm'}
+      danger
+      onCancel={() => setConfirmSecurityAction(null)}
+      onConfirm={() => {
+        const pending = confirmSecurityAction;
+        setConfirmSecurityAction(null);
+        if (pending) void pending.run();
+      }}
+    />
+    <ConfirmDialog
       open={confirmYoloMode}
       title="Enable YOLO! Permission Mode?"
       message="YOLO! auto-approves tool execution without asking, keeping only your hard Never-Run rails, OS sandboxing, and payment-card containment active. Continue?"
@@ -1388,11 +1695,26 @@ export function SettingsModal(props: {
       onCancel={() => setConfirmYoloMode(false)}
       onConfirm={() => {
         setConfirmYoloMode(false);
-        void client
-          ?.call('permissions.setMode', { mode: 'yolo' })
-          .then(() => onNotify('Permission mode set to yolo', 'success'))
-          .catch((err) => onNotify(errMsg(err), 'error'));
+        const reqClient = client;
+        if (!reqClient || state.connection !== 'connected') return;
+        const reqHostGen = hostGenRef.current;
+        void callWithStepUp('permissions.setMode', { mode: 'yolo' })
+          .then(() => {
+            if (isCurrentHost(reqClient, reqHostGen)) {
+              onNotify('Permission mode set to yolo', 'success');
+            }
+          })
+          .catch((err) => {
+            if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+          });
       }}
+    />
+    <StepUpVerificationModal
+      open={pendingPrompt !== null}
+      prompt={pendingPrompt}
+      client={client}
+      onCancel={handleCancel}
+      onVerified={handleVerified}
     />
     </>
   );

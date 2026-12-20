@@ -8,7 +8,7 @@ import { redactLocalText } from '@goodvibes/redaction';
 import { composedCheckoutVerificationBattery } from './batteries.ts';
 import { BrowserCheckoutDriver } from './browser-checkout-driver.ts';
 import { CardMaterialStore, type CardSecretPort } from './card-material.ts';
-import { CardMaterialRedactor } from './card-redaction.ts';
+import { CardMaterialRedactor, type CardFieldGuard } from './card-redaction.ts';
 import { extractAndVerifyCheckout } from './checkout-extraction.ts';
 import {
   assertAllowedApprovalTransport,
@@ -21,7 +21,14 @@ import {
 } from './checkout-flow.ts';
 import { repriceCheckout } from './checkout-repricing.ts';
 import { extractCanonicalHostname, registrableDomain, type CheckoutBrowserEngine } from './fill-card.ts';
-import { convertMinorUnitsToUsd, parseMinorUnits } from './money.ts';
+import {
+  convertMinorUnitsToUsd,
+  formatMinorUnits,
+  ISO_4217_CURRENCY_RE,
+  normalizeCurrencyCode,
+  parseMinorUnits,
+  stripInvisibleFormatChars,
+} from './money.ts';
 import { evaluatePaymentTaintWithLedger, type PaymentIntentOrigin } from './taint-gate.ts';
 
 export interface TokenizedPaymentProfile {
@@ -74,6 +81,7 @@ export class PaymentVaultStore {
   constructor(
     private readonly db: Database,
     private readonly getExtraSecrets?: () => readonly string[],
+    private readonly redactor?: CardFieldGuard,
   ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_payment_profiles (
@@ -155,9 +163,16 @@ export class PaymentVaultStore {
     }
     assertNoRawCardOrCvv(input.label, 'label');
     assertNoRawCardOrCvv(input.brand, 'brand');
+    if (this.redactor?.containsLiveMaterial(JSON.stringify({ label: input.label, brand: input.brand }))) {
+      throw new Error('Refused payments.registerProfile: live card material detected in payment profile payload.');
+    }
     const extra = this.getExtraSecrets?.();
-    const label = redactLocalText(input.label.trim(), extra);
-    const brand = redactLocalText(input.brand.trim(), extra);
+    const scrub = (raw: string): string => {
+      const base = redactLocalText(raw.trim(), extra);
+      return this.redactor ? this.redactor.redact(base) : base;
+    };
+    const label = scrub(input.label);
+    const brand = scrub(input.brand);
     if (!label || !brand) throw new Error('Payment profile label and brand cannot be empty');
 
     const id = `pay_${randomUUID().slice(0, 10)}`;
@@ -211,6 +226,18 @@ export class PaymentVaultStore {
     }));
   }
 
+  private rawDailySpentUsd(profileId: string, now = new Date()): number {
+    const dayStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    return this.db.query<{ total: number | null }, [string, number]>(
+      'SELECT SUM(amount_usd) AS total FROM mod_payment_ledger WHERE profile_id = ? AND created_at >= ?',
+    ).get(profileId, dayStart)?.total ?? 0;
+  }
+
+  private static ceilUsdCents(amount: number): number {
+    if (!Number.isFinite(amount) || amount <= 0) return 0;
+    return Math.ceil(amount * 100 - 1e-9) / 100;
+  }
+
   checkSpendCap(
     profileId: string,
     amountUsd: number,
@@ -228,7 +255,15 @@ export class PaymentVaultStore {
     if (profile.expYear < nowYear || (profile.expYear === nowYear && profile.expMonth < nowMonth)) {
       return { allowed: false, reason: `Card ending in ${profile.last4} is expired (${profile.expMonth}/${profile.expYear})` };
     }
-    const currency = (options?.currency ?? 'USD').trim().toUpperCase() || 'USD';
+    let currency: string;
+    try {
+      currency = normalizeCurrencyCode(options?.currency);
+    } catch {
+      return {
+        allowed: false,
+        reason: 'Invalid currency code: expected a 3-letter ISO-4217 code (e.g. USD, EUR, JPY).',
+      };
+    }
     let effectiveUsd = amountUsd;
     if (currency !== 'USD') {
       const minor = parseMinorUnits(amountUsd, currency);
@@ -236,7 +271,7 @@ export class PaymentVaultStore {
       if (converted === null) {
         return {
           allowed: false,
-          reason: `Unsupported non-USD currency "${currency}" without an explicit verified fxRateToUsd — refusing to compare raw ${currency} against USD spend cap.`,
+          reason: `Unsupported non-USD currency "${currency}" without an operator-configured fxRatesToUsd rate (caller fxRateToUsd overrides are not permitted) — refusing to compare raw ${currency} against USD spend cap.`,
         };
       }
       effectiveUsd = converted;
@@ -244,16 +279,17 @@ export class PaymentVaultStore {
     if (effectiveUsd <= 0 || !Number.isFinite(effectiveUsd)) {
       return { allowed: false, reason: 'Invalid transaction amount' };
     }
-    if (effectiveUsd > profile.spendLimitUsd) {
-      return { allowed: false, reason: `Amount $${effectiveUsd.toFixed(2)} exceeds profile spend cap $${profile.spendLimitUsd.toFixed(2)}`, resolvedAmountUsd: effectiveUsd };
+    if (effectiveUsd > profile.spendLimitUsd + 1e-9) {
+      return { allowed: false, reason: `Amount $${PaymentVaultStore.ceilUsdCents(effectiveUsd).toFixed(2)} exceeds profile spend cap $${profile.spendLimitUsd.toFixed(2)}`, resolvedAmountUsd: effectiveUsd };
     }
-    const budget = this.budgetStatus(profileId, now);
+    const rawDaily = this.rawDailySpentUsd(profileId, now);
     const reserved = Math.max(0, options?.reservedUsd ?? 0);
-    const projectedDaily = Math.round((budget.dailySpentUsd + reserved + effectiveUsd) * 100) / 100;
-    if (projectedDaily > profile.spendLimitUsd) {
+    const projectedRaw = rawDaily + reserved + effectiveUsd;
+    const projectedDaily = PaymentVaultStore.ceilUsdCents(projectedRaw);
+    if (projectedRaw > profile.spendLimitUsd + 1e-9) {
       return {
         allowed: false,
-        reason: `Cumulative daily spend ($${projectedDaily.toFixed(2)}, including $${reserved.toFixed(2)} reserved by open windows) exceeds profile cap $${profile.spendLimitUsd.toFixed(2)}`,
+        reason: `Cumulative daily spend ($${projectedDaily.toFixed(2)}, including $${PaymentVaultStore.ceilUsdCents(reserved).toFixed(2)} reserved by open windows) exceeds profile cap $${profile.spendLimitUsd.toFixed(2)}`,
         resolvedAmountUsd: effectiveUsd,
       };
     }
@@ -276,7 +312,7 @@ export class PaymentVaultStore {
     readonly preReserved?: boolean | undefined;
     readonly reservedUsd?: number | undefined;
   }): PurchaseLedgerEntry {
-    const currency = (input.currency ?? 'USD').trim().toUpperCase() || 'USD';
+    const currency = normalizeCurrencyCode(input.currency);
     if (currency !== 'USD' && (typeof input.fxRateToUsd !== 'number' || !Number.isFinite(input.fxRateToUsd) || input.fxRateToUsd <= 0)) {
       throw new Error(`Refused to record non-USD (${currency}) purchase in USD ledger without an explicit verified fxRateToUsd.`);
     }
@@ -296,10 +332,17 @@ export class PaymentVaultStore {
     }
     assertNoRawCardOrCvv(input.merchant, 'merchant');
     if (input.note) assertNoRawCardOrCvv(input.note, 'note');
+    if (!input.preReserved && this.redactor?.containsLiveMaterial(JSON.stringify({ merchant: input.merchant, note: input.note }))) {
+      throw new Error('Refused recordPurchase: live card material detected in purchase payload.');
+    }
     const id = `pur_${randomUUID().slice(0, 10)}`;
     const extra = this.getExtraSecrets?.();
-    const merchant = redactLocalText(input.merchant.trim(), extra);
-    const note = input.note ? redactLocalText(input.note.trim(), extra) : undefined;
+    const scrub = (raw: string): string => {
+      const base = redactLocalText(raw.trim(), extra);
+      return this.redactor ? this.redactor.redact(base) : base;
+    };
+    const merchant = scrub(input.merchant);
+    const note = input.note ? scrub(input.note) : undefined;
     const createdAt = (input.now ?? new Date()).getTime();
     this.db.query(
       'INSERT INTO mod_payment_ledger (id, profile_id, merchant, amount_usd, currency, amount_minor, fx_rate_to_usd, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -351,17 +394,33 @@ export class PaymentVaultStore {
       createdAt: r.created_at,
     }));
     return {
-      dailySpentUsd: Math.round(daily * 100) / 100,
-      monthlySpentUsd: Math.round(monthly * 100) / 100,
+      dailySpentUsd: PaymentVaultStore.ceilUsdCents(daily),
+      monthlySpentUsd: PaymentVaultStore.ceilUsdCents(monthly),
       recent,
     };
   }
 
   addAddress(addr: Omit<ShippingAddressRecord, 'id'>): ShippingAddressRecord {
     const extra = this.getExtraSecrets?.();
+    if (
+      this.redactor?.containsLiveMaterial(
+        JSON.stringify({
+          label: addr.label,
+          recipient: addr.recipient,
+          street: addr.street,
+          city: addr.city,
+          region: addr.region,
+          postalCode: addr.postalCode,
+          country: addr.country,
+        }),
+      )
+    ) {
+      throw new Error('Refused payments.addresses.add: live card material detected in shipping address payload.');
+    }
     const cleanField = (val: string, fieldName: string): string => {
       assertNoRawCardOrCvv(val, `shipping address ${fieldName}`);
-      return redactLocalText(val.trim(), extra);
+      const base = redactLocalText(val.trim(), extra);
+      return this.redactor ? this.redactor.redact(base) : base;
     };
     const record: ShippingAddressRecord = {
       id: `addr_${randomUUID().slice(0, 10)}`,
@@ -410,7 +469,11 @@ export class PaymentVaultStore {
       throw new Error(`Unknown payment profile: ${rule.profileId}`);
     }
     assertNoRawCardOrCvv(rule.merchantPattern, 'standing rule merchantPattern');
-    const merchantPattern = redactLocalText(rule.merchantPattern.trim(), this.getExtraSecrets?.()).toLowerCase();
+    if (this.redactor?.containsLiveMaterial(rule.merchantPattern)) {
+      throw new Error('Refused payments.standing.add: live card material detected in standing rule payload.');
+    }
+    const basePattern = redactLocalText(rule.merchantPattern.trim(), this.getExtraSecrets?.());
+    const merchantPattern = (this.redactor ? this.redactor.redact(basePattern) : basePattern).toLowerCase();
     if (!merchantPattern) throw new Error('Standing rule merchantPattern cannot be empty');
     const domainPart = merchantPattern.startsWith('*.') ? merchantPattern.slice(2) : merchantPattern;
     const validDomainRe = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$/;
@@ -507,7 +570,7 @@ export function createPaymentsModule(
   const cardStore = new CardMaterialStore(options?.cardSecrets);
 
   const getStore = (): PaymentVaultStore => {
-    if (!store) store = new PaymentVaultStore(db, options?.getExtraSecrets);
+    if (!store) store = new PaymentVaultStore(db, options?.getExtraSecrets, redactor);
     return store;
   };
   const getWindows = (): PurchaseWindowManager => {
@@ -515,10 +578,107 @@ export function createPaymentsModule(
     return windows;
   };
 
-  const resolveFxRate = (currency: string, explicitRate?: number): number | undefined => {
-    if (explicitRate !== undefined) return explicitRate;
+  // Strictly resolve FX rates from operator-configured table only; never trust caller-supplied overrides.
+  const resolveFxRate = (currency: string): number | undefined => {
     const code = currency.trim().toUpperCase();
-    return options?.fxRatesToUsd?.[code];
+    const rate = options?.fxRatesToUsd?.[code];
+    return typeof rate === 'number' && Number.isFinite(rate) && rate > 0 ? rate : undefined;
+  };
+
+  // Per-window and per-(session, page) in-flight locks to serialize fillCard vs submit and block half-filled checkouts.
+  const MAX_PARTIAL_FILL_LOCKS = 512;
+  const inFlightFillWindows = new Set<string>();
+  const inFlightFillPages = new Set<string>();
+  const inFlightSubmitWindows = new Set<string>();
+  const inFlightSubmitPages = new Set<string>();
+  const partialFillFailedWindows = new Set<string>();
+  const partialFillFailedPages = new Set<string>();
+  const partialFillPagesByWindow = new Map<string, Set<string>>();
+  const checkoutPageKey = (sessionId: string, pageId: string): string => `${sessionId}\0${pageId}`;
+  const isTerminalWindowState = (state: string): boolean =>
+    state === 'confirmed'
+    || state === 'denied'
+    || state === 'cancelled'
+    || state === 'expired'
+    || state === 'aborted_on_boot';
+
+  const pruneStalePartialFillLocks = (): void => {
+    const now = Date.now();
+    const mgr = windows;
+    if (mgr) {
+      for (const wid of [...partialFillFailedWindows]) {
+        const w = mgr.getWindow(wid);
+        if (!w || isTerminalWindowState(w.state) || w.expiresAt <= now) {
+          partialFillFailedWindows.delete(wid);
+          partialFillPagesByWindow.delete(wid);
+        }
+      }
+    }
+    const eng = options?.browserEngine?.();
+    if (eng) {
+      for (const pk of [...partialFillFailedPages]) {
+        const sepIdx = pk.indexOf('\0');
+        const pid = sepIdx >= 0 ? pk.slice(sepIdx + 1) : '';
+        if (!pid || eng.getPageUrl(pid) === undefined) {
+          partialFillFailedPages.delete(pk);
+          for (const [wid, pks] of partialFillPagesByWindow.entries()) {
+            pks.delete(pk);
+            if (pks.size === 0) partialFillPagesByWindow.delete(wid);
+          }
+        }
+      }
+    }
+  };
+
+  const markPartialFillFailed = (windowId: string, pageKey: string): void => {
+    pruneStalePartialFillLocks();
+    if (!partialFillFailedWindows.has(windowId) && partialFillFailedWindows.size >= MAX_PARTIAL_FILL_LOCKS) {
+      const oldest = partialFillFailedWindows.values().next().value;
+      if (oldest !== undefined) {
+        partialFillFailedWindows.delete(oldest);
+        partialFillPagesByWindow.delete(oldest);
+      }
+    }
+    if (!partialFillFailedPages.has(pageKey) && partialFillFailedPages.size >= MAX_PARTIAL_FILL_LOCKS) {
+      const oldest = partialFillFailedPages.values().next().value;
+      if (oldest !== undefined) partialFillFailedPages.delete(oldest);
+    }
+    partialFillFailedWindows.add(windowId);
+    partialFillFailedPages.add(pageKey);
+    const set = partialFillPagesByWindow.get(windowId) ?? new Set<string>();
+    set.add(pageKey);
+    partialFillPagesByWindow.set(windowId, set);
+  };
+
+  const clearPartialFillLocksForWindow = (windowId: string): void => {
+    partialFillFailedWindows.delete(windowId);
+    const linkedPages = partialFillPagesByWindow.get(windowId);
+    partialFillPagesByWindow.delete(windowId);
+    if (linkedPages) {
+      const eng = options?.browserEngine?.();
+      for (const pk of linkedPages) {
+        const sepIdx = pk.indexOf('\0');
+        const pid = sepIdx >= 0 ? pk.slice(sepIdx + 1) : '';
+        // Only drop page-level lockout on window cancel/deny if the page is already closed;
+        // if the page is still open with partially filled DOM inputs, keep the page locked until
+        // a clean fillCard succeeds or the page closes.
+        if (!eng || !pid || eng.getPageUrl(pid) === undefined) {
+          partialFillFailedPages.delete(pk);
+        }
+      }
+    }
+    pruneStalePartialFillLocks();
+  };
+
+  const clearPartialFillLocksOnCleanFill = (windowId: string, pageKey: string): void => {
+    partialFillFailedWindows.delete(windowId);
+    partialFillFailedPages.delete(pageKey);
+    const linked = partialFillPagesByWindow.get(windowId);
+    if (linked) {
+      linked.delete(pageKey);
+      if (linked.size === 0) partialFillPagesByWindow.delete(windowId);
+    }
+    pruneStalePartialFillLocks();
   };
 
   return defineModule({
@@ -559,6 +719,24 @@ export function createPaymentsModule(
       ],
     },
     setup(ctx) {
+      const currencyCodeSchema = z
+        .string()
+        .transform((s) => stripInvisibleFormatChars(s).trim().toUpperCase())
+        .refine((s) => ISO_4217_CURRENCY_RE.test(s), {
+          message: 'Invalid currency code: expected a 3-letter ISO-4217 code (e.g. USD, EUR, JPY).',
+        });
+      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
+        if (sessionId !== undefined && sessionId.trim().length === 0) {
+          throw new Error(`Refused ${method}: sessionId cannot be empty or whitespace-only.`);
+        }
+        const normalized = sessionId?.trim();
+        if (options?.isNonOwnerSession?.(normalized ?? '')) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session${normalized ? ` "${normalized}"` : ''} cannot execute payment operations.`,
+          );
+        }
+        return normalized;
+      };
       const s = getStore();
       const w = getWindows();
       w.runRecoverySweep();
@@ -594,15 +772,14 @@ export function createPaymentsModule(
         inputSchema: z.object({
           profileId: z.string().min(1),
           amountUsd: z.number().positive(),
-          currency: z.string().optional(),
-          fxRateToUsd: z.number().positive().optional(),
+          currency: currencyCodeSchema.optional(),
         }),
         handler: async (p) => {
-          const currency = (p.currency ?? 'USD').trim().toUpperCase() || 'USD';
+          const currency = normalizeCurrencyCode(p.currency);
           return getStore().checkSpendCap(p.profileId, p.amountUsd, new Date(), {
             reservedUsd: getWindows().reservedUsdForProfile(p.profileId),
             currency,
-            fxRateToUsd: resolveFxRate(currency, p.fxRateToUsd),
+            fxRateToUsd: resolveFxRate(currency),
           });
         },
       });
@@ -615,26 +792,24 @@ export function createPaymentsModule(
           merchant: z.string().trim().min(1),
           amountUsd: z.number().positive(),
           note: z.string().optional(),
-          sessionId: z.string().min(1).optional(),
+          sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
-          if (p.sessionId && options?.isNonOwnerSession?.(p.sessionId)) {
-            throw new Error(`Refused payments.recordPurchase: non-owner / peer-exposed session "${p.sessionId}" cannot execute payment mutations.`);
-          }
-          if (redactor.containsLiveMaterial(JSON.stringify({ merchant: p.merchant, note: p.note }), p.sessionId)) {
+          const sessionId = assertOwnerSession('payments.recordPurchase', p.sessionId);
+          if (redactor.containsLiveMaterial(JSON.stringify({ merchant: p.merchant, note: p.note }), sessionId)) {
             throw new Error('Refused payments.recordPurchase: live card material detected in purchase payload.');
           }
           const sessionExposed = Boolean(
-            p.sessionId && (
-              options?.isSessionExposed?.(p.sessionId)
-              || options?.taintLedger?.hasSources(p.sessionId)
-              || options?.taintLedger?.isIncomplete(p.sessionId)
+            sessionId && (
+              options?.isSessionExposed?.(sessionId)
+              || options?.taintLedger?.hasSources(sessionId)
+              || options?.taintLedger?.isIncomplete(sessionId)
             ),
           );
-          if (p.sessionId && sessionExposed) {
-            throw new Error(`Refused autonomous purchase for exposed session "${p.sessionId}" — clear untrusted exposure or confirm directly outside the exposed turn.`);
+          if (sessionId && sessionExposed) {
+            throw new Error(`Refused autonomous purchase for exposed session "${sessionId}" — clear untrusted exposure or confirm directly outside the exposed turn.`);
           }
-          if (!p.sessionId && options?.hasAnyExposedSession?.()) {
+          if (!sessionId && options?.hasAnyExposedSession?.()) {
             throw new Error('Refused purchase without sessionId while an active session has untrusted exposure — specify a clean sessionId or clear exposure first.');
           }
           return getStore().recordPurchase({
@@ -688,6 +863,7 @@ export function createPaymentsModule(
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
           getWindows().cancelProfileWindows(p.id);
+          pruneStalePartialFillLocks();
           cardStore.deleteCardMaterial(p.id);
           return { deleted: getStore().deleteProfile(p.id) };
         },
@@ -698,25 +874,23 @@ export function createPaymentsModule(
         description: 'Run single-request fused System One pre-checkout verification (merchant, cart, terms, recurring, shipping; never accepts raw PAN/CVV)',
         inputSchema: z.object({
           sessionId: z.string().trim().min(1),
-          requestedStore: z.string().min(1),
-          domain: z.string().min(1),
-          merchantName: z.string().min(1),
-          requestedItem: z.string().min(1),
+          requestedStore: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
+          domain: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
+          merchantName: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
+          requestedItem: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
           requestedQuantity: z.number().int().positive(),
-          item: z.string().min(1),
+          item: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
           quantity: z.number().int().positive(),
-          unitPrice: z.string().min(1),
-          total: z.string().min(1),
+          unitPrice: z.string().trim().min(1),
+          total: z.string().trim().min(1),
           terms: z.string(),
           shippingName: z.string().optional(),
           shippingCost: z.string().optional(),
-          shippingAddressId: z.string().optional(),
-          currency: z.string().optional(),
+          shippingAddressId: z.string().trim().min(1).optional(),
+          currency: currencyCodeSchema.optional(),
         }),
         handler: async (p) => {
-          if (options?.isNonOwnerSession?.(p.sessionId)) {
-            throw new Error(`Refused payments.verifyCheckout: non-owner / peer-exposed session "${p.sessionId}" cannot verify payment checkouts.`);
-          }
+          const sessionId = assertOwnerSession('payments.verifyCheckout', p.sessionId)!;
           assertNoRawCardOrCvv(p.requestedStore, 'requestedStore');
           assertNoRawCardOrCvv(p.domain, 'domain');
           assertNoRawCardOrCvv(p.merchantName, 'merchantName');
@@ -739,16 +913,16 @@ export function createPaymentsModule(
             ...(p.shippingName !== undefined ? { shippingName: p.shippingName } : {}),
             ...(p.shippingCost !== undefined ? { shippingCost: p.shippingCost } : {}),
           };
-          if (redactor.containsLiveMaterial(JSON.stringify(rawInputs), p.sessionId)) {
+          if (redactor.containsLiveMaterial(JSON.stringify(rawInputs), sessionId)) {
             throw new Error('Refused payments.verifyCheckout: live card material detected in verification payload.');
           }
           const shippingAddr = p.shippingAddressId ? getStore().getAddress(p.shippingAddressId) : null;
           if (p.shippingAddressId && !shippingAddr) {
             throw new Error(`Unknown shipping address: ${p.shippingAddressId}`);
           }
-          const currency = (p.currency ?? 'USD').trim().toUpperCase() || 'USD';
+          const currency = normalizeCurrencyCode(p.currency);
           const parsedTotalMinor = parseMinorUnits(p.total, currency);
-          const scrub = (raw: string): string => redactor.redact(redactLocalText(raw, options?.getExtraSecrets?.()), p.sessionId);
+          const scrub = (raw: string): string => redactor.redact(redactLocalText(raw, options?.getExtraSecrets?.()), sessionId);
           const safeState = {
             requestedStore: scrub(p.requestedStore),
             domain: scrub(p.domain),
@@ -851,8 +1025,11 @@ export function createPaymentsModule(
         method: 'payments.card.status',
         riskClass: 'admin',
         description: 'Inspect non-secret card storage status (last4/expiry presence only)',
-        inputSchema: z.object({ profileId: z.string().min(1), sessionId: z.string().optional() }),
-        handler: async (p) => cardStore.summarize(p.profileId, p.sessionId),
+        inputSchema: z.object({ profileId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
+        handler: async (p) => {
+          const sessionId = assertOwnerSession('payments.card.status', p.sessionId);
+          return cardStore.summarize(p.profileId, sessionId);
+        },
       });
       ctx.registerRpc({
         method: 'payments.card.delete',
@@ -866,21 +1043,19 @@ export function createPaymentsModule(
         riskClass: 'admin',
         description: 'Supply an ephemeral in-memory CVV/CVC for an active checkout session (server-verified local/paired transport only)',
         inputSchema: z.object({
-          sessionId: z.string().min(1),
+          sessionId: z.string().trim().min(1),
           profileId: z.string().min(1),
           securityCode: z.string().regex(/^\d{3,4}$/),
           ttlMs: z.number().int().positive().optional(),
         }),
         handler: async (p) => {
-          if (options?.isNonOwnerSession?.(p.sessionId)) {
-            throw new Error(`Refused payments.card.setSecurityCode: non-owner / peer-exposed session "${p.sessionId}" cannot set card security codes.`);
-          }
+          const sessionId = assertOwnerSession('payments.card.setSecurityCode', p.sessionId)!;
           const transport = options?.resolveEntryTransport?.('payments.card.setSecurityCode') ?? 'remote-unpaired';
           assertAllowedCardEntryTransport(transport);
           const profile = getStore().listProfiles().find((pr) => pr.id === p.profileId);
           if (!profile) throw new Error(`Unknown payment profile: ${p.profileId}`);
-          cardStore.setEphemeralSecurityCode(p.sessionId, p.profileId, p.securityCode, p.ttlMs);
-          return { ok: true, profileId: p.profileId, sessionId: p.sessionId };
+          cardStore.setEphemeralSecurityCode(sessionId, p.profileId, p.securityCode, p.ttlMs);
+          return { ok: true, profileId: p.profileId, sessionId };
         },
       });
 
@@ -892,7 +1067,7 @@ export function createPaymentsModule(
         inputSchema: z.object({
           merchantName: z.string().min(1),
           merchantDomain: z.string().min(1),
-          currency: z.string().optional(),
+          currency: currencyCodeSchema.optional(),
           items: z.array(z.object({
             name: z.string().min(1),
             quantity: z.union([z.number(), z.string()]),
@@ -914,30 +1089,28 @@ export function createPaymentsModule(
         riskClass: 'admin',
         description: 'Evaluate a late checkout total change (deterministic + System One checkoutRepriceBattery)',
         inputSchema: z.object({
-          sessionId: z.string().min(1).optional(),
+          sessionId: z.string().trim().min(1).optional(),
           approvedTotal: z.union([z.number(), z.string()]),
           newTotal: z.union([z.number(), z.string()]),
-          currency: z.string().default('USD'),
-          approvedItemsSummary: z.string().min(1),
-          reason: z.string().min(1),
+          currency: currencyCodeSchema.default('USD'),
+          approvedItemsSummary: z.string().trim().min(1),
+          reason: z.string().trim().min(1),
           maxAutoIncreaseMinor: z.number().int().min(0).optional(),
         }),
         handler: async (p) => {
-          if (p.sessionId && options?.isNonOwnerSession?.(p.sessionId)) {
-            throw new Error(`Refused payments.checkout.reprice: non-owner / peer-exposed session "${p.sessionId}" cannot reprice checkouts.`);
-          }
+          const sessionId = assertOwnerSession('payments.checkout.reprice', p.sessionId);
           assertNoRawCardOrCvv(p.approvedItemsSummary, 'approvedItemsSummary');
           assertNoRawCardOrCvv(p.reason, 'reason');
-          if (redactor.containsLiveMaterial(JSON.stringify({ approvedItemsSummary: p.approvedItemsSummary, reason: p.reason }), p.sessionId)) {
+          if (redactor.containsLiveMaterial(JSON.stringify({ approvedItemsSummary: p.approvedItemsSummary, reason: p.reason }), sessionId)) {
             throw new Error('Refused payments.checkout.reprice: live card material detected in repricing payload.');
           }
-          const currency = p.currency ?? 'USD';
+          const currency = normalizeCurrencyCode(p.currency);
           const approvedMinor = parseMinorUnits(p.approvedTotal, currency);
           const newMinor = parseMinorUnits(p.newTotal, currency);
           if (approvedMinor === null || newMinor === null) {
             throw new Error('Invalid approvedTotal or newTotal amount');
           }
-          const scrub = (raw: string): string => redactor.redact(redactLocalText(raw, options?.getExtraSecrets?.()), p.sessionId);
+          const scrub = (raw: string): string => redactor.redact(redactLocalText(raw, options?.getExtraSecrets?.()), sessionId);
           return repriceCheckout({
             approvedTotalMinor: approvedMinor,
             newTotalMinor: newMinor,
@@ -957,21 +1130,20 @@ export function createPaymentsModule(
         riskClass: 'admin',
         description: 'Open an owner-approval purchase window after verifying taint origin, currency FX, spend cap reservation, standing rules, and checkout verification',
         inputSchema: z.object({
-          sessionId: z.string().min(1),
-          profileId: z.string().min(1),
-          merchantName: z.string().min(1),
-          merchantDomain: z.string().min(1),
-          checkoutUrl: z.string().min(1).optional(),
-          summary: z.string().min(1),
-          item: z.string().min(1).optional(),
+          sessionId: z.string().trim().min(1),
+          profileId: z.string().trim().min(1),
+          merchantName: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
+          merchantDomain: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
+          checkoutUrl: z.string().trim().min(1).optional(),
+          summary: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
+          item: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters').optional(),
           quantity: z.number().int().positive().optional(),
           totalMinor: z.number().int().positive(),
-          currency: z.string().default('USD'),
-          fxRateToUsd: z.number().positive().optional(),
+          currency: currencyCodeSchema.default('USD'),
           intentOrigin: z.enum(['owner', 'content']).optional(),
           merchantDiscovered: z.boolean().optional(),
-          verificationId: z.string().min(1).optional(),
-          shippingAddressId: z.string().min(1).optional(),
+          verificationId: z.string().trim().min(1).optional(),
+          shippingAddressId: z.string().trim().min(1).optional(),
           autoApproveStanding: z.boolean().optional(),
           ttlMs: z.number().int().positive().optional(),
         }),
@@ -1008,48 +1180,59 @@ export function createPaymentsModule(
             );
           }
 
-          if (options?.isNonOwnerSession?.(p.sessionId)) {
-            throw new Error(`Refused payments.windows.open: non-owner / peer-exposed session "${p.sessionId}" cannot open purchase windows.`);
-          }
+          const sessionId = assertOwnerSession('payments.windows.open', p.sessionId)!;
           const sessionExposed = Boolean(
-            options?.isSessionExposed?.(p.sessionId)
-            || options?.taintLedger?.hasSources(p.sessionId)
-            || options?.taintLedger?.isIncomplete(p.sessionId),
+            options?.isSessionExposed?.(sessionId)
+            || options?.taintLedger?.hasSources(sessionId)
+            || options?.taintLedger?.isIncomplete(sessionId),
           );
+          const currency = normalizeCurrencyCode(p.currency);
           const origin: PaymentIntentOrigin = p.intentOrigin ?? 'owner';
+          const extraSecrets = options?.getExtraSecrets?.();
+          const scrubTaintField = (value: string): string =>
+            redactor.redact(redactLocalText(value, extraSecrets), p.sessionId);
+          const safeMerchantName = scrubTaintField(p.merchantName);
+          const safeCheckoutUrl = p.checkoutUrl ? scrubTaintField(p.checkoutUrl) : undefined;
+          const safeItem = scrubTaintField(p.item ?? p.summary);
+          const safeSummary = scrubTaintField(p.summary);
+          const requestedMax = formatMinorUnits(p.totalMinor, currency);
           const taint = await evaluatePaymentTaintWithLedger({
             intent: origin === 'content'
               ? {
                   origin: 'content',
-                  merchant: p.merchantName,
+                  merchant: safeMerchantName,
                   merchantDomain: normalizedMerchantDomain,
-                  ...(p.checkoutUrl ? { checkoutUrl: p.checkoutUrl } : {}),
-                  item: p.item ?? p.summary,
-                  summary: p.summary,
+                  ...(safeCheckoutUrl ? { checkoutUrl: safeCheckoutUrl } : {}),
+                  item: safeItem,
+                  summary: safeSummary,
+                  requestedMax,
                 }
               : {
                   origin: 'owner',
-                  merchantDiscovered: Boolean(p.merchantDiscovered),
-                  merchant: p.merchantName,
+                  // Never let an untrusted RPC caller suppress exact-match taint checks on
+                  // merchant/merchantDomain/checkoutUrl via a caller-supplied merchantDiscovered flag.
+                  merchantDiscovered: false,
+                  merchant: safeMerchantName,
                   merchantDomain: normalizedMerchantDomain,
-                  ...(p.checkoutUrl ? { checkoutUrl: p.checkoutUrl } : {}),
-                  item: p.item ?? p.summary,
-                  summary: p.summary,
+                  ...(safeCheckoutUrl ? { checkoutUrl: safeCheckoutUrl } : {}),
+                  item: safeItem,
+                  summary: safeSummary,
+                  requestedMax,
                 },
             sessionId: p.sessionId,
             sessionExposed,
             taintLedger: options?.taintLedger,
             judgmentPort: options?.judgmentPort,
+            getExtraSecrets: options?.getExtraSecrets,
           });
           if (!taint.allowed || taint.origin === 'content') {
             throw new Error(taint.reason ?? 'Refused content-initiated purchase.');
           }
 
-          const currency = (p.currency ?? 'USD').trim().toUpperCase() || 'USD';
-          const fxRate = resolveFxRate(currency, p.fxRateToUsd);
+          const fxRate = resolveFxRate(currency);
           const amountUsd = convertMinorUnitsToUsd(p.totalMinor, currency, fxRate);
           if (amountUsd === null) {
-            throw new Error(`Unsupported non-USD currency "${currency}" without an explicit verified fxRateToUsd — refusing to compare raw ${currency} against USD spend cap.`);
+            throw new Error(`Unsupported non-USD currency "${currency}" without an operator-configured fxRatesToUsd rate (caller fxRateToUsd overrides are not permitted) — refusing to compare raw ${currency} against USD spend cap.`);
           }
 
           const shippingAddr = p.shippingAddressId ? getStore().getAddress(p.shippingAddressId) : null;
@@ -1107,7 +1290,9 @@ export function createPaymentsModule(
             throw new Error('Checkout verification is required before opening a purchase window — run payments.verifyCheckout and pass verificationId.');
           }
 
-          const willAutoApproveStanding = Boolean(standingRule && p.autoApproveStanding && !taint.requiresExplicitOwnerApproval);
+          const willAutoApproveStanding = Boolean(
+            standingRule && p.autoApproveStanding && !taint.requiresExplicitOwnerApproval && !p.merchantDiscovered,
+          );
           if (willAutoApproveStanding) {
             const transport = options?.resolveEntryTransport?.('payments.windows.open') ?? 'remote-unpaired';
             assertAllowedApprovalTransport(transport);
@@ -1151,8 +1336,11 @@ export function createPaymentsModule(
         method: 'payments.windows.list',
         riskClass: 'admin',
         description: 'List purchase approval windows',
-        inputSchema: z.object({ sessionId: z.string().optional() }).optional(),
-        handler: async (p) => ({ windows: getWindows().listWindows(p?.sessionId) }),
+        inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
+        handler: async (p) => {
+          const sessionId = assertOwnerSession('payments.windows.list', p?.sessionId);
+          return { windows: getWindows().listWindows(sessionId) };
+        },
       });
       ctx.registerRpc({
         method: 'payments.windows.approve',
@@ -1185,7 +1373,9 @@ export function createPaymentsModule(
               throw new Error('Refused payment window note containing live card material.');
             }
           }
-          return getWindows().denyWindow(p.windowId, p.note);
+          const denied = getWindows().denyWindow(p.windowId, p.note);
+          clearPartialFillLocksForWindow(p.windowId);
+          return denied;
         },
       });
       ctx.registerRpc({
@@ -1201,7 +1391,9 @@ export function createPaymentsModule(
               throw new Error('Refused payment window note containing live card material.');
             }
           }
-          return getWindows().cancelWindow(p.windowId, p.note);
+          const cancelled = getWindows().cancelWindow(p.windowId, p.note);
+          clearPartialFillLocksForWindow(p.windowId);
+          return cancelled;
         },
       });
       ctx.registerRpc({
@@ -1221,11 +1413,15 @@ export function createPaymentsModule(
         }),
         handler: async (p) => {
           const transport = options?.resolveEntryTransport?.('payments.windows.reply') ?? 'remote-unpaired';
-          return getWindows().offerOwnerReply({
+          const outcome = await getWindows().offerOwnerReply({
             replyText: p.replyText,
             transport,
             ...(p.windowId ? { windowId: p.windowId } : {}),
           });
+          if (outcome.windowId && (outcome.action === 'denied' || outcome.action === 'aborted')) {
+            clearPartialFillLocksForWindow(outcome.windowId);
+          }
+          return outcome;
         },
       });
       ctx.registerRpc({
@@ -1233,7 +1429,12 @@ export function createPaymentsModule(
         riskClass: 'admin',
         description: 'Run checkout crash-recovery sweep marking expired or interrupted checkouts safely',
         inputSchema: z.object({}).optional(),
-        handler: async () => getWindows().runRecoverySweep(),
+        handler: async () => {
+          const activeInFlight = new Set<string>([...inFlightFillWindows, ...inFlightSubmitWindows]);
+          const res = getWindows().runRecoverySweep(Date.now(), { excludeWindowIds: activeInFlight });
+          pruneStalePartialFillLocks();
+          return res;
+        },
       });
 
       // Browser checkout autofill & final submit
@@ -1243,7 +1444,7 @@ export function createPaymentsModule(
         description: 'Fill isolated card material into an approved merchant checkout page (strict 4-refusal gate; never echoes card values)',
         inputSchema: z.object({
           windowId: z.string().min(1),
-          sessionId: z.string().min(1),
+          sessionId: z.string().trim().min(1),
           pageId: z.string().min(1),
           selectors: z.object({
             number: z.string().min(1),
@@ -1256,9 +1457,7 @@ export function createPaymentsModule(
           }),
         }),
         handler: async (p) => {
-          if (options?.isNonOwnerSession?.(p.sessionId)) {
-            throw new Error(`Refused payments.checkout.fillCard: non-owner / peer-exposed session "${p.sessionId}" cannot execute payment checkout autofill.`);
-          }
+          assertOwnerSession('payments.checkout.fillCard', p.sessionId);
           // Owner-approved window already gates authorization; browsing the merchant checkout page
           // exposes sessionId by definition, so we verify active owner-approved decision rather than deadlocking on exposure.
           const engine = options?.browserEngine?.();
@@ -1274,34 +1473,89 @@ export function createPaymentsModule(
             return { ok: false as const, filled: [] as const, reason };
           }
           engine.assertPageOwnedBySession?.(p.pageId, p.sessionId);
-          getWindows().claimTransition(p.windowId, ['approved'], 'filling', `Filling payment fields on page ${p.pageId}`);
+          const pageKey = checkoutPageKey(p.sessionId, p.pageId);
+          if (
+            inFlightFillWindows.has(p.windowId)
+            || inFlightFillPages.has(pageKey)
+            || inFlightSubmitWindows.has(p.windowId)
+            || inFlightSubmitPages.has(pageKey)
+          ) {
+            const reason = `Refused payments.checkout.fillCard: another checkout fill or submit operation is already in progress for window "${p.windowId}" / page "${p.pageId}".`;
+            getWindows().recordJournal(p.windowId, p.sessionId, 'fill:refused', reason);
+            throw new Error(reason);
+          }
+          pruneStalePartialFillLocks();
+          // M-5: Allow re-fill from `'filled'` (multi-step checkouts / retries) while still serializing concurrent fills
+          getWindows().claimTransition(p.windowId, ['approved', 'filled'], 'filling', `Filling payment fields on page ${p.pageId}`);
+          inFlightFillWindows.add(p.windowId);
+          inFlightFillPages.add(pageKey);
           const driver = new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort, options?.getExtraSecrets);
           let res;
           try {
-            res = await driver.fillPaymentForm({
-              decision,
-              sessionId: p.sessionId,
-              pageId: p.pageId,
-              selectors: p.selectors,
-            });
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : 'Card fill threw unexpectedly';
-            const safeMsg = redactor.redact(redactLocalText(msg, options?.getExtraSecrets?.()), p.sessionId, p.pageId);
-            getWindows().claimTransition(p.windowId, ['filling'], 'approved', `Card fill error; reverted to approved: ${safeMsg}`);
-            throw new Error('Card fill failed unexpectedly (details withheld for card containment).');
+            try {
+              res = await driver.fillPaymentForm({
+                decision,
+                sessionId: p.sessionId,
+                pageId: p.pageId,
+                selectors: p.selectors,
+                assertStillAuthorized: () => {
+                  const currentWin = getWindows().getWindow(p.windowId);
+                  if (!currentWin || currentWin.state !== 'filling' || currentWin.expiresAt <= Date.now()) {
+                    return `Refused card fill: purchase window "${p.windowId}" is no longer active for card fill (state: ${currentWin?.state ?? 'missing'}).`;
+                  }
+                  if (currentWin.sessionId !== p.sessionId) {
+                    return `Refused card fill: purchase window "${p.windowId}" session mismatch.`;
+                  }
+                  if (!getStore().getProfile(currentWin.profileId)) {
+                    return `Refused card fill: payment profile "${currentWin.profileId}" no longer exists.`;
+                  }
+                  return null;
+                },
+              });
+            } catch (err) {
+              redactor.clearFilledCardBinding(p.sessionId, p.pageId);
+              markPartialFillFailed(p.windowId, pageKey);
+              const msg = err instanceof Error ? err.message : 'Card fill threw unexpectedly';
+              const safeMsg = redactor.redact(redactLocalText(msg, options?.getExtraSecrets?.()), p.sessionId, p.pageId);
+              try {
+                getWindows().claimTransition(p.windowId, ['filling'], 'approved', `Card fill error; reverted to approved: ${safeMsg}`);
+              } catch {
+                // Window was concurrently transitioned (e.g. cancelled/denied) while fillCard was in flight
+              }
+              throw new Error('Card fill failed unexpectedly (details withheld for card containment).');
+            }
+            if (!res.ok) {
+              if (res.filled.length > 0 || res.mayHaveTyped) {
+                redactor.clearFilledCardBinding(p.sessionId, p.pageId);
+                markPartialFillFailed(p.windowId, pageKey);
+              }
+              // Revert window back to approved so operator/retry isn't stuck in `filling`
+              const safeReason = redactor.redact(
+                redactLocalText(res.reason ?? 'Card fill failed; reverted to approved', options?.getExtraSecrets?.()),
+                p.sessionId,
+                p.pageId,
+              );
+              try {
+                getWindows().claimTransition(p.windowId, ['filling'], 'approved', safeReason);
+              } catch {
+                // Window was concurrently transitioned (e.g. cancelled/denied) while fillCard was in flight
+              }
+            } else {
+              clearPartialFillLocksOnCleanFill(p.windowId, pageKey);
+              // M-5: Transition cleanly out of `'filling'` to `'filled'` so boot recovery never falsely
+              // marks completed fills `aborted_on_boot`, re-fills do not deadlock, and reservations can be cancelled.
+              try {
+                getWindows().claimTransition(p.windowId, ['filling'], 'filled', `Filled: ${res.filled.join(', ')}`);
+              } catch {
+                // Window was concurrently transitioned out of filling
+                getWindows().recordJournal(p.windowId, p.sessionId, 'filled', `Filled: ${res.filled.join(', ')}`);
+              }
+            }
+            return res;
+          } finally {
+            inFlightFillWindows.delete(p.windowId);
+            inFlightFillPages.delete(pageKey);
           }
-          if (!res.ok) {
-            // Revert window back to approved so operator/retry isn't stuck in `filling`
-            const safeReason = redactor.redact(
-              redactLocalText(res.reason ?? 'Card fill failed; reverted to approved', options?.getExtraSecrets?.()),
-              p.sessionId,
-              p.pageId,
-            );
-            getWindows().claimTransition(p.windowId, ['filling'], 'approved', safeReason);
-          } else {
-            getWindows().recordJournal(p.windowId, p.sessionId, 'filled', `Filled: ${res.filled.join(', ')}`);
-          }
-          return res;
         },
       });
       ctx.registerRpc({
@@ -1310,15 +1564,13 @@ export function createPaymentsModule(
         description: 'Verify approved terms on page, submit final order, classify confirmation, and record purchase on confirmed outcome',
         inputSchema: z.object({
           windowId: z.string().min(1),
-          sessionId: z.string().min(1),
+          sessionId: z.string().trim().min(1),
           pageId: z.string().min(1),
           submitRef: z.string().min(1),
           requireLiveCardFilled: z.boolean().optional(),
         }),
         handler: async (p) => {
-          if (options?.isNonOwnerSession?.(p.sessionId)) {
-            throw new Error(`Refused payments.checkout.submit: non-owner / peer-exposed session "${p.sessionId}" cannot submit payment orders.`);
-          }
+          assertOwnerSession('payments.checkout.submit', p.sessionId);
           // Owner-approved window gates final submit; never deadlock on merchant-page exposure.
           const engine = options?.browserEngine?.();
           if (!engine) throw new Error('Browser module is not enabled; enable mod-browser to submit browser checkouts.');
@@ -1333,6 +1585,27 @@ export function createPaymentsModule(
             return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
           }
           engine.assertPageOwnedBySession?.(p.pageId, p.sessionId);
+          const pageKey = checkoutPageKey(p.sessionId, p.pageId);
+          if (
+            inFlightFillWindows.has(p.windowId)
+            || inFlightFillPages.has(pageKey)
+            || inFlightSubmitWindows.has(p.windowId)
+            || inFlightSubmitPages.has(pageKey)
+          ) {
+            const isFill = inFlightFillWindows.has(p.windowId) || inFlightFillPages.has(pageKey);
+            const reason = isFill
+              ? `Refused payments.checkout.submit: card autofill is still in progress for window "${p.windowId}" / page "${p.pageId}".`
+              : `Refused payments.checkout.submit: another checkout submit operation is already in progress for window "${p.windowId}" / page "${p.pageId}".`;
+            getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
+            throw new Error(reason);
+          }
+          pruneStalePartialFillLocks();
+          // H-5: ALWAYS enforce partial-fill lockout even when `requireLiveCardFilled: false`.
+          if (partialFillFailedWindows.has(p.windowId) || partialFillFailedPages.has(pageKey)) {
+            const reason = 'Refused payments.checkout.submit: a prior card autofill on this checkout failed partway through; re-run payments.checkout.fillCard cleanly before submitting.';
+            getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
+            return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
+          }
           if (win.currency !== 'USD' && (win.amountUsd <= 0 || win.fxRateToUsd === undefined)) {
             const reason = `Purchase window "${win.id}" lacks verified USD FX conversion for currency "${win.currency}".`;
             getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
@@ -1348,77 +1621,152 @@ export function createPaymentsModule(
             getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
             return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
           }
-          const driver = new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort, options?.getExtraSecrets);
-          const preTerms = await driver.pageShowsApprovedTerms({ pageId: p.pageId, decision });
-          if (!preTerms.ok) {
-            getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', preTerms.reason);
-            return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason: preTerms.reason };
-          }
-          if ((p.requireLiveCardFilled ?? true) && !redactor.hasLiveMaterial(p.sessionId, p.pageId)) {
-            const reason = 'Card material was not armed on this checkout page prior to submission.';
-            getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
-            return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
-          }
-          if (decision.expiresAt <= Date.now()) {
-            throw new Error(`Purchase window "${p.windowId}" has expired before submission.`);
-          }
-          getWindows().claimTransition(p.windowId, ['approved', 'filling'], 'submitted', `Submitting order via ref ${p.submitRef}`);
-          let res;
+          // Acquire exclusive per-window and per-(session, page) submit locks synchronously BEFORE any await
+          // so concurrent submits (even across two distinct approved windows on the same page) and concurrent
+          // fillCard calls cannot interleave or prematurely release another call's lock.
+          inFlightSubmitWindows.add(p.windowId);
+          inFlightSubmitPages.add(pageKey);
           try {
-            res = await driver.submitOrder({
-              decision,
-              sessionId: p.sessionId,
-              pageId: p.pageId,
-              submitRef: p.submitRef,
-              ...(p.requireLiveCardFilled !== undefined ? { requireLiveCardFilled: p.requireLiveCardFilled } : {}),
-            });
-          } catch (err) {
-            const safeErr = redactor.redact(
-              redactLocalText(err instanceof Error ? err.message : 'Unexpected submit error', options?.getExtraSecrets?.()),
-              p.sessionId,
-              p.pageId,
-            );
-            getWindows().recordJournal(p.windowId, p.sessionId, 'submit:error', safeErr);
-            return {
-              status: 'unclear' as const,
-              evaluatedBy: 'deterministic' as const,
-              reason: `Order submit threw an unexpected error (${safeErr}); verify merchant receipt before retrying to avoid duplicate charge.`,
-            };
-          }
-          if (res.status === 'refused') {
-            getWindows().claimTransition(p.windowId, ['submitted'], 'approved', `Submit refused; reverted to approved: ${res.reason}`);
-          } else if (res.status === 'confirmed') {
-            try {
-              const extra = options?.getExtraSecrets?.();
-              const safeMerchant = sanitizePaymentLedgerText(win.merchantName, extra) || sanitizePaymentLedgerText(win.merchantDomain, extra) || 'merchant';
-              const safeNote = sanitizePaymentLedgerText(`Window ${win.id}: ${win.summary}`, extra);
-              getStore().recordPurchase({
-                profileId: win.profileId,
-                merchant: safeMerchant,
-                amountUsd: win.amountUsd,
-                currency: win.currency,
-                amountMinor: win.totalMinor,
-                ...(win.fxRateToUsd !== undefined ? { fxRateToUsd: win.fxRateToUsd } : {}),
-                note: safeNote,
-                preReserved: true,
-              });
-              getWindows().claimTransition(p.windowId, ['submitted'], 'confirmed', res.reason);
-            } finally {
-              redactor.disarm(p.sessionId, p.pageId);
+            const driver = new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort, options?.getExtraSecrets);
+            const preTerms = await driver.pageShowsApprovedTerms({ pageId: p.pageId, decision });
+            if (!preTerms.ok) {
+              getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', preTerms.reason);
+              return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason: preTerms.reason };
             }
-          } else if (res.status === 'verification_required') {
-            getWindows().claimTransition(p.windowId, ['submitted'], 'awaiting_security_code', res.reason);
-          } else if (res.status === 'failed') {
-            // Keep ephemeral CVV/card redaction armed on the still-open checkout page until browser.close(pageId) disarms it.
-            getWindows().claimTransition(p.windowId, ['submitted'], 'cancelled', `Merchant reported payment failure: ${res.reason}`);
-          } else {
-            getWindows().recordJournal(p.windowId, p.sessionId, `submit:${res.status}`, res.reason);
+            if (inFlightFillWindows.has(p.windowId) || inFlightFillPages.has(pageKey)) {
+              const reason = `Refused payments.checkout.submit: card autofill is still in progress for window "${p.windowId}" / page "${p.pageId}".`;
+              getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
+              throw new Error(reason);
+            }
+            // H-5: Re-check partial-fill lockout UNCONDITIONALLY after awaiting terms check.
+            if (partialFillFailedWindows.has(p.windowId) || partialFillFailedPages.has(pageKey)) {
+              const reason = 'Refused payments.checkout.submit: a prior card autofill on this checkout failed partway through; re-run payments.checkout.fillCard cleanly before submitting.';
+              getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
+              return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
+            }
+            if (!getStore().getProfile(win.profileId)) {
+              const reason = `Payment profile "${win.profileId}" no longer exists.`;
+              getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
+              return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
+            }
+            const liveWin = getWindows().getWindow(p.windowId);
+            if (!liveWin || (liveWin.state !== 'approved' && liveWin.state !== 'filling' && liveWin.state !== 'filled') || liveWin.expiresAt <= Date.now()) {
+              throw new Error(`Purchase window "${p.windowId}" is no longer actively approved for session "${p.sessionId}".`);
+            }
+            // H-5: ALWAYS enforce live card-to-window/profile binding whenever a card IS armed on this page,
+            // even when `requireLiveCardFilled: false`.
+            const liveBinding = redactor.getFilledCardBinding(p.sessionId, p.pageId);
+            if (liveBinding && (liveBinding.windowId !== p.windowId || liveBinding.profileId !== win.profileId)) {
+              const reason = 'Card material armed on this checkout page belongs to a different purchase window or payment profile; run payments.checkout.fillCard for this window first.';
+              getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
+              return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
+            }
+            if ((p.requireLiveCardFilled ?? true)) {
+              if (!redactor.hasLiveMaterial(p.sessionId, p.pageId)) {
+                const reason = 'Card material was not armed on this checkout page prior to submission.';
+                getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
+                return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
+              }
+              if (!redactor.hasLiveCardForDecision(p.sessionId, p.pageId, p.windowId, win.profileId)) {
+                const reason = 'Card material was not filled for this purchase window and payment profile on this checkout page; run payments.checkout.fillCard for this window first.';
+                getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
+                return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
+              }
+            }
+            if (decision.expiresAt <= Date.now()) {
+              throw new Error(`Purchase window "${p.windowId}" has expired before submission.`);
+            }
+            getWindows().claimTransition(p.windowId, ['approved', 'filling', 'filled'], 'submitted', `Submitting order via ref ${p.submitRef}`);
+            let res;
+            try {
+              res = await driver.submitOrder({
+                decision,
+                sessionId: p.sessionId,
+                pageId: p.pageId,
+                submitRef: p.submitRef,
+                ...(p.requireLiveCardFilled !== undefined ? { requireLiveCardFilled: p.requireLiveCardFilled } : {}),
+                requireWindowCardBinding: true,
+                assertStillAuthorized: () => {
+                  const currentWin = getWindows().getWindow(p.windowId);
+                  if (!currentWin || currentWin.state !== 'submitted' || currentWin.expiresAt <= Date.now()) {
+                    return `Refused checkout submit: purchase window "${p.windowId}" is no longer actively submitted or has expired.`;
+                  }
+                  if (!getStore().getProfile(currentWin.profileId)) {
+                    return `Payment profile "${currentWin.profileId}" no longer exists.`;
+                  }
+                  return null;
+                },
+              });
+            } catch (err) {
+              const safeErr = redactor.redact(
+                redactLocalText(err instanceof Error ? err.message : 'Unexpected submit error', options?.getExtraSecrets?.()),
+                p.sessionId,
+                p.pageId,
+              );
+              getWindows().recordJournal(p.windowId, p.sessionId, 'submit:error', safeErr);
+              return {
+                status: 'unclear' as const,
+                evaluatedBy: 'deterministic' as const,
+                reason: `Order submit threw an unexpected error (${safeErr}); verify merchant receipt before retrying to avoid duplicate charge.`,
+              };
+            }
+            if (res.status === 'refused') {
+              try {
+                getWindows().claimTransition(p.windowId, ['submitted'], 'approved', `Submit refused; reverted to approved: ${res.reason}`);
+              } catch {
+                // Window was concurrently transitioned out of submitted
+              }
+            } else if (res.status === 'confirmed') {
+              try {
+                const extra = options?.getExtraSecrets?.();
+                const safeMerchant = sanitizePaymentLedgerText(win.merchantName, extra) || sanitizePaymentLedgerText(win.merchantDomain, extra) || 'merchant';
+                const safeNote = sanitizePaymentLedgerText(`Window ${win.id}: ${win.summary}`, extra);
+                // M-6: Commit window confirmation transition and spend ledger debit atomically in a single SQLite transaction.
+                const commitConfirmedPurchase = db.transaction(() => {
+                  getWindows().claimTransition(p.windowId, ['submitted'], 'confirmed', res.reason);
+                  getStore().recordPurchase({
+                    profileId: win.profileId,
+                    merchant: safeMerchant,
+                    amountUsd: win.amountUsd,
+                    currency: win.currency,
+                    amountMinor: win.totalMinor,
+                    ...(win.fxRateToUsd !== undefined ? { fxRateToUsd: win.fxRateToUsd } : {}),
+                    note: safeNote,
+                    preReserved: true,
+                  });
+                });
+                commitConfirmedPurchase();
+                clearPartialFillLocksForWindow(p.windowId);
+              } finally {
+                // Keep live card/CVV redaction armed on the still-open checkout tab until
+                // browser.close(pageId) or session end disarms it; only clear the window binding.
+                redactor.clearFilledCardBinding(p.sessionId, p.pageId);
+              }
+            } else if (res.status === 'verification_required') {
+              getWindows().claimTransition(p.windowId, ['submitted'], 'awaiting_security_code', res.reason);
+            } else if (res.status === 'failed') {
+              // Keep ephemeral CVV/card redaction armed on the still-open checkout page until browser.close(pageId) disarms it.
+              getWindows().claimTransition(p.windowId, ['submitted'], 'cancelled', `Merchant reported payment failure: ${res.reason}`);
+              clearPartialFillLocksForWindow(p.windowId);
+            } else {
+              getWindows().recordJournal(p.windowId, p.sessionId, `submit:${res.status}`, res.reason);
+            }
+            return res;
+          } finally {
+            inFlightSubmitWindows.delete(p.windowId);
+            inFlightSubmitPages.delete(pageKey);
           }
-          return res;
         },
       });
     },
     dispose() {
+      inFlightFillWindows.clear();
+      inFlightFillPages.clear();
+      inFlightSubmitWindows.clear();
+      inFlightSubmitPages.clear();
+      partialFillFailedWindows.clear();
+      partialFillFailedPages.clear();
+      partialFillPagesByWindow.clear();
       cardStore.clearAllEphemeralSecurityCodes();
       unregisterStoredSecrets?.();
       unregisterStoredSecrets = null;

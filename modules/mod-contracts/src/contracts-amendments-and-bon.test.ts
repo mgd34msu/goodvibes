@@ -13,6 +13,7 @@ import {
   packSelectionCandidates,
   partitionCommandEvidence,
   verifyWorkspaceArtifacts,
+  type ContractWorktreeProvisioner,
 } from './index.ts';
 
 describe('mod-contracts amendments, acceptance policies, evidence proofs, and Best-of-N', () => {
@@ -2112,9 +2113,14 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         criteria: ['Artifact exists'],
       });
       const realDecisionId = `dec-${fakeDecisionToken}`;
+      const attemptIdWithSecret = `att-${fakeAttemptToken}`;
+      db.query(`
+        INSERT INTO mod_contract_attempts (id, contract_id, label, driver_id, summary, winner, created_at)
+        VALUES (?, ?, 'candidate-secret', 'native', 'seeded attempt', 0, ?)
+      `).run(attemptIdWithSecret, c.id, Date.now());
       const res = eng.verifyExecutionProof({
         contractId: c.id,
-        attemptId: `att-${fakeAttemptToken}`,
+        attemptId: attemptIdWithSecret,
         workspaceRoot: secretWs,
         touchedPaths: ['out.txt'],
         decisionIds: [realDecisionId],
@@ -2409,6 +2415,410 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
 
       mod.dispose?.();
     } finally {
+      db.close();
+    }
+  });
+
+  test('Wave 5B: worktree-backed Best-of-N provisioning, onPostTurn diff & verification, verifyAttempt RPC, and merge-first pickWinner', async () => {
+    const db = new Database(':memory:');
+    const ws = mkdtempSync(join(tmpdir(), 'gv-contract-wt-'));
+    try {
+      const wt1Dir = join(ws, 'wt-1');
+      const wt2Dir = join(ws, 'wt-2');
+      mkdirSync(wt1Dir, { recursive: true });
+      mkdirSync(wt2Dir, { recursive: true });
+      writeFileSync(join(wt1Dir, 'deliverable.txt'), 'candidate 1 output\n');
+      writeFileSync(join(wt2Dir, 'deliverable.txt'), 'candidate 2 output\n');
+
+      const createdWorktrees: Array<{ attemptId: string; worktreePath: string; branchName: string }> = [];
+      const removedWorktrees: string[] = [];
+      let nextMergeOutcome: { ok: boolean; conflicted?: boolean; conflictFiles?: string[]; error?: string; mergeCommitSha?: string } = {
+        ok: true,
+        mergeCommitSha: 'abc123def',
+      };
+
+      const provisioner: ContractWorktreeProvisioner = {
+        createWorktree: async ({ attemptId, label }) => {
+          const idx = createdWorktrees.length + 1;
+          const worktreePath = idx === 1 ? wt1Dir : wt2Dir;
+          const branchName = `contract/${label.toLowerCase().replace(/\s+/g, '-')}-${idx}`;
+          createdWorktrees.push({ attemptId, worktreePath, branchName });
+          return { worktreePath, branchName, baseRef: 'main' };
+        },
+        diffWorktree: async ({ branchName }) => ({
+          diffStat: ` deliverable.txt | 1 +\n 1 file changed, 1 insertion(+)`,
+          unifiedDiff: `diff --git a/deliverable.txt b/deliverable.txt\n--- a/deliverable.txt\n+++ b/deliverable.txt\n@@ -0,0 +1 @@\n+from ${branchName}\n`,
+        }),
+        mergeWorktree: async () => nextMergeOutcome,
+        removeWorktree: async ({ worktreePath }) => {
+          removedWorktrees.push(worktreePath);
+        },
+      };
+
+      const launchedCwds: string[] = [];
+      let sessionCounter = 0;
+      let activeEng: ContractEngine | null = null;
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createContractsModule(db, {
+        worktreeProvisioner: provisioner,
+        resolveProjectPath: (projectId) => (projectId === 'proj_wt' ? ws : undefined),
+        launchAttempt: async (input) => {
+          sessionCounter += 1;
+          launchedCwds.push(input.cwd ?? '');
+          return { sessionId: `sess_wt_${sessionCounter}` };
+        },
+        onReady: (e) => { activeEng = e; },
+      });
+      mod.setup({
+        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        registerTool: () => {},
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      const contract = (await rpcs.get('contracts.create')!({
+        projectId: 'proj_wt',
+        title: 'Isolated Best-of-N Contract',
+        goal: 'Produce deliverable.txt in isolated candidate worktrees',
+        criteria: ['deliverable.txt exists and is verified'],
+        expectedArtifacts: ['deliverable.txt'],
+      })) as { id: string };
+
+      const runRes = (await rpcs.get('contracts.run')!({
+        contractId: contract.id,
+        candidates: [
+          { label: 'Candidate A', driverId: 'native' },
+          { label: 'Candidate B', driverId: 'native' },
+        ],
+      })) as {
+        ok: boolean;
+        launched: Array<{ attemptId: string; sessionId: string; worktreePath?: string; branchName?: string }>;
+      };
+
+      expect(runRes.ok).toBe(true);
+      expect(runRes.launched).toHaveLength(2);
+      expect(launchedCwds).toEqual([wt1Dir, wt2Dir]);
+      expect(runRes.launched[0]!.worktreePath).toBe(wt1Dir);
+      expect(runRes.launched[1]!.worktreePath).toBe(wt2Dir);
+
+      // onPostTurn captures real diffStat/unifiedDiff and runs verifyWorkspaceArtifacts against each candidate worktree
+      const att1 = await activeEng!.onPostTurn({
+        sessionId: runRes.launched[0]!.sessionId,
+        status: 'completed',
+        content: 'Created deliverable.txt in Candidate A',
+      });
+      expect(att1?.verificationStatus).toBe('passed');
+      expect(att1?.diffStat).toContain('deliverable.txt');
+      expect(att1?.unifiedDiff).toContain('diff --git a/deliverable.txt');
+
+      const att2 = await activeEng!.onPostTurn({
+        sessionId: runRes.launched[1]!.sessionId,
+        status: 'completed',
+        content: 'Created deliverable.txt in Candidate B',
+      });
+      expect(att2?.verificationStatus).toBe('passed');
+
+      // Conflict on mergeWorktree MUST NOT flip DB winner flag or contract status!
+      nextMergeOutcome = {
+        ok: false,
+        conflicted: true,
+        conflictFiles: ['deliverable.txt'],
+        error: 'Merge conflict in deliverable.txt',
+      };
+      const conflictRes = (await rpcs.get('contracts.attempts.pickWinner')!({
+        contractId: contract.id,
+        attemptId: runRes.launched[0]!.attemptId,
+      })) as { ok: boolean; conflicted?: boolean; conflictFiles?: string[]; error?: string };
+      expect(conflictRes.ok).toBe(false);
+      expect(conflictRes.conflicted).toBe(true);
+      expect(conflictRes.conflictFiles).toEqual(['deliverable.txt']);
+      const afterConflict = activeEng!.getContractDetail(contract.id)!;
+      expect(afterConflict.contract.status).toBe('running');
+      expect(afterConflict.attempts.some((a) => a.winner)).toBe(false);
+      expect(removedWorktrees).toEqual([]);
+
+      // Successful merge commits winner in SQLite and cleans up losing candidate worktree!
+      nextMergeOutcome = { ok: true, mergeCommitSha: 'deadbeef01' };
+      const pickRes = (await rpcs.get('contracts.attempts.pickWinner')!({
+        contractId: contract.id,
+        attemptId: runRes.launched[0]!.attemptId,
+      })) as { ok: boolean; merged?: boolean; mergeCommitSha?: string; cleanedWorktrees?: string[] };
+      expect(pickRes.ok).toBe(true);
+      expect(pickRes.merged).toBe(true);
+      expect(pickRes.mergeCommitSha).toBe('deadbeef01');
+      expect(pickRes.cleanedWorktrees).toEqual([wt2Dir]);
+      expect(removedWorktrees).toEqual([wt2Dir]);
+      const afterWin = activeEng!.getContractDetail(contract.id)!;
+      expect(afterWin.contract.status).toBe('completed');
+      expect(afterWin.attempts.find((a) => a.id === runRes.launched[0]!.attemptId)?.winner).toBe(true);
+
+      // Explicit contracts.verifyAttempt RPC transitions 'pending' -> 'passed' / 'failed' & no-artifact onPostTurn auto-passes
+      const c2 = activeEng!.createContract({
+        projectId: 'proj_no_art',
+        title: 'Answer-only contract',
+        goal: 'Answer architecture question',
+        criteria: ['Clear answer'],
+      });
+      const pendingAtt = activeEng!.addAttempt({
+        contractId: c2.id,
+        label: 'Manual verify',
+        driverId: 'native',
+        summary: 'Draft',
+      });
+      expect(pendingAtt.verificationStatus).toBe('pending');
+      const verifiedRes = (await rpcs.get('contracts.verifyAttempt')!({
+        attemptId: pendingAtt.id,
+        status: 'passed',
+        evidence: 'Manually verified tests green',
+      })) as { verificationStatus: string; attempt: { verificationStatus: string; summary: string } };
+      expect(verifiedRes.verificationStatus).toBe('passed');
+      expect(verifiedRes.attempt.verificationStatus).toBe('passed');
+      expect(verifiedRes.attempt.summary).toBe('Manually verified tests green');
+
+      const autoAtt = activeEng!.addAttempt({
+        contractId: c2.id,
+        label: 'Auto post-turn',
+        driverId: 'native',
+        sessionId: 'sess_auto_pass',
+        summary: 'Running...',
+      });
+      const postAuto = await activeEng!.onPostTurn({
+        sessionId: 'sess_auto_pass',
+        status: 'completed',
+        content: 'Complete verified answer.',
+      });
+      expect(postAuto?.id).toBe(autoAtt.id);
+      expect(postAuto?.verificationStatus).toBe('passed');
+
+      mod.dispose?.();
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+      db.close();
+    }
+  });
+
+  test('C8 #12 & #26: blocks attempt self-certification, pending-attempt pickWinner/merge, double-merge/concurrent-merge, mid-verify cancellation merge race, and classic verifyCitations fail-open', async () => {
+    const db = new Database(':memory:');
+    const ws = mkdtempSync(join(tmpdir(), 'gv-contract-c8-'));
+    try {
+      const wt1Dir = join(ws, 'wt-1');
+      const wt2Dir = join(ws, 'wt-2');
+      mkdirSync(wt1Dir, { recursive: true });
+      mkdirSync(wt2Dir, { recursive: true });
+      writeFileSync(join(wt1Dir, 'out.txt'), 'artifact-1');
+      writeFileSync(join(wt2Dir, 'out.txt'), 'artifact-2');
+
+      let mergeCalls = 0;
+      let verifyGate: { resolve: () => void; entered: Promise<void> } | null = null;
+      let mergeGate: { resolve: () => void; entered: Promise<void> } | null = null;
+
+      const makeGate = () => {
+        let onEnter!: () => void;
+        let onRelease!: () => void;
+        const entered = new Promise<void>((r) => { onEnter = r; });
+        const wait = new Promise<void>((r) => { onRelease = r; });
+        return { onEnter, entered, wait, resolve: onRelease };
+      };
+
+      const provisioner: ContractWorktreeProvisioner = {
+        createWorktree: async ({ attemptId }) => ({
+          worktreePath: wt1Dir,
+          branchName: `gv/contract/${attemptId}`,
+        }),
+        verifyWorktree: async ({ branchName }) => {
+          if (verifyGate) {
+            const g = verifyGate;
+            verifyGate = null;
+            await (g as unknown as { wait: Promise<void>; onEnter: () => void }).wait;
+          }
+          return { valid: true, branch: branchName };
+        },
+        diffWorktree: async () => ({ diffStat: 'out.txt | 1 +', unifiedDiff: '+artifact' }),
+        mergeWorktree: async () => {
+          mergeCalls += 1;
+          if (mergeGate) {
+            const g = mergeGate;
+            mergeGate = null;
+            await (g as unknown as { wait: Promise<void> }).wait;
+          }
+          return { ok: true, mergeCommitSha: `sha_${mergeCalls}` };
+        },
+        removeWorktree: async () => {},
+      };
+
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      let activeEng: ContractEngine | null = null;
+      const mod = createContractsModule(db, {
+        worktreeProvisioner: provisioner,
+        resolveProjectPath: (pid) => (pid === 'proj_c8' ? ws : undefined),
+        isAdminCaller: () => true,
+        onReady: (e) => { activeEng = e; },
+      });
+      await mod.setup({
+        registerRpc: (spec) => {
+          rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
+        },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      // 1. Finding #12 Trigger 1: contracts.attempts.add & addAttempt disallow self-certifying verificationStatus='passed' when expectedArtifacts is non-empty
+      const c1 = activeEng!.createContract({
+        projectId: 'proj_c8',
+        title: 'Artifact Contract',
+        goal: 'Produce out.txt',
+        criteria: ['out.txt exists'],
+        expectedArtifacts: ['out.txt'],
+      });
+      await expect(
+        rpcs.get('contracts.attempts.add')!({
+          contractId: c1.id,
+          label: 'SelfCert',
+          driverId: 'native',
+          summary: 'Claims passed without verification',
+          verificationStatus: 'passed',
+        }),
+      ).rejects.toThrow(/self-certify/i);
+
+      // Also reject self-certifying on a worktree-backed attempt even without expectedArtifacts
+      const cNoArt = activeEng!.createContract({
+        projectId: 'proj_c8',
+        title: 'Worktree Contract',
+        goal: 'Merge cleanly',
+        criteria: ['Clean diff'],
+      });
+      await expect(
+        rpcs.get('contracts.attempts.add')!({
+          contractId: cNoArt.id,
+          label: 'SelfCertWt',
+          driverId: 'native',
+          worktreePath: wt1Dir,
+          branchName: 'gv/contract/selfcert',
+          summary: 'Claims passed',
+          verificationStatus: 'passed',
+        }),
+      ).rejects.toThrow(/self-certify/i);
+
+      // 2. Finding #12 Trigger 2: pickWinner & pickWinnerWithMerge reject unverified 'pending' attempts when expectedArtifacts or worktree is present
+      const attPending1 = (await rpcs.get('contracts.attempts.add')!({
+        contractId: c1.id,
+        label: 'A1',
+        driverId: 'native',
+        worktreePath: wt1Dir,
+        branchName: 'gv/contract/a1',
+        summary: 'Pending worktree 1',
+      })) as { id: string };
+      const attPending2 = (await rpcs.get('contracts.attempts.add')!({
+        contractId: c1.id,
+        label: 'A2',
+        driverId: 'native',
+        worktreePath: wt2Dir,
+        branchName: 'gv/contract/a2',
+        summary: 'Pending worktree 2',
+      })) as { id: string };
+
+      expect(activeEng!.pickWinner(c1.id, attPending1.id)).toBe(false);
+      const pendingMergeRes = await activeEng!.pickWinnerWithMerge(c1.id, attPending1.id);
+      expect(pendingMergeRes.ok).toBe(false);
+      expect(pendingMergeRes.error).toMatch(/has not passed verification/i);
+      expect(mergeCalls).toBe(0);
+
+      // Verify both attempts legitimately via verifyAttempt (runs verifyWorkspaceArtifacts)
+      expect(activeEng!.verifyAttempt(attPending1.id).verificationStatus).toBe('passed');
+      expect(activeEng!.verifyAttempt(attPending2.id).verificationStatus).toBe('passed');
+
+      // 3. Finding #12 Trigger 3: concurrent pickWinnerWithMerge calls serialize (only 1 mergeWorktree), and sequential call on already-completed contract is rejected
+      const mg = makeGate();
+      mergeGate = mg as unknown as { resolve: () => void; entered: Promise<void> };
+      const p1 = activeEng!.pickWinnerWithMerge(c1.id, attPending1.id);
+      const p2 = activeEng!.pickWinnerWithMerge(c1.id, attPending2.id);
+      const r2 = await p2;
+      expect(r2.ok).toBe(false);
+      expect(r2.error).toMatch(/already in progress/i);
+      mg.resolve();
+      const r1 = await p1;
+      expect(r1.ok).toBe(true);
+      expect(r1.merged).toBe(true);
+      expect(mergeCalls).toBe(1);
+
+      // Sequential second pickWinner / pickWinnerWithMerge on completed contract MUST fail with zero additional merges
+      expect(activeEng!.pickWinner(c1.id, attPending2.id)).toBe(false);
+      const doubleRes = await activeEng!.pickWinnerWithMerge(c1.id, attPending2.id);
+      expect(doubleRes.ok).toBe(false);
+      expect(doubleRes.error).toMatch(/already completed/i);
+      expect(mergeCalls).toBe(1);
+
+      // 4. Finding #12 Trigger 4: cancelling contract while await verifyWorktree is in flight prevents mergeWorktree from running!
+      const cCancel = activeEng!.createContract({
+        projectId: 'proj_c8',
+        title: 'Cancel Race Contract',
+        goal: 'Abort merge if cancelled during verifyWorktree',
+        criteria: ['out.txt exists'],
+        expectedArtifacts: ['out.txt'],
+      });
+      const attCancel = (await rpcs.get('contracts.attempts.add')!({
+        contractId: cCancel.id,
+        label: 'CancelCand',
+        driverId: 'native',
+        worktreePath: wt1Dir,
+        branchName: 'gv/contract/cancel-cand',
+        summary: 'Candidate',
+      })) as { id: string };
+      expect(activeEng!.verifyAttempt(attCancel.id).verificationStatus).toBe('passed');
+
+      const vg = makeGate();
+      // Wrap verifyWorktree gate cleanly by signaling entry before awaiting
+      const cancelProvisioner: ContractWorktreeProvisioner = {
+        ...provisioner,
+        verifyWorktree: async ({ branchName }) => {
+          vg.onEnter();
+          await vg.wait;
+          return { valid: true, branch: branchName };
+        },
+      };
+      const cancelEng = new ContractEngine(db, {
+        worktreeProvisioner: cancelProvisioner,
+        resolveProjectPath: (pid) => (pid === 'proj_c8' ? ws : undefined),
+      });
+      const mergeCallsBeforeCancel = mergeCalls;
+      const cancelPickPromise = cancelEng.pickWinnerWithMerge(cCancel.id, attCancel.id);
+      await vg.entered;
+      expect(cancelEng.updateStatus(cCancel.id, 'cancelled')).toBe(true);
+      vg.resolve();
+      const cancelPickRes = await cancelPickPromise;
+      expect(cancelPickRes.ok).toBe(false);
+      expect(cancelPickRes.merged).toBe(false);
+      expect(cancelPickRes.error).toMatch(/cancelled/i);
+      expect(mergeCalls).toBe(mergeCallsBeforeCancel);
+
+      // 5. Finding #26: contracts.verifyCitations without judgmentPort fails closed (supported: false, result: 'escalate')
+      const cCite = activeEng!.createContract({
+        projectId: 'proj_c8',
+        title: 'Citation Classic Fail-Closed',
+        goal: 'Never auto-pass contradicted claims',
+        criteria: ['All tests pass'],
+      });
+      const citeRes = (await rpcs.get('contracts.verifyCitations')!({
+        contractId: cCite.id,
+        citations: [
+          {
+            claim: 'All tests pass without errors',
+            evidenceContent: 'All tests failed with errors',
+          },
+        ],
+      })) as {
+        allSupported: boolean;
+        results: Array<{ supported: boolean; evaluatedBy: string }>;
+      };
+      expect(citeRes.allSupported).toBe(false);
+      expect(citeRes.results).toHaveLength(1);
+      expect(citeRes.results[0]!.supported).toBe(false);
+      expect(citeRes.results[0]!.evaluatedBy).toBe('classic');
+      const citeChecks = activeEng!.listChecks(cCite.id);
+      expect(citeChecks).toHaveLength(1);
+      expect(citeChecks[0]!.result).toBe('escalate');
+
+      mod.dispose?.();
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
       db.close();
     }
   });

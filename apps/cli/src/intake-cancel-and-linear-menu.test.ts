@@ -614,13 +614,15 @@ describe('intake cancel and linear menu', () => {
       intake: { status: 'pending', nextStep: 'retry' },
     });
 
-    // (C) Live health server with invalid `daemon.json` URL (contains query params -> rejected by `validateIntakeBinding`)
-    //     returns exit code 2 cleanly without throwing unhandled rejection!
+    // (C) Tampered `daemon.json` URL (contains query params) is rejected by `readLiveDiscovery()`
+    //     without even probing the health server or leaking the token, and falls back cleanly without unhandled rejections!
     const badDiscDir = makeTmpDir('gv-r11-baddisc-data-');
+    let healthHits = 0;
     const healthServer = Bun.serve({
       hostname: '127.0.0.1',
       port: 0,
       fetch() {
+        healthHits += 1;
         return new Response(JSON.stringify({ ok: true }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -647,11 +649,10 @@ describe('intake cancel and linear menu', () => {
           stderr: () => {},
           standaloneDaemonOptions: { dataDir: badDiscDir },
         });
-        expect(code, flag).toBe(2);
-        const parsed = JSON.parse(out) as { ok?: boolean; stopReason?: string; error?: string };
-        expect(parsed.ok, flag).toBe(false);
-        expect(parsed.stopReason, flag).toBe('usage_error');
-        expect(parsed.error, flag).toContain('Invalid headless intake binding');
+        expect(code, flag).toBe(0);
+        expect(healthHits, flag).toBe(0);
+        const parsed = JSON.parse(out) as { ok?: boolean };
+        expect(parsed.ok, flag).toBe(true);
       }
     } finally {
       healthServer.stop(true);
@@ -728,6 +729,7 @@ describe('intake cancel and linear menu', () => {
     const fakeProc: ContainedProcessHandle = {
       pid: 99999,
       sandboxBackend: 'none',
+      containmentStatus: 'unavailable',
       sandboxedWithBwrap: false,
       wrappedCmd: ['ssh'],
       stdin: {

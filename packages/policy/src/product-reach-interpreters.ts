@@ -1,0 +1,1787 @@
+import { readFileSync, statSync } from 'node:fs';
+import {
+  expandShellAssignedVars,
+  GOODVIBES_HOME_VAR_RE,
+  INLINE_INTERPRETERS,
+  normalizeCandidatePath,
+  pathTouchesOrContainsHome,
+  PRODUCT_ENV_MARK_RE,
+  PRODUCT_HOME_LITERAL_RE,
+  shellPathCandidateReachesHomes,
+  wasPathWrittenInCommand,
+  type ProductReachResult,
+  type SameCommandWriteState,
+} from './product-reach-paths.ts';
+import {
+  checkWholeCommandText,
+  matchShortValueFlag,
+} from './product-reach-rules.ts';
+
+export const AWK_POSIX_REGEX_PRECEDING_KEYWORDS: ReadonlySet<string> = new Set([
+  'print', 'printf', 'return', 'else', 'do', 'in',
+  'BEGIN', 'END',
+]);
+
+export const AWK_REGEX_PRECEDING_KEYWORDS: ReadonlySet<string> = new Set([
+  ...AWK_POSIX_REGEX_PRECEDING_KEYWORDS,
+  'case', 'BEGINFILE', 'ENDFILE', 'switch',
+]);
+
+export const AWK_CONTROL_PAREN_KEYWORDS: ReadonlySet<string> = new Set(['if', 'while', 'for']);
+
+/**
+ * Single-pass AWK lexical stripper: replaces `"..."` strings with `""`, strips `#...\n` comments
+ * (without letting a trailing `\` inside a comment continue onto the next line), strips `/.../`
+ * regex literals (with `\/` escapes and `[...]` classes, distinguished from `/` division by the
+ * preceding token and control-paren tracking), and folds non-comment `\\\r?\n` line continuations
+ * to spaces. Reports `unterminated: true` fail-closed on unclosed strings, regexes, or classes.
+ */
+export function stripAwkLiteralsAndComments(
+  code: string,
+  regexPrecedingKeywords: ReadonlySet<string> = AWK_REGEX_PRECEDING_KEYWORDS,
+): { readonly stripped: string; readonly unterminated: boolean } {
+  let out = '';
+  let canStartRegex = true;
+  let pendingControlParen = false;
+  const parenStack: boolean[] = [];
+  const len = code.length;
+  for (let i = 0; i < len; i += 1) {
+    const ch = code[i]!;
+    if (ch === '\\' && (code[i + 1] === '\n' || (code[i + 1] === '\r' && code[i + 2] === '\n'))) {
+      i += code[i + 1] === '\r' ? 2 : 1;
+      out += ' ';
+      continue;
+    }
+    if (ch === '#') {
+      while (i + 1 < len && code[i + 1] !== '\n') i += 1;
+      out += ' ';
+      continue;
+    }
+    if (ch === '"') {
+      i += 1;
+      let closed = false;
+      while (i < len) {
+        const c = code[i]!;
+        if (c === '\\') {
+          if (i + 1 >= len) {
+            return { stripped: out, unterminated: true };
+          }
+          i += 2;
+          continue;
+        }
+        if (c === '"') {
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        return { stripped: out, unterminated: true };
+      }
+      out += ' "" ';
+      canStartRegex = false;
+      pendingControlParen = false;
+      continue;
+    }
+    if (ch === '/' && canStartRegex) {
+      i += 1;
+      let inClass = false;
+      let closed = false;
+      while (i < len) {
+        const c = code[i]!;
+        if (c === '\\') {
+          if (i + 1 >= len) {
+            return { stripped: out, unterminated: true };
+          }
+          i += 2;
+          continue;
+        }
+        if (inClass) {
+          if (c === '[' && (code[i + 1] === ':' || code[i + 1] === '.' || code[i + 1] === '=')) {
+            const kind = code[i + 1]!;
+            const endClass = code.indexOf(`${kind}]`, i + 2);
+            if (endClass >= 0) {
+              i = endClass + 2;
+              continue;
+            }
+            return { stripped: out, unterminated: true };
+          }
+          if (c === ']') inClass = false;
+          i += 1;
+          continue;
+        }
+        if (c === '[') {
+          inClass = true;
+          i += 1;
+          if (i < len && code[i] === '^') i += 1;
+          if (i < len && code[i] === ']') i += 1;
+          continue;
+        }
+        if (c === '/') {
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed || inClass) {
+        return { stripped: out, unterminated: true };
+      }
+      out += ' // ';
+      canStartRegex = false;
+      pendingControlParen = false;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      out += ch;
+      continue;
+    }
+    if (ch === '\n') {
+      out += ch;
+      canStartRegex = true;
+      pendingControlParen = false;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let end = i + 1;
+      while (end < len && /[A-Za-z0-9_]/.test(code[end]!)) end += 1;
+      const ident = code.slice(i, end);
+      out += ident;
+      canStartRegex = regexPrecedingKeywords.has(ident);
+      pendingControlParen = AWK_CONTROL_PAREN_KEYWORDS.has(ident);
+      i = end - 1;
+      continue;
+    }
+    if (/[0-9]/.test(ch) || (ch === '.' && i + 1 < len && /[0-9]/.test(code[i + 1]!))) {
+      let end = i + 1;
+      while (end < len && /[0-9A-Za-z_.]/.test(code[end]!)) end += 1;
+      out += code.slice(i, end);
+      canStartRegex = false;
+      pendingControlParen = false;
+      i = end - 1;
+      continue;
+    }
+    if (ch === '(') {
+      out += ch;
+      parenStack.push(pendingControlParen);
+      pendingControlParen = false;
+      canStartRegex = true;
+      continue;
+    }
+    if (ch === ')') {
+      out += ch;
+      canStartRegex = parenStack.pop() ?? false;
+      pendingControlParen = false;
+      continue;
+    }
+    if (ch === ']') {
+      out += ch;
+      canStartRegex = false;
+      pendingControlParen = false;
+      continue;
+    }
+    if ((ch === '+' && code[i + 1] === '+') || (ch === '-' && code[i + 1] === '-')) {
+      out += ch + code[i + 1]!;
+      i += 1;
+      pendingControlParen = false;
+      continue;
+    }
+    out += ch;
+    canStartRegex = true;
+    pendingControlParen = false;
+  }
+  return { stripped: out, unterminated: false };
+}
+
+function skipBalancedAwkGroup(stripped: string, start: number, openCh: string, closeCh: string): number {
+  let idx = start;
+  let depth = 0;
+  while (idx < stripped.length) {
+    if (stripped[idx] === openCh) depth += 1;
+    else if (stripped[idx] === closeCh) {
+      depth -= 1;
+      if (depth === 0) return idx + 1;
+    }
+    idx += 1;
+  }
+  return idx;
+}
+
+function skipAwkSubscripts(stripped: string, start: number): number {
+  let idx = start;
+  while (idx < stripped.length) {
+    let ws = idx;
+    while (ws < stripped.length && (stripped[ws] === ' ' || stripped[ws] === '\t')) ws += 1;
+    if (stripped[ws] !== '[') break;
+    idx = skipBalancedAwkGroup(stripped, ws, '[', ']');
+  }
+  return idx;
+}
+
+function hasAwkGetlineFileInput(stripped: string): boolean {
+  const re = /\bgetline\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(stripped)) !== null) {
+    let idx = m.index + m[0].length;
+    while (idx < stripped.length && (stripped[idx] === ' ' || stripped[idx] === '\t')) idx += 1;
+    // Skip optional lvalue target: `var`, `arr[expr][expr]` (gawk multidimensional),
+    // `$0`, `$ident`, `$arr[expr]`, `$(expr)`, `$$expr`
+    if (idx < stripped.length && stripped[idx] === '$') {
+      while (idx < stripped.length && (stripped[idx] === '$' || stripped[idx] === ' ' || stripped[idx] === '\t')) {
+        idx += 1;
+      }
+      if (idx < stripped.length && stripped[idx] === '(') {
+        idx = skipBalancedAwkGroup(stripped, idx, '(', ')');
+      } else if (idx < stripped.length && /[A-Za-z0-9_]/.test(stripped[idx]!)) {
+        while (idx < stripped.length && /[A-Za-z0-9_]/.test(stripped[idx]!)) idx += 1;
+        idx = skipAwkSubscripts(stripped, idx);
+      }
+    } else if (idx < stripped.length && /[A-Za-z_]/.test(stripped[idx]!)) {
+      idx += 1;
+      while (idx < stripped.length && /[A-Za-z0-9_]/.test(stripped[idx]!)) idx += 1;
+      idx = skipAwkSubscripts(stripped, idx);
+    }
+    while (idx < stripped.length && (stripped[idx] === ' ' || stripped[idx] === '\t')) idx += 1;
+    if (stripped[idx] === '<' && stripped[idx + 1] !== '=') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function awkStrippedCodeReaches(stripped: string): boolean {
+  return (
+    /\bsystem\s*\(|\|&?\s*getline/.test(stripped)
+    || hasAwkGetlineFileInput(stripped)
+    || /\bprint[f]?\b[^;}]*[|>]/.test(stripped)
+    || /\b(?:ARGV|SYMTAB|FUNCTAB|ENVIRON)\b|@[A-Za-z_]|\bclose\s*\(/.test(stripped)
+  );
+}
+
+export function awkCodeReaches(code: string): boolean {
+  if (PRODUCT_HOME_LITERAL_RE.test(code) || checkWholeCommandText(code) !== null) return true;
+  // Evaluate under BOTH gawk keywords (`case`/`switch`/`BEGINFILE`/`ENDFILE`) AND strict POSIX
+  // keywords (`--posix`/`--traditional`/`mawk`/`nawk`) so a `case / system(...) / 1` regex-vs-division
+  // differential can never hide dangerous AWK code in either dialect.
+  const gawkPass = stripAwkLiteralsAndComments(code, AWK_REGEX_PRECEDING_KEYWORDS);
+  if (gawkPass.unterminated || awkStrippedCodeReaches(gawkPass.stripped)) return true;
+  const posixPass = stripAwkLiteralsAndComments(code, AWK_POSIX_REGEX_PRECEDING_KEYWORDS);
+  if (posixPass.unterminated || awkStrippedCodeReaches(posixPass.stripped)) return true;
+  return false;
+}
+
+export const AWK_SHORT_BOOL_FLAGS = new Set([
+  'b', 'c', 'C', 'g', 'h', 'I', 'k', 'M', 'n', 'N', 'O', 'P', 'r', 's', 'S', 't', 'V',
+]);
+
+export const AWK_SAFE_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--bignum', '--characters-as-bytes', '--copyright', '--csv', '--gen-pot', '--help',
+  '--lint-old', '--non-decimal-data', '--no-optimize', '--optimize', '--posix',
+  '--re-interval', '--sandbox', '--traditional', '--use-lc-numeric', '--version',
+]);
+export const AWK_SAFE_OPTIONAL_LONG_FLAGS: ReadonlySet<string> = new Set(['--lint']);
+
+export function checkAwkArgs(
+  args: readonly string[],
+  cmdBase: string,
+  homeDir: string,
+  argBuiltFlags?: readonly boolean[],
+  writeState?: SameCommandWriteState,
+): ProductReachResult | null {
+  const programFiles: Array<{ readonly path: string; readonly built: boolean }> = [];
+  const sourceSnippets: Array<{ readonly text: string; readonly built: boolean }> = [];
+  const awkLongValueFlags = new Set(['--field-separator', '--assign']);
+  let positionalAt = args.length;
+  for (let at = 0; at < args.length; at += 1) {
+    const word = args[at]!;
+    const built = argBuiltFlags?.[at] === true;
+    if (word === '--') {
+      positionalAt = at + 1;
+      break;
+    }
+    if (!word.startsWith('-') || word === '-') {
+      positionalAt = at;
+      break;
+    }
+    if (built) {
+      return { reachesProduct: true, reason: `awk uses dynamic option "${word}".` };
+    }
+    if (word.startsWith('--')) {
+      if (word === '--load' || word.startsWith('--load=')) {
+        return { reachesProduct: true, reason: 'awk loads dynamic extension (--load/-l).' };
+      }
+      if (
+        word === '--debug' || word.startsWith('--debug=')
+        || word === '--profile' || word.startsWith('--profile=')
+        || word === '--pretty-print' || word.startsWith('--pretty-print=')
+        || word === '--dump-variables' || word.startsWith('--dump-variables=')
+      ) {
+        return { reachesProduct: true, reason: `awk uses restricted debug or file-writing option (${word}).` };
+      }
+      if (word === '--file' || word === '--exec' || word === '--include') {
+        const val = args[at + 1];
+        if (val === undefined) return { reachesProduct: true, reason: `awk ${word} missing program file.` };
+        programFiles.push({ path: val, built: argBuiltFlags?.[at + 1] === true });
+        at += 1;
+        continue;
+      }
+      if (word.startsWith('--file=') || word.startsWith('--exec=') || word.startsWith('--include=')) {
+        programFiles.push({ path: word.slice(word.indexOf('=') + 1), built });
+        continue;
+      }
+      if (word === '--source') {
+        const val = args[at + 1];
+        if (val === undefined) return { reachesProduct: true, reason: `awk ${word} missing source text.` };
+        sourceSnippets.push({ text: val, built: argBuiltFlags?.[at + 1] === true });
+        at += 1;
+        continue;
+      }
+      if (word.startsWith('--source=')) {
+        sourceSnippets.push({ text: word.slice('--source='.length), built });
+        continue;
+      }
+      const eq = word.indexOf('=');
+      if (eq > 0) {
+        const flagName = word.slice(0, eq);
+        if (awkLongValueFlags.has(flagName) || AWK_SAFE_OPTIONAL_LONG_FLAGS.has(flagName)) {
+          continue;
+        }
+        return { reachesProduct: true, reason: `awk uses unrecognized or abbreviated long option "${word}".` };
+      }
+      if (awkLongValueFlags.has(word)) {
+        if (at + 1 >= args.length) return { reachesProduct: true, reason: `awk ${word} missing value.` };
+        at += 1;
+        continue;
+      }
+      if (AWK_SAFE_BOOL_LONG_FLAGS.has(word) || AWK_SAFE_OPTIONAL_LONG_FLAGS.has(word)) {
+        continue;
+      }
+      return { reachesProduct: true, reason: `awk uses unrecognized or abbreviated long option "${word}".` };
+    }
+    for (let pos = 1; pos < word.length; pos += 1) {
+      const ch = word[pos]!;
+      if (ch === 'l') {
+        return { reachesProduct: true, reason: 'awk loads dynamic extension (--load/-l).' };
+      }
+      if (ch === 'f' || ch === 'E' || ch === 'i') {
+        const attached = word.slice(pos + 1);
+        if (attached.length > 0) {
+          programFiles.push({ path: attached, built });
+        } else {
+          const val = args[at + 1];
+          if (val === undefined) return { reachesProduct: true, reason: `awk -${ch} missing program file.` };
+          programFiles.push({ path: val, built: argBuiltFlags?.[at + 1] === true });
+          at += 1;
+        }
+        break;
+      }
+      if (ch === 'e') {
+        const attached = word.slice(pos + 1);
+        if (attached.length > 0) {
+          sourceSnippets.push({ text: attached, built });
+        } else {
+          const val = args[at + 1];
+          if (val === undefined) return { reachesProduct: true, reason: 'awk -e missing source text.' };
+          sourceSnippets.push({ text: val, built: argBuiltFlags?.[at + 1] === true });
+          at += 1;
+        }
+        break;
+      }
+      if (ch === 'F' || ch === 'v') {
+        const attached = word.slice(pos + 1);
+        if (attached.length === 0) {
+          if (at + 1 >= args.length) return { reachesProduct: true, reason: `awk -${ch} missing value.` };
+          at += 1;
+        }
+        break;
+      }
+      if (!AWK_SHORT_BOOL_FLAGS.has(ch)) {
+        return { reachesProduct: true, reason: `awk uses unrecognized or restricted short option "-${ch}" in "${word}".` };
+      }
+    }
+  }
+  for (const pf of programFiles) {
+    if (pf.built || pf.path === '-') {
+      return { reachesProduct: true, reason: `awk program file "${pf.path}" is dynamic or read from stdin.` };
+    }
+    const norm = normalizeCandidatePath(pf.path, cmdBase, homeDir);
+    if (!norm) return { reachesProduct: true, reason: `awk program file "${pf.path}" could not be resolved.` };
+    if (wasPathWrittenInCommand(norm, writeState)) {
+      return {
+        reachesProduct: true,
+        reason: `awk program file "${pf.path}" was written or modified in the same command and cannot be trusted from disk.`,
+      };
+    }
+    try {
+      const st = statSync(norm);
+      if (!st.isFile() || st.size > 256 * 1024) {
+        return { reachesProduct: true, reason: `awk program file "${pf.path}" cannot be safely inspected.` };
+      }
+      const text = readFileSync(norm, 'utf8');
+      if (awkCodeReaches(text)) {
+        return { reachesProduct: true, reason: `awk program file "${pf.path}" executes commands or accesses environment/files.` };
+      }
+    } catch {
+      return { reachesProduct: true, reason: `awk program file "${pf.path}" could not be read.` };
+    }
+  }
+  for (const snippet of sourceSnippets) {
+    if (snippet.built) {
+      return { reachesProduct: true, reason: 'awk executes dynamic source expression.' };
+    }
+    if (awkCodeReaches(snippet.text)) {
+      return { reachesProduct: true, reason: 'awk program executes commands or accesses environment/files.' };
+    }
+  }
+  if (programFiles.length === 0 && sourceSnippets.length === 0 && positionalAt < args.length) {
+    if (argBuiltFlags?.[positionalAt] === true) {
+      return { reachesProduct: true, reason: 'awk executes dynamic inline program.' };
+    }
+    const code = args[positionalAt] ?? '';
+    if (code && awkCodeReaches(code)) {
+      return { reachesProduct: true, reason: 'awk program executes commands or accesses environment/files.' };
+    }
+  }
+  return null;
+}
+
+export interface SedScriptAnalysis {
+  readonly hasExec: boolean;
+  readonly readFiles: readonly string[];
+  readonly writeFiles: readonly string[];
+}
+
+/**
+ * Statement-level GNU/POSIX `sed` script analyzer.
+ * Detects GNU shell execution (`e` command, `s///e` substitute flag) and file read/write directives
+ * (`r`, `R`, `w`, `W`, `s///w`) without false positives on `s/e/x/g`, `y/e/E/`, `:end`, or comments.
+ */
+export function analyzeSedScript(script: string): SedScriptAnalysis {
+  let hasExec = false;
+  const readFiles: string[] = [];
+  const writeFiles: string[] = [];
+  const len = script.length;
+  let i = 0;
+
+  const skipWs = (): void => {
+    while (i < len && (script[i] === ' ' || script[i] === '\t')) i += 1;
+  };
+  const skipRegex = (delim: string): void => {
+    while (i < len) {
+      const ch = script[i]!;
+      if (ch === '\\' && i + 1 < len) { i += 2; continue; }
+      if (ch === delim) { i += 1; return; }
+      if (ch === '[') {
+        i += 1;
+        if (i < len && script[i] === '^') i += 1;
+        if (i < len && script[i] === ']') i += 1;
+        while (i < len && script[i] !== ']') {
+          if (script[i] === '[' && (script[i + 1] === ':' || script[i + 1] === '.' || script[i + 1] === '=')) {
+            const closeMarker = `${script[i + 1]}]`;
+            const closeIdx = script.indexOf(closeMarker, i + 2);
+            if (closeIdx >= 0) { i = closeIdx + 2; continue; }
+          }
+          i += 1;
+        }
+        if (i < len) i += 1;
+        continue;
+      }
+      i += 1;
+    }
+  };
+  const consumeLineRest = (): string => {
+    const start = i;
+    while (i < len && script[i] !== '\n') i += 1;
+    return script.slice(start, i).trim();
+  };
+
+  while (i < len) {
+    skipWs();
+    if (i >= len) break;
+    const startCh = script[i]!;
+    if (startCh === '\n' || startCh === ';' || startCh === '{' || startCh === '}') {
+      i += 1;
+      continue;
+    }
+    if (startCh === '#') {
+      consumeLineRest();
+      continue;
+    }
+    // Skip optional sed addresses (`1`, `1,2`, `1~2`, `$`, `/re/I`, `\XreX`, `+2`, `!`)
+    for (let addrPass = 0; addrPass < 2; addrPass += 1) {
+      skipWs();
+      if (i >= len) break;
+      const ch = script[i]!;
+      if (ch === '$') {
+        i += 1;
+      } else if (ch >= '0' && ch <= '9') {
+        while (i < len && script[i]! >= '0' && script[i]! <= '9') i += 1;
+        if (script[i] === '~') {
+          i += 1;
+          while (i < len && script[i]! >= '0' && script[i]! <= '9') i += 1;
+        }
+      } else if (ch === '+') {
+        i += 1;
+        while (i < len && script[i]! >= '0' && script[i]! <= '9') i += 1;
+      } else if (ch === '/') {
+        i += 1;
+        skipRegex('/');
+        while (i < len && /[IMim]/.test(script[i]!)) i += 1;
+      } else if (ch === '\\' && i + 1 < len) {
+        const delim = script[i + 1]!;
+        i += 2;
+        skipRegex(delim);
+        while (i < len && /[IMim]/.test(script[i]!)) i += 1;
+      } else {
+        break;
+      }
+      skipWs();
+      if (addrPass === 0 && script[i] === ',') {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    skipWs();
+    while (i < len && (script[i] === '!' || script[i] === ' ' || script[i] === '\t')) i += 1;
+    if (i >= len) break;
+    const cmd = script[i]!;
+    if (cmd === '\n' || cmd === ';' || cmd === '{' || cmd === '}') {
+      i += 1;
+      continue;
+    }
+    if (cmd === '#') {
+      consumeLineRest();
+      continue;
+    }
+    i += 1;
+    if (cmd === 'e') {
+      hasExec = true;
+      consumeLineRest();
+      continue;
+    }
+    if (cmd === 's') {
+      if (i >= len) break;
+      const delim = script[i]!;
+      i += 1;
+      skipRegex(delim);
+      // Replacement text up to unescaped delim
+      while (i < len) {
+        if (script[i] === '\\' && i + 1 < len) { i += 2; continue; }
+        if (script[i] === delim) { i += 1; break; }
+        i += 1;
+      }
+      // Flags after 3rd delimiter
+      while (i < len && script[i] !== ';' && script[i] !== '\n' && script[i] !== '}') {
+        const fch = script[i]!;
+        i += 1;
+        if (fch === 'e') {
+          hasExec = true;
+        } else if (fch === 'w') {
+          const file = consumeLineRest();
+          if (file) writeFiles.push(file);
+          break;
+        }
+      }
+      continue;
+    }
+    if (cmd === 'y') {
+      if (i >= len) break;
+      const delim = script[i]!;
+      i += 1;
+      for (let half = 0; half < 2; half += 1) {
+        while (i < len) {
+          if (script[i] === '\\' && i + 1 < len) { i += 2; continue; }
+          if (script[i] === delim) { i += 1; break; }
+          i += 1;
+        }
+      }
+      continue;
+    }
+    if (cmd === 'r' || cmd === 'R') {
+      const file = consumeLineRest();
+      if (file) readFiles.push(file);
+      continue;
+    }
+    if (cmd === 'w' || cmd === 'W') {
+      const file = consumeLineRest();
+      if (file) writeFiles.push(file);
+      continue;
+    }
+    if (cmd === 'a' || cmd === 'i' || cmd === 'c') {
+      while (i < len) {
+        if (script[i] === '\\' && i + 1 < len) { i += 2; continue; }
+        if (script[i] === '\n') { i += 1; break; }
+        i += 1;
+      }
+      continue;
+    }
+    if (cmd === ':' || cmd === 'b' || cmd === 't' || cmd === 'T' || cmd === 'q' || cmd === 'Q' || cmd === 'l' || cmd === 'v') {
+      while (i < len && script[i] !== ';' && script[i] !== '\n' && script[i] !== '}') i += 1;
+      continue;
+    }
+  }
+  return { hasExec, readFiles, writeFiles };
+}
+
+export function checkSedArgs(
+  args: readonly string[],
+  cmdBase: string,
+  homeDir: string,
+  gvHomes: readonly string[],
+  argBuiltFlags?: readonly boolean[],
+  writeState?: SameCommandWriteState,
+  assignedValues?: ReadonlyMap<string, readonly string[]>,
+): ProductReachResult | null {
+  const scriptFiles: Array<{ readonly path: string; readonly built: boolean }> = [];
+  const expressions: Array<{ readonly text: string; readonly built: boolean }> = [];
+  const positionals: Array<{ readonly text: string; readonly built: boolean }> = [];
+  let sawScriptOpt = false;
+  let sawBareShortInPlace = false;
+  let afterDoubleDash = false;
+  for (let at = 0; at < args.length; at += 1) {
+    const word = args[at]!;
+    const built = argBuiltFlags?.[at] === true;
+    if (!afterDoubleDash && word === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    // GNU `sed` uses `getopt_long` permutation by default and parses `-e`, `-f`, `--expression`,
+    // `--file`, and `-i` even AFTER positional filenames; keep scanning all args until `--`.
+    if (afterDoubleDash || !word.startsWith('-') || word === '-') {
+      if (!afterDoubleDash && built && (positionals.length > 0 || sawScriptOpt)) {
+        let couldBeOption = true;
+        if (assignedValues && assignedValues.size > 0 && word.includes('$')) {
+          const exp = expandShellAssignedVars(word, assignedValues, homeDir, cmdBase);
+          if (
+            !exp.truncated
+            && !exp.hasOpaqueAssignedVar
+            && exp.values.length > 0
+            && exp.values.every((v) => !v.includes('$') && !v.includes('`') && (!v.startsWith('-') || v === '-'))
+          ) {
+            couldBeOption = false;
+          }
+        }
+        if (couldBeOption) {
+          return {
+            reachesProduct: true,
+            reason: `sed receives dynamic argument "${word}" before "--" which may permute into -e/-f options.`,
+          };
+        }
+      }
+      positionals.push({ text: word, built });
+      continue;
+    }
+    if (built) {
+      return { reachesProduct: true, reason: `sed uses dynamic option "${word}".` };
+    }
+    if (word.startsWith('--')) {
+      const SED_SAFE_BOOL_LONG_FLAGS = new Set([
+        '--quiet', '--silent', '--regexp-extended', '--posix', '--separate', '--unbuffered',
+        '--null-data', '--zero-terminated', '--sandbox', '--follow-symlinks', '--debug',
+        '--binary', '--help', '--version',
+      ]);
+      const eq = word.indexOf('=');
+      const flag = eq > 0 ? word.slice(0, eq) : word;
+      if (flag.length >= 3 && '--expression'.startsWith(flag)) {
+        sawScriptOpt = true;
+        if (eq > 0) {
+          expressions.push({ text: word.slice(eq + 1), built });
+        } else {
+          const val = args[at + 1];
+          if (val === undefined) return { reachesProduct: true, reason: `sed ${word} missing script.` };
+          expressions.push({ text: val, built: argBuiltFlags?.[at + 1] === true });
+          at += 1;
+        }
+        continue;
+      }
+      if (flag.length >= 3 && '--file'.startsWith(flag)) {
+        sawScriptOpt = true;
+        if (eq > 0) {
+          scriptFiles.push({ path: word.slice(eq + 1), built });
+        } else {
+          const val = args[at + 1];
+          if (val === undefined) return { reachesProduct: true, reason: `sed ${word} missing script path.` };
+          scriptFiles.push({ path: val, built: argBuiltFlags?.[at + 1] === true });
+          at += 1;
+        }
+        continue;
+      }
+      if (flag === '--line-length') {
+        if (eq < 0) at += 1;
+        continue;
+      }
+      if (flag.length >= 4 && '--in-place'.startsWith(flag)) {
+        continue;
+      }
+      if (eq < 0 && SED_SAFE_BOOL_LONG_FLAGS.has(flag)) {
+        continue;
+      }
+      return { reachesProduct: true, reason: `sed uses unrecognized or abbreviated long option "${word}".` };
+    }
+    if (word === '-l') {
+      at += 1;
+      continue;
+    }
+    for (let pos = 1; pos < word.length; pos += 1) {
+      const ch = word[pos]!;
+      if (ch === 'e') {
+        sawScriptOpt = true;
+        const attached = word.slice(pos + 1);
+        if (attached.length > 0) {
+          expressions.push({ text: attached, built });
+        } else {
+          const val = args[at + 1];
+          if (val === undefined) return { reachesProduct: true, reason: 'sed -e missing script.' };
+          expressions.push({ text: val, built: argBuiltFlags?.[at + 1] === true });
+          at += 1;
+        }
+        break;
+      }
+      if (ch === 'f') {
+        sawScriptOpt = true;
+        const attached = word.slice(pos + 1);
+        if (attached.length > 0) {
+          scriptFiles.push({ path: attached, built });
+        } else {
+          const val = args[at + 1];
+          if (val === undefined) return { reachesProduct: true, reason: 'sed -f missing script path.' };
+          scriptFiles.push({ path: val, built: argBuiltFlags?.[at + 1] === true });
+          at += 1;
+        }
+        break;
+      }
+      if (ch === 'i') {
+        // GNU sed `-i[SUFFIX]`: remainder is optional backup suffix; on BSD sed bare `-i` takes next arg as suffix.
+        if (pos === word.length - 1) sawBareShortInPlace = true;
+        break;
+      }
+      if (ch === 'l') {
+        if (pos === word.length - 1 && at + 1 < args.length) at += 1;
+        break;
+      }
+    }
+  }
+  if (!sawScriptOpt && positionals.length > 0) {
+    expressions.push(positionals[0]!);
+    if (sawBareShortInPlace && positionals.length >= 2) {
+      expressions.push(positionals[1]!);
+    }
+  }
+
+  const checkOneScript = (scriptText: string, label: string): ProductReachResult | null => {
+    const analysis = analyzeSedScript(scriptText);
+    if (analysis.hasExec) {
+      return { reachesProduct: true, reason: `GNU sed ${label} executes arbitrary shell commands via e / s///e.` };
+    }
+    for (const f of [...analysis.readFiles, ...analysis.writeFiles]) {
+      if (PRODUCT_HOME_LITERAL_RE.test(f) || shellPathCandidateReachesHomes(f, cmdBase, gvHomes, homeDir, false, undefined, assignedValues)) {
+        return { reachesProduct: true, reason: `sed ${label} accesses GoodVibes state file "${f}".` };
+      }
+    }
+    return null;
+  };
+
+  for (const expr of expressions) {
+    if (expr.built) {
+      return { reachesProduct: true, reason: 'sed executes dynamic expression.' };
+    }
+    const hit = checkOneScript(expr.text, 'expression');
+    if (hit) return hit;
+  }
+  for (const sf of scriptFiles) {
+    if (sf.built || sf.path === '-') {
+      return { reachesProduct: true, reason: `sed script file "${sf.path}" is dynamic or read from stdin.` };
+    }
+    const norm = normalizeCandidatePath(sf.path, cmdBase, homeDir);
+    if (!norm) {
+      return { reachesProduct: true, reason: `sed script file "${sf.path}" could not be resolved.` };
+    }
+    if (wasPathWrittenInCommand(norm, writeState)) {
+      return {
+        reachesProduct: true,
+        reason: `sed script file "${sf.path}" was written or modified in the same command and cannot be trusted from disk.`,
+      };
+    }
+    try {
+      const st = statSync(norm);
+      if (!st.isFile() || st.size > 256 * 1024) {
+        return { reachesProduct: true, reason: `sed script file "${sf.path}" cannot be safely inspected.` };
+      }
+      const text = readFileSync(norm, 'utf8');
+      const hit = checkOneScript(text, `script file "${sf.path}"`);
+      if (hit) return hit;
+    } catch {
+      return { reachesProduct: true, reason: `sed script file "${sf.path}" could not be read.` };
+    }
+  }
+  return null;
+}
+
+export const BUN_DENO_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '--cwd', '--env-file', '-F', '--filter', '--port',
+  '--conditions', '--define', '-d', '--tsconfig-override',
+  '--title', '--import-map', '--lock', '--ext', '--cert', '--location', '--seed',
+  '--log-level', '--main-fields', '--extension-order', '--jsx-factory',
+  '--jsx-fragment', '--jsx-import-source', '--jsx-runtime', '--console-depth',
+  '--drop', '--feature', '--install', '--unhandled-rejections',
+  '--dns-result-order', '--max-http-header-size', '--cpu-prof-interval',
+  '--cpu-prof-name', '--cpu-prof-dir', '--heap-prof-name', '--heap-prof-dir',
+  '--cron-title', '--cron-period', '--v8-flags', '--node-modules-dir',
+  '--ca-file', '--tls-cipher-list',
+]);
+export const BUN_DENO_BOOL_FLAGS: ReadonlySet<string> = new Set([
+  '--silent', '--bun', '-b', '--watch', '--hot', '--smol', '--no-clear-screen',
+  '--no-env-file', '--no-install', '--no-macros', '--prefer-offline', '--prefer-latest',
+  '--no-check', '--no-prompt', '--no-lock', '--no-remote', '--no-npm', '--no-config',
+  '--cached-only', '--quiet', '-q', '-v', '-V', '--version', '-h', '--help', '-A',
+  '--allow-all', '--allow-read', '--allow-write', '--allow-net', '--allow-env',
+  '--allow-run', '--allow-ffi', '--allow-sys', '--allow-hrtime', '--allow-import',
+  '--deny-read', '--deny-write', '--deny-net', '--deny-env', '--deny-run', '--deny-ffi', '--deny-sys',
+  '--unstable', '--inspect', '--inspect-wait', '--inspect-brk',
+]);
+export const NODE_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-C', '--conditions', '--inspect-port', '--env-file', '--env-file-if-exists',
+  '--input-type', '--title', '--redirect-warnings', '--diagnostic-dir',
+  '--max-old-space-size', '--v8-pool-size', '--unhandled-rejections', '--dns-result-order',
+  '--cpu-prof-dir', '--cpu-prof-name', '--cpu-prof-interval',
+  '--heap-prof-dir', '--heap-prof-name', '--heap-prof-interval',
+]);
+export const PYTHON_VALUE_FLAGS: ReadonlySet<string> = new Set(['-W', '-X', '-Q']);
+export const RUBY_VALUE_FLAGS: ReadonlySet<string> = new Set(['-I', '-C', '-E', '-F', '-K']);
+export const RUBY_ATTACHED_OPTIONAL_FLAGS: ReadonlySet<string> = new Set(['-x', '-i']);
+export const PERL_VALUE_FLAGS: ReadonlySet<string> = new Set(['-I', '-F']);
+export const PERL_ATTACHED_OPTIONAL_FLAGS: ReadonlySet<string> = new Set(['-i', '-x']);
+export const PHP_VALUE_FLAGS: ReadonlySet<string> = new Set(['-f', '--file']);
+export const EMPTY_INTERP_FLAGS: ReadonlySet<string> = new Set();
+
+export const INTERPRETER_SHARED_BOOL_FLAGS: ReadonlySet<string> = new Set([
+  '-v', '-V', '--version', '-h', '--help', '-q', '--quiet', '-s', '-S', '-u', '-B', '-w', '-t', '-T', '-a', '-n', '-b',
+  '--no-warnings', '--no-deprecation', '--trace-warnings', '--trace-deprecation', '--enable-source-maps',
+  '--experimental-strip-types', '--preserve-symlinks', '--preserve-symlinks-main', '--test', '--watch', '--check',
+]);
+export const PYTHON_BOOL_FLAGS: ReadonlySet<string> = new Set([...INTERPRETER_SHARED_BOOL_FLAGS, '-O', '-I', '-E', '-P', '-d', '-x']);
+export const PERL_BOOL_FLAGS: ReadonlySet<string> = new Set([...INTERPRETER_SHARED_BOOL_FLAGS, '-W', '-X', '-C', '-l']);
+export const RUBY_BOOL_FLAGS: ReadonlySet<string> = new Set([...INTERPRETER_SHARED_BOOL_FLAGS, '-W', '-d', '-l', '-S']);
+export const PHP_BOOL_FLAGS: ReadonlySet<string> = new Set(['-v', '-h', '--help', '--version', '-l', '-n', '-q', '-s', '-w', '-m', '--modules', '--ini', '--no-php-ini']);
+export const BENIGN_INTERPRETER_QUERY_FLAGS: ReadonlySet<string> = new Set(['-v', '-V', '--version', '-h', '--help']);
+
+export const BUN_BENIGN_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  'test', 'install', 'i', 'add', 'remove', 'rm', 'update', 'outdated', 'link', 'unlink',
+  'pm', 'build', 'init', 'create', 'upgrade', 'completions', 'help', 'info', 'audit',
+  'why', 'patch', 'patch-commit', 'publish', 'whoami', 'login', 'logout', 'feedback', 'ci',
+]);
+export const DENO_BENIGN_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  'test', 'check', 'fmt', 'lint', 'doc', 'info', 'bench', 'compile', 'bundle', 'cache',
+  'install', 'add', 'remove', 'outdated', 'update', 'uninstall', 'init', 'completions',
+  'types', 'upgrade', 'help', 'task', 'publish', 'clean', 'coverage', 'jupyter', 'serve', 'lsp',
+]);
+
+export const CODE_HOME_RE = /expanduser\s*\(|\bhomedir\s*\(|Path\.home\s*\(|Dir\.home\b|getpwuid|expand_path\s*\(\s*['"]~|['"`]~\/|getenv\s*\(\s*['"]HOME['"]|environ(?:\.get)?\s*[[(]\s*['"]HOME['"]|process\.env\.HOME\b|process\.env\[\s*['"]HOME['"]|Bun\.env\.HOME\b|Deno\.env\.get\s*\(\s*['"]HOME|ENV\[\s*['"]HOME['"]|\$ENV\{\s*['"]?HOME|UserHomeDir|\$HOME\b/;
+export const CODE_PROC_RE = /\/proc\/[^'"`\s]*(?:environ|cmdline|\/mem\b)|['"`]\/proc\/?['"`]/;
+export const CODE_RUNS_RE = /\b(?:os\.system|os\.popen|os\.exec\w*|os\.spawn\w*|subprocess\b|pty\.spawn|commands\.getoutput|child_process|execSync|spawnSync|execFile\w*|Bun\.spawn\w*|Bun\.\$|Deno\.(?:run|Command)|IO\.popen|Open3\b|Process\.spawn|Kernel\.(?:system|exec|spawn)|shell_exec|passthru|proc_open|Runtime\.getRuntime)\b|\bsystem\s*\(|\bpopen\s*\(|\bexec[lv]?p?e?\s*\(|%x[({[]|\bqx\s*[({[/]/;
+export const CODE_IO_OR_ENV_RE = /\b(?:open|readFile\w*|writeFile\w*|appendFile\w*|createReadStream|createWriteStream|readdir\w*|unlink\w*|rename\w*|copyFile\w*|stat\w*|lstat\w*|realpath\w*|readlink\w*|mkdir\w*|rmdir\w*|rmSync|Bun\.file|Bun\.write|Deno\.(?:read\w*|write\w*|open\w*|stat\w*|env)|pathlib|Path|shutil|os\.environ|os\.getenv|os\.walk|os\.listdir|os\.scandir|os\.path|process\.env|Bun\.env|File\.(?:read|open|write|readlines|binread)|IO\.(?:read|foreach|readlines|binread)|file_get_contents|file_put_contents|fopen|readfile|io\.open)\b|\$ENV\s*\{|\bENV\s*\[/;
+export const CODE_CHDIR_RE = /\b(?:os\.|process\.|Dir\.|Deno\.)?(?:f?chdir)(?:\s*\(\s*(?:['"`][^'"`\n]*(?:\.\.|~|\/)|[^'"`\s)])|\s+['"`][^'"`\n]*(?:\.\.|~|\/))/;
+export const CODE_BUILT_RE = /(['"])[^'"\n]*\1\s*(?:\+|\.\.?|,)?\s*(['"])|['"`][^'"`\n]*['"`]\s*(?:\+|\.\.?)\s*[A-Za-z_$]|\b[A-Za-z_][A-Za-z0-9_]*\s*(?:\+|\.\.?)\s*['"`]|\b(?:open|readFile\w*|writeFile\w*|appendFile\w*|createReadStream|createWriteStream|readdir\w*|unlink\w*|rename\w*|copyFile\w*|stat\w*|lstat\w*|realpath\w*|readlink\w*|mkdir\w*|rmdir\w*|rmSync|system|popen|exec\w*|spawn\w*|File\.\w+|IO\.\w+|Path|file_get_contents|file_put_contents|fopen|readfile|io\.open)\s*\([^)\n]*(?:\+|\.\.?|<<|#\{)|#\{|\.join\s*\(|\bchr\s*\(|fromCharCode|\bbytes\s*\(|\bbytearray\s*\(|Buffer\.from\s*\(|\bb64decode|base64|\batob\s*\(|\.decode\s*\(|fromhex|unhexlify|\[::-1\]|\.reverse\s*\(|\bcodecs\b|rot13|\bpack\s*\(|\$\{|%\s*\(|\bf['"]|\.format\s*\(|\bsprintf\b|\bconcat\s*\(|\beval\s*\(|new Function\s*\(|\bcompile\s*\(|\bgetattr\s*\(|\b__import__\s*\(|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\u\{[0-9a-fA-F]+\}|\\U[0-9a-fA-F]{8}|\\N\{[^}]+\}|\\o\{[0-7]+\}|\\[0-7]{2,3}|\b(?:os\.|process\.|Dir\.|Deno\.)?f?chdir(?:\s*\(|\s+['"`])/;
+
+function decodeCodeStringEscapes(code: string): string {
+  if (!code.includes('\\')) return code;
+  return code
+    .replace(/\\x([0-9a-fA-F]{2})/g, (_, h: string) => String.fromCharCode(Number.parseInt(h, 16)))
+    .replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (full, h: string) => {
+      const cp = Number.parseInt(h, 16);
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+    })
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, h: string) => String.fromCharCode(Number.parseInt(h, 16)))
+    .replace(/\\U([0-9a-fA-F]{8})/g, (full, h: string) => {
+      const cp = Number.parseInt(h, 16);
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+    })
+    .replace(/\\o\{([0-7]{1,6})\}/g, (full, o: string) => {
+      const cp = Number.parseInt(o, 8);
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+    })
+    .replace(/\\([0-7]{2,3})/g, (_, o: string) => String.fromCharCode(Number.parseInt(o, 8)));
+}
+
+export function codeReachesProduct(code: string, gvHomes: readonly string[]): boolean {
+  const decoded = decodeCodeStringEscapes(code);
+  const forms = decoded !== code ? [code, decoded] : [code];
+  for (const text of forms) {
+    if (
+      /(['"`])goodvibes(?:-agent|-daemon)?\1/.test(text)
+      || /\bgoodvibes(?:-agent|-daemon)?\s+(?:do|find|run|serve|pair|secrets|config|permissions|capabilities)\b/.test(text)
+      || PRODUCT_HOME_LITERAL_RE.test(text)
+      || PRODUCT_ENV_MARK_RE.test(text)
+      || GOODVIBES_HOME_VAR_RE.test(text)
+      || gvHomes.some((h) => text.includes(h))
+    ) {
+      return true;
+    }
+    if (CODE_HOME_RE.test(text) || CODE_PROC_RE.test(text) || CODE_CHDIR_RE.test(text)) return true;
+  }
+  if ((CODE_RUNS_RE.test(code) || CODE_IO_OR_ENV_RE.test(code)) && CODE_BUILT_RE.test(code)) return true;
+  return false;
+}
+
+export const BUNX_REACH_BOOL_FLAGS: ReadonlySet<string> = new Set([
+  '--bun', '-b', '--yes', '-y', '--no-install', '--silent',
+  '--prefer-offline', '--prefer-latest', '-h', '--help', '-v', '-V', '--version',
+]);
+export const NPX_REACH_BOOL_FLAGS: ReadonlySet<string> = new Set([
+  '-y', '--yes', '-q', '--quiet', '--no-install', '--no',
+  '--prefer-online', '--prefer-offline', '--offline', '--ignore-existing',
+  '-h', '--help', '-v', '-V', '--version',
+]);
+export const NPX_REACH_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '--cache', '--prefix', '--workspace', '-w',
+]);
+
+export function checkInterpreterChdirTarget(
+  label: string,
+  dir: string | undefined,
+  cmdBase: string,
+  homeDir: string,
+  gvHomes: readonly string[],
+  isDynamic?: boolean,
+): ProductReachResult | null {
+  if (dir === undefined || dir.trim() === '' || isDynamic || /[$`]/.test(dir)) {
+    return {
+      reachesProduct: true,
+      reason: `Interpreter "${label}" changes working directory to dynamic or empty target ("${dir ?? ''}").`,
+    };
+  }
+  if (shellPathCandidateReachesHomes(dir, cmdBase, gvHomes, homeDir, true, isDynamic)) {
+    return {
+      reachesProduct: true,
+      reason: `Interpreter "${label}" working directory "${dir}" reaches or encloses GoodVibes state directory.`,
+    };
+  }
+  const resolvedDir = normalizeCandidatePath(dir, cmdBase, homeDir);
+  if (resolvedDir === null || pathTouchesOrContainsHome(resolvedDir, gvHomes, true)) {
+    return {
+      reachesProduct: true,
+      reason: `Interpreter "${label}" working directory "${dir}" reaches or encloses GoodVibes state directory.`,
+    };
+  }
+  return null;
+}
+
+export function checkBunXArgs(
+  label: 'bunx' | 'bun x',
+  args: readonly string[],
+  cmdBase: string,
+  homeDir: string,
+  gvHomes: readonly string[],
+  argBuiltFlags?: readonly boolean[],
+): ProductReachResult | null {
+  if (args.length > 0 && args.every((w) => BENIGN_INTERPRETER_QUERY_FLAGS.has(w))) {
+    return null;
+  }
+  let at = 0;
+  while (at < args.length) {
+    const word = args[at]!;
+    if (word === '--') {
+      at += 1;
+      break;
+    }
+    if (!word.startsWith('-') || word === '-') break;
+    if (argBuiltFlags?.[at]) {
+      return { reachesProduct: true, reason: `Command "${label}" uses dynamic option "${word}".` };
+    }
+    if (
+      word === '-p'
+      || word === '--package'
+      || word.startsWith('--package=')
+      || (!word.startsWith('--') && /^-[A-Za-z]*p/.test(word))
+    ) {
+      return {
+        reachesProduct: true,
+        reason: `Command "${label}" specifies external package option (${word}) whose code cannot be verified.`,
+      };
+    }
+    if (word === '--cwd' || word.startsWith('--cwd=')) {
+      const targetDir = word === '--cwd' ? args[at + 1] : word.slice('--cwd='.length);
+      const isDyn = word === '--cwd' ? argBuiltFlags?.[at + 1] : argBuiltFlags?.[at];
+      const chdirHit = checkInterpreterChdirTarget(label, targetDir, cmdBase, homeDir, gvHomes, isDyn);
+      if (chdirHit) return chdirHit;
+      at += word === '--cwd' ? 2 : 1;
+      continue;
+    }
+    if (!word.includes('=') && BUN_DENO_VALUE_FLAGS.has(word)) {
+      if (at + 1 >= args.length) {
+        return { reachesProduct: true, reason: `Command "${label}" option "${word}" is missing its value.` };
+      }
+      at += 2;
+      continue;
+    }
+    if (word.startsWith('--') && word.includes('=')) {
+      const flagName = word.slice(0, word.indexOf('='));
+      if (BUN_DENO_VALUE_FLAGS.has(flagName)) {
+        at += 1;
+        continue;
+      }
+      return {
+        reachesProduct: true,
+        reason: `Command "${label}" uses unrecognized or restricted option "${flagName}" before command.`,
+      };
+    }
+    if (BUNX_REACH_BOOL_FLAGS.has(word) || (!word.startsWith('--') && /^-[byhvV]+$/.test(word))) {
+      at += 1;
+      continue;
+    }
+    return {
+      reachesProduct: true,
+      reason: `Command "${label}" uses unrecognized option "${word}" before command.`,
+    };
+  }
+  if (at >= args.length) {
+    return { reachesProduct: true, reason: `Command "${label}" has no executable command operand.` };
+  }
+  return null;
+}
+
+export function checkNpxArgs(
+  args: readonly string[],
+  cmdBase: string,
+  homeDir: string,
+  gvHomes: readonly string[],
+  argBuiltFlags?: readonly boolean[],
+  label = 'npx',
+): ProductReachResult | null {
+  if (args.length > 0 && args.every((w) => BENIGN_INTERPRETER_QUERY_FLAGS.has(w))) {
+    return null;
+  }
+  const isPnpmOrYarn = label.startsWith('pnpm') || label.startsWith('yarn') || label === 'pnpx';
+  let at = 0;
+  let sawCallFlag = false;
+  while (at < args.length) {
+    const word = args[at]!;
+    if (word === '--') {
+      at += 1;
+      break;
+    }
+    if (!word.startsWith('-') || word === '-') break;
+    if (argBuiltFlags?.[at]) {
+      return { reachesProduct: true, reason: `Command "${label}" uses dynamic option "${word}".` };
+    }
+    if (
+      word === '-p'
+      || word === '--package'
+      || word.startsWith('--package=')
+      || (!word.startsWith('--') && /^-[A-Za-z]*p/.test(word))
+    ) {
+      return {
+        reachesProduct: true,
+        reason: `Command "${label}" specifies external package option (${word}) whose code cannot be verified.`,
+      };
+    }
+    if (word === '-c' || word === '--call') {
+      sawCallFlag = true;
+      if (at + 1 >= args.length) {
+        return { reachesProduct: true, reason: `Command "${label}" option "${word}" has no command text.` };
+      }
+      at += 2;
+      continue;
+    }
+    if (word.startsWith('--call=')) {
+      sawCallFlag = true;
+      at += 1;
+      continue;
+    }
+    if (!word.startsWith('--') && /^-[yqhvV]*c/.test(word)) {
+      sawCallFlag = true;
+      const cIdx = word.indexOf('c');
+      if (cIdx === word.length - 1) {
+        if (at + 1 >= args.length) {
+          return { reachesProduct: true, reason: `Command "${label}" option "${word}" has no command text.` };
+        }
+        at += 2;
+      } else {
+        at += 1;
+      }
+      continue;
+    }
+    if (
+      word === '--prefix' || word.startsWith('--prefix=')
+      || word === '--dir' || word.startsWith('--dir=')
+      || word === '--cwd' || word.startsWith('--cwd=')
+      || word === '-C'
+    ) {
+      const hasEq = word.includes('=');
+      const targetDir = hasEq ? word.slice(word.indexOf('=') + 1) : args[at + 1];
+      const isDyn = hasEq ? argBuiltFlags?.[at] : argBuiltFlags?.[at + 1];
+      const chdirHit = checkInterpreterChdirTarget(label, targetDir, cmdBase, homeDir, gvHomes, isDyn);
+      if (chdirHit) return chdirHit;
+      at += hasEq ? 1 : 2;
+      continue;
+    }
+    if (!word.includes('=') && (NPX_REACH_VALUE_FLAGS.has(word) || (isPnpmOrYarn && (word === '--filter' || word === '-F')))) {
+      if (at + 1 >= args.length) {
+        return { reachesProduct: true, reason: `Command "${label}" option "${word}" is missing its value.` };
+      }
+      at += 2;
+      continue;
+    }
+    if (word.startsWith('--') && word.includes('=')) {
+      const flagName = word.slice(0, word.indexOf('='));
+      if (NPX_REACH_VALUE_FLAGS.has(flagName) || (isPnpmOrYarn && flagName === '--filter')) {
+        at += 1;
+        continue;
+      }
+      return {
+        reachesProduct: true,
+        reason: `Command "${label}" uses unrecognized or restricted option "${flagName}" before command.`,
+      };
+    }
+    if (
+      NPX_REACH_BOOL_FLAGS.has(word)
+      || (isPnpmOrYarn && (word === '--shell-mode' || word === '-s' || word === '--recursive' || word === '-r' || word === '--parallel'))
+      || (!word.startsWith('--') && /^-[yqhvV]+$/.test(word))
+    ) {
+      at += 1;
+      continue;
+    }
+    return {
+      reachesProduct: true,
+      reason: `Command "${label}" uses unrecognized option "${word}" before command.`,
+    };
+  }
+  if (!sawCallFlag && at >= args.length) {
+    return { reachesProduct: true, reason: `Command "${label}" has no executable command operand.` };
+  }
+  return null;
+}
+
+export function checkPackageRunnerArgs(
+  name: string,
+  args: readonly string[],
+  cmdBase: string,
+  homeDir: string,
+  gvHomes: readonly string[],
+  argBuiltFlags?: readonly boolean[],
+): ProductReachResult | null {
+  if (name === 'npx' || name === 'pnpx') {
+    return checkNpxArgs(args, cmdBase, homeDir, gvHomes, argBuiltFlags, name);
+  }
+  if (name !== 'npm' && name !== 'pnpm' && name !== 'yarn') return null;
+  const PKG_GLOBAL_SAFE_VAL_FLAGS = new Set([
+    '--workspace', '-w', '--filter', '-F', '--cache', '--registry', '--loglevel', '--location',
+  ]);
+  let pi = 0;
+  while (pi < args.length) {
+    const arg = args[pi]!;
+    if (argBuiltFlags?.[pi] || arg === '--' || !arg.startsWith('-') || arg === '-') break;
+    if (arg === '--userconfig' || arg.startsWith('--userconfig=') || arg === '--shell' || arg.startsWith('--shell=')) {
+      return {
+        reachesProduct: true,
+        reason: `Command "${name}" uses restricted global option "${arg}".`,
+      };
+    }
+    if (
+      arg === '--prefix' || arg.startsWith('--prefix=')
+      || arg === '--dir' || arg.startsWith('--dir=')
+      || arg === '--cwd' || arg.startsWith('--cwd=')
+      || arg === '-C'
+    ) {
+      const hasEq = arg.includes('=');
+      const targetDir = hasEq ? arg.slice(arg.indexOf('=') + 1) : args[pi + 1];
+      const isDyn = hasEq ? argBuiltFlags?.[pi] : argBuiltFlags?.[pi + 1];
+      const chdirHit = checkInterpreterChdirTarget(name, targetDir, cmdBase, homeDir, gvHomes, isDyn);
+      if (chdirHit) return chdirHit;
+      pi += hasEq ? 1 : 2;
+      continue;
+    }
+    if (!arg.includes('=') && PKG_GLOBAL_SAFE_VAL_FLAGS.has(arg)) {
+      pi += pi + 1 < args.length ? 2 : 1;
+      continue;
+    }
+    pi += 1;
+  }
+  const sub = args[pi];
+  if (!sub || argBuiltFlags?.[pi]) return null;
+  if (
+    (name === 'npm' && (sub === 'exec' || sub === 'x'))
+    || ((name === 'pnpm' || name === 'yarn') && (sub === 'exec' || sub === 'dlx'))
+  ) {
+    return checkNpxArgs(
+      args.slice(pi + 1),
+      cmdBase,
+      homeDir,
+      gvHomes,
+      argBuiltFlags?.slice(pi + 1),
+      `${name} ${sub}`,
+    );
+  }
+  return null;
+}
+
+export const VERSIONED_PYTHON_RE = /^python\d+(?:\.\d+)?t?$/;
+export const VERSIONED_PYPY_RE = /^pypy\d*(?:\.\d+)?$/;
+export const VERSIONED_LUA_RE = /^lua(?:jit)?\d*(?:\.\d+)?$/;
+export const VERSIONED_NODE_RE = /^node(?:js)?\d+(?:\.\d+)?$/;
+export const VERSIONED_RUBY_RE = /^ruby\d+(?:\.\d+)?$/;
+export const VERSIONED_PERL_RE = /^perl\d+(?:\.\d+)?$/;
+export const VERSIONED_PHP_RE = /^php\d+(?:\.\d+)?$/;
+
+export function isInlineInterpreterName(rawName: string): boolean {
+  const name = rawName.toLowerCase();
+  return (
+    INLINE_INTERPRETERS.has(name)
+    || VERSIONED_PYTHON_RE.test(name)
+    || VERSIONED_PYPY_RE.test(name)
+    || VERSIONED_LUA_RE.test(name)
+    || VERSIONED_NODE_RE.test(name)
+    || VERSIONED_RUBY_RE.test(name)
+    || VERSIONED_PERL_RE.test(name)
+    || VERSIONED_PHP_RE.test(name)
+  );
+}
+
+export function isRecognizedShortFlagCluster(
+  word: string,
+  valueFlags: ReadonlySet<string>,
+  boolFlags: ReadonlySet<string>,
+  attachedOptionalFlags?: ReadonlySet<string>,
+  options?: { readonly isPerl?: boolean },
+):
+  | { readonly kind: 'bool' | 'value-attached' | 'value-next' | 'unknown' | 'inline' | 'module' }
+  | { readonly kind: 'attached-optional'; readonly flag: string; readonly attached: string } {
+  if (!word.startsWith('-') || word.startsWith('--') || word.length < 2) return { kind: 'unknown' };
+  const isPerl = options?.isPerl === true;
+  if (!isPerl) {
+    if (attachedOptionalFlags?.has(word)) return { kind: 'attached-optional', flag: word, attached: '' };
+    if (valueFlags.has(word)) return { kind: 'value-next' };
+    if (boolFlags.has(word)) return { kind: 'bool' };
+  }
+  for (let pos = 1; pos < word.length; pos += 1) {
+    const rawCh = word[pos]!;
+    const ch = `-${rawCh}`;
+    if (isPerl) {
+      if (rawCh === 'e' || rawCh === 'E' || rawCh === 'c' || rawCh === 'r' || rawCh === 'p') {
+        return { kind: 'inline' };
+      }
+      if (rawCh === 'M' || rawCh === 'm') {
+        return { kind: 'module' };
+      }
+      if (rawCh === '0' || rawCh === 'l') {
+        if (
+          rawCh === '0'
+          && pos + 2 < word.length
+          && (word[pos + 1] === 'x' || word[pos + 1] === 'X')
+          && /[0-9a-fA-F]/.test(word[pos + 2]!)
+        ) {
+          pos += 2;
+          while (pos + 1 < word.length && /[0-9a-fA-F]/.test(word[pos + 1]!)) {
+            pos += 1;
+          }
+        } else {
+          while (pos + 1 < word.length && /[0-7]/.test(word[pos + 1]!)) {
+            pos += 1;
+          }
+        }
+        continue;
+      }
+    }
+    if (attachedOptionalFlags?.has(ch)) {
+      return { kind: 'attached-optional', flag: ch, attached: word.slice(pos + 1) };
+    }
+    if (valueFlags.has(ch)) {
+      return { kind: pos === word.length - 1 ? 'value-next' : 'value-attached' };
+    }
+    if (!boolFlags.has(ch)) return { kind: 'unknown' };
+  }
+  return { kind: 'bool' };
+}
+
+export function checkInlineInterpreterArgs(
+  rawName: string,
+  args: readonly string[],
+  cmdBase: string,
+  homeDir: string,
+  gvHomes: readonly string[],
+  argBuiltFlags?: readonly boolean[],
+  unsandboxed = true,
+): ProductReachResult | null {
+  const name = rawName.toLowerCase();
+  if (!isInlineInterpreterName(name)) return null;
+  const isPython = name === 'python' || name === 'pypy' || VERSIONED_PYTHON_RE.test(name) || VERSIONED_PYPY_RE.test(name);
+  const isRuby = name === 'ruby' || VERSIONED_RUBY_RE.test(name);
+  const isPerl = name === 'perl' || VERSIONED_PERL_RE.test(name);
+  const isPhp = name === 'php' || VERSIONED_PHP_RE.test(name);
+  const isLua = VERSIONED_LUA_RE.test(name);
+  const isBunOrDeno = name === 'bun' || name === 'deno';
+  const isNode = name === 'node' || name === 'nodejs' || name === 'tsx' || name === 'ts-node' || VERSIONED_NODE_RE.test(name);
+  const isPwsh = name === 'pwsh' || name === 'powershell';
+  const isJulia = name === 'julia';
+  const isElixir = name === 'elixir';
+  const isErl = name === 'erl';
+  const isGuile = name === 'guile';
+  const isRacket = name === 'racket';
+  const isSwift = name === 'swift';
+
+  const isInlineOrPreload = (word: string): boolean =>
+    ['-c', '-e', '-r', '-p', '--eval', '--print', '--require', '--import', '--loader', '--experimental-loader', '--preload'].includes(word)
+    || (!word.startsWith('--') && /^-[A-Za-z]*[cerp]/.test(word))
+    || (isPhp && (
+      ['-d', '-z', '--define', '--zend-extension', '--php-ini'].includes(word)
+      || /^--(?:define|zend-extension|php-ini)=/.test(word)
+      || (!word.startsWith('--') && /^-[A-Za-z]*[BREFdz]/.test(word))
+    ))
+    || (isBunOrDeno && (
+      word === '--config' || word.startsWith('--config=')
+      || word === '--shell' || word.startsWith('--shell=')
+    ))
+    || (isPerl && !word.startsWith('--') && /^-[A-Za-z]*E/.test(word))
+    || (isLua && !word.startsWith('--') && /^-[A-Za-z]*l/.test(word))
+    || (isPwsh && /^--?(?:c|command|e|ec|enc|encodedcommand|f|file)(?:=|:|$)/i.test(word))
+    || (isJulia && (
+      word === '-E' || word === '-L' || word === '--load' || word.startsWith('--load=')
+      || (!word.startsWith('--') && /^-[A-Za-z]*[EL]/.test(word))
+    ))
+    || (isElixir && (
+      word === '-S' || word === '-pr' || word === '--rpc-eval' || word.startsWith('--rpc-eval=')
+    ))
+    || (isErl && (
+      word === '-eval' || word === '--eval' || word.startsWith('--eval=') || word === '-s' || word === '-run'
+    ))
+    || (isGuile && (
+      word === '-l' || word === '-s' || (!word.startsWith('--') && /^-[A-Za-z]*[ls]/.test(word))
+    ))
+    || (isRacket && (
+      word === '-f' || word === '-t' || word === '-l' || word === '--load' || word.startsWith('--load=')
+      || (!word.startsWith('--') && /^-[A-Za-z]*[ftl]/.test(word))
+    ))
+    || /^--(?:eval|print|require|import|loader|experimental-loader|preload)=/.test(word);
+
+  const isModuleFlag = (word: string): boolean =>
+    (isPython && !word.startsWith('--') && /^-[A-Za-z]*m/.test(word))
+    || (isPerl && !word.startsWith('--') && /^-[A-Za-z]*[Mm]/.test(word));
+
+  const valueFlags: ReadonlySet<string> = isBunOrDeno
+    ? BUN_DENO_VALUE_FLAGS
+    : isNode
+      ? NODE_VALUE_FLAGS
+      : isPython
+        ? PYTHON_VALUE_FLAGS
+        : isRuby
+          ? RUBY_VALUE_FLAGS
+          : isPerl
+            ? PERL_VALUE_FLAGS
+            : isPhp
+              ? PHP_VALUE_FLAGS
+              : EMPTY_INTERP_FLAGS;
+  const attachedOptionalFlags: ReadonlySet<string> | undefined = isPerl
+    ? PERL_ATTACHED_OPTIONAL_FLAGS
+    : isRuby
+      ? RUBY_ATTACHED_OPTIONAL_FLAGS
+      : undefined;
+  const boolFlags: ReadonlySet<string> = isBunOrDeno
+    ? BUN_DENO_BOOL_FLAGS
+    : isPython
+      ? PYTHON_BOOL_FLAGS
+      : isPerl
+        ? PERL_BOOL_FLAGS
+        : isRuby
+          ? RUBY_BOOL_FLAGS
+          : isPhp
+            ? PHP_BOOL_FLAGS
+            : INTERPRETER_SHARED_BOOL_FLAGS;
+
+  if (args.length > 0 && args.every((w) => BENIGN_INTERPRETER_QUERY_FLAGS.has(w))) {
+    return null;
+  }
+
+  let firstPositionalIdx = args.length;
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i]!;
+    if (word === '--') {
+      firstPositionalIdx = i + 1;
+      break;
+    }
+    if (word === '-') {
+      return { reachesProduct: true, reason: `Interpreter "${name}" reads code from standard input (-).` };
+    }
+    if (!word.startsWith('-')) {
+      firstPositionalIdx = i;
+      break;
+    }
+    if (argBuiltFlags?.[i]) {
+      return { reachesProduct: true, reason: `Interpreter "${name}" uses dynamic option "${word}" before operand.` };
+    }
+    if (
+      ((isPython || isLua || isNode || isJulia) && (word === '--interactive' || (!word.startsWith('--') && /^-[A-Za-z]*i/.test(word))))
+      || (isPhp && (word === '--interactive' || (!word.startsWith('--') && /^-[A-Za-z]*a/.test(word))))
+    ) {
+      return { reachesProduct: true, reason: `Interpreter "${name}" enters interactive stdin execution (${word}).` };
+    }
+    if (isInlineOrPreload(word)) {
+      return { reachesProduct: true, reason: `Interpreter "${name}" executes inline or preloaded code (${word}).` };
+    }
+    if (isModuleFlag(word)) {
+      return { reachesProduct: true, reason: `Interpreter "${name}" runs module flag (${word}) whose code cannot be verified.` };
+    }
+    if (isBunOrDeno && (word === '--cwd' || word.startsWith('--cwd='))) {
+      const targetDir = word === '--cwd' ? args[i + 1] : word.slice('--cwd='.length);
+      const isDyn = word === '--cwd' ? argBuiltFlags?.[i + 1] : argBuiltFlags?.[i];
+      const chdirHit = checkInterpreterChdirTarget(name, targetDir, cmdBase, homeDir, gvHomes, isDyn);
+      if (chdirHit) return chdirHit;
+      if (word === '--cwd') i += 1;
+      continue;
+    }
+    if (word.startsWith('--')) {
+      const eq = word.indexOf('=');
+      if (eq > 0) {
+        const flagName = word.slice(0, eq);
+        if (valueFlags.has(flagName) && !isInlineOrPreload(flagName)) {
+          continue;
+        }
+        return { reachesProduct: true, reason: `Interpreter "${name}" uses unrecognized or restricted option "${flagName}" before operand.` };
+      }
+      if (valueFlags.has(word)) {
+        i += 1;
+        continue;
+      }
+      if (boolFlags.has(word)) continue;
+      return { reachesProduct: true, reason: `Interpreter "${name}" uses unrecognized option "${word}" before operand.` };
+    }
+    const shortRes = isRecognizedShortFlagCluster(word, valueFlags, boolFlags, attachedOptionalFlags, { isPerl });
+    if (shortRes.kind === 'inline') {
+      return { reachesProduct: true, reason: `Interpreter "${name}" executes inline or preloaded code (${word}).` };
+    }
+    if (shortRes.kind === 'module') {
+      return { reachesProduct: true, reason: `Interpreter "${name}" runs module flag (${word}) whose code cannot be verified.` };
+    }
+    if (shortRes.kind === 'unknown') {
+      return { reachesProduct: true, reason: `Interpreter "${name}" uses unrecognized short option "${word}" before operand.` };
+    }
+    if (shortRes.kind === 'attached-optional') {
+      if ((isPerl || isRuby) && shortRes.flag === '-x' && shortRes.attached.length > 0) {
+        const chdirHit = checkInterpreterChdirTarget(name, shortRes.attached, cmdBase, homeDir, gvHomes, argBuiltFlags?.[i]);
+        if (chdirHit) return chdirHit;
+      }
+      continue;
+    }
+    if (isRuby) {
+      const cMatch = matchShortValueFlag(word, args[i + 1], 'C', RUBY_VALUE_FLAGS);
+      if (cMatch) {
+        const isDyn = cMatch.step === 2 ? argBuiltFlags?.[i + 1] : argBuiltFlags?.[i];
+        const chdirHit = checkInterpreterChdirTarget(name, cMatch.value, cmdBase, homeDir, gvHomes, isDyn);
+        if (chdirHit) return chdirHit;
+      }
+    }
+    if (shortRes.kind === 'value-next') {
+      i += 1;
+      continue;
+    }
+    if (shortRes.kind === 'value-attached' || shortRes.kind === 'bool') {
+      continue;
+    }
+  }
+
+  const firstPos = args[firstPositionalIdx];
+  if (firstPos === undefined) {
+    return {
+      reachesProduct: true,
+      reason: `Interpreter "${name}" reads code from standard input or interactive session.`,
+    };
+  }
+  if (isBunOrDeno) {
+    if (firstPos === 'repl' || (name === 'deno' && firstPos === 'eval')) {
+      return { reachesProduct: true, reason: `Interpreter "${name} ${firstPos}" executes inline or interactive code.` };
+    }
+    if (name === 'bun' && firstPos === 'x') {
+      return checkBunXArgs(
+        'bun x',
+        args.slice(firstPositionalIdx + 1),
+        cmdBase,
+        homeDir,
+        gvHomes,
+        argBuiltFlags?.slice(firstPositionalIdx + 1),
+      );
+    }
+    if (name === 'bun' && firstPos === 'exec') {
+      let targetIdx = args.length;
+      for (let j = firstPositionalIdx + 1; j < args.length; j += 1) {
+        const w = args[j]!;
+        if (w === '--') {
+          targetIdx = j + 1;
+          break;
+        }
+        if (w === '-') {
+          return { reachesProduct: true, reason: 'Interpreter "bun exec" reads code from standard input (-).' };
+        }
+        if (!w.startsWith('-')) {
+          targetIdx = j;
+          break;
+        }
+        if (argBuiltFlags?.[j]) {
+          return { reachesProduct: true, reason: `Interpreter "bun exec" uses dynamic option "${w}".` };
+        }
+        if (isInlineOrPreload(w)) {
+          return { reachesProduct: true, reason: `Interpreter "bun exec" executes inline or preloaded code (${w}).` };
+        }
+        if (w === '--cwd' || w.startsWith('--cwd=')) {
+          const targetDir = w === '--cwd' ? args[j + 1] : w.slice('--cwd='.length);
+          const isDyn = w === '--cwd' ? argBuiltFlags?.[j + 1] : argBuiltFlags?.[j];
+          const chdirHit = checkInterpreterChdirTarget('bun exec', targetDir, cmdBase, homeDir, gvHomes, isDyn);
+          if (chdirHit) return chdirHit;
+          if (w === '--cwd') j += 1;
+          continue;
+        }
+        if (w.startsWith('--')) {
+          const eq = w.indexOf('=');
+          if (eq > 0) {
+            const flagName = w.slice(0, eq);
+            if (BUN_DENO_VALUE_FLAGS.has(flagName) && !isInlineOrPreload(flagName)) {
+              continue;
+            }
+            return { reachesProduct: true, reason: `Interpreter "bun exec" uses unrecognized or restricted option "${flagName}".` };
+          }
+          if (BUN_DENO_VALUE_FLAGS.has(w)) { j += 1; continue; }
+          if (BUN_DENO_BOOL_FLAGS.has(w)) continue;
+          return { reachesProduct: true, reason: `Interpreter "bun exec" uses unrecognized option "${w}".` };
+        }
+        const sk = isRecognizedShortFlagCluster(w, BUN_DENO_VALUE_FLAGS, BUN_DENO_BOOL_FLAGS);
+        if (sk.kind === 'value-next') { j += 1; continue; }
+        if (sk.kind === 'value-attached' || sk.kind === 'bool') continue;
+        return { reachesProduct: true, reason: `Interpreter "bun exec" uses unrecognized short option "${w}".` };
+      }
+      if (args[targetIdx] === undefined) {
+        return { reachesProduct: true, reason: 'Interpreter "bun exec" has no command operand.' };
+      }
+      return null;
+    }
+    if (firstPos === 'run') {
+      let targetIdx = args.length;
+      for (let j = firstPositionalIdx + 1; j < args.length; j += 1) {
+        const w = args[j]!;
+        if (w === '--') {
+          targetIdx = j + 1;
+          break;
+        }
+        if (w === '-') {
+          return { reachesProduct: true, reason: `Interpreter "${name} run" reads code from standard input (-).` };
+        }
+        if (!w.startsWith('-')) {
+          targetIdx = j;
+          break;
+        }
+        if (argBuiltFlags?.[j]) {
+          return { reachesProduct: true, reason: `Interpreter "${name} run" uses dynamic option "${w}".` };
+        }
+        if (isInlineOrPreload(w)) {
+          return { reachesProduct: true, reason: `Interpreter "${name} run" executes inline or preloaded code (${w}).` };
+        }
+        if (w === '--cwd' || w.startsWith('--cwd=')) {
+          const targetDir = w === '--cwd' ? args[j + 1] : w.slice('--cwd='.length);
+          const isDyn = w === '--cwd' ? argBuiltFlags?.[j + 1] : argBuiltFlags?.[j];
+          const chdirHit = checkInterpreterChdirTarget(`${name} run`, targetDir, cmdBase, homeDir, gvHomes, isDyn);
+          if (chdirHit) return chdirHit;
+          if (w === '--cwd') j += 1;
+          continue;
+        }
+        if (w.startsWith('--')) {
+          const eq = w.indexOf('=');
+          if (eq > 0) {
+            const flagName = w.slice(0, eq);
+            if (BUN_DENO_VALUE_FLAGS.has(flagName) && !isInlineOrPreload(flagName)) {
+              continue;
+            }
+            return { reachesProduct: true, reason: `Interpreter "${name} run" uses unrecognized or restricted option "${flagName}".` };
+          }
+          if (BUN_DENO_VALUE_FLAGS.has(w)) { j += 1; continue; }
+          if (BUN_DENO_BOOL_FLAGS.has(w)) continue;
+          return { reachesProduct: true, reason: `Interpreter "${name} run" uses unrecognized option "${w}".` };
+        }
+        const sk = isRecognizedShortFlagCluster(w, BUN_DENO_VALUE_FLAGS, BUN_DENO_BOOL_FLAGS);
+        if (sk.kind === 'value-next') { j += 1; continue; }
+        if (sk.kind === 'value-attached' || sk.kind === 'bool') continue;
+        return { reachesProduct: true, reason: `Interpreter "${name} run" uses unrecognized short option "${w}".` };
+      }
+      const target = args[targetIdx];
+      if (target === undefined) {
+        return { reachesProduct: true, reason: `Interpreter "${name} run" has no verifiable target operand.` };
+      }
+      if (name === 'deno' && target.includes(':')) {
+        return { reachesProduct: true, reason: `Interpreter "deno run" target "${target}" cannot be verified locally.` };
+      }
+      return null;
+    }
+    if (name === 'deno' && firstPos.includes(':')) {
+      return { reachesProduct: true, reason: `Interpreter "deno" remote/specifier target "${firstPos}" cannot be verified.` };
+    }
+    const benign = name === 'bun' ? BUN_BENIGN_SUBCOMMANDS : DENO_BENIGN_SUBCOMMANDS;
+    if (
+      !benign.has(firstPos)
+      && !firstPos.includes('/')
+      && !/\.[cm]?[jt]sx?$/.test(firstPos)
+    ) {
+      return { reachesProduct: true, reason: `Interpreter "${name}" subcommand "${firstPos}" cannot be verified.` };
+    }
+    if (benign.has(firstPos)) {
+      // Inspect post-subcommand flags (`bun test --config=./evil.toml`, `bun test --shell=...`, `--preload`, `--cwd`)
+      for (let j = firstPositionalIdx + 1; j < args.length; j += 1) {
+        const w = args[j]!;
+        if (w === '--') break;
+        if (!w.startsWith('-') || w === '-') continue;
+        if (argBuiltFlags?.[j]) {
+          return { reachesProduct: true, reason: `Interpreter "${name} ${firstPos}" uses dynamic option "${w}".` };
+        }
+        if (
+          isInlineOrPreload(w)
+          || (name === 'bun' && !w.startsWith('--') && /^-[A-Za-z]*c/.test(w))
+        ) {
+          return { reachesProduct: true, reason: `Interpreter "${name} ${firstPos}" uses restricted config/preload/code option (${w}).` };
+        }
+        if (w === '--cwd' || w.startsWith('--cwd=')) {
+          const targetDir = w === '--cwd' ? args[j + 1] : w.slice('--cwd='.length);
+          const isDyn = w === '--cwd' ? argBuiltFlags?.[j + 1] : argBuiltFlags?.[j];
+          const chdirHit = checkInterpreterChdirTarget(`${name} ${firstPos}`, targetDir, cmdBase, homeDir, gvHomes, isDyn);
+          if (chdirHit) return chdirHit;
+          if (w === '--cwd') j += 1;
+        }
+      }
+    }
+  }
+
+  if (isSwift) {
+    if (firstPos === 'repl') {
+      return { reachesProduct: true, reason: 'Interpreter "swift repl" executes interactive code.' };
+    }
+    if (unsandboxed && firstPos === 'run') {
+      return { reachesProduct: true, reason: 'Unsandboxed "swift run" executes arbitrary built code that cannot be verified.' };
+    }
+  }
+
+  return null;
+}
+
+export function isLiteralShellTestCommand(raw: string): boolean {
+  return raw === '[' || raw === '[[' || raw === '/bin/[' || raw === '/usr/bin/[';
+}
+
+export const MAKE_OTHER_SHORT_VALUE_FLAGS_FOR_F = new Set(['I', 'W', 'o', 'O', 'E', 'C']);
+export const MAKE_OTHER_SHORT_VALUE_FLAGS_FOR_E = new Set(['I', 'W', 'o', 'O', 'f', 'C']);
+export const MAKE_OTHER_SHORT_VALUE_FLAGS_FOR_C = new Set(['I', 'W', 'o', 'O', 'f', 'E']);
+export const MAKE_LONG_VALUE_FLAGS_SAFE = new Set(['--include-dir', '--old-file', '--assume-old', '--what-if', '--new-file', '--assume-new']);
+export const MAKE_SHORT_VALUE_FLAGS_SAFE = new Set(['I', 'W', 'o']);
+
+export function checkUnsandboxedBuildRun(name: string, args: readonly string[], unsandboxed: boolean): ProductReachResult | null {
+  if (!unsandboxed) return null;
+  if (name === 'make' || name === 'gmake' || name === 'bmake') {
+    for (let i = 0; i < args.length; i += 1) {
+      const w = args[i]!;
+      if (w === '--') break;
+      const eq = w.indexOf('=');
+      const longFlag = w.startsWith('--') ? (eq > 0 ? w.slice(0, eq) : w) : '';
+      if (
+        (longFlag.length >= 3 && '--file'.startsWith(longFlag))
+        || (longFlag.length >= 4 && '--makefile'.startsWith(longFlag))
+        || matchShortValueFlag(w, args[i + 1], 'f', MAKE_OTHER_SHORT_VALUE_FLAGS_FOR_F) !== undefined
+      ) {
+        return {
+          reachesProduct: true,
+          reason: `Unsandboxed "${name}" with explicit makefile cannot be verified clear of GoodVibes state.`,
+        };
+      }
+      if (
+        (longFlag.length >= 4 && '--eval'.startsWith(longFlag))
+        || matchShortValueFlag(w, args[i + 1], 'E', MAKE_OTHER_SHORT_VALUE_FLAGS_FOR_E) !== undefined
+      ) {
+        return {
+          reachesProduct: true,
+          reason: `Unsandboxed "${name}" with --eval/-E executes inline makefile code that cannot be verified clear of GoodVibes state.`,
+        };
+      }
+      if (
+        (longFlag.length >= 4 && '--directory'.startsWith(longFlag))
+        || matchShortValueFlag(w, args[i + 1], 'C', MAKE_OTHER_SHORT_VALUE_FLAGS_FOR_C) !== undefined
+      ) {
+        return {
+          reachesProduct: true,
+          reason: `Unsandboxed "${name}" with --directory/-C executes makefile from another directory that cannot be verified clear of GoodVibes state.`,
+        };
+      }
+      if (MAKE_LONG_VALUE_FLAGS_SAFE.has(w)) {
+        i += 1;
+        continue;
+      }
+      if (
+        w.startsWith('-')
+        && !w.startsWith('--')
+        && w.length >= 2
+        && MAKE_SHORT_VALUE_FLAGS_SAFE.has(w[w.length - 1]!)
+        && ![...w.slice(1, -1)].some((ch) => MAKE_SHORT_VALUE_FLAGS_SAFE.has(ch) || ch === 'O')
+      ) {
+        i += 1;
+      }
+    }
+  }
+  if (name === 'go') {
+    if (args.includes('run') || args.includes('generate')) {
+      return {
+        reachesProduct: true,
+        reason: `Unsandboxed "go ${args.includes('generate') ? 'generate' : 'run'}" executes arbitrary code that cannot be verified clear of GoodVibes state.`,
+      };
+    }
+    if (
+      args.some(
+        (a) =>
+          a === '-exec'
+          || a === '--exec'
+          || a.startsWith('-exec=')
+          || a.startsWith('--exec=')
+          || a === '-toolexec'
+          || a === '--toolexec'
+          || a.startsWith('-toolexec=')
+          || a.startsWith('--toolexec='),
+      )
+    ) {
+      return {
+        reachesProduct: true,
+        reason: 'Go command uses -exec/-toolexec to execute an arbitrary binary outside the gate.',
+      };
+    }
+  }
+  if (name === 'cargo') {
+    const CARGO_GLOBAL_VALUE_FLAGS = new Set(['-C', '--color', '-Z']);
+    let cargoSub: string | undefined;
+    for (let ci = 0; ci < args.length; ci += 1) {
+      const a = args[ci]!;
+      if (a === '--') break;
+      if (a === '--config' || a.startsWith('--config=')) {
+        return {
+          reachesProduct: true,
+          reason: 'Unsandboxed "cargo --config" can override rustc-wrapper or build commands outside the gate.',
+        };
+      }
+      if (cargoSub === undefined) {
+        if (a === '-C' || (a.startsWith('-C') && a.length > 2)) {
+          return {
+            reachesProduct: true,
+            reason: 'Unsandboxed "cargo -C" changes working directory to an unverified project.',
+          };
+        }
+        if (a.startsWith('+')) continue;
+        if (a.startsWith('-')) {
+          if (!a.includes('=') && CARGO_GLOBAL_VALUE_FLAGS.has(a) && ci + 1 < args.length) ci += 1;
+          continue;
+        }
+        cargoSub = a;
+      }
+    }
+    if (cargoSub === 'run' || cargoSub === 'r') {
+      return {
+        reachesProduct: true,
+        reason: `Unsandboxed "cargo ${cargoSub}" executes arbitrary built code that cannot be verified clear of GoodVibes state.`,
+      };
+    }
+  }
+  if (name === 'swift' && args.includes('run')) {
+    return {
+      reachesProduct: true,
+      reason: 'Unsandboxed "swift run" executes arbitrary built code that cannot be verified clear of GoodVibes state.',
+    };
+  }
+  return null;
+}

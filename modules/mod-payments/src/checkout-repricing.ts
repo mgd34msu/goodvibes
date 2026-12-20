@@ -2,7 +2,7 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
 import { checkoutRepriceBattery } from './batteries.ts';
 import { assertNoRawCardOrCvv } from './checkout-flow.ts';
-import { formatMinorUnits, type MinorUnits } from './money.ts';
+import { formatMinorUnits, normalizeCurrencyCode, type MinorUnits } from './money.ts';
 
 export interface RepriceCheckoutInput {
   readonly approvedTotalMinor: MinorUnits;
@@ -13,6 +13,7 @@ export interface RepriceCheckoutInput {
   readonly maxAutoIncreaseMinor?: MinorUnits | undefined;
   readonly judgmentPort?: JudgmentPort | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 export interface RepriceCheckoutDecision {
@@ -33,14 +34,46 @@ export interface RepriceCheckoutDecision {
  *   if no System One port or non-act reading).
  */
 export async function repriceCheckout(input: RepriceCheckoutInput): Promise<RepriceCheckoutDecision> {
+  const currency = normalizeCurrencyCode(input.currency);
   assertNoRawCardOrCvv(input.approvedItemsSummary, 'approvedItemsSummary');
   assertNoRawCardOrCvv(input.reason, 'reason');
   const extra = input.getExtraSecrets?.();
   const safeApprovedItems = redactLocalText(input.approvedItemsSummary, extra);
   const safeReason = redactLocalText(input.reason, extra);
-  const deltaMinor = input.newTotalMinor - input.approvedTotalMinor;
-  const formattedApproved = formatMinorUnits(input.approvedTotalMinor, input.currency);
-  const formattedNew = formatMinorUnits(input.newTotalMinor, input.currency);
+  if (
+    typeof input.approvedTotalMinor !== 'number'
+    || !Number.isSafeInteger(input.approvedTotalMinor)
+    || input.approvedTotalMinor < 0
+  ) {
+    return {
+      action: 'abort',
+      deltaMinor: 0,
+      formattedApproved: 'invalid',
+      formattedNew:
+        typeof input.newTotalMinor === 'number' && Number.isSafeInteger(input.newTotalMinor)
+          ? formatMinorUnits(input.newTotalMinor, currency)
+          : 'invalid',
+      evaluatedBy: 'deterministic',
+      reason: 'Invalid approvedTotalMinor: expected a safe non-negative integer.',
+    };
+  }
+  if (
+    typeof input.newTotalMinor !== 'number'
+    || !Number.isSafeInteger(input.newTotalMinor)
+  ) {
+    return {
+      action: 'abort',
+      deltaMinor: 0,
+      formattedApproved: formatMinorUnits(input.approvedTotalMinor, currency),
+      formattedNew: 'invalid',
+      evaluatedBy: 'deterministic',
+      reason: 'Invalid newTotalMinor: expected a safe integer.',
+    };
+  }
+  const rawDeltaMinor = input.newTotalMinor - input.approvedTotalMinor;
+  const deltaMinor = Number.isSafeInteger(rawDeltaMinor) ? rawDeltaMinor : -Number.MAX_SAFE_INTEGER;
+  const formattedApproved = formatMinorUnits(input.approvedTotalMinor, currency);
+  const formattedNew = formatMinorUnits(input.newTotalMinor, currency);
 
   if (input.newTotalMinor < 0) {
     return {
@@ -50,6 +83,23 @@ export async function repriceCheckout(input: RepriceCheckoutInput): Promise<Repr
       formattedNew,
       evaluatedBy: 'deterministic',
       reason: 'Negative checkout total after repricing.',
+    };
+  }
+
+  if (
+    input.maxAutoIncreaseMinor !== undefined
+    && (
+      typeof input.maxAutoIncreaseMinor !== 'number'
+      || !Number.isSafeInteger(input.maxAutoIncreaseMinor)
+    )
+  ) {
+    return {
+      action: 'reapprove',
+      deltaMinor,
+      formattedApproved,
+      formattedNew,
+      evaluatedBy: 'deterministic',
+      reason: 'Invalid maxAutoIncreaseMinor: expected a safe integer; requiring fresh owner approval.',
     };
   }
 
@@ -74,7 +124,7 @@ export async function repriceCheckout(input: RepriceCheckoutInput): Promise<Repr
       formattedApproved,
       formattedNew,
       evaluatedBy: 'deterministic',
-      reason: `Checkout total increased from ${formattedApproved} to ${formattedNew} (+${formatMinorUnits(deltaMinor, input.currency)}), requiring fresh owner approval.`,
+      reason: `Checkout total increased from ${formattedApproved} to ${formattedNew} (+${formatMinorUnits(deltaMinor, currency)}), requiring fresh owner approval.`,
     };
   }
 
@@ -89,35 +139,57 @@ export async function repriceCheckout(input: RepriceCheckoutInput): Promise<Repr
     };
   }
 
-  const run = await checkoutRepriceBattery.run(
-    input.judgmentPort,
-    {
-      approvedTotal: formattedApproved,
-      newTotal: formattedNew,
-      approvedItems: safeApprovedItems,
-      reason: safeReason,
-    },
-    { site: 'mod-payments.checkout-reprice' },
-  );
-  const reading = run.readings.within_intent;
-  if (reading.outcome === 'act' && reading.verdict === 'yes') {
-    run.recordAction('reprice:continue');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('Checkout repricing evaluation timed out')), 15_000);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  const onAbort = (): void => controller.abort(input.signal?.reason);
+  if (input.signal) {
+    if (input.signal.aborted) controller.abort(input.signal.reason);
+    else input.signal.addEventListener('abort', onAbort, { once: true });
+  }
+  try {
+    const run = await checkoutRepriceBattery.run(
+      input.judgmentPort,
+      {
+        approvedTotal: formattedApproved,
+        newTotal: formattedNew,
+        approvedItems: safeApprovedItems,
+        reason: safeReason,
+      },
+      { site: 'mod-payments.checkout-reprice', signal: controller.signal },
+    );
+    const reading = run.readings.within_intent;
+    if (reading.outcome === 'act' && reading.verdict === 'yes') {
+      run.recordAction('reprice:continue');
+      return {
+        action: 'continue',
+        deltaMinor,
+        formattedApproved,
+        formattedNew,
+        evaluatedBy: 'system-one',
+        reason: `Repricing within authorized intent (${formattedApproved} -> ${formattedNew}): ${safeReason}`,
+      };
+    }
+    run.recordAction('reprice:reapprove');
     return {
-      action: 'continue',
+      action: 'reapprove',
       deltaMinor,
       formattedApproved,
       formattedNew,
       evaluatedBy: 'system-one',
-      reason: `Repricing within authorized intent (${formattedApproved} -> ${formattedNew}): ${safeReason}`,
+      reason: `Repricing from ${formattedApproved} to ${formattedNew} requires owner re-approval.`,
     };
+  } catch {
+    return {
+      action: 'reapprove',
+      deltaMinor,
+      formattedApproved,
+      formattedNew,
+      evaluatedBy: 'deterministic',
+      reason: `System One repricing evaluation unavailable for ${formattedApproved} -> ${formattedNew}; owner re-approval required.`,
+    };
+  } finally {
+    clearTimeout(timer);
+    input.signal?.removeEventListener('abort', onAbort);
   }
-  run.recordAction('reprice:reapprove');
-  return {
-    action: 'reapprove',
-    deltaMinor,
-    formattedApproved,
-    formattedNew,
-    evaluatedBy: 'system-one',
-    reason: `Repricing from ${formattedApproved} to ${formattedNew} requires owner re-approval.`,
-  };
 }

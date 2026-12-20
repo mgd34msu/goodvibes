@@ -2,21 +2,27 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { DriverStatusRecord } from '@goodvibes/contracts';
+import type { DriverStatusRecord, RiskClass } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
   buildCodexHarnessEnv,
   buildConciseHarnessAppendPrompt,
+  buildNonOwnerPartyEnv,
   createStderrRingBuffer,
   drainStream,
   extractHarnessApprovalTargets,
   formatHandoffPrefix,
+  hasHarnessWritePayload,
+  isNonOwnerTurn,
   isRateLimitOrQuotaError,
   NdjsonLineBuffer,
   redactLocalText,
+  resolveEffectiveHarnessRiskClass,
+  resolveEffectiveTurnInputParty,
   resolveHarnessBinary,
   resolveHarnessSandboxBinds,
   resolveSafeProbeCwd,
+  sanitizeMcpServers,
   type AgentDriver,
   type DriverAuthStatus,
   type DriverModelInfo,
@@ -47,8 +53,11 @@ export type CodexSpawnFn = (
 export interface CodexDriverOptions {
   readonly binaryPath?: string | undefined;
   readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
+  /** Enforce fail-closed OS containment (`boundary: 'required'` and upgrading `'host'` -> `'contain'`). */
+  readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly handshakeTimeoutMs?: number | undefined;
   readonly spawnImpl?: CodexSpawnFn | undefined;
+  readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
 }
 
@@ -61,8 +70,18 @@ interface PendingReq {
 }
 
 const CODEX_HANDSHAKE_TIMEOUT_MS = 15_000;
-const MAX_CODEX_OUTPUT_BYTES = 64 * 1024;
+const CODEX_RPC_TIMEOUT_MS = 30_000;
+const CODEX_HARD_CANCEL_EVICT_MS = 5_000;
+const MAX_CODEX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_CODEX_NDJSON_LINE_CHARS = 16 * 1024 * 1024;
+const MAX_CODEX_ERROR_CHARS = 512;
+
+function sanitizeDriverErrorText(raw: unknown): string {
+  const str = raw instanceof Error ? raw.message : String(raw ?? '');
+  const redacted = redactLocalText(str).trim();
+  return redacted.length <= MAX_CODEX_ERROR_CHARS ? redacted : `${redacted.slice(0, MAX_CODEX_ERROR_CHARS - 3)}...`;
+}
+
 const DEFAULT_CODEX_MODELS: readonly DriverModelInfo[] = [
   { id: 'openai/gpt-5-codex', displayName: 'GPT-5 Codex', providerId: 'openai' },
   { id: 'openai/gpt-4.1', displayName: 'GPT-4.1', providerId: 'openai' },
@@ -116,18 +135,33 @@ export class CodexAgentDriver implements AgentDriver {
 
   constructor(private readonly options: CodexDriverOptions = {}) {}
 
-  private spawnAppServer(cwd: string, sandboxPolicy?: SpawnSandboxPolicy): CodexSubprocessLike {
+  private spawnAppServer(
+    cwd: string,
+    sandboxPolicy?: SpawnSandboxPolicy,
+    turnInputParty?: DriverSessionOptions['turnInputParty'],
+  ): CodexSubprocessLike {
     const bin = this.options.binaryPath ?? resolveHarnessBinary('codex', { env: this.options.env }) ?? 'codex';
-    const env = buildCodexHarnessEnv(this.options.env ?? process.env);
+    const sourceEnv = this.options.env ?? process.env;
+    const effectiveParty = resolveEffectiveTurnInputParty(turnInputParty, sourceEnv);
+    const partyEnv = buildNonOwnerPartyEnv(effectiveParty, sourceEnv);
+    const env = buildCodexHarnessEnv(sourceEnv, partyEnv);
     if (this.options.spawnImpl) {
       return this.options.spawnImpl([bin, 'app-server'], { cwd, env });
     }
+    const requireOsContainment =
+      typeof this.options.requireOsContainment === 'function'
+        ? this.options.requireOsContainment()
+        : this.options.requireOsContainment === true;
+    const requestedSandboxPolicy = sandboxPolicy ?? this.options.sandboxPolicy ?? 'contain';
+    const effectiveSandboxPolicy: SpawnSandboxPolicy =
+      requireOsContainment && requestedSandboxPolicy === 'host' ? 'contain' : requestedSandboxPolicy;
     const binds = resolveHarnessSandboxBinds('codex', { env });
-    const handle = spawnContainedProcess([bin, 'app-server'], {
+    const spawnContained = this.options.spawnContainedImpl ?? spawnContainedProcess;
+    const handle = spawnContained([bin, 'app-server'], {
       cwd,
       env,
-      sandboxPolicy: sandboxPolicy ?? this.options.sandboxPolicy ?? 'contain',
-      boundary: 'host-allowed',
+      sandboxPolicy: effectiveSandboxPolicy,
+      boundary: requireOsContainment ? 'required' : 'host-allowed',
       isolateNetwork: false,
       extraRoBinds: binds.extraRoBinds,
       extraRwBinds: binds.extraRwBinds,
@@ -163,7 +197,15 @@ export class CodexAgentDriver implements AgentDriver {
     let nextId = 1;
     let closed = false;
     let disconnected = false;
+    const probeAbort = new AbortController();
     const readerState: { current: ReadableStreamDefaultReader<Uint8Array> | null } = { current: null };
+    let readerCancelPromise: Promise<void> | null = null;
+    const cancelProbeReaderOnce = (): Promise<void> => {
+      if (readerState.current && !readerCancelPromise) {
+        readerCancelPromise = readerState.current.cancel().catch(() => {});
+      }
+      return readerCancelPromise ?? Promise.resolve();
+    };
 
     const writeMsg = (payload: Record<string, unknown>): { readonly ok: true } | { readonly ok: false; readonly error: Error } => {
       if (closed || disconnected) {
@@ -212,7 +254,7 @@ export class CodexAgentDriver implements AgentDriver {
             pending.delete(id);
             if (p.timer) clearTimeout(p.timer);
             const err = asRecord(msg['error']);
-            if (err) p.reject(new Error(String(err['message'] ?? 'Codex probe RPC error')));
+            if (err) p.reject(new Error(sanitizeDriverErrorText(err['message'] ?? 'Codex probe RPC error')));
             else p.resolve(msg['result']);
           }
         }
@@ -237,6 +279,7 @@ export class CodexAgentDriver implements AgentDriver {
         // stream closed or errored during probe
       } finally {
         disconnected = true;
+        await (readerCancelPromise ?? reader.cancel().catch(() => {}));
         if (readerState.current === reader) readerState.current = null;
         reader.releaseLock();
         for (const p of pending.values()) {
@@ -247,10 +290,11 @@ export class CodexAgentDriver implements AgentDriver {
       }
     };
 
+    let readOutPromise: Promise<void> = Promise.resolve();
     try {
       if (!proc.stdin || !proc.stdout) return null;
-      void drainStream(proc.stderr);
-      void readOut();
+      void drainStream(proc.stderr, undefined, probeAbort.signal);
+      readOutPromise = readOut();
       await req('initialize', {
         clientInfo: { name: 'GoodVibes', version: '4.0.0-alpha.1' },
         capabilities: { experimentalApi: true },
@@ -261,7 +305,9 @@ export class CodexAgentDriver implements AgentDriver {
       return null;
     } finally {
       closed = true;
-      void readerState.current?.cancel().catch(() => {});
+      probeAbort.abort();
+      await cancelProbeReaderOnce();
+      await readOutPromise.catch(() => {});
       await stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 2_000 });
     }
   }
@@ -365,7 +411,9 @@ export class CodexAgentDriver implements AgentDriver {
 
   async startSession(sessionOpts: DriverSessionOptions): Promise<DriverSession> {
     assertDriverModelCompatible('codex', sessionOpts.model);
-    const proc = this.spawnAppServer(sessionOpts.cwd, sessionOpts.sandboxPolicy);
+    const sourceEnv = this.options.env ?? process.env;
+    const effectiveParty = resolveEffectiveTurnInputParty(sessionOpts.turnInputParty, sourceEnv);
+    const proc = this.spawnAppServer(sessionOpts.cwd, sessionOpts.sandboxPolicy, effectiveParty);
     const handshakeTimeoutMs = Math.max(500, this.options.handshakeTimeoutMs ?? CODEX_HANDSHAKE_TIMEOUT_MS);
 
     let nextId = 1;
@@ -373,24 +421,69 @@ export class CodexAgentDriver implements AgentDriver {
     let stopping = false;
     let disconnected = false;
     const sessionAbort = new AbortController();
+    const streamAbort = new AbortController();
     let threadId = '';
     let activeTurnId: string | undefined;
     let pendingAbortedTurnStarts = 0;
+    let pendingUntrackedAborts = 0;
     const abortedTurnIds = new Set<string>();
+    const activeAbortedTurnIds = new Set<string>();
+    const hardCancelTimersByTurnId = new Map<string, ReturnType<typeof setTimeout>>();
+    const pendingStartHardCancelTimers = new Set<ReturnType<typeof setTimeout>>();
+    const untrackedHardCancelTimers: ReturnType<typeof setTimeout>[] = [];
+    const clearAllHardCancelTimers = (): void => {
+      for (const t of hardCancelTimersByTurnId.values()) clearTimeout(t);
+      hardCancelTimersByTurnId.clear();
+      for (const t of pendingStartHardCancelTimers) clearTimeout(t);
+      pendingStartHardCancelTimers.clear();
+      while (untrackedHardCancelTimers.length > 0) {
+        const t = untrackedHardCancelTimers.pop();
+        if (t) clearTimeout(t);
+      }
+    };
+    const clearHardCancelForTurnId = (id: string): void => {
+      const t = hardCancelTimersByTurnId.get(id);
+      if (t) {
+        clearTimeout(t);
+        hardCancelTimersByTurnId.delete(id);
+      }
+    };
+    const clearOldestUntrackedHardCancel = (): void => {
+      const t = untrackedHardCancelTimers.shift();
+      if (t) clearTimeout(t);
+    };
     const markAbortedTurnId = (id: string | undefined): void => {
-      if (!id) return;
+      if (!id) {
+        pendingUntrackedAborts += 1;
+        return;
+      }
       if (abortedTurnIds.size >= 64) {
         const oldest = abortedTurnIds.values().next().value;
         if (oldest !== undefined) abortedTurnIds.delete(oldest);
       }
       abortedTurnIds.add(id);
+      if (activeAbortedTurnIds.size >= 64) {
+        const oldestActive = activeAbortedTurnIds.values().next().value;
+        if (oldestActive !== undefined) {
+          activeAbortedTurnIds.delete(oldestActive);
+          clearHardCancelForTurnId(oldestActive);
+        }
+      }
+      activeAbortedTurnIds.add(id);
     };
+    const isNonOwnerSession = isNonOwnerTurn(effectiveParty, sourceEnv);
+    const isPlanMode = sessionOpts.permissionMode === 'plan';
+    const isReadOnlySession = isPlanMode || isNonOwnerSession;
+    const effectiveApprovalPolicy: 'on-request' | 'untrusted' =
+      isReadOnlySession || sessionOpts.permissionMode === 'ask' ? 'untrusted' : 'on-request';
     let completedTurns = 0;
+    let activeTurnInterruptFn: (() => Promise<void>) | null = null;
     const pending = new Map<number, PendingReq>();
 
     interface ActiveTurn {
       callbacks: DriverTurnCallbacks;
       signal: AbortSignal;
+      turnAbort: AbortController;
       output: string;
       outputTruncated: boolean;
       usage?: DriverTurnUsage | undefined;
@@ -424,14 +517,49 @@ export class CodexAgentDriver implements AgentDriver {
       }
     };
 
+    const evictWedgedChild = (reason: string, leakedRpcId?: number): void => {
+      clearAllHardCancelTimers();
+      pendingAbortedTurnStarts = 0;
+      pendingUntrackedAborts = 0;
+      activeAbortedTurnIds.clear();
+      if (leakedRpcId !== undefined) {
+        const leaked = pending.get(leakedRpcId);
+        if (leaked) {
+          pending.delete(leakedRpcId);
+          if (leaked.timer) clearTimeout(leaked.timer);
+          leaked.onRejectSync?.();
+          leaked.reject(new Error(reason));
+        }
+      }
+      disconnected = true;
+      sessionAbort.abort();
+      streamAbort.abort();
+      for (const p of pending.values()) {
+        if (p.timer) clearTimeout(p.timer);
+        p.onRejectSync?.();
+        p.reject(new Error(reason));
+      }
+      pending.clear();
+      if (activeTurn) {
+        const turn = activeTurn;
+        activeTurn = null;
+        activeTurnId = undefined;
+        turn.reject(new Error(reason));
+      }
+      if (!closed && !stopping) {
+        void stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 5_000 }).catch(() => {});
+      }
+    };
+
     const request = (
       method: string,
       params: unknown,
-      timeoutMs?: number,
+      timeoutMs: number = CODEX_RPC_TIMEOUT_MS,
       hooks?: {
         readonly onResolveSync?: ((val: unknown) => void) | undefined;
         readonly onRejectSync?: (() => void) | undefined;
         readonly allowWhileStopping?: boolean | undefined;
+        readonly onAssignedId?: ((rpcId: number) => void) | undefined;
       },
     ): Promise<unknown> => {
       if (closed || disconnected || (stopping && !hooks?.allowWhileStopping)) {
@@ -442,6 +570,7 @@ export class CodexAgentDriver implements AgentDriver {
         return Promise.reject(new Error(`Codex session "${sessionOpts.sessionId}" is closed`));
       }
       const id = nextId++;
+      hooks?.onAssignedId?.(id);
       return new Promise<unknown>((resolve, reject) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
         if (timeoutMs && timeoutMs > 0) {
@@ -478,7 +607,7 @@ export class CodexAgentDriver implements AgentDriver {
       if (!turnRef || turnRef.signal.aborted || sessionAbort.signal.aborted || closed || stopping) {
         return { approved: false, scope: 'once' };
       }
-      const approvalSignal = AbortSignal.any([turnRef.signal, sessionAbort.signal]);
+      const approvalSignal = AbortSignal.any([turnRef.signal, turnRef.turnAbort.signal, sessionAbort.signal]);
       const reqWithSignal = { ...req, signal: approvalSignal };
       try {
         let outcome: { readonly approved: boolean; readonly scope: 'once' | 'session' | 'workspace' | 'always' };
@@ -524,8 +653,11 @@ export class CodexAgentDriver implements AgentDriver {
         : typeof params['turnId'] === 'string'
           ? params['turnId']
           : undefined;
+      const hasUnsettledAbortedTurn =
+        pendingAbortedTurnStarts > 0 || activeAbortedTurnIds.size > 0 || pendingUntrackedAborts > 0;
       const isStaleReqTurn = !activeTurn
         || isForeignThread
+        || (hasUnsettledAbortedTurn && !reqTurnId)
         || (pendingAbortedTurnStarts > 0 && !activeTurnId)
         || Boolean(reqTurnId && (abortedTurnIds.has(reqTurnId) || (activeTurnId && reqTurnId !== activeTurnId)));
       if (
@@ -533,46 +665,55 @@ export class CodexAgentDriver implements AgentDriver {
         || method === 'item/fileChange/requestApproval'
         || method === 'item/permissions/requestApproval'
       ) {
-        if (isStaleReqTurn) {
-          writeMsg({ jsonrpc: '2.0', id, result: { decision: 'decline' } });
-          return;
-        }
         const isCmd = method.includes('command');
         const isPerm = method.includes('permissions');
         const toolName = isCmd ? 'exec' : isPerm ? 'permissions' : 'write';
         const baseRiskClass: 'exec' | 'admin' | 'write' = isCmd ? 'exec' : isPerm ? 'admin' : 'write';
+        const carriesWritePayload = hasHarnessWritePayload(params);
+        const effectiveRiskClass: RiskClass = resolveEffectiveHarnessRiskClass(
+          baseRiskClass,
+          isCmd,
+          carriesWritePayload,
+        );
+        if (isStaleReqTurn || isNonOwnerSession || (isPlanMode && effectiveRiskClass !== 'exec')) {
+          writeMsg({ jsonrpc: '2.0', id, result: { decision: 'decline' } });
+          return;
+        }
         const extracted = extractHarnessApprovalTargets({
           toolName,
-          riskClass: baseRiskClass,
-          kind: isCmd ? 'command' : isPerm ? 'permissions' : 'file-change',
+          riskClass: effectiveRiskClass,
+          kind: isPerm ? 'permissions' : effectiveRiskClass === 'write' ? 'file-change' : 'command',
           rawInput: params,
         });
         const command = extracted.primaryCommand;
         const targetPaths = [...extracted.targetPaths];
         const unverifiableReason = extracted.unverifiableReason;
+        if (isPlanMode && Boolean(unverifiableReason)) {
+          writeMsg({ jsonrpc: '2.0', id, result: { decision: 'decline' } });
+          return;
+        }
         const outcome = await evaluateCodexApproval({
           callId: String(params['itemId'] ?? params['approvalId'] ?? randomUUID()),
           toolName,
-          riskClass: extracted.commands.length > 0 ? 'exec' : baseRiskClass,
-          kind: isCmd ? 'command' : isPerm ? 'permissions' : 'file-change',
+          // Never downgrade 'write' or 'admin' down to 'exec', and always elevate write-bearing payloads to 'write'.
+          riskClass: effectiveRiskClass,
+          kind: isPerm ? 'permissions' : effectiveRiskClass === 'write' ? 'file-change' : 'command',
           summary: command ? `Codex command: ${redactLocalText(command).slice(0, 80)}` : `Codex ${method}`,
           command,
           ...(targetPaths.length > 0 ? { targetPaths } : {}),
-          rawInput: params,
+          rawInput: (extracted.normalizedRawInput as Record<string, unknown> | undefined) ?? params,
           ...(unverifiableReason ? { unverifiableReason } : {}),
         });
-        const decision = !outcome.approved
-          ? 'decline'
-          : outcome.scope !== 'once'
-            ? 'acceptForSession'
-            : 'accept';
+        // Always reply single-use `'accept'` (never `'acceptForSession'`) so GoodVibes PolicyGate
+        // evaluates hard rails on every subsequent Codex call.
+        const decision = outcome.approved ? 'accept' : 'decline';
         writeMsg({ jsonrpc: '2.0', id, result: { decision } });
         return;
       }
 
       if (method === 'item/tool/requestUserInput') {
         const questions = Array.isArray(params['questions']) ? params['questions'] : [];
-        if (isStaleReqTurn) {
+        if (isStaleReqTurn || isNonOwnerSession || isPlanMode) {
           const answers = Object.create(null) as Record<string, { readonly answers: readonly string[] }>;
           for (let i = 0; i < questions.length; i += 1) {
             const qr = asRecord(questions[i]);
@@ -588,13 +729,29 @@ export class CodexAgentDriver implements AgentDriver {
             return typeof qr?.['question'] === 'string' ? qr['question'] : typeof qr?.['header'] === 'string' ? qr['header'] : '';
           })
           .filter(Boolean);
-        const outcome = await evaluateCodexApproval({
-          callId: String(params['itemId'] ?? randomUUID()),
-          toolName: String(params['toolName'] ?? 'codex_user_input'),
+        const toolName = String(params['toolName'] ?? 'codex_user_input');
+        const extracted = extractHarnessApprovalTargets({
+          toolName,
           riskClass: 'write',
           kind: 'tool',
-          summary: redactLocalText(qTexts.join('; ') || 'Codex tool requested confirmation').slice(0, 120),
           rawInput: params,
+        });
+        const command = extracted.primaryCommand;
+        const targetPaths = [...extracted.targetPaths];
+        const unverifiableReason = extracted.unverifiableReason;
+        // Preserve 'write' riskClass (never downgrade to 'exec' where benign read-only commands could fast-path).
+        const outcome = await evaluateCodexApproval({
+          callId: String(params['itemId'] ?? randomUUID()),
+          toolName,
+          riskClass: 'write',
+          kind: extracted.commands.length > 0 ? 'command' : targetPaths.length > 0 ? 'file-change' : 'tool',
+          summary: redactLocalText(
+            qTexts.join('; ') || (command ? `Codex user input: ${command}` : 'Codex tool requested confirmation'),
+          ).slice(0, 120),
+          ...(command ? { command } : {}),
+          ...(targetPaths.length > 0 ? { targetPaths } : {}),
+          rawInput: (extracted.normalizedRawInput as Record<string, unknown> | undefined) ?? params,
+          ...(unverifiableReason ? { unverifiableReason } : {}),
         });
         const answers = Object.create(null) as Record<string, { readonly answers: readonly string[] }>;
         for (let i = 0; i < questions.length; i += 1) {
@@ -614,14 +771,33 @@ export class CodexAgentDriver implements AgentDriver {
       if (notifThreadId && threadId && notifThreadId !== threadId) {
         return;
       }
-      if (!activeTurn) return;
-      if (pendingAbortedTurnStarts > 0 && !activeTurnId) return;
       const notifTurnObj = asRecord(params['turn']);
       const notifTurnId = typeof notifTurnObj?.['id'] === 'string'
         ? notifTurnObj['id']
         : typeof params['turnId'] === 'string'
           ? params['turnId']
           : undefined;
+      if (method === 'turn/completed') {
+        if (notifTurnId) {
+          if (activeAbortedTurnIds.delete(notifTurnId)) {
+            clearHardCancelForTurnId(notifTurnId);
+            return;
+          }
+        } else if (pendingUntrackedAborts > 0) {
+          // Consume the stale untagged `turn/completed` from an aborted untagged turn BEFORE
+          // the `!activeTurn` or `hasUnsettledAbortedTurn` guards so the session never deadlocks!
+          pendingUntrackedAborts = Math.max(0, pendingUntrackedAborts - 1);
+          clearOldestUntrackedHardCancel();
+          return;
+        }
+      }
+      if (!activeTurn) return;
+      if (pendingAbortedTurnStarts > 0 && !activeTurnId) return;
+      const hasUnsettledAbortedTurn =
+        pendingAbortedTurnStarts > 0 || activeAbortedTurnIds.size > 0 || pendingUntrackedAborts > 0;
+      if (hasUnsettledAbortedTurn && !notifTurnId) {
+        return;
+      }
       if (notifTurnId && (abortedTurnIds.has(notifTurnId) || (activeTurnId && notifTurnId !== activeTurnId))) {
         return;
       }
@@ -695,18 +871,20 @@ export class CodexAgentDriver implements AgentDriver {
         if (status === 'failed') {
           const rawErr = turnObj['error'] ?? params['error'];
           const errRec = asRecord(rawErr);
-          const errStr = typeof rawErr === 'string'
+          const rawErrStr = typeof rawErr === 'string'
             ? rawErr
             : typeof errRec?.['message'] === 'string'
               ? errRec['message']
               : 'Codex turn failed';
-          const prefix = isRateLimitOrQuotaError(errStr) ? 'Codex rate/quota limit reached: ' : '';
+          const errStr = sanitizeDriverErrorText(rawErrStr);
+          const prefix = isRateLimitOrQuotaError(rawErrStr) ? 'Codex rate/quota limit reached: ' : '';
           turn.reject(new Error(`${prefix}${errStr}`));
         } else {
-          completedTurns += 1;
+          const isCancelled = status === 'interrupted' || status === 'cancelled';
+          if (!isCancelled) completedTurns += 1;
           turn.resolve({
             content: turn.output,
-            cancelled: status === 'interrupted' || status === 'cancelled',
+            cancelled: isCancelled,
             ...(turn.usage ? { usage: turn.usage } : {}),
           });
         }
@@ -717,6 +895,20 @@ export class CodexAgentDriver implements AgentDriver {
       const reader = proc.stdout.getReader();
       const decoder = new TextDecoder();
       const lineBuf = new NdjsonLineBuffer(MAX_CODEX_NDJSON_LINE_CHARS);
+      let cancelPromise: Promise<void> | null = null;
+      const cancelReaderOnce = (): Promise<void> => {
+        if (!cancelPromise) cancelPromise = reader.cancel().catch(() => {});
+        return cancelPromise;
+      };
+      const onStreamAbort = (): void => {
+        void cancelReaderOnce();
+      };
+      if (streamAbort.signal.aborted) {
+        await cancelReaderOnce();
+        reader.releaseLock();
+        return;
+      }
+      streamAbort.signal.addEventListener('abort', onStreamAbort, { once: true });
       const processLine = (line: string): void => {
         let parsed: unknown;
         try { parsed = JSON.parse(line); } catch { return; }
@@ -736,7 +928,7 @@ export class CodexAgentDriver implements AgentDriver {
             const err = asRecord(msg['error']);
             if (err) {
               p.onRejectSync?.();
-              p.reject(new Error(String(err['message'] ?? 'Codex RPC error')));
+              p.reject(new Error(sanitizeDriverErrorText(err['message'] ?? 'Codex RPC error')));
             } else {
               p.onResolveSync?.(msg['result']);
               p.resolve(msg['result']);
@@ -744,8 +936,9 @@ export class CodexAgentDriver implements AgentDriver {
           }
         }
       };
+      let readLoopErrored = false;
       try {
-        while (!closed) {
+        while (!closed && !streamAbort.signal.aborted) {
           const { value, done } = await reader.read();
           if (done) {
             const tail = decoder.decode();
@@ -761,10 +954,21 @@ export class CodexAgentDriver implements AgentDriver {
           }
         }
       } catch (err) {
-        stderrRing.append(err instanceof Error ? err.message : String(err));
+        if (!streamAbort.signal.aborted && !closed && !stopping) {
+          readLoopErrored = true;
+          stderrRing.append(err instanceof Error ? err.message : String(err));
+        }
       } finally {
+        streamAbort.signal.removeEventListener('abort', onStreamAbort);
+        clearAllHardCancelTimers();
         disconnected = true;
+        await cancelReaderOnce();
         reader.releaseLock();
+        sessionAbort.abort();
+        streamAbort.abort();
+        if (readLoopErrored && !closed && !stopping) {
+          void stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 5_000 }).catch(() => {});
+        }
         const suffix = disconnectSuffix();
         for (const p of pending.values()) {
           if (p.timer) clearTimeout(p.timer);
@@ -780,7 +984,7 @@ export class CodexAgentDriver implements AgentDriver {
       }
     };
 
-    void drainStream(proc.stderr, stderrRing);
+    void drainStream(proc.stderr, stderrRing, streamAbort.signal);
     void readLoop();
 
     try {
@@ -790,26 +994,33 @@ export class CodexAgentDriver implements AgentDriver {
       }, handshakeTimeoutMs);
       writeMsg({ jsonrpc: '2.0', method: 'initialized', params: {} });
 
-      const forbiddenMcpKeys = new Set(['__proto__', 'constructor', 'prototype']);
       const mcpServersCfg = Object.create(null) as Record<string, unknown>;
-      for (const s of sessionOpts.mcpServers ?? []) {
-        const id = s.id.trim();
-        if (!id || forbiddenMcpKeys.has(id)) continue;
+      for (const s of sanitizeMcpServers(sessionOpts.mcpServers)) {
         if (s.command && s.command.length > 0 && s.command[0]) {
-          mcpServersCfg[id] = { command: s.command[0], args: s.command.slice(1), ...(s.env ? { env: s.env } : {}) };
+          mcpServersCfg[s.id] = {
+            command: s.command[0],
+            args: s.command.slice(1),
+            ...(s.env && Object.keys(s.env).length > 0 ? { env: s.env } : {}),
+          };
         } else if (s.url) {
-          mcpServersCfg[id] = { url: s.url, ...(s.headers ? { http_headers: s.headers } : {}) };
+          mcpServersCfg[s.id] = {
+            url: s.url,
+            ...(s.headers && Object.keys(s.headers).length > 0 ? { http_headers: s.headers } : {}),
+          };
         }
       }
       const developerInstructions = buildConciseHarnessAppendPrompt({
         cwd: sessionOpts.cwd,
-        mcpServerIds: (sessionOpts.mcpServers ?? []).map((s) => s.id),
+        mcpServerIds: Object.keys(mcpServersCfg),
+        ...(isReadOnlySession ? { extraNote: 'Read-only session: inspect files only; do not modify files or run mutating commands.' } : {}),
       });
-      // ALWAYS enforce approvalPolicy: 'on-request' so Codex never bypasses GoodVibes policy
+      // ALWAYS enforce sandbox: 'read-only' + explicit approvalPolicy so ambient ~/.codex/config.toml
+      // (`workspace-write` / `danger-full-access`) can NEVER auto-execute writes/commands past GoodVibes policy.
       const normalizedStartModel = sessionOpts.model ? normalizeCodexModelId(sessionOpts.model) : undefined;
       const started = asRecord(await request('thread/start', {
         cwd: sessionOpts.cwd,
-        approvalPolicy: 'on-request',
+        sandbox: 'read-only',
+        approvalPolicy: effectiveApprovalPolicy,
         developerInstructions,
         ...(normalizedStartModel ? { model: normalizedStartModel } : {}),
         ...(Object.keys(mcpServersCfg).length > 0 ? { config: { mcp_servers: mcpServersCfg } } : {}),
@@ -818,6 +1029,8 @@ export class CodexAgentDriver implements AgentDriver {
       threadId = String(threadObj?.['id'] ?? started?.['threadId'] ?? sessionOpts.sessionId);
     } catch (err) {
       closed = true;
+      sessionAbort.abort();
+      streamAbort.abort();
       await stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 5_000 });
       throw err;
     }
@@ -861,9 +1074,80 @@ export class CodexAgentDriver implements AgentDriver {
           let abortRequested = false;
           let turnStartSettled = false;
           let countedAbortedStart = false;
+          let turnStartRpcId: number | undefined;
+          let trackedAsUntrackedAbort = false;
+          let hardCancelTimer: ReturnType<typeof setTimeout> | null = null;
+          let hardCancelTimerBucket: 'pending-start' | 'untracked' | 'turn-id' | null = null;
+          let hardCancelTimerTurnId: string | undefined;
           let cancelFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+          const turnAbort = new AbortController();
+          const removeHardCancelTimerFromBucket = (timer: ReturnType<typeof setTimeout>): void => {
+            pendingStartHardCancelTimers.delete(timer);
+            const idx = untrackedHardCancelTimers.indexOf(timer);
+            if (idx !== -1) untrackedHardCancelTimers.splice(idx, 1);
+            if (hardCancelTimerTurnId && hardCancelTimersByTurnId.get(hardCancelTimerTurnId) === timer) {
+              hardCancelTimersByTurnId.delete(hardCancelTimerTurnId);
+            }
+          };
+          const armHardCancelEviction = (
+            bucket: 'pending-start' | 'untracked' | 'turn-id',
+            detachedTurnId?: string,
+          ): void => {
+            if (hardCancelTimer) return;
+            const timer = setTimeout(() => {
+              hardCancelTimer = null;
+              hardCancelTimerBucket = null;
+              removeHardCancelTimerFromBucket(timer);
+              // Bound hung-cancel teardown (matching MuseAgentDriver/AcpAgentDriver): if Codex ignores
+              // turn/interrupt and never emits turn/completed within 5s, evict the wedged child so
+              // subsequent untagged turns and approvals are NEVER permanently blackholed.
+              evictWedgedChild('Codex app-server hung after turn/interrupt', turnStartRpcId);
+            }, CODEX_HARD_CANCEL_EVICT_MS);
+            (timer as unknown as { unref?: () => void }).unref?.();
+            hardCancelTimer = timer;
+            hardCancelTimerBucket = bucket;
+            hardCancelTimerTurnId = detachedTurnId;
+            if (bucket === 'turn-id' && detachedTurnId) {
+              const prev = hardCancelTimersByTurnId.get(detachedTurnId);
+              if (prev) clearTimeout(prev);
+              hardCancelTimersByTurnId.set(detachedTurnId, timer);
+            } else if (bucket === 'pending-start') {
+              pendingStartHardCancelTimers.add(timer);
+            } else {
+              untrackedHardCancelTimers.push(timer);
+            }
+          };
+          const triggerInterrupt = async (): Promise<void> => {
+            abortRequested = true;
+            if (activeTurn === myTurn && activeTurnId) {
+              armCancelFallback();
+              await request('turn/interrupt', { threadId, turnId: activeTurnId }, 2_000).catch(() => {});
+            } else if (activeTurn === myTurn) {
+              if (!turnStartSettled) {
+                if (!countedAbortedStart) {
+                  countedAbortedStart = true;
+                  pendingAbortedTurnStarts += 1;
+                }
+                armHardCancelEviction('pending-start');
+              } else {
+                // `turn/start` already settled without a `turnId`: track this in-flight untagged
+                // abort so its late deltas/approvals/`turn/completed` are drained instead of bleeding
+                // into the next turn, arm bounded hard-cancel eviction, and best-effort interrupt.
+                trackedAsUntrackedAbort = true;
+                markAbortedTurnId(undefined);
+                armHardCancelEviction('untracked');
+                void request('turn/interrupt', { threadId }, 2_000).catch(() => {});
+              }
+              activeTurn = null;
+              myTurn.resolve({ content: myTurn.output, cancelled: true });
+            }
+          };
           const cleanup = (): void => {
             signal.removeEventListener('abort', onAbort);
+            if (activeTurnInterruptFn === triggerInterrupt) {
+              activeTurnInterruptFn = null;
+            }
+            turnAbort.abort();
             if (cancelFallbackTimer) {
               clearTimeout(cancelFallbackTimer);
               cancelFallbackTimer = null;
@@ -872,6 +1156,7 @@ export class CodexAgentDriver implements AgentDriver {
           const myTurn: ActiveTurn = {
             callbacks,
             signal,
+            turnAbort,
             output: '',
             outputTruncated: false,
             resolve: (r) => { cleanup(); resolve(r); },
@@ -881,7 +1166,21 @@ export class CodexAgentDriver implements AgentDriver {
             if (cancelFallbackTimer) return;
             cancelFallbackTimer = setTimeout(() => {
               if (activeTurn === myTurn) {
-                markAbortedTurnId(activeTurnId);
+                const detachedTurnId = activeTurnId;
+                if (detachedTurnId) {
+                  markAbortedTurnId(detachedTurnId);
+                  armHardCancelEviction('turn-id', detachedTurnId);
+                } else if (!turnStartSettled) {
+                  if (!countedAbortedStart) {
+                    countedAbortedStart = true;
+                    pendingAbortedTurnStarts += 1;
+                  }
+                  armHardCancelEviction('pending-start');
+                } else {
+                  trackedAsUntrackedAbort = true;
+                  markAbortedTurnId(undefined);
+                  armHardCancelEviction('untracked');
+                }
                 activeTurn = null;
                 activeTurnId = undefined;
                 myTurn.resolve({ content: myTurn.output, cancelled: true });
@@ -890,20 +1189,10 @@ export class CodexAgentDriver implements AgentDriver {
             (cancelFallbackTimer as unknown as { unref?: () => void }).unref?.();
           };
           const onAbort = (): void => {
-            abortRequested = true;
-            if (activeTurn === myTurn && activeTurnId) {
-              void request('turn/interrupt', { threadId, turnId: activeTurnId }, 2_000).catch(() => {});
-              armCancelFallback();
-            } else if (activeTurn === myTurn) {
-              if (!turnStartSettled && !countedAbortedStart) {
-                countedAbortedStart = true;
-                pendingAbortedTurnStarts += 1;
-              }
-              activeTurn = null;
-              myTurn.resolve({ content: myTurn.output, cancelled: true });
-            }
+            void triggerInterrupt();
           };
           activeTurn = myTurn;
+          activeTurnInterruptFn = triggerInterrupt;
           signal.addEventListener('abort', onAbort, { once: true });
           const clearAbortedStartCounter = (): void => {
             turnStartSettled = true;
@@ -923,29 +1212,78 @@ export class CodexAgentDriver implements AgentDriver {
                 ? { effort: sessionOpts.reasoningEffort === 'max' ? 'high' : sessionOpts.reasoningEffort }
                 : {}),
             },
-            undefined,
+            CODEX_RPC_TIMEOUT_MS,
             {
+              onAssignedId: (rpcId) => {
+                turnStartRpcId = rpcId;
+              },
               onResolveSync: (res) => {
                 clearAbortedStartCounter();
                 const r = asRecord(res);
                 const t = asRecord(r?.['turn']);
                 const startedTurnId = typeof t?.['id'] === 'string' ? t['id'] : typeof r?.['turnId'] === 'string' ? r['turnId'] : undefined;
                 if (activeTurn !== myTurn) {
-                  if (abortRequested && startedTurnId) {
-                    markAbortedTurnId(startedTurnId);
-                    void request('turn/interrupt', { threadId, turnId: startedTurnId }, 2_000).catch(() => {});
+                  if (abortRequested) {
+                    if (startedTurnId) {
+                      if (trackedAsUntrackedAbort) {
+                        trackedAsUntrackedAbort = false;
+                        pendingUntrackedAborts = Math.max(0, pendingUntrackedAborts - 1);
+                      }
+                      if (hardCancelTimer) {
+                        removeHardCancelTimerFromBucket(hardCancelTimer);
+                        hardCancelTimerBucket = 'turn-id';
+                        hardCancelTimerTurnId = startedTurnId;
+                        const prev = hardCancelTimersByTurnId.get(startedTurnId);
+                        if (prev && prev !== hardCancelTimer) clearTimeout(prev);
+                        hardCancelTimersByTurnId.set(startedTurnId, hardCancelTimer);
+                      } else {
+                        armHardCancelEviction('turn-id', startedTurnId);
+                      }
+                      markAbortedTurnId(startedTurnId);
+                      void request('turn/interrupt', { threadId, turnId: startedTurnId }, 2_000).catch(() => {});
+                    } else {
+                      if (!trackedAsUntrackedAbort) {
+                        trackedAsUntrackedAbort = true;
+                        markAbortedTurnId(undefined);
+                      }
+                      if (hardCancelTimer) {
+                        if (hardCancelTimerBucket !== 'untracked') {
+                          removeHardCancelTimerFromBucket(hardCancelTimer);
+                          hardCancelTimerBucket = 'untracked';
+                          hardCancelTimerTurnId = undefined;
+                          untrackedHardCancelTimers.push(hardCancelTimer);
+                        }
+                      } else {
+                        armHardCancelEviction('untracked');
+                      }
+                      void request('turn/interrupt', { threadId }, 2_000).catch(() => {});
+                    }
                   }
                   return;
                 }
                 activeTurnId = startedTurnId;
                 if (abortRequested && activeTurnId) {
-                  markAbortedTurnId(activeTurnId);
+                  // Do NOT mark `activeTurnId` in `abortedTurnIds` while `myTurn` is still activeTurn:
+                  // doing so would self-drop `turn/completed`. `armCancelFallback` marks it if 2s elapses.
                   void request('turn/interrupt', { threadId, turnId: activeTurnId }, 2_000).catch(() => {});
                   armCancelFallback();
                 }
               },
               onRejectSync: () => {
                 clearAbortedStartCounter();
+                if (abortRequested && activeTurn !== myTurn) {
+                  if (trackedAsUntrackedAbort) {
+                    trackedAsUntrackedAbort = false;
+                    pendingUntrackedAborts = Math.max(0, pendingUntrackedAborts - 1);
+                  }
+                  if (hardCancelTimer) {
+                    clearTimeout(hardCancelTimer);
+                    removeHardCancelTimerFromBucket(hardCancelTimer);
+                    hardCancelTimer = null;
+                    hardCancelTimerBucket = null;
+                    hardCancelTimerTurnId = undefined;
+                  }
+                }
               },
             },
           ).catch((err: unknown) => {
@@ -965,15 +1303,21 @@ export class CodexAgentDriver implements AgentDriver {
           );
         }
         if (activeTurnId) {
-          await request('turn/steer', {
-            threadId,
-            expectedTurnId: activeTurnId,
-            input: [{ type: 'text', text: prompt }],
-          });
+          await request(
+            'turn/steer',
+            {
+              threadId,
+              expectedTurnId: activeTurnId,
+              input: [{ type: 'text', text: prompt }],
+            },
+            CODEX_RPC_TIMEOUT_MS,
+          );
         }
       },
       interrupt: async () => {
-        if (activeTurnId) {
+        if (activeTurnInterruptFn) {
+          await activeTurnInterruptFn();
+        } else if (activeTurnId) {
           await request('turn/interrupt', { threadId, turnId: activeTurnId }, 2_000);
         }
       },
@@ -989,7 +1333,7 @@ export class CodexAgentDriver implements AgentDriver {
         const normalizedModel = normalizeCodexModelId(model);
         activeModel = model;
         if (normalizedModel) {
-          await request('thread/setModel', { threadId, model: normalizedModel }).catch((err) => {
+          await request('thread/setModel', { threadId, model: normalizedModel }, handshakeTimeoutMs).catch((err) => {
             if (closed || stopping || disconnected) throw err;
           });
         }
@@ -1010,7 +1354,7 @@ export class CodexAgentDriver implements AgentDriver {
         }
         const count = Math.floor(turns);
         if (count <= 0) return true;
-        await request('thread/rollback', { threadId, numTurns: count });
+        await request('thread/rollback', { threadId, numTurns: count }, CODEX_RPC_TIMEOUT_MS);
         return true;
       },
       stop: async () => {
@@ -1018,6 +1362,7 @@ export class CodexAgentDriver implements AgentDriver {
         stopPromise = (async () => {
           if (closed) return;
           stopping = true;
+          clearAllHardCancelTimers();
           sessionAbort.abort();
           await stopChildGracefully(proc, {
             cancel: async () => {
@@ -1029,6 +1374,7 @@ export class CodexAgentDriver implements AgentDriver {
             forcedExitMs: 5_000,
           });
           closed = true;
+          streamAbort.abort();
           activeTurnId = undefined;
           for (const p of pending.values()) {
             if (p.timer) clearTimeout(p.timer);

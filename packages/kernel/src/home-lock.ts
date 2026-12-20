@@ -1,7 +1,138 @@
 import { Database } from 'bun:sqlite';
-import { chmodSync, closeSync, constants, lstatSync, openSync, readFileSync, realpathSync, rmSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { chmodSync, closeSync, constants, existsSync, lstatSync, openSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { dirname, join, posix, resolve } from 'node:path';
 import { ensurePrivateDir, verifyHomeCustody, writeFileAtomic } from '@goodvibes/sandbox';
+
+// ---------------------------------------------------------------------------
+// OS Filesystem Detection (Pure-Node `/proc/self/mountinfo` Inspector)
+// ---------------------------------------------------------------------------
+
+export interface MountInfoEntry {
+  readonly mountPoint: string;
+  readonly fsType: string;
+}
+
+export interface DetectFilesystemOptions {
+  /** Override `/proc/self/mountinfo` contents (for deterministic tests without mocking `node:fs`). */
+  readonly mountInfoContent?: string | undefined;
+  /** Override platform check (defaults to `process.platform`). */
+  readonly platform?: NodeJS.Platform | undefined;
+  /** Skip `realpathSync` resolution when matching synthetic paths against synthetic mountinfo. */
+  readonly skipRealpath?: boolean | undefined;
+}
+
+function unescapeMountInfoPath(raw: string): string {
+  return raw.replace(/\\([0-7]{3})/g, (_match, octal: string) => String.fromCharCode(parseInt(octal, 8)));
+}
+
+function normalizePosixMountPath(pathStr: string): string {
+  if (!pathStr || pathStr === '/') return '/';
+  const trimmed = pathStr.replace(/\/+$/, '');
+  return trimmed || '/';
+}
+
+/**
+ * Parse Linux `/proc/self/mountinfo` lines into `{ mountPoint, fsType }` entries.
+ * Format (proc(5)):
+ *   mountID parentID major:minor root mountPoint mountOptions [optionalFields...] - fsType mountSource superOptions
+ */
+export function parseProcMountInfo(content: string): MountInfoEntry[] {
+  const entries: MountInfoEntry[] = [];
+  for (const rawLine of content.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const fields = line.split(' ');
+    if (fields.length < 7) continue;
+    const sepIdx = fields.indexOf('-', 6);
+    if (sepIdx === -1 || sepIdx + 1 >= fields.length) continue;
+    const rawMountPoint = fields[4];
+    const fsType = fields[sepIdx + 1];
+    if (!rawMountPoint || !fsType) continue;
+    entries.push({
+      mountPoint: normalizePosixMountPath(unescapeMountInfoPath(rawMountPoint)),
+      fsType,
+    });
+  }
+  return entries;
+}
+
+/**
+ * Returns true when SQLite WAL shared-memory (`-shm`) mmap semantics are known to be
+ * unsafe or unreliable on the given filesystem type (`virtiofs`, `9p*`, `nfs*`, `cifs`, `smb*`, `sshfs`).
+ */
+export function isWalUnsafeFilesystem(fsType: string | null | undefined): boolean {
+  if (!fsType) return false;
+  const normalized = fsType.trim().toLowerCase().replace(/^fuse\./, '');
+  return (
+    normalized === 'virtiofs'
+    || normalized.startsWith('9p')
+    || normalized.startsWith('nfs')
+    || normalized === 'cifs'
+    || normalized.startsWith('smb')
+    || normalized === 'sshfs'
+  );
+}
+
+function resolveDeepestExistingPath(targetPath: string): string {
+  const abs = resolve(targetPath);
+  const trailing: string[] = [];
+  let cur = abs;
+  while (cur && !existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    const base = cur.slice(parent.endsWith('/') ? parent.length : parent.length + 1);
+    if (base) trailing.unshift(base);
+    cur = parent;
+  }
+  let canonicalBase = cur;
+  if (existsSync(cur)) {
+    try {
+      canonicalBase = realpathSync(cur);
+    } catch {
+      canonicalBase = cur;
+    }
+  }
+  return normalizePosixMountPath(trailing.length > 0 ? posix.join(canonicalBase, ...trailing) : canonicalBase);
+}
+
+/**
+ * Pure-Node Linux `/proc/self/mountinfo` filesystem inspector.
+ * Resolves the deepest matching mountpoint for `targetPath` and returns its filesystem type
+ * (e.g. `'ext4'`, `'btrfs'`, `'virtiofs'`, `'nfs4'`, `'9p'`), or `null` if unavailable.
+ */
+export function detectFilesystemTypeForPath(targetPath: string, options?: DetectFilesystemOptions): string | null {
+  const effectivePlatform = options?.platform ?? process.platform;
+  let content = options?.mountInfoContent;
+  if (content === undefined) {
+    if (effectivePlatform !== 'linux') return null;
+    try {
+      content = readFileSync('/proc/self/mountinfo', 'utf8');
+    } catch {
+      return null;
+    }
+  }
+  const entries = parseProcMountInfo(content);
+  if (entries.length === 0) return null;
+
+  const resolvedPath = options?.skipRealpath
+    ? normalizePosixMountPath(resolve(targetPath))
+    : resolveDeepestExistingPath(targetPath);
+
+  let bestMountLen = -1;
+  let bestFsType: string | null = null;
+  for (const entry of entries) {
+    const mp = entry.mountPoint;
+    const matches =
+      mp === '/'
+      || resolvedPath === mp
+      || resolvedPath.startsWith(`${mp}/`);
+    if (matches && mp.length >= bestMountLen) {
+      bestMountLen = mp.length;
+      bestFsType = entry.fsType;
+    }
+  }
+  return bestFsType;
+}
 
 /**
  * Single-writer process guard for a GoodVibes v4 state directory (`~/.goodvibes/v4/`),
@@ -127,6 +258,10 @@ export function acquireHomeSingleWriterLock(dataDir: string, options?: AcquireHo
     ensurePrivateDir(resolvedDir);
   } catch (err) {
     throw new HomeLockUnavailableError(resolvedDir, err instanceof Error ? err.message : String(err));
+  }
+  const postCreateCustodyRefusal = verifyHomeCustody(resolvedDir);
+  if (postCreateCustodyRefusal) {
+    throw new HomeLockUnavailableError(resolvedDir, postCreateCustodyRefusal);
   }
   const canonicalDir = (() => {
     try { return realpathSync(resolvedDir); } catch { return resolvedDir; }

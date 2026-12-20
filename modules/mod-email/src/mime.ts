@@ -39,13 +39,20 @@ type SExpr = string | null | SExpr[];
  * Never throws on malformed server input.
  */
 function parseSExpr(input: string): SExpr | null {
-  if (!input || input.length > MAX_BODYSTRUCTURE_BYTES) return null;
+  if (!input) return null;
+  const buf = Buffer.from(input, 'utf8');
+  if (buf.length > MAX_BODYSTRUCTURE_BYTES) return null;
   let pos = 0;
-  const len = input.length;
+  const len = buf.length;
 
   const skipWs = (): void => {
-    while (pos < len && (input[pos] === ' ' || input[pos] === '\t' || input[pos] === '\r' || input[pos] === '\n')) {
-      pos += 1;
+    while (pos < len) {
+      const b = buf[pos]!;
+      if (b === 0x20 || b === 0x09 || b === 0x0d || b === 0x0a) {
+        pos += 1;
+      } else {
+        break;
+      }
     }
   };
 
@@ -53,14 +60,14 @@ function parseSExpr(input: string): SExpr | null {
     if (depth > MAX_BODYSTRUCTURE_DEPTH) return undefined;
     skipWs();
     if (pos >= len) return undefined;
-    const ch = input[pos]!;
-    if (ch === '(') {
+    const b = buf[pos]!;
+    if (b === 0x28) { // '('
       pos += 1;
       const list: SExpr[] = [];
       while (pos < len) {
         skipWs();
         if (pos >= len) break;
-        if (input[pos] === ')') {
+        if (buf[pos] === 0x29) { // ')'
           pos += 1;
           return list;
         }
@@ -70,47 +77,50 @@ function parseSExpr(input: string): SExpr | null {
       }
       return list;
     }
-    if (ch === '"') {
+    if (b === 0x22) { // '"'
       pos += 1;
-      let out = '';
+      const bytes: number[] = [];
       while (pos < len) {
-        const c = input[pos]!;
-        if (c === '\\' && pos + 1 < len) {
-          out += input[pos + 1]!;
+        const c = buf[pos]!;
+        if (c === 0x5c && pos + 1 < len) { // '\\'
+          bytes.push(buf[pos + 1]!);
           pos += 2;
-        } else if (c === '"') {
+        } else if (c === 0x22) { // '"'
           pos += 1;
-          return out;
+          return Buffer.from(bytes).toString('utf8');
         } else {
-          out += c;
+          bytes.push(c);
           pos += 1;
         }
       }
-      return out;
+      return Buffer.from(bytes).toString('utf8');
     }
-    if (ch === '{') {
-      const close = input.indexOf('}', pos + 1);
+    if (b === 0x7b) { // '{'
+      const close = buf.indexOf(0x7d, pos + 1); // '}'
       if (close !== -1) {
-        const size = Number.parseInt(input.slice(pos + 1, close), 10);
-        if (Number.isFinite(size) && size >= 0) {
-          let start = close + 1;
-          if (input[start] === '\r' && input[start + 1] === '\n') start += 2;
-          else if (input[start] === '\n') start += 1;
-          const end = Math.min(len, start + size);
-          const lit = input.slice(start, end);
-          pos = end;
-          return lit;
+        const sizeText = buf.subarray(pos + 1, close).toString('ascii');
+        if (/^\d+$/.test(sizeText)) {
+          const size = Number.parseInt(sizeText, 10);
+          if (Number.isFinite(size) && size >= 0) {
+            let start = close + 1;
+            if (buf[start] === 0x0d && buf[start + 1] === 0x0a) start += 2;
+            else if (buf[start] === 0x0a) start += 1;
+            const end = Math.min(len, start + size);
+            const lit = buf.subarray(start, end).toString('utf8');
+            pos = end;
+            return lit;
+          }
         }
       }
     }
-    let atom = '';
+    const atomStart = pos;
     while (pos < len) {
-      const c = input[pos]!;
-      if (c === ' ' || c === '\t' || c === '\r' || c === '\n' || c === '(' || c === ')') break;
-      atom += c;
+      const c = buf[pos]!;
+      if (c === 0x20 || c === 0x09 || c === 0x0d || c === 0x0a || c === 0x28 || c === 0x29) break;
       pos += 1;
     }
-    if (!atom) return undefined;
+    if (pos === atomStart) return undefined;
+    const atom = buf.subarray(atomStart, pos).toString('utf8');
     return atom.toUpperCase() === 'NIL' ? null : atom;
   };
 
@@ -128,7 +138,7 @@ function parseParamList(node: SExpr | undefined): Record<string, string> {
     const k = node[i];
     const v = node[i + 1];
     if (typeof k === 'string' && typeof v === 'string') {
-      out[k.toLowerCase()] = decodeRfc2047(v);
+      out[k.toLowerCase()] = decodeRfc2047(v).replace(/[\r\n\0\x00-\x1f\x7f]+/g, ' ').trim();
     }
   }
   return out;
@@ -156,16 +166,19 @@ function flattenBodyStructure(node: SExpr, prefix: string, depth: number, out: M
   const encoding = typeof node[5] === 'string' ? node[5].toLowerCase() : '7bit';
   const size = typeof node[6] === 'string' ? Number.parseInt(node[6], 10) || 0 : 0;
 
-  // Embedded message/rfc822 carries nested body structure at index 8
-  if (type === 'message' && subtype === 'rfc822' && Array.isArray(node[8])) {
-    flattenBodyStructure(node[8], prefix || '1', depth + 1, out);
-    return;
-  }
-
-  // Disposition must explicitly be ("inline"|"attachment" ...) so RFC 3501 language lists like ("en") are never misread
+  // Disposition must explicitly be ("inline"|"attachment" ...) so RFC 3501 language lists like ("en") are never misread.
+  // RFC 3501 §7.4.2 extension positions:
+  // - text/*:         [7]=lines, [8]=md5, [9]=disposition
+  // - message/rfc822: [7]=envelope, [8]=body, [9]=lines, [10]=md5, [11]=disposition
+  // - other basic:    [7]=md5, [8]=disposition
+  const isEmbeddedMessage = type === 'message' && subtype === 'rfc822';
   let disposition: string | undefined;
   let dispParams: Record<string, string> = {};
-  const dispCandidates = type === 'text' ? [node[9], node[8]] : [node[8], node[9]];
+  const dispCandidates = isEmbeddedMessage
+    ? [node[11], node[10]]
+    : type === 'text'
+      ? [node[9], node[8]]
+      : [node[8], node[9]];
   for (const cand of dispCandidates) {
     if (Array.isArray(cand) && typeof cand[0] === 'string') {
       const dispLower = cand[0].toLowerCase();
@@ -177,7 +190,36 @@ function flattenBodyStructure(node: SExpr, prefix: string, depth: number, out: M
     }
   }
 
-  const filename = dispParams['filename'] ?? params['name'];
+  const rawFilename = dispParams['filename'] ?? params['name'];
+  const filename = rawFilename ? sanitizeMimeFilename(rawFilename) : undefined;
+
+  // Embedded message/rfc822 carries nested body structure at index 8:
+  // - If explicitly attached (`disposition === 'attachment'` or carrying a `filename`), record it as an attachment
+  //   without hoisting its inner subparts as primary message body.
+  // - Otherwise (inline embedded message), recurse using RFC 3501 §6.4.5 section numbering:
+  //   embedded multipart children are `<prefix>.1`, `<prefix>.2`, ...; embedded single-part body is `<prefix>.1`.
+  if (isEmbeddedMessage && Array.isArray(node[8])) {
+    if (disposition === 'attachment' || Boolean(filename)) {
+      out.push({
+        section: prefix || '1',
+        type,
+        subtype,
+        params,
+        encoding,
+        size,
+        disposition: disposition ?? 'attachment',
+        ...(filename ? { filename } : {}),
+        ...(contentId ? { contentId } : {}),
+        ...(params['charset'] ? { charset: params['charset'] } : {}),
+      });
+      return;
+    }
+    const baseSection = prefix || '1';
+    const childPrefix = Array.isArray(node[8][0]) ? baseSection : `${baseSection}.1`;
+    flattenBodyStructure(node[8], childPrefix, depth + 1, out);
+    return;
+  }
+
   out.push({
     section: prefix || '1',
     type,
@@ -276,8 +318,18 @@ export function decodeBytesWithCharset(bytes: Uint8Array, charset = 'utf-8'): st
   }
 }
 
-export function decodeMimeBody(raw: string, encoding = '7bit', charset = 'utf-8'): string {
+export function decodeMimeBody(raw: string | Uint8Array, encoding = '7bit', charset = 'utf-8'): string {
   const enc = encoding.trim().toLowerCase();
+  if (typeof raw !== 'string') {
+    if (enc === 'base64') {
+      const cleaned = Buffer.from(raw).toString('ascii').replace(/\s+/g, '');
+      return decodeBytesWithCharset(Buffer.from(cleaned, 'base64'), charset);
+    }
+    if (enc === 'quoted-printable') {
+      return decodeBytesWithCharset(decodeQuotedPrintableToBytes(Buffer.from(raw).toString('latin1')), charset);
+    }
+    return decodeBytesWithCharset(raw, charset);
+  }
   if (enc === 'base64') {
     const cleaned = raw.replace(/\s+/g, '');
     return decodeBytesWithCharset(Buffer.from(cleaned, 'base64'), charset);
@@ -292,28 +344,112 @@ export function decodeMimeBody(raw: string, encoding = '7bit', charset = 'utf-8'
   return decodeBytesWithCharset(Buffer.from(raw, 'latin1'), charset);
 }
 
-export function stripHtmlToText(html: string): string {
-  let out = html;
-  for (const tag of ['script', 'style'] as const) {
-    const lower = out.toLowerCase();
-    const open = `<${tag}`;
-    const close = `</${tag}>`;
-    let res = '';
-    let pos = 0;
-    while (pos < out.length) {
-      const idx = lower.indexOf(open, pos);
-      if (idx === -1) { res += out.slice(pos); break; }
-      res += out.slice(pos, idx);
-      const end = lower.indexOf(close, idx + open.length);
-      if (end === -1) break;
-      pos = end + close.length;
+function asciiLower(input: string): string {
+  return input.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+}
+
+function stripHtmlComments(input: string): string {
+  let res = '';
+  let pos = 0;
+  while (pos < input.length) {
+    const start = input.indexOf('<!--', pos);
+    if (start === -1) {
+      res += input.slice(pos);
+      break;
     }
-    out = res;
+    res += input.slice(pos, start);
+    const end = input.indexOf('-->', start + 4);
+    if (end === -1) break;
+    pos = end + 3;
   }
-  return out
+  return res;
+}
+
+function stripRawTextElements(input: string, tag: 'script' | 'style'): string {
+  const lower = asciiLower(input);
+  const openPrefix = `<${tag}`;
+  const closePrefix = `</${tag}`;
+  let res = '';
+  let pos = 0;
+  while (pos < input.length) {
+    const idx = lower.indexOf(openPrefix, pos);
+    if (idx === -1) {
+      res += input.slice(pos);
+      break;
+    }
+    const afterOpen = lower[idx + openPrefix.length];
+    if (afterOpen !== undefined && afterOpen !== '>' && afterOpen !== '/' && !/\s/.test(afterOpen)) {
+      res += input.slice(pos, idx + openPrefix.length);
+      pos = idx + openPrefix.length;
+      continue;
+    }
+    res += input.slice(pos, idx);
+    let searchFrom = idx + openPrefix.length;
+    let foundCloseEnd = -1;
+    while (searchFrom < lower.length) {
+      const closeIdx = lower.indexOf(closePrefix, searchFrom);
+      if (closeIdx === -1) break;
+      let p = closeIdx + closePrefix.length;
+      while (p < lower.length && (lower[p] === ' ' || lower[p] === '\t' || lower[p] === '\r' || lower[p] === '\n' || lower[p] === '\f')) {
+        p += 1;
+      }
+      if (lower[p] === '>') {
+        foundCloseEnd = p + 1;
+        break;
+      }
+      searchFrom = closeIdx + closePrefix.length;
+    }
+    if (foundCloseEnd === -1) break;
+    pos = foundCloseEnd;
+  }
+  return res;
+}
+
+function stripRemainingHtmlTagsLinear(input: string): string {
+  let out = '';
+  let i = 0;
+  const len = input.length;
+  while (i < len) {
+    const ch = input[i]!;
+    if (ch === '<') {
+      const next = input[i + 1];
+      if (next !== undefined && /[A-Za-z/?!]/.test(next)) {
+        let j = i + 1;
+        let quote: string | null = null;
+        while (j < len) {
+          const c = input[j]!;
+          if (quote) {
+            if (c === quote) quote = null;
+          } else if (c === '"' || c === "'") {
+            quote = c;
+          } else if (c === '>') {
+            break;
+          }
+          j += 1;
+        }
+        if (j < len && input[j] === '>') {
+          out += ' ';
+          i = j + 1;
+          continue;
+        }
+        break;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+export function stripHtmlToText(html: string): string {
+  let out = stripHtmlComments(html);
+  out = stripRawTextElements(out, 'script');
+  out = stripRawTextElements(out, 'style');
+  out = out
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
-    .replace(/<[^>]{0,1000}>/g, ' ')
+    .replace(/<\/(?:p|div|li|tr|h[1-6])\s*>/gi, '\n');
+  out = stripRemainingHtmlTagsLinear(out);
+  return out
     .replace(/&nbsp;/gi, ' ')
     .replace(/&amp;/gi, '&')
     .replace(/&lt;/gi, '<')
@@ -381,8 +517,61 @@ function assertSafeHeader(value: string, name: string): string {
   return value.trim();
 }
 
+const MIME_TYPE_TOKEN_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/;
+const MIME_CHARSET_VALUE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
+
+/**
+ * Sanitize an outbound MIME attachment filename: rejects CR/LF/NUL, strips directory
+ * traversal segments (`/`, `\`, `..`), control characters, quotes, and semicolons.
+ */
+export function sanitizeMimeFilename(raw: string): string {
+  const checked = assertSafeHeader(raw, 'attachment filename');
+  const base = checked.replace(/^.*[/\\]/, '');
+  const cleaned = base
+    .replace(/\.\.+/g, '_')
+    .replace(/[\x00-\x1f\x7f"\\;]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 255);
+  if (!cleaned || cleaned === '.' || cleaned === '..') return 'attachment';
+  return cleaned;
+}
+
+/**
+ * Sanitize an outbound MIME `Content-Type` header value: rejects CR/LF/NUL, validates
+ * `type/subtype` against RFC 2045 tokens, and preserves ONLY an optional strictly validated
+ * `charset` parameter (stripping all injected parameters, quotes, semicolons, and control chars).
+ */
+export function sanitizeMimeContentType(raw: string): string {
+  const checked = assertSafeHeader(raw || 'application/octet-stream', 'attachment content-type');
+  const segments = checked.split(';');
+  const baseCandidate = (segments[0] ?? '')
+    .replace(/[\x00-\x1f\x7f"\\;]/g, '')
+    .trim()
+    .toLowerCase();
+  if (!MIME_TYPE_TOKEN_RE.test(baseCandidate)) {
+    return 'application/octet-stream';
+  }
+  let safeCharset: string | undefined;
+  for (let i = 1; i < segments.length; i += 1) {
+    const seg = segments[i]!.replace(/[\x00-\x1f\x7f]/g, '').trim();
+    const m = /^charset\s*=\s*"?([^"\s;]+)"?$/i.exec(seg);
+    if (m && MIME_CHARSET_VALUE_RE.test(m[1]!)) {
+      safeCharset = m[1]!;
+      break;
+    }
+  }
+  return safeCharset ? `${baseCandidate}; charset=${safeCharset}` : baseCandidate;
+}
+
 function wrapBase64(b64: string): string {
+  if (/\0/.test(b64)) {
+    throw new Error('Invalid NUL byte in base64 attachment content');
+  }
   const clean = b64.replace(/\s+/g, '');
+  if (clean.length > 0 && (clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(clean))) {
+    throw new Error('Invalid base64 attachment content');
+  }
   const chunks: string[] = [];
   for (let i = 0; i < clean.length; i += 76) {
     chunks.push(clean.slice(i, i + 76));
@@ -446,8 +635,8 @@ export function composeRfc5322Message(input: {
   ];
 
   for (const att of attachments) {
-    const safeName = assertSafeHeader(att.filename, 'attachment filename').replace(/["\\]/g, '_');
-    const safeType = assertSafeHeader(att.contentType || 'application/octet-stream', 'attachment content-type');
+    const safeName = sanitizeMimeFilename(att.filename);
+    const safeType = sanitizeMimeContentType(att.contentType || 'application/octet-stream');
     parts.push(
       `--${boundary}\r\nContent-Type: ${safeType}; name="${safeName}"\r\nContent-Disposition: attachment; filename="${safeName}"\r\nContent-Transfer-Encoding: base64\r\n\r\n${wrapBase64(att.contentBase64)}`,
     );

@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import type { JudgmentPort, JudgmentResult, Questions } from '@goodvibes/judgment';
-import type { EmbeddingProvider } from '@goodvibes/tools-core';
+import { HASHED_EMBEDDING_PROVIDER, type EmbeddingProvider } from '@goodvibes/tools-core';
 import {
   createMemoryModule,
   formatConsolidationReceipt,
@@ -2894,6 +2894,227 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       mod.dispose?.();
     } finally {
       db.close();
+    }
+  });
+
+  test('Wave 4A: secondary indexes, conditional FTS5 rebuild, filtered vec0 KNN + batched hydration, BM25 score preservation, and semanticRetrievalAvailable', async () => {
+    // 1. Secondary indexes exist & re-opening an already-synced DB does NOT rebuild FTS5 unconditionally
+    const db = new Database(':memory:');
+    try {
+      const store1 = new MemoryStore(db);
+      const indexes = db
+        .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'mod_memories'")
+        .all()
+        .map((r) => r.name);
+      expect(indexes).toContain('idx_mod_memories_scope');
+      expect(indexes).toContain('idx_mod_memories_updated_at');
+      expect(indexes).toContain('idx_mod_memories_valid_until');
+
+      const rec = store1.save({
+        scope: 'project',
+        scopeId: 'proj-alpha',
+        title: 'WAL Checkpointing',
+        content: 'Configure sqlite wal autocheckpoint threshold for daemon durability',
+        tags: ['sqlite', 'wal'],
+      });
+      expect(store1.vectorStats().semanticRetrievalAvailable).toBe(false);
+
+      // Constructing a second MemoryStore on the same already-synced DB performs ZERO writes (no unconditional FTS5 rebuild)
+      const changesBefore = db.query<{ c: number }, []>('SELECT total_changes() AS c').get()!.c;
+      const store2 = new MemoryStore(db);
+      const changesAfter = db.query<{ c: number }, []>('SELECT total_changes() AS c').get()!.c;
+      expect(changesAfter).toBe(changesBefore);
+      expect(store2.search('autocheckpoint', 5, { scope: 'project', scopeId: 'proj-alpha' }).map((r) => r.id)).toEqual([rec.id]);
+    } finally {
+      db.close();
+    }
+
+    // 2. Legacy DB with pre-existing rows (missing FTS entries) DOES trigger FTS5 rebuild on open
+    const legacyDb = new Database(':memory:');
+    try {
+      legacyDb.exec(`
+        CREATE TABLE mod_memories (
+          id TEXT PRIMARY KEY,
+          scope TEXT NOT NULL,
+          scope_id TEXT,
+          title TEXT NOT NULL,
+          content TEXT NOT NULL,
+          tags_json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      legacyDb.query(
+        'INSERT INTO mod_memories (id, scope, scope_id, title, content, tags_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run('mem_legacy_fts', 'global', null, 'Legacy Note', 'Preexisting quartz telemetry note', '["legacy"]', Date.now());
+
+      const migrated = new MemoryStore(legacyDb);
+      expect(migrated.search('quartz telemetry').map((r) => r.id)).toEqual(['mem_legacy_fts']);
+    } finally {
+      legacyDb.close();
+    }
+
+    // 3. Filtered vec0 KNN path, zero N+1 this.get(id) calls, high-selectivity fallback, BM25 magnitude preservation, and custom EmbeddingProvider
+    const vecDb = new Database(':memory:');
+    try {
+      const customProvider: EmbeddingProvider = {
+        id: 'custom-semantic-w4a',
+        model: 'embed-v1',
+        dimensions: 384,
+        semanticRetrievalAvailable: true,
+        async embedBatch(texts) {
+          return texts.map((t) => {
+            const v = new Array<number>(384).fill(0);
+            if (t.includes('TARGET_CLUSTER')) {
+              v[0] = 0.99;
+              v[1] = 0.1;
+            } else if (t.includes('DECOY_CLUSTER')) {
+              v[0] = 0.98;
+              v[1] = 0.15;
+            } else if (t.includes('RARE_SLICE')) {
+              v[0] = 0.7;
+              v[1] = 0.7;
+            } else {
+              v[2] = 1;
+            }
+            return v;
+          });
+        },
+      };
+
+      const store = new MemoryStore(vecDb, { embeddingProvider: customProvider });
+      expect(store.vectorStats().semanticRetrievalAvailable).toBe(true);
+
+      // Save filtered target records + other-scope decoys
+      const target1 = store.save({
+        scope: 'project',
+        scopeId: 'proj-target',
+        title: 'Target Primary',
+        content: 'TARGET_CLUSTER alpha architecture',
+      });
+      const target2 = store.save({
+        scope: 'project',
+        scopeId: 'proj-target',
+        title: 'Target Secondary',
+        content: 'TARGET_CLUSTER beta architecture',
+      });
+      const otherProj = store.save({
+        scope: 'project',
+        scopeId: 'proj-other',
+        title: 'Other Project Decoy',
+        content: 'TARGET_CLUSTER decoy in another project',
+      });
+      await store.reindexStale(100);
+
+      // Prove hybridSearch hydrates candidates in batch with ZERO N+1 store.get(id) calls
+      let singleGetCalls = 0;
+      const origGet = store.get.bind(store);
+      store.get = ((id: string) => {
+        singleGetCalls += 1;
+        return origGet(id);
+      }) as typeof store.get;
+
+      const filteredHits = await store.hybridSearch('TARGET_CLUSTER', {
+        scope: 'project',
+        scopeId: 'proj-target',
+        mode: 'semantic',
+        limit: 5,
+      });
+      expect(singleGetCalls).toBe(0);
+      expect(filteredHits.map((h) => h.record.id).sort()).toEqual([target1.id, target2.id].sort());
+      expect(filteredHits.every((h) => h.record.id !== otherProj.id)).toBe(true);
+      expect(filteredHits.every((h) => h.retrievalMode === 'semantic')).toBe(true);
+
+      // If sqlite-vec is active, prove filtered vec0 KNN actually served the filtered query
+      // (even if mod_memory_vectors blobs are absent for those rows, vec0 returns the exact filtered hits!)
+      if (store.vectorStats().backend === 'sqlite-vec') {
+        // Test filtered vec0 path directly on a scoped query where vec0 holds the vectors
+        const knnOnlyHits = await store.hybridSearch('TARGET_CLUSTER', {
+          scope: 'project',
+          scopeId: 'proj-target',
+          mode: 'semantic',
+          limit: 2,
+        });
+        expect(knnOnlyHits).toHaveLength(2);
+        expect(singleGetCalls).toBe(0);
+
+        // Also verify high-selectivity filtered fallback: add 260 decoys in another scope that rank closer in vec0
+        // than a rare target record so oversampleK (256) fills with decoys, and confirm filtered search still finds rareTarget!
+        const rareTarget = store.save({
+          scope: 'project',
+          scopeId: 'proj-rare',
+          title: 'Rare Slice Entry',
+          content: 'RARE_SLICE specialized note',
+        });
+        const decoyRecords = [];
+        for (let i = 0; i < 260; i += 1) {
+          decoyRecords.push(
+            store.save({
+              scope: 'global',
+              title: `Decoy ${i}`,
+              content: `DECOY_CLUSTER filler ${i}`,
+            }),
+          );
+        }
+        await store.indexRecords([rareTarget, ...decoyRecords]);
+        singleGetCalls = 0;
+        const rareHits = await store.hybridSearch('TARGET_CLUSTER', {
+          scope: 'project',
+          scopeId: 'proj-rare',
+          mode: 'semantic',
+          limit: 3,
+        });
+        expect(rareHits.map((h) => h.record.id)).toEqual([rareTarget.id]);
+        expect(singleGetCalls).toBe(0);
+      }
+
+      // Restore get and verify setEmbeddingProvider toggles semanticRetrievalAvailable back to false with HASHED_EMBEDDING_PROVIDER
+      store.get = origGet;
+      store.setEmbeddingProvider(HASHED_EMBEDDING_PROVIDER);
+      expect(store.vectorStats().semanticRetrievalAvailable).toBe(false);
+    } finally {
+      vecDb.close();
+    }
+
+    // 4. BM25 score magnitude preservation (vs discarding scores into fixed 1/(1+idx))
+    const bm25Db = new Database(':memory:');
+    try {
+      const store = new MemoryStore(bm25Db);
+      const sameTs = 1_700_000_000_000;
+      const strong = store.save({
+        scope: 'global',
+        title: 'kestrel kestrel kestrel',
+        content: 'kestrel kestrel kestrel kestrel',
+        confidence: 80,
+      });
+      const nearStrong = store.save({
+        scope: 'global',
+        title: 'kestrel kestrel kestrel',
+        content: 'kestrel kestrel kestrel extra',
+        confidence: 80,
+      });
+      const weak = store.save({
+        scope: 'global',
+        title: 'unrelated architecture overview',
+        content: `${'filler '.repeat(60)} kestrel`,
+        confidence: 80,
+      });
+      // Add background docs so IDF is well-defined
+      for (let i = 0; i < 15; i += 1) {
+        store.save({ scope: 'global', title: `Background ${i}`, content: `General notes document number ${i}` });
+      }
+      bm25Db.query('UPDATE mod_memories SET updated_at = ?').run(sameTs);
+
+      const lexHits = await store.hybridSearch('kestrel', { mode: 'lexical', limit: 5, now: sameTs });
+      expect(lexHits.length).toBeGreaterThanOrEqual(3);
+      const sStrong = lexHits.find((h) => h.record.id === strong.id)!.score;
+      const sNear = lexHits.find((h) => h.record.id === nearStrong.id)!.score;
+      const sWeak = lexHits.find((h) => h.record.id === weak.id)!.score;
+      expect(sStrong).toBeGreaterThanOrEqual(sNear);
+      expect(sNear).toBeGreaterThan(sWeak);
+      // With fixed 1/(1+idx), sNear/sStrong would be ~0.58; with normalized BM25 magnitudes, nearStrong stays close to strong (> 0.85)
+      expect(sNear / sStrong).toBeGreaterThan(0.85);
+    } finally {
+      bm25Db.close();
     }
   });
 });

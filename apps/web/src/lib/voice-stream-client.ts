@@ -1,0 +1,527 @@
+import { errMsg, isRpcNotFound } from './rpc-helpers.ts';
+
+export interface VoiceRpcCaller {
+  call<T = unknown>(method: string, params?: unknown): Promise<T>;
+}
+
+export type VoiceCaptureBackend = 'pw-record' | 'parecord' | 'arecord' | 'ffmpeg' | 'sox';
+
+export interface VoiceCaptureStartOptions {
+  readonly backend?: VoiceCaptureBackend | undefined;
+  readonly device?: string | undefined;
+  readonly enableNoiseSuppression?: boolean | undefined;
+  readonly maxDurationMs?: number | undefined;
+}
+
+export interface VoiceCaptureSpec {
+  readonly backend: string;
+  readonly command?: readonly string[] | undefined;
+  readonly sampleRate: number;
+  readonly channels: number;
+}
+
+export type VoiceCaptureStartResult =
+  | {
+      readonly mode: 'daemon';
+      readonly captureId: string;
+      readonly spec: VoiceCaptureSpec;
+    }
+  | {
+      readonly mode: 'fallback';
+      readonly reason: string;
+    };
+
+export interface VoiceCaptureDiagnosis {
+  readonly cause: string;
+  readonly summary: string;
+}
+
+export interface VoiceCaptureStopResult {
+  readonly durationMs: number;
+  readonly sampleCount: number;
+  readonly rms: number;
+  readonly isSilent: boolean;
+  readonly noiseSuppressed: boolean;
+  readonly wavBase64: string;
+  readonly stderr?: string | undefined;
+  readonly diagnosis?: VoiceCaptureDiagnosis | undefined;
+}
+
+export interface VoiceCaptureStatus {
+  readonly state: 'idle' | 'capturing' | 'transcribing';
+  readonly captureId: string | null;
+  readonly backend: string | null;
+  readonly sampleRate: number | null;
+  readonly availableBackends?: readonly { readonly backend: string; readonly path: string }[] | undefined;
+  readonly noiseSuppressionSupported?: boolean | undefined;
+}
+
+export interface VoiceSpokenChunk {
+  readonly index: number;
+  readonly text: string;
+  readonly mimeType: string;
+  readonly audioBase64: string;
+}
+
+export interface VoiceSpokenFinishResult {
+  readonly id: string;
+  readonly interrupted: boolean;
+  readonly chunks: readonly VoiceSpokenChunk[];
+}
+
+export interface VoiceSpokenStatus {
+  readonly state: 'idle' | 'speaking' | 'interrupted';
+  readonly sessionId: string | null;
+  readonly chunkCount: number;
+  readonly generation: number;
+}
+
+export interface VoiceSpeakOptions {
+  readonly voice?: string | undefined;
+  readonly provider?: string | undefined;
+}
+
+export interface VoiceSpeakResult {
+  readonly mode: 'streaming' | 'batch' | 'browser';
+  readonly chunks: readonly VoiceSpokenChunk[];
+  readonly interrupted: boolean;
+  readonly sessionId?: string | undefined;
+}
+
+const MAX_SPOKEN_PUSH_CHARS = 4096;
+
+function isCaptureUnavailableError(err: unknown): boolean {
+  if (isRpcNotFound(err)) return true;
+  const msg = errMsg(err).toLowerCase();
+  return (
+    msg.includes('not found on path')
+    || msg.includes('backend_missing')
+    || msg.includes('no audio capture')
+    || msg.includes('no recorder backend')
+    || msg.includes('no microphone')
+    || msg.includes('enoent')
+    || msg.includes('disabled')
+  );
+}
+
+/**
+ * Streaming voice client wrapping `mod-voice` push-to-talk capture (`voice.capture.*`)
+ * and streaming spoken-turn synthesis + barge-in (`voice.spoken.*`), with graceful
+ * fallback to batch `voice.transcribe` / `voice.synthesize` when streaming RPCs are
+ * unavailable or disabled.
+ */
+export class VoiceStreamClient {
+  private captureState: 'idle' | 'capturing' | 'transcribing' = 'idle';
+  private activeCaptureId: string | null = null;
+  private activeCaptureSpec: VoiceCaptureSpec | null = null;
+  private captureGeneration = 0;
+
+  private spokenState: 'idle' | 'speaking' | 'interrupted' = 'idle';
+  private activeSpokenSessionId: string | null = null;
+  private spokenChunkCount = 0;
+  private spokenGeneration = 0;
+  private disposed = false;
+
+  constructor(
+    private readonly client: VoiceRpcCaller,
+    private readonly hooks?: {
+      readonly onStopLocalPlayback?: (() => void) | undefined;
+    },
+  ) {}
+
+  getCaptureStatus(): VoiceCaptureStatus {
+    return {
+      state: this.captureState,
+      captureId: this.activeCaptureId,
+      backend: this.activeCaptureSpec?.backend ?? null,
+      sampleRate: this.activeCaptureSpec?.sampleRate ?? null,
+    };
+  }
+
+  /**
+   * Query daemon capture status (`voice.capture.status` if present, otherwise `voice.capture.backends`
+   * + `voice.capture.noiseSuppressionSupport`) and merge with local capture state.
+   */
+  async fetchCaptureStatus(): Promise<VoiceCaptureStatus> {
+    const base = this.getCaptureStatus();
+    try {
+      const remote = await this.client.call<{
+        active?: boolean;
+        captureId?: string | null;
+        backend?: string | null;
+        sampleRate?: number | null;
+        backends?: readonly { readonly backend: string; readonly path: string }[];
+        noiseSuppressionSupported?: boolean;
+      }>('voice.capture.status', {});
+      return {
+        ...base,
+        ...(remote.captureId !== undefined ? { captureId: remote.captureId } : {}),
+        ...(remote.backend !== undefined ? { backend: remote.backend } : {}),
+        ...(remote.sampleRate !== undefined ? { sampleRate: remote.sampleRate } : {}),
+        ...(remote.backends ? { availableBackends: remote.backends } : {}),
+        ...(typeof remote.noiseSuppressionSupported === 'boolean'
+          ? { noiseSuppressionSupported: remote.noiseSuppressionSupported }
+          : {}),
+      };
+    } catch (err) {
+      if (!isRpcNotFound(err)) return base;
+    }
+
+    const [backendsRes, nsRes] = await Promise.all([
+      this.client
+        .call<{ backends?: readonly { readonly backend: string; readonly path: string }[] }>('voice.capture.backends', {})
+        .catch(() => null),
+      this.client
+        .call<{ supported?: boolean }>('voice.capture.noiseSuppressionSupport', {})
+        .catch(() => null),
+    ]);
+
+    return {
+      ...base,
+      ...(backendsRes?.backends ? { availableBackends: backendsRes.backends } : {}),
+      ...(typeof nsRes?.supported === 'boolean' ? { noiseSuppressionSupported: nsRes.supported } : {}),
+    };
+  }
+
+  async startCapture(options?: VoiceCaptureStartOptions): Promise<VoiceCaptureStartResult> {
+    if (this.disposed) {
+      return { mode: 'fallback', reason: 'Voice client disposed' };
+    }
+    if (this.activeCaptureId) {
+      await this.cancelCapture();
+    }
+    const gen = ++this.captureGeneration;
+    try {
+      const payload: Record<string, unknown> = {
+        enableNoiseSuppression: options?.enableNoiseSuppression ?? true,
+      };
+      if (options?.backend) payload['backend'] = options.backend;
+      if (options?.device) payload['device'] = options.device;
+      if (options?.maxDurationMs !== undefined) payload['maxDurationMs'] = options.maxDurationMs;
+
+      const res = await this.client.call<{
+        captureId: string;
+        spec: VoiceCaptureSpec;
+      }>('voice.capture.start', payload);
+
+      if (this.disposed || this.captureGeneration !== gen) {
+        await this.client.call('voice.capture.cancel', { captureId: res.captureId }).catch(() => {});
+        return { mode: 'fallback', reason: 'Voice capture cancelled before start completed' };
+      }
+
+      this.activeCaptureId = res.captureId;
+      this.activeCaptureSpec = res.spec;
+      this.captureState = 'capturing';
+      return {
+        mode: 'daemon',
+        captureId: res.captureId,
+        spec: res.spec,
+      };
+    } catch (err) {
+      if (this.captureGeneration === gen) {
+        this.activeCaptureId = null;
+        this.activeCaptureSpec = null;
+        this.captureState = 'idle';
+      }
+      if (isCaptureUnavailableError(err)) {
+        return { mode: 'fallback', reason: errMsg(err) };
+      }
+      throw err;
+    }
+  }
+
+  async stopCapture(): Promise<VoiceCaptureStopResult | null> {
+    this.captureGeneration += 1;
+    const captureId = this.activeCaptureId;
+    if (!captureId) return null;
+    this.activeCaptureId = null;
+    this.activeCaptureSpec = null;
+    try {
+      const res = await this.client.call<VoiceCaptureStopResult>('voice.capture.stop', { captureId });
+      if (!res.diagnosis && res.stderr) {
+        const diag = await this.client
+          .call<VoiceCaptureDiagnosis>('voice.capture.diagnoseFailure', { stderr: res.stderr })
+          .catch(() => undefined);
+        if (diag) {
+          return { ...res, diagnosis: diag };
+        }
+      }
+      return res;
+    } finally {
+      if (!this.activeCaptureId) {
+        this.captureState = 'idle';
+      }
+    }
+  }
+
+  async stopCaptureAndTranscribe(options?: {
+    readonly provider?: 'openai' | 'deepgram' | 'google' | 'azure' | 'local-whisper' | undefined;
+  }): Promise<{ readonly text: string; readonly capture: VoiceCaptureStopResult | null }> {
+    const capture = await this.stopCapture();
+    if (!capture || capture.isSilent || !capture.wavBase64 || this.disposed) {
+      return { text: '', capture };
+    }
+    const gen = this.captureGeneration;
+    this.captureState = 'transcribing';
+    try {
+      const res = await this.client.call<{ text?: string }>('voice.transcribe', {
+        audioBase64: capture.wavBase64,
+        mimeType: 'audio/wav',
+        ...(options?.provider ? { provider: options.provider } : {}),
+      });
+      return { text: (res.text ?? '').trim(), capture };
+    } finally {
+      if (this.captureGeneration === gen) {
+        this.captureState = 'idle';
+      }
+    }
+  }
+
+  async cancelCapture(): Promise<boolean> {
+    this.captureGeneration += 1;
+    const captureId = this.activeCaptureId;
+    this.activeCaptureId = null;
+    this.activeCaptureSpec = null;
+    this.captureState = 'idle';
+    if (!captureId) return false;
+    try {
+      const res = await this.client.call<{ cancelled?: boolean }>('voice.capture.cancel', { captureId });
+      return Boolean(res.cancelled);
+    } catch {
+      return false;
+    }
+  }
+
+  getSpokenStatus(): VoiceSpokenStatus {
+    return {
+      state: this.spokenState,
+      sessionId: this.activeSpokenSessionId,
+      chunkCount: this.spokenChunkCount,
+      generation: this.spokenGeneration,
+    };
+  }
+
+  async fetchSpokenStatus(): Promise<VoiceSpokenStatus> {
+    const base = this.getSpokenStatus();
+    try {
+      const remote = await this.client.call<{
+        active?: boolean;
+        sessionId?: string | null;
+        chunkCount?: number;
+        interrupted?: boolean;
+      }>('voice.spoken.status', {});
+      return {
+        ...base,
+        ...(remote.sessionId !== undefined ? { sessionId: remote.sessionId } : {}),
+        ...(typeof remote.chunkCount === 'number' ? { chunkCount: remote.chunkCount } : {}),
+        ...(remote.interrupted === true ? { state: 'interrupted' } : remote.active === true ? { state: 'speaking' } : {}),
+      };
+    } catch {
+      return base;
+    }
+  }
+
+  getSpokenGeneration(): number {
+    return this.spokenGeneration;
+  }
+
+  async startSpoken(
+    voiceOrOptions?: string | { readonly voice?: string | undefined; readonly provider?: string | undefined },
+    expectedGeneration?: number,
+  ): Promise<string> {
+    const gen = expectedGeneration ?? this.spokenGeneration;
+    const voice = typeof voiceOrOptions === 'string' ? voiceOrOptions : voiceOrOptions?.voice;
+    const provider = typeof voiceOrOptions === 'object' && voiceOrOptions !== null ? voiceOrOptions.provider : undefined;
+    const params: Record<string, unknown> = {
+      ...(voice ? { voice } : {}),
+      ...(provider ? { provider } : {}),
+    };
+    const res = await this.client.call<{ sessionId: string }>(
+      'voice.spoken.start',
+      params,
+    );
+    if (this.disposed || this.spokenGeneration !== gen) {
+      await this.interruptSpokenSession(res.sessionId);
+      return res.sessionId;
+    }
+    this.activeSpokenSessionId = res.sessionId;
+    this.spokenState = 'speaking';
+    this.spokenChunkCount = 0;
+    return res.sessionId;
+  }
+
+  private async interruptSpokenSession(sessionId: string): Promise<boolean> {
+    try {
+      const res = await this.client.call<{ interrupted?: boolean }>('voice.spoken.interrupt', { sessionId });
+      return Boolean(res.interrupted);
+    } catch (err) {
+      if (isRpcNotFound(err)) {
+        try {
+          const fallbackRes = await this.client.call<{ interrupted?: boolean }>('voice.spoken.bargeIn', { sessionId });
+          return Boolean(fallbackRes.interrupted);
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    }
+  }
+
+  async pushSpokenDelta(delta: string): Promise<number> {
+    const sessionId = this.activeSpokenSessionId;
+    if (!sessionId || !delta) return 0;
+    let totalQueued = 0;
+    for (let offset = 0; offset < delta.length; offset += MAX_SPOKEN_PUSH_CHARS) {
+      if (this.activeSpokenSessionId !== sessionId) break;
+      const slice = delta.slice(offset, offset + MAX_SPOKEN_PUSH_CHARS);
+      const res = await this.client.call<{ queuedChunks?: number }>('voice.spoken.push', {
+        sessionId,
+        delta: slice,
+      });
+      totalQueued += res.queuedChunks ?? 0;
+    }
+    this.spokenChunkCount += totalQueued;
+    return totalQueued;
+  }
+
+  async finishSpoken(): Promise<VoiceSpokenFinishResult | null> {
+    const sessionId = this.activeSpokenSessionId;
+    if (!sessionId) return null;
+    try {
+      const res = await this.client.call<VoiceSpokenFinishResult>('voice.spoken.finish', { sessionId });
+      this.spokenChunkCount = res.chunks.length;
+      if (this.activeSpokenSessionId === sessionId) {
+        this.activeSpokenSessionId = null;
+        this.spokenState = res.interrupted ? 'interrupted' : 'idle';
+      }
+      return res;
+    } catch (err) {
+      if (this.activeSpokenSessionId === sessionId) {
+        this.activeSpokenSessionId = null;
+        this.spokenState = 'idle';
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Immediately interrupt (barge-in) any active spoken-turn synthesis session and stop local audio playback.
+   * Calls `voice.spoken.interrupt` (canonical `mod-voice` RPC) with fallback to `voice.spoken.bargeIn`.
+   */
+  async bargeInSpoken(): Promise<boolean> {
+    this.spokenGeneration += 1;
+    this.hooks?.onStopLocalPlayback?.();
+    const sessionId = this.activeSpokenSessionId;
+    this.activeSpokenSessionId = null;
+    this.spokenState = 'interrupted';
+    if (!sessionId) {
+      this.spokenState = 'idle';
+      return false;
+    }
+    try {
+      return await this.interruptSpokenSession(sessionId);
+    } finally {
+      if (this.activeSpokenSessionId === null && this.spokenState === 'interrupted') {
+        this.spokenState = 'idle';
+      }
+    }
+  }
+
+  /**
+   * Speak text using streaming `voice.spoken.*` RPCs (`start` -> `push` -> `finish`),
+   * gracefully falling back to batch `voice.synthesize` if streaming RPCs are unavailable,
+   * or returning `mode: 'browser'` when daemon voice synthesis is unavailable.
+   */
+  async speakText(text: string, options?: VoiceSpeakOptions): Promise<VoiceSpeakResult> {
+    const trimmed = text.trim();
+    if (!trimmed || this.disposed) {
+      return { mode: 'browser', chunks: [], interrupted: this.disposed };
+    }
+    if (this.activeSpokenSessionId || this.spokenState === 'speaking') {
+      await this.bargeInSpoken();
+    }
+    if (this.disposed) {
+      return { mode: 'browser', chunks: [], interrupted: true };
+    }
+    const gen = ++this.spokenGeneration;
+    this.spokenState = 'speaking';
+
+    let shouldFallbackToBatch = false;
+    try {
+      const sessionId = await this.startSpoken(
+        {
+          ...(options?.voice ? { voice: options.voice } : {}),
+          ...(options?.provider ? { provider: options.provider } : {}),
+        },
+        gen,
+      );
+      if (this.disposed || this.spokenGeneration !== gen) {
+        return { mode: 'streaming', chunks: [], interrupted: true, sessionId };
+      }
+      await this.pushSpokenDelta(trimmed.slice(0, 8192));
+      if (this.disposed || this.spokenGeneration !== gen) {
+        return { mode: 'streaming', chunks: [], interrupted: true, sessionId };
+      }
+      const finished = await this.finishSpoken();
+      if (this.disposed || this.spokenGeneration !== gen || finished?.interrupted) {
+        return { mode: 'streaming', chunks: [], interrupted: true, sessionId };
+      }
+      if (finished && finished.chunks.length > 0) {
+        return {
+          mode: 'streaming',
+          chunks: finished.chunks,
+          interrupted: false,
+          sessionId: finished.id,
+        };
+      }
+      shouldFallbackToBatch = true;
+    } catch (err) {
+      if (this.spokenGeneration !== gen) {
+        return { mode: 'streaming', chunks: [], interrupted: true };
+      }
+      this.activeSpokenSessionId = null;
+      this.spokenState = 'idle';
+      if (isRpcNotFound(err) || err instanceof Error) {
+        shouldFallbackToBatch = true;
+      }
+    }
+
+    if (shouldFallbackToBatch && !this.disposed && this.spokenGeneration === gen) {
+      try {
+        const res = await this.client.call<{ mimeType: string; audioBase64: string }>('voice.synthesize', {
+          text: trimmed.slice(0, 1500),
+          ...(options?.provider ? { provider: options.provider } : {}),
+          ...(options?.voice ? { voice: options.voice } : {}),
+        });
+        if (this.disposed || this.spokenGeneration !== gen) {
+          return { mode: 'batch', chunks: [], interrupted: true };
+        }
+        this.spokenState = 'idle';
+        return {
+          mode: 'batch',
+          interrupted: false,
+          chunks: [
+            {
+              index: 0,
+              text: trimmed.slice(0, 1500),
+              mimeType: res.mimeType,
+              audioBase64: res.audioBase64,
+            },
+          ],
+        };
+      } catch {
+        if (this.spokenGeneration === gen) {
+          this.spokenState = 'idle';
+        }
+      }
+    }
+
+    return { mode: 'browser', chunks: [], interrupted: this.disposed || this.spokenGeneration !== gen };
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    void this.cancelCapture();
+    void this.bargeInSpoken();
+  }
+}

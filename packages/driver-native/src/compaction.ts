@@ -18,13 +18,364 @@ import { registerDecisionBatteries } from '@goodvibes/policy';
  */
 
 export interface CompactableMessage {
+  id?: string | undefined;
+  /** Shared turn-group message ID linking intermediate assistant tool-call messages and tool results to the turn's assistant message ID. */
+  turnMessageId?: string | undefined;
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  isError?: boolean | undefined;
   toolCallId?: string | undefined;
   toolName?: string | undefined;
   toolCalls?: Array<{ id: string; name: string; arguments: string }> | undefined;
   images?: readonly unknown[] | undefined;
   attachments?: readonly unknown[] | undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Non-Destructive Append-Only `context_edit` Entries & Usage Invalidation
+// ---------------------------------------------------------------------------
+
+export type ContextEditOperation = 'rewrite' | 'omit';
+
+export interface ContextEditEntry {
+  readonly type: 'context_edit';
+  readonly editId: string;
+  readonly targetMessageId?: string | undefined;
+  readonly targetIndex?: number | undefined;
+  readonly operation: ContextEditOperation;
+  readonly replacementContent?: string | undefined;
+  readonly reason?: string | undefined;
+  readonly createdAt: number;
+  readonly sequence?: number | undefined;
+}
+
+export interface ContextEditInput {
+  readonly editId?: string | undefined;
+  readonly targetMessageId?: string | undefined;
+  readonly targetIndex?: number | undefined;
+  readonly operation: ContextEditOperation;
+  readonly replacementContent?: string | undefined;
+  readonly reason?: string | undefined;
+  readonly createdAt?: number | undefined;
+  readonly sequence?: number | undefined;
+}
+
+export function createContextEdit(input: ContextEditInput): ContextEditEntry {
+  const createdAt = input.createdAt ?? Date.now();
+  return {
+    type: 'context_edit',
+    editId: input.editId ?? `ced_${createdAt.toString(36)}_${randomUUID().slice(0, 8)}`,
+    ...(input.targetMessageId !== undefined ? { targetMessageId: input.targetMessageId } : {}),
+    ...(input.targetIndex !== undefined ? { targetIndex: input.targetIndex } : {}),
+    operation: input.operation,
+    ...(input.replacementContent !== undefined ? { replacementContent: input.replacementContent } : {}),
+    ...(input.reason !== undefined ? { reason: input.reason } : {}),
+    createdAt,
+    ...(input.sequence !== undefined ? { sequence: input.sequence } : {}),
+  };
+}
+
+interface ContextEditSlotState<T extends CompactableMessage> {
+  omitted: boolean;
+  contentOverride?: string | undefined;
+  stripToolCalls?: boolean | undefined;
+  filteredToolCalls?: T['toolCalls'] | undefined;
+}
+
+function projectWithStructuralRepair<T extends CompactableMessage>(
+  messages: readonly T[],
+  slotState: ContextEditSlotState<T>[],
+): T[] {
+  // Build index-scoped structural pairing between each assistant message with toolCalls
+  // and its immediately following contiguous `role: 'tool'` results so repeated tool call IDs
+  // across distinct turns (e.g. local runtimes emitting `call_0` per turn) never cross-contaminate.
+  const parentAssistantIdx = new Map<number, number>();
+  const assistantToolResultIndices = new Map<number, number[]>();
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i]!;
+    if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
+      const childIndices: number[] = [];
+      let j = i + 1;
+      while (j < messages.length && messages[j]!.role === 'tool') {
+        parentAssistantIdx.set(j, i);
+        childIndices.push(j);
+        j += 1;
+      }
+      assistantToolResultIndices.set(i, childIndices);
+    }
+  }
+
+  // Run turn-scoped forward cascade, orphan tool cleanup, backward cascade, and leading non-user drop
+  // to a fixed point so no orphaned `tool_use` or `tool_result` can survive in any turn.
+  let changed = true;
+  while (changed) {
+    changed = false;
+
+    // 1. Forward cascade: omit paired tool results ONLY for their own omitted/tool-stripped parent assistant
+    for (const [asstIdx, childIndices] of assistantToolResultIndices.entries()) {
+      const asstState = slotState[asstIdx]!;
+      if (!asstState.omitted && !asstState.stripToolCalls) continue;
+      for (const toolIdx of childIndices) {
+        const toolState = slotState[toolIdx]!;
+        if (!toolState.omitted) {
+          toolState.omitted = true;
+          changed = true;
+        }
+      }
+    }
+
+    // 2. Drop any surviving `tool` message whose parent assistant is missing, omitted, stripped, or lacks matching toolCallId
+    for (let i = 0; i < messages.length; i += 1) {
+      const state = slotState[i]!;
+      if (state.omitted) continue;
+      const msg = messages[i]!;
+      if (msg.role !== 'tool') continue;
+      const pIdx = parentAssistantIdx.get(i);
+      if (pIdx === undefined) {
+        state.omitted = true;
+        changed = true;
+        continue;
+      }
+      const pState = slotState[pIdx]!;
+      const pMsg = messages[pIdx]!;
+      const pToolCalls = pState.filteredToolCalls ?? pMsg.toolCalls ?? [];
+      if (
+        pState.omitted
+        || pState.stripToolCalls
+        || !msg.toolCallId
+        || !pToolCalls.some((tc) => tc.id === msg.toolCallId)
+      ) {
+        state.omitted = true;
+        changed = true;
+      }
+    }
+
+    // 3. Backward cascade: strip any assistant tool_calls whose paired tool_result in THIS turn was omitted
+    for (const [asstIdx, childIndices] of assistantToolResultIndices.entries()) {
+      const state = slotState[asstIdx]!;
+      if (state.omitted || state.stripToolCalls) continue;
+      const msg = messages[asstIdx]!;
+      const currentToolCalls = state.filteredToolCalls ?? msg.toolCalls;
+      if (!currentToolCalls || currentToolCalls.length === 0) continue;
+      const survivingIds = new Set<string>();
+      for (const toolIdx of childIndices) {
+        if (slotState[toolIdx]!.omitted) continue;
+        const tId = messages[toolIdx]!.toolCallId;
+        if (tId) survivingIds.add(tId);
+      }
+      const kept = currentToolCalls.filter((tc) => survivingIds.has(tc.id));
+      if (kept.length === 0) {
+        const effectiveContent = state.contentOverride ?? msg.content;
+        if (state.contentOverride === undefined && !effectiveContent.trim()) {
+          state.omitted = true;
+        } else {
+          state.stripToolCalls = true;
+          state.filteredToolCalls = undefined;
+        }
+        changed = true;
+      } else if (kept.length < currentToolCalls.length) {
+        state.filteredToolCalls = kept;
+        changed = true;
+      }
+    }
+
+    // 4. Drop leading non-system assistant/tool messages (e.g., when index 0 user message was omitted)
+    // so providers requiring a leading `user` message never reject with HTTP 400.
+    for (let i = 0; i < messages.length; i += 1) {
+      const state = slotState[i]!;
+      if (state.omitted) continue;
+      const msg = messages[i]!;
+      if (msg.role === 'system') continue;
+      if (msg.role === 'user') break;
+      state.omitted = true;
+      changed = true;
+    }
+  }
+
+  const projected: T[] = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    const state = slotState[i]!;
+    if (state.omitted) continue;
+    const msg = messages[i]!;
+    if (state.contentOverride !== undefined || state.stripToolCalls || state.filteredToolCalls !== undefined) {
+      const next: T = {
+        ...msg,
+        ...(state.contentOverride !== undefined ? { content: state.contentOverride } : {}),
+        ...(state.filteredToolCalls !== undefined ? { toolCalls: state.filteredToolCalls } : {}),
+      };
+      if (state.stripToolCalls && 'toolCalls' in next) {
+        delete next.toolCalls;
+      }
+      projected.push(next);
+    } else {
+      projected.push(msg);
+    }
+  }
+  return projected;
+}
+
+/**
+ * Strip orphaned `tool_result` and `tool_use` blocks and leading non-user messages
+ * to a fixed point while preserving all `role === 'system'` messages intact.
+ */
+export function repairTranscriptToolPairings<T extends CompactableMessage>(
+  messages: readonly T[],
+): T[] {
+  const slotState: ContextEditSlotState<T>[] = messages.map(() => ({ omitted: false }));
+  return projectWithStructuralRepair(messages, slotState);
+}
+
+/**
+ * Project a transcript through append-only `context_edit` markers without mutating
+ * the underlying stored `messages` array or any message object within it.
+ *
+ * Targeting by `targetMessageId` matches **non-system** messages with that `id` OR `turnMessageId`
+ * (so multi-round tool turns are omitted/rewritten cleanly as a single turn group while `role === 'system'`
+ * prompts such as `sys_0` can NEVER be omitted or rewritten); targeting by `targetIndex` addresses
+ * the 0-based index among **non-system** conversation messages. Later edits override earlier edits on
+ * the same target. Omitting an assistant message with `toolCalls` also omits its
+ * paired `tool` result messages so the projected view never contains orphan tool results.
+ */
+export function applyContextEdits<T extends CompactableMessage>(
+  messages: readonly T[],
+  edits: readonly ContextEditEntry[],
+): T[] {
+  if (edits.length === 0) return [...messages];
+
+  const nonSystemIndices: number[] = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    if (messages[i]?.role !== 'system') {
+      nonSystemIndices.push(i);
+    }
+  }
+
+  const slotState: ContextEditSlotState<T>[] = messages.map(() => ({
+    omitted: false,
+  }));
+
+  for (const edit of edits) {
+    const matchedIndices: number[] = [];
+    if (edit.targetMessageId !== undefined) {
+      for (let i = 0; i < messages.length; i += 1) {
+        const msg = messages[i];
+        if (!msg || msg.role === 'system') continue;
+        if (msg.id === edit.targetMessageId || msg.turnMessageId === edit.targetMessageId) {
+          matchedIndices.push(i);
+        }
+      }
+    } else if (
+      edit.targetIndex !== undefined
+      && Number.isInteger(edit.targetIndex)
+      && edit.targetIndex >= 0
+      && edit.targetIndex < nonSystemIndices.length
+    ) {
+      const mapped = nonSystemIndices[edit.targetIndex];
+      if (mapped !== undefined && messages[mapped]?.role !== 'system') {
+        matchedIndices.push(mapped);
+      }
+    }
+
+    if (edit.operation === 'omit') {
+      for (const idx of matchedIndices) {
+        if (messages[idx]?.role === 'system') continue;
+        const state = slotState[idx]!;
+        state.omitted = true;
+        state.contentOverride = undefined;
+        state.stripToolCalls = undefined;
+      }
+    } else if (matchedIndices.length > 1) {
+      // Multi-message turn group rewrite: collapse the entire assistant turn group into one
+      // clean assistant message (preferring exact `id === targetMessageId`, else the last assistant msg)
+      // and omit intermediate tool-call assistant messages + paired tool results.
+      let primaryIdx = matchedIndices.find((idx) => messages[idx]?.id === edit.targetMessageId);
+      if (primaryIdx === undefined) {
+        for (let k = matchedIndices.length - 1; k >= 0; k -= 1) {
+          const idx = matchedIndices[k]!;
+          if (messages[idx]?.role === 'assistant') {
+            primaryIdx = idx;
+            break;
+          }
+        }
+      }
+      primaryIdx ??= matchedIndices[matchedIndices.length - 1]!;
+      for (const idx of matchedIndices) {
+        if (messages[idx]?.role === 'system') continue;
+        const state = slotState[idx]!;
+        if (idx === primaryIdx) {
+          state.omitted = false;
+          state.contentOverride = edit.replacementContent ?? '';
+          state.stripToolCalls = true;
+        } else {
+          state.omitted = true;
+          state.contentOverride = undefined;
+          state.stripToolCalls = undefined;
+        }
+      }
+    } else {
+      for (const idx of matchedIndices) {
+        if (messages[idx]?.role === 'system') continue;
+        const state = slotState[idx]!;
+        state.omitted = false;
+        state.contentOverride = edit.replacementContent ?? '';
+        state.stripToolCalls = undefined;
+      }
+    }
+  }
+
+  return projectWithStructuralRepair(messages, slotState);
+}
+
+export type ContextTimelineEntry =
+  | { readonly type: 'usage'; readonly inputTokens: number; readonly timestamp?: number | undefined }
+  | ContextEditEntry
+  | { readonly type: 'compaction'; readonly checkpointId?: string | undefined; readonly timestamp?: number | undefined };
+
+export interface EffectiveTokenCountResult {
+  readonly tokens: number;
+  readonly source: 'reported' | 'estimated';
+  readonly invalidatedBy?: 'context_edit' | 'compaction' | 'rollback' | undefined;
+}
+
+/**
+ * Resolve effective context tokens from a transcript + append-only event timeline.
+ * Automatically invalidates any prior reported usage count if a `context_edit` or
+ * `compaction` entry occurred after the last usage report, falling back to a
+ * recomputed token estimate over the projected transcript.
+ */
+export function resolveEffectiveContextTokens(
+  messages: readonly CompactableMessage[],
+  timeline: readonly ContextTimelineEntry[],
+): EffectiveTokenCountResult {
+  const edits: ContextEditEntry[] = [];
+  let lastUsageIdx = -1;
+  let lastUsageTokens: number | undefined;
+  let lastMutationIdx = -1;
+  let lastMutationKind: 'context_edit' | 'compaction' | undefined;
+
+  for (let i = 0; i < timeline.length; i += 1) {
+    const entry = timeline[i]!;
+    if (entry.type === 'context_edit') {
+      edits.push(entry);
+      lastMutationIdx = i;
+      lastMutationKind = 'context_edit';
+    } else if (entry.type === 'compaction') {
+      lastMutationIdx = i;
+      lastMutationKind = 'compaction';
+    } else if (entry.type === 'usage' && Number.isFinite(entry.inputTokens) && entry.inputTokens > 0) {
+      lastUsageIdx = i;
+      lastUsageTokens = entry.inputTokens;
+    }
+  }
+
+  const projected = edits.length > 0 ? applyContextEdits(messages, edits) : messages;
+  if (lastUsageTokens !== undefined && lastUsageIdx > lastMutationIdx) {
+    return { tokens: lastUsageTokens, source: 'reported' };
+  }
+  return {
+    tokens: estimateConversationTokens(projected),
+    source: 'estimated',
+    ...(lastUsageIdx >= 0 && lastMutationKind ? { invalidatedBy: lastMutationKind } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -326,12 +677,33 @@ function groupAtomicUnits(messages: readonly CompactableMessage[]): CompactableM
 }
 
 export function hasOrphanToolResult(messages: readonly CompactableMessage[]): boolean {
-  const seenCallIds = new Set<string>();
+  let activeCallIds: Set<string> | null = null;
   for (const m of messages) {
-    if (m.role === 'assistant' && m.toolCalls) {
-      for (const tc of m.toolCalls) seenCallIds.add(tc.id);
+    if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+      activeCallIds = new Set(m.toolCalls.map((tc) => tc.id));
     } else if (m.role === 'tool') {
-      if (!m.toolCallId || !seenCallIds.has(m.toolCallId)) return true;
+      if (!m.toolCallId || !activeCallIds || !activeCallIds.has(m.toolCallId)) return true;
+    } else {
+      activeCallIds = null;
+    }
+  }
+  return false;
+}
+
+export function hasOrphanToolUse(messages: readonly CompactableMessage[]): boolean {
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i]!;
+    if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+      const resultIds = new Set<string>();
+      let j = i + 1;
+      while (j < messages.length && messages[j]!.role === 'tool') {
+        const tid = messages[j]!.toolCallId;
+        if (tid) resultIds.add(tid);
+        j += 1;
+      }
+      for (const tc of m.toolCalls) {
+        if (!resultIds.has(tc.id)) return true;
+      }
     }
   }
   return false;
@@ -491,10 +863,16 @@ export function compactSmallWindow(
 }
 
 function clipHeadTail(text: string, maxChars: number): string {
+  if (maxChars <= 0) return '';
   if (text.length <= maxChars) return text;
-  const head = Math.ceil(maxChars / 2);
-  const tail = Math.max(0, maxChars - head - 18);
-  return `${text.slice(0, head)}\n...[clipped]...\n${text.slice(text.length - tail)}`;
+  const marker = '\n...[clipped]...\n';
+  if (maxChars <= marker.length + 2) {
+    return text.slice(0, maxChars);
+  }
+  const avail = maxChars - marker.length;
+  const head = Math.ceil(avail / 2);
+  const tail = avail - head;
+  return `${text.slice(0, head)}${marker}${tail > 0 ? text.slice(text.length - tail) : ''}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -740,11 +1118,15 @@ export async function scoreCompactionQuality(input: {
   const maxAllowedMessages = input.tokensAfter < input.tokensBefore
     ? input.sourceMessages.length + 1
     : input.sourceMessages.length;
+  const hasSourceNonSystem = input.sourceMessages.some((m) => m.role !== 'system');
+  const hasCompactedNonSystem = input.compactedMessages.some((m) => m.role !== 'system');
   const structuralOk =
     input.compactedMessages.length >= 1
+    && (!hasSourceNonSystem || hasCompactedNonSystem)
     && input.compactedMessages.length <= maxAllowedMessages
     && input.tokensAfter > 0
-    && !hasOrphanToolResult(input.compactedMessages);
+    && !hasOrphanToolResult(input.compactedMessages)
+    && !hasOrphanToolUse(input.compactedMessages);
 
   if (!structuralOk) {
     return {
@@ -839,7 +1221,7 @@ export function extractCumulativeTrackedFiles(
   const read = new Set<string>(seedRead);
   const failedCallIds = new Set<string>();
   for (const m of messages) {
-    if (m.role === 'tool' && m.toolCallId && FAILED_TOOL_RESULT_RE.test(m.content)) {
+    if (m.role === 'tool' && m.toolCallId && (m.isError === true || FAILED_TOOL_RESULT_RE.test(m.content))) {
       failedCallIds.add(m.toolCallId);
     }
   }
@@ -890,6 +1272,58 @@ export function extractCumulativeTrackedFiles(
   return { modified: [...modified], read: [...read] };
 }
 
+const COMPACTION_BRIDGE_RESERVE_TOKENS = 24;
+
+function assembleSummaryAndTail(
+  summaryMsgs: readonly CompactableMessage[],
+  tail: readonly CompactableMessage[],
+): CompactableMessage[] {
+  const lastSummaryRole = summaryMsgs[summaryMsgs.length - 1]?.role;
+  const needsBridge = lastSummaryRole === 'user' && tail[0]?.role === 'user';
+  return [
+    ...summaryMsgs,
+    ...(needsBridge ? [{ role: 'assistant' as const, content: 'Compacted context received. Resuming from current state.' }] : []),
+    ...tail,
+  ];
+}
+
+/**
+ * Fit `summaryText` into `bodyBudget` WITHOUT dropping any unsummarized `tail` messages,
+ * preserving `COMPACTION_HANDOFF_HEADER` and both head & tail sections of the summary.
+ */
+function fitSummaryTextToTokenBudget(
+  summaryText: string,
+  tail: readonly CompactableMessage[],
+  bodyBudget: number,
+): string {
+  const fits = (candidate: string): boolean =>
+    estimateConversationTokens(assembleSummaryAndTail([{ role: 'user', content: candidate }], tail)) <= bodyBudget;
+  if (fits(summaryText)) return summaryText;
+  const header = COMPACTION_HANDOFF_HEADER;
+  const hasHeader = summaryText.startsWith(header);
+  const body = hasHeader ? summaryText.slice(header.length).trimStart() : summaryText;
+  if (!body) return summaryText;
+  const makeCandidate = (maxBodyChars: number): string => {
+    if (maxBodyChars <= 0) return hasHeader ? header : clipHeadTail(summaryText, 64);
+    const clipped = clipHeadTail(body, maxBodyChars);
+    return hasHeader ? `${header}\n\n${clipped}` : clipped;
+  };
+  let lo = 0;
+  let hi = body.length;
+  let best = makeCandidate(0);
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = makeCandidate(mid);
+    if (fits(candidate)) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
 function partitionForCompaction(
   nonSystem: readonly CompactableMessage[],
   contextWindow: number,
@@ -900,7 +1334,9 @@ function partitionForCompaction(
     return { older, tail };
   }
   const minSummaryReserve = Math.min(1_024, Math.max(256, Math.floor(bodyBudget * 0.25)));
-  const maxTailBudget = Math.max(0, bodyBudget - minSummaryReserve);
+  // Reserve both the minimum summary budget AND any assistant bridge turn so `tail` never
+  // has to be silently dropped after summarization.
+  const maxTailBudget = Math.max(0, bodyBudget - minSummaryReserve - COMPACTION_BRIDGE_RESERVE_TOKENS);
   if (tail.length > 0 && estimateConversationTokens(tail) > maxTailBudget) {
     const tailUnits = groupAtomicUnits(tail);
     const lastUnit = tailUnits[tailUnits.length - 1];
@@ -911,6 +1347,13 @@ function partitionForCompaction(
     } else {
       const movedToOlder: CompactableMessage[] = [];
       while (tailUnits.length > 0 && estimateConversationTokens(tailUnits.flat()) > maxTailBudget) {
+        movedToOlder.push(...tailUnits.shift()!);
+        while (tailUnits.length > 0 && tailUnits[0]?.[0]?.role === 'tool') {
+          movedToOlder.push(...tailUnits.shift()!);
+        }
+      }
+      // Keep the retained tail starting on a user turn when one exists so assistant replies are never stranded.
+      while (tailUnits.length > 1 && tailUnits[0]?.[0]?.role !== 'user' && tailUnits.some((u) => u[0]?.role === 'user')) {
         movedToOlder.push(...tailUnits.shift()!);
         while (tailUnits.length > 0 && tailUnits[0]?.[0]?.role === 'tool') {
           movedToOlder.push(...tailUnits.shift()!);
@@ -980,9 +1423,39 @@ export async function compactStructured(
   }
 
   const budgets = compactionConfigForWindow(options.contextWindow);
-  const olderCharsTotal = older.reduce((sum, m) => sum + m.content.length, 0);
-  const bodyBudgetCharsCap = Math.max(400, bodyBudget * 3);
-  const summaryBudgetCapChars = Math.min(Math.floor(olderCharsTotal * 0.45), bodyBudgetCharsCap);
+  const olderStructuredChars = older.reduce((sum, m) => {
+    let c = m.content.length;
+    if (m.toolCalls) {
+      for (const tc of m.toolCalls) {
+        c += tc.name.length + tc.arguments.length + 16;
+      }
+    }
+    if (m.images) {
+      c += m.images.length * 4_000;
+    }
+    if (m.attachments) {
+      for (const rawAtt of m.attachments) {
+        if (typeof rawAtt === 'object' && rawAtt !== null) {
+          const att = rawAtt as { dataBase64?: unknown; name?: unknown; path?: unknown };
+          if (typeof att.dataBase64 === 'string' && att.dataBase64.length > 0) {
+            c += Math.min(8_000, Math.max(1_600, Math.ceil(att.dataBase64.length / 4)));
+          } else {
+            const nameLen = typeof att.name === 'string' ? att.name.length : 0;
+            const pathLen = typeof att.path === 'string' ? att.path.length : 0;
+            c += nameLen + pathLen + 32;
+          }
+        } else {
+          c += 64;
+        }
+      }
+    }
+    return sum + c;
+  }, 0);
+  const tailTokens = estimateConversationTokens(tail);
+  const bridgeReserve = tail[0]?.role === 'user' ? COMPACTION_BRIDGE_RESERVE_TOKENS : 0;
+  const availableSummaryTokens = Math.max(128, bodyBudget - tailTokens - bridgeReserve);
+  const bodyBudgetCharsCap = Math.max(400, Math.min(bodyBudget * 3, availableSummaryTokens * 3));
+  const summaryBudgetCapChars = Math.min(Math.floor(olderStructuredChars * 0.45), bodyBudgetCharsCap);
   const sections: string[] = [COMPACTION_HANDOFF_HEADER];
   const included: string[] = ['handoff-header'];
 
@@ -1155,9 +1628,12 @@ export async function compactStructured(
     included.push('session-lineage');
   }
 
-  const summary = sections.join('\n\n');
+  const rawSummary = sections.join('\n\n');
+  // Fit the structured summary into the budget remaining after `tail` so unsummarized recent
+  // `tail` messages are NEVER silently dropped.
+  const summary = fitSummaryTextToTokenBudget(rawSummary, tail, bodyBudget);
   const summaryMsgs: CompactableMessage[] = [{ role: 'user', content: summary }];
-  const combinedNonSystem = trimKeptTailToBudget(summaryMsgs, tail, bodyBudget);
+  const combinedNonSystem = assembleSummaryAndTail(summaryMsgs, tail);
 
   return {
     messages: [...system, ...combinedNonSystem],
@@ -1239,7 +1715,10 @@ export async function distillConversation(
       throw new DistillerUnavailableError('Distiller output missed mandatory sections');
     }
 
-    const bodyBudgetCharsCap = Math.max(400, bodyBudget * 3);
+    const tailTokens = estimateConversationTokens(tail);
+    const bridgeReserve = tail[0]?.role === 'user' ? COMPACTION_BRIDGE_RESERVE_TOKENS : 0;
+    const availableSummaryTokens = Math.max(128, bodyBudget - tailTokens - bridgeReserve);
+    const bodyBudgetCharsCap = Math.max(400, Math.min(bodyBudget * 3, availableSummaryTokens * 3));
     const parts = [COMPACTION_HANDOFF_HEADER];
     const sectionsIncluded = ['handoff-header', 'distiller'];
     const reinjectedSection = formatBoundedReinjectedSection(options.reinjectedInstructions, bodyBudgetCharsCap);
@@ -1259,7 +1738,10 @@ export async function distillConversation(
     }
     const summary = parts.join('\n\n');
     const summaryMsgs: CompactableMessage[] = [{ role: 'user', content: summary }];
-    const combinedNonSystem = trimKeptTailToBudget(summaryMsgs, tail, bodyBudget);
+    // Never silently delete unsummarized `tail` messages to make an oversized distiller output fit:
+    // if `summary + tail` exceeds `bodyBudget`, reject this distiller output and fall back to
+    // `compactStructured`, which bounds its summary against `bodyBudget - tailTokens`.
+    const combinedNonSystem = assembleSummaryAndTail(summaryMsgs, tail);
     const candidateMsgs = [...system, ...combinedNonSystem];
     const tokensBefore = estimateConversationTokens(messages);
     const tokensAfter = estimateConversationTokens(candidateMsgs);
@@ -1362,10 +1844,10 @@ export class CompactionSnapshotStore {
     this.memory.set(snapshot.snapshotId, snapshot);
 
     if (this.snapshotDir) {
-      mkdirSync(this.snapshotDir, { recursive: true, mode: 0o700 });
       const targetPath = join(this.snapshotDir, `${snapshot.snapshotId}.json`);
       const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`;
       try {
+        mkdirSync(this.snapshotDir, { recursive: true, mode: 0o700 });
         writeFileSync(tmpPath, JSON.stringify(snapshot, null, 2), { encoding: 'utf8', mode: 0o600 });
         renameSync(tmpPath, targetPath);
       } catch {
@@ -1459,6 +1941,11 @@ export class CompactionManager {
   private _runChain: Promise<unknown> = Promise.resolve();
   private readonly _lifetime = new AbortController();
   private readonly thresholdFraction: number;
+  private readonly _contextEdits: ContextEditEntry[] = [];
+  private _eventSeq = 0;
+  private _cachedUsage: { readonly inputTokens: number; readonly seq: number; readonly messageCount?: number | undefined } | null = null;
+  private _lastMutationSeq = 0;
+  private _lastInvalidationReason: 'context_edit' | 'compaction' | 'rollback' | undefined;
 
   constructor(private readonly options: CompactionManagerOptions) {
     this.thresholdFraction = options.thresholdFraction ?? 0.75;
@@ -1482,6 +1969,122 @@ export class CompactionManager {
       : this.options.contextWindow;
   }
 
+  /** Monotonic sequence counter of the last context mutation (`context_edit`, `compaction`, `rollback`). */
+  getMutationSeq(): number {
+    return this._lastMutationSeq;
+  }
+
+  /** Record a provider-reported input token count for the current transcript view. */
+  recordReportedUsage(inputTokens: number, messageCount?: number, expectedMutationSeq?: number): void {
+    if (!Number.isFinite(inputTokens) || inputTokens <= 0) return;
+    if (expectedMutationSeq !== undefined && this._lastMutationSeq !== expectedMutationSeq) {
+      // Context was mutated (edit/compaction/rollback) while this provider request was in flight;
+      // do not reinstate stale pre-mutation token counts as authoritative.
+      return;
+    }
+    this._eventSeq += 1;
+    this._cachedUsage = {
+      inputTokens,
+      seq: this._eventSeq,
+      ...(messageCount !== undefined ? { messageCount } : {}),
+    };
+    this._lastInvalidationReason = undefined;
+  }
+
+  /**
+   * Append a non-destructive `context_edit` marker and invalidate any prior cached
+   * provider token usage so subsequent token checks fall back to recomputed estimates.
+   */
+  recordContextEdit(input: ContextEditInput): ContextEditEntry {
+    this._eventSeq += 1;
+    const entry = createContextEdit({ ...input, sequence: this._eventSeq });
+    this._contextEdits.push(entry);
+    this._lastMutationSeq = this._eventSeq;
+    this._lastInvalidationReason = 'context_edit';
+    return entry;
+  }
+
+  getContextEdits(): readonly ContextEditEntry[] {
+    return [...this._contextEdits];
+  }
+
+  clearContextEdits(): void {
+    if (this._contextEdits.length === 0) return;
+    this._contextEdits.length = 0;
+    this.invalidateCachedUsage('context_edit');
+  }
+
+  /**
+   * Restore a previously captured set of `context_edit` markers (e.g. on folded-compaction turn rollback),
+   * preserving any concurrently added edits that were not part of the snapshot.
+   */
+  restoreContextEdits(edits: readonly ContextEditEntry[]): void {
+    if (edits.length === 0) return;
+    const existing = [...this._contextEdits];
+    const restoredIds = new Set(edits.map((e) => e.editId));
+    const merged: ContextEditEntry[] = [...edits];
+    for (const entry of existing) {
+      if (!restoredIds.has(entry.editId)) {
+        merged.push(entry);
+      }
+    }
+    this._contextEdits.length = 0;
+    this._contextEdits.push(...merged);
+    this.invalidateCachedUsage('context_edit');
+  }
+
+  /** Project stored messages through active append-only `context_edit` markers without mutating `messages`. */
+  projectMessages<T extends CompactableMessage>(messages: readonly T[]): T[] {
+    return applyContextEdits(messages, this._contextEdits);
+  }
+
+  /** Explicitly invalidate any cached provider token usage after a context mutation. */
+  invalidateCachedUsage(reason: 'context_edit' | 'compaction' | 'rollback'): void {
+    this._eventSeq += 1;
+    this._lastMutationSeq = this._eventSeq;
+    this._lastInvalidationReason = reason;
+  }
+
+  /** True iff a reported usage count is cached and no context_edit/compaction/rollback occurred after it. */
+  hasValidCachedUsage(): boolean {
+    return this._cachedUsage !== null && this._cachedUsage.seq > this._lastMutationSeq;
+  }
+
+  /**
+   * Return the authoritative effective token count for `messages`: uses cached provider-reported
+   * usage only if no `context_edit`, `compaction`, or `rollback` occurred after the usage report,
+   * otherwise cleanly falls back to recomputed token estimates over the projected view.
+   */
+  getEffectiveTokens(
+    messages: readonly CompactableMessage[],
+    options?: { readonly applyEdits?: boolean | undefined },
+  ): EffectiveTokenCountResult {
+    const projected = options?.applyEdits === false || this._contextEdits.length === 0
+      ? messages
+      : applyContextEdits(messages, this._contextEdits);
+
+    if (this._cachedUsage !== null && this._cachedUsage.seq > this._lastMutationSeq) {
+      const recordedCount = this._cachedUsage.messageCount;
+      if (recordedCount === undefined || projected.length === recordedCount) {
+        return { tokens: this._cachedUsage.inputTokens, source: 'reported' };
+      }
+      if (projected.length > recordedCount) {
+        const deltaTokens = estimateConversationTokens(projected.slice(recordedCount));
+        return { tokens: this._cachedUsage.inputTokens + deltaTokens, source: 'reported' };
+      }
+      // Transcript shrank relative to the usage report -> invalidate and recompute
+      this.invalidateCachedUsage('rollback');
+    }
+
+    return {
+      tokens: estimateConversationTokens(projected),
+      source: 'estimated',
+      ...(this._cachedUsage !== null && this._lastInvalidationReason
+        ? { invalidatedBy: this._lastInvalidationReason }
+        : {}),
+    };
+  }
+
   private transition(next: CompactionLifecycleState): void {
     const allowed = COMPACTION_LIFECYCLE_TRANSITIONS[this._state];
     if (!allowed.includes(next)) {
@@ -1503,6 +2106,9 @@ export class CompactionManager {
     this._disposed = true;
     this._lastCommit = null;
     this._state = 'idle';
+    this._contextEdits.length = 0;
+    this._cachedUsage = null;
+    this._lastInvalidationReason = undefined;
     this._lifetime.abort();
   }
 
@@ -1527,7 +2133,12 @@ export class CompactionManager {
     const execute = async (): Promise<CompactionRunOutcome> => {
       if (this._disposed) throw new Error('CompactionManager is disposed');
       const contextWindow = this.getContextWindow();
-      const tokensBefore = estimateConversationTokens(input.messages);
+      const snapshotEdits = [...this._contextEdits];
+      const appliedEdits = new Set(snapshotEdits);
+      const workingMessages = snapshotEdits.length > 0
+        ? applyContextEdits(input.messages, snapshotEdits)
+        : input.messages;
+      const tokensBefore = estimateConversationTokens(workingMessages);
       const threshold = Math.floor(contextWindow * this.thresholdFraction);
 
       this.transition('checking_threshold');
@@ -1558,11 +2169,11 @@ export class CompactionManager {
         let usedDistiller = false;
 
         if (input.strategy === 'microcompact') {
-          const res = compactSmallWindow(input.messages);
+          const res = compactSmallWindow(workingMessages);
           compactedMsgs = res.messages;
           summary = res.summary;
         } else if (input.strategy === 'collapse') {
-          const res = await compactStructured(input.messages, {
+          const res = await compactStructured(workingMessages, {
             contextWindow: Math.max(4_096, Math.floor(contextWindow * 0.6)),
             reinjectedInstructions: input.reinjectedInstructions,
             trackedModifiedFiles: input.trackedModifiedFiles,
@@ -1574,11 +2185,28 @@ export class CompactionManager {
           compactedMsgs = res.messages;
           summary = res.summary;
         } else if (input.strategy === 'reactive') {
-          const reactiveTargetWindow = Math.max(2_048, Math.floor(contextWindow * 0.5));
+          const workingSys = workingMessages.filter((m) => m.role === 'system');
+          const workingSysTokens = estimateConversationTokens(workingSys);
+          const halfWindow = Math.floor(contextWindow * 0.5);
+          // Target 50% of contextWindow when immutable system prompts fit below 50%.
+          // When systemTokens >= 50% of contextWindow, target an achievable budget above
+          // workingSysTokens (half of remaining non-system headroom, bounded to at least 1,024
+          // when room permits and 512 otherwise) so valid structured summaries are NOT
+          // unconditionally discarded and retained messages are NOT crushed to 64 chars.
+          let reactiveTargetWindow: number;
+          if (workingSysTokens < halfWindow) {
+            reactiveTargetWindow = Math.max(2_048, halfWindow);
+          } else {
+            const remainingNonSys = Math.max(0, contextWindow - workingSysTokens);
+            const bodyTarget = remainingNonSys >= 1_024
+              ? Math.min(remainingNonSys, Math.max(1_024, Math.floor(remainingNonSys * 0.5)))
+              : Math.max(512, remainingNonSys);
+            reactiveTargetWindow = workingSysTokens + bodyTarget;
+          }
           let structuredMsgs: CompactableMessage[] | null = null;
           let structuredSummary: string | null = null;
           try {
-            const res = await compactStructured(input.messages, {
+            const res = await compactStructured(workingMessages, {
               contextWindow: reactiveTargetWindow,
               reinjectedInstructions: input.reinjectedInstructions,
               trackedModifiedFiles: input.trackedModifiedFiles,
@@ -1593,22 +2221,35 @@ export class CompactionManager {
             if (!(err instanceof NothingToCompactError)) throw err;
           }
           const structuredTokens = structuredMsgs ? estimateConversationTokens(structuredMsgs) : Infinity;
-          if (
+          const hasWorkingNonSystem = workingMessages.some((m) => m.role !== 'system');
+          const structuredValid = Boolean(
             structuredMsgs
             && structuredSummary !== null
             && structuredTokens < tokensBefore
             && structuredTokens <= reactiveTargetWindow
-          ) {
+            && structuredMsgs.length >= 1
+            && structuredTokens > 0
+            && (!hasWorkingNonSystem || structuredMsgs.some((m) => m.role !== 'system'))
+            && !hasOrphanToolResult(structuredMsgs)
+            && !hasOrphanToolUse(structuredMsgs),
+          );
+          if (structuredValid && structuredMsgs && structuredSummary !== null) {
             compactedMsgs = structuredMsgs;
             summary = structuredSummary;
           } else {
             // Emergency recovery when structured compaction has no older turns to fold (e.g. 1 oversized turn)
             // or failed to shrink tokens. Preserve atomic assistant+tool units so orphan tool results are never emitted.
-            const sys = input.messages.filter((m) => m.role === 'system');
-            const nonSys = input.messages.filter((m) => m.role !== 'system');
+            const sys = workingSys;
+            const nonSys = workingMessages.filter((m) => m.role !== 'system');
             const units = groupAtomicUnits(nonSys).filter((u) => u[0]?.role !== 'tool');
             let tailUnits = units.slice(-2);
-            if (tailUnits.length > 0 && tailUnits[0]?.[0]?.role !== 'user') {
+            if (tailUnits.length === 0) {
+              const lastNonSys = nonSys[nonSys.length - 1];
+              const anchorContent = lastNonSys?.content?.trim()
+                ? `${COMPACTION_HANDOFF_HEADER}\n\n${clipHeadTail(lastNonSys.content.trim(), 512)}`
+                : `${COMPACTION_HANDOFF_HEADER}\n\n[Recovered after emergency context truncation]`;
+              tailUnits = [[{ role: 'user', content: anchorContent }]];
+            } else if (tailUnits[0]?.[0]?.role !== 'user') {
               if (units.length >= 3 && units[units.length - 3]?.[0]?.role === 'user') {
                 tailUnits = units.slice(-3);
               } else {
@@ -1620,7 +2261,8 @@ export class CompactionManager {
               }
             }
             const retainedNonSys = tailUnits.flat();
-            const targetChars = Math.max(1_024, Math.floor(reactiveTargetWindow * 2));
+            const reactiveBodyTarget = Math.max(512, reactiveTargetWindow - workingSysTokens);
+            const targetChars = Math.max(1_024, Math.floor(reactiveBodyTarget * 2));
             let perMsgBudget = Math.max(256, Math.floor(targetChars / Math.max(1, retainedNonSys.length)));
             const clipRetained = (budget: number): CompactableMessage[] =>
               retainedNonSys.map((m) => ({
@@ -1663,10 +2305,20 @@ export class CompactionManager {
               });
             }
             compactedMsgs = [...sys, ...trimmedNonSys];
+            if (hasOrphanToolResult(compactedMsgs) || hasOrphanToolUse(compactedMsgs)) {
+              // Strip any broken tool pairings in emergency recovery while keeping surviving text
+              compactedMsgs = repairTranscriptToolPairings(compactedMsgs);
+              if (compactedMsgs.filter((m) => m.role !== 'system').length === 0) {
+                compactedMsgs = [
+                  ...sys,
+                  { role: 'user', content: `${COMPACTION_HANDOFF_HEADER}\n\n[Recovered after emergency context truncation]` },
+                ];
+              }
+            }
             summary = `${COMPACTION_HANDOFF_HEADER}\n\n[Reactive emergency truncation applied due to context window limit]`;
           }
         } else if (input.preferDistiller && input.callDistiller) {
-          const res = await distillConversation(input.messages, {
+          const res = await distillConversation(workingMessages, {
             contextWindow,
             reinjectedInstructions: input.reinjectedInstructions,
             trackedModifiedFiles: input.trackedModifiedFiles,
@@ -1680,7 +2332,7 @@ export class CompactionManager {
           summary = res.summary;
           usedDistiller = res.usedDistiller;
         } else {
-          const res = await compactStructured(input.messages, {
+          const res = await compactStructured(workingMessages, {
             contextWindow,
             reinjectedInstructions: input.reinjectedInstructions,
             trackedModifiedFiles: input.trackedModifiedFiles,
@@ -1699,8 +2351,21 @@ export class CompactionManager {
           throw new NothingToCompactError(`Compaction did not reduce token estimate (${tokensBefore} -> ${tokensAfter})`);
         }
 
+        const hasSourceNonSystem = workingMessages.some((m) => m.role !== 'system');
+        const isStructurallyValid = (msgs: readonly CompactableMessage[], toksAfter: number): boolean => {
+          if (msgs.length < 1 || toksAfter <= 0) return false;
+          if (hasSourceNonSystem && !msgs.some((m) => m.role !== 'system')) return false;
+          if (hasOrphanToolResult(msgs) || hasOrphanToolUse(msgs)) return false;
+          return true;
+        };
+
+        // Hard structural validity applies unconditionally to ALL strategies (including reactive).
+        if (!isStructurallyValid(compactedMsgs, tokensAfter)) {
+          throw new NothingToCompactError('Compaction produced a structurally invalid transcript');
+        }
+
         let quality = await scoreCompactionQuality({
-          sourceMessages: input.messages,
+          sourceMessages: workingMessages,
           compactedMessages: compactedMsgs,
           tokensBefore,
           tokensAfter,
@@ -1711,7 +2376,7 @@ export class CompactionManager {
 
         // If distilled summary failed quality floor (non-reactive), fall back to structured compaction and re-score
         if (quality.isLowQuality && input.strategy !== 'reactive' && usedDistiller) {
-          const fallback = await compactStructured(input.messages, {
+          const fallback = await compactStructured(workingMessages, {
             contextWindow,
             reinjectedInstructions: input.reinjectedInstructions,
             trackedModifiedFiles: input.trackedModifiedFiles,
@@ -1722,9 +2387,9 @@ export class CompactionManager {
           });
           assertStillActive();
           const fallbackTokensAfter = estimateConversationTokens(fallback.messages);
-          if (fallbackTokensAfter < tokensBefore) {
+          if (fallbackTokensAfter < tokensBefore && isStructurallyValid(fallback.messages, fallbackTokensAfter)) {
             const fallbackQuality = await scoreCompactionQuality({
-              sourceMessages: input.messages,
+              sourceMessages: workingMessages,
               compactedMessages: fallback.messages,
               tokensBefore,
               tokensAfter: fallbackTokensAfter,
@@ -1740,7 +2405,12 @@ export class CompactionManager {
           }
         }
 
-        // Reactive recovery must proceed even under heavy compression pressure; non-reactive guards quality floor
+        // Re-verify hard structural validity unconditionally before beforeCommit
+        if (!isStructurallyValid(compactedMsgs, tokensAfter)) {
+          throw new NothingToCompactError('Compaction produced a structurally invalid transcript');
+        }
+
+        // Reactive recovery must proceed even under heavy compression pressure; non-reactive guards semantic quality floor
         if (quality.isLowQuality && input.strategy !== 'reactive') {
           throw new CompactionQualityError(quality.score);
         }
@@ -1750,21 +2420,27 @@ export class CompactionManager {
           await input.beforeCommit(compactedMsgs);
           assertStillActive();
         }
-        const snapshot = this.options.snapshotStore?.save({
-          sessionId: this.options.sessionId,
-          timestamp: Date.now(),
-          trigger: input.trigger === 'manual' ? 'manual' : 'auto',
-          strategy: input.strategy,
-          messagesBefore: input.messages.length,
-          messagesAfter: compactedMsgs.length,
-          tokensBeforeEstimate: tokensBefore,
-          tokensAfterEstimate: tokensAfter,
-          before: input.messages,
-          lineage: {
-            originalTask: input.messages.find((m) => m.role === 'user')?.content.slice(0, 200) ?? null,
-            entries: this._lastCommit?.lineage ?? [],
-          },
-        });
+        let snapshot: CompactionSnapshot | undefined;
+        try {
+          snapshot = this.options.snapshotStore?.save({
+            sessionId: this.options.sessionId,
+            timestamp: Date.now(),
+            trigger: input.trigger === 'manual' ? 'manual' : 'auto',
+            strategy: input.strategy,
+            messagesBefore: input.messages.length,
+            messagesAfter: compactedMsgs.length,
+            tokensBeforeEstimate: tokensBefore,
+            tokensAfterEstimate: tokensAfter,
+            before: input.messages,
+            lineage: {
+              originalTask: input.messages.find((m) => m.role === 'user')?.content.slice(0, 200) ?? null,
+              entries: this._lastCommit?.lineage ?? [],
+            },
+          });
+        } catch {
+          // Snapshot persistence is best-effort; never abort commit after beforeCommit has already streamed output
+          snapshot = undefined;
+        }
 
         assertStillActive();
         this.transition('boundary_commit');
@@ -1782,7 +2458,35 @@ export class CompactionManager {
         if (valid.valid) {
           this._lastCommit = candidateCommit;
           commit = candidateCommit;
+          // Remove every edit folded into this compaction run AND any concurrently added
+          // positional (`targetIndex`) edit whose indices were invalidated by transcript
+          // replacement. Only preserve concurrently added message-ID-targeted edits whose
+          // target message ID still exists in `compactedMsgs`.
+          if (this._contextEdits.length > 0) {
+            const survivingIds = new Set<string>();
+            for (const m of compactedMsgs) {
+              if (m.role === 'system') continue;
+              if (m.id) survivingIds.add(m.id);
+              if (m.turnMessageId) survivingIds.add(m.turnMessageId);
+            }
+            let writeIdx = 0;
+            for (let i = 0; i < this._contextEdits.length; i += 1) {
+              const entry = this._contextEdits[i]!;
+              if (
+                !appliedEdits.has(entry)
+                && entry.targetMessageId !== undefined
+                && survivingIds.has(entry.targetMessageId)
+              ) {
+                this._contextEdits[writeIdx] = entry;
+                writeIdx += 1;
+              }
+            }
+            this._contextEdits.length = writeIdx;
+          }
+          this.invalidateCachedUsage('compaction');
           this.emit({ type: 'COMPACTION_BOUNDARY_COMMIT', sessionId: this.options.sessionId, commit });
+        } else {
+          this.invalidateCachedUsage('compaction');
         }
 
         this.transition('done');

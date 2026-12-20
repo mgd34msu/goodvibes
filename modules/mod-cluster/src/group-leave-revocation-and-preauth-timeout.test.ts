@@ -8,6 +8,7 @@ import {
   FakeClusterClock,
   generateNodeKeyBundle,
   MAX_INBOUND_SOCKETS,
+  MAX_UNAUTHENTICATED_INBOUND_PER_IP,
   WsMeshTransport,
 } from './index.ts';
 
@@ -498,17 +499,24 @@ describe('mod-cluster regression suite', () => {
       if (!admitB.ok) throw new Error(admitB.reason);
       expect(nodeB.joinFromAdmissionBundle({ nodeKeys: keysB, bundle: admitB.bundle }).ok).toBe(true);
 
-      // 1. Fill ALL MAX_INBOUND_SOCKETS (64) slots with silent unauthenticated connections
+      // 1. Browser Origin header MUST be rejected (403 Forbidden) before WebSocket upgrade
+      const originResp = await fetch(infoA.url.replace(/^ws:/, 'http:'), {
+        headers: { origin: 'https://evil.example' },
+      });
+      expect(originResp.status).toBe(403);
+
+      // Fill per-IP unauthenticated cap (strictly below MAX_INBOUND_SOCKETS) with silent connections
+      expect(MAX_UNAUTHENTICATED_INBOUND_PER_IP).toBeLessThan(MAX_INBOUND_SOCKETS);
       const closePromises: Array<Promise<{ readonly code: number; readonly reason: string }>> = [];
-      for (let i = 0; i < MAX_INBOUND_SOCKETS; i += 1) {
+      for (let i = 0; i < MAX_UNAUTHENTICATED_INBOUND_PER_IP; i += 1) {
         const ws = new WebSocket(`${infoA.url}?peerId=silent_${i}`);
         silentSockets.push(ws);
         closePromises.push(waitForSocketClose(ws));
       }
       await Promise.all(silentSockets.map((ws) => waitForSocketOpen(ws)));
-      expect(meshA.inboundConnectionCount()).toBe(MAX_INBOUND_SOCKETS);
+      expect(meshA.inboundConnectionCount()).toBe(MAX_UNAUTHENTICATED_INBOUND_PER_IP);
 
-      // Before preAuthTimeoutMs elapses, a 65th connection is refused (503 Too Many Connections)
+      // Before preAuthTimeoutMs elapses, an excess unauthenticated connection from the same IP is refused (429)
       overflowWs = new WebSocket(`${infoA.url}?peerId=overflow`);
       await expect(waitForSocketOpen(overflowWs)).rejects.toThrow();
 

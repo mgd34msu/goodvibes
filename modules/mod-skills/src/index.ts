@@ -1,11 +1,23 @@
 import type { Database } from 'bun:sqlite';
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { classifyCredentialScope } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
-import { assertWithinWorkspace } from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir, assertWithinWorkspace, compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
 
 export class SkillNotRewritableError extends Error {
   constructor(message: string) {
@@ -49,6 +61,824 @@ export interface SkillBundleRecord {
 }
 
 const MAX_SKILL_BYTES = 512 * 1024;
+export const DEFAULT_SKILL_READ_MAX_BYTES = 32 * 1024;
+export const MAX_SKILL_READ_CAP_BYTES = 128 * 1024;
+
+const MAX_TRIGGER_PROMPT_CHARS = 16 * 1024;
+const MAX_TRIGGERS_PER_SKILL = 32;
+const DEFAULT_MAX_TRIGGER_MATCHES = 16;
+const DEFAULT_INDEX_MAX_CHARS = 4_096;
+const DEFAULT_INDEX_MAX_DESCRIPTION_CHARS = 160;
+const DEFAULT_INDEX_MAX_TRIGGER_HINTS = 5;
+const SAFE_REGEX_CACHE_LIMIT = 512;
+
+const IGNORED_FLAT_MARKDOWN_FILES = new Set([
+  'readme.md',
+  'agents.md',
+  'claude.md',
+  'contributing.md',
+  'changelog.md',
+  'code_of_conduct.md',
+  'security.md',
+  'license.md',
+]);
+
+export interface DiscoverRootsOptions {
+  readonly projectRoot?: string | undefined;
+  readonly projectRoots?: readonly string[] | undefined;
+  readonly dataDir?: string | undefined;
+  readonly extraRoots?: readonly string[] | undefined;
+}
+
+export interface SkillDiscoveryRoot {
+  readonly dir: string;
+  readonly tier: 'workspace' | 'user' | 'builtin';
+  readonly projectRoot?: string | undefined;
+}
+
+export interface MatchTriggeredSkillsOptions {
+  readonly maxMatches?: number | undefined;
+  readonly includeUnapproved?: boolean | undefined;
+}
+
+export interface TriggeredSkillMatch {
+  readonly skill: DiscoveredSkill;
+  readonly matchedTriggers: readonly string[];
+}
+
+export interface BuildAvailableSkillsIndexOptions {
+  readonly maxChars?: number | undefined;
+  readonly maxDescriptionChars?: number | undefined;
+  readonly maxTriggerHints?: number | undefined;
+}
+
+export interface SkillIndexSnapshot {
+  readonly ids: readonly string[];
+  readonly count: number;
+  readonly renderedIndex: string;
+}
+
+export interface SkillsIndexDelta {
+  readonly added: readonly DiscoveredSkill[];
+  readonly removed: readonly DiscoveredSkill[];
+  readonly updated: readonly DiscoveredSkill[];
+  readonly renderedDelta: string;
+}
+
+export interface TruncatedSkillContent {
+  readonly content: string;
+  readonly truncated: boolean;
+  readonly totalBytes: number;
+  readonly returnedBytes: number;
+  readonly capBytes: number;
+}
+
+export type SkillLedgerAction = 'create' | 'update' | 'delete' | 'discover' | 'pre-rollback' | 'rollback';
+
+export interface SkillLedgerEntry {
+  readonly entryId: string;
+  readonly seq: number;
+  readonly skillId: string;
+  readonly action: SkillLedgerAction;
+  readonly prevSha256: string | null;
+  readonly nextSha256: string | null;
+  readonly sourceTier: DiscoveredSkill['sourceTier'] | null;
+  readonly sourcePath: string | null;
+  readonly actor: string;
+  readonly reason?: string | undefined;
+  readonly rollbackOfEntryId?: string | undefined;
+  readonly createdAt: number;
+}
+
+export interface SkillRollbackResult {
+  readonly rolledBackEntryId: string;
+  readonly preRollbackEntry: SkillLedgerEntry;
+  readonly rollbackEntry: SkillLedgerEntry;
+  readonly skill: DiscoveredSkill | null;
+  readonly restoredSha256: string | null;
+}
+
+/**
+ * Resolve standard skill discovery roots in precedence order (first root wins):
+ * 1. `<projectRoot>/.goodvibes/skills` and `<projectRoot>/.agents/skills` (workspace) for every configured project root
+ * 2. `<dataDir>/skills` (user)
+ * 3. Explicit `extraRoots` (user)
+ */
+export function discoverRoots(opts: DiscoverRootsOptions = {}): SkillDiscoveryRoot[] {
+  const candidates: SkillDiscoveryRoot[] = [];
+  const seen = new Set<string>();
+  const push = (
+    rawDir: string | undefined,
+    tier: SkillDiscoveryRoot['tier'],
+    projectRoot?: string | undefined,
+  ): void => {
+    const trimmed = rawDir?.trim();
+    if (!trimmed) return;
+    const resolved = resolve(trimmed);
+    if (seen.has(resolved)) return;
+    seen.add(resolved);
+    candidates.push({ dir: resolved, tier, ...(projectRoot ? { projectRoot } : {}) });
+  };
+
+  const projectRootList: string[] = [];
+  const seenProjectRoots = new Set<string>();
+  const addProjectRoot = (rawProj: string | undefined): void => {
+    const trimmed = rawProj?.trim();
+    if (!trimmed) return;
+    const resolvedProj = resolve(trimmed);
+    if (seenProjectRoots.has(resolvedProj)) return;
+    seenProjectRoots.add(resolvedProj);
+    projectRootList.push(resolvedProj);
+  };
+  // Explicit primary projectRoot (if provided) always takes first precedence.
+  addProjectRoot(opts.projectRoot);
+  // Sort multi-project roots deterministically by canonical resolved path so project.upsert
+  // (which orders DB rows by updated_at DESC) can never flip colliding skill winners or
+  // demote approved workspace skills back to draft.
+  const sortedProjectRoots = [...(opts.projectRoots ?? [])]
+    .map((r) => r.trim())
+    .filter((r) => r.length > 0)
+    .map((r) => resolve(r))
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const proj of sortedProjectRoots) {
+    addProjectRoot(proj);
+  }
+  for (const proj of projectRootList) {
+    push(join(proj, '.goodvibes', 'skills'), 'workspace', proj);
+    push(join(proj, '.agents', 'skills'), 'workspace', proj);
+  }
+  if (opts.dataDir?.trim()) {
+    push(join(opts.dataDir.trim(), 'skills'), 'user');
+  }
+  for (const extra of opts.extraRoots ?? []) {
+    push(extra, 'user');
+  }
+  return candidates;
+}
+
+function diskTierPrecedence(tier: DiscoveredSkill['sourceTier'] | undefined): number {
+  if (tier === 'workspace') return 3;
+  if (tier === 'user') return 2;
+  if (tier === 'builtin') return 1;
+  return 0;
+}
+
+function stripInlineContentFromSkill(skill: DiscoveredSkill): DiscoveredSkill {
+  if (skill.inlineContent === undefined) return skill;
+  const { inlineContent: _omitted, ...rest } = skill;
+  return rest;
+}
+
+const triggerRegexCache = new Map<string, SafeRegex | null>();
+
+function parseRegexTrigger(trigger: string): { readonly pattern: string; readonly ignoreCase: boolean; readonly multiline: boolean; readonly dotAll: boolean } | null {
+  const slashMatch = /^\/(.+)\/([ims]*)$/.exec(trigger);
+  if (slashMatch) {
+    const flags = slashMatch[2] ?? '';
+    return {
+      pattern: slashMatch[1]!,
+      ignoreCase: flags.includes('i'),
+      multiline: flags.includes('m'),
+      dotAll: flags.includes('s'),
+    };
+  }
+  const prefixMatch = /^(?:regex|re):(.+)$/i.exec(trigger);
+  if (prefixMatch) {
+    const pattern = prefixMatch[1]!.trim();
+    if (!pattern) return null;
+    return { pattern, ignoreCase: true, multiline: false, dotAll: false };
+  }
+  return null;
+}
+
+function getCachedTriggerSafeRegex(
+  pattern: string,
+  opts: { readonly ignoreCase: boolean; readonly multiline: boolean; readonly dotAll: boolean },
+): SafeRegex | null {
+  const cacheKey = `${opts.ignoreCase ? 'i' : ''}${opts.multiline ? 'm' : ''}${opts.dotAll ? 's' : ''}:${pattern}`;
+  if (triggerRegexCache.has(cacheKey)) {
+    return triggerRegexCache.get(cacheKey) ?? null;
+  }
+  let compiled: SafeRegex | null = null;
+  try {
+    compiled = compileSafeRegex(pattern, {
+      ignoreCase: opts.ignoreCase,
+      multiline: opts.multiline,
+      dotAll: opts.dotAll,
+      maxInputChars: MAX_TRIGGER_PROMPT_CHARS,
+      label: 'Skill trigger regex',
+    });
+  } catch {
+    compiled = null;
+  }
+  if (triggerRegexCache.size >= SAFE_REGEX_CACHE_LIMIT) {
+    const oldest = triggerRegexCache.keys().next().value;
+    if (oldest !== undefined) triggerRegexCache.delete(oldest);
+  }
+  triggerRegexCache.set(cacheKey, compiled);
+  return compiled;
+}
+
+/**
+ * Match a user prompt against parsed skill `triggers` using bounded-cost case-insensitive
+ * substring matching and linear-time `SafeRegex` patterns (`/pattern/flags` or `regex:pattern`).
+ * Only matches enabled & approved skills unless `opts.includeUnapproved` is true.
+ */
+export function matchTriggeredSkills(
+  prompt: string,
+  skills: readonly DiscoveredSkill[],
+  opts?: MatchTriggeredSkillsOptions,
+): TriggeredSkillMatch[] {
+  const boundedPrompt = prompt.length > MAX_TRIGGER_PROMPT_CHARS ? prompt.slice(0, MAX_TRIGGER_PROMPT_CHARS) : prompt;
+  if (!boundedPrompt.trim()) return [];
+  const lowerPrompt = boundedPrompt.toLowerCase();
+  const includeUnapproved = opts?.includeUnapproved === true;
+  const maxMatches = Math.max(1, Math.min(Math.floor(opts?.maxMatches ?? DEFAULT_MAX_TRIGGER_MATCHES), 64));
+
+  const matches: TriggeredSkillMatch[] = [];
+  for (const skill of skills) {
+    if (!includeUnapproved && (!skill.enabled || skill.reviewState !== 'approved')) continue;
+    if (skill.triggers.length === 0) continue;
+
+    const matched: string[] = [];
+    const seen = new Set<string>();
+    const limit = Math.min(skill.triggers.length, MAX_TRIGGERS_PER_SKILL);
+    for (let i = 0; i < limit; i += 1) {
+      const rawTrigger = skill.triggers[i]!.trim();
+      if (!rawTrigger || seen.has(rawTrigger)) continue;
+
+      const regexSpec = parseRegexTrigger(rawTrigger);
+      let isHit = false;
+      if (regexSpec) {
+        const re = getCachedTriggerSafeRegex(regexSpec.pattern, regexSpec);
+        isHit = re ? re.test(boundedPrompt) : false;
+      } else {
+        isHit = lowerPrompt.includes(rawTrigger.toLowerCase());
+      }
+      if (isHit) {
+        seen.add(rawTrigger);
+        matched.push(rawTrigger);
+      }
+    }
+    if (matched.length > 0) {
+      matches.push({
+        skill: stripInlineContentFromSkill(skill),
+        matchedTriggers: matched,
+      });
+    }
+  }
+
+  matches.sort((a, b) => (b.matchedTriggers.length - a.matchedTriggers.length) || a.skill.id.localeCompare(b.skill.id));
+  return matches.slice(0, maxMatches);
+}
+
+function sanitizeIndexField(raw: string, maxLen: number): string {
+  let stripped = raw;
+  let prev: string;
+  do {
+    prev = stripped;
+    stripped = stripped.replace(/<\/?(?:available_skills|skills_delta)[^>]*>/gi, '');
+  } while (stripped !== prev);
+  const clean = stripped
+    .replace(/[<>]/g, '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (clean.length <= maxLen) return clean;
+  if (maxLen <= 1) return clean.slice(0, Math.max(0, maxLen));
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function formatSkillIndexLine(skill: DiscoveredSkill, maxDescChars: number, maxTriggers: number): string {
+  const id = sanitizeIndexField(skill.id, 64);
+  const name = sanitizeIndexField(skill.name, 64);
+  const desc = sanitizeIndexField(skill.description, maxDescChars);
+  const label = name.toLowerCase() === id.toLowerCase() ? id : `${id} (${name})`;
+  let line = `- ${label}: ${desc}`;
+  if (maxTriggers > 0 && skill.triggers.length > 0) {
+    const hints = skill.triggers
+      .slice(0, maxTriggers)
+      .map((t) => sanitizeIndexField(t, 40))
+      .filter(Boolean);
+    if (hints.length > 0) {
+      line += ` [triggers: ${hints.join(', ')}]`;
+    }
+  }
+  return line;
+}
+
+/**
+ * Render a concise Tier-1 progressive-disclosure `<available_skills>` prompt block
+ * containing only `id`/`name`, clipped `description`, and trigger hints (never full bodies).
+ */
+export function buildAvailableSkillsIndex(
+  skills: readonly DiscoveredSkill[],
+  opts?: BuildAvailableSkillsIndexOptions,
+): string {
+  const active = skills
+    .filter((s) => s.enabled && s.reviewState === 'approved')
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (active.length === 0) return '';
+
+  const maxChars = Math.max(64, Math.floor(opts?.maxChars ?? DEFAULT_INDEX_MAX_CHARS));
+  const maxDescChars = Math.max(16, Math.floor(opts?.maxDescriptionChars ?? DEFAULT_INDEX_MAX_DESCRIPTION_CHARS));
+  const maxTriggers = Math.max(0, Math.floor(opts?.maxTriggerHints ?? DEFAULT_INDEX_MAX_TRIGGER_HINTS));
+
+  const header = '<available_skills>\nUse `skills_read` with a skill id to load full instructions.\n';
+  const footer = '\n</available_skills>';
+  const minWrapperLen = header.length + footer.length;
+  if (maxChars <= minWrapperLen) {
+    const compact = `<available_skills>\n(${active.length} skills)\n</available_skills>`;
+    return compact.length <= maxChars ? compact : compact.slice(0, maxChars);
+  }
+
+  const lines: string[] = [];
+  let bodyLen = 0;
+  let omitted = 0;
+  const maxBodyLen = maxChars - minWrapperLen;
+
+  for (let i = 0; i < active.length; i += 1) {
+    const line = formatSkillIndexLine(active[i]!, maxDescChars, maxTriggers);
+    const remainingAfter = active.length - i - 1;
+    const suffixReserve = remainingAfter > 0 ? `\n... (+${remainingAfter} more skills; call skills_list)`.length : 0;
+    const additionLen = (lines.length > 0 ? 1 : 0) + line.length;
+    if (bodyLen + additionLen + suffixReserve <= maxBodyLen) {
+      lines.push(line);
+      bodyLen += additionLen;
+    } else {
+      omitted = active.length - i;
+      break;
+    }
+  }
+
+  if (omitted > 0) {
+    const note = `... (+${omitted} more skills; call skills_list)`;
+    const sep = lines.length > 0 ? 1 : 0;
+    if (bodyLen + sep + note.length <= maxBodyLen) {
+      lines.push(note);
+    } else if (lines.length === 0) {
+      lines.push(note.slice(0, maxBodyLen));
+    }
+  }
+
+  const rendered = `${header}${lines.join('\n')}${footer}`;
+  return rendered.length <= maxChars ? rendered : rendered.slice(0, maxChars);
+}
+
+function skillTier1Fingerprint(skill: DiscoveredSkill): string {
+  return JSON.stringify([skill.name, skill.description, [...skill.triggers]]);
+}
+
+/**
+ * Tracks a turn-1 pinned Tier-1 `<available_skills>` index and emits compact per-turn
+ * `<skills_delta>` notes when skills are added, approved, updated, disabled, or removed
+ * mid-session so provider prompt caches stay warm.
+ */
+export class SkillsIndexDeltaTracker {
+  private pinned = new Map<string, { readonly skill: DiscoveredSkill; readonly fingerprint: string }>();
+  private readonly indexOptions: BuildAvailableSkillsIndexOptions;
+
+  constructor(opts?: BuildAvailableSkillsIndexOptions) {
+    this.indexOptions = opts ?? {};
+  }
+
+  private normalizeActive(skills: readonly DiscoveredSkill[]): DiscoveredSkill[] {
+    return skills
+      .filter((s) => s.enabled && s.reviewState === 'approved')
+      .map(stripInlineContentFromSkill)
+      .sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  snapshot(skills: readonly DiscoveredSkill[]): SkillIndexSnapshot {
+    const active = this.normalizeActive(skills);
+    this.pinned = new Map(
+      active.map((skill) => [skill.id, { skill, fingerprint: skillTier1Fingerprint(skill) }]),
+    );
+    return {
+      ids: active.map((s) => s.id),
+      count: active.length,
+      renderedIndex: buildAvailableSkillsIndex(active, this.indexOptions),
+    };
+  }
+
+  diff(
+    skills: readonly DiscoveredSkill[],
+    opts?: { readonly advance?: boolean | undefined; readonly maxChars?: number | undefined },
+  ): SkillsIndexDelta {
+    const active = this.normalizeActive(skills);
+    const nextMap = new Map<string, { readonly skill: DiscoveredSkill; readonly fingerprint: string }>();
+    const added: DiscoveredSkill[] = [];
+    const updated: DiscoveredSkill[] = [];
+    const removed: DiscoveredSkill[] = [];
+
+    for (const skill of active) {
+      const fp = skillTier1Fingerprint(skill);
+      nextMap.set(skill.id, { skill, fingerprint: fp });
+      const prev = this.pinned.get(skill.id);
+      if (!prev) {
+        added.push(skill);
+      } else if (prev.fingerprint !== fp) {
+        updated.push(skill);
+      }
+    }
+
+    for (const [id, entry] of this.pinned.entries()) {
+      if (!nextMap.has(id)) {
+        removed.push(entry.skill);
+      }
+    }
+    removed.sort((a, b) => a.id.localeCompare(b.id));
+
+    if (opts?.advance !== false) {
+      this.pinned = nextMap;
+    }
+
+    if (added.length === 0 && removed.length === 0 && updated.length === 0) {
+      return { added, removed, updated, renderedDelta: '' };
+    }
+
+    const maxDesc = Math.max(16, Math.floor(this.indexOptions.maxDescriptionChars ?? DEFAULT_INDEX_MAX_DESCRIPTION_CHARS));
+    const maxTriggers = Math.max(0, Math.floor(this.indexOptions.maxTriggerHints ?? DEFAULT_INDEX_MAX_TRIGGER_HINTS));
+    const maxChars = Math.max(64, Math.floor(opts?.maxChars ?? this.indexOptions.maxChars ?? DEFAULT_INDEX_MAX_CHARS));
+
+    const deltaLines: string[] = [];
+    for (const s of added) {
+      deltaLines.push(`+ ${formatSkillIndexLine(s, maxDesc, maxTriggers).slice(2)}`);
+    }
+    for (const s of updated) {
+      deltaLines.push(`~ ${formatSkillIndexLine(s, maxDesc, maxTriggers).slice(2)}`);
+    }
+    for (const s of removed) {
+      deltaLines.push(`- ${sanitizeIndexField(s.id, 64)}`);
+    }
+
+    const header = '<skills_delta>\n';
+    const footer = '\n</skills_delta>';
+    const maxBodyLen = Math.max(0, maxChars - header.length - footer.length);
+    const fitted: string[] = [];
+    let bodyLen = 0;
+    for (let i = 0; i < deltaLines.length; i += 1) {
+      const line = deltaLines[i]!;
+      const remainingAfter = deltaLines.length - i - 1;
+      const reserve = remainingAfter > 0 ? `\n... (+${remainingAfter} more changes)`.length : 0;
+      const addLen = (fitted.length > 0 ? 1 : 0) + line.length;
+      if (bodyLen + addLen + reserve <= maxBodyLen) {
+        fitted.push(line);
+        bodyLen += addLen;
+      } else {
+        const omitted = deltaLines.length - i;
+        const note = `... (+${omitted} more changes)`;
+        const sep = fitted.length > 0 ? 1 : 0;
+        if (bodyLen + sep + note.length <= maxBodyLen) {
+          fitted.push(note);
+        }
+        break;
+      }
+    }
+    const rendered = `${header}${fitted.join('\n')}${footer}`;
+    return {
+      added,
+      removed,
+      updated,
+      renderedDelta: rendered.length <= maxChars ? rendered : rendered.slice(0, maxChars),
+    };
+  }
+
+  getPinnedIds(): string[] {
+    return [...this.pinned.keys()].sort();
+  }
+
+  reset(): void {
+    this.pinned.clear();
+  }
+}
+
+function sliceUtf8Bytes(buf: Buffer, maxBytes: number): string {
+  if (buf.byteLength <= maxBytes) return buf.toString('utf8');
+  let end = Math.max(0, maxBytes);
+  while (end > 0 && (buf[end]! & 0b1100_0000) === 0b1000_0000) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString('utf8');
+}
+
+/**
+ * Truncate skill body output to a bounded UTF-8 byte cap (default 32 KiB, hard ceiling 128 KiB)
+ * without splitting multi-byte UTF-8 sequences, appending an explicit truncation notice.
+ */
+export function truncateSkillContentUtf8(
+  content: string,
+  maxBytes: number = DEFAULT_SKILL_READ_MAX_BYTES,
+): TruncatedSkillContent {
+  const capBytes = Math.max(1, Math.min(Math.floor(maxBytes), MAX_SKILL_READ_CAP_BYTES));
+  const buf = Buffer.from(content, 'utf8');
+  const totalBytes = buf.byteLength;
+  if (totalBytes <= capBytes) {
+    return {
+      content,
+      truncated: false,
+      totalBytes,
+      returnedBytes: totalBytes,
+      capBytes,
+    };
+  }
+  const makeNotice = (shownBytes: number): string =>
+    `\n\n[Truncated skill content: showing ${shownBytes} of ${totalBytes} bytes (cap ${capBytes} bytes).]`;
+  const worstCaseNoticeBytes = Buffer.byteLength(makeNotice(totalBytes), 'utf8');
+  if (capBytes <= worstCaseNoticeBytes) {
+    const sliced = sliceUtf8Bytes(buf, capBytes);
+    const returnedBytes = Buffer.byteLength(sliced, 'utf8');
+    return {
+      content: `${sliced}${makeNotice(returnedBytes)}`,
+      truncated: true,
+      totalBytes,
+      returnedBytes,
+      capBytes,
+    };
+  }
+  const bodyBudget = capBytes - worstCaseNoticeBytes;
+  const sliced = sliceUtf8Bytes(buf, bodyBudget);
+  const returnedBytes = Buffer.byteLength(sliced, 'utf8');
+  return {
+    content: `${sliced}${makeNotice(returnedBytes)}`,
+    truncated: true,
+    totalBytes,
+    returnedBytes,
+    capBytes,
+  };
+}
+
+function sha256Hex(content: string): string {
+  return createHash('sha256').update(content, 'utf8').digest('hex');
+}
+
+/**
+ * Content-addressed audit & rollback ledger for skills.
+ * Stores SHA-256 deduplicated blobs (`mod_skill_blobs`) and an append-only audit log
+ * (`mod_skill_ledger`) in SQLite (with an in-memory fallback when no DB is attached)
+ * plus fail-closed integrity checks and JSONL export.
+ */
+export class SkillLedger {
+  private readonly db?: Database | undefined;
+  private readonly memBlobs = new Map<string, string>();
+  private readonly memEntries: SkillLedgerEntry[] = [];
+  private memSeq = 0;
+
+  constructor(db?: Database) {
+    this.db = db;
+    if (db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS mod_skill_blobs (
+          sha256 TEXT PRIMARY KEY,
+          content TEXT NOT NULL,
+          byte_length INTEGER NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS mod_skill_ledger (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          entry_id TEXT NOT NULL UNIQUE,
+          skill_id TEXT NOT NULL,
+          action TEXT NOT NULL,
+          prev_sha256 TEXT,
+          next_sha256 TEXT,
+          source_tier TEXT,
+          source_path TEXT,
+          actor TEXT NOT NULL DEFAULT 'system',
+          reason TEXT,
+          rollback_of_entry_id TEXT,
+          created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_mod_skill_ledger_skill_id ON mod_skill_ledger(skill_id, seq DESC);
+      `);
+    }
+  }
+
+  putBlob(content: string): string {
+    const digest = sha256Hex(content);
+    const byteLength = Buffer.byteLength(content, 'utf8');
+    const now = Date.now();
+    if (this.db) {
+      this.db.query(
+        'INSERT OR IGNORE INTO mod_skill_blobs (sha256, content, byte_length, created_at) VALUES (?, ?, ?, ?)',
+      ).run(digest, content, byteLength, now);
+    } else if (!this.memBlobs.has(digest)) {
+      this.memBlobs.set(digest, content);
+    }
+    return digest;
+  }
+
+  hasBlob(sha256: string): boolean {
+    const norm = sha256.trim().toLowerCase();
+    if (this.db) {
+      const row = this.db.query<{ sha256: string }, [string]>(
+        'SELECT sha256 FROM mod_skill_blobs WHERE sha256 = ?',
+      ).get(norm);
+      return Boolean(row);
+    }
+    return this.memBlobs.has(norm);
+  }
+
+  /**
+   * Retrieve a content-addressed blob and verify its SHA-256 digest fail-closed.
+   */
+  getBlob(sha256: string): string | null {
+    const norm = sha256.trim().toLowerCase();
+    let content: string | null = null;
+    if (this.db) {
+      const row = this.db.query<{ content: string }, [string]>(
+        'SELECT content FROM mod_skill_blobs WHERE sha256 = ?',
+      ).get(norm);
+      content = row ? row.content : null;
+    } else {
+      content = this.memBlobs.get(norm) ?? null;
+    }
+    if (content === null) return null;
+    const actual = sha256Hex(content);
+    if (actual !== norm) {
+      throw new Error(`Skill ledger blob integrity check failed for sha256=${norm} (actual=${actual})`);
+    }
+    return content;
+  }
+
+  record(input: {
+    readonly skillId: string;
+    readonly action: SkillLedgerAction;
+    readonly prevContent: string | null;
+    readonly nextContent: string | null;
+    readonly sourceTier?: DiscoveredSkill['sourceTier'] | null | undefined;
+    readonly sourcePath?: string | null | undefined;
+    readonly actor?: string | undefined;
+    readonly reason?: string | undefined;
+    readonly rollbackOfEntryId?: string | undefined;
+  }): SkillLedgerEntry {
+    const prevSha256 = input.prevContent !== null ? this.putBlob(input.prevContent) : null;
+    const nextSha256 = input.nextContent !== null ? this.putBlob(input.nextContent) : null;
+    const entryId = `sled_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const createdAt = Date.now();
+    const actor = input.actor?.trim() || 'system';
+    const reason = input.reason?.trim() || undefined;
+    const sourceTier = input.sourceTier ?? null;
+    const sourcePath = input.sourcePath ?? null;
+    const rollbackOfEntryId = input.rollbackOfEntryId?.trim() || undefined;
+
+    if (this.db) {
+      const res = this.db.query(
+        `INSERT INTO mod_skill_ledger
+         (entry_id, skill_id, action, prev_sha256, next_sha256, source_tier, source_path, actor, reason, rollback_of_entry_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        entryId,
+        input.skillId,
+        input.action,
+        prevSha256,
+        nextSha256,
+        sourceTier,
+        sourcePath,
+        actor,
+        reason ?? null,
+        rollbackOfEntryId ?? null,
+        createdAt,
+      );
+      const seq = Number(res.lastInsertRowid);
+      return {
+        entryId,
+        seq,
+        skillId: input.skillId,
+        action: input.action,
+        prevSha256,
+        nextSha256,
+        sourceTier,
+        sourcePath,
+        actor,
+        ...(reason ? { reason } : {}),
+        ...(rollbackOfEntryId ? { rollbackOfEntryId } : {}),
+        createdAt,
+      };
+    }
+
+    this.memSeq += 1;
+    const entry: SkillLedgerEntry = {
+      entryId,
+      seq: this.memSeq,
+      skillId: input.skillId,
+      action: input.action,
+      prevSha256,
+      nextSha256,
+      sourceTier,
+      sourcePath,
+      actor,
+      ...(reason ? { reason } : {}),
+      ...(rollbackOfEntryId ? { rollbackOfEntryId } : {}),
+      createdAt,
+    };
+    this.memEntries.push(entry);
+    return entry;
+  }
+
+  private rowToEntry(r: {
+    entry_id: string;
+    seq: number;
+    skill_id: string;
+    action: string;
+    prev_sha256: string | null;
+    next_sha256: string | null;
+    source_tier: string | null;
+    source_path: string | null;
+    actor: string;
+    reason: string | null;
+    rollback_of_entry_id: string | null;
+    created_at: number;
+  }): SkillLedgerEntry {
+    return {
+      entryId: r.entry_id,
+      seq: r.seq,
+      skillId: r.skill_id,
+      action: r.action as SkillLedgerAction,
+      prevSha256: r.prev_sha256,
+      nextSha256: r.next_sha256,
+      sourceTier: (r.source_tier as DiscoveredSkill['sourceTier'] | null) ?? null,
+      sourcePath: r.source_path,
+      actor: r.actor,
+      ...(r.reason ? { reason: r.reason } : {}),
+      ...(r.rollback_of_entry_id ? { rollbackOfEntryId: r.rollback_of_entry_id } : {}),
+      createdAt: r.created_at,
+    };
+  }
+
+  getEntry(entryId: string): SkillLedgerEntry | null {
+    const trimmed = entryId.trim();
+    if (!trimmed) return null;
+    if (this.db) {
+      const row = this.db.query<
+        {
+          entry_id: string; seq: number; skill_id: string; action: string;
+          prev_sha256: string | null; next_sha256: string | null;
+          source_tier: string | null; source_path: string | null;
+          actor: string; reason: string | null; rollback_of_entry_id: string | null; created_at: number;
+        },
+        [string]
+      >('SELECT * FROM mod_skill_ledger WHERE entry_id = ?').get(trimmed);
+      return row ? this.rowToEntry(row) : null;
+    }
+    return this.memEntries.find((e) => e.entryId === trimmed) ?? null;
+  }
+
+  list(opts?: { readonly skillId?: string | undefined; readonly limit?: number | undefined }): SkillLedgerEntry[] {
+    const limit = Math.max(1, Math.min(Math.floor(opts?.limit ?? 100), 1000));
+    const skillId = opts?.skillId?.trim();
+    if (this.db) {
+      const rows = skillId
+        ? this.db.query<
+            {
+              entry_id: string; seq: number; skill_id: string; action: string;
+              prev_sha256: string | null; next_sha256: string | null;
+              source_tier: string | null; source_path: string | null;
+              actor: string; reason: string | null; rollback_of_entry_id: string | null; created_at: number;
+            },
+            [string, number]
+          >('SELECT * FROM mod_skill_ledger WHERE skill_id = ? ORDER BY seq DESC LIMIT ?').all(skillId, limit)
+        : this.db.query<
+            {
+              entry_id: string; seq: number; skill_id: string; action: string;
+              prev_sha256: string | null; next_sha256: string | null;
+              source_tier: string | null; source_path: string | null;
+              actor: string; reason: string | null; rollback_of_entry_id: string | null; created_at: number;
+            },
+            [number]
+          >('SELECT * FROM mod_skill_ledger ORDER BY seq DESC LIMIT ?').all(limit);
+      return rows.map((r) => this.rowToEntry(r));
+    }
+    const filtered = skillId ? this.memEntries.filter((e) => e.skillId === skillId) : this.memEntries;
+    return filtered.slice(-limit).reverse();
+  }
+
+  exportJsonl(opts?: { readonly skillId?: string | undefined }): string {
+    const skillId = opts?.skillId?.trim();
+    const entries = this.db
+      ? (skillId
+          ? this.db.query<
+              {
+                entry_id: string; seq: number; skill_id: string; action: string;
+                prev_sha256: string | null; next_sha256: string | null;
+                source_tier: string | null; source_path: string | null;
+                actor: string; reason: string | null; rollback_of_entry_id: string | null; created_at: number;
+              },
+              [string]
+            >('SELECT * FROM mod_skill_ledger WHERE skill_id = ? ORDER BY seq ASC').all(skillId)
+          : this.db.query<
+              {
+                entry_id: string; seq: number; skill_id: string; action: string;
+                prev_sha256: string | null; next_sha256: string | null;
+                source_tier: string | null; source_path: string | null;
+                actor: string; reason: string | null; rollback_of_entry_id: string | null; created_at: number;
+              },
+              []
+            >('SELECT * FROM mod_skill_ledger ORDER BY seq ASC').all()
+        ).map((r) => this.rowToEntry(r))
+      : (skillId ? this.memEntries.filter((e) => e.skillId === skillId) : [...this.memEntries]);
+    return entries.map((e) => JSON.stringify(e)).join('\n');
+  }
+}
 
 function stripMatchedQuotes(val: string): string {
   if (val.length >= 2 && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))) {
@@ -75,13 +905,13 @@ export function parseSkillFrontmatter(rawContent: string): {
 
   let name: string | undefined;
   let description: string | undefined;
-  const lists: Record<string, string[]> = {
-    triggers: [],
-    tags: [],
-    requires_env: [],
-    requires_commands: [],
-  };
-  let activeListKey: string | null = null;
+  const lists = new Map<string, string[]>([
+    ['triggers', []],
+    ['tags', []],
+    ['requires_env', []],
+    ['requires_commands', []],
+  ]);
+  let activeList: string[] | undefined;
 
   const normalizeKey = (k: string): string => {
     const lower = k.toLowerCase().replace(/-/g, '_');
@@ -93,28 +923,29 @@ export function parseSkillFrontmatter(rawContent: string): {
   for (const rawLine of m[1]!.split('\n')) {
     const line = rawLine.replace(/\r$/, '');
     const listItem = /^\s*-\s+(.+)$/.exec(line);
-    if (listItem && activeListKey && lists[activeListKey]) {
+    if (listItem && activeList) {
       const val = stripMatchedQuotes(listItem[1]!.trim());
-      if (val) lists[activeListKey]!.push(val);
+      if (val) activeList.push(val);
       continue;
     }
-    activeListKey = null;
+    activeList = undefined;
     const colon = line.indexOf(':');
     if (colon === -1) continue;
     const key = normalizeKey(line.slice(0, colon).trim());
     const rawVal = line.slice(colon + 1).trim();
 
-    if (key in lists) {
+    const targetList = lists.get(key);
+    if (targetList) {
       if (!rawVal) {
-        activeListKey = key;
+        activeList = targetList;
       } else if (rawVal.startsWith('[') && rawVal.endsWith(']')) {
         const inner = rawVal.slice(1, -1);
         for (const item of inner.split(',')) {
           const clean = stripMatchedQuotes(item.trim());
-          if (clean) lists[key]!.push(clean);
+          if (clean) targetList.push(clean);
         }
       } else {
-        lists[key]!.push(stripMatchedQuotes(rawVal));
+        targetList.push(stripMatchedQuotes(rawVal));
       }
       continue;
     }
@@ -128,10 +959,10 @@ export function parseSkillFrontmatter(rawContent: string): {
   return {
     ...(name ? { name } : {}),
     ...(description ? { description } : {}),
-    triggers: lists['triggers']!,
-    tags: lists['tags']!,
-    requiresEnv: lists['requires_env']!,
-    requiresCommands: lists['requires_commands']!,
+    triggers: lists.get('triggers')!,
+    tags: lists.get('tags')!,
+    requiresEnv: lists.get('requires_env')!,
+    requiresCommands: lists.get('requires_commands')!,
   };
 }
 
@@ -211,23 +1042,157 @@ function sanitizeSkillId(raw: string, fallback: string): string {
   return clean.length > 0 ? clean : fallback;
 }
 
+function normalizeSkillDirPath(p: string): string {
+  const resolved = resolve(p);
+  return resolved.length > 1 ? resolved.replace(/\/+$/, '') : resolved;
+}
+
+function escapesSkillRelativePath(rel: string): boolean {
+  return rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel);
+}
+
+function canonicalizeSkillParentBestEffort(p: string): string {
+  const abs = normalizeSkillDirPath(p);
+  try {
+    return normalizeSkillDirPath(realpathSync(abs));
+  } catch {
+    return abs;
+  }
+}
+
+function isDisallowedV3SkillsDataDir(
+  candidateDataDir: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  const effectiveHome = env['HOME']?.trim() || homedir();
+  if (!effectiveHome) return false;
+  const v3Base = join(effectiveHome, '.goodvibes');
+  const v4Base = join(v3Base, 'v4');
+  const nextBase = join(v3Base, 'next');
+  const v3Roots = new Set<string>([
+    normalizeSkillDirPath(v3Base),
+    canonicalizeSkillParentBestEffort(v3Base),
+  ]);
+  const allowedSubRoots = new Set<string>([
+    normalizeSkillDirPath(v4Base),
+    canonicalizeSkillParentBestEffort(v4Base),
+    normalizeSkillDirPath(nextBase),
+    canonicalizeSkillParentBestEffort(nextBase),
+  ]);
+  const isEqualOrInside = (target: string, ancestor: string): boolean => {
+    const rel = relative(ancestor, target);
+    return rel === '' || !escapesSkillRelativePath(rel);
+  };
+  const candidates = [
+    normalizeSkillDirPath(candidateDataDir),
+    canonicalizeSkillParentBestEffort(candidateDataDir),
+  ];
+  const insideV3 = candidates.some((c) => [...v3Roots].some((r) => isEqualOrInside(c, r)));
+  if (!insideV3) return false;
+  const insideAllowed = candidates.some((c) => [...allowedSubRoots].some((r) => isEqualOrInside(c, r)));
+  return !insideAllowed;
+}
+
+function assertNoSymlinkSegments(baseDir: string, targetPath: string, label: string): void {
+  const baseNorm = normalizeSkillDirPath(baseDir);
+  const targetNorm = normalizeSkillDirPath(targetPath);
+  const rel = relative(baseNorm, targetNorm);
+  if (escapesSkillRelativePath(rel)) {
+    throw new Error(`Path "${targetPath}" escapes ${label} root "${baseNorm}"`);
+  }
+  if (!rel) return;
+  const segments = rel.split(sep).filter(Boolean);
+  let cursor = baseNorm;
+  for (const seg of segments) {
+    cursor = join(cursor, seg);
+    const st = lstatSync(cursor);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refused symlink segment "${seg}" in ${label} "${targetPath}"`);
+    }
+  }
+}
+
+function readRegularFileNoFollowBounded(filePath: string, maxBytes: number): string {
+  const openFlags =
+    fsConstants.O_RDONLY
+    | (fsConstants.O_NOFOLLOW ?? 0)
+    | (fsConstants.O_NONBLOCK ?? 0);
+  const fd = openSync(filePath, openFlags);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`Target "${filePath}" is not a regular file`);
+    }
+    if (st.size > maxBytes) {
+      throw new Error(`File "${filePath}" exceeds maximum size (${maxBytes} bytes)`);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(64 * 1024, Math.max(1024, maxBytes + 1));
+    const buf = Buffer.allocUnsafe(chunkSize);
+    while (true) {
+      const remaining = maxBytes + 1 - total;
+      const toRead = Math.min(chunkSize, remaining);
+      const bytesRead = readSync(fd, buf, 0, toRead, null);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new Error(`File "${filePath}" exceeds maximum size (${maxBytes} bytes)`);
+      }
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function assertWithinTrustedUserSkillsRoot(canonicalRoot: string, targetPath: string): string {
+  const rootNorm = normalizeSkillDirPath(canonicalRoot);
+  const lexicalFull = isAbsolute(targetPath) ? resolve(targetPath) : resolve(rootNorm, targetPath);
+  const lexRel = relative(rootNorm, lexicalFull);
+  if (!lexRel || escapesSkillRelativePath(lexRel)) {
+    throw new Error(`Path "${targetPath}" escapes trusted user skills root "${rootNorm}"`);
+  }
+  const segments = lexRel.split(sep).filter(Boolean);
+  let cursor = rootNorm;
+  for (const seg of segments) {
+    cursor = join(cursor, seg);
+    const st = lstatSync(cursor);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refused symlink "${targetPath}" inside trusted user skills root "${rootNorm}"`);
+    }
+  }
+  const realFull = normalizeSkillDirPath(realpathSync(lexicalFull));
+  const realRel = relative(rootNorm, realFull);
+  if (!realRel || escapesSkillRelativePath(realRel) || realFull !== normalizeSkillDirPath(lexicalFull)) {
+    throw new Error(`Path "${targetPath}" escapes trusted user skills root "${rootNorm}" via symlink`);
+  }
+  return realFull;
+}
+
 export class SkillRegistry {
   private readonly skills = new Map<string, DiscoveredSkill>();
   private readonly diskBodies = new Map<string, string>();
+  private readonly trustedUserDataDirs = new Set<string>();
   private readonly db?: Database | undefined;
   private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+  readonly ledger: SkillLedger;
 
   constructor(
     db?: Database,
     options?: {
       readonly secretResolver?: ((key: string) => string | undefined) | undefined;
       readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+      readonly dataDir?: string | undefined;
     },
   ) {
     this.db = db;
     this.secretResolver = options?.secretResolver;
     this.getExtraSecrets = options?.getExtraSecrets;
+    this.registerTrustedUserDataDir(options?.dataDir);
+    this.ledger = new SkillLedger(db);
     if (db) {
       db.exec(`
         CREATE TABLE IF NOT EXISTS mod_skills (
@@ -259,7 +1224,7 @@ export class SkillRegistry {
     if (!cols.has('root_dir')) this.db.exec('ALTER TABLE mod_skills ADD COLUMN root_dir TEXT');
     if (!cols.has('source_tier')) this.db.exec('ALTER TABLE mod_skills ADD COLUMN source_tier TEXT');
     if (!cols.has('enabled')) this.db.exec('ALTER TABLE mod_skills ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1');
-    if (!cols.has('review_state')) this.db.exec("ALTER TABLE mod_skills ADD COLUMN review_state TEXT NOT NULL DEFAULT 'approved'");
+    if (!cols.has('review_state')) this.db.exec("ALTER TABLE mod_skills ADD COLUMN review_state TEXT NOT NULL DEFAULT 'draft'");
     if (!cols.has('triggers_json')) this.db.exec("ALTER TABLE mod_skills ADD COLUMN triggers_json TEXT NOT NULL DEFAULT '[]'");
     if (!cols.has('tags_json')) this.db.exec("ALTER TABLE mod_skills ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'");
     if (!cols.has('requires_env_json')) this.db.exec("ALTER TABLE mod_skills ADD COLUMN requires_env_json TEXT NOT NULL DEFAULT '[]'");
@@ -301,7 +1266,7 @@ export class SkillRegistry {
         rootDir: isDiskBacked ? r.root_dir! : '',
         ...(isDiskBacked ? {} : { inlineContent: r.body }),
         enabled: r.enabled !== 0,
-        reviewState: (r.review_state as SkillReviewState | null) ?? 'approved',
+        reviewState: (r.review_state as SkillReviewState | null) ?? 'draft',
         triggers: parseArr(r.triggers_json),
         tags: parseArr(r.tags_json),
         requiresEnv: parseArr(r.requires_env_json),
@@ -314,6 +1279,79 @@ export class SkillRegistry {
     }
   }
 
+  registerTrustedUserDataDir(dataDir: string | undefined): void {
+    const trimmed = dataDir?.trim();
+    if (!trimmed) return;
+    if (isDisallowedV3SkillsDataDir(trimmed)) return;
+    this.trustedUserDataDirs.add(normalizeSkillDirPath(trimmed));
+  }
+
+  private isTrustedUserSkillsRoot(rawRootDir: string, canonicalRoot: string): boolean {
+    try {
+      if (lstatSync(resolve(rawRootDir)).isSymbolicLink()) return false;
+    } catch {
+      return false;
+    }
+    const normRoot = normalizeSkillDirPath(canonicalRoot);
+    const env = process.env;
+    const candidateDataDirs = new Set<string>(this.trustedUserDataDirs);
+    const effectiveHome = env['HOME']?.trim() || homedir();
+    if (effectiveHome) {
+      candidateDataDirs.add(normalizeSkillDirPath(join(effectiveHome, '.goodvibes', 'v4')));
+      candidateDataDirs.add(normalizeSkillDirPath(join(effectiveHome, '.goodvibes', 'next')));
+    }
+    for (const envKey of ['GOODVIBES_HOME', 'GOODVIBES_DAEMON_HOME'] as const) {
+      const raw = env[envKey]?.trim();
+      if (raw) candidateDataDirs.add(normalizeSkillDirPath(raw));
+    }
+    for (const dataDir of candidateDataDirs) {
+      if (isDisallowedV3SkillsDataDir(dataDir, env)) continue;
+      const canonicalDataDir = canonicalizeSkillParentBestEffort(dataDir);
+      const expectedLex = normalizeSkillDirPath(join(dataDir, 'skills'));
+      const expectedReal = normalizeSkillDirPath(join(canonicalDataDir, 'skills'));
+      if (normRoot === expectedLex || normRoot === expectedReal) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private resolveConfinedSkillPath(
+    rootDir: string,
+    targetPath: string,
+    sourceTier: DiscoveredSkill['sourceTier'],
+  ): string {
+    const resolvedRoot = normalizeSkillDirPath(rootDir);
+    const rootSt = lstatSync(resolvedRoot);
+    if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+      throw new Error(`Refused symlink or non-directory skill root "${resolvedRoot}"`);
+    }
+    if (sourceTier === 'user') {
+      const canonicalRoot = normalizeSkillDirPath(realpathSync(resolvedRoot));
+      if (lstatSync(canonicalRoot).isDirectory() && this.isTrustedUserSkillsRoot(resolvedRoot, canonicalRoot)) {
+        return assertWithinTrustedUserSkillsRoot(canonicalRoot, targetPath);
+      }
+    }
+    const canonicalRoot = normalizeSkillDirPath(assertSafeWorkspaceDir(resolvedRoot, 'skill root'));
+    const lexicalTarget = isAbsolute(targetPath)
+      ? normalizeSkillDirPath(targetPath)
+      : normalizeSkillDirPath(resolve(canonicalRoot, targetPath));
+    let rel = relative(canonicalRoot, lexicalTarget);
+    if (escapesSkillRelativePath(rel)) {
+      rel = relative(resolvedRoot, lexicalTarget);
+    }
+    if (!rel || escapesSkillRelativePath(rel)) {
+      throw new Error(`Path "${targetPath}" escapes skill root "${canonicalRoot}"`);
+    }
+    const expectedCanonicalTarget = normalizeSkillDirPath(join(canonicalRoot, rel));
+    assertNoSymlinkSegments(canonicalRoot, expectedCanonicalTarget, 'skill file');
+    const safePath = normalizeSkillDirPath(assertWithinWorkspace(canonicalRoot, rel));
+    if (safePath !== expectedCanonicalTarget) {
+      throw new Error(`Refused symlinked skill path "${targetPath}"`);
+    }
+    return safePath;
+  }
+
   /**
    * Scan a root directory supporting BOTH `<name>/SKILL.md` directories AND flat `<name>.md` skill files.
    * Earlier-registered skill IDs take precedence so lower-trust roots cannot hijack higher-precedence roots.
@@ -322,15 +1360,43 @@ export class SkillRegistry {
     rootDir: string,
     sourceTier: DiscoveredSkill['sourceTier'] = 'workspace',
     seenIds?: Set<string>,
+    options?: { readonly projectRoot?: string | undefined },
   ): DiscoveredSkill[] {
     this.loadFromDb();
     if (!existsSync(rootDir)) return [];
+    const resolvedRootDir = normalizeSkillDirPath(rootDir);
     let canonicalRoot: string;
     try {
-      canonicalRoot = realpathSync(resolve(rootDir));
-      if (!lstatSync(canonicalRoot).isDirectory()) return [];
+      if (options?.projectRoot) {
+        const resolvedProjectRoot = normalizeSkillDirPath(options.projectRoot);
+        const canonicalProjectRoot = normalizeSkillDirPath(
+          assertSafeWorkspaceDir(resolvedProjectRoot, 'skill project root'),
+        );
+        assertNoSymlinkSegments(resolvedProjectRoot, resolvedRootDir, 'workspace skill root');
+        const rootSt = lstatSync(resolvedRootDir);
+        if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) return [];
+        canonicalRoot = normalizeSkillDirPath(realpathSync(resolvedRootDir));
+        const relToProject = relative(canonicalProjectRoot, canonicalRoot);
+        if (relToProject !== '' && escapesSkillRelativePath(relToProject)) {
+          return [];
+        }
+        if (!lstatSync(canonicalRoot).isDirectory()) return [];
+      } else {
+        const rootSt = lstatSync(resolvedRootDir);
+        if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) return [];
+        canonicalRoot = normalizeSkillDirPath(realpathSync(resolvedRootDir));
+        if (!lstatSync(canonicalRoot).isDirectory()) return [];
+      }
     } catch {
       return [];
+    }
+    const useTrustedUserRoot = sourceTier === 'user' && this.isTrustedUserSkillsRoot(resolvedRootDir, canonicalRoot);
+    if (!useTrustedUserRoot) {
+      try {
+        assertSafeWorkspaceDir(canonicalRoot, 'skill discovery root');
+      } catch {
+        return [];
+      }
     }
     let entries: string[];
     try {
@@ -350,25 +1416,28 @@ export class SkillRegistry {
       if (subStat.isDirectory()) {
         relSkillPath = join(entry, 'SKILL.md');
         fallbackName = basename(sub);
-      } else if (subStat.isFile() && entry.endsWith('.md') && entry.toLowerCase() !== 'readme.md') {
+      } else if (subStat.isFile() && entry.endsWith('.md') && !IGNORED_FLAT_MARKDOWN_FILES.has(entry.toLowerCase())) {
         relSkillPath = entry;
         fallbackName = entry.replace(/\.md$/i, '');
       } else {
         continue;
       }
 
+      const expectedRawSkillPath = normalizeSkillDirPath(join(canonicalRoot, relSkillPath));
       let safePath: string;
       try {
-        safePath = assertWithinWorkspace(canonicalRoot, relSkillPath);
-        const fileStat = lstatSync(safePath);
-        if (!fileStat.isFile() || fileStat.size > MAX_SKILL_BYTES) continue;
+        safePath = useTrustedUserRoot
+          ? assertWithinTrustedUserSkillsRoot(canonicalRoot, relSkillPath)
+          : normalizeSkillDirPath(assertWithinWorkspace(canonicalRoot, relSkillPath));
+        assertNoSymlinkSegments(canonicalRoot, expectedRawSkillPath, 'skill file');
+        if (safePath !== expectedRawSkillPath) continue;
       } catch {
         continue;
       }
 
       let raw: string;
       try {
-        raw = readFileSync(safePath, 'utf8');
+        raw = readRegularFileNoFollowBounded(safePath, MAX_SKILL_BYTES);
       } catch {
         continue;
       }
@@ -376,13 +1445,34 @@ export class SkillRegistry {
       const extra = this.getExtraSecrets?.();
       if (redactLocalText(raw, extra) !== raw || redactLocalText(fallbackName, extra) !== fallbackName) continue;
 
-      const fm = parseSkillFrontmatter(raw);
+      let fm: ReturnType<typeof parseSkillFrontmatter>;
+      try {
+        fm = parseSkillFrontmatter(raw);
+      } catch {
+        continue;
+      }
       const id = sanitizeSkillId(fm.name ?? fallbackName, fallbackName);
       // Higher-precedence roots win within a multi-root discovery pass while allowing subsequent refreshes and re-discovery after delete
       if (seenIds?.has(id)) continue;
       seenIds?.add(id);
 
       const existing = this.skills.get(id);
+      // Never allow disk discovery to clobber, demote, or re-tier an existing owner DB-backed skill
+      // (or plugin-managed DB skill bundle), which would permanently lock out DB rollback/upsert/delete.
+      if (existing && existing.sourceTier === 'db') {
+        continue;
+      }
+      // Never allow a lower-precedence disk root (e.g. 'user') from a subsequent discovery pass
+      // to overwrite or demote an active higher-precedence disk skill (e.g. 'workspace') whose file still exists.
+      if (
+        existing
+        && diskTierPrecedence(existing.sourceTier) > diskTierPrecedence(sourceTier)
+        && existing.path
+        && !existing.path.startsWith('db://')
+        && existsSync(existing.path)
+      ) {
+        continue;
+      }
       const prevBody = this.diskBodies.get(id) ?? existing?.inlineContent;
       const sourceChanged = Boolean(existing && (existing.sourceTier !== sourceTier || existing.path !== safePath));
       const bodyChanged = existing !== undefined && (prevBody === undefined || prevBody !== raw);
@@ -443,7 +1533,17 @@ export class SkillRegistry {
            triggers_json = excluded.triggers_json,
            tags_json = excluded.tags_json,
            requires_env_json = excluded.requires_env_json,
-           requires_cmds_json = excluded.requires_cmds_json`,
+           requires_cmds_json = excluded.requires_cmds_json
+         WHERE COALESCE(
+           mod_skills.source_tier,
+           CASE
+             WHEN mod_skills.root_dir IS NOT NULL
+               AND mod_skills.source_path IS NOT NULL
+               AND mod_skills.source_path NOT LIKE 'db://%'
+             THEN 'workspace'
+             ELSE 'db'
+           END
+         ) != 'db'`,
       ).run(
         id,
         skill.name,
@@ -460,6 +1560,16 @@ export class SkillRegistry {
         JSON.stringify(skill.requiresEnv),
         JSON.stringify(skill.requiresCommands),
       );
+      if (!existing || bodyChanged) {
+        this.ledger.record({
+          skillId: id,
+          action: 'discover',
+          prevContent: existing ? (prevBody ?? null) : null,
+          nextContent: raw,
+          sourceTier,
+          sourcePath: safePath,
+        });
+      }
       found.push(skill);
     }
     return found;
@@ -468,13 +1578,47 @@ export class SkillRegistry {
   /**
    * Discover across ordered precedence roots (first root wins: e.g. workspace > user > builtin).
    */
-  discoverInRoots(roots: ReadonlyArray<{ readonly dir: string; readonly tier: 'workspace' | 'user' | 'builtin' }>): DiscoveredSkill[] {
+  discoverInRoots(
+    roots: ReadonlyArray<{
+      readonly dir: string;
+      readonly tier: 'workspace' | 'user' | 'builtin';
+      readonly projectRoot?: string | undefined;
+    }>,
+  ): DiscoveredSkill[] {
     const out: DiscoveredSkill[] = [];
     const seenIds = new Set<string>();
     for (const r of roots) {
-      out.push(...this.discoverInRoot(r.dir, r.tier, seenIds));
+      out.push(...this.discoverInRoot(r.dir, r.tier, seenIds, r.projectRoot ? { projectRoot: r.projectRoot } : undefined));
     }
     return out;
+  }
+
+  /**
+   * Auto-discover skills across standard skill directories (`<projectRoot>/.goodvibes/skills`,
+   * `<projectRoot>/.agents/skills`, `<dataDir>/skills`, plus explicit `extraRoots`)
+   * without scanning raw repository root documents like `AGENTS.md` or `CONTRIBUTING.md`.
+   */
+  autoDiscover(opts: DiscoverRootsOptions = {}): DiscoveredSkill[] {
+    this.registerTrustedUserDataDir(opts.dataDir);
+    return this.discoverInRoots(discoverRoots(opts));
+  }
+
+  /**
+   * Build a Tier-1 progressive-disclosure `<available_skills>` index for active skills.
+   */
+  buildAvailableIndex(opts?: BuildAvailableSkillsIndexOptions): string {
+    return buildAvailableSkillsIndex(this.list({ onlyEnabled: true }), opts);
+  }
+
+  /**
+   * Match a prompt against active skills' parsed trigger patterns.
+   */
+  matchTriggers(prompt: string, opts?: MatchTriggeredSkillsOptions): TriggeredSkillMatch[] {
+    return matchTriggeredSkills(prompt, this.list({ onlyEnabled: opts?.includeUnapproved !== true }), opts);
+  }
+
+  listLedger(opts?: { readonly skillId?: string | undefined; readonly limit?: number | undefined }): SkillLedgerEntry[] {
+    return this.ledger.list(opts);
   }
 
   upsertSkill(input: {
@@ -484,6 +1628,78 @@ export class SkillRegistry {
     readonly reviewState?: SkillReviewState | undefined;
     readonly enabled?: boolean | undefined;
   }): DiscoveredSkill {
+    return this.upsertSkillInternal(input, undefined);
+  }
+
+  /**
+   * Reconcile a set of DB-backed skills owned by an external controller (such as an activated
+   * plugin skill bundle):
+   * - Updates previously owned DB skills in place even when currently `'approved'` (enforcing
+   *   trust downgrades `trusted -> limited` and body updates cleanly without throwing
+   *   `SkillNotRewritableError`), while NEVER overwriting or claiming non-DB skills or
+   *   pre-existing owner-approved DB skills not present in `previouslyOwnedIds`.
+   * - Deletes any previously owned DB skill ID that is no longer present in `desiredSkills`
+   *   (preventing orphaned approved skills after removals while `mod-skills` was disabled).
+   */
+  reconcileOwnedSkills(
+    previouslyOwnedIds: ReadonlySet<string>,
+    desiredSkills: ReadonlyArray<{
+      readonly name: string;
+      readonly description?: string | undefined;
+      readonly body: string;
+      readonly reviewState?: SkillReviewState | undefined;
+      readonly enabled?: boolean | undefined;
+    }>,
+  ): {
+    readonly registeredIds: readonly string[];
+    readonly deletedIds: readonly string[];
+    readonly skippedIds: readonly string[];
+  } {
+    this.loadFromDb();
+    const registeredIds: string[] = [];
+    const registeredSet = new Set<string>();
+    const skippedIds: string[] = [];
+
+    for (const input of desiredSkills) {
+      let fallbackId = sanitizeSkillId(input.name, input.name);
+      try {
+        const fm = parseSkillFrontmatter(input.body);
+        fallbackId = sanitizeSkillId(fm.name ?? input.name, input.name);
+        const upserted = this.upsertSkillInternal(input, previouslyOwnedIds);
+        if (!registeredSet.has(upserted.id)) {
+          registeredSet.add(upserted.id);
+          registeredIds.push(upserted.id);
+        }
+      } catch {
+        skippedIds.push(fallbackId);
+      }
+    }
+
+    const deletedIds: string[] = [];
+    for (const oldId of previouslyOwnedIds) {
+      if (registeredSet.has(oldId)) continue;
+      try {
+        if (this.deleteSkill(oldId)) {
+          deletedIds.push(oldId);
+        }
+      } catch {
+        // Never delete non-DB skills or fail reconciliation if already removed
+      }
+    }
+
+    return { registeredIds, deletedIds, skippedIds };
+  }
+
+  private upsertSkillInternal(
+    input: {
+      readonly name: string;
+      readonly description?: string | undefined;
+      readonly body: string;
+      readonly reviewState?: SkillReviewState | undefined;
+      readonly enabled?: boolean | undefined;
+    },
+    allowOverwriteApprovedIds: ReadonlySet<string> | undefined,
+  ): DiscoveredSkill {
     this.loadFromDb();
     const extra = this.getExtraSecrets?.();
     assertNoSecretLiteralsInSkill(input.name, extra);
@@ -500,7 +1716,7 @@ export class SkillRegistry {
           `Refused overwriting non-DB skill "${id}" (sourceTier="${existing.sourceTier ?? 'unknown'}") via upsert.`,
         );
       }
-      if (existing.reviewState === 'approved') {
+      if (existing.reviewState === 'approved' && !allowOverwriteApprovedIds?.has(id)) {
         throw new SkillNotRewritableError(
           `Refused overwriting approved skill "${id}" via upsert; demote via admin governance first.`,
         );
@@ -527,6 +1743,7 @@ export class SkillRegistry {
       requiresCommands: fm.requiresCommands,
       sourceTier: 'db',
     };
+    const prevBody = existing?.inlineContent ?? this.diskBodies.get(id) ?? null;
     this.skills.set(id, skill);
     this.db?.query(
       `INSERT INTO mod_skills
@@ -562,6 +1779,14 @@ export class SkillRegistry {
       JSON.stringify(skill.requiresEnv),
       JSON.stringify(skill.requiresCommands),
     );
+    this.ledger.record({
+      skillId: id,
+      action: existing ? 'update' : 'create',
+      prevContent: prevBody,
+      nextContent: input.body,
+      sourceTier: 'db',
+      sourcePath: skill.path,
+    });
     return this.stripInlineContent(skill);
   }
 
@@ -588,10 +1813,162 @@ export class SkillRegistry {
         `Refused deleting non-DB skill "${id}" (sourceTier="${existing.sourceTier ?? 'unknown'}") via delete.`,
       );
     }
+    const prevBody = existing?.inlineContent ?? null;
     const mem = this.skills.delete(id);
     this.diskBodies.delete(id);
     const dbDel = this.db ? this.db.query('DELETE FROM mod_skills WHERE id = ?').run(id).changes > 0 : false;
-    return mem || dbDel;
+    const deleted = mem || dbDel;
+    if (deleted) {
+      this.ledger.record({
+        skillId: id,
+        action: 'delete',
+        prevContent: prevBody,
+        nextContent: null,
+        sourceTier: existing?.sourceTier ?? 'db',
+        sourcePath: existing?.path ?? `db://mod_skills/${id}`,
+      });
+    }
+    return deleted;
+  }
+
+  /**
+   * Fail-closed rollback of a DB-backed skill to the prior content-addressed bytes of `entryId`.
+   * Validates entry existence, blob SHA-256 integrity, and secret-literal guards BEFORE mutating state,
+   * writes a `pre-rollback` safety entry capturing current live bytes, restores prior bytes in `'draft'`
+   * governance state (or removes the skill if rolling back a `'create'`), and logs a `rollback` entry.
+   */
+  rollbackSkill(
+    entryId: string,
+    opts?: { readonly actor?: string | undefined; readonly reason?: string | undefined },
+  ): SkillRollbackResult {
+    this.loadFromDb();
+    const entry = this.ledger.getEntry(entryId);
+    if (!entry) {
+      throw new Error(`Unknown skill ledger entry: ${entryId}`);
+    }
+    const current = this.skills.get(entry.skillId);
+    if ((entry.sourceTier && entry.sourceTier !== 'db') || (current && current.sourceTier !== 'db')) {
+      throw new SkillNotRewritableError(
+        `Refused rolling back non-DB skill "${entry.skillId}" (sourceTier="${current?.sourceTier ?? entry.sourceTier ?? 'unknown'}").`,
+      );
+    }
+
+    const extra = this.getExtraSecrets?.();
+    let priorContent: string | null = null;
+    let restoredName = current?.name ?? entry.skillId;
+    let restoredDescription = current?.description ?? `Skill ${restoredName}`;
+    let restoredFm: ReturnType<typeof parseSkillFrontmatter> | null = null;
+
+    if (entry.prevSha256 !== null) {
+      priorContent = this.ledger.getBlob(entry.prevSha256);
+      if (priorContent === null) {
+        throw new Error(
+          `Cannot rollback skill "${entry.skillId}" (entry "${entry.entryId}"): prior blob ${entry.prevSha256} is missing.`,
+        );
+      }
+      assertNoSecretLiteralsInSkill(priorContent, extra);
+      restoredFm = parseSkillFrontmatter(priorContent);
+      restoredName = restoredFm.name ?? current?.name ?? entry.skillId;
+      restoredDescription = restoredFm.description ?? current?.description ?? `Skill ${restoredName}`;
+      assertNoSecretLiteralsInSkill(restoredName, extra);
+      assertNoSecretLiteralsInSkill(restoredDescription, extra);
+    }
+
+    const currentContent = current?.inlineContent ?? null;
+    const actor = opts?.actor?.trim() || 'admin';
+    const reason = opts?.reason?.trim();
+
+    // Write pre-rollback safety record BEFORE mutating skill state
+    const preRollbackEntry = this.ledger.record({
+      skillId: entry.skillId,
+      action: 'pre-rollback',
+      prevContent: currentContent,
+      nextContent: currentContent,
+      sourceTier: 'db',
+      sourcePath: current?.path ?? `db://mod_skills/${entry.skillId}`,
+      actor,
+      reason: reason ? `Pre-rollback safety snapshot: ${reason}` : `Pre-rollback safety snapshot before reverting ${entry.entryId}`,
+      rollbackOfEntryId: entry.entryId,
+    });
+
+    let restoredSkill: DiscoveredSkill | null = null;
+    if (priorContent === null) {
+      this.skills.delete(entry.skillId);
+      this.diskBodies.delete(entry.skillId);
+      this.db?.query('DELETE FROM mod_skills WHERE id = ?').run(entry.skillId);
+    } else {
+      const skill: DiscoveredSkill = {
+        id: entry.skillId,
+        name: restoredName,
+        description: restoredDescription,
+        path: `db://mod_skills/${entry.skillId}`,
+        rootDir: '',
+        inlineContent: priorContent,
+        enabled: current?.enabled ?? true,
+        reviewState: 'draft',
+        triggers: restoredFm!.triggers,
+        tags: restoredFm!.tags,
+        requiresEnv: restoredFm!.requiresEnv,
+        requiresCommands: restoredFm!.requiresCommands,
+        sourceTier: 'db',
+      };
+      this.skills.set(entry.skillId, skill);
+      this.db?.query(
+        `INSERT INTO mod_skills
+         (id, name, description, body, source_path, root_dir, source_tier, updated_at, enabled, review_state, triggers_json, tags_json, requires_env_json, requires_cmds_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           description = excluded.description,
+           body = excluded.body,
+           source_path = excluded.source_path,
+           root_dir = excluded.root_dir,
+           source_tier = excluded.source_tier,
+           updated_at = excluded.updated_at,
+           enabled = excluded.enabled,
+           review_state = excluded.review_state,
+           triggers_json = excluded.triggers_json,
+           tags_json = excluded.tags_json,
+           requires_env_json = excluded.requires_env_json,
+           requires_cmds_json = excluded.requires_cmds_json`,
+      ).run(
+        skill.id,
+        skill.name,
+        skill.description,
+        priorContent,
+        skill.path,
+        null,
+        'db',
+        Date.now(),
+        skill.enabled ? 1 : 0,
+        skill.reviewState,
+        JSON.stringify(skill.triggers),
+        JSON.stringify(skill.tags),
+        JSON.stringify(skill.requiresEnv),
+        JSON.stringify(skill.requiresCommands),
+      );
+      restoredSkill = this.stripInlineContent(skill);
+    }
+
+    const rollbackEntry = this.ledger.record({
+      skillId: entry.skillId,
+      action: 'rollback',
+      prevContent: currentContent,
+      nextContent: priorContent,
+      sourceTier: 'db',
+      sourcePath: `db://mod_skills/${entry.skillId}`,
+      actor,
+      ...(reason ? { reason } : {}),
+      rollbackOfEntryId: entry.entryId,
+    });
+
+    return {
+      rolledBackEntryId: entry.entryId,
+      preRollbackEntry,
+      rollbackEntry,
+      skill: restoredSkill,
+      restoredSha256: entry.prevSha256,
+    };
   }
 
   checkReadiness(
@@ -689,12 +2066,13 @@ export class SkillRegistry {
       assertNoSecretLiteralsInSkill(skill.inlineContent, extra);
       return { skill: this.stripInlineContent(skill), content: skill.inlineContent };
     }
-    const safePath = assertWithinWorkspace(skill.rootDir, skill.path);
-    const st = lstatSync(safePath);
-    if (!st.isFile() || st.size > MAX_SKILL_BYTES) {
+    const safePath = this.resolveConfinedSkillPath(skill.rootDir, skill.path, skill.sourceTier);
+    let content: string;
+    try {
+      content = readRegularFileNoFollowBounded(safePath, MAX_SKILL_BYTES);
+    } catch {
       throw new Error(`Skill file "${id}" is not a readable regular file within size limit`);
     }
-    const content = readFileSync(safePath, 'utf8');
     // Close post-approval disk-file tampering TOCTOU for non-builtin disk-backed skills
     if (skill.sourceTier !== 'builtin' && !options?.allowUnapproved) {
       const expectedBody = this.diskBodies.get(id);
@@ -725,10 +2103,19 @@ export function createSkillsModule(
     readonly secretResolver?: ((key: string) => string | undefined) | undefined;
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+    readonly projectRoot?: string | undefined;
+    readonly projectRoots?: readonly string[] | undefined;
+    readonly getProjectRoots?: (() => readonly string[]) | undefined;
+    readonly dataDir?: string | undefined;
+    readonly maxReadBytes?: number | undefined;
   },
 ): GoodVibesModule {
   let registry: SkillRegistry | undefined = registryOrDb instanceof SkillRegistry ? registryOrDb : undefined;
   const db = registryOrDb && !(registryOrDb instanceof SkillRegistry) ? registryOrDb : undefined;
+  const defaultMaxReadBytes = Math.max(
+    1,
+    Math.min(Math.floor(options?.maxReadBytes ?? DEFAULT_SKILL_READ_MAX_BYTES), MAX_SKILL_READ_CAP_BYTES),
+  );
   const getRegistry = (): SkillRegistry => {
     registry ??= new SkillRegistry(db, options);
     return registry;
@@ -739,10 +2126,12 @@ export function createSkillsModule(
       name: 'Skills Library',
       version: '4.0.0-alpha.1',
       kind: 'tool-pack',
-      description: 'Progressive-disclosure SKILL.md library with multi-root precedence, secret-literal guard, readiness probes, governance, and bundles',
+      description: 'Progressive-disclosure SKILL.md library with multi-root auto-discovery, trigger matching, cache-safe index deltas, secret-literal guard, readiness probes, governance, rollback ledger, and bundles',
       capabilities: [
         'skills.discover', 'skills.discoverRoots', 'skills.list', 'skills.read', 'skills.upsert',
         'skills.governance', 'skills.readiness', 'skills.delete',
+        'skills.availableIndex', 'skills.matchTriggers',
+        'skills.ledger', 'skills.rollback',
         'skills.bundles.record', 'skills.bundles.list',
       ],
     },
@@ -751,9 +2140,41 @@ export function createSkillsModule(
       ctx.registerRpc({
         method: 'skills.discover',
         riskClass: 'admin',
-        description: 'Scan an operator-specified directory for SKILL.md directories and flat .md skill files',
-        inputSchema: z.object({ rootDir: z.string().min(1) }),
-        handler: async (p) => ({ skills: reg.discoverInRoot(p.rootDir) }),
+        description: 'Auto-discover skills across standard roots (.goodvibes/skills, .agents/skills, <dataDir>/skills, extraRoots) or scan an explicit custom rootDir',
+        inputSchema: z.object({
+          rootDir: z.string().min(1).optional(),
+          projectRoot: z.string().min(1).optional(),
+          projectRoots: z.array(z.string().min(1)).optional(),
+          dataDir: z.string().min(1).optional(),
+          extraRoots: z.array(z.string().min(1)).optional(),
+        }).optional(),
+        handler: async (p) => {
+          const hasExplicitAutoOpts = Boolean(
+            p?.projectRoot
+            || (p?.projectRoots && p.projectRoots.length > 0)
+            || p?.dataDir
+            || (p?.extraRoots && p.extraRoots.length > 0),
+          );
+          if (p?.rootDir && !hasExplicitAutoOpts) {
+            return { skills: reg.discoverInRoot(p.rootDir) };
+          }
+          const hasLiveProjectRoots = typeof options?.getProjectRoots === 'function';
+          const projectRoot = p?.projectRoot ?? (p?.projectRoots || hasLiveProjectRoots ? undefined : options?.projectRoot);
+          const projectRoots = p?.projectRoots ?? (p?.projectRoot ? undefined : (hasLiveProjectRoots ? options.getProjectRoots!() : options?.projectRoots));
+          const dataDir = p?.dataDir ?? options?.dataDir;
+          const extraRoots = p?.extraRoots;
+          reg.registerTrustedUserDataDir(dataDir);
+          const roots = discoverRoots({ projectRoot, projectRoots, dataDir, extraRoots });
+          if (p?.rootDir) {
+            const explicitResolved = resolve(p.rootDir);
+            const combined: SkillDiscoveryRoot[] = [
+              { dir: explicitResolved, tier: 'workspace' },
+              ...roots.filter((r) => r.dir !== explicitResolved),
+            ];
+            return { skills: reg.discoverInRoots(combined) };
+          }
+          return { skills: reg.discoverInRoots(roots) };
+        },
       });
       ctx.registerRpc({
         method: 'skills.discoverRoots',
@@ -775,11 +2196,55 @@ export function createSkillsModule(
         handler: async (p) => ({ skills: reg.list(p) }),
       });
       ctx.registerRpc({
+        method: 'skills.availableIndex',
+        riskClass: 'admin',
+        description: 'Render the concise Tier-1 <available_skills> progressive-disclosure index for active skills',
+        inputSchema: z.object({
+          maxChars: z.number().int().min(64).max(65_536).optional(),
+          maxDescriptionChars: z.number().int().min(16).max(512).optional(),
+          maxTriggerHints: z.number().int().min(0).max(32).optional(),
+        }).optional(),
+        handler: async (p) => {
+          const active = reg.list({ onlyEnabled: true });
+          return {
+            index: buildAvailableSkillsIndex(active, p),
+            count: active.length,
+          };
+        },
+      });
+      ctx.registerRpc({
+        method: 'skills.matchTriggers',
+        riskClass: 'admin',
+        description: 'Match a prompt against enabled and approved skills using bounded substring and SafeRegex triggers',
+        inputSchema: z.object({
+          prompt: z.string(),
+          maxMatches: z.number().int().min(1).max(64).optional(),
+        }),
+        handler: async (p) => ({
+          matches: reg.matchTriggers(p.prompt, { maxMatches: p.maxMatches }),
+        }),
+      });
+      ctx.registerRpc({
         method: 'skills.read',
         riskClass: 'admin',
         description: 'Read a skill instruction file',
-        inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => reg.read(p.id),
+        inputSchema: z.object({
+          id: z.string().min(1),
+          maxReadBytes: z.number().int().min(1).max(MAX_SKILL_READ_CAP_BYTES).optional(),
+        }),
+        handler: async (p) => {
+          const res = reg.read(p.id);
+          if (p.maxReadBytes !== undefined) {
+            const capped = truncateSkillContentUtf8(res.content, p.maxReadBytes);
+            return {
+              skill: res.skill,
+              content: capped.content,
+              truncated: capped.truncated,
+              totalBytes: capped.totalBytes,
+            };
+          }
+          return res;
+        },
       });
       ctx.registerRpc({
         method: 'skills.upsert',
@@ -819,6 +2284,34 @@ export function createSkillsModule(
         handler: async (p) => ({ deleted: reg.deleteSkill(p.id) }),
       });
       ctx.registerRpc({
+        method: 'skills.ledger',
+        riskClass: 'admin',
+        description: 'List content-addressed skill audit & rollback ledger entries',
+        inputSchema: z.object({
+          skillId: z.string().min(1).optional(),
+          limit: z.number().int().min(1).max(1000).optional(),
+          format: z.enum(['json', 'jsonl']).optional(),
+        }).optional(),
+        handler: async (p) => {
+          const entries = reg.listLedger({ skillId: p?.skillId, limit: p?.limit });
+          if (p?.format === 'jsonl') {
+            return { entries, jsonl: reg.ledger.exportJsonl({ skillId: p?.skillId }) };
+          }
+          return { entries };
+        },
+      });
+      ctx.registerRpc({
+        method: 'skills.rollback',
+        riskClass: 'admin',
+        description: 'Fail-closed rollback of a DB-backed skill to the prior content-addressed bytes of a ledger entry',
+        inputSchema: z.object({
+          entryId: z.string().min(1),
+          actor: z.string().min(1).optional(),
+          reason: z.string().max(500).optional(),
+        }),
+        handler: async (p) => reg.rollbackSkill(p.entryId, { actor: p.actor, reason: p.reason }),
+      });
+      ctx.registerRpc({
         method: 'skills.bundles.record',
         riskClass: 'admin',
         description: 'Record an installed skill bundle digest in the bundles ledger',
@@ -856,9 +2349,12 @@ export function createSkillsModule(
       });
       ctx.registerTool?.({
         name: 'skills_read',
-        description: 'Read the full instruction body of a skill by ID.',
+        description: 'Read the instruction body of a skill by ID (capped at 32 KiB by default, configurable up to 128 KiB).',
         riskClass: 'read',
-        inputSchema: z.object({ id: z.string().min(1) }),
+        inputSchema: z.object({
+          id: z.string().min(1),
+          maxReadBytes: z.number().int().min(1).max(MAX_SKILL_READ_CAP_BYTES).optional(),
+        }),
         activityLabel: (i) => `Reading skill ${(i as { id?: string }).id ?? ''}`,
         execute: async (i, toolCtx) => {
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) {
@@ -867,8 +2363,18 @@ export function createSkillsModule(
               isError: true,
             };
           }
-          const { skill, content } = reg.read((i as { id: string }).id);
-          return { output: content, detail: skill.name };
+          const parsed = i as { readonly id: string; readonly maxReadBytes?: number | undefined };
+          const { skill, content } = reg.read(parsed.id);
+          const cap = parsed.maxReadBytes !== undefined
+            ? Math.max(1, Math.min(Math.floor(parsed.maxReadBytes), MAX_SKILL_READ_CAP_BYTES))
+            : defaultMaxReadBytes;
+          const capped = truncateSkillContentUtf8(content, cap);
+          return {
+            output: capped.content,
+            detail: capped.truncated
+              ? `${skill.name} (truncated ${capped.returnedBytes}/${capped.totalBytes} bytes)`
+              : skill.name,
+          };
         },
       });
     },

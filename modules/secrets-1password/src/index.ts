@@ -2,7 +2,12 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
-import { runContained } from '@goodvibes/sandbox';
+import {
+  assertSafeServiceBaseUrl,
+  assertSafeServiceBaseUrlResolved,
+  ensurePrivateSafeTmpCwd,
+  runContained,
+} from '@goodvibes/sandbox';
 
 export interface OnePasswordItemSummary {
   readonly id: string;
@@ -19,7 +24,12 @@ export interface OnePasswordRefVerification {
   readonly fingerprint: string;
 }
 
-export type OpCliRunner = (args: readonly string[]) => Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }>;
+export type OpCliRunner = (args: readonly string[]) => Promise<{
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly truncated?: boolean | undefined;
+}>;
 
 const SAFE_VAULT_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,127}$/;
 const UNSAFE_SEG_RE = /[\r\n\0`$;&|<>]/;
@@ -60,20 +70,48 @@ export class OnePasswordService {
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
   ) {
     this.runner = runner ?? (async (args) => {
-      const opEnv: Record<string, string | undefined> = {};
-      for (const key of ['OP_SERVICE_ACCOUNT_TOKEN', 'OP_CONNECT_TOKEN', 'OP_CONNECT_HOST'] as const) {
+      const safeConnectHost = this.validateConnectHost();
+      if (safeConnectHost !== undefined) {
+        await assertSafeServiceBaseUrlResolved(safeConnectHost, '1Password Connect host');
+      }
+      // Always bind explicit `undefined` for omitted OP_* keys (and pass `allowSecretEnvKeys: []`)
+      // so ambient `process.env` credentials or host overrides NEVER leak into `op` when `this.env` omits them.
+      const opEnv: Record<string, string | undefined> = {
+        OP_SERVICE_ACCOUNT_TOKEN: undefined,
+        OP_CONNECT_TOKEN: undefined,
+        OP_CONNECT_HOST: undefined,
+      };
+      for (const key of ['OP_SERVICE_ACCOUNT_TOKEN', 'OP_CONNECT_TOKEN'] as const) {
         const val = this.env[key];
-        if (val !== undefined) opEnv[key] = val;
+        if (val !== undefined && val.trim().length > 0) {
+          opEnv[key] = val;
+        }
+      }
+      if (safeConnectHost !== undefined) {
+        opEnv['OP_CONNECT_HOST'] = safeConnectHost;
       }
       const res = await runContained(['op', ...args], {
-        cwd: process.cwd(),
+        cwd: ensurePrivateSafeTmpCwd('goodvibes-1password'),
         env: opEnv,
         timeoutMs: 15_000,
         maxOutputBytes: 512 * 1024,
-        allowSecretEnvKeys: ['OP_SERVICE_ACCOUNT_TOKEN', 'OP_CONNECT_TOKEN', 'OP_CONNECT_HOST'],
+        allowSecretEnvKeys: [],
       });
-      return { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
+      return {
+        exitCode: res.exitCode,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        truncated: res.truncated,
+      };
     });
+  }
+
+  private validateConnectHost(): string | undefined {
+    const rawHost = this.env['OP_CONNECT_HOST'];
+    if (rawHost === undefined || rawHost.trim().length === 0) {
+      return undefined;
+    }
+    return assertSafeServiceBaseUrl(rawHost, '1Password Connect host');
   }
 
   private getRedactionSecrets(): string[] {
@@ -84,6 +122,7 @@ export class OnePasswordService {
 
   /** Lists item metadata ONLY (never fetches or exposes secret field values). */
   async listItems(vault?: string): Promise<OnePasswordItemSummary[]> {
+    this.validateConnectHost();
     const args = ['item', 'list', '--format', 'json'];
     if (vault !== undefined && vault.trim()) {
       args.push('--vault', validateVaultName(vault));
@@ -93,10 +132,18 @@ export class OnePasswordService {
     if (res.exitCode !== 0) {
       throw new Error(`1Password item list failed (${res.exitCode}): ${redactLocalText(res.stderr || res.stdout, secrets).trim()}`);
     }
+    if (res.truncated) {
+      throw new Error('1Password item list output exceeded maximum allowed size and was truncated; narrow the query by specifying a vault.');
+    }
     const trimmedOut = res.stdout.trim();
     if (!trimmedOut) return [];
-    const rows = JSON.parse(trimmedOut) as Array<Record<string, unknown>>;
-    return (Array.isArray(rows) ? rows : []).map((r) => {
+    let rows: unknown;
+    try {
+      rows = JSON.parse(trimmedOut) as unknown;
+    } catch (err) {
+      throw new Error(`1Password item list returned invalid JSON: ${redactLocalText(err instanceof Error ? err.message : String(err), secrets)}`);
+    }
+    return (Array.isArray(rows) ? (rows as Array<Record<string, unknown>>) : []).map((r) => {
       const v = (r['vault'] ?? {}) as Record<string, unknown>;
       return {
         id: String(r['id'] ?? ''),
@@ -112,11 +159,15 @@ export class OnePasswordService {
    * NEVER logs, caches on disk, or exposes plaintext over operator RPCs.
    */
   async readSecret(rawRef: string): Promise<string> {
+    this.validateConnectHost();
     const ref = validateOpSecretRef(rawRef);
     const secrets = this.getRedactionSecrets();
     const res = await this.runner(['read', '--no-newline', '--', ref]);
     if (res.exitCode !== 0) {
       throw new Error(`1Password read failed (${res.exitCode}): ${redactLocalText(res.stderr, secrets).trim()}`);
+    }
+    if (res.truncated) {
+      throw new Error('1Password secret output exceeded maximum allowed size and was truncated; refusing to return partial secret value.');
     }
     return res.stdout;
   }
@@ -125,7 +176,13 @@ export class OnePasswordService {
   async verifyRef(rawRef: string): Promise<OnePasswordRefVerification> {
     const ref = validateOpSecretRef(rawRef);
     const value = await this.readSecret(ref);
-    const fingerprint = createHmac('sha256', EPHEMERAL_HMAC_KEY).update(value).digest('hex').slice(0, 12);
+    // Domain-separate by `ref` so identical secrets across different items cannot be correlated via fingerprint.
+    const fingerprint = createHmac('sha256', EPHEMERAL_HMAC_KEY)
+      .update(ref)
+      .update('\0')
+      .update(value)
+      .digest('hex')
+      .slice(0, 12);
     return {
       ref,
       present: value.length > 0,
@@ -135,31 +192,62 @@ export class OnePasswordService {
   }
 }
 
-export function createOnePasswordModule(service = new OnePasswordService()): GoodVibesModule {
+export interface OnePasswordSecretRefRegistry {
+  registerExternalRefResolver(
+    scheme: string,
+    resolver: (ref: string) => Promise<string | undefined> | string | undefined,
+  ): void;
+  unregisterExternalRefResolver(
+    scheme: string,
+    resolver?: (ref: string) => Promise<string | undefined> | string | undefined,
+  ): boolean;
+}
+
+export interface OnePasswordModuleOptions {
+  /**
+   * Optional `EncryptedSecretsStore` (or compatible registry) to wire automatic
+   * `op://` external reference resolution on module `setup()` and clean removal on `dispose()`.
+   */
+  readonly secretsStore?: OnePasswordSecretRefRegistry | undefined;
+}
+
+export function createOnePasswordModule(
+  service = new OnePasswordService(),
+  options?: OnePasswordModuleOptions,
+): GoodVibesModule {
+  const opResolver = async (ref: string): Promise<string> => service.readSecret(ref);
   return defineModule({
     manifest: {
       id: 'secrets-1password',
       name: '1Password Secrets',
       version: '4.0.0-alpha.1',
       kind: 'tool-pack',
-      description: '1Password CLI (op) vault metadata lookup and safe secret-reference verification (zero plaintext over RPC)',
+      description: '1Password CLI (op) vault metadata lookup, safe secret-reference verification, and op:// resolver integration (zero plaintext over RPC)',
       capabilities: ['onepassword.listItems', 'onepassword.verifyRef'],
     },
     setup(ctx) {
+      if (options?.secretsStore) {
+        options.secretsStore.registerExternalRefResolver('op', opResolver);
+      }
       ctx.registerRpc({
         method: 'onepassword.listItems',
-        riskClass: 'read',
-        description: 'List 1Password vault item metadata (never returns secret values)',
+        riskClass: 'admin',
+        description: 'List 1Password vault item metadata (owner/admin only; never returns secret values)',
         inputSchema: z.object({ vault: z.string().trim().min(1).optional() }).optional(),
         handler: async (p) => ({ items: await service.listItems(p?.vault) }),
       });
       ctx.registerRpc({
         method: 'onepassword.verifyRef',
-        riskClass: 'read',
-        description: 'Verify an op://vault/item/field reference resolves without returning plaintext',
+        riskClass: 'admin',
+        description: 'Verify an op://vault/item/field reference resolves without returning plaintext (owner/admin only)',
         inputSchema: z.object({ ref: z.string().min(6) }),
         handler: async (p) => service.verifyRef(p.ref),
       });
+    },
+    dispose() {
+      if (options?.secretsStore) {
+        options.secretsStore.unregisterExternalRefResolver('op', opResolver);
+      }
     },
   });
 }

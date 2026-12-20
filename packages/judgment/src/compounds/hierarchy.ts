@@ -1,6 +1,8 @@
 import { mapLimit } from '../patterns/common.ts';
 import { checkEachFixture, decisionHeader, fixtureCheck, type DecisionIdentity, type FixtureCheck, type NamedDecision } from '../batteries/decision.ts';
 import { choice, type EntryType, type JudgmentPort } from '../port/types.ts';
+import { captureChoiceAnswer } from '../port/answers.ts';
+import { JudgmentError } from '../port/errors.ts';
 import { LIMITS } from '../port/limits.ts';
 import type { Outcome } from '../readings/bands.ts';
 import { askAs, recordReadings, type CallOptions, type PatternHeader } from '../batteries/asking.ts';
@@ -51,7 +53,12 @@ const DEFAULT_INSTRUCTIONS = 'Which direct child category best matches this docu
 
 function subtree(tree: Tree, path: readonly string[]): Tree {
   let node = tree;
-  for (const label of path) node = node[label]!;
+  for (const label of path) {
+    if (!Object.hasOwn(node, label)) {
+      throw new JudgmentError('invalid-response', `hierarchy path references unknown child "${label}"`);
+    }
+    node = node[label]!;
+  }
   return node;
 }
 
@@ -83,11 +90,16 @@ const isLeaf = (tree: Tree, path: readonly string[]): boolean => Object.keys(sub
 /** A path extended by one child; a node with one child decides nothing and does not count. */
 function extend(candidate: Candidate, label: string, probabilities: Readonly<Record<string, number>>): Candidate {
   const deciding = Object.keys(probabilities).length > 1;
-  const logP = deciding ? Math.log(Math.max(probabilities[label]!, EPSILON)) : 0;
+  const raw = Object.hasOwn(probabilities, label) ? probabilities[label] : undefined;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || raw > 1) {
+    throw new JudgmentError('invalid-response', `hierarchy received invalid probability for child "${label}"`);
+  }
+  const logP = deciding ? Math.log(Math.max(raw, EPSILON)) : 0;
   return { path: [...candidate.path, label], logSum: candidate.logSum + logP, decisions: candidate.decisions + (deciding ? 1 : 0) };
 }
 
 function outcomeOf(score: number, spec: HierarchySpec): Outcome {
+  if (!Number.isFinite(score) || score < 0 || score > 1) return 'escalate';
   if (score >= spec.actAt) return 'act';
   return score >= spec.confirmAt ? 'confirm' : 'escalate';
 }
@@ -113,13 +125,32 @@ function leafCheck(fixture: HierarchySpec['fixtures'][number], walk: Walk): Fixt
 /** The probability of each direct child of `path`; a lone child is certain and is not asked. */
 async function childProbabilities(port: JudgmentPort, spec: HierarchySpec, state: EntryType, path: readonly string[], options: CallOptions) {
   const labels = Object.keys(subtree(spec.tree, path));
-  if (labels.length === 1) return { [labels[0]!]: 1 } as Readonly<Record<string, number>>;
+  if (labels.length === 1) {
+    const single: Record<string, number> = Object.create(null) as Record<string, number>;
+    single[labels[0]!] = 1;
+    return single as Readonly<Record<string, number>>;
+  }
   const instructions = spec.instructions ?? DEFAULT_INSTRUCTIONS;
   const asked = path.length === 0 ? instructions : { question: instructions, under: path.join(' > ') };
-  const question = choice(asked, Object.fromEntries(labels.map((label) => [label, null])));
+  const criteria: Record<string, null> = Object.create(null) as Record<string, null>;
+  for (const label of labels) criteria[label] = null;
+  const question = choice(asked, criteria);
   const result = await askAs(port, spec, 'hierarchy', state, { child: question }, options);
-  const { choice: picked, confidence, probabilities } = result.answers.child;
-  recordReadings(port, result, { path, child: picked, confidence });
+  const rawAnswers = result.answers && typeof result.answers === 'object' ? (result.answers as Readonly<Record<string, unknown>>) : undefined;
+  const rawChild = rawAnswers && Object.hasOwn(rawAnswers, 'child') ? rawAnswers['child'] : undefined;
+  const captured = captureChoiceAnswer(rawChild as Parameters<typeof captureChoiceAnswer>[0], labels);
+  if (!labels.includes(captured.choice)) {
+    throw new JudgmentError('invalid-response', `hierarchy ${spec.name}: model returned unknown child "${captured.choice}"`);
+  }
+  const probabilities: Record<string, number> = Object.create(null) as Record<string, number>;
+  for (const label of labels) {
+    const p = Object.hasOwn(captured.probabilities, label) ? captured.probabilities[label] : undefined;
+    if (typeof p !== 'number' || !Number.isFinite(p) || p < 0 || p > 1) {
+      throw new JudgmentError('invalid-response', `hierarchy ${spec.name}: missing or invalid probability for child "${label}"`);
+    }
+    probabilities[label] = p;
+  }
+  recordReadings(port, result, { path, child: captured.choice, confidence: captured.confidence });
   return probabilities as Readonly<Record<string, number>>;
 }
 

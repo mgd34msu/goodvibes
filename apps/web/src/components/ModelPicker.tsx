@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronRight, Cpu, Search, Sparkles, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { REASONING_EFFORTS, type ReasoningEffort } from '@goodvibes/contracts';
@@ -40,12 +40,35 @@ export function ModelPicker(props: {
   const [catalogByProvider, setCatalogByProvider] = useState<Record<string, string[]>>({});
   const [discoveredByProvider, setDiscoveredByProvider] = useState<Record<string, string[]>>({});
   const [discovering, setDiscovering] = useState(false);
+  const activeClientRef = useRef<GoodVibesClient | null>(client);
+  activeClientRef.current = client;
+  const prevClientRef = useRef<GoodVibesClient | null>(client);
+  const discoverGenRef = useRef(0);
 
   useEffect(() => {
-    if (!open || !client) return undefined;
+    if (prevClientRef.current !== client) {
+      prevClientRef.current = client;
+      discoverGenRef.current += 1;
+      setProviders([]);
+      setCatalogByProvider({});
+      setDiscoveredByProvider({});
+      setSelectedProviderId(null);
+      setDiscovering(false);
+    }
+  }, [client]);
+
+  useEffect(() => {
+    if (!open) {
+      discoverGenRef.current += 1;
+      setDiscovering(false);
+      return undefined;
+    }
+    if (!client) return undefined;
+    const reqClient = client;
     let cancelled = false;
     setSearch('');
     setCustomModel(currentModel);
+    setDiscovering(false);
     const applyCatalogModels = (models: ReadonlyArray<{ readonly id: string; readonly provider: string }> | undefined): void => {
       if (!Array.isArray(models) || models.length === 0) return;
       const grouped: Record<string, string[]> = {};
@@ -58,10 +81,10 @@ export function ModelPicker(props: {
       setCatalogByProvider(grouped);
     };
     void Promise.all([
-      client.call<{ providers: ProviderCatalogEntry[] }>('providers.list', {}).catch(() => ({ providers: [] })),
-      client.call<{ models: Array<{ id: string; provider: string }>; stale?: boolean }>('models.catalog', {}).catch(() => null),
+      reqClient.call<{ providers: ProviderCatalogEntry[] }>('providers.list', {}).catch(() => ({ providers: [] })),
+      reqClient.call<{ models: Array<{ id: string; provider: string }>; stale?: boolean }>('models.catalog', {}).catch(() => null),
     ]).then(([provRes, catRes]) => {
-      if (cancelled) return;
+      if (cancelled || activeClientRef.current !== reqClient) return;
       setProviders(provRes.providers ?? []);
       if (catRes) applyCatalogModels(catRes.models);
       const currentProv = currentModel.includes('/') ? currentModel.split('/')[0] : undefined;
@@ -72,19 +95,26 @@ export function ModelPicker(props: {
         setSelectedProviderId(firstCfg?.id ?? provRes.providers?.[0]?.id ?? null);
       }
       if (!catRes || catRes.stale) {
+        const reqGen = ++discoverGenRef.current;
         setDiscovering(true);
-        void client.call<{ models: Array<{ id: string; provider: string }> }>('models.refresh', { force: false })
+        void reqClient.call<{ models: Array<{ id: string; provider: string }> }>('models.refresh', { force: false })
           .then((refreshed) => {
-            if (!cancelled) applyCatalogModels(refreshed.models);
+            if (!cancelled && activeClientRef.current === reqClient && discoverGenRef.current === reqGen) {
+              applyCatalogModels(refreshed.models);
+            }
           })
           .catch(() => {})
           .finally(() => {
-            if (!cancelled) setDiscovering(false);
+            if (!cancelled && activeClientRef.current === reqClient && discoverGenRef.current === reqGen) {
+              setDiscovering(false);
+            }
           });
       }
     });
     return () => {
       cancelled = true;
+      discoverGenRef.current += 1;
+      setDiscovering(false);
     };
   }, [open, client, currentModel]);
 
@@ -233,23 +263,32 @@ export function ModelPicker(props: {
                   style={{ fontSize: 11, padding: '2px 8px', whiteSpace: 'nowrap', flexShrink: 0 }}
                   disabled={discovering}
                   onClick={async () => {
+                    const reqClient = client;
+                    if (!reqClient) return;
+                    const reqGen = ++discoverGenRef.current;
+                    const providerId = activeProvider.id;
                     setDiscovering(true);
                     try {
                       const [provRes, catRes] = await Promise.all([
-                        client.call<{ models: string[] }>('providers.discoverModels', { providerId: activeProvider.id }).catch(() => ({ models: [] })),
-                        client.call<{ models: Array<{ id: string; provider: string }> }>('models.refresh', { force: true, providerId: activeProvider.id }).catch(() => null),
+                        reqClient.call<{ models: string[] }>('providers.discoverModels', { providerId }).catch(() => ({ models: [] })),
+                        reqClient.call<{ models: Array<{ id: string; provider: string }> }>('models.refresh', { force: true, providerId }).catch(() => null),
                       ]);
+                      if (activeClientRef.current !== reqClient || discoverGenRef.current !== reqGen) return;
                       const nextModels = [
                         ...new Set([
                           ...(provRes.models ?? []),
-                          ...(catRes?.models ?? []).filter((m) => m.provider.toLowerCase() === activeProvider.id.toLowerCase()).map((m) => m.id),
+                          ...(catRes?.models ?? []).filter((m) => m.provider.toLowerCase() === providerId.toLowerCase()).map((m) => m.id),
                         ]),
                       ];
                       if (nextModels.length > 0) {
-                        setDiscoveredByProvider((prev) => ({ ...prev, [activeProvider.id]: nextModels }));
+                        setDiscoveredByProvider((prev) => ({ ...prev, [providerId]: nextModels }));
                       }
                     } catch { /* fallback to defaultModels */ }
-                    finally { setDiscovering(false); }
+                    finally {
+                      if (activeClientRef.current === reqClient && discoverGenRef.current === reqGen) {
+                        setDiscovering(false);
+                      }
+                    }
                   }}
                 >
                   {discovering ? 'Refreshing...' : 'Refresh Live Models'}

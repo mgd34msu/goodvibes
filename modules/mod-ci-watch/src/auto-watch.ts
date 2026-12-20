@@ -23,7 +23,6 @@ const GH_PR_CREATE_FLAG_WITH_VALUE = new Set([
   '--title', '-t',
   '--body', '-b',
   '--base', '-B',
-  '--repo', '-R',
   '--body-file', '-F',
   '--assignee', '-a',
   '--label', '-l',
@@ -64,10 +63,42 @@ function gitSubcommand(
       const target = literalDirectory(tokens[i + 1]);
       if (target === null) return null;
       current = enterDirectory(current, target);
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('-C') && token.length > 2) {
+      const target = literalDirectory(token.slice(2));
+      if (target === null) return null;
+      current = enterDirectory(current, target);
+      continue;
     }
     if (GIT_GLOBAL_WITH_VALUE.has(token)) i += 1;
   }
   return { index: -1, dir: current };
+}
+
+function parseGhRepoFlagToRemoteUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const direct = parseGitHubRemoteSlug(trimmed);
+  if (direct) {
+    return `https://github.com/${direct.owner}/${direct.repo}`;
+  }
+  const withoutHost = /^github\.com\//i.test(trimmed)
+    ? trimmed.slice('github.com/'.length)
+    : trimmed;
+  if (
+    withoutHost.includes('://')
+    || withoutHost.includes('?')
+    || withoutHost.includes('#')
+    || withoutHost.includes('\\')
+  ) {
+    return null;
+  }
+  const slug = parseOwnerRepoSegments(`/${withoutHost}`);
+  if (!slug) return null;
+  return `https://github.com/${slug.owner}/${slug.repo}`;
 }
 
 function isRemoteDeleteRefspec(refspec: string): boolean {
@@ -236,10 +267,40 @@ export function detectCiPushInCommand(command: string): DetectedCiPush | null {
     if (tokens[0] === 'gh' && tokens[1] === 'pr' && tokens[2] === 'create') {
       if (dirUnknown) continue;
       let branch: string | undefined;
-      let invalidHead = false;
+      let remoteUrl: string | undefined;
+      let invalidFlag = false;
       for (let i = 3; i < tokens.length; i++) {
         const tok = tokens[i]!;
         if (tok === '--') break;
+        if (tok === '--repo' || tok === '-R') {
+          const parsedUrl = parseGhRepoFlagToRemoteUrl(tokens[i + 1]);
+          if (parsedUrl === null) {
+            invalidFlag = true;
+            break;
+          }
+          remoteUrl = parsedUrl;
+          i += 1;
+          continue;
+        }
+        if (tok.startsWith('--repo=')) {
+          const parsedUrl = parseGhRepoFlagToRemoteUrl(tok.slice('--repo='.length));
+          if (parsedUrl === null) {
+            invalidFlag = true;
+            break;
+          }
+          remoteUrl = parsedUrl;
+          continue;
+        }
+        if (tok.startsWith('-R') && tok.length > 2) {
+          const rawVal = tok.startsWith('-R=') ? tok.slice(3) : tok.slice(2);
+          const parsedUrl = parseGhRepoFlagToRemoteUrl(rawVal);
+          if (parsedUrl === null) {
+            invalidFlag = true;
+            break;
+          }
+          remoteUrl = parsedUrl;
+          continue;
+        }
         if (GH_PR_CREATE_FLAG_WITH_VALUE.has(tok)) {
           i += 1;
           continue;
@@ -247,12 +308,12 @@ export function detectCiPushInCommand(command: string): DetectedCiPush | null {
         if (tok === '--head' || tok === '-H') {
           const rawHead = tokens[i + 1];
           if (!rawHead) {
-            invalidHead = true;
+            invalidFlag = true;
             break;
           }
           const normalized = normalizeBranchRef(rawHead);
           if (normalized === null && !isHeadRefspec(rawHead)) {
-            invalidHead = true;
+            invalidFlag = true;
           } else {
             branch = normalized ?? undefined;
           }
@@ -261,15 +322,24 @@ export function detectCiPushInCommand(command: string): DetectedCiPush | null {
           const rawHead = tok.slice('--head='.length);
           const normalized = normalizeBranchRef(rawHead);
           if (normalized === null && !isHeadRefspec(rawHead)) {
-            invalidHead = true;
+            invalidFlag = true;
+          } else {
+            branch = normalized ?? undefined;
+          }
+        } else if (tok.startsWith('-H') && tok.length > 2) {
+          const rawHead = tok.startsWith('-H=') ? tok.slice(3) : tok.slice(2);
+          const normalized = normalizeBranchRef(rawHead);
+          if (normalized === null && !isHeadRefspec(rawHead)) {
+            invalidFlag = true;
           } else {
             branch = normalized ?? undefined;
           }
         }
       }
-      if (invalidHead) continue;
+      if (invalidFlag) continue;
       return {
         kind: 'pr',
+        ...(remoteUrl ? { remoteUrl } : {}),
         ...(branch ? { branch } : {}),
         ...(dir ? { dir } : {}),
       };
@@ -457,13 +527,24 @@ export async function resolveGitPushTarget(
     return null;
   }
 
+  const gitRunOpts = {
+    cwd: repoDir,
+    workspaceRoot: repoDir,
+    timeoutMs: 5_000,
+    maxOutputBytes: 16_384,
+    env: {
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_CONFIG_NOSYSTEM: '1',
+    },
+  } as const;
+
   let slug: { readonly owner: string; readonly repo: string } | null;
   if (detected.remoteUrl !== undefined) {
     slug = parseGitHubRemoteSlug(detected.remoteUrl);
   } else {
     const remoteName = detected.remote ?? 'origin';
     if (!isSafeRemoteName(remoteName)) return null;
-    const remoteRes = await runContained(['git', 'remote', 'get-url', '--', remoteName], { cwd: repoDir, timeoutMs: 5_000 });
+    const remoteRes = await runContained(['git', 'remote', 'get-url', '--', remoteName], gitRunOpts);
     if (remoteRes.exitCode !== 0) return null;
     slug = parseGitHubRemoteSlug(remoteRes.stdout.trim());
   }
@@ -475,7 +556,7 @@ export async function resolveGitPushTarget(
       return null;
     }
   } else {
-    const branchRes = await runContained(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoDir, timeoutMs: 5_000 });
+    const branchRes = await runContained(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], gitRunOpts);
     if (branchRes.exitCode !== 0) return null;
     const resolvedBranch = branchRes.stdout.trim();
     if (!resolvedBranch || resolvedBranch === 'HEAD' || resolvedBranch.startsWith('-') || resolvedBranch.includes('..') || !/^[A-Za-z0-9._/@+-]+$/.test(resolvedBranch)) {

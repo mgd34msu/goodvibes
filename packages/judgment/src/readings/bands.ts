@@ -69,12 +69,29 @@ const thresholdsOf = (band: ConfidenceBand): number[] => (band.actAt === null ? 
 /** Outcomes from the lowest confidence to the highest; a confidence reaching n thresholds has the nth. */
 const RISING_OUTCOMES: readonly Outcome[] = ['escalate', 'confirm', 'act'];
 
-/** Throws unless every side's thresholds are orderedInUnit and, for a yes/no band, no probability could confirm both sides. */
+/** Minimum per-side auto-act threshold for yes/no bands so neither side can auto-act near coin-flip. */
+const MIN_YES_NO_ACT_AT = 0.55;
+
+/**
+ * Throws unless every side's thresholds are orderedInUnit and, for a yes/no band,
+ * both sides strictly exceed 0.5 on confirmAt and meet the 0.55 floor on actAt
+ * (when non-null), making side inversion or overlapping confirmation impossible.
+ */
 export function assertBand(band: ConfidenceBand | YesNoBand): void {
-  const sides = 'yes' in band ? [band.yes, band.no] : [band];
-  const ordered = sides.every((side) => orderedInUnit(thresholdsOf(side)));
-  const overlapping = 'yes' in band && band.yes.confirmAt + band.no.confirmAt <= 1;
-  if (!ordered || overlapping) throw new RangeError(`band thresholds out of order or overlapping: ${JSON.stringify(band)}`);
+  const isYesNo = 'yes' in band;
+  const sides = isYesNo ? [band.yes, band.no] : [band];
+  const validTypes = sides.every(
+    (side) =>
+      typeof side.confirmAt === 'number'
+      && (side.actAt === null || typeof side.actAt === 'number'),
+  );
+  const ordered = validTypes && sides.every((side) => orderedInUnit(thresholdsOf(side)));
+  const invalidYesNo = isYesNo && sides.some(
+    (side) => side.confirmAt <= 0.5 || (side.actAt !== null && side.actAt < MIN_YES_NO_ACT_AT),
+  );
+  if (!ordered || invalidYesNo) {
+    throw new RangeError(`band thresholds out of order, overlapping, or asymmetric: ${JSON.stringify(band)}`);
+  }
 }
 
 /**
@@ -91,7 +108,8 @@ export function assertChoiceBand(owner: string, band: ChoiceBand, options: reado
   }
 }
 
-/** The outcome a confidence reaches in a band. */
+/** The outcome a confidence reaches in a band. Non-finite or out-of-unit values fail closed to 'escalate'. */
 export function outcomeForConfidence(confidence: number, band: ConfidenceBand): Outcome {
+  if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1) return 'escalate';
   return RISING_OUTCOMES[thresholdsOf(band).filter((threshold) => confidence >= threshold).length]!;
 }

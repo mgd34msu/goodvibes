@@ -2,10 +2,14 @@ import type { EntryType, JsonValue, Question, Questions } from './types.ts';
 
 /**
  * How a backend's wire carries a request's shared context.
- * `state-head`: the wire has no request-level field for it, so it rides once
- * at the head of the state, which every question is evaluated with.
+ * - `state-head`: the wire has no request-level field for it, so it rides once
+ *   at the head of the state, which every question is evaluated with.
+ * - `question-instructions`: the backend places question instructions in a
+ *   higher-privilege system role and treats state as untrusted user data, so
+ *   shared rules must ride in each governed question's instructions and never
+ *   inside `state`.
  */
-export type SharedContextForm = 'state-head';
+export type SharedContextForm = 'state-head' | 'question-instructions';
 
 /** The state key the shared context rides under on a `state-head` wire. */
 export const SHARED_CONTEXT_KEY = 'evaluator_rules';
@@ -36,7 +40,10 @@ const plainObject = (value: unknown): value is Readonly<Record<string, JsonValue
  */
 export function prefixInstructions<T extends Question>(question: T, text: string): T {
   const { instructions } = question;
-  if (typeof instructions === 'string') return { ...question, instructions: text + instructions };
+  if (typeof instructions === 'string') {
+    const separator = text.length > 0 && !/\s$/.test(text) && instructions.length > 0 && !/^\s/.test(instructions) ? '\n\n' : '';
+    return { ...question, instructions: text + separator + instructions };
+  }
   const lead = text.trimEnd();
   return { ...question, instructions: instructions === undefined || instructions === null ? lead : [lead, instructions] };
 }
@@ -87,6 +94,8 @@ export function placeSharedContext(
       if (plainObject(state) && !Object.hasOwn(state, SHARED_CONTEXT_KEY)) {
         return { state: { [SHARED_CONTEXT_KEY]: sharedContext, ...state }, questions: prefixSome(questions, applies, SHARED_CONTEXT_POINTER) };
       }
+      return { state, questions: prefixSome(questions, applies, sharedContext) };
+    case 'question-instructions':
       return { state, questions: prefixSome(questions, applies, sharedContext) };
   }
 }

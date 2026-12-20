@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { redactLocalText } from '@goodvibes/redaction';
 import type { SafeRegex } from '@goodvibes/sandbox';
 import {
   compileSafeTriggerRegex,
@@ -60,18 +62,48 @@ export class StreamLineProcessor {
 
   constructor(config: StreamWatcherConfig) {
     this.id = config.id;
-    this.eventType = config.eventType;
+    this.eventType = redactLocalText(config.eventType.trim());
     this.matchRe = config.matchPattern ? compileSafeTriggerRegex(config.matchPattern, 'Stream matchPattern') : null;
     this.excludeRe = config.excludePattern ? compileSafeTriggerRegex(config.excludePattern, 'Stream excludePattern') : null;
-    this.dedupTtlMs = Math.max(0, config.dedupTtlMs ?? DEFAULT_DEDUP_TTL_MS);
-    this.maxQueue = Math.max(1, Math.min(config.maxQueue ?? DEFAULT_MAX_QUEUE, 10_000));
-    this.maxLineChars = Math.max(64, Math.min(config.maxLineChars ?? DEFAULT_MAX_LINE_CHARS, 65_536));
+    const rawDedupTtl = config.dedupTtlMs ?? DEFAULT_DEDUP_TTL_MS;
+    this.dedupTtlMs = Number.isFinite(rawDedupTtl) ? Math.max(0, rawDedupTtl) : DEFAULT_DEDUP_TTL_MS;
+    const rawMaxQueue = config.maxQueue ?? DEFAULT_MAX_QUEUE;
+    this.maxQueue = Number.isFinite(rawMaxQueue) ? Math.max(1, Math.min(Math.floor(rawMaxQueue), 10_000)) : DEFAULT_MAX_QUEUE;
+    const rawMaxLine = config.maxLineChars ?? DEFAULT_MAX_LINE_CHARS;
+    this.maxLineChars = Number.isFinite(rawMaxLine) ? Math.max(64, Math.min(Math.floor(rawMaxLine), 65_536)) : DEFAULT_MAX_LINE_CHARS;
+  }
+
+  private evictDedupHead(now: number): void {
+    // Map preserves insertion order; entries are deleted before re-insertion so the head is oldest.
+    // O(1) amortized: stop as soon as the head entry is not expired.
+    while (this.dedupSeen.size > 0) {
+      const first = this.dedupSeen.entries().next();
+      if (first.done) break;
+      const [k, ts] = first.value;
+      if (now - ts >= this.dedupTtlMs) {
+        this.dedupSeen.delete(k);
+      } else {
+        break;
+      }
+    }
+    while (this.dedupSeen.size > MAX_DEDUP_ENTRIES) {
+      const first = this.dedupSeen.keys().next();
+      if (first.done) break;
+      this.dedupSeen.delete(first.value);
+    }
   }
 
   private processCompleteLine(rawLine: string, now: number, forceTruncated = false): void {
     const clean = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
     if (clean.length === 0) return;
     this.linesSeen += 1;
+
+    // Drop immediately if the queue is already full so we do not waste CPU or poison dedupSeen
+    // for events that were never enqueued.
+    if (this.queue.length >= this.maxQueue) {
+      this.droppedTotal += 1;
+      return;
+    }
 
     let truncated = forceTruncated || clean.length > MAX_TRIGGER_PAYLOAD_CHARS;
     let line = redactPayloadForExtraction(clean);
@@ -88,27 +120,22 @@ export class StreamLineProcessor {
     this.matched += 1;
 
     if (this.dedupTtlMs > 0) {
-      const prevAt = this.dedupSeen.get(line);
+      const dedupKey = createHash('sha256').update(line).digest('hex');
+      const prevAt = this.dedupSeen.get(dedupKey);
       if (prevAt !== undefined && now - prevAt < this.dedupTtlMs) {
         this.deduped += 1;
         return;
       }
-      this.dedupSeen.set(line, now);
+      if (prevAt !== undefined) {
+        this.dedupSeen.delete(dedupKey);
+      }
+      // Queue capacity was verified above, so this event will be enqueued.
+      this.dedupSeen.set(dedupKey, now);
       if (this.dedupSeen.size > MAX_DEDUP_ENTRIES) {
-        // Evict expired first, then oldest
-        for (const [k, ts] of this.dedupSeen.entries()) {
-          if (now - ts >= this.dedupTtlMs || this.dedupSeen.size > MAX_DEDUP_ENTRIES) {
-            this.dedupSeen.delete(k);
-          }
-          if (this.dedupSeen.size <= MAX_DEDUP_ENTRIES) break;
-        }
+        this.evictDedupHead(now);
       }
     }
 
-    if (this.queue.length >= this.maxQueue) {
-      this.droppedTotal += 1;
-      return;
-    }
     this.queue.push({
       watcherId: this.id,
       eventType: this.eventType,

@@ -2,7 +2,7 @@ import { createInterface, emitKeypressEvents } from 'node:readline';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { getTerminalWidth } from './renderer.ts';
 import { ansiBold, ansiWrap, resolveTuiTheme, type TuiThemePalette } from './themes.ts';
-import { getDisplayWidth, truncateDisplay } from './width.ts';
+import { deleteLastCodePoint, getDisplayWidth, truncateDisplay } from './width.ts';
 
 export interface PickerItem {
   readonly id: string;
@@ -230,6 +230,12 @@ export async function runInteractivePicker(options: {
       try { render(); } catch { /* ignore */ }
     };
 
+    const onExitRestore = (): void => {
+      if (!settled) {
+        try { stdin.setRawMode(Boolean(prevRaw)); } catch { /* ignore */ }
+      }
+    };
+
     const finish = (choice: PickerItem | null): void => {
       if (settled) return;
       settled = true;
@@ -238,6 +244,8 @@ export async function runInteractivePicker(options: {
       stdin.off('close', onEnd);
       process.off('SIGINT', onAbort);
       process.off('SIGTERM', onAbort);
+      process.off('SIGHUP', onAbort);
+      process.off('exit', onExitRestore);
       process.stdout.off('resize', onResize);
       try { stdin.setRawMode(Boolean(prevRaw)); } catch { /* ignore */ }
       if (renderedLines > 0) {
@@ -280,7 +288,7 @@ export async function runInteractivePicker(options: {
           return;
         }
         if (key?.name === 'backspace') {
-          query = query.slice(0, -1);
+          query = deleteLastCodePoint(query);
           cursor = 0;
           render();
           return;
@@ -300,6 +308,8 @@ export async function runInteractivePicker(options: {
     stdin.once('close', onEnd);
     process.once('SIGINT', onAbort);
     process.once('SIGTERM', onAbort);
+    process.once('SIGHUP', onAbort);
+    process.once('exit', onExitRestore);
     process.stdout.on('resize', onResize);
     try {
       render();

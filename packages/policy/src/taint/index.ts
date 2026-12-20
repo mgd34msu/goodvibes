@@ -27,6 +27,13 @@ export {
   type TaintSource,
 } from './content-taint.ts';
 export {
+  exactMatchFieldsForOutgoing,
+  extractOutgoingFieldsForTool,
+  extractOutgoingTaintSpecForTool,
+  stripQuotedFieldsForTool,
+  type OutgoingTaintSpec,
+} from './outgoing-fields.ts';
+export {
   assertScreeningOperation,
   captureScreeningOperation,
   createClassicProtectedSourceOwner,

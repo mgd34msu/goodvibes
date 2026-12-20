@@ -114,12 +114,20 @@ export function validateQuestions(questions: Questions): void {
       case 'noul':
         break;
       case 'choice': {
-        const count = Object.keys(question.criteria).length;
+        const optionNames = Object.keys(question.criteria);
+        const count = optionNames.length;
         if (count < LIMITS.minChoiceOptions || count > LIMITS.maxChoiceOptions) {
           throw new JudgmentError(
             'invalid-request',
             `choice "${name}" has ${count} options; allowed ${LIMITS.minChoiceOptions} to ${LIMITS.maxChoiceOptions}`,
             { reason: count < LIMITS.minChoiceOptions ? 'too-few-options' : 'too-many-options' },
+          );
+        }
+        if (optionNames.some((option) => option.trim().length === 0)) {
+          throw new JudgmentError(
+            'invalid-request',
+            `choice "${name}" has an empty option name`,
+            { reason: 'empty-option-name' },
           );
         }
         break;

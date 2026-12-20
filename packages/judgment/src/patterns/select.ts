@@ -11,7 +11,6 @@ import { mapLimit } from './common.ts';
 export { NONE };
 
 const MAX_CANDIDATES = LIMITS.maxChoiceOptions - 1;
-const FIT_REFERENCE = 'Apply the complete selectionFitInstructions in state to this exact candidate.';
 
 /** The selection settings a selector or a compound's recheck pass needs. */
 export interface SelectionConfig {
@@ -77,22 +76,43 @@ function assertCandidates(decision: string, ids: readonly string[]): void {
   if (!usableIds(ids)) throw new RangeError(`selector ${decision}: candidate ids must be unique and not "${NONE}"`);
 }
 
-function selectionQuestions(config: Pick<SelectionConfig, 'instructions'>, ids: readonly string[]): Record<string, Question> {
-  const options: Record<string, EntryType> = { ...Object.fromEntries(ids.map((id) => [id, null])), [NONE]: 'None of the candidates does what is needed.' };
+function selectionQuestions(
+  config: Pick<SelectionConfig, 'instructions' | 'fitInstructions'>,
+  ids: readonly string[],
+): Record<string, Question> {
+  const options: Record<string, EntryType> = Object.create(null) as Record<string, EntryType>;
+  for (const id of ids) options[id] = null;
+  options[NONE] = 'None of the candidates does what is needed.';
   const questions: Record<string, Question> = { pick: choice(config.instructions, options) };
-  ids.forEach((id, index) => {
-    questions[`fits_${index}`] = noul({ question: FIT_REFERENCE, candidate: `\`candidates[${index}]\` (id ${JSON.stringify(id)})` });
+  ids.forEach((_id, index) => {
+    questions[`fits_${index}`] = noul({
+      question: config.fitInstructions,
+      candidate: `\`candidates[${index}]\``,
+    });
   });
   return questions;
 }
 
 /** Exact selector wire input, shared with consumers validating retained receipts. */
-export function buildSelectionInput(config: Pick<SelectionConfig, 'instructions' | 'fitInstructions'>,
-  context: JsonValue, candidates: readonly Candidate[]): { readonly state: EntryType; readonly questions: Record<string, Question> } {
+export function buildSelectionInput(
+  config: Pick<SelectionConfig, 'instructions' | 'fitInstructions'>,
+  context: JsonValue,
+  candidates: readonly Candidate[],
+): { readonly state: EntryType; readonly questions: Record<string, Question> } {
   return {
-    state: { context, candidates: candidates.map(({ id, content }) => ({ id, content })), selectionFitInstructions: config.fitInstructions },
-    questions: selectionQuestions(config, candidates.map(candidate => candidate.id)),
+    state: { context, candidates: candidates.map(({ id, content }) => ({ id, content })) },
+    questions: selectionQuestions(config, candidates.map((candidate) => candidate.id)),
   };
+}
+
+function mergeFits(...maps: readonly Readonly<Record<string, YesNoReading>>[]): Record<string, YesNoReading> {
+  const merged: Record<string, YesNoReading> = Object.create(null) as Record<string, YesNoReading>;
+  for (const map of maps) {
+    for (const [id, reading] of Object.entries(map)) {
+      merged[id] = reading;
+    }
+  }
+  return merged;
 }
 
 /**
@@ -139,11 +159,11 @@ async function partitionAndSelect(port: JudgmentPort, request: SelectionRequest,
   // Candidate fit questions also consume context. Keep all evidence and all
   // candidates, partitioning by both provider limits rather than choice count alone.
   const groups: Candidate[][] = [];
-  const baseTokens = estimateTokens({ context: request.context, candidates: [], selectionFitInstructions: config.fitInstructions }) + estimateTokens(selectionQuestions(config, []));
+  const baseTokens = estimateTokens({ context: request.context, candidates: [] }) + estimateTokens(selectionQuestions(config, []));
   let group: Candidate[] = [], tokens = baseTokens;
   for (const candidate of candidates) {
     const added = estimateTokens(candidate) + estimateTokens({ [candidate.id]: null })
-      + estimateTokens(noul({ question: FIT_REFERENCE, candidate: `\`candidates[${MAX_CANDIDATES}]\` (id ${JSON.stringify(candidate.id)})` })) + 4;
+      + estimateTokens(noul({ question: config.fitInstructions, candidate: `\`candidates[${MAX_CANDIDATES}]\`` })) + 4;
     // A group fits the small context a decision model reads in one request; more groups run side by side.
     if (group.length && (group.length >= MAX_CANDIDATES || tokens + added > LIMITS.maxStateWithQuestionTokens)) {
       groups.push(group); group = []; tokens = baseTokens;
@@ -164,7 +184,14 @@ async function selectGroups(port: JudgmentPort, request: SelectionRequest, group
   // serial within each worker, so nested tournaments cannot multiply concurrency.
   const completed = await mapLimit(groups, parallel ? 4 : 1, async group => {
     try {
-      signal.throwIfAborted();
+      if (signal.aborted) {
+        const reason: unknown = signal.reason;
+        if (reason instanceof JudgmentError) throw reason;
+        if (reason instanceof DOMException && reason.name === 'TimeoutError') {
+          throw new JudgmentError('unavailable', 'the judgment deadline passed', { reason: 'deadline-missed' });
+        }
+        throw new JudgmentError('aborted', 'the judgment call was cancelled');
+      }
       return await partitionAndSelect(port, { ...request, candidates: group, options: { ...request.options, signal } }, false);
     } catch (error) {
       if (!failed) { failed = true; failure = error; abort.abort(error); }
@@ -190,7 +217,7 @@ async function selectGroups(port: JudgmentPort, request: SelectionRequest, group
   const unresolved = rounds.filter(round => round.outcome !== 'act');
   const outcome = [final, ...unresolved].some(round => round.outcome === 'escalate') ? 'escalate'
     : [final, ...unresolved].some(round => round.outcome === 'confirm') ? 'confirm' : 'act';
-  return { ...final, outcome, fits: Object.assign({}, ...rounds.map(round => round.fits), final.fits),
+  return { ...final, outcome, fits: mergeFits(...rounds.map((round) => round.fits), final.fits),
     recordAction(action) { for (const round of rounds) round.recordAction(action); if (winners.length) final.recordAction(action); } };
 }
 
@@ -208,10 +235,16 @@ async function askSelection(port: JudgmentPort, request: SelectionRequest, parti
     const middle = Math.ceil(candidates.length / 2);
     return selectGroups(port, request, [candidates.slice(0, middle), candidates.slice(middle)], parallel);
   }
-  const answers = result.answers as Record<string, unknown>;
-  const pick = readChoice(answers['pick'] as Parameters<typeof readChoice>[0], config.band);
-  const fits = Object.fromEntries(ids.map((id, index) => [id, readYesNo(answers[`fits_${index}`] as Parameters<typeof readYesNo>[0], config.fitBand)]));
-  const winnerFit = fits[pick.choice];
+  const answers = result.answers && typeof result.answers === 'object' ? (result.answers as Readonly<Record<string, unknown>>) : undefined;
+  const rawPick = answers && Object.hasOwn(answers, 'pick') ? answers['pick'] : undefined;
+  const pick = readChoice(rawPick as Parameters<typeof readChoice>[0], config.band, [...ids, NONE]);
+  const fits: Record<string, YesNoReading> = Object.create(null) as Record<string, YesNoReading>;
+  ids.forEach((id, index) => {
+    const key = `fits_${index}`;
+    const rawFit = answers && Object.hasOwn(answers, key) ? answers[key] : undefined;
+    fits[id] = readYesNo(rawFit as Parameters<typeof readYesNo>[0], config.fitBand);
+  });
+  const winnerFit = Object.hasOwn(fits, pick.choice) ? fits[pick.choice] : undefined;
   const outcome = selectionOutcome(pick, winnerFit);
   // A fitting winner is reported even when escalated, so a reviewer sees what was picked.
   const chosen = winnerFit?.verdict === 'yes' ? pick.choice : undefined;

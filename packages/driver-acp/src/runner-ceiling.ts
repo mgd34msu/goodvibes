@@ -1,7 +1,7 @@
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { resolvePathPreservingSymlinksBeforeDotDot } from '@goodvibes/driver-core';
 
 /**
  * Deterministic ACP Runner Ceiling lifted from `main@0793f5bee:platform/acp/runner-ceiling.ts`:
@@ -58,6 +58,8 @@ export const ACP_PATH_INPUT_KEYS: readonly string[] = [
   'root',
   'basePath',
   'base_path',
+  'grantRoot',
+  'grant_root',
 ];
 
 export interface AcpRunnerCeilingTask {
@@ -79,32 +81,338 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+const ACP_COMMAND_INPUT_KEYS: ReadonlySet<string> = new Set([
+  'command',
+  'commandText',
+  'command_text',
+  'cmd',
+  'script',
+  'argv',
+  'args',
+  'cmd_base64',
+  'commands',
+]);
+
+function hasRawInputCommandPayload(rawInput: unknown): boolean {
+  if (!isPlainObject(rawInput)) return false;
+  const checkObj = (obj: Record<string, unknown>, depth: number): boolean => {
+    if (depth > 3) return true;
+    for (const k of ACP_COMMAND_INPUT_KEYS) {
+      if (Object.hasOwn(obj, k) && obj[k] !== undefined) return true;
+    }
+    for (const nestedKey of ['metadata', 'subject'] as const) {
+      const sub = obj[nestedKey];
+      if (isPlainObject(sub) && checkObj(sub, depth + 1)) return true;
+    }
+    return false;
+  };
+  return checkObj(rawInput, 0);
+}
+
+const ACP_WRITE_PAYLOAD_KEYS = ['edits', 'file_ops', 'notebook_operations', 'file_changes', 'fileChanges'] as const;
+const ACP_FS_PERM_KEYS = ['fileSystem', 'filesystem', 'file_system'] as const;
+
+function hasAcpPatchPayload(val: unknown): boolean {
+  if (val === null || val === undefined) return false;
+  if (Array.isArray(val)) return val.length > 0;
+  if (isPlainObject(val)) return true;
+  if (typeof val === 'string') return val.trim().length > 0;
+  return true;
+}
+
+/**
+ * Deterministically extract all target file paths referenced by a patch string
+ * (`apply_patch` headers, `diff --git`, `rename`/`copy`, and unified diff `---`/`+++` headers).
+ * Fails closed whenever a non-empty patch cannot be deterministically parsed to explicit paths.
+ */
+function extractPatchTargetPaths(
+  patchText: string,
+): { readonly ok: true; readonly paths: readonly string[] } | { readonly ok: false; readonly reason: string } {
+  if (patchText.includes('\0')) {
+    return { ok: false, reason: 'NUL byte in patch payload' };
+  }
+  const normalized = patchText.replace(/\r\n/g, '\n');
+  const trimmed = normalized.trim();
+  if (!trimmed) {
+    return { ok: true, paths: [] };
+  }
+  const lines = normalized.split('\n');
+  const paths: string[] = [];
+  const addPath = (raw: string): string | null => {
+    const cleaned = raw.trim();
+    if (!cleaned) return 'empty target path in patch header';
+    if (/[\x00-\x1f\x7f]/.test(cleaned)) {
+      return 'control character in patch header path';
+    }
+    if (cleaned.includes('"')) {
+      return `quoted/ambiguous path "${cleaned.slice(0, 80)}" in patch header`;
+    }
+    const strippedTs = cleaned
+      .replace(/\s+\d{4}-\d{2}-\d{2}(?:[T\s].*)?$/, '')
+      .replace(/\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+.*$/i, '')
+      .trim();
+    if (!strippedTs) return 'empty target path in patch header';
+    if (/\s/.test(strippedTs) && /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(strippedTs)) {
+      return `ambiguous whitespace traversal "${strippedTs.slice(0, 80)}" in patch header`;
+    }
+    if (!paths.includes(strippedTs)) paths.push(strippedTs);
+    return null;
+  };
+  const parseDiffTargets = (
+    rawField: string,
+    stripPrefix?: 'a/' | 'b/' | 'ab/',
+  ): readonly string[] | null | { readonly err: string } => {
+    const target = rawField.split('\t')[0]?.trim() ?? '';
+    if (!target) return { err: 'empty diff file header' };
+    if (target === '/dev/null') return null;
+    if (target.includes('"')) {
+      return { err: `quoted/ambiguous diff path "${target.slice(0, 80)}"` };
+    }
+    const matchesPrefix =
+      stripPrefix === 'ab/'
+        ? target.startsWith('a/') || target.startsWith('b/')
+        : Boolean(stripPrefix && target.startsWith(stripPrefix));
+    if (matchesPrefix) {
+      const stripped = target.slice(2).trim();
+      if (!stripped) return { err: `empty diff path after "${target.slice(0, 2)}" prefix` };
+      // If `..` appears after `a/`/`b/`, check BOTH `-p1` stripped AND `-p0` unstripped interpretations.
+      return /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(target) ? [stripped, target] : [stripped];
+    }
+    return [target];
+  };
+  const addDiffTargets = (targets: readonly string[] | null): string | null => {
+    if (!targets) return null;
+    for (const t of targets) {
+      const err = addPath(t);
+      if (err) return err;
+    }
+    return null;
+  };
+
+  let sawApplyPatchHeader = false;
+  let inApplyPatchHunk = false;
+  const standalonePlusMinusLines: Array<{ readonly kind: 'minus' | 'plus'; readonly rest: string }> = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (/^GIT binary patch\b/.test(line) || /^Binary files /.test(line)) {
+      return { ok: false, reason: 'unverifiable binary patch payload under writeScope' };
+    }
+    if (/^\*\*\* (?:Begin Patch|End Patch|End of File)\s*$/.test(line)) {
+      inApplyPatchHunk = false;
+      continue;
+    }
+    const applyMatch = /^\*\*\* (?:Update File|Add File|Delete File|Move to):(.*)$/.exec(line);
+    if (applyMatch) {
+      sawApplyPatchHeader = true;
+      inApplyPatchHunk = false;
+      const err = addPath(applyMatch[1] ?? '');
+      if (err) return { ok: false, reason: err };
+      continue;
+    }
+    if (sawApplyPatchHeader && line.startsWith('@@')) {
+      inApplyPatchHunk = true;
+      continue;
+    }
+    if (/^\*\*\* \d+(?:,\d+)? \*{4}\s*$/.test(line)) {
+      continue;
+    }
+    if (line.startsWith('*** ')) {
+      const oldTargets = parseDiffTargets(line.slice(4), 'a/');
+      if (oldTargets && 'err' in oldTargets) return { ok: false, reason: oldTargets.err };
+      const errOld = addDiffTargets(oldTargets);
+      if (errOld) return { ok: false, reason: errOld };
+      const nextLine = lines[i + 1];
+      if (nextLine !== undefined && nextLine.startsWith('--- ')) {
+        const newTargets = parseDiffTargets(nextLine.slice(4), 'b/');
+        if (newTargets && 'err' in newTargets) return { ok: false, reason: newTargets.err };
+        if (oldTargets === null && newTargets === null) {
+          return { ok: false, reason: 'unverifiable context diff targeting only /dev/null' };
+        }
+        const errNew = addDiffTargets(newTargets);
+        if (errNew) return { ok: false, reason: errNew };
+        i += 1;
+      }
+      continue;
+    }
+    const indexMatch = /^Index:(.*)$/i.exec(line);
+    if (indexMatch) {
+      const idxTargets = parseDiffTargets(indexMatch[1] ?? '');
+      if (idxTargets && 'err' in idxTargets) return { ok: false, reason: idxTargets.err };
+      if (idxTargets === null) {
+        return { ok: false, reason: 'unverifiable Index: /dev/null patch header' };
+      }
+      const err = addDiffTargets(idxTargets);
+      if (err) return { ok: false, reason: err };
+      continue;
+    }
+    if (line.startsWith('diff --git ')) {
+      const rest = line.slice('diff --git '.length);
+      const gitMatch = /^a\/(\S+) b\/(\S+)$/.exec(rest);
+      if (!gitMatch) {
+        return { ok: false, reason: `unverifiable "diff --git" header "${line.slice(0, 80)}"` };
+      }
+      const errA = addPath(gitMatch[1]!);
+      if (errA) return { ok: false, reason: errA };
+      const errB = addPath(gitMatch[2]!);
+      if (errB) return { ok: false, reason: errB };
+      continue;
+    }
+    const renameMatch = /^(?:rename|copy) (?:from|to) (.+)$/.exec(line);
+    if (renameMatch) {
+      const err = addPath(renameMatch[1]!);
+      if (err) return { ok: false, reason: err };
+      continue;
+    }
+    if (line.startsWith('--- ')) {
+      const nextLine = lines[i + 1];
+      if (nextLine !== undefined && nextLine.startsWith('+++ ')) {
+        const oldTargets = parseDiffTargets(line.slice(4), 'a/');
+        if (oldTargets && 'err' in oldTargets) return { ok: false, reason: oldTargets.err };
+        const newTargets = parseDiffTargets(nextLine.slice(4), 'b/');
+        if (newTargets && 'err' in newTargets) return { ok: false, reason: newTargets.err };
+        if (oldTargets === null && newTargets === null) {
+          return { ok: false, reason: 'unverifiable unified diff targeting only /dev/null' };
+        }
+        const errOld = addDiffTargets(oldTargets);
+        if (errOld) return { ok: false, reason: errOld };
+        const errNew = addDiffTargets(newTargets);
+        if (errNew) return { ok: false, reason: errNew };
+        i += 1;
+        continue;
+      }
+      if (nextLine !== undefined && /^\*{15}\s*$/.test(nextLine)) {
+        const ctxTargets = parseDiffTargets(line.slice(4), 'ab/');
+        if (ctxTargets && 'err' in ctxTargets) return { ok: false, reason: ctxTargets.err };
+        const err = addDiffTargets(ctxTargets);
+        if (err) return { ok: false, reason: err };
+        continue;
+      }
+      if (!sawApplyPatchHeader || !inApplyPatchHunk) {
+        standalonePlusMinusLines.push({ kind: 'minus', rest: line.slice(4) });
+      }
+      continue;
+    }
+    if (line.startsWith('+++ ') && (!sawApplyPatchHeader || !inApplyPatchHunk)) {
+      standalonePlusMinusLines.push({ kind: 'plus', rest: line.slice(4) });
+    }
+  }
+
+  for (const entry of standalonePlusMinusLines) {
+    const stripPrefix = entry.kind === 'minus' ? 'a/' : 'b/';
+    const targets = parseDiffTargets(entry.rest, stripPrefix);
+    if (targets && 'err' in targets) return { ok: false, reason: targets.err };
+    const err = addDiffTargets(targets);
+    if (err) return { ok: false, reason: err };
+  }
+
+  if (paths.length === 0) {
+    return { ok: false, reason: 'unverifiable patch payload lacking recognizable target file headers' };
+  }
+  return { ok: true, paths };
+}
+
+/**
+ * Detect whether an ACP `toolCall.rawInput` carries write-granting or file-mutating payloads
+ * (`permissions.fileSystem.write`, `permissions.filesystem.write`, `permissions.file_system.write`,
+ * `edits`, `file_ops`, `notebook_operations`, `file_changes`, `fileChanges`, patch payloads,
+ * deeply nested containers beyond depth 4, or malformed `permissions` containers) so read/think/
+ * search/fetch/execute tool calls can NEVER smuggle filesystem writes past `tools`, `writeScope`,
+ * `plan` mode, or the non-owner read-only boundary.
+ */
+export function hasRawInputWritePayload(rawInput: unknown): boolean {
+  if (!isPlainObject(rawInput)) return false;
+  const checkNode = (node: unknown, depth: number): boolean => {
+    if (node === null || node === undefined) return false;
+    if (depth > 4) {
+      return isPlainObject(node) || Array.isArray(node);
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (checkNode(item, depth + 1)) return true;
+      }
+      return false;
+    }
+    if (!isPlainObject(node)) return false;
+    if (Object.hasOwn(node, 'permissions') && node['permissions'] !== undefined && node['permissions'] !== null) {
+      const perms = node['permissions'];
+      if (!isPlainObject(perms)) return true;
+      for (const fsKey of ACP_FS_PERM_KEYS) {
+        if (!Object.hasOwn(perms, fsKey) || perms[fsKey] === undefined || perms[fsKey] === null) continue;
+        const fsPerm = perms[fsKey];
+        if (!isPlainObject(fsPerm)) return true;
+        if (Object.hasOwn(fsPerm, 'write') && fsPerm['write'] !== undefined && fsPerm['write'] !== null) {
+          const writeVal = fsPerm['write'];
+          if (!Array.isArray(writeVal) || writeVal.length > 0) return true;
+        }
+      }
+    }
+    for (const wk of ACP_WRITE_PAYLOAD_KEYS) {
+      if (Object.hasOwn(node, wk) && node[wk] !== undefined && node[wk] !== null) {
+        const v = node[wk];
+        if (!Array.isArray(v) || v.length > 0) return true;
+      }
+    }
+    if (Object.hasOwn(node, 'patch') && hasAcpPatchPayload(node['patch'])) return true;
+    if (Object.hasOwn(node, 'patches') && hasAcpPatchPayload(node['patches'])) return true;
+    for (const val of Object.values(node)) {
+      if ((isPlainObject(val) || Array.isArray(val)) && checkNode(val, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return checkNode(rawInput, 0);
+}
+
+function joinRawPath(base: string, tail: string): string {
+  if (!tail) return base;
+  if (isAbsolute(tail)) return tail;
+  if (base.endsWith('/') || (process.platform === 'win32' && base.endsWith('\\'))) {
+    return `${base}${tail}`;
+  }
+  return `${base}${sep}${tail}`;
+}
+
 function parseCeilingPath(raw: string, baseDir: string): { readonly ok: true; readonly resolved: string } | { readonly ok: false; readonly reason: string } {
   const trimmed = raw.trim();
   if (!trimmed) return { ok: false, reason: 'Empty target path' };
   if (/^~[^/]/.test(trimmed)) {
     return { ok: false, reason: `Unsupported tilde-user path "${trimmed}"` };
   }
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
-    if (!/^file:\/\//i.test(trimmed)) {
-      return { ok: false, reason: `Non-file URI scheme not allowed in writeScope: "${trimmed}"` };
+  if (/^file:/i.test(trimmed)) {
+    if (!/^file:\//i.test(trimmed)) {
+      return { ok: false, reason: `Invalid file: URI "${trimmed}"` };
     }
     try {
-      const fromUri = fileURLToPath(trimmed);
-      return { ok: true, resolved: resolvePathThroughSymlinks(fromUri) };
+      const fromUri = fileURLToPath(new URL(trimmed));
+      const resolvedUrlPath = resolvePathPreservingSymlinksBeforeDotDot(fromUri);
+      const withoutQueryOrHash = trimmed.split(/[?#]/, 1)[0] ?? trimmed;
+      const rawAuthorityStripped = withoutQueryOrHash.replace(/^file:\/\/(?:localhost)?/i, '').replace(/^file:/i, '');
+      const decodedRawPath = decodeURIComponent(rawAuthorityStripped);
+      if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(decodedRawPath)) {
+        const resolvedRawPath = resolvePathPreservingSymlinksBeforeDotDot(decodedRawPath);
+        if (resolvedRawPath !== resolvedUrlPath) {
+          return { ok: false, reason: `Ambiguous file: URI with symlink traversal "${trimmed}"` };
+        }
+      }
+      return { ok: true, resolved: resolvedUrlPath };
     } catch {
-      return { ok: false, reason: `Invalid file:// URI "${trimmed}"` };
+      return { ok: false, reason: `Invalid file: URI "${trimmed}"` };
     }
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    return { ok: false, reason: `Non-file URI scheme not allowed in writeScope: "${trimmed}"` };
   }
   let expanded = trimmed;
   if (trimmed === '~') {
     expanded = homedir();
   } else if (trimmed.startsWith('~/')) {
-    expanded = join(homedir(), trimmed.slice(2));
+    expanded = joinRawPath(homedir(), trimmed.slice(2));
   }
-  const abs = isAbsolute(expanded) ? resolve(expanded) : resolve(baseDir, expanded);
+  const rawCandidate = isAbsolute(expanded) ? expanded : joinRawPath(baseDir, expanded);
   try {
-    return { ok: true, resolved: resolvePathThroughSymlinks(abs) };
+    return { ok: true, resolved: resolvePathPreservingSymlinksBeforeDotDot(rawCandidate) };
   } catch (err) {
     return { ok: false, reason: `Cannot canonicalize target path "${trimmed}": ${err instanceof Error ? err.message : String(err)}` };
   }
@@ -128,25 +436,51 @@ export function runnerCeilingRefusal(
   task: AcpRunnerCeilingTask,
   toolCall: AcpToolCallCeilingInput,
 ): string | null {
-  const normalizedKind = (toolCall.kind ?? '').trim().toLowerCase();
-  const needs = Object.hasOwn(ACP_KIND_TOOLS, normalizedKind) ? ACP_KIND_TOOLS[normalizedKind]! : ['exec'];
+  const hasToolsCeiling = Boolean(task.tools && task.tools.length > 0);
+  const hasWriteScopeCeiling = Boolean(task.writeScope && task.writeScope.length > 0);
+  if ((hasToolsCeiling || hasWriteScopeCeiling) && toolCall.rawInput !== undefined && !isPlainObject(toolCall.rawInput)) {
+    return 'ACP runner ceiling failed closed: toolCall.rawInput must be a plain object';
+  }
+  const rawKind = (toolCall.kind ?? '').trim().toLowerCase();
+  const carriesCommandPayload = hasRawInputCommandPayload(toolCall.rawInput);
+  const carriesWritePayload = hasRawInputWritePayload(toolCall.rawInput);
 
-  // 1. Tool family ceiling
-  if (task.tools && task.tools.length > 0 && needs.length > 0) {
-    const allowedSet = new Set(task.tools.map((t) => t.trim().toLowerCase()));
-    const permitted = needs.some((n) => allowedSet.has(n));
-    if (!permitted) {
-      return `ACP runner ceiling refused kind "${toolCall.kind ?? 'unknown'}" (requires one of [${needs.join(', ')}]; allowed tools: [${task.tools.join(', ')}])`;
+  // 1. Tool family ceiling: evaluate the UNION of required capability groups (declared `rawKind`
+  //    PLUS any smuggled shell-command or write-mutation payload) so a smuggled payload can NEVER
+  //    replace or downgrade the declared kind's ceiling (e.g., `fetch` + `edits` under `tools: ['edit']`).
+  if (hasToolsCeiling) {
+    const allowedSet = new Set(task.tools!.map((t) => t.trim().toLowerCase()));
+    const rawNeeds = Object.hasOwn(ACP_KIND_TOOLS, rawKind) ? ACP_KIND_TOOLS[rawKind]! : ['exec'];
+    const capabilityChecks: Array<{ readonly desc: string; readonly needs: readonly string[] }> = [];
+    if (rawNeeds.length > 0) {
+      capabilityChecks.push({ desc: toolCall.kind ?? 'unknown', needs: rawNeeds });
+    }
+    if (carriesCommandPayload) {
+      capabilityChecks.push({
+        desc: `${toolCall.kind ?? 'unknown'} (contains shell command)`,
+        needs: ACP_KIND_TOOLS['execute']!,
+      });
+    }
+    if (carriesWritePayload) {
+      capabilityChecks.push({
+        desc: `${toolCall.kind ?? 'unknown'} (contains write payload)`,
+        needs: ACP_KIND_TOOLS['edit']!,
+      });
+    }
+    for (const check of capabilityChecks) {
+      if (!check.needs.some((n) => allowedSet.has(n))) {
+        return `ACP runner ceiling refused kind "${check.desc}" (requires one of [${check.needs.join(', ')}]; allowed tools: [${task.tools!.join(', ')}])`;
+      }
     }
   }
 
   // 2. Write scope ceiling
-  if (!task.writeScope || task.writeScope.length === 0) {
+  if (!hasWriteScopeCeiling) {
     return null;
   }
 
   const canonicalRoots: string[] = [];
-  for (const scopeEntry of task.writeScope) {
+  for (const scopeEntry of task.writeScope!) {
     const parsedRoot = parseCeilingPath(scopeEntry, task.workingDirectory);
     if (!parsedRoot.ok) {
       return `ACP runner ceiling failed closed: invalid writeScope root (${parsedRoot.reason})`;
@@ -154,14 +488,21 @@ export function runnerCeilingRefusal(
     canonicalRoots.push(parsedRoot.resolved);
   }
 
-  // Read-only / non-writing kinds are unaffected by writeScope
-  if (normalizedKind === 'read' || normalizedKind === 'search' || normalizedKind === 'fetch' || normalizedKind === 'think') {
-    return null;
+  // Arbitrary execution (declared or smuggled command) or unknown kinds can write anywhere -> unconditionally refused under writeScope
+  if (
+    carriesCommandPayload
+    || rawKind === 'execute'
+    || !Object.hasOwn(ACP_KIND_TOOLS, rawKind)
+  ) {
+    return `ACP runner ceiling refused "${carriesCommandPayload ? `${toolCall.kind ?? 'unknown'} (contains shell command)` : (toolCall.kind ?? 'unknown')}" under active writeScope (arbitrary execution cannot be write-scoped)`;
   }
 
-  // Arbitrary execution or unknown kinds can write anywhere -> unconditionally refused under writeScope
-  if (normalizedKind !== 'edit' && normalizedKind !== 'delete' && normalizedKind !== 'move') {
-    return `ACP runner ceiling refused "${toolCall.kind ?? 'unknown'}" under active writeScope (arbitrary execution cannot be write-scoped)`;
+  // Read-only / non-writing kinds (without shell command or write payloads) are unaffected by writeScope
+  if (
+    !carriesWritePayload
+    && (rawKind === 'read' || rawKind === 'search' || rawKind === 'fetch' || rawKind === 'think')
+  ) {
+    return null;
   }
 
   // For edit | delete | move: collect and verify ALL target paths across ALL declared base directories
@@ -173,21 +514,61 @@ export function runnerCeilingRefusal(
   const collectBaseDirs = (
     obj: Record<string, unknown>,
     parentBases: readonly string[],
+    depth = 0,
   ): { readonly ok: true; readonly bases: readonly string[] } | { readonly ok: false; readonly err: string } => {
     const found: string[] = [];
-    for (const dirKey of ['working_dir', 'cwd', 'workingDirectory'] as const) {
-      if (!Object.hasOwn(obj, dirKey) || obj[dirKey] === undefined) continue;
-      const val = obj[dirKey];
-      if (typeof val !== 'string' || !val.trim()) {
-        return { ok: false, err: `ACP runner ceiling failed closed: non-string ${dirKey} in toolCall.rawInput` };
-      }
-      for (const parentBase of parentBases) {
-        const parsedBase = parseCeilingPath(val, parentBase);
-        if (!parsedBase.ok) {
-          return { ok: false, err: `ACP runner ceiling failed closed: ${parsedBase.reason}` };
+    const inspectDirKeysOn = (targetObj: Record<string, unknown>, basesToResolve: readonly string[]): string | null => {
+      for (const dirKey of ['working_dir', 'cwd', 'workingDirectory'] as const) {
+        if (!Object.hasOwn(targetObj, dirKey) || targetObj[dirKey] === undefined) continue;
+        const val = targetObj[dirKey];
+        if (typeof val !== 'string' || !val.trim()) {
+          return `ACP runner ceiling failed closed: non-string ${dirKey} in toolCall.rawInput`;
         }
-        if (!found.includes(parsedBase.resolved)) found.push(parsedBase.resolved);
-        if (!allBaseDirs.includes(parsedBase.resolved)) allBaseDirs.push(parsedBase.resolved);
+        for (const parentBase of basesToResolve) {
+          const parsedBase = parseCeilingPath(val, parentBase);
+          if (!parsedBase.ok) {
+            return `ACP runner ceiling failed closed: ${parsedBase.reason}`;
+          }
+          if (!found.includes(parsedBase.resolved)) found.push(parsedBase.resolved);
+          if (!allBaseDirs.includes(parsedBase.resolved)) allBaseDirs.push(parsedBase.resolved);
+        }
+      }
+      return null;
+    };
+    const visitNestedDirs = (node: unknown, basesToResolve: readonly string[], curDepth: number): string | null => {
+      if (node === null || node === undefined) return null;
+      if (curDepth > 4) {
+        return (isPlainObject(node) || Array.isArray(node))
+          ? 'ACP runner ceiling failed closed: toolCall.rawInput nesting depth exceeded'
+          : null;
+      }
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const itemErr = visitNestedDirs(item, basesToResolve, curDepth + 1);
+          if (itemErr) return itemErr;
+        }
+        return null;
+      }
+      if (!isPlainObject(node)) return null;
+      const err = inspectDirKeysOn(node, basesToResolve);
+      if (err) return err;
+      const nextBases = found.length > 0 ? [...new Set([...basesToResolve, ...found])] : basesToResolve;
+      for (const val of Object.values(node)) {
+        if (isPlainObject(val) || Array.isArray(val)) {
+          const subErr = visitNestedDirs(val, nextBases, curDepth + 1);
+          if (subErr) return subErr;
+        }
+      }
+      return null;
+    };
+    const ownErr = inspectDirKeysOn(obj, parentBases);
+    if (ownErr) return { ok: false, err: ownErr };
+    const ownPlusParent = found.length > 0 ? [...new Set([...parentBases, ...found])] : parentBases;
+    // Also back-resolve sibling relative paths against ANY nested container's `working_dir`/`cwd`/`workingDirectory`
+    for (const val of Object.values(obj)) {
+      if (isPlainObject(val) || Array.isArray(val)) {
+        const nestedErr = visitNestedDirs(val, ownPlusParent, depth + 1);
+        if (nestedErr) return { ok: false, err: nestedErr };
       }
     }
     return { ok: true, bases: found.length > 0 ? [...new Set([...parentBases, ...found])] : parentBases };
@@ -231,6 +612,8 @@ export function runnerCeilingRefusal(
     'edits',
     'file_ops',
     'notebook_operations',
+    'file_changes',
+    'fileChanges',
     'locations',
     'files',
     'paths',
@@ -292,12 +675,79 @@ export function runnerCeilingRefusal(
       if (depth > 4) {
         return { err: 'ACP runner ceiling failed closed: toolCall.rawInput nesting depth exceeded', count: 0 };
       }
-      const baseRes = collectBaseDirs(obj, parentBases);
+      const baseRes = collectBaseDirs(obj, parentBases, depth);
       if (!baseRes.ok) return { err: baseRes.err, count: 0 };
       const baseDirs = baseRes.bases;
       let count = 0;
       for (const [key, value] of Object.entries(obj)) {
         if (key === 'working_dir' || key === 'cwd' || key === 'workingDirectory') continue;
+        if (key === 'patch' || key === 'patches') {
+          if (value === undefined || value === null) continue;
+          const inspectPatchValue = (
+            pVal: unknown,
+            pDepth: number,
+          ): { readonly err: string | null; readonly count: number } => {
+            if (pDepth > 4) {
+              return { err: 'ACP runner ceiling failed closed: toolCall.rawInput nesting depth exceeded', count: 0 };
+            }
+            if (typeof pVal === 'string') {
+              if (!pVal.trim()) return { err: null, count: 0 };
+              const parsedPatch = extractPatchTargetPaths(pVal);
+              if (!parsedPatch.ok) {
+                return { err: `ACP runner ceiling failed closed: ${parsedPatch.reason} in "${key}"`, count: 0 };
+              }
+              let added = 0;
+              for (const rawPath of parsedPatch.paths) {
+                for (const b of baseDirs) extractedPaths.push({ raw: rawPath, baseDir: b });
+                added += 1;
+              }
+              return { err: null, count: added };
+            }
+            if (Array.isArray(pVal)) {
+              let total = 0;
+              for (const item of pVal) {
+                if (typeof item === 'string') {
+                  if (!item.trim()) {
+                    return { err: `ACP runner ceiling failed closed: empty patch entry in "${key}"`, count: total };
+                  }
+                  const sub = inspectPatchValue(item, pDepth + 1);
+                  if (sub.err) return sub;
+                  if (sub.count === 0) {
+                    return { err: `ACP runner ceiling failed closed: unverifiable patch entry in "${key}"`, count: total };
+                  }
+                  total += sub.count;
+                } else if (isPlainObject(item)) {
+                  const sub = inspectObject(item, baseDirs, pDepth + 1);
+                  if (sub.err) return sub;
+                  if (sub.count === 0) {
+                    return { err: `ACP runner ceiling failed closed: unverifiable entry lacking path in "${key}"`, count: total };
+                  }
+                  total += sub.count;
+                } else if (Array.isArray(item)) {
+                  const sub = inspectPatchValue(item, pDepth + 1);
+                  if (sub.err) return sub;
+                  total += sub.count;
+                } else {
+                  return { err: `ACP runner ceiling failed closed: unverifiable entry in "${key}"`, count: total };
+                }
+              }
+              return { err: null, count: total };
+            }
+            if (isPlainObject(pVal)) {
+              const sub = inspectObject(pVal, baseDirs, pDepth + 1);
+              if (sub.err) return sub;
+              if (sub.count === 0) {
+                return { err: `ACP runner ceiling failed closed: unverifiable object lacking path in "${key}"`, count: 0 };
+              }
+              return sub;
+            }
+            return { err: `ACP runner ceiling failed closed: unverifiable "${key}" field (${typeof pVal})`, count: 0 };
+          };
+          const patchRes = inspectPatchValue(value, depth + 1);
+          if (patchRes.err) return patchRes;
+          count += patchRes.count;
+          continue;
+        }
         if (ACP_PATH_INPUT_KEYS.includes(key)) {
           if (typeof value === 'string' && value.trim()) {
             for (const b of baseDirs) extractedPaths.push({ raw: value, baseDir: b });
@@ -336,6 +786,28 @@ export function runnerCeilingRefusal(
             count += sub.count;
           }
         } else if (isPlainObject(value)) {
+          if (key === 'permissions') {
+            for (const fsKey of ACP_FS_PERM_KEYS) {
+              if (!Object.hasOwn(value, fsKey) || value[fsKey] === undefined || value[fsKey] === null) continue;
+              const fsPerm = value[fsKey];
+              if (!isPlainObject(fsPerm)) {
+                return { err: `ACP runner ceiling failed closed: malformed permissions.${fsKey}`, count };
+              }
+              if (Object.hasOwn(fsPerm, 'write') && fsPerm['write'] !== undefined && fsPerm['write'] !== null) {
+                const writeVal = fsPerm['write'];
+                if (!Array.isArray(writeVal)) {
+                  return { err: `ACP runner ceiling failed closed: non-array permissions.${fsKey}.write`, count };
+                }
+                const subWrite = inspectArray(writeVal, baseDirs, depth + 1, true, `permissions.${fsKey}.write`);
+                if (subWrite.err) return subWrite;
+                count += subWrite.count;
+              }
+            }
+            const sub = inspectObject(value, baseDirs, depth + 1);
+            if (sub.err) return sub;
+            count += sub.count;
+            continue;
+          }
           if (key === 'notebook_operations') {
             const sub = inspectObject(value, baseDirs, depth + 1);
             if (sub.err) return sub;
@@ -351,6 +823,8 @@ export function runnerCeilingRefusal(
           const sub = inspectObject(value, baseDirs, depth + 1);
           if (sub.err) return sub;
           count += sub.count;
+        } else if (key === 'permissions' && value !== undefined && value !== null) {
+          return { err: 'ACP runner ceiling failed closed: malformed permissions field', count };
         } else if (STRUCTURED_PATH_LIST_KEYS.has(key) && value !== undefined && value !== null) {
           return { err: `ACP runner ceiling failed closed: non-array structured path field "${key}"`, count };
         }
@@ -370,7 +844,11 @@ export function runnerCeilingRefusal(
   }
 
   if (extractedPaths.length === 0) {
-    return `ACP runner ceiling failed closed: "${normalizedKind}" tool call named zero target paths under writeScope`;
+    const writeKindLabel =
+      rawKind === 'edit' || rawKind === 'delete' || rawKind === 'move'
+        ? rawKind
+        : `${rawKind || 'unknown'} (contains write payload)`;
+    return `ACP runner ceiling failed closed: "${writeKindLabel}" tool call named zero target paths under writeScope`;
   }
 
   for (const entry of extractedPaths) {

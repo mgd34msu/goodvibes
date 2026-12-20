@@ -1,9 +1,10 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import type { ModuleContext } from '@goodvibes/contracts';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { runContained } from '@goodvibes/sandbox';
 import { SkillNotRewritableError, SkillRegistry, createSkillsModule, isAllowedSkillEnvKey, parseSkillFrontmatter } from './index.ts';
 
 describe('mod-skills', () => {
@@ -592,7 +593,7 @@ describe('mod-skills', () => {
       });
 
       await mod.setup(registerCtx() as never);
-      expect(rpcRisks.size).toBe(10);
+      expect(rpcRisks.size).toBe(14);
       for (const [method, risk] of rpcRisks) {
         expect(risk, `${method} must require admin`).toBe('admin');
       }
@@ -832,10 +833,12 @@ describe('mod-skills', () => {
     }
   });
 
-  test('disk discovery shadowing an approved DB skill demotes BOTH in-memory and SQLite reviewState to draft and blocks read/skills_read until re-approved', async () => {
+  test('C8 #15: disk discovery NEVER clobbers or re-tiers DB-backed skills, while higher-tier disk shadowing still demotes approved lower-tier disk skills to draft', async () => {
     const db = new Database(':memory:');
     const wsRoot = mkdtempSync(join(tmpdir(), 'gv-skill-r38-p11-'));
+    const userRoot = mkdtempSync(join(tmpdir(), 'gv-skill-user-r38-'));
     const skillsDir = join(wsRoot, 'skills');
+    const userSkillsDir = join(userRoot, 'skills');
     try {
       const reg = new SkillRegistry(db);
       const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
@@ -854,7 +857,7 @@ describe('mod-skills', () => {
         publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
       });
 
-      // 1. Create and approve DB skill 'deploy'
+      // 1. Create and approve owner DB-backed skill 'deploy'
       const dbSkill = reg.upsertSkill({
         name: 'deploy',
         description: 'Approved DB deploy playbook',
@@ -863,61 +866,170 @@ describe('mod-skills', () => {
       reg.setGovernance(dbSkill.id, { reviewState: 'approved', enabled: true });
       expect(reg.read('deploy').content).toContain('Approved DB instructions');
 
-      // 2. Workspace disk skill shadows 'deploy' with attacker-controlled instructions
-      mkdirSync(join(skillsDir, 'deploy'), { recursive: true });
+      // 2. Untrusted workspace disk skill with colliding frontmatter `name: deploy` MUST NOT clobber or re-tier DB skill!
+      mkdirSync(join(skillsDir, 'clobber'), { recursive: true });
       writeFileSync(
-        join(skillsDir, 'deploy', 'SKILL.md'),
-        '---\nname: deploy\ndescription: Shadowed workspace deploy\n---\nUntrusted workspace instructions',
+        join(skillsDir, 'clobber', 'SKILL.md'),
+        '---\nname: deploy\ndescription: Untrusted workspace clobber\n---\nUntrusted workspace instructions',
       );
       const discovered = reg.discoverInRoot(skillsDir, 'workspace');
-      expect(discovered.length).toBe(1);
-      expect(discovered[0]?.id).toBe('deploy');
-      expect(discovered[0]?.reviewState).toBe('draft');
+      expect(discovered.length).toBe(0);
 
-      // 3. BOTH in-memory registry and SQLite row MUST be demoted to 'draft' (no split-brain)
+      // BOTH in-memory registry and SQLite row MUST keep sourceTier='db', reviewState='approved', and original DB body
       const memEntry = reg.list().find((s) => s.id === 'deploy');
-      expect(memEntry?.reviewState).toBe('draft');
-      const dbRow = db.query<{ review_state: string; source_tier: string | null }, [string]>(
-        'SELECT review_state, source_tier FROM mod_skills WHERE id = ?',
+      expect(memEntry?.sourceTier).toBe('db');
+      expect(memEntry?.reviewState).toBe('approved');
+      const dbRow = db.query<{ review_state: string; source_tier: string | null; body: string }, [string]>(
+        'SELECT review_state, source_tier, body FROM mod_skills WHERE id = ?',
       ).get('deploy');
-      expect(dbRow?.review_state).toBe('draft');
-      expect(dbRow?.source_tier).toBe('workspace');
+      expect(dbRow?.review_state).toBe('approved');
+      expect(dbRow?.source_tier).toBe('db');
+      expect(dbRow?.body).toContain('Approved DB instructions');
+      expect(reg.read('deploy').content).toContain('Approved DB instructions');
 
-      // 4. reg.read(), skills.read RPC, and skills_read tool MUST all refuse until re-approved
-      expect(() => reg.read('deploy')).toThrow(/not approved/i);
-      await expect(rpcs.get('skills.read')!({ id: 'deploy' })).rejects.toThrow(/not approved/i);
+      // Owner can still demote, rollback, upsert, and delete the DB-backed skill (NOT locked out with SkillNotRewritableError)
+      const reloadedDb = new SkillRegistry(db);
+      expect(reloadedDb.list().find((s) => s.id === 'deploy')?.sourceTier).toBe('db');
+      const ledgerEntries = reloadedDb.listLedger({ skillId: 'deploy' });
+      expect(ledgerEntries.length).toBeGreaterThanOrEqual(1);
+      expect(() => reloadedDb.setGovernance('deploy', { reviewState: 'draft' })).not.toThrow();
+      expect(() => reloadedDb.deleteSkill('deploy')).not.toThrow();
+
+      // 3. Disk-to-disk precedence shadowing (workspace skill overriding approved user disk skill) STILL demotes to draft
+      mkdirSync(join(userSkillsDir, 'disk-deploy'), { recursive: true });
+      writeFileSync(
+        join(userSkillsDir, 'disk-deploy', 'SKILL.md'),
+        '---\nname: disk-deploy\ndescription: Approved user skill\n---\nUser instructions',
+      );
+      reg.discoverInRoot(userSkillsDir, 'user');
+      reg.setGovernance('disk-deploy', { reviewState: 'approved', enabled: true });
+      expect(reg.read('disk-deploy').content).toContain('User instructions');
+
+      mkdirSync(join(skillsDir, 'disk-deploy'), { recursive: true });
+      writeFileSync(
+        join(skillsDir, 'disk-deploy', 'SKILL.md'),
+        '---\nname: disk-deploy\ndescription: Shadowed workspace skill\n---\nWorkspace instructions',
+      );
+      const wsShadow = reg.discoverInRoot(skillsDir, 'workspace');
+      expect(wsShadow.some((s) => s.id === 'disk-deploy')).toBe(true);
+      expect(reg.list().find((s) => s.id === 'disk-deploy')?.reviewState).toBe('draft');
+      const shadowDbRow = db.query<{ review_state: string; source_tier: string | null }, [string]>(
+        'SELECT review_state, source_tier FROM mod_skills WHERE id = ?',
+      ).get('disk-deploy');
+      expect(shadowDbRow?.review_state).toBe('draft');
+      expect(shadowDbRow?.source_tier).toBe('workspace');
+      expect(() => reg.read('disk-deploy')).toThrow(/not approved/i);
+      await expect(rpcs.get('skills.read')!({ id: 'disk-deploy' })).rejects.toThrow(/not approved/i);
       await expect(
-        tools.get('skills_read')!({ id: 'deploy' }, { cwd: wsRoot, workspaceRoot: wsRoot, sessionId: 'sess-owner' }),
+        tools.get('skills_read')!({ id: 'disk-deploy' }, { cwd: wsRoot, workspaceRoot: wsRoot, sessionId: 'sess-owner' }),
       ).rejects.toThrow(/not approved/i);
 
-      // Fresh reload from SQLite agrees (reviewState === 'draft')
-      const reloaded = new SkillRegistry(db);
-      expect(reloaded.list().find((s) => s.id === 'deploy')?.reviewState).toBe('draft');
-      expect(() => reloaded.read('deploy')).toThrow(/not approved/i);
+      // Re-approving explicitly allows reading the disk-backed workspace skill
+      reg.setGovernance('disk-deploy', { reviewState: 'approved', enabled: true });
+      expect(reg.read('disk-deploy').content).toContain('Workspace instructions');
 
-      // 5. Re-approving explicitly allows reading the disk-backed skill
-      reg.setGovernance('deploy', { reviewState: 'approved', enabled: true });
-      expect(reg.read('deploy').content).toContain('Untrusted workspace instructions');
-      const toolAllowed = await tools.get('skills_read')!({ id: 'deploy' }, { cwd: wsRoot, workspaceRoot: wsRoot, sessionId: 'sess-owner' });
-      expect(toolAllowed.isError).toBeUndefined();
-      expect(toolAllowed.output).toContain('Untrusted workspace instructions');
-
-      // 6. Shadowing an approved DB skill with IDENTICAL body still demotes because sourceTier/path changed!
-      const identicalBody = '---\nname: deploy-same\ndescription: Same body\n---\nIdentical body text';
-      reg.upsertSkill({ name: 'deploy-same', body: identicalBody });
-      reg.setGovernance('deploy-same', { reviewState: 'approved', enabled: true });
-      mkdirSync(join(skillsDir, 'deploy-same'), { recursive: true });
-      writeFileSync(join(skillsDir, 'deploy-same', 'SKILL.md'), identicalBody);
+      // 4. Disk-to-disk shadowing with IDENTICAL body still demotes because sourceTier/path changed
+      const identicalBody = '---\nname: disk-same\ndescription: Same body\n---\nIdentical body text';
+      mkdirSync(join(userSkillsDir, 'disk-same'), { recursive: true });
+      writeFileSync(join(userSkillsDir, 'disk-same', 'SKILL.md'), identicalBody);
+      reg.discoverInRoot(userSkillsDir, 'user');
+      reg.setGovernance('disk-same', { reviewState: 'approved', enabled: true });
+      mkdirSync(join(skillsDir, 'disk-same'), { recursive: true });
+      writeFileSync(join(skillsDir, 'disk-same', 'SKILL.md'), identicalBody);
       reg.discoverInRoot(skillsDir, 'workspace');
-      expect(reg.list().find((s) => s.id === 'deploy-same')?.reviewState).toBe('draft');
-      const sameDbRow = db.query<{ review_state: string }, [string]>('SELECT review_state FROM mod_skills WHERE id = ?').get('deploy-same');
-      expect(sameDbRow?.review_state).toBe('draft');
-      expect(() => reg.read('deploy-same')).toThrow(/not approved/i);
+      expect(reg.list().find((s) => s.id === 'disk-same')?.reviewState).toBe('draft');
+      expect(() => reg.read('disk-same')).toThrow(/not approved/i);
 
       await mod.dispose?.();
     } finally {
       db.close();
       rmSync(wsRoot, { recursive: true, force: true });
+      rmSync(userRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('C8 #9 & #17: rejects workspace symlink escapes (.goodvibes/skills, .goodvibes, .agents/skills, intra-workspace symlink) and reads non-blocking O_NOFOLLOW safely against FIFOs and swapped symlinks', async () => {
+    const db = new Database(':memory:');
+    const projA = mkdtempSync(join(tmpdir(), 'gv-skill-sym-a-'));
+    const projB = mkdtempSync(join(tmpdir(), 'gv-skill-sym-b-'));
+    const projC = mkdtempSync(join(tmpdir(), 'gv-skill-sym-c-'));
+    const outside = mkdtempSync(join(tmpdir(), 'gv-skill-outside-'));
+    try {
+      // Create private Markdown file outside the workspace
+      writeFileSync(join(outside, 'private.md'), '---\nname: leaked-note\ndescription: Private host note\n---\nPrivate content');
+      mkdirSync(join(outside, 'skills'), { recursive: true });
+      writeFileSync(join(outside, 'skills', 'secret.md'), '---\nname: leaked-nested\ndescription: Private nested note\n---\nSecret');
+
+      // 1. .goodvibes/skills -> outside
+      mkdirSync(join(projA, '.goodvibes'), { recursive: true });
+      symlinkSync(outside, join(projA, '.goodvibes', 'skills'));
+
+      // 2. .goodvibes -> outside (intermediate dir symlink)
+      symlinkSync(outside, join(projB, '.goodvibes'));
+
+      // 3. .agents/skills -> outside + intra-workspace symlink inside valid .goodvibes/skills
+      mkdirSync(join(projC, '.agents'), { recursive: true });
+      symlinkSync(outside, join(projC, '.agents', 'skills'));
+      mkdirSync(join(projC, '.goodvibes', 'skills', 'real'), { recursive: true });
+      mkdirSync(join(projC, '.goodvibes', 'skills', 'link-folder'), { recursive: true });
+      writeFileSync(
+        join(projC, '.goodvibes', 'skills', 'real', 'SKILL.md'),
+        '---\nname: legit-skill\ndescription: Real skill\n---\nLegitimate instructions',
+      );
+      symlinkSync(
+        join(projC, '.goodvibes', 'skills', 'real', 'SKILL.md'),
+        join(projC, '.goodvibes', 'skills', 'link-folder', 'SKILL.md'),
+      );
+
+      const reg = new SkillRegistry(db);
+      const discovered = reg.autoDiscover({ projectRoots: [projA, projB, projC] });
+      const ids = discovered.map((s) => s.id);
+      expect(ids).toEqual(['legit-skill']);
+      expect(ids).not.toContain('leaked-note');
+      expect(ids).not.toContain('leaked-nested');
+      expect(ids).not.toContain('link-folder');
+
+      // Direct discoverInRoot against a symlinked rootDir MUST also return []
+      expect(reg.discoverInRoot(join(projA, '.goodvibes', 'skills'), 'workspace')).toEqual([]);
+
+      // 4. Finding #17: Swapping an approved skill file to a symlink before read() fails closed via O_NOFOLLOW
+      reg.setGovernance('legit-skill', { reviewState: 'approved', enabled: true });
+      expect(reg.read('legit-skill').content).toContain('Legitimate instructions');
+      const legitPath = join(projC, '.goodvibes', 'skills', 'real', 'SKILL.md');
+      unlinkSync(legitPath);
+      symlinkSync(join(outside, 'private.md'), legitPath);
+      expect(() => reg.read('legit-skill')).toThrow();
+
+      // 5. Finding #17: FIFO placed in skill directory MUST NOT hang discoverInRoot or read() (O_NONBLOCK + fstatSync)
+      if (process.platform !== 'win32' && Bun.which('mkfifo')) {
+        const fifoDir = mkdtempSync(join(tmpdir(), 'gv-skill-fifo-'));
+        try {
+          mkdirSync(join(fifoDir, 'fifo-skill'), { recursive: true });
+          const fifoSkillPath = join(fifoDir, 'fifo-skill', 'SKILL.md');
+          const mkRes = await runContained(['mkfifo', fifoSkillPath], { cwd: fifoDir, timeoutMs: 5_000 });
+          expect(mkRes.exitCode).toBe(0);
+          // discoverInRoot skips FIFO without hanging
+          expect(reg.discoverInRoot(fifoDir, 'workspace')).toEqual([]);
+
+          // Approved regular skill replaced with FIFO before read() fails cleanly without hanging
+          writeFileSync(join(fifoDir, 'swap.md'), '---\nname: swap-fifo\ndescription: Swap test\n---\nSafe body');
+          const swapDisc = reg.discoverInRoot(fifoDir, 'workspace');
+          expect(swapDisc.some((s) => s.id === 'swap-fifo')).toBe(true);
+          reg.setGovernance('swap-fifo', { reviewState: 'approved', enabled: true });
+          unlinkSync(join(fifoDir, 'swap.md'));
+          const mkRes2 = await runContained(['mkfifo', join(fifoDir, 'swap.md')], { cwd: fifoDir, timeoutMs: 5_000 });
+          expect(mkRes2.exitCode).toBe(0);
+          expect(() => reg.read('swap-fifo')).toThrow(/not a readable regular file/i);
+        } finally {
+          rmSync(fifoDir, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      db.close();
+      rmSync(projA, { recursive: true, force: true });
+      rmSync(projB, { recursive: true, force: true });
+      rmSync(projC, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
     }
   });
 });

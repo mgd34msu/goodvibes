@@ -681,9 +681,10 @@ describe('mod-email', () => {
         }],
       });
       const msgObj = graphSentPayload?.['message'] as Record<string, unknown>;
-      expect(msgObj['internetMessageHeaders']).toEqual([
-        { name: 'In-Reply-To', value: '<orig-1@example.test>' },
-        { name: 'References', value: '<root@example.test> <orig-1@example.test>' },
+      expect(msgObj['internetMessageHeaders']).toBeUndefined();
+      expect(msgObj['singleValueExtendedProperties']).toEqual([
+        { id: 'String 0x1042', value: '<orig-1@example.test>' },
+        { id: 'String 0x1039', value: '<root@example.test> <orig-1@example.test>' },
       ]);
       expect(msgObj['attachments']).toEqual([{
         '@odata.type': '#microsoft.graph.fileAttachment',
@@ -2877,7 +2878,7 @@ describe('mod-email', () => {
       expect(acc.emailAddress).not.toContain(extraSecret);
       expect(acc.label).toContain('[REDACTED]');
 
-      const exp = svc.supervisor.addExpectation({ label: `Waiting for ${extraSecret}` });
+      const exp = svc.supervisor.addExpectation({ label: `Waiting for ${extraSecret}`, subjectPattern: 'receipt' });
       expect(exp.label).not.toContain(extraSecret);
       expect(exp.label).toContain('[REDACTED]');
       svc.dispose();

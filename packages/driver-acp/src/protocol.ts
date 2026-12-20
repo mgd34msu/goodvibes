@@ -12,7 +12,7 @@ export const ACP_HANDSHAKE_TIMEOUT_MS = 15_000;
 export const MAX_ACP_NDJSON_LINE_CHARS = 16 * 1024 * 1024;
 export const ACP_CHILD_GRACE_MS = 250;
 export const ACP_CHILD_FORCED_EXIT_MS = 5_000;
-export const MAX_ACP_OUTPUT_BYTES = 64 * 1024;
+export const MAX_ACP_OUTPUT_BYTES = 4 * 1024 * 1024;
 
 export type AcpPermissionOptionKind = 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always';
 
@@ -57,8 +57,8 @@ export function wellFormedPermissionOptions(raw: unknown): AcpPermissionOption[]
 
 /**
  * Select the exact ACP permission outcome for a GoodVibes decision:
- * - Approved + remembered (`scope === 'session' | 'workspace' | 'always'`): prefers `'allow_always'`, falls back to `'allow_once'`.
- * - Approved one-shot (`scope === 'once'`): ONLY `'allow_once'` (NEVER widens one-shot approval to `'allow_always'`!).
+ * - Approved (ANY scope): ONLY `'allow_once'` — NEVER widens external ACP agent permissions
+ *   to `'allow_always'` so GoodVibes PolicyGate evaluates hard rails on every subsequent call.
  * - Denied + remembered: prefers `'reject_always'`, falls back to `'reject_once'`.
  * - Denied one-shot: ONLY `'reject_once'`.
  * - If duplicate options share the chosen kind, or no matching option exists, fails closed with `{ outcome: { outcome: 'cancelled' } }`.
@@ -69,7 +69,7 @@ export function permissionOutcomeFor(
 ): AcpPermissionResponseResult {
   const remembered = decision.scope !== undefined && decision.scope !== 'once';
   const preference: readonly AcpPermissionOptionKind[] = decision.approved
-    ? (remembered ? ['allow_always', 'allow_once'] : ['allow_once'])
+    ? ['allow_once']
     : (remembered ? ['reject_always', 'reject_once'] : ['reject_once']);
 
   for (const kind of preference) {

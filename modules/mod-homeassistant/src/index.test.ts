@@ -175,8 +175,19 @@ describe('mod-homeassistant', () => {
       expect(states).toEqual([{ entity_id: 'light.study', state: 'on' }]);
       expect(seenHostHeader).toBe(`127.0.0.1:${server.port}`);
 
-      // External hostname with default fetch routes through pinned node:http request (NEVER unpinned fetch!)
+      // External hostname over https:// with default fetch routes through pinned node:https request (NEVER unpinned fetch!)
       const extClient = new HomeAssistantClient(
+        fetch,
+        {
+          HOME_ASSISTANT_URL: 'https://ha-ext-r19.example.test:8123',
+          HOME_ASSISTANT_TOKEN: 'ha-r19-tok',
+        },
+        async () => [{ address: '93.184.216.34' }],
+      );
+      await expect(extClient.listStates()).rejects.toThrow(/Blocked outbound node:https request/);
+
+      // External hostname over cleartext http:// resolving to a public IP is refused before any socket dial
+      const cleartextExtClient = new HomeAssistantClient(
         fetch,
         {
           HOME_ASSISTANT_URL: 'http://ha-ext-r19.example.test:8123',
@@ -184,13 +195,13 @@ describe('mod-homeassistant', () => {
         },
         async () => [{ address: '93.184.216.34' }],
       );
-      await expect(extClient.listStates()).rejects.toThrow(/Blocked outbound node:http request/);
+      await expect(cleartextExtClient.listStates()).rejects.toThrow(/cleartext http:\/\//i);
     } finally {
       server.stop(true);
     }
   });
 
-  test('ha_list_states tool declares riskClass "network" matching ha.states RPC', async () => {
+  test('ha_list_states declares riskClass "network" while ha_call_service declares hard-boundary "admin"', async () => {
     const rpcRisk = new Map<string, string>();
     const toolRisk = new Map<string, string>();
     const mod = createHomeAssistantModule();
@@ -201,7 +212,7 @@ describe('mod-homeassistant', () => {
     await mod.setup(haCtx as ModuleContext);
     expect(rpcRisk.get('ha.states')).toBe('admin');
     expect(toolRisk.get('ha_list_states')).toBe('network');
-    expect(toolRisk.get('ha_call_service')).toBe('network');
+    expect(toolRisk.get('ha_call_service')).toBe('admin');
     await mod.dispose?.();
   });
 
@@ -684,5 +695,56 @@ describe('mod-homeassistant', () => {
     } finally {
       db.close();
     }
+  });
+
+  test('generic actuation services fail closed on opaque target selectors, group entities, or missing entity_id', async () => {
+    let fetchCalls = 0;
+    const client = new HomeAssistantClient(async () => {
+      fetchCalls += 1;
+      return Response.json([]);
+    });
+    client.configure('http://homeassistant.local:8123', 'ha-tok-f1');
+
+    const blockedPayloads: Array<Record<string, unknown>> = [
+      { area_id: 'garage' },
+      { device_id: 'dev-garage-1' },
+      { floor_id: 'ground' },
+      { label_id: 'doors' },
+      { target: { area_id: 'garage' } },
+      { target: { device_id: ['dev-1'] } },
+      { target: { floor_id: 'ground' } },
+      { target: { label_id: 'security' } },
+      { entity_id: 'light.office', area_id: 'garage' },
+      { target: { entity_id: 'light.office', label_id: 'doors' } },
+      { entity_id: 'group.garage_all' },
+      { target: { entity_id: ['light.office', 'group.entries'] } },
+      { entity_id: 'all' },
+      {},
+      { target: 'invalid' },
+      { entity_id: ['light.office', 42] },
+    ];
+
+    for (const service of ['turn_on', 'turn_off', 'toggle'] as const) {
+      for (const payload of blockedPayloads) {
+        await expect(client.callService('homeassistant', service, payload)).rejects.toThrow(/physical-security/i);
+      }
+    }
+    expect(fetchCalls).toBe(0);
+
+    // Explicit non-physical-security entity_id is permitted without ownerConfirmedPhysicalSecurity
+    await expect(client.callService('homeassistant', 'turn_on', { entity_id: 'light.office' })).resolves.toBeDefined();
+    await expect(
+      client.callService('homeassistant', 'toggle', { target: { entity_id: ['light.office', 'switch.desk'] } }),
+    ).resolves.toBeDefined();
+    expect(fetchCalls).toBe(2);
+
+    // Explicit ownerConfirmedPhysicalSecurity: true allows opaque/group targets
+    await expect(
+      client.callService('homeassistant', 'turn_on', { area_id: 'garage' }, { ownerConfirmedPhysicalSecurity: true }),
+    ).resolves.toBeDefined();
+    await expect(
+      client.callService('homeassistant', 'toggle', { entity_id: 'group.garage_all' }, { ownerConfirmedPhysicalSecurity: true }),
+    ).resolves.toBeDefined();
+    expect(fetchCalls).toBe(4);
   });
 });

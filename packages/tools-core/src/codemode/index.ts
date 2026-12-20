@@ -7,15 +7,22 @@ import { redactLocalText } from '@goodvibes/redaction';
 import { codemodeClassifyBattery } from '../batteries.ts';
 import type { CoreToolDefinition, ToolExecutionContext, ToolRegistry } from '../index.ts';
 import { getToolJsonSchema } from '../index.ts';
+import { assertNoPluginImportMacros } from '../plugins/sandbox-worker.ts';
 import {
   CODEMODE_INTERRUPT_ABORTED,
   CODEMODE_INTERRUPT_RUNNING,
   CODEMODE_INTERRUPT_TIMEOUT,
+  CODEMODE_JOBS_PER_POLL,
+  CODEMODE_MAX_CONCURRENT_TOOL_CALLS,
+  CODEMODE_MAX_TOTAL_TOOL_CALLS,
   executeCodemodeInQuickJS,
+  type CodemodeDeterministicOptions,
   type CodemodeExecutionResult,
   type CodemodeToolCaller,
   type CodemodeToolDescriptor,
 } from './sandbox-worker.ts';
+
+export { CODEMODE_JOBS_PER_POLL, type CodemodeDeterministicOptions };
 
 /**
  * QuickJS-WASM `codemode` tool + nested `codemode_classify` / `codemode_generate_images` tools,
@@ -27,6 +34,7 @@ export interface CodemodeSettings {
   readonly timeoutMs?: number | undefined;
   readonly maxMemoryMb?: number | undefined;
   readonly maxOutputTokens?: number | undefined;
+  readonly deterministic?: CodemodeDeterministicOptions | undefined;
 }
 
 const DEFAULT_CODEMODE_TIMEOUT_MS = 120_000;
@@ -78,10 +86,14 @@ function spillOverflowOutput(fullText: string, maxChars: number): { readonly tex
 }
 
 /**
- * Transpile TypeScript codemode source into an async IIFE while rejecting any `import` or `export` declarations.
+ * Transpile TypeScript codemode source into an async IIFE while rejecting any `import`, `export`,
+ * or Bun import attribute macro declarations BEFORE `Bun.Transpiler` ever parses the code.
  */
 export function transpileCodemodeTypeScript(source: string): string {
   const wrapped = `async function __codemode_main__() {\n${source}\n}\n__codemode_main__();\n`;
+  // Tree-sitter AST validation MUST run before Bun.Transpiler.scan(), which otherwise evaluates
+  // Bun `with { type: "macro" }` / `assert { type: "macro" }` imports directly in the host process.
+  assertNoPluginImportMacros(wrapped, '.ts', 'codemode.ts', { forbidAllImportsAndExports: true });
   const transpiler = new Bun.Transpiler({ loader: 'ts', target: 'browser', macro: {} });
   const scanned = transpiler.scan(wrapped);
   if (scanned.imports.length > 0 || scanned.exports.length > 0) {
@@ -90,11 +102,7 @@ export function transpileCodemodeTypeScript(source: string): string {
   return transpiler.transformSync(wrapped);
 }
 
-/**
- * Run transpiled JS in an isolated Worker thread backed by `SharedArrayBuffer` Atomics interrupt
- * (falling back cleanly to current-thread QuickJS-WASM when running inside compiled `/$bunfs/` binaries).
- */
-export async function runCodemodeSandbox(options: {
+export interface CodemodeOptions {
   readonly code: string;
   readonly toolDescriptors: readonly CodemodeToolDescriptor[];
   readonly initialStore?: Readonly<Record<string, unknown>> | undefined;
@@ -103,7 +111,14 @@ export async function runCodemodeSandbox(options: {
   readonly signal?: AbortSignal | undefined;
   readonly callTool: CodemodeToolCaller;
   readonly useWorker?: boolean | undefined;
-}): Promise<CodemodeExecutionResult> {
+  readonly deterministic?: CodemodeDeterministicOptions | undefined;
+}
+
+/**
+ * Run transpiled JS in an isolated Worker thread backed by `SharedArrayBuffer` Atomics interrupt
+ * (falling back cleanly to current-thread QuickJS-WASM when running inside compiled `/$bunfs/` binaries).
+ */
+export async function runCodemodeSandbox(options: CodemodeOptions): Promise<CodemodeExecutionResult> {
   const jsCode = transpileCodemodeTypeScript(options.code);
   const timeoutMs = Math.max(50, options.timeoutMs ?? DEFAULT_CODEMODE_TIMEOUT_MS);
   const maxMemoryMb = options.maxMemoryMb ?? DEFAULT_CODEMODE_MAX_MEMORY_MB;
@@ -140,6 +155,7 @@ export async function runCodemodeSandbox(options: {
         timeoutMs,
         maxMemoryMb,
         interruptBuf,
+        ...(options.deterministic ? { deterministic: options.deterministic } : {}),
         callTool: options.callTool,
       });
     } finally {
@@ -208,6 +224,9 @@ export async function runCodemodeSandbox(options: {
       });
     };
 
+    let inFlightToolCalls = 0;
+    let totalWorkerToolCalls = 0;
+
     worker.onmessage = (ev: MessageEvent) => {
       const msg = ev.data as
         | { type: 'done'; result: CodemodeExecutionResult }
@@ -219,6 +238,26 @@ export async function runCodemodeSandbox(options: {
       }
       if (msg.type === 'tool-call') {
         if (settled) return;
+        if (inFlightToolCalls >= CODEMODE_MAX_CONCURRENT_TOOL_CALLS) {
+          worker.postMessage({
+            type: 'tool-result',
+            callId: msg.callId,
+            ok: false,
+            error: `codemode concurrent tool call limit (${CODEMODE_MAX_CONCURRENT_TOOL_CALLS}) exceeded.`,
+          });
+          return;
+        }
+        if (totalWorkerToolCalls >= CODEMODE_MAX_TOTAL_TOOL_CALLS) {
+          worker.postMessage({
+            type: 'tool-result',
+            callId: msg.callId,
+            ok: false,
+            error: `codemode total tool call limit (${CODEMODE_MAX_TOTAL_TOOL_CALLS}) exceeded.`,
+          });
+          return;
+        }
+        inFlightToolCalls += 1;
+        totalWorkerToolCalls += 1;
         void Promise.resolve()
           .then(() => options.callTool(msg.name, msg.args))
           .then(
@@ -233,7 +272,10 @@ export async function runCodemodeSandbox(options: {
                 });
               }
             },
-          );
+          )
+          .finally(() => {
+            inFlightToolCalls = Math.max(0, inFlightToolCalls - 1);
+          });
       }
     };
 
@@ -245,6 +287,7 @@ export async function runCodemodeSandbox(options: {
       timeoutMs,
       maxMemoryMb,
       interruptBuf,
+      ...(options.deterministic ? { deterministic: options.deterministic } : {}),
     });
   });
 }
@@ -364,6 +407,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
           name: t.name,
           description: t.description,
           schema: getToolJsonSchema(t),
+          ...(t.exposure ? { exposure: t.exposure } : {}),
         }));
 
       let sessionStore = sessionStores.get(ctx.sessionId);
@@ -416,6 +460,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
           timeoutMs: effectiveTimeout,
           maxMemoryMb,
           signal: localAbort.signal,
+          ...(host.settings?.deterministic ? { deterministic: host.settings.deterministic } : {}),
           callTool,
         });
       } catch (err) {
@@ -460,9 +505,12 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
     },
   };
 
-  return [
+  const out: CoreToolDefinition[] = [
     codemodeTool as CoreToolDefinition,
     classifyTool as CoreToolDefinition,
-    generateImagesTool as CoreToolDefinition,
   ];
+  if (host.generateImages) {
+    out.push(generateImagesTool as CoreToolDefinition);
+  }
+  return out;
 }

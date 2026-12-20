@@ -2,10 +2,15 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   PhoneNodeExecutor,
+  attachDaemonDispatch,
   clearPhoneNodeIdentity,
+  createBrowserCapabilityBindings,
+  drainPendingPhoneCommands,
   loadPhoneNodeIdentity,
+  parseDispatchEnvelope,
   savePhoneNodeIdentity,
   type ExecutedWorkStatus,
+  type PhoneNodeDispatchClient,
 } from './phone-node.ts';
 import {
   PUSH_DEVICE_ID_KEY,
@@ -35,6 +40,9 @@ class MemoryStorage {
 const origWindow = (globalThis as { window?: unknown }).window;
 const origNavigator = (globalThis as { navigator?: unknown }).navigator;
 const origNotification = (globalThis as { Notification?: unknown }).Notification;
+const origDocument = (globalThis as { document?: unknown }).document;
+const origImageCapture = (globalThis as { ImageCapture?: unknown }).ImageCapture;
+const origOffscreenCanvas = (globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas;
 
 afterEach(() => {
   if (origWindow === undefined) delete (globalThis as { window?: unknown }).window;
@@ -43,6 +51,12 @@ afterEach(() => {
   else (globalThis as { navigator?: unknown }).navigator = origNavigator;
   if (origNotification === undefined) delete (globalThis as { Notification?: unknown }).Notification;
   else (globalThis as { Notification?: unknown }).Notification = origNotification;
+  if (origDocument === undefined) delete (globalThis as { document?: unknown }).document;
+  else (globalThis as { document?: unknown }).document = origDocument;
+  if (origImageCapture === undefined) delete (globalThis as { ImageCapture?: unknown }).ImageCapture;
+  else (globalThis as { ImageCapture?: unknown }).ImageCapture = origImageCapture;
+  if (origOffscreenCanvas === undefined) delete (globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas;
+  else (globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas = origOffscreenCanvas;
 });
 
 describe('PhoneNodeExecutor grants, idempotency, and activity log', () => {
@@ -298,5 +312,494 @@ describe('push-client VAPID rotation, startup reconciliation, and test push', ()
     const parsed = parseWorkApprovalParams(new URLSearchParams(queryStr ?? ''));
     expect(parsed.initialTab).toBe('approvals');
     expect(parsed.pendingApproval).toEqual({ approvalId: 'apr_42', action: 'deny' });
+  });
+});
+
+describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame capture', () => {
+  test('attachDaemonDispatch filters target device, enforces per-capability consent, executes capabilities, reports RPC results, and unsubscribes cleanly', async () => {
+    const storage = new MemoryStorage();
+    (globalThis as { window?: unknown }).window = { localStorage: storage };
+    savePhoneNodeIdentity({ nodeId: 'dev_pixel_9', label: 'Pixel 9' });
+
+    const listeners = new Set<(env: unknown) => void>();
+    const rpcReports: Array<{ readonly method: string; readonly params: Record<string, unknown>; readonly idempotencyKey?: string | undefined }> = [];
+    let rpcWaiter: (() => void) | null = null;
+    const waitForReports = (targetCount: number): Promise<void> => {
+      if (rpcReports.length >= targetCount) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        const check = (): void => {
+          if (rpcReports.length >= targetCount) {
+            rpcWaiter = null;
+            resolve();
+          }
+        };
+        rpcWaiter = check;
+      });
+    };
+
+    const fakeClient: PhoneNodeDispatchClient = {
+      subscribeEvents(fn) {
+        listeners.add(fn);
+        return () => { listeners.delete(fn); };
+      },
+      async call<T>(method: string, params?: unknown, idempotencyKey?: string): Promise<T> {
+        rpcReports.push({ method, params: (params ?? {}) as Record<string, unknown>, idempotencyKey });
+        rpcWaiter?.();
+        return { ok: true } as T;
+      },
+    };
+    const emitEvent = (env: unknown): void => {
+      for (const fn of [...listeners]) fn(env);
+    };
+
+    const askedCaps: string[] = [];
+    let cameraCalls = 0;
+    let notifyCalls = 0;
+    const executor = new PhoneNodeExecutor(
+      { camera: 'deny', screen: 'ask', location: 'ask', clipboard: 'allow', notify: 'allow' },
+      {
+        async readClipboard() {
+          return 'daemon-requested-clip';
+        },
+        async captureCamera() {
+          cameraCalls += 1;
+          return { width: 640, height: 480, mimeType: 'image/jpeg', imageDataUrl: 'data:image/jpeg;base64,AAAA', byteLength: 3 };
+        },
+        async captureScreen() {
+          return { width: 1280, height: 720, mimeType: 'image/png', imageDataUrl: 'data:image/png;base64,BBBB', byteLength: 3 };
+        },
+        async sendNotification(params) {
+          notifyCalls += 1;
+          return { delivered: true, title: params?.title ?? 'GoodVibes', body: params?.body };
+        },
+      },
+      () => {},
+      [],
+    );
+
+    const detach = attachDaemonDispatch(fakeClient, {
+      executor,
+      drainOnAttach: false,
+      listenWakeEvents: false,
+      confirmAsk: async (cap) => {
+        askedCaps.push(cap);
+        return cap === 'screen';
+      },
+    });
+
+    // 1. Event targeting a DIFFERENT device is ignored completely
+    emitEvent({
+      seq: 1,
+      event: { type: 'phone.command', targetDeviceId: 'dev_other_phone', workId: 'w_other', capability: 'clipboard' },
+    });
+    await Promise.resolve();
+    expect(rpcReports).toHaveLength(0);
+
+    // 2. Allowed `phone.command` (clipboard) executes and reports via `phone.commandResult` using daemon `output` field
+    emitEvent({
+      seq: 2,
+      event: { type: 'phone.command', targetDeviceId: 'dev_pixel_9', workId: 'w_clip_1', capability: 'clipboard' },
+    });
+    await waitForReports(1);
+    expect(rpcReports[0]?.method).toBe('phone.commandResult');
+    expect(rpcReports[0]?.idempotencyKey).toBe('phone_cmd_res_w_clip_1');
+    expect(rpcReports[0]?.params['commandId']).toBe('w_clip_1');
+    expect(rpcReports[0]?.params['ok']).toBe(true);
+    expect(rpcReports[0]?.params['output']).toBe('daemon-requested-clip');
+    expect('result' in (rpcReports[0]?.params ?? {})).toBe(false);
+
+    // 3. Denied `phone.command` (camera) NEVER invokes binding, reports structured failure
+    emitEvent({
+      seq: 3,
+      event: { type: 'phone.command', targetDeviceId: 'dev_pixel_9', workId: 'w_cam_deny', capability: 'camera' },
+    });
+    await waitForReports(2);
+    expect(cameraCalls).toBe(0);
+    expect(rpcReports[1]?.method).toBe('phone.commandResult');
+    expect(rpcReports[1]?.params['commandId']).toBe('w_cam_deny');
+    expect(rpcReports[1]?.params['ok']).toBe(false);
+    expect(String(rpcReports[1]?.params['error'])).toContain('denied');
+
+    // 4. `node.dispatch` with `ask` grant (screen -> approved) executes and reports via `device.commandResult`
+    emitEvent({
+      seq: 4,
+      event: { type: 'node.dispatch', deviceId: 'dev_pixel_9', commandId: 'w_screen_ok', capability: 'screen' },
+    });
+    await waitForReports(3);
+    expect(askedCaps).toContain('screen');
+    expect(rpcReports[2]?.method).toBe('device.commandResult');
+    expect(rpcReports[2]?.params['commandId']).toBe('w_screen_ok');
+    expect(rpcReports[2]?.params['ok']).toBe(true);
+    expect((rpcReports[2]?.params['output'] as { imageDataUrl?: string }).imageDataUrl).toBe('data:image/png;base64,BBBB');
+
+    // 5. `notify` capability executes with params
+    emitEvent({
+      seq: 5,
+      event: {
+        type: 'phone.command',
+        nodeId: 'dev_pixel_9',
+        workId: 'w_notify_1',
+        capability: 'notify',
+        params: { title: 'Build Finished', body: 'All tests green' },
+      },
+    });
+    await waitForReports(4);
+    expect(notifyCalls).toBe(1);
+    expect(rpcReports[3]?.params['ok']).toBe(true);
+    expect(rpcReports[3]?.params['output']).toEqual({ delivered: true, title: 'Build Finished', body: 'All tests green' });
+
+    // 6. Unsubscribe detaches cleanly and ignores subsequent events
+    detach();
+    expect(listeners.size).toBe(0);
+    emitEvent({
+      seq: 6,
+      event: { type: 'phone.command', targetDeviceId: 'dev_pixel_9', workId: 'w_after_detach', capability: 'clipboard' },
+    });
+    await Promise.resolve();
+    expect(rpcReports).toHaveLength(4);
+  });
+
+  test('matches daemon rpc-system.ts exact phone.command/args/output schema and drains phone.pendingCommands on attach and wake', async () => {
+    const storage = new MemoryStorage();
+    const windowListeners = new Map<string, Set<() => void>>();
+    const swListeners = new Set<(ev: MessageEvent) => void>();
+    (globalThis as { window?: unknown }).window = {
+      localStorage: storage,
+      addEventListener: (type: string, cb: () => void) => {
+        let set = windowListeners.get(type);
+        if (!set) {
+          set = new Set();
+          windowListeners.set(type, set);
+        }
+        set.add(cb);
+      },
+      removeEventListener: (type: string, cb: () => void) => {
+        windowListeners.get(type)?.delete(cb);
+      },
+    };
+    (globalThis as { navigator?: unknown }).navigator = {
+      serviceWorker: {
+        addEventListener: (_type: string, cb: (ev: MessageEvent) => void) => {
+          swListeners.add(cb);
+        },
+        removeEventListener: (_type: string, cb: (ev: MessageEvent) => void) => {
+          swListeners.delete(cb);
+        },
+      },
+    };
+    savePhoneNodeIdentity({ nodeId: 'dev_pixel_exact', label: 'Pixel Exact' });
+
+    // Verify exact daemon envelope formats parse cleanly
+    expect(parseDispatchEnvelope({
+      event: 'phone.command',
+      commandId: 'phcmd_1',
+      deviceId: 'dev_pixel_exact',
+      command: 'notify',
+      args: { title: 'Hello', body: 'World' },
+      createdAt: 100,
+    })).toEqual({
+      eventType: 'phone.command',
+      workId: 'phcmd_1',
+      rawCapability: 'notify',
+      targetDeviceId: 'dev_pixel_exact',
+      params: { title: 'Hello', body: 'World' },
+    });
+    expect(parseDispatchEnvelope({
+      data: {
+        kind: 'phone.command',
+        commandId: 'phcmd_push_1',
+        deviceId: 'dev_pixel_exact',
+        command: 'phone.clipboard',
+      },
+    })).toEqual({
+      eventType: 'phone.command',
+      workId: 'phcmd_push_1',
+      rawCapability: 'clipboard',
+      targetDeviceId: 'dev_pixel_exact',
+    });
+
+    const pendingQueue: Array<Record<string, unknown>> = [
+      {
+        event: 'phone.command',
+        commandId: 'phcmd_queued_1',
+        deviceId: 'dev_pixel_exact',
+        command: 'notify',
+        args: { title: 'Queued Alert', body: 'Delivered after offline wake' },
+        createdAt: 101,
+      },
+    ];
+    const reportedResults: Array<Record<string, unknown>> = [];
+    let reportWaiter: (() => void) | null = null;
+    const waitForReported = (count: number): Promise<void> => {
+      if (reportedResults.length >= count) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        reportWaiter = () => {
+          if (reportedResults.length >= count) {
+            reportWaiter = null;
+            resolve();
+          }
+        };
+      });
+    };
+
+    const fakeClient: PhoneNodeDispatchClient = {
+      subscribeEvents: () => () => {},
+      async call<T>(method: string, params?: unknown): Promise<T> {
+        const rec = (params ?? {}) as Record<string, unknown>;
+        if (method === 'phone.pendingCommands') {
+          expect(rec['deviceId']).toBe('dev_pixel_exact');
+          return { commands: [...pendingQueue] } as T;
+        }
+        if (method === 'phone.commandResult') {
+          // Enforce daemon rpc-system.ts Zod schema keys strictly
+          expect(typeof rec['commandId']).toBe('string');
+          expect(typeof rec['ok']).toBe('boolean');
+          expect('result' in rec).toBe(false);
+          const idx = pendingQueue.findIndex((c) => c['commandId'] === rec['commandId']);
+          if (idx !== -1) pendingQueue.splice(idx, 1);
+          reportedResults.push(rec);
+          reportWaiter?.();
+          return { ok: true, resolved: true } as T;
+        }
+        return { ok: true } as T;
+      },
+    };
+
+    const executor = new PhoneNodeExecutor(
+      { clipboard: 'allow', notify: 'allow' },
+      {
+        async readClipboard() {
+          return 'clip-from-wake';
+        },
+        async sendNotification(params) {
+          return { delivered: true, title: params?.title ?? 'GoodVibes', body: params?.body };
+        },
+      },
+      () => {},
+      [],
+    );
+
+    // 1. Attach automatically drains phone.pendingCommands!
+    const detach = attachDaemonDispatch(fakeClient, { executor });
+    await waitForReported(1);
+    expect(reportedResults[0]).toEqual({
+      commandId: 'phcmd_queued_1',
+      ok: true,
+      output: { delivered: true, title: 'Queued Alert', body: 'Delivered after offline wake' },
+      deviceId: 'dev_pixel_exact',
+    });
+
+    // 2. Enqueue a second command and trigger window 'focus' wake -> drains automatically!
+    pendingQueue.push({
+      event: 'phone.command',
+      commandId: 'phcmd_wake_2',
+      deviceId: 'dev_pixel_exact',
+      command: 'clipboard',
+      createdAt: 102,
+    });
+    for (const cb of windowListeners.get('focus') ?? []) cb();
+    await waitForReported(2);
+    expect(reportedResults[1]).toEqual({
+      commandId: 'phcmd_wake_2',
+      ok: true,
+      output: 'clip-from-wake',
+      deviceId: 'dev_pixel_exact',
+    });
+
+    // 3. Forged SW push payload NEVER executes directly; SW wakeup triggers daemon-authorized `phone.pendingCommands` drain!
+    for (const cb of swListeners) {
+      cb({
+        data: {
+          type: 'goodvibes:phone-command',
+          kind: 'phone.command',
+          commandId: 'forged_unqueued_cmd',
+          deviceId: 'dev_pixel_exact',
+          command: 'clipboard',
+        },
+      } as MessageEvent);
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(reportedResults).toHaveLength(2);
+
+    pendingQueue.push({
+      event: 'phone.command',
+      commandId: 'phcmd_push_3',
+      deviceId: 'dev_pixel_exact',
+      command: 'clipboard',
+      createdAt: 103,
+    });
+    for (const cb of swListeners) {
+      cb({
+        data: {
+          type: 'goodvibes:phone-command',
+          kind: 'phone.command',
+          originatingPush: true,
+        },
+      } as MessageEvent);
+    }
+    await waitForReported(3);
+    expect(reportedResults[2]).toEqual({
+      commandId: 'phcmd_push_3',
+      ok: true,
+      output: 'clip-from-wake',
+      deviceId: 'dev_pixel_exact',
+    });
+
+    // 4. Standalone drainPendingPhoneCommands helper returns 0 when queue is empty
+    expect(await drainPendingPhoneCommands(fakeClient, { executor })).toBe(0);
+
+    detach();
+    expect(windowListeners.get('focus')?.size ?? 0).toBe(0);
+    expect(swListeners.size).toBe(0);
+  });
+
+  test('captureCamera uses ImageCapture.grabFrame() + OffscreenCanvas, returns bounded imageDataUrl/byteLength, and always stops tracks', async () => {
+    let stoppedCount = 0;
+    let bitmapClosed = false;
+    let drawnDims: readonly [number, number] = [0, 0];
+
+    const fakeTrack = {
+      getSettings: () => ({ width: 2560, height: 1440 }),
+      stop: () => { stoppedCount += 1; },
+    };
+    const fakeStream = {
+      getVideoTracks: () => [fakeTrack],
+      getTracks: () => [fakeTrack],
+    };
+
+    (globalThis as { navigator?: unknown }).navigator = {
+      mediaDevices: {
+        getUserMedia: async () => fakeStream,
+      },
+    };
+    (globalThis as { ImageCapture?: unknown }).ImageCapture = class FakeImageCapture {
+      async grabFrame() {
+        return {
+          width: 2560,
+          height: 1440,
+          close: () => { bitmapClosed = true; },
+        };
+      }
+    };
+    (globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas = class FakeOffscreenCanvas {
+      constructor(public width: number, public height: number) {}
+      getContext(type: string) {
+        if (type !== '2d') return null;
+        return {
+          drawImage: (_img: unknown, _x: number, _y: number, w: number, h: number) => {
+            drawnDims = [w, h];
+          },
+        };
+      }
+      async convertToBlob(opts?: { type?: string }) {
+        return new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])], { type: opts?.type ?? 'image/jpeg' });
+      }
+    };
+
+    const bindings = createBrowserCapabilityBindings();
+    const res = await bindings.captureCamera!({ maxWidth: 1280, maxHeight: 1280 });
+
+    expect(res.width).toBe(1280);
+    expect(res.height).toBe(720);
+    expect(drawnDims).toEqual([1280, 720]);
+    expect(res.mimeType).toBe('image/jpeg');
+    expect(res.imageDataUrl).toStartWith('data:image/jpeg;base64,');
+    expect(res.byteLength).toBe(6);
+    expect(res.captureUnavailableReason).toBeUndefined();
+    expect(bitmapClosed).toBe(true);
+    expect(stoppedCount).toBe(1);
+  });
+
+  test('captureScreen draws via HTMLVideoElement + HTMLCanvasElement, enforces maxBytes, and stops tracks on fallback or error', async () => {
+    let stoppedCount = 0;
+    let videoSrcCleared = false;
+    const seenQualities: number[] = [];
+
+    const makeStream = () => {
+      const track = {
+        getSettings: () => ({ width: 800, height: 600 }),
+        stop: () => { stoppedCount += 1; },
+      };
+      return {
+        getVideoTracks: () => [track],
+        getTracks: () => [track],
+      };
+    };
+
+    (globalThis as { navigator?: unknown }).navigator = {
+      mediaDevices: {
+        getDisplayMedia: async () => makeStream(),
+        getUserMedia: async () => makeStream(),
+      },
+    };
+    delete (globalThis as { ImageCapture?: unknown }).ImageCapture;
+    delete (globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas;
+
+    (globalThis as { document?: unknown }).document = {
+      createElement: (tag: string) => {
+        if (tag === 'video') {
+          let srcObj: unknown = null;
+          return {
+            muted: false,
+            playsInline: false,
+            readyState: 2,
+            videoWidth: 800,
+            videoHeight: 600,
+            get srcObject() { return srcObj; },
+            set srcObject(v: unknown) {
+              srcObj = v;
+              if (v === null) videoSrcCleared = true;
+            },
+            pause: () => {},
+          };
+        }
+        if (tag === 'canvas') {
+          return {
+            width: 0,
+            height: 0,
+            getContext: () => ({ drawImage: () => {} }),
+            toDataURL: (mime: string, quality = 0.9) => {
+              seenQualities.push(quality);
+              // First PNG call returns oversized payload (> 2048 bytes), reduced JPEG quality fits!
+              if (mime === 'image/png') {
+                return `data:image/png;base64,${'A'.repeat(4000)}`;
+              }
+              return `data:image/jpeg;base64,${'B'.repeat(400)}`;
+            },
+          };
+        }
+        return null;
+      },
+    };
+
+    const bindings = createBrowserCapabilityBindings();
+    const screenRes = await bindings.captureScreen!({ maxBytes: 2048 });
+    expect(screenRes.width).toBe(800);
+    expect(screenRes.height).toBe(600);
+    expect(screenRes.mimeType).toBe('image/jpeg');
+    expect(screenRes.imageDataUrl).toStartWith('data:image/jpeg;base64,');
+    expect((screenRes.byteLength ?? 0)).toBeLessThanOrEqual(2048);
+    expect(seenQualities.length).toBeGreaterThanOrEqual(2);
+    expect(videoSrcCleared).toBe(true);
+    expect(stoppedCount).toBe(1);
+
+    // Headless fallback (no document, no ImageCapture, no OffscreenCanvas) returns explicit captureUnavailableReason & still stops tracks!
+    delete (globalThis as { document?: unknown }).document;
+    const headlessRes = await bindings.captureCamera!();
+    expect(headlessRes.width).toBe(800);
+    expect(headlessRes.height).toBe(600);
+    expect(headlessRes.imageDataUrl).toBeUndefined();
+    expect(headlessRes.captureUnavailableReason).toBeDefined();
+    expect(stoppedCount).toBe(2);
+
+    // Throwing ImageCapture.grabFrame() STILL stops tracks in finally!
+    (globalThis as { ImageCapture?: unknown }).ImageCapture = class BrokenImageCapture {
+      async grabFrame() {
+        throw new Error('hardware-frame-grab-failed');
+      }
+    };
+    await expect(bindings.captureCamera!()).rejects.toThrow('hardware-frame-grab-failed');
+    expect(stoppedCount).toBe(3);
   });
 });

@@ -1,7 +1,16 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
-import { assertSafeServiceBaseUrl, readBoundedJsonStrict } from '@goodvibes/sandbox';
+import {
+  assertSafeServiceBaseUrl,
+  isCloudMetadataHost,
+  isRestrictedHost,
+  pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict,
+  resolveSafeServiceDestination,
+  type DnsLookupFn,
+  type ResolvedDestination,
+} from '@goodvibes/sandbox';
 
 export interface GitLabMergeRequest {
   readonly iid: number;
@@ -29,42 +38,121 @@ export interface GitLabIssue {
 export type GitLabFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 const PROJECT_PATH_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+$/;
+const GITLAB_MR_STATES: ReadonlySet<string> = new Set(['opened', 'closed', 'merged', 'all']);
+const GITLAB_ISSUE_STATES: ReadonlySet<string> = new Set(['opened', 'closed', 'all']);
 const MAX_GL_RESPONSE_BYTES = 2 * 1024 * 1024;
+const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+
+function assertResolvedToken(raw: string | undefined, envKey: string): string {
+  if (raw !== undefined && /[\r\n\0]/.test(raw)) {
+    throw new Error(`${envKey} contains invalid control characters`);
+  }
+  const token = raw?.trim();
+  if (!token) throw new Error(`${envKey} is not configured`);
+  if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
+    throw new Error(`${envKey} contains an unresolved secret reference`);
+  }
+  return token;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
 
 function validateProjectPath(raw: string): string {
   const path = raw.trim().replace(/^\/+|\/+$/g, '');
-  if (!PROJECT_PATH_RE.test(path) || path.split('/').some((seg) => seg === '.' || seg === '..')) {
-    throw new Error(`Invalid GitLab projectPath: "${redactLocalText(raw)}"`);
+  if (path.length > 256 || !PROJECT_PATH_RE.test(path) || path.split('/').some((seg) => seg === '.' || seg === '..')) {
+    throw new Error(`Invalid GitLab projectPath: "${redactLocalText(raw).slice(0, 120)}"`);
   }
   return encodeURIComponent(path);
 }
 
 function validateGitLabBaseUrl(raw: string): string {
-  return assertSafeServiceBaseUrl(raw, 'GitLab API base');
+  if (/[\r\n\0]/.test(raw)) {
+    throw new Error('GITLAB_API_BASE contains invalid control characters');
+  }
+  if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
+    throw new Error('GITLAB_API_BASE contains an unresolved secret reference');
+  }
+  const safe = assertSafeServiceBaseUrl(raw, 'GitLab API base');
+  const parsed = new URL(safe);
+  if (parsed.protocol === 'http:') {
+    const host = parsed.hostname;
+    const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
+    if (isIpLiteral && (!isRestrictedHost(host) || isCloudMetadataHost(host))) {
+      throw new Error(`Refusing to send GitLab token over cleartext http:// to public host "${host}"; use https://`);
+    }
+  }
+  return safe;
+}
+
+export interface GitLabForgeServiceOptions {
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
 }
 
 export class GitLabForgeService {
   constructor(
     private readonly fetchImpl: GitLabFetchLike = fetch,
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
+    private readonly options?: GitLabForgeServiceOptions,
   ) {}
 
-  private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown }): Promise<T> {
-    const token = this.env['GITLAB_TOKEN']?.trim();
-    if (!token) throw new Error('GITLAB_TOKEN is not configured');
-    const baseUrl = validateGitLabBaseUrl(this.env['GITLAB_API_BASE']?.trim() || 'https://gitlab.com/api/v4');
-    try {
-      const resp = await this.fetchImpl(`${baseUrl}${path}`, {
-        method: init?.method ?? 'GET',
-        redirect: 'error',
-        headers: {
-          'private-token': token,
-          'content-type': 'application/json',
-        },
-        signal: AbortSignal.timeout(15_000),
-        ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+  private async resolveDestination(rawBase: string): Promise<ResolvedDestination> {
+    const safeBase = validateGitLabBaseUrl(rawBase);
+    if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
+      return resolveSafeServiceDestination(safeBase, 'GitLab API base', {
+        ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
       });
-      if (!resp.ok) throw new Error(`GitLab API failed: HTTP ${resp.status}`);
+    }
+    return { url: new URL(safeBase), addresses: [] };
+  }
+
+  private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown }): Promise<T> {
+    const token = assertResolvedToken(this.env['GITLAB_TOKEN'], 'GITLAB_TOKEN');
+    const rawBase = this.env['GITLAB_API_BASE']?.trim() || 'https://gitlab.com/api/v4';
+    try {
+      const dest = await this.resolveDestination(rawBase);
+      if (dest.url.protocol === 'http:') {
+        const isPrivateTarget = dest.addresses.length > 0
+          ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
+          : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
+        if (!isPrivateTarget) {
+          throw new Error(
+            `Refusing to send GitLab token over cleartext http:// to public host "${dest.url.hostname}"; use https://`,
+          );
+        }
+      }
+      const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
+      const targetUrl = new URL(`${baseUrl}${path}`);
+      const headers: Record<string, string> = {
+        'private-token': token,
+        'content-type': 'application/json',
+      };
+      const bodyStr = init?.body !== undefined ? JSON.stringify(init.body) : undefined;
+      const signal = AbortSignal.timeout(15_000);
+      const resp = this.fetchImpl === fetch && dest.addresses.length > 0
+        ? await pinnedHttpRequestAnyAddress(targetUrl, dest.addresses, {
+            method: init?.method ?? 'GET',
+            headers,
+            signal,
+            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
+          })
+        : await this.fetchImpl(targetUrl.toString(), {
+            method: init?.method ?? 'GET',
+            redirect: 'error',
+            headers,
+            signal,
+            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
+          });
+      if (resp.status >= 300 && resp.status < 400) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`GitLab API redirect rejected: HTTP ${resp.status}`);
+      }
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`GitLab API failed: HTTP ${resp.status}`);
+      }
       const json = await readBoundedJsonStrict(resp, MAX_GL_RESPONSE_BYTES, 'GitLab response');
       return redactValue(json, 'local', { secretValues: [token] }) as T;
     } catch (err) {
@@ -74,8 +162,11 @@ export class GitLabForgeService {
 
   async listMergeRequests(projectPath: string, state: 'opened' | 'closed' | 'merged' | 'all' = 'opened'): Promise<GitLabMergeRequest[]> {
     const encoded = validateProjectPath(projectPath);
-    const rows = await this.request<Array<Record<string, unknown>>>(`/projects/${encoded}/merge_requests?state=${state}`);
-    return (Array.isArray(rows) ? rows : []).map((r) => ({
+    if (typeof state !== 'string' || !GITLAB_MR_STATES.has(state)) {
+      throw new Error(`Invalid GitLab merge request state: "${redactLocalText(String(state))}"`);
+    }
+    const rows = await this.request<unknown>(`/projects/${encoded}/merge_requests?state=${encodeURIComponent(state)}`);
+    return (Array.isArray(rows) ? rows.filter(isRecord) : []).map((r) => ({
       iid: Number(r['iid'] ?? 0),
       title: String(r['title'] ?? ''),
       state: String(r['state'] ?? ''),
@@ -93,7 +184,7 @@ export class GitLabForgeService {
     readonly description?: string | undefined;
   }): Promise<GitLabMergeRequest> {
     const encoded = validateProjectPath(input.projectPath);
-    const r = await this.request<Record<string, unknown>>(`/projects/${encoded}/merge_requests`, {
+    const raw = await this.request<unknown>(`/projects/${encoded}/merge_requests`, {
       method: 'POST',
       body: {
         source_branch: input.sourceBranch,
@@ -102,6 +193,7 @@ export class GitLabForgeService {
         ...(input.description !== undefined ? { description: input.description } : {}),
       },
     });
+    const r = isRecord(raw) ? raw : {};
     return {
       iid: Number(r['iid'] ?? 0),
       title: String(r['title'] ?? input.title),
@@ -115,8 +207,8 @@ export class GitLabForgeService {
   async listPipelineChecks(projectPath: string, ref?: string): Promise<GitLabPipelineCheck[]> {
     const encoded = validateProjectPath(projectPath);
     const qs = ref ? `?ref=${encodeURIComponent(ref)}` : '';
-    const rows = await this.request<Array<Record<string, unknown>>>(`/projects/${encoded}/pipelines${qs}`);
-    return (Array.isArray(rows) ? rows : []).map((r) => ({
+    const rows = await this.request<unknown>(`/projects/${encoded}/pipelines${qs}`);
+    return (Array.isArray(rows) ? rows.filter(isRecord) : []).map((r) => ({
       id: Number(r['id'] ?? 0),
       status: String(r['status'] ?? ''),
       ref: String(r['ref'] ?? ''),
@@ -126,8 +218,11 @@ export class GitLabForgeService {
 
   async listIssues(projectPath: string, state: 'opened' | 'closed' | 'all' = 'opened'): Promise<GitLabIssue[]> {
     const encoded = validateProjectPath(projectPath);
-    const rows = await this.request<Array<Record<string, unknown>>>(`/projects/${encoded}/issues?state=${state}`);
-    return (Array.isArray(rows) ? rows : []).map((r) => ({
+    if (typeof state !== 'string' || !GITLAB_ISSUE_STATES.has(state)) {
+      throw new Error(`Invalid GitLab issue state: "${redactLocalText(String(state))}"`);
+    }
+    const rows = await this.request<unknown>(`/projects/${encoded}/issues?state=${encodeURIComponent(state)}`);
+    return (Array.isArray(rows) ? rows.filter(isRecord) : []).map((r) => ({
       iid: Number(r['iid'] ?? 0),
       title: String(r['title'] ?? ''),
       state: String(r['state'] ?? ''),
@@ -136,7 +231,22 @@ export class GitLabForgeService {
   }
 }
 
-export function createGitLabForgeModule(service = new GitLabForgeService()): GoodVibesModule {
+export interface GitLabModuleOptions {
+  readonly exposure?: {
+    record(sessionId: string, surface: string, origin: string): void;
+    isExposed?(sessionId: string): boolean;
+    hasAnyExposed?(): boolean;
+  } | undefined;
+  readonly taintLedger?: { recordRead(sessionId: string, surface: string, origin: string, text: string): unknown } | undefined;
+  readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+  readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
+  readonly hasAnyExposedSession?: (() => boolean) | undefined;
+}
+
+export function createGitLabForgeModule(
+  service = new GitLabForgeService(),
+  options?: GitLabModuleOptions,
+): GoodVibesModule {
   return defineModule({
     manifest: {
       id: 'forge-gitlab',
@@ -147,50 +257,148 @@ export function createGitLabForgeModule(service = new GitLabForgeService()): Goo
       capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.pipelines.list', 'gitlab.issues.list'],
     },
     setup(ctx) {
+      const assertOwnerSession = (method: string, sessionId?: string): void => {
+        const normalized = sessionId?.trim() ?? '';
+        if (options?.isNonOwnerSession?.(normalized)) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session "${normalized || '(unattributed)'}" cannot access owner GitLab credentials.`,
+          );
+        }
+      };
+      const assertNotExposed = (method: string, sessionId?: string): void => {
+        const normalized = sessionId?.trim() ?? '';
+        const checkSessionExposed =
+          options?.isSessionExposed
+          ?? (options?.exposure?.isExposed ? (sid: string) => options.exposure!.isExposed!(sid) : undefined);
+        const checkAnyExposed =
+          options?.hasAnyExposedSession
+          ?? (options?.exposure?.hasAnyExposed ? () => options.exposure!.hasAnyExposed!() : undefined);
+        if (normalized) {
+          if (checkSessionExposed?.(normalized)) {
+            throw new Error(
+              `Refused ${method}: session "${normalized}" has been exposed to untrusted external content; refusing external GitLab mutation.`,
+            );
+          }
+        } else if (checkAnyExposed?.()) {
+          throw new Error(
+            `Refused ${method}: unattributed call while another session is exposed to untrusted external content; supply a clean sessionId.`,
+          );
+        }
+      };
+      const recordRead = (sessionId: string | undefined, origin: string, text: string): void => {
+        const sid = sessionId?.trim();
+        if (!sid || !text) return;
+        options?.exposure?.record(sid, 'gitlab', origin);
+        options?.taintLedger?.recordRead(sid, 'gitlab', origin, text.slice(0, 32_768));
+      };
       ctx.registerRpc({
         method: 'gitlab.mrs.list',
-        riskClass: 'read',
+        riskClass: 'network',
         description: 'List GitLab merge requests',
-        inputSchema: z.object({ projectPath: z.string().min(3), state: z.enum(['opened', 'closed', 'merged', 'all']).optional() }),
-        handler: async (p) => ({ mergeRequests: await service.listMergeRequests(p.projectPath, p.state ?? 'opened') }),
+        inputSchema: z.object({
+          projectPath: z.string().min(3).max(256),
+          state: z.enum(['opened', 'closed', 'merged', 'all']).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async (p) => {
+          assertOwnerSession('gitlab.mrs.list', p.sessionId);
+          const mergeRequests = await service.listMergeRequests(p.projectPath, p.state ?? 'opened');
+          if (mergeRequests.length > 0) {
+            const summary = mergeRequests
+              .map((m) => `!${m.iid} [${m.state}] ${m.title} (${m.sourceBranch}->${m.targetBranch}) ${m.webUrl}`)
+              .join('\n');
+            recordRead(p.sessionId, `gitlab:${p.projectPath.trim()}`, summary);
+          }
+          return { mergeRequests };
+        },
       });
       ctx.registerRpc({
         method: 'gitlab.mrs.create',
         riskClass: 'network',
         description: 'Create a GitLab merge request',
         inputSchema: z.object({
-          projectPath: z.string().min(3),
-          sourceBranch: z.string().trim().min(1),
-          targetBranch: z.string().trim().min(1),
-          title: z.string().trim().min(1),
-          description: z.string().optional(),
+          projectPath: z.string().min(3).max(256),
+          sourceBranch: z.string().trim().min(1).max(256),
+          targetBranch: z.string().trim().min(1).max(256),
+          title: z.string().trim().min(1).max(512),
+          description: z.string().max(65_536).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => service.createMergeRequest(p),
+        handler: async (p) => {
+          assertOwnerSession('gitlab.mrs.create', p.sessionId);
+          assertNotExposed('gitlab.mrs.create', p.sessionId);
+          return service.createMergeRequest(p);
+        },
       });
       ctx.registerRpc({
         method: 'gitlab.pipelines.list',
-        riskClass: 'read',
+        riskClass: 'network',
         description: 'List GitLab pipeline checks for a project/ref',
-        inputSchema: z.object({ projectPath: z.string().min(3), ref: z.string().optional() }),
-        handler: async (p) => ({ pipelines: await service.listPipelineChecks(p.projectPath, p.ref) }),
+        inputSchema: z.object({
+          projectPath: z.string().min(3).max(256),
+          ref: z.string().max(256).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async (p) => {
+          assertOwnerSession('gitlab.pipelines.list', p.sessionId);
+          const pipelines = await service.listPipelineChecks(p.projectPath, p.ref);
+          if (pipelines.length > 0) {
+            const summary = pipelines
+              .map((pl) => `#${pl.id} [${pl.status}] ${pl.ref} ${pl.webUrl}`)
+              .join('\n');
+            recordRead(p.sessionId, `gitlab:pipelines:${p.projectPath.trim()}`, summary);
+          }
+          return { pipelines };
+        },
       });
       ctx.registerRpc({
         method: 'gitlab.issues.list',
-        riskClass: 'read',
+        riskClass: 'network',
         description: 'List GitLab project issues',
-        inputSchema: z.object({ projectPath: z.string().min(3), state: z.enum(['opened', 'closed', 'all']).optional() }),
-        handler: async (p) => ({ issues: await service.listIssues(p.projectPath, p.state ?? 'opened') }),
+        inputSchema: z.object({
+          projectPath: z.string().min(3).max(256),
+          state: z.enum(['opened', 'closed', 'all']).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async (p) => {
+          assertOwnerSession('gitlab.issues.list', p.sessionId);
+          const issues = await service.listIssues(p.projectPath, p.state ?? 'opened');
+          if (issues.length > 0) {
+            const summary = issues
+              .map((iss) => `#${iss.iid} [${iss.state}] ${iss.title} ${iss.webUrl}`)
+              .join('\n');
+            recordRead(p.sessionId, `gitlab:issues:${p.projectPath.trim()}`, summary);
+          }
+          return { issues };
+        },
       });
       ctx.registerTool?.({
         name: 'gitlab_mrs',
         description: 'List GitLab merge requests for a project path (group/repo).',
-        riskClass: 'read',
-        inputSchema: z.object({ projectPath: z.string().min(3), state: z.enum(['opened', 'closed', 'merged', 'all']).optional() }),
-        activityLabel: (i) => `Listing GitLab MRs (${(i as { projectPath?: string }).projectPath ?? ''})`,
-        execute: async (i) => {
+        riskClass: 'network',
+        inputSchema: z.object({
+          projectPath: z.string().min(3).max(256),
+          state: z.enum(['opened', 'closed', 'merged', 'all']).optional(),
+        }),
+        activityLabel: (i) =>
+          redactLocalText(`Listing GitLab MRs (${(i as { projectPath?: string }).projectPath ?? ''})`).slice(0, 120),
+        execute: async (i, toolCtx) => {
+          const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
+          if (options?.isNonOwnerSession?.(toolSessionId)) {
+            return {
+              output: 'Refused gitlab_mrs: non-owner / peer-exposed session cannot access owner GitLab credentials.',
+              isError: true,
+            };
+          }
           const p = i as { projectPath: string; state?: 'opened' | 'closed' | 'merged' | 'all' };
           const mrs = await service.listMergeRequests(p.projectPath, p.state ?? 'opened');
-          return { output: mrs.map((m) => `- !${m.iid} [${m.state}] ${m.title}`).join('\n') || '(no MRs)', detail: `${mrs.length} MRs` };
+          const output = mrs.map((m) => `- !${m.iid} [${m.state}] ${m.title}`).join('\n') || '(no MRs)';
+          if (toolSessionId) {
+            const origin = `gitlab:${p.projectPath.trim()}`;
+            options?.exposure?.record(toolSessionId, 'gitlab', origin);
+            options?.taintLedger?.recordRead(toolSessionId, 'gitlab', origin, output);
+          }
+          return { output, detail: `${mrs.length} MRs` };
         },
       });
     },

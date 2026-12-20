@@ -1,5 +1,7 @@
 import { checkEachFixture, decisionHeader, fixtureCheck, type FixtureCheck, type NamedDecision } from '../batteries/decision.ts';
-import { choice, noul, type ChoiceResponse, type EntryType, type JudgmentPort, type JudgmentResult, type NoulResponse, type Question, type Questions } from '../port/types.ts';
+import { choice, noul, type EntryType, type JudgmentPort, type JudgmentResult, type Question, type Questions } from '../port/types.ts';
+import { captureChoiceAnswer, captureNoulAnswer } from '../port/answers.ts';
+import { JudgmentError } from '../port/errors.ts';
 import { assertBand, outcomeForConfidence, type ConfidenceBand, type Outcome } from '../readings/bands.ts';
 import { leansYes, likelierSide } from '../readings/readings.ts';
 import { askAs, recordReadings, type CallOptions, type PatternHeader } from '../batteries/asking.ts';
@@ -87,13 +89,18 @@ function keysFor(fn: string, arg: string): ArgKeys {
 /** The call's answers, by question name. */
 type CallAnswers = JudgmentResult<Questions>['answers'];
 
-/** The yes probability of a yes/no question. */
-const yesOf = (answers: CallAnswers, question: string): number => (answers[question] as NoulResponse).noul;
+/** The yes probability of a yes/no question, validated through wire capture rules. */
+const yesOf = (answers: CallAnswers, question: string): number => {
+  const raw = answers && typeof answers === 'object' && Object.hasOwn(answers, question) ? answers[question] : undefined;
+  return captureNoulAnswer(raw as Parameters<typeof captureNoulAnswer>[0]);
+};
 
-/** The chosen option of a choice and the probability behind it. */
-function pickedOf(answers: CallAnswers, question: string): { readonly option: string; readonly p: number } {
-  const { choice: option, probabilities } = answers[question] as ChoiceResponse;
-  return { option, p: probabilities[option]! };
+/** The chosen option of a choice and its conservative confidence (respecting both answer.confidence and probabilities[option]). */
+function pickedOf(answers: CallAnswers, question: string, allowedOptions: readonly string[]): { readonly option: string; readonly p: number } {
+  const raw = answers && typeof answers === 'object' && Object.hasOwn(answers, question) ? answers[question] : undefined;
+  const captured = captureChoiceAnswer(raw as Parameters<typeof captureChoiceAnswer>[0], allowedOptions);
+  const optionProb = Object.hasOwn(captured.probabilities, captured.choice) ? captured.probabilities[captured.choice]! : 0;
+  return { option: captured.choice, p: Math.min(captured.confidence, optionProb) };
 }
 
 /** An argument's value and how strongly its reading backs it; undefined when the request did not state it. */
@@ -114,8 +121,11 @@ const yesNoReading = (p: number): { readonly value: boolean; readonly p: number 
 const KINDS: { readonly [K in ArgSpec['kind']]: ArgKind<Extract<ArgSpec, { kind: K }>> } = {
   choice: {
     ask: (keys, spec) => [[keys.value, choice(spec.question, spec.options)]],
-    read: (keys, _spec, answers) => {
-      const { option, p } = pickedOf(answers, keys.value);
+    read: (keys, spec, answers) => {
+      const { option, p } = pickedOf(answers, keys.value, Object.keys(spec.options));
+      if (!Object.hasOwn(spec.options, option)) {
+        throw new JudgmentError('invalid-response', `caller returned unknown choice option "${option}" for "${keys.value}"`);
+      }
       return { value: option, p };
     },
   },
@@ -127,7 +137,7 @@ const KINDS: { readonly [K in ArgSpec['kind']]: ArgKind<Extract<ArgSpec, { kind:
     ask: (keys, spec) => spec.members.map((member, index) => [keys.member(index), noul(spec.question.replaceAll('{}', () => member))]),
     read: (keys, spec, answers) => {
       const members = spec.members.map((member, index) => ({ member, ...yesNoReading(yesOf(answers, keys.member(index))) }));
-      return { value: members.filter(({ value }) => value).map(({ member }) => member), p: Math.min(...members.map(({ p }) => p)) };
+      return { value: members.filter(({ value }) => value).map(({ member }) => member), p: members.length === 0 ? 1 : Math.min(...members.map(({ p }) => p)) };
     },
   },
 };
@@ -163,11 +173,15 @@ function statedArgs(readings: readonly { readonly arg: string; readonly value: A
 }
 
 function fill(spec: CallerSpec, answers: CallAnswers): FilledCall {
-  const { option: fn, p: fnP } = pickedOf(answers, ROUTE);
+  const { option: fn, p: fnP } = pickedOf(answers, ROUTE, Object.keys(spec.functions));
+  if (!Object.hasOwn(spec.functions, fn)) throw new JudgmentError('invalid-response', `caller ${spec.name}: model returned unknown function "${fn}"`, { reason: 'malformed-response' });
   const readings = Object.entries(spec.functions[fn]!.args).map(([arg, argSpec]): NamedReading => ({ arg, ...readArg(fn, arg, argSpec, answers) }));
-  const weakest = readings.reduce((low, reading) => (reading.p < low.p ? reading : low), { arg: 'function', value: undefined, p: fnP } as NamedReading);
+  const weakest = readings.reduce(
+    (low, reading) => (!Number.isFinite(reading.p) || reading.p < low.p ? reading : low),
+    { arg: 'function', value: undefined, p: fnP } as NamedReading,
+  );
   const args = statedArgs(readings);
-  const omitted = readings.map(({ arg }) => arg).filter((arg) => !(arg in args));
+  const omitted = readings.map(({ arg }) => arg).filter((arg) => !Object.hasOwn(args, arg));
   return { fn, args, omitted, confidence: weakest.p, weakest: weakest.arg, outcome: outcomeForConfidence(weakest.p, spec.band) };
 }
 
@@ -190,7 +204,7 @@ function callQuestions(spec: CallerSpec): Record<string, Question> {
 /** Compares the filled call with the fixture's, showing only the arguments the fixture names. */
 function callCheck(fixture: CallerSpec['fixtures'][number], got: FilledCall): FixtureCheck {
   const { fn, args = {} } = fixture.expect;
-  const shown = statedArgs(Object.keys(args).map((arg) => ({ arg, value: got.args[arg] })));
+  const shown = statedArgs(Object.keys(args).map((arg) => ({ arg, value: Object.hasOwn(got.args, arg) ? got.args[arg] : undefined })));
   return fixtureCheck(fixture.name, 'call', describeCall(fn, args), describeCall(got.fn, shown), got.confidence, got.outcome);
 }
 
@@ -198,7 +212,7 @@ export function defineFunctionCaller(spec: CallerSpec): FunctionCaller {
   const header = decisionHeader(spec);
   assertBand(spec.band);
   for (const fixture of spec.fixtures) {
-    if (!(fixture.expect.fn in spec.functions)) throw new RangeError(`caller ${spec.name}: fixture ${fixture.name} expects an unknown function`);
+    if (!Object.hasOwn(spec.functions, fixture.expect.fn)) throw new RangeError(`caller ${spec.name}: fixture ${fixture.name} expects an unknown function`);
   }
   const questions = callQuestions(spec);
 

@@ -1,4 +1,4 @@
-import { defineBattery, oneOf, STAKES_BANDS, yesNo } from '@goodvibes/judgment';
+import { defineBattery, oneOf, STAKES_BANDS, yesNo, type JudgmentPort, type Outcome } from '@goodvibes/judgment';
 import { registerDecisionBatteries } from '@goodvibes/policy';
 import {
   COMPACTION_CONVERSATION_SUBSTANCE_BATTERY,
@@ -167,3 +167,185 @@ export const nativeLlmDecisionBatteries = [
 ] as const;
 
 registerDecisionBatteries(nativeLlmDecisionBatteries);
+
+// ---------------------------------------------------------------------------
+// Runtime Entry Points (Fail-Safe When JudgmentPort Is Unconfigured)
+// ---------------------------------------------------------------------------
+
+export interface ModelReadinessCandidate {
+  readonly id: string;
+  readonly contextWindow: number;
+  readonly supportsTools: boolean;
+  readonly supportsReasoning: boolean;
+}
+
+export interface ModelReadinessEvaluation {
+  readonly capable: boolean;
+  readonly verdict: 'yes' | 'no' | 'uncertain';
+  readonly usedBattery: boolean;
+  readonly confidence?: number | undefined;
+}
+
+/**
+ * Evaluate whether a candidate model is capable of completing `taskSummary`
+ * using `modelReadinessBattery` when `judgmentPort` is configured.
+ * Fails safe (`capable: true, usedBattery: false`) when `judgmentPort` is absent or unavailable.
+ */
+export async function evaluateModelReadiness(input: {
+  readonly candidateModel: ModelReadinessCandidate;
+  readonly taskSummary: string;
+  readonly judgmentPort?: JudgmentPort | undefined;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<ModelReadinessEvaluation> {
+  if (!input.judgmentPort || input.signal?.aborted) {
+    return { capable: true, verdict: 'uncertain', usedBattery: false };
+  }
+  try {
+    const run = await modelReadinessBattery.run(
+      input.judgmentPort,
+      {
+        candidateModel: {
+          id: input.candidateModel.id,
+          contextWindow: input.candidateModel.contextWindow,
+          supportsTools: input.candidateModel.supportsTools,
+          supportsReasoning: input.candidateModel.supportsReasoning,
+        },
+        taskSummary: input.taskSummary,
+      },
+      input.signal ? { signal: input.signal } : undefined,
+    );
+    const reading = run.readings.capable;
+    const confidence = reading.verdict === 'no'
+      ? 1 - reading.probability
+      : reading.verdict === 'yes'
+        ? reading.probability
+        : Math.max(reading.probability, 1 - reading.probability);
+    return {
+      capable: reading.verdict !== 'no',
+      verdict: reading.verdict,
+      usedBattery: true,
+      confidence,
+    };
+  } catch {
+    return { capable: true, verdict: 'uncertain', usedBattery: false };
+  }
+}
+
+export type DecisionRouterTier = 'fast' | 'standard' | 'deep';
+
+export interface DecisionRouterResult {
+  readonly tier: DecisionRouterTier;
+  readonly usedBattery: boolean;
+  readonly confidence?: number | undefined;
+  readonly outcome?: Outcome | undefined;
+}
+
+/**
+ * Route an incoming prompt to a reasoning/model tier (`fast` | `standard` | `deep`)
+ * using `decisionRouterBattery` when `judgmentPort` is configured.
+ * Fails safe to `defaultTier ?? 'standard'` when `judgmentPort` is absent, unavailable, or escalates.
+ */
+export async function routeDecisionWithBattery(input: {
+  readonly prompt: string;
+  readonly judgmentPort?: JudgmentPort | undefined;
+  readonly defaultTier?: DecisionRouterTier | undefined;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<DecisionRouterResult> {
+  const fallbackTier: DecisionRouterTier = input.defaultTier ?? 'standard';
+  if (!input.judgmentPort || input.signal?.aborted) {
+    return { tier: fallbackTier, usedBattery: false };
+  }
+  try {
+    const run = await decisionRouterBattery.run(
+      input.judgmentPort,
+      { prompt: input.prompt },
+      input.signal ? { signal: input.signal } : undefined,
+    );
+    const reading = run.readings.tier;
+    const resolvedTier: DecisionRouterTier = reading.outcome === 'escalate' ? fallbackTier : reading.choice;
+    return {
+      tier: resolvedTier,
+      usedBattery: true,
+      confidence: reading.confidence,
+      outcome: reading.outcome,
+    };
+  } catch {
+    return { tier: fallbackTier, usedBattery: false };
+  }
+}
+
+export type ModelLimitsFailureKind = 'context_limit' | 'rate_limit' | 'auth' | 'transient' | 'permanent';
+
+export interface ModelLimitsEvaluation {
+  readonly failureKind: ModelLimitsFailureKind;
+  readonly usedBattery: boolean;
+  readonly confidence?: number | undefined;
+  readonly outcome?: Outcome | undefined;
+}
+
+const MODEL_LIMITS_CONTEXT_RE =
+  /prompt\s+is\s+too\s+long|context[_\s-]*length[_\s-]*exceeded|maximum\s+context\s+length|exceeds?\s+(?:the\s+)?(?:model'?s?\s+)?(?:maximum\s+)?(?:context|token)\s*(?:window|limit)|too\s+many\s+(?:input\s+)?tokens|request\s+too\s+large|input\s+is\s+too\s+long/i;
+const MODEL_LIMITS_RATE_RE =
+  /rate[_\s-]*limit|too\s+many\s+requests|quota\s+exceeded|tokens?\s+per\s+min|requests?\s+per\s+min|overloaded/i;
+const MODEL_LIMITS_AUTH_RE =
+  /invalid\s+(?:api[_\s-]*key|authentication|credentials|token)|unauthorized|expired\s+token|revoked|authentication\s+failed|permission\s+denied/i;
+const MODEL_LIMITS_TRANSIENT_RE =
+  /temporarily\s+unavailable|bad\s+gateway|service\s+unavailable|gateway\s+timeout|timed?\s*out|econnreset|upstream\s+(?:server|error|timeout)|internal\s+server\s+error/i;
+
+/** Deterministic fail-safe provider failure classifier used when `judgmentPort` is absent or unavailable. */
+export function classifyModelLimitsDeterministic(status: number, body: string): ModelLimitsFailureKind {
+  if (status === 429) return 'rate_limit';
+  if (status === 401 || status === 403) return 'auth';
+  if (status === 413) return 'context_limit';
+  if ((status === 400 || status === 422 || status === 0) && MODEL_LIMITS_CONTEXT_RE.test(body)) {
+    return 'context_limit';
+  }
+  if (MODEL_LIMITS_RATE_RE.test(body)) return 'rate_limit';
+  if (MODEL_LIMITS_AUTH_RE.test(body)) return 'auth';
+  if (status >= 500 || status === 408 || status === 0 || MODEL_LIMITS_TRANSIENT_RE.test(body)) return 'transient';
+  return 'permanent';
+}
+
+/**
+ * Classify a provider error response (`status`, `body`) into `context_limit` | `rate_limit` | `auth` | `transient` | `permanent`
+ * using `modelLimitsBattery` when `judgmentPort` is configured.
+ * Falls back cleanly to `classifyModelLimitsDeterministic` when `judgmentPort` is absent, unavailable, or escalates.
+ */
+export async function evaluateModelLimits(input: {
+  readonly status: number;
+  readonly body: string;
+  readonly judgmentPort?: JudgmentPort | undefined;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<ModelLimitsEvaluation> {
+  const deterministic = classifyModelLimitsDeterministic(input.status, input.body);
+  if (!input.judgmentPort || input.signal?.aborted) {
+    return { failureKind: deterministic, usedBattery: false };
+  }
+  try {
+    const run = await modelLimitsBattery.run(
+      input.judgmentPort,
+      { status: input.status, body: input.body },
+      input.signal ? { signal: input.signal } : undefined,
+    );
+    const reading = run.readings.failure_kind;
+    let failureKind: ModelLimitsFailureKind = reading.outcome === 'escalate' ? deterministic : reading.choice;
+    // Never allow HTTP 429 / 401 / 403 / 5xx to be misclassified as `context_limit` (which triggers destructive compaction).
+    if (
+      failureKind === 'context_limit'
+      && input.status !== 400
+      && input.status !== 413
+      && input.status !== 422
+      && input.status !== 0
+    ) {
+      failureKind = deterministic;
+    }
+    return {
+      failureKind,
+      usedBattery: true,
+      confidence: reading.confidence,
+      outcome: reading.outcome,
+    };
+  } catch {
+    return { failureKind: deterministic, usedBattery: false };
+  }
+}

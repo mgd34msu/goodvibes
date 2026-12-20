@@ -1,83 +1,52 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
-import { homedir, networkInterfaces, userInfo } from 'node:os';
-import { basename, join, relative, resolve, sep } from 'node:path';
-import { z } from 'zod';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, watch, type FSWatcher } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, join, resolve, sep } from 'node:path';
 import {
-  ApprovalScopeSchema,
-  AttachmentRecordSchema,
-  AUTONOMY_LEVEL_SPECS,
-  AutonomyLevelSchema,
   autonomyLevelToPermissionMode,
   defineModule,
   DriverIdSchema,
-  EventDomainSchema,
-  getAutonomyLevelSpec,
-  getEventDomain,
   parseAutonomyLevel,
   PermissionModeSchema,
   permissionModeToAutonomyLevel,
-  ReasoningEffortSchema,
-  type AutonomyLevel,
   type DriverId,
-  type EventDomain,
-  type EventEnvelope,
+  type FleetNodeRecord,
   type GoodVibesModule,
-  type MessageRecord,
-  type ModuleManifest,
   type PermissionMode,
-  type ReasoningEffort,
-  type RiskClass,
-  type RpcMethodRegistration,
-  type SessionEvent,
-  type ToolActivitySummary,
+  type ProjectRecord,
+  type SessionRecord,
 } from '@goodvibes/contracts';
-import { AcpAgentDriver } from '@goodvibes/driver-acp';
-import { AntigravityAgentDriver, ANTIGRAVITY_TESTING_NOTE } from '@goodvibes/driver-antigravity';
+import { AcpAgentDriver, type AcpRunnerCeilingTask } from '@goodvibes/driver-acp';
+import { AntigravityAgentDriver } from '@goodvibes/driver-antigravity';
 import { ClaudeCodeAgentDriver } from '@goodvibes/driver-claude-code';
 import { CodexAgentDriver } from '@goodvibes/driver-codex';
 import {
   assertProviderDriverCompatible,
-  detectUnverifiableCommand,
   DriverRegistry,
   HarnessProviderService,
   type AgentDriver,
-  type DriverMcpServerSpec,
-  type DriverSession,
-  type DriverTurnUsage,
 } from '@goodvibes/driver-core';
 import { MuseAgentDriver } from '@goodvibes/driver-muse';
 import {
-  BUILTIN_PROVIDERS,
-  compactConversationHistory,
-  createOpenAiCodexPkceFlow,
-  estimateConversationTokens,
-  exchangeOpenAiCodexAuthCode,
   NativeAgentDriver,
-  parseOpenAiCodexCallbackInput,
-  pollCopilotDeviceAuth,
-  pollDeviceCodeOAuth,
-  startCopilotDeviceAuth,
-  startDeviceCodeOAuth,
+  type ContextEditEntry,
+  type DecisionRouterTier,
+  type NativeDriverSession,
 } from '@goodvibes/driver-native';
 import { OpenCodeAgentDriver } from '@goodvibes/driver-opencode';
-import { createFleetModule, FleetCoordinator } from '@goodvibes/fleet';
-import { createForgeGitHubModule, GitHubForgeService } from '@goodvibes/forge-github';
-import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
 import {
-  createSystemOnePort,
-  DEFAULT_MODEL,
-  endpointKind,
-  HOSTED_BASE_URL,
-  SqliteDecisionLog,
-  truthOf,
-  withDecisionLog,
-  type JudgmentAdapterKind,
-  type JudgmentConfig,
-  type JudgmentFallback,
-  type JudgmentPort,
-} from '@goodvibes/judgment';
+  createFleetModule,
+  detectObservedExternalProcesses,
+  FleetCoordinator,
+  type FleetProcessNode,
+} from '@goodvibes/fleet';
+import {
+  createForgeGitHubModule,
+  GitHubForgeService,
+  GitHubWebhookDeduplicator,
+} from '@goodvibes/forge-github';
+import { HOSTED_BASE_URL, SqliteDecisionLog } from '@goodvibes/judgment';
 import {
   acquireHomeSingleWriterLock,
   EventSink,
@@ -85,92 +54,123 @@ import {
   ModuleRegistry,
   SessionEngine,
   sweepStaleWebSocketOutboxes,
-  WebSocketOutbox,
   type HeldHomeLock,
 } from '@goodvibes/kernel';
-import type { BrowserController } from '@goodvibes/mod-browser';
-import { formatFailingCheckSummary, type CiWatchService } from '@goodvibes/mod-ci-watch';
-import type { ClusterService } from '@goodvibes/mod-cluster';
-import type { ContractEngine } from '@goodvibes/mod-contracts';
-import type { HookChainEngine } from '@goodvibes/mod-hooks';
+import { formatFailingCheckSummary } from '@goodvibes/mod-ci-watch';
+import { assertNoRawSecretInReplica, classifyConfigPath, isEffectivelyRevoked } from '@goodvibes/mod-cluster';
+import type { ContractWorktreeProvisioner } from '@goodvibes/mod-contracts';
+import { TurnInjectionHistory } from '@goodvibes/mod-knowledge';
+import { CardMaterialRedactor } from '@goodvibes/mod-payments';
+import type { RelayReachabilityController } from '@goodvibes/mod-remote-access';
+import type { SkillsIndexDeltaTracker } from '@goodvibes/mod-skills';
 import {
-  buildTurnKnowledgeInjection,
-  TurnInjectionHistory,
-  type KnowledgeGraphStore,
-} from '@goodvibes/mod-knowledge';
-import type { MemoryModuleHandle } from '@goodvibes/mod-memory';
-import type { ObserveService } from '@goodvibes/mod-observe';
-import type { OwnerProfileStore } from '@goodvibes/mod-owner-profile';
-import { CardMaterialRedactor, type PaymentsRuntimeHandle } from '@goodvibes/mod-payments';
-import { intersectModeCeiling, type PeerLinkStore } from '@goodvibes/mod-peer-links';
-import type { PowerManager, PowerManagerOptions } from '@goodvibes/mod-power';
-import {
-  callNeedsStepUp,
-  connectRelayWebSocket,
-  DEFAULT_MAX_TUNNEL_MESSAGE_BYTES,
-  describeStepUpRefusal,
-  isMutatingMethod,
-  RELAY_CODE_HEADER,
-  RELAY_VIA_HEADER,
-  RelayReachabilityController,
-  STEP_UP_ASSERTION_HEADER,
-  validateRelayUrl,
-  wrapDispatchWithStepUp,
-  type DaemonLocalResponse,
-  type RelaySocket,
-  type RemoteAccessService,
-  type StepUpMethodFacts,
-} from '@goodvibes/mod-remote-access';
-import type { TriggerEngine } from '@goodvibes/mod-triggers';
-import type { WatcherRegistry } from '@goodvibes/mod-watchers';
-import {
-  createJudgmentPolicyEvaluator,
+  createProtectedSourceOwner,
   ExposureTracker,
-  findLocalCalibrationRecord,
-  gateRegistry,
-  platformDecisionRegistry,
+  isDriverAllowedByManagedPolicy,
+  loadAllActiveCalibrationRecords,
+  loadManagedPolicy,
+  parseManagedPolicyObject,
   PolicyGate,
-  type StakesTieredPorts,
+  stripCalibratedBands,
+  type GateCalibrationRecord,
+  type ManagedPolicy,
 } from '@goodvibes/policy';
 import { createPreviewModule, PreviewRegistry } from '@goodvibes/preview';
-import { createPtyModule, PtyManager } from '@goodvibes/pty';
-import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
+import { createPtyModule, PtyManager, type PtyAccessContext } from '@goodvibes/pty';
+import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
-  assertSafePublicHttpsUrlResolved,
   assertSafeServiceBaseUrl,
-  assertSafeServiceBaseUrlResolved,
   assertSafeWorkspaceDir,
-  assertWithinWorkspace,
   chmodPrivateFile,
-  discoverLocalOpenAiRuntimes,
+  createContainedKeychainRunner,
   ensurePrivateDir,
-  isPublicSuffix,
-  resolvePathThroughSymlinks,
+  hasOsContainmentBackend,
   verifyHomeCustody,
   writeFileAtomic,
 } from '@goodvibes/sandbox';
 import { createSecretsModule, EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
-  CodeIndexReindexScheduler,
-  CodeIndexStore,
-  createBuiltinCoreTools,
-  createCodebaseTools,
-  createCodemodeTools,
-  createMcpAutonomousElicitationHandler,
-  createUniversalHttpMcpHandler,
-  expandWorkspaceAtFileMentions,
-  McpHttpClient,
-  type McpOAuthTokenRecord,
-  mcpOAuthSecretKey,
-  McpStdioPluginClient,
+  createHttpEmbeddingProvider,
+  HASHED_EMBEDDING_PROVIDER,
   McpToolPinStore,
   stopAllBackgroundProcesses,
   ToolRegistry,
+  type CodeIndexReindexScheduler,
+  type CodeIndexStore,
+  type createUniversalHttpMcpHandler,
+  type EmbeddingProvider,
 } from '@goodvibes/tools-core';
-import { createHiddenCheckpoint, createVcsGitModule, restoreHiddenCheckpoint } from '@goodvibes/vcs-git';
-import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
+import {
+  createVcsGitModule,
+  createWorktree,
+  DEFAULT_CHECKPOINT_ROLLBACK_TURNS,
+  diffWorktree,
+  isMarkedProductWorktree,
+  listWorktrees,
+  mergeWorktreeBranch,
+  pruneOrphanManagedWorktrees,
+  removeManagedWorktree,
+  type RollbackSyncResult,
+} from '@goodvibes/vcs-git';
+import {
+  authorizePrincipalSessionScope,
+  bindDualStackLoopbackCallbackServer,
+  computeFleetAggregateForNodes,
+  createDaemonAuthManager,
+  createSessionScopeLookup,
+  createWorkspaceContainmentTools,
+  isLoopbackHostName,
+  isValidWildcardOriginPattern,
+  ownBrowserOrigins,
+  requestOriginStorage,
+  requestPrincipalStorage,
+  requestRelayedStorage,
+  requestTransportStorage,
+  withKeyedLock,
+  type DaemonAuthManager,
+  type SessionScopeLookup,
+  type WsData,
+} from './auth-principals.ts';
+import { DaemonAutoUpdater } from './auto-updater.ts';
 import { BootRollbackCoordinator, BootRollbackTriggeredError, type RollbackTargetFile } from './boot-rollback.ts';
-import { DaemonAutoUpdater, type DaemonAutoUpdaterOptions } from './auto-updater.ts';
+import type {
+  ActiveDriverSessionEntry,
+  ActiveMcpToolCallContext,
+  ActiveSubscriptionFlow,
+  DaemonContext,
+  DaemonLiveServices,
+  DaemonOptions,
+  ManagedPolicySummary,
+  McpClientEntry,
+  OptInModuleEntry,
+  PendingMcpOAuthFlow,
+  PendingPhoneCommandRecord,
+  PhoneCommandResultRecord,
+  RunningDaemon,
+} from './daemon-context.ts';
+import { createDaemonHttpRouter } from './http-router.ts';
+import {
+  createDaemonJudgmentTools,
+  isAllowedDecisionSecretKey,
+  isAllowedEmbeddingsSecretKey,
+} from './judgment-wiring.ts';
+import { createDaemonMcpManager } from './mcp-manager.ts';
+import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
+import { PhoneCommandStore } from './phone-command-store.ts';
+import { DaemonPluginHost } from './plugin-loader.ts';
+import type { PreviewTunnelSession } from './preview-tunnel.ts';
+import { createDaemonRelayManager } from './relay-reachability.ts';
+import { registerProviderRpcs } from './rpc-providers.ts';
+import { registerSessionRpcs } from './rpc-sessions.ts';
+import { registerSystemRpcs } from './rpc-system.ts';
+import { createDaemonTurnPipeline } from './turn-pipeline.ts';
+
+export {
+  bindDualStackLoopbackCallbackServer,
+  isValidWildcardOriginPattern,
+  ownBrowserOrigins,
+};
+export type { DaemonOptions, OptInModuleEntry, RunningDaemon };
 
 const DAEMON_VERSION: string = (() => {
   try {
@@ -194,546 +194,58 @@ function resolveDefaultRollbackTargets(options: DaemonOptions): readonly Rollbac
   return undefined;
 }
 
-const FORBIDDEN_WORKSPACE_PREFIXES = ['/etc/', '/usr/', '/bin/', '/sbin/', '/proc/', '/sys/', '/dev/', '/boot/', '/root/', '/private/etc/'];
-
-function validateWorkspacePath(rawPath: string): string {
-  const resolved = resolve(rawPath.trim());
-  assertSafeWorkspaceDir(resolved, 'workspace/worktree path');
-  const real = resolvePathThroughSymlinks(resolved);
-  for (const c of [resolved, real]) {
-    if (!c || FORBIDDEN_WORKSPACE_PREFIXES.some((prefix) => c.startsWith(prefix))) {
-      throw new Error(`Refused restricted workspace/worktree path: "${resolved}"`);
-    }
-  }
-  return resolved;
-}
-
-const SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES: ReadonlySet<string> = new Set([
-  'amazonaws.com',
-  'railway.app',
-  'ts.net',
-  'ngrok.io',
-  'ngrok-free.app',
-  'ngrok.app',
-  'trycloudflare.com',
-  'nip.io',
-  'sslip.io',
-  'xip.io',
-  'koyeb.app',
-  'glitch.me',
-  'replit.dev',
-  'replit.app',
-  'azurestaticapps.net',
-  'duckdns.org',
-]);
-
-export function isValidWildcardOriginPattern(entry: string): boolean {
-  const clean = entry.trim().toLowerCase().replace(/\/+$/, '');
-  if (!clean.includes('*')) return true; // not a wildcard
-  // Wildcards MUST use https://*.<domain> (never http://*.foo or bare multi-wildcard)
-  const suffix = clean.startsWith('https://*.')
-    ? clean.slice('https://*.'.length)
-    : clean.startsWith('*.')
-      ? clean.slice(2)
-      : '';
-  if (!suffix || suffix.includes('*') || suffix.includes(':') || suffix.includes('/')) return false;
-  if (isPublicSuffix(suffix) || SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES.has(suffix)) return false;
-  const labels = suffix.split('.');
-  // Require at least 2 non-empty domain labels after `*.` (e.g. `*.example.com`, `*.tailnet.ts.net`), blocking `*.com`, trailing/double dots, & public suffixes
-  return labels.length >= 2 && labels.every((l) => /^[a-z0-9-]+$/.test(l));
-}
-
-/**
- * Bind an OAuth callback HTTP listener on BOTH IPv4 (`127.0.0.1`) and IPv6 (`::1`) loopback
- * on the same port so `http://localhost:<port>/auth/callback` works regardless of whether a
- * browser resolves `localhost` to IPv4 or IPv6. When `port === 0`, binds IPv4 first and
- * mirrors the assigned ephemeral port on `::1`.
- */
-export function bindDualStackLoopbackCallbackServer(
-  port: number,
-  fetchHandler: (req: Request) => Response | Promise<Response>,
-): {
-  readonly servers: Array<{ readonly port?: number | undefined; stop: (closeActive?: boolean) => void }>;
-  readonly boundPort: number;
-  readonly stop: (graceful: boolean) => void;
-} {
-  const servers: Array<{ readonly port?: number | undefined; stop: (closeActive?: boolean) => void }> = [];
-  let resolvedPort = port;
-  for (const bindHost of ['127.0.0.1', '::1'] as const) {
-    try {
-      const srv = Bun.serve({
-        hostname: bindHost,
-        port: resolvedPort,
-        fetch: fetchHandler,
-      });
-      if (resolvedPort === 0 && typeof srv.port === 'number' && srv.port > 0) {
-        resolvedPort = srv.port;
-      }
-      servers.push(srv);
-    } catch {
-      // Best-effort per address family (e.g. IPv6 disabled or stack already bound)
-    }
-  }
-  const stop = (graceful: boolean): void => {
-    if (graceful) {
-      const drainTimer = setTimeout(() => {
-        for (const srv of servers) {
-          try { srv.stop(false); } catch { /* ignore */ }
-        }
-        const forceTimer = setTimeout(() => {
-          for (const srv of servers) {
-            try { srv.stop(true); } catch { /* ignore */ }
-          }
-        }, 2_000);
-        (forceTimer as unknown as { unref?: () => void }).unref?.();
-      }, 250);
-      (drainTimer as unknown as { unref?: () => void }).unref?.();
-    } else {
-      for (const srv of servers) {
-        try { srv.stop(true); } catch { /* ignore */ }
-      }
-    }
-  };
-  return { servers, boundPort: resolvedPort, stop };
-}
-
-export function ownBrowserOrigins(
-  boundPort: number,
-  boundHost?: string,
-  interfacesProvider: () => ReturnType<typeof networkInterfaces> = networkInterfaces,
-): ReadonlySet<string> {
-  const set = new Set<string>([
-    'http://tauri.localhost',
-    'https://tauri.localhost',
-    'tauri://localhost',
-  ]);
-  const addNormalized = (raw: string): void => {
-    try {
-      set.add(new URL(raw).origin.toLowerCase());
-    } catch {
-      // ignore invalid host format
-    }
-  };
-  const addHostOrigins = (rawHost: string): void => {
-    const bare = rawHost.trim().replace(/^\[|\]$/g, '').replace(/%.*$/, '');
-    if (!bare) return;
-    const formatted = bare.includes(':') ? `[${bare}]` : bare;
-    addNormalized(`http://${formatted}:${boundPort}`);
-    addNormalized(`https://${formatted}:${boundPort}`);
-  };
-  addNormalized(`http://127.0.0.1:${boundPort}`);
-  addNormalized(`http://localhost:${boundPort}`);
-  addNormalized(`http://[::1]:${boundPort}`);
-  const bareBoundHost = boundHost?.trim().replace(/^\[|\]$/g, '') ?? '';
-  if (bareBoundHost === '0.0.0.0' || bareBoundHost === '::') {
-    try {
-      for (const addrs of Object.values(interfacesProvider())) {
-        if (!addrs) continue;
-        for (const iface of addrs) {
-          if (!iface?.address) continue;
-          addHostOrigins(iface.address);
-        }
-      }
-    } catch {
-      // ignore networkInterfaces() errors in restricted sandboxes
-    }
-  } else if (
-    bareBoundHost
-    && bareBoundHost !== '127.0.0.1'
-    && bareBoundHost !== 'localhost'
-    && bareBoundHost !== '::1'
-  ) {
-    addHostOrigins(bareBoundHost);
-  }
-  return set;
-}
-
-function isAllowedWsOrigin(
-  origin: string | null,
-  options?: {
-    readonly boundPort?: number | undefined;
-    readonly boundHost?: string | undefined;
-    readonly allowedRemoteOrigins?: readonly string[] | undefined;
-    /** Require a non-null allowed Origin (mandatory for cookie-authenticated browser requests). */
-    readonly requireOrigin?: boolean | undefined;
-  },
-): boolean {
-  if (!origin) return !options?.requireOrigin;
-  const trimmed = origin.trim();
-  if (!trimmed || trimmed.toLowerCase() === 'null') return false;
-  // Strictly allow ONLY exact serialized `tauri://localhost` (note: WHATWG URL returns `origin === "null"` for non-special `tauri:` scheme!)
-  if (trimmed.toLowerCase() === 'tauri://localhost') return true;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    // RFC 6454 serialized Origin headers never include credentials, non-empty paths, trailing slashes, queries, or fragments
-    if (
-      parsed.username
-      || parsed.password
-      || parsed.pathname !== '/'
-      || parsed.search
-      || parsed.hash
-      || trimmed.endsWith('/')
-    ) {
-      return false;
-    }
-    const normalizedOrigin = parsed.origin.toLowerCase();
-    // Strictly allow ONLY `http(s)://tauri.localhost` (never arbitrary `tauri://*` or `goodvibes://*`)
-    if (
-      normalizedOrigin === 'http://tauri.localhost'
-      || normalizedOrigin === 'https://tauri.localhost'
-    ) {
-      return true;
-    }
-    if (options?.boundPort !== undefined && ownBrowserOrigins(options.boundPort, options.boundHost).has(normalizedOrigin)) {
-      return true;
-    }
-    // Never trust spoofable request Host / X-Forwarded-Host headers; remote origins must be explicitly allowlisted
-    const h = parsed.hostname.toLowerCase();
-    for (const allowed of options?.allowedRemoteOrigins ?? []) {
-      const clean = allowed.trim().toLowerCase().replace(/\/+$/, '');
-      if (!clean) continue;
-      if (clean === normalizedOrigin) return true;
-      if (
-        parsed.protocol === 'https:'
-        && (parsed.port === '' || parsed.port === '443')
-        && clean.includes('*')
-        && isValidWildcardOriginPattern(clean)
-      ) {
-        const suffix = clean.startsWith('https://*.')
-          ? clean.slice('https://*'.length)
-          : clean.startsWith('*.')
-            ? clean.slice(1)
-            : '';
-        // Single-label subdomain match only (`sub.example.com`, NOT `a.b.example.com`)
-        if (suffix && h.endsWith(suffix) && h.length > suffix.length) {
-          const subLabel = h.slice(0, h.length - suffix.length);
-          if (subLabel.length > 0 && !subLabel.includes('.')) {
-            return true;
-          }
-        }
-      }
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-function securityHeaders(): Record<string, string> {
-  return {
-    'x-content-type-options': 'nosniff',
-    'x-frame-options': 'SAMEORIGIN',
-    'referrer-policy': 'no-referrer',
-    // W3C CSP3 host-source grammar forbids IPv6 bracket literals (`[::1]`); `'self'` already covers same-origin HTTP/WS on IPv6 loopback.
-    'content-security-policy':
-      "default-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*; media-src 'self' data: blob:; connect-src 'self' https: wss: ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; frame-src 'self' http://127.0.0.1:* http://localhost:*;",
-  };
-}
-
-export interface OptInModuleEntry {
-  readonly manifest: ModuleManifest;
-  readonly create: () => GoodVibesModule;
-}
-
-export interface DaemonOptions {
-  readonly port?: number | undefined;
-  readonly host?: string | undefined;
-  readonly dataDir?: string | undefined;
-  readonly dbPath?: string | undefined;
-  readonly token?: string | undefined;
-  readonly webDistDir?: string | undefined;
-  readonly writeDiscoveryFile?: boolean | undefined;
-  /** Enforce single-writer SQLite home lock on `dataDir` (default `true` for file-backed DBs). */
-  readonly enforceSingleWriter?: boolean | undefined;
-  /** Optional binary targets for crash-loop auto-rollback. */
-  readonly rollbackTargets?: readonly RollbackTargetFile[] | undefined;
-  /** Optional auto-updater configuration overrides. */
-  readonly autoUpdate?: Partial<DaemonAutoUpdaterOptions> | undefined;
-  readonly customDrivers?: readonly AgentDriver[] | undefined;
-  readonly optInCatalog?: readonly OptInModuleEntry[] | undefined;
-  /** Optional browser cookie session TTL override in ms (defaults to 12 hours). */
-  readonly browserSessionTtlMs?: number | undefined;
-  /** Optional periodic expired-cookie / WS-ticket sweep interval in ms (defaults to 60s). */
-  readonly browserSessionSweepIntervalMs?: number | undefined;
-  /** Optional clock source in epoch ms for browser session / WS ticket expiry (defaults to `Date.now`). */
-  readonly now?: (() => number) | undefined;
-  /**
-   * Allow loopback `ws://` / `wss://` relay URLs for local in-process testing.
-   * Defaults to `false` in production (strict SSRF public-only relay enforcement).
-   */
-  readonly relayAllowLoopback?: boolean | undefined;
-  /** Optional custom relay WebSocket opener (for deterministic in-memory or loopback tests). */
-  readonly relayOpenSocket?: ((url: string) => Promise<RelaySocket>) | undefined;
-  /** Optional `mod-power` manager options (e.g., deterministic OS seam/clock for sleep-edge tests). */
-  readonly powerManagerOptions?: PowerManagerOptions | undefined;
-}
-
-export interface RunningDaemon {
-  readonly port: number;
-  readonly host: string;
-  readonly url: string;
-  readonly wsUrl: string;
-  readonly token: string;
-  readonly dataDir: string;
-  readonly sink: EventSink;
-  readonly engine: SessionEngine;
-  readonly registry: ModuleRegistry;
-  readonly drivers: DriverRegistry;
-  readonly tools: ToolRegistry;
-  readonly fleet: FleetCoordinator;
-  readonly pty: PtyManager;
-  readonly preview: PreviewRegistry;
-  readonly bootRollback: BootRollbackCoordinator;
-  readonly autoUpdater: DaemonAutoUpdater;
-  readonly cardRedactor: CardMaterialRedactor;
-  getRelayReachability(): RelayReachabilityController | null;
-  dispatchHttp(req: Request): Promise<Response>;
-  stop(): Promise<void>;
-}
-
-type AuthPrincipal =
-  | { readonly kind: 'owner' }
-  | { readonly kind: 'device'; readonly deviceId: string; readonly scopes: readonly string[]; readonly peerCeiling?: PermissionMode | undefined };
-
-type RequestTransportKind = 'local-cli' | 'local-webui' | 'paired-channel' | 'remote-unpaired';
-
-const FORWARDING_HEADERS = [
-  'forwarded',
-  'x-forwarded-for',
-  'x-forwarded-host',
-  'x-forwarded-proto',
-  'x-real-ip',
-  'cf-connecting-ip',
-  'true-client-ip',
-  'via',
-] as const;
-
-function parseHostHeaderHostname(hostHeader: string): string {
-  const trimmed = hostHeader.trim().toLowerCase();
-  if (!trimmed) return '';
-  if (trimmed.startsWith('[')) {
-    const end = trimmed.indexOf(']');
-    return end > 0 ? trimmed.slice(1, end) : '';
-  }
-  const colon = trimmed.indexOf(':');
-  return colon >= 0 && trimmed.indexOf(':', colon + 1) < 0 ? trimmed.slice(0, colon) : trimmed;
-}
-
-function isLoopbackAddress(addr: string): boolean {
-  const norm = addr.trim().toLowerCase();
-  return norm === '127.0.0.1' || norm === '::1' || norm === '::ffff:127.0.0.1';
-}
-
-function isLoopbackHostName(hostname: string): boolean {
-  const norm = hostname.trim().toLowerCase();
-  return norm === '127.0.0.1' || norm === 'localhost' || norm === '::1' || norm === '[::1]';
-}
-
-const requestPrincipalStorage = new AsyncLocalStorage<AuthPrincipal>();
-const requestTransportStorage = new AsyncLocalStorage<RequestTransportKind>();
-const requestRelayedStorage = new AsyncLocalStorage<boolean>();
-const relayStepUpVerifiedStorage = new AsyncLocalStorage<boolean>();
-const requestOriginStorage = new AsyncLocalStorage<string | null>();
-
-function hasTruthyRelayToken(raw: string | null | undefined): boolean {
-  if (!raw) return false;
-  return raw.split(',').some((part) => {
-    const t = part.trim().toLowerCase();
-    return t === '1' || t === 'true';
-  });
-}
-
-function hasRelayedHeader(headers: Headers): boolean {
-  return hasTruthyRelayToken(headers.get(RELAY_VIA_HEADER))
-    || hasTruthyRelayToken(headers.get('x-goodvibes-relayed'));
-}
-
-function isRelayedHttpRequest(headers: Headers, transport: RequestTransportKind): boolean {
-  return requestRelayedStorage.getStore() === true
-    || hasRelayedHeader(headers)
-    || transport === 'remote-unpaired';
-}
-
-type DeviceAuthKind = 'device' | 'peer';
-
-function deviceAuthKindFromToken(rawToken: string): DeviceAuthKind | undefined {
-  if (rawToken.startsWith('gvdev_')) return 'device';
-  if (rawToken.startsWith('gvpeer_')) return 'peer';
-  return undefined;
-}
-
-interface WsData {
-  principal?: AuthPrincipal | undefined;
-  rawToken?: string | undefined;
-  cookieId?: string | undefined;
-  cookieCloser?: (() => void) | undefined;
-  deviceWsEntry?: { readonly deviceId: string; readonly authKind: DeviceAuthKind; readonly close: () => void } | undefined;
-  presentedRelayCode?: string | undefined;
-  relayCodeEntry?: { readonly relayCode: string; readonly close: () => void } | undefined;
-  transport?: RequestTransportKind | undefined;
-  isRelayed?: boolean | undefined;
-  allowedOrigin?: string | undefined;
-  boundPort?: number | undefined;
-  outbox?: WebSocketOutbox | undefined;
-  closeSocket?: ((code: number, reason: string) => void) | undefined;
-  handlers?: {
-    readonly onMessage: (raw: string) => Promise<void>;
-    readonly onClose: () => void;
-  } | undefined;
-}
-
-const PEER_ALLOWED_READ_METHODS = new Set([
-  'shell.snapshot',
-  'session.detail',
-  'session.search',
-  'session.export',
-  'tools.list',
-  'drivers.status',
-  'drivers.models',
-  'providers.list',
-  'models.catalog',
-  'fleet.list',
-  'contracts.list',
-  'contracts.detail',
-  'autonomy.get',
-]);
-
-const PEER_ALLOWED_WRITE_METHODS = new Set([
-  'session.create',
-  'session.update',
-  'session.fork',
-  'session.rewind',
-  'session.delete',
-  'turn.send',
-  'turn.cancel',
-  'turn.steer',
-  'queue.edit',
-  'queue.delete',
-  'delegate.spawn',
-  'contracts.run',
-]);
-
-const PEER_DENIED_EVENT_DOMAINS = new Set<EventDomain>(['pty', 'preview', 'settings']);
-
-function isPeerPrincipal(principal: AuthPrincipal | undefined): boolean {
-  return principal?.kind === 'device' && principal.peerCeiling !== undefined;
-}
-
-function sanitizeSnapshotForPrincipal(
-  snap: ReturnType<EventSink['getShellSnapshot']>,
-  principal: AuthPrincipal | undefined,
-): ReturnType<EventSink['getShellSnapshot']> {
-  if (!isPeerPrincipal(principal)) return snap;
-  return {
-    ...snap,
-    previews: [],
-  };
-}
-
-const ADMIN_ONLY_RPC_METHODS = new Set([
-  'git.checkpoint.restore',
-  'git.worktree.create',
-  'git.worktree.remove',
-  'browser.launch',
-  'browser.shutdown',
-  'browser.evaluate',
-  'remote.verifyDeviceToken',
-]);
-
-const ADMIN_ONLY_RPC_PREFIXES = [
-  'cluster.',
-  'cloudflare.',
-] as const;
-
-function withKeyedLock<T>(
-  locks: Map<string, Promise<void>>,
-  key: string,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const prev = locks.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>((resolveLock) => {
-    release = resolveLock;
-  });
-  const tail = prev.then(() => current);
-  locks.set(key, tail);
-  return prev.then(fn).finally(() => {
-    release();
-    if (locks.get(key) === tail) {
-      locks.delete(key);
-    }
-  });
-}
-
-const PASSKEY_OFFER_RPC_METHODS = new Set([
-  'stepup.registration.begin',
-  'stepup.registration.complete',
-]);
-
-function authorizePrincipalRpc(
-  principal: AuthPrincipal,
-  method: string,
-  riskClass: RiskClass,
-  hasPasskeyRegOffer?: (deviceId: string) => boolean,
-): string | null {
-  if (principal.kind === 'owner') return null;
-  const scopes = new Set(principal.scopes);
-  if (scopes.has('admin')) return null;
-  if (
-    PASSKEY_OFFER_RPC_METHODS.has(method)
-    && principal.peerCeiling === undefined
-    && hasPasskeyRegOffer?.(principal.deviceId) === true
-  ) {
-    return null;
-  }
-  if (
-    riskClass === 'admin'
-    || ADMIN_ONLY_RPC_METHODS.has(method)
-    || ADMIN_ONLY_RPC_PREFIXES.some((prefix) => method.startsWith(prefix))
-  ) {
-    return `Paired device "${principal.deviceId}" lacks "admin" scope required for "${method}"`;
-  }
-  if (riskClass === 'exec') {
-    if (scopes.has('exec')) return null;
-    return `Paired device "${principal.deviceId}" lacks "exec" scope required for "${method}"`;
-  }
-  if (riskClass === 'network') {
-    if (scopes.has('network')) return null;
-    return `Paired device "${principal.deviceId}" lacks "network" scope required for "${method}"`;
-  }
-  if (riskClass === 'read') {
-    if (principal.peerCeiling !== undefined && !PEER_ALLOWED_READ_METHODS.has(method)) {
-      return `Peer link "${principal.deviceId}" is restricted to non-PII session/runtime read RPCs (denied "${method}")`;
-    }
-    if (scopes.has('session:read') || scopes.has('*')) return null;
-    return `Paired device "${principal.deviceId}" lacks "session:read" scope for "${method}"`;
-  }
-  if (principal.peerCeiling !== undefined && !PEER_ALLOWED_WRITE_METHODS.has(method)) {
-    return `Peer link "${principal.deviceId}" is restricted to session/turn/delegate write RPCs (denied "${method}")`;
-  }
-  if (scopes.has('session:write') || scopes.has('*')) return null;
-  return `Paired device "${principal.deviceId}" lacks "session:write" scope for "${method}"`;
-}
-
 /** Resolve the canonical GoodVibes v4 state directory (`GOODVIBES_HOME` or `~/.goodvibes/v4`). */
 export function resolveGoodVibesV4Home(): string {
   return process.env['GOODVIBES_HOME'] ?? join(homedir(), '.goodvibes', 'v4');
 }
 
-/** @deprecated Use `resolveGoodVibesV4Home()`. */
+/** Backwards-compatible alias for `resolveGoodVibesV4Home`. */
 export const resolveGoodVibesNextHome = resolveGoodVibesV4Home;
 
 export async function startDaemon(options: DaemonOptions = {}): Promise<RunningDaemon> {
   const host = options.host ?? '127.0.0.1';
   const requestedPort = options.port ?? 4878;
   const clockNow = options.now ?? Date.now;
+  // Fail-closed OS-native ManagedPolicy load: throws ManagedPolicyError on malformed/unknown-key policy files.
+  const managedPolicy: ManagedPolicy | null =
+    options.managedPolicy !== undefined
+      ? (options.managedPolicy === null ? null : parseManagedPolicyObject(options.managedPolicy))
+      : options.managedPolicyPath !== undefined
+        ? loadManagedPolicy({ policyPath: options.managedPolicyPath })
+        : loadManagedPolicy();
+  const allowThirdPartyPlugins = managedPolicy?.limits?.allowThirdPartyPlugins !== false;
+  if (managedPolicy?.limits?.allowRemoteAccess === false && !isLoopbackHostName(host)) {
+    throw new Error(
+      `Managed policy (${managedPolicy.organization}) prohibits remote access; refusing non-loopback bind host "${host}".`,
+    );
+  }
+  const hasOsContainment = (): boolean => hasOsContainmentBackend();
+  const assertDriverAllowedByManagedPolicy = (driverId: DriverId): void => {
+    if (!isDriverAllowedByManagedPolicy(driverId, managedPolicy)) {
+      const allowedList = managedPolicy?.limits?.allowedDrivers?.join(', ') ?? 'none';
+      throw new Error(
+        `Managed policy (${managedPolicy!.organization}) prohibits driver "${driverId}" (allowed drivers: ${allowedList}).`,
+      );
+    }
+  };
+  const buildManagedPolicySummary = (): ManagedPolicySummary | null => {
+    if (!managedPolicy) return null;
+    return {
+      organization: managedPolicy.organization,
+      ...(managedPolicy.supportUrl !== undefined ? { supportUrl: managedPolicy.supportUrl } : {}),
+      ...(managedPolicy.limits !== undefined ? { limits: managedPolicy.limits } : {}),
+    };
+  };
   const dataDir = options.dataDir ?? resolveGoodVibesV4Home();
   const custodyRefusal = verifyHomeCustody(dataDir);
   if (custodyRefusal) {
     throw new Error(custodyRefusal);
   }
   ensurePrivateDir(dataDir);
+  const postCreateCustodyRefusal = verifyHomeCustody(dataDir);
+  if (postCreateCustodyRefusal) {
+    throw new Error(postCreateCustodyRefusal);
+  }
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
   const token = options.token ?? randomBytes(24).toString('hex');
@@ -746,6 +258,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   }
 
   let sinkCleanupRef: EventSink | null = null;
+  let secretsCleanupRef: EncryptedSecretsStore | null = null;
   let decisionLogCleanupRef: SqliteDecisionLog | null = null;
   let engineRef: SessionEngine | null = null;
   let hubCleanupRef: KernelWsHub | null = null;
@@ -755,35 +268,35 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   let unsubRuntimeCleanupRef: (() => void) | null = null;
   let autoUpdaterCleanupRef: DaemonAutoUpdater | null = null;
   let browserSessionSweepCleanupRef: ReturnType<typeof setInterval> | null = null;
+  let calibrationWatcherCleanupRef: FSWatcher | null = null;
   let serverCleanupRef: ReturnType<typeof Bun.serve<WsData>> | null = null;
-  let mcpClientsCleanupRef: Map<string, { readonly client: McpStdioPluginClient | McpHttpClient; readonly toolNames: string[] }> | null = null;
+  let mcpClientsCleanupRef: Map<string, McpClientEntry> | null = null;
   let universalHttpMcpCleanupRef: ReturnType<typeof createUniversalHttpMcpHandler> | null = null;
   let driversCleanupRef: DriverRegistry | null = null;
-  const activeSubscriptionFlows = new Map<string, {
-    readonly flowId: string;
-    readonly provider: 'openai-codex' | 'github-copilot' | 'claude-code' | 'codex';
-    readonly kind: 'pkce' | 'device-code' | 'harness';
-    status: 'pending' | 'authorized' | 'error' | 'expired' | 'cancelled';
-    message?: string | undefined;
-    authorizationUrl?: string | undefined;
-    verificationUri?: string | undefined;
-    userCode?: string | undefined;
-    redirectUri?: string | undefined;
-    localCallbackListening?: boolean | undefined;
-    readonly expiresAt: number;
-    readonly state?: string | undefined;
-    readonly codeVerifier?: string | undefined;
-    readonly deviceCode?: string | undefined;
-    readonly domain?: string | undefined;
-    readonly harnessFlowId?: string | undefined;
-    callbackServers?: Array<{ stop: (closeActive?: boolean) => void }> | undefined;
-    callbackStopTimer?: ReturnType<typeof setTimeout> | undefined;
-    timeoutTimer?: ReturnType<typeof setTimeout> | undefined;
-  }>();
+  let authCleanupRef: DaemonAuthManager | null = null;
+  let activeDriverSessionsCleanupRef: Map<string, ActiveDriverSessionEntry> | null = null;
+  let activePreviewTunnelsCleanupRef: Set<PreviewTunnelSession> | null = null;
+  let pendingPhoneCommandsCleanupRef: Map<string, PendingPhoneCommandRecord> | null = null;
+  let codeIndexSchedulersCleanupRef: Map<string, CodeIndexReindexScheduler> | null = null;
+  let codeIndexStoresCleanupRef: Map<string, CodeIndexStore> | null = null;
+  const activeSubscriptionFlows = new Map<string, ActiveSubscriptionFlow>();
+  const drainingSubscriptionServers = new Map<string, NonNullable<ActiveSubscriptionFlow['callbackServers']>>();
+
+  const stopDrainingSubscriptionServers = (flowId: string): void => {
+    const draining = drainingSubscriptionServers.get(flowId);
+    if (!draining) return;
+    drainingSubscriptionServers.delete(flowId);
+    for (const srv of draining) {
+      try { srv.stop(true); } catch { /* ignore */ }
+    }
+  };
 
   const cleanupSubscriptionFlow = (flowId: string, opts?: { readonly graceful?: boolean | undefined }): void => {
     const f = activeSubscriptionFlows.get(flowId);
-    if (!f) return;
+    if (!f) {
+      stopDrainingSubscriptionServers(flowId);
+      return;
+    }
     if (f.timeoutTimer) {
       clearTimeout(f.timeoutTimer);
       f.timeoutTimer = undefined;
@@ -792,17 +305,25 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       clearTimeout(f.callbackStopTimer);
       f.callbackStopTimer = undefined;
     }
+    if (!opts?.graceful) {
+      // Stop any servers that were still waiting inside a 250ms graceful drain timer so fixed ports (e.g. 1455) never leak
+      stopDrainingSubscriptionServers(flowId);
+    }
     const servers = f.callbackServers;
     if (servers && servers.length > 0) {
       f.callbackServers = undefined;
       f.localCallbackListening = false;
       if (opts?.graceful) {
+        drainingSubscriptionServers.set(flowId, servers);
         // Let Bun.serve finish flushing the HTTP 200/400 HTML response to the browser BEFORE closing sockets
         const drainTimer = setTimeout(() => {
           for (const srv of servers) {
             try { srv.stop(false); } catch { /* ignore */ }
           }
           const forceTimer = setTimeout(() => {
+            if (drainingSubscriptionServers.get(flowId) === servers) {
+              drainingSubscriptionServers.delete(flowId);
+            }
             for (const srv of servers) {
               try { srv.stop(true); } catch { /* ignore */ }
             }
@@ -821,7962 +342,4279 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
   let nativeDriverCleanupRef: NativeAgentDriver | undefined;
   let claudeDriverCleanupRef: ClaudeCodeAgentDriver | undefined;
+  let pluginHostCleanupRef: DaemonPluginHost | undefined;
   const daemonShutdownAbort = new AbortController();
-  // Hoisted shutdown flag set as the first statement of `stopDaemon()` so concurrent turns, MCP connects, and HTTP/WS handlers reject cleanly
-  let daemonStopped = false;
+
+  // Shared live mutable handles for opt-in & lifecycle services (always null when disabled; zero eager state!)
+  const live: DaemonLiveServices = {
+    hooksEngine: null,
+    contractsEngine: null,
+    skillsRegistry: null,
+    memoryHandle: null,
+    knowledgeStore: null,
+    observeService: null,
+    remoteAccessService: null,
+    relayReachabilityController: null,
+    clusterService: null,
+    cloudflareService: null,
+    channelManager: null,
+    peerLinksStore: null,
+    triggersEngine: null,
+    ciWatchService: null,
+    watchersRegistry: null,
+    ownerProfileStore: null,
+    powerManager: null,
+    activeBrowserHandle: null,
+    activePaymentsHandle: null,
+    currentJudgmentPort: undefined,
+    currentDecisionTarget: undefined,
+    hub: null,
+    daemonStopped: false,
+    activeTurnCount: 0,
+    mcpConfigGeneration: 0,
+  };
 
   try {
-  const bootRollback = new BootRollbackCoordinator({
-    dataDir,
-    currentVersion: DAEMON_VERSION,
-    targets: resolveDefaultRollbackTargets(options),
-  });
-  if (dbPath !== ':memory:') {
-    const bootAttempt = bootRollback.recordBootAttemptAndCheckRollback();
-    if (bootAttempt.rolledBack) {
-      throw new BootRollbackTriggeredError(bootAttempt);
+    const bootRollback = new BootRollbackCoordinator({
+      dataDir,
+      currentVersion: DAEMON_VERSION,
+      targets: resolveDefaultRollbackTargets(options),
+    });
+    if (dbPath !== ':memory:') {
+      let bootAttempt: ReturnType<BootRollbackCoordinator['recordBootAttemptAndCheckRollback']> | undefined;
+      try {
+        bootAttempt = bootRollback.recordBootAttemptAndCheckRollback();
+      } catch (rollbackErr) {
+        if (rollbackErr instanceof BootRollbackTriggeredError) throw rollbackErr;
+        // Handle unexpected rollback filesystem errors (e.g. EACCES/EROFS) gracefully so boot is never persistently denied
+        console.warn(
+          `[goodvibes-daemon] Boot rollback check encountered a non-fatal error; continuing startup: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+        );
+      }
+      if (bootAttempt?.rolledBack) {
+        throw new BootRollbackTriggeredError(bootAttempt);
+      }
     }
-  }
 
-  const secrets = new EncryptedSecretsStore(dataDir);
-  const sink = new EventSink(dbPath);
-  sinkCleanupRef = sink;
-  // Recover any sessions/outbox rows left stuck from an unclean prior crash (scrubbing split-chunk secrets)
-  sink.recoverInterruptedWork(secrets.allSecretValuesForRedaction());
-  const sharedCardRedactor = new CardMaterialRedactor();
-  let activeBrowserHandle: BrowserController | null = null;
-  let activePaymentsHandle: PaymentsRuntimeHandle | null = null;
-  const secretValuesProvider = (): readonly string[] => [
-    ...secrets.allSecretValuesForRedaction(),
-    ...sharedCardRedactor.allLiveSecretValues(),
-    ...(activePaymentsHandle && activePaymentsHandle.redactor !== sharedCardRedactor
-      ? activePaymentsHandle.redactor.allLiveSecretValues()
-      : []),
-  ];
-  const exposure = new ExposureTracker({
-    loadAll: () => sink.listExposures(),
-    save: (sessionId, entry) => sink.saveExposure(sessionId, entry),
-    deleteSession: (sessionId) => sink.clearSessionExposure(sessionId),
-  });
-  const decisionsDbPath = join(dataDir, 'decisions.db');
-  const decisionLog = new SqliteDecisionLog(decisionsDbPath);
-  chmodPrivateFile(decisionsDbPath);
-  chmodPrivateFile(`${decisionsDbPath}-wal`);
-  chmodPrivateFile(`${decisionsDbPath}-shm`);
-  decisionLogCleanupRef = decisionLog;
+    const secrets = await EncryptedSecretsStore.open(dataDir, {
+      keychainRunner: createContainedKeychainRunner(),
+      ...(options.keyStorage !== undefined ? { keyStorage: options.keyStorage } : {}),
+    });
+    secretsCleanupRef = secrets;
+    const sink = new EventSink(dbPath);
+    sinkCleanupRef = sink;
+    // Recover any sessions/outbox rows left stuck from an unclean prior crash (scrubbing split-chunk secrets)
+    sink.recoverInterruptedWork(secrets.allSecretValuesForRedaction());
+    const sharedCardRedactor = new CardMaterialRedactor();
+    const secretValuesProvider = (): readonly string[] => [
+      ...secrets.allSecretValuesForRedaction(),
+      ...sharedCardRedactor.allLiveSecretValues(),
+      ...(live.activePaymentsHandle && live.activePaymentsHandle.redactor !== sharedCardRedactor
+        ? live.activePaymentsHandle.redactor.allLiveSecretValues()
+        : []),
+    ];
+    const exposure = new ExposureTracker({
+      loadAll: () => sink.listExposures(),
+      save: (sessionId, entry) => sink.saveExposure(sessionId, entry),
+      deleteSession: (sessionId) => sink.clearSessionExposure(sessionId),
+    });
+    const decisionsDbPath = join(dataDir, 'decisions.db');
+    const decisionLog = new SqliteDecisionLog(decisionsDbPath);
+    chmodPrivateFile(decisionsDbPath);
+    chmodPrivateFile(`${decisionsDbPath}-wal`);
+    chmodPrivateFile(`${decisionsDbPath}-shm`);
+    decisionLogCleanupRef = decisionLog;
 
-  let currentJudgmentPort: JudgmentPort | undefined;
-  let currentDecisionTarget: { readonly endpoint: string; readonly model: string; readonly adapter: JudgmentAdapterKind | 'auto' } | undefined;
-  const parseAdapterKind = (val: unknown): JudgmentAdapterKind | undefined =>
-    val === 'system-one' || val === 'cloudflare-workers-ai' || val === 'laya' || val === 'openai-logprobs'
-      ? val
-      : undefined;
-
-  // Wire System One / Jev decision model evaluator automatically when configured (supporting hosted keys,
-  // keyless local/self-hosted System One & OpenAI-logprobs endpoints, stakes-tiered low/high targets,
-  // ordered fallbacks, SQLite decision logging, and live secret/setting reload).
-  const buildJevEvaluator = (): ReturnType<typeof createJudgmentPolicyEvaluator> | undefined => {
-    currentJudgmentPort = undefined;
-    currentDecisionTarget = undefined;
-    const savedDecisionUrl = sink.getSetting<unknown>('decision.baseUrl', null);
-    const envBaseUrl = process.env['TYPESAFE_BASE_URL']?.trim();
-    const rawBaseUrl = (typeof savedDecisionUrl === 'string' && savedDecisionUrl.trim())
-      ? savedDecisionUrl.trim()
-      : (envBaseUrl || '');
-    const apiKey = (
-      secrets.get('GOODVIBES_DECISION_API_KEY')?.trim()
-      || secrets.get('TYPESAFE_API_KEY')?.trim()
-      || process.env['GOODVIBES_DECISION_API_KEY']?.trim()
-      || process.env['TYPESAFE_API_KEY']?.trim()
-      || ''
-    );
-    const effectiveBaseUrl = rawBaseUrl || (apiKey ? HOSTED_BASE_URL : '');
-    if (!effectiveBaseUrl) return undefined;
-
-    try {
-      const safeBaseUrl = assertSafeServiceBaseUrl(effectiveBaseUrl, 'decision.baseUrl');
-      const kind = endpointKind(safeBaseUrl);
-      // Hosted default endpoint requires an API key; self-hosted/local endpoints may run keyless (`authentication: 'none'`)
-      if (!apiKey && safeBaseUrl === HOSTED_BASE_URL) return undefined;
-      const savedModel = sink.getSetting<unknown>('decision.model', null);
-      const model = (typeof savedModel === 'string' && savedModel.trim())
-        ? savedModel.trim()
-        : (process.env['TYPESAFE_DEFAULT_MODEL']?.trim() || DEFAULT_MODEL);
-      const adapter = parseAdapterKind(sink.getSetting<unknown>('decision.adapter', null));
-
-      const rawFallbacks = sink.getSetting<unknown>('decision.fallbacks', []);
-      const fallbacks: JudgmentFallback[] = [];
-      if (Array.isArray(rawFallbacks)) {
-        for (const item of rawFallbacks) {
-          if (!item || typeof item !== 'object') continue;
-          const rec = item as Record<string, unknown>;
-          const fbUrlRaw = typeof rec['baseUrl'] === 'string' ? rec['baseUrl'].trim() : '';
-          const fbModel = typeof rec['model'] === 'string' && rec['model'].trim() ? rec['model'].trim() : DEFAULT_MODEL;
-          const fbAdapter = parseAdapterKind(rec['adapter']);
-          if (!fbUrlRaw) continue;
+    let latestCalibrationRecords: readonly GateCalibrationRecord[] = loadAllActiveCalibrationRecords(dataDir);
+    let latestCalibrationEndpoint: string | undefined;
+    let policyRef: PolicyGate | null = null;
+    const readCalibrationDiskFingerprint = (): string => {
+      const files = [join(dataDir, 'calibration.json'), join(dataDir, 'gate-calibration.json')];
+      return files
+        .map((f) => {
           try {
-            const fbUrl = assertSafeServiceBaseUrl(fbUrlRaw, 'decision.fallbacks[].baseUrl');
-            const fbKeyName = typeof rec['secretKey'] === 'string' && rec['secretKey'].trim() ? rec['secretKey'].trim() : undefined;
-            const fbApiKey = fbKeyName ? (secrets.resolveRef(fbKeyName) ?? '') : (fbUrl === HOSTED_BASE_URL ? apiKey : '');
-            const fbAuth: 'bearer' | 'none' = rec['authentication'] === 'none' || !fbApiKey ? 'none' : 'bearer';
-            if (fbUrl === HOSTED_BASE_URL && !fbApiKey) continue;
-            fallbacks.push({
-              endpoint: {
-                kind: endpointKind(fbUrl),
-                baseURL: fbUrl,
-                apiKey: fbApiKey,
-                authentication: fbAuth,
-                ...(fbAdapter !== undefined ? { adapter: fbAdapter } : {}),
-              },
-              model: fbModel,
-            });
+            const st = statSync(f);
+            return `${f}:${st.mtimeMs}:${st.size}`;
           } catch {
-            // Skip invalid fallback entry without poisoning primary target
+            return `${f}:missing`;
           }
-        }
-      }
-
-      const decisionPolicy = sink.getSetting<string>('decision.policy', 'hybrid');
-      if (decisionPolicy === 'no-decision-model') return undefined;
-      const savedTimeout = sink.getSetting<unknown>('decision.timeoutMs', 30_000);
-      const timeoutMs = typeof savedTimeout === 'number' && Number.isFinite(savedTimeout)
-        ? Math.max(2_000, Math.min(120_000, Math.floor(savedTimeout)))
-        : 30_000;
-      const cfg: JudgmentConfig = {
-        endpoint: {
-          kind,
-          baseURL: safeBaseUrl,
-          apiKey,
-          authentication: apiKey ? 'bearer' : 'none',
-          ...(adapter !== undefined ? { adapter } : {}),
-        },
-        model,
-        timeoutMs,
-        retry: {},
-        ...(fallbacks.length > 0 ? { fallbacks } : {}),
-      };
-      const highPort = withDecisionLog(createSystemOnePort(cfg), decisionLog);
-      currentJudgmentPort = highPort;
-      currentDecisionTarget = { endpoint: safeBaseUrl, model, adapter: adapter ?? 'auto' };
-
-      // Optional low-stakes local target for stakes-tiered routing
-      let portOrTiers: JudgmentPort | StakesTieredPorts = highPort;
-      const lowUrlRaw = sink.getSetting<unknown>('decision.lowStakesBaseUrl', null);
-      if (typeof lowUrlRaw === 'string' && lowUrlRaw.trim()) {
-        try {
-          const safeLowUrl = assertSafeServiceBaseUrl(lowUrlRaw.trim(), 'decision.lowStakesBaseUrl');
-          const lowModelRaw = sink.getSetting<unknown>('decision.lowStakesModel', null);
-          const lowModel = typeof lowModelRaw === 'string' && lowModelRaw.trim() ? lowModelRaw.trim() : model;
-          const lowAdapter = parseAdapterKind(sink.getSetting<unknown>('decision.lowStakesAdapter', null));
-          const lowPort = withDecisionLog(
-            createSystemOnePort({
-              endpoint: {
-                kind: endpointKind(safeLowUrl),
-                baseURL: safeLowUrl,
-                apiKey: safeLowUrl === HOSTED_BASE_URL ? apiKey : '',
-                authentication: safeLowUrl === HOSTED_BASE_URL && apiKey ? 'bearer' : 'none',
-                ...(lowAdapter !== undefined ? { adapter: lowAdapter } : {}),
-              },
-              model: lowModel,
-              timeoutMs,
-              retry: {},
-            }),
-            decisionLog,
-          );
-          portOrTiers = { low: lowPort, high: highPort };
-        } catch {
-          // Invalid low-stakes override; fall back cleanly to primary high-stakes port
-        }
-      }
-
-      return createJudgmentPolicyEvaluator(portOrTiers, { timeoutMs, secretValuesProvider });
-    } catch {
-      // Invalid decision model config; PolicyGate fails safe to ask
-      return undefined;
-    }
-  };
-  const jevEvaluator = buildJevEvaluator();
-
-  const rawSavedNeverRun = sink.getSetting<unknown>('permissions.neverRun', []);
-  const savedNeverRun = Array.isArray(rawSavedNeverRun)
-    ? rawSavedNeverRun.filter(
-        (item): item is { id: string; pattern: string; label: string } =>
-          Boolean(item)
-          && typeof item === 'object'
-          && typeof (item as Record<string, unknown>)['pattern'] === 'string'
-          && ((item as Record<string, unknown>)['pattern'] as string).trim().length > 0
-          && typeof (item as Record<string, unknown>)['id'] === 'string'
-          && typeof (item as Record<string, unknown>)['label'] === 'string',
-      )
-    : [];
-  const policy = new PolicyGate({
-    exposure,
-    jev: jevEvaluator,
-    taintPort: currentJudgmentPort,
-    neverRunPatterns: savedNeverRun,
-    ruleStore: {
-      load: () => sink.listPermissionRules(),
-      save: (rule) => sink.savePermissionRule(rule),
-      revoke: (id) => sink.revokePermissionRule(id),
-    },
-  });
-  const engine = new SessionEngine(sink, policy);
-  engineRef = engine;
-  engine.setSecretValuesProvider(secretValuesProvider);
-  engine.setJudgmentPortProvider(() => currentJudgmentPort);
-  const computeDecisionDrift = (limit = 100): {
-    readonly total: number;
-    readonly answered: number;
-    readonly failed: number;
-    readonly ownerApproved: number;
-    readonly ownerDenied: number;
-    readonly ownerOverrides: number;
-    readonly driftTightened: boolean;
-  } => {
-    try {
-      const entries = decisionLog.query({ limit });
-      let answered = 0;
-      let failed = 0;
-      let ownerApproved = 0;
-      let ownerDenied = 0;
-      let ownerLabeled = 0;
-      let ownerOverrides = 0;
-      for (const entry of entries) {
-        if (entry.status !== 'answered') {
-          failed += 1;
-          continue;
-        }
-        answered += 1;
-        const actions = entry.notes
-          .filter((n): n is Extract<typeof n, { kind: 'action' }> => n.kind === 'action')
-          .map((n) => n.action);
-        const lastOwner = [...actions].reverse().find((a) => a === 'owner:approved' || a === 'owner:denied');
-        const firstGate = actions.find((a) => a !== 'owner:approved' && a !== 'owner:denied');
-        if (lastOwner === 'owner:approved') ownerApproved += 1;
-        else if (lastOwner === 'owner:denied') ownerDenied += 1;
-        const isActionOverride = Boolean(
-          lastOwner && (
-            (lastOwner === 'owner:denied' && (firstGate === 'allow' || firstGate === 'autonomy:act'))
-            || (lastOwner === 'owner:approved' && (firstGate === 'deny' || firstGate?.startsWith('deny:') || firstGate?.startsWith('autonomy:revise')))
-          ),
-        );
-        const truth = truthOf(entry);
-        const hasTruthChecks = Boolean(truth && truth.checks.length > 0);
-        const isTruthDisagreement = Boolean(hasTruthChecks && truth!.checks.some((c) => !c.correct));
-        if (lastOwner || hasTruthChecks) {
-          ownerLabeled += 1;
-          if (isActionOverride || isTruthDisagreement) {
-            ownerOverrides += 1;
-          }
-        }
-      }
-      const driftTightened =
-        (entries.length >= 10 && failed / entries.length > 0.25)
-        || (ownerLabeled >= 5 && ownerOverrides / ownerLabeled > 0.2);
-      return { total: entries.length, answered, failed, ownerApproved, ownerDenied, ownerOverrides, driftTightened };
-    } catch {
-      return { total: 0, answered: 0, failed: 0, ownerApproved: 0, ownerDenied: 0, ownerOverrides: 0, driftTightened: false };
-    }
-  };
-  engine.setDriftTightenedProvider(() => computeDecisionDrift(100).driftTightened);
-  engine.setApprovalTruthCallback(({ decisionId, approved }) => {
-    if (!decisionId) return;
-    decisionLog.attach(decisionId, {
-      kind: 'action',
-      action: approved ? 'owner:approved' : 'owner:denied',
-    });
-  });
-  const tools = new ToolRegistry();
-  const registry = new ModuleRegistry(sink, {
-    hasTool: (name) => tools.get(name) !== undefined,
-    registerTool: (tool) => tools.registerModuleTool(tool),
-    unregisterTool: (name) => { tools.unregister(name); },
-  });
-  registryCleanupRef = registry;
-
-  // Live handles to enabled opt-in services (always null when disabled; zero eager state!)
-  let hooksEngine: HookChainEngine | null = null;
-  let contractsEngine: ContractEngine | null = null;
-  let memoryHandle: MemoryModuleHandle | null = null;
-  let knowledgeStore: KnowledgeGraphStore | null = null;
-  const turnInjectionHistory = new TurnInjectionHistory();
-  let observeService: ObserveService | null = null;
-  let remoteAccessService: RemoteAccessService | null = null;
-  let relayReachabilityController: RelayReachabilityController | null = null;
-  let localHttpDispatchRef: ((req: Request) => Promise<Response>) | null = null;
-  let resolveHeadersAuthRef: ((headers: Headers) => { readonly principal: AuthPrincipal; readonly viaCookie: boolean; readonly rawToken: string; readonly cookieId?: string | undefined } | null) | null = null;
-  let resolveStepUpExpectationsRef: ((boundPort: number, validatedOrigin: string | null | undefined) => { readonly expectedOrigins: readonly string[]; readonly expectedRpId: string }) | null = null;
-  const settingSubscribers = new Map<string, Set<(newValue: unknown) => void>>();
-  settingSubscribersCleanupRef = settingSubscribers;
-  const subscribeSetting = (key: string, cb: (newValue: unknown) => void): (() => void) => {
-    let set = settingSubscribers.get(key);
-    if (!set) {
-      set = new Set();
-      settingSubscribers.set(key, set);
-    }
-    set.add(cb);
-    return () => {
-      const existing = settingSubscribers.get(key);
-      if (!existing) return;
-      existing.delete(cb);
-      if (existing.size === 0) settingSubscribers.delete(key);
-    };
-  };
-  const notifySettingChanged = (key: string, newValue: unknown): void => {
-    const subs = settingSubscribers.get(key);
-    if (!subs) return;
-    for (const cb of [...subs]) {
-      try { cb(newValue); } catch { /* observer never breaks setting update */ }
-    }
-  };
-  const authorizeDaemonRpc = (principal: AuthPrincipal, method: string, riskClass: RiskClass): string | null =>
-    authorizePrincipalRpc(
-      principal,
-      method,
-      riskClass,
-      (deviceId) => remoteAccessService?.stepUp.hasValidRegistrationOffer(deviceId) === true,
-    );
-  const readConfiguredRelayUrl = (): string => {
-    const saved = sink.getSetting<unknown>('remote.relayUrl', null);
-    if (typeof saved === 'string' && saved.trim()) return saved.trim();
-    return process.env['GOODVIBES_RELAY_URL']?.trim() ?? '';
-  };
-  const activeSseClients = new Set<{
-    readonly deviceId?: string | undefined;
-    readonly authKind?: DeviceAuthKind | undefined;
-    readonly cookieId?: string | undefined;
-    readonly relayCode?: string | undefined;
-    readonly close: () => void;
-  }>();
-  const activeDeviceWsEntries = new Set<{
-    readonly deviceId: string;
-    readonly authKind: DeviceAuthKind;
-    readonly close: () => void;
-  }>();
-  const activeRelayCodeWsEntries = new Set<{ readonly relayCode: string; readonly close: () => void }>();
-  const severRevokedRelayPipes = (reason = 'revoked'): number => {
-    const svc = remoteAccessService;
-    if (svc) {
-      svc.revokeExpiredPairingRelayCodes();
-    }
-    let closed = 0;
-    if (relayReachabilityController) {
-      closed += relayReachabilityController.closeConnectionsPresenting(
-        (presentedCode) => !presentedCode || !svc || !svc.relayCodes.isCodeActive(presentedCode),
-        reason,
-      );
-    }
-    for (const entry of [...activeRelayCodeWsEntries]) {
-      if (!svc || !svc.relayCodes.isCodeActive(entry.relayCode)) {
-        activeRelayCodeWsEntries.delete(entry);
-        try { entry.close(); } catch { /* already closed */ }
-        closed += 1;
-      }
-    }
-    for (const client of [...activeSseClients]) {
-      if (client.relayCode && (!svc || !svc.relayCodes.isCodeActive(client.relayCode))) {
-        activeSseClients.delete(client);
-        try { client.close(); } catch { /* already closed */ }
-        closed += 1;
-      }
-    }
-    return closed;
-  };
-  const createRelayReachabilityForService = (svc: RemoteAccessService): RelayReachabilityController => {
-    const relayAllowLoopback = options.relayAllowLoopback === true;
-    const rawLocalDispatch = async (req: {
-      readonly method: string;
-      readonly path: string;
-      readonly headers: Record<string, string>;
-      readonly body?: Uint8Array | undefined;
-      readonly signal: AbortSignal;
-    }): Promise<DaemonLocalResponse> => {
-      if (daemonStopped || !localHttpDispatchRef) {
-        return {
-          status: 503,
-          headers: { 'content-type': 'application/json' },
-          body: new TextEncoder().encode(JSON.stringify({ ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Daemon HTTP handler unavailable' })),
-        };
-      }
-      if (req.signal.aborted) {
-        return { status: 499, headers: {}, body: new Uint8Array(0) };
-      }
-      const boundPort = serverCleanupRef?.port ?? requestedPort;
-      const localHost = host === '0.0.0.0'
-        ? '127.0.0.1'
-        : host === '::' || host === '[::]'
-          ? '[::1]'
-          : host.includes(':') && !host.startsWith('[')
-            ? `[${host}]`
-            : host;
-      const normalizedPath = req.path.startsWith('/') ? req.path : `/${req.path}`;
-      const localHeaders = new Headers();
-      for (const [k, v] of Object.entries(req.headers)) {
-        localHeaders.set(k, v);
-      }
-      localHeaders.set(RELAY_VIA_HEADER, '1');
-      const upperMethod = req.method.toUpperCase();
-      const canHaveBody = upperMethod !== 'GET' && upperMethod !== 'HEAD';
-      let localReq: Request;
-      try {
-        localReq = new Request(`http://${localHost}:${boundPort}${normalizedPath}`, {
-          method: upperMethod,
-          headers: localHeaders,
-          signal: req.signal,
-          ...(canHaveBody && req.body !== undefined ? { body: new Uint8Array(req.body) } : {}),
-        });
-      } catch {
-        return {
-          status: 400,
-          headers: { 'content-type': 'application/json' },
-          body: new TextEncoder().encode(JSON.stringify({ ok: false, code: 'MALFORMED_PATH', message: 'Malformed tunnel request path' })),
-        };
-      }
-      const resp = await requestRelayedStorage.run(true, () =>
-        relayStepUpVerifiedStorage.run(true, () => localHttpDispatchRef!(localReq)),
-      );
-      if (req.signal.aborted) {
-        void resp.body?.cancel().catch(() => {});
-        return { status: 499, headers: {}, body: new Uint8Array(0) };
-      }
-      const outHeaders: Record<string, string> = {};
-      resp.headers.forEach((v, k) => {
-        outHeaders[k] = v;
-      });
-      const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
-      const transferEncoding = (resp.headers.get('transfer-encoding') ?? '').toLowerCase();
-      const isStreaming = Boolean(
-        resp.body
-        && (
-          contentType.includes('text/event-stream')
-          || contentType.includes('application/x-ndjson')
-          || transferEncoding.includes('chunked')
-        ),
-      );
-      if (isStreaming && resp.body) {
-        const bodyStream = resp.body;
-        const signal = req.signal;
-        const stream: AsyncIterable<Uint8Array> = {
-          [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
-            const reader = bodyStream.getReader();
-            let closed = false;
-            const closeReader = (): void => {
-              if (closed) return;
-              closed = true;
-              signal.removeEventListener('abort', onAbort);
-              void reader.cancel().catch(() => {}).finally(() => {
-                try { reader.releaseLock(); } catch { /* ignore */ }
-              });
-            };
-            const onAbort = (): void => {
-              closeReader();
-            };
-            if (signal.aborted) {
-              closeReader();
-            } else {
-              signal.addEventListener('abort', onAbort, { once: true });
-            }
-            return {
-              async next(): Promise<IteratorResult<Uint8Array>> {
-                if (closed || signal.aborted) {
-                  closeReader();
-                  return { done: true, value: undefined };
-                }
-                try {
-                  const { done, value } = await reader.read();
-                  if (done || closed || signal.aborted) {
-                    closeReader();
-                    return { done: true, value: undefined };
-                  }
-                  return { done: false, value };
-                } catch {
-                  closeReader();
-                  return { done: true, value: undefined };
-                }
-              },
-              async return(): Promise<IteratorResult<Uint8Array>> {
-                closeReader();
-                return { done: true, value: undefined };
-              },
-            };
-          },
-        };
-        return {
-          status: resp.status,
-          headers: outHeaders,
-          stream,
-        };
-      }
-      if (!resp.body) {
-        return {
-          status: resp.status,
-          headers: outHeaders,
-          body: new Uint8Array(0),
-        };
-      }
-      const reader = resp.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let totalBytes = 0;
-      const onAbort = (): void => {
-        void reader.cancel().catch(() => {});
-      };
-      if (req.signal.aborted) {
-        void reader.cancel().catch(() => {});
-        return { status: 499, headers: {}, body: new Uint8Array(0) };
-      }
-      req.signal.addEventListener('abort', onAbort, { once: true });
-      try {
-        while (true) {
-          if (req.signal.aborted) {
-            await reader.cancel().catch(() => {});
-            return { status: 499, headers: {}, body: new Uint8Array(0) };
-          }
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (!value || value.byteLength === 0) continue;
-          totalBytes += value.byteLength;
-          if (totalBytes > DEFAULT_MAX_TUNNEL_MESSAGE_BYTES) {
-            await reader.cancel().catch(() => {});
-            return {
-              status: 502,
-              headers: { 'content-type': 'application/json' },
-              body: new TextEncoder().encode(JSON.stringify({
-                ok: false,
-                code: 'RESPONSE_TOO_LARGE',
-                message: `Daemon response exceeded maximum relay tunnel message size (${DEFAULT_MAX_TUNNEL_MESSAGE_BYTES} bytes)`,
-              })),
-            };
-          }
-          chunks.push(value);
-        }
-      } finally {
-        req.signal.removeEventListener('abort', onAbort);
-        try { reader.releaseLock(); } catch { /* ignore */ }
-      }
-      const respBody = new Uint8Array(totalBytes);
-      let offset = 0;
-      for (const chunk of chunks) {
-        respBody.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      return {
-        status: resp.status,
-        headers: outHeaders,
-        body: respBody,
-      };
-    };
-
-    const resolveTunnelOriginExpectations = (reqHeaders?: Readonly<Record<string, string | undefined>>) => {
-      const boundPort = serverCleanupRef?.port ?? requestedPort;
-      const rawOrigin = reqHeaders
-        ? Object.entries(reqHeaders).find(([k]) => k.toLowerCase() === 'origin')?.[1]?.trim() || null
-        : null;
-      const allowedRemoteOrigins = sink.getSetting<unknown>('remote.allowedOrigins', []);
-      const remoteOriginList = Array.isArray(allowedRemoteOrigins)
-        ? allowedRemoteOrigins.filter((o): o is string => typeof o === 'string')
-        : [];
-      const validatedOrigin = rawOrigin && isAllowedWsOrigin(rawOrigin, {
-        boundPort,
-        boundHost: host,
-        allowedRemoteOrigins: remoteOriginList,
-        requireOrigin: true,
-      })
-        ? rawOrigin
-        : null;
-      if (resolveStepUpExpectationsRef) {
-        return resolveStepUpExpectationsRef(boundPort, validatedOrigin);
-      }
-      return { expectedOrigins: validatedOrigin ? [validatedOrigin] : ['http://localhost'], expectedRpId: 'localhost' };
-    };
-
-    const controller: RelayReachabilityController = new RelayReachabilityController({
-      config: () => {
-        const lbl = sink.getSetting<unknown>('remote.relayLabel', null);
-        return {
-          enabled: sink.getSetting<boolean>('remote.relayEnabled', false) === true,
-          url: readConfiguredRelayUrl(),
-          ...(typeof lbl === 'string' && lbl.trim() ? { label: lbl.trim() } : {}),
-        };
-      },
-      featureFlagEnabled: () => !daemonStopped && remoteAccessService === svc,
-      identityStore: svc.relayIdentity,
-      openSocket: options.relayOpenSocket
-        ?? ((wsUrl) => connectRelayWebSocket(wsUrl, {
-          allowLoopback: relayAllowLoopback,
-          getExtraSecrets: () => secretValuesProvider(),
-        })),
-      allowLoopback: relayAllowLoopback,
-      getExtraSecrets: () => secretValuesProvider(),
-      verifyRelayCode: (code) => {
-        svc.revokeExpiredPairingRelayCodes();
-        return svc.relayCodes.verify(code).valid;
-      },
-      dispatchLocalRequest: wrapDispatchWithStepUp(
-        rawLocalDispatch,
-        {
-          relayEnabled: () => controller.isEnabled(),
-          requireStepUp: () => sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true,
-          rendezvousId: () => controller.rendezvousId,
-          relayCodeAdmits: (code) => Boolean(code && (svc.revokeExpiredPairingRelayCodes(), svc.relayCodes.isCodeActive(code))),
-          expectedOrigin: (hdrs) => resolveTunnelOriginExpectations(hdrs).expectedOrigins,
-          expectedRpId: (hdrs) => resolveTunnelOriginExpectations(hdrs).expectedRpId,
-          requireUserVerification: () => true,
-        },
-        svc.stepUp,
-        {
-          methodFacts: ({ path }) => {
-            if (path.startsWith('/api/rpc/')) {
-              const methodName = path.slice('/api/rpc/'.length);
-              const meta = registry.listMethods().find((m) => m.method === methodName);
-              if (meta) {
-                return { riskClass: meta.riskClass as StepUpMethodFacts['riskClass'] };
-              }
-            }
-            return null;
-          },
-          principalId: (headers) => {
-            if (!resolveHeadersAuthRef) return null;
-            const hdrs = new Headers();
-            for (const [k, v] of Object.entries(headers)) {
-              if (v !== undefined) hdrs.set(k, v);
-            }
-            const auth = resolveHeadersAuthRef(hdrs);
-            if (!auth) return null;
-            return auth.principal.kind === 'owner' ? 'owner' : auth.principal.deviceId;
-          },
-          authorize: ({ path, headers }) => {
-            if (!resolveHeadersAuthRef) return null;
-            const hdrs = new Headers();
-            for (const [k, v] of Object.entries(headers)) {
-              if (v !== undefined) hdrs.set(k, v);
-            }
-            const auth = resolveHeadersAuthRef(hdrs);
-            if (!auth) return null;
-            if (path.startsWith('/api/rpc/')) {
-              const methodName = path.slice('/api/rpc/'.length);
-              const meta = registry.listMethods().find((m) => m.method === methodName);
-              if (meta) {
-                return authorizeDaemonRpc(auth.principal, methodName, meta.riskClass as RiskClass);
-              }
-              return null;
-            }
-            if (
-              path === '/mcp'
-              || path === '/mcp/sse'
-              || path === '/mcp/messages'
-              || path === '/api/mcp'
-              || path === '/api/mcp/sse'
-              || path === '/api/mcp/messages'
-            ) {
-              if (auth.principal.kind !== 'owner') {
-                return 'Forbidden: MCP operator endpoint requires owner authentication';
-              }
-            }
-            return null;
-          },
-        },
-      ),
-    });
-    return controller;
-  };
-  const setRelayReachabilityController = (next: RelayReachabilityController | null): void => {
-    relayReachabilityController = next;
-    relayReachabilityCleanupRef.current = next;
-  };
-  const reconcileRelayReachability = async (): Promise<void> => {
-    if (daemonStopped || !remoteAccessService) {
-      if (relayReachabilityController) {
-        try { relayReachabilityController.dispose(); } catch { /* ignore */ }
-        setRelayReachabilityController(null);
-      }
-      return;
-    }
-    if (!relayReachabilityController) {
-      setRelayReachabilityController(createRelayReachabilityForService(remoteAccessService));
-    }
-    await relayReachabilityController!.reconcile().catch(() => {
-      // Failure state is captured on relayReachabilityController.lastRefusal / status='failed'
-    });
-  };
-  let clusterService: ClusterService | null = null;
-  let peerLinksStore: PeerLinkStore | null = null;
-  let triggersEngine: TriggerEngine | null = null;
-  let ciWatchService: CiWatchService | null = null;
-  let watchersRegistry: WatcherRegistry | null = null;
-  let ownerProfileStore: OwnerProfileStore | null = null;
-  let powerManager: PowerManager | null = null;
-  const activeTurnPowerReasons = new Map<string, string>();
-  let activeTurnCount = 0;
-
-  const resolveSessionCwd = (sessionId: string): string | undefined => {
-    const sess = sink.getSession(sessionId);
-    if (!sess) return undefined;
-    const proj = sink.listProjects().find((p) => p.id === sess.projectId);
-    return sess.worktreePath ?? proj?.path;
-  };
-
-  // Wire SessionEngine lifecycle hooks to live `mod-hooks` (async pattern, command, HTTP, and prompt runners)
-  engine.setLifecycleHooks({
-    onPreTurn: async (hctx) => {
-      if (!hooksEngine) return { allow: true };
-      const res = await hooksEngine.dispatchAsync('pre-turn', 'turn', {
-        cwd: hctx.cwd,
-        sessionId: hctx.sessionId,
-        summary: hctx.prompt.slice(0, 200),
-        input: { prompt: hctx.prompt },
-        eventPath: 'pre:turn:start',
-      });
-      return {
-        allow: res.allowed,
-        ...(res.decision ? { decision: res.decision } : {}),
-        ...(res.reason ? { reason: res.reason } : {}),
-        ...(res.updatedInput ? { updatedInput: res.updatedInput } : {}),
-        ...(res.additionalContext && res.additionalContext.length > 0 ? { additionalContext: res.additionalContext.join('\n') } : {}),
-      };
-    },
-    onPostTurn: async (hctx) => {
-      await hooksEngine?.dispatchAsync('post-turn', hctx.status, {
-        cwd: resolveSessionCwd(hctx.sessionId),
-        sessionId: hctx.sessionId,
-        summary: hctx.content.slice(0, 200),
-        eventPath: `post:turn:${hctx.status}`,
-      }).catch(() => {});
-      if (hctx.status === 'failed' && hooksEngine) {
-        await hooksEngine.dispatchAsync('on-error', 'turn', {
-          cwd: resolveSessionCwd(hctx.sessionId),
-          sessionId: hctx.sessionId,
-          summary: hctx.content.slice(0, 300),
-          eventPath: 'error:turn:failed',
-        }).catch(() => {});
-      }
-      if (memoryHandle) {
-        if (hctx.status === 'completed') {
-          void memoryHandle.usageTracker.onTurnCompleted(hctx.turnId, hctx.content).catch(() => {});
-        } else {
-          memoryHandle.usageTracker.onTurnAborted(hctx.turnId);
-        }
-      }
-      if (contractsEngine) {
-        contractsEngine.updateAttemptBySession(hctx.sessionId, {
-          summary: hctx.content.slice(0, 600) || `Turn ${hctx.status}`,
-          answer: hctx.content,
-          // Never auto-mark 'passed' just because generation ended; verification/judging sets 'passed'
-          verificationStatus: hctx.status === 'completed' ? 'pending' : 'failed',
-        });
-      }
-      if (ciWatchService) {
-        ciWatchService.completeContinuationBySession(
-          hctx.sessionId,
-          hctx.status === 'completed' ? 'completed' : 'failed',
-        );
-      }
-    },
-    onPreTool: async (hctx) => {
-      if (!hooksEngine) return { allow: true };
-      const toolDef = tools.get(hctx.toolName);
-      const res = await hooksEngine.dispatchAsync('pre-tool', hctx.toolName, {
-        cwd: hctx.workspaceRoot,
-        sessionId: hctx.sessionId,
-        summary: hctx.summary,
-        ...(toolDef?.riskClass ? { effectClass: toolDef.riskClass } : {}),
-        ...(hctx.rawInput ? { input: hctx.rawInput } : {}),
-        eventPath: `pre:tool:${hctx.toolName}`,
-      });
-      return {
-        allow: res.allowed,
-        ...(res.decision ? { decision: res.decision } : {}),
-        ...(res.reason ? { reason: res.reason } : {}),
-        ...(res.updatedInput ? { updatedInput: res.updatedInput } : {}),
-        ...(res.additionalContext && res.additionalContext.length > 0 ? { additionalContext: res.additionalContext.join('\n') } : {}),
-      };
-    },
-    onPostTool: async (hctx) => {
-      const toolEndMs = Date.now();
-      const cwd = resolveSessionCwd(hctx.sessionId);
-      const effectiveDetail = hctx.callDetail ?? hctx.detail;
-      const toolDef = tools.get(hctx.toolName);
-      const writePath = hctx.toolName === 'undo_edit'
-        ? (hctx.detail ?? hctx.callDetail)
-        : (hctx.callDetail ?? hctx.detail);
-      if (
-        hctx.status === 'done'
-        && cwd
-        && (hctx.toolName === 'write' || hctx.toolName === 'edit' || hctx.toolName === 'multi_edit' || hctx.toolName === 'undo_edit')
-        && writePath
-      ) {
-        codeIndexSchedulers.get(resolve(cwd))?.notifyToolWrite({ path: writePath });
-        watchersRegistry?.noteOwnWrite(resolve(cwd, writePath));
-      }
-      const postHookRes = await hooksEngine?.dispatchAsync('post-tool', hctx.toolName, {
-        cwd,
-        sessionId: hctx.sessionId,
-        summary: effectiveDetail,
-        ...(toolDef?.riskClass ? { effectClass: toolDef.riskClass } : {}),
-        eventPath: `post:tool:${hctx.toolName}`,
-      });
-      if (hctx.status === 'error' && hooksEngine) {
-        await hooksEngine.dispatchAsync('on-error', hctx.toolName, {
-          cwd,
-          sessionId: hctx.sessionId,
-          summary: (effectiveDetail ?? 'Tool execution error').slice(0, 300),
-          ...(toolDef?.riskClass ? { effectClass: toolDef.riskClass } : {}),
-          eventPath: `error:tool:${hctx.toolName}`,
-        }).catch(() => {});
-      }
-      const ciCmd = hctx.rawCommand ?? hctx.callDetail;
-      if (hctx.status === 'done' && cwd && hctx.toolName === 'exec' && ciCmd && ciWatchService) {
-        const ciCwd = hctx.toolCwd ? resolve(cwd, hctx.toolCwd) : cwd;
-        void ciWatchService.autoMintFromCommand(ciCmd, ciCwd).catch(() => {});
-      }
-      if (observeService) {
-        observeService.recordSpan({
-          name: `tool.${hctx.toolName}`,
-          kind: 'tool',
-          startTimeMs: hctx.startedAt ?? toolEndMs,
-          endTimeMs: toolEndMs,
-          status: hctx.status === 'done' ? 'ok' : 'error',
-          attributes: {
-            'session.id': hctx.sessionId,
-            'tool.name': hctx.toolName,
-            'duration.ms': Math.max(0, toolEndMs - (hctx.startedAt ?? toolEndMs)),
-          },
-        });
-      }
-      if (postHookRes?.additionalContext && postHookRes.additionalContext.length > 0) {
-        return { additionalContext: postHookRes.additionalContext.join('\n') };
-      }
-      return undefined;
-    },
-  });
-
-  // Live MCP client manager + SQLite persistence (`mcp_servers`; headers/env stored encrypted in EncryptedSecretsStore)
-  sink.db.exec(`
-    CREATE TABLE IF NOT EXISTS mcp_servers (
-      id TEXT PRIMARY KEY,
-      transport TEXT NOT NULL,
-      command_json TEXT,
-      url TEXT,
-      cwd TEXT NOT NULL,
-      use_bubblewrap INTEGER NOT NULL DEFAULT 1,
-      boundary TEXT,
-      isolate_network INTEGER NOT NULL DEFAULT 0,
-      expected_digest TEXT,
-      updated_at INTEGER NOT NULL
-    );
-  `);
-  const mcpCols = new Set(
-    sink.db.query<{ name: string }, []>('PRAGMA table_info(mcp_servers)').all().map((c) => c.name),
-  );
-  if (!mcpCols.has('boundary')) sink.db.exec('ALTER TABLE mcp_servers ADD COLUMN boundary TEXT');
-  if (!mcpCols.has('isolate_network')) sink.db.exec('ALTER TABLE mcp_servers ADD COLUMN isolate_network INTEGER NOT NULL DEFAULT 0');
-  const mcpClients = new Map<string, { readonly client: McpStdioPluginClient | McpHttpClient; readonly toolNames: string[] }>();
-  mcpClientsCleanupRef = mcpClients;
-  let mcpConfigGeneration = 0;
-  const mcpPinStore = dbPath !== ':memory:' ? new McpToolPinStore(join(dataDir, 'mcp-tool-pins.json')) : undefined;
-  const mcpElicitationHandler = createMcpAutonomousElicitationHandler({
-    getPermissionMode: () => sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
-  });
-
-  const mcpServerLocks = new Map<string, Promise<void>>();
-  const connectAndPersistMcpServer = async (cfg: {
-    readonly id: string;
-    readonly transport?: 'stdio' | 'http' | 'sse' | undefined;
-    readonly command?: readonly string[] | undefined;
-    readonly url?: string | undefined;
-    readonly headers?: Record<string, string> | undefined;
-    readonly env?: Record<string, string> | undefined;
-    readonly cwd?: string | undefined;
-    readonly useBubblewrap?: boolean | undefined;
-    readonly boundary?: 'host-allowed' | 'required' | undefined;
-    readonly isolateNetwork?: boolean | undefined;
-    readonly expectedToolsDigest?: string | undefined;
-    readonly persist?: boolean | undefined;
-    readonly replace?: boolean | undefined;
-  }): Promise<{ readonly id: string; readonly toolNames: string[]; readonly digest: string | undefined }> =>
-    withKeyedLock(mcpServerLocks, cfg.id, async () => {
-    if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-      throw new Error('Daemon shutting down');
-    }
-    const prevEntry = mcpClients.get(cfg.id);
-    if (prevEntry && !cfg.replace) throw new Error(`MCP server already connected: ${cfg.id}`);
-    if (cfg.persist !== false && !cfg.replace) {
-      const persistedConflict = sink.db.query<{ id: string }, [string]>('SELECT id FROM mcp_servers WHERE id = ?').get(cfg.id);
-      if (persistedConflict) throw new Error(`MCP server already configured: ${cfg.id}`);
-    }
-    const safeCwd = cfg.cwd ? validateWorkspacePath(cfg.cwd) : process.cwd();
-    const transport: 'stdio' | 'http' | 'sse' =
-      cfg.transport === 'sse' ? 'sse' : cfg.url || cfg.transport === 'http' ? 'http' : 'stdio';
-    const hasExistingConfig = Boolean(prevEntry)
-      || Boolean(cfg.replace && sink.db.query<{ id: string }, [string]>('SELECT id FROM mcp_servers WHERE id = ?').get(cfg.id));
-    let effectiveHeaders = cfg.headers;
-    if (effectiveHeaders === undefined && hasExistingConfig) {
-      const savedHeaders = secrets.get(`mcp.${cfg.id}.headers`);
-      if (savedHeaders) {
-        try { effectiveHeaders = JSON.parse(savedHeaders) as Record<string, string>; } catch { /* ignore */ }
-      }
-    }
-    let effectiveEnv = cfg.env;
-    if (effectiveEnv === undefined && hasExistingConfig) {
-      const savedEnv = secrets.get(`mcp.${cfg.id}.env`);
-      if (savedEnv) {
-        try { effectiveEnv = JSON.parse(savedEnv) as Record<string, string>; } catch { /* ignore */ }
-      }
-    }
-    const oauthKeySuffix = mcpOAuthSecretKey(cfg.id).slice('GOODVIBES_MCP_OAUTH_'.length);
-    const savedOAuthRaw = secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
-    let savedOAuthToken: McpOAuthTokenRecord | undefined;
-    if (savedOAuthRaw) {
-      try {
-        savedOAuthToken = JSON.parse(savedOAuthRaw) as McpOAuthTokenRecord;
-      } catch {
-        // ignore corrupt saved token
-      }
-    }
-    const client = transport === 'http' || transport === 'sse'
-      ? new McpHttpClient({
-          id: cfg.id,
-          transport,
-          url: cfg.url,
-          headers: effectiveHeaders,
-          cwd: safeCwd,
-          expectedToolsDigest: cfg.expectedToolsDigest,
-          pinStore: mcpPinStore,
-          onElicitation: mcpElicitationHandler,
-          oauthToken: savedOAuthToken,
-          onOAuthTokenRefreshed: (refreshed) => {
-            secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, JSON.stringify(refreshed), 'daemon-needed');
-          },
-          oauthOptions: {
-            ...(dbPath !== ':memory:' ? { lockDir: join(dataDir, 'locks') } : {}),
-            loadLatestToken: () => {
-              const raw = secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
-              if (!raw) return undefined;
-              try {
-                return JSON.parse(raw) as McpOAuthTokenRecord;
-              } catch {
-                return undefined;
-              }
-            },
-          },
         })
-      : new McpStdioPluginClient({
-          id: cfg.id,
-          transport: 'stdio',
-          command: cfg.command,
-          env: effectiveEnv,
-          cwd: safeCwd,
-          useBubblewrap: cfg.useBubblewrap ?? true,
-          boundary: cfg.boundary,
-          isolateNetwork: cfg.isolateNetwork,
-          expectedToolsDigest: cfg.expectedToolsDigest,
-          pinStore: mcpPinStore,
-          onElicitation: mcpElicitationHandler,
-        });
-    try {
-      await client.start();
-      if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-        throw new Error('Daemon shutting down');
-      }
-      const discovered = await client.listTools();
-      if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-        throw new Error('Daemon shutting down');
-      }
-      // Check live AND persisted conflicts BEFORE mutating SQLite or encrypted secrets (no awaits until mcpClients.set, so commit is atomic).
-      const livePrevEntry = mcpClients.get(cfg.id);
-      if (livePrevEntry && !cfg.replace) {
-        throw new Error(`MCP server already connected: ${cfg.id}`);
-      }
-      if (cfg.persist !== false && !cfg.replace) {
-        const persistedConflict = sink.db.query<{ id: string }, [string]>('SELECT id FROM mcp_servers WHERE id = ?').get(cfg.id);
-        if (persistedConflict) {
-          throw new Error(`MCP server already configured: ${cfg.id}`);
-        }
-      }
-      if (cfg.persist !== false) {
-        // Persist encrypted secrets & SQLite metadata BEFORE mutating live tools / mcpClients or stopping prevEntry
-        // so persistence failures or shutdown races leave any prior live server and registered tools intact.
-        const prevSavedHeaders = secrets.get(`mcp.${cfg.id}.headers`);
-        const prevSavedEnv = secrets.get(`mcp.${cfg.id}.env`);
-        let headersTouched = false;
-        let envTouched = false;
-        try {
-          if (effectiveHeaders && Object.keys(effectiveHeaders).length > 0) {
-            secrets.set(`mcp.${cfg.id}.headers`, JSON.stringify(effectiveHeaders), 'daemon-needed');
-            headersTouched = true;
-          } else if (cfg.headers !== undefined || !hasExistingConfig) {
-            headersTouched = secrets.delete(`mcp.${cfg.id}.headers`);
-          }
-          if (effectiveEnv && Object.keys(effectiveEnv).length > 0) {
-            secrets.set(`mcp.${cfg.id}.env`, JSON.stringify(effectiveEnv), 'daemon-needed');
-            envTouched = true;
-          } else if (cfg.env !== undefined || !hasExistingConfig) {
-            envTouched = secrets.delete(`mcp.${cfg.id}.env`);
-          }
-          sink.db.query(`
-            INSERT OR REPLACE INTO mcp_servers (id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, expected_digest, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `).run(
-            cfg.id,
-            transport,
-            cfg.command ? JSON.stringify(cfg.command) : null,
-            cfg.url ?? null,
-            safeCwd,
-            cfg.useBubblewrap === false ? 0 : 1,
-            cfg.boundary ?? null,
-            cfg.isolateNetwork ? 1 : 0,
-            client.getToolsDigest() ?? cfg.expectedToolsDigest ?? null,
-            Date.now(),
-          );
-        } catch (persistErr) {
-          if (headersTouched) {
-            try {
-              if (prevSavedHeaders !== undefined) secrets.set(`mcp.${cfg.id}.headers`, prevSavedHeaders, 'daemon-needed');
-              else secrets.delete(`mcp.${cfg.id}.headers`);
-            } catch { /* ignore rollback error */ }
-          }
-          if (envTouched) {
-            try {
-              if (prevSavedEnv !== undefined) secrets.set(`mcp.${cfg.id}.env`, prevSavedEnv, 'daemon-needed');
-              else secrets.delete(`mcp.${cfg.id}.env`);
-            } catch { /* ignore rollback error */ }
-          }
-          throw persistErr;
-        }
-      }
-      if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-        throw new Error('Daemon shutting down');
-      }
-      if (livePrevEntry) {
-        for (const oldName of livePrevEntry.toolNames) tools.unregister(oldName);
-      }
-      const toolNames: string[] = [];
-      for (const tool of discovered) {
-        tools.register(tool);
-        toolNames.push(tool.name);
-      }
-      mcpClients.set(cfg.id, { client, toolNames });
-      await evictExternalDriverSessionsForMcpChange();
-      if (livePrevEntry) {
-        await livePrevEntry.client.stop().catch(() => {});
-      }
-      return { id: cfg.id, toolNames, digest: client.getToolsDigest() };
-    } catch (err) {
-      await client.stop().catch(() => {});
-      throw err;
-    }
-  });
-
-  let nativeDriver: NativeAgentDriver | undefined;
-  let claudeDriver: ClaudeCodeAgentDriver | undefined;
-  const drivers = new DriverRegistry();
-  driversCleanupRef = drivers;
-  const harnessProviderService = new HarnessProviderService((id) => drivers.get(id));
-  if (options.customDrivers && options.customDrivers.length > 0) {
-    for (const d of options.customDrivers) drivers.register(d);
-  } else {
-    nativeDriver = new NativeAgentDriver({
-      tools,
-      exposure,
-      taintLedger: policy.taintLedger,
-      judgmentPort: () => currentJudgmentPort,
-      secretResolver: (k) => secrets.resolveRef(k),
-      secretWriter: (k, v) => secrets.set(k, v, 'daemon-needed'),
+        .join('|');
+    };
+    let lastCalibrationDiskFingerprint = readCalibrationDiskFingerprint();
+    const { buildJevEvaluator, buildJevEvaluatorAsync, computeDecisionDrift } = createDaemonJudgmentTools({
+      dataDir,
+      sink,
+      secrets,
+      decisionLog,
+      live,
       secretValuesProvider,
-      customProvidersPath: join(dataDir, 'providers.json'),
-      compactionSnapshotDir: dbPath !== ':memory:' ? join(dataDir, 'compaction-snapshots') : undefined,
-      contextWindowOverridesPath: dbPath !== ':memory:' ? join(dataDir, 'context-window-overrides.json') : undefined,
-      modelCatalogCacheDir: dbPath !== ':memory:' ? join(dataDir, 'cache') : undefined,
-      fallbackModels: () => {
-        const raw = sink.getSetting<unknown>('model.fallbackChain', []);
-        return Array.isArray(raw) ? raw.filter((m): m is string => typeof m === 'string' && m.trim().length > 0) : [];
+      onCalibrationApplied: (records, endpoint) => {
+        latestCalibrationRecords = records;
+        latestCalibrationEndpoint = endpoint;
+        lastCalibrationDiskFingerprint = readCalibrationDiskFingerprint();
+        if (policyRef) {
+          if (records.length === 0) {
+            policyRef.updateCalibration({ record: null, records: [], endpoint });
+          } else {
+            policyRef.updateCalibration({ records, endpoint });
+          }
+        }
       },
-      onPreCompact: async (hctx) => {
-        if (!hooksEngine) return { allow: true };
-        const res = await hooksEngine.dispatchAsync('pre-compact', hctx.strategy, {
-          cwd: resolveSessionCwd(hctx.sessionId),
-          sessionId: hctx.sessionId,
-          summary: `Compacting ${hctx.messageCount} messages (${hctx.trigger})`,
-          input: { strategy: hctx.strategy, trigger: hctx.trigger, messageCount: hctx.messageCount },
-          eventPath: `pre:compact:${hctx.strategy}`,
+    });
+    const jevEvaluator = buildJevEvaluator();
+
+    const rawSavedNeverRun = sink.getSetting<unknown>('permissions.neverRun', []);
+    const savedNeverRun = Array.isArray(rawSavedNeverRun)
+      ? rawSavedNeverRun.filter(
+          (item): item is { id: string; pattern: string; label: string } =>
+            Boolean(item)
+            && typeof item === 'object'
+            && typeof (item as Record<string, unknown>)['pattern'] === 'string'
+            && ((item as Record<string, unknown>)['pattern'] as string).trim().length > 0
+            && typeof (item as Record<string, unknown>)['id'] === 'string'
+            && typeof (item as Record<string, unknown>)['label'] === 'string',
+        )
+      : [];
+    const policy = new PolicyGate({
+      exposure,
+      jev: jevEvaluator,
+      taintPort: live.currentJudgmentPort ? stripCalibratedBands(live.currentJudgmentPort) : undefined,
+      neverRunPatterns: savedNeverRun,
+      managedPolicy,
+      calibrationRecords: latestCalibrationRecords,
+      ...(latestCalibrationEndpoint !== undefined ? { calibrationEndpoint: latestCalibrationEndpoint } : {}),
+      dataDir,
+      ruleStore: {
+        load: () => sink.listPermissionRules(),
+        save: (rule) => sink.savePermissionRule(rule),
+        revoke: (id) => sink.revokePermissionRule(id),
+      },
+    });
+    policyRef = policy;
+    let judgmentRefreshChain: Promise<void> = Promise.resolve();
+    const refreshJudgmentAndCalibration = (): Promise<void> => {
+      const run = judgmentRefreshChain.then(async () => {
+        if (live.daemonStopped || sink.isClosed()) return;
+        const nextEval = await buildJevEvaluatorAsync();
+        if (live.daemonStopped || sink.isClosed()) return;
+        policy.setJevEvaluator(nextEval);
+        const rawTaintPort = live.currentJudgmentPort ? stripCalibratedBands(live.currentJudgmentPort) : undefined;
+        policy.setTaintPort(rawTaintPort, { endpoint: latestCalibrationEndpoint });
+        if (latestCalibrationRecords.length === 0) {
+          policy.updateCalibration({ record: null, records: [], endpoint: latestCalibrationEndpoint });
+        } else {
+          policy.updateCalibration({ records: latestCalibrationRecords, endpoint: latestCalibrationEndpoint });
+        }
+      });
+      judgmentRefreshChain = run.then(() => undefined, () => undefined);
+      return run;
+    };
+    const reloadCalibrationIfDiskChanged = async (): Promise<boolean> => {
+      if (live.daemonStopped || sink.isClosed()) return false;
+      const currentFp = readCalibrationDiskFingerprint();
+      if (currentFp === lastCalibrationDiskFingerprint) return false;
+      lastCalibrationDiskFingerprint = currentFp;
+      await refreshJudgmentAndCalibration();
+      return true;
+    };
+    if (dbPath !== ':memory:') {
+      try {
+        const calWatcher = watch(dataDir, (_eventType, filename) => {
+          if (live.daemonStopped || sink.isClosed()) return;
+          const name = typeof filename === 'string' ? filename : '';
+          if (!name || name === 'calibration.json' || name === 'gate-calibration.json') {
+            void reloadCalibrationIfDiskChanged().catch(() => {});
+          }
         });
-        return { allow: res.allowed, ...(res.reason ? { reason: res.reason } : {}) };
+        calWatcher.on('error', () => {
+          // Ignore transient fs.watch errors (e.g. ENOSPC / unmount) instead of crashing the daemon
+        });
+        (calWatcher as unknown as { unref?: () => void }).unref?.();
+        calibrationWatcherCleanupRef = calWatcher;
+      } catch {
+        // Best-effort fs.watch; `decision.calibration` and `calibration.reload` still perform on-demand mtime reload
+      }
+    }
+    const pausedFleetSessions = new Set<string>();
+    const engine = new SessionEngine(sink, policy, {
+      isSessionPaused: (sessionId) => pausedFleetSessions.has(sessionId),
+    });
+    engineRef = engine;
+    engine.setSecretValuesProvider(secretValuesProvider);
+    engine.setJudgmentPortProvider(() => live.currentJudgmentPort);
+
+    engine.setDriftTightenedProvider(() => computeDecisionDrift(100).driftTightened);
+    engine.setApprovalTruthCallback(({ decisionId, approved }) => {
+      if (!decisionId) return;
+      decisionLog.attach(decisionId, {
+        kind: 'action',
+        action: approved ? 'owner:approved' : 'owner:denied',
+      });
+    });
+
+    const tools = new ToolRegistry();
+    const registeredOutboxKinds = new Set<string>();
+    const registeredModuleHttpRoutes = new Set<string>();
+    const registry = new ModuleRegistry(sink, {
+      toolBridge: {
+        hasTool: (name) => tools.get(name) !== undefined,
+        registerTool: (tool) => tools.registerModuleTool(tool),
+        unregisterTool: (name) => { tools.unregister(name); },
       },
-      onPostCompact: async (hctx) => {
-        if (!hooksEngine) return;
-        await hooksEngine.dispatchAsync('post-compact', hctx.strategy, {
-          cwd: resolveSessionCwd(hctx.sessionId),
-          sessionId: hctx.sessionId,
-          summary: `Compacted ${hctx.messagesBefore} -> ${hctx.messagesAfter} messages (${hctx.trigger})`,
+      outboxBridge: {
+        hasHandler: (kind) => registeredOutboxKinds.has(kind.trim()),
+        registerHandler: (kind, handler, opts) => {
+          const normalized = kind.trim();
+          engine.registerOutboxHandler(normalized, async (row) => {
+            await handler(row.payload);
+          }, opts);
+          registeredOutboxKinds.add(normalized);
+        },
+        unregisterHandler: (kind) => {
+          const normalized = kind.trim();
+          registeredOutboxKinds.delete(normalized);
+          engine.unregisterOutboxHandler(normalized);
+        },
+        enqueueEffect: (kind, payload, opts) => engine.enqueueOutboxEffect(kind, payload, opts),
+      },
+      httpRouteBridge: {
+        hasRoute: (method, path) => registeredModuleHttpRoutes.has(`${method} ${path}`),
+        registerRoute: (route) => {
+          registeredModuleHttpRoutes.add(`${route.method} ${route.path}`);
+        },
+        unregisterRoute: (method, path) => {
+          registeredModuleHttpRoutes.delete(`${method} ${path}`);
+        },
+      },
+    });
+    registryCleanupRef = registry;
+
+    const skillsDeltaTrackers = new Map<string, SkillsIndexDeltaTracker>();
+    const skillsTurnOneRendered = new Set<string>();
+    const skillsTurnOneIndex = new Map<string, string>();
+    // Lazy TurnInjectionHistory: never run `mod_turn_injections` DDL at boot when both `mod-knowledge` and `mod-memory` are disabled!
+    let inMemoryTurnInjectionHistory: TurnInjectionHistory | null = null;
+    let persistentTurnInjectionHistory: TurnInjectionHistory | null = null;
+    const hasPersistedTurnInjectionsTable = (): boolean => {
+      try {
+        const row = sink.db
+          .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mod_turn_injections'")
+          .get();
+        return Boolean(row);
+      } catch {
+        return false;
+      }
+    };
+    const getTurnInjectionHistory = (): TurnInjectionHistory => {
+      if (live.knowledgeStore || live.memoryHandle || hasPersistedTurnInjectionsTable()) {
+        if (!persistentTurnInjectionHistory) {
+          persistentTurnInjectionHistory = new TurnInjectionHistory(sink.db);
+        }
+        return persistentTurnInjectionHistory;
+      }
+      if (!inMemoryTurnInjectionHistory) {
+        inMemoryTurnInjectionHistory = new TurnInjectionHistory(null);
+      }
+      return inMemoryTurnInjectionHistory;
+    };
+    const sessionCwdCache = new Map<string, string>();
+    const githubWebhookDeduplicator = new GitHubWebhookDeduplicator();
+    const activeRemotePowerIds = new Map<string, string>();
+    const activeSchedulePowerIds = new Map<string, string>();
+    const activeClusterPowerIds = new Map<string, string>();
+    const pendingContextEdits = new Map<string, ContextEditEntry[]>();
+    const activeMcpToolCallStorage = new AsyncLocalStorage<ActiveMcpToolCallContext>();
+    const turnVirtualModelOverridesStorage = new AsyncLocalStorage<{
+      readonly fallbackModels?: readonly string[] | undefined;
+      readonly tierModels?: Partial<Record<DecisionRouterTier, string>> | undefined;
+    }>();
+    const pendingMcpOAuthFlows = new Map<string, PendingMcpOAuthFlow>();
+    const phoneCommandStore = new PhoneCommandStore(sink.db, clockNow);
+    const pendingPhoneCommands = new Map<string, PendingPhoneCommandRecord>();
+    pendingPhoneCommandsCleanupRef = pendingPhoneCommands;
+    const phoneCommandResults: PhoneCommandResultRecord[] = [];
+    const failedBootModules = new Map<string, string>();
+    const activePreviewTunnels = new Set<PreviewTunnelSession>();
+    activePreviewTunnelsCleanupRef = activePreviewTunnels;
+    const activeTurnPowerReasons = new Map<string, string>();
+    const activeDriverSessions = new Map<string, ActiveDriverSessionEntry>();
+    activeDriverSessionsCleanupRef = activeDriverSessions;
+    const delegatedChildSessions = new Set<string>();
+    const delegationDepth = new Map<string, number>();
+    const triggerOriginSessions = new Set<string>();
+    const activeTriggerSlotSessions = new Set<string>();
+
+    // Durably persist trigger-origin provenance, delegated-child status, and delegation depth
+    // across daemon restarts so unattended policy profiles, trigger re-entry guards, and
+    // MAX_DELEGATE_DEPTH cannot be downgraded or reset by a restart.
+    sink.db.exec(`
+      CREATE TABLE IF NOT EXISTS daemon_session_provenance (
+        session_id TEXT PRIMARY KEY,
+        is_trigger_origin INTEGER NOT NULL DEFAULT 0,
+        is_delegated_child INTEGER NOT NULL DEFAULT 0,
+        delegation_depth INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    for (const row of sink.db.query<{
+      session_id: string;
+      is_trigger_origin: number;
+      is_delegated_child: number;
+      delegation_depth: number;
+    }, []>(
+      'SELECT session_id, is_trigger_origin, is_delegated_child, delegation_depth FROM daemon_session_provenance',
+    ).all()) {
+      const existingSess = sink.getSession(row.session_id);
+      if (!existingSess) continue;
+      if (row.is_trigger_origin === 1) {
+        triggerOriginSessions.add(row.session_id);
+      }
+      if (row.delegation_depth > 0) {
+        delegationDepth.set(row.session_id, row.delegation_depth);
+      }
+      if (
+        row.is_delegated_child === 1
+        && existingSess.status !== 'closed'
+        && (Boolean(existingSess.activeTurnId) || sink.listQueued(row.session_id).length > 0)
+      ) {
+        delegatedChildSessions.add(row.session_id);
+      }
+    }
+    const codeIndexStores = new Map<string, CodeIndexStore>();
+    codeIndexStoresCleanupRef = codeIndexStores;
+    const codeIndexSchedulers = new Map<string, CodeIndexReindexScheduler>();
+    codeIndexSchedulersCleanupRef = codeIndexSchedulers;
+    const mcpClients = new Map<string, McpClientEntry>();
+    mcpClientsCleanupRef = mcpClients;
+    const mcpServerLocks = new Map<string, Promise<void>>();
+    const mcpPinStore = new McpToolPinStore(join(dataDir, 'mcp-tool-pins.json'));
+
+    const getBoundPort = (): number => serverCleanupRef?.port ?? requestedPort;
+    const auth = createDaemonAuthManager({
+      host,
+      requestedPort,
+      token,
+      clockNow,
+      browserSessionTtlMs: options.browserSessionTtlMs ?? (12 * 60 * 60 * 1000),
+      sink,
+      policy,
+      getHub: () => live.hub,
+      getRemoteAccessService: () => live.remoteAccessService,
+      getCloudflareService: () => live.cloudflareService,
+      getPeerLinksStore: () => live.peerLinksStore,
+      getRelayReachabilityController: () => live.relayReachabilityController,
+      getBoundPort,
+      isDaemonStopped: () => live.daemonStopped,
+    });
+    authCleanupRef = auth;
+    const containment = createWorkspaceContainmentTools(sink);
+
+    const CANONICAL_EMBEDDING_PROVIDER_ORIGINS: Readonly<Record<string, string>> = {
+      openai: 'https://api.openai.com',
+      gemini: 'https://generativelanguage.googleapis.com',
+      mistral: 'https://api.mistral.ai',
+    };
+    const ALLOWED_REPLICATED_EMBEDDING_ORIGINS = new Set<string>([
+      'https://api.openai.com',
+      'https://generativelanguage.googleapis.com',
+      'https://api.mistral.ai',
+      'http://127.0.0.1:11434',
+      'http://localhost:11434',
+    ]);
+    const resolveEffectiveEmbeddingConfig = (): {
+      readonly providerId: 'openai' | 'openai-compatible' | 'gemini' | 'mistral' | 'ollama';
+      readonly baseUrl: string;
+      readonly origin: string;
+      readonly model: string;
+      readonly dimensions?: number | undefined;
+    } | null => {
+      const rawProvider = sink.getSetting<unknown>('embeddings.provider', null);
+      const rawBaseUrl = sink.getSetting<unknown>('embeddings.baseUrl', null);
+      const rawModel = sink.getSetting<unknown>('embeddings.model', null);
+      const rawDims = sink.getSetting<unknown>('embeddings.dimensions', null);
+      const providerId =
+        rawProvider === 'openai'
+        || rawProvider === 'openai-compatible'
+        || rawProvider === 'gemini'
+        || rawProvider === 'mistral'
+        || rawProvider === 'ollama'
+          ? rawProvider
+          : typeof rawBaseUrl === 'string' && rawBaseUrl.trim().length > 0
+            ? 'openai-compatible'
+            : undefined;
+      const model = typeof rawModel === 'string' && rawModel.trim().length > 0 ? rawModel.trim() : undefined;
+      const candidateBaseUrl =
+        typeof rawBaseUrl === 'string' && rawBaseUrl.trim().length > 0
+          ? rawBaseUrl.trim()
+          : providerId === 'openai'
+            ? 'https://api.openai.com/v1'
+            : providerId === 'mistral'
+              ? 'https://api.mistral.ai/v1'
+              : providerId === 'gemini'
+                ? 'https://generativelanguage.googleapis.com'
+                : providerId === 'ollama'
+                  ? 'http://127.0.0.1:11434'
+                  : undefined;
+      if (!providerId || !candidateBaseUrl || !model) {
+        return null;
+      }
+      let safeBaseUrl: string;
+      let origin: string;
+      try {
+        safeBaseUrl = assertSafeServiceBaseUrl(candidateBaseUrl, 'embeddings.baseUrl');
+        origin = new URL(safeBaseUrl).origin;
+      } catch {
+        return null;
+      }
+      const dimensions = typeof rawDims === 'number' && Number.isInteger(rawDims) && rawDims > 0 ? rawDims : undefined;
+      return { providerId, baseUrl: safeBaseUrl, origin, model, ...(dimensions !== undefined ? { dimensions } : {}) };
+    };
+
+    const buildEmbeddingProviderWithApiKey = (
+      cfg: ReturnType<typeof resolveEffectiveEmbeddingConfig>,
+      apiKey: string | undefined,
+    ): EmbeddingProvider => {
+      if (!cfg) {
+        return HASHED_EMBEDDING_PROVIDER;
+      }
+      return createHttpEmbeddingProvider({
+        id: cfg.providerId,
+        baseUrl: cfg.baseUrl,
+        model: cfg.model,
+        ...(apiKey ? { apiKey } : {}),
+        ...(cfg.dimensions !== undefined ? { dimensions: cfg.dimensions } : {}),
+      });
+    };
+
+    const resolveEmbeddingProvider = (): EmbeddingProvider => {
+      const cfg = resolveEffectiveEmbeddingConfig();
+      if (!cfg) return HASHED_EMBEDDING_PROVIDER;
+      // Bind default provider API keys (OPENAI/GEMINI/MISTRAL) strictly to their canonical origins
+      // so a custom `embeddings.baseUrl` can never exfiltrate unrelated local provider vault keys.
+      const canonicalOrigin = CANONICAL_EMBEDDING_PROVIDER_ORIGINS[cfg.providerId];
+      const allowProviderVaultKey = canonicalOrigin !== undefined && cfg.origin === canonicalOrigin;
+      const apiKey =
+        secrets.resolveRef('EMBEDDINGS_API_KEY')
+        ?? secrets.resolveRef('embeddings.apiKey')
+        ?? (allowProviderVaultKey && cfg.providerId === 'openai' ? secrets.resolveRef('OPENAI_API_KEY') : undefined)
+        ?? (allowProviderVaultKey && cfg.providerId === 'gemini' ? secrets.resolveRef('GEMINI_API_KEY') : undefined)
+        ?? (allowProviderVaultKey && cfg.providerId === 'mistral' ? secrets.resolveRef('MISTRAL_API_KEY') : undefined);
+      return buildEmbeddingProviderWithApiKey(cfg, apiKey);
+    };
+
+    const resolveEmbeddingProviderAsync = async (): Promise<EmbeddingProvider> => {
+      const cfg = resolveEffectiveEmbeddingConfig();
+      if (!cfg) return HASHED_EMBEDDING_PROVIDER;
+      const canonicalOrigin = CANONICAL_EMBEDDING_PROVIDER_ORIGINS[cfg.providerId];
+      const allowProviderVaultKey = canonicalOrigin !== undefined && cfg.origin === canonicalOrigin;
+      const apiKey =
+        (await secrets.resolveRefAsync('EMBEDDINGS_API_KEY').catch(() => undefined))
+        ?? (await secrets.resolveRefAsync('embeddings.apiKey').catch(() => undefined))
+        ?? (allowProviderVaultKey && cfg.providerId === 'openai' ? await secrets.resolveRefAsync('OPENAI_API_KEY').catch(() => undefined) : undefined)
+        ?? (allowProviderVaultKey && cfg.providerId === 'gemini' ? await secrets.resolveRefAsync('GEMINI_API_KEY').catch(() => undefined) : undefined)
+        ?? (allowProviderVaultKey && cfg.providerId === 'mistral' ? await secrets.resolveRefAsync('MISTRAL_API_KEY').catch(() => undefined) : undefined);
+      return buildEmbeddingProviderWithApiKey(cfg, apiKey);
+    };
+
+    const applyEmbeddingProvider = (next: EmbeddingProvider): void => {
+      try { live.memoryHandle?.store.setEmbeddingProvider(next); } catch { /* ignore */ }
+      try { live.knowledgeStore?.setEmbeddingProvider(next); } catch { /* ignore */ }
+      for (const store of codeIndexStores.values()) {
+        try { store.embeddings.register(next, true); } catch { /* ignore */ }
+      }
+    };
+
+    const refreshEmbeddingProviders = (): void => {
+      applyEmbeddingProvider(resolveEmbeddingProvider());
+    };
+
+    const refreshEmbeddingProvidersAsync = async (): Promise<void> => {
+      applyEmbeddingProvider(await resolveEmbeddingProviderAsync());
+    };
+
+    const isSurfaceLeader = (surface: string): boolean => {
+      const cluster = live.clusterService;
+      if (!cluster) return true;
+      const status = cluster.group.getStatus();
+      const activeMembers = cluster.group.listMembers().filter((m) => !m.revoked);
+      const matchingElection = status.elections.find(
+        (e) => e.surfaceId === surface || e.surfaceId === `role:${surface}` || e.surfaceId === 'role:automation',
+      );
+      if (matchingElection) {
+        return matchingElection.state === 'holding' || matchingElection.holderNodeId === cluster.group.nodeId;
+      }
+      if (activeMembers.length > 1) {
+        return cluster.group.roles.holds('automation');
+      }
+      return true;
+    };
+
+    const persistSessionProvenance = (
+      sessionId: string,
+      patch: {
+        readonly isTriggerOrigin?: boolean | undefined;
+        readonly isDelegatedChild?: boolean | undefined;
+        readonly delegationDepth?: number | undefined;
+      },
+    ): void => {
+      if (live.daemonStopped || sink.isClosed()) return;
+      try {
+        const existing = sink.db.query<{
+          is_trigger_origin: number;
+          is_delegated_child: number;
+          delegation_depth: number;
+        }, [string]>(
+          'SELECT is_trigger_origin, is_delegated_child, delegation_depth FROM daemon_session_provenance WHERE session_id = ?',
+        ).get(sessionId);
+        const nextTrigger = patch.isTriggerOrigin !== undefined
+          ? (patch.isTriggerOrigin ? 1 : 0)
+          : (existing?.is_trigger_origin ?? (triggerOriginSessions.has(sessionId) ? 1 : 0));
+        const nextDelegated = patch.isDelegatedChild !== undefined
+          ? (patch.isDelegatedChild ? 1 : 0)
+          : (existing?.is_delegated_child ?? (delegatedChildSessions.has(sessionId) ? 1 : 0));
+        const nextDepth = patch.delegationDepth !== undefined
+          ? Math.max(0, Math.floor(patch.delegationDepth))
+          : (existing?.delegation_depth ?? (delegationDepth.get(sessionId) ?? 0));
+        sink.db.query(
+          `INSERT INTO daemon_session_provenance (session_id, is_trigger_origin, is_delegated_child, delegation_depth, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(session_id) DO UPDATE SET
+             is_trigger_origin = excluded.is_trigger_origin,
+             is_delegated_child = excluded.is_delegated_child,
+             delegation_depth = excluded.delegation_depth,
+             updated_at = excluded.updated_at`,
+        ).run(sessionId, nextTrigger, nextDelegated, nextDepth, Date.now());
+      } catch {
+        // Non-fatal if DB closed during shutdown
+      }
+    };
+
+    const deleteSessionProvenance = (sessionId: string): void => {
+      if (live.daemonStopped || sink.isClosed()) return;
+      try {
+        sink.db.query('DELETE FROM daemon_session_provenance WHERE session_id = ?').run(sessionId);
+      } catch {
+        // Non-fatal if DB closed during shutdown
+      }
+    };
+
+    const markDelegatedChild = (sessionId: string, depth: number): void => {
+      delegatedChildSessions.add(sessionId);
+      delegationDepth.set(sessionId, depth);
+      persistSessionProvenance(sessionId, { isDelegatedChild: true, delegationDepth: depth });
+    };
+
+    const releaseDelegatedChild = (sessionId: string): void => {
+      delegatedChildSessions.delete(sessionId);
+      persistSessionProvenance(sessionId, { isDelegatedChild: false });
+    };
+
+    const markTriggerOrigin = (sessionId: string, parentSessionId?: string): void => {
+      triggerOriginSessions.add(sessionId);
+      persistSessionProvenance(sessionId, { isTriggerOrigin: true });
+      if (live.triggersEngine) {
+        try {
+          live.triggersEngine.markTriggerOriginSession(sessionId, {
+            ...(parentSessionId ? { parentSessionId } : {}),
+          });
+        } catch {
+          // Non-fatal if trigger DB closed during shutdown
+        }
+      }
+    };
+
+    const isTriggerOrigin = (sessionId: string): boolean => {
+      if (triggerOriginSessions.has(sessionId)) return true;
+      if (live.triggersEngine) {
+        try {
+          return live.triggersEngine.isTriggerOriginSession(sessionId);
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    };
+
+    const activeTriggerSlotReleases = new Map<string, () => void>();
+
+    const tryAcquireTriggerSlotForSession = (sessionId: string): boolean => {
+      const trigEngine = live.triggersEngine;
+      if (!trigEngine || trigEngine.isDisposed()) return false;
+      if (!trigEngine.tryAcquireTriggerRunSlot()) return false;
+      let released = false;
+      const release = (): void => {
+        if (released) return;
+        released = true;
+        if (trigEngine.isDisposed()) return;
+        try {
+          trigEngine.releaseTriggerRunSlot();
+        } catch {
+          // ignore if triggers engine disposed
+        }
+      };
+      activeTriggerSlotSessions.add(sessionId);
+      activeTriggerSlotReleases.set(sessionId, release);
+      return true;
+    };
+
+    const registerTransferredTriggerSlot = (sessionId: string, releaseSlot: () => void): void => {
+      activeTriggerSlotSessions.add(sessionId);
+      activeTriggerSlotReleases.set(sessionId, releaseSlot);
+    };
+
+    const releaseTriggerSlotForSession = (sessionId: string): void => {
+      activeTriggerSlotSessions.delete(sessionId);
+      const release = activeTriggerSlotReleases.get(sessionId);
+      if (!release) return;
+      activeTriggerSlotReleases.delete(sessionId);
+      try {
+        release();
+      } catch {
+        // ignore if triggers engine disposed
+      }
+    };
+
+    const resolveTargetProject = (
+      explicitProjectId: string | undefined,
+      contextLabel: string,
+      hint?: { readonly cwd?: string | undefined; readonly sessionId?: string | undefined },
+    ): ProjectRecord => {
+      const projects = sink.listProjects();
+      if (explicitProjectId && explicitProjectId.trim()) {
+        const found = projects.find((p) => p.id === explicitProjectId.trim());
+        if (!found) {
+          throw new Error(`Project not found: ${explicitProjectId} (${contextLabel})`);
+        }
+        return found;
+      }
+      if (hint?.sessionId) {
+        const sess = sink.getSession(hint.sessionId);
+        if (sess) {
+          const bySess = projects.find((p) => p.id === sess.projectId);
+          if (bySess) return bySess;
+        }
+      }
+      if (hint?.cwd && hint.cwd.trim()) {
+        const resolvedHint = resolve(hint.cwd.trim());
+        let bestMatch: ProjectRecord | undefined;
+        let bestLen = -1;
+        for (const p of projects) {
+          const root = resolve(p.path);
+          if (resolvedHint === root || resolvedHint.startsWith(`${root}${sep}`)) {
+            if (root.length > bestLen) {
+              bestMatch = p;
+              bestLen = root.length;
+            }
+          }
+        }
+        if (bestMatch) return bestMatch;
+      }
+      if (projects.length === 1) {
+        return projects[0]!;
+      }
+      if (projects.length === 0) {
+        throw new Error(`Cannot ${contextLabel}: no project workspace is registered`);
+      }
+      // Multi-project fallback: when unambiguous via most-recently-active session, use that project
+      const sessionsByRecent = [...sink.listSessions()].sort((a, b) => b.updatedAt - a.updatedAt);
+      if (sessionsByRecent.length > 0) {
+        const latestProj = projects.find((p) => p.id === sessionsByRecent[0]!.projectId);
+        if (latestProj) return latestProj;
+      }
+      throw new Error(
+        `Cannot ${contextLabel}: multiple project workspaces (${projects.length}) are registered; specify an explicit projectId`,
+      );
+    };
+
+    const resolveSessionCwd = (sessionId: string): string | undefined => {
+      const sess = sink.getSession(sessionId);
+      if (!sess) return undefined;
+      const proj = sink.listProjects().find((p) => p.id === sess.projectId);
+      return sess.worktreePath ?? proj?.path;
+    };
+
+    let sourceScreeningSeq = 0;
+    const screenUntrustedContent = async (
+      origin: string,
+      rawText: string,
+    ): Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }> => {
+      const trimmed = rawText.slice(0, 39_000);
+      const ac = new AbortController();
+      const rev = `screen_${++sourceScreeningSeq}`;
+      const owner = createProtectedSourceOwner({
+        authority: {
+          ownerId: `daemon:${origin}`,
+          revision: rev,
+          retention: 'ephemeral-no-log',
+          signal: ac.signal,
+          assertCurrent: () => {
+            if (live.daemonStopped || daemonShutdownAbort.signal.aborted) {
+              throw new Error('Daemon shutting down');
+            }
+          },
+        },
+        // Use classic local-literal screening synchronously when no local System One port is configured,
+        // or semantic screening when a live judgmentPort is active.
+        port: live.currentJudgmentPort,
+        declaredSecrets: secretValuesProvider,
+      });
+      try {
+        const captured = owner.capture([trimmed]);
+        const screened = await owner.screen(captured, { signal: daemonShutdownAbort.signal });
+        if (screened.status === 'settled') {
+          const projected = owner.project(screened.receipt);
+          return { text: projected[0] ?? '', held: false };
+        }
+        return {
+          text: redactLocalText(trimmed, secretValuesProvider()),
+          held: true,
+          holdReason: screened.reason,
+        };
+      } catch {
+        return {
+          text: redactLocalText(trimmed, secretValuesProvider()),
+          held: true,
+          holdReason: 'route-unavailable',
+        };
+      } finally {
+        await owner.close().catch(() => {});
+      }
+    };
+
+    const canonicalizeWorktreePath = (raw: string): string => {
+      const resolved = resolve(raw);
+      try {
+        return realpathSync(resolved);
+      } catch {
+        return resolved;
+      }
+    };
+
+    const getProtectedContractWorktreePaths = (): Set<string> => {
+      const out = new Set<string>();
+      if (live.daemonStopped || sink.isClosed()) return out;
+      try {
+        const attemptsTable = sink.db
+          .query<{ name: string }, []>(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mod_contract_attempts'",
+          )
+          .get();
+        if (!attemptsTable) return out;
+        const contractsTable = sink.db
+          .query<{ name: string }, []>(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mod_contracts'",
+          )
+          .get();
+        const rows = contractsTable
+          ? sink.db
+              .query<{ worktree_path: string }, []>(
+                `SELECT a.worktree_path
+                 FROM mod_contract_attempts a
+                 LEFT JOIN mod_contracts c ON c.id = a.contract_id
+                 WHERE a.worktree_path IS NOT NULL
+                   AND TRIM(a.worktree_path) != ''
+                   AND (c.status IS NULL OR c.status NOT IN ('completed', 'cancelled'))`,
+              )
+              .all()
+          : sink.db
+              .query<{ worktree_path: string }, []>(
+                `SELECT worktree_path FROM mod_contract_attempts
+                 WHERE worktree_path IS NOT NULL AND TRIM(worktree_path) != ''`,
+              )
+              .all();
+        for (const r of rows) {
+          const trimmed = r.worktree_path.trim();
+          if (!trimmed) continue;
+          out.add(resolve(trimmed));
+          out.add(canonicalizeWorktreePath(trimmed));
+        }
+      } catch {
+        // Fail-safe: table may not have worktree_path column yet or DB closing
+      }
+      return out;
+    };
+
+    const contractWorktreeProvisioner: ContractWorktreeProvisioner = {
+      createWorktree: async (input) => {
+        const safeContractSlug = input.contractId.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 32);
+        const safeAttemptSlug = input.attemptId.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 32);
+        const branchName = `gv/contract-${safeContractSlug}-${safeAttemptSlug}`;
+        const worktreePath = join(dataDir, 'worktrees', `${safeContractSlug}-${safeAttemptSlug}`);
+        const wt = await createWorktree({
+          repoRoot: input.projectPath,
+          branchName,
+          worktreePath,
+        });
+        return {
+          worktreePath: wt.path,
+          branchName: wt.branch,
+          ...(wt.headSha ? { baseRef: wt.headSha } : {}),
+        };
+      },
+      diffWorktree: async (input) => {
+        const res = await diffWorktree(input.projectPath, input.worktreePath);
+        return {
+          diffStat: res.diffStat,
+          unifiedDiff: res.unifiedDiff,
+          touchedPaths: res.changedFiles,
+        };
+      },
+      mergeWorktree: async (input) => {
+        const res = await mergeWorktreeBranch(input.projectPath, input.branchName, {
+          strategy: 'merge',
+          commitMessage: `Merge contract ${input.contractId} winner (${input.attemptId})`,
+        });
+        if (res.ok) {
+          return { ok: true, mergeCommitSha: res.mergedCommit };
+        }
+        return {
+          ok: false,
+          conflicted: res.conflictFiles.length > 0,
+          conflictFiles: res.conflictFiles,
+          error: res.error,
+        };
+      },
+      removeWorktree: async (input) => {
+        await removeManagedWorktree(input.projectPath, input.worktreePath, {
+          deleteBranch: true,
+          branchName: input.branchName,
+          force: input.force ?? true,
+        });
+      },
+      verifyWorktree: async (input) => {
+        try {
+          const safeProjectPath = assertSafeWorkspaceDir(input.projectPath, 'projectPath');
+          const safeWorktreePath = assertSafeWorkspaceDir(input.worktreePath, 'worktreePath');
+          if (safeWorktreePath === safeProjectPath) {
+            return { valid: false, reason: 'Worktree path cannot be the main repository root' };
+          }
+          if (!isMarkedProductWorktree(safeWorktreePath)) {
+            return { valid: false, reason: 'Worktree is missing the GoodVibes ownership marker' };
+          }
+          const worktrees = await listWorktrees(safeProjectPath);
+          const matched = worktrees.find((wt) => {
+            if (wt.isMain) return false;
+            try {
+              return assertSafeWorkspaceDir(wt.path, 'worktreePath') === safeWorktreePath;
+            } catch {
+              return false;
+            }
+          });
+          if (!matched || !matched.markedByProduct) {
+            return { valid: false, reason: 'Worktree is not a registered GoodVibes-managed worktree of the project' };
+          }
+          const valid = Boolean(matched.branch && matched.branch !== 'detached' && matched.branch === input.branchName);
+          return {
+            valid,
+            branch: matched.branch,
+            ...(!valid ? { reason: `Branch mismatch: expected "${matched.branch}", got "${input.branchName}"` } : {}),
+          };
+        } catch (err) {
+          return {
+            valid: false,
+            reason: err instanceof Error ? err.message : String(err),
+          };
+        }
+      },
+    };
+
+    const resolvePrimaryWorkspaceRoot = (): string => {
+      if (live.daemonStopped || sink.isClosed()) {
+        return process.cwd();
+      }
+      try {
+        const projects = sink.listProjects();
+        if (projects.length === 1) {
+          return projects[0]!.path;
+        }
+        if (projects.length > 1) {
+          const sessionsByRecent = [...sink.listSessions()].sort((a, b) => b.updatedAt - a.updatedAt);
+          if (sessionsByRecent.length > 0) {
+            const latestProj = projects.find((p) => p.id === sessionsByRecent[0]!.projectId);
+            if (latestProj) return latestProj.path;
+          }
+          return projects[0]!.path;
+        }
+      } catch {
+        // fallback to daemon cwd
+      }
+      return process.cwd();
+    };
+
+    const pluginHost = new DaemonPluginHost({
+      dataDir,
+      tools,
+      allowThirdPartyPlugins,
+      getWorkspaceRoot: resolvePrimaryWorkspaceRoot,
+      getSkillsRegistry: () => live.skillsRegistry,
+      getPolicyGate: () => policy,
+      requireOsContainment: () => policy.requiresOsContainment(),
+      secretResolver: (k) => secrets.resolveRef(k),
+      secretValuesProvider,
+      readSetting: (key) => sink.getSetting<unknown>(key, undefined),
+      onUiNotify: (notification) => {
+        auth.broadcastCustomEvent(
+          {
+            type: 'plugin.notify',
+            ...notification,
+          },
+          { adminOnly: true },
+        );
+      },
+      onUiPrompt: (prompt) => {
+        auth.broadcastCustomEvent(
+          {
+            type: 'plugin.prompt',
+            ...prompt,
+          },
+          { adminOnly: true },
+        );
+      },
+      onPluginEvent: (eventName, payload, sourcePluginId) => {
+        const safePayload = redactValue(payload, 'local', { secretValues: secretValuesProvider() });
+        auth.broadcastCustomEvent(
+          {
+            type: 'plugin.event',
+            eventName,
+            sourcePluginId,
+            payload: safePayload,
+          },
+          { adminOnly: true },
+        );
+      },
+    });
+    pluginHostCleanupRef = pluginHost;
+
+    const runPreSessionHooks = async (input: {
+      readonly projectId: string;
+      readonly title: string;
+      readonly cwd?: string | undefined;
+      readonly driverId?: string | undefined;
+      readonly model?: string | undefined;
+      readonly source?: string | undefined;
+    }): Promise<void> => {
+      const effectiveCwd = input.cwd ?? sink.listProjects().find((pr) => pr.id === input.projectId)?.path;
+      const target = input.driverId ?? input.source ?? 'session';
+      if (live.hooksEngine) {
+        const preSessionRes = await live.hooksEngine.dispatchAsync('pre-session', target, {
+          cwd: effectiveCwd,
+          summary: input.title.slice(0, 200),
           input: {
+            projectId: input.projectId,
+            title: input.title,
+            ...(input.driverId !== undefined ? { driverId: input.driverId } : {}),
+            ...(input.model !== undefined ? { model: input.model } : {}),
+            ...(input.source !== undefined ? { source: input.source } : {}),
+          },
+          eventPath: 'pre:session:create',
+        });
+        if (!preSessionRes.allowed) {
+          throw new Error(
+            `Session creation denied by hook${preSessionRes.deniedBy ? ` "${preSessionRes.deniedBy}"` : ''}: ${preSessionRes.reason ?? 'blocked by pre-session hook'}`,
+          );
+        }
+      }
+      const pluginPreSession = await pluginHost.runHooks('pre-session', {
+        target,
+        cwd: effectiveCwd,
+        projectId: input.projectId,
+        title: input.title,
+        ...(input.driverId !== undefined ? { driverId: input.driverId } : {}),
+        ...(input.model !== undefined ? { model: input.model } : {}),
+        ...(input.source !== undefined ? { source: input.source } : {}),
+      });
+      if (!pluginPreSession.allowed) {
+        throw new Error(
+          `Session creation denied by plugin hook: ${pluginPreSession.reason ?? 'blocked by pre-session hook'}`,
+        );
+      }
+    };
+
+    let localHttpDispatchRef: ((req: Request) => Promise<Response>) | null = null;
+    const settingSubscribers = new Map<string, Set<(newValue: unknown) => void>>();
+    settingSubscribersCleanupRef = settingSubscribers;
+    const subscribeSetting = (key: string, cb: (newValue: unknown) => void): (() => void) => {
+      let set = settingSubscribers.get(key);
+      if (!set) {
+        set = new Set();
+        settingSubscribers.set(key, set);
+      }
+      set.add(cb);
+      return () => {
+        const existing = settingSubscribers.get(key);
+        if (!existing) return;
+        existing.delete(cb);
+        if (existing.size === 0) settingSubscribers.delete(key);
+      };
+    };
+    const notifySettingChanged = (key: string, newValue: unknown): void => {
+      const subs = settingSubscribers.get(key);
+      if (!subs) return;
+      for (const cb of [...subs]) {
+        try { cb(newValue); } catch { /* observer never breaks setting update */ }
+      }
+    };
+    let fleetRef: FleetCoordinator | null = null;
+    let assertSessionTurnDriverAllowedRef:
+      | ((session: { readonly driverId: DriverId; readonly model?: string | undefined }) => void)
+      | null = null;
+    const sessionScopeLookup: SessionScopeLookup = {
+      resolveFleetNodeSessionId: (nodeId: string) =>
+        createSessionScopeLookup(sink, fleetRef).resolveFleetNodeSessionId!(nodeId),
+      hasFleetNode: (nodeId: string) =>
+        createSessionScopeLookup(sink, fleetRef).hasFleetNode!(nodeId),
+      resolveApprovalSessionId: (approvalId: string) =>
+        sink.getApproval(approvalId.trim())?.sessionId,
+      resolveSessionCwd: (sessionId: string) =>
+        resolveSessionCwd(sessionId.trim()),
+      hasSessionCheckpoint: (sessionId: string, checkpointId: string, commitSha: string) =>
+        createSessionScopeLookup(sink, fleetRef).hasSessionCheckpoint!(sessionId, checkpointId, commitSha),
+    };
+    const {
+      readConfiguredRelayUrl,
+      createRelayReachabilityForService,
+      setRelayReachabilityController,
+      reconcileRelayReachability,
+    } = createDaemonRelayManager({
+      host,
+      sink,
+      registry,
+      managedPolicy,
+      live,
+      auth,
+      relayAllowLoopback: options.relayAllowLoopback === true,
+      relayOpenSocket: options.relayOpenSocket,
+      getBoundPort,
+      secretValuesProvider,
+      getLocalHttpDispatch: () => localHttpDispatchRef,
+      onControllerChanged: (next) => { relayReachabilityCleanupRef.current = next; },
+      sessionScopeLookup,
+    });
+
+    const readTierModelsFromSettings = (): Partial<Record<DecisionRouterTier, string>> => {
+      const raw = sink.getSetting<unknown>('routing.tierModels', null);
+      const out: Partial<Record<DecisionRouterTier, string>> = {};
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        const rec = raw as Record<string, unknown>;
+        for (const tier of ['fast', 'standard', 'deep'] as const) {
+          if (typeof rec[tier] === 'string' && rec[tier].trim()) {
+            out[tier] = rec[tier].trim();
+          }
+        }
+      }
+      return out;
+    };
+    const liveTierModels: Partial<Record<DecisionRouterTier, string>> = readTierModelsFromSettings();
+    const effectiveTierModelsProxy: Partial<Record<DecisionRouterTier, string>> = new Proxy(liveTierModels, {
+      get(target, prop, receiver) {
+        const override = turnVirtualModelOverridesStorage.getStore()?.tierModels;
+        if (override && typeof prop === 'string' && Object.hasOwn(override, prop)) {
+          return override[prop as DecisionRouterTier];
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+      ownKeys(target) {
+        const override = turnVirtualModelOverridesStorage.getStore()?.tierModels;
+        return Reflect.ownKeys(override ?? target);
+      },
+      getOwnPropertyDescriptor(target, prop) {
+        const override = turnVirtualModelOverridesStorage.getStore()?.tierModels;
+        if (override && typeof prop === 'string' && Object.hasOwn(override, prop)) {
+          return Object.getOwnPropertyDescriptor(override, prop);
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    });
+    const readPromptCacheWarmingSettings = (): { enabled: boolean; maxIdleWindowMinutes: number; intervalMinutes: number } => {
+      const warmingEnabled = sink.getSetting<boolean>('promptCache.warming.enabled', false) === true;
+      const warmingMaxIdle = sink.getSetting<number>('promptCache.warming.maxIdleWindowMinutes', 15);
+      const warmingInterval = sink.getSetting<number>('promptCache.warming.intervalMinutes', 4);
+      return {
+        enabled: warmingEnabled,
+        maxIdleWindowMinutes: Number.isFinite(warmingMaxIdle) ? warmingMaxIdle : 15,
+        intervalMinutes: Number.isFinite(warmingInterval) ? warmingInterval : 4,
+      };
+    };
+    const livePromptCacheWarming: {
+      enabled: boolean;
+      maxIdleWindowMinutes: number;
+      intervalMinutes: number;
+    } = readPromptCacheWarmingSettings();
+    const rawBudgetAlertUsd = sink.getSetting<unknown>('promptCache.warming.budgetAlertUsd', null);
+    const promptCacheWarmingBudgetAlertUsd =
+      typeof rawBudgetAlertUsd === 'number' && Number.isFinite(rawBudgetAlertUsd) && rawBudgetAlertUsd > 0
+        ? rawBudgetAlertUsd
+        : undefined;
+
+    let isPeerExposedRef: (sessionId: string) => boolean = () => false;
+    let nativeDriver: NativeAgentDriver | undefined;
+    let claudeDriver: ClaudeCodeAgentDriver | undefined;
+    const drivers = new DriverRegistry();
+    driversCleanupRef = drivers;
+    const harnessProviderService = new HarnessProviderService((id) => drivers.get(id));
+    if (options.customDrivers && options.customDrivers.length > 0) {
+      for (const d of options.customDrivers) drivers.register(d);
+    } else {
+      // Expose only direct-declarable tools (`exposure !== 'codemode'`) to provider tool schemas while keeping
+      // ALL tools (including `exposure === 'codemode'`) invokable inside QuickJS `codemode`.
+      const directToolsRegistry = new Proxy(tools, {
+        get(target, prop, receiver) {
+          if (prop === 'list') {
+            return () => target.listDirectTools();
+          }
+          const value: unknown = Reflect.get(target, prop, receiver);
+          return typeof value === 'function'
+            ? (...args: unknown[]) => Reflect.apply(value as (...fnArgs: unknown[]) => unknown, target, args)
+            : value;
+        },
+      });
+      const cacheEnabled = sink.getSetting<boolean>('promptCache.enabled', true) !== false;
+      const extendedTtlRaw = sink.getSetting<unknown>('promptCache.extendedTtl', null);
+      const extended1hFlag = sink.getSetting<boolean>('promptCache.extended1hTtl', false) === true;
+      const stableTtl: '5m' | '1h' = extendedTtlRaw === '1h' || extended1hFlag ? '1h' : '5m';
+      nativeDriver = new NativeAgentDriver({
+        tools: directToolsRegistry,
+        exposure,
+        taintLedger: policy.taintLedger,
+        judgmentPort: () => live.currentJudgmentPort,
+        resolveEndpoint: (model) => pluginHost.resolveProviderEndpoint(model),
+        secretResolver: (k) => secrets.resolveRef(k),
+        secretResolverAsync: (k) => secrets.resolveRefAsync(k),
+        secretWriter: (k, v) => secrets.set(k, v, 'daemon-needed'),
+        secretValuesProvider,
+        requireOsContainment: () => policy.requiresOsContainment(),
+        customProvidersPath: join(dataDir, 'providers.json'),
+        compactionSnapshotDir: dbPath !== ':memory:' ? join(dataDir, 'compaction-snapshots') : undefined,
+        contextWindowOverridesPath: dbPath !== ':memory:' ? join(dataDir, 'context-window-overrides.json') : undefined,
+        modelCatalogCacheDir: dbPath !== ':memory:' ? join(dataDir, 'cache') : undefined,
+        cacheConfig: { enabled: cacheEnabled, stableTtl },
+        promptCacheWarming: livePromptCacheWarming,
+        ...(promptCacheWarmingBudgetAlertUsd !== undefined ? { promptCacheWarmingBudgetAlertUsd } : {}),
+        tierModels: effectiveTierModelsProxy,
+        preferDistillerCompaction: true,
+        fallbackModels: () => {
+          const override = turnVirtualModelOverridesStorage.getStore()?.fallbackModels;
+          if (override !== undefined) return override;
+          const raw = sink.getSetting<unknown>('model.fallbackChain', []);
+          return Array.isArray(raw) ? raw.filter((m): m is string => typeof m === 'string' && m.trim().length > 0) : [];
+        },
+        onPreCompact: async (hctx) => {
+          const cwd = resolveSessionCwd(hctx.sessionId);
+          if (live.hooksEngine) {
+            const res = await live.hooksEngine.dispatchAsync('pre-compact', hctx.strategy, {
+              cwd,
+              sessionId: hctx.sessionId,
+              summary: `Compacting ${hctx.messageCount} messages (${hctx.trigger})`,
+              input: { strategy: hctx.strategy, trigger: hctx.trigger, messageCount: hctx.messageCount },
+              eventPath: `pre:compact:${hctx.strategy}`,
+            });
+            if (!res.allowed) {
+              return { allow: false, ...(res.reason ? { reason: res.reason } : {}) };
+            }
+          }
+          const pluginRes = await pluginHost.runHooks('pre-compact', {
+            target: hctx.strategy,
+            cwd,
+            sessionId: hctx.sessionId,
+            strategy: hctx.strategy,
+            trigger: hctx.trigger,
+            messageCount: hctx.messageCount,
+          });
+          return { allow: pluginRes.allowed, ...(pluginRes.reason ? { reason: pluginRes.reason } : {}) };
+        },
+        onPostCompact: async (hctx) => {
+          // Clear stale daemon pendingContextEdits after auto-compaction so old edits never replay onto compacted history
+          pendingContextEdits.delete(hctx.sessionId);
+          const cwd = resolveSessionCwd(hctx.sessionId);
+          if (live.hooksEngine) {
+            await live.hooksEngine.dispatchAsync('post-compact', hctx.strategy, {
+              cwd,
+              sessionId: hctx.sessionId,
+              summary: `Compacted ${hctx.messagesBefore} -> ${hctx.messagesAfter} messages (${hctx.trigger})`,
+              input: {
+                strategy: hctx.strategy,
+                trigger: hctx.trigger,
+                messagesBefore: hctx.messagesBefore,
+                messagesAfter: hctx.messagesAfter,
+                ...(hctx.snapshotId ? { snapshotId: hctx.snapshotId } : {}),
+              },
+              eventPath: `post:compact:${hctx.strategy}`,
+            }).catch(() => {});
+          }
+          await pluginHost.runHooks('post-compact', {
+            target: hctx.strategy,
+            cwd,
+            sessionId: hctx.sessionId,
             strategy: hctx.strategy,
             trigger: hctx.trigger,
             messagesBefore: hctx.messagesBefore,
             messagesAfter: hctx.messagesAfter,
             ...(hctx.snapshotId ? { snapshotId: hctx.snapshotId } : {}),
-          },
-          eventPath: `post:compact:${hctx.strategy}`,
-        }).catch(() => {});
-      },
-    });
-    nativeDriverCleanupRef = nativeDriver;
-    claudeDriver = new ClaudeCodeAgentDriver({
-      stateDir: dataDir,
-      onAuthChanged: (profileId) => harnessProviderService.invalidate('claude-code', profileId),
-    });
-    claudeDriverCleanupRef = claudeDriver;
-    drivers.register(nativeDriver);
-    drivers.register(claudeDriver);
-    drivers.register(new CodexAgentDriver());
-    drivers.register(new OpenCodeAgentDriver());
-    drivers.register(new MuseAgentDriver());
-    drivers.register(new AcpAgentDriver());
-    drivers.register(new AntigravityAgentDriver({ baseHome: dataDir }));
-  }
-
-  // Probe driver availability cleanly (never spawns live Antigravity!)
-  sink.setDriverStatuses(await drivers.probeAll());
-
-  const fleet = new FleetCoordinator(sink, (node) => {
-    if (node.sessionId) engine.cancelTurn(node.sessionId);
-  });
-  const pty = new PtyManager((ev) => { sink.commit([{ event: ev }]); }, secretValuesProvider);
-  const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); });
-  const github = new GitHubForgeService({ secretResolver: (k) => secrets.resolveRef(k) });
-
-  // Track active driver sessions (including exposure/cwd/reasoning/systemPrompt/permissionMode/isNonOwner/mcpGeneration snapshot so changes refresh or evict cleanly), delegation depth, and child sessions
-  const activeDriverSessions = new Map<string, {
-    session: DriverSession;
-    model?: string | undefined;
-    cwd: string;
-    reasoningEffort?: ReasoningEffort | undefined;
-    systemPrompt?: string | undefined;
-    exposed: boolean;
-    permissionMode: PermissionMode;
-    isNonOwner: boolean;
-    mcpGeneration: number;
-  }>();
-  const evictExternalDriverSessionsForMcpChange = async (): Promise<void> => {
-    mcpConfigGeneration += 1;
-    const toStop: DriverSession[] = [];
-    for (const [sid, active] of [...activeDriverSessions.entries()]) {
-      if (active.session.driverId !== 'native') {
-        if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
-        toStop.push(active.session);
-      }
-    }
-    for (const sess of toStop) {
-      await sess.stop().catch(() => {});
-    }
-  };
-  const delegatedChildSessions = new Set<string>();
-  const delegationDepth = new Map<string, number>();
-  const triggerOriginSessions = new Set<string>();
-  const MAX_DELEGATE_DEPTH = 3;
-  const MAX_CONCURRENT_SUBAGENTS = 8;
-  sink.db.exec(`
-    CREATE TABLE IF NOT EXISTS daemon_peer_sessions (
-      session_id TEXT PRIMARY KEY,
-      marked_at INTEGER NOT NULL
-    );
-  `);
-  const peerExposedSessions = new Set<string>(
-    sink.db.query<{ session_id: string }, []>('SELECT session_id FROM daemon_peer_sessions').all().map((r) => r.session_id),
-  );
-  const markPeerExposed = (sessionId: string): void => {
-    if (peerExposedSessions.has(sessionId)) return;
-    peerExposedSessions.add(sessionId);
-    if (!daemonStopped && !sink.isClosed()) {
-      try {
-        sink.db.query('INSERT OR IGNORE INTO daemon_peer_sessions (session_id, marked_at) VALUES (?, ?)').run(sessionId, Date.now());
-      } catch { /* ignore if sink closed */ }
-    }
-  };
-  const clearPeerExposed = (sessionId: string): void => {
-    peerExposedSessions.delete(sessionId);
-    if (!daemonStopped && !sink.isClosed()) {
-      try {
-        sink.db.query('DELETE FROM daemon_peer_sessions WHERE session_id = ?').run(sessionId);
-      } catch { /* ignore if sink closed */ }
-    }
-  };
-  const isPeerExposed = (sid: string): boolean =>
-    peerExposedSessions.has(sid)
-    || exposure.get(sid).some((e) => e.surface === 'peer')
-    || exposure.isIncomplete(sid);
-
-  const narrowSessionCeiling = (
-    sessionId: string,
-    sourceSessionId?: string,
-    extraOverrides?: {
-      readonly permissionMode?: PermissionMode | undefined;
-      readonly autonomyLevel?: AutonomyLevel | undefined;
-      readonly turnInputParty?: { readonly party: 'owner' | 'other'; readonly who?: string | undefined } | undefined;
-      readonly reasoningEffort?: ReasoningEffort | undefined;
-      readonly systemPrompt?: string | undefined;
-    },
-  ): void => {
-    if (!sink.getSession(sessionId)) return;
-    const caller = requestPrincipalStorage.getStore();
-    const peerCeiling = caller?.kind === 'device' ? caller.peerCeiling : undefined;
-    if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
-      markPeerExposed(sessionId);
-      exposure.record(sessionId, 'peer', caller.deviceId);
-    }
-    if (sourceSessionId && isPeerExposed(sourceSessionId)) {
-      markPeerExposed(sessionId);
-    }
-    const existing = engine.getSessionOverrides(sessionId);
-    const sourceOverride = sourceSessionId ? engine.getSessionOverrides(sourceSessionId) : undefined;
-    const hostMode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
-    const hasCeiling = Boolean(
-      peerCeiling || existing?.permissionMode || sourceOverride?.permissionMode || extraOverrides?.permissionMode,
-    );
-    let narrowedPermission: PermissionMode | undefined;
-    if (hasCeiling) {
-      narrowedPermission = hostMode;
-      if (existing?.permissionMode) narrowedPermission = intersectModeCeiling(narrowedPermission, existing.permissionMode);
-      if (sourceOverride?.permissionMode) narrowedPermission = intersectModeCeiling(narrowedPermission, sourceOverride.permissionMode);
-      if (peerCeiling) narrowedPermission = intersectModeCeiling(narrowedPermission, peerCeiling);
-      if (extraOverrides?.permissionMode) narrowedPermission = intersectModeCeiling(narrowedPermission, extraOverrides.permissionMode);
-    }
-    const autonomyCandidates = [
-      existing?.autonomyLevel,
-      sourceOverride?.autonomyLevel,
-      extraOverrides?.autonomyLevel,
-    ].filter((lvl): lvl is AutonomyLevel => lvl !== undefined);
-    if (hasCeiling || autonomyCandidates.length > 0) {
-      autonomyCandidates.push(sink.getAutonomyLevel());
-    }
-    if (peerCeiling) {
-      autonomyCandidates.push(permissionModeToAutonomyLevel(peerCeiling));
-    }
-    let narrowedAutonomy: AutonomyLevel | undefined;
-    if (autonomyCandidates.length > 0) {
-      narrowedAutonomy = autonomyCandidates.reduce((tightest, cur) =>
-        getAutonomyLevelSpec(cur).index < getAutonomyLevelSpec(tightest).index ? cur : tightest,
-      );
-      if (
-        narrowedPermission !== undefined
-        && autonomyLevelToPermissionMode(narrowedAutonomy) !== narrowedPermission
-      ) {
-        const modeAutonomy = permissionModeToAutonomyLevel(narrowedPermission);
-        if (getAutonomyLevelSpec(modeAutonomy).index < getAutonomyLevelSpec(narrowedAutonomy).index) {
-          narrowedAutonomy = modeAutonomy;
-        }
-      }
-    }
-    const mergedParty =
-      existing?.turnInputParty?.party === 'other'
-        ? existing.turnInputParty
-        : sourceOverride?.turnInputParty?.party === 'other'
-          ? sourceOverride.turnInputParty
-          : extraOverrides?.turnInputParty ?? existing?.turnInputParty ?? sourceOverride?.turnInputParty;
-    const mergedReasoning = extraOverrides?.reasoningEffort ?? existing?.reasoningEffort ?? sourceOverride?.reasoningEffort;
-    const mergedPrompt = extraOverrides?.systemPrompt ?? existing?.systemPrompt ?? sourceOverride?.systemPrompt;
-    if (
-      narrowedPermission !== undefined
-      || narrowedAutonomy !== undefined
-      || mergedParty !== undefined
-      || mergedReasoning !== undefined
-      || mergedPrompt !== undefined
-    ) {
-      engine.setSessionOverrides(sessionId, {
-        ...(narrowedPermission !== undefined ? { permissionMode: narrowedPermission } : {}),
-        ...(narrowedAutonomy !== undefined ? { autonomyLevel: narrowedAutonomy } : {}),
-        ...(mergedParty !== undefined ? { turnInputParty: mergedParty } : {}),
-        ...(mergedReasoning !== undefined ? { reasoningEffort: mergedReasoning } : {}),
-        ...(mergedPrompt !== undefined ? { systemPrompt: mergedPrompt } : {}),
+          }).catch(() => {});
+        },
       });
-    }
-  };
-
-  // Unified subagent delegation helper shared by the `delegate` tool and `delegate.spawn` RPC
-  const spawnDelegatedSession = (req: {
-    readonly projectId?: string | undefined;
-    readonly parentSessionId?: string | undefined;
-    readonly title: string;
-    readonly prompt: string;
-    readonly driverId?: string | undefined;
-    readonly model?: string | undefined;
-  }): { readonly sessionId: string; readonly turnId?: string | undefined; readonly status: string; readonly summary: string } => {
-    const parentDepth = req.parentSessionId ? (delegationDepth.get(req.parentSessionId) ?? 0) : 0;
-    if (parentDepth >= MAX_DELEGATE_DEPTH) {
-      throw new Error(`Delegation depth limit (${MAX_DELEGATE_DEPTH}) reached; cannot spawn nested subagent`);
-    }
-    if (delegatedChildSessions.size >= MAX_CONCURRENT_SUBAGENTS) {
-      throw new Error(`Maximum concurrent subagents (${MAX_CONCURRENT_SUBAGENTS}) reached; wait for an active subagent to finish`);
-    }
-    const parent = req.parentSessionId ? sink.getSession(req.parentSessionId) : undefined;
-    const projectId = req.projectId ?? parent?.projectId ?? sink.listProjects()[0]?.id;
-    if (!projectId) throw new Error('No project available for subagent delegation');
-    const project = sink.listProjects().find((pr) => pr.id === projectId);
-    if (!project) {
-      throw new Error(`Project not found: ${projectId}`);
-    }
-    const parsedDriver = req.driverId ? DriverIdSchema.safeParse(req.driverId) : undefined;
-    if (parsedDriver && !parsedDriver.success) {
-      throw new Error(`Invalid driverId for delegate: "${req.driverId}"`);
-    }
-    if (parsedDriver?.data === 'antigravity') {
-      throw new Error('Antigravity driver is paused for live execution pending ToS/AUP clarification');
-    }
-    const child = engine.createSession({
-      projectId,
-      ...(req.parentSessionId ? { parentSessionId: req.parentSessionId } : {}),
-      title: req.title,
-      ...(parsedDriver?.data ? { driverId: parsedDriver.data } : {}),
-      ...(req.model ? { model: req.model } : {}),
-    });
-    if (req.parentSessionId) {
-      exposure.inherit(req.parentSessionId, child.id);
-      policy.taintLedger.inherit(req.parentSessionId, child.id);
-      if (isPeerExposed(req.parentSessionId)) {
-        markPeerExposed(child.id);
-      }
-      if (triggerOriginSessions.has(req.parentSessionId)) {
-        triggerOriginSessions.add(child.id);
-      }
-    }
-    narrowSessionCeiling(child.id, req.parentSessionId);
-    delegatedChildSessions.add(child.id);
-    delegationDepth.set(child.id, parentDepth + 1);
-    fleet.upsertNode({
-      id: `sub_${child.id}`,
-      ...(req.parentSessionId ? { parentId: `session:${req.parentSessionId}` } : {}),
-      sessionId: child.id,
-      kind: 'subagent',
-      driverId: child.driverId,
-      label: req.title,
-      status: 'running',
-      isBackgroundService: false,
-    });
-    const sent = engine.sendMessage(child.id, req.prompt, { explicitOwnerTurn: false });
-    return { sessionId: child.id, turnId: sent.turnId, status: 'running', summary: req.title };
-  };
-
-  // Register built-in core tools with live secretResolver + bounded `delegate` & `delegate_wait` subagent tools
-  tools.registerAll(createBuiltinCoreTools({
-    secretResolver: (k) => secrets.resolveRef(k),
-    onDelegate: async (req) => spawnDelegatedSession(req),
-    onDelegateWait: async (req) => {
-      if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-        return { sessionId: req.childSessionId, status: 'cancelled', content: '' };
-      }
-      const child = sink.getSession(req.childSessionId);
-      if (!child) throw new Error(`Unknown child session: ${req.childSessionId}`);
-      // Security invariant: only allow waiting on sessions descended from the calling parent session
-      let isDescendant = false;
-      let cursor: typeof child | undefined = child;
-      for (let depth = 0; depth < 16 && cursor?.parentSessionId; depth += 1) {
-        if (cursor.parentSessionId === req.parentSessionId) {
-          isDescendant = true;
-          break;
-        }
-        cursor = sink.getSession(cursor.parentSessionId);
-      }
-      if (!isDescendant) {
-        throw new Error(`Session "${req.childSessionId}" is not a delegated child of "${req.parentSessionId}"`);
-      }
-      const capDelegateOutput = (raw: string): string => {
-        if (raw.length <= 32 * 1024) return raw;
-        const head = raw.slice(0, 18 * 1024);
-        const tail = raw.slice(raw.length - 12 * 1024);
-        return `${head}\n\n... [${raw.length - 30 * 1024} chars omitted] ...\n\n${tail}`;
-      };
-      const readLastAssistant = (): { readonly content: string; readonly status: 'completed' | 'failed' | 'cancelled' } => {
-        if (daemonStopped || sink.isClosed()) {
-          return { content: '', status: 'cancelled' };
-        }
-        try {
-          exposure.inherit(child.id, req.parentSessionId);
-          policy.taintLedger.inherit(child.id, req.parentSessionId);
-          if (isPeerExposed(child.id)) {
-            markPeerExposed(req.parentSessionId);
-          }
-          const msgs = sink.listMessages(req.childSessionId);
-          const last = msgs.findLast((m) => m.role === 'assistant');
-          const status: 'completed' | 'failed' | 'cancelled' =
-            last?.deliveryState === 'failed'
-              ? 'failed'
-              : last?.deliveryState === 'cancelled'
-                ? 'cancelled'
-                : 'completed';
-          return { content: capDelegateOutput(last?.content ?? ''), status };
-        } catch {
-          return { content: '', status: 'cancelled' };
-        }
-      };
-      if (child.status === 'idle' && !child.activeTurnId) {
-        const last = readLastAssistant();
-        return { sessionId: child.id, status: last.status, content: last.content };
-      }
-      if (req.signal?.aborted || daemonShutdownAbort.signal.aborted || daemonStopped) {
-        return { sessionId: child.id, status: 'cancelled', content: readLastAssistant().content };
-      }
-      const timeoutMs = Math.max(1_000, Math.min(600_000, req.timeoutMs ?? 120_000));
-      return new Promise((resolveWait) => {
-        let settled = false;
-        const finish = (res: { sessionId: string; status: string; content: string }): void => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          unsub();
-          req.signal?.removeEventListener('abort', onAbort);
-          daemonShutdownAbort.signal.removeEventListener('abort', onAbort);
-          if (!daemonStopped && !sink.isClosed()) {
-            try {
-              exposure.inherit(child.id, req.parentSessionId);
-              policy.taintLedger.inherit(child.id, req.parentSessionId);
-              if (isPeerExposed(child.id)) {
-                markPeerExposed(req.parentSessionId);
-              }
-            } catch { /* ignore if sink closed during shutdown */ }
-          }
-          resolveWait({ ...res, content: capDelegateOutput(res.content) });
-        };
-        const onAbort = (): void => {
-          finish({ sessionId: child.id, status: 'cancelled', content: readLastAssistant().content });
-        };
-        const timer = setTimeout(() => {
-          finish({ sessionId: child.id, status: 'timeout', content: readLastAssistant().content });
-        }, timeoutMs);
-        (timer as unknown as { unref?: () => void }).unref?.();
-        const unsub = sink.subscribe((env) => {
-          if (env.sessionId !== child.id && !(env.event.type === 'session.deleted' && env.event.sessionId === child.id)) return;
-          if (env.event.type === 'turn.completed') {
-            finish({ sessionId: child.id, status: 'completed', content: env.event.content });
-          } else if (env.event.type === 'turn.failed') {
-            finish({ sessionId: child.id, status: 'failed', content: env.event.error });
-          } else if (env.event.type === 'turn.cancelled') {
-            finish({ sessionId: child.id, status: 'cancelled', content: env.event.partialContent });
-          } else if (env.event.type === 'session.deleted') {
-            finish({ sessionId: child.id, status: 'cancelled', content: 'Delegated session deleted' });
-          }
-        });
-        req.signal?.addEventListener('abort', onAbort, { once: true });
-        daemonShutdownAbort.signal.addEventListener('abort', onAbort, { once: true });
-        if (req.signal?.aborted || daemonShutdownAbort.signal.aborted || daemonStopped) {
-          onAbort();
-        }
+      nativeDriverCleanupRef = nativeDriver;
+      const requireOsContainmentFn = () => policy.requiresOsContainment();
+      claudeDriver = new ClaudeCodeAgentDriver({
+        stateDir: dataDir,
+        requireOsContainment: requireOsContainmentFn,
+        onAuthChanged: (profileId) => harnessProviderService.invalidate('claude-code', profileId),
       });
-    },
-  }));
-
-  // Workspace-isolated lazy semantic code index stores + debounced incremental reindex schedulers
-  const codeIndexStores = new Map<string, CodeIndexStore>();
-  const codeIndexSchedulers = new Map<string, CodeIndexReindexScheduler>();
-  const getCodeIndexForWorkspace = (workspaceRoot: string): CodeIndexStore => {
-    const key = resolve(workspaceRoot);
-    let store = codeIndexStores.get(key);
-    if (!store) {
-      const slug = createHash('sha256').update(key).digest('hex').slice(0, 16);
-      const indexDbPath = dbPath === ':memory:' ? ':memory:' : join(dataDir, 'code-indexes', `${slug}.sqlite`);
-      store = new CodeIndexStore({ workspaceRoot: key, dbPath: indexDbPath });
-      codeIndexStores.set(key, store);
-      codeIndexSchedulers.set(key, new CodeIndexReindexScheduler(store));
-    }
-    return store;
-  };
-  tools.registerAll(createCodebaseTools(getCodeIndexForWorkspace));
-
-  // QuickJS-WASM codemode tools routed through full `engine.gateToolAction` (hooks, turnInputParty, goodvibesHomes, PolicyGate)
-  // with local secret redaction BEFORE sub-tool outputs enter the QuickJS guest VM.
-  tools.registerAll(
-    createCodemodeTools({
-      registry: tools,
-      invokeTool: async (toolName, args, ctx) => {
-        const tool = tools.get(toolName);
-        if (!tool) throw new Error(`Unknown tool "${toolName}"`);
-        const repaired = await tools.prepareArguments(toolName, args, { judgmentPort: ctx.judgmentPort });
-        const parsed = tool.inputSchema.parse(repaired.args);
-        const desc = tool.describeActivity(parsed);
-        const sess = sink.getSession(ctx.sessionId);
-        const gate = await engine.gateToolAction({
-          sessionId: ctx.sessionId,
-          turnId: sess?.activeTurnId ?? 'codemode',
-          callId: `cm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
-          workspaceRoot: ctx.workspaceRoot,
-          toolName: tool.name,
-          riskClass: tool.riskClass,
-          summary: desc.label,
-          ...(desc.command !== undefined ? { command: desc.command } : {}),
-          ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
-          rawInput: parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined,
-          goodvibesHomes: [dataDir],
-          autonomous: triggerOriginSessions.has(ctx.sessionId) || delegatedChildSessions.has(ctx.sessionId),
-          signal: ctx.signal,
-        });
-        if (!gate.allowed) {
-          throw new Error(`Codemode sub-tool "${tool.name}" blocked by policy: ${gate.reason}`);
-        }
-        const effectiveArgs = gate.updatedInput
-          ? tool.inputSchema.parse(gate.updatedInput)
-          : parsed;
-        const subToolStartedAt = Date.now();
-        const out = await tool.execute(effectiveArgs, ctx);
-        const toolEndMs = Date.now();
-        if (out.ok && (tool.name === 'write' || tool.name === 'edit' || tool.name === 'multi_edit' || tool.name === 'undo_edit')) {
-          const reindexInput = tool.name === 'undo_edit' && out.summary ? { path: out.summary } : effectiveArgs;
-          codeIndexSchedulers.get(resolve(ctx.workspaceRoot))?.notifyToolWrite(reindexInput);
-          const argPath = effectiveArgs && typeof effectiveArgs === 'object' && !Array.isArray(effectiveArgs)
-            && typeof (effectiveArgs as Record<string, unknown>)['path'] === 'string'
-            ? (effectiveArgs as Record<string, unknown>)['path'] as string
-            : undefined;
-          const writtenRel = tool.name === 'undo_edit' ? (out.summary ?? argPath) : (argPath ?? out.summary);
-          if (writtenRel) watchersRegistry?.noteOwnWrite(resolve(ctx.workspaceRoot, writtenRel));
-        }
-        const extraSecrets = ctx.secretValuesProvider?.();
-        const postRes = await hooksEngine?.dispatchAsync('post-tool', tool.name, {
-          cwd: ctx.workspaceRoot,
-          sessionId: ctx.sessionId,
-          summary: out.summary ?? desc.detail ?? desc.label,
-          effectClass: tool.riskClass,
-          eventPath: `post:tool:${tool.name}`,
-        }).catch(() => undefined);
-        if (observeService) {
-          observeService.recordSpan({
-            name: `tool.${tool.name}`,
-            kind: 'tool',
-            startTimeMs: subToolStartedAt,
-            endTimeMs: toolEndMs,
-            status: out.ok ? 'ok' : 'error',
-            attributes: {
-              'session.id': ctx.sessionId,
-              'tool.name': tool.name,
-              'duration.ms': Math.max(0, toolEndMs - subToolStartedAt),
-            },
+      claudeDriverCleanupRef = claudeDriver;
+      // Dynamically compute `acpRunnerCeiling` per session using the session's actual `cwd`, live clamped permission mode,
+      // untrusted-party ceiling, and fail-closed OS containment posture.
+      const baseAcpDriver = new AcpAgentDriver({ sandboxPolicy: 'contain' });
+      const dynamicAcpDriver: AgentDriver = {
+        id: baseAcpDriver.id,
+        displayName: baseAcpDriver.displayName,
+        capabilities: baseAcpDriver.capabilities,
+        probeStatus: () => baseAcpDriver.probeStatus(),
+        startSession: (sessionOpts) => {
+          const effMode = policy.clampPermissionMode(
+            sessionOpts.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+          );
+          const isUntrustedParty =
+            sessionOpts.turnInputParty?.party === 'other'
+            || isPeerExposedRef(sessionOpts.sessionId);
+          const effectiveTurnInputParty =
+            sessionOpts.turnInputParty?.party === 'other'
+              ? sessionOpts.turnInputParty
+              : isUntrustedParty
+                ? { party: 'other' as const, who: 'peer' }
+                : sessionOpts.turnInputParty;
+          const dynamicCeiling: AcpRunnerCeilingTask = {
+            tools: effMode === 'plan' || managedPolicy?.limits?.maxPermissionMode === 'plan' || isUntrustedParty
+              ? ['read', 'find']
+              : ['read', 'find', 'edit', 'write', 'exec', 'fetch'],
+            workingDirectory: sessionOpts.cwd,
+          };
+          const sessionAcpDriver = new AcpAgentDriver({
+            runnerCeiling: dynamicCeiling,
+            sandboxPolicy: 'contain',
+            requireOsContainment: () =>
+              policy.requiresOsContainment()
+              || exposure.isExposed(sessionOpts.sessionId)
+              || isUntrustedParty,
           });
+          return sessionAcpDriver.startSession({
+            ...sessionOpts,
+            permissionMode: effMode,
+            ...(effectiveTurnInputParty ? { turnInputParty: effectiveTurnInputParty } : {}),
+          });
+        },
+      };
+      drivers.register(nativeDriver);
+      drivers.register(claudeDriver);
+      drivers.register(new CodexAgentDriver({ requireOsContainment: requireOsContainmentFn }));
+      drivers.register(new OpenCodeAgentDriver({ requireOsContainment: requireOsContainmentFn }));
+      drivers.register(new MuseAgentDriver({ requireOsContainment: requireOsContainmentFn }));
+      drivers.register(dynamicAcpDriver);
+      drivers.register(new AntigravityAgentDriver({ baseHome: dataDir }));
+    }
+
+    const updatePromptCacheWarming = (): void => {
+      const next = readPromptCacheWarmingSettings();
+      const rawBudget = sink.getSetting<unknown>('promptCache.warming.budgetAlertUsd', null);
+      const budgetAlertUsd =
+        typeof rawBudget === 'number' && Number.isFinite(rawBudget) && rawBudget > 0
+          ? rawBudget
+          : undefined;
+      livePromptCacheWarming.enabled = next.enabled;
+      livePromptCacheWarming.maxIdleWindowMinutes = next.maxIdleWindowMinutes;
+      livePromptCacheWarming.intervalMinutes = next.intervalMinutes;
+      nativeDriver?.updatePromptCacheSettings({
+        enabled: next.enabled,
+        maxIdleWindowMinutes: next.maxIdleWindowMinutes,
+        intervalMinutes: next.intervalMinutes,
+        budgetAlertUsd,
+      });
+    };
+
+    const updateTierModels = (): void => {
+      const next = readTierModelsFromSettings();
+      delete liveTierModels.fast;
+      delete liveTierModels.standard;
+      delete liveTierModels.deep;
+      if (next.fast) liveTierModels.fast = next.fast;
+      if (next.standard) liveTierModels.standard = next.standard;
+      if (next.deep) liveTierModels.deep = next.deep;
+    };
+
+    // Probe driver availability cleanly (never spawns live Antigravity!)
+    sink.setDriverStatuses(await drivers.probeAll());
+
+    const fleet = new FleetCoordinator(sink, {
+      redactText: (t) => redactLocalText(t, secretValuesProvider()),
+      onStopNode: (node) => {
+        if (node.sessionId) {
+          pausedFleetSessions.delete(node.sessionId);
+          releaseDelegatedChild(node.sessionId);
+          engine.cancelTurn(node.sessionId);
         }
-        if (!out.ok) {
-          throw new Error(redactLocalText(out.error || out.output || `Tool "${tool.name}" failed`, extraSecrets));
+      },
+      onInterruptNode: (node) => {
+        if (node.sessionId) {
+          pausedFleetSessions.delete(node.sessionId);
+          releaseDelegatedChild(node.sessionId);
+          engine.cancelTurn(node.sessionId);
         }
-        if (tool.name === 'exec' && ciWatchService) {
-          const effObj = effectiveArgs && typeof effectiveArgs === 'object' && !Array.isArray(effectiveArgs)
-            ? (effectiveArgs as Record<string, unknown>)
-            : undefined;
-          const rawCmd = typeof effObj?.['command'] === 'string' ? effObj['command'] : desc.command;
-          const rawCwd = typeof effObj?.['cwd'] === 'string' && effObj['cwd'].trim() ? effObj['cwd'].trim() : undefined;
-          if (rawCmd) {
-            void ciWatchService.autoMintFromCommand(rawCmd, rawCwd ? resolve(ctx.workspaceRoot, rawCwd) : ctx.workspaceRoot).catch(() => {});
+      },
+      onKillNode: (node) => {
+        if (node.sessionId) {
+          pausedFleetSessions.delete(node.sessionId);
+          releaseDelegatedChild(node.sessionId);
+          engine.cancelTurn(node.sessionId);
+          const ds = activeDriverSessions.get(node.sessionId);
+          if (ds) {
+            activeDriverSessions.delete(node.sessionId);
+            void ds.session.stop().catch(() => {});
           }
         }
-        const safeOut = redactLocalText(out.output, extraSecrets);
-        const contextParts: string[] = [];
-        if (gate.additionalContext) contextParts.push(redactLocalText(gate.additionalContext, extraSecrets));
-        if (postRes?.additionalContext && postRes.additionalContext.length > 0) {
-          contextParts.push(redactLocalText(postRes.additionalContext.join('\n'), extraSecrets));
-        }
-        return contextParts.length > 0
-          ? `${safeOut}\n\n[Hook context]\n${contextParts.join('\n')}`
-          : safeOut;
       },
-    }),
-  );
-
-  // Register always-on daemon heartbeat as a background service (hidden in Fleet by default!)
-  fleet.upsertNode({
-    id: 'svc_daemon_heartbeat',
-    label: 'Daemon heartbeat',
-    kind: 'background-service',
-    driverId: 'native',
-    status: 'idle',
-    isBackgroundService: true,
-  });
-
-  const buildSystemPromptForSession = (cwd: string, sessionId?: string): string => {
-    const parts: string[] = [
-      [
-        `You are GoodVibes, an autonomous coding and operations assistant running on ${process.platform}/${process.arch}.`,
-        `Workspace root: ${cwd}`,
-        'Tool guidance: inspect files with `read` (use startLine/endLine for large files) or `grep`/`glob` before editing; prefer targeted `edit`/`multi_edit` over full rewrites; verify changes with `exec` tests/builds; use `delegate` + `delegate_wait` for parallel sub-tasks.',
-      ].join('\n'),
-    ];
-    const isNonOwner = Boolean(
-      sessionId && (engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other' || isPeerExposed(sessionId)),
-    );
-    const isExposed = Boolean(sessionId && (exposure.isExposed(sessionId) || isNonOwner));
-    if (ownerProfileStore && !isNonOwner) {
-      const disclosure = isExposed ? 'closed' : 'open';
-      // Never bulk-inject closed-tier identity/contact PII (displayName, email, phone) into turn system prompts.
-      const ownerBlock = ownerProfileStore.buildOwnerContextBlock({
-        disclosure,
-        includeIdentity: false,
-        includeClosedNotes: false,
-      });
-      if (ownerBlock.trim()) {
-        parts.push(ownerBlock.trim());
-      }
-    }
-    if (!isExposed) {
-      const profileMd = sink.getSetting<string | null>('owner.profileMarkdown', null);
-      if (profileMd && profileMd.trim()) {
-        parts.push(profileMd.trim().slice(0, 2000));
-      }
-    }
-    return parts.join('\n\n');
-  };
-
-  /**
-   * Run provenance-tagged, token-budgeted recall on EVERY turn (1..N) so follow-up turns
-   * receive fresh query-relevant memories/knowledge, track usage per session, and record taint.
-   */
-  const buildTurnRecallBlock = async (turnCtx: {
-    readonly sessionId: string;
-    readonly turnId: string;
-    readonly projectId?: string | undefined;
-    readonly queryHint: string;
-  }): Promise<string> => {
-    if (turnCtx.queryHint.trim().length < 3 || (!memoryHandle && !knowledgeStore)) return '';
-    try {
-      const isNonOwner = engine.getSessionOverrides(turnCtx.sessionId)?.turnInputParty?.party === 'other';
-      const injected = await buildTurnKnowledgeInjection({
-        sessionId: turnCtx.sessionId,
-        turnId: turnCtx.turnId,
-        query: turnCtx.queryHint,
-        projectId: turnCtx.projectId,
-        ownerPrivateAllowed: !isNonOwner && !isPeerExposed(turnCtx.sessionId),
-        searchMemories: memoryHandle
-          ? async (q, opts) => {
-              const hits = await memoryHandle!.store.hybridSearch(q, {
-                scope: opts.scope,
-                scopeId: opts.scopeId,
-                limit: opts.limit,
-              });
-              return hits.map((h) => ({ record: h.record, score: h.score }));
+      onPauseNode: (node) => {
+        if (node.sessionId) {
+          pausedFleetSessions.add(node.sessionId);
+          engine.cancelTurn(node.sessionId);
+        }
+      },
+      onResumeNode: (node) => {
+        if (!node.sessionId) return false;
+        const sid = node.sessionId;
+        pausedFleetSessions.delete(sid);
+        const drained = engine.drainSessionQueue(sid);
+        const refreshedSess = sink.getSession(sid);
+        const hasQueued = sink.listQueued(sid).length > 0;
+        const isStillRunningTurn = Boolean(refreshedSess && refreshedSess.status !== 'idle' && refreshedSess.activeTurnId);
+        // Ephemeral `turn_*` nodes belong to a single cancelled turn; even if a queued turn drains
+        // (creating a brand-new `turn_<next>` node), this `turn_*` node must settle cleanly to `'done'`.
+        if (node.id.startsWith('turn_')) {
+          return false;
+        }
+        if (drained) {
+          return true;
+        }
+        // Rapid pause->resume while Turn 1 is still settling its abort and queued work is waiting to drain:
+        if (isStillRunningTurn && hasQueued) {
+          return true;
+        }
+        // No queued work resumed and no pending drain: release any delegated subagent slot and return `false`
+        // so `FleetCoordinator.resumeNode` settles the node cleanly to `'idle'` (session) or `'done'` (subagent).
+        if (delegatedChildSessions.has(sid) && !isStillRunningTurn) {
+          releaseDelegatedChild(sid);
+        }
+        return false;
+      },
+      onSteerNode: async (node, message) => {
+        if (!node.sessionId) {
+          throw new Error(`Fleet node "${node.id}" is not bound to a conversational session`);
+        }
+        const targetSessionId = node.sessionId;
+        return withKeyedLock(sessionMutationLocks, targetSessionId, async () => {
+          if (live.daemonStopped || sink.isClosed()) return false;
+          const sess = sink.getSession(targetSessionId);
+          if (!sess) {
+            throw new Error(`Session not found: ${targetSessionId}`);
+          }
+          if (sess.status === 'closed') {
+            throw new Error(`Session "${targetSessionId}" is closed`);
+          }
+          assertSessionTurnDriverAllowedRef?.(sess);
+          const safeMessage = redactLocalText(message, secretValuesProvider());
+          if (pausedFleetSessions.has(targetSessionId)) {
+            // Priority-enqueue at position 0 (rather than tail) while paused
+            engine.steerMessage(targetSessionId, safeMessage);
+            return true;
+          }
+          const ds = activeDriverSessions.get(targetSessionId);
+          const sessionOv = engine.getSessionOverrides(targetSessionId);
+          const effectivePermMode = policy.clampPermissionMode(
+            sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+          );
+          const nowNonOwner = sessionOv?.turnInputParty?.party === 'other' || isPeerExposedRef(targetSessionId);
+          const nowExposed = exposure.isExposed(targetSessionId) || nowNonOwner;
+          const securityBoundaryDrifted = Boolean(
+            ds
+            && (
+              ds.permissionMode !== effectivePermMode
+              || (!ds.isNonOwner && nowNonOwner)
+              || (!ds.exposed && nowExposed)
+            ),
+          );
+          if (securityBoundaryDrifted && ds) {
+            activeDriverSessions.delete(targetSessionId);
+            void ds.session.stop().catch(() => {});
+            engine.steerMessage(targetSessionId, safeMessage);
+            return true;
+          }
+          if (sess.status === 'running' && ds?.session.steer) {
+            const driverId = sess.driverId;
+            const hookRes = await runPreTurnHooksForSteer({
+              sessionId: targetSessionId,
+              cwd: resolveSessionCwd(targetSessionId),
+              prompt: safeMessage,
+            });
+            if (!hookRes.allowed) {
+              throw new Error(hookRes.reason ?? 'Steer blocked by pre-turn hook');
             }
-          : undefined,
-        knowledgeStore,
-        judgmentPort: currentJudgmentPort,
-        history: turnInjectionHistory,
-      });
-      if (memoryHandle && injected.record.memoryIds.length > 0) {
-        memoryHandle.usageTracker.onComposed(turnCtx.turnId, injected.record.memoryIds, Date.now(), turnCtx.sessionId);
+            const hookedMessage = redactLocalText(hookRes.prompt, secretValuesProvider());
+            if (live.daemonStopped || sink.isClosed()) return false;
+            const liveSess = sink.getSession(targetSessionId);
+            if (!liveSess || liveSess.status === 'closed') return false;
+            if (pausedFleetSessions.has(targetSessionId)) {
+              engine.steerMessage(targetSessionId, safeMessage);
+              return true;
+            }
+            const postHookOv = engine.getSessionOverrides(targetSessionId);
+            const postHookPermMode = policy.clampPermissionMode(
+              postHookOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+            );
+            const postHookNonOwner = postHookOv?.turnInputParty?.party === 'other' || isPeerExposedRef(targetSessionId);
+            const postHookExposed = exposure.isExposed(targetSessionId) || postHookNonOwner;
+            const liveDs = activeDriverSessions.get(targetSessionId);
+            const postHookDrifted = Boolean(
+              liveDs
+              && (
+                liveDs.permissionMode !== postHookPermMode
+                || (!liveDs.isNonOwner && postHookNonOwner)
+                || (!liveDs.exposed && postHookExposed)
+              ),
+            );
+            if (postHookDrifted && liveDs) {
+              if (activeDriverSessions.get(targetSessionId) === liveDs) {
+                activeDriverSessions.delete(targetSessionId);
+              }
+              await liveDs.session.stop().catch(() => {});
+            } else if (liveSess.status === 'running' && liveDs?.session.steer) {
+              try {
+                await liveDs.session.steer(hookedMessage);
+                const freshSess = sink.isClosed() ? undefined : sink.getSession(targetSessionId);
+                if (live.daemonStopped || sink.isClosed() || !freshSess) return false;
+                const now = Date.now();
+                sink.commit([
+                  {
+                    event: {
+                      type: 'message.upserted',
+                      message: {
+                        id: randomUUID(),
+                        sessionId: targetSessionId,
+                        ...(freshSess.activeTurnId ? { turnId: freshSess.activeTurnId } : {}),
+                        role: 'user',
+                        content: hookedMessage,
+                        driverId: freshSess.driverId || driverId,
+                        deliveryState: 'sent',
+                        createdAt: now,
+                        updatedAt: now,
+                      },
+                    },
+                    sessionId: targetSessionId,
+                  },
+                ]);
+                return true;
+              } catch {
+                // In-place steer rejected (e.g. driver session closed concurrently): fall back to event-sourced steerMessage
+              }
+            }
+            if (!live.daemonStopped && !sink.isClosed() && sink.getSession(targetSessionId)) {
+              // Pass unhooked `safeMessage` on fallback because SessionEngine runs `onPreTurn` hooks
+              engine.steerMessage(targetSessionId, safeMessage);
+              return true;
+            }
+            return false;
+          }
+          // Interrupt running/waiting_approval turns at priority position 0, or start turn if idle
+          engine.steerMessage(targetSessionId, safeMessage);
+          return true;
+        });
+      },
+    });
+    fleetRef = fleet;
+    engine.setSessionTerminatedPredicate((sessionId) => {
+      const st = fleet.getProcessNode(`session:${sessionId}`)?.state;
+      return st === 'killed' || st === 'interrupted';
+    });
+    const syncObservedFleetProcesses = async (): Promise<void> => {
+      if (live.daemonStopped || sink.isClosed() || process.env['GOODVIBES_TEST_ISOLATED'] === '1') return;
+      if (process.platform !== 'linux') return;
+      try {
+        const lines: string[] = [];
+        for (const entry of readdirSync('/proc')) {
+          if (!/^\d+$/.test(entry)) continue;
+          const pid = Number.parseInt(entry, 10);
+          if (!Number.isFinite(pid) || pid <= 0 || pid === process.pid) continue;
+          try {
+            const raw = readFileSync(`/proc/${entry}/cmdline`, 'utf8');
+            const cmd = raw.replace(/\0+/g, ' ').trim();
+            if (cmd) lines.push(`${pid} ${cmd}`);
+          } catch {
+            // Process exited or unreadable
+          }
+        }
+        const observed = detectObservedExternalProcesses(
+          lines.join('\n'),
+          new Set([process.pid]),
+          (text) => redactLocalText(text, secretValuesProvider()),
+        );
+        fleet.syncObservedExternalProcesses(observed);
+      } catch {
+        // Best-effort process observation
       }
-      for (const origin of injected.record.untrustedOrigins) {
-        exposure.record(turnCtx.sessionId, 'mcp', origin);
-        // Pass full recalled text so UntrustedContentLedger tracks 40KB truncation & `incomplete` accurately
-        policy.taintLedger.recordRead(turnCtx.sessionId, 'mcp', origin, injected.promptBlock);
-      }
-      return injected.promptBlock;
-    } catch {
-      return '';
-    }
-  };
+    };
 
-  const collectDriverMcpSpecs = (): DriverMcpServerSpec[] => {
-    const out: DriverMcpServerSpec[] = [];
-    for (const [id, entry] of mcpClients.entries()) {
-      const c = entry.client.config;
-      const cleanEnv: Record<string, string> = {};
-      for (const [k, v] of Object.entries(c.env ?? {})) {
-        if (typeof v === 'string') cleanEnv[k] = v;
-      }
-      const cleanHeaders: Record<string, string> = {};
-      for (const [k, v] of Object.entries(c.headers ?? {})) {
-        if (typeof v === 'string') cleanHeaders[k] = v;
-      }
-      out.push({
-        id,
-        ...(c.command ? { command: c.command } : {}),
-        ...(c.url ? { url: c.url } : {}),
-        ...(Object.keys(cleanHeaders).length > 0 ? { headers: cleanHeaders } : {}),
-        ...(Object.keys(cleanEnv).length > 0 ? { env: cleanEnv } : {}),
-      });
-    }
-    return out;
-  };
+    const resolvePtyCallerContext = (): PtyAccessContext | undefined => {
+      const caller = requestPrincipalStorage.getStore();
+      if (!caller) return undefined;
+      const isAdmin =
+        caller.kind === 'owner'
+        || (caller.kind === 'device' && caller.peerCeiling === undefined && caller.scopes.includes('admin'));
+      return {
+        principalId: caller.kind === 'owner' ? 'owner' : `device:${caller.deviceId}`,
+        ...(caller.sessionId !== undefined ? { sessionId: caller.sessionId } : {}),
+        isAdmin,
+        ...(isAdmin ? {} : { allowedWorkspaceRoots: sink.listProjects().map((p) => p.path) }),
+      };
+    };
 
-  // Wire SessionEngine's TurnExecutor to the unified AgentDriver pipeline
-  engine.setTurnExecutor(async (ctx) => {
-    activeTurnCount += 1;
-    const turnPowerReason = `Active turn: ${ctx.session.title}`;
-    activeTurnPowerReasons.set(ctx.turnId, turnPowerReason);
-    if (powerManager) {
-      void powerManager.setWorkSignal({
-        signal: 'activeTurns',
-        action: 'increment',
-        id: ctx.turnId,
-        reason: turnPowerReason,
-      }).catch(() => {});
-    }
-    let resolvedDriverId: DriverId = ctx.session.driverId;
-    let latestUsage: DriverTurnUsage | undefined;
-    const turnStartedAt = Date.now();
-    let turnSpanStatus: 'ok' | 'error' = 'error';
-    try {
-      if (daemonStopped || sink.isClosed() || ctx.signal.aborted) {
-        throw new Error(`Daemon stopped or turn aborted before start: ${ctx.session.id}`);
+    const pty = new PtyManager(
+      (ev) => { sink.commit([{ event: ev }]); },
+      secretValuesProvider,
+      {
+        requireOsContainment: () => policy.requiresOsContainment(),
+        resolveCallerContext: resolvePtyCallerContext,
+      },
+    );
+    const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); });
+    const github = new GitHubForgeService({
+      secretResolver: (k) => secrets.resolveRef(k),
+      requireOsContainment: () => policy.requiresOsContainment(),
+    });
+
+    // Register always-on daemon heartbeat as a background service (hidden in Fleet by default!)
+    fleet.upsertNode({
+      id: 'svc_daemon_heartbeat',
+      label: 'Daemon heartbeat',
+      kind: 'background-service',
+      driverId: 'native',
+      status: 'idle',
+      isBackgroundService: true,
+    });
+
+    const isDaemonIdle = (): boolean => {
+      if (live.daemonStopped || sink.isClosed()) return false;
+      if (live.activeTurnCount > 0 || engine.getOutboxWorkerStats().activeEffects > 0) return false;
+      if (sink.getNextOutboxDelayMs() !== null) return false;
+      return !sink.listSessions().some((s) => s.status === 'running' || s.status === 'waiting_approval');
+    };
+    let stopDaemonRef: (() => Promise<void>) | undefined;
+    const defaultUpdaterBinaryPath = options.autoUpdate?.binaryPath ?? resolveDefaultRollbackTargets(options)?.[0]?.path;
+    const autoUpdater = new DaemonAutoUpdater({
+      currentVersion: DAEMON_VERSION,
+      ...(defaultUpdaterBinaryPath ? { binaryPath: defaultUpdaterBinaryPath } : {}),
+      ...(options.autoUpdate ?? {}),
+      releasesUrlNow: options.autoUpdate?.releasesUrlNow ?? (() => {
+        if (sink.hasSetting('update.releasesUrl')) {
+          const saved = sink.getSetting<unknown>('update.releasesUrl', null);
+          return typeof saved === 'string' && saved.trim() ? saved.trim() : undefined;
+        }
+        return options.autoUpdate?.releasesLatestUrl;
+      }),
+      isIdle: options.autoUpdate?.isIdle ?? isDaemonIdle,
+      describeActiveWork: options.autoUpdate?.describeActiveWork ?? (() => {
+        if (live.daemonStopped || sink.isClosed()) return ['daemon:stopping'];
+        const active: string[] = [];
+        for (const s of sink.listSessions()) {
+          if (s.status === 'running' || s.status === 'waiting_approval') {
+            active.push(`session:${s.id}`);
+          }
+        }
+        if (active.length === 0 && sink.getNextOutboxDelayMs() !== null) {
+          active.push('outbox:pending');
+        }
+        return active;
+      }),
+      getRejectedVersion: options.autoUpdate?.getRejectedVersion ?? (() => bootRollback.getRejectedVersion()),
+      stopGracefully: options.autoUpdate?.stopGracefully ?? (async () => { await stopDaemonRef?.(); }),
+      onInstalled: (fromVersion, toVersion) => {
+        bootRollback.recordPreviousVersion(fromVersion, toVersion);
+        options.autoUpdate?.onInstalled?.(fromVersion, toVersion);
+      },
+      onReceipt: (receipt) => {
+        bootRollback.appendReceipt(receipt);
+        options.autoUpdate?.onReceipt?.(receipt);
+      },
+    });
+    autoUpdaterCleanupRef = autoUpdater;
+
+    const handleCiFailure = (
+      target: import('@goodvibes/mod-ci-watch').CiWatchTarget,
+      checks?: readonly import('@goodvibes/forge-github').GitHubCheckRun[],
+    ): void => {
+      if (live.daemonStopped || sink.isClosed()) return;
+      if (!isSurfaceLeader('ci-watch')) return;
+      let project: ProjectRecord | undefined;
+      try {
+        project = resolveTargetProject(target.projectId, `handle CI failure for ${target.owner}/${target.repo}`);
+      } catch {
+        project = undefined;
       }
-      const project = sink.listProjects().find((p) => p.id === ctx.session.projectId);
-      const cwd = ctx.session.worktreePath ?? project?.path;
-      if (!cwd) {
-        throw new Error(`Cannot execute turn: session "${ctx.session.id}" references unregistered project "${ctx.session.projectId}"`);
+      const checkDetails = checks && checks.length > 0 ? formatFailingCheckSummary(checks) : '';
+      const rawSummary = checkDetails || (target.failingChecks.length > 0 ? target.failingChecks.join(', ') : 'CI check failed');
+      void (async () => {
+        if (live.daemonStopped || sink.isClosed()) return;
+        const screenedSummary = await screenUntrustedContent(`ci-failure:${target.owner}/${target.repo}`, rawSummary);
+        if (live.daemonStopped || sink.isClosed()) return;
+        const summary = screenedSummary.held
+          ? `[CI failure summary quarantined by security screening: ${screenedSummary.holdReason ?? 'protected-input'}]`
+          : screenedSummary.text;
+        if (live.remoteAccessService) {
+          void live.remoteAccessService.dispatchPushToAll({
+            title: `CI failed: ${target.owner}/${target.repo}@${target.ref}`,
+            body: summary.slice(0, 180),
+          }).catch(() => {});
+        }
+        if (screenedSummary.held) {
+          return;
+        }
+        if (project) {
+          const contractDetail = target.contractId ? live.contractsEngine?.getContractDetail(target.contractId) : undefined;
+          if (contractDetail?.contract.status === 'cancelled') {
+            return;
+          }
+          // Screen every failing check name before handing it to `beginContinuation` so raw untrusted check names
+          // are never interpolated outside the untrusted CI log fence.
+          const projectedChecks: string[] = [];
+          for (const rawCheckName of target.failingChecks) {
+            const screenedName = await screenUntrustedContent(`ci-check-name:${target.owner}/${target.repo}`, rawCheckName);
+            if (live.daemonStopped || sink.isClosed()) return;
+            if (screenedName.held) {
+              return;
+            }
+            const cleanName = screenedName.text.replace(/[\r\n]+/g, ' ').trim();
+            if (cleanName) projectedChecks.push(cleanName);
+          }
+          const contRes = live.ciWatchService?.beginContinuation({
+            watchId: target.id,
+            failingChecks: projectedChecks,
+            logs: summary,
+            extraSecrets: secretValuesProvider(),
+            ...(contractDetail?.contract.goal ? { contractGoal: contractDetail.contract.goal } : {}),
+            ...(contractDetail?.contract.criteria?.length ? { acceptanceCriteria: contractDetail.contract.criteria } : {}),
+          });
+          if (contRes && !contRes.allowed) {
+            return;
+          }
+          try {
+            await runPreSessionHooks({
+              projectId: project.id,
+              title: `CI failure: ${target.owner}/${target.repo}@${target.ref}`,
+              cwd: project.path,
+              source: 'ci-watch',
+            });
+            if (live.daemonStopped || sink.isClosed()) return;
+            const s = engine.createSession({ projectId: project.id, title: `CI failure: ${target.owner}/${target.repo}@${target.ref}` });
+            markTriggerOrigin(s.id);
+            if (contRes?.continuation && live.ciWatchService) {
+              live.ciWatchService.completeContinuation(contRes.continuation.id, 'running', s.id);
+            }
+            exposure.record(s.id, 'ci', `${target.owner}/${target.repo}`);
+            policy.taintLedger.recordRead(s.id, 'ci', `${target.owner}/${target.repo}`, summary);
+            const prompt = contRes?.repairPrompt
+              ?? `CI watch detected a failing check on ${target.owner}/${target.repo} (${target.ref}):\n${summary}\n\nInspect the failure and summarize root cause and recommended fix.`;
+            engine.sendMessage(s.id, prompt, { explicitOwnerTurn: false });
+          } catch {
+            if (contRes?.continuation && live.ciWatchService) {
+              live.ciWatchService.completeContinuation(contRes.continuation.id, 'failed');
+            }
+          }
+        }
+      })();
+    };
+
+    // Opt-in module catalog (built-in opt-in modules + any caller-supplied modules)
+    const optInMap = new Map<string, OptInModuleEntry>();
+    const builtinOptInIds = new Set<string>();
+    const thirdPartyOptInIds = new Set<string>();
+    const moduleLifecycleLocks = new Map<string, Promise<void>>();
+    const sessionMutationLocks = new Map<string, Promise<void>>();
+    const runPreTurnHooksForSteer = async (input: {
+      readonly sessionId: string;
+      readonly cwd?: string | undefined;
+      readonly prompt: string;
+    }): Promise<{ readonly allowed: boolean; readonly prompt: string; readonly reason?: string | undefined }> => {
+      const res = live.hooksEngine
+        ? await live.hooksEngine.dispatchAsync('pre-turn', 'turn', {
+            ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+            sessionId: input.sessionId,
+            summary: input.prompt.slice(0, 200),
+            input: { prompt: input.prompt },
+            eventPath: 'pre:turn:steer',
+          })
+        : undefined;
+      if (res && !res.allowed) {
+        return {
+          allowed: false,
+          prompt: input.prompt,
+          reason: res.reason ?? `Blocked by pre-turn hook${res.deniedBy ? ` "${res.deniedBy}"` : ''}`,
+        };
       }
+      const pluginRes = await pluginHost.runHooks('pre-turn', {
+        target: 'turn',
+        ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+        sessionId: input.sessionId,
+        prompt: input.prompt.slice(0, 500),
+      });
+      if (!pluginRes.allowed) {
+        return {
+          allowed: false,
+          prompt: input.prompt,
+          reason: pluginRes.reason ?? 'Blocked by plugin pre-turn hook',
+        };
+      }
+      let nextPrompt = input.prompt;
+      const mergedUpdated = res?.updatedInput || pluginRes.updatedInput
+        ? { ...(res?.updatedInput ?? {}), ...(pluginRes.updatedInput ?? {}) }
+        : undefined;
+      if (mergedUpdated && typeof mergedUpdated['prompt'] === 'string' && mergedUpdated['prompt'].trim()) {
+        nextPrompt = mergedUpdated['prompt'];
+      }
+      const extraParts: string[] = [];
+      if (res?.additionalContext && res.additionalContext.length > 0) {
+        extraParts.push(res.additionalContext.join('\n'));
+      }
+      if (pluginRes.additionalContext) {
+        extraParts.push(pluginRes.additionalContext);
+      }
+      if (extraParts.length > 0) {
+        nextPrompt = `${nextPrompt}\n\n${extraParts.join('\n')}`;
+      }
+      return { allowed: true, prompt: nextPrompt };
+    };
+    const getEnabledModules = (): string[] => {
+      const raw = sink.getSetting<unknown>('modules.enabled', []);
+      return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string') : [];
+    };
+    const REMOTE_ACCESS_OPT_IN_MODULES = new Set([
+      'mod-remote-access',
+      'mod-cloudflare',
+      'mod-tailscale',
+      'mod-peer-links',
+    ]);
+    const assertModuleAllowedByManagedPolicy = (moduleId: string): void => {
+      if (moduleId === 'mod-browser' && managedPolicy?.limits?.allowLocalBrowser === false) {
+        throw new Error(
+          `Managed policy (${managedPolicy.organization}) prohibits local browser automation; cannot enable "${moduleId}".`,
+        );
+      }
+      if (REMOTE_ACCESS_OPT_IN_MODULES.has(moduleId) && managedPolicy?.limits?.allowRemoteAccess === false) {
+        throw new Error(
+          `Managed policy (${managedPolicy.organization}) prohibits remote access; cannot enable "${moduleId}".`,
+        );
+      }
+      if (!allowThirdPartyPlugins && thirdPartyOptInIds.has(moduleId)) {
+        throw new Error(
+          `Managed policy (${managedPolicy!.organization}) prohibits third-party plugins; cannot enable "${moduleId}".`,
+        );
+      }
+    };
+    const assertSessionTurnDriverAllowed = (session: { readonly driverId: DriverId; readonly model?: string | undefined }): void => {
+      assertDriverAllowedByManagedPolicy(session.driverId);
       const providerDrivers = sink.getSetting<Record<string, DriverId>>('drivers.providers', {});
       const defaultDriver = sink.getSetting<DriverId>('drivers.default', 'native');
       const rawDefaultModel = sink.getSetting<unknown>('model.default', null);
       const fallbackDefaultModel = typeof rawDefaultModel === 'string' && rawDefaultModel.trim().length > 0 && rawDefaultModel.trim().toLowerCase() !== 'auto'
         ? rawDefaultModel.trim()
         : undefined;
-      const effectiveModel = ctx.session.model ?? fallbackDefaultModel;
-      const driver = drivers.resolveForTurn({
-        sessionDriverId: ctx.session.driverId,
-        model: effectiveModel,
-        defaultDriver,
-        providerDrivers,
-      });
-      resolvedDriverId = driver.id;
-      if (driver.id === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
-        throw new Error(ANTIGRAVITY_TESTING_NOTE);
-      }
-
-      // Conversation-level untrusted exposure stays sticky while untrusted content remains
-      // in transcript (persisted across daemon restarts); owners explicitly clear via `exposure.clear`.
-
-      // Automatic hidden-ref git checkpoint anchored to this turn (best-effort when cwd is a git repo)
-      if (existsSync(join(cwd, '.git'))) {
-        try {
-          const turnNum = sink.listCheckpoints(ctx.session.id).length + 1;
-          const cp = await createHiddenCheckpoint({
-            cwd,
-            sessionId: ctx.session.id,
-            turnNumber: turnNum,
-            turnId: ctx.turnId,
-          });
-          sink.commit([{ event: { type: 'checkpoint.created', checkpoint: cp }, sessionId: ctx.session.id }]);
-        } catch {
-          // Non-fatal if git repo is empty or unavailable
+      const effectiveModel = session.model ?? fallbackDefaultModel;
+      try {
+        const resolvedDriver = drivers.resolveForTurn({
+          sessionDriverId: session.driverId,
+          model: effectiveModel,
+          defaultDriver,
+          providerDrivers,
+        });
+        assertDriverAllowedByManagedPolicy(resolvedDriver.id);
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith('Managed policy (')) {
+          throw err;
         }
+        // If no custom driver is registered for an otherwise valid ID, let the turn executor surface driver availability.
       }
-
-      // Run turn recall BEFORE evaluating overrides/exposure or starting the driver session so
-      // untrusted recalled items record taint & concurrent override narrowing is observed cleanly.
-      const turnRecallBlock = await buildTurnRecallBlock({
-        sessionId: ctx.session.id,
-        turnId: ctx.turnId,
-        projectId: ctx.session.projectId,
-        queryHint: ctx.prompt,
-      });
-      if (daemonStopped || sink.isClosed() || ctx.signal.aborted) {
-        throw new Error(`Daemon stopped or turn aborted before driver start: ${ctx.session.id}`);
-      }
-      const readLiveSessionSecurity = () => {
-        const ov = engine.getSessionOverrides(ctx.session.id);
-        const effPermMode = ov?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
-        const nonOwner = ov?.turnInputParty?.party === 'other' || isPeerExposed(ctx.session.id);
-        const exposed = exposure.isExposed(ctx.session.id) || nonOwner;
-        const reasoning = (ov?.reasoningEffort as ReasoningEffort | undefined)
-          ?? sink.getSetting<ReasoningEffort | undefined>('model.reasoningEffort', undefined);
-        const baseSystemPrompt = buildSystemPromptForSession(cwd, ctx.session.id);
-        const systemPrompt = [baseSystemPrompt, ov?.systemPrompt]
-          .filter((s): s is string => Boolean(s && s.trim()))
-          .join('\n\n') || undefined;
-        return { ov, effPermMode, nonOwner, exposed, reasoning, systemPrompt };
-      };
-      let liveSec = readLiveSessionSecurity();
-      let cached = activeDriverSessions.get(ctx.session.id);
-      const canReuseCached = (
-        entry: typeof cached,
-        sec: ReturnType<typeof readLiveSessionSecurity>,
-      ): boolean => {
-        if (!entry) return false;
-        const needsReasoningRecreate = entry.reasoningEffort !== sec.reasoning && !entry.session.setReasoningEffort;
-        const needsModelRecreate = entry.model !== effectiveModel && (!effectiveModel || !entry.session.setModel);
-        return (
-          entry.session.driverId === driver.id
-          && (driver.id === 'native' || entry.mcpGeneration === mcpConfigGeneration)
-          && entry.cwd === cwd
-          && !(!entry.exposed && sec.exposed)
-          && entry.permissionMode === sec.effPermMode
-          && !(!entry.isNonOwner && sec.nonOwner)
-          && entry.systemPrompt === sec.systemPrompt
-          && !needsReasoningRecreate
-          && !needsModelRecreate
-        );
-      };
-      let reusedCached = false;
-      if (cached && canReuseCached(cached, liveSec)) {
-        const candidate = cached;
-        let awaitedUpdate = false;
-        let updateFailedWhileEvicted = false;
-        if (effectiveModel && effectiveModel !== candidate.model) {
-          awaitedUpdate = true;
+    };
+    assertSessionTurnDriverAllowedRef = assertSessionTurnDriverAllowed;
+    const createContainedOptInModule = (entry: OptInModuleEntry): GoodVibesModule => {
+      const wrapped = containment.wrapModuleWithWorkspaceContainment(entry.create(), () => true);
+      let disposedOnFailedSetup = false;
+      return {
+        manifest: wrapped.manifest,
+        setup: async (ctx) => {
           try {
-            await candidate.session.setModel?.(effectiveModel);
-            candidate.model = effectiveModel;
+            await wrapped.setup(ctx);
           } catch (err) {
-            if (activeDriverSessions.get(ctx.session.id) === candidate) {
-              throw err;
-            }
-            updateFailedWhileEvicted = true;
-          }
-        }
-        if (awaitedUpdate) {
-          if (daemonStopped || sink.isClosed() || ctx.signal.aborted) {
-            throw new Error(`Daemon stopped or turn aborted during driver update: ${ctx.session.id}`);
-          }
-          if (!sink.getSession(ctx.session.id)) {
-            throw new Error(`Session deleted during driver update: ${ctx.session.id}`);
-          }
-          liveSec = readLiveSessionSecurity();
-        }
-        const stillValidAfterModel =
-          !updateFailedWhileEvicted
-          && activeDriverSessions.get(ctx.session.id) === candidate
-          && canReuseCached(candidate, liveSec);
-        if (stillValidAfterModel) {
-          let awaitedReasoning = false;
-          if (candidate.reasoningEffort !== liveSec.reasoning && candidate.session.setReasoningEffort) {
-            awaitedReasoning = true;
-            try {
-              await candidate.session.setReasoningEffort(liveSec.reasoning);
-              candidate.reasoningEffort = liveSec.reasoning;
-            } catch (err) {
-              if (activeDriverSessions.get(ctx.session.id) === candidate) {
-                throw err;
+            if (!disposedOnFailedSetup) {
+              disposedOnFailedSetup = true;
+              try {
+                await wrapped.dispose?.();
+              } catch {
+                // Best-effort cleanup of partially initialized module handles/timers
               }
-              updateFailedWhileEvicted = true;
-            }
-          }
-          if (awaitedReasoning) {
-            if (daemonStopped || sink.isClosed() || ctx.signal.aborted) {
-              throw new Error(`Daemon stopped or turn aborted during driver update: ${ctx.session.id}`);
-            }
-            if (!sink.getSession(ctx.session.id)) {
-              throw new Error(`Session deleted during driver update: ${ctx.session.id}`);
-            }
-            liveSec = readLiveSessionSecurity();
-          }
-          if (
-            !updateFailedWhileEvicted
-            && activeDriverSessions.get(ctx.session.id) === candidate
-            && canReuseCached(candidate, liveSec)
-            && candidate.reasoningEffort === liveSec.reasoning
-            && (!effectiveModel || candidate.model === effectiveModel)
-          ) {
-            reusedCached = true;
-          }
-        }
-        if (!reusedCached) {
-          if (activeDriverSessions.get(ctx.session.id) === candidate) {
-            activeDriverSessions.delete(ctx.session.id);
-            await candidate.session.stop().catch(() => {});
-          }
-          cached = activeDriverSessions.get(ctx.session.id);
-        }
-      }
-      if (!reusedCached) {
-        if (cached) {
-          activeDriverSessions.delete(ctx.session.id);
-          await cached.session.stop().catch(() => {});
-        }
-        // Carry prior conversation history on driver switch, cwd/worktree switch, permission/party narrowing, model/reasoning recreate, exposure downgrade, or daemon restart
-        const priorMessages = sink
-          .listMessages(ctx.session.id)
-          .filter((m) => m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && m.content.trim().length > 0)
-          .slice(-40)
-          .map((m) => ({ role: m.role, content: m.content }));
-        const MAX_STARTUP_SECURITY_RETRIES = 2;
-        let startedSession: DriverSession | undefined;
-        let startedMcpGeneration = mcpConfigGeneration;
-        for (let attempt = 0; attempt <= MAX_STARTUP_SECURITY_RETRIES; attempt += 1) {
-          if (daemonStopped || sink.isClosed() || ctx.signal.aborted) {
-            throw new Error(`Daemon stopped or turn aborted before driver start: ${ctx.session.id}`);
-          }
-          const attemptMcpGen = mcpConfigGeneration;
-          const mcpServers = collectDriverMcpSpecs();
-          liveSec = readLiveSessionSecurity();
-          const {
-            ov: attemptOv,
-            effPermMode: attemptPermMode,
-            nonOwner: attemptNonOwner,
-            exposed: attemptExposed,
-            reasoning: attemptReasoning,
-            systemPrompt: attemptSystemPrompt,
-          } = liveSec;
-          const started = await driver.startSession({
-            sessionId: ctx.session.id,
-            cwd,
-            model: effectiveModel,
-            permissionMode: attemptPermMode,
-            ...(attemptOv?.turnInputParty ? { turnInputParty: attemptOv.turnInputParty } : {}),
-            ...(attemptReasoning ? { reasoningEffort: attemptReasoning } : {}),
-            ...(attemptSystemPrompt ? { systemPrompt: attemptSystemPrompt } : {}),
-            ...(mcpServers.length > 0 ? { mcpServers } : {}),
-            ...(priorMessages.length > 0 ? { history: priorMessages } : {}),
-          });
-          let keepStarted = false;
-          try {
-            if (daemonStopped || sink.isClosed() || ctx.signal.aborted) {
-              throw new Error(`Daemon stopped or turn aborted during driver startup: ${ctx.session.id}`);
-            }
-            if (!sink.getSession(ctx.session.id)) {
-              throw new Error(`Session deleted during driver startup: ${ctx.session.id}`);
-            }
-            const latest = readLiveSessionSecurity();
-            const boundaryChanged =
-              latest.effPermMode !== attemptPermMode
-              || (!attemptNonOwner && latest.nonOwner)
-              || (!attemptExposed && latest.exposed)
-              || latest.systemPrompt !== attemptSystemPrompt
-              || latest.reasoning !== attemptReasoning
-              || (driver.id !== 'native' && mcpConfigGeneration !== attemptMcpGen);
-            if (boundaryChanged) {
-              if (attempt >= MAX_STARTUP_SECURITY_RETRIES) {
-                throw new Error(`Session security boundary changed repeatedly during driver startup: ${ctx.session.id}`);
-              }
-              await started.stop().catch(() => {});
-              continue;
-            }
-            keepStarted = true;
-            startedSession = started;
-            startedMcpGeneration = attemptMcpGen;
-            liveSec = {
-              ov: attemptOv,
-              effPermMode: attemptPermMode,
-              nonOwner: attemptNonOwner,
-              exposed: attemptExposed,
-              reasoning: attemptReasoning,
-              systemPrompt: attemptSystemPrompt,
-            };
-          } catch (err) {
-            if (!keepStarted) {
-              await started.stop().catch(() => {});
             }
             throw err;
           }
-          break;
-        }
-        if (!startedSession) {
-          throw new Error(`Failed to start driver session for ${ctx.session.id}`);
-        }
-        cached = {
-          session: startedSession,
-          model: effectiveModel,
-          cwd,
-          reasoningEffort: liveSec.reasoning,
-          systemPrompt: liveSec.systemPrompt,
-          exposed: liveSec.exposed,
-          permissionMode: liveSec.effPermMode,
-          isNonOwner: liveSec.nonOwner,
-          mcpGeneration: startedMcpGeneration,
-        };
-        activeDriverSessions.set(ctx.session.id, cached);
-      }
-      if (daemonStopped || sink.isClosed() || ctx.signal.aborted) {
-        throw new Error(`Daemon stopped or turn aborted before sendTurn: ${ctx.session.id}`);
-      }
-      const dSession = cached!.session;
+        },
+        ...(wrapped.dispose
+          ? {
+              dispose: async () => {
+                if (disposedOnFailedSetup) return;
+                await wrapped.dispose!();
+              },
+            }
+          : {}),
+      };
+    };
 
-      // Show external harness as active in Fleet while running (keyed per turn so next queued turn is never overwritten)
-      const fleetNodeId = `turn_${ctx.turnId}`;
-      if (driver.id !== 'native') {
-        fleet.upsertNode({
-          id: fleetNodeId,
-          sessionId: ctx.session.id,
-          label: `${driver.displayName}: ${ctx.session.title}`,
-          kind: 'external-harness',
-          driverId: driver.id,
-          status: 'running',
-          isBackgroundService: false,
+    let unsubClusterTransportBridge: (() => void) | null = null;
+    const attachClusterTransportBridge = (svc: import('@goodvibes/mod-cluster').ClusterService): void => {
+      const origAttach = svc.group.attachTransport.bind(svc.group);
+      const origDetach = svc.group.detachTransport.bind(svc.group);
+      svc.group.detachTransport = () => {
+        try { unsubClusterTransportBridge?.(); } catch { /* ignore */ }
+        unsubClusterTransportBridge = null;
+        origDetach();
+      };
+      svc.group.attachTransport = (transport) => {
+        try { unsubClusterTransportBridge?.(); } catch { /* ignore */ }
+        unsubClusterTransportBridge = null;
+        origAttach(transport);
+        // After `origAttach` registers `handleIncomingRaw`, our second listener runs right after every incoming peer frame!
+        unsubClusterTransportBridge = transport.onMessage(() => {
+          applyClusterStateToLocal();
         });
-      }
-
-      const emitUsageIfChanged = (u: DriverTurnUsage): void => {
-        if (daemonStopped || sink.isClosed()) return;
-        if (
-          latestUsage
-          && latestUsage.inputTokens === u.inputTokens
-          && latestUsage.outputTokens === u.outputTokens
-          && latestUsage.cacheReadTokens === u.cacheReadTokens
-          && latestUsage.costUsd === u.costUsd
-        ) {
+      };
+    };
+    let isApplyingClusterState = false;
+    const syncClusterSetting = (key: string, value: unknown | undefined): void => {
+      if (isApplyingClusterState) return;
+      const cluster = live.clusterService;
+      if (!cluster || !cluster.group.getStatus().inGroup) return;
+      if (!classifyConfigPath(key).replicate) return;
+      if (value !== undefined) {
+        try {
+          assertNoRawSecretInReplica(key, value);
+        } catch {
           return;
         }
-        latestUsage = u;
-        engine.emitUsage(ctx.session.id, ctx.turnId, {
-          inputTokens: u.inputTokens,
-          outputTokens: u.outputTokens,
-          ...(u.cacheReadTokens !== undefined ? { cacheReadTokens: u.cacheReadTokens } : {}),
-          ...(u.costUsd !== undefined ? { costUsd: u.costUsd } : {}),
-          model: ctx.session.model ?? driver.id,
-        });
-      };
-
+      }
       try {
-        const isAutonomousSession = delegatedChildSessions.has(ctx.session.id) || triggerOriginSessions.has(ctx.session.id);
-        const evaluateTurnApproval = async (
-          req: Parameters<NonNullable<Parameters<DriverSession['sendTurn']>[1]['onApprovalDetailed']>>[0],
-          reqSignal?: AbortSignal,
-        ) => {
-          const signals = [ctx.signal, req.signal, reqSignal].filter((s): s is AbortSignal => Boolean(s));
-          const uniqueSignals = [...new Set(signals)];
-          const effectiveSignal = uniqueSignals.length <= 1 ? uniqueSignals[0] : AbortSignal.any(uniqueSignals);
-          if (daemonStopped || sink.isClosed() || effectiveSignal?.aborted) {
-            return { approved: false, scope: 'once' as const };
-          }
-          const unverifiable = req.unverifiableReason ?? detectUnverifiableCommand(req);
-          const decision = await engine.gateToolAction({
-            sessionId: ctx.session.id,
-            turnId: ctx.turnId,
-            callId: req.callId,
-            toolName: req.toolName,
-            riskClass: req.riskClass,
-            summary: req.summary,
-            workspaceRoot: cwd,
-            command: req.command,
-            targetPaths: req.targetPaths,
-            rawInput: req.rawInput,
-            rawCommandUnverifiable: unverifiable,
-            goodvibesHomes: [dataDir],
-            autonomous: isAutonomousSession,
-            signal: effectiveSignal,
-          });
-          if (daemonStopped || sink.isClosed() || effectiveSignal?.aborted) {
-            return { approved: false, scope: 'once' as const };
-          }
-          return {
-            approved: decision.allowed,
-            scope: decision.scope,
-            ...(decision.reason ? { reason: decision.reason } : {}),
-            ...(decision.updatedInput ? { updatedInput: decision.updatedInput } : {}),
-            ...(decision.additionalContext ? { additionalContext: decision.additionalContext } : {}),
-          };
-        };
-        const turnPrompt = turnRecallBlock
-          ? `[Turn Recall — Memory & Knowledge]\n${turnRecallBlock}\n\n[User Request]\n${ctx.prompt}`
-          : ctx.prompt;
-        const result = await dSession.sendTurn(
-          turnPrompt,
-          {
-            ...(ctx.attachments && ctx.attachments.length > 0 ? { attachments: ctx.attachments } : {}),
-            onDelta: (delta) => {
-              if (daemonStopped || sink.isClosed()) return;
-              engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, delta);
-            },
-            onThinkingDelta: (delta) => {
-              if (daemonStopped || sink.isClosed()) return;
-              engine.emitThinkingDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, delta);
-            },
-            onUsage: (u) => {
-              emitUsageIfChanged(u);
-            },
-            onUsageLimitsUpdate: (limits) => {
-              if (daemonStopped || sink.isClosed()) return;
-              harnessProviderService.ingestLiveUsage(driver.id, limits);
-            },
-            onToolCall: (tool) => {
-              if (daemonStopped || sink.isClosed()) return;
-              engine.emitToolCall(ctx.session.id, ctx.turnId, tool);
-            },
-            onToolResult: (callId, status, detail, error) => {
-              if (daemonStopped || sink.isClosed()) return;
-              engine.emitToolResultWithHooks(ctx.session.id, ctx.turnId, callId, status, detail, error);
-            },
-            onApproval: async (req, sig) => (await evaluateTurnApproval(req, sig)).approved,
-            onApprovalDetailed: evaluateTurnApproval,
-          },
-          ctx.signal,
-        );
-        if (!daemonStopped && !sink.isClosed()) {
-          if (result.usage) {
-            emitUsageIfChanged(result.usage);
-          }
-          if (driver.id !== 'native') fleet.finishNode(fleetNodeId);
-          if (result.cancelled || ctx.signal.aborted) {
-            engine.settleTurnCancelled(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
-          } else {
-            engine.settleTurnCompleted(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
+        // Deleted replica entries MUST pass `value === undefined` (passing `null` throws in CRDT state)
+        cluster.group.setReplicatedConfig(key, value, value === undefined);
+      } catch {
+        // Non-fatal if key contains secret material or node is revoked/not synced
+      }
+    };
+    const syncClusterNeverRunRules = (): void => {
+      if (isApplyingClusterState) return;
+      const cluster = live.clusterService;
+      if (!cluster || !cluster.group.getStatus().inGroup) return;
+      try {
+        cluster.group.setReplicatedConfig('automation.neverRunPatterns', policy.listNeverRunPatterns(), false);
+      } catch {
+        // Non-fatal if cluster group cannot replicate
+      }
+    };
+    const syncClusterDevices = (): void => {
+      if (isApplyingClusterState) return;
+      const cluster = live.clusterService;
+      const remote = live.remoteAccessService;
+      if (!cluster || !remote || !cluster.group.getStatus().inGroup) return;
+      try {
+        const doc = cluster.group.getAuthorityDocument();
+        for (const dev of remote.listDevices()) {
+          const isRevoked = dev.revokedAt !== undefined;
+          const existing = doc?.entries[`device-token:${dev.id}`];
+          if (isRevoked) {
+            if (existing && !existing.revoked) {
+              cluster.group.mutateAuthority({
+                action: 'revoke',
+                kind: 'device-token',
+                id: dev.id,
+                reason: 'local-device-revoked',
+              });
+            }
+          } else if (!existing) {
+            cluster.group.mutateAuthority({
+              action: 'issue',
+              kind: 'device-token',
+              id: dev.id,
+              state: {
+                deviceId: dev.id,
+                name: dev.name,
+                scopes: dev.scopes,
+                createdAt: dev.createdAt,
+              },
+            });
           }
         }
-        turnSpanStatus = 'ok';
-      } catch (err) {
-        turnSpanStatus = 'error';
-        if (!daemonStopped && !sink.isClosed() && driver.id !== 'native') {
-          try { fleet.finishNode(fleetNodeId); } catch { /* ignore */ }
-        }
-        throw err;
+      } catch {
+        // Non-fatal if cluster authority cannot be mutated
       }
-    } finally {
-      if (observeService && !daemonStopped && !sink.isClosed()) {
-        try {
-          const turnEndMs = Date.now();
-          observeService.recordSpan({
-            kind: 'turn',
-            name: `turn:${resolvedDriverId}`,
-            startTimeMs: turnStartedAt,
-            endTimeMs: turnEndMs,
-            status: turnSpanStatus,
-            attributes: {
-              'session.id': ctx.session.id,
-              'turn.id': ctx.turnId,
-              'driver.id': resolvedDriverId,
-              model: ctx.session.model ?? resolvedDriverId,
-              'duration.ms': Math.max(0, turnEndMs - turnStartedAt),
-              ...(latestUsage ? {
-                'input.tokens': latestUsage.inputTokens,
-                'output.tokens': latestUsage.outputTokens,
-                ...(latestUsage.costUsd !== undefined ? { 'cost.usd': latestUsage.costUsd } : {}),
-              } : {}),
-            },
-          });
-        } catch { /* ignore span write failure */ }
-      }
-      if (!daemonStopped && !sink.isClosed() && latestUsage && (latestUsage.inputTokens > 0 || latestUsage.outputTokens > 0)) {
-        try {
-          observeService?.recordUsage({
-            sessionId: ctx.session.id,
-            driverId: resolvedDriverId,
-            model: ctx.session.model ?? resolvedDriverId,
-            inputTokens: latestUsage.inputTokens,
-            outputTokens: latestUsage.outputTokens,
-            ...(latestUsage.cacheReadTokens !== undefined ? { cacheReadTokens: latestUsage.cacheReadTokens } : {}),
-            ...(latestUsage.costUsd !== undefined ? { costUsd: latestUsage.costUsd } : {}),
-          });
-        } catch { /* ignore ledger write failure */ }
-      }
-      activeTurnCount = Math.max(0, activeTurnCount - 1);
-      activeTurnPowerReasons.delete(ctx.turnId);
-      if (powerManager) {
-        void powerManager.setWorkSignal({
-          signal: 'activeTurns',
-          action: 'decrement',
-          id: ctx.turnId,
-        }).catch(() => {});
-      }
-      if (delegatedChildSessions.has(ctx.session.id)) {
-        const liveSess = !daemonStopped && !sink.isClosed() ? sink.getSession(ctx.session.id) : undefined;
-        if (daemonStopped || sink.isClosed() || !liveSess || liveSess.activeTurnId !== ctx.turnId) {
-          if (!daemonStopped && !sink.isClosed()) {
-            try { fleet.finishNode(`sub_${ctx.session.id}`); } catch { /* ignore */ }
+    };
+    const applyReplicatedNeverRunPatterns = (deleted: boolean, value: unknown): boolean => {
+      if (deleted) {
+        const current = policy.listNeverRunPatterns();
+        let changed = false;
+        for (const existing of current) {
+          if (policy.removeNeverRunPattern(existing.id)) {
+            changed = true;
           }
-          delegatedChildSessions.delete(ctx.session.id);
         }
+        if (changed) {
+          sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
+          notifySettingChanged('permissions.neverRun', policy.listNeverRunPatterns());
+        }
+        return changed;
       }
-    }
-  });
-
-  // Subscribe to EventSink for live `mod-triggers` evaluation, `mod-remote-access` push alerts, and session cleanup
-  const unsubRuntimeEvents = sink.subscribe((env) => {
-    const ev = env.event;
-    if (ev.type === 'session.deleted') {
-      if (hooksEngine) {
-        void hooksEngine.dispatchAsync('post-session', 'session', {
-          cwd: resolveSessionCwd(ev.sessionId),
-          sessionId: ev.sessionId,
-          summary: `Session ${ev.sessionId} deleted`,
-          eventPath: 'post:session:delete',
-        }).catch(() => {});
+      if (!Array.isArray(value)) return false;
+      const desiredByPattern = new Map<string, string>();
+      for (const item of value) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const pattern = typeof rec['pattern'] === 'string' ? rec['pattern'].trim() : '';
+        const label = typeof rec['label'] === 'string' && rec['label'].trim() ? rec['label'].trim() : 'Cluster never-run rule';
+        if (pattern) desiredByPattern.set(pattern, label);
       }
-      clearPeerExposed(ev.sessionId);
-      triggerOriginSessions.delete(ev.sessionId);
-      delegationDepth.delete(ev.sessionId);
-      turnInjectionHistory.deleteSession(ev.sessionId);
-      nativeDriver?.compactionSnapshots.deleteSession(ev.sessionId);
-      activePaymentsHandle?.windows.cancelSessionWindows(ev.sessionId);
-      activePaymentsHandle?.cardStore.clearSessionSecurityCodes(ev.sessionId);
-      activePaymentsHandle?.redactor.disarmSession(ev.sessionId);
-      sharedCardRedactor.disarmSession(ev.sessionId);
-      activeBrowserHandle?.closePagesForSession(ev.sessionId);
-      if (delegatedChildSessions.has(ev.sessionId)) {
-        fleet.finishNode(`sub_${ev.sessionId}`);
-        delegatedChildSessions.delete(ev.sessionId);
-      }
-      return;
-    }
-    if (
-      (ev.type === 'turn.completed' || ev.type === 'turn.failed' || ev.type === 'turn.cancelled')
-      && delegatedChildSessions.has(ev.sessionId)
-    ) {
-      fleet.finishNode(`sub_${ev.sessionId}`);
-      delegatedChildSessions.delete(ev.sessionId);
-    }
-    if (remoteAccessService) {
-      if (ev.type === 'approval.requested') {
-        void remoteAccessService.dispatchPushToAll({
-          title: `Approval needed: ${ev.approval.toolName}`,
-          body: ev.approval.summary,
-          data: {
-            kind: 'approval',
-            approvalId: ev.approval.id,
-            sessionId: ev.approval.sessionId,
-            toolName: ev.approval.toolName,
-            riskClass: ev.approval.riskClass,
-          },
-        }).catch(() => {});
-      } else if (ev.type === 'turn.completed') {
-        void remoteAccessService.dispatchPushToAll({
-          title: 'GoodVibes turn completed',
-          body: ev.content.slice(0, 140) || 'Completed',
-          data: {
-            kind: 'completion',
-            sessionId: ev.sessionId,
-            turnId: ev.turnId,
-          },
-        }).catch(() => {});
-      }
-    }
-    const isUntrustedTriggerSource = Boolean(
-      env.sessionId
-      && (
-        triggerOriginSessions.has(env.sessionId)
-        || engine.getSessionOverrides(env.sessionId)?.turnInputParty?.party === 'other'
-        || isPeerExposed(env.sessionId)
-        || exposure.isExposed(env.sessionId)
-      ),
-    );
-    if (triggersEngine && env.sessionId && !isUntrustedTriggerSource) {
-      if (ev.type === 'turn.completed' || ev.type === 'turn.failed' || ev.type === 'approval.requested' || ev.type === 'checkpoint.created') {
-        const payloadText = JSON.stringify(ev);
-        const project = sink.listProjects()[0];
-        void triggersEngine.evaluateAndExecute(ev.type, payloadText).then((outcomes) => {
-          if (daemonStopped || sink.isClosed() || !project || outcomes.length === 0) return;
-          for (const outcome of outcomes) {
-            if (outcome.rule.grantId) continue; // Already executed via pinned action grant
-            const sess = engine.createSession({ projectId: project.id, title: `Trigger: ${outcome.rule.name}` });
-            triggerOriginSessions.add(sess.id);
-            engine.sendMessage(sess.id, outcome.rule.actionPrompt, { explicitOwnerTurn: false });
+      let changed = false;
+      for (const existing of policy.listNeverRunPatterns()) {
+        if (!desiredByPattern.has(existing.pattern)) {
+          if (policy.removeNeverRunPattern(existing.id)) {
+            changed = true;
           }
-        }).catch(() => {});
-      }
-    }
-  });
-  unsubRuntimeCleanupRef = unsubRuntimeEvents;
-
-  // Real daemon session step runner for `mod-workflows`
-  const runWorkflowStepInDaemon = async (
-    step: { readonly id: string; readonly name: string; readonly prompt: string },
-    priorOutputs: Readonly<Record<string, string>>,
-    signal?: AbortSignal,
-  ): Promise<string> => {
-    if (signal?.aborted || daemonShutdownAbort.signal.aborted || daemonStopped || sink.isClosed()) {
-      throw new Error(daemonShutdownAbort.signal.aborted || daemonStopped ? 'Daemon shutting down' : 'Workflow step cancelled');
-    }
-    const project = sink.listProjects()[0];
-    if (!project) {
-      throw new Error(`Cannot run workflow step "${step.name}": no project workspace is registered`);
-    }
-    const priorSummary = Object.entries(priorOutputs)
-      .map(([k, v]) => `[${k}]: ${v.slice(0, 800)}`)
-      .join('\n');
-    const fullPrompt = priorSummary ? `Previous step outputs:\n${priorSummary}\n\nTask (${step.name}):\n${step.prompt}` : step.prompt;
-    const sess = engine.createSession({ projectId: project.id, title: `Workflow: ${step.name}` });
-    // Prevent workflow-generated turns from re-triggering `mod-triggers` in a loop
-    triggerOriginSessions.add(sess.id);
-    return new Promise<string>((resolveStep, rejectStep) => {
-      let settled = false;
-      const cleanup = (): void => {
-        clearTimeout(timer);
-        unsub();
-        signal?.removeEventListener('abort', onAbort);
-        daemonShutdownAbort.signal.removeEventListener('abort', onAbort);
-      };
-      const safeCancelTurn = (): void => {
-        if (!daemonStopped && !sink.isClosed()) {
-          try { engine.cancelTurn(sess.id); } catch { /* ignore if sink closed */ }
         }
-      };
-      const onAbort = (): void => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        safeCancelTurn();
-        rejectStep(new Error(daemonShutdownAbort.signal.aborted || daemonStopped ? 'Daemon shutting down' : 'Workflow step cancelled'));
-      };
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        safeCancelTurn();
-        rejectStep(new Error(`Workflow step "${step.name}" timed out`));
-      }, 120_000);
-      (timer as unknown as { unref?: () => void }).unref?.();
-      signal?.addEventListener('abort', onAbort, { once: true });
-      daemonShutdownAbort.signal.addEventListener('abort', onAbort, { once: true });
-      const unsub = sink.subscribe((envelope) => {
-        if (settled) return;
-        if (envelope.sessionId !== sess.id && !(envelope.event.type === 'session.deleted' && envelope.event.sessionId === sess.id)) return;
-        if (envelope.event.type === 'turn.completed') {
-          settled = true;
-          cleanup();
-          resolveStep(envelope.event.content);
-        } else if (envelope.event.type === 'turn.failed') {
-          settled = true;
-          cleanup();
-          rejectStep(new Error(envelope.event.error));
-        } else if (envelope.event.type === 'turn.cancelled') {
-          settled = true;
-          cleanup();
-          rejectStep(new Error('Workflow step cancelled'));
-        } else if (envelope.event.type === 'session.deleted') {
-          settled = true;
-          cleanup();
-          rejectStep(new Error(`Workflow step "${step.name}" session deleted`));
+      }
+      const remainingPatterns = new Set(policy.listNeverRunPatterns().map((p) => p.pattern));
+      for (const [pattern, label] of desiredByPattern.entries()) {
+        if (!remainingPatterns.has(pattern)) {
+          try {
+            policy.addNeverRunPattern({ pattern, label });
+            remainingPatterns.add(pattern);
+            changed = true;
+          } catch { /* skip invalid pattern */ }
+        }
+      }
+      if (changed) {
+        sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
+        notifySettingChanged('permissions.neverRun', policy.listNeverRunPatterns());
+      }
+      return changed;
+    };
+    const reconcileReplicatedModuleToggle = async (modId: string, desiredEnabled: boolean): Promise<void> => {
+      if (modId === 'mod-cluster') return;
+      const entry = optInMap.get(modId);
+      if (!entry) return;
+      await withKeyedLock(moduleLifecycleLocks, modId, async () => {
+        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
+        if (desiredEnabled) {
+          try {
+            assertModuleAllowedByManagedPolicy(modId);
+          } catch {
+            return;
+          }
+          if (!registry.has(modId)) {
+            try {
+              await registry.ensureRegistered(modId, () => createContainedOptInModule(entry));
+              failedBootModules.delete(modId);
+              if (!sink.isClosed()) {
+                const enabledSet = new Set(getEnabledModules());
+                if (!enabledSet.has(modId)) {
+                  enabledSet.add(modId);
+                  sink.setSetting('modules.enabled', [...enabledSet]);
+                }
+              }
+              if (modId === 'mod-remote-access') {
+                await reconcileRelayReachability().catch(() => {});
+              }
+            } catch (err) {
+              const safeErr = redactLocalText(err instanceof Error ? err.message : String(err), secretValuesProvider());
+              failedBootModules.set(modId, safeErr);
+              console.warn(`[goodvibes-daemon] Cluster-replicated enable failed for opt-in module "${modId}": ${safeErr}`);
+            }
+          }
+        } else if (registry.has(modId)) {
+          try {
+            await registry.unregister(modId);
+            failedBootModules.delete(modId);
+            if (!sink.isClosed()) {
+              const enabledSet = new Set(getEnabledModules());
+              if (enabledSet.delete(modId)) {
+                sink.setSetting('modules.enabled', [...enabledSet]);
+              }
+            }
+            if (modId === 'mod-remote-access') {
+              await reconcileRelayReachability().catch(() => {});
+            }
+          } catch {
+            // Non-fatal on replicated disable failure
+          }
         }
       });
-      if (signal?.aborted || daemonShutdownAbort.signal.aborted || daemonStopped) {
-        onAbort();
-        return;
-      }
-      try {
-        engine.sendMessage(sess.id, fullPrompt, { explicitOwnerTurn: false });
-      } catch (err) {
-        if (!settled) {
-          settled = true;
-          cleanup();
-          rejectStep(err);
-        }
-      }
-    });
-  };
-
-  let hubRef: KernelWsHub | null = null;
-  const activeCookieWsClosers = new Map<string, Set<() => void>>();
-  // Short-lived single-use WS upgrade tickets (15s TTL) for cross-origin Tauri Desktop & allowlisted WebUI
-  const toPrincipalKey = (principal: AuthPrincipal): string =>
-    principal.kind === 'owner' ? 'owner' : `device:${principal.deviceId}`;
-  const makeRoomForSessionEntry = <V extends { readonly expiresAt: number; readonly principalKey: string }>(
-    map: Map<string, V>,
-    principalKey: string,
-    maxTotal: number,
-    maxPerDevice: number,
-    nowMs: number,
-    onEvict?: (key: string) => void,
-  ): boolean => {
-    const removeKey = (key: string): void => {
-      map.delete(key);
-      onEvict?.(key);
     };
-    for (const [k, v] of [...map.entries()]) {
-      if (v.expiresAt <= nowMs) {
-        removeKey(k);
-      }
-    }
-    const isOwner = principalKey === 'owner';
-    if (!isOwner) {
-      const ownKeys: string[] = [];
-      for (const [k, v] of map.entries()) {
-        if (v.principalKey === principalKey) ownKeys.push(k);
-      }
-      let ownCount = ownKeys.length;
-      let idx = 0;
-      while (ownCount >= maxPerDevice && idx < ownKeys.length) {
-        const oldestOwn = ownKeys[idx]!;
-        idx += 1;
-        if (map.has(oldestOwn)) {
-          removeKey(oldestOwn);
-          ownCount -= 1;
-        }
-      }
-    }
-    while (map.size >= maxTotal) {
-      if (isOwner) {
-        let victimKey: string | undefined;
-        for (const [k, v] of map.entries()) {
-          if (v.principalKey !== 'owner') {
-            victimKey = k;
-            break;
-          }
-        }
-        if (victimKey === undefined) {
-          victimKey = map.keys().next().value;
-        }
-        if (victimKey === undefined) break;
-        removeKey(victimKey);
-      } else {
-        let ownOldestKey: string | undefined;
-        for (const [k, v] of map.entries()) {
-          if (v.principalKey === principalKey) {
-            ownOldestKey = k;
-            break;
-          }
-        }
-        if (ownOldestKey === undefined) {
-          return false;
-        }
-        removeKey(ownOldestKey);
-      }
-    }
-    return true;
-  };
-  const wsTickets = new Map<string, { readonly rawToken: string; readonly origin: string | null; readonly expiresAt: number; readonly principalKey: string; readonly cookieId?: string | undefined }>();
-  const MAX_WS_TICKETS = 512;
-  const MAX_WS_TICKETS_PER_DEVICE = 32;
-  const WS_TICKET_TTL_MS = 15_000;
-  const activeWsOutboxes = new Set<WebSocketOutbox>();
-  let wsEventsDropped = 0;
-  const disconnectSseDevice = (deviceId?: string, authKind?: DeviceAuthKind): void => {
-    for (const client of [...activeSseClients]) {
-      if (!client.deviceId) continue;
-      if (authKind !== undefined && client.authKind !== authKind) continue;
-      if (deviceId === undefined || client.deviceId === deviceId) {
-        activeSseClients.delete(client);
-        try { client.close(); } catch { /* already closed */ }
-      }
-    }
-  };
-  const disconnectWsDevice = (deviceId?: string, authKind?: DeviceAuthKind): void => {
-    for (const entry of [...activeDeviceWsEntries]) {
-      if (authKind !== undefined && entry.authKind !== authKind) continue;
-      if (deviceId === undefined || entry.deviceId === deviceId) {
-        activeDeviceWsEntries.delete(entry);
-        try { entry.close(); } catch { /* already closed */ }
-      }
-    }
-    if (authKind === undefined) {
-      hubRef?.disconnectDevice(deviceId);
-    }
-  };
-  const revokeCookieConnections = (cookieId: string): void => {
-    for (const [ticketKey, ticketVal] of [...wsTickets.entries()]) {
-      if (ticketVal.cookieId === cookieId) {
-        wsTickets.delete(ticketKey);
-      }
-    }
-    for (const client of [...activeSseClients]) {
-      if (client.cookieId === cookieId) {
-        activeSseClients.delete(client);
-        try { client.close(); } catch { /* already closed */ }
-      }
-    }
-    const wsSet = activeCookieWsClosers.get(cookieId);
-    if (wsSet) {
-      activeCookieWsClosers.delete(cookieId);
-      for (const closeFn of [...wsSet]) {
-        try { closeFn(); } catch { /* already closed */ }
-      }
-    }
-  };
-  // HttpOnly browser session cookies bound to the live underlying credential so revocation,
-  // module disablement, and live peer-ceiling changes take effect immediately on EVERY request.
-  const browserSessions = new Map<string, { readonly rawToken: string; readonly principalKey: string; readonly deviceId?: string | undefined; readonly expiresAt: number }>();
-  const MAX_BROWSER_SESSIONS = 256;
-  const MAX_BROWSER_SESSIONS_PER_DEVICE = 16;
-  const BROWSER_SESSION_TTL_MS = options.browserSessionTtlMs ?? (12 * 60 * 60 * 1000);
-  const isCookieSessionAlive = (cookieId: string | undefined): boolean => {
-    if (!cookieId) return true;
-    const entry = browserSessions.get(cookieId);
-    if (!entry || clockNow() > entry.expiresAt) {
-      if (entry) browserSessions.delete(cookieId);
-      revokeCookieConnections(cookieId);
-      return false;
-    }
-    return true;
-  };
-  const revokeBrowserSessions = (deviceId?: string, authKind?: DeviceAuthKind): void => {
-    for (const [cookieId, entry] of [...browserSessions.entries()]) {
-      if (!entry.deviceId) continue;
-      if (authKind !== undefined && deviceAuthKindFromToken(entry.rawToken) !== authKind) continue;
-      if (deviceId === undefined || entry.deviceId === deviceId) {
-        browserSessions.delete(cookieId);
-        revokeCookieConnections(cookieId);
-      }
-    }
-    const targetKey = deviceId === undefined ? undefined : `device:${deviceId}`;
-    for (const [ticketKey, ticketVal] of [...wsTickets.entries()]) {
-      if (ticketVal.principalKey === 'owner') continue;
-      if (authKind !== undefined && deviceAuthKindFromToken(ticketVal.rawToken) !== authKind) continue;
-      if (targetKey === undefined || ticketVal.principalKey === targetKey) {
-        wsTickets.delete(ticketKey);
-      }
-    }
-  };
-  const isDaemonIdle = (): boolean => {
-    if (daemonStopped || sink.isClosed()) return false;
-    if (activeTurnCount > 0 || engine.getOutboxWorkerStats().activeEffects > 0) return false;
-    if (sink.getNextOutboxDelayMs() !== null) return false;
-    return !sink.listSessions().some((s) => s.status === 'running' || s.status === 'waiting_approval');
-  };
-  let stopDaemonRef: (() => Promise<void>) | undefined;
-  const defaultUpdaterBinaryPath = options.autoUpdate?.binaryPath ?? resolveDefaultRollbackTargets(options)?.[0]?.path;
-  const autoUpdater = new DaemonAutoUpdater({
-    currentVersion: DAEMON_VERSION,
-    ...(defaultUpdaterBinaryPath ? { binaryPath: defaultUpdaterBinaryPath } : {}),
-    ...(options.autoUpdate ?? {}),
-    releasesUrlNow: options.autoUpdate?.releasesUrlNow ?? (() => {
-      if (sink.hasSetting('update.releasesUrl')) {
-        const saved = sink.getSetting<unknown>('update.releasesUrl', null);
-        return typeof saved === 'string' && saved.trim() ? saved.trim() : undefined;
-      }
-      return options.autoUpdate?.releasesLatestUrl;
-    }),
-    isIdle: options.autoUpdate?.isIdle ?? isDaemonIdle,
-    describeActiveWork: options.autoUpdate?.describeActiveWork ?? (() => {
-      if (daemonStopped || sink.isClosed()) return ['daemon:stopping'];
-      const active: string[] = [];
-      for (const s of sink.listSessions()) {
-        if (s.status === 'running' || s.status === 'waiting_approval') {
-          active.push(`session:${s.id}`);
-        }
-      }
-      if (active.length === 0 && sink.getNextOutboxDelayMs() !== null) {
-        active.push('outbox:pending');
-      }
-      return active;
-    }),
-    getRejectedVersion: options.autoUpdate?.getRejectedVersion ?? (() => bootRollback.getRejectedVersion()),
-    stopGracefully: options.autoUpdate?.stopGracefully ?? (async () => { await stopDaemonRef?.(); }),
-    onInstalled: (fromVersion, toVersion) => {
-      bootRollback.recordPreviousVersion(fromVersion, toVersion);
-      options.autoUpdate?.onInstalled?.(fromVersion, toVersion);
-    },
-    onReceipt: (receipt) => {
-      bootRollback.appendReceipt(receipt);
-      options.autoUpdate?.onReceipt?.(receipt);
-    },
-  });
-  autoUpdaterCleanupRef = autoUpdater;
+    const applyClusterStateToLocal = (): void => {
+      const cluster = live.clusterService;
+      if (!cluster || !cluster.group.getStatus().inGroup || isApplyingClusterState) return;
+      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
+      isApplyingClusterState = true;
+      let needsPromptCacheWarmingRefresh = false;
+      let needsTierModelsRefresh = false;
+      let needsDecisionRefresh = false;
+      let needsEmbeddingsRefresh = false;
+      let needsPermissionEvict = false;
+      let emitSettingsUpdated = false;
+      const moduleToggleTargets = new Map<string, boolean>();
+      try {
+        // 1. Apply replicated CRDT config entries to local daemon settings & live subsystems
+        const replica = cluster.group.getConfigReplica();
+        const entries = replica.entries;
+        const permModeEntry = entries['permissions.mode'];
+        const autonomyEntry = entries['autonomy.level'];
+        const neverRunAutoEntry = entries['automation.neverRunPatterns'];
+        const neverRunPermEntry = entries['permissions.neverRun'];
 
-  // Opt-in module catalog (built-in opt-in modules + any caller-supplied modules)
-  const optInMap = new Map<string, OptInModuleEntry>();
-  for (const entry of createDefaultOptInCatalog({
-    db: sink.db,
-    dataDir,
-    exposure,
-    isNonOwnerSession: (sid) => engine.getSessionOverrides(sid)?.turnInputParty?.party === 'other' || isPeerExposed(sid),
-    hasAnyNonOwnerSession: () => peerExposedSessions.size > 0 || sink.listSessions().some((s) => engine.getSessionOverrides(s.id)?.turnInputParty?.party === 'other'),
-    getSessionProjectId: (sid) => sink.getSession(sid)?.projectId,
-    taintLedger: policy.taintLedger,
-    judgmentPort: () => currentJudgmentPort,
-    secretResolver: (k) => secrets.resolveRef(k),
-    secretPort: {
-      get: (k) => secrets.get(k),
-      set: (k, v) => { secrets.set(k, v, 'daemon-needed'); },
-      delete: (k) => secrets.delete(k),
-      has: (k) => secrets.has(k),
-    },
-    getHostCeiling: () => {
-      const parsed = PermissionModeSchema.safeParse(sink.getSetting<unknown>('permissions.mode', 'jev-decides'));
-      return parsed.success ? parsed.data : 'ask';
-    },
-    getExtraSecrets: () => secretValuesProvider(),
-    sharedCardRedactor,
-    onBrowserReady: (ctrl) => { activeBrowserHandle = ctrl; },
-    onPaymentsReady: (handle) => { activePaymentsHandle = handle; },
-    onScheduleDue: (sched) => {
-      if (daemonStopped || sink.isClosed()) return;
-      const projects = sink.listProjects();
-      const project = projects[0];
-      if (!project) {
-        throw new Error(`Cannot dispatch schedule "${sched.name}": no project workspace is registered`);
+        // Resolve linked permissions.mode & autonomy.level together without downgrading `high` -> `medium`:
+        // `autonomy.level` is strictly more specific (`medium` and `high` both map to `jev-decides`).
+        // When both entries are present, non-deleted, and mutually consistent, ALWAYS prefer `autonomyEntry`.
+        // Otherwise choose the more recently updated entry (`updatedAt`), tie-breaking by `revision`.
+        let permChoice = permModeEntry ?? autonomyEntry;
+        if (permModeEntry && autonomyEntry) {
+          const parsedAutonomy = !autonomyEntry.deleted && typeof autonomyEntry.value === 'string'
+            ? parseAutonomyLevel(autonomyEntry.value)
+            : undefined;
+          const parsedMode = !permModeEntry.deleted
+            ? PermissionModeSchema.safeParse(permModeEntry.value)
+            : undefined;
+          if (
+            parsedAutonomy
+            && parsedMode?.success
+            && autonomyLevelToPermissionMode(parsedAutonomy) === parsedMode.data
+          ) {
+            permChoice = autonomyEntry;
+          } else if (autonomyEntry.updatedAt !== permModeEntry.updatedAt) {
+            permChoice = autonomyEntry.updatedAt > permModeEntry.updatedAt ? autonomyEntry : permModeEntry;
+          } else {
+            permChoice = autonomyEntry.revision >= permModeEntry.revision ? autonomyEntry : permModeEntry;
+          }
+        }
+        if (permChoice) {
+          if (permChoice.deleted) {
+            let deletedAny = false;
+            if (sink.hasSetting('permissions.mode')) {
+              sink.deleteSetting('permissions.mode');
+              notifySettingChanged('permissions.mode', undefined);
+              deletedAny = true;
+            }
+            if (sink.hasSetting('autonomy.level')) {
+              sink.deleteSetting('autonomy.level');
+              notifySettingChanged('autonomy.level', undefined);
+              deletedAny = true;
+            }
+            if (deletedAny) {
+              needsPermissionEvict = true;
+              emitSettingsUpdated = true;
+            }
+          } else if (permChoice.path === 'permissions.mode') {
+            const parsed = PermissionModeSchema.safeParse(permChoice.value);
+            if (parsed.success) {
+              const clampedMode = policy.clampPermissionMode(parsed.data);
+              const clampedAutonomy = policy.clampAutonomyLevel(permissionModeToAutonomyLevel(clampedMode));
+              const prevMode = sink.getSetting<unknown>('permissions.mode', undefined);
+              const prevAutonomy = sink.getSetting<unknown>('autonomy.level', undefined);
+              if (prevMode !== clampedMode) {
+                sink.setSetting('permissions.mode', clampedMode);
+                notifySettingChanged('permissions.mode', clampedMode);
+                needsPermissionEvict = true;
+                emitSettingsUpdated = true;
+              }
+              if (prevAutonomy !== clampedAutonomy) {
+                sink.setSetting('autonomy.level', clampedAutonomy);
+                notifySettingChanged('autonomy.level', clampedAutonomy);
+                needsPermissionEvict = true;
+                emitSettingsUpdated = true;
+              }
+            }
+          } else {
+            const parsed = typeof permChoice.value === 'string' ? parseAutonomyLevel(permChoice.value) : undefined;
+            if (parsed) {
+              const clampedLevel = policy.clampAutonomyLevel(parsed);
+              const clampedMode = policy.clampPermissionMode(autonomyLevelToPermissionMode(clampedLevel));
+              const prevLevel = sink.getSetting<unknown>('autonomy.level', undefined);
+              const prevMode = sink.getSetting<unknown>('permissions.mode', undefined);
+              if (prevLevel !== clampedLevel) {
+                sink.setSetting('autonomy.level', clampedLevel);
+                notifySettingChanged('autonomy.level', clampedLevel);
+                needsPermissionEvict = true;
+                emitSettingsUpdated = true;
+              }
+              if (prevMode !== clampedMode) {
+                sink.setSetting('permissions.mode', clampedMode);
+                notifySettingChanged('permissions.mode', clampedMode);
+                needsPermissionEvict = true;
+                emitSettingsUpdated = true;
+              }
+            }
+          }
+        }
+
+        // Resolve never-run patterns from either `automation.neverRunPatterns` or `permissions.neverRun`
+        const neverRunChoice =
+          neverRunAutoEntry && neverRunPermEntry
+            ? (
+                neverRunPermEntry.updatedAt !== neverRunAutoEntry.updatedAt
+                  ? (neverRunPermEntry.updatedAt > neverRunAutoEntry.updatedAt ? neverRunPermEntry : neverRunAutoEntry)
+                  : (neverRunPermEntry.revision > neverRunAutoEntry.revision ? neverRunPermEntry : neverRunAutoEntry)
+              )
+            : (neverRunAutoEntry ?? neverRunPermEntry);
+        if (neverRunChoice) {
+          if (applyReplicatedNeverRunPatterns(neverRunChoice.deleted, neverRunChoice.value)) {
+            emitSettingsUpdated = true;
+          }
+        }
+
+        const allowStubAgy = Boolean(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'));
+        const modulePerKeyRe = /^modules\.([A-Za-z0-9._-]+)\.enabled$/;
+
+        for (const entry of Object.values(entries)) {
+          if (
+            entry.path === 'automation.neverRunPatterns'
+            || entry.path === 'permissions.neverRun'
+            || entry.path === 'permissions.mode'
+            || entry.path === 'autonomy.level'
+          ) {
+            continue;
+          }
+          if (!classifyConfigPath(entry.path).replicate) continue;
+
+          if (entry.path === 'drivers.default') {
+            if (entry.deleted) {
+              if (sink.hasSetting(entry.path)) {
+                sink.deleteSetting(entry.path);
+                notifySettingChanged(entry.path, undefined);
+                emitSettingsUpdated = true;
+              }
+            } else {
+              const parsed = DriverIdSchema.safeParse(entry.value);
+              if (!parsed.success || (parsed.data === 'antigravity' && !allowStubAgy)) continue;
+              try {
+                assertDriverAllowedByManagedPolicy(parsed.data);
+              } catch {
+                continue;
+              }
+              const current = sink.getSetting<unknown>(entry.path, undefined);
+              if (current !== parsed.data) {
+                sink.setSetting(entry.path, parsed.data);
+                notifySettingChanged(entry.path, parsed.data);
+                emitSettingsUpdated = true;
+              }
+            }
+            continue;
+          }
+
+          if (entry.path === 'drivers.providers') {
+            if (entry.deleted) {
+              if (sink.hasSetting(entry.path)) {
+                sink.deleteSetting(entry.path);
+                notifySettingChanged(entry.path, undefined);
+                emitSettingsUpdated = true;
+              }
+            } else if (entry.value && typeof entry.value === 'object' && !Array.isArray(entry.value)) {
+              const canonicalMap: Record<string, DriverId> = {};
+              for (const [prov, val] of Object.entries(entry.value as Record<string, unknown>)) {
+                const parsed = DriverIdSchema.safeParse(val);
+                if (!parsed.success || (parsed.data === 'antigravity' && !allowStubAgy)) continue;
+                try {
+                  assertDriverAllowedByManagedPolicy(parsed.data);
+                  const canonical = assertProviderDriverCompatible(prov, parsed.data);
+                  canonicalMap[canonical] = parsed.data;
+                } catch {
+                  // skip invalid or policy-disallowed driver mapping
+                }
+              }
+              const current = sink.getSetting<unknown>(entry.path, undefined);
+              if (JSON.stringify(current) !== JSON.stringify(canonicalMap)) {
+                sink.setSetting(entry.path, canonicalMap);
+                notifySettingChanged(entry.path, canonicalMap);
+                emitSettingsUpdated = true;
+              }
+            }
+            continue;
+          }
+
+          if (entry.path === 'modules.enabled') {
+            if (!entry.deleted && Array.isArray(entry.value) && entry.value.every((v) => typeof v === 'string')) {
+              const allowedList: string[] = [];
+              for (const modId of entry.value) {
+                if (!optInMap.has(modId)) continue;
+                try {
+                  assertModuleAllowedByManagedPolicy(modId);
+                  if (!allowedList.includes(modId)) allowedList.push(modId);
+                } catch {
+                  // skip policy-prohibited module
+                }
+              }
+              // Never allow replicated `modules.enabled` to strip `mod-cluster` from persisted local config
+              if (
+                (registry.has('mod-cluster') || getEnabledModules().includes('mod-cluster'))
+                && !allowedList.includes('mod-cluster')
+              ) {
+                allowedList.push('mod-cluster');
+              }
+              const desiredSet = new Set(allowedList);
+              for (const modId of optInMap.keys()) {
+                if (modId === 'mod-cluster') continue;
+                const shouldBeEnabled = desiredSet.has(modId);
+                if (shouldBeEnabled !== registry.has(modId)) {
+                  moduleToggleTargets.set(modId, shouldBeEnabled);
+                }
+              }
+              // Persist ONLY currently active modules here; modules needing async enable/disable are
+              // updated in `modules.enabled` atomically by `reconcileReplicatedModuleToggle` on success
+              // so DB state never diverges from live `registry` on toggle failure.
+              const syncedActiveList = allowedList.filter((m) => m === 'mod-cluster' || registry.has(m));
+              for (const modId of optInMap.keys()) {
+                if (modId !== 'mod-cluster' && registry.has(modId) && moduleToggleTargets.get(modId) === false) {
+                  if (!syncedActiveList.includes(modId)) syncedActiveList.push(modId);
+                }
+              }
+              const current = sink.getSetting<unknown>(entry.path, undefined);
+              if (JSON.stringify(current) !== JSON.stringify(syncedActiveList)) {
+                sink.setSetting(entry.path, syncedActiveList);
+                notifySettingChanged(entry.path, syncedActiveList);
+                emitSettingsUpdated = true;
+              }
+            }
+            continue;
+          }
+
+          if (entry.path === 'decision.fallbacks' && !entry.deleted) {
+            if (!Array.isArray(entry.value)) continue;
+            const sanitizedFallbacks: Record<string, unknown>[] = [];
+            for (const item of entry.value) {
+              if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+              const rec = item as Record<string, unknown>;
+              const rawUrl = typeof rec['baseUrl'] === 'string' ? rec['baseUrl'].trim() : '';
+              if (!rawUrl) continue;
+              let safeFallbackUrl: string;
+              try {
+                safeFallbackUrl = assertSafeServiceBaseUrl(rawUrl, 'decision.fallbacks[].baseUrl');
+              } catch {
+                continue;
+              }
+              if (rec['secretKey'] !== undefined) {
+                if (typeof rec['secretKey'] !== 'string' || !isAllowedDecisionSecretKey(rec['secretKey'])) {
+                  // Fail closed: drop any replicated fallback targeting a non-allowlisted local secret/env key
+                  continue;
+                }
+                // Never allow cluster replication to forward a local vault secret key to a custom non-hosted endpoint
+                if (safeFallbackUrl !== HOSTED_BASE_URL) {
+                  continue;
+                }
+              }
+              if (safeFallbackUrl !== HOSTED_BASE_URL && rec['authentication'] !== 'none') {
+                // Non-hosted replicated fallbacks must run keyless so cluster peers cannot exfiltrate local keys
+                continue;
+              }
+              sanitizedFallbacks.push(rec);
+            }
+            const current = sink.getSetting<unknown>(entry.path, undefined);
+            if (JSON.stringify(current) !== JSON.stringify(sanitizedFallbacks)) {
+              sink.setSetting(entry.path, sanitizedFallbacks);
+              notifySettingChanged(entry.path, sanitizedFallbacks);
+              needsDecisionRefresh = true;
+              emitSettingsUpdated = true;
+            }
+            continue;
+          }
+
+          // Block cluster replication from redirecting secret-bearing decision/embedding baseUrls to arbitrary hosts
+          if ((entry.path === 'decision.baseUrl' || entry.path === 'decision.lowStakesBaseUrl') && !entry.deleted) {
+            if (typeof entry.value !== 'string' || !entry.value.trim()) continue;
+            try {
+              const safeUrl = assertSafeServiceBaseUrl(entry.value.trim(), entry.path);
+              if (safeUrl !== HOSTED_BASE_URL) continue;
+            } catch {
+              continue;
+            }
+          }
+
+          if (entry.path === 'embeddings.baseUrl' && !entry.deleted) {
+            if (typeof entry.value !== 'string' || !entry.value.trim()) continue;
+            try {
+              const safeUrl = assertSafeServiceBaseUrl(entry.value.trim(), 'embeddings.baseUrl');
+              if (!ALLOWED_REPLICATED_EMBEDDING_ORIGINS.has(new URL(safeUrl).origin)) {
+                continue;
+              }
+            } catch {
+              continue;
+            }
+          }
+
+          if (entry.path === 'decision.secretKey' && !entry.deleted) {
+            if (typeof entry.value !== 'string' || !isAllowedDecisionSecretKey(entry.value)) {
+              continue;
+            }
+          }
+
+          if (entry.path === 'embeddings.secretKey' && !entry.deleted) {
+            if (typeof entry.value !== 'string' || !isAllowedEmbeddingsSecretKey(entry.value)) {
+              continue;
+            }
+          }
+
+          let changed = false;
+          if (entry.deleted) {
+            if (sink.hasSetting(entry.path)) {
+              sink.deleteSetting(entry.path);
+              notifySettingChanged(entry.path, undefined);
+              changed = true;
+            }
+          } else {
+            const current = sink.getSetting<unknown>(entry.path, undefined);
+            if (JSON.stringify(current) !== JSON.stringify(entry.value)) {
+              sink.setSetting(entry.path, entry.value);
+              notifySettingChanged(entry.path, entry.value);
+              changed = true;
+            }
+          }
+
+          const modToggleMatch = modulePerKeyRe.exec(entry.path);
+          if (modToggleMatch && modToggleMatch[1]) {
+            const modId = modToggleMatch[1];
+            if (optInMap.has(modId) && modId !== 'mod-cluster' && !entry.deleted && typeof entry.value === 'boolean') {
+              if (entry.value !== registry.has(modId)) {
+                moduleToggleTargets.set(modId, entry.value);
+              }
+            }
+          }
+
+          if (changed) {
+            if (entry.path.startsWith('promptCache.warming.') || entry.path.startsWith('promptCache.')) {
+              needsPromptCacheWarmingRefresh = true;
+            }
+            if (entry.path === 'routing.tierModels' || entry.path.startsWith('routing.')) {
+              needsTierModelsRefresh = true;
+            }
+            if (entry.path.startsWith('decision.')) {
+              needsDecisionRefresh = true;
+            }
+            if (entry.path.startsWith('embeddings.')) {
+              needsEmbeddingsRefresh = true;
+            }
+            if (
+              entry.path.startsWith('model.')
+              || entry.path.startsWith('drivers.')
+              || entry.path.startsWith('routing.')
+              || entry.path.startsWith('promptCache.')
+              || entry.path.startsWith('embeddings.')
+              || entry.path.startsWith('modules.')
+              || entry.path.startsWith('ui.')
+              || entry.path.startsWith('voice.')
+              || entry.path.startsWith('decision.')
+              || entry.path.startsWith('automation.')
+            ) {
+              emitSettingsUpdated = true;
+            }
+          }
+        }
+
+        // 2. Refresh live daemon subsystems affected by replicated v4 settings
+        if (needsPromptCacheWarmingRefresh) {
+          try {
+            updatePromptCacheWarming();
+          } catch { /* ignore */ }
+        }
+        if (needsTierModelsRefresh) {
+          try {
+            updateTierModels();
+          } catch { /* ignore */ }
+        }
+        if (needsPermissionEvict) {
+          try {
+            policy.clearSemanticCache();
+          } catch { /* ignore */ }
+          for (const [sid, active] of [...activeDriverSessions.entries()]) {
+            if (active.session.driverId !== 'native') {
+              if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
+              void active.session.stop().catch(() => {});
+            }
+          }
+        }
+        if (needsDecisionRefresh) {
+          void refreshJudgmentAndCalibration().catch(() => {});
+        }
+        if (needsEmbeddingsRefresh) {
+          void refreshEmbeddingProvidersAsync().catch(() => {});
+        }
+        for (const [modId, desiredEnabled] of moduleToggleTargets.entries()) {
+          void reconcileReplicatedModuleToggle(modId, desiredEnabled).catch(() => {});
+        }
+        if (emitSettingsUpdated && !sink.isClosed()) {
+          sink.commit([{
+            event: {
+              type: 'settings.updated',
+              permissionMode: policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides')),
+              autonomyLevel: policy.clampAutonomyLevel(sink.getAutonomyLevel()),
+              defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
+              providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
+            },
+          }]);
+        }
+
+        // 3. Apply replicated authority revocations for paired devices
+        const doc = cluster.group.getAuthorityDocument();
+        if (doc && live.remoteAccessService) {
+          for (const entry of Object.values(doc.entries)) {
+            if (entry.kind !== 'device-token') continue;
+            if (isEffectivelyRevoked(doc, 'device-token', entry.id)) {
+              if (live.remoteAccessService.isDeviceActive(entry.id)) {
+                try {
+                  live.remoteAccessService.revokeDevice(entry.id);
+                } catch { /* ignore */ }
+                auth.revokeBrowserSessions(entry.id, 'device');
+                auth.disconnectWsDevice(entry.id, 'device');
+                auth.disconnectSseDevice(entry.id, 'device');
+                auth.severRevokedRelayPipes('cluster-device-revoked');
+              }
+            }
+          }
+        }
+      } finally {
+        isApplyingClusterState = false;
       }
-      const session = engine.createSession({ projectId: project.id, title: `Schedule: ${sched.name}` });
-      triggerOriginSessions.add(session.id);
-      engine.sendMessage(session.id, sched.prompt, { explicitOwnerTurn: false });
-    },
-    getTimeZone: () => ownerProfileStore?.get()?.timezone,
-    onWatcherChanges: (changes) => {
-      if (daemonStopped || sink.isClosed()) return;
-      if (!triggersEngine) return;
-      const project = sink.listProjects()[0];
-      for (const ch of changes) {
-        const payload = JSON.stringify({
-          watcherId: ch.watcherId,
-          path: ch.path,
-          label: ch.label,
-          eventKind: ch.eventKind,
-          previousHash: ch.previousHash,
-          currentHash: ch.currentHash,
+    };
+
+    // Assemble typed DaemonContext shared cleanly across MCP manager, Turn pipeline, RPC modules, and HTTP router
+    const daemonCtx: DaemonContext = {
+      version: DAEMON_VERSION,
+      host,
+      requestedPort,
+      dataDir,
+      dbPath,
+      token,
+      options,
+      clockNow,
+      managedPolicy,
+      allowThirdPartyPlugins,
+      daemonShutdownAbort,
+      secrets,
+      sink,
+      policy,
+      engine,
+      tools,
+      registry,
+      drivers,
+      nativeDriver,
+      harnessProviderService,
+      fleet,
+      pluginHost,
+      exposure,
+      bootRollback,
+      autoUpdater,
+      live,
+      auth,
+      containment,
+      activeDriverSessions,
+      activeSubscriptionFlows,
+      cleanupSubscriptionFlow,
+      activeMcpToolCallStorage,
+      turnVirtualModelOverridesStorage,
+      pendingMcpOAuthFlows,
+      mcpClients,
+      mcpServerLocks,
+      mcpPinStore,
+      phoneCommandStore,
+      pendingPhoneCommands,
+      phoneCommandResults,
+      failedBootModules,
+      activePreviewTunnels,
+      activeRemotePowerIds,
+      activeTurnPowerReasons,
+      githubWebhookDeduplicator,
+      skillsDeltaTrackers,
+      skillsTurnOneRendered,
+      skillsTurnOneIndex,
+      getTurnInjectionHistory,
+      sessionCwdCache,
+      pausedFleetSessions,
+      pendingContextEdits,
+      delegatedChildSessions,
+      delegationDepth,
+      triggerOriginSessions,
+      activeTriggerSlotSessions,
+      codeIndexStores,
+      codeIndexSchedulers,
+      optInMap,
+      moduleLifecycleLocks,
+      sessionMutationLocks,
+      getBoundPort,
+      hasOsContainment,
+      secretValuesProvider,
+      assertDriverAllowedByManagedPolicy,
+      assertModuleAllowedByManagedPolicy,
+      assertSessionTurnDriverAllowed,
+      buildManagedPolicySummary,
+      buildJevEvaluator,
+      buildJevEvaluatorAsync,
+      refreshJudgmentAndCalibration,
+      reloadCalibrationIfDiskChanged,
+      getProtectedContractWorktreePaths,
+      computeDecisionDrift,
+      resolveEmbeddingProvider,
+      refreshEmbeddingProviders,
+      refreshEmbeddingProvidersAsync,
+      updatePromptCacheWarming,
+      updateTierModels,
+      runPreSessionHooks,
+      runPreTurnHooksForSteer,
+      syncClusterSetting,
+      syncClusterNeverRunRules,
+      syncClusterDevices,
+      syncObservedFleetProcesses,
+      isSurfaceLeader,
+      markTriggerOrigin,
+      isTriggerOrigin,
+      markDelegatedChild,
+      releaseDelegatedChild,
+      deleteSessionProvenance,
+      tryAcquireTriggerSlotForSession,
+      releaseTriggerSlotForSession,
+      resolveTargetProject,
+      resolveSessionCwd,
+      screenUntrustedContent,
+      notifySettingChanged,
+      reconcileRelayReachability,
+      getEnabledModules,
+      createContainedOptInModule,
+      handleCiFailure,
+      handleChannelInbound: async () => {},
+      connectAndPersistMcpServer: async () => { throw new Error('MCP manager not initialized'); },
+      evictExternalDriverSessionsForMcpChange: async () => {},
+      collectDriverMcpSpecs: () => [],
+      markPeerExposed: () => {},
+      clearPeerExposed: () => {},
+      isPeerExposed: () => false,
+      narrowSessionCeiling: () => {},
+      spawnDelegatedSession: async () => { throw new Error('Turn pipeline not initialized'); },
+    };
+
+    const mcpManager = createDaemonMcpManager(daemonCtx);
+    daemonCtx.connectAndPersistMcpServer = mcpManager.connectAndPersistMcpServer;
+    daemonCtx.evictExternalDriverSessionsForMcpChange = mcpManager.evictExternalDriverSessionsForMcpChange;
+    daemonCtx.collectDriverMcpSpecs = mcpManager.collectDriverMcpSpecs;
+
+    const turnPipeline = createDaemonTurnPipeline(daemonCtx);
+    isPeerExposedRef = turnPipeline.isPeerExposed;
+    daemonCtx.markPeerExposed = turnPipeline.markPeerExposed;
+    daemonCtx.clearPeerExposed = turnPipeline.clearPeerExposed;
+    daemonCtx.isPeerExposed = turnPipeline.isPeerExposed;
+    daemonCtx.narrowSessionCeiling = turnPipeline.narrowSessionCeiling;
+    daemonCtx.spawnDelegatedSession = turnPipeline.spawnDelegatedSession;
+
+    const handleChannelInbound = async (msg: {
+      readonly channelId: string;
+      readonly sender: string;
+      readonly content: string;
+      readonly sessionId?: string | undefined;
+    }): Promise<void> => {
+      if (live.daemonStopped || sink.isClosed()) return;
+      if (!isSurfaceLeader('channels')) return;
+      const screenedSender = await screenUntrustedContent(`channel-sender:${msg.channelId}`, msg.sender);
+      const screened = await screenUntrustedContent(`channel:${msg.channelId}`, msg.content);
+      const safeSender = (screenedSender.held ? 'untrusted-sender' : screenedSender.text).replace(/[\r\n]+/g, ' ').trim() || 'untrusted-sender';
+      const isHeld = screenedSender.held || screened.held;
+      const holdReason = screenedSender.held
+        ? (screenedSender.holdReason ?? 'protected-sender')
+        : (screened.holdReason ?? 'protected-input');
+      let targetSessionId: string | undefined;
+      if (msg.sessionId && sink.getSession(msg.sessionId)) {
+        targetSessionId = msg.sessionId;
+      } else {
+        let project: ProjectRecord | undefined;
+        try {
+          project = resolveTargetProject(undefined, `route inbound channel "${msg.channelId}"`);
+        } catch {
+          project = undefined;
+        }
+        if (project) {
+          try {
+            await runPreSessionHooks({
+              projectId: project.id,
+              title: `Channel: ${safeSender.slice(0, 32)}`,
+              cwd: project.path,
+              source: 'channel',
+            });
+          } catch {
+            return;
+          }
+          if (live.daemonStopped || sink.isClosed()) return;
+          const created = engine.createSession({ projectId: project.id, title: `Channel: ${safeSender.slice(0, 32)}` });
+          targetSessionId = created.id;
+        }
+      }
+      if (targetSessionId) {
+        const lockedTargetSessionId = targetSessionId;
+        await withKeyedLock(sessionMutationLocks, lockedTargetSessionId, async () => {
+          if (live.daemonStopped || sink.isClosed() || !sink.getSession(lockedTargetSessionId)) return;
+          markTriggerOrigin(lockedTargetSessionId);
+          turnPipeline.narrowSessionCeiling(lockedTargetSessionId, undefined, {
+            permissionMode: 'plan',
+            turnInputParty: { party: 'other', who: safeSender },
+          });
+          exposure.record(lockedTargetSessionId, 'channel', msg.channelId);
+          policy.taintLedger.recordRead(lockedTargetSessionId, 'channel', msg.channelId, `${safeSender}\n${screened.text}`);
+          const cached = activeDriverSessions.get(lockedTargetSessionId);
+          if (cached) {
+            activeDriverSessions.delete(lockedTargetSessionId);
+            await cached.session.stop().catch(() => {});
+          }
+          if (live.daemonStopped || sink.isClosed() || !sink.getSession(lockedTargetSessionId)) return;
+          if (isHeld) {
+            // Fail closed: quarantine held channel sender/content and NEVER inject verbatim into a model turn
+            sink.commit([{
+              sessionId: lockedTargetSessionId,
+              event: {
+                type: 'message.upserted',
+                message: {
+                  id: `ch_hold_${Date.now().toString(36)}`,
+                  sessionId: lockedTargetSessionId,
+                  role: 'system',
+                  content: `[Inbound channel "${msg.channelId}" message from ${safeSender} quarantined by security screening: ${holdReason}]`,
+                  deliveryState: 'sent',
+                  createdAt: Date.now(),
+                  updatedAt: Date.now(),
+                },
+              },
+            }]);
+            return;
+          }
+          engine.sendMessage(lockedTargetSessionId, `[Channel ${msg.channelId} from ${safeSender}]: ${screened.text}`, { explicitOwnerTurn: false });
         });
-        void triggersEngine.evaluateAndExecute('watcher.changed', payload).then((outcomes) => {
-          if (daemonStopped || sink.isClosed() || !project || outcomes.length === 0) return;
+      }
+    };
+    daemonCtx.handleChannelInbound = handleChannelInbound;
+
+    turnPipeline.wireLifecycleHooks();
+    turnPipeline.registerCoreTools();
+    turnPipeline.wireTurnExecutor();
+
+    // Live `mod-triggers` EventSink evaluation handler, wired via `ModuleContext.subscribeEvents` so
+    // it attaches only while `mod-triggers` is enabled and detaches cleanly on module unload.
+    const handleTriggerBusEvent = (env: import('@goodvibes/contracts').EventEnvelope): void => {
+      if (live.daemonStopped || sink.isClosed() || !live.triggersEngine || !env.sessionId) return;
+      const ev = env.event;
+      const isUntrustedTriggerSource = Boolean(
+        isTriggerOrigin(env.sessionId)
+        || engine.getSessionOverrides(env.sessionId)?.turnInputParty?.party === 'other'
+        || turnPipeline.isPeerExposed(env.sessionId)
+        || exposure.isExposed(env.sessionId),
+      );
+      if (isUntrustedTriggerSource) return;
+      if (ev.type === 'turn.completed' || ev.type === 'turn.failed' || ev.type === 'approval.requested' || ev.type === 'checkpoint.created') {
+        const payloadText = JSON.stringify(ev);
+        const sourceSession = sink.getSession(env.sessionId);
+        let project: ProjectRecord | undefined;
+        try {
+          project = resolveTargetProject(sourceSession?.projectId, `dispatch trigger for ${ev.type}`, { sessionId: env.sessionId });
+        } catch {
+          project = undefined;
+        }
+        const capturedTrigEngine = live.triggersEngine;
+        void capturedTrigEngine.evaluateAndExecute(ev.type, payloadText).then(async (outcomes) => {
+          if (
+            live.daemonStopped
+            || sink.isClosed()
+            || !project
+            || outcomes.length === 0
+            || live.triggersEngine !== capturedTrigEngine
+            || capturedTrigEngine.isDisposed()
+          ) {
+            return;
+          }
           for (const outcome of outcomes) {
-            if (outcome.rule.grantId) continue; // Executed via pinned Action Grant
-            const s = engine.createSession({ projectId: project.id, title: `Watcher: ${outcome.rule.name}` });
-            triggerOriginSessions.add(s.id);
-            engine.sendMessage(s.id, outcome.rule.actionPrompt.replace(/\{\{path\}\}/g, () => ch.path), { explicitOwnerTurn: false });
+            if (outcome.rule.grantId) continue; // Already executed via pinned action grant
+            try {
+              await runPreSessionHooks({
+                projectId: project.id,
+                title: `Trigger: ${outcome.rule.name}`,
+                cwd: project.path,
+                source: 'trigger',
+              });
+            } catch {
+              continue;
+            }
+            if (
+              live.daemonStopped
+              || sink.isClosed()
+              || live.triggersEngine !== capturedTrigEngine
+              || capturedTrigEngine.isDisposed()
+            ) {
+              return;
+            }
+            const sess = engine.createSession({ projectId: project.id, title: `Trigger: ${outcome.rule.name}` });
+            if (!tryAcquireTriggerSlotForSession(sess.id)) {
+              try { engine.deleteSession(sess.id); } catch { /* ignore */ }
+              continue;
+            }
+            markTriggerOrigin(sess.id);
+            try {
+              engine.sendMessage(sess.id, outcome.rule.actionPrompt, { explicitOwnerTurn: false });
+            } catch {
+              releaseTriggerSlotForSession(sess.id);
+            }
           }
         }).catch(() => {});
       }
-    },
-    launchContractAttempt: async (req) => {
-      if (daemonStopped || sink.isClosed()) {
-        throw new Error('Daemon shutting down');
+    };
+
+    // Seed sessionCwdCache for any sessions persisted before daemon restart so `post-session` hooks always see `cwd`
+    for (const existingSess of sink.listSessions()) {
+      const existingCwd = existingSess.worktreePath ?? sink.listProjects().find((pr) => pr.id === existingSess.projectId)?.path;
+      if (existingCwd) {
+        sessionCwdCache.set(existingSess.id, existingCwd);
       }
-      const spawned = spawnDelegatedSession(req);
-      return { sessionId: spawned.sessionId };
-    },
-    hasDecisionId: (id) => Boolean(decisionLog.get(id)),
-    onContractsReady: (eng) => { contractsEngine = eng; },
-    workflowStepRunner: runWorkflowStepInDaemon,
-    onWatchersReady: (reg) => { watchersRegistry = reg; },
-    onHooksReady: (eng) => { hooksEngine = eng; },
-    onMemoryReady: (h) => { memoryHandle = h; },
-    onKnowledgeReady: (st) => { knowledgeStore = st; },
-    isIdle: isDaemonIdle,
-    onObserveReady: (svc) => { observeService = svc; },
-    onRemoteAccessReady: (svc) => {
-      remoteAccessService = svc;
-      if (relayReachabilityController) {
-        try { relayReachabilityController.dispose(); } catch { /* ignore */ }
-        setRelayReachabilityController(null);
+    }
+
+    // Subscribe to EventSink for session cwd caching, plugin event bridging, `mod-remote-access` push alerts, and session cleanup
+    const unsubRuntimeEvents = sink.subscribe((env) => {
+      const ev = env.event;
+      if (ev.type === 'fleet.upserted' || ev.type === 'fleet.removed') {
+        fleet.syncFromEvent(ev);
       }
-      if (!svc) {
-        revokeBrowserSessions(undefined, 'device');
-        disconnectWsDevice(undefined, 'device');
-        disconnectSseDevice(undefined, 'device');
-        severRevokedRelayPipes('module-disabled');
-      } else {
-        setRelayReachabilityController(createRelayReachabilityForService(svc));
-        if (serverCleanupRef) {
-          void reconcileRelayReachability();
+      if (ev.type === 'session.created' || ev.type === 'session.updated') {
+        const sessCwd = ev.session.worktreePath ?? sink.listProjects().find((pr) => pr.id === ev.session.projectId)?.path;
+        if (sessCwd) {
+          sessionCwdCache.set(ev.session.id, sessCwd);
         }
       }
-    },
-    defaultRelayUrl: () => {
-      const configured = readConfiguredRelayUrl();
-      return configured || undefined;
-    },
-    isRelayedCaller: () => requestRelayedStorage.getStore() === true,
-    getRelayReachabilitySnapshot: () => relayReachabilityController?.snapshot() ?? null,
-    onRelayCodeRevoked: () => {
-      severRevokedRelayPipes('relay-code-revoked');
-    },
-    onRelayIdentityRotated: () => {
-      if (relayReachabilityController) {
-        relayReachabilityController.stop();
-        void reconcileRelayReachability();
+      if (pluginHost.hasEventSubscribers(ev.type)) {
+        void pluginHost.emitDaemonEvent(ev.type, env).catch(() => {});
       }
-    },
-    resolveWebAuthnPolicy: () => {
-      const boundPort = serverCleanupRef?.port ?? requestedPort;
-      const validatedOrigin = requestOriginStorage.getStore() ?? null;
-      const exp = resolveStepUpWebAuthnExpectations(boundPort, validatedOrigin);
-      return { rpId: exp.expectedRpId, expectedOrigins: exp.expectedOrigins };
-    },
-    isStepUpRequired: () => sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true,
-    onClusterReady: (svc) => {
-      clusterService = svc;
-    },
-    onPeerLinksReady: (st) => {
-      peerLinksStore = st;
-      if (!st) {
-        revokeBrowserSessions(undefined, 'peer');
-        disconnectWsDevice(undefined, 'peer');
-        disconnectSseDevice(undefined, 'peer');
+      if (ev.type === 'session.deleted') {
+        const deletedCwd = sessionCwdCache.get(ev.sessionId) ?? resolveSessionCwd(ev.sessionId);
+        sessionCwdCache.delete(ev.sessionId);
+        if (live.hooksEngine) {
+          void live.hooksEngine.dispatchAsync('post-session', 'session', {
+            cwd: deletedCwd,
+            sessionId: ev.sessionId,
+            summary: `Session ${ev.sessionId} deleted`,
+            eventPath: 'post:session:delete',
+          }).catch(() => {});
+        }
+        void pluginHost.runHooks('post-session', {
+          target: 'session',
+          cwd: deletedCwd,
+          sessionId: ev.sessionId,
+          summary: `Session ${ev.sessionId} deleted`,
+        }).catch(() => {});
+        turnPipeline.clearPeerExposed(ev.sessionId);
+        triggerOriginSessions.delete(ev.sessionId);
+        releaseTriggerSlotForSession(ev.sessionId);
+        delegationDepth.delete(ev.sessionId);
+        deleteSessionProvenance(ev.sessionId);
+        pausedFleetSessions.delete(ev.sessionId);
+        pendingContextEdits.delete(ev.sessionId);
+        skillsDeltaTrackers.delete(ev.sessionId);
+        skillsTurnOneRendered.delete(ev.sessionId);
+        skillsTurnOneIndex.delete(ev.sessionId);
+        inMemoryTurnInjectionHistory?.deleteSession(ev.sessionId);
+        persistentTurnInjectionHistory?.deleteSession(ev.sessionId);
+        if (activeSchedulePowerIds.has(ev.sessionId)) {
+          activeSchedulePowerIds.delete(ev.sessionId);
+          if (live.powerManager) {
+            void live.powerManager.setWorkSignal({
+              signal: 'activeSchedules',
+              action: 'decrement',
+              id: ev.sessionId,
+            }).catch(() => {});
+          }
+        }
+        nativeDriver?.compactionSnapshots.deleteSession(ev.sessionId);
+        live.activePaymentsHandle?.windows.cancelSessionWindows(ev.sessionId);
+        live.activePaymentsHandle?.cardStore.clearSessionSecurityCodes(ev.sessionId);
+        live.activePaymentsHandle?.redactor.disarmSession(ev.sessionId);
+        sharedCardRedactor.disarmSession(ev.sessionId);
+        live.activeBrowserHandle?.closePagesForSession(ev.sessionId);
+        if (delegatedChildSessions.has(ev.sessionId)) {
+          fleet.finishNode(`sub_${ev.sessionId}`, 'done', { allowOverwritePaused: true });
+          releaseDelegatedChild(ev.sessionId);
+        }
+        fleet.pruneBySessionId(ev.sessionId);
+        fleet.syncFromEvent(ev);
+        return;
       }
-    },
-    onDeviceRevoked: (deviceId, authKind) => {
-      revokeBrowserSessions(deviceId, authKind);
-      disconnectWsDevice(deviceId, authKind);
-      disconnectSseDevice(deviceId, authKind);
-      if (authKind !== 'peer') {
-        severRevokedRelayPipes('device-revoked');
+      if (ev.type === 'approval.requested') {
+        for (const fn of fleet.listNodes(false)) {
+          if (fn.sessionId === ev.approval.sessionId) {
+            fleet.setAttention(fn.id, { reason: 'approval', detail: ev.approval.summary });
+          }
+        }
+      } else if (ev.type === 'approval.resolved') {
+        for (const fn of fleet.listNodes(false)) {
+          if (fn.sessionId === ev.approval.sessionId) {
+            fleet.clearAttention(fn.id);
+          }
+        }
       }
-    },
-    getCallerPrincipal: () => {
-      const p = requestPrincipalStorage.getStore();
-      if (!p) return undefined;
-      return p.kind === 'owner' ? { kind: 'owner' } : { kind: 'device', deviceId: p.deviceId };
-    },
-    onTriggersReady: (eng) => { triggersEngine = eng; },
-    onCiWatchReady: (svc) => { ciWatchService = svc; },
-    decisionLog: () => decisionLog,
-    onOwnerProfileReady: (st) => { ownerProfileStore = st; },
-    readSetting: (key) => sink.getSetting<unknown>(key, undefined),
-    writeSetting: (key, value) => { sink.setSetting(key, value); },
-    subscribeSetting,
-    onPowerReady: (mgr) => {
-      powerManager = mgr;
-      if (mgr && activeTurnPowerReasons.size > 0) {
-        for (const [turnId, reason] of activeTurnPowerReasons) {
-          void mgr.setWorkSignal({
-            signal: 'activeTurns',
-            action: 'increment',
-            id: turnId,
-            reason,
+      if (
+        (ev.type === 'turn.completed' || ev.type === 'turn.failed' || ev.type === 'turn.cancelled')
+        && activeSchedulePowerIds.has(ev.sessionId)
+      ) {
+        activeSchedulePowerIds.delete(ev.sessionId);
+        if (live.powerManager) {
+          void live.powerManager.setWorkSignal({
+            signal: 'activeSchedules',
+            action: 'decrement',
+            id: ev.sessionId,
           }).catch(() => {});
         }
       }
-    },
-    onPowerWake: (ev) => {
-      if (daemonStopped || sink.isClosed()) return;
-      if (clusterService) {
+      if (
+        (ev.type === 'turn.completed' || ev.type === 'turn.failed' || ev.type === 'turn.cancelled')
+        && activeTriggerSlotSessions.has(ev.sessionId)
+      ) {
+        releaseTriggerSlotForSession(ev.sessionId);
+      }
+      if (
+        (ev.type === 'turn.completed' || ev.type === 'turn.failed' || ev.type === 'turn.cancelled')
+        && delegatedChildSessions.has(ev.sessionId)
+        && !pausedFleetSessions.has(ev.sessionId)
+        && sink.listQueued(ev.sessionId).length === 0
+      ) {
+        fleet.finishNode(`sub_${ev.sessionId}`, ev.type === 'turn.failed' ? 'error' : 'done');
+        releaseDelegatedChild(ev.sessionId);
+      }
+      if (live.remoteAccessService) {
+        if (ev.type === 'approval.requested') {
+          void live.remoteAccessService.dispatchPushToAll({
+            title: `Approval needed: ${ev.approval.toolName}`,
+            body: ev.approval.summary,
+            data: {
+              kind: 'approval',
+              approvalId: ev.approval.id,
+              sessionId: ev.approval.sessionId,
+              toolName: ev.approval.toolName,
+              riskClass: ev.approval.riskClass,
+            },
+          }).catch(() => {});
+        } else if (ev.type === 'turn.completed') {
+          void live.remoteAccessService.dispatchPushToAll({
+            title: 'GoodVibes turn completed',
+            body: ev.content.slice(0, 140) || 'Completed',
+            data: {
+              kind: 'completion',
+              sessionId: ev.sessionId,
+              turnId: ev.turnId,
+            },
+          }).catch(() => {});
+        }
+      }
+    });
+    unsubRuntimeCleanupRef = unsubRuntimeEvents;
+
+    for (const entry of createDefaultOptInCatalog({
+      db: sink.db,
+      dataDir,
+      exposure,
+      requireOsContainment: () => policy.requiresOsContainment(),
+      isNonOwnerSession: (sid) => engine.getSessionOverrides(sid)?.turnInputParty?.party === 'other' || turnPipeline.isPeerExposed(sid),
+      hasAnyNonOwnerSession: () => turnPipeline.hasPeerExposedSessions() || sink.listSessions().some((s) => engine.getSessionOverrides(s.id)?.turnInputParty?.party === 'other'),
+      isKnownSession: (sid) => {
+        const s = sink.getSession(sid);
+        return Boolean(s && s.status !== 'closed');
+      },
+      resolveCallerSessionId: () => requestPrincipalStorage.getStore()?.sessionId,
+      getSessionProjectId: (sid) => sink.getSession(sid)?.projectId,
+      githubForge: github,
+      taintLedger: policy.taintLedger,
+      judgmentPort: () => live.currentJudgmentPort,
+      secretResolver: (k) => secrets.resolveRef(k),
+      secretResolverAsync: (k) => secrets.resolveRefAsync(k),
+      screenUntrustedContent,
+      secretPort: {
+        get: (k) => secrets.get(k),
+        set: (k, v) => { secrets.set(k, v, 'daemon-needed'); },
+        delete: (k) => secrets.delete(k),
+        has: (k) => secrets.has(k),
+      },
+      secretsStore: secrets,
+      onOnePasswordReady: () => {
+        void refreshJudgmentAndCalibration().then(() => refreshEmbeddingProvidersAsync()).catch(() => {});
+      },
+      onTriggerBusEvent: handleTriggerBusEvent,
+      onClusterStateMutated: (method) => {
+        applyClusterStateToLocal();
+        // NEVER push local neverRun rules on `cluster.group.join` (when `!synced`): doing so would
+        // queue a held edit with `[]` that replays post-sync and wipes all owner neverRun rules cluster-wide!
+        // Only seed local neverRun rules when creating a brand-new cluster group.
+        if (method === 'cluster.group.create') {
+          if (policy.listNeverRunPatterns().length > 0) {
+            syncClusterNeverRunRules();
+          }
+          syncClusterDevices();
+        } else if (method === 'cluster.group.join') {
+          syncClusterDevices();
+        }
+      },
+      getHostCeiling: () => {
+        const parsed = PermissionModeSchema.safeParse(sink.getSetting<unknown>('permissions.mode', 'jev-decides'));
+        return policy.clampPermissionMode(parsed.success ? parsed.data : 'ask');
+      },
+      getExtraSecrets: () => secretValuesProvider(),
+      sharedCardRedactor,
+      onBrowserReady: (ctrl) => { live.activeBrowserHandle = ctrl; },
+      onPaymentsReady: (handle) => { live.activePaymentsHandle = handle; },
+      onScheduleDue: async (sched, runCtx) => {
+        if (live.daemonStopped || sink.isClosed() || runCtx?.signal.aborted || daemonShutdownAbort.signal.aborted) return;
+        if (!isSurfaceLeader('schedules')) return;
+        const project = resolveTargetProject(sched.projectId, `dispatch schedule "${sched.name}"`);
+        const hookAbortSentinel = Symbol('schedule-hook-abort');
         try {
-          clusterService.group.onWakeFromSuspend(ev.jumpMs ?? 0);
-        } catch {
-          // ignore cluster wake notification error
-        }
-      }
-      if (relayReachabilityController) {
-        void relayReachabilityController.onPowerWake().catch(() => {});
-      }
-    },
-    ...(options.powerManagerOptions ? { powerManagerOptions: options.powerManagerOptions } : {}),
-    onCiFailure: (target, checks) => {
-      if (daemonStopped || sink.isClosed()) return;
-      const project = sink.listProjects()[0];
-      const checkDetails = checks && checks.length > 0 ? formatFailingCheckSummary(checks) : '';
-      const summary = checkDetails || (target.failingChecks.length > 0 ? target.failingChecks.join(', ') : 'CI check failed');
-      if (remoteAccessService) {
-        void remoteAccessService.dispatchPushToAll({
-          title: `CI failed: ${target.owner}/${target.repo}@${target.ref}`,
-          body: summary.slice(0, 180),
-        }).catch(() => {});
-      }
-      if (project) {
-        const contractDetail = target.contractId ? contractsEngine?.getContractDetail(target.contractId) : undefined;
-        if (contractDetail?.contract.status === 'cancelled') {
-          return;
-        }
-        const contRes = ciWatchService?.beginContinuation({
-          watchId: target.id,
-          failingChecks: target.failingChecks,
-          logs: summary,
-          ...(contractDetail?.contract.goal ? { contractGoal: contractDetail.contract.goal } : {}),
-          ...(contractDetail?.contract.criteria?.length ? { acceptanceCriteria: contractDetail.contract.criteria } : {}),
-        });
-        if (contRes && !contRes.allowed) {
-          return;
-        }
-        try {
-          const s = engine.createSession({ projectId: project.id, title: `CI failure: ${target.owner}/${target.repo}@${target.ref}` });
-          triggerOriginSessions.add(s.id);
-          if (contRes?.continuation && ciWatchService) {
-            ciWatchService.completeContinuation(contRes.continuation.id, 'running', s.id);
+          const hookPromise = runPreSessionHooks({
+            projectId: project.id,
+            title: `Schedule: ${sched.name}`,
+            cwd: project.path,
+            source: 'schedule',
+          });
+          // Suppress unhandled rejection if aborted while hook is still running
+          void hookPromise.catch(() => {});
+          let onHookAbort: (() => void) | undefined;
+          try {
+            await Promise.race([
+              hookPromise,
+              new Promise<never>((_resolve, reject) => {
+                onHookAbort = (): void => {
+                  reject(hookAbortSentinel);
+                };
+                if (runCtx?.signal.aborted || daemonShutdownAbort.signal.aborted) {
+                  onHookAbort();
+                  return;
+                }
+                runCtx?.signal.addEventListener('abort', onHookAbort, { once: true });
+                daemonShutdownAbort.signal.addEventListener('abort', onHookAbort, { once: true });
+              }),
+            ]);
+          } finally {
+            if (onHookAbort) {
+              runCtx?.signal.removeEventListener('abort', onHookAbort);
+              daemonShutdownAbort.signal.removeEventListener('abort', onHookAbort);
+            }
           }
-          exposure.record(s.id, 'ci', `${target.owner}/${target.repo}`);
-          policy.taintLedger.recordRead(s.id, 'ci', `${target.owner}/${target.repo}`, summary);
-          const prompt = contRes?.repairPrompt
-            ?? `CI watch detected a failing check on ${target.owner}/${target.repo} (${target.ref}):\n${summary}\n\nInspect the failure and summarize root cause and recommended fix.`;
-          engine.sendMessage(s.id, prompt, { explicitOwnerTurn: false });
-        } catch {
-          if (contRes?.continuation && ciWatchService) {
-            ciWatchService.completeContinuation(contRes.continuation.id, 'failed');
-          }
-        }
-      }
-    },
-    onPromptTrigger: (outcome) => {
-      if (daemonStopped || sink.isClosed()) return;
-      const project = sink.listProjects()[0];
-      if (!project) return;
-      const sess = engine.createSession({ projectId: project.id, title: `Trigger: ${outcome.rule.name}` });
-      triggerOriginSessions.add(sess.id);
-      engine.sendMessage(sess.id, outcome.rule.actionPrompt, { explicitOwnerTurn: false });
-    },
-    onConsolidationReceipt: (receipt, formatted) => {
-      if (daemonStopped || sink.isClosed()) return;
-      if (remoteAccessService) {
-        void remoteAccessService.dispatchPushToAll({
-          title: 'Memory consolidation completed',
-          body: (formatted || `Merged ${receipt.merged}, archived ${receipt.archived}, proposed ${receipt.proposalsCreated}`).slice(0, 180),
-        }).catch(() => {});
-      }
-    },
-    onEmailTriageNotice: (notice) => {
-      if (daemonStopped || sink.isClosed()) return;
-      if (remoteAccessService) {
-        void remoteAccessService.dispatchPushToAll({
-          title: `Expected email arrived: ${notice.subject.slice(0, 100)}`,
-          body: `From ${notice.fromAddr} (${notice.matchedExpectationIds.length} expectation${notice.matchedExpectationIds.length === 1 ? '' : 's'} matched)`.slice(0, 180),
-          data: {
-            kind: 'email-triage',
-            emailId: notice.emailId,
-            accountId: notice.accountId,
-          },
-        }).catch(() => {});
-      }
-    },
-    onOccasionDue: (due) => {
-      if (daemonStopped || sink.isClosed() || due.length === 0) return;
-      if (remoteAccessService) {
-        const first = due[0]!;
-        const title = due.length === 1
-          ? `Upcoming occasion: ${first.title}`
-          : `${due.length} upcoming occasions (${first.title} + ${due.length - 1} more)`;
-        const body = due
-          .slice(0, 3)
-          .map((o) => `${o.title} (${o.month}/${o.day}, ${o.daysUntil === 0 ? 'today' : `in ${o.daysUntil}d`}, ${o.cadenceStage})`)
-          .join('; ')
-          .slice(0, 180);
-        void remoteAccessService.dispatchPushToAll({
-          title: title.slice(0, 120),
-          body,
-          data: {
-            kind: 'occasion-due',
-            occasionIds: due.map((o) => o.id),
-          },
-        }).catch(() => {});
-      }
-    },
-    resolveEntryTransport: () => {
-      const currentTransport = requestTransportStorage.getStore();
-      if (currentTransport) {
-        if (requestRelayedStorage.getStore() === true && (currentTransport === 'local-cli' || currentTransport === 'local-webui')) {
-          return 'remote-unpaired';
-        }
-        return currentTransport;
-      }
-      const principal = requestPrincipalStorage.getStore();
-      if (principal?.kind === 'device') return 'paired-channel';
-      return 'remote-unpaired';
-    },
-    isHomeAssistantDevicePaired: (deviceId) => {
-      const principal = requestPrincipalStorage.getStore();
-      if (!principal || !remoteAccessService) return false;
-      if (!remoteAccessService.isDeviceActive(deviceId)) return false;
-      if (principal.kind === 'owner') return true;
-      return principal.kind === 'device' && principal.deviceId === deviceId;
-    },
-    onHomeAssistantTurn: async (req) => {
-      if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-        throw new Error('Daemon shutting down');
-      }
-      const project = sink.listProjects()[0];
-      if (!project) {
-        throw new Error('Cannot handle Home Assistant turn: no project workspace is registered');
-      }
-      const sess = engine.createSession({ projectId: project.id, title: `Home Assistant: ${req.conversationId ?? 'assist'}` });
-      triggerOriginSessions.add(sess.id);
-      narrowSessionCeiling(sess.id, undefined, {
-        permissionMode: 'plan',
-        turnInputParty: { party: 'other', who: `homeassistant:${req.deviceId ?? 'assist'}` },
-      });
-      exposure.record(sess.id, 'channel', 'homeassistant');
-      policy.taintLedger.recordRead(sess.id, 'channel', 'homeassistant', req.text);
-      const cachedHa = activeDriverSessions.get(sess.id);
-      if (cachedHa) {
-        activeDriverSessions.delete(sess.id);
-        await cachedHa.session.stop().catch(() => {});
-      }
-      if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-        throw new Error('Daemon shutting down');
-      }
-      return new Promise<string>((resolveReply, rejectReply) => {
-        let settled = false;
-        const cleanup = (): void => {
-          clearTimeout(timer);
-          unsub();
-          daemonShutdownAbort.signal.removeEventListener('abort', onShutdown);
-        };
-        const safeCancelTurn = (): void => {
-          if (!daemonStopped && !sink.isClosed()) {
-            try { engine.cancelTurn(sess.id); } catch { /* ignore if sink closed */ }
-          }
-        };
-        const onShutdown = (): void => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          safeCancelTurn();
-          rejectReply(new Error('Daemon shutting down'));
-        };
-        const timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          safeCancelTurn();
-          rejectReply(new Error('Home Assistant turn timed out'));
-        }, 60_000);
-        (timer as unknown as { unref?: () => void }).unref?.();
-        daemonShutdownAbort.signal.addEventListener('abort', onShutdown, { once: true });
-        const unsub = sink.subscribe((envelope) => {
-          if (settled) return;
-          if (envelope.sessionId !== sess.id && !(envelope.event.type === 'session.deleted' && envelope.event.sessionId === sess.id)) return;
-          if (envelope.event.type === 'turn.completed') {
-            settled = true;
-            cleanup();
-            resolveReply(envelope.event.content);
-          } else if (envelope.event.type === 'turn.failed') {
-            settled = true;
-            cleanup();
-            rejectReply(new Error(envelope.event.error));
-          } else if (envelope.event.type === 'turn.cancelled') {
-            settled = true;
-            cleanup();
-            rejectReply(new Error('Home Assistant turn cancelled'));
-          } else if (envelope.event.type === 'session.deleted') {
-            settled = true;
-            cleanup();
-            rejectReply(new Error('Home Assistant turn session deleted'));
-          }
-        });
-        if (daemonShutdownAbort.signal.aborted || daemonStopped) {
-          onShutdown();
-          return;
-        }
-        try {
-          engine.sendMessage(sess.id, req.text, { explicitOwnerTurn: false });
         } catch (err) {
-          if (!settled) {
-            settled = true;
-            cleanup();
-            rejectReply(err);
-          }
-        }
-      });
-    },
-    onVolumeAlert: (alert) => {
-      if (daemonStopped || sink.isClosed()) return;
-      if (!remoteAccessService) return;
-      if (alert.kind === 'budget-exceeded') {
-        const detail = alert.breaches
-          .map((b) => `${b.budget} (${b.kind}) ${b.actual}/${b.maximum}`)
-          .join('; ');
-        void remoteAccessService.dispatchPushToAll({
-          title: `Judgment volume budget exceeded (${alert.breaches.length})`,
-          body: (detail || 'Judgment volume budget exceeded').slice(0, 180),
-        }).catch(() => {});
-      } else if (alert.kind === 'incomplete-window') {
-        void remoteAccessService.dispatchPushToAll({
-          title: 'Judgment volume window truncated',
-          body: `Decision log query hit limit (${alert.limit}); volume counts may be incomplete.`,
-        }).catch(() => {});
-      } else if (alert.kind === 'unavailable') {
-        void remoteAccessService.dispatchPushToAll({
-          title: 'Judgment volume monitor unavailable',
-          body: alert.reason.slice(0, 180),
-        }).catch(() => {});
-      } else {
-        void remoteAccessService.dispatchPushToAll({
-          title: 'Judgment volume monitor recovered',
-          body: 'Judgment call volume returned within configured budgets.',
-        }).catch(() => {});
-      }
-    },
-    onChannelInbound: async (msg) => {
-      if (daemonStopped || sink.isClosed()) return;
-      const targetSessionId = msg.sessionId && sink.getSession(msg.sessionId)
-        ? msg.sessionId
-        : (() => {
-            const project = sink.listProjects()[0];
-            if (!project) return undefined;
-            const created = engine.createSession({ projectId: project.id, title: `Channel: ${msg.sender.slice(0, 32)}` });
-            return created.id;
-          })();
-      if (targetSessionId) {
-        triggerOriginSessions.add(targetSessionId);
-        narrowSessionCeiling(targetSessionId, undefined, {
-          permissionMode: 'plan',
-          turnInputParty: { party: 'other', who: msg.sender },
-        });
-        exposure.record(targetSessionId, 'channel', msg.channelId);
-        policy.taintLedger.recordRead(targetSessionId, 'channel', msg.channelId, msg.content);
-        const cached = activeDriverSessions.get(targetSessionId);
-        if (cached) {
-          activeDriverSessions.delete(targetSessionId);
-          await cached.session.stop().catch(() => {});
-        }
-        if (daemonStopped || sink.isClosed()) return;
-        engine.sendMessage(targetSessionId, `[Channel ${msg.channelId} from ${msg.sender}]: ${msg.content}`, { explicitOwnerTurn: false });
-      }
-    },
-    isNeverRun: (cmd, wsRoot) => policy.checkNeverRun(cmd, wsRoot),
-  })) {
-    optInMap.set(entry.manifest.id, entry);
-  }
-  for (const entry of options.optInCatalog ?? []) {
-    optInMap.set(entry.manifest.id, entry);
-  }
-
-  const moduleLifecycleLocks = new Map<string, Promise<void>>();
-  const getEnabledModules = (): string[] => {
-    const raw = sink.getSetting<unknown>('modules.enabled', []);
-    return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string') : [];
-  };
-
-  const assertContainedInRegisteredProject = (rawPath: string, label = 'workspace'): string => {
-    const root = validateWorkspacePath(rawPath);
-    const caller = requestPrincipalStorage.getStore();
-    if (caller?.kind === 'device' && !caller.scopes.includes('admin')) {
-      for (const proj of sink.listProjects()) {
-        try {
-          return assertWithinWorkspace(proj.path, root);
-        } catch {
-          // Try next registered project
-        }
-      }
-      throw new Error(`Forbidden: ${label} path must be contained within a registered project workspace`);
-    }
-    return root;
-  };
-
-  const WORKSPACE_ROOT_PARAM_KEYS = ['cwd', 'workspaceRoot', 'repoRoot', 'worktreePath', 'root', 'dir', 'directory'] as const;
-  const SUBPATH_STRING_PARAM_KEYS = ['filePath', 'targetPath', 'outputPath', 'sourcePath', 'inputPath'] as const;
-  const SUBPATH_ARRAY_PARAM_KEYS = ['paths', 'touchedPaths'] as const;
-
-  const assertNonAdminSubpathContained = (
-    method: string,
-    fieldLabel: string,
-    rawTarget: string,
-    baseWorkspaceRoot: string | undefined,
-  ): void => {
-    if (rawTarget.includes('\0')) {
-      throw new Error(`Forbidden: ${method} ${fieldLabel} contains invalid NUL byte`);
-    }
-    const trimmed = rawTarget.trim();
-    if (method.startsWith('git.') && (trimmed.startsWith(':') || trimmed.startsWith('-'))) {
-      throw new Error(`Forbidden: ${method} ${fieldLabel} git pathspec magic or flag is not permitted for non-admin devices`);
-    }
-    if (baseWorkspaceRoot !== undefined) {
-      try {
-        assertWithinWorkspace(baseWorkspaceRoot, rawTarget);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        throw new Error(`Forbidden: ${method} ${fieldLabel} path must stay within workspace root: ${msg}`);
-      }
-      return;
-    }
-    assertContainedInRegisteredProject(rawTarget, `${method} ${fieldLabel}`);
-  };
-
-  const wrapModuleWithWorkspaceContainment = (
-    mod: GoodVibesModule,
-    shouldGuard: (method: string) => boolean,
-  ): GoodVibesModule => ({
-    manifest: mod.manifest,
-    ...(mod.dispose ? { dispose: () => mod.dispose!() } : {}),
-    setup: (ctx) =>
-      mod.setup({
-        ...ctx,
-        registerRpc: <TInput, TOutput>(reg: RpcMethodRegistration<TInput, TOutput>) => {
-          if (!shouldGuard(reg.method)) {
-            ctx.registerRpc(reg);
+          if (
+            err === hookAbortSentinel
+            || live.daemonStopped
+            || sink.isClosed()
+            || runCtx?.signal.aborted
+            || daemonShutdownAbort.signal.aborted
+          ) {
             return;
           }
-          ctx.registerRpc({
-            ...reg,
-            handler: async (input: TInput): Promise<TOutput> => {
-              if (input && typeof input === 'object' && !Array.isArray(input)) {
-                const rec = { ...(input as Record<string, unknown>) };
-                let changed = false;
-                let baseWorkspaceRoot: string | undefined;
-                for (const key of WORKSPACE_ROOT_PARAM_KEYS) {
-                  const val = rec[key];
-                  if (typeof val === 'string') {
-                    const contained = assertContainedInRegisteredProject(val, `${reg.method} ${key}`);
-                    rec[key] = contained;
-                    changed = true;
-                    if (baseWorkspaceRoot === undefined) baseWorkspaceRoot = contained;
-                  }
-                }
-                const caller = requestPrincipalStorage.getStore();
-                const isNonAdminDevice = caller?.kind === 'device' && !caller.scopes.includes('admin');
-                if (isNonAdminDevice) {
-                  if (typeof rec['rootDir'] === 'string') {
-                    const contained = assertContainedInRegisteredProject(rec['rootDir'], `${reg.method} rootDir`);
-                    rec['rootDir'] = contained;
-                    changed = true;
-                    if (baseWorkspaceRoot === undefined) baseWorkspaceRoot = contained;
-                  }
-                  if (Array.isArray(rec['roots'])) {
-                    const checkedRoots: unknown[] = [];
-                    let rootsChanged = false;
-                    for (let i = 0; i < rec['roots'].length; i += 1) {
-                      const item: unknown = rec['roots'][i];
-                      if (item && typeof item === 'object' && !Array.isArray(item)) {
-                        const itemRec = item as Record<string, unknown>;
-                        if (typeof itemRec['dir'] === 'string') {
-                          const containedDir = assertContainedInRegisteredProject(itemRec['dir'], `${reg.method} roots[${i}].dir`);
-                          checkedRoots.push({ ...itemRec, dir: containedDir });
-                          rootsChanged = true;
-                          continue;
-                        }
-                      }
-                      checkedRoots.push(item);
-                    }
-                    if (rootsChanged) {
-                      rec['roots'] = checkedRoots;
-                      changed = true;
-                    }
-                  }
-                  for (const key of SUBPATH_STRING_PARAM_KEYS) {
-                    const val = rec[key];
-                    if (typeof val === 'string') {
-                      assertNonAdminSubpathContained(reg.method, key, val, baseWorkspaceRoot);
-                    }
-                  }
-                  if (
-                    typeof rec['path'] === 'string'
-                    && (baseWorkspaceRoot !== undefined || (reg.method !== 'tailscale.serveEnable' && reg.method !== 'stepup.challenge.mint'))
-                  ) {
-                    assertNonAdminSubpathContained(reg.method, 'path', rec['path'], baseWorkspaceRoot);
-                  }
-                  for (const key of SUBPATH_ARRAY_PARAM_KEYS) {
-                    const val = rec[key];
-                    if (Array.isArray(val)) {
-                      for (let i = 0; i < val.length; i += 1) {
-                        const entry: unknown = val[i];
-                        if (typeof entry === 'string') {
-                          assertNonAdminSubpathContained(reg.method, `${key}[${i}]`, entry, baseWorkspaceRoot);
-                        }
-                      }
-                    }
-                  }
-                }
-                return reg.handler((changed ? rec : input) as TInput);
-              }
-              return reg.handler(input);
-            },
-          });
-        },
-      }),
-  });
-
-  const createContainedOptInModule = (entry: OptInModuleEntry): GoodVibesModule =>
-    wrapModuleWithWorkspaceContainment(entry.create(), () => true);
-
-  // Core kernel RPC module
-  const coreModule = defineModule({
-    manifest: {
-      id: 'core',
-      name: 'GoodVibes Kernel Core',
-      version: '4.0.0-alpha.1',
-      kind: 'core',
-      description: 'Projects, sessions, turns, queues, approvals, drivers, settings, and module control',
-      capabilities: ['sessions', 'turns', 'queues', 'approvals', 'drivers', 'modules'],
-    },
-    setup(ctx) {
-      ctx.registerRpc({
-        method: 'shell.snapshot',
-        riskClass: 'read',
-        description: 'Fetch full materialized shell snapshot',
-        inputSchema: z.object({}).optional(),
-        handler: async () => sanitizeSnapshotForPrincipal(sink.getShellSnapshot(), requestPrincipalStorage.getStore()),
-      });
-      ctx.registerRpc({
-        method: 'project.upsert',
-        riskClass: 'admin',
-        description: 'Add or update a workspace project',
-        inputSchema: z.object({
-          id: z.string().optional(),
-          name: z.string().min(1),
-          path: z.string().min(1),
-          defaultBranch: z.string().optional(),
-        }),
-        handler: async (p) => engine.upsertProject({
-          name: p.name,
-          path: validateWorkspacePath(p.path),
-          ...(p.id !== undefined ? { id: p.id } : {}),
-          ...(p.defaultBranch !== undefined ? { defaultBranch: p.defaultBranch } : {}),
-        }),
-      });
-      const resolveSessionWorktreePath = (projectId: string, rawWorktreePath: string): string => {
-        const caller = requestPrincipalStorage.getStore();
-        if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
-          throw new Error('Forbidden: peer links cannot set a custom worktreePath');
+          throw err;
         }
-        if (
-          caller?.kind === 'device'
-          && !caller.scopes.includes('admin')
-        ) {
-          const proj = sink.listProjects().find((pr) => pr.id === projectId);
-          if (!proj) {
-            throw new Error(`Project not found: ${projectId}`);
-          }
-          const contained = assertWithinWorkspace(proj.path, rawWorktreePath.trim());
-          return validateWorkspacePath(contained);
-        }
-        return validateWorkspacePath(rawWorktreePath);
-      };
-      ctx.registerRpc({
-        method: 'session.create',
-        riskClass: 'write',
-        description: 'Create a new chat session',
-        inputSchema: z.object({
-          projectId: z.string().min(1),
-          parentSessionId: z.string().min(1).optional(),
-          title: z.string().optional(),
-          driverId: DriverIdSchema.optional(),
-          model: z.string().optional(),
-          worktreePath: z.string().optional(),
-          branchName: z.string().optional(),
-          permissionMode: PermissionModeSchema.optional(),
-          turnInputParty: z.object({
-            party: z.enum(['owner', 'other']),
-            who: z.string().max(200).optional(),
-          }).optional(),
-          reasoningEffort: ReasoningEffortSchema.optional(),
-          systemPrompt: z.string().optional(),
-        }),
-        handler: async (p) => {
-          const caller = requestPrincipalStorage.getStore();
-          if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
-            if (p.worktreePath !== undefined) {
-              throw new Error('Forbidden: peer links cannot set a custom worktreePath');
-            }
-            if (p.systemPrompt !== undefined) {
-              throw new Error('Forbidden: peer links cannot set a custom systemPrompt');
-            }
-            if (p.turnInputParty !== undefined) {
-              throw new Error('Forbidden: peer links cannot override turnInputParty');
-            }
-          }
-          if (p.driverId === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
-            throw new Error(ANTIGRAVITY_TESTING_NOTE);
-          }
-          const project = sink.listProjects().find((pr) => pr.id === p.projectId);
-          if (!project) {
-            throw new Error(`Project not found: ${p.projectId}`);
-          }
-          const safeWorktreePath = p.worktreePath !== undefined
-            ? resolveSessionWorktreePath(p.projectId, p.worktreePath)
-            : undefined;
-          if (hooksEngine) {
-            const preSessionRes = await hooksEngine.dispatchAsync('pre-session', p.driverId ?? 'session', {
-              cwd: safeWorktreePath ?? project.path,
-              summary: (p.title ?? 'New session').slice(0, 200),
-              input: {
-                projectId: p.projectId,
-                ...(p.title !== undefined ? { title: p.title } : {}),
-                ...(p.driverId !== undefined ? { driverId: p.driverId } : {}),
-                ...(p.model !== undefined ? { model: p.model } : {}),
-              },
-              eventPath: 'pre:session:create',
-            });
-            if (!preSessionRes.allowed) {
-              throw new Error(
-                `Session creation denied by hook${preSessionRes.deniedBy ? ` "${preSessionRes.deniedBy}"` : ''}: ${preSessionRes.reason ?? 'blocked by pre-session hook'}`,
-              );
-            }
-          }
-          const created = engine.createSession({
-            projectId: p.projectId,
-            ...(p.parentSessionId !== undefined ? { parentSessionId: p.parentSessionId } : {}),
-            ...(p.title !== undefined ? { title: p.title } : {}),
-            ...(p.driverId !== undefined ? { driverId: p.driverId } : {}),
-            ...(p.model !== undefined ? { model: p.model } : {}),
-            ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
-            ...(p.branchName !== undefined ? { branchName: p.branchName } : {}),
-          });
-          if (p.parentSessionId !== undefined) {
-            exposure.inherit(p.parentSessionId, created.id);
-            policy.taintLedger.inherit(p.parentSessionId, created.id);
-            if (isPeerExposed(p.parentSessionId)) {
-              markPeerExposed(created.id);
-            }
-            if (triggerOriginSessions.has(p.parentSessionId)) {
-              triggerOriginSessions.add(created.id);
-            }
-          }
-          narrowSessionCeiling(created.id, p.parentSessionId, {
-            ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
-            ...(p.turnInputParty !== undefined ? { turnInputParty: p.turnInputParty } : {}),
-            ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
-            ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
-          });
-          return created;
-        },
-      });
-      ctx.registerRpc({
-        method: 'session.tightenCeiling',
-        riskClass: 'write',
-        description: 'Monotonically tighten a session permission ceiling and/or pin non-owner turnInputParty (never widens)',
-        inputSchema: z.object({
-          sessionId: z.string().min(1),
-          permissionMode: PermissionModeSchema.optional(),
-          turnInputParty: z.object({
-            party: z.enum(['owner', 'other']),
-            who: z.string().max(200).optional(),
-          }).optional(),
-        }),
-        handler: async (p) => {
-          const existing = sink.getSession(p.sessionId);
-          if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
-          narrowSessionCeiling(p.sessionId, undefined, {
-            ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
-            ...(p.turnInputParty !== undefined ? { turnInputParty: p.turnInputParty } : {}),
-          });
-          const active = activeDriverSessions.get(p.sessionId);
-          if (active) {
-            activeDriverSessions.delete(p.sessionId);
-            await active.session.stop().catch(() => {});
-          }
-          return { ok: true, overrides: engine.getSessionOverrides(p.sessionId) ?? null };
-        },
-      });
-      ctx.registerRpc({
-        method: 'session.setOverrides',
-        riskClass: 'admin',
-        description: 'Set owner-only per-session permissionMode, autonomyLevel, reasoningEffort, or systemPrompt overrides (never mutating global daemon settings)',
-        inputSchema: z.object({
-          sessionId: z.string().min(1),
-          permissionMode: PermissionModeSchema.optional(),
-          autonomyLevel: AutonomyLevelSchema.optional(),
-          reasoningEffort: ReasoningEffortSchema.optional(),
-          systemPrompt: z.string().optional(),
-          replace: z.boolean().optional(),
-          clear: z.boolean().optional(),
-        }),
-        handler: async (p) => {
-          if (
-            !p.clear
-            && p.permissionMode !== undefined
-            && p.autonomyLevel !== undefined
-            && autonomyLevelToPermissionMode(p.autonomyLevel) !== p.permissionMode
-          ) {
-            throw new Error(
-              `Conflicting session override: permissionMode="${p.permissionMode}" does not match autonomyLevel="${p.autonomyLevel}"`,
-            );
-          }
-          const previous = engine.getSessionOverrides(p.sessionId);
-          if (p.clear) {
-            engine.setSessionOverrides(p.sessionId, undefined);
-          } else {
-            const base = p.replace ? {} : (previous ?? {});
-            const effectiveMode = p.permissionMode !== undefined
-              ? p.permissionMode
-              : p.autonomyLevel !== undefined
-                ? autonomyLevelToPermissionMode(p.autonomyLevel)
-                : undefined;
-            const effectiveAutonomy = p.autonomyLevel !== undefined
-              ? p.autonomyLevel
-              : p.permissionMode !== undefined
-                ? permissionModeToAutonomyLevel(p.permissionMode)
-                : undefined;
-            const next = {
-              ...base,
-              ...(effectiveMode !== undefined ? { permissionMode: effectiveMode } : {}),
-              ...(effectiveAutonomy !== undefined ? { autonomyLevel: effectiveAutonomy } : {}),
-              ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
-              ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
-            };
-            engine.setSessionOverrides(p.sessionId, Object.keys(next).length > 0 ? next : undefined);
-          }
-          // Evict any cached DriverSession so override changes take effect immediately AND never leak past clear/restore
-          const active = activeDriverSessions.get(p.sessionId);
-          if (active) {
-            activeDriverSessions.delete(p.sessionId);
-            await active.session.stop().catch(() => {});
-          }
-          return { ok: true, previous: previous ?? null };
-        },
-      });
-      ctx.registerRpc({
-        method: 'session.update',
-        riskClass: 'write',
-        description: 'Update session title, driver, model, or worktree',
-        inputSchema: z.object({
-          sessionId: z.string().min(1),
-          title: z.string().optional(),
-          driverId: DriverIdSchema.optional(),
-          model: z.string().nullable().optional(),
-          worktreePath: z.string().optional(),
-          branchName: z.string().optional(),
-        }),
-        handler: async (p) => {
-          const caller = requestPrincipalStorage.getStore();
-          if (p.worktreePath !== undefined && caller?.kind === 'device' && caller.peerCeiling !== undefined) {
-            throw new Error('Forbidden: peer links cannot set a custom worktreePath');
-          }
-          if (p.driverId === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
-            throw new Error(ANTIGRAVITY_TESTING_NOTE);
-          }
-          let safeWorktreePath: string | undefined;
-          if (p.worktreePath !== undefined) {
-            const existing = sink.getSession(p.sessionId);
-            if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
-            safeWorktreePath = resolveSessionWorktreePath(existing.projectId, p.worktreePath);
-          }
-          const updated = engine.updateSession(p.sessionId, {
-            ...p,
-            ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
-          });
-          if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
-            narrowSessionCeiling(p.sessionId);
-          }
-          if (p.worktreePath !== undefined || p.driverId !== undefined || p.model === null) {
-            const active = activeDriverSessions.get(p.sessionId);
-            if (active) {
-              activeDriverSessions.delete(p.sessionId);
-              await active.session.stop().catch(() => {});
-            }
-          }
-          return updated;
-        },
-      });
-      ctx.registerRpc({
-        method: 'session.search',
-        riskClass: 'read',
-        description: 'Search sessions and message transcripts across the workspace',
-        inputSchema: z.object({ query: z.string(), limit: z.number().int().min(1).max(200).optional() }),
-        handler: async (p) => sink.searchSessionsAndMessages(p.query, p.limit ?? 50),
-      });
-      ctx.registerRpc({
-        method: 'session.fork',
-        riskClass: 'write',
-        description: 'Fork an existing session into a new branch session',
-        inputSchema: z.object({
-          sessionId: z.string().min(1),
-          title: z.string().optional(),
-          upToMessageId: z.string().optional(),
-        }),
-        handler: async (p) => {
-          const forked = engine.forkSession(p.sessionId, { title: p.title, upToMessageId: p.upToMessageId });
-          exposure.inherit(p.sessionId, forked.id);
-          policy.taintLedger.inherit(p.sessionId, forked.id);
-          if (isPeerExposed(p.sessionId)) {
-            markPeerExposed(forked.id);
-          }
-          if (triggerOriginSessions.has(p.sessionId)) {
-            triggerOriginSessions.add(forked.id);
-          }
-          narrowSessionCeiling(forked.id, p.sessionId);
-          return forked;
-        },
-      });
-      ctx.registerRpc({
-        method: 'session.rewind',
-        riskClass: 'write',
-        description: 'Rewind conversation messages back to a chosen message anchor or clear all messages (optionally restoring its workspace checkpoint)',
-        inputSchema: z.object({
-          sessionId: z.string().min(1),
-          upToMessageId: z.string().min(1).optional(),
-          clearAll: z.boolean().optional(),
-          restoreWorkspace: z.boolean().optional(),
-        }).refine(
-          (val) => Boolean(val.upToMessageId) !== Boolean(val.clearAll === true),
-          { message: 'Provide exactly one of upToMessageId or clearAll: true' },
-        ),
-        handler: async (p) => {
-          const caller = requestPrincipalStorage.getStore();
-          if (
-            p.restoreWorkspace === true
-            && caller?.kind === 'device'
-            && (caller.peerCeiling !== undefined || !caller.scopes.includes('admin'))
-          ) {
-            throw new Error('Forbidden: restoring workspace checkpoints via session.rewind requires owner or admin authorization');
-          }
-          const targetSession = sink.getSession(p.sessionId);
-          if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
-          if (targetSession.status !== 'idle') {
-            throw new Error(`Cannot rewind session while status is "${targetSession.status}"`);
-          }
-          const priorMsgs = sink.listMessages(p.sessionId);
-          let firstRemovedTurnId: string | undefined;
-          if (p.clearAll === true) {
-            firstRemovedTurnId = priorMsgs.find((m) => m.turnId)?.turnId;
-          } else {
-            const anchorIdx = priorMsgs.findIndex((m) => m.id === p.upToMessageId);
-            if (anchorIdx < 0) {
-              throw new Error(`Message not found in session ${p.sessionId}: ${p.upToMessageId}`);
-            }
-            // Auto-checkpoints capture workspace state BEFORE each turn starts; only restore the first REMOVED turn's pre-turn checkpoint
-            firstRemovedTurnId = priorMsgs.slice(anchorIdx + 1).find((m) => m.turnId)?.turnId;
-          }
-          if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
-            narrowSessionCeiling(p.sessionId);
-          }
-          const removed = sink.rewindSessionMessages(
-            p.sessionId,
-            p.clearAll === true ? null : p.upToMessageId!,
-            secretValuesProvider(),
-          );
-          const ds = activeDriverSessions.get(p.sessionId);
-          if (ds) {
-            activeDriverSessions.delete(p.sessionId);
-            await ds.session.stop().catch(() => {});
-          }
-          let workspaceRestored = false;
-          if (p.restoreWorkspace && removed > 0 && firstRemovedTurnId) {
-            const sess = sink.getSession(p.sessionId);
-            const proj = sess ? sink.listProjects().find((pr) => pr.id === sess.projectId) : undefined;
-            const sessCwd = sess?.worktreePath ?? proj?.path;
-            const targetCp = sink.listCheckpoints(p.sessionId).find((c) => c.turnId === firstRemovedTurnId);
-            if (sessCwd && targetCp) {
-              await restoreHiddenCheckpoint({ cwd: sessCwd, checkpoint: targetCp, forceFilesystemOnly: true });
-              workspaceRestored = true;
-            }
-          }
-          return { ok: true, removedMessages: removed, workspaceRestored };
-        },
-      });
-      ctx.registerRpc({
-        method: 'session.export',
-        riskClass: 'read',
-        description: 'Export a session as Markdown or export-tier redacted JSON',
-        inputSchema: z.object({
-          sessionId: z.string().min(1),
-          format: z.enum(['markdown', 'json']).optional(),
-          redactForExport: z.boolean().optional(),
-        }),
-        handler: async (p) => {
-          const detail = sink.getSessionDetail(p.sessionId);
-          if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
-          const principal = requestPrincipalStorage.getStore();
-          const forceExportRedaction = principal?.kind === 'device' || p.redactForExport !== false;
-          const secretVals = secretValuesProvider();
-          let currentUser: string | undefined;
-          try { currentUser = userInfo().username; } catch { /* ignore */ }
-          const exportCtx = {
-            secretValues: secretVals,
-            profileValues: ownerProfileStore?.exportMaskValues() ?? [],
-            homeDirectory: homedir(),
-            ...(currentUser ? { userName: currentUser } : {}),
-          };
-          if ((p.format ?? 'markdown') === 'json') {
-            const payload = forceExportRedaction
-              ? redactValue(detail, 'export', exportCtx)
-              : redactValue(detail, 'local', { secretValues: secretVals });
-            return {
-              format: 'json',
-              content: JSON.stringify(payload, null, 2),
-            };
-          }
-          const sanitize = (text: string): string =>
-            forceExportRedaction ? redactExportText(text, exportCtx) : redactLocalText(text, secretVals);
-          const lines = [`# ${sanitize(detail.session.title)}`, ''];
-          for (const m of detail.messages) {
-            lines.push(`## ${m.role.toUpperCase()}`, '');
-            if (m.thinking) {
-              lines.push('<details><summary>Thinking</summary>', '', sanitize(m.thinking), '', '</details>', '');
-            }
-            lines.push(sanitize(m.content), '');
-            if (m.tools && m.tools.length > 0) {
-              for (const t of m.tools) {
-                lines.push(`- **${sanitize(t.toolName)}** (${t.status}): ${sanitize(t.label)}`);
-              }
-              lines.push('');
-            }
-          }
-          return { format: 'markdown', content: lines.join('\n') };
-        },
-      });
-      ctx.registerRpc({
-        method: 'session.delete',
-        riskClass: 'write',
-        description: 'Delete a session',
-        inputSchema: z.object({ sessionId: z.string().min(1) }),
-        handler: async (p) => {
-          engine.deleteSession(p.sessionId);
-          clearPeerExposed(p.sessionId);
-          delegatedChildSessions.delete(p.sessionId);
-          delegationDepth.delete(p.sessionId);
-          triggerOriginSessions.delete(p.sessionId);
-          const ds = activeDriverSessions.get(p.sessionId);
-          if (ds) {
-            activeDriverSessions.delete(p.sessionId);
-            await ds.session.stop().catch(() => {});
-          }
-          return { ok: true };
-        },
-      });
-      ctx.registerRpc({
-        method: 'session.detail',
-        riskClass: 'read',
-        description: 'Fetch session messages, queued follow-ups, and checkpoints',
-        inputSchema: z.object({ sessionId: z.string().min(1) }),
-        handler: async (p) => {
-          const detail = sink.getSessionDetail(p.sessionId);
-          if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
-          return detail;
-        },
-      });
-      ctx.registerRpc({
-        method: 'turn.send',
-        riskClass: 'write',
-        description: 'Send a prompt with optional multimodal attachments (starts turn if idle, or enqueues visible follow-up if running)',
-        inputSchema: z.object({
-          sessionId: z.string().min(1),
-          content: z.string().min(1),
-          attachments: z.array(AttachmentRecordSchema).max(16).optional(),
-        }),
-        handler: async (p) => {
-          const targetSession = sink.getSession(p.sessionId);
-          if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
-          if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
-          if (!p.content.trim()) throw new Error('Message content cannot be empty');
-          const caller = requestPrincipalStorage.getStore();
-          const isPeerCaller = caller?.kind === 'device' && caller.peerCeiling !== undefined;
-          if (isPeerCaller) {
-            narrowSessionCeiling(p.sessionId);
-          }
-          // Expand @path workspace file mentions canonically on the daemon so WebUI, Desktop, CLI, and headless `run` behave identically,
-          // EXCEPT skip expansion for peer links, non-owner sessions, and peer-exposed sessions so @file never bypasses PolicyGate.
-          let effectiveContent = p.content;
-          const skipAtFileExpansion =
-            isPeerCaller
-            || engine.getSessionOverrides(p.sessionId)?.turnInputParty?.party === 'other'
-            || isPeerExposed(p.sessionId);
-          if (!skipAtFileExpansion && /@[A-Za-z0-9_./-]/.test(p.content) && !p.content.includes('<file path="')) {
-            const proj = sink.listProjects().find((pr) => pr.id === targetSession.projectId);
-            const sessionCwd = targetSession.worktreePath ?? proj?.path;
-            if (sessionCwd && existsSync(sessionCwd)) {
-              effectiveContent = expandWorkspaceAtFileMentions(p.content, sessionCwd, secretValuesProvider()).expanded;
-            }
-          }
-          return engine.sendMessage(p.sessionId, effectiveContent, {
-            attachments: p.attachments,
-            ...(isPeerCaller ? { explicitOwnerTurn: false } : {}),
-          });
-        },
-      });
-      ctx.registerRpc({
-        method: 'turn.cancel',
-        riskClass: 'write',
-        description: 'Cancel the active turn in a session',
-        inputSchema: z.object({ sessionId: z.string().min(1) }),
-        handler: async (p) => {
-          const cancelled = engine.cancelTurn(p.sessionId);
-          const ds = activeDriverSessions.get(p.sessionId);
-          if (ds) await ds.session.interrupt().catch(() => {});
-          return { ok: true, cancelled };
-        },
-      });
-      ctx.registerRpc({
-        method: 'turn.steer',
-        riskClass: 'write',
-        description: 'Interrupt/steer the active turn with a new prompt and optional attachments',
-        inputSchema: z.object({
-          sessionId: z.string().min(1),
-          content: z.string().min(1),
-          attachments: z.array(AttachmentRecordSchema).max(16).optional(),
-        }),
-        handler: async (p) => {
-          const session = sink.getSession(p.sessionId);
-          if (!session) throw new Error(`Session not found: ${p.sessionId}`);
-          if (session.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
-          if (!p.content.trim()) throw new Error('Steer content cannot be empty');
-          const caller = requestPrincipalStorage.getStore();
-          if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
-            narrowSessionCeiling(p.sessionId);
-          }
-          const ds = activeDriverSessions.get(p.sessionId);
-          const sessionOv = engine.getSessionOverrides(p.sessionId);
-          const effectivePermMode = sessionOv?.permissionMode
-            ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
-          const nowNonOwner = sessionOv?.turnInputParty?.party === 'other' || isPeerExposed(p.sessionId);
-          const nowExposed = exposure.isExposed(p.sessionId) || nowNonOwner;
-          if (
-            ds
-            && (
-              ds.permissionMode !== effectivePermMode
-              || (!ds.isNonOwner && nowNonOwner)
-              || (!ds.exposed && nowExposed)
-            )
-          ) {
-            activeDriverSessions.delete(p.sessionId);
-            let res: ReturnType<SessionEngine['steerMessage']>;
-            try {
-              res = engine.steerMessage(p.sessionId, p.content, p.attachments);
-            } catch (err) {
-              await ds.session.stop().catch(() => {});
-              throw err;
-            }
-            await ds.session.stop().catch(() => {});
-            return { steeredInPlace: false, ...res };
-          }
-          if (session?.status === 'running' && ds?.session.steer && (!p.attachments || p.attachments.length === 0)) {
-            await ds.session.steer(p.content);
-            return { steeredInPlace: true };
-          }
-          const res = engine.steerMessage(p.sessionId, p.content, p.attachments);
-          return { steeredInPlace: false, ...res };
-        },
-      });
-      ctx.registerRpc({
-        method: 'queue.edit',
-        riskClass: 'write',
-        description: 'Edit a queued follow-up prompt',
-        inputSchema: z.object({ sessionId: z.string().min(1), itemId: z.string().min(1), content: z.string().min(1) }),
-        handler: async (p) => {
-          const targetSession = sink.getSession(p.sessionId);
-          if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
-          if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
-          if (!p.content.trim()) throw new Error('Queued message content cannot be empty');
-          const queuedExists = sink.listQueued(p.sessionId).some((q) => q.id === p.itemId);
-          if (!queuedExists) throw new Error(`Queued message not found: ${p.itemId}`);
-          const caller = requestPrincipalStorage.getStore();
-          if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
-            narrowSessionCeiling(p.sessionId);
-          }
-          engine.editQueuedMessage(p.sessionId, p.itemId, p.content);
-          return { ok: true };
-        },
-      });
-      ctx.registerRpc({
-        method: 'queue.delete',
-        riskClass: 'write',
-        description: 'Remove a queued follow-up prompt',
-        inputSchema: z.object({ sessionId: z.string().min(1), itemId: z.string().min(1) }),
-        handler: async (p) => {
-          const deleted = engine.deleteQueuedMessage(p.sessionId, p.itemId);
-          return { ok: true, deleted };
-        },
-      });
-      ctx.registerRpc({
-        method: 'approval.resolve',
-        riskClass: 'admin',
-        description: 'Approve or deny a pending policy approval',
-        inputSchema: z.object({
-          approvalId: z.string().min(1),
-          approved: z.boolean(),
-          scope: ApprovalScopeSchema.optional(),
-          reason: z.string().optional(),
-        }),
-        handler: async (p) => {
-          engine.resolveApproval(p.approvalId, p.approved, {
-            ...(p.scope !== undefined ? { scope: p.scope } : {}),
-            ...(p.reason !== undefined ? { reason: p.reason } : {}),
-          });
-          return { ok: true };
-        },
-      });
-      ctx.registerRpc({
-        method: 'permissions.setMode',
-        riskClass: 'admin',
-        description: 'Set active permission mode (ask, jev-decides, plan, just-vibes, yolo)',
-        inputSchema: z.object({ mode: PermissionModeSchema }),
-        handler: async (p) => {
-          sink.setSetting('autonomy.level', permissionModeToAutonomyLevel(p.mode));
-          const mode = engine.setPermissionMode(p.mode);
-          // Evict cached external driver sessions so CLI permission flags (e.g. --permission-mode plan) never stay stale
-          for (const [sid, active] of [...activeDriverSessions.entries()]) {
-            if (active.session.driverId !== 'native') {
-              if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
-              await active.session.stop().catch(() => {});
-            }
-          }
-          return { mode };
-        },
-      });
-      ctx.registerRpc({
-        method: 'permissions.rules.list',
-        riskClass: 'read',
-        description: 'List durable permission allow/deny rules',
-        inputSchema: z.object({}).optional(),
-        handler: async () => ({ rules: policy.listRules() }),
-      });
-      ctx.registerRpc({
-        method: 'permissions.rules.add',
-        riskClass: 'admin',
-        description: 'Add a remembered permission rule (optionally scoped by commandPrefix or pathPrefix)',
-        inputSchema: z.object({
-          scope: ApprovalScopeSchema,
-          toolName: z.string().min(1),
-          action: z.enum(['allow', 'deny']),
-          sessionId: z.string().optional(),
-          workspaceRoot: z.string().optional(),
-          commandPrefix: z.string().min(1).optional(),
-          pathPrefix: z.string().min(1).optional(),
-        }),
-        handler: async (p) => {
-          if (p.scope === 'workspace' && !p.workspaceRoot?.trim()) {
-            throw new Error('workspace-scoped permission rule requires workspaceRoot');
-          }
-          if (p.scope === 'session' && !p.sessionId?.trim()) {
-            throw new Error('session-scoped permission rule requires sessionId');
-          }
-          policy.remember({
-            scope: p.scope,
-            toolName: p.toolName,
-            action: p.action,
-            ...(p.sessionId ? { sessionId: p.sessionId } : {}),
-            ...(p.workspaceRoot ? { workspaceRoot: p.workspaceRoot } : {}),
-            ...(p.commandPrefix ? { commandPrefix: p.commandPrefix } : {}),
-            ...(p.pathPrefix ? { pathPrefix: p.pathPrefix } : {}),
-          });
-          return { rules: policy.listRules() };
-        },
-      });
-      ctx.registerRpc({
-        method: 'permissions.rules.revoke',
-        riskClass: 'admin',
-        description: 'Revoke a stored permission rule by ID',
-        inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ revoked: policy.revokeRule(p.id) }),
-      });
-      ctx.registerRpc({
-        method: 'permissions.neverRun.list',
-        riskClass: 'read',
-        description: 'List owner never-run hard-deny shell patterns (enforced even in YOLO mode)',
-        inputSchema: z.object({}).optional(),
-        handler: async () => ({ patterns: policy.listNeverRunPatterns() }),
-      });
-      ctx.registerRpc({
-        method: 'permissions.neverRun.add',
-        riskClass: 'admin',
-        description: 'Add an owner never-run hard-deny shell pattern (enforced even in YOLO mode)',
-        inputSchema: z.object({ pattern: z.string().trim().min(1).max(200), label: z.string().trim().max(120).optional() }),
-        handler: async (p) => {
-          const added = policy.addNeverRunPattern({ pattern: p.pattern, ...(p.label ? { label: p.label } : {}) });
-          sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
-          return { pattern: added, patterns: policy.listNeverRunPatterns() };
-        },
-      });
-      ctx.registerRpc({
-        method: 'permissions.neverRun.remove',
-        riskClass: 'admin',
-        description: 'Remove a custom owner never-run pattern by ID',
-        inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => {
-          const removed = policy.removeNeverRunPattern(p.id);
-          if (removed) sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
-          return { removed, patterns: policy.listNeverRunPatterns() };
-        },
-      });
-      ctx.registerRpc({
-        method: 'exposure.list',
-        riskClass: 'read',
-        description: 'List untrusted external-content exposures recorded for a session',
-        inputSchema: z.object({ sessionId: z.string().min(1) }),
-        handler: async (p) => ({ sessionId: p.sessionId, exposures: exposure.get(p.sessionId) }),
-      });
-      ctx.registerRpc({
-        method: 'exposure.clear',
-        riskClass: 'admin',
-        description: 'Explicitly clear untrusted external-content exposure for a session',
-        inputSchema: z.object({ sessionId: z.string().min(1) }),
-        handler: async (p) => {
-          const cleared = exposure.resetOnOwnerTurn(p.sessionId, true);
-          policy.taintLedger.clear(p.sessionId);
-          policy.clearSemanticCache();
-          return { cleared };
-        },
-      });
-      ctx.registerRpc({
-        method: 'decision.calibration',
-        riskClass: 'read',
-        description: 'Inspect configured System One / Jev decision model target and local calibration status',
-        inputSchema: z.object({}).optional(),
-        handler: async () => {
-          const record = currentDecisionTarget
-            ? findLocalCalibrationRecord(dataDir, [{ endpoint: currentDecisionTarget.endpoint, model: currentDecisionTarget.model }])
-            : null;
-          return {
-            configured: Boolean(currentDecisionTarget),
-            target: currentDecisionTarget ?? null,
-            calibrated: Boolean(record),
-            calibrationRecord: record,
-            gateBatteryCount: gateRegistry.list().length,
-            platformBatteryCount: platformDecisionRegistry.list().length,
-          };
-        },
-      });
-      ctx.registerRpc({
-        method: 'decision.drift',
-        riskClass: 'read',
-        description: 'Summarize recent System One decision log entries and owner override rates',
-        inputSchema: z.object({ limit: z.number().int().min(1).max(500).optional() }).optional(),
-        handler: async (p) => computeDecisionDrift(p?.limit ?? 100),
-      });
-      ctx.registerRpc({
-        method: 'providers.list',
-        riskClass: 'read',
-        description: 'List all 50 built-in native model providers and live configuration status',
-        inputSchema: z.object({}).optional(),
-        handler: async () => ({
-          providers: nativeDriver
-            ? nativeDriver.listProviders()
-            : BUILTIN_PROVIDERS.map((p) => ({ ...p, configured: false })),
-        }),
-      });
-      ctx.registerRpc({
-        method: 'drivers.usage',
-        riskClass: 'read',
-        description: 'Probe live subscription usage/rate-limit windows for external harnesses (generation-cached)',
-        inputSchema: z.object({
-          driverId: DriverIdSchema.optional(),
-          profileId: z.string().min(1).optional(),
-          forceRefresh: z.boolean().optional(),
-        }).optional(),
-        handler: async (p) => {
-          const targets = p?.driverId
-            ? [drivers.get(p.driverId)].filter((d): d is AgentDriver => Boolean(d && !d.e2eTestingPaused))
-            : drivers.list().filter((d) => typeof d.probeUsage === 'function' && !d.e2eTestingPaused);
-          const results = await Promise.all(
-            targets.map((d) => harnessProviderService.getUsage(d.id, { profileId: p?.profileId, forceRefresh: p?.forceRefresh })),
-          );
-          return { usage: results };
-        },
-      });
-      ctx.registerRpc({
-        method: 'drivers.models',
-        riskClass: 'read',
-        description: 'Probe live model catalog and reasoning effort levels for a harness driver (generation-cached)',
-        inputSchema: z.object({
-          driverId: DriverIdSchema,
-          profileId: z.string().min(1).optional(),
-          forceRefresh: z.boolean().optional(),
-        }),
-        handler: async (p) => {
-          if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
-          const models = await harnessProviderService.getModels(p.driverId, {
-            profileId: p.profileId,
-            forceRefresh: p.forceRefresh,
-          });
-          return { driverId: p.driverId, models };
-        },
-      });
-      ctx.registerRpc({
-        method: 'drivers.auth.status',
-        riskClass: 'read',
-        description: 'Probe live CLI harness authentication status (e.g. claude auth status --json / codex account/read)',
-        inputSchema: z.object({
-          driverId: DriverIdSchema,
-          profileId: z.string().min(1).optional(),
-        }),
-        handler: async (p) => {
-          if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
-          return harnessProviderService.authStatus(p.driverId, p.profileId);
-        },
-      });
-      ctx.registerRpc({
-        method: 'drivers.auth.start',
-        riskClass: 'admin',
-        description: 'Start an in-app CLI harness OAuth login flow (e.g. Claude Code claudeai/console/sso)',
-        inputSchema: z.object({
-          driverId: DriverIdSchema,
-          method: z.string().min(1).optional(),
-          profileId: z.string().min(1).optional(),
-          remote: z.boolean().optional(),
-        }),
-        handler: async (p) => {
-          if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
-          return harnessProviderService.startAuthLogin(p.driverId, {
-            method: p.method,
-            profileId: p.profileId,
-            remote: p.remote,
-          });
-        },
-      });
-      ctx.registerRpc({
-        method: 'drivers.auth.flow',
-        riskClass: 'read',
-        description: 'Inspect an in-progress or recently finished CLI harness OAuth login flow snapshot',
-        inputSchema: z.object({
-          driverId: DriverIdSchema,
-          flowId: z.string().min(1),
-        }),
-        handler: async (p) => {
-          if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
-          return { flow: harnessProviderService.getAuthFlow(p.driverId, p.flowId) ?? null };
-        },
-      });
-      ctx.registerRpc({
-        method: 'drivers.auth.submitCode',
-        riskClass: 'admin',
-        description: 'Submit an OAuth authorization code for a remote/code-paste harness login flow',
-        inputSchema: z.object({
-          driverId: DriverIdSchema,
-          flowId: z.string().min(1),
-          code: z.string().min(1),
-          profileId: z.string().min(1).optional(),
-        }),
-        handler: async (p) => {
-          if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
-          return harnessProviderService.submitAuthCode(p.driverId, p.flowId, p.code, p.profileId);
-        },
-      });
-      ctx.registerRpc({
-        method: 'drivers.auth.cancel',
-        riskClass: 'admin',
-        description: 'Cancel an in-progress CLI harness login flow',
-        inputSchema: z.object({
-          driverId: DriverIdSchema,
-          flowId: z.string().min(1),
-        }),
-        handler: async (p) => {
-          if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
-          return { cancelled: await harnessProviderService.cancelAuthLogin(p.driverId, p.flowId) };
-        },
-      });
-      ctx.registerRpc({
-        method: 'drivers.auth.logout',
-        riskClass: 'admin',
-        description: 'Log out of a CLI harness subscription profile and invalidate cached usage/models',
-        inputSchema: z.object({
-          driverId: DriverIdSchema,
-          profileId: z.string().min(1).optional(),
-        }),
-        handler: async (p) => {
-          if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
-          return harnessProviderService.logoutAuth(p.driverId, p.profileId);
-        },
-      });
-      ctx.registerRpc({
-        method: 'tools.list',
-        riskClass: 'read',
-        description: 'List all registered agent tools (built-in, opt-in modules, and MCP servers)',
-        inputSchema: z.object({}).optional(),
-        handler: async () => ({
-          tools: tools.list().map((t) => ({ name: t.name, riskClass: t.riskClass, description: t.description })),
-        }),
-      });
-      ctx.registerRpc({
-        method: 'workspace.files',
-        riskClass: 'read',
-        description: 'List non-ignored relative file paths under a workspace directory for @file mentions',
-        inputSchema: z.object({
-          cwd: z.string().min(1),
-          query: z.string().optional(),
-          limit: z.number().int().min(1).max(400).optional(),
-        }),
-        handler: async (p) => {
-          const root = assertContainedInRegisteredProject(p.cwd, 'workspace.files');
-          const maxFiles = p.limit ?? 120;
-          const q = (p.query ?? '').trim().toLowerCase();
-          const ignore = new Set(['.git', 'node_modules', 'dist', 'dist-types', 'target', '.next', '.turbo', 'build']);
-          const out: string[] = [];
-          let visited = 0;
-          const MAX_VISITED = 5_000;
-          const walk = (dir: string, depth: number): void => {
-            if (out.length >= maxFiles || visited >= MAX_VISITED || depth > 6) return;
-            let entries: string[];
-            try { entries = readdirSync(dir); } catch { return; }
-            for (const name of entries) {
-              if (out.length >= maxFiles || visited >= MAX_VISITED) return;
-              visited += 1;
-              if (ignore.has(name)) continue;
-              const full = join(dir, name);
-              let st: ReturnType<typeof lstatSync>;
-              try { st = lstatSync(full); } catch { continue; }
-              if (st.isSymbolicLink()) continue;
-              if (st.isDirectory()) {
-                walk(full, depth + 1);
-              } else if (st.isFile()) {
-                const relPath = relative(root, full).replace(/\\/g, '/');
-                if (!q || relPath.toLowerCase().includes(q)) {
-                  out.push(relPath);
-                }
-              }
-            }
-          };
-          walk(root, 0);
-          return { files: out };
-        },
-      });
-      ctx.registerRpc({
-        method: 'mcp.servers.list',
-        riskClass: 'read',
-        description: 'List connected out-of-process MCP servers and their pinned tool digests',
-        inputSchema: z.object({}).optional(),
-        handler: async () => ({
-          servers: [...mcpClients.entries()].map(([id, entry]) => {
-            let target = '';
-            if (entry.client.config.url) {
-              try {
-                const u = new URL(entry.client.config.url);
-                target = `${u.origin}${u.pathname}`;
-              } catch {
-                target = redactLocalText(entry.client.config.url);
-              }
-            } else if (entry.client.config.command && entry.client.config.command.length > 0) {
-              target = redactLocalText(entry.client.config.command.join(' '));
-            }
-            return {
-              id,
-              transport: entry.client.config.transport ?? (entry.client.config.url ? 'http' : 'stdio'),
-              target,
-              toolCount: entry.toolNames.length,
-              tools: entry.toolNames,
-              digest: entry.client.getToolsDigest(),
-            };
-          }),
-        }),
-      });
-      ctx.registerRpc({
-        method: 'mcp.servers.add',
-        riskClass: 'admin',
-        description: 'Connect an out-of-process stdio or HTTP MCP server, persist config, and register its tools',
-        inputSchema: z.object({
-          id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
-          transport: z.enum(['stdio', 'http', 'sse']).optional(),
-          command: z.array(z.string().min(1)).optional(),
-          url: z.string().url().optional(),
-          headers: z.record(z.string(), z.string()).optional(),
-          env: z.record(z.string(), z.string()).optional(),
-          cwd: z.string().optional(),
-          useBubblewrap: z.boolean().optional(),
-          boundary: z.enum(['host-allowed', 'required']).optional(),
-          isolateNetwork: z.boolean().optional(),
-          expectedToolsDigest: z.string().optional(),
-          replace: z.boolean().optional(),
-        }),
-        handler: async (p) => connectAndPersistMcpServer(p),
-      });
-      ctx.registerRpc({
-        method: 'mcp.servers.importProjectConfig',
-        riskClass: 'admin',
-        description: 'Load and connect MCP servers declared in a workspace .mcp.json file',
-        inputSchema: z.object({ workspaceRoot: z.string().min(1) }),
-        handler: async (p) => {
-          const safeRoot = validateWorkspacePath(p.workspaceRoot);
-          const cfgPath = assertWithinWorkspace(safeRoot, '.mcp.json');
-          if (!existsSync(cfgPath)) return { imported: [], warnings: ['No .mcp.json found in workspace'] };
-          const st = statSync(cfgPath);
-          if (!st.isFile() || st.size > 256 * 1024) {
-            throw new Error('.mcp.json must be a regular file under 256 KB');
-          }
-          const ProjectMcpConfigSchema = z.object({
-            mcpServers: z.record(
-              z.string(),
-              z.object({
-                command: z.string().min(1).optional(),
-                args: z.array(z.string()).optional(),
-                url: z.string().url().optional(),
-                headers: z.record(z.string(), z.string()).optional(),
-                env: z.record(z.string(), z.string()).optional(),
-              }),
-            ).optional(),
-          });
-          const parsedCfg = ProjectMcpConfigSchema.parse(JSON.parse(readFileSync(cfgPath, 'utf8')));
-          const imported: string[] = [];
-          const warnings: string[] = [];
-          for (const [id, spec] of Object.entries(parsedCfg.mcpServers ?? {})) {
-            if (!/^[A-Za-z0-9._-]{1,64}$/.test(id)) {
-              warnings.push(`Skipped invalid MCP server ID "${id}"`);
-              continue;
-            }
-            if (mcpClients.has(id)) continue;
-            try {
-              const command = spec.command ? [spec.command, ...(spec.args ?? [])] : undefined;
-              await connectAndPersistMcpServer({
-                id,
-                transport: spec.url ? 'http' : 'stdio',
-                command,
-                url: spec.url,
-                headers: spec.headers,
-                env: spec.env,
-                cwd: safeRoot,
-                useBubblewrap: true,
-              });
-              imported.push(id);
-            } catch (err) {
-              warnings.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
-            }
-          }
-          return { imported, warnings };
-        },
-      });
-      ctx.registerRpc({
-        method: 'mcp.servers.remove',
-        riskClass: 'admin',
-        description: 'Disconnect an MCP server, remove persisted config & secrets, and unregister its tools',
-        inputSchema: z.object({ id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/) }),
-        handler: async (p) => withKeyedLock(mcpServerLocks, p.id, async () => {
-          if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-            throw new Error('Daemon shutting down');
-          }
-          const dbDeleted = sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(p.id).changes > 0;
-          const headersDeleted = secrets.delete(`mcp.${p.id}.headers`);
-          const envDeleted = secrets.delete(`mcp.${p.id}.env`);
-          const oauthDeleted = secrets.delete(mcpOAuthSecretKey(p.id));
-          const secretsDeleted = headersDeleted || envDeleted || oauthDeleted;
-          const entry = mcpClients.get(p.id);
-          if (!entry) return { removed: dbDeleted || secretsDeleted };
-          mcpClients.delete(p.id);
-          for (const name of entry.toolNames) tools.unregister(name);
-          await evictExternalDriverSessionsForMcpChange();
-          await entry.client.stop().catch(() => {});
-          return { removed: true };
-        }),
-      });
-      ctx.registerRpc({
-        method: 'delegate.spawn',
-        riskClass: 'write',
-        description: 'Spawn a parallel subagent task on a child session tracked in Fleet',
-        inputSchema: z.object({
-          projectId: z.string().min(1),
-          parentSessionId: z.string().optional(),
-          title: z.string().trim().min(1),
-          prompt: z.string().trim().min(1),
-          driverId: DriverIdSchema.optional(),
-          model: z.string().optional(),
-        }),
-        handler: async (p) => {
-          const spawned = spawnDelegatedSession(p);
-          return { sessionId: spawned.sessionId, turnId: spawned.turnId };
-        },
-      });
-      ctx.registerRpc({
-        method: 'providers.discoverModels',
-        riskClass: 'network',
-        description: 'Query live /models endpoint for a provider and return available model IDs',
-        inputSchema: z.object({ providerId: z.string().min(1) }),
-        handler: async (p) => ({
-          providerId: p.providerId,
-          models: nativeDriver ? await nativeDriver.discoverProviderModels(p.providerId) : [],
-        }),
-      });
-      ctx.registerRpc({
-        method: 'models.catalog',
-        riskClass: 'read',
-        description: 'Return unified model catalog merged from live provider discovery, models.dev cache, and built-in defaults',
-        inputSchema: z.object({
-          providerId: z.string().min(1).optional(),
-          includeUnconfigured: z.boolean().optional(),
-        }).optional(),
-        handler: async (p) => {
-          if (!nativeDriver) {
-            return {
-              models: [],
-              fetchedAt: null,
-              stale: false,
-              sources: { modelsDev: 0, liveProviders: 0, builtin: 0 },
-              reports: [],
-            };
-          }
-          return nativeDriver.modelCatalog.getSnapshot({
-            ...(p?.providerId ? { providerId: p.providerId } : {}),
-            ...(p?.includeUnconfigured !== undefined ? { includeUnconfigured: p.includeUnconfigured } : {}),
-          });
-        },
-      });
-      ctx.registerRpc({
-        method: 'models.refresh',
-        riskClass: 'network',
-        description: 'Refresh live models from models.dev, all configured providers, and local OpenAI-compatible runtimes',
-        inputSchema: z.object({
-          force: z.boolean().optional(),
-          providerId: z.string().min(1).optional(),
-          includeModelsDev: z.boolean().optional(),
-        }).optional(),
-        handler: async (p) => {
-          if (!nativeDriver) {
-            return {
-              models: [],
-              fetchedAt: null,
-              stale: false,
-              sources: { modelsDev: 0, liveProviders: 0, builtin: 0 },
-              reports: [],
-              refreshedProviders: 0,
-              added: 0,
-              removed: 0,
-              modelsDevStatus: 'unavailable' as const,
-            };
-          }
-          return nativeDriver.modelCatalog.refresh({
-            ...(p?.force !== undefined ? { force: p.force } : {}),
-            ...(p?.providerId ? { providerId: p.providerId } : {}),
-            ...(p?.includeModelsDev !== undefined ? { includeModelsDev: p.includeModelsDev } : {}),
-          });
-        },
-      });
-      ctx.registerRpc({
-        method: 'providers.discoverLocal',
-        riskClass: 'read',
-        description: 'Open local runtime discovery across loopback OpenAI-compatible servers (defaults + custom endpoints) for both main LLMs and local System One models',
-        inputSchema: z.object({
-          timeoutMs: z.number().int().min(250).max(10_000).optional(),
-          includeDefaults: z.boolean().optional(),
-          extraEndpoints: z.array(z.object({
-            id: z.string().optional(),
-            displayName: z.string().optional(),
-            baseUrl: z.string().url(),
-          })).max(24).optional(),
-        }).optional(),
-        handler: async (p) => {
-          if (Array.isArray(p?.extraEndpoints) && p.extraEndpoints.length > 0) {
-            const caller = requestPrincipalStorage.getStore();
-            if (
-              caller?.kind === 'device'
-              && !caller.scopes.includes('admin')
-              && !caller.scopes.includes('network')
-            ) {
-              throw new Error('Forbidden: providers.discoverLocal with extraEndpoints requires owner, admin, or network scope');
-            }
-          }
-          // Also include any custom endpoints saved in daemon settings (`providers.localEndpoints`) or `decision.baseUrl`
-          const savedExtras = sink.getSetting<unknown>('providers.localEndpoints', []);
-          const extraEndpoints: Array<{ readonly id?: string | undefined; readonly displayName?: string | undefined; readonly baseUrl: string }> = [
-            ...(p?.extraEndpoints ?? []),
-          ];
-          if (Array.isArray(savedExtras)) {
-            for (const entry of savedExtras) {
-              if (typeof entry === 'string' && entry.trim()) {
-                extraEndpoints.push({ baseUrl: entry.trim() });
-              } else if (entry && typeof entry === 'object' && typeof (entry as Record<string, unknown>)['baseUrl'] === 'string') {
-                const rec = entry as Record<string, unknown>;
-                extraEndpoints.push({
-                  ...(typeof rec['id'] === 'string' ? { id: rec['id'] } : {}),
-                  ...(typeof rec['displayName'] === 'string' ? { displayName: rec['displayName'] } : {}),
-                  baseUrl: (rec['baseUrl'] as string).trim(),
-                });
-              }
-            }
-          }
-          if (currentDecisionTarget?.endpoint && endpointKind(currentDecisionTarget.endpoint) === 'local') {
-            extraEndpoints.push({
-              id: 'decision-target',
-              displayName: 'Configured Local Decision Target',
-              baseUrl: currentDecisionTarget.endpoint,
-            });
-          }
-          return {
-            runtimes: await discoverLocalOpenAiRuntimes({
-              timeoutMs: p?.timeoutMs,
-              includeDefaults: p?.includeDefaults,
-              extraEndpoints,
-            }),
-          };
-        },
-      });
-      const buildAutonomyFallbackMeta = (configuredLevel: AutonomyLevel) => {
-        const decisionModelAvailable = Boolean(currentJudgmentPort);
-        const requiresDecisionModel = configuredLevel === 'medium' || configuredLevel === 'high';
-        const fallbackActive = requiresDecisionModel && !decisionModelAvailable;
-        const effectiveLevel: AutonomyLevel = fallbackActive ? 'low' : configuredLevel;
-        return {
-          configuredLevel,
-          effectiveLevel,
-          decisionModelAvailable,
-          fallbackActive,
-          ...(fallbackActive
-            ? {
-                fallbackReason:
-                  'No decision model configured; running at highest model-free autonomy (low / HITL)',
-              }
-            : {}),
-        };
-      };
-      ctx.registerRpc({
-        method: 'autonomy.get',
-        riskClass: 'read',
-        description: 'Get the active Autonomy Slider level (off|low|medium|high|max|yolo) and full slider specification',
-        inputSchema: z.object({}).optional(),
-        handler: async () => {
-          const saved = sink.getSetting<unknown>('autonomy.level', null);
-          const mode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
-          const level: AutonomyLevel =
-            typeof saved === 'string' && AutonomyLevelSchema.safeParse(saved).success
-              ? (saved as AutonomyLevel)
-              : permissionModeToAutonomyLevel(mode);
-          const fallbackMeta = buildAutonomyFallbackMeta(level);
-          return {
-            level,
-            ...fallbackMeta,
-            spec: getAutonomyLevelSpec(level),
-            effectiveSpec: getAutonomyLevelSpec(fallbackMeta.effectiveLevel),
-            levels: AUTONOMY_LEVEL_SPECS,
-            permissionMode: mode,
-          };
-        },
-      });
-      ctx.registerRpc({
-        method: 'autonomy.set',
-        riskClass: 'admin',
-        description: 'Set the unified Autonomy Slider level (off|low|medium|high|max|yolo) and sync permission mode',
-        inputSchema: z.object({ level: z.string().min(1) }),
-        handler: async (p) => {
-          const parsed = parseAutonomyLevel(p.level);
-          if (!parsed) throw new Error('autonomy.set level must be one of off, low, medium, high, max, yolo');
-          const spec = getAutonomyLevelSpec(parsed);
-          engine.setPermissionMode(spec.permissionMode, parsed);
-          for (const [sid, active] of [...activeDriverSessions.entries()]) {
-            if (active.session.driverId !== 'native') {
-              if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
-              await active.session.stop().catch(() => {});
-            }
-          }
-          const fallbackMeta = buildAutonomyFallbackMeta(parsed);
-          return {
-            ok: true,
-            level: parsed,
-            ...fallbackMeta,
-            spec,
-            effectiveSpec: getAutonomyLevelSpec(fallbackMeta.effectiveLevel),
-            permissionMode: spec.permissionMode,
-          };
-        },
-      });
-      ctx.registerRpc({
-        method: 'auth.deviceFlow.start',
-        riskClass: 'admin',
-        description: 'Initiate an RFC 8628 OAuth 2.0 Device Authorization Grant flow (e.g. GitHub Copilot / GitHub Enterprise / OpenAI)',
-        inputSchema: z.union([
-          z.object({
-            provider: z.enum(['github-copilot']),
-            domain: z.string().min(1).optional(),
-            scope: z.string().optional(),
-          }),
-          z.object({
-            deviceAuthUrl: z.string().url(),
-            clientId: z.string().min(1),
-            scope: z.string().optional(),
-          }),
-        ]),
-        handler: async (p) => {
-          if ('provider' in p && p.provider === 'github-copilot') {
-            return startCopilotDeviceAuth({ domain: p.domain });
-          }
-          return startDeviceCodeOAuth(p as { deviceAuthUrl: string; clientId: string; scope?: string });
-        },
-      });
-      ctx.registerRpc({
-        method: 'auth.deviceFlow.poll',
-        riskClass: 'admin',
-        description: 'Poll an RFC 8628 OAuth 2.0 Device Authorization Grant and store the resulting provider token encrypted at rest',
-        inputSchema: z.union([
-          z.object({
-            provider: z.enum(['github-copilot']),
-            domain: z.string().min(1).optional(),
-            deviceCode: z.string().min(1),
-          }),
-          z.object({
-            tokenUrl: z.string().url(),
-            clientId: z.string().min(1),
-            deviceCode: z.string().min(1),
-            secretKey: z.string().min(1).optional(),
-          }),
-        ]),
-        handler: async (p) => {
-          if ('provider' in p) {
-            const res = await pollCopilotDeviceAuth({ domain: p.domain, deviceCode: p.deviceCode });
-            if (res.status === 'authorized') {
-              const targetKey = 'GITHUB_COPILOT_TOKEN';
-              const valueToStore = res.domain !== 'github.com'
-                ? JSON.stringify({ token: res.accessToken, domain: res.domain })
-                : res.accessToken;
-              secrets.set(targetKey, valueToStore, 'daemon-needed');
-              nativeDriver?.providerHealth.clearProvider('github-copilot');
-              return { status: 'authorized' as const, storedKey: targetKey, domain: res.domain };
-            }
-            return res;
-          }
-          const res = await pollDeviceCodeOAuth(p);
-          if (res.status === 'authorized') {
-            const targetKey = p.secretKey ?? 'GITHUB_COPILOT_TOKEN';
-            secrets.set(targetKey, res.accessToken, 'daemon-needed');
-            nativeDriver?.providerHealth.clearAll();
-            return { status: 'authorized' as const, storedKey: targetKey };
-          }
-          return res;
-        },
-      });
-      ctx.registerRpc({
-        method: 'auth.subscription.start',
-        riskClass: 'admin',
-        description: 'Start a subscription OAuth sign-in flow (OpenAI ChatGPT/Codex PKCE + local callback, GitHub Copilot device flow, or Claude Code / Codex CLI harness)',
-        inputSchema: z.object({
-          provider: z.enum(['openai-codex', 'github-copilot', 'claude-code', 'codex']),
-          domain: z.string().min(1).optional(),
-          remote: z.boolean().optional(),
-        }),
-        handler: async (p) => {
-          const flowId = `sub_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-          if (p.provider === 'openai-codex') {
-            // Release any prior pending OpenAI Codex callback listener on port 1455 so retries never hit EADDRINUSE or stale state
-            for (const [oldId, oldRec] of activeSubscriptionFlows.entries()) {
-              if (oldRec.provider === 'openai-codex') {
-                if (oldRec.status === 'pending') {
-                  oldRec.status = 'cancelled';
-                  oldRec.message = 'Superseded by a newer sign-in attempt.';
-                }
-                cleanupSubscriptionFlow(oldId);
-              }
-            }
-            const pkce = createOpenAiCodexPkceFlow();
-            const rec: {
-              readonly flowId: string;
-              readonly provider: 'openai-codex';
-              readonly kind: 'pkce';
-              status: 'pending' | 'authorized' | 'error' | 'expired' | 'cancelled';
-              message?: string | undefined;
-              authorizationUrl: string;
-              redirectUri: string;
-              localCallbackListening: boolean;
-              readonly expiresAt: number;
-              readonly state: string;
-              readonly codeVerifier: string;
-              callbackServers?: Array<{ stop: (closeActive?: boolean) => void }> | undefined;
-              callbackStopTimer?: ReturnType<typeof setTimeout> | undefined;
-              timeoutTimer?: ReturnType<typeof setTimeout> | undefined;
-            } = {
-              flowId,
-              provider: 'openai-codex',
-              kind: 'pkce',
-              status: 'pending',
-              authorizationUrl: pkce.authorizationUrl,
-              redirectUri: pkce.redirectUri,
-              localCallbackListening: false,
-              expiresAt: pkce.expiresAt,
-              state: pkce.state,
-              codeVerifier: pkce.codeVerifier,
-            };
-            // Bind dual-stack loopback listeners (127.0.0.1:1455 + [::1]:1455) so `http://localhost:1455/auth/callback`
-            // works in every browser regardless of IPv4 vs IPv6 localhost resolution (falls back to paste if port busy).
-            if (!p.remote) {
-              let handlingCallback = false;
-              const handleOAuthCallback = async (req: Request): Promise<Response> => {
-                const url = new URL(req.url);
-                if (url.pathname === '/favicon.ico') {
-                  return new Response(null, { status: 204, headers: { connection: 'close' } });
-                }
-                if (url.pathname !== '/auth/callback') {
-                  return new Response('Not found', { status: 404, headers: { connection: 'close' } });
-                }
-                if (rec.status === 'authorized') {
-                  return new Response(
-                    '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Signed in to GoodVibes</h2><p>OpenAI ChatGPT / Codex subscription connected. You can close this browser tab.</p></body></html>',
-                    { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
-                  );
-                }
-                if (handlingCallback) {
-                  return new Response(
-                    '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Completing sign-in…</h2><p>GoodVibes is finishing your OpenAI ChatGPT / Codex sign-in. You can return to GoodVibes.</p></body></html>',
-                    { status: 202, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
-                  );
-                }
-                handlingCallback = true;
-                try {
-                  const parsed = parseOpenAiCodexCallbackInput(url.toString(), rec.state);
-                  const bundle = await exchangeOpenAiCodexAuthCode({
-                    code: parsed.code,
-                    codeVerifier: rec.codeVerifier,
-                    redirectUri: rec.redirectUri,
-                  });
-                  secrets.set('OPENAI_CODEX_ACCESS_TOKEN', bundle.accessToken, 'daemon-needed');
-                  if (bundle.refreshToken) {
-                    secrets.set('OPENAI_CODEX_REFRESH_TOKEN', bundle.refreshToken, 'daemon-needed');
-                  }
-                  nativeDriver?.providerHealth.clearProvider('openai-codex');
-                  rec.status = 'authorized';
-                  rec.message = 'Signed in to OpenAI ChatGPT / Codex subscription.';
-                  void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'openai-codex' }).catch(() => {});
-                  cleanupSubscriptionFlow(flowId, { graceful: true });
-                  return new Response(
-                    '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Signed in to GoodVibes</h2><p>OpenAI ChatGPT / Codex subscription connected. You can close this browser tab.</p></body></html>',
-                    { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
-                  );
-                } catch (err) {
-                  const msg = err instanceof Error ? err.message : String(err);
-                  rec.status = 'error';
-                  rec.message = msg;
-                  cleanupSubscriptionFlow(flowId, { graceful: true });
-                  return new Response(
-                    `<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Sign-in failed</h2><p>${msg.replace(/</g, '&lt;')}</p></body></html>`,
-                    { status: 400, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
-                  );
-                } finally {
-                  handlingCallback = false;
-                }
-              };
-              const bound = bindDualStackLoopbackCallbackServer(1455, handleOAuthCallback);
-              if (bound.servers.length > 0) {
-                rec.callbackServers = bound.servers;
-                rec.localCallbackListening = true;
-              } else {
-                rec.localCallbackListening = false;
-              }
-            }
-            rec.timeoutTimer = setTimeout(() => {
-              if (rec.status === 'pending') {
-                rec.status = 'expired';
-                rec.message = 'Sign-in flow expired; restart to try again.';
-              }
-              cleanupSubscriptionFlow(flowId);
-            }, 10 * 60 * 1000);
-            (rec.timeoutTimer as unknown as { unref?: () => void }).unref?.();
-            activeSubscriptionFlows.set(flowId, rec);
-            return {
-              flowId,
-              provider: rec.provider,
-              kind: rec.kind,
-              status: rec.status,
-              authorizationUrl: rec.authorizationUrl,
-              redirectUri: rec.redirectUri,
-              localCallbackListening: rec.localCallbackListening,
-              expiresInSec: 600,
-            };
-          }
-
-          if (p.provider === 'github-copilot') {
-            const flow = await startCopilotDeviceAuth({ domain: p.domain });
-            activeSubscriptionFlows.set(flowId, {
-              flowId,
-              provider: 'github-copilot',
-              kind: 'device-code',
-              status: 'pending',
-              verificationUri: flow.verificationUri,
-              userCode: flow.userCode,
-              deviceCode: flow.deviceCode,
-              domain: p.domain,
-              expiresAt: Date.now() + flow.expiresInSec * 1000,
-            });
-            return {
-              flowId,
-              provider: 'github-copilot' as const,
-              kind: 'device-code' as const,
-              status: 'pending' as const,
-              verificationUri: flow.verificationUri,
-              userCode: flow.userCode,
-              intervalSec: flow.intervalSec,
-              expiresInSec: flow.expiresInSec,
-            };
-          }
-
-          const started = await harnessProviderService.startAuthLogin(p.provider, { remote: p.remote });
-          activeSubscriptionFlows.set(flowId, {
-            flowId,
-            provider: p.provider,
-            kind: 'harness',
-            status: started.status === 'succeeded' ? 'authorized' : started.status === 'failed' ? 'error' : 'pending',
-            authorizationUrl: started.authUrl,
-            message: started.error,
-            harnessFlowId: started.flowId,
-            expiresAt: Date.now() + 10 * 60 * 1000,
-          });
-          return {
-            flowId,
-            provider: p.provider,
-            kind: 'harness' as const,
-            status: started.status === 'succeeded' ? 'authorized' : started.status === 'failed' ? 'error' : 'pending',
-            authorizationUrl: started.authUrl,
-            message: started.error,
-            expiresInSec: 600,
-          };
-        },
-      });
-      ctx.registerRpc({
-        method: 'auth.subscription.status',
-        riskClass: 'admin',
-        description: 'Poll or read the live state of an active subscription OAuth sign-in flow',
-        inputSchema: z.object({ flowId: z.string().min(1) }),
-        handler: async (p) => {
-          const rec = activeSubscriptionFlows.get(p.flowId);
-          if (!rec) {
-            return { flowId: p.flowId, status: 'expired' as const, message: 'Sign-in flow not found or expired.' };
-          }
-          if (rec.status === 'pending' && Date.now() > rec.expiresAt) {
-            rec.status = 'expired';
-            rec.message = 'Sign-in flow expired.';
-            cleanupSubscriptionFlow(p.flowId);
-          }
-          if (rec.status === 'pending' && rec.kind === 'device-code' && rec.deviceCode) {
-            const polled = await pollCopilotDeviceAuth({ domain: rec.domain, deviceCode: rec.deviceCode }).catch((err) => ({
-              status: 'error' as const,
-              error: err instanceof Error ? err.message : String(err),
-            }));
-            if (polled.status === 'authorized') {
-              const targetKey = 'GITHUB_COPILOT_TOKEN';
-              const valueToStore = polled.domain !== 'github.com'
-                ? JSON.stringify({ token: polled.accessToken, domain: polled.domain })
-                : polled.accessToken;
-              secrets.set(targetKey, valueToStore, 'daemon-needed');
-              nativeDriver?.providerHealth.clearProvider('github-copilot');
-              rec.status = 'authorized';
-              rec.message = 'Signed in to GitHub Copilot.';
-              void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'github-copilot' }).catch(() => {});
-            } else if (polled.status === 'error') {
-              rec.status = 'error';
-              rec.message = polled.error || 'GitHub Copilot sign-in failed.';
-            }
-          } else if (rec.status === 'pending' && rec.kind === 'harness' && rec.harnessFlowId && (rec.provider === 'claude-code' || rec.provider === 'codex')) {
-            const snap = harnessProviderService.getAuthFlow(rec.provider, rec.harnessFlowId);
-            if (snap) {
-              if (snap.authUrl) rec.authorizationUrl = snap.authUrl;
-              if (snap.status === 'succeeded') {
-                rec.status = 'authorized';
-                rec.message = `Signed in to ${rec.provider}.`;
-              } else if (snap.status === 'failed') {
-                rec.status = 'error';
-                rec.message = snap.error ?? 'Sign-in failed.';
-              } else if (snap.status === 'cancelled') {
-                rec.status = 'cancelled';
-                rec.message = 'Sign-in cancelled.';
-              }
-            }
-          }
-          return {
-            flowId: rec.flowId,
-            provider: rec.provider,
-            kind: rec.kind,
-            status: rec.status,
-            ...(rec.message ? { message: rec.message } : {}),
-            ...(rec.authorizationUrl ? { authorizationUrl: rec.authorizationUrl } : {}),
-            ...(rec.verificationUri ? { verificationUri: rec.verificationUri } : {}),
-            ...(rec.userCode ? { userCode: rec.userCode } : {}),
-            ...(rec.localCallbackListening !== undefined ? { localCallbackListening: rec.localCallbackListening } : {}),
-          };
-        },
-      });
-      ctx.registerRpc({
-        method: 'auth.subscription.complete',
-        riskClass: 'admin',
-        description: 'Complete a subscription OAuth flow by submitting a pasted callback URL or authorization code',
-        inputSchema: z.object({
-          flowId: z.string().min(1),
-          codeOrUrl: z.string().min(1),
-        }),
-        handler: async (p) => {
-          const rec = activeSubscriptionFlows.get(p.flowId);
-          if (!rec) throw new Error('Sign-in flow not found or expired');
-          if (rec.kind === 'pkce' && rec.provider === 'openai-codex' && rec.state && rec.codeVerifier) {
-            const parsed = parseOpenAiCodexCallbackInput(p.codeOrUrl, rec.state);
-            const bundle = await exchangeOpenAiCodexAuthCode({
-              code: parsed.code,
-              codeVerifier: rec.codeVerifier,
-              redirectUri: rec.redirectUri,
-            });
-            secrets.set('OPENAI_CODEX_ACCESS_TOKEN', bundle.accessToken, 'daemon-needed');
-            if (bundle.refreshToken) {
-              secrets.set('OPENAI_CODEX_REFRESH_TOKEN', bundle.refreshToken, 'daemon-needed');
-            }
-            nativeDriver?.providerHealth.clearProvider('openai-codex');
-            rec.status = 'authorized';
-            rec.message = 'Signed in to OpenAI ChatGPT / Codex subscription.';
-            cleanupSubscriptionFlow(p.flowId);
-            void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'openai-codex' }).catch(() => {});
-            return { status: 'authorized' as const, provider: rec.provider, message: rec.message };
-          }
-          if (rec.kind === 'harness' && rec.harnessFlowId && (rec.provider === 'claude-code' || rec.provider === 'codex')) {
-            const res = await harnessProviderService.submitAuthCode(rec.provider, rec.harnessFlowId, p.codeOrUrl.trim());
-            rec.status = res.status === 'succeeded' ? 'authorized' : res.status === 'failed' ? 'error' : 'pending';
-            rec.message = res.error ?? (rec.status === 'authorized' ? `Signed in to ${rec.provider}.` : undefined);
-            return { status: rec.status, provider: rec.provider, ...(rec.message ? { message: rec.message } : {}) };
-          }
-          throw new Error(`Flow "${p.flowId}" does not accept manual code completion`);
-        },
-      });
-      ctx.registerRpc({
-        method: 'auth.subscription.cancel',
-        riskClass: 'admin',
-        description: 'Cancel an active subscription OAuth sign-in flow and close any callback listener',
-        inputSchema: z.object({ flowId: z.string().min(1) }),
-        handler: async (p) => {
-          const rec = activeSubscriptionFlows.get(p.flowId);
-          if (!rec) return { cancelled: false };
-          rec.status = 'cancelled';
-          cleanupSubscriptionFlow(p.flowId);
-          if (rec.kind === 'harness' && rec.harnessFlowId && (rec.provider === 'claude-code' || rec.provider === 'codex')) {
-            await harnessProviderService.cancelAuthLogin(rec.provider, rec.harnessFlowId).catch(() => {});
-          }
-          activeSubscriptionFlows.delete(p.flowId);
-          return { cancelled: true };
-        },
-      });
-      ctx.registerRpc({
-        method: 'auth.subscription.logout',
-        riskClass: 'admin',
-        description: 'Sign out of a subscription provider and remove stored encrypted tokens',
-        inputSchema: z.object({
-          provider: z.enum(['openai-codex', 'github-copilot', 'claude-code', 'codex']),
-        }),
-        handler: async (p) => {
-          if (p.provider === 'openai-codex') {
-            secrets.delete('OPENAI_CODEX_ACCESS_TOKEN');
-            secrets.delete('OPENAI_CODEX_REFRESH_TOKEN');
-            nativeDriver?.providerHealth.clearProvider('openai-codex');
-            return { loggedOut: true, provider: p.provider };
-          }
-          if (p.provider === 'github-copilot') {
-            secrets.delete('GITHUB_COPILOT_TOKEN');
-            nativeDriver?.providerHealth.clearProvider('github-copilot');
-            return { loggedOut: true, provider: p.provider };
-          }
-          await harnessProviderService.logoutAuth(p.provider);
-          return { loggedOut: true, provider: p.provider };
-        },
-      });
-      ctx.registerRpc({
-        method: 'drivers.status',
-        riskClass: 'read',
-        description: 'Probe status of all registered AgentDrivers',
-        inputSchema: z.object({}).optional(),
-        handler: async () => {
-          const statuses = await drivers.probeAll();
-          sink.setDriverStatuses(statuses);
-          return { drivers: statuses };
-        },
-      });
-      ctx.registerRpc({
-        method: 'drivers.setDefault',
-        riskClass: 'admin',
-        description: 'Set the default driver for unmapped providers (recommended: native)',
-        inputSchema: z.object({ driverId: DriverIdSchema }),
-        handler: async (p) => {
-          if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
-          return { defaultDriver: engine.setDefaultDriver(p.driverId) };
-        },
-      });
-      ctx.registerRpc({
-        method: 'drivers.setProvider',
-        riskClass: 'admin',
-        description: 'Map a provider family (anthropic, openai, google, meta) to a concurrent CLI harness',
-        inputSchema: z.object({ provider: z.string().min(1), driverId: DriverIdSchema }),
-        handler: async (p) => {
-          if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
-          const canonical = assertProviderDriverCompatible(p.provider, p.driverId);
-          return { providerDrivers: engine.setProviderDriver(canonical, p.driverId) };
-        },
-      });
-      ctx.registerRpc({
-        method: 'settings.get',
-        riskClass: 'read',
-        description: 'Read a daemon setting',
-        inputSchema: z.object({ key: z.string().min(1) }),
-        handler: async (p) => ({
-          key: p.key,
-          exists: sink.hasSetting(p.key),
-          value: sink.getSetting<unknown>(p.key, null),
-        }),
-      });
-      ctx.registerRpc({
-        method: 'settings.delete',
-        riskClass: 'admin',
-        description: 'Remove a persisted daemon setting so its built-in default applies',
-        inputSchema: z.object({ key: z.string().min(1) }),
-        handler: async (p) => {
-          if (p.key === 'permissions.neverRun') {
-            throw new Error('Use permissions.neverRun.remove to modify never-run patterns');
-          }
-          if (p.key.startsWith('session.overrides.')) {
-            throw new Error('session.overrides.* must be updated via session.setOverrides');
-          }
-          const deleted = sink.deleteSetting(p.key);
-          if (p.key === 'permissions.mode') {
-            sink.deleteSetting('autonomy.level');
-          } else if (p.key === 'autonomy.level') {
-            sink.deleteSetting('permissions.mode');
-          }
-          if (p.key === 'permissions.mode' || p.key === 'autonomy.level') {
-            for (const [sid, active] of [...activeDriverSessions.entries()]) {
-              if (active.session.driverId !== 'native') {
-                if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
-                await active.session.stop().catch(() => {});
-              }
-            }
-          }
-          if (p.key === 'update.releasesUrl') {
-            if (autoUpdater.isEnabled()) {
-              autoUpdater.start();
-            } else {
-              autoUpdater.pause();
-            }
-          }
-          if (p.key.startsWith('decision.')) {
-            policy.setJevEvaluator(buildJevEvaluator());
-            policy.setTaintPort(currentJudgmentPort);
-          }
-          notifySettingChanged(p.key, undefined);
-          if (p.key.startsWith('remote.relay')) {
-            await reconcileRelayReachability();
-          }
-          sink.commit([{
-            event: {
-              type: 'settings.updated',
-              permissionMode: sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
-              autonomyLevel: sink.getAutonomyLevel(),
-              defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
-              providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-            },
-          }]);
-          return { ok: true, deleted };
-        },
-      });
-      ctx.registerRpc({
-        method: 'settings.set',
-        riskClass: 'admin',
-        description: 'Write a validated daemon setting and broadcast settings.updated',
-        inputSchema: z.object({ key: z.string().min(1), value: z.unknown().refine((v) => v !== undefined, 'value is required') }),
-        handler: async (p) => {
-          if (p.key === 'modules.enabled' && (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string'))) {
-            throw new Error('modules.enabled must be an array of module IDs');
-          }
-          if (p.key === 'autonomy.level') {
-            const parsed = typeof p.value === 'string' ? parseAutonomyLevel(p.value) : undefined;
-            if (!parsed) throw new Error('autonomy.level must be one of off, low, medium, high, max, yolo');
-            engine.setPermissionMode(autonomyLevelToPermissionMode(parsed), parsed);
-            for (const [sid, active] of [...activeDriverSessions.entries()]) {
-              if (active.session.driverId !== 'native') {
-                if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
-                await active.session.stop().catch(() => {});
-              }
-            }
-            notifySettingChanged(p.key, parsed);
-            return { ok: true };
-          }
-          if (p.key === 'permissions.mode') {
-            const parsed = PermissionModeSchema.safeParse(p.value);
-            if (!parsed.success) throw new Error('permissions.mode must be one of ask, jev-decides, plan, just-vibes, yolo');
-            sink.setSetting('autonomy.level', permissionModeToAutonomyLevel(parsed.data));
-            engine.setPermissionMode(parsed.data);
-            for (const [sid, active] of [...activeDriverSessions.entries()]) {
-              if (active.session.driverId !== 'native') {
-                if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
-                await active.session.stop().catch(() => {});
-              }
-            }
-            notifySettingChanged(p.key, parsed.data);
-            return { ok: true };
-          }
-          if (p.key === 'drivers.default') {
-            const parsed = DriverIdSchema.safeParse(p.value);
-            if (!parsed.success) throw new Error('Invalid drivers.default driver ID');
-            if (parsed.data === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
-              throw new Error(ANTIGRAVITY_TESTING_NOTE);
-            }
-            engine.setDefaultDriver(parsed.data);
-            notifySettingChanged(p.key, parsed.data);
-            return { ok: true };
-          }
-          let valueToStore: unknown = p.value;
-          if (p.key === 'drivers.providers') {
-            if (!p.value || typeof p.value !== 'object' || Array.isArray(p.value)) {
-              throw new Error('drivers.providers must be a map of provider -> driverId');
-            }
-            const allowStubAgy = Boolean(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'));
-            const canonicalMap: Record<string, DriverId> = {};
-            for (const [prov, val] of Object.entries(p.value as Record<string, unknown>)) {
-              const parsed = DriverIdSchema.safeParse(val);
-              if (!parsed.success) throw new Error(`Invalid driverId for provider "${prov}"`);
-              if (parsed.data === 'antigravity' && !allowStubAgy) {
-                throw new Error(ANTIGRAVITY_TESTING_NOTE);
-              }
-              const canonical = assertProviderDriverCompatible(prov, parsed.data);
-              canonicalMap[canonical] = parsed.data;
-            }
-            valueToStore = canonicalMap;
-          }
-          if (p.key === 'permissions.neverRun') {
-            throw new Error('Use permissions.neverRun.add / permissions.neverRun.remove to modify never-run patterns');
-          }
-          if (p.key === 'model.default') {
-            if (p.value !== null && typeof p.value !== 'string') {
-              throw new Error('model.default must be a string or null');
-            }
-            const nextDefault = engine.setDefaultModel(p.value);
-            notifySettingChanged(p.key, nextDefault);
-            return { ok: true };
-          }
-          if (p.key === 'model.reasoningEffort') {
-            const parsed = ReasoningEffortSchema.safeParse(p.value);
-            if (!parsed.success) throw new Error('model.reasoningEffort must be one of none, low, medium, high, max');
-          }
-          if (p.key === 'decision.baseUrl' || p.key === 'decision.lowStakesBaseUrl') {
-            if (p.value !== null && typeof p.value !== 'string') {
-              throw new Error(`${p.key} must be a string or null`);
-            }
-            if (typeof p.value === 'string' && p.value.trim()) {
-              await assertSafeServiceBaseUrlResolved(p.value.trim(), p.key);
-            }
-          }
-          if (p.key === 'decision.model') {
-            if (p.value !== null && typeof p.value !== 'string') {
-              throw new Error('decision.model must be a string or null');
-            }
-          }
-          if (p.key === 'decision.fallbacks') {
-            if (!Array.isArray(p.value)) throw new Error('decision.fallbacks must be an array');
-            for (const entry of p.value) {
-              if (!entry || typeof entry !== 'object' || typeof (entry as Record<string, unknown>)['baseUrl'] !== 'string') {
-                throw new Error('Each decision.fallbacks entry must include a string baseUrl');
-              }
-              await assertSafeServiceBaseUrlResolved(((entry as Record<string, unknown>)['baseUrl'] as string).trim(), 'decision.fallbacks[].baseUrl');
-            }
-          }
-          if (p.key.startsWith('session.overrides.')) {
-            throw new Error('session.overrides.* must be updated via session.setOverrides');
-          }
-          if (p.key === 'remote.trustProxy' && typeof p.value !== 'boolean') {
-            throw new Error('remote.trustProxy must be a boolean');
-          }
-          if (p.key === 'remote.relayEnabled' && typeof p.value !== 'boolean') {
-            throw new Error('remote.relayEnabled must be a boolean');
-          }
-          if (p.key === 'remote.relayLabel' && p.value !== null && typeof p.value !== 'string') {
-            throw new Error('remote.relayLabel must be a string or null');
-          }
-          if (p.key === 'remote.relayUrl') {
-            if (p.value !== null && typeof p.value !== 'string') {
-              throw new Error('remote.relayUrl must be a string or null');
-            }
-            if (typeof p.value === 'string' && p.value.trim()) {
-              validateRelayUrl(p.value.trim(), { allowLoopback: options.relayAllowLoopback === true });
-            }
-          }
-          if (p.key === 'remote.stepUpRpId' && p.value !== null && typeof p.value !== 'string') {
-            throw new Error('remote.stepUpRpId must be a string or null');
-          }
-          if (p.key === 'remote.requireStepUpForMutations') {
-            if (typeof p.value !== 'boolean') {
-              throw new Error('remote.requireStepUpForMutations must be a boolean');
-            }
-            if (p.value === true) {
-              if (!remoteAccessService) {
-                throw new Error('Refused enabling remote.requireStepUpForMutations while mod-remote-access is disabled.');
-              }
-              const admission = remoteAccessService.stepUp.admitStepUpRequirement(true);
-              if (!admission.admitted) {
-                throw new Error(admission.reason);
-              }
-            }
-          }
-          if (p.key === 'remote.allowedOrigins') {
-            if (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string')) {
-              throw new Error('remote.allowedOrigins must be an array of origin strings');
-            }
-            for (const entry of p.value) {
-              if (!isValidWildcardOriginPattern(entry)) {
-                throw new Error(`Overbroad wildcard origin refused: "${entry}"`);
-              }
-            }
-          }
-          if (p.key === 'update.releasesUrl') {
-            if (p.value !== null && typeof p.value !== 'string') {
-              throw new Error('update.releasesUrl must be a string or null');
-            }
-            if (typeof p.value === 'string' && p.value.trim()) {
-              await assertSafePublicHttpsUrlResolved(p.value.trim());
-            }
-          }
-          if (
-            (p.key === 'power.keepAwake'
-              || p.key === 'power.allowOnBattery'
-              || p.key === 'power.inhibitWhileWorking'
-              || p.key === 'power.remoteEnabled')
-            && typeof p.value !== 'boolean'
-          ) {
-            throw new Error(`${p.key} must be a boolean`);
-          }
-          if (
-            p.key === 'power.mode'
-            && p.value !== 'off'
-            && p.value !== 'while-active'
-            && p.value !== 'always-while-remote-enabled'
-            && p.value !== 'manual'
-          ) {
-            throw new Error('power.mode must be one of off, while-active, always-while-remote-enabled, manual');
-          }
-          if (
-            p.key === 'power.workInhibitMaxMinutes'
-            && (typeof p.value !== 'number' || !Number.isInteger(p.value) || p.value < 1 || p.value > 1440)
-          ) {
-            throw new Error('power.workInhibitMaxMinutes must be a finite integer between 1 and 1440');
-          }
-          if (
-            (p.key === 'power.defaultLeaseTtlMs' || p.key === 'power.maxLeaseTtlMs')
-            && (typeof p.value !== 'number' || !Number.isInteger(p.value) || p.value < 1_000 || p.value > 86_400_000)
-          ) {
-            throw new Error(`${p.key} must be a finite integer between 1000 and 86400000`);
-          }
-          if (p.key === 'power.inhibitMode' && p.value !== 'block' && p.value !== 'delay') {
-            throw new Error('power.inhibitMode must be one of block, delay');
-          }
-          sink.setSetting(p.key, valueToStore);
-          if (p.key === 'update.releasesUrl') {
-            if (typeof p.value === 'string' && p.value.trim() && autoUpdater.isEnabled()) {
-              autoUpdater.start();
-            } else {
-              autoUpdater.pause();
-            }
-          }
-          if (p.key.startsWith('decision.')) {
-            policy.setJevEvaluator(buildJevEvaluator());
-            policy.setTaintPort(currentJudgmentPort);
-          }
-          notifySettingChanged(p.key, valueToStore);
-          if (p.key.startsWith('remote.relay')) {
-            await reconcileRelayReachability();
-          }
-          sink.commit([{
-            event: {
-              type: 'settings.updated',
-              permissionMode: sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
-              autonomyLevel: sink.getAutonomyLevel(),
-              defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
-              providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-            },
-          }]);
-          return { ok: true };
-        },
-      });
-      ctx.registerRpc({
-        method: 'modules.list',
-        riskClass: 'read',
-        description: 'List active built-in modules and available opt-in modules',
-        inputSchema: z.object({}).optional(),
-        handler: async () => {
-          const active = registry.listManifests().map((m) => ({ ...m, enabled: true, builtIn: !optInMap.has(m.id) }));
-          const optIn = [...optInMap.values()]
-            .filter((e) => !registry.has(e.manifest.id))
-            .map((e) => ({ ...e.manifest, enabled: false, builtIn: false }));
-          return { modules: [...active, ...optIn] };
-        },
-      });
-      ctx.registerRpc({
-        method: 'modules.setEnabled',
-        riskClass: 'admin',
-        description: 'Enable or disable an opt-in module live',
-        inputSchema: z.object({ moduleId: z.string().min(1), enabled: z.boolean() }),
-        handler: async (p) => {
-          const entry = optInMap.get(p.moduleId);
-          if (!entry) throw new Error(`Unknown opt-in module: ${p.moduleId}`);
-          return withKeyedLock(moduleLifecycleLocks, p.moduleId, async () => {
-            if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-              throw new Error('Daemon is shutting down');
-            }
-            if (p.enabled) {
-              await registry.ensureRegistered(p.moduleId, () => createContainedOptInModule(entry));
-              if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-                await registry.unregister(p.moduleId).catch(() => {});
-                throw new Error('Daemon is shutting down');
-              }
-              const enabledSet = new Set(getEnabledModules());
-              enabledSet.add(p.moduleId);
-              sink.setSetting('modules.enabled', [...enabledSet]);
-              if (p.moduleId === 'mod-remote-access') {
-                await reconcileRelayReachability();
-              }
-            } else {
-              await registry.unregister(p.moduleId);
-              if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-                throw new Error('Daemon is shutting down');
-              }
-              const enabledSet = new Set(getEnabledModules());
-              enabledSet.delete(p.moduleId);
-              sink.setSetting('modules.enabled', [...enabledSet]);
-              if (p.moduleId === 'mod-remote-access') {
-                await reconcileRelayReachability();
-              }
-            }
-            return { ok: true, moduleId: p.moduleId, enabled: p.enabled };
-          });
-        },
-      });
-      ctx.registerRpc({
-        method: 'v3.import',
-        riskClass: 'admin',
-        description: 'Run explicit one-way read-only import from GoodVibes v3 (~/.goodvibes/v3 or ~/.goodvibes), with optional archiveV3 organization',
-        inputSchema: z.object({ sourceDir: z.string().optional(), archiveV3: z.boolean().optional() }).optional(),
-        handler: async (p) => {
-          const prevMode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
-          const report = importFromV3({ sourceDir: p?.sourceDir, sink });
-          const archived = p?.archiveV3 ? archiveLegacyV3ToSubdir(p.sourceDir ?? join(homedir(), '.goodvibes')) : undefined;
-          policy.reloadRules();
-          const nextMode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
-          if (nextMode !== prevMode) {
-            const nextAutonomy = permissionModeToAutonomyLevel(nextMode);
-            sink.setSetting('autonomy.level', nextAutonomy);
-            const toStop: Array<{ readonly session: DriverSession }> = [];
-            for (const [sid, active] of [...activeDriverSessions.entries()]) {
-              if (active.session.driverId !== 'native') {
-                if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
-                toStop.push(active);
-              }
-            }
-            sink.commit([{
-              event: {
-                type: 'settings.updated',
-                permissionMode: nextMode,
-                autonomyLevel: nextAutonomy,
-                defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
-                providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-              },
-            }]);
-            for (const active of toStop) {
-              await active.session.stop().catch(() => {});
-            }
-          }
-          return archived ? { ...report, archived } : report;
-        },
-      });
-      ctx.registerRpc({
-        method: 'daemon.update.status',
-        riskClass: 'read',
-        description: 'Return auto-updater state, rejected version, and update/rollback receipts',
-        inputSchema: z.object({}).optional(),
-        handler: async () => ({
-          ...autoUpdater.getStatus(),
-          receipts: bootRollback.getReceipts(),
-        }),
-      });
-      ctx.registerRpc({
-        method: 'daemon.update.check',
-        riskClass: 'admin',
-        description: 'Trigger an immediate daemon update check against the configured release feed',
-        inputSchema: z.object({}).optional(),
-        handler: async () => autoUpdater.checkNow(),
-      });
-      ctx.registerRpc({
-        method: 'daemon.boot.status',
-        riskClass: 'read',
-        description: 'Inspect crash-loop rollback lifecycle marker and boot receipts',
-        inputSchema: z.object({}).optional(),
-        handler: async () => bootRollback.readMarker(),
-      });
-      ctx.registerRpc({
-        method: 'daemon.outbox.deadLetters',
-        riskClass: 'read',
-        description: 'List dead-lettered outbox side effects for operator inspection',
-        inputSchema: z.object({ limit: z.number().int().min(1).max(200).optional() }).optional(),
-        handler: async (p) => ({ rows: sink.listDeadLetterOutbox(p?.limit ?? 50) }),
-      });
-      ctx.registerRpc({
-        method: 'daemon.outbox.requeue',
-        riskClass: 'admin',
-        description: 'Requeue a dead-lettered outbox side effect and trigger the EffectWorker',
-        inputSchema: z.object({ id: z.number().int().positive() }),
-        handler: async (p) => {
-          const requeued = sink.requeueDeadLetterOutbox(p.id);
-          if (requeued) void engine.drainOutbox();
-          return { ok: requeued };
-        },
-      });
-      ctx.registerRpc({
-        method: 'daemon.transport.metrics',
-        riskClass: 'read',
-        description: 'Inspect WebSocket fanout memoization, SSE stream count, and EffectWorker concurrency metrics',
-        inputSchema: z.object({}).optional(),
-        handler: async () => ({
-          ws: hubRef?.getMetrics() ?? {
-            connectedClients: 0,
-            subscribedClients: 0,
-            memoizedSerializationHits: 0,
-            memoizedSerializationMisses: 0,
-            broadcastDeliveries: 0,
-          },
-          sseClients: activeSseClients.size,
-          wsOutboxes: activeWsOutboxes.size,
-          wsEventsDropped,
-          outboxWorker: engine.getOutboxWorkerStats(),
-        }),
-      });
-      ctx.registerRpc({
-        method: 'providers.health',
-        riskClass: 'read',
-        description: 'Inspect live provider health holds (rate limits, auth errors, transient outages)',
-        inputSchema: z.object({}).optional(),
-        handler: async () => ({ health: nativeDriver?.providerHealth.readHealth() ?? {} }),
-      });
-      ctx.registerRpc({
-        method: 'providers.contextWindows',
-        riskClass: 'read',
-        description: 'Inspect learned, overridden, and resolved model context windows',
-        inputSchema: z.object({ model: z.string().min(1).optional() }).optional(),
-        handler: async (p) => ({
-          ...(p?.model && nativeDriver ? { resolved: nativeDriver.contextWindows.resolve(p.model) } : {}),
-          registry: nativeDriver?.contextWindows.snapshot() ?? { overrides: {}, observed: {}, accepted: {} },
-        }),
-      });
-      ctx.registerRpc({
-        method: 'providers.contextWindows.setOverride',
-        riskClass: 'admin',
-        description: 'Set or clear a user context window override for a model',
-        inputSchema: z.object({ model: z.string().min(1), tokens: z.number().int().nullable() }),
-        handler: async (p) => {
-          if (!nativeDriver) throw new Error('Native driver is not active');
-          nativeDriver.contextWindows.setOverride(p.model, p.tokens);
-          return { ok: true, resolved: nativeDriver.contextWindows.resolve(p.model) };
-        },
-      });
-      ctx.registerRpc({
-        method: 'session.compact',
-        riskClass: 'write',
-        description: 'Manually compact an idle session transcript and save a pre-compaction snapshot',
-        inputSchema: z.object({
-          sessionId: z.string().min(1),
-          maxChars: z.number().int().min(200).max(500_000).optional(),
-        }),
-        handler: async (p) => {
-          const sess = sink.getSession(p.sessionId);
-          if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
-          if (sess.status !== 'idle') {
-            throw new Error(`Cannot compact session "${p.sessionId}" while status is ${sess.status}`);
-          }
-          sink.flushStreamingDeltas();
-          const stored = sink.listMessages(p.sessionId);
-          const cwd = resolveSessionCwd(p.sessionId);
-          if (hooksEngine) {
-            const preRes = await hooksEngine.dispatchAsync('pre-compact', 'manual', {
-              cwd,
-              sessionId: p.sessionId,
-              summary: `Manual compaction requested (${stored.length} messages)`,
-              input: { strategy: 'manual', trigger: 'manual', messageCount: stored.length },
-              eventPath: 'pre:compact:manual',
-            });
-            if (!preRes.allowed) {
-              throw new Error(
-                `Compaction denied by hook${preRes.deniedBy ? ` "${preRes.deniedBy}"` : ''}: ${preRes.reason ?? 'blocked by pre-compact hook'}`,
-              );
-            }
-          }
-          const sourceMsgs = stored.map((m) => ({
-            role: m.role as 'user' | 'assistant' | 'system',
-            content: m.content,
-          }));
-          const maxChars = p.maxChars ?? 16_000;
-          const compacted = compactConversationHistory(sourceMsgs, maxChars);
-          const now = Date.now();
-          let snapshotId: string | undefined;
-          if (compacted.length < sourceMsgs.length) {
-            if (nativeDriver) {
-              const snap = nativeDriver.compactionSnapshots.save({
-                sessionId: p.sessionId,
-                timestamp: now,
-                trigger: 'manual',
-                strategy: 'autocompact',
-                messagesBefore: sourceMsgs.length,
-                messagesAfter: compacted.length,
-                tokensBeforeEstimate: estimateConversationTokens(sourceMsgs),
-                tokensAfterEstimate: estimateConversationTokens(compacted),
-                before: sourceMsgs,
-                lineage: {
-                  originalTask: sourceMsgs.find((m) => m.role === 'user')?.content.slice(0, 200) ?? null,
-                  entries: [],
-                },
-              });
-              snapshotId = snap.snapshotId;
-            }
-            const secretVals = secretValuesProvider();
-            const compactedRecords: MessageRecord[] = compacted.map((m, idx) => ({
-              id: `cmp_${now}_${idx}`,
-              sessionId: p.sessionId,
-              role: m.role === 'assistant' ? 'assistant' : 'user',
-              content: redactLocalText(m.content, secretVals),
-              deliveryState: 'sent',
-              createdAt: now + idx,
-              updatedAt: now + idx,
-            }));
-            const batch: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [
-              {
-                sessionId: p.sessionId,
-                event: {
-                  type: 'session.rewound',
-                  sessionId: p.sessionId,
-                  clearAll: true,
-                  removedCount: stored.length,
-                },
-              },
-              ...compactedRecords.map((message) => ({
-                sessionId: p.sessionId,
-                event: { type: 'message.upserted' as const, message },
-              })),
-              {
-                sessionId: p.sessionId,
-                event: {
-                  type: 'session.updated',
-                  session: { ...sess, updatedAt: now },
-                },
-              },
-            ];
-            sink.commit(batch);
-            const active = activeDriverSessions.get(p.sessionId);
-            if (active) {
-              activeDriverSessions.delete(p.sessionId);
-              await active.session.stop().catch(() => {});
-            }
-          }
-          if (hooksEngine) {
-            await hooksEngine.dispatchAsync('post-compact', 'manual', {
-              cwd,
-              sessionId: p.sessionId,
-              summary: `Manual compaction finished (${sourceMsgs.length} -> ${compacted.length} messages)`,
-              input: {
-                strategy: 'manual',
-                trigger: 'manual',
-                messagesBefore: sourceMsgs.length,
-                messagesAfter: compacted.length,
-                ...(snapshotId ? { snapshotId } : {}),
-              },
-              eventPath: 'post:compact:manual',
+        if (live.daemonStopped || sink.isClosed() || runCtx?.signal.aborted || daemonShutdownAbort.signal.aborted) return;
+        const session = engine.createSession({ projectId: project.id, title: `Schedule: ${sched.name}` });
+        markTriggerOrigin(session.id);
+        const schedReason = `Schedule: ${sched.name}`;
+        const releaseSchedulePowerLock = (): void => {
+          if (activeSchedulePowerIds.delete(session.id) && live.powerManager) {
+            void live.powerManager.setWorkSignal({
+              signal: 'activeSchedules',
+              action: 'decrement',
+              id: session.id,
             }).catch(() => {});
           }
-          return {
-            ok: true,
-            messagesBefore: sourceMsgs.length,
-            messagesAfter: compacted.length,
-            compacted: compacted.length < sourceMsgs.length,
-            ...(snapshotId ? { snapshotId } : {}),
-          };
-        },
-      });
-      ctx.registerRpc({
-        method: 'compaction.snapshots',
-        riskClass: 'read',
-        description: 'List pre-compaction conversation snapshots (optionally filtered by sessionId)',
-        inputSchema: z.object({ sessionId: z.string().min(1).optional() }).optional(),
-        handler: async (p) => ({
-          snapshots: (nativeDriver?.compactionSnapshots.list(p?.sessionId) ?? []).map((s) => ({
-            snapshotId: s.snapshotId,
-            sessionId: s.sessionId,
-            timestamp: s.timestamp,
-            trigger: s.trigger,
-            strategy: s.strategy,
-            messagesBefore: s.messagesBefore,
-            messagesAfter: s.messagesAfter,
-            tokensBeforeEstimate: s.tokensBeforeEstimate,
-            tokensAfterEstimate: s.tokensAfterEstimate,
-            lineage: s.lineage,
-          })),
-        }),
-      });
-      ctx.registerRpc({
-        method: 'compaction.restore',
-        riskClass: 'write',
-        description: 'Inspect and restore a saved pre-compaction snapshot back into a session transcript',
-        inputSchema: z.object({ sessionId: z.string().min(1), snapshotRef: z.string().min(1) }),
-        handler: async (p) => {
-          if (!nativeDriver) throw new Error('Native driver is not active');
-          const sess = sink.getSession(p.sessionId);
-          if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
-          if (sess.status !== 'idle') {
-            throw new Error(`Cannot restore compaction snapshot while session "${p.sessionId}" is ${sess.status}`);
-          }
-          const snap = nativeDriver.compactionSnapshots.get(p.snapshotRef, p.sessionId);
-          if (!snap) throw new Error(`Compaction snapshot not found: ${p.snapshotRef}`);
-          sink.flushStreamingDeltas();
-          const prevCount = sink.listMessages(p.sessionId).length;
-          const secretVals = secretValuesProvider();
-          const now = Date.now();
-          let restoredCount = 0;
-          // Index tool results by toolCallId so assistant toolCalls reconstruct tools faithfully (never forging role:'user' rows)
-          const toolResultsByCallId = new Map<string, string>();
-          for (const m of snap.before) {
-            if (m.role === 'tool' && m.toolCallId) {
-              toolResultsByCallId.set(m.toolCallId, m.content);
-            }
-          }
-          const restoredMessages: MessageRecord[] = [];
-          for (const m of snap.before) {
-            if (m.role === 'system' || m.role === 'tool') continue;
-            const ts = now + restoredCount;
-            const toolsList: ToolActivitySummary[] | undefined = m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0
-              ? m.toolCalls.map((tc) => {
-                  const out = toolResultsByCallId.get(tc.id);
-                  const safeDetail = out !== undefined ? redactLocalText(out, secretVals).slice(0, 240) : undefined;
-                  return {
-                    callId: tc.id,
-                    toolName: tc.name,
-                    status: 'done' as const,
-                    label: redactLocalText(tc.name, secretVals),
-                    ...(safeDetail ? { detail: safeDetail } : {}),
-                    startedAt: ts,
-                    finishedAt: ts,
-                  };
-                })
-              : undefined;
-            restoredMessages.push({
-              id: `restored_${snap.snapshotId}_${restoredCount}`,
-              sessionId: p.sessionId,
-              role: m.role,
-              content: redactLocalText(m.content, secretVals),
-              deliveryState: 'sent',
-              ...(toolsList ? { tools: toolsList } : {}),
-              createdAt: ts,
-              updatedAt: ts,
-            });
-            restoredCount += 1;
-          }
-          const batch: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [
-            {
-              sessionId: p.sessionId,
-              event: {
-                type: 'session.rewound',
-                sessionId: p.sessionId,
-                clearAll: true,
-                removedCount: prevCount,
-              },
-            },
-            ...restoredMessages.map((message) => ({
-              sessionId: p.sessionId,
-              event: {
-                type: 'message.upserted' as const,
-                message,
-              },
-            })),
-            {
-              sessionId: p.sessionId,
-              event: {
-                type: 'session.updated',
-                session: { ...sess, updatedAt: now },
-              },
-            },
-          ];
-          sink.commit(batch);
-          const active = activeDriverSessions.get(p.sessionId);
-          if (active) {
-            activeDriverSessions.delete(p.sessionId);
-            await active.session.stop().catch(() => {});
-          }
-          return { ok: true, snapshotId: snap.snapshotId, restoredMessages: restoredCount };
-        },
-      });
-      ctx.registerRpc({
-        method: 'cache.metrics',
-        riskClass: 'read',
-        description: 'Return prompt-cache hit-rate and token savings telemetry across native turns',
-        inputSchema: z.object({}).optional(),
-        handler: async () => ({
-          metrics: nativeDriver?.cacheHits.getMetrics() ?? {
-            turnsRecorded: 0,
-            totalFreshInputTokens: 0,
-            totalCacheReadTokens: 0,
-            totalCacheWriteTokens: 0,
-            totalCacheWriteLongTokens: 0,
-            hitRate: 0,
-          },
-        }),
-      });
-    },
-  });
-
-  await registry.register(coreModule);
-  await registry.register(createSecretsModule(secrets, {
-    onChange: () => {
-      policy.setJevEvaluator(buildJevEvaluator());
-      policy.setTaintPort(currentJudgmentPort);
-      nativeDriver?.providerHealth.clearAll();
-    },
-  }));
-  await registry.register(
-    wrapModuleWithWorkspaceContainment(
-      createVcsGitModule({
-        rollbackDriverForSession: async (sessionId, turns) => {
-          const ds = activeDriverSessions.get(sessionId);
-          if (!ds?.session.rollback) return false;
-          return ds.session.rollback(turns);
-        },
-      }),
-      (method) => method.startsWith('git.'),
-    ),
-  );
-  await registry.register(
-    wrapModuleWithWorkspaceContainment(
-      createForgeGitHubModule(github),
-      (method) => method === 'github.commit' || method === 'github.push',
-    ),
-  );
-  await registry.register(
-    wrapModuleWithWorkspaceContainment(
-      createPtyModule(pty),
-      () => true,
-    ),
-  );
-  await registry.register(createPreviewModule(preview));
-  await registry.register(createFleetModule(fleet));
-
-  // Auto-load previously enabled opt-in modules (wrapped with workspace containment for non-admin devices)
-  for (const modId of getEnabledModules()) {
-    const entry = optInMap.get(modId);
-    if (entry && !registry.has(modId)) {
-      await registry.register(createContainedOptInModule(entry));
-    }
-  }
-
-  // Reconnect persisted MCP servers cleanly on startup (reading encrypted headers/env from EncryptedSecretsStore)
-  const savedMcpRows = sink.db.query<
-    {
-      id: string;
-      transport: string;
-      command_json: string | null;
-      url: string | null;
-      cwd: string;
-      use_bubblewrap: number;
-      boundary: string | null;
-      isolate_network: number;
-      expected_digest: string | null;
-    },
-    []
-  >('SELECT id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, expected_digest FROM mcp_servers').all();
-  for (const row of savedMcpRows) {
-    try {
-      const encHeaders = secrets.get(`mcp.${row.id}.headers`);
-      const encEnv = secrets.get(`mcp.${row.id}.env`);
-      const boundary: 'host-allowed' | 'required' | undefined =
-        row.boundary === 'required' || row.boundary === 'host-allowed' ? row.boundary : undefined;
-      await connectAndPersistMcpServer({
-        id: row.id,
-        transport: row.transport === 'sse' ? 'sse' : row.transport === 'http' ? 'http' : 'stdio',
-        command: row.command_json ? (JSON.parse(row.command_json) as string[]) : undefined,
-        url: row.url ?? undefined,
-        headers: encHeaders ? (JSON.parse(encHeaders) as Record<string, string>) : undefined,
-        env: encEnv ? (JSON.parse(encEnv) as Record<string, string>) : undefined,
-        cwd: row.cwd,
-        useBubblewrap: row.use_bubblewrap !== 0,
-        boundary,
-        isolateNetwork: row.isolate_network === 1,
-        expectedToolsDigest: row.expected_digest ?? undefined,
-        persist: false,
-      });
-    } catch {
-      // Leave persisted row intact if external MCP server is temporarily offline
-    }
-  }
-
-  const hub = new KernelWsHub(sink, registry);
-  hubRef = hub;
-  hubCleanupRef = hub;
-
-  const tokenBuf = Buffer.from(token, 'utf8');
-  const resolveTokenPrincipal = (candidate: string | null): AuthPrincipal | null => {
-    if (!candidate) return null;
-    const candBuf = Buffer.from(candidate, 'utf8');
-    if (candBuf.length === tokenBuf.length && timingSafeEqual(candBuf, tokenBuf)) {
-      return { kind: 'owner' };
-    }
-    if (remoteAccessService && candidate.startsWith('gvdev_')) {
-      const verified = remoteAccessService.verifyAnyDeviceToken(candidate);
-      if (verified.valid && verified.deviceId) {
-        return { kind: 'device', deviceId: verified.deviceId, scopes: verified.scopes ?? [] };
-      }
-    }
-    if (peerLinksStore && candidate.startsWith('gvpeer_')) {
-      const hostCeiling = PermissionModeSchema.safeParse(sink.getSetting<unknown>('permissions.mode', 'jev-decides'));
-      const verified = peerLinksStore.verifyAnyToken(candidate, hostCeiling.success ? hostCeiling.data : 'ask');
-      if (verified.valid && verified.linkId && verified.effectiveCeiling) {
-        const scopes = verified.effectiveCeiling === 'plan'
-          ? ['session:read']
-          : ['session:read', 'session:write'];
-        return { kind: 'device', deviceId: verified.linkId, scopes, peerCeiling: verified.effectiveCeiling };
-      }
-    }
-    return null;
-  };
-
-  const sweepExpiredBrowserSessions = (): void => {
-    if (daemonStopped) return;
-    const now = clockNow();
-    for (const [cookieId, entry] of [...browserSessions.entries()]) {
-      if (now > entry.expiresAt || !resolveTokenPrincipal(entry.rawToken)) {
-        browserSessions.delete(cookieId);
-        revokeCookieConnections(cookieId);
-      }
-    }
-    for (const [ticketKey, ticketVal] of [...wsTickets.entries()]) {
-      if (now > ticketVal.expiresAt) {
-        wsTickets.delete(ticketKey);
-      }
-    }
-    if (remoteAccessService) {
-      const revokedPairingCodes = remoteAccessService.revokeExpiredPairingRelayCodes();
-      const hasTrackedRelayStreams = activeRelayCodeWsEntries.size > 0
-        || [...activeSseClients].some((c) => Boolean(c.relayCode))
-        || Boolean(relayReachabilityController && relayReachabilityController.activePipes > 0);
-      if (revokedPairingCodes > 0 || hasTrackedRelayStreams) {
-        severRevokedRelayPipes('pairing-expired');
-      }
-    }
-  };
-  const browserSessionSweepIntervalMs = options.browserSessionSweepIntervalMs ?? 60_000;
-  const browserSessionSweepTimer = setInterval(sweepExpiredBrowserSessions, browserSessionSweepIntervalMs);
-  (browserSessionSweepTimer as unknown as { unref?: () => void }).unref?.();
-  browserSessionSweepCleanupRef = browserSessionSweepTimer;
-
-  const readCookieValueFromHeaders = (headers: Headers, name: string): string | null => {
-    const raw = headers.get('cookie');
-    if (!raw) return null;
-    for (const part of raw.split(';')) {
-      const idx = part.indexOf('=');
-      if (idx === -1) continue;
-      if (part.slice(0, idx).trim() === name) {
-        return part.slice(idx + 1).trim();
-      }
-    }
-    return null;
-  };
-  const readCookieValue = (req: Request, name: string): string | null =>
-    readCookieValueFromHeaders(req.headers, name);
-
-  type ResolvedRequestAuth = {
-    readonly principal: AuthPrincipal;
-    readonly viaCookie: boolean;
-    readonly rawToken: string;
-    readonly cookieId?: string | undefined;
-  };
-
-  const hasExplicitBearerAuth = (headers: Headers): boolean => {
-    const auth = headers.get('authorization');
-    return auth !== null && /^bearer(?:\s+|$)/i.test(auth.trim());
-  };
-
-  const resolveAuthFromHeaders = (headers: Headers): ResolvedRequestAuth | null => {
-    const auth = headers.get('authorization');
-    if (auth !== null) {
-      const trimmedAuth = auth.trim();
-      if (/^bearer(?:\s+|$)/i.test(trimmedAuth)) {
-        // Explicit Bearer header MUST fail closed — NEVER fall through to Cookie: gv_session
-        if (!/^bearer\s+/i.test(trimmedAuth)) return null;
-        const rawToken = trimmedAuth.replace(/^bearer\s+/i, '');
-        const p = resolveTokenPrincipal(rawToken);
-        return p ? { principal: p, viaCookie: false, rawToken } : null;
-      }
-    }
-    const cookieId = readCookieValueFromHeaders(headers, 'gv_session');
-    if (cookieId) {
-      const entry = browserSessions.get(cookieId);
-      if (entry) {
-        if (clockNow() > entry.expiresAt) {
-          browserSessions.delete(cookieId);
-          revokeCookieConnections(cookieId);
-          return null;
+        };
+        activeSchedulePowerIds.set(session.id, schedReason);
+        if (live.powerManager) {
+          void live.powerManager.setWorkSignal({
+            signal: 'activeSchedules',
+            action: 'increment',
+            id: session.id,
+            reason: schedReason,
+          }).catch(() => {});
         }
-        // Re-validate the underlying credential LIVE so revoked devices & disabled modules lose access immediately
-        const livePrincipal = resolveTokenPrincipal(entry.rawToken);
-        if (!livePrincipal) {
-          browserSessions.delete(cookieId);
-          revokeCookieConnections(cookieId);
-          return null;
-        }
-        return { principal: livePrincipal, viaCookie: true, rawToken: entry.rawToken, cookieId };
-      }
-    }
-    return null;
-  };
-  resolveHeadersAuthRef = resolveAuthFromHeaders;
-
-  const isSameAuthContinuity = (
-    initial: ResolvedRequestAuth,
-    rechecked: ResolvedRequestAuth | null,
-  ): rechecked is ResolvedRequestAuth =>
-    Boolean(
-      rechecked
-      && toPrincipalKey(rechecked.principal) === toPrincipalKey(initial.principal)
-      && rechecked.viaCookie === initial.viaCookie,
-    );
-
-  const resolveRequestAuth = (req: Request): ResolvedRequestAuth | null =>
-    resolveAuthFromHeaders(req.headers);
-
-  const resolveRequestPrincipal = (req: Request, _allowQueryToken = false): AuthPrincipal | null =>
-    resolveRequestAuth(req)?.principal ?? null;
-
-  const isPresentedRelayCodeActive = (code: string | undefined): boolean => {
-    if (!code) return true;
-    if (!remoteAccessService) return false;
-    remoteAccessService.revokeExpiredPairingRelayCodes();
-    return remoteAccessService.relayCodes.isCodeActive(code);
-  };
-
-  const rejectInvalidPresentedRelayCode = (
-    headers: Headers,
-    opts?: { readonly recordLastSeen?: boolean | undefined },
-  ): Response | null => {
-    if (!headers.has(RELAY_CODE_HEADER)) return null;
-    const code = headers.get(RELAY_CODE_HEADER)?.trim() ?? '';
-    if (!remoteAccessService || !code) {
-      return Response.json(
-        { ok: false, code: 'RELAY_CODE_REVOKED', message: 'Presented relay code is missing, unknown, or revoked.' },
-        { status: 401 },
-      );
-    }
-    const shouldRecordLastSeen = (opts?.recordLastSeen ?? true) && relayStepUpVerifiedStorage.getStore() !== true;
-    if (shouldRecordLastSeen) {
-      remoteAccessService.revokeExpiredPairingRelayCodes();
-      if (!remoteAccessService.relayCodes.verify(code).valid) {
-        return Response.json(
-          { ok: false, code: 'RELAY_CODE_REVOKED', message: 'Presented relay code is missing, unknown, or revoked.' },
-          { status: 401 },
-        );
-      }
-      return null;
-    }
-    // Always enforce live revocation/expiry even inside relayStepUpVerifiedStorage or on re-checks (read-only)
-    if (!isPresentedRelayCodeActive(code)) {
-      return Response.json(
-        { ok: false, code: 'RELAY_CODE_REVOKED', message: 'Presented relay code is missing, unknown, or revoked.' },
-        { status: 401 },
-      );
-    }
-    return null;
-  };
-
-  const readAllowedRemoteOrigins = (): string[] => {
-    const raw = sink.getSetting<unknown>('remote.allowedOrigins', []);
-    return Array.isArray(raw) ? raw.filter((o): o is string => typeof o === 'string') : [];
-  };
-
-  const extractValidatedHostHeaderHostname = (hostHeader: string | null): string | null => {
-    if (!hostHeader) return null;
-    const trimmed = hostHeader.trim().toLowerCase();
-    if (!trimmed || /[\s@/\\?#]/.test(trimmed)) return null;
-    if (trimmed.startsWith('[')) {
-      const close = trimmed.indexOf(']');
-      if (close <= 1) return null;
-      const ipv6 = trimmed.slice(1, close);
-      const rest = trimmed.slice(close + 1);
-      if (rest.length > 0) {
-        if (!/^:\d{1,5}$/.test(rest)) return null;
-        const port = Number.parseInt(rest.slice(1), 10);
-        if (port < 1 || port > 65535) return null;
-      }
-      return ipv6;
-    }
-    const firstColon = trimmed.indexOf(':');
-    if (firstColon === -1) return trimmed;
-    if (trimmed.indexOf(':', firstColon + 1) !== -1) return null;
-    const portStr = trimmed.slice(firstColon + 1);
-    if (!/^\d{1,5}$/.test(portStr)) return null;
-    const port = Number.parseInt(portStr, 10);
-    if (port < 1 || port > 65535) return null;
-    return trimmed.slice(0, firstColon) || null;
-  };
-
-  const isAllowedMcpHost = (hostHeader: string | null): boolean => {
-    const hostname = extractValidatedHostHeaderHostname(hostHeader);
-    if (!hostname) return false;
-    if (isLoopbackHostName(hostname)) return true;
-    const bareBoundHost = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
-    if (bareBoundHost && bareBoundHost !== '0.0.0.0' && bareBoundHost !== '::' && hostname === bareBoundHost) {
-      return true;
-    }
-    const boundPort = serverCleanupRef?.port ?? requestedPort;
-    for (const ownOrigin of ownBrowserOrigins(boundPort, host)) {
-      try {
-        const ownHost = new URL(ownOrigin).hostname.toLowerCase().replace(/^\[|\]$/g, '');
-        if (ownHost && hostname === ownHost) return true;
-      } catch {
-        // ignore non-http own origin
-      }
-    }
-    for (const allowed of readAllowedRemoteOrigins()) {
-      const clean = allowed.trim().toLowerCase().replace(/\/+$/, '');
-      if (!clean) continue;
-      if (clean.includes('*') && isValidWildcardOriginPattern(clean)) {
-        const suffix = clean.startsWith('https://*.')
-          ? clean.slice('https://*'.length)
-          : clean.startsWith('*.')
-            ? clean.slice(1)
-            : '';
-        if (suffix && hostname.endsWith(suffix) && hostname.length > suffix.length) {
-          const subLabel = hostname.slice(0, hostname.length - suffix.length);
-          if (subLabel.length > 0 && !subLabel.includes('.')) {
-            return true;
-          }
-        }
-        continue;
-      }
-      try {
-        const parsed = new URL(clean);
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
-        const allowedHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-        if (allowedHost && hostname === allowedHost) return true;
-      } catch {
-        // ignore malformed origin entry
-      }
-    }
-    return false;
-  };
-
-  const isAllowedMcpOrigin = (originHeader: string | null): boolean => {
-    const boundPort = serverCleanupRef?.port ?? requestedPort;
-    return isAllowedWsOrigin(originHeader, {
-      boundPort,
-      boundHost: host,
-      allowedRemoteOrigins: readAllowedRemoteOrigins(),
-      requireOrigin: false,
-    });
-  };
-
-  // Universal HTTP MCP endpoint (Streamable HTTP `/mcp`, `/api/mcp` + MCP 2024-11-05 HTTP+SSE `/mcp/sse`, `/mcp/messages`)
-  // Strictly owner-only: paired devices and peer links must use scoped `/api/rpc` & `/ws` subject to `peerCeiling`.
-  const mcpSseClosers = new WeakMap<Request, () => void>();
-  const mcpSseCleanups = new WeakMap<Request, () => void>();
-  const validMcpRiskClasses = new Set<RiskClass>(['read', 'write', 'exec', 'network', 'admin']);
-  const universalHttpMcp = createUniversalHttpMcpHandler({
-    tools,
-    workspaceRoot: process.cwd(),
-    secretValuesProvider,
-    exposure,
-    taintLedger: policy.taintLedger,
-    isAllowedHost: isAllowedMcpHost,
-    isAllowedOrigin: isAllowedMcpOrigin,
-    get judgmentPort(): JudgmentPort | undefined {
-      return currentJudgmentPort;
-    },
-    resolveOwnerKey: (req) => {
-      const principal = resolveRequestPrincipal(req, false);
-      if (!principal || principal.kind !== 'owner') return undefined;
-      return 'owner';
-    },
-    isRequestStillAuthorized: (req) => {
-      if (req.signal.aborted) return false;
-      if (daemonStopped) return false;
-      const liveAuth = resolveRequestAuth(req);
-      if (!liveAuth || liveAuth.principal.kind !== 'owner') return false;
-      if (!isCookieSessionAlive(liveAuth.cookieId)) return false;
-      if (rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false }) !== null) return false;
-      return true;
-    },
-    isStreamAlive: (req) => {
-      const closeTrackedSse = (): false => {
-        mcpSseClosers.get(req)?.();
-        return false;
-      };
-      if (req.signal.aborted || daemonStopped) return closeTrackedSse();
-      const liveAuth = resolveRequestAuth(req);
-      if (!liveAuth || liveAuth.principal.kind !== 'owner') {
-        return closeTrackedSse();
-      }
-      if (!isCookieSessionAlive(liveAuth.cookieId)) {
-        return closeTrackedSse();
-      }
-      if (rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false }) !== null) {
-        return closeTrackedSse();
-      }
-      return true;
-    },
-    onStreamClose: (req) => {
-      mcpSseCleanups.get(req)?.();
-    },
-    policyCheck: async (req) => {
-      const riskClass: RiskClass = validMcpRiskClasses.has(req.riskClass as RiskClass)
-        ? (req.riskClass as RiskClass)
-        : 'admin';
-      const argsRec = req.args && typeof req.args === 'object' && !Array.isArray(req.args)
-        ? (req.args as Record<string, unknown>)
-        : {};
-      const cmd = typeof argsRec['command'] === 'string' ? argsRec['command'] : undefined;
-      const targetPaths: string[] = [];
-      for (const k of ['path', 'dir', 'cwd']) {
-        const v = argsRec[k];
-        if (typeof v === 'string' && v.trim()) targetPaths.push(v);
-      }
-      const sid = req.sessionId ?? 'daemon-http-mcp';
-      const mode = sink.getSetting<PermissionMode>('permissions.mode', 'ask');
-      const dec = await policy.evaluate({
-        sessionId: sid,
-        workspaceRoot: process.cwd(),
-        toolName: req.toolName,
-        riskClass,
-        summary: `HTTP MCP ${req.toolName}`,
-        mode,
-        goodvibesHomes: [dataDir],
-        rawInput: argsRec,
-        ...(cmd ? { command: cmd } : {}),
-        ...(targetPaths.length > 0 ? { targetPaths } : {}),
-      });
-      return { allowed: dec.action === 'allow', reason: dec.reason };
-    },
-    onToolResult: ({ toolName, args, result, workspaceRoot: wsRoot }) => {
-      if (!result.ok) return;
-      if (toolName === 'write' || toolName === 'edit' || toolName === 'multi_edit' || toolName === 'undo_edit') {
-        const reindexInput = toolName === 'undo_edit' && result.summary ? { path: result.summary } : args;
-        codeIndexSchedulers.get(resolve(wsRoot))?.notifyToolWrite(reindexInput);
-        const argPath = args && typeof args === 'object' && !Array.isArray(args)
-          && typeof (args as Record<string, unknown>)['path'] === 'string'
-          ? (args as Record<string, unknown>)['path'] as string
-          : undefined;
-        const writtenRel = toolName === 'undo_edit' ? (result.summary ?? argPath) : (argPath ?? result.summary);
-        if (writtenRel) watchersRegistry?.noteOwnWrite(resolve(wsRoot, writtenRel));
-      }
-    },
-  });
-  universalHttpMcpCleanupRef = universalHttpMcp;
-
-  // Sliding-window failed-attempt rate limiter for POST /api/pair/redeem (10 failures / 60s per client, bounded to 10k IPs)
-  const pairFailTimestamps = new Map<string, number[]>();
-  const MAX_PAIR_TRACKED_IPS = 10_000;
-  const recordPairFailure = (clientKey: string, nowMs: number): void => {
-    if (pairFailTimestamps.size >= MAX_PAIR_TRACKED_IPS && !pairFailTimestamps.has(clientKey)) {
-      for (const [k, list] of pairFailTimestamps.entries()) {
-        if (list.every((ts) => nowMs - ts >= 60_000)) pairFailTimestamps.delete(k);
-        if (pairFailTimestamps.size < MAX_PAIR_TRACKED_IPS) break;
-      }
-      if (pairFailTimestamps.size >= MAX_PAIR_TRACKED_IPS) {
-        const oldestKey = pairFailTimestamps.keys().next().value;
-        if (oldestKey !== undefined) pairFailTimestamps.delete(oldestKey);
-      }
-    }
-    const latestFails = (pairFailTimestamps.get(clientKey) ?? []).filter((ts) => nowMs - ts < 60_000);
-    latestFails.push(nowMs);
-    pairFailTimestamps.set(clientKey, latestFails);
-  };
-  const PairRedeemSchema = z.object({
-    code: z.string().trim().min(4).max(128),
-    deviceName: z.string().trim().min(1).max(120),
-    principalId: z.string().trim().min(1).max(120),
-  });
-
-  const resolveStepUpWebAuthnExpectations = (
-    boundPort: number,
-    validatedOrigin: string | null | undefined,
-  ): { readonly expectedOrigins: readonly string[]; readonly expectedRpId: string } => {
-    const configuredAllowedOrigins = sink.getSetting<unknown>('remote.allowedOrigins', []);
-    const exactAllowedOrigins = Array.isArray(configuredAllowedOrigins)
-      ? configuredAllowedOrigins
-          .filter((o): o is string => typeof o === 'string')
-          .map((o) => o.trim().replace(/\/+$/, ''))
-          .filter((o) => o.length > 0 && !o.includes('*'))
-      : [];
-    const expectedOrigins = new Set<string>();
-    for (const own of ownBrowserOrigins(boundPort, host)) {
-      expectedOrigins.add(own);
-    }
-    for (const exact of exactAllowedOrigins) {
-      expectedOrigins.add(exact);
-    }
-    if (validatedOrigin) {
-      expectedOrigins.add(validatedOrigin);
-    }
-    const bareBoundHost = host.trim().replace(/^\[|\]$/g, '');
-    const boundIsLoopbackOrWildcard = isLoopbackHostName(bareBoundHost) || bareBoundHost === '0.0.0.0' || bareBoundHost === '::';
-    if (boundIsLoopbackOrWildcard) {
-      const portSuffix = boundPort > 0 ? `:${boundPort}` : '';
-      expectedOrigins.add(`http://localhost${portSuffix}`);
-      expectedOrigins.add(`http://127.0.0.1${portSuffix}`);
-      expectedOrigins.add(`http://[::1]${portSuffix}`);
-      expectedOrigins.add('http://localhost');
-      expectedOrigins.add('https://localhost');
-    }
-    const configuredRpId = sink.getSetting<string | null>('remote.stepUpRpId', null);
-    let expectedRpId = typeof configuredRpId === 'string' ? configuredRpId.trim() : '';
-    if (!expectedRpId && validatedOrigin) {
-      try {
-        const parsedOrigin = new URL(validatedOrigin);
-        if (parsedOrigin.hostname) {
-          const cleanHost = parsedOrigin.hostname.replace(/^\[|\]$/g, '');
-          expectedRpId = isLoopbackHostName(parsedOrigin.hostname) ? 'localhost' : cleanHost;
-        }
-      } catch { /* ignore */ }
-    }
-    if (!expectedRpId) {
-      expectedRpId = boundIsLoopbackOrWildcard ? 'localhost' : bareBoundHost;
-    }
-    return { expectedOrigins: [...expectedOrigins], expectedRpId };
-  };
-  resolveStepUpExpectationsRef = resolveStepUpWebAuthnExpectations;
-
-  const MAX_RPC_BODY_BYTES = 2 * 1024 * 1024;
-  const handleHttpRequest = (
-    req: Request,
-    httpCtx: {
-      readonly boundPort: number;
-      readonly remoteAddress: string;
-      readonly upgradeWs?: ((r: Request, opts: { readonly headers?: Record<string, string> | undefined; readonly data: WsData }) => boolean) | undefined;
-    },
-  ): Response | Promise<Response> | undefined => {
-      if (daemonStopped || sink.isClosed()) {
-        return new Response('Service Unavailable', { status: 503 });
-      }
-      const url = new URL(req.url);
-      const allowedRemoteOrigins = sink.getSetting<unknown>('remote.allowedOrigins', []);
-      const remoteOriginList = Array.isArray(allowedRemoteOrigins)
-        ? allowedRemoteOrigins.filter((o): o is string => typeof o === 'string')
-        : [];
-      const trustProxy = sink.getSetting<unknown>('remote.trustProxy', false) === true;
-      const isHttpsRequest = url.protocol === 'https:' || (trustProxy && req.headers.get('x-forwarded-proto')?.trim().toLowerCase() === 'https');
-      const originCheckOpts = {
-        boundPort: httpCtx.boundPort,
-        boundHost: host,
-        allowedRemoteOrigins: remoteOriginList,
-      };
-      const reqOrigin = req.headers.get('origin')?.trim() || null;
-      const allowedCorsOrigin = reqOrigin && isAllowedWsOrigin(reqOrigin, { ...originCheckOpts, requireOrigin: true })
-        ? reqOrigin
-        : null;
-      const withCors = (resp: Response): Response => {
-        if (!allowedCorsOrigin) return resp;
-        resp.headers.set('Access-Control-Allow-Origin', allowedCorsOrigin);
-        resp.headers.set('Access-Control-Allow-Credentials', 'true');
-        if (resp.headers.has('mcp-session-id')) {
-          resp.headers.set('Access-Control-Expose-Headers', 'Mcp-Session-Id');
-        }
-        resp.headers.append('Vary', 'Origin');
-        return resp;
-      };
-      const isMcpPathname =
-        url.pathname === '/mcp'
-        || url.pathname === '/mcp/sse'
-        || url.pathname === '/mcp/messages'
-        || url.pathname === '/api/mcp'
-        || url.pathname === '/api/mcp/sse'
-        || url.pathname === '/api/mcp/messages';
-      if (req.method === 'OPTIONS' && (url.pathname === '/health' || url.pathname.startsWith('/api/') || isMcpPathname)) {
-        if (!allowedCorsOrigin) {
-          return new Response('Forbidden Origin', { status: 403 });
-        }
-        return new Response(null, {
-          status: 204,
-          headers: {
-            'Access-Control-Allow-Origin': allowedCorsOrigin,
-            'Access-Control-Allow-Credentials': 'true',
-            'Access-Control-Allow-Methods': isMcpPathname ? 'GET, POST, DELETE, OPTIONS' : 'GET, POST, OPTIONS',
-            'Access-Control-Allow-Headers': isMcpPathname
-              ? 'Authorization, Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, MCP-Protocol-Version, X-GoodVibes-StepUp-Assertion, X-GoodVibes-Relay-Code'
-              : 'Authorization, Content-Type, X-Idempotency-Key, Last-Event-ID, X-GoodVibes-StepUp-Assertion, X-GoodVibes-Relay-Code',
-            ...(isMcpPathname ? { 'Access-Control-Expose-Headers': 'Mcp-Session-Id' } : {}),
-            'Access-Control-Max-Age': '600',
-            Vary: 'Origin',
-          },
-        });
-      }
-      if (url.pathname === '/health') {
-        return withCors(Response.json({ ok: true, version: DAEMON_VERSION, cursor: sink.getCurrentSeq() }));
-      }
-      const isAllowedForRequest = (authViaCookie: boolean, allowSameOriginGet = false): boolean => {
-        const origin = req.headers.get('origin');
-        if (!authViaCookie) {
-          return isAllowedWsOrigin(origin, { ...originCheckOpts, requireOrigin: false });
-        }
-        if (origin) {
-          return isAllowedWsOrigin(origin, { ...originCheckOpts, requireOrigin: true });
-        }
-        if (!allowSameOriginGet) {
-          return false;
-        }
-        // Same-origin GET EventSource may omit Origin; require safe Sec-Fetch-Site and/or allowed Referer
-        const fetchSite = req.headers.get('sec-fetch-site')?.trim().toLowerCase();
-        if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
-          return false;
-        }
-        const referer = req.headers.get('referer');
-        if (referer) {
-          try {
-            return isAllowedWsOrigin(new URL(referer).origin, { ...originCheckOpts, requireOrigin: true });
-          } catch {
-            return false;
-          }
-        }
-        return fetchSite === 'same-origin' || fetchSite === 'none';
-      };
-      const classifyRequestTransport = (authRes: { readonly principal: AuthPrincipal; readonly viaCookie: boolean }): RequestTransportKind => {
-        const isRelayed = requestRelayedStorage.getStore() === true || hasRelayedHeader(req.headers);
-        if (isRelayed) {
-          if (authRes.principal.kind === 'device') return 'paired-channel';
-          const hasRelayCode = Boolean(req.headers.get(RELAY_CODE_HEADER)?.trim());
-          if (relayStepUpVerifiedStorage.getStore() === true || hasRelayCode) {
-            return 'paired-channel';
-          }
-          return 'remote-unpaired';
-        }
-        if (authRes.principal.kind === 'device') return 'paired-channel';
-        const rawAddr = httpCtx.remoteAddress;
-        const hasForwardingHeader = FORWARDING_HEADERS.some((h) => req.headers.has(h));
-        const hostHeader = req.headers.get('host');
-        const isLoopbackHost = hostHeader === null ? true : isLoopbackHostName(parseHostHeaderHostname(hostHeader));
-        const isDirectLoopback = isLoopbackAddress(rawAddr) && !hasForwardingHeader && isLoopbackHost;
-        if (!isDirectLoopback && !isHttpsRequest) return 'remote-unpaired';
-        return authRes.viaCookie || Boolean(req.headers.get('origin')) ? 'local-webui' : 'local-cli';
-      };
-      const evaluateHttpRouteStepUp = async (input: {
-        readonly principal: AuthPrincipal;
-        readonly bindingMethod: string;
-        readonly bindingPath: string;
-        readonly assertionHeader: string | undefined;
-        readonly validatedOrigin: string | null;
-        readonly boundPort: number;
-      }): Promise<{
-        readonly ok: false;
-        readonly code: string;
-        readonly message: string;
-        readonly status: number;
-        readonly refusalCode?: string | undefined;
-        readonly nextAction?: string | undefined;
-        readonly next?: readonly string[] | undefined;
-      } | null> => {
-        if (daemonStopped || sink.isClosed()) {
-          return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
-        }
-        let stepUpRequired = false;
+        // Keep the schedule run active until the dispatched turn settles, aborts, or hits the bounded max wait
+        // so overlapPolicy ('skip'|'queue') is accurate without permanently holding power locks on stalled turns.
+        const SCHEDULE_TURN_MAX_WAIT_MS = 10 * 60_000;
         try {
-          stepUpRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
-        } catch {
-          if (daemonStopped || sink.isClosed()) {
-            return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
-          }
-          stepUpRequired = true;
-        }
-        if (!stepUpRequired) {
-          return null;
-        }
-        if (!isMutatingMethod(input.bindingMethod)) {
-          return null;
-        }
-        if (!remoteAccessService) {
-          const guidance = describeStepUpRefusal('no-credentials-registered');
-          return {
-            ok: false,
-            code: 'STEP_UP_REQUIRED',
-            refusalCode: 'no-credentials-registered',
-            nextAction: guidance.nextAction,
-            next: guidance.next,
-            message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
-            status: 428,
-          };
-        }
-        const { expectedOrigins, expectedRpId } = resolveStepUpWebAuthnExpectations(input.boundPort, input.validatedOrigin);
-        const principalId = input.principal.kind === 'owner' ? 'owner' : input.principal.deviceId;
-        const activeRid = relayReachabilityController?.rendezvousId ?? undefined;
-        let decision: Awaited<ReturnType<RemoteAccessService['stepUp']['evaluateStepUp']>>;
-        try {
-          decision = await remoteAccessService.stepUp.evaluateStepUp({
-            viaRelay: true,
-            mutating: true,
-            requireStepUp: true,
-            binding: {
-              method: input.bindingMethod,
-              path: input.bindingPath,
-              principalId,
-              ...(activeRid ? { rendezvousId: activeRid } : {}),
-            },
-            expectedOrigin: expectedOrigins,
-            expectedRpId,
-            assertionHeader: input.assertionHeader,
-            requireUserVerification: true,
-          });
-        } catch {
-          if (daemonStopped || sink.isClosed()) {
-            return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
-          }
-          return {
-            ok: false,
-            code: 'STEP_UP_REQUIRED',
-            message: 'Step-up verification failed.',
-            status: 428,
-          };
-        }
-        if (daemonStopped || sink.isClosed()) {
-          return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
-        }
-        if (!decision.allowed) {
-          return {
-            ok: false,
-            code: 'STEP_UP_REQUIRED',
-            message: decision.reason,
-            status: 428,
-            ...(decision.refusalCode ? { refusalCode: decision.refusalCode } : {}),
-            ...(decision.nextAction ? { nextAction: decision.nextAction } : {}),
-            ...(decision.next ? { next: decision.next } : {}),
-          };
-        }
-        let stillRequired = false;
-        try {
-          if (daemonStopped || sink.isClosed()) {
-            return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
-          }
-          stillRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
-        } catch {
-          if (daemonStopped || sink.isClosed()) {
-            return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
-          }
-          stillRequired = true;
-        }
-        if (!remoteAccessService && stillRequired) {
-          return {
-            ok: false,
-            code: 'STEP_UP_REQUIRED',
-            refusalCode: 'no-credentials-registered',
-            ...describeStepUpRefusal('no-credentials-registered'),
-            message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
-            status: 428,
-          };
-        }
-        const postRid = relayReachabilityController?.rendezvousId ?? undefined;
-        if (postRid !== activeRid) {
-          return {
-            ok: false,
-            code: 'STEP_UP_REQUIRED',
-            refusalCode: 'binding-mismatch',
-            ...describeStepUpRefusal('binding-mismatch'),
-            message: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
-            status: 428,
-          };
-        }
-        return null;
-      };
-      const evaluateDaemonStepUp = async (input: {
-        readonly principal: AuthPrincipal;
-        readonly methodName: string;
-        readonly params: unknown;
-        readonly bindingMethod: string;
-        readonly bindingPath: string;
-        readonly assertionHeader: string | undefined;
-        readonly validatedOrigin: string | null;
-        readonly boundPort: number;
-      }): Promise<{
-        readonly ok: false;
-        readonly code: string;
-        readonly message: string;
-        readonly status: number;
-        readonly refusalCode?: string | undefined;
-        readonly nextAction?: string | undefined;
-        readonly next?: readonly string[] | undefined;
-      } | null> => {
-        if (daemonStopped || sink.isClosed()) {
-          return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
-        }
-        let stepUpRequired = false;
-        try {
-          stepUpRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
-        } catch {
-          if (daemonStopped || sink.isClosed()) {
-            return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
-          }
-          stepUpRequired = true;
-        }
-        if (!stepUpRequired) {
-          return null;
-        }
-        // Bootstrap exemption: allow relayed callers to mint a step-up challenge without deadlock
-        if (input.methodName === 'stepup.challenge.mint') {
-          return null;
-        }
-        const meta = registry.listMethods().find((m) => m.method === input.methodName);
-        if (!meta) return null; // Let registry.invoke return 404 METHOD_NOT_FOUND
-        const riskClass = meta.riskClass as RiskClass;
-        if (!callNeedsStepUp({ riskClass }, input.bindingMethod)) {
-          return null;
-        }
-        // Preserve 403 FORBIDDEN precedence when the principal lacks authorization for this RPC
-        const authzDenied = authorizeDaemonRpc(input.principal, input.methodName, riskClass);
-        if (authzDenied) {
-          return { ok: false, code: 'FORBIDDEN', message: authzDenied, status: 403 };
-        }
-        if (!remoteAccessService) {
-          const guidance = describeStepUpRefusal('no-credentials-registered');
-          return {
-            ok: false,
-            code: 'STEP_UP_REQUIRED',
-            refusalCode: 'no-credentials-registered',
-            nextAction: guidance.nextAction,
-            next: guidance.next,
-            message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
-            status: 428,
-          };
-        }
-        const { expectedOrigins, expectedRpId } = resolveStepUpWebAuthnExpectations(input.boundPort, input.validatedOrigin);
-        const paramsObj = input.params && typeof input.params === 'object' && !Array.isArray(input.params)
-          ? (input.params as Record<string, unknown>)
-          : undefined;
-        const paramSessionId = typeof paramsObj?.['sessionId'] === 'string' && paramsObj['sessionId'].trim()
-          ? paramsObj['sessionId'].trim()
-          : undefined;
-        const principalId = input.principal.kind === 'owner' ? 'owner' : input.principal.deviceId;
-        const activeRid = relayReachabilityController?.rendezvousId ?? undefined;
-        let decision: Awaited<ReturnType<RemoteAccessService['stepUp']['evaluateStepUp']>>;
-        try {
-          decision = await remoteAccessService.stepUp.evaluateStepUp({
-            viaRelay: true,
-            methodFacts: { riskClass },
-            requireStepUp: true,
-            binding: {
-              method: input.bindingMethod,
-              path: input.bindingPath,
-              principalId,
-              ...(paramSessionId ? { sessionId: paramSessionId } : {}),
-              ...(activeRid ? { rendezvousId: activeRid } : {}),
-            },
-            expectedOrigin: expectedOrigins,
-            expectedRpId,
-            assertionHeader: input.assertionHeader,
-            requireUserVerification: true,
-          });
-        } catch {
-          if (daemonStopped || sink.isClosed()) {
-            return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
-          }
-          return {
-            ok: false,
-            code: 'STEP_UP_REQUIRED',
-            message: 'Step-up verification failed.',
-            status: 428,
-          };
-        }
-        if (daemonStopped || sink.isClosed()) {
-          return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
-        }
-        if (!decision.allowed) {
-          return {
-            ok: false,
-            code: 'STEP_UP_REQUIRED',
-            message: decision.reason,
-            status: 428,
-            ...(decision.refusalCode ? { refusalCode: decision.refusalCode } : {}),
-            ...(decision.nextAction ? { nextAction: decision.nextAction } : {}),
-            ...(decision.next ? { next: decision.next } : {}),
-          };
-        }
-        let stillRequired = false;
-        try {
-          if (daemonStopped || sink.isClosed()) {
-            return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
-          }
-          stillRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
-        } catch {
-          if (daemonStopped || sink.isClosed()) {
-            return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
-          }
-          stillRequired = true;
-        }
-        if (!remoteAccessService && stillRequired) {
-          return {
-            ok: false,
-            code: 'STEP_UP_REQUIRED',
-            refusalCode: 'no-credentials-registered',
-            ...describeStepUpRefusal('no-credentials-registered'),
-            message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
-            status: 428,
-          };
-        }
-        const postRid = relayReachabilityController?.rendezvousId ?? undefined;
-        if (postRid !== activeRid) {
-          return {
-            ok: false,
-            code: 'STEP_UP_REQUIRED',
-            refusalCode: 'binding-mismatch',
-            ...describeStepUpRefusal('binding-mismatch'),
-            message: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
-            status: 428,
-          };
-        }
-        return null;
-      };
-      if (url.pathname === '/api/ws-ticket' && req.method === 'POST') {
-        const authRes = resolveRequestAuth(req);
-        if (!authRes) return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
-        if (!isAllowedForRequest(authRes.viaCookie)) {
-          return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
-        }
-        const badRelayCode = rejectInvalidPresentedRelayCode(req.headers);
-        if (badRelayCode) return withCors(badRelayCode);
-        const reqTransport = classifyRequestTransport(authRes);
-        const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
-        return (async () => {
-          if (req.signal.aborted) {
-            return withCors(new Response('Client Closed Request', { status: 499 }));
-          }
-          let liveAuth = authRes;
-          if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
-            const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
-              ?? req.headers.get('x-goodvibes-step-up-assertion')
-              ?? undefined;
-            const stepUpBlock = await evaluateHttpRouteStepUp({
-              principal: liveAuth.principal,
-              bindingMethod: 'POST',
-              bindingPath: url.pathname,
-              assertionHeader,
-              validatedOrigin: allowedCorsOrigin,
-              boundPort: httpCtx.boundPort,
-            });
-            if (req.signal.aborted) {
-              return withCors(new Response('Client Closed Request', { status: 499 }));
-            }
-            if (daemonStopped || sink.isClosed()) {
-              return withCors(new Response('Service Unavailable', { status: 503 }));
-            }
-            if (stepUpBlock) {
-              return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
-            }
-            const postStepUpAuth = resolveRequestAuth(req);
-            if (!isSameAuthContinuity(authRes, postStepUpAuth)) {
-              return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
-            }
-            const postStepUpBadRelay = rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
-            if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
-            liveAuth = postStepUpAuth;
-          }
-          const nowMs = clockNow();
-          const principalKey = toPrincipalKey(liveAuth.principal);
-          if (!makeRoomForSessionEntry(wsTickets, principalKey, MAX_WS_TICKETS, MAX_WS_TICKETS_PER_DEVICE, nowMs)) {
-            return withCors(
-              Response.json(
-                { ok: false, error: 'Too many active sessions', message: 'Too many active sessions', code: 'RATE_LIMITED' },
-                { status: 429, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
-              ),
-            );
-          }
-          const ticket = randomBytes(24).toString('base64url');
-          const expiresAt = nowMs + WS_TICKET_TTL_MS;
-          wsTickets.set(ticket, {
-            rawToken: liveAuth.rawToken,
-            origin: reqOrigin,
-            expiresAt,
-            principalKey,
-            ...(liveAuth.cookieId ? { cookieId: liveAuth.cookieId } : {}),
-          });
-          return withCors(
-            Response.json(
-              { ok: true, ticket, expiresAt },
-              { status: 200, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
-            ),
-          );
-        })();
-      }
-      if (url.pathname === '/api/logout' && req.method === 'POST') {
-        const authRes = resolveRequestAuth(req);
-        const cookieId = readCookieValue(req, 'gv_session');
-        if (!isAllowedForRequest(Boolean(cookieId))) {
-          return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
-        }
-        const badRelayCode = rejectInvalidPresentedRelayCode(req.headers);
-        if (badRelayCode) return withCors(badRelayCode);
-        if (cookieId) {
-          browserSessions.delete(cookieId);
-          revokeCookieConnections(cookieId);
-        }
-        if (!authRes && !cookieId) {
-          return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
-        }
-        const secureAttr = isHttpsRequest ? '; Secure' : '';
-        return withCors(
-          Response.json(
-            { ok: true },
-            {
-              status: 200,
-              headers: {
-                'cache-control': 'no-store',
-                'set-cookie': `gv_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureAttr}`,
-                ...securityHeaders(),
-              },
-            },
-          ),
-        );
-      }
-      if (url.pathname === '/api/local-session' && req.method === 'POST') {
-        const rawAddr = httpCtx.remoteAddress;
-        const hasForwardingHeader = FORWARDING_HEADERS.some((h) => req.headers.has(h));
-        const isRelayed = requestRelayedStorage.getStore() === true || hasRelayedHeader(req.headers);
-        const hostHeader = req.headers.get('host');
-        const reqOrigin = req.headers.get('origin');
-        const secFetchSite = req.headers.get('sec-fetch-site');
-        const ct = (req.headers.get('content-type') ?? '').toLowerCase();
-        let originMatchesSelfLoopback = false;
-        if (reqOrigin && hostHeader) {
-          try {
-            const parsedOrigin = new URL(reqOrigin);
-            const originPort = parsedOrigin.port || (parsedOrigin.protocol === 'https:' ? '443' : '80');
-            originMatchesSelfLoopback =
-              (parsedOrigin.protocol === 'http:' || parsedOrigin.protocol === 'https:')
-              && isLoopbackHostName(parsedOrigin.hostname)
-              && originPort === String(httpCtx.boundPort)
-              && isLoopbackHostName(parseHostHeaderHostname(hostHeader));
-          } catch {
-            originMatchesSelfLoopback = false;
-          }
-        }
-        if (
-          !isLoopbackHostName(host)
-          || !isLoopbackAddress(rawAddr)
-          || hasForwardingHeader
-          || isRelayed
-          || !originMatchesSelfLoopback
-          || secFetchSite !== 'same-origin'
-          || !ct.startsWith('application/json')
-        ) {
-          return withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: 'Local loopback same-origin session bootstrap refused' }, { status: 403 }));
-        }
-        const nowMs = clockNow();
-        const principal: AuthPrincipal = { kind: 'owner' };
-        const principalKey = toPrincipalKey(principal);
-        if (
-          !makeRoomForSessionEntry(
-            browserSessions,
-            principalKey,
-            MAX_BROWSER_SESSIONS,
-            MAX_BROWSER_SESSIONS_PER_DEVICE,
-            nowMs,
-            revokeCookieConnections,
-          )
-        ) {
-          return withCors(
-            Response.json(
-              { ok: false, error: 'Too many active sessions', message: 'Too many active sessions', code: 'RATE_LIMITED' },
-              { status: 429, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
-            ),
-          );
-        }
-        const sessionCookie = randomBytes(24).toString('base64url');
-        browserSessions.set(sessionCookie, {
-          rawToken: token,
-          principalKey,
-          expiresAt: nowMs + BROWSER_SESSION_TTL_MS,
-        });
-        const secureAttr = isHttpsRequest ? '; Secure' : '';
-        return withCors(
-          Response.json(
-            { ok: true, principalKind: 'owner', expiresAt: nowMs + BROWSER_SESSION_TTL_MS },
-            {
-              status: 200,
-              headers: {
-                'cache-control': 'no-store',
-                'set-cookie': `gv_session=${sessionCookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(BROWSER_SESSION_TTL_MS / 1000)}${secureAttr}`,
-                ...securityHeaders(),
-              },
-            },
-          ),
-        );
-      }
-      if (url.pathname === '/api/browser-session' && req.method === 'POST') {
-        const authRes = resolveRequestAuth(req);
-        if (!authRes) return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
-        if (!isAllowedForRequest(authRes.viaCookie)) {
-          return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
-        }
-        const badRelayCode = rejectInvalidPresentedRelayCode(req.headers);
-        if (badRelayCode) return withCors(badRelayCode);
-        const reqTransport = classifyRequestTransport(authRes);
-        const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
-        return (async () => {
-          if (req.signal.aborted) {
-            return withCors(new Response('Client Closed Request', { status: 499 }));
-          }
-          let liveAuth = authRes;
-          if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
-            const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
-              ?? req.headers.get('x-goodvibes-step-up-assertion')
-              ?? undefined;
-            const stepUpBlock = await evaluateHttpRouteStepUp({
-              principal: liveAuth.principal,
-              bindingMethod: 'POST',
-              bindingPath: url.pathname,
-              assertionHeader,
-              validatedOrigin: allowedCorsOrigin,
-              boundPort: httpCtx.boundPort,
-            });
-            if (req.signal.aborted) {
-              return withCors(new Response('Client Closed Request', { status: 499 }));
-            }
-            if (daemonStopped || sink.isClosed()) {
-              return withCors(new Response('Service Unavailable', { status: 503 }));
-            }
-            if (stepUpBlock) {
-              return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
-            }
-            const postStepUpAuth = resolveRequestAuth(req);
-            if (!isSameAuthContinuity(authRes, postStepUpAuth)) {
-              return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
-            }
-            const postStepUpBadRelay = rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
-            if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
-            liveAuth = postStepUpAuth;
-          }
-          const { principal, rawToken } = liveAuth;
-          const nowMs = clockNow();
-          const principalKey = toPrincipalKey(principal);
-          if (
-            !makeRoomForSessionEntry(
-              browserSessions,
-              principalKey,
-              MAX_BROWSER_SESSIONS,
-              MAX_BROWSER_SESSIONS_PER_DEVICE,
-              nowMs,
-              revokeCookieConnections,
-            )
-          ) {
-            return withCors(
-              Response.json(
-                { ok: false, error: 'Too many active sessions', message: 'Too many active sessions', code: 'RATE_LIMITED' },
-                { status: 429, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
-              ),
-            );
-          }
-          const sessionCookie = randomBytes(24).toString('base64url');
-          browserSessions.set(sessionCookie, {
-            rawToken,
-            principalKey,
-            ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
-            expiresAt: nowMs + BROWSER_SESSION_TTL_MS,
-          });
-          const secureAttr = isHttpsRequest ? '; Secure' : '';
-          return withCors(
-            Response.json(
-              { ok: true, principalKind: principal.kind, expiresAt: nowMs + BROWSER_SESSION_TTL_MS },
-              {
-                status: 200,
-                headers: {
-                  'cache-control': 'no-store',
-                  'set-cookie': `gv_session=${sessionCookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(BROWSER_SESSION_TTL_MS / 1000)}${secureAttr}`,
-                  ...securityHeaders(),
-                },
-              },
-            ),
-          );
-        })();
-      }
-      if (url.pathname === '/api/pair/redeem' && req.method === 'POST') {
-        if (!remoteAccessService) {
-          return withCors(Response.json({ ok: false, code: 'MODULE_DISABLED', message: 'Remote access module is not enabled' }, { status: 404 }));
-        }
-        if (!isAllowedWsOrigin(req.headers.get('origin'), originCheckOpts)) {
-          return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
-        }
-        const badRelayCode = rejectInvalidPresentedRelayCode(req.headers);
-        if (badRelayCode) return withCors(badRelayCode);
-        const ct = (req.headers.get('content-type') ?? '').toLowerCase();
-        if (!ct.startsWith('application/json')) {
-          return withCors(Response.json({ ok: false, code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must be application/json' }, { status: 415 }));
-        }
-        const rawIp = httpCtx.remoteAddress || 'unknown';
-        // When behind a trusted reverse proxy, use the RIGHTMOST X-Forwarded-For entry (appended by the proxy, not spoofable by the client)
-        const xffParts = trustProxy
-          ? (req.headers.get('x-forwarded-for') ?? '').split(',').map((s) => s.trim()).filter(Boolean)
-          : [];
-        const forwardedFor = xffParts.length > 0 ? xffParts[xffParts.length - 1] : undefined;
-        const clientIp = forwardedFor || rawIp;
-        const nowMs = Date.now();
-        const initialFails = (pairFailTimestamps.get(clientIp) ?? []).filter((ts) => nowMs - ts < 60_000);
-        if (initialFails.length >= 10) {
-          return withCors(Response.json({ ok: false, code: 'RATE_LIMITED', message: 'Too many failed pairing attempts; retry later' }, { status: 429 }));
-        }
-        const pairContentLength = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
-        if (Number.isFinite(pairContentLength) && pairContentLength > 16 * 1024) {
-          recordPairFailure(clientIp, nowMs);
-          return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413 }));
-        }
-        if (req.signal.aborted) {
-          return withCors(new Response('Client Closed Request', { status: 499 }));
-        }
-        return req.text().then(
-          (rawText) => {
-            if (req.signal.aborted) {
-              return withCors(new Response('Client Closed Request', { status: 499 }));
-            }
-            if (daemonStopped) {
-              return withCors(new Response('Service Unavailable', { status: 503 }));
-            }
-            if (!remoteAccessService) {
-              return withCors(Response.json({ ok: false, code: 'MODULE_DISABLED', message: 'Remote access module is not enabled' }, { status: 404 }));
-            }
-            const postBodyBadRelay = rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
-            if (postBodyBadRelay) return withCors(postBodyBadRelay);
-            if (Buffer.byteLength(rawText, 'utf8') > 16 * 1024) {
-              recordPairFailure(clientIp, Date.now());
-              return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413 }));
-            }
-            let parsedJson: unknown;
-            try {
-              parsedJson = JSON.parse(rawText);
-            } catch {
-              recordPairFailure(clientIp, Date.now());
-              return withCors(Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 }));
-            }
-            const validated = PairRedeemSchema.safeParse(parsedJson);
-            if (!validated.success) {
-              recordPairFailure(clientIp, Date.now());
-              return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: validated.error.issues.map((i) => i.message).join('; ') }, { status: 400 }));
-            }
-            const checkNow = Date.now();
-            const currentFails = (pairFailTimestamps.get(clientIp) ?? []).filter((ts) => checkNow - ts < 60_000);
-            if (currentFails.length >= 10) {
-              pairFailTimestamps.set(clientIp, currentFails);
-              return withCors(Response.json({ ok: false, code: 'RATE_LIMITED', message: 'Too many failed pairing attempts; retry later' }, { status: 429 }));
-            }
-            const preRedeemBadRelay = rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
-            if (preRedeemBadRelay) return withCors(preRedeemBadRelay);
-            try {
-              const redeemed = remoteAccessService.redeemPairingCode(validated.data);
-              pairFailTimestamps.delete(clientIp);
-              return withCors(Response.json({ ok: true, ...redeemed }, { status: 200, headers: { 'cache-control': 'no-store', ...securityHeaders() } }));
-            } catch (err) {
-              recordPairFailure(clientIp, Date.now());
-              return withCors(Response.json({ ok: false, code: 'PAIRING_FAILED', message: err instanceof Error ? err.message : String(err) }, { status: 401 }));
-            }
-          },
-          () => {
-            if (req.signal.aborted) {
-              return withCors(new Response('Client Closed Request', { status: 499 }));
-            }
-            recordPairFailure(clientIp, Date.now());
-            return withCors(Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read request body' }, { status: 400 }));
-          },
-        );
-      }
-      if (url.pathname === '/ws') {
-        let authRes = resolveRequestAuth(req);
-        const protoHeader = req.headers.get('sec-websocket-protocol') ?? '';
-        const protos = protoHeader.split(',').map((s) => s.trim()).filter(Boolean);
-        const ticketProto = protos.find((p) => p.startsWith('gv-ticket.'));
-        let ticketEntry: { readonly rawToken: string; readonly expiresAt: number; readonly origin: string | null; readonly cookieId?: string | undefined } | undefined;
-        if (ticketProto) {
-          const ticketVal = ticketProto.slice('gv-ticket.'.length);
-          ticketEntry = wsTickets.get(ticketVal);
-          wsTickets.delete(ticketVal); // Strictly single-use even when cookie/Bearer auth is also present
-        }
-        if (!authRes && !hasExplicitBearerAuth(req.headers) && ticketEntry && ticketEntry.expiresAt > clockNow() && ticketEntry.origin === reqOrigin) {
-          const cookieStillValid = !ticketEntry.cookieId
-            || (() => {
-              const s = browserSessions.get(ticketEntry.cookieId);
-              return Boolean(s && clockNow() <= s.expiresAt);
-            })();
-          const p = cookieStillValid ? resolveTokenPrincipal(ticketEntry.rawToken) : null;
-          if (p) {
-            authRes = {
-              principal: p,
-              viaCookie: Boolean(ticketEntry.cookieId),
-              rawToken: ticketEntry.rawToken,
-              ...(ticketEntry.cookieId ? { cookieId: ticketEntry.cookieId } : {}),
+          await new Promise<void>((resolveRun, rejectRun) => {
+            let settled = false;
+            const cleanup = (): void => {
+              clearTimeout(scheduleWaitTimer);
+              unsub();
+              runCtx?.signal.removeEventListener('abort', onAbort);
+              daemonShutdownAbort.signal.removeEventListener('abort', onAbort);
             };
-          }
-        }
-        if (!authRes) return new Response('Unauthorized', { status: 401 });
-        if (!isAllowedForRequest(authRes.viaCookie)) {
-          return new Response('Forbidden Origin', { status: 403 });
-        }
-        const badRelayCode = rejectInvalidPresentedRelayCode(req.headers);
-        if (badRelayCode) return badRelayCode;
-        const presentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
-        const negotiatedSubprotocol = protos.includes('goodvibes-v4') ? 'goodvibes-v4' : undefined;
-        const wsTransport = classifyRequestTransport(authRes);
-        const wsIsRelayed = isRelayedHttpRequest(req.headers, wsTransport);
-        if (!httpCtx.upgradeWs) {
-          return new Response('WebSocket upgrade not supported on this transport', { status: 400 });
-        }
-        const upgraded = httpCtx.upgradeWs(req, {
-          ...(negotiatedSubprotocol ? { headers: { 'Sec-WebSocket-Protocol': negotiatedSubprotocol } } : {}),
-          data: {
-            principal: authRes.principal,
-            rawToken: authRes.rawToken,
-            ...(authRes.cookieId ? { cookieId: authRes.cookieId } : {}),
-            ...(presentedRelayCode ? { presentedRelayCode } : {}),
-            transport: wsTransport,
-            isRelayed: wsIsRelayed,
-            ...(allowedCorsOrigin ? { allowedOrigin: allowedCorsOrigin } : {}),
-            boundPort: httpCtx.boundPort,
-          },
-        });
-        return upgraded ? undefined : new Response('WebSocket upgrade failed', { status: 400 });
-      }
-      if (url.pathname === '/api/events' && req.method === 'GET') {
-        const authRes = resolveRequestAuth(req);
-        if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
-        if (!isAllowedForRequest(authRes.viaCookie, true)) {
-          return withCors(new Response('Forbidden Origin', { status: 403 }));
-        }
-        const badRelayCode = rejectInvalidPresentedRelayCode(req.headers);
-        if (badRelayCode) return withCors(badRelayCode);
-        const ssePresentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
-        const principal = authRes.principal;
-        const denied = authorizeDaemonRpc(principal, 'shell.snapshot', 'read');
-        if (denied) return withCors(new Response(denied, { status: 403 }));
-
-        const sessionFilter = url.searchParams.get('sessionId')?.trim() || undefined;
-        const rawDomains = url.searchParams.get('domains')?.trim();
-        let domainFilter: ReadonlySet<EventDomain> | undefined;
-        if (rawDomains) {
-          const parsedDomains: EventDomain[] = [];
-          for (const part of rawDomains.split(',')) {
-            const candidate = part.trim();
-            if (!candidate) continue;
-            const checked = EventDomainSchema.safeParse(candidate);
-            if (!checked.success) {
-              return withCors(
-                Response.json(
-                  { ok: false, code: 'INVALID_PARAMS', message: `Unknown event domain: "${candidate}"` },
-                  { status: 400 },
-                ),
-              );
-            }
-            parsedDomains.push(checked.data);
-          }
-          if (parsedDomains.length > 0) domainFilter = new Set<EventDomain>(parsedDomains);
-        }
-        const isPeerSse = isPeerPrincipal(principal);
-        if (isPeerSse && domainFilter) {
-          for (const d of domainFilter) {
-            if (PEER_DENIED_EVENT_DOMAINS.has(d)) {
-              return withCors(
-                Response.json(
-                  { ok: false, code: 'FORBIDDEN', message: `Peer links cannot subscribe to restricted event domain "${d}"` },
-                  { status: 403 },
-                ),
-              );
-            }
-          }
-        }
-
-        const lastEventHeader = req.headers.get('last-event-id');
-        const sinceRaw = lastEventHeader?.trim() || url.searchParams.get('sinceSeq')?.trim() || '0';
-        const sinceSeq = Math.max(0, Number.parseInt(sinceRaw, 10) || 0);
-        const encoder = new TextEncoder();
-        let cleanup = (): void => {};
-
-        const stream = new ReadableStream<Uint8Array>({
-          start(controller) {
-            let closed = false;
-            const enqueueText = (text: string): void => {
-              if (closed) return;
-              // Drop stalled SSE clients once byte-bounded ReadableStream queue fills past 4 MiB HWM
-              if (controller.desiredSize !== null && controller.desiredSize <= 0) {
-                cleanup();
-                try { controller.close(); } catch { /* already closed */ }
-                return;
-              }
-              try {
-                controller.enqueue(encoder.encode(text));
-              } catch {
-                cleanup();
-              }
-            };
-            const sendEvent = (env: EventEnvelope): boolean => {
-              if (!isCookieSessionAlive(authRes.cookieId)) {
-                clientHandle.close();
-                return false;
-              }
-              if (ssePresentedRelayCode && !isPresentedRelayCodeActive(ssePresentedRelayCode)) {
-                clientHandle.close();
-                return false;
-              }
-              if (isPeerSse && PEER_DENIED_EVENT_DOMAINS.has(getEventDomain(env.event))) return false;
-              if (sessionFilter && env.sessionId && env.sessionId !== sessionFilter) return false;
-              if (domainFilter && !domainFilter.has(getEventDomain(env.event))) return false;
-              const idLine = env.seq > 0 ? `id: ${env.seq}\n` : '';
-              enqueueText(`event: event\n${idLine}data: ${JSON.stringify(env)}\n\n`);
-              return !closed;
-            };
-
-            const clientHandle = {
-              ...(principal.kind === 'device'
-                ? { deviceId: principal.deviceId, authKind: (isPeerSse ? 'peer' : 'device') as DeviceAuthKind }
-                : {}),
-              ...(authRes.cookieId ? { cookieId: authRes.cookieId } : {}),
-              ...(ssePresentedRelayCode ? { relayCode: ssePresentedRelayCode } : {}),
-              close: () => {
-                if (closed) return;
-                cleanup();
-                try { controller.close(); } catch { /* already closed */ }
-              },
-            };
-
-            let unsubDurable = (): void => {};
-            let unsubLive = (): void => {};
-            let keepAlive: ReturnType<typeof setInterval> | null = null;
-            const onAbort = (): void => { clientHandle.close(); };
-
-            cleanup = (): void => {
-              if (closed) return;
-              closed = true;
-              activeSseClients.delete(clientHandle);
-              unsubDurable();
-              unsubLive();
-              if (keepAlive) {
-                clearInterval(keepAlive);
-                keepAlive = null;
-              }
-              req.signal.removeEventListener('abort', onAbort);
-            };
-
-            if (req.signal.aborted) {
+            const finish = (): void => {
+              if (settled) return;
+              settled = true;
               cleanup();
-              try { controller.close(); } catch { /* already closed */ }
-              return;
-            }
-
-            activeSseClients.add(clientHandle);
-            req.signal.addEventListener('abort', onAbort, { once: true });
-
-            if (!isCookieSessionAlive(authRes.cookieId)) {
-              clientHandle.close();
-              return;
-            }
-            if (ssePresentedRelayCode) {
-              if (!remoteAccessService) {
-                clientHandle.close();
+              resolveRun();
+            };
+            const fail = (err: unknown): void => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              rejectRun(err instanceof Error ? err : new Error(String(err)));
+            };
+            const onAbort = (): void => {
+              if (!live.daemonStopped && !sink.isClosed()) {
+                try { engine.cancelTurn(session.id); } catch { /* ignore */ }
+              }
+              finish();
+            };
+            const scheduleWaitTimer = setTimeout(() => {
+              if (!live.daemonStopped && !sink.isClosed()) {
+                try { engine.cancelTurn(session.id); } catch { /* ignore */ }
+              }
+              fail(new Error(`Scheduled turn "${sched.name}" timed out after ${Math.round(SCHEDULE_TURN_MAX_WAIT_MS / 1000)}s`));
+            }, SCHEDULE_TURN_MAX_WAIT_MS);
+            (scheduleWaitTimer as unknown as { unref?: () => void }).unref?.();
+            const unsub = sink.subscribe((env) => {
+              if (settled) return;
+              if (env.sessionId !== session.id && !(env.event.type === 'session.deleted' && env.event.sessionId === session.id)) return;
+              if (env.event.type === 'turn.failed') {
+                fail(new Error(env.event.error || 'Scheduled turn failed'));
                 return;
               }
-              remoteAccessService.revokeExpiredPairingRelayCodes();
-              if (!remoteAccessService.relayCodes.isCodeActive(ssePresentedRelayCode)) {
-                clientHandle.close();
-                return;
+              if (
+                env.event.type === 'turn.completed'
+                || env.event.type === 'turn.cancelled'
+                || env.event.type === 'session.deleted'
+              ) {
+                finish();
               }
-            }
-
-            if (sinceSeq <= 0) {
-              const snap = sanitizeSnapshotForPrincipal(sink.getShellSnapshot(), principal);
-              enqueueText(`event: snapshot\nid: ${snap.cursor}\ndata: ${JSON.stringify(snap)}\n\n`);
-            } else {
-              const replay = sink.readEventsSince(sinceSeq, sessionFilter);
-              if (replay.gap) {
-                enqueueText(`event: gap\ndata: ${JSON.stringify({ expectedSeq: sinceSeq + 1, currentSeq: sink.getCurrentSeq() })}\n\n`);
-                const snap = sanitizeSnapshotForPrincipal(sink.getShellSnapshot(), principal);
-                enqueueText(`event: snapshot\nid: ${snap.cursor}\ndata: ${JSON.stringify(snap)}\n\n`);
-              } else {
-                let wroteAny = false;
-                for (const env of replay.events) {
-                  if (closed) break;
-                  if (sendEvent(env)) wroteAny = true;
-                }
-                if (!wroteAny && !closed) {
-                  enqueueText(': connected\n\n');
-                }
-              }
-            }
-
-            if (closed) return;
-            unsubDurable = sink.subscribe((env) => { sendEvent(env); });
-            unsubLive = sink.subscribeLiveDelta((env) => { sendEvent(env); });
-            keepAlive = setInterval(() => {
-              if (authRes.cookieId) {
-                const entry = browserSessions.get(authRes.cookieId);
-                if (!entry || clockNow() > entry.expiresAt || !resolveTokenPrincipal(entry.rawToken)) {
-                  if (entry) browserSessions.delete(authRes.cookieId);
-                  revokeCookieConnections(authRes.cookieId);
-                  clientHandle.close();
-                  return;
-                }
-              } else if (!resolveTokenPrincipal(authRes.rawToken)) {
-                clientHandle.close();
-                return;
-              }
-              if (ssePresentedRelayCode) {
-                if (!remoteAccessService) {
-                  clientHandle.close();
-                  return;
-                }
-                remoteAccessService.revokeExpiredPairingRelayCodes();
-                if (!remoteAccessService.relayCodes.isCodeActive(ssePresentedRelayCode)) {
-                  clientHandle.close();
-                  return;
-                }
-              }
-              enqueueText(': keepalive\n\n');
-            }, 20_000);
-            (keepAlive as unknown as { unref?: () => void }).unref?.();
-          },
-          cancel() {
-            cleanup();
-          },
-        }, new ByteLengthQueuingStrategy({ highWaterMark: 4 * 1024 * 1024 }));
-
-        return withCors(
-          new Response(stream, {
-            status: 200,
-            headers: {
-              'Content-Type': 'text/event-stream; charset=utf-8',
-              'Cache-Control': 'no-cache, no-transform',
-              Connection: 'keep-alive',
-              'X-Accel-Buffering': 'no',
-              ...securityHeaders(),
-            },
-          }),
-        );
-      }
-      if (isMcpPathname) {
-        const authRes = resolveRequestAuth(req);
-        if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
-        if (!isAllowedForRequest(authRes.viaCookie, req.method === 'GET')) {
-          return withCors(new Response('Forbidden Origin', { status: 403 }));
-        }
-        const principal = authRes.principal;
-        if (principal.kind !== 'owner') {
-          return withCors(new Response('Forbidden: MCP operator endpoint requires owner authentication', { status: 403 }));
-        }
-        const badRelayCode = rejectInvalidPresentedRelayCode(req.headers);
-        if (badRelayCode) return withCors(badRelayCode);
-        const presentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
-        const reqTransport = classifyRequestTransport(authRes);
-        const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
-        return (async () => {
-          if (req.signal.aborted) {
-            return withCors(new Response('Client Closed Request', { status: 499 }));
-          }
-          let liveAuth = authRes;
-          if (reqIsRelayed && isMutatingMethod(req.method) && relayStepUpVerifiedStorage.getStore() !== true) {
-            const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
-              ?? req.headers.get('x-goodvibes-step-up-assertion')
-              ?? undefined;
-            const stepUpBlock = await evaluateHttpRouteStepUp({
-              principal: liveAuth.principal,
-              bindingMethod: req.method.toUpperCase(),
-              bindingPath: url.pathname,
-              assertionHeader,
-              validatedOrigin: allowedCorsOrigin,
-              boundPort: httpCtx.boundPort,
             });
-            if (req.signal.aborted) {
-              return withCors(new Response('Client Closed Request', { status: 499 }));
+            runCtx?.signal.addEventListener('abort', onAbort, { once: true });
+            daemonShutdownAbort.signal.addEventListener('abort', onAbort, { once: true });
+            if (live.daemonStopped || sink.isClosed() || runCtx?.signal.aborted || daemonShutdownAbort.signal.aborted) {
+              onAbort();
+              return;
             }
-            if (daemonStopped || sink.isClosed()) {
-              return withCors(new Response('Service Unavailable', { status: 503 }));
-            }
-            if (stepUpBlock) {
-              return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
-            }
-            const postStepUpAuth = resolveRequestAuth(req);
-            if (!isSameAuthContinuity(authRes, postStepUpAuth) || postStepUpAuth.principal.kind !== 'owner') {
-              return withCors(new Response('Unauthorized', { status: 401 }));
-            }
-            const postStepUpBadRelay = rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
-            if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
-            liveAuth = postStepUpAuth;
-          }
-          const livePrincipal = liveAuth.principal;
-          if (req.method === 'GET') {
-            const streamAbort = new AbortController();
-            const combinedSignal = AbortSignal.any([req.signal, streamAbort.signal]);
-            const mcpReq = new Request(req, { signal: combinedSignal });
-            let cleaned = false;
-            const cleanupMcpSse = (): void => {
-              if (cleaned) return;
-              cleaned = true;
-              mcpSseClosers.delete(mcpReq);
-              mcpSseCleanups.delete(mcpReq);
-              activeSseClients.delete(mcpSseClient);
-              req.signal.removeEventListener('abort', cleanupMcpSse);
-              streamAbort.signal.removeEventListener('abort', cleanupMcpSse);
-            };
-            const mcpSseClient = {
-              ...(liveAuth.cookieId ? { cookieId: liveAuth.cookieId } : {}),
-              ...(presentedRelayCode ? { relayCode: presentedRelayCode } : {}),
-              close: () => {
-                cleanupMcpSse();
-                if (!streamAbort.signal.aborted) {
-                  streamAbort.abort();
-                }
-              },
-            };
-            mcpSseClosers.set(mcpReq, () => mcpSseClient.close());
-            mcpSseCleanups.set(mcpReq, cleanupMcpSse);
-            activeSseClients.add(mcpSseClient);
-            req.signal.addEventListener('abort', cleanupMcpSse, { once: true });
-            streamAbort.signal.addEventListener('abort', cleanupMcpSse, { once: true });
             try {
-              const resp = await requestPrincipalStorage.run(livePrincipal, () =>
-                requestTransportStorage.run('remote-unpaired', () =>
-                  requestRelayedStorage.run(reqIsRelayed, () =>
-                    requestOriginStorage.run(allowedCorsOrigin, () => universalHttpMcp.handle(mcpReq)),
-                  ),
-                ),
-              );
-              const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
-              if (!contentType.includes('text/event-stream') || req.signal.aborted || streamAbort.signal.aborted) {
-                cleanupMcpSse();
-              } else {
-                const relayCodeRevoked = presentedRelayCode
-                  ? !isPresentedRelayCodeActive(presentedRelayCode)
-                  : false;
-                if (!isCookieSessionAlive(liveAuth.cookieId) || relayCodeRevoked) {
-                  mcpSseClient.close();
-                }
-              }
-              return withCors(resp);
+              engine.sendMessage(session.id, sched.prompt, { explicitOwnerTurn: false });
             } catch (err) {
-              cleanupMcpSse();
-              throw err;
+              fail(err);
             }
-          }
-          const resp = await requestPrincipalStorage.run(livePrincipal, () =>
-            requestTransportStorage.run('remote-unpaired', () =>
-              requestRelayedStorage.run(reqIsRelayed, () =>
-                requestOriginStorage.run(allowedCorsOrigin, () => universalHttpMcp.handle(req)),
-              ),
-            ),
-          );
-          return withCors(resp);
-        })();
-      }
-      if (url.pathname === '/api/rpc' && req.method === 'POST') {
-        const authRes = resolveRequestAuth(req);
-        if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
-        if (!isAllowedForRequest(authRes.viaCookie)) {
-          return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
-        }
-        const badRelayCode = rejectInvalidPresentedRelayCode(req.headers);
-        if (badRelayCode) return withCors(badRelayCode);
-        const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
-        if (Number.isFinite(cl) && cl > MAX_RPC_BODY_BYTES) {
-          return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 }));
-        }
-        const headerIdempotencyKey = req.headers.get('x-idempotency-key') ?? undefined;
-        if (req.signal.aborted) {
-          return withCors(new Response('Client Closed Request', { status: 499 }));
-        }
-        return req.text().then(
-          async (rawText) => {
-            if (req.signal.aborted) {
-              return withCors(new Response('Client Closed Request', { status: 499 }));
-            }
-            if (daemonStopped) {
-              return withCors(new Response('Service Unavailable', { status: 503 }));
-            }
-            const postBodyAuth = resolveRequestAuth(req);
-            if (!isSameAuthContinuity(authRes, postBodyAuth)) {
-              return withCors(new Response('Unauthorized', { status: 401 }));
-            }
-            let liveAuth = postBodyAuth;
-            const postBodyBadRelay = rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
-            if (postBodyBadRelay) return withCors(postBodyBadRelay);
-            if (Buffer.byteLength(rawText, 'utf8') > MAX_RPC_BODY_BYTES) {
-              return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 }));
-            }
-            let parsed: unknown;
-            try {
-              parsed = JSON.parse(rawText);
-            } catch {
-              return withCors(Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 }));
-            }
-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-              return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'RPC payload must be a JSON object' }, { status: 400 }));
-            }
-            const rec = parsed as Record<string, unknown>;
-            const methodName = rec['method'];
-            if (typeof methodName !== 'string' || methodName.length === 0) {
-              return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'method must be a non-empty string' }, { status: 400 }));
-            }
-            if (rec['idempotencyKey'] !== undefined && typeof rec['idempotencyKey'] !== 'string') {
-              return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'idempotencyKey must be a string' }, { status: 400 }));
-            }
-            const idempotencyKey = (rec['idempotencyKey'] as string | undefined) ?? headerIdempotencyKey;
-            let reqTransport = classifyRequestTransport(liveAuth);
-            let reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
-            if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
-              const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
-                ?? req.headers.get('x-goodvibes-step-up-assertion')
-                ?? (typeof rec['stepUpAssertion'] === 'string' ? rec['stepUpAssertion'] : undefined);
-              const stepUpBlock = await evaluateDaemonStepUp({
-                principal: liveAuth.principal,
-                methodName,
-                params: rec['params'],
-                bindingMethod: 'POST',
-                bindingPath: `/api/rpc/${methodName}`,
-                assertionHeader,
-                validatedOrigin: allowedCorsOrigin,
-                boundPort: httpCtx.boundPort,
-              });
-              if (req.signal.aborted) {
-                return withCors(new Response('Client Closed Request', { status: 499 }));
-              }
-              if (daemonStopped || sink.isClosed()) {
-                return withCors(new Response('Service Unavailable', { status: 503 }));
-              }
-              if (stepUpBlock) {
-                return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
-              }
-              const postStepUpAuth = resolveRequestAuth(req);
-              if (!isSameAuthContinuity(authRes, postStepUpAuth)) {
-                return withCors(new Response('Unauthorized', { status: 401 }));
-              }
-              const postStepUpBadRelay = rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
-              if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
-              liveAuth = postStepUpAuth;
-              reqTransport = classifyRequestTransport(liveAuth);
-              reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
-            }
-            const livePrincipal = liveAuth.principal;
-            const res = await requestPrincipalStorage.run(livePrincipal, () =>
-              requestTransportStorage.run(reqTransport, () =>
-                requestRelayedStorage.run(reqIsRelayed, () =>
-                  requestOriginStorage.run(allowedCorsOrigin, () =>
-                    registry.invoke(
-                      methodName,
-                      rec['params'],
-                      idempotencyKey,
-                      (method, riskClass) => authorizeDaemonRpc(livePrincipal, method, riskClass),
-                      livePrincipal.kind === 'device' ? `device:${livePrincipal.deviceId}` : 'owner',
-                    ),
-                  ),
-                ),
-              ),
-            );
-            return withCors(Response.json(res, { status: res.ok ? 200 : res.status }));
-          },
-          () => {
-            if (req.signal.aborted) {
-              return withCors(new Response('Client Closed Request', { status: 499 }));
-            }
-            return withCors(Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read request body' }, { status: 400 }));
-          },
-        );
-      }
-      // Never swallow unknown `/api/*` or `/mcp*` routes with SPA HTML fallback
-      if (url.pathname.startsWith('/api/') || url.pathname === '/api' || url.pathname.startsWith('/mcp')) {
-        return withCors(Response.json({ ok: false, code: 'NOT_FOUND', message: `Unknown API route: ${url.pathname}` }, { status: 404 }));
-      }
-      // Serve built WebUI static assets if configured (strict realpath containment)
-      if (options.webDistDir && existsSync(options.webDistDir)) {
-        if (req.method !== 'GET' && req.method !== 'HEAD') {
-          return new Response('Method Not Allowed', {
-            status: 405,
-            headers: {
-              allow: 'GET, HEAD',
-              ...securityHeaders(),
-            },
           });
+        } finally {
+          releaseSchedulePowerLock();
         }
-        const rawPathMatch = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]+([^?#]*)/.exec(req.url);
-        const rawPathname = rawPathMatch ? rawPathMatch[1]! : url.pathname;
-        let decodedRawPath: string;
-        let decodedPath: string;
-        try {
-          decodedRawPath = decodeURIComponent(rawPathname);
-          decodedPath = decodeURIComponent(url.pathname);
-        } catch {
-          return new Response('Bad Request', { status: 400 });
+      },
+      getTimeZone: () => live.ownerProfileStore?.get()?.timezone,
+      onWatcherChanges: (changes) => {
+        if (live.daemonStopped || sink.isClosed()) return;
+        if (!live.triggersEngine || !isSurfaceLeader('watchers')) return;
+        const projects = sink.listProjects();
+        for (const ch of changes) {
+          const watcher = live.watchersRegistry?.get(ch.watcherId);
+          const resolvedChangePath = watcher?.workspaceRoot
+            ? resolve(watcher.workspaceRoot, ch.path)
+            : resolve(ch.path);
+          const matchedProject = projects.find((pr) => {
+            const root = resolve(pr.path);
+            return resolvedChangePath === root || resolvedChangePath.startsWith(`${root}${sep}`);
+          });
+          let project: ProjectRecord | undefined = matchedProject;
+          if (!project) {
+            try {
+              project = resolveTargetProject(undefined, `dispatch watcher "${ch.label}"`, { cwd: resolvedChangePath });
+            } catch {
+              project = undefined;
+            }
+          }
+          const payload = JSON.stringify({
+            watcherId: ch.watcherId,
+            path: ch.path,
+            resolvedPath: resolvedChangePath,
+            label: ch.label,
+            eventKind: ch.eventKind,
+            previousHash: ch.previousHash,
+            currentHash: ch.currentHash,
+          });
+          const capturedWatcherTrigEngine = live.triggersEngine;
+          void capturedWatcherTrigEngine.evaluateAndExecute('watcher.changed', payload).then(async (outcomes) => {
+            if (
+              live.daemonStopped
+              || sink.isClosed()
+              || !project
+              || outcomes.length === 0
+              || live.triggersEngine !== capturedWatcherTrigEngine
+              || capturedWatcherTrigEngine.isDisposed()
+            ) {
+              return;
+            }
+            for (const outcome of outcomes) {
+              if (outcome.rule.grantId) continue; // Executed via pinned Action Grant
+              try {
+                await runPreSessionHooks({
+                  projectId: project.id,
+                  title: `Watcher: ${outcome.rule.name}`,
+                  cwd: project.path,
+                  source: 'watcher',
+                });
+              } catch {
+                continue;
+              }
+              if (
+                live.daemonStopped
+                || sink.isClosed()
+                || live.triggersEngine !== capturedWatcherTrigEngine
+                || capturedWatcherTrigEngine.isDisposed()
+              ) {
+                return;
+              }
+              const s = engine.createSession({ projectId: project.id, title: `Watcher: ${outcome.rule.name}` });
+              if (!tryAcquireTriggerSlotForSession(s.id)) {
+                try { engine.deleteSession(s.id); } catch { /* ignore */ }
+                continue;
+              }
+              markTriggerOrigin(s.id);
+              try {
+                engine.sendMessage(s.id, outcome.rule.actionPrompt.replace(/\{\{path\}\}/g, () => resolvedChangePath), { explicitOwnerTurn: false });
+              } catch {
+                releaseTriggerSlotForSession(s.id);
+              }
+            }
+          }).catch(() => {});
         }
+      },
+      launchContractAttempt: async (req) => {
+        if (live.daemonStopped || sink.isClosed()) {
+          throw new Error('Daemon shutting down');
+        }
+        const spawned = await turnPipeline.spawnDelegatedSession(req);
+        return { sessionId: spawned.sessionId };
+      },
+      contractWorktreeProvisioner,
+      resolveProjectPath: (projectId) => sink.listProjects().find((p) => p.id === projectId)?.path,
+      defaultTriggerCwd: resolvePrimaryWorkspaceRoot,
+      hasDecisionId: (id) => Boolean(decisionLog.get(id)),
+      onContractsReady: (eng) => { live.contractsEngine = eng; },
+      workflowStepRunner: turnPipeline.runWorkflowStepInDaemon,
+      workflowToolRunner: turnPipeline.runWorkflowToolInDaemon,
+      autoResumeInterruptedWorkflows: true,
+      getEmbeddingProvider: resolveEmbeddingProvider,
+      getProjectRoot: () => {
+        const projects = sink.listProjects();
+        return projects.length === 1 ? projects[0]!.path : undefined;
+      },
+      getProjectRoots: () => [...new Set(sink.listProjects().map((p) => resolve(p.path)))].sort((a, b) => a.localeCompare(b)),
+      onSkillsReady: (reg) => {
+        live.skillsRegistry = reg;
+        if (!reg) {
+          skillsDeltaTrackers.clear();
+          skillsTurnOneRendered.clear();
+          skillsTurnOneIndex.clear();
+        } else {
+          pluginHost.syncActivatedSkillBundles();
+        }
+      },
+      onCloudflareReady: (svc) => {
+        live.cloudflareService = svc;
         if (
-          decodedRawPath.includes('\0')
-          || decodedPath.includes('\0')
-          || rawPathname.includes('\0')
-          || url.pathname.includes('\0')
+          svc
+          && managedPolicy?.limits?.allowRemoteAccess !== false
+          && sink.getSetting<boolean>('cloudflare.autoStart', false) === true
         ) {
-          return new Response('Bad Request', { status: 400 });
+          void svc.manager.startConnector().catch(() => {});
         }
-        const classifyStaticPathError = (err: unknown): 400 | 403 | 'enoent' | null => {
-          const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
-          const msg = err instanceof Error ? err.message : String(err);
-          if (code === 'ENAMETOOLONG') return 400;
-          if (code === 'ELOOP' || code === 'EACCES' || code === 'EPERM' || msg.includes('Too many symlink hops')) {
-            return 403;
-          }
-          if (code === 'ENOENT' || code === 'ENOTDIR') return 'enoent';
-          return null;
-        };
-        let distRoot: string;
-        try {
-          distRoot = realpathSync(resolve(options.webDistDir));
-        } catch (err) {
-          const classified = classifyStaticPathError(err);
-          if (classified === 400) return new Response('Bad Request', { status: 400 });
-          if (classified === 403) return new Response('Forbidden', { status: 403 });
-          return new Response('Not Found', { status: 404 });
-        }
-        const rawRel = decodedRawPath === '/' || decodedRawPath === '' ? 'index.html' : decodedRawPath.replace(/^\/+/, '');
-        const rawCandidate = resolve(distRoot, rawRel);
-        if (rawCandidate !== distRoot && !rawCandidate.startsWith(`${distRoot}${sep}`)) {
-          return new Response('Forbidden', { status: 403 });
-        }
-        const rel = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
-        const candidate = resolve(distRoot, rel);
-        if (candidate !== distRoot && !candidate.startsWith(`${distRoot}${sep}`)) {
-          return new Response('Forbidden', { status: 403 });
-        }
-        let resolvedCandidate: string | null = null;
-        try {
-          resolvedCandidate = resolvePathThroughSymlinks(candidate);
-        } catch (err) {
-          const classified = classifyStaticPathError(err);
-          if (classified === 400) return new Response('Bad Request', { status: 400 });
-          if (classified === 403) return new Response('Forbidden', { status: 403 });
-          if (classified !== 'enoent') return new Response('Bad Request', { status: 400 });
-        }
-        if (resolvedCandidate !== null && resolvedCandidate !== distRoot && !resolvedCandidate.startsWith(`${distRoot}${sep}`)) {
-          return new Response('Forbidden', { status: 403 });
-        }
-        if (existsSync(candidate)) {
-          let realCandidate: string | null = null;
-          let isCandidateFile = false;
-          try {
-            realCandidate = realpathSync(candidate);
-            if (realCandidate !== distRoot && !realCandidate.startsWith(`${distRoot}${sep}`)) {
-              return new Response('Forbidden', { status: 403 });
-            }
-            isCandidateFile = realCandidate.startsWith(`${distRoot}${sep}`) && statSync(realCandidate).isFile();
-          } catch (err) {
-            const classified = classifyStaticPathError(err);
-            if (classified === 400) return new Response('Bad Request', { status: 400 });
-            if (classified === 403) return new Response('Forbidden', { status: 403 });
-            if (classified !== 'enoent') return new Response('Bad Request', { status: 400 });
-          }
-          if (realCandidate && isCandidateFile) {
-            const noCacheShell = rel === 'sw.js' || rel === 'index.html';
-            const file = Bun.file(realCandidate);
-            return new Response(req.method === 'HEAD' ? null : file, {
-              headers: {
-                ...(file.type ? { 'content-type': file.type } : {}),
-                'content-length': String(file.size),
-                ...securityHeaders(),
-                ...(noCacheShell ? { 'cache-control': 'no-cache' } : {}),
-              },
-            });
-          }
-        }
-        const fallback = join(distRoot, 'index.html');
-        if (existsSync(fallback)) {
-          let realFallback: string | null = null;
-          let isFallbackFile = false;
-          try {
-            realFallback = realpathSync(fallback);
-            if (!realFallback.startsWith(`${distRoot}${sep}`) || !statSync(realFallback).isFile()) {
-              return new Response('Forbidden', { status: 403 });
-            }
-            isFallbackFile = true;
-          } catch (err) {
-            const classified = classifyStaticPathError(err);
-            if (classified === 400) return new Response('Bad Request', { status: 400 });
-            if (classified === 403) return new Response('Forbidden', { status: 403 });
-            if (classified !== 'enoent') return new Response('Not Found', { status: 404 });
-          }
-          if (realFallback && isFallbackFile) {
-            const fallbackFile = Bun.file(realFallback);
-            return new Response(req.method === 'HEAD' ? null : fallbackFile, {
-              headers: {
-                ...(fallbackFile.type ? { 'content-type': fallbackFile.type } : {}),
-                'content-length': String(fallbackFile.size),
-                ...securityHeaders(),
-                'cache-control': 'no-cache',
-              },
-            });
-          }
-        }
-      }
-      return new Response('Not Found', { status: 404 });
-  };
-  localHttpDispatchRef = async (req: Request): Promise<Response> => {
-    const out = await handleHttpRequest(req, {
-      boundPort: serverCleanupRef?.port ?? requestedPort,
-      remoteAddress: '127.0.0.1',
-    });
-    return out ?? new Response('Bad Request', { status: 400 });
-  };
-
-  const server = Bun.serve<WsData>({
-    hostname: host,
-    port: requestedPort,
-    maxRequestBodySize: MAX_RPC_BODY_BYTES,
-    fetch(req, srv) {
-      return handleHttpRequest(req, {
-        boundPort: srv.port ?? requestedPort,
-        remoteAddress: srv.requestIP(req)?.address ?? '',
-        upgradeWs: (r, opts) => srv.upgrade(r, {
-          data: opts.data,
-          ...(opts.headers ? { headers: opts.headers } : {}),
-        }),
-      });
-    },
-    websocket: {
-      maxPayloadLength: 32 * 1024 * 1024,
-      open(ws) {
-        if (daemonStopped) {
-          try { ws.close(1001, 'Daemon shutting down'); } catch { /* already closed */ }
-          return;
-        }
-        const principal = ws.data.principal;
-        if (!principal) {
-          try { ws.close(4001, 'Unauthorized'); } catch { /* already closed */ }
-          return;
-        }
-        const closeSocket = (code: number, reason: string): void => {
-          try { ws.close(code, reason); } catch { /* already closed */ }
-        };
-        const detachAndClose = (code: number, reason: string): void => {
-          const handlers = ws.data.handlers;
-          ws.data.handlers = undefined;
-          handlers?.onClose();
-          if (ws.data.deviceWsEntry) {
-            activeDeviceWsEntries.delete(ws.data.deviceWsEntry);
-            ws.data.deviceWsEntry = undefined;
-          }
-          if (ws.data.relayCodeEntry) {
-            activeRelayCodeWsEntries.delete(ws.data.relayCodeEntry);
-            ws.data.relayCodeEntry = undefined;
-          }
-          if (ws.data.cookieId && ws.data.cookieCloser) {
-            const set = activeCookieWsClosers.get(ws.data.cookieId);
-            if (set) {
-              set.delete(ws.data.cookieCloser);
-              if (set.size === 0) activeCookieWsClosers.delete(ws.data.cookieId);
-            }
-            ws.data.cookieCloser = undefined;
-          }
-          if (ws.data.outbox) {
-            const existingOutbox = ws.data.outbox;
-            ws.data.outbox = undefined;
-            activeWsOutboxes.delete(existingOutbox);
-            existingOutbox.close();
-          }
-          closeSocket(code, reason);
-        };
-        ws.data.closeSocket = detachAndClose;
-        if (!isCookieSessionAlive(ws.data.cookieId)) {
-          detachAndClose(4001, 'Session expired or logged out');
-          return;
-        }
-        if (ws.data.presentedRelayCode) {
-          if (!remoteAccessService) {
-            detachAndClose(4001, 'Relay code revoked');
-            return;
-          }
-          remoteAccessService.revokeExpiredPairingRelayCodes();
-          if (!remoteAccessService.relayCodes.isCodeActive(ws.data.presentedRelayCode)) {
-            detachAndClose(4001, 'Relay code revoked');
-            return;
-          }
-          const relayCodeEntry = {
-            relayCode: ws.data.presentedRelayCode,
-            close: () => detachAndClose(4001, 'Relay code revoked'),
-          };
-          ws.data.relayCodeEntry = relayCodeEntry;
-          activeRelayCodeWsEntries.add(relayCodeEntry);
-        }
-        const outbox = new WebSocketOutbox({
-          send: (chunk) => ws.send(chunk),
-          close: (code, reason) => {
-            detachAndClose(code ?? 1008, reason ?? 'WebSocket outbox closed');
-          },
-          getBufferedAmount: () => {
-            const candidate = (ws as unknown as { getBufferedAmount?: () => number }).getBufferedAmount;
-            return typeof candidate === 'function' ? candidate.call(ws) : 0;
-          },
-          get readyState() {
-            return ws.readyState;
-          },
-        }, undefined, (count) => {
-          wsEventsDropped += count;
-        });
-        ws.data.outbox = outbox;
-        activeWsOutboxes.add(outbox);
-        if (ws.data.cookieId) {
-          let set = activeCookieWsClosers.get(ws.data.cookieId);
-          if (!set) {
-            set = new Set<() => void>();
-            activeCookieWsClosers.set(ws.data.cookieId, set);
-          }
-          const cookieCloser = (): void => detachAndClose(4001, 'Session logged out');
-          ws.data.cookieCloser = cookieCloser;
-          set.add(cookieCloser);
-        }
-        const peerWs = isPeerPrincipal(principal);
-        if (principal.kind === 'device') {
-          const deviceWsEntry = {
-            deviceId: principal.deviceId,
-            authKind: (peerWs ? 'peer' : 'device') as DeviceAuthKind,
-            close: () => detachAndClose(4003, 'Device revoked'),
-          };
-          ws.data.deviceWsEntry = deviceWsEntry;
-          activeDeviceWsEntries.add(deviceWsEntry);
-        }
-        const checkWsSessionAndRelayAlive = (): { readonly code: string; readonly message: string; readonly status: number } | null => {
-          if (daemonStopped || sink.isClosed()) {
-            detachAndClose(1001, 'Daemon shutting down');
-            return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
-          }
-          if (!isCookieSessionAlive(ws.data.cookieId)) {
-            detachAndClose(4001, 'Session expired or logged out');
-            return { code: 'UNAUTHORIZED', message: 'Session expired or logged out', status: 401 };
-          }
-          if (ws.data.presentedRelayCode) {
-            if (!remoteAccessService) {
-              detachAndClose(4001, 'Relay code revoked');
-              return { code: 'RELAY_CODE_REVOKED', message: 'Presented relay code is missing, unknown, or revoked.', status: 401 };
-            }
-            remoteAccessService.revokeExpiredPairingRelayCodes();
-            if (!remoteAccessService.relayCodes.isCodeActive(ws.data.presentedRelayCode)) {
-              detachAndClose(4001, 'Relay code revoked');
-              return { code: 'RELAY_CODE_REVOKED', message: 'Presented relay code is missing, unknown, or revoked.', status: 401 };
-            }
-          }
-          const liveNow = ws.data.rawToken ? resolveTokenPrincipal(ws.data.rawToken) : ws.data.principal;
-          if (!liveNow) {
-            detachAndClose(4001, 'Unauthorized');
-            return { code: 'UNAUTHORIZED', message: 'Unauthorized', status: 401 };
-          }
-          ws.data.principal = liveNow;
-          return null;
-        };
-        ws.data.handlers = hub.attach({
-          send: (frame) => {
-            if (!isCookieSessionAlive(ws.data.cookieId)) {
-              detachAndClose(4001, 'Session expired or logged out');
-              return;
-            }
-            if (ws.data.presentedRelayCode && !isPresentedRelayCodeActive(ws.data.presentedRelayCode)) {
-              detachAndClose(4001, 'Relay code revoked');
-              return;
-            }
-            if (isPeerPrincipal(ws.data.principal)) {
-              if (frame.kind === 'event' && PEER_DENIED_EVENT_DOMAINS.has(getEventDomain(frame.envelope.event))) {
-                return;
-              }
-              if (frame.kind === 'snapshot') {
-                outbox.send(JSON.stringify({
-                  ...frame,
-                  snapshot: sanitizeSnapshotForPrincipal(frame.snapshot, ws.data.principal),
-                }));
-                return;
-              }
-            }
-            outbox.send(JSON.stringify(frame));
-          },
-          ...(!peerWs
-            ? {
-                sendRaw: (serialized: string) => {
-                  if (!isCookieSessionAlive(ws.data.cookieId)) {
-                    detachAndClose(4001, 'Session expired or logged out');
-                    return;
-                  }
-                  if (ws.data.presentedRelayCode && !isPresentedRelayCodeActive(ws.data.presentedRelayCode)) {
-                    detachAndClose(4001, 'Relay code revoked');
-                    return;
-                  }
-                  outbox.send(serialized);
-                },
-              }
-            : {}),
-          close: () => {
-            detachAndClose(4003, 'Device revoked');
-          },
-          ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
-          authorize: (method, riskClass) => {
-            const live = ws.data.principal;
-            if (!live) return 'Unauthorized';
-            return authorizeDaemonRpc(live, method, riskClass);
-          },
-          authorizeSubscribe: (domains) => {
-            const live = ws.data.principal;
-            if (!live) return 'Unauthorized';
-            if (isPeerPrincipal(live) && domains?.some((d) => PEER_DENIED_EVENT_DOMAINS.has(d))) {
-              return 'Peer links cannot subscribe to restricted event domains';
-            }
-            return null;
-          },
-          beforeRpc: async (frame, rawAssembled) => {
-            const preCheckFailure = checkWsSessionAndRelayAlive();
-            if (preCheckFailure) {
-              return preCheckFailure;
-            }
-            if (ws.data.isRelayed !== true) {
-              return null;
-            }
-            let stepUpRequired = false;
-            try {
-              if (daemonStopped || sink.isClosed()) {
-                detachAndClose(1001, 'Daemon shutting down');
-                return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
-              }
-              stepUpRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
-            } catch {
-              if (daemonStopped || sink.isClosed()) {
-                detachAndClose(1001, 'Daemon shutting down');
-                return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
-              }
-              stepUpRequired = true;
-            }
-            if (!stepUpRequired) {
-              return null;
-            }
-            const live = ws.data.principal;
-            if (!live) {
-              return { code: 'UNAUTHORIZED', message: 'Unauthorized', status: 401 };
-            }
-            const methodName = frame.method;
-            if (methodName === 'stepup.challenge.mint') {
-              return null;
-            }
-            const meta = registry.listMethods().find((m) => m.method === methodName);
-            const riskClass = meta?.riskClass as RiskClass | undefined;
-            if (!meta || !riskClass || !callNeedsStepUp({ riskClass }, 'WS')) {
-              return null;
-            }
-            const authzDenied = authorizeDaemonRpc(live, methodName, riskClass);
-            if (authzDenied) {
-              return { code: 'FORBIDDEN', message: authzDenied, status: 403 };
-            }
-            if (!remoteAccessService) {
-              const guidance = describeStepUpRefusal('no-credentials-registered');
-              return {
-                code: 'STEP_UP_REQUIRED',
-                refusalCode: 'no-credentials-registered',
-                nextAction: guidance.nextAction,
-                next: guidance.next,
-                message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
-                status: 428,
-              };
-            }
-            const paramsObj = frame.params && typeof frame.params === 'object' && !Array.isArray(frame.params)
-              ? (frame.params as Record<string, unknown>)
-              : undefined;
-            const assertionHeader = frame.stepUpAssertion
-              ?? (typeof rawAssembled['stepUpAssertion'] === 'string'
-                ? rawAssembled['stepUpAssertion']
-                : (typeof paramsObj?.['_stepUpAssertion'] === 'string' ? paramsObj['_stepUpAssertion'] : undefined));
-            const wsBoundPort = ws.data.boundPort ?? serverCleanupRef?.port ?? requestedPort;
-            const { expectedOrigins, expectedRpId } = resolveStepUpWebAuthnExpectations(wsBoundPort, ws.data.allowedOrigin);
-            const paramSessionId = typeof paramsObj?.['sessionId'] === 'string' && paramsObj['sessionId'].trim()
-              ? paramsObj['sessionId'].trim()
-              : undefined;
-            const principalId = live.kind === 'owner' ? 'owner' : live.deviceId;
-            const activeRid = relayReachabilityController?.rendezvousId ?? undefined;
-            let decision: Awaited<ReturnType<RemoteAccessService['stepUp']['evaluateStepUp']>>;
-            try {
-              decision = await remoteAccessService.stepUp.evaluateStepUp({
-                viaRelay: true,
-                methodFacts: { riskClass },
-                requireStepUp: true,
-                binding: {
-                  method: 'WS',
-                  path: methodName,
-                  principalId,
-                  ...(paramSessionId ? { sessionId: paramSessionId } : {}),
-                  ...(activeRid ? { rendezvousId: activeRid } : {}),
-                },
-                expectedOrigin: [...expectedOrigins],
-                expectedRpId,
-                assertionHeader,
-                requireUserVerification: true,
-              });
-            } catch {
-              if (daemonStopped || sink.isClosed()) {
-                detachAndClose(1001, 'Daemon shutting down');
-                return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
-              }
-              return { code: 'STEP_UP_REQUIRED', message: 'Step-up verification failed.', status: 428 };
-            }
-            const postCheckFailure = checkWsSessionAndRelayAlive();
-            if (postCheckFailure) {
-              return postCheckFailure;
-            }
-            if (!decision.allowed) {
-              return {
-                code: 'STEP_UP_REQUIRED',
-                message: decision.reason,
-                status: 428,
-                ...(decision.refusalCode ? { refusalCode: decision.refusalCode } : {}),
-                ...(decision.nextAction ? { nextAction: decision.nextAction } : {}),
-                ...(decision.next ? { next: decision.next } : {}),
-              };
-            }
-            let stillRequired = false;
-            try {
-              if (daemonStopped || sink.isClosed()) {
-                detachAndClose(1001, 'Daemon shutting down');
-                return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
-              }
-              stillRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
-            } catch {
-              if (daemonStopped || sink.isClosed()) {
-                detachAndClose(1001, 'Daemon shutting down');
-                return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
-              }
-              stillRequired = true;
-            }
-            if (!remoteAccessService && stillRequired) {
-              return {
-                code: 'STEP_UP_REQUIRED',
-                refusalCode: 'no-credentials-registered',
-                ...describeStepUpRefusal('no-credentials-registered'),
-                message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
-                status: 428,
-              };
-            }
-            const postRid = relayReachabilityController?.rendezvousId ?? undefined;
-            if (postRid !== activeRid) {
-              return {
-                code: 'STEP_UP_REQUIRED',
-                refusalCode: 'binding-mismatch',
-                ...describeStepUpRefusal('binding-mismatch'),
-                message: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
-                status: 428,
-              };
-            }
-            return null;
-          },
-          runRpc: (fn) => {
-            const livePrincipal = ws.data.principal;
-            if (!livePrincipal) {
-              return fn();
-            }
-            const liveTransport: RequestTransportKind = livePrincipal.kind === 'device'
-              ? 'paired-channel'
-              : ws.data.isRelayed === true
-                ? (ws.data.transport === 'paired-channel' ? 'paired-channel' : 'remote-unpaired')
-                : (ws.data.transport ?? 'remote-unpaired');
-            return requestPrincipalStorage.run(livePrincipal, () =>
-              requestTransportStorage.run(liveTransport, () =>
-                requestRelayedStorage.run(ws.data.isRelayed === true, () =>
-                  requestOriginStorage.run(ws.data.allowedOrigin ?? null, fn),
-                ),
-              ),
-            );
-          },
-        });
       },
-      message(ws, message) {
-        const closeNow = (code: number, reason: string): void => {
-          if (ws.data.closeSocket) {
-            ws.data.closeSocket(code, reason);
+      onChannelsReady: (mgr) => { live.channelManager = mgr; },
+      onWatchersReady: (reg) => { live.watchersRegistry = reg; },
+      onHooksReady: (eng) => { live.hooksEngine = eng; },
+      onMemoryReady: (h) => {
+        live.memoryHandle = h;
+        if (h && !persistentTurnInjectionHistory) {
+          persistentTurnInjectionHistory = new TurnInjectionHistory(sink.db);
+        }
+      },
+      onKnowledgeReady: (st) => {
+        live.knowledgeStore = st;
+        if (st && !persistentTurnInjectionHistory) {
+          persistentTurnInjectionHistory = new TurnInjectionHistory(sink.db);
+        }
+      },
+      isIdle: isDaemonIdle,
+      onObserveReady: (svc) => { live.observeService = svc; },
+      onRemoteAccessReady: (svc) => {
+        live.remoteAccessService = svc;
+        if (live.relayReachabilityController) {
+          try { live.relayReachabilityController.dispose(); } catch { /* ignore */ }
+          setRelayReachabilityController(null);
+        }
+        if (!svc) {
+          auth.revokeBrowserSessions(undefined, 'device');
+          auth.disconnectWsDevice(undefined, 'device');
+          auth.disconnectSseDevice(undefined, 'device');
+          auth.severRevokedRelayPipes('module-disabled');
+        } else {
+          setRelayReachabilityController(createRelayReachabilityForService(svc));
+          applyClusterStateToLocal();
+          syncClusterDevices();
+          if (serverCleanupRef) {
+            void reconcileRelayReachability();
+          }
+        }
+      },
+      defaultRelayUrl: () => {
+        const configured = readConfiguredRelayUrl();
+        return configured || undefined;
+      },
+      isRelayedCaller: () => requestRelayedStorage.getStore() === true,
+      getRelayReachabilitySnapshot: () => live.relayReachabilityController?.snapshot() ?? null,
+      onRelayCodeRevoked: () => {
+        auth.severRevokedRelayPipes('relay-code-revoked');
+      },
+      onRelayIdentityRotated: () => {
+        if (live.relayReachabilityController) {
+          live.relayReachabilityController.stop();
+          void reconcileRelayReachability();
+        }
+      },
+      resolveWebAuthnPolicy: () => {
+        const boundPort = getBoundPort();
+        const validatedOrigin = requestOriginStorage.getStore() ?? null;
+        const exp = auth.resolveStepUpWebAuthnExpectations(boundPort, validatedOrigin);
+        return { rpId: exp.expectedRpId, expectedOrigins: exp.expectedOrigins };
+      },
+      isStepUpRequired: () => sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true,
+      onClusterReady: (svc) => {
+        try { unsubClusterTransportBridge?.(); } catch { /* ignore */ }
+        unsubClusterTransportBridge = null;
+        live.clusterService = svc;
+        if (svc) {
+          attachClusterTransportBridge(svc);
+          applyClusterStateToLocal();
+          // NEVER push local neverRun rules on boot (`onClusterReady`): node may not be synced yet,
+          // and pushing stale/empty local rules would overwrite cluster owner rules after sync completes.
+          syncClusterDevices();
+        }
+        if (live.powerManager) {
+          if (svc) {
+            const activeJobs = svc.coordinator.listNodes().filter((n) => n.online).length;
+            void live.powerManager.setWorkSignal({
+              signal: 'activeClusterWork',
+              action: 'set',
+              count: activeClusterPowerIds.size + (activeJobs > 1 ? 1 : 0),
+            }).catch(() => {});
           } else {
-            try { ws.close(code, reason); } catch { /* already closed */ }
+            activeClusterPowerIds.clear();
+            void live.powerManager.setWorkSignal({
+              signal: 'activeClusterWork',
+              action: 'set',
+              count: 0,
+            }).catch(() => {});
           }
+        }
+      },
+      getClusterRoutes: () => {
+        const boundPort = getBoundPort();
+        const connectableHost = host === '0.0.0.0'
+          ? '127.0.0.1'
+          : host === '::' || host === '[::]'
+            ? '[::1]'
+            : host.includes(':') && !host.startsWith('[')
+              ? `[${host}]`
+              : host;
+        const localUrl = `http://${connectableHost}:${boundPort}`;
+        const localWsUrl = `ws://${connectableHost}:${boundPort}/ws`;
+        const clusterStatus = live.clusterService?.group.getStatus() ?? null;
+        const powerStatus = live.powerManager ? live.powerManager.status() : null;
+        const routes: Array<{
+          readonly id: string;
+          readonly label: string;
+          readonly url: string;
+          readonly wsUrl?: string | undefined;
+          readonly kind: 'local' | 'cluster-node' | 'peer-link';
+          readonly online: boolean;
+          readonly draining: boolean;
+          readonly capabilities: readonly string[];
+        }> = [{
+          id: live.clusterService?.group.nodeId ?? 'local',
+          label: 'Local Daemon',
+          url: localUrl,
+          wsUrl: localWsUrl,
+          kind: 'local',
+          online: true,
+          draining: false,
+          capabilities: ['daemon', 'rpc', 'ws'],
+        }];
+        const seenUrls = new Set<string>([localUrl]);
+        if (live.clusterService) {
+          for (const node of live.clusterService.coordinator.listNodes()) {
+            if (seenUrls.has(node.endpoint)) continue;
+            seenUrls.add(node.endpoint);
+            routes.push({
+              id: node.id,
+              label: node.label,
+              url: node.endpoint,
+              kind: 'cluster-node',
+              online: node.online,
+              draining: node.draining,
+              capabilities: node.capabilities,
+            });
+          }
+        }
+        if (live.peerLinksStore) {
+          for (const link of live.peerLinksStore.listLinks(500, { includeRevoked: false })) {
+            if (!link.enabled || link.revokedAt !== undefined) continue;
+            if (seenUrls.has(link.url)) continue;
+            seenUrls.add(link.url);
+            routes.push({
+              id: link.id,
+              label: link.label,
+              url: link.url,
+              kind: 'peer-link',
+              online: true,
+              draining: false,
+              capabilities: ['peer-link'],
+            });
+          }
+        }
+        return {
+          nodeId: live.clusterService?.group.nodeId ?? 'local',
+          routes,
+          members: live.clusterService?.group.listMembers() ?? [],
+          elections: clusterStatus?.elections ?? [],
+          roles: clusterStatus?.roles ?? null,
+          power: powerStatus,
         };
-        if (daemonStopped) {
-          closeNow(1001, 'Daemon shutting down');
-          return;
-        }
-        // Re-validate cookie session & live token principal on EVERY incoming WS message so
-        // logout, device revocation, expiry, and live permissions.mode peer-ceiling tightening take effect immediately!
-        if (!isCookieSessionAlive(ws.data.cookieId)) {
-          closeNow(4001, 'Session expired or logged out');
-          return;
-        }
-        if (ws.data.presentedRelayCode) {
-          if (!remoteAccessService) {
-            closeNow(4001, 'Relay code revoked');
-            return;
-          }
-          remoteAccessService.revokeExpiredPairingRelayCodes();
-          if (!remoteAccessService.relayCodes.isCodeActive(ws.data.presentedRelayCode)) {
-            closeNow(4001, 'Relay code revoked');
-            return;
-          }
-        }
-        const livePrincipal = ws.data.rawToken ? resolveTokenPrincipal(ws.data.rawToken) : ws.data.principal;
-        if (!livePrincipal) {
-          closeNow(4001, 'Unauthorized');
-          return;
-        }
-        ws.data.principal = livePrincipal;
-        const transport: RequestTransportKind = livePrincipal.kind === 'device'
-          ? 'paired-channel'
-          : ws.data.isRelayed === true
-            ? (ws.data.transport === 'paired-channel' ? 'paired-channel' : 'remote-unpaired')
-            : (ws.data.transport ?? 'remote-unpaired');
-        const raw = typeof message === 'string' ? message : Buffer.from(message).toString('utf8');
-        void requestPrincipalStorage.run(livePrincipal, () =>
-          requestTransportStorage.run(transport, () =>
-            requestRelayedStorage.run(ws.data.isRelayed === true, () =>
-              requestOriginStorage.run(ws.data.allowedOrigin ?? null, () =>
-                ws.data.handlers?.onMessage(raw) ?? Promise.resolve(),
-              ),
-            ),
-          ),
-        );
       },
-      drain(ws) {
-        ws.data.outbox?.notifyDrain();
-      },
-      close(ws) {
-        ws.data.handlers?.onClose();
-        ws.data.handlers = undefined;
-        if (ws.data.deviceWsEntry) {
-          activeDeviceWsEntries.delete(ws.data.deviceWsEntry);
-          ws.data.deviceWsEntry = undefined;
-        }
-        if (ws.data.relayCodeEntry) {
-          activeRelayCodeWsEntries.delete(ws.data.relayCodeEntry);
-          ws.data.relayCodeEntry = undefined;
-        }
-        if (ws.data.cookieId) {
-          const set = activeCookieWsClosers.get(ws.data.cookieId);
-          if (set) {
-            if (ws.data.cookieCloser) {
-              set.delete(ws.data.cookieCloser);
-              ws.data.cookieCloser = undefined;
-            }
-            if (set.size === 0) activeCookieWsClosers.delete(ws.data.cookieId);
-          }
-        }
-        if (ws.data.outbox) {
-          activeWsOutboxes.delete(ws.data.outbox);
-          ws.data.outbox.close();
-          ws.data.outbox = undefined;
+      onPeerLinksReady: (st) => {
+        live.peerLinksStore = st;
+        if (!st) {
+          auth.revokeBrowserSessions(undefined, 'peer');
+          auth.disconnectWsDevice(undefined, 'peer');
+          auth.disconnectSseDevice(undefined, 'peer');
         }
       },
-    },
-  });
-  serverCleanupRef = server;
-
-  if (remoteAccessService && sink.getSetting<boolean>('remote.relayEnabled', false) === true) {
-    await reconcileRelayReachability();
-  }
-
-  if (dbPath !== ':memory:') {
-    bootRollback.markBootHealthy();
-    if (nativeDriver && process.env['GOODVIBES_TEST_ISOLATED'] !== '1') {
-      void nativeDriver.modelCatalog.refresh({ force: false }).catch(() => {});
-    }
-  }
-  autoUpdater.start();
-
-  const actualPort = server.port ?? requestedPort;
-  const connectableHost = host === '0.0.0.0'
-    ? '127.0.0.1'
-    : host === '::' || host === '[::]'
-      ? '[::1]'
-      : host.includes(':') && !host.startsWith('[')
-        ? `[${host}]`
-        : host;
-  const httpUrl = `http://${connectableHost}:${actualPort}`;
-  const wsUrl = `ws://${connectableHost}:${actualPort}/ws`;
-  const discoveryPath = join(dataDir, 'daemon.json');
-
-  if (options.writeDiscoveryFile !== false) {
-    writeFileAtomic(
-      discoveryPath,
-      JSON.stringify({ pid: process.pid, host, port: actualPort, url: httpUrl, wsUrl, token, startedAt: Date.now() }, null, 2),
-      { mode: 0o600, ensurePrivateParent: true },
-    );
-  }
-
-  let stopPromise: Promise<void> | null = null;
-  const stopDaemon = (): Promise<void> => {
-    if (stopPromise) return stopPromise;
-    daemonStopped = true;
-    daemonShutdownAbort.abort();
-    stopPromise = (async () => {
-      try {
-        relayReachabilityController?.dispose();
-        setRelayReachabilityController(null);
-      } catch { /* ignore */ }
-      try { settingSubscribers.clear(); } catch { /* ignore */ }
-      try {
-        clearInterval(browserSessionSweepTimer);
-        browserSessionSweepCleanupRef = null;
-      } catch { /* ignore */ }
-      try { browserSessions.clear(); } catch { /* ignore */ }
-      try { wsTickets.clear(); } catch { /* ignore */ }
-      try { activeCookieWsClosers.clear(); } catch { /* ignore */ }
-      try { activeDeviceWsEntries.clear(); } catch { /* ignore */ }
-      try { activeRelayCodeWsEntries.clear(); } catch { /* ignore */ }
-      try { autoUpdater.stop(); } catch { /* ignore */ }
-      try { unsubRuntimeEvents(); } catch { /* ignore */ }
-      for (const sse of [...activeSseClients]) {
-        try { sse.close(); } catch { /* ignore */ }
-      }
-      activeSseClients.clear();
-      for (const outbox of [...activeWsOutboxes]) {
-        try { outbox.close(); } catch { /* ignore */ }
-      }
-      activeWsOutboxes.clear();
-      try { engine.dispose(); } catch { /* ignore */ }
-      for (const ds of [...activeDriverSessions.values()]) {
-        try { await ds.session.stop(); } catch { /* ignore */ }
-      }
-      activeDriverSessions.clear();
-      for (const fid of [...activeSubscriptionFlows.keys()]) {
-        try { cleanupSubscriptionFlow(fid); } catch { /* ignore */ }
-      }
-      activeSubscriptionFlows.clear();
-      try { nativeDriver?.dispose(); } catch { /* ignore */ }
-      try { claudeDriver?.dispose(); } catch { /* ignore */ }
-      for (const d of drivers.list()) {
-        if (d === nativeDriver || d === claudeDriver) continue;
-        try { d.dispose?.(); } catch { /* ignore */ }
-      }
-      for (const entry of [...mcpClients.values()]) {
-        try { await entry.client.stop(); } catch { /* ignore */ }
-      }
-      mcpClients.clear();
-      for (const sched of [...codeIndexSchedulers.values()]) {
-        try { sched.dispose(); } catch { /* ignore */ }
-      }
-      codeIndexSchedulers.clear();
-      for (const codeIdx of [...codeIndexStores.values()]) {
-        try { codeIdx.close(); } catch { /* ignore */ }
-      }
-      codeIndexStores.clear();
-      try { universalHttpMcp.close(); } catch { /* ignore */ }
-      try { stopAllBackgroundProcesses(); } catch { /* ignore */ }
-      try { hub.dispose(); } catch { /* ignore */ }
-      try { await registry.disposeAll(); } catch { /* ignore */ }
-      try { server.stop(true); } catch { /* ignore */ }
-      try { decisionLog[Symbol.dispose](); } catch { /* ignore */ }
-      decisionLogCleanupRef = null;
-      try { sink.close(); } catch { /* ignore */ }
-      try { homeLock?.release(); } catch { /* ignore */ }
-      if (options.writeDiscoveryFile !== false && existsSync(discoveryPath)) {
+      onDevicePaired: () => {
+        syncClusterDevices();
+      },
+      onDeviceRevoked: (deviceId, authKind) => {
+        auth.revokeBrowserSessions(deviceId, authKind);
+        auth.disconnectWsDevice(deviceId, authKind);
+        auth.disconnectSseDevice(deviceId, authKind);
+        if (authKind !== 'peer') {
+          auth.severRevokedRelayPipes('device-revoked');
+          syncClusterDevices();
+        }
+      },
+      getCallerPrincipal: () => {
+        const p = requestPrincipalStorage.getStore();
+        if (!p) return undefined;
+        const authSource = p.authSource === 'continuation' ? ('continuation' as const) : ('token' as const);
+        if (p.kind === 'owner') {
+          return {
+            kind: 'owner',
+            authSource,
+            ...(p.credentialExpiresAt !== undefined ? { credentialExpiresAt: p.credentialExpiresAt } : {}),
+          };
+        }
+        return {
+          kind: 'device',
+          deviceId: p.deviceId,
+          scopes: p.scopes,
+          authSource,
+          ...(p.credentialExpiresAt !== undefined ? { credentialExpiresAt: p.credentialExpiresAt } : {}),
+        };
+      },
+      onTriggersReady: (eng) => {
+        activeTriggerSlotSessions.clear();
+        activeTriggerSlotReleases.clear();
+        live.triggersEngine = eng;
+      },
+      onCiWatchReady: (svc) => { live.ciWatchService = svc; },
+      decisionLog: () => decisionLog,
+      onOwnerProfileReady: (st) => { live.ownerProfileStore = st; },
+      readSetting: (key) => sink.getSetting<unknown>(key, undefined),
+      writeSetting: (key, value) => { sink.setSetting(key, value); },
+      subscribeSetting,
+      onPowerReady: (mgr) => {
+        live.powerManager = mgr;
+        if (mgr) {
+          for (const [turnId, reason] of activeTurnPowerReasons) {
+            void mgr.setWorkSignal({
+              signal: 'activeTurns',
+              action: 'increment',
+              id: turnId,
+              reason,
+            }).catch(() => {});
+          }
+          for (const [remoteId, reason] of activeRemotePowerIds) {
+            void mgr.setWorkSignal({
+              signal: 'activeRemoteSessions',
+              action: 'increment',
+              id: remoteId,
+              reason,
+            }).catch(() => {});
+          }
+          for (const [clusterId, reason] of activeClusterPowerIds) {
+            void mgr.setWorkSignal({
+              signal: 'activeClusterWork',
+              action: 'increment',
+              id: clusterId,
+              reason,
+            }).catch(() => {});
+          }
+          for (const [schedId, reason] of activeSchedulePowerIds) {
+            void mgr.setWorkSignal({
+              signal: 'activeSchedules',
+              action: 'increment',
+              id: schedId,
+              reason,
+            }).catch(() => {});
+          }
+        }
+      },
+      onPowerBeforeSleep: () => {
+        if (live.daemonStopped || sink.isClosed()) return;
         try {
-          const parsed = JSON.parse(readFileSync(discoveryPath, 'utf8')) as { pid?: number };
-          if (parsed.pid === process.pid) {
-            rmSync(discoveryPath, { force: true });
+          sink.flushStreamingDeltas();
+        } catch {
+          // best-effort delta flush before OS sleep
+        }
+        try {
+          if (dbPath !== ':memory:') {
+            sink.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
           }
-        } catch { /* ignore */ }
+        } catch {
+          // best-effort SQLite WAL checkpoint before OS sleep
+        }
+      },
+      onPowerWake: (ev) => {
+        if (live.daemonStopped || sink.isClosed()) return;
+        if (live.clusterService) {
+          try {
+            live.clusterService.group.onWakeFromSuspend(ev.jumpMs ?? 0);
+          } catch {
+            // ignore cluster wake notification error
+          }
+        }
+        if (live.relayReachabilityController) {
+          void live.relayReachabilityController.onPowerWake().catch(() => {});
+        }
+      },
+      ...(options.powerManagerOptions ? { powerManagerOptions: options.powerManagerOptions } : {}),
+      onCiFailure: handleCiFailure,
+      onPromptTrigger: async (outcome, dispatchCtx) => {
+        if (live.daemonStopped || sink.isClosed() || dispatchCtx.isDisposed()) return;
+        let project: ProjectRecord | undefined;
+        try {
+          project = resolveTargetProject(undefined, `dispatch prompt trigger "${outcome.rule.name}"`);
+        } catch {
+          return;
+        }
+        try {
+          await runPreSessionHooks({
+            projectId: project.id,
+            title: `Trigger: ${outcome.rule.name}`,
+            cwd: project.path,
+            source: 'prompt-trigger',
+          });
+        } catch {
+          return;
+        }
+        if (live.daemonStopped || sink.isClosed() || dispatchCtx.isDisposed()) return;
+        // `mod-triggers` ALREADY holds one acquired run slot (`dispatchCtx.slotAcquired === true`);
+        // transfer ownership to the session lifecycle rather than acquiring a second slot!
+        if (!dispatchCtx.transferSlotOwnership()) return;
+        let sess: SessionRecord;
+        try {
+          sess = engine.createSession({ projectId: project.id, title: `Trigger: ${outcome.rule.name}` });
+        } catch {
+          dispatchCtx.releaseSlot();
+          return;
+        }
+        registerTransferredTriggerSlot(sess.id, dispatchCtx.releaseSlot);
+        markTriggerOrigin(sess.id);
+        try {
+          engine.sendMessage(sess.id, outcome.rule.actionPrompt, { explicitOwnerTurn: false });
+        } catch {
+          releaseTriggerSlotForSession(sess.id);
+        }
+      },
+      onConsolidationReceipt: (receipt, formatted) => {
+        if (live.daemonStopped || sink.isClosed()) return;
+        if (live.remoteAccessService) {
+          void live.remoteAccessService.dispatchPushToAll({
+            title: 'Memory consolidation completed',
+            body: (formatted || `Merged ${receipt.merged}, archived ${receipt.archived}, proposed ${receipt.proposalsCreated}`).slice(0, 180),
+          }).catch(() => {});
+        }
+      },
+      onEmailTriageNotice: (notice) => {
+        if (live.daemonStopped || sink.isClosed()) return;
+        if (!isSurfaceLeader('email')) return;
+        if (live.remoteAccessService) {
+          void live.remoteAccessService.dispatchPushToAll({
+            title: `Expected email arrived: ${notice.subject.slice(0, 100)}`,
+            body: `From ${notice.fromAddr} (${notice.matchedExpectationIds.length} expectation${notice.matchedExpectationIds.length === 1 ? '' : 's'} matched)`.slice(0, 180),
+            data: {
+              kind: 'email-triage',
+              emailId: notice.emailId,
+              accountId: notice.accountId,
+            },
+          }).catch(() => {});
+        }
+      },
+      onOccasionDue: (due) => {
+        if (live.daemonStopped || sink.isClosed() || due.length === 0) return;
+        if (live.remoteAccessService) {
+          const first = due[0]!;
+          const title = due.length === 1
+            ? `Upcoming occasion: ${first.title}`
+            : `${due.length} upcoming occasions (${first.title} + ${due.length - 1} more)`;
+          const body = due
+            .slice(0, 3)
+            .map((o) => `${o.title} (${o.month}/${o.day}, ${o.daysUntil === 0 ? 'today' : `in ${o.daysUntil}d`}, ${o.cadenceStage})`)
+            .join('; ')
+            .slice(0, 180);
+          void live.remoteAccessService.dispatchPushToAll({
+            title: title.slice(0, 120),
+            body,
+            data: {
+              kind: 'occasion-due',
+              occasionIds: due.map((o) => o.id),
+            },
+          }).catch(() => {});
+        }
+      },
+      resolveEntryTransport: () => {
+        const currentTransport = requestTransportStorage.getStore();
+        if (currentTransport) {
+          if (requestRelayedStorage.getStore() === true && (currentTransport === 'local-cli' || currentTransport === 'local-webui')) {
+            return 'remote-unpaired';
+          }
+          return currentTransport;
+        }
+        const principal = requestPrincipalStorage.getStore();
+        if (principal?.kind === 'device') return 'paired-channel';
+        return 'remote-unpaired';
+      },
+      isHomeAssistantDevicePaired: (deviceId) => {
+        const principal = requestPrincipalStorage.getStore();
+        if (!principal || !live.remoteAccessService) return false;
+        if (!live.remoteAccessService.isDeviceActive(deviceId)) return false;
+        if (principal.kind === 'owner') return true;
+        return principal.kind === 'device' && principal.deviceId === deviceId;
+      },
+      onHomeAssistantTurn: async (req) => {
+        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+          throw new Error('Daemon shutting down');
+        }
+        const project = resolveTargetProject(undefined, 'handle Home Assistant turn');
+        const screened = await screenUntrustedContent(`homeassistant:${req.deviceId ?? 'assist'}`, req.text);
+        await runPreSessionHooks({
+          projectId: project.id,
+          title: `Home Assistant: ${req.conversationId ?? 'assist'}`,
+          cwd: project.path,
+          source: 'homeassistant',
+        });
+        const sess = engine.createSession({ projectId: project.id, title: `Home Assistant: ${req.conversationId ?? 'assist'}` });
+        markTriggerOrigin(sess.id);
+        turnPipeline.narrowSessionCeiling(sess.id, undefined, {
+          permissionMode: 'plan',
+          turnInputParty: { party: 'other', who: `homeassistant:${req.deviceId ?? 'assist'}` },
+        });
+        exposure.record(sess.id, 'channel', 'homeassistant');
+        policy.taintLedger.recordRead(sess.id, 'channel', 'homeassistant', screened.text);
+        if (screened.held) {
+          const holdReason = screened.holdReason ?? 'protected-input';
+          sink.commit([{
+            sessionId: sess.id,
+            event: {
+              type: 'message.upserted',
+              message: {
+                id: `ha_hold_${Date.now().toString(36)}`,
+                sessionId: sess.id,
+                role: 'system',
+                content: `[Home Assistant input quarantined by security screening: ${holdReason}]`,
+                deliveryState: 'sent',
+                createdAt: Date.now(),
+                updatedAt: Date.now(),
+              },
+            },
+          }]);
+          return `Request quarantined by security screening (${holdReason}) and was not sent to the model.`;
+        }
+        const cachedHa = activeDriverSessions.get(sess.id);
+        if (cachedHa) {
+          activeDriverSessions.delete(sess.id);
+          await cachedHa.session.stop().catch(() => {});
+        }
+        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+          throw new Error('Daemon shutting down');
+        }
+        return new Promise<string>((resolveReply, rejectReply) => {
+          let settled = false;
+          const cleanup = (): void => {
+            clearTimeout(timer);
+            unsub();
+            daemonShutdownAbort.signal.removeEventListener('abort', onShutdown);
+          };
+          const safeCancelTurn = (): void => {
+            if (!live.daemonStopped && !sink.isClosed()) {
+              try { engine.cancelTurn(sess.id); } catch { /* ignore if sink closed */ }
+            }
+          };
+          const onShutdown = (): void => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            safeCancelTurn();
+            rejectReply(new Error('Daemon shutting down'));
+          };
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            safeCancelTurn();
+            rejectReply(new Error('Home Assistant turn timed out'));
+          }, 60_000);
+          (timer as unknown as { unref?: () => void }).unref?.();
+          daemonShutdownAbort.signal.addEventListener('abort', onShutdown, { once: true });
+          const unsub = sink.subscribe((envelope) => {
+            if (settled) return;
+            if (envelope.sessionId !== sess.id && !(envelope.event.type === 'session.deleted' && envelope.event.sessionId === sess.id)) return;
+            if (envelope.event.type === 'turn.completed') {
+              settled = true;
+              cleanup();
+              resolveReply(envelope.event.content);
+            } else if (envelope.event.type === 'turn.failed') {
+              settled = true;
+              cleanup();
+              rejectReply(new Error(envelope.event.error));
+            } else if (envelope.event.type === 'turn.cancelled') {
+              settled = true;
+              cleanup();
+              rejectReply(new Error('Home Assistant turn cancelled'));
+            } else if (envelope.event.type === 'session.deleted') {
+              settled = true;
+              cleanup();
+              rejectReply(new Error('Home Assistant turn session deleted'));
+            }
+          });
+          if (daemonShutdownAbort.signal.aborted || live.daemonStopped) {
+            onShutdown();
+            return;
+          }
+          try {
+            engine.sendMessage(sess.id, screened.text, { explicitOwnerTurn: false });
+          } catch (err) {
+            if (!settled) {
+              settled = true;
+              cleanup();
+              rejectReply(err);
+            }
+          }
+        });
+      },
+      onVolumeAlert: (alert) => {
+        if (live.daemonStopped || sink.isClosed()) return;
+        if (!live.remoteAccessService) return;
+        if (alert.kind === 'budget-exceeded') {
+          const detail = alert.breaches
+            .map((b) => `${b.budget} (${b.kind}) ${b.actual}/${b.maximum}`)
+            .join('; ');
+          void live.remoteAccessService.dispatchPushToAll({
+            title: `Judgment volume budget exceeded (${alert.breaches.length})`,
+            body: (detail || 'Judgment volume budget exceeded').slice(0, 180),
+          }).catch(() => {});
+        } else if (alert.kind === 'incomplete-window') {
+          void live.remoteAccessService.dispatchPushToAll({
+            title: 'Judgment volume window truncated',
+            body: `Decision log query hit limit (${alert.limit}); volume counts may be incomplete.`,
+          }).catch(() => {});
+        } else if (alert.kind === 'unavailable') {
+          void live.remoteAccessService.dispatchPushToAll({
+            title: 'Judgment volume monitor unavailable',
+            body: alert.reason.slice(0, 180),
+          }).catch(() => {});
+        } else {
+          void live.remoteAccessService.dispatchPushToAll({
+            title: 'Judgment volume monitor recovered',
+            body: 'Judgment call volume returned within configured budgets.',
+          }).catch(() => {});
+        }
+      },
+      onChannelInbound: handleChannelInbound,
+      isNeverRun: (cmd, wsRoot) => policy.checkNeverRun(cmd, wsRoot),
+    })) {
+      builtinOptInIds.add(entry.manifest.id);
+      optInMap.set(entry.manifest.id, entry);
+    }
+    for (const entry of options.optInCatalog ?? []) {
+      if (!builtinOptInIds.has(entry.manifest.id)) {
+        thirdPartyOptInIds.add(entry.manifest.id);
       }
-    })();
-    return stopPromise;
-  };
-  stopDaemonRef = stopDaemon;
+      optInMap.set(entry.manifest.id, entry);
+    }
 
-  return {
-    port: actualPort,
-    host,
-    url: httpUrl,
-    wsUrl,
-    token,
-    dataDir,
-    sink,
-    engine,
-    registry,
-    drivers,
-    tools,
-    fleet,
-    pty,
-    preview,
-    bootRollback,
-    autoUpdater,
-    cardRedactor: sharedCardRedactor,
-    getRelayReachability: () => relayReachabilityController,
-    dispatchHttp: (req) => localHttpDispatchRef!(req),
-    stop: stopDaemon,
-  };
+    // Core kernel RPC module composed from cohesive domain submodules
+    const coreModule = defineModule({
+      manifest: {
+        id: 'core',
+        name: 'GoodVibes Kernel Core',
+        version: '4.0.0-alpha.1',
+        kind: 'core',
+        description: 'Projects, sessions, turns, queues, approvals, drivers, settings, and module control',
+        capabilities: ['sessions', 'turns', 'queues', 'approvals', 'drivers', 'modules'],
+      },
+      setup(ctx) {
+        registerSessionRpcs(ctx, daemonCtx);
+        registerProviderRpcs(ctx, daemonCtx);
+        registerSystemRpcs(ctx, daemonCtx);
+      },
+    });
+
+    await registry.register(coreModule);
+    await registry.register(createSecretsModule(secrets, {
+      onChange: () => {
+        const syncEval = buildJevEvaluator();
+        policy.setJevEvaluator(syncEval);
+        const rawTaintPort = live.currentJudgmentPort ? stripCalibratedBands(live.currentJudgmentPort) : undefined;
+        policy.setTaintPort(rawTaintPort, { endpoint: latestCalibrationEndpoint });
+        nativeDriver?.providerHealth.clearAll();
+        refreshEmbeddingProviders();
+        void secrets.warmExternalRefsAsync(undefined, process.env, { bypassCache: true })
+          .then(async () => {
+            await refreshJudgmentAndCalibration();
+            await refreshEmbeddingProvidersAsync();
+          })
+          .catch(() => {});
+      },
+    }));
+    const rawVcsGitModule = createVcsGitModule({
+      rollbackDriverForSession: async (sessionId, turns) => {
+        const ds = activeDriverSessions.get(sessionId);
+        if (!ds?.session.rollback) return false;
+        return ds.session.rollback(turns);
+      },
+    });
+    await registry.register(
+      containment.wrapModuleWithWorkspaceContainment(
+        {
+          manifest: rawVcsGitModule.manifest,
+          ...(rawVcsGitModule.dispose ? { dispose: () => rawVcsGitModule.dispose!() } : {}),
+          setup: (ctx) =>
+            rawVcsGitModule.setup({
+              ...ctx,
+              registerRpc: (reg) => {
+                if (reg.method !== 'git.checkpoint.restore') {
+                  ctx.registerRpc(reg);
+                  return;
+                }
+                ctx.registerRpc({
+                  ...reg,
+                  riskClass: 'admin',
+                  handler: async (input) => {
+                    const caller = requestPrincipalStorage.getStore();
+                    if (caller?.kind === 'device' && !caller.scopes.includes('admin')) {
+                      throw new Error(`Forbidden: device "${caller.deviceId}" requires admin scope for git.checkpoint.restore`);
+                    }
+                    const rec = input && typeof input === 'object' ? (input as Record<string, unknown>) : undefined;
+                    const cp = rec?.['checkpoint'] && typeof rec['checkpoint'] === 'object'
+                      ? (rec['checkpoint'] as Record<string, unknown>)
+                      : undefined;
+                    const sessionId = typeof cp?.['sessionId'] === 'string' ? cp['sessionId'].trim() : '';
+                    const checkpointId = typeof cp?.['id'] === 'string' ? cp['id'].trim() : '';
+                    const commitSha = typeof cp?.['commitSha'] === 'string' ? cp['commitSha'].trim().toLowerCase() : '';
+                    const rawCwd = typeof rec?.['cwd'] === 'string' ? rec['cwd'].trim() : '';
+                    if (!sessionId || !checkpointId || !commitSha) {
+                      throw new Error('git.checkpoint.restore requires valid checkpoint sessionId, id, and commitSha');
+                    }
+                    return withKeyedLock(sessionMutationLocks, sessionId, async () => {
+                      const sess = sink.getSession(sessionId);
+                      if (!sess) {
+                        throw new Error(`Session not found: ${sessionId}`);
+                      }
+                      if (sess.status !== 'idle' || sess.activeTurnId) {
+                        throw new Error(`Cannot restore checkpoint while session "${sessionId}" is ${sess.status}`);
+                      }
+                      const expectedCwd = resolveSessionCwd(sessionId);
+                      if (!rawCwd || !expectedCwd || canonicalizeWorktreePath(rawCwd) !== canonicalizeWorktreePath(expectedCwd)) {
+                        throw new Error(`Forbidden: git.checkpoint.restore cwd must match session "${sessionId}" workspace`);
+                      }
+                      const trackedCp = sink.listCheckpoints(sessionId).find(
+                        (c) => c.id === checkpointId && c.sessionId === sessionId && c.commitSha.toLowerCase() === commitSha,
+                      );
+                      if (!trackedCp) {
+                        throw new Error(`Checkpoint "${checkpointId}" is not a verified checkpoint for session "${sessionId}"`);
+                      }
+                      const forceFsOnly = rec?.['forceFilesystemOnly'] === true;
+                      const explicitRollbackTurns =
+                        typeof rec?.['rollbackTurns'] === 'number'
+                        && Number.isInteger(rec['rollbackTurns'])
+                        && rec['rollbackTurns'] > 0
+                          ? rec['rollbackTurns']
+                          : undefined;
+                      const priorMsgs = sink.listMessages(sessionId);
+                      let effectiveRollbackTurns = explicitRollbackTurns ?? DEFAULT_CHECKPOINT_ROLLBACK_TURNS;
+                      let rewindAnchorMessageId: string | null | undefined;
+                      if (!forceFsOnly && priorMsgs.length > 0) {
+                        if (explicitRollbackTurns === undefined && trackedCp.turnId) {
+                          const firstTurnMsgIdx = priorMsgs.findIndex((m) => m.turnId === trackedCp.turnId);
+                          if (firstTurnMsgIdx >= 0) {
+                            rewindAnchorMessageId = firstTurnMsgIdx === 0 ? null : (priorMsgs[firstTurnMsgIdx - 1]?.id ?? null);
+                            let rewoundUserTurns = 0;
+                            for (let i = firstTurnMsgIdx; i < priorMsgs.length; i += 1) {
+                              if (priorMsgs[i]?.role === 'user') rewoundUserTurns += 1;
+                            }
+                            effectiveRollbackTurns = Math.max(
+                              DEFAULT_CHECKPOINT_ROLLBACK_TURNS,
+                              Math.min(100, rewoundUserTurns),
+                            );
+                          }
+                        }
+                        if (rewindAnchorMessageId === undefined) {
+                          const userIndices: number[] = [];
+                          for (let i = 0; i < priorMsgs.length; i += 1) {
+                            if (priorMsgs[i]?.role === 'user') userIndices.push(i);
+                          }
+                          if (userIndices.length > 0) {
+                            const cutUserIdx = userIndices[Math.max(0, userIndices.length - effectiveRollbackTurns)] ?? 0;
+                            rewindAnchorMessageId = cutUserIdx === 0 ? null : (priorMsgs[cutUserIdx - 1]?.id ?? null);
+                          }
+                        }
+                      }
+                      const forwardedInput = !forceFsOnly && rec
+                        ? { ...rec, rollbackTurns: effectiveRollbackTurns }
+                        : input;
+                      const innerHandler = reg.handler as (args: unknown) => Promise<RollbackSyncResult>;
+                      const res = await innerHandler(forwardedInput);
+                      if (live.daemonStopped || sink.isClosed()) {
+                        throw new Error('Daemon is shutting down');
+                      }
+                      const liveSess = sink.getSession(sessionId);
+                      if (!liveSess) {
+                        throw new Error(`Session "${sessionId}" was deleted during checkpoint restore`);
+                      }
+                      if (liveSess.status !== 'idle' || Boolean(liveSess.activeTurnId)) {
+                        throw new Error(`Cannot commit checkpoint restore for session "${sessionId}": status changed to "${liveSess.status}"`);
+                      }
+                      pendingContextEdits.delete(sessionId);
+                      nativeDriver?.clearContextEdits(sessionId);
+                      const ds = activeDriverSessions.get(sessionId);
+                      (ds?.session as NativeDriverSession | undefined)?.clearContextEdits?.();
+                      if (!forceFsOnly && res?.driverRolledBack && rewindAnchorMessageId !== undefined) {
+                        sink.rewindSessionMessages(sessionId, rewindAnchorMessageId, secretValuesProvider());
+                      }
+                      return res;
+                    });
+                  },
+                });
+              },
+            }),
+        },
+        (method) => method.startsWith('git.'),
+      ),
+    );
+    const rawGithubModule = createForgeGitHubModule(github);
+    await registry.register(
+      containment.wrapModuleWithWorkspaceContainment(
+        {
+          manifest: rawGithubModule.manifest,
+          ...(rawGithubModule.dispose ? { dispose: () => rawGithubModule.dispose!() } : {}),
+          setup: (ctx) =>
+            rawGithubModule.setup({
+              ...ctx,
+              registerRpc: (reg) => {
+                ctx.registerRpc({
+                  ...reg,
+                  handler: async (input) => {
+                    await secrets.warmExternalRefsAsync(undefined, process.env).catch(() => {});
+                    return reg.handler(input);
+                  },
+                });
+              },
+              registerTool: (tool) => {
+                ctx.registerTool?.({
+                  ...tool,
+                  execute: async (input, toolCtx) => {
+                    await secrets.warmExternalRefsAsync(undefined, process.env).catch(() => {});
+                    return tool.execute(input, toolCtx);
+                  },
+                });
+              },
+            }),
+        },
+        (method) => method === 'github.commit' || method === 'github.push',
+      ),
+    );
+    await registry.register(
+      containment.wrapModuleWithWorkspaceContainment(
+        createPtyModule(pty, { resolveCallerContext: resolvePtyCallerContext }),
+        () => true,
+      ),
+    );
+    await registry.register(createPreviewModule(preview));
+    const rawFleetModule = createFleetModule(fleet);
+    await registry.register({
+      manifest: rawFleetModule.manifest,
+      ...(rawFleetModule.dispose ? { dispose: () => rawFleetModule.dispose!() } : {}),
+      setup: (ctx) =>
+        rawFleetModule.setup({
+          ...ctx,
+          registerRpc: (reg) => {
+            if (reg.method === 'fleet.list') {
+              ctx.registerRpc({
+                ...reg,
+                handler: async (input) => {
+                  await syncObservedFleetProcesses();
+                  const res = (await reg.handler(input)) as { readonly nodes: readonly FleetNodeRecord[] };
+                  const scopedSid = requestPrincipalStorage.getStore()?.sessionId;
+                  if (scopedSid) {
+                    return { nodes: res.nodes.filter((n) => n.sessionId === scopedSid) };
+                  }
+                  return res;
+                },
+              });
+              return;
+            }
+            if (reg.method === 'fleet.inspect') {
+              ctx.registerRpc({
+                ...reg,
+                handler: async (input) => {
+                  await syncObservedFleetProcesses();
+                  const res = (await reg.handler(input)) as {
+                    readonly nodes: readonly FleetProcessNode[];
+                    readonly aggregate: unknown;
+                  };
+                  const scopedSid = requestPrincipalStorage.getStore()?.sessionId;
+                  if (scopedSid) {
+                    const scopedNodes = res.nodes.filter((n) => n.sessionId === scopedSid);
+                    return {
+                      nodes: scopedNodes,
+                      aggregate: computeFleetAggregateForNodes(scopedNodes),
+                    };
+                  }
+                  return res;
+                },
+              });
+              return;
+            }
+            if (reg.method === 'fleet.archive') {
+              ctx.registerRpc({
+                ...reg,
+                handler: async (input) => {
+                  const res = (await reg.handler(input)) as { readonly nodes: readonly FleetProcessNode[] };
+                  const scopedSid = requestPrincipalStorage.getStore()?.sessionId;
+                  if (scopedSid) {
+                    return { nodes: res.nodes.filter((n) => n.sessionId === scopedSid) };
+                  }
+                  return res;
+                },
+              });
+              return;
+            }
+            ctx.registerRpc({
+              ...reg,
+              handler: async (input) => {
+                const denied = authorizePrincipalSessionScope(
+                  requestPrincipalStorage.getStore(),
+                  reg.method,
+                  input,
+                  sessionScopeLookup,
+                );
+                if (denied) {
+                  throw new Error(denied);
+                }
+                // Note: `fleet.steer` acquires `sessionMutationLocks` inside `onSteerNode` (avoids nested non-reentrant self-deadlock).
+                if (reg.method === 'fleet.resume') {
+                  const rec = input && typeof input === 'object' ? (input as Record<string, unknown>) : undefined;
+                  const nodeId = typeof rec?.['nodeId'] === 'string' ? rec['nodeId'].trim() : '';
+                  const targetSessionId = nodeId ? fleet.getProcessNode(nodeId)?.sessionId : undefined;
+                  if (targetSessionId) {
+                    return withKeyedLock(sessionMutationLocks, targetSessionId, () => Promise.resolve(reg.handler(input)));
+                  }
+                }
+                return reg.handler(input);
+              },
+            });
+          },
+        }),
+    });
+
+    // Auto-load previously enabled opt-in modules (wrapped with workspace containment for non-admin devices,
+    // skipping any module prohibited by active OS-native ManagedPolicy; per-module fault boundary prevents a
+    // single broken module from aborting daemon boot or blocking sibling modules)
+    for (const modId of getEnabledModules()) {
+      if (modId === 'mod-browser' && managedPolicy?.limits?.allowLocalBrowser === false) continue;
+      if (REMOTE_ACCESS_OPT_IN_MODULES.has(modId) && managedPolicy?.limits?.allowRemoteAccess === false) continue;
+      if (!allowThirdPartyPlugins && thirdPartyOptInIds.has(modId)) continue;
+      const entry = optInMap.get(modId);
+      if (entry && !registry.has(modId)) {
+        const mod = createContainedOptInModule(entry);
+        try {
+          await registry.register(mod);
+          failedBootModules.delete(modId);
+        } catch (err) {
+          const safeErr = redactLocalText(
+            err instanceof Error ? err.message : String(err),
+            secretValuesProvider(),
+          );
+          failedBootModules.set(modId, safeErr);
+          console.warn(`[goodvibes-daemon] Failed to auto-load opt-in module "${modId}" at boot: ${safeErr}`);
+          try {
+            await registry.unregister(modId);
+          } catch {
+            // best-effort cleanup if module partially registered before throwing
+          }
+          try {
+            await mod.dispose?.();
+          } catch {
+            // best-effort cleanup of partially initialized module handles/services
+          }
+        }
+      }
+    }
+
+    // Load installed sandboxed third-party plugins (fail-safe: per-plugin quarantine/errors never crash daemon)
+    await pluginHost.loadAll();
+
+    // Reconnect persisted MCP servers cleanly on startup (reading encrypted headers/env from EncryptedSecretsStore)
+    await mcpManager.restoreSavedMcpServers();
+
+    const hub = new KernelWsHub(sink, registry);
+    live.hub = hub;
+    hubCleanupRef = hub;
+
+    const browserSessionSweepIntervalMs = options.browserSessionSweepIntervalMs ?? 60_000;
+    const browserSessionSweepTimer = setInterval(auth.sweepExpiredBrowserSessions, browserSessionSweepIntervalMs);
+    (browserSessionSweepTimer as unknown as { unref?: () => void }).unref?.();
+    browserSessionSweepCleanupRef = browserSessionSweepTimer;
+
+    const httpRouter = createDaemonHttpRouter(daemonCtx);
+    universalHttpMcpCleanupRef = httpRouter.universalHttpMcp;
+
+    localHttpDispatchRef = async (req: Request): Promise<Response> => {
+      const out = await httpRouter.handleHttpRequest(req, {
+        boundPort: getBoundPort(),
+        remoteAddress: '127.0.0.1',
+      });
+      return out ?? new Response('Bad Request', { status: 400 });
+    };
+
+    const server = httpRouter.createBunServer();
+    serverCleanupRef = server;
+    preview.setDaemonServedPort(server.port ?? requestedPort);
+
+    if (
+      managedPolicy?.limits?.allowRemoteAccess !== false
+      && live.remoteAccessService
+      && sink.getSetting<boolean>('remote.relayEnabled', false) === true
+    ) {
+      await reconcileRelayReachability();
+    }
+
+    if (dbPath !== ':memory:') {
+      bootRollback.markBootHealthy();
+      if (nativeDriver && process.env['GOODVIBES_TEST_ISOLATED'] !== '1') {
+        void nativeDriver.modelCatalog.refresh({ force: false }).catch(() => {});
+      }
+      // Best-effort orphan managed worktree GC across registered git projects
+      // (protecting both non-closed sessions AND unmerged Work Contract attempt worktrees!)
+      const activeWorktrees = new Set<string>(getProtectedContractWorktreePaths());
+      for (const s of sink.listSessions()) {
+        if (s.status !== 'closed' && s.worktreePath) {
+          activeWorktrees.add(resolve(s.worktreePath));
+          activeWorktrees.add(canonicalizeWorktreePath(s.worktreePath));
+        }
+      }
+      for (const proj of sink.listProjects()) {
+        if (existsSync(join(proj.path, '.git'))) {
+          void pruneOrphanManagedWorktrees(proj.path, activeWorktrees, { deleteBranches: true }).catch(() => {});
+        }
+      }
+    }
+    autoUpdater.start();
+
+    // Drain any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions on startup
+    void engine.drainOutbox();
+    for (const s of sink.listSessions()) {
+      if (s.status === 'idle' && !pausedFleetSessions.has(s.id) && sink.listQueued(s.id).length > 0) {
+        engine.drainSessionQueue(s.id);
+      }
+    }
+
+    const actualPort = server.port ?? requestedPort;
+    const connectableHost = host === '0.0.0.0'
+      ? '127.0.0.1'
+      : host === '::' || host === '[::]'
+        ? '[::1]'
+        : host.includes(':') && !host.startsWith('[')
+          ? `[${host}]`
+          : host;
+    const httpUrl = `http://${connectableHost}:${actualPort}`;
+    const wsUrl = `ws://${connectableHost}:${actualPort}/ws`;
+    const discoveryPath = join(dataDir, 'daemon.json');
+
+    if (options.writeDiscoveryFile !== false) {
+      writeFileAtomic(
+        discoveryPath,
+        JSON.stringify({ pid: process.pid, host, port: actualPort, url: httpUrl, wsUrl, token, startedAt: Date.now() }, null, 2),
+        { mode: 0o600, ensurePrivateParent: true },
+      );
+    }
+
+    let stopPromise: Promise<void> | null = null;
+    const stopDaemon = (): Promise<void> => {
+      if (stopPromise) return stopPromise;
+      live.daemonStopped = true;
+      daemonShutdownAbort.abort();
+      stopPromise = (async () => {
+        try {
+          live.relayReachabilityController?.dispose();
+          setRelayReachabilityController(null);
+        } catch { /* ignore */ }
+        try { settingSubscribers.clear(); } catch { /* ignore */ }
+        try {
+          calibrationWatcherCleanupRef?.close();
+          calibrationWatcherCleanupRef = null;
+        } catch { /* ignore */ }
+        try {
+          clearInterval(browserSessionSweepTimer);
+          browserSessionSweepCleanupRef = null;
+        } catch { /* ignore */ }
+        try { auth.browserSessions.clear(); } catch { /* ignore */ }
+        try { auth.wsTickets.clear(); } catch { /* ignore */ }
+        try { auth.activeCookieWsClosers.clear(); } catch { /* ignore */ }
+        try { auth.activeDeviceWsEntries.clear(); } catch { /* ignore */ }
+        try { auth.activeLiveWsClients.clear(); } catch { /* ignore */ }
+        try { auth.activeRelayCodeWsEntries.clear(); } catch { /* ignore */ }
+        try { autoUpdater.stop(); } catch { /* ignore */ }
+        try { unsubRuntimeEvents(); } catch { /* ignore */ }
+        for (const sse of [...auth.activeSseClients]) {
+          try { sse.close(); } catch { /* ignore */ }
+        }
+        auth.activeSseClients.clear();
+        for (const outbox of [...auth.activeWsOutboxes]) {
+          try { outbox.close(); } catch { /* ignore */ }
+        }
+        auth.activeWsOutboxes.clear();
+        for (const tunnel of [...activePreviewTunnels]) {
+          try { tunnel.close(1001, 'Daemon shutting down'); } catch { /* ignore */ }
+        }
+        activePreviewTunnels.clear();
+        const shutdownAt = clockNow();
+        for (const pending of [...pendingPhoneCommands.values()]) {
+          clearTimeout(pending.timer);
+          try {
+            pending.resolve({
+              commandId: pending.commandId,
+              deviceId: pending.deviceId,
+              command: pending.command,
+              ok: false,
+              error: 'Daemon shutting down before device result was received',
+              completedAt: shutdownAt,
+            });
+          } catch { /* ignore */ }
+        }
+        pendingPhoneCommands.clear();
+        try { pluginHost.dispose(); } catch { /* ignore */ }
+        try { engine.dispose(); } catch { /* ignore */ }
+        for (const ds of [...activeDriverSessions.values()]) {
+          try { await ds.session.stop(); } catch { /* ignore */ }
+        }
+        activeDriverSessions.clear();
+        for (const fid of [...activeSubscriptionFlows.keys()]) {
+          try { cleanupSubscriptionFlow(fid); } catch { /* ignore */ }
+        }
+        activeSubscriptionFlows.clear();
+        for (const fid of [...drainingSubscriptionServers.keys()]) {
+          try { stopDrainingSubscriptionServers(fid); } catch { /* ignore */ }
+        }
+        try { nativeDriver?.dispose(); } catch { /* ignore */ }
+        try { claudeDriver?.dispose(); } catch { /* ignore */ }
+        for (const d of drivers.list()) {
+          if (d === nativeDriver || d === claudeDriver) continue;
+          try { d.dispose?.(); } catch { /* ignore */ }
+        }
+        for (const entry of [...mcpClients.values()]) {
+          try { await entry.client.stop(); } catch { /* ignore */ }
+        }
+        mcpClients.clear();
+        for (const sched of [...codeIndexSchedulers.values()]) {
+          try { sched.dispose(); } catch { /* ignore */ }
+        }
+        codeIndexSchedulers.clear();
+        for (const codeIdx of [...codeIndexStores.values()]) {
+          try { codeIdx.close(); } catch { /* ignore */ }
+        }
+        codeIndexStores.clear();
+        try { httpRouter.universalHttpMcp.close(); } catch { /* ignore */ }
+        try { stopAllBackgroundProcesses(); } catch { /* ignore */ }
+        try { hub.dispose(); } catch { /* ignore */ }
+        try { await registry.disposeAll(); } catch { /* ignore */ }
+        try { server.stop(true); } catch { /* ignore */ }
+        try { decisionLog[Symbol.dispose](); } catch { /* ignore */ }
+        decisionLogCleanupRef = null;
+        try { sink.close(); } catch { /* ignore */ }
+        try { secrets.dispose(); } catch { /* ignore */ }
+        secretsCleanupRef = null;
+        // Unlink discovery file BEFORE releasing `homeLock` so a replacement daemon cannot race and lose its new `daemon.json`
+        if (options.writeDiscoveryFile !== false && existsSync(discoveryPath)) {
+          try {
+            const parsed = JSON.parse(readFileSync(discoveryPath, 'utf8')) as { pid?: number };
+            if (parsed.pid === process.pid) {
+              rmSync(discoveryPath, { force: true });
+            }
+          } catch { /* ignore */ }
+        }
+        try { homeLock?.release(); } catch { /* ignore */ }
+      })();
+      return stopPromise;
+    };
+    stopDaemonRef = stopDaemon;
+
+    return {
+      port: actualPort,
+      host,
+      url: httpUrl,
+      wsUrl,
+      token,
+      dataDir,
+      secrets,
+      managedPolicy,
+      allowThirdPartyPlugins,
+      sink,
+      engine,
+      registry,
+      drivers,
+      tools,
+      fleet,
+      pluginHost,
+      pty,
+      preview,
+      bootRollback,
+      autoUpdater,
+      cardRedactor: sharedCardRedactor,
+      failedBootModules,
+      getRelayReachability: () => live.relayReachabilityController,
+      dispatchHttp: (req) => localHttpDispatchRef!(req),
+      stop: stopDaemon,
+    };
   } catch (startupErr) {
+    live.daemonStopped = true;
+    try { serverCleanupRef?.stop(true); serverCleanupRef = null; } catch { /* ignore */ }
     try { daemonShutdownAbort.abort(); } catch { /* ignore */ }
     try {
       relayReachabilityCleanupRef.current?.dispose();
       relayReachabilityCleanupRef.current = null;
     } catch { /* ignore */ }
     try { settingSubscribersCleanupRef?.clear(); } catch { /* ignore */ }
+    try {
+      calibrationWatcherCleanupRef?.close();
+      calibrationWatcherCleanupRef = null;
+    } catch { /* ignore */ }
     try {
       if (browserSessionSweepCleanupRef) {
         clearInterval(browserSessionSweepCleanupRef);
@@ -8785,7 +4623,60 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     } catch { /* ignore */ }
     try { autoUpdaterCleanupRef?.stop(); } catch { /* ignore */ }
     try { unsubRuntimeCleanupRef?.(); } catch { /* ignore */ }
+    if (authCleanupRef) {
+      for (const sse of [...authCleanupRef.activeSseClients]) {
+        try { sse.close(); } catch { /* ignore */ }
+      }
+      authCleanupRef.activeSseClients.clear();
+      for (const outbox of [...authCleanupRef.activeWsOutboxes]) {
+        try { outbox.close(); } catch { /* ignore */ }
+      }
+      authCleanupRef.activeWsOutboxes.clear();
+      try { authCleanupRef.browserSessions.clear(); } catch { /* ignore */ }
+      try { authCleanupRef.wsTickets.clear(); } catch { /* ignore */ }
+      try { authCleanupRef.activeCookieWsClosers.clear(); } catch { /* ignore */ }
+      try { authCleanupRef.activeDeviceWsEntries.clear(); } catch { /* ignore */ }
+      try { authCleanupRef.activeLiveWsClients.clear(); } catch { /* ignore */ }
+      try { authCleanupRef.activeRelayCodeWsEntries.clear(); } catch { /* ignore */ }
+    }
+    if (activePreviewTunnelsCleanupRef) {
+      for (const tunnel of [...activePreviewTunnelsCleanupRef]) {
+        try { tunnel.close(1001, 'Daemon startup failed'); } catch { /* ignore */ }
+      }
+      activePreviewTunnelsCleanupRef.clear();
+    }
+    if (pendingPhoneCommandsCleanupRef) {
+      const abortAt = clockNow();
+      for (const pending of [...pendingPhoneCommandsCleanupRef.values()]) {
+        clearTimeout(pending.timer);
+        try {
+          pending.resolve({
+            commandId: pending.commandId,
+            deviceId: pending.deviceId,
+            command: pending.command,
+            ok: false,
+            error: 'Daemon startup failed before device result was received',
+            completedAt: abortAt,
+          });
+        } catch { /* ignore */ }
+      }
+      pendingPhoneCommandsCleanupRef.clear();
+    }
+    try { pluginHostCleanupRef?.dispose(); } catch { /* ignore */ }
     try { engineRef?.dispose(); } catch { /* ignore */ }
+    if (activeDriverSessionsCleanupRef) {
+      for (const ds of [...activeDriverSessionsCleanupRef.values()]) {
+        try { await ds.session.stop(); } catch { /* ignore */ }
+      }
+      activeDriverSessionsCleanupRef.clear();
+    }
+    for (const fid of [...activeSubscriptionFlows.keys()]) {
+      try { cleanupSubscriptionFlow(fid); } catch { /* ignore */ }
+    }
+    activeSubscriptionFlows.clear();
+    for (const fid of [...drainingSubscriptionServers.keys()]) {
+      try { stopDrainingSubscriptionServers(fid); } catch { /* ignore */ }
+    }
     try { nativeDriverCleanupRef?.dispose(); } catch { /* ignore */ }
     try { claudeDriverCleanupRef?.dispose(); } catch { /* ignore */ }
     if (driversCleanupRef) {
@@ -8800,12 +4691,27 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       }
       mcpClientsCleanupRef.clear();
     }
+    if (codeIndexSchedulersCleanupRef) {
+      for (const sched of [...codeIndexSchedulersCleanupRef.values()]) {
+        try { sched.dispose(); } catch { /* ignore */ }
+      }
+      codeIndexSchedulersCleanupRef.clear();
+    }
+    if (codeIndexStoresCleanupRef) {
+      for (const codeIdx of [...codeIndexStoresCleanupRef.values()]) {
+        try { codeIdx.close(); } catch { /* ignore */ }
+      }
+      codeIndexStoresCleanupRef.clear();
+    }
     try { universalHttpMcpCleanupRef?.close(); } catch { /* ignore */ }
+    try { stopAllBackgroundProcesses(); } catch { /* ignore */ }
     try { hubCleanupRef?.dispose(); } catch { /* ignore */ }
     try { await registryCleanupRef?.disposeAll(); } catch { /* ignore */ }
     try { serverCleanupRef?.stop(true); } catch { /* ignore */ }
     try { decisionLogCleanupRef?.[Symbol.dispose](); } catch { /* ignore */ }
     try { sinkCleanupRef?.close(); } catch { /* ignore */ }
+    try { secretsCleanupRef?.dispose(); } catch { /* ignore */ }
+    secretsCleanupRef = null;
     try { homeLock?.release(); } catch { /* ignore */ }
     throw startupErr;
   }

@@ -204,7 +204,10 @@ export function defineJudge(spec: JudgeSpec): Judge {
         }
       };
       const results = await read(judgeQuestions(criterionTexts));
-      const answers = Object.assign({}, ...results.map(result => result.answers)) as Record<string, NoulResponse>;
+      const answers: Record<string, NoulResponse> = Object.create(null) as Record<string, NoulResponse>;
+      for (const result of results) {
+        for (const [key, value] of Object.entries(result.answers)) answers[key] = value;
+      }
       const owner = new Map(results.flatMap(result => Object.keys(result.answers).map(key => [key, result.decisionId] as const)));
       const criteria = criterionTexts.map((_, index) => readYesNo(answers[criterionKey(index)]!, spec.band));
       const goal = readYesNo(answers['goal']!, spec.band);

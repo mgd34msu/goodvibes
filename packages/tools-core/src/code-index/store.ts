@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { z } from 'zod';
@@ -60,15 +60,36 @@ function resolveSafeNonSymlinkFile(
   | { readonly kind: 'rejected' } {
   const root = resolve(workspaceRoot);
   if (!relPathRaw || relPathRaw.includes('\0')) return { kind: 'rejected' };
-  const rawCandidate = resolve(root, relPathRaw);
-  const rel = relative(root, rawCandidate);
-  if (!rel || escapesRelativePath(rel)) {
+  let rootReal: string;
+  try {
+    rootReal = realpathSync(root);
+  } catch {
     return { kind: 'rejected' };
   }
-  const parts = rel.split(sep).filter(Boolean);
-  let cur = root;
+  // Walk un-collapsed path segments BEFORE lexical `..` resolution so `sym/../target`
+  // cannot bypass intermediate symlink detection.
+  const rawSegments = relPathRaw.replace(/\\/g, '/').split('/').filter((s) => s.length > 0 && s !== '.');
+  if (rawSegments.length === 0 || isAbsolute(relPathRaw)) {
+    const absNorm = resolve(root, relPathRaw);
+    const relFromRoot = relative(root, absNorm);
+    if (!relFromRoot || escapesRelativePath(relFromRoot)) return { kind: 'rejected' };
+    // Even for absolute inputs inside workspaceRoot, reject any raw `..` segments that could traverse a symlink
+    if (relPathRaw.replace(/\\/g, '/').split('/').includes('..')) return { kind: 'rejected' };
+  }
+  const relCandidate = isAbsolute(relPathRaw)
+    ? relative(root, resolve(root, relPathRaw)).replace(/\\/g, '/')
+    : relPathRaw.replace(/\\/g, '/');
+  const walkParts = relCandidate.split('/').filter((s) => s.length > 0 && s !== '.');
+  if (walkParts.length === 0) return { kind: 'rejected' };
+  let cur = rootReal;
   let lastStat: ReturnType<typeof lstatSync> | undefined;
-  for (const part of parts) {
+  for (const part of walkParts) {
+    if (part === '..') {
+      cur = resolve(cur, '..');
+      const relBack = relative(rootReal, cur);
+      if (escapesRelativePath(relBack)) return { kind: 'rejected' };
+      continue;
+    }
     cur = join(cur, part);
     let st: ReturnType<typeof lstatSync>;
     try {
@@ -81,11 +102,16 @@ function resolveSafeNonSymlinkFile(
     if (st.isSymbolicLink()) return { kind: 'rejected' };
     lastStat = st;
   }
+  const finalRel = relative(rootReal, cur);
+  if (!finalRel || escapesRelativePath(finalRel)) return { kind: 'rejected' };
   if (!lastStat || !lastStat.isFile()) return { kind: 'rejected' };
   let fullPath: string;
   try {
     fullPath = assertWithinWorkspace(workspaceRoot, relPathRaw);
   } catch {
+    return { kind: 'rejected' };
+  }
+  if (resolve(fullPath) !== resolve(cur)) {
     return { kind: 'rejected' };
   }
   return { kind: 'ok', fullPath, stat: lastStat };
@@ -543,9 +569,13 @@ export class CodeIndexStore {
       readonly vector: readonly number[];
     }>,
     dims: number,
+    stampEmbeddingSpace?: string,
   ): void {
     const safeDims = Math.max(1, Math.floor(dims || CODE_VECTOR_DIMS));
     const tx = db.transaction(() => {
+      if (stampEmbeddingSpace !== undefined) {
+        this.writeMeta(db, 'embedding_space', stampEmbeddingSpace);
+      }
       const existing = db.query('SELECT rowid FROM code_chunks WHERE path = ?').all(relPath) as Array<{ rowid: number }>;
       if (existing.length > 0) {
         for (const { rowid } of existing) {
@@ -609,7 +639,7 @@ export class CodeIndexStore {
       this.removeFileChunks(db, relPath);
       return 'skipped';
     }
-    const checked = resolveSafeNonSymlinkFile(this.workspaceRoot, relPath);
+    const checked = resolveSafeNonSymlinkFile(this.workspaceRoot, relPathRaw);
     if (checked.kind === 'missing') {
       this.removeFileChunks(db, relPath);
       return 'removed';
@@ -648,8 +678,14 @@ export class CodeIndexStore {
     const provider = this.embeddings.getActive();
     const activeSpace = embeddingSpaceKey(provider);
     const storedSpace = this.readMeta(db, 'embedding_space');
+    const initialCount = (db.query('SELECT COUNT(*) AS n FROM code_chunks').get() as { n: number }).n;
     if (storedSpace !== null && storedSpace !== activeSpace) {
       // Never mix vectors from incompatible embedding spaces inside a single index; require full rebuild
+      return 'skipped';
+    }
+    if (initialCount > 0 && (storedSpace === null || provider.dimensions !== this.vectorDims)) {
+      // Existing rows without a stamped embedding_space (e.g. partial build) or with mismatched dims:
+      // refuse incremental writes so incompatible vectors can never mix; require full rebuild.
       return 'skipped';
     }
     const force = options?.forceReembed === true;
@@ -660,6 +696,7 @@ export class CodeIndexStore {
     }
 
     const chunked = await chunkCodeFile(relPath, read.content);
+    if (this.epoch !== startEpoch || !this.db) return 'skipped';
     if (chunked.mode === 'empty' || chunked.chunks.length === 0) {
       this.removeFileChunks(db, relPath);
       return 'removed';
@@ -668,9 +705,13 @@ export class CodeIndexStore {
     const vectors = await this.embedTextsBatched(provider, chunked.chunks.map((c) => c.embedText), options?.signal);
     if (this.epoch !== startEpoch || !this.db) return 'skipped';
 
-    // Re-check file physical stat identity after embedding to prevent stale writes on concurrent edit
+    // Re-verify non-symlink directory/file path AND physical stat identity after embedding
+    const postChecked = resolveSafeNonSymlinkFile(this.workspaceRoot, relPath);
+    if (postChecked.kind !== 'ok' || postChecked.fullPath !== fullPath) {
+      throw new CodeSourceChangedError(relPath);
+    }
     try {
-      const postFd = openSync(fullPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+      const postFd = openSync(postChecked.fullPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
       try {
         const postStat = fstatSync(postFd);
         if (statIdentityOf(postStat) !== read.statIdentity) {
@@ -684,9 +725,19 @@ export class CodeIndexStore {
       return 'skipped';
     }
 
+    const currentStoredSpace = this.readMeta(db, 'embedding_space');
+    if (currentStoredSpace !== null && currentStoredSpace !== activeSpace) {
+      return 'skipped';
+    }
     const hadRows = (db.query('SELECT COUNT(*) AS n FROM code_chunks').get() as { n: number }).n > 0;
+    if (hadRows && (currentStoredSpace === null || provider.dimensions !== this.vectorDims)) {
+      return 'skipped';
+    }
     if (!hadRows && provider.dimensions !== this.vectorDims) {
       this.resetIndexForProvider(db, provider.dimensions);
+    }
+    if (provider.dimensions !== this.vectorDims) {
+      return 'skipped';
     }
     this.replaceFileChunks(
       db,
@@ -695,10 +746,8 @@ export class CodeIndexStore {
       read.revision,
       chunked.chunks.map((c, idx) => ({ ...c, vector: vectors[idx]! })),
       provider.dimensions,
+      !hadRows && !currentStoredSpace ? activeSpace : undefined,
     );
-    if (!hadRows && !storedSpace) {
-      this.writeMeta(db, 'embedding_space', activeSpace);
-    }
     return 'indexed';
   }
 
@@ -815,7 +864,15 @@ export class CodeIndexStore {
         break;
       }
       const rel = discovered[idx]!;
-      const full = join(this.workspaceRoot, rel);
+      // Re-validate every directory and leaf component right before reading so intermediate
+      // directories swapped to symlinks during slow async builds are never followed.
+      const preChecked = resolveSafeNonSymlinkFile(this.workspaceRoot, rel);
+      if (preChecked.kind !== 'ok') {
+        discoveredSet.delete(rel);
+        if (preChecked.kind === 'rejected') skipped.readErrors += 1;
+        continue;
+      }
+      const full = preChecked.fullPath;
       const read = readCodeIndexFile(full, this.maxFileBytes);
       if (read.kind === 'too-large') {
         discoveredSet.delete(rel);
@@ -843,26 +900,32 @@ export class CodeIndexStore {
 
       try {
         const chunked = await chunkCodeFile(rel, read.content);
+        if (this.epoch !== startEpoch || !this.db) { aborted = true; break; }
         if (chunked.mode === 'window') skipped.chunkedByWindow += 1;
         if (chunked.mode === 'empty' || chunked.chunks.length === 0) {
           this.removeFileChunks(db, rel);
         } else {
           const vectors = await this.embedTextsBatched(provider, chunked.chunks.map((c) => c.embedText), signal);
           if (this.epoch !== startEpoch || !this.db) { aborted = true; break; }
-          // Verify file physical stat identity after async embedding to avoid writing stale chunks
+          // Re-verify non-symlink path and physical stat identity after async embedding
           let postChanged = false;
-          try {
-            const postFd = openSync(full, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
-            try {
-              const postStat = fstatSync(postFd);
-              if (statIdentityOf(postStat) !== read.statIdentity) {
-                postChanged = true;
-              }
-            } finally {
-              closeSync(postFd);
-            }
-          } catch {
+          const postChecked = resolveSafeNonSymlinkFile(this.workspaceRoot, rel);
+          if (postChecked.kind !== 'ok' || postChecked.fullPath !== full) {
             postChanged = true;
+          } else {
+            try {
+              const postFd = openSync(postChecked.fullPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+              try {
+                const postStat = fstatSync(postFd);
+                if (statIdentityOf(postStat) !== read.statIdentity) {
+                  postChanged = true;
+                }
+              } finally {
+                closeSync(postFd);
+              }
+            } catch {
+              postChanged = true;
+            }
           }
           if (postChanged) {
             changedDuringBuild = true;
@@ -946,6 +1009,7 @@ export class CodeIndexStore {
     readonly retrieval: 'semantic' | 'lexical';
     readonly reason?: string | undefined;
   }> {
+    const startEpoch = this.epoch;
     const db = this.requireDb();
     const limit = Math.max(1, Math.min(50, options?.limit ?? 10));
     const provider = this.embeddings.getActive();
@@ -964,6 +1028,9 @@ export class CodeIndexStore {
     }
 
     const [queryVec] = await provider.embedBatch([query], options?.signal);
+    if (this.epoch !== startEpoch || !this.db) {
+      throw new Error('CodeIndexStore was closed during search.');
+    }
     if (!queryVec) {
       return { hits: [], retrieval: provider.semanticRetrievalAvailable ? 'semantic' : 'lexical' };
     }
@@ -1049,10 +1116,16 @@ export class CodeIndexStore {
     secretValues?: readonly string[],
   ): Promise<CodeIndexSearchHit[]> {
     const db = this.requireDb();
-    const terms = query
-      .toLowerCase()
-      .split(/[^a-z0-9_.-]+/)
-      .filter((t) => t.length > 1);
+    const MAX_LEXICAL_TERMS = 64;
+    const boundedQuery = query.slice(0, 4_096);
+    const terms = [
+      ...new Set(
+        boundedQuery
+          .toLowerCase()
+          .split(/[^a-z0-9_.-]+/)
+          .filter((t) => t.length > 1),
+      ),
+    ].slice(0, MAX_LEXICAL_TERMS);
     const maxCandidates = limit * 5;
     let candidates: Array<{
       chunk_id: string;
@@ -1086,28 +1159,34 @@ export class CodeIndexStore {
         .all(maxCandidates) as typeof candidates;
     }
 
+    const redactedQuery = redactLocalText(boundedQuery, secretValues);
     const scored: CodeIndexSearchHit[] = [];
     for (const c of candidates) {
       const fullSnippet =
         this.readChunkSnippet(c.path, c.start_line, c.end_line, c.mtime, MAX_LEXICAL_SOURCE_BYTES) ?? `${c.path}:${c.symbol}`;
-      const snippet = redactLocalText(fullSnippet.slice(0, 600), secretValues);
-      const hay = `${c.path} ${c.symbol} ${fullSnippet}`.toLowerCase();
+      const redactedFullSnippet = redactLocalText(fullSnippet, secretValues);
+      const snippet = redactedFullSnippet.slice(0, 600);
+      const hay = `${c.path} ${c.symbol} ${redactedFullSnippet}`.toLowerCase();
       let overlap = 0;
       for (const t of terms) {
         if (hay.includes(t)) overlap += 1;
       }
       let score = terms.length > 0 ? overlap / terms.length : 0.5;
       if (judgmentPort) {
-        // Split very large chunks with overlap so System One rerank sees bounded context
+        // Split very large chunks with overlap so System One rerank sees bounded, REDACTED context
         const slices: string[] = [];
-        for (let off = 0; off < fullSnippet.length; off += MAX_RERANK_CHUNK_CHARS - RERANK_OVERLAP_CHARS) {
-          slices.push(fullSnippet.slice(off, off + MAX_RERANK_CHUNK_CHARS));
-          if (off + MAX_RERANK_CHUNK_CHARS >= fullSnippet.length) break;
+        for (let off = 0; off < redactedFullSnippet.length; off += MAX_RERANK_CHUNK_CHARS - RERANK_OVERLAP_CHARS) {
+          slices.push(redactedFullSnippet.slice(off, off + MAX_RERANK_CHUNK_CHARS));
+          if (off + MAX_RERANK_CHUNK_CHARS >= redactedFullSnippet.length) break;
         }
         let maxProb = 0;
         for (const sl of slices) {
           try {
-            const run = await codeSearchRerankBattery.run(judgmentPort, { query, path: c.path, snippet: sl });
+            const run = await codeSearchRerankBattery.run(judgmentPort, {
+              query: redactedQuery,
+              path: c.path,
+              snippet: sl,
+            });
             if (run.readings.relevant.probability > maxProb) maxProb = run.readings.relevant.probability;
           } catch {
             // Fall back to lexical overlap on judgment error

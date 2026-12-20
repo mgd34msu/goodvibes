@@ -1,5 +1,6 @@
 import { extname } from 'node:path';
 import type { JudgmentPort } from '@goodvibes/judgment';
+import { redactLocalText } from '@goodvibes/redaction';
 import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
 import { editTargetBattery } from './batteries.ts';
 
@@ -176,16 +177,91 @@ function offsetToLine1(lineStarts: readonly number[], offset: number): number {
   return Math.max(1, hi + 1);
 }
 
+function buildLowerCaseOffsetMap(content: string): {
+  readonly lower: string;
+  readonly lowerToOrigBoundary: Int32Array;
+} {
+  const fullLower = content.toLowerCase();
+  const boundary = new Int32Array(fullLower.length + 1);
+  boundary.fill(-1);
+  let lowerIdx = 0;
+  let origIdx = 0;
+  while (origIdx < content.length) {
+    const code = content.codePointAt(origIdx)!;
+    const origLen = code > 0xffff ? 2 : 1;
+    const chLowerLen = content.slice(origIdx, origIdx + origLen).toLowerCase().length;
+    if (lowerIdx <= fullLower.length) {
+      boundary[lowerIdx] = origIdx;
+    }
+    lowerIdx += chLowerLen;
+    origIdx += origLen;
+  }
+  if (lowerIdx === fullLower.length) {
+    boundary[fullLower.length] = content.length;
+    return { lower: fullLower, lowerToOrigBoundary: boundary };
+  }
+  // Defensive fallback if context-sensitive casing changes UTF-16 length:
+  // construct lowercased text per code point so boundary offsets are guaranteed exact.
+  const parts: string[] = [];
+  const exactBounds: number[] = [];
+  let o = 0;
+  while (o < content.length) {
+    const code = content.codePointAt(o)!;
+    const origLen = code > 0xffff ? 2 : 1;
+    const chLower = content.slice(o, o + origLen).toLowerCase();
+    parts.push(chLower);
+    exactBounds.push(o);
+    for (let k = 1; k < chLower.length; k += 1) exactBounds.push(-1);
+    o += origLen;
+  }
+  exactBounds.push(content.length);
+  return { lower: parts.join(''), lowerToOrigBoundary: Int32Array.from(exactBounds) };
+}
+
 function findExactSpans(content: string, find: string, caseSensitive: boolean): EditMatchSpan[] {
-  const hay = caseSensitive ? content : content.toLowerCase();
-  const needle = caseSensitive ? find : find.toLowerCase();
+  if (caseSensitive) {
+    if (!find) return [];
+    const spans: EditMatchSpan[] = [];
+    let idx = 0;
+    while (idx <= content.length - find.length) {
+      const pos = content.indexOf(find, idx);
+      if (pos < 0) break;
+      spans.push({ start: pos, end: pos + find.length, text: content.slice(pos, pos + find.length) });
+      idx = pos + Math.max(1, find.length);
+    }
+    return spans;
+  }
+
+  const needle = find.toLowerCase();
   if (!needle) return [];
+  // Fast path: pure ASCII guarantees 1:1 UTF-16 offset preservation under toLowerCase().
+  if (!/[^\x00-\x7F]/.test(content)) {
+    const hay = content.toLowerCase();
+    const spans: EditMatchSpan[] = [];
+    let idx = 0;
+    while (idx <= hay.length - needle.length) {
+      const pos = hay.indexOf(needle, idx);
+      if (pos < 0) break;
+      spans.push({ start: pos, end: pos + needle.length, text: content.slice(pos, pos + needle.length) });
+      idx = pos + Math.max(1, needle.length);
+    }
+    return spans;
+  }
+
+  const { lower: hay, lowerToOrigBoundary } = buildLowerCaseOffsetMap(content);
   const spans: EditMatchSpan[] = [];
   let idx = 0;
   while (idx <= hay.length - needle.length) {
     const pos = hay.indexOf(needle, idx);
     if (pos < 0) break;
-    spans.push({ start: pos, end: pos + needle.length, text: content.slice(pos, pos + needle.length) });
+    const origStart = lowerToOrigBoundary[pos] ?? -1;
+    const origEnd = lowerToOrigBoundary[pos + needle.length] ?? -1;
+    if (origStart < 0 || origEnd < 0 || origEnd < origStart) {
+      // Match starts or ends mid-way through a length-expanding code point (e.g. U+0130 -> i + U+0307).
+      idx = pos + 1;
+      continue;
+    }
+    spans.push({ start: origStart, end: origEnd, text: content.slice(origStart, origEnd) });
     idx = pos + Math.max(1, needle.length);
   }
   return spans;
@@ -930,7 +1006,11 @@ function findSymbolLines(content: string): Array<{ readonly name: string; readon
 export async function computeSingleEdit(
   content: string,
   spec: EditSpec,
-  options?: { readonly judgmentPort?: JudgmentPort | undefined },
+  options?: {
+    readonly judgmentPort?: JudgmentPort | undefined;
+    readonly secretValues?: readonly string[] | undefined;
+    readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+  },
 ): Promise<ComputeEditResult> {
   const warnings: string[] = [];
   const resolved = resolveEditText(spec);
@@ -1102,9 +1182,12 @@ export async function computeSingleEdit(
       const windowText = content.slice(best.startOffset, best.endOffset);
       if (strictlyUniqueBest && find.length <= MAX_JUDGED_EDIT_CHARS && windowText.length <= MAX_JUDGED_EDIT_CHARS) {
         try {
+          const extraSecrets = options.secretValues ?? options.getExtraSecrets?.();
+          const redactedFind = redactLocalText(find, extraSecrets);
+          const redactedWindow = redactLocalText(windowText, extraSecrets);
           const run = await editTargetBattery.run(options.judgmentPort, {
-            intent: `Replace target block:\n${find}`,
-            candidate: windowText,
+            intent: `Replace target block:\n${redactedFind}`,
+            candidate: redactedWindow,
             file: spec.path ?? '',
             lines: `${best.startLine}-${best.endLine}`,
           });

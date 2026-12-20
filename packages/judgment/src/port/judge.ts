@@ -1,7 +1,8 @@
 import { contextFor, sharedContextFor } from '../batteries/asking.ts';
 import { readItem, type Battery, type BatteryItems, type BatteryRun, type PartialBatteryRun } from '../batteries/battery.ts';
+import type { YesNoBand } from '../readings/bands.ts';
 import { JudgmentError } from './errors.ts';
-import { toJson, type EntryType, type JudgmentConclusion, type JudgmentPort, type JudgmentResult, type Questions } from './types.ts';
+import { resolveYesNoBandForPort, toJson, type EntryType, type JudgmentConclusion, type JudgmentPort, type JudgmentResult, type PortCalibratedBands, type Questions } from './types.ts';
 
 /** The banded readings of a battery's questions, as `settle` receives them. */
 export type BandedReadings<Items extends BatteryItems> = BatteryRun<Items>['readings'];
@@ -131,11 +132,44 @@ export interface JudgeOutcome<R> {
   readonly requested?: boolean;
 }
 
-const UNIT_SEPARATOR = '\u001f';
+type CanonicalBandTuple = readonly [number | null, number, number | null, number];
+type CanonicalCalibratedBandsKey = readonly [
+  CanonicalBandTuple | null,
+  readonly (readonly [string, CanonicalBandTuple])[],
+];
 
-/** The decision a cached answer belongs to: site, battery and version, the port's model and revision, the questions, the caller's key. */
+function bandTuple(band: YesNoBand): CanonicalBandTuple {
+  return [band.yes.actAt, band.yes.confirmAt, band.no.actAt, band.no.confirmAt];
+}
+
+function calibratedBandsKey(bands: PortCalibratedBands | undefined): CanonicalCalibratedBandsKey | null {
+  if (bands === undefined) return null;
+  const def = bands.default === undefined ? null : bandTuple(bands.default);
+  const byDecision = bands.byDecision;
+  const entries = byDecision === undefined
+    ? []
+    : Object.keys(byDecision)
+        .sort()
+        .flatMap((decisionKey) => {
+          const band = Object.hasOwn(byDecision, decisionKey) ? byDecision[decisionKey] : undefined;
+          return band === undefined ? [] : [[decisionKey, bandTuple(band)] as const];
+        });
+  if (def === null && entries.length === 0) return null;
+  return [def, entries];
+}
+
+/** The decision a cached answer belongs to: site, battery and version, the port's model, revision and calibrated bands, the questions, the caller's key. */
 function cacheKey(site: string, battery: Battery<BatteryItems>, port: JudgmentPort, model: string, asked: readonly string[], key: string): string {
-  return [site, battery.name, String(battery.version), model, String(port.revision?.() ?? 0), asked.join(','), key].join(UNIT_SEPARATOR);
+  return JSON.stringify([
+    site,
+    battery.name,
+    battery.version,
+    model,
+    port.revision?.() ?? 0,
+    calibratedBandsKey(port.calibratedBands),
+    asked,
+    key,
+  ]);
 }
 
 /** Settles with the work, or rejects with the signal's reason as soon as it aborts, even when the port ignores the signal. */
@@ -195,6 +229,10 @@ async function judgeAsked<Items extends BatteryItems, R>(o: Omit<JudgeOptions<It
     ...(requested ? { requested } : {}),
   });
   if (o.signal?.aborted) throw new JudgmentError('aborted', 'the judgment call was cancelled');
+  const deadlineMs = o.deadlineMs;
+  if (deadlineMs !== undefined && (!Number.isFinite(deadlineMs) || !Number.isInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > 2_147_483_647)) {
+    throw new JudgmentError('invalid-request', 'a judgment deadline must be whole positive milliseconds', { reason: 'invalid-deadline' });
+  }
   if (o.off) return fallback('off');
   const port = o.port;
   if (port === undefined) return fallback('unavailable', 'no decision model is installed');
@@ -211,12 +249,21 @@ async function judgeAsked<Items extends BatteryItems, R>(o: Omit<JudgeOptions<It
   if (everyTargetCooling(port)) return fallback('unavailable', 'every decision target is being skipped for now');
 
   const questions: Questions = Object.fromEntries(asked.map((name) => {
-    const item = battery.items[name];
+    const item = Object.hasOwn(battery.items, name) ? battery.items[name] : undefined;
     if (item === undefined) throw new RangeError(`battery ${battery.name}: no question "${name}"`);
     return [name, item.question];
   }));
   const readAll = (answers: Readonly<Record<string, unknown>>): PartialBandedReadings<Items> =>
-    Object.fromEntries(asked.map(name => [name, readItem(battery.items[name]!, answers[name])])) as PartialBandedReadings<Items>;
+    Object.fromEntries(
+      asked.map((name) => {
+        const item = battery.items[name]!;
+        const bandOverride = item.kind === 'yes-no'
+          ? resolveYesNoBandForPort(port, battery.name, name, item.band)
+          : undefined;
+        const raw = answers && typeof answers === 'object' && Object.hasOwn(answers, name) ? answers[name] : undefined;
+        return [name, readItem(item, raw, bandOverride)];
+      }),
+    ) as PartialBandedReadings<Items>;
   const action = (value: R | undefined): string => value === undefined ? 'unsure' : o.describe?.(value) ?? 'settled';
 
   let concluded: { readonly value: R | undefined } | undefined;
@@ -233,7 +280,6 @@ async function judgeAsked<Items extends BatteryItems, R>(o: Omit<JudgeOptions<It
     }
   };
 
-  const deadlineMs = o.deadlineMs;
   const deadline = new AbortController();
   const timer = deadlineMs === undefined ? undefined
     : setTimeout(() => deadline.abort(new DOMException('The decision deadline passed.', 'TimeoutError')), deadlineMs);
@@ -249,7 +295,14 @@ async function judgeAsked<Items extends BatteryItems, R>(o: Omit<JudgeOptions<It
   } catch (error) {
     if (settleFailure !== undefined) throw settleFailure.error;
     if (o.signal?.aborted) throw error;
-    if (deadline.signal.aborted) return fallback('deadline', `no answer within ${deadlineMs} ms`, undefined, true);
+    if (deadline.signal.aborted || (error instanceof JudgmentError && error.reason === 'deadline-missed')) {
+      return fallback(
+        'deadline',
+        deadline.signal.aborted ? `no answer within ${deadlineMs} ms` : failureDetail(error),
+        undefined,
+        true,
+      );
+    }
     if (isDecisionModelsOff(error)) return fallback('off');
     return fallback('unavailable', failureDetail(error), undefined, true);
   } finally {

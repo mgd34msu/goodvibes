@@ -91,11 +91,21 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'FIRECRAWL_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon web_search tool queries Firecrawl.' },
   { key: 'SEARXNG_URL', match: 'exact', scope: 'daemon-needed', why: 'Daemon web_search tool queries configured SearXNG endpoint (may carry query token).' },
 
+  // Embeddings
+  { key: 'EMBEDDINGS_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon embedding provider authenticates remote embedding requests.' },
+  { key: 'embeddings.apiKey', match: 'exact', scope: 'daemon-needed', why: 'Daemon embedding provider authenticates remote embedding requests (dotted alias).' },
+
   // Forges & issue trackers
   { key: 'GITHUB_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-github creates/reads PRs and checks.' },
   { key: 'GH_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-github creates/reads PRs and checks.' },
+  { key: 'GITHUB_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', why: 'Daemon HTTP router verifies GitHub webhook HMAC signatures.' },
+  { key: 'github.webhookSecret', match: 'exact', scope: 'daemon-needed', why: 'Daemon HTTP router verifies GitHub webhook HMAC signatures (dotted alias).' },
   { key: 'GITLAB_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-gitlab creates/reads MRs.' },
+  { key: 'GITLAB_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', why: 'Daemon verifies GitLab webhook X-Gitlab-Token headers.' },
+  { key: 'gitlab.webhookSecret', match: 'exact', scope: 'daemon-needed', why: 'Daemon verifies GitLab webhook X-Gitlab-Token headers (dotted alias).' },
   { key: 'FORGEJO_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-forgejo creates/reads PRs.' },
+  { key: 'FORGEJO_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', why: 'Daemon verifies Forgejo webhook HMAC signatures.' },
+  { key: 'forgejo.webhookSecret', match: 'exact', scope: 'daemon-needed', why: 'Daemon verifies Forgejo webhook HMAC signatures (dotted alias).' },
   { key: 'LINEAR_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon tracker-linear manages Linear issues.' },
   { key: 'JIRA_API_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon tracker-jira manages Jira issues.' },
 
@@ -103,11 +113,14 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'SLACK_BOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon channel adapter holds the Slack socket.' },
   { key: 'SLACK_APP_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels opens Slack Socket Mode connections.' },
   { key: 'SLACK_SIGNING_SECRET', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels verifies Slack webhook HMAC signatures.' },
+  { key: 'slack.signingSecret', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels verifies Slack webhook HMAC signatures (dotted alias).' },
   { key: 'TELEGRAM_BOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon channel adapter holds Telegram polling.' },
   { key: 'DISCORD_BOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon channel adapter connects Discord gateway.' },
   { key: 'WHATSAPP_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels sends WhatsApp Cloud API messages.' },
   { key: 'WHATSAPP_APP_SECRET', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels verifies WhatsApp X-Hub-Signature-256 webhooks.' },
+  { key: 'whatsapp.appSecret', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels verifies WhatsApp X-Hub-Signature-256 webhooks (dotted alias).' },
   { key: 'WHATSAPP_VERIFY_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels verifies WhatsApp webhook hub challenge.' },
+  { key: 'whatsapp.verifyToken', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels verifies WhatsApp webhook hub challenge (dotted alias).' },
   { key: 'NTFY_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates ntfy publish/subscribe streams.' },
   { key: 'SMTP_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-email sends outbound email.' },
   { key: 'IMAP_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-email reads inbound email.' },
@@ -149,10 +162,29 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'OTEL_EXPORTER_OTLP_AUTH_HEADER', match: 'exact', scope: 'daemon-needed', why: 'Live OTLP telemetry exporter in mod-observe sends this Authorization header to the configured OTLP collector.' },
 ];
 
+/**
+ * Daemon-internal vault key prefixes written via helper functions or consulted as
+ * read-only fallback aliases (e.g. outbound peer daemon bearer tokens).
+ * Always classified `daemon-needed` (case-insensitively) so they can never be
+ * downgraded to `surface-local` or exposed to `browser.secretFill` / browser autofill.
+ */
+export const INTERNAL_RESERVED_CREDENTIAL_PREFIXES: readonly CredentialScopeDeclaration[] = [
+  { key: 'peer.', match: 'prefix', scope: 'daemon-needed', why: 'Outbound peer daemon bearer tokens stored and resolved server-side by the daemon.' },
+  { key: 'peers.', match: 'prefix', scope: 'daemon-needed', why: 'Outbound peer daemon bearer tokens (alternate peers.* prefix) resolved server-side by the daemon.' },
+  { key: 'peer_link.', match: 'prefix', scope: 'daemon-needed', why: 'Outbound peer daemon bearer tokens (alternate peer_link.* prefix) resolved server-side by the daemon.' },
+];
+
 export function classifyCredentialScope(key: string): CredentialScopeDeclaration | undefined {
+  const lower = key.toLowerCase();
   for (const decl of CREDENTIAL_SCOPE_DECLARATIONS) {
-    if (decl.match === 'exact' && decl.key === key) return decl;
-    if (decl.match === 'prefix' && key.startsWith(decl.key)) return decl;
+    const declLower = decl.key.toLowerCase();
+    if (decl.match === 'exact' && lower === declLower) return decl;
+    if (decl.match === 'prefix' && lower.startsWith(declLower)) return decl;
+  }
+  for (const decl of INTERNAL_RESERVED_CREDENTIAL_PREFIXES) {
+    const declLower = decl.key.toLowerCase();
+    if (decl.match === 'prefix' && lower.startsWith(declLower)) return decl;
+    if (decl.match === 'exact' && lower === declLower) return decl;
   }
   return undefined;
 }

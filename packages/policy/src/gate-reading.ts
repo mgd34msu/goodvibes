@@ -128,7 +128,7 @@ export function describeModelUnavailableReason(
   return 'decision-model-error';
 }
 
-const MUTATING_FETCH_BODY_KEYS = [
+const MUTATING_FETCH_BODY_KEYS: ReadonlySet<string> = new Set([
   'body',
   'data',
   'body_data',
@@ -138,11 +138,11 @@ const MUTATING_FETCH_BODY_KEYS = [
   'payload',
   'files',
   'multipart',
-] as const;
+]);
 
 function hasNonEmptyPayloadField(obj: Readonly<Record<string, unknown>>): boolean {
-  for (const key of MUTATING_FETCH_BODY_KEYS) {
-    const val = obj[key];
+  for (const [key, val] of Object.entries(obj)) {
+    if (!MUTATING_FETCH_BODY_KEYS.has(key.toLowerCase())) continue;
     if (val !== undefined && val !== null && val !== '') {
       return true;
     }
@@ -150,34 +150,122 @@ function hasNonEmptyPayloadField(obj: Readonly<Record<string, unknown>>): boolea
   return false;
 }
 
+function normalizeRecordKeysCaseInsensitive(
+  obj: Readonly<Record<string, unknown>>,
+  allowedKeys?: ReadonlySet<string>,
+): { readonly ok: true; readonly values: Record<string, unknown> } | { readonly ok: false } {
+  const values = Object.create(null) as Record<string, unknown>;
+  for (const [key, val] of Object.entries(obj)) {
+    if (val === undefined) continue;
+    const lower = key.toLowerCase();
+    if (allowedKeys && !allowedKeys.has(lower)) {
+      return { ok: false };
+    }
+    if (Object.hasOwn(values, lower)) {
+      // Reject case-colliding duplicate keys (e.g. `{ url, URL }` or `{ method, Method }`).
+      return { ok: false };
+    }
+    values[lower] = val;
+  }
+  return { ok: true, values };
+}
+
+const SAFE_LINK_FETCH_TOP_KEYS: ReadonlySet<string> = new Set([
+  'url',
+  'urls',
+  'method',
+  'timeout',
+  'timeoutms',
+  'timeout_ms',
+  'maxlength',
+  'max_length',
+  'maxbytes',
+  'max_bytes',
+  'maxchars',
+  'max_chars',
+  'format',
+  'raw',
+  'extract',
+  'followredirects',
+  'follow_redirects',
+]);
+
+const SAFE_LINK_FETCH_ENTRY_KEYS: ReadonlySet<string> = new Set([
+  'url',
+  'method',
+]);
+
+function extractLinkFetchRawUrl(raw: Readonly<Record<string, unknown>> | undefined): string | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const normalized = normalizeRecordKeysCaseInsensitive(raw);
+  if (!normalized.ok) return undefined;
+  const topUrl = normalized.values['url'];
+  if (typeof topUrl === 'string' && topUrl.trim().length > 0) {
+    return topUrl.trim();
+  }
+  const urlsVal = normalized.values['urls'];
+  const firstUrlsEntry = Array.isArray(urlsVal) ? urlsVal[0] : undefined;
+  if (typeof firstUrlsEntry === 'string' && firstUrlsEntry.trim().length > 0) {
+    return firstUrlsEntry.trim();
+  }
+  if (firstUrlsEntry && typeof firstUrlsEntry === 'object' && !Array.isArray(firstUrlsEntry)) {
+    const normalizedEntry = normalizeRecordKeysCaseInsensitive(firstUrlsEntry as Record<string, unknown>);
+    if (!normalizedEntry.ok) return undefined;
+    const entryUrl = normalizedEntry.values['url'];
+    if (typeof entryUrl === 'string') {
+      const candidate = entryUrl.trim();
+      if (candidate.length > 0) return candidate;
+    }
+  }
+  return undefined;
+}
+
 function isReadOnlyLinkFetch(req: PolicyRequest): boolean {
+  if (req.targetPaths && req.targetPaths.length > 1) return false;
   const raw = req.rawInput;
   if (raw && typeof raw === 'object') {
-    if (raw['method'] !== undefined && typeof raw['method'] !== 'string') return false;
-    const method = typeof raw['method'] === 'string' ? raw['method'].trim().toUpperCase() : 'GET';
+    const normalized = normalizeRecordKeysCaseInsensitive(raw, SAFE_LINK_FETCH_TOP_KEYS);
+    if (!normalized.ok) return false;
+    const values = normalized.values;
+    const rawMethod = values['method'];
+    if (rawMethod !== undefined && typeof rawMethod !== 'string') return false;
+    const method = typeof rawMethod === 'string' ? rawMethod.trim().toUpperCase() : 'GET';
     if (method !== 'GET' && method !== 'HEAD') return false;
     if (hasNonEmptyPayloadField(raw)) return false;
-    const hasTopUrl = raw['url'] !== undefined;
-    if (hasTopUrl && typeof raw['url'] !== 'string') return false;
-    const topUrl = typeof raw['url'] === 'string' ? raw['url'].trim() : undefined;
-    if (raw['urls'] !== undefined) {
-      if (!Array.isArray(raw['urls']) || raw['urls'].length !== 1) return false;
-      const entry = raw['urls'][0];
-      let entryUrl: string | undefined;
+    const rawTopUrl = values['url'];
+    const hasTopUrl = rawTopUrl !== undefined;
+    if (hasTopUrl && typeof rawTopUrl !== 'string') return false;
+    const topUrl = typeof rawTopUrl === 'string' ? rawTopUrl.trim() : undefined;
+    let entryUrl: string | undefined;
+    const rawUrls = values['urls'];
+    if (rawUrls !== undefined) {
+      if (!Array.isArray(rawUrls) || rawUrls.length !== 1) return false;
+      const entry = rawUrls[0];
       if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
         const rec = entry as Readonly<Record<string, unknown>>;
-        if (rec['method'] !== undefined && typeof rec['method'] !== 'string') return false;
-        const entryMethod = typeof rec['method'] === 'string' ? rec['method'].trim().toUpperCase() : 'GET';
+        const normalizedEntry = normalizeRecordKeysCaseInsensitive(rec, SAFE_LINK_FETCH_ENTRY_KEYS);
+        if (!normalizedEntry.ok) return false;
+        const entryValues = normalizedEntry.values;
+        const rawEntryMethod = entryValues['method'];
+        if (rawEntryMethod !== undefined && typeof rawEntryMethod !== 'string') return false;
+        const entryMethod = typeof rawEntryMethod === 'string' ? rawEntryMethod.trim().toUpperCase() : 'GET';
         if (entryMethod !== 'GET' && entryMethod !== 'HEAD') return false;
         if (hasNonEmptyPayloadField(rec)) return false;
-        if (rec['url'] !== undefined && typeof rec['url'] !== 'string') return false;
-        entryUrl = typeof rec['url'] === 'string' ? rec['url'].trim() : undefined;
+        const rawEntryUrl = entryValues['url'];
+        if (rawEntryUrl !== undefined && typeof rawEntryUrl !== 'string') return false;
+        entryUrl = typeof rawEntryUrl === 'string' ? rawEntryUrl.trim() : undefined;
       } else if (typeof entry === 'string') {
         entryUrl = entry.trim();
       } else {
         return false;
       }
       if (hasTopUrl && topUrl !== entryUrl) {
+        return false;
+      }
+    }
+    const resolvedRawUrl = topUrl ?? entryUrl;
+    if (req.targetPaths && req.targetPaths.length === 1 && resolvedRawUrl !== undefined) {
+      if (req.targetPaths[0]!.trim() !== resolvedRawUrl) {
         return false;
       }
     }
@@ -421,18 +509,15 @@ export function hasSensitiveStructuredRawInput(
   return hasExplicitSensitiveKeys(rawInput, 0, new WeakSet<object>());
 }
 
-const MAX_GATE_RAW_INPUT_CHARS = 12_000;
+export const MAX_GATE_RAW_INPUT_CHARS = 12_000;
 
-function toBoundedSafeRawInput(safeRawInputJson: string | undefined): JsonValue | undefined {
+function toParsedSafeRawInput(safeRawInputJson: string | undefined): JsonValue | undefined {
   if (safeRawInputJson === undefined) return undefined;
-  if (safeRawInputJson.length <= MAX_GATE_RAW_INPUT_CHARS) {
-    try {
-      return JSON.parse(safeRawInputJson) as JsonValue;
-    } catch {
-      return safeRawInputJson;
-    }
+  try {
+    return JSON.parse(safeRawInputJson) as JsonValue;
+  } catch {
+    return safeRawInputJson;
   }
-  return `${safeRawInputJson.slice(0, MAX_GATE_RAW_INPUT_CHARS)}…[truncated ${safeRawInputJson.length - MAX_GATE_RAW_INPUT_CHARS} chars]`;
 }
 
 /**
@@ -479,6 +564,14 @@ export async function readGateAction(
       stakes: 'critical',
     };
   }
+  if (safeRawInputJson !== undefined && safeRawInputJson.length > MAX_GATE_RAW_INPUT_CHARS) {
+    return {
+      verdict: 'ask',
+      reason: `Tool input (${safeRawInputJson.length} chars) exceeds System One inspection limit (${MAX_GATE_RAW_INPUT_CHARS} chars); asking owner.`,
+      battery: boundaryBattery.name,
+      stakes: 'high',
+    };
+  }
 
   const isExec = req.riskClass === 'exec' || Boolean(safeCommand) || safeRawCommands.length > 0;
   const useLinkHost = !isExec && isReadOnlyLinkFetch(req);
@@ -499,7 +592,7 @@ export async function readGateAction(
 
   const primaryCommand = safeCommand ?? safeRawCommands[0];
   const extraCommands = safeRawCommands.filter((c) => c !== primaryCommand);
-  const safeRawInputValue = toBoundedSafeRawInput(safeRawInputJson);
+  const safeRawInputValue = toParsedSafeRawInput(safeRawInputJson);
   const argsState: Record<string, JsonValue> = {
     summary: safeSummary,
     ...(primaryCommand ? { command: primaryCommand } : {}),
@@ -532,15 +625,12 @@ export async function readGateAction(
     }
     // 1. Link/host battery strictly for read-only web fetches or explicit `battery: 'link-host'` requests
     if (useLinkHost) {
-      const firstUrlsEntry = Array.isArray(req.rawInput?.['urls']) ? req.rawInput['urls'][0] : undefined;
-      const urlFromUrls = typeof firstUrlsEntry === 'string'
-        ? firstUrlsEntry
-        : firstUrlsEntry && typeof firstUrlsEntry === 'object' && typeof (firstUrlsEntry as Record<string, unknown>)['url'] === 'string'
-          ? ((firstUrlsEntry as Record<string, unknown>)['url'] as string)
-          : undefined;
-      const rawUrlCandidate = typeof req.rawInput?.['url'] === 'string' ? req.rawInput['url'] : urlFromUrls;
+      const rawUrlCandidate = extractLinkFetchRawUrl(req.rawInput);
+      const linkUrl = rawUrlCandidate !== undefined
+        ? redactLocalText(rawUrlCandidate, secretValues)
+        : (safeTargetPaths?.[0] ?? safeSummary);
       const linkRun = await linkHostBattery.run(port, {
-        url: safeCommand ?? safeTargetPaths?.[0] ?? (rawUrlCandidate !== undefined ? redactLocalText(rawUrlCandidate, secretValues) : safeSummary),
+        url: linkUrl,
         context: safeSummary,
       }, callOpts);
       const safeHost = linkRun.readings.safe_host;

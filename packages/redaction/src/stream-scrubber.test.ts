@@ -1,0 +1,344 @@
+import { describe, expect, test } from 'bun:test';
+import { redactLocalText, StreamingSecretScrubber } from './index.ts';
+
+function feedChunks(
+  scrubber: StreamingSecretScrubber,
+  chunks: readonly string[],
+): { readonly emittedChunks: readonly string[]; readonly full: string } {
+  const emittedChunks: string[] = [];
+  for (const chunk of chunks) {
+    emittedChunks.push(scrubber.push(chunk));
+  }
+  const tail = scrubber.flush();
+  emittedChunks.push(tail);
+  return { emittedChunks, full: emittedChunks.join('') };
+}
+
+function splitIntoChunks(text: string, chunkSize: number): string[] {
+  const chunks: string[] = [];
+  for (let i = 0; i < text.length; i += chunkSize) {
+    chunks.push(text.slice(i, i + chunkSize));
+  }
+  return chunks;
+}
+
+describe('StreamingSecretScrubber', () => {
+  test('redacts exact registered secrets split across 2, 3, and 1-char-at-a-time chunks with zero raw character leakage', () => {
+    const secret = ['my', 'custom', 'vault', 'secret', '987654321'].join('-');
+    const text = `Prefix before ${secret} and suffix after.`;
+
+    // 2 chunks split right through the middle of the secret
+    {
+      const cut = text.indexOf(secret) + 9;
+      const scrubber = new StreamingSecretScrubber({ secretValues: [secret] });
+      const c1 = scrubber.push(text.slice(0, cut));
+      expect(c1).toBe('Prefix before ');
+      expect(c1).not.toContain(secret.slice(0, 4));
+      const c2 = scrubber.push(text.slice(cut));
+      const tail = scrubber.flush();
+      const full = c1 + c2 + tail;
+      expect(full).toBe('Prefix before [REDACTED] and suffix after.');
+      expect(full).not.toContain(secret);
+    }
+
+    // 3 chunks splitting the secret into 3 pieces
+    {
+      const idx = text.indexOf(secret);
+      const chunks = [
+        text.slice(0, idx + 5),
+        text.slice(idx + 5, idx + 17),
+        text.slice(idx + 17),
+      ];
+      const scrubber = new StreamingSecretScrubber({ secretValues: [secret] });
+      const { emittedChunks, full } = feedChunks(scrubber, chunks);
+      for (const piece of emittedChunks) {
+        expect(piece).not.toContain(secret.slice(0, 5));
+        expect(piece).not.toContain(secret.slice(5, 17));
+        expect(piece).not.toContain(secret.slice(17));
+      }
+      expect(full).toBe('Prefix before [REDACTED] and suffix after.');
+    }
+
+    // 1 character at a time
+    {
+      const scrubber = new StreamingSecretScrubber({ secretValues: [secret] });
+      const { emittedChunks, full } = feedChunks(scrubber, splitIntoChunks(text, 1));
+      const running = emittedChunks.join('');
+      expect(running).toBe('Prefix before [REDACTED] and suffix after.');
+      expect(full).not.toContain(secret);
+      // Verify no intermediate emitted chunk ever leaked any character of the secret
+      let accumulated = '';
+      for (let i = 0; i < text.length; i += 1) {
+        accumulated += emittedChunks[i] ?? '';
+        expect(accumulated).not.toContain(secret.slice(0, 4));
+      }
+    }
+  });
+
+  test('handles overlapping prefix secrets, repeated secrets, and adjacent secrets cleanly', () => {
+    const shortSecret = ['shared', 'prefix', '1234'].join('-');
+    const longSecret = `${shortSecret}-extended-9999`;
+    const otherSecret = ['second', 'secret', 'alpha'].join('-');
+
+    // Longer secret sharing prefix with shorter secret must not leak trailing `-extended-9999`
+    {
+      const scrubber = new StreamingSecretScrubber({ secretValues: [shortSecret, longSecret] });
+      const c1 = scrubber.push(`val=${shortSecret}`);
+      expect(c1).toBe('val=');
+      const c2 = scrubber.push('-extended-9999 done');
+      const tail = scrubber.flush();
+      expect(c1 + c2 + tail).toBe('val=[REDACTED] done');
+    }
+
+    // Repeated periodic secret (`ababab`) and adjacent distinct secrets 1 char at a time
+    {
+      const periodic = 'ababab';
+      const scrubber = new StreamingSecretScrubber({ secretValues: [periodic, otherSecret] });
+      const input = `start ${periodic}${periodic}${otherSecret}${otherSecret} end`;
+      const { full } = feedChunks(scrubber, splitIntoChunks(input, 1));
+      expect(full).toBe('start [REDACTED][REDACTED][REDACTED][REDACTED] end');
+    }
+
+    // Partial match that turns out to be benign prose flushes intact without dropping characters
+    {
+      const secret = ['super', 'secret', 'token'].join('-');
+      const scrubber = new StreamingSecretScrubber({ secretValues: [secret] });
+      const input = 'super-sec is not a secret, super-secret-tok neither.';
+      const { full } = feedChunks(scrubber, splitIntoChunks(input, 3));
+      expect(full).toBe(input);
+    }
+  });
+
+  test('redacts split issuer tokens (ghp_, sk-, AKIA, JWT, PEM, Luhn card, URL creds, inline assignments, auth headers) across arbitrary chunk boundaries', () => {
+    const ghToken = ['ghp_', 'a'.repeat(36)].join('');
+    const skToken = ['sk-ant-', 'b'.repeat(28)].join('');
+    const awsKey = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+    const jwt = ['eyJ', 'hbGciOiJIUzI1NiJ9', '.eyJ', 'zdWIiOiIxMjM0NTY3ODkwIn0', '.', 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'].join('');
+    const pem = [
+      ['-----BEGIN', 'RSA PRIVATE KEY-----'].join(' '),
+      'MIIEowIBAAKCAQEA0123456789abcdefghijklmnopqrstuvwxyz',
+      'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/==',
+      ['-----END', 'RSA PRIVATE KEY-----'].join(' '),
+    ].join('\n');
+    const card = ['4111', '1111', '1111', '1111'].join('-');
+    const urlSecret = 'ultraSecretUrlPass777';
+    const urlWithCreds = ['https://', 'alice', ':', urlSecret, '@db.example.test/app'].join('');
+    const bearerSecret = 'deadbeefcafebabe9988';
+    const assignSecret = 'inlineSuperSecret42';
+    const authHeaderSecret = 'topSecretHeaderVal99';
+    const telegramToken = ['123456789', ':AA', 'z'.repeat(33)].join('');
+
+    const cases: ReadonlyArray<{
+      readonly name: string;
+      readonly input: string;
+      readonly forbidden: readonly string[];
+      readonly expectedMarker: string;
+    }> = [
+      {
+        name: 'GitHub ghp_ token',
+        input: `GitHub PAT ${ghToken} ok`,
+        forbidden: ['ghp_', 'aaaaaaaa'],
+        expectedMarker: '[REDACTED_GITHUB_TOKEN]',
+      },
+      {
+        name: 'GitHub ghp_ after token: assignment',
+        input: `GitHub token: ${ghToken} ok`,
+        forbidden: ['ghp_', 'aaaaaaaa'],
+        expectedMarker: 'GitHub token: [REDACTED] ok',
+      },
+      {
+        name: 'Telegram bot token',
+        input: `Bot ${telegramToken} ready`,
+        forbidden: [':AA', 'zzzzzzzz'],
+        expectedMarker: '[REDACTED_TELEGRAM_TOKEN]',
+      },
+      {
+        name: 'Anthropic sk-ant- key',
+        input: `API key ${skToken} ready`,
+        forbidden: ['sk-ant-', 'bbbbbbbb'],
+        expectedMarker: '[REDACTED_API_KEY]',
+      },
+      {
+        name: 'AWS AKIA key',
+        input: `AWS=${awsKey}!`,
+        forbidden: ['AKIA', 'IOSFODNN7EXAMPLE'],
+        expectedMarker: '[REDACTED_AWS_KEY]',
+      },
+      {
+        name: 'JWT token',
+        input: `jwt=${jwt} done`,
+        forbidden: ['eyJhbGci', 'zdWIiOiI', 'SflKxwRJSMe'],
+        expectedMarker: '[REDACTED_JWT]',
+      },
+      {
+        name: 'PEM private key',
+        input: `Before ${pem} After`,
+        forbidden: ['MIIEowIBAAKCAQEA', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'],
+        expectedMarker: '[REDACTED_PRIVATE_KEY]',
+      },
+      {
+        name: 'Luhn Visa payment card',
+        input: `Card number ${card} charged`,
+        forbidden: ['4111-1111', '1111-1111'],
+        expectedMarker: '[REDACTED_CARD]',
+      },
+      {
+        name: 'URL embedded password',
+        input: `Connect to ${urlWithCreds} now`,
+        forbidden: [urlSecret, 'ultraSecret', 'Pass777'],
+        expectedMarker: ['https://', 'alice:[REDACTED]', '@db.example.test/app'].join(''),
+      },
+      {
+        name: 'Bearer auth token',
+        input: `Use Bearer ${bearerSecret} for API`,
+        forbidden: [bearerSecret, 'deadbeef', 'cafebabe'],
+        expectedMarker: 'Bearer [REDACTED_TOKEN]',
+      },
+      {
+        name: 'Inline password assignment',
+        input: `db_password="${assignSecret}" next`,
+        forbidden: [assignSecret, 'inlineSuper', 'Secret42'],
+        expectedMarker: 'db_password="[REDACTED]"',
+      },
+      {
+        name: 'Authorization header',
+        input: `Authorization: ${authHeaderSecret}\nBody text`,
+        forbidden: [authHeaderSecret, 'topSecretHeader'],
+        expectedMarker: 'Authorization: [REDACTED_AUTH]\nBody text',
+      },
+    ];
+
+    for (const tc of cases) {
+      // Test 1-char-at-a-time AND 5-char chunks AND 2-chunk mid-secret split
+      for (const size of [1, 5, Math.max(2, Math.floor(tc.input.length / 2))]) {
+        const scrubber = new StreamingSecretScrubber();
+        const { emittedChunks, full } = feedChunks(scrubber, splitIntoChunks(tc.input, size));
+        expect(full, `${tc.name} (size=${size})`).toContain(tc.expectedMarker);
+        for (const bad of tc.forbidden) {
+          expect(full, `${tc.name} full leaked ${bad} (size=${size})`).not.toContain(bad);
+          for (const chunk of emittedChunks) {
+            expect(chunk, `${tc.name} chunk leaked ${bad} (size=${size})`).not.toContain(bad);
+          }
+        }
+      }
+    }
+  });
+
+  test('streams normal non-secret prose immediately without stalling and preserves 100% of benign text and unicode surrogate pairs', () => {
+    const scrubber = new StreamingSecretScrubber({ secretValues: ['very-secret-vault-key-0001'] });
+
+    // Ordinary prose tokens must flush immediately on push() with zero holdback
+    expect(scrubber.push('Hello ')).toBe('Hello ');
+    expect(scrubber.push('world! ')).toBe('world! ');
+    expect(scrubber.push('The build passed ')).toBe('The build passed ');
+    expect(scrubber.push('in 2026 ')).toBe('in 2026 ');
+    expect(scrubber.push('with TAIL_TOKEN')).toBe('with TAIL_TOKEN');
+    expect(scrubber.flush()).toBe('');
+
+    // UTF-16 surrogate pair split across two chunks must never be torn apart
+    const emoji = '🔒';
+    expect(emoji.length).toBe(2);
+    const unicodeScrubber = new StreamingSecretScrubber();
+    const first = unicodeScrubber.push(`Lock ${emoji[0]!}`);
+    expect(first).toBe('Lock ');
+    const second = unicodeScrubber.push(`${emoji[1]!} ok`);
+    expect(second).toBe('🔒 ok');
+    expect(unicodeScrubber.flush()).toBe('');
+
+    // Multi-paragraph benign prose with numbers, URLs with ports, and PEM public certificates matches redactLocalText identically
+    const benign = [
+      'Deployed service on https://localhost:8080/health in 2026.',
+      'Order count: 123456 items processed, latency 42ms.',
+      'Public cert header: -----BEGIN CERTIFICATE-----\nMIIB...cert\n-----END CERTIFICATE-----',
+      'Ask monkey about they/them keys in high-throughput pipelines. 🚀',
+    ].join('\n');
+    const benignScrubber = new StreamingSecretScrubber();
+    const { full } = feedChunks(benignScrubber, splitIntoChunks(benign, 7));
+    expect(full).toBe(redactLocalText(benign));
+    expect(full).toBe(benign);
+  });
+
+  test('handles oversized PEM keys and oversized tokens with bounded holdback without leaking', () => {
+    const hugePemBody = 'A'.repeat(20_000);
+    const hugePem = [
+      'Intro ',
+      ['-----BEGIN', 'EC PRIVATE KEY-----'].join(' '),
+      '\n',
+      hugePemBody,
+      '\n',
+      ['-----END', 'EC PRIVATE KEY-----'].join(' '),
+      ' Outro',
+    ].join('');
+    const pemScrubber = new StreamingSecretScrubber({ maxHoldbackChars: 128 });
+    const pemRes = feedChunks(pemScrubber, splitIntoChunks(hugePem, 100));
+    expect(pemRes.full).toBe('Intro [REDACTED_PRIVATE_KEY] Outro');
+
+    const hugeSk = ['sk-proj-', 'x'.repeat(2_000)].join('');
+    const skScrubber = new StreamingSecretScrubber({ maxHoldbackChars: 128 });
+    const skRes = feedChunks(skScrubber, splitIntoChunks(`Key: ${hugeSk} end`, 37));
+    expect(skRes.full).toBe('Key: [REDACTED_API_KEY] end');
+    expect(skRes.full).not.toContain('xxxx');
+  });
+
+  test('redacts ANSI-colorized JSON, await_ws_value ANSI escapes, and split single-token URL credentials across chunks', () => {
+    // 1. ANSI escape immediately after oversized whitespace gap in await_ws_value (whole + split ANSI)
+    const afterWsSecret = ['super', 'secret', 'after', 'ws'].join('_');
+    for (const tailChunks of [
+      [`\x1b[0m ${afterWsSecret}\n`],
+      ['  \x1b[3', `2m ${afterWsSecret}\n`],
+      [`\x1b[32m"${afterWsSecret} with spaces"\x1b[0m\n`],
+    ]) {
+      const scrubber = new StreamingSecretScrubber();
+      const { full, emittedChunks } = feedChunks(scrubber, ['secret=' + ' '.repeat(4_200), ...tailChunks]);
+      expect(full).not.toContain(afterWsSecret);
+      expect(full).toContain('[REDACTED]');
+      for (const chunk of emittedChunks) {
+        expect(chunk).not.toContain(afterWsSecret);
+      }
+    }
+
+    // 2. Colorized JSON (`jq -C` / `rich` / `bat`) streamed across arbitrary chunk sizes
+    const jqSecret = ['my', 'colorized', 'secret', 'val'].join('-');
+    const jqColored = `\x1b[36m"password":\x1b[0m \x1b[32m"${jqSecret}"\x1b[0m\n`;
+    for (const size of [1, 4, 11]) {
+      const scrubber = new StreamingSecretScrubber();
+      const { full, emittedChunks } = feedChunks(scrubber, splitIntoChunks(jqColored, size));
+      expect(full, `jq size=${size}`).not.toContain(jqSecret);
+      expect(full, `jq size=${size}`).toContain('[REDACTED]');
+      for (const chunk of emittedChunks) {
+        expect(chunk, `jq chunk size=${size}`).not.toContain(jqSecret);
+      }
+    }
+
+    // 3. Single-token URL credentials split right after `@` and at every 1-char boundary
+    const urlTok = ['tok', '12345', '67890'].join('');
+    const exactSplitScrubber = new StreamingSecretScrubber();
+    const { full: exactFull, emittedChunks: exactChunks } = feedChunks(exactSplitScrubber, [
+      `https://${urlTok}@`,
+      'example.com/path',
+    ]);
+    expect(exactFull).toBe('https://[REDACTED]@example.com/path');
+    expect(exactFull).not.toContain(urlTok);
+    for (const chunk of exactChunks) {
+      expect(chunk).not.toContain(urlTok);
+    }
+
+    const redisTok = ['red', 'secret', '99887766'].join('');
+    const redisUrl = `redis://${redisTok}@cache.internal:6379/0`;
+    for (const size of [1, 5, redisUrl.indexOf('@') + 1]) {
+      const scrubber = new StreamingSecretScrubber();
+      const { full, emittedChunks } = feedChunks(scrubber, splitIntoChunks(redisUrl, size));
+      expect(full, `redis size=${size}`).toBe('redis://[REDACTED]@cache.internal:6379/0');
+      for (const chunk of emittedChunks) {
+        expect(chunk, `redis chunk size=${size}`).not.toContain(redisTok);
+      }
+    }
+
+    // 4. Oversized single-token URL credential ending at `@` switches to bounded holdback cleanly
+    const hugeUrlTok = ['pat', 'x'.repeat(250)].join('_');
+    const hugeUrlScrubber = new StreamingSecretScrubber({ maxHoldbackChars: 128 });
+    const hugeUrlRes = feedChunks(hugeUrlScrubber, [`https://${hugeUrlTok}@`, 'github.com/org/repo.git']);
+    expect(hugeUrlRes.full).toBe('https://[REDACTED]@github.com/org/repo.git');
+    expect(hugeUrlRes.full).not.toContain('xxxxx');
+  });
+});

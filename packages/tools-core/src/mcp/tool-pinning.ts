@@ -1,6 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { writeFileAtomic } from '@goodvibes/sandbox';
 
 /**
  * Canonical recursive sorted-key SHA-256 MCP tool schema pinning store (`mcp-tool-pins.json`, `0o600`),
@@ -33,18 +34,82 @@ export interface McpToolPinCheckResult {
   readonly pinnedCount: number;
 }
 
-interface PinFileShape {
-  readonly version: 1;
-  readonly servers: Record<string, { readonly updatedAt: string; readonly tools: Record<string, string> }>;
+interface PinServerRecord {
+  readonly updatedAt: string;
+  readonly tools: Map<string, string>;
 }
 
-function canonicalizeJson(value: unknown): unknown {
+interface PinStoreState {
+  readonly version: 1;
+  readonly servers: Map<string, PinServerRecord>;
+}
+
+function defineOwnDataProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+const MAX_CANONICAL_JSON_DEPTH = 64;
+const PIN_LOCK_TIMEOUT_MS = 2_000;
+const PIN_LOCK_STALE_MS = 30_000;
+const SYNC_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function withExclusivePinLockSync<T>(lockPath: string, fn: () => T): T {
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + PIN_LOCK_TIMEOUT_MS;
+  let acquired = false;
+  while (true) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      try {
+        writeSync(fd, `${process.pid}\n`);
+      } finally {
+        closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'EEXIST') throw err;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > PIN_LOCK_STALE_MS) {
+          try { unlinkSync(lockPath); } catch { /* raced with another cleaner */ }
+          continue;
+        }
+      } catch {
+        // Lock disappeared between open and stat; retry immediately
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out acquiring MCP tool pin lock "${lockPath}".`);
+      }
+      Atomics.wait(SYNC_SLEEP_BUF, 0, 0, 5);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    if (acquired) {
+      try { unlinkSync(lockPath); } catch { /* ignore */ }
+    }
+  }
+}
+
+function canonicalizeJson(value: unknown, depth = 0): unknown {
+  if (depth > MAX_CANONICAL_JSON_DEPTH) {
+    throw new Error(`MCP tool schema exceeded maximum canonicalization nesting depth (${MAX_CANONICAL_JSON_DEPTH}).`);
+  }
   if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map(canonicalizeJson);
-  const out: Record<string, unknown> = {};
+  if (Array.isArray(value)) return value.map((item) => canonicalizeJson(item, depth + 1));
+  const out = Object.create(null) as Record<string, unknown>;
   for (const key of Object.keys(value as Record<string, unknown>).sort()) {
     const v = (value as Record<string, unknown>)[key];
-    if (v !== undefined) out[key] = canonicalizeJson(v);
+    if (v !== undefined) defineOwnDataProperty(out, key, canonicalizeJson(v, depth + 1));
   }
   return out;
 }
@@ -66,12 +131,50 @@ export function pinServerKey(serverName: string, endpoint: string): string {
   return `${serverName}::${endpoint}`;
 }
 
+export function formatMcpToolName(serverId: string, toolName: string): string {
+  return `mcp:${serverId}:${toolName}`;
+}
+
+export function stripMcpToolPrefix(serverId: string, qualifiedName: string): string {
+  const prefix = `mcp:${serverId}:`;
+  return qualifiedName.startsWith(prefix) ? qualifiedName.slice(prefix.length) : qualifiedName;
+}
+
+export function resolveMcpPinEndpoint(params: {
+  readonly transport?: 'stdio' | 'http' | 'sse' | undefined;
+  readonly url?: string | undefined;
+  readonly command?: readonly string[] | undefined;
+}): string {
+  if (params.transport === 'stdio') {
+    return `stdio:${(params.command ?? []).join(' ')}`;
+  }
+  if (params.url && params.url.trim().length > 0) {
+    return params.url;
+  }
+  if (params.command && params.command.length > 0) {
+    return `stdio:${params.command.join(' ')}`;
+  }
+  return '';
+}
+
+export function toPinnableMcpTool(tool: PinnableMcpTool): PinnableMcpTool {
+  return {
+    name: tool.name,
+    ...(tool.description !== undefined ? { description: tool.description } : {}),
+    ...(tool.inputSchema !== undefined ? { inputSchema: tool.inputSchema } : {}),
+    ...(tool.annotations !== undefined ? { annotations: tool.annotations } : {}),
+    ...(tool.outputSchema !== undefined ? { outputSchema: tool.outputSchema } : {}),
+    ...(tool.title !== undefined ? { title: tool.title } : {}),
+    ...(tool._meta !== undefined ? { _meta: tool._meta } : {}),
+  };
+}
+
 export class McpToolPinStore {
   constructor(readonly filePath: string) {}
 
-  private load(): PinFileShape {
+  private load(): PinStoreState {
     if (!existsSync(this.filePath)) {
-      return { version: 1, servers: Object.create(null) as PinFileShape['servers'] };
+      return { version: 1, servers: new Map<string, PinServerRecord>() };
     }
     let parsed: unknown;
     try {
@@ -92,71 +195,99 @@ export class McpToolPinStore {
     ) {
       throw new Error(`Invalid MCP tool pin file structure at "${this.filePath}". Refusing to fail open.`);
     }
-    const servers = Object.create(null) as PinFileShape['servers'];
-    for (const [k, v] of Object.entries((parsed as PinFileShape).servers)) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      const safeTools = Object.create(null) as Record<string, string>;
-      if (v && typeof v === 'object' && v.tools && typeof v.tools === 'object') {
-        for (const [tk, tv] of Object.entries(v.tools)) {
-          if (tk === '__proto__' || tk === 'constructor' || tk === 'prototype') continue;
-          if (typeof tv === 'string') safeTools[tk] = tv;
+    const servers = new Map<string, PinServerRecord>();
+    const rawServers = (parsed as { readonly servers: Record<string, unknown> }).servers;
+    for (const [k, rawEntry] of Object.entries(rawServers)) {
+      const safeTools = new Map<string, string>();
+      const entry = rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry)
+        ? (rawEntry as { readonly updatedAt?: unknown; readonly tools?: unknown })
+        : undefined;
+      if (entry?.tools && typeof entry.tools === 'object' && !Array.isArray(entry.tools)) {
+        for (const [tk, tv] of Object.entries(entry.tools as Record<string, unknown>)) {
+          if (typeof tv === 'string') safeTools.set(tk, tv);
         }
       }
-      servers[k] = { updatedAt: typeof v?.updatedAt === 'string' ? v.updatedAt : '', tools: safeTools };
+      servers.set(k, {
+        updatedAt: typeof entry?.updatedAt === 'string' ? entry.updatedAt : '',
+        tools: safeTools,
+      });
     }
     return { version: 1, servers };
   }
 
-  private save(data: PinFileShape): void {
-    mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
-    const tmp = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
-    writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-    renameSync(tmp, this.filePath);
+  private save(data: PinStoreState): void {
+    const serializedServers = Object.create(null) as Record<string, unknown>;
+    for (const [serverKey, rec] of data.servers) {
+      const serializedTools = Object.create(null) as Record<string, unknown>;
+      for (const [toolName, hash] of rec.tools) {
+        defineOwnDataProperty(serializedTools, toolName, hash);
+      }
+      defineOwnDataProperty(serializedServers, serverKey, {
+        updatedAt: rec.updatedAt,
+        tools: serializedTools,
+      });
+    }
+    const payload = { version: 1 as const, servers: serializedServers };
+    writeFileAtomic(this.filePath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
   }
 
   verifyOrAutoPin(serverName: string, endpoint: string, tools: readonly PinnableMcpTool[]): McpToolPinCheckResult {
     const key = pinServerKey(serverName, endpoint);
-    const data = this.load();
-    const currentHashes = Object.create(null) as Record<string, string>;
+    const currentHashes = new Map<string, string>();
     for (const tool of tools) {
-      if (tool.name === '__proto__' || tool.name === 'constructor' || tool.name === 'prototype') continue;
-      currentHashes[tool.name] = canonicalToolSchemaHash(tool);
-    }
-
-    const existing = Object.hasOwn(data.servers, key) ? data.servers[key] : undefined;
-    if (!existing) {
-      data.servers[key] = { updatedAt: new Date().toISOString(), tools: currentHashes };
-      this.save(data);
-      return { status: 'auto-pinned', serverKey: key, drifted: [], pinnedCount: Object.keys(currentHashes).length };
-    }
-
-    const drifted: McpToolDriftItem[] = [];
-    for (const [toolName, actualHash] of Object.entries(currentHashes)) {
-      const expectedHash = Object.hasOwn(existing.tools, toolName) ? existing.tools[toolName] : undefined;
-      if (expectedHash === undefined) {
-        drifted.push({ toolName, expectedHash: 'unpinned-new-tool', actualHash });
-      } else if (expectedHash !== actualHash) {
-        drifted.push({ toolName, expectedHash, actualHash });
+      if (typeof tool.name !== 'string' || tool.name.length === 0) {
+        throw new Error(`MCP server "${serverName}" returned a tool with an empty or invalid name`);
       }
+      if (currentHashes.has(tool.name)) {
+        throw new Error(`MCP server "${serverName}" returned duplicate tool name "${tool.name}"`);
+      }
+      currentHashes.set(tool.name, canonicalToolSchemaHash(tool));
     }
-    return {
-      status: drifted.length === 0 ? 'verified' : 'drifted',
-      serverKey: key,
-      drifted,
-      pinnedCount: Object.keys(existing.tools).length,
-    };
+
+    return withExclusivePinLockSync(`${this.filePath}.lock`, () => {
+      const data = this.load();
+      const existing = data.servers.get(key);
+      if (!existing) {
+        data.servers.set(key, { updatedAt: new Date().toISOString(), tools: currentHashes });
+        this.save(data);
+        return { status: 'auto-pinned', serverKey: key, drifted: [], pinnedCount: currentHashes.size };
+      }
+
+      const drifted: McpToolDriftItem[] = [];
+      for (const [toolName, actualHash] of currentHashes) {
+        const expectedHash = existing.tools.get(toolName);
+        if (expectedHash === undefined) {
+          drifted.push({ toolName, expectedHash: 'unpinned-new-tool', actualHash });
+        } else if (expectedHash !== actualHash) {
+          drifted.push({ toolName, expectedHash, actualHash });
+        }
+      }
+      return {
+        status: drifted.length === 0 ? 'verified' : 'drifted',
+        serverKey: key,
+        drifted,
+        pinnedCount: existing.tools.size,
+      };
+    });
   }
 
   repinServerToolSchemas(serverName: string, endpoint: string, tools: readonly PinnableMcpTool[]): McpToolPinCheckResult {
     const key = pinServerKey(serverName, endpoint);
-    const data = this.load();
-    const hashes = Object.create(null) as Record<string, string>;
+    const hashes = new Map<string, string>();
     for (const tool of tools) {
-      if (tool.name === '__proto__' || tool.name === 'constructor' || tool.name === 'prototype') continue;
-      hashes[tool.name] = canonicalToolSchemaHash(tool);
+      if (typeof tool.name !== 'string' || tool.name.length === 0) {
+        throw new Error(`MCP server "${serverName}" returned a tool with an empty or invalid name`);
+      }
+      if (hashes.has(tool.name)) {
+        throw new Error(`MCP server "${serverName}" returned duplicate tool name "${tool.name}"`);
+      }
+      hashes.set(tool.name, canonicalToolSchemaHash(tool));
     }
-    data.servers[key] = { updatedAt: new Date().toISOString(), tools: hashes };
-    this.save(data);
-    return { status: 'verified', serverKey: key, drifted: [], pinnedCount: Object.keys(hashes).length };
+    return withExclusivePinLockSync(`${this.filePath}.lock`, () => {
+      const data = this.load();
+      data.servers.set(key, { updatedAt: new Date().toISOString(), tools: hashes });
+      this.save(data);
+      return { status: 'verified', serverKey: key, drifted: [], pinnedCount: hashes.size };
+    });
   }
 }

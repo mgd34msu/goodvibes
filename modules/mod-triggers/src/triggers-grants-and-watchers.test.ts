@@ -560,8 +560,14 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       const outSame = engine.evaluateDetailed('secret.ev', payload1, 20_000);
       expect(outSame.map((o) => o.rule.id)).not.toContain(changedRule.id);
 
-      // Different secret payload2 produces IDENTICAL redacted text, yet MUST fire `changed` because original hash differs!
-      const outDiff = engine.evaluateDetailed('secret.ev', payload2, 30_000);
+      // Different secret payload2 produces IDENTICAL redacted text, so `changed` MUST NOT fire
+      // (never persist or compare hashes of unredacted secrets!).
+      const outDiffSecretOnly = engine.evaluateDetailed('secret.ev', payload2, 30_000);
+      expect(outDiffSecretOnly.map((o) => o.rule.id)).not.toContain(changedRule.id);
+
+      // Non-secret change after char 512 MUST still fire `changed` because full redacted text hash differs!
+      const payload3 = `BOUNDARY: ${'a'.repeat(474)} ${syntheticPat2} trailing-after-512-changed`;
+      const outDiff = engine.evaluateDetailed('secret.ev', payload3, 35_000);
       expect(outDiff.map((o) => o.rule.id)).toContain(changedRule.id);
       const changedOut = outDiff.find((o) => o.rule.id === changedRule.id)!;
       expect(changedOut.observation.text).toContain('[REDACTED_GITHUB_TOKEN]');
@@ -2017,6 +2023,179 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       }
     } finally {
       dbDisp.close();
+    }
+  });
+
+  test('Wave 5B: persistent mod_trigger_origin_sessions loop-breaker survives restart with TTL pruning and global maxConcurrentTriggerRuns storm cap', async () => {
+    const db = new Database(':memory:');
+    try {
+      const baseNow = Date.now() - 10_000;
+      const eng1 = new TriggerEngine(db, { originSessionTtlMs: 60_000, maxConcurrentTriggerRuns: 2 });
+      expect(eng1.getMaxConcurrentTriggerRuns()).toBe(2);
+
+      const rule = eng1.create({
+        name: 'Build failure alert',
+        eventType: 'build.failed',
+        contains: 'error',
+        actionPrompt: 'Investigate build error',
+      });
+
+      // 1. Mark trigger origin session & propagate to child session; verify persistence across restart
+      eng1.markTriggerOriginSession('sess_trig_root', { triggerId: rule.id, now: baseNow });
+      expect(eng1.propagateTriggerOriginSession('sess_trig_root', 'sess_trig_child', { now: baseNow + 1_000 })).toBe(true);
+      expect(eng1.propagateTriggerOriginSession('sess_non_trigger', 'sess_other', { now: baseNow + 1_000 })).toBe(false);
+
+      // Re-instantiate TriggerEngine against same SQLite DB (simulating daemon restart)
+      const eng2 = new TriggerEngine(db, { originSessionTtlMs: 60_000, maxConcurrentTriggerRuns: 2 });
+      expect(eng2.isTriggerOriginSession('sess_trig_root', baseNow + 5_000)).toBe(true);
+      expect(eng2.isTriggerOriginSession('sess_trig_child', baseNow + 5_000)).toBe(true);
+      expect(eng2.isTriggerOriginSession('sess_normal_user', baseNow + 5_000)).toBe(false);
+
+      // Events originating from a trigger origin session (or its child) MUST NOT re-fire triggers!
+      expect(eng2.evaluateDetailed('build.failed', 'fatal error', baseNow + 6_000, 'sess_trig_root')).toEqual([]);
+      expect(eng2.evaluateDetailed('build.failed', 'fatal error', baseNow + 6_000, 'sess_trig_child')).toEqual([]);
+      // Normal user session fires normally
+      expect(eng2.evaluateDetailed('build.failed', 'fatal error', baseNow + 6_000, 'sess_normal_user')).toHaveLength(1);
+
+      // TTL expiration + pruning
+      expect(eng2.isTriggerOriginSession('sess_trig_root', baseNow + 61_000)).toBe(false);
+      expect(eng2.pruneExpiredOriginSessions(baseNow + 61_000)).toBe(2);
+      expect(eng2.listTriggerOriginSessions(baseNow + 61_000)).toEqual([]);
+
+      // 2. Global maxConcurrentTriggerRuns storm cap bounds concurrent prompt trigger runs
+      let activeEngine: TriggerEngine | null = null;
+      const gates: Array<() => void> = [];
+      const startedPrompts: string[] = [];
+      const stormCapped: string[] = [];
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createTriggersModule(
+        db,
+        (e) => { activeEngine = e; },
+        {
+          maxConcurrentTriggerRuns: 2,
+          onPromptTrigger: async (outcome) => {
+            startedPrompts.push(outcome.firingId);
+            await new Promise<void>((r) => { gates.push(r); });
+          },
+          onStormCapped: (outcome) => {
+            stormCapped.push(outcome.firingId);
+          },
+        },
+      );
+      mod.setup({
+        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      // Launch 3 concurrent trigger evaluations while maxConcurrentTriggerRuns === 2
+      const p1 = rpcs.get('triggers.evaluate')!({ eventType: 'build.failed', payloadText: 'error 1' });
+      const p2 = rpcs.get('triggers.evaluate')!({ eventType: 'build.failed', payloadText: 'error 2' });
+      const p3 = rpcs.get('triggers.evaluate')!({ eventType: 'build.failed', payloadText: 'error 3' });
+
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(activeEngine!.getActiveTriggerRunCount()).toBe(2);
+      expect(startedPrompts).toHaveLength(2);
+      expect(stormCapped).toHaveLength(1);
+
+      // Also verify grant execution refuses when all slots are saturated
+      const grant = activeEngine!.registerGrant({
+        id: 'grant_storm_test',
+        description: 'Echo test',
+        command: 'echo',
+        args: ['hi'],
+        confirmedBy: 'owner',
+      });
+      activeEngine!.create({
+        name: 'Grant storm rule',
+        eventType: 'grant.storm',
+        contains: 'go',
+        actionPrompt: 'Run echo',
+        grantId: grant.id,
+        grantDigest: grant.digest,
+      });
+      const grantStorm = await activeEngine!.evaluateAndExecute('grant.storm', 'go');
+      expect(grantStorm).toHaveLength(1);
+      expect(grantStorm[0]!.grantResult?.ok).toBe(false);
+      expect(grantStorm[0]!.grantResult?.refused).toBe(true);
+      expect(grantStorm[0]!.grantResult?.error).toMatch(/storm cap/i);
+
+      // Release slots -> count returns to 0
+      while (gates.length > 0) gates.shift()!();
+      await Promise.all([p1, p2, p3]);
+      expect(activeEngine!.getActiveTriggerRunCount()).toBe(0);
+
+      mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('onPromptTrigger acquires exactly one slot (working at maxConcurrentTriggerRuns === 1) and supports transferSlotOwnership + idempotent releaseSlot', async () => {
+    const db = new Database(':memory:');
+    try {
+      let activeEngine: TriggerEngine | null = null;
+      const dispatched: Array<{ readonly firingId: string; readonly releaseSlot: () => void }> = [];
+      const capped: string[] = [];
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createTriggersModule(
+        db,
+        (e) => { activeEngine = e; },
+        {
+          maxConcurrentTriggerRuns: 1,
+          onPromptTrigger: (outcome, ctx) => {
+            expect(ctx.slotAcquired).toBe(true);
+            // Slot 1/1 is held by mod-triggers; no second acquisition needed
+            expect(activeEngine!.getActiveTriggerRunCount()).toBe(1);
+            ctx.transferSlotOwnership();
+            dispatched.push({ firingId: outcome.firingId, releaseSlot: ctx.releaseSlot });
+          },
+          onStormCapped: (outcome) => {
+            capped.push(outcome.firingId);
+          },
+        },
+      );
+      mod.setup({
+        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      await rpcs.get('triggers.create')!({
+        name: 'Single slot trigger',
+        eventType: 'deploy.alert',
+        operator: 'contains',
+        targetValue: 'FAIL',
+        actionPrompt: 'Investigate failure',
+        cooldownMs: 0,
+      });
+
+      // 1. First trigger acquires the single slot and transfers ownership to the detached turn
+      await rpcs.get('triggers.evaluate')!({ eventType: 'deploy.alert', payloadText: 'FAIL #1' });
+      expect(dispatched).toHaveLength(1);
+      expect(capped).toHaveLength(0);
+      expect(activeEngine!.getActiveTriggerRunCount()).toBe(1);
+
+      // 2. While the detached turn still owns slot 1/1, a second trigger is storm-capped
+      await rpcs.get('triggers.evaluate')!({ eventType: 'deploy.alert', payloadText: 'FAIL #2' });
+      expect(dispatched).toHaveLength(1);
+      expect(capped).toHaveLength(1);
+      expect(activeEngine!.getActiveTriggerRunCount()).toBe(1);
+
+      // 3. Releasing via releaseSlot() (including duplicate calls) returns active count to 0
+      dispatched[0]!.releaseSlot();
+      dispatched[0]!.releaseSlot();
+      expect(activeEngine!.getActiveTriggerRunCount()).toBe(0);
+
+      // 4. Subsequent trigger now fires cleanly
+      await rpcs.get('triggers.evaluate')!({ eventType: 'deploy.alert', payloadText: 'FAIL #3' });
+      expect(dispatched).toHaveLength(2);
+      expect(activeEngine!.getActiveTriggerRunCount()).toBe(1);
+      dispatched[1]!.releaseSlot();
+      expect(activeEngine!.getActiveTriggerRunCount()).toBe(0);
+
+      mod.dispose?.();
+    } finally {
+      db.close();
     }
   });
 });

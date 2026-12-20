@@ -1107,4 +1107,156 @@ describe('mod-hooks', () => {
       db.close();
     }
   });
+
+  test('C8 #3 & #10: forwards requireOsContainment boundary to command hooks and fails closed on invalid decision, non-boolean allow, +json/text/json, and non-JSON pre-stage HTTP responses', async () => {
+    const db = new Database(':memory:');
+    try {
+      // 1. Finding #3: requireOsContainment threads boundary: 'required' vs 'host-allowed'
+      let requireContain = true;
+      const seenBoundaries: Array<'host-allowed' | 'required' | undefined> = [];
+      const eng = new HookChainEngine(db, {
+        requireOsContainment: () => requireContain,
+      });
+      eng.register({
+        name: 'cmd-boundary-check',
+        stage: 'pre-tool',
+        toolPattern: 'boundary_tool',
+        action: 'allow',
+        message: 'check boundary',
+        runner: 'command',
+        command: 'echo ok',
+      });
+      const r1 = await eng.dispatchAsync('pre-tool', 'boundary_tool', {
+        cwd: process.cwd(),
+        commandRunner: async (_cmd, _stdin, opts) => {
+          seenBoundaries.push(opts.boundary);
+          return { exitCode: 0, stdout: '{"decision":"allow"}', stderr: '', timedOut: false };
+        },
+      });
+      expect(r1.allowed).toBe(true);
+      requireContain = false;
+      const r2 = await eng.dispatchAsync('pre-tool', 'boundary_tool', {
+        cwd: process.cwd(),
+        commandRunner: async (_cmd, _stdin, opts) => {
+          seenBoundaries.push(opts.boundary);
+          return { exitCode: 0, stdout: '{"decision":"allow"}', stderr: '', timedOut: false };
+        },
+      });
+      expect(r2.allowed).toBe(true);
+      expect(seenBoundaries).toEqual(['required', 'host-allowed']);
+
+      // 2. Finding #10: Command hook fails closed on non-boolean `allow` ("false", 0, null) and invalid `decision`
+      eng.clear();
+      eng.register({
+        name: 'cmd-strict-json',
+        stage: 'pre-tool',
+        toolPattern: 'cmd_json_*',
+        action: 'allow',
+        message: 'strict json',
+        runner: 'command',
+        command: 'echo ok',
+      });
+      for (const badStdout of [
+        '{"allow":"false"}',
+        '{"allow":0}',
+        '{"allow":null}',
+        '{"decision":"block"}',
+        '{"decision":"DENY"}',
+      ]) {
+        const res = await eng.dispatchAsync('pre-tool', 'cmd_json_test', {
+          cwd: process.cwd(),
+          commandRunner: async () => ({ exitCode: 0, stdout: badStdout, stderr: '', timedOut: false }),
+        });
+        expect(res.allowed, `command stdout ${badStdout} must fail closed`).toBe(false);
+        expect(res.decision).toBe('deny');
+      }
+
+      // 3. Finding #10: HTTP hook fails closed on invalid decision, non-boolean allow, +json/text/json deny, and non-JSON pre-stage Content-Type
+      eng.clear();
+      eng.register({
+        name: 'http-strict-json',
+        stage: 'pre-tool',
+        toolPattern: 'http_json_*',
+        action: 'allow',
+        message: 'strict http json',
+        runner: 'http',
+        url: 'https://hooks.example.test/strict',
+      });
+      for (const badBody of [
+        '{"decision":"block"}',
+        '{"decision":"DENY"}',
+        '{"decision":"reject"}',
+        '{"allow":"false"}',
+        '{"allow":0}',
+        '{"allow":null}',
+      ]) {
+        const res = await eng.dispatchAsync('pre-tool', 'http_json_bad', {
+          fetchImpl: (async () =>
+            new Response(badBody, { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch,
+        });
+        expect(res.allowed, `HTTP body ${badBody} must fail closed`).toBe(false);
+        expect(res.decision).toBe('deny');
+      }
+
+      // Structured +json and text/json Content-Types MUST be parsed (not silently skipped as allow!)
+      for (const ct of [
+        'application/problem+json',
+        'application/vnd.policy+json; charset=utf-8',
+        'text/json; charset=utf-8',
+      ]) {
+        const denyRes = await eng.dispatchAsync('pre-tool', 'http_json_ct', {
+          fetchImpl: (async () =>
+            new Response(JSON.stringify({ decision: 'deny', reason: 'Denied via +json' }), {
+              status: 200,
+              headers: { 'content-type': ct },
+            })) as unknown as typeof fetch,
+        });
+        expect(denyRes.allowed, `Content-Type ${ct} deny must block`).toBe(false);
+        expect(denyRes.decision).toBe('deny');
+        expect(denyRes.reason).toBe('Denied via +json');
+
+        const allowRes = await eng.dispatchAsync('pre-tool', 'http_json_ct', {
+          fetchImpl: (async () =>
+            new Response(JSON.stringify({ decision: 'allow' }), {
+              status: 200,
+              headers: { 'content-type': ct },
+            })) as unknown as typeof fetch,
+        });
+        expect(allowRes.allowed, `Content-Type ${ct} allow should succeed`).toBe(true);
+      }
+
+      // Unexpected non-JSON Content-Type on blocking pre-* stage MUST fail closed
+      const plainPreRes = await eng.dispatchAsync('pre-tool', 'http_json_plain', {
+        fetchImpl: (async () =>
+          new Response('{"decision":"deny"}', {
+            status: 200,
+            headers: { 'content-type': 'text/plain; charset=utf-8' },
+          })) as unknown as typeof fetch,
+      });
+      expect(plainPreRes.allowed).toBe(false);
+      expect(plainPreRes.decision).toBe('deny');
+      expect(plainPreRes.reason).toMatch(/non-JSON Content-Type/i);
+
+      // Non-blocking post-tool stage with text/plain cancels cleanly and allows
+      eng.register({
+        name: 'http-post-plain',
+        stage: 'post-tool',
+        toolPattern: 'post_plain',
+        action: 'allow',
+        message: 'audit',
+        runner: 'http',
+        url: 'https://hooks.example.test/audit',
+      });
+      const plainPostRes = await eng.dispatchAsync('post-tool', 'post_plain', {
+        fetchImpl: (async () =>
+          new Response('ok', {
+            status: 200,
+            headers: { 'content-type': 'text/plain' },
+          })) as unknown as typeof fetch,
+      });
+      expect(plainPostRes.allowed).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
 });

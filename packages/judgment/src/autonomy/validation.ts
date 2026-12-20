@@ -74,7 +74,13 @@ function parse(value: unknown): JevDecision {
   const extra = outcome === 'revise' ? ['next'] : outcome === 'defer' ? ['until'] : [];
   const record = object(value, ['schemaVersion', 'decisionId', 'binding', 'judgmentDecisionIds', 'evidence', 'summary', 'outcome', ...extra]);
   if (record.outcome !== outcome) return fail();
-  if (record.schemaVersion !== 1 || typeof record.summary !== 'string' || [...record.summary].length > 2000 || !/\S/u.test(record.summary)) return fail();
+  if (
+    record.schemaVersion !== 1
+    || typeof record.summary !== 'string'
+    || record.summary.length > 4000
+    || [...record.summary].length > 2000
+    || !/\S/u.test(record.summary)
+  ) return fail();
   const common = {
     schemaVersion: 1 as const,
     decisionId: refString(record.decisionId),

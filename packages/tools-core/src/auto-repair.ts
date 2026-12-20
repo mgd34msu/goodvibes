@@ -1,6 +1,20 @@
 import type { JudgmentPort } from '@goodvibes/judgment';
+import { redactLocalText } from '@goodvibes/redaction';
 import type { JsonSchemaObject } from './json-schema.ts';
 import { booleanValueBattery, paramFillBattery } from './batteries.ts';
+
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function setSafeOwnProp(obj: Record<string, unknown>, key: string, value: unknown): boolean {
+  if (FORBIDDEN_PROTO_KEYS.has(key)) return false;
+  Object.defineProperty(obj, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+  return true;
+}
 
 /**
  * Two-phase tool-argument auto-repair + unknown-parameter Levenshtein typo hints,
@@ -46,12 +60,20 @@ function normalizeEnumSpelling(s: string): string {
 
 function getProperties(schema: JsonSchemaObject | undefined): Record<string, JsonSchemaObject> | undefined {
   if (!schema || !isPlainObject(schema['properties'])) return undefined;
-  return schema['properties'] as Record<string, JsonSchemaObject>;
+  const raw = schema['properties'] as Record<string, unknown>;
+  const safe: Record<string, JsonSchemaObject> = Object.create(null) as Record<string, JsonSchemaObject>;
+  let hasAny = false;
+  for (const [k, v] of Object.entries(raw)) {
+    if (FORBIDDEN_PROTO_KEYS.has(k) || !isPlainObject(v)) continue;
+    safe[k] = v as JsonSchemaObject;
+    hasAny = true;
+  }
+  return hasAny ? safe : undefined;
 }
 
 function getRequired(schema: JsonSchemaObject | undefined): string[] {
   if (!schema || !Array.isArray(schema['required'])) return [];
-  return schema['required'].filter((x): x is string => typeof x === 'string');
+  return schema['required'].filter((x): x is string => typeof x === 'string' && !FORBIDDEN_PROTO_KEYS.has(x));
 }
 
 function getEnumValues(schema: JsonSchemaObject | undefined): string[] | undefined {
@@ -103,30 +125,32 @@ function renameCaseAndAliases(
 
   // Rule 6: snake_case / camelCase variants
   for (const key of Object.keys(obj)) {
-    if (declaredSet.has(key)) continue;
+    if (FORBIDDEN_PROTO_KEYS.has(key) || declaredSet.has(key)) continue;
     const snake = toSnakeCase(key);
     const camel = toCamelCase(key);
     const target = declaredSet.has(snake) ? snake : (declaredSet.has(camel) ? camel : undefined);
-    if (target && (!Object.hasOwn(obj, target) || obj[target] === undefined)) {
-      obj[target] = obj[key];
-      delete obj[key];
-      repairs.push(`Renamed '${key}' -> '${target}'`);
+    if (target && !FORBIDDEN_PROTO_KEYS.has(target) && (!Object.hasOwn(obj, target) || obj[target] === undefined)) {
+      if (setSafeOwnProp(obj, target, obj[key])) {
+        delete obj[key];
+        repairs.push(`Renamed '${key}' -> '${target}'`);
+      }
     }
   }
 
   // Rule 7: cross-tool alias families (only when schema declares exactly one member of the family)
   for (const key of Object.keys(obj)) {
-    if (declaredSet.has(key)) continue;
+    if (FORBIDDEN_PROTO_KEYS.has(key) || declaredSet.has(key)) continue;
     const normKey = toSnakeCase(key);
     for (const family of ALIAS_FAMILIES) {
       if (!family.includes(normKey)) continue;
-      const matchingDeclared = declared.filter((d) => family.includes(toSnakeCase(d)));
+      const matchingDeclared = declared.filter((d) => !FORBIDDEN_PROTO_KEYS.has(d) && family.includes(toSnakeCase(d)));
       if (matchingDeclared.length === 1) {
         const target = matchingDeclared[0]!;
         if (!Object.hasOwn(obj, target) || obj[target] === undefined) {
-          obj[target] = obj[key];
-          delete obj[key];
-          repairs.push(`Aliased '${key}' -> '${target}'`);
+          if (setSafeOwnProp(obj, target, obj[key])) {
+            delete obj[key];
+            repairs.push(`Aliased '${key}' -> '${target}'`);
+          }
         }
       }
       break;
@@ -135,6 +159,7 @@ function renameCaseAndAliases(
 
   // Recurse into nested objects and array items
   for (const [k, propSchema] of Object.entries(props)) {
+    if (FORBIDDEN_PROTO_KEYS.has(k) || !isPlainObject(propSchema)) continue;
     const val = Object.hasOwn(obj, k) ? obj[k] : undefined;
     if (isPlainObject(val)) {
       renameCaseAndAliases(val, propSchema, repairs);
@@ -209,6 +234,7 @@ function repairShapesAndScalars(
   if (!props) return;
 
   for (const [k, propSchema] of Object.entries(props)) {
+    if (FORBIDDEN_PROTO_KEYS.has(k) || !isPlainObject(propSchema)) continue;
     const val = Object.hasOwn(obj, k) ? obj[k] : undefined;
     if (val === undefined || val === null) continue;
     const expected = getSchemaType(propSchema);
@@ -220,7 +246,7 @@ function repairShapesAndScalars(
         try {
           const parsed: unknown = JSON.parse(trimmed);
           if (isPlainObject(parsed)) {
-            obj[k] = parsed;
+            setSafeOwnProp(obj, k, parsed);
             repairs.push(`Parsed JSON object string for '${k}'`);
           }
         } catch {
@@ -231,14 +257,16 @@ function repairShapesAndScalars(
         if (subProps) {
           const req = getRequired(propSchema);
           const stringFields = Object.entries(subProps)
-            .filter(([, s]) => getSchemaType(s) === 'string')
+            .filter(([name, s]) => !FORBIDDEN_PROTO_KEYS.has(name) && getSchemaType(s) === 'string')
             .map(([name]) => name);
           const wrapField =
             req.length === 1 && stringFields.includes(req[0]!)
               ? req[0]!
               : (req.length === 0 && stringFields.length > 0 ? stringFields[0]! : undefined);
-          if (wrapField) {
-            obj[k] = { [wrapField]: val };
+          if (wrapField && !FORBIDDEN_PROTO_KEYS.has(wrapField)) {
+            const wrapped: Record<string, unknown> = {};
+            setSafeOwnProp(wrapped, wrapField, val);
+            setSafeOwnProp(obj, k, wrapped);
             repairs.push(`Wrapped string for '${k}' into { ${wrapField} }`);
           }
         }
@@ -248,18 +276,18 @@ function repairShapesAndScalars(
         try {
           const parsed: unknown = JSON.parse(val.trim());
           if (Array.isArray(parsed)) {
-            obj[k] = parsed;
+            setSafeOwnProp(obj, k, parsed);
             repairs.push(`Parsed JSON array string for '${k}'`);
           } else {
-            obj[k] = [val];
+            setSafeOwnProp(obj, k, [val]);
             repairs.push(`Wrapped scalar '${k}' into single-element array`);
           }
         } catch {
-          obj[k] = [val];
+          setSafeOwnProp(obj, k, [val]);
           repairs.push(`Wrapped scalar '${k}' into single-element array`);
         }
       } else {
-        obj[k] = [val];
+        setSafeOwnProp(obj, k, [val]);
         repairs.push(`Wrapped scalar '${k}' into single-element array`);
       }
     }
@@ -272,7 +300,7 @@ function repairShapesAndScalars(
       if (PLAIN_DECIMAL_RE.test(trimmed)) {
         const num = Number(trimmed);
         if (Number.isFinite(num) && (expected === 'number' || Number.isInteger(num))) {
-          obj[k] = num;
+          setSafeOwnProp(obj, k, num);
           repairs.push(`Coerced decimal string '${k}' -> ${num}`);
         }
       }
@@ -282,10 +310,10 @@ function repairShapesAndScalars(
     if (expected === 'boolean' && typeof cur === 'string') {
       const trimmed = cur.trim();
       if (trimmed === 'true') {
-        obj[k] = true;
+        setSafeOwnProp(obj, k, true);
         repairs.push(`Coerced '${k}' -> true`);
       } else if (trimmed === 'false') {
-        obj[k] = false;
+        setSafeOwnProp(obj, k, false);
         repairs.push(`Coerced '${k}' -> false`);
       } else if (trimmed.length > 0) {
         pendingBooleans.push({ target: obj, key: k, raw: trimmed });
@@ -298,13 +326,13 @@ function repairShapesAndScalars(
       const lower = cur.toLowerCase();
       const ciMatch = enumVals.find((e) => e.toLowerCase() === lower);
       if (ciMatch) {
-        obj[k] = ciMatch;
+        setSafeOwnProp(obj, k, ciMatch);
         repairs.push(`Normalized enum '${k}': '${cur}' -> '${ciMatch}'`);
       } else {
         const norm = normalizeEnumSpelling(cur);
         const normMatches = enumVals.filter((e) => normalizeEnumSpelling(e) === norm);
         if (normMatches.length === 1) {
-          obj[k] = normMatches[0]!;
+          setSafeOwnProp(obj, k, normMatches[0]!);
           repairs.push(`Normalized enum '${k}': '${cur}' -> '${normMatches[0]!}'`);
         }
       }
@@ -427,7 +455,10 @@ export async function repairToolCall(
   toolName: string,
   rawArgs: Record<string, unknown>,
   schema: JsonSchemaObject | undefined,
-  options?: { readonly judgmentPort?: JudgmentPort | undefined },
+  options?: {
+    readonly judgmentPort?: JudgmentPort | undefined;
+    readonly secretValues?: readonly string[] | undefined;
+  },
 ): Promise<AutoRepairResult> {
   const phase1 = formatRepairs(toolName, rawArgs, schema);
   const args = phase1.args;
@@ -440,16 +471,18 @@ export async function repairToolCall(
       warnings.push(`Skipped semantic boolean coercion for ${phase1.pendingBooleans.map((b) => b.key).join(', ')} (no decision port configured).`);
     } else {
       for (const item of phase1.pendingBooleans) {
+        if (FORBIDDEN_PROTO_KEYS.has(item.key)) continue;
         try {
           const run = await booleanValueBattery.run(options.judgmentPort, {
             tool: toolName,
             param: item.key,
-            raw: item.raw,
+            raw: redactLocalText(item.raw, options.secretValues),
           });
           const reading = run.readings.value;
           if (reading.outcome === 'act' && (reading.choice === 'true' || reading.choice === 'false')) {
-            item.target[item.key] = reading.choice === 'true';
-            repairs.push(`Semantically coerced '${item.key}' ('${item.raw}') -> ${reading.choice}`);
+            if (setSafeOwnProp(item.target, item.key, reading.choice === 'true')) {
+              repairs.push(`Semantically coerced '${item.key}' ('${item.raw}') -> ${reading.choice}`);
+            }
           }
         } catch {
           warnings.push(`Decision reading failed for boolean param '${item.key}'.`);
@@ -463,25 +496,28 @@ export async function repairToolCall(
   if (props && options?.judgmentPort) {
     const required = getRequired(schema);
     const missingReqStrings = required.filter(
-      (r) => (!Object.hasOwn(args, r) || args[r] === undefined) && Object.hasOwn(props, r) && getSchemaType(props[r]) === 'string',
+      (r) => !FORBIDDEN_PROTO_KEYS.has(r) && (!Object.hasOwn(args, r) || args[r] === undefined) && Object.hasOwn(props, r) && getSchemaType(props[r]) === 'string',
     );
-    const spareStrings = Object.keys(args).filter((k) => !Object.hasOwn(props, k) && typeof args[k] === 'string');
+    const spareStrings = Object.keys(args).filter(
+      (k) => !FORBIDDEN_PROTO_KEYS.has(k) && !Object.hasOwn(props, k) && typeof args[k] === 'string',
+    );
     if (missingReqStrings.length === 1 && spareStrings.length === 1) {
       const targetKey = missingReqStrings[0]!;
       const spareKey = spareStrings[0]!;
       const candidate = structuredClone(args);
-      candidate[targetKey] = candidate[spareKey];
+      setSafeOwnProp(candidate, targetKey, candidate[spareKey]);
       delete candidate[spareKey];
       try {
         const run = await paramFillBattery.run(options.judgmentPort, {
           tool: toolName,
-          original: JSON.stringify(rawArgs),
-          repaired: JSON.stringify(candidate),
+          original: redactLocalText(JSON.stringify(rawArgs), options.secretValues),
+          repaired: redactLocalText(JSON.stringify(candidate), options.secretValues),
         });
         if (run.readings.preserves_intent.outcome === 'act' && run.readings.preserves_intent.verdict === 'yes') {
-          args[targetKey] = args[spareKey];
-          delete args[spareKey];
-          repairs.push(`Mapped spare string '${spareKey}' -> required '${targetKey}'`);
+          if (setSafeOwnProp(args, targetKey, args[spareKey])) {
+            delete args[spareKey];
+            repairs.push(`Mapped spare string '${spareKey}' -> required '${targetKey}'`);
+          }
         }
       } catch {
         warnings.push(`Decision reading failed while mapping '${spareKey}' -> '${targetKey}'.`);

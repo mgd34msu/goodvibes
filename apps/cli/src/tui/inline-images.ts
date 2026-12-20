@@ -10,6 +10,82 @@ export type InlineImageProtocol = 'kitty' | 'iterm2' | 'none';
 
 export const KITTY_CHUNK_SIZE = 4096;
 export const MAX_INLINE_IMAGE_BASE64_BYTES = 8 * 1024 * 1024;
+export const MAX_INLINE_IMAGES_PER_BATCH = 4;
+export const MAX_INLINE_IMAGE_BATCH_BASE64_BYTES = 12 * 1024 * 1024;
+
+export type AllowedRasterImageMediaType = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+
+export function normalizeAllowedRasterMediaType(raw: string | undefined): AllowedRasterImageMediaType | null {
+  const base = (raw ?? 'image/png').split(';', 1)[0]!.trim().toLowerCase();
+  if (base === 'image/png') return 'image/png';
+  if (base === 'image/jpeg' || base === 'image/jpg') return 'image/jpeg';
+  if (base === 'image/gif') return 'image/gif';
+  if (base === 'image/webp') return 'image/webp';
+  return null;
+}
+
+/**
+ * Inspect the decoded leading bytes of a base64 image payload and return the verified raster
+ * image format (`image/png`, `image/jpeg`, `image/gif`, `image/webp`), or `null` if invalid/unknown.
+ */
+export function detectRasterImageMagicFromBase64(b64: string): AllowedRasterImageMediaType | null {
+  if (!b64 || b64.length < 4) return null;
+  // First 24 base64 chars decode to up to 18 bytes — sufficient for PNG (8), JPEG (3), GIF (6), and WebP (12).
+  const prefixLen = Math.min(b64.length, 24);
+  const alignedLen = prefixLen - (prefixLen % 4);
+  const sample = alignedLen >= 4 ? b64.slice(0, alignedLen) : b64;
+  let bytes: Buffer;
+  try {
+    bytes = Buffer.from(sample, 'base64');
+  } catch {
+    return null;
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes.length >= 8
+    && bytes[0] === 0x89
+    && bytes[1] === 0x50
+    && bytes[2] === 0x4e
+    && bytes[3] === 0x47
+    && bytes[4] === 0x0d
+    && bytes[5] === 0x0a
+    && bytes[6] === 0x1a
+    && bytes[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  // JPEG: FF D8 FF
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  // GIF: GIF87a or GIF89a
+  if (
+    bytes.length >= 6
+    && bytes[0] === 0x47
+    && bytes[1] === 0x49
+    && bytes[2] === 0x46
+    && bytes[3] === 0x38
+    && (bytes[4] === 0x37 || bytes[4] === 0x39)
+    && bytes[5] === 0x61
+  ) {
+    return 'image/gif';
+  }
+  // WebP: RIFF....WEBP
+  if (
+    bytes.length >= 12
+    && bytes[0] === 0x52
+    && bytes[1] === 0x49
+    && bytes[2] === 0x46
+    && bytes[3] === 0x46
+    && bytes[8] === 0x57
+    && bytes[9] === 0x45
+    && bytes[10] === 0x42
+    && bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
 
 export interface InlineImagePayload {
   readonly base64: string;
@@ -121,13 +197,20 @@ export function renderInlineImage(
   }
   const columns = opts?.columns ?? 48;
   const rows = opts?.rows;
-  const media = (payload.mediaType ?? 'image/png').split(';', 1)[0]!.trim().toLowerCase();
+  const declaredMedia = normalizeAllowedRasterMediaType(payload.mediaType);
+  if (!declaredMedia) {
+    return `[Image: ${alt}]`;
+  }
+  const detectedMedia = detectRasterImageMagicFromBase64(b64);
+  if (!detectedMedia || detectedMedia !== declaredMedia) {
+    return `[Image: ${alt}]`;
+  }
 
   if (protocol === 'kitty') {
-    if (media === 'image/png') {
+    if (detectedMedia === 'image/png') {
       return encodeKittyGraphics(b64, { columns, rows });
     }
-    // Kitty f=100 only accepts PNG; WezTerm also supports iTerm2 OSC 1337 for non-PNG
+    // Kitty f=100 only accepts PNG; WezTerm also supports iTerm2 OSC 1337 for non-PNG raster images
     if ((env['TERM_PROGRAM'] ?? '').toLowerCase() === 'wezterm') {
       return encodeITerm2Image(b64, { columns, rows });
     }
@@ -146,10 +229,16 @@ export function emitToolResultImages(
   const protocol = opts?.protocol ?? detectInlineImageProtocol(opts?.env ?? process.env);
   if (protocol === 'none') return [];
   const emitted: string[] = [];
+  let batchBase64Bytes = 0;
   for (const img of images) {
-    const seq = renderInlineImage(img, { ...opts, protocol });
+    if (emitted.length >= MAX_INLINE_IMAGES_PER_BATCH) break;
+    const b64 = cleanBase64(img.base64);
+    if (!b64 || b64.length > MAX_INLINE_IMAGE_BASE64_BYTES) continue;
+    if (batchBase64Bytes + b64.length > MAX_INLINE_IMAGE_BATCH_BASE64_BYTES) continue;
+    const seq = renderInlineImage({ ...img, base64: b64 }, { ...opts, protocol });
     // Never write raw fallback text (`[Image: ...]`) out-of-band into an alt-screen compositor
     if (seq.startsWith('\x1b')) {
+      batchBase64Bytes += b64.length;
       write(`${seq}\n`);
       emitted.push(seq);
     }

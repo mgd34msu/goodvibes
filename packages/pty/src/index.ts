@@ -1,10 +1,27 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, type SessionEvent } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
-import { assertSafeWorkspaceDir, buildSanitizedEnv } from '@goodvibes/sandbox';
+import { redactLocalText, StreamingSecretScrubber } from '@goodvibes/redaction';
+import {
+  assertSafeWorkspaceDir,
+  assertWithinWorkspace,
+  buildSanitizedEnv,
+  type SandboxBackend,
+  wrapContainedCommand,
+} from '@goodvibes/sandbox';
+
+export interface PtyAccessContext {
+  /** Authenticated principal identity (e.g. `owner`, `device:<id>`, `session:<id>`). */
+  readonly principalId?: string | undefined;
+  /** Optional conversation/session binding for session-scoped principals or PTYs. */
+  readonly sessionId?: string | undefined;
+  /** True only for trusted owner / admin principals allowed to access any unscoped PTY. */
+  readonly isAdmin?: boolean | undefined;
+  /** Optional registered workspace roots permitted for non-admin callers. */
+  readonly allowedWorkspaceRoots?: readonly string[] | undefined;
+}
 
 export interface PtySessionInfo {
   readonly ptyId: string;
@@ -16,6 +33,30 @@ export interface PtySessionInfo {
   readonly isNativePty: boolean;
   readonly createdAt: number;
   readonly exitCode?: number | undefined;
+  readonly sandboxBackend?: SandboxBackend | undefined;
+  readonly containmentStatus?: 'active' | 'unavailable' | 'host' | undefined;
+  readonly ownerPrincipalId?: string | undefined;
+  readonly sessionId?: string | undefined;
+  readonly workspaceRoot?: string | undefined;
+}
+
+export interface PtyManagerOptions {
+  /**
+   * Enforce OS-level containment (`bwrap` / Seatbelt / Landlock) for every PTY spawned by this manager.
+   * Accepts a boolean or a live predicate (e.g. `() => policy.requiresOsContainment()`).
+   * When true, `create()` fails closed with `ContainmentUnavailableError` if no OS sandbox backend is available.
+   */
+  readonly requireOsContainment?: boolean | (() => boolean) | undefined;
+  /** Prefer OS sandbox wrapping (`bwrap` / Seatbelt / Landlock) even when containment is not strictly required. */
+  readonly useBubblewrap?: boolean | undefined;
+  /** Require OS network namespace / sandbox isolation for spawned PTY shells. */
+  readonly isolateNetwork?: boolean | undefined;
+  /**
+   * Optional live resolver returning the caller's principal/session/workspace context
+   * (e.g. backed by `AsyncLocalStorage` in the daemon). When set, every PTY is bound to its
+   * owner principal/session/workspace and cross-session / non-admin hijacking is rejected fail-closed.
+   */
+  readonly resolveCallerContext?: (() => PtyAccessContext | undefined) | undefined;
 }
 
 interface BunTerminalLike {
@@ -24,19 +65,59 @@ interface BunTerminalLike {
   close(): void;
 }
 
+interface EscapeStripState {
+  pendingEsc?: boolean | undefined;
+  inDangerousEscape?: boolean | undefined;
+  inDangerousEscapeIsOsc?: boolean | undefined;
+  dangerousEscapeSawEsc?: boolean | undefined;
+  inC1Csi?: boolean | undefined;
+  scrubber?: StreamingSecretScrubber | undefined;
+  latestSecrets?: readonly string[] | undefined;
+  vtPendingCr?: boolean | undefined;
+  vtLineRaw?: string | undefined;
+  vtLineEmitted?: string | undefined;
+  vtLineVisibleLen?: number | undefined;
+  vtLineHasEdit?: boolean | undefined;
+  vtInPemBlock?: boolean | undefined;
+}
+
 interface ActivePty {
   info: PtySessionInfo;
   proc: Bun.Subprocess;
   terminal?: BunTerminalLike | undefined;
-  stdinPipe?: { write(data: string | Uint8Array): unknown } | undefined;
+  stdinPipe?: { write(data: string | Uint8Array): unknown; end?: () => unknown } | undefined;
   buffer: string;
-  /** Bounded ephemeral overlap window (max 512 chars, cleared on exit/kill) for cross-chunk secret detection. */
+  /** Retained for state shape compatibility; cross-chunk holdback is managed inside StreamingSecretScrubber. */
   rawTail: string;
   totalChars: number;
-  /** Cross-chunk escape state for stripping dangerous terminal control sequences (OSC/DCS/APC/PM/SOS). */
+  scrubber?: StreamingSecretScrubber | undefined;
+  latestSecrets?: readonly string[] | undefined;
+  /** Cross-chunk escape and VT line-edit state for native PTY stream. */
   pendingEsc?: boolean | undefined;
   inDangerousEscape?: boolean | undefined;
+  inDangerousEscapeIsOsc?: boolean | undefined;
   dangerousEscapeSawEsc?: boolean | undefined;
+  inC1Csi?: boolean | undefined;
+  vtPendingCr?: boolean | undefined;
+  vtLineRaw?: string | undefined;
+  vtLineEmitted?: string | undefined;
+  vtLineVisibleLen?: number | undefined;
+  vtLineHasEdit?: boolean | undefined;
+  vtInPemBlock?: boolean | undefined;
+  /** Active pipe reader cancellation callbacks so kill/exit can never hang drainPromise. */
+  cancelReaders?: Array<() => void> | undefined;
+  /** Active pipe drain promise so kill() can await cancellation before resolving. */
+  drainPromise?: Promise<unknown> | undefined;
+  /** Linux `/proc/<rootPid>/stat` starttime captured at spawn to prevent PID-reuse signaling. */
+  rootStartTime?: string | undefined;
+  /** True only when `proc.pid` is verified to own its own process group (`setsid` / `pgrp === pid`). */
+  isProcessGroupLeader: boolean;
+  /** Session orphans snapshotted as soon as `proc.exited` fires (before pipe drain completes). */
+  exitOrphans?: TrackedProcess[] | undefined;
+  /** Set synchronously as soon as proc.exited resolves (before pipe drain completes). */
+  exited: boolean;
+  /** Set synchronously at the start of kill() to suppress late output/exit events and archiving. */
+  killed: boolean;
 }
 
 export interface PtyStreamingRedactionState {
@@ -45,7 +126,17 @@ export interface PtyStreamingRedactionState {
   totalChars: number;
   pendingEsc?: boolean | undefined;
   inDangerousEscape?: boolean | undefined;
+  inDangerousEscapeIsOsc?: boolean | undefined;
   dangerousEscapeSawEsc?: boolean | undefined;
+  inC1Csi?: boolean | undefined;
+  scrubber?: StreamingSecretScrubber | undefined;
+  latestSecrets?: readonly string[] | undefined;
+  vtPendingCr?: boolean | undefined;
+  vtLineRaw?: string | undefined;
+  vtLineEmitted?: string | undefined;
+  vtLineVisibleLen?: number | undefined;
+  vtLineHasEdit?: boolean | undefined;
+  vtInPemBlock?: boolean | undefined;
 }
 
 interface ExitedPtySnapshot {
@@ -55,41 +146,138 @@ interface ExitedPtySnapshot {
 }
 
 const ALLOWED_SHELL_BASENAMES = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ash', 'ksh', 'nu', 'pwsh']);
+const BUSYBOX_SH_ALIASES = new Set(['sh', 'ash']);
 const MAX_ACTIVE_PTY_SESSIONS = 16;
+const MAX_ACTIVE_PTY_PER_PRINCIPAL = 4;
+const MAX_ACTIVE_PTY_PER_SESSION = 4;
 const MAX_EXITED_PTY_SNAPSHOTS = 32;
+const MAX_EMIT_CHUNK_CHARS = 16 * 1024;
+const MAX_PTY_WRITE_BYTES = 64 * 1024;
+const DRAIN_AFTER_EXIT_TIMEOUT_MS = 2_000;
+const KILL_GRACE_MS = 1_500;
+const KILL_HARD_WAIT_MS = 3_000;
 
-const DANGEROUS_ESCAPE_RE = /\x1b\][\s\S]*?(?:\x07|\x1b\\|\x9c|$)|\x1b[PX^_][\s\S]*?(?:\x1b\\|\x07|\x9c|$)|[\x90\x98\x9d\x9e\x9f][\s\S]*?(?:\x9c|\x07|\x1b\\|$)/g;
-const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+const SAFE_PTY_ENV_ALLOWLIST = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'TERM',
+  'COLORTERM',
+  'LANG',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'TZ',
+  'EDITOR',
+  'VISUAL',
+  'PAGER',
+  'PWD',
+  'SHLVL',
+  'HOSTNAME',
+  'OSTYPE',
+  'DISPLAY',
+  'WAYLAND_DISPLAY',
+  'COLUMNS',
+  'LINES',
+  'NO_COLOR',
+  'FORCE_COLOR',
+  'CLICOLOR',
+  'CLICOLOR_FORCE',
+]);
+const SAFE_PTY_ENV_PREFIXES = ['LC_', 'XDG_'] as const;
+const URL_EMBEDDED_CREDENTIAL_RE = /[a-z][a-z0-9+.-]*:\/\/[^:@/\s]+:[^@/\s]+@/i;
+
+const DANGEROUS_ESCAPE_RE = /\x1b\][\s\S]*?(?:\x07|\x1b\\|\x9c|$)|\x1b[PX^_][\s\S]*?(?:\x1b\\|\x9c|$)|[\x90\x98\x9d\x9e\x9f][\s\S]*?(?:\x9c|\x07|\x1b\\|$)/g;
+const ANSI_CSI_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
 const ANSI_TWO_BYTE_RE = /\x1b(?:[()][A-Za-z0-9]|[@-Z\\-_])/g;
 const UNSAFE_CTRL_RE = /[\x00-\x07\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
+const MAX_VT_LINE_TRACK_CHARS = 8 * 1024;
+const VT_LINE_EDIT_CSI_RE = /\x1b\[[0-?]*[ -/]*[CDGJKPXZ@`a]/;
+const PEM_BEGIN_LINE_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
+const PEM_END_LINE_RE = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
+
+function isDangerousC1Introducer(ch: string): boolean {
+  return ch === '\x9d' || ch === '\x90' || ch === '\x98' || ch === '\x9e' || ch === '\x9f';
+}
+
+function isPromiseLike(val: unknown): val is PromiseLike<unknown> {
+  return val !== null && typeof val === 'object' && 'then' in val && typeof (val as { then?: unknown }).then === 'function';
+}
+
+function buildSafePtyEnv(
+  baseEnv: Record<string, string | undefined>,
+  overrides: Record<string, string | undefined>,
+  extraSecrets?: readonly string[],
+): Record<string, string> {
+  const sanitized = buildSanitizedEnv(baseEnv);
+  const filteredBase: Record<string, string> = {};
+  const nonTrivialSecrets = (extraSecrets ?? []).filter((s) => s.length >= 6);
+  for (const [k, v] of Object.entries(sanitized)) {
+    const upper = k.toUpperCase();
+    const allowed =
+      SAFE_PTY_ENV_ALLOWLIST.has(upper)
+      || SAFE_PTY_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix));
+    if (!allowed) continue;
+    if (URL_EMBEDDED_CREDENTIAL_RE.test(v)) continue;
+    if (nonTrivialSecrets.some((sec) => v.includes(sec))) continue;
+    if (redactLocalText(v, extraSecrets) !== v) continue;
+    filteredBase[k] = v;
+  }
+  return buildSanitizedEnv(filteredBase, overrides);
+}
 
 /**
  * Stateful streaming sanitizer that strips dangerous terminal control sequences
- * (OSC 52 clipboard/title injection, DCS/APC/PM/SOS payloads, and their 8-bit C1 forms)
- * even when split arbitrarily across chunk boundaries (e.g. `\x1b` at end of chunk 1 +
- * `]52;...` at start of chunk 2), while preserving printable text and benign SGR codes.
+ * (OSC 52 clipboard/title injection, DCS/APC/PM/SOS payloads, and their 8-bit C1 forms
+ * including `\x90` DCS, `\x98` SOS, `\x9b` CSI, `\x9c` ST, `\x9d` OSC, `\x9e` PM, `\x9f` APC)
+ * even when split arbitrarily across chunk boundaries or preceded by a stray ESC (`\x1b\x9d...`),
+ * while preserving printable text and benign 7-bit SGR codes.
  */
 function stripDangerousTerminalEscapesStreaming(
-  state: Pick<PtyStreamingRedactionState, 'pendingEsc' | 'inDangerousEscape' | 'dangerousEscapeSawEsc'>,
+  state: EscapeStripState,
   raw: string,
 ): string {
   let out = '';
   for (let i = 0; i < raw.length; i += 1) {
     const ch = raw[i]!;
+    const code = ch.charCodeAt(0);
+
+    if (state.inC1Csi) {
+      if (code >= 0x20 && code <= 0x3f) {
+        continue;
+      }
+      state.inC1Csi = false;
+      if (code >= 0x40 && code <= 0x7e) {
+        continue;
+      }
+      if (ch === '\x1b' || (code >= 0x80 && code <= 0x9f)) {
+        i -= 1;
+      }
+      continue;
+    }
+
     if (state.inDangerousEscape) {
       if (state.dangerousEscapeSawEsc) {
         state.dangerousEscapeSawEsc = false;
-        if (ch === '\\' || ch === '\x07' || ch === '\x9c') {
+        if (ch === '\\' || ch === '\x9c' || (ch === '\x07' && state.inDangerousEscapeIsOsc !== false)) {
           state.inDangerousEscape = false;
+          state.inDangerousEscapeIsOsc = false;
         } else if (ch === '\x1b') {
           state.dangerousEscapeSawEsc = true;
+        } else if (isDangerousC1Introducer(ch)) {
+          state.inDangerousEscapeIsOsc = ch === '\x9d';
         }
         continue;
       }
-      if (ch === '\x07' || ch === '\x9c') {
+      if (ch === '\x9c' || (ch === '\x07' && state.inDangerousEscapeIsOsc !== false)) {
         state.inDangerousEscape = false;
+        state.inDangerousEscapeIsOsc = false;
       } else if (ch === '\x1b') {
         state.dangerousEscapeSawEsc = true;
+      } else if (isDangerousC1Introducer(ch)) {
+        state.inDangerousEscapeIsOsc = ch === '\x9d';
       }
       continue;
     }
@@ -98,7 +286,24 @@ function stripDangerousTerminalEscapesStreaming(
       state.pendingEsc = false;
       if (ch === ']' || ch === 'P' || ch === 'X' || ch === '^' || ch === '_') {
         state.inDangerousEscape = true;
+        state.inDangerousEscapeIsOsc = ch === ']';
         state.dangerousEscapeSawEsc = false;
+        continue;
+      }
+      if (isDangerousC1Introducer(ch)) {
+        // Under ECMA-48 / VT500, an 8-bit C1 introducer cancels ESC and starts DCS/SOS/OSC/PM/APC.
+        state.inDangerousEscape = true;
+        state.inDangerousEscapeIsOsc = ch === '\x9d';
+        state.dangerousEscapeSawEsc = false;
+        continue;
+      }
+      if (ch === '\x9b') {
+        // 8-bit C1 CSI cancels pending ESC; strip the entire C1 CSI sequence.
+        state.inC1Csi = true;
+        continue;
+      }
+      if (ch === '\x9c' || (code >= 0x80 && code <= 0x9f)) {
+        // Drop cancelled ESC and stray C1 control byte (including ST `\x9c`).
         continue;
       }
       if (ch === '\x1b') {
@@ -114,9 +319,17 @@ function stripDangerousTerminalEscapesStreaming(
       state.pendingEsc = true;
       continue;
     }
-    if (ch === '\x9d' || ch === '\x90' || ch === '\x98' || ch === '\x9e' || ch === '\x9f') {
+    if (isDangerousC1Introducer(ch)) {
       state.inDangerousEscape = true;
+      state.inDangerousEscapeIsOsc = ch === '\x9d';
       state.dangerousEscapeSawEsc = false;
+      continue;
+    }
+    if (ch === '\x9b') {
+      state.inC1Csi = true;
+      continue;
+    }
+    if (ch === '\x9c') {
       continue;
     }
     out += ch;
@@ -143,45 +356,69 @@ export function sanitizeTerminalOutput(raw: string): string {
     clean = next;
   }
   // Apply basic VT line semantics (\r resets line column, \b deletes previous char on line)
+  // using a two-stack cursor (`left` before cursor, `right` reversed at/after cursor) for strict O(N) time/memory.
   const lines: string[] = [];
-  let current = '';
-  let col = 0;
+  const left: string[] = [];
+  const right: string[] = [];
+  const flushLine = (): string => {
+    let line = left.join('');
+    if (right.length > 0) {
+      right.reverse();
+      line += right.join('');
+    }
+    left.length = 0;
+    right.length = 0;
+    return line;
+  };
   for (let i = 0; i < clean.length; i += 1) {
     const ch = clean[i]!;
     if (ch === '\n') {
-      lines.push(current);
-      current = '';
-      col = 0;
+      lines.push(flushLine());
     } else if (ch === '\r') {
-      col = 0;
+      while (left.length > 0) {
+        right.push(left.pop()!);
+      }
     } else if (ch === '\b') {
-      if (col > 0) {
-        col -= 1;
-        current = current.slice(0, col) + current.slice(col + 1);
+      if (left.length > 0) {
+        left.pop();
       }
     } else if (ch === '\t') {
-      const spaces = '    ';
-      current = current.slice(0, col) + spaces + current.slice(col + spaces.length);
-      col += spaces.length;
-    } else {
-      if (col >= current.length) {
-        current += ch;
-      } else {
-        current = current.slice(0, col) + ch + current.slice(col + 1);
+      for (let k = 0; k < 4; k += 1) {
+        if (right.length > 0) right.pop();
+        left.push(' ');
       }
-      col += 1;
+    } else {
+      if (right.length > 0) right.pop();
+      left.push(ch);
     }
   }
-  if (current.length > 0 || lines.length === 0) {
-    lines.push(current);
+  if (left.length > 0 || right.length > 0 || lines.length === 0) {
+    lines.push(flushLine());
   }
   return lines.join('\n');
 }
 
 function validatePtyCwd(rawCwd: string): string {
-  const resolved = resolve(rawCwd.trim());
-  assertSafeWorkspaceDir(resolved, 'PTY working directory');
-  return resolved;
+  const trimmed = rawCwd.trim();
+  if (!trimmed) {
+    throw new Error('PTY working directory cannot be empty.');
+  }
+  const resolved = resolve(trimmed);
+  return assertSafeWorkspaceDir(resolved, 'PTY working directory');
+}
+
+function normalizeDimension(
+  value: number | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+  label: string,
+): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    throw new Error(`Invalid PTY ${label}: expected a finite positive number, received ${String(value)}`);
+  }
+  return Math.max(min, Math.min(max, Math.floor(value)));
 }
 
 const TRUSTED_SHELL_PREFIXES = [
@@ -210,106 +447,873 @@ function getEtcShells(): Set<string> {
 function validateShell(rawShell?: string): string {
   const explicit = Boolean(rawShell?.trim());
   const candidate = (rawShell?.trim() || process.env['SHELL'] || '/bin/sh').trim();
+  const rejectOrFallback = (message: string): string => {
+    if (explicit) {
+      throw new Error(message);
+    }
+    return '/bin/sh';
+  };
   if (!candidate) return '/bin/sh';
+  if (candidate.includes('\0')) {
+    return rejectOrFallback(`Invalid PTY shell path: "${candidate}"`);
+  }
   // Reject relative paths containing directory separators (e.g. `./sh`, `../bash`)
   if (candidate.includes('/') && !candidate.startsWith('/')) {
-    throw new Error(`Relative PTY shell path is not allowed: "${candidate}"`);
+    return rejectOrFallback(`Relative PTY shell path is not allowed: "${candidate}"`);
   }
   const base = basename(candidate);
   if (!ALLOWED_SHELL_BASENAMES.has(base)) {
-    throw new Error(`Unsupported PTY shell "${base}"; allowed shells: ${[...ALLOWED_SHELL_BASENAMES].join(', ')}`);
+    return rejectOrFallback(`Unsupported PTY shell "${base}"; allowed shells: ${[...ALLOWED_SHELL_BASENAMES].join(', ')}`);
   }
   const located = candidate.startsWith('/') ? candidate : Bun.which(candidate);
   if (!located || !existsSync(located)) {
-    if (explicit) {
-      throw new Error(`PTY shell not found: "${candidate}"`);
-    }
-    return '/bin/sh';
+    return rejectOrFallback(`PTY shell not found: "${candidate}"`);
   }
+  const normalizedLocated = resolve(located);
+  let canonicalLocated: string;
   let realShell: string;
   try {
-    realShell = realpathSync(located);
+    const realParent = realpathSync(dirname(normalizedLocated));
+    canonicalLocated = join(realParent, basename(normalizedLocated));
+    realShell = realpathSync(canonicalLocated);
   } catch {
-    if (explicit) {
-      throw new Error(`PTY shell could not be resolved: "${candidate}"`);
-    }
-    return '/bin/sh';
+    return rejectOrFallback(`PTY shell could not be resolved: "${candidate}"`);
   }
   const realBase = basename(realShell);
   const etcShells = getEtcShells();
   const inTrustedDir = TRUSTED_SHELL_PREFIXES.some((p) => realShell.startsWith(p));
-  if (!inTrustedDir && !etcShells.has(located) && !etcShells.has(realShell)) {
-    throw new Error(`Refused untrusted PTY shell path: "${candidate}"`);
+  const locatedInTrustedDir = TRUSTED_SHELL_PREFIXES.some((p) => canonicalLocated.startsWith(p));
+  if (!inTrustedDir && !etcShells.has(canonicalLocated) && !etcShells.has(realShell)) {
+    return rejectOrFallback(`Refused untrusted PTY shell path: "${candidate}"`);
+  }
+  // Support BusyBox/Alpine where `/bin/sh` or `/bin/ash` is a symlink to `/bin/busybox`.
+  // Preserve the canonicalized `canonicalLocated` (verified inside a trusted directory)
+  // so BusyBox dispatches the `sh`/`ash` applet via argv[0] without traversal/TOCTOU risk.
+  if (realBase === 'busybox' && BUSYBOX_SH_ALIASES.has(base) && (locatedInTrustedDir || etcShells.has(canonicalLocated))) {
+    return canonicalLocated;
   }
   if (!ALLOWED_SHELL_BASENAMES.has(realBase) && !etcShells.has(realShell)) {
-    throw new Error(`Unsupported resolved PTY shell "${realBase}"`);
+    return rejectOrFallback(`Unsupported resolved PTY shell "${realBase}"`);
   }
   return realShell;
 }
 
+function ensureStreamScrubber(
+  streamState: EscapeStripState,
+  extraSecrets?: readonly string[],
+): StreamingSecretScrubber {
+  streamState.latestSecrets = extraSecrets;
+  if (!streamState.scrubber) {
+    streamState.scrubber = new StreamingSecretScrubber({
+      getSecretValues: () => streamState.latestSecrets ?? [],
+    });
+  }
+  return streamState.scrubber;
+}
+
+function resetStreamScrubber(
+  streamState: EscapeStripState,
+  extraSecrets?: readonly string[],
+): StreamingSecretScrubber {
+  streamState.latestSecrets = extraSecrets;
+  streamState.scrubber = new StreamingSecretScrubber({
+    getSecretValues: () => streamState.latestSecrets ?? [],
+  });
+  return streamState.scrubber;
+}
+
+function appendRedactedToState(
+  state: PtyStreamingRedactionState,
+  emitted: string,
+  maxBufferChars: number,
+): string {
+  if (!emitted) return '';
+  state.buffer += emitted;
+  state.totalChars += emitted.length;
+  if (state.buffer.length > maxBufferChars) {
+    state.buffer = state.buffer.slice(-maxBufferChars);
+  }
+  return emitted;
+}
+
+/**
+ * Simulate single-line VT line editing (`\b`, `\r`, `\t`, and CSI horizontal cursor/erase
+ * sequences `C`/`D`/`G`/`K`/`P`) in O(N) time/memory to reconstruct the exact visible text
+ * a terminal displays on the current line.
+ */
+function simulateVtSingleLine(raw: string): string {
+  let clean = raw;
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = clean
+      .replace(/\x1b+(?=\x1b)/g, '')
+      .replace(DANGEROUS_ESCAPE_RE, '');
+    if (next === clean) break;
+    clean = next;
+  }
+  const left: string[] = [];
+  const right: string[] = [];
+  for (let i = 0; i < clean.length; i += 1) {
+    const ch = clean[i]!;
+    if (ch === '\x1b') {
+      const next = clean[i + 1];
+      if (next === '[') {
+        let j = i + 2;
+        let params = '';
+        while (j < clean.length) {
+          const code = clean.charCodeAt(j);
+          if (code >= 0x40 && code <= 0x7e) break;
+          params += clean[j]!;
+          j += 1;
+        }
+        if (j < clean.length) {
+          const finalCh = clean[j]!;
+          const firstParamRaw = params.split(';', 1)[0] ?? '';
+          const parsedParam = /^\d+$/.test(firstParamRaw) ? Number.parseInt(firstParamRaw, 10) : 0;
+          if (finalCh === 'D') {
+            const steps = Math.min(Math.max(1, parsedParam || 1), left.length);
+            for (let k = 0; k < steps; k += 1) {
+              right.push(left.pop()!);
+            }
+          } else if (finalCh === 'C' || finalCh === 'a') {
+            const steps = Math.min(Math.max(1, parsedParam || 1), MAX_VT_LINE_TRACK_CHARS);
+            for (let k = 0; k < steps; k += 1) {
+              if (right.length > 0) left.push(right.pop()!);
+              else if (left.length < MAX_VT_LINE_TRACK_CHARS) left.push(' ');
+            }
+          } else if (finalCh === 'G' || finalCh === '`') {
+            const targetCol = Math.min(Math.max(0, (parsedParam || 1) - 1), MAX_VT_LINE_TRACK_CHARS);
+            while (left.length > targetCol) {
+              right.push(left.pop()!);
+            }
+            while (left.length < targetCol) {
+              if (right.length > 0) left.push(right.pop()!);
+              else left.push(' ');
+            }
+          } else if (finalCh === 'K') {
+            if (parsedParam === 0) {
+              right.length = 0;
+            } else if (parsedParam === 1) {
+              left.length = 0;
+            } else if (parsedParam === 2) {
+              left.length = 0;
+              right.length = 0;
+            }
+          } else if (finalCh === 'P') {
+            const delCount = Math.min(Math.max(1, parsedParam || 1), right.length);
+            for (let k = 0; k < delCount; k += 1) {
+              right.pop();
+            }
+          } else if (finalCh === 'X') {
+            const eraseCount = Math.min(Math.max(1, parsedParam || 1), right.length);
+            for (let k = 0; k < eraseCount; k += 1) {
+              right[right.length - 1 - k] = ' ';
+            }
+          } else if (finalCh === '@') {
+            const insertCount = Math.min(
+              Math.max(1, parsedParam || 1),
+              Math.max(0, MAX_VT_LINE_TRACK_CHARS - (left.length + right.length)),
+            );
+            for (let k = 0; k < insertCount; k += 1) {
+              right.push(' ');
+            }
+          }
+          i = j;
+          continue;
+        }
+      } else if (next !== undefined) {
+        if ((next === '(' || next === ')') && i + 2 < clean.length) {
+          i += 2;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      continue;
+    }
+    if (ch === '\r') {
+      while (left.length > 0) {
+        right.push(left.pop()!);
+      }
+    } else if (ch === '\b') {
+      if (left.length > 0) {
+        left.pop();
+      }
+    } else if (ch === '\t') {
+      for (let k = 0; k < 4; k += 1) {
+        if (right.length > 0) right.pop();
+        if (left.length < MAX_VT_LINE_TRACK_CHARS) left.push(' ');
+      }
+    } else {
+      const code = ch.charCodeAt(0);
+      if (
+        (code <= 0x07)
+        || code === 0x0b
+        || code === 0x0c
+        || (code >= 0x0e && code <= 0x1f)
+        || (code >= 0x7f && code <= 0x9f)
+      ) {
+        continue;
+      }
+      if (right.length > 0) right.pop();
+      if (left.length < MAX_VT_LINE_TRACK_CHARS) {
+        left.push(ch);
+      }
+    }
+  }
+  let out = left.join('');
+  if (right.length > 0) {
+    right.reverse();
+    out += right.join('');
+  }
+  return out;
+}
+
+function resetVtLineState(streamState: EscapeStripState): void {
+  streamState.vtLineRaw = '';
+  streamState.vtLineEmitted = '';
+  streamState.vtLineVisibleLen = 0;
+  streamState.vtLineHasEdit = false;
+}
+
+function emitEditedLineDelta(
+  streamState: EscapeStripState,
+  targetText: string,
+  lineEnding: string,
+): string {
+  const prevEmitted = streamState.vtLineEmitted ?? '';
+  const prevVisibleLen = streamState.vtLineVisibleLen ?? 0;
+  let out: string;
+  if (prevEmitted.length === 0) {
+    out = `${targetText}${lineEnding}`;
+  } else if (targetText.startsWith(prevEmitted)) {
+    out = `${targetText.slice(prevEmitted.length)}${lineEnding}`;
+  } else {
+    const padLen = Math.max(0, prevVisibleLen - targetText.length);
+    out = `\r${targetText}${' '.repeat(padLen)}${lineEnding}`;
+  }
+  if (lineEnding) {
+    resetVtLineState(streamState);
+  } else {
+    streamState.vtLineEmitted = targetText.slice(-MAX_VT_LINE_TRACK_CHARS);
+    streamState.vtLineVisibleLen = Math.max(prevVisibleLen, targetText.length);
+  }
+  return out;
+}
+
 /**
  * Pure incremental cross-chunk secret redactor for streaming PTY output.
- * Preserves trailing non-secret text when a secret spans chunk boundaries and
- * keeps `totalChars` strictly monotonic with emitted chunk lengths so live
- * `pty.output` offsets match `PtyStreamWriter`.
+ * Uses `StreamingSecretScrubber` holdback plus stateful cross-chunk VT line-editing
+ * tracking (`\b`, standalone `\r`, and CSI cursor-edit sequences) so secrets split or
+ * reconstructed across chunk boundaries NEVER leak into live `pty.output` events or
+ * persisted SQLite `EventSink` rows, while keeping `totalChars` strictly monotonic and
+ * aligned with `state.buffer`.
  */
 export function applyStreamingChunkRedaction(
   state: PtyStreamingRedactionState,
   decoded: string,
   maxBufferChars: number,
   extraSecrets?: readonly string[],
+  escapeState?: EscapeStripState,
+  scrubberOverride?: StreamingSecretScrubber,
 ): string {
-  const safeDecoded = stripDangerousTerminalEscapesStreaming(state, decoded);
-  if (!safeDecoded) return '';
-  const rawBefore = state.rawTail;
-  const redactedBefore = redactLocalText(rawBefore, extraSecrets);
-  const combinedRaw = rawBefore + safeDecoded;
-  const redactedCombined = redactLocalText(combinedRaw, extraSecrets);
-  const singleChunk = redactLocalText(safeDecoded, extraSecrets);
-  state.rawTail = combinedRaw.slice(-512);
+  const streamState: EscapeStripState = escapeState ?? state;
+  state.latestSecrets = extraSecrets;
+  streamState.latestSecrets = extraSecrets;
 
-  let emittedChunk: string;
-  if (redactedCombined === redactedBefore + singleChunk) {
-    state.buffer += singleChunk;
-    state.totalChars += singleChunk.length;
-    emittedChunk = singleChunk;
-  } else {
-    let p = 0;
-    const maxP = Math.min(redactedBefore.length, redactedCombined.length);
-    while (p < maxP && redactedBefore.charCodeAt(p) === redactedCombined.charCodeAt(p)) {
-      p += 1;
-    }
-    const staleSuffix = redactedBefore.slice(p);
-    const newSuffix = redactedCombined.slice(p);
-    if (staleSuffix.length === 0) {
-      state.buffer += newSuffix;
-      state.totalChars += newSuffix.length;
-      emittedChunk = newSuffix;
-    } else if (state.buffer.endsWith(staleSuffix)) {
-      state.buffer = state.buffer.slice(0, state.buffer.length - staleSuffix.length) + newSuffix;
-      state.totalChars += newSuffix.length;
-      emittedChunk = newSuffix;
+  let safeDecoded = stripDangerousTerminalEscapesStreaming(streamState, decoded);
+  if (!safeDecoded) return '';
+
+  if (streamState.vtPendingCr) {
+    streamState.vtPendingCr = false;
+    safeDecoded = `\r${safeDecoded}`;
+  }
+  if (safeDecoded.endsWith('\r')) {
+    streamState.vtPendingCr = true;
+    safeDecoded = safeDecoded.slice(0, -1);
+  }
+  if (!safeDecoded) return '';
+
+  const getScrubber = (): StreamingSecretScrubber =>
+    scrubberOverride ?? ensureStreamScrubber(streamState, extraSecrets);
+
+  let totalEmitted = '';
+  let segStart = 0;
+  while (segStart <= safeDecoded.length) {
+    const nlIdx = safeDecoded.indexOf('\n', segStart);
+    const hasNewline = nlIdx !== -1;
+    let segBody: string;
+    let lineEnding: string;
+    if (hasNewline) {
+      if (nlIdx > segStart && safeDecoded[nlIdx - 1] === '\r') {
+        segBody = safeDecoded.slice(segStart, nlIdx - 1);
+        lineEnding = '\r\n';
+      } else {
+        segBody = safeDecoded.slice(segStart, nlIdx);
+        lineEnding = '\n';
+      }
+      segStart = nlIdx + 1;
     } else {
-      state.buffer += newSuffix;
-      state.totalChars += newSuffix.length;
-      emittedChunk = newSuffix;
+      segBody = safeDecoded.slice(segStart);
+      lineEnding = '';
+      segStart = safeDecoded.length + 1;
+    }
+
+    if (!segBody && !lineEnding) {
+      break;
+    }
+
+    streamState.vtLineRaw = `${streamState.vtLineRaw ?? ''}${segBody}`;
+    const hasEditInSeg =
+      segBody.includes('\b')
+      || segBody.includes('\r')
+      || VT_LINE_EDIT_CSI_RE.test(streamState.vtLineRaw);
+    if (streamState.vtLineRaw.length > MAX_VT_LINE_TRACK_CHARS * 2) {
+      streamState.vtLineRaw = simulateVtSingleLine(streamState.vtLineRaw).slice(-MAX_VT_LINE_TRACK_CHARS);
+    }
+
+    if (!streamState.vtLineHasEdit && !hasEditInSeg) {
+      const piece = `${segBody}${lineEnding}`;
+      const emitted = getScrubber().push(piece);
+      if (streamState.vtLineRaw.includes('-----') || streamState.vtInPemBlock) {
+        const plainForPem = simulateVtSingleLine(streamState.vtLineRaw);
+        if (PEM_BEGIN_LINE_RE.test(plainForPem)) {
+          streamState.vtInPemBlock = true;
+        }
+        if (PEM_END_LINE_RE.test(plainForPem)) {
+          streamState.vtInPemBlock = false;
+        }
+      }
+      if (lineEnding) {
+        resetVtLineState(streamState);
+      } else if (emitted) {
+        const nextEmitted = `${streamState.vtLineEmitted ?? ''}${emitted}`.slice(-MAX_VT_LINE_TRACK_CHARS);
+        streamState.vtLineEmitted = nextEmitted;
+        streamState.vtLineVisibleLen = Math.max(
+          streamState.vtLineVisibleLen ?? 0,
+          simulateVtSingleLine(nextEmitted).length,
+        );
+      }
+      totalEmitted += emitted;
+    } else {
+      if (!streamState.vtLineHasEdit) {
+        streamState.vtLineHasEdit = true;
+        if (!streamState.vtInPemBlock && !scrubberOverride) {
+          // Drop any held-back raw partial secret from this edited line so it can never be flushed raw.
+          resetStreamScrubber(streamState, extraSecrets);
+        }
+      }
+      const plainLine = simulateVtSingleLine(streamState.vtLineRaw);
+      if (streamState.vtInPemBlock) {
+        if (lineEnding) {
+          totalEmitted += getScrubber().push(`${plainLine}${lineEnding}`);
+          if (PEM_END_LINE_RE.test(plainLine)) {
+            streamState.vtInPemBlock = false;
+          }
+          resetVtLineState(streamState);
+        }
+      } else if (lineEnding) {
+        if (PEM_BEGIN_LINE_RE.test(plainLine)) {
+          streamState.vtInPemBlock = true;
+          const pemEmitted = getScrubber().push(`${plainLine}${lineEnding}`);
+          totalEmitted += emitEditedLineDelta(streamState, pemEmitted.replace(/\r?\n$/, ''), pemEmitted.endsWith('\n') ? lineEnding : '');
+          resetVtLineState(streamState);
+        } else {
+          const finalRedacted = redactLocalText(plainLine, extraSecrets);
+          totalEmitted += emitEditedLineDelta(streamState, finalRedacted, lineEnding);
+        }
+      } else {
+        const probe = new StreamingSecretScrubber({ secretValues: extraSecrets ?? [] });
+        const safePrefix = probe.push(plainLine);
+        if (safePrefix.length > 0 && safePrefix !== (streamState.vtLineEmitted ?? '')) {
+          totalEmitted += emitEditedLineDelta(streamState, safePrefix, '');
+        }
+      }
+    }
+
+    if (!hasNewline) break;
+  }
+
+  state.rawTail = '';
+  return appendRedactedToState(state, totalEmitted, maxBufferChars);
+}
+
+/**
+ * Flush any held-back non-secret tail from the streaming scrubber when a stream
+ * or PTY process reaches EOF.
+ */
+export function flushStreamingChunkRedaction(
+  state: PtyStreamingRedactionState,
+  maxBufferChars: number,
+  extraSecrets?: readonly string[],
+  scrubberOverride?: StreamingSecretScrubber,
+  escapeState?: EscapeStripState,
+): string {
+  const streamState: EscapeStripState = escapeState ?? state;
+  state.latestSecrets = extraSecrets;
+  streamState.latestSecrets = extraSecrets;
+  const scrubber = scrubberOverride ?? streamState.scrubber;
+  let totalFlushed = '';
+
+  if (streamState.vtLineHasEdit) {
+    const pendingCr = streamState.vtPendingCr ? '\r' : '';
+    streamState.vtPendingCr = false;
+    const plainLine = simulateVtSingleLine(`${streamState.vtLineRaw ?? ''}${pendingCr}`);
+    if (streamState.vtInPemBlock && scrubber) {
+      totalFlushed += scrubber.push(plainLine);
+      totalFlushed += scrubber.flush();
+    } else {
+      const finalRedacted = redactLocalText(plainLine, extraSecrets);
+      totalFlushed += emitEditedLineDelta(streamState, finalRedacted, '');
+    }
+    resetVtLineState(streamState);
+  } else {
+    if (streamState.vtPendingCr) {
+      streamState.vtPendingCr = false;
+      if (scrubber) {
+        totalFlushed += scrubber.push('\r');
+      } else {
+        totalFlushed += '\r';
+      }
+    }
+    if (scrubber) {
+      totalFlushed += scrubber.flush();
+    }
+    resetVtLineState(streamState);
+  }
+
+  state.rawTail = '';
+  return appendRedactedToState(state, totalFlushed, maxBufferChars);
+}
+
+/**
+ * Collect descendant PIDs on Linux via `/proc/<pid>/task/*\/children` (bottom-up)
+ * so child subtrees spawned inside pipe-fallback shells are terminated cleanly.
+ */
+function collectLinuxDescendantPids(rootPid: number): number[] {
+  if (process.platform !== 'linux' || !Number.isInteger(rootPid) || rootPid <= 1) return [];
+  const visited = new Set<number>([rootPid, process.pid]);
+  const order: number[] = [];
+  const walk = (pid: number): void => {
+    let tids: string[];
+    try {
+      tids = readdirSync(`/proc/${pid}/task`);
+    } catch {
+      return;
+    }
+    for (const tid of tids) {
+      let raw: string;
+      try {
+        raw = readFileSync(`/proc/${pid}/task/${tid}/children`, 'utf8');
+      } catch {
+        continue;
+      }
+      for (const token of raw.trim().split(/\s+/)) {
+        if (!token) continue;
+        const childPid = Number.parseInt(token, 10);
+        if (!Number.isInteger(childPid) || childPid <= 1 || visited.has(childPid)) continue;
+        visited.add(childPid);
+        walk(childPid);
+        order.push(childPid);
+      }
+    }
+  };
+  walk(rootPid);
+  return order;
+}
+
+interface LinuxProcStatInfo {
+  readonly pgrp?: number | undefined;
+  readonly sid?: number | undefined;
+  readonly startTime?: string | undefined;
+}
+
+function readLinuxProcStat(pid: number): LinuxProcStatInfo | undefined {
+  if (process.platform !== 'linux' || !Number.isInteger(pid) || pid <= 1) return undefined;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const closeIdx = stat.lastIndexOf(')');
+    if (closeIdx < 0) return undefined;
+    const fields = stat.slice(closeIdx + 1).trim().split(/\s+/);
+    // Field 3 (state) is fields[0]; field 5 (pgrp) is fields[2]; field 6 (session) is fields[3]; field 22 (starttime) is fields[19].
+    const pgrp = Number.parseInt(fields[2] ?? '', 10);
+    const sid = Number.parseInt(fields[3] ?? '', 10);
+    const startTime = fields[19] || undefined;
+    return {
+      ...(Number.isInteger(pgrp) && pgrp > 0 ? { pgrp } : {}),
+      ...(Number.isInteger(sid) && sid > 0 ? { sid } : {}),
+      ...(startTime !== undefined ? { startTime } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function readLinuxProcStartTime(pid: number): string | undefined {
+  return readLinuxProcStat(pid)?.startTime;
+}
+
+interface TrackedProcess {
+  readonly pid: number;
+  readonly startTime?: string | undefined;
+}
+
+function collectPosixPsRows(): Array<{ readonly pid: number; readonly ppid: number; readonly pgid: number }> {
+  if (process.platform === 'win32' || process.platform === 'linux') return [];
+  try {
+    const res = Bun.spawnSync(['ps', '-axo', 'pid=,ppid=,pgid='], {
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'ignore',
+    });
+    if (res.exitCode !== 0) return [];
+    const text = new TextDecoder().decode(res.stdout);
+    const rows: Array<{ readonly pid: number; readonly ppid: number; readonly pgid: number }> = [];
+    for (const rawLine of text.split(/\r?\n/)) {
+      const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s*$/.exec(rawLine);
+      if (!m) continue;
+      const pid = Number.parseInt(m[1]!, 10);
+      const ppid = Number.parseInt(m[2]!, 10);
+      const pgid = Number.parseInt(m[3]!, 10);
+      if (Number.isInteger(pid) && pid > 1) {
+        rows.push({ pid, ppid, pgid });
+      }
+    }
+    return rows;
+  } catch {
+    return [];
+  }
+}
+
+function collectBsdDescendantPids(rootPid: number): number[] {
+  if (process.platform === 'win32' || process.platform === 'linux' || !Number.isInteger(rootPid) || rootPid <= 1) {
+    return [];
+  }
+  const rows = collectPosixPsRows();
+  if (rows.length === 0) return [];
+  const childrenByParent = new Map<number, number[]>();
+  for (const row of rows) {
+    let list = childrenByParent.get(row.ppid);
+    if (!list) {
+      list = [];
+      childrenByParent.set(row.ppid, list);
+    }
+    list.push(row.pid);
+  }
+  const visited = new Set<number>([rootPid, process.pid]);
+  const order: number[] = [];
+  const walk = (pid: number): void => {
+    const children = childrenByParent.get(pid);
+    if (!children) return;
+    for (const childPid of children) {
+      if (!Number.isInteger(childPid) || childPid <= 1 || visited.has(childPid)) continue;
+      visited.add(childPid);
+      walk(childPid);
+      order.push(childPid);
+    }
+  };
+  walk(rootPid);
+  return order;
+}
+
+function collectBsdSessionOrphans(sessionLeaderPid: number): TrackedProcess[] {
+  if (process.platform === 'win32' || process.platform === 'linux' || !Number.isInteger(sessionLeaderPid) || sessionLeaderPid <= 1) {
+    return [];
+  }
+  const rows = collectPosixPsRows();
+  if (rows.length === 0) return [];
+  const childrenByParent = new Map<number, number[]>();
+  const seeds: number[] = [];
+  for (const row of rows) {
+    let list = childrenByParent.get(row.ppid);
+    if (!list) {
+      list = [];
+      childrenByParent.set(row.ppid, list);
+    }
+    list.push(row.pid);
+    if (row.pgid === sessionLeaderPid && row.pid !== process.pid && row.pid !== sessionLeaderPid) {
+      seeds.push(row.pid);
     }
   }
-  if (state.buffer.length > maxBufferChars) {
-    state.buffer = state.buffer.slice(-maxBufferChars);
+  const visited = new Set<number>([sessionLeaderPid, process.pid]);
+  const order: TrackedProcess[] = [];
+  const walk = (pid: number): void => {
+    const children = childrenByParent.get(pid);
+    if (children) {
+      for (const childPid of children) {
+        if (!Number.isInteger(childPid) || childPid <= 1 || visited.has(childPid)) continue;
+        visited.add(childPid);
+        walk(childPid);
+        order.push({ pid: childPid });
+      }
+    }
+  };
+  for (const seedPid of seeds) {
+    if (visited.has(seedPid)) continue;
+    visited.add(seedPid);
+    walk(seedPid);
+    order.push({ pid: seedPid });
   }
-  return emittedChunk;
+  return order;
+}
+
+function snapshotProcessSubtree(rootPid: number, expectedRootStartTime?: string): TrackedProcess[] {
+  if (process.platform === 'linux') {
+    if (expectedRootStartTime !== undefined && readLinuxProcStartTime(rootPid) !== expectedRootStartTime) {
+      return [];
+    }
+    const pids = collectLinuxDescendantPids(rootPid);
+    return pids.map((pid) => {
+      const startTime = readLinuxProcStartTime(pid);
+      return startTime !== undefined ? { pid, startTime } : { pid };
+    });
+  }
+  if (process.platform !== 'win32') {
+    return collectBsdDescendantPids(rootPid).map((pid) => ({ pid }));
+  }
+  return [];
+}
+
+function collectSessionOrphans(sessionLeaderPid: number, leaderStartTime?: string): TrackedProcess[] {
+  if (process.platform === 'linux') {
+    return collectLinuxSessionOrphans(sessionLeaderPid, leaderStartTime);
+  }
+  if (process.platform !== 'win32') {
+    return collectBsdSessionOrphans(sessionLeaderPid);
+  }
+  return [];
+}
+
+function isLinuxRootPidRecycled(rootPid: number | undefined, rootStartTime: string | undefined): boolean {
+  if (process.platform !== 'linux' || typeof rootPid !== 'number' || rootPid <= 1 || rootStartTime === undefined) {
+    return false;
+  }
+  const currentStart = readLinuxProcStartTime(rootPid);
+  return currentStart !== undefined && currentStart !== rootStartTime;
+}
+
+/**
+ * Collect surviving processes on Linux belonging to a PTY session or process group
+ * (`sid === sessionLeaderPid || pgrp === sessionLeaderPid`) whose starttime is >= `leaderStartTime`,
+ * enabling safe orphan reaping on both native PTYs and `setsid`-wrapped pipe-fallback shells even
+ * after the root shell exits.
+ */
+function collectLinuxSessionOrphans(sessionLeaderPid: number, leaderStartTime?: string): TrackedProcess[] {
+  if (process.platform !== 'linux' || !Number.isInteger(sessionLeaderPid) || sessionLeaderPid <= 1) {
+    return [];
+  }
+  let leaderStartBig: bigint | undefined;
+  if (leaderStartTime && /^\d+$/.test(leaderStartTime)) {
+    leaderStartBig = BigInt(leaderStartTime);
+  }
+  let entries: string[];
+  try {
+    entries = readdirSync('/proc');
+  } catch {
+    return [];
+  }
+  const out: TrackedProcess[] = [];
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number.parseInt(name, 10);
+    if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid || pid === sessionLeaderPid) continue;
+    const st = readLinuxProcStat(pid);
+    if (!st || (st.sid !== sessionLeaderPid && st.pgrp !== sessionLeaderPid)) continue;
+    if (leaderStartBig !== undefined && st.startTime && /^\d+$/.test(st.startTime)) {
+      if (BigInt(st.startTime) < leaderStartBig) continue;
+    }
+    out.push(st.startTime !== undefined ? { pid, startTime: st.startTime } : { pid });
+  }
+  return out;
+}
+
+function isSameProcessAlive(procInfo: TrackedProcess): boolean {
+  if (procInfo.pid <= 1 || procInfo.pid === process.pid) return false;
+  if (process.platform === 'linux' && procInfo.startTime !== undefined) {
+    const currentStart = readLinuxProcStartTime(procInfo.pid);
+    if (currentStart !== procInfo.startTime) return false;
+  }
+  try {
+    process.kill(procInfo.pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+function isRootProcessStillSame(
+  proc: Bun.Subprocess,
+  rootStartTime: string | undefined,
+  exited: boolean,
+): boolean {
+  if (exited) return false;
+  const pid = proc.pid;
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 1 || pid === process.pid) {
+    return false;
+  }
+  if (process.platform === 'linux' && rootStartTime !== undefined) {
+    return readLinuxProcStartTime(pid) === rootStartTime;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+function isProcessGroupAlive(pgid: number): boolean {
+  if (process.platform === 'win32' || !Number.isInteger(pgid) || pgid <= 1 || pgid === process.pid) {
+    return false;
+  }
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+function signalTrackedProcesses(tracked: readonly TrackedProcess[], signal: NodeJS.Signals): void {
+  for (const desc of tracked) {
+    if (!isSameProcessAlive(desc)) continue;
+    try { process.kill(desc.pid, signal); } catch { /* already exited */ }
+  }
+}
+
+interface SignalSubtreeOptions {
+  readonly extraTracked?: readonly TrackedProcess[] | undefined;
+  readonly rootStartTime?: string | undefined;
+  readonly rootAliveAndSame: boolean;
+  readonly isProcessGroupLeader: boolean;
+}
+
+function signalProcessSubtree(
+  proc: Bun.Subprocess,
+  signal: NodeJS.Signals,
+  opts: SignalSubtreeOptions,
+): void {
+  const pid = proc.pid;
+  if (process.platform !== 'win32' && typeof pid === 'number' && pid > 1) {
+    const merged = new Map<number, TrackedProcess>();
+    if (opts.extraTracked) {
+      for (const item of opts.extraTracked) {
+        merged.set(item.pid, item);
+      }
+    }
+    if (opts.rootAliveAndSame) {
+      for (const item of snapshotProcessSubtree(pid, opts.rootStartTime)) {
+        if (!merged.has(item.pid)) {
+          merged.set(item.pid, item);
+        }
+      }
+    }
+    // Terminate verified descendants first (bottom-up) so pipe-mode grandchildren cannot hold pipes open
+    signalTrackedProcesses([...merged.values()], signal);
+    // Signal the entire process group ONLY when the root process is still the original live
+    // process group leader (never after rootPid exited/reaped to eliminate PID-reuse hazard).
+    if (opts.rootAliveAndSame && opts.isProcessGroupLeader && pid !== process.pid) {
+      const liveStat = process.platform === 'linux' ? readLinuxProcStat(pid) : undefined;
+      if (process.platform !== 'linux' || liveStat?.pgrp === pid) {
+        try { process.kill(-pid, signal); } catch { /* ignore if not pgid leader */ }
+      }
+    }
+  }
+  if (opts.rootAliveAndSame) {
+    try { proc.kill(signal); } catch { /* already exited */ }
+  }
+}
+
+function findContainingWorkspaceRoot(targetPath: string, roots: readonly string[]): string | undefined {
+  for (const root of roots) {
+    const trimmed = root.trim();
+    if (!trimmed) continue;
+    try {
+      const safeRoot = assertSafeWorkspaceDir(trimmed, 'allowed workspace root');
+      assertWithinWorkspace(safeRoot, targetPath);
+      return safeRoot;
+    } catch {
+      // Try next allowed root
+    }
+  }
+  return undefined;
+}
+
+function waitWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return new Promise<boolean>((resolveWait) => {
+    let settled = false;
+    const finish = (completed: boolean): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolveWait(completed);
+    };
+    timer = setTimeout(() => finish(false), timeoutMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    void promise.then(() => finish(true), () => finish(true));
+  });
+}
+
+interface KillingPtyEntry {
+  readonly promise: Promise<void>;
+  readonly info: PtySessionInfo;
+  readonly ownerPrincipalId?: string | undefined;
+  readonly sessionId?: string | undefined;
 }
 
 export class PtyManager {
   private readonly sessions = new Map<string, ActivePty>();
+  private readonly killing = new Map<string, KillingPtyEntry>();
+  private readonly exitingCleanups = new Set<Promise<void>>();
   private readonly exitedSessions = new Map<string, ExitedPtySnapshot>();
   private readonly maxBufferChars = 128 * 1024;
 
   constructor(
     private readonly emitEvent?: (event: SessionEvent) => void,
     private readonly secretValuesProvider?: () => readonly string[],
+    private readonly options?: PtyManagerOptions | undefined,
   ) {}
+
+  private resolveCaller(accessContext?: PtyAccessContext): PtyAccessContext | undefined {
+    return accessContext ?? this.options?.resolveCallerContext?.();
+  }
+
+  private canAccessPty(info: PtySessionInfo, caller: PtyAccessContext | undefined): boolean {
+    if (!caller) return true;
+    const callerSessionId = caller.sessionId?.trim() || undefined;
+    const callerPrincipalId = caller.principalId?.trim() || undefined;
+    if (callerSessionId !== undefined) {
+      if (info.sessionId !== callerSessionId) return false;
+      if (caller.isAdmin === true) return true;
+    } else if (caller.isAdmin === true) {
+      return true;
+    }
+    // Non-admin principals must strictly own the PTY (fail closed on unowned/admin PTYs).
+    if (!callerPrincipalId || !info.ownerPrincipalId || info.ownerPrincipalId !== callerPrincipalId) {
+      return false;
+    }
+    if (info.sessionId !== undefined && info.sessionId !== callerSessionId) {
+      return false;
+    }
+    if (caller.allowedWorkspaceRoots !== undefined) {
+      if (findContainingWorkspaceRoot(info.cwd, caller.allowedWorkspaceRoots) === undefined) {
+        return false;
+      }
+      if (
+        info.workspaceRoot !== undefined
+        && findContainingWorkspaceRoot(info.workspaceRoot, caller.allowedWorkspaceRoots) === undefined
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private assertPtyAccess(info: PtySessionInfo, caller: PtyAccessContext | undefined, action: string): void {
+    if (!this.canAccessPty(info, caller)) {
+      throw new Error(`Forbidden: PTY session "${info.ptyId}" is not accessible for ${action}`);
+    }
+  }
 
   private archiveExitedSession(ptyId: string, entry: ActivePty): void {
     this.exitedSessions.delete(ptyId);
@@ -325,205 +1329,774 @@ export class PtyManager {
     }
   }
 
-  create(input: {
-    readonly cwd: string;
-    readonly shell?: string | undefined;
-    readonly cols?: number | undefined;
-    readonly rows?: number | undefined;
-    readonly forcePipe?: boolean | undefined;
-  }): PtySessionInfo {
-    if (this.sessions.size >= MAX_ACTIVE_PTY_SESSIONS) {
+  private safeEmitEvent(event: SessionEvent): void {
+    if (!this.emitEvent) return;
+    try {
+      this.emitEvent(event);
+    } catch {
+      // Isolate event sink / listener errors so PTY FDs, slots, and orphan cleanup never leak.
+    }
+  }
+
+  private emitBoundedChunks(ptyId: string, prevTotalChars: number, emittedChunk: string): void {
+    if (!emittedChunk || !this.emitEvent) return;
+    if (emittedChunk.length <= MAX_EMIT_CHUNK_CHARS) {
+      this.safeEmitEvent({ type: 'pty.output', ptyId, chunk: emittedChunk, offset: prevTotalChars + emittedChunk.length });
+      return;
+    }
+    let currentOffset = prevTotalChars;
+    for (let pos = 0; pos < emittedChunk.length; pos += MAX_EMIT_CHUNK_CHARS) {
+      const slice = emittedChunk.slice(pos, pos + MAX_EMIT_CHUNK_CHARS);
+      currentOffset += slice.length;
+      this.safeEmitEvent({ type: 'pty.output', ptyId, chunk: slice, offset: currentOffset });
+    }
+  }
+
+  create(
+    input: {
+      readonly cwd: string;
+      readonly shell?: string | undefined;
+      readonly cols?: number | undefined;
+      readonly rows?: number | undefined;
+      readonly forcePipe?: boolean | undefined;
+      readonly requireOsContainment?: boolean | undefined;
+      readonly useBubblewrap?: boolean | undefined;
+      readonly isolateNetwork?: boolean | undefined;
+      readonly sessionId?: string | undefined;
+      readonly workspaceRoot?: string | undefined;
+    },
+    accessContext?: PtyAccessContext,
+  ): PtySessionInfo {
+    const activeTotal = this.sessions.size + this.killing.size;
+    if (activeTotal >= MAX_ACTIVE_PTY_SESSIONS) {
       throw new Error(`Maximum active PTY sessions (${MAX_ACTIVE_PTY_SESSIONS}) reached; close an existing terminal first.`);
     }
+    const caller = this.resolveCaller(accessContext);
+    const requestedSessionId = input.sessionId?.trim() || undefined;
+    const callerSessionId = caller?.sessionId?.trim() || undefined;
+    const ownerPrincipalId = caller?.principalId?.trim() || undefined;
+    const isNonAdminCaller = caller !== undefined && caller.isAdmin !== true;
+
+    if (isNonAdminCaller && !ownerPrincipalId) {
+      throw new Error('Forbidden: non-admin PTY creation requires an authenticated principal identity');
+    }
+    if (callerSessionId !== undefined && requestedSessionId !== undefined && requestedSessionId !== callerSessionId) {
+      throw new Error(`Forbidden: cannot create PTY bound to another session "${requestedSessionId}"`);
+    }
+    if (isNonAdminCaller && callerSessionId === undefined && requestedSessionId !== undefined) {
+      throw new Error('Forbidden: non-admin callers without session binding cannot bind a PTY to an explicit sessionId');
+    }
+    const boundSessionId = callerSessionId ?? (isNonAdminCaller ? undefined : requestedSessionId);
+
+    // Enforce per-principal and per-session active caps (counting in-flight kills) so a single
+    // non-admin principal or session cannot exhaust global MAX_ACTIVE_PTY_SESSIONS.
+    if (isNonAdminCaller && ownerPrincipalId !== undefined) {
+      let principalCount = 0;
+      for (const s of this.sessions.values()) {
+        if (s.info.ownerPrincipalId === ownerPrincipalId) principalCount += 1;
+      }
+      for (const k of this.killing.values()) {
+        if (k.ownerPrincipalId === ownerPrincipalId) principalCount += 1;
+      }
+      if (principalCount >= MAX_ACTIVE_PTY_PER_PRINCIPAL) {
+        throw new Error(
+          `Maximum active PTY sessions per principal (${MAX_ACTIVE_PTY_PER_PRINCIPAL}) reached; close an existing terminal first.`,
+        );
+      }
+      if (boundSessionId !== undefined) {
+        let sessionCount = 0;
+        for (const s of this.sessions.values()) {
+          if (s.info.sessionId === boundSessionId) sessionCount += 1;
+        }
+        for (const k of this.killing.values()) {
+          if (k.sessionId === boundSessionId) sessionCount += 1;
+        }
+        if (sessionCount >= MAX_ACTIVE_PTY_PER_SESSION) {
+          throw new Error(
+            `Maximum active PTY sessions per session (${MAX_ACTIVE_PTY_PER_SESSION}) reached; close an existing terminal first.`,
+          );
+        }
+      }
+    }
+
     const ptyId = `pty_${randomUUID().slice(0, 10)}`;
     const cwd = validatePtyCwd(input.cwd);
     const shell = validateShell(input.shell);
-    const cols = Math.max(20, Math.min(400, Math.floor(input.cols ?? 120)));
-    const rows = Math.max(5, Math.min(200, Math.floor(input.rows ?? 32)));
-    const env = buildSanitizedEnv(process.env, { TERM: 'xterm-256color', COLUMNS: String(cols), LINES: String(rows) });
-    const appendChunk = (entry: ActivePty, rawBytes: Uint8Array, decoder: TextDecoder): void => {
-      const decoded = decoder.decode(rawBytes, { stream: true });
-      if (!decoded) return;
+    const cols = normalizeDimension(input.cols, 120, 20, 400, 'cols');
+    const rows = normalizeDimension(input.rows, 32, 5, 200, 'rows');
+
+    let boundWorkspaceRoot: string | undefined;
+    if (input.workspaceRoot !== undefined && input.workspaceRoot.trim().length > 0) {
+      const safeWsRoot = assertSafeWorkspaceDir(input.workspaceRoot, 'PTY workspaceRoot');
+      assertWithinWorkspace(safeWsRoot, cwd);
+      boundWorkspaceRoot = safeWsRoot;
+    }
+    if (caller && caller.isAdmin !== true && caller.allowedWorkspaceRoots !== undefined) {
+      const matchedRoot = findContainingWorkspaceRoot(cwd, caller.allowedWorkspaceRoots);
+      if (matchedRoot === undefined) {
+        throw new Error(`Forbidden: PTY working directory "${cwd}" is outside allowed workspaces`);
+      }
+      if (
+        boundWorkspaceRoot !== undefined
+        && findContainingWorkspaceRoot(boundWorkspaceRoot, caller.allowedWorkspaceRoots) === undefined
+      ) {
+        throw new Error(`Forbidden: PTY workspaceRoot "${boundWorkspaceRoot}" is outside allowed workspaces`);
+      }
+      boundWorkspaceRoot ??= matchedRoot;
+    }
+    boundWorkspaceRoot ??= cwd;
+
+    const managerRequiresContainment =
+      typeof this.options?.requireOsContainment === 'function'
+        ? Boolean(this.options.requireOsContainment())
+        : Boolean(this.options?.requireOsContainment);
+    // Monotonic containment: per-call options may tighten containment, never weaken policy/manager containment.
+    const requireContainment = managerRequiresContainment || Boolean(input.requireOsContainment);
+    const isolateNetwork = Boolean(this.options?.isolateNetwork) || Boolean(input.isolateNetwork);
+    const useBubblewrap =
+      requireContainment
+      || isolateNetwork
+      || Boolean(this.options?.useBubblewrap)
+      || Boolean(input.useBubblewrap);
+
+    // Always route through wrapContainedCommand; fails closed with ContainmentUnavailableError
+    // whenever boundary === 'required' and no OS sandbox backend (bwrap/seatbelt/landlock) is available.
+    const wrapped = wrapContainedCommand([shell], {
+      cwd,
+      useBubblewrap,
+      boundary: requireContainment ? 'required' : 'host-allowed',
+      isolateNetwork,
+    });
+    const spawnArgv = wrapped.cmd;
+
+    const env = buildSafePtyEnv(
+      process.env,
+      { TERM: 'xterm-256color', COLUMNS: String(cols), LINES: String(rows) },
+      this.secretValuesProvider?.(),
+    );
+
+    const emitDecoded = (
+      entry: ActivePty,
+      decoded: string,
+      escapeState?: EscapeStripState,
+      scrubberOverride?: StreamingSecretScrubber,
+    ): void => {
+      if (!decoded || entry.killed) return;
+      const prevTotal = entry.totalChars;
       const emittedChunk = applyStreamingChunkRedaction(
         entry,
         decoded,
         this.maxBufferChars,
         this.secretValuesProvider?.(),
+        escapeState,
+        scrubberOverride,
       );
-      if (emittedChunk) {
-        this.emitEvent?.({ type: 'pty.output', ptyId, chunk: emittedChunk, offset: entry.totalChars });
+      if (emittedChunk && !entry.killed) {
+        this.emitBoundedChunks(ptyId, prevTotal, emittedChunk);
+      }
+    };
+
+    const emitFlush = (
+      entry: ActivePty,
+      escapeState?: EscapeStripState,
+      scrubberOverride?: StreamingSecretScrubber,
+    ): void => {
+      if (entry.killed) return;
+      const prevTotal = entry.totalChars;
+      const flushed = flushStreamingChunkRedaction(
+        entry,
+        this.maxBufferChars,
+        this.secretValuesProvider?.(),
+        scrubberOverride,
+        escapeState,
+      );
+      if (flushed && !entry.killed) {
+        this.emitBoundedChunks(ptyId, prevTotal, flushed);
       }
     };
 
     let entry!: ActivePty;
     let isNativePty = false;
     let drainPromise: Promise<unknown> | undefined;
+    let nativeDecoder: TextDecoder | undefined;
+
+    const ownershipFields = {
+      ...(ownerPrincipalId !== undefined ? { ownerPrincipalId } : {}),
+      ...(boundSessionId !== undefined ? { sessionId: boundSessionId } : {}),
+      ...(boundWorkspaceRoot !== undefined ? { workspaceRoot: boundWorkspaceRoot } : {}),
+    };
 
     const spawnPipeFallback = (): void => {
-      const proc = Bun.spawn([shell], {
+      // Wrap non-bwrap Linux pipe-fallback shells with `setsid` so they own a dedicated
+      // session/process group (`sid === pid`, `pgrp === pid`) and background children can be
+      // safely reaped with PID-reuse starttime checks on both normal exit and kill().
+      const pipeSetsidBin = !wrapped.sandboxedWithBwrap && process.platform === 'linux' ? Bun.which('setsid') : null;
+      const pipeSpawnArgv = pipeSetsidBin ? [pipeSetsidBin, '--', ...spawnArgv] : spawnArgv;
+      const proc = Bun.spawn(pipeSpawnArgv, {
         cwd,
         env,
         stdin: 'pipe',
         stdout: 'pipe',
         stderr: 'pipe',
       });
+      const rootStat = typeof proc.pid === 'number' && proc.pid > 1 ? readLinuxProcStat(proc.pid) : undefined;
+      const isProcessGroupLeader =
+        typeof proc.pid === 'number'
+        && proc.pid > 1
+        && proc.pid !== process.pid
+        && (pipeSetsidBin !== null || rootStat?.pgrp === proc.pid);
+      const cancelReaders: Array<() => void> = [];
       entry = {
-        info: { ptyId, cwd, shell, cols, rows, running: true, isNativePty: false, createdAt: Date.now() },
+        info: {
+          ptyId,
+          cwd,
+          shell,
+          cols,
+          rows,
+          running: true,
+          isNativePty: false,
+          createdAt: Date.now(),
+          sandboxBackend: wrapped.sandboxBackend,
+          containmentStatus: wrapped.containmentStatus,
+          ...ownershipFields,
+        },
         proc,
         stdinPipe: proc.stdin,
         buffer: '',
         rawTail: '',
         totalChars: 0,
+        cancelReaders,
+        ...(rootStat?.startTime !== undefined ? { rootStartTime: rootStat.startTime } : {}),
+        isProcessGroupLeader,
+        exited: false,
+        killed: false,
       };
       const pump = async (stream: ReadableStream<Uint8Array>): Promise<void> => {
         const reader = stream.getReader();
         const streamDecoder = new TextDecoder();
+        // Dedicated per-stream escape/VT state and scrubber so stdout/stderr interleaving never corrupts either stream.
+        const streamEscapeState: EscapeStripState = {
+          scrubber: new StreamingSecretScrubber({
+            getSecretValues: () => this.secretValuesProvider?.() ?? [],
+          }),
+        };
+        let cancelled = false;
+        cancelReaders.push(() => {
+          cancelled = true;
+          try { void reader.cancel().catch(() => {}); } catch { /* ignore */ }
+        });
         try {
-          while (true) {
+          while (!cancelled && !entry.killed) {
             const { value, done } = await reader.read();
-            if (done) break;
-            if (value) appendChunk(entry, value, streamDecoder);
-          }
-          const tail = streamDecoder.decode();
-          if (tail) {
-            const emittedChunk = applyStreamingChunkRedaction(
-              entry,
-              tail,
-              this.maxBufferChars,
-              this.secretValuesProvider?.(),
-            );
-            if (emittedChunk) {
-              this.emitEvent?.({ type: 'pty.output', ptyId, chunk: emittedChunk, offset: entry.totalChars });
+            if (done || cancelled || entry.killed) break;
+            if (value) {
+              const decoded = streamDecoder.decode(value, { stream: true });
+              emitDecoded(entry, decoded, streamEscapeState);
             }
           }
-        } catch { /* stream closed */ } finally {
-          reader.releaseLock();
+          if (!cancelled && !entry.killed) {
+            const tail = streamDecoder.decode();
+            if (tail) {
+              emitDecoded(entry, tail, streamEscapeState);
+            }
+            emitFlush(entry, streamEscapeState);
+          }
+        } catch {
+          // Stream closed or cancelled during teardown; flush any safe tail only if not explicitly killed
+          if (!cancelled && !entry.killed) {
+            try { emitFlush(entry, streamEscapeState); } catch { /* ignore */ }
+          }
+        } finally {
+          try { reader.releaseLock(); } catch { /* already released */ }
         }
       };
       drainPromise = Promise.allSettled([pump(proc.stdout), pump(proc.stderr)]);
+      entry.drainPromise = drainPromise;
     };
 
     if (input.forcePipe) {
       spawnPipeFallback();
     } else {
+      let nativeProc: Bun.Subprocess | undefined;
       try {
         // Use Bun 1.3+ real kernel PTY (`/dev/pts/N`) with live resize & interactive signals
         const ptyDecoder = new TextDecoder();
-        const proc = Bun.spawn([shell], {
+        nativeDecoder = ptyDecoder;
+        const proc = Bun.spawn(spawnArgv, {
           cwd,
           env,
           terminal: {
             cols,
             rows,
             data(_term: unknown, chunk: Uint8Array) {
-              if (entry) appendChunk(entry, chunk, ptyDecoder);
+              if (!entry || entry.killed) return;
+              try {
+                const decoded = ptyDecoder.decode(chunk, { stream: true });
+                emitDecoded(entry, decoded);
+              } catch {
+                // Isolate callback errors so native PTY stream never crashes the host process.
+              }
             },
           },
         } as Parameters<typeof Bun.spawn>[1]);
+        nativeProc = proc;
         const term = (proc as unknown as { terminal?: BunTerminalLike }).terminal;
-        isNativePty = Boolean(term);
-        entry = {
-          info: { ptyId, cwd, shell, cols, rows, running: true, isNativePty, createdAt: Date.now() },
-          proc,
-          terminal: term,
-          buffer: '',
-          rawTail: '',
-          totalChars: 0,
-        };
+        if (!term) {
+          // Native PTY handle unavailable — terminate unusable process and fall back to contained pipe mode
+          const failedStat = typeof proc.pid === 'number' && proc.pid > 1 ? readLinuxProcStat(proc.pid) : undefined;
+          signalProcessSubtree(proc, 'SIGKILL', {
+            rootStartTime: failedStat?.startTime,
+            rootAliveAndSame: isRootProcessStillSame(proc, failedStat?.startTime, false),
+            isProcessGroupLeader: typeof proc.pid === 'number' && proc.pid > 1 && proc.pid !== process.pid && failedStat?.pgrp === proc.pid,
+          });
+          nativeProc = undefined;
+          nativeDecoder = undefined;
+          spawnPipeFallback();
+        } else {
+          isNativePty = true;
+          const rootStat = typeof proc.pid === 'number' && proc.pid > 1 ? readLinuxProcStat(proc.pid) : undefined;
+          entry = {
+            info: {
+              ptyId,
+              cwd,
+              shell,
+              cols,
+              rows,
+              running: true,
+              isNativePty,
+              createdAt: Date.now(),
+              sandboxBackend: wrapped.sandboxBackend,
+              containmentStatus: wrapped.containmentStatus,
+              ...ownershipFields,
+            },
+            proc,
+            terminal: term,
+            buffer: '',
+            rawTail: '',
+            totalChars: 0,
+            ...(rootStat?.startTime !== undefined ? { rootStartTime: rootStat.startTime } : {}),
+            isProcessGroupLeader: true,
+            exited: false,
+            killed: false,
+          };
+        }
       } catch {
+        if (nativeProc) {
+          const failedStat = typeof nativeProc.pid === 'number' && nativeProc.pid > 1 ? readLinuxProcStat(nativeProc.pid) : undefined;
+          signalProcessSubtree(nativeProc, 'SIGKILL', {
+            rootStartTime: failedStat?.startTime,
+            rootAliveAndSame: isRootProcessStillSame(nativeProc, failedStat?.startTime, false),
+            isProcessGroupLeader: typeof nativeProc.pid === 'number' && nativeProc.pid > 1 && nativeProc.pid !== process.pid && failedStat?.pgrp === nativeProc.pid,
+          });
+        }
+        nativeDecoder = undefined;
         spawnPipeFallback();
       }
     }
 
     this.sessions.set(ptyId, entry);
-    void entry.proc.exited.then(async (code) => {
-      if (drainPromise) {
-        await drainPromise;
-      }
+    const onProcessExited = async (code: number): Promise<void> => {
+      // Immediately mark exited and non-running before awaiting pipe drain so concurrent write()/resize()
+      // cannot write to a dead pipe during the drain window.
+      entry.exited = true;
       entry.info = { ...entry.info, running: false, exitCode: code };
-      entry.rawTail = '';
-      entry.pendingEsc = false;
-      entry.inDangerousEscape = false;
-      entry.dangerousEscapeSawEsc = false;
-      try { entry.terminal?.close(); } catch { /* already closed */ }
-      if (this.sessions.has(ptyId)) {
-        this.archiveExitedSession(ptyId, entry);
-        this.sessions.delete(ptyId);
+      try {
+        const endRes = entry.stdinPipe?.end?.();
+        if (isPromiseLike(endRes)) {
+          void Promise.resolve(endRes).catch(() => {});
+        }
+      } catch { /* ignore */ }
+      const rootPid = entry.proc.pid;
+      // Snapshot session/PGID orphans immediately upon exit (before pipe drain timeout) so
+      // both normal-exit cleanup and a concurrent kill() see them with verified starttimes.
+      if (
+        !isLinuxRootPidRecycled(rootPid, entry.rootStartTime)
+        && entry.isProcessGroupLeader
+        && typeof rootPid === 'number'
+        && rootPid > 1
+      ) {
+        const earlyOrphans = collectSessionOrphans(rootPid, entry.rootStartTime);
+        if (earlyOrphans.length > 0) {
+          entry.exitOrphans = earlyOrphans;
+        }
       }
-      this.emitEvent?.({ type: 'pty.exited', ptyId, exitCode: code });
-    });
+      try {
+        if (entry.killed) {
+          return;
+        }
+        if (drainPromise) {
+          const drained = await waitWithTimeout(drainPromise, DRAIN_AFTER_EXIT_TIMEOUT_MS);
+          if (!drained && entry.cancelReaders) {
+            for (const cancel of entry.cancelReaders) {
+              cancel();
+            }
+            await waitWithTimeout(drainPromise, 250);
+          }
+        }
+        if (entry.killed) {
+          return;
+        }
+        if (nativeDecoder) {
+          try {
+            const tail = nativeDecoder.decode();
+            if (tail) emitDecoded(entry, tail);
+          } catch { /* ignore */ }
+        }
+        try {
+          emitFlush(entry);
+        } catch { /* ignore */ }
+      } finally {
+        entry.info = { ...entry.info, running: false, exitCode: code };
+        entry.rawTail = '';
+        entry.pendingEsc = false;
+        entry.inDangerousEscape = false;
+        entry.inDangerousEscapeIsOsc = false;
+        entry.dangerousEscapeSawEsc = false;
+        entry.inC1Csi = false;
+        entry.vtPendingCr = false;
+        entry.vtLineRaw = '';
+        entry.vtLineEmitted = '';
+        entry.vtLineVisibleLen = 0;
+        entry.vtLineHasEdit = false;
+        entry.vtInPemBlock = false;
+        try { entry.terminal?.close(); } catch { /* already closed */ }
+        if (!entry.killed) {
+          // Reap any orphaned background descendants that outlived a normal shell exit — on both
+          // native PTYs and setsid-wrapped pipe-fallback shells (Linux and macOS/BSD).
+          const orphanMap = new Map<number, TrackedProcess>();
+          if (entry.exitOrphans) {
+            for (const item of entry.exitOrphans) {
+              orphanMap.set(item.pid, item);
+            }
+          }
+          if (
+            !isLinuxRootPidRecycled(rootPid, entry.rootStartTime)
+            && entry.isProcessGroupLeader
+            && typeof rootPid === 'number'
+            && rootPid > 1
+          ) {
+            for (const item of collectSessionOrphans(rootPid, entry.rootStartTime)) {
+              if (!orphanMap.has(item.pid)) orphanMap.set(item.pid, item);
+            }
+          }
+          for (const existing of [...orphanMap.values()]) {
+            if (isSameProcessAlive(existing)) {
+              for (const desc of snapshotProcessSubtree(existing.pid, existing.startTime)) {
+                if (!orphanMap.has(desc.pid)) orphanMap.set(desc.pid, desc);
+              }
+            }
+          }
+          const initialOrphans = [...orphanMap.values()];
+          if (initialOrphans.length > 0) {
+            const orphanCleanup = (async () => {
+              signalTrackedProcesses(initialOrphans, 'SIGTERM');
+              const deadline = Date.now() + 250;
+              while (Date.now() < deadline && initialOrphans.some((o) => isSameProcessAlive(o))) {
+                await new Promise<void>((r) => {
+                  const t = setTimeout(r, 25);
+                  (t as unknown as { unref?: () => void }).unref?.();
+                });
+              }
+              // Re-scan after the SIGTERM grace window in case an orphan trapped SIGTERM and
+              // spawned a new child before exiting.
+              if (
+                !isLinuxRootPidRecycled(rootPid, entry.rootStartTime)
+                && entry.isProcessGroupLeader
+                && typeof rootPid === 'number'
+                && rootPid > 1
+              ) {
+                for (const item of collectSessionOrphans(rootPid, entry.rootStartTime)) {
+                  if (!orphanMap.has(item.pid)) orphanMap.set(item.pid, item);
+                }
+              }
+              for (const existing of [...orphanMap.values()]) {
+                if (isSameProcessAlive(existing)) {
+                  for (const desc of snapshotProcessSubtree(existing.pid, existing.startTime)) {
+                    if (!orphanMap.has(desc.pid)) orphanMap.set(desc.pid, desc);
+                  }
+                }
+              }
+              const finalOrphans = [...orphanMap.values()];
+              if (finalOrphans.some((o) => isSameProcessAlive(o))) {
+                signalTrackedProcesses(finalOrphans, 'SIGKILL');
+              }
+            })().catch(() => {});
+            this.exitingCleanups.add(orphanCleanup);
+            void orphanCleanup.finally(() => {
+              this.exitingCleanups.delete(orphanCleanup);
+            });
+          }
+          if (this.sessions.has(ptyId)) {
+            this.archiveExitedSession(ptyId, entry);
+            this.sessions.delete(ptyId);
+          }
+          this.safeEmitEvent({ type: 'pty.exited', ptyId, exitCode: code });
+        }
+      }
+    };
+    void entry.proc.exited.then(onProcessExited, () => onProcessExited(-1)).catch(() => {});
     return entry.info;
   }
 
-  write(ptyId: string, data: string): void {
+  getSessionInfo(ptyId: string, accessContext?: PtyAccessContext): PtySessionInfo | undefined {
+    const caller = this.resolveCaller(accessContext);
+    const entry = this.sessions.get(ptyId)?.info ?? this.exitedSessions.get(ptyId)?.info;
+    if (!entry) return undefined;
+    this.assertPtyAccess(entry, caller, 'inspect');
+    return entry;
+  }
+
+  write(ptyId: string, data: string, accessContext?: PtyAccessContext): void {
+    const caller = this.resolveCaller(accessContext);
     const entry = this.sessions.get(ptyId);
-    if (!entry || !entry.info.running) throw new Error(`PTY session not active: ${ptyId}`);
+    if (!entry) throw new Error(`PTY session not active: ${ptyId}`);
+    this.assertPtyAccess(entry.info, caller, 'write');
+    if (!entry.info.running || entry.exited || entry.killed) {
+      throw new Error(`PTY session not active: ${ptyId}`);
+    }
+    const byteLen = Buffer.byteLength(data, 'utf8');
+    if (byteLen > MAX_PTY_WRITE_BYTES) {
+      throw new Error(`PTY write payload exceeds maximum size (${byteLen} > ${MAX_PTY_WRITE_BYTES} bytes)`);
+    }
     if (entry.terminal) {
-      entry.terminal.write(data);
+      try {
+        entry.terminal.write(data);
+      } catch (err) {
+        throw new Error(`PTY session write failed (${ptyId}): ${err instanceof Error ? err.message : String(err)}`);
+      }
     } else if (entry.stdinPipe) {
-      entry.stdinPipe.write(data);
+      try {
+        const res = entry.stdinPipe.write(data);
+        if (isPromiseLike(res)) {
+          void Promise.resolve(res).catch(() => {});
+        }
+      } catch (err) {
+        throw new Error(`PTY session write failed (${ptyId}): ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else {
+      throw new Error(`PTY session has no writable input stream: ${ptyId}`);
     }
   }
 
-  resize(ptyId: string, cols: number, rows: number): PtySessionInfo {
+  resize(ptyId: string, cols: number, rows: number, accessContext?: PtyAccessContext): PtySessionInfo {
+    const caller = this.resolveCaller(accessContext);
     const entry = this.sessions.get(ptyId);
     if (!entry) throw new Error(`Unknown PTY session: ${ptyId}`);
-    const safeCols = Math.max(20, Math.min(400, Math.floor(cols)));
-    const safeRows = Math.max(5, Math.min(200, Math.floor(rows)));
-    if (entry.terminal && entry.info.running) {
+    this.assertPtyAccess(entry.info, caller, 'resize');
+    const safeCols = normalizeDimension(cols, entry.info.cols, 20, 400, 'cols');
+    const safeRows = normalizeDimension(rows, entry.info.rows, 5, 200, 'rows');
+    if (entry.terminal && entry.info.running && !entry.exited && !entry.killed) {
       try { entry.terminal.resize(safeCols, safeRows); } catch { /* exited */ }
     }
     entry.info = { ...entry.info, cols: safeCols, rows: safeRows };
     return entry.info;
   }
 
-  readBuffer(ptyId: string): string {
-    const raw = this.sessions.get(ptyId)?.buffer ?? this.exitedSessions.get(ptyId)?.buffer ?? '';
-    return sanitizeTerminalOutput(redactLocalText(raw, this.secretValuesProvider?.()));
+  readBuffer(ptyId: string, accessContext?: PtyAccessContext): string {
+    const caller = this.resolveCaller(accessContext);
+    const entry = this.sessions.get(ptyId) ?? this.exitedSessions.get(ptyId);
+    if (entry) {
+      this.assertPtyAccess(entry.info, caller, 'readBuffer');
+    }
+    const secrets = this.secretValuesProvider?.();
+    const raw = entry?.buffer ?? '';
+    return redactLocalText(sanitizeTerminalOutput(redactLocalText(raw, secrets)), secrets);
   }
 
-  readBufferSnapshot(ptyId: string): { readonly buffer: string; readonly vtBuffer: string; readonly totalChars: number } {
+  readBufferSnapshot(
+    ptyId: string,
+    accessContext?: PtyAccessContext,
+  ): { readonly buffer: string; readonly vtBuffer: string; readonly totalChars: number } {
+    const caller = this.resolveCaller(accessContext);
     const entry = this.sessions.get(ptyId) ?? this.exitedSessions.get(ptyId);
-    const redactedRaw = redactLocalText(entry?.buffer ?? '', this.secretValuesProvider?.());
+    if (entry) {
+      this.assertPtyAccess(entry.info, caller, 'readBuffer');
+    }
+    const secrets = this.secretValuesProvider?.();
+    const redactedRaw = redactLocalText(entry?.buffer ?? '', secrets);
+    const plainBefore = sanitizeTerminalOutput(redactedRaw);
+    const plainBuffer = redactLocalText(plainBefore, secrets);
+    const vtBuffer = plainBefore !== plainBuffer
+      ? plainBuffer
+      : redactLocalText(stripDangerousTerminalEscapesStreaming({}, redactedRaw), secrets);
     return {
-      buffer: sanitizeTerminalOutput(redactedRaw),
-      vtBuffer: stripDangerousTerminalEscapesStreaming({}, redactedRaw),
+      buffer: plainBuffer,
+      vtBuffer,
       totalChars: entry?.totalChars ?? 0,
     };
   }
 
-  list(): PtySessionInfo[] {
-    return [...this.sessions.values()].map((s) => s.info);
+  list(accessContext?: PtyAccessContext): PtySessionInfo[] {
+    const caller = this.resolveCaller(accessContext);
+    return [...this.sessions.values()]
+      .filter((s) => this.canAccessPty(s.info, caller))
+      .map((s) => s.info);
   }
 
-  async kill(ptyId: string): Promise<void> {
+  async kill(ptyId: string, accessContext?: PtyAccessContext): Promise<void> {
+    const caller = this.resolveCaller(accessContext);
+    const activeEntry = this.sessions.get(ptyId);
+    const inflightKill = this.killing.get(ptyId);
+    const exitedEntry = this.exitedSessions.get(ptyId);
+    if (activeEntry) {
+      this.assertPtyAccess(activeEntry.info, caller, 'kill');
+    } else if (inflightKill) {
+      this.assertPtyAccess(inflightKill.info, caller, 'kill');
+    } else if (exitedEntry) {
+      this.assertPtyAccess(exitedEntry.info, caller, 'kill');
+    }
+
+    if (inflightKill) {
+      await inflightKill.promise;
+      return;
+    }
     this.exitedSessions.delete(ptyId);
     const entry = this.sessions.get(ptyId);
     if (!entry) return;
-    this.sessions.delete(ptyId);
-    try { entry.proc.kill('SIGTERM'); } catch { /* already exited */ }
-    const killTimer = setTimeout(() => {
-      try { entry.proc.kill('SIGKILL'); } catch { /* already exited */ }
-    }, 1_500);
-    (killTimer as unknown as { unref?: () => void }).unref?.();
-    try {
-      await entry.proc.exited.catch(() => 0);
-    } finally {
-      clearTimeout(killTimer);
-      try { entry.terminal?.close(); } catch { /* already closed */ }
-    }
+    // Mark killed synchronously so concurrent write(), pump(), and proc.exited callbacks
+    // immediately suppress all output, exit events, and archiving.
+    entry.killed = true;
     entry.info = { ...entry.info, running: false };
-    entry.rawTail = '';
-    this.exitedSessions.delete(ptyId);
+    this.sessions.delete(ptyId);
+
+    const killPromise = (async () => {
+      try {
+        const endRes = entry.stdinPipe?.end?.();
+        if (isPromiseLike(endRes)) {
+          void Promise.resolve(endRes).catch(() => {});
+        }
+      } catch { /* ignore */ }
+      if (entry.cancelReaders) {
+        for (const cancel of entry.cancelReaders) {
+          cancel();
+        }
+      }
+      const rootPid = entry.proc.pid;
+      const rootAliveBefore = isRootProcessStillSame(entry.proc, entry.rootStartTime, entry.exited);
+      const rootPidRecycledBefore = isLinuxRootPidRecycled(rootPid, entry.rootStartTime);
+      // Snapshot descendant PIDs + Linux starttimes BEFORE SIGTERM while rootPid is still
+      // verified to be the original process, plus any same-session/PGID processes.
+      const trackedMap = new Map<number, TrackedProcess>();
+      if (entry.exitOrphans) {
+        for (const item of entry.exitOrphans) {
+          trackedMap.set(item.pid, item);
+        }
+      }
+      if (rootAliveBefore && typeof rootPid === 'number' && rootPid > 1) {
+        for (const item of snapshotProcessSubtree(rootPid, entry.rootStartTime)) {
+          trackedMap.set(item.pid, item);
+        }
+      }
+      if (!rootPidRecycledBefore && entry.isProcessGroupLeader && typeof rootPid === 'number' && rootPid > 1) {
+        for (const item of collectSessionOrphans(rootPid, entry.rootStartTime)) {
+          if (!trackedMap.has(item.pid)) trackedMap.set(item.pid, item);
+        }
+      }
+      const trackedDescendants = [...trackedMap.values()];
+      signalProcessSubtree(entry.proc, 'SIGTERM', {
+        extraTracked: trackedDescendants,
+        rootStartTime: entry.rootStartTime,
+        rootAliveAndSame: rootAliveBefore,
+        isProcessGroupLeader: entry.isProcessGroupLeader,
+      });
+      const exitedGracefully = rootAliveBefore
+        ? await waitWithTimeout(entry.proc.exited.catch(() => 0), KILL_GRACE_MS)
+        : true;
+
+      // Only re-scan `/proc/<rootPid>` or signal `-rootPid` if rootPid has NOT exited and its
+      // starttime still matches (eliminating PID-reuse kill hazards after reaping).
+      // HOWEVER, always re-scan session/PGID orphans (with PID-reuse starttime checks) and
+      // descendants of any still-live tracked children even when the root exited during the
+      // SIGTERM grace period (e.g. a shell that traps SIGTERM, forks a background child, and exits).
+      const rootAliveAfter = !exitedGracefully && isRootProcessStillSame(entry.proc, entry.rootStartTime, entry.exited);
+      const rootPidRecycledAfter = isLinuxRootPidRecycled(rootPid, entry.rootStartTime);
+      if (rootAliveAfter && typeof rootPid === 'number' && rootPid > 1) {
+        for (const item of snapshotProcessSubtree(rootPid, entry.rootStartTime)) {
+          if (!trackedMap.has(item.pid)) trackedMap.set(item.pid, item);
+        }
+      }
+      if (!rootPidRecycledAfter && entry.isProcessGroupLeader && typeof rootPid === 'number' && rootPid > 1) {
+        for (const item of collectSessionOrphans(rootPid, entry.rootStartTime)) {
+          if (!trackedMap.has(item.pid)) trackedMap.set(item.pid, item);
+        }
+      }
+      for (const existing of [...trackedMap.values()]) {
+        if (isSameProcessAlive(existing)) {
+          for (const desc of snapshotProcessSubtree(existing.pid, existing.startTime)) {
+            if (!trackedMap.has(desc.pid)) trackedMap.set(desc.pid, desc);
+          }
+        }
+      }
+      const allTracked = [...trackedMap.values()];
+      const anyDescendantAlive = allTracked.some((desc) => isSameProcessAlive(desc));
+      const pgidAlive = rootAliveAfter && entry.isProcessGroupLeader && typeof rootPid === 'number' && isProcessGroupAlive(rootPid);
+
+      if (rootAliveAfter || anyDescendantAlive || pgidAlive) {
+        signalProcessSubtree(entry.proc, 'SIGKILL', {
+          extraTracked: allTracked,
+          rootStartTime: entry.rootStartTime,
+          rootAliveAndSame: rootAliveAfter,
+          isProcessGroupLeader: entry.isProcessGroupLeader,
+        });
+        if (rootAliveAfter) {
+          await waitWithTimeout(entry.proc.exited.catch(() => 0), KILL_HARD_WAIT_MS);
+        }
+        // Final straggler sweep in case a child forked during SIGKILL dispatch
+        if (
+          !isLinuxRootPidRecycled(rootPid, entry.rootStartTime)
+          && entry.isProcessGroupLeader
+          && typeof rootPid === 'number'
+          && rootPid > 1
+        ) {
+          const stragglers = collectSessionOrphans(rootPid, entry.rootStartTime).filter((p) => isSameProcessAlive(p));
+          if (stragglers.length > 0) {
+            signalTrackedProcesses(stragglers, 'SIGKILL');
+          }
+        }
+      }
+      if (entry.drainPromise) {
+        await waitWithTimeout(entry.drainPromise, 250);
+      }
+      try { entry.terminal?.close(); } catch { /* already closed */ }
+      entry.info = { ...entry.info, running: false };
+      entry.rawTail = '';
+      entry.scrubber = undefined;
+      this.exitedSessions.delete(ptyId);
+    })();
+
+    this.killing.set(ptyId, {
+      promise: killPromise,
+      info: entry.info,
+      ...(entry.info.ownerPrincipalId !== undefined ? { ownerPrincipalId: entry.info.ownerPrincipalId } : {}),
+      ...(entry.info.sessionId !== undefined ? { sessionId: entry.info.sessionId } : {}),
+    });
+    try {
+      await killPromise;
+    } finally {
+      this.killing.delete(ptyId);
+    }
   }
 
   async killAll(): Promise<void> {
-    await Promise.all([...this.sessions.keys()].map((id) => this.kill(id)));
+    const activeIds = [...this.sessions.keys()];
+    const inflight = [...this.killing.values()].map((k) => k.promise);
+    const exiting = [...this.exitingCleanups];
+    await Promise.all([
+      ...activeIds.map((id) => this.kill(id, { isAdmin: true })),
+      ...inflight,
+      ...exiting,
+    ]);
     this.exitedSessions.clear();
   }
 }
 
-export function createPtyModule(manager: PtyManager): GoodVibesModule {
+export interface CreatePtyModuleOptions {
+  /** Optional caller principal/session/workspace resolver forwarded to `PtyManager` on every RPC call. */
+  readonly resolveCallerContext?: (() => PtyAccessContext | undefined) | undefined;
+}
+
+export function createPtyModule(manager: PtyManager, options?: CreatePtyModuleOptions): GoodVibesModule {
+  const caller = (): PtyAccessContext | undefined => options?.resolveCallerContext?.();
   return defineModule({
     manifest: {
       id: 'pty',
@@ -538,39 +2111,45 @@ export function createPtyModule(manager: PtyManager): GoodVibesModule {
         method: 'pty.create',
         riskClass: 'exec',
         description: 'Start a new interactive terminal session',
-        inputSchema: z.object({ cwd: z.string().min(1), shell: z.string().optional(), cols: z.number().int().positive().optional(), rows: z.number().int().positive().optional() }),
-        handler: async (p) => manager.create(p),
+        inputSchema: z.object({
+          cwd: z.string().min(1),
+          shell: z.string().optional(),
+          cols: z.number().int().positive().optional(),
+          rows: z.number().int().positive().optional(),
+          sessionId: z.string().min(1).optional(),
+        }),
+        handler: async (p) => manager.create(p, caller()),
       });
       ctx.registerRpc({
         method: 'pty.write',
         riskClass: 'exec',
         description: 'Write input to an interactive terminal',
-        inputSchema: z.object({ ptyId: z.string().min(1), data: z.string() }),
+        inputSchema: z.object({ ptyId: z.string().min(1), data: z.string().max(MAX_PTY_WRITE_BYTES) }),
         handler: async (p) => {
-          manager.write(p.ptyId, p.data);
+          manager.write(p.ptyId, p.data, caller());
           return { ok: true };
         },
       });
       ctx.registerRpc({
         method: 'pty.resize',
-        riskClass: 'read',
+        riskClass: 'write',
         description: 'Resize a terminal session (issues real PTY SIGWINCH)',
         inputSchema: z.object({ ptyId: z.string().min(1), cols: z.number().int().positive(), rows: z.number().int().positive() }),
-        handler: async (p) => manager.resize(p.ptyId, p.cols, p.rows),
+        handler: async (p) => manager.resize(p.ptyId, p.cols, p.rows, caller()),
       });
       ctx.registerRpc({
         method: 'pty.buffer',
         riskClass: 'read',
         description: 'Read buffered terminal output',
         inputSchema: z.object({ ptyId: z.string().min(1) }),
-        handler: async (p) => manager.readBufferSnapshot(p.ptyId),
+        handler: async (p) => manager.readBufferSnapshot(p.ptyId, caller()),
       });
       ctx.registerRpc({
         method: 'pty.list',
         riskClass: 'read',
         description: 'List active terminal sessions',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ sessions: manager.list() }),
+        handler: async () => ({ sessions: manager.list(caller()) }),
       });
       ctx.registerRpc({
         method: 'pty.kill',
@@ -578,7 +2157,7 @@ export function createPtyModule(manager: PtyManager): GoodVibesModule {
         description: 'Terminate a terminal session',
         inputSchema: z.object({ ptyId: z.string().min(1) }),
         handler: async (p) => {
-          await manager.kill(p.ptyId);
+          await manager.kill(p.ptyId, caller());
           return { ok: true };
         },
       });

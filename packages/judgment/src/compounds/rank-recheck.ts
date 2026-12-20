@@ -1,5 +1,6 @@
 import { checkEachFixture, decisionHeader, fixtureCheck, NONE, type DecisionIdentity, type FixtureCheck, type NamedDecision } from '../batteries/decision.ts';
 import { choice, noul, type EntryType, type JsonValue, type JudgmentPort, type Question } from '../port/types.ts';
+import { captureChoiceAnswer, captureNoulAnswer } from '../port/answers.ts';
 import { LIMITS } from '../port/limits.ts';
 import { assertBand, type ConfidenceBand, type Outcome, type YesNoBand } from '../readings/bands.ts';
 import { askAs, recordReadings, type CallOptions, type PatternHeader } from '../batteries/asking.ts';
@@ -57,7 +58,7 @@ export interface RankRecheck extends NamedDecision {
   suggest(port: JudgmentPort, state: EntryType, options: readonly RankOption[], call?: CallOptions): Promise<RankRecheckResult>;
 }
 
-type WideAnswers = Readonly<Record<string, { readonly noul?: number; readonly probabilities?: Readonly<Record<string, number>> }>>;
+type WideAnswers = Readonly<Record<string, unknown>>;
 
 function validateRankRecheckSpec(spec: RankRecheckSpec): DecisionIdentity {
   const header = decisionHeader(spec);
@@ -80,16 +81,19 @@ function wideQuestions(spec: RankRecheckSpec, options: readonly RankOption[]): R
 /** The mean gate probability, each gate turned so that higher means an option is needed. */
 function gateMean(spec: RankRecheckSpec, answers: WideAnswers): number {
   const oriented = Object.entries(spec.gates).map(([gate, { inverted }]) => {
-    const p = answers[`gate_${gate}`]!.noul!;
+    const key = `gate_${gate}`;
+    const raw = answers && typeof answers === 'object' && Object.hasOwn(answers, key) ? answers[key] : undefined;
+    const p = captureNoulAnswer(raw as Parameters<typeof captureNoulAnswer>[0]);
     return inverted === true ? 1 - p : p;
   });
   return oriented.reduce((sum, p) => sum + p, 0) / oriented.length;
 }
 
 function shortlistOf(spec: RankRecheckSpec, options: readonly RankOption[], answers: WideAnswers): { id: string; probability: number }[] {
-  const probabilities = answers['which']!.probabilities!;
+  const raw = answers && typeof answers === 'object' && Object.hasOwn(answers, 'which') ? answers['which'] : undefined;
+  const { probabilities } = captureChoiceAnswer(raw as Parameters<typeof captureChoiceAnswer>[0], options.map((option) => option.id));
   return options
-    .map((option) => ({ id: option.id, probability: probabilities[option.id] ?? 0 }))
+    .map((option) => ({ id: option.id, probability: Object.hasOwn(probabilities, option.id) ? probabilities[option.id]! : 0 }))
     .sort((a, b) => b.probability - a.probability)
     .slice(0, spec.shortlist);
 }

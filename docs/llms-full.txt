@@ -1114,7 +1114,7 @@ After importing:
 - `/cluster [list|route <capability...>]` — List cluster worker nodes or route a job by capability (modules)
 - `/bug [note]` — Generate a redacted diagnostic support bundle (system)
 - `/login [openai-codex|github-copilot|claude-code|<provider>|<ENV_KEY> <value>]` — Sign in to a subscription (OpenAI Codex, GitHub Copilot, Claude) or store an API key (model)
-- `/reload` — Reload live daemon snapshot, settings, and active module state (system)
+- `/reload` — Hot-reload plugins and refresh live daemon, tool, and session state (session)
 - `/update [check|status]` — Check GoodVibes CLI & daemon version status (system)
 - `/theme [list|goodvibes-dark|goodvibes-neon|dracula|nord|...]` — Open interactive Theme Picker modal with live preview, or switch theme directly (system)
 - `/setup` — Open the interactive Onboarding & Setup Wizard modal (system)

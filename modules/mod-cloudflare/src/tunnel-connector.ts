@@ -1,6 +1,6 @@
-import { accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   assertNotGoodVibesProductHome,
   assertSafeWorkspaceDir,
@@ -9,7 +9,6 @@ import {
   ensurePrivateDir,
   listGoodVibesProductHomes,
   resolvePathThroughSymlinks,
-  runContained,
   spawnContainedProcess,
   stopChildGracefully,
   verifyHomeCustody,
@@ -249,27 +248,122 @@ function validateExplicitWorkingDir(
 }
 
 const tokenFileSupportCache = new Map<string, boolean>();
+const MAX_PROBE_OUTPUT_BYTES = 64 * 1024;
 
-function isExecutableFile(candidate: string): boolean {
+function isCustodialDir(dirPath: string, uid: number): boolean {
   try {
-    const st = statSync(candidate);
-    if (!st.isFile()) return false;
-    accessSync(candidate, fsConstants.X_OK);
+    const st = statSync(dirPath);
+    if (!st.isDirectory()) return false;
+    if (st.uid !== 0 && st.uid !== uid) return false;
+    if ((st.mode & 0o022) !== 0) return false;
     return true;
   } catch {
     return false;
   }
 }
 
-export function discoverCloudflaredBinary(explicitPath?: string): string | null {
+function isExecutableFile(candidate: string): boolean {
+  try {
+    const abs = resolve(candidate);
+    const realPath = realpathSync(abs);
+    const st = statSync(realPath);
+    if (!st.isFile()) return false;
+    accessSync(realPath, fsConstants.X_OK);
+    if (process.platform !== 'win32' && typeof process.getuid === 'function') {
+      const uid = process.getuid();
+      if (st.uid !== 0 && st.uid !== uid) return false;
+      if ((st.mode & 0o022) !== 0) return false;
+      const lst = lstatSync(abs);
+      if (lst.isSymbolicLink() && lst.uid !== 0 && lst.uid !== uid) return false;
+      if (!isCustodialDir(dirname(abs), uid)) return false;
+      if (dirname(realPath) !== dirname(abs) && !isCustodialDir(dirname(realPath), uid)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function discoverCloudflaredBinary(
+  explicitPath?: string,
+  baseEnv?: Readonly<Record<string, string | undefined>>,
+): string | null {
   const trimmed = cleanString(explicitPath);
   if (trimmed) {
     const abs = resolve(trimmed);
     return isExecutableFile(abs) ? abs : null;
   }
-  const found = Bun.which('cloudflared');
-  if (!found) return null;
-  return isExecutableFile(found) ? found : null;
+  const pathEnv =
+    baseEnv !== undefined
+      ? (baseEnv['PATH'] ?? (process.platform === 'win32' ? baseEnv['Path'] : undefined) ?? '')
+      : (process.env['PATH'] ?? (process.platform === 'win32' ? process.env['Path'] : undefined) ?? '');
+  if (!pathEnv) return null;
+  const names = process.platform === 'win32' ? ['cloudflared.exe', 'cloudflared.cmd', 'cloudflared'] : ['cloudflared'];
+  for (const rawEntry of pathEnv.split(delimiter)) {
+    const dir = rawEntry.trim();
+    if (!dir) continue;
+    const absDir = resolve(dir);
+    for (const name of names) {
+      const candidate = join(absDir, name);
+      if (isExecutableFile(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+function collectBinaryRoBinds(binary: string, extraRoBinds?: readonly string[] | undefined): string[] {
+  const binds = new Set<string>(extraRoBinds ?? []);
+  const addDir = (p: string): void => {
+    const d = dirname(p);
+    if (d !== '/' && d !== '/usr/bin' && d !== '/bin') {
+      binds.add(d);
+    }
+  };
+  const abs = resolve(binary);
+  addDir(abs);
+  try {
+    const real = realpathSync(abs);
+    if (real !== abs) addDir(real);
+  } catch {
+    // ignore
+  }
+  return [...binds];
+}
+
+async function readStreamCappedText(
+  stream: ReadableStream<Uint8Array> | undefined,
+  maxBytes: number,
+): Promise<string> {
+  if (!stream) return '';
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (total < maxBytes) {
+        const remaining = maxBytes - total;
+        chunks.push(value.byteLength <= remaining ? value : value.subarray(0, remaining));
+        total += Math.min(value.byteLength, remaining);
+      }
+    }
+  } catch {
+    // Stream closed on termination
+  } finally {
+    reader.releaseLock();
+  }
+  if (chunks.length === 0) return '';
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
 }
 
 /**
@@ -361,32 +455,56 @@ export class CloudflareTunnelConnector {
     if (this.options.supportsTokenFile) {
       return Boolean(await this.options.supportsTokenFile(binary));
     }
-    let cacheKey = binary;
+    const sandboxPolicy: SpawnSandboxPolicy = this.options.sandboxPolicy ?? 'contain';
+    let cacheKey = `${binary}\u0000${sandboxPolicy}`;
     try {
       const st = statSync(binary);
-      cacheKey = `${binary}\u0000${st.mtimeMs}\u0000${st.size}`;
+      cacheKey = `${binary}\u0000${st.mtimeMs}\u0000${st.size}\u0000${sandboxPolicy}`;
     } catch {
       // fall through
     }
     const cached = tokenFileSupportCache.get(cacheKey);
     if (cached !== undefined) return cached;
 
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const res = await runContained([binary, 'tunnel', 'run', '--help'], {
-        cwd: this.resolveWorkingDir(),
-        replaceEnv: true,
+      const cwd = this.resolveWorkingDir();
+      const extraRoBinds = collectBinaryRoBinds(binary, this.options.extraRoBinds);
+      const proc = spawnContainedProcess([binary, 'tunnel', 'run', '--help'], {
+        cwd,
         env: buildSanitizedEnv(this.options.baseEnv ?? process.env),
-        timeoutMs: 5_000,
-        maxOutputBytes: 64 * 1024,
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+        sandboxPolicy,
         boundary: 'host-allowed',
-        useBubblewrap: false,
+        isolateNetwork: sandboxPolicy === 'contain',
+        extraRoBinds,
       });
-      const supports = `${res.stdout}${res.stderr}`.includes('--token-file');
-      tokenFileSupportCache.set(cacheKey, supports);
+
+      let timedOut = false;
+      timer = setTimeout(() => {
+        timedOut = true;
+        void stopChildGracefully(proc, { graceMs: 250 });
+      }, 5_000);
+      (timer as unknown as { unref?: () => void }).unref?.();
+
+      const [stdout, stderr, exitCode] = await Promise.all([
+        readStreamCappedText(proc.stdout, MAX_PROBE_OUTPUT_BYTES),
+        readStreamCappedText(proc.stderr, MAX_PROBE_OUTPUT_BYTES),
+        proc.exited,
+      ]);
+      const supports = `${stdout}${stderr}`.includes('--token-file');
+      // Only cache definitive results (positive support, or clean exit 0 without timeout)
+      // so transient probe failures never permanently downgrade token delivery to TUNNEL_TOKEN env.
+      if (supports || (exitCode === 0 && !timedOut)) {
+        tokenFileSupportCache.set(cacheKey, supports);
+      }
       return supports;
     } catch {
-      tokenFileSupportCache.set(cacheKey, false);
       return false;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -587,7 +705,7 @@ export class CloudflareTunnelConnector {
 
     const binary = this.options.findBinary
       ? this.options.findBinary()
-      : discoverCloudflaredBinary(this.options.binary);
+      : discoverCloudflaredBinary(this.options.binary, this.options.baseEnv);
 
     if (!binary) {
       this.setStatus({
@@ -681,11 +799,7 @@ export class CloudflareTunnelConnector {
         : {};
       const sanitizedEnv = buildSanitizedEnv(baseEnv, envOverrides);
 
-      const extraRoBinds = new Set<string>(this.options.extraRoBinds ?? []);
-      const binDir = dirname(resolve(binary));
-      if (binDir !== '/' && binDir !== '/usr/bin' && binDir !== '/bin') {
-        extraRoBinds.add(binDir);
-      }
+      const extraRoBinds = new Set<string>(collectBinaryRoBinds(binary, this.options.extraRoBinds));
       if (tokenFile) {
         extraRoBinds.add(dirname(resolve(tokenFile)));
       }
@@ -694,6 +808,7 @@ export class CloudflareTunnelConnector {
       proc = spawnContainedProcess(argv, {
         cwd,
         env: sanitizedEnv,
+        ...(!tokenFile && !useStdin ? { allowSecretEnvKeys: ['TUNNEL_TOKEN'] } : {}),
         stdin: useStdin ? 'pipe' : 'ignore',
         stdout: 'pipe',
         stderr: 'pipe',

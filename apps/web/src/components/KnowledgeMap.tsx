@@ -137,6 +137,21 @@ export function KnowledgeMap(props: {
   const [loading, setLoading] = useState(false);
   const [palette, setPalette] = useState<KnowledgeSvgPalette>(readThemePalette);
   const genRef = useRef(0);
+  const activeClientRef = useRef<GoodVibesClient | null>(client);
+  activeClientRef.current = client;
+  const prevClientRef = useRef<GoodVibesClient | null>(client);
+
+  useEffect(() => {
+    if (prevClientRef.current !== client) {
+      prevClientRef.current = client;
+      genRef.current += 1;
+      setNodes([]);
+      setEdges([]);
+      setSelectedId(null);
+      setLoadError(null);
+      setLoading(false);
+    }
+  }, [client]);
 
   useEffect(() => {
     if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return undefined;
@@ -146,22 +161,23 @@ export function KnowledgeMap(props: {
   }, []);
 
   const loadGraph = useCallback(async (): Promise<void> => {
-    if (!client) return;
+    const reqClient = client;
+    if (!reqClient || activeClientRef.current !== reqClient) return;
     const gen = ++genRef.current;
     setLoading(true);
     setLoadError(null);
     try {
-      const res = await client.call<{ nodes: GraphNode[]; edges: GraphEdge[] }>('knowledge.graph', { limit: 60 });
-      if (genRef.current !== gen) return;
+      const res = await reqClient.call<{ nodes: GraphNode[]; edges: GraphEdge[] }>('knowledge.graph', { limit: 60 });
+      if (genRef.current !== gen || activeClientRef.current !== reqClient) return;
       setNodes(res.nodes ?? []);
       setEdges(res.edges ?? []);
     } catch (err) {
-      if (genRef.current !== gen) return;
+      if (genRef.current !== gen || activeClientRef.current !== reqClient) return;
       const msg = errMsg(err);
       setLoadError(msg);
       onNotify(msg, 'error');
     } finally {
-      if (genRef.current === gen) setLoading(false);
+      if (genRef.current === gen && activeClientRef.current === reqClient) setLoading(false);
     }
   }, [client, onNotify]);
 

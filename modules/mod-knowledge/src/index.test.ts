@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
+import { sanitizeHistoryUrl } from './browser-history.ts';
 import { KnowledgeGraphStore } from './index.ts';
 
 describe('mod-knowledge', () => {
@@ -31,5 +32,25 @@ describe('mod-knowledge', () => {
     } finally {
       db.close();
     }
+  });
+
+  test('sanitizeHistoryUrl scrubs root-relative redirects, fragments, and matrix parameters', () => {
+    const cases: Array<[string, string]> = [
+      ['https://idp.example.com/login?next=%2Foauth%2Fcallback%3Fcode%3DSECRET_1%26view%3Dhome', 'SECRET_1'],
+      ['https://idp.example.com/login?returnTo=%2Fapp%23code%3DSECRET_2', 'SECRET_2'],
+      ['https://idp.example.com/login?next=%2Fapp%2Fpage%3Bjsessionid%3DSECRET_3%3Fok%3D1', 'SECRET_3'],
+      ['https://idp.example.com/login?next=%2Fapp%3Bjsessionid%3DSECRET_4', 'SECRET_4'],
+      ['https://idp.example.com/login?next=app%2Fpage%3Bjsessionid%3DSECRET_5%3Fok%3D1', 'SECRET_5'],
+      ['https://idp.example.com/login?next=app%3Bjsessionid%3DSECRET_6', 'SECRET_6'],
+      ['https://idp.example.com/login?next=%252Foauth%252Fcallback%253Fcode%253DSECRET_7%2526view%253Dhome', 'SECRET_7'],
+      ['https://idp.example.com/login?next=%2Foauth%2Fcallback%3Fcode%3DSECRET_8%26note%3D100%', 'SECRET_8'],
+    ];
+    for (const [input, secret] of cases) {
+      const cleaned = sanitizeHistoryUrl(input);
+      expect(cleaned).not.toBeNull();
+      expect(cleaned!.url).not.toContain(secret);
+    }
+    const preserved = sanitizeHistoryUrl('https://idp.example.com/login?next=%2Foauth%2Fcallback%3Fcode%3DSECRET_1%26view%3Dhome');
+    expect(preserved!.url).toContain('view%3Dhome');
   });
 });

@@ -25,6 +25,16 @@ import {
 } from './surface-kit.ts';
 import { getThemeTokens, type TuiThemePalette, type TuiThemeTokens } from './themes.ts';
 
+function safeIsoTimestamp(value: unknown): string {
+  const d = new Date(typeof value === 'number' || typeof value === 'string' ? value : NaN);
+  return Number.isNaN(d.getTime()) ? 'invalid-date' : d.toISOString();
+}
+
+function safeIsoTime(value: unknown): string {
+  const iso = safeIsoTimestamp(value);
+  return iso === 'invalid-date' ? '--:--:--' : iso.slice(11, 19);
+}
+
 /**
  * Full port of GoodVibes v3 (`main:terminal-shell/src/renderer/*`) workspace modals onto
  * `surface-kit.ts`:
@@ -141,21 +151,27 @@ export function buildSurfaceModalLayer(opts: SurfaceModalBuildOptions): SurfaceL
     tokens,
     isLight: opts.isLight,
   });
-  const innerW = Math.max(1, frame.r - frame.l + 1);
-  const maxRows = Math.max(1, frame.bottom - frame.top + 1);
-  const clipped = opts.bodyLines.slice(0, maxRows);
-  for (let i = 0; i < clipped.length; i += 1) {
-    const y = frame.top + i;
-    const parsed = stringToLine(clipped[i]!, { width: innerW, chrome: true });
-    for (let x = 0; x < innerW; x += 1) {
-      const cell = parsed[x];
-      if (!cell) continue;
-      frame.canvas.lines[y]![frame.l + x] = {
-        ...cell,
-        fg: cell.fg || tokens.text,
-        bg: cell.bg || tokens.backgroundPanel,
-        chrome: true,
-      };
+  const innerW = Math.min(frame.canvas.width - frame.l, frame.r - frame.l + 1);
+  const maxRows = Math.min(frame.canvas.height - 1 - frame.top, frame.bottom - frame.top + 1);
+  if (innerW > 0 && maxRows > 0 && frame.canvas.width > 0) {
+    const clipped = opts.bodyLines.slice(0, maxRows);
+    for (let i = 0; i < clipped.length; i += 1) {
+      const y = frame.top + i;
+      const row = frame.canvas.lines[y];
+      if (!row || y <= 0 || y >= frame.canvas.height - 1) continue;
+      const parsed = stringToLine(clipped[i]!, { width: innerW, chrome: true });
+      for (let x = 0; x < innerW; x += 1) {
+        const cx = frame.l + x;
+        if (cx < 0 || cx >= frame.canvas.width) break;
+        const cell = parsed[x];
+        if (!cell) continue;
+        row[cx] = {
+          ...cell,
+          fg: cell.fg || tokens.text,
+          bg: cell.bg || tokens.backgroundPanel,
+          chrome: true,
+        };
+      }
     }
   }
   return finishModal(frame);
@@ -538,20 +554,23 @@ export function buildChangesModal(input: {
   });
 
   const scopes: readonly ChangesViewScope[] = ['working', 'staged', 'head', 'session'];
-  drawTabs(
-    frame.canvas,
-    frame.l,
-    frame.top,
-    scopes.map((s) => ({ id: s, label: s, active: s === input.scope })),
-    frame.r,
-  );
+  if (frame.top <= frame.bottom) {
+    drawTabs(
+      frame.canvas,
+      frame.l,
+      frame.top,
+      scopes.map((s) => ({ id: s, label: s, active: s === input.scope })),
+      frame.r,
+    );
+  }
 
   const bodyTop = frame.top + 2;
 
   const draftLines: string[] = [];
   if (input.commentDraft !== undefined) draftLines.push(`Comment draft: ${sanitizeModalInput(input.commentDraft)}▏`);
   if (input.commitDraft !== undefined) draftLines.push(`Commit message: ${sanitizeModalInput(input.commitDraft)}▏`);
-  const listBottom = Math.max(bodyTop, frame.bottom - (draftLines.length > 0 ? draftLines.length + 1 : 0));
+  const draftStartY = draftLines.length > 0 ? Math.max(frame.top, frame.bottom - draftLines.length + 1) : frame.bottom + 1;
+  const listBottom = Math.min(frame.bottom, draftLines.length > 0 ? draftStartY - 1 : frame.bottom);
 
   const fileRows: KitRow[] = input.files.length === 0
     ? [{ label: 'Working tree clean in this scope.', muted: true }]
@@ -566,61 +585,105 @@ export function buildChangesModal(input: {
       }));
 
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
-  if (twoCol) {
-    const innerW = frame.r - frame.l + 1;
-    const listW = Math.max(26, Math.floor(innerW * 0.42));
-    const listX1 = frame.l + listW - 1;
-    const res = drawList(frame.canvas, { rows: fileRows, top: bodyTop, bottom: listBottom, x0: frame.l, x1: listX1 });
-    frame.hintRight = scrollCountText(res.above, res.below);
+  if (bodyTop <= listBottom) {
+    if (twoCol) {
+      const innerW = frame.r - frame.l + 1;
+      const listW = Math.max(26, Math.floor(innerW * 0.42));
+      const listX1 = frame.l + listW - 1;
+      const res = drawList(frame.canvas, { rows: fileRows, top: bodyTop, bottom: listBottom, x0: frame.l, x1: listX1 });
+      frame.hintRight = scrollCountText(res.above, res.below);
 
-    const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(3, listBottom - bodyTop + 1));
-    const detail: InsetLine[] = [];
-    if (input.statusNotice) {
-      detail.push({ text: `✓ ${sanitizeModalInput(input.statusNotice)}`, style: { fg: tokens.success, bold: true } });
-      detail.push({ text: '' });
-    }
-    if (focused) {
-      detail.push({ text: focused.path, style: { fg: tokens.text, bold: true } });
-      const sem = focused.semanticDiff ? formatSemanticDiffChip(focused.semanticDiff) : '';
-      detail.push({
-        text: `+${focused.added} / -${focused.removed} · ${focused.staged ? 'staged' : 'unstaged'}${focused.reviewed ? ' · reviewed' : ''}${sem ? ` · ${sem}` : ''}`,
-        style: { fg: tokens.brand },
-      });
-      detail.push({ text: '' });
-      if (focused.hunks && focused.hunks.length > 0) {
-        const diffStart = Math.max(0, Math.min(Math.max(0, focused.hunks.length - 1), input.diffScrollOffset ?? 0));
-        if (diffStart > 0) {
-          detail.push({ text: `↑ ${diffStart} lines above (← to scroll up)`, style: { fg: tokens.textFaint } });
+      const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(0, listBottom - bodyTop + 1));
+      const detail: InsetLine[] = [];
+      if (input.statusNotice) {
+        detail.push({ text: `✓ ${sanitizeModalInput(input.statusNotice)}`, style: { fg: tokens.success, bold: true } });
+        detail.push({ text: '' });
+      }
+      if (focused) {
+        detail.push({ text: focused.path, style: { fg: tokens.text, bold: true } });
+        const sem = focused.semanticDiff ? formatSemanticDiffChip(focused.semanticDiff) : '';
+        detail.push({
+          text: `+${focused.added} / -${focused.removed} · ${focused.staged ? 'staged' : 'unstaged'}${focused.reviewed ? ' · reviewed' : ''}${sem ? ` · ${sem}` : ''}`,
+          style: { fg: tokens.brand },
+        });
+        detail.push({ text: '' });
+        if (focused.hunks && focused.hunks.length > 0) {
+          const diffStart = Math.max(0, Math.min(Math.max(0, focused.hunks.length - 1), input.diffScrollOffset ?? 0));
+          if (diffStart > 0) {
+            detail.push({ text: `↑ ${diffStart} lines above (← to scroll up)`, style: { fg: tokens.textFaint } });
+          }
+          for (const h of focused.hunks.slice(diffStart, diffStart + 28)) {
+            const clean = stripAllAnsi(h);
+            const fg = clean.startsWith('+')
+              ? tokens.success
+              : clean.startsWith('-')
+                ? tokens.error
+                : clean.startsWith('@@')
+                  ? tokens.info
+                  : tokens.textMuted;
+            detail.push({ text: clean, style: { fg } });
+          }
+        } else {
+          detail.push({ text: 'No unified diff hunks available for this file.', style: { fg: tokens.textFaint } });
         }
-        for (const h of focused.hunks.slice(diffStart, diffStart + 28)) {
-          const clean = stripAllAnsi(h);
-          const fg = clean.startsWith('+')
-            ? tokens.success
-            : clean.startsWith('-')
-              ? tokens.error
-              : clean.startsWith('@@')
-                ? tokens.info
-                : tokens.textMuted;
-          detail.push({ text: clean, style: { fg } });
+      } else if (input.recentCommits && input.recentCommits.length > 0) {
+        detail.push({ text: 'Recent commits', style: { fg: tokens.text, bold: true } });
+        detail.push({ text: '' });
+        for (const c of input.recentCommits.slice(0, 6)) detail.push({ text: c, style: { fg: tokens.textMuted } });
+      } else {
+        detail.push({ text: 'No changed files in this scope.', style: { fg: tokens.textFaint } });
+      }
+      insetLines(frame.canvas, p, p.l, p.top, detail);
+    } else {
+      let curTop = bodyTop;
+      const innerW = Math.max(1, frame.r - frame.l + 1);
+      if (input.statusNotice && curTop <= listBottom) {
+        frame.canvas.put(frame.l, curTop, clipText(`✓ ${sanitizeModalInput(input.statusNotice)}`, innerW), { fg: tokens.success, bold: true });
+        curTop += 1;
+      }
+      const availH = Math.max(0, listBottom - curTop + 1);
+      if (focused && availH >= 7) {
+        const listH = Math.max(3, Math.min(Math.max(3, fileRows.length), Math.floor(availH * 0.4)));
+        const narrowListBottom = Math.min(listBottom, curTop + listH - 1);
+        const res = drawList(frame.canvas, { rows: fileRows, top: curTop, bottom: narrowListBottom, x0: frame.l, x1: frame.r });
+        frame.hintRight = scrollCountText(res.above, res.below);
+        const diffTop = narrowListBottom + 1;
+        const diffH = listBottom - diffTop + 1;
+        if (diffH >= 3) {
+          const p = inset(frame.canvas, frame.l, diffTop, innerW, diffH);
+          const detail: InsetLine[] = [
+            { text: `${focused.path} (+${focused.added}/-${focused.removed})`, style: { fg: tokens.brand, bold: true } },
+          ];
+          if (focused.hunks && focused.hunks.length > 0) {
+            const diffStart = Math.max(0, Math.min(Math.max(0, focused.hunks.length - 1), input.diffScrollOffset ?? 0));
+            for (const h of focused.hunks.slice(diffStart, diffStart + Math.max(1, diffH - 2))) {
+              const clean = stripAllAnsi(h);
+              const fg = clean.startsWith('+')
+                ? tokens.success
+                : clean.startsWith('-')
+                  ? tokens.error
+                  : clean.startsWith('@@')
+                    ? tokens.info
+                    : tokens.textMuted;
+              detail.push({ text: clean, style: { fg } });
+            }
+          } else {
+            detail.push({ text: 'No unified diff hunks available for this file.', style: { fg: tokens.textFaint } });
+          }
+          insetLines(frame.canvas, p, p.l, p.top, detail);
         }
       } else {
-        detail.push({ text: 'No unified diff hunks available for this file.', style: { fg: tokens.textFaint } });
+        const res = drawList(frame.canvas, { rows: fileRows, top: curTop, bottom: listBottom, x0: frame.l, x1: frame.r });
+        frame.hintRight = scrollCountText(res.above, res.below);
       }
-    } else if (input.recentCommits && input.recentCommits.length > 0) {
-      detail.push({ text: 'Recent commits', style: { fg: tokens.text, bold: true } });
-      detail.push({ text: '' });
-      for (const c of input.recentCommits.slice(0, 6)) detail.push({ text: c, style: { fg: tokens.textMuted } });
-    } else {
-      detail.push({ text: 'No changed files in this scope.', style: { fg: tokens.textFaint } });
     }
-    insetLines(frame.canvas, p, p.l, p.top, detail);
-  } else {
-    const res = drawList(frame.canvas, { rows: fileRows, top: bodyTop, bottom: listBottom, x0: frame.l, x1: frame.r });
-    frame.hintRight = scrollCountText(res.above, res.below);
   }
 
   draftLines.forEach((line, idx) => {
-    frame.canvas.put(frame.l, listBottom + 1 + idx, clipText(line, frame.r - frame.l + 1), { fg: tokens.warning, bold: true });
+    const dy = draftStartY + idx;
+    if (dy > 0 && dy <= frame.bottom && dy < frame.canvas.height - 1) {
+      frame.canvas.put(frame.l, dy, clipText(line, Math.max(1, frame.r - frame.l + 1)), { fg: tokens.warning, bold: true });
+    }
   });
   return finishModal(frame);
 }
@@ -838,7 +901,18 @@ export function buildMcpWorkspaceModal(input: {
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
-    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+    let curTop = bodyTop;
+    const innerW = Math.max(1, frame.r - frame.l + 1);
+    if (input.confirmRemoveId && curTop <= frame.bottom) {
+      const confirmBanner = `⚠ Remove "${input.confirmRemoveId}"? Press y/Enter to confirm, n/Esc to cancel.`;
+      frame.canvas.put(frame.l, curTop, clipText(confirmBanner, innerW), { fg: tokens.error, bold: true });
+      curTop += 1;
+    }
+    if (input.statusNotice && curTop <= frame.bottom) {
+      frame.canvas.put(frame.l, curTop, clipText(`✓ ${sanitizeModalInput(input.statusNotice)}`, innerW), { fg: tokens.success, bold: true });
+      curTop += 1;
+    }
+    const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);
   }
   return finishModal(frame);
@@ -1029,17 +1103,41 @@ export function resolveModelWorkspaceView(input: {
   readonly query: string;
   readonly categoryFilter: ModelCategoryFilter;
   readonly availableOnly: boolean;
+  readonly groupBy?: ModelGroupBy | undefined;
   readonly selectedProvider?: string | null | undefined;
   readonly providerNames?: Readonly<Record<string, string>> | undefined;
 }): {
-  readonly mode: 'providers' | 'search' | 'provider-models';
+  readonly mode: 'providers' | 'search' | 'provider-models' | 'grouped';
   readonly providerMatches: readonly ModelWorkspaceProviderSummary[];
   readonly syntheticMatches: readonly ModelCatalogEntry[];
   readonly modelMatches: readonly ModelCatalogEntry[];
+  readonly groupedSections?: readonly GroupedModelSection[] | undefined;
   readonly flat: readonly ModelWorkspaceFlatEntry[];
 } {
   const q = input.query.trim().toLowerCase();
   const activeProv = input.selectedProvider ?? null;
+  const effectiveGroupBy: ModelGroupBy = input.groupBy ?? 'provider';
+
+  if (effectiveGroupBy !== 'provider') {
+    const baseModels = activeProv
+      ? input.models.filter((m) => m.provider === activeProv)
+      : input.models;
+    const groupedSections = groupModelCatalog(baseModels, {
+      query: input.query,
+      categoryFilter: input.categoryFilter,
+      availableOnly: input.availableOnly,
+      groupBy: effectiveGroupBy,
+    });
+    const modelMatches = groupedSections.flatMap((sec) => sec.models);
+    return {
+      mode: 'grouped',
+      providerMatches: [],
+      syntheticMatches: [],
+      modelMatches,
+      groupedSections,
+      flat: modelMatches.map((model) => ({ kind: 'model' as const, model })),
+    };
+  }
 
   if (activeProv) {
     const inProvider = input.models.filter(
@@ -1287,7 +1385,12 @@ export function buildModelWorkspaceModal(input: {
     });
   };
 
-  if (view.mode === 'providers') {
+  if (view.mode === 'grouped' && view.groupedSections) {
+    for (const sec of view.groupedSections) {
+      rows.push({ header: sec.title.toLowerCase(), headerRight: `${sec.models.length}` });
+      for (const m of sec.models) pushModelRow(m, !input.selectedProvider);
+    }
+  } else if (view.mode === 'providers') {
     const readyProvs = view.providerMatches.filter((p) => p.isSyntheticPool || p.available);
     const otherProvs = view.providerMatches.filter((p) => !p.isSyntheticPool && !p.available);
     if (readyProvs.length > 0) {
@@ -1341,11 +1444,13 @@ export function buildModelWorkspaceModal(input: {
 
   const title = activeProviderDisplay ? `Model Workspace › ${activeProviderDisplay}` : 'Model Workspace';
   const countBadge =
-    view.mode === 'providers'
-      ? `${view.providerMatches.length} providers · ${input.models.length.toLocaleString()} models`
-      : view.mode === 'search'
-        ? `${view.providerMatches.length} prov · ${view.syntheticMatches.length + view.modelMatches.length} models`
-        : `${view.modelMatches.length} models`;
+    view.mode === 'grouped'
+      ? `${view.groupedSections?.length ?? 0} groups · ${view.modelMatches.length} models`
+      : view.mode === 'providers'
+        ? `${view.providerMatches.length} providers · ${input.models.length.toLocaleString()} models`
+        : view.mode === 'search'
+          ? `${view.providerMatches.length} prov · ${view.syntheticMatches.length + view.modelMatches.length} models`
+          : `${view.modelMatches.length} models`;
 
   const hints: KitHint[] = input.selectedProvider
     ? [['↑↓', 'move'], ['⏎', 'use'], ['esc', 'back'], ['ctrl+r', 'refresh'], ['ctrl+p', 'auth']]
@@ -1369,26 +1474,29 @@ export function buildModelWorkspaceModal(input: {
   searchRow(frame, frame.top, input.query, searchPlaceholder, countBadge);
 
   const cats: readonly ModelCategoryFilter[] = ['all', 'free', 'paid', 'subscription'];
-  drawTabs(
-    frame.canvas,
-    frame.l,
-    frame.top + 2,
-    [
-      ...(input.selectedProvider ? [{ id: 'back', label: '‹ providers', active: false }] : []),
-      ...cats.map((c) => ({ id: `cat:${c}`, label: c, active: c === input.categoryFilter })),
-      { id: 'avail', label: input.availableOnly ? '● ready only' : '○ all providers', active: input.availableOnly },
-      { id: 'refresh', label: input.refreshing ? '⟳ refreshing' : '↻ refresh', active: Boolean(input.refreshing) },
-    ],
-    frame.r,
-  );
+  if (frame.top + 2 <= frame.bottom) {
+    drawTabs(
+      frame.canvas,
+      frame.l,
+      frame.top + 2,
+      [
+        ...(input.selectedProvider ? [{ id: 'back', label: '‹ providers', active: false }] : []),
+        ...cats.map((c) => ({ id: `cat:${c}`, label: c, active: c === input.categoryFilter })),
+        { id: 'avail', label: input.availableOnly ? '● ready only' : '○ all providers', active: input.availableOnly },
+        { id: 'group', label: `group: ${input.groupBy}`, active: input.groupBy !== 'provider' },
+        { id: 'refresh', label: input.refreshing ? '⟳ refreshing' : '↻ refresh', active: Boolean(input.refreshing) },
+      ],
+      frame.r,
+    );
+  }
 
   const bodyTop = frame.top + 4;
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
-  if (twoCol) {
+  if (bodyTop <= frame.bottom && twoCol) {
     const listX1 = frame.l + Math.floor((frame.r - frame.l + 1) * 0.54);
     const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
     frame.hintRight = scrollCountText(res.above, res.below);
-    const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(3, frame.bottom - bodyTop + 1));
+    const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(0, frame.bottom - bodyTop + 1));
 
     const lines: InsetLine[] = [
       ...(input.statusNotice
@@ -1491,7 +1599,13 @@ export function buildModelWorkspaceModal(input: {
       insetLines(frame.canvas, p, p.l, p.top, lines);
     }
   } else {
-    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+    let curTop = bodyTop;
+    const innerW = Math.max(1, frame.r - frame.l + 1);
+    if (input.statusNotice && curTop <= frame.bottom) {
+      frame.canvas.put(frame.l, curTop, clipText(input.statusNotice, innerW), { fg: tokens.warning, bold: true });
+      curTop += 1;
+    }
+    const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);
   }
   return finishModal(frame);
@@ -1595,8 +1709,24 @@ export function buildOnboardingWizardModal(input: {
       }
     }
   } else {
-    const res = drawList(frame.canvas, { rows: fieldRows, top: frame.top, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+    const footerReserve = focused ? (focused.validationError ? 5 : 4) : 0;
+    const narrowListBottom = Math.max(frame.top, frame.bottom - footerReserve);
+    const res = drawList(frame.canvas, { rows: fieldRows, top: frame.top, bottom: narrowListBottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);
+    if (focused) {
+      const cardTop = Math.min(narrowListBottom + 1, frame.top + Math.max(1, res.rendered) + 1);
+      const cardH = frame.bottom - cardTop + 1;
+      if (cardH >= 3) {
+        const p = inset(frame.canvas, frame.l, cardTop, Math.max(1, frame.r - frame.l + 1), cardH);
+        insetLines(frame.canvas, p, p.l, p.top, [
+          ...(focused.validationError ? [{ text: `Error: ${focused.validationError}`, style: { fg: tokens.error, bold: true } }] : []),
+          { text: focused.label, style: { fg: tokens.text, bold: true } },
+          { text: focused.description, style: { fg: tokens.textMuted } },
+        ]);
+      } else if (focused.validationError && frame.bottom >= frame.top) {
+        frame.canvas.put(frame.l, frame.bottom, clipText(`Error: ${focused.validationError}`, Math.max(1, frame.r - frame.l + 1)), { fg: tokens.error, bold: true });
+      }
+    }
   }
   return finishModal(frame);
 }
@@ -2376,7 +2506,13 @@ export function buildModulesModal(input: {
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
-    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+    let curTop = bodyTop;
+    const innerW = Math.max(1, frame.r - frame.l + 1);
+    if (input.statusNotice && curTop <= frame.bottom) {
+      frame.canvas.put(frame.l, curTop, clipText(input.statusNotice, innerW), { fg: tokens.success, bold: true });
+      curTop += 1;
+    }
+    const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);
   }
   return finishModal(frame);
@@ -2577,6 +2713,7 @@ export function buildProvidersModal(input: {
   readonly selectedIndex: number;
   readonly mode: 'browse' | 'set-key' | 'oauth-pending';
   readonly keyDraft: string;
+  readonly setKeyTarget?: { readonly id: string; readonly displayName: string; readonly apiKeyEnv?: string | undefined } | undefined;
   readonly codeDraft?: string | undefined;
   readonly oauthInfo?: ProviderOAuthModalState | undefined;
   readonly refreshing?: boolean | undefined;
@@ -2629,116 +2766,149 @@ export function buildProvidersModal(input: {
   });
 
   searchRow(frame, frame.top, input.query, 'Search providers, subscriptions, or env keys', `${filtered.length} ${filtered.length === 1 ? 'provider' : 'providers'}`);
-  drawTabs(
-    frame.canvas,
-    frame.l,
-    frame.top + 2,
-    [
-      { id: 'pfilt:all', label: `all (${input.providers.length})`, active: input.filter === 'all' },
-      { id: 'pfilt:subscriptions', label: `subscriptions (${subCount})`, active: input.filter === 'subscriptions' },
-      { id: 'pfilt:configured', label: `ready (${configuredCount})`, active: input.filter === 'configured' },
-      { id: 'pfilt:unconfigured', label: `off (${input.providers.length - configuredCount})`, active: input.filter === 'unconfigured' },
-      { id: 'prefresh', label: input.refreshing ? '⟳ refreshing' : '↻ refresh', active: Boolean(input.refreshing) },
-    ],
-    frame.r,
-  );
+  if (frame.top + 2 <= frame.bottom) {
+    drawTabs(
+      frame.canvas,
+      frame.l,
+      frame.top + 2,
+      [
+        { id: 'pfilt:all', label: `all (${input.providers.length})`, active: input.filter === 'all' },
+        { id: 'pfilt:subscriptions', label: `subscriptions (${subCount})`, active: input.filter === 'subscriptions' },
+        { id: 'pfilt:configured', label: `ready (${configuredCount})`, active: input.filter === 'configured' },
+        { id: 'pfilt:unconfigured', label: `off (${input.providers.length - configuredCount})`, active: input.filter === 'unconfigured' },
+        { id: 'prefresh', label: input.refreshing ? '⟳ refreshing' : '↻ refresh', active: Boolean(input.refreshing) },
+      ],
+      frame.r,
+    );
+  }
 
   const bodyTop = frame.top + 4;
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
-  if (twoCol) {
+  const keyTarget = input.setKeyTarget ?? focused;
+  const buildSubmodeLines = (): InsetLine[] => {
+    if (input.mode === 'set-key' && keyTarget) {
+      const masked = input.keyDraft.length > 0 ? '•'.repeat(Math.min(28, input.keyDraft.length)) : '';
+      return [
+        { text: `Configure ${keyTarget.displayName} (${keyTarget.id})`, style: { fg: tokens.text, bold: true } },
+        { text: `Enter ${keyTarget.apiKeyEnv ?? `${keyTarget.id.toUpperCase()}_API_KEY`}:`, style: { fg: tokens.brand, bold: true } },
+        { text: `▏ ${masked}▌`, style: { fg: tokens.text } },
+        { text: 'Stored encrypted in the local vault; Enter to save, Esc to cancel.', style: { fg: tokens.textFaint } },
+      ];
+    }
+    if (input.mode === 'oauth-pending' && input.oauthInfo) {
+      const oi = input.oauthInfo;
+      if (oi.kind === 'device-code') {
+        return [
+          { text: 'OAuth Device Sign-In (polling automatically…)', style: { fg: tokens.brand, bold: true } },
+          ...(oi.verificationUri ? [{ text: `Open: ${oi.verificationUri}`, style: { fg: tokens.text } }] : []),
+          ...(oi.userCode ? [{ text: `Code: ${oi.userCode}`, style: { fg: tokens.success, bold: true } }] : []),
+          { text: 'Press Ctrl+Y to copy code · Esc to cancel.', style: { fg: tokens.textFaint } },
+        ];
+      }
+      const urlDisplay = oi.authorizationUrl
+        ? (oi.authorizationUrl.length > 84 ? `${oi.authorizationUrl.slice(0, 81)}…` : oi.authorizationUrl)
+        : '';
+      const rawCodeDraft = input.codeDraft ?? '';
+      const maskedCode = rawCodeDraft.length > 0 ? '•'.repeat(Math.min(28, rawCodeDraft.length)) : '';
+      return [
+        { text: oi.localCallbackListening ? '● Browser sign-in open (listening on localhost:1455…)' : 'Open sign-in URL in browser, then paste callback URL/code:', style: { fg: tokens.brand, bold: true } },
+        ...(urlDisplay ? [{ text: urlDisplay, style: { fg: tokens.textMuted } }] : []),
+        { text: `Paste callback URL or code: ▏ ${maskedCode}▌`, style: { fg: tokens.text } },
+        { text: 'Auto-completes on local browser redirect, or press Enter after paste. Ctrl+Y copies full URL.', style: { fg: tokens.textFaint } },
+      ];
+    }
+    return [];
+  };
+  const submodeLines = buildSubmodeLines();
+  if (bodyTop <= frame.bottom && twoCol) {
     const listX1 = frame.l + Math.floor((frame.r - frame.l + 1) * 0.50);
     const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
     frame.hintRight = scrollCountText(res.above, res.below);
-    const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(3, frame.bottom - bodyTop + 1));
+    const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(0, frame.bottom - bodyTop + 1));
     const lines: InsetLine[] = [
       ...(input.statusNotice
         ? [{ text: input.statusNotice, style: { fg: tokens.success, bold: true } }, { text: '' }]
         : []),
     ];
-    if (focused) {
+    if (submodeLines.length > 0) {
+      if (focused) {
+        lines.push(
+          { text: focused.displayName, style: { fg: tokens.text, bold: true } },
+          { text: `${focused.id}${focused.subscriptionProvider ? ' · OAuth subscription' : focused.protocol ? ` · ${focused.protocol}` : ''}`, style: { fg: tokens.brand } },
+          { text: '' },
+          { text: `Status: ${focused.configured ? '● signed in / configured' : '○ not configured'}`, style: { fg: focused.configured ? tokens.success : tokens.warning } },
+          { text: '' },
+        );
+      }
+      lines.push(...submodeLines);
+    } else if (focused) {
       lines.push(
         { text: focused.displayName, style: { fg: tokens.text, bold: true } },
         { text: `${focused.id}${focused.subscriptionProvider ? ' · OAuth subscription' : focused.protocol ? ` · ${focused.protocol}` : ''}`, style: { fg: tokens.brand } },
         { text: '' },
         { text: `Status: ${focused.configured ? '● signed in / configured' : '○ not configured'}`, style: { fg: focused.configured ? tokens.success : tokens.warning } },
       );
-      if (input.mode === 'set-key') {
-        const masked = input.keyDraft.length > 0 ? '•'.repeat(Math.min(28, input.keyDraft.length)) : '';
-        lines.push(
-          { text: '' },
-          { text: `Enter ${focused.apiKeyEnv ?? `${focused.id.toUpperCase()}_API_KEY`}:`, style: { fg: tokens.brand, bold: true } },
-          { text: `▏ ${masked}▌`, style: { fg: tokens.text } },
-          { text: 'Stored encrypted in the local vault; Enter to save, Esc to cancel.', style: { fg: tokens.textFaint } },
-        );
-      } else if (input.mode === 'oauth-pending' && input.oauthInfo) {
-        const oi = input.oauthInfo;
-        if (oi.kind === 'device-code') {
-          lines.push(
-            { text: '' },
-            { text: 'OAuth Device Sign-In (polling automatically…)', style: { fg: tokens.brand, bold: true } },
-            ...(oi.verificationUri ? [{ text: `Open: ${oi.verificationUri}`, style: { fg: tokens.text } }] : []),
-            ...(oi.userCode ? [{ text: `Code: ${oi.userCode}`, style: { fg: tokens.success, bold: true } }] : []),
-            { text: 'Press Ctrl+Y to copy code · Esc to cancel.', style: { fg: tokens.textFaint } },
-          );
-        } else {
-          const urlDisplay = oi.authorizationUrl
-            ? (oi.authorizationUrl.length > 84 ? `${oi.authorizationUrl.slice(0, 81)}…` : oi.authorizationUrl)
-            : '';
-          lines.push(
-            { text: '' },
-            { text: oi.localCallbackListening ? '● Browser sign-in open (listening on localhost:1455…)' : 'Open sign-in URL in browser, then paste callback URL/code:', style: { fg: tokens.brand, bold: true } },
-            ...(urlDisplay ? [{ text: urlDisplay, style: { fg: tokens.textMuted } }] : []),
-            { text: '' },
-            { text: `Paste callback URL or code: ▏ ${input.codeDraft ?? ''}▌`, style: { fg: tokens.text } },
-            { text: 'Auto-completes on local browser redirect, or press Enter after paste. Ctrl+Y copies full URL.', style: { fg: tokens.textFaint } },
-          );
-        }
-      } else {
-        if (focused.subscriptionProvider) {
-          lines.push({
-            text: focused.subscriptionProvider === 'openai-codex'
-              ? 'Auth: OpenAI ChatGPT / Codex OAuth PKCE (browser sign-in)'
-              : focused.subscriptionProvider === 'github-copilot'
-                ? 'Auth: GitHub Copilot OAuth Device Flow'
-                : 'Auth: Claude Pro / Max CLI OAuth subscription',
-            style: { fg: tokens.textMuted },
-          });
-        } else if (focused.apiKeyEnv) {
-          lines.push({
-            text: `Env key: ${focused.apiKeyEnv}${focused.altApiKeyEnv ? ` / ${focused.altApiKeyEnv}` : ''}`,
-            style: { fg: tokens.textMuted },
-          });
-        } else if (focused.localOnly) {
-          lines.push({ text: 'Auth: local loopback runtime (no API key required)', style: { fg: tokens.textMuted } });
-        }
-        const previewModels = focused.defaultModels.slice(0, 3);
-        if (previewModels.length > 0) {
-          lines.push({ text: '' }, { text: 'Featured models:', style: { fg: tokens.textMuted } });
-          for (const m of previewModels) {
-            lines.push({ text: `  ${m}`, style: { fg: tokens.textFaint } });
-          }
-        }
-        lines.push(
-          { text: '' },
-          {
-            text: focused.subscriptionProvider
-              ? (focused.configured
-                  ? 'Press Enter to re-authenticate, Ctrl+X to sign out, or Ctrl+O for models.'
-                  : 'Press Enter to start OAuth subscription sign-in.')
-              : focused.localOnly
-                ? 'Press Ctrl+R to probe local server, or Ctrl+O to browse models.'
-                : 'Press Enter to set encrypted API key, Ctrl+X to remove, or Ctrl+O for models.',
-            style: { fg: tokens.brand },
-          },
-        );
+      if (focused.subscriptionProvider) {
+        lines.push({
+          text: focused.subscriptionProvider === 'openai-codex'
+            ? 'Auth: OpenAI ChatGPT / Codex OAuth PKCE (browser sign-in)'
+            : focused.subscriptionProvider === 'github-copilot'
+              ? 'Auth: GitHub Copilot OAuth Device Flow'
+              : 'Auth: Claude Pro / Max CLI OAuth subscription',
+          style: { fg: tokens.textMuted },
+        });
+      } else if (focused.apiKeyEnv) {
+        lines.push({
+          text: `Env key: ${focused.apiKeyEnv}${focused.altApiKeyEnv ? ` / ${focused.altApiKeyEnv}` : ''}`,
+          style: { fg: tokens.textMuted },
+        });
+      } else if (focused.localOnly) {
+        lines.push({ text: 'Auth: local loopback runtime (no API key required)', style: { fg: tokens.textMuted } });
       }
+      const previewModels = focused.defaultModels.slice(0, 3);
+      if (previewModels.length > 0) {
+        lines.push({ text: '' }, { text: 'Featured models:', style: { fg: tokens.textMuted } });
+        for (const m of previewModels) {
+          lines.push({ text: `  ${m}`, style: { fg: tokens.textFaint } });
+        }
+      }
+      lines.push(
+        { text: '' },
+        {
+          text: focused.subscriptionProvider
+            ? (focused.configured
+                ? 'Press Enter to re-authenticate, Ctrl+X to sign out, or Ctrl+O for models.'
+                : 'Press Enter to start OAuth subscription sign-in.')
+            : focused.localOnly
+              ? 'Press Ctrl+R to probe local server, or Ctrl+O to browse models.'
+              : 'Press Enter to set encrypted API key, Ctrl+X to remove, or Ctrl+O for models.',
+          style: { fg: tokens.brand },
+        },
+      );
     } else {
       lines.push({ text: 'Select a provider or subscription to sign in or refresh live models.', style: { fg: tokens.textFaint } });
     }
     insetLines(frame.canvas, p, p.l, p.top, lines);
-  } else {
-    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
-    frame.hintRight = scrollCountText(res.above, res.below);
+  } else if (bodyTop <= frame.bottom) {
+    let curTop = bodyTop;
+    const innerW = Math.max(1, frame.r - frame.l + 1);
+    if (input.statusNotice && curTop <= frame.bottom) {
+      frame.canvas.put(frame.l, curTop, clipText(input.statusNotice, innerW), { fg: tokens.success, bold: true });
+      curTop += 1;
+    }
+    if (submodeLines.length > 0 && curTop <= frame.bottom) {
+      const promptH = Math.min(Math.max(4, submodeLines.length + 2), frame.bottom - curTop + 1);
+      const p = inset(frame.canvas, frame.l, curTop, innerW, promptH);
+      insetLines(frame.canvas, p, p.l, p.top, submodeLines);
+      const afterPromptTop = curTop + promptH + 1;
+      if (afterPromptTop <= frame.bottom) {
+        const res = drawList(frame.canvas, { rows, top: afterPromptTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+        frame.hintRight = scrollCountText(res.above, res.below);
+      }
+    } else {
+      const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+      frame.hintRight = scrollCountText(res.above, res.below);
+    }
   }
   return finishModal(frame);
 }
@@ -2816,7 +2986,13 @@ export function buildDriversModal(input: {
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
-    const res = drawList(frame.canvas, { rows, top: frame.top, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+    let curTop = frame.top;
+    const innerW = Math.max(1, frame.r - frame.l + 1);
+    if (input.statusNotice && curTop <= frame.bottom) {
+      frame.canvas.put(frame.l, curTop, clipText(input.statusNotice, innerW), { fg: tokens.warning, bold: true });
+      curTop += 1;
+    }
+    const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);
   }
   return finishModal(frame);
@@ -2899,7 +3075,7 @@ export function buildPermissionsModal(input: {
             markFg: tokens.warning,
             label: e.origin,
             desc: e.surface,
-            right: new Date(e.at).toISOString().slice(11, 19),
+            right: safeIsoTime(e.at),
             selected: idx === clamped,
             hitId: `perm:${idx}`,
           }));
@@ -3001,7 +3177,7 @@ export function buildPermissionsModal(input: {
         lines.push(
           { text: e.origin, style: { fg: tokens.warning, bold: true } },
           { text: `Surface: ${e.surface}`, style: { fg: tokens.textMuted } },
-          { text: `Recorded: ${new Date(e.at).toISOString()}`, style: { fg: tokens.textFaint } },
+          { text: `Recorded: ${safeIsoTimestamp(e.at)}`, style: { fg: tokens.textFaint } },
           { text: '' },
           { text: 'Press c to explicitly clear session exposure.', style: { fg: tokens.brand } },
         );
@@ -3011,8 +3187,30 @@ export function buildPermissionsModal(input: {
     }
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
-    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
-    frame.hintRight = scrollCountText(res.above, res.below);
+    let curTop = bodyTop;
+    const innerW = Math.max(1, frame.r - frame.l + 1);
+    if (input.statusNotice && curTop <= frame.bottom) {
+      frame.canvas.put(frame.l, curTop, clipText(input.statusNotice, innerW), { fg: tokens.success, bold: true });
+      curTop += 1;
+    }
+    if (input.addingNeverRun && curTop <= frame.bottom) {
+      const promptLines: InsetLine[] = [
+        { text: 'Add Hard-Deny Pattern', style: { fg: tokens.brand, bold: true } },
+        { text: `▏ ${input.neverRunDraft}▌`, style: { fg: tokens.text } },
+        { text: 'Press Enter to save, Esc to cancel.', style: { fg: tokens.textFaint } },
+      ];
+      const promptH = Math.min(5, frame.bottom - curTop + 1);
+      const p = inset(frame.canvas, frame.l, curTop, innerW, promptH);
+      insetLines(frame.canvas, p, p.l, p.top, promptLines);
+      const afterTop = curTop + promptH + 1;
+      if (afterTop <= frame.bottom) {
+        const res = drawList(frame.canvas, { rows, top: afterTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+        frame.hintRight = scrollCountText(res.above, res.below);
+      }
+    } else {
+      const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+      frame.hintRight = scrollCountText(res.above, res.below);
+    }
   }
   return finishModal(frame);
 }
@@ -3127,7 +3325,13 @@ export function buildResourceInspectorModal(input: {
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
-    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+    let curTop = bodyTop;
+    const innerW = Math.max(1, frame.r - frame.l + 1);
+    if (input.statusNotice && curTop <= frame.bottom) {
+      frame.canvas.put(frame.l, curTop, clipText(input.statusNotice, innerW), { fg: tokens.success, bold: true });
+      curTop += 1;
+    }
+    const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);
   }
   return finishModal(frame);

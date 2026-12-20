@@ -52,8 +52,10 @@ const UNTRUSTED_LINK_FORBIDDEN_RE = /[\x00-\x20\x7f-\x9f\u202a-\u202e\u2066-\u20
 const SINGLE_LINE_CTRL_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
 
 /**
- * SGR parameter 8 hides text from the reader; colour arguments
- * (`38;5;8`, `38;2;8;...`, `48;5;8`, `58;5;8`, or colon subparameters) may legitimately contain an 8.
+ * SGR parameter 8 hides text from the reader; foreground/background colour arguments
+ * (`38;5;8`, `38;2;8;...`, `48;5;8`, or colon subparameters) may legitimately contain an 8.
+ * SGR `58` (underline color) is intentionally NOT skipped for semicolon-separated arguments
+ * because terminals without SGR 58 support parse `\x1b[58;5;8m` / `\x1b[58;2;...;8m` as SGR 8 (conceal).
  */
 export function sgrConceals(params: string): boolean {
   const parts = params.split(';');
@@ -63,7 +65,7 @@ export function sgrConceals(params: string): boolean {
     const colonIdx = part.indexOf(':');
     const head = colonIdx >= 0 ? part.slice(0, colonIdx) : part;
     const code = head === '' ? 0 : Number(head);
-    if (code === 38 || code === 48 || code === 58) {
+    if (code === 38 || code === 48) {
       if (colonIdx === -1) {
         const modeRaw = parts[i + 1];
         if (modeRaw !== undefined && modeRaw !== '' && !modeRaw.includes(':') && PLAIN_SGR_INT_RE.test(modeRaw)) {
@@ -91,7 +93,7 @@ export function sgrConceals(params: string): boolean {
   return false;
 }
 
-/** Validate a terminal hyperlink URI: normalize `/abs/path` -> `file:///abs/path`, reject controls/whitespace/bidi/oversized URLs, and allow only http/https/file/mailto. */
+/** Validate a terminal hyperlink URI: normalize `/abs/path` -> `file:///abs/path`, reject controls/whitespace/bidi/oversized URLs and remote-host `file://` URLs, and allow only http/https/local-file/mailto. */
 export function safeTerminalLink(value: string | undefined): string | undefined {
   if (!value || value.length > 2048 || UNTRUSTED_LINK_FORBIDDEN_RE.test(value)) return undefined;
   const target = value.startsWith('/') && !value.startsWith('//') ? `file://${value}` : value;
@@ -99,6 +101,11 @@ export function safeTerminalLink(value: string | undefined): string | undefined 
   try {
     const url = new URL(target);
     if (!['http:', 'https:', 'file:', 'mailto:'].includes(url.protocol)) return undefined;
+    if (url.protocol === 'file:') {
+      const host = url.hostname.toLowerCase();
+      if (host !== '' && host !== 'localhost') return undefined;
+      if (url.pathname.startsWith('//') || target.includes('\\')) return undefined;
+    }
     return target;
   } catch {
     return undefined;
@@ -258,4 +265,134 @@ export function stripAllAnsi(input: string): string {
  */
 export function sanitizeDisplayText(input: string): string {
   return stripAllAnsi(input).replace(SINGLE_LINE_CTRL_RE, ' ').replace(/\s+/g, ' ').trim();
+}
+
+type StripperState = 'normal' | 'esc' | 'nf' | 'csi' | 'ctrl_string' | 'ctrl_string_esc';
+
+function isVt500EscIgnored(code: number): boolean {
+  return (code <= 0x17) || code === 0x19 || (code >= 0x1c && code <= 0x1f) || code === 0x7f;
+}
+
+function isDroppedNormalCode(code: number): boolean {
+  if (code === 0x09 || code === 0x0a) return false; // allow \t and \n
+  if (code <= 0x1f || code === 0x7f) return true;
+  if (code >= 0x80 && code <= 0x9f) return true;
+  if ((code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) return true;
+  return false;
+}
+
+/**
+ * Stateful VT500 escape, C0/C1 control, and Unicode BiDi override stripper for chunked
+ * streaming TTY output (e.g. `goodvibes run --output text` deltas). Strips all terminal
+ * escape sequences cleanly even when split arbitrarily across chunk boundaries.
+ */
+export class StreamingAnsiStripper {
+  private state: StripperState = 'normal';
+
+  feed(chunk: string): string {
+    if (!chunk) return '';
+    let out = '';
+    for (let i = 0; i < chunk.length; i += 1) {
+      const ch = chunk[i]!;
+      const code = chunk.charCodeAt(i);
+      switch (this.state) {
+        case 'normal': {
+          if (code === 0x1b) {
+            this.state = 'esc';
+          } else if (code === 0x9b) {
+            this.state = 'csi';
+          } else if (code === 0x90 || code === 0x98 || code === 0x9d || code === 0x9e || code === 0x9f) {
+            this.state = 'ctrl_string';
+          } else if (!isDroppedNormalCode(code)) {
+            out += ch;
+          }
+          break;
+        }
+        case 'esc': {
+          if (code === 0x1b) {
+            // Stay in ESC state on consecutive ESC bytes
+          } else if (isVt500EscIgnored(code)) {
+            // VT500 ignores C0/DEL inside ESC
+          } else if (code === 0x5b) { // '['
+            this.state = 'csi';
+          } else if (code === 0x5d || code === 0x50 || code === 0x58 || code === 0x5e || code === 0x5f) {
+            // ']', 'P', 'X', '^', '_' -> OSC / DCS / SOS / PM / APC
+            this.state = 'ctrl_string';
+          } else if (code >= 0x20 && code <= 0x2f) {
+            this.state = 'nf';
+          } else if (code >= 0x30 && code <= 0x7e) {
+            this.state = 'normal';
+          } else {
+            this.state = 'normal';
+            i -= 1; // reprocess non-ASCII / C1 byte in normal state
+          }
+          break;
+        }
+        case 'nf': {
+          if (code === 0x1b) {
+            this.state = 'esc';
+          } else if (isVt500EscIgnored(code) || (code >= 0x20 && code <= 0x2f)) {
+            // Stay in nF
+          } else if (code >= 0x30 && code <= 0x7e) {
+            this.state = 'normal';
+          } else {
+            this.state = 'normal';
+            i -= 1;
+          }
+          break;
+        }
+        case 'csi': {
+          if (code === 0x1b) {
+            this.state = 'esc';
+          } else if (code === 0x9b) {
+            this.state = 'csi';
+          } else if (code === 0x90 || code === 0x98 || code === 0x9d || code === 0x9e || code === 0x9f) {
+            this.state = 'ctrl_string';
+          } else if (isVt500EscIgnored(code) || (code >= 0x20 && code <= 0x3f)) {
+            // CSI parameter / intermediate / ignored byte
+          } else if (code >= 0x40 && code <= 0x7e) {
+            this.state = 'normal';
+          } else {
+            this.state = 'normal';
+            i -= 1;
+          }
+          break;
+        }
+        case 'ctrl_string': {
+          if (code === 0x07 || code === 0x9c) {
+            this.state = 'normal';
+          } else if (code === 0x1b) {
+            this.state = 'ctrl_string_esc';
+          }
+          break;
+        }
+        case 'ctrl_string_esc': {
+          if (code === 0x5c) { // '\' -> ST
+            this.state = 'normal';
+          } else if (code === 0x1b) {
+            // Stay in ctrl_string_esc
+          } else if (isVt500EscIgnored(code)) {
+            // Ignore VT500 bytes before '\'
+          } else if (code === 0x5b) {
+            this.state = 'csi';
+          } else if (code === 0x5d || code === 0x50 || code === 0x58 || code === 0x5e || code === 0x5f) {
+            this.state = 'ctrl_string';
+          } else if (code >= 0x20 && code <= 0x2f) {
+            this.state = 'nf';
+          } else if (code >= 0x30 && code <= 0x7e) {
+            this.state = 'normal';
+          } else {
+            this.state = 'normal';
+            i -= 1;
+          }
+          break;
+        }
+      }
+    }
+    return out;
+  }
+
+  reset(): void {
+    this.state = 'normal';
+  }
 }

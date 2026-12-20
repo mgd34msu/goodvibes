@@ -10,12 +10,21 @@ import {
 } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { renderInlineImage, sanitizeImageAlt, type InlineImagePayload } from './inline-images.ts';
+import {
+  detectRasterImageMagicFromBase64,
+  MAX_INLINE_IMAGE_BASE64_BYTES,
+  MAX_INLINE_IMAGE_BATCH_BASE64_BYTES,
+  MAX_INLINE_IMAGES_PER_BATCH,
+  normalizeAllowedRasterMediaType,
+  renderInlineImage,
+  sanitizeImageAlt,
+  type InlineImagePayload,
+} from './inline-images.ts';
 import { renderMermaidBlock } from './mermaid.ts';
 import { type Line } from './cell-grid.ts';
-import { SyntaxHighlighter, syntaxRoleStyle, type RoleLine } from './syntax-highlighter.ts';
+import { highlightCodeLinesRegex, SyntaxHighlighter, syntaxRoleStyle, type RoleLine } from './syntax-highlighter.ts';
 import { ansiBold, ansiDim, ansiItalic, ansiWrap, isLightTuiTheme, resolveTuiTheme, type TuiThemePalette } from './themes.ts';
-import { getDisplayWidth, truncateDisplay } from './width.ts';
+import { getDisplayWidth, truncateDisplay, wrapAnsiLine } from './width.ts';
 
 function lineCellsToAnsi(line: Line, colorOn: boolean): string {
   let out = '';
@@ -140,18 +149,51 @@ export function renderToolCard(tool: ToolActivitySummary, theme: TuiThemePalette
   return `  ${glyph} ${ansiWrap(theme.code, safeLabel)}${duration}${detail}${error}\n`;
 }
 
+function wrapApprovalTextLines(raw: string, maxWidth: number, maxLines: number): { readonly lines: string[]; readonly truncated: boolean } {
+  const safeWidth = Math.max(20, maxWidth);
+  const redacted = redactLocalText(raw).replace(/\r\n?/g, '\n');
+  const out: string[] = [];
+  let truncated = false;
+  for (const part of redacted.split('\n')) {
+    const clean = sanitizeDisplayText(part);
+    const wrapped = clean.length > 0 ? wrapAnsiLine(clean, safeWidth) : [''];
+    for (const seg of wrapped) {
+      if (out.length >= maxLines) {
+        truncated = true;
+        break;
+      }
+      out.push(seg);
+    }
+    if (truncated) break;
+  }
+  return { lines: out, truncated };
+}
+
 /** Render an inline terminal approval prompt with single-key shortcuts (`y`/`a`/`w`/`n`). */
 export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePalette = resolveTuiTheme()): string {
   const width = getTerminalWidth();
+  const innerW = Math.max(24, width - 4);
   const title = '─ Approval Required ';
   const border = ansiWrap(theme.warning, `┌${title}${'─'.repeat(Math.max(4, width - title.length - 2))}┐`);
   const footer = ansiWrap(theme.warning, `└${'─'.repeat(Math.max(4, width - 2))}┘`);
-  const summary = sanitizeDisplayText(redactLocalText(approval.summary));
   const safeToolName = sanitizeDisplayText(approval.toolName);
   const safeRiskClass = sanitizeDisplayText(approval.riskClass);
-  const detail = approval.detail ? `│ ${ansiWrap(theme.muted, sanitizeDisplayText(redactLocalText(approval.detail)).slice(0, Math.max(40, width - 6)))}\n` : '';
+  const headerLine = `│ ${ansiWrap(theme.warning, `[${safeRiskClass}]`)} ${ansiWrap(theme.warning, truncateDisplay(safeToolName, Math.max(12, innerW - safeRiskClass.length - 4)))}`;
+  const summaryWrapped = wrapApprovalTextLines(approval.summary, innerW, 8);
+  const summaryBlock = summaryWrapped.lines
+    .map((line) => `│ ${line}`)
+    .join('\n');
+  let detailBlock = '';
+  if (approval.detail && approval.detail.trim().length > 0) {
+    const detailWrapped = wrapApprovalTextLines(approval.detail, innerW, 20);
+    const detailLines = detailWrapped.lines.map((line) => `│ ${ansiWrap(theme.muted, line)}`);
+    if (detailWrapped.truncated) {
+      detailLines.push(`│ ${ansiWrap(theme.muted, '… (detail truncated)')}`);
+    }
+    detailBlock = `${detailLines.join('\n')}\n`;
+  }
   const keys = `│ [${ansiWrap(theme.success, 'y')}] once  [${ansiWrap(theme.accent, 'a')}] session  [${ansiWrap(theme.accent, 'w')}] workspace  [${ansiWrap(theme.danger, 'n')}] deny  (instant keypress)`;
-  return `\n${border}\n│ ${ansiWrap(theme.warning, safeToolName)} (${safeRiskClass}) — ${summary}\n${detail}${keys}\n${footer}\n`;
+  return `\n${border}\n${headerLine}\n${summaryBlock ? `${summaryBlock}\n` : ''}${detailBlock}${keys}\n${footer}\n`;
 }
 
 /** Render live queued follow-up messages visibly below the stream. */
@@ -161,41 +203,12 @@ export function renderQueuedTray(items: readonly QueuedMessageRecord[], theme: T
   return `\n${ansiWrap(theme.accent, `▸ Queued Follow-Ups (${items.length})`)}\n${lines.join('\n')}\n`;
 }
 
-const CODE_KEYWORDS = new Set([
-  'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'def', 'default', 'elif', 'else',
-  'enum', 'export', 'extends', 'false', 'fn', 'for', 'from', 'function', 'if', 'impl', 'import', 'in', 'interface',
-  'let', 'match', 'mut', 'new', 'null', 'pub', 'readonly', 'return', 'struct', 'switch', 'throw', 'trait', 'true',
-  'try', 'type', 'undefined', 'use', 'var', 'while', 'yield',
-]);
-
-/** Lightweight ANSI syntax highlighter for fenced code lines (TS/JS/Rust/Python/Bash/JSON). */
+/** Lightweight linear-time ANSI syntax highlighter for fenced code lines (delegates to O(N) scanner). */
 function highlightCodeLine(raw: string, lang: string, theme: TuiThemePalette): string {
   const safeRaw = stripAllAnsi(raw);
   if (!theme.accent) return safeRaw;
-  const trimmed = safeRaw.trimStart();
-  if (trimmed.startsWith('//') || trimmed.startsWith('#') || trimmed.startsWith('-- ')) {
-    return ansiWrap(theme.muted, safeRaw);
-  }
-  const tokenRe = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
-  let result = '';
-  let last = 0;
-  let m: RegExpExecArray | null;
-  while ((m = tokenRe.exec(safeRaw)) !== null) {
-    if (m.index > last) result += ansiWrap(theme.code, safeRaw.slice(last, m.index));
-    const tok = m[0];
-    if (tok.startsWith('"') || tok.startsWith('\'') || tok.startsWith('`')) {
-      result += ansiWrap(theme.success, tok);
-    } else if (/^\d/.test(tok)) {
-      result += ansiWrap(theme.warning, tok);
-    } else if (lang !== 'json' && CODE_KEYWORDS.has(tok)) {
-      result += ansiWrap(theme.accent, tok);
-    } else {
-      result += ansiWrap(theme.code, tok);
-    }
-    last = m.index + tok.length;
-  }
-  if (last < safeRaw.length) result += ansiWrap(theme.code, safeRaw.slice(last));
-  return result || ansiWrap(theme.code, safeRaw);
+  const roleLine = highlightCodeLinesRegex(safeRaw, lang)[0];
+  return roleLine ? roleLineToAnsi(roleLine, theme) : ansiWrap(theme.code, safeRaw);
 }
 
 function isTableRow(line: string): boolean {
@@ -215,7 +228,10 @@ function splitTableCells(line: string): string[] {
 function renderMarkdownTable(rows: readonly string[], theme: TuiThemePalette): string[] {
   const parsed = rows.filter((r) => !isTableSeparator(r)).map(splitTableCells);
   if (parsed.length === 0) return [];
-  const colCount = Math.max(...parsed.map((r) => r.length));
+  let colCount = 0;
+  for (const r of parsed) {
+    if (r.length > colCount) colCount = r.length;
+  }
   const widths = Array.from({ length: colCount }, (_, ci) =>
     Math.min(36, Math.max(3, ...parsed.map((r) => getDisplayWidth(r[ci] ?? '')))),
   );
@@ -307,6 +323,8 @@ export function renderMarkdownAnsi(
     out.push(ansiWrap(theme.border, `└${'─'.repeat(Math.max(4, width - 2))}`));
   };
 
+  let inlineImageCount = 0;
+  let inlineImageBytes = 0;
   for (const raw of lines) {
     const fenceMatch = /^```(.*)$/.exec(raw.trimStart());
     if (fenceMatch) {
@@ -333,13 +351,34 @@ export function renderMarkdownAnsi(
     const imgMatch = DATA_IMAGE_RE.exec(sanitizeDisplayText(raw).trim());
     if (imgMatch) {
       const alt = sanitizeImageAlt(imgMatch[1]);
-      const payload: InlineImagePayload = { base64: imgMatch[3]!, mediaType: imgMatch[2]!, alt };
-      if (!options?.accessible && options?.onInlineImage) {
-        options.onInlineImage(payload);
-        out.push(ansiWrap(theme.muted, `[Image: ${alt}]`));
-      } else if (!options?.accessible && options?.inlineImages === true) {
-        const seq = renderInlineImage(payload, { accessible: false });
-        out.push(seq || ansiWrap(theme.muted, `[Image: ${alt}]`));
+      const declaredMedia = normalizeAllowedRasterMediaType(imgMatch[2]);
+      const rawB64 = imgMatch[3]!;
+      const detectedMedia = declaredMedia ? detectRasterImageMagicFromBase64(rawB64) : null;
+      const withinBatchCap =
+        declaredMedia !== null
+        && detectedMedia === declaredMedia
+        && rawB64.length <= MAX_INLINE_IMAGE_BASE64_BYTES
+        && inlineImageCount < MAX_INLINE_IMAGES_PER_BATCH
+        && inlineImageBytes + rawB64.length <= MAX_INLINE_IMAGE_BATCH_BASE64_BYTES;
+      if (withinBatchCap) {
+        const payload: InlineImagePayload = { base64: rawB64, mediaType: declaredMedia, alt };
+        if (!options?.accessible && options?.onInlineImage) {
+          inlineImageCount += 1;
+          inlineImageBytes += rawB64.length;
+          options.onInlineImage(payload);
+          out.push(ansiWrap(theme.muted, `[Image: ${alt}]`));
+        } else if (!options?.accessible && options?.inlineImages === true) {
+          const seq = renderInlineImage(payload, { accessible: false });
+          if (seq.startsWith('\x1b')) {
+            inlineImageCount += 1;
+            inlineImageBytes += rawB64.length;
+            out.push(seq);
+          } else {
+            out.push(ansiWrap(theme.muted, `[Image: ${alt}]`));
+          }
+        } else {
+          out.push(ansiWrap(theme.muted, `[Image: ${alt}]`));
+        }
       } else {
         out.push(ansiWrap(theme.muted, `[Image: ${alt}]`));
       }
@@ -355,14 +394,23 @@ export function renderMarkdownAnsi(
   return out.join('\n');
 }
 
+const MAX_STREAM_LINE_BUFFER_CHARS = 256 * 1024;
+const MAX_STREAM_BLOCK_LINES = 2000;
+const MAX_STREAM_BLOCK_CHARS = 512 * 1024;
+
 /** Stateful line-buffered streaming ANSI Markdown renderer for live TUI turns. */
 export class StreamingMarkdownRenderer {
   private buffer = '';
   private inCodeFence = false;
   private codeLang = 'code';
   private codeBuf: string[] = [];
+  private codeBufChars = 0;
   private mermaidBuf: string[] = [];
+  private mermaidBufChars = 0;
   private tableBuf: string[] = [];
+  private tableBufChars = 0;
+  private inlineImageCount = 0;
+  private inlineImageBytes = 0;
 
   constructor(
     private readonly getTheme: () => TuiThemePalette,
@@ -375,8 +423,13 @@ export class StreamingMarkdownRenderer {
     this.inCodeFence = false;
     this.codeLang = 'code';
     this.codeBuf = [];
+    this.codeBufChars = 0;
     this.mermaidBuf = [];
+    this.mermaidBufChars = 0;
     this.tableBuf = [];
+    this.tableBufChars = 0;
+    this.inlineImageCount = 0;
+    this.inlineImageBytes = 0;
   }
 
   private renderCompleteLine(raw: string): string {
@@ -389,8 +442,10 @@ export class StreamingMarkdownRenderer {
         this.inCodeFence = true;
         this.codeLang = sanitizeDisplayText(fenceMatch[1] ?? '').toLowerCase().split(/\s+/)[0] || 'code';
         this.codeBuf = [];
+        this.codeBufChars = 0;
         if (this.codeLang === 'mermaid') {
           this.mermaidBuf = [];
+          this.mermaidBufChars = 0;
           return prefix;
         }
         return `${prefix}${ansiWrap(theme.border, `┌─ ${this.codeLang} ${'─'.repeat(Math.max(4, width - this.codeLang.length - 5))}`)}\n`;
@@ -399,6 +454,7 @@ export class StreamingMarkdownRenderer {
       if (this.codeLang === 'mermaid') {
         const lines = this.mermaidBuf;
         this.mermaidBuf = [];
+        this.mermaidBufChars = 0;
         const rendered = renderMermaidBlock(lines, Math.max(20, width - 2));
         if (rendered) {
           const colorOn = Boolean(theme.accent);
@@ -412,15 +468,22 @@ export class StreamingMarkdownRenderer {
         const highlighter = this.options?.syntaxHighlighter ?? DEFAULT_SYNTAX_HIGHLIGHTER;
         highlighter.highlight(this.codeBuf.join('\n'), this.codeLang, false);
         this.codeBuf = [];
+        this.codeBufChars = 0;
       }
       return `${prefix}${ansiWrap(theme.border, `└${'─'.repeat(Math.max(4, width - 2))}`)}\n`;
     }
     if (this.inCodeFence) {
       if (this.codeLang === 'mermaid') {
-        this.mermaidBuf.push(raw);
+        if (this.mermaidBuf.length < MAX_STREAM_BLOCK_LINES && this.mermaidBufChars + raw.length <= MAX_STREAM_BLOCK_CHARS) {
+          this.mermaidBuf.push(raw);
+          this.mermaidBufChars += raw.length;
+        }
         return '';
       }
-      this.codeBuf.push(raw);
+      if (this.codeBuf.length < MAX_STREAM_BLOCK_LINES && this.codeBufChars + raw.length <= MAX_STREAM_BLOCK_CHARS) {
+        this.codeBuf.push(raw);
+        this.codeBufChars += raw.length;
+      }
       const highlighter = this.options?.syntaxHighlighter ?? DEFAULT_SYNTAX_HIGHLIGHTER;
       const roleLine = highlighter.highlightOrFallback(raw, this.codeLang, true)[0];
       const styled = roleLine ? roleLineToAnsi(roleLine, theme) : highlightCodeLine(raw, this.codeLang, theme);
@@ -428,20 +491,42 @@ export class StreamingMarkdownRenderer {
     }
     if (isTableRow(raw)) {
       this.tableBuf.push(raw);
+      this.tableBufChars += raw.length;
+      if (this.tableBuf.length >= MAX_STREAM_BLOCK_LINES || this.tableBufChars >= MAX_STREAM_BLOCK_CHARS) {
+        return this.flushTable(theme, width);
+      }
       return '';
     }
     const prefix = this.flushTable(theme, width);
     const imgMatch = DATA_IMAGE_RE.exec(sanitizeDisplayText(raw).trim());
     if (imgMatch) {
       const alt = sanitizeImageAlt(imgMatch[1]);
-      const payload: InlineImagePayload = { base64: imgMatch[3]!, mediaType: imgMatch[2]!, alt };
-      if (!this.options?.accessible && this.options?.onInlineImage) {
-        this.options.onInlineImage(payload);
-        return `${prefix}${ansiWrap(theme.muted, `[Image: ${alt}]`)}\n`;
-      }
-      if (!this.options?.accessible && this.options?.inlineImages === true) {
-        const seq = renderInlineImage(payload, { accessible: false });
-        return `${prefix}${seq || ansiWrap(theme.muted, `[Image: ${alt}]`)}\n`;
+      const declaredMedia = normalizeAllowedRasterMediaType(imgMatch[2]);
+      const rawB64 = imgMatch[3]!;
+      const detectedMedia = declaredMedia ? detectRasterImageMagicFromBase64(rawB64) : null;
+      const withinBatchCap =
+        declaredMedia !== null
+        && detectedMedia === declaredMedia
+        && rawB64.length <= MAX_INLINE_IMAGE_BASE64_BYTES
+        && this.inlineImageCount < MAX_INLINE_IMAGES_PER_BATCH
+        && this.inlineImageBytes + rawB64.length <= MAX_INLINE_IMAGE_BATCH_BASE64_BYTES;
+      if (withinBatchCap) {
+        const payload: InlineImagePayload = { base64: rawB64, mediaType: declaredMedia, alt };
+        if (!this.options?.accessible && this.options?.onInlineImage) {
+          this.inlineImageCount += 1;
+          this.inlineImageBytes += rawB64.length;
+          this.options.onInlineImage(payload);
+          return `${prefix}${ansiWrap(theme.muted, `[Image: ${alt}]`)}\n`;
+        }
+        if (!this.options?.accessible && this.options?.inlineImages === true) {
+          const seq = renderInlineImage(payload, { accessible: false });
+          if (seq.startsWith('\x1b')) {
+            this.inlineImageCount += 1;
+            this.inlineImageBytes += rawB64.length;
+            return `${prefix}${seq}\n`;
+          }
+          return `${prefix}${ansiWrap(theme.muted, `[Image: ${alt}]`)}\n`;
+        }
       }
       return `${prefix}${ansiWrap(theme.muted, `[Image: ${alt}]`)}\n`;
     }
@@ -452,6 +537,7 @@ export class StreamingMarkdownRenderer {
     if (this.tableBuf.length === 0) return '';
     const rows = this.tableBuf;
     this.tableBuf = [];
+    this.tableBufChars = 0;
     if (rows.length >= 2 && rows.some(isTableSeparator)) {
       return `${renderMarkdownTable(rows, theme).join('\n')}\n`;
     }
@@ -467,6 +553,12 @@ export class StreamingMarkdownRenderer {
       const line = this.buffer.slice(0, nl).replace(/\r$/, '');
       this.buffer = this.buffer.slice(nl + 1);
       output += this.renderCompleteLine(line);
+    }
+    // Bound newline-less streaming line buffer so pathological inputs cannot grow memory unboundedly
+    if (this.buffer.length >= MAX_STREAM_LINE_BUFFER_CHARS) {
+      const forced = this.buffer.slice(0, MAX_STREAM_LINE_BUFFER_CHARS).replace(/\r$/, '');
+      this.buffer = this.buffer.slice(MAX_STREAM_LINE_BUFFER_CHARS);
+      output += this.renderCompleteLine(forced);
     }
     return output;
   }
@@ -502,6 +594,7 @@ export class StreamingMarkdownRenderer {
         if (this.mermaidBuf.length > 0) {
           const lines = this.mermaidBuf;
           this.mermaidBuf = [];
+          this.mermaidBufChars = 0;
           const rendered = renderMermaidBlock(lines, Math.max(20, width - 2));
           const colorOn = Boolean(theme.accent);
           const body = rendered
@@ -510,9 +603,17 @@ export class StreamingMarkdownRenderer {
           output += `${ansiWrap(theme.border, `┌─ mermaid ${'─'.repeat(Math.max(4, width - 12))}`)}\n${body}\n${ansiWrap(theme.border, `└${'─'.repeat(Math.max(4, width - 2))}`)}\n`;
         }
       } else {
+        this.codeBuf = [];
+        this.codeBufChars = 0;
         output += `${ansiWrap(theme.border, `└${'─'.repeat(Math.max(4, width - 2))}`)}\n`;
       }
     }
+    this.codeBuf = [];
+    this.codeBufChars = 0;
+    this.mermaidBuf = [];
+    this.mermaidBufChars = 0;
+    this.tableBuf = [];
+    this.tableBufChars = 0;
     return output;
   }
 }

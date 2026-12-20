@@ -80,7 +80,10 @@ export function startPairingQrSession(opts: PairingQrSessionOptions): {
       const scanLoop = async (): Promise<void> => {
         const currentVideo = opts.getVideo();
         const currentCanvas = opts.getCanvas();
-        if (!active || !currentVideo || !currentCanvas) return;
+        if (!active || !currentVideo || !currentCanvas) {
+          cleanup();
+          return;
+        }
         try {
           const raw = await detectFrame(currentVideo, currentCanvas);
           if (raw && active) {
@@ -140,7 +143,13 @@ export function PairingQrScanner(props: {
   }, [open, onClose]);
 
   useEffect(() => {
-    if (!open) return undefined;
+    if (!open) {
+      setError(null);
+      setStatus('Starting camera…');
+      return undefined;
+    }
+    setError(null);
+    setStatus('Starting camera…');
     const session = startPairingQrSession({
       isSecureContext: typeof window === 'undefined' ? true : Boolean(window.isSecureContext),
       getUserMedia: navigator.mediaDevices?.getUserMedia
@@ -167,17 +176,12 @@ export function PairingQrScanner(props: {
           </button>
         </div>
 
-        {error ? (
-          <div className="gv-banner-warn">{error}</div>
-        ) : (
-          <>
-            <div className="gv-qr-viewport">
-              <video ref={videoRef} playsInline muted />
-              <div className="gv-qr-reticle" aria-hidden="true" />
-            </div>
-            <div className="gv-muted" style={{ fontSize: 12 }}>{status}</div>
-          </>
-        )}
+        {error && <div className="gv-banner-warn">{error}</div>}
+        <div className="gv-qr-viewport" style={error ? { display: 'none' } : undefined}>
+          <video ref={videoRef} playsInline muted />
+          <div className="gv-qr-reticle" aria-hidden="true" />
+        </div>
+        {!error && <div className="gv-muted" style={{ fontSize: 12 }}>{status}</div>}
         <canvas ref={canvasRef} style={{ display: 'none' }} />
       </div>
     </div>

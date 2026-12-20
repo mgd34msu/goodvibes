@@ -13,18 +13,59 @@ export function AutonomySlider(props: {
   readonly onChange: (level: AutonomyLevel) => void | Promise<void>;
   readonly variant: 'compact' | 'full';
   readonly disabled?: boolean | undefined;
+  readonly hostEpoch?: string | number | undefined;
 }): ReactNode {
   const [draftLevel, setDraftLevel] = useState<AutonomyLevel | null>(null);
   const [pendingYolo, setPendingYolo] = useState(false);
+  const mountedRef = useRef(true);
+  const dispatchEpochRef = useRef(0);
+  const disabledRef = useRef(Boolean(props.disabled));
+  disabledRef.current = Boolean(props.disabled);
   const inFlightRef = useRef(false);
+  const inFlightTokenRef = useRef<number | null>(null);
+  const reqTokenCounterRef = useRef(0);
   const queuedLevelRef = useRef<AutonomyLevel | null>(null);
   const onChangeRef = useRef(props.onChange);
   onChangeRef.current = props.onChange;
 
-  // Clear local draft when authoritative server value catches up
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      dispatchEpochRef.current += 1;
+      queuedLevelRef.current = null;
+      inFlightRef.current = false;
+      inFlightTokenRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    dispatchEpochRef.current += 1;
+    queuedLevelRef.current = null;
+    inFlightRef.current = false;
+    inFlightTokenRef.current = null;
+    setDraftLevel(null);
+    setPendingYolo(false);
+  }, [props.hostEpoch]);
+
+  // Clear local draft and pending YOLO dialog when authoritative server value catches up or slider disables
   useEffect(() => {
     setDraftLevel((prev) => (prev === props.value ? null : prev));
+    if (props.value === 'yolo') {
+      setPendingYolo(false);
+    }
   }, [props.value]);
+
+  useEffect(() => {
+    if (props.disabled) {
+      dispatchEpochRef.current += 1;
+      inFlightRef.current = false;
+      inFlightTokenRef.current = null;
+      setPendingYolo(false);
+      setDraftLevel(null);
+      queuedLevelRef.current = null;
+    }
+  }, [props.disabled]);
 
   const displayedLevel = draftLevel ?? props.value;
   const index = Math.max(0, AUTONOMY_LEVELS.indexOf(displayedLevel));
@@ -33,18 +74,28 @@ export function AutonomySlider(props: {
   const isYolo = displayedLevel === 'yolo';
 
   const dispatchSerialized = useCallback((next: AutonomyLevel): void => {
+    if (!mountedRef.current || disabledRef.current) return;
     if (inFlightRef.current) {
       queuedLevelRef.current = next;
       return;
     }
+    const reqEpoch = dispatchEpochRef.current;
+    const reqToken = ++reqTokenCounterRef.current;
     inFlightRef.current = true;
+    inFlightTokenRef.current = reqToken;
     void Promise.resolve(onChangeRef.current(next))
       .catch(() => {})
       .finally(() => {
-        inFlightRef.current = false;
+        if (inFlightTokenRef.current === reqToken) {
+          inFlightRef.current = false;
+          inFlightTokenRef.current = null;
+        }
+        if (!mountedRef.current || dispatchEpochRef.current !== reqEpoch) {
+          return;
+        }
         const queued = queuedLevelRef.current;
         queuedLevelRef.current = null;
-        if (queued && queued !== next) {
+        if (queued && queued !== next && mountedRef.current && !disabledRef.current && dispatchEpochRef.current === reqEpoch) {
           dispatchSerialized(queued);
         }
       });
@@ -53,11 +104,14 @@ export function AutonomySlider(props: {
   const commitLevel = useCallback(
     (next: AutonomyLevel): void => {
       setDraftLevel(null);
-      if (props.disabled || next === props.value) return;
+      if (props.disabled) return;
+      const hasPendingTransition = inFlightRef.current || queuedLevelRef.current !== null;
+      if (next === props.value && !hasPendingTransition) return;
       if (next === 'yolo') {
         setPendingYolo(true);
         return;
       }
+      setPendingYolo(false);
       dispatchSerialized(next);
     },
     [dispatchSerialized, props.disabled, props.value],
@@ -170,6 +224,8 @@ export function AutonomySlider(props: {
         onConfirm={() => {
           setPendingYolo(false);
           setDraftLevel(null);
+          if (props.disabled) return;
+          if (props.value === 'yolo' && !inFlightRef.current && queuedLevelRef.current === null) return;
           dispatchSerialized('yolo');
         }}
       />

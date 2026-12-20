@@ -195,6 +195,18 @@ function filterFor(query: DecisionQuery): { where: string[]; params: Params } {
   return { where: active.map(({ name }) => FILTERS[name]), params: Object.fromEntries(active.map(({ name, value }) => [name, value])) };
 }
 
+const DEFAULT_QUERY_LIMIT = 1000;
+// The monitor uses one sentinel row beyond its configured 100k maximum.
+const MAX_QUERY_LIMIT = 100_001;
+
+function validateQueryLimit(raw: number | undefined, context: string): number {
+  const limit = raw ?? DEFAULT_QUERY_LIMIT;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_QUERY_LIMIT) {
+    throw new RangeError(`${context} requires a positive bounded limit (1..${MAX_QUERY_LIMIT}).`);
+  }
+  return limit;
+}
+
 /** A note waiting for the next batched write, and who hears if it is not written. */
 interface PendingNote {
   readonly id: string;
@@ -279,6 +291,13 @@ export class SqliteDecisionLog implements DecisionLog, Disposable {
    * queue first, so this log never reads without its own notes.
    */
   attachLater(id: string, note: DecisionNote, onUnrecorded: () => void): void {
+    // Truth notes protect entries from retention pruning and record owner
+    // ground truth; never defer them to an unsynced microtask batch.
+    if (note.kind === 'truth') {
+      try { this.attach(id, note); }
+      catch { onUnrecorded(); }
+      return;
+    }
     let payload: string;
     try { payload = codecFor(note.kind).write(note); }
     catch { onUnrecorded(); return; }
@@ -416,23 +435,23 @@ export class SqliteDecisionLog implements DecisionLog, Disposable {
   }
 
   query(query: DecisionQuery = {}): readonly DecisionEntry[] {
+    const limit = validateQueryLimit(query.limit, 'Decision log query');
     this.flushNotes();
     const { where, params } = filterFor(query);
-    return this.#entries(SQL.matching(where), { ...params, limit: query.limit ?? 1000 });
+    return this.#entries(SQL.matching(where), { ...params, limit });
   }
 
   queryIds(query: DecisionQuery = {}): readonly DecisionId[] {
+    const limit = validateQueryLimit(query.limit, 'Decision log id query');
     this.flushNotes();
     const { where, params } = filterFor(query);
-    return rowsOf<{ readonly id: DecisionId }>(this.#db, SQL.matchingIds(where), { ...params, limit: query.limit ?? 1000 })
+    return rowsOf<{ readonly id: DecisionId }>(this.#db, SQL.matchingIds(where), { ...params, limit })
       .map(row => row.id);
   }
 
   /** Native local monitoring never materializes full entries or their notes. */
   queryVolume(query: DecisionQuery = {}): readonly DecisionVolumeEntry[] {
-    const limit = query.limit ?? 1000;
-    // The monitor uses one sentinel row beyond its configured 100k maximum.
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100_001) throw new RangeError('Decision volume query requires a bounded limit.');
+    const limit = validateQueryLimit(query.limit, 'Decision volume query');
     this.flushNotes();
     const { where, params } = filterFor(query);
     return rowsOf<DecisionVolumeRow>(this.#db, SQL.volume(where), { ...params, limit }).map(decisionVolumeRow);

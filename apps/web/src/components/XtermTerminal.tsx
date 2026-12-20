@@ -3,8 +3,10 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { openExternalUrl, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import { PtyStreamWriter, type PendingPtyChunk } from '../lib/pty-hydration.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 
 function readXtermTheme() {
   const styles = getComputedStyle(document.documentElement);
@@ -55,6 +57,7 @@ export function XtermTerminal(props: {
 
     exitedRef.current = false;
     setExitedCode(null);
+    let disposed = false;
     const term = new Terminal({
       cursorBlink: true,
       fontFamily: "'Geist Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
@@ -63,6 +66,25 @@ export function XtermTerminal(props: {
       scrollback: 5000,
       convertEol: isNativePty === false,
       theme: readXtermTheme(),
+      linkHandler: {
+        allowNonHttpProtocols: false,
+        activate: (_event, text) => {
+          const parsed = parseSafeDaemonUrl(text);
+          if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+            if (!disposed) onNotify('Blocked unsafe terminal hyperlink', 'error');
+            return;
+          }
+          const safeUrl = parsed.toString();
+          if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+            if (!window.confirm(`Open external link from terminal?\n\n${safeUrl}`)) return;
+          }
+          void openExternalUrl(safeUrl).then((opened) => {
+            if (!opened && !disposed) {
+              onNotify('Blocked unsafe terminal hyperlink', 'error');
+            }
+          });
+        },
+      },
     });
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
@@ -70,8 +92,8 @@ export function XtermTerminal(props: {
     termRef.current = term;
 
     const writer = new PtyStreamWriter(term);
-    let disposed = false;
     let hydrating = true;
+    let suppressingReplayOnData = false;
     let hydrateGen = 0;
     const pendingChunks: PendingPtyChunk[] = [];
     let pendingExitCode: number | null = null;
@@ -99,6 +121,7 @@ export function XtermTerminal(props: {
     const hydrateFromDaemon = (focusAfter: boolean): void => {
       const gen = ++hydrateGen;
       hydrating = true;
+      suppressingReplayOnData = true;
       void client
         .call<{ buffer: string; vtBuffer?: string; totalChars?: number }>('pty.buffer', { ptyId })
         .then((res) => {
@@ -108,7 +131,12 @@ export function XtermTerminal(props: {
             : typeof res.buffer === 'string'
               ? res.buffer.replace(/\r?\n/g, '\r\n')
               : '';
-          writer.hydrate(initial, res.totalChars, pendingChunks);
+          suppressingReplayOnData = true;
+          writer.hydrate(initial, res.totalChars, pendingChunks, () => {
+            if (!disposed && hydrateGen === gen) {
+              suppressingReplayOnData = false;
+            }
+          });
           pendingChunks.length = 0;
           if (pendingExitCode !== null) {
             term.write(`\r\n\x1b[90m[process exited with code ${pendingExitCode}]\x1b[0m\r\n`);
@@ -121,6 +149,7 @@ export function XtermTerminal(props: {
         .catch(() => {
           if (disposed || hydrateGen !== gen) return;
           hydrating = false;
+          suppressingReplayOnData = false;
           for (const item of pendingChunks) writer.writeChunk(item);
           pendingChunks.length = 0;
           if (pendingExitCode !== null) {
@@ -163,8 +192,12 @@ export function XtermTerminal(props: {
     });
 
     const dataDisposable = term.onData((data) => {
-      if (disposed || exitedRef.current) return;
-      void client.call('pty.write', { ptyId, data }).catch((err) => onNotify(errMsg(err), 'error'));
+      if (disposed || exitedRef.current || suppressingReplayOnData) return;
+      void client.call('pty.write', { ptyId, data }).catch((err) => {
+        if (!disposed && !isStepUpCancelledError(err)) {
+          onNotify(errMsg(err), 'error');
+        }
+      });
     });
 
     hydrateFromDaemon(true);
@@ -199,9 +232,33 @@ export function XtermTerminal(props: {
     }
   }, [isNativePty]);
 
+  const mountedRef = useRef(true);
+  const activeClientRef = useRef<GoodVibesClient>(client);
+  activeClientRef.current = client;
+  const activePtyIdRef = useRef<string>(ptyId);
+  activePtyIdRef.current = ptyId;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const sendSeq = (seq: string): void => {
     if (exitedRef.current) return;
-    void client.call('pty.write', { ptyId, data: seq }).catch((err) => onNotify(errMsg(err), 'error'));
+    const reqClient = client;
+    const reqPtyId = ptyId;
+    void reqClient.call('pty.write', { ptyId: reqPtyId, data: seq }).catch((err) => {
+      if (
+        mountedRef.current
+        && activeClientRef.current === reqClient
+        && activePtyIdRef.current === reqPtyId
+        && !isStepUpCancelledError(err)
+      ) {
+        onNotify(errMsg(err), 'error');
+      }
+    });
     termRef.current?.focus();
   };
 

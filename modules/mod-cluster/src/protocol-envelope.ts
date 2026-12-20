@@ -24,11 +24,14 @@ import {
  */
 
 export const MAX_ENVELOPE_BYTES = 32 * 1024;
+export const MAX_ENVELOPE_NONCE_LENGTH = 128;
+export const MAX_ENVELOPE_KIND_LENGTH = 128;
+export const MAX_CANONICAL_JSON_DEPTH = 32;
 export const MAX_DATAGRAM_SKEW_MS = 5 * 60_000;
 export const MAX_KEY_GENERATIONS = 16;
 export const DEFAULT_KEY_ROTATION_GRACE_MS = 60_000;
 export const MAX_REPLAY_WINDOW_ENTRIES = 4096;
-export const MAX_REPLAY_SENDERS = 256;
+export const MAX_REPLAY_SENDERS = 1024;
 
 const ENVELOPE_PROTOTYPE_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -93,7 +96,10 @@ function isOmittedJsonValue(value: unknown): boolean {
   return value === undefined || typeof value === 'function' || typeof value === 'symbol';
 }
 
-function serializeCanonicalJson(value: unknown, key: string, seen: Set<object>): string | undefined {
+function serializeCanonicalJson(value: unknown, key: string, seen: Set<object>, depth: number): string | undefined {
+  if (depth > MAX_CANONICAL_JSON_DEPTH) {
+    throw new RangeError(`Canonical JSON exceeds maximum nesting depth (${MAX_CANONICAL_JSON_DEPTH})`);
+  }
   let resolved: unknown = value;
   if (
     resolved !== null &&
@@ -115,7 +121,7 @@ function serializeCanonicalJson(value: unknown, key: string, seen: Set<object>):
   try {
     if (Array.isArray(resolved)) {
       const items = Array.from(resolved, (item, idx) => {
-        const encoded = serializeCanonicalJson(item, String(idx), seen);
+        const encoded = serializeCanonicalJson(item, String(idx), seen, depth + 1);
         return encoded === undefined ? 'null' : encoded;
       });
       return `[${items.join(',')}]`;
@@ -127,7 +133,7 @@ function serializeCanonicalJson(value: unknown, key: string, seen: Set<object>):
     const keys = Object.keys(rec).sort();
     const parts: string[] = [];
     for (const k of keys) {
-      const encoded = serializeCanonicalJson(rec[k], k, seen);
+      const encoded = serializeCanonicalJson(rec[k], k, seen, depth + 1);
       if (encoded !== undefined) {
         parts.push(`${JSON.stringify(k)}:${encoded}`);
       }
@@ -139,7 +145,7 @@ function serializeCanonicalJson(value: unknown, key: string, seen: Set<object>):
 }
 
 export function canonicalJson(value: unknown): string {
-  return serializeCanonicalJson(value, '', new Set<object>()) ?? 'null';
+  return serializeCanonicalJson(value, '', new Set<object>(), 0) ?? 'null';
 }
 
 function headerAad(header: ClusterEnvelopeHeader): string {
@@ -185,9 +191,14 @@ export interface KeyEpochEntry {
   readonly revoked?: boolean | undefined;
 }
 
+export const SEQ_PERSIST_BLOCK = 10_000;
+
 export interface ClusterKeyringOptions {
   readonly graceWindowMs?: number | undefined;
   readonly maxReplayEntries?: number | undefined;
+  readonly maxReplaySenders?: number | undefined;
+  readonly initialMinSeq?: number | undefined;
+  readonly onSeqFloorAdvance?: ((newFloor: number) => void) | undefined;
 }
 
 export interface VerifyEnvelopeOptions {
@@ -195,10 +206,11 @@ export interface VerifyEnvelopeOptions {
 }
 
 interface SenderReplayState {
+  readonly gen: number;
   highWaterSeq: number;
-  lastSentAt: number;
+  lastSeenAt: number;
   readonly windowSeenSeqs: Set<number>;
-  readonly seenNonces: Map<string, number>; // nonce -> sentAt
+  readonly seenNonces: Map<string, number>; // nonce -> local nowMs when verified
 }
 
 /**
@@ -209,8 +221,11 @@ export class ClusterKeyring {
   private readonly keys = new Map<number, KeyEpochEntry>();
   private currentGen = 0;
   private nextSeq: number | null = null;
+  private persistedSeqFloor = 0;
+  private readonly onSeqFloorAdvance: ((newFloor: number) => void) | undefined;
   private readonly graceWindowMs: number;
   private readonly maxReplayEntries: number;
+  private readonly maxReplaySenders: number;
   private readonly senderReplay = new Map<string, SenderReplayState>(); // `${senderId}:${gen}` -> sliding window state
 
   constructor(initial?: readonly KeyEpochEntry[], options?: ClusterKeyringOptions) {
@@ -224,6 +239,17 @@ export class ClusterKeyring {
       typeof rawMaxReplay === 'number' && Number.isFinite(rawMaxReplay)
         ? Math.max(64, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(rawMaxReplay)))
         : MAX_REPLAY_WINDOW_ENTRIES;
+    const rawMaxSenders = options?.maxReplaySenders;
+    this.maxReplaySenders =
+      typeof rawMaxSenders === 'number' && Number.isFinite(rawMaxSenders)
+        ? Math.max(16, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(rawMaxSenders)))
+        : MAX_REPLAY_SENDERS;
+    const rawMinSeq = options?.initialMinSeq;
+    this.persistedSeqFloor =
+      typeof rawMinSeq === 'number' && Number.isSafeInteger(rawMinSeq) && rawMinSeq > 0
+        ? rawMinSeq
+        : 0;
+    this.onSeqFloorAdvance = options?.onSeqFloorAdvance;
     if (initial && initial.length > 0) {
       this.bootstrapPersistedEpochs(initial);
     }
@@ -427,6 +453,9 @@ export class ClusterKeyring {
     const copy = new ClusterKeyring(undefined, {
       graceWindowMs: this.graceWindowMs,
       maxReplayEntries: this.maxReplayEntries,
+      maxReplaySenders: this.maxReplaySenders,
+      initialMinSeq: this.persistedSeqFloor,
+      onSeqFloorAdvance: this.onSeqFloorAdvance,
     });
     for (const [gen, entry] of this.keys.entries()) {
       copy.keys.set(gen, { ...entry });
@@ -435,13 +464,18 @@ export class ClusterKeyring {
     copy.nextSeq = this.nextSeq;
     for (const [k, state] of this.senderReplay.entries()) {
       copy.senderReplay.set(k, {
+        gen: state.gen,
         highWaterSeq: state.highWaterSeq,
-        lastSentAt: state.lastSentAt,
+        lastSeenAt: state.lastSeenAt,
         windowSeenSeqs: new Set(state.windowSeenSeqs),
         seenNonces: new Map(state.seenNonces),
       });
     }
     return copy;
+  }
+
+  getPersistedSeqFloor(): number {
+    return this.persistedSeqFloor;
   }
 
   getCurrentGeneration(): number {
@@ -476,16 +510,30 @@ export class ClusterKeyring {
 
   private allocateSeq(nowMs: number): number {
     if (this.nextSeq === null) {
-      this.nextSeq =
+      const clockSeed =
         Number.isFinite(nowMs) && nowMs > 0
           ? Math.max(1, Math.min(Math.floor(nowMs) * 1000, Number.MAX_SAFE_INTEGER - 1_000_000))
           : 1;
+      const persistedStart =
+        this.persistedSeqFloor > 0 && this.persistedSeqFloor < Number.MAX_SAFE_INTEGER
+          ? this.persistedSeqFloor + 1
+          : 1;
+      this.nextSeq = Math.max(clockSeed, persistedStart);
     }
     if (!Number.isSafeInteger(this.nextSeq) || this.nextSeq > Number.MAX_SAFE_INTEGER) {
       throw new Error('Exhausted safe cluster envelope sequence space');
     }
     const seq = this.nextSeq;
     this.nextSeq += 1;
+    if (seq > this.persistedSeqFloor) {
+      const nextFloor = Math.min(Number.MAX_SAFE_INTEGER, seq + SEQ_PERSIST_BLOCK);
+      this.persistedSeqFloor = nextFloor;
+      try {
+        this.onSeqFloorAdvance?.(nextFloor);
+      } catch {
+        // Isolate non-fatal persistence errors from envelope sealing
+      }
+    }
     return seq;
   }
 
@@ -546,22 +594,12 @@ export class ClusterKeyring {
 
   private pruneReplayCache(nowMs: number): void {
     const cutoff = nowMs - MAX_DATAGRAM_SKEW_MS * 2;
+    const futureCutoff = nowMs + MAX_DATAGRAM_SKEW_MS * 2;
+    const activeGens = new Set(this.acceptedGenerations(nowMs));
     for (const [k, state] of this.senderReplay.entries()) {
-      if (state.lastSentAt < cutoff) {
+      if (state.lastSeenAt < cutoff || state.lastSeenAt > futureCutoff || !activeGens.has(state.gen)) {
         this.senderReplay.delete(k);
       }
-    }
-    while (this.senderReplay.size > MAX_REPLAY_SENDERS) {
-      let oldestKey: string | undefined;
-      let oldestTs = Infinity;
-      for (const [k, state] of this.senderReplay.entries()) {
-        if (state.lastSentAt < oldestTs) {
-          oldestTs = state.lastSentAt;
-          oldestKey = k;
-        }
-      }
-      if (oldestKey === undefined) break;
-      this.senderReplay.delete(oldestKey);
     }
   }
 
@@ -603,9 +641,11 @@ export class ClusterKeyring {
       typeof env.kind !== 'string' ||
       env.kind.trim().length === 0 ||
       env.kind !== env.kind.trim() ||
+      env.kind.length > MAX_ENVELOPE_KIND_LENGTH ||
       typeof env.nonce !== 'string' ||
       env.nonce.trim().length < 4 ||
       env.nonce !== env.nonce.trim() ||
+      env.nonce.length > MAX_ENVELOPE_NONCE_LENGTH ||
       typeof env.seq !== 'number' ||
       !Number.isSafeInteger(env.seq) ||
       env.seq < 1 ||
@@ -702,17 +742,25 @@ export class ClusterKeyring {
     const senderKey = `${env.senderId}:${env.gen}`;
     let state = this.senderReplay.get(senderKey);
     if (!state) {
+      if (this.senderReplay.size >= this.maxReplaySenders) {
+        return {
+          ok: false,
+          reason: 'Replay cache capacity reached for active skew window; refusing to evict active sender replay state',
+        };
+      }
       state = {
+        gen: env.gen,
         highWaterSeq: env.seq,
-        lastSentAt: env.sentAt,
+        lastSeenAt: nowMs,
         windowSeenSeqs: new Set<number>([env.seq]),
-        seenNonces: new Map<string, number>([[env.nonce, env.sentAt]]),
+        seenNonces: new Map<string, number>([[env.nonce, nowMs]]),
       };
       this.senderReplay.set(senderKey, state);
     } else {
       const nonceCutoff = nowMs - MAX_DATAGRAM_SKEW_MS * 2;
+      const nonceFutureCutoff = nowMs + MAX_DATAGRAM_SKEW_MS * 2;
       for (const [n, ts] of state.seenNonces.entries()) {
-        if (ts < nonceCutoff) state.seenNonces.delete(n);
+        if (ts < nonceCutoff || ts > nonceFutureCutoff) state.seenNonces.delete(n);
       }
       if (state.seenNonces.has(env.nonce)) {
         return { ok: false, reason: `Replay detected for sender "${env.senderId}" (duplicate nonce)` };
@@ -740,10 +788,10 @@ export class ClusterKeyring {
           }
         }
       }
-      if (env.sentAt > state.lastSentAt) {
-        state.lastSentAt = env.sentAt;
+      if (nowMs > state.lastSeenAt) {
+        state.lastSeenAt = nowMs;
       }
-      state.seenNonces.set(env.nonce, env.sentAt);
+      state.seenNonces.set(env.nonce, nowMs);
       while (state.seenNonces.size > this.maxReplayEntries) {
         const oldest = state.seenNonces.keys().next().value;
         if (oldest === undefined) break;

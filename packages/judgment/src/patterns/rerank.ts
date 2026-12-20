@@ -75,7 +75,10 @@ const DEFAULT_CONCURRENCY = 8;
 export const MAX_TOGETHER_CANDIDATES = LIMITS.maxChoiceOptions - 1;
 const NONE_FITS = 'No candidate satisfies the test.';
 
-function topCheck(fixture: RerankFixture, best: Ranked, top: Ranked | undefined): FixtureCheck {
+function topCheck(fixture: RerankFixture, best: Ranked | undefined, top: Ranked | undefined): FixtureCheck {
+  if (best === undefined) {
+    return fixtureCheck(fixture.name, 'top', fixture.expect.top, top?.id ?? NONE, 1, 'act');
+  }
   const { probability, reading } = best;
   return fixtureCheck(fixture.name, 'top', fixture.expect.top, top?.id ?? NONE, top === undefined ? 1 - probability : probability, reading.outcome);
 }
@@ -104,13 +107,17 @@ export function defineRerank(spec: RerankSpec): Rerank {
     const ids = candidates.map((candidate) => candidate.id);
     if (candidates.length > MAX_TOGETHER_CANDIDATES) throw new RangeError(`rerank ${spec.name}: one request holds at most ${MAX_TOGETHER_CANDIDATES} candidates, got ${candidates.length}`);
     if (new Set(ids).size !== ids.length || ids.includes(NONE)) throw new RangeError(`rerank ${spec.name}: candidate ids must be unique and not "${NONE}"`);
-    const optionMap = { ...Object.fromEntries(ids.map((id) => [id, null])), [NONE]: NONE_FITS };
+    const optionMap: Record<string, EntryType> = Object.create(null) as Record<string, EntryType>;
+    for (const id of ids) optionMap[id] = null;
+    optionMap[NONE] = NONE_FITS;
     const state = { query, candidates: candidates.map(({ id, content }) => ({ id, content })) };
     const result = await askAs(port, spec, 'rerank', state, { rank: choice(togetherInstructions, optionMap) }, options);
-    const { probabilities } = captureChoiceAnswer(result.answers.rank);
-    const none = probabilities[NONE] ?? 0;
+    const rawAnswers = result.answers && typeof result.answers === 'object' ? (result.answers as Readonly<Record<string, unknown>>) : undefined;
+    const rawRank = rawAnswers && Object.hasOwn(rawAnswers, 'rank') ? rawAnswers['rank'] : undefined;
+    const { probabilities } = captureChoiceAnswer(rawRank as Parameters<typeof captureChoiceAnswer>[0], [...ids, NONE]);
+    const none = Object.hasOwn(probabilities, NONE) ? probabilities[NONE]! : 0;
     const ranked = candidates.map(({ id }): Ranked => {
-      const share = probabilities[id] ?? 0;
+      const share = Object.hasOwn(probabilities, id) ? probabilities[id]! : 0;
       const reading = readYesNo({ type: 'noul', noul: share + none > 0 ? share / (share + none) : 0 }, spec.band);
       return { id, probability: reading.probability, reading, decisionId: result.decisionId, share };
     }).sort((a, b) => (b.share ?? 0) - (a.share ?? 0));
@@ -136,7 +143,7 @@ export function defineRerank(spec: RerankSpec): Rerank {
     checkFixtures: (port, options = {}) =>
       checkEachFixture(spec.fixtures, options, async (fixture, run) => {
         const { ranked, top } = await rerank.rerank(port, fixture.query, fixture.candidates, run);
-        return topCheck(fixture, ranked[0]!, top);
+        return topCheck(fixture, ranked[0], top);
       }),
   };
   return rerank;

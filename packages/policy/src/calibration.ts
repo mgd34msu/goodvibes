@@ -1,14 +1,26 @@
 import { chmodSync, existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
+  assertBand,
   calibrationCovers,
   HOSTED_BASE_URL,
+  withCalibratedBands,
+  type JudgmentPort,
+  type JudgmentRequest,
   type NamedDecision,
+  type PortCalibratedBands,
+  type Questions,
   type YesNoBand,
 } from '@goodvibes/judgment';
 import { writeFileAtomic } from '@goodvibes/sandbox';
 import { gateRegistry } from './batteries/registry.ts';
-import { GATE_CALIBRATION_RECORD, type GateCalibrationRecord } from './gate-calibration-record.ts';
+import {
+  GATE_CALIBRATION_FILENAME,
+  GATE_CALIBRATION_RECORD,
+  type GateCalibrationBands,
+  type GateCalibrationRecord,
+} from './gate-calibration-record.ts';
+import type { StakesTieredPorts } from './gate-reading.ts';
 
 export interface CalibrationSample {
   /** Model's probability of 'yes' in [0, 1]. */
@@ -191,7 +203,7 @@ export function gateDecisionsCalibrated(
   record: GateCalibrationRecord | null = GATE_CALIBRATION_RECORD,
   decisions?: readonly NamedDecision[],
 ): boolean {
-  if (!record || !record.passed || targets.length === 0) return false;
+  if (!record || !record.passed || !isValidCalibrationRecordShape(record) || targets.length === 0) return false;
   const isDefaultCall = record === GATE_CALIBRATION_RECORD && decisions === undefined;
   const effectiveDecisions = decisions ?? gateRegistry.list();
   const measured = isDefaultCall
@@ -199,7 +211,7 @@ export function gateDecisionsCalibrated(
     : calibrationCovers(record, effectiveDecisions);
   if (!measured) return false;
 
-  const measuredEndpoint = record.endpoint ?? HOSTED_BASE_URL;
+  const measuredEndpoint = record.endpoint!;
   return targets.every((target) => {
     const name = target.model.trim();
     return (
@@ -219,21 +231,497 @@ export function resolveCalibrationStorePath(dataDir: string): string {
   return join(dataDir, 'calibration.json');
 }
 
+export function resolveGateCalibrationPath(dataDir: string): string {
+  return join(dataDir, GATE_CALIBRATION_FILENAME);
+}
+
+const MIN_CALIBRATED_CONFIRM_AT_EXCLUSIVE = 0.5;
+const MIN_CALIBRATED_ACT_AT = 0.55;
+
+function isValidConfidenceSide(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const obj = value as Record<string, unknown>;
+  const actAt = obj['actAt'];
+  const confirmAt = obj['confirmAt'];
+  if (typeof confirmAt !== 'number' || !Number.isFinite(confirmAt)) return false;
+  if (confirmAt <= MIN_CALIBRATED_CONFIRM_AT_EXCLUSIVE || confirmAt > 1) return false;
+  if (actAt !== null) {
+    if (typeof actAt !== 'number' || !Number.isFinite(actAt)) return false;
+    if (actAt < MIN_CALIBRATED_ACT_AT || actAt > 1 || actAt < confirmAt) return false;
+  }
+  return true;
+}
+
+function isValidYesNoBandShape(value: unknown): value is YesNoBand {
+  if (!value || typeof value !== 'object') return false;
+  const obj = value as Record<string, unknown>;
+  if (!isValidConfidenceSide(obj['yes']) || !isValidConfidenceSide(obj['no'])) return false;
+  try {
+    assertBand(value as YesNoBand);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function validateAndNormalizeBands(raw: unknown): GateCalibrationBands | null {
+  if (raw === undefined) return {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  let defaultBand: YesNoBand | undefined;
+  if (obj['default'] !== undefined) {
+    if (!isValidYesNoBandShape(obj['default'])) return null;
+    defaultBand = {
+      yes: { actAt: obj['default'].yes.actAt, confirmAt: obj['default'].yes.confirmAt },
+      no: { actAt: obj['default'].no.actAt, confirmAt: obj['default'].no.confirmAt },
+    };
+  }
+  let byDecision: Record<string, YesNoBand> | undefined;
+  if (obj['byDecision'] !== undefined) {
+    if (!obj['byDecision'] || typeof obj['byDecision'] !== 'object' || Array.isArray(obj['byDecision'])) {
+      return null;
+    }
+    const clean: Record<string, YesNoBand> = Object.create(null) as Record<string, YesNoBand>;
+    let count = 0;
+    for (const [key, val] of Object.entries(obj['byDecision'] as Record<string, unknown>)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype' || !key.trim()) continue;
+      if (!isValidYesNoBandShape(val)) return null;
+      clean[key] = {
+        yes: { actAt: val.yes.actAt, confirmAt: val.yes.confirmAt },
+        no: { actAt: val.no.actAt, confirmAt: val.no.confirmAt },
+      };
+      count += 1;
+    }
+    if (count > 0) byDecision = clean;
+  }
+  return {
+    ...(defaultBand !== undefined ? { default: defaultBand } : {}),
+    ...(byDecision !== undefined ? { byDecision } : {}),
+  };
+}
+
+function isValidCalibrationRecordShape(raw: unknown): raw is GateCalibrationRecord {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj['model'] !== 'string') return false;
+  const trimmedModel = obj['model'].trim();
+  if (!trimmedModel || trimmedModel === '*') return false;
+  if (typeof obj['at'] !== 'string' || !obj['at'].trim()) return false;
+  if (typeof obj['passed'] !== 'boolean') return false;
+  if (typeof obj['endpoint'] !== 'string' || !obj['endpoint'].trim()) return false;
+  if (obj['source'] !== undefined && typeof obj['source'] !== 'string') return false;
+  if (
+    !Array.isArray(obj['observedModels'])
+    || !obj['observedModels'].every((m) => typeof m === 'string' && m.trim().length > 0 && m.trim() !== '*')
+  ) {
+    return false;
+  }
+  if (!Array.isArray(obj['decisions']) || obj['decisions'].length === 0) return false;
+  for (const d of obj['decisions']) {
+    if (!d || typeof d !== 'object') return false;
+    const dec = d as Record<string, unknown>;
+    if (
+      typeof dec['name'] !== 'string'
+      || !dec['name'].trim()
+      || typeof dec['version'] !== 'number'
+      || !Number.isFinite(dec['version'])
+      || typeof dec['accuracy'] !== 'number'
+      || !Number.isFinite(dec['accuracy'])
+      || dec['accuracy'] < 0
+      || dec['accuracy'] > 1
+      || (dec['automaticAccuracy'] !== null
+        && (typeof dec['automaticAccuracy'] !== 'number'
+          || !Number.isFinite(dec['automaticAccuracy'])
+          || dec['automaticAccuracy'] < 0
+          || dec['automaticAccuracy'] > 1))
+      || typeof dec['accuracyFloor'] !== 'number'
+      || !Number.isFinite(dec['accuracyFloor'])
+      || dec['accuracyFloor'] < 0
+      || dec['accuracyFloor'] > 1
+      || typeof dec['checks'] !== 'number'
+      || !Number.isFinite(dec['checks'])
+      || dec['checks'] <= 0
+      || typeof dec['passed'] !== 'boolean'
+    ) {
+      return false;
+    }
+    if (obj['passed'] === true && dec['passed'] !== true) {
+      return false;
+    }
+  }
+  if (obj['bands'] !== undefined && validateAndNormalizeBands(obj['bands']) === null) {
+    return false;
+  }
+  return true;
+}
+
 export function loadLocalCalibrationRecords(dataDir: string): readonly GateCalibrationRecord[] {
   const filePath = resolveCalibrationStorePath(dataDir);
   if (!existsSync(filePath)) return [];
   try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<LocalCalibrationStoreFile>;
     if (!Array.isArray(parsed.records)) return [];
-    return parsed.records.filter(
-      (r): r is GateCalibrationRecord => Boolean(r && typeof r === 'object' && typeof r.model === 'string' && Array.isArray(r.decisions)),
-    );
+    return parsed.records.filter(isValidCalibrationRecordShape);
   } catch {
     return [];
   }
 }
 
+function loadGateCalibrationFileRecords(dataDir: string): readonly GateCalibrationRecord[] {
+  const filePath = resolveGateCalibrationPath(dataDir);
+  if (!existsSync(filePath)) return [];
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(filePath, 'utf8'));
+    if (isValidCalibrationRecordShape(parsed)) {
+      return [parsed];
+    }
+    if (parsed && typeof parsed === 'object' && Array.isArray((parsed as Partial<LocalCalibrationStoreFile>).records)) {
+      return (parsed as LocalCalibrationStoreFile).records.filter(isValidCalibrationRecordShape);
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveGateCalibrationRecord(dataDir: string, record: GateCalibrationRecord): string {
+  if (!isValidCalibrationRecordShape(record)) {
+    throw new Error('Refused to save malformed GateCalibrationRecord');
+  }
+  const filePath = resolveGateCalibrationPath(dataDir);
+  writeFileAtomic(filePath, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600, ensurePrivateParent: true });
+  try {
+    chmodSync(dirname(filePath), 0o700);
+  } catch {
+    // Ignore on filesystems without POSIX chmod
+  }
+  return filePath;
+}
+
+export interface LoadActiveCalibrationOptions {
+  readonly targets?: readonly DecisionTarget[] | undefined;
+  readonly decisions?: readonly NamedDecision[] | undefined;
+  /** When true (default when `targets` or `decisions` are provided), require full coverage of all decisions. */
+  readonly requireFullCoverage?: boolean | undefined;
+}
+
+/**
+ * Load the active, validated `GateCalibrationRecord` for runtime enforcement.
+ * Checks `<dataDir>/gate-calibration.json` first, then `<dataDir>/calibration.json`,
+ * then shipped `GATE_CALIBRATION_RECORD`. Never returns a failed (`passed !== true`)
+ * or malformed record.
+ */
+export function loadActiveCalibrationRecord(
+  dataDir: string,
+  options?: LoadActiveCalibrationOptions,
+): GateCalibrationRecord | null {
+  const candidates: GateCalibrationRecord[] = [
+    ...loadGateCalibrationFileRecords(dataDir),
+    ...loadLocalCalibrationRecords(dataDir),
+    ...(GATE_CALIBRATION_RECORD ? [GATE_CALIBRATION_RECORD] : []),
+  ];
+
+  const targets = options?.targets;
+  const decisions = options?.decisions;
+  const requireCoverage = options?.requireFullCoverage ?? Boolean(targets?.length || decisions?.length);
+
+  for (const record of candidates) {
+    if (!isValidCalibrationRecordShape(record) || !record.passed) continue;
+    if (targets && targets.length > 0) {
+      if (requireCoverage) {
+        if (gateDecisionsCalibrated(targets, record, decisions)) return record;
+      } else {
+        const measuredEndpoint = record.endpoint!;
+        const matchesTargets = targets.every((target) => {
+          const name = target.model.trim();
+          return (
+            name.length > 0
+            && sameEndpoint(target.endpoint, measuredEndpoint)
+            && (record.model === name || record.observedModels.includes(name))
+          );
+        });
+        if (matchesTargets) return record;
+      }
+      continue;
+    }
+    if (decisions && decisions.length > 0) {
+      if (!requireCoverage || calibrationCovers(record, decisions)) {
+        return record;
+      }
+      continue;
+    }
+    // No explicit targets/decisions filter: accept a passed record with measured passed decisions
+    if (record.decisions.length > 0 && record.decisions.every((d) => d.passed)) {
+      return record;
+    }
+  }
+  return null;
+}
+
+const TIGHTENED_FALLBACK_BAND: YesNoBand = {
+  yes: { actAt: 0.95, confirmAt: 0.75 },
+  no: { actAt: 0.95, confirmAt: 0.75 },
+};
+
+/**
+ * Extract validated runtime `PortCalibratedBands` from a `GateCalibrationRecord`.
+ * Uses explicit `record.bands` when present, and also conservatively tightens any decision
+ * whose measured `automaticAccuracy` fell below its `accuracyFloor`.
+ */
+export function extractCalibratedBandsFromRecord(
+  record: GateCalibrationRecord | null | undefined,
+): PortCalibratedBands | null {
+  if (!record || !record.passed || !isValidCalibrationRecordShape(record)) return null;
+  const normalized = validateAndNormalizeBands(record.bands);
+  if (normalized === null) return null;
+
+  const byDecision: Record<string, YesNoBand> = Object.create(null) as Record<string, YesNoBand>;
+  let hasByDecision = false;
+  if (normalized.byDecision) {
+    for (const [key, band] of Object.entries(normalized.byDecision)) {
+      byDecision[key] = band;
+      hasByDecision = true;
+    }
+  }
+  for (const dec of record.decisions) {
+    if (
+      dec.passed
+      && dec.automaticAccuracy !== null
+      && dec.automaticAccuracy < dec.accuracyFloor
+      && !Object.hasOwn(byDecision, dec.name)
+    ) {
+      byDecision[dec.name] = TIGHTENED_FALLBACK_BAND;
+      hasByDecision = true;
+    }
+  }
+  if (normalized.default === undefined && !hasByDecision) {
+    return null;
+  }
+  return {
+    ...(normalized.default !== undefined ? { default: normalized.default } : {}),
+    ...(hasByDecision ? { byDecision } : {}),
+  };
+}
+
+/**
+ * Load all valid, passed `GateCalibrationRecord` candidates from disk (in priority order:
+ * `<dataDir>/gate-calibration.json`, `<dataDir>/calibration.json`, then shipped `GATE_CALIBRATION_RECORD`).
+ */
+export function loadAllActiveCalibrationRecords(dataDir: string): GateCalibrationRecord[] {
+  const candidates: GateCalibrationRecord[] = [
+    ...loadGateCalibrationFileRecords(dataDir),
+    ...loadLocalCalibrationRecords(dataDir),
+    ...(GATE_CALIBRATION_RECORD ? [GATE_CALIBRATION_RECORD] : []),
+  ];
+  return candidates.filter((record) => record.passed && extractCalibratedBandsFromRecord(record) !== null);
+}
+
+/**
+ * Select the highest-priority passed `GateCalibrationRecord` matching a specific `(endpoint, model)` target.
+ */
+export function selectCalibrationRecordForTarget(
+  records: readonly GateCalibrationRecord[],
+  target: { readonly endpoint?: string | undefined; readonly model: string; readonly matchModel?: boolean | undefined },
+): GateCalibrationRecord | null {
+  const targetModel = target.model.trim();
+  const enforceModelMatch = target.matchModel ?? true;
+  if (enforceModelMatch && !targetModel) return null;
+  for (const record of records) {
+    if (!isValidCalibrationRecordShape(record) || !record.passed) continue;
+    if (target.endpoint !== undefined) {
+      const measuredEndpoint = record.endpoint!;
+      if (!sameEndpoint(target.endpoint, measuredEndpoint)) continue;
+    }
+    if (
+      enforceModelMatch
+      && record.model !== targetModel
+      && !record.observedModels.includes(targetModel)
+    ) {
+      continue;
+    }
+    if (extractCalibratedBandsFromRecord(record) !== null) {
+      return record;
+    }
+  }
+  return null;
+}
+
+export interface ApplyCalibrationOptions {
+  /** Optional active endpoint URL; when supplied, calibration is only applied if endpoints match. */
+  readonly endpoint?: string | undefined;
+  /** Optional distinct low-stakes endpoint URL when `portOrTiers` has a separate low-stakes port. */
+  readonly lowEndpoint?: string | undefined;
+  /** Enforce that each port's model matches `record.model` or `record.observedModels` (default `true`). */
+  readonly matchModel?: boolean | undefined;
+}
+
+let uncalibratedPortSaltCounter = 0;
+
+/**
+ * Return an unwrapped `JudgmentPort` with `calibratedBands` stripped and a bumped `revision()`
+ * so clearing calibration cleanly reverts a previously calibrated port to uncalibrated bands.
+ */
+export function stripCalibratedBands(port: JudgmentPort): JudgmentPort {
+  if (port.calibratedBands === undefined) return port;
+  uncalibratedPortSaltCounter += 1;
+  const salt = uncalibratedPortSaltCounter;
+  return {
+    get model() {
+      return port.model;
+    },
+    ask: <const Q extends Questions>(request: JudgmentRequest<Q>) => port.ask(request),
+    ...(port.recorder !== undefined ? { recorder: port.recorder } : {}),
+    ...(port.health !== undefined ? { health: () => port.health!() } : {}),
+    revision: () => (port.revision?.() ?? 0) + 1_000_000 + salt,
+  };
+}
+
+const rememberedLowEndpoints = new WeakMap<StakesTieredPorts, string>();
+
+function portMatchesCalibrationModel(port: JudgmentPort, record: GateCalibrationRecord): boolean {
+  const portModel = port.model.trim();
+  if (!portModel) return false;
+  if (record.model.trim() === '*') return false;
+  return record.model === portModel || record.observedModels.includes(portModel);
+}
+
+export function applyCalibrationToStakesPorts(
+  portOrTiers: JudgmentPort,
+  record: GateCalibrationRecord | null | undefined,
+  options?: ApplyCalibrationOptions,
+): JudgmentPort;
+export function applyCalibrationToStakesPorts(
+  portOrTiers: StakesTieredPorts,
+  record: GateCalibrationRecord | null | undefined,
+  options?: ApplyCalibrationOptions,
+): StakesTieredPorts;
+export function applyCalibrationToStakesPorts(
+  portOrTiers: JudgmentPort | StakesTieredPorts,
+  record: GateCalibrationRecord | null | undefined,
+  options?: ApplyCalibrationOptions,
+): JudgmentPort | StakesTieredPorts;
+export function applyCalibrationToStakesPorts(
+  portOrTiers: JudgmentPort | StakesTieredPorts,
+  record: GateCalibrationRecord | null | undefined,
+  options?: ApplyCalibrationOptions,
+): JudgmentPort | StakesTieredPorts {
+  if (!record || !record.passed || !isValidCalibrationRecordShape(record)) return portOrTiers;
+  const bands = extractCalibratedBandsFromRecord(record);
+  if (!bands) return portOrTiers;
+
+  const enforceModelMatch = options?.matchModel ?? true;
+  const measuredEndpoint = record.endpoint!;
+  const applyOne = (port: JudgmentPort, portEndpoint: string | undefined): JudgmentPort => {
+    if (portEndpoint !== undefined && !sameEndpoint(portEndpoint, measuredEndpoint)) {
+      return port;
+    }
+    if (enforceModelMatch && !portMatchesCalibrationModel(port, record)) {
+      return port;
+    }
+    return withCalibratedBands(port, bands);
+  };
+
+  if ('ask' in portOrTiers) {
+    return applyOne(portOrTiers, options?.endpoint);
+  }
+  const nextHigh = applyOne(portOrTiers.high, options?.endpoint);
+  const explicitLowEndpoint = options?.lowEndpoint?.trim() || rememberedLowEndpoints.get(portOrTiers);
+  let nextLow: JudgmentPort | undefined;
+  if (portOrTiers.low) {
+    if (explicitLowEndpoint !== undefined) {
+      nextLow = applyOne(portOrTiers.low, explicitLowEndpoint);
+    } else if (portOrTiers.low !== portOrTiers.high && portOrTiers.low.calibratedBands !== undefined) {
+      // Preserve an already-calibrated distinct low-stakes port when the caller did not specify `lowEndpoint`.
+      nextLow = portOrTiers.low;
+    } else {
+      nextLow = applyOne(portOrTiers.low, options?.endpoint);
+    }
+  }
+  if (nextHigh === portOrTiers.high && nextLow === portOrTiers.low) {
+    if (explicitLowEndpoint !== undefined) {
+      rememberedLowEndpoints.set(portOrTiers, explicitLowEndpoint);
+    }
+    return portOrTiers;
+  }
+  const result: StakesTieredPorts = {
+    high: nextHigh,
+    ...(nextLow !== undefined ? { low: nextLow } : {}),
+  };
+  if (explicitLowEndpoint !== undefined) {
+    rememberedLowEndpoints.set(result, explicitLowEndpoint);
+  }
+  return result;
+}
+
+export function applyCalibratedRecordsToStakesPorts(
+  portOrTiers: JudgmentPort,
+  records: readonly GateCalibrationRecord[],
+  options?: ApplyCalibrationOptions,
+): JudgmentPort;
+export function applyCalibratedRecordsToStakesPorts(
+  portOrTiers: StakesTieredPorts,
+  records: readonly GateCalibrationRecord[],
+  options?: ApplyCalibrationOptions,
+): StakesTieredPorts;
+export function applyCalibratedRecordsToStakesPorts(
+  portOrTiers: JudgmentPort | StakesTieredPorts,
+  records: readonly GateCalibrationRecord[],
+  options?: ApplyCalibrationOptions,
+): JudgmentPort | StakesTieredPorts;
+export function applyCalibratedRecordsToStakesPorts(
+  portOrTiers: JudgmentPort | StakesTieredPorts,
+  records: readonly GateCalibrationRecord[],
+  options?: ApplyCalibrationOptions,
+): JudgmentPort | StakesTieredPorts {
+  if (records.length === 0) return portOrTiers;
+  const applyOne = (port: JudgmentPort, portEndpoint: string | undefined): JudgmentPort => {
+    const matched = selectCalibrationRecordForTarget(records, {
+      model: port.model,
+      ...(portEndpoint !== undefined ? { endpoint: portEndpoint } : {}),
+      ...(options?.matchModel !== undefined ? { matchModel: options.matchModel } : {}),
+    });
+    if (!matched) return port;
+    return applyCalibrationToStakesPorts(port, matched, {
+      ...(portEndpoint !== undefined ? { endpoint: portEndpoint } : {}),
+      ...(options?.matchModel !== undefined ? { matchModel: options.matchModel } : {}),
+    });
+  };
+  if ('ask' in portOrTiers) {
+    return applyOne(portOrTiers, options?.endpoint);
+  }
+  const nextHigh = applyOne(portOrTiers.high, options?.endpoint);
+  const explicitLowEndpoint = options?.lowEndpoint?.trim() || rememberedLowEndpoints.get(portOrTiers);
+  let nextLow: JudgmentPort | undefined;
+  if (portOrTiers.low) {
+    if (explicitLowEndpoint !== undefined) {
+      nextLow = applyOne(portOrTiers.low, explicitLowEndpoint);
+    } else if (portOrTiers.low !== portOrTiers.high && portOrTiers.low.calibratedBands !== undefined) {
+      // Preserve an already-calibrated distinct low-stakes port when the caller did not specify `lowEndpoint`.
+      nextLow = portOrTiers.low;
+    } else {
+      nextLow = applyOne(portOrTiers.low, options?.endpoint);
+    }
+  }
+  if (nextHigh === portOrTiers.high && nextLow === portOrTiers.low) {
+    if (explicitLowEndpoint !== undefined) {
+      rememberedLowEndpoints.set(portOrTiers, explicitLowEndpoint);
+    }
+    return portOrTiers;
+  }
+  const result: StakesTieredPorts = {
+    high: nextHigh,
+    ...(nextLow !== undefined ? { low: nextLow } : {}),
+  };
+  if (explicitLowEndpoint !== undefined) {
+    rememberedLowEndpoints.set(result, explicitLowEndpoint);
+  }
+  return result;
+}
+
 export function saveLocalCalibrationRecord(dataDir: string, record: GateCalibrationRecord): string {
+  if (!isValidCalibrationRecordShape(record)) {
+    throw new Error('Refused to save malformed GateCalibrationRecord');
+  }
   const filePath = resolveCalibrationStorePath(dataDir);
   const existing = loadLocalCalibrationRecords(dataDir);
   const endpointKey = normalizeEndpoint(record.endpoint ?? HOSTED_BASE_URL);
@@ -257,6 +745,11 @@ export function findLocalCalibrationRecord(
   decisions: readonly NamedDecision[] = gateRegistry.list(),
 ): GateCalibrationRecord | null {
   if (targets.length === 0) return null;
+  for (const record of loadGateCalibrationFileRecords(dataDir)) {
+    if (gateDecisionsCalibrated(targets, record, decisions)) {
+      return record;
+    }
+  }
   for (const record of loadLocalCalibrationRecords(dataDir)) {
     if (gateDecisionsCalibrated(targets, record, decisions)) {
       return record;

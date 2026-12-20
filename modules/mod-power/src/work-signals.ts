@@ -19,6 +19,10 @@ interface CategoryState {
   readonly keyed: Map<string, KeyedSignalEntry>;
 }
 
+const MAX_ANONYMOUS_COUNT = 10_000;
+const MAX_KEYED_SIGNALS_PER_CATEGORY = 256;
+const MAX_NAMED_HOLDS = 256;
+
 const WORK_SIGNAL_KINDS: readonly WorkSignalKind[] = [
   'activeTurns',
   'activeRemoteSessions',
@@ -63,7 +67,7 @@ export class WorkSignalTracker {
   /** Set an exact count for a work-signal category (clears keyed entries for that category). */
   setCount(kind: WorkSignalKind, count: number, reason?: string): number {
     const state = this.categories[kind];
-    const safeCount = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+    const safeCount = Number.isFinite(count) ? Math.max(0, Math.min(MAX_ANONYMOUS_COUNT, Math.floor(count))) : 0;
     const prevAnonymousCount = state.anonymousCount;
     state.keyed.clear();
     state.anonymousCount = safeCount;
@@ -91,6 +95,17 @@ export class WorkSignalTracker {
       if (existing) {
         if (cleanReason) existing.reason = cleanReason;
       } else {
+        if (state.keyed.size >= MAX_KEYED_SIGNALS_PER_CATEGORY) {
+          for (const [k, entry] of state.keyed.entries()) {
+            if (entry.capped) {
+              state.keyed.delete(k);
+              break;
+            }
+          }
+        }
+        if (state.keyed.size >= MAX_KEYED_SIGNALS_PER_CATEGORY) {
+          throw new Error(`Maximum active keyed work signals (${MAX_KEYED_SIGNALS_PER_CATEGORY}) reached for ${kind}`);
+        }
         state.keyed.set(key, {
           reason: cleanReason ?? `${DEFAULT_CATEGORY_LABELS[kind].singular} ${key}`,
           startedAt: this.now(),
@@ -99,7 +114,7 @@ export class WorkSignalTracker {
       }
     } else {
       const wasZeroOrCapped = state.anonymousCount === 0 || state.anonymousCapped;
-      state.anonymousCount += 1;
+      state.anonymousCount = Math.min(MAX_ANONYMOUS_COUNT, state.anonymousCount + 1);
       if (cleanReason) state.anonymousReason = cleanReason;
       if (wasZeroOrCapped || state.anonymousStartedAt === null) {
         state.anonymousStartedAt = this.now();
@@ -129,11 +144,23 @@ export class WorkSignalTracker {
   }
 
   /** Idempotently hold a named work reason. */
-  holdNamed(id: string, reason: string): boolean {
+  holdNamed(id: string, reason: string, evictableIds?: Set<string>): boolean {
     const key = id.trim();
     if (!key) return false;
     const cleanReason = redactLocalText(reason.trim() || 'work running');
     const existing = this.namedHolds.get(key);
+    if (!existing && this.namedHolds.size >= MAX_NAMED_HOLDS && evictableIds && evictableIds.size > 0) {
+      for (const candidate of this.namedHolds.keys()) {
+        if (evictableIds.has(candidate)) {
+          this.namedHolds.delete(candidate);
+          evictableIds.delete(candidate);
+          break;
+        }
+      }
+    }
+    if (!existing && this.namedHolds.size >= MAX_NAMED_HOLDS) {
+      throw new Error(`Maximum named work holds (${MAX_NAMED_HOLDS}) reached`);
+    }
     this.namedHolds.set(key, {
       reason: cleanReason,
       startedAt: existing?.startedAt ?? this.now(),

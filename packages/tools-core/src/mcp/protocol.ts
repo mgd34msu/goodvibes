@@ -63,10 +63,14 @@ export function validateMcpSessionId(sessionId: string | null | undefined): stri
 }
 
 /**
- * Encode a routing header value per MCP `2026-07-28` (`=?base64?...?=` for non-ASCII / control chars).
+ * Encode a routing header value per MCP `2026-07-28` (`=?base64?...?=` for non-ASCII, control chars,
+ * leading/trailing HTTP OWS whitespace, or values colliding with the `=?base64?` prefix).
  */
 export function encodeMcpRoutingHeaderValue(value: string): string {
-  if (/^[\x20-\x7e]*$/.test(value) && !value.startsWith('=?base64?')) {
+  const hasEdgeWhitespace =
+    value.length > 0
+    && (value.startsWith(' ') || value.endsWith(' ') || value.startsWith('\t') || value.endsWith('\t'));
+  if (!hasEdgeWhitespace && /^[\x20-\x7e]*$/.test(value) && !value.startsWith('=?base64?')) {
     return value;
   }
   return `=?base64?${Buffer.from(value, 'utf8').toString('base64')}?=`;
@@ -78,6 +82,16 @@ export function decodeMcpRoutingHeaderValue(headerVal: string): string {
   return Buffer.from(m[1]!, 'base64').toString('utf8');
 }
 
+function setHeaderCaseInsensitive(headers: Record<string, string>, name: string, value: string): void {
+  const lower = name.toLowerCase();
+  for (const existing of Object.keys(headers)) {
+    if (existing.toLowerCase() === lower && existing !== name) {
+      delete headers[existing];
+    }
+  }
+  headers[name] = value;
+}
+
 export function buildMcpRequestHeaders(options: {
   readonly protocolVersion: McpProtocolVersion;
   readonly method?: string | undefined;
@@ -87,27 +101,35 @@ export function buildMcpRequestHeaders(options: {
   readonly acceptSse?: boolean | undefined;
   readonly extraHeaders?: Readonly<Record<string, string>> | undefined;
 }): Record<string, string> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    Accept: options.acceptSse === false ? 'application/json' : 'application/json, text/event-stream',
-    ...(options.extraHeaders ?? {}),
-  };
+  const headers: Record<string, string> = {};
+  setHeaderCaseInsensitive(headers, 'Content-Type', 'application/json');
+  setHeaderCaseInsensitive(
+    headers,
+    'Accept',
+    options.acceptSse === false ? 'application/json' : 'application/json, text/event-stream',
+  );
+  if (options.extraHeaders) {
+    for (const [k, v] of Object.entries(options.extraHeaders)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      setHeaderCaseInsensitive(headers, k, v);
+    }
+  }
   if (supportsProtocolVersionHeader(options.protocolVersion)) {
-    headers['MCP-Protocol-Version'] = options.protocolVersion;
+    setHeaderCaseInsensitive(headers, 'MCP-Protocol-Version', options.protocolVersion);
   }
   if (isStatelessMcpVersion(options.protocolVersion)) {
-    if (options.method) headers['Mcp-Method'] = encodeMcpRoutingHeaderValue(options.method);
-    if (options.name) headers['Mcp-Name'] = encodeMcpRoutingHeaderValue(options.name);
+    if (options.method) setHeaderCaseInsensitive(headers, 'Mcp-Method', encodeMcpRoutingHeaderValue(options.method));
+    if (options.name) setHeaderCaseInsensitive(headers, 'Mcp-Name', encodeMcpRoutingHeaderValue(options.name));
     if (options.params) {
       for (const [k, v] of Object.entries(options.params)) {
         if (/^[A-Za-z0-9_-]+$/.test(k)) {
-          headers[`Mcp-Param-${k}`] = encodeMcpRoutingHeaderValue(v);
+          setHeaderCaseInsensitive(headers, `Mcp-Param-${k}`, encodeMcpRoutingHeaderValue(v));
         }
       }
     }
   }
   if (options.sessionId) {
-    headers['Mcp-Session-Id'] = options.sessionId;
+    setHeaderCaseInsensitive(headers, 'Mcp-Session-Id', options.sessionId);
   }
   return headers;
 }

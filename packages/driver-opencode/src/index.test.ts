@@ -449,7 +449,8 @@ describe('driver-opencode', () => {
       new AbortController().signal,
     );
     expect(prefixDeltas.join('')).toBe(`Hello${expectedTail}`);
-    expect(prefixRes.content.length).toBeLessThanOrEqual(65536);
+    expect(prefixRes.content).toBe(`Hello${expectedTail}`);
+    expect(prefixRes.content.length).toBeLessThanOrEqual(4 * 1024 * 1024);
     await prefixSess.stop();
 
     // Case 2: POST-SSE diverges mid-prefix from event-bus stream

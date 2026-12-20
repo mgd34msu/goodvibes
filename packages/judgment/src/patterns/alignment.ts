@@ -71,12 +71,17 @@ export function defineEntityAligner(spec: AlignmentSpec): EntityAligner {
     ...header,
     async align(port, a, b, options = {}) {
       const result = await askAs(port, spec, 'alignment', { entity_a: a, entity_b: b }, questions, options);
-      const answers = result.answers as Record<string, unknown>;
-      const reading = readScore(answers['link'] as Parameters<typeof readScore>[0], spec.band);
+      const answers = result.answers && typeof result.answers === 'object' ? (result.answers as Readonly<Record<string, unknown>>) : undefined;
+      const rawLink = answers && Object.hasOwn(answers, 'link') ? answers['link'] : undefined;
+      const reading = readScore(rawLink as Parameters<typeof readScore>[0], spec.band, ALIGNMENTS.length);
       // A confident reading takes its nearest level; a weak one, whatever its level, goes to review.
       const alignment: Alignment = reading.outcome === 'escalate' ? 'review' : ALIGNMENTS[reading.level]!;
       const fields = Object.fromEntries(
-        spec.fields.map((field) => [field, readYesNo(answers[`same_${field}`] as Parameters<typeof readYesNo>[0], fieldBand)]),
+        spec.fields.map((field) => {
+          const key = `same_${field}`;
+          const rawField = answers && Object.hasOwn(answers, key) ? answers[key] : undefined;
+          return [field, readYesNo(rawField as Parameters<typeof readYesNo>[0], fieldBand)];
+        }),
       );
       recordReadings(port, result, { alignment, link: reading, fields });
       return { alignment, reading, fields, decisionId: result.decisionId, recordAction: (action) => recordAction(port, result.decisionId, action) };

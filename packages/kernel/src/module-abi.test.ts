@@ -1,0 +1,816 @@
+import { describe, expect, test } from 'bun:test';
+import { z } from 'zod';
+import {
+  defineModule,
+  type EventEnvelope,
+  type ModuleContext,
+  type ModuleHttpMethod,
+  type ModuleOutboxHandler,
+  type ModuleOutboxHandlerOptions,
+  type ModuleStorageNamespace,
+  type ModuleToolRegistration,
+} from '@goodvibes/contracts';
+import { EventSink } from './event-sink.ts';
+import {
+  buildModuleStorageNamespace,
+  ModuleRegistry,
+  type ModuleHttpRouteBridge,
+  type ModuleOutboxBridge,
+  type ModuleToolBridge,
+  type RegisteredHttpRoute,
+} from './module-registry.ts';
+
+function makeManifest(id: string) {
+  return {
+    id,
+    name: `Module ${id}`,
+    version: '1.0.0',
+    kind: 'plugin' as const,
+    description: `Test module ${id}`,
+    capabilities: ['abi-test'] as const,
+  };
+}
+
+function makeTool(name: string): ModuleToolRegistration {
+  return {
+    name,
+    description: `Tool ${name}`,
+    riskClass: 'read',
+    inputSchema: z.object({}),
+    execute: async () => ({ output: 'ok' }),
+  };
+}
+
+function seedProjectAndSessions(sink: EventSink): void {
+  const now = Date.now();
+  sink.commit([
+    {
+      event: {
+        type: 'project.upserted',
+        project: { id: 'proj-1', name: 'Test Project', path: '/tmp/test', createdAt: now, updatedAt: now },
+      },
+    },
+    {
+      event: {
+        type: 'session.created',
+        session: {
+          id: 'sess-1',
+          projectId: 'proj-1',
+          title: 'Session 1',
+          driverId: 'native',
+          status: 'idle',
+          activeTurnId: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      },
+      sessionId: 'sess-1',
+    },
+    {
+      event: {
+        type: 'session.created',
+        session: {
+          id: 'sess-2',
+          projectId: 'proj-1',
+          title: 'Session 2',
+          driverId: 'native',
+          status: 'idle',
+          activeTurnId: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      },
+      sessionId: 'sess-2',
+    },
+  ]);
+}
+
+describe('ModuleRegistry expanded ModuleContext ABI', () => {
+  test('subscribeEvents filters by domain and sessionId, supports manual unsub, and tears down on unregister', async () => {
+    const sink = new EventSink(':memory:');
+    try {
+      seedProjectAndSessions(sink);
+      const registry = new ModuleRegistry(sink);
+
+      const allEvents: EventEnvelope[] = [];
+      const turnEvents: EventEnvelope[] = [];
+      const sess1ToolsEvents: EventEnvelope[] = [];
+      const manualEvents: EventEnvelope[] = [];
+      let manualUnsub: (() => void) | undefined;
+
+      await registry.register(
+        defineModule({
+          manifest: makeManifest('mod-events'),
+          setup(ctx) {
+            ctx.subscribeEvents?.((env) => allEvents.push(env));
+            ctx.subscribeEvents?.((env) => turnEvents.push(env), { domains: ['turn'] });
+            ctx.subscribeEvents?.((env) => sess1ToolsEvents.push(env), {
+              domains: ['tools'],
+              sessionId: 'sess-1',
+            });
+            manualUnsub = ctx.subscribeEvents?.((env) => manualEvents.push(env));
+          },
+        }),
+      );
+
+      const now = Date.now();
+      sink.commit([
+        {
+          event: {
+            type: 'settings.updated',
+            permissionMode: 'jev-decides',
+            defaultDriver: 'native',
+            providerDrivers: {},
+          },
+        },
+        {
+          event: {
+            type: 'turn.started',
+            sessionId: 'sess-1',
+            turnId: 'turn-1',
+            userMessageId: 'u1',
+            assistantMessageId: 'a1',
+            driverId: 'native',
+          },
+          sessionId: 'sess-1',
+        },
+        {
+          event: {
+            type: 'turn.tool_call',
+            sessionId: 'sess-1',
+            turnId: 'turn-1',
+            tool: { callId: 'c1', toolName: 'read_file', status: 'running', label: 'Read', startedAt: now },
+          },
+          sessionId: 'sess-1',
+        },
+        {
+          event: {
+            type: 'turn.tool_call',
+            sessionId: 'sess-2',
+            turnId: 'turn-2',
+            tool: { callId: 'c2', toolName: 'read_file', status: 'running', label: 'Read', startedAt: now },
+          },
+          sessionId: 'sess-2',
+        },
+      ]);
+
+      expect(allEvents.length).toBe(4);
+      expect(turnEvents.map((e) => e.event.type)).toEqual(['turn.started']);
+      expect(sess1ToolsEvents.length).toBe(1);
+      expect(sess1ToolsEvents[0]?.sessionId).toBe('sess-1');
+      expect(sess1ToolsEvents[0]?.event.type).toBe('turn.tool_call');
+      expect(manualEvents.length).toBe(4);
+
+      // Manual unsubscribe stops only that listener (idempotent if called twice)
+      manualUnsub?.();
+      manualUnsub?.();
+      sink.commit([
+        {
+          event: {
+            type: 'turn.completed',
+            sessionId: 'sess-1',
+            turnId: 'turn-1',
+            assistantMessageId: 'a1',
+            content: 'done',
+          },
+          sessionId: 'sess-1',
+        },
+      ]);
+      expect(allEvents.length).toBe(5);
+      expect(turnEvents.length).toBe(2);
+      expect(manualEvents.length).toBe(4);
+
+      // Unregister automatically unsubscribes all remaining listeners
+      const removed = await registry.unregister('mod-events');
+      expect(removed).toBe(true);
+
+      sink.commit([
+        {
+          event: {
+            type: 'turn.tool_result',
+            sessionId: 'sess-1',
+            turnId: 'turn-1',
+            callId: 'c1',
+            status: 'done',
+            finishedAt: Date.now(),
+          },
+          sessionId: 'sess-1',
+        },
+      ]);
+
+      expect(allEvents.length).toBe(5);
+      expect(turnEvents.length).toBe(2);
+      expect(sess1ToolsEvents.length).toBe(1);
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('subscribeEvents automatically rolls back all listeners when setup throws', async () => {
+    const sink = new EventSink(':memory:');
+    try {
+      const registry = new ModuleRegistry(sink);
+      const received: EventEnvelope[] = [];
+
+      await expect(
+        registry.register(
+          defineModule({
+            manifest: makeManifest('mod-failing-events'),
+            setup(ctx) {
+              ctx.subscribeEvents?.((env) => received.push(env));
+              ctx.subscribeEvents?.((env) => received.push(env), { domains: ['settings'] });
+              throw new Error('setup exploded after subscribing');
+            },
+          }),
+        ),
+      ).rejects.toThrow('setup exploded after subscribing');
+
+      expect(registry.has('mod-failing-events')).toBe(false);
+
+      sink.commit([
+        {
+          event: {
+            type: 'settings.updated',
+            permissionMode: 'ask',
+            defaultDriver: 'native',
+            providerDrivers: {},
+          },
+        },
+      ]);
+      expect(received).toEqual([]);
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('registerOutboxHandler supports dispatch, bridge forwarding, duplicate rejection, and rollback/teardown', async () => {
+    const sink = new EventSink(':memory:');
+    try {
+      const bridged = new Map<string, { handler: ModuleOutboxHandler; opts?: ModuleOutboxHandlerOptions | undefined }>();
+      const outboxBridge: ModuleOutboxBridge = {
+        hasHandler: (kind) => bridged.has(kind),
+        registerHandler: (kind, handler, opts) => {
+          bridged.set(kind, { handler, opts });
+        },
+        unregisterHandler: (kind) => {
+          bridged.delete(kind);
+        },
+      };
+
+      const registry = new ModuleRegistry(sink, undefined, outboxBridge);
+      const handledPayloads: unknown[] = [];
+
+      await registry.register(
+        defineModule({
+          manifest: makeManifest('mod-email'),
+          setup(ctx) {
+            ctx.registerOutboxHandler?.(
+              'mod.email.send',
+              async (payload) => {
+                handledPayloads.push(payload);
+              },
+              { replayClass: 'replay_safe' },
+            );
+            ctx.registerOutboxHandler?.(
+              'mod.email.imap_poke',
+              async () => {},
+              { replayClass: 'process_bound' },
+            );
+            ctx.registerOutboxHandler?.(
+              'mod.email.default_class',
+              async () => {},
+            );
+          },
+        }),
+      );
+
+      expect(registry.listOutboxKinds()).toEqual(['mod.email.send', 'mod.email.imap_poke', 'mod.email.default_class']);
+      expect(registry.getOutboxHandler('mod.email.send')?.replayClass).toBe('replay_safe');
+      expect(registry.getOutboxHandler('mod.email.send')?.moduleId).toBe('mod-email');
+      expect(registry.getOutboxHandler('mod.email.imap_poke')?.replayClass).toBe('process_bound');
+      expect(registry.getOutboxHandler('mod.email.default_class')?.replayClass).toBe('process_bound');
+      expect(bridged.has('mod.email.send')).toBe(true);
+      expect(bridged.get('mod.email.imap_poke')?.opts?.replayClass).toBe('process_bound');
+      expect(bridged.get('mod.email.default_class')?.opts?.replayClass).toBe('process_bound');
+
+      const dispatched = await registry.dispatchOutbox('mod.email.send', { to: 'alice@example.com' });
+      expect(dispatched).toBe(true);
+      expect(handledPayloads).toEqual([{ to: 'alice@example.com' }]);
+      expect(await registry.dispatchOutbox('mod.unknown.kind', {})).toBe(false);
+
+      // Duplicate kind from another module is rejected AND rolls back earlier handlers of that failing module
+      await expect(
+        registry.register(
+          defineModule({
+            manifest: makeManifest('mod-email-dup'),
+            setup(ctx) {
+              ctx.registerOutboxHandler?.('mod.email.temp_before_dup', async () => {});
+              ctx.registerOutboxHandler?.('mod.email.send', async () => {});
+            },
+          }),
+        ),
+      ).rejects.toThrow('Duplicate outbox handler kind: mod.email.send');
+
+      expect(registry.has('mod-email-dup')).toBe(false);
+      expect(registry.getOutboxHandler('mod.email.temp_before_dup')).toBeUndefined();
+      expect(bridged.has('mod.email.temp_before_dup')).toBe(false);
+      // Original owner's handler remains intact
+      expect(registry.getOutboxHandler('mod.email.send')?.moduleId).toBe('mod-email');
+
+      // Empty kind is rejected
+      await expect(
+        registry.register(
+          defineModule({
+            manifest: makeManifest('mod-empty-kind'),
+            setup(ctx) {
+              ctx.registerOutboxHandler?.('   ', async () => {});
+            },
+          }),
+        ),
+      ).rejects.toThrow('Outbox handler kind must be non-empty');
+
+      // Unregister cleans up both internal registry and outboxBridge
+      await registry.unregister('mod-email');
+      expect(registry.listOutboxKinds()).toEqual([]);
+      expect(registry.getOutboxHandler('mod.email.send')).toBeUndefined();
+      expect(bridged.size).toBe(0);
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('registerHttpRoute refuses reserved core paths, collisions, and traversal, and matches + tears down cleanly', async () => {
+    const sink = new EventSink(':memory:');
+    try {
+      const bridgedRoutes = new Map<string, RegisteredHttpRoute>();
+      const httpBridge: ModuleHttpRouteBridge = {
+        hasRoute: (method: ModuleHttpMethod, path: string) => bridgedRoutes.has(`${method} ${path}`),
+        registerRoute: (route) => {
+          bridgedRoutes.set(`${route.method} ${route.path}`, route);
+        },
+        unregisterRoute: (method, path) => {
+          bridgedRoutes.delete(`${method} ${path}`);
+        },
+      };
+
+      const registry = new ModuleRegistry(sink, { httpRouteBridge: httpBridge });
+
+      const reservedAttempts = [
+        '/health',
+        '/health/',
+        '//health',
+        '/HEALTH',
+        '/ws',
+        '/api/rpc',
+        '/api/events',
+        '/api/local-session',
+        '/api/pair',
+        '/api/pair/',
+        '/api/pair/redeem',
+        '/api/pair/start/v2',
+        '/api/pair/:step',
+        '/api/webhooks/github',
+        '/api/preview/tunnel',
+        '/api/ws-ticket',
+        '/api/logout',
+        '/api/browser-session',
+        '/mcp',
+        '/mcp/sse',
+        '/mcp/messages',
+        '/api/mcp',
+        '/api/mcp/sse',
+        '/api/mcp/messages',
+        '/:catchall',
+        '/api/:endpoint',
+      ];
+
+      for (let i = 0; i < reservedAttempts.length; i += 1) {
+        const badPath = reservedAttempts[i]!;
+        await expect(
+          registry.register(
+            defineModule({
+              manifest: makeManifest(`mod-reserved-${i}`),
+              setup(ctx) {
+                ctx.registerHttpRoute?.({
+                  method: 'GET',
+                  path: badPath,
+                  handler: () => ({ status: 200 }),
+                });
+              },
+            }),
+          ),
+        ).rejects.toThrow('Cannot register reserved core HTTP path');
+      }
+
+      // Rejects traversal / query / malformed paths
+      for (const malformed of ['no-leading-slash', '/api/mod/../health', '/api/mod/ping?a=1', '/api/mod/%2e%2e', '/api/mod/:id/:id']) {
+        await expect(
+          registry.register(
+            defineModule({
+              manifest: makeManifest('mod-malformed-route'),
+              setup(ctx) {
+                ctx.registerHttpRoute?.({
+                  method: 'GET',
+                  path: malformed,
+                  handler: () => ({ status: 200 }),
+                });
+              },
+            }),
+          ),
+        ).rejects.toThrow();
+      }
+
+      // Register valid static + parameterized routes across methods
+      await registry.register(
+        defineModule({
+          manifest: makeManifest('mod-webhooks'),
+          setup(ctx) {
+            ctx.registerHttpRoute?.({
+              method: 'POST',
+              path: '/api/mod-webhooks/github/',
+              auth: 'public',
+              description: 'GitHub webhook receiver',
+              handler: (req) => ({ status: 202, body: { received: req.body } }),
+            });
+            ctx.registerHttpRoute?.({
+              method: 'GET',
+              path: '/api/mod-webhooks/channels/:channelId',
+              handler: (req) => ({ status: 200, body: { channelId: req.params?.['channelId'] } }),
+            });
+            // Same path with a different HTTP method is permitted
+            ctx.registerHttpRoute?.({
+              method: 'DELETE',
+              path: '/api/mod-webhooks/channels/:channelId',
+              auth: 'device',
+              handler: () => ({ status: 204 }),
+            });
+          },
+        }),
+      );
+
+      expect(registry.listHttpRoutes()).toEqual([
+        {
+          moduleId: 'mod-webhooks',
+          method: 'POST',
+          path: '/api/mod-webhooks/github',
+          auth: 'public',
+          description: 'GitHub webhook receiver',
+        },
+        {
+          moduleId: 'mod-webhooks',
+          method: 'GET',
+          path: '/api/mod-webhooks/channels/:channelId',
+          auth: 'owner',
+        },
+        {
+          moduleId: 'mod-webhooks',
+          method: 'DELETE',
+          path: '/api/mod-webhooks/channels/:channelId',
+          auth: 'device',
+        },
+      ]);
+      expect(bridgedRoutes.size).toBe(3);
+
+      // Static route matches with normalized trailing slash and query string stripped
+      const staticMatch = registry.matchHttpRoute('post', '/api/mod-webhooks/github/?delivery=1');
+      expect(staticMatch).toBeDefined();
+      expect(staticMatch?.moduleId).toBe('mod-webhooks');
+      expect(staticMatch?.auth).toBe('public');
+      expect(staticMatch?.params).toEqual({});
+      const staticRes = await staticMatch!.handler({
+        method: 'POST',
+        path: '/api/mod-webhooks/github',
+        body: { event: 'push' },
+      });
+      expect(staticRes).toEqual({ status: 202, body: { received: { event: 'push' } } });
+
+      // Parameterized route extracts decoded params and defaults auth to 'owner'
+      const paramMatch = registry.matchHttpRoute('GET', '/api/mod-webhooks/channels/chan%2042');
+      expect(paramMatch).toBeDefined();
+      expect(paramMatch?.auth).toBe('owner');
+      expect(paramMatch?.params).toEqual({ channelId: 'chan 42' });
+      const paramRes = await paramMatch!.handler({
+        method: 'GET',
+        path: '/api/mod-webhooks/channels/chan%2042',
+        params: paramMatch!.params,
+      });
+      expect(paramRes).toEqual({ status: 200, body: { channelId: 'chan 42' } });
+
+      // Traversal on lookup never matches
+      expect(registry.matchHttpRoute('GET', '/api/mod-webhooks/channels/..')).toBeUndefined();
+      expect(registry.matchHttpRoute('GET', '/api/mod-webhooks/channels/%2e%2e')).toBeUndefined();
+      expect(registry.matchHttpRoute('GET', '/api/mod-webhooks/channels/a%2fb')).toBeUndefined();
+
+      // Duplicate route collision (same normalized path or colliding param template) is refused and rolls back
+      await expect(
+        registry.register(
+          defineModule({
+            manifest: makeManifest('mod-webhooks-collision'),
+            setup(ctx) {
+              ctx.registerHttpRoute?.({
+                method: 'GET',
+                path: '/api/mod-webhooks/temp',
+                handler: () => ({ status: 200 }),
+              });
+              ctx.registerHttpRoute?.({
+                method: 'GET',
+                path: '/api/mod-webhooks/channels/:otherName',
+                handler: () => ({ status: 200 }),
+              });
+            },
+          }),
+        ),
+      ).rejects.toThrow('Duplicate HTTP route');
+
+      expect(registry.matchHttpRoute('GET', '/api/mod-webhooks/temp')).toBeUndefined();
+      expect(bridgedRoutes.has('GET /api/mod-webhooks/temp')).toBe(false);
+
+      // Unregister cleans up all routes and bridge entries
+      await registry.unregister('mod-webhooks');
+      expect(registry.listHttpRoutes()).toEqual([]);
+      expect(registry.matchHttpRoute('POST', '/api/mod-webhooks/github')).toBeUndefined();
+      expect(bridgedRoutes.size).toBe(0);
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('getStorageNamespace returns deterministic mod_<sanitized>_ prefix and blocks SQL injection & cross-module collisions', async () => {
+    const sink = new EventSink(':memory:');
+    try {
+      const registry = new ModuleRegistry(sink);
+      let nsCalendar: ModuleStorageNamespace | undefined;
+
+      await registry.register(
+        defineModule({
+          manifest: makeManifest('mod-calendar'),
+          setup(ctx) {
+            nsCalendar = ctx.getStorageNamespace?.();
+          },
+        }),
+      );
+
+      expect(nsCalendar).toBeDefined();
+      expect(nsCalendar?.moduleId).toBe('mod-calendar');
+      expect(nsCalendar?.tablePrefix).toBe('mod_calendar_');
+      expect(nsCalendar?.tableName('events')).toBe('mod_calendar_events');
+      expect(nsCalendar?.tableName('sync_cursors_2')).toBe('mod_calendar_sync_cursors_2');
+      expect(nsCalendar?.tableName('a'.repeat(48))).toBe(`mod_calendar_${'a'.repeat(48)}`);
+
+      // Direct namespace helper: no duplicate mod_ prefix for mod-* / mod_*, prepends mod_ for non-prefixed IDs
+      expect(buildModuleStorageNamespace('mod-memory').tablePrefix).toBe('mod_memory_');
+      expect(buildModuleStorageNamespace('mod_memory').tablePrefix).toBe('mod_memory_');
+      expect(buildModuleStorageNamespace('forge-github').tablePrefix).toBe('mod_forge_github_');
+      expect(buildModuleStorageNamespace('forge-github').tableName('issues')).toBe('mod_forge_github_issues');
+
+      // Refuses SQL injection, uppercase, leading digits/underscores, hyphens, empty, and overlong suffixes
+      const badSuffixes = [
+        '',
+        'Events',
+        '1events',
+        '_events',
+        'my-table',
+        'a.b',
+        'events; DROP TABLE events;--',
+        'events" OR "1"="1',
+        "events' UNION SELECT 1--",
+        'events space',
+        'a'.repeat(49),
+      ];
+      for (const bad of badSuffixes) {
+        expect(() => nsCalendar!.tableName(bad)).toThrow();
+      }
+
+      // Cross-module storage prefix collision ('mod-calendar' vs 'mod_calendar') is refused
+      await expect(
+        registry.register(
+          defineModule({
+            manifest: makeManifest('mod_calendar'),
+            setup(ctx) {
+              ctx.getStorageNamespace?.();
+            },
+          }),
+        ),
+      ).rejects.toThrow('Duplicate storage namespace prefix');
+
+      // Malicious module IDs with SQL injection characters are refused
+      await expect(
+        registry.register(
+          defineModule({
+            manifest: makeManifest('bad; DROP TABLE events;--'),
+            setup(ctx) {
+              ctx.getStorageNamespace?.();
+            },
+          }),
+        ),
+      ).rejects.toThrow('Invalid module ID for storage namespace');
+
+      // Leading-digit module ID is refused when requesting storage namespace
+      await expect(
+        registry.register(
+          defineModule({
+            manifest: makeManifest('123-mod'),
+            setup(ctx) {
+              ctx.getStorageNamespace?.();
+            },
+          }),
+        ),
+      ).rejects.toThrow('Invalid sanitized module storage ID');
+
+      // After unregister, the prefix is released and can be cleanly claimed again
+      await registry.unregister('mod-calendar');
+      await registry.register(
+        defineModule({
+          manifest: makeManifest('mod_calendar'),
+          setup(ctx) {
+            const ns = ctx.getStorageNamespace?.();
+            expect(ns?.tablePrefix).toBe('mod_calendar_');
+          },
+        }),
+      );
+      expect(registry.has('mod_calendar')).toBe(true);
+
+      // Non-mod-prefixed module gets a single mod_ prefix
+      let nsForge: ModuleStorageNamespace | undefined;
+      await registry.register(
+        defineModule({
+          manifest: makeManifest('forge-github'),
+          setup(ctx) {
+            nsForge = ctx.getStorageNamespace?.();
+          },
+        }),
+      );
+      expect(nsForge?.tablePrefix).toBe('mod_forge_github_');
+      expect(nsForge?.tableName('pulls')).toBe('mod_forge_github_pulls');
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('unregister cleans up RPCs, tools, event listeners, outbox handlers, and HTTP routes even when dispose() throws', async () => {
+    const sink = new EventSink(':memory:');
+    try {
+      const tools = new Map<string, ModuleToolRegistration>();
+      const outbox = new Map<string, ModuleOutboxHandler>();
+      const routes = new Map<string, RegisteredHttpRoute>();
+
+      const toolBridge: ModuleToolBridge = {
+        hasTool: (name) => tools.has(name),
+        registerTool: (tool) => { tools.set(tool.name, tool); },
+        unregisterTool: (name) => { tools.delete(name); },
+      };
+      const outboxBridge: ModuleOutboxBridge = {
+        hasHandler: (kind) => outbox.has(kind),
+        registerHandler: (kind, handler) => { outbox.set(kind, handler); },
+        unregisterHandler: (kind) => { outbox.delete(kind); },
+      };
+      const httpBridge: ModuleHttpRouteBridge = {
+        hasRoute: (method, path) => routes.has(`${method} ${path}`),
+        registerRoute: (route) => { routes.set(`${route.method} ${route.path}`, route); },
+        unregisterRoute: (method, path) => { routes.delete(`${method} ${path}`); },
+      };
+
+      const registry = new ModuleRegistry(sink, toolBridge, outboxBridge, httpBridge);
+      let eventCount = 0;
+      let capturedCtx: ModuleContext | undefined;
+
+      await registry.register(
+        defineModule({
+          manifest: makeManifest('mod-all-primitives'),
+          setup(ctx) {
+            capturedCtx = ctx;
+            ctx.registerRpc({
+              method: 'all.ping',
+              riskClass: 'read',
+              description: 'Ping',
+              inputSchema: z.object({}),
+              handler: () => ({ ok: true }),
+            });
+            ctx.registerTool?.(makeTool('all_tool'));
+            ctx.subscribeEvents?.(() => {
+              eventCount += 1;
+            });
+            ctx.registerOutboxHandler?.('all.effect', async () => {});
+            ctx.registerHttpRoute?.({
+              method: 'GET',
+              path: '/api/all/status',
+              handler: () => ({ status: 200, body: { ok: true } }),
+            });
+            ctx.getStorageNamespace?.();
+          },
+          dispose() {
+            throw new Error('dispose exploded intentionally');
+          },
+        }),
+      );
+
+      expect(registry.has('mod-all-primitives')).toBe(true);
+      expect(registry.listMethods().map((m) => m.method)).toEqual(['all.ping']);
+      expect(tools.has('all_tool')).toBe(true);
+      expect(outbox.has('all.effect')).toBe(true);
+      expect(routes.has('GET /api/all/status')).toBe(true);
+
+      await expect(registry.unregister('mod-all-primitives')).rejects.toThrow('dispose exploded intentionally');
+
+      // Every single resource category MUST be fully cleaned up despite dispose() throwing
+      expect(registry.has('mod-all-primitives')).toBe(false);
+      expect(registry.listMethods()).toEqual([]);
+      expect(tools.size).toBe(0);
+      expect(registry.listOutboxKinds()).toEqual([]);
+      expect(outbox.size).toBe(0);
+      expect(registry.listHttpRoutes()).toEqual([]);
+      expect(registry.matchHttpRoute('GET', '/api/all/status')).toBeUndefined();
+      expect(routes.size).toBe(0);
+
+      // Event listener was torn down
+      sink.commit([
+        {
+          event: {
+            type: 'settings.updated',
+            permissionMode: 'ask',
+            defaultDriver: 'native',
+            providerDrivers: {},
+          },
+        },
+      ]);
+      expect(eventCount).toBe(0);
+
+      // Captured ModuleContext refuses zombie registrations after teardown
+      expect(() =>
+        capturedCtx?.registerHttpRoute?.({
+          method: 'GET',
+          path: '/api/all/zombie',
+          handler: () => ({ status: 200 }),
+        }),
+      ).toThrow('is no longer active');
+      expect(() => capturedCtx?.subscribeEvents?.(() => {})).toThrow('is no longer active');
+      expect(() => capturedCtx?.registerOutboxHandler?.('all.zombie', async () => {})).toThrow('is no longer active');
+      expect(() =>
+        capturedCtx?.publishEvent({
+          type: 'settings.updated',
+          permissionMode: 'ask',
+          defaultDriver: 'native',
+          providerDrivers: {},
+        }),
+      ).toThrow('is no longer active; cannot call publishEvent');
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('disposeAll tears down all modules and cleans up resources even if one module throws in dispose()', async () => {
+    const sink = new EventSink(':memory:');
+    try {
+      const registry = new ModuleRegistry(sink);
+      let mod2Disposed = false;
+      let eventsReceived = 0;
+
+      await registry.register(
+        defineModule({
+          manifest: makeManifest('mod-one'),
+          setup(ctx) {
+            ctx.subscribeEvents?.(() => { eventsReceived += 1; });
+            ctx.registerHttpRoute?.({ method: 'GET', path: '/api/one', handler: () => ({ status: 200 }) });
+          },
+          dispose() {
+            throw new Error('mod-one dispose failure');
+          },
+        }),
+      );
+
+      await registry.register(
+        defineModule({
+          manifest: makeManifest('mod-two'),
+          setup(ctx) {
+            ctx.subscribeEvents?.(() => { eventsReceived += 1; });
+            ctx.registerOutboxHandler?.('mod.two.job', async () => {});
+          },
+          dispose() {
+            mod2Disposed = true;
+          },
+        }),
+      );
+
+      await expect(registry.disposeAll()).rejects.toThrow('mod-one dispose failure');
+
+      expect(mod2Disposed).toBe(true);
+      expect(registry.listManifests()).toEqual([]);
+      expect(registry.listHttpRoutes()).toEqual([]);
+      expect(registry.listOutboxKinds()).toEqual([]);
+
+      sink.commit([
+        {
+          event: {
+            type: 'settings.updated',
+            permissionMode: 'ask',
+            defaultDriver: 'native',
+            providerDrivers: {},
+          },
+        },
+      ]);
+      expect(eventsReceived).toBe(0);
+    } finally {
+      sink.close();
+    }
+  });
+});

@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
+import { encryptGroupPayload } from './group-crypto.ts';
 import {
   AUTHORITY_SEAL_CONTEXT,
   authorityEntryKey,
@@ -375,13 +376,26 @@ describe('+ fixes', () => {
     });
 
     const signRawDelta = (sealedList: readonly AuthorityEntry[]): SignedAuthorityDelta => {
+      const dek = generateSymmetricGroupKey();
       const unsigned = {
         groupId,
         senderNodeId: 'node-a',
         entries: [] as AuthorityEntry[],
         sealedEntries: {
-          'node-b': sealForMember(keysB.agreementPublicPem, JSON.stringify(sealedList), AUTHORITY_SEAL_CONTEXT),
+          'node-b': sealForMember(
+            keysB.agreementPublicPem,
+            dek,
+            AUTHORITY_SEAL_CONTEXT,
+            `${groupId}:node-a`,
+          ),
         },
+        sealedEntriesCiphertext: encryptGroupPayload({
+          groupKeyBase64Url: dek,
+          groupId,
+          gen: 1,
+          plaintext: JSON.stringify(sealedList),
+          aad: `${AUTHORITY_SEAL_CONTEXT}:${groupId}:node-a`,
+        }),
       };
       return {
         ...unsigned,
@@ -473,6 +487,7 @@ describe('+ fixes', () => {
       expect(nodeB.joinFromAdmissionBundle({ nodeKeys: keysBrt, bundle: admit.bundle }).ok).toBe(true);
 
       const matA = readPersistedMaterial(storeA);
+      const smuggledDek = generateSymmetricGroupKey();
       const smuggledMemberUnsigned = {
         groupId: created.groupId,
         senderNodeId: 'node-a',
@@ -480,22 +495,30 @@ describe('+ fixes', () => {
         sealedEntries: {
           'node-b': sealForMember(
             keysBrt.agreementPublicPem,
-            JSON.stringify([
-              {
-                kind: 'member',
-                id: 'node-hidden',
-                revision: 1,
-                origin: 'node-a',
-                state: {
-                  nodeId: 'node-hidden',
-                  identityPublicPem: keysA.identityPublicPem,
-                  agreementPublicPem: keysA.agreementPublicPem,
-                },
-              },
-            ]),
+            smuggledDek,
             AUTHORITY_SEAL_CONTEXT,
+            `${created.groupId}:node-a`,
           ),
         },
+        sealedEntriesCiphertext: encryptGroupPayload({
+          groupKeyBase64Url: smuggledDek,
+          groupId: created.groupId,
+          gen: 1,
+          plaintext: JSON.stringify([
+            {
+              kind: 'member',
+              id: 'node-hidden',
+              revision: 1,
+              origin: 'node-a',
+              state: {
+                nodeId: 'node-hidden',
+                identityPublicPem: keysA.identityPublicPem,
+                agreementPublicPem: keysA.agreementPublicPem,
+              },
+            },
+          ]),
+          aad: `${AUTHORITY_SEAL_CONTEXT}:${created.groupId}:node-a`,
+        }),
       };
       const smuggledDelta: SignedAuthorityDelta = {
         ...smuggledMemberUnsigned,

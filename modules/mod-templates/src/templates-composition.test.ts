@@ -287,4 +287,53 @@ describe('mod-templates scopes, shadowing, YAML frontmatter, recursive compositi
       db.close();
     }
   });
+
+  test('TemplateStore self-heals legacy pre-migration mod_templates schema (missing scope/project_id and single-column UNIQUE(name)) cleanly on startup', () => {
+    const db = new Database(':memory:');
+    try {
+      // Simulate an already-migrated DB created by the older import-v3 schema (no scope, no project_id, UNIQUE(name))
+      db.exec(`
+        CREATE TABLE mod_templates (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL UNIQUE,
+          body TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      db.query('INSERT INTO mod_templates (id, name, body, updated_at) VALUES (?, ?, ?, ?)').run(
+        'v3_tpl_review',
+        'review',
+        'Review {{branch}} carefully.',
+        1_700_000_000_000,
+      );
+
+      // Opening TemplateStore must NOT crash and must self-heal schema while preserving existing rows
+      const store = new TemplateStore(db);
+      const cols = db.query<{ name: string }, []>('PRAGMA table_info(mod_templates)').all().map((c) => c.name);
+      expect(cols).toContain('scope');
+      expect(cols).toContain('project_id');
+
+      const listed = store.list();
+      expect(listed).toHaveLength(1);
+      expect(listed[0]!.id).toBe('v3_tpl_review');
+      expect(listed[0]!.name).toBe('review');
+      expect(listed[0]!.scope).toBe('global');
+      expect(store.render('review', { branch: 'main' })).toBe('Review main carefully.');
+
+      // Project-scoped template with the SAME name shadows the migrated global template without UNIQUE(name) failure
+      const proj = store.save({
+        name: 'review',
+        scope: 'project',
+        projectId: 'repo-alpha',
+        body: 'Project alpha review for {{branch}}.',
+      });
+      expect(proj.scope).toBe('project');
+      expect(proj.projectId).toBe('repo-alpha');
+      expect(proj.shadowsGlobal).toBe(true);
+      expect(store.render('review', { branch: 'feat' }, { projectId: 'repo-alpha' })).toBe('Project alpha review for feat.');
+      expect(store.render('review', { branch: 'feat' }, { projectId: 'other-repo' })).toBe('Review feat carefully.');
+    } finally {
+      db.close();
+    }
+  });
 });

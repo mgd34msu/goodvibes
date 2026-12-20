@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { accessSync, constants, existsSync, lstatSync, readFileSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
 
@@ -95,6 +96,7 @@ export type CrashLoopRollbackVerdict =
         | 'already-rolled-back'
         | 'previously-healthy-build'
         | 'no-kept-previous'
+        | 'unknown-previous-version'
         | 'previous-is-rejected'
         | 'previous-not-older';
     }
@@ -125,17 +127,16 @@ export function decideCrashLoopRollback(input: CrashLoopRollbackInput): CrashLoo
   if (!input.hasKeptPrevious) {
     return { rollback: false, reason: 'no-kept-previous' };
   }
+  if (input.previousVersion === undefined || !parseSemver(input.previousVersion)) {
+    return { rollback: false, reason: 'unknown-previous-version' };
+  }
   if (
-    input.previousVersion !== undefined
-    && input.rejectedVersion !== undefined
+    input.rejectedVersion !== undefined
     && normalizeVersion(input.previousVersion) === normalizeVersion(input.rejectedVersion)
   ) {
     return { rollback: false, reason: 'previous-is-rejected' };
   }
-  if (
-    input.previousVersion !== undefined
-    && compareVersions(input.previousVersion, input.currentVersion) >= 0
-  ) {
+  if (compareVersions(input.previousVersion, input.currentVersion) >= 0) {
     return { rollback: false, reason: 'previous-not-older' };
   }
   return { rollback: true, failedStarts: input.failedStarts };
@@ -190,8 +191,10 @@ export type BootAttemptResult =
         | 'already-rolled-back'
         | 'previously-healthy-build'
         | 'no-kept-previous'
+        | 'unknown-previous-version'
         | 'previous-is-rejected'
-        | 'previous-not-older';
+        | 'previous-not-older'
+        | 'rollback-failed';
       readonly failedStarts: number;
     };
 
@@ -207,10 +210,36 @@ export class BootRollbackTriggeredError extends Error {
   }
 }
 
+const MAX_SIDECAR_VERSION_BYTES = 1_024;
+
+function isRegularNonSymlinkFile(filePath: string): boolean {
+  try {
+    const st = lstatSync(filePath);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function lstatPathState(filePath: string): 'missing' | 'regular-file' | 'invalid' {
+  try {
+    const st = lstatSync(filePath);
+    return !st.isSymbolicLink() && st.isFile() ? 'regular-file' : 'invalid';
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+      return 'missing';
+    }
+    return 'invalid';
+  }
+}
+
 function readPreviousVersionSidecar(targetPath: string): string | undefined {
   const sidecarPath = `${targetPath}.previous.version`;
-  if (!existsSync(sidecarPath)) return undefined;
   try {
+    const st = lstatSync(sidecarPath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_SIDECAR_VERSION_BYTES) {
+      return undefined;
+    }
     const text = readFileSync(sidecarPath, 'utf8').trim();
     return text || undefined;
   } catch {
@@ -309,10 +338,41 @@ export class BootRollbackCoordinator {
       ? prev.failedStartTimestamps.filter((t) => t <= ts && ts - t <= this.windowMs)
       : [];
 
-    const restorable = this.targets.filter((t) => existsSync(`${t.path}.previous`));
-    const previousVersion = restorable.find((t) => t.previousVersion)?.previousVersion
-      ?? restorable.map((t) => readPreviousVersionSidecar(t.path)).find((v): v is string => v !== undefined)
-      ?? prev.previousVersion;
+    // Multi-target rollback must be all-or-nothing: never leave a mixed-version install
+    // by rolling back only a subset of configured targets, and require regular non-symlink `.previous` files.
+    const allTargetsRestorable =
+      this.targets.length > 0 && this.targets.every((t) => isRegularNonSymlinkFile(`${t.path}.previous`));
+    const restorable = allTargetsRestorable ? this.targets : [];
+
+    // Validate previousVersion/sidecar across ALL restorable targets (not only target 0)
+    // so multi-target installs refuse mixed-version, rejected-version, or non-older targets.
+    let previousVersion: string | undefined;
+    if (restorable.length > 0) {
+      const targetVersions = restorable.map(
+        (t) => t.previousVersion ?? readPreviousVersionSidecar(t.path) ?? prev.previousVersion,
+      );
+      const hasMissingOrInvalid = targetVersions.some((v) => v === undefined || !parseSemver(v));
+      if (hasMissingOrInvalid) {
+        previousVersion = undefined;
+      } else {
+        const rejectedTarget = prev.rejectedVersion !== undefined
+          ? targetVersions.find(
+              (v) => normalizeVersion(v!) === normalizeVersion(prev.rejectedVersion!),
+            )
+          : undefined;
+        const notOlderTarget = targetVersions.find((v) => compareVersions(v!, this.currentVersion) >= 0);
+        const uniqueNormalized = new Set(targetVersions.map((v) => normalizeVersion(v!)));
+        if (rejectedTarget !== undefined) {
+          previousVersion = rejectedTarget;
+        } else if (notOlderTarget !== undefined) {
+          previousVersion = notOlderTarget;
+        } else if (uniqueNormalized.size !== 1) {
+          previousVersion = undefined;
+        } else {
+          previousVersion = targetVersions[0];
+        }
+      }
+    }
 
     const verdict = decideCrashLoopRollback({
       currentVersion: this.currentVersion,
@@ -327,11 +387,95 @@ export class BootRollbackCoordinator {
 
     if (verdict.rollback) {
       const swapped: Array<{ readonly target: RollbackTargetFile; readonly hadLive: boolean }> = [];
+      const unwindSwapped = (): void => {
+        // Unwind all previously swapped targets in reverse order so install is never half-rolled-back
+        for (let i = swapped.length - 1; i >= 0; i -= 1) {
+          const entry = swapped[i]!;
+          const previousPath = `${entry.target.path}.previous`;
+          const unwindPath = `${entry.target.path}.rollback-unwind.${process.pid}.${randomBytes(6).toString('hex')}`;
+          try {
+            if (entry.hadLive && isRegularNonSymlinkFile(previousPath) && isRegularNonSymlinkFile(entry.target.path)) {
+              renameSync(entry.target.path, unwindPath);
+              renameSync(previousPath, entry.target.path);
+              renameSync(unwindPath, previousPath);
+            } else if (!entry.hadLive && isRegularNonSymlinkFile(entry.target.path)) {
+              renameSync(entry.target.path, previousPath);
+            }
+          } catch {
+            if (isRegularNonSymlinkFile(unwindPath)) {
+              if (lstatPathState(entry.target.path) === 'missing') {
+                try { renameSync(unwindPath, entry.target.path); } catch { /* leave unwindPath intact */ }
+              } else if (lstatPathState(previousPath) === 'missing') {
+                try {
+                  renameSync(entry.target.path, previousPath);
+                  renameSync(unwindPath, entry.target.path);
+                } catch { /* leave unwindPath intact */ }
+              }
+            }
+            // NEVER unconditionally rmSync(unwindPath): if recovery failed, unwindPath holds the preserved binary.
+          }
+        }
+      };
+
+      const recordRollbackFailureAndAllowBoot = (err: unknown): BootAttemptResult => {
+        const errCode = (err as NodeJS.ErrnoException | undefined)?.code;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const receipt: BootReceipt = {
+          at: ts,
+          kind: 'update-error',
+          message:
+            `Automatic rollback could not complete at ${formatReceiptTimestamp(ts)} `
+            + `(${errCode ? `${errCode}: ` : ''}${errMsg}); proceeding with current build ${this.currentVersion}.`,
+        };
+        try {
+          this.writeMarker({
+            version: this.currentVersion,
+            ...(prev.lastStartedVersion !== undefined ? { lastStartedVersion: prev.lastStartedVersion } : {}),
+            ...(prev.previousVersion !== undefined ? { previousVersion: prev.previousVersion } : {}),
+            // Reset failed-start timestamps so an unwritable binary directory cannot deny boot for 10 minutes
+            failedStartTimestamps: [],
+            ...(prev.autoRollbackAt !== undefined ? { autoRollbackAt: prev.autoRollbackAt } : {}),
+            ...(prev.rejectedVersion !== undefined ? { rejectedVersion: prev.rejectedVersion } : {}),
+            receipts: [...prev.receipts.slice(-19), receipt],
+          });
+        } catch {
+          // Best-effort marker update; still allow boot to proceed cleanly
+        }
+        return {
+          rolledBack: false,
+          reason: 'rollback-failed',
+          failedStarts: recentFailures.length,
+        };
+      };
+
+      // Pre-flight writability and regular-file integrity checks across ALL targets so
+      // non-writable directories, symlinks, or directories at `.previous`/live paths never perform partial swaps.
+      for (const target of restorable) {
+        try {
+          accessSync(dirname(target.path), constants.W_OK);
+          if (!isRegularNonSymlinkFile(`${target.path}.previous`)) {
+            throw new Error(`Refused rollback: ${target.path}.previous is not a regular file`);
+          }
+          if (lstatPathState(target.path) === 'invalid') {
+            throw new Error(`Refused rollback: ${target.path} is not a regular file`);
+          }
+        } catch (preflightErr) {
+          return recordRollbackFailureAndAllowBoot(preflightErr);
+        }
+      }
+
       try {
         for (const target of restorable) {
           const previousPath = `${target.path}.previous`;
-          const swapPath = `${target.path}.rollback-swap.${process.pid}`;
-          const hadLive = existsSync(target.path);
+          const swapPath = `${target.path}.rollback-swap.${process.pid}.${randomBytes(6).toString('hex')}`;
+          if (!isRegularNonSymlinkFile(previousPath)) {
+            throw new Error(`Refused rollback: ${previousPath} is not a regular file`);
+          }
+          const liveState = lstatPathState(target.path);
+          if (liveState === 'invalid') {
+            throw new Error(`Refused rollback: ${target.path} is not a regular file`);
+          }
+          const hadLive = liveState === 'regular-file';
           try {
             if (hadLive) {
               renameSync(target.path, swapPath);
@@ -343,76 +487,67 @@ export class BootRollbackCoordinator {
             swapped.push({ target, hadLive });
             syncDirectoryBestEffort(dirname(target.path));
           } catch (err) {
-            if (existsSync(swapPath)) {
-              if (!existsSync(target.path)) {
-                try { renameSync(swapPath, target.path); } catch { /* ignore */ }
-              } else if (!existsSync(previousPath)) {
+            if (isRegularNonSymlinkFile(swapPath)) {
+              if (lstatPathState(target.path) === 'missing') {
+                try { renameSync(swapPath, target.path); } catch { /* leave swapPath intact for recovery */ }
+              } else if (lstatPathState(previousPath) === 'missing') {
                 // Step 3 failed after Step 2 moved `.previous` -> live: restore `.previous` first, then live
                 try {
                   renameSync(target.path, previousPath);
                   renameSync(swapPath, target.path);
-                } catch { /* ignore */ }
+                } catch { /* leave swapPath intact for recovery */ }
               }
             }
-            try { rmSync(swapPath, { force: true }); } catch { /* ignore */ }
+            // NEVER unconditionally rmSync(swapPath): if recovery rename failed, swapPath holds the live binary.
             throw err;
           }
         }
-      } catch (err) {
-        // Unwind all previously swapped targets in reverse order so install is never half-rolled-back
-        for (let i = swapped.length - 1; i >= 0; i -= 1) {
-          const entry = swapped[i]!;
-          const previousPath = `${entry.target.path}.previous`;
-          const unwindPath = `${entry.target.path}.rollback-unwind.${process.pid}`;
-          try {
-            if (entry.hadLive && existsSync(previousPath) && existsSync(entry.target.path)) {
-              renameSync(entry.target.path, unwindPath);
-              renameSync(previousPath, entry.target.path);
-              renameSync(unwindPath, previousPath);
-            } else if (!entry.hadLive && existsSync(entry.target.path)) {
-              renameSync(entry.target.path, previousPath);
-            }
-          } catch {
-            try { rmSync(unwindPath, { force: true }); } catch { /* ignore */ }
-          }
-        }
-        throw err;
-      }
 
-      // Now `.previous` holds the failing `currentVersion`
-      for (const entry of swapped) {
-        writePreviousVersionSidecar(entry.target.path, this.currentVersion);
-      }
-      const restoredLabels = swapped.map((s) => s.target.label);
-
-      const receipt: BootReceipt = {
-        at: ts,
-        kind: 'rollback',
-        message: crashLoopRollbackReceipt({
-          failedStarts: verdict.failedStarts,
-          restoredLabels,
-          rejectedVersion: this.currentVersion,
+        const restoredLabels = swapped.map((s) => s.target.label);
+        const receipt: BootReceipt = {
           at: ts,
-        }),
-      };
+          kind: 'rollback',
+          message: crashLoopRollbackReceipt({
+            failedStarts: verdict.failedStarts,
+            restoredLabels,
+            rejectedVersion: this.currentVersion,
+            at: ts,
+          }),
+        };
 
-      const nextMarker: LifecycleMarker = {
-        version: previousVersion ?? prev.lastStartedVersion ?? this.currentVersion,
-        ...(prev.lastStartedVersion !== undefined ? { lastStartedVersion: prev.lastStartedVersion } : {}),
-        previousVersion: normalizeVersion(this.currentVersion),
-        failedStartTimestamps: [],
-        autoRollbackAt: ts,
-        rejectedVersion: this.currentVersion,
-        receipts: [...prev.receipts.slice(-19), receipt],
-      };
-      this.writeMarker(nextMarker);
-      return {
-        rolledBack: true,
-        failedStarts: verdict.failedStarts,
-        restored: restoredLabels,
-        rejectedVersion: this.currentVersion,
-        receipt,
-      };
+        const nextMarker: LifecycleMarker = {
+          version: previousVersion ?? prev.lastStartedVersion ?? this.currentVersion,
+          ...(prev.lastStartedVersion !== undefined ? { lastStartedVersion: prev.lastStartedVersion } : {}),
+          previousVersion: normalizeVersion(this.currentVersion),
+          failedStartTimestamps: [],
+          autoRollbackAt: ts,
+          rejectedVersion: this.currentVersion,
+          receipts: [...prev.receipts.slice(-19), receipt],
+        };
+        // Persist lifecycle marker INSIDE the unwind boundary so a write failure unwinds
+        // the swapped binaries instead of desynchronizing disk binaries from lifecycle.json.
+        this.writeMarker(nextMarker);
+
+        // Now `.previous` holds the failing `currentVersion` (best-effort sidecars)
+        for (const entry of swapped) {
+          writePreviousVersionSidecar(entry.target.path, this.currentVersion);
+        }
+
+        return {
+          rolledBack: true,
+          failedStarts: verdict.failedStarts,
+          restored: restoredLabels,
+          rejectedVersion: this.currentVersion,
+          receipt,
+        };
+      } catch (err) {
+        unwindSwapped();
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'EACCES' || code === 'EROFS' || code === 'EPERM' || code === 'EXDEV') {
+          return recordRollbackFailureAndAllowBoot(err);
+        }
+        return recordRollbackFailureAndAllowBoot(err);
+      }
     }
 
     const updatedFailures = [...recentFailures, ts].slice(-20);

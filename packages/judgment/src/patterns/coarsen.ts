@@ -45,7 +45,9 @@ export function defineCoarseningClassifier<const F extends string>(spec: Coarsen
     ...header,
     async classify(port, state, options = {}) {
       const result = await askAs(port, spec, 'coarsen', state, { label: question }, options);
-      const reading = readChoice(result.answers.label, spec.band) as ChoiceReading<F>;
+      const rawAnswers = result.answers && typeof result.answers === 'object' ? (result.answers as Readonly<Record<string, unknown>>) : undefined;
+      const rawLabel = rawAnswers && Object.hasOwn(rawAnswers, 'label') ? rawAnswers['label'] : undefined;
+      const reading = readChoice(rawLabel as Parameters<typeof readChoice>[0], spec.band, fines) as ChoiceReading<F>;
       const fine = reading.choice;
       const confident = reading.outcome === 'act';
       const coarsened: Coarsened<F> = {

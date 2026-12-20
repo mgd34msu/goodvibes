@@ -10,6 +10,77 @@ export type CloudVoiceFetch = (input: string | URL | Request, init?: RequestInit
 
 const MAX_AUDIO_BYTES = 4 * 1024 * 1024;
 const MAX_JSON_BYTES = 256 * 1024;
+const MAX_GOOGLE_TTS_JSON_BYTES = Math.ceil((MAX_AUDIO_BYTES * 4) / 3) + MAX_JSON_BYTES;
+const MAX_CLOUD_AUDIO_B64_CHARS = 5_500_000;
+const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const UNRESOLVED_CLOUD_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+const ELEVENLABS_VOICE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+export const SAFE_VOICE_AUDIO_MIME_RE = /^(?:audio|video)\/[a-z0-9][a-z0-9.+-]{0,63}(?:\s*;\s*(?:codecs?|rate|channels)=[A-Za-z0-9._-]+)*$/i;
+const ALLOWED_TTS_AUDIO_MIMES = new Set([
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/wave',
+  'audio/x-wav',
+  'audio/ogg',
+  'audio/opus',
+  'audio/webm',
+  'audio/flac',
+  'audio/aac',
+  'audio/mp4',
+  'audio/x-m4a',
+]);
+
+export function sanitizeTtsResponseMimeType(raw: string | null | undefined, fallback: 'audio/mpeg' | 'audio/wav'): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return fallback;
+  if (trimmed.length > 128 || /[\r\n\0]/.test(trimmed)) {
+    throw new Error('TTS provider returned an invalid Content-Type header');
+  }
+  const base = trimmed.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  if (ALLOWED_TTS_AUDIO_MIMES.has(base)) {
+    return base;
+  }
+  if (base === 'application/octet-stream') {
+    return fallback;
+  }
+  throw new Error(`TTS provider returned disallowed Content-Type "${base || 'empty'}"`);
+}
+
+function validateStrictBase64Audio(raw: string, label: string, maxDecodedBytes = MAX_AUDIO_BYTES): string {
+  const clean = raw.replace(/\s+/g, '');
+  if (!clean || clean.length > MAX_CLOUD_AUDIO_B64_CHARS || clean.length % 4 !== 0 || !STRICT_BASE64_RE.test(clean)) {
+    throw new Error(`${label} returned or received malformed base64 audio`);
+  }
+  const padding = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
+  const decodedBytes = (clean.length * 3) / 4 - padding;
+  if (decodedBytes <= 0 || decodedBytes > maxDecodedBytes) {
+    throw new Error(`${label} audio exceeds maximum allowed size (${maxDecodedBytes} bytes)`);
+  }
+  return clean;
+}
+
+function sanitizeVoiceAudioMimeType(raw?: string): string {
+  const candidate = raw?.trim();
+  if (!candidate) return 'audio/wav';
+  if (candidate.length > 128 || /[\r\n\0]/.test(candidate) || !SAFE_VOICE_AUDIO_MIME_RE.test(candidate)) {
+    throw new Error('Invalid audio mimeType parameter');
+  }
+  return candidate;
+}
+
+function assertResolvedCloudApiKey(apiKey: string, label: string): string {
+  const trimmed = apiKey.trim();
+  if (!trimmed || /[\r\n\0]/.test(trimmed) || UNRESOLVED_CLOUD_SECRET_REF_RE.test(trimmed)) {
+    throw new Error(`${label} is missing, malformed, or contains an unresolved secret reference`);
+  }
+  return trimmed;
+}
+
+function buildVoiceSignal(signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(30_000);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
 
 async function cloudVoicePost(
   url: string,
@@ -57,9 +128,16 @@ export async function synthesizeElevenLabs(params: {
   readonly modelId?: string | undefined;
   readonly fetchImpl?: CloudVoiceFetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly mimeType: string; readonly audioBase64: string }> {
+  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'ElevenLabs API key');
+  const safeText = redactLocalText(params.text, [apiKey]);
   const fetchImpl = params.fetchImpl ?? fetch;
-  const voiceId = encodeURIComponent(params.voiceId?.trim() || '21m00Tcm4TlvDq8ikWAM');
+  const rawVoiceId = params.voiceId?.trim() || '21m00Tcm4TlvDq8ikWAM';
+  if (!ELEVENLABS_VOICE_ID_RE.test(rawVoiceId)) {
+    throw new Error('Invalid ElevenLabs voiceId: must contain only alphanumeric characters, underscores, or hyphens');
+  }
+  const voiceId = encodeURIComponent(rawVoiceId);
   try {
     const resp = await cloudVoicePost(
       `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`,
@@ -67,25 +145,28 @@ export async function synthesizeElevenLabs(params: {
       params.dnsLookupFn,
       {
         headers: {
-          'xi-api-key': params.apiKey,
+          'xi-api-key': apiKey,
           'content-type': 'application/json',
           accept: 'audio/mpeg',
         },
         body: JSON.stringify({
-          text: params.text,
+          text: safeText,
           model_id: params.modelId ?? 'eleven_turbo_v2_5',
         }),
-        signal: AbortSignal.timeout(30_000),
+        signal: buildVoiceSignal(params.signal),
       },
     );
-    if (!resp.ok) throw new Error(`ElevenLabs TTS failed: HTTP ${resp.status}`);
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`ElevenLabs TTS failed: HTTP ${resp.status}`);
+    }
     const bytes = await readBoundedBytesStrict(resp, MAX_AUDIO_BYTES, 'ElevenLabs audio');
     return {
-      mimeType: resp.headers.get('content-type') ?? 'audio/mpeg',
+      mimeType: sanitizeTtsResponseMimeType(resp.headers.get('content-type'), 'audio/mpeg'),
       audioBase64: Buffer.from(bytes).toString('base64'),
     };
   } catch (err) {
-    throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [params.apiKey]));
+    throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [apiKey]));
   }
 }
 
@@ -99,10 +180,14 @@ export async function transcribeDeepgram(params: {
   readonly model?: string | undefined;
   readonly fetchImpl?: CloudVoiceFetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly text: string; readonly confidence?: number | undefined }> {
+  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Deepgram API key');
   const fetchImpl = params.fetchImpl ?? fetch;
   const model = encodeURIComponent(params.model ?? 'nova-2');
-  const audioBytes = Buffer.from(params.audioBase64.replace(/\s+/g, ''), 'base64');
+  const safeMimeType = sanitizeVoiceAudioMimeType(params.mimeType);
+  const cleanB64 = validateStrictBase64Audio(params.audioBase64, 'Deepgram STT');
+  const audioBytes = Buffer.from(cleanB64, 'base64');
   try {
     const resp = await cloudVoicePost(
       `https://api.deepgram.com/v1/listen?model=${model}&smart_format=true`,
@@ -110,25 +195,31 @@ export async function transcribeDeepgram(params: {
       params.dnsLookupFn,
       {
         headers: {
-          authorization: `Token ${params.apiKey}`,
-          'content-type': params.mimeType ?? 'audio/wav',
+          authorization: `Token ${apiKey}`,
+          'content-type': safeMimeType,
         },
         body: audioBytes,
-        signal: AbortSignal.timeout(30_000),
+        signal: buildVoiceSignal(params.signal),
       },
     );
-    if (!resp.ok) throw new Error(`Deepgram STT failed: HTTP ${resp.status}`);
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`Deepgram STT failed: HTTP ${resp.status}`);
+    }
     const bytes = await readBoundedBytesStrict(resp, MAX_JSON_BYTES, 'Deepgram response');
-    const json = JSON.parse(new TextDecoder().decode(bytes)) as {
-      results?: { channels?: Array<{ alternatives?: Array<{ transcript?: string; confidence?: number }> }> };
-    };
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+    const json = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as { results?: { channels?: Array<{ alternatives?: Array<{ transcript?: unknown; confidence?: unknown }> }> } })
+      : {};
     const alt = json.results?.channels?.[0]?.alternatives?.[0];
+    const transcript = typeof alt?.transcript === 'string' ? alt.transcript : '';
+    const confidence = typeof alt?.confidence === 'number' && Number.isFinite(alt.confidence) ? alt.confidence : undefined;
     return {
-      text: redactLocalText(alt?.transcript ?? '', [params.apiKey]),
-      ...(typeof alt?.confidence === 'number' ? { confidence: alt.confidence } : {}),
+      text: redactLocalText(transcript, [apiKey]),
+      ...(confidence !== undefined ? { confidence } : {}),
     };
   } catch (err) {
-    throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [params.apiKey]));
+    throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [apiKey]));
   }
 }
 
@@ -142,7 +233,10 @@ export async function synthesizeGoogleCloud(params: {
   readonly languageCode?: string | undefined;
   readonly fetchImpl?: CloudVoiceFetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly mimeType: string; readonly audioBase64: string }> {
+  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Google Cloud TTS API key');
+  const safeText = redactLocalText(params.text, [apiKey]);
   const fetchImpl = params.fetchImpl ?? fetch;
   try {
     const resp = await cloudVoicePost(
@@ -151,27 +245,36 @@ export async function synthesizeGoogleCloud(params: {
       params.dnsLookupFn,
       {
         headers: {
-          'x-goog-api-key': params.apiKey,
+          'x-goog-api-key': apiKey,
           'content-type': 'application/json',
         },
         body: JSON.stringify({
-          input: { text: params.text },
+          input: { text: safeText },
           voice: {
             languageCode: params.languageCode ?? 'en-US',
             ...(params.voiceName ? { name: params.voiceName } : {}),
           },
           audioConfig: { audioEncoding: 'MP3' },
         }),
-        signal: AbortSignal.timeout(30_000),
+        signal: buildVoiceSignal(params.signal),
       },
     );
-    if (!resp.ok) throw new Error(`Google Cloud TTS failed: HTTP ${resp.status}`);
-    const bytes = await readBoundedBytesStrict(resp, MAX_AUDIO_BYTES * 2, 'Google Cloud TTS response');
-    const json = JSON.parse(new TextDecoder().decode(bytes)) as { audioContent?: string };
-    if (!json.audioContent) throw new Error('Google Cloud TTS returned empty audioContent');
-    return { mimeType: 'audio/mpeg', audioBase64: json.audioContent };
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`Google Cloud TTS failed: HTTP ${resp.status}`);
+    }
+    const bytes = await readBoundedBytesStrict(resp, MAX_GOOGLE_TTS_JSON_BYTES, 'Google Cloud TTS response');
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+    const audioContent = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as { audioContent?: unknown }).audioContent
+      : undefined;
+    if (typeof audioContent !== 'string' || !audioContent) {
+      throw new Error('Google Cloud TTS returned empty or invalid audioContent');
+    }
+    const cleanB64 = validateStrictBase64Audio(audioContent, 'Google Cloud TTS', MAX_AUDIO_BYTES);
+    return { mimeType: 'audio/mpeg', audioBase64: cleanB64 };
   } catch (err) {
-    throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [params.apiKey]));
+    throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [apiKey]));
   }
 }
 
@@ -184,7 +287,10 @@ export async function transcribeGoogleCloud(params: {
   readonly languageCode?: string | undefined;
   readonly fetchImpl?: CloudVoiceFetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly text: string }> {
+  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Google Cloud STT API key');
+  const cleanB64 = validateStrictBase64Audio(params.audioBase64, 'Google Cloud STT');
   const fetchImpl = params.fetchImpl ?? fetch;
   try {
     const resp = await cloudVoicePost(
@@ -193,29 +299,39 @@ export async function transcribeGoogleCloud(params: {
       params.dnsLookupFn,
       {
         headers: {
-          'x-goog-api-key': params.apiKey,
+          'x-goog-api-key': apiKey,
           'content-type': 'application/json',
         },
         body: JSON.stringify({
           config: { languageCode: params.languageCode ?? 'en-US' },
-          audio: { content: params.audioBase64.replace(/\s+/g, '') },
+          audio: { content: cleanB64 },
         }),
-        signal: AbortSignal.timeout(30_000),
+        signal: buildVoiceSignal(params.signal),
       },
     );
-    if (!resp.ok) throw new Error(`Google Cloud STT failed: HTTP ${resp.status}`);
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`Google Cloud STT failed: HTTP ${resp.status}`);
+    }
     const bytes = await readBoundedBytesStrict(resp, MAX_JSON_BYTES, 'Google Cloud STT response');
-    const json = JSON.parse(new TextDecoder().decode(bytes)) as {
-      results?: Array<{ alternatives?: Array<{ transcript?: string }> }>;
-    };
-    const transcript = (json.results ?? [])
-      .map((r) => r.alternatives?.[0]?.transcript ?? '')
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+    const results = parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray((parsed as { results?: unknown }).results)
+      ? ((parsed as { results: unknown[] }).results)
+      : [];
+    const transcript = results
+      .map((r) => {
+        if (!r || typeof r !== 'object' || Array.isArray(r)) return '';
+        const alts = (r as { alternatives?: unknown }).alternatives;
+        if (!Array.isArray(alts) || !alts[0] || typeof alts[0] !== 'object') return '';
+        const t = (alts[0] as { transcript?: unknown }).transcript;
+        return typeof t === 'string' ? t : '';
+      })
       .filter(Boolean)
       .join(' ')
       .trim();
-    return { text: redactLocalText(transcript, [params.apiKey]) };
+    return { text: redactLocalText(transcript, [apiKey]) };
   } catch (err) {
-    throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [params.apiKey]));
+    throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [apiKey]));
   }
 }
 
@@ -233,14 +349,17 @@ export async function synthesizeAzureSpeech(params: {
   readonly voiceName?: string | undefined;
   readonly fetchImpl?: CloudVoiceFetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly mimeType: string; readonly audioBase64: string }> {
+  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Azure Speech API key');
+  const safeText = redactLocalText(params.text, [apiKey]);
   const fetchImpl = params.fetchImpl ?? fetch;
   const region = params.region.trim().toLowerCase();
   if (!/^[a-z0-9-]{2,32}$/.test(region)) throw new Error('Invalid Azure Speech region');
   const voice = params.voiceName?.trim() || 'en-US-JennyNeural';
   const langMatch = /^([a-z]{2,3}-[A-Za-z]{2,4})(?=-)/.exec(voice);
   const xmlLang = langMatch?.[1] ?? 'en-US';
-  const ssml = `<speak version='1.0' xml:lang='${escapeXmlForSsml(xmlLang)}'><voice name='${escapeXmlForSsml(voice)}'>${escapeXmlForSsml(params.text)}</voice></speak>`;
+  const ssml = `<speak version='1.0' xml:lang='${escapeXmlForSsml(xmlLang)}'><voice name='${escapeXmlForSsml(voice)}'>${escapeXmlForSsml(safeText)}</voice></speak>`;
   try {
     const resp = await cloudVoicePost(
       `https://${region}.tts.speech.microsoft.com/cognitiveservices/v1`,
@@ -248,19 +367,22 @@ export async function synthesizeAzureSpeech(params: {
       params.dnsLookupFn,
       {
         headers: {
-          'ocp-apim-subscription-key': params.apiKey,
+          'ocp-apim-subscription-key': apiKey,
           'content-type': 'application/ssml+xml',
           'x-microsoft-outputformat': 'audio-16khz-128kbitrate-mono-mp3',
         },
         body: ssml,
-        signal: AbortSignal.timeout(30_000),
+        signal: buildVoiceSignal(params.signal),
       },
     );
-    if (!resp.ok) throw new Error(`Azure Speech TTS failed: HTTP ${resp.status}`);
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`Azure Speech TTS failed: HTTP ${resp.status}`);
+    }
     const bytes = await readBoundedBytesStrict(resp, MAX_AUDIO_BYTES, 'Azure Speech audio');
     return { mimeType: 'audio/mpeg', audioBase64: Buffer.from(bytes).toString('base64') };
   } catch (err) {
-    throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [params.apiKey]));
+    throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [apiKey]));
   }
 }
 
@@ -275,12 +397,16 @@ export async function transcribeAzureSpeech(params: {
   readonly mimeType?: string | undefined;
   readonly fetchImpl?: CloudVoiceFetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly text: string }> {
+  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Azure Speech API key');
   const fetchImpl = params.fetchImpl ?? fetch;
   const region = params.region.trim().toLowerCase();
   if (!/^[a-z0-9-]{2,32}$/.test(region)) throw new Error('Invalid Azure Speech region');
   const lang = encodeURIComponent(params.language ?? 'en-US');
-  const audioBytes = Buffer.from(params.audioBase64.replace(/\s+/g, ''), 'base64');
+  const safeMimeType = sanitizeVoiceAudioMimeType(params.mimeType);
+  const cleanB64 = validateStrictBase64Audio(params.audioBase64, 'Azure Speech STT');
+  const audioBytes = Buffer.from(cleanB64, 'base64');
   try {
     const resp = await cloudVoicePost(
       `https://${region}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=${lang}`,
@@ -288,18 +414,25 @@ export async function transcribeAzureSpeech(params: {
       params.dnsLookupFn,
       {
         headers: {
-          'ocp-apim-subscription-key': params.apiKey,
-          'content-type': params.mimeType ?? 'audio/wav',
+          'ocp-apim-subscription-key': apiKey,
+          'content-type': safeMimeType,
         },
         body: audioBytes,
-        signal: AbortSignal.timeout(30_000),
+        signal: buildVoiceSignal(params.signal),
       },
     );
-    if (!resp.ok) throw new Error(`Azure Speech STT failed: HTTP ${resp.status}`);
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`Azure Speech STT failed: HTTP ${resp.status}`);
+    }
     const bytes = await readBoundedBytesStrict(resp, MAX_JSON_BYTES, 'Azure Speech STT response');
-    const json = JSON.parse(new TextDecoder().decode(bytes)) as { DisplayText?: string };
-    return { text: redactLocalText(json.DisplayText ?? '', [params.apiKey]) };
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+    const displayText = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      && typeof (parsed as { DisplayText?: unknown }).DisplayText === 'string'
+      ? (parsed as { DisplayText: string }).DisplayText
+      : '';
+    return { text: redactLocalText(displayText, [apiKey]) };
   } catch (err) {
-    throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [params.apiKey]));
+    throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [apiKey]));
   }
 }

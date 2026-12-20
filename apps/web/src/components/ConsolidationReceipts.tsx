@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 
 export interface ConsolidationProposal {
@@ -44,16 +45,46 @@ export function ConsolidationReceipts(props: {
   const [decidingId, setDecidingId] = useState<string | null>(null);
   const [confirmDeleteProp, setConfirmDeleteProp] = useState<ConsolidationProposal | null>(null);
   const genRef = useRef(0);
+  const mountedRef = useRef(true);
+  const activeClientRef = useRef<GoodVibesClient | null>(client);
+  activeClientRef.current = client;
+  const prevClientRef = useRef<GoodVibesClient | null>(client);
+  const hostGenRef = useRef(0);
+  const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
+    mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (prevClientRef.current !== client) {
+      prevClientRef.current = client;
+      hostGenRef.current += 1;
+      genRef.current += 1;
+      setReceipts([]);
+      setPendingProposals([]);
+      setRecordsById({});
+      setBusy(false);
+      setDecidingId(null);
+      setConfirmDeleteProp(null);
+    }
+  }, [client]);
 
   const loadReceipts = useCallback(async (): Promise<void> => {
-    if (!client) return;
+    const reqClient = client;
+    if (!reqClient || activeClientRef.current !== reqClient) return;
+    const reqHostGen = hostGenRef.current;
     const gen = ++genRef.current;
     try {
-      const res = await client.call<{
+      const res = await reqClient.call<{
         receipts: ConsolidationReceipt[];
         pendingProposals: ConsolidationProposal[];
       }>('memory.consolidation.receipts', { limit: 15 });
-      if (genRef.current !== gen) return;
+      if (genRef.current !== gen || !isCurrentHost(reqClient, reqHostGen)) return;
       const nextReceipts = res.receipts ?? [];
       const nextProposals = res.pendingProposals ?? [];
       setReceipts(nextReceipts);
@@ -68,13 +99,13 @@ export function ConsolidationReceipts(props: {
       if (ids.size > 0) {
         const fetched = await Promise.all(
           [...ids].slice(0, 24).map((id) =>
-            client
+            reqClient
               .call<{ record?: MemoryPreviewRecord | undefined }>('memory.get', { id })
               .then((r) => r.record ?? null)
               .catch(() => null),
           ),
         );
-        if (genRef.current !== gen) return;
+        if (genRef.current !== gen || !isCurrentHost(reqClient, reqHostGen)) return;
         const map: Record<string, MemoryPreviewRecord> = {};
         for (const rec of fetched) {
           if (rec) map[rec.id] = rec;
@@ -84,7 +115,9 @@ export function ConsolidationReceipts(props: {
         setRecordsById({});
       }
     } catch (err) {
-      if (genRef.current === gen) onNotify(errMsg(err), 'error');
+      if (genRef.current === gen && isCurrentHost(reqClient, reqHostGen) && !isStepUpCancelledError(err)) {
+        onNotify(errMsg(err), 'error');
+      }
     }
   }, [client, onNotify]);
 
@@ -96,37 +129,53 @@ export function ConsolidationReceipts(props: {
   }, [loadReceipts]);
 
   const runConsolidation = async (): Promise<void> => {
-    if (!client || busy) return;
+    const reqClient = client;
+    if (!reqClient || busy) return;
+    const reqHostGen = hostGenRef.current;
     setBusy(true);
     try {
-      const res = await client.call<{
+      const res = await reqClient.call<{
         receipt: ConsolidationReceipt;
         proposals: ConsolidationProposal[];
       }>('memory.consolidate', {});
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
       await loadReceipts();
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
       onNotify(
         `Scanned ${res.receipt.scanned} memories — ${res.proposals.length} proposal(s) created`,
         'success',
       );
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (isCurrentHost(reqClient, reqHostGen) && !isStepUpCancelledError(err)) {
+        onNotify(errMsg(err), 'error');
+      }
     } finally {
-      setBusy(false);
+      if (isCurrentHost(reqClient, reqHostGen)) {
+        setBusy(false);
+      }
     }
   };
 
   const decide = async (proposalId: string, action: 'merge' | 'delete' | 'keep'): Promise<void> => {
-    if (!client || decidingId !== null) return;
+    const reqClient = client;
+    if (!reqClient || decidingId !== null) return;
+    const reqHostGen = hostGenRef.current;
     setDecidingId(proposalId);
     try {
-      await client.call('memory.consolidation.decide', { proposalId, action });
+      await reqClient.call('memory.consolidation.decide', { proposalId, action });
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
       await loadReceipts();
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
       onChanged();
       onNotify(`Proposal marked: ${action}`, 'success');
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (isCurrentHost(reqClient, reqHostGen) && !isStepUpCancelledError(err)) {
+        onNotify(errMsg(err), 'error');
+      }
     } finally {
-      setDecidingId(null);
+      if (isCurrentHost(reqClient, reqHostGen)) {
+        setDecidingId(null);
+      }
     }
   };
 

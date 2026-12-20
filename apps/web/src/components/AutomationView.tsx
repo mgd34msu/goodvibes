@@ -17,6 +17,8 @@ import {
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { openExternalUrl } from '../lib/desktop-bridge.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { ConfirmDialog } from './Overlays.tsx';
 
 export type AutomationSubTab =
   | 'workflows'
@@ -109,70 +111,155 @@ export function AutomationView(props: {
   const [jiraIssues, setJiraIssues] = useState<Array<{ id: string; key: string; summary: string; status: string }>>([]);
   const [jiraProj, setJiraProj] = useState('');
   const [jiraSummary, setJiraSummary] = useState('');
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [confirmAction, setConfirmAction] = useState<{
+    readonly title: string;
+    readonly message: string;
+    readonly confirmLabel: string;
+    readonly danger?: boolean | undefined;
+    readonly run: () => Promise<void>;
+  } | null>(null);
   const loadGenRef = useRef(0);
+  const busyActionRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const activeClientRef = useRef<GoodVibesClient | null>(client);
+  activeClientRef.current = client;
+  const activeTabRef = useRef<AutomationSubTab>(tab);
+  activeTabRef.current = tab;
+  const prevClientRef = useRef<GoodVibesClient | null>(client);
+  const hostGenRef = useRef(0);
+  const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
+    mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+  const notifyRpcErr = (err: unknown): void => {
+    if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
+  };
 
-  const loadTab = async (): Promise<void> => {
-    if (!client) return;
-    const targetTab = tab;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      hostGenRef.current += 1;
+      loadGenRef.current += 1;
+      busyActionRef.current = null;
+    };
+  }, []);
+
+  const runGuardedMutation = async <T = unknown>(
+    fn: (reqClient: GoodVibesClient) => Promise<T>,
+    onSuccess?: (result: T) => void | Promise<void>,
+    lockKey?: string,
+  ): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient) return;
+    if (lockKey && busyActionRef.current !== null) return;
+    const reqHostGen = hostGenRef.current;
+    if (lockKey) {
+      busyActionRef.current = lockKey;
+      setBusyAction(lockKey);
+    }
+    try {
+      const res = await fn(reqClient);
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
+      if (onSuccess) await onSuccess(res);
+    } catch (err) {
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+    } finally {
+      if (lockKey && busyActionRef.current === lockKey) {
+        busyActionRef.current = null;
+        if (mountedRef.current) setBusyAction(null);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (prevClientRef.current !== client) {
+      prevClientRef.current = client;
+      hostGenRef.current += 1;
+      loadGenRef.current += 1;
+      busyActionRef.current = null;
+      setBusyAction(null);
+      setConfirmAction(null);
+      setDisabledMod(null);
+      setWorkflows([]);
+      setRuns([]);
+      setTriggers([]);
+      setWatchers([]);
+      setWatcherChanges([]);
+      setCiTargets([]);
+      setHooks([]);
+      setGlMrs([]);
+      setFjPrs([]);
+      setLinIssues([]);
+      setJiraIssues([]);
+    }
+  }, [client]);
+
+  const loadTab = async (expectedTab: AutomationSubTab = tab): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient || activeClientRef.current !== reqClient) return;
+    if (activeTabRef.current !== expectedTab) return;
+    const reqHostGen = hostGenRef.current;
+    const targetTab = expectedTab;
     const reqGen = ++loadGenRef.current;
     setDisabledMod(null);
     try {
       if (targetTab === 'workflows') {
         const [w, r] = await Promise.all([
-          client.call<{ workflows: typeof workflows }>('workflows.list', {}),
-          client.call<{ runs: typeof runs }>('workflows.runs', {}),
+          reqClient.call<{ workflows: typeof workflows }>('workflows.list', {}),
+          reqClient.call<{ runs: typeof runs }>('workflows.runs', {}),
         ]);
-        if (reqGen !== loadGenRef.current) return;
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setWorkflows(w.workflows ?? []);
         setRuns(r.runs ?? []);
       } else if (targetTab === 'triggers') {
-        const res = await client.call<{ triggers: typeof triggers }>('triggers.list', {});
-        if (reqGen !== loadGenRef.current) return;
+        const res = await reqClient.call<{ triggers: typeof triggers }>('triggers.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setTriggers(res.triggers ?? []);
       } else if (targetTab === 'watchers') {
-        const res = await client.call<{ watchers: typeof watchers }>('watchers.list', {});
-        if (reqGen !== loadGenRef.current) return;
+        const res = await reqClient.call<{ watchers: typeof watchers }>('watchers.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setWatchers(res.watchers ?? []);
       } else if (targetTab === 'ci') {
-        const res = await client.call<{ targets: typeof ciTargets }>('ci.watch.list', {});
-        if (reqGen !== loadGenRef.current) return;
+        const res = await reqClient.call<{ targets: typeof ciTargets }>('ci.watch.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setCiTargets(res.targets ?? []);
       } else if (targetTab === 'hooks') {
-        const res = await client.call<{ hooks: typeof hooks }>('hooks.list', {});
-        if (reqGen !== loadGenRef.current) return;
-        setHooks(res.hooks ?? []);
+        const res = await reqClient.call<{ rules?: typeof hooks; hooks?: typeof hooks }>('hooks.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+        setHooks(res.rules ?? res.hooks ?? []);
       } else if (targetTab === 'gitlab') {
         if (glPath.trim()) {
-          const res = await client.call<{ mergeRequests: typeof glMrs }>('gitlab.mrs.list', { projectPath: glPath.trim() });
-          if (reqGen !== loadGenRef.current) return;
+          const res = await reqClient.call<{ mergeRequests: typeof glMrs }>('gitlab.mrs.list', { projectPath: glPath.trim() });
+          if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
           setGlMrs(res.mergeRequests ?? []);
         } else {
           // Probe enabled status via modules.list
-          const mods = await client.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
-          if (reqGen !== loadGenRef.current) return;
+          const mods = await reqClient.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
+          if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
           if (!mods.modules.find((m) => m.id === 'forge-gitlab')?.enabled) setDisabledMod('forge-gitlab');
         }
       } else if (targetTab === 'forgejo') {
-        const mods = await client.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
-        if (reqGen !== loadGenRef.current) return;
+        const mods = await reqClient.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         if (!mods.modules.find((m) => m.id === 'forge-forgejo')?.enabled) setDisabledMod('forge-forgejo');
       } else if (targetTab === 'linear') {
-        const mods = await client.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
-        if (reqGen !== loadGenRef.current) return;
+        const mods = await reqClient.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         if (!mods.modules.find((m) => m.id === 'tracker-linear')?.enabled) setDisabledMod('tracker-linear');
       } else if (targetTab === 'jira') {
-        const mods = await client.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
-        if (reqGen !== loadGenRef.current) return;
+        const mods = await reqClient.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         if (!mods.modules.find((m) => m.id === 'tracker-jira')?.enabled) setDisabledMod('tracker-jira');
       }
     } catch (err) {
-      if (reqGen !== loadGenRef.current) return;
+      if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
       if (isRpcNotFound(err)) setDisabledMod(AUTO_MOD[targetTab]);
-      else onNotify(errMsg(err), 'error');
+      else notifyRpcErr(err);
     }
   };
 
   useEffect(() => {
+    setConfirmAction(null);
     if (state.connection === 'connected') void loadTab();
     return () => {
       loadGenRef.current += 1;
@@ -180,13 +267,16 @@ export function AutomationView(props: {
   }, [tab, state.connection, client]);
 
   const enableMod = async (modId: string): Promise<void> => {
-    if (!client) return;
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
     try {
-      await client.call('modules.setEnabled', { moduleId: modId, enabled: true });
+      await reqClient.call('modules.setEnabled', { moduleId: modId, enabled: true });
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
       onNotify(`Enabled ${modId}`, 'success');
       await loadTab();
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
     }
   };
 
@@ -232,19 +322,18 @@ export function AutomationView(props: {
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={!wfId.trim() || !wfName.trim() || !wfStepName.trim() || !wfStepPrompt.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('workflows.define', {
-                        id: wfId.trim(),
-                        name: wfName.trim(),
-                        steps: [{ id: 'step-1', name: wfStepName.trim(), prompt: wfStepPrompt.trim() }],
-                      });
+                  onClick={() => void runGuardedMutation(
+                    (c) => c.call('workflows.define', {
+                      id: wfId.trim(),
+                      name: wfName.trim(),
+                      steps: [{ id: 'step-1', name: wfStepName.trim(), prompt: wfStepPrompt.trim() }],
+                    }),
+                    async () => {
                       setWfId(''); setWfName(''); setWfStepName(''); setWfStepPrompt('');
                       await loadTab();
                       onNotify('Saved DAG workflow', 'success');
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
-                  }}
+                    },
+                  )}
                 >
                   <Plus size={13} /> Save Workflow
                 </button>
@@ -257,16 +346,17 @@ export function AutomationView(props: {
                     <button
                       type="button"
                       className="gv-btn gv-btn-accent"
-                      onClick={async () => {
-                        if (!client) return;
-                        try {
-                          await client.call('workflows.run', { workflowId: w.id });
+                      disabled={busyAction !== null}
+                      onClick={() => void runGuardedMutation(
+                        (c) => c.call('workflows.run', { workflowId: w.id }),
+                        async () => {
                           await loadTab();
                           onNotify(`Ran workflow ${w.name}`, 'success');
-                        } catch (err) { onNotify(errMsg(err), 'error'); }
-                      }}
+                        },
+                        `workflow:${w.id}`,
+                      )}
                     >
-                      <Play size={12} /> Run
+                      <Play size={12} /> {busyAction === `workflow:${w.id}` ? 'Running…' : 'Run'}
                     </button>
                   </div>
                 ))}
@@ -297,20 +387,19 @@ export function AutomationView(props: {
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={!trName.trim() || !trPrompt.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('triggers.create', {
-                        name: trName.trim(),
-                        eventType: trEvent,
-                        ...(trContains.trim() ? { contains: trContains.trim() } : {}),
-                        actionPrompt: trPrompt.trim(),
-                      });
+                  onClick={() => void runGuardedMutation(
+                    (c) => c.call('triggers.create', {
+                      name: trName.trim(),
+                      eventType: trEvent,
+                      ...(trContains.trim() ? { contains: trContains.trim() } : {}),
+                      actionPrompt: trPrompt.trim(),
+                    }),
+                    async () => {
                       setTrName(''); setTrContains(''); setTrPrompt('');
                       await loadTab();
                       onNotify('Created event trigger', 'success');
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
-                  }}
+                    },
+                  )}
                 >
                   Create Trigger
                 </button>
@@ -323,7 +412,18 @@ export function AutomationView(props: {
                       <strong>{t.name}</strong> · <code>{t.eventType}</code>
                       <div className="gv-muted" style={{ fontSize: 12 }}>{t.actionPrompt}</div>
                     </div>
-                    <button type="button" className="gv-icon-btn" onClick={() => void client?.call('triggers.delete', { id: t.id }).then(loadTab).catch((e) => onNotify(errMsg(e), 'error'))}>
+                    <button
+                      type="button"
+                      className="gv-icon-btn"
+                      aria-label={`Delete trigger ${t.name}`}
+                      onClick={() => setConfirmAction({
+                        title: 'Delete Event Trigger?',
+                        message: `Permanently delete event trigger "${t.name}" (${t.eventType})?`,
+                        confirmLabel: 'Delete Trigger',
+                        danger: true,
+                        run: () => runGuardedMutation((c) => c.call('triggers.delete', { id: t.id }), () => loadTab()),
+                      })}
+                    >
                       <Trash2 size={13} />
                     </button>
                   </div>
@@ -343,33 +443,31 @@ export function AutomationView(props: {
                     type="button"
                     className="gv-btn gv-btn-accent"
                     disabled={!watcherPath.trim()}
-                    onClick={async () => {
-                      if (!client) return;
-                      try {
-                        await client.call('watchers.register', {
-                          workspaceRoot: activeCwd || '.',
-                          path: watcherPath.trim(),
-                          ...(watcherLabel.trim() ? { label: watcherLabel.trim() } : {}),
-                        });
+                    onClick={() => void runGuardedMutation(
+                      (c) => c.call('watchers.register', {
+                        workspaceRoot: activeCwd || '.',
+                        path: watcherPath.trim(),
+                        ...(watcherLabel.trim() ? { label: watcherLabel.trim() } : {}),
+                      }),
+                      async () => {
                         setWatcherPath(''); setWatcherLabel('');
                         await loadTab();
                         onNotify('Registered file watcher', 'success');
-                      } catch (err) { onNotify(errMsg(err), 'error'); }
-                    }}
+                      },
+                    )}
                   >
                     Watch Path
                   </button>
                   <button
                     type="button"
                     className="gv-btn"
-                    onClick={async () => {
-                      if (!client) return;
-                      try {
-                        const res = await client.call<{ changes: Array<{ path: string }> }>('watchers.poll', {});
+                    onClick={() => void runGuardedMutation(
+                      (c) => c.call<{ changes: Array<{ path: string }> }>('watchers.poll', {}),
+                      (res) => {
                         setWatcherChanges((res.changes ?? []).map((c) => c.path));
                         onNotify(`Polled watchers: ${(res.changes ?? []).length} change(s)`, 'info');
-                      } catch (err) { onNotify(errMsg(err), 'error'); }
-                    }}
+                      },
+                    )}
                   >
                     <RefreshCw size={12} /> Poll Now
                   </button>
@@ -380,7 +478,18 @@ export function AutomationView(props: {
                 {watchers.map((w) => (
                   <div key={w.id} className="gv-row-between">
                     <span><code>{w.path}</code> {w.label ? `(${w.label})` : ''}</span>
-                    <button type="button" className="gv-icon-btn" onClick={() => void client?.call('watchers.remove', { id: w.id }).then(loadTab).catch((e) => onNotify(errMsg(e), 'error'))}>
+                    <button
+                      type="button"
+                      className="gv-icon-btn"
+                      aria-label={`Remove watcher ${w.path}`}
+                      onClick={() => setConfirmAction({
+                        title: 'Remove File Watcher?',
+                        message: `Stop watching "${w.path}"${w.label ? ` (${w.label})` : ''}?`,
+                        confirmLabel: 'Remove Watcher',
+                        danger: true,
+                        run: () => runGuardedMutation((c) => c.call('watchers.remove', { id: w.id }), () => loadTab()),
+                      })}
+                    >
                       <Trash2 size={13} />
                     </button>
                   </div>
@@ -403,15 +512,14 @@ export function AutomationView(props: {
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={!ciOwner.trim() || !ciRepo.trim() || !ciRef.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('ci.watch.add', { owner: ciOwner.trim(), repo: ciRepo.trim(), ref: ciRef.trim() });
+                  onClick={() => void runGuardedMutation(
+                    (c) => c.call('ci.watch.add', { owner: ciOwner.trim(), repo: ciRepo.trim(), ref: ciRef.trim() }),
+                    async () => {
                       setCiOwner(''); setCiRepo('');
                       await loadTab();
                       onNotify('Added CI watch target', 'success');
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
-                  }}
+                    },
+                  )}
                 >
                   Add CI Watch
                 </button>
@@ -422,10 +530,21 @@ export function AutomationView(props: {
                   <div key={t.id} className="gv-row-between">
                     <span><strong>{t.owner}/{t.repo}</strong> @ <code>{t.ref}</code></span>
                     <div className="gv-row">
-                      <button type="button" className="gv-btn" onClick={() => void client?.call('ci.watch.check', { id: t.id }).then(() => { onNotify('Checked CI status', 'info'); return loadTab(); }).catch((e) => onNotify(errMsg(e), 'error'))}>
+                      <button type="button" className="gv-btn" onClick={() => void runGuardedMutation((c) => c.call('ci.watch.check', { id: t.id }), async () => { onNotify('Checked CI status', 'info'); await loadTab(); })}>
                         Check
                       </button>
-                      <button type="button" className="gv-icon-btn" onClick={() => void client?.call('ci.watch.remove', { id: t.id }).then(loadTab).catch((e) => onNotify(errMsg(e), 'error'))}>
+                      <button
+                        type="button"
+                        className="gv-icon-btn"
+                        aria-label={`Remove CI watch ${t.owner}/${t.repo}`}
+                        onClick={() => setConfirmAction({
+                          title: 'Remove CI Watch Target?',
+                          message: `Stop watching GitHub CI checks for ${t.owner}/${t.repo} @ ${t.ref}?`,
+                          confirmLabel: 'Remove Watch',
+                          danger: true,
+                          run: () => runGuardedMutation((c) => c.call('ci.watch.remove', { id: t.id }), () => loadTab()),
+                        })}
+                      >
                         <Trash2 size={13} />
                       </button>
                     </div>
@@ -459,21 +578,20 @@ export function AutomationView(props: {
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={!hkName.trim() || !hkPattern.trim() || !hkMsg.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('hooks.register', {
-                        name: hkName.trim(),
-                        stage: hkStage,
-                        toolPattern: hkPattern.trim(),
-                        action: hkAction,
-                        message: hkMsg.trim(),
-                      });
+                  onClick={() => void runGuardedMutation(
+                    (c) => c.call('hooks.register', {
+                      name: hkName.trim(),
+                      stage: hkStage,
+                      toolPattern: hkPattern.trim(),
+                      action: hkAction,
+                      message: hkMsg.trim(),
+                    }),
+                    async () => {
                       setHkName(''); setHkMsg('');
                       await loadTab();
                       onNotify('Registered lifecycle hook', 'success');
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
-                  }}
+                    },
+                  )}
                 >
                   Register Hook
                 </button>
@@ -486,7 +604,20 @@ export function AutomationView(props: {
                       <strong>{h.name}</strong> · <code>{h.stage}</code> · <code>{h.toolPattern}</code> → <span className="gv-pill">{h.action}</span>
                       <div className="gv-muted" style={{ fontSize: 12 }}>{h.message}</div>
                     </div>
-                    <button type="button" className="gv-icon-btn" onClick={() => void client?.call('hooks.remove', { id: h.id }).then(loadTab).catch((e) => onNotify(errMsg(e), 'error'))}>
+                    <button
+                      type="button"
+                      className="gv-icon-btn"
+                      aria-label={`Remove hook ${h.name}`}
+                      onClick={() => setConfirmAction({
+                        title: h.action === 'deny' ? 'Remove Security Deny Hook?' : 'Remove Lifecycle Hook?',
+                        message: h.action === 'deny'
+                          ? `Permanently remove active "${h.stage}" DENY security hook "${h.name}" matching "${h.toolPattern}"? Tools previously blocked by this rule will no longer be denied.`
+                          : `Permanently remove "${h.stage}" lifecycle hook "${h.name}" (${h.action} on "${h.toolPattern}")?`,
+                        confirmLabel: 'Remove Hook',
+                        danger: true,
+                        run: () => runGuardedMutation((c) => c.call('hooks.remove', { id: h.id }), () => loadTab()),
+                      })}
+                    >
                       <Trash2 size={13} />
                     </button>
                   </div>
@@ -511,23 +642,23 @@ export function AutomationView(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!glPath.trim() || !glTitle.trim() || !glSource.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('gitlab.mrs.create', {
-                        projectPath: glPath.trim(),
-                        sourceBranch: glSource.trim(),
-                        targetBranch: glTarget.trim() || 'main',
-                        title: glTitle.trim(),
-                      });
+                  disabled={busyAction !== null || !glPath.trim() || !glTitle.trim() || !glSource.trim()}
+                  onClick={() => void runGuardedMutation(
+                    (c) => c.call('gitlab.mrs.create', {
+                      projectPath: glPath.trim(),
+                      sourceBranch: glSource.trim(),
+                      targetBranch: glTarget.trim() || 'main',
+                      title: glTitle.trim(),
+                    }),
+                    async () => {
                       setGlTitle(''); setGlSource('');
                       await loadTab();
                       onNotify('Created GitLab MR', 'success');
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
-                  }}
+                    },
+                    'gitlab.mrs.create',
+                  )}
                 >
-                  Create MR
+                  {busyAction === 'gitlab.mrs.create' ? 'Creating…' : 'Create MR'}
                 </button>
               </div>
               <div className="gv-card">
@@ -555,11 +686,19 @@ export function AutomationView(props: {
                   className="gv-btn gv-btn-accent"
                   disabled={!fjOwner.trim() || !fjRepo.trim()}
                   onClick={async () => {
-                    if (!client) return;
+                    const reqClient = client;
+                    if (!reqClient || activeTabRef.current !== 'forgejo') return;
+                    const reqHostGen = hostGenRef.current;
+                    const reqGen = ++loadGenRef.current;
                     try {
-                      const res = await client.call<{ pullRequests: typeof fjPrs }>('forgejo.prs.list', { owner: fjOwner.trim(), repo: fjRepo.trim() });
-                      setFjPrs(res.pullRequests ?? []);
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
+                      const res = await reqClient.call<{ pullRequests?: typeof fjPrs }>('forgejo.prs.list', { owner: fjOwner.trim(), repo: fjRepo.trim() });
+                      if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'forgejo') return;
+                      setFjPrs(Array.isArray(res?.pullRequests) ? res.pullRequests : []);
+                    } catch (err) {
+                      if (reqGen === loadGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeTabRef.current === 'forgejo') {
+                        notifyRpcErr(err);
+                      }
+                    }
                   }}
                 >
                   Load PRs
@@ -584,11 +723,19 @@ export function AutomationView(props: {
                     type="button"
                     className="gv-btn"
                     onClick={async () => {
-                      if (!client) return;
+                      const reqClient = client;
+                      if (!reqClient || activeTabRef.current !== 'linear') return;
+                      const reqHostGen = hostGenRef.current;
+                      const reqGen = ++loadGenRef.current;
                       try {
-                        const res = await client.call<{ issues: typeof linIssues }>('linear.issues.list', linTeamKey.trim() ? { teamKey: linTeamKey.trim() } : {});
-                        setLinIssues(res.issues ?? []);
-                      } catch (err) { onNotify(errMsg(err), 'error'); }
+                        const res = await reqClient.call<{ issues?: typeof linIssues }>('linear.issues.list', linTeamKey.trim() ? { teamKey: linTeamKey.trim() } : {});
+                        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'linear') return;
+                        setLinIssues(Array.isArray(res?.issues) ? res.issues : []);
+                      } catch (err) {
+                        if (reqGen === loadGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeTabRef.current === 'linear') {
+                          notifyRpcErr(err);
+                        }
+                      }
                     }}
                   >
                     Load Issues
@@ -599,17 +746,17 @@ export function AutomationView(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!linTeamId.trim() || !linTitle.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('linear.issues.create', { teamId: linTeamId.trim(), title: linTitle.trim() });
+                  disabled={busyAction !== null || !linTeamId.trim() || !linTitle.trim()}
+                  onClick={() => void runGuardedMutation(
+                    (c) => c.call('linear.issues.create', { teamId: linTeamId.trim(), title: linTitle.trim() }),
+                    () => {
                       setLinTitle('');
                       onNotify('Created Linear issue', 'success');
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
-                  }}
+                    },
+                    'linear.issues.create',
+                  )}
                 >
-                  Create Issue
+                  {busyAction === 'linear.issues.create' ? 'Creating…' : 'Create Issue'}
                 </button>
               </div>
               <div className="gv-card">
@@ -634,11 +781,19 @@ export function AutomationView(props: {
                     type="button"
                     className="gv-btn"
                     onClick={async () => {
-                      if (!client) return;
+                      const reqClient = client;
+                      if (!reqClient || activeTabRef.current !== 'jira') return;
+                      const reqHostGen = hostGenRef.current;
+                      const reqGen = ++loadGenRef.current;
                       try {
-                        const res = await client.call<{ issues: typeof jiraIssues }>('jira.issues.search', { jql: jiraJql.trim() });
-                        setJiraIssues(res.issues ?? []);
-                      } catch (err) { onNotify(errMsg(err), 'error'); }
+                        const res = await reqClient.call<{ issues?: typeof jiraIssues }>('jira.issues.search', { jql: jiraJql.trim() });
+                        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'jira') return;
+                        setJiraIssues(Array.isArray(res?.issues) ? res.issues : []);
+                      } catch (err) {
+                        if (reqGen === loadGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeTabRef.current === 'jira') {
+                          notifyRpcErr(err);
+                        }
+                      }
                     }}
                   >
                     Search
@@ -649,17 +804,17 @@ export function AutomationView(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!jiraProj.trim() || !jiraSummary.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('jira.issues.create', { projectKey: jiraProj.trim(), summary: jiraSummary.trim() });
+                  disabled={busyAction !== null || !jiraProj.trim() || !jiraSummary.trim()}
+                  onClick={() => void runGuardedMutation(
+                    (c) => c.call('jira.issues.create', { projectKey: jiraProj.trim(), summary: jiraSummary.trim() }),
+                    () => {
                       setJiraSummary('');
                       onNotify('Created Jira issue', 'success');
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
-                  }}
+                    },
+                    'jira.issues.create',
+                  )}
                 >
-                  Create Issue
+                  {busyAction === 'jira.issues.create' ? 'Creating…' : 'Create Issue'}
                 </button>
               </div>
               <div className="gv-card">
@@ -675,6 +830,19 @@ export function AutomationView(props: {
           )}
         </>
       )}
+      <ConfirmDialog
+        open={confirmAction !== null}
+        title={confirmAction?.title ?? ''}
+        message={confirmAction?.message ?? ''}
+        confirmLabel={confirmAction?.confirmLabel ?? 'Confirm'}
+        danger={confirmAction?.danger}
+        onCancel={() => setConfirmAction(null)}
+        onConfirm={() => {
+          const pending = confirmAction;
+          setConfirmAction(null);
+          if (pending) void pending.run();
+        }}
+      />
     </div>
   );
 }

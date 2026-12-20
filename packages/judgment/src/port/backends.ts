@@ -17,23 +17,25 @@ export function judgmentAdapter(endpoint: JudgmentEndpoint): JudgmentAdapterKind
 }
 
 /**
- * How each adapter's wire carries a request's shared context. None of them has
- * a field for it, so each sends it once at the head of the state: the System
- * One body (TypeSafe's hosted Jev and every loopback model on the same wire:
- * Kev, DiffusionGemma Jev) is `SystemOneRequest` in `./wire-types.ts`, whose
- * only fields are state, questions and model; the Cloudflare run endpoint
- * (clef, clef-flash) and Laya take that same body.
+ * How each adapter's wire carries a request's shared context. System One,
+ * Cloudflare Workers AI, and Laya carry it once at the head of `state`;
+ * chat-completions backends (`openai-logprobs`) place question instructions in
+ * `role: 'system'` and treat `state` as untrusted `role: 'user'` data, so
+ * trusted shared rules ride in each governed question's instructions instead.
  */
 const SHARED_CONTEXT_FORMS: Readonly<Record<JudgmentAdapterKind, SharedContextForm>> = {
   'system-one': 'state-head',
   'cloudflare-workers-ai': 'state-head',
   laya: 'state-head',
-  'openai-logprobs': 'state-head',
+  'openai-logprobs': 'question-instructions',
 };
 
 export function sharedContextForm(endpoint: JudgmentEndpoint): SharedContextForm {
   return SHARED_CONTEXT_FORMS[judgmentAdapter(endpoint)];
 }
+
+/** Maximum number of questions accepted in a single Cloudflare Workers AI Clef request. */
+export const CLOUDFLARE_MAX_QUESTIONS = 64;
 
 /**
  * Whether a request body of `bytes` with `questions` questions fits the
@@ -57,7 +59,7 @@ export function validateBackendInput(endpoint: JudgmentEndpoint, model: string, 
     if (!['clef', 'clef-flash'].includes(model) || !new URL(endpoint.baseURL).pathname.replace(/\/+$/, '').endsWith(`/${model}`)) {
       throw new JudgmentError('invalid-request', 'the Cloudflare decision model must match its configured run endpoint', { reason: 'target-configuration' });
     }
-    if (questions.length > 64 || questions.some(name => !/^[A-Za-z0-9_.-]{1,100}$/.test(name))) {
+    if (questions.length > CLOUDFLARE_MAX_QUESTIONS || questions.some(name => !/^[A-Za-z0-9_.-]{1,100}$/.test(name))) {
       throw new JudgmentError('invalid-request', 'the questions exceed Cloudflare decision model capabilities', { reason: 'target-capability' });
     }
     // Cloudflare truncates overlong state instead of rejecting it. Bound the

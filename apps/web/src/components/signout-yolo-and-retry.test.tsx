@@ -623,6 +623,116 @@ describe('#4: First-turn retry invokes session.rewind({ sessionId, clearAll: tru
       { op: 'turn.send', payload: { sessionId: 's_multi', content: 'Second turn' } },
     ]);
   });
+
+  test('post-rewind retry completes turn.send on session switch (host unchanged) and never deletes user prompt', async () => {
+    const calls: string[] = [];
+    let sameSession = true;
+    const sameHost = true;
+    const client = {
+      call: async <TResult = unknown>(method: string): Promise<TResult> => {
+        calls.push(method);
+        if (method === 'session.rewind') {
+          // User switches to another session while session.rewind is in flight
+          sameSession = false;
+        }
+        return {} as TResult;
+      },
+      loadSessionDetail: async () => {
+        calls.push('loadSessionDetail');
+        return {} as never;
+      },
+    };
+    const messages: readonly MessageRecord[] = [
+      mkMsg({ id: 'u1', sessionId: 's_a', role: 'user', content: 'Do not lose me' }),
+      mkMsg({ id: 'a1', sessionId: 's_a', role: 'assistant', content: 'Error: 500', deliveryState: 'failed' }),
+    ];
+
+    const retried = await retryFailedTurn({
+      client,
+      sessionId: 's_a',
+      messages,
+      shouldContinue: () => sameSession,
+      shouldContinueAfterRewind: () => sameHost,
+    });
+    expect(retried).toBe(true);
+    expect(calls).toEqual(['session.rewind', 'loadSessionDetail', 'turn.send']);
+  });
+});
+
+describe('#6 (Cycle 8): Approval card ordering and single hotkey target labeling', () => {
+  test('ChatView renders active-session approval first and shows (y)/(a)/(w)/(n) hints ONLY on the single hotkey-bound card', () => {
+    installMockWindow();
+    const sA = mkSession('s_active', 'Active Session');
+    const sB = mkSession('s_other', 'Background Session');
+    const state: ClientRuntimeState = {
+      ...createInitialClientState(),
+      connection: 'connected',
+      sessions: [sA, sB],
+      approvals: [
+        {
+          id: 'appr_bg',
+          sessionId: 's_other',
+          turnId: 't_1',
+          callId: 'c_1',
+          status: 'pending',
+          toolName: 'read_file',
+          riskClass: 'read',
+          summary: 'Background benign read',
+          createdAt: 100,
+        },
+        {
+          id: 'appr_active_1',
+          sessionId: 's_active',
+          turnId: 't_2',
+          callId: 'c_2',
+          status: 'pending',
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: 'Active high-risk shell command',
+          createdAt: 200,
+        },
+        {
+          id: 'appr_active_2',
+          sessionId: 's_active',
+          turnId: 't_3',
+          callId: 'c_3',
+          status: 'pending',
+          toolName: 'write_file',
+          riskClass: 'write',
+          summary: 'Second active approval',
+          createdAt: 300,
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(
+      <ChatView
+        client={null}
+        state={state}
+        activeSession={sA}
+        activeCwd="."
+        reasoningEffort="medium"
+        onChangeReasoningEffort={noop}
+        onSlashCommand={async () => false}
+        onNotify={noop}
+        onSelectSession={noop}
+        onEnsureSession={async () => 's_active'}
+        onOpenSettings={noop}
+        onOpenInspectorTab={noop}
+      />,
+    );
+
+    // Active-session approvals appear BEFORE background-session approvals
+    expect(html.indexOf('Active high-risk shell command')).toBeLessThan(html.indexOf('Background benign read'));
+    // Exactly ONE card carries the (y)/(a)/(w)/(n) hotkey hints
+    expect(html.match(/Approve Once \(y\)/g)?.length).toBe(1);
+    expect(html.match(/Approve Session \(a\)/g)?.length).toBe(1);
+    expect(html.match(/Approve Workspace \(w\)/g)?.length).toBe(1);
+    expect(html.match(/Deny \(n\)/g)?.length).toBe(1);
+    // The other two cards render plain labels without misleading hotkey hints
+    expect(html.match(/>Approve Once</g)?.length).toBe(2);
+    expect(html.match(/>Deny</g)?.length).toBe(2);
+  });
 });
 
 describe('#5: 44px mobile touch-target selectors & monotonic deep-link nonce for #/phone and #/work', () => {

@@ -1,7 +1,16 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
-import { assertSafeServiceBaseUrl, readBoundedJsonStrict } from '@goodvibes/sandbox';
+import {
+  assertSafeServiceBaseUrl,
+  isCloudMetadataHost,
+  isRestrictedHost,
+  pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict,
+  resolveSafeServiceDestination,
+  type DnsLookupFn,
+  type ResolvedDestination,
+} from '@goodvibes/sandbox';
 
 export interface JiraIssueRecord {
   readonly id: string;
@@ -16,42 +25,133 @@ const PROJECT_KEY_RE = /^[A-Z][A-Z0-9_]{0,19}$/;
 const ISSUE_KEY_RE = /^[A-Z][A-Z0-9_]{0,19}-\d+$/;
 const TRANSITION_ID_RE = /^[0-9]{1,10}$/;
 const MAX_JIRA_RESPONSE_BYTES = 2 * 1024 * 1024;
+const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+
+function assertResolvedCredential(raw: string | undefined, envKey: string): string {
+  if (raw !== undefined && /[\r\n\0]/.test(raw)) {
+    throw new Error(`${envKey} contains invalid control characters`);
+  }
+  const val = raw?.trim();
+  if (!val) throw new Error(`${envKey} is not configured`);
+  if (UNRESOLVED_TOKEN_REF_RE.test(val)) {
+    throw new Error(`${envKey} contains an unresolved secret reference`);
+  }
+  return val;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
 
 function validateJiraBaseUrl(raw: string): string {
-  return assertSafeServiceBaseUrl(raw, 'Jira base URL');
+  if (/[\r\n\0]/.test(raw)) {
+    throw new Error('JIRA_BASE_URL contains invalid control characters');
+  }
+  if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
+    throw new Error('JIRA_BASE_URL contains an unresolved secret reference');
+  }
+  const safe = assertSafeServiceBaseUrl(raw, 'Jira base URL');
+  const parsed = new URL(safe);
+  if (parsed.protocol === 'http:') {
+    const host = parsed.hostname;
+    const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
+    if (isIpLiteral && (!isRestrictedHost(host) || isCloudMetadataHost(host))) {
+      throw new Error(`Refusing to send Jira credentials over cleartext http:// to public host "${host}"; use https://`);
+    }
+  }
+  return safe;
+}
+
+export interface JiraTrackerServiceOptions {
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
 }
 
 export class JiraTrackerService {
   constructor(
     private readonly fetchImpl: JiraFetchLike = fetch,
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
+    private readonly options?: JiraTrackerServiceOptions,
   ) {}
 
+  private async resolveDestination(rawBase: string): Promise<ResolvedDestination> {
+    const safeBase = validateJiraBaseUrl(rawBase);
+    if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
+      return resolveSafeServiceDestination(safeBase, 'Jira base URL', {
+        ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
+      });
+    }
+    return { url: new URL(safeBase), addresses: [] };
+  }
+
   private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown }): Promise<T> {
-    const rawBase = this.env['JIRA_BASE_URL']?.trim();
-    const token = this.env['JIRA_API_TOKEN']?.trim();
+    const rawBaseEnv = this.env['JIRA_BASE_URL'];
+    if (rawBaseEnv !== undefined && /[\r\n\0]/.test(rawBaseEnv)) {
+      throw new Error('JIRA_BASE_URL contains invalid control characters');
+    }
+    const rawBase = rawBaseEnv?.trim();
     if (!rawBase) throw new Error('JIRA_BASE_URL is not configured');
-    if (!token) throw new Error('JIRA_API_TOKEN is not configured');
-    const baseUrl = validateJiraBaseUrl(rawBase);
-    const email = this.env['JIRA_EMAIL']?.trim();
+    const token = assertResolvedCredential(this.env['JIRA_API_TOKEN'], 'JIRA_API_TOKEN');
+    const rawEmailEnv = this.env['JIRA_EMAIL'];
+    if (rawEmailEnv !== undefined && /[\r\n\0]/.test(rawEmailEnv)) {
+      throw new Error('JIRA_EMAIL contains invalid control characters');
+    }
+    const rawEmail = rawEmailEnv?.trim();
+    const email = rawEmail ? assertResolvedCredential(rawEmail, 'JIRA_EMAIL') : undefined;
+    if (email && email.includes(':')) {
+      throw new Error('JIRA_EMAIL must not contain ":" (invalid for HTTP Basic Auth)');
+    }
     const basicEncoded = email ? Buffer.from(`${email}:${token}`).toString('base64') : undefined;
     const authHeader = basicEncoded ? `Basic ${basicEncoded}` : `Bearer ${token}`;
     const secrets = basicEncoded ? [token, basicEncoded] : [token];
 
     try {
-      const resp = await this.fetchImpl(`${baseUrl}${path}`, {
-        method: init?.method ?? 'GET',
-        redirect: 'error',
-        headers: {
-          authorization: authHeader,
-          'content-type': 'application/json',
-          accept: 'application/json',
-        },
-        signal: AbortSignal.timeout(15_000),
-        ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
-      });
-      if (!resp.ok) throw new Error(`Jira API failed: HTTP ${resp.status}`);
-      if (resp.status === 204) return {} as T;
+      const dest = await this.resolveDestination(rawBase);
+      if (dest.url.protocol === 'http:') {
+        const isPrivateTarget = dest.addresses.length > 0
+          ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
+          : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
+        if (!isPrivateTarget) {
+          throw new Error(
+            `Refusing to send Jira credentials over cleartext http:// to public host "${dest.url.hostname}"; use https://`,
+          );
+        }
+      }
+      const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
+      const targetUrl = new URL(`${baseUrl}${path}`);
+      const headers: Record<string, string> = {
+        authorization: authHeader,
+        'content-type': 'application/json',
+        accept: 'application/json',
+      };
+      const bodyStr = init?.body !== undefined ? JSON.stringify(init.body) : undefined;
+      const signal = AbortSignal.timeout(15_000);
+      const resp = this.fetchImpl === fetch && dest.addresses.length > 0
+        ? await pinnedHttpRequestAnyAddress(targetUrl, dest.addresses, {
+            method: init?.method ?? 'GET',
+            headers,
+            signal,
+            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
+          })
+        : await this.fetchImpl(targetUrl.toString(), {
+            method: init?.method ?? 'GET',
+            redirect: 'error',
+            headers,
+            signal,
+            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
+          });
+      if (resp.status >= 300 && resp.status < 400) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`Jira API redirect rejected: HTTP ${resp.status}`);
+      }
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`Jira API failed: HTTP ${resp.status}`);
+      }
+      if (resp.status === 204) {
+        await resp.body?.cancel().catch(() => {});
+        return {} as T;
+      }
       const json = await readBoundedJsonStrict(resp, MAX_JIRA_RESPONSE_BYTES, 'Jira response');
       return redactValue(json, 'local', { secretValues: secrets }) as T;
     } catch (err) {
@@ -61,13 +161,14 @@ export class JiraTrackerService {
 
   async searchIssues(input: { readonly jql: string; readonly maxResults?: number | undefined }): Promise<JiraIssueRecord[]> {
     const maxResults = Math.max(1, Math.min(100, Math.floor(Number.isFinite(input.maxResults) ? input.maxResults! : 25)));
-    const data = await this.request<{ issues?: Array<Record<string, unknown>> }>('/rest/api/3/search/jql', {
+    const data = await this.request<unknown>('/rest/api/3/search/jql', {
       method: 'POST',
       body: { jql: input.jql.trim(), maxResults, fields: ['summary', 'status'] },
     });
-    return (data.issues ?? []).map((issue) => {
-      const fields = (issue['fields'] ?? {}) as Record<string, unknown>;
-      const status = (fields['status'] ?? {}) as Record<string, unknown>;
+    const issues = isRecord(data) && Array.isArray(data['issues']) ? data['issues'].filter(isRecord) : [];
+    return issues.map((issue) => {
+      const fields = isRecord(issue['fields']) ? issue['fields'] : {};
+      const status = isRecord(fields['status']) ? fields['status'] : {};
       return {
         id: String(issue['id'] ?? ''),
         key: String(issue['key'] ?? ''),
@@ -99,10 +200,11 @@ export class JiraTrackerService {
         content: [{ type: 'paragraph', content: [{ type: 'text', text: input.description }] }],
       };
     }
-    const created = await this.request<Record<string, unknown>>('/rest/api/3/issue', {
+    const rawCreated = await this.request<unknown>('/rest/api/3/issue', {
       method: 'POST',
       body: { fields },
     });
+    const created = isRecord(rawCreated) ? rawCreated : {};
     return {
       id: String(created['id'] ?? ''),
       key: String(created['key'] ?? ''),
@@ -124,7 +226,22 @@ export class JiraTrackerService {
   }
 }
 
-export function createJiraTrackerModule(service = new JiraTrackerService()): GoodVibesModule {
+export interface JiraTrackerModuleOptions {
+  readonly exposure?: {
+    record(sessionId: string, surface: string, origin: string): void;
+    isExposed?(sessionId: string): boolean;
+    hasAnyExposed?(): boolean;
+  } | undefined;
+  readonly taintLedger?: { recordRead(sessionId: string, surface: string, origin: string, text: string): unknown } | undefined;
+  readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+  readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
+  readonly hasAnyExposedSession?: (() => boolean) | undefined;
+}
+
+export function createJiraTrackerModule(
+  service = new JiraTrackerService(),
+  options?: JiraTrackerModuleOptions,
+): GoodVibesModule {
   return defineModule({
     manifest: {
       id: 'tracker-jira',
@@ -135,42 +252,116 @@ export function createJiraTrackerModule(service = new JiraTrackerService()): Goo
       capabilities: ['jira.issues.search', 'jira.issues.create', 'jira.issues.transition'],
     },
     setup(ctx) {
+      const assertOwnerSession = (method: string, sessionId?: string): void => {
+        const normalized = sessionId?.trim() ?? '';
+        if (options?.isNonOwnerSession?.(normalized)) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session "${normalized || '(unattributed)'}" cannot access owner Jira credentials.`,
+          );
+        }
+      };
+      const assertNotExposed = (method: string, sessionId?: string): void => {
+        const normalized = sessionId?.trim() ?? '';
+        const checkSessionExposed =
+          options?.isSessionExposed
+          ?? (options?.exposure?.isExposed ? (sid: string) => options.exposure!.isExposed!(sid) : undefined);
+        const checkAnyExposed =
+          options?.hasAnyExposedSession
+          ?? (options?.exposure?.hasAnyExposed ? () => options.exposure!.hasAnyExposed!() : undefined);
+        if (normalized) {
+          if (checkSessionExposed?.(normalized)) {
+            throw new Error(
+              `Refused ${method}: session "${normalized}" has been exposed to untrusted external content; refusing external Jira mutation.`,
+            );
+          }
+        } else if (checkAnyExposed?.()) {
+          throw new Error(
+            `Refused ${method}: unattributed call while another session is exposed to untrusted external content; supply a clean sessionId.`,
+          );
+        }
+      };
+      const recordRead = (sessionId: string | undefined, origin: string, text: string): void => {
+        const sid = sessionId?.trim();
+        if (!sid || !text) return;
+        options?.exposure?.record(sid, 'jira', origin);
+        options?.taintLedger?.recordRead(sid, 'jira', origin, text.slice(0, 32_768));
+      };
       ctx.registerRpc({
         method: 'jira.issues.search',
-        riskClass: 'read',
+        riskClass: 'network',
         description: 'Search Jira issues with JQL',
-        inputSchema: z.object({ jql: z.string().trim().min(1), maxResults: z.number().int().min(1).max(100).optional() }),
-        handler: async (p) => ({ issues: await service.searchIssues(p) }),
+        inputSchema: z.object({
+          jql: z.string().trim().min(1).max(4_096),
+          maxResults: z.number().int().min(1).max(100).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async (p) => {
+          assertOwnerSession('jira.issues.search', p.sessionId);
+          const issues = await service.searchIssues(p);
+          if (issues.length > 0) {
+            const summary = issues
+              .map((iss) => `${iss.key} [${iss.status}] ${iss.summary}`)
+              .join('\n');
+            recordRead(p.sessionId, `jira:${p.jql.trim().slice(0, 80)}`, summary);
+          }
+          return { issues };
+        },
       });
       ctx.registerRpc({
         method: 'jira.issues.create',
         riskClass: 'network',
         description: 'Create a Jira issue',
         inputSchema: z.object({
-          projectKey: z.string().trim().min(1),
-          summary: z.string().trim().min(1),
-          description: z.string().optional(),
-          issueType: z.string().optional(),
+          projectKey: z.string().trim().min(1).max(20),
+          summary: z.string().trim().min(1).max(512),
+          description: z.string().max(65_536).optional(),
+          issueType: z.string().max(100).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => service.createIssue(p),
+        handler: async (p) => {
+          assertOwnerSession('jira.issues.create', p.sessionId);
+          assertNotExposed('jira.issues.create', p.sessionId);
+          return service.createIssue(p);
+        },
       });
       ctx.registerRpc({
         method: 'jira.issues.transition',
         riskClass: 'network',
         description: 'Transition a Jira issue to a new workflow state',
-        inputSchema: z.object({ issueKey: z.string().trim().min(1), transitionId: z.string().trim().min(1) }),
-        handler: async (p) => service.transitionIssue(p),
+        inputSchema: z.object({
+          issueKey: z.string().trim().min(1).max(32),
+          transitionId: z.string().trim().min(1).max(10),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async (p) => {
+          assertOwnerSession('jira.issues.transition', p.sessionId);
+          assertNotExposed('jira.issues.transition', p.sessionId);
+          return service.transitionIssue(p);
+        },
       });
       ctx.registerTool?.({
         name: 'jira_issues',
         description: 'Search Jira issues using a JQL query.',
-        riskClass: 'read',
-        inputSchema: z.object({ jql: z.string().min(1), maxResults: z.number().int().min(1).max(50).optional() }),
+        riskClass: 'network',
+        inputSchema: z.object({ jql: z.string().min(1).max(4_096), maxResults: z.number().int().min(1).max(50).optional() }),
         activityLabel: () => 'Searching Jira issues',
-        execute: async (i) => {
+        execute: async (i, toolCtx) => {
+          const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
+          if (options?.isNonOwnerSession?.(toolSessionId)) {
+            return {
+              output: 'Refused jira_issues: non-owner / peer-exposed session cannot access owner Jira credentials.',
+              isError: true,
+            };
+          }
           const p = i as { jql: string; maxResults?: number };
           const issues = await service.searchIssues({ jql: p.jql, maxResults: p.maxResults ?? 20 });
-          return { output: issues.map((x) => `- ${x.key} [${x.status}]: ${x.summary}`).join('\n') || '(no issues)', detail: `${issues.length} issues` };
+          const output = issues.map((x) => `- ${x.key} [${x.status}]: ${x.summary}`).join('\n') || '(no issues)';
+          if (toolSessionId) {
+            const origin = `jira:${p.jql.trim().slice(0, 80)}`;
+            options?.exposure?.record(toolSessionId, 'jira', origin);
+            options?.taintLedger?.recordRead(toolSessionId, 'jira', origin, output);
+          }
+          return { output, detail: `${issues.length} issues` };
         },
       });
     },

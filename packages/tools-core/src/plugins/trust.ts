@@ -1,15 +1,19 @@
 import { createHash, randomUUID, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
 import {
+  closeSync,
+  constants as fsConstants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
+import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 
 /**
  * Deny-by-default plugin capability model, content-bound trust store (`plugin-trust.json`),
@@ -26,7 +30,7 @@ export const LIMITED_ONLY_CAPABILITIES = [
   'register.gateway',
   'register.channel',
 ] as const;
-export const HIGH_RISK_CAPABILITIES = ['filesystem.write', 'network.outbound', 'shell.exec'] as const;
+export const HIGH_RISK_CAPABILITIES = ['filesystem.write', 'network.outbound', 'shell.exec', 'events:read'] as const;
 
 export const ALL_CAPABILITIES = [
   ...SAFE_CAPABILITIES,
@@ -44,23 +48,37 @@ const HIGH_RISK_CAP_SET = new Set<string>(HIGH_RISK_CAPABILITIES);
 
 export const PLUGIN_NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
 export const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const MAX_MANIFEST_BYTES = 1024 * 1024;
 
-const DIGESTED_EXTENSIONS = new Set([
-  '.js',
-  '.jsx',
-  '.mjs',
-  '.cjs',
-  '.ts',
-  '.tsx',
-  '.mts',
-  '.cts',
-  '.wasm',
-  '.node',
-  '.json',
-  '.toml',
-  '.yaml',
-  '.yml',
-]);
+function readRegularFileNoFollow(filePath: string, maxBytes?: number): Buffer {
+  const lst = lstatSync(filePath);
+  if (lst.isSymbolicLink()) {
+    throw new Error(`Refused symbolic link: "${filePath}"`);
+  }
+  if (!lst.isFile()) {
+    throw new Error(`Refused non-regular file: "${filePath}"`);
+  }
+  if (maxBytes !== undefined && lst.size > maxBytes) {
+    throw new Error(`File exceeded ${maxBytes} byte limit: "${filePath}"`);
+  }
+  const flags =
+    fsConstants.O_RDONLY
+    | (fsConstants.O_NOFOLLOW ?? 0)
+    | (fsConstants.O_NONBLOCK ?? 0);
+  const fd = openSync(filePath, flags);
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) {
+      throw new Error(`Refused non-regular file: "${filePath}"`);
+    }
+    if (maxBytes !== undefined && fst.size > maxBytes) {
+      throw new Error(`File exceeded ${maxBytes} byte limit: "${filePath}"`);
+    }
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
 
 export interface PluginManifest {
   readonly name: string;
@@ -147,6 +165,11 @@ export function validatePluginManifest(
     return { ok: false, errors: ['Plugin manifest must be a JSON object.'] };
   }
   const rec = raw as Record<string, unknown>;
+  for (const key of Object.keys(rec)) {
+    if (FORBIDDEN_PROTO_KEYS.has(key)) {
+      errors.push(`Manifest contains forbidden prototype key "${key}".`);
+    }
+  }
   const name = typeof rec['name'] === 'string' ? rec['name'].trim() : '';
   if (!PLUGIN_NAME_RE.test(name)) {
     errors.push('Manifest "name" must match /^[a-z0-9][a-z0-9-]*$/.');
@@ -252,9 +275,10 @@ export interface PluginDirectorySnapshot {
 }
 
 /**
- * Single-pass tree walk computing SHA-256 digests of all executable/config files inside `pluginDir`
- * (excluding `manifest.json` and `.bundle-grant.json`). Fails closed on any symlink (dangling,
- * escaping, or cyclic) to eliminate symlink substitution attacks.
+ * Single-pass tree walk computing SHA-256 digests of ALL regular files inside `pluginDir`
+ * (excluding `.bundle-grant.json`, keeping `manifest.json` in `aggregateDigest` and out of
+ * `codeDigests`). Fails closed on any symlink (dangling, escaping, or cyclic) to eliminate
+ * symlink substitution attacks.
  */
 export function computePluginDirectorySnapshot(pluginDir: string, mainFile = 'index.js'): PluginDirectorySnapshot {
   const rootReal = realpathSync(resolve(pluginDir));
@@ -290,16 +314,12 @@ export function computePluginDirectorySnapshot(pluginDir: string, mainFile = 'in
       }
       const relPosix = relative(rootReal, absPath).split(sep).join('/');
       if (relPosix === '.bundle-grant.json') continue;
-      const ext = extname(relPosix).toLowerCase();
-      const shouldHashCode = relPosix !== 'manifest.json' && (DIGESTED_EXTENSIONS.has(ext) || relPosix === normalizedMain);
-      const shouldHashTrust = relPosix === 'manifest.json' || shouldHashCode;
-      if (shouldHashTrust) {
-        const bytes = readFileSync(absPath);
-        const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
-        allTrustFiles[relPosix] = digest;
-        if (shouldHashCode) {
-          files[relPosix] = digest;
-        }
+      const shouldHashCode = relPosix !== 'manifest.json';
+      const bytes = readRegularFileNoFollow(absPath);
+      const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+      allTrustFiles[relPosix] = digest;
+      if (shouldHashCode) {
+        files[relPosix] = digest;
       }
     }
   };
@@ -323,10 +343,17 @@ export function computePluginDirectorySnapshot(pluginDir: string, mainFile = 'in
 function canonicalizeObject(value: unknown): unknown {
   if (value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map(canonicalizeObject);
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   for (const key of Object.keys(value as Record<string, unknown>).sort()) {
     const v = (value as Record<string, unknown>)[key];
-    if (v !== undefined) out[key] = canonicalizeObject(v);
+    if (v !== undefined) {
+      Object.defineProperty(out, key, {
+        value: canonicalizeObject(v),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
   }
   return out;
 }
@@ -352,7 +379,7 @@ export function signPluginManifest(
   privateKeyPem: string,
 ): { readonly manifest: PluginManifest; readonly aggregateDigest: string } {
   const manifestPath = join(pluginDir, 'manifest.json');
-  const raw = JSON.parse(readFileSync(manifestPath, 'utf8')) as unknown;
+  const raw = JSON.parse(readRegularFileNoFollow(manifestPath, MAX_MANIFEST_BYTES).toString('utf8')) as unknown;
   const parsed = validatePluginManifest(raw);
   if (!parsed.ok) {
     throw new Error(`Invalid plugin manifest: ${parsed.errors.join('; ')}`);
@@ -391,12 +418,32 @@ export function validatePluginSignature(
   opts?: { readonly requireCodeDigests?: boolean | undefined },
 ): PluginSignatureVerificationResult {
   const manifestPath = join(pluginDir, 'manifest.json');
-  if (!existsSync(manifestPath)) {
-    return { valid: false, reason: 'Missing manifest.json', codeVerified: false };
+  let manifestLst: ReturnType<typeof lstatSync>;
+  try {
+    manifestLst = lstatSync(manifestPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return { valid: false, reason: 'Missing manifest.json', codeVerified: false };
+    }
+    return {
+      valid: false,
+      reason: `Unable to stat manifest.json: ${err instanceof Error ? err.message : String(err)}`,
+      codeVerified: false,
+    };
+  }
+  if (manifestLst.isSymbolicLink()) {
+    return { valid: false, reason: 'Refused symlinked manifest.json', codeVerified: false };
+  }
+  if (!manifestLst.isFile()) {
+    return { valid: false, reason: 'Refused non-regular manifest.json', codeVerified: false };
+  }
+  if (manifestLst.size > MAX_MANIFEST_BYTES) {
+    return { valid: false, reason: `manifest.json exceeded ${MAX_MANIFEST_BYTES} byte limit`, codeVerified: false };
   }
   let raw: unknown;
   try {
-    raw = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    raw = JSON.parse(readRegularFileNoFollow(manifestPath, MAX_MANIFEST_BYTES).toString('utf8'));
   } catch {
     return { valid: false, reason: 'Unparseable manifest.json', codeVerified: false };
   }
@@ -470,8 +517,68 @@ export function validatePluginSignature(
   };
 }
 
+export const KNOWN_BUNDLE_TRUST_KINDS = ['plugin', 'skill', 'hook-pack', 'policy-pack'] as const;
+const KNOWN_BUNDLE_TRUST_KIND_SET = new Set<string>(KNOWN_BUNDLE_TRUST_KINDS);
+
+export function trustRecordKey(pluginName: string, kind?: string): string {
+  const trimmedKind = kind?.trim();
+  if (!trimmedKind) return pluginName;
+  if (pluginName.startsWith(`${trimmedKind}:`)) return pluginName;
+  return `${trimmedKind}:${pluginName}`;
+}
+
+function splitQualifiedTrustName(pluginName: string): { readonly kind?: string | undefined; readonly id: string } {
+  const colonIdx = pluginName.indexOf(':');
+  if (colonIdx > 0) {
+    const prefix = pluginName.slice(0, colonIdx);
+    const rest = pluginName.slice(colonIdx + 1);
+    if (KNOWN_BUNDLE_TRUST_KIND_SET.has(prefix) && rest.length > 0) {
+      return { kind: prefix, id: rest };
+    }
+  }
+  return { id: pluginName };
+}
+
+function inferBundleKindFromDir(pluginDir: string | undefined, bareId: string): string | undefined {
+  if (!pluginDir) return undefined;
+  for (const filename of ['goodvibes-bundle.json', 'manifest.json'] as const) {
+    try {
+      const manifestPath = join(pluginDir, filename);
+      if (existsSync(manifestPath)) {
+        const parsed = JSON.parse(readRegularFileNoFollow(manifestPath, MAX_MANIFEST_BYTES).toString('utf8')) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const rec = parsed as Record<string, unknown>;
+          const kind = typeof rec['kind'] === 'string' ? rec['kind'].trim() : '';
+          const id = typeof rec['id'] === 'string' ? rec['id'].trim() : '';
+          if (KNOWN_BUNDLE_TRUST_KIND_SET.has(kind) && (!id || id === bareId)) {
+            return kind;
+          }
+        }
+      }
+    } catch {
+      // ignore missing or unreadable manifest file
+    }
+  }
+  const base = pluginDir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? '';
+  for (const kind of KNOWN_BUNDLE_TRUST_KINDS) {
+    if (base === `${kind}-${bareId}`) {
+      return kind;
+    }
+  }
+  return undefined;
+}
+
+function legacyRecordBelongsToOtherKind(record: PluginTrustRecord, expectedKind: string, bareId: string): boolean {
+  if (record.kind && record.kind !== expectedKind) return true;
+  if (!record.boundDir) return false;
+  const inferred = inferBundleKindFromDir(record.boundDir, bareId);
+  if (inferred && inferred !== expectedKind) return true;
+  return false;
+}
+
 export interface PluginTrustRecord {
   readonly pluginName: string;
+  readonly kind?: string | undefined;
   readonly tier: PluginTrustTier;
   readonly updatedAt: string;
   readonly grantedBy: 'operator' | 'signed-manifest';
@@ -533,6 +640,7 @@ export class PluginTrustStore {
     pluginName: string,
     tier: PluginTrustTier,
     opts?: {
+      readonly kind?: string | undefined;
       readonly pluginDir?: string | undefined;
       readonly mainFile?: string | undefined;
       readonly grantedBy?: 'operator' | 'signed-manifest' | undefined;
@@ -543,6 +651,11 @@ export class PluginTrustStore {
     if (!pluginName || FORBIDDEN_PROTO_KEYS.has(pluginName)) {
       throw new Error(`Invalid plugin name: "${pluginName}"`);
     }
+    const split = splitQualifiedTrustName(pluginName);
+    let effectiveKind =
+      opts?.kind?.trim()
+      || split.kind
+      || inferBundleKindFromDir(opts?.pluginDir, split.id);
     let boundDir: string | undefined;
     let contentDigest: string | undefined;
     if (opts?.pluginDir) {
@@ -550,8 +663,30 @@ export class PluginTrustStore {
       boundDir = snap.rootRealpath;
       contentDigest = snap.aggregateDigest;
     }
+    const data = this.load();
+    if (!effectiveKind) {
+      // If caller passed a bare ID without kind and a matching qualified record already exists,
+      // update that qualified entry rather than writing a shadowed bare duplicate.
+      const existingQualified = KNOWN_BUNDLE_TRUST_KINDS
+        .map((k) => ({ kind: k, key: trustRecordKey(split.id, k) }))
+        .filter((entry) => Object.hasOwn(data.plugins, entry.key));
+      if (boundDir && existingQualified.length > 0) {
+        const dirMatches = existingQualified.filter((entry) => data.plugins[entry.key]!.boundDir === boundDir);
+        if (dirMatches.length === 1) {
+          effectiveKind = dirMatches[0]!.kind;
+        }
+      }
+      if (!effectiveKind && existingQualified.length === 1 && !Object.hasOwn(data.plugins, split.id)) {
+        effectiveKind = existingQualified[0]!.kind;
+      }
+    }
+    const storageKey = trustRecordKey(split.id, effectiveKind);
+    if (!storageKey || FORBIDDEN_PROTO_KEYS.has(storageKey)) {
+      throw new Error(`Invalid plugin name: "${pluginName}"`);
+    }
     const record: PluginTrustRecord = {
-      pluginName,
+      pluginName: storageKey,
+      ...(effectiveKind ? { kind: effectiveKind } : {}),
       tier,
       updatedAt: new Date().toISOString(),
       grantedBy: opts?.grantedBy ?? 'operator',
@@ -560,16 +695,85 @@ export class PluginTrustStore {
       ...(boundDir !== undefined ? { boundDir } : {}),
       ...(contentDigest !== undefined ? { contentDigest } : {}),
     };
-    const data = this.load();
-    data.plugins[pluginName] = record;
+    data.plugins[storageKey] = record;
+    // Migrate/remove any legacy bare key belonging to this same kind so stale higher-tier
+    // bare entries can never linger and resurrect on future revocation.
+    if (effectiveKind && storageKey !== split.id && Object.hasOwn(data.plugins, split.id)) {
+      const legacy = data.plugins[split.id]!;
+      if (!legacyRecordBelongsToOtherKind(legacy, effectiveKind, split.id)) {
+        delete data.plugins[split.id];
+      }
+    }
     this.save(data);
     return record;
   }
 
-  revoke(pluginName: string): boolean {
+  getTrust(pluginName: string, kind?: string): PluginTrustRecord | undefined {
     const data = this.load();
-    if (!Object.hasOwn(data.plugins, pluginName)) return false;
-    delete data.plugins[pluginName];
+    const split = splitQualifiedTrustName(pluginName);
+    const effectiveKind = kind?.trim() || split.kind;
+    if (effectiveKind) {
+      const qualified = trustRecordKey(split.id, effectiveKind);
+      if (Object.hasOwn(data.plugins, qualified)) {
+        return data.plugins[qualified];
+      }
+      if (Object.hasOwn(data.plugins, split.id)) {
+        const legacy = data.plugins[split.id]!;
+        if (!legacyRecordBelongsToOtherKind(legacy, effectiveKind, split.id)) {
+          return legacy;
+        }
+      }
+      return undefined;
+    }
+    const candidates = KNOWN_BUNDLE_TRUST_KINDS
+      .map((k) => ({ kind: k, key: trustRecordKey(pluginName, k) }))
+      .filter((entry) => Object.hasOwn(data.plugins, entry.key));
+    if (Object.hasOwn(data.plugins, pluginName)) {
+      const bare = data.plugins[pluginName]!;
+      if (candidates.length === 1 && !legacyRecordBelongsToOtherKind(bare, candidates[0]!.kind, pluginName)) {
+        return data.plugins[candidates[0]!.key];
+      }
+      return bare;
+    }
+    return candidates.length === 1 ? data.plugins[candidates[0]!.key] : undefined;
+  }
+
+  revoke(pluginName: string, kind?: string): boolean {
+    const data = this.load();
+    const split = splitQualifiedTrustName(pluginName);
+    const effectiveKind = kind?.trim() || split.kind;
+    if (effectiveKind) {
+      const qualified = trustRecordKey(split.id, effectiveKind);
+      let removed = false;
+      if (Object.hasOwn(data.plugins, qualified)) {
+        delete data.plugins[qualified];
+        removed = true;
+      }
+      // Also remove any legacy bare key that `getTrust`/`tierFor` would fall back to for this kind,
+      // preventing revoked plugins from staying trusted or resurrecting at a prior higher tier.
+      if (Object.hasOwn(data.plugins, split.id)) {
+        const legacy = data.plugins[split.id]!;
+        if (!legacyRecordBelongsToOtherKind(legacy, effectiveKind, split.id)) {
+          delete data.plugins[split.id];
+          removed = true;
+        }
+      }
+      if (removed) this.save(data);
+      return removed;
+    }
+    let removed = false;
+    if (Object.hasOwn(data.plugins, pluginName)) {
+      delete data.plugins[pluginName];
+      removed = true;
+    }
+    for (const k of KNOWN_BUNDLE_TRUST_KINDS) {
+      const qualified = trustRecordKey(pluginName, k);
+      if (Object.hasOwn(data.plugins, qualified)) {
+        delete data.plugins[qualified];
+        removed = true;
+      }
+    }
+    if (!removed) return false;
     this.save(data);
     return true;
   }
@@ -578,9 +782,54 @@ export class PluginTrustStore {
     return Object.values(this.load().plugins);
   }
 
-  tierFor(pluginName: string, pluginDir?: string, mainFile?: string): ResolvedPluginTrust {
+  tierFor(pluginName: string, pluginDir?: string, mainFile?: string, kind?: string): ResolvedPluginTrust {
     const data = this.load();
-    const record = Object.hasOwn(data.plugins, pluginName) ? data.plugins[pluginName] : undefined;
+    const split = splitQualifiedTrustName(pluginName);
+    const effectiveKind =
+      kind?.trim()
+      || split.kind
+      || inferBundleKindFromDir(pluginDir, split.id);
+    let record: PluginTrustRecord | undefined;
+    if (effectiveKind) {
+      const qualified = trustRecordKey(split.id, effectiveKind);
+      if (Object.hasOwn(data.plugins, qualified)) {
+        record = data.plugins[qualified];
+      } else if (Object.hasOwn(data.plugins, split.id)) {
+        const legacy = data.plugins[split.id]!;
+        if (!legacyRecordBelongsToOtherKind(legacy, effectiveKind, split.id)) {
+          record = legacy;
+        }
+      }
+    } else {
+      // Check qualified entries first so a pre-existing legacy bare entry cannot shadow
+      // a newer qualified record (e.g., after a tier downgrade).
+      const kindMatches = KNOWN_BUNDLE_TRUST_KINDS
+        .map((k) => ({ kind: k, key: trustRecordKey(pluginName, k) }))
+        .filter((entry) => Object.hasOwn(data.plugins, entry.key))
+        .map((entry) => ({ kind: entry.kind, record: data.plugins[entry.key]! }));
+      let dirReal: string | undefined;
+      if (pluginDir && kindMatches.length > 0) {
+        try {
+          dirReal = realpathSync(pluginDir);
+        } catch {
+          dirReal = undefined;
+        }
+        const matchedByDir = dirReal ? kindMatches.find((m) => m.record.boundDir === dirReal) : undefined;
+        if (matchedByDir) {
+          record = matchedByDir.record;
+        }
+      }
+      if (!record && Object.hasOwn(data.plugins, pluginName)) {
+        const bare = data.plugins[pluginName]!;
+        if (kindMatches.length === 1 && !legacyRecordBelongsToOtherKind(bare, kindMatches[0]!.kind, pluginName)) {
+          record = kindMatches[0]!.record;
+        } else {
+          record = bare;
+        }
+      } else if (!record && kindMatches.length === 1) {
+        record = kindMatches[0]!.record;
+      }
+    }
     if (!record) return { effectiveTier: 'untrusted' };
     if (record.tier === 'untrusted') return { effectiveTier: 'untrusted', record };
 

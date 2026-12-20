@@ -21,6 +21,7 @@ export function formatConsolidationReceipt(receipt: MemoryConsolidationReceipt):
 export interface MemoryUsageTrackerOptions {
   readonly store: MemoryStore;
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly timeoutMs?: number | undefined;
 }
 
@@ -106,16 +107,24 @@ export class MemoryUsageTracker {
     if (port) {
       const controller = new AbortController();
       this.inflightControllers.add(controller);
-      const timeoutMs = this.options.timeoutMs ?? 8_000;
+      const rawTimeoutMs = this.options.timeoutMs;
+      const timeoutMs = typeof rawTimeoutMs === 'number' && Number.isFinite(rawTimeoutMs)
+        ? Math.max(500, Math.min(60_000, Math.floor(rawTimeoutMs)))
+        : 8_000;
       const timer = setTimeout(() => controller.abort(new Error('Memory usage check timed out')), timeoutMs);
       (timer as unknown as { unref?: () => void }).unref?.();
       try {
+        const explicitSecrets = this.options.getExtraSecrets?.();
+        const storeSecrets = this.options.store.getExtraSecretsValues();
+        const extraSecrets = explicitSecrets && storeSecrets
+          ? [...explicitSecrets, ...storeSecrets]
+          : (explicitSecrets ?? storeSecrets);
         const ranked = await memoryUsageBattery.rerank(
           port,
-          redactLocalText(responseTrimmed).slice(0, 3000),
+          redactLocalText(responseTrimmed, extraSecrets).slice(0, 3000),
           records.map((r) => ({
             id: r.id,
-            content: `${redactLocalText(r.title)}: ${redactLocalText(r.content).slice(0, 400)}`,
+            content: `${redactLocalText(r.title, extraSecrets)}: ${redactLocalText(r.content, extraSecrets).slice(0, 400)}`,
           })),
           { site: 'mod-memory.usage-tracker', signal: controller.signal },
         );
@@ -140,18 +149,19 @@ export class MemoryUsageTracker {
         this.inflightControllers.delete(controller);
       }
     } else {
-      // Deterministic lexical fallback when no System One port is configured
-      const lowerResp = responseTrimmed.toLowerCase();
+      // Deterministic lexical fallback when no System One port is configured (bounded to prevent CPU spikes)
+      const lowerResp = responseTrimmed.slice(0, 16_384).toLowerCase();
       for (const rec of records) {
         if (lowerResp.includes(rec.id.toLowerCase())) {
           referencedIds.add(rec.id);
           continue;
         }
-        const tokens = `${rec.title} ${rec.content}`
+        const boundedSource = `${rec.title.slice(0, 256)} ${rec.content.slice(0, 2_000)}`;
+        const tokens = boundedSource
           .toLowerCase()
           .split(/[^a-z0-9_-]+/)
           .filter((t) => t.length >= 4);
-        const uniqueTokens = [...new Set(tokens)];
+        const uniqueTokens = [...new Set(tokens)].slice(0, 64);
         if (uniqueTokens.length === 0) continue;
         let hits = 0;
         for (const tok of uniqueTokens) {
@@ -186,6 +196,10 @@ export interface MemoryConsolidationSchedulerOptions {
 const CURSOR_META_KEY = 'consolidation_cursor_ms';
 const DEFAULT_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const DEFAULT_MIN_IDLE_MS = 2 * 60 * 1000; // 2 minutes
+const MAX_POLL_INTERVAL_MS = 86_400_000; // 24 hours (safely below 2^31 - 1 timer limit)
+const MAX_SCHEDULER_INTERVAL_MS = 30 * 86_400_000;
+const BASE_FAILURE_BACKOFF_MS = 30_000;
+const MAX_FAILURE_BACKOFF_MS = 3_600_000; // 1 hour
 
 /**
  * Idle-gated periodic consolidation scheduler with persisted cursor and busy-fallback (`4 * intervalMs`).
@@ -199,11 +213,14 @@ export class MemoryConsolidationScheduler {
   private runGeneration = 0;
   private activeAbortController: AbortController | null = null;
   private lastReceipt: MemoryConsolidationReceipt | null = null;
+  private consecutiveFailures = 0;
+  private nextAllowedAttemptAtMs = 0;
 
   constructor(private readonly options: MemoryConsolidationSchedulerOptions) {}
 
   private now(): number {
-    return this.options.now ? this.options.now() : Date.now();
+    const raw = this.options.now ? this.options.now() : Date.now();
+    return Number.isFinite(raw) ? raw : Date.now();
   }
 
   getLastRunAt(): number {
@@ -219,7 +236,10 @@ export class MemoryConsolidationScheduler {
   start(pollIntervalMs = 60_000): void {
     this.stopped = false;
     if (this.timer) return;
-    const interval = Math.max(1_000, pollIntervalMs);
+    const finitePoll = typeof pollIntervalMs === 'number' && Number.isFinite(pollIntervalMs)
+      ? pollIntervalMs
+      : 60_000;
+    const interval = Math.max(1_000, Math.min(MAX_POLL_INTERVAL_MS, Math.floor(finitePoll)));
     this.timer = setInterval(() => {
       void this.tick().catch(() => {});
     }, interval);
@@ -229,6 +249,8 @@ export class MemoryConsolidationScheduler {
   stop(): void {
     this.stopped = true;
     this.runGeneration += 1;
+    this.consecutiveFailures = 0;
+    this.nextAllowedAttemptAtMs = 0;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -242,20 +264,38 @@ export class MemoryConsolidationScheduler {
   async tick(): Promise<MemoryConsolidationReceipt | null> {
     if (this.stopped || this.inFlight) return null;
     const now = this.now();
-    if (this.startedAtMs === null) this.startedAtMs = now;
-    const intervalMs = this.options.intervalMs ?? DEFAULT_INTERVAL_MS;
-    const minIdleMs = this.options.minIdleMs ?? DEFAULT_MIN_IDLE_MS;
-    const lastRunAt = this.getLastRunAt();
-    const elapsed = lastRunAt > 0 ? now - lastRunAt : now - this.startedAtMs;
+    // Guard against backward clock jumps wedging startedAtMs, idleSinceMs, cursor, or failure backoff
+    if (this.startedAtMs === null || this.startedAtMs > now) this.startedAtMs = now;
+    if (this.nextAllowedAttemptAtMs > now + MAX_FAILURE_BACKOFF_MS) {
+      this.nextAllowedAttemptAtMs = now;
+    }
+    if (now < this.nextAllowedAttemptAtMs) return null;
+
+    const rawIntervalMs = this.options.intervalMs;
+    const intervalMs = typeof rawIntervalMs === 'number' && Number.isFinite(rawIntervalMs) && rawIntervalMs > 0
+      ? Math.max(1_000, Math.min(MAX_SCHEDULER_INTERVAL_MS, Math.floor(rawIntervalMs)))
+      : DEFAULT_INTERVAL_MS;
+    const rawMinIdleMs = this.options.minIdleMs;
+    const minIdleMs = typeof rawMinIdleMs === 'number' && Number.isFinite(rawMinIdleMs) && rawMinIdleMs >= 0
+      ? Math.min(MAX_POLL_INTERVAL_MS, Math.floor(rawMinIdleMs))
+      : DEFAULT_MIN_IDLE_MS;
+
+    let lastRunAt = this.getLastRunAt();
+    if (lastRunAt > now) {
+      // Clamp future cursor caused by a backward clock step so consolidation never permanently wedges
+      lastRunAt = now;
+      this.options.store.setMeta(CURSOR_META_KEY, String(now));
+    }
+    const elapsed = lastRunAt > 0 ? Math.max(0, now - lastRunAt) : Math.max(0, now - this.startedAtMs);
 
     const idle = this.options.isIdle ? this.options.isIdle() : true;
     if (idle) {
-      if (this.idleSinceMs === null) this.idleSinceMs = now;
+      if (this.idleSinceMs === null || this.idleSinceMs > now) this.idleSinceMs = now;
     } else {
       this.idleSinceMs = null;
     }
 
-    const idleFor = this.idleSinceMs !== null ? now - this.idleSinceMs : 0;
+    const idleFor = this.idleSinceMs !== null ? Math.max(0, now - this.idleSinceMs) : 0;
     const dueIdle = (lastRunAt === 0 || elapsed >= intervalMs) && idle && idleFor >= minIdleMs;
     const dueBusyFallback = elapsed >= intervalMs * 4;
 
@@ -274,6 +314,8 @@ export class MemoryConsolidationScheduler {
       if (this.stopped || this.runGeneration !== gen) {
         return null;
       }
+      this.consecutiveFailures = 0;
+      this.nextAllowedAttemptAtMs = 0;
       this.options.store.setMeta(CURSOR_META_KEY, String(now));
       this.lastReceipt = result.receipt;
       const formatted = formatConsolidationReceipt(result.receipt);
@@ -285,6 +327,10 @@ export class MemoryConsolidationScheduler {
       if (this.stopped || this.runGeneration !== gen) {
         return null;
       }
+      this.consecutiveFailures += 1;
+      const baseBackoff = Math.min(BASE_FAILURE_BACKOFF_MS, intervalMs);
+      const backoffMs = Math.min(MAX_FAILURE_BACKOFF_MS, baseBackoff * (2 ** Math.min(this.consecutiveFailures - 1, 10)));
+      this.nextAllowedAttemptAtMs = now + backoffMs;
       throw err;
     } finally {
       if (this.activeAbortController === controller) {

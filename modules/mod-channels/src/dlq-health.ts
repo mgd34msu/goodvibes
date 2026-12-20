@@ -19,6 +19,9 @@ export interface ChannelDeadLetterRecord {
   readonly updatedAt: number;
 }
 
+const MAX_DLQ_ROWS = 1_000;
+const MAX_DLQ_TEXT_CHARS = 32_768;
+
 export class ChannelDeadLetterStore {
   constructor(
     private readonly db: Database,
@@ -55,13 +58,14 @@ export class ChannelDeadLetterStore {
     const id = `dlq_${randomUUID().slice(0, 10)}`;
     const now = Date.now();
     const extra = this.getExtraSecrets?.();
-    const safeText = redactLocalText(input.text, extra);
+    const safeText = redactLocalText(input.text, extra).slice(0, MAX_DLQ_TEXT_CHARS);
     const safeErr = redactLocalText(input.errorReason, extra).slice(0, 500);
     const targetHash = hashChannelTarget(input.rawTarget);
     this.db.query(
       `INSERT INTO mod_channel_dlq (id, channel_id, original_target, original_target_hash, text, error_reason, attempts, status, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, 1, 'queued', ?, ?)`,
     ).run(id, input.channelId, input.maskedTarget, targetHash, safeText, safeErr, now, now);
+    this.pruneOverflow();
     return {
       id,
       channelId: input.channelId,
@@ -74,6 +78,24 @@ export class ChannelDeadLetterStore {
       createdAt: now,
       updatedAt: now,
     };
+  }
+
+  private pruneOverflow(): void {
+    const total = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_channel_dlq').get()?.c ?? 0;
+    if (total <= MAX_DLQ_ROWS) return;
+    const excess = total - MAX_DLQ_ROWS;
+    // Prefer pruning already-resolved (replayed/discarded) rows first, then oldest queued rows
+    this.db.query(
+      `DELETE FROM mod_channel_dlq WHERE id IN (
+         SELECT id FROM mod_channel_dlq
+         ORDER BY CASE WHEN status = 'queued' THEN 1 ELSE 0 END ASC, created_at ASC, rowid ASC
+         LIMIT ?
+       )`,
+    ).run(excess);
+  }
+
+  deleteByChannel(channelId: string): void {
+    this.db.query('DELETE FROM mod_channel_dlq WHERE channel_id = ?').run(channelId);
   }
 
   private mapRow(r: {
@@ -133,33 +155,101 @@ export class ChannelDeadLetterStore {
 }
 
 /**
- * Bounded LRU + TTL inbound message deduplicator with explicit `release()` on failure
- * so a transient handler crash never permanently drops an inbound message.
+ * Bounded LRU + TTL inbound message deduplicator with optional durable SQLite persistence
+ * and explicit `release()` on failure so a transient handler crash never permanently drops
+ * an inbound message while restarts/evictions cannot replay already-ingested messages.
  */
 export class InboundMessageDedup {
   private readonly entries = new Map<string, number>();
+  private writeCount = 0;
 
   constructor(
     private readonly ttlMs = 10 * 60_000,
     private readonly maxEntries = 2_000,
-  ) {}
+    private readonly db?: Database,
+    private readonly maxPersistedEntries = 50_000,
+  ) {
+    if (this.db) {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS mod_channel_dedup (
+          dedup_key TEXT PRIMARY KEY,
+          seen_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_channel_dedup_seen_at ON mod_channel_dedup(seen_at);
+      `);
+    }
+  }
 
   claim(key: string, nowMs = Date.now()): boolean {
     const prev = this.entries.get(key);
     if (prev !== undefined && nowMs - prev < this.ttlMs) {
       return false;
     }
+    if (this.db) {
+      const row = this.db.query<{ seen_at: number }, [string]>(
+        'SELECT seen_at FROM mod_channel_dedup WHERE dedup_key = ?',
+      ).get(key);
+      if (row && nowMs - row.seen_at < this.ttlMs) {
+        this.entries.delete(key);
+        this.entries.set(key, row.seen_at);
+        this.trimMemory();
+        return false;
+      }
+      this.db.query(
+        'INSERT OR REPLACE INTO mod_channel_dedup (dedup_key, seen_at) VALUES (?, ?)',
+      ).run(key, nowMs);
+      this.writeCount += 1;
+      if (this.writeCount % 64 === 0) {
+        this.prunePersisted(nowMs);
+      }
+    }
     this.entries.delete(key);
     this.entries.set(key, nowMs);
-    if (this.entries.size > this.maxEntries) {
-      const oldest = this.entries.keys().next().value;
-      if (oldest !== undefined) this.entries.delete(oldest);
-    }
+    this.trimMemory();
     return true;
   }
 
   release(key: string): void {
     this.entries.delete(key);
+    if (this.db) {
+      this.db.query('DELETE FROM mod_channel_dedup WHERE dedup_key = ?').run(key);
+    }
+  }
+
+  deleteByChannel(channelId: string): void {
+    const prefix = `${channelId}:`;
+    for (const k of this.entries.keys()) {
+      if (k.startsWith(prefix)) this.entries.delete(k);
+    }
+    if (this.db) {
+      // Case-sensitive exact prefix range (';' is ASCII ':' + 1) — never use SQLite's
+      // case-insensitive LIKE, which would wipe dedup rows for case-distinct sibling channels.
+      const upperBound = `${channelId};`;
+      this.db.query('DELETE FROM mod_channel_dedup WHERE dedup_key >= ? AND dedup_key < ?').run(prefix, upperBound);
+    }
+  }
+
+  private trimMemory(): void {
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+  }
+
+  private prunePersisted(nowMs: number): void {
+    if (!this.db) return;
+    const cutoff = nowMs - this.ttlMs;
+    this.db.query('DELETE FROM mod_channel_dedup WHERE seen_at <= ?').run(cutoff);
+    const total = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_channel_dedup').get()?.c ?? 0;
+    if (total > this.maxPersistedEntries) {
+      const excess = total - this.maxPersistedEntries;
+      this.db.query(
+        `DELETE FROM mod_channel_dedup WHERE dedup_key IN (
+           SELECT dedup_key FROM mod_channel_dedup ORDER BY seen_at ASC, rowid ASC LIMIT ?
+         )`,
+      ).run(excess);
+    }
   }
 }
 
@@ -297,5 +387,9 @@ export class ChannelHealthWatcher {
       };
     }
     return null;
+  }
+
+  deleteByChannel(channelId: string): void {
+    this.db.query('DELETE FROM mod_channel_health WHERE channel_id = ?').run(channelId);
   }
 }

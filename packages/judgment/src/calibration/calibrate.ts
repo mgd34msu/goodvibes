@@ -21,6 +21,8 @@ export interface CalibrateOptions {
 function fixturePort(port: JudgmentPort, returned: Set<string>, models: Set<string>): JudgmentPort {
   return {
     get model() { return port.model; },
+    ...(port.revision === undefined ? {} : { revision: () => port.revision!() }),
+    ...(port.calibratedBands === undefined ? {} : { calibratedBands: port.calibratedBands }),
     ...(port.recorder === undefined ? {} : { recorder: port.recorder }),
     ...(port.health === undefined ? {} : { health: () => port.health!() }),
     async ask(request) {

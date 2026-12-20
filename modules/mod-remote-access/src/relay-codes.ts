@@ -1,27 +1,31 @@
 import { Database } from 'bun:sqlite';
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { redactLocalText } from '@goodvibes/redaction';
+import {
+  MAX_RELAY_CODES,
+  RELAY_CODE_ID_PREFIX,
+  constantTimeEqualHex,
+  generateRelayCode,
+  hashRelayCode,
+  type RelayCodeRecord,
+} from '@goodvibes/relay-protocol';
+
+export {
+  MAX_RELAY_CODES,
+  RELAY_CODE_ID_PREFIX,
+  RELAY_CODE_PREFIX,
+  constantTimeEqualHex,
+  generateRelayCode,
+  hashRelayCode,
+  isValidRelayCodeFormat,
+  type RelayCodeRecord,
+} from '@goodvibes/relay-protocol';
 
 /**
- * Per-device revocable relay code registry lifted from v3 `platform/relay/relay-codes.ts`.
- * Stores ONLY SHA-256 hashes of codes, caps active codes at 64, tracks `lastSeenAt`,
- * and supports cascade revocation when the parent paired device is revoked.
+ * Per-device revocable relay code registry backed by SQLite.
+ * Stores ONLY SHA-256 hashes of codes (via `@goodvibes/relay-protocol`), caps active codes at 64,
+ * tracks `lastSeenAt`, and supports cascade revocation when the parent paired device is revoked.
  */
-
-export const MAX_RELAY_CODES = 64;
-
-export interface RelayCodeRecord {
-  readonly id: string;
-  readonly deviceId: string;
-  readonly name: string;
-  readonly createdAt: number;
-  readonly lastSeenAt?: number | undefined;
-  readonly revokedAt?: number | undefined;
-}
-
-function sha256Hex(raw: string): string {
-  return createHash('sha256').update(raw).digest('hex');
-}
 
 export interface RelayCodeStoreOptions {
   readonly beforeQuery?: ((now: number) => void) | undefined;
@@ -62,12 +66,12 @@ export class RelayCodeStore {
     if (activeCount >= MAX_RELAY_CODES) {
       throw new Error(`Maximum active relay codes reached (${MAX_RELAY_CODES}); revoke an unused code first.`);
     }
-    const id = `rc_${randomUUID().slice(0, 10)}`;
+    const id = `${RELAY_CODE_ID_PREFIX}${randomUUID().slice(0, 10)}`;
     const name = redactLocalText(input.name.trim(), this.getExtraSecrets?.()) || 'Remote Device';
-    const code = `gvrc_${randomBytes(24).toString('base64url')}`;
+    const code = generateRelayCode();
     this.db.query(
       'INSERT INTO mod_relay_codes (id, device_id, name, code_hash, created_at) VALUES (?, ?, ?, ?, ?)',
-    ).run(id, input.deviceId, name, sha256Hex(code), now);
+    ).run(id, input.deviceId, name, hashRelayCode(code), now);
     return {
       record: { id, deviceId: input.deviceId, name, createdAt: now },
       code,
@@ -79,14 +83,12 @@ export class RelayCodeStore {
     const trimmed = rawCode.trim();
     if (!trimmed) return false;
     this.beforeQuery?.(this.nowFn());
-    const candidateHash = sha256Hex(trimmed);
+    const candidateHash = hashRelayCode(trimmed);
     const rows = this.db.query<{ code_hash: string }, []>(
       'SELECT code_hash FROM mod_relay_codes WHERE revoked_at IS NULL',
     ).all();
-    const candBuf = Buffer.from(candidateHash, 'utf8');
     for (const r of rows) {
-      const storedBuf = Buffer.from(r.code_hash, 'utf8');
-      if (storedBuf.length === candBuf.length && timingSafeEqual(storedBuf, candBuf)) {
+      if (constantTimeEqualHex(r.code_hash, candidateHash)) {
         return true;
       }
     }
@@ -98,16 +100,14 @@ export class RelayCodeStore {
     if (!trimmed) return { valid: false };
     const now = this.nowFn();
     this.beforeQuery?.(now);
-    const candidateHash = sha256Hex(trimmed);
+    const candidateHash = hashRelayCode(trimmed);
     const rows = this.db.query<
       { id: string; device_id: string; name: string; code_hash: string; created_at: number; last_seen_at: number | null; revoked_at: number | null },
       []
     >('SELECT * FROM mod_relay_codes WHERE revoked_at IS NULL').all();
 
-    const candBuf = Buffer.from(candidateHash, 'utf8');
     for (const r of rows) {
-      const storedBuf = Buffer.from(r.code_hash, 'utf8');
-      if (storedBuf.length === candBuf.length && timingSafeEqual(storedBuf, candBuf)) {
+      if (constantTimeEqualHex(r.code_hash, candidateHash)) {
         this.db.query('UPDATE mod_relay_codes SET last_seen_at = ? WHERE id = ?').run(now, r.id);
         return {
           valid: true,

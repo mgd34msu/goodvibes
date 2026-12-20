@@ -9,9 +9,12 @@ import { startDaemon, type RunningDaemon } from '@goodvibes/daemon';
 import { EventSink } from '@goodvibes/kernel';
 import { spawnContainedProcess } from '@goodvibes/sandbox';
 import {
+  bootstrapDaemonConnection,
   createLiveSshPolicyEvaluator,
   createSshToolAuthorizer,
+  handleRelayCommand,
   loadPersistedPolicyState,
+  parseCliArgs,
   runCli,
 } from './cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts';
@@ -832,5 +835,132 @@ describe('mcp serve policy and cancel', () => {
     expect(lineColon[0]!.strikethrough).toBe(false);
     expect(lineColon[0]!.fg).toBe('');
     expect(lineColon[0]!.bg).toBe('');
+  });
+
+  test('offline loadPersistedPolicyState stays strictly read-only without bumping runtime_epoch, import-v3 honors home-lock, --ssh isolates when lock is busy, and relay serve starts cleanly', async () => {
+    const dataDir = makeTmpDir('gv-lock-readonly-');
+    const dbPath = join(dataDir, 'goodvibes.db');
+
+    // 1. Seed DB and record runtime_epoch
+    const sink = new EventSink(dbPath);
+    let epochAfterSeed = 0;
+    try {
+      sink.setSetting('permissions.mode', 'plan');
+      sink.setSetting('permissions.neverRun', [
+        { id: 'nr-ro-1', pattern: 'rm -rf /tmp/forbidden', label: 'block rm' },
+      ]);
+      sink.savePermissionRule({
+        id: 'rule-ro-1',
+        scope: 'always',
+        toolName: 'exec',
+        commandPrefix: 'git push',
+        action: 'deny',
+        createdAt: 1000,
+      });
+      epochAfterSeed = sink.getRuntimeEpoch();
+      expect(epochAfterSeed).toBe(1);
+    } finally {
+      sink.close();
+    }
+
+    // Call loadPersistedPolicyState multiple times -> MUST NOT bump runtime_epoch!
+    const loaded1 = loadPersistedPolicyState(dataDir);
+    const loaded2 = loadPersistedPolicyState(dataDir);
+    expect(loaded1.savedMode).toBe('plan');
+    expect(loaded1.neverRunPatterns.map((p) => p.pattern)).toEqual(['rm -rf /tmp/forbidden']);
+    expect(loaded1.rules.map((r) => r.commandPrefix)).toEqual(['git push']);
+    expect(loaded2).toEqual(loaded1);
+
+    const { Database } = await import('bun:sqlite');
+    const roCheck = new Database(dbPath, { readonly: true });
+    try {
+      const epochRow = roCheck.query<{ value_int: number }, []>(
+        "SELECT value_int FROM runtime_meta WHERE key = 'runtime_epoch'",
+      ).get();
+      expect(epochRow?.value_int).toBe(epochAfterSeed);
+    } finally {
+      roCheck.close();
+    }
+
+    // 2. Simulate an active daemon process holding the kernel SQLite BEGIN IMMEDIATE home lock on dataDir
+    const externalLockDb = new Database(join(dataDir, 'owner.writer.sqlite'));
+    try {
+      externalLockDb.exec('PRAGMA journal_mode = MEMORY;');
+      externalLockDb.exec('BEGIN IMMEDIATE;');
+      writeFileSync(join(dataDir, 'owner.json'), JSON.stringify({ pid: 424242, claimedAt: Date.now() }), 'utf8');
+
+      // 2a. `goodvibes import-v3` MUST refuse cleanly (exit 1) when another process holds the home lock
+      let importErr = '';
+      const importCode = await runCli({
+        argv: ['import-v3', '--source', dataDir],
+        cwd: dataDir,
+        stdout: () => {},
+        stderr: (s) => { importErr += s; },
+        standaloneDaemonOptions: { dataDir },
+      });
+      expect(importCode).toBe(1);
+      expect(importErr).toMatch(/import-v3|already owned|lock/i);
+
+      // 2b. `--ssh` MUST NOT crash with HomeLockBusyError when a local daemon holds the home lock;
+      //     it falls back to an isolated ephemeral SSH client dataDir seeded read-only with settings/rules!
+      const sshConn = await bootstrapDaemonConnection({
+        standalone: false,
+        sshTarget: 'dev@remote.example:/srv/app',
+        dataDir,
+      });
+      try {
+        expect(sshConn.embeddedDaemon).not.toBeNull();
+        expect(sshConn.ephemeralStandaloneDir).not.toBeNull();
+        expect(sshConn.embeddedDaemon!.dataDir).toBe(sshConn.ephemeralStandaloneDir!);
+        expect(sshConn.embeddedDaemon!.sink.getSetting('permissions.mode', '')).toBe('plan');
+        expect(sshConn.embeddedDaemon!.sink.listPermissionRules().map((r) => r.commandPrefix)).toEqual(['git push']);
+      } finally {
+        if (sshConn.embeddedDaemon) await sshConn.embeddedDaemon.stop();
+        if (sshConn.ephemeralStandaloneDir) rmSync(sshConn.ephemeralStandaloneDir, { recursive: true, force: true });
+      }
+    } finally {
+      try { externalLockDb.exec('ROLLBACK;'); } catch { /* ignore */ }
+      externalLockDb.close();
+    }
+
+    // 3. `goodvibes relay serve` CLI arg parsing, usage error on bad subcommand, and live /health endpoint
+    const parsedRelay = parseCliArgs(['relay', 'serve', '--hostname', '127.0.0.1', '--port', '0']);
+    expect(parsedRelay.parseError).toBeUndefined();
+    expect(parsedRelay.command).toBe('relay');
+    expect(parsedRelay.subArgs).toEqual(['serve']);
+    expect(parsedRelay.hostname).toBe('127.0.0.1');
+    expect(parsedRelay.port).toBe(0);
+
+    let badRelayErr = '';
+    const badRelayCode = await runCli({
+      argv: ['relay', 'unknown-sub'],
+      cwd: dataDir,
+      stdout: () => {},
+      stderr: (s) => { badRelayErr += s; },
+    });
+    expect(badRelayCode).toBe(2);
+    expect(badRelayErr).toContain('goodvibes relay serve');
+
+    const abortCtrl = new AbortController();
+    let relayOut = '';
+    let healthCheckOk = false;
+    const relayExit = await handleRelayCommand({
+      parsed: parsedRelay,
+      out: (s) => { relayOut += s; },
+      errOut: () => {},
+      abortSignal: abortCtrl.signal,
+      onStarted: (handle) => {
+        void (async () => {
+          if (handle.healthUrl) {
+            const resp = await fetch(handle.healthUrl);
+            healthCheckOk = resp.ok;
+          }
+          abortCtrl.abort();
+        })();
+      },
+    });
+    expect(relayExit).toBe(0);
+    expect(relayOut).toContain('relay server listening on ws://127.0.0.1:');
+    expect(healthCheckOk).toBe(true);
   });
 });

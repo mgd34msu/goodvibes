@@ -1,12 +1,18 @@
-import type { CalibrationRecord } from '@goodvibes/judgment';
+import type { CalibrationRecord, PortCalibratedBands } from '@goodvibes/judgment';
+
+export type GateCalibrationBands = PortCalibratedBands;
+
+export const GATE_CALIBRATION_FILENAME = 'gate-calibration.json';
 
 /**
- * A calibration record as written by `scripts/calibrate.ts --gate`:
- * records the measurements, source label, and System One endpoint/model measured.
+ * A calibration record as written by `scripts/calibrate.ts --gate` or saved to
+ * `~/.goodvibes/v4/gate-calibration.json`: records the measurements, source label,
+ * System One endpoint/model measured, and optional empirically calibrated yes/no bands.
  */
 export type GateCalibrationRecord = CalibrationRecord & {
   readonly source?: string | undefined;
   readonly endpoint?: string | undefined;
+  readonly bands?: GateCalibrationBands | undefined;
 };
 
 /**

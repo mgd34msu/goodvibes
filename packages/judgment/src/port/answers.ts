@@ -36,7 +36,10 @@ function probabilityFields(question: Question, answer: RawAnswer): ProbabilityFi
   const probabilities = answer.probabilities ?? {};
   return [
     { what: 'confidence', value: answer.confidence },
-    ...distributionKeys(question).map((key) => ({ what: `probability for "${key}"`, value: probabilities[key] })),
+    ...distributionKeys(question).map((key) => ({
+      what: `probability for "${key}"`,
+      value: Object.hasOwn(probabilities, key) ? probabilities[key] : undefined,
+    })),
   ];
 }
 
@@ -45,7 +48,11 @@ const isNumberWithin = (value: number | undefined, low: number, high: number): b
 
 /** The headline answer must be one the question offered: an offered option, or a score on the rubric. */
 function headlineProblem(question: Question, answer: RawAnswer): string | undefined {
-  if (question.type === 'choice') return distributionKeys(question).includes(answer.choice ?? '') ? undefined : 'a choice outside its criteria';
+  if (question.type === 'choice') {
+    return typeof answer.choice === 'string' && distributionKeys(question).includes(answer.choice)
+      ? undefined
+      : 'a choice outside its criteria';
+  }
   if (question.type === 'score') {
     const top = question.criteria.length - 1;
     return isNumberWithin(answer.score, 0, top) ? undefined : `a score outside 0 to ${top}`;
@@ -93,7 +100,13 @@ function distributionProblem(question: Question, answer: RawAnswer): string | un
   const maximumMass = upper.reduce((sum, value) => sum + value, 0);
   if (minimumMass > 1 + roundoff || maximumMass < 1 - roundoff) return 'probabilities that do not sum to 1 within wire precision';
   if (question.type === 'choice') {
-    const selected = answer.probabilities![answer.choice!]!;
+    if (typeof answer.choice !== 'string' || !Object.hasOwn(answer.probabilities!, answer.choice)) {
+      return 'a choice outside its criteria';
+    }
+    const selected = answer.probabilities![answer.choice];
+    if (typeof selected !== 'number' || !Number.isFinite(selected)) {
+      return 'a choice outside its criteria';
+    }
     if (values.some((value) => value > selected)) return 'a choice below the highest probability';
   } else {
     let [minimumMean, maximumMean] = scoreMeanBounds(lower, upper);
@@ -162,41 +175,90 @@ export function captureNoulAnswer(answer: RawAnswer): number {
   }
 }
 
-export function captureScoreAnswer(answer: RawAnswer): { readonly score: number; readonly confidence: number; readonly probabilities: readonly number[] } {
+function matchesAllowedOptions(
+  choice: string,
+  probabilities: Readonly<Record<string, number>>,
+  allowedOptions: readonly string[],
+): boolean {
+  const allowedSet = new Set(allowedOptions);
+  if (allowedSet.size === 0 || !allowedSet.has(choice)) return false;
+  const keys = Object.keys(probabilities);
+  if (keys.length !== allowedSet.size) return false;
+  for (const option of allowedSet) {
+    if (!Object.hasOwn(probabilities, option)) return false;
+  }
+  return true;
+}
+
+export function captureScoreAnswer(
+  answer: RawAnswer,
+  expectedLevels?: number,
+): { readonly score: number; readonly confidence: number; readonly probabilities: readonly number[] } {
   if (checkedAnswers.has(answer) && answer.type === 'score') {
     const probabilities = answer.probabilities!;
+    const count = Object.keys(probabilities).length;
+    if (expectedLevels !== undefined && count !== expectedLevels) {
+      throw new JudgmentError('invalid-response', 'the score answer did not match its expected rubric levels', { reason: 'malformed-response' });
+    }
     return { score: answer.score!, confidence: answer.confidence!, probabilities: Object.keys(probabilities).map((_, level) => probabilities[String(level)]!) };
   }
   try {
     const { type, score, confidence, probabilities: raw } = answer;
     if (type !== 'score' || typeof score !== 'number' || typeof confidence !== 'number'
       || !raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid score');
-    const probabilities = Object.fromEntries(Object.entries(raw));
+    const probabilities: Record<string, number> = Object.create(null) as Record<string, number>;
+    for (const [k, v] of Object.entries(raw)) probabilities[k] = v;
     const count = Object.keys(probabilities).length;
     if (count < LIMITS.minScoreLevels || count > LIMITS.maxScoreLevels) throw new Error('invalid levels');
+    if (expectedLevels !== undefined && count !== expectedLevels) throw new Error('invalid levels');
     const criteria = Array.from({ length: count }, () => 'Level');
     const captured = { type, score, confidence, probabilities };
     if (answerProblem({ type: 'score', instructions: 'Score reading', criteria: criteria as [string, string, ...string[]] }, captured) !== undefined) throw new Error('invalid score');
     return { score: score!, confidence: confidence!, probabilities: criteria.map((_, level) => probabilities[String(level)]!) };
   } catch {
-    throw new JudgmentError('invalid-response', 'the score answer did not match its probability distribution');
+    throw new JudgmentError('invalid-response', 'the score answer did not match its probability distribution', { reason: 'malformed-response' });
   }
 }
 
 /** Snapshot and validate standalone readChoice inputs through the same wire rules. */
-export function captureChoiceAnswer(answer: RawAnswer): { readonly choice: string; readonly confidence: number; readonly probabilities: Readonly<Record<string, number>> } {
-  if (checkedAnswers.has(answer) && answer.type === 'choice') return { choice: answer.choice!, confidence: answer.confidence!, probabilities: answer.probabilities! };
+export function captureChoiceAnswer(
+  answer: RawAnswer,
+  allowedOptions?: readonly string[],
+): { readonly choice: string; readonly confidence: number; readonly probabilities: Readonly<Record<string, number>> } {
+  if (checkedAnswers.has(answer) && answer.type === 'choice') {
+    if (allowedOptions !== undefined && !matchesAllowedOptions(answer.choice!, answer.probabilities!, allowedOptions)) {
+      throw new JudgmentError('invalid-response', 'the choice answer did not match its offered options', { reason: 'malformed-response' });
+    }
+    return { choice: answer.choice!, confidence: answer.confidence!, probabilities: answer.probabilities! };
+  }
   try {
     const { type, choice, confidence, probabilities: raw } = answer;
     if (type !== 'choice' || typeof choice !== 'string' || typeof confidence !== 'number'
       || !raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid distribution');
-    const probabilities = Object.fromEntries(Object.entries(raw));
-    const criteria = Object.fromEntries(Object.keys(probabilities).map((key) => [key, null]));
+    const probabilities: Record<string, number> = Object.create(null) as Record<string, number>;
+    const criteria: Record<string, null> = Object.create(null) as Record<string, null>;
+    for (const [k, v] of Object.entries(raw)) {
+      probabilities[k] = v;
+    }
+    if (allowedOptions !== undefined) {
+      const allowedSet = new Set(allowedOptions);
+      if (allowedSet.size === 0 || Object.keys(probabilities).length !== allowedSet.size) {
+        throw new Error('invalid options');
+      }
+      for (const option of allowedSet) {
+        if (!Object.hasOwn(probabilities, option)) throw new Error('missing option');
+        criteria[option] = null;
+      }
+    } else {
+      for (const k of Object.keys(probabilities)) {
+        criteria[k] = null;
+      }
+    }
     const captured = { type, choice, confidence, probabilities };
     if (answerProblem({ type: 'choice', instructions: 'Choice reading', criteria }, captured) !== undefined) throw new Error('invalid choice');
     return { choice: choice!, confidence: confidence!, probabilities };
   } catch {
-    throw new JudgmentError('invalid-response', 'the choice answer did not match its probability distribution');
+    throw new JudgmentError('invalid-response', 'the choice answer did not match its probability distribution', { reason: 'malformed-response' });
   }
 }
 
@@ -213,7 +275,7 @@ export function checkAnswers(questions: Questions, answers: WireAnswers | null |
   };
   if (!isPresentObject(answers)) return failWith('response has no answers object');
   for (const [name, question] of Object.entries(questions)) {
-    const answer = answers[name];
+    const answer = Object.hasOwn(answers, name) ? answers[name] : undefined;
     if (!isPresentObject(answer)) return failWith(`no answer for question "${name}"`);
     const problem = answerProblem(question, answer);
     if (problem !== undefined) failWith(`answer "${name}" has ${problem}`);

@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { createEmptyCell, sanitizeCellChar, type Line } from './cell-grid.ts';
-import { getDisplayWidth, TAB_WIDTH } from './width.ts';
+import { graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
 
 /**
  * `web-tree-sitter` WASM async syntax highlighter with cached theme-independent role tokens
@@ -370,34 +370,166 @@ const REGEX_KEYWORDS = new Set([
 
 const REGEX_BUILTINS = new Set(['true', 'false', 'null', 'undefined', 'None', 'True', 'False', 'NaN', 'Infinity']);
 
-/** Synchronous regex fallback tokenizer resolving through the same `SyntaxRole` map as tree-sitter. */
+const MAX_REGEX_HIGHLIGHT_LINE_CHARS = 4_096;
+
+function isIdentStart(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
+
+function isIdentPart(code: number): boolean {
+  return isIdentStart(code) || (code >= 48 && code <= 57);
+}
+
+function isDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+/**
+ * Synchronous linear-time $O(N)$ fallback tokenizer resolving through the same `SyntaxRole`
+ * map as tree-sitter. Uses bounded index scanning (zero regex backtracking) and skips
+ * tokenization on ultra-long lines to guarantee the TUI event loop can never freeze.
+ */
 export function highlightCodeLinesRegex(code: string, lang = ''): RoleLine[] {
   const lower = lang.toLowerCase();
-  const hashComments = lower === 'py' || lower === 'python' || lower === 'sh' || lower === 'bash' || lower === 'zsh' || lower === 'yaml' || lower === 'yml' || lower === 'toml';
-  const tokenRe = hashComments
-    ? /(#.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/gm
-    : /(\/\/.*$|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/gm;
+  const hashComments =
+    lower === 'py'
+    || lower === 'python'
+    || lower === 'sh'
+    || lower === 'bash'
+    || lower === 'zsh'
+    || lower === 'yaml'
+    || lower === 'yml'
+    || lower === 'toml';
 
   return code.split('\n').map((line) => {
-    const tokens: RoleToken[] = [];
-    let pos = 0;
-    tokenRe.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = tokenRe.exec(line)) !== null) {
-      if (m.index > pos) tokens.push({ text: line.slice(pos, m.index), role: 'plain' });
-      const tok = m[0]!;
-      let role: SyntaxRole = 'plain';
-      if (tok.startsWith('//') || tok.startsWith('/*') || (hashComments && tok.startsWith('#'))) role = 'comment';
-      else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith('`')) role = 'string';
-      else if (/^\d/.test(tok)) role = 'number';
-      else if (REGEX_BUILTINS.has(tok)) role = 'builtin';
-      else if (REGEX_KEYWORDS.has(tok)) role = 'keyword';
-      else if (/^[A-Z]/.test(tok)) role = 'type';
-      else if (line[m.index + tok.length] === '(') role = 'function';
-      tokens.push({ text: tok, role });
-      pos = m.index + tok.length;
+    if (line.length === 0) return [];
+    if (line.length > MAX_REGEX_HIGHLIGHT_LINE_CHARS) {
+      return [{ text: line, role: 'plain' }];
     }
-    if (pos < line.length) tokens.push({ text: line.slice(pos), role: 'plain' });
+    const tokens: RoleToken[] = [];
+    const len = line.length;
+    let i = 0;
+    let plainStart = 0;
+    let noBlockCommentEnd = false;
+    let noDoubleQuoteEnd = false;
+    let noSingleQuoteEnd = false;
+    let noBacktickEnd = false;
+
+    const flushPlain = (end: number): void => {
+      if (end > plainStart) {
+        tokens.push({ text: line.slice(plainStart, end), role: 'plain' });
+      }
+    };
+
+    while (i < len) {
+      const ch = line.charCodeAt(i);
+
+      // Hash line comments (Python, Shell, YAML, TOML)
+      if (hashComments && ch === 35 /* # */) {
+        flushPlain(i);
+        tokens.push({ text: line.slice(i), role: 'comment' });
+        plainStart = len;
+        break;
+      }
+
+      // C-style line (`//`) and block (`/* ... */`) comments
+      if (!hashComments && ch === 47 /* / */ && i + 1 < len) {
+        const next = line.charCodeAt(i + 1);
+        if (next === 47 /* / */) {
+          flushPlain(i);
+          tokens.push({ text: line.slice(i), role: 'comment' });
+          plainStart = len;
+          break;
+        }
+        if (next === 42 /* * */) {
+          if (!noBlockCommentEnd) {
+            const closeIdx = line.indexOf('*/', i + 2);
+            if (closeIdx !== -1) {
+              flushPlain(i);
+              tokens.push({ text: line.slice(i, closeIdx + 2), role: 'comment' });
+              i = closeIdx + 2;
+              plainStart = i;
+              continue;
+            }
+            noBlockCommentEnd = true;
+          }
+          i += 2;
+          continue;
+        }
+      }
+
+      // Quoted string literals (", ', and ` for non-hash languages)
+      if (ch === 34 /* " */ || ch === 39 /* ' */ || (!hashComments && ch === 96 /* ` */)) {
+        const alreadyUnclosed =
+          ch === 34 ? noDoubleQuoteEnd : ch === 39 ? noSingleQuoteEnd : noBacktickEnd;
+        if (!alreadyUnclosed) {
+          let j = i + 1;
+          let closed = false;
+          while (j < len) {
+            const c = line.charCodeAt(j);
+            if (c === 92 /* \ */) {
+              j += 2;
+              continue;
+            }
+            if (c === ch) {
+              flushPlain(i);
+              tokens.push({ text: line.slice(i, j + 1), role: 'string' });
+              i = j + 1;
+              plainStart = i;
+              closed = true;
+              break;
+            }
+            j += 1;
+          }
+          if (closed) continue;
+          if (ch === 34) noDoubleQuoteEnd = true;
+          else if (ch === 39) noSingleQuoteEnd = true;
+          else noBacktickEnd = true;
+        }
+        i += 1;
+        continue;
+      }
+
+      // Numeric literals on word boundaries
+      if (isDigit(ch) && (i === 0 || !isIdentPart(line.charCodeAt(i - 1)))) {
+        let j = i + 1;
+        while (j < len && isDigit(line.charCodeAt(j))) j += 1;
+        if (j + 1 < len && line.charCodeAt(j) === 46 /* . */ && isDigit(line.charCodeAt(j + 1))) {
+          j += 2;
+          while (j < len && isDigit(line.charCodeAt(j))) j += 1;
+        }
+        if (j === len || !isIdentPart(line.charCodeAt(j))) {
+          flushPlain(i);
+          tokens.push({ text: line.slice(i, j), role: 'number' });
+          i = j;
+          plainStart = i;
+          continue;
+        }
+        i = j;
+        continue;
+      }
+
+      // Identifiers, keywords, builtins, types, and function calls
+      if (isIdentStart(ch)) {
+        let j = i + 1;
+        while (j < len && isIdentPart(line.charCodeAt(j))) j += 1;
+        const tok = line.slice(i, j);
+        let role: SyntaxRole = 'plain';
+        if (REGEX_BUILTINS.has(tok)) role = 'builtin';
+        else if (REGEX_KEYWORDS.has(tok)) role = 'keyword';
+        else if (ch >= 65 && ch <= 90) role = 'type';
+        else if (j < len && line.charCodeAt(j) === 40 /* ( */) role = 'function';
+        flushPlain(i);
+        tokens.push({ text: tok, role });
+        i = j;
+        plainStart = i;
+        continue;
+      }
+
+      i += 1;
+    }
+
+    flushPlain(len);
     return tokens;
   });
 }
@@ -406,14 +538,19 @@ export function highlightCodeLinesRegex(code: string, lang = ''): RoleLine[] {
 export function roleLinesToCells(roleLines: readonly RoleLine[], isLight = false, width?: number): Line[] {
   return roleLines.map((tokens) => {
     const cells: Line = [];
+    let lineOverflow = false;
     for (const tok of tokens) {
+      if (lineOverflow) break;
       const style = syntaxRoleStyle(tok.role, isLight);
-      for (const ch of tok.text) {
-        const cp = ch.codePointAt(0);
+      for (const cluster of segmentGraphemes(tok.text)) {
+        const cp = cluster.codePointAt(0);
         if (cp === undefined) continue;
         if (cp === 0x09) {
           for (let t = 0; t < TAB_WIDTH; t += 1) {
-            if (width !== undefined && cells.length + 1 > width) break;
+            if (width !== undefined && cells.length + 1 > width) {
+              lineOverflow = true;
+              break;
+            }
             cells.push({
               char: ' ',
               fg: style.fg,
@@ -425,6 +562,7 @@ export function roleLinesToCells(roleLines: readonly RoleLine[], isLight = false
               strikethrough: false,
             });
           }
+          if (lineOverflow) break;
           continue;
         }
         // Drop C0/C1 controls and Unicode bidi overrides so they never corrupt cells
@@ -436,21 +574,46 @@ export function roleLinesToCells(roleLines: readonly RoleLine[], isLight = false
         ) {
           continue;
         }
-        const w = getDisplayWidth(ch);
+        const w = graphemeDisplayWidth(cluster);
         if (w === 0) {
-          // Attach combining mark to preceding lead cell (including wide glyphs)
+          // Attach combining mark / VS16 / ZWJ to preceding lead cell (and widen with continuation cell if 1 -> 2)
           if (cells.length > 0) {
             const last = cells[cells.length - 1]!;
             if (last.char !== '') {
-              last.char += ch;
+              const prevW = graphemeDisplayWidth(last.char);
+              const merged = last.char + cluster;
+              const nextW = graphemeDisplayWidth(merged);
+              if (prevW < 2 && nextW >= 2) {
+                if (width !== undefined && cells.length + 1 > width) {
+                  cells.pop();
+                  lineOverflow = true;
+                  break;
+                }
+                last.char = merged;
+                cells.push({
+                  char: '',
+                  fg: last.fg,
+                  bg: last.bg,
+                  bold: last.bold,
+                  dim: last.dim,
+                  underline: last.underline,
+                  italic: last.italic,
+                  strikethrough: last.strikethrough,
+                });
+              } else {
+                last.char = merged;
+              }
             } else if (cells.length >= 2 && cells[cells.length - 2]!.char !== '') {
-              cells[cells.length - 2]!.char += ch;
+              cells[cells.length - 2]!.char += cluster;
             }
           }
           continue;
         }
-        if (width !== undefined && cells.length + w > width) break;
-        const safeCh = sanitizeCellChar(ch);
+        if (width !== undefined && cells.length + w > width) {
+          lineOverflow = true;
+          break;
+        }
+        const safeCh = sanitizeCellChar(cluster);
         cells.push({
           char: safeCh,
           fg: style.fg,

@@ -231,7 +231,10 @@ export function validatePtyOpenOptions(opts: RemotePtyOpenOptions): void {
 export const PYTHON_SSH_TOOL_SHIM = `
 import errno, fcntl, fnmatch, json, math, os, pty, re, select, signal, stat, struct, subprocess, sys, termios, threading, time
 
-LOCK = threading.Lock()
+SEND_LOCK = threading.Lock()
+STATE_LOCK = threading.RLock()
+SHUTDOWN_EVENT = threading.Event()
+IN_CLEANUP = False
 PROCS = {}
 PTYS = {}
 MCPS = {}
@@ -245,9 +248,16 @@ SCRUB = {
 ROOT = os.path.realpath(os.getcwd())
 
 def send(obj):
-  with LOCK:
-    sys.stdout.write(json.dumps(obj) + "\\n")
-    sys.stdout.flush()
+  if SHUTDOWN_EVENT.is_set():
+    return
+  with SEND_LOCK:
+    if SHUTDOWN_EVENT.is_set():
+      return
+    try:
+      sys.stdout.write(json.dumps(obj) + "\\n")
+      sys.stdout.flush()
+    except (BrokenPipeError, OSError, ValueError):
+      pass
 
 def is_prot_gv(path_str):
   if "\\x00" in path_str:
@@ -262,24 +272,42 @@ def is_prot_gv(path_str):
         return True
   return False
 
+def is_within_root(path_str):
+  try:
+    return os.path.commonpath([ROOT, os.path.normpath(path_str)]) == ROOT
+  except ValueError:
+    return False
+
 def check_gv_path(p):
   if not isinstance(p, str) or not p or "\\x00" in p:
     raise PermissionError("Invalid path")
   full = os.path.abspath(os.path.join(ROOT, p))
+  if not is_within_root(full):
+    raise PermissionError("Refused access outside remote workspace root")
   if is_prot_gv(full):
     raise PermissionError("Refused access inside .goodvibes/")
   real_full = os.path.realpath(full)
+  if not is_within_root(real_full):
+    raise PermissionError("Refused symlink escape outside remote workspace root")
   if is_prot_gv(real_full):
     raise PermissionError("Refused symlink escape into .goodvibes/")
-  parent = os.path.dirname(full)
-  real_parent = os.path.realpath(parent)
-  if is_prot_gv(real_parent):
-    raise PermissionError("Refused parent symlink escape into .goodvibes/")
+  if full != ROOT:
+    parent = os.path.dirname(full)
+    real_parent = os.path.realpath(parent)
+    if not is_within_root(real_parent):
+      raise PermissionError("Refused parent symlink escape outside remote workspace root")
+    if is_prot_gv(real_parent):
+      raise PermissionError("Refused parent symlink escape into .goodvibes/")
   cur = full
   while True:
     if os.path.islink(cur):
-      if is_prot_gv(os.path.realpath(cur)):
+      real_cur = os.path.realpath(cur)
+      if not is_within_root(real_cur):
+        raise PermissionError("Refused symlink escape outside remote workspace root")
+      if is_prot_gv(real_cur):
         raise PermissionError("Refused symlink escape into .goodvibes/")
+    if cur == ROOT:
+      break
     nxt = os.path.dirname(cur)
     if nxt == cur:
       break
@@ -293,39 +321,67 @@ def scrub_env(extra):
       env[str(k)] = str(v)
   return env
 
-def kill_proc_group(proc):
+def kill_proc_group(proc, wait_s=1.0):
   try:
     os.killpg(proc.pid, signal.SIGTERM)
   except Exception:
     pass
   try:
-    proc.wait(timeout=1.0)
+    proc.wait(timeout=wait_s)
   except Exception:
     try:
       os.killpg(proc.pid, signal.SIGKILL)
     except Exception:
       pass
     try:
-      proc.wait(timeout=1.0)
+      proc.wait(timeout=min(wait_s, 0.5))
     except Exception:
       pass
 
-def pty_stream_loop(pty_id, fd, proc):
-  try:
-    while pty_id in PTYS:
-      r, _, _ = select.select([fd], [], [], 0.25)
-      if r:
+def close_pty_entry_fds(entry):
+  with entry["cond"]:
+    for key in ("fd", "wake_r", "wake_w"):
+      fd_val = entry.get(key)
+      if fd_val is not None:
+        entry[key] = None
         try:
-          data = os.read(fd, 8192)
+          os.close(fd_val)
+        except OSError:
+          pass
+
+def pty_stream_loop(pty_id, entry):
+  proc = entry["proc"]
+  try:
+    while True:
+      with entry["cond"]:
+        if entry["closed"] or entry["fd"] is None or pty_id not in PTYS:
+          break
+        fd = entry["fd"]
+        wake_r = entry["wake_r"]
+        entry["active_io"] += 1
+      try:
+        try:
+          watch = [fd, wake_r] if wake_r is not None else [fd]
+          r, _, _ = select.select(watch, [], [], 0.25)
+        except (OSError, ValueError):
+          break
+        if entry["closed"] or (wake_r is not None and wake_r in r):
+          break
+        if fd in r:
+          try:
+            data = os.read(fd, 8192)
+          except (OSError, ValueError):
+            break
           if not data:
             break
           send({"jsonrpc": "2.0", "method": "pty/data", "params": {"ptyId": pty_id, "data": data.decode("utf-8", errors="replace")}})
-        except OSError as oe:
-          if oe.errno == errno.EIO:
-            break
+        elif proc.poll() is not None:
           break
-      elif proc.poll() is not None:
-        break
+      finally:
+        with entry["cond"]:
+          entry["active_io"] -= 1
+          if entry["active_io"] == 0:
+            entry["cond"].notify_all()
   finally:
     send({"jsonrpc": "2.0", "method": "pty/exit", "params": {"ptyId": pty_id, "exitCode": proc.poll()}})
 
@@ -342,6 +398,12 @@ def mcp_stream_loop(mcp_id, proc):
     send({"jsonrpc": "2.0", "method": "mcp/exit", "params": {"mcpId": mcp_id, "exitCode": code}})
 
 def write_regular_file(full, content, create=False):
+  real_parent = os.path.realpath(os.path.dirname(full))
+  if not is_within_root(real_parent) or is_prot_gv(real_parent):
+    raise PermissionError("Refused write outside remote workspace root")
+  real_full = os.path.realpath(full)
+  if not is_within_root(real_full) or is_prot_gv(real_full):
+    raise PermissionError("Refused symlink write outside remote workspace root")
   try:
     lst = os.lstat(full)
     if stat.S_ISLNK(lst.st_mode):
@@ -381,7 +443,8 @@ def handle(req):
       return
     if method == "cancel":
       target = params.get("requestId")
-      proc = PROCS.get(target)
+      with STATE_LOCK:
+        proc = PROCS.get(target)
       if proc and proc.poll() is None:
         kill_proc_group(proc)
       send({"jsonrpc": "2.0", "id": rid, "result": {"cancelled": bool(proc)}})
@@ -508,14 +571,19 @@ def handle(req):
       return
     if method == "find":
       base = check_gv_path(params.get("path", "."))
+      if os.path.islink(base):
+        raise PermissionError("Refused symlink find")
       pattern = params.get("pattern", "*")
       limit = max(1, min(500, int(params.get("limit", 100))))
       matches = []
       for root_dir, dirs, files in os.walk(base, followlinks=False):
+        if not is_within_root(os.path.realpath(root_dir)):
+          dirs[:] = []
+          continue
         dirs[:] = [d for d in dirs if not is_prot_gv(os.path.join(root_dir, d)) and not os.path.islink(os.path.join(root_dir, d))]
         for name in files:
           full_item = os.path.join(root_dir, name)
-          if is_prot_gv(full_item) or os.path.islink(full_item):
+          if is_prot_gv(full_item) or os.path.islink(full_item) or not is_within_root(os.path.realpath(full_item)):
             continue
           rel_item = os.path.relpath(full_item, ROOT)
           rel_base = os.path.relpath(full_item, base)
@@ -565,7 +633,7 @@ def handle(req):
           return True
         return False
       def scan_file(full_item):
-        if is_prot_gv(full_item) or os.path.islink(full_item):
+        if is_prot_gv(full_item) or os.path.islink(full_item) or not is_within_root(os.path.realpath(full_item)):
           return
         if not matches_glob(full_item):
           return
@@ -644,12 +712,35 @@ def handle(req):
           pass
         raise
       os.close(slave_fd)
-      with LOCK:
-        PTY_SEQ += 1
-        pty_id = f"pty-{PTY_SEQ}"
-        PTYS[pty_id] = {"proc": proc, "fd": master_fd}
+      wake_r, wake_w = os.pipe()
+      entry = {
+        "proc": proc,
+        "fd": master_fd,
+        "wake_r": wake_r,
+        "wake_w": wake_w,
+        "cond": threading.Condition(),
+        "active_io": 0,
+        "closed": False,
+        "thread": None,
+      }
+      should_abort = False
+      with STATE_LOCK:
+        if SHUTDOWN_EVENT.is_set():
+          should_abort = True
+        else:
+          PTY_SEQ += 1
+          pty_id = f"pty-{PTY_SEQ}"
+          PTYS[pty_id] = entry
+      if should_abort:
+        try:
+          kill_proc_group(proc, wait_s=0.2)
+        finally:
+          close_pty_entry_fds(entry)
+        return
       if bool(params.get("stream", False)):
-        threading.Thread(target=pty_stream_loop, args=(pty_id, master_fd, proc), daemon=True).start()
+        t = threading.Thread(target=pty_stream_loop, args=(pty_id, entry), daemon=True)
+        entry["thread"] = t
+        t.start()
       send({"jsonrpc": "2.0", "id": rid, "result": {"ptyId": pty_id, "pid": proc.pid}})
       return
     if method == "pty_write":
@@ -657,7 +748,18 @@ def handle(req):
       entry = PTYS.get(pty_id)
       if not entry:
         raise ValueError(f"Unknown ptyId {pty_id}")
-      os.write(entry["fd"], str(params.get("data", "")).encode("utf-8"))
+      with entry["cond"]:
+        if entry["closed"] or entry["fd"] is None:
+          raise ValueError(f"PTY {pty_id} is closed")
+        fd = entry["fd"]
+        entry["active_io"] += 1
+      try:
+        os.write(fd, str(params.get("data", "")).encode("utf-8"))
+      finally:
+        with entry["cond"]:
+          entry["active_io"] -= 1
+          if entry["active_io"] == 0:
+            entry["cond"].notify_all()
       send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}})
       return
     if method == "pty_read":
@@ -666,14 +768,30 @@ def handle(req):
       if not entry:
         raise ValueError(f"Unknown ptyId {pty_id}")
       timeout_s = max(0.01, min(5.0, float(params.get("timeoutMs", 200)) / 1000.0))
-      r, _, _ = select.select([entry["fd"]], [], [], timeout_s)
       chunk = ""
-      if r:
+      with entry["cond"]:
+        if entry["closed"] or entry["fd"] is None:
+          raise ValueError(f"PTY {pty_id} is closed")
+        fd = entry["fd"]
+        wake_r = entry["wake_r"]
+        entry["active_io"] += 1
+      try:
         try:
-          chunk = os.read(entry["fd"], 16384).decode("utf-8", errors="replace")
-        except OSError as oe:
-          if oe.errno != errno.EIO:
-            raise
+          watch = [fd, wake_r] if wake_r is not None else [fd]
+          r, _, _ = select.select(watch, [], [], timeout_s)
+        except (OSError, ValueError):
+          r = []
+        if not entry["closed"] and fd in r:
+          try:
+            chunk = os.read(fd, 16384).decode("utf-8", errors="replace")
+          except OSError as oe:
+            if oe.errno != errno.EIO and not entry["closed"]:
+              raise
+      finally:
+        with entry["cond"]:
+          entry["active_io"] -= 1
+          if entry["active_io"] == 0:
+            entry["cond"].notify_all()
       send({"jsonrpc": "2.0", "id": rid, "result": {"data": chunk, "exited": entry["proc"].poll() is not None}})
       return
     if method == "pty_resize":
@@ -683,19 +801,41 @@ def handle(req):
         raise ValueError(f"Unknown ptyId {pty_id}")
       cols = max(1, min(1000, int(params.get("cols", 80))))
       rows = max(1, min(500, int(params.get("rows", 24))))
-      fcntl.ioctl(entry["fd"], termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+      with entry["cond"]:
+        if entry["closed"] or entry["fd"] is None:
+          raise ValueError(f"PTY {pty_id} is closed")
+        fd = entry["fd"]
+        entry["active_io"] += 1
+      try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+      finally:
+        with entry["cond"]:
+          entry["active_io"] -= 1
+          if entry["active_io"] == 0:
+            entry["cond"].notify_all()
       send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}})
       return
     if method == "pty_close":
       pty_id = params.get("ptyId")
-      entry = PTYS.pop(pty_id, None)
+      with STATE_LOCK:
+        entry = PTYS.pop(pty_id, None)
       if entry:
-        try:
-          os.close(entry["fd"])
-        except Exception:
-          pass
+        with entry["cond"]:
+          entry["closed"] = True
+          wake_w = entry.get("wake_w")
+        if wake_w is not None:
+          try:
+            os.write(wake_w, b"x")
+          except OSError:
+            pass
         if entry["proc"].poll() is None:
           kill_proc_group(entry["proc"])
+        with entry["cond"]:
+          entry["cond"].wait_for(lambda: entry["active_io"] == 0, timeout=1.5)
+        t = entry.get("thread")
+        if t is not None:
+          t.join(timeout=1.0)
+        close_pty_entry_fds(entry)
       send({"jsonrpc": "2.0", "id": rid, "result": {"closed": bool(entry)}})
       return
     if method == "mcp_spawn":
@@ -712,11 +852,24 @@ def handle(req):
         stderr=subprocess.DEVNULL,
         text=True,
         start_new_session=True,
+        close_fds=True,
       )
-      with LOCK:
-        MCP_SEQ += 1
-        mcp_id = f"mcp-{MCP_SEQ}"
-        MCPS[mcp_id] = proc
+      should_abort = False
+      with STATE_LOCK:
+        if SHUTDOWN_EVENT.is_set():
+          should_abort = True
+        else:
+          MCP_SEQ += 1
+          mcp_id = f"mcp-{MCP_SEQ}"
+          MCPS[mcp_id] = proc
+      if should_abort:
+        try:
+          if proc.stdin:
+            proc.stdin.close()
+        except Exception:
+          pass
+        kill_proc_group(proc, wait_s=0.2)
+        return
       threading.Thread(target=mcp_stream_loop, args=(mcp_id, proc), daemon=True).start()
       send({"jsonrpc": "2.0", "id": rid, "result": {"mcpId": mcp_id, "pid": proc.pid}})
       return
@@ -734,7 +887,8 @@ def handle(req):
       return
     if method == "mcp_close":
       mcp_id = params.get("mcpId")
-      proc = MCPS.pop(mcp_id, None)
+      with STATE_LOCK:
+        proc = MCPS.pop(mcp_id, None)
       if proc:
         try:
           if proc.stdin:
@@ -766,11 +920,21 @@ def handle(req):
         ["/bin/sh", "-c", cmd],
         cwd=cwd,
         env=scrub_env(params.get("env")),
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
+        close_fds=True,
       )
-      PROCS[rid] = proc
+      should_abort = False
+      with STATE_LOCK:
+        if SHUTDOWN_EVENT.is_set():
+          should_abort = True
+        else:
+          PROCS[rid] = proc
+      if should_abort:
+        kill_proc_group(proc, wait_s=0.2)
+        return
       out_buf = bytearray()
       err_buf = bytearray()
       truncated = False
@@ -812,7 +976,8 @@ def handle(req):
         kill_proc_group(proc)
         raise TimeoutError("Remote exec timed out and process group was terminated")
       finally:
-        PROCS.pop(rid, None)
+        with STATE_LOCK:
+          PROCS.pop(rid, None)
         try:
           proc.stdout.close()
         except Exception:
@@ -836,15 +1001,108 @@ def handle(req):
   except Exception as e:
     send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": str(e)}})
 
-for line in sys.stdin:
-  line = line.strip()
-  if not line:
-    continue
-  try:
-    req = json.loads(line)
-  except Exception:
-    continue
-  threading.Thread(target=handle, args=(req,), daemon=True).start()
+def cleanup_all_children():
+  global IN_CLEANUP
+  IN_CLEANUP = True
+  SHUTDOWN_EVENT.set()
+  with STATE_LOCK:
+    procs_snapshot = list(PROCS.values())
+    PROCS.clear()
+    ptys_snapshot = list(PTYS.values())
+    PTYS.clear()
+    mcps_snapshot = list(MCPS.values())
+    MCPS.clear()
+  live_procs = []
+  for proc in procs_snapshot:
+    if proc.poll() is None:
+      try:
+        os.killpg(proc.pid, signal.SIGTERM)
+      except Exception:
+        pass
+      live_procs.append(proc)
+  for entry in ptys_snapshot:
+    try:
+      with entry["cond"]:
+        entry["closed"] = True
+        wake_w = entry.get("wake_w")
+      if wake_w is not None:
+        try:
+          os.write(wake_w, b"x")
+        except OSError:
+          pass
+      if entry["proc"].poll() is None:
+        try:
+          os.killpg(entry["proc"].pid, signal.SIGTERM)
+        except Exception:
+          pass
+        live_procs.append(entry["proc"])
+    except Exception:
+      pass
+  for proc in mcps_snapshot:
+    try:
+      if proc.stdin:
+        proc.stdin.close()
+    except Exception:
+      pass
+    if proc.poll() is None:
+      try:
+        os.killpg(proc.pid, signal.SIGTERM)
+      except Exception:
+        pass
+      live_procs.append(proc)
+  deadline = time.monotonic() + 0.25
+  for proc in live_procs:
+    rem = max(0.0, deadline - time.monotonic())
+    if proc.poll() is None:
+      try:
+        proc.wait(timeout=rem)
+      except Exception:
+        pass
+    if proc.poll() is None:
+      try:
+        os.killpg(proc.pid, signal.SIGKILL)
+      except Exception:
+        pass
+      try:
+        proc.wait(timeout=0.1)
+      except Exception:
+        pass
+  for entry in ptys_snapshot:
+    try:
+      t = entry.get("thread")
+      if t is not None:
+        t.join(timeout=0.1)
+      close_pty_entry_fds(entry)
+    except Exception:
+      pass
+
+def _on_shutdown_signal(signum, frame):
+  SHUTDOWN_EVENT.set()
+  if not IN_CLEANUP:
+    raise SystemExit(0)
+
+for _sig_name in ("SIGTERM", "SIGHUP", "SIGINT"):
+  _sig = getattr(signal, _sig_name, None)
+  if _sig is not None:
+    try:
+      signal.signal(_sig, _on_shutdown_signal)
+    except Exception:
+      pass
+
+try:
+  for line in sys.stdin:
+    if SHUTDOWN_EVENT.is_set():
+      break
+    line = line.strip()
+    if not line:
+      continue
+    try:
+      req = json.loads(line)
+    except Exception:
+      continue
+    threading.Thread(target=handle, args=(req,), daemon=True).start()
+finally:
+  cleanup_all_children()
 `.trim();
 
 export function buildSshToolShimRemoteCommand(remoteCwd?: string): string {
@@ -1043,7 +1301,12 @@ export class SshToolShimClient {
         p.reject(new Error(detail));
       }
       this.pending.clear();
+      if (this.proc === proc) {
+        this.proc = undefined;
+      }
       if (overflowed) {
+        try { proc.stdin?.end?.(); } catch { /* ignore */ }
+        try { proc.kill('SIGTERM'); } catch { /* ignore */ }
         void this.close();
       }
     }
@@ -1149,6 +1412,24 @@ export class SshToolShimClient {
     if (proc) {
       try { proc.stdin?.end?.(); } catch { /* ignore */ }
       try { proc.kill('SIGTERM'); } catch { /* ignore */ }
+      if (proc.exited && typeof proc.exited.then === 'function') {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let exitedCleanly = false;
+        try {
+          await Promise.race([
+            proc.exited.then(() => { exitedCleanly = true; }, () => { exitedCleanly = true; }),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 1000);
+              (timer as unknown as { unref?: () => void }).unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+        if (!exitedCleanly) {
+          try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+        }
+      }
     }
   }
 }
@@ -1159,6 +1440,8 @@ const LOCAL_ONLY_TOOLS_DISABLED_OVER_SSH = [
   'repo_map',
   'repl',
   'artifacts',
+  'delegate',
+  'delegate_wait',
   'codebase_status',
   'codebase_build',
   'codebase_search',

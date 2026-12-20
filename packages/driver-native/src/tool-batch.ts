@@ -1,5 +1,6 @@
 import { isAbsolute, normalize, resolve, sep } from 'node:path';
 import type { RiskClass } from '@goodvibes/contracts';
+import { resolvePathPreservingSymlinksBeforeDotDot } from '@goodvibes/driver-core';
 
 /**
  * Parallel read-only tool call wave planner, post-approval runtime `AdmittedLanes` gate,
@@ -20,13 +21,60 @@ export interface ToolLaneInput {
   readonly cwd: string;
 }
 
+function joinRawPath(base: string, tail: string): string {
+  if (!tail) return base;
+  if (isAbsolute(tail)) return tail;
+  if (base.endsWith('/') || (process.platform === 'win32' && base.endsWith('\\'))) {
+    return `${base}${tail}`;
+  }
+  return `${base}${sep}${tail}`;
+}
+
+function canonicalizeForOverlap(raw: string): readonly string[] | null {
+  const norm = normalize(raw);
+  if (!isAbsolute(raw) && !isAbsolute(norm)) {
+    return [norm.toLowerCase()];
+  }
+  try {
+    const resolved = normalize(resolvePathPreservingSymlinksBeforeDotDot(raw));
+    const lowerNorm = norm.toLowerCase();
+    const lowerResolved = resolved.toLowerCase();
+    return lowerNorm === lowerResolved ? [lowerResolved] : [lowerResolved, lowerNorm];
+  } catch {
+    return null;
+  }
+}
+
 function normalizeLanePaths(rawPaths: readonly string[] | undefined, cwd: string): { readonly ok: boolean; readonly paths: string[] } {
   if (!rawPaths || rawPaths.length === 0) return { ok: true, paths: [] };
+  const resolvedCwd = (() => {
+    try {
+      return resolvePathPreservingSymlinksBeforeDotDot(cwd);
+    } catch {
+      return null;
+    }
+  })();
+  if (resolvedCwd === null) return { ok: false, paths: [] };
+  const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of rawPaths) {
     const trimmed = raw.trim();
-    if (!trimmed || trimmed.startsWith('~')) return { ok: false, paths: [] };
-    out.push(isAbsolute(trimmed) ? normalize(trimmed) : resolve(cwd, trimmed));
+    if (!trimmed || trimmed.startsWith('~') || trimmed.includes('\0')) return { ok: false, paths: [] };
+    const rawCandidate = isAbsolute(trimmed) ? trimmed : joinRawPath(resolvedCwd, trimmed);
+    const abs = isAbsolute(trimmed) ? normalize(trimmed) : resolve(resolvedCwd, trimmed);
+    let canonical: string;
+    try {
+      canonical = normalize(resolvePathPreservingSymlinksBeforeDotDot(rawCandidate));
+    } catch {
+      return { ok: false, paths: [] };
+    }
+    for (const candidate of [canonical, abs]) {
+      const key = candidate.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(candidate);
+      }
+    }
   }
   return { ok: true, paths: out };
 }
@@ -57,15 +105,25 @@ export function toolCallLane(input: ToolLaneInput): ToolLane {
   return { kind: 'write', paths: norm.paths };
 }
 
-/** Returns true if two paths are equal, nested inside one another, or cannot be proven disjoint. */
-export function pathsOverlap(a: string, b: string): boolean {
-  if (isAbsolute(a) !== isAbsolute(b)) return true;
-  const na = normalize(a);
-  const nb = normalize(b);
+function foldedPathsOverlap(na: string, nb: string): boolean {
   if (na === nb) return true;
   const aPrefix = na.endsWith(sep) ? na : `${na}${sep}`;
   const bPrefix = nb.endsWith(sep) ? nb : `${nb}${sep}`;
   return nb.startsWith(aPrefix) || na.startsWith(bPrefix);
+}
+
+/** Returns true if two paths are equal, nested inside one another, alias via symlinks/case, or cannot be proven disjoint. */
+export function pathsOverlap(a: string, b: string): boolean {
+  if (isAbsolute(a) !== isAbsolute(b)) return true;
+  const ca = canonicalizeForOverlap(a);
+  const cb = canonicalizeForOverlap(b);
+  if (ca === null || cb === null) return true;
+  for (const pa of ca) {
+    for (const pb of cb) {
+      if (foldedPathsOverlap(pa, pb)) return true;
+    }
+  }
+  return false;
 }
 
 export function anyPathOverlap(a: readonly string[], b: readonly string[]): boolean {
@@ -187,11 +245,47 @@ export class AdmittedLanes {
     return false;
   }
 
-  async enter(lane: ToolLane): Promise<() => void> {
+  async enter(lane: ToolLane, signal?: AbortSignal): Promise<() => void> {
+    const makeAbortError = (): Error => {
+      if (signal?.reason instanceof Error) return signal.reason;
+      const err = new Error('Tool lane admission aborted');
+      err.name = 'AbortError';
+      return err;
+    };
+    if (signal?.aborted) {
+      throw makeAbortError();
+    }
     while (this.hasConflict(lane)) {
-      await new Promise<void>((resolve) => {
-        this.waiters.push(resolve);
+      if (signal?.aborted) {
+        throw makeAbortError();
+      }
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const onWake = (): void => {
+          if (settled) return;
+          settled = true;
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        };
+        const onAbort = (): void => {
+          if (settled) return;
+          settled = true;
+          const idx = this.waiters.indexOf(onWake);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          reject(makeAbortError());
+        };
+        this.waiters.push(onWake);
+        if (signal) {
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
       });
+    }
+    if (signal?.aborted) {
+      throw makeAbortError();
     }
     const token = { lane };
     this.active.add(token);

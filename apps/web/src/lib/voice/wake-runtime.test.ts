@@ -289,6 +289,72 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
     expect(states).toEqual([{ state: 'error', detail: 'SecurityError: Web Locks disabled in sandbox' }]);
   });
 
+  test('re-instantiating WakeWordController after stop() awaits outgoing Web Lock release instead of self-colliding into blocked-other-tab', async () => {
+    FakeSpeechRecognition.instances = [];
+    let held = false;
+    const realisticLocks: WebLocksLike = {
+      async request(_name, opts, cb) {
+        if (held && opts.ifAvailable) {
+          await cb(null);
+          return;
+        }
+        held = true;
+        try {
+          await cb({ name: 'goodvibes-wake-word-owner' });
+        } finally {
+          held = false;
+        }
+      },
+    };
+
+    const states1: WakeRuntimeState[] = [];
+    const states2: WakeRuntimeState[] = [];
+    const ctrl1 = new WakeWordController({
+      phrases: DEFAULT_WAKE_PHRASES,
+      isSecureContext: true,
+      locks: realisticLocks,
+      speechRecognitionCtor: FakeSpeechRecognition,
+      onStateChange: (s) => states1.push(s),
+      onTranscript: () => {},
+    });
+    const ctrl2 = new WakeWordController({
+      phrases: ['hey vibe'],
+      isSecureContext: true,
+      locks: realisticLocks,
+      speechRecognitionCtor: FakeSpeechRecognition,
+      onStateChange: (s) => states2.push(s),
+      onTranscript: () => {},
+    });
+
+    void ctrl1.start();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(states1).toEqual(['armed']);
+
+    // Simulate React effect cleanup -> immediate re-instantiation on phrase change / reconnect
+    ctrl1.stop();
+    await ctrl2.start();
+    await Promise.resolve();
+
+    expect(states2).toEqual(['armed']);
+    expect(states2).not.toContain('blocked-other-tab');
+
+    // A third concurrent instance while ctrl2 is NOT stopped must still report blocked-other-tab
+    const states3: WakeRuntimeState[] = [];
+    const ctrl3 = new WakeWordController({
+      phrases: DEFAULT_WAKE_PHRASES,
+      isSecureContext: true,
+      locks: realisticLocks,
+      speechRecognitionCtor: FakeSpeechRecognition,
+      onStateChange: (s) => states3.push(s),
+      onTranscript: () => {},
+    });
+    await ctrl3.start();
+    expect(states3).toEqual(['blocked-other-tab']);
+
+    ctrl2.stop();
+  });
+
   test('setWakeSettingsInStorage still dispatches gv-wake-settings-changed even when localStorage throws', () => {
     const dispatched: Array<{ readonly type: string; readonly detail: unknown }> = [];
     (globalThis as { window?: unknown }).window = {

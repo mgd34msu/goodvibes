@@ -13,11 +13,11 @@
  *   deterministic graceful teardown and process-death cleanup so no orphans
  *   pin host sleep or exhaust D-Bus connection quotas.
  */
-import { tmpdir } from 'node:os';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
+  ensurePrivateSafeTmpCwd,
   runContained,
   spawnContainedProcess,
   stopChildGracefully,
@@ -45,6 +45,8 @@ export const ALLOWED_POWER_CHILD_ENV_KEYS: ReadonlySet<string> = new Set([
   'XDG_RUNTIME_DIR',
   'XDG_SESSION_ID',
   'XDG_SEAT',
+  'GOODVIBES_POWER_OWNER_PID',
+  'GOODVIBES_POWER_OWNER_START',
 ]);
 
 /**
@@ -72,7 +74,12 @@ export function buildPowerChildEnv(
 
 /** Resolve a workspace-safe working directory for spawning OS power utilities. */
 export function resolveSafePowerCwd(preferredCwd?: string): string {
-  const candidates = [preferredCwd, process.cwd(), tmpdir()];
+  const candidates: Array<string | undefined> = [preferredCwd];
+  try {
+    candidates.push(process.cwd());
+  } catch {
+    // Deleted or inaccessible process cwd; fall back to private temp cwd.
+  }
   for (const candidate of candidates) {
     if (!candidate) continue;
     try {
@@ -81,7 +88,7 @@ export function resolveSafePowerCwd(preferredCwd?: string): string {
       // Try next safe candidate
     }
   }
-  return tmpdir();
+  return ensurePrivateSafeTmpCwd('goodvibes-power');
 }
 
 /** Unified child process handle used by OS power seams and test stubs. */
@@ -97,6 +104,7 @@ export interface PowerChildHandle {
 /** Options for spawning an OS power helper child process. */
 export interface PowerChildSpawnOptions {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly stdin?: 'pipe' | 'ignore' | undefined;
   readonly stdout?: 'pipe' | 'ignore' | undefined;
   readonly stderr?: 'pipe' | 'ignore' | undefined;
   readonly cwd?: string | undefined;
@@ -118,7 +126,10 @@ export type PowerCommandRunner = (
     readonly env?: Readonly<Record<string, string | undefined>> | undefined;
     readonly cwd?: string | undefined;
   },
-) => Promise<Pick<ContainedRunResult, 'exitCode' | 'stdout' | 'stderr' | 'timedOut'>>;
+) => Promise<
+  Pick<ContainedRunResult, 'exitCode' | 'stdout' | 'stderr' | 'timedOut'>
+  & { readonly truncated?: boolean | undefined }
+>;
 
 /** Injectable binary lookup function (default: `Bun.which`). */
 export type WhichFn = (binary: string) => string | null;
@@ -147,7 +158,7 @@ export function defaultPowerChildSpawner(
   return spawnContainedProcess([command, ...args], {
     cwd: resolveSafePowerCwd(options?.cwd),
     env: cleanEnv,
-    stdin: 'ignore',
+    stdin: options?.stdin ?? 'ignore',
     stdout: options?.stdout ?? 'ignore',
     stderr: options?.stderr ?? 'ignore',
     sandboxPolicy: 'host',
@@ -206,10 +217,23 @@ export async function stopPowerChildGracefully(
   });
 }
 
+export interface ProcessListEntry {
+  readonly pid: number;
+  readonly args: string;
+  readonly argv?: readonly string[] | undefined;
+  readonly ownerPidEnv?: number | undefined;
+  /** Stamped owner start token (Linux `/proc/<pid>/stat` starttime ticks or macOS start epoch). */
+  readonly ownerStartTime?: string | undefined;
+  /** Process start token for `pid` itself (numeric ticks/seconds when available). */
+  readonly startTime?: string | undefined;
+}
+
 /** Injectable process-table seams so orphan reapers are fixture-testable. */
 export interface OrphanReaperDeps {
-  readonly listProcesses?: (() => Promise<ReadonlyArray<{ pid: number; args: string }>> | ReadonlyArray<{ pid: number; args: string }>) | undefined;
+  readonly listProcesses?: (() => Promise<ReadonlyArray<ProcessListEntry>> | ReadonlyArray<ProcessListEntry>) | undefined;
   readonly isAlive?: ((pid: number) => boolean) | undefined;
+  /** Optional lookup returning the current start token of `pid` for PID-recycling detection. */
+  readonly getProcessStartTime?: ((pid: number) => string | null) | undefined;
   readonly kill?: ((pid: number) => void) | undefined;
   readonly selfPid?: number | undefined;
 }
@@ -222,6 +246,73 @@ export function pidIsAlive(pid: number): boolean {
     return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * True when `pid` names a live process owned by the current user.
+ * Treats `EPERM` as `false` because a different-UID process cannot be the
+ * same-UID GoodVibes parent daemon that spawned a power child.
+ */
+export function pidIsOwnedAndAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Decide whether a power child's stamped owner is dead or its PID was recycled:
+ * 1. `!isAlive(ownerPid)` -> dead (or different-UID under `pidIsOwnedAndAlive`).
+ * 2. Stamped `ownerStartTime` mismatches live `liveOwnerStartTime` -> recycled PID.
+ * 3. Numeric `liveOwnerStartTime > childStartTime + startTimeSkewTolerance` -> current
+ *    holder of `ownerPid` started after the child -> recycled PID.
+ */
+export function isOwnerDeadOrRecycled(input: {
+  readonly ownerPid: number;
+  readonly isAlive: (pid: number) => boolean;
+  readonly ownerStartTime?: string | undefined;
+  readonly childStartTime?: string | undefined;
+  readonly liveOwnerStartTime?: string | null | undefined;
+  readonly startTimeSkewTolerance?: number | undefined;
+}): boolean {
+  if (!input.isAlive(input.ownerPid)) return true;
+  const liveStart = input.liveOwnerStartTime;
+  if (liveStart !== undefined && liveStart !== null) {
+    if (input.ownerStartTime !== undefined && input.ownerStartTime !== liveStart) {
+      return true;
+    }
+    if (
+      input.childStartTime !== undefined
+      && /^\d+$/.test(input.childStartTime)
+      && /^\d+$/.test(liveStart)
+    ) {
+      try {
+        const tolerance = BigInt(Math.max(0, Math.floor(input.startTimeSkewTolerance ?? 0)));
+        if (BigInt(liveStart) > BigInt(input.childStartTime) + tolerance) {
+          return true;
+        }
+      } catch {
+        // Ignore unparseable values
+      }
+    }
+  }
+  return false;
+}
+
+/** Close a power child's piped stdin (if any) without throwing. */
+export function closePowerChildStdin(child: PowerChildHandle): void {
+  const stdin = child.stdin;
+  if (!stdin || typeof stdin !== 'object') return;
+  if ('end' in stdin && typeof stdin.end === 'function') {
+    try {
+      void stdin.end();
+    } catch {
+      // already closed
+    }
   }
 }
 
@@ -258,6 +349,7 @@ export function stopAllSleepWatchers(): void {
 /** Synchronously signal every live inhibitor and watcher child (safe inside `'exit'`). */
 export function stopAllPowerChildren(): void {
   for (const child of liveInhibitors) {
+    closePowerChildStdin(child);
     try {
       child.kill('SIGTERM');
     } catch {
@@ -266,6 +358,16 @@ export function stopAllPowerChildren(): void {
   }
   liveInhibitors.clear();
   stopAllSleepWatchers();
+}
+
+/** Remove an inhibitor child from process-death tracking without sending an additional signal. */
+export function untrackInhibitorChild(child: PowerChildHandle): void {
+  liveInhibitors.delete(child);
+}
+
+/** Remove a sleep-edge watcher child from process-death tracking without sending an additional signal. */
+export function untrackSleepWatcher(child: PowerChildHandle): void {
+  liveSleepWatchers.delete(child);
 }
 
 /** Register an inhibitor child for process-death cleanup and auto-deregister on exit. */
@@ -277,6 +379,7 @@ export function trackInhibitorChild(child: PowerChildHandle): () => void {
   );
   return () => {
     liveInhibitors.delete(child);
+    closePowerChildStdin(child);
     try {
       child.kill('SIGTERM');
     } catch {

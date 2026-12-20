@@ -75,23 +75,107 @@ export interface OscReplyEvent {
 
 const OSC_INTRO_RE = /\x1b\](?:4;(\d{1,3});|(1[01]);)/;
 const TRAILING_PARTIAL_RE = /\x1b(?:\](?:4(?:;\d{0,3})?|1[01]?)?)?$/;
+const BRACKETED_PASTE_START = '\x1b[200~';
+const BRACKETED_PASTE_END = '\x1b[201~';
+const MAX_PASTE_MARKER_TAIL = 5;
+
+/**
+ * Shared non-buffering bracketed-paste boundary tracker across stdin chunks.
+ * Detects `\x1b[200~` and `\x1b[201~` even when split across arbitrary chunk boundaries
+ * without delaying standalone Esc/CSI keystrokes.
+ */
+export interface BracketedPasteTrackerState {
+  inPaste: boolean;
+  tail: string;
+}
+
+export function createBracketedPasteTrackerState(inPaste = false): BracketedPasteTrackerState {
+  return { inPaste, tail: '' };
+}
+
+function splitByBracketedPaste(
+  chunk: string,
+  state: BracketedPasteTrackerState,
+): Array<{ readonly text: string; readonly pasted: boolean }> {
+  const segments: Array<{ readonly text: string; readonly pasted: boolean }> = [];
+  let pos = 0;
+
+  while (pos < chunk.length) {
+    const marker = state.inPaste ? BRACKETED_PASTE_END : BRACKETED_PASTE_START;
+    let splitEnd = -1;
+    if (state.tail.length > 0) {
+      const maxOverlap = Math.min(state.tail.length, marker.length - 1);
+      for (let k = maxOverlap; k >= 1; k -= 1) {
+        const suffix = state.tail.slice(-k);
+        const needed = marker.slice(k);
+        if (marker.startsWith(suffix) && chunk.startsWith(needed, pos)) {
+          splitEnd = pos + needed.length;
+          break;
+        }
+      }
+    }
+    if (splitEnd !== -1) {
+      segments.push({ text: chunk.slice(pos, splitEnd), pasted: true });
+      state.inPaste = !state.inPaste;
+      state.tail = '';
+      pos = splitEnd;
+      continue;
+    }
+
+    const idx = chunk.indexOf(marker, pos);
+    if (idx === -1) {
+      const rest = chunk.slice(pos);
+      segments.push({ text: rest, pasted: state.inPaste });
+      state.tail = (state.tail + rest).slice(-MAX_PASTE_MARKER_TAIL);
+      break;
+    }
+
+    if (!state.inPaste) {
+      if (idx > pos) {
+        segments.push({ text: chunk.slice(pos, idx), pasted: false });
+      }
+      segments.push({ text: marker, pasted: true });
+      state.inPaste = true;
+      state.tail = '';
+      pos = idx + marker.length;
+    } else {
+      const endPos = idx + marker.length;
+      segments.push({ text: chunk.slice(pos, endPos), pasted: true });
+      state.inPaste = false;
+      state.tail = '';
+      pos = endPos;
+    }
+  }
+
+  return segments;
+}
 
 /**
  * Stream-safe stdin filter intercepting OSC 10/11/4 terminal replies across arbitrary chunk
- * boundaries while forwarding all real user keystrokes untouched in order.
+ * boundaries while forwarding all real user keystrokes and bracketed paste payloads untouched in order.
  */
 export class OscPaletteFilter {
   private pending = '';
-  private inOsc: { readonly kind: 'bg' | 'fg' | 'ansi'; readonly ansiIndex?: number | undefined; buf: string } | null = null;
+  private inOsc: { readonly kind: 'bg' | 'fg' | 'ansi'; readonly ansiIndex?: number | undefined; buf: string; discarding?: boolean | undefined } | null = null;
   private background?: string | undefined;
   private foreground?: string | undefined;
   private readonly ansi: Record<number, string> = {};
   private replyCount = 0;
+  private readonly pasteState: BracketedPasteTrackerState;
 
-  constructor(private readonly onReply?: ((reply: OscReplyEvent) => void) | undefined) {}
+  constructor(
+    private readonly onReply?: ((reply: OscReplyEvent) => void) | undefined,
+    pasteState?: BracketedPasteTrackerState | undefined,
+  ) {
+    this.pasteState = pasteState ?? createBracketedPasteTrackerState();
+  }
 
   getReplyCount(): number {
     return this.replyCount;
+  }
+
+  isInPaste(): boolean {
+    return this.pasteState.inPaste;
   }
 
   hasPendingEscape(): boolean {
@@ -122,9 +206,48 @@ export class OscPaletteFilter {
     this.onReply?.({ kind, ...(ansiIndex !== undefined ? { ansiIndex } : {}), hex });
   }
 
-  /** Feed raw stdin text; returns non-OSC user keystrokes to forward to the key decoder. */
+  /** Feed raw stdin text; returns non-OSC user keystrokes (and untouched bracketed paste) to forward to the key decoder. */
   feed(chunk: string): string {
-    let data = this.pending + chunk;
+    const combined = this.pending + chunk;
+    this.pending = '';
+    if (!combined) return '';
+
+    // If we are mid-OSC, finish or abort that OSC sequence first before splitting on bracketed paste.
+    let remainder = combined;
+    let passthrough = '';
+    if (this.inOsc) {
+      const consumed = this.feedUnpastedSegment(remainder);
+      if (this.pending.length > 0 && !this.pasteState.inPaste) {
+        this.pasteState.tail = '';
+      }
+      return consumed;
+    }
+
+    const segments = splitByBracketedPaste(remainder, this.pasteState);
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i]!;
+      if (seg.pasted) {
+        // Flush any pending bytes before entering paste so byte order is strictly preserved.
+        if (this.pending) {
+          passthrough += this.pending;
+          this.pending = '';
+        }
+        this.inOsc = null;
+        passthrough += seg.text;
+        continue;
+      }
+      const isLast = i === segments.length - 1;
+      passthrough += this.feedUnpastedSegment(seg.text, !isLast);
+    }
+    // If trailing `\x1b` was deferred into `this.pending`, avoid duplicating it in `pasteState.tail`
+    if (this.pending.length > 0 && !this.pasteState.inPaste) {
+      this.pasteState.tail = '';
+    }
+    return passthrough;
+  }
+
+  private feedUnpastedSegment(segment: string, flushTrailingNonOsc = false): string {
+    let data = this.pending + segment;
     this.pending = '';
     let passthrough = '';
 
@@ -156,28 +279,55 @@ export class OscPaletteFilter {
         }
         if (abortIdx !== -1) {
           this.inOsc = null;
-          data = data.slice(abortIdx);
-          continue;
+          const afterAbort = data.slice(abortIdx);
+          // Re-check bracketed paste on aborted tail (e.g. `\x1b[200~` aborted an unterminated OSC)
+          const subSegments = splitByBracketedPaste(afterAbort, this.pasteState);
+          for (let j = 0; j < subSegments.length; j += 1) {
+            const sub = subSegments[j]!;
+            if (sub.pasted) {
+              passthrough += sub.text;
+            } else {
+              passthrough += this.feedUnpastedSegment(sub.text, j < subSegments.length - 1);
+            }
+          }
+          break;
         }
         if (endIdx === -1) {
           // Hold trailing lone ESC in case ST (`\x1b\\`) spans chunk boundary
           if (data.endsWith('\x1b')) {
-            this.inOsc.buf += data.slice(0, -1);
+            if (!this.inOsc.discarding) this.inOsc.buf += data.slice(0, -1);
             this.pending = '\x1b';
-          } else {
+          } else if (!this.inOsc.discarding) {
             this.inOsc.buf += data;
           }
-          if (this.inOsc.buf.length > 128) {
-            // Abort runaway malformed OSC sequence AND discard any held trailing ESC
-            this.inOsc = null;
-            this.pending = '';
+          if (!this.inOsc.discarding && this.inOsc.buf.length > 128) {
+            // Drain runaway oversized OSC sequence until terminator (O(1) memory) instead of
+            // dropping parser state and leaking the remainder as live keystrokes.
+            this.inOsc.buf = '';
+            this.inOsc.discarding = true;
           }
           break;
         }
-        const spec = this.inOsc.buf + data.slice(0, endIdx);
-        this.recordOsc(this.inOsc.kind, spec, this.inOsc.ansiIndex);
+        if (!this.inOsc.discarding) {
+          const spec = this.inOsc.buf + data.slice(0, endIdx);
+          this.recordOsc(this.inOsc.kind, spec, this.inOsc.ansiIndex);
+        }
         this.inOsc = null;
         data = data.slice(endIdx + termLen);
+        // Remainder after a completed OSC reply may contain a full OR split bracketed paste start
+        // (e.g. `\x1b[20` at chunk boundary) — route through `splitByBracketedPaste` whenever `\x1b` is present.
+        if (data.length > 0 && (this.pasteState.inPaste || this.pasteState.tail.length > 0 || data.includes('\x1b'))) {
+          const subSegments = splitByBracketedPaste(data, this.pasteState);
+          for (let j = 0; j < subSegments.length; j += 1) {
+            const sub = subSegments[j]!;
+            if (sub.pasted) {
+              passthrough += sub.text;
+            } else {
+              passthrough += this.feedUnpastedSegment(sub.text, j < subSegments.length - 1);
+            }
+          }
+          break;
+        }
         continue;
       }
 
@@ -197,11 +347,13 @@ export class OscPaletteFilter {
         continue;
       }
 
-      const partial = TRAILING_PARTIAL_RE.exec(data);
-      if (partial && partial[0].length > 0) {
-        passthrough += data.slice(0, partial.index);
-        this.pending = partial[0];
-        break;
+      if (!flushTrailingNonOsc) {
+        const partial = TRAILING_PARTIAL_RE.exec(data);
+        if (partial && partial[0].length > 0) {
+          passthrough += data.slice(0, partial.index);
+          this.pending = partial[0];
+          break;
+        }
       }
 
       passthrough += data;
@@ -245,7 +397,46 @@ export class OscPaletteFilter {
  * Never buffers bytes across chunks so lone `Esc`, `Alt+]`, `Alt+]` + digit, and truncated
  * replies can never wedge or swallow user input.
  */
+export interface SweepPaletteRepliesOptions {
+  /** When true, the chunk starts inside an active bracketed paste; do not sweep until `\x1b[201~`. */
+  readonly inPaste?: boolean | undefined;
+  /** Optional persistent cross-chunk paste boundary state so split `\x1b[200~`/`\x1b[201~` never strip pasted OSC replies. */
+  readonly pasteState?: BracketedPasteTrackerState | undefined;
+}
+
+/**
+ * Sweep complete OSC 10/11/4 palette replies from a stdin chunk while preserving
+ * all other keystrokes, ESC sequences, and bracketed paste payloads untouched.
+ * Never buffers bytes across chunks so lone `Esc`, `Alt+]`, `Alt+]` + digit, and truncated
+ * replies can never wedge or swallow user input, and never parses OSC sequences inside
+ * bracketed paste (`\x1b[200~ ... \x1b[201~`), even when markers split across chunks.
+ */
 export function sweepPaletteReplies(
+  chunk: string,
+  onReply?: (reply: OscReplyEvent) => void,
+  options?: SweepPaletteRepliesOptions,
+): { readonly passthrough: string; readonly replies: readonly OscReplyEvent[] } {
+  const state = options?.pasteState ?? createBracketedPasteTrackerState(Boolean(options?.inPaste));
+  if (options?.pasteState && options.inPaste !== undefined && state.inPaste !== options.inPaste) {
+    state.inPaste = options.inPaste;
+    if (!options.inPaste) state.tail = '';
+  }
+  const segments = splitByBracketedPaste(chunk, state);
+  const replies: OscReplyEvent[] = [];
+  let passthrough = '';
+  for (const seg of segments) {
+    if (seg.pasted) {
+      passthrough += seg.text;
+    } else {
+      const swept = sweepPaletteRepliesUnpasted(seg.text, onReply);
+      passthrough += swept.passthrough;
+      replies.push(...swept.replies);
+    }
+  }
+  return { passthrough, replies };
+}
+
+function sweepPaletteRepliesUnpasted(
   chunk: string,
   onReply?: (reply: OscReplyEvent) => void,
 ): { readonly passthrough: string; readonly replies: readonly OscReplyEvent[] } {
@@ -306,6 +497,7 @@ export async function probeTerminalPalette(options: {
   readonly subscribeInput: (listener: (chunk: string) => void) => () => void;
   readonly onPassthrough?: ((text: string) => void) | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly pasteState?: BracketedPasteTrackerState | undefined;
 }): Promise<TerminalPalette> {
   const timeoutMs = options.timeoutMs ?? PALETTE_PROBE_TIMEOUT_MS;
   return new Promise<TerminalPalette>((resolve) => {
@@ -323,7 +515,7 @@ export async function probeTerminalPalette(options: {
       resolve(filter.getPalette());
     };
 
-    const filter = new OscPaletteFilter();
+    const filter = new OscPaletteFilter(undefined, options.pasteState);
 
     unsubscribe = options.subscribeInput((chunk) => {
       const pass = filter.feed(chunk);

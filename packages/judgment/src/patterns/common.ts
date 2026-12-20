@@ -3,6 +3,7 @@
  * The original first failure is preserved for typed cancellation/refusal.
  */
 export async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  if (items.length === 0) return [];
   const results = new Array<R>(items.length);
   let next = 0;
   let failed = false;
@@ -17,7 +18,8 @@ export async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (it
       }
     }
   };
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+  const safeLimit = Number.isNaN(limit) || limit < 1 ? 1 : limit === Infinity ? items.length : Math.floor(limit);
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(safeLimit, items.length)) }, worker));
   if (failed) throw failure;
   return results;
 }

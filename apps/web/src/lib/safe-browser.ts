@@ -63,11 +63,46 @@ export function safeRemoveSessionStorage(key: string): boolean {
 
 export function safeAtob(encoded: string): string | null {
   try {
-    const clean = encoded.trim();
+    const clean = encoded.replace(/\s+/g, '');
     if (!clean) return '';
     return atob(clean);
   } catch {
     return null;
+  }
+}
+
+/**
+ * Copy text to clipboard safely across secure (HTTPS/localhost) and non-HTTPS
+ * LAN HTTP origins where `navigator.clipboard` is undefined.
+ */
+export async function safeCopyText(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to legacy textarea copy fallback on restricted contexts
+  }
+  try {
+    if (typeof document === 'undefined' || !document.body || typeof document.createElement !== 'function') {
+      return false;
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
   }
 }
 

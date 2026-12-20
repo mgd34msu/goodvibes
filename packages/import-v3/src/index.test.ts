@@ -396,10 +396,11 @@ describe('import-v3', () => {
     }
   });
 
-  test('watcher path normalization allows ..-prefixed filenames inside workspaceRoot while keeping escaping paths untouched', () => {
+  test('watcher path normalization allows ..-prefixed filenames inside workspaceRoot and rejects escaping paths', () => {
     const v3Dir = mkdtempSync(join(tmpdir(), 'gv-v3-watchers-'));
-    const wsDir = join(v3Dir, 'ws');
-    const outsideDir = join(v3Dir, 'outside');
+    const wsBase = mkdtempSync(join(tmpdir(), 'gv-v3-watchers-ws-'));
+    const wsDir = join(wsBase, 'ws');
+    const outsideDir = join(wsBase, 'outside');
     const sink = new EventSink(':memory:');
     try {
       mkdirSync(join(v3Dir, 'shared'), { recursive: true });
@@ -417,17 +418,18 @@ describe('import-v3', () => {
       );
 
       const report = importFromV3({ sourceDir: v3Dir, sink });
-      expect(report.watchersImported).toBe(2);
+      expect(report.watchersImported).toBe(1);
+      expect(report.warnings.some((w) => w.includes('escape.txt'))).toBe(true);
       const rows = sink.db
         .query('SELECT id, path FROM mod_watchers ORDER BY id ASC')
         .all() as Array<{ id: string; path: string }>;
       expect(rows).toEqual([
         { id: 'v3_w1', path: '..env' },
-        { id: 'v3_w2', path: outsideTarget },
       ]);
     } finally {
       sink.close();
       rmSync(v3Dir, { recursive: true, force: true });
+      rmSync(wsBase, { recursive: true, force: true });
     }
   });
 
@@ -464,6 +466,158 @@ describe('import-v3', () => {
       expect(readdirSync(join(gvRoot, 'v3')).sort()).toEqual(['daemon', 'settings.json']);
     } finally {
       rmSync(gvRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('importFromV3 creates mod_templates with scope/project_id schema parity and preserves explicit skill draft governance', () => {
+    const v3Dir = mkdtempSync(join(tmpdir(), 'gv-v3-schema-gov-'));
+    const sink = new EventSink(':memory:');
+    try {
+      mkdirSync(join(v3Dir, 'templates'), { recursive: true });
+      mkdirSync(join(v3Dir, 'skills', 'untrusted-legacy'), { recursive: true });
+      mkdirSync(join(v3Dir, 'skills', 'explicit-approved'), { recursive: true });
+      mkdirSync(join(v3Dir, 'skills', 'builtin-pack'), { recursive: true });
+      mkdirSync(join(v3Dir, 'skills', 'explicit-rejected'), { recursive: true });
+
+      writeFileSync(join(v3Dir, 'templates', 'review.md'), 'Global review {{branch}}.', 'utf8');
+      writeFileSync(
+        join(v3Dir, 'templates.json'),
+        JSON.stringify([
+          { id: 'proj_review', name: 'review', scope: 'project', projectId: 'repo-1', body: 'Project review {{branch}}.' },
+        ]),
+        'utf8',
+      );
+
+      writeFileSync(
+        join(v3Dir, 'skills', 'untrusted-legacy', 'SKILL.md'),
+        '---\nname: untrusted-legacy\ndescription: Third-party v3 skill\ntriggers: [deploy, release]\n---\nUntrusted body.\n',
+        'utf8',
+      );
+      writeFileSync(
+        join(v3Dir, 'skills', 'explicit-approved', 'SKILL.md'),
+        '---\nname: explicit-approved\ndescription: Explicitly approved v3 skill\nreview_state: approved\n---\nApproved body.\n',
+        'utf8',
+      );
+      writeFileSync(
+        join(v3Dir, 'skills', 'builtin-pack', 'SKILL.md'),
+        '---\nname: builtin-pack\ndescription: Builtin v3 skill\nsource_tier: builtin\n---\nBuiltin body.\n',
+        'utf8',
+      );
+      writeFileSync(
+        join(v3Dir, 'skills', 'explicit-rejected', 'SKILL.md'),
+        '---\nname: explicit-rejected\ndescription: Rejected v3 skill\nreview_state: rejected\n---\nRejected body.\n',
+        'utf8',
+      );
+
+      const report = importFromV3({ sourceDir: v3Dir, sink });
+      expect(report.templatesImported).toBe(2);
+      expect(report.skillsImported).toBe(4);
+
+      // 1. mod_templates has scope & project_id columns AND allows global + project templates with the same name
+      const tplCols = sink.db.query<{ name: string }, []>('PRAGMA table_info(mod_templates)').all().map((c) => c.name);
+      expect(tplCols).toContain('scope');
+      expect(tplCols).toContain('project_id');
+      const tplRows = sink.db
+        .query<{ id: string; name: string; scope: string; project_id: string; body: string }, []>(
+          'SELECT id, name, scope, project_id, body FROM mod_templates ORDER BY scope ASC',
+        )
+        .all();
+      expect(tplRows).toEqual([
+        { id: 'v3_tpl_review', name: 'review', scope: 'global', project_id: '', body: 'Global review {{branch}}.' },
+        { id: 'v3_proj_review', name: 'review', scope: 'project', project_id: 'repo-1', body: 'Project review {{branch}}.' },
+      ]);
+
+      // 2. mod_skills never trusts self-attested v3 frontmatter to grant 'approved' or 'builtin'
+      //    (always imports external skills as source_tier='db', review_state='draft' unless explicitly 'rejected')
+      const skillRows = sink.db
+        .query<{ id: string; review_state: string; source_tier: string | null; triggers_json: string }, []>(
+          'SELECT id, review_state, source_tier, triggers_json FROM mod_skills ORDER BY id ASC',
+        )
+        .all();
+      const byId = new Map(skillRows.map((r) => [r.id, r]));
+      expect(byId.get('v3_skill_untrusted-legacy')?.review_state).toBe('draft');
+      expect(byId.get('v3_skill_untrusted-legacy')?.source_tier).toBe('db');
+      expect(byId.get('v3_skill_untrusted-legacy')?.triggers_json).toBe('["deploy","release"]');
+      expect(byId.get('v3_skill_explicit-approved')?.review_state).toBe('draft');
+      expect(byId.get('v3_skill_explicit-approved')?.source_tier).toBe('db');
+      expect(byId.get('v3_skill_builtin-pack')?.review_state).toBe('draft');
+      expect(byId.get('v3_skill_builtin-pack')?.source_tier).toBe('db');
+      expect(byId.get('v3_skill_explicit-rejected')?.review_state).toBe('rejected');
+      expect(byId.get('v3_skill_explicit-rejected')?.source_tier).toBe('db');
+    } finally {
+      sink.close();
+      rmSync(v3Dir, { recursive: true, force: true });
+    }
+  });
+
+  test('archiveLegacyV3ToSubdir preserves ancestor directories containing a nested activeDataDir (depth >= 2)', () => {
+    const gvRoot = mkdtempSync(join(tmpdir(), 'gv-archive-nested-active-'));
+    try {
+      const nestedActive = join(gvRoot, 'profiles', 'prod-v4');
+      mkdirSync(nestedActive, { recursive: true });
+      mkdirSync(join(gvRoot, 'daemon'), { recursive: true });
+      writeFileSync(join(nestedActive, 'goodvibes.db'), 'live-v4-db', 'utf8');
+      writeFileSync(join(gvRoot, 'settings.json'), '{"mode":"ask"}', 'utf8');
+      writeFileSync(join(gvRoot, 'daemon', 'owner-profile.md'), 'Owner', 'utf8');
+
+      const res = archiveLegacyV3ToSubdir(gvRoot, { activeDataDir: nestedActive });
+      expect([...res.archivedEntries].sort()).toEqual(['daemon', 'settings.json']);
+      // `profiles` containing nested `activeDataDir` MUST remain in place and never be moved into `v3/`
+      expect(readdirSync(gvRoot).sort()).toEqual(['profiles', 'v3']);
+      expect(readFileSync(join(nestedActive, 'goodvibes.db'), 'utf8')).toBe('live-v4-db');
+
+      // Refuses if activeDataDir overlaps target `v3/`
+      expect(() => archiveLegacyV3ToSubdir(gvRoot, { activeDataDir: join(gvRoot, 'v3', 'nested') })).toThrow(
+        /overlapping active v4 data directory/i,
+      );
+    } finally {
+      rmSync(gvRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('importFromV3 rejects subdirectories and ancestors of custom sourceDir as workspaces, permission roots, and watchers', () => {
+    const parentDir = mkdtempSync(join(tmpdir(), 'gv-v3-custom-parent-'));
+    const sourceDir = join(parentDir, 'legacy-goodvibes');
+    const validWs = mkdtempSync(join(tmpdir(), 'gv-v3-valid-ws-'));
+    const sink = new EventSink(':memory:');
+    try {
+      mkdirSync(join(sourceDir, 'shared'), { recursive: true });
+      mkdirSync(join(sourceDir, 'daemon'), { recursive: true });
+      writeFileSync(join(sourceDir, 'daemon', 'secrets.enc'), '{"version":1}', 'utf8');
+      writeFileSync(
+        join(sourceDir, 'shared', 'projects.json'),
+        JSON.stringify([
+          { id: 'p_sub', name: 'Leak Daemon', rootPath: join(sourceDir, 'daemon') },
+          { id: 'p_parent', name: 'Leak Parent', rootPath: parentDir },
+          { id: 'p_ok', name: 'Valid Repo', rootPath: validWs },
+        ]),
+        'utf8',
+      );
+      writeFileSync(
+        join(sourceDir, 'shared', 'permission-rules.json'),
+        JSON.stringify([
+          { id: 'r_sub', scope: 'workspace', workspaceRoot: join(sourceDir, 'daemon'), toolName: 'read_file', action: 'allow' },
+        ]),
+        'utf8',
+      );
+      writeFileSync(
+        join(sourceDir, 'shared', 'watchers.json'),
+        JSON.stringify([
+          { id: 'w_sub', workspaceRoot: join(sourceDir, 'daemon'), path: join(sourceDir, 'daemon', 'secrets.enc'), label: 'Leak' },
+        ]),
+        'utf8',
+      );
+
+      const report = importFromV3({ sourceDir, sink });
+      expect(report.projectsImported).toBe(1);
+      expect(report.permissionRulesImported).toBe(0);
+      expect(report.watchersImported).toBe(0);
+      expect(report.warnings.some((w) => w.includes('Refused v3 state directory'))).toBe(true);
+      expect(sink.listProjects().map((p) => p.id)).toEqual(['p_ok']);
+    } finally {
+      sink.close();
+      rmSync(parentDir, { recursive: true, force: true });
+      rmSync(validWs, { recursive: true, force: true });
     }
   });
 });

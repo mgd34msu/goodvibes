@@ -280,6 +280,15 @@ export function describeDeployedResources(
     if (record.access.appId) {
       out.push({ kind: 'access-application', id: record.access.appId, message: `Access application protecting ${record.access.hostname}` });
     }
+    for (const retiredId of record.access.retiredAppIds ?? []) {
+      if (retiredId && retiredId !== record.access.appId) {
+        out.push({
+          kind: 'access-application',
+          id: retiredId,
+          message: `Retired Access application ${retiredId}`,
+        });
+      }
+    }
     if (record.access.serviceTokenId) {
       out.push({ kind: 'access-service-token', id: record.access.serviceTokenId, message: `Access service token ${record.access.serviceTokenId}` });
     }

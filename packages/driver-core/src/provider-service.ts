@@ -1,5 +1,12 @@
 import type { DriverId } from '@goodvibes/contracts';
-import type { AgentDriver, DriverAuthFlowSnapshot, DriverAuthStatus, DriverModelInfo, DriverUsageLimits } from './index.ts';
+import {
+  sanitizeDriverErrorText,
+  type AgentDriver,
+  type DriverAuthFlowSnapshot,
+  type DriverAuthStatus,
+  type DriverModelInfo,
+  type DriverUsageLimits,
+} from './index.ts';
 
 /**
  * Harness Provider Service lifted from `main@0793f5bee:harnesses/provider-service.ts`:
@@ -32,6 +39,8 @@ export class HarnessProviderService {
   private readonly inflightUsage = new Map<string, Promise<DriverUsageLimits>>();
   private readonly inflightModels = new Map<string, Promise<readonly DriverModelInfo[]>>();
   private readonly generations = new Map<string, number>();
+  private readonly usageProbeSeq = new Map<string, number>();
+  private readonly modelsProbeSeq = new Map<string, number>();
   private readonly now: () => number;
 
   constructor(
@@ -54,6 +63,8 @@ export class HarnessProviderService {
     const key = this.cacheKey(driverId, profileId);
     const nextGen = (this.generations.get(key) ?? 0) + 1;
     this.generations.set(key, nextGen);
+    this.usageProbeSeq.set(key, (this.usageProbeSeq.get(key) ?? 0) + 1);
+    this.modelsProbeSeq.set(key, (this.modelsProbeSeq.get(key) ?? 0) + 1);
     this.usageCache.delete(key);
     this.modelsCache.delete(key);
     this.inflightUsage.delete(key);
@@ -61,13 +72,20 @@ export class HarnessProviderService {
     return nextGen;
   }
 
-  /** Ingest a streamed/partial usage update from an active harness turn into cache without clobbering full snapshots. */
+  /** Ingest a streamed/partial usage update from an active harness turn into cache without clobbering full snapshots or extending stale window TTLs. */
   ingestLiveUsage(driverId: DriverId, usage: DriverUsageLimits, profileId?: string): void {
     if (!usage.available) return;
     const key = this.cacheKey(driverId, profileId);
     const gen = this.generations.get(key) ?? 0;
+    const now = this.now();
     const existing = this.usageCache.get(key);
-    if (existing && existing.generation === gen && usage.partial && !existing.usage.partial) {
+    if (
+      existing
+      && existing.generation === gen
+      && usage.partial
+      && !existing.usage.partial
+      && now - existing.cachedAt < HARNESS_USAGE_CACHE_TTL_MS
+    ) {
       const mergedByKey = new Map<string, (typeof usage.windows)[number]>();
       for (const w of existing.usage.windows) {
         mergedByKey.set(w.label.toLowerCase(), w);
@@ -75,21 +93,27 @@ export class HarnessProviderService {
       for (const w of usage.windows) {
         mergedByKey.set(w.label.toLowerCase(), w);
       }
+      const mergedWindows = [...mergedByKey.values()];
+      const rebuiltSummary = mergedWindows.length > 0
+        ? mergedWindows.map((w) => `${w.label}: ${w.usedPct}%`).join(' · ')
+        : (existing.usage.summary ?? usage.summary);
       this.usageCache.set(key, {
         usage: {
           ...existing.usage,
-          windows: [...mergedByKey.values()],
-          summary: usage.summary || existing.usage.summary,
+          windows: mergedWindows,
+          ...(rebuiltSummary !== undefined ? { summary: rebuiltSummary } : {}),
           partial: false,
         },
-        cachedAt: this.now(),
+        // Keep the original full-snapshot `cachedAt` so partial updates never indefinitely
+        // extend the TTL of stale unrefreshed windows.
+        cachedAt: existing.cachedAt,
         generation: gen,
       });
       return;
     }
     this.usageCache.set(key, {
       usage,
-      cachedAt: this.now(),
+      cachedAt: now,
       generation: gen,
     });
   }
@@ -127,12 +151,15 @@ export class HarnessProviderService {
     }
 
     const startGen = this.generations.get(key) ?? 0;
+    const probeSeq = (this.usageProbeSeq.get(key) ?? 0) + 1;
+    this.usageProbeSeq.set(key, probeSeq);
     const promise = (async (): Promise<DriverUsageLimits> => {
       try {
         const result = await driver.probeUsage!({ profileId: options?.profileId });
-        // Never cache stale-generation results or transient probe failures / unauthenticated snapshots
+        // Never cache stale-generation or superseded-probe results or transient probe failures / unauthenticated snapshots
         if (
           (this.generations.get(key) ?? 0) === startGen
+          && this.usageProbeSeq.get(key) === probeSeq
           && result.available
           && !result.probeFailed
           && !result.unauthenticated
@@ -149,7 +176,7 @@ export class HarnessProviderService {
           driverId,
           available: false,
           probeFailed: true,
-          summary: err instanceof Error ? err.message : String(err),
+          summary: sanitizeDriverErrorText(err) || 'Usage probe failed',
           windows: [],
         };
       }
@@ -188,6 +215,8 @@ export class HarnessProviderService {
     }
 
     const startGen = this.generations.get(key) ?? 0;
+    const probeSeq = (this.modelsProbeSeq.get(key) ?? 0) + 1;
+    this.modelsProbeSeq.set(key, probeSeq);
     const promise = (async (): Promise<readonly DriverModelInfo[]> => {
       let models: readonly DriverModelInfo[];
       if (driver.probeModels) {
@@ -196,7 +225,11 @@ export class HarnessProviderService {
         const status = await driver.probeStatus();
         models = status.models.map((id) => ({ id, displayName: id }));
       }
-      if ((this.generations.get(key) ?? 0) === startGen && models.length > 0) {
+      if (
+        (this.generations.get(key) ?? 0) === startGen
+        && this.modelsProbeSeq.get(key) === probeSeq
+        && models.length > 0
+      ) {
         this.modelsCache.set(key, {
           models,
           cachedAt: this.now(),

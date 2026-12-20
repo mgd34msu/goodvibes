@@ -1,5 +1,5 @@
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { centerDisplay, getDisplayWidth, truncateDisplay } from './width.ts';
+import { centerDisplay, getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, truncateDisplay } from './width.ts';
 
 /**
  * GoodVibes vaporwave splash banner lifted from v3 (`splash-lines.ts` + `conversation-rendering.ts`).
@@ -152,15 +152,15 @@ function paintGradientRow(line: string, bold = true): string {
   const totalWidth = Math.max(1, getDisplayWidth(content));
   let out = ' '.repeat(trimmedStart);
   let col = 0;
-  for (const ch of content) {
-    const cp = ch.codePointAt(0) ?? 32;
-    const cw = cp === 0x3000 ? 2 : getDisplayWidth(ch);
-    if (ch === ' ') {
+  for (const g of segmentGraphemes(content)) {
+    const cp = g.codePointAt(0) ?? 32;
+    const cw = cp === 0x3000 ? 2 : graphemeDisplayWidth(g);
+    if (g === ' ') {
       out += ' ';
     } else {
       const factor = totalWidth > 1 ? col / (totalWidth - 1) : 0;
       const rgb = interpolateHexRgb(SPLASH_GRADIENT.start, SPLASH_GRADIENT.end, factor);
-      out += `\x1b[${bold ? '1;' : ''}38;2;${rgb.r};${rgb.g};${rgb.b}m${ch}`;
+      out += `\x1b[${bold ? '1;' : ''}38;2;${rgb.r};${rgb.g};${rgb.b}m${g}`;
     }
     col += Math.max(1, cw);
   }

@@ -949,4 +949,44 @@ describe('driver-acp', () => {
     expect(stopCalledCount).toBe(2);
     expect(getStopGenMap(host).size).toBe(0);
   });
+
+  test('AcpAgentDriver enforces requireOsContainment boundary and upgrades host sandboxPolicy to contain', async () => {
+    const capturedOpts: Array<{ readonly boundary?: string | undefined; readonly sandboxPolicy?: string | undefined }> = [];
+    const makeFakeSpawnContained = (): NonNullable<ConstructorParameters<typeof AcpAgentDriver>[0]>['spawnContainedImpl'] =>
+      ((_cmd, opts) => {
+        capturedOpts.push({ boundary: opts.boundary, sandboxPolicy: opts.sandboxPolicy });
+        throw new Error('stopped_after_capture');
+      }) as NonNullable<ConstructorParameters<typeof AcpAgentDriver>[0]>['spawnContainedImpl'];
+
+    // Default (requireOsContainment unset): boundary is 'host-allowed'
+    const defaultDriver = new AcpAgentDriver({
+      command: ['echo', 'acp'],
+      spawnContainedImpl: makeFakeSpawnContained(),
+    });
+    await expect(defaultDriver.startSession({ sessionId: 's_def', cwd: '/tmp' })).rejects.toThrow('stopped_after_capture');
+    expect(capturedOpts.at(-1)).toEqual({ boundary: 'host-allowed', sandboxPolicy: 'contain' });
+
+    // Static requireOsContainment: true => boundary 'required' and upgrades 'host' to 'contain'
+    const strictDriver = new AcpAgentDriver({
+      command: ['echo', 'acp'],
+      requireOsContainment: true,
+      sandboxPolicy: 'host',
+      spawnContainedImpl: makeFakeSpawnContained(),
+    });
+    await expect(strictDriver.startSession({ sessionId: 's_strict', cwd: '/tmp', sandboxPolicy: 'host' })).rejects.toThrow('stopped_after_capture');
+    expect(capturedOpts.at(-1)).toEqual({ boundary: 'required', sandboxPolicy: 'contain' });
+
+    // Dynamic predicate requireOsContainment: () => boolean honors live policy state
+    let enforced = false;
+    const dynamicDriver = new AcpAgentDriver({
+      command: ['echo', 'acp'],
+      requireOsContainment: () => enforced,
+      spawnContainedImpl: makeFakeSpawnContained(),
+    });
+    await expect(dynamicDriver.startSession({ sessionId: 's_dyn_1', cwd: '/tmp' })).rejects.toThrow('stopped_after_capture');
+    expect(capturedOpts.at(-1)?.boundary).toBe('host-allowed');
+    enforced = true;
+    await expect(dynamicDriver.startSession({ sessionId: 's_dyn_2', cwd: '/tmp' })).rejects.toThrow('stopped_after_capture');
+    expect(capturedOpts.at(-1)?.boundary).toBe('required');
+  });
 });

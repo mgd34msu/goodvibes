@@ -92,11 +92,13 @@ export interface OAuthFetchOptions {
 
 /**
  * Derive the daemon-scoped SecretStore key for an MCP server's OAuth token record:
- * `GOODVIBES_MCP_OAUTH_<NAME>` (with 12-hex SHA-256 suffix when `serverName` contains non-alphanumerics).
+ * `GOODVIBES_MCP_OAUTH_<NAME>` (with 12-hex SHA-256 suffix whenever `serverName` contains
+ * uppercase letters, non-alphanumerics, or a trailing 12-hex hash-shaped segment so
+ * case-sensitive MCP server IDs like `"github"` and `"GitHub"` can never collide).
  */
 export function mcpOAuthSecretKey(serverName: string): string {
   const clean = serverName.trim();
-  if (/^[A-Za-z0-9_]+$/.test(clean)) {
+  if (/^[a-z0-9_]+$/.test(clean) && !/_[0-9a-f]{12}$/.test(clean)) {
     return `GOODVIBES_MCP_OAUTH_${clean.toUpperCase()}`;
   }
   const slug = clean.replace(/[^A-Za-z0-9]+/g, '_').replace(/^_+|_+$/g, '').toUpperCase() || 'SERVER';
@@ -803,10 +805,14 @@ export async function refreshMcpOAuthTokens(
     throw new Error('MCP OAuth client_secret has expired; re-registration is required.');
   }
 
+  // Key both in-process single-flight and cross-process exclusive file lock on the token family
+  // (issuer, clientId, resource) rather than refreshToken digest so callers holding older vs rotated
+  // refresh tokens serialize before reading loadLatestToken() and never double-spend a rotating token.
   const key = `${token.issuer}::${token.clientId}::${token.resource}`;
   const existing = inFlightMcpRefreshes.get(key);
   if (existing) {
-    return existing;
+    const updated = await existing;
+    return updated;
   }
 
   const doRefresh = async (): Promise<McpOAuthTokenRecord> => {
@@ -859,7 +865,7 @@ export async function refreshMcpOAuthTokens(
       return updated;
     };
     if (opts?.lockDir) {
-      const lockFile = join(opts.lockDir, `mcp-oauth-refresh-${createHash('sha256').update(key).digest('hex').slice(0, 12)}.lock`);
+      const lockFile = join(opts.lockDir, `mcp-oauth-refresh-${createHash('sha256').update(key).digest('hex').slice(0, 24)}.lock`);
       return withExclusiveFileLock(lockFile, run);
     }
     return run();

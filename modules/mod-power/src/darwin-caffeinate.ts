@@ -14,17 +14,21 @@
  *   `IOPMrootDomain` `System Sleep` / `System Wake` transitions.
  */
 import { existsSync } from 'node:fs';
+import { basename } from 'node:path';
 import {
   defaultPowerChildSpawner,
   defaultPowerCommandRunner,
   defaultWhich,
-  pidIsAlive,
+  isOwnerDeadOrRecycled,
+  pidIsOwnedAndAlive,
   stopPowerChildGracefully,
   trackInhibitorChild,
+  untrackInhibitorChild,
   type OrphanReaperDeps,
   type PowerChildHandle,
   type PowerChildSpawner,
   type PowerCommandRunner,
+  type ProcessListEntry,
   type WhichFn,
 } from './child-hygiene.ts';
 import { watchSleepEdge } from './sleep-edge-watch.ts';
@@ -42,7 +46,53 @@ export const PMSET_PATH = '/usr/bin/pmset';
 export const PS_PATH = '/bin/ps';
 
 const DEFAULT_START_PROBE_MS = 300;
-const SLEEP_WATCH_OWNER_PID = /GoodvibesSleepWatchOwner(\d+)/;
+const QUOTED_SLEEP_WATCH_OWNER_STAMP = /"GoodvibesSleepWatchOwner(\d+)(?::(\d+))?"/;
+const UNQUOTED_SLEEP_WATCH_OWNER_STAMP = /(?:^|[\s=])GoodvibesSleepWatchOwner(\d+)(?::(\d+))?(?:[\s)'";,]|$)/;
+const PS_ELAPSED_RE = /^(?:(\d+)-)?(?:(\d{1,2}):)?(\d{1,2}):(\d{2})$/;
+const DARWIN_PS_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
+const DARWIN_START_TIME_SKEW_TOLERANCE_SEC = 2;
+
+/**
+ * Extract stamped owner PID (and optional start token) from a macOS `log stream`
+ * command line. When the predicate uses the quoted `"GoodvibesSleepWatchOwner..."`
+ * form, requires the closing `"` so a truncated line can never match a prefix PID.
+ */
+export function extractDarwinSleepWatchOwner(
+  args: string,
+): { readonly ownerPid: number; readonly ownerStartTime?: string | undefined } | null {
+  if (args.includes('"GoodvibesSleepWatchOwner')) {
+    const match = QUOTED_SLEEP_WATCH_OWNER_STAMP.exec(args);
+    if (!match) return null;
+    const ownerPid = Number(match[1]);
+    if (!Number.isInteger(ownerPid) || ownerPid <= 1) return null;
+    return {
+      ownerPid,
+      ...(match[2] !== undefined ? { ownerStartTime: match[2] } : {}),
+    };
+  }
+  const match = UNQUOTED_SLEEP_WATCH_OWNER_STAMP.exec(args);
+  if (!match) return null;
+  const ownerPid = Number(match[1]);
+  if (!Number.isInteger(ownerPid) || ownerPid <= 1) return null;
+  return {
+    ownerPid,
+    ...(match[2] !== undefined ? { ownerStartTime: match[2] } : {}),
+  };
+}
+
+/** Parse POSIX `ps -o etime=` (`[[dd-]hh:]mm:ss`) into elapsed seconds. */
+export function parsePsElapsedSeconds(raw: string): number | null {
+  const match = PS_ELAPSED_RE.exec(raw.trim());
+  if (!match) return null;
+  const days = match[1] !== undefined ? Number(match[1]) : 0;
+  const hours = match[2] !== undefined ? Number(match[2]) : 0;
+  const minutes = Number(match[3]);
+  const seconds = Number(match[4]);
+  if (!Number.isFinite(days) || !Number.isFinite(hours) || !Number.isFinite(minutes) || !Number.isFinite(seconds)) {
+    return null;
+  }
+  return (((days * 24) + hours) * 60 + minutes) * 60 + seconds;
+}
 
 /** Parse `pmset -g ps` output ("Now drawing from 'AC Power' | 'Battery Power' | 'UPS Power'"). */
 export function parsePmsetPowerSource(output: string): PowerSourceKind {
@@ -80,10 +130,14 @@ export function caffeinateArgs(
 }
 
 /** Build `log stream` argv for the macOS kernel sleep/wake transition watcher. */
-export function darwinSleepWatchArgs(ownerPid: number): string[] {
+export function darwinSleepWatchArgs(ownerPid: number, ownerStartSec?: number): string[] {
+  const ownerTag =
+    ownerStartSec !== undefined && Number.isFinite(ownerStartSec) && ownerStartSec >= 0
+      ? `GoodvibesSleepWatchOwner${ownerPid}:${Math.floor(ownerStartSec)}`
+      : `GoodvibesSleepWatchOwner${ownerPid}`;
   const predicate = 'process == "kernel"'
     + ' AND (eventMessage BEGINSWITH "System " OR eventMessage BEGINSWITH "PMRD: System ")'
-    + ` AND NOT (eventMessage == "GoodvibesSleepWatchOwner${ownerPid}")`;
+    + ` AND NOT (eventMessage == "${ownerTag}")`;
   return ['stream', '--style', 'ndjson', '--predicate', predicate];
 }
 
@@ -119,19 +173,39 @@ async function listDarwinProcesses(
   runCommand: PowerCommandRunner,
   env?: Readonly<Record<string, string | undefined>>,
   cwd?: string,
-): Promise<ReadonlyArray<{ pid: number; args: string }>> {
+): Promise<ReadonlyArray<ProcessListEntry>> {
   try {
-    const res = await runCommand([PS_PATH, '-axww', '-o', 'pid=,args='], {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+    const psArgs = uid !== undefined
+      ? [PS_PATH, '-u', String(uid), '-ww', '-o', 'pid=,etime=,args=']
+      : [PS_PATH, '-axww', '-o', 'pid=,etime=,args='];
+    const res = await runCommand(psArgs, {
       timeoutMs: 5_000,
-      maxOutputBytes: 512 * 1024,
+      maxOutputBytes: DARWIN_PS_MAX_OUTPUT_BYTES,
       env,
       cwd,
     });
     if (res.exitCode !== 0) return [];
-    const rows: Array<{ pid: number; args: string }> = [];
-    for (const line of res.stdout.split('\n')) {
-      const match = /^\s*(\d+)\s+(.+)$/.exec(line);
-      if (match) rows.push({ pid: Number(match[1]), args: match[2]! });
+    const lines = res.stdout.split('\n');
+    // If output hit maxOutputBytes, the final line may be cut mid-PID; drop it so
+    // a truncated prefix can never be mistaken for a dead owner PID.
+    if (res.truncated) {
+      lines.pop();
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    const rows: ProcessListEntry[] = [];
+    for (const line of lines) {
+      const threeCol = /^\s*(\d+)\s+([0-9:-]+)\s+(.+)$/.exec(line);
+      if (threeCol) {
+        const elapsed = parsePsElapsedSeconds(threeCol[2]!);
+        if (elapsed !== null) {
+          const startTime = String(Math.max(0, nowSec - elapsed));
+          rows.push({ pid: Number(threeCol[1]), args: threeCol[3]!, startTime });
+          continue;
+        }
+      }
+      const twoCol = /^\s*(\d+)\s+(.+)$/.exec(line);
+      if (twoCol) rows.push({ pid: Number(twoCol[1]), args: twoCol[2]! });
     }
     return rows;
   } catch {
@@ -140,7 +214,8 @@ async function listDarwinProcesses(
 }
 
 /**
- * Reap orphaned macOS `log stream` watchers whose stamped owner PID is dead.
+ * Reap orphaned macOS `log stream` watchers whose stamped owner PID is dead or
+ * recycled (different UID or newer start time).
  * (`caffeinate -w <pid>` exits automatically on owner death.)
  */
 export async function reapOrphanedDarwinSleepWatchers(
@@ -152,25 +227,45 @@ export async function reapOrphanedDarwinSleepWatchers(
   },
 ): Promise<number> {
   const listProcesses = deps.listProcesses ?? (() => listDarwinProcesses(runCommand, options?.env, options?.cwd));
-  const isAlive = deps.isAlive ?? pidIsAlive;
+  const isAlive = deps.isAlive ?? pidIsOwnedAndAlive;
   const kill = deps.kill ?? ((pid: number) => { process.kill(pid, 'SIGTERM'); });
   const selfPid = deps.selfPid ?? process.pid;
 
-  let rows: ReadonlyArray<{ pid: number; args: string }>;
+  let rows: ReadonlyArray<ProcessListEntry>;
   try {
     rows = await listProcesses();
   } catch {
     return 0;
   }
 
+  const startTimeByPid = new Map<number, string>();
+  for (const row of rows) {
+    if (row.startTime !== undefined) startTimeByPid.set(row.pid, row.startTime);
+  }
+  const getStartTime = deps.getProcessStartTime ?? ((pid: number) => startTimeByPid.get(pid) ?? null);
+
   let reaped = 0;
   for (const row of rows) {
     if (row.pid === selfPid || row.pid <= 1) continue;
-    if (!row.args.includes('log') || !row.args.includes('stream')) continue;
-    const match = SLEEP_WATCH_OWNER_PID.exec(row.args);
-    if (!match) continue;
-    const ownerPid = Number(match[1]);
-    if (ownerPid === selfPid || isAlive(ownerPid)) continue;
+    const tokens = row.argv && row.argv.length > 0 ? row.argv : row.args.trim().split(/\s+/);
+    const execPath = tokens[0] ?? '';
+    const execBase = basename(execPath);
+    if ((execPath !== LOG_PATH && execBase !== 'log') || tokens[1] !== 'stream') continue;
+    const stamped = extractDarwinSleepWatchOwner(row.args);
+    if (!stamped) continue;
+    const { ownerPid } = stamped;
+    if (ownerPid === selfPid) continue;
+    const liveOwnerStartTime = isAlive(ownerPid) ? getStartTime(ownerPid) : null;
+    if (!isOwnerDeadOrRecycled({
+      ownerPid,
+      isAlive,
+      ownerStartTime: stamped.ownerStartTime ?? row.ownerStartTime,
+      childStartTime: row.startTime,
+      liveOwnerStartTime,
+      startTimeSkewTolerance: DARWIN_START_TIME_SKEW_TOLERANCE_SEC,
+    })) {
+      continue;
+    }
     try {
       kill(row.pid);
       reaped += 1;
@@ -369,7 +464,7 @@ export function createDarwinCaffeinateSeam(
         () => {
           if (released || lost) return;
           lost = true;
-          untrack();
+          untrackInhibitorChild(child);
           for (const cb of lostCallbacks.splice(0)) {
             try { cb(); } catch { /* isolate */ }
           }
@@ -377,7 +472,7 @@ export function createDarwinCaffeinateSeam(
         () => {
           if (released || lost) return;
           lost = true;
-          untrack();
+          untrackInhibitorChild(child);
           for (const cb of lostCallbacks.splice(0)) {
             try { cb(); } catch { /* isolate */ }
           }
@@ -393,8 +488,11 @@ export function createDarwinCaffeinateSeam(
           if (released) return Promise.resolve();
           released = true;
           lostCallbacks.length = 0;
-          untrack();
-          releasePromise = stopPowerChildGracefully(child).catch(() => undefined);
+          releasePromise = stopPowerChildGracefully(child)
+            .catch(() => undefined)
+            .finally(() => {
+              untrackInhibitorChild(child);
+            });
           return releasePromise;
         },
         releaseNow: () => {
@@ -418,7 +516,7 @@ export function createDarwinCaffeinateSeam(
       };
     },
 
-    onPrepareForSleep(callback, onWatcherOff): () => void {
+    onPrepareForSleep(callback, onWatcherOff): () => void | Promise<void> {
       const resolvedLog = resolveBin(logBin, 'log');
       if (!resolvedLog) {
         try {

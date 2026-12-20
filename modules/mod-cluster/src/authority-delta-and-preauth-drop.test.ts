@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { describe, expect, test } from 'bun:test';
 import type { EventEnvelope, ModuleContext, RpcMethodRegistration } from '@goodvibes/contracts';
+import { encryptGroupPayload } from './group-crypto.ts';
 import {
   AUTHORITY_KEY_EPOCH_CONTEXT,
   AUTHORITY_SEAL_CONTEXT,
@@ -529,13 +530,26 @@ describe('mod-cluster regression suite', () => {
     });
 
     // 1. sealedEntries[node-b] encrypted for WRONG recipient key -> MUST fail closed (NOT silently apply public entries!)
+    const wrongKeyDek = generateSymmetricGroupKey();
     const badSealedEntriesDelta = signDelta({
       groupId,
       senderNodeId: 'node-a',
       entries: [publicGroupEntry],
       sealedEntries: {
-        'node-b': sealForMember(keysOther.agreementPublicPem, JSON.stringify([sensitiveJob]), AUTHORITY_SEAL_CONTEXT),
+        'node-b': sealForMember(
+          keysOther.agreementPublicPem,
+          wrongKeyDek,
+          AUTHORITY_SEAL_CONTEXT,
+          `${groupId}:node-a`,
+        ),
       },
+      sealedEntriesCiphertext: encryptGroupPayload({
+        groupKeyBase64Url: wrongKeyDek,
+        groupId,
+        gen: 1,
+        plaintext: JSON.stringify([sensitiveJob]),
+        aad: `${AUTHORITY_SEAL_CONTEXT}:${groupId}:node-a`,
+      }),
     });
     const res1 = verifyAndApplyAuthorityDelta({
       doc: baseDoc,
@@ -578,6 +592,7 @@ describe('mod-cluster regression suite', () => {
           keysOther.agreementPublicPem,
           JSON.stringify({ gen: 2, keyBase64Url: generateSymmetricGroupKey() }),
           AUTHORITY_KEY_EPOCH_CONTEXT,
+          `${groupId}:node-a`,
         ),
       },
     });
@@ -602,6 +617,7 @@ describe('mod-cluster regression suite', () => {
           keysB.agreementPublicPem,
           JSON.stringify({ gen: 0, keyBase64Url: '' }),
           AUTHORITY_KEY_EPOCH_CONTEXT,
+          `${groupId}:node-a`,
         ),
       },
     });

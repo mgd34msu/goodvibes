@@ -24,6 +24,7 @@ export type DaemonWsUrlValidation =
       readonly ok: true;
       readonly wsUrl: string;
       readonly httpOrigin: string;
+      readonly httpBaseUrl: string;
       readonly isSameOrigin: boolean;
       readonly isLoopback: boolean;
       readonly isTls: boolean;
@@ -84,7 +85,9 @@ export function parseSafeDaemonUrl(raw: string): URL | null {
  * Centrally validates and normalizes a daemon WebSocket/HTTP URL:
  * - Rejects malformed URLs, embedded credentials, and non-HTTP(S)/WS(S) schemes.
  * - Rejects plaintext `ws://` / `http://` targets unless loopback or same-origin.
- * - Flags `crossOriginWarning` when target differs from the current HTTP(S) origin and is non-loopback.
+ * - Flags `crossOriginWarning` when target differs from the current HTTP(S) origin
+ *   (including cross-port or cross-origin loopback targets in HTTP(S) browsers),
+ *   or when targeting non-loopback hosts outside an HTTP(S) origin.
  */
 export function validateDaemonWsUrl(raw: string): DaemonWsUrlValidation {
   const parsed = parseSafeDaemonUrl(raw);
@@ -113,25 +116,77 @@ export function validateDaemonWsUrl(raw: string): DaemonWsUrlValidation {
     };
   }
 
-  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  const cleanPath = parsed.pathname.replace(/\/index\.html?$/i, '').replace(/\/+$/, '');
   const wsPath = cleanPath.endsWith('/ws') ? cleanPath : `${cleanPath}/ws`;
   const wsUrl = `${isTls ? 'wss:' : 'ws:'}//${parsed.host}${wsPath}`;
+  const basePath = cleanPath.replace(/\/ws$/, '');
+  const httpBaseUrl = `${httpOrigin}${basePath}`;
 
   return {
     ok: true,
     wsUrl,
     httpOrigin,
+    httpBaseUrl,
     isSameOrigin,
     isLoopback,
     isTls,
-    crossOriginWarning: !isSameOrigin && !isLoopback,
+    crossOriginWarning: currentOrigin !== undefined ? !isSameOrigin : !isLoopback,
   };
 }
 
-function defaultSameOriginWsUrl(): string {
+let lastDiscoveredLocalDaemonWsUrl: string | null = null;
+
+/** Returns the last auto-discovered local desktop daemon WebSocket URL (if any). */
+export function getLastDiscoveredLocalDaemonWsUrl(): string | null {
+  return lastDiscoveredLocalDaemonWsUrl;
+}
+
+/**
+ * Derive the reverse-proxy subpath base (e.g. `'/goodvibes'` for `https://proxy.example/goodvibes/`
+ * or `''` for origin-root `/`) from `pathname` (defaulting to `window.location.pathname`).
+ */
+export function getAppBasePath(pathname?: string): string {
+  const raw = pathname ?? (typeof window !== 'undefined' ? window.location?.pathname : undefined);
+  if (!raw || raw === '/') return '';
+  const cleaned = raw
+    .replace(/\/index\.html?$/i, '')
+    .replace(/\/+$/, '');
+  return cleaned === '/' ? '' : cleaned;
+}
+
+/**
+ * Verify that a Service Worker `postMessage` payload's `swScope` belongs to this
+ * WebUI instance's own reverse-proxy subpath scope (preventing cross-instance/subpath
+ * leakage when multiple apps share an origin).
+ */
+export function matchesCurrentSwScope(swScope: unknown): boolean {
+  if (typeof swScope !== 'string' || !swScope.trim()) return true;
+  const raw = swScope.trim();
+  let pathname = raw;
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const parsed = new URL(raw);
+      if (
+        typeof window !== 'undefined' &&
+        window.location?.origin &&
+        window.location.origin !== 'null' &&
+        parsed.origin !== window.location.origin
+      ) {
+        return false;
+      }
+      pathname = parsed.pathname;
+    } catch {
+      return false;
+    }
+  }
+  return getAppBasePath(pathname) === getAppBasePath();
+}
+
+export function defaultSameOriginWsUrl(): string {
   if (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http') && window.location.host) {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${proto}//${window.location.host}/ws`;
+    const basePath = getAppBasePath();
+    return `${proto}//${window.location.host}${basePath}/ws`;
   }
   return 'ws://127.0.0.1:4878/ws';
 }
@@ -155,7 +210,10 @@ function scrubSensitiveQueryParams(): { readonly queryWs: string | null; readonl
   return { queryWs, queryToken };
 }
 
-export async function resolveDaemonConnection(): Promise<ResolvedDaemonConnection> {
+export async function resolveDaemonConnection(opts?: {
+  readonly signal?: AbortSignal | undefined;
+}): Promise<ResolvedDaemonConnection> {
+  const signal = opts?.signal;
   const { queryWs, queryToken } = scrubSensitiveQueryParams();
   let blockedExternalWs: ResolvedDaemonConnection['blockedExternalWs'];
 
@@ -193,16 +251,23 @@ export async function resolveDaemonConnection(): Promise<ResolvedDaemonConnectio
     // Clear corrupt/invalid persisted URL so reload recovery is never wedged
     safeRemoveSessionStorage('gv_ws_url');
     safeRemoveSessionStorage('gv_ws_token');
+    safeRemoveSessionStorage('gv_env_id');
+    safeRemoveSessionStorage('gv_env_label');
   }
 
   if (isTauriDesktop()) {
     // Retry briefly so an auto-started local daemon has time to write daemon.json on cold boot
     for (let attempt = 0; attempt < 16; attempt += 1) {
+      if (signal?.aborted) break;
       try {
         const info = await invokeTauri<DaemonDiscoveryInfo>('discover_daemon');
+        if (signal?.aborted) break;
         if (info?.wsUrl) {
           const validated = validateDaemonWsUrl(info.wsUrl);
           if (validated.ok) {
+            if (validated.isLoopback) {
+              lastDiscoveredLocalDaemonWsUrl = validated.wsUrl;
+            }
             return {
               wsUrl: validated.wsUrl,
               token: info.token,
@@ -213,8 +278,18 @@ export async function resolveDaemonConnection(): Promise<ResolvedDaemonConnectio
       } catch {
         // Wait briefly before retrying
       }
-      if (attempt < 15) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 250));
+      if (attempt < 15 && !signal?.aborted) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+          }, 250);
+          const onAbort = (): void => {
+            clearTimeout(timer);
+            resolve();
+          };
+          signal?.addEventListener('abort', onAbort, { once: true });
+        });
       }
     }
     return {
@@ -240,19 +315,35 @@ export function isLoopbackBrowserOrigin(): boolean {
   return isLoopbackHostName(loc.hostname);
 }
 
+export function readLocalBootstrapNonce(): string | null {
+  if (typeof document === 'undefined') return null;
+  const raw = document
+    .querySelector('meta[name="gv-local-bootstrap"]')
+    ?.getAttribute('content')
+    ?.trim();
+  return raw && raw.length > 0 ? raw : null;
+}
+
 /**
  * Establish a same-origin HttpOnly owner session cookie when opened directly on the
  * local loopback daemon (e.g. `http://127.0.0.1:4878`), so local browsers connect
  * immediately with zero manual token copying.
  */
-export async function bootstrapLocalLoopbackSession(): Promise<boolean> {
-  if (!isLoopbackBrowserOrigin()) return false;
+export async function bootstrapLocalLoopbackSession(signal?: AbortSignal): Promise<boolean> {
+  if (!isLoopbackBrowserOrigin() || signal?.aborted) return false;
+  const bootstrapNonce = readLocalBootstrapNonce();
+  if (!bootstrapNonce) return false;
   try {
-    const resp = await fetch('/api/local-session', {
+    const basePath = getAppBasePath();
+    const resp = await fetch(`${basePath}/api/local-session`, {
       method: 'POST',
       credentials: 'include',
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        'x-goodvibes-local-bootstrap': bootstrapNonce,
+      },
       body: '{}',
+      ...(signal ? { signal } : {}),
     });
     return resp.ok;
   } catch {
@@ -267,6 +358,9 @@ export async function discoverLocalDaemon(): Promise<DaemonDiscoveryInfo | null>
     if (!info?.wsUrl) return null;
     const validated = validateDaemonWsUrl(info.wsUrl);
     if (!validated.ok) return null;
+    if (validated.isLoopback) {
+      lastDiscoveredLocalDaemonWsUrl = validated.wsUrl;
+    }
     return { ...info, wsUrl: validated.wsUrl };
   } catch {
     return null;
@@ -350,7 +444,7 @@ export async function openDeepLink(url: string): Promise<string | null> {
   }
 }
 
-/** Parse a `#pair=` handoff URL fragment (`#pair=<code>` or `#pair=<code>&url=<daemonUrl>`), strictly validating any `url`. */
+/** Parse a `#pair=` handoff URL fragment (`#pair=<code>`, `#pair=<code>&url=<daemonUrl>`, or `#pair=<code>&daemon=<daemonUrl>`), strictly validating any daemon URL. */
 export function consumePairingFragment(): { readonly code: string; readonly daemonUrl?: string; readonly crossOriginWarning?: boolean } | null {
   if (typeof window === 'undefined') return null;
   const hash = window.location.hash || '';
@@ -358,14 +452,14 @@ export function consumePairingFragment(): { readonly code: string; readonly daem
   const raw = hash.slice('#pair='.length);
   const params = new URLSearchParams(raw.startsWith('code=') ? raw : `code=${raw}`);
   const code = (params.get('code') ?? '').trim();
-  const rawUrl = params.get('url')?.trim();
+  const rawUrl = (params.get('url') ?? params.get('daemon'))?.trim();
   if (!code) return null;
   let daemonUrl: string | undefined;
   let crossOriginWarning = false;
   if (rawUrl) {
     const validated = validateDaemonWsUrl(rawUrl);
     if (validated.ok) {
-      daemonUrl = validated.httpOrigin;
+      daemonUrl = validated.httpBaseUrl;
       crossOriginWarning = validated.crossOriginWarning;
     }
   }

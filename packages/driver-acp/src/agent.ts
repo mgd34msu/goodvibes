@@ -1,6 +1,11 @@
 import { isAbsolute } from 'node:path';
 import type { ApprovalScope } from '@goodvibes/contracts';
-import type { DriverMcpServerSpec } from '@goodvibes/driver-core';
+import {
+  FORBIDDEN_MCP_RECORD_KEYS,
+  isForbiddenMcpEnvName,
+  redactLocalText,
+  type DriverMcpServerSpec,
+} from '@goodvibes/driver-core';
 import {
   ACP_PROTOCOL_VERSION,
   mapPermissionOutcome,
@@ -87,7 +92,15 @@ function asRecord(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
-const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_ACP_HOST_ERROR_CHARS = 512;
+
+function sanitizeDriverErrorText(raw: unknown): string {
+  const str = raw instanceof Error ? raw.message : String(raw ?? '');
+  const redacted = redactLocalText(str).trim();
+  return redacted.length <= MAX_ACP_HOST_ERROR_CHARS ? redacted : `${redacted.slice(0, MAX_ACP_HOST_ERROR_CHARS - 3)}...`;
+}
+
+const FORBIDDEN_RECORD_KEYS = FORBIDDEN_MCP_RECORD_KEYS;
 
 function parseSessionMcpServers(
   rawList: unknown,
@@ -101,12 +114,29 @@ function parseSessionMcpServers(
   for (const item of rawList) {
     const rec = asRecord(item);
     if (!rec) return { ok: false, message: 'Each mcpServers entry must be an object' };
-    const name = typeof rec['name'] === 'string' && rec['name'].trim() ? rec['name'].trim() : '';
+    const rawName = typeof rec['name'] === 'string' ? rec['name'] : '';
+    const name = rawName.trim();
+    if (/[\x00-\x1f\x7f]/.test(rawName)) {
+      return { ok: false, message: 'Invalid control characters in MCP server name' };
+    }
     if (name && FORBIDDEN_RECORD_KEYS.has(name)) {
       return { ok: false, message: `Invalid MCP server name "${name}"` };
     }
-    const transportType = typeof rec['type'] === 'string' ? rec['type'].toLowerCase() : '';
-    if (transportType === 'http' || transportType === 'sse' || typeof rec['url'] === 'string') {
+    const transportType = typeof rec['type'] === 'string' ? rec['type'].trim().toLowerCase() : '';
+    // Advertised capability is `mcpCapabilities.sse: false` — reject SSE unconditionally (even with whitespace)
+    if (transportType === 'sse') {
+      return {
+        ok: false,
+        message: `Unsupported MCP transport "sse" for server "${name || 'unnamed'}"; this ACP agent does not support SSE MCP servers`,
+      };
+    }
+    if (transportType && transportType !== 'http' && transportType !== 'stdio') {
+      return {
+        ok: false,
+        message: `Unsupported MCP transport "${transportType}" for server "${name || 'unnamed'}"`,
+      };
+    }
+    if (transportType === 'http' || typeof rec['url'] === 'string') {
       if (!supportsHttpMcp) {
         return {
           ok: false,
@@ -116,54 +146,105 @@ function parseSessionMcpServers(
       if (!name || typeof rec['url'] !== 'string' || !rec['url'].trim()) {
         return { ok: false, message: 'HTTP MCP server entry requires name and url' };
       }
+      if (/[\x00-\x1f\x7f]/.test(rec['url'])) {
+        return { ok: false, message: `Invalid control characters in HTTP MCP url for server "${name}"` };
+      }
+      const rawUrl = rec['url'].trim();
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(rawUrl);
+      } catch {
+        return { ok: false, message: `Invalid HTTP MCP url for server "${name}"` };
+      }
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+        return {
+          ok: false,
+          message: `Unsupported HTTP MCP url scheme "${parsedUrl.protocol}" for server "${name}"; only http: and https: are allowed`,
+        };
+      }
+      const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+      const HEADER_BAD_VALUE_RE = /[\x00-\x08\x0a-\x1f\x7f\r\n]/;
       const parsedHeaders = Object.create(null) as Record<string, string>;
-      if (Array.isArray(rec['headers'])) {
-        for (const h of rec['headers']) {
-          const hr = asRecord(h);
-          if (hr && typeof hr['name'] === 'string' && hr['name'].trim() && typeof hr['value'] === 'string') {
-            if (FORBIDDEN_RECORD_KEYS.has(hr['name'].trim())) {
-              return { ok: false, message: `Invalid MCP header name "${hr['name'].trim()}"` };
+      if (rec['headers'] !== undefined && rec['headers'] !== null) {
+        if (Array.isArray(rec['headers'])) {
+          for (const h of rec['headers']) {
+            const hr = asRecord(h);
+            if (!hr || typeof hr['name'] !== 'string' || typeof hr['value'] !== 'string') {
+              return { ok: false, message: `Invalid MCP header entry for server "${name}"` };
             }
-            parsedHeaders[hr['name']] = hr['value'];
+            const hk = hr['name'].trim();
+            if (!hk || FORBIDDEN_RECORD_KEYS.has(hk) || !HEADER_NAME_RE.test(hk)) {
+              return { ok: false, message: `Invalid MCP header name "${hk}"` };
+            }
+            if (HEADER_BAD_VALUE_RE.test(hr['value'])) {
+              return { ok: false, message: `Invalid control/CRLF characters in MCP header "${hk}"` };
+            }
+            parsedHeaders[hk] = hr['value'];
           }
-        }
-      } else {
-        const headerObj = asRecord(rec['headers']);
-        if (headerObj) {
-          for (const [hk, hv] of Object.entries(headerObj)) {
-            if (hk.trim() && typeof hv === 'string') {
-              if (FORBIDDEN_RECORD_KEYS.has(hk.trim())) {
-                return { ok: false, message: `Invalid MCP header name "${hk.trim()}"` };
-              }
-              parsedHeaders[hk] = hv;
+        } else {
+          const headerObj = asRecord(rec['headers']);
+          if (!headerObj) {
+            return { ok: false, message: `MCP headers must be an array or object for server "${name}"` };
+          }
+          for (const [rawHk, hv] of Object.entries(headerObj)) {
+            if (typeof hv !== 'string') {
+              return { ok: false, message: `Invalid non-string MCP header value for "${rawHk.trim()}"` };
             }
+            const hk = rawHk.trim();
+            if (!hk || FORBIDDEN_RECORD_KEYS.has(hk) || !HEADER_NAME_RE.test(hk)) {
+              return { ok: false, message: `Invalid MCP header name "${hk}"` };
+            }
+            if (HEADER_BAD_VALUE_RE.test(hv)) {
+              return { ok: false, message: `Invalid control/CRLF characters in MCP header "${hk}"` };
+            }
+            parsedHeaders[hk] = hv;
           }
         }
       }
       out.push({
         id: name,
-        url: rec['url'].trim(),
+        url: parsedUrl.toString(),
         ...(Object.keys(parsedHeaders).length > 0 ? { headers: parsedHeaders } : {}),
       });
       continue;
     }
-    const command = typeof rec['command'] === 'string' ? rec['command'].trim() : '';
+    const rawCommand = typeof rec['command'] === 'string' ? rec['command'] : '';
+    const command = rawCommand.trim();
     if (!name || !command) {
       return { ok: false, message: 'Stdio MCP server entry requires non-empty name and command' };
     }
-    const args = Array.isArray(rec['args'])
-      ? (rec['args'] as unknown[]).filter((a): a is string => typeof a === 'string')
-      : [];
-    const env = Object.create(null) as Record<string, string>;
-    if (Array.isArray(rec['env'])) {
-      for (const e of rec['env']) {
-        const er = asRecord(e);
-        if (er && typeof er['name'] === 'string' && typeof er['value'] === 'string') {
-          if (FORBIDDEN_RECORD_KEYS.has(er['name'].trim())) {
-            return { ok: false, message: `Invalid MCP env name "${er['name'].trim()}"` };
-          }
-          env[er['name']] = er['value'];
+    if (rawCommand.includes('\0')) {
+      return { ok: false, message: `Invalid NUL byte in stdio MCP server command for "${name}"` };
+    }
+    const args: string[] = [];
+    if (rec['args'] !== undefined && rec['args'] !== null) {
+      if (!Array.isArray(rec['args'])) {
+        return { ok: false, message: `Stdio MCP server args must be an array of strings for "${name}"` };
+      }
+      for (const arg of rec['args'] as unknown[]) {
+        if (typeof arg !== 'string' || arg.includes('\0')) {
+          return { ok: false, message: `Invalid stdio MCP server arg for "${name}" (must be a NUL-free string)` };
         }
+        args.push(arg);
+      }
+    }
+    const env = Object.create(null) as Record<string, string>;
+    if (rec['env'] !== undefined && rec['env'] !== null) {
+      if (!Array.isArray(rec['env'])) {
+        return { ok: false, message: `Stdio MCP server env must be an array for "${name}"` };
+      }
+      for (const e of rec['env'] as unknown[]) {
+        const er = asRecord(e);
+        if (!er || typeof er['name'] !== 'string' || typeof er['value'] !== 'string') {
+          return { ok: false, message: `Invalid stdio MCP server env entry for "${name}"` };
+        }
+        if (isForbiddenMcpEnvName(er['name'])) {
+          return { ok: false, message: `Forbidden or invalid MCP env name "${er['name'].trim()}"` };
+        }
+        if (er['value'].includes('\0')) {
+          return { ok: false, message: `Invalid NUL byte in MCP env value for "${er['name']}"` };
+        }
+        env[er['name']] = er['value'];
       }
     }
     out.push({
@@ -379,7 +460,18 @@ export function createAcpStdioHost(
         }
 
         if (method === 'session/load') {
-          const sessionId = String(params['sessionId'] ?? '');
+          const sessionId = typeof params['sessionId'] === 'string' ? params['sessionId'].trim() : '';
+          if (!sessionId) {
+            if (id !== undefined) send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'sessionId is required' } });
+            return;
+          }
+          if (params['mcpServers'] !== undefined) {
+            const parsedMcp = parseSessionMcpServers(params['mcpServers'], Boolean(handler.supportsHttpMcp));
+            if (!parsedMcp.ok) {
+              if (id !== undefined) send({ jsonrpc: '2.0', id, error: { code: -32602, message: parsedMcp.message } });
+              return;
+            }
+          }
           const loaded = handler.loadSession ? await handler.loadSession(sessionId) : false;
           if (disposed) {
             if (loaded && handler.closeSession) {
@@ -398,30 +490,43 @@ export function createAcpStdioHost(
 
         if (method === 'session/close') {
           const sessionId = String(params['sessionId'] ?? '');
+          if (!sessionId || !knownSessions.has(sessionId)) {
+            if (id !== undefined) {
+              send({ jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown or closed ACP session "${sessionId}"` } });
+            }
+            return;
+          }
+          // Delete from knownSessions BEFORE awaiting async teardown to prevent concurrent session/prompt race
+          knownSessions.delete(sessionId);
           const active = activePrompts.get(sessionId);
           if (active) {
             active.cancelled = true;
             active.abortController.abort();
           }
-          if (sessionId && handler.cancelSession && active) {
+          if (handler.cancelSession && active) {
             await handler.cancelSession(sessionId).catch(() => {});
           }
-          if (sessionId && handler.closeSession) {
+          if (handler.closeSession) {
             await handler.closeSession(sessionId);
           }
-          knownSessions.delete(sessionId);
           if (id !== undefined) send({ jsonrpc: '2.0', id, result: {} });
           return;
         }
 
         if (method === 'session/cancel') {
           const sessionId = String(params['sessionId'] ?? '');
+          if (!sessionId || !knownSessions.has(sessionId)) {
+            if (id !== undefined) {
+              send({ jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown or closed ACP session "${sessionId}"` } });
+            }
+            return;
+          }
           const active = activePrompts.get(sessionId);
           if (active) {
             active.cancelled = true;
             active.abortController.abort();
           }
-          if (sessionId && handler.cancelSession) {
+          if (handler.cancelSession) {
             await handler.cancelSession(sessionId);
           }
           if (id !== undefined) send({ jsonrpc: '2.0', id, result: { cancelled: true } });
@@ -505,7 +610,7 @@ export function createAcpStdioHost(
                         ...(tool.kind ? { kind: tool.kind } : {}),
                         status: tool.status,
                         ...(tool.error
-                          ? { content: [{ type: 'content', content: { type: 'text', text: tool.error } }] }
+                          ? { content: [{ type: 'content', content: { type: 'text', text: sanitizeDriverErrorText(tool.error) } }] }
                           : {}),
                       },
                     },
@@ -535,7 +640,8 @@ export function createAcpStdioHost(
 
             if (id !== undefined) {
               if (outcome && outcome.outcome === 'failed') {
-                send({ jsonrpc: '2.0', id, error: { code: -32000, message: outcome.error || 'Prompt execution failed' } });
+                const safeError = sanitizeDriverErrorText(outcome.error);
+                send({ jsonrpc: '2.0', id, error: { code: -32000, message: safeError || 'Prompt execution failed' } });
               } else if (state.cancelled || state.abortController.signal.aborted || (outcome && outcome.outcome === 'cancelled')) {
                 send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } });
               } else {
@@ -553,7 +659,15 @@ export function createAcpStdioHost(
         }
       } catch (err) {
         if (id !== undefined) {
-          send({ jsonrpc: '2.0', id, error: { code: -32000, message: err instanceof Error ? err.message : String(err) } });
+          try {
+            send({
+              jsonrpc: '2.0',
+              id,
+              error: { code: -32000, message: sanitizeDriverErrorText(err) },
+            });
+          } catch {
+            // Transport write failed (e.g. broken pipe / EPIPE); never double-throw
+          }
         }
       }
     },

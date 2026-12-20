@@ -2,8 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { parse as parseGraphQL, print as printGraphQL, buildSchema, validate as validateGraphQL } from 'graphql';
 import { z } from 'zod';
 import { redactLocalText } from '@goodvibes/redaction';
-import { assertWithinWorkspace, detectBubblewrapPath, detectSeatbeltPath, runContained } from '@goodvibes/sandbox';
-import type { CoreToolDefinition } from '../index.ts';
+import {
+  assertWithinWorkspace,
+  ContainmentUnavailableError,
+  hasOsContainmentBackend,
+  runContained,
+} from '@goodvibes/sandbox';
+import { resolveToolContainment, type CoreToolDefinition } from '../index.ts';
 
 /**
  * Contained stateless REPL supporting `javascript`, `typescript`, `python`, `sql`, and `graphql`,
@@ -319,13 +324,179 @@ function buildPythonReplScript(source: string, bindings: Record<string, unknown>
   ].join('\n');
 }
 
+const SAFE_IN_MEMORY_SQL_PRAGMAS: ReadonlySet<string> = new Set([
+  'application_id',
+  'case_sensitive_like',
+  'collation_list',
+  'encoding',
+  'foreign_key_check',
+  'foreign_key_list',
+  'foreign_keys',
+  'function_list',
+  'index_info',
+  'index_list',
+  'index_xinfo',
+  'integrity_check',
+  'quick_check',
+  'recursive_triggers',
+  'table_info',
+  'table_list',
+  'table_xinfo',
+  'user_version',
+]);
+
+interface SqlToken {
+  readonly kind: 'word' | 'quoted_ident' | 'dot' | 'other';
+  readonly value: string;
+}
+
+function tokenizeSqlForValidation(sql: string): SqlToken[] {
+  const tokens: SqlToken[] = [];
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i]!;
+    const next = sql[i + 1];
+
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    // Line comment
+    if (ch === '-' && next === '-') {
+      i += 2;
+      while (i < sql.length && sql[i] !== '\n') i += 1;
+      continue;
+    }
+    // Block comment
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < sql.length && !(sql[i] === '*' && sql[i + 1] === '/')) i += 1;
+      i = Math.min(sql.length, i + 2);
+      continue;
+    }
+    // Single-quoted string literal (skip content)
+    if (ch === "'") {
+      i += 1;
+      while (i < sql.length) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") { i += 2; continue; }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      tokens.push({ kind: 'other', value: "''" });
+      continue;
+    }
+    // Double-quoted or backtick-quoted identifier
+    if (ch === '"' || ch === '`') {
+      const quote = ch;
+      i += 1;
+      let val = '';
+      while (i < sql.length) {
+        if (sql[i] === quote) {
+          if (sql[i + 1] === quote) { val += quote; i += 2; continue; }
+          i += 1;
+          break;
+        }
+        val += sql[i]!;
+        i += 1;
+      }
+      tokens.push({ kind: 'quoted_ident', value: val });
+      continue;
+    }
+    // Bracket-quoted identifier
+    if (ch === '[') {
+      i += 1;
+      let val = '';
+      while (i < sql.length && sql[i] !== ']') {
+        val += sql[i]!;
+        i += 1;
+      }
+      if (i < sql.length) i += 1;
+      tokens.push({ kind: 'quoted_ident', value: val });
+      continue;
+    }
+    if (ch === '.') {
+      tokens.push({ kind: 'dot', value: '.' });
+      i += 1;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let end = i + 1;
+      while (end < sql.length && /[A-Za-z0-9_$]/.test(sql[end]!)) end += 1;
+      tokens.push({ kind: 'word', value: sql.slice(i, end) });
+      i = end;
+      continue;
+    }
+    tokens.push({ kind: 'other', value: ch });
+    i += 1;
+  }
+  return tokens;
+}
+
+/**
+ * Enforce strict `:memory:` confinement for SQL REPL statements:
+ * blocks `ATTACH`, `DETACH`, `VACUUM ... INTO`, `load_extension`, and all non-allowlisted
+ * (filesystem / schema-tampering) `PRAGMA` statements.
+ */
+export function assertSafeInMemorySqlStatements(statements: readonly string[]): void {
+  for (const stmt of statements) {
+    const tokens = tokenizeSqlForValidation(stmt);
+    for (let idx = 0; idx < tokens.length; idx += 1) {
+      const tok = tokens[idx]!;
+      const upper = tok.value.toUpperCase();
+      const lower = tok.value.toLowerCase();
+
+      if (tok.kind === 'word' && (upper === 'ATTACH' || upper === 'DETACH')) {
+        throw new Error(`SQL REPL refused: ${upper} DATABASE is not allowed in the in-memory SQL runtime.`);
+      }
+      if ((tok.kind === 'word' || tok.kind === 'quoted_ident') && lower === 'load_extension') {
+        throw new Error('SQL REPL refused: load_extension() is not allowed in the in-memory SQL runtime.');
+      }
+      if (tok.kind === 'word' && upper === 'VACUUM') {
+        const t1 = tokens[idx + 1];
+        const t2 = tokens[idx + 2];
+        if (
+          (t1?.kind === 'word' && t1.value.toUpperCase() === 'INTO')
+          || (t2?.kind === 'word' && t2.value.toUpperCase() === 'INTO')
+        ) {
+          throw new Error('SQL REPL refused: VACUUM INTO is not allowed in the in-memory SQL runtime.');
+        }
+      }
+      if (tok.kind === 'word' && upper === 'PRAGMA') {
+        let nameTok = tokens[idx + 1];
+        // Handle optional schema prefix: `PRAGMA main.<pragma_name>`
+        if (
+          nameTok
+          && (nameTok.kind === 'word' || nameTok.kind === 'quoted_ident')
+          && tokens[idx + 2]?.kind === 'dot'
+        ) {
+          nameTok = tokens[idx + 3];
+        }
+        const pragmaName =
+          nameTok && (nameTok.kind === 'word' || nameTok.kind === 'quoted_ident')
+            ? nameTok.value.toLowerCase()
+            : '';
+        if (!pragmaName || !SAFE_IN_MEMORY_SQL_PRAGMAS.has(pragmaName)) {
+          throw new Error(
+            `SQL REPL refused: PRAGMA "${pragmaName || 'unknown'}" is not allowed in the in-memory SQL runtime.`,
+          );
+        }
+      }
+    }
+  }
+}
+
 function buildSqlReplScript(sql: string, bindings: Record<string, unknown>): string {
   const statements = splitSqlStatements(sql);
+  assertSafeInMemorySqlStatements(statements);
   const stmtsJson = JSON.stringify(statements);
   const bindingsJson = JSON.stringify(bindings);
   return [
     `import { Database } from 'bun:sqlite';`,
     `const db = new Database(':memory:', { strict: true });`,
+    `db.run('PRAGMA trusted_schema = OFF');`,
     `const stmts = JSON.parse(${JSON.stringify(stmtsJson)});`,
     `const rawBindings = Object.assign(Object.create(null), JSON.parse(${JSON.stringify(bindingsJson)}));`,
     `const replacer = (_k, v) => (typeof v === 'bigint' ? v.toString() : v);`,
@@ -348,6 +519,51 @@ function buildSqlReplScript(sql: string, bindings: Record<string, unknown>): str
     `}`,
     `console.log(JSON.stringify(lastOutput, replacer));`,
   ].join('\n');
+}
+
+function shellQuoteReplArg(arg: string): string {
+  return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+function extractPathCandidatesFromBindings(
+  bindings: Record<string, unknown> | undefined,
+): string[] {
+  if (!bindings || typeof bindings !== 'object' || Array.isArray(bindings)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const walk = (value: unknown, depth: number): void => {
+    if (depth > 6 || out.length >= 64 || value === null || value === undefined) return;
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (
+        trimmed.length > 0
+        && trimmed.length <= 2048
+        && !trimmed.includes('\n')
+        && (trimmed.includes('/') || trimmed.includes('\\') || trimmed.startsWith('~') || trimmed.startsWith('.'))
+      ) {
+        if (!seen.has(trimmed)) {
+          seen.add(trimmed);
+          out.push(trimmed);
+        }
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (out.length >= 64) break;
+        walk(item, depth + 1);
+      }
+      return;
+    }
+    if (typeof value === 'object') {
+      for (const v of Object.values(value as Record<string, unknown>)) {
+        if (out.length >= 64) break;
+        walk(v, depth + 1);
+      }
+    }
+  };
+  walk(bindings, 0);
+  return out;
 }
 
 function evalGraphqlInProcess(
@@ -405,6 +621,8 @@ export interface ReplEvalRequest {
   readonly cwd: string;
   readonly workspaceRoot: string;
   readonly requireSandbox?: boolean | undefined;
+  readonly isolateNetwork?: boolean | undefined;
+  readonly hasOsContainment?: (() => boolean) | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly secretValues?: readonly string[] | undefined;
 }
@@ -440,7 +658,12 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
     script = buildPythonReplScript(req.expression, bindings);
     cmd = ['python3', '-I', '-c', script];
   } else {
-    script = buildSqlReplScript(req.expression, bindings);
+    try {
+      script = buildSqlReplScript(req.expression, bindings);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, output: '', error: redactLocalText(msg, req.secretValues) };
+    }
     cmd = ['bun', '--no-env-file', '-e', script];
   }
 
@@ -449,14 +672,36 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
   }
 
   const timeoutMs = req.timeoutMs === 0 ? 0 : (req.timeoutMs ?? DEFAULT_REPL_TIMEOUT_MS);
-  const res = await runContained(cmd, {
-    cwd: req.cwd,
-    workspaceRoot: req.workspaceRoot,
-    useBubblewrap: true,
-    ...(req.requireSandbox ? { boundary: 'required' as const } : {}),
-    ...(timeoutMs > 0 ? { timeoutMs } : {}),
-    ...(req.signal ? { signal: req.signal } : {}),
-  });
+  const needsOsContainment = Boolean(req.requireSandbox || req.isolateNetwork);
+  const hasBackend = req.hasOsContainment
+    ? req.hasOsContainment()
+    : hasOsContainmentBackend();
+  if (needsOsContainment && !hasBackend) {
+    return {
+      ok: false,
+      output: '',
+      error: req.isolateNetwork
+        ? 'Refused to execute REPL with isolateNetwork=true because no OS sandbox backend (bwrap, seatbelt, or Landlock) is available.'
+        : 'Refused to execute REPL because OS sandbox containment (bwrap, seatbelt, or Landlock) is required but unavailable on this host.',
+    };
+  }
+  let res: Awaited<ReturnType<typeof runContained>>;
+  try {
+    res = await runContained(cmd, {
+      cwd: req.cwd,
+      workspaceRoot: req.workspaceRoot,
+      useBubblewrap: true,
+      ...(req.requireSandbox ? { boundary: 'required' as const } : {}),
+      ...(req.isolateNetwork ? { isolateNetwork: true } : {}),
+      ...(timeoutMs > 0 ? { timeoutMs } : {}),
+      ...(req.signal ? { signal: req.signal } : {}),
+    });
+  } catch (err) {
+    if (err instanceof ContainmentUnavailableError) {
+      return { ok: false, output: '', error: err.message };
+    }
+    throw err;
+  }
 
   const out = redactLocalText(res.stdout, req.secretValues).trimEnd();
   const err = redactLocalText(res.stderr, req.secretValues).trimEnd();
@@ -478,6 +723,8 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
   offset?: number | undefined;
   limit?: number | undefined;
   bindings?: Record<string, unknown> | undefined;
+  requireSandbox?: boolean | undefined;
+  isolateNetwork?: boolean | undefined;
 }> {
   return {
     name: 'repl',
@@ -491,12 +738,30 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
       offset: z.number().int().nonnegative().optional().describe('History pagination offset (oldest-first)'),
       limit: z.number().int().nonnegative().optional().describe('History page size (default 20)'),
       bindings: z.record(z.unknown()).optional().describe('Plain JSON object of named bindings injected into the eval'),
+      requireSandbox: z.boolean().optional().describe('Fail closed if no OS sandbox backend is available'),
+      isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox (default true for exposed sessions)'),
     }),
     describeActivity(input) {
       if (input.mode === 'history') return { label: 'Reading REPL history' };
       const rt = input.runtime ?? 'javascript';
-      const preview = redactLocalText((input.expression ?? '').replace(/\s+/g, ' ').trim()).slice(0, 60);
-      return { label: `REPL (${rt}): ${preview}` };
+      const expr = input.expression ?? '';
+      const preview = redactLocalText(expr.replace(/\s+/g, ' ').trim()).slice(0, 60);
+      let command: string | undefined;
+      if (rt !== 'graphql' && expr.length > 0) {
+        if (rt === 'python') {
+          command = `python3 -I -c ${shellQuoteReplArg(expr)}`;
+        } else if (rt === 'sql') {
+          command = `sqlite3 :memory: ${shellQuoteReplArg(expr)}`;
+        } else {
+          command = `bun --no-env-file -e ${shellQuoteReplArg(expr)}`;
+        }
+      }
+      const targetPaths = extractPathCandidatesFromBindings(input.bindings);
+      return {
+        label: `REPL (${rt}): ${preview}`,
+        ...(command !== undefined ? { command } : {}),
+        ...(targetPaths.length > 0 ? { targetPaths } : {}),
+      };
     },
     async execute(input, ctx) {
       const extraSecrets = ctx.secretValuesProvider?.();
@@ -525,7 +790,24 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
       }
       const runtime: ReplRuntime = input.runtime ?? 'javascript';
       const cwd = assertWithinWorkspace(ctx.workspaceRoot, '.');
-      const requireSandbox = Boolean(ctx.exposure?.isExposed(ctx.sessionId)) && Boolean(detectBubblewrapPath() || detectSeatbeltPath());
+      const containment = resolveToolContainment(ctx, {
+        requireSandbox: input.requireSandbox,
+        isolateNetwork: input.isolateNetwork,
+      });
+      if (runtime !== 'graphql' && containment.blockedError) {
+        historyStore.push(ctx.sessionId, {
+          ts: new Date().toISOString(),
+          runtime,
+          expression: redactLocalText(input.expression, extraSecrets),
+          error: containment.blockedError,
+        });
+        return {
+          ok: false,
+          output: '',
+          error: containment.blockedError,
+          summary: `${runtime} containment unavailable`,
+        };
+      }
       const res = await runReplEval({
         runtime,
         expression: input.expression,
@@ -533,7 +815,9 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
         timeoutMs: input.timeout_ms,
         cwd,
         workspaceRoot: ctx.workspaceRoot,
-        requireSandbox,
+        requireSandbox: containment.requireBoundary,
+        isolateNetwork: containment.isolateNetwork,
+        hasOsContainment: ctx.hasOsContainment,
         signal: ctx.signal,
         secretValues: extraSecrets,
       });

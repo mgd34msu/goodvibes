@@ -88,6 +88,7 @@ class InMemoryCacheStorage {
 }
 
 interface FakeWindowClient {
+  readonly url: string;
   readonly messages: unknown[];
   focused: boolean;
   navigatedTo: string | null;
@@ -135,8 +136,21 @@ function createSwHarness(): SwHarness {
   const windowClients: FakeWindowClient[] = [];
   let skipWaitingCalled = false;
   let claimedCalled = false;
-  let fetchHandler: (req: Request) => Promise<Response> = async () =>
-    makeBasicResponse('ok', { headers: { 'content-type': 'text/plain' } });
+  let fetchHandler: (req: Request) => Promise<Response> = async (req) => {
+    const pathname = new URL(req.url).pathname;
+    if (pathname === '/' || pathname.endsWith('/index.html')) {
+      return makeBasicResponse('<!doctype html><html><body>GoodVibes</body></html>', {
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    }
+    if (pathname.endsWith('.webmanifest')) {
+      return makeBasicResponse('{}', { headers: { 'content-type': 'application/manifest+json' } });
+    }
+    if (pathname.endsWith('.png')) {
+      return makeBasicResponse('png', { headers: { 'content-type': 'image/png' } });
+    }
+    return makeBasicResponse('ok', { headers: { 'content-type': 'text/plain' } });
+  };
 
   const selfObj = {
     location: new URL('https://gv.example/sw.js'),
@@ -421,6 +435,7 @@ describe('apps/web/public/sw.js service line & push parity', () => {
   test('notificationclick posts message + focuses existing client without navigating, and opens window when none exist', async () => {
     const sw = createSwHarness();
     const client: FakeWindowClient = {
+      url: 'https://gv.example/#/chat',
       messages: [],
       focused: false,
       navigatedTo: null,
@@ -457,14 +472,19 @@ describe('apps/web/public/sw.js service line & push parity', () => {
     await sw.dispatchNotificationClick({ kind: 'completion', sessionId: 'sess_42', turnId: 't_1' });
     expect(sw.openedWindows[1]).toBe('/#/chat?sessionId=sess_42');
 
-    // Protocol-relative evil URL is rejected back to #/chat
+    // Protocol-relative evil URL and injected query/pair URLs are rejected back to #/chat
     await sw.dispatchNotificationClick({ url: '//evil.example/phish' });
     expect(sw.openedWindows[2]).toBe('/#/chat');
+    await sw.dispatchNotificationClick({ url: '/#pair=ATTACKER_CODE&url=https://attacker.tld' });
+    expect(sw.openedWindows[3]).toBe('/#/chat');
+    await sw.dispatchNotificationClick({ url: '/?ws=wss://attacker.tld/ws' });
+    expect(sw.openedWindows[4]).toBe('/#/chat');
   });
 
-  test('pushsubscriptionchange notifies window clients with rotated endpoint and keys', async () => {
+  test('pushsubscriptionchange notifies in-scope window clients with rotated endpoint, keys, and swScope', async () => {
     const sw = createSwHarness();
     const client: FakeWindowClient = {
+      url: 'https://gv.example/#/chat',
       messages: [],
       focused: false,
       navigatedTo: null,
@@ -478,8 +498,49 @@ describe('apps/web/public/sw.js service line & push parity', () => {
 
     await sw.dispatchPushSubscriptionChange('https://push.example/v2/sub');
     expect(client.messages).toHaveLength(1);
-    const msg = client.messages[0] as { readonly type: string; readonly endpoint: string };
+    const msg = client.messages[0] as { readonly type: string; readonly endpoint: string; readonly swScope?: string };
     expect(msg.type).toBe('goodvibes-push-subscription-changed');
     expect(msg.endpoint).toBe('https://push.example/v2/sub');
+    expect(msg.swScope).toBe('/');
+  });
+
+  test('push handler broadcasts wakeup-only phone-command signal (never forwarding raw untrusted command payloads)', async () => {
+    const sw = createSwHarness();
+    const client: FakeWindowClient = {
+      url: 'https://gv.example/#/chat',
+      messages: [],
+      focused: false,
+      navigatedTo: null,
+      postMessage(msg) {
+        this.messages.push(msg);
+      },
+      async focus() {},
+      async navigate() {},
+    };
+    sw.windowClients.push(client);
+
+    await sw.dispatchPush(
+      JSON.stringify({
+        title: 'Phone Command',
+        body: 'Read clipboard',
+        data: {
+          kind: 'phone.command',
+          commandId: 'cmd_live_1',
+          deviceId: 'phone_dev_1',
+          command: 'clipboard',
+        },
+      }),
+    );
+
+    expect(sw.notifications).toHaveLength(1);
+    expect(client.messages).toHaveLength(1);
+    const posted = client.messages[0] as Record<string, unknown>;
+    expect(posted['type']).toBe('goodvibes:phone-command');
+    expect(posted['kind']).toBe('phone.command');
+    expect(posted['originatingPush']).toBe(true);
+    expect(posted['swScope']).toBe('/');
+    expect(posted['commandId']).toBeUndefined();
+    expect(posted['deviceId']).toBeUndefined();
+    expect(posted['command']).toBeUndefined();
   });
 });

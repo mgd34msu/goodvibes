@@ -657,7 +657,9 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
           stdout: (s) => { webAttachOut += s; },
           standaloneDaemonOptions: { dataDir: liveDir },
         })).toBe(0);
-        expect(webAttachOut).toContain(`WebUI available at ${liveDaemon.url}/?token=${liveDaemon.token}`);
+        expect(webAttachOut).toContain(`WebUI available at ${liveDaemon.url}`);
+        expect(webAttachOut).not.toContain(liveDaemon.token);
+        expect(webAttachOut).not.toContain('?token=');
       } finally {
         await liveDaemon.stop();
         rmSync(liveDir, { recursive: true, force: true });

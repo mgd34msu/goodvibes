@@ -14,7 +14,9 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import {
+  assertSafeCalendarPathSegment,
   CalendarAccountRegistry,
+  isSafeCalendarPathSegment,
   type CalendarAccountCredentials,
   type CalendarAccountProvider,
   type CalendarAccountRecord,
@@ -22,6 +24,7 @@ import {
 } from './accounts.ts';
 import {
   assertSafeAttendeeEmail,
+  CaldavHttpError,
   deleteCaldavEvent,
   discoverCaldavCalendars,
   getCaldavEvent,
@@ -29,6 +32,7 @@ import {
   patchAttendeePartstatInIcs,
   putCaldavEvent,
   reportCaldavEvents,
+  resolveContainedCaldavResourceUrl,
   type RsvpStatus,
 } from './caldav.ts';
 import {
@@ -73,6 +77,35 @@ export interface CalendarEventRecord {
 }
 
 const STRICT_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2}))$/;
+const RFC3339_FLEX_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:\d{2})$/i;
+const DATE_ONLY_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function safeUtcDateMs(year: number, monthIndex: number, day: number, hour = 0, minute = 0, second = 0): number {
+  const d = new Date(0);
+  d.setUTCFullYear(year, monthIndex, day);
+  d.setUTCHours(hour, minute, second, 0);
+  return d.getTime();
+}
+
+function normalizeRemoteIsoTimestamp(raw: string): string | null {
+  const trimmed = raw.trim();
+  const m = RFC3339_FLEX_RE.exec(trimmed);
+  if (!m) return null;
+  const year = Number.parseInt(m[1]!, 10);
+  const month = Number.parseInt(m[2]!, 10);
+  const day = Number.parseInt(m[3]!, 10);
+  const hour = Number.parseInt(m[4]!, 10);
+  const minute = Number.parseInt(m[5]!, 10);
+  const second = Number.parseInt(m[6] ?? '0', 10);
+  if (!isValidCalendarDate(year, month, day) || hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+  const fracMs = m[7] ? `.${m[7].slice(0, 3).padEnd(3, '0')}` : '';
+  const normalizedInput = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] ?? '00'}${fracMs}${m[8]!.toUpperCase()}`;
+  const ms = Date.parse(normalizedInput);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString();
+}
 
 function parseStrictIso(iso: string, label: string): { readonly ms: number; readonly canonical: string } {
   const m = STRICT_ISO_RE.exec(iso.trim());
@@ -80,7 +113,8 @@ function parseStrictIso(iso: string, label: string): { readonly ms: number; read
   const year = Number.parseInt(m[1]!, 10);
   const month = Number.parseInt(m[2]!, 10);
   const day = Number.parseInt(m[3]!, 10);
-  const checkDate = new Date(Date.UTC(year, month - 1, day));
+  const checkDate = new Date(0);
+  checkDate.setUTCFullYear(year, month - 1, day);
   if (
     checkDate.getUTCFullYear() !== year
     || checkDate.getUTCMonth() + 1 !== month
@@ -179,6 +213,37 @@ function normalizeRsvpStatus(raw?: string): RsvpStatus {
 }
 
 /** Parse VEVENT blocks from an RFC 5545 iCalendar (`.ics`) payload including TZID, EXDATE, RDATE, RECURRENCE-ID, ORGANIZER, and ATTENDEE. */
+const MAX_RRULE_INTERVAL = 10_000;
+const MAX_RRULE_LENGTH = 1_024;
+const MAX_ICS_BYTES = 2 * 1024 * 1024;
+const MAX_IMPORT_ICS_EVENTS = 2_000;
+const MAX_RRULE_BYDAY_SPECS = 64;
+const MAX_RRULE_BYYEARDAY_SPECS = 366;
+const MAX_RRULE_BYSETPOS_SPECS = 64;
+const MAX_RRULE_WORK_UNITS = 20_000;
+const MAX_RRULE_CONSECUTIVE_EMPTY_STEPS = 400;
+const MAX_SAFE_DATE_MS = 8_639_000_000_000_000;
+const MAX_ICAL_DURATION_MS = 1_000 * 366 * 86_400_000;
+
+function parseBoundedRruleInterval(rawInterval: string | undefined): number | null {
+  if (rawInterval === undefined) return 1;
+  const trimmed = rawInterval.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_RRULE_INTERVAL) return null;
+  return parsed;
+}
+
+function hasValidRruleInterval(rrule: string): boolean {
+  for (const seg of rrule.toUpperCase().split(';')) {
+    const eq = seg.indexOf('=');
+    if (eq > 0 && seg.slice(0, eq).trim() === 'INTERVAL') {
+      return parseBoundedRruleInterval(seg.slice(eq + 1).trim()) !== null;
+    }
+  }
+  return true;
+}
+
 /**
  * Parse an RFC 5545 §3.3.6 DURATION (`P1D`, `PT1H30M`, `P2W`, `-PT15M`) into milliseconds.
  */
@@ -191,15 +256,30 @@ export function parseICalDuration(value: string): number {
   const [, sign, weeks, days, hours, minutes, seconds] = match;
   const ms = (((Number(weeks ?? 0) * 7 + Number(days ?? 0)) * 24 + Number(hours ?? 0)) * 60 + Number(minutes ?? 0)) * 60_000
     + Number(seconds ?? 0) * 1000;
+  if (!Number.isFinite(ms) || Math.abs(ms) > MAX_ICAL_DURATION_MS) {
+    throw new Error(`iCalendar DURATION exceeds maximum supported range: ${value}`);
+  }
   return sign === '-' ? -ms : ms;
 }
 
-export function icsEventId(calendarId: string, uid: string): string {
-  const calScope = createHash('sha256').update(calendarId).digest('hex').slice(0, 10);
-  return `ics_${calScope}_${uid.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 48)}`;
+export function icsEventId(calendarId: string, uid: string, accountId?: string): string {
+  const scope = createHash('sha256').update(`${accountId ?? ''}::${calendarId}`).digest('hex').slice(0, 10);
+  const safePrefix = uid.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 32);
+  const uidHash = createHash('sha256').update(uid).digest('hex').slice(0, 12);
+  return `ics_${scope}_${safePrefix}_${uidHash}`;
 }
 
-export function parseIcsEvents(icsText: string, calendarId = 'imported'): Array<{
+export function gcalEventId(calendarId: string, remoteEventId: string, accountId?: string): string {
+  const scope = createHash('sha256').update(`${accountId ?? ''}::${calendarId}`).digest('hex').slice(0, 10);
+  return `gcal_${scope}_${remoteEventId}`;
+}
+
+export function msgraphEventId(calendarId: string, remoteEventId: string, accountId?: string): string {
+  const scope = createHash('sha256').update(`${accountId ?? ''}::${calendarId}`).digest('hex').slice(0, 10);
+  return `msgraph_${scope}_${remoteEventId}`;
+}
+
+export function parseIcsEvents(icsText: string, calendarId = 'imported', accountId?: string): Array<{
   readonly id?: string | undefined;
   readonly calendarId: string;
   readonly title: string;
@@ -285,11 +365,31 @@ export function parseIcsEvents(icsText: string, calendarId = 'imported'): Array<
             // Fall back to default 1h duration if DURATION is malformed
           }
         }
-        const endIso = endParsed?.iso ?? new Date(startMs + (durationMs ?? 3_600_000)).toISOString();
-        const endMs = Date.parse(endIso);
-        if (Number.isNaN(endMs) || endMs < startMs) continue;
-        const baseId = uid ? icsEventId(calendarId, uid) : undefined;
+        let endMs = Number.NaN;
+        if (endParsed) {
+          const parsedEndMs = Date.parse(endParsed.iso);
+          // RFC 5545 VALUE=DATE DTEND is exclusive (next day); subtract 1 second so all-day events do not bleed into the next day
+          endMs = endParsed.dateOnly && !Number.isNaN(parsedEndMs) && parsedEndMs > startMs
+            ? Math.max(startMs, parsedEndMs - 1000)
+            : parsedEndMs;
+        } else if (durationMs !== undefined) {
+          const adjusted = startParsed.dateOnly && durationMs >= 86_400_000 ? durationMs - 1000 : durationMs;
+          const candidateEndMs = startMs + adjusted;
+          endMs = Number.isFinite(candidateEndMs) && Math.abs(candidateEndMs) <= MAX_SAFE_DATE_MS
+            ? candidateEndMs
+            : startMs + (startParsed.dateOnly ? 86_400_000 - 1000 : 3_600_000);
+        } else if (startParsed.dateOnly) {
+          // RFC 5545 §3.6.1: DATE-only VEVENT without DTEND/DURATION lasts 1 full day (23:59:59 inclusive)
+          endMs = startMs + 86_400_000 - 1000;
+        } else {
+          endMs = startMs + 3_600_000;
+        }
+        if (!Number.isFinite(endMs) || Math.abs(endMs) > MAX_SAFE_DATE_MS || endMs < startMs) continue;
+        const endIso = new Date(endMs).toISOString();
+        const safeRrule = rrule && rrule.length <= MAX_RRULE_LENGTH && !/[\r\n\0]/.test(rrule) && hasValidRruleInterval(rrule) ? rrule : '';
+        const baseId = uid ? icsEventId(calendarId, uid, accountId) : undefined;
         const id = baseId && recurrenceId ? `${baseId}@${Date.parse(recurrenceId)}` : baseId;
+        if (events.length >= MAX_IMPORT_ICS_EVENTS) break;
         events.push({
           ...(id ? { id } : {}),
           calendarId,
@@ -299,7 +399,7 @@ export function parseIcsEvents(icsText: string, calendarId = 'imported'): Array<
           ...(startParsed.timeZone ? { timeZone: startParsed.timeZone } : {}),
           ...(location ? { location: unescapeIcs(location) } : {}),
           ...(description ? { notes: unescapeIcs(description) } : {}),
-          ...(rrule ? { rrule } : {}),
+          ...(safeRrule ? { rrule: safeRrule } : {}),
           ...(exdates.length > 0 ? { exdates } : {}),
           ...(rdates.length > 0 ? { rdates } : {}),
           ...(recurrenceId ? { recurrenceId } : {}),
@@ -437,9 +537,16 @@ export function expandRruleOccurrences(
 ): CalendarEventRecord[] {
   const hasRdates = Boolean(event.rdates && event.rdates.length > 0);
   if (!event.rrule && !hasRdates) return [];
+  const cap = Number.isFinite(maxOccurrences) ? Math.max(0, Math.floor(maxOccurrences)) : 200;
+  if (cap === 0) return [];
 
   const baseStart = Date.parse(event.startIso);
-  const durationMs = Math.max(0, Date.parse(event.endIso) - baseStart);
+  const rawEnd = Date.parse(event.endIso);
+  if (!Number.isFinite(baseStart) || !Number.isFinite(rawEnd) || Math.abs(baseStart) > MAX_SAFE_DATE_MS) {
+    return [];
+  }
+  const durationMs = Math.max(0, rawEnd - baseStart);
+  if (!Number.isFinite(durationMs)) return [];
   const excludedMs = new Set<number>();
   for (const ex of event.exdates ?? []) {
     const ms = Date.parse(ex);
@@ -455,7 +562,7 @@ export function expandRruleOccurrences(
   if (!event.rrule) {
     if (!Number.isNaN(baseStart) && !excludedMs.has(baseStart)) {
       const seedEnd = baseStart + durationMs;
-      if (seedEnd >= fromMs && baseStart <= toMs && results.length < maxOccurrences) {
+      if (seedEnd >= fromMs && baseStart <= toMs && results.length < cap) {
         seenStarts.add(baseStart);
         results.push({
           ...event,
@@ -470,9 +577,10 @@ export function expandRruleOccurrences(
       .filter((ms) => !Number.isNaN(ms))
       .sort((a, b) => a - b);
     for (const ms of rdateEpochs) {
+      if (results.length >= cap) break;
       if (excludedMs.has(ms) || seenStarts.has(ms)) continue;
       const occEnd = ms + durationMs;
-      if (occEnd >= fromMs && ms <= toMs && results.length < maxOccurrences) {
+      if (occEnd >= fromMs && ms <= toMs && results.length < cap) {
         seenStarts.add(ms);
         results.push({
           ...event,
@@ -485,6 +593,7 @@ export function expandRruleOccurrences(
     return results.sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso));
   }
 
+  if (event.rrule.length > MAX_RRULE_LENGTH) return [];
   const parts = new Map<string, string>();
   for (const seg of event.rrule.toUpperCase().split(';')) {
     const eq = seg.indexOf('=');
@@ -492,7 +601,8 @@ export function expandRruleOccurrences(
   }
   const freq = parts.get('FREQ');
   if (!freq || !['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY'].includes(freq)) return [];
-  const interval = Math.max(1, Number.parseInt(parts.get('INTERVAL') ?? '1', 10) || 1);
+  const interval = parseBoundedRruleInterval(parts.get('INTERVAL'));
+  if (interval === null) return [];
   const count = parts.has('COUNT') ? Math.max(1, Number.parseInt(parts.get('COUNT')!, 10) || 1) : Number.POSITIVE_INFINITY;
   const untilRaw = parts.get('UNTIL');
   let untilMs = toMs;
@@ -504,30 +614,58 @@ export function expandRruleOccurrences(
       const d = Number.parseInt(untilRaw.slice(6, 8), 10);
       if (isValidCalendarDate(y, mo, d)) {
         const tzUntil = event.timeZone && isValidIanaTimeZone(event.timeZone) ? event.timeZone : 'UTC';
-        untilMs = zonedWallClockToUtcMs({ year: y, month: mo, day: d, hour: 23, minute: 59, second: 59 }, tzUntil) + 999;
+        const resolvedUntil = zonedWallClockToUtcMs({ year: y, month: mo, day: d, hour: 23, minute: 59, second: 59 }, tzUntil) + 999;
+        if (Number.isFinite(resolvedUntil)) untilMs = resolvedUntil;
       }
     } else {
       const untilParsed = parseIcsZonedDateTime(untilRaw, event.timeZone);
-      if (untilParsed) untilMs = Date.parse(untilParsed.iso);
+      if (untilParsed) {
+        const resolvedUntil = Date.parse(untilParsed.iso);
+        if (Number.isFinite(resolvedUntil)) untilMs = resolvedUntil;
+      }
     }
   }
   const effectiveEndMs = Math.min(toMs, untilMs);
   const wkst = RRULE_DAYS[parts.get('WKST') ?? 'MO'] ?? 1;
-  const byDaySpecs = parts.get('BYDAY')?.split(',').map((raw) => {
+  // H-18: Deduplicate and strictly cap BYDAY/BYMONTH/BYMONTHDAY/BYYEARDAY/BYSETPOS lists
+  const byDaySpecsRaw = parts.get('BYDAY')?.split(',').map((raw) => {
     const m = /^([+-]?\d+)?(SU|MO|TU|WE|TH|FR|SA)$/.exec(raw.trim());
     if (!m) return null;
-    return { ord: m[1] ? Number.parseInt(m[1], 10) : undefined, dow: RRULE_DAYS[m[2]!]! };
+    const ord = m[1] ? Number.parseInt(m[1], 10) : undefined;
+    if (ord !== undefined && (ord === 0 || ord < -53 || ord > 53)) return null;
+    return { ord, dow: RRULE_DAYS[m[2]!]! };
   }).filter((x): x is { ord: number | undefined; dow: number } => x !== null);
-  const parseIntList = (key: string): number[] | undefined => {
+  let byDaySpecs: Array<{ ord: number | undefined; dow: number }> | undefined;
+  if (byDaySpecsRaw && byDaySpecsRaw.length > 0) {
+    const seenByDay = new Set<string>();
+    byDaySpecs = [];
+    for (const spec of byDaySpecsRaw) {
+      const key = `${spec.ord ?? ''}:${spec.dow}`;
+      if (seenByDay.has(key)) continue;
+      seenByDay.add(key);
+      byDaySpecs.push(spec);
+      if (byDaySpecs.length >= MAX_RRULE_BYDAY_SPECS) break;
+    }
+  }
+  const parseUniqueIntList = (key: string, minVal: number, maxVal: number, maxItems: number): number[] | undefined => {
     const raw = parts.get(key);
     if (!raw) return undefined;
-    const nums = raw.split(',').map((s) => Number.parseInt(s.trim(), 10)).filter((n) => Number.isInteger(n) && n !== 0);
-    return nums.length > 0 ? nums : undefined;
+    const seen = new Set<number>();
+    const out: number[] = [];
+    for (const part of raw.split(',')) {
+      const n = Number.parseInt(part.trim(), 10);
+      if (!Number.isInteger(n) || n === 0 || n < minVal || n > maxVal) continue;
+      if (seen.has(n)) continue;
+      seen.add(n);
+      out.push(n);
+      if (out.length >= maxItems) break;
+    }
+    return out.length > 0 ? out : undefined;
   };
-  const byMonth = parseIntList('BYMONTH')?.filter((m) => m >= 1 && m <= 12);
-  const byMonthDay = parseIntList('BYMONTHDAY')?.filter((d) => d >= -31 && d <= 31);
-  const byYearDay = parseIntList('BYYEARDAY')?.filter((d) => d >= -366 && d <= 366);
-  const bySetPos = parseIntList('BYSETPOS')?.filter((p) => p >= -366 && p <= 366);
+  const byMonth = parseUniqueIntList('BYMONTH', 1, 12, 12);
+  const byMonthDay = parseUniqueIntList('BYMONTHDAY', -31, 31, 62);
+  const byYearDay = parseUniqueIntList('BYYEARDAY', -366, 366, MAX_RRULE_BYYEARDAY_SPECS);
+  const bySetPos = parseUniqueIntList('BYSETPOS', -366, 366, MAX_RRULE_BYSETPOS_SPECS);
 
   const tz = event.timeZone && isValidIanaTimeZone(event.timeZone) ? event.timeZone : 'UTC';
   const baseWall = utcToZonedWallClock(baseStart, tz);
@@ -543,8 +681,12 @@ export function expandRruleOccurrences(
     else if (freq === 'YEARLY') startStep = Math.max(0, Math.floor(gapMs / (366 * 86_400_000 * interval)) - 1);
   }
 
+  if (!Number.isFinite(startStep) || startStep < 0) startStep = 0;
+
+  const isSafeEpoch = (ms: number): boolean => Number.isFinite(ms) && Math.abs(ms) <= MAX_SAFE_DATE_MS;
+
   const resolveMonthDays = (year: number, month: number, specs: readonly number[]): number[] => {
-    const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    const daysInMonth = new Date(safeUtcDateMs(year, month, 0)).getUTCDate();
     const set = new Set<number>();
     for (const d of specs) {
       const resolved = d > 0 ? d : daysInMonth + 1 + d;
@@ -558,14 +700,14 @@ export function expandRruleOccurrences(
     month: number,
     specs: readonly { readonly ord: number | undefined; readonly dow: number }[],
   ): Set<number> => {
-    const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    const daysInMonth = new Date(safeUtcDateMs(year, month, 0)).getUTCDate();
+    const firstDow = new Date(safeUtcDateMs(year, month - 1, 1, 12, 0, 0)).getUTCDay();
     const matchedDays = new Set<number>();
     for (const spec of specs) {
       const matching: number[] = [];
-      for (let day = 1; day <= daysInMonth; day++) {
-        if (new Date(Date.UTC(year, month - 1, day, 12, 0, 0)).getUTCDay() === spec.dow) {
-          matching.push(day);
-        }
+      const firstMatchDay = 1 + ((spec.dow - firstDow + 7) % 7);
+      for (let day = firstMatchDay; day <= daysInMonth; day += 7) {
+        matching.push(day);
       }
       if (spec.ord === undefined) {
         for (const d of matching) matchedDays.add(d);
@@ -578,8 +720,13 @@ export function expandRruleOccurrences(
     return matchedDays;
   };
 
-  for (let step = startStep; step < startStep + 5_000 && produced < count && results.length < maxOccurrences; step += 1) {
+  // H-18: Enforce hard per-call CPU work budget AND consecutive-empty-step bailout (covers COUNT-disabled fast-forwarding).
+  let workUnits = 0;
+  let consecutiveEmptySteps = 0;
+  for (let step = startStep; step < startStep + 5_000 && produced < count && results.length < cap && workUnits < MAX_RRULE_WORK_UNITS; step += 1) {
+    workUnits += 1;
     const anchorMs = stepZonedWallClock(baseWall, freq as 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'YEARLY', step * interval, tz);
+    if (!isSafeEpoch(anchorMs)) break;
     const periodPadMs = freq === 'DAILY' ? 0 : freq === 'WEEKLY' ? 7 * 86_400_000 : freq === 'MONTHLY' ? 31 * 86_400_000 : 366 * 86_400_000;
     if (anchorMs - periodPadMs > effectiveEndMs) break;
     const anchorWall = utcToZonedWallClock(anchorMs, tz);
@@ -588,46 +735,45 @@ export function expandRruleOccurrences(
     if (freq === 'YEARLY' && byYearDay && byYearDay.length > 0) {
       const isLeap = (anchorWall.year % 4 === 0 && anchorWall.year % 100 !== 0) || anchorWall.year % 400 === 0;
       const daysInYear = isLeap ? 366 : 365;
-      const jan1 = Date.UTC(anchorWall.year, 0, 1, 12, 0, 0);
+      const jan1 = safeUtcDateMs(anchorWall.year, 0, 1, 12, 0, 0);
       const days = [...new Set(byYearDay.map((d) => (d > 0 ? d : daysInYear + 1 + d)).filter((d) => d >= 1 && d <= daysInYear))].sort((a, b) => a - b);
+      const byMonthSet = byMonth && byMonth.length > 0 ? new Set(byMonth) : undefined;
+      const allowedDows = byDaySpecs && byDaySpecs.length > 0 ? new Set(byDaySpecs.map((s) => s.dow)) : undefined;
+      // Precompute resolved month days per month (at most 12 entries/year instead of O(|byYearDay| * |byMonthDay|))
+      const monthDaySets = byMonthDay && byMonthDay.length > 0 ? new Map<number, Set<number>>() : undefined;
       for (const yd of days) {
+        workUnits += 1;
+        if (workUnits >= MAX_RRULE_WORK_UNITS) break;
         const d = new Date(jan1 + (yd - 1) * 86_400_000);
+        const mo = d.getUTCMonth() + 1;
+        const dayOfMonth = d.getUTCDate();
+        if (byMonthSet && !byMonthSet.has(mo)) continue;
+        if (monthDaySets) {
+          let allowed = monthDaySets.get(mo);
+          if (!allowed) {
+            allowed = new Set(resolveMonthDays(anchorWall.year, mo, byMonthDay!));
+            monthDaySets.set(mo, allowed);
+          }
+          if (!allowed.has(dayOfMonth)) continue;
+        }
+        if (allowedDows && !allowedDows.has(d.getUTCDay())) continue;
         const occMs = zonedWallClockToUtcMs(
-          { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate(), hour: baseWall.hour, minute: baseWall.minute, second: baseWall.second },
+          { year: d.getUTCFullYear(), month: mo, day: dayOfMonth, hour: baseWall.hour, minute: baseWall.minute, second: baseWall.second },
           tz,
         );
-        candidateMsList.push(occMs);
-      }
-      if (byMonth && byMonth.length > 0) {
-        const mSet = new Set(byMonth);
-        candidateMsList = candidateMsList.filter((ms) => mSet.has(utcToZonedWallClock(ms, tz).month));
-      }
-      if (byMonthDay && byMonthDay.length > 0) {
-        candidateMsList = candidateMsList.filter((ms) => {
-          const w = utcToZonedWallClock(ms, tz);
-          return resolveMonthDays(w.year, w.month, byMonthDay).includes(w.day);
-        });
-      }
-      if (byDaySpecs && byDaySpecs.length > 0) {
-        const allowedDows = new Set(byDaySpecs.map((s) => s.dow));
-        candidateMsList = candidateMsList.filter((ms) => {
-          const w = utcToZonedWallClock(ms, tz);
-          const dow = new Date(Date.UTC(w.year, w.month - 1, w.day, 12, 0, 0)).getUTCDay();
-          return allowedDows.has(dow);
-        });
+        if (isSafeEpoch(occMs)) candidateMsList.push(occMs);
       }
     } else if (freq === 'YEARLY' && !byMonth && !byMonthDay && byDaySpecs && byDaySpecs.length > 0) {
       const isLeap = (anchorWall.year % 4 === 0 && anchorWall.year % 100 !== 0) || anchorWall.year % 400 === 0;
       const daysInYear = isLeap ? 366 : 365;
-      const jan1 = Date.UTC(anchorWall.year, 0, 1, 12, 0, 0);
+      const jan1 = safeUtcDateMs(anchorWall.year, 0, 1, 12, 0, 0);
+      const jan1Dow = new Date(jan1).getUTCDay();
       const matchedDayOffsets = new Set<number>();
       for (const spec of byDaySpecs) {
         const matching: number[] = [];
-        for (let offset = 0; offset < daysInYear; offset += 1) {
-          const d = new Date(jan1 + offset * 86_400_000);
-          if (d.getUTCDay() === spec.dow) {
-            matching.push(offset);
-          }
+        const firstOffset = (spec.dow - jan1Dow + 7) % 7;
+        for (let offset = firstOffset; offset < daysInYear; offset += 7) {
+          matching.push(offset);
         }
         if (spec.ord === undefined) {
           for (const off of matching) matchedDayOffsets.add(off);
@@ -638,8 +784,10 @@ export function expandRruleOccurrences(
         }
       }
       for (const offset of [...matchedDayOffsets].sort((a, b) => a - b)) {
+        workUnits += 1;
+        if (workUnits >= MAX_RRULE_WORK_UNITS) break;
         const d = new Date(jan1 + offset * 86_400_000);
-        candidateMsList.push(zonedWallClockToUtcMs(
+        const occMs = zonedWallClockToUtcMs(
           {
             year: d.getUTCFullYear(),
             month: d.getUTCMonth() + 1,
@@ -649,12 +797,13 @@ export function expandRruleOccurrences(
             second: baseWall.second,
           },
           tz,
-        ));
+        );
+        if (isSafeEpoch(occMs)) candidateMsList.push(occMs);
       }
     } else if (freq === 'YEARLY' && (byMonth || byMonthDay || (byDaySpecs && byDaySpecs.length > 0))) {
       const targetMonths = byMonth ?? [baseWall.month];
       for (const mo of [...new Set(targetMonths)].sort((a, b) => a - b)) {
-        const daysInMonth = new Date(Date.UTC(anchorWall.year, mo, 0)).getUTCDate();
+        const daysInMonth = new Date(safeUtcDateMs(anchorWall.year, mo, 0)).getUTCDate();
         let days: number[];
         if (byMonthDay && byMonthDay.length > 0 && byDaySpecs && byDaySpecs.length > 0) {
           const mdDays = resolveMonthDays(anchorWall.year, mo, byMonthDay);
@@ -668,29 +817,41 @@ export function expandRruleOccurrences(
           days = [Math.min(baseWall.day, daysInMonth)];
         }
         for (const day of days) {
-          candidateMsList.push(zonedWallClockToUtcMs(
+          workUnits += 1;
+          if (workUnits >= MAX_RRULE_WORK_UNITS) break;
+          const occMs = zonedWallClockToUtcMs(
             { year: anchorWall.year, month: mo, day, hour: baseWall.hour, minute: baseWall.minute, second: baseWall.second },
             tz,
-          ));
+          );
+          if (isSafeEpoch(occMs)) candidateMsList.push(occMs);
         }
+        if (workUnits >= MAX_RRULE_WORK_UNITS) break;
       }
     } else if (freq === 'WEEKLY' && byDaySpecs && byDaySpecs.length > 0) {
-      const anchorDayUtc = new Date(Date.UTC(anchorWall.year, anchorWall.month - 1, anchorWall.day, 12, 0, 0));
+      const anchorDayUtc = new Date(safeUtcDateMs(anchorWall.year, anchorWall.month - 1, anchorWall.day, 12, 0, 0));
       const weekStartOffset = -((anchorDayUtc.getUTCDay() - wkst + 7) % 7);
       const uniqueDows = [...new Set(byDaySpecs.map((s) => s.dow))].sort((a, b) => ((a - wkst + 7) % 7) - ((b - wkst + 7) % 7));
       for (const dow of uniqueDows) {
+        workUnits += 1;
         const d = new Date(anchorDayUtc.getTime());
         d.setUTCDate(d.getUTCDate() + weekStartOffset + ((dow - wkst + 7) % 7));
         const occMs = zonedWallClockToUtcMs(
           { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate(), hour: baseWall.hour, minute: baseWall.minute, second: baseWall.second },
           tz,
         );
-        candidateMsList.push(occMs);
+        if (isSafeEpoch(occMs)) candidateMsList.push(occMs);
       }
       if (byMonthDay && byMonthDay.length > 0) {
+        const mdCache = new Map<string, Set<number>>();
         candidateMsList = candidateMsList.filter((ms) => {
           const w = utcToZonedWallClock(ms, tz);
-          return resolveMonthDays(w.year, w.month, byMonthDay).includes(w.day);
+          const key = `${w.year}-${w.month}`;
+          let allowed = mdCache.get(key);
+          if (!allowed) {
+            allowed = new Set(resolveMonthDays(w.year, w.month, byMonthDay));
+            mdCache.set(key, allowed);
+          }
+          return allowed.has(w.day);
         });
       }
     } else if (freq === 'MONTHLY' && ((byMonthDay && byMonthDay.length > 0) || (byDaySpecs && byDaySpecs.length > 0))) {
@@ -705,31 +866,41 @@ export function expandRruleOccurrences(
         days = [...resolveByDayInMonth(anchorWall.year, anchorWall.month, byDaySpecs!)].sort((a, b) => a - b);
       }
       for (const day of days) {
+        workUnits += 1;
+        if (workUnits >= MAX_RRULE_WORK_UNITS) break;
         const occMs = zonedWallClockToUtcMs(
           { year: anchorWall.year, month: anchorWall.month, day, hour: baseWall.hour, minute: baseWall.minute, second: baseWall.second },
           tz,
         );
-        candidateMsList.push(occMs);
+        if (isSafeEpoch(occMs)) candidateMsList.push(occMs);
       }
     } else {
       candidateMsList.push(anchorMs);
       if (byMonthDay && byMonthDay.length > 0) {
+        const mdCache = new Map<string, Set<number>>();
         candidateMsList = candidateMsList.filter((ms) => {
           const w = utcToZonedWallClock(ms, tz);
-          return resolveMonthDays(w.year, w.month, byMonthDay).includes(w.day);
+          const key = `${w.year}-${w.month}`;
+          let allowed = mdCache.get(key);
+          if (!allowed) {
+            allowed = new Set(resolveMonthDays(w.year, w.month, byMonthDay));
+            mdCache.set(key, allowed);
+          }
+          return allowed.has(w.day);
         });
       }
       if (byDaySpecs && byDaySpecs.length > 0) {
         const allowedDows = new Set(byDaySpecs.map((s) => s.dow));
         candidateMsList = candidateMsList.filter((ms) => {
           const w = utcToZonedWallClock(ms, tz);
-          const dow = new Date(Date.UTC(w.year, w.month - 1, w.day, 12, 0, 0)).getUTCDay();
+          const dow = new Date(safeUtcDateMs(w.year, w.month - 1, w.day, 12, 0, 0)).getUTCDay();
           return allowedDows.has(dow);
         });
       }
     }
 
     // Apply BYMONTH filter when combined with non-YEARLY frequencies
+    candidateMsList = candidateMsList.filter(isSafeEpoch);
     if (byMonth && freq !== 'YEARLY') {
       const monthSet = new Set(byMonth);
       candidateMsList = candidateMsList.filter((ms) => monthSet.has(utcToZonedWallClock(ms, tz).month));
@@ -749,12 +920,21 @@ export function expandRruleOccurrences(
     }
     candidateMsList = candidateMsList.filter((ms) => ms >= baseStart);
 
+    if (candidateMsList.length === 0) {
+      consecutiveEmptySteps += 1;
+      if (consecutiveEmptySteps >= MAX_RRULE_CONSECUTIVE_EMPTY_STEPS) break;
+    } else {
+      consecutiveEmptySteps = 0;
+    }
+
     for (const occStart of candidateMsList) {
+      if (results.length >= cap) break;
       if (occStart > effectiveEndMs) break;
       produced += 1;
       if (produced > count) break;
       if (excludedMs.has(occStart) || seenStarts.has(occStart)) continue;
       const occEnd = occStart + durationMs;
+      if (!isSafeEpoch(occEnd)) continue;
       if (occEnd >= fromMs && occStart <= toMs) {
         seenStarts.add(occStart);
         results.push({
@@ -763,6 +943,7 @@ export function expandRruleOccurrences(
           startIso: new Date(occStart).toISOString(),
           endIso: new Date(occEnd).toISOString(),
         });
+        if (results.length >= cap) break;
       }
     }
     if (candidateMsList.length > 0 && candidateMsList[candidateMsList.length - 1]! > effectiveEndMs) break;
@@ -770,10 +951,12 @@ export function expandRruleOccurrences(
 
   // Include explicit RDATE additions
   for (const rdateIso of event.rdates ?? []) {
+    if (results.length >= cap) break;
     const ms = Date.parse(rdateIso);
-    if (Number.isNaN(ms) || excludedMs.has(ms) || seenStarts.has(ms)) continue;
+    if (!isSafeEpoch(ms) || excludedMs.has(ms) || seenStarts.has(ms)) continue;
     const occEnd = ms + durationMs;
-    if (occEnd >= fromMs && ms <= toMs && results.length < maxOccurrences) {
+    if (!isSafeEpoch(occEnd)) continue;
+    if (occEnd >= fromMs && ms <= toMs && results.length < cap) {
       seenStarts.add(ms);
       results.push({
         ...event,
@@ -787,6 +970,126 @@ export function expandRruleOccurrences(
   return results.sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso));
 }
 
+function removeRecurrenceOverrideFromIcs(
+  icsData: string,
+  targetRecurrenceIso: string,
+  remoteUid?: string,
+): { readonly kind: 'put'; readonly icsData: string } | { readonly kind: 'delete_standalone' } | { readonly kind: 'refuse' } {
+  const targetMs = Date.parse(targetRecurrenceIso);
+  if (!Number.isFinite(targetMs)) return { kind: 'refuse' };
+  const unfoldedLines = icsData.replace(/\r?\n[ \t]/g, '').split(/\r?\n/);
+
+  interface VeventBlock {
+    readonly startIdx: number;
+    readonly endIdx: number;
+    readonly uid: string;
+    readonly recurrenceMs: number | null;
+    readonly hasRrule: boolean;
+    readonly existingExdateMs: Set<number>;
+  }
+
+  const blocks: VeventBlock[] = [];
+  let inEvent = false;
+  let blockStart = -1;
+  let childDepth = 0;
+  let uid = '';
+  let recurrenceMs: number | null = null;
+  let hasRrule = false;
+  let existingExdateMs = new Set<number>();
+
+  for (let i = 0; i < unfoldedLines.length; i += 1) {
+    const trimmed = unfoldedLines[i]!.trim();
+    if (!inEvent) {
+      if (/^BEGIN:VEVENT$/i.test(trimmed)) {
+        inEvent = true;
+        blockStart = i;
+        childDepth = 0;
+        uid = '';
+        recurrenceMs = null;
+        hasRrule = false;
+        existingExdateMs = new Set<number>();
+      }
+      continue;
+    }
+    if (/^END:VEVENT$/i.test(trimmed)) {
+      blocks.push({ startIdx: blockStart, endIdx: i, uid, recurrenceMs, hasRrule, existingExdateMs });
+      inEvent = false;
+      blockStart = -1;
+      childDepth = 0;
+      continue;
+    }
+    if (/^BEGIN:/i.test(trimmed)) {
+      childDepth += 1;
+      continue;
+    }
+    if (/^END:/i.test(trimmed) && childDepth > 0) {
+      childDepth -= 1;
+      continue;
+    }
+    if (childDepth > 0) continue;
+    const colon = findUnquotedColon(unfoldedLines[i]!);
+    if (colon <= 0) continue;
+    const { name, params } = parseIcsPropertyParams(unfoldedLines[i]!.slice(0, colon));
+    const val = unfoldedLines[i]!.slice(colon + 1);
+    if (name === 'UID') uid = val.trim();
+    else if (name === 'RRULE') hasRrule = true;
+    else if (name === 'RECURRENCE-ID') {
+      const p = parseIcsZonedDateTime(val, params['TZID']);
+      if (p) {
+        const ms = Date.parse(p.iso);
+        if (Number.isFinite(ms)) recurrenceMs = ms;
+      }
+    } else if (name === 'EXDATE') {
+      for (const item of val.split(',')) {
+        const p = parseIcsZonedDateTime(item, params['TZID']);
+        if (p) {
+          const ms = Date.parse(p.iso);
+          if (Number.isFinite(ms)) existingExdateMs.add(ms);
+        }
+      }
+    }
+  }
+
+  if (blocks.length === 0) return { kind: 'refuse' };
+
+  const removedIndices = new Set<number>();
+  for (let b = 0; b < blocks.length; b += 1) {
+    const blk = blocks[b]!;
+    if (blk.recurrenceMs === targetMs && (!remoteUid || !blk.uid || blk.uid === remoteUid)) {
+      removedIndices.add(b);
+    }
+  }
+  if (removedIndices.size === 0) return { kind: 'refuse' };
+  if (removedIndices.size === blocks.length) {
+    // Only safe to HTTP DELETE if the remote resource contained exclusively this standalone override VEVENT
+    return blocks.length === 1 ? { kind: 'delete_standalone' } : { kind: 'refuse' };
+  }
+
+  const fmtUtc = new Date(targetMs).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+  const removeLineRanges = blocks
+    .filter((_, idx) => removedIndices.has(idx))
+    .map((blk) => ({ start: blk.startIdx, end: blk.endIdx }));
+  const exdateInsertBefore = new Set<number>();
+  for (let b = 0; b < blocks.length; b += 1) {
+    if (removedIndices.has(b)) continue;
+    const blk = blocks[b]!;
+    if (blk.recurrenceMs === null && blk.hasRrule && !blk.existingExdateMs.has(targetMs)) {
+      exdateInsertBefore.add(blk.endIdx);
+    }
+  }
+
+  const outLines: string[] = [];
+  for (let i = 0; i < unfoldedLines.length; i += 1) {
+    if (removeLineRanges.some((r) => i >= r.start && i <= r.end)) continue;
+    if (exdateInsertBefore.has(i)) {
+      outLines.push(foldIcsLine(`EXDATE:${fmtUtc}`));
+    }
+    // L-4: Always re-fold ICS lines at 75 UTF-8 octets per RFC 5545 before CalDAV PUT.
+    outLines.push(foldIcsLine(unfoldedLines[i]!));
+  }
+  return { kind: 'put', icsData: outLines.join('\r\n') };
+}
+
 export class CalendarStore {
   readonly accounts: CalendarAccountRegistry;
 
@@ -794,6 +1097,8 @@ export class CalendarStore {
     private readonly db: Database,
     private readonly options?: {
       readonly secretResolver?: ((key: string) => string | undefined) | undefined;
+      readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+      readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
       readonly secretStore?: CalendarSecretStorePort | undefined;
       readonly getExtraSecrets?: (() => readonly string[]) | undefined;
       readonly fetchImpl?: typeof fetch | undefined;
@@ -824,6 +1129,7 @@ export class CalendarStore {
       this.options?.fetchImpl ?? fetch,
       this.options?.dnsLookupFn,
       this.options?.getExtraSecrets,
+      this.options?.secretResolverAsync ?? this.options?.vaultSecretResolverAsync,
     );
   }
 
@@ -850,18 +1156,97 @@ export class CalendarStore {
     }
   }
 
-  private lookupVault(key: string): string | undefined {
-    return this.options?.secretResolver?.(key)?.trim()
-      || this.options?.secretStore?.get(key)?.trim()
-      || undefined;
+  private static readonly EXTERNAL_SECRET_REF_RE = /^(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+  private static readonly UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+  private static readonly URL_CONFIG_KEYS = new Set(['CALDAV_URL']);
+
+  private static failClosedSecretValue(raw: string | undefined, isUrlKey = false): string | undefined {
+    const trimmed = raw?.trim();
+    if (!trimmed || /[\r\n\0]/.test(trimmed)) return undefined;
+    if (isUrlKey) {
+      if (CalendarStore.EXTERNAL_SECRET_REF_RE.test(trimmed)) return undefined;
+      return trimmed;
+    }
+    if (CalendarStore.UNRESOLVED_SECRET_REF_RE.test(trimmed)) return undefined;
+    return trimmed;
   }
 
-  private lookupEnv(key: string): string | undefined {
-    return process.env[key]?.trim() || undefined;
+  private async resolveExternalRefAsync(raw: string | undefined, isUrlKey = false): Promise<string | undefined> {
+    const trimmed = raw?.trim();
+    if (!trimmed) return undefined;
+    if (CalendarStore.EXTERNAL_SECRET_REF_RE.test(trimmed)) {
+      const resolver = this.options?.secretResolverAsync ?? this.options?.vaultSecretResolverAsync;
+      if (!resolver) return undefined;
+      const resolved = (await resolver(trimmed))?.trim();
+      return CalendarStore.failClosedSecretValue(resolved, isUrlKey);
+    }
+    return CalendarStore.failClosedSecretValue(trimmed, isUrlKey);
   }
 
-  private lookup(key: string): string | undefined {
-    return this.lookupVault(key) ?? this.lookupEnv(key);
+  private async resolveExplicitCredentialAsync(raw: string, label: string): Promise<string> {
+    if (/[\r\n\0]/.test(raw)) {
+      throw new Error(`CalDAV ${label} contains invalid control characters`);
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) return raw;
+    if (CalendarStore.EXTERNAL_SECRET_REF_RE.test(trimmed) || CalendarStore.UNRESOLVED_SECRET_REF_RE.test(trimmed)) {
+      const resolved = await this.resolveExternalRefAsync(trimmed, false);
+      if (!resolved) {
+        throw new Error(`Refused CalDAV request: ${label} contains an unresolved secret reference`);
+      }
+      return resolved;
+    }
+    return raw;
+  }
+
+  private async lookupVaultDetailedAsync(
+    key: string,
+    isUrlKey = CalendarStore.URL_CONFIG_KEYS.has(key),
+  ): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
+    if (this.options?.vaultSecretResolverAsync) {
+      const raw = (await this.options.vaultSecretResolverAsync(key))?.trim();
+      if (raw) {
+        const resolved = await this.resolveExternalRefAsync(raw, isUrlKey);
+        return { present: true, value: resolved };
+      }
+    }
+    if (this.options?.secretStore?.getAsync) {
+      const raw = (await this.options.secretStore.getAsync(key))?.trim();
+      if (raw) {
+        const resolved = await this.resolveExternalRefAsync(raw, isUrlKey);
+        return { present: true, value: resolved };
+      }
+    }
+    const rawSync = this.options?.secretResolver?.(key)?.trim() || this.options?.secretStore?.get(key)?.trim();
+    if (rawSync) {
+      const resolved = await this.resolveExternalRefAsync(rawSync, isUrlKey);
+      return { present: true, value: resolved };
+    }
+    return { present: false, value: undefined };
+  }
+
+  private async lookupEnvDetailedAsync(
+    key: string,
+    isUrlKey = CalendarStore.URL_CONFIG_KEYS.has(key),
+  ): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
+    const raw = process.env[key]?.trim();
+    if (!raw) return { present: false, value: undefined };
+    const resolved = await this.resolveExternalRefAsync(raw, isUrlKey);
+    return { present: true, value: resolved };
+  }
+
+  private async lookupAsync(key: string): Promise<string | undefined> {
+    const isUrlKey = CalendarStore.URL_CONFIG_KEYS.has(key);
+    const vault = await this.lookupVaultDetailedAsync(key, isUrlKey);
+    if (vault.present) return vault.value;
+    if (!this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync) {
+      const rawAsync = (await this.options.secretResolverAsync(key))?.trim();
+      if (rawAsync) {
+        return this.resolveExternalRefAsync(rawAsync, isUrlKey);
+      }
+    }
+    const envRes = await this.lookupEnvDetailedAsync(key, isUrlKey);
+    return envRes.value;
   }
 
   private extraSecrets(): readonly string[] | undefined {
@@ -955,6 +1340,12 @@ export class CalendarStore {
     const notes = input.notes !== undefined ? redactLocalText(input.notes, extra) : undefined;
     const rawRrule = input.rrule !== undefined && input.rrule.trim() ? input.rrule.trim().toUpperCase() : undefined;
     if (rawRrule && /[\r\n\0]/.test(rawRrule)) throw new Error('Calendar event rrule cannot contain control characters');
+    if (rawRrule && rawRrule.length > MAX_RRULE_LENGTH) {
+      throw new Error(`Calendar event rrule exceeds maximum allowed length (${MAX_RRULE_LENGTH} chars)`);
+    }
+    if (rawRrule && !hasValidRruleInterval(rawRrule)) {
+      throw new Error(`Calendar event rrule INTERVAL must be an integer between 1 and ${MAX_RRULE_INTERVAL}`);
+    }
     const timeZone = input.timeZone && isValidIanaTimeZone(input.timeZone) ? input.timeZone.trim() : undefined;
     const exdates = input.exdates && input.exdates.length > 0
       ? input.exdates.map((ex, i) => parseStrictIso(ex, `exdates[${i}]`).canonical)
@@ -973,13 +1364,26 @@ export class CalendarStore {
         }))
       : undefined;
 
-    const existingCal = this.db.query<{ calendar_id: string }, [string]>(
-      'SELECT calendar_id FROM mod_calendar_events WHERE id = ?',
+    const existingRow = this.db.query<{ calendar_id: string; account_id: string | null }, [string]>(
+      'SELECT calendar_id, account_id FROM mod_calendar_events WHERE id = ?',
     ).get(id);
-    if (existingCal && existingCal.calendar_id !== calendarId) {
-      throw new Error(
-        `Refused overwriting calendar event "${id}" owned by calendar "${existingCal.calendar_id}" from calendar "${calendarId}".`,
-      );
+    const incomingAccountId = input.accountId ?? null;
+    if (existingRow) {
+      if (existingRow.calendar_id !== calendarId) {
+        throw new Error(
+          `Refused overwriting calendar event "${id}" owned by calendar "${existingRow.calendar_id}" from calendar "${calendarId}".`,
+        );
+      }
+      if (existingRow.account_id !== null && existingRow.account_id !== incomingAccountId) {
+        throw new Error(
+          `Refused overwriting calendar event "${id}" owned by account "${existingRow.account_id}" from account "${incomingAccountId ?? '(local)'}".`,
+        );
+      }
+      if (existingRow.account_id === null && incomingAccountId !== null) {
+        throw new Error(
+          `Refused overwriting local calendar event "${id}" from external account "${incomingAccountId}".`,
+        );
+      }
     }
 
     this.db.query(`
@@ -1073,10 +1477,10 @@ export class CalendarStore {
 
     // Also fetch RECURRENCE-ID overrides whose rescheduled time moved outside [from, to] so we never emit ghost original slots
     const overrideRows = this.db.query<
-      { id: string; recurrence_id: string; remote_uid: string | null },
+      { id: string; calendar_id: string; account_id: string | null; recurrence_id: string; remote_uid: string | null },
       [string | null, string | null]
     >(
-      'SELECT id, recurrence_id, remote_uid FROM mod_calendar_events WHERE recurrence_id IS NOT NULL AND (? IS NULL OR calendar_id = ?)',
+      'SELECT id, calendar_id, account_id, recurrence_id, remote_uid FROM mod_calendar_events WHERE recurrence_id IS NOT NULL AND (? IS NULL OR calendar_id = ?)',
     ).all(calendarId ?? null, calendarId ?? null);
     const overridesByBase = new Map<string, Set<number>>();
     const addOverrideKey = (key: string, ms: number): void => {
@@ -1089,9 +1493,10 @@ export class CalendarStore {
       if (Number.isNaN(ms)) continue;
       const atIdx = ov.id.lastIndexOf('@');
       const base = atIdx > 0 ? ov.id.slice(0, atIdx) : ov.id;
-      addOverrideKey(base, ms);
+      const acctScope = ov.account_id ?? '';
+      addOverrideKey(`${ov.calendar_id}\0${acctScope}\0id\0${base}`, ms);
       if (ov.remote_uid) {
-        addOverrideKey(ov.remote_uid, ms);
+        addOverrideKey(`${ov.calendar_id}\0${acctScope}\0uid\0${ov.remote_uid}`, ms);
       }
     }
 
@@ -1099,15 +1504,20 @@ export class CalendarStore {
     for (const row of recurringRows) {
       const rec = this.mapRow(row);
       if (rec.rrule || (rec.rdates && rec.rdates.length > 0)) {
-        const byId = overridesByBase.get(rec.id);
-        const byRemoteUid = rec.remoteUid ? overridesByBase.get(rec.remoteUid) : undefined;
+        const acctScope = rec.accountId ?? '';
+        const byId = overridesByBase.get(`${rec.calendarId}\0${acctScope}\0id\0${rec.id}`);
+        const byRemoteUid = rec.remoteUid ? overridesByBase.get(`${rec.calendarId}\0${acctScope}\0uid\0${rec.remoteUid}`) : undefined;
         let mergedOverrides: ReadonlySet<number> | undefined;
         if (byId && byRemoteUid) {
           mergedOverrides = new Set<number>([...byId, ...byRemoteUid]);
         } else {
           mergedOverrides = byId ?? byRemoteUid;
         }
-        out.push(...expandRruleOccurrences(rec, from.ms, to.ms, 200, mergedOverrides));
+        try {
+          out.push(...expandRruleOccurrences(rec, from.ms, to.ms, 200, mergedOverrides));
+        } catch {
+          // Isolate malformed recurrence rows so one corrupted event can never DoS range() queries
+        }
       } else if (Date.parse(rec.endIso) >= from.ms && Date.parse(rec.startIso) <= to.ms) {
         out.push(rec);
       }
@@ -1136,44 +1546,118 @@ export class CalendarStore {
     return this.upsert({ ...existing, attendees: list });
   }
 
-  private resolvePinnedGlobalCaldavCreds(targetOrigin: string): { readonly username: string; readonly password: string } | null {
-    const vaultPassword = this.lookupVault('CALDAV_PASSWORD');
-    if (vaultPassword) {
-      const vaultUrl = this.lookupVault('CALDAV_URL');
-      if (!vaultUrl) return null;
-      const safeVaultUrl = assertSafeServiceBaseUrl(vaultUrl, 'CALDAV_URL', { preserveTrailingSlash: true });
+  private async resolvePinnedGlobalCaldavCredsAsync(targetOrigin: string): Promise<{ readonly username: string; readonly password: string } | null> {
+    const vaultPassword = await this.lookupVaultDetailedAsync('CALDAV_PASSWORD', false);
+    if (vaultPassword.present) {
+      if (!vaultPassword.value) {
+        throw new Error('Refused CalDAV request: vault CALDAV_PASSWORD contains an unresolved secret reference');
+      }
+      const vaultUrl = await this.lookupVaultDetailedAsync('CALDAV_URL', true);
+      if (vaultUrl.present && !vaultUrl.value) {
+        throw new Error('Refused CalDAV request: vault CALDAV_URL contains an unresolved secret reference');
+      }
+      if (!vaultUrl.value) return null;
+      const safeVaultUrl = assertSafeServiceBaseUrl(vaultUrl.value, 'CALDAV_URL', { preserveTrailingSlash: true });
       if (new URL(safeVaultUrl).origin !== targetOrigin) return null;
+      const vaultUser = await this.lookupVaultDetailedAsync('CALDAV_USERNAME', false);
+      if (vaultUser.present && !vaultUser.value) {
+        throw new Error('Refused CalDAV request: vault CALDAV_USERNAME contains an unresolved secret reference');
+      }
+      const envUser = vaultUser.present ? { present: false, value: undefined } : await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false);
+      if (envUser.present && !envUser.value) {
+        throw new Error('Refused CalDAV request: CALDAV_USERNAME contains an unresolved secret reference');
+      }
       return {
-        username: this.lookupVault('CALDAV_USERNAME') ?? this.lookupEnv('CALDAV_USERNAME') ?? '',
-        password: vaultPassword,
+        username: vaultUser.value ?? envUser.value ?? '',
+        password: vaultPassword.value,
       };
     }
-    const envUrl = this.lookupEnv('CALDAV_URL');
-    if (!envUrl) return null;
-    const safeEnvUrl = assertSafeServiceBaseUrl(envUrl, 'CALDAV_URL', { preserveTrailingSlash: true });
+    const envPassword = await this.lookupEnvDetailedAsync('CALDAV_PASSWORD', false);
+    if (envPassword.present && !envPassword.value) {
+      throw new Error('Refused CalDAV request: CALDAV_PASSWORD contains an unresolved secret reference');
+    }
+    const envUrl = await this.lookupEnvDetailedAsync('CALDAV_URL', true);
+    if (envUrl.present && !envUrl.value) {
+      throw new Error('Refused CalDAV request: CALDAV_URL contains an unresolved secret reference');
+    }
+    if (envPassword.present) {
+      if (!envUrl.value) return null;
+      const safeEnvUrl = assertSafeServiceBaseUrl(envUrl.value, 'CALDAV_URL', { preserveTrailingSlash: true });
+      if (new URL(safeEnvUrl).origin !== targetOrigin) return null;
+      const envUser = await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false);
+      if (envUser.present && !envUser.value) {
+        throw new Error('Refused CalDAV request: CALDAV_USERNAME contains an unresolved secret reference');
+      }
+      return {
+        username: envUser.value ?? '',
+        password: envPassword.value ?? '',
+      };
+    }
+    // Legacy fallback when only a combined secretResolverAsync is configured (no vaultSecretResolverAsync):
+    // strictly refuse pairing with ambient process.env CALDAV_URL to uphold vault-to-env origin pinning.
+    if (!this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync) {
+      const rawCombinedPass = (await this.options.secretResolverAsync('CALDAV_PASSWORD'))?.trim();
+      if (rawCombinedPass) {
+        const resolvedPass = await this.resolveExternalRefAsync(rawCombinedPass, false);
+        if (!resolvedPass) {
+          throw new Error('Refused CalDAV request: CALDAV_PASSWORD contains an unresolved secret reference');
+        }
+        if (process.env['CALDAV_URL']?.trim()) {
+          return null;
+        }
+        const rawCombinedUrl = (await this.options.secretResolverAsync('CALDAV_URL'))?.trim();
+        if (!rawCombinedUrl) return null;
+        const resolvedUrl = await this.resolveExternalRefAsync(rawCombinedUrl, true);
+        if (!resolvedUrl) {
+          throw new Error('Refused CalDAV request: CALDAV_URL contains an unresolved secret reference');
+        }
+        const safeCombinedUrl = assertSafeServiceBaseUrl(resolvedUrl, 'CALDAV_URL', { preserveTrailingSlash: true });
+        if (new URL(safeCombinedUrl).origin !== targetOrigin) return null;
+        const rawCombinedUser = (await this.options.secretResolverAsync('CALDAV_USERNAME'))?.trim();
+        const resolvedUser = rawCombinedUser ? await this.resolveExternalRefAsync(rawCombinedUser, false) : undefined;
+        if (rawCombinedUser && !resolvedUser) {
+          throw new Error('Refused CalDAV request: CALDAV_USERNAME contains an unresolved secret reference');
+        }
+        return { username: resolvedUser ?? '', password: resolvedPass };
+      }
+    }
+    if (!envUrl.value) return null;
+    const safeEnvUrl = assertSafeServiceBaseUrl(envUrl.value, 'CALDAV_URL', { preserveTrailingSlash: true });
     if (new URL(safeEnvUrl).origin !== targetOrigin) return null;
+    const envUser = await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false);
+    if (envUser.present && !envUser.value) {
+      throw new Error('Refused CalDAV request: CALDAV_USERNAME contains an unresolved secret reference');
+    }
     return {
-      username: this.lookupEnv('CALDAV_USERNAME') ?? '',
-      password: this.lookupEnv('CALDAV_PASSWORD') ?? '',
+      username: envUser.value ?? '',
+      password: '',
     };
   }
 
-  private resolveAccountCaldavConfig(acc: CalendarAccountRecord): {
+  private async resolveAccountCaldavConfigAsync(acc: CalendarAccountRecord): Promise<{
     readonly baseUrl: string;
     readonly username: string;
     readonly password: string;
     readonly fetchImpl: typeof fetch | undefined;
     readonly dnsLookupFn: DnsLookupFn | undefined;
     readonly extraSecrets: readonly string[] | undefined;
-  } {
+  }> {
+    if (acc.provider !== 'caldav') {
+      throw new Error(`Calendar account "${acc.id}" is not a CalDAV account (provider="${acc.provider}")`);
+    }
     if (!acc.caldavUrl?.trim()) {
       throw new Error(
         `CalDAV account "${acc.id}" is missing a configured caldavUrl; refusing to send credentials to an unpinned endpoint.`,
       );
     }
     const safeBaseUrl = assertSafeServiceBaseUrl(acc.caldavUrl, 'CalDAV URL', { preserveTrailingSlash: true });
-    const creds = this.accounts.readCredentials(acc.id);
-    const pinnedGlobal = creds ? null : this.resolvePinnedGlobalCaldavCreds(new URL(safeBaseUrl).origin);
+    const { credentials: creds, unresolvedFields } = await this.accounts.readCredentialsStrictAsync(acc.id);
+    if (unresolvedFields.length > 0) {
+      throw new Error(
+        `Refused CalDAV request for account "${acc.id}": unresolved secret reference(s) for ${unresolvedFields.join(', ')}.`,
+      );
+    }
+    const pinnedGlobal = creds ? null : await this.resolvePinnedGlobalCaldavCredsAsync(new URL(safeBaseUrl).origin);
     return {
       baseUrl: safeBaseUrl,
       username: creds?.username ?? pinnedGlobal?.username ?? '',
@@ -1184,23 +1668,49 @@ export class CalendarStore {
     };
   }
 
+  private static extractGoogleRemoteEventId(ev: CalendarEventRecord): string {
+    return ev.remoteUid ?? ev.id.replace(/^gcal_(?:[0-9a-f]{10}_)?/, '');
+  }
+
+  private static extractMsGraphRemoteEventId(ev: CalendarEventRecord): string {
+    return ev.remoteUid ?? ev.id.replace(/^msgraph_(?:[0-9a-f]{10}_)?/, '');
+  }
+
+  private syncSiblingEtagsForRemoteHref(accountId: string, remoteHref: string, etag: string): void {
+    this.db.query(
+      'UPDATE mod_calendar_events SET etag = ? WHERE account_id = ? AND remote_href = ?',
+    ).run(etag, accountId, remoteHref);
+  }
+
   /** Update attendee RSVP locally AND propagate to remote provider (Google Calendar / MS Graph / CalDAV PUT) when linked to an account. */
   async rsvpWithSync(eventId: string, attendeeEmail: string, status: RsvpStatus): Promise<CalendarEventRecord> {
     const safeEmail = assertSafeAttendeeEmail(attendeeEmail);
     const existing = this.get(eventId);
     if (!existing) throw new Error(`Calendar event not found: ${eventId}`);
     let updatedEtag = existing.etag;
+    let caldavAccountId: string | undefined;
     if (existing.accountId) {
       const acc = this.accounts.getAccount(existing.accountId);
       if (acc?.provider === 'google-oauth' && existing.id.startsWith('gcal_')) {
-        await this.accounts.rsvpGoogleEvent(acc.id, existing.id.slice(5), safeEmail, status, existing.calendarId || 'primary');
+        await this.accounts.rsvpGoogleEvent(
+          acc.id,
+          CalendarStore.extractGoogleRemoteEventId(existing),
+          safeEmail,
+          status,
+          existing.calendarId || 'primary',
+        );
       } else if (acc?.provider === 'msgraph-oauth' && existing.id.startsWith('msgraph_')) {
-        await this.accounts.rsvpMicrosoftGraphEvent(acc.id, existing.id.slice(8), status);
+        await this.accounts.rsvpMicrosoftGraphEvent(acc.id, CalendarStore.extractMsGraphRemoteEventId(existing), status);
       } else if (acc?.provider === 'caldav' && existing.remoteHref) {
-        const caldavCfg = this.resolveAccountCaldavConfig(acc);
+        caldavAccountId = acc.id;
+        const caldavCfg = await this.resolveAccountCaldavConfigAsync(acc);
         const remote = await getCaldavEvent(caldavCfg, existing.remoteHref);
         const baseIcs = /BEGIN:VEVENT/i.test(remote.icsData) ? remote.icsData : exportEventsToIcs([existing]);
-        const ics = patchAttendeePartstatInIcs(baseIcs, safeEmail, status);
+        const ics = patchAttendeePartstatInIcs(baseIcs, safeEmail, status, {
+          ...(existing.recurrenceId !== undefined ? { recurrenceId: existing.recurrenceId } : {}),
+          ...(existing.remoteUid !== undefined ? { remoteUid: existing.remoteUid } : {}),
+          fold: true,
+        });
         const putRes = await putCaldavEvent(
           caldavCfg,
           existing.remoteHref,
@@ -1211,15 +1721,31 @@ export class CalendarStore {
       }
     }
     const updated = this.rsvp(eventId, safeEmail, status);
-    return updatedEtag !== updated.etag ? this.upsert({ ...updated, etag: updatedEtag }) : updated;
+    const finalRecord = updatedEtag !== updated.etag ? this.upsert({ ...updated, etag: updatedEtag }) : updated;
+    // M-17: Propagate the fresh CalDAV ETag to ALL local sibling rows (master + RECURRENCE-ID overrides)
+    // sharing the same remote_href so subsequent deletes/updates never fail with HTTP 412.
+    if (caldavAccountId && existing.remoteHref && updatedEtag) {
+      this.syncSiblingEtagsForRemoteHref(caldavAccountId, existing.remoteHref, updatedEtag);
+    }
+    return finalRecord;
   }
 
   importIcs(icsText: string, calendarId = 'imported', untrustedExternal = false): { readonly imported: number } {
-    const parsed = parseIcsEvents(icsText, calendarId);
-    for (const ev of parsed) {
-      this.upsert({ ...ev, untrustedExternal });
+    if (Buffer.byteLength(icsText, 'utf8') > MAX_ICS_BYTES) {
+      throw new Error(`ICS payload exceeds maximum allowed size (${MAX_ICS_BYTES} bytes)`);
     }
-    return { imported: parsed.length };
+    const parsed = parseIcsEvents(icsText, calendarId).slice(0, MAX_IMPORT_ICS_EVENTS);
+    let imported = 0;
+    for (const ev of parsed) {
+      try {
+        this.upsert({ ...ev, untrustedExternal });
+        imported += 1;
+      } catch {
+        // Isolate malformed VEVENT (e.g. invalid RRULE/control characters/ownership collision)
+        // so a single poison VEVENT never aborts importing the rest of the ICS feed.
+      }
+    }
+    return { imported };
   }
 
   exportIcs(fromIso: string, toIso: string, calendarId?: string, sessionId?: string): string {
@@ -1248,8 +1774,9 @@ export class CalendarStore {
       const ev = this.mapRow(row);
       byId.set(ev.id, ev);
       if (ev.rrule || (ev.rdates && ev.rdates.length > 0)) {
-        masterIds.add(ev.id);
-        if (ev.remoteUid) masterUids.add(ev.remoteUid);
+        const acctScope = ev.accountId ?? '';
+        masterIds.add(`${ev.calendarId}\0${acctScope}\0${ev.id}`);
+        if (ev.remoteUid) masterUids.add(`${ev.calendarId}\0${acctScope}\0${ev.remoteUid}`);
       }
     }
 
@@ -1261,7 +1788,11 @@ export class CalendarStore {
         if (byId.has(row.id)) continue;
         const atIdx = row.id.lastIndexOf('@');
         const baseId = atIdx > 0 ? row.id.slice(0, atIdx) : row.id;
-        if (masterIds.has(baseId) || (row.remote_uid !== null && masterUids.has(row.remote_uid))) {
+        const acctScope = row.account_id ?? '';
+        if (
+          masterIds.has(`${row.calendar_id}\0${acctScope}\0${baseId}`)
+          || (row.remote_uid !== null && masterUids.has(`${row.calendar_id}\0${acctScope}\0${row.remote_uid}`))
+        ) {
           byId.set(row.id, this.mapRow(row));
         }
       }
@@ -1275,10 +1806,28 @@ export class CalendarStore {
   }
 
   async syncSubscription(subscriptionId: string): Promise<{ readonly notModified: boolean; readonly imported: number }> {
-    const res = await this.accounts.fetchSubscriptionIcs(subscriptionId);
+    const res = await this.accounts.fetchSubscriptionIcs(subscriptionId, { deferCommit: true });
     if (res.notModified || !res.icsText) return { notModified: true, imported: 0 };
     const imp = this.importIcs(res.icsText, res.calendarId, true);
+    this.accounts.commitSubscriptionSync(subscriptionId, res.etag);
     return { notModified: false, imported: imp.imported };
+  }
+
+  async discoverCalDav(input: {
+    readonly url: string;
+    readonly username: string;
+    readonly password: string;
+  }): Promise<Awaited<ReturnType<typeof discoverCaldavCalendars>>> {
+    const resolvedUser = await this.resolveExplicitCredentialAsync(input.username, 'username');
+    const resolvedPass = await this.resolveExplicitCredentialAsync(input.password, 'password');
+    return discoverCaldavCalendars({
+      baseUrl: input.url,
+      username: resolvedUser,
+      password: resolvedPass,
+      fetchImpl: this.options?.fetchImpl,
+      dnsLookupFn: this.options?.dnsLookupFn,
+      extraSecrets: this.extraSecrets(),
+    });
   }
 
   /** Sync events from a CalDAV endpoint (`REPORT calendar-query`) with SSRF validation and credential origin pinning, preserving remoteHref & account credentials. */
@@ -1299,6 +1848,13 @@ export class CalendarStore {
             ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
           })
         : assertSafeServiceBaseUrl(raw, label, { preserveTrailingSlash: true });
+
+    const explicitUser = input.username !== undefined
+      ? await this.resolveExplicitCredentialAsync(input.username, 'username')
+      : undefined;
+    const explicitPass = input.password !== undefined
+      ? await this.resolveExplicitCredentialAsync(input.password, 'password')
+      : undefined;
 
     let acc: CalendarAccountRecord | null = null;
     let safeUrl: string;
@@ -1326,83 +1882,191 @@ export class CalendarStore {
           `Refused CalDAV sync: target URL origin "${targetOrigin}" does not match account "${acc.id}" pinned CalDAV origin "${pinnedOrigin}".`,
         );
       }
-      const creds = this.accounts.readCredentials(acc.id);
-      const pinnedGlobal = creds ? null : this.resolvePinnedGlobalCaldavCreds(targetOrigin);
-      user = input.username ?? creds?.username ?? pinnedGlobal?.username ?? '';
-      pass = input.password ?? creds?.password ?? pinnedGlobal?.password ?? '';
+      const { credentials: creds, unresolvedFields } = await this.accounts.readCredentialsStrictAsync(acc.id);
+      if (
+        (explicitUser === undefined && unresolvedFields.includes('username'))
+        || (explicitPass === undefined && unresolvedFields.includes('password'))
+      ) {
+        throw new Error(
+          `Refused CalDAV sync for account "${acc.id}": unresolved secret reference(s) for ${unresolvedFields.join(', ')}.`,
+        );
+      }
+      const pinnedGlobal = creds ? null : await this.resolvePinnedGlobalCaldavCredsAsync(targetOrigin);
+      user = explicitUser ?? creds?.username ?? pinnedGlobal?.username ?? '';
+      pass = explicitPass ?? creds?.password ?? pinnedGlobal?.password ?? '';
     } else {
-      const vaultPassword = this.lookupVault('CALDAV_PASSWORD');
-      const vaultUrl = this.lookupVault('CALDAV_URL');
-      const envUrl = this.lookupEnv('CALDAV_URL');
-      const envPassword = this.lookupEnv('CALDAV_PASSWORD');
-      const hasExplicitCreds = input.username !== undefined && input.password !== undefined;
+      const vaultPassword = await this.lookupVaultDetailedAsync('CALDAV_PASSWORD', false);
+      const vaultUrl = await this.lookupVaultDetailedAsync('CALDAV_URL', true);
+      const envUrl = await this.lookupEnvDetailedAsync('CALDAV_URL', true);
+      const envPassword = await this.lookupEnvDetailedAsync('CALDAV_PASSWORD', false);
+      const hasExplicitCreds = explicitUser !== undefined && explicitPass !== undefined;
       if (hasExplicitCreds) {
-        const rawUrl = input.url ?? vaultUrl ?? envUrl;
+        if (!input.url && vaultUrl.present && !vaultUrl.value) {
+          throw new Error('Refused CalDAV sync: vault CALDAV_URL contains an unresolved secret reference');
+        }
+        let combinedUrl: string | undefined;
+        if (!input.url && !vaultUrl.value && !this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync) {
+          const rawCombinedUrl = (await this.options.secretResolverAsync('CALDAV_URL'))?.trim();
+          if (rawCombinedUrl) {
+            combinedUrl = await this.resolveExternalRefAsync(rawCombinedUrl, true);
+            if (!combinedUrl) {
+              throw new Error('Refused CalDAV sync: CALDAV_URL contains an unresolved secret reference');
+            }
+          }
+        }
+        const rawUrl = input.url ?? vaultUrl.value ?? combinedUrl ?? envUrl.value;
         if (!rawUrl) {
           throw new Error('CalDAV URL is required (provide url, configure CALDAV_URL, or pass a registered caldav accountId)');
         }
         safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
-        user = input.username!;
-        pass = input.password!;
-      } else if (vaultPassword) {
-        if (!vaultUrl) {
+        user = explicitUser;
+        pass = explicitPass;
+      } else if (vaultPassword.present) {
+        if (!vaultPassword.value) {
+          throw new Error('Refused CalDAV sync: vault CALDAV_PASSWORD contains an unresolved secret reference');
+        }
+        if (vaultUrl.present && !vaultUrl.value) {
+          throw new Error('Refused CalDAV sync: vault CALDAV_URL contains an unresolved secret reference');
+        }
+        if (!vaultUrl.value) {
           throw new Error(
             'Refused CalDAV sync: vault CALDAV_PASSWORD requires a pinned vault CALDAV_URL (will not send vault password to process.env CALDAV_URL or unpinned URL).',
           );
         }
-        const rawUrl = input.url ?? vaultUrl;
+        const rawUrl = input.url ?? vaultUrl.value;
         safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
         const targetOrigin = new URL(safeUrl).origin;
-        const safeVaultUrl = assertSafeServiceBaseUrl(vaultUrl, 'CALDAV_URL', { preserveTrailingSlash: true });
+        const safeVaultUrl = assertSafeServiceBaseUrl(vaultUrl.value, 'CALDAV_URL', { preserveTrailingSlash: true });
         const pinnedVaultOrigin = new URL(safeVaultUrl).origin;
         if (targetOrigin !== pinnedVaultOrigin) {
           throw new Error(
             `Refused CalDAV sync: target URL origin "${targetOrigin}" does not match configured CALDAV_URL origin "${pinnedVaultOrigin}".`,
           );
         }
-        user = input.username ?? this.lookupVault('CALDAV_USERNAME') ?? this.lookupEnv('CALDAV_USERNAME') ?? '';
-        pass = input.password ?? vaultPassword;
-      } else if (envPassword) {
-        if (!envUrl) {
+        const vaultUser = explicitUser !== undefined ? { present: false, value: undefined } : await this.lookupVaultDetailedAsync('CALDAV_USERNAME', false);
+        if (vaultUser.present && !vaultUser.value) {
+          throw new Error('Refused CalDAV sync: vault CALDAV_USERNAME contains an unresolved secret reference');
+        }
+        const envUser = (explicitUser !== undefined || vaultUser.present)
+          ? { present: false, value: undefined }
+          : await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false);
+        if (envUser.present && !envUser.value) {
+          throw new Error('Refused CalDAV sync: CALDAV_USERNAME contains an unresolved secret reference');
+        }
+        user = explicitUser ?? vaultUser.value ?? envUser.value ?? '';
+        pass = explicitPass ?? vaultPassword.value;
+      } else if (envPassword.present) {
+        if (!envPassword.value) {
+          throw new Error('Refused CalDAV sync: CALDAV_PASSWORD contains an unresolved secret reference');
+        }
+        if (envUrl.present && !envUrl.value) {
+          throw new Error('Refused CalDAV sync: CALDAV_URL contains an unresolved secret reference');
+        }
+        if (!envUrl.value) {
           throw new Error(
             'Refused CalDAV sync: env CALDAV_PASSWORD requires a pinned process.env CALDAV_URL (will not send env password to vault CALDAV_URL or unpinned URL).',
           );
         }
-        const rawUrl = input.url ?? envUrl;
+        const rawUrl = input.url ?? envUrl.value;
         safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
         const targetOrigin = new URL(safeUrl).origin;
-        const safeEnvUrl = assertSafeServiceBaseUrl(envUrl, 'CALDAV_URL', { preserveTrailingSlash: true });
+        const safeEnvUrl = assertSafeServiceBaseUrl(envUrl.value, 'CALDAV_URL', { preserveTrailingSlash: true });
         const pinnedEnvOrigin = new URL(safeEnvUrl).origin;
         if (targetOrigin !== pinnedEnvOrigin) {
           throw new Error(
             `Refused CalDAV sync: target URL origin "${targetOrigin}" does not match configured CALDAV_URL origin "${pinnedEnvOrigin}".`,
           );
         }
-        user = input.username ?? this.lookupEnv('CALDAV_USERNAME') ?? '';
-        pass = input.password ?? envPassword;
+        const envUser = explicitUser !== undefined ? { present: false, value: undefined } : await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false);
+        if (envUser.present && !envUser.value) {
+          throw new Error('Refused CalDAV sync: CALDAV_USERNAME contains an unresolved secret reference');
+        }
+        user = explicitUser ?? envUser.value ?? '';
+        pass = explicitPass ?? envPassword.value;
       } else {
-        const useVaultTier = Boolean(vaultUrl);
-        const configuredGlobalUrl = useVaultTier ? vaultUrl : envUrl;
-        const rawUrl = input.url ?? configuredGlobalUrl;
-        if (!rawUrl) {
-          throw new Error('CalDAV URL is required (provide url, configure CALDAV_URL, or pass a registered caldav accountId)');
+        // Legacy fallback when only a combined secretResolverAsync is configured (no vaultSecretResolverAsync
+        // and no env password): enforce vault-to-env origin pinning by refusing pairing with ambient process.env CALDAV_URL.
+        const rawCombinedPass = (!this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync)
+          ? (await this.options.secretResolverAsync('CALDAV_PASSWORD'))?.trim()
+          : undefined;
+        if (rawCombinedPass) {
+          const resolvedPass = await this.resolveExternalRefAsync(rawCombinedPass, false);
+          if (!resolvedPass) {
+            throw new Error('Refused CalDAV sync: CALDAV_PASSWORD contains an unresolved secret reference');
+          }
+          if (process.env['CALDAV_URL']?.trim()) {
+            throw new Error(
+              'Refused CalDAV sync: vault CALDAV_PASSWORD requires a pinned vault CALDAV_URL (will not send vault password to process.env CALDAV_URL or unpinned URL).',
+            );
+          }
+          const rawCombinedUrl = (await this.options!.secretResolverAsync!('CALDAV_URL'))?.trim();
+          const resolvedCombinedUrl = rawCombinedUrl ? await this.resolveExternalRefAsync(rawCombinedUrl, true) : undefined;
+          if (rawCombinedUrl && !resolvedCombinedUrl) {
+            throw new Error('Refused CalDAV sync: CALDAV_URL contains an unresolved secret reference');
+          }
+          if (!resolvedCombinedUrl) {
+            throw new Error(
+              'Refused CalDAV sync: vault CALDAV_PASSWORD requires a pinned vault CALDAV_URL (will not send vault password to process.env CALDAV_URL or unpinned URL).',
+            );
+          }
+          const rawUrl = input.url ?? resolvedCombinedUrl;
+          safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
+          const targetOrigin = new URL(safeUrl).origin;
+          const safeCombinedUrl = assertSafeServiceBaseUrl(resolvedCombinedUrl, 'CALDAV_URL', { preserveTrailingSlash: true });
+          const pinnedOrigin = new URL(safeCombinedUrl).origin;
+          if (targetOrigin !== pinnedOrigin) {
+            throw new Error(
+              `Refused CalDAV sync: target URL origin "${targetOrigin}" does not match configured CALDAV_URL origin "${pinnedOrigin}".`,
+            );
+          }
+          let resolvedUser: string | undefined;
+          if (explicitUser === undefined) {
+            const rawCombinedUser = (await this.options!.secretResolverAsync!('CALDAV_USERNAME'))?.trim();
+            if (rawCombinedUser) {
+              resolvedUser = await this.resolveExternalRefAsync(rawCombinedUser, false);
+              if (!resolvedUser) {
+                throw new Error('Refused CalDAV sync: CALDAV_USERNAME contains an unresolved secret reference');
+              }
+            }
+          }
+          user = explicitUser ?? resolvedUser ?? '';
+          pass = explicitPass ?? resolvedPass;
+        } else {
+          if (vaultUrl.present && !vaultUrl.value) {
+            throw new Error('Refused CalDAV sync: vault CALDAV_URL contains an unresolved secret reference');
+          }
+          if (!vaultUrl.present && envUrl.present && !envUrl.value) {
+            throw new Error('Refused CalDAV sync: CALDAV_URL contains an unresolved secret reference');
+          }
+          const useVaultTier = Boolean(vaultUrl.value);
+          const configuredGlobalUrl = useVaultTier ? vaultUrl.value : envUrl.value;
+          const rawUrl = input.url ?? configuredGlobalUrl;
+          if (!rawUrl) {
+            throw new Error('CalDAV URL is required (provide url, configure CALDAV_URL, or pass a registered caldav accountId)');
+          }
+          safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
+          const targetOrigin = new URL(safeUrl).origin;
+          if (!configuredGlobalUrl) {
+            throw new Error(
+              'Refused CalDAV sync without explicit credentials or CALDAV_URL origin pin: configure CALDAV_URL before sending vault CALDAV_USERNAME/CALDAV_PASSWORD.',
+            );
+          }
+          const safeGlobalUrl = assertSafeServiceBaseUrl(configuredGlobalUrl, 'CALDAV_URL', { preserveTrailingSlash: true });
+          const pinnedGlobalOrigin = new URL(safeGlobalUrl).origin;
+          if (targetOrigin !== pinnedGlobalOrigin) {
+            throw new Error(
+              `Refused CalDAV sync: target URL origin "${targetOrigin}" does not match configured CALDAV_URL origin "${pinnedGlobalOrigin}".`,
+            );
+          }
+          const tierUser = explicitUser !== undefined
+            ? { present: false, value: undefined }
+            : (useVaultTier ? await this.lookupVaultDetailedAsync('CALDAV_USERNAME', false) : await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false));
+          if (tierUser.present && !tierUser.value) {
+            throw new Error('Refused CalDAV sync: CALDAV_USERNAME contains an unresolved secret reference');
+          }
+          user = explicitUser ?? tierUser.value ?? '';
+          pass = explicitPass ?? '';
         }
-        safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
-        const targetOrigin = new URL(safeUrl).origin;
-        if (!configuredGlobalUrl) {
-          throw new Error(
-            'Refused CalDAV sync without explicit credentials or CALDAV_URL origin pin: configure CALDAV_URL before sending vault CALDAV_USERNAME/CALDAV_PASSWORD.',
-          );
-        }
-        const safeGlobalUrl = assertSafeServiceBaseUrl(configuredGlobalUrl, 'CALDAV_URL', { preserveTrailingSlash: true });
-        const pinnedGlobalOrigin = new URL(safeGlobalUrl).origin;
-        if (targetOrigin !== pinnedGlobalOrigin) {
-          throw new Error(
-            `Refused CalDAV sync: target URL origin "${targetOrigin}" does not match configured CALDAV_URL origin "${pinnedGlobalOrigin}".`,
-          );
-        }
-        user = input.username ?? (useVaultTier ? this.lookupVault('CALDAV_USERNAME') : this.lookupEnv('CALDAV_USERNAME')) ?? '';
-        pass = input.password ?? '';
       }
     }
 
@@ -1417,31 +2081,30 @@ export class CalendarStore {
       },
       { ...(input.fromIso ? { fromIso: input.fromIso } : {}), ...(input.toIso ? { toIso: input.toIso } : {}) },
     );
-    const baseOrigin = new URL(safeUrl).origin;
     let synced = 0;
     for (const res of resources) {
-      let resolvedUrl: URL;
+      // M-18: Resolve & validate CalDAV resource href INSIDE per-resource try/catch so one
+      // malformed/uncontained resource href never aborts syncing the rest of the batch.
+      let resolvedHref: string;
       try {
-        resolvedUrl = new URL(res.href, safeUrl);
+        resolvedHref = resolveContainedCaldavResourceUrl(safeUrl, res.href).toString();
       } catch {
-        throw new Error(`Refused invalid CalDAV resource href during sync: "${res.href}"`);
+        continue;
       }
-      if (resolvedUrl.origin !== baseOrigin) {
-        throw new Error(
-          `Refused cross-origin CalDAV resource href "${resolvedUrl.origin}" during sync (expected origin "${baseOrigin}")`,
-        );
-      }
-      const resolvedHref = resolvedUrl.toString();
-      const parsed = parseIcsEvents(res.icsData, input.calendarId ?? 'caldav');
+      const parsed = parseIcsEvents(res.icsData, input.calendarId ?? 'caldav', acc?.id);
       for (const ev of parsed) {
-        this.upsert({
-          ...ev,
-          ...(res.etag ? { etag: res.etag } : {}),
-          remoteHref: resolvedHref,
-          ...(acc ? { accountId: acc.id } : {}),
-          untrustedExternal: true,
-        });
-        synced += 1;
+        try {
+          this.upsert({
+            ...ev,
+            ...(res.etag ? { etag: res.etag } : {}),
+            remoteHref: resolvedHref,
+            ...(acc ? { accountId: acc.id } : {}),
+            untrustedExternal: true,
+          });
+          synced += 1;
+        } catch {
+          // Isolate malformed VEVENT so remaining events in the CalDAV batch still sync cleanly
+        }
       }
     }
     return { synced };
@@ -1449,40 +2112,63 @@ export class CalendarStore {
 
   /** Sync upcoming events from Microsoft Graph Calendar (`/v1.0/me/events`) for a registered `msgraph-oauth` account. */
   async syncMicrosoftGraphCalendar(accountId: string, calendarId = 'msgraph', limit = 50): Promise<{ readonly synced: number }> {
+    const acc = this.accounts.getAccount(accountId);
+    if (!acc) throw new Error(`Unknown calendar account: ${accountId}`);
+    if (acc.provider !== 'msgraph-oauth') {
+      throw new Error(`Calendar account "${accountId}" is not a Microsoft Graph account (provider="${acc.provider}")`);
+    }
     const events = await this.accounts.fetchMicrosoftGraphEvents(accountId, limit);
     let synced = 0;
     for (const ev of events) {
-      this.upsert({
-        id: `msgraph_${ev.id}`,
-        calendarId,
-        title: ev.title,
-        startIso: ev.startIso,
-        endIso: ev.endIso,
-        ...(ev.timeZone ? { timeZone: ev.timeZone } : {}),
-        ...(ev.location ? { location: ev.location } : {}),
-        ...(ev.notes ? { notes: ev.notes } : {}),
-        ...(ev.organizer ? { organizer: ev.organizer } : {}),
-        ...(ev.attendees ? { attendees: ev.attendees } : {}),
-        ...(ev.etag ? { etag: ev.etag } : {}),
-        accountId,
-        untrustedExternal: true,
-      });
-      synced += 1;
+      try {
+        this.upsert({
+          id: msgraphEventId(calendarId, ev.id, accountId),
+          calendarId,
+          title: ev.title,
+          startIso: ev.startIso,
+          endIso: ev.endIso,
+          ...(ev.timeZone ? { timeZone: ev.timeZone } : {}),
+          ...(ev.location ? { location: ev.location } : {}),
+          ...(ev.notes ? { notes: ev.notes } : {}),
+          ...(ev.organizer ? { organizer: ev.organizer } : {}),
+          ...(ev.attendees ? { attendees: ev.attendees } : {}),
+          ...(ev.etag ? { etag: ev.etag } : {}),
+          remoteUid: ev.id,
+          accountId,
+          untrustedExternal: true,
+        });
+        synced += 1;
+      } catch {
+        // Isolate individual malformed remote events
+      }
     }
     return { synced };
   }
 
   /** Sync upcoming events from Google Calendar REST API using `GOOGLE_CALENDAR_ACCESS_TOKEN` or a registered `google-oauth` account. */
   async syncGoogleCalendar(calendarId = 'primary', accountId?: string): Promise<{ readonly synced: number }> {
+    const safeCalendarId = assertSafeCalendarPathSegment(calendarId.trim() || 'primary', 'Google Calendar calendarId');
+    if (accountId) {
+      const acc = this.accounts.getAccount(accountId);
+      if (!acc) throw new Error(`Unknown calendar account: ${accountId}`);
+      if (acc.provider !== 'google-oauth') {
+        throw new Error(`Calendar account "${accountId}" is not a Google OAuth account (provider="${acc.provider}")`);
+      }
+    }
     const token = accountId
-      ? await this.accounts.resolveFreshAccessToken(accountId)
-      : this.lookup('GOOGLE_CALENDAR_ACCESS_TOKEN');
+      ? await this.accounts.resolveFreshAccessToken(accountId, Date.now(), 'google-oauth')
+      : await this.lookupAsync('GOOGLE_CALENDAR_ACCESS_TOKEN');
     if (!token) throw new Error('GOOGLE_CALENDAR_ACCESS_TOKEN is not configured');
     const fetchImpl = this.options?.fetchImpl ?? fetch;
+    const encCal = encodeURIComponent(safeCalendarId);
+    const expectedListPathname = `/calendar/v3/calendars/${encCal}/events`;
     let pageToken: string | undefined;
     let synced = 0;
     for (let page = 0; page < 5; page++) {
-      const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?maxResults=100&singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(new Date().toISOString())}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+      const url = `https://www.googleapis.com/calendar/v3/calendars/${encCal}/events?maxResults=100&singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(new Date().toISOString())}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+      if (new URL(url).pathname !== expectedListPathname) {
+        throw new Error('Invalid Google Calendar calendarId: resolved URL pathname escaped events endpoint');
+      }
       let resp: Response;
       if (fetchImpl === fetch || this.options?.dnsLookupFn) {
         const dest = await resolveSafePublicDestination(assertSafePublicHttpsUrl(url).toString(), this.options?.dnsLookupFn, { requireHttps: true });
@@ -1510,7 +2196,10 @@ export class CalendarStore {
           signal: AbortSignal.timeout(15_000),
         });
       }
-      if (!resp.ok) throw new Error(`Google Calendar sync failed: HTTP ${resp.status}`);
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`Google Calendar sync failed: HTTP ${resp.status}`);
+      }
       const data = (await readBoundedJsonStrict(resp, 1024 * 1024, 'Google Calendar')) as {
         nextPageToken?: string;
         items?: Array<{
@@ -1525,42 +2214,66 @@ export class CalendarStore {
           end?: { dateTime?: string; date?: string; timeZone?: string };
         }>;
       };
+      const parseGoogleDateOnlyStart = (dateStr?: string): string | null => {
+        if (!dateStr) return null;
+        const m = DATE_ONLY_ISO_RE.exec(dateStr.trim());
+        if (!m) return null;
+        const y = Number.parseInt(m[1]!, 10);
+        const mo = Number.parseInt(m[2]!, 10);
+        const d = Number.parseInt(m[3]!, 10);
+        if (!isValidCalendarDate(y, mo, d)) return null;
+        return new Date(safeUtcDateMs(y, mo - 1, d, 0, 0, 0)).toISOString();
+      };
       for (const item of data.items ?? []) {
-        const startIso = item.start?.dateTime ?? (item.start?.date ? `${item.start.date}T00:00:00Z` : '');
-        const startMs = startIso ? Date.parse(startIso) : Number.NaN;
-        // Google Calendar all-day `end.date` is exclusive (next day); subtract 1 second so 1-day events stay 1 day
-        const endDateMs = item.end?.date ? Date.parse(`${item.end.date}T00:00:00Z`) : Number.NaN;
-        const endIso = item.end?.dateTime
-          ?? (Number.isFinite(endDateMs) && Number.isFinite(startMs)
-            ? new Date(Math.max(startMs, endDateMs - 1000)).toISOString()
-            : '');
-        const endMs = endIso ? Date.parse(endIso) : Number.NaN;
-        if (!item.summary?.trim() || !startIso || !endIso || Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) continue;
-        const mapGcalStatus = (s?: string): RsvpStatus =>
-          s === 'accepted' ? 'ACCEPTED' : s === 'declined' ? 'DECLINED' : s === 'tentative' ? 'TENTATIVE' : 'NEEDS-ACTION';
-        const attendees: CalendarAttendee[] = (item.attendees ?? [])
-          .filter((a) => typeof a.email === 'string' && isSafeAttendeeEmail(a.email))
-          .map((a) => ({
-            email: a.email!.trim(),
-            ...(a.displayName ? { name: a.displayName } : {}),
-            status: mapGcalStatus(a.responseStatus),
-          }));
-        this.upsert({
-          ...(item.id ? { id: `gcal_${item.id}` } : {}),
-          calendarId,
-          title: item.summary,
-          startIso,
-          endIso,
-          ...(item.start?.timeZone ? { timeZone: item.start.timeZone } : {}),
-          ...(item.location ? { location: item.location } : {}),
-          ...(item.description ? { notes: item.description } : {}),
-          ...(item.organizer?.email ? { organizer: item.organizer.email } : {}),
-          ...(attendees.length > 0 ? { attendees } : {}),
-          ...(item.etag ? { etag: item.etag } : {}),
-          ...(accountId ? { accountId } : {}),
-          untrustedExternal: true,
-        });
-        synced += 1;
+        // M-18: Per-event error isolation + strict RFC 3339 timestamp normalization (>3 fractional digits, no rollover dates)
+        try {
+          if (item.id !== undefined && !isSafeCalendarPathSegment(item.id)) continue;
+          const startIso = item.start?.dateTime
+            ? normalizeRemoteIsoTimestamp(item.start.dateTime)
+            : parseGoogleDateOnlyStart(item.start?.date);
+          const startMs = startIso ? Date.parse(startIso) : Number.NaN;
+          let endIso: string | null = null;
+          if (item.end?.dateTime) {
+            endIso = normalizeRemoteIsoTimestamp(item.end.dateTime);
+          } else if (item.end?.date) {
+            // Google Calendar all-day `end.date` is exclusive (next day); subtract 1 second so 1-day events stay 1 day
+            const endDayStart = parseGoogleDateOnlyStart(item.end.date);
+            const endDateMs = endDayStart ? Date.parse(endDayStart) : Number.NaN;
+            if (Number.isFinite(endDateMs) && Number.isFinite(startMs)) {
+              endIso = new Date(Math.max(startMs, endDateMs - 1000)).toISOString();
+            }
+          }
+          const endMs = endIso ? Date.parse(endIso) : Number.NaN;
+          if (!item.summary?.trim() || !startIso || !endIso || Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) continue;
+          const mapGcalStatus = (s?: string): RsvpStatus =>
+            s === 'accepted' ? 'ACCEPTED' : s === 'declined' ? 'DECLINED' : s === 'tentative' ? 'TENTATIVE' : 'NEEDS-ACTION';
+          const attendees: CalendarAttendee[] = (item.attendees ?? [])
+            .filter((a) => typeof a.email === 'string' && isSafeAttendeeEmail(a.email))
+            .map((a) => ({
+              email: a.email!.trim(),
+              ...(a.displayName ? { name: a.displayName } : {}),
+              status: mapGcalStatus(a.responseStatus),
+            }));
+          const cleanItemId = item.id?.trim();
+          this.upsert({
+            ...(cleanItemId ? { id: gcalEventId(safeCalendarId, cleanItemId, accountId), remoteUid: cleanItemId } : {}),
+            calendarId: safeCalendarId,
+            title: item.summary,
+            startIso,
+            endIso,
+            ...(item.start?.timeZone ? { timeZone: item.start.timeZone } : {}),
+            ...(item.location ? { location: item.location } : {}),
+            ...(item.description ? { notes: item.description } : {}),
+            ...(item.organizer?.email ? { organizer: item.organizer.email } : {}),
+            ...(attendees.length > 0 ? { attendees } : {}),
+            ...(item.etag ? { etag: item.etag } : {}),
+            ...(accountId ? { accountId } : {}),
+            untrustedExternal: true,
+          });
+          synced += 1;
+        } catch {
+          // Isolate malformed remote Google Calendar event so remaining events still sync cleanly
+        }
       }
       if (!data.nextPageToken) break;
       pageToken = data.nextPageToken;
@@ -1576,22 +2289,122 @@ export class CalendarStore {
   async deleteWithSync(id: string): Promise<boolean> {
     const existing = this.get(id);
     if (!existing) return false;
+    let deleteLocalCaldavOverrides = false;
     if (existing.accountId) {
       const acc = this.accounts.getAccount(existing.accountId);
       if (acc?.provider === 'caldav' && existing.remoteHref) {
-        const caldavCfg = this.resolveAccountCaldavConfig(acc);
-        await deleteCaldavEvent(
-          caldavCfg,
-          existing.remoteHref,
-          existing.etag,
-        );
+        const caldavCfg = await this.resolveAccountCaldavConfigAsync(acc);
+        if (existing.recurrenceId) {
+          let remote: { readonly icsData: string; readonly etag?: string | undefined } | null = null;
+          try {
+            remote = await getCaldavEvent(caldavCfg, existing.remoteHref);
+          } catch (err) {
+            // If the remote CalDAV resource was already deleted (404/410), allow cleaning up the orphaned local override.
+            if (err instanceof CaldavHttpError && (err.status === 404 || err.status === 410)) {
+              remote = null;
+            } else {
+              throw err;
+            }
+          }
+          if (remote !== null) {
+            const patch = removeRecurrenceOverrideFromIcs(remote.icsData, existing.recurrenceId, existing.remoteUid);
+            if (patch.kind === 'put') {
+              const putRes = await putCaldavEvent(
+                caldavCfg,
+                existing.remoteHref,
+                patch.icsData,
+                remote.etag ?? existing.etag,
+              );
+              // M-17: Update ETag across ALL sibling rows sharing this remote_href (master + remaining overrides)
+              if (putRes.etag) {
+                this.syncSiblingEtagsForRemoteHref(acc.id, existing.remoteHref, putRes.etag);
+              }
+              // Keep local master event's ETag & EXDATE in sync when present so the deleted instance is not re-expanded.
+              // Resolve local master via @-prefix slicing first, falling back to (calendar_id, account_id, remote_href/remote_uid).
+              const atIdx = existing.id.lastIndexOf('@');
+              const candidateMasterId = atIdx > 0 ? existing.id.slice(0, atIdx) : undefined;
+              let localMaster = candidateMasterId ? this.get(candidateMasterId) : null;
+              if (
+                !localMaster
+                || localMaster.calendarId !== existing.calendarId
+                || localMaster.accountId !== existing.accountId
+              ) {
+                const fallbackMasterRow = this.db.query<{ id: string }, [string, string, string, string | null, string | null]>(
+                  `SELECT id FROM mod_calendar_events
+                   WHERE calendar_id = ?
+                     AND account_id = ?
+                     AND recurrence_id IS NULL
+                     AND (remote_href = ? OR (? IS NOT NULL AND remote_uid = ?))
+                   LIMIT 1`,
+                ).get(
+                  existing.calendarId,
+                  existing.accountId,
+                  existing.remoteHref,
+                  existing.remoteUid ?? null,
+                  existing.remoteUid ?? null,
+                );
+                localMaster = fallbackMasterRow ? this.get(fallbackMasterRow.id) : null;
+              }
+              if (localMaster && localMaster.calendarId === existing.calendarId && localMaster.accountId === existing.accountId) {
+                const targetMs = Date.parse(existing.recurrenceId);
+                const existingExdates = localMaster.exdates ?? [];
+                const alreadyExcluded = existingExdates.some((ex) => Date.parse(ex) === targetMs);
+                const nextExdates = alreadyExcluded ? existingExdates : [...existingExdates, existing.recurrenceId];
+                this.upsert({
+                  ...localMaster,
+                  exdates: nextExdates,
+                  ...(putRes.etag ? { etag: putRes.etag } : {}),
+                });
+              }
+            } else if (patch.kind === 'delete_standalone') {
+              await deleteCaldavEvent(
+                caldavCfg,
+                existing.remoteHref,
+                remote.etag ?? existing.etag,
+              );
+            } else {
+              throw new Error(
+                `Refused deleting CalDAV RECURRENCE-ID override "${existing.id}": could not isolate single override inside remote ICS resource (refusing whole-series HTTP DELETE).`,
+              );
+            }
+          }
+        } else {
+          await deleteCaldavEvent(
+            caldavCfg,
+            existing.remoteHref,
+            existing.etag,
+          );
+          deleteLocalCaldavOverrides = true;
+        }
       } else if (acc?.provider === 'msgraph-oauth' && existing.id.startsWith('msgraph_')) {
-        await this.accounts.deleteMicrosoftGraphEvent(acc.id, existing.id.slice(8));
+        await this.accounts.deleteMicrosoftGraphEvent(acc.id, CalendarStore.extractMsGraphRemoteEventId(existing));
       } else if (acc?.provider === 'google-oauth' && existing.id.startsWith('gcal_')) {
-        await this.accounts.deleteGoogleEvent(acc.id, existing.id.slice(5), existing.calendarId || 'primary');
+        await this.accounts.deleteGoogleEvent(acc.id, CalendarStore.extractGoogleRemoteEventId(existing), existing.calendarId || 'primary');
       }
     }
-    return this.delete(id);
+    const deletedMaster = this.delete(id);
+    if (deleteLocalCaldavOverrides && existing.accountId) {
+      const escapedId = existing.id.replace(/[\\%_]/g, '\\$&');
+      this.db.query(
+        `DELETE FROM mod_calendar_events
+         WHERE calendar_id = ?
+           AND account_id = ?
+           AND recurrence_id IS NOT NULL
+           AND (
+             remote_href = ?
+             OR id LIKE ? ESCAPE '\\'
+             OR (? IS NOT NULL AND remote_uid = ?)
+           )`,
+      ).run(
+        existing.calendarId,
+        existing.accountId,
+        existing.remoteHref ?? '',
+        `${escapedId}@%`,
+        existing.remoteUid ?? null,
+        existing.remoteUid ?? null,
+      );
+    }
+    return deletedMaster;
   }
 }
 
@@ -1599,6 +2412,8 @@ export function createCalendarModule(
   db: Database,
   options?: {
     readonly secretResolver?: ((key: string) => string | undefined) | undefined;
+    readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+    readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
     readonly secretStore?: CalendarSecretStorePort | undefined;
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
@@ -1606,10 +2421,16 @@ export function createCalendarModule(
     readonly exposure?: ExposureTracker | undefined;
     readonly taintLedger?: UntrustedContentLedger | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+    readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
   },
 ): GoodVibesModule {
   let store: CalendarStore | null = null;
-  const getStore = (): CalendarStore => {
+  let disposed = true;
+  let generation = 0;
+  const getStore = (expectedGen?: number): CalendarStore => {
+    if (disposed || (expectedGen !== undefined && expectedGen !== generation)) {
+      throw new Error('mod-calendar module has been disposed');
+    }
     if (!store) store = new CalendarStore(db, options);
     return store;
   };
@@ -1629,13 +2450,20 @@ export function createCalendarModule(
       ],
     },
     setup(ctx) {
-      getStore();
-      const assertOwnerSession = (method: string, sessionId?: string): void => {
-        if (sessionId !== undefined && options?.isNonOwnerSession?.(sessionId)) {
+      disposed = false;
+      generation += 1;
+      const gen = generation;
+      const requireStore = (): CalendarStore => getStore(gen);
+      requireStore();
+      // H-25: Fail closed — ALWAYS invoke isNonOwnerSession even when sessionId is omitted.
+      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
+        const normalized = sessionId?.trim() ?? '';
+        if (options?.isNonOwnerSession?.(normalized)) {
           throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${sessionId}" cannot access private owner calendar.`,
+            `Refused ${method}: non-owner / peer-exposed session${normalized ? ` "${normalized}"` : ''} cannot access private owner calendar.`,
           );
         }
+        return normalized || undefined;
       };
       ctx.registerRpc({
         method: 'calendar.upsert',
@@ -1650,19 +2478,20 @@ export function createCalendarModule(
           timeZone: z.string().optional(),
           location: z.string().optional(),
           notes: z.string().optional(),
-          rrule: z.string().optional(),
-          exdates: z.array(z.string()).optional(),
-          rdates: z.array(z.string()).optional(),
+          rrule: z.string().max(MAX_RRULE_LENGTH).optional(),
+          exdates: z.array(z.string()).max(500).optional(),
+          rdates: z.array(z.string()).max(500).optional(),
           organizer: z.string().optional(),
           attendees: z.array(z.object({
             email: z.string().min(1),
             name: z.string().optional(),
             status: z.enum(['ACCEPTED', 'DECLINED', 'TENTATIVE', 'NEEDS-ACTION']).default('NEEDS-ACTION'),
-          })).optional(),
+          })).max(200).optional(),
         }),
         handler: async (p) => {
+          assertOwnerSession('calendar.upsert');
           const { attendees, ...rest } = p;
-          return getStore().upsert({
+          return requireStore().upsert({
             ...rest,
             ...(attendees ? {
               attendees: attendees.map((a) => ({
@@ -1686,8 +2515,8 @@ export function createCalendarModule(
           sessionId: z.string().optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('calendar.range', p.sessionId);
-          return { events: getStore().range(p.fromIso, p.toIso, p.calendarId, p.limit ?? 500, p.sessionId) };
+          const cleanSessionId = assertOwnerSession('calendar.range', p.sessionId);
+          return { events: requireStore().range(p.fromIso, p.toIso, p.calendarId, p.limit ?? 500, cleanSessionId) };
         },
       });
       ctx.registerRpc({
@@ -1699,14 +2528,20 @@ export function createCalendarModule(
           attendeeEmail: z.string().min(1),
           status: z.enum(['ACCEPTED', 'DECLINED', 'TENTATIVE', 'NEEDS-ACTION']),
         }),
-        handler: async (p) => getStore().rsvpWithSync(p.eventId, p.attendeeEmail, p.status),
+        handler: async (p) => {
+          assertOwnerSession('calendar.rsvp');
+          return requireStore().rsvpWithSync(p.eventId, p.attendeeEmail, p.status);
+        },
       });
       ctx.registerRpc({
         method: 'calendar.importIcs',
         riskClass: 'admin',
         description: 'Import RFC 5545 iCalendar (.ics) events into the local store (always marks untrustedExternal=true for prompt-injection defense)',
-        inputSchema: z.object({ ics: z.string().min(1), calendarId: z.string().optional() }),
-        handler: async (p) => getStore().importIcs(p.ics, p.calendarId ?? 'imported', true),
+        inputSchema: z.object({ ics: z.string().min(1).max(MAX_ICS_BYTES), calendarId: z.string().optional() }),
+        handler: async (p) => {
+          assertOwnerSession('calendar.importIcs');
+          return requireStore().importIcs(p.ics, p.calendarId ?? 'imported', true);
+        },
       });
       ctx.registerRpc({
         method: 'calendar.exportIcs',
@@ -1719,8 +2554,8 @@ export function createCalendarModule(
           sessionId: z.string().optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('calendar.exportIcs', p.sessionId);
-          return { ics: getStore().exportIcs(p.fromIso, p.toIso, p.calendarId, p.sessionId) };
+          const cleanSessionId = assertOwnerSession('calendar.exportIcs', p.sessionId);
+          return { ics: requireStore().exportIcs(p.fromIso, p.toIso, p.calendarId, cleanSessionId) };
         },
       });
       ctx.registerRpc({
@@ -1736,30 +2571,36 @@ export function createCalendarModule(
           fromIso: z.string().optional(),
           toIso: z.string().optional(),
         }),
-        handler: async (p) => getStore().syncCalDav(p),
+        handler: async (p) => {
+          assertOwnerSession('calendar.syncCalDav');
+          return requireStore().syncCalDav(p);
+        },
       });
       ctx.registerRpc({
         method: 'calendar.caldav.discover',
         riskClass: 'admin',
         description: 'Discover CalDAV calendar collections via PROPFIND',
         inputSchema: z.object({ url: z.string().url(), username: z.string(), password: z.string() }),
-        handler: async (p) => ({
-          calendars: await discoverCaldavCalendars({
-            baseUrl: p.url,
-            username: p.username,
-            password: p.password,
-            fetchImpl: options?.fetchImpl,
-            dnsLookupFn: options?.dnsLookupFn,
-            extraSecrets: options?.getExtraSecrets?.(),
-          }),
-        }),
+        handler: async (p) => {
+          assertOwnerSession('calendar.caldav.discover');
+          return {
+            calendars: await requireStore().discoverCalDav({
+              url: p.url,
+              username: p.username,
+              password: p.password,
+            }),
+          };
+        },
       });
       ctx.registerRpc({
         method: 'calendar.syncGoogle',
         riskClass: 'admin',
         description: 'Sync upcoming events from Google Calendar REST API (supports registered OAuth account or env token)',
         inputSchema: z.object({ calendarId: z.string().optional(), accountId: z.string().optional() }).optional(),
-        handler: async (p) => getStore().syncGoogleCalendar(p?.calendarId ?? 'primary', p?.accountId),
+        handler: async (p) => {
+          assertOwnerSession('calendar.syncGoogle');
+          return requireStore().syncGoogleCalendar(p?.calendarId ?? 'primary', p?.accountId);
+        },
       });
       ctx.registerRpc({
         method: 'calendar.syncMicrosoftGraph',
@@ -1770,7 +2611,10 @@ export function createCalendarModule(
           calendarId: z.string().optional(),
           limit: z.number().int().min(1).max(100).optional(),
         }),
-        handler: async (p) => getStore().syncMicrosoftGraphCalendar(p.accountId, p.calendarId ?? 'msgraph', p.limit ?? 50),
+        handler: async (p) => {
+          assertOwnerSession('calendar.syncMicrosoftGraph');
+          return requireStore().syncMicrosoftGraphCalendar(p.accountId, p.calendarId ?? 'msgraph', p.limit ?? 50);
+        },
       });
       ctx.registerRpc({
         method: 'calendar.accounts.register',
@@ -1794,60 +2638,84 @@ export function createCalendarModule(
             expiresAt: z.number().optional(),
           }).optional(),
         }),
-        handler: async (p) => getStore().accounts.registerAccount({
-          ...p,
-          provider: p.provider as CalendarAccountProvider,
-          ...(p.credentials ? { credentials: p.credentials as CalendarAccountCredentials } : {}),
-        }),
+        handler: async (p) => {
+          assertOwnerSession('calendar.accounts.register');
+          return requireStore().accounts.registerAccount({
+            ...p,
+            provider: p.provider as CalendarAccountProvider,
+            ...(p.credentials ? { credentials: p.credentials as CalendarAccountCredentials } : {}),
+          });
+        },
       });
       ctx.registerRpc({
         method: 'calendar.accounts.list',
         riskClass: 'admin',
         description: 'List configured calendar accounts (metadata only)',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ accounts: getStore().accounts.listAccounts() }),
+        handler: async () => {
+          assertOwnerSession('calendar.accounts.list');
+          return { accounts: requireStore().accounts.listAccounts() };
+        },
       });
       ctx.registerRpc({
         method: 'calendar.accounts.remove',
         riskClass: 'admin',
         description: 'Remove a calendar account and its encrypted credentials',
         inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ removed: getStore().accounts.removeAccount(p.id) }),
+        handler: async (p) => {
+          assertOwnerSession('calendar.accounts.remove');
+          return { removed: requireStore().accounts.removeAccount(p.id) };
+        },
       });
       ctx.registerRpc({
         method: 'calendar.subscriptions.add',
         riskClass: 'admin',
         description: 'Subscribe to an external ICS feed (URL secret stored encrypted; only masked URL stored in SQLite)',
         inputSchema: z.object({ label: z.string().min(1), url: z.string().url(), calendarId: z.string().optional() }),
-        handler: async (p) => getStore().accounts.addSubscription(p),
+        handler: async (p) => {
+          assertOwnerSession('calendar.subscriptions.add');
+          return requireStore().accounts.addSubscription(p);
+        },
       });
       ctx.registerRpc({
         method: 'calendar.subscriptions.list',
         riskClass: 'admin',
         description: 'List subscribed ICS feeds (masked URLs)',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ subscriptions: getStore().accounts.listSubscriptions() }),
+        handler: async () => {
+          assertOwnerSession('calendar.subscriptions.list');
+          return { subscriptions: requireStore().accounts.listSubscriptions() };
+        },
       });
       ctx.registerRpc({
         method: 'calendar.subscriptions.sync',
         riskClass: 'admin',
         description: 'Sync an ICS subscription using ETag / If-None-Match conditional GET',
         inputSchema: z.object({ subscriptionId: z.string().min(1) }),
-        handler: async (p) => getStore().syncSubscription(p.subscriptionId),
+        handler: async (p) => {
+          assertOwnerSession('calendar.subscriptions.sync');
+          return requireStore().syncSubscription(p.subscriptionId);
+        },
       });
       ctx.registerRpc({
         method: 'calendar.subscriptions.remove',
         riskClass: 'admin',
         description: 'Remove a calendar ICS subscription and its stored URL secret',
         inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ removed: getStore().accounts.removeSubscription(p.id) }),
+        handler: async (p) => {
+          assertOwnerSession('calendar.subscriptions.remove');
+          return { removed: requireStore().accounts.removeSubscription(p.id) };
+        },
       });
       ctx.registerRpc({
         method: 'calendar.delete',
         riskClass: 'admin',
         description: 'Delete a calendar event locally and propagate DELETE remotely when linked to an account',
         inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ deleted: await getStore().deleteWithSync(p.id) }),
+        handler: async (p) => {
+          assertOwnerSession('calendar.delete');
+          return { deleted: await requireStore().deleteWithSync(p.id) };
+        },
       });
       ctx.registerTool?.({
         name: 'calendar_range',
@@ -1856,14 +2724,15 @@ export function createCalendarModule(
         inputSchema: z.object({ fromIso: z.string().min(1), toIso: z.string().min(1) }),
         activityLabel: (input) => `Checking calendar ${(input as { fromIso?: string }).fromIso ?? ''}`,
         execute: async (input, toolCtx) => {
-          if (options?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) {
+          const active = requireStore();
+          if (options?.isNonOwnerSession?.((toolCtx?.sessionId ?? '').trim())) {
             return {
               output: 'Refused calendar_range: non-owner / peer-exposed session cannot read private owner data.',
               isError: true,
             };
           }
           const p = input as { fromIso: string; toIso: string };
-          const evs = getStore().range(p.fromIso, p.toIso, undefined, 500, toolCtx.sessionId);
+          const evs = active.range(p.fromIso, p.toIso, undefined, 500, toolCtx.sessionId);
           return {
             output: evs.map((e) => `- ${e.startIso} → ${e.endIso}: ${e.title}${e.location ? ` (${e.location})` : ''}`).join('\n') || '(no events)',
             detail: `${evs.length} events`,
@@ -1881,23 +2750,38 @@ export function createCalendarModule(
           timeZone: z.string().optional(),
           location: z.string().optional(),
           notes: z.string().optional(),
-          rrule: z.string().optional(),
+          rrule: z.string().max(MAX_RRULE_LENGTH).optional(),
         }),
         activityLabel: (input) => `Scheduling ${redactLocalText((input as { title?: string }).title ?? 'event', options?.getExtraSecrets?.())}`,
         execute: async (input, toolCtx) => {
-          if (options?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) {
+          const active = requireStore();
+          const sid = (toolCtx?.sessionId ?? '').trim();
+          if (options?.isNonOwnerSession?.(sid)) {
             return {
               output: 'Refused calendar_upsert: non-owner / peer-exposed session cannot modify private owner calendar.',
               isError: true,
             };
           }
+          // H-25: Gate calendar_upsert on prompt-injection exposure so a session that read untrusted invites cannot mutate the calendar.
+          const exposed = Boolean(
+            options?.isSessionExposed?.(sid)
+            || (sid ? options?.exposure?.isExposed(sid) : options?.exposure?.hasAnyExposed()),
+          );
+          if (exposed) {
+            return {
+              output: 'Refused calendar_upsert: session has been exposed to untrusted external content and cannot modify private owner calendar.',
+              isError: true,
+            };
+          }
           const p = input as { title: string; startIso: string; endIso: string; timeZone?: string; location?: string; notes?: string; rrule?: string };
-          const ev = getStore().upsert(p);
+          const ev = active.upsert(p);
           return { output: `Scheduled ${ev.id}: ${ev.title} (${ev.startIso} → ${ev.endIso})`, detail: ev.id };
         },
       });
     },
     dispose() {
+      disposed = true;
+      generation += 1;
       store = null;
     },
   });

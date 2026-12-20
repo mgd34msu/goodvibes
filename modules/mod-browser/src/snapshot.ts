@@ -81,7 +81,7 @@ export function isCardFieldControl(ctrl: RawDomControl): boolean {
 }
 
 export function isSensitiveControl(ctrl: RawDomControl): boolean {
-  const type = (ctrl.inputType ?? '').toLowerCase();
+  const type = (ctrl.inputType ?? '').trim().toLowerCase();
   if (type === 'password') return true;
   if (ctrl.autocomplete && SENSITIVE_AUTOCOMPLETE.test(ctrl.autocomplete)) return true;
   if (SENSITIVE_NAME.test(ctrl.name)) return true;
@@ -239,34 +239,108 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
     return hostSelectors.concat([localSel]).join(' >>> ');
   }
 
+  function resolveByIdInScope(id, root, ownerDoc) {
+    if (!id) return null;
+    if (root && typeof root.getElementById === 'function') {
+      const found = root.getElementById(id);
+      if (found) return found;
+    }
+    if (root && typeof root.querySelector === 'function') {
+      try {
+        const found = root.querySelector('#' + cssEscapeIdent(id));
+        if (found) return found;
+      } catch {}
+    }
+    if (ownerDoc && typeof ownerDoc.getElementById === 'function') {
+      return ownerDoc.getElementById(id);
+    }
+    return null;
+  }
+
   function accessibleName(el, root) {
+    const parts = [];
+    const pushPart = (raw) => {
+      if (typeof raw !== 'string') return;
+      const clean = raw.replace(/\\s+/g, ' ').trim();
+      if (!clean) return;
+      const lower = clean.toLowerCase();
+      if (!parts.some((p) => p.toLowerCase() === lower || p.toLowerCase().includes(lower))) {
+        parts.push(clean);
+      }
+    };
+    const rootNode = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+    const scope = (rootNode && (typeof rootNode.querySelector === 'function' || typeof rootNode.getElementById === 'function'))
+      ? rootNode
+      : (root && typeof root.querySelector === 'function' ? root : document);
+    const ownerDoc = el.ownerDocument || document;
+
     const aria = el.getAttribute('aria-label');
-    if (aria && aria.trim()) return aria.trim();
-    if (el.id) {
-      const scope = root && typeof root.querySelector === 'function' ? root : document;
-      const lbl = scope.querySelector('label[for="' + cssEscapeIdent(el.id) + '"]');
-      if (lbl && lbl.textContent && lbl.textContent.trim()) return lbl.textContent.trim();
+    if (aria) pushPart(aria);
+
+    const labelledBy = el.getAttribute('aria-labelledby');
+    if (labelledBy && labelledBy.trim()) {
+      const ids = labelledBy.trim().split(/\\s+/);
+      const refTexts = [];
+      for (const id of ids) {
+        const refEl = resolveByIdInScope(id, scope, ownerDoc);
+        if (refEl) {
+          const refTxt = (refEl.innerText || refEl.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (refTxt) refTexts.push(refTxt);
+        }
+      }
+      if (refTexts.length > 0) pushPart(refTexts.join(' '));
+    }
+
+    if (el.id && scope && typeof scope.querySelector === 'function') {
+      try {
+        const lbl = scope.querySelector('label[for="' + cssEscapeIdent(el.id) + '"]');
+        if (lbl && lbl.textContent) pushPart(lbl.textContent);
+      } catch {}
     }
     const parentLabel = el.closest && el.closest('label');
-    if (parentLabel && parentLabel.textContent && parentLabel.textContent.trim()) return parentLabel.textContent.trim();
-    const ph = el.getAttribute('placeholder');
-    if (ph && ph.trim()) return ph.trim();
+    if (parentLabel && parentLabel.textContent) pushPart(parentLabel.textContent);
+
     const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
-    if (txt) return txt.slice(0, 120);
+    if (txt) pushPart(txt.slice(0, 120));
+
     const tag = (el.tagName || '').toLowerCase();
-    const inputType = ((el.getAttribute && el.getAttribute('type')) || '').toLowerCase();
-    if (tag === 'input' && (inputType === 'submit' || inputType === 'button' || inputType === 'reset')) {
+    const inputType = ((el.getAttribute && el.getAttribute('type')) || '').trim().toLowerCase();
+    if (tag === 'input' && (inputType === 'submit' || inputType === 'button' || inputType === 'reset' || inputType === 'image')) {
       const val = el.getAttribute('value');
-      if (val && val.trim()) return val.trim().slice(0, 120);
+      if (val) pushPart(val.slice(0, 120));
     }
-    return el.getAttribute('alt') || el.getAttribute('name') || el.getAttribute('title') || '';
+
+    const selfAlt = el.getAttribute('alt');
+    if (selfAlt) pushPart(selfAlt);
+
+    if (typeof el.querySelectorAll === 'function') {
+      try {
+        const imgs = el.querySelectorAll('img[alt], input[type="image"][alt]');
+        for (const img of imgs) {
+          const imgAlt = img.getAttribute && img.getAttribute('alt');
+          if (imgAlt) pushPart(imgAlt);
+        }
+      } catch {}
+    }
+
+    if (parts.length === 0) {
+      const ph = el.getAttribute('placeholder');
+      if (ph) pushPart(ph);
+      const title = el.getAttribute('title');
+      if (title) pushPart(title);
+      const nameAttr = el.getAttribute('name');
+      if (nameAttr) pushPart(nameAttr);
+    }
+
+    return parts.join(' ').slice(0, 160);
   }
 
   function isInteractive(el) {
     const tag = el.tagName.toLowerCase();
     if (tag === 'a' && el.hasAttribute('href')) return true;
     if (tag === 'button' || tag === 'input' || tag === 'select' || tag === 'textarea') {
-      return tag !== 'input' || (el.type || '').toLowerCase() !== 'hidden';
+      const rawInputType = ((el.getAttribute && el.getAttribute('type')) || el.type || '').trim().toLowerCase();
+      return tag !== 'input' || rawInputType !== 'hidden';
     }
     const role = (el.getAttribute('role') || '').toLowerCase();
     return ['button', 'link', 'textbox', 'checkbox', 'radio', 'combobox', 'menuitem', 'tab', 'switch'].includes(role);
@@ -297,12 +371,16 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
       }
       if (!isInteractive(el)) continue;
       const tag = el.tagName.toLowerCase();
-      const type = (el.getAttribute('type') || '').toLowerCase();
-      const inputType = tag === 'input' ? (type || 'text') : undefined;
+      const rawType = (el.getAttribute('type') || '').toLowerCase();
+      const trimmedType = rawType.trim();
+      const idlType = typeof el.type === 'string' ? el.type.toLowerCase() : '';
+      const inputType = tag === 'input' ? (trimmedType || 'text') : undefined;
       const role = (el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'select' ? 'combobox' : tag)).toLowerCase();
-      const inForm = Boolean(el.form || (el.closest && el.closest('form')));
-      const submits = (tag === 'button' && (!type || type === 'submit') && inForm)
-        || (tag === 'input' && (type === 'submit' || type === 'image'));
+      const inForm = Boolean(el.form || (el.closest && el.closest('form')) || (el.getAttribute && el.getAttribute('form')));
+      // HTML Living Standard: missing, whitespace-padded, or invalid <button type> defaults to 'submit';
+      // only exact 'button' and 'reset' do not submit.
+      const submits = (tag === 'button' && rawType !== 'button' && rawType !== 'reset' && inForm)
+        || (tag === 'input' && (trimmedType === 'submit' || trimmedType === 'image' || idlType === 'submit' || idlType === 'image'));
       results.push({
         tag,
         role,
@@ -324,7 +402,7 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
   return JSON.stringify({
     title: document.title || '',
     href: location.href || '',
-    text: (document.body ? document.body.innerText : '').slice(0, 16384),
+    text: (document.body ? document.body.innerText : '').slice(0, 17408),
     controls: results,
   });
 })()`;
@@ -383,7 +461,7 @@ export function buildControlSnapshot(params: {
     url: scrub(params.url),
     title: scrub(params.title || 'Untitled page').slice(0, 200),
     capturedAt: Date.now(),
-    textExcerpt: scrub(params.textExcerpt.slice(0, 16_384)),
+    textExcerpt: scrub(params.textExcerpt).slice(0, 16_384),
     controls,
   };
 }

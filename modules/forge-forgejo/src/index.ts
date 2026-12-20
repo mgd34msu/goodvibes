@@ -1,7 +1,16 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
-import { assertSafeServiceBaseUrl, readBoundedJsonStrict } from '@goodvibes/sandbox';
+import {
+  assertSafeServiceBaseUrl,
+  isCloudMetadataHost,
+  isRestrictedHost,
+  pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict,
+  resolveSafeServiceDestination,
+  type DnsLookupFn,
+  type ResolvedDestination,
+} from '@goodvibes/sandbox';
 
 export interface ForgejoPullRequest {
   readonly number: number;
@@ -30,7 +39,22 @@ export type ForgejoFetchLike = (input: string | URL | Request, init?: RequestIni
 
 const SLUG_RE = /^[A-Za-z0-9._-]{1,100}$/;
 const REF_RE = /^[A-Za-z0-9._/-]{1,200}$/;
+const FORGEJO_STATES: ReadonlySet<string> = new Set(['open', 'closed', 'all']);
 const MAX_FJ_RESPONSE_BYTES = 2 * 1024 * 1024;
+const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+
+function assertResolvedToken(raw: string | undefined, envKey: string): string {
+  if (raw !== undefined && /[\r\n\0]/.test(raw)) {
+    throw new Error(`${envKey} contains invalid control characters`);
+  }
+  const token = raw?.trim();
+  if (!token) throw new Error(`${envKey} is not configured`);
+  if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
+    throw new Error(`${envKey} contains an unresolved secret reference`);
+  }
+  return token;
+}
 
 function assertSlug(raw: string, label: string): string {
   const s = raw.trim();
@@ -54,34 +78,96 @@ function assertRef(raw: string): string {
   return encodeURIComponent(s);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
 function validateForgejoBaseUrl(raw: string): string {
-  return assertSafeServiceBaseUrl(raw, 'Forgejo API base');
+  if (/[\r\n\0]/.test(raw)) {
+    throw new Error('FORGEJO_API_BASE contains invalid control characters');
+  }
+  if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
+    throw new Error('FORGEJO_API_BASE contains an unresolved secret reference');
+  }
+  const safe = assertSafeServiceBaseUrl(raw, 'Forgejo API base');
+  const parsed = new URL(safe);
+  if (parsed.protocol === 'http:') {
+    const host = parsed.hostname;
+    const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
+    if (isIpLiteral && (!isRestrictedHost(host) || isCloudMetadataHost(host))) {
+      throw new Error(`Refusing to send Forgejo token over cleartext http:// to public host "${host}"; use https://`);
+    }
+  }
+  return safe;
+}
+
+export interface ForgejoServiceOptions {
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
 }
 
 export class ForgejoService {
   constructor(
     private readonly fetchImpl: ForgejoFetchLike = fetch,
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
+    private readonly options?: ForgejoServiceOptions,
   ) {}
+
+  private async resolveDestination(rawBase: string): Promise<ResolvedDestination> {
+    const safeBase = validateForgejoBaseUrl(rawBase);
+    if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
+      return resolveSafeServiceDestination(safeBase, 'Forgejo API base', {
+        ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
+      });
+    }
+    return { url: new URL(safeBase), addresses: [] };
+  }
 
   private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown }): Promise<T> {
     const rawBase = this.env['FORGEJO_API_BASE']?.trim();
-    const token = this.env['FORGEJO_TOKEN']?.trim();
     if (!rawBase) throw new Error('FORGEJO_API_BASE is not configured');
-    if (!token) throw new Error('FORGEJO_TOKEN is not configured');
-    const baseUrl = validateForgejoBaseUrl(rawBase);
+    const token = assertResolvedToken(this.env['FORGEJO_TOKEN'], 'FORGEJO_TOKEN');
     try {
-      const resp = await this.fetchImpl(`${baseUrl}${path}`, {
-        method: init?.method ?? 'GET',
-        redirect: 'error',
-        headers: {
-          authorization: `token ${token}`,
-          'content-type': 'application/json',
-        },
-        signal: AbortSignal.timeout(15_000),
-        ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
-      });
-      if (!resp.ok) throw new Error(`Forgejo API failed: HTTP ${resp.status}`);
+      const dest = await this.resolveDestination(rawBase);
+      if (dest.url.protocol === 'http:') {
+        const isPrivateTarget = dest.addresses.length > 0
+          ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
+          : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
+        if (!isPrivateTarget) {
+          throw new Error(
+            `Refusing to send Forgejo token over cleartext http:// to public host "${dest.url.hostname}"; use https://`,
+          );
+        }
+      }
+      const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
+      const targetUrl = new URL(`${baseUrl}${path}`);
+      const headers: Record<string, string> = {
+        authorization: `token ${token}`,
+        'content-type': 'application/json',
+      };
+      const bodyStr = init?.body !== undefined ? JSON.stringify(init.body) : undefined;
+      const signal = AbortSignal.timeout(15_000);
+      const resp = this.fetchImpl === fetch && dest.addresses.length > 0
+        ? await pinnedHttpRequestAnyAddress(targetUrl, dest.addresses, {
+            method: init?.method ?? 'GET',
+            headers,
+            signal,
+            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
+          })
+        : await this.fetchImpl(targetUrl.toString(), {
+            method: init?.method ?? 'GET',
+            redirect: 'error',
+            headers,
+            signal,
+            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
+          });
+      if (resp.status >= 300 && resp.status < 400) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`Forgejo API redirect rejected: HTTP ${resp.status}`);
+      }
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`Forgejo API failed: HTTP ${resp.status}`);
+      }
       const json = await readBoundedJsonStrict(resp, MAX_FJ_RESPONSE_BYTES, 'Forgejo response');
       return redactValue(json, 'local', { secretValues: [token] }) as T;
     } catch (err) {
@@ -92,10 +178,13 @@ export class ForgejoService {
   async listPullRequests(owner: string, repo: string, state: 'open' | 'closed' | 'all' = 'open'): Promise<ForgejoPullRequest[]> {
     const o = assertSlug(owner, 'owner');
     const r = assertSlug(repo, 'repo');
-    const rows = await this.request<Array<Record<string, unknown>>>(`/api/v1/repos/${o}/${r}/pulls?state=${state}`);
-    return (Array.isArray(rows) ? rows : []).map((row) => {
-      const head = (row['head'] ?? {}) as Record<string, unknown>;
-      const base = (row['base'] ?? {}) as Record<string, unknown>;
+    if (typeof state !== 'string' || !FORGEJO_STATES.has(state)) {
+      throw new Error(`Invalid Forgejo pull request state: "${redactLocalText(String(state))}"`);
+    }
+    const rows = await this.request<unknown>(`/api/v1/repos/${o}/${r}/pulls?state=${encodeURIComponent(state)}`);
+    return (Array.isArray(rows) ? rows.filter(isRecord) : []).map((row) => {
+      const head = isRecord(row['head']) ? row['head'] : {};
+      const base = isRecord(row['base']) ? row['base'] : {};
       return {
         number: Number(row['number'] ?? 0),
         title: String(row['title'] ?? ''),
@@ -117,12 +206,13 @@ export class ForgejoService {
   }): Promise<ForgejoPullRequest> {
     const o = assertSlug(input.owner, 'owner');
     const r = assertSlug(input.repo, 'repo');
-    const row = await this.request<Record<string, unknown>>(`/api/v1/repos/${o}/${r}/pulls`, {
+    const raw = await this.request<unknown>(`/api/v1/repos/${o}/${r}/pulls`, {
       method: 'POST',
       body: { title: input.title, head: input.head, base: input.base, ...(input.body !== undefined ? { body: input.body } : {}) },
     });
-    const head = (row['head'] ?? {}) as Record<string, unknown>;
-    const base = (row['base'] ?? {}) as Record<string, unknown>;
+    const row = isRecord(raw) ? raw : {};
+    const head = isRecord(row['head']) ? row['head'] : {};
+    const base = isRecord(row['base']) ? row['base'] : {};
     return {
       number: Number(row['number'] ?? 0),
       title: String(row['title'] ?? input.title),
@@ -137,8 +227,9 @@ export class ForgejoService {
     const o = assertSlug(owner, 'owner');
     const r = assertSlug(repo, 'repo');
     const safeRef = assertRef(ref);
-    const data = await this.request<{ statuses?: Array<Record<string, unknown>> }>(`/api/v1/repos/${o}/${r}/commits/${safeRef}/status`);
-    return (Array.isArray(data.statuses) ? data.statuses : []).map((s) => ({
+    const data = await this.request<unknown>(`/api/v1/repos/${o}/${r}/commits/${safeRef}/status`);
+    const statuses = isRecord(data) && Array.isArray(data['statuses']) ? data['statuses'].filter(isRecord) : [];
+    return statuses.map((s) => ({
       context: String(s['context'] ?? ''),
       status: String(s['status'] ?? ''),
       description: String(s['description'] ?? ''),
@@ -149,8 +240,11 @@ export class ForgejoService {
   async listIssues(owner: string, repo: string, state: 'open' | 'closed' | 'all' = 'open'): Promise<ForgejoIssue[]> {
     const o = assertSlug(owner, 'owner');
     const r = assertSlug(repo, 'repo');
-    const rows = await this.request<Array<Record<string, unknown>>>(`/api/v1/repos/${o}/${r}/issues?state=${state}&type=issues`);
-    return (Array.isArray(rows) ? rows : []).map((row) => ({
+    if (typeof state !== 'string' || !FORGEJO_STATES.has(state)) {
+      throw new Error(`Invalid Forgejo issue state: "${redactLocalText(String(state))}"`);
+    }
+    const rows = await this.request<unknown>(`/api/v1/repos/${o}/${r}/issues?state=${encodeURIComponent(state)}&type=issues`);
+    return (Array.isArray(rows) ? rows.filter(isRecord) : []).map((row) => ({
       number: Number(row['number'] ?? 0),
       title: String(row['title'] ?? ''),
       state: String(row['state'] ?? ''),
@@ -159,7 +253,22 @@ export class ForgejoService {
   }
 }
 
-export function createForgejoModule(service = new ForgejoService()): GoodVibesModule {
+export interface ForgejoModuleOptions {
+  readonly exposure?: {
+    record(sessionId: string, surface: string, origin: string): void;
+    isExposed?(sessionId: string): boolean;
+    hasAnyExposed?(): boolean;
+  } | undefined;
+  readonly taintLedger?: { recordRead(sessionId: string, surface: string, origin: string, text: string): unknown } | undefined;
+  readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+  readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
+  readonly hasAnyExposedSession?: (() => boolean) | undefined;
+}
+
+export function createForgejoModule(
+  service = new ForgejoService(),
+  options?: ForgejoModuleOptions,
+): GoodVibesModule {
   return defineModule({
     manifest: {
       id: 'forge-forgejo',
@@ -170,51 +279,155 @@ export function createForgejoModule(service = new ForgejoService()): GoodVibesMo
       capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.checks.get', 'forgejo.issues.list'],
     },
     setup(ctx) {
+      const assertOwnerSession = (method: string, sessionId?: string): void => {
+        const normalized = sessionId?.trim() ?? '';
+        if (options?.isNonOwnerSession?.(normalized)) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session "${normalized || '(unattributed)'}" cannot access owner Forgejo credentials.`,
+          );
+        }
+      };
+      const assertNotExposed = (method: string, sessionId?: string): void => {
+        const normalized = sessionId?.trim() ?? '';
+        const checkSessionExposed =
+          options?.isSessionExposed
+          ?? (options?.exposure?.isExposed ? (sid: string) => options.exposure!.isExposed!(sid) : undefined);
+        const checkAnyExposed =
+          options?.hasAnyExposedSession
+          ?? (options?.exposure?.hasAnyExposed ? () => options.exposure!.hasAnyExposed!() : undefined);
+        if (normalized) {
+          if (checkSessionExposed?.(normalized)) {
+            throw new Error(
+              `Refused ${method}: session "${normalized}" has been exposed to untrusted external content; refusing external Forgejo mutation.`,
+            );
+          }
+        } else if (checkAnyExposed?.()) {
+          throw new Error(
+            `Refused ${method}: unattributed call while another session is exposed to untrusted external content; supply a clean sessionId.`,
+          );
+        }
+      };
+      const recordRead = (sessionId: string | undefined, origin: string, text: string): void => {
+        const sid = sessionId?.trim();
+        if (!sid || !text) return;
+        options?.exposure?.record(sid, 'forgejo', origin);
+        options?.taintLedger?.recordRead(sid, 'forgejo', origin, text.slice(0, 32_768));
+      };
       ctx.registerRpc({
         method: 'forgejo.prs.list',
-        riskClass: 'read',
+        riskClass: 'network',
         description: 'List Forgejo pull requests',
-        inputSchema: z.object({ owner: z.string().min(1), repo: z.string().min(1), state: z.enum(['open', 'closed', 'all']).optional() }),
-        handler: async (p) => ({ pullRequests: await service.listPullRequests(p.owner, p.repo, p.state ?? 'open') }),
+        inputSchema: z.object({
+          owner: z.string().min(1).max(100),
+          repo: z.string().min(1).max(100),
+          state: z.enum(['open', 'closed', 'all']).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async (p) => {
+          assertOwnerSession('forgejo.prs.list', p.sessionId);
+          const pullRequests = await service.listPullRequests(p.owner, p.repo, p.state ?? 'open');
+          if (pullRequests.length > 0) {
+            const summary = pullRequests
+              .map((pr) => `#${pr.number} [${pr.state}] ${pr.title} (${pr.headRef}->${pr.baseRef}) ${pr.url}`)
+              .join('\n');
+            recordRead(p.sessionId, `forgejo:${p.owner.trim()}/${p.repo.trim()}`, summary);
+          }
+          return { pullRequests };
+        },
       });
       ctx.registerRpc({
         method: 'forgejo.prs.create',
         riskClass: 'network',
         description: 'Create a Forgejo pull request',
         inputSchema: z.object({
-          owner: z.string().min(1),
-          repo: z.string().min(1),
-          title: z.string().trim().min(1),
-          head: z.string().trim().min(1),
-          base: z.string().trim().min(1),
-          body: z.string().optional(),
+          owner: z.string().min(1).max(100),
+          repo: z.string().min(1).max(100),
+          title: z.string().trim().min(1).max(512),
+          head: z.string().trim().min(1).max(256),
+          base: z.string().trim().min(1).max(256),
+          body: z.string().max(65_536).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => service.createPullRequest(p),
+        handler: async (p) => {
+          assertOwnerSession('forgejo.prs.create', p.sessionId);
+          assertNotExposed('forgejo.prs.create', p.sessionId);
+          return service.createPullRequest(p);
+        },
       });
       ctx.registerRpc({
         method: 'forgejo.checks.get',
-        riskClass: 'read',
+        riskClass: 'network',
         description: 'Fetch Forgejo commit status checks',
-        inputSchema: z.object({ owner: z.string().min(1), repo: z.string().min(1), ref: z.string().min(1) }),
-        handler: async (p) => ({ checks: await service.getCommitChecks(p.owner, p.repo, p.ref) }),
+        inputSchema: z.object({
+          owner: z.string().min(1).max(100),
+          repo: z.string().min(1).max(100),
+          ref: z.string().min(1).max(200),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async (p) => {
+          assertOwnerSession('forgejo.checks.get', p.sessionId);
+          const checks = await service.getCommitChecks(p.owner, p.repo, p.ref);
+          if (checks.length > 0) {
+            const summary = checks
+              .map((c) => `${c.context} [${c.status}] ${c.description}${c.targetUrl ? ` ${c.targetUrl}` : ''}`)
+              .join('\n');
+            recordRead(p.sessionId, `forgejo:checks:${p.owner.trim()}/${p.repo.trim()}`, summary);
+          }
+          return { checks };
+        },
       });
       ctx.registerRpc({
         method: 'forgejo.issues.list',
-        riskClass: 'read',
+        riskClass: 'network',
         description: 'List Forgejo repository issues',
-        inputSchema: z.object({ owner: z.string().min(1), repo: z.string().min(1), state: z.enum(['open', 'closed', 'all']).optional() }),
-        handler: async (p) => ({ issues: await service.listIssues(p.owner, p.repo, p.state ?? 'open') }),
+        inputSchema: z.object({
+          owner: z.string().min(1).max(100),
+          repo: z.string().min(1).max(100),
+          state: z.enum(['open', 'closed', 'all']).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async (p) => {
+          assertOwnerSession('forgejo.issues.list', p.sessionId);
+          const issues = await service.listIssues(p.owner, p.repo, p.state ?? 'open');
+          if (issues.length > 0) {
+            const summary = issues
+              .map((iss) => `#${iss.number} [${iss.state}] ${iss.title} ${iss.url}`)
+              .join('\n');
+            recordRead(p.sessionId, `forgejo:issues:${p.owner.trim()}/${p.repo.trim()}`, summary);
+          }
+          return { issues };
+        },
       });
       ctx.registerTool?.({
         name: 'forgejo_prs',
         description: 'List Forgejo/Gitea pull requests for owner/repo.',
-        riskClass: 'read',
-        inputSchema: z.object({ owner: z.string().min(1), repo: z.string().min(1), state: z.enum(['open', 'closed', 'all']).optional() }),
-        activityLabel: (i) => `Listing Forgejo PRs (${(i as { owner?: string; repo?: string }).owner ?? ''}/${(i as { repo?: string }).repo ?? ''})`,
-        execute: async (i) => {
+        riskClass: 'network',
+        inputSchema: z.object({
+          owner: z.string().min(1).max(100),
+          repo: z.string().min(1).max(100),
+          state: z.enum(['open', 'closed', 'all']).optional(),
+        }),
+        activityLabel: (i) =>
+          redactLocalText(
+            `Listing Forgejo PRs (${(i as { owner?: string; repo?: string }).owner ?? ''}/${(i as { repo?: string }).repo ?? ''})`,
+          ).slice(0, 120),
+        execute: async (i, toolCtx) => {
+          const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
+          if (options?.isNonOwnerSession?.(toolSessionId)) {
+            return {
+              output: 'Refused forgejo_prs: non-owner / peer-exposed session cannot access owner Forgejo credentials.',
+              isError: true,
+            };
+          }
           const p = i as { owner: string; repo: string; state?: 'open' | 'closed' | 'all' };
           const prs = await service.listPullRequests(p.owner, p.repo, p.state ?? 'open');
-          return { output: prs.map((x) => `- #${x.number} [${x.state}] ${x.title}`).join('\n') || '(no PRs)', detail: `${prs.length} PRs` };
+          const output = prs.map((x) => `- #${x.number} [${x.state}] ${x.title}`).join('\n') || '(no PRs)';
+          if (toolSessionId) {
+            const origin = `forgejo:${p.owner.trim()}/${p.repo.trim()}`;
+            options?.exposure?.record(toolSessionId, 'forgejo', origin);
+            options?.taintLedger?.recordRead(toolSessionId, 'forgejo', origin, output);
+          }
+          return { output, detail: `${prs.length} PRs` };
         },
       });
     },

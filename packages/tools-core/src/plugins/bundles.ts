@@ -1,5 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import {
@@ -7,7 +23,7 @@ import {
   pinnedHttpRequestAnyAddress,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
-  runContained,
+  spawnContainedProcess,
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
@@ -351,20 +367,34 @@ export async function fetchAndVerifyBundle(
 
   let bytes: Uint8Array;
   if (source.kind === 'file') {
-    const st = statSync(source.location);
-    if (!st.isFile()) throw new BundlePinRefusal(`Bundle file "${source.location}" is not a regular file.`);
-    if (st.size > MAX_BUNDLE_BYTES) throw new BundlePinRefusal(`Bundle file exceeds ${MAX_BUNDLE_BYTES} byte limit.`);
-    bytes = new Uint8Array(readFileSync(source.location));
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0);
+    const fd = openSync(source.location, flags);
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) throw new BundlePinRefusal(`Bundle file "${source.location}" is not a regular file.`);
+      if (st.size > MAX_BUNDLE_BYTES) throw new BundlePinRefusal(`Bundle file exceeds ${MAX_BUNDLE_BYTES} byte limit.`);
+      bytes = new Uint8Array(readFileSync(fd));
+      if (bytes.byteLength > MAX_BUNDLE_BYTES) {
+        throw new BundlePinRefusal(`Bundle file exceeds ${MAX_BUNDLE_BYTES} byte limit.`);
+      }
+    } finally {
+      closeSync(fd);
+    }
   } else if (source.kind === 'url') {
     const fetcher = opts?.fetchImpl ?? fetch;
     const useRealTransport = fetcher === fetch;
     let currentUrl = source.location;
     let resp: Response | undefined;
+    // Only allow loopback destinations if the initial URL itself was loopback (never public -> loopback redirect)
+    let allowLoopback = opts?.allowLocalhostUrl === true;
     for (let hop = 0; hop <= MAX_BUNDLE_REDIRECTS; hop += 1) {
-      const dest = await resolveBundleRemoteDestination(currentUrl, opts?.allowLocalhostUrl === true, true, {
+      const dest = await resolveBundleRemoteDestination(currentUrl, allowLoopback, true, {
         useRealTransport,
         dnsLookupFn: opts?.dnsLookupFn,
       });
+      if (!LOOPBACK_BUNDLE_HOSTS.has(dest.url.hostname.toLowerCase())) {
+        allowLoopback = false;
+      }
       const signal = AbortSignal.timeout(BUNDLE_FETCH_TIMEOUT_MS);
       resp = useRealTransport
         ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
@@ -402,35 +432,130 @@ export async function fetchAndVerifyBundle(
       dnsLookupFn: opts?.dnsLookupFn,
     });
     const validatedGitUrl = validatedGitDest.url.toString();
-    const gitUrlParsed = new URL(validatedGitUrl);
+    const gitUrlParsed = validatedGitDest.url;
+    const bareHost = gitUrlParsed.hostname.replace(/^\[|\]$/g, '');
+    const gitPort = gitUrlParsed.port || (gitUrlParsed.protocol === 'https:' ? '443' : '80');
     const gitAllowProtocol =
       opts?.allowLocalhostUrl === true && gitUrlParsed.protocol === 'http:' && LOOPBACK_BUNDLE_HOSTS.has(gitUrlParsed.hostname.toLowerCase())
         ? 'http:https'
         : 'https';
+    const gitArgs: string[] = [
+      'git',
+      '-c', 'http.followRedirects=false',
+      '-c', 'credential.helper=',
+      '-c', 'http.proxy=',
+      '-c', 'http.extraHeader=',
+      '-c', 'core.sshCommand=false',
+      '-c', 'http.curloptResolve=',
+    ];
+    if (isIP(bareHost) === 0) {
+      if (validatedGitDest.addresses.length === 0) {
+        throw new BundlePinRefusal(`Unable to resolve pinned IP address for git bundle host "${bareHost}".`);
+      }
+      const formattedAddrs = validatedGitDest.addresses
+        .map((ip) => (ip.includes(':') && !ip.startsWith('[') ? `[${ip}]` : ip))
+        .join(',');
+      gitArgs.push('-c', `http.curloptResolve=+${bareHost}:${gitPort}:${formattedAddrs}`);
+    }
+    gitArgs.push('archive', '--format=tar', `--remote=${validatedGitUrl}`, '--', ref);
+
     const tmpDir = mkdtempSync(join(tmpdir(), 'gv-git-bundle-'));
-    const outTar = join(tmpDir, 'bundle.tar');
     try {
-      const res = await runContained(
-        ['git', '-c', 'http.followRedirects=false', 'archive', '--format=tar', `--output=${outTar}`, `--remote=${validatedGitUrl}`, ref],
-        {
-          cwd: opts?.cwd ?? process.cwd(),
-          useBubblewrap: false,
-          timeoutMs: BUNDLE_FETCH_TIMEOUT_MS,
-          maxOutputBytes: 64 * 1024,
-          env: {
-            GIT_ALLOW_PROTOCOL: gitAllowProtocol,
-            GIT_TERMINAL_PROMPT: '0',
-          },
+      const proc = spawnContainedProcess(gitArgs, {
+        cwd: tmpDir,
+        sandboxPolicy: 'host',
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: {
+          ...process.env,
+          GIT_ALLOW_PROTOCOL: gitAllowProtocol,
+          GIT_TERMINAL_PROMPT: '0',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null',
         },
-      );
-      if (res.exitCode !== 0) {
-        throw new BundlePinRefusal(`git archive failed (exit ${res.exitCode}): ${res.stderr.trim()}`);
+        allowDangerousEnvKeys: ['GIT_CONFIG_GLOBAL'],
+      });
+      let timedOut = false;
+      let exceededCap = false;
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      const terminateProc = (): void => {
+        try { proc.kill('SIGTERM'); } catch { /* ignore */ }
+        if (!killTimer) {
+          killTimer = setTimeout(() => {
+            try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+          }, 1_500);
+          (killTimer as unknown as { unref?: () => void }).unref?.();
+        }
+      };
+      const timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        terminateProc();
+      }, BUNDLE_FETCH_TIMEOUT_MS);
+      (timeoutTimer as unknown as { unref?: () => void }).unref?.();
+
+      const readBoundedStream = async (
+        stream: ReadableStream<Uint8Array> | undefined,
+        cap: number,
+        onOverflow: () => void,
+      ): Promise<Uint8Array> => {
+        if (!stream) return new Uint8Array(0);
+        const reader = stream.getReader();
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+            if (total + value.byteLength > cap) {
+              onOverflow();
+              await reader.cancel().catch(() => {});
+              break;
+            }
+            chunks.push(value);
+            total += value.byteLength;
+          }
+        } catch {
+          // stream aborted/terminated
+        } finally {
+          reader.releaseLock();
+        }
+        const out = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+          out.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        return out;
+      };
+
+      try {
+        const [stdoutBytes, stderrBytes, exitCode] = await Promise.all([
+          readBoundedStream(proc.stdout, MAX_BUNDLE_BYTES, () => {
+            exceededCap = true;
+            terminateProc();
+          }),
+          readBoundedStream(proc.stderr, 64 * 1024, () => {
+            // drop excess stderr without killing process
+          }),
+          proc.exited,
+        ]);
+        if (exceededCap) {
+          throw new BundlePinRefusal(`Git bundle archive exceeded ${MAX_BUNDLE_BYTES} byte limit.`);
+        }
+        if (timedOut) {
+          throw new BundlePinRefusal(`git archive timed out after ${BUNDLE_FETCH_TIMEOUT_MS}ms.`);
+        }
+        if (exitCode !== 0) {
+          const stderrText = new TextDecoder('utf-8').decode(stderrBytes).trim();
+          throw new BundlePinRefusal(`git archive failed (exit ${exitCode}): ${stderrText}`);
+        }
+        bytes = stdoutBytes;
+      } finally {
+        clearTimeout(timeoutTimer);
+        if (killTimer) clearTimeout(killTimer);
       }
-      const st = statSync(outTar);
-      if (st.size > MAX_BUNDLE_BYTES) {
-        throw new BundlePinRefusal(`Git bundle archive exceeded ${MAX_BUNDLE_BYTES} byte limit.`);
-      }
-      bytes = new Uint8Array(readFileSync(outTar));
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -809,13 +934,39 @@ export function uninstallBundle(ecosystemDir: string, bundleId: string, kind?: B
   }
   const match = matches[0];
   if (!match) return false;
+  const escapesRoot = (root: string, candidate: string): boolean => {
+    const rel = relative(root, candidate);
+    return !rel || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel);
+  };
   const bundlesRoot = resolve(ecosystemDir, 'bundles');
   const resolvedInstall = resolve(match.installDir);
-  const rel = relative(bundlesRoot, resolvedInstall);
-  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel)) {
+  if (escapesRoot(bundlesRoot, resolvedInstall)) {
     throw new Error(`Refused to remove bundle directory outside "${bundlesRoot}": "${match.installDir}"`);
   }
-  rmSync(resolvedInstall, { recursive: true, force: true });
+  if (existsSync(bundlesRoot)) {
+    const rootLst = lstatSync(bundlesRoot);
+    if (rootLst.isSymbolicLink() || !rootLst.isDirectory()) {
+      throw new Error(`Refused to remove bundle directory: bundles root "${bundlesRoot}" is not a real directory.`);
+    }
+    const bundlesRootReal = realpathSync(bundlesRoot);
+    let installLst: ReturnType<typeof lstatSync> | undefined;
+    try {
+      installLst = lstatSync(resolvedInstall);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
+    }
+    if (installLst) {
+      if (installLst.isSymbolicLink() || !installLst.isDirectory()) {
+        throw new Error(`Refused to remove non-directory or symlinked bundle path outside confinement: "${match.installDir}"`);
+      }
+      const realInstall = realpathSync(resolvedInstall);
+      if (escapesRoot(bundlesRootReal, realInstall)) {
+        throw new Error(`Refused to remove bundle directory outside "${bundlesRootReal}": "${match.installDir}"`);
+      }
+      rmSync(realInstall, { recursive: true, force: true });
+    }
+  }
   rmSync(join(ecosystemDir, 'installed', `${match.kind}-${match.id}.json`), { force: true });
   return true;
 }

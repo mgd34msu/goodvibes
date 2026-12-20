@@ -17,12 +17,14 @@ import {
   Search,
   Square,
   Volume2,
+  VolumeX,
   X,
   Zap,
 } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   DRIVER_IDS,
+  type ApprovalRecord,
   type DriverId,
   type MessageRecord,
   type ReasoningEffort,
@@ -30,7 +32,7 @@ import {
 } from '@goodvibes/contracts';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { safeGetLocalStorage } from '../lib/safe-browser.ts';
+import { safeCopyText, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import {
   loadPersistedTurnFailures,
   prepareFailedAssistantDisplay,
@@ -46,11 +48,21 @@ import {
   setWakeSettingsInStorage,
   type WakeRuntimeState,
 } from '../lib/voice/wake-runtime.ts';
+import { VoiceStreamClient } from '../lib/voice-stream-client.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { BranchCompareDrawer, collectBranchLineage } from './BranchCompareDrawer.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
+import type { InspectorTab } from './InspectorPanels.tsx';
 import { MarkdownMessage, isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
-import { MemoryProvenanceChip } from './MemoryProvenanceChip.tsx';
+import {
+  MemoryProvenanceChip,
+  fetchSessionTurnInjections,
+  matchTurnInjectionForMessage,
+  type TurnInjectionProvenanceRecord,
+} from './MemoryProvenanceChip.tsx';
 import { ModelPicker } from './ModelPicker.tsx';
+import { StepUpVerificationModal } from './Overlays.tsx';
 import type { SettingsSection } from './SettingsModal.tsx';
 import { Spark } from './Spark.tsx';
 import { TurnFailureRow } from './TurnFailureRow.tsx';
@@ -93,8 +105,10 @@ export async function retryFailedTurn(params: {
   readonly client: Pick<GoodVibesClient, 'call' | 'loadSessionDetail'>;
   readonly sessionId: string;
   readonly messages: readonly MessageRecord[];
+  readonly shouldContinue?: (() => boolean) | undefined;
+  readonly shouldContinueAfterRewind?: (() => boolean) | undefined;
 }): Promise<boolean> {
-  const { client, sessionId, messages } = params;
+  const { client, sessionId, messages, shouldContinue, shouldContinueAfterRewind } = params;
   let lastUserIdx = -1;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     if (messages[i]?.role === 'user') {
@@ -104,6 +118,7 @@ export async function retryFailedTurn(params: {
   }
   const targetUser = lastUserIdx >= 0 ? messages[lastUserIdx] : undefined;
   if (!targetUser) return false;
+  if (shouldContinue && !shouldContinue()) return false;
   const beforeUser = lastUserIdx > 0 ? messages[lastUserIdx - 1] : undefined;
   if (beforeUser !== undefined) {
     await client.call('session.rewind', {
@@ -116,7 +131,10 @@ export async function retryFailedTurn(params: {
       clearAll: true,
     });
   }
+  const postRewindGuard = shouldContinueAfterRewind ?? shouldContinue;
+  if (postRewindGuard && !postRewindGuard()) return false;
   await client.loadSessionDetail(sessionId);
+  if (postRewindGuard && !postRewindGuard()) return false;
   await client.call('turn.send', {
     sessionId,
     content: targetUser.content,
@@ -153,7 +171,8 @@ export function ChatView(props: {
   readonly onSelectSession: (sessionId: string) => void;
   readonly onEnsureSession: () => Promise<string | undefined>;
   readonly onOpenSettings: (section?: SettingsSection) => void;
-  readonly onOpenInspectorTab: (tab: 'fleet' | 'git' | 'terminal' | 'preview') => void;
+  readonly onOpenInspectorTab: (tab: InspectorTab) => void;
+  readonly turnInjectionsOverride?: readonly TurnInjectionProvenanceRecord[] | undefined;
 }) {
   const {
     client,
@@ -168,6 +187,7 @@ export function ChatView(props: {
     onEnsureSession,
     onOpenSettings,
     onOpenInspectorTab,
+    turnInjectionsOverride,
   } = props;
 
   const [composer, setComposer] = useState('');
@@ -182,9 +202,19 @@ export function ChatView(props: {
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [recording, setRecording] = useState(false);
+  const [voiceCaptureMode, setVoiceCaptureMode] = useState<'idle' | 'daemon' | 'browser'>('idle');
+  const [speakingActive, setSpeakingActive] = useState(false);
+  const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
+  const notifyRpcErr = (err: unknown): void => {
+    if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
+  };
   const [compareOpen, setCompareOpen] = useState(false);
   const [lastFailureBySession, setLastFailureBySession] = useState<Record<string, string>>(loadPersistedTurnFailures);
   const [showMemoryProvenance, setShowMemoryProvenance] = useState<boolean>(() => safeGetLocalStorage('gv_show_memory_provenance') === '1');
+  const [turnInjectionsState, setTurnInjectionsState] = useState<{
+    readonly sessionId: string | undefined;
+    readonly records: readonly TurnInjectionProvenanceRecord[];
+  }>({ sessionId: undefined, records: [] });
   const [sending, setSending] = useState(false);
   const [wakeEnabled, setWakeEnabled] = useState<boolean>(isWakeEnabledInStorage);
   const [wakePhrase, setWakePhrase] = useState<string>(getStoredWakePhrase);
@@ -206,16 +236,19 @@ export function ChatView(props: {
       setWakeDetail(undefined);
       return;
     }
+    let disposed = false;
     const phrases = wakePhrase.trim()
       ? [wakePhrase.trim(), ...DEFAULT_WAKE_PHRASES]
       : DEFAULT_WAKE_PHRASES;
     const ctrl = new WakeWordController({
       phrases,
       onStateChange: (next, detail) => {
+        if (disposed) return;
         setWakeState(next);
         setWakeDetail(detail);
       },
       onTranscript: (text) => {
+        if (disposed) return;
         setComposer((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
         onNotify(`Wake voice captured: "${text.slice(0, 60)}"`, 'info');
       },
@@ -225,7 +258,10 @@ export function ChatView(props: {
       },
     });
     void ctrl.start();
-    return () => ctrl.stop();
+    return () => {
+      disposed = true;
+      ctrl.stop();
+    };
   }, [wakeEnabled, wakePhrase, client, state.connection, onNotify]);
 
   useEffect(() => {
@@ -247,40 +283,139 @@ export function ChatView(props: {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchCursor, setSearchCursor] = useState(0);
 
-  const recognitionRef = useRef<{ stop(): void } | null>(null);
+  const recognitionRef = useRef<{
+    onresult: unknown;
+    onerror: unknown;
+    onend: unknown;
+    stop(): void;
+  } | null>(null);
   const mediaRecorderRef = useRef<{ recorder: MediaRecorder; stream: MediaStream } | null>(null);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
+  const voiceStreamRef = useRef<VoiceStreamClient | null>(null);
   const recordingPendingRef = useRef(false);
+  const sendInFlightRef = useRef(false);
+  const retryingTurnRef = useRef(false);
+  const retryGenRef = useRef(0);
+  const [retryingTurn, setRetryingTurn] = useState(false);
+  const inFlightApprovalIdsRef = useRef<Set<string>>(new Set());
   const unmountedRef = useRef(false);
+  const activeClientRef = useRef<GoodVibesClient | null>(client);
+  activeClientRef.current = client;
+  const activeSessionIdRef = useRef<string | undefined>(activeSession?.id);
+  activeSessionIdRef.current = activeSession?.id;
+  const prevSessionIdRef = useRef<string | undefined>(activeSession?.id);
+  const editingQueueSessionIdRef = useRef<string | undefined>(undefined);
+  const hostGenRef = useRef(0);
+  const voiceClientGenRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const msgRefs = useRef<Record<string, HTMLElement | null>>({});
+
+  const stopLocalAudioPlayback = (): void => {
+    if (activeAudioRef.current) {
+      try {
+        activeAudioRef.current.pause();
+        activeAudioRef.current.src = '';
+      } catch { /* ignore */ }
+      activeAudioRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try { window.speechSynthesis.cancel(); } catch { /* ignore */ }
+    }
+  };
+
+  const stopBrowserVoiceResources = (): void => {
+    voiceClientGenRef.current += 1;
+    recordingPendingRef.current = false;
+    if (recognitionRef.current) {
+      recognitionRef.current.onresult = null;
+      recognitionRef.current.onerror = null;
+      recognitionRef.current.onend = null;
+      try { recognitionRef.current.stop(); } catch { /* ignore */ }
+      recognitionRef.current = null;
+    }
+    if (mediaRecorderRef.current) {
+      const { recorder, stream } = mediaRecorderRef.current;
+      recorder.ondataavailable = null;
+      recorder.onstop = null;
+      recorder.onerror = null;
+      try { if (recorder.state !== 'inactive') recorder.stop(); } catch { /* ignore */ }
+      for (const t of stream.getTracks()) t.stop();
+      mediaRecorderRef.current = null;
+    }
+    stopLocalAudioPlayback();
+  };
+
+  useEffect(() => {
+    hostGenRef.current += 1;
+    // Tear down any active browser/daemon recording & TTS and clear host-scoped editing state when client switches
+    stopBrowserVoiceResources();
+    setRecording(false);
+    setVoiceCaptureMode('idle');
+    setSpeakingActive(false);
+    sendInFlightRef.current = false;
+    setSending(false);
+    retryGenRef.current += 1;
+    retryingTurnRef.current = false;
+    setRetryingTurn(false);
+    inFlightApprovalIdsRef.current.clear();
+    editingQueueSessionIdRef.current = undefined;
+    setEditingQueueId(null);
+    setEditingQueueText('');
+    setSentWhileEditingDraft(null);
+    setEditingMsgId(null);
+    setEditingMsgText('');
+    setSearchQuery('');
+    setSearchCursor(0);
+    if (!client) {
+      voiceStreamRef.current?.dispose();
+      voiceStreamRef.current = null;
+      return undefined;
+    }
+    const streamClient = new VoiceStreamClient(client, {
+      onStopLocalPlayback: stopLocalAudioPlayback,
+    });
+    voiceStreamRef.current = streamClient;
+    return () => {
+      stopBrowserVoiceResources();
+      streamClient.dispose();
+      if (voiceStreamRef.current === streamClient) {
+        voiceStreamRef.current = null;
+      }
+      if (!unmountedRef.current) {
+        setRecording(false);
+        setVoiceCaptureMode('idle');
+        setSpeakingActive(false);
+      }
+    };
+  }, [client]);
 
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
-      recordingPendingRef.current = false;
-      try { recognitionRef.current?.stop(); } catch { /* ignore */ }
-      recognitionRef.current = null;
-      if (activeAudioRef.current) {
-        try {
-          activeAudioRef.current.pause();
-          activeAudioRef.current.src = '';
-        } catch { /* ignore */ }
-        activeAudioRef.current = null;
-      }
-      if (mediaRecorderRef.current) {
-        const { recorder, stream } = mediaRecorderRef.current;
-        recorder.ondataavailable = null;
-        recorder.onstop = null;
-        recorder.onerror = null;
-        try { if (recorder.state !== 'inactive') recorder.stop(); } catch { /* ignore */ }
-        for (const t of stream.getTracks()) t.stop();
-        mediaRecorderRef.current = null;
-      }
+      sendInFlightRef.current = false;
+      stopBrowserVoiceResources();
+      voiceStreamRef.current?.dispose();
     };
   }, []);
+
+  // Reset per-session editing/search/draft state whenever active session changes so drafts
+  // or edit buffers from Session A can never leak into Session B.
+  useEffect(() => {
+    const currentSessionId = activeSession?.id;
+    if (prevSessionIdRef.current !== currentSessionId) {
+      prevSessionIdRef.current = currentSessionId;
+      editingQueueSessionIdRef.current = undefined;
+      setEditingQueueId(null);
+      setEditingQueueText('');
+      setSentWhileEditingDraft(null);
+      setEditingMsgId(null);
+      setEditingMsgText('');
+      setSearchQuery('');
+      setSearchCursor(0);
+    }
+  }, [activeSession?.id]);
 
   // Track live turn.failed events per session for actionable TurnFailureRow (persisted across route switches)
   useEffect(() => {
@@ -332,6 +467,39 @@ export function ChatView(props: {
   const lastUsage = activeSessionId ? state.lastUsageBySession[activeSessionId] : undefined;
   const isTurnActive = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
 
+  const completedAssistantTurnsKey = useMemo(
+    () =>
+      messages
+        .filter((m) => m.role === 'assistant' && m.deliveryState === 'sent')
+        .map((m) => m.turnId ?? m.id)
+        .join(','),
+    [messages],
+  );
+
+  // Fetch structured daemon turn-injection provenance for the active session (gracefully degrading if mod-knowledge is disabled)
+  useEffect(() => {
+    if (turnInjectionsOverride !== undefined) return undefined;
+    if (!showMemoryProvenance || !client || state.connection !== 'connected' || !activeSessionId || !completedAssistantTurnsKey) {
+      setTurnInjectionsState((prev) =>
+        prev.sessionId === activeSessionId && prev.records.length === 0
+          ? prev
+          : { sessionId: activeSessionId, records: [] },
+      );
+      return undefined;
+    }
+    let cancelled = false;
+    void fetchSessionTurnInjections(client, activeSessionId, 64).then((records) => {
+      if (cancelled) return;
+      setTurnInjectionsState({ sessionId: activeSessionId, records });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [turnInjectionsOverride, showMemoryProvenance, client, state.connection, activeSessionId, completedAssistantTurnsKey]);
+
+  const activeTurnInjections =
+    turnInjectionsOverride ?? (turnInjectionsState.sessionId === activeSessionId ? turnInjectionsState.records : []);
+
   // Reconcile persisted failures whenever sessions or messages update (handles completions/deletions while unmounted)
   useEffect(() => {
     const sessionListAuthoritative = state.connection === 'connected' || state.cursor > 0 || state.sessions.length > 0;
@@ -352,16 +520,24 @@ export function ChatView(props: {
   }, [activeSessionId, messages, state.sessions, state.messagesBySession, state.connection, state.cursor]);
 
   // Reconcile queued-message edit if the edited item is dequeued and sent mid-edit
+  // (strictly within the SAME session — never treat a session switch as a sent queue item)
   useEffect(() => {
     if (!editingQueueId) return;
+    if (editingQueueSessionIdRef.current !== activeSessionId) {
+      editingQueueSessionIdRef.current = undefined;
+      setEditingQueueId(null);
+      setEditingQueueText('');
+      return;
+    }
     if (!queued.some((item) => item.id === editingQueueId)) {
       const preserved = editingQueueText.trim();
+      editingQueueSessionIdRef.current = undefined;
       setEditingQueueId(null);
       if (preserved) {
         setSentWhileEditingDraft(preserved);
       }
     }
-  }, [editingQueueId, editingQueueText, queued]);
+  }, [activeSessionId, editingQueueId, editingQueueText, queued]);
 
   // Full ancestor/descendant lineage for the active session (multi-level forks + cousins)
   const branchSiblings = useMemo(
@@ -373,7 +549,9 @@ export function ChatView(props: {
   const searchMatches = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!searchOpen || !q) return [];
-    return messages.filter((m) => m.content.toLowerCase().includes(q)).map((m) => m.id);
+    return messages
+      .filter((m) => typeof m.content === 'string' && m.content.toLowerCase().includes(q))
+      .map((m) => m.id);
   }, [messages, searchOpen, searchQuery]);
 
   useEffect(() => {
@@ -389,17 +567,62 @@ export function ChatView(props: {
   }, [searchCursor, searchMatches]);
 
   const lastMsg = messages[messages.length - 1];
-  const streamTick = `${messages.length}:${lastMsg?.content.length ?? 0}:${lastMsg?.tools?.length ?? 0}:${lastMsg?.thinking?.length ?? 0}:${queued.length}`;
+  const streamTick = `${messages.length}:${typeof lastMsg?.content === 'string' ? lastMsg.content.length : 0}:${Array.isArray(lastMsg?.tools) ? lastMsg.tools.length : 0}:${typeof lastMsg?.thinking === 'string' ? lastMsg.thinking.length : 0}:${queued.length}`;
   useEffect(() => {
     if (!searchOpen && pinnedToBottomRef.current) {
       scrollEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
     }
   }, [streamTick, searchOpen]);
 
+  const resolveApprovalWithStepUp = async (
+    approvalId: string,
+    sessionId: string,
+    approved: boolean,
+    scope?: 'once' | 'session' | 'workspace',
+  ): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient || inFlightApprovalIdsRef.current.has(approvalId)) return;
+    const reqHostGen = hostGenRef.current;
+    const cleanSessionId = sessionId.trim() || undefined;
+    inFlightApprovalIdsRef.current.add(approvalId);
+    try {
+      await callWithStepUp('approval.resolve', {
+        approvalId,
+        approved,
+        ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
+        ...(scope ? { scope } : {}),
+      });
+    } catch (err) {
+      if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
+        notifyRpcErr(err);
+      }
+    } finally {
+      inFlightApprovalIdsRef.current.delete(approvalId);
+    }
+  };
+
+  // Sort active-session approvals ahead of background-session approvals and bind hotkeys
+  // strictly to the single top active-session approval card rendered with (y)/(a)/(w)/(n) hints.
+  const sortedApprovals = useMemo(() => {
+    const active: ApprovalRecord[] = [];
+    const other: ApprovalRecord[] = [];
+    for (const app of state.approvals) {
+      if (app.sessionId === activeSessionId) active.push(app);
+      else other.push(app);
+    }
+    return [...active, ...other];
+  }, [activeSessionId, state.approvals]);
+
+  const hotkeyApproval = useMemo(
+    () => sortedApprovals.find((x) => x.sessionId === activeSessionId),
+    [activeSessionId, sortedApprovals],
+  );
+
   // Single-key approval shortcuts (y/a/w/n) when not focused inside an input and an approval is pending
   useEffect(() => {
-    if (!client || state.approvals.length === 0) return;
+    if (!client || !hotkeyApproval) return;
     const onApprovalKey = (e: KeyboardEvent): void => {
+      if (e.repeat || e.isComposing || e.keyCode === 229) return;
       const target = e.target as HTMLElement | null;
       if (
         target
@@ -409,17 +632,17 @@ export function ChatView(props: {
       }
       if (document.querySelector('.gv-modal-backdrop')) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (inFlightApprovalIdsRef.current.size > 0) return;
       const k = e.key.toLowerCase();
       if (!['y', 'a', 'w', 'n'].includes(k)) return;
-      const app = state.approvals.find((x) => x.sessionId === activeSessionId);
-      if (!app) return;
+      if (inFlightApprovalIdsRef.current.has(hotkeyApproval.id)) return;
       e.preventDefault();
       const scope = k === 'a' ? 'session' : k === 'w' ? 'workspace' : 'once';
-      void client.call('approval.resolve', { approvalId: app.id, approved: k !== 'n', scope }).catch((err) => onNotify(errMsg(err), 'error'));
+      void resolveApprovalWithStepUp(hotkeyApproval.id, hotkeyApproval.sessionId, k !== 'n', scope);
     };
     window.addEventListener('keydown', onApprovalKey);
     return () => window.removeEventListener('keydown', onApprovalKey);
-  }, [activeSessionId, client, onNotify, state.approvals]);
+  }, [client, hotkeyApproval, onNotify]);
 
   const slashMatches = useMemo(() => {
     const trimmed = composer.trimStart();
@@ -547,39 +770,62 @@ export function ChatView(props: {
         onNotify(`Unknown command "${raw.split(/\s+/)[0]}". Press Ctrl+K for the Command Palette.`, 'info');
         return;
       } catch (err) {
-        onNotify(errMsg(err), 'error');
+        notifyRpcErr(err);
         return;
       }
     }
     const { prompt, wireAttachments } = buildOutboundPayload();
-    if (!prompt || sending) return;
-    const sid = await onEnsureSession();
-    if (!sid) return;
+    if (!prompt || sending || sendInFlightRef.current) return;
+    const reqClient = client;
+    const reqHostGen = hostGenRef.current;
+    const reqSessionId = activeSessionId;
+    // Acquire synchronous in-flight lock BEFORE `onEnsureSession()` to prevent double-Enter
+    // from creating two sessions and dispatching duplicate turns.
+    sendInFlightRef.current = true;
     setSending(true);
     try {
+      const sid = await onEnsureSession();
+      if (!sid || unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
+      const isSameTargetSession = (): boolean =>
+        reqSessionId !== undefined
+          ? activeSessionIdRef.current === reqSessionId
+          : (activeSessionIdRef.current === undefined || activeSessionIdRef.current === sid);
       if (steer && isTurnActive) {
-        await client.call('turn.steer', {
+        await callWithStepUp('turn.steer', {
           sessionId: sid,
           content: prompt,
           ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
         });
-        setComposer('');
-        setAttachments([]);
+        if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
+        if (isSameTargetSession()) {
+          setComposer('');
+          setAttachments([]);
+        }
         onNotify('Steered active turn', 'info');
       } else {
-        await client.call('turn.send', {
+        await callWithStepUp('turn.send', {
           sessionId: sid,
           content: prompt,
           ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
         });
-        setComposer('');
-        setAttachments([]);
+        if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
+        if (isSameTargetSession()) {
+          setComposer('');
+          setAttachments([]);
+        }
       }
     } catch (err) {
       // Preserve composer text and attachments when send/steer fails
-      onNotify(errMsg(err), 'error');
+      if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
+        notifyRpcErr(err);
+      }
     } finally {
-      setSending(false);
+      if (activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
+        sendInFlightRef.current = false;
+      }
+      if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
+        setSending(false);
+      }
     }
   };
 
@@ -602,10 +848,180 @@ export function ChatView(props: {
     e.target.value = '';
   };
 
+  const bargeInSpeech = async (): Promise<void> => {
+    stopLocalAudioPlayback();
+    setSpeakingActive(false);
+    if (voiceStreamRef.current) {
+      await voiceStreamRef.current.bargeInSpoken();
+    }
+  };
+
+  const startBrowserVoiceInput = (): void => {
+    const reqClient = client;
+    const voiceGen = voiceClientGenRef.current;
+    const isVoiceCurrent = (): boolean =>
+      !unmountedRef.current && activeClientRef.current === reqClient && voiceClientGenRef.current === voiceGen;
+
+    type SpeechRecCtor = new () => {
+      lang: string;
+      interimResults: boolean;
+      onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+      onerror: (() => void) | null;
+      onend: (() => void) | null;
+      start(): void;
+      stop(): void;
+    };
+    const w = window as unknown as { SpeechRecognition?: SpeechRecCtor; webkitSpeechRecognition?: SpeechRecCtor };
+    const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+    if (!Ctor) {
+      // Real MediaRecorder -> mod-voice `voice.transcribe` STT fallback (works in Linux WebKitGTK & Firefox)
+      if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia || !reqClient) {
+        onNotify('Microphone STT unavailable in this browser; configure mod-voice in Settings → Voice', 'info');
+        return;
+      }
+      recordingPendingRef.current = true;
+      void navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
+        if (!isVoiceCurrent() || !recordingPendingRef.current) {
+          for (const t of stream.getTracks()) t.stop();
+          return;
+        }
+        recordingPendingRef.current = false;
+        try {
+          const mimeType = selectSupportedAudioMimeType();
+          const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+          const chunks: Blob[] = [];
+          recorder.ondataavailable = (ev) => {
+            if (ev.data.size > 0) chunks.push(ev.data);
+          };
+          recorder.onerror = () => {
+            for (const t of stream.getTracks()) t.stop();
+            mediaRecorderRef.current = null;
+            if (isVoiceCurrent()) {
+              setRecording(false);
+              setVoiceCaptureMode('idle');
+              onNotify('Microphone recording failed', 'error');
+            }
+          };
+          recorder.onstop = () => {
+            for (const t of stream.getTracks()) t.stop();
+            mediaRecorderRef.current = null;
+            if (!isVoiceCurrent()) return;
+            setRecording(false);
+            setVoiceCaptureMode('idle');
+            const effectiveMime = mimeType || recorder.mimeType || 'audio/webm';
+            const blob = new Blob(chunks, { type: effectiveMime });
+            if (blob.size === 0) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+              if (!isVoiceCurrent()) return;
+              const raw = typeof reader.result === 'string' ? reader.result : '';
+              const base64 = raw.includes(',') ? raw.slice(raw.indexOf(',') + 1) : raw;
+              if (!base64) return;
+              void reqClient.call<{ text: string }>('voice.transcribe', {
+                audioBase64: base64,
+                mimeType: blob.type || effectiveMime,
+              }).then((res) => {
+                if (isVoiceCurrent() && res.text?.trim()) {
+                  setComposer((prev) => (prev ? `${prev} ${res.text.trim()}` : res.text.trim()));
+                  onNotify('Transcribed microphone audio via mod-voice', 'success');
+                }
+              }).catch((err) => {
+                if (isVoiceCurrent()) notifyRpcErr(err);
+              });
+            };
+            reader.readAsDataURL(blob);
+          };
+          recorder.start();
+          mediaRecorderRef.current = { recorder, stream };
+          setVoiceCaptureMode('browser');
+          setRecording(true);
+          onNotify('Recording microphone (click Mic again to transcribe via mod-voice)...', 'info');
+        } catch (err) {
+          for (const t of stream.getTracks()) t.stop();
+          mediaRecorderRef.current = null;
+          if (isVoiceCurrent()) {
+            setRecording(false);
+            setVoiceCaptureMode('idle');
+          }
+          throw err;
+        }
+      }).catch((err) => {
+        recordingPendingRef.current = false;
+        if (isVoiceCurrent()) onNotify(`Microphone access denied: ${errMsg(err)}`, 'error');
+      });
+      return;
+    }
+    const rec = new Ctor();
+    rec.lang = 'en-US';
+    rec.interimResults = false;
+    rec.onresult = (ev) => {
+      if (!isVoiceCurrent()) return;
+      const phrase = ev.results[0]?.[0]?.transcript;
+      if (phrase) setComposer((prev) => (prev ? `${prev} ${phrase}` : phrase));
+    };
+    rec.onerror = () => {
+      if (recognitionRef.current === rec) recognitionRef.current = null;
+      if (isVoiceCurrent()) {
+        setRecording(false);
+        setVoiceCaptureMode('idle');
+      }
+    };
+    rec.onend = () => {
+      if (recognitionRef.current === rec) recognitionRef.current = null;
+      if (isVoiceCurrent()) {
+        setRecording(false);
+        setVoiceCaptureMode('idle');
+      }
+    };
+    recognitionRef.current = rec;
+    setVoiceCaptureMode('browser');
+    setRecording(true);
+    try {
+      rec.start();
+    } catch (err) {
+      recognitionRef.current = null;
+      setRecording(false);
+      setVoiceCaptureMode('idle');
+      onNotify(errMsg(err), 'error');
+    }
+  };
+
   const toggleVoiceInput = (): void => {
-    // Stop active recording (either Web SpeechRecognition or MediaRecorder STT)
+    const reqClient = client;
+    const voiceGen = voiceClientGenRef.current;
+    const isVoiceCurrent = (): boolean =>
+      !unmountedRef.current && activeClientRef.current === reqClient && voiceClientGenRef.current === voiceGen;
+
+    // Stop active recording (daemon push-to-talk capture, Web SpeechRecognition, or MediaRecorder STT)
     if (recording || recordingPendingRef.current) {
       recordingPendingRef.current = false;
+      if (voiceCaptureMode === 'daemon' && voiceStreamRef.current) {
+        const activeStream = voiceStreamRef.current;
+        setRecording(false);
+        setVoiceCaptureMode('idle');
+        void activeStream
+          .stopCaptureAndTranscribe()
+          .then(({ text, capture }) => {
+            if (!isVoiceCurrent()) return;
+            if (text) {
+              setComposer((prev) => (prev ? `${prev} ${text}` : text));
+              onNotify(
+                capture?.noiseSuppressed
+                  ? 'Transcribed push-to-talk audio (SpeexDSP noise-suppressed)'
+                  : 'Transcribed push-to-talk audio via mod-voice',
+                'success',
+              );
+            } else if (capture?.diagnosis?.summary) {
+              onNotify(capture.diagnosis.summary, 'error');
+            } else if (capture?.isSilent) {
+              onNotify('No speech detected during push-to-talk capture', 'info');
+            }
+          })
+          .catch((err) => {
+            if (isVoiceCurrent()) notifyRpcErr(err);
+          });
+        return;
+      }
       if (recognitionRef.current) {
         try { recognitionRef.current.stop(); } catch { /* ignore */ }
         recognitionRef.current = null;
@@ -626,216 +1042,187 @@ export function ChatView(props: {
         }
       }
       setRecording(false);
+      setVoiceCaptureMode('idle');
       return;
     }
 
-    type SpeechRecCtor = new () => {
-      lang: string;
-      interimResults: boolean;
-      onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-      onerror: (() => void) | null;
-      onend: (() => void) | null;
-      start(): void;
-      stop(): void;
-    };
-    const w = window as unknown as { SpeechRecognition?: SpeechRecCtor; webkitSpeechRecognition?: SpeechRecCtor };
-    const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
-    if (!Ctor) {
-      // Real MediaRecorder -> mod-voice `voice.transcribe` STT fallback (works in Linux WebKitGTK & Firefox)
-      if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia || !client) {
-        onNotify('Microphone STT unavailable in this browser; configure mod-voice in Settings → Voice', 'info');
-        return;
-      }
+    // Starting microphone input automatically barges in on active spoken output
+    if (speakingActive) {
+      void bargeInSpeech();
+    }
+
+    if (voiceStreamRef.current && state.connection === 'connected') {
+      const activeStream = voiceStreamRef.current;
       recordingPendingRef.current = true;
-      void navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
-        if (unmountedRef.current || !recordingPendingRef.current) {
-          for (const t of stream.getTracks()) t.stop();
-          return;
-        }
-        recordingPendingRef.current = false;
-        try {
-          const mimeType = selectSupportedAudioMimeType();
-          const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
-          const chunks: Blob[] = [];
-          recorder.ondataavailable = (ev) => {
-            if (ev.data.size > 0) chunks.push(ev.data);
-          };
-          recorder.onerror = () => {
-            for (const t of stream.getTracks()) t.stop();
-            mediaRecorderRef.current = null;
-            if (!unmountedRef.current) {
-              setRecording(false);
-              onNotify('Microphone recording failed', 'error');
+      void activeStream
+        .startCapture({ enableNoiseSuppression: true })
+        .then((res) => {
+          if (!isVoiceCurrent() || !recordingPendingRef.current || voiceStreamRef.current !== activeStream) {
+            if (res.mode === 'daemon') {
+              void activeStream.cancelCapture();
             }
-          };
-          recorder.onstop = () => {
-            for (const t of stream.getTracks()) t.stop();
-            mediaRecorderRef.current = null;
-            if (unmountedRef.current) return;
-            setRecording(false);
-            const effectiveMime = mimeType || recorder.mimeType || 'audio/webm';
-            const blob = new Blob(chunks, { type: effectiveMime });
-            if (blob.size === 0) return;
-            const reader = new FileReader();
-            reader.onload = () => {
-              if (unmountedRef.current) return;
-              const raw = typeof reader.result === 'string' ? reader.result : '';
-              const base64 = raw.includes(',') ? raw.slice(raw.indexOf(',') + 1) : raw;
-              if (!base64) return;
-              void client.call<{ text: string }>('voice.transcribe', {
-                audioBase64: base64,
-                mimeType: blob.type || effectiveMime,
-              }).then((res) => {
-                if (!unmountedRef.current && res.text?.trim()) {
-                  setComposer((prev) => (prev ? `${prev} ${res.text.trim()}` : res.text.trim()));
-                  onNotify('Transcribed microphone audio via mod-voice', 'success');
-                }
-              }).catch((err) => {
-                if (!unmountedRef.current) onNotify(errMsg(err), 'error');
-              });
-            };
-            reader.readAsDataURL(blob);
-          };
-          recorder.start();
-          mediaRecorderRef.current = { recorder, stream };
-          setRecording(true);
-          onNotify('Recording microphone (click Mic again to transcribe via mod-voice)...', 'info');
-        } catch (err) {
-          for (const t of stream.getTracks()) t.stop();
-          mediaRecorderRef.current = null;
-          if (!unmountedRef.current) setRecording(false);
-          throw err;
-        }
-      }).catch((err) => {
-        recordingPendingRef.current = false;
-        if (!unmountedRef.current) onNotify(`Microphone access denied: ${errMsg(err)}`, 'error');
-      });
+            return;
+          }
+          recordingPendingRef.current = false;
+          if (res.mode === 'daemon') {
+            setVoiceCaptureMode('daemon');
+            setRecording(true);
+            onNotify(`Recording via ${res.spec.backend} push-to-talk (click Mic again to transcribe)...`, 'info');
+            return;
+          }
+          startBrowserVoiceInput();
+        })
+        .catch(() => {
+          const wasPending = recordingPendingRef.current;
+          recordingPendingRef.current = false;
+          if (wasPending && isVoiceCurrent() && voiceStreamRef.current === activeStream) {
+            startBrowserVoiceInput();
+          }
+        });
       return;
     }
-    const rec = new Ctor();
-    rec.lang = 'en-US';
-    rec.interimResults = false;
-    rec.onresult = (ev) => {
-      const phrase = ev.results[0]?.[0]?.transcript;
-      if (phrase) setComposer((prev) => (prev ? `${prev} ${phrase}` : phrase));
-    };
-    rec.onerror = () => {
-      recognitionRef.current = null;
-      setRecording(false);
-    };
-    rec.onend = () => {
-      recognitionRef.current = null;
-      setRecording(false);
-    };
-    recognitionRef.current = rec;
-    setRecording(true);
-    try {
-      rec.start();
-    } catch (err) {
-      recognitionRef.current = null;
-      setRecording(false);
-      onNotify(errMsg(err), 'error');
-    }
+
+    startBrowserVoiceInput();
   };
 
   const speakMessage = async (text: string): Promise<void> => {
-    if (client) {
+    const reqClient = client;
+    const voiceGen = voiceClientGenRef.current;
+    const activeStream = voiceStreamRef.current;
+    const isVoiceCurrent = (): boolean =>
+      !unmountedRef.current && activeClientRef.current === reqClient && voiceClientGenRef.current === voiceGen;
+
+    if (reqClient && activeStream) {
       try {
         const [provRes, voiceRes] = await Promise.all([
-          client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsProvider' }).catch(() => ({ value: null })),
-          client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsVoice' }).catch(() => ({ value: null })),
+          reqClient.call<{ value: unknown }>('settings.get', { key: 'voice.ttsProvider' }).catch(() => ({ value: null })),
+          reqClient.call<{ value: unknown }>('settings.get', { key: 'voice.ttsVoice' }).catch(() => ({ value: null })),
         ]);
-        if (unmountedRef.current) return;
+        if (!isVoiceCurrent() || voiceStreamRef.current !== activeStream) return;
         const ttsProvider = typeof provRes.value === 'string' && provRes.value.trim() ? provRes.value.trim() : undefined;
         const ttsVoice = typeof voiceRes.value === 'string' && voiceRes.value.trim() ? voiceRes.value.trim() : undefined;
-        const res = await client.call<{ mimeType: string; audioBase64: string }>('voice.synthesize', {
-          text: text.slice(0, 1500),
+        setSpeakingActive(true);
+        const result = await activeStream.speakText(text, {
           ...(ttsProvider ? { provider: ttsProvider } : {}),
           ...(ttsVoice ? { voice: ttsVoice } : {}),
         });
-        if (unmountedRef.current) return;
-        if (activeAudioRef.current) {
-          try {
-            activeAudioRef.current.pause();
-            activeAudioRef.current.src = '';
-          } catch { /* ignore */ }
-          activeAudioRef.current = null;
+        if (!isVoiceCurrent() || voiceStreamRef.current !== activeStream || result.interrupted) {
+          if (isVoiceCurrent()) setSpeakingActive(false);
+          return;
         }
-        const audio = new Audio(`data:${res.mimeType};base64,${res.audioBase64}`);
-        activeAudioRef.current = audio;
-        audio.onended = () => {
-          if (activeAudioRef.current === audio) activeAudioRef.current = null;
-        };
-        await audio.play();
-        if (!unmountedRef.current) {
-          onNotify('Playing speech via mod-voice TTS', 'info');
+        if (result.chunks.length > 0) {
+          const playGen = activeStream.getSpokenGeneration();
+          onNotify(
+            result.mode === 'streaming'
+              ? `Playing streaming speech (${result.chunks.length} chunk${result.chunks.length === 1 ? '' : 's'})`
+              : 'Playing speech via mod-voice TTS',
+            'info',
+          );
+          for (const chunk of result.chunks) {
+            if (!isVoiceCurrent() || voiceStreamRef.current !== activeStream || activeStream.getSpokenGeneration() !== playGen) break;
+            stopLocalAudioPlayback();
+            const audio = new Audio(`data:${chunk.mimeType};base64,${chunk.audioBase64}`);
+            activeAudioRef.current = audio;
+            await new Promise<void>((resolve) => {
+              audio.onended = () => {
+                if (activeAudioRef.current === audio) activeAudioRef.current = null;
+                resolve();
+              };
+              audio.onerror = () => {
+                if (activeAudioRef.current === audio) activeAudioRef.current = null;
+                resolve();
+              };
+              void audio.play().catch(() => {
+                if (activeAudioRef.current === audio) activeAudioRef.current = null;
+                resolve();
+              });
+            });
+          }
+          if (isVoiceCurrent() && voiceStreamRef.current === activeStream && activeStream.getSpokenGeneration() === playGen) {
+            setSpeakingActive(false);
+          }
+          return;
         }
-        return;
+        setSpeakingActive(false);
       } catch {
+        if (isVoiceCurrent()) setSpeakingActive(false);
         // Fallback cleanly to local browser Web Speech API
       }
     }
-    if (unmountedRef.current) return;
+    if (!isVoiceCurrent()) return;
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(text.slice(0, 1000));
+      utter.onend = () => { if (isVoiceCurrent()) setSpeakingActive(false); };
+      utter.onerror = () => { if (isVoiceCurrent()) setSpeakingActive(false); };
+      setSpeakingActive(true);
       window.speechSynthesis.speak(utter);
       onNotify('Speaking message via browser TTS', 'info');
     }
   };
 
   const handleForkAt = async (msg: MessageRecord): Promise<void> => {
-    if (!client || !activeSessionId) return;
+    const reqClient = client;
+    if (!reqClient || !activeSessionId) return;
+    const reqHostGen = hostGenRef.current;
     try {
-      const forked = await client.call<SessionRecord>('session.fork', {
+      const forked = await callWithStepUp<SessionRecord>('session.fork', {
         sessionId: activeSessionId,
         upToMessageId: msg.id,
         title: `${activeSession?.title ?? 'Chat'} (fork)`,
       });
+      if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
       onSelectSession(forked.id);
       onNotify('Forked session from selected message', 'success');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
+      if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) notifyRpcErr(err);
     }
   };
 
   const handleRewindTo = async (msg: MessageRecord): Promise<void> => {
-    if (!client || !activeSessionId) return;
+    const reqClient = client;
+    const reqSessionId = activeSessionId;
+    if (!reqClient || !reqSessionId) return;
+    const reqHostGen = hostGenRef.current;
     try {
-      const res = await client.call<{ removedMessages: number }>('session.rewind', {
-        sessionId: activeSessionId,
+      const res = await callWithStepUp<{ removedMessages: number }>('session.rewind', {
+        sessionId: reqSessionId,
         upToMessageId: msg.id,
       });
-      await client.loadSessionDetail(activeSessionId);
+      if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
+      await reqClient.loadSessionDetail(reqSessionId);
+      if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
       setLastFailureBySession((prev) => {
-        if (!(activeSessionId in prev)) return prev;
+        if (!(reqSessionId in prev)) return prev;
         const next = { ...prev };
-        delete next[activeSessionId];
+        delete next[reqSessionId];
         savePersistedTurnFailures(next);
         return next;
       });
       onNotify(`Rewound conversation (${res.removedMessages} newer messages removed)`, 'info');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
+      if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) notifyRpcErr(err);
     }
   };
 
   const handleEditAndResend = async (msgIndex: number, newText: string): Promise<void> => {
-    if (!client || !activeSessionId || !newText.trim()) return;
+    const reqClient = client;
+    if (!reqClient || !activeSessionId || !newText.trim()) return;
+    const reqHostGen = hostGenRef.current;
     try {
       const prevMsg = msgIndex > 0 ? messages[msgIndex - 1] : undefined;
       const rootParentId = activeSession?.parentSessionId ?? activeSessionId;
       let targetBranch: SessionRecord;
       if (prevMsg) {
         // Non-destructive branch fork up to the message BEFORE the edited turn, preserving original branch history
-        targetBranch = await client.call<SessionRecord>('session.fork', {
+        targetBranch = await callWithStepUp<SessionRecord>('session.fork', {
           sessionId: activeSessionId,
           upToMessageId: prevMsg.id,
           title: `${activeSession?.title ?? 'Chat'} (branch)`,
         });
       } else {
         // First message (index 0): create a sibling branch linked via parentSessionId so Branch Switcher & Compare see it
-        targetBranch = await client.call<SessionRecord>('session.create', {
+        targetBranch = await callWithStepUp<SessionRecord>('session.create', {
           projectId: activeSession?.projectId ?? state.projects[0]?.id ?? 'default',
           parentSessionId: rootParentId,
           title: `${activeSession?.title ?? 'Chat'} (branch)`,
@@ -843,12 +1230,14 @@ export function ChatView(props: {
           ...(activeSession?.model ? { model: activeSession.model } : {}),
         });
       }
+      if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
       setEditingMsgId(null);
       onSelectSession(targetBranch.id);
-      await client.call('turn.send', { sessionId: targetBranch.id, content: newText.trim() });
+      await callWithStepUp('turn.send', { sessionId: targetBranch.id, content: newText.trim() });
+      if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
       onNotify('Branched & re-sent non-destructively (original thread preserved)', 'success');
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) notifyRpcErr(err);
     }
   };
 
@@ -868,18 +1257,44 @@ export function ChatView(props: {
   };
 
   const handleRetryFailedTurn = async (): Promise<void> => {
-    if (!client || !activeSessionId) return;
+    const reqClient = client;
+    const reqSessionId = activeSessionId;
+    if (!reqClient || !reqSessionId || retryingTurnRef.current) return;
+    const reqHostGen = hostGenRef.current;
+    const reqRetryGen = ++retryGenRef.current;
+    retryingTurnRef.current = true;
+    setRetryingTurn(true);
+    const isSameHost = (): boolean =>
+      activeClientRef.current === reqClient
+      && hostGenRef.current === reqHostGen;
+    const isStillActiveSession = (): boolean =>
+      !unmountedRef.current
+      && isSameHost()
+      && activeSessionIdRef.current === reqSessionId;
     try {
       const retried = await retryFailedTurn({
-        client,
-        sessionId: activeSessionId,
+        client: reqClient,
+        sessionId: reqSessionId,
         messages,
+        shouldContinue: isStillActiveSession,
+        shouldContinueAfterRewind: isSameHost,
       });
-      if (retried) {
+      if (retried && isStillActiveSession()) {
         onNotify('Retrying turn…', 'info');
+      } else if (retried && !unmountedRef.current && isSameHost()) {
+        onNotify('Retrying turn in previous session…', 'info');
       }
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (!unmountedRef.current && isSameHost()) {
+        notifyRpcErr(err);
+      }
+    } finally {
+      if (retryGenRef.current === reqRetryGen) {
+        retryingTurnRef.current = false;
+        if (!unmountedRef.current) {
+          setRetryingTurn(false);
+        }
+      }
     }
   };
 
@@ -900,7 +1315,7 @@ export function ChatView(props: {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       onNotify(`Exported redacted ${format.toUpperCase()} transcript`, 'success');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
+      notifyRpcErr(err);
     }
   };
 
@@ -995,9 +1410,10 @@ export function ChatView(props: {
           pinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
         }}
       >
-        {state.approvals.map((app) => {
+        {sortedApprovals.map((app) => {
           const appSession = state.sessions.find((s) => s.id === app.sessionId);
           const isOtherSession = app.sessionId !== activeSessionId;
+          const isHotkeyTarget = hotkeyApproval?.id === app.id;
           return (
           <div key={app.id} className="gv-approval-card" role="alert">
             <div className="gv-approval-head">
@@ -1017,30 +1433,30 @@ export function ChatView(props: {
               <button
                 type="button"
                 className="gv-btn gv-btn-accent"
-                onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: true, scope: 'once' }).catch((e) => onNotify(errMsg(e), 'error'))}
+                onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'once')}
               >
-                Approve Once (y)
+                {isHotkeyTarget ? 'Approve Once (y)' : 'Approve Once'}
               </button>
               <button
                 type="button"
                 className="gv-btn"
-                onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: true, scope: 'session' }).catch((e) => onNotify(errMsg(e), 'error'))}
+                onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'session')}
               >
-                Approve Session (a)
+                {isHotkeyTarget ? 'Approve Session (a)' : 'Approve Session'}
               </button>
               <button
                 type="button"
                 className="gv-btn"
-                onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: true, scope: 'workspace' }).catch((e) => onNotify(errMsg(e), 'error'))}
+                onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'workspace')}
               >
-                Approve Workspace (w)
+                {isHotkeyTarget ? 'Approve Workspace (w)' : 'Approve Workspace'}
               </button>
               <button
                 type="button"
                 className="gv-btn gv-btn-danger"
-                onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: false }).catch((e) => onNotify(errMsg(e), 'error'))}
+                onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, false)}
               >
-                Deny (n)
+                {isHotkeyTarget ? 'Deny (n)' : 'Deny'}
               </button>
             </div>
           </div>
@@ -1130,8 +1546,12 @@ export function ChatView(props: {
                       className="gv-icon-btn"
                       title="Copy message"
                       onClick={() => {
-                        void navigator.clipboard.writeText(displayContent).catch(() => {});
-                        onNotify('Copied message', 'info');
+                        void safeCopyText(displayContent).then((ok) => {
+                          onNotify(
+                            ok ? 'Copied message' : 'Clipboard unavailable in this browser context',
+                            ok ? 'info' : 'error',
+                          );
+                        });
                       }}
                     >
                       <Copy size={13} />
@@ -1200,22 +1620,28 @@ export function ChatView(props: {
                     )}
 
                     {/* Attached images/files preview (raster images only; blocks SVG script execution) */}
-                    {(m.attachments ?? []).length > 0 && (
+                    {Array.isArray(m.attachments) && m.attachments.length > 0 && (
                       <div className="gv-row-wrap" style={{ margin: '6px 0' }}>
-                        {m.attachments!.map((att) =>
-                          isSafeAttachmentImageMime(att.mimeType) && att.dataBase64 ? (
-                            <img
-                              key={att.id}
-                              src={`data:${att.mimeType};base64,${att.dataBase64}`}
-                              alt={att.name}
-                              style={{ maxHeight: 140, borderRadius: 8, border: '1px solid var(--line)' }}
-                            />
-                          ) : att.mimeType === 'application/pdf' ? (
-                            <span key={att.id} className="gv-pill gv-pill-ok"><Paperclip size={11} /> PDF · {att.name}</span>
-                          ) : (
-                            <span key={att.id} className="gv-pill"><Paperclip size={11} /> {att.name}</span>
-                          ),
-                        )}
+                        {m.attachments.map((att, attIdx) => {
+                          if (!att || typeof att !== 'object') return null;
+                          const mime = typeof att.mimeType === 'string' ? att.mimeType.trim() : '';
+                          const name = typeof att.name === 'string' && att.name.trim() ? att.name : 'attachment';
+                          const key = typeof att.id === 'string' && att.id ? att.id : `att_${attIdx}`;
+                          if (isSafeAttachmentImageMime(mime) && typeof att.dataBase64 === 'string' && att.dataBase64) {
+                            return (
+                              <img
+                                key={key}
+                                src={`data:${mime};base64,${att.dataBase64}`}
+                                alt={name}
+                                style={{ maxHeight: 140, borderRadius: 8, border: '1px solid var(--line)' }}
+                              />
+                            );
+                          }
+                          if (mime === 'application/pdf') {
+                            return <span key={key} className="gv-pill gv-pill-ok"><Paperclip size={11} /> PDF · {name}</span>;
+                          }
+                          return <span key={key} className="gv-pill"><Paperclip size={11} /> {name}</span>;
+                        })}
                       </div>
                     )}
 
@@ -1276,6 +1702,7 @@ export function ChatView(props: {
                         client={client}
                         enabled={showMemoryProvenance}
                         content={m.content}
+                        turnInjection={matchTurnInjectionForMessage(m, activeTurnInjections)}
                         tools={m.tools}
                         onNotify={onNotify}
                       />
@@ -1347,6 +1774,7 @@ export function ChatView(props: {
           return (
             <TurnFailureRow
               errorText={failureText}
+              retrying={retryingTurn}
               onRetry={() => void handleRetryFailedTurn()}
               onSwitchModel={() => setModelPickerOpen(true)}
               onSignIn={() => onOpenSettings('providers')}
@@ -1396,7 +1824,7 @@ export function ChatView(props: {
                 });
                 setEditingQueueId(null);
               } catch (err) {
-                onNotify(errMsg(err), 'error');
+                notifyRpcErr(err);
               }
             };
             return (
@@ -1437,6 +1865,7 @@ export function ChatView(props: {
                         type="button"
                         className="gv-btn"
                         onClick={() => {
+                          editingQueueSessionIdRef.current = activeSessionId;
                           setEditingQueueId(item.id);
                           setEditingQueueText(item.content);
                         }}
@@ -1446,7 +1875,7 @@ export function ChatView(props: {
                       <button
                         type="button"
                         className="gv-btn gv-btn-danger"
-                        onClick={() => activeSessionId && void client?.call('queue.delete', { sessionId: activeSessionId, itemId: item.id }).catch((e) => onNotify(errMsg(e), 'error'))}
+                        onClick={() => activeSessionId && void client?.call('queue.delete', { sessionId: activeSessionId, itemId: item.id }).catch((e) => notifyRpcErr(e))}
                       >
                         Remove
                       </button>
@@ -1485,7 +1914,7 @@ export function ChatView(props: {
                       void handleExportSession('markdown');
                     } else {
                       setComposer('');
-                      void onSlashCommand(item.command.trim()).catch((err) => onNotify(errMsg(err), 'error'));
+                      void onSlashCommand(item.command.trim()).catch((err) => notifyRpcErr(err));
                     }
                   }}
                 >
@@ -1578,7 +2007,7 @@ export function ChatView(props: {
                     if (chosen === '/export') {
                       void handleExportSession('markdown');
                     } else {
-                      void onSlashCommand(chosen).catch((err) => onNotify(errMsg(err), 'error'));
+                      void onSlashCommand(chosen).catch((err) => notifyRpcErr(err));
                     }
                     return;
                   }
@@ -1634,6 +2063,17 @@ export function ChatView(props: {
               >
                 {recording ? <MicOff size={15} /> : <Mic size={15} />}
               </button>
+              {speakingActive && (
+                <button
+                  type="button"
+                  className="gv-icon-btn active"
+                  title="Barge-in / Stop spoken output"
+                  aria-label="Interrupt spoken output"
+                  onClick={() => void bargeInSpeech()}
+                >
+                  <VolumeX size={15} />
+                </button>
+              )}
               <WakeChip
                 state={wakeState}
                 phrase={wakePhrase}
@@ -1669,10 +2109,10 @@ export function ChatView(props: {
                     const sid = activeSessionId ?? await onEnsureSession();
                     if (!sid || !client) return;
                     try {
-                      await client.call('session.update', { sessionId: sid, driverId: nextDriver });
-                      await client.call('settings.set', { key: 'drivers.default', value: nextDriver }).catch(() => {});
+                      await callWithStepUp('session.update', { sessionId: sid, driverId: nextDriver });
+                      await callWithStepUp('settings.set', { key: 'drivers.default', value: nextDriver }).catch(() => {});
                     } catch (err) {
-                      onNotify(errMsg(err), 'error');
+                      notifyRpcErr(err);
                     }
                   })();
                 }}
@@ -1715,7 +2155,7 @@ export function ChatView(props: {
                     className="gv-btn gv-btn-danger"
                     style={{ padding: '4px 9px', fontSize: 12 }}
                     title="Stop active turn (Esc)"
-                    onClick={() => void client?.call('turn.cancel', { sessionId: activeSessionId }).catch((e) => onNotify(errMsg(e), 'error'))}
+                    onClick={() => void callWithStepUp('turn.cancel', { sessionId: activeSessionId }).catch(notifyRpcErr)}
                   >
                     <Square size={12} /> Stop
                   </button>
@@ -1780,10 +2220,10 @@ export function ChatView(props: {
             const sid = activeSessionId ?? await onEnsureSession();
             if (!sid || !client) return;
             try {
-              await client.call('session.update', { sessionId: sid, model });
-              await client.call('settings.set', { key: 'model.default', value: model }).catch(() => {});
+              await callWithStepUp('session.update', { sessionId: sid, model });
+              await callWithStepUp('settings.set', { key: 'model.default', value: model }).catch(() => {});
               onNotify(`Model set to ${model}`, 'success');
-            } catch (err) { onNotify(errMsg(err), 'error'); }
+            } catch (err) { notifyRpcErr(err); }
           })();
         }}
         onChangeReasoningEffort={onChangeReasoningEffort}
@@ -1800,6 +2240,14 @@ export function ChatView(props: {
         branchSiblings={branchSiblings}
         onSelectSession={onSelectSession}
         onNotify={onNotify}
+      />
+
+      <StepUpVerificationModal
+        open={pendingPrompt !== null}
+        prompt={pendingPrompt}
+        client={client}
+        onCancel={handleCancel}
+        onVerified={handleVerified}
       />
     </div>
   );

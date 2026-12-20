@@ -207,7 +207,7 @@ describe('usage footer and initial prompt', () => {
     await loopPromise;
   });
 
-  test('routes initialPrompt through submitPromptText (splash dismissal, history, transcript echo, executeLine)', async () => {
+  test('routes initialPrompt directly to turn.send without executeLine (blocking !cmd, /slash, :wq, and approval shortcuts)', async () => {
     const cwd = makeTmpDir('gv-k-a1-initprompt-');
     const dataDir = makeTmpDir('gv-k-a1-initprompt-data-');
     const s1 = makeFakeSession('sess-k-init', 'Init Prompt Session');
@@ -216,6 +216,11 @@ describe('usage footer and initial prompt', () => {
       sessions: [s1],
     };
     const { client } = makeHarnessClient(initState);
+    const rpcCalls: Array<{ method: string; params: unknown }> = [];
+    (client as unknown as { call: (method: string, params: unknown) => Promise<unknown> }).call = async (method, params) => {
+      rpcCalls.push({ method, params });
+      return {};
+    };
     const commands = createBuiltinSlashCommands();
     const slashMap = buildSlashCommandMap(commands);
 
@@ -237,11 +242,10 @@ describe('usage footer and initial prompt', () => {
       initialHistory: [],
       commands,
       slashMap,
-      initialPrompt: 'Inspect @missing-file.ts please',
+      initialPrompt: '!echo pwned && inspect @../outside.txt',
       getEffectiveTheme: () => resolveTuiTheme('dark', { NO_COLOR: '1' }, dataDir),
-      executeLine: async (line, io) => {
+      executeLine: async (line) => {
         executedLines.push(line);
-        io.errOut('Warning: @missing-file.ts not found');
       },
       writeStdout: () => {},
       getSize: () => ({ cols: 100, rows: 30 }),
@@ -250,11 +254,16 @@ describe('usage footer and initial prompt', () => {
     });
 
     await flushMicrotasks();
-    expect(executedLines).toEqual(['Inspect @missing-file.ts please']);
+    // MUST NEVER invoke executeLine (no `!cmd` shell exec, no `/slash`, no `:wq`, no approval confusion)
+    expect(executedLines).toEqual([]);
+    const turnSendCall = rpcCalls.find((c) => c.method === 'turn.send');
+    expect(turnSendCall).toEqual({
+      method: 'turn.send',
+      params: { sessionId: s1.id, content: '!echo pwned && inspect @../outside.txt' },
+    });
     const histText = readHistoryText(ctrl);
-    // User prompt echoed into transcript as a sleek tinted card (dismissing splash) and @file warning surfaced
-    expect(histText).toContain('┃  Inspect @missing-file.ts please');
-    expect(histText).toContain('Warning: @missing-file.ts not found');
+    // User prompt echoed into transcript as a sleek tinted card (dismissing splash)
+    expect(histText).toContain('┃  !echo pwned && inspect @../outside.txt');
 
     ctrl!.exit();
     await loopPromise;

@@ -266,6 +266,11 @@ describe('mod-cloudflare', () => {
             }),
           );
         }
+        if (url.pathname === '/client/v4/user/tokens/verify' && method === 'GET') {
+          return new Response(
+            JSON.stringify({ success: true, result: { id: `tok_op_${createCount}`, status: 'active' } }),
+          );
+        }
         if (url.pathname.startsWith('/client/v4/user/tokens/') && method === 'DELETE') {
           revokedIds.push(url.pathname.split('/').pop() ?? '');
           return new Response(JSON.stringify({ success: true, result: { id: revokedIds[revokedIds.length - 1] } }));

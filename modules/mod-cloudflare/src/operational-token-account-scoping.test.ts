@@ -240,8 +240,8 @@ describe('mod-cloudflare', () => {
     });
 
     // 7. Symmetry: a custom (non-operational) config.apiTokenRef is still honored for foreign accounts
-    const customRef = formatVaultSecretRef('CUSTOM_MULTI_ACCOUNT_TOKEN');
-    vault.set('CUSTOM_MULTI_ACCOUNT_TOKEN', customMultiSecret);
+    const customRef = formatVaultSecretRef('CLOUDFLARE_CUSTOM_MULTI_ACCOUNT_TOKEN');
+    vault.set('CLOUDFLARE_CUSTOM_MULTI_ACCOUNT_TOKEN', customMultiSecret);
     mgr.state.updateConfig({ apiTokenRef: customRef });
     observedAuthHeaders.length = 0;
     const valBCustom = await mgr.validate({ accountId: 'acc_B' });
@@ -304,8 +304,8 @@ describe('mod-cloudflare', () => {
     });
 
     // Case A: Custom multi-account apiTokenRef in config + operational token record for acc_A
-    const customRef = formatVaultSecretRef('CUSTOM_MULTI_ACCOUNT_TOKEN');
-    vault.set('CUSTOM_MULTI_ACCOUNT_TOKEN', customSecret);
+    const customRef = formatVaultSecretRef('CLOUDFLARE_CUSTOM_MULTI_ACCOUNT_TOKEN');
+    vault.set('CLOUDFLARE_CUSTOM_MULTI_ACCOUNT_TOKEN', customSecret);
     vault.set(CLOUDFLARE_OPERATIONAL_TOKEN_KEY, opSecretA);
     mgr.operationalTokens.writeRecord({
       version: 1,
@@ -332,7 +332,7 @@ describe('mod-cloudflare', () => {
     expect(vault.has?.(CLOUDFLARE_OPERATIONAL_TOKEN_KEY)).toBe(false);
     // Custom apiTokenRef MUST be preserved!
     expect(mgr.state.readConfig().apiTokenRef).toBe(customRef);
-    expect(vault.has?.('CUSTOM_MULTI_ACCOUNT_TOKEN')).toBe(true);
+    expect(vault.has?.('CLOUDFLARE_CUSTOM_MULTI_ACCOUNT_TOKEN')).toBe(true);
 
     // Case B (inverse / symmetry): config.apiTokenRef points to CLOUDFLARE_OPERATIONAL_TOKEN_KEY -> MUST be cleared to ''
     vault.set(CLOUDFLARE_OPERATIONAL_TOKEN_KEY, opSecretA);

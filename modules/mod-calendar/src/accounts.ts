@@ -4,20 +4,20 @@ import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrl,
   assertSafePublicHttpsUrl,
-  assertSafeServiceBaseUrl,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   readBoundedTextStrict,
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
-import { assertSafeAttendeeEmail, isSafeAttendeeEmail, type RsvpStatus } from './caldav.ts';
+import { assertSafeAttendeeEmail, assertSafeCaldavBaseUrl, isSafeAttendeeEmail, type RsvpStatus } from './caldav.ts';
 import { isValidCalendarDate, isValidIanaTimeZone, zonedWallClockToUtcMs } from './timezone.ts';
 
 export type CalendarAccountProvider = 'google-oauth' | 'msgraph-oauth' | 'caldav';
 
 export interface CalendarSecretStorePort {
   get(key: string): string | undefined;
+  getAsync?(key: string): Promise<string | undefined>;
   set(key: string, value: string): void;
   delete(key: string): boolean;
 }
@@ -95,12 +95,77 @@ function scrubSubscriptionErrorMessage(rawMessage: string, subscriptionUrl: stri
   } catch {
     // Best-effort token extraction
   }
-  const maskedUrls = rawMessage.replace(/https?:\/\/[^\s"'<>)\]}]+/gi, (match) => {
-    const trailing = match.match(/[.,;:!?]+$/)?.[0] ?? '';
-    const candidate = trailing ? match.slice(0, -trailing.length) : match;
-    return `${maskSubscriptionUrl(candidate, extra)}${trailing}`;
-  });
+  const maskedUrls = rawMessage
+    .replace(/(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)[^\s"'<>)\]}]+/gi, '[REDACTED_SECRET_REF]')
+    .replace(/https?:\/\/[^\s"'<>)\]}]+/gi, (match) => {
+      const trailing = match.match(/[.,;:!?]+$/)?.[0] ?? '';
+      const candidate = trailing ? match.slice(0, -trailing.length) : match;
+      return `${maskSubscriptionUrl(candidate, extra)}${trailing}`;
+    });
   return redactLocalText(maskedUrls, [...urlSecrets, ...(extra ?? [])]);
+}
+
+const SAFE_CALENDAR_TENANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/**
+ * H-17: Validate Microsoft OAuth tenantId path segments before constructing URLs.
+ */
+export function assertSafeCalendarTenantId(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    !trimmed
+    || trimmed === '.'
+    || trimmed === '..'
+    || trimmed.includes('..')
+    || !SAFE_CALENDAR_TENANT_ID_RE.test(trimmed)
+  ) {
+    throw new Error('Invalid Microsoft OAuth tenantId: must be a safe path segment (no ".", "..", slashes, or control chars)');
+  }
+  return trimmed;
+}
+
+/**
+ * H-17: Validate REST path segments (`calendarId`, `eventId`, remote IDs) before interpolating into
+ * Google Calendar / Microsoft Graph URLs so `.` and `..` (which survive `encodeURIComponent()`!)
+ * or slashes/control chars can never traverse to parent collections (e.g. `DELETE /calendars/<id>`).
+ */
+export function isSafeCalendarPathSegment(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (
+    !trimmed
+    || trimmed === '.'
+    || trimmed === '..'
+    || trimmed.length > 512
+    || /[/\\?\x00-\x1f\x7f\s]/.test(trimmed)
+    || /%(?:2[ef]|5c)/i.test(trimmed)
+  ) {
+    return false;
+  }
+  try {
+    const decoded = decodeURIComponent(trimmed);
+    if (decoded === '.' || decoded === '..' || /[/\\\x00-\x1f\x7f]/.test(decoded)) {
+      return false;
+    }
+  } catch {
+    // Allow literal '%' only if it doesn't encode traversal/separators; otherwise reject malformed traversal encodings
+    if (trimmed.includes('%')) return false;
+  }
+  return true;
+}
+
+export function assertSafeCalendarPathSegment(raw: string, label: string): string {
+  if (!isSafeCalendarPathSegment(raw)) {
+    throw new Error(`Invalid ${label}: disallowed path-traversal segment, slash, or control characters`);
+  }
+  return raw.trim();
+}
+
+function assertExactPathname(url: string, expectedPathname: string, label: string): string {
+  const parsed = new URL(url);
+  if (parsed.pathname !== expectedPathname) {
+    throw new Error(`Invalid ${label}: resolved URL pathname escaped expected REST endpoint`);
+  }
+  return parsed.toString();
 }
 
 function normalizeUrlOrigin(raw?: string | null): string | null {
@@ -122,6 +187,7 @@ export class CalendarAccountRegistry {
     private readonly fetchImpl: typeof fetch = fetch,
     private readonly dnsLookupFn?: DnsLookupFn,
     private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
+    private readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined,
   ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_calendar_accounts (
@@ -163,13 +229,14 @@ export class CalendarAccountRegistry {
     }
     const trimmedCaldavUrl = input.caldavUrl?.trim();
     const validatedCaldavUrl = trimmedCaldavUrl
-      ? assertSafeServiceBaseUrl(trimmedCaldavUrl, 'CalDAV URL', { preserveTrailingSlash: true })
+      ? assertSafeCaldavBaseUrl(trimmedCaldavUrl, { rejectPublicHttpHostname: true })
       : null;
     const trimmedTokenEndpoint = input.tokenEndpoint?.trim();
     const validatedTokenEndpoint = trimmedTokenEndpoint
       ? assertSafePublicHttpsUrl(trimmedTokenEndpoint).toString()
       : null;
-    const normalizedTenantId = input.tenantId?.trim() || null;
+    const rawTenantId = input.tenantId?.trim();
+    const normalizedTenantId = rawTenantId ? assertSafeCalendarTenantId(rawTenantId) : null;
 
     const existing = this.getAccount(id);
     if (existing && input.credentials === undefined) {
@@ -187,31 +254,42 @@ export class CalendarAccountRegistry {
 
     const now = Date.now();
     const extra = this.getExtraSecrets?.();
-    this.db.query(
-      `INSERT INTO mod_calendar_accounts
-       (id, label, provider, email_or_user, caldav_url, token_endpoint, tenant_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         label = excluded.label,
-         provider = excluded.provider,
-         email_or_user = excluded.email_or_user,
-         caldav_url = excluded.caldav_url,
-         token_endpoint = excluded.token_endpoint,
-         tenant_id = excluded.tenant_id,
-         updated_at = excluded.updated_at`,
-    ).run(
-      id,
-      redactLocalText(input.label.trim(), extra),
-      input.provider,
-      redactLocalText(input.emailOrUser.trim(), extra),
-      validatedCaldavUrl,
-      validatedTokenEndpoint,
-      normalizedTenantId,
-      now,
-      now,
-    );
-    if (input.credentials) {
-      this.secretStore!.set(`calendar.account.${id}`, JSON.stringify(input.credentials));
+    const savepoint = `sp_reg_cal_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    this.db.exec(`SAVEPOINT ${savepoint}`);
+    try {
+      this.db.query(
+        `INSERT INTO mod_calendar_accounts
+         (id, label, provider, email_or_user, caldav_url, token_endpoint, tenant_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           label = excluded.label,
+           provider = excluded.provider,
+           email_or_user = excluded.email_or_user,
+           caldav_url = excluded.caldav_url,
+           token_endpoint = excluded.token_endpoint,
+           tenant_id = excluded.tenant_id,
+           updated_at = excluded.updated_at`,
+      ).run(
+        id,
+        redactLocalText(input.label.trim(), extra),
+        input.provider,
+        redactLocalText(input.emailOrUser.trim(), extra),
+        validatedCaldavUrl,
+        validatedTokenEndpoint,
+        normalizedTenantId,
+        now,
+        now,
+      );
+      if (input.credentials) {
+        this.secretStore!.set(`calendar.account.${id}`, JSON.stringify(input.credentials));
+      }
+      this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+    } catch (err) {
+      try {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+        this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+      } catch { /* ignore rollback cleanup error */ }
+      throw err;
     }
     this.accountGen.set(id, (this.accountGen.get(id) ?? 0) + 1);
     this.inflightRefresh.delete(id);
@@ -255,7 +333,19 @@ export class CalendarAccountRegistry {
     return this.db.query('DELETE FROM mod_calendar_accounts WHERE id = ?').run(id).changes > 0;
   }
 
-  readCredentials(id: string): CalendarAccountCredentials | null {
+  private static readonly EXTERNAL_SECRET_REF_RE = /^(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+  private static readonly UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+
+  private static isUnresolvedSecretRef(val: string | undefined, allowHttpUrl = false): boolean {
+    if (typeof val !== 'string') return false;
+    const trimmed = val.trim();
+    if (!trimmed) return false;
+    return allowHttpUrl
+      ? CalendarAccountRegistry.EXTERNAL_SECRET_REF_RE.test(trimmed)
+      : CalendarAccountRegistry.UNRESOLVED_SECRET_REF_RE.test(trimmed);
+  }
+
+  private readRawCredentials(id: string): CalendarAccountCredentials | null {
     const raw = this.secretStore?.get(`calendar.account.${id}`);
     if (!raw) return null;
     try {
@@ -265,7 +355,153 @@ export class CalendarAccountRegistry {
     }
   }
 
-  async resolveFreshAccessToken(accountId: string, nowMs = Date.now()): Promise<string> {
+  private async readRawCredentialsAsync(id: string): Promise<CalendarAccountCredentials | null> {
+    const key = `calendar.account.${id}`;
+    const raw = this.secretStore?.getAsync
+      ? (await this.secretStore.getAsync(key)) ?? this.secretStore.get(key)
+      : (this.secretStore?.get(key) ?? (this.secretResolverAsync ? await this.secretResolverAsync(key) : undefined));
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as CalendarAccountCredentials;
+    } catch {
+      return null;
+    }
+  }
+
+  private async resolveCredentialFieldAsync(val: string | undefined, allowHttpUrl = false): Promise<string | undefined> {
+    if (typeof val !== 'string') return undefined;
+    const trimmed = val.trim();
+    if (!trimmed || /[\r\n\0]/.test(trimmed)) return undefined;
+    if (CalendarAccountRegistry.EXTERNAL_SECRET_REF_RE.test(trimmed)) {
+      if (!this.secretResolverAsync) return undefined;
+      const resolved = (await this.secretResolverAsync(trimmed))?.trim();
+      if (!resolved || /[\r\n\0]/.test(resolved) || CalendarAccountRegistry.isUnresolvedSecretRef(resolved, allowHttpUrl)) {
+        return undefined;
+      }
+      return resolved;
+    }
+    const authPrefixed = /^([A-Za-z][A-Za-z0-9._-]*\s+)((?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):).*)$/i.exec(trimmed);
+    if (authPrefixed) {
+      if (!this.secretResolverAsync) return undefined;
+      const resolved = (await this.secretResolverAsync(authPrefixed[2]!))?.trim();
+      if (!resolved || /[\r\n\0]/.test(resolved) || CalendarAccountRegistry.isUnresolvedSecretRef(resolved, allowHttpUrl)) {
+        return undefined;
+      }
+      return `${authPrefixed[1]!}${resolved}`;
+    }
+    if (CalendarAccountRegistry.isUnresolvedSecretRef(trimmed, allowHttpUrl)) return undefined;
+    return trimmed;
+  }
+
+  readCredentials(id: string): CalendarAccountCredentials | null {
+    const parsed = this.readRawCredentials(id);
+    if (!parsed) return null;
+    const cleanField = (val: string | undefined): string | undefined => {
+      if (typeof val !== 'string') return undefined;
+      const trimmed = val.trim();
+      if (!trimmed || /[\r\n\0]/.test(trimmed) || CalendarAccountRegistry.isUnresolvedSecretRef(trimmed)) return undefined;
+      return trimmed;
+    };
+    const username = cleanField(parsed.username);
+    const password = cleanField(parsed.password);
+    const accessToken = cleanField(parsed.accessToken);
+    const refreshToken = cleanField(parsed.refreshToken);
+    const clientId = cleanField(parsed.clientId);
+    const clientSecret = cleanField(parsed.clientSecret);
+    return {
+      ...(username !== undefined ? { username } : {}),
+      ...(password !== undefined ? { password } : {}),
+      ...(accessToken !== undefined ? { accessToken } : {}),
+      ...(refreshToken !== undefined ? { refreshToken } : {}),
+      ...(clientId !== undefined ? { clientId } : {}),
+      ...(clientSecret !== undefined ? { clientSecret } : {}),
+      ...(typeof parsed.expiresAt === 'number' ? { expiresAt: parsed.expiresAt } : {}),
+    };
+  }
+
+  async readCredentialsStrictAsync(id: string): Promise<{
+    readonly credentials: CalendarAccountCredentials | null;
+    readonly unresolvedFields: readonly string[];
+  }> {
+    const parsed = await this.readRawCredentialsAsync(id);
+    if (!parsed) return { credentials: null, unresolvedFields: [] };
+    const [username, password, accessToken, refreshToken, clientId, clientSecret] = await Promise.all([
+      this.resolveCredentialFieldAsync(parsed.username),
+      this.resolveCredentialFieldAsync(parsed.password),
+      this.resolveCredentialFieldAsync(parsed.accessToken),
+      this.resolveCredentialFieldAsync(parsed.refreshToken),
+      this.resolveCredentialFieldAsync(parsed.clientId),
+      this.resolveCredentialFieldAsync(parsed.clientSecret),
+    ]);
+    const unresolvedFields: string[] = [];
+    const check = (name: string, rawVal: unknown, resolvedVal: string | undefined): void => {
+      if (typeof rawVal === 'string' && rawVal.trim().length > 0 && resolvedVal === undefined) {
+        unresolvedFields.push(name);
+      } else if (rawVal !== undefined && typeof rawVal !== 'string') {
+        unresolvedFields.push(name);
+      }
+    };
+    check('username', parsed.username, username);
+    check('password', parsed.password, password);
+    check('accessToken', parsed.accessToken, accessToken);
+    check('refreshToken', parsed.refreshToken, refreshToken);
+    check('clientId', parsed.clientId, clientId);
+    check('clientSecret', parsed.clientSecret, clientSecret);
+    return {
+      credentials: {
+        ...(username !== undefined ? { username } : {}),
+        ...(password !== undefined ? { password } : {}),
+        ...(accessToken !== undefined ? { accessToken } : {}),
+        ...(refreshToken !== undefined ? { refreshToken } : {}),
+        ...(clientId !== undefined ? { clientId } : {}),
+        ...(clientSecret !== undefined ? { clientSecret } : {}),
+        ...(typeof parsed.expiresAt === 'number' ? { expiresAt: parsed.expiresAt } : {}),
+      },
+      unresolvedFields,
+    };
+  }
+
+  async readCredentialsAsync(id: string): Promise<CalendarAccountCredentials | null> {
+    const { credentials } = await this.readCredentialsStrictAsync(id);
+    return credentials;
+  }
+
+  private assertAccountProvider(accountId: string, expectedProvider: CalendarAccountProvider): CalendarAccountRecord {
+    const acc = this.getAccount(accountId);
+    if (!acc) throw new Error(`Unknown calendar account: ${accountId}`);
+    if (acc.provider !== expectedProvider) {
+      throw new Error(
+        `Calendar account "${accountId}" has provider "${acc.provider}", expected "${expectedProvider}"`,
+      );
+    }
+    return acc;
+  }
+
+  private static validateRefreshedOAuthToken(raw: unknown, fieldName: string, accountId: string): string {
+    if (typeof raw !== 'string') {
+      throw new Error(`Calendar OAuth refresh returned non-string ${fieldName} for account "${accountId}"`);
+    }
+    if (/[\r\n\0]/.test(raw)) {
+      throw new Error(`Calendar OAuth refresh returned ${fieldName} with invalid control characters for account "${accountId}"`);
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      throw new Error(`Calendar OAuth refresh returned empty ${fieldName} for account "${accountId}"`);
+    }
+    if (CalendarAccountRegistry.isUnresolvedSecretRef(trimmed)) {
+      throw new Error(`Calendar OAuth refresh returned ${fieldName} containing an unresolved secret reference for account "${accountId}"`);
+    }
+    return trimmed;
+  }
+
+  async resolveFreshAccessToken(
+    accountId: string,
+    nowMs = Date.now(),
+    expectedProvider?: 'google-oauth' | 'msgraph-oauth',
+  ): Promise<string> {
+    if (expectedProvider) {
+      this.assertAccountProvider(accountId, expectedProvider);
+    }
     const existing = this.inflightRefresh.get(accountId);
     if (existing) return existing;
     const task = this.resolveFreshAccessTokenInner(accountId, nowMs).finally(() => {
@@ -318,19 +554,46 @@ export class CalendarAccountRegistry {
     const gen = this.accountGen.get(accountId) ?? 0;
     const acc = this.getAccount(accountId);
     if (!acc) throw new Error(`Unknown calendar account: ${accountId}`);
-    const creds = this.readCredentials(accountId);
+    if (acc.provider !== 'google-oauth' && acc.provider !== 'msgraph-oauth') {
+      throw new Error(`Calendar account "${accountId}" is not an OAuth account (provider="${acc.provider}")`);
+    }
+    const { credentials: creds, unresolvedFields } = await this.readCredentialsStrictAsync(accountId);
+    if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
+      throw new Error(`Account "${accountId}" was removed or rotated while reading OAuth credentials`);
+    }
     if (!creds) throw new Error(`No credentials stored for calendar account "${accountId}"`);
+    if (unresolvedFields.includes('accessToken')) {
+      throw new Error(`Refused OAuth token use for calendar account "${accountId}": unresolved secret reference for accessToken.`);
+    }
     if (creds.accessToken && (creds.expiresAt === undefined || creds.expiresAt - nowMs > 60_000)) {
       return creds.accessToken;
+    }
+    const refreshUnresolved = unresolvedFields.filter((f) =>
+      f === 'refreshToken' || f === 'clientId' || f === 'clientSecret',
+    );
+    if (refreshUnresolved.length > 0) {
+      throw new Error(
+        `Refused OAuth token refresh for calendar account "${accountId}": unresolved secret reference(s) for ${refreshUnresolved.join(', ')}.`,
+      );
     }
     if (!creds.refreshToken || !creds.clientId) {
       if (creds.accessToken) return creds.accessToken;
       throw new Error(`Calendar account "${accountId}" OAuth token expired and no refresh_token/client_id is configured`);
     }
-    const tokenUrl = acc.tokenEndpoint
-      ?? (acc.provider === 'msgraph-oauth'
-        ? `https://login.microsoftonline.com/${encodeURIComponent(acc.tenantId ?? 'common')}/oauth2/v2.0/token`
-        : 'https://oauth2.googleapis.com/token');
+    let tokenUrl: string;
+    if (acc.tokenEndpoint) {
+      tokenUrl = acc.tokenEndpoint;
+    } else if (acc.provider === 'msgraph-oauth') {
+      const safeTenant = assertSafeCalendarTenantId(acc.tenantId ?? 'common');
+      const encodedTenant = encodeURIComponent(safeTenant);
+      tokenUrl = assertExactPathname(
+        `https://login.microsoftonline.com/${encodedTenant}/oauth2/v2.0/token`,
+        `/${encodedTenant}/oauth2/v2.0/token`,
+        'Microsoft OAuth tenantId',
+      );
+    } else {
+      tokenUrl = 'https://oauth2.googleapis.com/token';
+    }
 
     const form = new URLSearchParams({
       grant_type: 'refresh_token',
@@ -345,19 +608,76 @@ export class CalendarAccountRegistry {
       body: form.toString(),
       signal: AbortSignal.timeout(15_000),
     });
-    if (!resp.ok) throw new Error(`Calendar OAuth refresh failed: HTTP ${resp.status}`);
-    const payload = (await readBoundedJsonStrict(resp, 64 * 1024, 'calendar OAuth refresh')) as {
-      access_token?: string; refresh_token?: string; expires_in?: number;
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`Calendar OAuth refresh failed: HTTP ${resp.status}`);
+    }
+    const rawPayload: unknown = await readBoundedJsonStrict(resp, 64 * 1024, 'calendar OAuth refresh');
+    if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+      throw new Error(`Calendar OAuth refresh returned invalid payload for account "${accountId}"`);
+    }
+    const payload = rawPayload as {
+      access_token?: unknown;
+      refresh_token?: unknown;
+      expires_in?: unknown;
     };
-    if (!payload.access_token) throw new Error('Calendar OAuth refresh returned no access_token');
+    if (payload.access_token === undefined || payload.access_token === null) {
+      throw new Error('Calendar OAuth refresh returned no access_token');
+    }
+    const validatedAccessToken = CalendarAccountRegistry.validateRefreshedOAuthToken(
+      payload.access_token,
+      'access_token',
+      accountId,
+    );
+    let validatedRefreshToken: string | undefined;
+    if (payload.refresh_token !== undefined && payload.refresh_token !== null) {
+      if (typeof payload.refresh_token !== 'string') {
+        throw new Error(`Calendar OAuth refresh returned non-string refresh_token for account "${accountId}"`);
+      }
+      if (/[\r\n\0]/.test(payload.refresh_token)) {
+        throw new Error(`Calendar OAuth refresh returned refresh_token with invalid control characters for account "${accountId}"`);
+      }
+      const trimmedRefresh = payload.refresh_token.trim();
+      if (trimmedRefresh) {
+        if (CalendarAccountRegistry.isUnresolvedSecretRef(trimmedRefresh)) {
+          throw new Error(`Calendar OAuth refresh returned refresh_token containing an unresolved secret reference for account "${accountId}"`);
+        }
+        validatedRefreshToken = trimmedRefresh;
+      }
+    }
+    const rawExpiresIn = typeof payload.expires_in === 'number'
+      ? payload.expires_in
+      : (typeof payload.expires_in === 'string' && /^\d+(?:\.\d+)?$/.test(payload.expires_in.trim())
+        ? Number(payload.expires_in.trim())
+        : 3600);
+    const expiresInSec = Number.isFinite(rawExpiresIn)
+      ? Math.min(86_400 * 365, Math.max(60, rawExpiresIn))
+      : 3600;
     if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
       throw new Error(`Account "${accountId}" was removed or rotated during OAuth token refresh`);
     }
+    const rawCreds = await this.readRawCredentialsAsync(accountId);
+    if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
+      throw new Error(`Account "${accountId}" was removed or rotated during OAuth token refresh`);
+    }
+    const preserveRef = (rawVal: string | undefined, resolvedVal: string | undefined): string | undefined =>
+      rawVal && CalendarAccountRegistry.isUnresolvedSecretRef(rawVal) ? rawVal : resolvedVal;
+    const nextUsername = preserveRef(rawCreds?.username, creds.username);
+    const nextPassword = preserveRef(rawCreds?.password, creds.password);
+    const refreshRotated = validatedRefreshToken !== undefined && validatedRefreshToken !== creds.refreshToken;
+    const nextRefreshToken = refreshRotated
+      ? validatedRefreshToken
+      : preserveRef(rawCreds?.refreshToken, validatedRefreshToken ?? creds.refreshToken);
+    const nextClientId = preserveRef(rawCreds?.clientId, creds.clientId);
+    const nextClientSecret = preserveRef(rawCreds?.clientSecret, creds.clientSecret);
     const updated: CalendarAccountCredentials = {
-      ...creds,
-      accessToken: payload.access_token,
-      refreshToken: payload.refresh_token ?? creds.refreshToken,
-      expiresAt: nowMs + Math.max(60, payload.expires_in ?? 3600) * 1000,
+      ...(nextUsername !== undefined ? { username: nextUsername } : {}),
+      ...(nextPassword !== undefined ? { password: nextPassword } : {}),
+      accessToken: validatedAccessToken,
+      ...(nextRefreshToken !== undefined ? { refreshToken: nextRefreshToken } : {}),
+      ...(nextClientId !== undefined ? { clientId: nextClientId } : {}),
+      ...(nextClientSecret !== undefined ? { clientSecret: nextClientSecret } : {}),
+      expiresAt: nowMs + expiresInSec * 1000,
     };
     this.secretStore?.set(`calendar.account.${accountId}`, JSON.stringify(updated));
     return updated.accessToken!;
@@ -374,26 +694,40 @@ export class CalendarAccountRegistry {
     calendarId = 'primary',
   ): Promise<{ readonly ok: boolean }> {
     const safeEmail = assertSafeAttendeeEmail(attendeeEmail);
-    const token = await this.resolveFreshAccessToken(accountId);
+    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'google-oauth');
     const mapStatus: Readonly<Record<RsvpStatus, string>> = {
       ACCEPTED: 'accepted',
       DECLINED: 'declined',
       TENTATIVE: 'tentative',
       'NEEDS-ACTION': 'needsAction',
     };
-    const cal = encodeURIComponent(calendarId.trim() || 'primary');
-    const eventUrl = `https://www.googleapis.com/calendar/v3/calendars/${cal}/events/${encodeURIComponent(eventId)}`;
+    const calRaw = calendarId.trim() || 'primary';
+    const safeCal = assertSafeCalendarPathSegment(calRaw, 'Google Calendar calendarId');
+    const safeEventId = assertSafeCalendarPathSegment(eventId, 'Google Calendar eventId');
+    const cal = encodeURIComponent(safeCal);
+    const encEventId = encodeURIComponent(safeEventId);
+    const eventUrl = assertExactPathname(
+      `https://www.googleapis.com/calendar/v3/calendars/${cal}/events/${encEventId}`,
+      `/calendar/v3/calendars/${cal}/events/${encEventId}`,
+      'Google Calendar event URL',
+    );
     const getResp = await this.publicRequest(eventUrl, {
       requireHttps: true,
       headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
       signal: AbortSignal.timeout(15_000),
     });
     if (!getResp.ok) {
+      await getResp.body?.cancel().catch(() => {});
       throw new Error(`Google Calendar pre-RSVP fetch failed (HTTP ${getResp.status}); refusing PATCH to avoid overwriting existing attendees`);
     }
     const existing = (await readBoundedJsonStrict(getResp, 256 * 1024, 'Google Calendar event')) as {
+      etag?: string;
       attendees?: Array<Record<string, unknown>>;
     };
+    const rawEtag =
+      (typeof existing.etag === 'string' ? existing.etag.trim() : '')
+      || (getResp.headers.get('etag')?.trim() ?? '');
+    const safeEtag = rawEtag && !/[\r\n\0]/.test(rawEtag) ? rawEtag : undefined;
     const existingAttendees: Array<Record<string, unknown>> = Array.isArray(existing.attendees) ? [...existing.attendees] : [];
     const targetLower = safeEmail.toLowerCase();
     const idx = existingAttendees.findIndex((a) => typeof a['email'] === 'string' && a['email'].toLowerCase() === targetLower);
@@ -405,18 +739,32 @@ export class CalendarAccountRegistry {
     const resp = await this.publicRequest(eventUrl, {
       method: 'PATCH',
       requireHttps: true,
-      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        ...(safeEtag ? { 'If-Match': safeEtag } : {}),
+      },
       body: JSON.stringify({ attendees: existingAttendees }),
       signal: AbortSignal.timeout(15_000),
     });
+    await resp.body?.cancel().catch(() => {});
     if (!resp.ok) throw new Error(`Google Calendar RSVP failed: HTTP ${resp.status}`);
     return { ok: true };
   }
 
   async deleteGoogleEvent(accountId: string, eventId: string, calendarId = 'primary'): Promise<{ readonly deleted: boolean }> {
-    const token = await this.resolveFreshAccessToken(accountId);
-    const cal = encodeURIComponent(calendarId.trim() || 'primary');
-    const resp = await this.publicRequest(`https://www.googleapis.com/calendar/v3/calendars/${cal}/events/${encodeURIComponent(eventId)}`, {
+    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'google-oauth');
+    const calRaw = calendarId.trim() || 'primary';
+    const safeCal = assertSafeCalendarPathSegment(calRaw, 'Google Calendar calendarId');
+    const safeEventId = assertSafeCalendarPathSegment(eventId, 'Google Calendar eventId');
+    const cal = encodeURIComponent(safeCal);
+    const encEventId = encodeURIComponent(safeEventId);
+    const deleteUrl = assertExactPathname(
+      `https://www.googleapis.com/calendar/v3/calendars/${cal}/events/${encEventId}`,
+      `/calendar/v3/calendars/${cal}/events/${encEventId}`,
+      'Google Calendar delete URL',
+    );
+    const resp = await this.publicRequest(deleteUrl, {
       method: 'DELETE',
       requireHttps: true,
       headers: { authorization: `Bearer ${token}` },
@@ -440,7 +788,7 @@ export class CalendarAccountRegistry {
     readonly attendees?: ReadonlyArray<{ readonly email: string; readonly name?: string | undefined; readonly status: RsvpStatus }> | undefined;
     readonly etag?: string | undefined;
   }>> {
-    const token = await this.resolveFreshAccessToken(accountId);
+    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth');
     const resp = await this.publicRequest(
       `https://graph.microsoft.com/v1.0/me/events?$top=${Math.min(100, Math.max(1, limit))}&$select=id,subject,start,end,location,bodyPreview,organizer,attendees`,
       {
@@ -453,7 +801,10 @@ export class CalendarAccountRegistry {
         signal: AbortSignal.timeout(15_000),
       },
     );
-    if (!resp.ok) throw new Error(`Microsoft Graph calendar sync failed: HTTP ${resp.status}`);
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`Microsoft Graph calendar sync failed: HTTP ${resp.status}`);
+    }
     const data = (await readBoundedJsonStrict(resp, 1024 * 1024, 'Microsoft Graph calendar')) as {
       value?: Array<{
         id?: string;
@@ -509,7 +860,14 @@ export class CalendarAccountRegistry {
     for (const ev of data.value ?? []) {
       const startIso = normalizeGraphDt(ev.start?.dateTime, ev.start?.timeZone);
       const endIso = normalizeGraphDt(ev.end?.dateTime, ev.end?.timeZone);
-      if (!ev.id || !ev.subject?.trim() || !startIso || !endIso || Date.parse(endIso) < Date.parse(startIso)) continue;
+      if (
+        !ev.id
+        || !isSafeCalendarPathSegment(ev.id)
+        || !ev.subject?.trim()
+        || !startIso
+        || !endIso
+        || Date.parse(endIso) < Date.parse(startIso)
+      ) continue;
       const attendees = (ev.attendees ?? [])
         .filter((a) => typeof a.emailAddress?.address === 'string' && isSafeAttendeeEmail(a.emailAddress.address))
         .map((a) => ({
@@ -538,10 +896,17 @@ export class CalendarAccountRegistry {
     if (status === 'NEEDS-ACTION') {
       throw new Error('Microsoft Graph calendar RSVP does not support NEEDS-ACTION (use ACCEPTED, DECLINED, or TENTATIVE).');
     }
-    const token = await this.resolveFreshAccessToken(accountId);
+    const safeEventId = assertSafeCalendarPathSegment(eventId, 'Microsoft Graph eventId');
+    const encEventId = encodeURIComponent(safeEventId);
+    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth');
     const action = status === 'ACCEPTED' ? 'accept' : status === 'DECLINED' ? 'decline' : 'tentativelyAccept';
+    const rsvpUrl = assertExactPathname(
+      `https://graph.microsoft.com/v1.0/me/events/${encEventId}/${action}`,
+      `/v1.0/me/events/${encEventId}/${action}`,
+      'Microsoft Graph RSVP URL',
+    );
     const resp = await this.publicRequest(
-      `https://graph.microsoft.com/v1.0/me/events/${encodeURIComponent(eventId)}/${action}`,
+      rsvpUrl,
       {
         method: 'POST',
         requireHttps: true,
@@ -557,9 +922,16 @@ export class CalendarAccountRegistry {
 
   /** Delete a Microsoft Graph calendar event. */
   async deleteMicrosoftGraphEvent(accountId: string, eventId: string): Promise<{ readonly deleted: boolean }> {
-    const token = await this.resolveFreshAccessToken(accountId);
+    const safeEventId = assertSafeCalendarPathSegment(eventId, 'Microsoft Graph eventId');
+    const encEventId = encodeURIComponent(safeEventId);
+    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth');
+    const deleteUrl = assertExactPathname(
+      `https://graph.microsoft.com/v1.0/me/events/${encEventId}`,
+      `/v1.0/me/events/${encEventId}`,
+      'Microsoft Graph delete URL',
+    );
     const resp = await this.publicRequest(
-      `https://graph.microsoft.com/v1.0/me/events/${encodeURIComponent(eventId)}`,
+      deleteUrl,
       {
         method: 'DELETE',
         requireHttps: true,
@@ -579,7 +951,7 @@ export class CalendarAccountRegistry {
     if (!this.secretStore) {
       throw new Error('Encrypted secret store is not configured; refusing to drop calendar subscription URL.');
     }
-    assertSafePublicHttpUrl(input.url);
+    assertSafePublicHttpsUrl(input.url);
     const id = `csub_${randomUUID().slice(0, 10)}`;
     const extra = this.getExtraSecrets?.();
     const maskedUrl = maskSubscriptionUrl(input.url, extra);
@@ -616,8 +988,12 @@ export class CalendarAccountRegistry {
 
   /**
    * Fetch an ICS subscription using `If-None-Match` conditional GET (returns `notModified: true` on HTTP 304).
+   * Pass `options.deferCommit: true` to defer persisting the new ETag until after local ICS import succeeds.
    */
-  async fetchSubscriptionIcs(subscriptionId: string): Promise<{
+  async fetchSubscriptionIcs(
+    subscriptionId: string,
+    options?: { readonly deferCommit?: boolean | undefined },
+  ): Promise<{
     readonly notModified: boolean;
     readonly icsText?: string | undefined;
     readonly etag?: string | undefined;
@@ -625,13 +1001,31 @@ export class CalendarAccountRegistry {
   }> {
     const sub = this.listSubscriptions().find((s) => s.id === subscriptionId);
     if (!sub) throw new Error(`Unknown calendar subscription: ${subscriptionId}`);
-    const rawUrl = this.secretStore?.get(`calendar.subscription.${subscriptionId}`)
-      ?? this.secretStore?.get(`calendar.account.sub_${subscriptionId}`);
-    if (!rawUrl) throw new Error(`Subscription URL not available in secret store for "${subscriptionId}"`);
+    const primaryKey = `calendar.subscription.${subscriptionId}`;
+    const legacyKey = `calendar.account.sub_${subscriptionId}`;
+    const readSubRaw = async (k: string): Promise<string | undefined> => {
+      if (this.secretStore?.getAsync) {
+        const v = await this.secretStore.getAsync(k);
+        if (v) return v;
+      }
+      if (this.secretResolverAsync) {
+        const v = await this.secretResolverAsync(k);
+        if (v) return v;
+      }
+      return this.secretStore?.get(k);
+    };
+    const rawCandidate = (await readSubRaw(primaryKey)) ?? (await readSubRaw(legacyKey));
+    if (!rawCandidate) throw new Error(`Subscription URL not available in secret store for "${subscriptionId}"`);
+    const rawUrl = await this.resolveCredentialFieldAsync(rawCandidate, true);
+    if (!rawUrl) {
+      throw new Error(`Subscription URL for "${subscriptionId}" contains an unresolved secret reference`);
+    }
+    const cleanSubEtag = sub.etag?.replace(/[\r\n\0]+/g, '').trim() || undefined;
     let resp: Response;
     try {
       resp = await this.publicRequest(rawUrl, {
-        headers: sub.etag ? { 'if-none-match': sub.etag } : {},
+        requireHttps: true,
+        headers: cleanSubEtag ? { 'if-none-match': cleanSubEtag } : {},
         signal: AbortSignal.timeout(15_000),
       });
     } catch (err) {
@@ -639,10 +1033,14 @@ export class CalendarAccountRegistry {
       throw new Error(scrubSubscriptionErrorMessage(msg, rawUrl, this.getExtraSecrets?.()));
     }
     if (resp.status === 304) {
+      await resp.body?.cancel().catch(() => {});
       this.db.query('UPDATE mod_calendar_subscriptions SET last_synced_at = ? WHERE id = ?').run(Date.now(), subscriptionId);
       return { notModified: true, calendarId: sub.calendarId, ...(sub.etag ? { etag: sub.etag } : {}) };
     }
-    if (!resp.ok) throw new Error(`ICS subscription fetch failed: HTTP ${resp.status}`);
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`ICS subscription fetch failed: HTTP ${resp.status}`);
+    }
     let icsText: string;
     try {
       icsText = await readBoundedTextStrict(resp, 2 * 1024 * 1024, 'ICS subscription');
@@ -650,9 +1048,16 @@ export class CalendarAccountRegistry {
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(scrubSubscriptionErrorMessage(msg, rawUrl, this.getExtraSecrets?.()));
     }
-    const etag = resp.headers.get('etag') ?? undefined;
+    const etag = resp.headers.get('etag')?.replace(/[\r\n\0]+/g, '').trim() || undefined;
+    if (!options?.deferCommit) {
+      this.commitSubscriptionSync(subscriptionId, etag);
+    }
+    return { notModified: false, icsText, calendarId: sub.calendarId, ...(etag ? { etag } : {}) };
+  }
+
+  /** Persist a subscription's ETag and last-sync timestamp after import completes. */
+  commitSubscriptionSync(subscriptionId: string, etag?: string): void {
     this.db.query('UPDATE mod_calendar_subscriptions SET etag = ?, last_synced_at = ? WHERE id = ?')
       .run(etag ?? null, Date.now(), subscriptionId);
-    return { notModified: false, icsText, calendarId: sub.calendarId, ...(etag ? { etag } : {}) };
   }
 }

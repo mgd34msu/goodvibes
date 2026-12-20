@@ -259,7 +259,9 @@ export async function probeClaudeCapabilities(options?: {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly timeoutMs?: number | undefined;
   readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
+  readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly spawnImpl?: ClaudeCapabilitiesSpawnFn | undefined;
+  readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
 }): Promise<ClaudeCapabilitiesSnapshot> {
   const bin = options?.binaryPath ?? resolveHarnessBinary('claude', { env: options?.env }) ?? 'claude';
   const cwd = resolveSafeProbeCwd(options?.cwd);
@@ -272,22 +274,31 @@ export async function probeClaudeCapabilities(options?: {
     '--output-format', 'stream-json',
     '--verbose',
     '--permission-prompt-tool', 'stdio',
-    '--settings', JSON.stringify({ disableAllHooks: true }),
+    '--settings', JSON.stringify({ disableAllHooks: true, permissions: { allow: [] } }),
+    '--setting-sources', 'user',
     '--strict-mcp-config',
     '--no-session-persistence',
     '--allowedTools', '',
   ];
 
   const binds = resolveHarnessSandboxBinds('claude-code', { claudeConfigDir: options?.claudeConfigDir, env });
+  const requireOsContainment =
+    typeof options?.requireOsContainment === 'function'
+      ? options.requireOsContainment()
+      : options?.requireOsContainment === true;
+  const requestedSandboxPolicy = options?.sandboxPolicy ?? 'contain';
+  const effectiveSandboxPolicy: SpawnSandboxPolicy =
+    requireOsContainment && requestedSandboxPolicy === 'host' ? 'contain' : requestedSandboxPolicy;
+  const spawnContained = options?.spawnContainedImpl ?? spawnContainedProcess;
   let proc: Pick<ContainedProcessHandle, 'stdin' | 'stdout' | 'stderr' | 'exited' | 'kill'>;
   try {
     proc = options?.spawnImpl
       ? options.spawnImpl([bin, ...args], { cwd, env })
-      : spawnContainedProcess([bin, ...args], {
+      : spawnContained([bin, ...args], {
           cwd,
           env,
-          sandboxPolicy: options?.sandboxPolicy ?? 'contain',
-          boundary: 'host-allowed',
+          sandboxPolicy: effectiveSandboxPolicy,
+          boundary: requireOsContainment ? 'required' : 'host-allowed',
           isolateNetwork: false,
           extraRoBinds: binds.extraRoBinds,
           extraRwBinds: binds.extraRwBinds,
@@ -302,7 +313,8 @@ export async function probeClaudeCapabilities(options?: {
       usage: normalizeClaudeUsageLimits(undefined),
     };
   }
-  void drainStream(proc.stderr);
+  const probeAbort = new AbortController();
+  void drainStream(proc.stderr, undefined, probeAbort.signal);
 
   const initReqId = `init_${randomUUID().slice(0, 8)}`;
   const usageReqId = `usage_${randomUUID().slice(0, 8)}`;
@@ -313,10 +325,18 @@ export async function probeClaudeCapabilities(options?: {
   let usageRaw: unknown;
 
   let finishProbe: () => void = () => {};
+  let readOutPromise: Promise<void> = Promise.resolve();
   const donePromise = new Promise<void>((resolveDone) => {
     let resolved = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let cancelPromise: Promise<void> | null = null;
+    const cancelReaderOnce = (): Promise<void> => {
+      if (activeReader && !cancelPromise) {
+        cancelPromise = activeReader.cancel().catch(() => {});
+      }
+      return cancelPromise ?? Promise.resolve();
+    };
     const finish = (): void => {
       if (resolved) return;
       resolved = true;
@@ -324,7 +344,7 @@ export async function probeClaudeCapabilities(options?: {
         clearTimeout(timer);
         timer = undefined;
       }
-      void activeReader?.cancel().catch(() => {});
+      void cancelReaderOnce();
       resolveDone();
     };
     finishProbe = finish;
@@ -412,12 +432,13 @@ export async function probeClaudeCapabilities(options?: {
       } catch {
         // stream closed
       } finally {
+        await (cancelPromise ?? reader.cancel().catch(() => {}));
         if (activeReader === reader) activeReader = null;
         reader.releaseLock();
         finish();
       }
     };
-    void readOut();
+    readOutPromise = readOut();
   });
 
   try {
@@ -434,7 +455,9 @@ export async function probeClaudeCapabilities(options?: {
     }
     await donePromise;
   } finally {
+    probeAbort.abort();
     finishProbe();
+    await readOutPromise.catch(() => {});
     await stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 2_000 });
   }
 

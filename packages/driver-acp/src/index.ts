@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import type { DriverId, DriverStatusRecord } from '@goodvibes/contracts';
+import type { DriverId, DriverStatusRecord, RiskClass } from '@goodvibes/contracts';
+import type { TurnInputParty } from '@goodvibes/policy';
 import {
   buildAcpHarnessEnv,
   buildClaudeHarnessEnv,
+  collectPreservedSecretEnvKeys,
   createStderrRingBuffer,
   drainStream,
   extractHarnessApprovalTargets,
@@ -12,6 +14,7 @@ import {
   redactLocalText,
   resolveHarnessBinary,
   resolveHarnessSandboxBinds,
+  sanitizeMcpServers,
   type AgentDriver,
   type DriverApprovalRequest,
   type DriverSession,
@@ -20,7 +23,7 @@ import {
   type DriverTurnResult,
 } from '@goodvibes/driver-core';
 import { spawnContainedProcess, stopChildGracefully, type SpawnSandboxPolicy } from '@goodvibes/sandbox';
-import { acpChildEnvironment } from './connection-party.ts';
+import { acpChildEnvironment, acpConnectionParty } from './connection-party.ts';
 import { AcpHostError, parseAcpAgentCommandEnv } from './manager.ts';
 import { AcpPermissionWire } from './permission-wire.ts';
 import {
@@ -38,7 +41,7 @@ import {
   wellFormedPermissionOptions,
   type AcpPermissionResponseResult,
 } from './protocol.ts';
-import { runnerCeilingRefusal, type AcpRunnerCeilingTask } from './runner-ceiling.ts';
+import { hasRawInputWritePayload, runnerCeilingRefusal, type AcpRunnerCeilingTask } from './runner-ceiling.ts';
 
 export {
   ACP_CHILD_FORCED_EXIT_MS,
@@ -70,6 +73,7 @@ export {
 export {
   ACP_KIND_TOOLS,
   ACP_PATH_INPUT_KEYS,
+  hasRawInputWritePayload,
   runnerCeilingRefusal,
   type AcpRunnerCeilingTask,
   type AcpToolCallCeilingInput,
@@ -122,9 +126,13 @@ export interface AcpDriverOptions {
   readonly command?: readonly string[] | undefined;
   readonly extraEnv?: Record<string, string> | undefined;
   readonly extraStripEnv?: readonly string[] | undefined;
+  readonly extraRwBinds?: readonly string[] | undefined;
   readonly buildEnv?: ((baseEnv: NodeJS.ProcessEnv, partyEnv: Record<string, string>) => Record<string, string>) | undefined;
   readonly spawnImpl?: AcpSpawnFn | undefined;
+  readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
   readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
+  /** Require OS sandbox containment fail-closed on ACP child process launch (e.g. from ManagedPolicy or exposed sessions). */
+  readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly runnerCeiling?: AcpRunnerCeilingTask | undefined;
   readonly handshakeTimeoutMs?: number | undefined;
   readonly e2eTestingPaused?: boolean | undefined;
@@ -141,6 +149,14 @@ interface PendingReq {
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+const MAX_ACP_ERROR_CHARS = 512;
+
+function sanitizeDriverErrorText(raw: unknown): string {
+  const str = raw instanceof Error ? raw.message : String(raw ?? '');
+  const redacted = redactLocalText(str).trim();
+  return redacted.length <= MAX_ACP_ERROR_CHARS ? redacted : `${redacted.slice(0, MAX_ACP_ERROR_CHARS - 3)}...`;
 }
 
 /**
@@ -205,8 +221,20 @@ export class AcpAgentDriver implements AgentDriver {
   async startSession(sessionOpts: DriverSessionOptions): Promise<DriverSession> {
     await this.options.beforeStart?.(sessionOpts);
     const cmd = this.resolveCommand();
-    const partyEnv = sessionOpts.turnInputParty
-      ? acpChildEnvironment(sessionOpts.turnInputParty, this.options.extraEnv ?? {})
+    const inheritedParty = acpConnectionParty(process.env);
+    const extraEnvParty = this.options.extraEnv
+      ? acpConnectionParty(this.options.extraEnv)
+      : { party: 'owner' as const };
+    const effectiveParty: TurnInputParty | undefined =
+      sessionOpts.turnInputParty?.party === 'other'
+        ? sessionOpts.turnInputParty
+        : inheritedParty.party === 'other'
+          ? inheritedParty
+          : extraEnvParty.party === 'other'
+            ? extraEnvParty
+            : sessionOpts.turnInputParty;
+    const partyEnv = effectiveParty
+      ? acpChildEnvironment(effectiveParty, this.options.extraEnv ?? {})
       : (this.options.extraEnv ?? {});
     const baseEnv = this.options.buildEnv
       ? this.options.buildEnv(process.env, partyEnv)
@@ -218,11 +246,28 @@ export class AcpAgentDriver implements AgentDriver {
         : buildAcpHarnessEnv(process.env, partyEnv);
     if (this.options.extraStripEnv) {
       const stripUpper = new Set(this.options.extraStripEnv.map((k) => k.toUpperCase()));
+      // Never allow extraStripEnv to strip non-owner confinement marker
+      stripUpper.delete('GOODVIBES_ACP_STARTED_FOR');
       for (const k of Object.keys(baseEnv)) {
         if (stripUpper.has(k.toUpperCase())) delete baseEnv[k];
       }
     }
-    if (!this.options.spawnImpl && cmd[0] && isPausedAntigravityCommand(cmd[0], baseEnv, sessionOpts.cwd)) {
+    if (partyEnv['GOODVIBES_ACP_STARTED_FOR']) {
+      const hasMarkerInBase = Object.keys(baseEnv).some((k) => k.toUpperCase() === 'GOODVIBES_ACP_STARTED_FOR');
+      if (!hasMarkerInBase) {
+        baseEnv['GOODVIBES_ACP_STARTED_FOR'] = partyEnv['GOODVIBES_ACP_STARTED_FOR'];
+      }
+    }
+    const isNonOwnerSession =
+      effectiveParty?.party === 'other'
+      || acpConnectionParty(baseEnv).party === 'other';
+    const isPlanMode = sessionOpts.permissionMode === 'plan';
+    if (
+      !this.options.spawnImpl
+      && !this.options.spawnContainedImpl
+      && cmd[0]
+      && isPausedAntigravityCommand(cmd[0], baseEnv, sessionOpts.cwd)
+    ) {
       throw new AcpHostError(
         'spawn',
         `Refusing to spawn paused Antigravity binary "${cmd[0]}" via ACP until Google clarifies its Terms of Service and Acceptable Use Policy.`,
@@ -234,15 +279,28 @@ export class AcpAgentDriver implements AgentDriver {
       if (this.options.spawnImpl) {
         proc = this.options.spawnImpl(cmd, { cwd: sessionOpts.cwd, env: baseEnv });
       } else {
+        const requireOsContainment =
+          typeof this.options.requireOsContainment === 'function'
+            ? this.options.requireOsContainment()
+            : this.options.requireOsContainment === true;
+        const requestedSandboxPolicy = sessionOpts.sandboxPolicy ?? this.options.sandboxPolicy ?? 'contain';
+        const effectiveSandboxPolicy: SpawnSandboxPolicy =
+          requireOsContainment && requestedSandboxPolicy === 'host' ? 'contain' : requestedSandboxPolicy;
         const binds = resolveHarnessSandboxBinds(this.id, { env: baseEnv, claudeConfigDir: sessionOpts.claudeConfigDir });
-        const handle = spawnContainedProcess(cmd, {
+        const mergedRwBinds = this.options.extraRwBinds
+          ? [...new Set([...binds.extraRwBinds, ...this.options.extraRwBinds])]
+          : binds.extraRwBinds;
+        const allowedSecretEnvKeys = collectPreservedSecretEnvKeys(baseEnv);
+        const spawnContained = this.options.spawnContainedImpl ?? spawnContainedProcess;
+        const handle = spawnContained(cmd, {
           cwd: sessionOpts.cwd,
           env: baseEnv,
-          sandboxPolicy: sessionOpts.sandboxPolicy ?? this.options.sandboxPolicy ?? 'contain',
-          boundary: 'host-allowed',
+          ...(allowedSecretEnvKeys.length > 0 ? { allowSecretEnvKeys: allowedSecretEnvKeys } : {}),
+          sandboxPolicy: effectiveSandboxPolicy,
+          boundary: requireOsContainment ? 'required' : 'host-allowed',
           isolateNetwork: false,
           extraRoBinds: binds.extraRoBinds,
-          extraRwBinds: binds.extraRwBinds,
+          extraRwBinds: mergedRwBinds,
         });
         if (!handle.stdin || !handle.stdout) {
           try { handle.kill(); } catch { /* ignore */ }
@@ -264,6 +322,7 @@ export class AcpAgentDriver implements AgentDriver {
     const handshakeTimeoutMs = Math.max(500, this.options.handshakeTimeoutMs ?? ACP_HANDSHAKE_TIMEOUT_MS);
     const permissionWire = new AcpPermissionWire();
     const stderrRing = createStderrRingBuffer();
+    const streamAbort = new AbortController();
     let nextId = 1;
     let closed = false;
     let stopping = false;
@@ -275,6 +334,26 @@ export class AcpAgentDriver implements AgentDriver {
     let activeOutput = '';
     let outputTruncated = false;
     let pendingAbortedPrompts = 0;
+    const abortedPromptDrainWaiters = new Set<() => void>();
+    const notifyAbortedPromptDrainWaiters = (): void => {
+      if (pendingAbortedPrompts > 0 && !disconnected && !closed && !stopping) return;
+      for (const wake of abortedPromptDrainWaiters) wake();
+      abortedPromptDrainWaiters.clear();
+    };
+    const waitForAbortedPromptsDrain = (signal: AbortSignal): Promise<void> => {
+      if (pendingAbortedPrompts <= 0 || disconnected || closed || stopping || signal.aborted) {
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolveWait) => {
+        const done = (): void => {
+          abortedPromptDrainWaiters.delete(done);
+          signal.removeEventListener('abort', done);
+          resolveWait();
+        };
+        abortedPromptDrainWaiters.add(done);
+        signal.addEventListener('abort', done, { once: true });
+      });
+    };
 
     const disconnectSuffix = (): string => {
       const tail = stderrRing.tail();
@@ -306,6 +385,7 @@ export class AcpAgentDriver implements AgentDriver {
       timeoutMs?: number,
       onSettle?: () => void,
       allowWhileStopping?: boolean,
+      onAssignedId?: (rpcId: number) => void,
     ): Promise<unknown> => {
       if (closed || disconnected || (stopping && !allowWhileStopping)) {
         onSettle?.();
@@ -315,6 +395,7 @@ export class AcpAgentDriver implements AgentDriver {
         return Promise.reject(new AcpHostError('session', `ACP session "${sessionOpts.sessionId}" is closed`));
       }
       const id = nextId++;
+      onAssignedId?.(id);
       return new Promise<unknown>((resolve, reject) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
         if (timeoutMs && timeoutMs > 0) {
@@ -338,19 +419,22 @@ export class AcpAgentDriver implements AgentDriver {
 
     const handleServerRequest = async (id: number | string, method: string, params: Record<string, unknown>): Promise<void> => {
       if (method === 'session/request_permission' || method === 'request_permission') {
-        const reqSessionId = typeof params['sessionId'] === 'string' && params['sessionId'].trim()
-          ? params['sessionId'].trim()
-          : undefined;
-        if (reqSessionId && acpSessionId && reqSessionId !== acpSessionId) {
-          writeMsg({ jsonrpc: '2.0', id, result: { outcome: { outcome: 'cancelled' } } });
-          return;
-        }
         const toolCall = asRecord(params['toolCall']);
         const toolCallId = typeof toolCall?.['toolCallId'] === 'string' && toolCall['toolCallId'].trim()
           ? toolCall['toolCallId'].trim()
           : undefined;
-        // Observe synchronously BEFORE any await (AcpPermissionWire single-incarnation handle)
+        // Observe synchronously BEFORE any sessionId check or await so duplicate rpcIds with mismatched
+        // sessionId still trip AcpPermissionWire's single-incarnation fence and invalidate any prior ask!
         const permHandle = permissionWire.observeIncoming(id, toolCallId);
+        const reqSessionId = typeof params['sessionId'] === 'string' && params['sessionId'].trim()
+          ? params['sessionId'].trim()
+          : undefined;
+        if (reqSessionId && acpSessionId && reqSessionId !== acpSessionId) {
+          const cancelledResp: AcpPermissionResponseResult = { outcome: { outcome: 'cancelled' } };
+          permHandle.bindDecision(cancelledResp, () => !closed && !stopping);
+          permHandle.write(writeMsg, cancelledResp);
+          return;
+        }
 
         // Capture active turn callbacks & signal SYNCHRONOUSLY BEFORE any await so stale/replaced turns can never authorize late replies
         const expectedCallbacks = activeCallbacks;
@@ -371,8 +455,34 @@ export class AcpAgentDriver implements AgentDriver {
             // rawInput / non-array locations fail closed instead of being silently coerced to undefined.
             const rawInputUnknown = toolCall?.['rawInput'];
             const locationsUnknown = toolCall?.['locations'];
+            const rawInput = asRecord(rawInputUnknown) ?? undefined;
+            const baseRiskClass = mapAcpKindToRiskClass(acpKind);
+            const extracted = extractHarnessApprovalTargets({
+              toolName: title,
+              riskClass: baseRiskClass,
+              acpKind,
+              rawInput,
+            });
+            const carriesWritePayload = hasRawInputWritePayload(rawInputUnknown);
+            const hasCommands = extracted.commands.length > 0;
+            const lowerAcpKind = (acpKind ?? '').trim().toLowerCase();
+            // Never clobber write/network/admin or write-carrying payloads down to 'exec':
+            // PolicyGate fast-paths read-only 'exec' commands in Plan mode, Jev-decides, and
+            // skips direct-path inspection in `detectRunByItselfMutation` when effectiveRiskClass === 'exec'.
+            const effectiveRiskClass: RiskClass =
+              baseRiskClass === 'admin'
+                ? 'admin'
+                : carriesWritePayload || baseRiskClass === 'write'
+                  ? 'write'
+                  : baseRiskClass === 'network'
+                    ? (hasCommands ? 'write' : 'network')
+                    : hasCommands && baseRiskClass === 'read'
+                      ? 'exec'
+                      : baseRiskClass;
 
-            // 1. Deterministic runner ceiling check (tools + canonicalized writeScope) BEFORE asking owner/Jev
+            // 1. Deterministic runner ceiling check (tools + canonicalized writeScope) BEFORE asking owner/Jev.
+            //    Pass the original `acpKind` so `runnerCeilingRefusal` enforces the CAPABILITY UNION of
+            //    `acpKind` AND any smuggled command/write payloads in `rawInputUnknown` (never kind replacement).
             const ceilingRefusal = this.options.runnerCeiling
               ? runnerCeilingRefusal(this.options.runnerCeiling, {
                 kind: acpKind,
@@ -382,47 +492,81 @@ export class AcpAgentDriver implements AgentDriver {
               })
               : null;
 
-            if (ceilingRefusal) {
+            let unverifiableReason = extracted.unverifiableReason;
+            if (rawInputUnknown !== undefined && !rawInput) {
+              unverifiableReason = 'ACP toolCall.rawInput is not a plain object';
+            }
+            const targetPaths: string[] = [...extracted.targetPaths];
+            if (locationsUnknown !== undefined && locationsUnknown !== null) {
+              if (!Array.isArray(locationsUnknown)) {
+                unverifiableReason ??= 'ACP toolCall.locations must be an array';
+              } else {
+                for (const loc of locationsUnknown) {
+                  if (typeof loc === 'string') {
+                    const trimmedLoc = loc.trim();
+                    if (!trimmedLoc) {
+                      unverifiableReason ??= 'Empty string entry in ACP toolCall.locations';
+                    } else if (!targetPaths.includes(trimmedLoc)) {
+                      targetPaths.push(trimmedLoc);
+                    }
+                  } else {
+                    const lr = asRecord(loc);
+                    if (!lr) {
+                      unverifiableReason ??= 'Malformed non-object entry in ACP toolCall.locations';
+                      continue;
+                    }
+                    let foundAny = false;
+                    if ('path' in lr && lr['path'] !== undefined) {
+                      if (typeof lr['path'] !== 'string' || !lr['path'].trim()) {
+                        unverifiableReason ??= 'Malformed location.path in ACP toolCall.locations';
+                      } else {
+                        const lp = lr['path'].trim();
+                        if (!targetPaths.includes(lp)) targetPaths.push(lp);
+                        foundAny = true;
+                      }
+                    }
+                    if ('uri' in lr && lr['uri'] !== undefined) {
+                      if (typeof lr['uri'] !== 'string' || !lr['uri'].trim()) {
+                        unverifiableReason ??= 'Malformed location.uri in ACP toolCall.locations';
+                      } else {
+                        const lu = lr['uri'].trim();
+                        if (!targetPaths.includes(lu)) targetPaths.push(lu);
+                        foundAny = true;
+                      }
+                    }
+                    if (!foundAny) {
+                      unverifiableReason ??= 'Unverifiable entry lacking path/uri in ACP toolCall.locations';
+                    }
+                  }
+                }
+              }
+            }
+
+            // 2. Driver-layer read-only & non-owner enforcement (even when caller bypasses approval router)
+            const driverHardDeny =
+              (isNonOwnerSession && (effectiveRiskClass !== 'read' || Boolean(unverifiableReason)))
+              || (isPlanMode && ((effectiveRiskClass !== 'read' && effectiveRiskClass !== 'exec') || Boolean(unverifiableReason)));
+
+            if (ceilingRefusal || driverHardDeny) {
               response = permissionOutcomeFor(optionsList, { approved: false, scope: 'once' });
             } else if (!expectedCallbacks) {
               response = { outcome: { outcome: 'cancelled' } };
             } else {
-              const rawInput = asRecord(rawInputUnknown) ?? undefined;
-              const locations = Array.isArray(locationsUnknown) ? locationsUnknown : undefined;
               const callId = toolCallId ?? randomUUID();
-              const baseRiskClass = mapAcpKindToRiskClass(acpKind);
-              const extracted = extractHarnessApprovalTargets({
-                toolName: title,
-                riskClass: baseRiskClass,
-                acpKind,
-                rawInput,
-              });
-              let unverifiableReason = extracted.unverifiableReason;
-              if (rawInputUnknown !== undefined && !rawInput) {
-                unverifiableReason = 'ACP toolCall.rawInput is not a plain object';
-              }
-              const targetPaths: string[] = [...extracted.targetPaths];
-              if (locations) {
-                for (const loc of locations) {
-                  if (typeof loc === 'string' && !targetPaths.includes(loc)) targetPaths.push(loc);
-                  else {
-                    const lr = asRecord(loc);
-                    if (typeof lr?.['path'] === 'string' && !targetPaths.includes(lr['path'])) targetPaths.push(lr['path']);
-                    if (typeof lr?.['uri'] === 'string' && !targetPaths.includes(lr['uri'])) targetPaths.push(lr['uri']);
-                  }
-                }
-              }
-              const effectiveRiskClass = extracted.commands.length > 0 ? 'exec' : baseRiskClass;
               const approvalReq: DriverApprovalRequest = {
                 callId,
                 toolName: title,
                 riskClass: effectiveRiskClass,
                 summary: redactLocalText(`ACP ${title}`),
-                kind: (effectiveRiskClass === 'exec' ? 'command' : (acpKind === 'edit' || acpKind === 'delete' || acpKind === 'move') ? 'file-change' : 'tool') as 'command' | 'file-change' | 'tool',
+                kind: (effectiveRiskClass === 'exec'
+                  ? 'command'
+                  : (lowerAcpKind === 'edit' || lowerAcpKind === 'delete' || lowerAcpKind === 'move' || carriesWritePayload)
+                    ? 'file-change'
+                    : 'tool') as 'command' | 'file-change' | 'tool',
                 acpKind,
                 command: extracted.primaryCommand,
                 ...(targetPaths.length > 0 ? { targetPaths } : {}),
-                rawInput,
+                rawInput: extracted.normalizedRawInput ?? rawInput,
                 ...(unverifiableReason ? { unverifiableReason } : {}),
                 signal: effectiveSignal,
               };
@@ -431,7 +575,10 @@ export class AcpAgentDriver implements AgentDriver {
                 : { approved: await expectedCallbacks.onApproval(approvalReq, effectiveSignal), scope: 'once' as const };
               response = effectiveSignal.aborted || closed || stopping || activeCallbacks !== expectedCallbacks
                 ? { outcome: { outcome: 'cancelled' } }
-                : permissionOutcomeFor(optionsList, detailed);
+                : permissionOutcomeFor(optionsList, {
+                    approved: detailed.approved,
+                    scope: detailed.approved ? 'once' : detailed.scope,
+                  });
             }
           }
         } catch {
@@ -506,6 +653,20 @@ export class AcpAgentDriver implements AgentDriver {
       const reader = proc.stdout.getReader();
       const decoder = new TextDecoder();
       const lineBuf = new NdjsonLineBuffer(MAX_ACP_NDJSON_LINE_CHARS);
+      let cancelPromise: Promise<void> | null = null;
+      const cancelReaderOnce = (): Promise<void> => {
+        if (!cancelPromise) cancelPromise = reader.cancel().catch(() => {});
+        return cancelPromise;
+      };
+      const onStreamAbort = (): void => {
+        void cancelReaderOnce();
+      };
+      if (streamAbort.signal.aborted) {
+        await cancelReaderOnce();
+        reader.releaseLock();
+        return;
+      }
+      streamAbort.signal.addEventListener('abort', onStreamAbort, { once: true });
       const processLine = (line: string): void => {
         let parsed: unknown;
         try {
@@ -528,13 +689,14 @@ export class AcpAgentDriver implements AgentDriver {
             if (p.timer) clearTimeout(p.timer);
             const err = asRecord(msg['error']);
             p.onSettle?.();
-            if (err) p.reject(new Error(String(err['message'] ?? 'ACP error')));
+            if (err) p.reject(new Error(sanitizeDriverErrorText(err['message'] ?? 'ACP error')));
             else p.resolve(msg['result']);
           }
         }
       };
+      let readLoopErrored = false;
       try {
-        while (!closed) {
+        while (!closed && !streamAbort.signal.aborted) {
           const { value, done } = await reader.read();
           if (done) {
             const tailText = decoder.decode();
@@ -550,11 +712,20 @@ export class AcpAgentDriver implements AgentDriver {
           }
         }
       } catch (err) {
-        stderrRing.append(err instanceof Error ? err.message : String(err));
+        if (!streamAbort.signal.aborted && !closed && !stopping) {
+          readLoopErrored = true;
+          stderrRing.append(err instanceof Error ? err.message : String(err));
+        }
       } finally {
+        streamAbort.signal.removeEventListener('abort', onStreamAbort);
         disconnected = true;
+        await cancelReaderOnce();
         reader.releaseLock();
+        streamAbort.abort();
         permissionWire.dispose('ACP process stdout closed');
+        if (readLoopErrored && !closed && !stopping) {
+          void stopChildGracefully(proc, { graceMs: ACP_CHILD_GRACE_MS, forcedExitMs: ACP_CHILD_FORCED_EXIT_MS }).catch(() => {});
+        }
         const suffix = disconnectSuffix();
         for (const p of pending.values()) {
           if (p.timer) clearTimeout(p.timer);
@@ -562,15 +733,17 @@ export class AcpAgentDriver implements AgentDriver {
           p.reject(new Error(`ACP driver "${this.id}" exited${suffix}`));
         }
         pending.clear();
+        notifyAbortedPromptDrainWaiters();
       }
     };
 
     let handoffPrefix = formatHandoffPrefix(sessionOpts);
-    void drainStream(proc.stderr, stderrRing);
+    void drainStream(proc.stderr, stderrRing, streamAbort.signal);
     void readLoop();
 
     const cleanupOnStartupError = async (): Promise<void> => {
       closed = true;
+      streamAbort.abort();
       permissionWire.dispose('ACP startup failed');
       await stopChildGracefully(proc, { graceMs: ACP_CHILD_GRACE_MS, forcedExitMs: ACP_CHILD_FORCED_EXIT_MS });
     };
@@ -600,7 +773,7 @@ export class AcpAgentDriver implements AgentDriver {
 
     try {
       const acpMcpServers: Array<Record<string, unknown>> = [];
-      for (const s of sessionOpts.mcpServers ?? []) {
+      for (const s of sanitizeMcpServers(sessionOpts.mcpServers)) {
         if (s.url) {
           acpMcpServers.push({
             name: s.id,
@@ -618,27 +791,49 @@ export class AcpAgentDriver implements AgentDriver {
         }
       }
 
-      // Attempt session/resume when resumeSessionId is supplied; fall back cleanly to session/new
+      // Attempt session/load or session/resume when resumeSessionId is supplied (honoring
+      // agentCapabilities.loadSession and JSON-RPC `result: null`); fall back cleanly to session/new.
       let sessionCreated: Record<string, unknown> | null = null;
+      let resumedExisting = false;
       if (sessionOpts.resumeSessionId) {
-        try {
-          sessionCreated = asRecord(await request('session/resume', {
-            sessionId: sessionOpts.resumeSessionId,
-            cwd: sessionOpts.cwd,
-            mcpServers: acpMcpServers,
-          }, handshakeTimeoutMs));
-        } catch (err) {
-          if (closed || stopping || disconnected) throw err;
-          sessionCreated = null;
+        const agentCaps = asRecord(initResult?.['agentCapabilities']);
+        const supportsLoadSession = agentCaps?.['loadSession'] === true;
+        const sessionCaps = asRecord(agentCaps?.['sessionCapabilities']);
+        const supportsResumeSession = sessionCaps ? Object.hasOwn(sessionCaps, 'resume') : false;
+        const resumeMethods: readonly ('session/load' | 'session/resume')[] =
+          supportsLoadSession && !supportsResumeSession
+            ? ['session/load', 'session/resume']
+            : ['session/resume', 'session/load'];
+        for (const resumeMethod of resumeMethods) {
+          try {
+            const rawResumed = await request(resumeMethod, {
+              sessionId: sessionOpts.resumeSessionId,
+              cwd: sessionOpts.cwd,
+              mcpServers: acpMcpServers,
+            }, handshakeTimeoutMs);
+            sessionCreated = asRecord(rawResumed);
+            resumedExisting = true;
+            break;
+          } catch (err) {
+            if (closed || stopping || disconnected) throw err;
+            sessionCreated = null;
+          }
         }
       }
-      if (!sessionCreated) {
+      if (!resumedExisting) {
         sessionCreated = asRecord(await request('session/new', {
           cwd: sessionOpts.cwd,
           mcpServers: acpMcpServers,
         }, handshakeTimeoutMs));
+      } else {
+        // Resumed/loaded session already retains its history on the agent; avoid duplicating handoff text
+        handoffPrefix = '';
       }
-      acpSessionId = String(sessionCreated?.['sessionId'] ?? sessionOpts.resumeSessionId ?? sessionOpts.sessionId);
+      const createdSessionId =
+        typeof sessionCreated?.['sessionId'] === 'string' && sessionCreated['sessionId'].trim()
+          ? sessionCreated['sessionId'].trim()
+          : undefined;
+      acpSessionId = createdSessionId ?? (resumedExisting ? sessionOpts.resumeSessionId! : sessionOpts.sessionId);
 
       if (sessionOpts.model) {
         try {
@@ -695,11 +890,30 @@ export class AcpAgentDriver implements AgentDriver {
         if (turnInFlight) {
           throw new AcpHostError('prompt', `ACP session "${sessionOpts.sessionId}" already has a turn in flight`);
         }
-        if (sessionOpts.maxTurns !== undefined && turnsCompleted >= sessionOpts.maxTurns) {
+        if (sessionOpts.maxTurns !== undefined && sessionOpts.maxTurns > 0 && turnsCompleted >= sessionOpts.maxTurns) {
           throw new AcpHostError('prompt', `ACP session "${sessionOpts.sessionId}" reached maxTurns (${sessionOpts.maxTurns})`);
         }
         if (signal.aborted) {
           return { content: '', cancelled: true };
+        }
+        // Block new turns until any previously cancelled `session/prompt` settles (or is force-killed),
+        // preventing single-flight rejection ("A prompt is already active") and dropped updates/permissions.
+        if (pendingAbortedPrompts > 0) {
+          await waitForAbortedPromptsDrain(signal);
+          if (signal.aborted) {
+            return { content: '', cancelled: true };
+          }
+          if (closed || stopping || disconnected) {
+            throw new AcpHostError(
+              'prompt',
+              disconnected && !closed && !stopping
+                ? `ACP driver "${this.id}" disconnected${disconnectSuffix()}`
+                : `ACP session "${sessionOpts.sessionId}" is already closed`,
+            );
+          }
+          if (turnInFlight) {
+            throw new AcpHostError('prompt', `ACP session "${sessionOpts.sessionId}" already has a turn in flight`);
+          }
         }
         turnInFlight = true;
         activeCallbacks = callbacks;
@@ -707,11 +921,19 @@ export class AcpAgentDriver implements AgentDriver {
         activeOutput = '';
         outputTruncated = false;
         let cancelFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+        let hardCancelKillTimer: ReturnType<typeof setTimeout> | null = null;
+        let promptRpcId: number | undefined;
         let promptSettled = false;
         let countedAbortedPrompt = false;
         let turnSettled = false;
         let resolveCancelFallback!: (res: DriverTurnResult) => void;
         const cancelFallbackPromise = new Promise<DriverTurnResult>((r) => { resolveCancelFallback = r; });
+        const clearHardCancelKillTimer = (): void => {
+          if (hardCancelKillTimer) {
+            clearTimeout(hardCancelKillTimer);
+            hardCancelKillTimer = null;
+          }
+        };
         const onAbort = (): void => {
           permissionWire.cancelAllPending('ACP turn aborted');
           writeMsg({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: acpSessionId } });
@@ -720,6 +942,29 @@ export class AcpAgentDriver implements AgentDriver {
               if (!promptSettled && !countedAbortedPrompt) {
                 countedAbortedPrompt = true;
                 pendingAbortedPrompts += 1;
+                // Bound hung-cancel teardown: if the child still ignores `session/cancel`,
+                // evict the leaked RPC entry and terminate the wedged child so the session never wedges forever.
+                hardCancelKillTimer = setTimeout(() => {
+                  hardCancelKillTimer = null;
+                  if (promptSettled) return;
+                  if (promptRpcId !== undefined) {
+                    const leaked = pending.get(promptRpcId);
+                    if (leaked) {
+                      pending.delete(promptRpcId);
+                      if (leaked.timer) clearTimeout(leaked.timer);
+                      leaked.onSettle?.();
+                      leaked.reject(new AcpHostError('prompt', `ACP driver "${this.id}" hung after session/cancel`));
+                    }
+                  }
+                  disconnected = true;
+                  streamAbort.abort();
+                  permissionWire.dispose('ACP process hung after session/cancel');
+                  notifyAbortedPromptDrainWaiters();
+                  if (!closed && !stopping) {
+                    void stopChildGracefully(proc, { graceMs: ACP_CHILD_GRACE_MS, forcedExitMs: ACP_CHILD_FORCED_EXIT_MS }).catch(() => {});
+                  }
+                }, 5_000);
+                (hardCancelKillTimer as unknown as { unref?: () => void }).unref?.();
               }
               turnSettled = true;
               resolveCancelFallback({ content: activeOutput, cancelled: true });
@@ -740,27 +985,44 @@ export class AcpAgentDriver implements AgentDriver {
             undefined,
             () => {
               promptSettled = true;
+              clearHardCancelKillTimer();
               if (countedAbortedPrompt) {
                 countedAbortedPrompt = false;
                 pendingAbortedPrompts = Math.max(0, pendingAbortedPrompts - 1);
+                notifyAbortedPromptDrainWaiters();
               }
             },
-          ).then((rawRes) => {
-            const res = asRecord(rawRes);
-            const stopReason = String(res?.['stopReason'] ?? 'end_turn');
-            const usage = mapAcpUsage(res?.['usage']);
-            if (usage && !turnSettled && !signal.aborted) callbacks.onUsage?.(usage);
-            turnSettled = true;
-            return {
-              content: activeOutput,
-              cancelled: signal.aborted || stopReason === 'cancelled',
-              ...(usage ? { usage } : {}),
-            } as DriverTurnResult;
-          });
+            false,
+            (rpcId) => {
+              promptRpcId = rpcId;
+            },
+          ).then(
+            (rawRes) => {
+              const res = asRecord(rawRes);
+              const stopReason = String(res?.['stopReason'] ?? 'end_turn');
+              const usage = mapAcpUsage(res?.['usage']);
+              if (usage && !turnSettled && !signal.aborted) callbacks.onUsage?.(usage);
+              turnSettled = true;
+              return {
+                content: activeOutput,
+                cancelled: signal.aborted || stopReason === 'cancelled',
+                ...(usage ? { usage } : {}),
+              } as DriverTurnResult;
+            },
+            (err) => {
+              if (signal.aborted && !disconnected && !closed && !stopping) {
+                turnSettled = true;
+                return { content: activeOutput, cancelled: true } as DriverTurnResult;
+              }
+              throw err;
+            },
+          );
           // Prevent unhandled rejection if `cancelFallbackPromise` wins the race and child disconnects later
           promptPromise.catch(() => {});
           const result = await Promise.race([promptPromise, cancelFallbackPromise]);
-          turnsCompleted += 1;
+          if (!result.cancelled) {
+            turnsCompleted += 1;
+          }
           return result;
         } finally {
           if (cancelFallbackTimer) {
@@ -768,6 +1030,7 @@ export class AcpAgentDriver implements AgentDriver {
             cancelFallbackTimer = null;
           }
           signal.removeEventListener('abort', onAbort);
+          permissionWire.cancelAllPending('ACP turn ended');
           activeCallbacks = null;
           activeTurnSignal = null;
           turnInFlight = false;
@@ -820,8 +1083,11 @@ export class AcpAgentDriver implements AgentDriver {
             forcedExitMs: ACP_CHILD_FORCED_EXIT_MS,
           });
           closed = true;
+          streamAbort.abort();
+          notifyAbortedPromptDrainWaiters();
           for (const p of pending.values()) {
             if (p.timer) clearTimeout(p.timer);
+            p.onSettle?.();
             p.reject(new AcpHostError('session', `ACP session "${sessionOpts.sessionId}" stopped`));
           }
           pending.clear();

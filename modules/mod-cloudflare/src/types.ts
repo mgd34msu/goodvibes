@@ -332,18 +332,22 @@ export interface CloudflareProvisionedResources {
     readonly workersDevRoute?: boolean | undefined;
     readonly cron?: string | undefined;
     readonly daemonCredential?: 'script-secret' | 'secrets-store' | 'removed' | undefined;
+    readonly adopted?: boolean | undefined;
   } | undefined;
   readonly queues?: {
     readonly queueName: string;
     readonly queueId: string;
+    readonly queueAdopted?: boolean | undefined;
     readonly deadLetterQueueName: string;
     readonly deadLetterQueueId: string;
+    readonly deadLetterQueueAdopted?: boolean | undefined;
   } | undefined;
   readonly tunnel?: {
     readonly id: string;
     readonly name: string;
     readonly hostname?: string | undefined;
     readonly serviceUrl?: string | undefined;
+    readonly adopted?: boolean | undefined;
   } | undefined;
   readonly access?: {
     readonly appId: string;
@@ -352,16 +356,21 @@ export interface CloudflareProvisionedResources {
     readonly teamDomain?: string | undefined;
     readonly serviceTokenId?: string | undefined;
     readonly policyIds?: readonly string[] | undefined;
+    readonly retiredAppIds?: readonly string[] | undefined;
+    readonly appAdopted?: boolean | undefined;
+    readonly serviceTokenAdopted?: boolean | undefined;
   } | undefined;
   readonly dns?: readonly {
     readonly id?: string | undefined;
     readonly zoneId: string;
     readonly name: string;
     readonly target: string;
+    readonly adopted?: boolean | undefined;
   }[] | undefined;
   readonly kv?: {
     readonly namespaceId: string;
     readonly title: string;
+    readonly adopted?: boolean | undefined;
   } | undefined;
   readonly durableObjects?: {
     readonly namespaceId?: string | undefined;
@@ -369,10 +378,12 @@ export interface CloudflareProvisionedResources {
   } | undefined;
   readonly r2?: {
     readonly bucketName: string;
+    readonly adopted?: boolean | undefined;
   } | undefined;
   readonly secretsStore?: {
     readonly storeId: string;
     readonly storeName: string;
+    readonly adopted?: boolean | undefined;
     readonly secrets: readonly { readonly name: string; readonly id: string }[];
   } | undefined;
 }

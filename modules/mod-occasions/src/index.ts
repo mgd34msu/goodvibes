@@ -56,6 +56,44 @@ function occasionUtcForYear(year: number, month: number, day: number): number {
   return Date.UTC(year, month - 1, effectiveDay);
 }
 
+function isValidIanaTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveCalendarDateInTimeZone(
+  date: Date,
+  rawTimeZone?: string,
+): { readonly year: number; readonly month: number; readonly day: number } {
+  const tz = rawTimeZone?.trim();
+  if (!tz || tz.toUpperCase() === 'UTC' || !isValidIanaTimeZone(tz)) {
+    return {
+      year: date.getUTCFullYear(),
+      month: date.getUTCMonth() + 1,
+      day: date.getUTCDate(),
+    };
+  }
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  let year = date.getUTCFullYear();
+  let month = date.getUTCMonth() + 1;
+  let day = date.getUTCDate();
+  for (const p of parts) {
+    if (p.type === 'year') year = Number(p.value);
+    else if (p.type === 'month') month = Number(p.value);
+    else if (p.type === 'day') day = Number(p.value);
+  }
+  return { year, month, day };
+}
+
 function inferSubjectAttribution(title: string, ownerNames: readonly string[]): OccasionSubjectAttribution {
   const lower = title.toLowerCase();
   if (/\bmy\s+(birthday|anniversary)\b/.test(lower)) return 'owner';
@@ -92,13 +130,82 @@ export function resolveOccasionCadenceStage(actionKind: OccasionActionKind, days
   return daysUntil <= 3 ? 'heads_up' : 'none';
 }
 
+const MAX_TIMER_INTERVAL_MS = 2_147_483_647;
+const DEFAULT_TICKER_INTERVAL_MS = 3_600_000;
+const DEFAULT_CLASSIFY_TIMEOUT_MS = 15_000;
+
+function normalizeSessionId(sessionId?: string): string | undefined {
+  if (sessionId === undefined) return undefined;
+  const trimmed = sessionId.trim();
+  if (!trimmed) {
+    throw new Error('sessionId cannot be empty or whitespace-only.');
+  }
+  return trimmed;
+}
+
+const STRICT_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?)?$/;
+const DEFAULT_ON_DUE_TIMEOUT_MS = 30_000;
+const MAX_ON_DUE_TIMEOUT_MS = 300_000;
+
+function parseStrictIsoTimestamp(raw: string, label: string): { readonly ms: number; readonly iso: string } {
+  const trimmed = raw.trim();
+  const m = STRICT_ISO_RE.exec(trimmed);
+  if (!m) {
+    throw new Error(`Invalid ${label} timestamp: "${raw}"`);
+  }
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const maxDay = month === 2 ? (isLeapYear(year) ? 29 : 28) : MAX_DAYS_PER_MONTH[month];
+  if (!maxDay || day < 1 || day > maxDay) {
+    throw new Error(`Invalid ${label} calendar date: "${raw}"`);
+  }
+  if (m[4] !== undefined) {
+    const hour = Number(m[4]);
+    const minute = Number(m[5]);
+    const second = m[6] !== undefined ? Number(m[6]) : 0;
+    if (hour > 23 || minute > 59 || second > 59) {
+      throw new Error(`Invalid ${label} time: "${raw}"`);
+    }
+    if (m[9] !== undefined) {
+      const tzHour = Number(m[10]);
+      const tzMin = Number(m[11]);
+      if (tzHour > 23 || tzMin > 59) {
+        throw new Error(`Invalid ${label} timezone offset: "${raw}"`);
+      }
+    }
+  }
+  const normalized = trimmed.includes(' ') ? trimmed.replace(' ', 'T') : trimmed;
+  const ms = Date.parse(normalized);
+  if (Number.isNaN(ms)) {
+    throw new Error(`Invalid ${label} timestamp: "${raw}"`);
+  }
+  return { ms, iso: new Date(ms).toISOString() };
+}
+
+function isValidStrictIso(raw: string): boolean {
+  try {
+    parseStrictIsoTimestamp(raw, 'ISO date');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export class OccasionStore {
   private ticker: ReturnType<typeof setInterval> | null = null;
+  private tickerInFlight = false;
+  private tickerGen = 0;
+  private activeOnDueTimeout: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
+  private readonly disposeController = new AbortController();
 
   constructor(
     private readonly db: Database,
     private readonly options?: {
       readonly getOwnerNames?: (() => readonly string[]) | undefined;
+      readonly getTimeZone?: (() => string | undefined) | undefined;
+      readonly getOwnerTimezone?: (() => string | undefined) | undefined;
       readonly exposure?: ExposureTracker | undefined;
       readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
       readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
@@ -132,6 +239,13 @@ export class OccasionStore {
         note TEXT,
         PRIMARY KEY (occasion_id, year)
       );
+      CREATE TABLE IF NOT EXISTS mod_occasion_dispatches (
+        occasion_id TEXT NOT NULL,
+        year INTEGER NOT NULL,
+        stage TEXT NOT NULL,
+        dispatched_at INTEGER NOT NULL,
+        PRIMARY KEY (occasion_id, year, stage)
+      );
       CREATE TABLE IF NOT EXISTS mod_occasion_gifts (
         id TEXT PRIMARY KEY,
         occasion_id TEXT NOT NULL,
@@ -156,20 +270,43 @@ export class OccasionStore {
   }
 
   private isExposedSession(sessionId: string): boolean {
+    const normalized = sessionId.trim();
+    if (!normalized) return false;
     return Boolean(
-      this.options?.exposure?.isExposed(sessionId)
-      || this.options?.isSessionExposed?.(sessionId)
-      || this.options?.isNonOwnerSession?.(sessionId),
+      this.options?.exposure?.isExposed(normalized)
+      || this.options?.isSessionExposed?.(normalized)
+      || this.options?.isNonOwnerSession?.(normalized),
     );
   }
 
+  private assertNotDisposed(): void {
+    if (this.disposed) {
+      throw new Error('OccasionStore disposed');
+    }
+  }
+
   private assertNotExposed(sessionId?: string): void {
-    if (sessionId && this.isExposedSession(sessionId)) {
-      throw new Error(`Refused occasion write from externally exposed session "${sessionId}" (prompt-injection protection).`);
+    const normalized = normalizeSessionId(sessionId);
+    if (normalized && this.isExposedSession(normalized)) {
+      throw new Error(`Refused occasion write from externally exposed session "${normalized}" (prompt-injection protection).`);
     }
-    if (!sessionId && this.options?.exposure?.hasAnyExposed()) {
-      throw new Error('Refused occasion write without sessionId while an active session has untrusted exposure — specify a clean sessionId or clear exposure first.');
+    if (!normalized) {
+      if (this.options?.isNonOwnerSession?.('')) {
+        throw new Error('Refused occasion write without sessionId: non-owner / fail-closed session policy active.');
+      }
+      if (this.options?.isSessionExposed?.('')) {
+        throw new Error('Refused occasion write without sessionId: exposed session policy active.');
+      }
+      if (this.options?.exposure?.hasAnyExposed()) {
+        throw new Error('Refused occasion write without sessionId while an active session has untrusted exposure — specify a clean sessionId or clear exposure first.');
+      }
     }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.stopTicker();
+    this.disposeController.abort(new Error('OccasionStore disposed'));
   }
 
   private extraSecrets(): readonly string[] | undefined {
@@ -188,6 +325,7 @@ export class OccasionStore {
     readonly recipientName?: string | undefined;
     readonly sessionId?: string | undefined;
   }): OccasionRecord {
+    this.assertNotDisposed();
     this.assertNotExposed(input.sessionId);
     if (!Number.isInteger(input.month) || !Number.isInteger(input.day)) {
       throw new Error(`Invalid month/day: ${input.month}/${input.day}`);
@@ -271,6 +409,7 @@ export class OccasionStore {
       readonly sessionId?: string | undefined;
     },
   ): OccasionRecord {
+    this.assertNotDisposed();
     this.assertNotExposed(patch.sessionId);
     const existing = this.get(id);
     if (!existing) throw new Error(`Unknown occasion: ${id}`);
@@ -292,19 +431,31 @@ export class OccasionStore {
     const actionKind = patch.actionKind ?? existing.actionKind;
     const subjectAttribution = patch.subjectAttribution ?? existing.subjectAttribution;
     const recipientName = patch.recipientName !== undefined ? (redactLocalText(patch.recipientName.trim(), extra) || undefined) : existing.recipientName;
-    this.db.query(
-      `UPDATE mod_occasions
-       SET title = ?, kind = ?, month = ?, day = ?, year = ?, notes = ?, action_kind = ?, subject_attribution = ?, recipient_name = ?
-       WHERE id = ?`,
-    ).run(title, kind, month, day, year ?? null, notes ?? null, actionKind, subjectAttribution, recipientName ?? null, id);
+    const cadenceChanged = month !== existing.month
+      || day !== existing.day
+      || actionKind !== existing.actionKind
+      || subjectAttribution !== existing.subjectAttribution
+      || kind !== existing.kind;
+    this.db.transaction(() => {
+      this.db.query(
+        `UPDATE mod_occasions
+         SET title = ?, kind = ?, month = ?, day = ?, year = ?, notes = ?, action_kind = ?, subject_attribution = ?, recipient_name = ?
+         WHERE id = ?`,
+      ).run(title, kind, month, day, year ?? null, notes ?? null, actionKind, subjectAttribution, recipientName ?? null, id);
+      if (cadenceChanged) {
+        this.db.query('DELETE FROM mod_occasion_dispatches WHERE occasion_id = ?').run(id);
+      }
+    })();
     return this.get(id)!;
   }
 
   /** Classify with System One batteries when `subjectAttribution` or `actionKind` is omitted, then save. */
   async saveClassified(input: Parameters<OccasionStore['save']>[0]): Promise<OccasionRecord> {
+    this.assertNotDisposed();
     this.assertNotExposed(input.sessionId);
     if ((input.subjectAttribution === undefined || input.actionKind === undefined) && this.options?.judgmentPort?.()) {
       const classified = await this.classifyOccasion(input.title, input.notes ?? '', input.kind);
+      this.assertNotDisposed();
       return this.save({
         ...input,
         subjectAttribution: input.subjectAttribution ?? classified.subjectAttribution,
@@ -335,12 +486,18 @@ export class OccasionStore {
     }));
   }
 
-  upcoming(withinDays = 30, fromDate = new Date()): Array<OccasionRecord & { readonly daysUntil: number; readonly targetYear: number }> {
+  upcoming(
+    withinDays = 30,
+    fromDate = new Date(),
+    timezone?: string,
+  ): Array<OccasionRecord & { readonly daysUntil: number; readonly targetYear: number }> {
     if (Number.isNaN(fromDate.getTime())) throw new Error('Invalid date');
     if (!Number.isFinite(withinDays) || withinDays < 0) throw new Error('withinDays must be a non-negative finite number');
     const cappedDays = Math.min(366, Math.floor(withinDays));
-    const baseUtc = Date.UTC(fromDate.getUTCFullYear(), fromDate.getUTCMonth(), fromDate.getUTCDate());
-    const year = fromDate.getUTCFullYear();
+    const effectiveTz = timezone ?? this.options?.getTimeZone?.() ?? this.options?.getOwnerTimezone?.();
+    const today = resolveCalendarDateInTimeZone(fromDate, effectiveTz);
+    const baseUtc = Date.UTC(today.year, today.month - 1, today.day);
+    const year = today.year;
     return this.list()
       .map((o) => {
         let targetYear = year;
@@ -357,6 +514,7 @@ export class OccasionStore {
   }
 
   acknowledge(occasionId: string, year: number, note?: string, sessionId?: string): { readonly ok: boolean } {
+    this.assertNotDisposed();
     this.assertNotExposed(sessionId);
     if (!this.get(occasionId)) {
       throw new Error(`Unknown occasion: ${occasionId}`);
@@ -375,15 +533,42 @@ export class OccasionStore {
     );
   }
 
+  isStageDispatched(occasionId: string, year: number, stage: OccasionCadenceStage): boolean {
+    return Boolean(
+      this.db.query<{ occasion_id: string }, [string, number, string]>(
+        'SELECT occasion_id FROM mod_occasion_dispatches WHERE occasion_id = ? AND year = ? AND stage = ?',
+      ).get(occasionId, year, stage),
+    );
+  }
+
+  markStagesDispatched(
+    items: ReadonlyArray<{ readonly id: string; readonly targetYear: number; readonly cadenceStage: OccasionCadenceStage }>,
+    at = Date.now(),
+  ): void {
+    if (this.disposed || items.length === 0) return;
+    this.db.transaction(() => {
+      const stmt = this.db.query(
+        'INSERT OR REPLACE INTO mod_occasion_dispatches (occasion_id, year, stage, dispatched_at) VALUES (?, ?, ?, ?)',
+      );
+      for (const item of items) {
+        stmt.run(item.id, item.targetYear, item.cadenceStage, at);
+      }
+    })();
+  }
+
   /**
    * Sweep actionable upcoming occasions, suppressing:
    * - Owner's own milestones (`subjectAttribution === 'owner'` or matching `ownerNames`)
    * - Informational `actionKind === 'neither'` dates
    * - Already acknowledged occurrences for `targetYear`
    */
-  sweepDue(withinDays = 14, fromDate = new Date()): Array<OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: OccasionCadenceStage }> {
+  sweepDue(
+    withinDays = 14,
+    fromDate = new Date(),
+    timezone?: string,
+  ): Array<OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: OccasionCadenceStage }> {
     const ownerNames = this.options?.getOwnerNames?.() ?? [];
-    return this.upcoming(withinDays, fromDate)
+    return this.upcoming(withinDays, fromDate, timezone)
       .filter((occ) => {
         if (occ.actionKind === 'neither') return false;
         if (occ.subjectAttribution === 'owner') return false;
@@ -398,23 +583,112 @@ export class OccasionStore {
       .filter((occ) => occ.cadenceStage !== 'none');
   }
 
+  private markStagesDispatchedIfUnchanged(
+    items: ReadonlyArray<OccasionRecord & { readonly targetYear: number; readonly cadenceStage: OccasionCadenceStage }>,
+    at = Date.now(),
+  ): void {
+    if (this.disposed || items.length === 0) return;
+    this.db.transaction(() => {
+      const selectStmt = this.db.query<
+        { kind: string; month: number; day: number; action_kind: string | null; subject_attribution: string | null },
+        [string]
+      >('SELECT kind, month, day, action_kind, subject_attribution FROM mod_occasions WHERE id = ?');
+      const insertStmt = this.db.query(
+        'INSERT OR REPLACE INTO mod_occasion_dispatches (occasion_id, year, stage, dispatched_at) VALUES (?, ?, ?, ?)',
+      );
+      for (const item of items) {
+        const current = selectStmt.get(item.id);
+        if (!current) continue;
+        const currentActionKind = (current.action_kind as OccasionActionKind | null) ?? 'remember-only';
+        const currentSubject = (current.subject_attribution as OccasionSubjectAttribution | null) ?? 'unattributed';
+        if (
+          current.kind !== item.kind
+          || current.month !== item.month
+          || current.day !== item.day
+          || currentActionKind !== item.actionKind
+          || currentSubject !== item.subjectAttribution
+        ) {
+          continue;
+        }
+        insertStmt.run(item.id, item.targetYear, item.cadenceStage, at);
+      }
+    })();
+  }
+
   startTicker(
     intervalMs: number,
     onDue: (due: ReadonlyArray<OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: OccasionCadenceStage }>) => Promise<void> | void,
     withinDays = 14,
+    onDueTimeoutMs = DEFAULT_ON_DUE_TIMEOUT_MS,
   ): void {
+    if (!Number.isFinite(withinDays) || withinDays < 0) {
+      throw new Error('withinDays must be a non-negative finite number');
+    }
+    const safeWithinDays = Math.min(366, Math.floor(withinDays));
+    const safeOnDueTimeoutMs = Number.isFinite(onDueTimeoutMs)
+      ? Math.max(1_000, Math.min(MAX_ON_DUE_TIMEOUT_MS, Math.floor(onDueTimeoutMs)))
+      : DEFAULT_ON_DUE_TIMEOUT_MS;
     this.stopTicker();
-    const clamped = Math.max(60_000, intervalMs);
+    if (this.disposed) return;
+    const gen = this.tickerGen;
+    const normalized = Number.isFinite(intervalMs)
+      ? Math.floor(intervalMs)
+      : (intervalMs === Number.POSITIVE_INFINITY ? MAX_TIMER_INTERVAL_MS : DEFAULT_TICKER_INTERVAL_MS);
+    const clamped = Math.max(60_000, Math.min(MAX_TIMER_INTERVAL_MS, normalized));
     this.ticker = setInterval(() => {
-      const due = this.sweepDue(withinDays);
-      if (due.length > 0) {
-        void Promise.resolve(onDue(due)).catch(() => {});
+      if (this.disposed || this.tickerInFlight || gen !== this.tickerGen) return;
+      try {
+        const due = this.sweepDue(safeWithinDays).filter(
+          (occ) => !this.isStageDispatched(occ.id, occ.targetYear, occ.cadenceStage),
+        );
+        if (due.length > 0 && !this.disposed) {
+          this.tickerInFlight = true;
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          const timeoutPromise = new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => {
+              reject(new Error(`Occasions onDue callback timed out after ${safeOnDueTimeoutMs}ms`));
+            }, safeOnDueTimeoutMs);
+            (timer as unknown as { unref?: () => void }).unref?.();
+            this.activeOnDueTimeout = timer;
+          });
+          void Promise.race([
+            Promise.resolve().then(() => onDue(due)),
+            timeoutPromise,
+          ])
+            .then(() => {
+              if (!this.disposed && gen === this.tickerGen) {
+                this.markStagesDispatchedIfUnchanged(due);
+              }
+            })
+            .catch(() => {
+              // Do not mark dispatched on handler error or timeout so the stage retries on a subsequent tick
+            })
+            .finally(() => {
+              if (timer) {
+                clearTimeout(timer);
+                if (this.activeOnDueTimeout === timer) {
+                  this.activeOnDueTimeout = null;
+                }
+              }
+              if (gen === this.tickerGen) {
+                this.tickerInFlight = false;
+              }
+            });
+        }
+      } catch {
+        // Isolate transient SQLite or close errors inside background ticker
       }
     }, clamped);
     (this.ticker as unknown as { unref?: () => void }).unref?.();
   }
 
   stopTicker(): void {
+    this.tickerGen += 1;
+    this.tickerInFlight = false;
+    if (this.activeOnDueTimeout) {
+      clearTimeout(this.activeOnDueTimeout);
+      this.activeOnDueTimeout = null;
+    }
     if (this.ticker) {
       clearInterval(this.ticker);
       this.ticker = null;
@@ -429,6 +703,7 @@ export class OccasionStore {
     readonly notes?: string | undefined;
     readonly sessionId?: string | undefined;
   }): OccasionGiftRecord {
+    this.assertNotDisposed();
     this.assertNotExposed(input.sessionId);
     if (!this.get(input.occasionId)) {
       throw new Error(`Unknown occasion: ${input.occasionId}`);
@@ -436,6 +711,7 @@ export class OccasionStore {
     const extra = this.extraSecrets();
     const id = `gift_${randomUUID().slice(0, 10)}`;
     const item = redactLocalText(input.item.trim(), extra);
+    if (!item) throw new Error('Gift item cannot be empty');
     const notes = input.notes ? redactLocalText(input.notes, extra) : undefined;
     const createdAt = Date.now();
     this.db.query(
@@ -475,19 +751,16 @@ export class OccasionStore {
     readonly notes?: string | undefined;
     readonly sessionId?: string | undefined;
   }): AmbientPlanRecord {
+    this.assertNotDisposed();
     this.assertNotExposed(input.sessionId);
-    const startMs = Date.parse(input.startIso.trim());
-    if (Number.isNaN(startMs)) {
-      throw new Error(`Invalid plan startIso timestamp: "${input.startIso}"`);
-    }
+    const { ms: startMs, iso: canonicalStartIso } = parseStrictIsoTimestamp(input.startIso, 'plan startIso');
+    let canonicalEndIso: string | undefined;
     if (input.endIso !== undefined) {
-      const endMs = Date.parse(input.endIso.trim());
-      if (Number.isNaN(endMs)) {
-        throw new Error(`Invalid plan endIso timestamp: "${input.endIso}"`);
-      }
+      const { ms: endMs, iso: endIso } = parseStrictIsoTimestamp(input.endIso, 'plan endIso');
       if (endMs < startMs) {
         throw new Error('Plan endIso cannot precede startIso');
       }
+      canonicalEndIso = endIso;
     }
     const extra = this.extraSecrets();
     const id = `plan_${randomUUID().slice(0, 10)}`;
@@ -498,12 +771,12 @@ export class OccasionStore {
     const createdAt = Date.now();
     this.db.query(
       'INSERT INTO mod_occasion_plans (id, title, start_iso, end_iso, destination, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run(id, title, input.startIso.trim(), input.endIso?.trim() ?? null, destination ?? null, notes ?? null, createdAt);
+    ).run(id, title, canonicalStartIso, canonicalEndIso ?? null, destination ?? null, notes ?? null, createdAt);
     return {
       id,
       title,
-      startIso: input.startIso.trim(),
-      ...(input.endIso ? { endIso: input.endIso.trim() } : {}),
+      startIso: canonicalStartIso,
+      ...(canonicalEndIso !== undefined ? { endIso: canonicalEndIso } : {}),
       ...(destination ? { destination } : {}),
       ...(notes ? { notes } : {}),
       createdAt,
@@ -511,6 +784,7 @@ export class OccasionStore {
   }
 
   deletePlan(id: string, sessionId?: string): boolean {
+    this.assertNotDisposed();
     this.assertNotExposed(sessionId);
     return this.db.query('DELETE FROM mod_occasion_plans WHERE id = ?').run(id).changes > 0;
   }
@@ -530,10 +804,16 @@ export class OccasionStore {
     }));
   }
 
-  async classifyOccasion(title: string, notes = '', kind?: OccasionRecord['kind']): Promise<{
+  async classifyOccasion(
+    title: string,
+    notes = '',
+    kind?: OccasionRecord['kind'],
+    opts?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined },
+  ): Promise<{
     readonly subjectAttribution: OccasionSubjectAttribution;
     readonly actionKind: OccasionActionKind;
   }> {
+    this.assertNotDisposed();
     const ownerNames = this.options?.getOwnerNames?.() ?? [];
     let subjectAttribution = inferSubjectAttribution(title, ownerNames);
     let actionKind: OccasionActionKind = defaultActionKindForKind(kind);
@@ -543,34 +823,52 @@ export class OccasionStore {
       const safeTitle = redactLocalText(title, extra);
       const safeNotes = redactLocalText(notes, extra);
       const safeOwnerNames = ownerNames.map((n) => redactLocalText(n, extra));
-      try {
-        const s = await occasionSubjectBattery.run(
-          port,
-          { ownerNames: safeOwnerNames, title: safeTitle, notes: safeNotes },
-          { site: 'mod-occasions.subject' },
-        );
-        if (s.readings.subject.outcome === 'act') subjectAttribution = s.readings.subject.choice;
-      } catch { /* fallback to deterministic */ }
-      try {
-        const i = await occasionInterestBattery.run(
-          port,
-          { title: safeTitle, notes: safeNotes },
-          { site: 'mod-occasions.interest' },
-        );
-        if (i.readings.action_kind.outcome === 'act') actionKind = i.readings.action_kind.choice;
-      } catch { /* fallback to deterministic */ }
+      const rawTimeout = opts?.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs)
+        ? Math.floor(opts.timeoutMs)
+        : DEFAULT_CLASSIFY_TIMEOUT_MS;
+      const timeoutMs = Math.max(100, Math.min(60_000, rawTimeout));
+      const signals: AbortSignal[] = [this.disposeController.signal, AbortSignal.timeout(timeoutMs)];
+      if (opts?.signal) signals.push(opts.signal);
+      const combinedSignal = AbortSignal.any(signals);
+      if (!combinedSignal.aborted) {
+        try {
+          const s = await occasionSubjectBattery.run(
+            port,
+            { ownerNames: safeOwnerNames, title: safeTitle, notes: safeNotes },
+            { site: 'mod-occasions.subject', signal: combinedSignal },
+          );
+          if (s.readings.subject.outcome === 'act') subjectAttribution = s.readings.subject.choice;
+        } catch { /* fallback to deterministic */ }
+      }
+      this.assertNotDisposed();
+      if (!combinedSignal.aborted) {
+        try {
+          const i = await occasionInterestBattery.run(
+            port,
+            { title: safeTitle, notes: safeNotes },
+            { site: 'mod-occasions.interest', signal: combinedSignal },
+          );
+          if (i.readings.action_kind.outcome === 'act') actionKind = i.readings.action_kind.choice;
+        } catch { /* fallback to deterministic */ }
+      }
+      this.assertNotDisposed();
     }
     return { subjectAttribution, actionKind };
   }
 
   delete(id: string, sessionId?: string): boolean {
+    this.assertNotDisposed();
     this.assertNotExposed(sessionId);
-    const deleted = this.db.query('DELETE FROM mod_occasions WHERE id = ?').run(id).changes > 0;
-    if (deleted) {
-      this.db.query('DELETE FROM mod_occasion_acks WHERE occasion_id = ?').run(id);
-      this.db.query('DELETE FROM mod_occasion_gifts WHERE occasion_id = ?').run(id);
-    }
-    return deleted;
+    const runTx = this.db.transaction((): boolean => {
+      const deleted = this.db.query('DELETE FROM mod_occasions WHERE id = ?').run(id).changes > 0;
+      if (deleted) {
+        this.db.query('DELETE FROM mod_occasion_acks WHERE occasion_id = ?').run(id);
+        this.db.query('DELETE FROM mod_occasion_dispatches WHERE occasion_id = ?').run(id);
+        this.db.query('DELETE FROM mod_occasion_gifts WHERE occasion_id = ?').run(id);
+      }
+      return deleted;
+    });
+    return runTx.immediate();
   }
 }
 
@@ -578,6 +876,8 @@ export function createOccasionsModule(
   db: Database,
   options?: {
     readonly getOwnerNames?: (() => readonly string[]) | undefined;
+    readonly getTimeZone?: (() => string | undefined) | undefined;
+    readonly getOwnerTimezone?: (() => string | undefined) | undefined;
     readonly exposure?: ExposureTracker | undefined;
     readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
@@ -589,10 +889,8 @@ export function createOccasionsModule(
   },
 ): GoodVibesModule {
   let store: OccasionStore | null = null;
-  const getStore = (): OccasionStore => {
-    if (!store) store = new OccasionStore(db, options);
-    return store;
-  };
+  let disposed = false;
+  let generation = 0;
   return defineModule({
     manifest: {
       id: 'mod-occasions',
@@ -607,16 +905,34 @@ export function createOccasionsModule(
       ],
     },
     setup(ctx) {
-      const st = getStore();
-      if (typeof options?.tickerIntervalMs === 'number' && options.tickerIntervalMs > 0 && options.onDue) {
+      disposed = false;
+      generation += 1;
+      const gen = generation;
+      store?.dispose();
+      const st = new OccasionStore(db, options);
+      store = st;
+      const assertActive = (): OccasionStore => {
+        if (disposed || gen !== generation || store !== st) {
+          throw new Error('Occasions module disposed');
+        }
+        return st;
+      };
+      if (
+        typeof options?.tickerIntervalMs === 'number'
+        && Number.isFinite(options.tickerIntervalMs)
+        && options.tickerIntervalMs > 0
+        && options.onDue
+      ) {
         st.startTicker(options.tickerIntervalMs, options.onDue, options.tickerWithinDays ?? 14);
       }
-      const assertOwnerSession = (method: string, sessionId?: string): void => {
-        if (sessionId !== undefined && options?.isNonOwnerSession?.(sessionId)) {
+      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
+        const normalized = normalizeSessionId(sessionId);
+        if (options?.isNonOwnerSession?.(normalized ?? '')) {
           throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${sessionId}" cannot access private owner occasions.`,
+            `Refused ${method}: non-owner / peer-exposed session "${normalized ?? '(unattributed)'}" cannot access private owner occasions.`,
           );
         }
+        return normalized;
       };
       ctx.registerRpc({
         method: 'occasions.save',
@@ -632,11 +948,14 @@ export function createOccasionsModule(
           actionKind: z.enum(['gift-giving', 'remember-only', 'neither']).optional(),
           subjectAttribution: z.enum(['owner', 'other', 'unattributed']).optional(),
           recipientName: z.string().optional(),
-          sessionId: z.string().optional(),
+          sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('occasions.save', p.sessionId);
-          return getStore().saveClassified(p);
+          const active = assertActive();
+          const sessionId = assertOwnerSession('occasions.save', p.sessionId);
+          const saved = await active.saveClassified({ ...p, ...(sessionId !== undefined ? { sessionId } : {}) });
+          assertActive();
+          return saved;
         },
       });
       ctx.registerRpc({
@@ -654,12 +973,13 @@ export function createOccasionsModule(
           actionKind: z.enum(['gift-giving', 'remember-only', 'neither']).optional(),
           subjectAttribution: z.enum(['owner', 'other', 'unattributed']).optional(),
           recipientName: z.string().optional(),
-          sessionId: z.string().optional(),
+          sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('occasions.edit', p.sessionId);
+          const active = assertActive();
+          const sessionId = assertOwnerSession('occasions.edit', p.sessionId);
           const { id, ...patch } = p;
-          return getStore().edit(id, patch);
+          return active.edit(id, { ...patch, ...(sessionId !== undefined ? { sessionId } : {}) });
         },
       });
       ctx.registerRpc({
@@ -670,21 +990,25 @@ export function createOccasionsModule(
           title: z.string().min(1),
           notes: z.string().optional(),
           kind: z.enum(['birthday', 'anniversary', 'holiday', 'other']).optional(),
-          sessionId: z.string().optional(),
+          sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
+          const active = assertActive();
           assertOwnerSession('occasions.classify', p.sessionId);
-          return getStore().classifyOccasion(p.title, p.notes ?? '', p.kind);
+          const classified = await active.classifyOccasion(p.title, p.notes ?? '', p.kind);
+          assertActive();
+          return classified;
         },
       });
       ctx.registerRpc({
         method: 'occasions.list',
         riskClass: 'admin',
         description: 'List all occasions',
-        inputSchema: z.object({ sessionId: z.string().optional() }).optional(),
+        inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
         handler: async (p) => {
+          const active = assertActive();
           assertOwnerSession('occasions.list', p?.sessionId);
-          return { occasions: getStore().list() };
+          return { occasions: active.list() };
         },
       });
       ctx.registerRpc({
@@ -693,13 +1017,16 @@ export function createOccasionsModule(
         description: 'List upcoming occasions within N days',
         inputSchema: z.object({
           withinDays: z.number().int().min(0).max(366).optional(),
-          fromIso: z.string().refine((s) => !Number.isNaN(Date.parse(s)), 'Invalid ISO date').optional(),
-          sessionId: z.string().optional(),
+          fromIso: z.string().trim().refine(isValidStrictIso, 'Invalid ISO date').optional(),
+          timezone: z.string().trim().min(1).refine((tz) => isValidIanaTimeZone(tz), 'Invalid IANA timezone').optional(),
+          sessionId: z.string().trim().min(1).optional(),
         }).optional(),
         handler: async (p) => {
+          const active = assertActive();
           assertOwnerSession('occasions.upcoming', p?.sessionId);
+          const fromDate = p?.fromIso ? new Date(parseStrictIsoTimestamp(p.fromIso, 'fromIso').ms) : new Date();
           return {
-            upcoming: getStore().upcoming(p?.withinDays ?? 30, p?.fromIso ? new Date(p.fromIso) : new Date()),
+            upcoming: active.upcoming(p?.withinDays ?? 30, fromDate, p?.timezone),
           };
         },
       });
@@ -709,13 +1036,16 @@ export function createOccasionsModule(
         description: 'Return actionable upcoming occasions (excludes owner own milestones and already acknowledged years)',
         inputSchema: z.object({
           withinDays: z.number().int().min(0).max(366).optional(),
-          fromIso: z.string().refine((s) => !Number.isNaN(Date.parse(s)), 'Invalid ISO date').optional(),
-          sessionId: z.string().optional(),
+          fromIso: z.string().trim().refine(isValidStrictIso, 'Invalid ISO date').optional(),
+          timezone: z.string().trim().min(1).refine((tz) => isValidIanaTimeZone(tz), 'Invalid IANA timezone').optional(),
+          sessionId: z.string().trim().min(1).optional(),
         }).optional(),
         handler: async (p) => {
+          const active = assertActive();
           assertOwnerSession('occasions.sweepDue', p?.sessionId);
+          const fromDate = p?.fromIso ? new Date(parseStrictIsoTimestamp(p.fromIso, 'fromIso').ms) : new Date();
           return {
-            due: getStore().sweepDue(p?.withinDays ?? 14, p?.fromIso ? new Date(p.fromIso) : new Date()),
+            due: active.sweepDue(p?.withinDays ?? 14, fromDate, p?.timezone),
           };
         },
       });
@@ -723,10 +1053,11 @@ export function createOccasionsModule(
         method: 'occasions.ack',
         riskClass: 'admin',
         description: 'Acknowledge an occasion for a given calendar year',
-        inputSchema: z.object({ occasionId: z.string().min(1), year: z.number().int().min(2000).max(2200), note: z.string().optional(), sessionId: z.string().optional() }),
+        inputSchema: z.object({ occasionId: z.string().min(1), year: z.number().int().min(2000).max(2200), note: z.string().optional(), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
-          assertOwnerSession('occasions.ack', p.sessionId);
-          return getStore().acknowledge(p.occasionId, p.year, p.note, p.sessionId);
+          const active = assertActive();
+          const sessionId = assertOwnerSession('occasions.ack', p.sessionId);
+          return active.acknowledge(p.occasionId, p.year, p.note, sessionId);
         },
       });
       ctx.registerRpc({
@@ -736,24 +1067,26 @@ export function createOccasionsModule(
         inputSchema: z.object({
           occasionId: z.string().min(1),
           year: z.number().int().min(2000).max(2200),
-          item: z.string().min(1),
+          item: z.string().trim().min(1),
           priceUsd: z.number().nonnegative().optional(),
           notes: z.string().optional(),
-          sessionId: z.string().optional(),
+          sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('occasions.gifts.add', p.sessionId);
-          return getStore().recordGift(p);
+          const active = assertActive();
+          const sessionId = assertOwnerSession('occasions.gifts.add', p.sessionId);
+          return active.recordGift({ ...p, ...(sessionId !== undefined ? { sessionId } : {}) });
         },
       });
       ctx.registerRpc({
         method: 'occasions.gifts.list',
         riskClass: 'admin',
         description: 'List past gifts recorded for an occasion',
-        inputSchema: z.object({ occasionId: z.string().min(1), sessionId: z.string().optional() }),
+        inputSchema: z.object({ occasionId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
+          const active = assertActive();
           assertOwnerSession('occasions.gifts.list', p.sessionId);
-          return { gifts: getStore().listGifts(p.occasionId) };
+          return { gifts: active.listGifts(p.occasionId) };
         },
       });
       ctx.registerRpc({
@@ -761,46 +1094,50 @@ export function createOccasionsModule(
         riskClass: 'admin',
         description: 'Save an ambient travel or personal event plan',
         inputSchema: z.object({
-          title: z.string().min(1),
-          startIso: z.string().min(1),
-          endIso: z.string().optional(),
+          title: z.string().trim().min(1),
+          startIso: z.string().trim().min(1),
+          endIso: z.string().trim().min(1).optional(),
           destination: z.string().optional(),
           notes: z.string().optional(),
-          sessionId: z.string().optional(),
+          sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('occasions.plans.save', p.sessionId);
-          return getStore().savePlan(p);
+          const active = assertActive();
+          const sessionId = assertOwnerSession('occasions.plans.save', p.sessionId);
+          return active.savePlan({ ...p, ...(sessionId !== undefined ? { sessionId } : {}) });
         },
       });
       ctx.registerRpc({
         method: 'occasions.plans.list',
         riskClass: 'admin',
         description: 'List saved travel and personal plans',
-        inputSchema: z.object({ sessionId: z.string().optional() }).optional(),
+        inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
         handler: async (p) => {
+          const active = assertActive();
           assertOwnerSession('occasions.plans.list', p?.sessionId);
-          return { plans: getStore().listPlans() };
+          return { plans: active.listPlans() };
         },
       });
       ctx.registerRpc({
         method: 'occasions.plans.delete',
         riskClass: 'admin',
         description: 'Delete a saved travel or personal plan',
-        inputSchema: z.object({ id: z.string().min(1), sessionId: z.string().optional() }),
+        inputSchema: z.object({ id: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
-          assertOwnerSession('occasions.plans.delete', p.sessionId);
-          return { deleted: getStore().deletePlan(p.id, p.sessionId) };
+          const active = assertActive();
+          const sessionId = assertOwnerSession('occasions.plans.delete', p.sessionId);
+          return { deleted: active.deletePlan(p.id, sessionId) };
         },
       });
       ctx.registerRpc({
         method: 'occasions.delete',
         riskClass: 'admin',
         description: 'Delete an occasion',
-        inputSchema: z.object({ id: z.string().min(1), sessionId: z.string().optional() }),
+        inputSchema: z.object({ id: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
-          assertOwnerSession('occasions.delete', p.sessionId);
-          return { deleted: getStore().delete(p.id, p.sessionId) };
+          const active = assertActive();
+          const sessionId = assertOwnerSession('occasions.delete', p.sessionId);
+          return { deleted: active.delete(p.id, sessionId) };
         },
       });
       ctx.registerTool?.({
@@ -810,14 +1147,19 @@ export function createOccasionsModule(
         inputSchema: z.object({ withinDays: z.number().int().min(0).max(366).optional() }),
         activityLabel: () => 'Checking upcoming occasions',
         execute: async (input, toolCtx) => {
-          if (options?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) {
+          const active = assertActive();
+          const normalizedSessionId = normalizeSessionId(toolCtx?.sessionId);
+          if (
+            (normalizedSessionId !== undefined && options?.isNonOwnerSession?.(normalizedSessionId))
+            || (normalizedSessionId === undefined && options?.isNonOwnerSession?.(''))
+          ) {
             return {
               output: 'Refused occasions_upcoming: non-owner / peer-exposed session cannot read private owner data.',
               isError: true,
             };
           }
           const p = input as { withinDays?: number };
-          const due = getStore().sweepDue(p.withinDays ?? 14);
+          const due = active.sweepDue(p.withinDays ?? 14);
           return {
             output: due.map((d) => `- [${d.id}] ${d.title} (${d.month}/${d.day}, in ${d.daysUntil}d, stage: ${d.cadenceStage})`).join('\n') || '(no due occasions)',
             detail: `${due.length} due occasions`,
@@ -837,23 +1179,31 @@ export function createOccasionsModule(
         }),
         activityLabel: (i) => redactLocalText(`Saving occasion ${(i as { title?: string }).title ?? ''}`, options?.getExtraSecrets?.()),
         execute: async (input, toolCtx) => {
-          if (options?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) {
+          const active = assertActive();
+          const normalizedSessionId = normalizeSessionId(toolCtx?.sessionId);
+          if (
+            (normalizedSessionId !== undefined && options?.isNonOwnerSession?.(normalizedSessionId))
+            || (normalizedSessionId === undefined && options?.isNonOwnerSession?.(''))
+          ) {
             return {
               output: 'Refused occasions_save: non-owner / peer-exposed session cannot modify private owner occasions.',
               isError: true,
             };
           }
           const p = input as { title: string; kind?: OccasionRecord['kind']; month: number; day: number; notes?: string };
-          const saved = await getStore().saveClassified({
+          const saved = await active.saveClassified({
             ...p,
-            ...(toolCtx?.sessionId ? { sessionId: toolCtx.sessionId } : {}),
+            ...(normalizedSessionId !== undefined ? { sessionId: normalizedSessionId } : {}),
           });
+          assertActive();
           return { output: `Saved occasion ${saved.id}: ${saved.title} (${saved.month}/${saved.day})`, detail: saved.id };
         },
       });
     },
     dispose() {
-      store?.stopTicker();
+      disposed = true;
+      generation += 1;
+      store?.dispose();
       store = null;
     },
   });

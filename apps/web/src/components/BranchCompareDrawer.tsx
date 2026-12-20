@@ -5,6 +5,7 @@ import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
 import { parseUnifiedDiff } from '../lib/diff-parser.ts';
 import { computeLineDiff } from '../lib/line-diff.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 
 export const DEFAULT_VISIBLE_DIFF_ROWS = 800;
 
@@ -90,18 +91,63 @@ export function BranchCompareDrawer(props: {
   const [targetRef, setTargetRef] = useState('');
   const [gitDiffText, setGitDiffText] = useState('');
   const [loadingGit, setLoadingGit] = useState(false);
+  const [diffRefreshNonce, setDiffRefreshNonce] = useState(0);
 
   const gitBranchesGenRef = useRef(0);
+  const mountedRef = useRef(true);
+  const activeClientRef = useRef<GoodVibesClient | null>(client);
+  activeClientRef.current = client;
+  const prevClientRef = useRef<GoodVibesClient | null>(client);
+  const wasOpenRef = useRef(false);
+  const prevSessionIdRef = useRef<string | undefined>(activeSession?.id);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      gitBranchesGenRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (prevClientRef.current !== client) {
+      prevClientRef.current = client;
+      gitBranchesGenRef.current += 1;
+      setMode(initialMode);
+      setShowAllDiffRows(false);
+      setTargetSessionId('');
+      setTargetMessages([]);
+      setGitBranches([]);
+      setCurrentGitBranch('');
+      setBaseRef('');
+      setTargetRef('');
+      setGitDiffText('');
+      setLoadingGit(false);
+    }
+  }, [client, initialMode]);
 
   const otherSiblings = useMemo(
     () => branchSiblings.filter((b) => b.id !== activeSession?.id),
     [branchSiblings, activeSession?.id],
   );
 
+  // Reset mode & expanded diff ONLY when the drawer transitions closed -> open or when the active session changes
+  // (never on background `state.sessions` stream updates that create new `otherSiblings` array references).
+  useEffect(() => {
+    const opening = open && !wasOpenRef.current;
+    const sessionChanged = prevSessionIdRef.current !== activeSession?.id;
+    wasOpenRef.current = open;
+    prevSessionIdRef.current = activeSession?.id;
+    if (!open) return;
+    if (opening || sessionChanged) {
+      setMode(initialMode);
+      setShowAllDiffRows(false);
+    }
+  }, [open, initialMode, activeSession?.id]);
+
+  // Keep selected comparison target valid as sibling sessions arrive/change without touching `mode` or `showAllDiffRows`
   useEffect(() => {
     if (!open) return;
-    setMode(initialMode);
-    setShowAllDiffRows(false);
     if (otherSiblings.length > 0) {
       setTargetSessionId((prev) =>
         prev && otherSiblings.some((b) => b.id === prev) ? prev : otherSiblings[0]!.id,
@@ -109,7 +155,7 @@ export function BranchCompareDrawer(props: {
     } else {
       setTargetSessionId('');
     }
-  }, [open, initialMode, otherSiblings]);
+  }, [open, otherSiblings]);
 
   useEffect(() => {
     if (!open) return;
@@ -145,12 +191,13 @@ export function BranchCompareDrawer(props: {
   }, [open, mode, client, targetSessionId]);
 
   const loadGitBranches = useCallback(async (): Promise<void> => {
-    if (!client || !activeCwd) return;
+    const reqClient = client;
+    if (!reqClient || !activeCwd || activeClientRef.current !== reqClient) return;
     const gen = ++gitBranchesGenRef.current;
     setLoadingGit(true);
     try {
-      const res = await client.call<{ current: string; branches: string[] }>('git.branches', { cwd: activeCwd });
-      if (gitBranchesGenRef.current !== gen) return;
+      const res = await reqClient.call<{ current: string; branches: string[] }>('git.branches', { cwd: activeCwd });
+      if (!mountedRef.current || gitBranchesGenRef.current !== gen || activeClientRef.current !== reqClient) return;
       const list = res.branches ?? [];
       setGitBranches(list);
       const current = res.current || list[0] || 'HEAD';
@@ -158,12 +205,18 @@ export function BranchCompareDrawer(props: {
       const fallbackBase = list.find((b) => b !== current) ?? current;
       setBaseRef((prev) => (prev && list.includes(prev) ? prev : fallbackBase));
       setTargetRef((prev) => (prev && list.includes(prev) ? prev : current));
+      setDiffRefreshNonce((n) => n + 1);
     } catch (err) {
-      if (gitBranchesGenRef.current === gen) {
+      if (
+        mountedRef.current
+        && gitBranchesGenRef.current === gen
+        && activeClientRef.current === reqClient
+        && !isStepUpCancelledError(err)
+      ) {
         onNotify(errMsg(err), 'error');
       }
     } finally {
-      if (gitBranchesGenRef.current === gen) {
+      if (mountedRef.current && gitBranchesGenRef.current === gen && activeClientRef.current === reqClient) {
         setLoadingGit(false);
       }
     }
@@ -175,34 +228,41 @@ export function BranchCompareDrawer(props: {
     setGitDiffText('');
     if (open && mode === 'git') {
       void loadGitBranches();
+    } else {
+      setLoadingGit(false);
     }
     return () => {
       gitBranchesGenRef.current += 1;
+      setLoadingGit(false);
     };
   }, [open, mode, activeCwd, loadGitBranches]);
 
   useEffect(() => {
-    if (!open || mode !== 'git' || !client || !activeCwd || !baseRef || !targetRef) return undefined;
+    if (!open || mode !== 'git' || !client || !activeCwd || !baseRef || !targetRef) {
+      return undefined;
+    }
+    const reqClient = client;
     let cancelled = false;
     setLoadingGit(true);
-    void client
+    void reqClient
       .call<{ diff: string }>('git.diff', { cwd: activeCwd, baseRef, targetRef })
       .then((res) => {
-        if (!cancelled) setGitDiffText(res.diff ?? '');
+        if (!cancelled && activeClientRef.current === reqClient) setGitDiffText(res.diff ?? '');
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && activeClientRef.current === reqClient) {
           setGitDiffText('');
-          onNotify(errMsg(err), 'error');
+          if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
         }
       })
       .finally(() => {
-        if (!cancelled) setLoadingGit(false);
+        if (!cancelled && activeClientRef.current === reqClient) setLoadingGit(false);
       });
     return () => {
       cancelled = true;
+      setLoadingGit(false);
     };
-  }, [open, mode, client, activeCwd, baseRef, targetRef, onNotify]);
+  }, [open, mode, client, activeCwd, baseRef, targetRef, diffRefreshNonce, onNotify]);
 
   const chatDiff = useMemo(() => {
     if (otherSiblings.length === 0 || !targetSessionId) {

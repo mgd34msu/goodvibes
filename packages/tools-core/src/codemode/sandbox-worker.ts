@@ -31,6 +31,9 @@ export const CODEMODE_MAX_STORE_TOTAL_BYTES = 4 * 1024 * 1024;
 export const CODEMODE_MAX_STORE_WRITES = 1_000;
 export const CODEMODE_MAX_STORE_WRITTEN_BYTES = 8 * 1024 * 1024;
 export const CODEMODE_MAX_ERROR_CHARS = 16_384;
+export const CODEMODE_JOBS_PER_POLL = 50;
+export const CODEMODE_MAX_CONCURRENT_TOOL_CALLS = 16;
+export const CODEMODE_MAX_TOTAL_TOOL_CALLS = 256;
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const FORBIDDEN_DUMP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -39,6 +42,12 @@ export interface CodemodeToolDescriptor {
   readonly name: string;
   readonly description: string;
   readonly schema: Record<string, unknown>;
+  readonly exposure?: 'direct' | 'codemode' | undefined;
+}
+
+export interface CodemodeDeterministicOptions {
+  readonly seed: number;
+  readonly startTimeMs?: number | undefined;
 }
 
 export interface CodemodeImageOutput {
@@ -67,6 +76,7 @@ export interface CodemodeRunParams {
   readonly timeoutMs: number;
   readonly maxMemoryMb: number;
   readonly interruptBuf?: SharedArrayBuffer | undefined;
+  readonly deterministic?: CodemodeDeterministicOptions | undefined;
   readonly callTool: CodemodeToolCaller;
 }
 
@@ -74,18 +84,80 @@ const MAX_SAFE_DUMP_DEPTH = 32;
 const MAX_SAFE_DUMP_NODES = 4_096;
 const MAX_SAFE_DUMP_KEYS = 512;
 const MAX_SAFE_DUMP_PROMISE_DEPTH = 8;
+const MAX_SAFE_DUMP_STRING_CHARS = 2 * 1024 * 1024;
+const MAX_SAFE_DUMP_TOTAL_CHARS = 4 * 1024 * 1024;
+const MAX_SAFE_DUMP_KEY_CHARS = 4_096;
+
+function formatDumpedError(dumped: unknown): string {
+  if (dumped && typeof dumped === 'object' && typeof (dumped as Record<string, unknown>)['message'] === 'string') {
+    return (dumped as Record<string, unknown>)['message'] as string;
+  }
+  if (typeof dumped === 'string') return dumped;
+  if (dumped === undefined) return 'undefined';
+  try {
+    return JSON.stringify(dumped) ?? String(dumped);
+  } catch {
+    return String(dumped);
+  }
+}
+
+function readQuickJsStringBounded(
+  ctx: QuickJSContext,
+  handle: QuickJSHandle,
+  budget: { remaining: number; remainingChars: number },
+  maxStringChars: number,
+): string {
+  const lenHandle = ctx.getProp(handle, 'length');
+  let strLen = 0;
+  try {
+    if (ctx.typeof(lenHandle) === 'number') {
+      strLen = ctx.getNumber(lenHandle);
+    }
+  } finally {
+    lenHandle.dispose();
+  }
+  if (!Number.isFinite(strLen) || strLen < 0) {
+    return '[UnserializableString]';
+  }
+  if (strLen > maxStringChars) {
+    budget.remainingChars = Math.max(0, budget.remainingChars - 32);
+    return `[StringTooLarge:${strLen}]`;
+  }
+  if (strLen > budget.remainingChars) {
+    budget.remainingChars = 0;
+    return '[MaxBytes]';
+  }
+  budget.remainingChars -= strLen;
+  return ctx.getString(handle);
+}
 
 function sanitizeValue(
   val: unknown,
   depth = 0,
   seen = new WeakSet<object>(),
-  budget = { remaining: MAX_SAFE_DUMP_NODES },
+  budget = { remaining: MAX_SAFE_DUMP_NODES, remainingChars: MAX_SAFE_DUMP_TOTAL_CHARS },
 ): unknown {
   if (budget.remaining <= 0) return '[MaxNodes]';
   budget.remaining -= 1;
   if (val === null || val === undefined) return val;
-  if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') return val;
-  if (typeof val === 'bigint') return val.toString();
+  if (typeof val === 'string') {
+    if (val.length > budget.remainingChars) {
+      budget.remainingChars = 0;
+      return '[MaxBytes]';
+    }
+    budget.remainingChars -= val.length;
+    return val;
+  }
+  if (typeof val === 'number' || typeof val === 'boolean') return val;
+  if (typeof val === 'bigint') {
+    const s = val.toString();
+    if (s.length > budget.remainingChars) {
+      budget.remainingChars = 0;
+      return '[MaxBytes]';
+    }
+    budget.remainingChars -= s.length;
+    return s;
+  }
   if (typeof val !== 'object') return String(val);
   if (depth >= MAX_SAFE_DUMP_DEPTH) return '[MaxDepth]';
   if (seen.has(val)) return '[Circular]';
@@ -163,6 +235,8 @@ function isQuickJsArray(
 export interface SafeDumpQuickJSOptions {
   readonly intrinsicIsArray?: QuickJSHandle | undefined;
   readonly checkStopped?: (() => boolean) | undefined;
+  readonly maxStringChars?: number | undefined;
+  readonly maxTotalChars?: number | undefined;
 }
 
 function dumpHandleBounded(
@@ -170,7 +244,7 @@ function dumpHandleBounded(
   handle: QuickJSHandle,
   depth: number,
   ancestors: QuickJSHandle[],
-  budget: { remaining: number },
+  budget: { remaining: number; remainingChars: number },
   opts?: SafeDumpQuickJSOptions,
 ): unknown {
   if (opts?.checkStopped?.()) {
@@ -179,6 +253,7 @@ function dumpHandleBounded(
   if (!handle.alive) return undefined;
   if (budget.remaining <= 0) return '[MaxNodes]';
   budget.remaining -= 1;
+  const maxStringChars = opts?.maxStringChars ?? MAX_SAFE_DUMP_STRING_CHARS;
 
   // Unwrap settled/nested promises safely without tripping quickjs-emscripten-core double-dispose
   let current: QuickJSHandle = handle;
@@ -210,8 +285,17 @@ function dumpHandleBounded(
     if (kind === 'unknown' || kind === 'undefined') return undefined;
     if (kind === 'boolean') return ctx.sameValue(current, ctx.true);
     if (kind === 'number') return ctx.getNumber(current);
-    if (kind === 'string') return ctx.getString(current);
-    if (kind === 'bigint') return ctx.getBigInt(current).toString();
+    if (kind === 'string') return readQuickJsStringBounded(ctx, current, budget, maxStringChars);
+    if (kind === 'bigint') {
+      const s = ctx.getBigInt(current).toString();
+      if (s.length > maxStringChars) return `[StringTooLarge:${s.length}]`;
+      if (s.length > budget.remainingChars) {
+        budget.remainingChars = 0;
+        return '[MaxBytes]';
+      }
+      budget.remainingChars -= s.length;
+      return s;
+    }
     if (kind === 'function' || kind === 'symbol') return undefined;
     if (ctx.sameValue(current, ctx.null)) return null;
     if (depth >= MAX_MARSHAL_DEPTH_SAFE) return '[MaxDepth]';
@@ -260,9 +344,9 @@ function dumpHandleBounded(
             if (opts?.checkStopped?.()) {
               throw new Error('codemode execution interrupted');
             }
-            if (budget.remaining <= 0) break;
-            const keyStr = ctx.getString(keys[i]!);
-            if (FORBIDDEN_DUMP_KEYS.has(keyStr)) continue;
+            if (budget.remaining <= 0 || budget.remainingChars <= 0) break;
+            const keyStr = readQuickJsStringBounded(ctx, keys[i]!, budget, Math.min(maxStringChars, MAX_SAFE_DUMP_KEY_CHARS));
+            if (FORBIDDEN_DUMP_KEYS.has(keyStr) || keyStr.startsWith('[StringTooLarge:') || keyStr === '[MaxBytes]') continue;
             enumeratedCount += 1;
             const propVal = ctx.getProp(current, keyStr);
             try {
@@ -288,8 +372,8 @@ function dumpHandleBounded(
             const hasMsg = ctx.typeof(msgH) === 'string';
             const hasName = ctx.typeof(nameH) === 'string';
             if (hasMsg || hasName) {
-              if (hasName) out['name'] = ctx.getString(nameH);
-              if (hasMsg) out['message'] = ctx.getString(msgH);
+              if (hasName) out['name'] = readQuickJsStringBounded(ctx, nameH, budget, Math.min(maxStringChars, 256));
+              if (hasMsg) out['message'] = readQuickJsStringBounded(ctx, msgH, budget, Math.min(maxStringChars, CODEMODE_MAX_ERROR_CHARS));
             }
           } finally {
             nameH.dispose();
@@ -319,7 +403,17 @@ export function safeDumpQuickJS(
     return '[Interrupted]';
   }
   try {
-    return dumpHandleBounded(ctx, handle, 0, [], { remaining: MAX_SAFE_DUMP_NODES }, opts);
+    return dumpHandleBounded(
+      ctx,
+      handle,
+      0,
+      [],
+      {
+        remaining: MAX_SAFE_DUMP_NODES,
+        remainingChars: opts?.maxTotalChars ?? MAX_SAFE_DUMP_TOTAL_CHARS,
+      },
+      opts,
+    );
   } catch (err) {
     return `[Unserializable: ${err instanceof Error ? err.message : String(err)}]`;
   }
@@ -350,7 +444,7 @@ export function toQuickJSValue(ctx: QuickJSContext, val: unknown, depth = 0, see
         for (let i = 0; i < val.length; i += 1) {
           const elem = toQuickJSValue(ctx, val[i], depth + 1, seen);
           try {
-            ctx.setProp(arr, i, elem);
+            ctx.defineProp(arr, i, { value: elem, enumerable: true, configurable: true });
           } finally {
             elem.dispose();
           }
@@ -368,7 +462,7 @@ export function toQuickJSValue(ctx: QuickJSContext, val: unknown, depth = 0, see
         if (FORBIDDEN_DUMP_KEYS.has(k)) continue;
         const h = toQuickJSValue(ctx, v, depth + 1, seen);
         try {
-          ctx.setProp(obj, k, h);
+          ctx.defineProp(obj, k, { value: h, enumerable: true, configurable: true });
         } finally {
           h.dispose();
         }
@@ -569,13 +663,130 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
       return makeStoppedResult();
     }
 
+    // 1b. Optional deterministic execution mode (seeded mulberry32 PRNG, monotonic virtual clock, strip WeakRef/FinalizationRegistry)
+    if (params.deterministic) {
+      const seedUint32 = params.deterministic.seed >>> 0;
+      const startTimeMs =
+        params.deterministic.startTimeMs !== undefined && Number.isFinite(params.deterministic.startTimeMs)
+          ? Math.trunc(params.deterministic.startTimeMs)
+          : 0;
+      const detRes = ctx.evalCode(
+        `
+        (() => {
+          let __gv_prng_state = ${seedUint32} >>> 0;
+          const __gv_mulberry32 = () => {
+            __gv_prng_state = (__gv_prng_state + 0x6D2B79F5) | 0;
+            let t = Math.imul(__gv_prng_state ^ (__gv_prng_state >>> 15), 1 | __gv_prng_state);
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+          };
+          Object.defineProperty(Math, 'random', {
+            value: __gv_mulberry32,
+            writable: false,
+            enumerable: false,
+            configurable: false,
+          });
+
+          const __OriginalDate = Date;
+          let __gv_vclock = ${startTimeMs};
+          const __gv_tick = () => {
+            const current = __gv_vclock;
+            __gv_vclock += 1;
+            return current;
+          };
+          function DeterministicDate(...args) {
+            if (!(this instanceof DeterministicDate)) {
+              return new __OriginalDate(__gv_tick()).toUTCString();
+            }
+            if (args.length === 0) {
+              return new __OriginalDate(__gv_tick());
+            }
+            if (args.length === 1) {
+              return new __OriginalDate(args[0]);
+            }
+            return new __OriginalDate(
+              args[0],
+              args[1],
+              args.length > 2 ? args[2] : 1,
+              args.length > 3 ? args[3] : 0,
+              args.length > 4 ? args[4] : 0,
+              args.length > 5 ? args[5] : 0,
+              args.length > 6 ? args[6] : 0,
+            );
+          }
+          DeterministicDate.prototype = __OriginalDate.prototype;
+          Object.setPrototypeOf(DeterministicDate, Function.prototype);
+          Object.defineProperty(DeterministicDate, 'now', {
+            value: __gv_tick,
+            writable: false,
+            enumerable: false,
+            configurable: false,
+          });
+          Object.defineProperty(DeterministicDate, 'parse', {
+            value: __OriginalDate.parse.bind(__OriginalDate),
+            writable: false,
+            enumerable: false,
+            configurable: false,
+          });
+          Object.defineProperty(DeterministicDate, 'UTC', {
+            value: __OriginalDate.UTC.bind(__OriginalDate),
+            writable: false,
+            enumerable: false,
+            configurable: false,
+          });
+          Object.defineProperty(__OriginalDate.prototype, 'constructor', {
+            value: DeterministicDate,
+            writable: false,
+            enumerable: false,
+            configurable: false,
+          });
+          Object.defineProperty(globalThis, 'Date', {
+            value: DeterministicDate,
+            writable: false,
+            enumerable: false,
+            configurable: false,
+          });
+
+          try { delete globalThis.WeakRef; } catch {}
+          try { delete globalThis.FinalizationRegistry; } catch {}
+          if ('WeakRef' in globalThis) {
+            try { Object.defineProperty(globalThis, 'WeakRef', { value: undefined, writable: false, configurable: false }); } catch {}
+          }
+          if ('FinalizationRegistry' in globalThis) {
+            try { Object.defineProperty(globalThis, 'FinalizationRegistry', { value: undefined, writable: false, configurable: false }); } catch {}
+          }
+        })();
+        `,
+        '<bootstrap-deterministic>',
+      );
+      if (detRes.error) {
+        const stoppedBeforeDump = checkStopped() || timedOut || aborted;
+        let msg = '';
+        try {
+          if (!stoppedBeforeDump) {
+            msg = String(safeDumpQuickJS(ctx, detRes.error));
+          }
+        } finally {
+          detRes.error.dispose();
+        }
+        if (stoppedBeforeDump || checkStopped() || timedOut || aborted) {
+          return makeStoppedResult();
+        }
+        throw new Error(`Deterministic bootstrap failed: ${msg}`);
+      }
+      detRes.value.dispose();
+      if (checkStopped() || timedOut || aborted) {
+        return makeStoppedResult();
+      }
+    }
+
     // 2. Host output functions (`console.*`, `text`, `image`)
     const makeConsoleFn = (level: string): QuickJSHandle =>
       ctx.newFunction(level, (...args) => {
         if (consoleLines.length >= CODEMODE_MAX_CONSOLE_LINES) return;
         const parts = args.map((a) => {
           const d = dumpQjs(a);
-          return typeof d === 'string' ? d : JSON.stringify(d);
+          return typeof d === 'string' ? d : (JSON.stringify(d) ?? 'undefined');
         });
         const line = level === 'log' ? parts.join(' ') : `[${level}] ${parts.join(' ')}`;
         if (bufferedChars + line.length <= CODEMODE_MAX_BUFFERED_OUTPUT_CHARS) {
@@ -601,7 +812,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     const textFn = ctx.newFunction('text', (valHandle) => {
       if (textOutputs.length >= CODEMODE_MAX_TEXT_OUTPUTS) return;
       const d = dumpQjs(valHandle);
-      const str = typeof d === 'string' ? d : JSON.stringify(d, null, 2);
+      const str = typeof d === 'string' ? d : (JSON.stringify(d, null, 2) ?? 'undefined');
       if (bufferedChars + str.length <= CODEMODE_MAX_BUFFERED_OUTPUT_CHARS) {
         textOutputs.push(str);
         bufferedChars += str.length;
@@ -617,7 +828,14 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
       if (images.length >= CODEMODE_MAX_IMAGES) {
         return { error: ctx.newError(`codemode image cap exceeded (max ${CODEMODE_MAX_IMAGES})`) };
       }
-      const rawData = String(dumpQjs(dataHandle) ?? '');
+      const rawData = String(
+        safeDumpQuickJS(ctx, dataHandle, {
+          intrinsicIsArray: intrinsicIsArrayHandle,
+          checkStopped,
+          maxStringChars: CODEMODE_MAX_IMAGE_DATA_CHARS + 64,
+          maxTotalChars: CODEMODE_MAX_IMAGE_DATA_CHARS + 64,
+        }) ?? '',
+      );
       let mime = mimeHandle ? String(dumpQjs(mimeHandle) ?? '') : '';
       let base64 = rawData;
       const dataUrlMatch = /^data:(image\/[a-z]+);base64,(.+)$/i.exec(rawData);
@@ -750,23 +968,44 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     }
 
     // 5. Host tool bridge (`__gv_call_tool(name, args)`) + `tools.*` & `models.*` proxies
+    let totalToolCalls = 0;
+    const rejectDeferredImmediate = (message: string): QuickJSHandle => {
+      const err = ctx.newError(message);
+      let deferred: QuickJSDeferredPromise;
+      try {
+        deferred = ctx.newPromise();
+      } catch (allocErr) {
+        err.dispose();
+        throw allocErr;
+      }
+      try {
+        deferred.reject(err);
+      } finally {
+        err.dispose();
+      }
+      return deferred.handle;
+    };
     const callToolHostFn = ctx.newFunction('__gv_call_tool', (nameHandle, argsHandle) => {
+      if (disposed || checkStopped() || timedOut || aborted) {
+        return rejectDeferredImmediate('codemode execution stopped');
+      }
       const name = String(dumpQjs(nameHandle) ?? '');
+      if (name === 'codemode') {
+        return rejectDeferredImmediate('Recursive codemode invocation is forbidden.');
+      }
+      if (pendingHostPromises.size >= CODEMODE_MAX_CONCURRENT_TOOL_CALLS) {
+        return rejectDeferredImmediate(`codemode concurrent tool call limit (${CODEMODE_MAX_CONCURRENT_TOOL_CALLS}) exceeded.`);
+      }
+      if (totalToolCalls >= CODEMODE_MAX_TOTAL_TOOL_CALLS) {
+        return rejectDeferredImmediate(`codemode total tool call limit (${CODEMODE_MAX_TOTAL_TOOL_CALLS}) exceeded.`);
+      }
       const rawArgs = argsHandle ? dumpQjs(argsHandle) : {};
       const argsObj: Record<string, unknown> =
         typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs)
           ? (rawArgs as Record<string, unknown>)
           : {};
+      totalToolCalls += 1;
       const deferred = ctx.newPromise();
-      if (name === 'codemode') {
-        const err = ctx.newError('Recursive codemode invocation is forbidden.');
-        try {
-          deferred.reject(err);
-        } finally {
-          err.dispose();
-        }
-        return deferred.handle;
-      }
       pendingDeferreds.add(deferred);
       const settleReject = (err: unknown): void => {
         const msg = err instanceof Error ? err.message : String(err);
@@ -844,6 +1083,8 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
             }
             const hasDotPrefix = [...knownNames].some((n) => n.startsWith(dotName + '.') || n.startsWith(dotName + ':'));
             if (hasDotPrefix) return makeNsProxy(dotName);
+            const hasColonPrefix = [...knownNames].some((n) => n.startsWith(colonName + '.') || n.startsWith(colonName + ':'));
+            if (hasColonPrefix) return makeNsProxy(colonName);
             return (args) => __gv_call_tool(dotName, args || {});
           },
           apply(_t, _thisArg, argList) {
@@ -892,7 +1133,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
       if (stoppedBeforeDump || checkStopped() || timedOut || aborted) {
         return makeStoppedResult();
       }
-      const errMsg = typeof dumped === 'string' ? dumped : JSON.stringify(dumped);
+      const errMsg = formatDumpedError(dumped);
       return {
         ok: false,
         consoleLines,
@@ -904,34 +1145,54 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     }
 
     const resultHandle = evalRes.value;
+    const yieldToHostLoop = (): Promise<void> =>
+      new Promise<void>((resolveYield) => {
+        if (typeof setImmediate === 'function') {
+          setImmediate(resolveYield);
+        } else {
+          const t = setTimeout(resolveYield, 0);
+          (t as unknown as { unref?: () => void }).unref?.();
+        }
+      });
     try {
-      // Drain microtasks and await any bridged host tool calls
+      // Drain microtasks and await any bridged host tool calls with bounded step-by-step interrupt polling
       while (true) {
         while (runtime.hasPendingJob()) {
-          const job = runtime.executePendingJobs(64);
-          if (job.error) {
-            const stoppedBeforeDump = checkStopped() || timedOut || aborted;
-            let dumped: unknown;
-            try {
-              if (!stoppedBeforeDump) {
-                dumped = dumpQjs(job.error);
+          if (checkStopped() || timedOut || aborted) break;
+          let jobsInBatch = 0;
+          while (jobsInBatch < CODEMODE_JOBS_PER_POLL && runtime.hasPendingJob()) {
+            if (checkStopped() || timedOut || aborted) break;
+            const job = runtime.executePendingJobs(1);
+            if (job.error) {
+              const stoppedBeforeDump = checkStopped() || timedOut || aborted;
+              let dumped: unknown;
+              try {
+                if (!stoppedBeforeDump) {
+                  dumped = dumpQjs(job.error);
+                }
+              } finally {
+                job.error.dispose();
               }
-            } finally {
-              job.error.dispose();
+              if (stoppedBeforeDump || checkStopped() || timedOut || aborted) {
+                return makeStoppedResult();
+              }
+              return {
+                ok: false,
+                consoleLines,
+                textOutputs,
+                images,
+                storeUpdates: Object.create(null) as Record<string, unknown>,
+                error: formatDumpedError(dumped).slice(0, CODEMODE_MAX_ERROR_CHARS),
+              };
             }
-            if (stoppedBeforeDump || checkStopped() || timedOut || aborted) {
-              return makeStoppedResult();
-            }
-            return {
-              ok: false,
-              consoleLines,
-              textOutputs,
-              images,
-              storeUpdates: Object.create(null) as Record<string, unknown>,
-              error: (typeof dumped === 'string' ? dumped : JSON.stringify(dumped)).slice(0, CODEMODE_MAX_ERROR_CHARS),
-            };
+            if (job.value === 0) break;
+            jobsInBatch += 1;
           }
-          if (timedOut || aborted) break;
+          if (checkStopped() || timedOut || aborted) break;
+          if (runtime.hasPendingJob()) {
+            await yieldToHostLoop();
+            if (checkStopped() || timedOut || aborted) break;
+          }
         }
         if (checkStopped() || timedOut || aborted) break;
         if (pendingHostPromises.size === 0) break;
@@ -990,12 +1251,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
         if (stoppedBeforeDump || checkStopped() || timedOut || aborted) {
           return makeStoppedResult();
         }
-        const errMsg =
-          dumped && typeof dumped === 'object' && typeof (dumped as Record<string, unknown>)['message'] === 'string'
-            ? ((dumped as Record<string, unknown>)['message'] as string)
-            : typeof dumped === 'string'
-              ? dumped
-              : JSON.stringify(dumped);
+        const errMsg = formatDumpedError(dumped);
         return {
           ok: false,
           consoleLines,
@@ -1068,7 +1324,16 @@ if (isWorkerRuntime) {
 
   workerScope.onmessage = (ev: MessageEvent) => {
     const msg = ev.data as
-      | { type: 'run'; jsCode: string; toolDescriptors: CodemodeToolDescriptor[]; initialStore: Record<string, unknown>; timeoutMs: number; maxMemoryMb: number; interruptBuf: SharedArrayBuffer }
+      | {
+          type: 'run';
+          jsCode: string;
+          toolDescriptors: CodemodeToolDescriptor[];
+          initialStore: Record<string, unknown>;
+          timeoutMs: number;
+          maxMemoryMb: number;
+          interruptBuf: SharedArrayBuffer;
+          deterministic?: CodemodeDeterministicOptions | undefined;
+        }
       | { type: 'tool-result'; callId: number; ok: boolean; value?: unknown; error?: string };
 
     if (msg.type === 'tool-result') {
@@ -1089,6 +1354,7 @@ if (isWorkerRuntime) {
         timeoutMs: msg.timeoutMs,
         maxMemoryMb: msg.maxMemoryMb,
         interruptBuf: msg.interruptBuf,
+        ...(msg.deterministic ? { deterministic: msg.deterministic } : {}),
         callTool: (name, args) =>
           new Promise<unknown>((resolve, reject) => {
             const callId = nextCallId++;

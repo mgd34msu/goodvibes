@@ -32,6 +32,7 @@ export type JudgmentErrorKind =
 export const JUDGMENT_FAILURE_REASONS = {
   'no-questions': 'The judgment request has no questions.',
   'empty-question-name': 'A judgment question has an empty name.',
+  'empty-option-name': 'A choice in the judgment request has an empty option name.',
   'too-many-options': `A choice in the judgment request has more than ${LIMITS.maxChoiceOptions} options; shortlist the candidates first.`,
   'too-few-options': `A choice in the judgment request has fewer than ${LIMITS.minChoiceOptions} options.`,
   'too-many-levels': `A score in the judgment request has more than ${LIMITS.maxScoreLevels} levels.`,

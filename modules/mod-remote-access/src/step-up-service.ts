@@ -43,8 +43,24 @@ export interface StepUpCredentialRecord {
   readonly algorithm: WebAuthnKeyAlgorithm;
   readonly signCount: number;
   readonly label: string;
+  readonly principalId: string;
+  readonly deviceId?: string | undefined;
   readonly createdAt: number;
   readonly revokedAt?: number | undefined;
+}
+
+function isOwnerPasskey(cred: Pick<StepUpCredentialRecord, 'principalId' | 'deviceId'>): boolean {
+  return cred.deviceId === undefined && cred.principalId === 'owner';
+}
+
+function isCredentialAllowedForPrincipal(
+  cred: Pick<StepUpCredentialRecord, 'principalId' | 'deviceId'>,
+  targetPrincipalId: string,
+): boolean {
+  if (cred.deviceId !== undefined) {
+    return cred.deviceId === targetPrincipalId || (cred.principalId === targetPrincipalId && cred.principalId !== 'owner');
+  }
+  return cred.principalId === targetPrincipalId || cred.principalId === 'owner';
 }
 
 export interface StepUpChallengeBinding {
@@ -56,10 +72,13 @@ export interface StepUpChallengeBinding {
 }
 
 export interface StepUpChallengeRecord {
+  readonly challengeId: string;
   readonly challenge: string;
   readonly binding: StepUpChallengeBinding;
   readonly issuedAt: number;
   readonly expiresAt: number;
+  readonly rpId?: string | undefined;
+  readonly allowCredentialIds?: readonly string[] | undefined;
 }
 
 export interface StepUpRegistrationChallengeRecord {
@@ -189,6 +208,8 @@ export class StepUpService {
         algorithm TEXT NOT NULL DEFAULT 'ES256',
         sign_count INTEGER NOT NULL DEFAULT 0,
         label TEXT NOT NULL,
+        principal_id TEXT NOT NULL DEFAULT 'owner',
+        device_id TEXT,
         created_at INTEGER NOT NULL,
         revoked_at INTEGER
       );
@@ -196,6 +217,17 @@ export class StepUpService {
         principal_id TEXT PRIMARY KEY,
         expires_at INTEGER NOT NULL
       );
+    `);
+    const credCols = this.db.query<{ name: string }, []>('PRAGMA table_info(mod_stepup_credentials)').all();
+    if (!credCols.some((c) => c.name === 'principal_id')) {
+      this.db.exec("ALTER TABLE mod_stepup_credentials ADD COLUMN principal_id TEXT NOT NULL DEFAULT 'owner';");
+    }
+    if (!credCols.some((c) => c.name === 'device_id')) {
+      this.db.exec('ALTER TABLE mod_stepup_credentials ADD COLUMN device_id TEXT;');
+    }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_stepup_creds_principal ON mod_stepup_credentials(principal_id);
+      CREATE INDEX IF NOT EXISTS idx_stepup_creds_device ON mod_stepup_credentials(device_id);
     `);
   }
 
@@ -208,18 +240,18 @@ export class StepUpService {
    * Lockout guard: NEVER allow turning `requireStepUpForMutations` ON when zero active passkeys exist.
    */
   admitStepUpRequirement(enable: boolean): { readonly admitted: boolean; readonly activeCredentials: number; readonly reason: string } {
-    const active = this.listCredentials(false).length;
-    if (enable && active === 0) {
+    const activeOwnerCreds = this.listCredentials(false).filter((c) => isOwnerPasskey(c)).length;
+    if (enable && activeOwnerCreds === 0) {
       return {
         admitted: false,
         activeCredentials: 0,
-        reason: 'Refused enabling relay step-up requirement while 0 passkeys are registered (would lock out remote mutations). Register a passkey locally first.',
+        reason: 'Refused enabling relay step-up requirement while 0 owner passkeys are registered (would lock out remote mutations). Register a passkey locally first.',
       };
     }
     return {
       admitted: true,
-      activeCredentials: active,
-      reason: enable ? `Step-up enabled with ${active} active passkey(s).` : 'Step-up disabled.',
+      activeCredentials: activeOwnerCreds,
+      reason: enable ? `Step-up enabled with ${activeOwnerCreds} active owner passkey(s).` : 'Step-up disabled.',
     };
   }
 
@@ -365,7 +397,8 @@ export class StepUpService {
       publicKeyCoseBase64Url: verified.publicKeyCoseBase64Url,
       label: pending.label,
       initialSignCount: verified.signCount ?? 0,
-      ...(pending.offeredTo !== undefined ? { offeredTo: pending.offeredTo } : {}),
+      principalId: pending.offeredTo ?? pending.principalId,
+      ...(pending.offeredTo !== undefined ? { offeredTo: pending.offeredTo, deviceId: pending.offeredTo } : {}),
       viaRelay: false,
     });
   }
@@ -375,6 +408,8 @@ export class StepUpService {
     readonly publicKeyCoseBase64Url: string;
     readonly label: string;
     readonly initialSignCount?: number | undefined;
+    readonly principalId?: string | undefined;
+    readonly deviceId?: string | undefined;
     readonly offeredTo?: string | undefined;
     readonly viaRelay?: boolean | undefined;
   }): StepUpCredentialRecord {
@@ -388,10 +423,16 @@ export class StepUpService {
     }
     const credentialId = input.credentialId.trim();
     if (!credentialId) throw new Error('credentialId cannot be empty');
-    const label = redactLocalText(input.label.trim(), this.getExtraSecrets?.()) || 'Passkey';
+    const extraSecrets = this.getExtraSecrets?.();
+    const label = redactLocalText(input.label.trim(), extraSecrets) || 'Passkey';
     const signCount = Math.max(0, Math.floor(input.initialSignCount ?? 0));
     const algorithm = decoded.key.algorithm;
     const offeredTo = input.offeredTo?.trim();
+    const explicitDeviceId = input.deviceId?.trim() || undefined;
+    const effectiveDeviceId = offeredTo !== undefined ? (offeredTo || undefined) : explicitDeviceId;
+    const effectivePrincipalId = effectiveDeviceId !== undefined
+      ? effectiveDeviceId
+      : (redactLocalText(input.principalId?.trim() || '', extraSecrets) || 'owner');
     return this.db.transaction(() => {
       if (input.offeredTo !== undefined) {
         if (!offeredTo || !this.consumeRegistrationOffer(offeredTo)) {
@@ -410,52 +451,121 @@ export class StepUpService {
       }
       const now = this.nowFn();
       this.db.query(
-        'INSERT INTO mod_stepup_credentials (credential_id, public_key_cose, algorithm, sign_count, label, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, NULL)',
-      ).run(credentialId, input.publicKeyCoseBase64Url.trim(), algorithm, signCount, label, now);
+        'INSERT INTO mod_stepup_credentials (credential_id, public_key_cose, algorithm, sign_count, label, principal_id, device_id, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)',
+      ).run(
+        credentialId,
+        input.publicKeyCoseBase64Url.trim(),
+        algorithm,
+        signCount,
+        label,
+        effectivePrincipalId,
+        effectiveDeviceId ?? null,
+        now,
+      );
       return {
         credentialId,
         publicKeyCoseBase64Url: input.publicKeyCoseBase64Url.trim(),
         algorithm,
         signCount,
         label,
+        principalId: effectivePrincipalId,
+        ...(effectiveDeviceId !== undefined ? { deviceId: effectiveDeviceId } : {}),
         createdAt: now,
       };
     })();
   }
 
-  listCredentials(includeRevoked = false): StepUpCredentialRecord[] {
+  listCredentials(
+    includeRevoked = false,
+    filter?: { readonly principalId?: string | undefined; readonly deviceId?: string | undefined },
+  ): StepUpCredentialRecord[] {
     const rows = this.db.query<
-      { credential_id: string; public_key_cose: string; algorithm: string; sign_count: number; label: string; created_at: number; revoked_at: number | null },
+      {
+        credential_id: string;
+        public_key_cose: string;
+        algorithm: string;
+        sign_count: number;
+        label: string;
+        principal_id: string;
+        device_id: string | null;
+        created_at: number;
+        revoked_at: number | null;
+      },
       []
     >(includeRevoked
-      ? 'SELECT credential_id, public_key_cose, algorithm, sign_count, label, created_at, revoked_at FROM mod_stepup_credentials ORDER BY created_at DESC'
-      : 'SELECT credential_id, public_key_cose, algorithm, sign_count, label, created_at, revoked_at FROM mod_stepup_credentials WHERE revoked_at IS NULL ORDER BY created_at DESC').all();
-    return rows.map((r) => ({
+      ? 'SELECT credential_id, public_key_cose, algorithm, sign_count, label, principal_id, device_id, created_at, revoked_at FROM mod_stepup_credentials ORDER BY created_at DESC'
+      : 'SELECT credential_id, public_key_cose, algorithm, sign_count, label, principal_id, device_id, created_at, revoked_at FROM mod_stepup_credentials WHERE revoked_at IS NULL ORDER BY created_at DESC').all();
+    const mapped: StepUpCredentialRecord[] = rows.map((r) => ({
       credentialId: r.credential_id,
       publicKeyCoseBase64Url: r.public_key_cose,
       algorithm: (r.algorithm === 'EdDSA' || r.algorithm === 'RS256' ? r.algorithm : 'ES256') as WebAuthnKeyAlgorithm,
       signCount: r.sign_count,
       label: r.label,
+      principalId: r.principal_id || 'owner',
+      ...(r.device_id !== null ? { deviceId: r.device_id } : {}),
       createdAt: r.created_at,
       ...(r.revoked_at !== null ? { revokedAt: r.revoked_at } : {}),
     }));
+    if (!filter?.principalId && !filter?.deviceId) return mapped;
+    return mapped.filter((c) => {
+      if (filter.deviceId !== undefined) {
+        return c.deviceId === filter.deviceId || c.principalId === filter.deviceId;
+      }
+      if (filter.principalId !== undefined) {
+        return c.principalId === filter.principalId || c.deviceId === filter.principalId;
+      }
+      return true;
+    });
+  }
+
+  /**
+   * Cascade-revoke all passkeys, registration offers, and pending in-memory challenges
+   * owned by a revoked paired device. Bypasses the owner lockout guard because revoking
+   * a compromised device must always succeed immediately.
+   */
+  revokeCredentialsForDevice(deviceId: string, revokedAt = this.nowFn()): number {
+    const clean = deviceId.trim();
+    if (!clean || clean === 'owner') return 0;
+    this.revokeRegistrationOffer(clean);
+    for (const [k, rec] of this.challenges.entries()) {
+      if (rec.binding.principalId === clean) this.challenges.delete(k);
+    }
+    for (const [k, rec] of this.registrationChallenges.entries()) {
+      if (rec.principalId === clean || rec.offeredTo === clean) {
+        this.registrationChallenges.delete(k);
+      }
+    }
+    return this.db.query(
+      'UPDATE mod_stepup_credentials SET revoked_at = ? WHERE (device_id = ? OR principal_id = ?) AND revoked_at IS NULL',
+    ).run(revokedAt, clean, clean).changes;
   }
 
   removeCredential(
     credentialId: string,
-    options?: { readonly requireStepUp?: boolean | undefined },
+    options?: {
+      readonly requireStepUp?: boolean | undefined;
+      readonly callerDeviceId?: string | undefined;
+    },
   ): boolean {
     const stepUpOn = options?.requireStepUp ?? (this.isStepUpRequired?.() === true);
     return this.db.transaction(() => {
-      const target = this.db.query<{ credential_id: string }, [string]>(
-        'SELECT credential_id FROM mod_stepup_credentials WHERE credential_id = ? AND revoked_at IS NULL',
+      const target = this.db.query<{ credential_id: string; principal_id: string; device_id: string | null }, [string]>(
+        'SELECT credential_id, principal_id, device_id FROM mod_stepup_credentials WHERE credential_id = ? AND revoked_at IS NULL',
       ).get(credentialId);
       if (!target) return false;
-      if (stepUpOn) {
-        const activeCount = this.db.query<{ c: number }, []>(
-          'SELECT COUNT(*) AS c FROM mod_stepup_credentials WHERE revoked_at IS NULL',
+      if (options?.callerDeviceId !== undefined) {
+        if (
+          options.callerDeviceId === 'owner'
+          || (target.device_id !== options.callerDeviceId && target.principal_id !== options.callerDeviceId)
+        ) {
+          throw new Error('Forbidden: paired devices may only remove passkey credentials owned by their own deviceId');
+        }
+      }
+      if (stepUpOn && target.device_id === null && target.principal_id === 'owner') {
+        const activeOwnerCount = this.db.query<{ c: number }, []>(
+          "SELECT COUNT(*) AS c FROM mod_stepup_credentials WHERE revoked_at IS NULL AND device_id IS NULL AND principal_id = 'owner'",
         ).get()?.c ?? 0;
-        if (activeCount <= 1) {
+        if (activeOwnerCount <= 1) {
           throw new Error(
             'Refused removing the last active passkey while remote.requireStepUpForMutations is enabled. Disable remote.requireStepUpForMutations or register a replacement passkey first.',
           );
@@ -472,7 +582,15 @@ export class StepUpService {
     }
   }
 
-  mintChallenge(binding: StepUpChallengeBinding, ttlMs = 120_000): StepUpChallengeRecord {
+  mintChallenge(
+    binding: StepUpChallengeBinding,
+    ttlMs = 120_000,
+    options?: {
+      readonly rpId?: string | undefined;
+      readonly includeAllowCredentialIds?: boolean | undefined;
+      readonly includeOwnerCredentials?: boolean | undefined;
+    },
+  ): StepUpChallengeRecord {
     const now = this.nowFn();
     this.pruneChallenges(now);
     const clampedTtl = Math.max(5_000, Math.min(ttlMs, 300_000));
@@ -490,7 +608,22 @@ export class StepUpService {
     }
 
     const challenge = base64UrlEncode(randomBytes(32));
+    const allowCredentialIds = options?.includeAllowCredentialIds === false
+      ? undefined
+      : this.listCredentials(false)
+          .filter((c) => {
+            if (options?.includeOwnerCredentials) {
+              return isCredentialAllowedForPrincipal(c, binding.principalId);
+            }
+            if (c.deviceId !== undefined) {
+              return c.deviceId === binding.principalId || (c.principalId === binding.principalId && c.principalId !== 'owner');
+            }
+            return c.principalId === binding.principalId;
+          })
+          .map((c) => c.credentialId);
+    const rpId = options?.rpId?.trim() || undefined;
     const rec: StepUpChallengeRecord = {
+      challengeId: challenge,
       challenge,
       binding: {
         method: binding.method.trim().toUpperCase(),
@@ -501,6 +634,8 @@ export class StepUpService {
       },
       issuedAt: now,
       expiresAt: now + clampedTtl,
+      ...(rpId ? { rpId } : {}),
+      ...(allowCredentialIds && allowCredentialIds.length > 0 ? { allowCredentialIds } : {}),
     };
     this.challenges.set(challenge, rec);
     return rec;
@@ -531,14 +666,16 @@ export class StepUpService {
       return { allowed: true, required: false, reason: 'Step-up not required for this request.' };
     }
 
-    const activeCreds = this.listCredentials(false);
+    const activeCreds = this.listCredentials(false).filter((c) =>
+      isCredentialAllowedForPrincipal(c, params.binding.principalId),
+    );
     if (activeCreds.length === 0) {
       return {
         allowed: false,
         required: true,
         refusalCode: 'no-credentials-registered',
         ...describeStepUpRefusal('no-credentials-registered'),
-        reason: 'No active passkey registered; register one locally first.',
+        reason: 'No active passkey registered for this principal; register one locally first.',
       };
     }
 

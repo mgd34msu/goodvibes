@@ -10,6 +10,7 @@ import {
   MessageSquarePlus,
   Monitor,
   Plus,
+  Radio,
   RefreshCw,
   RotateCcw,
   Smartphone,
@@ -22,7 +23,20 @@ import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runt
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { openExternalUrl } from '../lib/desktop-bridge.ts';
 import { parseUnifiedDiff, type ParsedDiffHunk } from '../lib/diff-parser.ts';
-import { errMsg } from '../lib/rpc-helpers.ts';
+import {
+  buildPreviewTunnelWsUrl,
+  extractPreviewTargetPort,
+  fetchRelayedPreviewDocument,
+  mintPreviewTunnelTicket,
+  openPreviewTunnelClient,
+  resolveDaemonBaseUrlForPreviewTunnel,
+  resolvePreviewTunnelUrl,
+  type PreviewTunnelClientHandle,
+  type PreviewTunnelState,
+  type RelayedPreviewDocument,
+} from '../lib/preview-tunnel-client.ts';
+import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError, resolveClientAuthToken } from '../lib/step-up-rpc.ts';
 import { BranchCompareDrawer } from './BranchCompareDrawer.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 
@@ -30,7 +44,106 @@ const XtermTerminal = lazy(() =>
   import('./XtermTerminal.tsx').then((m) => ({ default: m.XtermTerminal })),
 );
 
-export type InspectorTab = 'fleet' | 'git' | 'terminal' | 'preview';
+export type InspectorTab = 'fleet' | 'git' | 'terminal' | 'preview' | 'plugins';
+
+interface PluginPanelDescriptor {
+  readonly pluginId: string;
+  readonly id: string;
+  readonly title: string;
+}
+
+export interface PluginPanelSection {
+  readonly heading?: string | undefined;
+  readonly body: string;
+}
+
+export interface PluginPanelAction {
+  readonly id: string;
+  readonly label: string;
+  readonly style?: 'primary' | 'secondary' | 'danger' | 'default' | string | undefined;
+}
+
+export interface StructuredPluginPanelContent {
+  readonly title?: string | undefined;
+  readonly text?: string | undefined;
+  readonly sections?: readonly PluginPanelSection[] | undefined;
+  readonly actions?: readonly PluginPanelAction[] | undefined;
+}
+
+export interface RenderedPluginPanel {
+  readonly pluginId: string;
+  readonly id: string;
+  readonly title: string;
+  readonly content?: string | StructuredPluginPanelContent | undefined;
+  readonly structured?: StructuredPluginPanelContent | undefined;
+  readonly text?: string | undefined;
+  readonly sections?: readonly PluginPanelSection[] | undefined;
+  readonly actions?: readonly PluginPanelAction[] | undefined;
+}
+
+export interface NormalizedStructuredPluginPanel {
+  readonly title?: string | undefined;
+  readonly text?: string | undefined;
+  readonly sections: readonly PluginPanelSection[];
+  readonly actions: readonly PluginPanelAction[];
+}
+
+export function extractStructuredPluginPanel(
+  panel: RenderedPluginPanel,
+): NormalizedStructuredPluginPanel | null {
+  let candidate: StructuredPluginPanelContent | null = null;
+  if (panel.structured && typeof panel.structured === 'object' && !Array.isArray(panel.structured)) {
+    candidate = panel.structured;
+  } else if (panel.content && typeof panel.content === 'object' && !Array.isArray(panel.content)) {
+    candidate = panel.content;
+  } else if (
+    panel.sections !== undefined
+    || panel.actions !== undefined
+    || panel.text !== undefined
+  ) {
+    candidate = {
+      title: panel.title,
+      text: panel.text,
+      sections: panel.sections,
+      actions: panel.actions,
+    };
+  }
+  if (!candidate) return null;
+
+  const title = typeof candidate.title === 'string' && candidate.title.trim()
+    ? candidate.title.trim()
+    : undefined;
+  const text = typeof candidate.text === 'string' ? candidate.text : undefined;
+  const sections: PluginPanelSection[] = [];
+  if (Array.isArray(candidate.sections)) {
+    for (const raw of candidate.sections) {
+      if (!raw || typeof raw !== 'object') continue;
+      const body = typeof raw.body === 'string' ? raw.body : '';
+      const heading = typeof raw.heading === 'string' && raw.heading.trim() ? raw.heading.trim() : undefined;
+      if (heading || body) {
+        sections.push({ ...(heading ? { heading } : {}), body });
+      }
+    }
+  }
+  const actions: PluginPanelAction[] = [];
+  if (Array.isArray(candidate.actions)) {
+    for (const raw of candidate.actions) {
+      if (!raw || typeof raw !== 'object') continue;
+      const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+      const label = typeof raw.label === 'string' ? raw.label.trim() : '';
+      if (!id || !label) continue;
+      const style = typeof raw.style === 'string' && raw.style.trim() ? raw.style.trim().toLowerCase() : undefined;
+      actions.push({ id, label, ...(style ? { style } : {}) });
+    }
+  }
+
+  return {
+    ...(title ? { title } : {}),
+    ...(text !== undefined ? { text } : {}),
+    sections,
+    actions,
+  };
+}
 
 interface GitStatusView {
   readonly branch: string;
@@ -93,6 +206,9 @@ export function InspectorPanels(props: {
     onSelectSession,
     onSendToChat,
   } = props;
+  const notifyRpcErr = (err: unknown): void => {
+    if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
+  };
 
   // Fleet state
   const [showBgServices, setShowBgServices] = useState(false);
@@ -110,6 +226,8 @@ export function InspectorPanels(props: {
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const [confirmRevertFilePath, setConfirmRevertFilePath] = useState<string | null>(null);
   const [confirmRevertHunk, setConfirmRevertHunk] = useState<{ readonly filePath: string; readonly hunk: ParsedDiffHunk } | null>(null);
+  const [confirmRemoveWorktree, setConfirmRemoveWorktree] = useState<{ readonly path: string; readonly branch: string } | null>(null);
+  const [confirmRestoreCheckpoint, setConfirmRestoreCheckpoint] = useState<ClientRuntimeState['checkpointsBySession'][string][number] | null>(null);
   const [commentingHunkId, setCommentingHunkId] = useState<string | null>(null);
   const [hunkCommentText, setHunkCommentText] = useState('');
   const [newBranch, setNewBranch] = useState('');
@@ -124,31 +242,129 @@ export function InspectorPanels(props: {
 
   // Multi-tab PTY terminal state
   const [ptyTabs, setPtyTabs] = useState<PtyTabEntry[]>([]);
+  const ptyTabsRef = useRef<PtyTabEntry[]>(ptyTabs);
+  ptyTabsRef.current = ptyTabs;
   const [activePtyId, setActivePtyId] = useState<string | null>(null);
 
   // Live Preview state
   const [selectedPreviewUrl, setSelectedPreviewUrl] = useState<string>('');
   const [previewNonce, setPreviewNonce] = useState(0);
   const [viewportMode, setViewportMode] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
+  const [tunnelState, setTunnelState] = useState<PreviewTunnelState | 'idle'>('idle');
+  const [tunnelUrl, setTunnelUrl] = useState<string>('');
+  const [tunnelPort, setTunnelPort] = useState<number | null>(null);
+  const [tunnelBytesRx, setTunnelBytesRx] = useState(0);
+  const [tunnelProbeExcerpt, setTunnelProbeExcerpt] = useState('');
+  const [tunnelError, setTunnelError] = useState<string | null>(null);
+  const [relayedPreviewDoc, setRelayedPreviewDoc] = useState<RelayedPreviewDocument | null>(null);
+  const [relayedPreviewLoading, setRelayedPreviewLoading] = useState(false);
+  const tunnelHandleRef = useRef<PreviewTunnelClientHandle | null>(null);
+  const tunnelGenRef = useRef(0);
+
+  // Plugin Panels state
+  const [pluginPanels, setPluginPanels] = useState<readonly PluginPanelDescriptor[]>([]);
+  const [selectedPluginPanelKey, setSelectedPluginPanelKey] = useState<string>('');
+  const [renderedPluginPanel, setRenderedPluginPanel] = useState<RenderedPluginPanel | null>(null);
+  const [pluginPanelError, setPluginPanelError] = useState<string | null>(null);
+  const [pluginPanelLoading, setPluginPanelLoading] = useState(false);
+  const [invokingPluginActionId, setInvokingPluginActionId] = useState<string | null>(null);
+  const pluginPanelGenRef = useRef(0);
 
   const gitReqGenRef = useRef(0);
 
+  const closePreviewTunnel = (): void => {
+    tunnelGenRef.current += 1;
+    const handle = tunnelHandleRef.current;
+    tunnelHandleRef.current = null;
+    if (handle) {
+      handle.close(1000, 'Closed by inspector');
+    }
+    setTunnelState('idle');
+    setTunnelUrl('');
+    setTunnelPort(null);
+    setTunnelBytesRx(0);
+    setTunnelProbeExcerpt('');
+    setTunnelError(null);
+  };
+
+  const mountedRef = useRef(true);
+  const prevClientRef = useRef<GoodVibesClient>(client);
+  const activeClientRef = useRef<GoodVibesClient>(client);
+  activeClientRef.current = client;
+  const panelHostGenRef = useRef(0);
+  const clientHostKeyRef = useRef<{ client: GoodVibesClient; key: number }>({ client, key: 0 });
+  if (clientHostKeyRef.current.client !== client) {
+    clientHostKeyRef.current = { client, key: clientHostKeyRef.current.key + 1 };
+  }
+  const clientHostKey = clientHostKeyRef.current.key;
+  const hostChangedSinceEffect = prevClientRef.current !== client;
+  const isCurrentHost = (reqClient: GoodVibesClient, reqHostGen: number): boolean =>
+    mountedRef.current && activeClientRef.current === reqClient && panelHostGenRef.current === reqHostGen;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      panelHostGenRef.current += 1;
+      gitReqGenRef.current += 1;
+      pluginPanelGenRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (prevClientRef.current !== client) {
+      prevClientRef.current = client;
+      panelHostGenRef.current += 1;
+      // Host switched: tear down any open PreviewTunnel WS and reset host-scoped inspector state
+      closePreviewTunnel();
+      setSelectedPreviewUrl('');
+      setRelayedPreviewDoc(null);
+      setRelayedPreviewLoading(false);
+      pluginPanelGenRef.current += 1;
+      setPluginPanels([]);
+      setSelectedPluginPanelKey('');
+      setRenderedPluginPanel(null);
+      setPluginPanelError(null);
+      setPluginPanelLoading(false);
+      setInvokingPluginActionId(null);
+      setPtyTabs([]);
+      setActivePtyId(null);
+      gitReqGenRef.current += 1;
+      setGitStatus(null);
+      setGitDiff('');
+      setWorktrees([]);
+      setPullRequests([]);
+      setGhChecks([]);
+      setConfirmRevertFilePath(null);
+      setConfirmRevertHunk(null);
+      setConfirmRemoveWorktree(null);
+      setConfirmRestoreCheckpoint(null);
+    }
+    return () => {
+      tunnelGenRef.current += 1;
+      tunnelHandleRef.current?.close(1000, 'Inspector host changed or unmounted');
+      tunnelHandleRef.current = null;
+    };
+  }, [client]);
+
   const refreshGit = async (modeOverride?: 'head' | 'unstaged' | 'staged'): Promise<void> => {
     if (!activeCwd) return;
+    const reqClient = client;
+    const reqHostGen = panelHostGenRef.current;
     const effectiveMode = modeOverride ?? diffMode;
     const reqGen = ++gitReqGenRef.current;
     try {
       const [s, d, wt] = await Promise.all([
-        client.call<GitStatusView>('git.status', { cwd: activeCwd }),
-        client.call<{ diff: string }>('git.diff', { cwd: activeCwd, mode: effectiveMode }),
-        client.call<{ worktrees: WorktreeView[] }>('git.worktree.list', { cwd: activeCwd }),
+        reqClient.call<GitStatusView>('git.status', { cwd: activeCwd }),
+        reqClient.call<{ diff: string }>('git.diff', { cwd: activeCwd, mode: effectiveMode }),
+        reqClient.call<{ worktrees: WorktreeView[] }>('git.worktree.list', { cwd: activeCwd }),
       ]);
-      if (reqGen !== gitReqGenRef.current) return;
-      setGitStatus(s);
-      setGitDiff(d.diff);
-      setWorktrees(wt.worktrees);
+      if (reqGen !== gitReqGenRef.current || activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen) return;
+      setGitStatus(s && typeof s === 'object' ? s : null);
+      setGitDiff(typeof d?.diff === 'string' ? d.diff : '');
+      setWorktrees(Array.isArray(wt?.worktrees) ? wt.worktrees : []);
     } catch {
-      if (reqGen !== gitReqGenRef.current) return;
+      if (reqGen !== gitReqGenRef.current || activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen) return;
       setGitStatus(null);
       setGitDiff('');
       setWorktrees([]);
@@ -160,14 +376,17 @@ export function InspectorPanels(props: {
     let cancelled = false;
     if (activeTab === 'git') void refreshGit();
     if (activeTab === 'terminal') {
-      void client.call<{ sessions: Array<{ ptyId: string; shell: string; isNativePty: boolean }> }>('pty.list', {})
+      void client.call<{ sessions?: Array<{ ptyId?: string; shell?: string; isNativePty?: boolean }> }>('pty.list', {})
         .then((res) => {
           if (cancelled) return;
-          const mapped = res.sessions.map((s, i) => ({
-            ptyId: s.ptyId,
-            label: `Shell ${i + 1}`,
-            isNativePty: s.isNativePty,
-          }));
+          const rawSessions = Array.isArray(res?.sessions) ? res.sessions : [];
+          const mapped = rawSessions
+            .filter((s): s is { ptyId: string; shell?: string; isNativePty?: boolean } => Boolean(s && typeof s.ptyId === 'string' && s.ptyId))
+            .map((s, i) => ({
+              ptyId: s.ptyId,
+              label: `Shell ${i + 1}`,
+              isNativePty: Boolean(s.isNativePty),
+            }));
           setPtyTabs(mapped);
           setActivePtyId((prev) =>
             prev && mapped.some((t) => t.ptyId === prev) ? prev : (mapped[0]?.ptyId ?? null),
@@ -175,25 +394,245 @@ export function InspectorPanels(props: {
         })
         .catch(() => {});
     }
+    if (activeTab === 'plugins') {
+      void client
+        .call<{
+          readonly surfaces?: { readonly panels?: readonly PluginPanelDescriptor[] | undefined } | undefined;
+        }>('plugins.list', {})
+        .then((res) => {
+          if (cancelled) return;
+          const panels = Array.isArray(res?.surfaces?.panels) ? res.surfaces.panels : [];
+          setPluginPanels(panels);
+          setSelectedPluginPanelKey((prev) => {
+            if (prev && panels.some((p) => `${p.pluginId}:${p.id}` === prev)) return prev;
+            const first = panels[0];
+            return first ? `${first.pluginId}:${first.id}` : '';
+          });
+        })
+        .catch(() => {
+          if (!cancelled) setPluginPanels([]);
+        });
+    }
     return () => {
       cancelled = true;
       gitReqGenRef.current += 1;
     };
   }, [activeTab, activeCwd, state.connection, client]);
 
+  const loadPluginPanel = async (panelKey: string): Promise<void> => {
+    const reqClient = client;
+    const reqHostGen = panelHostGenRef.current;
+    const reqGen = ++pluginPanelGenRef.current;
+    if (!panelKey) {
+      setRenderedPluginPanel(null);
+      return;
+    }
+    setPluginPanelLoading(true);
+    setPluginPanelError(null);
+    try {
+      const rendered = await reqClient.call<RenderedPluginPanel>('plugins.renderPanel', {
+        panelId: panelKey,
+        width: 80,
+        height: 24,
+      });
+      if (reqGen !== pluginPanelGenRef.current || activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen) return;
+      setRenderedPluginPanel(rendered);
+    } catch (err) {
+      if (reqGen !== pluginPanelGenRef.current || activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen) return;
+      setRenderedPluginPanel(null);
+      setPluginPanelError(errMsg(err));
+    } finally {
+      if (reqGen === pluginPanelGenRef.current && activeClientRef.current === reqClient && panelHostGenRef.current === reqHostGen) {
+        setPluginPanelLoading(false);
+      }
+    }
+  };
+
+  const invokePluginPanelAction = async (panelKey: string, actionId: string): Promise<void> => {
+    if (!panelKey || !actionId || invokingPluginActionId !== null) return;
+    const reqClient = client;
+    const reqHostGen = panelHostGenRef.current;
+    const reqPanelGen = pluginPanelGenRef.current;
+    setInvokingPluginActionId(actionId);
+    setPluginPanelError(null);
+    try {
+      const res = await reqClient.call<{
+        readonly ok?: boolean | undefined;
+        readonly message?: string | undefined;
+      }>('plugins.invokePanelAction', {
+        panelId: panelKey,
+        actionId,
+      });
+      if (activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen || pluginPanelGenRef.current !== reqPanelGen) {
+        return;
+      }
+      if (res && typeof res === 'object' && typeof res.message === 'string' && res.message.trim()) {
+        onNotify(res.message.trim(), 'info');
+      }
+      await loadPluginPanel(panelKey);
+    } catch (err) {
+      if (activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen || pluginPanelGenRef.current !== reqPanelGen) {
+        return;
+      }
+      const msg = errMsg(err);
+      setPluginPanelError(msg);
+      onNotify(msg, 'error');
+    } finally {
+      if (activeClientRef.current === reqClient && panelHostGenRef.current === reqHostGen) {
+        setInvokingPluginActionId(null);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab !== 'plugins' || state.connection !== 'connected' || hostChangedSinceEffect) return;
+    if (!selectedPluginPanelKey) {
+      pluginPanelGenRef.current += 1;
+      setRenderedPluginPanel(null);
+      setPluginPanelError(null);
+      setPluginPanelLoading(false);
+      return;
+    }
+    void loadPluginPanel(selectedPluginPanelKey);
+  }, [activeTab, selectedPluginPanelKey, state.connection, client, hostChangedSinceEffect]);
+
   const parsedDiffFiles = useMemo(() => parseUnifiedDiff(gitDiff), [gitDiff]);
   const visibleFleet = showBgServices ? state.fleet : state.fleet.filter((n) => !n.isBackgroundService);
   const checkpoints = activeSessionId ? (state.checkpointsBySession[activeSessionId] ?? []) : [];
   const safePreviews = state.previews.filter((p) => /^https?:\/\//i.test(p.url));
   const currentPreview = safePreviews.find((p) => p.url === selectedPreviewUrl) ?? safePreviews[0];
+  const currentPreviewTarget = currentPreview ? extractPreviewTargetPort(currentPreview.url) : null;
+  const resolvedPreview = currentPreview ? resolvePreviewTunnelUrl(client, currentPreview.url) : null;
+  const effectivePreviewUrl = resolvedPreview?.url ?? currentPreview?.url ?? '';
+  const isRelayedPreview = resolvedPreview?.mode === 'relay-fetch';
+  const externalPreviewUrl = (() => {
+    if (!effectivePreviewUrl || isRelayedPreview) return '';
+    if (resolvedPreview?.tunneled && effectivePreviewUrl.startsWith('/')) {
+      const base = resolveDaemonBaseUrlForPreviewTunnel(client);
+      if (!base) return '';
+      try {
+        return new URL(effectivePreviewUrl.replace(/^\/+/, ''), `${base.replace(/\/+$/, '')}/`).toString();
+      } catch {
+        return '';
+      }
+    }
+    return effectivePreviewUrl;
+  })();
+
+  useEffect(() => {
+    if (activeTab !== 'preview' || !isRelayedPreview || !resolvedPreview?.relayPath) {
+      setRelayedPreviewDoc(null);
+      setRelayedPreviewLoading(false);
+      return undefined;
+    }
+    const controller = new AbortController();
+    setRelayedPreviewLoading(true);
+    void fetchRelayedPreviewDocument(client, resolvedPreview.relayPath, { signal: controller.signal })
+      .then((doc) => {
+        if (!controller.signal.aborted) {
+          setRelayedPreviewDoc(doc);
+          setRelayedPreviewLoading(false);
+        }
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          setRelayedPreviewDoc({
+            ok: false,
+            status: 0,
+            contentType: 'text/plain',
+            error: errMsg(err),
+          });
+          setRelayedPreviewLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [activeTab, client, isRelayedPreview, resolvedPreview?.relayPath, previewNonce]);
+
+  const openTunnelForCurrentPreview = async (): Promise<void> => {
+    if (!currentPreview || !currentPreviewTarget) return;
+    const reqClient = client;
+    const reqHostGen = panelHostGenRef.current;
+    closePreviewTunnel();
+    const gen = ++tunnelGenRef.current;
+    const daemonBaseUrl = resolveDaemonBaseUrlForPreviewTunnel(reqClient);
+    if (!daemonBaseUrl) {
+      const msg = 'Direct WebSocket preview tunnel is unavailable over E2EE Relay; previews are loaded through the encrypted relay HTTP proxy instead.';
+      setTunnelError(msg);
+      onNotify(msg, 'info');
+      return;
+    }
+    let wsUrl: string;
+    try {
+      wsUrl = buildPreviewTunnelWsUrl(daemonBaseUrl, currentPreviewTarget.port, { host: currentPreviewTarget.host });
+    } catch (err) {
+      setTunnelError(errMsg(err));
+      notifyRpcErr(err);
+      return;
+    }
+    setTunnelState('connecting');
+    setTunnelUrl(wsUrl);
+    setTunnelPort(currentPreviewTarget.port);
+    setTunnelBytesRx(0);
+    setTunnelProbeExcerpt('');
+    setTunnelError(null);
+
+    const token = resolveClientAuthToken(reqClient);
+    const ticket = token ? await mintPreviewTunnelTicket(daemonBaseUrl, token) : undefined;
+    if (tunnelGenRef.current !== gen || !isCurrentHost(reqClient, reqHostGen)) return;
+
+    const decoder = new TextDecoder();
+    try {
+      const handle = openPreviewTunnelClient(
+        wsUrl,
+        {
+          onOpen: () => {
+            if (tunnelGenRef.current !== gen || !isCurrentHost(reqClient, reqHostGen)) return;
+            setTunnelState('open');
+            onNotify(`Opened preview tunnel to ${currentPreviewTarget.host}:${currentPreviewTarget.port}`, 'success');
+          },
+          onData: (chunk) => {
+            if (tunnelGenRef.current !== gen || !isCurrentHost(reqClient, reqHostGen)) return;
+            const text = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
+            const chunkBytes = typeof chunk === 'string' ? new TextEncoder().encode(chunk).byteLength : chunk.byteLength;
+            setTunnelBytesRx((prev) => prev + chunkBytes);
+            if (text) {
+              setTunnelProbeExcerpt((prev) => (prev + text).slice(0, 600));
+            }
+          },
+          onError: (err) => {
+            if (tunnelGenRef.current !== gen || !isCurrentHost(reqClient, reqHostGen)) return;
+            setTunnelError(err.message);
+          },
+          onClose: (code, reason) => {
+            if (tunnelGenRef.current !== gen || !isCurrentHost(reqClient, reqHostGen)) return;
+            tunnelHandleRef.current = null;
+            setTunnelState('closed');
+            if (code !== 1000 && reason) {
+              setTunnelError(`Tunnel closed (${code}): ${reason}`);
+            }
+          },
+        },
+        ticket ? { ticket } : undefined,
+      );
+      tunnelHandleRef.current = handle;
+    } catch (err) {
+      if (tunnelGenRef.current !== gen || !isCurrentHost(reqClient, reqHostGen)) return;
+      setTunnelState('closed');
+      setTunnelError(errMsg(err));
+      notifyRpcErr(err);
+    }
+  };
 
   const createPtyTab = async (): Promise<void> => {
+    const reqClient = client;
+    const reqHostGen = panelHostGenRef.current;
     try {
-      const res = await client.call<{ ptyId: string; isNativePty: boolean }>('pty.create', {
+      const res = await reqClient.call<{ ptyId: string; isNativePty: boolean }>('pty.create', {
         cwd: activeCwd || '.',
         cols: 100,
         rows: 28,
       });
+      if (activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen) return;
       const next: PtyTabEntry = {
         ptyId: res.ptyId,
         label: `Shell ${ptyTabs.length + 1}`,
@@ -202,31 +641,62 @@ export function InspectorPanels(props: {
       setPtyTabs((prev) => [...prev, next]);
       setActivePtyId(res.ptyId);
     } catch (err) {
+      if (activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen) return;
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     }
   };
 
+  const isPtyAlreadyGoneError = (err: unknown): boolean => {
+    if (isRpcNotFound(err)) return false;
+    const rec = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+    const code = typeof rec?.['code'] === 'string' ? rec['code'].toUpperCase() : '';
+    if (code === 'PTY_NOT_FOUND' || code === 'NOT_FOUND') return true;
+    const status = typeof rec?.['status'] === 'number' ? rec['status'] : undefined;
+    const msg = errMsg(err).toLowerCase();
+    if (status === 404 && !msg.includes('method not found') && !msg.includes('unknown rpc')) return true;
+    return /\b(?:pty|terminal)\b.*\b(?:not found|does not exist|already exited|already closed)\b|\bno such pty\b/.test(msg);
+  };
+
   const killPtyTab = async (id: string): Promise<void> => {
-    await client.call('pty.kill', { ptyId: id }).catch(() => {});
-    setPtyTabs((prev) => {
-      const remaining = prev.filter((t) => t.ptyId !== id);
-      if (activePtyId === id) setActivePtyId(remaining[0]?.ptyId ?? null);
-      return remaining;
-    });
+    const reqClient = client;
+    const reqHostGen = panelHostGenRef.current;
+    try {
+      await reqClient.call('pty.kill', { ptyId: id });
+    } catch (err) {
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
+      if (!isPtyAlreadyGoneError(err)) {
+        if (!isStepUpCancelledError(err)) {
+          notifyRpcErr(err);
+        }
+        return;
+      }
+    }
+    if (!isCurrentHost(reqClient, reqHostGen)) return;
+    const fallbackId = ptyTabsRef.current.find((t) => t.ptyId !== id)?.ptyId ?? null;
+    setPtyTabs((prev) => prev.filter((t) => t.ptyId !== id));
+    setActivePtyId((cur) => (cur === id ? fallbackId : cur));
   };
 
   return (
     <aside className="gv-inspector" aria-label="Developer Cockpit">
       <div className="gv-tabs-bar">
         <div className="gv-tabs">
-          {(['fleet', 'git', 'terminal', 'preview'] as const).map((tab) => (
+          {(['fleet', 'git', 'terminal', 'preview', 'plugins'] as const).map((tab) => (
             <button
               key={tab}
               type="button"
               className={`gv-tab ${activeTab === tab ? 'active' : ''}`}
               onClick={() => onSelectTab(tab)}
             >
-              {tab === 'fleet' ? 'Fleet' : tab === 'git' ? 'Diff / Git' : tab === 'terminal' ? 'Terminal' : 'Preview'}
+              {tab === 'fleet'
+                ? 'Fleet'
+                : tab === 'git'
+                  ? 'Diff / Git'
+                  : tab === 'terminal'
+                    ? 'Terminal'
+                    : tab === 'preview'
+                      ? 'Preview'
+                      : `Plugins${pluginPanels.length > 0 ? ` (${pluginPanels.length})` : ''}`}
             </button>
           ))}
         </div>
@@ -303,7 +773,13 @@ export function InspectorPanels(props: {
                         <button
                           type="button"
                           className="gv-btn gv-btn-danger"
-                          onClick={() => void client.call('fleet.stop', { nodeId: node.id }).catch((e) => onNotify(errMsg(e), 'error'))}
+                          onClick={() => {
+                            const reqClient = client;
+                            const reqHostGen = panelHostGenRef.current;
+                            void reqClient.call('fleet.stop', { nodeId: node.id }).catch((e) => {
+                              if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(e);
+                            });
+                          }}
                         >
                           Stop
                         </button>
@@ -316,10 +792,16 @@ export function InspectorPanels(props: {
                           e.preventDefault();
                           const steerText = (fleetSteerById[node.id] ?? '').trim();
                           if (!steerText) return;
+                          const reqClient = client;
+                          const reqHostGen = panelHostGenRef.current;
                           setFleetSteerById((p) => ({ ...p, [node.id]: '' }));
-                          void client.call('turn.steer', { sessionId: node.sessionId!, content: steerText })
-                            .then(() => onNotify(`Steered ${node.label}`, 'info'))
-                            .catch((err) => onNotify(errMsg(err), 'error'));
+                          void reqClient.call('turn.steer', { sessionId: node.sessionId!, content: steerText })
+                            .then(() => {
+                              if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Steered ${node.label}`, 'info');
+                            })
+                            .catch((err) => {
+                              if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                            });
                         }}
                       >
                         <input
@@ -366,18 +848,22 @@ export function InspectorPanels(props: {
                   disabled={!activeProjectId || !delegateTitle.trim() || !delegatePrompt.trim()}
                   onClick={async () => {
                     if (!activeProjectId) return;
+                    const reqClient = client;
+                    const reqHostGen = panelHostGenRef.current;
                     try {
-                      await client.call('delegate.spawn', {
+                      await reqClient.call('delegate.spawn', {
                         projectId: activeProjectId,
                         parentSessionId: activeSessionId,
                         title: delegateTitle.trim(),
                         prompt: delegatePrompt.trim(),
                         driverId: delegateDriver,
                       });
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setDelegateTitle('');
                       setDelegatePrompt('');
                       onNotify('Subagent spawned in Fleet', 'success');
                     } catch (err) {
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       onNotify(err instanceof Error ? err.message : String(err), 'error');
                     }
                   }}
@@ -405,14 +891,18 @@ export function InspectorPanels(props: {
                   className="gv-btn"
                   onClick={async () => {
                     if (!activeSessionId || !activeCwd) return;
+                    const reqClient = client;
+                    const reqHostGen = panelHostGenRef.current;
                     try {
-                      await client.call('git.checkpoint.create', {
+                      await reqClient.call('git.checkpoint.create', {
                         cwd: activeCwd,
                         sessionId: activeSessionId,
                         turnNumber: checkpoints.length + 1,
                       });
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       onNotify('Hidden Git checkpoint saved', 'success');
                     } catch (err) {
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       onNotify(err instanceof Error ? err.message : String(err), 'error');
                     }
                   }}
@@ -445,15 +935,21 @@ export function InspectorPanels(props: {
                   className="gv-btn gv-btn-accent"
                   disabled={!commitMessage.trim() || !activeCwd}
                   onClick={async () => {
+                    const reqClient = client;
+                    const reqHostGen = panelHostGenRef.current;
                     try {
                       if (stageAllOnCommit) {
-                        await client.call('git.stage', { cwd: activeCwd, paths: ['.'] });
+                        await reqClient.call('git.stage', { cwd: activeCwd, paths: ['.'] });
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
                       }
-                      await client.call('git.commit', { cwd: activeCwd, message: commitMessage.trim() });
+                      await reqClient.call('git.commit', { cwd: activeCwd, message: commitMessage.trim() });
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setCommitMessage('');
                       await refreshGit();
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       onNotify(stageAllOnCommit ? 'Staged all & committed' : 'Committed staged changes', 'success');
                     } catch (err) {
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       onNotify(err instanceof Error ? err.message : String(err), 'error');
                     }
                   }}
@@ -512,12 +1008,17 @@ export function InspectorPanels(props: {
                             className="gv-icon-btn"
                             title="Stage file"
                             onClick={async () => {
+                              const reqClient = client;
+                              const reqHostGen = panelHostGenRef.current;
                               try {
-                                await client.call('git.stage', { cwd: activeCwd, paths: [file.path] });
+                                await reqClient.call('git.stage', { cwd: activeCwd, paths: [file.path] });
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
                                 await refreshGit();
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
                                 onNotify(`Staged ${file.path}`, 'info');
                               } catch (err) {
-                                onNotify(errMsg(err), 'error');
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                notifyRpcErr(err);
                               }
                             }}
                           >
@@ -528,12 +1029,17 @@ export function InspectorPanels(props: {
                             className="gv-icon-btn"
                             title="Unstage file"
                             onClick={async () => {
+                              const reqClient = client;
+                              const reqHostGen = panelHostGenRef.current;
                               try {
-                                await client.call('git.unstage', { cwd: activeCwd, paths: [file.path] });
+                                await reqClient.call('git.unstage', { cwd: activeCwd, paths: [file.path] });
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
                                 await refreshGit();
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
                                 onNotify(`Unstaged ${file.path}`, 'info');
                               } catch (err) {
-                                onNotify(errMsg(err), 'error');
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                notifyRpcErr(err);
                               }
                             }}
                           >
@@ -563,12 +1069,17 @@ export function InspectorPanels(props: {
                                         className="gv-icon-btn"
                                         title="Stage this hunk"
                                         onClick={async () => {
+                                          const reqClient = client;
+                                          const reqHostGen = panelHostGenRef.current;
                                           try {
-                                            await client.call('git.stageHunk', { cwd: activeCwd, patch: hunk.patch });
+                                            await reqClient.call('git.stageHunk', { cwd: activeCwd, patch: hunk.patch });
+                                            if (!isCurrentHost(reqClient, reqHostGen)) return;
                                             await refreshGit();
+                                            if (!isCurrentHost(reqClient, reqHostGen)) return;
                                             onNotify(`Staged hunk in ${file.path}`, 'info');
                                           } catch (err) {
-                                            onNotify(errMsg(err), 'error');
+                                            if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                            notifyRpcErr(err);
                                           }
                                         }}
                                       >
@@ -581,12 +1092,17 @@ export function InspectorPanels(props: {
                                         className="gv-icon-btn"
                                         title="Unstage this hunk"
                                         onClick={async () => {
+                                          const reqClient = client;
+                                          const reqHostGen = panelHostGenRef.current;
                                           try {
-                                            await client.call('git.unstageHunk', { cwd: activeCwd, patch: hunk.patch });
+                                            await reqClient.call('git.unstageHunk', { cwd: activeCwd, patch: hunk.patch });
+                                            if (!isCurrentHost(reqClient, reqHostGen)) return;
                                             await refreshGit();
+                                            if (!isCurrentHost(reqClient, reqHostGen)) return;
                                             onNotify(`Unstaged hunk in ${file.path}`, 'info');
                                           } catch (err) {
-                                            onNotify(errMsg(err), 'error');
+                                            if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                            notifyRpcErr(err);
                                           }
                                         }}
                                       >
@@ -686,15 +1202,8 @@ export function InspectorPanels(props: {
                       type="button"
                       className="gv-icon-btn"
                       title="Remove worktree"
-                      onClick={async () => {
-                        try {
-                          await client.call('git.worktree.remove', { repoRoot: activeCwd, worktreePath: wt.path });
-                          await refreshGit();
-                          onNotify(`Removed worktree ${wt.branch}`, 'info');
-                        } catch (err) {
-                          onNotify(errMsg(err), 'error');
-                        }
-                      }}
+                      aria-label={`Remove worktree ${wt.branch}`}
+                      onClick={() => setConfirmRemoveWorktree({ path: wt.path, branch: wt.branch })}
                     >
                       <Trash2 size={12} />
                     </button>
@@ -715,17 +1224,22 @@ export function InspectorPanels(props: {
                   onClick={async () => {
                     if (!newBranch.trim() || !activeCwd) return;
                     const safe = newBranch.trim().replace(/[^a-zA-Z0-9._/-]/g, '-');
+                    const reqClient = client;
+                    const reqHostGen = panelHostGenRef.current;
                     try {
-                      await client.call('git.worktree.create', {
+                      await reqClient.call('git.worktree.create', {
                         repoRoot: activeCwd,
                         branchName: safe,
                         worktreePath: `${activeCwd}/../wt-${safe.replace(/\//g, '-')}`,
                       });
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setNewBranch('');
                       await refreshGit();
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       onNotify(`Created worktree ${safe}`, 'success');
                     } catch (err) {
-                      onNotify(errMsg(err), 'error');
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
+                      notifyRpcErr(err);
                     }
                   }}
                 >
@@ -744,15 +1258,7 @@ export function InspectorPanels(props: {
                     <button
                       type="button"
                       className="gv-btn"
-                      onClick={async () => {
-                        try {
-                          await client.call('git.checkpoint.restore', { cwd: activeCwd, checkpoint: cp });
-                          await refreshGit();
-                          onNotify(`Restored checkpoint ${cp.commitSha.slice(0, 8)}`, 'success');
-                        } catch (err) {
-                          onNotify(errMsg(err), 'error');
-                        }
-                      }}
+                      onClick={() => setConfirmRestoreCheckpoint(cp)}
                     >
                       Restore
                     </button>
@@ -779,11 +1285,15 @@ export function InspectorPanels(props: {
                     onClick={async () => {
                       const [owner, repo] = ghRepo.trim().split('/');
                       if (!owner || !repo) return;
+                      const reqClient = client;
+                      const reqHostGen = panelHostGenRef.current;
                       try {
-                        const res = await client.call<{ pullRequests: PullRequestView[] }>('github.pr.list', { owner, repo });
+                        const res = await reqClient.call<{ pullRequests: PullRequestView[] }>('github.pr.list', { owner, repo });
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
                         setPullRequests(res.pullRequests ?? []);
                       } catch (err) {
-                        onNotify(errMsg(err), 'error');
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        notifyRpcErr(err);
                       }
                     }}
                   >
@@ -795,16 +1305,20 @@ export function InspectorPanels(props: {
                     onClick={async () => {
                       const [owner, repo] = ghRepo.trim().split('/');
                       if (!owner || !repo) return;
+                      const reqClient = client;
+                      const reqHostGen = panelHostGenRef.current;
                       try {
-                        const res = await client.call<{ checks: typeof ghChecks }>('github.checks', {
+                        const res = await reqClient.call<{ checks: typeof ghChecks }>('github.checks', {
                           owner,
                           repo,
                           ref: gitStatus?.branch || 'HEAD',
                         });
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
                         setGhChecks(res.checks ?? []);
                         onNotify(`Loaded ${(res.checks ?? []).length} CI check(s)`, 'info');
                       } catch (err) {
-                        onNotify(errMsg(err), 'error');
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        notifyRpcErr(err);
                       }
                     }}
                   >
@@ -823,20 +1337,25 @@ export function InspectorPanels(props: {
                   onClick={async () => {
                     const [owner, repo] = ghRepo.trim().split('/');
                     if (!owner || !repo) return;
+                    const reqClient = client;
+                    const reqHostGen = panelHostGenRef.current;
                     try {
-                      await client.call('github.pr.create', {
+                      await reqClient.call('github.pr.create', {
                         owner,
                         repo,
                         title: prTitle.trim(),
                         head: prHead.trim() || gitStatus?.branch || 'HEAD',
                         base: prBase.trim() || 'main',
                       });
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setPrTitle('');
-                      const res = await client.call<{ pullRequests: PullRequestView[] }>('github.pr.list', { owner, repo });
+                      const res = await reqClient.call<{ pullRequests: PullRequestView[] }>('github.pr.list', { owner, repo });
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setPullRequests(res.pullRequests ?? []);
                       onNotify('Created GitHub pull request', 'success');
                     } catch (err) {
-                      onNotify(errMsg(err), 'error');
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
+                      notifyRpcErr(err);
                     }
                   }}
                 >
@@ -882,10 +1401,10 @@ export function InspectorPanels(props: {
               ))}
             </div>
 
-            {activePtyId ? (
+            {activePtyId && !hostChangedSinceEffect ? (
               <Suspense fallback={<div className="gv-lazy-fallback">Loading VT100 terminal…</div>}>
                 <XtermTerminal
-                  key={activePtyId}
+                  key={`${clientHostKey}:${activePtyId}`}
                   client={client}
                   ptyId={activePtyId}
                   isNativePty={ptyTabs.find((t) => t.ptyId === activePtyId)?.isNativePty}
@@ -919,7 +1438,13 @@ export function InspectorPanels(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  onClick={() => void client.call('preview.scan', {}).catch((e) => onNotify(errMsg(e), 'error'))}
+                  onClick={() => {
+                    const reqClient = client;
+                    const reqHostGen = panelHostGenRef.current;
+                    void reqClient.call('preview.scan', {}).catch((e) => {
+                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(e);
+                    });
+                  }}
                 >
                   Scan Ports
                 </button>
@@ -937,12 +1462,31 @@ export function InspectorPanels(props: {
                     className="gv-select"
                     style={{ flex: 1 }}
                     value={currentPreview?.url ?? ''}
-                    onChange={(e) => setSelectedPreviewUrl(e.target.value)}
+                    onChange={(e) => {
+                      setSelectedPreviewUrl(e.target.value);
+                      if (tunnelHandleRef.current) closePreviewTunnel();
+                    }}
                   >
                     {safePreviews.map((p) => (
                       <option key={p.id} value={p.url}>{p.title} ({p.url})</option>
                     ))}
                   </select>
+                  {currentPreview && currentPreviewTarget && !isRelayedPreview && (
+                    <button
+                      type="button"
+                      className={`gv-btn ${tunnelState === 'open' || tunnelState === 'connecting' ? 'gv-btn-accent' : ''}`}
+                      title="Open WebSocket PreviewTunnel diagnostic probe to daemon loopback port"
+                      onClick={() => {
+                        if (tunnelState === 'open' || tunnelState === 'connecting') {
+                          closePreviewTunnel();
+                        } else {
+                          void openTunnelForCurrentPreview();
+                        }
+                      }}
+                    >
+                      <Radio size={13} /> {tunnelState === 'open' || tunnelState === 'connecting' ? 'Close Tunnel' : 'Tunnel Probe'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="gv-icon-btn"
@@ -951,28 +1495,276 @@ export function InspectorPanels(props: {
                   >
                     <RefreshCw size={14} />
                   </button>
-                  {currentPreview && (
+                  {currentPreview && externalPreviewUrl && (
                     <button
                       type="button"
                       className="gv-icon-btn"
-                      title="Open in external browser"
-                      onClick={() => void openExternalUrl(currentPreview.url)}
+                      title={resolvedPreview?.tunneled ? 'Open proxied preview in external browser' : 'Open in external browser'}
+                      onClick={() => void openExternalUrl(externalPreviewUrl)}
                     >
                       <ExternalLink size={14} />
                     </button>
                   )}
                 </div>
-                {currentPreview && (
-                  <div className={`gv-preview-frame-wrap ${viewportMode}`}>
-                    <iframe
-                      key={`${currentPreview.url}-${previewNonce}`}
-                      title={currentPreview.title}
-                      src={currentPreview.url}
-                      sandbox="allow-scripts allow-forms"
-                      className="gv-preview-iframe"
-                    />
+                {isRelayedPreview && (
+                  <div className="gv-card" data-preview-relay-mode="true" style={{ fontSize: 12 }}>
+                    <div className="gv-row-between">
+                      <span><strong>E2EE Relay Preview</strong> · <code>{resolvedPreview?.relayPath ?? '/api/preview/http'}</code></span>
+                      <span className="gv-pill gv-pill-ok">relay-fetch</span>
+                    </div>
                   </div>
                 )}
+                {tunnelState !== 'idle' && (
+                  <div className="gv-card" data-preview-tunnel-state={tunnelState} style={{ fontSize: 12 }}>
+                    <div className="gv-row-between">
+                      <span>
+                        <strong>PreviewTunnel</strong> · <code>127.0.0.1:{tunnelPort ?? currentPreviewTarget?.port}</code>
+                      </span>
+                      <span className={`gv-pill ${tunnelState === 'open' ? 'gv-pill-ok' : tunnelState === 'closed' ? 'gv-pill-warn' : ''}`}>
+                        {tunnelState}
+                      </span>
+                    </div>
+                    {tunnelUrl && (
+                      <div className="gv-muted gv-mono" style={{ fontSize: 11, wordBreak: 'break-all' }}>
+                        {tunnelUrl}
+                      </div>
+                    )}
+                    <div className="gv-row-between" style={{ fontSize: 11 }}>
+                      <span className="gv-muted">Received: {tunnelBytesRx.toLocaleString()} bytes</span>
+                      <div className="gv-row" style={{ gap: 6 }}>
+                        <button
+                          type="button"
+                          className="gv-btn"
+                          disabled={tunnelState !== 'open'}
+                          onClick={() => {
+                            setTunnelProbeExcerpt('');
+                            tunnelHandleRef.current?.probeHttp('/');
+                          }}
+                        >
+                          HTTP Probe
+                        </button>
+                        <button type="button" className="gv-btn" onClick={closePreviewTunnel}>
+                          Close
+                        </button>
+                      </div>
+                    </div>
+                    {tunnelError && (
+                      <div className="gv-banner-warn" style={{ fontSize: 11 }}>{tunnelError}</div>
+                    )}
+                    {tunnelProbeExcerpt && (
+                      <pre className="gv-code" style={{ maxHeight: 120, overflow: 'auto', fontSize: 11 }}>{tunnelProbeExcerpt}</pre>
+                    )}
+                  </div>
+                )}
+                {currentPreview && (
+                  isRelayedPreview ? (
+                    relayedPreviewLoading ? (
+                      <div className="gv-card gv-muted">Loading preview over E2EE Relay…</div>
+                    ) : relayedPreviewDoc && !relayedPreviewDoc.ok ? (
+                      <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
+                        {relayedPreviewDoc.error ?? `Relayed preview error (HTTP ${relayedPreviewDoc.status})`}
+                      </div>
+                    ) : relayedPreviewDoc?.html !== undefined ? (
+                      <div className={`gv-preview-frame-wrap ${viewportMode}`}>
+                        <iframe
+                          key={`relay-${resolvedPreview?.relayPath ?? ''}-${previewNonce}`}
+                          title={currentPreview.title}
+                          srcDoc={relayedPreviewDoc.html}
+                          sandbox="allow-scripts allow-forms"
+                          className="gv-preview-iframe"
+                        />
+                      </div>
+                    ) : relayedPreviewDoc?.text !== undefined ? (
+                      <pre className="gv-code" style={{ maxHeight: 360, overflow: 'auto', fontSize: 12 }}>
+                        {relayedPreviewDoc.text}
+                      </pre>
+                    ) : (
+                      <div className="gv-card gv-muted">
+                        Preview is proxied through E2EE Relay ({resolvedPreview?.relayPath ?? '/api/preview/http'}). Click Reload to fetch.
+                      </div>
+                    )
+                  ) : (
+                    <div className={`gv-preview-frame-wrap ${viewportMode}`}>
+                      <iframe
+                        key={`${effectivePreviewUrl}-${previewNonce}`}
+                        title={currentPreview.title}
+                        src={effectivePreviewUrl}
+                        sandbox="allow-scripts allow-forms"
+                        className="gv-preview-iframe"
+                      />
+                    </div>
+                  )
+                )}
+              </>
+            )}
+          </>
+        )}
+
+        {activeTab === 'plugins' && (
+          <>
+            <div className="gv-row-between">
+              <strong>Plugin Panels ({pluginPanels.length})</strong>
+              <button
+                type="button"
+                className="gv-icon-btn"
+                title="Refresh plugin panels"
+                onClick={() => {
+                  const reqClient = client;
+                  const reqHostGen = panelHostGenRef.current;
+                  void reqClient
+                    .call<{
+                      readonly surfaces?: { readonly panels?: readonly PluginPanelDescriptor[] | undefined } | undefined;
+                    }>('plugins.list', {})
+                    .then((res) => {
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
+                      const panels = Array.isArray(res?.surfaces?.panels) ? res.surfaces.panels : [];
+                      setPluginPanels(panels);
+                      const nextKey = selectedPluginPanelKey && panels.some((p) => `${p.pluginId}:${p.id}` === selectedPluginPanelKey)
+                        ? selectedPluginPanelKey
+                        : (panels[0] ? `${panels[0].pluginId}:${panels[0].id}` : '');
+                      setSelectedPluginPanelKey(nextKey);
+                      if (nextKey) {
+                        void loadPluginPanel(nextKey);
+                      } else {
+                        pluginPanelGenRef.current += 1;
+                        setRenderedPluginPanel(null);
+                        setPluginPanelError(null);
+                        setPluginPanelLoading(false);
+                      }
+                    })
+                    .catch((err) => {
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
+                      notifyRpcErr(err);
+                    });
+                }}
+              >
+                <RefreshCw size={14} />
+              </button>
+            </div>
+            {pluginPanels.length === 0 ? (
+              <div className="gv-card gv-muted">
+                No plugin panels are currently registered on this daemon. Plugins calling <code>api.registerPanel(...)</code> appear here automatically.
+              </div>
+            ) : (
+              <>
+                <div className="gv-row">
+                  <select
+                    className="gv-select"
+                    style={{ flex: 1 }}
+                    aria-label="Select plugin panel"
+                    value={selectedPluginPanelKey}
+                    onChange={(e) => setSelectedPluginPanelKey(e.target.value)}
+                  >
+                    {pluginPanels.map((p) => {
+                      const key = `${p.pluginId}:${p.id}`;
+                      return (
+                        <option key={key} value={key}>
+                          {p.title} ({p.pluginId})
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+                {pluginPanelLoading && (
+                  <div className="gv-card gv-muted">Rendering plugin panel…</div>
+                )}
+                {pluginPanelError && (
+                  <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
+                    {pluginPanelError}
+                  </div>
+                )}
+                {renderedPluginPanel && !pluginPanelLoading && (() => {
+                  const structured = extractStructuredPluginPanel(renderedPluginPanel);
+                  const qualifiedPanelId = `${renderedPluginPanel.pluginId}:${renderedPluginPanel.id}`;
+                  const panelTitle = structured?.title ?? renderedPluginPanel.title;
+                  const fallbackContent = typeof renderedPluginPanel.content === 'string'
+                    ? renderedPluginPanel.content
+                    : '';
+                  return (
+                    <div
+                      className="gv-card"
+                      data-plugin-panel-id={qualifiedPanelId}
+                      data-plugin-panel-mode={structured ? 'structured' : 'text'}
+                    >
+                      <div className="gv-row-between" style={{ marginBottom: 6 }}>
+                        <strong>{panelTitle}</strong>
+                        <span className="gv-pill">{renderedPluginPanel.pluginId}</span>
+                      </div>
+                      {structured ? (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                          {structured.text && (
+                            <div
+                              className="gv-plugin-panel-text"
+                              style={{ fontSize: 12, whiteSpace: 'pre-wrap', lineHeight: 1.45 }}
+                            >
+                              {structured.text}
+                            </div>
+                          )}
+                          {structured.sections.map((sec, idx) => (
+                            <div
+                              key={`${sec.heading ?? 'section'}-${idx}`}
+                              data-plugin-panel-section={idx}
+                              style={{
+                                padding: 8,
+                                borderRadius: 6,
+                                background: 'var(--bg-subtle, rgba(255,255,255,0.03))',
+                                border: '1px solid var(--border-subtle, rgba(255,255,255,0.08))',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: 4,
+                              }}
+                            >
+                              {sec.heading && (
+                                <strong style={{ fontSize: 12 }}>{sec.heading}</strong>
+                              )}
+                              {sec.body && (
+                                <pre
+                                  className="gv-code"
+                                  style={{ maxHeight: 240, overflow: 'auto', fontSize: 12, whiteSpace: 'pre-wrap', margin: 0 }}
+                                >
+                                  {sec.body}
+                                </pre>
+                              )}
+                            </div>
+                          ))}
+                          {!structured.text && structured.sections.length === 0 && fallbackContent && (
+                            <pre className="gv-code" style={{ maxHeight: 420, overflow: 'auto', fontSize: 12, whiteSpace: 'pre-wrap' }}>
+                              {fallbackContent}
+                            </pre>
+                          )}
+                          {structured.actions.length > 0 && (
+                            <div className="gv-row-wrap" data-plugin-panel-actions={structured.actions.length} style={{ gap: 6, paddingTop: 4 }}>
+                              {structured.actions.map((act) => {
+                                const btnClass = act.style === 'primary' || act.style === 'accent'
+                                  ? 'gv-btn gv-btn-accent'
+                                  : act.style === 'danger' || act.style === 'destructive'
+                                    ? 'gv-btn gv-btn-danger'
+                                    : 'gv-btn';
+                                const busy = invokingPluginActionId === act.id;
+                                return (
+                                  <button
+                                    key={act.id}
+                                    type="button"
+                                    className={btnClass}
+                                    data-plugin-panel-action={act.id}
+                                    disabled={invokingPluginActionId !== null}
+                                    onClick={() => void invokePluginPanelAction(qualifiedPanelId, act.id)}
+                                  >
+                                    {busy ? `${act.label}…` : act.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <pre className="gv-code" style={{ maxHeight: 420, overflow: 'auto', fontSize: 12, whiteSpace: 'pre-wrap' }}>
+                          {fallbackContent}
+                        </pre>
+                      )}
+                    </div>
+                  );
+                })()}
               </>
             )}
           </>
@@ -990,12 +1782,17 @@ export function InspectorPanels(props: {
           const filePath = confirmRevertFilePath;
           setConfirmRevertFilePath(null);
           if (!filePath) return;
+          const reqClient = client;
+          const reqHostGen = panelHostGenRef.current;
           try {
-            await client.call('git.revertFile', { cwd: activeCwd, filePath });
+            await reqClient.call('git.revertFile', { cwd: activeCwd, filePath });
+            if (!isCurrentHost(reqClient, reqHostGen)) return;
             await refreshGit();
+            if (!isCurrentHost(reqClient, reqHostGen)) return;
             onNotify(`Reverted ${filePath}`, 'info');
           } catch (err) {
-            onNotify(errMsg(err), 'error');
+            if (!isCurrentHost(reqClient, reqHostGen)) return;
+            notifyRpcErr(err);
           }
         }}
       />
@@ -1011,15 +1808,72 @@ export function InspectorPanels(props: {
           const pending = confirmRevertHunk;
           setConfirmRevertHunk(null);
           if (!pending) return;
+          const reqClient = client;
+          const reqHostGen = panelHostGenRef.current;
           try {
-            await client.call('git.revertHunk', { cwd: activeCwd, patch: pending.hunk.patch });
+            await reqClient.call('git.revertHunk', { cwd: activeCwd, patch: pending.hunk.patch });
+            if (!isCurrentHost(reqClient, reqHostGen)) return;
             await refreshGit();
+            if (!isCurrentHost(reqClient, reqHostGen)) return;
             onNotify(`Reverted hunk in ${pending.filePath}`, 'info');
           } catch (err) {
-            onNotify(errMsg(err), 'error');
+            if (!isCurrentHost(reqClient, reqHostGen)) return;
+            notifyRpcErr(err);
           }
         }}
       />
+      <ConfirmDialog
+        open={confirmRemoveWorktree !== null}
+        title="Remove Git Worktree?"
+        message={`Permanently remove worktree "${confirmRemoveWorktree?.branch ?? ''}" at "${confirmRemoveWorktree?.path ?? ''}"? Uncommitted edits inside that worktree may be lost.`}
+        confirmLabel="Remove Worktree"
+        danger
+        onCancel={() => setConfirmRemoveWorktree(null)}
+        onConfirm={async () => {
+          const target = confirmRemoveWorktree;
+          setConfirmRemoveWorktree(null);
+          if (!target) return;
+          const reqClient = client;
+          const reqHostGen = panelHostGenRef.current;
+          try {
+            await reqClient.call('git.worktree.remove', { repoRoot: activeCwd, worktreePath: target.path });
+            if (!isCurrentHost(reqClient, reqHostGen)) return;
+            await refreshGit();
+            if (!isCurrentHost(reqClient, reqHostGen)) return;
+            onNotify(`Removed worktree ${target.branch}`, 'info');
+          } catch (err) {
+            if (!isCurrentHost(reqClient, reqHostGen)) return;
+            notifyRpcErr(err);
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmRestoreCheckpoint !== null}
+        title="Restore Hidden Checkpoint?"
+        message={`Hard-restore working tree to checkpoint "${confirmRestoreCheckpoint?.label ?? ''}" (${confirmRestoreCheckpoint?.commitSha.slice(0, 8) ?? ''})? Unsaved working-tree changes will be overwritten.`}
+        confirmLabel="Restore Checkpoint"
+        danger
+        onCancel={() => setConfirmRestoreCheckpoint(null)}
+        onConfirm={async () => {
+          const cp = confirmRestoreCheckpoint;
+          setConfirmRestoreCheckpoint(null);
+          if (!cp) return;
+          const reqClient = client;
+          const reqHostGen = panelHostGenRef.current;
+          try {
+            await reqClient.call('git.checkpoint.restore', { cwd: activeCwd, checkpoint: cp });
+            if (!isCurrentHost(reqClient, reqHostGen)) return;
+            await refreshGit();
+            if (!isCurrentHost(reqClient, reqHostGen)) return;
+            onNotify(`Restored checkpoint ${cp.commitSha.slice(0, 8)}`, 'success');
+          } catch (err) {
+            if (!isCurrentHost(reqClient, reqHostGen)) return;
+            notifyRpcErr(err);
+          }
+        }}
+      />
+
       <BranchCompareDrawer
         open={branchCompareOpen}
         initialMode="git"

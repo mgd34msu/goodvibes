@@ -1,6 +1,6 @@
 import { MAX_DISCOVERY_ITEMS } from './constants.ts';
 import type { CloudflareApiClient } from './client.ts';
-import { cleanString } from './hostnames.ts';
+import { assertCloudflareSlug, cleanString, normalizeHostname } from './hostnames.ts';
 import {
   CloudflareControlPlaneError,
   type CloudflareAccountRecord,
@@ -33,7 +33,8 @@ export async function discoverAccounts(
   client: CloudflareApiClient,
   input: { readonly accountId?: string | undefined; readonly configuredAccountId: string; readonly warnings: string[] },
 ): Promise<{ readonly accounts: readonly CloudflareAccountRecord[]; readonly selectedAccount?: CloudflareAccountRecord | undefined }> {
-  const requestedId = cleanString(input.accountId) || cleanString(input.configuredAccountId);
+  const rawRequestedId = cleanString(input.accountId) || cleanString(input.configuredAccountId);
+  const requestedId = rawRequestedId ? assertCloudflareSlug(rawRequestedId, 'accountId') : '';
   const listed = (await tryDiscover('accounts', input.warnings, () => client.listAccounts())) ?? [];
   const accounts = capDiscoveryList(listed, 'accounts', input.warnings);
 
@@ -55,10 +56,12 @@ export async function discoverZones(
   client: CloudflareApiClient,
   input: { readonly accountId?: string | undefined; readonly zoneName?: string | undefined; readonly warnings: string[] },
 ): Promise<readonly CloudflareZoneRecord[]> {
+  const rawZoneName = cleanString(input.zoneName);
+  const normalizedZoneName = rawZoneName ? normalizeHostname(rawZoneName) || rawZoneName : '';
   const listed = (await tryDiscover('zones', input.warnings, () =>
     client.listZones({
       ...(input.accountId ? { accountId: input.accountId } : {}),
-      ...(cleanString(input.zoneName) ? { name: cleanString(input.zoneName) } : {}),
+      ...(normalizedZoneName ? { name: normalizedZoneName } : {}),
     }),
   )) ?? [];
   return capDiscoveryList(listed, 'zones', input.warnings);
@@ -89,7 +92,8 @@ export async function selectDiscoveredZone(
     readonly warnings: string[];
   },
 ): Promise<CloudflareZoneRecord | undefined> {
-  const { zoneId, zoneName } = requestedZone(input);
+  const { zoneId: rawZoneId, zoneName } = requestedZone(input);
+  const zoneId = rawZoneId ? assertCloudflareSlug(rawZoneId, 'zoneId') : '';
   if (zoneId) {
     const inList = zones.find((z) => z.id === zoneId);
     if (inList) {
@@ -111,10 +115,11 @@ export async function selectDiscoveredZone(
       }
       return fetched;
     }
+    return undefined;
   }
   if (zoneName) {
-    const lower = zoneName.toLowerCase();
-    const matched = zones.find((z) => z.name.toLowerCase() === lower);
+    const normalizedTarget = normalizeHostname(zoneName) || zoneName.toLowerCase();
+    const matched = zones.find((z) => normalizeHostname(z.name) === normalizedTarget);
     if (matched && matched.accountId && input.accountId && matched.accountId !== input.accountId) {
       input.warnings.push(
         `Cloudflare zone "${matched.id}" belongs to account ${matched.accountId}, not ${input.accountId}; refusing to select foreign zone.`,
@@ -147,7 +152,8 @@ export async function resolveZone(
     readonly required: boolean;
   },
 ): Promise<CloudflareZoneRecord | undefined> {
-  const { zoneId, zoneName } = requestedZone(input);
+  const { zoneId: rawZoneId, zoneName } = requestedZone(input);
+  const zoneId = rawZoneId ? assertCloudflareSlug(rawZoneId, 'zoneId') : '';
   if (zoneId) {
     const fetched = await client.getZone(zoneId);
     if (fetched.accountId && fetched.accountId !== input.accountId) {
@@ -159,13 +165,14 @@ export async function resolveZone(
     }
     return fetched;
   }
+  const normalizedZoneName = zoneName ? normalizeHostname(zoneName) || zoneName : '';
   const zones = await client.listZones({
     accountId: input.accountId,
-    ...(zoneName ? { name: zoneName } : {}),
+    ...(normalizedZoneName ? { name: normalizedZoneName } : {}),
   });
   const matchingAccountZones = zones.filter((z) => !z.accountId || z.accountId === input.accountId);
-  const selected = zoneName
-    ? matchingAccountZones.find((z) => z.name.toLowerCase() === zoneName.toLowerCase())
+  const selected = normalizedZoneName
+    ? matchingAccountZones.find((z) => normalizeHostname(z.name) === normalizedZoneName.toLowerCase())
     : matchingAccountZones.length === 1
       ? matchingAccountZones[0]
       : undefined;

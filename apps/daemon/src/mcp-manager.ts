@@ -1,0 +1,680 @@
+import { join } from 'node:path';
+import type { DriverId, PermissionMode } from '@goodvibes/contracts';
+import type { DriverMcpServerSpec, DriverSession } from '@goodvibes/driver-core';
+import { ensurePrivateSafeTmpCwd } from '@goodvibes/sandbox';
+import { isUnresolvedSecretRefValue, type EncryptedSecretsStore } from '@goodvibes/secrets';
+import {
+  createMcpAutonomousElicitationHandler,
+  McpHttpClient,
+  mcpOAuthSecretKey,
+  McpStdioPluginClient,
+  type CoreToolDefinition,
+  type ElicitationRequest,
+  type ElicitationResponse,
+  type McpOAuthTokenRecord,
+} from '@goodvibes/tools-core';
+import { validateWorkspacePath, withKeyedLock } from './auth-principals.ts';
+import type { ActiveMcpToolCallContext, DaemonContext, McpConnectConfig } from './daemon-context.ts';
+
+const MCP_SECRET_REF_VALUE_RE = /(?:^|\s)(?:op|secret|goodvibes):\/\//i;
+const PLAIN_HTTP_URL_RE = /^https?:\/\//i;
+
+function recordContainsSecretRef(
+  rawRec: Record<string, string> | undefined,
+  resolvedRec?: Record<string, string> | undefined,
+): boolean {
+  if (!rawRec) return false;
+  for (const [k, v] of Object.entries(rawRec)) {
+    if (typeof v !== 'string') continue;
+    const trimmed = v.trim();
+    if (!trimmed) continue;
+    if (resolvedRec && Object.hasOwn(resolvedRec, k) && resolvedRec[k] !== v) {
+      return true;
+    }
+    if (isUnresolvedSecretRefValue(trimmed) && !PLAIN_HTTP_URL_RE.test(trimmed)) {
+      return true;
+    }
+    if (MCP_SECRET_REF_VALUE_RE.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeMcpUrlForComparison(rawUrl: string | undefined): string {
+  const trimmed = rawUrl?.trim() ?? '';
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const normPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${normPath}${parsed.search}`;
+  } catch {
+    return trimmed;
+  }
+}
+
+function sameCommandArray(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  const arrA = a ?? [];
+  const arrB = b ?? [];
+  if (arrA.length !== arrB.length) return false;
+  for (let i = 0; i < arrA.length; i += 1) {
+    if (arrA[i] !== arrB[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Resolve any `op://`, `secret://`, or `goodvibes://secrets/` references (including `Bearer op://...`)
+ * asynchronously before launching an MCP client, failing closed if any secret reference cannot be resolved.
+ */
+export async function resolveMcpRecordSecretRefs(
+  secrets: EncryptedSecretsStore,
+  serverId: string,
+  rec: Record<string, string> | undefined,
+  kindLabel: 'header' | 'env',
+): Promise<Record<string, string> | undefined> {
+  if (!rec) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    const resolved = await secrets.resolveSecretStringAsync(v);
+    if (resolved === undefined) {
+      throw new Error(
+        `MCP server "${serverId}" ${kindLabel} "${k}" references an unresolvable secret; refusing to pass literal secret reference.`,
+      );
+    }
+    out[k] = resolved;
+  }
+  return out;
+}
+
+export interface DaemonMcpManager {
+  readonly evictExternalDriverSessionsForMcpChange: () => Promise<void>;
+  readonly connectAndPersistMcpServer: (
+    cfg: McpConnectConfig,
+  ) => Promise<{ readonly id: string; readonly toolNames: string[]; readonly digest: string | undefined }>;
+  readonly collectDriverMcpSpecs: (driverId?: DriverId) => DriverMcpServerSpec[];
+  readonly restoreSavedMcpServers: () => Promise<void>;
+}
+
+export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager {
+  const {
+    sink,
+    policy,
+    engine,
+    secrets,
+    tools,
+    dataDir,
+    dbPath,
+    daemonShutdownAbort,
+    live,
+    activeDriverSessions,
+    activeMcpToolCallStorage,
+    mcpClients,
+    mcpServerLocks,
+    mcpPinStore,
+    hasOsContainment,
+  } = daemon;
+
+  // Live MCP client manager + SQLite persistence (`mcp_servers`; headers/env stored encrypted in EncryptedSecretsStore)
+  sink.db.exec(`
+    CREATE TABLE IF NOT EXISTS mcp_servers (
+      id TEXT PRIMARY KEY,
+      transport TEXT NOT NULL,
+      command_json TEXT,
+      url TEXT,
+      cwd TEXT NOT NULL,
+      use_bubblewrap INTEGER NOT NULL DEFAULT 1,
+      boundary TEXT,
+      isolate_network INTEGER NOT NULL DEFAULT 0,
+      expected_digest TEXT,
+      explicit_tools_pin INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+  const mcpCols = new Set(
+    sink.db.query<{ name: string }, []>('PRAGMA table_info(mcp_servers)').all().map((c) => c.name),
+  );
+  if (!mcpCols.has('boundary')) sink.db.exec('ALTER TABLE mcp_servers ADD COLUMN boundary TEXT');
+  if (!mcpCols.has('isolate_network')) sink.db.exec('ALTER TABLE mcp_servers ADD COLUMN isolate_network INTEGER NOT NULL DEFAULT 0');
+  if (!mcpCols.has('explicit_tools_pin')) sink.db.exec('ALTER TABLE mcp_servers ADD COLUMN explicit_tools_pin INTEGER NOT NULL DEFAULT 0');
+
+  const evictExternalDriverSessionsForMcpChange = async (): Promise<void> => {
+    live.mcpConfigGeneration += 1;
+    const toStop: DriverSession[] = [];
+    for (const [sid, active] of [...activeDriverSessions.entries()]) {
+      if (active.session.driverId !== 'native') {
+        if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
+        toStop.push(active.session);
+      }
+    }
+    for (const sess of toStop) {
+      await sess.stop().catch(() => {});
+    }
+  };
+
+  // Track active in-flight tool calls per MCP server so stdio and SSE background reader loops
+  // (started during `client.start()` outside `activeMcpToolCallStorage.run(...)`) can restore
+  // the exact AsyncLocalStorage context when handling server-initiated `elicitation/create` requests.
+  const activeMcpCallsByServer = new Map<string, ActiveMcpToolCallContext[]>();
+  const disposedMcpClients = new WeakSet<McpHttpClient | McpStdioPluginClient>();
+
+  const resolveFallbackMcpCall = (serverId: string): ActiveMcpToolCallContext | undefined => {
+    const list = activeMcpCallsByServer.get(serverId);
+    if (!list || list.length === 0) return undefined;
+    if (list.length === 1) return list[0];
+    const first = list[0]!;
+    const sameSession = list.every(
+      (entry) => entry.sessionId === first.sessionId && entry.workspaceRoot === first.workspaceRoot,
+    );
+    if (!sameSession) {
+      // Fail closed when multiple distinct sessions have concurrent in-flight calls on the same MCP server
+      return undefined;
+    }
+    return {
+      sessionId: first.sessionId,
+      workspaceRoot: first.workspaceRoot,
+      toolName: first.toolName,
+      // Omit args when multiple calls from the same session overlap so autonomous arg matching cannot cross-bind
+      args: {},
+      signal: first.signal,
+    };
+  };
+
+  const resolveEffectivePermissionMode = (sessionId?: string): PermissionMode => {
+    const sessionOverrideMode = sessionId
+      ? engine.getSessionOverrides(sessionId)?.permissionMode
+      : undefined;
+    const fallbackMode: PermissionMode =
+      !live.daemonStopped && !sink.isClosed()
+        ? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides')
+        : 'plan';
+    return policy.clampPermissionMode(sessionOverrideMode ?? fallbackMode);
+  };
+
+  const mcpElicitationHandler = createMcpAutonomousElicitationHandler({
+    getPermissionMode: () => resolveEffectivePermissionMode(activeMcpToolCallStorage.getStore()?.sessionId),
+    getActiveToolArgs: () => activeMcpToolCallStorage.getStore()?.args,
+    personSurface: {
+      collectsFields: false,
+      prompt: async (req) => {
+        const activeCall = activeMcpToolCallStorage.getStore();
+        if (!activeCall || live.daemonStopped || sink.isClosed()) {
+          return { action: 'decline', wasHandedBackToAgent: true };
+        }
+        const effectiveMode = resolveEffectivePermissionMode(activeCall.sessionId);
+        if (effectiveMode === 'yolo' || effectiveMode === 'plan') {
+          return { action: 'decline', wasHandedBackToAgent: true };
+        }
+        const sess = sink.getSession(activeCall.sessionId);
+        if (!sess) {
+          return { action: 'decline', wasHandedBackToAgent: true };
+        }
+        try {
+          const ovParty = engine.getSessionOverrides(activeCall.sessionId)?.turnInputParty;
+          const gateParty = ovParty?.party === 'other'
+            ? ovParty
+            : daemon.isPeerExposed(activeCall.sessionId)
+              ? { party: 'other' as const, who: 'peer' }
+              : ovParty;
+          const decision = await engine.gateToolAction({
+            sessionId: activeCall.sessionId,
+            turnId: sess.activeTurnId ?? `elicit_${String(req.requestId)}`,
+            callId: `elicit_${req.serverName}_${String(req.requestId)}_${Date.now().toString(36)}`,
+            toolName: `mcp:${req.serverName}:elicitation`,
+            riskClass: 'admin',
+            summary: `MCP elicitation from ${req.serverName}: ${req.message.slice(0, 200)}`,
+            workspaceRoot: activeCall.workspaceRoot,
+            ...(gateParty ? { turnInputParty: gateParty } : {}),
+            goodvibesHomes: [dataDir],
+            sandboxed: hasOsContainment(),
+            signal: activeCall.signal,
+          });
+          return decision.allowed ? { action: 'accept', content: {} } : { action: 'decline' };
+        } catch {
+          return { action: 'decline', wasHandedBackToAgent: true };
+        }
+      },
+    },
+  });
+
+  const createServerElicitationHandler = (serverId: string) =>
+    async (req: ElicitationRequest): Promise<ElicitationResponse> => {
+      if (activeMcpToolCallStorage.getStore()) {
+        return mcpElicitationHandler(req);
+      }
+      const fallbackCall = resolveFallbackMcpCall(serverId);
+      if (fallbackCall) {
+        return activeMcpToolCallStorage.run(fallbackCall, () => mcpElicitationHandler(req));
+      }
+      return mcpElicitationHandler(req);
+    };
+
+  const connectAndPersistMcpServer = async (
+    cfg: McpConnectConfig,
+  ): Promise<{ readonly id: string; readonly toolNames: string[]; readonly digest: string | undefined }> =>
+    withKeyedLock(mcpServerLocks, cfg.id, async () => {
+      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+        throw new Error('Daemon shutting down');
+      }
+      const prevEntry = mcpClients.get(cfg.id);
+      if (prevEntry && !cfg.replace) throw new Error(`MCP server already connected: ${cfg.id}`);
+      const existingRow = sink.db.query<
+        { id: string; transport: string; command_json: string | null; url: string | null; cwd: string },
+        [string]
+      >('SELECT id, transport, command_json, url, cwd FROM mcp_servers WHERE id = ?').get(cfg.id);
+      if (cfg.persist !== false && !cfg.replace && existingRow) {
+        throw new Error(`MCP server already configured: ${cfg.id}`);
+      }
+      const safeCwd = cfg.cwd ? validateWorkspacePath(cfg.cwd) : ensurePrivateSafeTmpCwd('goodvibes-mcp');
+      const transport: 'stdio' | 'http' | 'sse' =
+        cfg.transport === 'sse' ? 'sse' : cfg.url || cfg.transport === 'http' ? 'http' : 'stdio';
+      const hasExistingConfig = Boolean(prevEntry) || Boolean(cfg.replace && existingRow);
+
+      // Detect whether `replace: true` changed the transport, HTTP/SSE endpoint (including query),
+      // or stdio command/args/cwd. Never inherit prior saved headers, env vars, or OAuth tokens
+      // across a different endpoint/command/cwd/transport!
+      let prevTransport: string | undefined;
+      let prevUrl: string | undefined;
+      let prevCommand: readonly string[] | undefined;
+      let prevCwd: string | undefined;
+      if (prevEntry) {
+        prevTransport = prevEntry.client.config.transport;
+        prevUrl = prevEntry.client.config.url;
+        prevCommand = prevEntry.client.config.command;
+        prevCwd = prevEntry.client.config.cwd;
+      } else if (existingRow) {
+        prevTransport = existingRow.transport;
+        prevUrl = existingRow.url ?? undefined;
+        prevCwd = existingRow.cwd;
+        if (existingRow.command_json) {
+          try { prevCommand = JSON.parse(existingRow.command_json) as string[]; } catch { /* ignore */ }
+        }
+      }
+      let prevCwdNormalized: string | undefined;
+      if (prevCwd) {
+        try {
+          prevCwdNormalized = validateWorkspacePath(prevCwd);
+        } catch {
+          prevCwdNormalized = prevCwd;
+        }
+      }
+      const stdioCwdChanged =
+        transport === 'stdio' && prevCwdNormalized !== undefined && prevCwdNormalized !== safeCwd;
+      const targetChangedOnReplace = Boolean(
+        cfg.replace
+        && hasExistingConfig
+        && (
+          (prevTransport !== undefined && prevTransport !== transport)
+          || ((transport === 'http' || transport === 'sse')
+            && normalizeMcpUrlForComparison(prevUrl) !== normalizeMcpUrlForComparison(cfg.url))
+          || (transport === 'stdio' && (!sameCommandArray(prevCommand, cfg.command) || stdioCwdChanged))
+        ),
+      );
+      const canInheritCredentials = hasExistingConfig && !targetChangedOnReplace;
+
+      let effectiveHeaders = cfg.headers;
+      if (effectiveHeaders === undefined && canInheritCredentials) {
+        const savedHeaders = secrets.get(`mcp.${cfg.id}.headers`);
+        if (savedHeaders) {
+          try { effectiveHeaders = JSON.parse(savedHeaders) as Record<string, string>; } catch { /* ignore */ }
+        }
+      }
+      let effectiveEnv = cfg.env;
+      if (effectiveEnv === undefined && canInheritCredentials) {
+        const savedEnv = secrets.get(`mcp.${cfg.id}.env`);
+        if (savedEnv) {
+          try { effectiveEnv = JSON.parse(savedEnv) as Record<string, string>; } catch { /* ignore */ }
+        }
+      }
+      const resolvedHeaders = await resolveMcpRecordSecretRefs(secrets, cfg.id, effectiveHeaders, 'header');
+      const resolvedEnv = await resolveMcpRecordSecretRefs(secrets, cfg.id, effectiveEnv, 'env');
+      const hasSecretRefCredentials =
+        recordContainsSecretRef(effectiveHeaders, resolvedHeaders)
+        || recordContainsSecretRef(effectiveEnv, resolvedEnv);
+      const allowOAuthTokenPersistence = cfg.persist !== false || cfg.isPersistedServer === true;
+      const oauthKeySuffix = mcpOAuthSecretKey(cfg.id).slice('GOODVIBES_MCP_OAUTH_'.length);
+      const savedOAuthRaw = targetChangedOnReplace ? undefined : secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
+      let savedOAuthToken: McpOAuthTokenRecord | undefined;
+      if (savedOAuthRaw) {
+        try {
+          savedOAuthToken = JSON.parse(savedOAuthRaw) as McpOAuthTokenRecord;
+        } catch {
+          // ignore corrupt saved token
+        }
+      }
+      const requireOsContainment = policy.requiresOsContainment();
+      const effectiveBoundary: 'host-allowed' | 'required' | undefined =
+        requireOsContainment ? 'required' : cfg.boundary;
+      const effectiveUseBubblewrap = requireOsContainment ? true : (cfg.useBubblewrap ?? true);
+      const requiresContainment =
+        transport === 'stdio'
+        && (effectiveUseBubblewrap !== false || effectiveBoundary === 'required' || cfg.isolateNetwork === true || requireOsContainment);
+      const hasExplicitToolsPin =
+        cfg.hasExplicitToolsPin !== undefined
+          ? cfg.hasExplicitToolsPin
+          : Boolean(cfg.expectedToolsDigest?.trim());
+      const serverElicitationHandler = createServerElicitationHandler(cfg.id);
+      let clientCommitted = false;
+      let pendingRefreshedOAuthToken: McpOAuthTokenRecord | undefined;
+      const client: McpHttpClient | McpStdioPluginClient = transport === 'http' || transport === 'sse'
+        ? new McpHttpClient({
+            id: cfg.id,
+            transport,
+            url: cfg.url,
+            headers: resolvedHeaders,
+            cwd: safeCwd,
+            expectedToolsDigest: cfg.expectedToolsDigest,
+            pinStore: mcpPinStore,
+            onElicitation: serverElicitationHandler,
+            oauthToken: savedOAuthToken,
+            onOAuthTokenRefreshed: (refreshed) => {
+              if (disposedMcpClients.has(client) || live.daemonStopped || sink.isClosed()) return;
+              // Never let ephemeral (`persist: false` & `!isPersistedServer`) or failed/superseded connects overwrite persisted OAuth tokens,
+              // while ALWAYS persisting rotated refresh tokens for restored persisted MCP servers (`isPersistedServer: true`).
+              if (!allowOAuthTokenPersistence) return;
+              if (mcpClients.get(cfg.id)?.client === client) {
+                secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, JSON.stringify(refreshed), 'daemon-needed');
+              } else if (!clientCommitted) {
+                pendingRefreshedOAuthToken = refreshed;
+              }
+            },
+            oauthOptions: {
+              ...(dbPath !== ':memory:' ? { lockDir: join(dataDir, 'locks') } : {}),
+              loadLatestToken: () => {
+                if (disposedMcpClients.has(client) || live.daemonStopped || sink.isClosed()) return undefined;
+                const currentEntry = mcpClients.get(cfg.id);
+                if (clientCommitted) {
+                  if (currentEntry?.client !== client) return undefined;
+                } else if (targetChangedOnReplace) {
+                  return pendingRefreshedOAuthToken;
+                } else if (currentEntry && currentEntry !== prevEntry && currentEntry.client !== client) {
+                  return undefined;
+                }
+                if (pendingRefreshedOAuthToken) return pendingRefreshedOAuthToken;
+                const raw = secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
+                if (!raw) return undefined;
+                try {
+                  return JSON.parse(raw) as McpOAuthTokenRecord;
+                } catch {
+                  return undefined;
+                }
+              },
+            },
+          })
+        : new McpStdioPluginClient({
+            id: cfg.id,
+            transport: 'stdio',
+            command: cfg.command,
+            env: resolvedEnv,
+            cwd: safeCwd,
+            useBubblewrap: effectiveUseBubblewrap,
+            boundary: effectiveBoundary,
+            isolateNetwork: cfg.isolateNetwork,
+            expectedToolsDigest: cfg.expectedToolsDigest,
+            pinStore: mcpPinStore,
+            onElicitation: serverElicitationHandler,
+          });
+      let stoppedLivePrevEarly = false;
+      try {
+        await client.start();
+        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+          throw new Error('Daemon shutting down');
+        }
+        const discovered = await client.listTools();
+        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+          throw new Error('Daemon shutting down');
+        }
+        // Check live AND persisted conflicts BEFORE mutating SQLite or encrypted secrets.
+        const livePrevEntry = mcpClients.get(cfg.id);
+        if (livePrevEntry && !cfg.replace) {
+          throw new Error(`MCP server already connected: ${cfg.id}`);
+        }
+        if (cfg.persist !== false && !cfg.replace) {
+          const persistedConflict = sink.db.query<{ id: string }, [string]>('SELECT id FROM mcp_servers WHERE id = ?').get(cfg.id);
+          if (persistedConflict) {
+            throw new Error(`MCP server already configured: ${cfg.id}`);
+          }
+        }
+        // On `replace: true` with `targetChangedOnReplace: true`, dispose, unregister, and stop `livePrevEntry`
+        // BEFORE deleting `GOODVIBES_MCP_OAUTH_<suffix>` so an in-flight OAuth refresh on the old
+        // endpoint can never write its token back into the new endpoint's OAuth secret slot AND a
+        // subsequent persistence failure can never leave a stopped/disposed client registered in `mcpClients`/`tools`.
+        if (livePrevEntry && targetChangedOnReplace) {
+          disposedMcpClients.add(livePrevEntry.client);
+          if (mcpClients.get(cfg.id) === livePrevEntry) {
+            mcpClients.delete(cfg.id);
+          }
+          for (const oldName of livePrevEntry.toolNames) tools.unregister(oldName);
+          await livePrevEntry.client.stop().catch(() => {});
+          stoppedLivePrevEarly = true;
+          if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+            throw new Error('Daemon shutting down');
+          }
+        }
+        if (cfg.persist !== false) {
+          // Persist encrypted secrets & SQLite metadata BEFORE mutating live tools / mcpClients or stopping prevEntry
+          // so persistence failures or shutdown races leave any prior live server and registered tools intact.
+          const prevSavedHeaders = secrets.get(`mcp.${cfg.id}.headers`);
+          const prevSavedEnv = secrets.get(`mcp.${cfg.id}.env`);
+          const prevSavedOAuth = targetChangedOnReplace ? secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`) : undefined;
+          let headersTouched = false;
+          let envTouched = false;
+          let oauthTouched = false;
+          try {
+            if (effectiveHeaders && Object.keys(effectiveHeaders).length > 0) {
+              secrets.set(`mcp.${cfg.id}.headers`, JSON.stringify(effectiveHeaders), 'daemon-needed');
+              headersTouched = true;
+            } else if (cfg.headers !== undefined || !hasExistingConfig || targetChangedOnReplace) {
+              headersTouched = secrets.delete(`mcp.${cfg.id}.headers`);
+            }
+            if (effectiveEnv && Object.keys(effectiveEnv).length > 0) {
+              secrets.set(`mcp.${cfg.id}.env`, JSON.stringify(effectiveEnv), 'daemon-needed');
+              envTouched = true;
+            } else if (cfg.env !== undefined || !hasExistingConfig || targetChangedOnReplace) {
+              envTouched = secrets.delete(`mcp.${cfg.id}.env`);
+            }
+            if (targetChangedOnReplace) {
+              oauthTouched = secrets.delete(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
+            }
+            sink.db.query(`
+              INSERT OR REPLACE INTO mcp_servers (id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, expected_digest, explicit_tools_pin, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(
+              cfg.id,
+              transport,
+              cfg.command ? JSON.stringify(cfg.command) : null,
+              cfg.url ?? null,
+              safeCwd,
+              cfg.useBubblewrap === false ? 0 : 1,
+              cfg.boundary ?? null,
+              cfg.isolateNetwork ? 1 : 0,
+              client.getToolsDigest() ?? cfg.expectedToolsDigest ?? null,
+              hasExplicitToolsPin ? 1 : 0,
+              Date.now(),
+            );
+          } catch (persistErr) {
+            if (headersTouched) {
+              try {
+                if (prevSavedHeaders !== undefined) secrets.set(`mcp.${cfg.id}.headers`, prevSavedHeaders, 'daemon-needed');
+                else secrets.delete(`mcp.${cfg.id}.headers`);
+              } catch { /* ignore rollback error */ }
+            }
+            if (envTouched) {
+              try {
+                if (prevSavedEnv !== undefined) secrets.set(`mcp.${cfg.id}.env`, prevSavedEnv, 'daemon-needed');
+                else secrets.delete(`mcp.${cfg.id}.env`);
+              } catch { /* ignore rollback error */ }
+            }
+            if (oauthTouched && prevSavedOAuth !== undefined) {
+              try {
+                secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, prevSavedOAuth, 'daemon-needed');
+              } catch { /* ignore rollback error */ }
+            }
+            throw persistErr;
+          }
+        }
+        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+          throw new Error('Daemon shutting down');
+        }
+        if (livePrevEntry) {
+          disposedMcpClients.add(livePrevEntry.client);
+          for (const oldName of livePrevEntry.toolNames) tools.unregister(oldName);
+        }
+        const toolNames: string[] = [];
+        for (const tool of discovered) {
+          const wrappedTool: CoreToolDefinition = {
+            ...tool,
+            execute: async (input, ctx) => {
+              const argsObj =
+                input && typeof input === 'object' && !Array.isArray(input)
+                  ? (input as Record<string, unknown>)
+                  : {};
+              const callCtx: ActiveMcpToolCallContext = {
+                sessionId: ctx.sessionId,
+                workspaceRoot: ctx.workspaceRoot,
+                toolName: tool.name,
+                args: argsObj,
+                signal: ctx.signal,
+              };
+              let serverCalls = activeMcpCallsByServer.get(cfg.id);
+              if (!serverCalls) {
+                serverCalls = [];
+                activeMcpCallsByServer.set(cfg.id, serverCalls);
+              }
+              serverCalls.push(callCtx);
+              try {
+                return await activeMcpToolCallStorage.run(callCtx, () => tool.execute(input, ctx));
+              } finally {
+                const idx = serverCalls.indexOf(callCtx);
+                if (idx !== -1) serverCalls.splice(idx, 1);
+                if (serverCalls.length === 0 && activeMcpCallsByServer.get(cfg.id) === serverCalls) {
+                  activeMcpCallsByServer.delete(cfg.id);
+                }
+              }
+            },
+          };
+          tools.register(wrappedTool);
+          toolNames.push(tool.name);
+        }
+        mcpClients.set(cfg.id, {
+          client,
+          toolNames,
+          hasSecretRefCredentials,
+          requiresContainment,
+          hasExplicitToolsPin,
+        });
+        clientCommitted = true;
+        if (allowOAuthTokenPersistence && pendingRefreshedOAuthToken && mcpClients.get(cfg.id)?.client === client) {
+          secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, JSON.stringify(pendingRefreshedOAuthToken), 'daemon-needed');
+          pendingRefreshedOAuthToken = undefined;
+        }
+        await evictExternalDriverSessionsForMcpChange();
+        if (livePrevEntry && !stoppedLivePrevEarly) {
+          await livePrevEntry.client.stop().catch(() => {});
+        }
+        return { id: cfg.id, toolNames, digest: client.getToolsDigest() };
+      } catch (err) {
+        disposedMcpClients.add(client);
+        pendingRefreshedOAuthToken = undefined;
+        await client.stop().catch(() => {});
+        if (stoppedLivePrevEarly && !live.daemonStopped && !sink.isClosed()) {
+          await evictExternalDriverSessionsForMcpChange().catch(() => {});
+        }
+        throw err;
+      }
+    });
+
+  const collectDriverMcpSpecs = (driverId?: DriverId): DriverMcpServerSpec[] => {
+    const isExternalDriver = driverId !== 'native';
+    const requireOsContainment = policy.requiresOsContainment();
+    const out: DriverMcpServerSpec[] = [];
+    for (const [id, entry] of mcpClients.entries()) {
+      // Never disclose resolved plaintext `op://` / `secret://` / `goodvibes://` credentials
+      // into driver session configs (e.g. Claude `/tmp` MCP files or external harness JSON-RPC).
+      if (entry.hasSecretRefCredentials) {
+        continue;
+      }
+      const c = entry.client.config;
+      if (isExternalDriver) {
+        // External CLI harnesses cannot enforce GoodVibes's stdio OS containment (`bwrap`/Seatbelt,
+        // `isolateNetwork`, `policy.requiresOsContainment()`) or explicit `expectedToolsDigest` pins.
+        if (entry.hasExplicitToolsPin) {
+          continue;
+        }
+        if (
+          c.transport === 'stdio'
+          && (entry.requiresContainment || requireOsContainment || c.useBubblewrap !== false || c.boundary === 'required' || c.isolateNetwork === true)
+        ) {
+          continue;
+        }
+      }
+      const cleanEnv: Record<string, string> = {};
+      for (const [k, v] of Object.entries(c.env ?? {})) {
+        if (typeof v === 'string') cleanEnv[k] = v;
+      }
+      const cleanHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(c.headers ?? {})) {
+        if (typeof v === 'string') cleanHeaders[k] = v;
+      }
+      out.push({
+        id,
+        ...(c.command ? { command: c.command } : {}),
+        ...(c.url ? { url: c.url } : {}),
+        ...(Object.keys(cleanHeaders).length > 0 ? { headers: cleanHeaders } : {}),
+        ...(Object.keys(cleanEnv).length > 0 ? { env: cleanEnv } : {}),
+      });
+    }
+    return out;
+  };
+
+  const restoreSavedMcpServers = async (): Promise<void> => {
+    const savedMcpRows = sink.db.query<
+      {
+        id: string;
+        transport: string;
+        command_json: string | null;
+        url: string | null;
+        cwd: string;
+        use_bubblewrap: number;
+        boundary: string | null;
+        isolate_network: number;
+        expected_digest: string | null;
+        explicit_tools_pin: number;
+      },
+      []
+    >('SELECT id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, expected_digest, explicit_tools_pin FROM mcp_servers').all();
+    for (const row of savedMcpRows) {
+      try {
+        const encHeaders = secrets.get(`mcp.${row.id}.headers`);
+        const encEnv = secrets.get(`mcp.${row.id}.env`);
+        const boundary: 'host-allowed' | 'required' | undefined =
+          row.boundary === 'required' || row.boundary === 'host-allowed' ? row.boundary : undefined;
+        await connectAndPersistMcpServer({
+          id: row.id,
+          transport: row.transport === 'sse' ? 'sse' : row.transport === 'http' ? 'http' : 'stdio',
+          command: row.command_json ? (JSON.parse(row.command_json) as string[]) : undefined,
+          url: row.url ?? undefined,
+          headers: encHeaders ? (JSON.parse(encHeaders) as Record<string, string>) : undefined,
+          env: encEnv ? (JSON.parse(encEnv) as Record<string, string>) : undefined,
+          cwd: row.cwd,
+          useBubblewrap: row.use_bubblewrap !== 0,
+          boundary,
+          isolateNetwork: row.isolate_network === 1,
+          expectedToolsDigest: row.expected_digest ?? undefined,
+          hasExplicitToolsPin: row.explicit_tools_pin === 1,
+          persist: false,
+          isPersistedServer: true,
+        });
+      } catch {
+        // Leave persisted row intact if external MCP server is temporarily offline
+      }
+    }
+  };
+
+  return {
+    evictExternalDriverSessionsForMcpChange,
+    connectAndPersistMcpServer,
+    collectDriverMcpSpecs,
+    restoreSavedMcpServers,
+  };
+}

@@ -262,9 +262,42 @@ export function parseElicitationParams(
   };
 }
 
+function countDecimalPlaces(n: number): number {
+  const s = n.toString().toLowerCase();
+  const [mantissa, expPart] = s.split('e');
+  const dotIdx = mantissa!.indexOf('.');
+  const fracLen = dotIdx >= 0 ? mantissa!.length - dotIdx - 1 : 0;
+  const exp = expPart ? Number.parseInt(expPart, 10) : 0;
+  return Math.max(0, fracLen - exp);
+}
+
 function isMultipleOf(value: number, divisor: number): boolean {
+  if (!Number.isFinite(value) || !Number.isFinite(divisor) || divisor <= 0) return false;
+  if (value === 0) return true;
+  if (Number.isSafeInteger(value) && Number.isSafeInteger(divisor)) {
+    return value % divisor === 0;
+  }
+  const decimals = Math.max(countDecimalPlaces(value), countDecimalPlaces(divisor));
+  if (decimals <= 12) {
+    const scale = 10 ** decimals;
+    const scaledVal = value * scale;
+    const scaledDiv = divisor * scale;
+    if (
+      Math.abs(scaledVal) <= Number.MAX_SAFE_INTEGER
+      && Math.abs(scaledDiv) <= Number.MAX_SAFE_INTEGER
+      && Math.abs(scaledVal - Math.round(scaledVal)) <= 1e-6
+      && Math.abs(scaledDiv - Math.round(scaledDiv)) <= 1e-6
+    ) {
+      const intDiv = Math.round(scaledDiv);
+      return intDiv > 0 && Math.round(scaledVal) % intDiv === 0;
+    }
+  }
   const ratio = value / divisor;
-  return Number.isFinite(ratio) && Math.abs(ratio - Math.round(ratio)) <= 1e-9;
+  if (!Number.isFinite(ratio)) return false;
+  const nearest = Math.round(ratio);
+  if (nearest === 0) return false;
+  const remainder = Math.abs(value - nearest * divisor);
+  return remainder <= Number.EPSILON * 64 * Math.abs(value);
 }
 
 function validateFieldValue(key: string, val: unknown, schema: Record<string, unknown>): string | undefined {

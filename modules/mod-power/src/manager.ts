@@ -56,6 +56,8 @@ const MIN_WORK_INHIBIT_MINUTES = 1;
 const MAX_WORK_INHIBIT_MINUTES = 1_440;
 const MAX_RAPID_HANDLE_LOSSES = 3;
 const RAPID_HANDLE_LOSS_WINDOW_MS = 30_000;
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+const DEFAULT_POWER_SOURCE_POLL_INTERVAL_MS = 10_000;
 
 const VALID_POLICY_MODES: ReadonlySet<string> = new Set<KeepAwakePolicyMode>([
   'off',
@@ -118,6 +120,7 @@ export interface PowerManagerOptions {
   readonly enableClockJump?: boolean | undefined;
   readonly clockJumpIntervalMs?: number | undefined;
   readonly clockJumpThresholdMs?: number | undefined;
+  readonly powerSourcePollIntervalMs?: number | undefined;
   readonly sleepEdgeDebounceMs?: number | undefined;
   readonly maxSleepListeners?: number | undefined;
   readonly maxSleepHistory?: number | undefined;
@@ -196,6 +199,8 @@ export class PowerManager {
   private workHeldSince: number | null = null;
   private workCapTimer: ReturnType<typeof setTimeout> | null = null;
   private workCapDeadlineMs: number | null = null;
+  private powerSourcePollTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly powerSourcePollIntervalMs: number;
   private readonly cappedWork = new Set<string>();
   private workLossCount = 0;
   private workLastLossAt = 0;
@@ -225,6 +230,10 @@ export class PowerManager {
     this.now = this.options.now ?? Date.now;
     this.setTimer = this.options.timers?.setTimeout ?? setTimeout;
     this.clearTimer = this.options.timers?.clearTimeout ?? clearTimeout;
+    this.powerSourcePollIntervalMs =
+      this.options.powerSourcePollIntervalMs !== undefined && Number.isFinite(this.options.powerSourcePollIntervalMs)
+        ? Math.max(0, Math.floor(this.options.powerSourcePollIntervalMs))
+        : DEFAULT_POWER_SOURCE_POLL_INTERVAL_MS;
     this.baseConfiguredDefaultLeaseTtlMs =
       this.options.policy?.defaultLeaseTtlMs !== undefined
       && Number.isFinite(this.options.policy.defaultLeaseTtlMs)
@@ -344,17 +353,19 @@ export class PowerManager {
       for (const unsub of this.configUnsubscribes.splice(0)) {
         try { unsub(); } catch { /* ignore */ }
       }
-      try { this.sleepEdge.stop(); } catch { /* ignore */ }
+      try { await this.sleepEdge.stop(); } catch { /* ignore */ }
       const unregisterExit = this.unregisterExitHooks;
       this.unregisterExitHooks = null;
       try { unregisterExit?.(); } catch { /* ignore */ }
       try { this.clearWorkCapTimer(); } catch { /* ignore */ }
+      try { this.clearPowerSourcePollTimer(); } catch { /* ignore */ }
       this.ownerKeepAwakeEnabled = false;
       this.keepAwakePersistFailed = false;
       this.blockedByBattery = false;
       this.batteryNote = null;
       await this.enqueue(async () => {
         try { this.clearWorkCapTimer(); } catch { /* ignore */ }
+        try { this.clearPowerSourcePollTimer(); } catch { /* ignore */ }
         const w = this.workHandle;
         const k = this.keepAwakeHandle;
         this.workHandle = null;
@@ -411,7 +422,7 @@ export class PowerManager {
         }
       }
       try {
-        this.sleepEdge.stop();
+        await this.sleepEdge.stop();
       } catch {
         // Best-effort sleep-edge teardown
       }
@@ -435,12 +446,22 @@ export class PowerManager {
       } catch {
         // Best-effort work cap timer cleanup
       }
+      try {
+        this.clearPowerSourcePollTimer();
+      } catch {
+        // Best-effort power source poll timer cleanup
+      }
 
       await this.enqueue(async () => {
         try {
           this.clearWorkCapTimer();
         } catch {
           // Best-effort re-clear in case an in-flight transition re-armed the cap timer
+        }
+        try {
+          this.clearPowerSourcePollTimer();
+        } catch {
+          // Best-effort re-clear in case an in-flight transition re-armed the poll timer
         }
         const w = this.workHandle;
         const k = this.keepAwakeHandle;
@@ -663,7 +684,7 @@ export class PowerManager {
     if (this.stopped) return;
     const key = id.trim();
     if (!key) return;
-    if (this.workSignals.holdNamed(key, reason)) {
+    if (this.workSignals.holdNamed(key, reason, this.cappedWork)) {
       void this.enqueue(() => this.reconcileAll());
     }
   }
@@ -948,6 +969,59 @@ export class PowerManager {
     this.workCapDeadlineMs = null;
   }
 
+  private clearPowerSourcePollTimer(): void {
+    if (this.powerSourcePollTimer !== null) {
+      this.clearTimer(this.powerSourcePollTimer);
+      this.powerSourcePollTimer = null;
+    }
+  }
+
+  private shouldPollPowerSource(): boolean {
+    if (this.stopped || !this.started) return false;
+    if (this.policy.mode === 'off') return false;
+    if (this.powerSourcePollIntervalMs <= 0) return false;
+    if (!this.seam.readPowerSource) return false;
+    const hasWorkDemand =
+      this.policy.inhibitWhileWorking
+      && (this.policy.mode === 'while-active' || this.policy.mode === 'always-while-remote-enabled')
+      && this.workSignals.hasActiveWork(this.cappedWork);
+    const hasAlwaysRemoteDemand =
+      this.policy.mode === 'always-while-remote-enabled' && this.policy.remoteEnabled;
+    return (
+      this.workHandle !== null
+      || this.keepAwakeHandle !== null
+      || this.blockedByBattery
+      || this.ownerKeepAwakeEnabled
+      || hasAlwaysRemoteDemand
+      || this.leaseStore.list().length > 0
+      || hasWorkDemand
+    );
+  }
+
+  private syncPowerSourcePollTimer(): void {
+    if (!this.shouldPollPowerSource()) {
+      this.clearPowerSourcePollTimer();
+      return;
+    }
+    if (this.powerSourcePollTimer !== null) return;
+    const delayMs = Math.min(MAX_TIMER_DELAY_MS, Math.max(1, this.powerSourcePollIntervalMs));
+    this.powerSourcePollTimer = this.setTimer(() => {
+      this.powerSourcePollTimer = null;
+      void this.enqueue(async () => {
+        if (!this.shouldPollPowerSource()) return;
+        const prev = this.powerSource;
+        const next = await this.refreshPowerSource();
+        if (this.stopped) return;
+        if (next !== prev) {
+          await this.reconcileAll();
+        } else {
+          this.syncPowerSourcePollTimer();
+        }
+      });
+    }, delayMs);
+    (this.powerSourcePollTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
   private computeWorkCapDeadlineMs(): number | null {
     if (!this.workHandle) return null;
     const anchor = this.workSignals.earliestUncappedStartedAt(this.cappedWork) ?? this.workHeldSince;
@@ -1126,6 +1200,7 @@ export class PowerManager {
       }
     }
 
+    this.syncPowerSourcePollTimer();
     this.emitState();
   }
 
@@ -1190,7 +1265,7 @@ export class PowerManager {
     const nowMs = this.now();
     const anchor = this.workSignals.earliestUncappedStartedAt(this.cappedWork) ?? this.workHeldSince ?? nowMs;
     const deadlineMs = anchor + capMs;
-    const delayMs = Math.max(0, deadlineMs - nowMs);
+    const delayMs = Math.min(MAX_TIMER_DELAY_MS, Math.max(0, deadlineMs - nowMs));
     this.workCapDeadlineMs = deadlineMs;
     this.workCapTimer = this.setTimer(() => {
       this.workCapTimer = null;

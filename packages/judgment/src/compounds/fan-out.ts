@@ -1,7 +1,7 @@
 import type { AnyReading, Battery, BatteryItems, ReadingFor } from '../batteries/battery.ts';
 import { readItem } from '../batteries/battery.ts';
 import { recordAction, recordReadings, type CallOptions } from '../batteries/asking.ts';
-import type { EntryType, JudgmentPort, JudgmentResult, Question, Questions } from '../port/types.ts';
+import { resolveYesNoBandForPort, type EntryType, type JudgmentPort, type JudgmentResult, type Question, type Questions } from '../port/types.ts';
 import { prefixInstructions } from '../port/shared-context.ts';
 
 type WireAnswers = JudgmentResult<Questions>['answers'];
@@ -42,10 +42,10 @@ function selectedItems(parts: Parts, only: Readonly<Record<string, readonly stri
     if (!Object.hasOwn(parts, part)) throw new RangeError(`fan-out has no part "${part}"`);
   }
   return Object.fromEntries(Object.entries(parts).map(([part, battery]) => {
-    const selected = only[part] ?? Object.keys(battery.items);
+    const selected = (Object.hasOwn(only, part) ? only[part] : undefined) ?? Object.keys(battery.items);
     if (selected.length === 0 || new Set(selected).size !== selected.length) throw new RangeError(`fan-out part "${part}" needs unique selected questions`);
     return [part, Object.fromEntries(selected.map(item => {
-      const spec = battery.items[item];
+      const spec = Object.hasOwn(battery.items, item) ? battery.items[item] : undefined;
       if (spec === undefined) throw new RangeError(`fan-out part "${part}" has no question "${item}"`);
       return [item, spec];
     }))];
@@ -89,12 +89,25 @@ function mergedQuestions(parts: Parts, selected: Readonly<Record<string, Battery
   return { questions, without };
 }
 
-function readParts(parts: Readonly<Record<string, BatteryItems>>, answers: WireAnswers): PartReadings {
+function readParts(
+  port: JudgmentPort,
+  batteries: Parts,
+  parts: Readonly<Record<string, BatteryItems>>,
+  answers: WireAnswers,
+): PartReadings {
   return Object.fromEntries(
-    Object.entries(parts).map(([part, items]) => [
-      part,
-      Object.fromEntries(Object.entries(items).map(([item, spec]) => [item, readItem(spec, answers[questionKey(part, item)])])),
-    ]),
+    Object.entries(parts).map(([part, items]) => {
+      const batteryName = batteries[part]!.name;
+      return [
+        part,
+        Object.fromEntries(Object.entries(items).map(([item, spec]) => {
+          const bandOverride = spec.kind === 'yes-no'
+            ? resolveYesNoBandForPort(port, batteryName, item, spec.band)
+            : undefined;
+          return [item, readItem(spec, answers[questionKey(part, item)], bandOverride)];
+        })),
+      ];
+    }),
   );
 }
 
@@ -141,7 +154,7 @@ export async function fanOut<const P extends Parts, const Only extends Selection
     },
   });
   options.signal?.throwIfAborted();
-  const readings = readParts(selected, result.answers);
+  const readings = readParts(port, parts, selected, result.answers);
   recordReadings(port, result, { readings, batteries });
   return { result, readings: readings as FannedReadings<P, Only>, decisionId: result.decisionId, recordAction: (action) => recordAction(port, result.decisionId, action) };
 }

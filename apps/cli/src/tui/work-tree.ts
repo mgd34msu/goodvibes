@@ -549,12 +549,19 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       const visible = ev.bodyLines.slice(0, cap);
       for (const bLine of visible) {
         const contPrefix = buildGutterCells(cRow, glyphs, isFocused);
+        const insetCells = stringToLine('  ', { width: 2, chrome: true });
         const safeBody = stripAllAnsi(bLine).replace(/[\r\n]+/g, ' ');
-        const bodyCells = stringToLine(`  ${truncateDisplay(safeBody, Math.max(4, textWidth - 4))}`, { width: textWidth, verbatim: true });
+        const bodyCells = stringToLine(
+          truncateDisplay(safeBody, Math.max(4, textWidth - 4)),
+          { width: Math.max(1, textWidth - 2), verbatim: true },
+        );
+        for (const c of insetCells) {
+          if (!c.bg) c.bg = bodyBg;
+        }
         for (const c of bodyCells) {
           if (!c.bg) c.bg = bodyBg;
         }
-        lines.push(finalizeRow([...contPrefix, ...bodyCells]));
+        lines.push(finalizeRow([...contPrefix, ...insetCells, ...bodyCells]));
       }
       if (ev.bodyLines.length > visible.length) {
         const remaining = ev.bodyLines.length - visible.length;

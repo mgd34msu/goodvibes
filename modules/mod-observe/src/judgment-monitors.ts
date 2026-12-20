@@ -54,6 +54,8 @@ export interface JudgmentAccuracySummary {
   readonly answeredEntries: number;
   readonly truthCheckedEntries: number;
   readonly batteries: readonly BatteryAccuracyReport[];
+  readonly truncated?: boolean | undefined;
+  readonly entryLimit?: number | undefined;
 }
 
 export interface DriftWindow {
@@ -79,6 +81,8 @@ export interface JudgmentDriftSummary {
   readonly batteries: readonly BatteryDriftReport[];
   readonly statistical: StatisticalDriftReport;
   readonly anyDrift: boolean;
+  readonly truncated?: boolean | undefined;
+  readonly entryLimit?: number | undefined;
 }
 
 export interface DriftWindowOptions {
@@ -301,9 +305,15 @@ export function computeJudgmentDrift(
     byBattery.set(r.battery, list);
   }
 
-  const outcomeThreshold = options.outcomeShiftThreshold ?? DEFAULT_OUTCOME_SHIFT;
-  const signalThreshold = options.signalShiftThreshold ?? DEFAULT_SIGNAL_SHIFT;
-  const minReadings = Math.max(1, options.minReadings ?? DEFAULT_MIN_READINGS);
+  const outcomeThreshold = typeof options.outcomeShiftThreshold === 'number' && Number.isFinite(options.outcomeShiftThreshold) && options.outcomeShiftThreshold >= 0
+    ? options.outcomeShiftThreshold
+    : DEFAULT_OUTCOME_SHIFT;
+  const signalThreshold = typeof options.signalShiftThreshold === 'number' && Number.isFinite(options.signalShiftThreshold) && options.signalShiftThreshold >= 0
+    ? options.signalShiftThreshold
+    : DEFAULT_SIGNAL_SHIFT;
+  const minReadings = typeof options.minReadings === 'number' && Number.isFinite(options.minReadings)
+    ? Math.max(1, Math.min(100_000, Math.floor(options.minReadings)))
+    : DEFAULT_MIN_READINGS;
 
   const batteries: BatteryDriftReport[] = [];
 
@@ -327,14 +337,27 @@ export function computeJudgmentDrift(
       if (r.atMs > last) last = r.atMs;
     }
 
+    const MAX_DRIFT_WINDOW_MS = 365 * 86_400_000;
+    const MAX_JS_DATE_MS = 8_640_000_000_000_000;
+    const safeIsoFromMs = (ms: number): string => {
+      const finite = Number.isFinite(ms) ? ms : 0;
+      const clamped = Math.max(-MAX_JS_DATE_MS, Math.min(MAX_JS_DATE_MS, finite));
+      return new Date(clamped).toISOString();
+    };
+
     let start: number;
     let length: number;
     if (options.windows !== undefined) {
-      const count = Math.max(1, Math.floor(options.windows));
+      const rawCount = Number.isFinite(options.windows) ? options.windows : 1;
+      const count = Math.max(1, Math.min(365, Math.floor(rawCount)));
       start = first;
       length = Math.max(1, Math.ceil((last - first + 1) / count));
     } else {
-      length = Math.max(1, options.windowMs ?? DEFAULT_DRIFT_WINDOW_MS);
+      const rawWin = options.windowMs;
+      const clampedWin = typeof rawWin === 'number' && Number.isFinite(rawWin) && rawWin >= 1
+        ? Math.min(MAX_DRIFT_WINDOW_MS, Math.floor(rawWin))
+        : DEFAULT_DRIFT_WINDOW_MS;
+      length = Math.max(1, clampedWin);
       start = Math.floor(first / length) * length;
     }
 
@@ -358,8 +381,8 @@ export function computeJudgmentDrift(
       const mix: Record<Outcome, number> = { act: 0, confirm: 0, escalate: 0 };
       for (const r of bucket) mix[r.outcome] += 1;
       const stats: Omit<DriftWindow, 'changed' | 'reasons'> = {
-        from: new Date(fromMs).toISOString(),
-        to: new Date(toMs).toISOString(),
+        from: safeIsoFromMs(fromMs),
+        to: safeIsoFromMs(toMs),
         readings: count,
         meanSignal: bucket.reduce((s, r) => s + r.signal, 0) / count,
         signalBins: CONFIDENCE_BIN_FLOORS.map((floor, i) => {
@@ -424,35 +447,39 @@ export function evaluateVolumeBreaches(
 ): JudgmentVolumeBreach[] {
   const breaches: JudgmentVolumeBreach[] = [];
   for (const budget of budgets) {
-    const seenIdentities = new Set<string>();
-    let total = 0;
+    const countByIdentity = new Map<string, number>();
     for (const entry of entries) {
       if (budget.scope === 'battery' && entry.context.battery !== budget.match) continue;
       if (budget.scope === 'site' && entry.context.site !== budget.match) continue;
       const identity = ('status' in entry ? entry.lineage?.logicalRequestId : entry.volume.logicalRequestId) ?? entry.id;
-      if (seenIdentities.has(identity)) continue;
-      seenIdentities.add(identity);
+      let entryCount = 0;
       if (budget.kind === 'decisions') {
-        total += 1;
+        entryCount = 1;
       } else if ('volume' in entry && entry.volume) {
         if (budget.kind === 'wireAttempts') {
-          total += entry.volume.wireAttempts;
+          entryCount = entry.volume.wireAttempts;
         } else if (budget.kind === 'unknownDispatchAttempts') {
-          total += entry.volume.unknownDispatchAttempts + entry.volume.callsWithoutAttemptEvidence;
+          entryCount = entry.volume.unknownDispatchAttempts + entry.volume.callsWithoutAttemptEvidence;
         }
       } else if ('status' in entry) {
         const lineage = entry.lineage;
         if (!lineage || (lineage.attempts.length === 0 && !lineage.omittedAttempts)) {
           if (budget.kind === 'unknownDispatchAttempts') {
-            total += 1;
+            entryCount = 1;
           }
         } else if (budget.kind === 'wireAttempts') {
-          total += lineage.attempts.filter((a) => a.dispatched === true).length;
+          entryCount = lineage.attempts.filter((a) => a.dispatched === true).length;
         } else if (budget.kind === 'unknownDispatchAttempts') {
-          total += lineage.attempts.filter((a) => a.dispatched === undefined).length + (lineage.omittedAttempts ?? 0);
+          entryCount = lineage.attempts.filter((a) => a.dispatched === undefined).length + (lineage.omittedAttempts ?? 0);
         }
       }
+      const prev = countByIdentity.get(identity);
+      if (prev === undefined || entryCount > prev) {
+        countByIdentity.set(identity, entryCount);
+      }
     }
+    let total = 0;
+    for (const c of countByIdentity.values()) total += c;
     if (total > budget.maximum) {
       breaches.push({
         budget: budget.name,
@@ -473,10 +500,27 @@ function failureReason(error: unknown): string {
   return typeof code === 'string' && /^[A-Z0-9_]{3,40}$/.test(code) ? code : error.name;
 }
 
+function clampMonitorInt(value: number | undefined, fallback: number, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
 export function validateVolumeBudgets(budgets: readonly JudgmentVolumeBudget[]): void {
   for (const b of budgets) {
+    if (typeof b.name !== 'string' || b.name.trim().length === 0) {
+      throw new Error('Volume budget requires a non-empty name');
+    }
+    if (b.scope !== 'total' && b.scope !== 'battery' && b.scope !== 'site') {
+      throw new Error(`Volume budget "${b.name}" has invalid scope "${String(b.scope)}"`);
+    }
     if ((b.scope === 'battery' || b.scope === 'site') && (!b.match || b.match.trim().length === 0)) {
       throw new Error(`Volume budget "${b.name}" with scope "${b.scope}" requires a non-empty match value`);
+    }
+    if (b.kind !== 'decisions' && b.kind !== 'wireAttempts' && b.kind !== 'unknownDispatchAttempts') {
+      throw new Error(`Volume budget "${b.name}" has invalid metric kind "${String(b.kind)}"`);
+    }
+    if (typeof b.maximum !== 'number' || !Number.isFinite(b.maximum) || b.maximum < 0) {
+      throw new Error(`Volume budget "${b.name}" maximum must be a finite non-negative number`);
     }
   }
 }
@@ -508,9 +552,9 @@ export class JudgmentVolumeMonitor {
     this.settings = {
       enabled: options.settings?.enabled ?? false,
       budgets: options.settings?.budgets ?? [],
-      intervalMs: Math.max(1_000, Math.min(options.settings?.intervalMs ?? 60_000, 86_400_000)),
-      windowMs: Math.max(1_000, Math.min(options.settings?.windowMs ?? 3_600_000, 30 * 86_400_000)),
-      limit: Math.max(1, Math.min(options.settings?.limit ?? 10_000, 100_000)),
+      intervalMs: clampMonitorInt(options.settings?.intervalMs, 60_000, 1_000, 86_400_000),
+      windowMs: clampMonitorInt(options.settings?.windowMs, 3_600_000, 1_000, 30 * 86_400_000),
+      limit: clampMonitorInt(options.settings?.limit, 10_000, 1, 100_000),
     };
   }
 
@@ -518,15 +562,21 @@ export class JudgmentVolumeMonitor {
     if (settings.budgets) {
       validateVolumeBudgets(settings.budgets);
     }
-    this.settings = {
+    const prev = this.settings;
+    const next: JudgmentVolumeMonitorSettings = {
       enabled: settings.enabled ?? this.settings.enabled,
       budgets: settings.budgets ?? this.settings.budgets,
-      intervalMs: Math.max(1_000, Math.min(settings.intervalMs ?? this.settings.intervalMs, 86_400_000)),
-      windowMs: Math.max(1_000, Math.min(settings.windowMs ?? this.settings.windowMs, 30 * 86_400_000)),
-      limit: Math.max(1, Math.min(settings.limit ?? this.settings.limit, 100_000)),
+      intervalMs: clampMonitorInt(settings.intervalMs, this.settings.intervalMs, 1_000, 86_400_000),
+      windowMs: clampMonitorInt(settings.windowMs, this.settings.windowMs, 1_000, 30 * 86_400_000),
+      limit: clampMonitorInt(settings.limit, this.settings.limit, 1, 100_000),
     };
-    this.stop();
-    if (this.settings.enabled && this.settings.budgets.length > 0 && !this.disposed) {
+    this.settings = next;
+    const shouldRun = next.enabled && next.budgets.length > 0 && !this.disposed;
+    const wasRunning = this.timer !== null;
+    const intervalChanged = prev.intervalMs !== next.intervalMs;
+    if (!shouldRun) {
+      this.stop();
+    } else if (!wasRunning || intervalChanged) {
       this.start();
     }
     return this.settings;
@@ -559,13 +609,13 @@ export class JudgmentVolumeMonitor {
 
     try {
       if (!this.disposed) {
+        this.latestAlert = alert;
         const sig = alert.kind === 'budget-exceeded'
           ? JSON.stringify(alert.breaches.map((b) => [b.budget, b.kind, b.maximum]).sort())
           : alert.kind;
         const previous = this.lastSignature;
         if (sig !== previous) {
           this.lastSignature = sig;
-          this.latestAlert = alert;
           // Do not emit an initial 'recovered' alert on first healthy check
           if (!(previous === undefined && alert.kind === 'recovered')) {
             try {

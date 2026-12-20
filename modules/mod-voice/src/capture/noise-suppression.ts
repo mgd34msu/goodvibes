@@ -5,7 +5,19 @@ import {
 } from './speexdsp-wasm.ts';
 
 export const CAPTURE_SAMPLE_RATE = 16_000;
+export const MIN_CAPTURE_SAMPLE_RATE = 8_000;
+export const MAX_CAPTURE_SAMPLE_RATE = 192_000;
 export const SPEEX_BLOCK_SAMPLES = 320; // 20 ms at 16 kHz
+const MAX_SPEEX_FRAME_SAMPLES = 16_384;
+
+export function validateCaptureSampleRate(sampleRate: number): number {
+  if (!Number.isInteger(sampleRate) || sampleRate < MIN_CAPTURE_SAMPLE_RATE || sampleRate > MAX_CAPTURE_SAMPLE_RATE) {
+    throw new RangeError(
+      `Invalid audio sampleRate ${String(sampleRate)}: expected an integer between ${MIN_CAPTURE_SAMPLE_RATE} and ${MAX_CAPTURE_SAMPLE_RATE} Hz.`,
+    );
+  }
+  return sampleRate;
+}
 
 export const SPEEXDSP_PREPROCESS = {
   component: 'SpeexDSP',
@@ -88,10 +100,10 @@ export async function createSpeexNoiseSuppression(options: {
   const sup = noiseSuppressionSupport();
   if (!sup.supported) throw new Error(sup.reason);
   const frameSamples = options.frameSamples;
-  if (!Number.isInteger(frameSamples) || frameSamples <= 0 || frameSamples % 2 !== 0) {
-    throw new Error(`Noise suppression requires an even positive frame size (got ${frameSamples})`);
+  if (!Number.isInteger(frameSamples) || frameSamples <= 0 || frameSamples > MAX_SPEEX_FRAME_SAMPLES || frameSamples % 2 !== 0) {
+    throw new Error(`Noise suppression requires an even positive frame size <= ${MAX_SPEEX_FRAME_SAMPLES} (got ${frameSamples})`);
   }
-  const sampleRate = options.sampleRate ?? CAPTURE_SAMPLE_RATE;
+  const sampleRate = validateCaptureSampleRate(options.sampleRate ?? CAPTURE_SAMPLE_RATE);
   const mod = await compileSpeexModule();
   const instance = await WebAssembly.instantiate(mod, {});
   const exports = instance.exports as unknown as SpeexModuleExports;
@@ -101,17 +113,43 @@ export async function createSpeexNoiseSuppression(options: {
   }
   const blockSamples = blockSamplesFor(frameSamples);
   const handle = exports.gv_speex_create(blockSamples, sampleRate);
-  if (handle === 0) {
+  if (!Number.isInteger(handle) || handle <= 0) {
     throw new Error(`SpeexDSP refused ${blockSamples}-sample block at ${sampleRate} Hz`);
   }
-  const blockPointer = exports.gv_speex_block(handle);
-  const suppressionDb = exports.gv_speex_noise_suppress_db(handle);
+  let blockPointer: number;
+  let suppressionDb: number;
+  const blockByteLength = blockSamples * Int16Array.BYTES_PER_ELEMENT;
+  try {
+    const reportedBlockSamples = exports.gv_speex_block_samples(handle);
+    if (!Number.isInteger(reportedBlockSamples) || reportedBlockSamples !== blockSamples) {
+      throw new Error(
+        `SpeexDSP WASM block sample mismatch: module reported ${String(reportedBlockSamples)}, expected ${blockSamples}`,
+      );
+    }
+    blockPointer = exports.gv_speex_block(handle);
+    if (
+      !Number.isInteger(blockPointer)
+      || blockPointer <= 0
+      || blockPointer % Int16Array.BYTES_PER_ELEMENT !== 0
+      || blockPointer + blockByteLength > exports.memory.buffer.byteLength
+    ) {
+      throw new Error(`SpeexDSP WASM returned out-of-bounds or misaligned block pointer (${String(blockPointer)})`);
+    }
+    suppressionDb = exports.gv_speex_noise_suppress_db(handle);
+  } catch (err) {
+    exports.gv_speex_destroy(handle);
+    throw err;
+  }
   let closed = false;
   let view: Int16Array | null = null;
 
   const blockView = (): Int16Array => {
-    if (!view || view.buffer !== exports.memory.buffer) {
-      view = new Int16Array(exports.memory.buffer, blockPointer, blockSamples);
+    const buffer = exports.memory.buffer;
+    if (blockPointer + blockByteLength > buffer.byteLength) {
+      throw new Error('SpeexDSP WASM block pointer exceeds linear memory bounds');
+    }
+    if (!view || view.buffer !== buffer) {
+      view = new Int16Array(buffer, blockPointer, blockSamples);
     }
     return view;
   };
@@ -163,6 +201,7 @@ export function computePcmRms(samples: Float32Array): number {
 
 /** Encode mono 16-bit signed PCM frames (int16-scale Float32Array) into a standard RIFF WAVE buffer. */
 export function encodePcm16ToWav(samples: Float32Array, sampleRate = CAPTURE_SAMPLE_RATE): Buffer {
+  const validRate = validateCaptureSampleRate(sampleRate);
   const dataBytes = samples.length * 2;
   const buf = Buffer.alloc(44 + dataBytes);
   buf.write('RIFF', 0);
@@ -172,8 +211,8 @@ export function encodePcm16ToWav(samples: Float32Array, sampleRate = CAPTURE_SAM
   buf.writeUInt32LE(16, 16); // PCM chunk size
   buf.writeUInt16LE(1, 20); // Linear PCM
   buf.writeUInt16LE(1, 22); // Mono
-  buf.writeUInt32LE(sampleRate, 24);
-  buf.writeUInt32LE(sampleRate * 2, 28); // Byte rate
+  buf.writeUInt32LE(validRate, 24);
+  buf.writeUInt32LE(validRate * 2, 28); // Byte rate
   buf.writeUInt16LE(2, 32); // Block align
   buf.writeUInt16LE(16, 34); // Bits per sample
   buf.write('data', 36);

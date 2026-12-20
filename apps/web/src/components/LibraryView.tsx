@@ -3,9 +3,11 @@ import { BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkle
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { openExternalUrl } from '../lib/desktop-bridge.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { ConsolidationReceipts } from './ConsolidationReceipts.tsx';
 import { KnowledgeMap } from './KnowledgeMap.tsx';
 import { KnowledgePacketPanel } from './KnowledgePacketPanel.tsx';
+import { ConfirmDialog } from './Overlays.tsx';
 
 type LibraryTab = 'memory' | 'knowledge' | 'skills' | 'templates' | 'bookmarks';
 
@@ -60,53 +62,134 @@ export function LibraryView(props: {
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
   const [bmTitle, setBmTitle] = useState('');
   const [bmUrl, setBmUrl] = useState('');
+  const [renderingTpl, setRenderingTpl] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<{
+    readonly title: string;
+    readonly message: string;
+    readonly confirmLabel: string;
+    readonly danger?: boolean | undefined;
+    readonly run: () => Promise<void>;
+  } | null>(null);
   const loadGenRef = useRef(0);
+  const skillReadGenRef = useRef(0);
+  const renderingTplRef = useRef(false);
+  const mountedRef = useRef(true);
+  const activeClientRef = useRef<GoodVibesClient | null>(client);
+  activeClientRef.current = client;
+  const activeTabRef = useRef<LibraryTab>(tab);
+  activeTabRef.current = tab;
+  const prevClientRef = useRef<GoodVibesClient | null>(client);
+  const hostGenRef = useRef(0);
+  const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
+    mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+  const notifyRpcErr = (err: unknown): void => {
+    if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
+  };
 
-  const loadActive = async (): Promise<void> => {
-    if (!client) return;
-    const targetTab = tab;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      hostGenRef.current += 1;
+      loadGenRef.current += 1;
+      skillReadGenRef.current += 1;
+      renderingTplRef.current = false;
+    };
+  }, []);
+
+  const runGuardedMutation = async <T = unknown>(
+    fn: (reqClient: GoodVibesClient) => Promise<T>,
+    onSuccess?: (result: T) => void | Promise<void>,
+  ): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
+    try {
+      const res = await fn(reqClient);
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
+      if (onSuccess) await onSuccess(res);
+    } catch (err) {
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+    }
+  };
+
+  useEffect(() => {
+    if (prevClientRef.current !== client) {
+      prevClientRef.current = client;
+      hostGenRef.current += 1;
+      loadGenRef.current += 1;
+      skillReadGenRef.current += 1;
+      renderingTplRef.current = false;
+      setRenderingTpl(false);
+      setConfirmAction(null);
+      setDisabledMod(null);
+      setReadyTab(null);
+      setMemories([]);
+      setNodes([]);
+      setSkills([]);
+      setSkillPreview(null);
+      setTemplates([]);
+      setRenderModalTpl(null);
+      setRenderVars({});
+      setBookmarks([]);
+      setLinkFromId('');
+      setLinkToId('');
+    }
+  }, [client]);
+
+  const loadActive = async (expectedTab: LibraryTab = tab): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient || activeClientRef.current !== reqClient) return;
+    if (activeTabRef.current !== expectedTab) return;
+    const reqHostGen = hostGenRef.current;
+    const targetTab = expectedTab;
     const reqGen = ++loadGenRef.current;
     setDisabledMod(null);
     setReadyTab(null);
     try {
       if (targetTab === 'memory') {
         const res = memQuery.trim()
-          ? await client.call<{ memories: MemoryItem[] }>('memory.search', { query: memQuery.trim() })
-          : await client.call<{ memories: MemoryItem[] }>('memory.list', {});
-        if (reqGen !== loadGenRef.current) return;
+          ? await reqClient.call<{ memories: MemoryItem[] }>('memory.search', { query: memQuery.trim() })
+          : await reqClient.call<{ memories: MemoryItem[] }>('memory.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setMemories(res.memories ?? []);
         setReadyTab('memory');
       } else if (targetTab === 'knowledge') {
-        const res = await client.call<{ nodes: KnowledgeNode[] }>('knowledge.search', { query: '' });
-        if (reqGen !== loadGenRef.current) return;
-        setNodes(res.nodes ?? []);
+        const res = await reqClient.call<{ nodes: KnowledgeNode[] }>('knowledge.search', { query: '' });
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+        const nextNodes = res.nodes ?? [];
+        setNodes(nextNodes);
+        setLinkFromId((prev) => (prev && nextNodes.some((n) => n.id === prev) ? prev : ''));
+        setLinkToId((prev) => (prev && nextNodes.some((n) => n.id === prev) ? prev : ''));
         setReadyTab('knowledge');
       } else if (targetTab === 'skills') {
-        await client.call('skills.discover', { rootDir: activeCwd || '.' });
-        if (reqGen !== loadGenRef.current) return;
-        const res = await client.call<{ skills: SkillItem[] }>('skills.list', {});
-        if (reqGen !== loadGenRef.current) return;
+        await reqClient.call('skills.discover', { projectRoot: activeCwd || '.' });
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+        const res = await reqClient.call<{ skills: SkillItem[] }>('skills.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setSkills(res.skills ?? []);
         setReadyTab('skills');
       } else if (targetTab === 'templates') {
-        const res = await client.call<{ templates: TemplateItem[] }>('templates.list', {});
-        if (reqGen !== loadGenRef.current) return;
+        const res = await reqClient.call<{ templates: TemplateItem[] }>('templates.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setTemplates(res.templates ?? []);
         setReadyTab('templates');
       } else if (targetTab === 'bookmarks') {
-        const res = await client.call<{ bookmarks: BookmarkItem[] }>('bookmarks.list', {});
-        if (reqGen !== loadGenRef.current) return;
+        const res = await reqClient.call<{ bookmarks: BookmarkItem[] }>('bookmarks.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setBookmarks(res.bookmarks ?? []);
         setReadyTab('bookmarks');
       }
     } catch (err) {
-      if (reqGen !== loadGenRef.current) return;
+      if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
       if (isRpcNotFound(err)) setDisabledMod(TAB_MODULE[targetTab]);
-      else onNotify(errMsg(err), 'error');
+      else notifyRpcErr(err);
     }
   };
 
   useEffect(() => {
+    setConfirmAction(null);
+    skillReadGenRef.current += 1;
     if (state.connection === 'connected') void loadActive();
     return () => {
       loadGenRef.current += 1;
@@ -127,13 +210,16 @@ export function LibraryView(props: {
   }, [renderModalTpl]);
 
   const enableModule = async (modId: string): Promise<void> => {
-    if (!client) return;
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
     try {
-      await client.call('modules.setEnabled', { moduleId: modId, enabled: true });
+      await reqClient.call('modules.setEnabled', { moduleId: modId, enabled: true });
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
       onNotify(`Enabled ${modId}`, 'success');
       await loadActive();
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
     }
   };
 
@@ -179,18 +265,15 @@ export function LibraryView(props: {
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={!memTitle.trim() || !memContent.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('memory.save', { title: memTitle.trim(), content: memContent.trim() });
+                  onClick={() => void runGuardedMutation(
+                    (c) => c.call('memory.save', { title: memTitle.trim(), content: memContent.trim() }),
+                    async () => {
                       setMemTitle('');
                       setMemContent('');
                       await loadActive();
                       onNotify('Saved memory', 'success');
-                    } catch (err) {
-                      onNotify(errMsg(err), 'error');
-                    }
-                  }}
+                    },
+                  )}
                 >
                   <Plus size={13} /> Save Memory
                 </button>
@@ -208,15 +291,17 @@ export function LibraryView(props: {
                       <button
                         type="button"
                         className="gv-icon-btn"
-                        onClick={async () => {
-                          if (!client) return;
-                          try {
-                            await client.call('memory.delete', { id: m.id });
-                            await loadActive();
-                          } catch (err) {
-                            onNotify(errMsg(err), 'error');
-                          }
-                        }}
+                        aria-label={`Delete memory ${m.title}`}
+                        onClick={() => setConfirmAction({
+                          title: 'Delete Durable Memory?',
+                          message: `Permanently delete memory "${m.title}" (${m.scope})?`,
+                          confirmLabel: 'Delete Memory',
+                          danger: true,
+                          run: () => runGuardedMutation(
+                            (c) => c.call('memory.delete', { id: m.id }),
+                            () => loadActive(),
+                          ),
+                        })}
                       >
                         <Trash2 size={13} />
                       </button>
@@ -245,19 +330,16 @@ export function LibraryView(props: {
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={!nodeTitle.trim() || !nodeBody.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('knowledge.upsertNode', { title: nodeTitle.trim(), body: nodeBody.trim() });
+                  onClick={() => void runGuardedMutation(
+                    (c) => c.call('knowledge.upsertNode', { title: nodeTitle.trim(), body: nodeBody.trim() }),
+                    async () => {
                       setNodeTitle('');
                       setNodeBody('');
                       setKnowledgeNonce((n) => n + 1);
                       await loadActive();
                       onNotify('Saved knowledge node', 'success');
-                    } catch (err) {
-                      onNotify(errMsg(err), 'error');
-                    }
-                  }}
+                    },
+                  )}
                 >
                   Save Node
                 </button>
@@ -278,14 +360,13 @@ export function LibraryView(props: {
                       type="button"
                       className="gv-btn"
                       disabled={!linkFromId || !linkToId || !linkRelation.trim() || linkFromId === linkToId}
-                      onClick={async () => {
-                        if (!client) return;
-                        try {
-                          await client.call('knowledge.link', { fromId: linkFromId, toId: linkToId, relation: linkRelation.trim() });
+                      onClick={() => void runGuardedMutation(
+                        (c) => c.call('knowledge.link', { fromId: linkFromId, toId: linkToId, relation: linkRelation.trim() }),
+                        () => {
                           setKnowledgeNonce((n) => n + 1);
                           onNotify('Linked knowledge nodes', 'success');
-                        } catch (err) { onNotify(errMsg(err), 'error'); }
-                      }}
+                        },
+                      )}
                     >
                       <Link2 size={13} /> Link Nodes
                     </button>
@@ -298,17 +379,14 @@ export function LibraryView(props: {
                   <button
                     type="button"
                     className="gv-btn"
-                    onClick={async () => {
-                      if (!client) return;
-                      try {
-                        const res = await client.call<{ merged: number }>('knowledge.consolidate', {});
+                    onClick={() => void runGuardedMutation(
+                      (c) => c.call<{ merged: number }>('knowledge.consolidate', {}),
+                      async (res) => {
                         setKnowledgeNonce((n) => n + 1);
                         await loadActive();
                         onNotify(res.merged > 0 ? `Consolidated ${res.merged} duplicate node(s)` : 'No duplicate knowledge nodes found', 'info');
-                      } catch (err) {
-                        onNotify(errMsg(err), 'error');
-                      }
-                    }}
+                      },
+                    )}
                   >
                     Consolidate Duplicates
                   </button>
@@ -323,14 +401,20 @@ export function LibraryView(props: {
                           type="button"
                           className="gv-icon-btn"
                           title="Delete node"
-                          onClick={async () => {
-                            if (!client) return;
-                            try {
-                              await client.call('knowledge.deleteNode', { id: n.id });
-                              setKnowledgeNonce((n) => n + 1);
-                              await loadActive();
-                            } catch (err) { onNotify(errMsg(err), 'error'); }
-                          }}
+                          aria-label={`Delete knowledge node ${n.title}`}
+                          onClick={() => setConfirmAction({
+                            title: 'Delete Knowledge Node?',
+                            message: `Permanently delete knowledge node "${n.title}" and all linked graph edges?`,
+                            confirmLabel: 'Delete Node',
+                            danger: true,
+                            run: () => runGuardedMutation(
+                              (c) => c.call('knowledge.deleteNode', { id: n.id }),
+                              async () => {
+                                setKnowledgeNonce((nVal) => nVal + 1);
+                                await loadActive();
+                              },
+                            ),
+                          })}
                         >
                           <Trash2 size={13} />
                         </button>
@@ -376,11 +460,22 @@ export function LibraryView(props: {
                           type="button"
                           className="gv-btn"
                           onClick={async () => {
-                            if (!client) return;
+                            const reqClient = client;
+                            if (!reqClient) return;
+                            const reqHostGen = hostGenRef.current;
+                            const reqGen = ++skillReadGenRef.current;
                             try {
-                              const res = await client.call<{ skill: { name: string }; content: string }>('skills.read', { id: s.id });
-                              setSkillPreview({ name: res.skill?.name ?? s.name, content: res.content ?? '' });
-                            } catch (err) { onNotify(errMsg(err), 'error'); }
+                              const res = await reqClient.call<{ skill: { name: string }; content: string }>('skills.read', { id: s.id });
+                              if (
+                                reqGen === skillReadGenRef.current
+                                && isCurrentHost(reqClient, reqHostGen)
+                                && activeTabRef.current === 'skills'
+                              ) {
+                                setSkillPreview({ name: res.skill?.name ?? s.name, content: res.content ?? '' });
+                              }
+                            } catch (err) {
+                              if (reqGen === skillReadGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                            }
                           }}
                         >
                           <Eye size={13} /> Preview
@@ -412,18 +507,15 @@ export function LibraryView(props: {
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={!tplName.trim() || !tplBody.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('templates.save', { name: tplName.trim(), body: tplBody.trim() });
+                  onClick={() => void runGuardedMutation(
+                    (c) => c.call('templates.save', { name: tplName.trim(), body: tplBody.trim() }),
+                    async () => {
                       setTplName('');
                       setTplBody('');
                       await loadActive();
                       onNotify('Saved template', 'success');
-                    } catch (err) {
-                      onNotify(errMsg(err), 'error');
-                    }
-                  }}
+                    },
+                  )}
                 >
                   Save Template
                 </button>
@@ -455,7 +547,17 @@ export function LibraryView(props: {
                           type="button"
                           className="gv-icon-btn"
                           title="Delete template"
-                          onClick={() => void client?.call('templates.delete', { id: t.id }).then(loadActive).catch((e) => onNotify(errMsg(e), 'error'))}
+                          aria-label={`Delete template ${t.name}`}
+                          onClick={() => setConfirmAction({
+                            title: 'Delete Prompt Template?',
+                            message: `Permanently delete prompt template "${t.name}"?`,
+                            confirmLabel: 'Delete Template',
+                            danger: true,
+                            run: () => runGuardedMutation(
+                              (c) => c.call('templates.delete', { id: t.id }),
+                              () => loadActive(),
+                            ),
+                          })}
                         >
                           <Trash2 size={13} />
                         </button>
@@ -478,18 +580,15 @@ export function LibraryView(props: {
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={!bmTitle.trim() || !bmUrl.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('bookmarks.save', { title: bmTitle.trim(), url: bmUrl.trim() });
+                  onClick={() => void runGuardedMutation(
+                    (c) => c.call('bookmarks.save', { title: bmTitle.trim(), url: bmUrl.trim() }),
+                    async () => {
                       setBmTitle('');
                       setBmUrl('');
                       await loadActive();
                       onNotify('Added bookmark', 'success');
-                    } catch (err) {
-                      onNotify(errMsg(err), 'error');
-                    }
-                  }}
+                    },
+                  )}
                 >
                   Add Bookmark
                 </button>
@@ -506,7 +605,17 @@ export function LibraryView(props: {
                       type="button"
                       className="gv-icon-btn"
                       title="Delete bookmark"
-                      onClick={() => void client?.call('bookmarks.delete', { id: b.id }).then(loadActive).catch((e) => onNotify(errMsg(e), 'error'))}
+                      aria-label={`Delete bookmark ${b.title}`}
+                      onClick={() => setConfirmAction({
+                        title: 'Delete Bookmark?',
+                        message: `Remove saved bookmark "${b.title}"?`,
+                        confirmLabel: 'Delete Bookmark',
+                        danger: true,
+                        run: () => runGuardedMutation(
+                          (c) => c.call('bookmarks.delete', { id: b.id }),
+                          () => loadActive(),
+                        ),
+                      })}
                     >
                       <Trash2 size={13} />
                     </button>
@@ -551,25 +660,53 @@ export function LibraryView(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
+                  disabled={renderingTpl}
                   onClick={async () => {
-                    if (!client) return;
+                    const reqClient = client;
+                    if (!reqClient || renderingTplRef.current) return;
+                    const reqHostGen = hostGenRef.current;
+                    const tplId = renderModalTpl.id;
+                    renderingTplRef.current = true;
+                    setRenderingTpl(true);
                     try {
-                      const res = await client.call<{ rendered: string }>('templates.render', {
-                        nameOrId: renderModalTpl.id,
+                      const res = await reqClient.call<{ rendered: string }>('templates.render', {
+                        nameOrId: tplId,
                         values: renderVars,
                       });
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setRenderModalTpl(null);
                       onInsertPrompt(res.rendered);
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
+                    } catch (err) {
+                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                    } finally {
+                      if (isCurrentHost(reqClient, reqHostGen)) {
+                        renderingTplRef.current = false;
+                        setRenderingTpl(false);
+                      }
+                    }
                   }}
                 >
-                  Send Rendered Prompt
+                  {renderingTpl ? 'Sending…' : 'Send Rendered Prompt'}
                 </button>
               </div>
             </div>
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={confirmAction !== null}
+        title={confirmAction?.title ?? ''}
+        message={confirmAction?.message ?? ''}
+        confirmLabel={confirmAction?.confirmLabel ?? 'Confirm'}
+        danger={confirmAction?.danger}
+        onCancel={() => setConfirmAction(null)}
+        onConfirm={() => {
+          const pending = confirmAction;
+          setConfirmAction(null);
+          if (pending) void pending.run();
+        }}
+      />
     </div>
   );
 }

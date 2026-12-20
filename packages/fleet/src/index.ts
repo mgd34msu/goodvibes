@@ -90,13 +90,18 @@ export interface FleetControlHandlers {
   readonly onInterruptNode?: ((node: FleetProcessNode) => void) | undefined;
   readonly onKillNode?: ((node: FleetProcessNode) => void) | undefined;
   readonly onPauseNode?: ((node: FleetProcessNode) => void) | undefined;
-  readonly onResumeNode?: ((node: FleetProcessNode) => void) | undefined;
-  readonly onSteerNode?: ((node: FleetProcessNode, message: string) => void) | undefined;
+  readonly onResumeNode?: ((node: FleetProcessNode) => Promise<boolean | void> | boolean | void) | undefined;
+  readonly onSteerNode?: ((node: FleetProcessNode, message: string) => Promise<boolean | void> | boolean | void) | undefined;
+  /** Optional secret redactor (e.g. `redactLocalText`) applied to observed external process summaries and steer activity. */
+  readonly redactText?: ((text: string) => string) | undefined;
   readonly maxArchivedNodes?: number | undefined;
 }
 
 interface NodeMeta {
   state: ProcessState;
+  generation: number;
+  steerSeq: number;
+  sessionId?: string | undefined;
   needsAttention?: ProcessAttention | undefined;
   usage?: ProcessUsage | undefined;
   costState: ProcessCostState;
@@ -108,6 +113,12 @@ interface NodeMeta {
 }
 
 const TERMINAL_STATES = new Set<ProcessState>(['done', 'error', 'interrupted', 'killed']);
+const OPERATOR_CONTROL_STATES = new Set<ProcessState>(['killed', 'interrupted', 'paused']);
+const PROTECTED_UPSERT_TRANSITION_STATES = new Set<ProcessState>([
+  ...OPERATOR_CONTROL_STATES,
+  ...TERMINAL_STATES,
+]);
+const RESERVED_OBSERVED_ID_RE = /^obs_/i;
 
 function toCoarseStatus(state: ProcessState): FleetNodeRecord['status'] {
   switch (state) {
@@ -143,20 +154,245 @@ function coarseStatusToProcessState(status: FleetNodeRecord['status']): ProcessS
   }
 }
 
-const OBSERVED_HARNESS_PATTERNS: ReadonlyArray<{ readonly re: RegExp; readonly driverId: DriverId; readonly label: string }> = [
-  { re: /(?:^|[\/\s])claude(?:\s|$)/i, driverId: 'claude-code', label: 'Observed Claude Code' },
-  { re: /(?:^|[\/\s])codex(?:\s|$)/i, driverId: 'codex', label: 'Observed Codex' },
-  { re: /(?:^|[\/\s])opencode(?:\s|$)/i, driverId: 'opencode', label: 'Observed OpenCode' },
-  { re: /(?:^|[\/\s])muse(?:\s|$)/i, driverId: 'muse', label: 'Observed Muse' },
+interface HarnessMatchSpec {
+  readonly driverId: DriverId;
+  readonly label: string;
+}
+
+const HARNESS_EXECUTABLES: Readonly<Record<string, HarnessMatchSpec>> = {
+  claude: { driverId: 'claude-code', label: 'Observed Claude Code' },
+  codex: { driverId: 'codex', label: 'Observed Codex' },
+  opencode: { driverId: 'opencode', label: 'Observed OpenCode' },
+  muse: { driverId: 'muse', label: 'Observed Muse' },
+};
+
+const HARNESS_SCRIPT_PATH_PATTERNS: ReadonlyArray<{ readonly re: RegExp; readonly spec: HarnessMatchSpec }> = [
+  { re: /(?:^|[\\/])@anthropic-ai[\\/]claude-code(?:[\\/]|$)/i, spec: HARNESS_EXECUTABLES['claude']! },
+  { re: /(?:^|[\\/])@openai[\\/]codex(?:[\\/]|$)/i, spec: HARNESS_EXECUTABLES['codex']! },
+  { re: /(?:^|[\\/])opencode(?:-ai)?(?:[\\/]|$)/i, spec: HARNESS_EXECUTABLES['opencode']! },
 ];
+
+const JS_RUNTIME_WRAPPERS = new Set(['node', 'bun', 'deno', 'npx', 'bunx', 'tsx']);
+const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const SAFE_HARNESS_SUBCOMMANDS = new Set([
+  'exec',
+  'chat',
+  'run',
+  'mcp',
+  'serve',
+  'acp',
+  'app-server',
+  'login',
+  'logout',
+  'auth',
+  'status',
+  'version',
+  'help',
+  'resume',
+  'continue',
+  'review',
+  'plan',
+  'code',
+  'tui',
+  'cli',
+  'agent',
+  'models',
+  'config',
+  'session',
+  'sessions',
+]);
+const INLINE_CREDENTIAL_SCRUB_PATTERNS: readonly RegExp[] = [
+  /([a-z][a-z0-9+.-]*:\/\/)([^:@/\s]+):([^@/\s]+)@/gi,
+  /\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+  /\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g,
+];
+
+function isPromiseLike<T>(val: unknown): val is PromiseLike<T> {
+  return val !== null && typeof val === 'object' && 'then' in val && typeof (val as { then?: unknown }).then === 'function';
+}
+
+function tokenizeCommandLine(raw: string): string[] {
+  const tokens: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') {
+      if (cur.length > 0) {
+        tokens.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.length > 0) tokens.push(cur);
+  return tokens;
+}
+
+function executableBasename(token: string, stripScriptExt = false): string {
+  const trimmed = token.trim();
+  if (!trimmed || trimmed.includes('://')) return '';
+  const lastSep = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  let base = (lastSep >= 0 ? trimmed.slice(lastSep + 1) : trimmed).toLowerCase();
+  base = base.replace(/\.(?:exe|cmd|bat)$/i, '');
+  if (stripScriptExt) {
+    base = base.replace(/\.(?:[cm]?js|[cm]?ts)$/i, '');
+  }
+  return base;
+}
+
+function scrubInlineCredentials(text: string, redactText?: (text: string) => string): string {
+  let out = text;
+  out = out.replace(INLINE_CREDENTIAL_SCRUB_PATTERNS[0]!, '$1[REDACTED]@');
+  out = out.replace(INLINE_CREDENTIAL_SCRUB_PATTERNS[1]!, '$1 [REDACTED]');
+  out = out.replace(INLINE_CREDENTIAL_SCRUB_PATTERNS[2]!, '[REDACTED]');
+  if (redactText) {
+    out = redactText(out);
+  }
+  return out;
+}
+
+function matchHarnessFromTokens(tokens: readonly string[]): { readonly spec: HarnessMatchSpec; readonly execIndex: number } | null {
+  let idx = 0;
+  // Skip leading inline KEY=VALUE env assignments
+  while (idx < tokens.length && ENV_ASSIGNMENT_RE.test(tokens[idx]!)) {
+    idx += 1;
+  }
+  if (idx >= tokens.length) return null;
+
+  // Unwrap `env [flags] [KEY=VALUE ...] <cmd>`
+  if (executableBasename(tokens[idx]!) === 'env') {
+    idx += 1;
+    while (idx < tokens.length) {
+      const tok = tokens[idx]!;
+      if (tok === '--') {
+        idx += 1;
+        break;
+      }
+      if (tok === '-u' || tok === '-C' || tok === '-S' || tok === '--unset' || tok === '--chdir') {
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith('-') || ENV_ASSIGNMENT_RE.test(tok)) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+  }
+  if (idx >= tokens.length) return null;
+
+  const execToken = tokens[idx]!;
+  const execBase = executableBasename(execToken);
+  const direct = HARNESS_EXECUTABLES[execBase];
+  if (direct) {
+    return { spec: direct, execIndex: idx };
+  }
+
+  // Unwrap JS runtime launchers (`node`, `bun`, `deno`, `npx`, `bunx`, `tsx`) checking ONLY
+  // the target script/package argument, never arbitrary trailing user flags or prompts.
+  if (JS_RUNTIME_WRAPPERS.has(execBase)) {
+    let argIdx = idx + 1;
+    while (argIdx < tokens.length) {
+      const tok = tokens[argIdx]!;
+      if (tok === '--') {
+        argIdx += 1;
+        break;
+      }
+      if (tok.startsWith('-')) {
+        // Skip flag value for common single-arg runtime flags (e.g. `node -r mod`, `bun --cwd dir`)
+        if (
+          (tok === '-r' || tok === '--require' || tok === '--import' || tok === '--loader' || tok === '--cwd' || tok === '--env-file' || tok === '-e' || tok === '--eval')
+          && !tok.includes('=')
+        ) {
+          argIdx += 2;
+          continue;
+        }
+        argIdx += 1;
+        continue;
+      }
+      if ((execBase === 'bun' || execBase === 'deno') && (tok === 'run' || tok === 'x')) {
+        argIdx += 1;
+        continue;
+      }
+      break;
+    }
+    if (argIdx < tokens.length) {
+      const scriptTok = tokens[argIdx]!;
+      const scriptBase = executableBasename(scriptTok, true);
+      const fromBase = HARNESS_EXECUTABLES[scriptBase];
+      if (fromBase) {
+        return { spec: fromBase, execIndex: argIdx };
+      }
+      for (const pat of HARNESS_SCRIPT_PATH_PATTERNS) {
+        if (pat.re.test(scriptTok)) {
+          return { spec: pat.spec, execIndex: argIdx };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Produce a leak-safe summary of an observed external process command line:
+ * strips all environment variable assignments, CLI flags, flag values, URLs, and arbitrary
+ * arguments, keeping only the executable token and at most one safe bare subcommand token.
+ */
+function sanitizeObservedCommandSummary(rawCmd: string, redactText?: (text: string) => string): string {
+  const tokens = tokenizeCommandLine(rawCmd.trim());
+  if (tokens.length === 0) return '';
+  const matched = matchHarnessFromTokens(tokens);
+  const execIdx = matched?.execIndex ?? tokens.findIndex((t) => !ENV_ASSIGNMENT_RE.test(t));
+  if (execIdx < 0 || execIdx >= tokens.length) {
+    return '';
+  }
+  const execTok = scrubInlineCredentials(tokens[execIdx]!, redactText);
+  const nextTok = tokens[execIdx + 1];
+  const safeNextTok =
+    nextTok !== undefined
+    && !ENV_ASSIGNMENT_RE.test(nextTok)
+    && SAFE_HARNESS_SUBCOMMANDS.has(nextTok.toLowerCase())
+      ? scrubInlineCredentials(nextTok, redactText)
+      : undefined;
+  const summary = safeNextTok !== undefined ? `${execTok} ${safeNextTok}` : execTok;
+  return scrubInlineCredentials(summary, redactText).slice(0, 120);
+}
 
 /**
  * Parse `ps -eo pid,command` (or `ps -axo pid=,command=`) output to detect
  * external CLI coding harnesses running outside GoodVibes's own process tree.
+ * Matches only the actual executable (`argv[0]` or runtime-launched harness script)
+ * and redacts/strips CLI arguments so host command-line secrets are never exposed.
  */
 export function detectObservedExternalProcesses(
   psOutput: string,
   excludePids: ReadonlySet<number> = new Set([process.pid]),
+  redactText?: (text: string) => string,
 ): ObservedExternalProcess[] {
   const out: ObservedExternalProcess[] = [];
   for (const rawLine of psOutput.split(/\r?\n/)) {
@@ -168,14 +404,95 @@ export function detectObservedExternalProcesses(
     if (!Number.isInteger(pid) || pid <= 0 || excludePids.has(pid)) continue;
     const cmd = m[2]!.trim();
     if (!cmd) continue;
-    for (const pat of OBSERVED_HARNESS_PATTERNS) {
-      if (pat.re.test(cmd)) {
-        out.push({ pid, driverId: pat.driverId, command: cmd, label: `${pat.label} (pid ${pid})` });
-        break;
-      }
+    const tokens = tokenizeCommandLine(cmd);
+    const matched = matchHarnessFromTokens(tokens);
+    if (matched) {
+      out.push({
+        pid,
+        driverId: matched.spec.driverId,
+        command: sanitizeObservedCommandSummary(cmd, redactText),
+        label: `${matched.spec.label} (pid ${pid})`,
+      });
     }
   }
   return out;
+}
+
+/**
+ * Compute aggregate token usage and cost summary across a list of fleet process nodes,
+ * including both `'priced'` and `'estimated'` nodes with finite numeric `costUsd`.
+ */
+export function computeFleetAggregateUsage(nodes: readonly FleetProcessNode[]): {
+  readonly usage: ProcessUsage;
+  readonly costState: ProcessCostState;
+  readonly costUsd: number | null;
+  readonly costSource?: ProcessCostSource | undefined;
+} {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
+  let reasoningTokens = 0;
+  let llmCallCount = 0;
+  let turnCount = 0;
+  let toolCallCount = 0;
+  let pricedCount = 0;
+  let estimatedCount = 0;
+  let unpricedCount = 0;
+  let totalCost = 0;
+  const sources = new Set<ProcessCostSource>();
+
+  for (const n of nodes) {
+    if (n.usage) {
+      inputTokens += n.usage.inputTokens;
+      outputTokens += n.usage.outputTokens;
+      cacheReadTokens += n.usage.cacheReadTokens;
+      cacheWriteTokens += n.usage.cacheWriteTokens;
+      reasoningTokens += n.usage.reasoningTokens ?? 0;
+      llmCallCount += n.usage.llmCallCount;
+      turnCount += n.usage.turnCount;
+      toolCallCount += n.usage.toolCallCount;
+    }
+    if (n.costState === 'priced' && n.costUsd !== null && Number.isFinite(n.costUsd)) {
+      pricedCount += 1;
+      totalCost += n.costUsd;
+      if (n.costSource) sources.add(n.costSource);
+    } else if (n.costState === 'estimated' && n.costUsd !== null && Number.isFinite(n.costUsd)) {
+      estimatedCount += 1;
+      totalCost += n.costUsd;
+      if (n.costSource) sources.add(n.costSource);
+    } else if (n.usage) {
+      unpricedCount += 1;
+    }
+  }
+
+  const contributedCount = pricedCount + estimatedCount;
+  const costState: ProcessCostState = contributedCount === 0
+    ? 'unpriced'
+    : unpricedCount > 0 || estimatedCount > 0
+      ? 'estimated'
+      : 'priced';
+  const costSource: ProcessCostSource | undefined = sources.size === 0
+    ? undefined
+    : sources.size === 1
+      ? [...sources][0]
+      : 'mixed';
+
+  return {
+    usage: {
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
+      llmCallCount,
+      turnCount,
+      toolCallCount,
+    },
+    costState,
+    costUsd: contributedCount > 0 ? totalCost : null,
+    ...(costSource ? { costSource } : {}),
+  };
 }
 
 /**
@@ -187,6 +504,9 @@ export function detectObservedExternalProcesses(
 export class FleetCoordinator {
   private readonly handlers: FleetControlHandlers;
   private readonly metaById = new Map<string, NodeMeta>();
+  private readonly pausingNodeIds = new Set<string>();
+  private readonly resumingNodeIds = new Set<string>();
+  private readonly terminatingNodeIds = new Set<string>();
   private readonly archive: FleetProcessNode[] = [];
   private readonly maxArchivedNodes: number;
 
@@ -207,7 +527,7 @@ export class FleetCoordinator {
     const live = !terminal;
     const isConversational = record.kind === 'session' || record.kind === 'subagent';
     return {
-      interruptible: live && meta.state !== 'paused',
+      interruptible: live,
       killable: live,
       pausable: live && meta.state !== 'paused' && Boolean(this.handlers.onPauseNode),
       resumable: meta.state === 'paused' && Boolean(this.handlers.onResumeNode),
@@ -223,15 +543,124 @@ export class FleetCoordinator {
     return undefined;
   }
 
+  private reconcileMetaWithStatus(
+    nodeId: string,
+    status: FleetNodeRecord['status'],
+    meta: NodeMeta,
+  ): void {
+    if (this.pausingNodeIds.has(nodeId) || this.terminatingNodeIds.has(nodeId)) return;
+    // One-way terminal operator states (`killed` / `interrupted`) must NEVER be revived or
+    // overwritten by late/out-of-order coarse status events.
+    if (meta.state === 'killed' || meta.state === 'interrupted') return;
+    const isResuming = this.resumingNodeIds.has(nodeId);
+    const prevState = meta.state;
+    switch (status) {
+      case 'running':
+        if ((meta.state !== 'paused' || isResuming) && meta.state !== 'running') {
+          meta.state = 'running';
+          meta.needsAttention = undefined;
+        }
+        break;
+      case 'idle':
+        if (meta.state !== 'paused' && meta.state !== 'idle') {
+          meta.state = 'idle';
+          meta.needsAttention = undefined;
+        }
+        break;
+      case 'waiting':
+        if (meta.state !== 'paused' && meta.state !== 'awaiting-approval' && meta.state !== 'queued') {
+          meta.state = 'queued';
+        }
+        break;
+      case 'done':
+        if (meta.state !== 'paused' && meta.state !== 'done') {
+          meta.state = 'done';
+          meta.needsAttention = undefined;
+        }
+        break;
+      case 'error':
+        if (meta.state !== 'paused' && meta.state !== 'error') {
+          meta.state = 'error';
+          meta.needsAttention = undefined;
+        }
+        break;
+    }
+    if (meta.state !== prevState) {
+      meta.generation += 1;
+    }
+  }
+
+  /**
+   * Synchronize in-memory process state metadata when an external producer
+   * (such as `SessionEngine`) commits `fleet.upserted`, `fleet.removed`, or
+   * `session.deleted` events directly to `EventSink`.
+   */
+  syncFromEvent(
+    ev:
+      | { readonly type: 'fleet.upserted'; readonly node: FleetNodeRecord }
+      | { readonly type: 'fleet.removed'; readonly nodeId: string }
+      | { readonly type: 'session.deleted'; readonly sessionId: string },
+  ): void {
+    if (ev.type === 'fleet.removed') {
+      this.metaById.delete(ev.nodeId);
+      return;
+    }
+    if (ev.type === 'session.deleted') {
+      this.pruneBySessionId(ev.sessionId);
+      return;
+    }
+    const node = ev.node;
+    const existingMeta = this.metaById.get(node.id);
+    if (!existingMeta) {
+      return;
+    }
+    if (node.sessionId !== undefined && existingMeta.sessionId === undefined) {
+      existingMeta.sessionId = node.sessionId;
+    }
+    const genBefore = existingMeta.generation;
+    this.reconcileMetaWithStatus(node.id, node.status, existingMeta);
+    // Bump generation on same-state `'running'` upserts from external producers so a stale
+    // pending async `resumeNode()` settlement can never clobber a newer concurrent running turn.
+    if (
+      existingMeta.generation === genBefore
+      && node.status === 'running'
+      && existingMeta.state === 'running'
+      && !this.pausingNodeIds.has(node.id)
+      && !this.terminatingNodeIds.has(node.id)
+    ) {
+      existingMeta.generation += 1;
+    }
+  }
+
+  private pruneOrphanMeta(liveNodes: readonly FleetNodeRecord[]): void {
+    if (this.metaById.size === 0) return;
+    const liveIds = new Set<string>();
+    for (const n of liveNodes) {
+      liveIds.add(n.id);
+    }
+    for (const id of [...this.metaById.keys()]) {
+      if (!liveIds.has(id) && !this.pausingNodeIds.has(id) && !this.resumingNodeIds.has(id) && !this.terminatingNodeIds.has(id)) {
+        this.metaById.delete(id);
+      }
+    }
+  }
+
   private project(record: FleetNodeRecord): FleetProcessNode {
-    const meta = this.metaById.get(record.id) ?? {
+    const existingMeta = this.metaById.get(record.id);
+    if (existingMeta) {
+      this.reconcileMetaWithStatus(record.id, record.status, existingMeta);
+    }
+    const meta = existingMeta ?? {
       state: coarseStatusToProcessState(record.status),
+      generation: 0,
+      steerSeq: 0,
       costState: 'unpriced' as const,
       costUsd: null,
     };
     const attention = this.deriveAttention(meta);
     return {
       ...record,
+      status: toCoarseStatus(meta.state),
       state: meta.state,
       capabilities: this.computeCapabilities(record, meta),
       ...(attention ? { needsAttention: attention } : {}),
@@ -250,10 +679,18 @@ export class FleetCoordinator {
     if (!meta) {
       meta = {
         state: coarseStatusToProcessState(node.status),
+        generation: 0,
+        steerSeq: 0,
+        ...(node.sessionId !== undefined ? { sessionId: node.sessionId } : {}),
         costState: 'unpriced',
         costUsd: null,
       };
       this.metaById.set(node.id, meta);
+    } else {
+      if (node.sessionId !== undefined && meta.sessionId === undefined) {
+        meta.sessionId = node.sessionId;
+      }
+      this.reconcileMetaWithStatus(node.id, node.status, meta);
     }
     return meta;
   }
@@ -285,37 +722,196 @@ export class FleetCoordinator {
     readonly activity?: ProcessActivity | undefined;
     readonly observedPid?: number | undefined;
   }): FleetNodeRecord {
-    const id = input.id ?? `fleet_${randomUUID().slice(0, 8)}`;
-    const resolvedState: ProcessState = input.state
-      ?? (input.status ? coarseStatusToProcessState(input.status) : 'running');
-    const resolvedStatus: FleetNodeRecord['status'] = input.status ?? toCoarseStatus(resolvedState);
+    return this.upsertNodeInternal(input, false);
+  }
 
-    const prevMeta = this.metaById.get(id);
+  private upsertNodeInternal(
+    input: {
+      readonly id?: string | undefined;
+      readonly parentId?: string | undefined;
+      readonly label: string;
+      readonly kind: FleetNodeRecord['kind'];
+      readonly driverId?: DriverId | undefined;
+      readonly status?: FleetNodeRecord['status'] | undefined;
+      readonly state?: ProcessState | undefined;
+      readonly isBackgroundService?: boolean | undefined;
+      readonly sessionId?: string | undefined;
+      readonly needsAttention?: ProcessAttention | undefined;
+      readonly usage?: ProcessUsage | undefined;
+      readonly costUsd?: number | null | undefined;
+      readonly costState?: ProcessCostState | undefined;
+      readonly costSource?: ProcessCostSource | undefined;
+      readonly activity?: ProcessActivity | undefined;
+      readonly observedPid?: number | undefined;
+    },
+    allowReservedObservedId: boolean,
+  ): FleetNodeRecord {
+    let id: string;
+    if (input.id !== undefined) {
+      const trimmedId = input.id.trim();
+      if (!trimmedId) {
+        throw new Error('Fleet node id cannot be empty');
+      }
+      if (!allowReservedObservedId && RESERVED_OBSERVED_ID_RE.test(trimmedId)) {
+        throw new Error(`Fleet node id "${trimmedId}" uses reserved "obs_" prefix`);
+      }
+      id = trimmedId;
+    } else {
+      id = `fleet_${randomUUID().slice(0, 8)}`;
+    }
+    const requestedState: ProcessState = input.state
+      ?? (input.status ? coarseStatusToProcessState(input.status) : 'running');
+
+    // Only reuse prior metadata if the node is still live in EventSink or currently inside an
+    // operator control critical section; discard stale meta left over from externally removed nodes.
+    const existingRecord = this.sink.listFleetNodes().find((n) => n.id === id);
+    const existsInSink = existingRecord !== undefined;
+    const inControlCriticalSection = this.pausingNodeIds.has(id) || this.terminatingNodeIds.has(id);
+    const inResumeCriticalSection = this.resumingNodeIds.has(id);
+    if (!existsInSink && !inControlCriticalSection && !inResumeCriticalSection) {
+      this.metaById.delete(id);
+    }
+    const prevMeta = (existsInSink || inControlCriticalSection || inResumeCriticalSection) ? this.metaById.get(id) : undefined;
+    const existingState: ProcessState | undefined =
+      prevMeta?.state ?? (existingRecord ? coarseStatusToProcessState(existingRecord.status) : undefined);
+
+    // Prevent unprivileged/direct `upsertNode` calls from transitioning live workers into
+    // operator-controlled or terminal lifecycle states (`killed`, `interrupted`, `paused`, `done`, `error`)
+    // without invoking runtime control/finish hooks, or mutating protected ownership/identity fields
+    // (`kind`, `isBackgroundService`, `sessionId`, `parentId`).
+    if (existingRecord !== undefined) {
+      if (PROTECTED_UPSERT_TRANSITION_STATES.has(requestedState) && existingState !== requestedState) {
+        throw new Error(
+          `Cannot transition existing fleet node "${id}" to "${requestedState}" via upsertNode; use finishNode, killNode, interruptNode, or pauseNode instead`,
+        );
+      }
+      if (input.kind !== existingRecord.kind) {
+        throw new Error(
+          `Cannot change kind of existing fleet node "${id}" from "${existingRecord.kind}" to "${input.kind}"`,
+        );
+      }
+      if (
+        input.isBackgroundService !== undefined
+        && input.isBackgroundService !== existingRecord.isBackgroundService
+      ) {
+        throw new Error(
+          `Cannot change isBackgroundService of existing fleet node "${id}"`,
+        );
+      }
+      const existingSessionId = existingRecord.sessionId ?? prevMeta?.sessionId;
+      if (input.sessionId !== undefined && input.sessionId !== existingSessionId) {
+        throw new Error(
+          `Cannot change sessionId of existing fleet node "${id}"`,
+        );
+      }
+      if (input.parentId !== undefined && input.parentId !== existingRecord.parentId) {
+        throw new Error(
+          `Cannot change parentId of existing fleet node "${id}"`,
+        );
+      }
+      if (input.driverId !== undefined && input.driverId !== existingRecord.driverId) {
+        throw new Error(
+          `Cannot change driverId of existing fleet node "${id}"`,
+        );
+      }
+    }
+
+    // Enforce one-way operator lifecycle invariants:
+    // - Never overwrite state/generation while pause/interrupt/kill critical section is in flight.
+    // - Never revive one-way terminal (`killed` / `interrupted`) nodes.
+    // - Never revive `paused` nodes via upsertNode (except synchronously inside `resumeNode`).
+    let effectiveState: ProcessState = requestedState;
+    if (prevMeta) {
+      if (inControlCriticalSection) {
+        effectiveState = prevMeta.state;
+      } else if (prevMeta.state === 'killed' || prevMeta.state === 'interrupted') {
+        effectiveState = prevMeta.state;
+      } else if (prevMeta.state === 'paused' && !inResumeCriticalSection) {
+        effectiveState = 'paused';
+      }
+    }
+
+    // Always keep coarse `status` consistent with effective fine-grained `state` so contradictory pairs
+    // like `{ state: 'killed', status: 'running' }` can never be persisted.
+    const stateOverriddenByGuard = effectiveState !== requestedState;
+    const resolvedStatus: FleetNodeRecord['status'] =
+      stateOverriddenByGuard || input.state !== undefined
+        ? toCoarseStatus(effectiveState)
+        : (input.status ?? toCoarseStatus(effectiveState));
+
     const costUsd = input.costUsd !== undefined ? input.costUsd : (prevMeta?.costUsd ?? null);
     const costState: ProcessCostState = input.costState
-      ?? (costUsd !== null ? 'priced' : (prevMeta?.costState ?? 'unpriced'));
+      ?? (input.costUsd !== undefined
+        ? (costUsd !== null ? 'priced' : 'unpriced')
+        : (prevMeta?.costState ?? (costUsd !== null ? 'priced' : 'unpriced')));
 
-    this.metaById.set(id, {
-      state: resolvedState,
-      needsAttention: input.needsAttention ?? (resolvedState === 'awaiting-approval' ? { reason: 'approval', at: Date.now() } : undefined),
-      usage: input.usage ?? prevMeta?.usage,
-      costState,
-      costUsd,
-      costSource: input.costSource ?? prevMeta?.costSource,
-      activity: input.activity ?? prevMeta?.activity,
-      controlFailure: prevMeta?.controlFailure,
-      observedPid: input.observedPid ?? prevMeta?.observedPid,
-    });
+    const stateChanged = prevMeta !== undefined && effectiveState !== prevMeta.state;
+    const sameStateRunningBump =
+      prevMeta !== undefined
+      && !stateChanged
+      && !inControlCriticalSection
+      && effectiveState === 'running'
+      && (input.state === 'running' || input.status === 'running');
+    const nextAttention: ProcessAttention | undefined = TERMINAL_STATES.has(effectiveState)
+      ? undefined
+      : input.needsAttention !== undefined
+        ? input.needsAttention
+        : effectiveState === 'awaiting-approval'
+          ? (prevMeta?.needsAttention ?? { reason: 'approval', at: Date.now() })
+          : stateChanged && (effectiveState === 'running' || effectiveState === 'idle')
+            ? undefined
+            : prevMeta?.needsAttention;
+
+    const resolvedParentId = input.parentId !== undefined ? input.parentId : existingRecord?.parentId;
+    const resolvedSessionId = input.sessionId !== undefined ? input.sessionId : (existingRecord?.sessionId ?? prevMeta?.sessionId);
+    const resolvedDriverId = input.driverId !== undefined ? input.driverId : existingRecord?.driverId;
+    const resolvedIsBackground = input.isBackgroundService !== undefined
+      ? input.isBackgroundService
+      : existingRecord !== undefined && existingRecord.kind === input.kind
+        ? existingRecord.isBackgroundService
+        : input.kind === 'background-service';
+
+    if (prevMeta) {
+      // Mutate `prevMeta` in place so in-flight control critical sections (`latestMeta === meta`)
+      // never lose object identity when callbacks synchronously invoke `upsertNode`.
+      prevMeta.state = effectiveState;
+      if ((stateChanged || sameStateRunningBump) && !inControlCriticalSection) {
+        prevMeta.generation += 1;
+      }
+      if (resolvedSessionId !== undefined) prevMeta.sessionId = resolvedSessionId;
+      prevMeta.needsAttention = nextAttention;
+      if (input.usage !== undefined) prevMeta.usage = input.usage;
+      prevMeta.costState = costState;
+      prevMeta.costUsd = costUsd;
+      if (input.costSource !== undefined) prevMeta.costSource = input.costSource;
+      if (input.activity !== undefined) prevMeta.activity = input.activity;
+      if (input.observedPid !== undefined) prevMeta.observedPid = input.observedPid;
+    } else {
+      this.metaById.set(id, {
+        state: effectiveState,
+        generation: 1,
+        steerSeq: 0,
+        sessionId: resolvedSessionId,
+        needsAttention: nextAttention,
+        usage: input.usage,
+        costState,
+        costUsd,
+        costSource: input.costSource,
+        activity: input.activity,
+        controlFailure: undefined,
+        observedPid: input.observedPid,
+      });
+    }
 
     const node: FleetNodeRecord = {
       id,
-      ...(input.parentId !== undefined ? { parentId: input.parentId } : {}),
-      ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+      ...(resolvedParentId !== undefined ? { parentId: resolvedParentId } : {}),
+      ...(resolvedSessionId !== undefined ? { sessionId: resolvedSessionId } : {}),
       label: input.label,
       kind: input.kind,
-      ...(input.driverId !== undefined ? { driverId: input.driverId } : {}),
+      ...(resolvedDriverId !== undefined ? { driverId: resolvedDriverId } : {}),
       status: resolvedStatus,
-      isBackgroundService: input.isBackgroundService ?? input.kind === 'background-service',
+      isBackgroundService: resolvedIsBackground,
       updatedAt: Date.now(),
     };
     this.sink.commit([{ event: { type: 'fleet.upserted', node } }]);
@@ -324,6 +920,7 @@ export class FleetCoordinator {
 
   listNodes(includeBackground = false): FleetNodeRecord[] {
     const all = this.sink.listFleetNodes();
+    this.pruneOrphanMeta(all);
     return includeBackground ? all : all.filter((n) => !n.isBackgroundService);
   }
 
@@ -333,7 +930,13 @@ export class FleetCoordinator {
 
   getProcessNode(nodeId: string): FleetProcessNode | undefined {
     const existing = this.sink.listFleetNodes().find((n) => n.id === nodeId);
-    return existing ? this.project(existing) : undefined;
+    if (!existing) {
+      if (!this.pausingNodeIds.has(nodeId) && !this.resumingNodeIds.has(nodeId) && !this.terminatingNodeIds.has(nodeId)) {
+        this.metaById.delete(nodeId);
+      }
+      return undefined;
+    }
+    return this.project(existing);
   }
 
   listArchivedNodes(): FleetProcessNode[] {
@@ -362,8 +965,13 @@ export class FleetCoordinator {
       ...(attention.detail ? { detail: attention.detail } : {}),
       at: attention.at ?? Date.now(),
     };
-    if (attention.reason === 'approval' && !TERMINAL_STATES.has(meta.state)) {
-      meta.state = 'awaiting-approval';
+    // Never overwrite `'paused'` or terminal states into `'awaiting-approval'` (prevents
+    // `clearAttention()` from silently unpausing a paused node into `'running'`).
+    if (attention.reason === 'approval' && !TERMINAL_STATES.has(meta.state) && meta.state !== 'paused') {
+      if (meta.state !== 'awaiting-approval') {
+        meta.state = 'awaiting-approval';
+        meta.generation += 1;
+      }
       this.sink.commit([{ event: { type: 'fleet.upserted', node: { ...existing, status: 'waiting', updatedAt: Date.now() } } }]);
     }
     return this.getProcessNode(nodeId);
@@ -376,6 +984,7 @@ export class FleetCoordinator {
     meta.needsAttention = undefined;
     if (meta.state === 'awaiting-approval') {
       meta.state = 'running';
+      meta.generation += 1;
       this.sink.commit([{ event: { type: 'fleet.upserted', node: { ...existing, status: 'running', updatedAt: Date.now() } } }]);
     }
     return this.getProcessNode(nodeId);
@@ -424,107 +1033,103 @@ export class FleetCoordinator {
     readonly costUsd: number | null;
     readonly costSource?: ProcessCostSource | undefined;
   } {
-    const nodes = this.listProcessNodes(includeBackground);
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let cacheReadTokens = 0;
-    let cacheWriteTokens = 0;
-    let reasoningTokens = 0;
-    let llmCallCount = 0;
-    let turnCount = 0;
-    let toolCallCount = 0;
-    let pricedCount = 0;
-    let unpricedCount = 0;
-    let totalCost = 0;
-    const sources = new Set<ProcessCostSource>();
-
-    for (const n of nodes) {
-      if (n.usage) {
-        inputTokens += n.usage.inputTokens;
-        outputTokens += n.usage.outputTokens;
-        cacheReadTokens += n.usage.cacheReadTokens;
-        cacheWriteTokens += n.usage.cacheWriteTokens;
-        reasoningTokens += n.usage.reasoningTokens ?? 0;
-        llmCallCount += n.usage.llmCallCount;
-        turnCount += n.usage.turnCount;
-        toolCallCount += n.usage.toolCallCount;
-      }
-      if (n.costState === 'priced' && n.costUsd !== null) {
-        pricedCount += 1;
-        totalCost += n.costUsd;
-        if (n.costSource) sources.add(n.costSource);
-      } else if (n.usage) {
-        unpricedCount += 1;
-      }
-    }
-
-    const costState: ProcessCostState = pricedCount === 0
-      ? 'unpriced'
-      : unpricedCount > 0
-        ? 'estimated'
-        : 'priced';
-    const costSource: ProcessCostSource | undefined = sources.size === 0
-      ? undefined
-      : sources.size === 1
-        ? [...sources][0]
-        : 'mixed';
-
-    return {
-      usage: {
-        inputTokens,
-        outputTokens,
-        cacheReadTokens,
-        cacheWriteTokens,
-        ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
-        llmCallCount,
-        turnCount,
-        toolCallCount,
-      },
-      costState,
-      costUsd: pricedCount > 0 ? totalCost : null,
-      ...(costSource ? { costSource } : {}),
-    };
+    return computeFleetAggregateUsage(this.listProcessNodes(includeBackground));
   }
 
   /** Synchronize externally observed CLI harness processes into the fleet registry. */
   syncObservedExternalProcesses(observed: readonly ObservedExternalProcess[]): FleetProcessNode[] {
+    const currentNodes = this.sink.listFleetNodes();
+    const existingById = new Map<string, FleetNodeRecord>();
+    for (const node of currentNodes) {
+      existingById.set(node.id, node);
+    }
+
     const activeIds = new Set<string>();
     for (const proc of observed) {
       const id = `obs_${proc.driverId}_${proc.pid}`;
+      const existing = existingById.get(id);
+      if (existing !== undefined && existing.kind !== 'external-harness') {
+        // Never allow a legacy or externally-inserted non-observed node with a colliding `obs_*` ID
+        // to abort syncing remaining external harnesses or cleanup of dead observed processes.
+        continue;
+      }
       activeIds.add(id);
-      this.upsertNode({
-        id,
-        label: proc.label,
-        kind: 'external-harness',
-        driverId: proc.driverId,
-        state: 'running',
-        observedPid: proc.pid,
-        activity: { kind: 'phase', text: proc.command.slice(0, 120), at: Date.now() },
-      });
+      const existingMeta = existing ? this.metaById.get(id) : undefined;
+      // Preserve operator-controlled states (`paused`, `interrupted`, `killed`, `awaiting-approval`)
+      // across periodic observed-process polls instead of clobbering them back to `running`.
+      const preservedState: ProcessState =
+        existingMeta
+        && (existingMeta.state === 'paused'
+          || existingMeta.state === 'interrupted'
+          || existingMeta.state === 'killed'
+          || existingMeta.state === 'awaiting-approval')
+          ? existingMeta.state
+          : 'running';
+
+      const safeSummary = sanitizeObservedCommandSummary(proc.command, this.handlers.redactText);
+      this.upsertNodeInternal(
+        {
+          id,
+          label: proc.label,
+          kind: 'external-harness',
+          driverId: proc.driverId,
+          state: preservedState,
+          observedPid: proc.pid,
+          activity: { kind: 'phase', text: safeSummary || proc.driverId, at: Date.now() },
+        },
+        true,
+      );
     }
     for (const existing of this.sink.listFleetNodes()) {
-      if (existing.id.startsWith('obs_') && !activeIds.has(existing.id)) {
+      if (existing.id.startsWith('obs_') && existing.kind === 'external-harness' && !activeIds.has(existing.id)) {
         const projected = this.project(existing);
-        this.archiveNode({ ...projected, state: 'done', status: 'done' });
+        const archivedState: ProcessState = TERMINAL_STATES.has(projected.state) ? projected.state : 'done';
+        this.archiveNode({
+          ...projected,
+          state: archivedState,
+          status: toCoarseStatus(archivedState),
+        });
         this.removeNode(existing.id);
       }
     }
-    return this.listProcessNodes(false).filter((n) => n.id.startsWith('obs_'));
+    return this.listProcessNodes(false).filter((n) => n.id.startsWith('obs_') && n.kind === 'external-harness');
   }
 
-  /** Mark a node finished (e.g. turn settled) without firing operator cancellation. */
-  finishNode(nodeId: string, outcome: 'done' | 'error' = 'done'): FleetNodeRecord | undefined {
+  /**
+   * Mark a node finished (e.g. turn settled) without firing operator cancellation.
+   * Preserves `'paused'`, `'killed'`, and `'interrupted'` nodes by default so asynchronous
+   * cancellation triggered by `pauseNode()` / `killNode()` / `interruptNode()` does not
+   * overwrite those states to terminal `'done'`.
+   */
+  finishNode(
+    nodeId: string,
+    outcome: 'done' | 'error' = 'done',
+    options?: {
+      readonly allowOverwritePaused?: boolean | undefined;
+      readonly allowOverwriteTerminal?: boolean | undefined;
+    },
+  ): FleetNodeRecord | undefined {
     const existing = this.sink.listFleetNodes().find((n) => n.id === nodeId);
-    if (!existing) return undefined;
+    if (!existing) {
+      this.metaById.delete(nodeId);
+      return undefined;
+    }
     const meta = this.ensureMeta(existing);
+    if (meta.state === 'paused' && options?.allowOverwritePaused !== true) {
+      return existing;
+    }
+    if ((meta.state === 'killed' || meta.state === 'interrupted') && options?.allowOverwriteTerminal !== true) {
+      return existing;
+    }
     meta.state = outcome;
+    meta.generation += 1;
     meta.needsAttention = undefined;
     const finished: FleetNodeRecord = { ...existing, status: outcome, updatedAt: Date.now() };
     this.sink.commit([{ event: { type: 'fleet.upserted', node: finished } }]);
     return finished;
   }
 
-  /** Graceful operator interrupt (`state: 'interrupted'`, distinct from hard `killNode`). */
+  /** Graceful operator interrupt (`state: 'interrupted'`, distinct from hard `killNode`). Allows interrupting paused nodes cleanly. */
   interruptNode(nodeId: string): FleetProcessNode | undefined {
     const existing = this.sink.listFleetNodes().find((n) => n.id === nodeId);
     if (!existing) return undefined;
@@ -533,26 +1138,51 @@ export class FleetCoordinator {
       throw new Error(`Cannot interrupt terminal node ${nodeId} (state=${meta.state})`);
     }
     const projected = this.project(existing);
-    try {
-      if (this.handlers.onInterruptNode) {
-        this.handlers.onInterruptNode(projected);
-      } else {
-        this.handlers.onStopNode?.(existing);
-      }
-    } catch (err) {
-      meta.controlFailure = {
-        verb: 'interrupt',
-        message: err instanceof Error ? err.message : String(err),
-        at: Date.now(),
-      };
-      throw err;
-    }
-    meta.controlFailure = undefined;
-    meta.needsAttention = undefined;
+    const prevState = meta.state;
+    meta.generation += 1;
+    const opGen = meta.generation;
+    this.terminatingNodeIds.add(nodeId);
     meta.state = 'interrupted';
-    const stopped: FleetNodeRecord = { ...existing, status: 'done', updatedAt: Date.now() };
-    this.sink.commit([{ event: { type: 'fleet.upserted', node: stopped } }]);
-    return this.project(stopped);
+    try {
+      try {
+        if (this.handlers.onInterruptNode) {
+          this.handlers.onInterruptNode(projected);
+        } else {
+          this.handlers.onStopNode?.(projected);
+        }
+      } catch (err) {
+        const latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
+        if (!latestRecord) {
+          this.metaById.delete(nodeId);
+        } else if (this.metaById.get(nodeId) === meta && meta.generation === opGen) {
+          meta.state = prevState;
+          meta.generation += 1;
+          meta.controlFailure = {
+            verb: 'interrupt',
+            message: err instanceof Error ? err.message : String(err),
+            at: Date.now(),
+          };
+        }
+        throw err;
+      }
+      const latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
+      if (!latestRecord) {
+        this.metaById.delete(nodeId);
+        return undefined;
+      }
+      const latestMeta = this.metaById.get(nodeId);
+      if (!latestMeta || latestMeta !== meta || latestMeta.generation !== opGen) {
+        return this.project(latestRecord);
+      }
+      meta.controlFailure = undefined;
+      meta.needsAttention = undefined;
+      meta.generation += 1;
+      const stopped: FleetNodeRecord = { ...latestRecord, status: 'done', updatedAt: Date.now() };
+      this.sink.commit([{ event: { type: 'fleet.upserted', node: stopped } }]);
+      return this.project(stopped);
+    } finally {
+      this.terminatingNodeIds.delete(nodeId);
+    }
   }
 
   /** Hard operator kill (`state: 'killed'`, one-way terminal). */
@@ -564,26 +1194,51 @@ export class FleetCoordinator {
       throw new Error(`Cannot kill terminal node ${nodeId} (state=${meta.state})`);
     }
     const projected = this.project(existing);
-    try {
-      if (this.handlers.onKillNode) {
-        this.handlers.onKillNode(projected);
-      } else {
-        this.handlers.onStopNode?.(existing);
-      }
-    } catch (err) {
-      meta.controlFailure = {
-        verb: 'kill',
-        message: err instanceof Error ? err.message : String(err),
-        at: Date.now(),
-      };
-      throw err;
-    }
-    meta.controlFailure = undefined;
-    meta.needsAttention = undefined;
+    const prevState = meta.state;
+    meta.generation += 1;
+    const opGen = meta.generation;
+    this.terminatingNodeIds.add(nodeId);
     meta.state = 'killed';
-    const stopped: FleetNodeRecord = { ...existing, status: 'done', updatedAt: Date.now() };
-    this.sink.commit([{ event: { type: 'fleet.upserted', node: stopped } }]);
-    return this.project(stopped);
+    try {
+      try {
+        if (this.handlers.onKillNode) {
+          this.handlers.onKillNode(projected);
+        } else {
+          this.handlers.onStopNode?.(existing);
+        }
+      } catch (err) {
+        const latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
+        if (!latestRecord) {
+          this.metaById.delete(nodeId);
+        } else if (this.metaById.get(nodeId) === meta && meta.generation === opGen) {
+          meta.state = prevState;
+          meta.generation += 1;
+          meta.controlFailure = {
+            verb: 'kill',
+            message: err instanceof Error ? err.message : String(err),
+            at: Date.now(),
+          };
+        }
+        throw err;
+      }
+      const latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
+      if (!latestRecord) {
+        this.metaById.delete(nodeId);
+        return undefined;
+      }
+      const latestMeta = this.metaById.get(nodeId);
+      if (!latestMeta || latestMeta !== meta || latestMeta.generation !== opGen) {
+        return this.project(latestRecord);
+      }
+      meta.controlFailure = undefined;
+      meta.needsAttention = undefined;
+      meta.generation += 1;
+      const stopped: FleetNodeRecord = { ...latestRecord, status: 'done', updatedAt: Date.now() };
+      this.sink.commit([{ event: { type: 'fleet.upserted', node: stopped } }]);
+      return this.project(stopped);
+    } finally {
+      this.terminatingNodeIds.delete(nodeId);
+    }
   }
 
   /** Non-terminal operator pause (`state: 'paused'`, resumable when `onResumeNode` is wired). */
@@ -598,28 +1253,62 @@ export class FleetCoordinator {
     if (!projected.capabilities.pausable || !this.handlers.onPauseNode) {
       throw new Error(`Node ${nodeId} is not pausable`);
     }
-    try {
-      this.handlers.onPauseNode(projected);
-    } catch (err) {
-      meta.controlFailure = {
-        verb: 'pause',
-        message: err instanceof Error ? err.message : String(err),
-        at: Date.now(),
-      };
-      throw err;
-    }
-    meta.controlFailure = undefined;
+    const prevState = meta.state;
+    meta.generation += 1;
+    const opGen = meta.generation;
+    this.pausingNodeIds.add(nodeId);
     meta.state = 'paused';
-    const paused: FleetNodeRecord = { ...existing, status: 'waiting', updatedAt: Date.now() };
-    this.sink.commit([{ event: { type: 'fleet.upserted', node: paused } }]);
-    return this.project(paused);
+    try {
+      try {
+        this.handlers.onPauseNode(projected);
+      } catch (err) {
+        const latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
+        if (!latestRecord) {
+          this.metaById.delete(nodeId);
+        } else if (this.metaById.get(nodeId) === meta && meta.generation === opGen) {
+          meta.state = prevState;
+          meta.generation += 1;
+          meta.controlFailure = {
+            verb: 'pause',
+            message: err instanceof Error ? err.message : String(err),
+            at: Date.now(),
+          };
+        }
+        throw err;
+      }
+      const latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
+      if (!latestRecord) {
+        this.metaById.delete(nodeId);
+        return undefined;
+      }
+      const latestMeta = this.metaById.get(nodeId);
+      if (!latestMeta || latestMeta !== meta || latestMeta.generation !== opGen) {
+        return this.project(latestRecord);
+      }
+      meta.controlFailure = undefined;
+      meta.generation += 1;
+      const paused: FleetNodeRecord = { ...latestRecord, status: 'waiting', updatedAt: Date.now() };
+      this.sink.commit([{ event: { type: 'fleet.upserted', node: paused } }]);
+      return this.project(paused);
+    } finally {
+      this.pausingNodeIds.delete(nodeId);
+    }
   }
 
-  /** Re-arm a paused node back to `'running'`. Refuses killed/interrupted/terminal nodes. */
+  /**
+   * Re-arm a paused node. Refuses killed/interrupted/terminal nodes.
+   * When `onResumeNode` returns `false` (no queued/active work started), settles the node out of `'paused'`
+   * into `'idle'` (for long-lived `session` nodes) or `'done'` (for ephemeral `subagent` / `external-harness` / task nodes)
+   * rather than leaving a zombie `'running'` node.
+   */
   resumeNode(nodeId: string): FleetProcessNode | undefined {
+    if (this.resumingNodeIds.has(nodeId) || this.pausingNodeIds.has(nodeId) || this.terminatingNodeIds.has(nodeId)) {
+      throw new Error(`Control operation already in progress for node ${nodeId}`);
+    }
     const existing = this.sink.listFleetNodes().find((n) => n.id === nodeId);
     if (!existing) return undefined;
     const meta = this.ensureMeta(existing);
+    this.reconcileMetaWithStatus(nodeId, existing.status, meta);
     if (meta.state !== 'paused') {
       throw new Error(`Cannot resume node ${nodeId} from state "${meta.state}" (only paused nodes can be resumed)`);
     }
@@ -627,21 +1316,333 @@ export class FleetCoordinator {
     if (!projected.capabilities.resumable || !this.handlers.onResumeNode) {
       throw new Error(`Node ${nodeId} is not resumable`);
     }
+    const prevState: ProcessState = meta.state;
+    const prevStatus: FleetNodeRecord['status'] = existing.status;
+    meta.generation += 1;
+    const resumeGen = meta.generation;
+    let resumeResult: Promise<boolean | void> | boolean | void;
+    this.resumingNodeIds.add(nodeId);
     try {
-      this.handlers.onResumeNode(projected);
+      resumeResult = this.handlers.onResumeNode(projected);
     } catch (err) {
+      const latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
+      if (!latestRecord) {
+        this.metaById.delete(nodeId);
+      } else if (this.metaById.get(nodeId) === meta && meta.generation === resumeGen) {
+        meta.state = prevState;
+        meta.generation += 1;
+        meta.controlFailure = {
+          verb: 'resume',
+          message: err instanceof Error ? err.message : String(err),
+          at: Date.now(),
+        };
+      }
+      throw err;
+    } finally {
+      this.resumingNodeIds.delete(nodeId);
+    }
+
+    const applyResumeOutcome = (started: boolean | void, expectedGen: number): FleetProcessNode | undefined => {
+      const currentRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
+      if (!currentRecord) {
+        this.metaById.delete(nodeId);
+        return undefined;
+      }
+      const currentMeta = this.metaById.get(nodeId);
+      if (!currentMeta || currentMeta !== meta || currentMeta.generation !== expectedGen) {
+        return this.project(currentRecord);
+      }
+      currentMeta.controlFailure = undefined;
+      if (started === false) {
+        const nextState: ProcessState = currentRecord.kind === 'session' ? 'idle' : 'done';
+        currentMeta.state = nextState;
+        currentMeta.generation += 1;
+        currentMeta.needsAttention = undefined;
+        const settled: FleetNodeRecord = {
+          ...currentRecord,
+          status: toCoarseStatus(nextState),
+          updatedAt: Date.now(),
+        };
+        this.sink.commit([{ event: { type: 'fleet.upserted', node: settled } }]);
+        return this.project(settled);
+      }
+      currentMeta.state = 'running';
+      currentMeta.generation += 1;
+      const resumed: FleetNodeRecord = { ...currentRecord, status: 'running', updatedAt: Date.now() };
+      this.sink.commit([{ event: { type: 'fleet.upserted', node: resumed } }]);
+      return this.project(resumed);
+    };
+
+    if (isPromiseLike<boolean | void>(resumeResult)) {
+      const currentAfterCall = this.sink.listFleetNodes().find((n) => n.id === nodeId);
+      const unchangedSync =
+        currentAfterCall !== undefined
+        && this.metaById.get(nodeId) === meta
+        && meta.generation === resumeGen;
+
+      if (!unchangedSync) {
+        // Node was deleted or transitioned synchronously inside `onResumeNode`: never overwrite it
+        // and never allow later Promise settlement to mutate or stamp `controlFailure` onto it.
+        void Promise.resolve(resumeResult).then(() => {}, () => {});
+        if (!currentAfterCall) {
+          this.metaById.delete(nodeId);
+          return undefined;
+        }
+        return this.project(currentAfterCall);
+      }
+
+      const initial = applyResumeOutcome(true, resumeGen);
+      const pendingGen =
+        initial !== undefined && this.metaById.get(nodeId) === meta
+          ? meta.generation
+          : undefined;
+
+      void Promise.resolve(resumeResult).then(
+        (resolved) => {
+          if (resolved === false && pendingGen !== undefined) {
+            try {
+              const latest = this.sink.listFleetNodes().find((n) => n.id === nodeId);
+              if (!latest) {
+                this.metaById.delete(nodeId);
+                return;
+              }
+              const latestMeta = this.metaById.get(nodeId);
+              if (!latestMeta || latestMeta !== meta) return;
+              this.reconcileMetaWithStatus(nodeId, latest.status, latestMeta);
+              if (latestMeta.generation === pendingGen && latestMeta.state === 'running') {
+                applyResumeOutcome(false, pendingGen);
+              }
+            } catch {
+              // Sink closed during teardown; ignore
+            }
+          }
+        },
+        (err) => {
+          if (pendingGen === undefined) return;
+          let latestRecord: FleetNodeRecord | undefined;
+          try {
+            latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
+          } catch {
+            // Sink closed during teardown
+            return;
+          }
+          if (!latestRecord) {
+            this.metaById.delete(nodeId);
+            return;
+          }
+          const latestMeta = this.metaById.get(nodeId);
+          if (!latestMeta || latestMeta !== meta) return;
+          this.reconcileMetaWithStatus(nodeId, latestRecord.status, latestMeta);
+          if (latestMeta.generation !== pendingGen || latestMeta.state !== 'running') {
+            return;
+          }
+          latestMeta.controlFailure = {
+            verb: 'resume',
+            message: err instanceof Error ? err.message : String(err),
+            at: Date.now(),
+          };
+          latestMeta.state = prevState;
+          latestMeta.generation += 1;
+          try {
+            const reverted: FleetNodeRecord = {
+              ...latestRecord,
+              status: prevStatus,
+              updatedAt: Date.now(),
+            };
+            this.sink.commit([{ event: { type: 'fleet.upserted', node: reverted } }]);
+          } catch {
+            // Sink closed during teardown
+          }
+        },
+      );
+      return initial;
+    }
+    return applyResumeOutcome(resumeResult, resumeGen);
+  }
+
+  /**
+   * Async counterpart to `resumeNode` used by `fleet.resume` RPC: holds `resumingNodeIds`
+   * until `onResumeNode` settles, rolls back state and records `controlFailure` on rejection,
+   * and returns the true post-settlement node state instead of an optimistic `'running'` state.
+   */
+  async resumeNodeAsync(nodeId: string): Promise<FleetProcessNode | undefined> {
+    if (this.resumingNodeIds.has(nodeId) || this.pausingNodeIds.has(nodeId) || this.terminatingNodeIds.has(nodeId)) {
+      throw new Error(`Control operation already in progress for node ${nodeId}`);
+    }
+    const existing = this.sink.listFleetNodes().find((n) => n.id === nodeId);
+    if (!existing) return undefined;
+    const meta = this.ensureMeta(existing);
+    this.reconcileMetaWithStatus(nodeId, existing.status, meta);
+    if (meta.state !== 'paused') {
+      throw new Error(`Cannot resume node ${nodeId} from state "${meta.state}" (only paused nodes can be resumed)`);
+    }
+    const projected = this.project(existing);
+    if (!projected.capabilities.resumable || !this.handlers.onResumeNode) {
+      throw new Error(`Node ${nodeId} is not resumable`);
+    }
+    const prevState: ProcessState = meta.state;
+    const prevStatus: FleetNodeRecord['status'] = existing.status;
+    meta.generation += 1;
+    const resumeGen = meta.generation;
+    this.resumingNodeIds.add(nodeId);
+    let resumeResult: boolean | void;
+    try {
+      try {
+        resumeResult = await this.handlers.onResumeNode(projected);
+      } catch (err) {
+        let latestRecord: FleetNodeRecord | undefined;
+        try {
+          latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
+        } catch {
+          // Sink closed during teardown
+          throw err;
+        }
+        if (!latestRecord) {
+          this.metaById.delete(nodeId);
+        } else if (this.metaById.get(nodeId) === meta && meta.generation === resumeGen) {
+          meta.state = prevState;
+          meta.generation += 1;
+          meta.controlFailure = {
+            verb: 'resume',
+            message: err instanceof Error ? err.message : String(err),
+            at: Date.now(),
+          };
+          if (latestRecord.status !== prevStatus) {
+            try {
+              const reverted: FleetNodeRecord = {
+                ...latestRecord,
+                status: prevStatus,
+                updatedAt: Date.now(),
+              };
+              this.sink.commit([{ event: { type: 'fleet.upserted', node: reverted } }]);
+            } catch {
+              // Sink closed during teardown
+            }
+          }
+        }
+        throw err;
+      }
+
+      const currentRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
+      if (!currentRecord) {
+        this.metaById.delete(nodeId);
+        return undefined;
+      }
+      const currentMeta = this.metaById.get(nodeId);
+      if (!currentMeta || currentMeta !== meta || currentMeta.generation !== resumeGen) {
+        return this.project(currentRecord);
+      }
+      currentMeta.controlFailure = undefined;
+      if (resumeResult === false) {
+        const nextState: ProcessState = currentRecord.kind === 'session' ? 'idle' : 'done';
+        currentMeta.state = nextState;
+        currentMeta.generation += 1;
+        currentMeta.needsAttention = undefined;
+        const settled: FleetNodeRecord = {
+          ...currentRecord,
+          status: toCoarseStatus(nextState),
+          updatedAt: Date.now(),
+        };
+        this.sink.commit([{ event: { type: 'fleet.upserted', node: settled } }]);
+        return this.project(settled);
+      }
+      currentMeta.state = 'running';
+      currentMeta.generation += 1;
+      const resumed: FleetNodeRecord = { ...currentRecord, status: 'running', updatedAt: Date.now() };
+      this.sink.commit([{ event: { type: 'fleet.upserted', node: resumed } }]);
+      return this.project(resumed);
+    } finally {
+      this.resumingNodeIds.delete(nodeId);
+    }
+  }
+
+  private applySteerSettlement(
+    nodeId: string,
+    meta: NodeMeta,
+    opGen: number,
+    opSteerSeq: number,
+    cleanMessage: string,
+    outcome: boolean | void,
+  ): FleetProcessNode | undefined {
+    let latestRecord: FleetNodeRecord | undefined;
+    try {
+      latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
+    } catch {
+      return undefined;
+    }
+    if (!latestRecord) {
+      this.metaById.delete(nodeId);
+      return undefined;
+    }
+    const latestMeta = this.metaById.get(nodeId);
+    if (!latestMeta || latestMeta !== meta || latestMeta.generation !== opGen || latestMeta.steerSeq !== opSteerSeq) {
+      return outcome === false ? undefined : this.project(latestRecord);
+    }
+    if (outcome === false) {
       meta.controlFailure = {
-        verb: 'resume',
+        verb: 'steer',
+        message: 'Steer denied',
+        at: Date.now(),
+      };
+      return undefined;
+    }
+    const safeActivity = scrubInlineCredentials(cleanMessage, this.handlers.redactText).slice(0, 80);
+    meta.controlFailure = undefined;
+    meta.activity = { kind: 'phase', text: `Steered: ${safeActivity}`, at: Date.now() };
+    return this.project(latestRecord);
+  }
+
+  private recordSteerFailure(
+    nodeId: string,
+    meta: NodeMeta,
+    opGen: number,
+    opSteerSeq: number,
+    err: unknown,
+  ): void {
+    let latestRecord: FleetNodeRecord | undefined;
+    try {
+      latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
+    } catch {
+      return;
+    }
+    if (!latestRecord) {
+      this.metaById.delete(nodeId);
+    } else if (this.metaById.get(nodeId) === meta && meta.generation === opGen && meta.steerSeq === opSteerSeq) {
+      meta.controlFailure = {
+        verb: 'steer',
         message: err instanceof Error ? err.message : String(err),
         at: Date.now(),
       };
+    }
+  }
+
+  /**
+   * Queue an operator steering message for a live conversational node, awaiting async
+   * `onSteerNode` hooks and delivery before clearing `controlFailure` or stamping `Steered:`.
+   */
+  async steerNodeAsync(nodeId: string, message: string): Promise<FleetProcessNode | undefined> {
+    const clean = message.trim();
+    if (!clean) throw new Error('Steer message cannot be empty');
+    const existing = this.sink.listFleetNodes().find((n) => n.id === nodeId);
+    if (!existing) return undefined;
+    const meta = this.ensureMeta(existing);
+    const projected = this.project(existing);
+    if (!projected.capabilities.steerable || !this.handlers.onSteerNode) {
+      throw new Error(`Node ${nodeId} is not steerable`);
+    }
+    // Track steering with `steerSeq` without bumping lifecycle `generation` so concurrent
+    // async `resumeNode` settlement checks (`latestMeta.generation === pendingGen`) stay intact.
+    const opGen = meta.generation;
+    meta.steerSeq += 1;
+    const opSteerSeq = meta.steerSeq;
+    let outcome: boolean | void;
+    try {
+      outcome = await this.handlers.onSteerNode(projected, clean);
+    } catch (err) {
+      this.recordSteerFailure(nodeId, meta, opGen, opSteerSeq, err);
       throw err;
     }
-    meta.controlFailure = undefined;
-    meta.state = 'running';
-    const resumed: FleetNodeRecord = { ...existing, status: 'running', updatedAt: Date.now() };
-    this.sink.commit([{ event: { type: 'fleet.upserted', node: resumed } }]);
-    return this.project(resumed);
+    return this.applySteerSettlement(nodeId, meta, opGen, opSteerSeq, clean, outcome);
   }
 
   /** Queue an operator steering message for a live conversational node. */
@@ -655,19 +1656,34 @@ export class FleetCoordinator {
     if (!projected.capabilities.steerable || !this.handlers.onSteerNode) {
       throw new Error(`Node ${nodeId} is not steerable`);
     }
+    const opGen = meta.generation;
+    meta.steerSeq += 1;
+    const opSteerSeq = meta.steerSeq;
+    let steerResult: Promise<boolean | void> | boolean | void;
     try {
-      this.handlers.onSteerNode(projected, clean);
+      steerResult = this.handlers.onSteerNode(projected, clean);
     } catch (err) {
-      meta.controlFailure = {
-        verb: 'steer',
-        message: err instanceof Error ? err.message : String(err),
-        at: Date.now(),
-      };
+      this.recordSteerFailure(nodeId, meta, opGen, opSteerSeq, err);
       throw err;
     }
-    meta.controlFailure = undefined;
-    meta.activity = { kind: 'phase', text: `Steered: ${clean.slice(0, 80)}`, at: Date.now() };
-    return this.project(existing);
+    if (isPromiseLike<boolean | void>(steerResult)) {
+      // Defer `Steered:` / `controlFailure` until async hook & delivery settle.
+      void Promise.resolve(steerResult).then(
+        (resolved) => {
+          this.applySteerSettlement(nodeId, meta, opGen, opSteerSeq, clean, resolved);
+        },
+        (err) => {
+          this.recordSteerFailure(nodeId, meta, opGen, opSteerSeq, err);
+        },
+      );
+      const latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
+      if (!latestRecord) {
+        this.metaById.delete(nodeId);
+        return undefined;
+      }
+      return this.project(latestRecord);
+    }
+    return this.applySteerSettlement(nodeId, meta, opGen, opSteerSeq, clean, steerResult);
   }
 
   /** Operator-initiated stop: delegates to `interruptNode` (never marks done if callback throws). */
@@ -682,8 +1698,26 @@ export class FleetCoordinator {
     this.sink.commit([{ event: { type: 'fleet.removed', nodeId } }]);
   }
 
+  /**
+   * Prune all in-memory metadata entries belonging to `sessionId` (including `session:<id>`,
+   * `sub_<id>`, and any `turn_*`/custom nodes tracked with `sessionId`), even after SQLite
+   * `fleet_nodes` rows have already been deleted by `session.deleted`.
+   */
+  pruneBySessionId(sessionId: string): number {
+    const sessionNodeId = `session:${sessionId}`;
+    const subNodeId = `sub_${sessionId}`;
+    let removed = 0;
+    for (const [id, meta] of [...this.metaById.entries()]) {
+      if (meta.sessionId === sessionId || id === sessionNodeId || id === subNodeId) {
+        this.metaById.delete(id);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   cleanFinishedNodes(): number {
-    const finished = this.listProcessNodes(false).filter((n) => TERMINAL_STATES.has(n.state) || n.status === 'done' || n.status === 'error');
+    const finished = this.listProcessNodes(false).filter((n) => TERMINAL_STATES.has(n.state));
     for (const node of finished) {
       this.archiveNode(node);
       this.removeNode(node.id);
@@ -737,17 +1771,25 @@ export function createFleetModule(fleet: FleetCoordinator): GoodVibesModule {
         riskClass: 'write',
         description: 'Register or update a fleet node',
         inputSchema: z.object({
-          id: z.string().optional(),
-          parentId: z.string().optional(),
+          id: z.string().trim().min(1).optional(),
+          parentId: z.string().trim().min(1).optional(),
           label: z.string().min(1),
           kind: z.enum(['session', 'subagent', 'external-harness', 'background-service']),
           driverId: DriverIdSchema.optional(),
           status: z.enum(['running', 'idle', 'waiting', 'done', 'error']).optional(),
-          state: z.enum(['running', 'idle', 'queued', 'paused', 'awaiting-approval', 'interrupted', 'killed', 'done', 'error']).optional(),
+          state: z.enum(['running', 'idle', 'queued', 'awaiting-approval', 'done', 'error']).optional(),
           isBackgroundService: z.boolean().optional(),
-          sessionId: z.string().optional(),
+          sessionId: z.string().trim().min(1).optional(),
         }),
-        handler: async (p) => fleet.upsertNode(p),
+        handler: async (p) => {
+          if (p.id !== undefined && RESERVED_OBSERVED_ID_RE.test(p.id)) {
+            throw new Error(`Fleet node id "${p.id}" uses reserved "obs_" prefix`);
+          }
+          if (p.isBackgroundService === true && p.kind !== 'background-service') {
+            throw new Error('Only background-service fleet nodes may set isBackgroundService=true');
+          }
+          return fleet.upsertNode(p);
+        },
       });
       ctx.registerRpc({
         method: 'fleet.stop',
@@ -795,7 +1837,7 @@ export function createFleetModule(fleet: FleetCoordinator): GoodVibesModule {
         description: 'Resume a paused fleet worker',
         inputSchema: z.object({ nodeId: z.string().min(1) }),
         handler: async (p) => {
-          const node = fleet.resumeNode(p.nodeId);
+          const node = await fleet.resumeNodeAsync(p.nodeId);
           return { ok: Boolean(node), node };
         },
       });
@@ -805,7 +1847,7 @@ export function createFleetModule(fleet: FleetCoordinator): GoodVibesModule {
         description: 'Send a steering message to a live conversational fleet worker',
         inputSchema: z.object({ nodeId: z.string().min(1), message: z.string().min(1) }),
         handler: async (p) => {
-          const node = fleet.steerNode(p.nodeId, p.message);
+          const node = await fleet.steerNodeAsync(p.nodeId, p.message);
           return { ok: Boolean(node), node };
         },
       });

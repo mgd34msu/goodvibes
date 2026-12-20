@@ -22,6 +22,7 @@ import {
   DEVICE_CAPABILITIES,
   PhoneNodeExecutor,
   clearPhoneNodeIdentity,
+  getSharedPhoneNodeExecutor,
   loadPhoneNodeIdentity,
   savePhoneNodeIdentity,
   type DeviceCapabilityId,
@@ -40,6 +41,9 @@ import {
   type BrowserPushState,
 } from '../lib/push-client.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
+import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 
 export interface PairedDeviceRow {
   readonly id: string;
@@ -79,20 +83,77 @@ function probeCapabilities(): BrowserCapabilities {
 
 export function PhoneNodeView(props: {
   readonly client: GoodVibesClient | null;
+  readonly executor?: PhoneNodeExecutor | undefined;
   readonly initialDevices?: readonly PairedDeviceRow[] | undefined;
+  readonly isPrimaryHost?: boolean | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, initialDevices, onNotify } = props;
+  const { client, initialDevices, isPrimaryHost = true, onNotify } = props;
+  const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const devicesReqGenRef = useRef(0);
-  const executorRef = useRef<PhoneNodeExecutor | null>(null);
-  if (!executorRef.current) {
-    executorRef.current = new PhoneNodeExecutor();
-  }
+  const mountedRef = useRef(true);
+  const activeClientRef = useRef<GoodVibesClient | null>(client);
+  activeClientRef.current = client;
+  const prevClientRef = useRef<GoodVibesClient | null>(client);
+  const hostGenRef = useRef(0);
+  const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
+    mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+  const executor = props.executor ?? getSharedPhoneNodeExecutor(client);
+  const executorRef = useRef<PhoneNodeExecutor>(executor);
+  executorRef.current = executor;
+  const qrTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const generatingQrRef = useRef(false);
+  const [confirmRevokeDevice, setConfirmRevokeDevice] = useState<PairedDeviceRow | null>(null);
+  const [generatingQr, setGeneratingQr] = useState(false);
+  const notifyRpcErr = useCallback((err: unknown): void => {
+    if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
+  }, [onNotify]);
+
+  const clearPairingQr = useCallback((): void => {
+    if (qrTimerRef.current !== null) {
+      clearTimeout(qrTimerRef.current);
+      qrTimerRef.current = null;
+    }
+    setQrSvgUri('');
+    setPairCode('');
+    setPairUrl('');
+  }, []);
+
+  const showPairingQr = useCallback((code: string, url: string, svgUri: string, ttlMs = 300_000): void => {
+    if (qrTimerRef.current !== null) {
+      clearTimeout(qrTimerRef.current);
+    }
+    setPairCode(code);
+    setPairUrl(url);
+    setQrSvgUri(svgUri);
+    qrTimerRef.current = setTimeout(() => {
+      qrTimerRef.current = null;
+      if (mountedRef.current) {
+        setPairCode('');
+        setPairUrl('');
+        setQrSvgUri('');
+      }
+    }, ttlMs);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      hostGenRef.current += 1;
+      devicesReqGenRef.current += 1;
+      generatingQrRef.current = false;
+      if (qrTimerRef.current !== null) {
+        clearTimeout(qrTimerRef.current);
+        qrTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const [caps, setCaps] = useState<BrowserCapabilities>(probeCapabilities);
   const [devices, setDevices] = useState<PairedDeviceRow[]>(() => (initialDevices ? [...initialDevices] : []));
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(() => getSavedPushDeviceId());
-  const [pairingBaseOrigin, setPairingBaseOrigin] = useState<string>(getDefaultPairingOrigin);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(() => getSavedPushDeviceId(client));
+  const [pairingBaseOrigin, setPairingBaseOrigin] = useState<string>(() => getDefaultPairingOrigin(client));
   const [qrSvgUri, setQrSvgUri] = useState('');
   const [pairCode, setPairCode] = useState('');
   const [pairUrl, setPairUrl] = useState('');
@@ -104,49 +165,100 @@ export function PhoneNodeView(props: {
   });
   const [busyPush, setBusyPush] = useState(false);
 
-  // Local phone-node identity, DeviceGrants, and idempotent capability activity log
-  const [nodeIdentity, setNodeIdentity] = useState<PhoneNodeIdentity | null>(loadPhoneNodeIdentity);
-  const [nodeLabelInput, setNodeLabelInput] = useState<string>(() => loadPhoneNodeIdentity()?.label ?? 'My Phone Node');
-  const [grants, setGrants] = useState<DeviceGrants>(() => executorRef.current!.getGrants());
-  const [activity, setActivity] = useState<readonly PhoneNodeActivity[]>(() => executorRef.current!.getActivity());
-  const [executedCount, setExecutedCount] = useState<number>(() => executorRef.current!.getExecutedCount());
+  // Local phone-node identity, DeviceGrants, and idempotent capability activity log (host-scoped)
+  const [nodeIdentity, setNodeIdentity] = useState<PhoneNodeIdentity | null>(() =>
+    loadPhoneNodeIdentity(client, { allowLegacyDefault: isPrimaryHost }),
+  );
+  const [nodeLabelInput, setNodeLabelInput] = useState<string>(() =>
+    loadPhoneNodeIdentity(client, { allowLegacyDefault: isPrimaryHost })?.label ?? 'My Phone Node',
+  );
+  const [grants, setGrants] = useState<DeviceGrants>(() => executor.getGrants());
+  const [activity, setActivity] = useState<readonly PhoneNodeActivity[]>(() => executor.getActivity());
+  const [executedCount, setExecutedCount] = useState<number>(() => executor.getExecutedCount());
   const [runningCap, setRunningCap] = useState<DeviceCapabilityId | null>(null);
+
+  // Reset host-scoped secrets, QR codes, identity, and push state whenever active client or route scope changes
+  useEffect(() => {
+    if (prevClientRef.current !== client) {
+      prevClientRef.current = client;
+      hostGenRef.current += 1;
+      devicesReqGenRef.current += 1;
+      setDevices(initialDevices ? [...initialDevices] : []);
+      setPushState({
+        supported: false,
+        secureContext: false,
+        permission: 'unsupported',
+        subscribed: false,
+      });
+      clearPairingQr();
+      generatingQrRef.current = false;
+      setGeneratingQr(false);
+      setBusyPush(false);
+      setRunningCap(null);
+      setConfirmRevokeDevice(null);
+    }
+    setPairingBaseOrigin(getDefaultPairingOrigin(client));
+    setSelectedDeviceId(getSavedPushDeviceId(client));
+    const nextIdent = loadPhoneNodeIdentity(client, { allowLegacyDefault: isPrimaryHost });
+    setNodeIdentity(nextIdent);
+    setNodeLabelInput(nextIdent?.label ?? 'My Phone Node');
+  }, [client, executor, isPrimaryHost]);
+
+  // Stay live-synchronized with the host-scoped PhoneNodeExecutor used by App.tsx
+  useEffect(() => {
+    const syncFromExecutor = (): void => {
+      setGrants(executor.getGrants());
+      setActivity(executor.getActivity());
+      setExecutedCount(executor.getExecutedCount());
+    };
+    syncFromExecutor();
+    return executor.subscribe(syncFromExecutor);
+  }, [executor]);
 
   const activeDevices = useMemo(() => devices.filter((d) => !d.revokedAt), [devices]);
   const originAssessment = useMemo(() => assessPairingOrigin(pairingBaseOrigin), [pairingBaseOrigin]);
 
-  const syncSelectedDevice = useCallback((list: readonly PairedDeviceRow[]): void => {
+  const syncSelectedDevice = useCallback((list: readonly PairedDeviceRow[], persistDefault = false): void => {
+    const reqClient = client;
     const active = list.filter((d) => !d.revokedAt);
+    const savedForHost = getSavedPushDeviceId(reqClient);
     setSelectedDeviceId((prev) => {
+      if (savedForHost && active.some((d) => d.id === savedForHost)) return savedForHost;
       if (prev && active.some((d) => d.id === prev)) return prev;
       const first = active[0]?.id ?? '';
-      if (first) savePushDeviceId(first);
+      if (persistDefault && first && activeClientRef.current === reqClient) {
+        savePushDeviceId(first, reqClient);
+      }
       return first;
     });
-  }, []);
+  }, [client]);
 
   const refreshPushState = useCallback(async (isCancelled?: () => boolean): Promise<void> => {
-    const inspected = await inspectBrowserPushState();
-    if (!isCancelled?.()) {
+    const reqClient = client;
+    const reqHostGen = hostGenRef.current;
+    const inspected = await inspectBrowserPushState(reqClient);
+    if (!isCancelled?.() && isCurrentHost(reqClient, reqHostGen)) {
       setPushState(inspected);
       setCaps(probeCapabilities());
     }
-  }, []);
+  }, [client]);
 
   const loadDevices = useCallback(async (): Promise<void> => {
-    if (!client) return;
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
     const reqGen = ++devicesReqGenRef.current;
     try {
-      const res = await client.call<{ devices: PairedDeviceRow[] }>('remote.listDevices', {});
-      if (reqGen !== devicesReqGenRef.current) return;
+      const res = await reqClient.call<{ devices: PairedDeviceRow[] }>('remote.listDevices', {});
+      if (reqGen !== devicesReqGenRef.current || !isCurrentHost(reqClient, reqHostGen)) return;
       const list = res.devices ?? [];
       setDevices(list);
-      syncSelectedDevice(list);
+      syncSelectedDevice(list, true);
     } catch (err) {
-      if (reqGen !== devicesReqGenRef.current) return;
-      onNotify(errMsg(err), 'error');
+      if (reqGen !== devicesReqGenRef.current || !isCurrentHost(reqClient, reqHostGen)) return;
+      notifyRpcErr(err);
     }
-  }, [client, onNotify, syncSelectedDevice]);
+  }, [client, notifyRpcErr, syncSelectedDevice]);
 
   useEffect(() => {
     let cancelled = false;
@@ -154,7 +266,8 @@ export function PhoneNodeView(props: {
     void refreshPushState(() => cancelled);
     if (initialDevices) {
       setDevices([...initialDevices]);
-      syncSelectedDevice(initialDevices);
+      // Never auto-write localStorage from a parent-supplied initialDevices prop (prevents cross-host ID corruption)
+      syncSelectedDevice(initialDevices, false);
     } else {
       void loadDevices();
     }
@@ -165,11 +278,26 @@ export function PhoneNodeView(props: {
   }, [client, initialDevices, loadDevices, refreshPushState, syncSelectedDevice]);
 
   const handleEnablePush = async (): Promise<void> => {
-    if (!client) return;
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
+    let forceTakeover = false;
+    if (pushState.ownedByOtherHost) {
+      const confirmed =
+        typeof window !== 'undefined' && typeof window.confirm === 'function'
+          ? window.confirm(
+              `Web Push is currently bound to another daemon host (${pushState.ownerScope ?? 'another host'}). Switching this browser's push subscription to the current host will stop push notifications from the previous host. Continue?`,
+            )
+          : false;
+      if (!confirmed) return;
+      forceTakeover = true;
+    }
     setBusyPush(true);
     try {
-      const res = await subscribeDevicePush(client, selectedDeviceId);
+      const res = await subscribeDevicePush(reqClient, selectedDeviceId, { forceTakeover });
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
       await refreshPushState();
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
       onNotify(
         res.rotated
           ? 'Rotated VAPID key and registered Web Push for this device!'
@@ -177,63 +305,93 @@ export function PhoneNodeView(props: {
         'success',
       );
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (isCurrentHost(reqClient, reqHostGen)) {
+        notifyRpcErr(err);
+      }
     } finally {
-      setBusyPush(false);
+      if (isCurrentHost(reqClient, reqHostGen)) {
+        setBusyPush(false);
+      }
     }
   };
 
   const handleDisablePush = async (): Promise<void> => {
+    const reqClient = client;
+    const reqHostGen = hostGenRef.current;
     setBusyPush(true);
     try {
-      await unsubscribeDevicePush(client, selectedDeviceId);
+      await unsubscribeDevicePush(reqClient, selectedDeviceId);
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
       await refreshPushState();
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
       onNotify('Unsubscribed this browser from Web Push', 'info');
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (isCurrentHost(reqClient, reqHostGen)) {
+        notifyRpcErr(err);
+      }
     } finally {
-      setBusyPush(false);
+      if (isCurrentHost(reqClient, reqHostGen)) {
+        setBusyPush(false);
+      }
     }
   };
 
   const handleTestPush = async (): Promise<void> => {
-    if (!client) return;
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
     setBusyPush(true);
     try {
-      await sendTestPush(client, selectedDeviceId);
-      onNotify('Dispatched test Web Push notification', 'success');
+      await sendTestPush(reqClient, selectedDeviceId);
+      if (isCurrentHost(reqClient, reqHostGen)) {
+        onNotify('Dispatched test Web Push notification', 'success');
+      }
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (isCurrentHost(reqClient, reqHostGen)) {
+        notifyRpcErr(err);
+      }
     } finally {
-      setBusyPush(false);
+      if (isCurrentHost(reqClient, reqHostGen)) {
+        setBusyPush(false);
+      }
     }
   };
 
   const generateQr = async (): Promise<void> => {
-    if (!client) return;
+    const reqClient = client;
+    if (!reqClient || generatingQrRef.current) return;
+    const reqHostGen = hostGenRef.current;
     const assessment = assessPairingOrigin(pairingBaseOrigin);
     if (assessment.posture === 'invalid') {
       onNotify(assessment.warning ?? 'Enter a valid http:// or https:// pairing origin first.', 'error');
       return;
     }
-    const saved = savePairingOrigin(assessment.origin);
+    const saved = savePairingOrigin(assessment.origin, reqClient);
     const effectiveOrigin = saved ?? assessment.origin;
+    generatingQrRef.current = true;
+    setGeneratingQr(true);
     try {
-      const res = await client.call<{ code: string; url: string; svg: string }>('remote.pairingQr', {
+      const res = await callWithStepUp<{ code: string; url: string; svg: string }>('remote.pairingQr', {
         baseUrl: effectiveOrigin,
         ttlMs: 300_000,
       });
-      setPairCode(res.code);
-      setPairUrl(res.url);
-      setQrSvgUri(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(res.svg)}`);
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
+      showPairingQr(res.code, res.url, `data:image/svg+xml;charset=utf-8,${encodeURIComponent(res.svg)}`, 300_000);
       onNotify(
         assessment.reachableFromPhone
-          ? 'Generated fresh mobile pairing QR code'
+          ? 'Generated fresh mobile pairing QR code (auto-clears in 5 min)'
           : 'Generated loopback QR code (not reachable from a phone — switch to Tailscale/LAN URL)',
         assessment.reachableFromPhone ? 'success' : 'info',
       );
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (isCurrentHost(reqClient, reqHostGen)) {
+        notifyRpcErr(err);
+      }
+    } finally {
+      generatingQrRef.current = false;
+      if (isCurrentHost(reqClient, reqHostGen)) {
+        setGeneratingQr(false);
+      }
     }
   };
 
@@ -243,17 +401,23 @@ export function PhoneNodeView(props: {
       nodeId: targetDevice?.id ?? `phone_${Date.now().toString(36)}`,
       label: nodeLabelInput.trim() || targetDevice?.name || 'Phone Node',
     };
-    savePhoneNodeIdentity(nextIdentity);
-    setNodeIdentity(nextIdentity);
-    onNotify(`Registered this browser as phone node "${nextIdentity.label}"`, 'success');
+    savePhoneNodeIdentity(nextIdentity, client);
+    setNodeIdentity(loadPhoneNodeIdentity(client, { allowLegacyDefault: isPrimaryHost }) ?? nextIdentity);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('goodvibes:phone-node-changed', { detail: nextIdentity }));
+    }
+    onNotify(`Registered this browser as phone node "${nextIdentity.label}" for this host`, 'success');
   };
 
   const unbindThisDeviceNode = (): void => {
     executorRef.current?.clearExecutedMarkers();
-    clearPhoneNodeIdentity();
+    clearPhoneNodeIdentity(client, { allowLegacyDefault: isPrimaryHost });
     setNodeIdentity(null);
     setExecutedCount(0);
-    onNotify('Unbound local phone node identity and cleared idempotency markers', 'info');
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('goodvibes:phone-node-changed', { detail: null }));
+    }
+    onNotify('Unbound local phone node identity for this host and cleared idempotency markers', 'info');
   };
 
   const handleSetGrant = (cap: DeviceCapabilityId, decision: DeviceGrantDecision): void => {
@@ -262,6 +426,8 @@ export function PhoneNodeView(props: {
   };
 
   const runCapabilitySelfTest = async (cap: DeviceCapabilityId): Promise<void> => {
+    const reqClient = client;
+    const reqHostGen = hostGenRef.current;
     setRunningCap(cap);
     try {
       const workId = `verify_${cap}_${Date.now().toString(36)}`;
@@ -269,6 +435,7 @@ export function PhoneNodeView(props: {
         { workId, capability: cap },
         async () => true,
       );
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
       setActivity(executorRef.current!.getActivity());
       setExecutedCount(executorRef.current!.getExecutedCount());
       if (outcome.status === 'completed') {
@@ -277,15 +444,19 @@ export function PhoneNodeView(props: {
         onNotify(outcome.error ?? `Capability "${cap}" failed`, 'error');
       }
     } finally {
-      setRunningCap(null);
+      if (isCurrentHost(reqClient, reqHostGen)) {
+        setRunningCap(null);
+      }
     }
   };
 
   const pushBadgeLabel = pushState.subscribed
     ? 'subscribed'
-    : !pushState.supported || !pushState.secureContext
-      ? 'unavailable'
-      : 'idle';
+    : pushState.ownedByOtherHost
+      ? 'other host'
+      : !pushState.supported || !pushState.secureContext
+        ? 'unavailable'
+        : 'idle';
 
   return (
     <div className="gv-dest-stack">
@@ -340,6 +511,12 @@ export function PhoneNodeView(props: {
           <div className="gv-muted" style={{ fontSize: 12 }}>
             Receive approval prompts and turn completion notifications directly on this mobile PWA even when backgrounded.
           </div>
+          {pushState.ownedByOtherHost && (
+            <div className="gv-banner-warn" style={{ fontSize: 11 }}>
+              <ShieldAlert size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+              Web Push is currently bound to another daemon host (<code>{pushState.ownerScope ?? 'other'}</code>). Switching push to this host will replace that subscription.
+            </div>
+          )}
           {activeDevices.length === 0 ? (
             <div className="gv-muted" style={{ fontSize: 12 }}>
               Pair this device first via QR code to bind Web Push alerts to an active paired device.
@@ -351,7 +528,7 @@ export function PhoneNodeView(props: {
               value={selectedDeviceId}
               onChange={(e) => {
                 setSelectedDeviceId(e.target.value);
-                savePushDeviceId(e.target.value);
+                savePushDeviceId(e.target.value, client);
               }}
             >
               {activeDevices.map((d) => (
@@ -366,7 +543,7 @@ export function PhoneNodeView(props: {
               disabled={busyPush || !selectedDeviceId || !caps.secureContext || !caps.pushManager}
               onClick={() => void handleEnablePush()}
             >
-              <Bell size={13} /> {busyPush ? 'Working…' : pushState.subscribed ? 'Re-sync Web Push' : 'Enable Web Push'}
+              <Bell size={13} /> {busyPush ? 'Working…' : pushState.subscribed ? 'Re-sync Web Push' : pushState.ownedByOtherHost ? 'Switch Push to This Host' : 'Enable Web Push'}
             </button>
             {pushState.subscribed && (
               <>
@@ -402,10 +579,10 @@ export function PhoneNodeView(props: {
             <button
               type="button"
               className="gv-btn gv-btn-accent"
-              disabled={originAssessment.posture === 'invalid'}
+              disabled={generatingQr || originAssessment.posture === 'invalid'}
               onClick={() => void generateQr()}
             >
-              Generate QR
+              {generatingQr ? 'Generating…' : 'Generate QR'}
             </button>
           </div>
           <label className="gv-muted" style={{ fontSize: 11 }}>
@@ -427,6 +604,10 @@ export function PhoneNodeView(props: {
           )}
           {qrSvgUri ? (
             <div className="gv-dest-stack" style={{ alignItems: 'center' }}>
+              <div className="gv-row-between" style={{ width: '100%' }}>
+                <span className="gv-muted" style={{ fontSize: 11 }}>One-time pairing QR (auto-clears in 5 min)</span>
+                <button type="button" className="gv-btn" onClick={clearPairingQr}>Dismiss</button>
+              </div>
               <img
                 src={qrSvgUri}
                 alt="GoodVibes pairing QR code"
@@ -543,16 +724,7 @@ export function PhoneNodeView(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-danger"
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('remote.revokeDevice', { deviceId: dev.id });
-                      await loadDevices();
-                      onNotify(`Revoked ${dev.name}`, 'info');
-                    } catch (err) {
-                      onNotify(errMsg(err), 'error');
-                    }
-                  }}
+                  onClick={() => setConfirmRevokeDevice(dev)}
                 >
                   <Trash2 size={12} /> Revoke
                 </button>
@@ -561,6 +733,40 @@ export function PhoneNodeView(props: {
           ))
         )}
       </div>
+      <ConfirmDialog
+        open={confirmRevokeDevice !== null}
+        title="Revoke Paired Companion Device?"
+        message={`Revoke access for "${confirmRevokeDevice?.name ?? ''}" (${confirmRevokeDevice?.principalId ?? ''})? Active companion sessions will be disconnected.`}
+        confirmLabel="Revoke Device"
+        danger
+        onCancel={() => setConfirmRevokeDevice(null)}
+        onConfirm={async () => {
+          const target = confirmRevokeDevice;
+          setConfirmRevokeDevice(null);
+          const reqClient = client;
+          if (!reqClient || !target) return;
+          const reqHostGen = hostGenRef.current;
+          try {
+            await callWithStepUp('remote.revokeDevice', { deviceId: target.id });
+            if (!isCurrentHost(reqClient, reqHostGen)) return;
+            await loadDevices();
+            if (isCurrentHost(reqClient, reqHostGen)) {
+              onNotify(`Revoked ${target.name}`, 'info');
+            }
+          } catch (err) {
+            if (isCurrentHost(reqClient, reqHostGen) && !isStepUpCancelledError(err)) {
+              onNotify(errMsg(err), 'error');
+            }
+          }
+        }}
+      />
+      <StepUpVerificationModal
+        open={pendingPrompt !== null}
+        prompt={pendingPrompt}
+        client={client}
+        onCancel={handleCancel}
+        onVerified={handleVerified}
+      />
     </div>
   );
 }

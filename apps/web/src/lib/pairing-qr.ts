@@ -37,8 +37,9 @@ function sanitizeQrDaemonUrl(
   if (!isTls && !isLoopback && !isSameOrigin) {
     return {};
   }
+  const basePath = parsed.pathname.replace(/\/index\.html?$/i, '').replace(/\/+$/, '').replace(/\/ws$/, '');
   return {
-    daemonUrl: normalizedHttpOrigin,
+    daemonUrl: `${normalizedHttpOrigin}${basePath}`,
     ...(currentOrigin && !isSameOrigin ? { crossOriginWarning: true } : {}),
   };
 }
@@ -92,7 +93,8 @@ export function parsePairingPayload(raw: string): ParsedPairingPayload | null {
       ?? ''
     ).trim() || undefined;
 
-    const candidateUrl = explicitDaemon ?? ((url.protocol === 'http:' || url.protocol === 'https:') ? url.origin : undefined);
+    const urlBasePath = url.pathname.replace(/\/+$/, '').replace(/\/index\.html$/i, '');
+    const candidateUrl = explicitDaemon ?? ((url.protocol === 'http:' || url.protocol === 'https:') ? `${url.origin}${urlBasePath}` : undefined);
     const safe = sanitizeQrDaemonUrl(candidateUrl);
     return {
       code,

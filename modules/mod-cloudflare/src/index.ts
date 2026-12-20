@@ -115,6 +115,8 @@ export class CloudflareService {
     readonly name: string;
     readonly content: string;
     readonly proxied?: boolean | undefined;
+    readonly ttl?: number | undefined;
+    readonly comment?: string | undefined;
   }): Promise<CloudflareDnsRecord> {
     const client = await this.getApiClient();
     const normalizedName = assertValidDnsRecordName(input.name);
@@ -131,11 +133,16 @@ export class CloudflareService {
         ? matches.find((r) => r.content.trim() === targetContent) ?? (matches.length === 1 ? matches[0] : undefined)
         : matches[0];
     if (match?.id) {
+      const preservedProxied = input.proxied ?? (input.type === 'TXT' ? false : match.proxied);
+      const preservedTtl = input.ttl !== undefined ? input.ttl : match.ttl;
+      const preservedComment = input.comment !== undefined ? input.comment : match.comment;
       return client.updateDnsRecord(input.zoneId, match.id, {
         type: input.type,
         name: normalizedName,
         content: input.content,
-        proxied: input.proxied,
+        proxied: preservedProxied,
+        ...(preservedTtl !== undefined ? { ttl: preservedTtl } : {}),
+        ...(preservedComment !== undefined ? { comment: preservedComment } : {}),
       });
     }
     return client.createDnsRecord({
@@ -144,6 +151,8 @@ export class CloudflareService {
       name: normalizedName,
       content: input.content,
       proxied: input.proxied,
+      ...(input.ttl !== undefined ? { ttl: input.ttl } : {}),
+      ...(input.comment !== undefined ? { comment: input.comment } : {}),
     });
   }
 
@@ -533,6 +542,8 @@ export function createCloudflareModule(
             name: z.string().min(1),
             content: z.string().min(1),
             proxied: z.boolean().optional(),
+            ttl: z.number().int().min(1).optional(),
+            comment: z.string().max(500).optional(),
           })
           .strict(),
         handler: async (p) => getService().upsertDnsRecord(p),

@@ -1,9 +1,18 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
+import { lstatSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
-import { isCloudMetadataHost, runContained } from '@goodvibes/sandbox';
+import {
+  assertNotGoodVibesProductHome,
+  isCloudMetadataHost,
+  resolveSafeServiceDestination,
+  runContained,
+  type DnsLookupFn,
+} from '@goodvibes/sandbox';
 
 export interface SshHostProfile {
   readonly id: string;
@@ -20,11 +29,30 @@ export interface SshExecResult {
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
+  readonly timedOut?: boolean | undefined;
+  readonly truncated?: boolean | undefined;
 }
 
-export type SshRunner = (args: readonly string[], timeoutMs: number) => Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }>;
+export type SshRunner = (
+  args: readonly string[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+) => Promise<{
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut?: boolean | undefined;
+  readonly truncated?: boolean | undefined;
+}>;
 
-const SAFE_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$/;
+export interface SshServiceOptions {
+  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+  readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+  readonly homeDir?: string | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
+}
+
+const SAFE_HOST_RE = /^(?:[A-Za-z0-9][A-Za-z0-9._:-]{0,252}|:[A-Fa-f0-9:.]{1,44})$/;
 const SAFE_USER_RE = /^[A-Za-z_][A-Za-z0-9._-]{0,63}$/;
 
 function validateSshHost(raw: string): string {
@@ -45,6 +73,32 @@ function validateSshHost(raw: string): string {
   return host;
 }
 
+async function resolveSafeSshTarget(
+  host: string,
+  port: number,
+  dnsLookupFn?: DnsLookupFn,
+): Promise<{ readonly connectHost: string; readonly hostKeyAlias?: string | undefined }> {
+  const urlHostInput = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  const dest = await resolveSafeServiceDestination(`http://${urlHostInput}:${port}/`, 'SSH host', {
+    ...(dnsLookupFn ? { dnsLookupFn } : {}),
+  });
+  // Defense in depth: verify every resolved IP against cloud metadata blocks.
+  for (const addr of dest.addresses) {
+    if (isCloudMetadataHost(addr)) {
+      throw new Error(`Blocked SSH host "${host}" resolving to cloud metadata IP ${addr}`);
+    }
+  }
+  const pinnedAddr = dest.addresses[0];
+  if (!pinnedAddr) {
+    throw new Error(`Blocked SSH host "${host}": DNS resolution returned no addresses`);
+  }
+  const normalizedHost = host.replace(/^\[|\]$/g, '');
+  if (pinnedAddr.toLowerCase() === normalizedHost.toLowerCase()) {
+    return { connectHost: pinnedAddr };
+  }
+  return { connectHost: pinnedAddr, hostKeyAlias: normalizedHost };
+}
+
 function validateSshUser(raw: string): string {
   const user = raw.trim();
   if (!SAFE_USER_RE.test(user)) {
@@ -53,26 +107,124 @@ function validateSshUser(raw: string): string {
   return user;
 }
 
-function validateIdentityFile(raw: string): string {
+function escapesDir(rel: string): boolean {
+  return !rel || rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel);
+}
+
+function validateIdentityFile(raw: string, homeDir?: string): string {
   const path = raw.trim();
   if (!path || path.startsWith('-') || /[\r\n\0]/.test(path)) {
     throw new Error('Invalid SSH identityFile path');
   }
-  return path;
+  if (!path.startsWith('/') && !path.startsWith('~/')) {
+    throw new Error('SSH identityFile must be an absolute path or start with "~/"');
+  }
+  const segments = path.split(/[\\/]/);
+  if (segments.includes('..')) {
+    throw new Error('SSH identityFile path must not contain ".." traversal segments');
+  }
+  const rawHome = resolve(homeDir ?? (process.env['HOME']?.trim() || homedir()));
+  let realHome = rawHome;
+  try {
+    realHome = realpathSync(rawHome);
+  } catch {
+    // Keep lexical home if it does not exist yet
+  }
+  const lexicalPath = path.startsWith('~/')
+    ? resolve(rawHome, path.slice(2))
+    : resolve(path);
+  assertNotGoodVibesProductHome(lexicalPath, 'SSH identityFile');
+  const candidateSshDirs = rawHome === realHome
+    ? [resolve(rawHome, '.ssh')]
+    : [resolve(rawHome, '.ssh'), resolve(realHome, '.ssh')];
+  let matchedSshDir: string | undefined;
+  let relFromSsh = '';
+  for (const candidate of candidateSshDirs) {
+    const rel = relative(candidate, lexicalPath);
+    if (!escapesDir(rel)) {
+      matchedSshDir = candidate;
+      relFromSsh = rel;
+      break;
+    }
+  }
+  if (!matchedSshDir) {
+    throw new Error('SSH identityFile must reside inside ~/.ssh');
+  }
+  const sshDir = matchedSshDir;
+  let sshDirReal: string;
+  try {
+    const dirStat = lstatSync(sshDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new Error('SSH directory ~/.ssh must be a regular directory (symlinks are not permitted)');
+    }
+    sshDirReal = realpathSync(sshDir);
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('symlinks are not permitted')) throw err;
+    throw new Error('SSH identityFile requires an accessible ~/.ssh directory');
+  }
+  // Walk every component inside ~/.ssh to reject symlinks anywhere in the path
+  let cur = sshDir;
+  const relParts = relFromSsh.split(/[\\/]/).filter(Boolean);
+  for (let i = 0; i < relParts.length; i += 1) {
+    cur = join(cur, relParts[i]!);
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(cur);
+    } catch {
+      throw new Error('SSH identityFile must exist as a regular file inside ~/.ssh');
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error('SSH identityFile must not traverse or reference symbolic links');
+    }
+    if (i < relParts.length - 1) {
+      if (!st.isDirectory()) {
+        throw new Error('SSH identityFile parent path is not a directory');
+      }
+    } else if (!st.isFile()) {
+      throw new Error('SSH identityFile must be a regular file inside ~/.ssh');
+    }
+  }
+  let realPath: string;
+  try {
+    realPath = realpathSync(lexicalPath);
+  } catch {
+    throw new Error('SSH identityFile must exist as a regular file inside ~/.ssh');
+  }
+  assertNotGoodVibesProductHome(realPath, 'SSH identityFile');
+  const relReal = relative(sshDirReal, realPath);
+  if (escapesDir(relReal)) {
+    throw new Error('SSH identityFile resolves outside ~/.ssh');
+  }
+  return realPath;
 }
 
 export class SshService {
+  private disposed = false;
+  private readonly activeControllers = new Set<AbortController>();
+  private readonly runner: SshRunner;
+  private readonly isDefaultRunner: boolean;
+
   constructor(
     private readonly db: Database,
-    private readonly runner: SshRunner = async (args, timeoutMs) => {
+    runner?: SshRunner,
+    private readonly options?: SshServiceOptions,
+  ) {
+    this.isDefaultRunner = runner === undefined;
+    this.runner = runner ?? (async (args, timeoutMs, signal) => {
       const res = await runContained(['ssh', ...args], {
         cwd: process.cwd(),
         timeoutMs,
         maxOutputBytes: 512 * 1024,
+        ...(signal ? { signal } : {}),
       });
-      return { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
-    },
-  ) {
+      return {
+        exitCode: res.exitCode,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        timedOut: res.timedOut,
+        truncated: res.truncated,
+      };
+    });
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_ssh_hosts (
         id TEXT PRIMARY KEY,
@@ -86,6 +238,24 @@ export class SshService {
     `);
   }
 
+  private assertNotDisposed(): void {
+    if (this.disposed) {
+      throw new Error('SSH service disposed');
+    }
+  }
+
+  private extraSecrets(): readonly string[] | undefined {
+    return this.options?.getExtraSecrets?.();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    for (const controller of this.activeControllers) {
+      controller.abort(new Error('SSH service disposed'));
+    }
+    this.activeControllers.clear();
+  }
+
   upsertHost(input: {
     readonly id?: string | undefined;
     readonly label: string;
@@ -94,8 +264,9 @@ export class SshService {
     readonly username: string;
     readonly identityFile?: string | undefined;
   }): SshHostProfile {
+    this.assertNotDisposed();
     const id = input.id?.trim() || `ssh_${randomUUID().slice(0, 10)}`;
-    const label = redactLocalText(input.label.trim());
+    const label = redactLocalText(input.label.trim(), this.extraSecrets());
     if (!label) throw new Error('SSH host label cannot be empty');
     const host = validateSshHost(input.host);
     const username = validateSshUser(input.username);
@@ -103,7 +274,7 @@ export class SshService {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new Error(`Invalid SSH port: ${port}`);
     }
-    const identityFile = input.identityFile !== undefined ? validateIdentityFile(input.identityFile) : undefined;
+    const identityFile = input.identityFile !== undefined ? validateIdentityFile(input.identityFile, this.options?.homeDir) : undefined;
     const now = Date.now();
     const row = this.db.query<{ created_at: number }, [string, string, string, number, string, string | null, number]>(`
       INSERT INTO mod_ssh_hosts (id, label, host, port, username, identity_file, created_at)
@@ -128,6 +299,7 @@ export class SshService {
   }
 
   listHosts(limit = 200): SshHostProfile[] {
+    this.assertNotDisposed();
     const clamped = Math.max(1, Math.min(500, Math.floor(Number.isFinite(limit) ? limit : 200)));
     return this.db.query<
       { id: string; label: string; host: string; port: number; username: string; identity_file: string | null; created_at: number },
@@ -144,10 +316,17 @@ export class SshService {
   }
 
   deleteHost(id: string): boolean {
+    this.assertNotDisposed();
     return this.db.query('DELETE FROM mod_ssh_hosts WHERE id = ?').run(id).changes > 0;
   }
 
-  async exec(input: { readonly hostId: string; readonly command: string; readonly timeoutMs?: number | undefined }): Promise<SshExecResult> {
+  async exec(input: {
+    readonly hostId: string;
+    readonly command: string;
+    readonly timeoutMs?: number | undefined;
+    readonly acceptNewHostKey?: boolean | undefined;
+  }): Promise<SshExecResult> {
+    this.assertNotDisposed();
     const r = this.db.query<
       { id: string; host: string; port: number; username: string; identity_file: string | null },
       [string]
@@ -156,37 +335,89 @@ export class SshService {
     if (/[\0]/.test(input.command) || !input.command.trim()) {
       throw new Error('SSH command cannot be empty or contain NUL bytes');
     }
-    const timeoutMs = Math.max(1_000, Math.min(120_000, Math.floor(input.timeoutMs ?? 30_000)));
+    const host = validateSshHost(r.host);
+    const username = validateSshUser(r.username);
+    if (!Number.isInteger(r.port) || r.port < 1 || r.port > 65535) {
+      throw new Error(`Invalid persisted SSH port: ${r.port}`);
+    }
+    const identityFile = r.identity_file !== null ? validateIdentityFile(r.identity_file, this.options?.homeDir) : undefined;
+    const rawTimeoutMs = input.timeoutMs !== undefined && Number.isFinite(input.timeoutMs) ? input.timeoutMs : 30_000;
+    const timeoutMs = Math.max(1_000, Math.min(120_000, Math.floor(rawTimeoutMs)));
+    const hostKeyChecking = input.acceptNewHostKey === true ? 'accept-new' : 'yes';
+
+    // Fail-closed DNS resolution & IP pinning whenever executing real `ssh` or when a custom dnsLookupFn is provided.
+    let targetHost = host;
+    let hostKeyAlias: string | undefined;
+    if (this.isDefaultRunner || this.options?.dnsLookupFn) {
+      const resolved = await resolveSafeSshTarget(host, r.port, this.options?.dnsLookupFn);
+      if (this.disposed) {
+        throw new Error('SSH service disposed');
+      }
+      targetHost = resolved.connectHost;
+      hostKeyAlias = resolved.hostKeyAlias;
+    }
+
     const args: string[] = [
       '-F', '/dev/null',
+      '-T',
+      '-n',
       '-o', 'BatchMode=yes',
       '-o', 'ConnectTimeout=10',
-      '-o', 'StrictHostKeyChecking=accept-new',
+      '-o', `StrictHostKeyChecking=${hostKeyChecking}`,
+      '-o', 'UpdateHostKeys=no',
+      '-o', 'CanonicalizeHostname=no',
+      '-o', 'ControlMaster=no',
+      '-o', 'ControlPath=none',
+      '-o', 'IdentitiesOnly=yes',
       '-o', 'PermitLocalCommand=no',
       '-o', 'ClearAllForwardings=yes',
       '-o', 'ForwardAgent=no',
       '-o', 'ForwardX11=no',
       '-p', String(r.port),
     ];
-    if (r.identity_file) {
-      args.push('-i', r.identity_file);
+    if (hostKeyAlias !== undefined) {
+      args.push('-o', `HostKeyAlias=${hostKeyAlias}`);
+    }
+    if (identityFile) {
+      args.push('-i', identityFile);
     }
     // `--` stops OpenSSH option parsing before target and remote command
-    args.push('--', `${r.username}@${r.host}`, input.command);
-    const res = await this.runner(args, timeoutMs);
+    args.push('--', `${username}@${targetHost}`, input.command);
+    const controller = new AbortController();
+    this.activeControllers.add(controller);
+    let res: {
+      readonly exitCode: number;
+      readonly stdout: string;
+      readonly stderr: string;
+      readonly timedOut?: boolean | undefined;
+      readonly truncated?: boolean | undefined;
+    };
+    try {
+      res = await this.runner(args, timeoutMs, controller.signal);
+    } finally {
+      this.activeControllers.delete(controller);
+    }
+    if (this.disposed || controller.signal.aborted) {
+      throw new Error('SSH service disposed');
+    }
+    const extra = this.extraSecrets();
     return {
       hostId: r.id,
       exitCode: res.exitCode,
-      stdout: redactLocalText(res.stdout),
-      stderr: redactLocalText(res.stderr),
+      stdout: redactLocalText(res.stdout, extra),
+      stderr: redactLocalText(res.stderr, extra),
+      ...(res.timedOut !== undefined ? { timedOut: res.timedOut } : {}),
+      ...(res.truncated !== undefined ? { truncated: res.truncated } : {}),
     };
   }
 }
 
-export function createSshModule(db: Database, runner?: SshRunner): GoodVibesModule {
+export function createSshModule(db: Database, runner?: SshRunner, options?: SshServiceOptions): GoodVibesModule {
   let service: SshService | null = null;
+  let disposed = false;
+  let generation = 0;
   const getService = (): SshService => {
-    if (!service) service = new SshService(db, runner);
+    if (!service) service = new SshService(db, runner, options);
     return service;
   };
   return defineModule({
@@ -199,34 +430,64 @@ export function createSshModule(db: Database, runner?: SshRunner): GoodVibesModu
       capabilities: ['ssh.hosts.upsert', 'ssh.hosts.list', 'ssh.hosts.delete', 'ssh.exec'],
     },
     setup(ctx) {
-      getService();
+      disposed = false;
+      generation += 1;
+      const gen = generation;
+      const activeService = getService();
+      const assertActive = (): SshService => {
+        if (disposed || gen !== generation || !service) {
+          throw new Error('SSH module disposed');
+        }
+        return activeService;
+      };
+      const assertOwnerSession = (method: string, sessionId?: string): void => {
+        const normalized = sessionId !== undefined ? sessionId.trim() : '';
+        if (sessionId !== undefined && !normalized) {
+          throw new Error('sessionId cannot be empty or whitespace-only.');
+        }
+        if (options?.isNonOwnerSession?.(normalized)) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session "${normalized || '(unattributed)'}" cannot access private owner SSH hosts.`,
+          );
+        }
+      };
       ctx.registerRpc({
         method: 'ssh.hosts.upsert',
         riskClass: 'admin',
         description: 'Register or update an SSH host profile',
         inputSchema: z.object({
-          id: z.string().trim().min(1).optional(),
-          label: z.string().trim().min(1),
-          host: z.string().trim().min(1),
+          id: z.string().trim().min(1).max(128).optional(),
+          label: z.string().trim().min(1).max(200),
+          host: z.string().trim().min(1).max(255),
           port: z.number().int().min(1).max(65535).optional(),
-          username: z.string().trim().min(1),
-          identityFile: z.string().trim().min(1).optional(),
+          username: z.string().trim().min(1).max(64),
+          identityFile: z.string().trim().min(1).max(1024).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => getService().upsertHost(p),
+        handler: async (p) => {
+          assertOwnerSession('ssh.hosts.upsert', p.sessionId);
+          return assertActive().upsertHost(p);
+        },
       });
       ctx.registerRpc({
         method: 'ssh.hosts.list',
-        riskClass: 'read',
+        riskClass: 'admin',
         description: 'List configured SSH host profiles',
-        inputSchema: z.object({}).optional(),
-        handler: async () => ({ hosts: getService().listHosts() }),
+        inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
+        handler: async (p) => {
+          assertOwnerSession('ssh.hosts.list', p?.sessionId);
+          return { hosts: assertActive().listHosts() };
+        },
       });
       ctx.registerRpc({
         method: 'ssh.hosts.delete',
         riskClass: 'admin',
         description: 'Remove an SSH host profile',
-        inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ deleted: getService().deleteHost(p.id) }),
+        inputSchema: z.object({ id: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
+        handler: async (p) => {
+          assertOwnerSession('ssh.hosts.delete', p.sessionId);
+          return { deleted: assertActive().deleteHost(p.id) };
+        },
       });
       ctx.registerRpc({
         method: 'ssh.exec',
@@ -236,8 +497,13 @@ export function createSshModule(db: Database, runner?: SshRunner): GoodVibesModu
           hostId: z.string().min(1),
           command: z.string().trim().min(1).max(8192),
           timeoutMs: z.number().int().min(1000).max(120000).optional(),
+          acceptNewHostKey: z.boolean().optional(),
+          sessionId: z.string().trim().min(1).optional(),
         }),
-        handler: async (p) => getService().exec(p),
+        handler: async (p) => {
+          assertOwnerSession('ssh.exec', p.sessionId);
+          return assertActive().exec(p);
+        },
       });
       ctx.registerTool?.({
         name: 'ssh_hosts',
@@ -245,11 +511,25 @@ export function createSshModule(db: Database, runner?: SshRunner): GoodVibesModu
         riskClass: 'read',
         inputSchema: z.object({}),
         activityLabel: () => 'Listing SSH hosts',
-        execute: async () => {
-          const hosts = getService().listHosts();
+        execute: async (_input, toolCtx) => {
+          const active = assertActive();
+          const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
+          if (options?.isNonOwnerSession?.(toolSessionId)) {
+            return {
+              output: 'Refused ssh_hosts: non-owner / peer-exposed session cannot inspect owner SSH hosts.',
+              isError: true,
+            };
+          }
+          const hosts = active.listHosts();
           return { output: hosts.map((h) => `- ${h.id}: ${h.username}@${h.host}:${h.port} (${h.label})`).join('\n') || '(no SSH hosts)', detail: `${hosts.length} hosts` };
         },
       });
+    },
+    dispose() {
+      disposed = true;
+      generation += 1;
+      service?.dispose();
+      service = null;
     },
   });
 }

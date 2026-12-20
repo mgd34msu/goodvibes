@@ -4,11 +4,12 @@ import { classifyTurnFailure } from '../lib/turn-failure.ts';
 
 export function TurnFailureRow(props: {
   readonly errorText: string;
+  readonly retrying?: boolean | undefined;
   readonly onRetry?: (() => void) | undefined;
   readonly onSwitchModel?: (() => void) | undefined;
   readonly onSignIn?: (() => void) | undefined;
 }) {
-  const { errorText, onRetry, onSwitchModel, onSignIn } = props;
+  const { errorText, retrying, onRetry, onSwitchModel, onSignIn } = props;
   const [showDetail, setShowDetail] = useState(false);
   const classified = classifyTurnFailure(errorText);
 
@@ -24,8 +25,8 @@ export function TurnFailureRow(props: {
       <div className="gv-muted" style={{ fontSize: 12 }}>{classified.guidance}</div>
       <div className="gv-row-wrap">
         {classified.canRetry && onRetry && (
-          <button type="button" className="gv-btn gv-btn-accent" onClick={onRetry}>
-            <RefreshCw size={12} /> Retry
+          <button type="button" className="gv-btn gv-btn-accent" disabled={Boolean(retrying)} onClick={onRetry}>
+            <RefreshCw size={12} /> {retrying ? 'Retrying…' : 'Retry'}
           </button>
         )}
         {classified.canSwitchModel && onSwitchModel && (

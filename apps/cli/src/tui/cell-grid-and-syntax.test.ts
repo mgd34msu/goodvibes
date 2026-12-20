@@ -245,7 +245,7 @@ describe('web-tree-sitter SyntaxHighlighter, ASCII Mermaid, and Inline Images', 
 
     // Non-PNG on WezTerm falls back to iTerm2 OSC 1337
     const wezJpeg = renderInlineImage(
-      { base64: 'AAAA', mediaType: 'image/jpeg', alt: 'photo' },
+      { base64: '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA==', mediaType: 'image/jpeg', alt: 'photo' },
       { env: { TERM_PROGRAM: 'WezTerm' } },
     );
     expect(wezJpeg).toContain('\x1b]1337;File=inline=1');

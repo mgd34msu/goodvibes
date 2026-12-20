@@ -1,7 +1,7 @@
-import { sanitizeDisplayText } from './ansi-sanitize.ts';
+import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { createEmptyCell, type Cell, type Line, type SurfaceLayer } from './cell-grid.ts';
 import { DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS, type TuiThemeTokens } from './themes.ts';
-import { getDisplayWidth, truncateDisplay } from './width.ts';
+import { getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, truncateDisplay } from './width.ts';
 
 /**
  * Full port of GoodVibes v3 (`main:terminal-shell/src/renderer/surface-kit*.ts`):
@@ -105,24 +105,29 @@ export function resolveKitTokens(tokens?: TuiThemeTokens | undefined, isLight?: 
   return tokens ?? (isLight ? DEFAULT_LIGHT_TOKENS : DEFAULT_DARK_TOKENS);
 }
 
+/** Sanitize single-line canvas text while preserving leading, trailing, and consecutive spaces. */
+function sanitizeCanvasText(text: string): string {
+  return stripAllAnsi(text).replace(/[\r\n\t\x00-\x1f\x7f]/g, ' ');
+}
+
 export function clipText(text: string, width: number): string {
   if (width <= 0) return '';
-  return truncateDisplay(sanitizeDisplayText(text), width);
+  return truncateDisplay(sanitizeCanvasText(text), width);
 }
 
 export function tailText(text: string, width: number): string {
   if (width <= 0) return '';
-  const safe = sanitizeDisplayText(text);
-  const chars = [...safe];
+  const safe = sanitizeCanvasText(text);
+  const clusters = segmentGraphemes(safe);
   let used = 0;
-  let start = chars.length;
-  for (let i = chars.length - 1; i >= 0; i -= 1) {
-    const w = getDisplayWidth(chars[i]!);
+  let start = clusters.length;
+  for (let i = clusters.length - 1; i >= 0; i -= 1) {
+    const w = graphemeDisplayWidth(clusters[i]!);
     if (used + w > width) break;
     used += w;
     start = i;
   }
-  return chars.slice(start).join('');
+  return clusters.slice(start).join('');
 }
 
 export function wrapLines(text: string, width: number): string[] {
@@ -184,12 +189,24 @@ export class SurfaceCanvas {
   }
 
   fill(x: number, y: number, w: number, h: number, bg: string): void {
+    const xStart = Math.max(0, x);
+    const xEnd = Math.min(this.width, x + w);
+    if (xStart >= xEnd) return;
     for (let dy = 0; dy < h; dy += 1) {
       const row = this.lines[y + dy];
       if (!row) continue;
-      for (let dx = 0; dx < w; dx += 1) {
-        const cx = x + dx;
-        if (cx < 0 || cx >= this.width) continue;
+      // Clear orphan left half of a wide glyph split at xStart
+      if (row[xStart]?.char === '' && xStart > 0) {
+        const left = row[xStart - 1];
+        if (left && left.char !== '' && getDisplayWidth(left.char) > 1) {
+          row[xStart - 1] = { ...left, char: ' ' };
+        }
+      }
+      // Clear orphan right continuation of a wide glyph split at xEnd - 1
+      if (xEnd < this.width && row[xEnd]?.char === '') {
+        row[xEnd] = { ...row[xEnd]!, char: ' ' };
+      }
+      for (let cx = xStart; cx < xEnd; cx += 1) {
         row[cx] = { ...createEmptyCell(), char: ' ', bg, chrome: true };
       }
     }
@@ -219,15 +236,62 @@ export class SurfaceCanvas {
     const row = this.lines[y];
     if (!row) return x;
     let cx = x;
-    const safe = sanitizeDisplayText(text);
-    for (const ch of safe) {
-      const w = getDisplayWidth(ch);
-      if (w <= 0) continue;
+    const safe = sanitizeCanvasText(text);
+    const clearOrphanWideAt = (col: number): void => {
+      if (col < 0 || col >= this.width) return;
+      const existing = row[col];
+      if (!existing) return;
+      if (existing.char === '' && col > 0) {
+        const left = row[col - 1];
+        if (left && left.char !== '' && getDisplayWidth(left.char) > 1) {
+          row[col - 1] = { ...left, char: ' ' };
+        }
+      } else if (existing.char !== '' && getDisplayWidth(existing.char) > 1 && col + 1 < this.width) {
+        const right = row[col + 1];
+        if (right && right.char === '') {
+          row[col + 1] = { ...right, char: ' ' };
+        }
+      }
+    };
+    for (const cluster of segmentGraphemes(safe)) {
+      const w = graphemeDisplayWidth(cluster);
+      if (w <= 0) {
+        const attachX = cx - 1;
+        if (attachX >= 0 && attachX < this.width) {
+          const prevCell = row[attachX];
+          if (prevCell && prevCell.char !== '') {
+            const prevW = graphemeDisplayWidth(prevCell.char);
+            const merged = prevCell.char + cluster;
+            const nextW = graphemeDisplayWidth(merged);
+            if (prevW < 2 && nextW >= 2) {
+              if (cx < this.width) {
+                clearOrphanWideAt(cx);
+                const updated: Cell = { ...prevCell, char: merged };
+                row[attachX] = updated;
+                row[cx] = { ...updated, char: '' };
+                cx += 1;
+              } else {
+                row[attachX] = { ...prevCell, char: ' ' };
+              }
+            } else {
+              row[attachX] = { ...prevCell, char: merged };
+            }
+          } else if (attachX > 0) {
+            const leadCell = row[attachX - 1];
+            if (leadCell && leadCell.char !== '') {
+              row[attachX - 1] = { ...leadCell, char: leadCell.char + cluster };
+            }
+          }
+        }
+        continue;
+      }
       if (cx >= 0 && cx + w - 1 < this.width) {
+        clearOrphanWideAt(cx);
+        if (w === 2) clearOrphanWideAt(cx + 1);
         const prev = row[cx]!;
         const nextBg = style.bg !== undefined ? style.bg : prev.bg;
         row[cx] = {
-          char: ch,
+          char: cluster,
           fg: style.fg ?? this.tokens.text,
           bg: nextBg,
           bold: style.bold ?? false,
@@ -247,17 +311,17 @@ export class SurfaceCanvas {
   }
 
   right(xRight: number, y: number, text: string, style: KitStyle = {}): number {
-    const safe = sanitizeDisplayText(text);
+    const safe = sanitizeCanvasText(text);
     const w = getDisplayWidth(safe);
     const startX = xRight - w + 1;
     return this.put(startX, y, safe, style);
   }
 
   gradFg(x: number, y: number, text: string, from: string, to: string, style: KitStyle = {}): number {
-    const chars = [...sanitizeDisplayText(text)];
+    const clusters = segmentGraphemes(sanitizeCanvasText(text));
     let cx = x;
-    chars.forEach((ch, idx) => {
-      cx = this.put(cx, y, ch, { ...style, fg: gradientAt(from, to, idx, chars.length) });
+    clusters.forEach((cluster, idx) => {
+      cx = this.put(cx, y, cluster, { ...style, fg: gradientAt(from, to, idx, clusters.length) });
     });
     return cx;
   }
@@ -380,15 +444,15 @@ export function beginModal(screenW: number, screenH: number, options: ModalOptio
   }
 
   const l = Math.min(MODAL_PAD_X, Math.max(1, Math.floor((w - 6) / 2)));
-  const r = Math.max(l + 1, w - l - 1);
+  const r = Math.max(l, w - l - 1);
   const titleRow = 2;
   const hints = options.hints ?? [];
-  const innerW = r - l + 1;
+  const innerW = Math.max(0, r - l + 1);
   const hintBudget = innerW >= 60 ? innerW - HINT_RIGHT_RESERVE : innerW;
   const hintRows = hints.length > 0 ? layoutHintRows(hints, Math.max(10, hintBudget)) : [];
   const lastHintRow = h - 1;
-  const hintTop = hintRows.length > 0 ? lastHintRow - hintRows.length + 1 : lastHintRow;
-  const bottom = hintRows.length > 0 ? hintTop - 2 : lastHintRow;
+  const hintTop = hintRows.length > 0 ? Math.max(titleRow + 1, lastHintRow - hintRows.length + 1) : lastHintRow;
+  const bottom = Math.min(lastHintRow, hintRows.length > 0 ? hintTop - 2 : lastHintRow);
 
   const escW = options.escKey === false ? 0 : keycapWidth('esc') + 2;
   let tx = l;
@@ -417,7 +481,7 @@ export function beginModal(screenW: number, screenH: number, options: ModalOptio
     r,
     t: titleRow,
     top: titleRow + 2,
-    bottom: Math.max(titleRow + 2, bottom),
+    bottom,
     hintTop,
     hintRows,
     dim: options.dim !== false,
@@ -427,16 +491,23 @@ export function beginModal(screenW: number, screenH: number, options: ModalOptio
 
 export function finishModal(frame: ModalFrame): SurfaceLayer & { readonly hitTargets?: readonly SurfaceHitTarget[] | undefined } {
   const t = frame.tokens;
+  const maxInteriorY = frame.canvas.height - 2;
   let lastEnd = frame.l;
   frame.hintRows.forEach((row, k) => {
-    lastEnd = drawHintRow(frame.canvas, frame.l, frame.hintTop + k, row);
+    const rowY = frame.hintTop + k;
+    if (rowY > 0 && rowY <= maxInteriorY) {
+      lastEnd = drawHintRow(frame.canvas, frame.l, rowY, row);
+    }
   });
   if (frame.hintRight) {
     const rightText = clipText(frame.hintRight, Math.max(1, frame.r - frame.l + 1));
     const width = getDisplayWidth(rightText);
     const lastRow = frame.hintRows.length > 0 ? frame.hintTop + frame.hintRows.length - 1 : frame.hintTop;
     const fits = frame.hintRows.length === 0 || frame.r - width + 1 > lastEnd + 2;
-    frame.canvas.right(frame.r, fits ? lastRow : Math.max(frame.top, frame.hintTop - 1), rightText, { fg: t.textFaint });
+    const targetRow = fits ? lastRow : Math.max(frame.top, frame.hintTop - 1);
+    if (targetRow > 0 && targetRow <= maxInteriorY) {
+      frame.canvas.right(frame.r, targetRow, rightText, { fg: t.textFaint });
+    }
   }
   return {
     x: frame.geometry.x,
@@ -454,6 +525,7 @@ export function searchRow(
   placeholder: string,
   countText?: string | undefined,
 ): void {
+  if (y < 1 || y > frame.bottom || y >= frame.canvas.height - 1) return;
   const t = frame.tokens;
   const { canvas, l, r } = frame;
   const inner = r - l + 1;
@@ -494,16 +566,20 @@ export function inset(
   h: number,
   bg = canvas.tokens.backgroundElement,
 ): KitInset {
-  canvas.fill(x, y, w, h, bg);
+  const maxInteriorH = Math.max(0, (canvas.height - 1) - y);
+  const clampedH = Math.max(0, Math.min(h, maxInteriorH));
+  if (clampedH > 0 && w > 0) {
+    canvas.fill(x, y, w, clampedH, bg);
+  }
   return {
     x,
     y,
     w,
-    h,
+    h: clampedH,
     l: x + INSET_PAD_X,
     r: x + w - 1 - INSET_PAD_X,
     top: y + 1,
-    bottom: y + h - 2,
+    bottom: y + clampedH - 2,
     bg,
   };
 }
@@ -642,9 +718,10 @@ export function drawList(
     readonly x1: number;
   },
 ): KitListResult {
-  const capacity = Math.max(0, opts.bottom - opts.top + 1);
-  if (capacity === 0 || opts.rows.length === 0) {
-    return { above: 0, below: 0, rendered: 0 };
+  const safeBottom = Math.min(opts.bottom, canvas.height - 2);
+  const capacity = Math.max(0, safeBottom - opts.top + 1);
+  if (capacity === 0 || opts.top < 1 || opts.rows.length === 0) {
+    return { above: 0, below: opts.rows.filter((r) => r.header === undefined).length, rendered: 0 };
   }
   const selIdx = opts.rows.findIndex((r) => r.selected === true);
   let start = 0;
@@ -658,7 +735,7 @@ export function drawList(
   const end = Math.min(opts.rows.length, start + capacity);
   let y = opts.top;
   let rendered = 0;
-  for (let i = start; i < end && y <= opts.bottom; i += 1) {
+  for (let i = start; i < end && y <= safeBottom; i += 1) {
     const used = drawRow(canvas, y, opts.rows[i]!, opts.x0, opts.x1);
     y += used;
     rendered += 1;
@@ -679,6 +756,7 @@ export function drawTabs(
   tabs: readonly { readonly id: string; readonly label: string; readonly active: boolean }[],
   maxX: number,
 ): number {
+  if (y < 1 || y >= canvas.height - 1) return x;
   const t = canvas.tokens;
   let cx = x;
   for (const tab of tabs) {
@@ -733,12 +811,14 @@ export function buildComposerPopupLayer(opts: {
 }): (SurfaceLayer & { readonly hitTargets?: readonly SurfaceHitTarget[] | undefined }) | null {
   if (opts.rows.length === 0) return null;
   const t = resolveKitTokens(opts.tokens, opts.isLight);
-  const showHeader = Boolean(opts.title) && opts.anchorY >= 5;
+  const maxAvailableHeight = Math.max(0, opts.anchorY - 1);
+  const showHeader = Boolean(opts.title) && maxAvailableHeight >= 4;
   const headerRows = showHeader ? 1 : 0;
-  const visible = Math.min(opts.maxRows ?? 7, opts.rows.length, Math.max(1, opts.anchorY - 2 - headerRows));
-  if (visible <= 0) return null;
+  const maxVisible = maxAvailableHeight - 2 - headerRows;
+  if (maxVisible <= 0) return null;
+  const visible = Math.min(opts.maxRows ?? 7, opts.rows.length, maxVisible);
   const x = 2;
-  const w = Math.max(24, opts.screenWidth - 4);
+  const w = Math.max(4, opts.screenWidth - 4);
   const bodyRows = visible + headerRows;
   const h = bodyRows + 2; // 1 cap top + header? + visible rows + 1 cap bottom
   const canvas = new SurfaceCanvas(w, h, t);
@@ -769,7 +849,7 @@ export function buildComposerPopupLayer(opts: {
   });
   return {
     x,
-    y: Math.max(2, opts.anchorY - h),
+    y: Math.max(1, opts.anchorY - h),
     lines: canvas.lines,
     dim: false,
     hitTargets: canvas.hitTargets,

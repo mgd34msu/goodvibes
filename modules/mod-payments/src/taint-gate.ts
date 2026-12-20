@@ -4,6 +4,8 @@ import {
   type TaintFinding,
   type UntrustedContentLedger,
 } from '@goodvibes/policy';
+import { redactLocalText } from '@goodvibes/redaction';
+import { stripInvisibleFormatChars } from './money.ts';
 
 /**
  * Payment taint gate lifted from `main@0793f5bee:packages/engine/platform/src/platform/payments/taint-gate.ts`.
@@ -128,6 +130,7 @@ export async function evaluatePaymentTaintWithLedger(input: {
   readonly sessionExposed?: boolean | undefined;
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<PaymentTaintLedgerDecision> {
   input.signal?.throwIfAborted();
@@ -147,36 +150,56 @@ export async function evaluatePaymentTaintWithLedger(input: {
   const ledgerIncomplete = Boolean(input.taintLedger?.isIncomplete(input.sessionId));
   const exposed = Boolean(input.sessionExposed || sources.length > 0 || ledgerIncomplete);
 
-  if (exposed && ledgerIncomplete) {
+  if (exposed && (ledgerIncomplete || (input.taintLedger !== undefined && sources.length === 0))) {
     return {
       allowed: false,
       origin: 'content',
       requiresExplicitOwnerApproval: true,
-      reason: 'Refused content-initiated purchase: complete untrusted-source evidence is unavailable for comparison.',
+      reason: ledgerIncomplete
+        ? 'Refused content-initiated purchase: complete untrusted-source evidence is unavailable for comparison.'
+        : 'Refused content-initiated purchase: session is marked exposed without any recorded untrusted-source evidence in the taint ledger for comparison.',
       findings: [],
       checkedFields: [],
     };
   }
 
   if (exposed && sources.length > 0) {
+    const extraSecrets = input.getExtraSecrets?.();
+    const scrubField = (value: string | undefined): string | undefined =>
+      value === undefined ? undefined : redactLocalText(value, extraSecrets);
     const fields: Record<string, string | undefined> = {
-      item: intent.item,
-      summary: intent.summary,
-      requestedMax: intent.requestedMax,
+      item: scrubField(intent.item),
+      summary: scrubField(intent.summary),
+      requestedMax: scrubField(intent.requestedMax),
     };
     const exactMatchFields: string[] = [];
     if (!intent.merchantDiscovered) {
-      fields['merchant'] = intent.merchant;
-      fields['merchantDomain'] = intent.merchantDomain;
-      fields['checkoutUrl'] = intent.checkoutUrl;
+      fields['merchant'] = scrubField(intent.merchant);
+      fields['merchantDomain'] = scrubField(intent.merchantDomain);
+      fields['checkoutUrl'] = scrubField(intent.checkoutUrl);
       exactMatchFields.push('merchant', 'merchantDomain', 'checkoutUrl');
     }
     const checkedFields = Object.keys(fields).filter((k) => {
       const v = fields[k];
-      return typeof v === 'string' && v.trim().length > 0;
+      return typeof v === 'string' && stripInvisibleFormatChars(v).trim().length > 0;
     });
+    if (checkedFields.length === 0) {
+      return {
+        allowed: false,
+        origin: 'content',
+        requiresExplicitOwnerApproval: true,
+        reason: 'Refused content-initiated purchase: no non-empty purchase fields were available for untrusted-content derivation comparison.',
+        findings: [],
+        checkedFields: [],
+      };
+    }
+    const scrubbedSources = sources.map((src) => ({
+      ...src,
+      origin: redactLocalText(src.origin, extraSecrets),
+      text: redactLocalText(src.text, extraSecrets),
+    }));
 
-    const findings = await findContentTaint(fields, sources, {
+    const findings = await findContentTaint(fields, scrubbedSources, {
       port: input.judgmentPort?.(),
       exactMatchFields,
       ...(input.signal ? { signal: input.signal } : {}),

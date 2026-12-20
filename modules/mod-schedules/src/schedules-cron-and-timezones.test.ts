@@ -1,8 +1,10 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import {
+  computeCronSlotKey,
   computeNextCronRun,
   computeNextScheduleRun,
+  computeNextTickDelayMs,
   createSchedulesModule,
   cronMatchesDate,
   formatEveryInterval,
@@ -14,6 +16,7 @@ import {
   parseCron,
   parseEveryInterval,
   ScheduleStore,
+  ScheduleTicker,
 } from './index.ts';
 
 describe('mod-schedules POSIX cron parser, timezones, redaction, run pruning & lifecycle safety', () => {
@@ -757,6 +760,205 @@ describe('mod-schedules POSIX cron parser, timezones, redaction, run pruning & l
       } finally {
         mod.dispose?.();
       }
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Wave 5B: sub-30s dynamic ticker delay, overlapPolicy (skip/queue/allow), DST fall-back slot deduplication, and explicit projectId', async () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new ScheduleStore(db);
+      const baseMs = Date.parse('2026-12-11T12:00:00.000Z');
+
+      // 1. Sub-30s 'every' interval computes exact dynamic delay clamped to [1_000ms, 30_000ms]
+      const fastSched = store.create({
+        projectId: 'proj_fast',
+        name: 'Sub-30s probe',
+        kind: 'every',
+        interval: '2s',
+        anchorAt: baseMs,
+        prompt: 'Check fast health',
+      });
+      expect(fastSched.projectId).toBe('proj_fast');
+      expect(fastSched.overlapPolicy).toBe('skip');
+      expect(store.get(fastSched.id)?.projectId).toBe('proj_fast');
+
+      // Force created_at to baseMs so next due is baseMs + 2_000
+      db.query('UPDATE mod_schedules SET created_at = ? WHERE id = ?').run(baseMs, fastSched.id);
+      const delay2s = computeNextTickDelayMs(store.list(), baseMs, 'UTC');
+      expect(delay2s).toBe(2_000);
+
+      // Clamps below 1_000ms to 1_000ms and above 30_000ms to 30_000ms
+      expect(computeNextTickDelayMs(store.list(), baseMs + 1_800, 'UTC')).toBe(1_000);
+      store.delete(fastSched.id);
+      const slowCron = store.create({
+        name: 'Hourly job',
+        kind: 'cron',
+        cron: '0 * * * *',
+        prompt: 'Hourly check',
+      });
+      expect(computeNextTickDelayMs([slowCron], baseMs, 'UTC')).toBe(30_000);
+      store.delete(slowCron.id);
+
+      // 2. Overlap policies: skip (default), queue, allow
+      let currentMs = baseMs;
+      const gates = new Map<string, Array<() => void>>();
+      const invoked: string[] = [];
+      let resolveQueueSecond!: () => void;
+      const queueSecondStarted = new Promise<void>((r) => { resolveQueueSecond = r; });
+      const ticker = new ScheduleTicker(store, {
+        now: () => new Date(currentMs),
+        setTimeoutFn: () => 1 as unknown as ReturnType<typeof setTimeout>,
+        clearTimeoutFn: () => {},
+        onDue: async (sched) => {
+          invoked.push(sched.name);
+          if (sched.name === 'queue-job' && invoked.filter((n) => n === 'queue-job').length === 2) {
+            resolveQueueSecond();
+          }
+          await new Promise<void>((resolve) => {
+            const list = gates.get(sched.id) ?? [];
+            list.push(resolve);
+            gates.set(sched.id, list);
+          });
+        },
+      });
+
+      const skipSched = store.create({
+        name: 'skip-job',
+        kind: 'every',
+        intervalMs: 2_000,
+        anchorAt: baseMs,
+        overlapPolicy: 'skip',
+        prompt: 'Slow skip job',
+      });
+      const queueSched = store.create({
+        name: 'queue-job',
+        kind: 'every',
+        intervalMs: 2_000,
+        anchorAt: baseMs,
+        overlapPolicy: 'queue',
+        prompt: 'Slow queue job',
+      });
+      const allowSched = store.create({
+        name: 'allow-job',
+        kind: 'every',
+        intervalMs: 2_000,
+        anchorAt: baseMs,
+        overlapPolicy: 'allow',
+        prompt: 'Concurrent allow job',
+      });
+      db.query('UPDATE mod_schedules SET created_at = ?').run(baseMs);
+
+      ticker.start(false);
+      // First tick at +2s: all 3 launch and block on their gates
+      currentMs = baseMs + 2_000;
+      ticker.tickOnce();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(invoked).toEqual(['allow-job', 'queue-job', 'skip-job']);
+      expect([...ticker.getRunningScheduleIds()].sort()).toEqual([allowSched.id, queueSched.id, skipSched.id].sort());
+
+      // Second tick at +4s while all 3 are still running:
+      // - skip-job: skipped (records 'skipped_overlap')
+      // - queue-job: queued (1 follow-up pending)
+      // - allow-job: runs concurrently!
+      currentMs = baseMs + 4_000;
+      ticker.tickOnce();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(invoked.filter((n) => n === 'skip-job')).toHaveLength(1);
+      expect(invoked.filter((n) => n === 'queue-job')).toHaveLength(1);
+      expect(invoked.filter((n) => n === 'allow-job')).toHaveLength(2);
+      expect(store.listRuns(skipSched.id).some((r) => r.status === 'skipped_overlap')).toBe(true);
+
+      // Release first queue-job run -> queued follow-up dispatches immediately!
+      gates.get(queueSched.id)!.shift()!();
+      await queueSecondStarted;
+      expect(invoked.filter((n) => n === 'queue-job')).toHaveLength(2);
+
+      // Release remaining gates and stop ticker
+      for (const list of gates.values()) {
+        while (list.length > 0) list.shift()!();
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+      ticker.stop();
+
+      // 3. DST fall-back protection: America/New_York 2024-11-03 01:30 occurs twice in UTC (05:30Z EDT & 06:30Z EST)
+      const dstSched = store.create({
+        projectId: 'proj_dst',
+        name: 'DST fall-back job',
+        kind: 'cron',
+        cron: '30 1 * * *',
+        timezone: 'America/New_York',
+        prompt: 'Nightly 01:30 ET job',
+      });
+      const firstOccurrenceMs = Date.parse('2024-11-03T05:30:00.000Z'); // 01:30 EDT
+      const secondOccurrenceMs = Date.parse('2024-11-03T06:30:00.000Z'); // 01:30 EST (repeated wall clock)
+      db.query('UPDATE mod_schedules SET created_at = ? WHERE id = ?').run(firstOccurrenceMs - 3_600_000, dstSched.id);
+
+      expect(computeCronSlotKey(new Date(firstOccurrenceMs), 'America/New_York'))
+        .toBe(computeCronSlotKey(new Date(secondOccurrenceMs), 'America/New_York'));
+
+      // First occurrence at 05:30Z is due
+      expect(store.findDue(new Date(firstOccurrenceMs)).map((s) => s.id)).toContain(dstSched.id);
+      store.markRunRecord(dstSched.id, firstOccurrenceMs, 'dispatched', undefined, 'UTC');
+      const afterFirst = store.get(dstSched.id)!;
+      expect(afterFirst.lastFiredUtcMs).toBe(firstOccurrenceMs);
+      expect(afterFirst.lastFiredSlotKey).toBe('2024-11-03T01:30@America/New_York');
+
+      // Second occurrence 1 hour later at 06:30Z (same local 01:30 slot!) MUST NOT double-fire!
+      expect(store.findDue(new Date(secondOccurrenceMs)).map((s) => s.id)).not.toContain(dstSched.id);
+      expect(store.findMissed(new Date(secondOccurrenceMs + 60_000), 120).map((s) => s.id)).not.toContain(dstSched.id);
+
+      // Next day 2024-11-04 01:30 EST (06:30Z) fires normally!
+      const nextDayMs = Date.parse('2024-11-04T06:30:00.000Z');
+      expect(store.findDue(new Date(nextDayMs)).map((s) => s.id)).toContain(dstSched.id);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('reconcileExpiredMissed updates both last_run_at and last_fired_utc_ms so expired every schedules do not fire immediately on next tick', () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new ScheduleStore(db);
+      const t0 = Date.parse('2026-12-11T00:00:00.000Z');
+      const intervalMs = 2 * 60 * 60_000; // every 2 hours
+      const sched = store.create({
+        name: 'Every 2h sync',
+        kind: 'every',
+        intervalMs,
+        anchorAt: t0,
+        prompt: 'Sync repository',
+      });
+      db.query('UPDATE mod_schedules SET created_at = ? WHERE id = ?').run(t0, sched.id);
+
+      // Schedule fired cleanly at 02:00Z (sets both last_run_at and last_fired_utc_ms = 02:00Z)
+      const firstRunAt = t0 + intervalMs;
+      store.markRunRecord(sched.id, firstRunAt, 'dispatched');
+      const afterFirst = store.get(sched.id)!;
+      expect(afterFirst.lastRunAt).toBe(firstRunAt);
+      expect(afterFirst.lastFiredUtcMs).toBe(firstRunAt);
+
+      // Daemon was offline until 09:30Z with a 60m lookback window (windowStart = 08:30Z).
+      // Missed slots were 04:00Z, 06:00Z, 08:00Z — all older than 08:30Z!
+      const nowMs = Date.parse('2026-12-11T09:30:00.000Z');
+      const reconciled = store.reconcileExpiredMissed(new Date(nowMs), 60);
+      expect(reconciled.advancedEvery).toEqual([sched.id]);
+
+      const expectedLatestBeforeNow = Date.parse('2026-12-11T08:00:00.000Z');
+      const afterReconcile = store.get(sched.id)!;
+      expect(afterReconcile.lastRunAt).toBe(expectedLatestBeforeNow);
+      expect(afterReconcile.lastFiredUtcMs).toBe(expectedLatestBeforeNow);
+
+      // Next tick at 09:30Z and 09:59Z MUST NOT fire the expired schedule immediately!
+      expect(store.findDue(new Date(nowMs)).map((s) => s.id)).not.toContain(sched.id);
+      expect(store.findDue(new Date(Date.parse('2026-12-11T09:59:00.000Z'))).map((s) => s.id)).not.toContain(sched.id);
+
+      // Next genuine future occurrence at 10:00Z fires right on schedule
+      expect(store.findDue(new Date(Date.parse('2026-12-11T10:00:00.000Z'))).map((s) => s.id)).toContain(sched.id);
     } finally {
       db.close();
     }

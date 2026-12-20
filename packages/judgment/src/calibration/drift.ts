@@ -81,18 +81,35 @@ function compareTimestamps(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function resolveFloor(
-  floors: ReadonlyMap<string, number> | Readonly<Record<string, number>> | undefined,
-  battery: string,
-): number | undefined {
-  if (!floors) return undefined;
-  if (floors instanceof Map) {
-    const value = floors.get(battery);
-    return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+function assertUnitThreshold(name: string, value: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+    throw new RangeError(`statistical drift: ${name} must be a finite number in [0, 1]`);
   }
-  if (!Object.prototype.hasOwnProperty.call(floors, battery)) return undefined;
-  const value: unknown = (floors as Readonly<Record<string, unknown>>)[battery];
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  return value;
+}
+
+function assertMinTruthChecks(value: number): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new RangeError('statistical drift: minTruthChecks must be a positive safe integer');
+  }
+  return value;
+}
+
+function validateAccuracyFloors(
+  floors: ReadonlyMap<string, number> | Readonly<Record<string, number>> | undefined,
+): ReadonlyMap<string, number> | undefined {
+  if (floors === undefined) return undefined;
+  const validated = new Map<string, number>();
+  const entries: Iterable<readonly [string, unknown]> = floors instanceof Map
+    ? floors.entries()
+    : Object.entries(floors);
+  for (const [battery, value] of entries) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+      throw new RangeError(`statistical drift: accuracyFloors["${battery}"] must be a finite number in [0, 1]`);
+    }
+    validated.set(battery, value);
+  }
+  return validated;
 }
 
 /**
@@ -146,10 +163,11 @@ export function computeStatisticalDrift(
   entries: readonly DecisionEntry[],
   options: StatisticalDriftOptions = {},
 ): StatisticalDriftReport {
-  const eceThreshold = options.eceAlertThreshold ?? DEFAULT_ECE_THRESHOLD;
-  const brierThreshold = options.brierAlertThreshold ?? DEFAULT_BRIER_THRESHOLD;
-  const dropThreshold = options.accuracyDropThreshold ?? DEFAULT_ACCURACY_DROP_THRESHOLD;
-  const minChecks = options.minTruthChecks ?? DEFAULT_MIN_TRUTH_CHECKS;
+  const eceThreshold = assertUnitThreshold('eceAlertThreshold', options.eceAlertThreshold ?? DEFAULT_ECE_THRESHOLD);
+  const brierThreshold = assertUnitThreshold('brierAlertThreshold', options.brierAlertThreshold ?? DEFAULT_BRIER_THRESHOLD);
+  const dropThreshold = assertUnitThreshold('accuracyDropThreshold', options.accuracyDropThreshold ?? DEFAULT_ACCURACY_DROP_THRESHOLD);
+  const minChecks = assertMinTruthChecks(options.minTruthChecks ?? DEFAULT_MIN_TRUTH_CHECKS);
+  const validatedFloors = validateAccuracyFloors(options.accuracyFloors);
   const expectedSet = options.expectedModels && options.expectedModels.length > 0
     ? new Set(options.expectedModels)
     : undefined;
@@ -257,7 +275,7 @@ export function computeStatisticalDrift(
     }
 
     // 2. Accuracy floor breach
-    const floor = resolveFloor(options.accuracyFloors, battery);
+    const floor = validatedFloors?.get(battery);
     if (floor !== undefined && rollingAccuracy !== null && truthChecks >= minChecks && rollingAccuracy < floor) {
       findings.push({
         battery,

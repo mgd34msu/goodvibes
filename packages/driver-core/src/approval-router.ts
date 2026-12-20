@@ -10,6 +10,7 @@ import {
   type PolicyRequest,
   type TurnInputParty,
 } from '@goodvibes/policy';
+import { resolveEffectiveTurnInputParty } from './env.ts';
 
 /**
  * Unified Harness Approval Router lifted from `main@0793f5bee:harnesses/approval-router.ts`:
@@ -85,7 +86,8 @@ export function detectUnverifiableCommand(
     req.riskClass === 'exec'
     || req.kind === 'command'
     || (req.acpKind ?? '').toLowerCase() === 'execute'
-    || /^(?:exec|bash|shell|sh|run_command|command|terminal|execute)$/i.test(req.toolName);
+    || (req.acpKind ?? '').toLowerCase() === 'commandexecution'
+    || /^(?:exec|bash|shell|sh|run_command|command|terminal|execute|command[_-]?exec(?:ution)?)$/i.test(req.toolName);
 
   const rawInput = req.rawInput;
   const isValidArgvArray = (val: unknown): boolean =>
@@ -103,6 +105,8 @@ export function detectUnverifiableCommand(
     Array.isArray(val) && val.every((el) => typeof el === 'string');
   const nestedCommandContainerKeys = new Set([
     'command',
+    'commandText',
+    'command_text',
     'cmd',
     'script',
     'argv',
@@ -126,11 +130,13 @@ export function detectUnverifiableCommand(
         readonly allowCommandsArray?: boolean | undefined;
         readonly allowNestedMetadata?: boolean | undefined;
         readonly requireBaseCommand?: boolean | undefined;
+        readonly requireBaseCommandForArgs?: boolean | undefined;
       },
     ): string | undefined => {
       const allowCommandsArray = options?.allowCommandsArray !== false;
       const allowNestedMetadata = options?.allowNestedMetadata === true;
       const requireBaseCommand = options?.requireBaseCommand === true;
+      const requireBaseCommandForArgs = options?.requireBaseCommandForArgs === true;
       let hasBaseCommandInObj = false;
       let hasAnyCommandInObj = false;
       if (!allowNestedMetadata) {
@@ -156,14 +162,16 @@ export function detectUnverifiableCommand(
           }
         }
       }
-      for (const key of ['command', 'cmd', 'script']) {
+      for (const key of ['command', 'commandText', 'command_text', 'cmd', 'script']) {
         if (key in obj && obj[key] !== undefined) {
           const val = obj[key];
           if (typeof val === 'string') {
             if (!val.trim()) return `Empty "${prefix}${key}" string in ${req.toolName} payload`;
             foundValidCommand = true;
             hasAnyCommandInObj = true;
-            if (key === 'command' || key === 'cmd') hasBaseCommandInObj = true;
+            if (key === 'command' || key === 'commandText' || key === 'command_text' || key === 'cmd') {
+              hasBaseCommandInObj = true;
+            }
           } else if ((key === 'command' || key === 'cmd') && Array.isArray(val)) {
             if (!isValidArgvArray(val)) {
               return `Malformed "${prefix}${key}" argv array in ${req.toolName} payload`;
@@ -189,7 +197,11 @@ export function detectUnverifiableCommand(
           return `Malformed "${prefix}args" array in ${req.toolName} payload`;
         }
         const argsArr = obj['args'] as string[];
-        if (argsArr.length > 0 && !hasBaseCommandInObj && (requireBaseCommand || !(req.command && req.command.trim()))) {
+        if (
+          argsArr.length > 0
+          && !hasBaseCommandInObj
+          && (requireBaseCommand || requireBaseCommandForArgs || !(req.command && req.command.trim()))
+        ) {
           return `Orphan "${prefix}args" array without verifiable base command in ${req.toolName} payload`;
         }
       }
@@ -259,12 +271,20 @@ export function detectUnverifiableCommand(
     const topErr = inspectContainer(rawInput, '', { allowNestedMetadata: true });
     if (topErr) return topErr;
     for (const nestedKey of ['metadata', 'subject'] as const) {
-      const nested = rawInput[nestedKey];
-      if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-        const nestedErr = inspectContainer(nested as Readonly<Record<string, unknown>>, `${nestedKey}.`, {
-          allowNestedMetadata: false,
-        });
-        if (nestedErr) return nestedErr;
+      if (nestedKey in rawInput && rawInput[nestedKey] !== undefined && rawInput[nestedKey] !== null) {
+        const nested = rawInput[nestedKey];
+        if (Array.isArray(nested) || (typeof nested === 'object' && !isPlainObj(nested))) {
+          return `Malformed "${nestedKey}" in ${req.toolName} payload`;
+        }
+        if (isPlainObj(nested)) {
+          const nestedErr = inspectContainer(nested, `${nestedKey}.`, {
+            allowNestedMetadata: false,
+            requireBaseCommandForArgs: true,
+          });
+          if (nestedErr) return nestedErr;
+        } else if (isShellLike) {
+          return `Malformed "${nestedKey}" (${typeof nested}) in ${req.toolName} payload`;
+        }
       }
     }
     if (isShellLike && !foundValidCommand) {
@@ -286,7 +306,39 @@ export interface HarnessApprovalTargets {
   readonly commands: readonly string[];
   readonly primaryCommand?: string | undefined;
   readonly targetPaths: readonly string[];
+  readonly normalizedRawInput?: Readonly<Record<string, unknown>> | undefined;
   readonly unverifiableReason?: string | undefined;
+}
+
+function shellQuoteArgv(argv: readonly string[]): string {
+  return argv
+    .map((arg) => {
+      if (arg === '') return "''";
+      if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(arg)) return arg;
+      return `'${arg.replace(/'/g, "'\\''")}'`;
+    })
+    .join(' ');
+}
+
+function isPlainRecord(val: unknown): val is Readonly<Record<string, unknown>> {
+  if (val === null || typeof val !== 'object' || Array.isArray(val)) return false;
+  const proto: unknown = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+function getValidCompanionArgs(val: unknown): readonly string[] | undefined {
+  if (!Array.isArray(val) || val.length === 0) return undefined;
+  if (!val.every((el) => typeof el === 'string')) return undefined;
+  return val as readonly string[];
+}
+
+function copyCwdFields(obj: Readonly<Record<string, unknown>>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const k of ['cwd', 'working_dir', 'workingDirectory'] as const) {
+    const v = obj[k];
+    if (typeof v === 'string' && v.trim()) out[k] = v;
+  }
+  return out;
 }
 
 /**
@@ -297,6 +349,457 @@ export interface HarnessApprovalTargets {
  * and extracts every file/directory target (`path`, `file_path`, `grantRoot`, `permissions.fileSystem`,
  * `subject.path`, `locations`, `edits`, `file_ops`, `cwd`, `working_dir`, `workingDirectory`).
  */
+/**
+ * Extract harness-specific command fields (such as Muse MSP's `commandText` / `command_text`,
+ * including companion `args`) across top-level, `metadata`, `subject`, and `commands[]`
+ * containers so every driver enforces `checkNeverRun`, `reachesProductPastGate`, `PolicyGate`,
+ * and risk promotion uniformly.
+ */
+function extractExtraCommandTextCandidates(
+  rawInput?: Readonly<Record<string, unknown>>,
+): string[] {
+  if (!rawInput) return [];
+  const out: string[] = [];
+  const addStr = (s: string): void => {
+    const t = s.trim();
+    if (t && !out.includes(t)) out.push(t);
+  };
+  const addWithArgs = (val: unknown, companionArgs?: readonly string[]): void => {
+    if (typeof val !== 'string') return;
+    const trimmed = val.trim();
+    if (!trimmed) return;
+    if (companionArgs && companionArgs.length > 0) {
+      addStr(shellQuoteArgv([trimmed, ...companionArgs]));
+      if (/\s/.test(trimmed)) {
+        addStr(`${trimmed} ${shellQuoteArgv(companionArgs)}`);
+        addStr(trimmed);
+      }
+    } else {
+      addStr(trimmed);
+    }
+  };
+  const visit = (
+    obj: Readonly<Record<string, unknown>>,
+    allowNested: boolean,
+    allowCommandsArray: boolean,
+  ): void => {
+    const companionArgs = getValidCompanionArgs(obj['args']);
+    addWithArgs(obj['commandText'], companionArgs);
+    addWithArgs(obj['command_text'], companionArgs);
+    if (allowCommandsArray && Array.isArray(obj['commands'])) {
+      for (const item of obj['commands'] as unknown[]) {
+        if (isPlainRecord(item)) {
+          visit(item, false, false);
+        }
+      }
+    }
+    if (allowNested) {
+      for (const nestedKey of ['metadata', 'subject'] as const) {
+        const nested = obj[nestedKey];
+        if (isPlainRecord(nested)) {
+          visit(nested, false, true);
+        }
+      }
+    }
+  };
+  visit(rawInput, true, true);
+  return out;
+}
+
+/**
+ * Normalize harness-specific `commandText` / `command_text` (+ companion `args` / `cwd`) fields
+ * into standard `command` / `commands` fields so `@goodvibes/policy`'s `PolicyGate.evaluate`,
+ * `checkNeverRun`, and `reachesProductPastGate` inspect EVERY command uniformly — including
+ * secondary `commandText` values and `commands[]` items that carry `commandText` + `args`.
+ * Returns `rawInput` unchanged when no `commandText`/`command_text` strings are present.
+ */
+export function normalizeHarnessRawInputForPolicy(
+  rawInput?: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> | undefined {
+  if (!rawInput) return rawInput;
+  const makeExtraEntry = (
+    text: string,
+    companionArgs: readonly string[] | undefined,
+    cwdFields: Record<string, string>,
+  ): string | Record<string, unknown> => {
+    if ((companionArgs && companionArgs.length > 0) || Object.keys(cwdFields).length > 0) {
+      return {
+        ...cwdFields,
+        command: text,
+        ...(companionArgs && companionArgs.length > 0 ? { args: [...companionArgs] } : {}),
+      };
+    }
+    return text;
+  };
+  const getOwnTexts = (obj: Readonly<Record<string, unknown>>): string[] => {
+    const texts: string[] = [];
+    for (const k of ['commandText', 'command_text'] as const) {
+      const v = obj[k];
+      if (typeof v === 'string' && v.trim()) {
+        const t = v.trim();
+        if (!texts.includes(t)) texts.push(t);
+      }
+    }
+    return texts;
+  };
+  const hasStandardBase = (obj: Readonly<Record<string, unknown>>): boolean =>
+    ('command' in obj && obj['command'] !== undefined)
+    || ('cmd' in obj && obj['cmd'] !== undefined)
+    || ('argv' in obj && obj['argv'] !== undefined);
+
+  const normalizeContainer = (
+    obj: Readonly<Record<string, unknown>>,
+    allowNested: boolean,
+  ): { readonly value: Readonly<Record<string, unknown>>; readonly changed: boolean } => {
+    let changed = false;
+    let clone: Record<string, unknown> | undefined;
+    const ensureClone = (): Record<string, unknown> => {
+      if (!clone) {
+        clone = { ...obj };
+        changed = true;
+      }
+      return clone;
+    };
+
+    const extraCommandEntries: Array<string | Record<string, unknown>> = [];
+    const ownTexts = getOwnTexts(obj);
+    const companionArgs = getValidCompanionArgs(obj['args']);
+    const cwdFields = copyCwdFields(obj);
+
+    if (ownTexts.length > 0) {
+      if (!hasStandardBase(obj)) {
+        const target = ensureClone();
+        target['command'] = ownTexts[0];
+        for (let i = 1; i < ownTexts.length; i += 1) {
+          extraCommandEntries.push(makeExtraEntry(ownTexts[i]!, companionArgs, cwdFields));
+        }
+      } else {
+        for (const text of ownTexts) {
+          extraCommandEntries.push(makeExtraEntry(text, companionArgs, cwdFields));
+        }
+      }
+    }
+
+    if (Array.isArray(obj['commands'])) {
+      const origList = obj['commands'] as unknown[];
+      let listChanged = false;
+      const newList: unknown[] = [];
+      for (const item of origList) {
+        if (isPlainRecord(item)) {
+          const itemTexts = getOwnTexts(item);
+          if (itemTexts.length > 0) {
+            const itemArgs = getValidCompanionArgs(item['args']);
+            const itemCwds = copyCwdFields(item);
+            if (!hasStandardBase(item)) {
+              newList.push({ ...item, command: itemTexts[0] });
+              for (let i = 1; i < itemTexts.length; i += 1) {
+                newList.push(makeExtraEntry(itemTexts[i]!, itemArgs, itemCwds));
+              }
+            } else {
+              newList.push(item);
+              for (const text of itemTexts) {
+                newList.push(makeExtraEntry(text, itemArgs, itemCwds));
+              }
+            }
+            listChanged = true;
+            continue;
+          }
+        }
+        newList.push(item);
+      }
+      if (extraCommandEntries.length > 0) {
+        newList.push(...extraCommandEntries);
+        listChanged = true;
+      }
+      if (listChanged) {
+        ensureClone()['commands'] = newList;
+      }
+    } else if (extraCommandEntries.length > 0 && !('commands' in obj && obj['commands'] !== undefined)) {
+      ensureClone()['commands'] = extraCommandEntries;
+    }
+
+    if (allowNested) {
+      for (const nestedKey of ['metadata', 'subject'] as const) {
+        const nested = obj[nestedKey];
+        if (isPlainRecord(nested)) {
+          const nestedRes = normalizeContainer(nested, false);
+          if (nestedRes.changed) {
+            ensureClone()[nestedKey] = nestedRes.value;
+          }
+        }
+      }
+    }
+
+    return { value: clone ?? obj, changed };
+  };
+
+  return normalizeContainer(rawInput, true).value;
+}
+
+function decodePatchHeaderPath(raw: string): { readonly decoded: string; readonly wasQuotedOrEscaped: boolean } {
+  const trimmed = raw.trim();
+  let inner: string | null = null;
+  if (trimmed.length >= 2 && trimmed.startsWith('"')) {
+    let closeIdx = -1;
+    for (let j = 1; j < trimmed.length; j += 1) {
+      if (trimmed[j] === '\\' && j + 1 < trimmed.length) {
+        j += 1;
+        continue;
+      }
+      if (trimmed[j] === '"') {
+        closeIdx = j;
+        break;
+      }
+    }
+    if (closeIdx > 0 && (closeIdx === trimmed.length - 1 || /\s/.test(trimmed[closeIdx + 1]!))) {
+      inner = trimmed.slice(1, closeIdx);
+    }
+  }
+  if (inner === null) {
+    if (trimmed.includes('"')) {
+      return { decoded: trimmed.replace(/"/g, ''), wasQuotedOrEscaped: true };
+    }
+    return { decoded: trimmed, wasQuotedOrEscaped: false };
+  }
+  let out = '';
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (ch !== '\\' || i + 1 >= inner.length) {
+      out += ch;
+      continue;
+    }
+    const next = inner[i + 1]!;
+    if (next >= '0' && next <= '7') {
+      const octMatch = /^[0-7]{1,3}/.exec(inner.slice(i + 1));
+      if (octMatch) {
+        out += String.fromCharCode(parseInt(octMatch[0], 8));
+        i += octMatch[0].length;
+        continue;
+      }
+    }
+    if (next === 'x' && i + 3 < inner.length && /^[0-9a-fA-F]{2}$/.test(inner.slice(i + 2, i + 4))) {
+      out += String.fromCharCode(parseInt(inner.slice(i + 2, i + 4), 16));
+      i += 3;
+      continue;
+    }
+    if (next === 'u' && i + 5 < inner.length && /^[0-9a-fA-F]{4}$/.test(inner.slice(i + 2, i + 6))) {
+      out += String.fromCharCode(parseInt(inner.slice(i + 2, i + 6), 16));
+      i += 5;
+      continue;
+    }
+    switch (next) {
+      case 'n': out += '\n'; break;
+      case 'r': out += '\r'; break;
+      case 't': out += '\t'; break;
+      case '"': out += '"'; break;
+      case '\\': out += '\\'; break;
+      default: out += next; break;
+    }
+    i += 1;
+  }
+  return { decoded: out, wasQuotedOrEscaped: true };
+}
+
+function splitDiffGitTokens(rest: string): string[] {
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < rest.length) {
+    while (i < rest.length && /\s/.test(rest[i]!)) i += 1;
+    if (i >= rest.length) break;
+    if (rest[i] === '"') {
+      let j = i + 1;
+      while (j < rest.length) {
+        if (rest[j] === '\\' && j + 1 < rest.length) {
+          j += 2;
+          continue;
+        }
+        if (rest[j] === '"') {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      tokens.push(rest.slice(i, j));
+      i = j;
+    } else {
+      let j = i;
+      while (j < rest.length && !/\s/.test(rest[j]!)) j += 1;
+      tokens.push(rest.slice(i, j));
+      i = j;
+    }
+  }
+  return tokens;
+}
+
+function extractPatchTargetsForApproval(
+  patchText: string,
+): { readonly paths: readonly string[]; readonly unverifiableReason?: string | undefined } {
+  if (patchText.includes('\0')) {
+    return { paths: [], unverifiableReason: 'NUL byte in patch payload' };
+  }
+  const normalized = patchText.replace(/\r\n/g, '\n');
+  if (!normalized.trim()) {
+    return { paths: [] };
+  }
+  const lines = normalized.split('\n');
+  const paths: string[] = [];
+  let unverifiableReason: string | undefined;
+  let sawHeader = false;
+  let sawApplyPatchHeader = false;
+  let inApplyPatchHunk = false;
+
+  const pushPath = (p: string): void => {
+    const t = p.trim();
+    if (t && !paths.includes(t)) paths.push(t);
+  };
+
+  const recordTarget = (rawField: string, stripPrefix?: 'a/' | 'b/' | 'ab/'): void => {
+    const beforeTab = rawField.split('\t')[0]?.trim() ?? '';
+    if (!beforeTab) {
+      unverifiableReason ??= 'Empty target path in patch header';
+      return;
+    }
+    if (beforeTab === '/dev/null') return;
+    const { decoded, wasQuotedOrEscaped } = decodePatchHeaderPath(beforeTab);
+    if (wasQuotedOrEscaped) {
+      unverifiableReason ??= `Quoted or escaped path "${beforeTab.slice(0, 80)}" in patch header`;
+    }
+    const strippedTs = decoded
+      .replace(/\s+\d{4}-\d{2}-\d{2}(?:[T\s].*)?$/, '')
+      .replace(/\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+.*$/i, '')
+      .trim();
+    if (!strippedTs || strippedTs === '/dev/null') {
+      if (!strippedTs) unverifiableReason ??= 'Empty target path in patch header';
+      return;
+    }
+    const matchesStripPrefix = (candidate: string): boolean =>
+      stripPrefix === 'ab/'
+        ? candidate.startsWith('a/') || candidate.startsWith('b/')
+        : Boolean(stripPrefix && candidate.startsWith(stripPrefix));
+    if (/\s/.test(strippedTs) && /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(strippedTs)) {
+      unverifiableReason ??= `Ambiguous whitespace traversal "${strippedTs.slice(0, 80)}" in patch header`;
+      const firstTok = strippedTs.split(/\s+/)[0]?.trim();
+      if (firstTok) {
+        if (matchesStripPrefix(firstTok)) {
+          const s = firstTok.slice(2).trim();
+          if (s) pushPath(s);
+        }
+        pushPath(firstTok);
+      }
+    }
+    if (matchesStripPrefix(strippedTs)) {
+      const stripped = strippedTs.slice(2).trim();
+      if (!stripped) {
+        unverifiableReason ??= `Empty patch path after "${strippedTs.slice(0, 2)}" prefix`;
+        return;
+      }
+      pushPath(stripped);
+      if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(strippedTs)) {
+        pushPath(strippedTs);
+      }
+      return;
+    }
+    pushPath(strippedTs);
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (/^GIT binary patch\b/.test(line) || /^Binary files /.test(line)) {
+      sawHeader = true;
+      unverifiableReason ??= 'Unverifiable binary patch payload';
+      continue;
+    }
+    if (/^\*\*\* (?:Begin Patch|End Patch|End of File)\s*$/.test(line)) {
+      inApplyPatchHunk = false;
+      continue;
+    }
+    const applyMatch = /^\*\*\* (?:Update File|Add File|Delete File|Move to):(.*)$/.exec(line);
+    if (applyMatch) {
+      sawHeader = true;
+      sawApplyPatchHeader = true;
+      inApplyPatchHunk = false;
+      recordTarget(applyMatch[1] ?? '');
+      continue;
+    }
+    if (sawApplyPatchHeader && line.startsWith('@@')) {
+      inApplyPatchHunk = true;
+      continue;
+    }
+    if (/^\*\*\* \d+(?:,\d+)? \*{4}\s*$/.test(line)) {
+      continue;
+    }
+    if (line.startsWith('*** ')) {
+      sawHeader = true;
+      recordTarget(line.slice(4), 'a/');
+      const nextLine = lines[i + 1];
+      if (nextLine !== undefined && nextLine.startsWith('--- ')) {
+        recordTarget(nextLine.slice(4), 'b/');
+        i += 1;
+      }
+      continue;
+    }
+    const indexMatch = /^Index:(.*)$/i.exec(line);
+    if (indexMatch) {
+      sawHeader = true;
+      recordTarget(indexMatch[1] ?? '');
+      continue;
+    }
+    if (line.startsWith('diff --git ')) {
+      sawHeader = true;
+      const rest = line.slice('diff --git '.length);
+      const diffGitMatch = /^a\/(\S+) b\/(\S+)$/.exec(rest);
+      if (diffGitMatch && !diffGitMatch[1]!.includes('"') && !diffGitMatch[2]!.includes('"')) {
+        recordTarget(`a/${diffGitMatch[1]!}`, 'a/');
+        recordTarget(`b/${diffGitMatch[2]!}`, 'b/');
+      } else {
+        unverifiableReason ??= `Unverifiable or quoted "diff --git" header "${line.slice(0, 80)}"`;
+        const tokens = splitDiffGitTokens(rest);
+        if (tokens[0]) recordTarget(tokens[0], 'a/');
+        if (tokens[1]) recordTarget(tokens[1], 'b/');
+      }
+      continue;
+    }
+    const renameMatch = /^(?:rename|copy) (?:from|to) (.+)$/.exec(line);
+    if (renameMatch) {
+      sawHeader = true;
+      recordTarget(renameMatch[1] ?? '');
+      continue;
+    }
+    if (line.startsWith('--- ')) {
+      const nextLine = lines[i + 1];
+      if (nextLine !== undefined && nextLine.startsWith('+++ ')) {
+        sawHeader = true;
+        recordTarget(line.slice(4), 'a/');
+        recordTarget(nextLine.slice(4), 'b/');
+        i += 1;
+        continue;
+      }
+      if (nextLine !== undefined && /^\*{15}\s*$/.test(nextLine)) {
+        sawHeader = true;
+        recordTarget(line.slice(4), 'ab/');
+        continue;
+      }
+      if (!sawApplyPatchHeader || !inApplyPatchHunk) {
+        sawHeader = true;
+        recordTarget(line.slice(4), 'a/');
+      }
+      continue;
+    }
+    if (line.startsWith('+++ ') && (!sawApplyPatchHeader || !inApplyPatchHunk)) {
+      sawHeader = true;
+      recordTarget(line.slice(4), 'b/');
+    }
+  }
+
+  if (!sawHeader && paths.length === 0) {
+    unverifiableReason ??= 'Unverifiable patch payload lacking recognizable target file headers';
+  }
+  return {
+    paths,
+    ...(unverifiableReason !== undefined ? { unverifiableReason } : {}),
+  };
+}
+
 export function extractHarnessApprovalTargets(input: {
   readonly toolName: string;
   readonly riskClass?: RiskClass | undefined;
@@ -305,16 +808,29 @@ export function extractHarnessApprovalTargets(input: {
   readonly command?: string | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
 }): HarnessApprovalTargets {
-  const unverifiableReason = detectUnverifiableCommand(input);
-  const commands: string[] = [];
-  const addCmd = (c: string | undefined): void => {
+  let unverifiableReason = detectUnverifiableCommand(input);
+  const normalizedRawInput = normalizeHarnessRawInputForPolicy(input.rawInput);
+  const baseCommands: string[] = [];
+  const addBaseCmd = (c: string | undefined): void => {
     const t = c?.trim();
-    if (t && !commands.includes(t)) commands.push(t);
+    if (t && !baseCommands.includes(t)) baseCommands.push(t);
   };
-  addCmd(input.command);
+  addBaseCmd(input.command);
   for (const c of extractCommandCandidatesFromRawInput(input.rawInput, input.command)) {
-    addCmd(c);
+    addBaseCmd(c);
   }
+  const extraCommands = extractExtraCommandTextCandidates(input.rawInput);
+  const commands: string[] = [...baseCommands];
+  for (const c of extraCommands) {
+    if (!commands.includes(c)) commands.push(c);
+  }
+  const uncoveredExtra = extraCommands.filter((c) => !baseCommands.includes(c));
+  const primaryCommand: string | undefined =
+    commands.length === 0
+      ? undefined
+      : uncoveredExtra.length === 0 || commands.length === 1
+        ? commands[0]
+        : [commands[0]!, ...uncoveredExtra].join('\n');
 
   const normalizedTool = input.toolName.trim().toLowerCase();
   const baseTool = normalizedTool.includes(':')
@@ -393,7 +909,7 @@ export function extractHarnessApprovalTargets(input: {
         }
       }
     }
-    for (const k of ['locations', 'edits', 'file_ops', 'notebook_operations']) {
+    for (const k of ['locations', 'edits', 'file_ops', 'notebook_operations', 'file_changes', 'fileChanges']) {
       const container = obj[k];
       if (Array.isArray(container)) {
         for (const item of container as unknown[]) {
@@ -405,14 +921,58 @@ export function extractHarnessApprovalTargets(input: {
         visitPaths(container as Readonly<Record<string, unknown>>, depth + 1);
       }
     }
+    for (const pk of ['patch', 'patches'] as const) {
+      const pVal = obj[pk];
+      const extractPatchStrings = (val: unknown, pDepth: number): void => {
+        if (pDepth > 4) {
+          unverifiableReason ??= `Patch payload "${pk}" exceeded nesting depth limit`;
+          return;
+        }
+        if (typeof val === 'string') {
+          const parsedPatch = extractPatchTargetsForApproval(val);
+          for (const p of parsedPatch.paths) addPath(p);
+          if (parsedPatch.unverifiableReason) {
+            unverifiableReason ??= parsedPatch.unverifiableReason;
+          }
+        } else if (Array.isArray(val)) {
+          for (const item of val) {
+            if (typeof item === 'string') extractPatchStrings(item, pDepth + 1);
+            else if (item && typeof item === 'object' && !Array.isArray(item)) {
+              visitPaths(item as Readonly<Record<string, unknown>>, depth + 1);
+            } else if (Array.isArray(item)) {
+              extractPatchStrings(item, pDepth + 1);
+            } else {
+              unverifiableReason ??= `Malformed entry in "${pk}" patch array`;
+            }
+          }
+        } else if (val && typeof val === 'object') {
+          visitPaths(val as Readonly<Record<string, unknown>>, depth + 1);
+        } else {
+          unverifiableReason ??= `Malformed "${pk}" patch payload (${typeof val})`;
+        }
+      };
+      if (pVal !== undefined && pVal !== null) {
+        extractPatchStrings(pVal, 0);
+      }
+    }
+    if (Array.isArray(obj['commands'])) {
+      for (const item of obj['commands'] as unknown[]) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          visitPaths(item as Readonly<Record<string, unknown>>, depth + 1);
+        }
+      }
+    }
     const perms = obj['permissions'];
     if (perms && typeof perms === 'object' && !Array.isArray(perms)) {
-      const fsPerms = (perms as Record<string, unknown>)['fileSystem'];
-      if (fsPerms && typeof fsPerms === 'object' && !Array.isArray(fsPerms)) {
-        for (const side of ['read', 'write'] as const) {
-          const arr = (fsPerms as Record<string, unknown>)[side];
-          if (Array.isArray(arr)) {
-            for (const item of arr) addPath(item);
+      const permsRec = perms as Record<string, unknown>;
+      for (const fsKey of ['fileSystem', 'filesystem', 'file_system'] as const) {
+        const fsPerms = permsRec[fsKey];
+        if (fsPerms && typeof fsPerms === 'object' && !Array.isArray(fsPerms)) {
+          for (const side of ['read', 'write'] as const) {
+            const arr = (fsPerms as Record<string, unknown>)[side];
+            if (Array.isArray(arr)) {
+              for (const item of arr) addPath(item);
+            }
           }
         }
       }
@@ -430,10 +990,98 @@ export function extractHarnessApprovalTargets(input: {
 
   return {
     commands,
-    ...(commands[0] !== undefined ? { primaryCommand: commands[0] } : {}),
+    ...(primaryCommand !== undefined ? { primaryCommand } : {}),
     targetPaths,
+    ...(normalizedRawInput !== undefined ? { normalizedRawInput } : {}),
     ...(unverifiableReason !== undefined ? { unverifiableReason } : {}),
   };
+}
+
+const HARNESS_WRITE_PAYLOAD_KEYS = [
+  'edits',
+  'file_ops',
+  'notebook_operations',
+  'file_changes',
+  'fileChanges',
+] as const;
+const HARNESS_FS_PERM_KEYS = ['fileSystem', 'filesystem', 'file_system'] as const;
+
+function hasPatchPayload(val: unknown): boolean {
+  if (val === null || val === undefined) return false;
+  if (Array.isArray(val)) return val.length > 0;
+  if (isPlainRecord(val)) return true;
+  if (typeof val === 'string') return val.trim().length > 0;
+  return true;
+}
+
+/**
+ * Detect whether a harness approval `rawInput` carries write-granting or file-mutating payloads
+ * (`permissions.fileSystem.write`, `edits`, `file_ops`, `notebook_operations`, `file_changes`,
+ * `fileChanges`, patch payloads, deeply nested containers beyond depth 4, or malformed `permissions`
+ * containers) so read/exec/network claims can NEVER smuggle filesystem writes past non-owner, Plan,
+ * Ask, Jev, or run-by-itself rails.
+ */
+export function hasHarnessWritePayload(rawInput: unknown): boolean {
+  if (!isPlainRecord(rawInput)) return false;
+  const checkNode = (node: unknown, depth: number): boolean => {
+    if (node === null || node === undefined) return false;
+    if (depth > 4) {
+      return isPlainRecord(node) || Array.isArray(node);
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (checkNode(item, depth + 1)) return true;
+      }
+      return false;
+    }
+    if (!isPlainRecord(node)) return false;
+    if (Object.hasOwn(node, 'permissions') && node['permissions'] !== undefined && node['permissions'] !== null) {
+      const perms = node['permissions'];
+      if (!isPlainRecord(perms)) return true;
+      for (const fsKey of HARNESS_FS_PERM_KEYS) {
+        if (!Object.hasOwn(perms, fsKey) || perms[fsKey] === undefined || perms[fsKey] === null) continue;
+        const fsPerm = perms[fsKey];
+        if (!isPlainRecord(fsPerm)) return true;
+        if (Object.hasOwn(fsPerm, 'write') && fsPerm['write'] !== undefined && fsPerm['write'] !== null) {
+          const writeVal = fsPerm['write'];
+          if (!Array.isArray(writeVal) || writeVal.length > 0) return true;
+        }
+      }
+    }
+    for (const wk of HARNESS_WRITE_PAYLOAD_KEYS) {
+      if (Object.hasOwn(node, wk) && node[wk] !== undefined && node[wk] !== null) {
+        const v = node[wk];
+        if (!Array.isArray(v) || v.length > 0) return true;
+      }
+    }
+    if (Object.hasOwn(node, 'patch') && hasPatchPayload(node['patch'])) return true;
+    if (Object.hasOwn(node, 'patches') && hasPatchPayload(node['patches'])) return true;
+    for (const val of Object.values(node)) {
+      if ((isPlainRecord(val) || Array.isArray(val)) && checkNode(val, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return checkNode(rawInput, 0);
+}
+
+/**
+ * Monotonically compute the effective `RiskClass` for a harness permission request:
+ * - Never downgrades `'admin'`, `'write'`, or `'network'` to `'exec'`
+ * - Always promotes write-bearing payloads (`hasHarnessWritePayload`) to `'write'`
+ * - Promotes `'network'` carrying commands to `'write'`, and `'read'` carrying commands to `'exec'`.
+ */
+export function resolveEffectiveHarnessRiskClass(
+  baseRiskClass: RiskClass,
+  hasCommands: boolean,
+  carriesWritePayload: boolean,
+): RiskClass {
+  if (baseRiskClass === 'admin') return 'admin';
+  if (carriesWritePayload || baseRiskClass === 'write') return 'write';
+  if (baseRiskClass === 'network') return hasCommands ? 'write' : 'network';
+  if (hasCommands && baseRiskClass === 'read') return 'exec';
+  return baseRiskClass;
 }
 
 /**
@@ -448,18 +1096,35 @@ export function evaluateHostedHarnessPolicyDeny(input: {
   if (isModelNeverCapability(input.req.toolName, input.req.rawInput)) {
     return { denied: true, reason: `Blocked by MODEL_NEVER: "${input.req.toolName}" requires direct owner action.` };
   }
-  const unverifiable = input.req.unverifiableReason ?? detectUnverifiableCommand(input.req);
+  const extractedForDeny = input.req.rawInput
+    ? extractHarnessApprovalTargets({
+      toolName: input.req.toolName,
+      riskClass: input.req.riskClass,
+      kind: input.req.kind,
+      acpKind: input.req.acpKind,
+      command: input.req.command,
+      rawInput: input.req.rawInput,
+    })
+    : undefined;
+  const unverifiable = input.req.unverifiableReason ?? extractedForDeny?.unverifiableReason ?? detectUnverifiableCommand(input.req);
   if (unverifiable) {
     return { denied: true, reason: `Blocked unverifiable command: ${unverifiable}` };
   }
-  const allCmds = [
+  const normalizedRawInput = normalizeHarnessRawInputForPolicy(input.req.rawInput);
+  const allCmds = [...new Set([
     ...(input.req.command ? [input.req.command] : []),
-    ...extractCommandCandidatesFromRawInput(input.req.rawInput, input.req.command),
-  ];
-  const effectiveRisk: RiskClass =
-    input.req.riskClass === 'read' && allCmds.length > 0 ? 'exec' : input.req.riskClass;
-  if (input.turnInputParty?.party === 'other' && effectiveRisk !== 'read') {
-    const who = input.turnInputParty.who ? ` (${input.turnInputParty.who})` : '';
+    ...extractCommandCandidatesFromRawInput(normalizedRawInput, input.req.command),
+    ...extractExtraCommandTextCandidates(input.req.rawInput),
+  ])];
+  const carriesWritePayload = hasHarnessWritePayload(input.req.rawInput);
+  const effectiveRisk: RiskClass = resolveEffectiveHarnessRiskClass(
+    input.req.riskClass,
+    allCmds.length > 0,
+    carriesWritePayload,
+  );
+  const effectiveParty = resolveEffectiveTurnInputParty(input.turnInputParty);
+  if (effectiveParty?.party === 'other' && effectiveRisk !== 'read') {
+    const who = effectiveParty.who ? ` (${effectiveParty.who})` : '';
     return { denied: true, reason: `Non-owner turn${who} is strictly read-only; blocked ${input.req.toolName}.` };
   }
   const homeDir = process.env['HOME']?.trim() || homedir();
@@ -492,7 +1157,7 @@ export function evaluateHostedHarnessPolicyDeny(input: {
   }
   for (const cmd of allCmds) {
     for (const checkCwd of candidateCwds) {
-      const neverRun = input.policy.checkNeverRun(cmd, checkCwd, input.req.rawInput);
+      const neverRun = input.policy.checkNeverRun(cmd, checkCwd, normalizedRawInput);
       if (neverRun) return { denied: true, reason: neverRun };
     }
   }
@@ -521,29 +1186,70 @@ export function createHarnessApprovalRouter(options: CreateHarnessApprovalRouter
           reachesProduct: false,
         };
       }
-      const unverifiable = req.unverifiableReason ?? detectUnverifiableCommand(req);
+      const extracted = extractHarnessApprovalTargets({
+        toolName: req.toolName,
+        riskClass: req.riskClass,
+        kind: req.kind,
+        acpKind: req.acpKind,
+        command: req.command,
+        rawInput: req.rawInput,
+      });
+      const unverifiable = req.unverifiableReason ?? extracted.unverifiableReason ?? detectUnverifiableCommand(req);
       const mode = options.getPermissionMode();
 
       // 1. Compute product-reach probe up front (letting `reachesProductPastGate` walk raw commands with POSIX quoting intact)
-      const allCmds = [
+      const normalizedRawInput = normalizeHarnessRawInputForPolicy(req.rawInput);
+      const extraCmds = extractExtraCommandTextCandidates(req.rawInput);
+      const allCmds = [...new Set([
         ...(req.command ? [req.command] : []),
-        ...extractCommandCandidatesFromRawInput(req.rawInput, req.command),
-      ];
-      const reach = reachesProductPastGate({
+        ...extractCommandCandidatesFromRawInput(normalizedRawInput, req.command),
+        ...extraCmds,
+      ])];
+      const effectiveCommand = req.command ?? extraCmds[0];
+      const mergedTargetPaths = [...new Set([
+        ...(req.targetPaths ?? []),
+        ...extracted.targetPaths,
+      ])];
+      const effectiveTargetPaths = mergedTargetPaths.length > 0 ? mergedTargetPaths : undefined;
+      let reach = reachesProductPastGate({
         toolName: req.toolName,
         workspaceRoot: options.workspaceRoot,
-        command: req.command,
-        targetPaths: req.targetPaths,
-        rawInput: req.rawInput,
+        command: effectiveCommand,
+        targetPaths: effectiveTargetPaths,
+        rawInput: normalizedRawInput,
         goodvibesHomes: options.goodvibesHomes,
       });
+      if (!reach.reachesProduct && extraCmds.length > 0) {
+        for (const extraCmd of extraCmds) {
+          if (extraCmd === effectiveCommand) continue;
+          const extraReach = reachesProductPastGate({
+            toolName: req.toolName,
+            workspaceRoot: options.workspaceRoot,
+            command: extraCmd,
+            targetPaths: effectiveTargetPaths,
+            rawInput: normalizedRawInput,
+            goodvibesHomes: options.goodvibesHomes,
+          });
+          if (extraReach.reachesProduct) {
+            reach = extraReach;
+            break;
+          }
+        }
+      }
 
       // 2. Hard unconditional deny layer (before any mode fast-path)
+      const effectiveParty = resolveEffectiveTurnInputParty(options.turnInputParty);
       const hardDeny = evaluateHostedHarnessPolicyDeny({
         policy: options.policy,
         workspaceRoot: options.workspaceRoot,
-        req: { ...req, unverifiableReason: unverifiable },
-        turnInputParty: options.turnInputParty,
+        req: {
+          ...req,
+          command: effectiveCommand,
+          ...(effectiveTargetPaths ? { targetPaths: effectiveTargetPaths } : {}),
+          rawInput: normalizedRawInput,
+          unverifiableReason: unverifiable,
+        },
+        turnInputParty: effectiveParty,
       });
       if (hardDeny.denied) {
         return {
@@ -555,9 +1261,14 @@ export function createHarnessApprovalRouter(options: CreateHarnessApprovalRouter
         };
       }
 
-      // 3. Never downgrade write/admin/network/file-change/permissions to 'read'; promote read+commands to 'exec'
-      const effectiveRisk: RiskClass =
-        allCmds.length > 0 && req.riskClass === 'read' ? 'exec' : req.riskClass;
+      // 3. Never downgrade write/admin/network/file-change/permissions to 'read' or clobber write payloads to 'exec';
+      //    elevate write payloads to 'write' and read+commands to 'exec'.
+      const carriesWritePayload = hasHarnessWritePayload(req.rawInput);
+      const effectiveRisk: RiskClass = resolveEffectiveHarnessRiskClass(
+        req.riskClass,
+        allCmds.length > 0,
+        carriesWritePayload,
+      );
 
       const policyReq: PolicyRequest = {
         sessionId: options.sessionId,
@@ -565,11 +1276,11 @@ export function createHarnessApprovalRouter(options: CreateHarnessApprovalRouter
         toolName: req.toolName,
         riskClass: effectiveRisk,
         summary: req.summary,
-        command: req.command,
-        targetPaths: req.targetPaths,
-        rawInput: req.rawInput,
+        command: effectiveCommand,
+        targetPaths: effectiveTargetPaths,
+        rawInput: normalizedRawInput,
         rawCommandUnverifiable: unverifiable,
-        turnInputParty: options.turnInputParty,
+        turnInputParty: effectiveParty,
         goodvibesHomes: options.goodvibesHomes,
         mode,
         signal: effectiveSignal,

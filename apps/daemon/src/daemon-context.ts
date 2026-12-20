@@ -1,0 +1,481 @@
+import type { AsyncLocalStorage } from 'node:async_hooks';
+import type {
+  AutonomyLevel,
+  DriverId,
+  GoodVibesModule,
+  ModuleManifest,
+  PermissionMode,
+  ProjectRecord,
+  ReasoningEffort,
+} from '@goodvibes/contracts';
+import type {
+  AgentDriver,
+  DriverMcpServerSpec,
+  DriverRegistry,
+  DriverSession,
+  HarnessProviderService,
+} from '@goodvibes/driver-core';
+import type { ContextEditEntry, DecisionRouterTier, NativeAgentDriver } from '@goodvibes/driver-native';
+import type { FleetCoordinator } from '@goodvibes/fleet';
+import type { GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
+import type { JudgmentAdapterKind, JudgmentPort } from '@goodvibes/judgment';
+import type { EventSink, KernelWsHub, ModuleRegistry, SessionEngine } from '@goodvibes/kernel';
+import type { BrowserController } from '@goodvibes/mod-browser';
+import type { ChannelManager } from '@goodvibes/mod-channels';
+import type { CiCheckRun, CiWatchService, CiWatchTarget } from '@goodvibes/mod-ci-watch';
+import type { CloudflareService } from '@goodvibes/mod-cloudflare';
+import type { ClusterService } from '@goodvibes/mod-cluster';
+import type { ContractEngine } from '@goodvibes/mod-contracts';
+import type { HookChainEngine } from '@goodvibes/mod-hooks';
+import type { KnowledgeGraphStore, TurnInjectionHistory } from '@goodvibes/mod-knowledge';
+import type { MemoryModuleHandle } from '@goodvibes/mod-memory';
+import type { ObserveService } from '@goodvibes/mod-observe';
+import type { OwnerProfileStore } from '@goodvibes/mod-owner-profile';
+import type { CardMaterialRedactor, PaymentsRuntimeHandle } from '@goodvibes/mod-payments';
+import type { PeerLinkStore } from '@goodvibes/mod-peer-links';
+import type { PowerManager, PowerManagerOptions } from '@goodvibes/mod-power';
+import type {
+  RelayReachabilityController,
+  RelaySocket,
+  RemoteAccessService,
+} from '@goodvibes/mod-remote-access';
+import type { SkillRegistry, SkillsIndexDeltaTracker } from '@goodvibes/mod-skills';
+import type { TriggerEngine } from '@goodvibes/mod-triggers';
+import type { WatcherRegistry } from '@goodvibes/mod-watchers';
+import type {
+  createJudgmentPolicyEvaluator,
+  ExposureTracker,
+  ManagedPolicy,
+  PolicyGate,
+} from '@goodvibes/policy';
+import type { PreviewRegistry } from '@goodvibes/preview';
+import type { PtyManager } from '@goodvibes/pty';
+import type { EncryptedSecretsStore, MasterKeyStorageMode } from '@goodvibes/secrets';
+import type {
+  AuthorizationServerMetadata,
+  CodeIndexReindexScheduler,
+  CodeIndexStore,
+  EmbeddingProvider,
+  McpHttpClient,
+  McpOAuthClientRegistration,
+  McpStdioPluginClient,
+  McpToolPinStore,
+  ToolRegistry,
+} from '@goodvibes/tools-core';
+import type { DaemonAuthManager, WorkspaceContainmentTools } from './auth-principals.ts';
+import type { DaemonAutoUpdater, DaemonAutoUpdaterOptions } from './auto-updater.ts';
+import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
+import type { PhoneCommandStore } from './phone-command-store.ts';
+import type { DaemonPluginHost } from './plugin-loader.ts';
+import type { PreviewTunnelSession } from './preview-tunnel.ts';
+
+export interface OptInModuleEntry {
+  readonly manifest: ModuleManifest;
+  readonly create: () => GoodVibesModule;
+}
+
+export interface DaemonOptions {
+  readonly port?: number | undefined;
+  readonly host?: string | undefined;
+  readonly dataDir?: string | undefined;
+  readonly dbPath?: string | undefined;
+  readonly token?: string | undefined;
+  readonly webDistDir?: string | undefined;
+  readonly writeDiscoveryFile?: boolean | undefined;
+  /** Enforce single-writer SQLite home lock on `dataDir` (default `true` for file-backed DBs). */
+  readonly enforceSingleWriter?: boolean | undefined;
+  /** Optional binary targets for crash-loop auto-rollback. */
+  readonly rollbackTargets?: readonly RollbackTargetFile[] | undefined;
+  /** Optional auto-updater configuration overrides. */
+  readonly autoUpdate?: Partial<DaemonAutoUpdaterOptions> | undefined;
+  readonly customDrivers?: readonly AgentDriver[] | undefined;
+  readonly optInCatalog?: readonly OptInModuleEntry[] | undefined;
+  /** Optional browser cookie session TTL override in ms (defaults to 12 hours). */
+  readonly browserSessionTtlMs?: number | undefined;
+  /** Optional periodic expired-cookie / WS-ticket sweep interval in ms (defaults to 60s). */
+  readonly browserSessionSweepIntervalMs?: number | undefined;
+  /** Optional clock source in epoch ms for browser session / WS ticket expiry (defaults to `Date.now`). */
+  readonly now?: (() => number) | undefined;
+  /**
+   * Allow loopback `ws://` / `wss://` relay URLs for local in-process testing.
+   * Defaults to `false` in production (strict SSRF public-only relay enforcement).
+   */
+  readonly relayAllowLoopback?: boolean | undefined;
+  /** Optional custom relay WebSocket opener (for deterministic in-memory or loopback tests). */
+  readonly relayOpenSocket?: ((url: string, opts?: { readonly pinnedAddresses?: readonly string[] | undefined }) => Promise<RelaySocket>) | undefined;
+  /** Optional `mod-power` manager options (e.g., deterministic OS seam/clock for sleep-edge tests). */
+  readonly powerManagerOptions?: PowerManagerOptions | undefined;
+  /** Optional explicit ManagedPolicy override for deterministic tests (`null` disables OS policy loading). */
+  readonly managedPolicy?: ManagedPolicy | null | undefined;
+  /** Optional explicit ManagedPolicy file path override for deterministic tests. */
+  readonly managedPolicyPath?: string | undefined;
+  /** Optional vault master-key storage mode override (`auto` | `keychain` | `file`). */
+  readonly keyStorage?: MasterKeyStorageMode | undefined;
+}
+
+export interface RunningDaemon {
+  readonly port: number;
+  readonly host: string;
+  readonly url: string;
+  readonly wsUrl: string;
+  readonly token: string;
+  readonly dataDir: string;
+  readonly secrets: EncryptedSecretsStore;
+  readonly managedPolicy: ManagedPolicy | null;
+  readonly allowThirdPartyPlugins: boolean;
+  readonly sink: EventSink;
+  readonly engine: SessionEngine;
+  readonly registry: ModuleRegistry;
+  readonly drivers: DriverRegistry;
+  readonly tools: ToolRegistry;
+  readonly fleet: FleetCoordinator;
+  readonly pluginHost: DaemonPluginHost;
+  readonly pty: PtyManager;
+  readonly preview: PreviewRegistry;
+  readonly bootRollback: BootRollbackCoordinator;
+  readonly autoUpdater: DaemonAutoUpdater;
+  readonly cardRedactor: CardMaterialRedactor;
+  readonly failedBootModules: ReadonlyMap<string, string>;
+  getRelayReachability(): RelayReachabilityController | null;
+  dispatchHttp(req: Request): Promise<Response>;
+  stop(): Promise<void>;
+}
+
+export interface ActiveSubscriptionFlow {
+  readonly flowId: string;
+  readonly provider: 'openai-codex' | 'github-copilot' | 'claude-code' | 'codex';
+  readonly kind: 'pkce' | 'device-code' | 'harness';
+  status: 'pending' | 'authorized' | 'error' | 'expired' | 'cancelled';
+  message?: string | undefined;
+  authorizationUrl?: string | undefined;
+  verificationUri?: string | undefined;
+  userCode?: string | undefined;
+  redirectUri?: string | undefined;
+  localCallbackListening?: boolean | undefined;
+  readonly expiresAt: number;
+  completedAt?: number | undefined;
+  completing?: boolean | undefined;
+  readonly state?: string | undefined;
+  readonly codeVerifier?: string | undefined;
+  readonly deviceCode?: string | undefined;
+  readonly domain?: string | undefined;
+  readonly harnessFlowId?: string | undefined;
+  callbackServers?: Array<{ stop: (closeActive?: boolean) => void }> | undefined;
+  callbackStopTimer?: ReturnType<typeof setTimeout> | undefined;
+  timeoutTimer?: ReturnType<typeof setTimeout> | undefined;
+}
+
+export interface ActiveMcpToolCallContext {
+  readonly sessionId: string;
+  readonly workspaceRoot: string;
+  readonly toolName: string;
+  readonly args: Record<string, unknown>;
+  readonly signal: AbortSignal;
+}
+
+export interface PendingMcpOAuthFlow {
+  readonly serverId: string;
+  readonly serverUrl: string;
+  readonly redirectUri: string;
+  readonly codeVerifier: string;
+  readonly asMetadata: AuthorizationServerMetadata;
+  readonly registration: McpOAuthClientRegistration;
+  readonly createdAt: number;
+}
+
+export interface PendingPhoneCommandRecord {
+  readonly commandId: string;
+  readonly deviceId: string;
+  readonly command: string;
+  readonly args?: Readonly<Record<string, unknown>> | undefined;
+  readonly createdAt: number;
+  readonly resolve: (result: PhoneCommandResultRecord) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
+export interface PhoneCommandResultRecord {
+  readonly commandId: string;
+  readonly deviceId: string;
+  readonly command: string;
+  readonly ok: boolean;
+  readonly output?: unknown;
+  readonly error?: string | undefined;
+  readonly completedAt: number;
+}
+
+export interface ActiveDriverSessionEntry {
+  session: DriverSession;
+  model?: string | undefined;
+  profileId?: string | undefined;
+  cwd: string;
+  reasoningEffort?: ReasoningEffort | undefined;
+  systemPrompt?: string | undefined;
+  exposed: boolean;
+  permissionMode: PermissionMode;
+  isNonOwner: boolean;
+  mcpGeneration: number;
+}
+
+export interface McpClientEntry {
+  readonly client: McpStdioPluginClient | McpHttpClient;
+  readonly toolNames: string[];
+  readonly hasSecretRefCredentials?: boolean | undefined;
+  readonly requiresContainment?: boolean | undefined;
+  readonly hasExplicitToolsPin?: boolean | undefined;
+}
+
+export interface McpConnectConfig {
+  readonly id: string;
+  readonly transport?: 'stdio' | 'http' | 'sse' | undefined;
+  readonly command?: readonly string[] | undefined;
+  readonly url?: string | undefined;
+  readonly headers?: Record<string, string> | undefined;
+  readonly env?: Record<string, string> | undefined;
+  readonly cwd?: string | undefined;
+  readonly useBubblewrap?: boolean | undefined;
+  readonly boundary?: 'host-allowed' | 'required' | undefined;
+  readonly isolateNetwork?: boolean | undefined;
+  readonly expectedToolsDigest?: string | undefined;
+  readonly hasExplicitToolsPin?: boolean | undefined;
+  readonly persist?: boolean | undefined;
+  readonly isPersistedServer?: boolean | undefined;
+  readonly replace?: boolean | undefined;
+}
+
+export interface DecisionTargetInfo {
+  readonly endpoint: string;
+  readonly model: string;
+  readonly adapter: JudgmentAdapterKind | 'auto';
+}
+
+export interface DecisionDriftSummary {
+  readonly total: number;
+  readonly answered: number;
+  readonly failed: number;
+  readonly ownerApproved: number;
+  readonly ownerDenied: number;
+  readonly ownerOverrides: number;
+  readonly statisticalDrifted: boolean;
+  readonly statisticalFindingsCount: number;
+  readonly driftTightened: boolean;
+}
+
+export interface ManagedPolicySummary {
+  readonly organization: string;
+  readonly supportUrl?: string | undefined;
+  readonly limits?: ManagedPolicy['limits'] | undefined;
+}
+
+export interface DaemonLiveServices {
+  hooksEngine: HookChainEngine | null;
+  contractsEngine: ContractEngine | null;
+  skillsRegistry: SkillRegistry | null;
+  memoryHandle: MemoryModuleHandle | null;
+  knowledgeStore: KnowledgeGraphStore | null;
+  observeService: ObserveService | null;
+  remoteAccessService: RemoteAccessService | null;
+  relayReachabilityController: RelayReachabilityController | null;
+  clusterService: ClusterService | null;
+  cloudflareService: CloudflareService | null;
+  channelManager: ChannelManager | null;
+  peerLinksStore: PeerLinkStore | null;
+  triggersEngine: TriggerEngine | null;
+  ciWatchService: CiWatchService | null;
+  watchersRegistry: WatcherRegistry | null;
+  ownerProfileStore: OwnerProfileStore | null;
+  powerManager: PowerManager | null;
+  activeBrowserHandle: BrowserController | null;
+  activePaymentsHandle: PaymentsRuntimeHandle | null;
+  currentJudgmentPort: JudgmentPort | undefined;
+  currentDecisionTarget: DecisionTargetInfo | undefined;
+  hub: KernelWsHub | null;
+  daemonStopped: boolean;
+  activeTurnCount: number;
+  mcpConfigGeneration: number;
+}
+
+export interface SpawnDelegatedSessionRequest {
+  readonly projectId?: string | undefined;
+  readonly parentSessionId?: string | undefined;
+  readonly title: string;
+  readonly prompt: string;
+  readonly driverId?: string | undefined;
+  readonly model?: string | undefined;
+  readonly worktree?: boolean | undefined;
+  readonly worktreePath?: string | undefined;
+  readonly branchName?: string | undefined;
+}
+
+export interface SpawnDelegatedSessionResult {
+  readonly sessionId: string;
+  readonly turnId?: string | undefined;
+  readonly status: string;
+  readonly summary: string;
+  readonly worktreePath?: string | undefined;
+  readonly branchName?: string | undefined;
+}
+
+export interface NarrowSessionCeilingOverrides {
+  readonly permissionMode?: PermissionMode | undefined;
+  readonly autonomyLevel?: AutonomyLevel | undefined;
+  readonly turnInputParty?: { readonly party: 'owner' | 'other'; readonly who?: string | undefined } | undefined;
+  readonly reasoningEffort?: ReasoningEffort | undefined;
+  readonly systemPrompt?: string | undefined;
+}
+
+export interface DaemonContext {
+  readonly version: string;
+  readonly host: string;
+  readonly requestedPort: number;
+  readonly dataDir: string;
+  readonly dbPath: string;
+  readonly token: string;
+  readonly options: DaemonOptions;
+  readonly clockNow: () => number;
+  readonly managedPolicy: ManagedPolicy | null;
+  readonly allowThirdPartyPlugins: boolean;
+  readonly daemonShutdownAbort: AbortController;
+
+  // Core platform services
+  readonly secrets: EncryptedSecretsStore;
+  readonly sink: EventSink;
+  readonly policy: PolicyGate;
+  readonly engine: SessionEngine;
+  readonly tools: ToolRegistry;
+  readonly registry: ModuleRegistry;
+  readonly drivers: DriverRegistry;
+  readonly nativeDriver: NativeAgentDriver | undefined;
+  readonly harnessProviderService: HarnessProviderService;
+  readonly fleet: FleetCoordinator;
+  readonly pluginHost: DaemonPluginHost;
+  readonly exposure: ExposureTracker;
+  readonly bootRollback: BootRollbackCoordinator;
+  readonly autoUpdater: DaemonAutoUpdater;
+
+  // Live mutable service handles & runtime collections
+  readonly live: DaemonLiveServices;
+  readonly auth: DaemonAuthManager;
+  readonly containment: WorkspaceContainmentTools;
+  readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
+  readonly activeSubscriptionFlows: Map<string, ActiveSubscriptionFlow>;
+  readonly cleanupSubscriptionFlow: (flowId: string, opts?: { readonly graceful?: boolean | undefined }) => void;
+  readonly activeMcpToolCallStorage: AsyncLocalStorage<ActiveMcpToolCallContext>;
+  readonly turnVirtualModelOverridesStorage: AsyncLocalStorage<{
+    readonly fallbackModels?: readonly string[] | undefined;
+    readonly tierModels?: Partial<Record<DecisionRouterTier, string>> | undefined;
+  }>;
+  readonly pendingMcpOAuthFlows: Map<string, PendingMcpOAuthFlow>;
+  readonly mcpClients: Map<string, McpClientEntry>;
+  readonly mcpServerLocks: Map<string, Promise<void>>;
+  readonly mcpPinStore: McpToolPinStore;
+  readonly phoneCommandStore: PhoneCommandStore;
+  readonly pendingPhoneCommands: Map<string, PendingPhoneCommandRecord>;
+  readonly phoneCommandResults: PhoneCommandResultRecord[];
+  readonly failedBootModules: Map<string, string>;
+  readonly activePreviewTunnels: Set<PreviewTunnelSession>;
+  readonly activeRemotePowerIds: Map<string, string>;
+  readonly activeTurnPowerReasons: Map<string, string>;
+  readonly githubWebhookDeduplicator: GitHubWebhookDeduplicator;
+  readonly skillsDeltaTrackers: Map<string, SkillsIndexDeltaTracker>;
+  readonly skillsTurnOneRendered: Set<string>;
+  readonly skillsTurnOneIndex: Map<string, string>;
+  readonly getTurnInjectionHistory: () => TurnInjectionHistory;
+  readonly sessionCwdCache: Map<string, string>;
+  readonly pausedFleetSessions: Set<string>;
+  readonly pendingContextEdits: Map<string, ContextEditEntry[]>;
+  readonly delegatedChildSessions: Set<string>;
+  readonly delegationDepth: Map<string, number>;
+  readonly triggerOriginSessions: Set<string>;
+  readonly activeTriggerSlotSessions: Set<string>;
+  readonly codeIndexStores: Map<string, CodeIndexStore>;
+  readonly codeIndexSchedulers: Map<string, CodeIndexReindexScheduler>;
+  readonly optInMap: Map<string, OptInModuleEntry>;
+  readonly moduleLifecycleLocks: Map<string, Promise<void>>;
+  readonly sessionMutationLocks: Map<string, Promise<void>>;
+
+  // Shared daemon helpers
+  readonly getBoundPort: () => number;
+  readonly hasOsContainment: () => boolean;
+  readonly secretValuesProvider: () => readonly string[];
+  readonly assertDriverAllowedByManagedPolicy: (driverId: DriverId) => void;
+  readonly assertModuleAllowedByManagedPolicy: (moduleId: string) => void;
+  readonly assertSessionTurnDriverAllowed: (session: { readonly driverId: DriverId; readonly model?: string | undefined }) => void;
+  readonly buildManagedPolicySummary: () => ManagedPolicySummary | null;
+  readonly buildJevEvaluator: () => ReturnType<typeof createJudgmentPolicyEvaluator> | undefined;
+  readonly buildJevEvaluatorAsync: () => Promise<ReturnType<typeof createJudgmentPolicyEvaluator> | undefined>;
+  readonly refreshJudgmentAndCalibration: () => Promise<void>;
+  readonly reloadCalibrationIfDiskChanged: () => Promise<boolean>;
+  readonly getProtectedContractWorktreePaths: () => Set<string>;
+  readonly computeDecisionDrift: (limit?: number) => DecisionDriftSummary;
+  readonly resolveEmbeddingProvider: () => EmbeddingProvider;
+  readonly refreshEmbeddingProviders: () => void;
+  readonly refreshEmbeddingProvidersAsync: () => Promise<void>;
+  readonly updatePromptCacheWarming: () => void;
+  readonly updateTierModels: () => void;
+  readonly runPreSessionHooks: (input: {
+    readonly projectId: string;
+    readonly title: string;
+    readonly cwd?: string | undefined;
+    readonly driverId?: string | undefined;
+    readonly model?: string | undefined;
+    readonly source?: string | undefined;
+  }) => Promise<void>;
+  readonly runPreTurnHooksForSteer: (input: {
+    readonly sessionId: string;
+    readonly cwd?: string | undefined;
+    readonly prompt: string;
+  }) => Promise<{
+    readonly allowed: boolean;
+    readonly prompt: string;
+    readonly reason?: string | undefined;
+  }>;
+  readonly syncClusterSetting: (key: string, value: unknown | undefined) => void;
+  readonly syncClusterNeverRunRules: () => void;
+  readonly syncClusterDevices: () => void;
+  readonly syncObservedFleetProcesses: () => Promise<void>;
+  readonly isSurfaceLeader: (surface: string) => boolean;
+  readonly markTriggerOrigin: (sessionId: string, parentSessionId?: string) => void;
+  readonly isTriggerOrigin: (sessionId: string) => boolean;
+  readonly markDelegatedChild: (sessionId: string, depth: number) => void;
+  readonly releaseDelegatedChild: (sessionId: string) => void;
+  readonly deleteSessionProvenance: (sessionId: string) => void;
+  readonly tryAcquireTriggerSlotForSession: (sessionId: string) => boolean;
+  readonly releaseTriggerSlotForSession: (sessionId: string) => void;
+  readonly resolveTargetProject: (
+    explicitProjectId: string | undefined,
+    contextLabel: string,
+    hint?: { readonly cwd?: string | undefined; readonly sessionId?: string | undefined },
+  ) => ProjectRecord;
+  readonly resolveSessionCwd: (sessionId: string) => string | undefined;
+  readonly screenUntrustedContent: (
+    sourceLabel: string,
+    rawContent: string,
+  ) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>;
+  readonly notifySettingChanged: (key: string, newValue: unknown) => void;
+  readonly reconcileRelayReachability: () => Promise<void>;
+  readonly getEnabledModules: () => string[];
+  readonly createContainedOptInModule: (entry: OptInModuleEntry) => GoodVibesModule;
+  readonly handleCiFailure: (target: CiWatchTarget, checks: readonly CiCheckRun[]) => void;
+
+  // MCP & Turn pipeline helpers (wired during startup)
+  handleChannelInbound: (msg: {
+    readonly channelId: string;
+    readonly sender: string;
+    readonly content: string;
+    readonly sessionId?: string | undefined;
+  }) => Promise<void>;
+  connectAndPersistMcpServer: (
+    cfg: McpConnectConfig,
+  ) => Promise<{ readonly id: string; readonly toolNames: string[]; readonly digest: string | undefined }>;
+  evictExternalDriverSessionsForMcpChange: () => Promise<void>;
+  collectDriverMcpSpecs: (driverId?: DriverId) => DriverMcpServerSpec[];
+  markPeerExposed: (sessionId: string) => void;
+  clearPeerExposed: (sessionId: string) => void;
+  isPeerExposed: (sessionId: string) => boolean;
+  narrowSessionCeiling: (
+    sessionId: string,
+    sourceSessionId?: string,
+    extraOverrides?: NarrowSessionCeilingOverrides,
+  ) => void;
+  spawnDelegatedSession: (req: SpawnDelegatedSessionRequest) => Promise<SpawnDelegatedSessionResult>;
+}

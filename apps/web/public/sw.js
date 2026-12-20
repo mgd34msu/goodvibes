@@ -17,8 +17,6 @@ const OWN_CACHE_PREFIXES = ['goodvibes-'];
 const MAX_ASSET_ENTRIES = 300;
 const SHELL_NETWORK_WAIT_MS = 1500;
 
-const SHELL_URLS = ['/', '/index.html', '/manifest.webmanifest', '/icon-192.png'];
-
 const NEVER_CACHE_PREFIXES = [
   '/api',
   '/ws',
@@ -32,9 +30,63 @@ const NEVER_CACHE_PREFIXES = [
   '/config',
 ];
 
+function getScopeBasePath() {
+  try {
+    const rawScope =
+      self.registration && typeof self.registration.scope === 'string' && self.registration.scope
+        ? self.registration.scope
+        : self.location.href;
+    const scopeUrl = new URL(rawScope, self.location.origin);
+    let path = scopeUrl.pathname || '/';
+    if (!path.endsWith('/')) {
+      const lastSlash = path.lastIndexOf('/');
+      path = lastSlash >= 0 ? path.slice(0, lastSlash + 1) : '/';
+    }
+    return path === '/' ? '' : path.replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+function stripScopeBasePath(pathname) {
+  const base = getScopeBasePath();
+  if (!base) return pathname;
+  if (pathname === base) return '/';
+  if (pathname.startsWith(`${base}/`)) return pathname.slice(base.length);
+  return null;
+}
+
+function getShellCacheKey() {
+  const base = getScopeBasePath();
+  return `${base}/index.html`;
+}
+
+function getShellUrls() {
+  const base = getScopeBasePath();
+  return [
+    `${base}/`,
+    `${base}/index.html`,
+    `${base}/manifest.webmanifest`,
+    `${base}/icon-192.png`,
+  ];
+}
+
+function isHtmlShellUrl(path) {
+  const base = getScopeBasePath();
+  return path === `${base}/` || path === `${base}/index.html`;
+}
+
+function matchesNeverCachePrefix(pathname) {
+  return NEVER_CACHE_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
+}
+
 function shouldNeverCache(url, req) {
   if (url.origin !== self.location.origin) return true;
-  if (NEVER_CACHE_PREFIXES.some((p) => url.pathname === p || url.pathname.startsWith(`${p}/`))) {
+  if (matchesNeverCachePrefix(url.pathname)) {
+    return true;
+  }
+  const relPath = stripScopeBasePath(url.pathname);
+  if (relPath !== null && matchesNeverCachePrefix(relPath)) {
     return true;
   }
   if (url.searchParams.has('token') || (req && req.headers && req.headers.has('authorization'))) {
@@ -44,13 +96,15 @@ function shouldNeverCache(url, req) {
 }
 
 function isCacheableAsset(url) {
+  const relPath = stripScopeBasePath(url.pathname);
+  if (relPath === null) return false;
   return (
-    url.pathname.startsWith('/assets/') ||
-    url.pathname.startsWith('/icons/') ||
-    url.pathname === '/manifest.webmanifest' ||
-    url.pathname === '/icon-192.png' ||
-    url.pathname === '/icon-512.png' ||
-    url.pathname === '/favicon.ico'
+    relPath.startsWith('/assets/') ||
+    relPath.startsWith('/icons/') ||
+    relPath === '/manifest.webmanifest' ||
+    relPath === '/icon-192.png' ||
+    relPath === '/icon-512.png' ||
+    relPath === '/favicon.ico'
   );
 }
 
@@ -86,60 +140,132 @@ async function trimAssetCache(cache) {
   }
 }
 
-async function networkFirstShell(event, req) {
-  const cache = await caches.open(SHELL_CACHE);
-  const network = fetch(req)
+function isNavigationRedirect(resp) {
+  return Boolean(resp && (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)));
+}
+
+function isAuthGateResponse(resp) {
+  return Boolean(resp && (resp.status === 401 || resp.status === 403 || resp.status === 407));
+}
+
+function networkFirstShell(req) {
+  const shellKey = getShellCacheKey();
+  const cachePromise = caches.open(SHELL_CACHE);
+
+  let resolveCacheCopy;
+  const cacheCopyPromise = new Promise((resolve) => {
+    resolveCacheCopy = resolve;
+  });
+
+  const networkPromise = fetch(req)
     .then((resp) => {
-      if (resp && resp.ok && isHtmlResponse(resp) && mayBeCached(resp)) {
-        const copy = resp.clone();
-        event.waitUntil(cache.put('/index.html', copy).catch(() => undefined));
+      if (resp && resp.ok && !isNavigationRedirect(resp) && isHtmlResponse(resp) && mayBeCached(resp)) {
+        resolveCacheCopy(resp.clone());
+      } else {
+        resolveCacheCopy(undefined);
       }
       return resp;
     })
+    .catch(() => {
+      resolveCacheCopy(undefined);
+      return undefined;
+    });
+
+  const background = Promise.all([cachePromise, cacheCopyPromise])
+    .then(([cache, copy]) => {
+      if (copy) {
+        return cache.put(shellKey, copy).catch(() => undefined);
+      }
+      return undefined;
+    })
     .catch(() => undefined);
 
-  let timer;
-  const waited = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(undefined), SHELL_NETWORK_WAIT_MS);
-  });
-  const first = await Promise.race([network, waited]);
-  clearTimeout(timer);
-  if (first && first.ok) return first;
+  const response = (async () => {
+    let timer;
+    const waited = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(undefined), SHELL_NETWORK_WAIT_MS);
+    });
+    const first = await Promise.race([networkPromise, waited]);
+    clearTimeout(timer);
+    // Pass through 2xx responses, navigation redirects (SSO/OIDC 3xx), and auth-gate challenges
+    // (401/403/407) directly to the browser without falling back to a stale cached shell.
+    if (first && (first.ok || isNavigationRedirect(first) || isAuthGateResponse(first))) return first;
 
-  const cached = await cache.match('/index.html', { ignoreSearch: true });
-  if (cached) return cached;
+    const cache = await cachePromise;
+    const cached = await cache.match(shellKey, { ignoreSearch: true });
+    if (cached) return cached;
 
-  const fresh = first !== undefined ? first : await network;
-  return fresh || offlineDocument();
+    const fresh = first !== undefined ? first : await networkPromise;
+    return fresh || offlineDocument();
+  })();
+
+  return { response, background };
 }
 
-async function cacheFirstAsset(event, req) {
-  const cache = await caches.open(ASSET_CACHE);
-  const cached = await cache.match(req);
-  if (cached) {
-    // Refresh in place without deleting first (prevents concurrent miss window / quota eviction loss)
-    const lruCopy = cached.clone();
-    event.waitUntil(cache.put(req, lruCopy).catch(() => undefined));
-    return cached;
-  }
-  const resp = await fetch(req);
-  if (mayBeCached(resp)) {
-    const putCopy = resp.clone();
-    event.waitUntil(
-      cache
-        .put(req, putCopy)
-        .then(() => trimAssetCache(cache))
-        .catch(() => undefined),
-    );
-  }
-  return resp;
+function cacheFirstAsset(req) {
+  let resolveBackground;
+  const background = new Promise((resolve) => {
+    resolveBackground = resolve;
+  });
+
+  const response = (async () => {
+    try {
+      const cache = await caches.open(ASSET_CACHE);
+      const cached = await cache.match(req);
+      if (cached) {
+        // Refresh in place without deleting first (prevents concurrent miss window / quota eviction loss)
+        const lruCopy = cached.clone();
+        resolveBackground(cache.put(req, lruCopy).catch(() => undefined));
+        return cached;
+      }
+      const resp = await fetch(req);
+      if (mayBeCached(resp)) {
+        const putCopy = resp.clone();
+        resolveBackground(
+          cache
+            .put(req, putCopy)
+            .then(() => trimAssetCache(cache))
+            .catch(() => undefined),
+        );
+      } else {
+        resolveBackground(undefined);
+      }
+      return resp;
+    } catch (err) {
+      resolveBackground(undefined);
+      throw err;
+    }
+  })();
+
+  return { response, background };
+}
+
+async function precacheShellSafely() {
+  const cache = await caches.open(SHELL_CACHE);
+  const urls = getShellUrls();
+  await Promise.all(
+    urls.map(async (shellPath) => {
+      try {
+        const absUrl = new URL(shellPath, self.location.origin).toString();
+        const req = new Request(absUrl, { redirect: 'manual' });
+        const resp = await fetch(req);
+        if (!resp || isNavigationRedirect(resp) || !mayBeCached(resp)) {
+          return;
+        }
+        if (isHtmlShellUrl(shellPath) && !isHtmlResponse(resp)) {
+          return;
+        }
+        await cache.put(shellPath, resp);
+      } catch {
+        // Individual shell resource precache failure never blocks install
+      }
+    }),
+  );
 }
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches
-      .open(SHELL_CACHE)
-      .then((c) => c.addAll(SHELL_URLS))
+    precacheShellSafely()
       .catch((err) => {
         console.warn('Service worker precache incomplete:', err);
       })
@@ -175,16 +301,62 @@ self.addEventListener('fetch', (event) => {
   if (shouldNeverCache(url, req)) return;
 
   if (req.mode === 'navigate') {
-    event.respondWith(networkFirstShell(event, req));
+    const { response, background } = networkFirstShell(req);
+    event.respondWith(response);
+    event.waitUntil(background);
     return;
   }
 
   // Strict immutable-asset allowlist: everything else (including /src/*, /@vite/*,
   // /@fs/*, and unrecognized daemon endpoints) falls through untouched to the network.
   if (isCacheableAsset(url)) {
-    event.respondWith(cacheFirstAsset(event, req));
+    const { response, background } = cacheFirstAsset(req);
+    event.respondWith(response);
+    event.waitUntil(background);
   }
 });
+
+const ALLOWED_HASH_ROUTE_RE =
+  /^#\/(?:chat|work|library|personal|places|phone|settings|session\/[a-zA-Z0-9._-]+)(?:\?[a-zA-Z0-9_=&%.-]+)?$/;
+
+function getExpectedScopePrefix() {
+  try {
+    const rawScope =
+      self.registration && typeof self.registration.scope === 'string' && self.registration.scope
+        ? self.registration.scope
+        : new URL(`${getScopeBasePath()}/`, self.location.origin).toString();
+    const scopeUrl = new URL(rawScope, self.location.origin);
+    const path = scopeUrl.pathname.endsWith('/') ? scopeUrl.pathname : `${scopeUrl.pathname}/`;
+    return `${scopeUrl.origin}${path}`;
+  } catch {
+    return `${self.location.origin}/`;
+  }
+}
+
+function isClientInScope(client) {
+  if (!client || typeof client.url !== 'string' || !client.url) return false;
+  const scopePrefix = getExpectedScopePrefix();
+  const scopeNoSlash = scopePrefix.endsWith('/') ? scopePrefix.slice(0, -1) : scopePrefix;
+  return (
+    client.url.startsWith(scopePrefix) ||
+    client.url === scopeNoSlash ||
+    client.url.startsWith(`${scopeNoSlash}?`) ||
+    client.url.startsWith(`${scopeNoSlash}#`)
+  );
+}
+
+async function getScopedWindowClients() {
+  if (!self.clients || typeof self.clients.matchAll !== 'function') return [];
+  const all = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  return all.filter(isClientInScope);
+}
+
+function sanitizeSafeHashRoute(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!ALLOWED_HASH_ROUTE_RE.test(trimmed)) return null;
+  return trimmed;
+}
 
 function linkForNotification(data, action) {
   const safeData = data && typeof data === 'object' ? data : {};
@@ -221,18 +393,31 @@ function linkForNotification(data, action) {
   }
 
   if (typeof safeData.route === 'string') {
-    const rawRoute = safeData.route.trim();
-    if (/^#\/[a-zA-Z0-9/_-]+(?:\?[a-zA-Z0-9_=&%.-]+)?$/.test(rawRoute)) {
-      return rawRoute;
-    }
+    const safeRoute = sanitizeSafeHashRoute(safeData.route);
+    if (safeRoute) return safeRoute;
   }
 
+  // Strictly confine `data.url` to this Service Worker's own registration scope
+  // with NO query parameters (blocking `/?ws=` / `/?token=` injection) and only
+  // allowlisted `#/...` hash destinations (blocking `#pair=` and sibling apps).
   if (
     typeof safeData.url === 'string' &&
     safeData.url.startsWith('/') &&
     !/^[\\/]{2}|[\\\x00-\x20\x7f]/.test(safeData.url)
   ) {
-    return safeData.url;
+    try {
+      const parsed = new URL(safeData.url, self.location.origin);
+      if (parsed.origin === self.location.origin && !parsed.search) {
+        const relPath = stripScopeBasePath(parsed.pathname);
+        if (relPath === '/' || relPath === '/index.html') {
+          if (!parsed.hash) return '#/chat';
+          const safeHash = sanitizeSafeHashRoute(parsed.hash);
+          if (safeHash) return safeHash;
+        }
+      }
+    } catch {
+      // Fall back to safe default route below
+    }
   }
 
   return '#/chat';
@@ -275,11 +460,26 @@ self.addEventListener('push', (event) => {
             : undefined;
   const escalated = data.escalated === true && tag !== undefined;
 
+  const basePath = getScopeBasePath();
+  const iconUrl = `${basePath}/icon-192.png`;
+  const pushHostScope =
+    typeof data.hostScope === 'string' && data.hostScope.trim()
+      ? data.hostScope.trim()
+      : typeof data.daemonOrigin === 'string' && data.daemonOrigin.trim()
+        ? data.daemonOrigin.trim()
+        : typeof payload.hostScope === 'string' && payload.hostScope.trim()
+          ? payload.hostScope.trim()
+          : undefined;
+  const scopedData = {
+    ...data,
+    ...(pushHostScope ? { hostScope: pushHostScope } : {}),
+  };
+
   const options = {
     body,
-    data,
-    icon: '/icon-192.png',
-    badge: '/icon-192.png',
+    data: scopedData,
+    icon: iconUrl,
+    badge: iconUrl,
     ...(tag !== undefined ? { tag } : {}),
     ...(escalated ? { renotify: true, requireInteraction: true } : {}),
     ...(isApproval
@@ -292,7 +492,47 @@ self.addEventListener('push', (event) => {
       : {}),
   };
 
-  event.waitUntil(self.registration.showNotification(title, options));
+  const isPhoneCommand =
+    data.kind === 'phone.command' ||
+    data.event === 'phone.command' ||
+    data.type === 'phone.command' ||
+    data.kind === 'node.dispatch' ||
+    data.event === 'node.dispatch' ||
+    payload.kind === 'phone.command' ||
+    payload.type === 'phone.command' ||
+    typeof data.commandId === 'string';
+
+  const broadcastPhoneCommand = async () => {
+    if (!isPhoneCommand) return;
+    try {
+      const windowClients = await getScopedWindowClients();
+      // Strictly send a wakeup-only signal (NEVER forward untrusted push command
+      // payload fields like `commandId`, `command`, `args`, or `deviceId`). The
+      // WebUI pulls daemon-authorized commands exclusively via `phone.pendingCommands`.
+      const msg = {
+        type: 'goodvibes:phone-command',
+        kind: 'phone.command',
+        event: 'phone.command',
+        originatingPush: true,
+        swScope: `${basePath}/`,
+        ...(pushHostScope ? { hostScope: pushHostScope } : {}),
+      };
+      for (const client of windowClients) {
+        if (typeof client.postMessage === 'function') {
+          client.postMessage(msg);
+        }
+      }
+    } catch {
+      // Best-effort client wakeup; notification still shows below
+    }
+  };
+
+  event.waitUntil(
+    Promise.all([
+      self.registration.showNotification(title, options),
+      broadcastPhoneCommand(),
+    ]),
+  );
 });
 
 async function handlePushSubscriptionChange(event) {
@@ -309,14 +549,18 @@ async function handlePushSubscriptionChange(event) {
     }
   }
   const serialized = sub && typeof sub.toJSON === 'function' ? sub.toJSON() : null;
-  const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  const basePath = getScopeBasePath();
+  const clients = await getScopedWindowClients();
   for (const client of clients) {
-    client.postMessage({
-      type: 'goodvibes-push-subscription-changed',
-      subscription: serialized,
-      endpoint: serialized ? serialized.endpoint : undefined,
-      keys: serialized ? serialized.keys : undefined,
-    });
+    if (typeof client.postMessage === 'function') {
+      client.postMessage({
+        type: 'goodvibes-push-subscription-changed',
+        subscription: serialized,
+        endpoint: serialized ? serialized.endpoint : undefined,
+        keys: serialized ? serialized.keys : undefined,
+        swScope: `${basePath}/`,
+      });
+    }
   }
 }
 
@@ -329,10 +573,26 @@ self.addEventListener('notificationclick', (event) => {
   const data = (event.notification && event.notification.data) || {};
   const action = typeof event.action === 'string' ? event.action : '';
   const target = linkForNotification(data, action);
-  const openTarget = target.startsWith('/') ? target : `/${target}`;
+  const basePath = getScopeBasePath();
+  const hostScope =
+    typeof data.hostScope === 'string' && data.hostScope.trim()
+      ? data.hostScope.trim()
+      : typeof data.daemonOrigin === 'string' && data.daemonOrigin.trim()
+        ? data.daemonOrigin.trim()
+        : undefined;
+  let coldTarget = target;
+  if (action === 'deny' || (data && data.kind === 'approval')) {
+    const sep = coldTarget.includes('?') ? '&' : '?';
+    const extras = ['originatingPush=1'];
+    if (hostScope) {
+      extras.push('hostScope=' + encodeURIComponent(hostScope));
+    }
+    coldTarget = `${coldTarget}${sep}${extras.join('&')}`;
+  }
+  const openTarget = `${basePath}/${coldTarget}`;
 
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clients) => {
+    getScopedWindowClients().then(async (clients) => {
       for (const client of clients) {
         if ('focus' in client) {
           client.postMessage({
@@ -340,6 +600,9 @@ self.addEventListener('notificationclick', (event) => {
             route: target,
             action,
             data,
+            originatingPush: true,
+            swScope: `${basePath}/`,
+            ...(hostScope ? { hostScope } : {}),
           });
           await Promise.resolve(client.focus()).catch(() => undefined);
           return undefined;

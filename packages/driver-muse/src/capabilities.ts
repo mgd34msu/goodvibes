@@ -1,7 +1,9 @@
 import {
   buildMuseHarnessEnv,
   drainStream,
+  inferProviderFamily,
   NdjsonLineBuffer,
+  redactLocalText,
   resolveHarnessBinary,
   resolveHarnessSandboxBinds,
   resolveSafeProbeCwd,
@@ -27,6 +29,13 @@ export const MUSE_LATEST_DATE_MS = 8.64e15;
 const MUSE_VERSION_RE = /\b(\d+\.\d+\.\d+(?:-R\d+(?:\.\d+)?)?)\b/;
 const MUSE_EFFORT_LEVELS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 const MUSE_QUOTA_FAILURE_RE = /\b(?:429|usage\s+limit|rate\s+limit|quota\s+exceeded|too\s+many\s+requests)\b/i;
+const MAX_MUSE_PROBE_ERROR_CHARS = 512;
+
+function sanitizeDriverErrorText(raw: unknown): string {
+  const str = raw instanceof Error ? raw.message : String(raw ?? '');
+  const redacted = redactLocalText(str).trim();
+  return redacted.length <= MAX_MUSE_PROBE_ERROR_CHARS ? redacted : `${redacted.slice(0, MAX_MUSE_PROBE_ERROR_CHARS - 3)}...`;
+}
 
 export type MuseCommandRunner = (
   argv: readonly string[],
@@ -51,10 +60,11 @@ export interface MuseStatusCheck {
   readonly detail?: string | undefined;
 }
 
-/** Run `muse --version` (8s timeout, 16 KiB capture, sanitized env) distinguishing incomplete binary installs. */
+/** Run `muse --version` (8s timeout, 16 KiB capture, sanitized env, OS-contained) distinguishing incomplete binary installs. */
 export async function checkMuseStatus(options?: {
   readonly binaryPath?: string | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly runImpl?: MuseCommandRunner | undefined;
 }): Promise<MuseStatusCheck> {
   const found = options?.binaryPath ?? resolveHarnessBinary('muse', { env: options?.env });
@@ -62,6 +72,10 @@ export async function checkMuseStatus(options?: {
     return { installed: false, incompleteInstall: false };
   }
   const env = buildMuseHarnessEnv(options?.env ?? process.env);
+  const requireOsContainment =
+    typeof options?.requireOsContainment === 'function'
+      ? options.requireOsContainment()
+      : options?.requireOsContainment === true;
   const runner: MuseCommandRunner = options?.runImpl ?? (async (argv, opts) =>
     runContained(argv, {
       cwd: opts.cwd,
@@ -69,6 +83,9 @@ export async function checkMuseStatus(options?: {
       replaceEnv: true,
       timeoutMs: opts.timeoutMs,
       maxOutputBytes: opts.maxOutputBytes,
+      useBubblewrap: true,
+      boundary: requireOsContainment ? 'required' : 'host-allowed',
+      isolateNetwork: true,
     })
   );
   try {
@@ -80,7 +97,12 @@ export async function checkMuseStatus(options?: {
     });
     const combined = `${res.stdout}\n${res.stderr}`.trim();
     if (/installed binary is missing/i.test(combined)) {
-      return { installed: false, incompleteInstall: true, binaryPath: found, detail: combined };
+      return {
+        installed: false,
+        incompleteInstall: true,
+        binaryPath: found,
+        detail: sanitizeDriverErrorText(combined),
+      };
     }
     const version = parseMuseVersion(combined);
     return {
@@ -88,14 +110,16 @@ export async function checkMuseStatus(options?: {
       incompleteInstall: false,
       binaryPath: found,
       ...(version ? { version } : {}),
-      ...(res.exitCode !== 0 ? { detail: combined || `muse --version exited ${res.exitCode}` } : {}),
+      ...(res.exitCode !== 0
+        ? { detail: sanitizeDriverErrorText(combined) || `muse --version exited ${res.exitCode}` }
+        : {}),
     };
   } catch (err) {
     return {
       installed: false,
       incompleteInstall: false,
       binaryPath: found,
-      detail: err instanceof Error ? err.message : String(err),
+      detail: sanitizeDriverErrorText(err),
     };
   }
 }
@@ -115,7 +139,9 @@ export async function probeMuseModels(options?: {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly timeoutMs?: number | undefined;
   readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
+  readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly spawnImpl?: MuseProbeSpawnFn | undefined;
+  readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
 }): Promise<DriverModelInfo[]> {
   const bin = options?.binaryPath ?? resolveHarnessBinary('muse', { env: options?.env });
   if (!bin && !options?.spawnImpl) return [];
@@ -124,15 +150,23 @@ export async function probeMuseModels(options?: {
   const timeoutMs = Math.max(500, options?.timeoutMs ?? 12_000);
   const args = ['serve', '--disable-shell', '--disable-write', '--no-session-log'];
   const binds = resolveHarnessSandboxBinds('muse', { env });
+  const requireOsContainment =
+    typeof options?.requireOsContainment === 'function'
+      ? options.requireOsContainment()
+      : options?.requireOsContainment === true;
+  const requestedSandboxPolicy = options?.sandboxPolicy ?? 'contain';
+  const effectiveSandboxPolicy: SpawnSandboxPolicy =
+    requireOsContainment && requestedSandboxPolicy === 'host' ? 'contain' : requestedSandboxPolicy;
+  const spawnContained = options?.spawnContainedImpl ?? spawnContainedProcess;
   let proc: Pick<ContainedProcessHandle, 'stdin' | 'stdout' | 'stderr' | 'exited' | 'kill'>;
   try {
     proc = options?.spawnImpl
       ? options.spawnImpl([bin ?? 'muse', ...args], { cwd, env })
-      : spawnContainedProcess([bin!, ...args], {
+      : spawnContained([bin!, ...args], {
           cwd,
           env,
-          sandboxPolicy: options?.sandboxPolicy ?? 'contain',
-          boundary: 'host-allowed',
+          sandboxPolicy: effectiveSandboxPolicy,
+          boundary: requireOsContainment ? 'required' : 'host-allowed',
           isolateNetwork: false,
           extraRoBinds: binds.extraRoBinds,
           extraRwBinds: binds.extraRwBinds,
@@ -140,7 +174,8 @@ export async function probeMuseModels(options?: {
   } catch {
     return [];
   }
-  void drainStream(proc.stderr);
+  const probeAbort = new AbortController();
+  void drainStream(proc.stderr, undefined, probeAbort.signal);
 
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   let nextId = 1;
@@ -170,6 +205,13 @@ export async function probeMuseModels(options?: {
   };
 
   const readerState: { current: ReadableStreamDefaultReader<Uint8Array> | null } = { current: null };
+  let readerCancelPromise: Promise<void> | null = null;
+  const cancelProbeReaderOnce = (): Promise<void> => {
+    if (readerState.current && !readerCancelPromise) {
+      readerCancelPromise = readerState.current.cancel().catch(() => {});
+    }
+    return readerCancelPromise ?? Promise.resolve();
+  };
   const readOut = async (): Promise<void> => {
     if (!proc.stdout) {
       disconnected = true;
@@ -191,7 +233,7 @@ export async function probeMuseModels(options?: {
           pending.delete(id);
           clearTimeout(p.timer);
           const err = asRecord(msg['error']);
-          if (err) p.reject(new Error(String(err['message'] ?? 'Muse probe error')));
+          if (err) p.reject(new Error(sanitizeDriverErrorText(err['message'] ?? 'Muse probe error')));
           else p.resolve(msg['result']);
         }
       }
@@ -216,6 +258,7 @@ export async function probeMuseModels(options?: {
       // stream closed or errored during probe
     } finally {
       disconnected = true;
+      await (readerCancelPromise ?? reader.cancel().catch(() => {}));
       if (readerState.current === reader) readerState.current = null;
       reader.releaseLock();
       for (const p of pending.values()) {
@@ -226,9 +269,10 @@ export async function probeMuseModels(options?: {
     }
   };
 
+  let readOutPromise: Promise<void> = Promise.resolve();
   try {
     if (!proc.stdout || !proc.stdin) return [];
-    void readOut();
+    readOutPromise = readOut();
     await request('initialize', {
       clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: '4.0.0-alpha.1' },
       capabilities: { requestedCapabilities: [] },
@@ -253,7 +297,43 @@ export async function probeMuseModels(options?: {
           ? r['id'].trim()
           : '';
       if (!rawId) continue;
-      const id = rawId.includes('/') ? rawId : `meta/${rawId}`;
+      let id: string;
+      if (rawId.includes('/')) {
+        const slashIdx = rawId.indexOf('/');
+        const prefix = rawId.slice(0, slashIdx).trim().toLowerCase();
+        const rest = rawId.slice(slashIdx + 1).trim();
+        if (prefix !== 'meta' || !rest || rest.includes('/')) continue;
+        if (rest.includes(':')) {
+          const colonIdx = rest.indexOf(':');
+          const colonPrefix = rest.slice(0, colonIdx).trim().toLowerCase();
+          const colonRest = rest.slice(colonIdx + 1).trim();
+          if (colonPrefix === 'meta' && colonRest && !colonRest.includes(':')) {
+            id = `meta/${colonRest}`;
+          } else {
+            if (inferProviderFamily(rest) !== 'meta') continue;
+            id = `meta/${rest}`;
+          }
+        } else {
+          id = `meta/${rest}`;
+        }
+      } else if (/^[a-z0-9][a-z0-9._-]{1,31}:/i.test(rawId)) {
+        const colonIdx = rawId.indexOf(':');
+        const prefix = rawId.slice(0, colonIdx).trim().toLowerCase();
+        const rest = rawId.slice(colonIdx + 1).trim();
+        if (prefix === 'meta' && rest) {
+          id = `meta/${rest}`;
+        } else {
+          // Reject foreign colon-prefixed providers (e.g. `openai:gpt-5`, `OpenAI:gpt-5`, `anthropic:claude-4`)
+          if (inferProviderFamily(rawId) !== 'meta') continue;
+          id = `meta/${rawId}`;
+        }
+      } else if (rawId.includes(':')) {
+        if (inferProviderFamily(rawId) !== 'meta') continue;
+        id = `meta/${rawId}`;
+      } else {
+        id = `meta/${rawId}`;
+      }
+      if (inferProviderFamily(id) !== 'meta') continue;
       const displayName = typeof r['displayLabel'] === 'string' && r['displayLabel'].trim()
         ? r['displayLabel']
         : typeof r['name'] === 'string' && r['name'].trim()
@@ -281,7 +361,9 @@ export async function probeMuseModels(options?: {
     return [];
   } finally {
     closed = true;
-    void readerState.current?.cancel().catch(() => {});
+    probeAbort.abort();
+    await cancelProbeReaderOnce();
+    await readOutPromise.catch(() => {});
     await stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 2_000 });
   }
 }

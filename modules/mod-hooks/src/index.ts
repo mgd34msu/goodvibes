@@ -200,51 +200,94 @@ export function matchesHookPattern(
     return Boolean(meta?.effectClass && matchGlob(want, meta.effectClass.toLowerCase()));
   }
   if (p.includes(':') && meta?.eventPath) {
-    return matchGlob(p.toLowerCase(), meta.eventPath.toLowerCase());
+    if (matchGlob(p.toLowerCase(), meta.eventPath.toLowerCase())) {
+      return true;
+    }
   }
   return matchGlob(p, target);
 }
 
-function parseRichHookJson(raw: string): {
+type RichHookPayloadValue = {
   readonly decision?: 'allow' | 'deny' | 'ask' | undefined;
   readonly allow?: boolean | undefined;
   readonly reason?: string | undefined;
   readonly updatedInput?: Record<string, unknown> | undefined;
   readonly additionalContext?: string | undefined;
-} | null {
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith('{')) return null;
-  try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    const dec = parsed['decision'];
-    const decision = dec === 'allow' || dec === 'deny' || dec === 'ask' ? dec : undefined;
-    const allow = typeof parsed['allow'] === 'boolean' ? parsed['allow'] : undefined;
-    const reason = typeof parsed['reason'] === 'string' ? parsed['reason'] : undefined;
-    const updatedInput = parsed['updatedInput'] && typeof parsed['updatedInput'] === 'object' && !Array.isArray(parsed['updatedInput'])
-      ? (parsed['updatedInput'] as Record<string, unknown>)
-      : undefined;
-    const additionalContext = typeof parsed['additionalContext'] === 'string' ? parsed['additionalContext'] : undefined;
-    return {
+};
+
+type RichHookJsonParseResult =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'ok'; readonly value: RichHookPayloadValue }
+  | { readonly kind: 'malformed'; readonly reason: string };
+
+function validateRichHookPayload(
+  parsedUnknown: unknown,
+  sourceLabel: string,
+): Exclude<RichHookJsonParseResult, { readonly kind: 'none' }> {
+  if (parsedUnknown === null || typeof parsedUnknown !== 'object' || Array.isArray(parsedUnknown)) {
+    return { kind: 'malformed', reason: `${sourceLabel} returned non-object JSON payload (fail-closed)` };
+  }
+  const parsed = parsedUnknown as Record<string, unknown>;
+  const dec = parsed['decision'];
+  if (dec !== undefined && dec !== 'allow' && dec !== 'deny' && dec !== 'ask') {
+    return { kind: 'malformed', reason: `${sourceLabel} returned invalid JSON decision value (fail-closed)` };
+  }
+  const allowRaw = parsed['allow'];
+  if (allowRaw !== undefined && typeof allowRaw !== 'boolean') {
+    return { kind: 'malformed', reason: `${sourceLabel} returned non-boolean JSON allow value (fail-closed)` };
+  }
+  const decision = dec === 'allow' || dec === 'deny' || dec === 'ask' ? dec : undefined;
+  const allow = typeof allowRaw === 'boolean' ? allowRaw : undefined;
+  const reason = typeof parsed['reason'] === 'string' ? parsed['reason'] : undefined;
+  const updatedInput = parsed['updatedInput'] && typeof parsed['updatedInput'] === 'object' && !Array.isArray(parsed['updatedInput'])
+    ? (parsed['updatedInput'] as Record<string, unknown>)
+    : undefined;
+  const additionalContext = typeof parsed['additionalContext'] === 'string' ? parsed['additionalContext'] : undefined;
+  return {
+    kind: 'ok',
+    value: {
       ...(decision ? { decision } : {}),
       ...(allow !== undefined ? { allow } : {}),
       ...(reason ? { reason } : {}),
       ...(updatedInput ? { updatedInput } : {}),
       ...(additionalContext ? { additionalContext } : {}),
-    };
+    },
+  };
+}
+
+function parseRichHookJson(raw: string): RichHookJsonParseResult {
+  const trimmed = raw.replace(/^\uFEFF/, '').trim();
+  if (!trimmed.startsWith('{')) return { kind: 'none' };
+  let parsedUnknown: unknown;
+  try {
+    parsedUnknown = JSON.parse(trimmed);
   } catch {
-    return null;
+    return { kind: 'malformed', reason: 'Hook command returned malformed JSON payload (fail-closed)' };
   }
+  return validateRichHookPayload(parsedUnknown, 'Hook command');
+}
+
+function extractMediaType(contentTypeHeader: string | null): string {
+  return (contentTypeHeader ?? '').split(';', 1)[0]?.trim().toLowerCase() ?? '';
+}
+
+function isJsonHookMediaType(mediaType: string): boolean {
+  if (mediaType === '' || mediaType === 'application/json' || mediaType === 'text/json') {
+    return true;
+  }
+  return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+\+json$/.test(mediaType);
 }
 
 async function readHookStreamBounded(
   stream: ReadableStream<Uint8Array> | undefined,
   maxBytes: number,
   killSignal: AbortSignal,
-): Promise<string> {
-  if (!stream) return '';
+): Promise<{ readonly text: string; readonly truncated: boolean }> {
+  if (!stream) return { text: '', truncated: false };
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let truncated = false;
   const onKill = (): void => {
     void reader.cancel().catch(() => {});
   };
@@ -253,11 +296,12 @@ async function readHookStreamBounded(
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      if (!value) continue;
+      if (!value || value.byteLength === 0) continue;
       if (total + value.byteLength <= maxBytes) {
         chunks.push(value);
         total += value.byteLength;
       } else {
+        truncated = true;
         const rem = maxBytes - total;
         if (rem > 0) {
           chunks.push(value.subarray(0, rem));
@@ -277,8 +321,29 @@ async function readHookStreamBounded(
     combined.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(combined);
+  return { text: new TextDecoder().decode(combined), truncated };
 }
+
+export interface HookCommandRunResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+  readonly stdoutTruncated?: boolean | undefined;
+  readonly stderrTruncated?: boolean | undefined;
+}
+
+export type HookCommandRunnerFn = (
+  command: string,
+  stdinPayload: string,
+  options: {
+    readonly cwd: string;
+    readonly env: Record<string, string | undefined>;
+    readonly timeoutMs: number;
+    readonly maxOutputBytes: number;
+    readonly boundary?: 'host-allowed' | 'required' | undefined;
+  },
+) => Promise<HookCommandRunResult>;
 
 async function runHookCommandWithStdin(
   command: string,
@@ -288,8 +353,9 @@ async function runHookCommandWithStdin(
     readonly env: Record<string, string | undefined>;
     readonly timeoutMs: number;
     readonly maxOutputBytes: number;
+    readonly boundary?: 'host-allowed' | 'required' | undefined;
   },
-): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly timedOut: boolean }> {
+): Promise<HookCommandRunResult> {
   const sanitizedEnv = buildSanitizedEnv(process.env, options.env);
   const proc = spawnContainedProcess(['sh', '-c', command], {
     cwd: options.cwd,
@@ -298,6 +364,7 @@ async function runHookCommandWithStdin(
     stdout: 'pipe',
     stderr: 'pipe',
     sandboxPolicy: 'contain',
+    boundary: options.boundary ?? 'host-allowed',
   });
   try {
     proc.stdin?.write(stdinPayload);
@@ -318,12 +385,19 @@ async function runHookCommandWithStdin(
   (timer as unknown as { unref?: () => void }).unref?.();
 
   try {
-    const [stdout, stderr, exitCode] = await Promise.all([
+    const [stdoutRes, stderrRes, exitCode] = await Promise.all([
       readHookStreamBounded(proc.stdout, options.maxOutputBytes, readerKill.signal),
       readHookStreamBounded(proc.stderr, options.maxOutputBytes, readerKill.signal),
       proc.exited,
     ]);
-    return { exitCode, stdout, stderr, timedOut };
+    return {
+      exitCode,
+      stdout: stdoutRes.text,
+      stderr: stderrRes.text,
+      timedOut,
+      stdoutTruncated: stdoutRes.truncated,
+      stderrTruncated: stderrRes.truncated,
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -342,6 +416,7 @@ export class HookChainEngine {
   private readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   private readonly secretStore?: HookSecretStore | undefined;
+  private readonly requireOsContainment?: (() => boolean) | undefined;
   private readonly memoryTraces: HookTraceRecord[] = [];
 
   constructor(
@@ -351,6 +426,7 @@ export class HookChainEngine {
       readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
       readonly getExtraSecrets?: (() => readonly string[]) | undefined;
       readonly secretStore?: HookSecretStore | undefined;
+      readonly requireOsContainment?: (() => boolean) | undefined;
     },
   ) {
     this.db = db;
@@ -358,6 +434,7 @@ export class HookChainEngine {
     this.judgmentPort = options?.judgmentPort;
     this.getExtraSecrets = options?.getExtraSecrets;
     this.secretStore = options?.secretStore;
+    this.requireOsContainment = options?.requireOsContainment;
     if (db) {
       db.exec(`
         CREATE TABLE IF NOT EXISTS mod_hooks (
@@ -606,7 +683,7 @@ export class HookChainEngine {
       readonly eventPath?: string | undefined;
       readonly fetchImpl?: typeof fetch | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
-      readonly commandRunner?: typeof runHookCommandWithStdin | undefined;
+      readonly commandRunner?: HookCommandRunnerFn | undefined;
     },
   ): Promise<HookDispatchResult> {
     const warnings: string[] = [];
@@ -664,6 +741,7 @@ export class HookChainEngine {
           : JSON.stringify({ ...basePayloadObj, inputTruncated: true });
         const inputEnvJson = redactedInput !== undefined ? JSON.stringify(redactedInput) : undefined;
         const safeInputEnv = inputEnvJson && Buffer.byteLength(inputEnvJson, 'utf8') <= 32_768 ? inputEnvJson : undefined;
+        const boundary: 'host-allowed' | 'required' = this.requireOsContainment?.() ? 'required' : 'host-allowed';
         const runCmd = async () => (context?.commandRunner ?? runHookCommandWithStdin)(
           command,
           stdinPayloadJson,
@@ -671,6 +749,7 @@ export class HookChainEngine {
             cwd,
             timeoutMs: 15_000,
             maxOutputBytes: 64 * 1024,
+            boundary,
             env: {
               GV_HOOK_STAGE: stage,
               GV_HOOK_TOOL: toolName,
@@ -705,8 +784,19 @@ export class HookChainEngine {
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
         }
-        const rich = parseRichHookJson(res.stdout);
-        if (rich) {
+        const looksLikeJsonOutput = res.stdout.replace(/^\uFEFF/, '').trimStart().startsWith('{');
+        if (res.stdoutTruncated === true && (stage.startsWith('pre-') || looksLikeJsonOutput)) {
+          const reason = 'Hook command stdout exceeded 64 KiB limit and was truncated (fail-closed)';
+          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
+          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+        }
+        const richParsed = parseRichHookJson(res.stdout);
+        if (richParsed.kind === 'malformed') {
+          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: richParsed.reason });
+          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: richParsed.reason, ...(additionalContext.length ? { additionalContext } : {}) };
+        }
+        if (richParsed.kind === 'ok') {
+          const rich = richParsed.value;
           if (rich.additionalContext) additionalContext.push(redactLocalText(rich.additionalContext, extra));
           if (rich.updatedInput) updatedInput = { ...(updatedInput ?? {}), ...rich.updatedInput };
           if (rich.decision === 'deny' || rich.allow === false) {
@@ -813,8 +903,8 @@ export class HookChainEngine {
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: `HTTP ${resp.status}` });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook rejected (HTTP ${resp.status})`, ...(additionalContext.length ? { additionalContext } : {}) };
         }
-        const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
-        const isJsonResp = contentType.includes('application/json') || contentType === '';
+        const mediaType = extractMediaType(resp.headers.get('content-type'));
+        const isJsonResp = isJsonHookMediaType(mediaType);
         if (isJsonResp) {
           let parsed: unknown;
           try {
@@ -824,17 +914,14 @@ export class HookChainEngine {
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail });
             return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook returned invalid JSON response: ${detail}`, ...(additionalContext.length ? { additionalContext } : {}) };
           }
-          if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            const reason = 'HTTP hook returned non-object JSON response (fail-closed)';
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          const validated = validateRichHookPayload(parsed, 'HTTP hook');
+          if (validated.kind === 'malformed') {
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: validated.reason });
+            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: validated.reason, ...(additionalContext.length ? { additionalContext } : {}) };
           }
-          const data = parsed as {
-            allow?: boolean; decision?: 'allow' | 'deny' | 'ask'; reason?: string;
-            updatedInput?: Record<string, unknown>; additionalContext?: string;
-          };
-          if (typeof data.additionalContext === 'string') additionalContext.push(redactLocalText(data.additionalContext, extra));
-          if (data.updatedInput && typeof data.updatedInput === 'object' && !Array.isArray(data.updatedInput)) {
+          const data = validated.value;
+          if (data.additionalContext) additionalContext.push(redactLocalText(data.additionalContext, extra));
+          if (data.updatedInput) {
             updatedInput = { ...(updatedInput ?? {}), ...data.updatedInput };
           }
           if (data.allow === false || data.decision === 'deny') {
@@ -849,6 +936,11 @@ export class HookChainEngine {
           }
         } else {
           await resp.body?.cancel().catch(() => {});
+          if (stage.startsWith('pre-')) {
+            const reason = `HTTP hook returned unexpected non-JSON Content-Type "${mediaType}" on blocking stage (fail-closed)`;
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
+            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          }
         }
         this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'allow', durationMs: dur });
         continue;
@@ -944,6 +1036,7 @@ export function createHooksModule(
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly secretStore?: HookSecretStore | undefined;
+    readonly requireOsContainment?: (() => boolean) | undefined;
   },
 ): GoodVibesModule {
   let engine: HookChainEngine | undefined = engineOrDb instanceof HookChainEngine ? engineOrDb : undefined;

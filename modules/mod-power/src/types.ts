@@ -83,12 +83,12 @@ export interface PowerPlatformSeam {
   /**
    * Subscribe to OS sleep-edge transitions (`true` = preparing for sleep, `false` = wake).
    * `onWatcherOff` fires once if the OS watcher stops permanently.
-   * Returns a stop/unsubscribe function.
+   * Returns a stop/unsubscribe function (which may return a Promise for graceful teardown).
    */
   onPrepareForSleep?(
     callback: (sleeping: boolean, source?: 'dbus' | 'log-stream') => void,
     onWatcherOff?: (reason: string) => void,
-  ): () => void;
+  ): () => void | Promise<void>;
   /**
    * Reap stamped orphan inhibitor/watcher children left behind by a crashed
    * previous owner process. Returns the number of reaped children.

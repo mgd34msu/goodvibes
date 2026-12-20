@@ -193,10 +193,13 @@ export function classifyProviderFailure(err: unknown): ClassifiedProviderFailure
   if (statusCode !== undefined && statusCode >= 400 && statusCode < 500) {
     return { category: 'bad_request', statusCode, retryable: false, message };
   }
-  if (err instanceof Error && err.name === 'TimeoutError') {
+  if (statusCode === undefined && err instanceof Error && err.name === 'TimeoutError') {
     return { category: 'timeout', retryable: true, message };
   }
-  if (/ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|fetch failed|socket hang up|network/i.test(message)) {
+  if (
+    statusCode === undefined
+    && /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|fetch failed|socket hang up|network/i.test(message)
+  ) {
     return { category: 'network', retryable: true, message };
   }
   return { category: 'unknown', statusCode, retryable: false, message };
@@ -219,24 +222,32 @@ export interface RetryPolicyOptions {
   readonly jitterImpl?: ((maxExclusive: number) => number) | undefined;
 }
 
+function createAbortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error && signal.reason.name === 'AbortError') {
+    return signal.reason;
+  }
+  const err = new Error('Request aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
 function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) {
-    return signal?.aborted ? Promise.reject(new Error('Request aborted')) : Promise.resolve();
+    return signal?.aborted ? Promise.reject(createAbortError(signal)) : Promise.resolve();
   }
   return new Promise<void>((resolve, reject) => {
     if (signal?.aborted) {
-      reject(new Error('Request aborted'));
+      reject(createAbortError(signal));
       return;
     }
     const onAbort = (): void => {
       clearTimeout(timer);
-      reject(new Error('Request aborted'));
+      reject(createAbortError(signal));
     };
     const timer = setTimeout(() => {
       signal?.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
-    (timer as unknown as { unref?: () => void }).unref?.();
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
@@ -245,17 +256,28 @@ export async function withRetry<T>(
   operation: (attempt: number) => Promise<T>,
   options: RetryPolicyOptions = {},
 ): Promise<T> {
-  const maxRetries = Math.max(0, Math.floor(options.maxRetries ?? DEFAULT_MAX_RETRIES));
-  const initialDelayMs = Math.max(0, options.initialDelayMs ?? DEFAULT_INITIAL_RETRY_DELAY_MS);
-  const maxDelayMs = Math.max(initialDelayMs, options.maxDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS);
-  const maxRetryAfter = options.maxHonouredRetryAfterMs ?? MAX_HONOURED_RETRY_AFTER_MS;
+  const rawMaxRetries = options.maxRetries !== undefined && Number.isFinite(options.maxRetries)
+    ? options.maxRetries
+    : DEFAULT_MAX_RETRIES;
+  const maxRetries = Math.max(0, Math.min(100, Math.floor(rawMaxRetries)));
+  const rawInitialDelay = options.initialDelayMs !== undefined && Number.isFinite(options.initialDelayMs)
+    ? options.initialDelayMs
+    : DEFAULT_INITIAL_RETRY_DELAY_MS;
+  const initialDelayMs = Math.max(0, rawInitialDelay);
+  const rawMaxDelay = options.maxDelayMs !== undefined && Number.isFinite(options.maxDelayMs)
+    ? options.maxDelayMs
+    : DEFAULT_MAX_RETRY_DELAY_MS;
+  const maxDelayMs = Math.max(initialDelayMs, rawMaxDelay);
+  const maxRetryAfter = options.maxHonouredRetryAfterMs !== undefined && Number.isFinite(options.maxHonouredRetryAfterMs)
+    ? Math.max(0, options.maxHonouredRetryAfterMs)
+    : MAX_HONOURED_RETRY_AFTER_MS;
   const sleeper = options.sleepImpl ?? abortableSleep;
   const jitter = options.jitterImpl ?? ((maxExclusive: number) => (maxExclusive <= 1 ? 0 : randomInt(0, maxExclusive)));
 
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     if (options.signal?.aborted) {
-      throw new Error('Request aborted');
+      throw createAbortError(options.signal);
     }
     if (options.beforeAttempt) {
       await options.beforeAttempt();
@@ -286,7 +308,7 @@ export async function withRetry<T>(
       options.onRetry?.(attempt + 1, maxRetries, delayMs, err);
       await sleeper(delayMs, options.signal);
       if (options.signal?.aborted) {
-        throw new Error('Request aborted');
+        throw createAbortError(options.signal);
       }
     }
   }
@@ -303,27 +325,58 @@ export const CIRCUIT_BREAKER_TRIPPED = 'circuit_breaker';
 
 export type CircuitBreakerState = 'ok' | 'warn' | 'break';
 
+export const CONSECUTIVE_ERROR_COOLDOWN_MS = 60_000;
+
 export class ConsecutiveErrorBreaker {
   private count = 0;
+  private trippedAt: number | null = null;
 
   constructor(
     private readonly warnThreshold = CONSECUTIVE_ERROR_WARN,
     private readonly breakThreshold = CONSECUTIVE_ERROR_BREAK,
+    private readonly cooldownMs = CONSECUTIVE_ERROR_COOLDOWN_MS,
+    private readonly now: () => number = Date.now,
   ) {}
 
   get consecutiveErrors(): number {
     return this.count;
   }
 
+  isTripped(): boolean {
+    if (this.count < this.breakThreshold) return false;
+    if (this.trippedAt !== null && this.cooldownMs > 0 && this.now() - this.trippedAt >= this.cooldownMs) {
+      // Half-open recovery probe: allow one attempt after cooldown; a success clears completely,
+      // another failure immediately re-trips and resets the cooldown timer.
+      this.count = Math.max(0, this.breakThreshold - 1);
+      this.trippedAt = null;
+      return false;
+    }
+    return true;
+  }
+
+  remainingCooldownMs(): number {
+    if (this.count < this.breakThreshold || this.trippedAt === null) return 0;
+    return Math.max(0, this.cooldownMs - (this.now() - this.trippedAt));
+  }
+
   recordAllFailed(): CircuitBreakerState {
     this.count = Math.min(this.breakThreshold, this.count + 1);
-    if (this.count >= this.breakThreshold) return 'break';
+    if (this.count >= this.breakThreshold) {
+      this.trippedAt = this.now();
+      return 'break';
+    }
     if (this.count >= this.warnThreshold) return 'warn';
     return 'ok';
   }
 
   recordSuccess(): void {
     this.count = 0;
+    this.trippedAt = null;
+  }
+
+  reset(): void {
+    this.count = 0;
+    this.trippedAt = null;
   }
 }
 

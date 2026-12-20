@@ -1,0 +1,2286 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync, realpathSync } from 'node:fs';
+import { homedir, userInfo } from 'node:os';
+import { join, resolve, sep } from 'node:path';
+import { z } from 'zod';
+import {
+  ApprovalScopeSchema,
+  AttachmentRecordSchema,
+  AutonomyLevelSchema,
+  autonomyLevelToPermissionMode,
+  DriverIdSchema,
+  PermissionModeSchema,
+  permissionModeToAutonomyLevel,
+  ReasoningEffortSchema,
+  type AttachmentRecord,
+  type DriverId,
+  type MessageRecord,
+  type ModuleContext,
+  type PermissionMode,
+  type QueuedMessageRecord,
+  type SessionEvent,
+  type ToolActivitySummary,
+} from '@goodvibes/contracts';
+import { ANTIGRAVITY_TESTING_NOTE } from '@goodvibes/driver-antigravity';
+import {
+  applyContextEdits,
+  CompactionManager,
+  CompactionQualityError,
+  compactConversationHistory,
+  createContextEdit,
+  estimateConversationTokens,
+  NothingToCompactError,
+  type CompactableMessage,
+  type ContextEditEntry,
+  type NativeDriverSession,
+} from '@goodvibes/driver-native';
+import type { SessionEngine } from '@goodvibes/kernel';
+import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
+import {
+  assertWithinWorkspace,
+  pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict,
+  resolveSafeServiceDestination,
+} from '@goodvibes/sandbox';
+import { expandWorkspaceAtFileMentions } from '@goodvibes/tools-core';
+import { diffWorktree, removeManagedWorktree, restoreHiddenCheckpoint } from '@goodvibes/vcs-git';
+import {
+  isPeerPrincipal,
+  requestPrincipalStorage,
+  validateWorkspacePath,
+  withKeyedLock,
+} from './auth-principals.ts';
+import type { DaemonContext } from './daemon-context.ts';
+import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
+
+export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
+  const {
+    dataDir,
+    options,
+    secrets,
+    sink,
+    policy,
+    engine,
+    nativeDriver,
+    pluginHost,
+    exposure,
+    live,
+    activeDriverSessions,
+    getTurnInjectionHistory,
+    sessionCwdCache,
+    pausedFleetSessions,
+    pendingContextEdits,
+    delegatedChildSessions,
+    delegationDepth,
+    triggerOriginSessions,
+    sessionMutationLocks,
+    secretValuesProvider,
+    assertDriverAllowedByManagedPolicy,
+    assertSessionTurnDriverAllowed,
+    resolveTargetProject,
+    resolveSessionCwd,
+    runPreSessionHooks,
+    runPreTurnHooksForSteer,
+    markTriggerOrigin,
+    isTriggerOrigin,
+    deleteSessionProvenance,
+  } = daemon;
+
+  const isRestrictedDevicePrincipal = (
+    caller: ReturnType<typeof requestPrincipalStorage.getStore>,
+  ): boolean => Boolean(caller?.kind === 'device' && (caller.peerCeiling !== undefined || !caller.scopes.includes('admin')));
+
+  const buildExportRedactionContext = () => {
+    const secretVals = secretValuesProvider();
+    let currentUser: string | undefined;
+    try { currentUser = userInfo().username; } catch { /* ignore */ }
+    return {
+      secretValues: secretVals,
+      profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
+      homeDirectory: homedir(),
+      ...(currentUser ? { userName: currentUser } : {}),
+    };
+  };
+
+  const canonicalizePath = (raw: string): string => {
+    const resolved = resolve(raw);
+    try {
+      return realpathSync(resolved);
+    } catch {
+      return resolved;
+    }
+  };
+
+  const assertSessionScope = (sessionId: string): void => {
+    const scopedSid = requestPrincipalStorage.getStore()?.sessionId;
+    if (scopedSid && scopedSid !== sessionId) {
+      throw new Error(`Forbidden: continuation token is scoped to session "${scopedSid}" and cannot access session "${sessionId}"`);
+    }
+  };
+
+  const extractValidAttachments = (raw: readonly unknown[] | undefined): AttachmentRecord[] | undefined => {
+    if (!raw || raw.length === 0) return undefined;
+    const valid: AttachmentRecord[] = [];
+    for (const item of raw) {
+      const parsed = AttachmentRecordSchema.safeParse(item);
+      if (parsed.success) valid.push(parsed.data);
+    }
+    return valid.length > 0 ? valid : undefined;
+  };
+
+  const resolveSessionWorktreePath = (projectId: string, rawWorktreePath: string): string => {
+    const caller = requestPrincipalStorage.getStore();
+    if (caller?.sessionId !== undefined) {
+      throw new Error(`Forbidden: continuation token scoped to session "${caller.sessionId}" cannot set or mutate worktreePath`);
+    }
+    if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
+      throw new Error('Forbidden: peer links cannot set a custom worktreePath');
+    }
+    if (
+      caller?.kind === 'device'
+      && !caller.scopes.includes('admin')
+    ) {
+      const proj = sink.listProjects().find((pr) => pr.id === projectId);
+      if (!proj) {
+        throw new Error(`Project not found: ${projectId}`);
+      }
+      const contained = assertWithinWorkspace(proj.path, rawWorktreePath.trim());
+      return validateWorkspacePath(contained);
+    }
+    return validateWorkspacePath(rawWorktreePath);
+  };
+
+  ctx.registerRpc({
+    method: 'session.create',
+    riskClass: 'write',
+    description: 'Create a new chat session',
+    inputSchema: z.object({
+      projectId: z.string().min(1),
+      parentSessionId: z.string().min(1).optional(),
+      title: z.string().optional(),
+      driverId: DriverIdSchema.optional(),
+      model: z.string().optional(),
+      worktreePath: z.string().optional(),
+      branchName: z.string().optional(),
+      permissionMode: PermissionModeSchema.optional(),
+      turnInputParty: z.object({
+        party: z.enum(['owner', 'other']),
+        who: z.string().max(200).optional(),
+      }).optional(),
+      reasoningEffort: ReasoningEffortSchema.optional(),
+      systemPrompt: z.string().optional(),
+    }),
+    handler: async (p) => {
+      const caller = requestPrincipalStorage.getStore();
+      if (caller?.kind === 'device') {
+        if (caller.peerCeiling !== undefined && p.worktreePath !== undefined) {
+          throw new Error('Forbidden: peer links cannot set a custom worktreePath');
+        }
+        if (caller.peerCeiling !== undefined || !caller.scopes.includes('admin')) {
+          if (p.systemPrompt !== undefined) {
+            throw new Error(
+              caller.peerCeiling !== undefined
+                ? 'Forbidden: peer links cannot set a custom systemPrompt'
+                : 'Forbidden: non-admin paired devices cannot set a custom systemPrompt',
+            );
+          }
+          if (p.turnInputParty !== undefined) {
+            throw new Error(
+              caller.peerCeiling !== undefined
+                ? 'Forbidden: peer links cannot override turnInputParty'
+                : 'Forbidden: non-admin paired devices cannot override turnInputParty',
+            );
+          }
+        }
+      }
+      if (p.driverId === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
+        throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      }
+      const requestedDriverId = p.driverId ?? sink.getSetting<DriverId>('drivers.default', 'native');
+      assertDriverAllowedByManagedPolicy(requestedDriverId);
+      const project = sink.listProjects().find((pr) => pr.id === p.projectId);
+      if (!project) {
+        throw new Error(`Project not found: ${p.projectId}`);
+      }
+      const safeWorktreePath = p.worktreePath !== undefined
+        ? resolveSessionWorktreePath(p.projectId, p.worktreePath)
+        : undefined;
+      await runPreSessionHooks({
+        projectId: p.projectId,
+        title: p.title ?? 'New session',
+        cwd: safeWorktreePath ?? project.path,
+        ...(p.driverId !== undefined ? { driverId: p.driverId } : {}),
+        ...(p.model !== undefined ? { model: p.model } : {}),
+        source: 'rpc',
+      });
+      const created = engine.createSession({
+        projectId: p.projectId,
+        ...(p.parentSessionId !== undefined ? { parentSessionId: p.parentSessionId } : {}),
+        ...(p.title !== undefined ? { title: p.title } : {}),
+        ...(p.driverId !== undefined ? { driverId: p.driverId } : {}),
+        ...(p.model !== undefined ? { model: p.model } : {}),
+        ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
+        ...(p.branchName !== undefined ? { branchName: p.branchName } : {}),
+      });
+      if (p.parentSessionId !== undefined) {
+        exposure.inherit(p.parentSessionId, created.id);
+        policy.taintLedger.inherit(p.parentSessionId, created.id);
+        if (daemon.isPeerExposed(p.parentSessionId)) {
+          daemon.markPeerExposed(created.id);
+        }
+        if (isTriggerOrigin(p.parentSessionId)) {
+          markTriggerOrigin(created.id, p.parentSessionId);
+        }
+      }
+      daemon.narrowSessionCeiling(created.id, p.parentSessionId, {
+        ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
+        ...(p.turnInputParty !== undefined ? { turnInputParty: p.turnInputParty } : {}),
+        ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
+        ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
+      });
+      return created;
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.tightenCeiling',
+    riskClass: 'write',
+    description: 'Monotonically tighten a session permission ceiling and/or pin non-owner turnInputParty (never widens)',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      permissionMode: PermissionModeSchema.optional(),
+      turnInputParty: z.object({
+        party: z.enum(['owner', 'other']),
+        who: z.string().max(200).optional(),
+      }).optional(),
+    }),
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
+      const existing = sink.getSession(p.sessionId);
+      if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
+      daemon.narrowSessionCeiling(p.sessionId, undefined, {
+        ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
+        ...(p.turnInputParty !== undefined ? { turnInputParty: p.turnInputParty } : {}),
+      });
+      const active = activeDriverSessions.get(p.sessionId);
+      if (active) {
+        activeDriverSessions.delete(p.sessionId);
+        await active.session.stop().catch(() => {});
+      }
+      return { ok: true, overrides: engine.getSessionOverrides(p.sessionId) ?? null };
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'session.setOverrides',
+    riskClass: 'admin',
+    description: 'Set owner-only per-session permissionMode, autonomyLevel, reasoningEffort, or systemPrompt overrides (never mutating global daemon settings)',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      permissionMode: PermissionModeSchema.optional(),
+      autonomyLevel: AutonomyLevelSchema.optional(),
+      reasoningEffort: ReasoningEffortSchema.optional(),
+      systemPrompt: z.string().optional(),
+      replace: z.boolean().optional(),
+      clear: z.boolean().optional(),
+    }),
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
+      if (
+        !p.clear
+        && p.permissionMode !== undefined
+        && p.autonomyLevel !== undefined
+        && autonomyLevelToPermissionMode(p.autonomyLevel) !== p.permissionMode
+      ) {
+        throw new Error(
+          `Conflicting session override: permissionMode="${p.permissionMode}" does not match autonomyLevel="${p.autonomyLevel}"`,
+        );
+      }
+      const previous = engine.getSessionOverrides(p.sessionId);
+      if (p.clear) {
+        engine.setSessionOverrides(p.sessionId, undefined);
+      } else {
+        const base = p.replace ? {} : (previous ?? {});
+        const effectiveMode = p.permissionMode !== undefined
+          ? policy.clampPermissionMode(p.permissionMode)
+          : p.autonomyLevel !== undefined
+            ? policy.clampPermissionMode(autonomyLevelToPermissionMode(p.autonomyLevel))
+            : undefined;
+        const effectiveAutonomy = p.autonomyLevel !== undefined
+          ? policy.clampAutonomyLevel(p.autonomyLevel)
+          : p.permissionMode !== undefined
+            ? policy.clampAutonomyLevel(permissionModeToAutonomyLevel(p.permissionMode))
+            : undefined;
+        const next = {
+          ...base,
+          ...(effectiveMode !== undefined ? { permissionMode: effectiveMode } : {}),
+          ...(effectiveAutonomy !== undefined ? { autonomyLevel: effectiveAutonomy } : {}),
+          ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
+          ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
+        };
+        engine.setSessionOverrides(p.sessionId, Object.keys(next).length > 0 ? next : undefined);
+      }
+      // Evict any cached DriverSession so override changes take effect immediately AND never leak past clear/restore
+      const active = activeDriverSessions.get(p.sessionId);
+      if (active) {
+        activeDriverSessions.delete(p.sessionId);
+        await active.session.stop().catch(() => {});
+      }
+      return { ok: true, previous: previous ?? null };
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'session.update',
+    riskClass: 'write',
+    description: 'Update session title, driver, model, or worktree',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      title: z.string().optional(),
+      driverId: DriverIdSchema.optional(),
+      model: z.string().nullable().optional(),
+      worktreePath: z.string().optional(),
+      branchName: z.string().optional(),
+    }),
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
+      const caller = requestPrincipalStorage.getStore();
+      if (p.worktreePath !== undefined && caller?.sessionId !== undefined) {
+        throw new Error(`Forbidden: continuation token scoped to session "${caller.sessionId}" cannot mutate session worktreePath`);
+      }
+      if (p.worktreePath !== undefined && caller?.kind === 'device' && caller.peerCeiling !== undefined) {
+        throw new Error('Forbidden: peer links cannot set a custom worktreePath');
+      }
+      if (p.driverId === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
+        throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      }
+      if (p.driverId !== undefined) {
+        assertDriverAllowedByManagedPolicy(p.driverId);
+      }
+      let safeWorktreePath: string | undefined;
+      if (p.worktreePath !== undefined) {
+        const existing = sink.getSession(p.sessionId);
+        if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
+        safeWorktreePath = resolveSessionWorktreePath(existing.projectId, p.worktreePath);
+      }
+      const updated = engine.updateSession(p.sessionId, {
+        ...p,
+        ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
+      });
+      if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
+        daemon.narrowSessionCeiling(p.sessionId);
+      }
+      if (p.worktreePath !== undefined || p.driverId !== undefined || p.model === null) {
+        const active = activeDriverSessions.get(p.sessionId);
+        if (active) {
+          activeDriverSessions.delete(p.sessionId);
+          await active.session.stop().catch(() => {});
+        }
+      }
+      return updated;
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'session.search',
+    riskClass: 'read',
+    description: 'Search sessions and message transcripts across the workspace',
+    inputSchema: z.object({ query: z.string(), limit: z.number().int().min(1).max(200).optional() }),
+    handler: async (p) => {
+      const caller = requestPrincipalStorage.getStore();
+      const rawResults = sink.searchSessionsAndMessages(p.query, p.limit ?? 50);
+      const scopedSid = caller?.sessionId;
+      const scopedResults = scopedSid
+        ? {
+            sessions: rawResults.sessions.filter((s) => s.id === scopedSid),
+            messages: rawResults.messages.filter((m) => m.sessionId === scopedSid),
+          }
+        : rawResults;
+      if (isRestrictedDevicePrincipal(caller)) {
+        const redacted = redactValue(scopedResults, 'export', buildExportRedactionContext()) as typeof scopedResults;
+        const tokens = p.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+        if (tokens.length === 0) return redacted;
+        const matchesAllTokens = (text: string): boolean => {
+          const lower = text.toLowerCase();
+          return tokens.every((tok) => lower.includes(tok));
+        };
+        return {
+          sessions: redacted.sessions.filter((s) => matchesAllTokens(s.title)),
+          messages: redacted.messages.filter(
+            (m) =>
+              matchesAllTokens(m.sessionTitle)
+              || matchesAllTokens(m.message.content)
+              || (m.message.thinking ? matchesAllTokens(m.message.thinking) : false),
+          ),
+        };
+      }
+      return redactValue(scopedResults, 'local', { secretValues: secretValuesProvider() }) as typeof scopedResults;
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.fork',
+    riskClass: 'write',
+    description: 'Fork an existing session into a new branch session',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      title: z.string().optional(),
+      upToMessageId: z.string().optional(),
+    }),
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
+      const source = sink.getSession(p.sessionId);
+      if (!source) throw new Error(`Session not found: ${p.sessionId}`);
+      await runPreSessionHooks({
+        projectId: source.projectId,
+        title: p.title ?? `${source.title} (fork)`,
+        cwd: resolveSessionCwd(p.sessionId),
+        driverId: source.driverId,
+        ...(source.model !== undefined ? { model: source.model } : {}),
+        source: 'fork',
+      });
+      const forked = engine.forkSession(p.sessionId, { title: p.title, upToMessageId: p.upToMessageId });
+      exposure.inherit(p.sessionId, forked.id);
+      policy.taintLedger.inherit(p.sessionId, forked.id);
+      if (daemon.isPeerExposed(p.sessionId)) {
+        daemon.markPeerExposed(forked.id);
+      }
+      if (isTriggerOrigin(p.sessionId)) {
+        markTriggerOrigin(forked.id, p.sessionId);
+      }
+      daemon.narrowSessionCeiling(forked.id, p.sessionId);
+      return forked;
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'session.rewind',
+    riskClass: 'write',
+    description: 'Rewind conversation messages back to a chosen message anchor or clear all messages (optionally restoring its workspace checkpoint)',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      upToMessageId: z.string().min(1).optional(),
+      clearAll: z.boolean().optional(),
+      restoreWorkspace: z.boolean().optional(),
+    }).refine(
+      (val) => Boolean(val.upToMessageId) !== Boolean(val.clearAll === true),
+      { message: 'Provide exactly one of upToMessageId or clearAll: true' },
+    ),
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
+      const caller = requestPrincipalStorage.getStore();
+      if (
+        p.restoreWorkspace === true
+        && caller?.kind === 'device'
+        && (caller.peerCeiling !== undefined || !caller.scopes.includes('admin'))
+      ) {
+        throw new Error('Forbidden: restoring workspace checkpoints via session.rewind requires owner or admin authorization');
+      }
+      const targetSession = sink.getSession(p.sessionId);
+      if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
+      if (targetSession.status !== 'idle' || targetSession.activeTurnId) {
+        throw new Error(`Cannot rewind session while status is "${targetSession.status}"`);
+      }
+      const priorMsgs = sink.listMessages(p.sessionId);
+      let firstRemovedTurnId: string | undefined;
+      let expectedRemovedCount = 0;
+      if (p.clearAll === true) {
+        firstRemovedTurnId = priorMsgs.find((m) => m.turnId)?.turnId;
+        expectedRemovedCount = priorMsgs.length;
+      } else {
+        const anchorIdx = priorMsgs.findIndex((m) => m.id === p.upToMessageId);
+        if (anchorIdx < 0) {
+          throw new Error(`Message not found in session ${p.sessionId}: ${p.upToMessageId}`);
+        }
+        // Auto-checkpoints capture workspace state BEFORE each turn starts; only restore the first REMOVED turn's pre-turn checkpoint
+        const removedSlice = priorMsgs.slice(anchorIdx + 1);
+        firstRemovedTurnId = removedSlice.find((m) => m.turnId)?.turnId;
+        expectedRemovedCount = removedSlice.length;
+      }
+      if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
+        daemon.narrowSessionCeiling(p.sessionId);
+      }
+      let workspaceRestored = false;
+      let safetyCheckpointToRecord: import('@goodvibes/contracts').CheckpointRecord | undefined;
+      if (p.restoreWorkspace && expectedRemovedCount > 0 && firstRemovedTurnId) {
+        const proj = sink.listProjects().find((pr) => pr.id === targetSession.projectId);
+        const sessCwd = targetSession.worktreePath ?? proj?.path;
+        const targetCp = sink.listCheckpoints(p.sessionId).find((c) => c.turnId === firstRemovedTurnId);
+        if (sessCwd && targetCp) {
+          // Restore git workspace BEFORE committing DB rewind so a failed git restore never diverges DB from disk
+          const restoreRes = await restoreHiddenCheckpoint({ cwd: sessCwd, checkpoint: targetCp, forceFilesystemOnly: true });
+          workspaceRestored = true;
+          safetyCheckpointToRecord = restoreRes.safetyCheckpoint;
+        }
+      }
+      if (live.daemonStopped || sink.isClosed()) {
+        throw new Error('Daemon is shutting down');
+      }
+      const liveSess = sink.getSession(p.sessionId);
+      if (!liveSess) {
+        throw new Error(`Session "${p.sessionId}" was deleted during rewind`);
+      }
+      if (safetyCheckpointToRecord) {
+        sink.commit([{ event: { type: 'checkpoint.created', checkpoint: safetyCheckpointToRecord }, sessionId: p.sessionId }]);
+      }
+      if (liveSess.status !== 'idle' || liveSess.activeTurnId) {
+        throw new Error(`Cannot commit rewind for session "${p.sessionId}": status changed to "${liveSess.status}"`);
+      }
+      const removed = sink.rewindSessionMessages(
+        p.sessionId,
+        p.clearAll === true ? null : p.upToMessageId!,
+        secretValuesProvider(),
+      );
+      pendingContextEdits.delete(p.sessionId);
+      const ds = activeDriverSessions.get(p.sessionId);
+      if (ds) {
+        activeDriverSessions.delete(p.sessionId);
+        await ds.session.stop().catch(() => {});
+      }
+      await nativeDriver?.evictSession(p.sessionId).catch(() => {});
+      return { ok: true, removedMessages: removed, workspaceRestored };
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'session.export',
+    riskClass: 'read',
+    description: 'Export a session as Markdown or export-tier redacted JSON',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      format: z.enum(['markdown', 'json']).optional(),
+      redactForExport: z.boolean().optional(),
+    }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      const detail = sink.getSessionDetail(p.sessionId);
+      if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
+      const principal = requestPrincipalStorage.getStore();
+      const forceExportRedaction = principal?.kind === 'device' || p.redactForExport !== false;
+      const exportCtx = buildExportRedactionContext();
+      const secretVals = exportCtx.secretValues;
+      if ((p.format ?? 'markdown') === 'json') {
+        const payload = forceExportRedaction
+          ? redactValue(detail, 'export', exportCtx)
+          : redactValue(detail, 'local', { secretValues: secretVals });
+        return {
+          format: 'json',
+          content: JSON.stringify(payload, null, 2),
+        };
+      }
+      const sanitize = (text: string): string =>
+        forceExportRedaction ? redactExportText(text, exportCtx) : redactLocalText(text, secretVals);
+      const lines = [`# ${sanitize(detail.session.title)}`, ''];
+      for (const m of detail.messages) {
+        lines.push(`## ${m.role.toUpperCase()}`, '');
+        if (m.thinking) {
+          lines.push('<details><summary>Thinking</summary>', '', sanitize(m.thinking), '', '</details>', '');
+        }
+        lines.push(sanitize(m.content), '');
+        if (m.tools && m.tools.length > 0) {
+          for (const t of m.tools) {
+            lines.push(`- **${sanitize(t.toolName)}** (${t.status}): ${sanitize(t.label)}`);
+          }
+          lines.push('');
+        }
+      }
+      return { format: 'markdown', content: lines.join('\n') };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.delete',
+    riskClass: 'write',
+    description: 'Delete a session',
+    inputSchema: z.object({ sessionId: z.string().min(1) }),
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
+      const existingBeforeDelete = sink.getSession(p.sessionId);
+      const existingProject = existingBeforeDelete
+        ? sink.listProjects().find((pr) => pr.id === existingBeforeDelete.projectId)
+        : undefined;
+      const preDeleteCwd = existingBeforeDelete?.worktreePath ?? existingProject?.path;
+      if (preDeleteCwd) {
+        sessionCwdCache.set(p.sessionId, preDeleteCwd);
+      }
+      engine.deleteSession(p.sessionId);
+      daemon.clearPeerExposed(p.sessionId);
+      delegatedChildSessions.delete(p.sessionId);
+      delegationDepth.delete(p.sessionId);
+      triggerOriginSessions.delete(p.sessionId);
+      deleteSessionProvenance(p.sessionId);
+      pausedFleetSessions.delete(p.sessionId);
+      pendingContextEdits.delete(p.sessionId);
+      const ds = activeDriverSessions.get(p.sessionId);
+      if (ds) {
+        activeDriverSessions.delete(p.sessionId);
+        await ds.session.stop().catch(() => {});
+      }
+      await nativeDriver?.evictSession(p.sessionId).catch(() => {});
+      // Best-effort cleanup of daemon-managed subagent & contract worktrees when their session is deleted
+      // (protecting unmerged Work Contract worktrees & normalizing symlinked `dataDir` via `realpathSync`)
+      if (existingBeforeDelete?.worktreePath && existingProject) {
+        const managedWorktreeRoot = canonicalizePath(join(dataDir, 'worktrees'));
+        const resolvedWt = canonicalizePath(existingBeforeDelete.worktreePath);
+        const protectedContractWorktrees = daemon.getProtectedContractWorktreePaths();
+        const stillReferenced = sink
+          .listSessions()
+          .some((s) => s.id !== p.sessionId && s.status !== 'closed' && s.worktreePath && canonicalizePath(s.worktreePath) === resolvedWt);
+        const isProtectedContractWorktree = protectedContractWorktrees.has(resolvedWt);
+        if (!stillReferenced && !isProtectedContractWorktree && resolvedWt.startsWith(`${managedWorktreeRoot}${sep}`)) {
+          void removeManagedWorktree(existingProject.path, resolvedWt, {
+            deleteBranch: true,
+            ...(existingBeforeDelete.branchName ? { branchName: existingBeforeDelete.branchName } : {}),
+            force: true,
+          }).catch(() => {});
+        }
+      }
+      return { ok: true };
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'session.detail',
+    riskClass: 'read',
+    description: 'Fetch session messages, queued follow-ups, and checkpoints',
+    inputSchema: z.object({ sessionId: z.string().min(1) }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      const detail = sink.getSessionDetail(p.sessionId);
+      if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
+      const caller = requestPrincipalStorage.getStore();
+      if (isRestrictedDevicePrincipal(caller)) {
+        return redactValue(detail, 'export', buildExportRedactionContext()) as typeof detail;
+      }
+      return redactValue(detail, 'local', { secretValues: secretValuesProvider() }) as typeof detail;
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'turn.send',
+    riskClass: 'write',
+    description: 'Send a prompt with optional multimodal attachments (starts turn if idle, or enqueues visible follow-up if running)',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      content: z.string().min(1),
+      attachments: z.array(AttachmentRecordSchema).max(16).optional(),
+    }),
+    // Serialize admission + active-turn registration only; `engine.sendMessage` returns synchronously
+    // without awaiting LLM turn completion, so `turn.cancel` and `turn.steer` can never deadlock.
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
+      const targetSession = sink.getSession(p.sessionId);
+      if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
+      if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+      if (!p.content.trim()) throw new Error('Message content cannot be empty');
+      assertSessionTurnDriverAllowed(targetSession);
+      const caller = requestPrincipalStorage.getStore();
+      const isPeerCaller = caller?.kind === 'device' && caller.peerCeiling !== undefined;
+      const isNonAdminDeviceCaller = caller?.kind === 'device' && !caller.scopes.includes('admin');
+      const isContinuationCaller = caller?.sessionId !== undefined;
+      if (isPeerCaller) {
+        daemon.narrowSessionCeiling(p.sessionId);
+      }
+      // Expand @path workspace file mentions canonically on the daemon so WebUI, Desktop, CLI, and headless `run` behave identically,
+      // EXCEPT skip expansion for peer links, non-admin paired devices, continuation tokens, non-owner sessions, and peer-exposed sessions,
+      // and gate every candidate @path through PolicyGate (enforcing sensitive-file, product-reach, policy-pack, and plan/ask mode rails).
+      let effectiveContent = p.content;
+      const sessionOv = engine.getSessionOverrides(p.sessionId);
+      const skipAtFileExpansion =
+        isPeerCaller
+        || isNonAdminDeviceCaller
+        || isContinuationCaller
+        || sessionOv?.turnInputParty?.party === 'other'
+        || daemon.isPeerExposed(p.sessionId);
+      if (!skipAtFileExpansion && /@[A-Za-z0-9_./-]/.test(p.content) && !p.content.includes('<file path="')) {
+        const proj = sink.listProjects().find((pr) => pr.id === targetSession.projectId);
+        const sessionCwd = targetSession.worktreePath ?? proj?.path;
+        if (sessionCwd && existsSync(sessionCwd)) {
+          const effectiveMode = policy.clampPermissionMode(
+            sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+          );
+          const candidateRe = /(?:^|(?<=[\s(\["']))@([A-Za-z0-9_./-]{1,200})/g;
+          const seenCandidates = new Set<string>();
+          const allowedAtPaths = new Set<string>();
+          let match: RegExpExecArray | null;
+          while ((match = candidateRe.exec(p.content)) !== null && seenCandidates.size < 32) {
+            const rawRel = match[1]!;
+            if (seenCandidates.has(rawRel)) continue;
+            seenCandidates.add(rawRel);
+            let containedFull: string;
+            try {
+              containedFull = assertWithinWorkspace(sessionCwd, rawRel);
+            } catch {
+              continue;
+            }
+            const decision = await policy.evaluate({
+              sessionId: p.sessionId,
+              workspaceRoot: sessionCwd,
+              toolName: 'read_file',
+              riskClass: 'read',
+              summary: `Expand @${rawRel} mention in prompt`,
+              targetPaths: [rawRel, containedFull],
+              rawInput: { path: rawRel },
+              goodvibesHomes: [dataDir],
+              mode: effectiveMode,
+              ...(sessionOv?.turnInputParty ? { turnInputParty: sessionOv.turnInputParty } : {}),
+            });
+            if (decision.action === 'allow') {
+              allowedAtPaths.add(rawRel);
+            }
+          }
+          if (allowedAtPaths.size > 0) {
+            effectiveContent = expandWorkspaceAtFileMentions(
+              p.content,
+              sessionCwd,
+              secretValuesProvider(),
+              64 * 1024,
+              8,
+              (relPath) => allowedAtPaths.has(relPath),
+            ).expanded;
+          }
+        }
+      }
+      const safeEffectiveContent = redactLocalText(effectiveContent, secretValuesProvider());
+      if (pausedFleetSessions.has(p.sessionId)) {
+        const now = Date.now();
+        const existingQueue = sink.listQueued(p.sessionId);
+        const item: QueuedMessageRecord = {
+          id: `q_${randomUUID().slice(0, 12)}`,
+          sessionId: p.sessionId,
+          content: safeEffectiveContent,
+          position: existingQueue.length > 0 ? existingQueue.at(-1)!.position + 1 : 0,
+          ...(p.attachments && p.attachments.length > 0 ? { attachments: p.attachments } : {}),
+          createdAt: now,
+        };
+        sink.enqueueQueuedMessage(item, p.attachments);
+        return { queued: true as const, paused: true as const, messageId: item.id, queuedItem: item };
+      }
+      return engine.sendMessage(p.sessionId, safeEffectiveContent, {
+        attachments: p.attachments,
+        ...(isPeerCaller ? { explicitOwnerTurn: false } : {}),
+      });
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'turn.cancel',
+    riskClass: 'write',
+    description: 'Cancel the active turn in a session',
+    inputSchema: z.object({ sessionId: z.string().min(1) }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      const cancelled = engine.cancelTurn(p.sessionId);
+      const ds = activeDriverSessions.get(p.sessionId);
+      if (ds) await ds.session.interrupt().catch(() => {});
+      return { ok: true, cancelled };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'turn.steer',
+    riskClass: 'write',
+    description: 'Interrupt/steer the active turn with a new prompt and optional attachments',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      content: z.string().min(1),
+      attachments: z.array(AttachmentRecordSchema).max(16).optional(),
+    }),
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
+      const session = sink.getSession(p.sessionId);
+      if (!session) throw new Error(`Session not found: ${p.sessionId}`);
+      if (session.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+      if (pausedFleetSessions.has(p.sessionId)) {
+        throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
+      }
+      if (!p.content.trim()) throw new Error('Steer content cannot be empty');
+      assertSessionTurnDriverAllowed(session);
+      const caller = requestPrincipalStorage.getStore();
+      if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
+        daemon.narrowSessionCeiling(p.sessionId);
+      }
+      const ds = activeDriverSessions.get(p.sessionId);
+      const sessionOv = engine.getSessionOverrides(p.sessionId);
+      const effectivePermMode = policy.clampPermissionMode(
+        sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+      );
+      const nowNonOwner = sessionOv?.turnInputParty?.party === 'other' || daemon.isPeerExposed(p.sessionId);
+      const nowExposed = exposure.isExposed(p.sessionId) || nowNonOwner;
+      const safeContent = redactLocalText(p.content, secretValuesProvider());
+      if (
+        ds
+        && (
+          ds.permissionMode !== effectivePermMode
+          || (!ds.isNonOwner && nowNonOwner)
+          || (!ds.exposed && nowExposed)
+        )
+      ) {
+        activeDriverSessions.delete(p.sessionId);
+        let res: ReturnType<SessionEngine['steerMessage']>;
+        try {
+          res = engine.steerMessage(p.sessionId, safeContent, p.attachments);
+        } catch (err) {
+          await ds.session.stop().catch(() => {});
+          throw err;
+        }
+        await ds.session.stop().catch(() => {});
+        return { steeredInPlace: false, ...res };
+      }
+      if (session?.status === 'running' && ds?.session.steer && (!p.attachments || p.attachments.length === 0)) {
+        const preSteerHook = await runPreTurnHooksForSteer({
+          sessionId: p.sessionId,
+          cwd: resolveSessionCwd(p.sessionId),
+          prompt: safeContent,
+        });
+        if (!preSteerHook.allowed) {
+          throw new Error(preSteerHook.reason ?? 'Steer blocked by pre-turn hook');
+        }
+        const hookedContent = redactLocalText(preSteerHook.prompt, secretValuesProvider());
+        const liveSessAfterHook = sink.getSession(p.sessionId);
+        if (!liveSessAfterHook) {
+          throw new Error(`Session not found: ${p.sessionId}`);
+        }
+        if (liveSessAfterHook.status === 'closed') {
+          throw new Error(`Session "${p.sessionId}" is closed`);
+        }
+        if (pausedFleetSessions.has(p.sessionId)) {
+          throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
+        }
+        // Re-verify live security boundaries after awaiting pre-turn hooks so a concurrent
+        // exposure, non-owner transition, or permission-mode change cannot bypass boundary checks.
+        const postHookOv = engine.getSessionOverrides(p.sessionId);
+        const postHookPermMode = policy.clampPermissionMode(
+          postHookOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+        );
+        const postHookNonOwner = postHookOv?.turnInputParty?.party === 'other' || daemon.isPeerExposed(p.sessionId);
+        const postHookExposed = exposure.isExposed(p.sessionId) || postHookNonOwner;
+        const liveDsAfterHook = activeDriverSessions.get(p.sessionId);
+        const boundaryChangedDuringHook = Boolean(
+          liveDsAfterHook
+          && (
+            liveDsAfterHook.permissionMode !== postHookPermMode
+            || (!liveDsAfterHook.isNonOwner && postHookNonOwner)
+            || (!liveDsAfterHook.exposed && postHookExposed)
+          ),
+        );
+        let inPlaceSteerDelivered = false;
+        if (boundaryChangedDuringHook && liveDsAfterHook) {
+          if (activeDriverSessions.get(p.sessionId) === liveDsAfterHook) {
+            activeDriverSessions.delete(p.sessionId);
+          }
+          await liveDsAfterHook.session.stop().catch(() => {});
+        } else if (liveSessAfterHook.status === 'running' && liveDsAfterHook?.session.steer) {
+          try {
+            await liveDsAfterHook.session.steer(hookedContent);
+            inPlaceSteerDelivered = true;
+          } catch {
+            // Driver session closed or rejected in-place steer: fall back cleanly to event-sourced steerMessage
+          }
+        }
+        if (inPlaceSteerDelivered) {
+          const freshSess = sink.isClosed() ? undefined : sink.getSession(p.sessionId);
+          if (live.daemonStopped || sink.isClosed() || !freshSess) {
+            throw new Error(`Session not found: ${p.sessionId}`);
+          }
+          const now = Date.now();
+          const steerMessageId = randomUUID();
+          sink.commit([
+            {
+              event: {
+                type: 'message.upserted',
+                message: {
+                  id: steerMessageId,
+                  sessionId: p.sessionId,
+                  ...(freshSess.activeTurnId ? { turnId: freshSess.activeTurnId } : {}),
+                  role: 'user',
+                  content: hookedContent,
+                  driverId: freshSess.driverId,
+                  deliveryState: 'sent',
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              sessionId: p.sessionId,
+            },
+          ]);
+          return { steeredInPlace: true, messageId: steerMessageId };
+        }
+        if (!sink.getSession(p.sessionId)) {
+          throw new Error(`Session not found: ${p.sessionId}`);
+        }
+        // Pass unhooked `safeContent` on fallback because SessionEngine runs `onPreTurn` hooks
+        // when dispatching the event-sourced turn (avoids double hook execution on `hookedContent`).
+        const res = engine.steerMessage(p.sessionId, safeContent, p.attachments);
+        return { steeredInPlace: false, ...res };
+      }
+      const res = engine.steerMessage(p.sessionId, safeContent, p.attachments);
+      return { steeredInPlace: false, ...res };
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'queue.edit',
+    riskClass: 'write',
+    description: 'Edit a queued follow-up prompt',
+    inputSchema: z.object({ sessionId: z.string().min(1), itemId: z.string().min(1), content: z.string().min(1) }),
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
+      const targetSession = sink.getSession(p.sessionId);
+      if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
+      if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+      if (!p.content.trim()) throw new Error('Queued message content cannot be empty');
+      const queuedExists = sink.listQueued(p.sessionId).some((q) => q.id === p.itemId);
+      if (!queuedExists) throw new Error(`Queued message not found: ${p.itemId}`);
+      const caller = requestPrincipalStorage.getStore();
+      if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
+        daemon.narrowSessionCeiling(p.sessionId);
+      }
+      const safeQueuedContent = redactLocalText(p.content, secretValuesProvider());
+      engine.editQueuedMessage(p.sessionId, p.itemId, safeQueuedContent);
+      return { ok: true };
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'queue.delete',
+    riskClass: 'write',
+    description: 'Remove a queued follow-up prompt',
+    inputSchema: z.object({ sessionId: z.string().min(1), itemId: z.string().min(1) }),
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
+      const deleted = engine.deleteQueuedMessage(p.sessionId, p.itemId);
+      return { ok: true, deleted };
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'approval.resolve',
+    riskClass: 'admin',
+    description: 'Approve or deny a pending policy approval',
+    inputSchema: z.object({
+      approvalId: z.string().min(1),
+      sessionId: z.string().min(1).optional(),
+      approved: z.boolean(),
+      scope: ApprovalScopeSchema.optional(),
+      reason: z.string().optional(),
+    }),
+    handler: async (p) => {
+      const caller = requestPrincipalStorage.getStore();
+      if (caller?.sessionId) {
+        const approval = sink.getApproval(p.approvalId);
+        if (!approval || approval.sessionId !== caller.sessionId) {
+          throw new Error(
+            `Forbidden: continuation token is scoped to session "${caller.sessionId}" and cannot resolve approval "${p.approvalId}"`,
+          );
+        }
+        if (p.scope === 'always' || p.scope === 'workspace') {
+          throw new Error(
+            `Forbidden: single-session continuation token scoped to session "${caller.sessionId}" cannot widen approval scope to "${p.scope}" (only "once" or "session" is permitted)`,
+          );
+        }
+      }
+      engine.resolveApproval(p.approvalId, p.approved, {
+        ...(p.scope !== undefined ? { scope: p.scope } : {}),
+        ...(p.reason !== undefined ? { reason: p.reason } : {}),
+      });
+      return { ok: true };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'knowledge.turnInjections',
+    riskClass: 'read',
+    description: 'Return recent turn knowledge and memory provenance injection receipts for a session',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      limit: z.number().int().min(1).max(64).optional(),
+    }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      const caller = requestPrincipalStorage.getStore();
+      const all = getTurnInjectionHistory().list(p.sessionId);
+      const cap = p.limit ?? 32;
+      const payload = {
+        sessionId: p.sessionId,
+        injections: all.slice(-cap),
+      };
+      if (isRestrictedDevicePrincipal(caller)) {
+        return redactValue(payload, 'export', buildExportRedactionContext()) as typeof payload;
+      }
+      return redactValue(payload, 'local', { secretValues: secretValuesProvider() }) as typeof payload;
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'memory.turnInjections',
+    riskClass: 'read',
+    description: 'Return recent turn memory and knowledge provenance injection receipts for a session',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      limit: z.number().int().min(1).max(64).optional(),
+    }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      const caller = requestPrincipalStorage.getStore();
+      const all = getTurnInjectionHistory().list(p.sessionId);
+      const cap = p.limit ?? 32;
+      const payload = {
+        sessionId: p.sessionId,
+        injections: all.slice(-cap),
+      };
+      if (isRestrictedDevicePrincipal(caller)) {
+        return redactValue(payload, 'export', buildExportRedactionContext()) as typeof payload;
+      }
+      return redactValue(payload, 'local', { secretValues: secretValuesProvider() }) as typeof payload;
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.restoreCheckpoint',
+    riskClass: 'admin',
+    description: 'Restore a session hidden-ref Git checkpoint coordinated with provider conversation rollback',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      checkpointId: z.string().min(1),
+      rollbackTurns: z.number().int().positive().max(100).optional(),
+      forceFilesystemOnly: z.boolean().optional(),
+    }),
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
+      const sess = sink.getSession(p.sessionId);
+      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (sess.status !== 'idle' || sess.activeTurnId) {
+        throw new Error(`Cannot restore checkpoint while session "${p.sessionId}" is ${sess.status}`);
+      }
+      const cwd = resolveSessionCwd(p.sessionId);
+      if (!cwd) throw new Error(`Session "${p.sessionId}" has no workspace directory`);
+      const checkpoints = sink.listCheckpoints(p.sessionId);
+      const cpIdx = checkpoints.findIndex((c) => c.id === p.checkpointId);
+      if (cpIdx < 0) throw new Error(`Checkpoint not found: ${p.checkpointId}`);
+      const checkpoint = checkpoints[cpIdx]!;
+      const priorMsgs = sink.listMessages(p.sessionId);
+      const inferredTurns = Math.max(1, checkpoints.length - cpIdx);
+      let turns = p.rollbackTurns ?? inferredTurns;
+      let rewindAnchorMessageId: string | null | undefined;
+      if (p.forceFilesystemOnly !== true && priorMsgs.length > 0) {
+        if (p.rollbackTurns === undefined && checkpoint.turnId) {
+          const firstTurnMsgIdx = priorMsgs.findIndex((m) => m.turnId === checkpoint.turnId);
+          if (firstTurnMsgIdx >= 0) {
+            rewindAnchorMessageId = firstTurnMsgIdx === 0 ? null : (priorMsgs[firstTurnMsgIdx - 1]?.id ?? null);
+            let rewoundUserTurns = 0;
+            for (let i = firstTurnMsgIdx; i < priorMsgs.length; i += 1) {
+              if (priorMsgs[i]?.role === 'user') rewoundUserTurns += 1;
+            }
+            if (rewoundUserTurns > 0) {
+              turns = Math.min(100, rewoundUserTurns);
+            }
+          }
+        }
+        if (rewindAnchorMessageId === undefined) {
+          const userIndices: number[] = [];
+          for (let i = 0; i < priorMsgs.length; i += 1) {
+            if (priorMsgs[i]?.role === 'user') userIndices.push(i);
+          }
+          if (userIndices.length > 0) {
+            const cutUserIdx = userIndices[Math.max(0, userIndices.length - turns)] ?? 0;
+            rewindAnchorMessageId = cutUserIdx === 0 ? null : (priorMsgs[cutUserIdx - 1]?.id ?? null);
+          }
+        }
+      }
+      const ds = activeDriverSessions.get(p.sessionId);
+      const result = await restoreHiddenCheckpoint({
+        cwd,
+        checkpoint,
+        rollbackDriver: p.forceFilesystemOnly !== true && ds?.session.rollback
+          ? () => ds.session.rollback!(turns)
+          : undefined,
+        forceFilesystemOnly: p.forceFilesystemOnly ?? !ds?.session.rollback,
+      });
+      if (live.daemonStopped || sink.isClosed()) {
+        throw new Error('Daemon is shutting down');
+      }
+      const liveSess = sink.getSession(p.sessionId);
+      if (!liveSess) {
+        throw new Error(`Session "${p.sessionId}" was deleted during checkpoint restore`);
+      }
+      if (result.safetyCheckpoint) {
+        sink.commit([{ event: { type: 'checkpoint.created', checkpoint: result.safetyCheckpoint }, sessionId: p.sessionId }]);
+      }
+      if (liveSess.status !== 'idle' || Boolean(liveSess.activeTurnId)) {
+        throw new Error(`Cannot commit checkpoint restore for session "${p.sessionId}": status changed to "${liveSess.status}"`);
+      }
+      const shouldEvictDriverSession = p.forceFilesystemOnly !== true && !result.driverRolledBack;
+      const liveDs = activeDriverSessions.get(p.sessionId);
+      if (shouldEvictDriverSession && liveDs) {
+        activeDriverSessions.delete(p.sessionId);
+      }
+      pendingContextEdits.delete(p.sessionId);
+      nativeDriver?.clearContextEdits(p.sessionId);
+      (liveDs?.session as NativeDriverSession | undefined)?.clearContextEdits?.();
+      if (ds && ds !== liveDs) {
+        (ds.session as NativeDriverSession | undefined)?.clearContextEdits?.();
+      }
+      if (p.forceFilesystemOnly !== true && rewindAnchorMessageId !== undefined) {
+        sink.rewindSessionMessages(p.sessionId, rewindAnchorMessageId, secretValuesProvider());
+      }
+      if (shouldEvictDriverSession) {
+        if (liveDs) {
+          await liveDs.session.stop().catch(() => {});
+        }
+        await nativeDriver?.evictSession(p.sessionId).catch(() => {});
+      }
+      return { ok: true, ...result };
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'delegate.spawn',
+    riskClass: 'write',
+    description: 'Spawn a parallel subagent task on a child session tracked in Fleet (with optional Git worktree isolation)',
+    inputSchema: z.object({
+      projectId: z.string().min(1),
+      parentSessionId: z.string().optional(),
+      title: z.string().trim().min(1),
+      prompt: z.string().trim().min(1),
+      driverId: DriverIdSchema.optional(),
+      model: z.string().optional(),
+      worktree: z.boolean().optional(),
+    }),
+    handler: async (p) => {
+      const caller = requestPrincipalStorage.getStore();
+      const isNonAdminOrPeer =
+        isPeerPrincipal(caller)
+        || (caller?.kind === 'device' && !caller.scopes.includes('admin'));
+      if (isNonAdminOrPeer && p.worktree === true) {
+        throw new Error('Forbidden: non-admin paired devices and peer links cannot create host Git worktrees via delegate.spawn');
+      }
+      const effectiveReq = isNonAdminOrPeer ? { ...p, worktree: false } : p;
+      const spawned = await daemon.spawnDelegatedSession(effectiveReq);
+      return {
+        sessionId: spawned.sessionId,
+        turnId: spawned.turnId,
+        ...(spawned.worktreePath ? { worktreePath: spawned.worktreePath } : {}),
+        ...(spawned.branchName ? { branchName: spawned.branchName } : {}),
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.compact',
+    riskClass: 'write',
+    description: 'Manually compact an idle session transcript and save a pre-compaction snapshot',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      maxChars: z.number().int().min(200).max(500_000).optional(),
+    }),
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
+      const sess = sink.getSession(p.sessionId);
+      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (sess.status !== 'idle' || sess.activeTurnId) {
+        throw new Error(`Cannot compact session "${p.sessionId}" while status is ${sess.status}`);
+      }
+      sink.flushStreamingDeltas();
+      const stored = sink.listMessages(p.sessionId);
+      const cwd = resolveSessionCwd(p.sessionId);
+      if (live.hooksEngine) {
+        const preRes = await live.hooksEngine.dispatchAsync('pre-compact', 'manual', {
+          cwd,
+          sessionId: p.sessionId,
+          summary: `Manual compaction requested (${stored.length} messages)`,
+          input: { strategy: 'manual', trigger: 'manual', messageCount: stored.length },
+          eventPath: 'pre:compact:manual',
+        });
+        if (!preRes.allowed) {
+          throw new Error(
+            `Compaction denied by hook${preRes.deniedBy ? ` "${preRes.deniedBy}"` : ''}: ${preRes.reason ?? 'blocked by pre-compact hook'}`,
+          );
+        }
+      }
+      const pluginPreCompact = await pluginHost.runHooks('pre-compact', {
+        target: 'manual',
+        cwd,
+        sessionId: p.sessionId,
+        strategy: 'manual',
+        trigger: 'manual',
+        messageCount: stored.length,
+      });
+      if (!pluginPreCompact.allowed) {
+        throw new Error(
+          `Compaction denied by plugin hook: ${pluginPreCompact.reason ?? 'blocked by pre-compact hook'}`,
+        );
+      }
+      // Capture the original unexpanded non-system messages BEFORE expanding `m.tools` into
+      // extra `role: 'tool'` entries so future-indexed `pendingContextEdits` never collide with expanded tool rows.
+      const unexpandedNonSystem = stored.filter(
+        (m) =>
+          m.role !== 'system'
+          && (
+            m.content.trim().length > 0
+            || (m.tools !== undefined && m.tools.length > 0)
+            || (m.attachments !== undefined && m.attachments.length > 0)
+          ),
+      );
+      // Preserve full conversation + attachments + tool-call/tool-result history when compacting manually
+      const sourceMsgs: Array<{
+        id?: string | undefined;
+        turnMessageId?: string | undefined;
+        role: 'system' | 'user' | 'assistant' | 'tool';
+        content: string;
+        isError?: boolean | undefined;
+        toolCallId?: string | undefined;
+        toolName?: string | undefined;
+        toolCalls?: Array<{ id: string; name: string; arguments: string }> | undefined;
+        attachments?: readonly AttachmentRecord[] | undefined;
+      }> = [];
+      for (const m of stored) {
+        const role = m.role === 'assistant' ? 'assistant' : m.role === 'system' ? 'system' : 'user';
+        const toolCalls = role === 'assistant' && m.tools && m.tools.length > 0
+          ? m.tools.map((t) => ({ id: t.callId, name: t.toolName, arguments: '{}' }))
+          : undefined;
+        sourceMsgs.push({
+          id: m.id,
+          ...(role === 'assistant' ? { turnMessageId: m.id } : {}),
+          role,
+          content: m.content,
+          ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
+          ...(toolCalls ? { toolCalls } : {}),
+        });
+        if (role === 'assistant' && m.tools && m.tools.length > 0) {
+          for (const t of m.tools) {
+            const isErr = t.status === 'error' || t.status === 'cancelled' || Boolean(t.error);
+            sourceMsgs.push({
+              turnMessageId: m.id,
+              role: 'tool',
+              toolCallId: t.callId,
+              toolName: t.toolName,
+              content: t.error ? `Error: ${t.error}` : (t.detail ?? t.label),
+              ...(isErr ? { isError: true } : {}),
+            });
+          }
+        }
+      }
+      const maxChars = p.maxChars ?? 16_000;
+      const now = Date.now();
+      const activeNative = activeDriverSessions.get(p.sessionId)?.session as NativeDriverSession | undefined;
+      const pendingForSession = pendingContextEdits.get(p.sessionId) ?? [];
+      const pendingByEditId = new Map(pendingForSession.map((pe) => [pe.editId, pe] as const));
+      const existingEdits: readonly ContextEditEntry[] = [
+        ...(activeNative?.getContextEdits?.() ?? pendingForSession),
+      ];
+      const liveNonSystemHistory = activeNative?.getHistoryMessageIds?.().filter((m) => m.role !== 'system');
+      const resolvedEdits: ContextEditEntry[] = [];
+      for (const edit of existingEdits) {
+        if (edit.targetMessageId !== undefined) {
+          resolvedEdits.push(edit);
+          continue;
+        }
+        if (edit.targetIndex === undefined) {
+          continue;
+        }
+        const pendingMatch = pendingByEditId.get(edit.editId);
+        if (!activeNative || pendingMatch?.targetIndex !== undefined) {
+          const unexpandedIdx = pendingMatch?.targetIndex ?? edit.targetIndex;
+          if (unexpandedIdx < 0 || unexpandedIdx >= unexpandedNonSystem.length) {
+            // Unresolved future targetIndex — do NOT apply against expanded `sourceMsgs`
+            continue;
+          }
+          const matchedMsg = unexpandedNonSystem[unexpandedIdx];
+          if (!matchedMsg) continue;
+          const { targetIndex: _omittedIdx, ...restEdit } = edit;
+          resolvedEdits.push({
+            ...restEdit,
+            targetMessageId: matchedMsg.id,
+          });
+          continue;
+        }
+        if (liveNonSystemHistory) {
+          if (edit.targetIndex < 0 || edit.targetIndex >= liveNonSystemHistory.length) {
+            continue;
+          }
+          const liveMsg = liveNonSystemHistory[edit.targetIndex];
+          if (liveMsg?.id) {
+            const { targetIndex: _omittedIdx, ...restEdit } = edit;
+            resolvedEdits.push({
+              ...restEdit,
+              targetMessageId: liveMsg.id,
+            });
+            continue;
+          }
+        }
+        if (edit.targetIndex >= 0 && edit.targetIndex < unexpandedNonSystem.length) {
+          const matchedMsg = unexpandedNonSystem[edit.targetIndex];
+          if (matchedMsg) {
+            const { targetIndex: _omittedIdx, ...restEdit } = edit;
+            resolvedEdits.push({
+              ...restEdit,
+              targetMessageId: matchedMsg.id,
+            });
+          }
+        }
+      }
+      const projected = resolvedEdits.length > 0
+        ? applyContextEdits(sourceMsgs, resolvedEdits)
+        : sourceMsgs;
+      let compacted: CompactableMessage[] = projected;
+      let snapshotId: string | undefined;
+      let strategyUsed = 'manual';
+      if (nativeDriver && sess.driverId === 'native') {
+        const targetWindow = p.maxChars !== undefined
+          ? Math.max(2_048, Math.floor(p.maxChars / 4))
+          : nativeDriver.contextWindows.resolve(sess.model ?? 'default').tokens;
+        const cm = new CompactionManager({
+          sessionId: p.sessionId,
+          contextWindow: targetWindow,
+          snapshotStore: nativeDriver.compactionSnapshots,
+        });
+        for (const edit of resolvedEdits) {
+          cm.recordContextEdit(edit);
+        }
+        const effectiveModel = sess.model ?? sink.getSetting<string | null>('model.default', null) ?? undefined;
+        const canRunLiveDistiller = Boolean(
+          effectiveModel
+          && process.env['GOODVIBES_TEST_ISOLATED'] !== '1'
+          && nativeDriver.listProviders().some((pr) => pr.configured),
+        );
+        try {
+          const outcome = await cm.run({
+            messages: sourceMsgs,
+            trigger: 'manual',
+            strategy: 'autocompact',
+            preferDistiller: true,
+            judgmentPort: live.currentJudgmentPort,
+            ...(canRunLiveDistiller && effectiveModel
+              ? {
+                  callDistiller: async (distillReq) => {
+                    const tempSession = await nativeDriver.startSession({
+                      sessionId: `distill_${p.sessionId}_${Date.now().toString(36)}`,
+                      cwd: cwd ?? process.cwd(),
+                      model: effectiveModel,
+                      permissionMode: 'plan',
+                      systemPrompt: distillReq.systemPrompt,
+                    });
+                    try {
+                      const res = await tempSession.sendTurn(
+                        distillReq.transcript,
+                        {
+                          onDelta: () => {},
+                          onToolCall: () => {},
+                          onToolResult: () => {},
+                          onApproval: async () => false,
+                        },
+                        distillReq.signal ?? new AbortController().signal,
+                      );
+                      return res.content;
+                    } finally {
+                      await tempSession.stop().catch(() => {});
+                    }
+                  },
+                }
+              : {}),
+          });
+          compacted = outcome.messages;
+          snapshotId = outcome.snapshot?.snapshotId;
+          strategyUsed = outcome.strategy;
+        } catch (err) {
+          if (err instanceof CompactionQualityError) {
+            throw err;
+          }
+          if (err instanceof NothingToCompactError) {
+            // Fall back to mechanical char-budget trim on PROJECTED messages (preserving context_edit omissions/rewrites)
+            compacted = compactConversationHistory(cm.projectMessages(sourceMsgs), maxChars);
+            strategyUsed = 'manual';
+          } else {
+            throw err;
+          }
+        } finally {
+          cm.dispose();
+        }
+      } else {
+        compacted = compactConversationHistory(projected, maxChars);
+      }
+      const projectedTokens = estimateConversationTokens(projected);
+      const compactedTokens = estimateConversationTokens(compacted);
+      const didCompact = compactedTokens < projectedTokens || compacted.length < projected.length;
+      if (didCompact) {
+        if (nativeDriver && !snapshotId) {
+          const snap = nativeDriver.compactionSnapshots.save({
+            sessionId: p.sessionId,
+            timestamp: now,
+            trigger: 'manual',
+            strategy: 'autocompact',
+            messagesBefore: sourceMsgs.length,
+            messagesAfter: compacted.length,
+            tokensBeforeEstimate: projectedTokens,
+            tokensAfterEstimate: compactedTokens,
+            before: sourceMsgs,
+            lineage: {
+              originalTask: sourceMsgs.find((m) => m.role === 'user')?.content.slice(0, 200) ?? null,
+              entries: [],
+            },
+          });
+          snapshotId = snap.snapshotId;
+        }
+        const secretVals = secretValuesProvider();
+        const storedToolsByCallId = new Map<string, ToolActivitySummary>();
+        for (const orig of stored) {
+          for (const t of orig.tools ?? []) {
+            storedToolsByCallId.set(t.callId, t);
+          }
+        }
+        const compactedRecords: MessageRecord[] = [];
+        let lastAssistantTools: ToolActivitySummary[] | undefined;
+        let msgSeq = 0;
+        for (const m of compacted) {
+          if (m.role === 'tool') {
+            const safeToolText = redactLocalText(m.content, secretVals);
+            const matchedOrig = m.toolCallId ? storedToolsByCallId.get(m.toolCallId) : undefined;
+            const summary: ToolActivitySummary = matchedOrig
+              ? (() => {
+                  const isCancelled = matchedOrig.status === 'cancelled';
+                  const isErr = isCancelled || matchedOrig.status === 'error' || Boolean(m.isError) || matchedOrig.error !== undefined;
+                  const base: ToolActivitySummary = {
+                    callId: matchedOrig.callId,
+                    toolName: matchedOrig.toolName,
+                    status: isCancelled ? 'cancelled' : isErr ? 'error' : matchedOrig.status,
+                    label: matchedOrig.label,
+                    startedAt: matchedOrig.startedAt,
+                    ...(matchedOrig.finishedAt !== undefined ? { finishedAt: matchedOrig.finishedAt } : {}),
+                  };
+                  return isErr
+                    ? { ...base, error: safeToolText }
+                    : { ...base, detail: safeToolText };
+                })()
+              : {
+                  callId: m.toolCallId ?? `cmp_tool_${now}_${msgSeq}`,
+                  toolName: m.toolName ?? 'tool',
+                  status: m.isError ? 'error' : 'done',
+                  label: m.toolName ?? 'tool',
+                  ...(m.isError ? { error: safeToolText } : { detail: safeToolText }),
+                  startedAt: now + msgSeq,
+                  finishedAt: now + msgSeq,
+                };
+            if (lastAssistantTools) {
+              lastAssistantTools.push(summary);
+            } else {
+              // Orphaned tool result without a preceding assistant message: keep as system tool-result note, never a fake user message
+              compactedRecords.push({
+                id: `cmp_${now}_${msgSeq}`,
+                sessionId: p.sessionId,
+                role: 'system',
+                content: `[Tool result (${summary.toolName})]: ${safeToolText}`,
+                deliveryState: 'sent',
+                createdAt: now + msgSeq,
+                updatedAt: now + msgSeq,
+              });
+              msgSeq += 1;
+            }
+            continue;
+          }
+          const recRole: 'user' | 'assistant' | 'system' =
+            m.role === 'assistant' ? 'assistant' : m.role === 'system' ? 'system' : 'user';
+          const toolsArr: ToolActivitySummary[] | undefined = recRole === 'assistant' ? [] : undefined;
+          const preservedAttachments = extractValidAttachments(m.attachments);
+          const record: MessageRecord = {
+            id: `cmp_${now}_${msgSeq}`,
+            sessionId: p.sessionId,
+            role: recRole,
+            content: redactLocalText(m.content, secretVals),
+            ...(preservedAttachments ? { attachments: preservedAttachments } : {}),
+            ...(toolsArr ? { tools: toolsArr } : {}),
+            deliveryState: 'sent',
+            createdAt: now + msgSeq,
+            updatedAt: now + msgSeq,
+          };
+          compactedRecords.push(record);
+          lastAssistantTools = toolsArr;
+          msgSeq += 1;
+        }
+        // Strip empty `tools: []` arrays from assistant messages that had no attached tool results
+        const normalizedRecords: MessageRecord[] = compactedRecords.map((rec) => {
+          if (rec.tools && rec.tools.length === 0) {
+            const { tools: _unusedTools, ...rest } = rec;
+            return rest;
+          }
+          return rec;
+        });
+        if (live.daemonStopped || sink.isClosed()) {
+          throw new Error('Daemon is shutting down');
+        }
+        // Re-check session existence, idle state, and transcript version before committing to SQLite
+        // so async compaction never resurrects deleted sessions or wipes concurrent active turns.
+        const liveSess = sink.getSession(p.sessionId);
+        if (!liveSess) {
+          throw new Error(`Cannot commit compaction: session "${p.sessionId}" was deleted concurrently`);
+        }
+        if (liveSess.status !== 'idle' || liveSess.activeTurnId) {
+          throw new Error(`Cannot commit compaction: session "${p.sessionId}" is no longer idle (status: ${liveSess.status})`);
+        }
+        const currentStored = sink.listMessages(p.sessionId);
+        if (
+          currentStored.length !== stored.length
+          || currentStored.some((m, i) => m.id !== stored[i]?.id || m.updatedAt !== stored[i]?.updatedAt)
+        ) {
+          throw new Error(`Cannot commit compaction: session "${p.sessionId}" transcript changed concurrently`);
+        }
+        const batch: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [
+          {
+            sessionId: p.sessionId,
+            event: {
+              type: 'session.rewound',
+              sessionId: p.sessionId,
+              clearAll: true,
+              removedCount: stored.length,
+            },
+          },
+          ...normalizedRecords.map((message) => ({
+            sessionId: p.sessionId,
+            event: { type: 'message.upserted' as const, message },
+          })),
+          {
+            sessionId: p.sessionId,
+            event: {
+              type: 'session.updated',
+              session: { ...liveSess, updatedAt: now },
+            },
+          },
+        ];
+        sink.commit(batch);
+        pendingContextEdits.delete(p.sessionId);
+        const active = activeDriverSessions.get(p.sessionId);
+        if (active) {
+          activeDriverSessions.delete(p.sessionId);
+          await active.session.stop().catch(() => {});
+        }
+        await nativeDriver?.evictSession(p.sessionId).catch(() => {});
+        if (live.hooksEngine) {
+          await live.hooksEngine.dispatchAsync('post-compact', 'manual', {
+            cwd,
+            sessionId: p.sessionId,
+            summary: `Manual compaction finished (${sourceMsgs.length} -> ${compacted.length} messages)`,
+            input: {
+              strategy: strategyUsed,
+              trigger: 'manual',
+              messagesBefore: sourceMsgs.length,
+              messagesAfter: compacted.length,
+              ...(snapshotId ? { snapshotId } : {}),
+            },
+            eventPath: 'post:compact:manual',
+          }).catch(() => {});
+        }
+        await pluginHost.runHooks('post-compact', {
+          target: strategyUsed,
+          cwd,
+          sessionId: p.sessionId,
+          strategy: strategyUsed,
+          trigger: 'manual',
+          messagesBefore: sourceMsgs.length,
+          messagesAfter: compacted.length,
+          ...(snapshotId ? { snapshotId } : {}),
+        }).catch(() => {});
+      }
+      return {
+        ok: true,
+        messagesBefore: sourceMsgs.length,
+        messagesAfter: didCompact ? compacted.length : sourceMsgs.length,
+        compacted: didCompact,
+        strategy: strategyUsed,
+        ...(snapshotId ? { snapshotId } : {}),
+      };
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'session.contextEdit',
+    riskClass: 'write',
+    description: 'Record or inspect non-destructive append-only context edits (`rewrite` / `omit`) on a native session',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      action: z.enum(['add', 'list']).optional(),
+      operation: z.enum(['rewrite', 'omit']).optional(),
+      targetMessageId: z.string().min(1).optional(),
+      targetIndex: z.number().int().min(0).optional(),
+      replacementContent: z.string().optional(),
+      reason: z.string().max(400).optional(),
+    }),
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
+      const sess = sink.getSession(p.sessionId);
+      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      const activeNative = activeDriverSessions.get(p.sessionId)?.session as NativeDriverSession | undefined;
+      const mode = p.action ?? (p.operation !== undefined ? 'add' : 'list');
+      const caller = requestPrincipalStorage.getStore();
+      if (mode === 'list') {
+        const edits = activeNative?.getContextEdits?.() ?? pendingContextEdits.get(p.sessionId) ?? [];
+        const payload = { ok: true, sessionId: p.sessionId, edits };
+        if (isRestrictedDevicePrincipal(caller)) {
+          return redactValue(payload, 'export', buildExportRedactionContext()) as typeof payload;
+        }
+        return redactValue(payload, 'local', { secretValues: secretValuesProvider() }) as typeof payload;
+      }
+      if (!p.operation) {
+        throw new Error('session.contextEdit requires operation ("rewrite" | "omit") when action is "add"');
+      }
+      if (p.targetMessageId === undefined && p.targetIndex === undefined) {
+        throw new Error('session.contextEdit requires targetMessageId or targetIndex');
+      }
+      if (p.operation === 'rewrite' && p.replacementContent === undefined) {
+        throw new Error('session.contextEdit operation="rewrite" requires replacementContent');
+      }
+      // Resolve 0-based non-system conversation `targetIndex` against the exact hydrated non-system
+      // conversation list (matching `turn-pipeline.ts` cold hydration filter) to a stable `targetMessageId`
+      // so live multi-round tool turns, `.slice(-40)` cold hydration, and manual `session.compact` all target the exact same message.
+      let resolvedTargetMessageId = p.targetMessageId;
+      let resolvedTargetIndex = p.targetIndex;
+      const storedMessages = sink.listMessages(p.sessionId);
+      if (resolvedTargetMessageId !== undefined) {
+        const trimmedTargetId = resolvedTargetMessageId.trim();
+        const isSyntheticSystemId = /^sys_\d+$/i.test(trimmedTargetId);
+        const matchesStoredSystem = storedMessages.some(
+          (m) => m.id === trimmedTargetId && m.role === 'system',
+        );
+        const matchesLiveSystem = Boolean(
+          activeNative?.getHistoryMessageIds?.().some(
+            (m) => m.id === trimmedTargetId && m.role === 'system',
+          ),
+        );
+        if (isSyntheticSystemId || matchesStoredSystem || matchesLiveSystem) {
+          throw new Error('Forbidden: session.contextEdit cannot omit or rewrite system messages');
+        }
+      }
+      const hydratedNonSystemMessages = storedMessages.filter(
+        (m) =>
+          m.role !== 'system'
+          && (
+            m.content.trim().length > 0
+            || (m.tools !== undefined && m.tools.length > 0)
+            || (m.attachments !== undefined && m.attachments.length > 0)
+          ),
+      );
+      if (resolvedTargetMessageId === undefined && resolvedTargetIndex !== undefined) {
+        const matchedMsg = hydratedNonSystemMessages[resolvedTargetIndex];
+        if (matchedMsg) {
+          resolvedTargetMessageId = matchedMsg.id;
+          resolvedTargetIndex = undefined;
+        }
+      }
+      const safeReplacement = p.replacementContent !== undefined
+        ? redactLocalText(p.replacementContent, secretValuesProvider())
+        : undefined;
+      const safeReason = p.reason !== undefined
+        ? redactLocalText(p.reason, secretValuesProvider())
+        : undefined;
+      const editInput = {
+        operation: p.operation,
+        ...(resolvedTargetMessageId !== undefined ? { targetMessageId: resolvedTargetMessageId } : {}),
+        ...(resolvedTargetIndex !== undefined ? { targetIndex: resolvedTargetIndex } : {}),
+        ...(safeReplacement !== undefined ? { replacementContent: safeReplacement } : {}),
+        ...(safeReason !== undefined ? { reason: safeReason } : {}),
+      };
+      let entry: ContextEditEntry;
+      if (activeNative?.addContextEdit) {
+        let nativeEditInput = editInput;
+        if (resolvedTargetMessageId === undefined && resolvedTargetIndex !== undefined) {
+          const liveNonSystemCount = activeNative.getHistoryMessageIds?.().filter((m) => m.role !== 'system').length;
+          if (liveNonSystemCount !== undefined) {
+            const futureOffset = Math.max(0, resolvedTargetIndex - hydratedNonSystemMessages.length);
+            nativeEditInput = {
+              ...editInput,
+              targetIndex: liveNonSystemCount + futureOffset,
+            };
+          }
+        }
+        entry = activeNative.addContextEdit(nativeEditInput);
+      } else {
+        entry = createContextEdit(editInput);
+      }
+      const pendingEntry: ContextEditEntry = resolvedTargetMessageId === undefined && resolvedTargetIndex !== undefined
+        ? { ...entry, targetIndex: resolvedTargetIndex }
+        : entry;
+      const existing = pendingContextEdits.get(p.sessionId) ?? [];
+      existing.push(pendingEntry);
+      pendingContextEdits.set(p.sessionId, existing);
+      const edits = activeNative?.getContextEdits?.() ?? existing;
+      const addPayload = { ok: true, sessionId: p.sessionId, edit: entry, edits };
+      if (isRestrictedDevicePrincipal(caller)) {
+        return redactValue(addPayload, 'export', buildExportRedactionContext()) as typeof addPayload;
+      }
+      return redactValue(addPayload, 'local', { secretValues: secretValuesProvider() }) as typeof addPayload;
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'session.handoff',
+    riskClass: 'admin',
+    description: 'Bundle session transcript, checkpoints, branch/worktree state, and git diff, transfer to a linked peer daemon (resolving peer URL and vault credential server-side when peerId/linkId is supplied), and mark source session read-only',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      peerId: z.string().trim().min(1).optional(),
+      linkId: z.string().trim().min(1).optional(),
+      targetUrl: z.string().trim().min(1).optional(),
+      bearerToken: z.string().min(1).optional(),
+      targetProjectId: z.string().min(1).optional(),
+      includeDiff: z.boolean().optional(),
+      markReadOnly: z.boolean().optional(),
+    }).refine(
+      (data) => Boolean(data.peerId || data.linkId || data.targetUrl),
+      { message: 'session.handoff requires peerId, linkId, or targetUrl' },
+    ),
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
+      const caller = requestPrincipalStorage.getStore();
+      if (caller?.sessionId) {
+        throw new Error('Forbidden: single-session continuation tokens cannot invoke session.handoff');
+      }
+      if (caller?.kind === 'device' && (isPeerPrincipal(caller) || !caller.scopes.includes('admin'))) {
+        throw new Error(`Forbidden: device "${caller.deviceId}" requires admin scope for session.handoff`);
+      }
+      if (p.peerId && p.linkId && p.peerId !== p.linkId) {
+        throw new Error('session.handoff received conflicting peerId and linkId values');
+      }
+      const resolvedPeerRef = p.peerId ?? p.linkId;
+      if (resolvedPeerRef && p.targetUrl) {
+        throw new Error('session.handoff cannot combine peerId/linkId with an explicit targetUrl');
+      }
+      if (resolvedPeerRef && !live.peerLinksStore) {
+        throw new Error('mod-peer-links must be enabled to hand off a session via peerId/linkId');
+      }
+      const detail = sink.getSessionDetail(p.sessionId);
+      if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
+      if (detail.session.status !== 'idle' || detail.session.activeTurnId) {
+        throw new Error(`Cannot hand off session "${p.sessionId}" while status is "${detail.session.status}"`);
+      }
+
+      // Resolve target peer link & outbound credential server-side BEFORE building/sending the bundle
+      let resolvedLinkId: string | undefined;
+      let resolvedToken: string | undefined = p.bearerToken;
+      if (resolvedPeerRef) {
+        const directLink = live.peerLinksStore!.getLinkById(resolvedPeerRef);
+        const activeLinks = live.peerLinksStore!.listLinks(500, { includeRevoked: false });
+        let matchedLink =
+          directLink && directLink.enabled && directLink.revokedAt === undefined
+            ? directLink
+            : activeLinks.find((l) => l.id === resolvedPeerRef);
+        if (!matchedLink) {
+          const originMatches = activeLinks.filter((l) => l.linkOrigin === resolvedPeerRef);
+          if (originMatches.length === 1) {
+            matchedLink = originMatches[0];
+          }
+        }
+        if (!matchedLink) {
+          throw new Error(`Active peer link not found: ${resolvedPeerRef}`);
+        }
+        resolvedLinkId = matchedLink.id;
+        if (!resolvedToken) {
+          for (const candidateKey of peerOutboundTokenCandidateKeys({ id: matchedLink.id })) {
+            const val = (await secrets.resolveRefAsync(candidateKey, {}).catch(() => undefined))?.trim();
+            if (val) {
+              resolvedToken = val;
+              break;
+            }
+          }
+          if (!resolvedToken) {
+            throw new Error(
+              `No stored outbound credential found in vault for peer link "${matchedLink.id}". Store it via secrets.set ("${peerOutboundTokenSecretKey(matchedLink.id)}") or peers.setOutboundToken, or provide bearerToken explicitly.`,
+            );
+          }
+        }
+      }
+
+      const proj = sink.listProjects().find((pr) => pr.id === detail.session.projectId);
+      const secretVals = secretValuesProvider();
+      const handoffSecrets = resolvedToken ? [...secretVals, resolvedToken] : secretVals;
+      let currentUser: string | undefined;
+      try { currentUser = userInfo().username; } catch { /* ignore */ }
+      const handoffExportCtx = {
+        secretValues: handoffSecrets,
+        profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
+        homeDirectory: homedir(),
+        ...(currentUser ? { userName: currentUser } : {}),
+      };
+      let gitDiff: { readonly diffStat: string; readonly unifiedDiff: string; readonly changedFiles: readonly string[] } | undefined;
+      if (p.includeDiff !== false && proj && existsSync(join(proj.path, '.git'))) {
+        const targetPath = detail.session.worktreePath ?? proj.path;
+        try {
+          const d = await diffWorktree(proj.path, targetPath);
+          gitDiff = {
+            diffStat: redactExportText(d.diffStat, handoffExportCtx),
+            unifiedDiff: redactExportText(d.unifiedDiff.slice(0, 64 * 1024), handoffExportCtx),
+            changedFiles: d.changedFiles,
+          };
+        } catch {
+          // Best-effort git diff capture
+        }
+      }
+      const bundle = {
+        sourceSessionId: detail.session.id,
+        title: redactExportText(detail.session.title, handoffExportCtx),
+        driverId: detail.session.driverId,
+        ...(detail.session.model ? { model: detail.session.model } : {}),
+        ...(detail.session.branchName ? { branchName: detail.session.branchName } : {}),
+        ...(p.targetProjectId ? { targetProjectId: p.targetProjectId } : {}),
+        messages: detail.messages.slice(-200).map((m) => ({
+          role: m.role,
+          content: redactExportText(m.content, handoffExportCtx),
+          createdAt: m.createdAt,
+        })),
+        checkpoints: detail.checkpoints.slice(-100).map((c) => ({
+          id: c.id,
+          label: redactExportText(c.label, handoffExportCtx),
+          refName: c.refName,
+          commitSha: c.commitSha,
+          ...(c.turnId ? { turnId: c.turnId } : {}),
+          createdAt: c.createdAt,
+        })),
+        ...(gitDiff ? { gitDiff } : {}),
+      };
+
+      let rawRemoteResult: unknown;
+      try {
+        if (resolvedLinkId) {
+          rawRemoteResult = await live.peerLinksStore!.forwardRpc({
+            linkId: resolvedLinkId,
+            method: 'session.receiveHandoff',
+            params: bundle,
+            bearerToken: resolvedToken!,
+          });
+        } else {
+          const dest = await resolveSafeServiceDestination(p.targetUrl!, 'session handoff target URL');
+          const rpcUrl = new URL('/api/rpc', dest.url);
+          const reqHeaders: Record<string, string> = {
+            'content-type': 'application/json',
+            ...(resolvedToken ? { authorization: `Bearer ${resolvedToken}` } : {}),
+          };
+          // Enforce DNS-pinned socket connection to prevent DNS-rebinding TOCTOU
+          const resp = await pinnedHttpRequestAnyAddress(rpcUrl, dest.addresses, {
+            method: 'POST',
+            headers: reqHeaders,
+            signal: AbortSignal.timeout(20_000),
+            body: JSON.stringify({ method: 'session.receiveHandoff', params: bundle }),
+          });
+          if (!resp.ok) {
+            throw new Error(`Peer RPC "session.receiveHandoff" failed: HTTP ${resp.status}`);
+          }
+          rawRemoteResult = await readBoundedJsonStrict(resp, 1024 * 1024, 'Session handoff response');
+        }
+      } catch (err) {
+        const safeErrMsg = redactLocalText(err instanceof Error ? err.message : String(err), handoffSecrets);
+        throw new Error(safeErrMsg);
+      }
+      const remoteResult = redactValue(rawRemoteResult, 'local', { secretValues: handoffSecrets });
+      if (p.markReadOnly !== false && !live.daemonStopped && !sink.isClosed()) {
+        // Re-check live session state before closing so we never resurrect a deleted session
+        // or silently clobber an active turn started during the network transfer.
+        const latestSession = sink.getSession(detail.session.id);
+        if (latestSession) {
+          if (latestSession.status === 'running' || latestSession.status === 'waiting_approval' || latestSession.activeTurnId) {
+            engine.cancelTurn(detail.session.id);
+          }
+          const afterCancel = sink.getSession(detail.session.id);
+          if (afterCancel && afterCancel.status !== 'closed') {
+            const now = Date.now();
+            sink.commit([{
+              sessionId: detail.session.id,
+              event: {
+                type: 'session.updated',
+                session: { ...afterCancel, activeTurnId: null, status: 'closed', updatedAt: now },
+              },
+            }]);
+          }
+          daemon.narrowSessionCeiling(detail.session.id, undefined, { permissionMode: 'plan' });
+        }
+        const active = activeDriverSessions.get(detail.session.id);
+        if (active) {
+          activeDriverSessions.delete(detail.session.id);
+          await active.session.stop().catch(() => {});
+        }
+      }
+      return {
+        ok: true,
+        sourceSessionId: detail.session.id,
+        ...(resolvedLinkId ? { peerId: resolvedLinkId } : {}),
+        handedOff: true,
+        readOnly: p.markReadOnly !== false,
+        messageCount: bundle.messages.length,
+        checkpointCount: bundle.checkpoints.length,
+        hasDiff: Boolean(gitDiff),
+        remote: remoteResult,
+      };
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'session.receiveHandoff',
+    riskClass: 'write',
+    description: 'Receive a handed-off session bundle from a peer daemon and materialize a local session with its transcript and handoff metadata',
+    inputSchema: z.object({
+      sourceSessionId: z.string().min(1),
+      title: z.string().min(1),
+      driverId: DriverIdSchema.optional(),
+      model: z.string().optional(),
+      branchName: z.string().optional(),
+      targetProjectId: z.string().min(1).optional(),
+      messages: z.array(z.object({
+        role: z.enum(['user', 'assistant', 'system']),
+        content: z.string(),
+        createdAt: z.number().optional(),
+      })).max(200),
+      checkpoints: z.array(z.object({
+        id: z.string(),
+        label: z.string().optional(),
+        refName: z.string(),
+        commitSha: z.string(),
+        turnId: z.string().optional(),
+        createdAt: z.number().optional(),
+      })).max(100).optional(),
+      gitDiff: z.object({
+        diffStat: z.string(),
+        unifiedDiff: z.string(),
+        changedFiles: z.array(z.string()),
+      }).optional(),
+    }),
+    handler: async (p) => {
+      const caller = requestPrincipalStorage.getStore();
+      const isPeerCaller = isPeerPrincipal(caller);
+      const project = resolveTargetProject(p.targetProjectId, 'receive handed-off session');
+      const requestedDriver = p.driverId && p.driverId !== 'antigravity' ? p.driverId : undefined;
+      if (requestedDriver) {
+        assertDriverAllowedByManagedPolicy(requestedDriver);
+      }
+      await runPreSessionHooks({
+        projectId: project.id,
+        title: `${p.title} (handoff)`,
+        cwd: project.path,
+        ...(requestedDriver ? { driverId: requestedDriver } : {}),
+        ...(p.model ? { model: p.model } : {}),
+        source: 'handoff',
+      });
+      const created = engine.createSession({
+        projectId: project.id,
+        title: `${p.title} (handoff)`,
+        ...(requestedDriver ? { driverId: requestedDriver } : {}),
+        ...(p.model ? { model: p.model } : {}),
+        ...(p.branchName ? { branchName: p.branchName } : {}),
+      });
+      const secretVals = secretValuesProvider();
+      const now = Date.now();
+      const batch: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [];
+      let idx = 0;
+      for (const m of p.messages) {
+        // Never allow remote handoff payloads to plant `role: 'system'` transcript messages
+        const safeRole: 'user' | 'assistant' = m.role === 'assistant' ? 'assistant' : 'user';
+        const rawContent = m.role === 'system' ? `[Transferred system note] ${m.content}` : m.content;
+        batch.push({
+          sessionId: created.id,
+          event: {
+            type: 'message.upserted',
+            message: {
+              id: `ho_${now}_${idx}`,
+              sessionId: created.id,
+              role: safeRole,
+              content: redactLocalText(rawContent, secretVals),
+              deliveryState: 'sent',
+              createdAt: m.createdAt ?? (now + idx),
+              updatedAt: m.createdAt ?? (now + idx),
+            },
+          },
+        });
+        idx += 1;
+      }
+      // Remote checkpoints reference the SOURCE host's git history; NEVER commit them as local
+      // `checkpoint.created` rows trusted by `hasSessionCheckpoint` / `git.checkpoint.restore`.
+      const checkpointMetaList = p.checkpoints ?? [];
+      const persistedCheckpointCount = checkpointMetaList.length;
+      const hasGitDiff = Boolean(
+        p.gitDiff
+        && (p.gitDiff.diffStat.trim() || p.gitDiff.unifiedDiff.trim() || p.gitDiff.changedFiles.length > 0),
+      );
+      let diffSummaryForTaint = '';
+      if (hasGitDiff || persistedCheckpointCount > 0 || p.branchName) {
+        const checkpointSummaryLines = checkpointMetaList.slice(0, 20).map(
+          (cp) => `- ${cp.label?.trim() || cp.refName} (${cp.commitSha.slice(0, 12)})`,
+        );
+        const diffSummary = [
+          `[Handoff Metadata from ${p.sourceSessionId}]`,
+          p.branchName ? `Branch: ${p.branchName}` : '',
+          persistedCheckpointCount > 0
+            ? `Source checkpoints (metadata only, not local git refs): ${persistedCheckpointCount}\n${checkpointSummaryLines.join('\n')}`
+            : '',
+          p.gitDiff && p.gitDiff.changedFiles.length > 0 ? `Changed files: ${p.gitDiff.changedFiles.join(', ')}` : '',
+          p.gitDiff && p.gitDiff.diffStat.trim() ? `Diff stat:\n${p.gitDiff.diffStat.trim()}` : '',
+          p.gitDiff && p.gitDiff.unifiedDiff.trim()
+            ? `Unified diff:\n\`\`\`diff\n${p.gitDiff.unifiedDiff.slice(0, 32 * 1024)}\n\`\`\``
+            : '',
+        ].filter(Boolean).join('\n');
+        diffSummaryForTaint = diffSummary;
+        batch.push({
+          sessionId: created.id,
+          event: {
+            type: 'message.upserted',
+            message: {
+              id: `ho_meta_${now}`,
+              sessionId: created.id,
+              // Never plant `role: 'system'` from remote handoff metadata (blocks non-peer device prompt injection too)
+              role: 'user',
+              content: redactLocalText(diffSummary, secretVals),
+              deliveryState: 'sent',
+              createdAt: now + idx + persistedCheckpointCount,
+              updatedAt: now + idx + persistedCheckpointCount,
+            },
+          },
+        });
+      }
+      if (batch.length > 0) {
+        sink.commit(batch);
+      }
+      if (isPeerCaller) {
+        const peerOriginId = caller?.kind === 'device' ? caller.deviceId : p.sourceSessionId;
+        daemon.markPeerExposed(created.id);
+        exposure.record(created.id, 'mcp', `peer-handoff:${peerOriginId}`);
+        // Pass unsliced combined handoff text (including diffSummary) so UntrustedContentLedger
+        // preserves `incomplete = true` when the payload exceeds 40 KB and tracks diff content too.
+        const combinedHandoffText = [
+          ...p.messages.map((m) => m.content),
+          ...(diffSummaryForTaint ? [diffSummaryForTaint] : []),
+        ].join('\n');
+        if (combinedHandoffText) {
+          policy.taintLedger.recordRead(created.id, 'mcp', `peer-handoff:${peerOriginId}`, combinedHandoffText);
+        }
+      }
+      daemon.narrowSessionCeiling(created.id);
+      return {
+        ok: true,
+        sessionId: created.id,
+        projectId: project.id,
+        importedMessages: p.messages.length,
+        checkpointMetadataCount: persistedCheckpointCount,
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'compaction.snapshots',
+    riskClass: 'read',
+    description: 'List pre-compaction conversation snapshots (optionally filtered by sessionId)',
+    inputSchema: z.object({ sessionId: z.string().min(1).optional() }).optional(),
+    handler: async (p) => {
+      const caller = requestPrincipalStorage.getStore();
+      if (p?.sessionId !== undefined) {
+        assertSessionScope(p.sessionId);
+      }
+      const effectiveSessionId = p?.sessionId ?? caller?.sessionId;
+      const payload = {
+        snapshots: (nativeDriver?.compactionSnapshots.list(effectiveSessionId) ?? []).map((s) => ({
+          snapshotId: s.snapshotId,
+          sessionId: s.sessionId,
+          timestamp: s.timestamp,
+          trigger: s.trigger,
+          strategy: s.strategy,
+          messagesBefore: s.messagesBefore,
+          messagesAfter: s.messagesAfter,
+          tokensBeforeEstimate: s.tokensBeforeEstimate,
+          tokensAfterEstimate: s.tokensAfterEstimate,
+          lineage: s.lineage,
+        })),
+      };
+      if (isRestrictedDevicePrincipal(caller)) {
+        return redactValue(payload, 'export', buildExportRedactionContext()) as typeof payload;
+      }
+      return redactValue(payload, 'local', { secretValues: secretValuesProvider() }) as typeof payload;
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'compaction.restore',
+    riskClass: 'write',
+    description: 'Inspect and restore a saved pre-compaction snapshot back into a session transcript',
+    inputSchema: z.object({ sessionId: z.string().min(1), snapshotRef: z.string().min(1) }),
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
+      if (live.daemonStopped || sink.isClosed()) {
+        throw new Error('Daemon is shutting down');
+      }
+      if (!nativeDriver) throw new Error('Native driver is not active');
+      const sess = sink.getSession(p.sessionId);
+      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (sess.status !== 'idle' || Boolean(sess.activeTurnId)) {
+        throw new Error(`Cannot restore compaction snapshot while session "${p.sessionId}" is ${sess.status}`);
+      }
+      const snap = nativeDriver.compactionSnapshots.get(p.snapshotRef, p.sessionId);
+      if (!snap) throw new Error(`Compaction snapshot not found: ${p.snapshotRef}`);
+      sink.flushStreamingDeltas();
+      const prevMessages = sink.listMessages(p.sessionId);
+      const prevCount = prevMessages.length;
+      const existingToolsByCallId = new Map<string, ToolActivitySummary>();
+      for (const prevMsg of prevMessages) {
+        for (const t of prevMsg.tools ?? []) {
+          existingToolsByCallId.set(t.callId, t);
+        }
+      }
+      const resolveRestoredToolStatus = (
+        callId: string,
+        isToolError: boolean,
+        text: string | undefined,
+      ): 'done' | 'error' | 'cancelled' => {
+        const existingStatus = existingToolsByCallId.get(callId)?.status;
+        if (isToolError) {
+          if (
+            existingStatus === 'cancelled'
+            || (text !== undefined && /^(?:Error:\s*)?(?:Denied:|Turn aborted(?:\b|$))/i.test(text.trim()))
+          ) {
+            return 'cancelled';
+          }
+          return 'error';
+        }
+        if (existingStatus === 'cancelled' || existingStatus === 'error') {
+          return existingStatus;
+        }
+        return 'done';
+      };
+      const secretVals = secretValuesProvider();
+      const now = Date.now();
+      let restoredCount = 0;
+      // Index tool results by toolCallId so assistant toolCalls reconstruct tools faithfully (including `isError`)
+      // AND preserve standalone/unmatched `role: 'tool'` messages instead of silently dropping them.
+      const toolResultsByCallId = new Map<
+        string,
+        { readonly content: string; readonly isError: boolean; readonly toolName?: string | undefined }
+      >();
+      const matchedToolCallIds = new Set<string>();
+      for (const m of snap.before) {
+        if (m.role === 'tool' && m.toolCallId) {
+          toolResultsByCallId.set(m.toolCallId, {
+            content: m.content,
+            isError: Boolean(m.isError),
+            ...(m.toolName ? { toolName: m.toolName } : {}),
+          });
+        }
+      }
+      for (const m of snap.before) {
+        if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+          for (const tc of m.toolCalls) {
+            matchedToolCallIds.add(tc.id);
+          }
+        }
+      }
+      const restoredMessages: MessageRecord[] = [];
+      for (const m of snap.before) {
+        if (m.role === 'system') continue;
+        if (m.role === 'tool') {
+          if (m.toolCallId && matchedToolCallIds.has(m.toolCallId)) {
+            // Already folded cleanly into the owning assistant message's `tools[]` summary
+            continue;
+          }
+          // Standalone `role: 'tool'` message with no matching assistant `toolCalls`: preserve it!
+          const ts = now + restoredCount;
+          const safeToolContent = redactLocalText(m.content, secretVals);
+          const callId = m.toolCallId ?? `tool_${restoredCount}`;
+          const restoredStatus = resolveRestoredToolStatus(callId, Boolean(m.isError), safeToolContent);
+          const storeAsError = restoredStatus === 'error' || restoredStatus === 'cancelled';
+          restoredMessages.push({
+            id: `restored_${snap.snapshotId}_${restoredCount}`,
+            sessionId: p.sessionId,
+            role: 'system',
+            content: safeToolContent,
+            deliveryState: 'sent',
+            tools: [{
+              callId,
+              toolName: m.toolName ?? 'tool_result',
+              status: restoredStatus,
+              label: m.toolName ? redactLocalText(m.toolName, secretVals) : `Tool result (${callId})`,
+              ...(storeAsError
+                ? { error: safeToolContent.slice(0, 2000) }
+                : { detail: safeToolContent.slice(0, 2000) }),
+              startedAt: ts,
+              finishedAt: ts,
+            }],
+            createdAt: ts,
+            updatedAt: ts,
+          });
+          restoredCount += 1;
+          continue;
+        }
+        const ts = now + restoredCount;
+        const toolsList: ToolActivitySummary[] | undefined = m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0
+          ? m.toolCalls.map((tc) => {
+              const out = toolResultsByCallId.get(tc.id);
+              const safeText = out !== undefined ? redactLocalText(out.content, secretVals).slice(0, 2000) : undefined;
+              const restoredStatus = resolveRestoredToolStatus(tc.id, Boolean(out?.isError), safeText);
+              const storeAsError = restoredStatus === 'error' || restoredStatus === 'cancelled';
+              return {
+                callId: tc.id,
+                toolName: tc.name,
+                status: restoredStatus,
+                label: redactLocalText(tc.name, secretVals),
+                ...(safeText !== undefined
+                  ? (storeAsError ? { error: safeText } : { detail: safeText })
+                  : {}),
+                startedAt: ts,
+                finishedAt: ts,
+              };
+            })
+          : undefined;
+        const preservedAttachments = extractValidAttachments(m.attachments);
+        restoredMessages.push({
+          id: `restored_${snap.snapshotId}_${restoredCount}`,
+          sessionId: p.sessionId,
+          role: m.role,
+          content: redactLocalText(m.content, secretVals),
+          deliveryState: 'sent',
+          ...(preservedAttachments ? { attachments: preservedAttachments } : {}),
+          ...(toolsList ? { tools: toolsList } : {}),
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        restoredCount += 1;
+      }
+      if (live.daemonStopped || sink.isClosed()) {
+        throw new Error('Daemon is shutting down');
+      }
+      const liveSess = sink.getSession(p.sessionId);
+      if (!liveSess) {
+        throw new Error(`Session "${p.sessionId}" was deleted during compaction restore`);
+      }
+      if (liveSess.status !== 'idle' || Boolean(liveSess.activeTurnId)) {
+        throw new Error(`Cannot commit compaction restore for session "${p.sessionId}": status changed to "${liveSess.status}"`);
+      }
+      const batch: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [
+        {
+          sessionId: p.sessionId,
+          event: {
+            type: 'session.rewound',
+            sessionId: p.sessionId,
+            clearAll: true,
+            removedCount: prevCount,
+          },
+        },
+        ...restoredMessages.map((message) => ({
+          sessionId: p.sessionId,
+          event: {
+            type: 'message.upserted' as const,
+            message,
+          },
+        })),
+        {
+          sessionId: p.sessionId,
+          event: {
+            type: 'session.updated',
+            session: { ...liveSess, updatedAt: now },
+          },
+        },
+      ];
+      const active = activeDriverSessions.get(p.sessionId);
+      if (active) {
+        activeDriverSessions.delete(p.sessionId);
+      }
+      sink.commit(batch);
+      pendingContextEdits.delete(p.sessionId);
+      if (active) {
+        await active.session.stop().catch(() => {});
+      }
+      await nativeDriver.evictSession(p.sessionId).catch(() => {});
+      return { ok: true, snapshotId: snap.snapshotId, restoredMessages: restoredCount };
+    }),
+  });
+}

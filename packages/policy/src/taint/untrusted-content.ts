@@ -220,8 +220,9 @@ export function grantOwnerApproval(input: {
   readonly ttlMs?: number | undefined;
   readonly nowMs?: number | undefined;
 }): OwnerApproval {
-  const now = input.nowMs ?? Date.now();
-  const ttlMs = Math.max(5_000, Math.min(30 * 60_000, input.ttlMs ?? 5 * 60_000));
+  const now = typeof input.nowMs === 'number' && Number.isFinite(input.nowMs) ? input.nowMs : Date.now();
+  const rawTtl = typeof input.ttlMs === 'number' && Number.isFinite(input.ttlMs) ? input.ttlMs : 5 * 60_000;
+  const ttlMs = Math.max(5_000, Math.min(30 * 60_000, rawTtl));
   return {
     id: `oa_${randomUUID().slice(0, 12)}`,
     action: input.action,
@@ -245,8 +246,17 @@ export function checkOwnerApproval(
 ): ApprovalMismatch {
   if (!approval) return { ok: false, reason: 'Missing owner approval grant' };
   if (approval.used) return { ok: false, reason: 'Owner approval grant was already consumed' };
+  if (typeof approval.grantedAt !== 'number' || !Number.isFinite(approval.grantedAt)) {
+    return { ok: false, reason: 'Owner approval grant has invalid timestamp' };
+  }
+  if (typeof approval.expiresAt !== 'number' || !Number.isFinite(approval.expiresAt)) {
+    return { ok: false, reason: 'Owner approval grant has invalid expiry' };
+  }
+  if (expected.nowMs !== undefined && (typeof expected.nowMs !== 'number' || !Number.isFinite(expected.nowMs))) {
+    return { ok: false, reason: 'Invalid current timestamp for owner approval check' };
+  }
   const now = expected.nowMs ?? Date.now();
-  if (now > approval.expiresAt) return { ok: false, reason: 'Owner approval grant expired' };
+  if (!(now <= approval.expiresAt)) return { ok: false, reason: 'Owner approval grant expired' };
   if (approval.action !== expected.action) {
     return { ok: false, reason: `Owner approval action mismatch (${approval.action} != ${expected.action})` };
   }

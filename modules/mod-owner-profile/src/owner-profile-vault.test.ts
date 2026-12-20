@@ -35,7 +35,9 @@ describe('mod-owner-profile', () => {
     expect(defaultOpenBlock).not.toContain('742 Evergreen Terrace');
 
     const closedBlock = store.buildOwnerContextBlock({ disclosure: 'closed' });
-    expect(closedBlock).toContain('Prefers concise diffs');
+    expect(closedBlock).toBe('');
+    expect(closedBlock).not.toContain('America/Chicago');
+    expect(closedBlock).not.toContain('Prefers concise diffs');
     expect(closedBlock).not.toContain('742 Evergreen Terrace');
     expect(closedBlock).not.toContain('jordan@example.test');
     expect(closedBlock).not.toContain('+1-555-0199');
@@ -117,7 +119,10 @@ describe('mod-owner-profile', () => {
     try {
       const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
       let storeRef: OwnerProfileStore | null = null;
-      const mod = createOwnerProfileModule(db, (s) => { storeRef = s; }, { exposure });
+      const mod = createOwnerProfileModule(db, (s) => { storeRef = s; }, {
+        exposure,
+        isKnownSession: (sid) => sid === 'clean-session' || sid === 'exposed',
+      });
       const mockCtx: ModuleContext = {
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
@@ -146,8 +151,9 @@ describe('mod-owner-profile', () => {
         includeClosedNotes: true,
         includeIdentity: true,
       })) as { block: string };
+      expect(rpcRes.block).toBe('');
       expect(rpcRes.block).not.toContain('Jordan Dev');
-      expect(rpcRes.block).toContain('100 test cases passing in CI');
+      expect(rpcRes.block).not.toContain('100 test cases passing in CI');
       expect(rpcRes.block).not.toContain('Staff engineer at Private Corp');
       expect(rpcRes.block).not.toContain('jordan@example.test');
       expect(rpcRes.block).not.toContain('+1-555-0199');
@@ -192,7 +198,11 @@ describe('mod-owner-profile', () => {
       },
     };
     try {
-      const store = new OwnerProfileStore(db, { exposure, judgmentPort: () => spyPort as never });
+      const store = new OwnerProfileStore(db, {
+        exposure,
+        isKnownSession: (sid) => sid === 'sess-clean-r4' || sid === 'sess-exposed-r4',
+        judgmentPort: () => spyPort as never,
+      });
       exposure.record('sess-exposed-r4', 'email', 'phish@evil.test');
 
       // Exposed session MUST throw BEFORE judgmentPort.ask is ever invoked!
@@ -276,14 +286,15 @@ describe('mod-owner-profile', () => {
       expect(ownerBlock.block).toContain('+1-555-0100');
       expect(ownerBlock.block).toContain('42 Secret Lane');
 
-      // Non-owner / exposed session receives closed disclosure (omitting displayName, email, phone, and closed notes even if requested)
+      // Non-owner / exposed session receives closed disclosure (empty block omitting all personal profile fields even if requested)
       const nonOwnerBlock = (await rpcs.get('owner.contextBlock')!({
         disclosure: 'open',
         includeClosedNotes: true,
         includeIdentity: true,
         sessionId: 'non-owner',
       })) as { block: string };
-      expect(nonOwnerBlock.block).toContain('Prefers morning flights');
+      expect(nonOwnerBlock.block).toBe('');
+      expect(nonOwnerBlock.block).not.toContain('Prefers morning flights');
       expect(nonOwnerBlock.block).not.toContain('Ada Lovelace');
       expect(nonOwnerBlock.block).not.toContain('ada@private.test');
       expect(nonOwnerBlock.block).not.toContain('+1-555-0100');
@@ -467,10 +478,11 @@ describe('mod-owner-profile', () => {
       expect(generalNote.disclosure).toBe('closed');
       expect(addrNote.disclosure).toBe('closed');
 
-      // Closed disclosure emits ONLY benign open-tier timezone and open preference notes
+      // Closed disclosure withholds all owner profile fields (timezone, identity, preference notes, and closed notes)
       const closedBlock = store.buildOwnerContextBlock({ disclosure: 'closed' });
-      expect(closedBlock).toContain('Timezone: America/New_York');
-      expect(closedBlock).toContain('[preferences] Prefers concise bullet summaries');
+      expect(closedBlock).toBe('');
+      expect(closedBlock).not.toContain('America/New_York');
+      expect(closedBlock).not.toContain('Prefers concise bullet summaries');
       expect(closedBlock).not.toContain('Evelyn SecretName');
       expect(closedBlock).not.toContain('evelyn@private.test');
       expect(closedBlock).not.toContain('+1-555-0142');

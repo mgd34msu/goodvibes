@@ -2,6 +2,7 @@ import { checkReading } from '../batteries/battery.ts';
 import { checkEachFixture, decisionHeader, fixtureCheck, type FixtureCheck, type NamedDecision } from '../batteries/decision.ts';
 import { askAs, recordAction, recordReadings, type CallOptions, type PatternHeader } from '../batteries/asking.ts';
 import { choice, noul, type ChoiceResponse, type JudgmentPort, type NoulResponse, type Question } from '../port/types.ts';
+import { captureChoiceAnswer } from '../port/answers.ts';
 import { LIMITS } from '../port/limits.ts';
 import { assertBand, type YesNoBand } from '../readings/bands.ts';
 import { readYesNo, type YesNoReading } from '../readings/readings.ts';
@@ -60,14 +61,17 @@ const LOGGED_TOP_ITEMS = 5;
 function assertItems(decision: string, items: readonly Item[]): void {
   const inRange = items.length >= MIN_EXISTENCE_ITEMS && items.length <= MAX_EXISTENCE_ITEMS;
   if (!inRange) throw new RangeError(`existence ${decision}: needs ${MIN_EXISTENCE_ITEMS} to ${MAX_EXISTENCE_ITEMS} items, got ${items.length}; filter or rerank first`);
+  if (items.some((item) => item.id.trim().length === 0)) throw new RangeError(`existence ${decision}: item ids must be nonempty`);
   if (new Set(items.map((item) => item.id)).size !== items.length) throw new RangeError(`existence ${decision}: item ids must be unique`);
 }
 
 // The query sits in the state beside the items; the questions name it by
 // path, so they are the same for every call and the log keeps no query text.
 function existenceQuestions(items: readonly Item[]): Record<string, Question> {
+  const options: Record<string, null> = Object.create(null) as Record<string, null>;
+  for (const item of items) options[item.id] = null;
   return {
-    where: choice('Which item in `items` contains the answer to `query`?', Object.fromEntries(items.map((item) => [item.id, null]))),
+    where: choice('Which item in `items` (identified by its `id`) contains the answer to `query`?', options),
     exists: noul('Does any item in `items` address or answer `query`?', {
       true: 'At least one item states or directly implies the answer.',
       false: 'No item addresses this.',
@@ -76,7 +80,9 @@ function existenceQuestions(items: readonly Item[]): Record<string, Question> {
 }
 
 function rankItems(items: readonly Item[], probabilities: Readonly<Record<string, number>>): RankedItem[] {
-  return items.map((item) => ({ id: item.id, relevance: probabilities[item.id] ?? 0 })).sort((a, b) => b.relevance - a.relevance);
+  return items
+    .map((item) => ({ id: item.id, relevance: Object.hasOwn(probabilities, item.id) ? probabilities[item.id]! : 0 }))
+    .sort((a, b) => b.relevance - a.relevance);
 }
 
 function fixtureChecks(fixture: ExistenceFixture, found: ExistenceResult): FixtureCheck[] {
@@ -98,11 +104,14 @@ export function defineExistence(spec: ExistenceSpec): Existence {
     ...header,
     async find(port, query, items, options = {}) {
       assertItems(spec.name, items);
-      const state = { query, items: items.map((item) => `${item.id}| ${item.text}`).join('\n') };
+      const state = { query, items: items.map(({ id, text }) => ({ id, text })) };
       const result = await askAs(port, spec, 'existence', state, existenceQuestions(items), options);
-      const { where, exists: existsAnswer } = result.answers as { readonly where: ChoiceResponse; readonly exists: NoulResponse };
-      const exists = readYesNo(existsAnswer, spec.band);
-      const ranked = rankItems(items, where.probabilities);
+      const rawAnswers = result.answers && typeof result.answers === 'object' ? (result.answers as Readonly<Record<string, unknown>>) : undefined;
+      const where = rawAnswers && Object.hasOwn(rawAnswers, 'where') ? rawAnswers['where'] : undefined;
+      const existsAnswer = rawAnswers && Object.hasOwn(rawAnswers, 'exists') ? rawAnswers['exists'] : undefined;
+      const exists = readYesNo(existsAnswer as NoulResponse, spec.band);
+      const capturedWhere = captureChoiceAnswer(where as ChoiceResponse, items.map((item) => item.id));
+      const ranked = rankItems(items, capturedWhere.probabilities);
       const answer = exists.verdict === 'yes' ? ranked[0]?.id : undefined;
       recordReadings(port, result, { exists, answer: answer ?? null, top: ranked.slice(0, LOGGED_TOP_ITEMS) });
       return { exists, ranked, answer, decisionId: result.decisionId, recordAction: (action) => recordAction(port, result.decisionId, action) };

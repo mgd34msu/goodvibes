@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Calendar, CreditCard, Gift, Heart, Home, Mail, Send, Trash2, User } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { ConfirmDialog } from './Overlays.tsx';
 
 type PersonalTab = 'mail' | 'calendar' | 'occasions' | 'checkins' | 'payments' | 'home' | 'profile';
 
@@ -72,69 +74,168 @@ export function PersonalView(props: {
   const [haDomain, setHaDomain] = useState('light');
   const [haService, setHaService] = useState('toggle');
   const [haEntityId, setHaEntityId] = useState('');
+  const [sendingEmail, setSendingEmail] = useState(false);
+  const [callingHaService, setCallingHaService] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<{
+    readonly title: string;
+    readonly message: string;
+    readonly confirmLabel: string;
+    readonly danger?: boolean | undefined;
+    readonly run: () => Promise<void>;
+  } | null>(null);
   const loadGenRef = useRef(0);
+  const emailReadGenRef = useRef(0);
+  const payCheckGenRef = useRef(0);
+  const budgetGenRef = useRef(0);
+  const sendingEmailRef = useRef(false);
+  const callingHaServiceRef = useRef(false);
+  const mountedRef = useRef(true);
+  const activeClientRef = useRef<GoodVibesClient | null>(client);
+  activeClientRef.current = client;
+  const activeTabRef = useRef<PersonalTab>(tab);
+  activeTabRef.current = tab;
+  const prevClientRef = useRef<GoodVibesClient | null>(client);
+  const hostGenRef = useRef(0);
+  const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
+    mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+  const notifyRpcErr = (err: unknown): void => {
+    if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
+  };
 
-  const loadTab = async (): Promise<void> => {
-    if (!client) return;
-    const targetTab = tab;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      hostGenRef.current += 1;
+      loadGenRef.current += 1;
+      emailReadGenRef.current += 1;
+      payCheckGenRef.current += 1;
+      budgetGenRef.current += 1;
+      sendingEmailRef.current = false;
+      callingHaServiceRef.current = false;
+    };
+  }, []);
+
+  const runGuardedMutation = async <T = unknown>(
+    fn: (reqClient: GoodVibesClient) => Promise<T>,
+    onSuccess?: (result: T) => void | Promise<void>,
+  ): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
+    try {
+      const res = await fn(reqClient);
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
+      if (onSuccess) await onSuccess(res);
+    } catch (err) {
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+    }
+  };
+
+  useEffect(() => {
+    if (prevClientRef.current !== client) {
+      prevClientRef.current = client;
+      hostGenRef.current += 1;
+      loadGenRef.current += 1;
+      emailReadGenRef.current += 1;
+      payCheckGenRef.current += 1;
+      budgetGenRef.current += 1;
+      sendingEmailRef.current = false;
+      callingHaServiceRef.current = false;
+      setSendingEmail(false);
+      setCallingHaService(false);
+      setDisabledMod(null);
+      setConfirmAction(null);
+      setEmails([]);
+      setSelectedEmail(null);
+      setEvents([]);
+      setOccasions([]);
+      setCheckins([]);
+      setCards([]);
+      setAddresses([]);
+      setStandingRules([]);
+      setBudgetView(null);
+      setRuleProfileId('');
+      setHaStates([]);
+      setHaUrl('');
+      setHaToken('');
+      setHaEntityId('');
+      setOwnerName('');
+      setOwnerEmail('');
+      setOwnerTz('');
+      setPayCheckResult('');
+    }
+  }, [client]);
+
+  const loadTab = async (expectedTab: PersonalTab = tab): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient || activeClientRef.current !== reqClient) return;
+    if (activeTabRef.current !== expectedTab) return;
+    const reqHostGen = hostGenRef.current;
+    const targetTab = expectedTab;
     const reqGen = ++loadGenRef.current;
     setDisabledMod(null);
     try {
       if (targetTab === 'mail') {
-        const res = await client.call<{ messages: typeof emails }>('email.list', {});
-        if (reqGen !== loadGenRef.current) return;
+        const res = await reqClient.call<{ messages: typeof emails }>('email.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setEmails(res.messages ?? []);
       } else if (targetTab === 'calendar') {
         const fromIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
         const toIso = new Date(Date.now() + 365 * 86_400_000).toISOString();
-        const res = await client.call<{ events: typeof events }>('calendar.range', { fromIso, toIso });
-        if (reqGen !== loadGenRef.current) return;
+        const res = await reqClient.call<{ events: typeof events }>('calendar.range', { fromIso, toIso });
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setEvents(res.events ?? []);
       } else if (targetTab === 'occasions') {
-        const res = await client.call<{ occasions: typeof occasions }>('occasions.list', {});
-        if (reqGen !== loadGenRef.current) return;
+        const res = await reqClient.call<{ occasions: typeof occasions }>('occasions.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setOccasions(res.occasions ?? []);
       } else if (targetTab === 'checkins') {
-        const res = await client.call<{ checkins: typeof checkins }>('checkins.list', {});
-        if (reqGen !== loadGenRef.current) return;
+        const res = await reqClient.call<{ checkins: typeof checkins }>('checkins.list', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setCheckins(res.checkins ?? []);
       } else if (targetTab === 'payments') {
         const [profRes, addrRes, ruleRes] = await Promise.all([
-          client.call<{ profiles: typeof cards }>('payments.listProfiles', {}),
-          client.call<{ addresses: typeof addresses }>('payments.addresses.list', {}).catch(() => ({ addresses: [] })),
-          client.call<{ rules: typeof standingRules }>('payments.standing.list', {}).catch(() => ({ rules: [] })),
+          reqClient.call<{ profiles: typeof cards }>('payments.listProfiles', {}),
+          reqClient.call<{ addresses: typeof addresses }>('payments.addresses.list', {}).catch(() => ({ addresses: [] })),
+          reqClient.call<{ rules: typeof standingRules }>('payments.standing.list', {}).catch(() => ({ rules: [] })),
         ]);
-        if (reqGen !== loadGenRef.current) return;
-        setCards(profRes.profiles ?? []);
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+        const profiles = profRes.profiles ?? [];
+        setCards(profiles);
         setAddresses(addrRes.addresses ?? []);
         setStandingRules(ruleRes.rules ?? []);
-        if (!ruleProfileId && profRes.profiles?.[0]) setRuleProfileId(profRes.profiles[0].id);
+        setRuleProfileId((prev) => (prev && profiles.some((p) => p.id === prev) ? prev : (profiles[0]?.id ?? '')));
       } else if (targetTab === 'profile') {
-        const res = await client.call<{ profile: { displayName?: string; email?: string; timezone?: string } | null }>('owner.get', {});
-        if (reqGen !== loadGenRef.current) return;
+        const res = await reqClient.call<{ profile: { displayName?: string; email?: string; timezone?: string } | null }>('owner.get', {});
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setOwnerName(res.profile?.displayName ?? '');
         setOwnerEmail(res.profile?.email ?? '');
         setOwnerTz(res.profile?.timezone ?? '');
       } else if (targetTab === 'home') {
         try {
-          const res = await client.call<{ states: typeof haStates }>('ha.states', {});
-          if (reqGen !== loadGenRef.current) return;
+          const res = await reqClient.call<{ states: typeof haStates }>('ha.states', {});
+          if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
           setHaStates(res.states ?? []);
         } catch (err) {
-          if (reqGen !== loadGenRef.current) return;
+          if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
           if (isRpcNotFound(err)) throw err;
           // Home Assistant not configured yet (module IS enabled)
           setHaStates([]);
         }
       }
     } catch (err) {
-      if (reqGen !== loadGenRef.current) return;
+      if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
       if (isRpcNotFound(err)) setDisabledMod(PERSONAL_MODS[targetTab]);
-      else onNotify(errMsg(err), 'error');
+      else notifyRpcErr(err);
     }
   };
 
   useEffect(() => {
+    setConfirmAction(null);
+    emailReadGenRef.current += 1;
+    payCheckGenRef.current += 1;
+    budgetGenRef.current += 1;
     if (state.connection === 'connected') void loadTab();
     return () => {
       loadGenRef.current += 1;
@@ -142,15 +243,30 @@ export function PersonalView(props: {
   }, [tab, state.connection, client]);
 
   const enableMod = async (modId: string): Promise<void> => {
-    if (!client) return;
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
     try {
-      await client.call('modules.setEnabled', { moduleId: modId, enabled: true });
+      await reqClient.call('modules.setEnabled', { moduleId: modId, enabled: true });
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
       onNotify(`Enabled ${modId}`, 'success');
       await loadTab();
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
     }
   };
+
+  const parsedEvStartMs = evStart.trim() ? Date.parse(evStart) : NaN;
+  const evStartValid = Number.isFinite(parsedEvStartMs);
+  const parsedOccMonth = occMonth.trim() ? Number(occMonth) : NaN;
+  const parsedOccDay = occDay.trim() ? Number(occDay) : NaN;
+  const occDateValid =
+    Number.isInteger(parsedOccMonth) && parsedOccMonth >= 1 && parsedOccMonth <= 12
+    && Number.isInteger(parsedOccDay) && parsedOccDay >= 1 && parsedOccDay <= 31;
+  const parsedPayLimit = payLimit.trim() ? Number(payLimit) : NaN;
+  const payLimitValid = Number.isFinite(parsedPayLimit) && parsedPayLimit > 0;
+  const parsedPayCheckAmt = payCheckAmt.trim() ? Number(payCheckAmt) : NaN;
+  const payCheckAmtValid = Number.isFinite(parsedPayCheckAmt) && parsedPayCheckAmt > 0;
 
   return (
     <div className="gv-dest-root">
@@ -194,23 +310,26 @@ export function PersonalView(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!evTitle.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      const start = new Date(evStart);
-                      const end = new Date(start.getTime() + 3_600_000);
-                      await client.call('calendar.upsert', {
+                  disabled={!evTitle.trim() || !evStartValid}
+                  onClick={() => {
+                    if (!evStartValid) {
+                      onNotify('Enter a valid event date and time', 'error');
+                      return;
+                    }
+                    const start = new Date(parsedEvStartMs);
+                    const end = new Date(parsedEvStartMs + 3_600_000);
+                    void runGuardedMutation(
+                      (c) => c.call('calendar.upsert', {
                         title: evTitle.trim(),
                         startIso: start.toISOString(),
                         endIso: end.toISOString(),
-                      });
-                      setEvTitle('');
-                      await loadTab();
-                      onNotify('Created calendar event', 'success');
-                    } catch (err) {
-                      onNotify(errMsg(err), 'error');
-                    }
+                      }),
+                      async () => {
+                        setEvTitle('');
+                        await loadTab();
+                        onNotify('Created calendar event', 'success');
+                      },
+                    );
                   }}
                 >
                   Add Event
@@ -229,9 +348,14 @@ export function PersonalView(props: {
                       type="button"
                       className="gv-btn"
                       onClick={async () => {
-                        if (!client) return;
+                        const reqClient = client;
+                        if (!reqClient) return;
+                        const reqHostGen = hostGenRef.current;
                         try {
-                          const res = await client.call<{ ics: string }>('calendar.exportIcs', {});
+                          const fromIso = new Date(Date.now() - 365 * 86_400_000).toISOString();
+                          const toIso = new Date(Date.now() + 365 * 86_400_000).toISOString();
+                          const res = await reqClient.call<{ ics: string }>('calendar.exportIcs', { fromIso, toIso });
+                          if (!isCurrentHost(reqClient, reqHostGen)) return;
                           const blob = new Blob([res.ics], { type: 'text/calendar' });
                           const url = URL.createObjectURL(blob);
                           const a = document.createElement('a');
@@ -240,7 +364,9 @@ export function PersonalView(props: {
                           a.click();
                           setTimeout(() => URL.revokeObjectURL(url), 1000);
                           onNotify('Exported calendar ICS', 'success');
-                        } catch (err) { onNotify(errMsg(err), 'error'); }
+                        } catch (err) {
+                          if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                        }
                       }}
                     >
                       Export ICS
@@ -290,7 +416,13 @@ export function PersonalView(props: {
                         type="button"
                         className="gv-icon-btn"
                         title="Delete event"
-                        onClick={() => void client?.call('calendar.delete', { id: e.id }).then(loadTab).catch((err) => onNotify(errMsg(err), 'error'))}
+                        onClick={() => setConfirmAction({
+                          title: 'Delete Calendar Event?',
+                          message: `Delete calendar event "${e.title}"?`,
+                          confirmLabel: 'Delete Event',
+                          danger: true,
+                          run: () => runGuardedMutation((c) => c.call('calendar.delete', { id: e.id }), () => loadTab()),
+                        })}
                       >
                         <Trash2 size={13} />
                       </button>
@@ -309,14 +441,13 @@ export function PersonalView(props: {
                   <button
                     type="button"
                     className="gv-btn"
-                    onClick={async () => {
-                      if (!client) return;
-                      try {
-                        const res = await client.call<{ synced: number; provider: string }>('email.sync', { limit: 15 });
+                    onClick={() => void runGuardedMutation(
+                      (c) => c.call<{ synced: number; provider: string }>('email.sync', { limit: 15 }),
+                      async (res) => {
                         await loadTab();
                         onNotify(`Synced ${res.synced} message(s) (${res.provider})`, 'success');
-                      } catch (err) { onNotify(errMsg(err), 'error'); }
-                    }}
+                      },
+                    )}
                   >
                     Sync Inbox
                   </button>
@@ -327,18 +458,30 @@ export function PersonalView(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!mailTo.trim() || !mailSubject.trim()}
+                  disabled={sendingEmail || !mailTo.trim() || !mailSubject.trim()}
                   onClick={async () => {
-                    if (!client) return;
+                    const reqClient = client;
+                    if (!reqClient || sendingEmailRef.current) return;
+                    const reqHostGen = hostGenRef.current;
+                    sendingEmailRef.current = true;
+                    setSendingEmail(true);
                     try {
-                      await client.call('email.send', { to: mailTo.trim(), subject: mailSubject.trim(), body: mailBody });
+                      await reqClient.call('email.send', { to: mailTo.trim(), subject: mailSubject.trim(), body: mailBody });
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setMailTo(''); setMailSubject(''); setMailBody('');
                       await loadTab();
-                      onNotify('Sent email', 'success');
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
+                      if (isCurrentHost(reqClient, reqHostGen)) onNotify('Sent email', 'success');
+                    } catch (err) {
+                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                    } finally {
+                      if (isCurrentHost(reqClient, reqHostGen)) {
+                        sendingEmailRef.current = false;
+                        setSendingEmail(false);
+                      }
+                    }
                   }}
                 >
-                  <Send size={13} /> Send Email
+                  <Send size={13} /> {sendingEmail ? 'Sending…' : 'Send Email'}
                 </button>
               </div>
               <div className="gv-card">
@@ -354,15 +497,25 @@ export function PersonalView(props: {
                           type="button"
                           className="gv-btn"
                           onClick={async () => {
-                            if (!client) return;
+                            const reqClient = client;
+                            if (!reqClient) return;
+                            const reqHostGen = hostGenRef.current;
+                            const reqGen = ++emailReadGenRef.current;
                             try {
-                              const full = await client.call<{ id: string; fromAddr: string; toAddr?: string; subject: string; body: string; createdAt?: number } | null>(
+                              const full = await reqClient.call<{ id: string; fromAddr: string; toAddr?: string; subject: string; body: string; createdAt?: number } | null>(
                                 'email.read',
                                 { id: em.id },
                               );
-                              if (full) setSelectedEmail(full);
+                              if (
+                                reqGen === emailReadGenRef.current
+                                && activeTabRef.current === 'mail'
+                                && isCurrentHost(reqClient, reqHostGen)
+                                && full
+                              ) {
+                                setSelectedEmail(full);
+                              }
                             } catch (err) {
-                              onNotify(errMsg(err), 'error');
+                              if (reqGen === emailReadGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                             }
                           }}
                         >
@@ -415,17 +568,20 @@ export function PersonalView(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!occTitle.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('occasions.save', { title: occTitle.trim(), month: Number(occMonth), day: Number(occDay) });
-                      setOccTitle('');
-                      await loadTab();
-                      onNotify('Saved occasion', 'success');
-                    } catch (err) {
-                      onNotify(errMsg(err), 'error');
+                  disabled={!occTitle.trim() || !occDateValid}
+                  onClick={() => {
+                    if (!occDateValid) {
+                      onNotify('Enter a valid month (1-12) and day (1-31)', 'error');
+                      return;
                     }
+                    void runGuardedMutation(
+                      (c) => c.call('occasions.save', { title: occTitle.trim(), month: parsedOccMonth, day: parsedOccDay }),
+                      async () => {
+                        setOccTitle('');
+                        await loadTab();
+                        onNotify('Saved occasion', 'success');
+                      },
+                    );
                   }}
                 >
                   Save Occasion
@@ -438,7 +594,18 @@ export function PersonalView(props: {
                     <strong>{o.title}</strong>
                     <div className="gv-row">
                       <span className="gv-pill">{o.month}/{o.day}</span>
-                      <button type="button" className="gv-icon-btn" onClick={() => void client?.call('occasions.delete', { id: o.id }).then(loadTab).catch((e) => onNotify(errMsg(e), 'error'))}>
+                      <button
+                        type="button"
+                        className="gv-icon-btn"
+                        aria-label={`Delete occasion ${o.title}`}
+                        onClick={() => setConfirmAction({
+                          title: 'Delete Occasion?',
+                          message: `Delete saved occasion "${o.title}" (${o.month}/${o.day})?`,
+                          confirmLabel: 'Delete',
+                          danger: true,
+                          run: () => runGuardedMutation((c) => c.call('occasions.delete', { id: o.id }), () => loadTab()),
+                        })}
+                      >
                         <Trash2 size={12} />
                       </button>
                     </div>
@@ -458,20 +625,17 @@ export function PersonalView(props: {
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={!ciNote.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('checkins.record', {
-                        ...(ciMood.trim() ? { mood: ciMood.trim() } : {}),
-                        note: ciNote.trim(),
-                      });
+                  onClick={() => void runGuardedMutation(
+                    (c) => c.call('checkins.record', {
+                      ...(ciMood.trim() ? { mood: ciMood.trim() } : {}),
+                      note: ciNote.trim(),
+                    }),
+                    async () => {
                       setCiNote('');
                       await loadTab();
                       onNotify('Recorded check-in', 'success');
-                    } catch (err) {
-                      onNotify(errMsg(err), 'error');
-                    }
-                  }}
+                    },
+                  )}
                 >
                   Save Check-In
                 </button>
@@ -484,7 +648,18 @@ export function PersonalView(props: {
                       <span className="gv-pill">{c.mood ?? 'note'}</span>
                       <div className="gv-row">
                         <span className="gv-muted" style={{ fontSize: 11 }}>{new Date(c.createdAt).toLocaleString()}</span>
-                        <button type="button" className="gv-icon-btn" onClick={() => void client?.call('checkins.delete', { id: c.id }).then(loadTab).catch((e) => onNotify(errMsg(e), 'error'))}>
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
+                          aria-label="Delete check-in"
+                          onClick={() => setConfirmAction({
+                            title: 'Delete Check-In?',
+                            message: 'Permanently delete this operator check-in entry?',
+                            confirmLabel: 'Delete',
+                            danger: true,
+                            run: () => runGuardedMutation((reqClient) => reqClient.call('checkins.delete', { id: c.id }), () => loadTab()),
+                          })}
+                        >
                           <Trash2 size={12} />
                         </button>
                       </div>
@@ -510,22 +685,27 @@ export function PersonalView(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!payLabel.trim() || payLast4.length !== 4}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('payments.registerProfile', {
+                  disabled={!payLabel.trim() || payLast4.length !== 4 || !payLimitValid}
+                  onClick={() => {
+                    if (!payLimitValid) {
+                      onNotify('Spend limit must be a positive USD amount', 'error');
+                      return;
+                    }
+                    void runGuardedMutation(
+                      (c) => c.call('payments.registerProfile', {
                         label: payLabel.trim(),
                         brand: payBrand.trim() || 'Card',
                         last4: payLast4,
                         expMonth: 12,
                         expYear: new Date().getFullYear() + 3,
-                        spendLimitUsd: Number(payLimit) || 100,
-                      });
-                      setPayLabel(''); setPayLast4('');
-                      await loadTab();
-                      onNotify('Registered tokenized payment profile', 'success');
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
+                        spendLimitUsd: parsedPayLimit,
+                      }),
+                      async () => {
+                        setPayLabel(''); setPayLast4('');
+                        await loadTab();
+                        onNotify('Registered tokenized payment profile', 'success');
+                      },
+                    );
                   }}
                 >
                   Register Profile
@@ -544,15 +724,23 @@ export function PersonalView(props: {
                       <button
                         type="button"
                         className="gv-btn"
+                        disabled={!payCheckAmtValid}
                         onClick={async () => {
-                          if (!client) return;
+                          const reqClient = client;
+                          if (!reqClient || !payCheckAmtValid) return;
+                          const reqHostGen = hostGenRef.current;
+                          const reqGen = ++payCheckGenRef.current;
                           try {
-                            const res = await client.call<{ allowed: boolean; reason: string }>('payments.checkSpendCap', {
+                            const res = await reqClient.call<{ allowed: boolean; reason: string }>('payments.checkSpendCap', {
                               profileId: c.id,
-                              amountUsd: Number(payCheckAmt) || 1,
+                              amountUsd: parsedPayCheckAmt,
                             });
-                            setPayCheckResult(`${c.label}: ${res.allowed ? 'ALLOWED' : 'BLOCKED'} — ${res.reason}`);
-                          } catch (err) { onNotify(errMsg(err), 'error'); }
+                            if (reqGen === payCheckGenRef.current && activeTabRef.current === 'payments' && isCurrentHost(reqClient, reqHostGen)) {
+                              setPayCheckResult(`${c.label}: ${res.allowed ? 'ALLOWED' : 'BLOCKED'} — ${res.reason}`);
+                            }
+                          } catch (err) {
+                            if (reqGen === payCheckGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                          }
                         }}
                       >
                         Check Cap
@@ -561,20 +749,44 @@ export function PersonalView(props: {
                         type="button"
                         className="gv-btn"
                         onClick={async () => {
-                          if (!client) return;
+                          const reqClient = client;
+                          if (!reqClient) return;
+                          const reqHostGen = hostGenRef.current;
+                          const reqGen = ++budgetGenRef.current;
                           try {
-                            const status = await client.call<{
+                            const status = await reqClient.call<{
                               dailySpentUsd: number;
                               monthlySpentUsd: number;
                               recent: Array<{ id: string; merchant: string; amountUsd: number; createdAt: number }>;
                             }>('payments.budgetStatus', { profileId: c.id });
-                            setBudgetView({ profileLabel: c.label, ...status });
-                          } catch (err) { onNotify(errMsg(err), 'error'); }
+                            if (reqGen === budgetGenRef.current && activeTabRef.current === 'payments' && isCurrentHost(reqClient, reqHostGen)) {
+                              setBudgetView({ profileLabel: c.label, ...status });
+                            }
+                          } catch (err) {
+                            if (reqGen === budgetGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                          }
                         }}
                       >
                         Budget
                       </button>
-                      <button type="button" className="gv-icon-btn" onClick={() => void client?.call('payments.deleteProfile', { id: c.id }).then(loadTab).catch((e) => onNotify(errMsg(e), 'error'))}>
+                      <button
+                        type="button"
+                        className="gv-icon-btn"
+                        aria-label={`Delete payment profile ${c.label}`}
+                        onClick={() => setConfirmAction({
+                          title: 'Delete Payment Profile?',
+                          message: `Permanently delete tokenized payment profile "${c.label}" (•••• ${c.last4})?`,
+                          confirmLabel: 'Delete Profile',
+                          danger: true,
+                          run: () => runGuardedMutation(
+                            (reqClient) => reqClient.call('payments.deleteProfile', { id: c.id }),
+                            async () => {
+                              await loadTab();
+                              onNotify(`Deleted payment profile ${c.label}`, 'info');
+                            },
+                          ),
+                        })}
+                      >
                         <Trash2 size={12} />
                       </button>
                     </div>
@@ -617,23 +829,22 @@ export function PersonalView(props: {
                   type="button"
                   className="gv-btn"
                   disabled={!addrLabel.trim() || !addrRecipient.trim() || !addrStreet.trim() || !addrCity.trim() || !addrRegion.trim() || !addrPostal.trim() || !addrCountry.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('payments.addresses.add', {
-                        label: addrLabel.trim(),
-                        recipient: addrRecipient.trim(),
-                        street: addrStreet.trim(),
-                        city: addrCity.trim(),
-                        region: addrRegion.trim(),
-                        postalCode: addrPostal.trim(),
-                        country: addrCountry.trim(),
-                      });
+                  onClick={() => void runGuardedMutation(
+                    (c) => c.call('payments.addresses.add', {
+                      label: addrLabel.trim(),
+                      recipient: addrRecipient.trim(),
+                      street: addrStreet.trim(),
+                      city: addrCity.trim(),
+                      region: addrRegion.trim(),
+                      postalCode: addrPostal.trim(),
+                      country: addrCountry.trim(),
+                    }),
+                    async () => {
                       setAddrLabel(''); setAddrRecipient(''); setAddrStreet(''); setAddrCity(''); setAddrRegion(''); setAddrPostal('');
                       await loadTab();
                       onNotify('Saved shipping address', 'success');
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
-                  }}
+                    },
+                  )}
                 >
                   Add Shipping Address
                 </button>
@@ -655,23 +866,24 @@ export function PersonalView(props: {
                     type="button"
                     className="gv-btn"
                     disabled={!ruleMerchant.trim() || !ruleProfileId || !Number.isFinite(Number(ruleMaxAmt)) || Number(ruleMaxAmt) <= 0}
-                    onClick={async () => {
-                      if (!client) return;
+                    onClick={() => {
                       const maxAmountUsd = Number(ruleMaxAmt);
                       if (!Number.isFinite(maxAmountUsd) || maxAmountUsd <= 0) {
                         onNotify('Standing rule max amount must be a positive number', 'error');
                         return;
                       }
-                      try {
-                        await client.call('payments.standing.add', {
+                      void runGuardedMutation(
+                        (c) => c.call('payments.standing.add', {
                           merchantPattern: ruleMerchant.trim(),
                           maxAmountUsd,
                           profileId: ruleProfileId,
-                        });
-                        setRuleMerchant('');
-                        await loadTab();
-                        onNotify('Added standing merchant rule', 'success');
-                      } catch (err) { onNotify(errMsg(err), 'error'); }
+                        }),
+                        async () => {
+                          setRuleMerchant('');
+                          await loadTab();
+                          onNotify('Added standing merchant rule', 'success');
+                        },
+                      );
                     }}
                   >
                     Add Rule
@@ -696,15 +908,14 @@ export function PersonalView(props: {
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={!haUrl.trim() || !haToken.trim()}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      await client.call('ha.configure', { baseUrl: haUrl.trim(), token: haToken.trim() });
+                  onClick={() => void runGuardedMutation(
+                    (c) => c.call('ha.configure', { baseUrl: haUrl.trim(), token: haToken.trim() }),
+                    async () => {
                       setHaToken('');
                       await loadTab();
                       onNotify('Configured Home Assistant', 'success');
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
-                  }}
+                    },
+                  )}
                 >
                   Save &amp; Connect
                 </button>
@@ -717,21 +928,33 @@ export function PersonalView(props: {
                 <button
                   type="button"
                   className="gv-btn"
-                  disabled={!haDomain.trim() || !haService.trim()}
+                  disabled={callingHaService || !haDomain.trim() || !haService.trim()}
                   onClick={async () => {
-                    if (!client) return;
+                    const reqClient = client;
+                    if (!reqClient || callingHaServiceRef.current) return;
+                    const reqHostGen = hostGenRef.current;
+                    callingHaServiceRef.current = true;
+                    setCallingHaService(true);
                     try {
-                      await client.call('ha.callService', {
+                      await reqClient.call('ha.callService', {
                         domain: haDomain.trim(),
                         service: haService.trim(),
                         data: haEntityId.trim() ? { entity_id: haEntityId.trim() } : {},
                       });
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       await loadTab();
-                      onNotify(`Called ${haDomain}.${haService}`, 'success');
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
+                      if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Called ${haDomain}.${haService}`, 'success');
+                    } catch (err) {
+                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                    } finally {
+                      if (isCurrentHost(reqClient, reqHostGen)) {
+                        callingHaServiceRef.current = false;
+                        setCallingHaService(false);
+                      }
+                    }
                   }}
                 >
-                  Call Service
+                  {callingHaService ? 'Calling…' : 'Call Service'}
                 </button>
               </div>
               <div className="gv-card">
@@ -756,19 +979,14 @@ export function PersonalView(props: {
                 type="button"
                 className="gv-btn gv-btn-accent"
                 disabled={!ownerName.trim()}
-                onClick={async () => {
-                  if (!client) return;
-                  try {
-                    await client.call('owner.update', {
-                      displayName: ownerName.trim(),
-                      ...(ownerEmail.trim() ? { email: ownerEmail.trim() } : {}),
-                      ...(ownerTz.trim() ? { timezone: ownerTz.trim() } : {}),
-                    });
-                    onNotify('Saved owner profile', 'success');
-                  } catch (err) {
-                    onNotify(errMsg(err), 'error');
-                  }
-                }}
+                onClick={() => void runGuardedMutation(
+                  (c) => c.call('owner.update', {
+                    displayName: ownerName.trim(),
+                    ...(ownerEmail.trim() ? { email: ownerEmail.trim() } : {}),
+                    ...(ownerTz.trim() ? { timezone: ownerTz.trim() } : {}),
+                  }),
+                  () => onNotify('Saved owner profile', 'success'),
+                )}
               >
                 Save Owner Profile
               </button>
@@ -776,6 +994,20 @@ export function PersonalView(props: {
           )}
         </>
       )}
+
+      <ConfirmDialog
+        open={confirmAction !== null}
+        title={confirmAction?.title ?? ''}
+        message={confirmAction?.message ?? ''}
+        confirmLabel={confirmAction?.confirmLabel ?? 'Confirm'}
+        danger={confirmAction?.danger}
+        onCancel={() => setConfirmAction(null)}
+        onConfirm={() => {
+          const pending = confirmAction;
+          setConfirmAction(null);
+          if (pending) void pending.run();
+        }}
+      />
     </div>
   );
 }

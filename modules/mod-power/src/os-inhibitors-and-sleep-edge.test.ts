@@ -19,9 +19,16 @@ import {
   createPowerModule,
   createUnavailablePowerSeam,
   darwinSleepEdgeFromLogLine,
+  darwinSleepWatchArgs,
   defaultPowerChildSpawner,
   detectLinuxPowerCapabilities,
+  extractDarwinSleepWatchOwner,
+  linuxInhibitChildArgs,
+  linuxSleepMonitorArgs,
+  linuxSleepWatchOwnerMatchRule,
   parsePmsetPowerSource,
+  parsePsElapsedSeconds,
+  pidIsOwnedAndAlive,
   readLinuxPowerSource,
   reapOrphanedDarwinSleepWatchers,
   reapOrphanedLinuxPowerChildren,
@@ -420,9 +427,10 @@ describe('mod-power: contained OS backends & env sanitization', () => {
       '--why=Overnight build',
       '--mode=delay',
       '--no-ask-password',
-      'sleep',
-      'infinity',
+      'cat',
     ]);
+    // Stamps owner PID env for orphan/PID-recycling checks
+    expect(started.env['GOODVIBES_POWER_OWNER_PID']).toBe(String(process.pid));
     // Preserves non-secret D-Bus vars
     expect(started.env['DBUS_SYSTEM_BUS_ADDRESS']).toBe('unix:path=/run/dbus/system_bus_socket');
     expect(started.env['DBUS_SESSION_BUS_ADDRESS']).toBe('unix:path=/run/user/1000/bus');
@@ -1119,5 +1127,213 @@ describe('mod-power: work signals, remote policy, battery/AC, TTL leases & lazy 
     expect(fakeSeam.watcherStoppedCount()).toBe(1);
     expect(fakeSeam.activeHandles.size).toBe(0);
     expect(fakeTimers.activeCount()).toBe(0);
+  });
+});
+
+describe('mod-power: Cycle 8 hardening (#44, #45, #58, #59)', () => {
+  test('#44: Linux sleep monitor omits unrestricted org.goodvibes.SleepWatch match rule and parser fails closed on spoofed lines', () => {
+    const dbusArgs = linuxSleepMonitorArgs('dbus-monitor', 4242);
+    expect(dbusArgs).toHaveLength(2);
+    expect(dbusArgs.some((arg) => arg.includes('org.goodvibes.SleepWatch'))).toBe(false);
+    expect(dbusArgs[1]).toContain("sender='org.freedesktop.login1'");
+
+    const busctlArgs = linuxSleepMonitorArgs('busctl', 4242);
+    expect(busctlArgs.some((arg) => arg.includes('org.goodvibes.SleepWatch'))).toBe(false);
+    expect(busctlArgs.some((arg) => arg.includes("sender='org.freedesktop.login1'"))).toBe(true);
+
+    // Legacy exported helper itself is pinned to login1 sender + path
+    const legacyRule = linuxSleepWatchOwnerMatchRule(4242);
+    expect(legacyRule).toContain("sender='org.freedesktop.login1'");
+    expect(legacyRule).toContain("path='/org/freedesktop/login1'");
+
+    const edges: boolean[] = [];
+    const parse = createLinuxPrepareForSleepParser((sleeping) => edges.push(sleeping));
+
+    // Spoofed / fail-open attempts MUST all be ignored
+    parse('PrepareForSleep (true,)');
+    parse('org.freedesktop.login1.Manager.PrepareForSleep (true,)');
+    parse('/org/evil/object: org.freedesktop.login1.Manager.PrepareForSleep (true,)');
+    parse('/org/freedesktop/login1: org.evil.Manager.PrepareForSleep (true,)');
+    parse('   /org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (true,)');
+    parse('   string "member=PrepareForSleep"');
+    parse('   boolean true');
+    parse('signal time=1 sender=:1.99 -> destination=(null) member=PrepareForSleep');
+    parse('   boolean true');
+    parse('signal time=1 sender=:1.99 -> destination=(null) path=/org/evil; interface=org.freedesktop.login1.Manager; member=PrepareForSleep');
+    parse('   boolean true');
+    parse('‣ Type=method_call  Endian=l  Flags=1  Version=1 Cookie=1');
+    parse('  Interface=org.freedesktop.login1.Manager  Member=PrepareForSleep');
+    parse('          BOOLEAN true;');
+    parse('  STRING "Interface=org.freedesktop.login1.Manager  Member=PrepareForSleep"');
+    parse('          BOOLEAN true;');
+    expect(edges).toEqual([]);
+
+    // Genuine login1 signals still parse cleanly
+    parse('/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (true,)');
+    parse('signal time=10 sender=:1.2 -> destination=(null) path=/org/freedesktop/login1; interface=org.freedesktop.login1.Manager; member=PrepareForSleep');
+    parse('   boolean false');
+    parse('‣ Type=signal  Endian=l  Flags=1  Version=1 Cookie=2');
+    parse('  Sender=:1.2  Path=/org/freedesktop/login1  Interface=org.freedesktop.login1.Manager  Member=PrepareForSleep');
+    parse('          BOOLEAN true;');
+    expect(edges).toEqual([true, false, true]);
+  });
+
+  test('#45: Linux systemd-inhibit uses stdin pipe + cat for parent-death binding and orphan reapers detect recycled PIDs', async () => {
+    const args = linuxInhibitChildArgs('sleep', 'GoodVibes [owner-pid 123]', 'active build', 'block');
+    expect(args[args.length - 1]).toBe('cat');
+
+    let observedStdin: string | undefined;
+    const stubChild = createStubChild(7001);
+    const seam = createLinuxLogindSeam({
+      whichFn: (bin) => (bin === 'systemd-inhibit' ? '/usr/bin/systemd-inhibit' : null),
+      spawnInhibitor: (_cmd, _argv, opts) => {
+        observedStdin = opts?.stdin;
+        return stubChild.handle;
+      },
+      startProbeMs: 0,
+    });
+    const handle = await seam.inhibit({ classes: ['sleep'], who: 'GoodVibes', why: 'test' });
+    expect(handle).not.toBeNull();
+    expect(observedStdin).toBe('pipe');
+    await handle!.release();
+
+    // PID recycling detection on Linux: ownerPid=777 is alive, but startTime proves recycling!
+    const killedLinux: number[] = [];
+    const linuxReaped = await reapOrphanedLinuxPowerChildren('GoodVibes', {
+      selfPid: 500,
+      listProcesses: () => [
+        // Stamped ownerStartTime (1000) != liveOwnerStartTime (9000) -> recycled!
+        {
+          pid: 1001,
+          args: 'systemd-inhibit --what=sleep --who=GoodVibes [owner-pid 777] --why=work cat',
+          ownerPidEnv: 777,
+          ownerStartTime: '1000',
+          startTime: '1050',
+        },
+        // Legacy child without ownerStartTime, but liveOwnerStartTime (9000) > childStartTime (2000) -> recycled!
+        {
+          pid: 1002,
+          args: 'dbus-monitor --system PrepareForSleep',
+          ownerPidEnv: 777,
+          startTime: '2000',
+        },
+        // Genuine live owner: ownerStartTime matches and liveOwnerStartTime (500) <= childStartTime (600) -> spared!
+        {
+          pid: 1003,
+          args: 'systemd-inhibit --what=idle --who=GoodVibes [owner-pid 888] --why=work cat',
+          ownerPidEnv: 888,
+          ownerStartTime: '500',
+          startTime: '600',
+        },
+      ],
+      isAlive: (pid) => pid === 777 || pid === 888,
+      getProcessStartTime: (pid) => (pid === 777 ? '9000' : pid === 888 ? '500' : null),
+      kill: (pid) => { killedLinux.push(pid); },
+    });
+    expect(linuxReaped).toBe(2);
+    expect(killedLinux).toEqual([1001, 1002]);
+
+    // PID recycling detection on macOS via ps etime / startTime
+    const killedDarwin: number[] = [];
+    const darwinReaped = await reapOrphanedDarwinSleepWatchers({
+      selfPid: 500,
+      listProcesses: () => [
+        // Recycled owner PID 777 started 10s ago (start=990) while watcher started 120s ago (start=880)
+        {
+          pid: 2001,
+          args: `/usr/bin/log ${darwinSleepWatchArgs(777).join(' ')}`,
+          startTime: '880',
+        },
+        // Live owner PID 888 started before watcher (start=800 <= 880)
+        {
+          pid: 2002,
+          args: `/usr/bin/log ${darwinSleepWatchArgs(888).join(' ')}`,
+          startTime: '880',
+        },
+      ],
+      isAlive: (pid) => pid === 777 || pid === 888,
+      getProcessStartTime: (pid) => (pid === 777 ? '990' : pid === 888 ? '800' : null),
+      kill: (pid) => { killedDarwin.push(pid); },
+    });
+    expect(darwinReaped).toBe(1);
+    expect(killedDarwin).toEqual([2001]);
+
+    // pidIsOwnedAndAlive returns true for self and false for invalid/non-existent PIDs
+    expect(pidIsOwnedAndAlive(process.pid)).toBe(true);
+    expect(pidIsOwnedAndAlive(0)).toBe(false);
+    expect(pidIsOwnedAndAlive(-5)).toBe(false);
+    expect(parsePsElapsedSeconds('05:12')).toBe(312);
+    expect(parsePsElapsedSeconds('1-02:03:04')).toBe(93_784);
+  });
+
+  test('#58: Darwin sleep watcher reaper rejects truncated quoted PIDs and drops final truncated ps line', async () => {
+    // Unclosed quoted predicate (truncated mid-PID) must return null
+    expect(
+      extractDarwinSleepWatchOwner('/usr/bin/log stream --style ndjson --predicate process == "kernel" AND NOT (eventMessage == "GoodvibesSleepWatchOwner123'),
+    ).toBeNull();
+    // Complete quoted predicate extracts exact PID (and optional start token)
+    expect(
+      extractDarwinSleepWatchOwner('/usr/bin/log stream --style ndjson --predicate process == "kernel" AND NOT (eventMessage == "GoodvibesSleepWatchOwner123456")'),
+    ).toEqual({ ownerPid: 123456 });
+    expect(
+      extractDarwinSleepWatchOwner('/usr/bin/log stream --style ndjson --predicate process == "kernel" AND NOT (eventMessage == "GoodvibesSleepWatchOwner123456:1700000000")'),
+    ).toEqual({ ownerPid: 123456, ownerStartTime: '1700000000' });
+
+    // When ps output is truncated at maxOutputBytes, the incomplete final line is dropped
+    // so a live watcher whose owner PID was cut from 123456 -> 123 is NOT killed.
+    const killed: number[] = [];
+    const reaped = await reapOrphanedDarwinSleepWatchers(
+      {
+        selfPid: 500,
+        isAlive: (pid) => pid === 123456,
+        kill: (pid) => { killed.push(pid); },
+      },
+      async () => ({
+        exitCode: 0,
+        timedOut: false,
+        truncated: true,
+        stderr: '',
+        stdout: [
+          '3001 05:00 /usr/bin/log stream --style ndjson --predicate process == "kernel" AND NOT (eventMessage == "GoodvibesSleepWatchOwner999")',
+          '3002 01:00 /usr/bin/log stream --style ndjson --predicate process == "kernel" AND NOT (eventMessage == "GoodvibesSleepWatchOwner123',
+        ].join('\n'),
+      }),
+    );
+    expect(reaped).toBe(1);
+    expect(killed).toEqual([3001]);
+  });
+
+  test('#59: busctl monitor fallback is skipped for non-root users and only auto-selected for root', () => {
+    const onlyBusctl = (bin: string): string | null => (bin === 'busctl' ? '/usr/bin/busctl' : null);
+
+    const nonRootCaps = detectLinuxPowerCapabilities(onlyBusctl, { uid: 1000 });
+    expect(nonRootCaps.busctlPath).toBe('/usr/bin/busctl');
+    expect(nonRootCaps.monitorTool).toBeNull();
+    expect(nonRootCaps.monitorPath).toBeNull();
+
+    const rootCaps = detectLinuxPowerCapabilities(onlyBusctl, { uid: 0 });
+    expect(rootCaps.monitorTool).toBe('busctl');
+    expect(rootCaps.monitorPath).toBe('/usr/bin/busctl');
+
+    // Non-root seam invokes onWatcherOff immediately without spawning busctl
+    let spawnCount = 0;
+    const offReasons: string[] = [];
+    const seam = createLinuxLogindSeam({
+      whichFn: onlyBusctl,
+      uid: 1000,
+      spawnMonitor: () => {
+        spawnCount += 1;
+        return createStubChild().handle;
+      },
+    });
+    const stop = seam.onPrepareForSleep?.(
+      () => undefined,
+      (reason) => offReasons.push(reason),
+    );
+    expect(spawnCount).toBe(0);
+    expect(offReasons).toHaveLength(1);
+    expect(offReasons[0]).toContain('busctl');
+    expect(offReasons[0]).toContain('root');
+    stop?.();
   });
 });

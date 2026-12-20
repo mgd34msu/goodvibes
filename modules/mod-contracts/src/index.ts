@@ -1,9 +1,12 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import type { JudgmentPort, JsonValue } from '@goodvibes/judgment';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import {
   bestOfNSelector,
   composedDeliverableReviewBattery,
@@ -41,6 +44,7 @@ export interface WorkContractRecord {
   readonly goal: string;
   readonly criteria: readonly string[];
   readonly structuredCriteria: readonly StructuredCriterion[];
+  readonly expectedArtifacts: readonly string[];
   readonly stakes: ContractStakes;
   readonly locked: boolean;
   readonly fixRounds: number;
@@ -68,6 +72,8 @@ export interface ContractAttemptRecord {
   readonly driverId: string;
   readonly model?: string | undefined;
   readonly sessionId?: string | undefined;
+  readonly worktreePath?: string | undefined;
+  readonly branchName?: string | undefined;
   readonly summary: string;
   readonly answer?: string | undefined;
   readonly diffStat?: string | undefined;
@@ -77,6 +83,105 @@ export interface ContractAttemptRecord {
   readonly score?: number | undefined;
   readonly winner: boolean;
   readonly createdAt: number;
+}
+
+export interface ContractWorktreeInfo {
+  readonly worktreePath: string;
+  readonly branchName: string;
+  readonly baseRef?: string | undefined;
+}
+
+export interface ContractWorktreeDiff {
+  readonly diffStat: string;
+  readonly unifiedDiff: string;
+  readonly touchedPaths?: readonly string[] | undefined;
+}
+
+export interface ContractWorktreeMergeResult {
+  readonly ok: boolean;
+  readonly conflicted?: boolean | undefined;
+  readonly conflictFiles?: readonly string[] | undefined;
+  readonly error?: string | undefined;
+  readonly mergeCommitSha?: string | undefined;
+}
+
+export interface ContractWorktreeVerification {
+  readonly valid: boolean;
+  readonly branch?: string | undefined;
+  readonly reason?: string | undefined;
+}
+
+export interface ContractWorktreeProvisioner {
+  readonly createWorktree: (input: {
+    readonly projectId: string;
+    readonly projectPath: string;
+    readonly contractId: string;
+    readonly attemptId: string;
+    readonly label: string;
+  }) => Promise<ContractWorktreeInfo>;
+  readonly diffWorktree: (input: {
+    readonly projectPath: string;
+    readonly worktreePath: string;
+    readonly branchName: string;
+  }) => Promise<ContractWorktreeDiff>;
+  readonly mergeWorktree: (input: {
+    readonly projectPath: string;
+    readonly worktreePath: string;
+    readonly branchName: string;
+    readonly contractId: string;
+    readonly attemptId: string;
+  }) => Promise<ContractWorktreeMergeResult>;
+  readonly removeWorktree: (input: {
+    readonly projectPath: string;
+    readonly worktreePath: string;
+    readonly branchName: string;
+    readonly force?: boolean | undefined;
+  }) => Promise<void>;
+  readonly verifyWorktree?: ((input: {
+    readonly projectPath: string;
+    readonly worktreePath: string;
+    readonly branchName: string;
+  }) => Promise<ContractWorktreeVerification> | ContractWorktreeVerification) | undefined;
+}
+
+export interface ContractEngineOptions {
+  readonly worktreeProvisioner?: ContractWorktreeProvisioner | undefined;
+  readonly resolveProjectPath?: ((projectId: string) => string | undefined) | undefined;
+}
+
+export interface PickWinnerResult {
+  readonly ok: boolean;
+  readonly merged?: boolean | undefined;
+  readonly conflicted?: boolean | undefined;
+  readonly conflictFiles?: readonly string[] | undefined;
+  readonly error?: string | undefined;
+  readonly mergeCommitSha?: string | undefined;
+  readonly cleanedWorktrees?: readonly string[] | undefined;
+}
+
+export interface VerifyAttemptOptions {
+  readonly workspaceRoot?: string | undefined;
+  readonly touchedPaths?: readonly string[] | undefined;
+  readonly expectedDigests?: Readonly<Record<string, string>> | undefined;
+  readonly status?: 'passed' | 'failed' | undefined;
+  readonly evidence?: string | undefined;
+  readonly decisionIds?: readonly string[] | undefined;
+  readonly hasDecisionId?: ((id: string) => boolean) | undefined;
+}
+
+export interface VerifyAttemptResult {
+  readonly attempt: ContractAttemptRecord;
+  readonly verificationStatus: 'passed' | 'failed';
+  readonly proof?: ContractProofRecord | undefined;
+}
+
+export interface ContractPostTurnInput {
+  readonly sessionId: string;
+  readonly status: 'completed' | 'cancelled' | 'failed';
+  readonly content: string;
+  readonly projectPath?: string | undefined;
+  readonly touchedPaths?: readonly string[] | undefined;
+  readonly expectedDigests?: Readonly<Record<string, string>> | undefined;
 }
 
 export interface ContractCheckReceipt {
@@ -119,6 +224,7 @@ interface RawContractRow {
   goal: string;
   criteria_json: string;
   criteria_structured_json: string | null;
+  expected_artifacts_json: string | null;
   stakes: string | null;
   locked: number | null;
   fix_rounds: number | null;
@@ -135,6 +241,8 @@ interface RawAttemptRow {
   driver_id: string;
   model: string | null;
   session_id: string | null;
+  worktree_path: string | null;
+  branch_name: string | null;
   summary: string;
   answer: string | null;
   diff_stat: string | null;
@@ -152,6 +260,30 @@ function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
     return JSON.parse(raw) as T;
   } catch {
     return fallback;
+  }
+}
+
+function isSafeGitBranchName(branchName: string): boolean {
+  const trimmed = branchName.trim();
+  if (!trimmed || trimmed !== branchName) return false;
+  if (trimmed.length > 256) return false;
+  if (trimmed.startsWith('-') || trimmed.startsWith('/') || trimmed.endsWith('/') || trimmed.endsWith('.')) {
+    return false;
+  }
+  if (trimmed.includes('..') || trimmed.includes('@{') || trimmed.includes('\\') || trimmed.includes('\0')) {
+    return false;
+  }
+  if (/[\x00-\x1f\x7f ~^:?*[\]]/.test(trimmed)) return false;
+  if (trimmed.endsWith('.lock') || trimmed.includes('/.')) return false;
+  return true;
+}
+
+function canonicalizeExistingDir(rawPath: string, label: string): string {
+  const safe = assertSafeWorkspaceDir(resolve(rawPath), label);
+  try {
+    return realpathSync(safe);
+  } catch {
+    return safe;
   }
 }
 
@@ -175,6 +307,10 @@ function rowToContract(r: RawContractRow): WorkContractRecord {
     ? parsedCriteria.filter((x): x is string => typeof x === 'string')
     : [];
   const structuredCriteria = toStructuredCriteria(criteria, r.criteria_structured_json);
+  const parsedExpected = safeParseJson<unknown>(r.expected_artifacts_json, []);
+  const expectedArtifacts = Array.isArray(parsedExpected)
+    ? parsedExpected.filter((x): x is string => typeof x === 'string')
+    : [];
   return {
     id: r.id,
     projectId: r.project_id,
@@ -182,6 +318,7 @@ function rowToContract(r: RawContractRow): WorkContractRecord {
     goal: r.goal,
     criteria,
     structuredCriteria,
+    expectedArtifacts,
     stakes: r.stakes === 'critical' ? 'critical' : 'high',
     locked: r.locked === 1,
     fixRounds: r.fix_rounds ?? 0,
@@ -200,6 +337,8 @@ function rowToAttempt(a: RawAttemptRow): ContractAttemptRecord {
     driverId: a.driver_id,
     ...(a.model !== null ? { model: a.model } : {}),
     ...(a.session_id !== null ? { sessionId: a.session_id } : {}),
+    ...(a.worktree_path !== null ? { worktreePath: a.worktree_path } : {}),
+    ...(a.branch_name !== null ? { branchName: a.branch_name } : {}),
     summary: a.summary,
     ...(a.answer !== null ? { answer: a.answer } : {}),
     ...(a.diff_stat !== null ? { diffStat: a.diff_stat } : {}),
@@ -217,13 +356,25 @@ function rowToAttempt(a: RawAttemptRow): ContractAttemptRecord {
 interface PendingSessionAttemptPatch {
   readonly summary?: string | undefined;
   readonly answer?: string | undefined;
+  readonly diffStat?: string | undefined;
+  readonly unifiedDiff?: string | undefined;
+  readonly worktreePath?: string | undefined;
+  readonly branchName?: string | undefined;
   readonly verificationStatus?: 'pending' | 'passed' | 'failed' | undefined;
 }
 
 export class ContractEngine {
   private readonly pendingSessionPatches = new Map<string, PendingSessionAttemptPatch>();
+  private readonly pendingPostTurns = new Map<string, ContractPostTurnInput>();
+  private readonly inflightPostTurnReplays = new Map<string, Promise<ContractAttemptRecord | null>>();
+  private generation = 0;
+  private readonly inFlightWinnerPicks = new Set<string>();
+  private readonly worktreeProvisioner?: ContractWorktreeProvisioner | undefined;
+  private readonly resolveProjectPath?: ((projectId: string) => string | undefined) | undefined;
 
-  constructor(private readonly db: Database) {
+  constructor(private readonly db: Database, options?: ContractEngineOptions) {
+    this.worktreeProvisioner = options?.worktreeProvisioner;
+    this.resolveProjectPath = options?.resolveProjectPath;
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_contracts (
         id TEXT PRIMARY KEY,
@@ -304,6 +455,7 @@ export class ContractEngine {
       ['fix_rounds', 'INTEGER NOT NULL DEFAULT 0'],
       ['max_fix_rounds', 'INTEGER NOT NULL DEFAULT 3'],
       ['criteria_structured_json', 'TEXT'],
+      ['expected_artifacts_json', 'TEXT'],
     ];
     for (const [col, def] of cMigrations) {
       if (!cCols.has(col)) this.db.exec(`ALTER TABLE mod_contracts ADD COLUMN ${col} ${def}`);
@@ -314,6 +466,8 @@ export class ContractEngine {
     );
     const aMigrations: ReadonlyArray<readonly [string, string]> = [
       ['session_id', 'TEXT'],
+      ['worktree_path', 'TEXT'],
+      ['branch_name', 'TEXT'],
       ['answer', 'TEXT'],
       ['diff_stat', 'TEXT'],
       ['unified_diff', 'TEXT'],
@@ -330,6 +484,7 @@ export class ContractEngine {
     readonly title: string;
     readonly goal: string;
     readonly criteria?: readonly string[] | undefined;
+    readonly expectedArtifacts?: readonly string[] | undefined;
     readonly stakes?: ContractStakes | undefined;
     readonly locked?: boolean | undefined;
     readonly maxFixRounds?: number | undefined;
@@ -339,6 +494,7 @@ export class ContractEngine {
     const goal = redactLocalText(input.goal.trim());
     if (!title || !goal) throw new Error('Contract title and goal are required');
     const criteria = (input.criteria ?? []).map((c) => redactLocalText(c.trim())).filter(Boolean);
+    const expectedArtifacts = [...new Set((input.expectedArtifacts ?? []).map((p) => p.trim()).filter(Boolean))];
     const structuredCriteria: StructuredCriterion[] = criteria.map((text, idx) => ({
       id: `crit_${idx + 1}`,
       text,
@@ -352,10 +508,10 @@ export class ContractEngine {
     const now = Date.now();
     this.db.query(`
       INSERT INTO mod_contracts (
-        id, project_id, title, goal, criteria_json, criteria_structured_json,
+        id, project_id, title, goal, criteria_json, criteria_structured_json, expected_artifacts_json,
         stakes, locked, fix_rounds, max_fix_rounds, status, created_at, updated_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'draft', ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'draft', ?, ?)
     `).run(
       id,
       input.projectId,
@@ -363,6 +519,7 @@ export class ContractEngine {
       goal,
       JSON.stringify(criteria),
       JSON.stringify(structuredCriteria),
+      expectedArtifacts.length > 0 ? JSON.stringify(expectedArtifacts) : null,
       stakes,
       locked,
       maxFixRounds,
@@ -738,6 +895,8 @@ export class ContractEngine {
     readonly driverId: string;
     readonly model?: string | undefined;
     readonly sessionId?: string | undefined;
+    readonly worktreePath?: string | undefined;
+    readonly branchName?: string | undefined;
     readonly summary: string;
     readonly answer?: string | undefined;
     readonly diffStat?: string | undefined;
@@ -745,12 +904,27 @@ export class ContractEngine {
     readonly verificationStatus?: 'pending' | 'passed' | 'failed' | undefined;
     readonly score?: number | undefined;
   }): ContractAttemptRecord {
-    const exists = this.db.query<{ id: string; status: string }, [string]>(
-      'SELECT id, status FROM mod_contracts WHERE id = ?',
+    const exists = this.db.query<{ id: string; status: string; expected_artifacts_json: string | null }, [string]>(
+      'SELECT id, status, expected_artifacts_json FROM mod_contracts WHERE id = ?',
     ).get(input.contractId);
     if (!exists) throw new Error(`Contract not found: ${input.contractId}`);
     if (exists.status === 'cancelled') {
       throw new Error(`Contract "${input.contractId}" is cancelled and cannot add attempts`);
+    }
+    if (exists.status === 'completed') {
+      throw new Error(`Contract "${input.contractId}" is already completed and cannot add attempts`);
+    }
+    const parsedExpected = safeParseJson<unknown>(exists.expected_artifacts_json, []);
+    const expectedArtifacts = Array.isArray(parsedExpected)
+      ? parsedExpected.filter((x): x is string => typeof x === 'string')
+      : [];
+    if (
+      input.verificationStatus === 'passed'
+      && (expectedArtifacts.length > 0 || input.worktreePath !== undefined || input.branchName !== undefined)
+    ) {
+      throw new Error(
+        'Forbidden: cannot self-certify verificationStatus="passed" when contract has expectedArtifacts or a worktree; run contracts.verifyAttempt or verifyExecutionProof instead',
+      );
     }
     const id = `att_${randomUUID().slice(0, 10)}`;
     const label = redactLocalText(input.label.trim());
@@ -762,10 +936,10 @@ export class ContractEngine {
     const createdAt = Date.now();
     this.db.query(`
       INSERT INTO mod_contract_attempts (
-        id, contract_id, label, driver_id, model, session_id, summary, answer,
-        diff_stat, unified_diff, verification_status, score, winner, created_at
+        id, contract_id, label, driver_id, model, session_id, worktree_path, branch_name,
+        summary, answer, diff_stat, unified_diff, verification_status, score, winner, created_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
     `).run(
       id,
       input.contractId,
@@ -773,6 +947,8 @@ export class ContractEngine {
       input.driverId,
       input.model ?? null,
       input.sessionId ?? null,
+      input.worktreePath ?? null,
+      input.branchName ?? null,
       summary,
       answer,
       diffStat,
@@ -783,15 +959,68 @@ export class ContractEngine {
     );
     const row = this.db.query<RawAttemptRow, [string]>('SELECT * FROM mod_contract_attempts WHERE id = ?').get(id)!;
     if (input.sessionId) {
+      let mutated = false;
       const buffered = this.pendingSessionPatches.get(input.sessionId);
       if (buffered) {
         this.pendingSessionPatches.delete(input.sessionId);
         this.updateAttemptBySession(input.sessionId, buffered);
+        mutated = true;
+      }
+      if (this.triggerBufferedPostTurnReplay(input.sessionId)) {
+        mutated = true;
+      }
+      if (mutated) {
         const refreshed = this.db.query<RawAttemptRow, [string]>('SELECT * FROM mod_contract_attempts WHERE id = ?').get(id)!;
         return rowToAttempt(refreshed);
       }
     }
     return rowToAttempt(row);
+  }
+
+  private triggerBufferedPostTurnReplay(sessionId: string): boolean {
+    const bufferedPostTurn = this.pendingPostTurns.get(sessionId);
+    if (!bufferedPostTurn) return false;
+    this.pendingPostTurns.delete(sessionId);
+    const replay = this.onPostTurn(bufferedPostTurn);
+    const tracked = replay.finally(() => {
+      if (this.inflightPostTurnReplays.get(sessionId) === tracked) {
+        this.inflightPostTurnReplays.delete(sessionId);
+      }
+    });
+    void tracked.catch(() => {});
+    this.inflightPostTurnReplays.set(sessionId, tracked);
+    return true;
+  }
+
+  /**
+   * Await completion of any buffered early `onPostTurn` replay (including `diffWorktree` and
+   * `verifyWorkspaceArtifacts`) triggered when `sessionId` was bound to an attempt.
+   */
+  async flushPendingPostTurn(sessionId: string): Promise<ContractAttemptRecord | null> {
+    const inflight = this.inflightPostTurnReplays.get(sessionId);
+    if (inflight) {
+      return inflight;
+    }
+    const bufferedPostTurn = this.pendingPostTurns.get(sessionId);
+    if (bufferedPostTurn) {
+      this.pendingPostTurns.delete(sessionId);
+      return this.onPostTurn(bufferedPostTurn);
+    }
+    return this.getAttemptBySession(sessionId);
+  }
+
+  getAttempt(attemptId: string): ContractAttemptRecord | null {
+    const row = this.db.query<RawAttemptRow, [string]>(
+      'SELECT * FROM mod_contract_attempts WHERE id = ?',
+    ).get(attemptId);
+    return row ? rowToAttempt(row) : null;
+  }
+
+  getAttemptBySession(sessionId: string): ContractAttemptRecord | null {
+    const row = this.db.query<RawAttemptRow, [string]>(
+      'SELECT * FROM mod_contract_attempts WHERE session_id = ?',
+    ).get(sessionId);
+    return row ? rowToAttempt(row) : null;
   }
 
   bindAttemptSession(attemptId: string, sessionId: string, summary?: string): ContractAttemptRecord | undefined {
@@ -807,6 +1036,7 @@ export class ContractEngine {
       this.pendingSessionPatches.delete(sessionId);
       this.updateAttemptBySession(sessionId, buffered);
     }
+    this.triggerBufferedPostTurnReplay(sessionId);
     const row = this.db.query<RawAttemptRow, [string]>('SELECT * FROM mod_contract_attempts WHERE id = ?').get(attemptId);
     return row ? rowToAttempt(row) : undefined;
   }
@@ -820,11 +1050,19 @@ export class ContractEngine {
       UPDATE mod_contract_attempts
       SET summary = COALESCE(?, summary),
           answer = COALESCE(?, answer),
+          diff_stat = COALESCE(?, diff_stat),
+          unified_diff = COALESCE(?, unified_diff),
+          worktree_path = COALESCE(?, worktree_path),
+          branch_name = COALESCE(?, branch_name),
           verification_status = COALESCE(?, verification_status)
       WHERE id = ?
     `).run(
       patch.summary !== undefined ? redactLocalText(patch.summary) : null,
       patch.answer !== undefined ? redactLocalText(patch.answer) : null,
+      patch.diffStat !== undefined ? redactLocalText(patch.diffStat) : null,
+      patch.unifiedDiff !== undefined ? redactLocalText(patch.unifiedDiff) : null,
+      patch.worktreePath ?? null,
+      patch.branchName ?? null,
       patch.verificationStatus ?? null,
       attemptId,
     ).changes > 0;
@@ -841,9 +1079,17 @@ export class ContractEngine {
       this.pendingSessionPatches.set(sessionId, {
         ...(prev?.summary !== undefined ? { summary: prev.summary } : {}),
         ...(prev?.answer !== undefined ? { answer: prev.answer } : {}),
+        ...(prev?.diffStat !== undefined ? { diffStat: prev.diffStat } : {}),
+        ...(prev?.unifiedDiff !== undefined ? { unifiedDiff: prev.unifiedDiff } : {}),
+        ...(prev?.worktreePath !== undefined ? { worktreePath: prev.worktreePath } : {}),
+        ...(prev?.branchName !== undefined ? { branchName: prev.branchName } : {}),
         ...(prev?.verificationStatus !== undefined ? { verificationStatus: prev.verificationStatus } : {}),
         ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
         ...(patch.answer !== undefined ? { answer: patch.answer } : {}),
+        ...(patch.diffStat !== undefined ? { diffStat: patch.diffStat } : {}),
+        ...(patch.unifiedDiff !== undefined ? { unifiedDiff: patch.unifiedDiff } : {}),
+        ...(patch.worktreePath !== undefined ? { worktreePath: patch.worktreePath } : {}),
+        ...(patch.branchName !== undefined ? { branchName: patch.branchName } : {}),
         ...(patch.verificationStatus !== undefined ? { verificationStatus: patch.verificationStatus } : {}),
       });
       while (this.pendingSessionPatches.size > 256) {
@@ -858,34 +1104,601 @@ export class ContractEngine {
       UPDATE mod_contract_attempts
       SET summary = COALESCE(?, summary),
           answer = COALESCE(?, answer),
+          diff_stat = COALESCE(?, diff_stat),
+          unified_diff = COALESCE(?, unified_diff),
+          worktree_path = COALESCE(?, worktree_path),
+          branch_name = COALESCE(?, branch_name),
           verification_status = COALESCE(?, verification_status)
       WHERE id = ?
     `).run(
       patch.summary !== undefined ? redactLocalText(patch.summary) : null,
       patch.answer !== undefined ? redactLocalText(patch.answer) : null,
+      patch.diffStat !== undefined ? redactLocalText(patch.diffStat) : null,
+      patch.unifiedDiff !== undefined ? redactLocalText(patch.unifiedDiff) : null,
+      patch.worktreePath ?? null,
+      patch.branchName ?? null,
       patch.verificationStatus ?? null,
       existing.id,
     );
     return true;
   }
 
+  /**
+   * Resolve the authoritative project root for `projectId` from `resolveProjectPath`.
+   * Never allows caller-supplied `suppliedProjectPath` to override or escape the registered project root.
+   */
+  resolveAuthoritativeProjectPath(projectId: string, suppliedProjectPath?: string): string | undefined {
+    if (!this.resolveProjectPath) {
+      if (suppliedProjectPath !== undefined) {
+        throw new Error('Forbidden: caller-supplied projectPath is not allowed without a registered project resolver');
+      }
+      return undefined;
+    }
+    const authoritative = this.resolveProjectPath(projectId);
+    if (!authoritative) {
+      if (suppliedProjectPath !== undefined) {
+        throw new Error(`Forbidden: project "${projectId}" is not registered and caller-supplied projectPath is rejected`);
+      }
+      return undefined;
+    }
+    const safeAuthoritative = canonicalizeExistingDir(authoritative, 'Contract registered project root');
+    if (suppliedProjectPath !== undefined) {
+      let safeSupplied: string;
+      try {
+        safeSupplied = canonicalizeExistingDir(suppliedProjectPath, 'Supplied projectPath');
+      } catch (err) {
+        throw new Error(`Forbidden: invalid projectPath: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (safeSupplied !== safeAuthoritative) {
+        throw new Error(`Forbidden: supplied projectPath must match registered project root for "${projectId}"`);
+      }
+    }
+    return safeAuthoritative;
+  }
+
+  /**
+   * Resolve the authoritative workspace root for verification/proofs:
+   * - Bound attempt `worktreePath` takes precedence when present.
+   * - Otherwise the contract's registered project path (`resolveProjectPath(contract.projectId)`).
+   * - Rejects any caller-supplied `suppliedWorkspaceRoot` that does not canonicalize equal to that root.
+   */
+  resolveAuthoritativeWorkspaceRoot(
+    projectId: string,
+    attempt: ContractAttemptRecord | null | undefined,
+    suppliedWorkspaceRoot?: string,
+  ): string {
+    if (attempt?.worktreePath) {
+      const safeWorktree = canonicalizeExistingDir(attempt.worktreePath, 'Contract attempt worktree');
+      if (suppliedWorkspaceRoot !== undefined) {
+        let safeSupplied: string;
+        try {
+          safeSupplied = canonicalizeExistingDir(suppliedWorkspaceRoot, 'Supplied workspaceRoot');
+        } catch (err) {
+          throw new Error(`Forbidden: invalid workspaceRoot: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (safeSupplied !== safeWorktree) {
+          throw new Error(`Forbidden: workspaceRoot must match attempt "${attempt.id}" bound worktree`);
+        }
+      }
+      return safeWorktree;
+    }
+    if (this.resolveProjectPath) {
+      const registered = this.resolveProjectPath(projectId);
+      if (!registered) {
+        throw new Error(`Forbidden: project "${projectId}" is not registered; cannot resolve contract workspaceRoot`);
+      }
+      const safeRegistered = canonicalizeExistingDir(registered, 'Contract registered project workspace');
+      if (suppliedWorkspaceRoot !== undefined) {
+        let safeSupplied: string;
+        try {
+          safeSupplied = canonicalizeExistingDir(suppliedWorkspaceRoot, 'Supplied workspaceRoot');
+        } catch (err) {
+          throw new Error(`Forbidden: invalid workspaceRoot: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (safeSupplied !== safeRegistered) {
+          throw new Error(`Forbidden: workspaceRoot must match registered project workspace for "${projectId}"`);
+        }
+      }
+      return safeRegistered;
+    }
+    if (!suppliedWorkspaceRoot) {
+      throw new Error(`Workspace root is required to verify artifacts for project "${projectId}"`);
+    }
+    return suppliedWorkspaceRoot;
+  }
+
+  /**
+   * Verify a Best-of-N attempt and transition its `verificationStatus` from `'pending'` to `'passed' | 'failed'`.
+   * Runs `verifyWorkspaceArtifacts` when artifact paths are specified (or configured on the contract),
+   * or honors explicit status/evidence verification.
+   */
+  verifyAttempt(attemptId: string, opts?: VerifyAttemptOptions): VerifyAttemptResult {
+    const attempt = this.getAttempt(attemptId);
+    if (!attempt) throw new Error(`Contract attempt not found: ${attemptId}`);
+    const detail = this.getContractDetail(attempt.contractId);
+    if (!detail) throw new Error(`Contract not found: ${attempt.contractId}`);
+    if (detail.contract.status === 'cancelled') {
+      throw new Error(`Contract "${attempt.contractId}" is cancelled and cannot verify attempts`);
+    }
+
+    const explicitFailed = opts?.status === 'failed';
+    const explicitPaths = opts?.touchedPaths && opts.touchedPaths.length > 0 ? opts.touchedPaths : undefined;
+    const contractPaths = detail.contract.expectedArtifacts.length > 0 ? detail.contract.expectedArtifacts : undefined;
+    const digestKeys = opts?.expectedDigests ? Object.keys(opts.expectedDigests) : [];
+    const hasExplicitArtifactInputs = Boolean(explicitPaths || digestKeys.length > 0);
+    const pathsToVerify = explicitFailed
+      ? (hasExplicitArtifactInputs
+          ? [...new Set([...(contractPaths ?? []), ...(explicitPaths ?? []), ...digestKeys])]
+          : undefined)
+      : (contractPaths || hasExplicitArtifactInputs
+          ? [...new Set([...(contractPaths ?? []), ...(explicitPaths ?? []), ...digestKeys])]
+          : undefined);
+
+    const decisionIds = [...new Set((opts?.decisionIds ?? []).filter(Boolean))];
+    let unknownDecisionId: string | undefined;
+    if (opts?.hasDecisionId) {
+      for (const did of decisionIds) {
+        if (!opts.hasDecisionId(did)) {
+          unknownDecisionId = did;
+          break;
+        }
+      }
+    }
+
+    const evidenceSummary = opts?.evidence !== undefined && opts.evidence.trim().length > 0
+      ? redactLocalText(opts.evidence.trim())
+      : undefined;
+
+    if (opts?.workspaceRoot !== undefined && (!pathsToVerify || pathsToVerify.length === 0)) {
+      this.resolveAuthoritativeWorkspaceRoot(detail.contract.projectId, attempt, opts.workspaceRoot);
+    }
+
+    if (pathsToVerify && pathsToVerify.length > 0) {
+      const workspaceRoot = this.resolveAuthoritativeWorkspaceRoot(
+        detail.contract.projectId,
+        attempt,
+        opts?.workspaceRoot,
+      );
+      let proof = verifyWorkspaceArtifacts(workspaceRoot, pathsToVerify, opts?.expectedDigests);
+      if (proof.verified && unknownDecisionId !== undefined) {
+        proof = {
+          verified: false,
+          artifacts: proof.artifacts,
+          failureCode: 'unknown-decision-id',
+          reason: `Referenced judgment decisionId not found in local decision log: ${redactLocalText(unknownDecisionId)}`,
+        };
+      }
+      const nextStatus: 'passed' | 'failed' = explicitFailed ? 'failed' : (proof.verified ? 'passed' : 'failed');
+      const proofId = `prf_${randomUUID().slice(0, 10)}`;
+      const now = Date.now();
+      const safeWorkspaceRoot = redactLocalText(workspaceRoot);
+      const safeDecisionIds = decisionIds.map((d) => redactLocalText(d));
+      this.db.transaction(() => {
+        this.db.query(`
+          INSERT INTO mod_contract_proofs (
+            id, contract_id, attempt_id, workspace_root, artifacts_json, decision_ids_json, verified, failure_code, created_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          proofId,
+          attempt.contractId,
+          attempt.id,
+          safeWorkspaceRoot,
+          JSON.stringify(proof.artifacts),
+          JSON.stringify(safeDecisionIds),
+          proof.verified ? 1 : 0,
+          proof.failureCode ?? null,
+          now,
+        );
+        this.db.query(`
+          UPDATE mod_contract_attempts
+          SET verification_status = ?,
+              summary = COALESCE(?, summary)
+          WHERE id = ?
+        `).run(nextStatus, evidenceSummary ?? null, attempt.id);
+      }).immediate();
+      const refreshed = this.getAttempt(attempt.id)!;
+      return {
+        attempt: refreshed,
+        verificationStatus: nextStatus,
+        proof: {
+          id: proofId,
+          contractId: attempt.contractId,
+          attemptId: attempt.id,
+          workspaceRoot: safeWorkspaceRoot,
+          proof,
+          decisionIds: safeDecisionIds,
+          createdAt: now,
+        },
+      };
+    }
+
+    const nextStatus: 'passed' | 'failed' = explicitFailed || unknownDecisionId !== undefined
+      ? 'failed'
+      : (opts?.status ?? 'passed');
+    const effectiveSummary = unknownDecisionId !== undefined
+      ? `Referenced judgment decisionId not found in local decision log: ${redactLocalText(unknownDecisionId)}`
+      : evidenceSummary;
+    this.db.query(`
+      UPDATE mod_contract_attempts
+      SET verification_status = ?,
+          summary = COALESCE(?, summary)
+      WHERE id = ?
+    `).run(nextStatus, effectiveSummary ?? null, attempt.id);
+    const refreshed = this.getAttempt(attempt.id)!;
+    return { attempt: refreshed, verificationStatus: nextStatus };
+  }
+
+  /**
+   * Handle session turn completion for a contract attempt:
+   * - Captures real `diffStat` and `unifiedDiff` via `worktreeProvisioner.diffWorktree` for worktree-backed candidates.
+   * - Automatically verifies expected artifacts via `verifyWorkspaceArtifacts`, or marks `'passed'` when no external
+   *   artifact verification is required and the turn succeeded cleanly, eliminating the `'pending'` vs `'passed'` deadlock.
+   */
+  async onPostTurn(input: ContractPostTurnInput): Promise<ContractAttemptRecord | null> {
+    const gen = this.generation;
+    const attempt = this.getAttemptBySession(input.sessionId);
+    const summaryText = input.content.slice(0, 600) || `Turn ${input.status}`;
+    if (!attempt) {
+      // Buffer full post-turn payload until bindAttemptSession/addAttempt binds this sessionId so
+      // diffWorktree and verifyWorkspaceArtifacts ALWAYS execute before stamping verificationStatus.
+      this.pendingPostTurns.delete(input.sessionId);
+      this.pendingPostTurns.set(input.sessionId, input);
+      while (this.pendingPostTurns.size > 256) {
+        const oldest = this.pendingPostTurns.keys().next().value;
+        if (oldest === undefined) break;
+        this.pendingPostTurns.delete(oldest);
+      }
+      return null;
+    }
+
+    const detail = this.getContractDetail(attempt.contractId);
+    if (!detail || detail.contract.status === 'cancelled') return null;
+
+    if (input.status !== 'completed') {
+      this.updateAttempt(attempt.id, {
+        summary: summaryText,
+        answer: input.content,
+        verificationStatus: 'failed',
+      });
+      return this.getAttempt(attempt.id);
+    }
+
+    const projectPath = this.resolveProjectPath
+      ? this.resolveProjectPath(detail.contract.projectId)
+      : input.projectPath;
+    // Persist summary & answer synchronously while leaving verificationStatus pending until
+    // diffWorktree and verifyWorkspaceArtifacts finish.
+    this.updateAttempt(attempt.id, {
+      summary: summaryText,
+      answer: input.content,
+    });
+
+    if (attempt.worktreePath !== undefined || attempt.branchName !== undefined) {
+      if (!attempt.worktreePath || !attempt.branchName || !isSafeGitBranchName(attempt.branchName)) {
+        this.updateAttempt(attempt.id, {
+          summary: `${summaryText}\n[worktree verification failed: invalid worktree or branch metadata]`.slice(0, 600),
+          verificationStatus: 'failed',
+        });
+        return this.getAttempt(attempt.id);
+      }
+      if (!projectPath) {
+        this.updateAttempt(attempt.id, {
+          summary: `${summaryText}\n[worktree verification failed: unresolved project path]`.slice(0, 600),
+          verificationStatus: 'failed',
+        });
+        return this.getAttempt(attempt.id);
+      }
+      if (this.worktreeProvisioner) {
+        let worktreeValid = true;
+        let worktreeFailureReason: string | undefined;
+        if (this.worktreeProvisioner.verifyWorktree) {
+          try {
+            const verifiedWt = await this.worktreeProvisioner.verifyWorktree({
+              projectPath,
+              worktreePath: attempt.worktreePath,
+              branchName: attempt.branchName,
+            });
+            worktreeValid = verifiedWt.valid && verifiedWt.branch === attempt.branchName;
+            if (!worktreeValid) {
+              worktreeFailureReason = verifiedWt.reason ?? (
+                verifiedWt.branch && verifiedWt.branch !== attempt.branchName
+                  ? `branch mismatch (expected ${attempt.branchName}, got ${verifiedWt.branch})`
+                  : 'worktree invalid'
+              );
+            }
+          } catch (err) {
+            worktreeValid = false;
+            worktreeFailureReason = err instanceof Error ? err.message : String(err);
+          }
+        }
+        if (this.generation !== gen) return null;
+        const postVerifyDetail = this.getContractDetail(attempt.contractId);
+        if (!postVerifyDetail || postVerifyDetail.contract.status === 'cancelled') return null;
+        if (!worktreeValid) {
+          const safeReason = redactLocalText(worktreeFailureReason ?? 'worktree verification failed');
+          this.updateAttempt(attempt.id, {
+            summary: `${summaryText}\n[worktree verification failed: ${safeReason}]`.slice(0, 600),
+            verificationStatus: 'failed',
+          });
+          return this.getAttempt(attempt.id);
+        }
+        let diff: ContractWorktreeDiff;
+        try {
+          diff = await this.worktreeProvisioner.diffWorktree({
+            projectPath,
+            worktreePath: attempt.worktreePath,
+            branchName: attempt.branchName,
+          });
+        } catch (err) {
+          if (this.generation !== gen) return null;
+          const postDiffDetail = this.getContractDetail(attempt.contractId);
+          if (!postDiffDetail || postDiffDetail.contract.status === 'cancelled') return null;
+          const safeReason = redactLocalText(err instanceof Error ? err.message : String(err));
+          this.updateAttempt(attempt.id, {
+            summary: `${summaryText}\n[worktree diff failed: ${safeReason}]`.slice(0, 600),
+            verificationStatus: 'failed',
+          });
+          return this.getAttempt(attempt.id);
+        }
+        if (this.generation !== gen) return null;
+        const freshDetail = this.getContractDetail(attempt.contractId);
+        if (!freshDetail || freshDetail.contract.status === 'cancelled') return null;
+        this.updateAttempt(attempt.id, {
+          diffStat: diff.diffStat,
+          unifiedDiff: diff.unifiedDiff,
+        });
+      }
+    }
+
+    const activeDetail = this.getContractDetail(attempt.contractId);
+    if (!activeDetail || activeDetail.contract.status === 'cancelled') return null;
+
+    const digestKeys = input.expectedDigests ? Object.keys(input.expectedDigests) : [];
+    const artifactsToVerify = [...new Set([
+      ...activeDetail.contract.expectedArtifacts,
+      ...(input.touchedPaths ?? []),
+      ...digestKeys,
+    ])];
+
+    if (artifactsToVerify.length > 0) {
+      const workspaceRoot = attempt.worktreePath ?? projectPath;
+      if (!workspaceRoot) {
+        this.updateAttempt(attempt.id, { verificationStatus: 'failed' });
+        return this.getAttempt(attempt.id);
+      }
+      try {
+        const verified = this.verifyAttempt(attempt.id, {
+          workspaceRoot,
+          touchedPaths: artifactsToVerify,
+          expectedDigests: input.expectedDigests,
+        });
+        return verified.attempt;
+      } catch (err) {
+        const safeReason = redactLocalText(err instanceof Error ? err.message : String(err));
+        this.updateAttempt(attempt.id, {
+          summary: `${summaryText}\n[artifact verification failed: ${safeReason}]`.slice(0, 600),
+          verificationStatus: 'failed',
+        });
+        return this.getAttempt(attempt.id);
+      }
+    }
+
+    this.updateAttempt(attempt.id, { verificationStatus: 'passed' });
+    return this.getAttempt(attempt.id);
+  }
+
   pickWinner(contractId: string, attemptId: string, decisionId?: string): boolean {
     return this.db.transaction(() => {
-      const contractRow = this.db.query<{ status: string }, [string]>(
-        'SELECT status FROM mod_contracts WHERE id = ?',
+      const contractRow = this.db.query<{ status: string; expected_artifacts_json: string | null }, [string]>(
+        'SELECT status, expected_artifacts_json FROM mod_contracts WHERE id = ?',
       ).get(contractId);
-      if (!contractRow || contractRow.status === 'cancelled') return false;
-      const target = this.db.query<{ id: string; verification_status: string | null }, [string, string]>(
-        'SELECT id, verification_status FROM mod_contract_attempts WHERE id = ? AND contract_id = ?',
+      if (!contractRow || contractRow.status === 'cancelled' || contractRow.status === 'completed') return false;
+      const target = this.db.query<{
+        id: string;
+        verification_status: string | null;
+        worktree_path: string | null;
+        branch_name: string | null;
+      }, [string, string]>(
+        'SELECT id, verification_status, worktree_path, branch_name FROM mod_contract_attempts WHERE id = ? AND contract_id = ?',
       ).get(attemptId, contractId);
       if (!target) return false;
       if (target.verification_status === 'failed') return false;
+      const parsedExpected = safeParseJson<unknown>(contractRow.expected_artifacts_json, []);
+      const expectedArtifacts = Array.isArray(parsedExpected)
+        ? parsedExpected.filter((x): x is string => typeof x === 'string')
+        : [];
+      const requiresVerification =
+        expectedArtifacts.length > 0 || Boolean(target.worktree_path) || Boolean(target.branch_name);
+      if (requiresVerification && target.verification_status !== 'passed') return false;
       this.db.query('UPDATE mod_contract_attempts SET winner = 0 WHERE contract_id = ?').run(contractId);
       this.db.query('UPDATE mod_contract_attempts SET winner = 1, decision_id = COALESCE(?, decision_id) WHERE id = ?')
         .run(decisionId ?? null, attemptId);
-      this.db.query('UPDATE mod_contracts SET status = \'completed\', updated_at = ? WHERE id = ?').run(Date.now(), contractId);
+      this.db.query("UPDATE mod_contracts SET status = 'completed', updated_at = ? WHERE id = ?").run(Date.now(), contractId);
       return true;
-    })();
+    }).immediate();
+  }
+
+  /**
+   * Merge a worktree-backed winning candidate FIRST before committing the DB winner flag,
+   * returning a structured conflict error WITHOUT flipping DB state if merge fails, and
+   * cleaning up losing candidate worktrees cleanly on success.
+   */
+  async pickWinnerWithMerge(
+    contractId: string,
+    attemptId: string,
+    opts?: { readonly decisionId?: string | undefined; readonly projectPath?: string | undefined },
+  ): Promise<PickWinnerResult> {
+    if (this.inFlightWinnerPicks.has(contractId)) {
+      return {
+        ok: false,
+        merged: false,
+        error: `Winner selection is already in progress for contract "${contractId}"`,
+      };
+    }
+    this.inFlightWinnerPicks.add(contractId);
+    const gen = this.generation;
+    try {
+      const detail = this.getContractDetail(contractId);
+      if (!detail) return { ok: false, merged: false, error: `Contract not found: ${contractId}` };
+      if (detail.contract.status === 'cancelled') {
+        return { ok: false, merged: false, error: `Contract "${contractId}" is cancelled` };
+      }
+      if (detail.contract.status === 'completed') {
+        return { ok: false, merged: false, error: `Contract "${contractId}" is already completed` };
+      }
+      const target = detail.attempts.find((a) => a.id === attemptId);
+      if (!target) return { ok: false, merged: false, error: `Attempt "${attemptId}" not found on contract "${contractId}"` };
+      if (target.verificationStatus === 'failed') {
+        return { ok: false, merged: false, error: `Attempt "${attemptId}" failed verification and cannot be picked as winner` };
+      }
+      const hasWorktreeMeta = Boolean(target.worktreePath) || Boolean(target.branchName);
+      if (hasWorktreeMeta && (!target.worktreePath || !target.branchName)) {
+        return {
+          ok: false,
+          merged: false,
+          error: `Attempt "${attemptId}" has incomplete worktree/branch metadata`,
+        };
+      }
+      const requiresVerification = detail.contract.expectedArtifacts.length > 0 || hasWorktreeMeta;
+      if (requiresVerification && target.verificationStatus !== 'passed') {
+        return {
+          ok: false,
+          merged: false,
+          error: `Attempt "${attemptId}" has not passed verification (status: ${target.verificationStatus}) and cannot be picked as winner`,
+        };
+      }
+
+      // Always validate any caller-supplied projectPath against the contract's authoritative registered project root
+      const resolvedProjectPath = this.resolveAuthoritativeProjectPath(detail.contract.projectId, opts?.projectPath);
+
+      if (target.worktreePath && target.branchName && this.worktreeProvisioner) {
+        const projectPath = resolvedProjectPath;
+        if (!projectPath) {
+          return {
+            ok: false,
+            merged: false,
+            error: `Project path is required to merge worktree-backed attempt "${attemptId}"`,
+          };
+        }
+        if (!isSafeGitBranchName(target.branchName)) {
+          throw new Error(`Forbidden: invalid git branchName on attempt "${attemptId}"`);
+        }
+        const safeTargetWorktree = canonicalizeExistingDir(target.worktreePath, 'Contract attempt worktree');
+        if (this.worktreeProvisioner.verifyWorktree) {
+          const verified = await this.worktreeProvisioner.verifyWorktree({
+            projectPath,
+            worktreePath: safeTargetWorktree,
+            branchName: target.branchName,
+          });
+          if (!verified.valid || verified.branch !== target.branchName) {
+            throw new Error(
+              `Forbidden: winning attempt worktree/branch failed verification (${verified.reason ?? 'branch mismatch'})`,
+            );
+          }
+        }
+        // Re-check contract and attempt state immediately before mutating the main repo via mergeWorktree
+        if (this.generation !== gen) {
+          return {
+            ok: false,
+            merged: false,
+            error: `Contract "${contractId}" winner merge aborted: engine disposed`,
+          };
+        }
+        const freshDetail = this.getContractDetail(contractId);
+        if (!freshDetail) {
+          return { ok: false, merged: false, error: `Contract not found: ${contractId}` };
+        }
+        if (freshDetail.contract.status === 'cancelled') {
+          return { ok: false, merged: false, error: `Contract "${contractId}" is cancelled` };
+        }
+        if (freshDetail.contract.status === 'completed') {
+          return { ok: false, merged: false, error: `Contract "${contractId}" is already completed` };
+        }
+        const freshTarget = freshDetail.attempts.find((a) => a.id === attemptId);
+        if (
+          !freshTarget
+          || freshTarget.verificationStatus !== 'passed'
+          || freshTarget.worktreePath !== target.worktreePath
+          || freshTarget.branchName !== target.branchName
+        ) {
+          return {
+            ok: false,
+            merged: false,
+            error: `Attempt "${attemptId}" is no longer eligible to merge`,
+          };
+        }
+        const merge = await this.worktreeProvisioner.mergeWorktree({
+          projectPath,
+          worktreePath: safeTargetWorktree,
+          branchName: target.branchName,
+          contractId,
+          attemptId,
+        });
+        if (!merge.ok) {
+          return {
+            ok: false,
+            merged: false,
+            conflicted: Boolean(merge.conflicted),
+            ...(merge.conflictFiles ? { conflictFiles: merge.conflictFiles } : {}),
+            error: redactLocalText(merge.error ?? (merge.conflicted ? 'Worktree merge failed due to conflicts' : 'Worktree merge failed')),
+          };
+        }
+        if (this.generation !== gen) {
+          return {
+            ok: false,
+            merged: true,
+            error: `Contract "${contractId}" could not commit winner after merge: engine disposed`,
+          };
+        }
+        const committed = this.pickWinner(contractId, attemptId, opts?.decisionId);
+        if (!committed) {
+          return {
+            ok: false,
+            merged: true,
+            error: `Contract "${contractId}" could not commit winner after merge`,
+          };
+        }
+        const cleanedWorktrees: string[] = [];
+        for (const loser of freshDetail.attempts) {
+          if (loser.id === attemptId || !loser.worktreePath || !loser.branchName) continue;
+          if (!isSafeGitBranchName(loser.branchName)) continue;
+          try {
+            const safeLoserWorktree = canonicalizeExistingDir(loser.worktreePath, 'Contract losing worktree');
+            if (this.worktreeProvisioner.verifyWorktree) {
+              const verifiedLoser = await this.worktreeProvisioner.verifyWorktree({
+                projectPath,
+                worktreePath: safeLoserWorktree,
+                branchName: loser.branchName,
+              });
+              if (!verifiedLoser.valid || verifiedLoser.branch !== loser.branchName) {
+                continue;
+              }
+            }
+            await this.worktreeProvisioner.removeWorktree({
+              projectPath,
+              worktreePath: safeLoserWorktree,
+              branchName: loser.branchName,
+              force: true,
+            });
+            cleanedWorktrees.push(loser.worktreePath);
+          } catch {
+            // Best-effort cleanup of losing worktree after winner commit
+          }
+        }
+        return {
+          ok: true,
+          merged: true,
+          ...(merge.mergeCommitSha ? { mergeCommitSha: merge.mergeCommitSha } : {}),
+          cleanedWorktrees,
+        };
+      }
+
+      const ok = this.pickWinner(contractId, attemptId, opts?.decisionId);
+      return ok ? { ok: true, merged: false } : { ok: false, merged: false };
+    } finally {
+      this.inFlightWinnerPicks.delete(contractId);
+    }
   }
 
   /**
@@ -894,7 +1707,7 @@ export class ContractEngine {
   verifyExecutionProof(input: {
     readonly contractId: string;
     readonly attemptId?: string | undefined;
-    readonly workspaceRoot: string;
+    readonly workspaceRoot?: string | undefined;
     readonly touchedPaths: readonly string[];
     readonly expectedDigests?: Readonly<Record<string, string>> | undefined;
     readonly decisionIds?: readonly string[] | undefined;
@@ -905,8 +1718,14 @@ export class ContractEngine {
     readonly maxFixRounds: number;
     readonly exhausted: boolean;
   } {
-    const initial = this.db.query<{ status: string; fix_rounds: number | null; max_fix_rounds: number | null }, [string]>(
-      'SELECT status, fix_rounds, max_fix_rounds FROM mod_contracts WHERE id = ?',
+    const initial = this.db.query<{
+      project_id: string;
+      status: string;
+      fix_rounds: number | null;
+      max_fix_rounds: number | null;
+      expected_artifacts_json: string | null;
+    }, [string]>(
+      'SELECT project_id, status, fix_rounds, max_fix_rounds, expected_artifacts_json FROM mod_contracts WHERE id = ?',
     ).get(input.contractId);
     if (!initial) throw new Error(`Contract not found: ${input.contractId}`);
     if (initial.status === 'cancelled') {
@@ -918,7 +1737,25 @@ export class ContractEngine {
       throw new Error(`Contract "${input.contractId}" has exhausted its fix-round budget (${initRounds}/${initMax})`);
     }
 
-    let proof = verifyWorkspaceArtifacts(input.workspaceRoot, input.touchedPaths, input.expectedDigests);
+    const attempt = input.attemptId !== undefined ? this.getAttempt(input.attemptId) : null;
+    if (input.attemptId !== undefined && !attempt) {
+      throw new Error(`Attempt not found: ${redactLocalText(input.attemptId)}`);
+    }
+    if (attempt && attempt.contractId !== input.contractId) {
+      throw new Error(`Forbidden: attempt "${redactLocalText(input.attemptId ?? attempt.id)}" does not belong to contract "${input.contractId}"`);
+    }
+    const authoritativeWorkspaceRoot = this.resolveAuthoritativeWorkspaceRoot(
+      initial.project_id,
+      attempt,
+      input.workspaceRoot,
+    );
+
+    const parsedExpected = safeParseJson<unknown>(initial.expected_artifacts_json, []);
+    const expectedArtifacts = Array.isArray(parsedExpected)
+      ? parsedExpected.filter((x): x is string => typeof x === 'string')
+      : [];
+    const pathsToVerify = [...new Set([...expectedArtifacts, ...input.touchedPaths])];
+    let proof = verifyWorkspaceArtifacts(authoritativeWorkspaceRoot, pathsToVerify, input.expectedDigests);
     const decisionIds = [...new Set((input.decisionIds ?? []).filter(Boolean))];
     if (proof.verified && input.hasDecisionId) {
       for (const did of decisionIds) {
@@ -936,7 +1773,7 @@ export class ContractEngine {
 
     const id = `prf_${randomUUID().slice(0, 10)}`;
     const now = Date.now();
-    const safeWorkspaceRoot = redactLocalText(input.workspaceRoot);
+    const safeWorkspaceRoot = redactLocalText(authoritativeWorkspaceRoot);
     const safeAttemptId = input.attemptId !== undefined ? redactLocalText(input.attemptId) : undefined;
     const safeDecisionIds = decisionIds.map((d) => redactLocalText(d));
     const committed = this.db.transaction(() => {
@@ -982,6 +1819,11 @@ export class ContractEngine {
         proof.failureCode ?? null,
         now,
       );
+      if (input.attemptId !== undefined) {
+        this.db.query(
+          'UPDATE mod_contract_attempts SET verification_status = ? WHERE id = ? AND contract_id = ?',
+        ).run(proof.verified ? 'passed' : 'failed', input.attemptId, input.contractId);
+      }
 
       return { fixRounds, maxFixRounds, exhausted };
     }).immediate();
@@ -1003,7 +1845,11 @@ export class ContractEngine {
   }
 
   dispose(): void {
+    this.generation += 1;
+    this.inFlightWinnerPicks.clear();
     this.pendingSessionPatches.clear();
+    this.pendingPostTurns.clear();
+    this.inflightPostTurnReplays.clear();
   }
 }
 
@@ -1013,12 +1859,21 @@ export type ContractRunLauncherFn = (input: {
   readonly prompt: string;
   readonly driverId?: string | undefined;
   readonly model?: string | undefined;
+  readonly cwd?: string | undefined;
+  readonly worktreePath?: string | undefined;
+  readonly branchName?: string | undefined;
+  readonly contractId?: string | undefined;
+  readonly attemptId?: string | undefined;
 }) => Promise<{ readonly sessionId: string }>;
 
 export function createContractsModule(
   db: Database,
   options?: {
     readonly launchAttempt?: ContractRunLauncherFn | undefined;
+    readonly worktreeProvisioner?: ContractWorktreeProvisioner | undefined;
+    readonly resolveProjectPath?: ((projectId: string) => string | undefined) | undefined;
+    readonly isAdminCaller?: (() => boolean) | undefined;
+    readonly allowWorktreeProvisioning?: (() => boolean) | undefined;
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
     readonly hasDecisionId?: ((id: string) => boolean) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
@@ -1031,7 +1886,12 @@ export function createContractsModule(
   let generation = 0;
   let disposeController: AbortController | null = null;
   const getEngine = (): ContractEngine => {
-    if (!engine) engine = new ContractEngine(db);
+    if (!engine) {
+      engine = new ContractEngine(db, {
+        worktreeProvisioner: options?.worktreeProvisioner,
+        resolveProjectPath: options?.resolveProjectPath,
+      });
+    }
     return engine;
   };
   return defineModule({
@@ -1055,6 +1915,7 @@ export function createContractsModule(
         'contracts.attempts.add',
         'contracts.attempts.pickWinner',
         'contracts.attempts.judgeBestOfN',
+        'contracts.verifyAttempt',
         'contracts.judgeDeliverable',
         'contracts.judgeGroup',
         'contracts.verifyCitations',
@@ -1109,6 +1970,7 @@ export function createContractsModule(
           title: z.string().trim().min(1),
           goal: z.string().trim().min(1),
           criteria: z.array(z.string()).optional(),
+          expectedArtifacts: z.array(z.string().min(1)).optional(),
           stakes: z.enum(['high', 'critical']).optional(),
           locked: z.boolean().optional(),
           maxFixRounds: z.number().int().min(0).max(10).optional(),
@@ -1209,6 +2071,8 @@ export function createContractsModule(
           driverId: z.string().min(1),
           model: z.string().optional(),
           sessionId: z.string().optional(),
+          worktreePath: z.string().optional(),
+          branchName: z.string().optional(),
           summary: z.string().trim().min(1),
           answer: z.string().optional(),
           diffStat: z.string().optional(),
@@ -1216,21 +2080,116 @@ export function createContractsModule(
           verificationStatus: z.enum(['pending', 'passed', 'failed']).optional(),
           score: z.number().optional(),
         }),
-        handler: async (p) => assertActive().addAttempt(p),
+        handler: async (p) => {
+          const eng = assertActive();
+          const detail = eng.getContractDetail(p.contractId);
+          if (!detail) throw new Error(`Contract not found: ${p.contractId}`);
+          if (detail.contract.status === 'cancelled') {
+            throw new Error(`Contract "${p.contractId}" is cancelled and cannot add attempts`);
+          }
+          if (detail.contract.status === 'completed') {
+            throw new Error(`Contract "${p.contractId}" is already completed and cannot add attempts`);
+          }
+          if (
+            p.verificationStatus === 'passed'
+            && (detail.contract.expectedArtifacts.length > 0 || p.worktreePath !== undefined || p.branchName !== undefined)
+          ) {
+            throw new Error(
+              'Forbidden: cannot self-certify verificationStatus="passed" when contract has expectedArtifacts or a worktree; run contracts.verifyAttempt or verifyExecutionProof instead',
+            );
+          }
+          if (p.worktreePath !== undefined || p.branchName !== undefined) {
+            if (!p.worktreePath?.trim() || !p.branchName?.trim()) {
+              throw new Error('Forbidden: worktreePath and branchName must both be provided together');
+            }
+            if (!isSafeGitBranchName(p.branchName)) {
+              throw new Error('Forbidden: invalid git branchName on contract attempt');
+            }
+            const isAdmin = options?.isAdminCaller ? options.isAdminCaller() : false;
+            if (options?.isAdminCaller !== undefined && !isAdmin) {
+              throw new Error('Forbidden: attaching worktreePath or branchName via contracts.attempts.add requires admin scope');
+            }
+            let safeWorktreePath: string;
+            try {
+              safeWorktreePath = canonicalizeExistingDir(p.worktreePath, 'Contract attempt worktree');
+            } catch (err) {
+              throw new Error(`Forbidden: invalid worktreePath: ${err instanceof Error ? err.message : String(err)}`);
+            }
+            const projectPath = eng.resolveAuthoritativeProjectPath(detail.contract.projectId);
+            if (options?.resolveProjectPath && !projectPath) {
+              throw new Error(`Forbidden: contract project "${detail.contract.projectId}" is not a registered project`);
+            }
+            if (options?.worktreeProvisioner?.verifyWorktree) {
+              if (!projectPath) {
+                throw new Error('Forbidden: cannot verify managed worktree without a registered project path');
+              }
+              const verified = await options.worktreeProvisioner.verifyWorktree({
+                projectPath,
+                worktreePath: safeWorktreePath,
+                branchName: p.branchName,
+              });
+              if (!verified.valid || verified.branch !== p.branchName) {
+                throw new Error(
+                  `Forbidden: worktreePath/branchName is not a verified managed worktree (${verified.reason ?? 'branch mismatch'})`,
+                );
+              }
+            } else if (!isAdmin) {
+              throw new Error('Forbidden: attaching worktreePath or branchName via contracts.attempts.add requires admin scope or verified managed worktree');
+            }
+            return eng.addAttempt({
+              ...p,
+              worktreePath: safeWorktreePath,
+              branchName: p.branchName,
+            });
+          }
+          return eng.addAttempt(p);
+        },
+      });
+      ctx.registerRpc({
+        method: 'contracts.verifyAttempt',
+        riskClass: 'write',
+        description: 'Verify a Best-of-N candidate attempt via workspace artifacts or explicit verification status',
+        inputSchema: z.object({
+          attemptId: z.string().min(1),
+          workspaceRoot: z.string().min(1).optional(),
+          touchedPaths: z.array(z.string().min(1)).optional(),
+          expectedDigests: z.record(z.string()).optional(),
+          status: z.enum(['passed', 'failed']).optional(),
+          evidence: z.string().optional(),
+          decisionIds: z.array(z.string()).optional(),
+        }),
+        handler: async (p) => assertActive().verifyAttempt(p.attemptId, {
+          workspaceRoot: p.workspaceRoot,
+          touchedPaths: p.touchedPaths,
+          expectedDigests: p.expectedDigests,
+          status: p.status,
+          evidence: p.evidence,
+          decisionIds: p.decisionIds,
+          hasDecisionId: options?.hasDecisionId,
+        }),
       });
       ctx.registerRpc({
         method: 'contracts.attempts.pickWinner',
         riskClass: 'write',
-        description: 'Select the winning Best-of-N attempt and complete the contract',
-        inputSchema: z.object({ contractId: z.string().min(1), attemptId: z.string().min(1) }),
-        handler: async (p) => ({ ok: assertActive().pickWinner(p.contractId, p.attemptId) }),
+        description: 'Merge worktree if present, select the winning Best-of-N attempt, clean up losing worktrees, and complete the contract',
+        inputSchema: z.object({
+          contractId: z.string().min(1),
+          attemptId: z.string().min(1),
+          decisionId: z.string().optional(),
+          projectPath: z.string().min(1).optional(),
+        }),
+        handler: async (p) => assertActive().pickWinnerWithMerge(p.contractId, p.attemptId, {
+          decisionId: p.decisionId,
+          projectPath: p.projectPath,
+        }),
       });
       ctx.registerRpc({
         method: 'contracts.run',
         riskClass: 'write',
-        description: 'Execute a contract by launching 1..4 Best-of-N candidate sessions via the daemon fleet',
+        description: 'Execute a contract by launching 1..4 Best-of-N candidate sessions via the daemon fleet (in isolated worktrees when provisioned)',
         inputSchema: z.object({
           contractId: z.string().min(1),
+          projectPath: z.string().min(1).optional(),
           candidates: z.array(z.object({
             label: z.string().trim().min(1),
             driverId: z.string().optional(),
@@ -1245,6 +2204,13 @@ export function createContractsModule(
             throw new Error(`Contract "${p.contractId}" is cancelled and cannot be run`);
           }
           if (!options?.launchAttempt) throw new Error('Contract run launcher is not wired');
+          const projectPath = eng.resolveAuthoritativeProjectPath(detail.contract.projectId, p.projectPath);
+          if (options.resolveProjectPath && !projectPath) {
+            throw new Error(`Forbidden: contract project "${detail.contract.projectId}" is not a registered project`);
+          }
+          const worktreeProvisioningAllowed = options.allowWorktreeProvisioning
+            ? options.allowWorktreeProvisioning()
+            : true;
           eng.updateStatus(p.contractId, 'running');
           const candidates = p.candidates ?? [{ label: 'Attempt 1', driverId: 'native' }];
           const criteriaBlock = detail.contract.criteria.length > 0
@@ -1254,7 +2220,13 @@ export function createContractsModule(
             ? `\nTasks:\n${detail.tasks.map((t) => `- [${t.status}] ${t.title}`).join('\n')}`
             : '';
           const prompt = `Work Contract: ${detail.contract.title}\nGoal: ${detail.contract.goal}${criteriaBlock}${tasksBlock}\n\nExecute this contract thoroughly and summarize verifiable results.`;
-          const launched: Array<{ attemptId: string; sessionId: string; label: string }> = [];
+          const launched: Array<{
+            attemptId: string;
+            sessionId: string;
+            label: string;
+            worktreePath?: string | undefined;
+            branchName?: string | undefined;
+          }> = [];
           for (const cand of candidates) {
             if (disposed || gen !== generation) throw new Error('Contracts module disposed');
             const freshStatus = eng.getContractDetail(p.contractId)?.contract.status;
@@ -1268,21 +2240,70 @@ export function createContractsModule(
               model: cand.model,
               summary: 'Launching attempt session...',
             });
+            let provisionedWorktree: ContractWorktreeInfo | undefined;
             try {
+              if (options.worktreeProvisioner && projectPath && worktreeProvisioningAllowed) {
+                provisionedWorktree = await options.worktreeProvisioner.createWorktree({
+                  projectId: detail.contract.projectId,
+                  projectPath,
+                  contractId: p.contractId,
+                  attemptId: preAttempt.id,
+                  label: cand.label,
+                });
+                if (disposed || gen !== generation) {
+                  await options.worktreeProvisioner.removeWorktree({
+                    projectPath,
+                    worktreePath: provisionedWorktree.worktreePath,
+                    branchName: provisionedWorktree.branchName,
+                    force: true,
+                  }).catch(() => {});
+                  throw new Error('Contracts module disposed');
+                }
+                eng.updateAttempt(preAttempt.id, {
+                  worktreePath: provisionedWorktree.worktreePath,
+                  branchName: provisionedWorktree.branchName,
+                });
+              }
               const spawned = await options.launchAttempt({
                 projectId: detail.contract.projectId,
                 title: `${detail.contract.title} — ${cand.label}`,
                 prompt,
                 driverId: cand.driverId,
                 model: cand.model,
+                ...(provisionedWorktree
+                  ? {
+                      cwd: provisionedWorktree.worktreePath,
+                      worktreePath: provisionedWorktree.worktreePath,
+                      branchName: provisionedWorktree.branchName,
+                    }
+                  : {}),
+                contractId: p.contractId,
+                attemptId: preAttempt.id,
               });
               if (disposed || gen !== generation) throw new Error('Contracts module disposed');
               const bound = eng.bindAttemptSession(preAttempt.id, spawned.sessionId, `Running in session ${spawned.sessionId}`);
               if (!bound) {
                 throw new Error(`Contract "${p.contractId}" was cancelled while launching attempts`);
               }
-              launched.push({ attemptId: preAttempt.id, sessionId: spawned.sessionId, label: cand.label });
+              await eng.flushPendingPostTurn(spawned.sessionId);
+              if (disposed || gen !== generation) throw new Error('Contracts module disposed');
+              launched.push({
+                attemptId: preAttempt.id,
+                sessionId: spawned.sessionId,
+                label: cand.label,
+                ...(provisionedWorktree
+                  ? { worktreePath: provisionedWorktree.worktreePath, branchName: provisionedWorktree.branchName }
+                  : {}),
+              });
             } catch (err) {
+              if (provisionedWorktree && options.worktreeProvisioner && projectPath) {
+                await options.worktreeProvisioner.removeWorktree({
+                  projectPath,
+                  worktreePath: provisionedWorktree.worktreePath,
+                  branchName: provisionedWorktree.branchName,
+                  force: true,
+                }).catch(() => {});
+              }
               if (!disposed && gen === generation) {
                 eng.updateAttempt(preAttempt.id, {
                   summary: `Launch failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -1303,6 +2324,7 @@ export function createContractsModule(
           contractId: z.string().min(1),
           attemptIds: z.array(z.string().min(1)).optional(),
           autoPick: z.boolean().optional(),
+          projectPath: z.string().min(1).optional(),
         }),
         handler: async (p) => {
           const eng = assertActive();
@@ -1310,6 +2332,9 @@ export function createContractsModule(
           if (!detail) throw new Error(`Contract not found: ${p.contractId}`);
           if (detail.contract.status === 'cancelled') {
             throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
+          }
+          if (p.projectPath !== undefined) {
+            eng.resolveAuthoritativeProjectPath(detail.contract.projectId, p.projectPath);
           }
           const requested = p.attemptIds && p.attemptIds.length > 0
             ? detail.attempts.filter((a) => p.attemptIds!.includes(a.id))
@@ -1375,15 +2400,18 @@ export function createContractsModule(
               selection.chosen
               && freshDetail.attempts.find((a) => a.id === selection.chosen && a.verificationStatus === 'passed'),
             );
-            const autoPicked = Boolean(
-              selection.outcome === 'act'
-              && selection.chosen
-              && chosenStillPassed
-              && autoPickRequested
-              && eng.pickWinner(p.contractId, selection.chosen, selection.decisionId),
-            );
+            let pickResult: PickWinnerResult | undefined;
+            if (selection.outcome === 'act' && selection.chosen && chosenStillPassed && autoPickRequested) {
+              pickResult = await eng.pickWinnerWithMerge(p.contractId, selection.chosen, {
+                decisionId: selection.decisionId,
+                projectPath: p.projectPath,
+              });
+              if (disposed || gen !== generation) throw new Error('Contracts module disposed');
+            }
+            const autoPicked = Boolean(pickResult?.ok);
             const staleChoice = Boolean(selection.chosen && !chosenStillPassed);
-            const effectiveOutcome = staleChoice ? 'escalate' : selection.outcome;
+            const mergeFailed = Boolean(pickResult && !pickResult.ok);
+            const effectiveOutcome = staleChoice || mergeFailed ? 'escalate' : selection.outcome;
             const effectiveChosen = staleChoice ? undefined : selection.chosen;
             const checkResult: 'pass' | 'escalate' =
               effectiveOutcome === 'act' && effectiveChosen && (!autoPickRequested || autoPicked)
@@ -1392,9 +2420,11 @@ export function createContractsModule(
             selection.recordAction(
               autoPicked
                 ? `best-of-n:picked:${selection.chosen}`
-                : staleChoice
-                  ? 'best-of-n:stale-attempt'
-                  : 'best-of-n:attempts-undecided',
+                : mergeFailed
+                  ? 'best-of-n:merge-conflict'
+                  : staleChoice
+                    ? 'best-of-n:stale-attempt'
+                    : 'best-of-n:attempts-undecided',
             );
             const decisionIds = selection.decisionId ? [selection.decisionId] : [];
             const check = eng.recordCheck({
@@ -1410,6 +2440,7 @@ export function createContractsModule(
                 outcome: effectiveOutcome,
                 autoPicked,
                 ...(staleChoice ? { staleChosenAttemptId: selection.chosen } : {}),
+                ...(mergeFailed && pickResult ? { mergeError: pickResult.error ?? 'Merge failed', conflicted: Boolean(pickResult.conflicted), ...(pickResult.conflictFiles ? { conflictFiles: pickResult.conflictFiles } : {}) } : {}),
                 omittedByAttempt,
               },
             });
@@ -1418,6 +2449,7 @@ export function createContractsModule(
               outcome: effectiveOutcome,
               chosenAttemptId: effectiveChosen,
               autoPicked,
+              ...(pickResult ? { pickResult } : {}),
               decisionId: selection.decisionId,
               omittedByAttempt,
               checkId: check.id,
@@ -1557,15 +2589,11 @@ export function createContractsModule(
                 contextLines: 1,
               });
               if (!port) {
-                const claimTokens = item.claim.toLowerCase().split(/[^a-z0-9_]+/).filter((t) => t.length >= 4);
-                const lowerEx = excerpt.toLowerCase();
-                const hits = claimTokens.filter((t) => lowerEx.includes(t)).length;
-                const supported = claimTokens.length > 0 && hits >= Math.ceil(claimTokens.length * 0.4);
-                if (!supported) hasDecisiveCitationFailure = true;
+                // Fail closed when System One is unavailable (never auto-pass via keyword overlap)
                 results.push({
                   claim: item.claim,
                   excerpt,
-                  supported,
+                  supported: false,
                   evaluatedBy: 'classic',
                 });
                 continue;
@@ -1612,7 +2640,13 @@ export function createContractsModule(
               result: citationCheckResult,
               policy: createAcceptancePolicySnapshot(detail.contract.stakes),
               decisionIds,
-              receipt: { total: results.length, supportedCount: results.filter((r) => r.supported).length, checkResult: citationCheckResult },
+              receipt: {
+                evaluatedBy: port ? 'system-one' : 'classic',
+                ...(!port ? { reason: 'No System One port configured; owner review required' } : {}),
+                total: results.length,
+                supportedCount: results.filter((r) => r.supported).length,
+                checkResult: citationCheckResult,
+              },
             });
           }
           return { allSupported, results, decisionIds };
@@ -1625,7 +2659,7 @@ export function createContractsModule(
         inputSchema: z.object({
           contractId: z.string().min(1),
           attemptId: z.string().optional(),
-          workspaceRoot: z.string().min(1),
+          workspaceRoot: z.string().min(1).optional(),
           touchedPaths: z.array(z.string().min(1)).min(1).max(200),
           expectedDigests: z.record(z.string()).optional(),
           decisionIds: z.array(z.string()).optional(),

@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { DriverId, FleetNodeRecord, PermissionMode } from '@goodvibes/contracts';
 import { runContained } from '@goodvibes/sandbox';
+import { emitUsageError } from './cli-args.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { runInteractivePicker } from './tui/palette.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
@@ -208,6 +209,10 @@ export async function handleExtendedSubcommand(input: {
   };
 
   if (command === 'setup') {
+    const setupSub = subArgs[0]?.toLowerCase();
+    if (setupSub !== undefined && setupSub !== 'status') {
+      return emitUsageError(`Unknown setup subcommand "${subArgs[0]}". Usage: goodvibes setup [status]`, output, out, errOut);
+    }
     let [provs, drvs, snap] = await Promise.all([
       client.call<{ providers: Array<{ id: string; configured: boolean }> }>('providers.list', {}),
       client.call<{ drivers: Array<{ id: string; installed: boolean; authenticated: boolean }> }>('drivers.status', {}),
@@ -363,13 +368,15 @@ export async function handleExtendedSubcommand(input: {
 
   if (command === 'auth') {
     const action = subArgs[0] ?? 'status';
-    if (action === 'set' && subArgs[1]) {
+    if (action === 'set') {
+      if (!subArgs[1]) {
+        return emitUsageError('Usage: goodvibes auth set <KEY> <VALUE> (or pipe value with --stdin)', output, out, errOut);
+      }
       const val = readStdin
         ? (stdinText ?? await new Response(Bun.stdin.stream()).text()).trim()
         : subArgs.slice(2).join(' ').trim();
       if (!val) {
-        errOut('Usage: goodvibes auth set <KEY> <VALUE> (or pipe value with --stdin)\n');
-        return 2;
+        return emitUsageError('Usage: goodvibes auth set <KEY> <VALUE> (or pipe value with --stdin)', output, out, errOut);
       }
       await client.call('secrets.set', { key: subArgs[1], value: val });
       out(output === 'json' ? `${JSON.stringify({ ok: true, key: subArgs[1] })}\n` : `Stored encrypted credential "${sanitizeDisplayText(subArgs[1])}".\n`);
@@ -381,33 +388,53 @@ export async function handleExtendedSubcommand(input: {
         errOut(`Interactive OAuth device flow currently supports "github-copilot" (got "${sanitizeDisplayText(provider)}"). Use \`goodvibes auth set <KEY> --stdin\` for API keys.\n`);
         return 2;
       }
-      const flow = await client.call<{ deviceCode: string; userCode: string; verificationUri: string; expiresInSec: number }>(
-        'auth.deviceFlow.start',
-        { provider: 'github-copilot' },
-      );
+      // Keep the raw RFC 8628 device_code secret strictly server-side in the daemon;
+      // expose only the public user_code, verification_uri, and opaque flowId handle.
+      const flow = await client.call<{
+        flowId: string;
+        userCode?: string;
+        verificationUri?: string;
+        expiresInSec?: number;
+      }>('auth.subscription.start', { provider: 'github-copilot' });
+      const safeFlow = {
+        flowId: flow.flowId,
+        provider: 'github-copilot',
+        userCode: flow.userCode ?? '',
+        verificationUri: flow.verificationUri ?? '',
+        expiresInSec: flow.expiresInSec ?? 900,
+      };
       if (output === 'json') {
-        printVal(flow);
+        printVal(safeFlow);
       } else {
-        out(`Open ${sanitizeDisplayText(flow.verificationUri)} and enter code: ${sanitizeDisplayText(flow.userCode)} (expires in ${flow.expiresInSec}s)\n`);
-        out(`Then run: goodvibes auth poll github-copilot ${sanitizeDisplayText(flow.deviceCode)}\n`);
+        out(`Open ${sanitizeDisplayText(safeFlow.verificationUri)} and enter code: ${sanitizeDisplayText(safeFlow.userCode)} (expires in ${safeFlow.expiresInSec}s)\n`);
+        out(`Then run: goodvibes auth poll github-copilot ${sanitizeDisplayText(safeFlow.flowId)}\n`);
       }
       return 0;
     }
-    if (action === 'poll' && subArgs[1] === 'github-copilot' && subArgs[2]) {
-      const poll = await client.call<{ status: string; storedKey?: string; error?: string }>('auth.deviceFlow.poll', {
-        provider: 'github-copilot',
-        deviceCode: subArgs[2],
-      });
+    if (action === 'poll') {
+      if (subArgs[1] !== 'github-copilot' || !subArgs[2]) {
+        return emitUsageError('Usage: goodvibes auth poll github-copilot <flowId>', output, out, errOut);
+      }
+      const poll = await client.call<{ status: string; message?: string; error?: string; flowId?: string }>(
+        'auth.subscription.status',
+        { flowId: subArgs[2] },
+      );
       if (output === 'json') printVal(poll);
       else out(poll.status === 'authorized'
-        ? `Authenticated GitHub Copilot and stored encrypted token (${sanitizeDisplayText(poll.storedKey ?? 'GITHUB_COPILOT_TOKEN')}).\n`
-        : `Authorization status: ${sanitizeDisplayText(poll.status)}${poll.error ? ` (${sanitizeDisplayText(poll.error)})` : ''}\n`);
+        ? `Authenticated GitHub Copilot and stored encrypted token (GITHUB_COPILOT_TOKEN).\n`
+        : `Authorization status: ${sanitizeDisplayText(poll.status)}${poll.message || poll.error ? ` (${sanitizeDisplayText(poll.message ?? poll.error ?? '')})` : ''}\n`);
       return poll.status === 'authorized' ? 0 : 1;
     }
-    if (action === 'delete' && subArgs[1]) {
+    if (action === 'delete') {
+      if (!subArgs[1]) {
+        return emitUsageError('Usage: goodvibes auth delete <KEY>', output, out, errOut);
+      }
       await client.call('secrets.delete', { key: subArgs[1] });
       out(output === 'json' ? `${JSON.stringify({ ok: true, deleted: subArgs[1] })}\n` : `Deleted credential "${sanitizeDisplayText(subArgs[1])}".\n`);
       return 0;
+    }
+    if (action !== 'status') {
+      return emitUsageError(`Unknown auth subcommand "${action}". Usage: goodvibes auth [status|set <KEY> <VALUE>|delete <KEY>|login [provider]|poll github-copilot <flowId>]`, output, out, errOut);
     }
     const [secs, provs, drvs] = await Promise.all([
       client.call<{ secrets: Array<{ key: string; scope: string }> }>('secrets.list', {}),
@@ -431,7 +458,8 @@ export async function handleExtendedSubcommand(input: {
   }
 
   if (command === 'fleet') {
-    const action = subArgs[0] ?? 'list';
+    const firstArg = subArgs[0];
+    const action = firstArg && !firstArg.startsWith('-') ? firstArg : 'list';
     const resolveNodePrefix = async (prefix: string): Promise<FleetNodeRecord | { ambiguous: string[] } | null> => {
       const list = await client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground: true });
       const exact = list.nodes.find((n) => n.id === prefix);
@@ -442,14 +470,20 @@ export async function handleExtendedSubcommand(input: {
       return null;
     };
 
-    if (action === 'inspect' && subArgs[1]) {
+    if (action === 'inspect') {
+      if (!subArgs[1]) {
+        return emitUsageError('Usage: goodvibes fleet inspect <nodeId>', output, out, errOut);
+      }
       const found = await resolveNodePrefix(subArgs[1]);
       if (!found) { errOut(`Fleet node not found: ${sanitizeDisplayText(subArgs[1])}\n`); return 2; }
       if ('ambiguous' in found) { errOut(`Ambiguous node prefix "${sanitizeDisplayText(subArgs[1])}": ${found.ambiguous.map(sanitizeDisplayText).join(', ')}\n`); return 2; }
       printVal(found);
       return 0;
     }
-    if (action === 'stop' && subArgs[1]) {
+    if (action === 'stop') {
+      if (!subArgs[1]) {
+        return emitUsageError('Usage: goodvibes fleet stop <nodeId>', output, out, errOut);
+      }
       const found = await resolveNodePrefix(subArgs[1]);
       if (!found) { errOut(`Fleet node not found: ${sanitizeDisplayText(subArgs[1])}\n`); return 2; }
       if ('ambiguous' in found) { errOut(`Ambiguous node prefix "${sanitizeDisplayText(subArgs[1])}": ${found.ambiguous.map(sanitizeDisplayText).join(', ')}\n`); return 2; }
@@ -462,7 +496,10 @@ export async function handleExtendedSubcommand(input: {
       out(output === 'json' ? `${JSON.stringify(res)}\n` : `Fleet clean: removed ${res.cleaned} finished node(s).\n`);
       return 0;
     }
-    if (action === 'wait' && subArgs[1]) {
+    if (action === 'wait') {
+      if (!subArgs[1]) {
+        return emitUsageError('Usage: goodvibes fleet wait <nodeId>', output, out, errOut);
+      }
       const prefix = subArgs[1];
       let resolvedTargetId: string | null = null;
       const bufferedEvents: Array<{ readonly kind: 'upserted'; readonly id: string; readonly status: string } | { readonly kind: 'removed'; readonly id: string }> = [];
@@ -549,6 +586,9 @@ export async function handleExtendedSubcommand(input: {
         unsubState();
       }
     }
+    if (action !== 'list') {
+      return emitUsageError(`Unknown fleet subcommand "${action}". Usage: goodvibes fleet [list|inspect <id>|stop <id>|wait <id>|clean]`, output, out, errOut);
+    }
     const includeBackground = Boolean(showAll) || subArgs.includes('--all') || subArgs.includes('-a');
     const fleetTheme = (noColor || accessible)
       ? resolveTuiTheme('plain', { ...process.env, NO_COLOR: '1' })
@@ -625,17 +665,29 @@ export async function handleExtendedSubcommand(input: {
 
   if (command === 'memory') {
     const act = subArgs[0] ?? 'list';
-    if (act === 'save' && subArgs[1] && subArgs[2]) {
+    if (act === 'save') {
+      if (!subArgs[1] || !subArgs[2]) {
+        return emitUsageError('Usage: goodvibes memory save <title> <content>', output, out, errOut);
+      }
       printVal(await ensureModuleRpc(client, 'mod-memory', 'memory.save', { title: subArgs[1], content: subArgs.slice(2).join(' ') }));
       return 0;
     }
-    if (act === 'delete' && subArgs[1]) {
+    if (act === 'delete') {
+      if (!subArgs[1]) {
+        return emitUsageError('Usage: goodvibes memory delete <id>', output, out, errOut);
+      }
       printVal(await ensureModuleRpc(client, 'mod-memory', 'memory.delete', { id: subArgs[1] }));
       return 0;
     }
-    if (act === 'search' && subArgs[1]) {
+    if (act === 'search') {
+      if (!subArgs[1]) {
+        return emitUsageError('Usage: goodvibes memory search <query>', output, out, errOut);
+      }
       printVal(await ensureModuleRpc(client, 'mod-memory', 'memory.search', { query: subArgs.slice(1).join(' ') }));
       return 0;
+    }
+    if (act !== 'list') {
+      return emitUsageError(`Unknown memory subcommand "${act}". Usage: goodvibes memory [list|save <title> <content>|delete <id>|search <query>]`, output, out, errOut);
     }
     printVal(await ensureModuleRpc(client, 'mod-memory', 'memory.list', {}));
     return 0;
@@ -643,124 +695,206 @@ export async function handleExtendedSubcommand(input: {
 
   if (command === 'knowledge') {
     const act = subArgs[0] ?? 'search';
-    if (act === 'save' && subArgs[1] && subArgs[2]) {
+    if (act === 'save') {
+      if (!subArgs[1] || !subArgs[2]) {
+        return emitUsageError('Usage: goodvibes knowledge save <title> <body>', output, out, errOut);
+      }
       printVal(await ensureModuleRpc(client, 'mod-knowledge', 'knowledge.upsertNode', { title: subArgs[1], body: subArgs.slice(2).join(' ') }));
       return 0;
     }
-    if (act === 'delete' && subArgs[1]) {
+    if (act === 'delete') {
+      if (!subArgs[1]) {
+        return emitUsageError('Usage: goodvibes knowledge delete <id>', output, out, errOut);
+      }
       printVal(await ensureModuleRpc(client, 'mod-knowledge', 'knowledge.deleteNode', { id: subArgs[1] }));
       return 0;
     }
-    const q = act === 'search' ? subArgs.slice(1).join(' ') : subArgs.join(' ');
+    if (act !== 'search' && act !== 'list') {
+      return emitUsageError(`Unknown knowledge subcommand "${act}". Usage: goodvibes knowledge [search <query>|save <title> <body>|delete <id>]`, output, out, errOut);
+    }
+    const q = act === 'search' ? subArgs.slice(1).join(' ') : '';
     printVal(await ensureModuleRpc(client, 'mod-knowledge', 'knowledge.search', { query: q }));
     return 0;
   }
 
   if (command === 'skills') {
-    if (subArgs[0] === 'discover') {
-      printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.discover', { rootDir: cwd }));
+    const act = subArgs[0];
+    if (act === 'discover') {
+      printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.discover', { projectRoot: cwd }));
       return 0;
     }
-    if (subArgs[0] === 'read' && subArgs[1]) {
+    if (act === 'read') {
+      if (!subArgs[1]) {
+        return emitUsageError('Usage: goodvibes skills read <id>', output, out, errOut);
+      }
       printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.read', { id: subArgs[1] }));
       return 0;
+    }
+    if (act !== undefined && act !== 'list') {
+      return emitUsageError(`Unknown skills subcommand "${act}". Usage: goodvibes skills [list|discover|read <id>]`, output, out, errOut);
     }
     printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.list', {}));
     return 0;
   }
 
   if (command === 'hooks') {
-    if (subArgs[0] === 'remove' && subArgs[1]) {
+    const act = subArgs[0];
+    if (act === 'remove' || act === 'delete') {
+      if (!subArgs[1]) {
+        return emitUsageError('Usage: goodvibes hooks remove <id>', output, out, errOut);
+      }
       printVal(await ensureModuleRpc(client, 'mod-hooks', 'hooks.remove', { id: subArgs[1] }));
       return 0;
+    }
+    if (act !== undefined && act !== 'list') {
+      return emitUsageError(`Unknown hooks subcommand "${act}". Usage: goodvibes hooks [list|remove <id>]`, output, out, errOut);
     }
     printVal(await ensureModuleRpc(client, 'mod-hooks', 'hooks.list', {}));
     return 0;
   }
 
   if (command === 'schedules') {
-    if (subArgs[0] === 'delete' && subArgs[1]) {
+    const act = subArgs[0];
+    if (act === 'delete') {
+      if (!subArgs[1]) {
+        return emitUsageError('Usage: goodvibes schedules delete <id>', output, out, errOut);
+      }
       printVal(await ensureModuleRpc(client, 'mod-schedules', 'schedules.delete', { id: subArgs[1] }));
       return 0;
     }
-    if (subArgs[0] === 'toggle' && subArgs[1] && subArgs[2]) {
+    if (act === 'toggle') {
+      if (!subArgs[1] || (subArgs[2] !== 'on' && subArgs[2] !== 'off')) {
+        return emitUsageError('Usage: goodvibes schedules toggle <id> <on|off>', output, out, errOut);
+      }
       printVal(await ensureModuleRpc(client, 'mod-schedules', 'schedules.toggle', { id: subArgs[1], enabled: subArgs[2] === 'on' }));
       return 0;
+    }
+    if (act !== undefined && act !== 'list') {
+      return emitUsageError(`Unknown schedules subcommand "${act}". Usage: goodvibes schedules [list|delete <id>|toggle <id> <on|off>]`, output, out, errOut);
     }
     printVal(await ensureModuleRpc(client, 'mod-schedules', 'schedules.list', {}));
     return 0;
   }
 
   if (command === 'workflows') {
-    if (subArgs[0] === 'run' && subArgs[1]) {
+    const act = subArgs[0];
+    if (act === 'run') {
+      if (!subArgs[1]) {
+        return emitUsageError('Usage: goodvibes workflows run <workflowId>', output, out, errOut);
+      }
       printVal(await ensureModuleRpc(client, 'mod-workflows', 'workflows.run', { workflowId: subArgs[1] }));
       return 0;
     }
-    if (subArgs[0] === 'runs') {
+    if (act === 'runs') {
       printVal(await ensureModuleRpc(client, 'mod-workflows', 'workflows.runs', {}));
       return 0;
+    }
+    if (act !== undefined && act !== 'list') {
+      return emitUsageError(`Unknown workflows subcommand "${act}". Usage: goodvibes workflows [list|run <workflowId>|runs]`, output, out, errOut);
     }
     printVal(await ensureModuleRpc(client, 'mod-workflows', 'workflows.list', {}));
     return 0;
   }
 
   if (command === 'channels') {
-    if (subArgs[0] === 'send' && subArgs[1] && subArgs.length >= 3) {
+    const act = subArgs[0];
+    if (act === 'send') {
+      if (!subArgs[1] || subArgs.length < 3) {
+        return emitUsageError('Usage: goodvibes channels send <channelId> <text>', output, out, errOut);
+      }
       printVal(await ensureModuleRpc(client, 'mod-channels', 'channels.send', { channelId: subArgs[1], text: subArgs.slice(2).join(' ') }));
       return 0;
+    }
+    if (act !== undefined && act !== 'list') {
+      return emitUsageError(`Unknown channels subcommand "${act}". Usage: goodvibes channels [list|send <channelId> <text>]`, output, out, errOut);
     }
     printVal(await ensureModuleRpc(client, 'mod-channels', 'channels.listProfiles', {}));
     return 0;
   }
 
   if (command === 'tailscale') {
-    if (subArgs[0] === 'peers') {
+    const act = subArgs[0];
+    if (act === 'peers') {
       printVal(await ensureModuleRpc(client, 'mod-tailscale', 'tailscale.peers', {}));
       return 0;
+    }
+    if (act !== undefined && act !== 'status') {
+      return emitUsageError(`Unknown tailscale subcommand "${act}". Usage: goodvibes tailscale [status|peers]`, output, out, errOut);
     }
     printVal(await ensureModuleRpc(client, 'mod-tailscale', 'tailscale.status', {}));
     return 0;
   }
 
   if (command === 'ssh') {
-    if (subArgs[0] === 'exec' && subArgs[1] && subArgs.length >= 3) {
+    const act = subArgs[0];
+    if (act === 'exec') {
+      if (!subArgs[1] || subArgs.length < 3) {
+        return emitUsageError('Usage: goodvibes ssh exec <hostId> <command>', output, out, errOut);
+      }
       printVal(await ensureModuleRpc(client, 'mod-ssh', 'ssh.exec', { hostId: subArgs[1], command: subArgs.slice(2).join(' ') }));
       return 0;
+    }
+    if (act !== undefined && act !== 'list' && act !== 'hosts') {
+      return emitUsageError(`Unknown ssh subcommand "${act}". Usage: goodvibes ssh [list|exec <hostId> <command>]`, output, out, errOut);
     }
     printVal(await ensureModuleRpc(client, 'mod-ssh', 'ssh.hosts.list', {}));
     return 0;
   }
 
   if (command === 'cluster') {
-    if (subArgs[0] === 'route') {
+    const act = subArgs[0];
+    if (act === 'route') {
       printVal(await ensureModuleRpc(client, 'mod-cluster', 'cluster.routeJob', { requiredCapabilities: subArgs.slice(1) }));
       return 0;
+    }
+    if (act !== undefined && act !== 'list' && act !== 'nodes') {
+      return emitUsageError(`Unknown cluster subcommand "${act}". Usage: goodvibes cluster [list|route [capabilities...]]`, output, out, errOut);
     }
     printVal(await ensureModuleRpc(client, 'mod-cluster', 'cluster.listNodes', {}));
     return 0;
   }
 
   if (command === 'browser') {
-    if (subArgs[0] === 'open' && subArgs[1]) {
+    const act = subArgs[0];
+    if (act === 'open') {
+      if (!subArgs[1]) {
+        return emitUsageError('Usage: goodvibes browser open <url>', output, out, errOut);
+      }
       printVal(await ensureModuleRpc(client, 'mod-browser', 'browser.open', { url: subArgs[1] }));
       return 0;
     }
-    if (subArgs[0] === 'close' && subArgs[1]) {
+    if (act === 'close') {
+      if (!subArgs[1]) {
+        return emitUsageError('Usage: goodvibes browser close <pageId>', output, out, errOut);
+      }
       printVal(await ensureModuleRpc(client, 'mod-browser', 'browser.close', { pageId: subArgs[1] }));
       return 0;
+    }
+    if (act !== undefined && act !== 'list') {
+      return emitUsageError(`Unknown browser subcommand "${act}". Usage: goodvibes browser [list|open <url>|close <pageId>]`, output, out, errOut);
     }
     printVal(await ensureModuleRpc(client, 'mod-browser', 'browser.list', {}));
     return 0;
   }
 
   if (command === 'ci') {
-    if (subArgs[0] === 'add' && subArgs[1] && subArgs[2] && subArgs[3]) {
+    const act = subArgs[0];
+    if (act === 'add') {
+      if (!subArgs[1] || !subArgs[2] || !subArgs[3]) {
+        return emitUsageError('Usage: goodvibes ci add <owner> <repo> <ref>', output, out, errOut);
+      }
       printVal(await ensureModuleRpc(client, 'mod-ci-watch', 'ci.watch.add', { owner: subArgs[1], repo: subArgs[2], ref: subArgs[3] }));
       return 0;
     }
-    if (subArgs[0] === 'check' && subArgs[1]) {
+    if (act === 'check') {
+      if (!subArgs[1]) {
+        return emitUsageError('Usage: goodvibes ci check <id>', output, out, errOut);
+      }
       printVal(await ensureModuleRpc(client, 'mod-ci-watch', 'ci.watch.check', { id: subArgs[1] }));
       return 0;
+    }
+    if (act !== undefined && act !== 'list') {
+      return emitUsageError(`Unknown ci subcommand "${act}". Usage: goodvibes ci [list|add <owner> <repo> <ref>|check <id>]`, output, out, errOut);
     }
     printVal(await ensureModuleRpc(client, 'mod-ci-watch', 'ci.watch.list', {}));
     return 0;

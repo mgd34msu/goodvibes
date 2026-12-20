@@ -1,4 +1,5 @@
 import type { ChoiceResponse, EntryType, JudgmentPort, NoulResponse, Question, Questions, ScoreResponse } from '../port/types.ts';
+import { captureChoiceAnswer, captureNoulAnswer, captureScoreAnswer } from '../port/answers.ts';
 import { recordReadings, type CallOptions } from '../batteries/asking.ts';
 import { mapLimit } from '../patterns/common.ts';
 
@@ -14,9 +15,8 @@ export interface Column {
 type Answer = NoulResponse | ChoiceResponse | ScoreResponse;
 
 /** The distribution a choice or score answer carries over its options or levels; a yes/no carries none. */
-const distributionOf = (answer: Answer): Readonly<Record<string, number>> => (answer.type === 'noul' ? {} : answer.probabilities);
-const probabilityOf = (answer: Answer, key: string): number => distributionOf(answer)[key] ?? 0;
-const yesOf = (answer: Answer): number => (answer.type === 'noul' ? answer.noul : 0);
+const probabilityOf = (probabilities: Readonly<Record<string, number>>, key: string): number =>
+  Object.hasOwn(probabilities, key) ? probabilities[key]! : 0;
 
 function scoreColumns(name: string, probabilities: readonly (readonly number[])[], encoding: ScoreEncoding): Column[] {
   const means = probabilities.map((row) => row.reduce((sum, p, level) => sum + p * level, 0));
@@ -37,13 +37,23 @@ function scoreColumns(name: string, probabilities: readonly (readonly number[])[
  */
 export function encodeColumns(questions: Questions, rows: readonly Readonly<Record<string, Answer>>[], encoding: ScoreEncoding): Column[] {
   const columns = Object.entries(questions).flatMap(([name, question]: [string, Question]) => {
-    const answers = rows.map((row) => row[name]!);
-    if (question.type === 'noul') return [{ name, values: answers.map(yesOf) }];
-    if (question.type === 'score') {
-      const levels = Array.from({ length: question.criteria.length }, (_, level) => String(level));
-      return scoreColumns(name, answers.map((answer) => levels.map((level) => probabilityOf(answer, level))), encoding);
+    const answers = rows.map((row) => (row && typeof row === 'object' && Object.hasOwn(row, name) ? row[name] : undefined));
+    if (question.type === 'noul') {
+      return [{ name, values: answers.map((answer) => captureNoulAnswer(answer as Parameters<typeof captureNoulAnswer>[0])) }];
     }
-    return Object.keys(question.criteria).map((option) => ({ name: `${name}=${option}`, values: answers.map((answer) => probabilityOf(answer, option)) }));
+    if (question.type === 'score') {
+      return scoreColumns(
+        name,
+        answers.map((answer) => captureScoreAnswer(answer as Parameters<typeof captureScoreAnswer>[0], question.criteria.length).probabilities),
+        encoding,
+      );
+    }
+    const allowedOptions = Object.keys(question.criteria);
+    const capturedChoices = answers.map((answer) => captureChoiceAnswer(answer as Parameters<typeof captureChoiceAnswer>[0], allowedOptions).probabilities);
+    return allowedOptions.map((option) => ({
+      name: `${name}=${option}`,
+      values: capturedChoices.map((probs) => probabilityOf(probs, option)),
+    }));
   });
   if (new Set(columns.map(column => column.name)).size !== columns.length) throw new RangeError('Feature questions produce ambiguous column names');
   return columns;

@@ -200,13 +200,21 @@ describe('regressions', () => {
       });
       expect(okAdminHook.ok).toBe(true);
 
-      // 3. Admin device positive controls succeed on outside workspace
+      // 3. Admin device positive controls succeed on registered project (and outside workspace is rejected for contract proof forgery)
       const adminProof = await callRpc(daemon.url, adminToken, 'contracts.verifyExecutionProof', {
+        contractId,
+        workspaceRoot: registeredRepo,
+        touchedPaths: ['tracked.txt'],
+      });
+      expect(adminProof.ok).toBe(true);
+
+      const adminOutsideProof = await callRpc(daemon.url, adminToken, 'contracts.verifyExecutionProof', {
         contractId,
         workspaceRoot: outsideRepo,
         touchedPaths: ['outside.txt'],
       });
-      expect(adminProof.ok).toBe(true);
+      expect(adminOutsideProof.ok).toBe(false);
+      expect(adminOutsideProof.message ?? '').toMatch(/forbidden|workspace|registered project|match/i);
 
       const adminPty = await callRpc<{ id: string }>(daemon.url, adminToken, 'pty.create', { cwd: outsideRepo });
       expect(adminPty.ok).toBe(true);
@@ -622,17 +630,13 @@ describe('regressions', () => {
       expect(blockedUndo.ok).toBe(false);
       expect(blockedUndo.message ?? '').toMatch(/refused owner profile write|untrusted exposure/i);
 
-      // Sessionless contextBlock MUST downgrade to closed disclosure (omitting displayName, email, phone, and closed notes even with includeIdentity)!
+      // Sessionless contextBlock MUST downgrade to closed disclosure (returning empty string — leaking neither identity nor notes)!
       const sessionlessCtx = await callRpc<{ block: string }>(daemon.url, daemon.token, 'owner.contextBlock', {
         includeIdentity: true,
         includeClosedNotes: true,
       });
       expect(sessionlessCtx.ok).toBe(true);
-      expect(sessionlessCtx.result?.block).not.toContain('Alice Owner');
-      expect(sessionlessCtx.result?.block).toContain('Public preference: coffee');
-      expect(sessionlessCtx.result?.block).not.toContain('alice-private@example.com');
-      expect(sessionlessCtx.result?.block).not.toContain('+1-555-0100');
-      expect(sessionlessCtx.result?.block).not.toContain('742 Evergreen Terrace');
+      expect(sessionlessCtx.result?.block).toBe('');
 
       // Positive control: clean owner session omits PII by default, and returns identity when explicitly requested via includeIdentity: true
       const cleanDefaultCtx = await callRpc<{ block: string }>(daemon.url, daemon.token, 'owner.contextBlock', {

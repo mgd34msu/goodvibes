@@ -25,9 +25,39 @@ export interface ParsedTemplateFrontmatter {
   readonly body: string;
 }
 
+export interface TemplateExposurePort {
+  isExposed(sessionId: string): boolean;
+  hasAnyExposed(): boolean;
+}
+
+export interface TemplateStoreOptions {
+  readonly exposure?: TemplateExposurePort | undefined;
+  readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
+  readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+}
+
 const MAX_TEMPLATE_INCLUDE_DEPTH = 3;
 const MAX_TEMPLATE_EXPANSIONS = 64;
 const MAX_TEMPLATE_OUTPUT_CHARS = 262_144;
+const MAX_TEMPLATE_NAME_CHARS = 128;
+const MAX_TEMPLATE_ID_CHARS = 128;
+const MAX_TEMPLATE_PROJECT_ID_CHARS = 256;
+const MAX_STORED_TEMPLATES = 2_000;
+const MAX_POSITIONAL_ARGS = 256;
+const MAX_LIST_LIMIT = 500;
+const DEFAULT_LIST_LIMIT = 200;
+
+function joinBoundedArgs(items: readonly string[], startIdx: number, maxChars: number): string {
+  let total = 0;
+  const end = items.length;
+  for (let i = startIdx; i < end; i += 1) {
+    total += items[i]!.length + (i > startIdx ? 1 : 0);
+    if (total > maxChars) {
+      throw new Error(`Rendered template output exceeds maximum size (${maxChars} chars)`);
+    }
+  }
+  return startIdx === 0 ? items.join(' ') : items.slice(startIdx).join(' ');
+}
 
 /**
  * Strip optional YAML frontmatter (`description`, `argument-hint`) and return metadata + body.
@@ -81,16 +111,14 @@ export function parseTemplateArgs(args: readonly string[]): Record<string, strin
 export function extractTemplateVariables(body: string): string[] {
   const stripped = parseTemplateFrontmatter(body).body;
   const vars = new Set<string>();
-  const braceRe = /\{\{\s*([^}]+?)\s*\}\}/g;
+  const braceRe = /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g;
   let m: RegExpExecArray | null;
   while ((m = braceRe.exec(stripped)) !== null) {
-    const token = m[1]!.trim();
+    const token = m[1]!;
     if (!token || token.startsWith('template:')) continue;
-    if (/^[a-zA-Z0-9_.-]+$/.test(token)) {
-      vars.add(token);
-    }
+    vars.add(token);
   }
-  const defaultRe = /\$\{([A-Za-z_][A-Za-z0-9_-]*):-[^}]*\}/g;
+  const defaultRe = /\$\{([A-Za-z_][A-Za-z0-9_-]*):-([^}{]*)\}/g;
   while ((m = defaultRe.exec(stripped)) !== null) {
     vars.add(m[1]!);
   }
@@ -111,7 +139,7 @@ interface ComposeTemplateBudget {
 }
 
 const TEMPLATE_TOKEN_RE =
-  /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}|\$\{@:(\d+)\}|\$\{(\d+):-([^}]*)\}|\$\{([A-Za-z_][A-Za-z0-9_-]*):-([^}]*)\}|\$([@*])|\$(\d+)/g;
+  /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}|\$\{@:(\d+)\}|\$\{(\d+):-([^}{]*)\}|\$\{([A-Za-z_][A-Za-z0-9_-]*):-([^}{]*)\}|\$([@*])|\$(\d+)/g;
 
 function composeTemplateBody(
   body: string,
@@ -132,7 +160,7 @@ function composeTemplateBody(
 
   // 2. Recursive `{{template:name}}` inline composition (bounded to maxDepth, cycle-checked, expansion & size budgeted, WITHOUT substituting values)
   if (!resolveTemplate || depth >= maxDepth) return stripped;
-  return stripped.replace(/\{\{\s*template:([^}]+)\}\}/g, (match, refName: string) => {
+  return stripped.replace(/\{\{\s*template:([^}{]+)\}\}/g, (match, refName: string) => {
     const trimmed = refName.trim();
     if (visiting.has(trimmed)) {
       throw new Error(`Circular template include detected: "${trimmed}"`);
@@ -162,7 +190,10 @@ export function renderTemplateBody(
   values: Readonly<Record<string, string>>,
   options?: RenderTemplateOptions,
 ): string {
-  const maxDepth = Math.max(1, Math.min(options?.maxDepth ?? MAX_TEMPLATE_INCLUDE_DEPTH, MAX_TEMPLATE_INCLUDE_DEPTH));
+  const rawMaxDepth = options?.maxDepth !== undefined && Number.isFinite(options.maxDepth)
+    ? Math.floor(options.maxDepth)
+    : MAX_TEMPLATE_INCLUDE_DEPTH;
+  const maxDepth = Math.max(1, Math.min(rawMaxDepth, MAX_TEMPLATE_INCLUDE_DEPTH));
   const visiting = new Set<string>(options?.rootName ? [options.rootName] : []);
   const budget: ComposeTemplateBudget = {
     expansions: 0,
@@ -172,14 +203,31 @@ export function renderTemplateBody(
   };
   const composed = composeTemplateBody(body, options?.resolveTemplate, 0, maxDepth, visiting, budget);
 
-  // Build positional & all-args bindings once
+  // Collect positional argument references lazily without allocating joined strings unless used
   const positional: string[] = [];
-  for (let idx = 1; Object.prototype.hasOwnProperty.call(values, String(idx)); idx += 1) {
+  for (
+    let idx = 1;
+    idx <= MAX_POSITIONAL_ARGS && Object.prototype.hasOwnProperty.call(values, String(idx));
+    idx += 1
+  ) {
     positional.push(values[String(idx)]!);
   }
-  const allArgs = Object.prototype.hasOwnProperty.call(values, '@')
-    ? values['@']!
-    : positional.join(' ');
+  const hasExplicitAllArgs = Object.prototype.hasOwnProperty.call(values, '@');
+  let cachedAllArgs: string | undefined;
+  const getAllArgs = (): string => {
+    if (cachedAllArgs === undefined) {
+      if (hasExplicitAllArgs) {
+        const rawAll = values['@']!;
+        if (rawAll.length > MAX_TEMPLATE_OUTPUT_CHARS) {
+          throw new Error(`Rendered template output exceeds maximum size (${MAX_TEMPLATE_OUTPUT_CHARS} chars)`);
+        }
+        cachedAllArgs = rawAll;
+      } else {
+        cachedAllArgs = joinBoundedArgs(positional, 0, MAX_TEMPLATE_OUTPUT_CHARS);
+      }
+    }
+    return cachedAllArgs;
+  };
 
   let renderedChars = composed.length;
   if (renderedChars > MAX_TEMPLATE_OUTPUT_CHARS) {
@@ -205,7 +253,7 @@ export function renderTemplateBody(
         replacement = Object.prototype.hasOwnProperty.call(values, braceKey) ? values[braceKey]! : full;
       } else if (sliceStartRaw !== undefined) {
         const start = Math.max(1, Number(sliceStartRaw)) - 1;
-        replacement = positional.slice(start).join(' ');
+        replacement = joinBoundedArgs(positional, start, MAX_TEMPLATE_OUTPUT_CHARS);
       } else if (posDefaultIdx !== undefined) {
         const val = Object.prototype.hasOwnProperty.call(values, posDefaultIdx) ? values[posDefaultIdx] : undefined;
         replacement = val !== undefined && val.length > 0 ? val : (posFallback ?? '');
@@ -213,7 +261,7 @@ export function renderTemplateBody(
         const val = Object.prototype.hasOwnProperty.call(values, varDefaultKey) ? values[varDefaultKey] : undefined;
         replacement = val !== undefined && val.length > 0 ? val : (varFallback ?? '');
       } else if (allMarker !== undefined) {
-        replacement = allArgs;
+        replacement = getAllArgs();
       } else if (posIdx !== undefined) {
         replacement = Object.prototype.hasOwnProperty.call(values, posIdx) ? values[posIdx]! : '';
       }
@@ -236,8 +284,41 @@ interface RawTemplateRow {
 }
 
 export class TemplateStore {
-  constructor(private readonly db: Database) {
+  constructor(
+    private readonly db: Database,
+    private readonly options?: TemplateStoreOptions,
+  ) {
     this.ensureSchema();
+  }
+
+  private assertNotExposed(sessionId?: string): void {
+    if (sessionId !== undefined) {
+      const normalized = sessionId.trim();
+      if (!normalized) {
+        throw new Error('sessionId cannot be empty or whitespace-only.');
+      }
+      if (
+        this.options?.exposure?.isExposed(normalized)
+        || this.options?.isSessionExposed?.(normalized)
+        || this.options?.isNonOwnerSession?.(normalized)
+      ) {
+        throw new Error(
+          `Refused template write from externally exposed or non-owner session "${normalized}" (prompt-injection protection).`,
+        );
+      }
+      return;
+    }
+    if (this.options?.isNonOwnerSession?.('')) {
+      throw new Error('Refused template write without sessionId: non-owner / fail-closed session policy active.');
+    }
+    if (this.options?.isSessionExposed?.('')) {
+      throw new Error('Refused template write without sessionId: exposed session policy active.');
+    }
+    if (this.options?.exposure?.hasAnyExposed()) {
+      throw new Error(
+        'Refused template write without sessionId while an active session has untrusted exposure — specify a clean sessionId or clear exposure first.',
+      );
+    }
   }
 
   private ensureSchema(): void {
@@ -252,6 +333,63 @@ export class TemplateStore {
         UNIQUE(scope, project_id, name)
       );
     `);
+
+    // Safe additive migration for legacy/pre-migration DBs missing scope or project_id columns
+    const cols = new Set(
+      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_templates)').all().map((c) => c.name),
+    );
+    if (!cols.has('scope')) {
+      this.db.exec("ALTER TABLE mod_templates ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'");
+    }
+    if (!cols.has('project_id')) {
+      this.db.exec("ALTER TABLE mod_templates ADD COLUMN project_id TEXT NOT NULL DEFAULT ''");
+    }
+
+    // Self-heal legacy single-column UNIQUE(name) constraint (e.g. from earlier import-v3) so project templates can shadow global templates
+    const indexes = this.db.query<{ name: string; unique: number }, []>('PRAGMA index_list(mod_templates)').all();
+    let hasLegacyUniqueNameOnly = false;
+    for (const idx of indexes) {
+      if (idx.unique !== 1) continue;
+      const escapedName = idx.name.replace(/"/g, '""');
+      const idxCols = this.db.query<{ name: string | null }, []>(`PRAGMA index_info("${escapedName}")`).all();
+      if (idxCols.length === 1 && idxCols[0]?.name === 'name') {
+        hasLegacyUniqueNameOnly = true;
+        break;
+      }
+    }
+    if (hasLegacyUniqueNameOnly) {
+      this.db.exec('SAVEPOINT mod_templates_schema_heal');
+      try {
+        this.db.exec(`
+          CREATE TABLE mod_templates_migrated (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            scope TEXT NOT NULL DEFAULT 'global',
+            project_id TEXT NOT NULL DEFAULT '',
+            body TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(scope, project_id, name)
+          );
+          INSERT INTO mod_templates_migrated (id, name, scope, project_id, body, updated_at)
+            SELECT id, name, COALESCE(NULLIF(scope, ''), 'global'), COALESCE(project_id, ''), body, updated_at
+            FROM mod_templates;
+          DROP TABLE mod_templates;
+          ALTER TABLE mod_templates_migrated RENAME TO mod_templates;
+        `);
+        this.db.exec('RELEASE SAVEPOINT mod_templates_schema_heal');
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK TO SAVEPOINT mod_templates_schema_heal; RELEASE SAVEPOINT mod_templates_schema_heal;');
+        } catch {
+          // ignore secondary rollback failure
+        }
+        throw err;
+      }
+    }
+
+    this.db.exec(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_mod_templates_scope_project_name ON mod_templates(scope, project_id, name)',
+    );
   }
 
   private rowToRecord(r: RawTemplateRow, globalNames: ReadonlySet<string>): TemplateRecord {
@@ -277,9 +415,14 @@ export class TemplateStore {
     readonly body: string;
     readonly scope?: TemplateScope | undefined;
     readonly projectId?: string | undefined;
+    readonly sessionId?: string | undefined;
   }): TemplateRecord {
+    this.assertNotExposed(input.sessionId);
     const name = redactLocalText(input.name.trim());
     if (!name) throw new Error('Template name cannot be empty');
+    if (name.length > MAX_TEMPLATE_NAME_CHARS) {
+      throw new Error(`Template name exceeds maximum length (${MAX_TEMPLATE_NAME_CHARS} chars)`);
+    }
     if (input.body.length > MAX_TEMPLATE_OUTPUT_CHARS) {
       throw new Error(`Template body exceeds maximum size (${MAX_TEMPLATE_OUTPUT_CHARS} chars)`);
     }
@@ -289,7 +432,13 @@ export class TemplateStore {
     }
     const scope: TemplateScope = input.scope ?? (input.projectId ? 'project' : 'global');
     const projectId = scope === 'project' ? (input.projectId?.trim() || 'default') : '';
+    if (projectId.length > MAX_TEMPLATE_PROJECT_ID_CHARS) {
+      throw new Error(`Template projectId exceeds maximum length (${MAX_TEMPLATE_PROJECT_ID_CHARS} chars)`);
+    }
     const requestedId = input.id?.trim();
+    if (requestedId && requestedId.length > MAX_TEMPLATE_ID_CHARS) {
+      throw new Error(`Template id exceeds maximum length (${MAX_TEMPLATE_ID_CHARS} chars)`);
+    }
 
     const existingByScopeName = this.db.query<{ id: string }, [string, string, string]>(
       'SELECT id FROM mod_templates WHERE scope = ? AND project_id = ? AND name = ?',
@@ -299,13 +448,26 @@ export class TemplateStore {
     }
 
     const id = requestedId || existingByScopeName?.id || `tpl_${randomUUID().slice(0, 10)}`;
+    const existingById = this.db.query<{ id: string; scope: string; project_id: string }, [string]>(
+      'SELECT id, scope, project_id FROM mod_templates WHERE id = ?',
+    ).get(id);
+    if (existingById) {
+      if (existingById.scope !== scope || existingById.project_id !== projectId) {
+        throw new Error(
+          `Refused cross-scope template update for "${id}": template belongs to scope="${existingById.scope}" projectId="${existingById.project_id}"`,
+        );
+      }
+    } else {
+      const count = this.db.query<{ cnt: number }, []>('SELECT COUNT(*) AS cnt FROM mod_templates').get()?.cnt ?? 0;
+      if (count >= MAX_STORED_TEMPLATES) {
+        throw new Error(`Maximum template limit (${MAX_STORED_TEMPLATES}) reached`);
+      }
+    }
     const updatedAt = Date.now();
     this.db.query(`
       INSERT INTO mod_templates (id, name, scope, project_id, body, updated_at) VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
-        scope = excluded.scope,
-        project_id = excluded.project_id,
         body = excluded.body,
         updated_at = excluded.updated_at
     `).run(id, name, scope, projectId, safeBody, updatedAt);
@@ -329,37 +491,55 @@ export class TemplateStore {
     };
   }
 
-  list(opts?: { readonly scope?: TemplateScope | undefined; readonly projectId?: string | undefined }): TemplateRecord[] {
-    const allRows = this.db.query<RawTemplateRow, []>(
-      'SELECT id, name, scope, project_id, body, updated_at FROM mod_templates ORDER BY updated_at DESC, rowid DESC',
-    ).all();
-    const globalNames = new Set(allRows.filter((r) => r.scope === 'global').map((r) => r.name));
-    const filtered = allRows.filter((r) => {
-      if (opts?.scope && r.scope !== opts.scope) return false;
-      if (opts?.projectId !== undefined) {
-        if (r.scope === 'project' && r.project_id !== opts.projectId) return false;
-      }
-      return true;
-    });
-    return filtered.map((r) => this.rowToRecord(r, globalNames));
+  list(opts?: {
+    readonly scope?: TemplateScope | undefined;
+    readonly projectId?: string | undefined;
+    readonly limit?: number | undefined;
+  }): TemplateRecord[] {
+    const requestedProjectId = opts?.projectId?.trim() || undefined;
+    const rawLimit = opts?.limit ?? DEFAULT_LIST_LIMIT;
+    const limit = Math.max(1, Math.min(MAX_LIST_LIMIT, Math.floor(Number.isFinite(rawLimit) ? rawLimit : DEFAULT_LIST_LIMIT)));
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (opts?.scope) {
+      clauses.push('scope = ?');
+      params.push(opts.scope);
+    }
+    if (requestedProjectId !== undefined) {
+      clauses.push("(scope != 'project' OR project_id = ?)");
+      params.push(requestedProjectId);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    params.push(limit);
+    const rows = this.db.query<RawTemplateRow, Array<string | number>>(
+      `SELECT id, name, scope, project_id, body, updated_at FROM mod_templates ${whereSql} ORDER BY updated_at DESC, rowid DESC LIMIT ?`,
+    ).all(...params);
+    const projectTemplateNames = [...new Set(rows.filter((r) => r.scope === 'project').map((r) => r.name))];
+    const globalNames = new Set<string>();
+    if (projectTemplateNames.length > 0) {
+      const placeholders = projectTemplateNames.map(() => '?').join(', ');
+      const globals = this.db.query<{ name: string }, string[]>(
+        `SELECT name FROM mod_templates WHERE scope = 'global' AND project_id = '' AND name IN (${placeholders})`,
+      ).all(...projectTemplateNames);
+      for (const g of globals) globalNames.add(g.name);
+    }
+    return rows.map((r) => this.rowToRecord(r, globalNames));
   }
 
   /**
    * Resolve a template body by name with project-over-global shadowing.
+   * When `projectId` is omitted, ONLY global templates are resolved so a `'default'` project
+   * template can never silently hijack global `{{template:...}}` includes.
    */
   load(name: string, projectId?: string): string | null {
     const trimmed = name.trim();
     if (!trimmed) return null;
-    if (projectId !== undefined) {
+    const trimmedProjectId = projectId?.trim();
+    if (trimmedProjectId) {
       const proj = this.db.query<{ body: string }, [string, string]>(
         "SELECT body FROM mod_templates WHERE scope = 'project' AND project_id = ? AND name = ?",
-      ).get(projectId, trimmed);
+      ).get(trimmedProjectId, trimmed);
       if (proj) return proj.body;
-    } else {
-      const defaultProj = this.db.query<{ body: string }, [string]>(
-        "SELECT body FROM mod_templates WHERE scope = 'project' AND project_id = 'default' AND name = ?",
-      ).get(trimmed);
-      if (defaultProj) return defaultProj.body;
     }
     const globalRow = this.db.query<{ body: string }, [string]>(
       "SELECT body FROM mod_templates WHERE scope = 'global' AND project_id = '' AND name = ?",
@@ -372,10 +552,18 @@ export class TemplateStore {
     values: Readonly<Record<string, string>>,
     opts?: { readonly projectId?: string | undefined },
   ): string {
-    const byId = this.db.query<{ name: string; body: string; scope: string; project_id: string }, [string]>(
+    const requestedProjectId = opts?.projectId?.trim() || undefined;
+    const rawById = this.db.query<{ name: string; body: string; scope: string; project_id: string }, [string]>(
       'SELECT name, body, scope, project_id FROM mod_templates WHERE id = ?',
     ).get(nameOrId);
-    const effectiveProjectId = opts?.projectId ?? (byId?.scope === 'project' ? byId.project_id : undefined);
+    // Enforce project scope on ID lookup: a project-scoped template can only be rendered by ID
+    // when the caller supplies the matching `projectId`.
+    const byId = rawById
+      ? rawById.scope === 'project'
+        ? (requestedProjectId !== undefined && rawById.project_id === requestedProjectId ? rawById : undefined)
+        : rawById
+      : undefined;
+    const effectiveProjectId = requestedProjectId;
     const body = byId?.body ?? this.load(nameOrId, effectiveProjectId);
     if (body === null) throw new Error(`Unknown template: ${nameOrId}`);
     const rootName = byId?.name ?? nameOrId.trim();
@@ -386,17 +574,30 @@ export class TemplateStore {
     });
   }
 
-  delete(id: string): boolean {
+  delete(
+    id: string,
+    opts?: { readonly projectId?: string | undefined; readonly sessionId?: string | undefined },
+  ): boolean {
+    this.assertNotExposed(opts?.sessionId);
+    const requestedProjectId = opts?.projectId?.trim() || undefined;
+    if (requestedProjectId !== undefined) {
+      return this.db.query(
+        "DELETE FROM mod_templates WHERE id = ? AND scope = 'project' AND project_id = ?",
+      ).run(id, requestedProjectId).changes > 0;
+    }
     return this.db.query('DELETE FROM mod_templates WHERE id = ?').run(id).changes > 0;
   }
 }
 
-export function createTemplatesModule(db: Database): GoodVibesModule {
+export function createTemplatesModule(
+  db: Database,
+  options?: TemplateStoreOptions,
+): GoodVibesModule {
   let store: TemplateStore | null = null;
   let disposed = false;
   let generation = 0;
   const getStore = (): TemplateStore => {
-    if (!store) store = new TemplateStore(db);
+    if (!store) store = new TemplateStore(db, options);
     return store;
   };
   return defineModule({
@@ -419,18 +620,42 @@ export function createTemplatesModule(db: Database): GoodVibesModule {
         }
         return activeStore;
       };
+      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
+        if (sessionId !== undefined) {
+          const trimmed = sessionId.trim();
+          if (!trimmed) {
+            throw new Error('sessionId cannot be empty or whitespace-only.');
+          }
+          if (options?.isNonOwnerSession?.(trimmed)) {
+            throw new Error(
+              `Refused ${method}: non-owner / peer-exposed session "${trimmed}" cannot access private owner templates.`,
+            );
+          }
+          return trimmed;
+        }
+        if (options?.isNonOwnerSession?.('')) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session "(unattributed)" cannot access private owner templates.`,
+          );
+        }
+        return undefined;
+      };
       ctx.registerRpc({
         method: 'templates.save',
         riskClass: 'write',
         description: 'Save a global or project-scoped prompt template',
         inputSchema: z.object({
-          id: z.string().trim().min(1).optional(),
-          name: z.string().trim().min(1),
+          id: z.string().trim().min(1).max(MAX_TEMPLATE_ID_CHARS).optional(),
+          name: z.string().trim().min(1).max(MAX_TEMPLATE_NAME_CHARS),
           body: z.string().min(1).max(MAX_TEMPLATE_OUTPUT_CHARS),
           scope: z.enum(['global', 'project']).optional(),
-          projectId: z.string().trim().min(1).optional(),
+          projectId: z.string().trim().min(1).max(MAX_TEMPLATE_PROJECT_ID_CHARS).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => assertActive().save(p),
+        handler: async (p) => {
+          const sessionId = assertOwnerSession('templates.save', p.sessionId);
+          return assertActive().save({ ...p, ...(sessionId !== undefined ? { sessionId } : {}) });
+        },
       });
       ctx.registerRpc({
         method: 'templates.list',
@@ -438,27 +663,48 @@ export function createTemplatesModule(db: Database): GoodVibesModule {
         description: 'List saved templates with scope and shadowing metadata',
         inputSchema: z.object({
           scope: z.enum(['global', 'project']).optional(),
-          projectId: z.string().trim().min(1).optional(),
+          projectId: z.string().trim().min(1).max(MAX_TEMPLATE_PROJECT_ID_CHARS).optional(),
+          limit: z.number().int().min(1).max(MAX_LIST_LIMIT).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }).optional(),
-        handler: async (p) => ({ templates: assertActive().list(p) }),
+        handler: async (p) => {
+          assertOwnerSession('templates.list', p?.sessionId);
+          return { templates: assertActive().list(p) };
+        },
       });
       ctx.registerRpc({
         method: 'templates.render',
         riskClass: 'read',
         description: 'Render a template with named variables, positional arguments, and recursive inline template composition',
         inputSchema: z.object({
-          nameOrId: z.string().min(1),
-          values: z.record(z.string(), z.string()),
-          projectId: z.string().trim().min(1).optional(),
+          nameOrId: z.string().min(1).max(MAX_TEMPLATE_NAME_CHARS),
+          values: z.record(z.string().max(128), z.string().max(MAX_TEMPLATE_OUTPUT_CHARS)),
+          projectId: z.string().trim().min(1).max(MAX_TEMPLATE_PROJECT_ID_CHARS).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => ({ rendered: assertActive().render(p.nameOrId, p.values, { projectId: p.projectId }) }),
+        handler: async (p) => {
+          assertOwnerSession('templates.render', p.sessionId);
+          return { rendered: assertActive().render(p.nameOrId, p.values, { projectId: p.projectId }) };
+        },
       });
       ctx.registerRpc({
         method: 'templates.delete',
         riskClass: 'write',
         description: 'Delete a template',
-        inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ deleted: assertActive().delete(p.id) }),
+        inputSchema: z.object({
+          id: z.string().min(1).max(MAX_TEMPLATE_ID_CHARS),
+          projectId: z.string().trim().min(1).max(MAX_TEMPLATE_PROJECT_ID_CHARS).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async (p) => {
+          const sessionId = assertOwnerSession('templates.delete', p.sessionId);
+          return {
+            deleted: assertActive().delete(p.id, {
+              ...(p.projectId !== undefined ? { projectId: p.projectId } : {}),
+              ...(sessionId !== undefined ? { sessionId } : {}),
+            }),
+          };
+        },
       });
     },
     dispose() {

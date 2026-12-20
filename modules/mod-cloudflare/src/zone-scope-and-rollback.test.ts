@@ -632,15 +632,19 @@ describe('mod-cloudflare', () => {
         }
         if (method === 'POST' && p.endsWith('/user/tokens')) {
           tokenSeq += 1;
+          const body = JSON.parse(String(init?.body ?? '{}')) as { policies?: unknown[] };
           return Response.json({
             success: true,
             result: {
               id: `tok_op_${tokenSeq}`,
               name: `op-${tokenSeq}`,
               value: ['cf', 'op', 'tok', String(tokenSeq), 'abcd'].join('_'),
-              policies: [{ permission_groups: [{ id: 'pg_tun' }] }],
+              policies: body.policies ?? [{ effect: 'allow', permission_groups: [{ id: 'pg_tun' }], resources: { 'com.cloudflare.api.account.acc_ser': '*' } }],
             },
           });
+        }
+        if (method === 'GET' && p.endsWith('/user/tokens/verify')) {
+          return Response.json({ success: true, result: { id: `tok_op_${tokenSeq}`, status: 'active' } });
         }
         if (method === 'GET' && p.endsWith('/cfd_tunnel')) {
           return Response.json({ success: true, result: [] });

@@ -2,7 +2,7 @@ import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
-import { isRestrictedHost, runContained } from '@goodvibes/sandbox';
+import { ensurePrivateSafeTmpCwd, isRestrictedHost, runContained } from '@goodvibes/sandbox';
 
 /**
  * Multi-offer `#pair=` Handoff, Origin/TLS Posture Classification, Stable Host Resolution,
@@ -56,7 +56,8 @@ export const PUBLIC_PLAIN_HTTP_NOTICE =
 export const PLAIN_HTTP_FALLBACK_NOTE =
   'Plain HTTP fallback keeps working on your LAN for chat, sessions, tasks, and approvals, while HTTPS unlocks PWA install, Web Push, WebAuthn passkeys, camera, and microphone.';
 
-export const PAIRING_REACH_FIX = 'goodvibes daemon config set controlPlane.enabled true';
+export const PAIRING_REACH_FIX =
+  'Start the daemon on a reachable interface (`goodvibes daemon --hostname 0.0.0.0 --port 4878`), then run `goodvibes pair` (or enable E2EE Relay via `goodvibes remote`).';
 
 export interface OriginCapability {
   readonly capability: BrowserGatedCapability;
@@ -568,7 +569,7 @@ function defaultTailscaleRunner(getExtraSecrets?: () => readonly string[]): Tail
     async runAsync(command, args) {
       try {
         const res = await runContained([command, ...args], {
-          cwd: homedir(),
+          cwd: ensurePrivateSafeTmpCwd('goodvibes-remote-tailscale'),
           timeoutMs: 5_000,
           maxOutputBytes: 256 * 1024,
           boundary: 'host-allowed',
@@ -823,7 +824,7 @@ export async function inspectGuidedHttps(input: {
           ? 'mkcert'
           : 'built-in';
 
-  const builtInCommand = redact(`goodvibes daemon start --lan --port ${port}`);
+  const builtInCommand = redact(`goodvibes daemon --hostname 0.0.0.0 --port ${port}`);
   const checklist: string[] = [PLAIN_HTTP_FALLBACK_NOTE];
   if (tailscale.installed && tailscale.loggedIn && tailscale.httpsUrl && tailscale.serveCommand) {
     checklist.push(redact(`Tailscale Serve (${tailscale.magicDnsName}): ${tailscale.serveCommand} -> ${tailscale.httpsUrl}`));

@@ -1,0 +1,484 @@
+import type { ShellNode, ShellRedirect } from './parser.ts';
+import { stripRedirectFdPrefix, type ShellWord } from './tokenizer.ts';
+
+export const MAX_WALK_DEPTH = 10;
+export const MAX_SCRIPT_BYTES = 256 * 1024;
+export const MAX_PARALLEL_COMBINATIONS = 64;
+export const MAX_WALK_STEPS = 4_096;
+export const MAX_WALK_PROGRAMS = 1_024;
+export const MAX_FUNCTION_INVOCATIONS = 128;
+export const MAX_PARALLEL_JOBS_TOTAL = 128;
+export const MAX_TRACKED_VARS = 256;
+export const MAX_TRACKED_VAR_VALUE_CHARS = 4_096;
+
+export interface WalkedProgram {
+  /** Normalized program basename (e.g. `rm`, `git`, `goodvibes`, `curl`). */
+  readonly program: string;
+  /** Raw unquoted program word (may include path prefix). */
+  readonly rawProgram: string;
+  /** True when the program word itself contains `$VAR` / `$(...)` / backticks. */
+  readonly programBuilt: boolean;
+  /** Unquoted arguments following the program. */
+  readonly args: readonly string[];
+  /** Raw `ShellWord` entries (including `built` flags) for the program + args. */
+  readonly words: readonly ShellWord[];
+  /** Redirections attached to this command node. */
+  readonly redirects: readonly ShellRedirect[];
+  /** Effective working directory at this point in the shell walk (`cd`/`pushd` tracked). */
+  readonly cwd: string;
+  /** Full reconstructed command text of this walked simple command. */
+  readonly commandText: string;
+  /** True when dynamic or conditional directory changes (`cd "$D"`, `cd -`, `if ...; then cd ...; fi`) made `cwd` opaque. */
+  readonly cwdOpaque?: boolean | undefined;
+  /** Prefix environment assignments (`VAR=val`) attached directly to this command invocation. */
+  readonly assignments?: readonly string[] | undefined;
+}
+
+export interface CommandWalkVisitor {
+  onProgram?(prog: WalkedProgram): void;
+  onCode?(info: { readonly language: string; readonly code: string; readonly path?: string | undefined }): void;
+  onUnread?(reason: string): void;
+  onScriptTooLarge?(path: string, bytes: number): void;
+  onTooDeep?(reason: string): void;
+}
+
+export interface CommandWalkOptions {
+  readonly cwd: string;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly readScripts?: boolean | undefined;
+  readonly maxDepth?: number | undefined;
+  readonly maxScriptBytes?: number | undefined;
+}
+
+export interface CommandWalkSummary {
+  readonly programs: readonly WalkedProgram[];
+  readonly unreadReasons: readonly string[];
+  readonly tooDeep: boolean;
+  readonly scriptTooLarge: boolean;
+  readonly reconstructedCommands: readonly string[];
+  readonly assignments: readonly string[];
+  readonly binaryExecutables: readonly string[];
+}
+
+export interface WrapperSpec {
+  readonly valueFlags?: ReadonlySet<string> | undefined;
+  /** Option flags that consume multiple consecutive argument tokens (e.g. `bwrap --bind SRC DEST` -> 2, `--overlay RW WORK DEST` -> 3). */
+  readonly multiValueFlags?: Readonly<Record<string, number>> | undefined;
+  /** Known-safe boolean long options (`--flag`, no `=val`). Any unrecognized/abbreviated `--...` option fails closed. */
+  readonly boolLongFlags?: ReadonlySet<string> | undefined;
+  /** Known-safe long options that take an optional `=value` (`--flag` or `--flag=val`, e.g. `xargs --replace[=STR]`). */
+  readonly optionalLongFlags?: ReadonlySet<string> | undefined;
+  /** Short flags whose optional argument is attached-only (e.g. GNU `xargs -i`/`-e`/`-l`, `watch -d`): remainder of token is the value, not more clustered flags. */
+  readonly attachedOptionalFlags?: ReadonlySet<string> | undefined;
+  readonly commandFlags?: ReadonlySet<string> | undefined;
+  readonly chdirFlags?: ReadonlySet<string> | undefined;
+  readonly positionals?: number | undefined;
+  readonly positionalPattern?: RegExp | undefined;
+  readonly runsRest?: false | undefined;
+  /** Runs its inner command in the current shell (so `cd`/`pushd`/`popd` mutate parent `state`). */
+  readonly sameShell?: boolean | undefined;
+  /** Bypasses shell function overrides when resolving the inner command (`command`, `builtin`). */
+  readonly bypassFunctions?: boolean | undefined;
+}
+
+export type ParallelOptionMatch =
+  | { readonly kind: 'opaque'; readonly reason: string }
+  | { readonly kind: 'replace'; readonly value: string; readonly step: number }
+  | { readonly kind: 'value'; readonly step: number };
+
+export interface DirStackEntry {
+  readonly cwd: string;
+  readonly opaque: boolean;
+}
+
+export interface StoredFunction {
+  readonly body: readonly ShellNode[];
+  readonly redirects: readonly ShellRedirect[];
+}
+
+export interface WalkState {
+  cwd: string;
+  cwdOpaque: boolean;
+  dirStack: DirStackEntry[];
+  cdpathSet: boolean;
+  homeMutated: boolean;
+  /** True when a conditional branch defined/unset a cwd-mutating function (`cd`/`pushd`/`popd`). */
+  cwdBuiltinsOpaque: boolean;
+  /** True if `export -f` / `declare -fx` exported shell functions to child bash processes. */
+  exportedFunctions: boolean;
+  /** True after `return`/`break`/`continue`/`exit` inside a block so unreachable trailing `cd` cannot clear opacity. */
+  exitedEarly: boolean;
+  /** Monotonic counter incremented on EVERY state mutation (defeats net-zero `cd a && false && cd b` tricks). */
+  mutations: number;
+  /** Monotonic counter incremented whenever `cd`/`pushd`/`popd`/`dirs`/`unset` function bindings change (defeats net-zero `cd() { :; } && false && unset -f cd;`). */
+  cwdFnMutations: number;
+  /** Monotonic per-function mutation counter (defeats net-zero create+unset on arbitrary functions `f`). */
+  fnMutationSeq: Map<string, number>;
+  functions: Map<string, StoredFunction>;
+  /** Functions defined/modified inside conditional branches; calling any marks `cwd` & `cwdBuiltins` opaque. */
+  opaqueFunctions: Set<string>;
+  /** Functions mutated on the RHS of `&&` (possibly nested inside `{ ... }` / `g()` / `eval` / `source`); flushed into `opaqueFunctions` at `;`/`\n`/`||`. */
+  pendingConditionalFns: Set<string>;
+  aliases: Map<string, string>;
+  /** True if bare `exec < ...` / `exec <<< ...` redirected stdin for the rest of the current shell. */
+  stdinRedirected: boolean;
+  /** True if `shopt -s lastpipe` (or dynamic `shopt`) ran in this shell so final pipeline stage may mutate parent state. */
+  lastpipeEnabled: boolean;
+  /** True if `PATH` was modified in this shell or prefix env (monotonic fail-closed for bare commands / `source`). */
+  pathMutated: boolean;
+  /** Startup script paths set via `BASH_ENV` or `ENV` (append-only so `ENV=` never clobbers `BASH_ENV`). */
+  bashEnvWords: ShellWord[];
+  /** Variables declared with the integer attribute (`declare -i` / `typeset -i` / `local -i`) whose assignment RHS is arithmetic-evaluated. */
+  integers: Set<string>;
+  /** Variables declared as namerefs (`declare -n` / `typeset -n` / `local -n`). */
+  namerefs: Set<string>;
+  /** Tracked concrete variable assignments (bounded) so bash arithmetic variable indirection (`x='a[$(cmd)]'; (( x ))`) is resolved. */
+  varValues: Map<string, string>;
+  /** Variable names whose runtime value is unknown/truncated (`read`, `printf -v`, `mapfile`, `getopts`, >4096 chars). */
+  opaqueVars: Set<string>;
+  /** True once `varValues` exceeded `MAX_TRACKED_VARS`, so untracked variables referenced in arithmetic must fail closed. */
+  varTrackingOverflowed: boolean;
+  /** Variable names explicitly exported (`export x`, `declare -x x`, `set -a`, `env x=...`, prefix assignments) so child processes inherit their tracked values. */
+  exportedVars: Set<string>;
+  /** True while `set -a` / `set -o allexport` is active so every subsequent variable assignment is marked exported. */
+  allexport: boolean;
+  /** Canonical/lexical paths written earlier in this command so `inspectScriptFile` never trusts stale disk content. */
+  writtenPaths: Set<string>;
+  /** True when an earlier command/redirect wrote to a dynamic, globbed, archive-extracted, or unresolvable path. */
+  opaqueWrite: boolean;
+}
+
+export interface WalkProgramOptions {
+  readonly bypassFunctions?: boolean | undefined;
+  readonly prefixAssignments?: readonly ShellWord[] | undefined;
+  readonly pipedStdin?: boolean | undefined;
+  readonly externalExec?: boolean | undefined;
+}
+
+export interface WalkProgramCallContext {
+  readonly words: readonly ShellWord[];
+  readonly redirects: readonly ShellRedirect[];
+  readonly state: WalkState;
+  readonly depth: number;
+  readonly optionsWalk?: WalkProgramOptions | undefined;
+  readonly head: ShellWord;
+  readonly rawProgram: string;
+  readonly prog: string;
+  readonly rest: readonly ShellWord[];
+  readonly args: readonly string[];
+  readonly commandText: string;
+  readonly bypassFunctions: boolean;
+}
+
+export interface WalkContext {
+  readonly options: CommandWalkOptions;
+  readonly visitor?: CommandWalkVisitor | undefined;
+  readonly maxDepth: number;
+  readonly maxScriptBytes: number;
+  readonly readScripts: boolean;
+  readonly homeDir: string;
+  readonly programs: WalkedProgram[];
+  readonly unreadReasons: string[];
+  readonly reconstructedCommands: string[];
+  readonly allAssignments: string[];
+  readonly binaryExecutables: string[];
+  readonly visitedScripts: Set<string>;
+  readonly activeScripts: Set<string>;
+  totalScriptReads: number;
+  totalWalkSteps: number;
+  totalFunctionCalls: number;
+  totalParallelJobs: number;
+  budgetExhausted: boolean;
+  tooDeep: boolean;
+  scriptTooLarge: boolean;
+  noteUnread(reason: string): void;
+  noteTooDeep(reason: string): void;
+  consumeWalkStep(reason?: string): boolean;
+  walkText(text: string, state: WalkState, depth: number, pipedStdin?: boolean): void;
+  walkNode(node: ShellNode, state: WalkState, depth: number, pipedStdin?: boolean): void;
+  walkProgramWords(
+    words: readonly ShellWord[],
+    redirects: readonly ShellRedirect[],
+    state: WalkState,
+    depth: number,
+    optionsWalk?: WalkProgramOptions,
+  ): void;
+  inspectScriptFile(
+    word: ShellWord,
+    state: WalkState,
+    depth: number,
+    propagateCwd?: boolean,
+    pipedStdin?: boolean,
+    forceShell?: boolean,
+    forcedLanguage?: string,
+  ): void;
+  inspectWordsForSubstitutions(words: readonly ShellWord[], state: WalkState, depth: number): void;
+  applyEnvAssignments(assignments: readonly ShellWord[], state: WalkState, depth?: number, exportAssigned?: boolean): void;
+  applyDirectoryChange(state: WalkState, target: ShellWord, isInlineFlagValue?: boolean, honorCdpath?: boolean): void;
+  recordWriteWord(word: ShellWord | undefined, state: WalkState): void;
+  recordWriteRedirects(redirects: readonly ShellRedirect[], state: WalkState): void;
+  recordFileWritingProgram(prog: string, rest: readonly ShellWord[], state: WalkState): void;
+  recordArithmeticAssignments(expr: string, state: WalkState): void;
+  inspectArithmeticExpr(expr: string, state: WalkState, depth: number, visitedVars?: Set<string>): void;
+  scanArraySubscripts(lhs: string, rawLhs: string, state: WalkState, depth?: number): void;
+  inspectSystemdProperty(propWord: ShellWord, targetState: WalkState): void;
+  recordWrapperEnvWord(envWord: ShellWord, targetState: WalkState): void;
+  runWrapperCommandFlag(prog: string, flagName: string, cmdWord: ShellWord, targetState: WalkState, depth: number, pipedStdin?: boolean): void;
+}
+
+export const cloneWalkState = (state: WalkState): WalkState => ({
+  cwd: state.cwd,
+  cwdOpaque: state.cwdOpaque,
+  dirStack: state.dirStack.map((e) => ({ cwd: e.cwd, opaque: e.opaque })),
+  cdpathSet: state.cdpathSet,
+  homeMutated: state.homeMutated,
+  cwdBuiltinsOpaque: state.cwdBuiltinsOpaque,
+  exportedFunctions: state.exportedFunctions,
+  exitedEarly: state.exitedEarly,
+  mutations: state.mutations,
+  cwdFnMutations: state.cwdFnMutations,
+  fnMutationSeq: new Map(state.fnMutationSeq),
+  functions: new Map(state.functions),
+  opaqueFunctions: new Set(state.opaqueFunctions),
+  pendingConditionalFns: new Set(state.pendingConditionalFns),
+  aliases: new Map(state.aliases),
+  stdinRedirected: state.stdinRedirected,
+  lastpipeEnabled: state.lastpipeEnabled,
+  pathMutated: state.pathMutated,
+  bashEnvWords: [...state.bashEnvWords],
+  integers: new Set(state.integers),
+  namerefs: new Set(state.namerefs),
+  varValues: new Map(state.varValues),
+  opaqueVars: new Set(state.opaqueVars),
+  varTrackingOverflowed: state.varTrackingOverflowed,
+  exportedVars: new Set(state.exportedVars),
+  allexport: state.allexport,
+  writtenPaths: new Set(state.writtenPaths),
+  opaqueWrite: state.opaqueWrite,
+});
+
+/**
+ * Fresh exec'd child process state (`bash -c`, `sh -c`, `busybox`, `find -exec`, `parallel`,
+ * external wrappers, non-sourced scripts): clears parent shell-local `functions`, `dirStack`,
+ * `aliases`, `lastpipeEnabled`, and `exitedEarly` while preserving `cwd`/`CDPATH`/`HOME`/`PATH`/`BASH_ENV`/`stdinRedirected`.
+ * When `exportedFunctions` is true, marks `cwdOpaque = true` because exported parent functions
+ * (`export -f f`) can execute `cd` inside child bash processes even though `functions` is cleared.
+ */
+export const cloneChildProcessState = (state: WalkState): WalkState => {
+  const inheritedVars = new Map<string, string>();
+  const inheritedOpaque = new Set<string>();
+  for (const name of state.exportedVars) {
+    const val = state.varValues.get(name);
+    if (val !== undefined) inheritedVars.set(name, val);
+    if (state.opaqueVars.has(name)) inheritedOpaque.add(name);
+  }
+  return {
+    cwd: state.cwd,
+    cwdOpaque: state.cwdOpaque || state.exportedFunctions,
+    dirStack: [],
+    cdpathSet: state.cdpathSet,
+    homeMutated: state.homeMutated,
+    cwdBuiltinsOpaque: state.exportedFunctions,
+    exportedFunctions: state.exportedFunctions,
+    exitedEarly: false,
+    mutations: state.mutations,
+    cwdFnMutations: state.cwdFnMutations,
+    fnMutationSeq: new Map(),
+    functions: new Map(),
+    opaqueFunctions: new Set(),
+    pendingConditionalFns: new Set(),
+    aliases: new Map(),
+    stdinRedirected: state.stdinRedirected,
+    lastpipeEnabled: false,
+    pathMutated: state.pathMutated,
+    bashEnvWords: [...state.bashEnvWords],
+    integers: new Set(),
+    namerefs: new Set(),
+    varValues: inheritedVars,
+    opaqueVars: inheritedOpaque,
+    varTrackingOverflowed: state.varTrackingOverflowed,
+    exportedVars: new Set(state.exportedVars),
+    allexport: false,
+    writtenPaths: new Set(state.writtenPaths),
+    opaqueWrite: state.opaqueWrite,
+  };
+};
+
+export const mergeFilesystemWrites = (parent: WalkState, child: WalkState): void => {
+  if (child.opaqueWrite) parent.opaqueWrite = true;
+  for (const wp of child.writtenPaths) parent.writtenPaths.add(wp);
+};
+
+export const markOpaqueControlFlow = (state: WalkState): void => {
+  state.cwdOpaque = true;
+  state.dirStack = [];
+};
+
+/** Monotonic fail-closed taint when a dynamic variable name (`export "$X"`, `read "$V"`, `declare -n`, `(( $V = 1 ))`) is mutated. */
+export const markDynamicVarMutation = (targetState: WalkState): void => {
+  targetState.cdpathSet = true;
+  targetState.homeMutated = true;
+  targetState.pathMutated = true;
+  markOpaqueControlFlow(targetState);
+  targetState.mutations += 1;
+};
+
+export const hasInputRedirect = (redirects: readonly ShellRedirect[]): boolean =>
+  redirects.some((r) => {
+    const op = stripRedirectFdPrefix(r.operator);
+    return op === '<' || op === '<>' || op === '<&' || op.startsWith('<<');
+  });
+
+export const CWD_BUILTIN_FN_NAMES = new Set(['cd', 'pushd', 'popd', 'dirs', 'unset']);
+
+export const bumpFnMutation = (state: WalkState, fnName: string): void => {
+  state.fnMutationSeq.set(fnName, (state.fnMutationSeq.get(fnName) ?? 0) + 1);
+  if (CWD_BUILTIN_FN_NAMES.has(fnName)) state.cwdFnMutations += 1;
+};
+
+export const taintChangedFunctions = (before: WalkState, after: WalkState, target: WalkState): void => {
+  const seen = new Set<string>([
+    ...before.fnMutationSeq.keys(),
+    ...after.fnMutationSeq.keys(),
+    ...before.functions.keys(),
+    ...after.functions.keys(),
+  ]);
+  for (const fnName of seen) {
+    const bSeq = before.fnMutationSeq.get(fnName) ?? 0;
+    const aSeq = after.fnMutationSeq.get(fnName) ?? 0;
+    if (bSeq !== aSeq || before.functions.get(fnName) !== after.functions.get(fnName)) {
+      target.opaqueFunctions.add(fnName);
+      if (CWD_BUILTIN_FN_NAMES.has(fnName)) {
+        target.cwdBuiltinsOpaque = true;
+      }
+    }
+  }
+};
+
+export const recordPendingConditionalFns = (before: WalkState, after: WalkState, target: WalkState): void => {
+  const seen = new Set<string>([
+    ...before.fnMutationSeq.keys(),
+    ...after.fnMutationSeq.keys(),
+    ...before.functions.keys(),
+    ...after.functions.keys(),
+  ]);
+  for (const fnName of seen) {
+    const bSeq = before.fnMutationSeq.get(fnName) ?? 0;
+    const aSeq = after.fnMutationSeq.get(fnName) ?? 0;
+    if (bSeq !== aSeq || before.functions.get(fnName) !== after.functions.get(fnName)) {
+      target.pendingConditionalFns.add(fnName);
+    }
+  }
+};
+
+export const flushPendingConditionalFns = (state: WalkState): void => {
+  if (state.pendingConditionalFns.size === 0) return;
+  for (const fnName of state.pendingConditionalFns) {
+    state.opaqueFunctions.add(fnName);
+    if (CWD_BUILTIN_FN_NAMES.has(fnName)) {
+      state.cwdBuiltinsOpaque = true;
+    }
+  }
+  state.pendingConditionalFns.clear();
+};
+
+export const mergeConservativeBranchFlags = (parent: WalkState, branch: WalkState): void => {
+  if (branch.exportedFunctions) parent.exportedFunctions = true;
+  if (branch.cdpathSet) parent.cdpathSet = true;
+  if (branch.homeMutated) parent.homeMutated = true;
+  if (branch.stdinRedirected) parent.stdinRedirected = true;
+  if (branch.lastpipeEnabled) parent.lastpipeEnabled = true;
+  if (branch.pathMutated) parent.pathMutated = true;
+  for (const bw of branch.bashEnvWords) {
+    if (!parent.bashEnvWords.some((e) => e.raw === bw.raw && e.value === bw.value)) {
+      parent.bashEnvWords.push(bw);
+    }
+  }
+  for (const f of branch.opaqueFunctions) parent.opaqueFunctions.add(f);
+  for (const f of branch.pendingConditionalFns) parent.pendingConditionalFns.add(f);
+  taintChangedFunctions(parent, branch, parent);
+  for (const [fnName, seq] of branch.fnMutationSeq) {
+    const cur = parent.fnMutationSeq.get(fnName) ?? 0;
+    if (seq > cur) parent.fnMutationSeq.set(fnName, seq);
+  }
+  for (const iv of branch.integers) parent.integers.add(iv);
+  for (const nr of branch.namerefs) parent.namerefs.add(nr);
+  for (const ev of branch.exportedVars) parent.exportedVars.add(ev);
+  if (branch.allexport) parent.allexport = true;
+  for (const ov of branch.opaqueVars) parent.opaqueVars.add(ov);
+  if (branch.varTrackingOverflowed) parent.varTrackingOverflowed = true;
+  for (const [k, v] of branch.varValues) {
+    if (parent.varValues.size < MAX_TRACKED_VARS && (v.includes('[') || v.includes('$') || v.includes('`') || !parent.varValues.has(k))) {
+      parent.varValues.set(k, v);
+    } else if (!parent.varValues.has(k)) {
+      parent.varTrackingOverflowed = true;
+    }
+  }
+  mergeFilesystemWrites(parent, branch);
+};
+
+export const didStateChange = (before: WalkState, after: WalkState): boolean =>
+  before.mutations !== after.mutations ||
+  before.cwd !== after.cwd ||
+  before.cwdOpaque !== after.cwdOpaque ||
+  before.cdpathSet !== after.cdpathSet ||
+  before.homeMutated !== after.homeMutated ||
+  before.cwdBuiltinsOpaque !== after.cwdBuiltinsOpaque ||
+  before.dirStack.length !== after.dirStack.length ||
+  before.dirStack.some((e, idx) => {
+    const a = after.dirStack[idx];
+    return !a || a.cwd !== e.cwd || a.opaque !== e.opaque;
+  });
+
+export const didCwdBuiltinFunctionChange = (before: WalkState, after: WalkState): boolean =>
+  before.cwdBuiltinsOpaque !== after.cwdBuiltinsOpaque ||
+  before.cwdFnMutations !== after.cwdFnMutations ||
+  (['cd', 'pushd', 'popd', 'dirs', 'unset'] as const).some((fn) => before.functions.get(fn) !== after.functions.get(fn));
+
+export const stripArraySubscript = (rawName: string): string => {
+  const bracket = rawName.indexOf('[');
+  const base = bracket >= 0 ? rawName.slice(0, bracket) : rawName;
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(base) ? base : '';
+};
+
+/** Find the index of the assignment `=` outside any balanced `[...]` array subscript (respecting quotes/escapes inside subscripts). */
+export const findAssignmentEquals = (token: string): number => {
+  let bDepth = 0;
+  for (let i = 0; i < token.length; i += 1) {
+    const ch = token[i]!;
+    if (bDepth > 0) {
+      if (ch === '\\' && i + 1 < token.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === "'") {
+        const close = token.indexOf("'", i + 1);
+        if (close < 0) return -1;
+        i = close;
+        continue;
+      }
+      if (ch === '"') {
+        i += 1;
+        while (i < token.length && token[i] !== '"') {
+          if (token[i] === '\\' && i + 1 < token.length) i += 2;
+          else i += 1;
+        }
+        continue;
+      }
+    }
+    if (ch === '[') bDepth += 1;
+    else if (ch === ']') {
+      if (bDepth > 0) bDepth -= 1;
+    } else if (ch === '=' && bDepth === 0) {
+      return i;
+    }
+  }
+  return -1;
+};
+
+export const SAFE_SHELL_BUILTINS_FOR_PATH = new Set([
+  ':', 'cd', 'pushd', 'popd', 'dirs', 'pwd', 'export', 'declare', 'typeset', 'local', 'readonly',
+  'unset', 'shift', 'set', 'shopt', 'alias', 'unalias', 'eval', 'exec', 'command', 'builtin',
+  'read', 'mapfile', 'readarray', 'let', 'trap', 'return', 'exit', 'break', 'continue', 'wait',
+  'echo', 'printf', 'test', '[', '[[', 'true', 'false',
+]);

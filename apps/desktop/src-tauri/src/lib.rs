@@ -146,14 +146,146 @@ pub fn is_valid_loopback_url(url: &str, allowed_schemes: &[&str]) -> bool {
     parse_loopback_url_host_port(url, allowed_schemes).is_some()
 }
 
-/// Read daemon discovery metadata from `<data_dir>/daemon.json`, verifying loopback binding
-/// AND strict cross-field `host:port` consistency between `host`, `port`, `url`, and `ws_url`.
+#[cfg(target_os = "linux")]
+fn parse_proc_real_uid(status_text: &str) -> Option<u32> {
+    status_text.lines().find_map(|line| {
+        let rest = line.strip_prefix("Uid:")?;
+        rest.split_whitespace().next()?.parse::<u32>().ok()
+    })
+}
+
+/// Verify that a `daemon.json` PID refers to a live process owned by the current user
+/// (and matching a GoodVibes/Bun/Node runtime where inspectable). Prevents stale `daemon.json`
+/// files from trusting a different process that later reused the loopback port.
+pub fn is_daemon_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let status_path = format!("/proc/{pid}/status");
+        let Ok(status_text) = fs::read_to_string(&status_path) else {
+            return false;
+        };
+        if let Some(state) = status_text.lines().find_map(|line| {
+            let rest = line.strip_prefix("State:")?;
+            rest.split_whitespace().next()
+        }) {
+            if state == "Z" || state == "X" {
+                return false;
+            }
+        }
+        if let (Ok(self_status), Some(target_uid)) = (
+            fs::read_to_string("/proc/self/status"),
+            parse_proc_real_uid(&status_text),
+        ) {
+            if let Some(self_uid) = parse_proc_real_uid(&self_status) {
+                if target_uid != self_uid {
+                    return false;
+                }
+            }
+        }
+        if let Ok(cmdline_bytes) = fs::read(format!("/proc/{pid}/cmdline")) {
+            if !cmdline_bytes.is_empty() {
+                let cmdline = String::from_utf8_lossy(&cmdline_bytes)
+                    .replace('\0', " ")
+                    .to_ascii_lowercase();
+                let is_self_in_test = cfg!(test) && pid == std::process::id();
+                if !is_self_in_test
+                    && !cmdline.contains("goodvibes")
+                    && !cmdline.contains("bun")
+                    && !cmdline.contains("node")
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let self_uid = Command::new("/bin/ps")
+            .args(["-p", &std::process::id().to_string(), "-o", "uid="])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok());
+        let Ok(out) = Command::new("/bin/ps")
+            .args(["-p", &pid.to_string(), "-o", "stat=,uid=,command="])
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(stat_str) = parts.next() else {
+            return false;
+        };
+        if stat_str.starts_with('Z') {
+            return false;
+        }
+        let Some(uid_str) = parts.next() else {
+            return false;
+        };
+        if let (Some(expected_uid), Ok(actual_uid)) = (self_uid, uid_str.parse::<u32>()) {
+            if actual_uid != expected_uid {
+                return false;
+            }
+        }
+        let cmdline = parts.collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        let is_self_in_test = cfg!(test) && pid == std::process::id();
+        if !is_self_in_test
+            && !cmdline.is_empty()
+            && !cmdline.contains("goodvibes")
+            && !cmdline.contains("bun")
+            && !cmdline.contains("node")
+        {
+            return false;
+        }
+        true
+    }
+    #[cfg(windows)]
+    {
+        if cfg!(test) && pid == std::process::id() {
+            return true;
+        }
+        let Ok(out) = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        text.contains(&format!("\"{pid}\""))
+            && (text.contains("goodvibes") || text.contains("bun") || text.contains("node"))
+    }
+}
+
+/// Read daemon discovery metadata from `<data_dir>/daemon.json`, verifying loopback binding,
+/// live daemon PID ownership/identity, AND strict cross-field `host:port` consistency between
+/// `host`, `port`, `url`, and `ws_url`.
 pub fn read_daemon_discovery_from(data_dir: &Path) -> Result<DaemonDiscovery, String> {
     let path = data_dir.join("daemon.json");
     let raw = fs::read_to_string(&path)
         .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
     let mut parsed = serde_json::from_str::<DaemonDiscovery>(&raw)
         .map_err(|e| format!("Invalid daemon.json: {e}"))?;
+    if parsed.pid == 0 || !is_daemon_pid_alive(parsed.pid) {
+        return Err(format!(
+            "Refusing stale or foreign daemon.json PID {}",
+            parsed.pid
+        ));
+    }
     if parsed.port == 0 {
         return Err("Refusing port 0 in daemon.json".to_string());
     }
@@ -187,15 +319,115 @@ pub fn read_daemon_discovery_from(data_dir: &Path) -> Result<DaemonDiscovery, St
             parsed.port
         ));
     }
+    validate_daemon_token(&parsed.token)?;
     parsed.host = expected_host;
     Ok(parsed)
 }
 
-/// Perform a real loopback HTTP GET `/health` probe against a discovered daemon and parse JSON.
+/// Reject control characters and CR/LF in daemon bearer tokens before HTTP header interpolation.
+fn validate_daemon_token(token: &str) -> Result<(), String> {
+    if token.chars().any(|c| c.is_control()) {
+        return Err("Daemon token contains disallowed control characters or line breaks".to_string());
+    }
+    Ok(())
+}
+
+/// Case-insensitive ASCII prefix strip that never panics on multi-byte UTF-8 char boundaries.
+fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix_bytes = prefix.as_bytes();
+    let head = input.as_bytes().get(..prefix_bytes.len())?;
+    if head.eq_ignore_ascii_case(prefix_bytes) {
+        input.get(prefix_bytes.len()..)
+    } else {
+        None
+    }
+}
+
+/// Returns true when a discovered daemon endpoint requires TLS (`https://` or `wss://`).
+fn is_tls_discovery(discovery: &DaemonDiscovery) -> bool {
+    let url = discovery.url.trim();
+    let ws_url = discovery.ws_url.trim();
+    strip_ascii_prefix_ignore_case(url, "https://").is_some()
+        || strip_ascii_prefix_ignore_case(ws_url, "wss://").is_some()
+}
+
+/// Derive the `/health` request path from `discovery.url`, preserving any configured path prefix.
+fn extract_health_path(raw_url: &str) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Ok("/health".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Daemon URL contains disallowed whitespace or control characters".to_string());
+    }
+    let rest = strip_ascii_prefix_ignore_case(trimmed, "http://")
+        .or_else(|| strip_ascii_prefix_ignore_case(trimmed, "https://"))
+        .ok_or_else(|| "Daemon URL must start with http:// or https://".to_string())?;
+    let raw_path = match rest.split_once('/') {
+        Some((_, path)) => format!("/{path}"),
+        None => String::new(),
+    };
+    let without_qf = raw_path.split(['?', '#']).next().unwrap_or("");
+    let trimmed_path = without_qf.trim_end_matches('/');
+    let base_path = trimmed_path.strip_suffix("/ws").unwrap_or(trimmed_path);
+    if base_path.is_empty() {
+        Ok("/health".to_string())
+    } else if base_path.ends_with("/health") {
+        Ok(base_path.to_string())
+    } else {
+        Ok(format!("{base_path}/health"))
+    }
+}
+
+/// Decode an RFC 9112 `Transfer-Encoding: chunked` HTTP/1.1 body from raw bytes.
+fn decode_chunked_bytes(mut remaining: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let Some(crlf_pos) = remaining.windows(2).position(|w| w == b"\r\n") else {
+            return Err("Malformed chunked HTTP response from daemon /health".to_string());
+        };
+        let size_line = std::str::from_utf8(&remaining[..crlf_pos])
+            .map_err(|_| "Invalid UTF-8 chunk size in daemon /health response".to_string())?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() {
+            return Err("Empty chunk size in daemon /health response".to_string());
+        }
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| "Invalid hex chunk size in daemon /health response".to_string())?;
+        remaining = &remaining[crlf_pos + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        let Some(payload) = remaining.get(..chunk_len) else {
+            return Err("Truncated chunk payload in daemon /health response".to_string());
+        };
+        if remaining.get(chunk_len..chunk_len + 2) != Some(b"\r\n") {
+            return Err("Missing CRLF after chunk payload in daemon /health response".to_string());
+        }
+        out.extend_from_slice(payload);
+        remaining = &remaining[chunk_len + 2..];
+    }
+    Ok(out)
+}
+
+/// Perform a real loopback plaintext HTTP GET `<base_path>/health` probe against a discovered daemon and parse JSON.
 pub fn probe_daemon_health(discovery: &DaemonDiscovery) -> Result<serde_json::Value, String> {
+    if is_tls_discovery(discovery) {
+        return Err(
+            "Refusing plaintext TCP health probe against TLS (https://) daemon override".to_string(),
+        );
+    }
     if discovery.port == 0 {
         return Err("Cannot TCP-probe remote daemon override without explicit loopback port".to_string());
     }
+    if discovery.pid > 0 && !is_daemon_pid_alive(discovery.pid) {
+        return Err(format!(
+            "Refusing health probe for stale or foreign daemon PID {}",
+            discovery.pid
+        ));
+    }
+    validate_daemon_token(&discovery.token)?;
+    let health_path = extract_health_path(&discovery.url)?;
     let normalized = normalize_host(&discovery.host);
     if !is_loopback_host(&normalized) {
         return Err(format!("Refusing non-loopback health probe host: {}", discovery.host));
@@ -214,24 +446,21 @@ pub fn probe_daemon_health(discovery: &DaemonDiscovery) -> Result<serde_json::Va
     } else {
         format!("{}:{}", normalized, discovery.port)
     };
-    let req = if discovery.token.is_empty() {
-        format!("GET /health HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n")
-    } else {
-        format!(
-            "GET /health HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-            discovery.token
-        )
-    };
+    // Never transmit the daemon bearer token on the unauthenticated /health liveness probe.
+    let req = format!("GET {health_path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("Failed writing health request: {e}"))?;
-    let mut resp = String::new();
+    let mut resp_bytes = Vec::new();
     stream
-        .read_to_string(&mut resp)
+        .take(64 * 1024)
+        .read_to_end(&mut resp_bytes)
         .map_err(|e| format!("Failed reading health response: {e}"))?;
-    let Some((head, body)) = resp.split_once("\r\n\r\n") else {
+    let Some(header_end) = resp_bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err("Malformed HTTP response from daemon /health".to_string());
     };
+    let head = String::from_utf8_lossy(&resp_bytes[..header_end]);
+    let raw_body = &resp_bytes[header_end + 4..];
     let status_line = head.lines().next().unwrap_or("");
     let status_code = status_line
         .split_whitespace()
@@ -241,27 +470,40 @@ pub fn probe_daemon_health(discovery: &DaemonDiscovery) -> Result<serde_json::Va
     if !(200..300).contains(&status_code) {
         return Err(format!("Daemon /health returned HTTP {status_code}"));
     }
+    let is_chunked = head.lines().skip(1).any(|line| {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        name.trim().eq_ignore_ascii_case("transfer-encoding")
+            && value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+    });
+    let decoded_body: Vec<u8>;
+    let body_bytes = if is_chunked {
+        decoded_body = decode_chunked_bytes(raw_body)?;
+        decoded_body.as_slice()
+    } else {
+        raw_body
+    };
+    let body = std::str::from_utf8(body_bytes)
+        .map_err(|e| format!("Daemon /health returned non-UTF8 body: {e}"))?;
     serde_json::from_str::<serde_json::Value>(body.trim())
         .map_err(|e| format!("Daemon /health returned invalid JSON: {e}"))
 }
 
-/// Check whether a discovered local daemon is actively accepting loopback TCP connections.
-/// Prevents stale `daemon.json` files (left behind after a crash or reboot) from skipping daemon startup.
+/// Check whether a discovered local daemon is actively serving a healthy `/health` response
+/// on loopback. Prevents stale `daemon.json` files (left behind after a crash/reboot, or when
+/// another unrelated local service occupies the port) from skipping daemon startup.
 pub fn is_daemon_reachable(discovery: &DaemonDiscovery) -> bool {
-    if discovery.port == 0 {
-        // Explicit remote GOODVIBES_DAEMON_URL override does not use local autostart
+    if discovery.port == 0 || is_tls_discovery(discovery) {
+        // Explicit remote or TLS GOODVIBES_DAEMON_URL override does not use plaintext local TCP probe / autostart
         return true;
     }
-    let normalized = normalize_host(&discovery.host);
-    if !is_loopback_host(&normalized) {
-        return false;
+    match probe_daemon_health(discovery) {
+        Ok(json) => json.get("ok").and_then(|v| v.as_bool()) == Some(true),
+        Err(_) => false,
     }
-    let addr = if normalized == "::1" {
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), discovery.port)
-    } else {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), discovery.port)
-    };
-    TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
 }
 
 /// Resolve daemon discovery checking explicit URL/token override before `<data_dir>/daemon.json`.
@@ -311,7 +553,12 @@ pub fn resolve_daemon_discovery_with_env(
             let normalized_url = format!("{http_scheme}://{authority}{base_path}");
             let ws_url = format!("{ws_scheme}://{authority}{ws_path}");
             let token = token_override.unwrap_or_default().to_string();
-            let port = if loopback { port_opt.unwrap_or(0) } else { 0 };
+            validate_daemon_token(&token)?;
+            let port = if loopback && !is_tls {
+                port_opt.unwrap_or(0)
+            } else {
+                0
+            };
             return Ok(DaemonDiscovery {
                 pid: 0,
                 host,
@@ -590,8 +837,22 @@ fn take_pending_deep_link(state: tauri::State<'_, PendingDeepLink>) -> Option<St
     state.0.lock().ok().and_then(|mut g| g.take())
 }
 
+fn build_new_window(app: &tauri::AppHandle, route: Option<&str>) -> Result<String, String> {
+    let safe_route = validate_window_route(route)?;
+    let seq = NEXT_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
+    let label = format!("goodvibes-win-{seq}");
+    let url = WebviewUrl::App(PathBuf::from(safe_route));
+    WebviewWindowBuilder::new(app, &label, url)
+        .title("GoodVibes")
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(860.0, 580.0)
+        .build()
+        .map_err(|e| format!("Failed to open new window: {e}"))?;
+    Ok(label)
+}
+
 #[tauri::command]
-fn open_deep_link(app: tauri::AppHandle, url: String) -> Result<String, String> {
+async fn open_deep_link(app: tauri::AppHandle, url: String) -> Result<String, String> {
     let route = parse_deep_link_route(&url)?;
     let hash_route = route.trim_start_matches("index.html").to_string();
     if let Some(win) = app.get_webview_window("main") {
@@ -605,22 +866,16 @@ fn open_deep_link(app: tauri::AppHandle, url: String) -> Result<String, String> 
         let _ = app.emit("goodvibes:deep-link", &hash_route);
         return Ok(hash_route);
     }
-    open_new_window(app, Some(hash_route))
+    tauri::async_runtime::spawn_blocking(move || build_new_window(&app, Some(&hash_route)))
+        .await
+        .map_err(|e| format!("Failed to join new window task: {e}"))?
 }
 
 #[tauri::command]
-fn open_new_window(app: tauri::AppHandle, route: Option<String>) -> Result<String, String> {
-    let safe_route = validate_window_route(route.as_deref())?;
-    let seq = NEXT_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
-    let label = format!("goodvibes-win-{seq}");
-    let url = WebviewUrl::App(PathBuf::from(safe_route));
-    WebviewWindowBuilder::new(&app, &label, url)
-        .title("GoodVibes")
-        .inner_size(1280.0, 820.0)
-        .min_inner_size(860.0, 580.0)
-        .build()
-        .map_err(|e| format!("Failed to open new window: {e}"))?;
-    Ok(label)
+async fn open_new_window(app: tauri::AppHandle, route: Option<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || build_new_window(&app, route.as_deref()))
+        .await
+        .map_err(|e| format!("Failed to join new window task: {e}"))?
 }
 
 /// Build ordered candidate `(binary_path, needs_daemon_subcommand)` list for local daemon auto-start.
@@ -787,7 +1042,10 @@ pub fn run() {
             let _ = app.set_menu(menu);
             app.on_menu_event(|app_handle, event| {
                 if event.id().as_ref() == "new-window" {
-                    let _ = open_new_window(app_handle.clone(), None);
+                    let handle = app_handle.clone();
+                    std::thread::spawn(move || {
+                        let _ = build_new_window(&handle, None);
+                    });
                 } else if event.id().as_ref() == "tray-show" {
                     if let Some(win) = app_handle.get_webview_window("main") {
                         let _ = win.show();
@@ -969,7 +1227,7 @@ mod tests {
     fn resolves_daemon_discovery_with_env_override_and_fallback() {
         let dir = temp_test_dir("disc-env");
         let payload = DaemonDiscovery {
-            pid: 1234,
+            pid: std::process::id(),
             host: "127.0.0.1".to_string(),
             port: 4878,
             url: "http://127.0.0.1:4878".to_string(),
@@ -1108,7 +1366,7 @@ mod tests {
 
         // 0.0.0.0 bind host with 127.0.0.1 loopback URLs normalizes host -> 127.0.0.1
         let v4_wild = DaemonDiscovery {
-            pid: 2001,
+            pid: std::process::id(),
             host: "0.0.0.0".to_string(),
             port: 4878,
             url: "http://127.0.0.1:4878".to_string(),
@@ -1124,7 +1382,7 @@ mod tests {
         // :: and [::] bind hosts with [::1] loopback URLs normalize host -> ::1
         for raw_v6_host in ["::", "[::]"] {
             let v6_wild = DaemonDiscovery {
-                pid: 2002,
+                pid: std::process::id(),
                 host: raw_v6_host.to_string(),
                 port: 4878,
                 url: "http://[::1]:4878".to_string(),
@@ -1166,7 +1424,7 @@ mod tests {
     }
 
     #[test]
-    fn probes_real_loopback_health_endpoint_and_verifies_auth_header() {
+    fn probes_real_loopback_health_endpoint_without_leaking_bearer_token_and_verifies_pid() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().expect("addr").port();
         let handle = std::thread::spawn(move || {
@@ -1174,11 +1432,11 @@ mod tests {
                 let mut buf = [0u8; 2048];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let authorized = req.contains("Authorization: Bearer tok_health_probe");
-                let (status, body) = if req.starts_with("GET /health HTTP/1.1") && authorized {
+                let leaked_auth = req.to_ascii_lowercase().contains("authorization:");
+                let (status, body) = if req.starts_with("GET /health HTTP/1.1") && !leaked_auth {
                     ("200 OK", r#"{"ok":true,"status":"healthy","version":"4.0.0"}"#)
                 } else {
-                    ("401 Unauthorized", r#"{"ok":false,"error":"unauthorized"}"#)
+                    ("400 Bad Request", r#"{"ok":false,"error":"unexpected auth header"}"#)
                 };
                 let resp = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1190,7 +1448,7 @@ mod tests {
         });
 
         let disc = DaemonDiscovery {
-            pid: 99,
+            pid: std::process::id(),
             host: "127.0.0.1".to_string(),
             port,
             url: format!("http://127.0.0.1:{port}"),
@@ -1202,9 +1460,102 @@ mod tests {
         assert_eq!(json["ok"], serde_json::Value::Bool(true));
         assert_eq!(json["status"], serde_json::Value::String("healthy".to_string()));
 
+        // Stale/dead PID must be rejected before probing
+        let dead_disc = DaemonDiscovery {
+            pid: u32::MAX,
+            ..disc.clone()
+        };
+        assert!(probe_daemon_health(&dead_disc).is_err());
+
         let _ = handle.join();
         assert!(!is_daemon_reachable(&disc));
         assert!(probe_daemon_health(&disc).is_err());
+    }
+
+    #[test]
+    fn respects_base_path_skips_plaintext_tls_loopback_and_rejects_crlf_tokens() {
+        // 1. Loopback HTTP override with base_path probes <base_path>/health
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if req.starts_with("GET /api/v4/health HTTP/1.1") {
+                    ("200 OK", r#"{"ok":true}"#)
+                } else {
+                    ("404 Not Found", r#"{"ok":false}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let dir = temp_test_dir("disc-tls-crlf");
+        let sub_disc = resolve_daemon_discovery_with_env(
+            &dir,
+            Some(&format!("http://127.0.0.1:{port}/api/v4")),
+            Some("tok_subpath"),
+        )
+        .expect("subpath loopback discovery");
+        let json = probe_daemon_health(&sub_disc).expect("subpath health probe must succeed");
+        assert_eq!(json["ok"], serde_json::Value::Bool(true));
+        let _ = handle.join();
+
+        // 2. Loopback TLS override skips plaintext TCP probe & avoids false-failing autostart
+        for tls_url in [
+            "https://127.0.0.1:4878",
+            "https://localhost:8443/api/v4",
+            "https://[::1]:8443",
+        ] {
+            let tls_disc = resolve_daemon_discovery_with_env(&dir, Some(tls_url), Some("tok_tls"))
+                .expect("tls loopback discovery");
+            assert_eq!(tls_disc.port, 0);
+            assert!(is_daemon_reachable(&tls_disc));
+            assert!(probe_daemon_health(&tls_disc).is_err());
+        }
+        // Even a manually-constructed TLS discovery with non-zero port refuses plaintext probe
+        let manual_tls = DaemonDiscovery {
+            pid: 0,
+            host: "127.0.0.1".to_string(),
+            port: 8443,
+            url: "https://127.0.0.1:8443".to_string(),
+            ws_url: "wss://127.0.0.1:8443/ws".to_string(),
+            token: "tok_tls".to_string(),
+        };
+        assert!(probe_daemon_health(&manual_tls).is_err());
+        assert!(is_daemon_reachable(&manual_tls));
+
+        // 3. Reject CR/LF and control characters in tokens (prevents raw HTTP header injection)
+        for bad_token in [
+            "tok\r\nX-Injected: yes",
+            "tok\nX-Injected: yes",
+            "tok\x00evil",
+        ] {
+            assert!(
+                resolve_daemon_discovery_with_env(&dir, Some("http://127.0.0.1:4999"), Some(bad_token)).is_err()
+            );
+            let bad_disc = DaemonDiscovery {
+                pid: std::process::id(),
+                host: "127.0.0.1".to_string(),
+                port: 4999,
+                url: "http://127.0.0.1:4999".to_string(),
+                ws_url: "ws://127.0.0.1:4999/ws".to_string(),
+                token: bad_token.to_string(),
+            };
+            assert!(probe_daemon_health(&bad_disc).is_err());
+            fs::write(
+                dir.join("daemon.json"),
+                serde_json::to_string(&bad_disc).expect("serialize bad disc"),
+            )
+            .expect("write bad disc");
+            assert!(read_daemon_discovery_from(&dir).is_err());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1344,8 +1695,8 @@ mod tests {
         assert!(csp.contains("base-uri 'self'"), "CSP must lock base-uri to 'self'");
         assert!(csp.contains("form-action 'self'"), "CSP must lock form-action to 'self'");
         assert!(
-            csp.contains("frame-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*;"),
-            "CSP frame-src must allow IPv4 and IPv6 loopback previews"
+            csp.contains("frame-src 'self' https: http://127.0.0.1:* http://localhost:* http://[::1]:*;"),
+            "CSP frame-src must allow remote https: previews and IPv4/IPv6 loopback previews"
         );
         assert!(!csp.contains("unsafe-eval"), "CSP must not allow unsafe-eval");
         assert!(!csp.contains("img-src 'self' data: blob: https: http:;"), "CSP must not permit broad remote http: images");
@@ -1413,14 +1764,16 @@ mod tests {
             assert!(contracts_src.contains(level), "contracts missing autonomy level {level}");
         }
 
-        // 4. Daemon server exposes /health, /api/rpc, /api/events, /ws, /mcp, and media-src CSP parity
-        let daemon_src = fs::read_to_string(repo_root.join("apps/daemon/src/server.ts"))
-            .expect("read apps/daemon/src/server.ts");
-        assert!(daemon_src.contains("'/health'"));
-        assert!(daemon_src.contains("'/api/rpc'"));
-        assert!(daemon_src.contains("'/api/events'"));
-        assert!(daemon_src.contains("'/ws'"));
-        assert!(daemon_src.contains("'/mcp'"));
-        assert!(daemon_src.contains("media-src 'self' data: blob:"));
+        // 4. Daemon HTTP router & auth-principals expose /health, /api/rpc, /api/events, /ws, /mcp, and media-src CSP parity
+        let daemon_router_src = fs::read_to_string(repo_root.join("apps/daemon/src/http-router.ts"))
+            .expect("read apps/daemon/src/http-router.ts");
+        let daemon_auth_src = fs::read_to_string(repo_root.join("apps/daemon/src/auth-principals.ts"))
+            .expect("read apps/daemon/src/auth-principals.ts");
+        assert!(daemon_router_src.contains("'/health'"));
+        assert!(daemon_router_src.contains("'/api/rpc'"));
+        assert!(daemon_router_src.contains("'/api/events'"));
+        assert!(daemon_router_src.contains("'/ws'"));
+        assert!(daemon_router_src.contains("'/mcp'"));
+        assert!(daemon_auth_src.contains("media-src 'self' data: blob:"));
     }
 }

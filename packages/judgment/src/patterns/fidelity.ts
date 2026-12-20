@@ -12,11 +12,12 @@ const RELATIONS = {
   says_nothing: 'The source does not address what the claim asserts, either way.',
 } as const;
 type Relation = keyof typeof RELATIONS;
-const TO_FIDELITY: Readonly<Record<Relation, Fidelity>> = {
+const RELATION_KEYS = Object.keys(RELATIONS) as Relation[];
+const TO_FIDELITY: Readonly<Record<Relation, Fidelity>> = Object.freeze(Object.assign(Object.create(null) as Record<Relation, Fidelity>, {
   supports: 'supported',
   contradicts: 'contradicted',
   says_nothing: 'unsupported',
-};
+}));
 
 /**
  * Fidelity check (double-checking citations): is a claim faithful to its
@@ -85,7 +86,9 @@ export function defineFidelityChecker(spec: FidelitySpec): FidelityChecker {
         return { fidelity: 'fabricated', reading: undefined, outcome: 'act', decisionId: undefined, usage: undefined, recordAction: () => {} };
       }
       const result = await askAs(port, spec, 'fidelity', { claim, source }, { relation: question }, options);
-      const reading = readChoice(result.answers.relation, spec.band as ChoiceBand) as ChoiceReading<Relation>;
+      const rawAnswers = result.answers && typeof result.answers === 'object' ? (result.answers as Readonly<Record<string, unknown>>) : undefined;
+      const rawRelation = rawAnswers && Object.hasOwn(rawAnswers, 'relation') ? rawAnswers['relation'] : undefined;
+      const reading = readChoice(rawRelation as ChoiceResponse, spec.band as ChoiceBand, RELATION_KEYS) as ChoiceReading<Relation>;
       const fidelity = TO_FIDELITY[reading.choice];
       recordReadings(port, result, { fidelity, relation: reading });
       return {
@@ -109,8 +112,12 @@ export function defineFidelityChecker(spec: FidelitySpec): FidelityChecker {
       const questions: Questions = Object.fromEntries(asked.map((_item, position) =>
         [`relation_${position}`, choice(`How does \`source\` relate to \`claims[${position}]\`?`, RELATIONS)]));
       const result = await askAs(port, spec, 'fidelity', { claims: asked.map((item) => item.claim), source }, questions, options);
-      const readings = asked.map((_item, position) =>
-        readChoice(result.answers[`relation_${position}`] as ChoiceResponse, spec.band as ChoiceBand) as ChoiceReading<Relation>);
+      const rawAnswers = result.answers && typeof result.answers === 'object' ? (result.answers as Readonly<Record<string, unknown>>) : undefined;
+      const readings = asked.map((_item, position) => {
+        const key = `relation_${position}`;
+        const rawRelation = rawAnswers && Object.hasOwn(rawAnswers, key) ? rawAnswers[key] : undefined;
+        return readChoice(rawRelation as ChoiceResponse, spec.band as ChoiceBand, RELATION_KEYS) as ChoiceReading<Relation>;
+      });
       recordReadings(port, result, { relations: readings.map((reading) => ({ fidelity: TO_FIDELITY[reading.choice], relation: reading })) });
       const byIndex = new Map(asked.map((item, position) => [item.index, readings[position]!] as const));
       return claims.map((_item, index): FidelityResult => {

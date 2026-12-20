@@ -108,47 +108,73 @@ export function zodToJsonSchema(schema: z.ZodTypeAny): JsonSchemaObject {
   }
 }
 
+const FORBIDDEN_SCHEMA_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+const GEMINI_TYPE_MAP = new Map<string, string>([
+  ['object', 'OBJECT'],
+  ['string', 'STRING'],
+  ['integer', 'INTEGER'],
+  ['number', 'NUMBER'],
+  ['boolean', 'BOOLEAN'],
+  ['array', 'ARRAY'],
+]);
+
 /**
  * Convert a standard JSON Schema into Gemini's uppercase `Schema` format
  * (`OBJECT`, `STRING`, `INTEGER`, `NUMBER`, `BOOLEAN`, `ARRAY`) without
  * unsupported `additionalProperties` or `anyOf` keywords.
  */
-export function jsonSchemaToGeminiSchema(schema: JsonSchemaObject): JsonSchemaObject {
+export function jsonSchemaToGeminiSchema(schema: JsonSchemaObject, depth = 0): JsonSchemaObject {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema) || depth > 32) {
+    return { type: 'STRING' };
+  }
   // Map JSON Schema `anyOf` unions to their first concrete branch for Gemini compatibility
   if (Array.isArray(schema['anyOf']) && schema['anyOf'].length > 0) {
     const firstBranch = schema['anyOf'].find(
-      (b): b is JsonSchemaObject => Boolean(b && typeof b === 'object' && (b as JsonSchemaObject)['type'] !== 'null'),
+      (b): b is JsonSchemaObject =>
+        Boolean(b && typeof b === 'object' && !Array.isArray(b) && (b as JsonSchemaObject)['type'] !== 'null'),
     );
-    if (firstBranch) return jsonSchemaToGeminiSchema(firstBranch);
+    if (firstBranch) return jsonSchemaToGeminiSchema(firstBranch, depth + 1);
     return { type: 'STRING' };
   }
   const rawType = typeof schema['type'] === 'string' ? schema['type'].toLowerCase() : 'object';
-  const typeMap: Record<string, string> = {
-    object: 'OBJECT',
-    string: 'STRING',
-    integer: 'INTEGER',
-    number: 'NUMBER',
-    boolean: 'BOOLEAN',
-    array: 'ARRAY',
-  };
-  const out: JsonSchemaObject = { type: typeMap[rawType] ?? 'STRING' };
+  const out: JsonSchemaObject = { type: GEMINI_TYPE_MAP.get(rawType) ?? 'STRING' };
   if (typeof schema['description'] === 'string') out['description'] = schema['description'];
   if (Array.isArray(schema['enum'])) out['enum'] = schema['enum'];
   if (rawType === 'object') {
-    const props = (schema['properties'] ?? {}) as Record<string, JsonSchemaObject>;
+    const rawProps = schema['properties'];
+    const props =
+      rawProps && typeof rawProps === 'object' && !Array.isArray(rawProps)
+        ? (rawProps as Record<string, unknown>)
+        : {};
     const geminiProps: Record<string, JsonSchemaObject> = {};
     for (const [k, v] of Object.entries(props)) {
-      geminiProps[k] = jsonSchemaToGeminiSchema(v);
+      if (FORBIDDEN_SCHEMA_KEYS.has(k)) continue;
+      const converted =
+        v && typeof v === 'object' && !Array.isArray(v)
+          ? jsonSchemaToGeminiSchema(v as JsonSchemaObject, depth + 1)
+          : { type: 'STRING' };
+      Object.defineProperty(geminiProps, k, {
+        value: converted,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     // Gemini rejects OBJECT schemas with empty `properties: {}`; omit when empty
     if (Object.keys(geminiProps).length > 0) {
       out['properties'] = geminiProps;
       if (Array.isArray(schema['required']) && schema['required'].length > 0) {
-        out['required'] = schema['required'];
+        const safeRequired = schema['required'].filter(
+          (r): r is string => typeof r === 'string' && !FORBIDDEN_SCHEMA_KEYS.has(r) && Object.hasOwn(geminiProps, r),
+        );
+        if (safeRequired.length > 0) {
+          out['required'] = safeRequired;
+        }
       }
     }
-  } else if (rawType === 'array' && schema['items'] && typeof schema['items'] === 'object') {
-    out['items'] = jsonSchemaToGeminiSchema(schema['items'] as JsonSchemaObject);
+  } else if (rawType === 'array' && schema['items'] && typeof schema['items'] === 'object' && !Array.isArray(schema['items'])) {
+    out['items'] = jsonSchemaToGeminiSchema(schema['items'] as JsonSchemaObject, depth + 1);
   }
   return out;
 }

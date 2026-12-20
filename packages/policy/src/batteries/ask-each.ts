@@ -3,6 +3,7 @@ import {
   noul,
   readYesNo,
   recordReadings,
+  resolveYesNoBandForPort,
   toJson,
   type Battery,
   type BatteryItems,
@@ -141,7 +142,8 @@ export async function askEach<Items extends BatteryItems, const Item extends key
     for (const index of indexes) {
       for (const [item, spec] of specs) {
         const key = keyOf(item, index);
-        read[key] = readYesNo(result.answers[key] as NoulResponse, spec.band);
+        const band = resolveYesNoBandForPort(port, battery.name, item, spec.band);
+        read[key] = readYesNo(result.answers[key] as NoulResponse, band);
       }
     }
     recordReadings(port, result, read);

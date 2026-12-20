@@ -52,7 +52,7 @@ export function defineCounter(spec: CounterSpec): Counter {
     checkFixtures: (port, options = {}) =>
       checkEachFixture(spec.fixtures, options, async (fixture, run) => {
         const got = await counter.count(port, fixture.items, run);
-        const weakest = Math.min(...got.readings.map((reading) => likelierSide(reading.probability)));
+        const weakest = got.readings.length === 0 ? 1 : Math.min(...got.readings.map((reading) => likelierSide(reading.probability)));
         return fixtureCheck(fixture.name, 'count', String(fixture.expect), String(got.count), weakest, got.uncertain.length === 0 ? 'act' : 'escalate');
       }),
   };

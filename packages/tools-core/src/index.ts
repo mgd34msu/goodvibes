@@ -1,4 +1,4 @@
-import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -12,15 +12,16 @@ import {
   assertWithinWorkspace,
   buildSanitizedEnv,
   compileSafeRegex,
-  detectBubblewrapPath,
-  detectSeatbeltPath,
+  ContainmentUnavailableError,
   fetchSafePublicText,
+  hasOsContainmentBackend,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   runContained,
   wrapContainedCommand,
+  writeFileAtomic,
   type DnsLookupFn,
   type ResolvedDestination,
   type SafeRegex,
@@ -49,6 +50,7 @@ export * from './mcp/tool-pinning.ts';
 export * from './plugins/trust.ts';
 export * from './plugins/bundles.ts';
 export * from './plugins/sandbox-worker.ts';
+export * from './plugins/runtime-host.ts';
 export {
   assertSafePublicHttpUrl,
   assertSafePublicHttpUrlResolved,
@@ -59,6 +61,7 @@ export {
 } from '@goodvibes/sandbox';
 export {
   DEFAULT_MAX_SSE_EVENT_BYTES,
+  isMcpInputSchemaDeclarable,
   MAX_JSON_RESPONSE_BYTES,
   MAX_POST_SSE_RESUME_ATTEMPTS,
   MAX_STDIO_LINE_BYTES,
@@ -68,7 +71,11 @@ export {
   McpStdioPluginClient,
   McpUnauthorizedError,
   validateSseEndpointUrl,
+  type McpSchemaDeclarabilityResult,
   type McpServerConfig,
+  type McpToolDescriptor,
+  type McpToolExposure,
+  type RawMcpTool,
 } from './mcp-clients.ts';
 export {
   createUniversalHttpMcpHandler,
@@ -106,6 +113,242 @@ function truncateHeadTail(text: string, maxChars: number): { readonly text: stri
   };
 }
 
+type WorkspacePathInspection =
+  | { readonly ok: true; readonly fullPath: string; readonly stat?: ReturnType<typeof lstatSync> | undefined }
+  | {
+      readonly ok: false;
+      readonly reason: 'missing' | 'symlink' | 'directory' | 'not-regular-file' | 'too-large';
+      readonly error: string;
+    };
+
+function escapesWorkspaceRelative(rel: string): boolean {
+  return rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel);
+}
+
+/**
+ * Walk every un-collapsed path component of `rawPath` inside `workspaceRoot` with `lstatSync`
+ * BEFORE lexical `..` collapse and assert the walked non-symlink path matches `assertWithinWorkspace`.
+ * Prevents `sym/../target` symlink-refusal bypasses and stat/target divergence.
+ */
+function inspectWorkspacePathNoSymlinks(
+  workspaceRoot: string,
+  rawPath: string,
+  opts?: {
+    readonly displayPath?: string | undefined;
+    readonly requireExisting?: boolean | undefined;
+    readonly maxBytes?: number | undefined;
+    readonly actionLabel?: string | undefined;
+  },
+): WorkspacePathInspection {
+  const label = opts?.displayPath ?? rawPath;
+  const actionLabel = opts?.actionLabel ?? 'access';
+  if (rawPath.includes('\0')) {
+    assertWithinWorkspace(workspaceRoot, rawPath);
+  }
+
+  const absRoot = resolve(workspaceRoot);
+  let canonicalRoot = absRoot;
+  let rootExists = true;
+  try {
+    canonicalRoot = realpathSync(absRoot);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      rootExists = false;
+    } else {
+      throw err;
+    }
+  }
+
+  const normalizedRaw = rawPath.replace(/\\/g, '/');
+  const absRootNorm = absRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+  const canonRootNorm = canonicalRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+
+  let rawRel: string;
+  if (isAbsolute(rawPath)) {
+    if (normalizedRaw === absRootNorm || normalizedRaw === canonRootNorm) {
+      rawRel = '';
+    } else if (normalizedRaw.startsWith(`${absRootNorm}/`)) {
+      rawRel = normalizedRaw.slice(absRootNorm.length + 1);
+    } else if (normalizedRaw.startsWith(`${canonRootNorm}/`)) {
+      rawRel = normalizedRaw.slice(canonRootNorm.length + 1);
+    } else {
+      // Outside workspace or reaches workspace via an external symlink prefix
+      assertWithinWorkspace(workspaceRoot, rawPath);
+      return {
+        ok: false,
+        reason: 'symlink',
+        error: `"${label}" traverses or targets a symbolic link; refusing to ${actionLabel} through symlinks.`,
+      };
+    }
+  } else {
+    rawRel = normalizedRaw;
+  }
+
+  const rawParts = rawRel.split('/').filter((s) => s.length > 0);
+  let cur = canonicalRoot;
+  let leafStat: ReturnType<typeof lstatSync> | undefined;
+  let seenMissing = !rootExists;
+
+  if (rawParts.length === 0) {
+    let rootSt: ReturnType<typeof lstatSync>;
+    try {
+      rootSt = lstatSync(absRoot);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' && !opts?.requireExisting) {
+        const fullPath = assertWithinWorkspace(workspaceRoot, rawPath);
+        return { ok: true, fullPath };
+      }
+      throw err;
+    }
+    if (rootSt.isSymbolicLink()) {
+      return {
+        ok: false,
+        reason: 'symlink',
+        error: `"${label}" traverses or targets a symbolic link; refusing to ${actionLabel} through symlinks.`,
+      };
+    }
+    leafStat = rootSt;
+  } else {
+    for (let i = 0; i < rawParts.length; i += 1) {
+      const part = rawParts[i]!;
+      if (part === '.') {
+        if (leafStat && !leafStat.isDirectory()) {
+          return {
+            ok: false,
+            reason: 'not-regular-file',
+            error: `"${label}" has a non-directory parent component.`,
+          };
+        }
+        continue;
+      }
+      if (part === '..') {
+        if (seenMissing) {
+          // Cannot traverse `..` across a nonexistent component (matches POSIX and avoids lexical/kernel divergence)
+          if (opts?.requireExisting) {
+            return {
+              ok: false,
+              reason: 'missing',
+              error: `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.`,
+            };
+          }
+          return {
+            ok: false,
+            reason: 'not-regular-file',
+            error: `"${label}" traverses ".." across a nonexistent path component.`,
+          };
+        }
+        if (leafStat && !leafStat.isDirectory()) {
+          return {
+            ok: false,
+            reason: 'not-regular-file',
+            error: `"${label}" has a non-directory parent component.`,
+          };
+        }
+        const parent = dirname(cur);
+        const relBack = relative(canonicalRoot, parent);
+        if (escapesWorkspaceRelative(relBack)) {
+          // Throws the canonical workspace-escape error
+          assertWithinWorkspace(workspaceRoot, rawPath);
+          throw new Error(`Path "${label}" escapes workspace root.`);
+        }
+        cur = parent;
+        try {
+          leafStat = lstatSync(cur);
+        } catch {
+          leafStat = undefined;
+        }
+        continue;
+      }
+
+      cur = join(cur, part);
+      if (seenMissing) {
+        leafStat = undefined;
+        continue;
+      }
+
+      let st: ReturnType<typeof lstatSync>;
+      try {
+        st = lstatSync(cur);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+          seenMissing = true;
+          leafStat = undefined;
+          continue;
+        }
+        if (code === 'ENOTDIR') {
+          return {
+            ok: false,
+            reason: 'not-regular-file',
+            error: `"${label}" has a non-directory parent component.`,
+          };
+        }
+        throw err;
+      }
+      if (st.isSymbolicLink()) {
+        return {
+          ok: false,
+          reason: 'symlink',
+          error: `"${label}" traverses or targets a symbolic link; refusing to ${actionLabel} through symlinks.`,
+        };
+      }
+      const hasMore = i < rawParts.length - 1;
+      if (hasMore && !st.isDirectory()) {
+        return {
+          ok: false,
+          reason: 'not-regular-file',
+          error: `"${label}" has a non-directory parent component.`,
+        };
+      }
+      leafStat = st;
+    }
+  }
+
+  if (rawRel.endsWith('/') && leafStat && !leafStat.isDirectory()) {
+    return {
+      ok: false,
+      reason: 'not-regular-file',
+      error: `"${label}" has a trailing slash on a non-directory path.`,
+    };
+  }
+
+  const fullPath = assertWithinWorkspace(workspaceRoot, rawPath);
+  if (resolve(fullPath) !== resolve(cur)) {
+    return {
+      ok: false,
+      reason: 'symlink',
+      error: `"${label}" resolved to a different target than its non-symlink workspace path; refusing to ${actionLabel}.`,
+    };
+  }
+
+  if (!leafStat) {
+    if (opts?.requireExisting) {
+      return {
+        ok: false,
+        reason: 'missing',
+        error: `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.`,
+      };
+    }
+    return { ok: true, fullPath };
+  }
+  if (leafStat.isDirectory()) {
+    return { ok: false, reason: 'directory', error: `"${label}" is a directory, not a file.` };
+  }
+  if (!leafStat.isFile()) {
+    return { ok: false, reason: 'not-regular-file', error: `"${label}" is not a regular file.` };
+  }
+  if (opts?.maxBytes !== undefined && leafStat.size > opts.maxBytes) {
+    return {
+      ok: false,
+      reason: 'too-large',
+      error: `File "${label}" (${leafStat.size} bytes) exceeds ${opts.maxBytes} byte ${actionLabel} limit.`,
+    };
+  }
+  return { ok: true, fullPath, stat: leafStat };
+}
+
 /**
  * Canonical workspace-contained `@path` mention expander shared by Daemon (`turn.send`), WebUI, Desktop, and CLI/TUI.
  * Blocks path traversal and symlinks escaping the workspace, bounds total expanded text, and masks verified secrets.
@@ -116,6 +359,7 @@ export function expandWorkspaceAtFileMentions(
   secretValues?: readonly string[],
   maxFileBytes = 64 * 1024,
   maxFiles = 8,
+  allowPath?: (relPath: string, fullPath: string) => boolean,
 ): { readonly expanded: string; readonly attachedFiles: string[]; readonly warnings: string[] } {
   const attachedFiles: string[] = [];
   const warnings: string[] = [];
@@ -128,57 +372,33 @@ export function expandWorkspaceAtFileMentions(
     const rawRel = match[1]!;
     if (seen.has(rawRel)) continue;
     seen.add(rawRel);
-    // First check every path component from workspaceRoot with lstatSync before assertWithinWorkspace resolves realpath
-    const absRoot = resolve(workspaceRoot);
-    const rawCandidate = resolve(absRoot, rawRel);
-    const relFromRoot = relative(absRoot, rawCandidate);
-    let full: string;
+    let inspected: WorkspacePathInspection;
     try {
-      full = assertWithinWorkspace(workspaceRoot, rawRel);
-    } catch {
-      warnings.push(`Skipped @${rawRel}: path is outside workspace root`);
-      continue;
-    }
-    if (!relFromRoot || relFromRoot === '..' || relFromRoot.startsWith(`..${sep}`) || relFromRoot.startsWith('../') || isAbsolute(relFromRoot)) {
-      warnings.push(`Skipped @${rawRel}: path is outside workspace root`);
-      continue;
-    }
-    const parts = relFromRoot.split(sep).filter(Boolean);
-    let cur = absRoot;
-    let symlinkDetected = false;
-    let missing = false;
-    let unreadable = false;
-    let leafStat: ReturnType<typeof lstatSync> | undefined;
-    for (const part of parts) {
-      cur = join(cur, part);
-      let st: ReturnType<typeof lstatSync>;
-      try {
-        st = lstatSync(cur);
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code === 'ENOENT' || code === 'ENOTDIR') {
-          missing = true;
-        } else {
-          unreadable = true;
-        }
-        break;
+      inspected = inspectWorkspacePathNoSymlinks(workspaceRoot, rawRel, {
+        displayPath: rawRel,
+        requireExisting: true,
+        actionLabel: 'expand',
+      });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code && code !== 'ENOENT' && code !== 'ENOTDIR') {
+        warnings.push(`Skipped @${rawRel}: unreadable file`);
+      } else {
+        warnings.push(`Skipped @${rawRel}: path is outside workspace root`);
       }
-      if (st.isSymbolicLink()) {
-        symlinkDetected = true;
-        break;
+      continue;
+    }
+    if (!inspected.ok) {
+      if (inspected.reason === 'symlink') {
+        warnings.push(`Skipped @${rawRel}: symlinks are not expanded`);
       }
-      leafStat = st;
-    }
-    if (symlinkDetected) {
-      warnings.push(`Skipped @${rawRel}: symlinks are not expanded`);
       continue;
     }
-    if (missing) continue;
-    if (unreadable) {
-      warnings.push(`Skipped @${rawRel}: unreadable file`);
+    const full = inspected.fullPath;
+    if (allowPath && !allowPath(rawRel, full)) {
+      warnings.push(`Skipped @${rawRel}: blocked by policy`);
       continue;
     }
-    if (!leafStat || !leafStat.isFile()) continue;
     try {
       // Bounded read (maxFileBytes + 1) with O_NOFOLLOW + O_NONBLOCK + fstatSync so symlinks/FIFOs/non-regular files & huge files fail safely
       const readBuf = Buffer.allocUnsafe(maxFileBytes + 1);
@@ -227,6 +447,65 @@ export interface ToolExecutionContext {
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly judgmentPort?: JudgmentPort | undefined;
+  /** Require OS sandbox containment fail-closed (e.g. from ManagedPolicy `requireOsContainment`). */
+  readonly requireOsContainment?: boolean | undefined;
+  /** Network isolation directive propagated from PolicyDecision / session policy (`true` = disable network, `false` = explicitly permitted). */
+  readonly isolateNetwork?: boolean | undefined;
+  /**
+   * Explicit non-default opt-in allowing exposed sessions to run without OS containment when no backend exists.
+   * Never overrides explicit `requireSandbox` or `requireOsContainment`.
+   */
+  readonly allowUnsafeUncontained?: boolean | undefined;
+  /** Optional OS containment backend availability probe override for deterministic unit tests. */
+  readonly hasOsContainment?: (() => boolean) | undefined;
+}
+
+export interface ToolContainmentResolution {
+  readonly isExposed: boolean;
+  readonly requireBoundary: boolean;
+  readonly isolateNetwork: boolean;
+  readonly hasOsContainment: boolean;
+  readonly blockedError?: string | undefined;
+}
+
+/**
+ * Resolve fail-closed OS containment and network isolation requirements uniformly across
+ * `exec`, `bg_exec`, and `repl`. Exposed/tainted sessions require OS containment AND default
+ * to `isolateNetwork: true` unless network access was explicitly approved (`ctx.isolateNetwork === false`).
+ */
+export function resolveToolContainment(
+  ctx: Pick<
+    ToolExecutionContext,
+    'sessionId' | 'exposure' | 'requireOsContainment' | 'isolateNetwork' | 'allowUnsafeUncontained' | 'hasOsContainment'
+  >,
+  input?: {
+    readonly requireSandbox?: boolean | undefined;
+    readonly isolateNetwork?: boolean | undefined;
+  },
+): ToolContainmentResolution {
+  const isExposed = Boolean(ctx.exposure?.isExposed(ctx.sessionId));
+  const allowUnsafe = ctx.allowUnsafeUncontained === true;
+  const requireBoundary =
+    Boolean(input?.requireSandbox)
+    || Boolean(ctx.requireOsContainment)
+    || (isExposed && !allowUnsafe);
+  const isolateNetwork =
+    ctx.isolateNetwork === true
+    || input?.isolateNetwork === true
+    || (isExposed && !allowUnsafe && ctx.isolateNetwork !== false);
+  const hasOsContainment = ctx.hasOsContainment
+    ? ctx.hasOsContainment()
+    : hasOsContainmentBackend();
+  const needsOsContainment = requireBoundary || isolateNetwork;
+  if (needsOsContainment && !hasOsContainment) {
+    const blockedError = isExposed && !allowUnsafe
+      ? 'Refused to execute in an exposed/tainted session without OS sandbox containment (install bubblewrap/bwrap with user namespaces or Landlock on Linux, or ensure macOS sandbox-exec is available).'
+      : isolateNetwork
+        ? 'Refused to execute with isolateNetwork=true because no OS sandbox backend (bwrap, seatbelt, or Landlock) is available.'
+        : 'Refused to execute because OS sandbox containment (bwrap, seatbelt, or Landlock) is required but unavailable on this host.';
+    return { isExposed, requireBoundary, isolateNetwork, hasOsContainment, blockedError };
+  }
+  return { isExposed, requireBoundary, isolateNetwork, hasOsContainment };
 }
 
 export interface ToolRunOutput {
@@ -237,6 +516,8 @@ export interface ToolRunOutput {
   readonly summary?: string | undefined;
 }
 
+export type ToolExposure = 'direct' | 'codemode';
+
 export interface CoreToolDefinition<TInput = unknown> {
   readonly name: string;
   readonly riskClass: RiskClass;
@@ -244,6 +525,14 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly inputSchema: z.ZodType<TInput>;
   /** Optional explicit JSON Schema (e.g. from MCP servers) overriding Zod conversion. */
   readonly rawJsonSchema?: JsonSchemaObject | undefined;
+  /**
+   * Exposure mode for provider tool declarations:
+   * - `'direct'` (default): safe for direct LLM provider tool declarations and codemode.
+   * - `'codemode'`: skip in direct provider tool declarations; invoke safely via QuickJS codemode.
+   */
+  readonly exposure?: ToolExposure | undefined;
+  /** Optional explanation when `exposure === 'codemode'`. */
+  readonly exposureReason?: string | undefined;
   /** Human-readable activity label shown live in WebUI/Desktop/CLI (NEVER `[REDACTED]`). */
   describeActivity(input: TInput): { readonly label: string; readonly detail?: string | undefined; readonly command?: string | undefined; readonly targetPaths?: readonly string[] | undefined };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
@@ -271,16 +560,41 @@ interface BackgroundProcessRecord {
   readonly cwd: string;
   readonly startedAt: number;
   readonly proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
+  readonly streamAbort: AbortController;
   output: string;
   exitCode: number | null;
+  stopping: boolean;
+  killTimer?: ReturnType<typeof setTimeout> | undefined;
 }
 
 const activeBgProcessesGlobal = new Set<BackgroundProcessRecord>();
 
+function signalBgProcessTree(rec: BackgroundProcessRecord, sig: NodeJS.Signals): void {
+  if (process.platform !== 'win32' && rec.proc.pid > 0) {
+    try { process.kill(-rec.proc.pid, sig); } catch { /* not a process group leader; fall back below */ }
+  }
+  try { rec.proc.kill(sig); } catch { /* already exited */ }
+}
+
+function terminateBgProcess(rec: BackgroundProcessRecord): void {
+  rec.stopping = true;
+  signalBgProcessTree(rec, 'SIGTERM');
+  if (!rec.killTimer && rec.exitCode === null) {
+    rec.killTimer = setTimeout(() => {
+      rec.killTimer = undefined;
+      if (rec.exitCode === null) {
+        signalBgProcessTree(rec, 'SIGKILL');
+        rec.streamAbort.abort();
+      }
+    }, 1_500);
+    (rec.killTimer as unknown as { unref?: () => void }).unref?.();
+  }
+}
+
 /** Terminate all spawned background tool processes cleanly (e.g. on daemon shutdown). */
 export function stopAllBackgroundProcesses(): void {
-  for (const rec of activeBgProcessesGlobal) {
-    try { rec.proc.kill('SIGTERM'); } catch { /* exited */ }
+  for (const rec of [...activeBgProcessesGlobal]) {
+    terminateBgProcess(rec);
   }
   activeBgProcessesGlobal.clear();
 }
@@ -297,6 +611,79 @@ function stripHtmlTagsLinear(html: string): string {
     else if (!inTag) out += ch;
   }
   return out.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Strictly O(N) linear DuckDuckGo HTML anchor extractor (eliminates cubic regex backtracking).
+ */
+function extractDuckDuckGoResultsLinear(
+  html: string,
+  limit: number,
+): Array<{ readonly title: string; readonly href: string }> {
+  const results: Array<{ readonly title: string; readonly href: string }> = [];
+  const lower = html.toLowerCase();
+  let pos = 0;
+  while (pos < html.length && results.length < limit) {
+    const openIdx = lower.indexOf('<a', pos);
+    if (openIdx === -1) break;
+    const afterTag = html[openIdx + 2];
+    if (afterTag !== ' ' && afterTag !== '\t' && afterTag !== '\n' && afterTag !== '\r' && afterTag !== '\f') {
+      pos = openIdx + 2;
+      continue;
+    }
+    const tagEnd = html.indexOf('>', openIdx + 2);
+    if (tagEnd === -1) break;
+    const closeIdx = lower.indexOf('</a>', tagEnd + 1);
+    if (closeIdx === -1) break;
+    pos = closeIdx + 4;
+
+    // Parse attributes linearly within html[openIdx + 2 .. tagEnd)
+    let isResultClass = false;
+    let href: string | undefined;
+    let i = openIdx + 2;
+    while (i < tagEnd) {
+      while (i < tagEnd && /\s/.test(html[i]!)) i += 1;
+      if (i >= tagEnd) break;
+      const nameStart = i;
+      while (i < tagEnd && !/[\s=/>]/.test(html[i]!)) i += 1;
+      const attrName = lower.slice(nameStart, i);
+      while (i < tagEnd && /\s/.test(html[i]!)) i += 1;
+      let attrVal = '';
+      if (i < tagEnd && html[i] === '=') {
+        i += 1;
+        while (i < tagEnd && /\s/.test(html[i]!)) i += 1;
+        if (i < tagEnd && (html[i] === '"' || html[i] === "'")) {
+          const quote = html[i]!;
+          i += 1;
+          const valStart = i;
+          const valEnd = html.indexOf(quote, i);
+          if (valEnd === -1 || valEnd > tagEnd) {
+            attrVal = html.slice(valStart, tagEnd);
+            i = tagEnd;
+          } else {
+            attrVal = html.slice(valStart, valEnd);
+            i = valEnd + 1;
+          }
+        } else {
+          const valStart = i;
+          while (i < tagEnd && !/[\s>]/.test(html[i]!)) i += 1;
+          attrVal = html.slice(valStart, i);
+        }
+      }
+      if (attrName === 'class') {
+        const classes = attrVal.split(/\s+/);
+        if (classes.includes('result__a')) isResultClass = true;
+      } else if (attrName === 'href' && attrVal.length > 0) {
+        href = attrVal;
+      }
+    }
+
+    if (isResultClass && href) {
+      const title = stripHtmlTagsLinear(html.slice(tagEnd + 1, closeIdx));
+      results.push({ title, href });
+    }
+  }
+  return results;
 }
 
 export interface DelegateToolRequest {
@@ -338,28 +725,161 @@ export function createBuiltinCoreTools(options?: {
   const secretResolver = options?.secretResolver;
   const fetchImpl = options?.fetchImpl ?? fetch;
   const dnsLookupFn = options?.dnsLookupFn;
-  const lookupSecret = (key: string): string | undefined => secretResolver?.(key)?.trim() || env[key]?.trim() || undefined;
+  const unresolvedSecretRefRe = /^(?:(?:Bearer|Basic|Token)\s+)?(?:op|secret|goodvibes):\/\//i;
+  const sanitizeSecretCandidate = (raw: string | undefined): string | undefined => {
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed || unresolvedSecretRefRe.test(trimmed)) return undefined;
+    return trimmed;
+  };
+  const lookupSecret = (key: string): string | undefined => {
+    let resolved: string | undefined;
+    try {
+      resolved = sanitizeSecretCandidate(secretResolver?.(key));
+    } catch {
+      resolved = undefined;
+    }
+    if (resolved !== undefined) return resolved;
+    return sanitizeSecretCandidate(env[key]);
+  };
 
   const undoStacks = new Map<string, UndoEntry[]>();
   const todoLists = new Map<string, TodoItem[]>();
   const bgProcesses = new Map<string, BackgroundProcessRecord>();
 
-  const pushUndo = (sessionId: string, absPath: string): void => {
-    const stack = undoStacks.get(sessionId) ?? [];
-    let prev: string | null = null;
+  interface FileIdentity {
+    readonly dev: number;
+    readonly ino: number;
+    readonly size: number;
+    readonly mtimeMs: number;
+    readonly mode: number;
+  }
+
+  const fileIdentityFromStat = (st: ReturnType<typeof fstatSync>): FileIdentity => ({
+    dev: Number(st.dev),
+    ino: Number(st.ino),
+    size: Number(st.size),
+    mtimeMs: Number(st.mtimeMs),
+    mode: Number(st.mode) & 0o777,
+  });
+
+  const sameFileIdentity = (a: FileIdentity, b: FileIdentity): boolean =>
+    a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
+
+  type BoundedNoFollowReadResult =
+    | { readonly ok: true; readonly bytes: Buffer; readonly identity: FileIdentity }
+    | { readonly ok: false; readonly reason: 'missing' | 'symlink' | 'directory' | 'not-regular-file' | 'too-large' | 'io'; readonly error: string };
+
+  const readRegularFileNoFollowBounded = (
+    fullPath: string,
+    maxBytes: number,
+    label: string,
+    actionLabel = 'read',
+  ): BoundedNoFollowReadResult => {
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+    let fd: number;
     try {
-      const st = lstatSync(absPath);
-      if (st.isSymbolicLink() || !st.isFile()) {
-        throw new Error(`Refused to snapshot non-regular file: ${absPath}`);
-      }
-      if (st.size > MAX_TEXT_READ_BYTES) {
-        return;
-      }
-      prev = readFileSync(absPath, 'utf8');
+      fd = openSync(fullPath, flags);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT') throw err;
-      prev = null;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return { ok: false, reason: 'missing', error: `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.` };
+      }
+      if (code === 'ELOOP') {
+        return { ok: false, reason: 'symlink', error: `"${label}" is a symbolic link; refusing to ${actionLabel} through symlinks.` };
+      }
+      if (code === 'EISDIR') {
+        return { ok: false, reason: 'directory', error: `"${label}" is a directory, not a file.` };
+      }
+      return { ok: false, reason: 'io', error: `Unable to open "${label}": ${err instanceof Error ? err.message : String(err)}` };
+    }
+    try {
+      const st = fstatSync(fd);
+      if (st.isDirectory()) {
+        return { ok: false, reason: 'directory', error: `"${label}" is a directory, not a file.` };
+      }
+      if (!st.isFile()) {
+        return { ok: false, reason: 'not-regular-file', error: `"${label}" is not a regular file.` };
+      }
+      if (st.size > maxBytes) {
+        return {
+          ok: false,
+          reason: 'too-large',
+          error: `File "${label}" (${st.size} bytes) exceeds ${maxBytes} byte ${actionLabel} limit.`,
+        };
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+      while (true) {
+        const n = readSync(fd, chunkBuf, 0, chunkBuf.byteLength, null);
+        if (n <= 0) break;
+        total += n;
+        if (total > maxBytes) {
+          return {
+            ok: false,
+            reason: 'too-large',
+            error: `File "${label}" exceeds ${maxBytes} byte ${actionLabel} limit.`,
+          };
+        }
+        chunks.push(Buffer.from(chunkBuf.subarray(0, n)));
+      }
+      return {
+        ok: true,
+        bytes: Buffer.concat(chunks, total),
+        identity: fileIdentityFromStat(st),
+      };
+    } finally {
+      closeSync(fd);
+    }
+  };
+
+  const verifyFileIdentityNoFollow = (
+    fullPath: string,
+    expected: FileIdentity,
+    label: string,
+  ): { readonly ok: true } | { readonly ok: false; readonly error: string } => {
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+    let fd: number;
+    try {
+      fd = openSync(fullPath, flags);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ELOOP') {
+        return { ok: false, error: `"${label}" was replaced with a symbolic link during edit; aborting write.` };
+      }
+      return { ok: false, error: `"${label}" became inaccessible during edit: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) {
+        return { ok: false, error: `"${label}" is no longer a regular file; aborting write.` };
+      }
+      if (!sameFileIdentity(fileIdentityFromStat(st), expected)) {
+        return { ok: false, error: `"${label}" changed concurrently on disk during edit; re-read and retry.` };
+      }
+      return { ok: true };
+    } finally {
+      closeSync(fd);
+    }
+  };
+
+  const pushUndo = (sessionId: string, absPath: string, preReadPrevious?: string | null): void => {
+    const stack = undoStacks.get(sessionId) ?? [];
+    let prev: string | null = null;
+    if (preReadPrevious !== undefined) {
+      prev = preReadPrevious;
+    } else {
+      const readRes = readRegularFileNoFollowBounded(absPath, MAX_TEXT_READ_BYTES, absPath, 'snapshot');
+      if (readRes.ok) {
+        prev = readRes.bytes.toString('utf8');
+      } else if (readRes.reason === 'missing') {
+        prev = null;
+      } else if (readRes.reason === 'too-large') {
+        return;
+      } else {
+        throw new Error(readRes.error);
+      }
     }
     stack.push({ path: absPath, previousContent: prev, savedAt: Date.now() });
     if (stack.length > MAX_UNDO_PER_SESSION) stack.shift();
@@ -377,140 +897,48 @@ export function createBuiltinCoreTools(options?: {
   const MAX_IMAGE_READ_BYTES = 10 * 1024 * 1024;
   const MAX_TEXT_READ_BYTES = 10 * 1024 * 1024;
 
-  type WorkspacePathInspection =
-    | { readonly ok: true; readonly fullPath: string; readonly stat?: ReturnType<typeof lstatSync> | undefined }
-    | {
-        readonly ok: false;
-        readonly reason: 'missing' | 'symlink' | 'directory' | 'not-regular-file' | 'too-large';
-        readonly error: string;
-      };
-
-  const inspectWorkspacePathNoSymlinks = (
+  const writeRegularFileSafely = (
     workspaceRoot: string,
     rawPath: string,
+    content: string,
     opts?: {
       readonly displayPath?: string | undefined;
-      readonly requireExisting?: boolean | undefined;
-      readonly maxBytes?: number | undefined;
       readonly actionLabel?: string | undefined;
+      readonly expectedIdentity?: FileIdentity | undefined;
+      readonly existingMode?: number | undefined;
     },
-  ): WorkspacePathInspection => {
+  ): { readonly ok: true; readonly fullPath: string } | { readonly ok: false; readonly error: string } => {
     const label = opts?.displayPath ?? rawPath;
-    const actionLabel = opts?.actionLabel ?? 'access';
-    const absRoot = resolve(workspaceRoot);
-    let walkRoot = absRoot;
-    let rawCandidate = resolve(absRoot, rawPath);
-    let relFromRoot = relative(absRoot, rawCandidate);
-
-    const escapesRel = (rel: string): boolean =>
-      rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel);
-
-    if (escapesRel(relFromRoot)) {
-      // Handle already-canonicalized absolute paths (e.g. macOS /private/tmp vs /tmp)
-      const canonicalRoot = assertWithinWorkspace(workspaceRoot, '.');
-      const canonicalCandidate = resolve(canonicalRoot, rawPath);
-      const canonicalRel = relative(canonicalRoot, canonicalCandidate);
-      if (!escapesRel(canonicalRel)) {
-        walkRoot = canonicalRoot;
-        rawCandidate = canonicalCandidate;
-        relFromRoot = canonicalRel;
-      } else {
-        // Throws the canonical workspace-escape error
-        assertWithinWorkspace(workspaceRoot, rawPath);
+    const actionLabel = opts?.actionLabel ?? 'write';
+    const preCheck = inspectWorkspacePathNoSymlinks(workspaceRoot, rawPath, {
+      displayPath: label,
+      actionLabel,
+    });
+    if (!preCheck.ok) {
+      return { ok: false, error: preCheck.error };
+    }
+    mkdirSync(dirname(preCheck.fullPath), { recursive: true });
+    const postMkdirCheck = inspectWorkspacePathNoSymlinks(workspaceRoot, rawPath, {
+      displayPath: label,
+      actionLabel,
+    });
+    if (!postMkdirCheck.ok) {
+      return { ok: false, error: postMkdirCheck.error };
+    }
+    if (opts?.expectedIdentity) {
+      const idCheck = verifyFileIdentityNoFollow(postMkdirCheck.fullPath, opts.expectedIdentity, label);
+      if (!idCheck.ok) {
+        return { ok: false, error: idCheck.error };
       }
     }
-
-    const parts = relFromRoot ? relFromRoot.split(sep).filter(Boolean) : [];
-    let cur = walkRoot;
-    let leafStat: ReturnType<typeof lstatSync> | undefined;
-    if (parts.length === 0) {
-      let rootSt: ReturnType<typeof lstatSync>;
-      try {
-        rootSt = lstatSync(walkRoot);
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code === 'ENOENT' && !opts?.requireExisting) {
-          const fullPath = assertWithinWorkspace(workspaceRoot, rawPath);
-          return { ok: true, fullPath };
-        }
-        throw err;
-      }
-      if (rootSt.isSymbolicLink()) {
-        return {
-          ok: false,
-          reason: 'symlink',
-          error: `"${label}" traverses or targets a symbolic link; refusing to ${actionLabel} through symlinks.`,
-        };
-      }
-      leafStat = rootSt;
-    } else {
-      for (let i = 0; i < parts.length; i += 1) {
-        cur = join(cur, parts[i]!);
-        let st: ReturnType<typeof lstatSync>;
-        try {
-          st = lstatSync(cur);
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException).code;
-          if (code === 'ENOENT') {
-            leafStat = undefined;
-            break;
-          }
-          if (code === 'ENOTDIR') {
-            return {
-              ok: false,
-              reason: 'not-regular-file',
-              error: `"${label}" has a non-directory parent component.`,
-            };
-          }
-          throw err;
-        }
-        if (st.isSymbolicLink()) {
-          return {
-            ok: false,
-            reason: 'symlink',
-            error: `"${label}" traverses or targets a symbolic link; refusing to ${actionLabel} through symlinks.`,
-          };
-        }
-        const isLeaf = i === parts.length - 1;
-        if (!isLeaf && !st.isDirectory()) {
-          return {
-            ok: false,
-            reason: 'not-regular-file',
-            error: `"${label}" has a non-directory parent component.`,
-          };
-        }
-        if (isLeaf) {
-          leafStat = st;
-        }
-      }
-    }
-
-    const fullPath = assertWithinWorkspace(workspaceRoot, rawPath);
-
-    if (!leafStat) {
-      if (opts?.requireExisting) {
-        return {
-          ok: false,
-          reason: 'missing',
-          error: `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.`,
-        };
-      }
-      return { ok: true, fullPath };
-    }
-    if (leafStat.isDirectory()) {
-      return { ok: false, reason: 'directory', error: `"${label}" is a directory, not a file.` };
-    }
-    if (!leafStat.isFile()) {
-      return { ok: false, reason: 'not-regular-file', error: `"${label}" is not a regular file.` };
-    }
-    if (opts?.maxBytes !== undefined && leafStat.size > opts.maxBytes) {
-      return {
-        ok: false,
-        reason: 'too-large',
-        error: `File "${label}" (${leafStat.size} bytes) exceeds ${opts.maxBytes} byte ${actionLabel} limit.`,
-      };
-    }
-    return { ok: true, fullPath, stat: leafStat };
+    const mode = opts?.existingMode && opts.existingMode > 0
+      ? opts.existingMode
+      : (postMkdirCheck.stat ? ((Number(postMkdirCheck.stat.mode) & 0o777) || 0o644) : 0o644);
+    writeFileAtomic(postMkdirCheck.fullPath, content, {
+      mode,
+      ensurePrivateParent: false,
+    });
+    return { ok: true, fullPath: postMkdirCheck.fullPath };
   };
 
   const readTool: CoreToolDefinition<{ path: string; startLine?: number | undefined; endLine?: number | undefined }> = {
@@ -527,49 +955,61 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Reading ${input.path}${range}`, detail: `${input.path}${range}`, targetPaths: [input.path] };
     },
     async execute(input, ctx) {
-      const full = assertWithinWorkspace(ctx.workspaceRoot, input.path);
-      if (!existsSync(full)) {
-        return {
-          ok: false,
-          output: '',
-          error: `File not found: "${input.path}". Use \`glob\` to locate the exact path in the workspace.`,
-        };
+      const inspected = inspectWorkspacePathNoSymlinks(ctx.workspaceRoot, input.path, {
+        requireExisting: true,
+        actionLabel: 'read',
+      });
+      if (!inspected.ok) {
+        if (inspected.reason === 'directory') {
+          const fullDir = assertWithinWorkspace(ctx.workspaceRoot, input.path);
+          let entries: string[] = [];
+          try {
+            entries = readdirSync(fullDir).filter((e) => !IGNORE_DIRS.has(e)).sort().slice(0, 50);
+          } catch {
+            entries = [];
+          }
+          return {
+            ok: false,
+            output: '',
+            error: `"${input.path}" is a directory, not a file. Entries (${entries.length}): ${entries.join(', ')}. Use \`glob\` or read a specific file inside it.`,
+          };
+        }
+        return { ok: false, output: '', error: inspected.error };
       }
-      const st = lstatSync(full);
-      if (st.isDirectory()) {
-        const entries = readdirSync(full).filter((e) => !IGNORE_DIRS.has(e)).sort().slice(0, 50);
-        return {
-          ok: false,
-          output: '',
-          error: `"${input.path}" is a directory, not a file. Entries (${entries.length}): ${entries.join(', ')}. Use \`glob\` or read a specific file inside it.`,
-        };
-      }
-      if (!st.isFile()) {
-        return { ok: false, output: '', error: `"${input.path}" is not a regular file.` };
-      }
+      const full = inspected.fullPath;
       const extMatch = /\.[a-z0-9]+$/i.exec(full);
       const mime = extMatch ? IMAGE_MIME_BY_EXT[extMatch[0].toLowerCase()] : undefined;
       if (mime) {
-        if (st.size > MAX_IMAGE_READ_BYTES) {
-          return { ok: false, output: '', error: `Media file exceeds ${MAX_IMAGE_READ_BYTES} byte limit` };
+        const mediaRead = readRegularFileNoFollowBounded(full, MAX_IMAGE_READ_BYTES, input.path, 'read');
+        if (!mediaRead.ok) {
+          return {
+            ok: false,
+            output: '',
+            error: mediaRead.reason === 'too-large'
+              ? `Media file exceeds ${MAX_IMAGE_READ_BYTES} byte limit`
+              : mediaRead.error,
+          };
         }
-        const b64 = readFileSync(full).toString('base64');
+        const b64 = mediaRead.bytes.toString('base64');
         // Return concise metadata as text and pass binary media out-of-band in `images` so LLM text tokens are never flooded with base64
         return {
           ok: true,
-          output: `Attached ${mime} file "${input.path}" (${st.size} bytes) as structured multimodal input.`,
+          output: `Attached ${mime} file "${input.path}" (${mediaRead.bytes.byteLength} bytes) as structured multimodal input.`,
           images: [{ mimeType: mime, dataBase64: b64, path: input.path }],
-          summary: `${input.path} (${mime}, ${st.size} bytes)`,
+          summary: `${input.path} (${mime}, ${mediaRead.bytes.byteLength} bytes)`,
         };
       }
-      if (st.size > MAX_TEXT_READ_BYTES) {
+      const textRead = readRegularFileNoFollowBounded(full, MAX_TEXT_READ_BYTES, input.path, 'read');
+      if (!textRead.ok) {
         return {
           ok: false,
           output: '',
-          error: `File "${input.path}" (${st.size} bytes) exceeds ${MAX_TEXT_READ_BYTES} byte read limit. Use \`grep\` or \`exec\` to inspect slices of very large files.`,
+          error: textRead.reason === 'too-large'
+            ? `${textRead.error} Use \`grep\` or \`exec\` to inspect slices of very large files.`
+            : textRead.error,
         };
       }
-      const raw = readFileSync(full, 'utf8');
+      const raw = textRead.bytes.toString('utf8');
       const lines = raw.split('\n');
       const start = Math.max(1, input.startLine ?? 1);
       if (input.endLine !== undefined && input.endLine < start) {
@@ -626,9 +1066,27 @@ export function createBuiltinCoreTools(options?: {
         return { ok: false, output: '', error: inspected.error };
       }
       const full = inspected.fullPath;
-      pushUndo(ctx.sessionId, full);
-      mkdirSync(dirname(full), { recursive: true });
-      writeFileSync(full, input.content, 'utf8');
+      let existingPrev: string | null = null;
+      let existingMode: number | undefined;
+      if (inspected.stat) {
+        const prevRead = readRegularFileNoFollowBounded(full, MAX_TEXT_READ_BYTES, input.path, 'write');
+        if (!prevRead.ok) {
+          if (prevRead.reason !== 'missing') {
+            return { ok: false, output: '', error: prevRead.error };
+          }
+        } else {
+          existingPrev = prevRead.bytes.toString('utf8');
+          existingMode = prevRead.identity.mode;
+        }
+      }
+      const written = writeRegularFileSafely(ctx.workspaceRoot, input.path, input.content, {
+        actionLabel: 'write',
+        existingMode,
+      });
+      if (!written.ok) {
+        return { ok: false, output: '', error: written.error };
+      }
+      pushUndo(ctx.sessionId, written.fullPath, existingPrev);
       return { ok: true, output: `Wrote ${Buffer.byteLength(input.content, 'utf8')} bytes to ${input.path}`, summary: input.path };
     },
   };
@@ -685,7 +1143,12 @@ export function createBuiltinCoreTools(options?: {
         return { ok: false, output: '', error: inspected.error };
       }
       const full = inspected.fullPath;
-      const original = readFileSync(full, 'utf8');
+      const origRead = readRegularFileNoFollowBounded(full, MAX_TEXT_READ_BYTES, input.path, 'edit');
+      if (!origRead.ok) {
+        return { ok: false, output: '', error: origRead.error };
+      }
+      const original = origRead.bytes.toString('utf8');
+      const originalIdentity = origRead.identity;
       if (full.toLowerCase().endsWith('.ipynb')) {
         try {
           const nb = JSON.parse(original) as { cells?: Array<{ source?: string | string[] }> };
@@ -714,9 +1177,14 @@ export function createBuiltinCoreTools(options?: {
               } else {
                 nextSrc = replacementText;
               }
-              pushUndo(ctx.sessionId, full);
               cell.source = nextSrc.split(/(?<=\n)/);
-              writeFileSync(full, `${JSON.stringify(nb, null, 1)}\n`, 'utf8');
+              const written = writeRegularFileSafely(ctx.workspaceRoot, input.path, `${JSON.stringify(nb, null, 1)}\n`, {
+                actionLabel: 'edit',
+                expectedIdentity: originalIdentity,
+                existingMode: originalIdentity.mode,
+              });
+              if (!written.ok) return { ok: false, output: '', error: written.error };
+              pushUndo(ctx.sessionId, written.fullPath, original);
               return { ok: true, output: `Updated notebook ${input.path} cell ${input.cellIndex}`, summary: `${input.path}[${input.cellIndex}]` };
             }
             if (input.target || input.find_base64) {
@@ -742,7 +1210,6 @@ export function createBuiltinCoreTools(options?: {
                 }
               }
               if (matchCount === 1 || (matchCount > 1 && input.replaceAll)) {
-                pushUndo(ctx.sessionId, full);
                 for (const c of nb.cells) {
                   const src = Array.isArray(c.source) ? c.source.join('') : (c.source ?? '');
                   if (!src.includes(nbFind)) continue;
@@ -750,7 +1217,13 @@ export function createBuiltinCoreTools(options?: {
                   c.source = updatedSrc.split(/(?<=\n)/);
                   if (!input.replaceAll) break;
                 }
-                writeFileSync(full, `${JSON.stringify(nb, null, 1)}\n`, 'utf8');
+                const written = writeRegularFileSafely(ctx.workspaceRoot, input.path, `${JSON.stringify(nb, null, 1)}\n`, {
+                  actionLabel: 'edit',
+                  expectedIdentity: originalIdentity,
+                  existingMode: originalIdentity.mode,
+                });
+                if (!written.ok) return { ok: false, output: '', error: written.error };
+                pushUndo(ctx.sessionId, written.fullPath, original);
                 return { ok: true, output: `Updated notebook ${input.path} (cell ${matchedIdx}, ${matchCount} replacement${matchCount === 1 ? '' : 's'})`, summary: input.path };
               }
               if (matchCount > 1) {
@@ -782,13 +1255,23 @@ export function createBuiltinCoreTools(options?: {
             multiline: input.multiline,
           },
         },
-        { judgmentPort: ctx.judgmentPort },
+        {
+          judgmentPort: ctx.judgmentPort,
+          secretValues: ctx.secretValuesProvider?.(),
+        },
       );
       if (computed.status !== 'applied' || computed.updatedContent === undefined) {
         return { ok: false, output: '', error: computed.error ?? `Edit failed (${computed.status}) in ${input.path}` };
       }
-      pushUndo(ctx.sessionId, full);
-      writeFileSync(full, computed.updatedContent, 'utf8');
+      const written = writeRegularFileSafely(ctx.workspaceRoot, input.path, computed.updatedContent, {
+        actionLabel: 'edit',
+        expectedIdentity: originalIdentity,
+        existingMode: originalIdentity.mode,
+      });
+      if (!written.ok) {
+        return { ok: false, output: '', error: written.error };
+      }
+      pushUndo(ctx.sessionId, written.fullPath, original);
       const warnSuffix = computed.warnings.length > 0 ? `\nWarnings:\n- ${computed.warnings.join('\n- ')}` : '';
       return {
         ok: true,
@@ -826,7 +1309,11 @@ export function createBuiltinCoreTools(options?: {
         return { ok: false, output: '', error: inspected.error };
       }
       const full = inspected.fullPath;
-      const original = readFileSync(full, 'utf8');
+      const origRead = readRegularFileNoFollowBounded(full, MAX_TEXT_READ_BYTES, input.path, 'edit');
+      if (!origRead.ok) {
+        return { ok: false, output: '', error: origRead.error };
+      }
+      const original = origRead.bytes.toString('utf8');
       let working = original;
       for (let i = 0; i < input.edits.length; i += 1) {
         const e = input.edits[i]!;
@@ -840,8 +1327,15 @@ export function createBuiltinCoreTools(options?: {
         }
         working = e.replaceAll ? parts.join(e.replacement) : working.replace(e.target, () => e.replacement);
       }
-      pushUndo(ctx.sessionId, full);
-      writeFileSync(full, working, 'utf8');
+      const written = writeRegularFileSafely(ctx.workspaceRoot, input.path, working, {
+        actionLabel: 'edit',
+        expectedIdentity: origRead.identity,
+        existingMode: origRead.identity.mode,
+      });
+      if (!written.ok) {
+        return { ok: false, output: '', error: written.error };
+      }
+      pushUndo(ctx.sessionId, written.fullPath, original);
       return { ok: true, output: `Applied ${input.edits.length} edits to ${input.path}`, summary: `${input.path} (${input.edits.length} edits)` };
     },
   };
@@ -854,7 +1348,11 @@ export function createBuiltinCoreTools(options?: {
       path: z.string().optional().describe('Optional workspace file path to restore; defaults to most recently edited file'),
     }),
     describeActivity(input) {
-      return { label: `Undoing edit${input.path ? ` on ${input.path}` : ''}`, detail: input.path };
+      return {
+        label: `Undoing edit${input.path ? ` on ${input.path}` : ''}`,
+        detail: input.path,
+        ...(input.path ? { targetPaths: [input.path] } : {}),
+      };
     },
     async execute(input, ctx) {
       const stack = undoStacks.get(ctx.sessionId);
@@ -901,8 +1399,13 @@ export function createBuiltinCoreTools(options?: {
         stack.splice(idx, 1);
         return { ok: false, output: '', error: `File ${rel} did not exist before write; delete manually if desired.` };
       }
-      mkdirSync(dirname(inspected.fullPath), { recursive: true });
-      writeFileSync(inspected.fullPath, entry.previousContent, 'utf8');
+      const written = writeRegularFileSafely(ctx.workspaceRoot, entry.path, entry.previousContent, {
+        displayPath: rel,
+        actionLabel: 'restore',
+      });
+      if (!written.ok) {
+        return { ok: false, output: '', error: written.error };
+      }
       stack.splice(idx, 1);
       return { ok: true, output: `Restored previous content of ${rel}`, summary: rel };
     },
@@ -913,6 +1416,7 @@ export function createBuiltinCoreTools(options?: {
     cwd?: string | undefined;
     timeoutMs?: number | undefined;
     requireSandbox?: boolean | undefined;
+    isolateNetwork?: boolean | undefined;
     verbosity?: ExecVerbosity | undefined;
   }> = {
     name: 'exec',
@@ -923,6 +1427,7 @@ export function createBuiltinCoreTools(options?: {
       cwd: z.string().optional().describe('Optional working directory inside workspace'),
       timeoutMs: z.number().int().positive().max(600_000).optional().describe('Timeout in milliseconds (default 60000)'),
       requireSandbox: z.boolean().optional().describe('Fail closed if no OS sandbox backend is available'),
+      isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox (default true for exposed sessions)'),
       verbosity: z.enum(['count_only', 'minimal', 'standard', 'verbose']).optional().describe('Stream output shaping level (default standard)'),
     }),
     describeActivity(input) {
@@ -931,19 +1436,42 @@ export function createBuiltinCoreTools(options?: {
     },
     async execute(input, ctx) {
       const cwd = input.cwd ? assertWithinWorkspace(ctx.workspaceRoot, input.cwd) : ctx.workspaceRoot;
-      const requireBoundary =
-        Boolean(input.requireSandbox)
-        || (Boolean(ctx.exposure?.isExposed(ctx.sessionId)) && Boolean(detectBubblewrapPath() || detectSeatbeltPath()));
+      const containment = resolveToolContainment(ctx, {
+        requireSandbox: input.requireSandbox,
+        isolateNetwork: input.isolateNetwork,
+      });
+      if (containment.blockedError) {
+        return {
+          ok: false,
+          output: '',
+          error: containment.blockedError,
+          summary: 'containment unavailable',
+        };
+      }
       const timeoutMs = input.timeoutMs ?? 60_000;
       const startedAt = Date.now();
-      const res = await runContained(['sh', '-c', input.command], {
-        cwd,
-        workspaceRoot: ctx.workspaceRoot,
-        useBubblewrap: true,
-        ...(requireBoundary ? { boundary: 'required' as const } : {}),
-        timeoutMs,
-        signal: ctx.signal,
-      });
+      let res: Awaited<ReturnType<typeof runContained>>;
+      try {
+        res = await runContained(['sh', '-c', input.command], {
+          cwd,
+          workspaceRoot: ctx.workspaceRoot,
+          useBubblewrap: true,
+          ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
+          ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
+          timeoutMs,
+          signal: ctx.signal,
+        });
+      } catch (err) {
+        if (err instanceof ContainmentUnavailableError) {
+          return {
+            ok: false,
+            output: '',
+            error: err.message,
+            summary: 'containment unavailable',
+          };
+        }
+        throw err;
+      }
       const durationMs = Date.now() - startedAt;
       const extraSecrets = ctx.secretValuesProvider?.();
       const rawOut = res.stdout ? redactLocalText(res.stdout, extraSecrets) : '';
@@ -953,7 +1481,7 @@ export function createBuiltinCoreTools(options?: {
       const verbosity: ExecVerbosity = input.verbosity ?? 'standard';
       const formatted = formatExecResult(
         {
-          cmd: input.command,
+          cmd: redactLocalText(input.command, extraSecrets),
           exit_code: res.exitCode,
           success: res.exitCode === 0 && !res.timedOut,
           stdout: cappedOut.text,
@@ -999,7 +1527,11 @@ export function createBuiltinCoreTools(options?: {
       maxResults: z.number().int().positive().max(500).optional(),
     }),
     describeActivity(input) {
-      return { label: `Finding ${input.pattern}`, detail: input.pattern };
+      return {
+        label: `Finding ${input.pattern}`,
+        detail: input.pattern,
+        ...(input.dir ? { targetPaths: [input.dir] } : {}),
+      };
     },
     async execute(input, ctx) {
       if (input.pattern.startsWith('/') || input.pattern.split(/[\\/]/).includes('..')) {
@@ -1042,7 +1574,11 @@ export function createBuiltinCoreTools(options?: {
       maxMatches: z.number().int().positive().max(200).optional(),
     }),
     describeActivity(input) {
-      return { label: `Searching "${input.query}"`, detail: input.query };
+      return {
+        label: `Searching "${input.query}"`,
+        detail: input.query,
+        ...(input.dir ? { targetPaths: [input.dir] } : {}),
+      };
     },
     async execute(input, ctx) {
       if (input.glob !== undefined) {
@@ -1111,7 +1647,13 @@ export function createBuiltinCoreTools(options?: {
       let truncated = false;
       const walk = (dir: string): void => {
         if (truncated) return;
-        for (const entry of readdirSync(dir)) {
+        let entries: string[];
+        try {
+          entries = readdirSync(dir);
+        } catch {
+          return;
+        }
+        for (const entry of entries) {
           if (IGNORE_DIRS.has(entry)) continue;
           const full = join(dir, entry);
           let st: ReturnType<typeof lstatSync>;
@@ -1121,7 +1663,9 @@ export function createBuiltinCoreTools(options?: {
           else if (st.isFile() && st.size <= 512 * 1024) {
             const rel = relative(root, full);
             if (fileGlob && !fileGlob.match(rel) && !fileGlob.match(entry)) continue;
-            const lines = readFileSync(full, 'utf8').split('\n');
+            const fileRead = readRegularFileNoFollowBounded(full, 512 * 1024, rel, 'search');
+            if (!fileRead.ok) continue;
+            const lines = fileRead.bytes.toString('utf8').split('\n');
             for (let i = 0; i < lines.length; i += 1) {
               const line = lines[i]!;
               if (matcher ? matcher.test(line) : line.includes(input.query)) {
@@ -1414,14 +1958,8 @@ export function createBuiltinCoreTools(options?: {
       });
       ctx.exposure?.record(ctx.sessionId, 'web-search', 'html.duckduckgo.com');
       if (!ddg.ok) return { ok: false, output: '', error: `Web search failed: HTTP ${ddg.status}` };
-      const hits: string[] = [];
-      const linkRe = /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
-      let match: RegExpExecArray | null;
-      while ((match = linkRe.exec(ddg.text)) !== null && hits.length < limit) {
-        const href = match[1] ?? '';
-        const title = stripHtmlTagsLinear(match[2] ?? '');
-        hits.push(`${hits.length + 1}. ${title}\n   ${href}`);
-      }
+      const extracted = extractDuckDuckGoResultsLinear(ddg.text, limit);
+      const hits = extracted.map((r, i) => `${i + 1}. ${r.title}\n   ${r.href}`);
       return saveCache('html.duckduckgo.com', redactLocalText(hits.join('\n\n') || '(no results)', extraSecrets), `${hits.length} results`);
     },
   };
@@ -1435,7 +1973,11 @@ export function createBuiltinCoreTools(options?: {
       maxFiles: z.number().int().min(1).max(200).optional(),
     }),
     describeActivity(input) {
-      return { label: `Mapping repository${input.dir ? ` (${input.dir})` : ''}`, detail: input.dir ?? '.' };
+      return {
+        label: `Mapping repository${input.dir ? ` (${input.dir})` : ''}`,
+        detail: input.dir ?? '.',
+        ...(input.dir ? { targetPaths: [input.dir] } : {}),
+      };
     },
     async execute(input, ctx) {
       const root = input.dir ? assertWithinWorkspace(ctx.workspaceRoot, input.dir) : ctx.workspaceRoot;
@@ -1443,7 +1985,13 @@ export function createBuiltinCoreTools(options?: {
       const entries: string[] = [];
       const walk = (dir: string): void => {
         if (entries.length >= maxFiles) return;
-        for (const name of readdirSync(dir).sort()) {
+        let dirNames: string[];
+        try {
+          dirNames = readdirSync(dir).sort();
+        } catch {
+          return;
+        }
+        for (const name of dirNames) {
           if (IGNORE_DIRS.has(name)) continue;
           const full = join(dir, name);
           let st: ReturnType<typeof lstatSync>;
@@ -1452,7 +2000,10 @@ export function createBuiltinCoreTools(options?: {
           if (st.isDirectory()) walk(full);
           else if (st.isFile() && st.size <= 256 * 1024 && /\.(?:ts|tsx|js|jsx|rs|py|go)$/.test(name)) {
             const rel = relative(root, full);
-            const syms = readFileSync(full, 'utf8')
+            const fileRead = readRegularFileNoFollowBounded(full, 256 * 1024, rel, 'map');
+            if (!fileRead.ok) continue;
+            const syms = fileRead.bytes
+              .toString('utf8')
               .split('\n')
               .map((line, i) => ({ line: line.trim(), num: i + 1 }))
               .filter((l) => SYMBOL_LINE_RE.test(l.line))
@@ -1533,57 +2084,53 @@ export function createBuiltinCoreTools(options?: {
       if (!/^[A-Za-z0-9._-]{1,120}$/.test(safeName) || safeName === '.' || safeName === '..') {
         return { ok: false, output: '', error: 'Invalid artifact filename' };
       }
-      const rawTarget = resolve(rawDir, safeName);
-      const target = assertWithinWorkspace(ctx.workspaceRoot, join('.goodvibes-artifacts', safeName));
+      const artifactRel = join('.goodvibes-artifacts', safeName);
       if (input.action === 'read') {
-        let st: ReturnType<typeof lstatSync>;
-        try {
-          st = lstatSync(rawTarget);
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException).code;
-          if (code === 'ENOENT' || code === 'ENOTDIR') {
+        const inspected = inspectWorkspacePathNoSymlinks(ctx.workspaceRoot, artifactRel, {
+          displayPath: safeName,
+          requireExisting: true,
+          maxBytes: MAX_TEXT_READ_BYTES,
+          actionLabel: 'read',
+        });
+        if (!inspected.ok) {
+          if (inspected.reason === 'missing') {
             return { ok: false, output: '', error: `Artifact not found: ${safeName}` };
           }
-          throw err;
-        }
-        if (st.isSymbolicLink()) {
-          return { ok: false, output: '', error: `Artifact "${safeName}" is a symbolic link; refusing to read.` };
-        }
-        if (st.isDirectory()) {
-          return { ok: false, output: '', error: `Artifact "${safeName}" is a directory, not a file.` };
-        }
-        if (!st.isFile()) {
-          return { ok: false, output: '', error: `Artifact "${safeName}" is not a regular file.` };
-        }
-        if (st.size > MAX_TEXT_READ_BYTES) {
-          return { ok: false, output: '', error: `Artifact "${safeName}" (${st.size} bytes) exceeds ${MAX_TEXT_READ_BYTES} byte read limit.` };
-        }
-        return { ok: true, output: redactLocalText(readFileSync(target, 'utf8'), ctx.secretValuesProvider?.()), summary: safeName };
-      }
-      for (const candidate of [rawTarget, target]) {
-        try {
-          const st = lstatSync(candidate);
-          if (st.isSymbolicLink()) {
-            return { ok: false, output: '', error: `Artifact "${safeName}" is a symbolic link; refusing to overwrite.` };
+          if (inspected.reason === 'symlink') {
+            return { ok: false, output: '', error: `Artifact "${safeName}" is a symbolic link; refusing to read.` };
           }
-          if (st.isDirectory()) {
+          if (inspected.reason === 'directory') {
             return { ok: false, output: '', error: `Artifact "${safeName}" is a directory, not a file.` };
           }
-          if (!st.isFile()) {
+          if (inspected.reason === 'not-regular-file') {
             return { ok: false, output: '', error: `Artifact "${safeName}" is not a regular file.` };
           }
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException).code;
-          if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
+          return { ok: false, output: '', error: `Artifact "${safeName}" exceeds ${MAX_TEXT_READ_BYTES} byte read limit.` };
         }
+        const artRead = readRegularFileNoFollowBounded(inspected.fullPath, MAX_TEXT_READ_BYTES, safeName, 'read');
+        if (!artRead.ok) {
+          return { ok: false, output: '', error: artRead.error };
+        }
+        return { ok: true, output: redactLocalText(artRead.bytes.toString('utf8'), ctx.secretValuesProvider?.()), summary: safeName };
       }
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(target, input.content ?? '', 'utf8');
+      const written = writeRegularFileSafely(ctx.workspaceRoot, artifactRel, input.content ?? '', {
+        displayPath: safeName,
+        actionLabel: 'overwrite',
+      });
+      if (!written.ok) {
+        return { ok: false, output: '', error: written.error };
+      }
       return { ok: true, output: `Saved artifact .goodvibes-artifacts/${safeName}`, summary: safeName };
     },
   };
 
-  const bgExecTool: CoreToolDefinition<{ action: 'start' | 'list' | 'output' | 'stop'; command?: string | undefined; id?: string | undefined }> = {
+  const bgExecTool: CoreToolDefinition<{
+    action: 'start' | 'list' | 'output' | 'stop';
+    command?: string | undefined;
+    id?: string | undefined;
+    requireSandbox?: boolean | undefined;
+    isolateNetwork?: boolean | undefined;
+  }> = {
     name: 'bg_exec',
     riskClass: 'exec',
     description: 'Start, list, read output of, or stop background workspace processes (dev servers, watchers, long builds).',
@@ -1591,6 +2138,8 @@ export function createBuiltinCoreTools(options?: {
       action: z.enum(['start', 'list', 'output', 'stop']),
       command: z.string().optional().describe('Shell command when action="start"'),
       id: z.string().optional().describe('Background process ID for action="output" or "stop"'),
+      requireSandbox: z.boolean().optional().describe('Fail closed if no OS sandbox backend is available'),
+      isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox (default true for exposed sessions)'),
     }),
     describeActivity(input) {
       return {
@@ -1601,21 +2150,28 @@ export function createBuiltinCoreTools(options?: {
     async execute(input, ctx) {
       if (input.action === 'list') {
         const owned = [...bgProcesses.values()].filter((p) => p.sessionId === ctx.sessionId);
-        const lines = owned.map((p) => `${p.id} [${p.exitCode === null ? 'running' : `exit ${p.exitCode}`}] ${redactLocalText(p.command, ctx.secretValuesProvider?.())}`);
+        const lines = owned.map((p) => {
+          const state = p.exitCode === null ? (p.stopping ? 'stopping' : 'running') : `exit ${p.exitCode}`;
+          return `${p.id} [${state}] ${redactLocalText(p.command, ctx.secretValuesProvider?.())}`;
+        });
         return { ok: true, output: lines.join('\n') || '(no background processes)', summary: `${lines.length} processes` };
       }
       if (input.action === 'output') {
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
         if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
-        return { ok: true, output: redactLocalText(rec.output, ctx.secretValuesProvider?.()) || '(no output yet)', summary: rec.exitCode === null ? 'running' : `exit ${rec.exitCode}` };
+        return { ok: true, output: redactLocalText(rec.output, ctx.secretValuesProvider?.()) || '(no output yet)', summary: rec.exitCode === null ? (rec.stopping ? 'stopping' : 'running') : `exit ${rec.exitCode}` };
       }
       if (input.action === 'stop') {
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
         if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
-        try { rec.proc.kill('SIGTERM'); } catch { /* exited */ }
-        bgProcesses.delete(rec.id);
-        activeBgProcessesGlobal.delete(rec);
-        return { ok: true, output: `Stopped background process ${rec.id}`, summary: rec.id };
+        if (rec.exitCode !== null) {
+          bgProcesses.delete(rec.id);
+          activeBgProcessesGlobal.delete(rec);
+          return { ok: true, output: `Stopped background process ${rec.id}`, summary: rec.id };
+        }
+        // Kill the entire process group with SIGKILL escalation, and hold the concurrency slot until the child actually exits
+        terminateBgProcess(rec);
+        return { ok: true, output: `Stopping background process ${rec.id}`, summary: rec.id };
       }
       const cmd = input.command?.trim();
       if (!cmd) return { ok: false, output: '', error: 'command is required when action="start"' };
@@ -1634,34 +2190,71 @@ export function createBuiltinCoreTools(options?: {
       if (runningCount >= 8) {
         return { ok: false, output: '', error: 'Maximum concurrent background processes (8) reached for this session; stop one first.' };
       }
-      const requireBoundary =
-        Boolean(ctx.exposure?.isExposed(ctx.sessionId))
-        && Boolean(detectBubblewrapPath() || detectSeatbeltPath());
+      const containment = resolveToolContainment(ctx, {
+        requireSandbox: input.requireSandbox,
+        isolateNetwork: input.isolateNetwork,
+      });
+      if (containment.blockedError) {
+        return {
+          ok: false,
+          output: '',
+          error: containment.blockedError,
+          summary: 'containment unavailable',
+        };
+      }
       const id = `bg_${randomUUID().slice(0, 8)}`;
       const bgTmpDir = mkdtempSync(join(tmpdir(), 'gv-bg-'));
+      let keepHostTmpDir = true;
       let wrapped: ReturnType<typeof wrapContainedCommand>;
       let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
       try {
         wrapped = wrapContainedCommand(['sh', '-c', cmd], {
           cwd: ctx.workspaceRoot,
           useBubblewrap: true,
-          ...(requireBoundary ? { boundary: 'required' as const } : {}),
+          ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
+          ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
           privateTmpDir: bgTmpDir,
         });
-        proc = Bun.spawn(wrapped.cmd, {
+        // Under Linux bwrap, wrapContainedCommand mounts a fresh empty `--tmpfs /tmp` and does NOT
+        // bind the host privateTmpDir; pointing TMPDIR at the unmounted host path fails with ENOENT.
+        const effectiveTmpDir = wrapped.sandboxedWithBwrap ? '/tmp' : bgTmpDir;
+        if (wrapped.sandboxedWithBwrap) {
+          keepHostTmpDir = false;
+          try { rmSync(bgTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+        const setsidBin = !wrapped.sandboxedWithBwrap && process.platform === 'linux' ? Bun.which('setsid') : null;
+        const spawnCmd = setsidBin ? [setsidBin, '--', ...wrapped.cmd] : wrapped.cmd;
+        proc = Bun.spawn(spawnCmd, {
           cwd: ctx.workspaceRoot,
-          env: buildSanitizedEnv(env),
+          env: buildSanitizedEnv(env, {
+            TMPDIR: effectiveTmpDir,
+            TEMP: effectiveTmpDir,
+            TMP: effectiveTmpDir,
+          }),
           stdin: 'ignore',
           stdout: 'pipe',
           stderr: 'pipe',
         });
       } catch (err) {
-        try { rmSync(bgTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        if (keepHostTmpDir) {
+          try { rmSync(bgTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+        if (err instanceof ContainmentUnavailableError) {
+          return {
+            ok: false,
+            output: '',
+            error: err.message,
+            summary: 'containment unavailable',
+          };
+        }
         throw err;
       }
-      void proc.exited.finally(() => {
-        try { rmSync(bgTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
-      });
+      if (keepHostTmpDir) {
+        void proc.exited.finally(() => {
+          try { rmSync(bgTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        });
+      }
+      const streamAbort = new AbortController();
       const rec: BackgroundProcessRecord = {
         id,
         sessionId: ctx.sessionId,
@@ -1669,16 +2262,27 @@ export function createBuiltinCoreTools(options?: {
         cwd: ctx.workspaceRoot,
         startedAt: Date.now(),
         proc,
+        streamAbort,
         output: '',
         exitCode: null,
+        stopping: false,
       };
       bgProcesses.set(id, rec);
       activeBgProcessesGlobal.add(rec);
       const pump = async (stream: ReadableStream<Uint8Array>): Promise<void> => {
         const reader = stream.getReader();
         const dec = new TextDecoder();
+        const onAbort = (): void => {
+          void reader.cancel().catch(() => {});
+        };
+        if (streamAbort.signal.aborted) {
+          onAbort();
+          reader.releaseLock();
+          return;
+        }
+        streamAbort.signal.addEventListener('abort', onAbort, { once: true });
         try {
-          while (true) {
+          while (!streamAbort.signal.aborted) {
             const { value, done } = await reader.read();
             if (done) break;
             if (value) {
@@ -1686,15 +2290,34 @@ export function createBuiltinCoreTools(options?: {
             }
           }
         } catch { /* ignore */ } finally {
+          streamAbort.signal.removeEventListener('abort', onAbort);
           reader.releaseLock();
         }
       };
       const drainPromise = Promise.allSettled([pump(proc.stdout), pump(proc.stderr)]);
       void proc.exited.then(async (code) => {
-        await drainPromise;
+        if (rec.killTimer) {
+          clearTimeout(rec.killTimer);
+          rec.killTimer = undefined;
+        }
+        // Bound post-exit stdio drain so detached grandchildren holding inherited stdout/stderr
+        // open cannot hang drainPromise indefinitely and permanently leak the process slot.
+        const drainGraceTimer = setTimeout(() => {
+          streamAbort.abort();
+        }, 250);
+        (drainGraceTimer as unknown as { unref?: () => void }).unref?.();
+        try {
+          await drainPromise;
+        } finally {
+          clearTimeout(drainGraceTimer);
+        }
         rec.exitCode = code;
         activeBgProcessesGlobal.delete(rec);
-        evictExitedForSession(ctx.sessionId);
+        if (rec.stopping) {
+          bgProcesses.delete(rec.id);
+        } else {
+          evictExitedForSession(ctx.sessionId);
+        }
       });
       return { ok: true, output: `Started background process ${id} (${wrapped.sandboxBackend})`, summary: id };
     },
@@ -1834,11 +2457,19 @@ export class ToolRegistry {
     return [...this.tools.values()];
   }
 
+  /** List only tools safe for direct LLM provider tool declarations (excluding `exposure: 'codemode'`). */
+  listDirectTools(): CoreToolDefinition[] {
+    return [...this.tools.values()].filter((t) => t.exposure !== 'codemode');
+  }
+
   /** Run 2-phase argument auto-repair + unknown-parameter typo hints against a registered tool's schema. */
   async prepareArguments(
     name: string,
     rawArgs: Record<string, unknown>,
-    options?: { readonly judgmentPort?: JudgmentPort | undefined },
+    options?: {
+      readonly judgmentPort?: JudgmentPort | undefined;
+      readonly secretValues?: readonly string[] | undefined;
+    },
   ): Promise<AutoRepairResult> {
     const tool = this.tools.get(name);
     if (!tool) return { args: rawArgs, repairs: [], warnings: [], unknownParamHints: [] };

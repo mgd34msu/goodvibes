@@ -276,9 +276,15 @@ export function withDecisionLog(inner: JudgmentPort, log: DecisionLog, options: 
   };
   // Readings and actions describe work already done: they are batched into
   // one unsynced write per turn where the log can, so a reading costs its
-  // entry and a share of one statement.
+  // entry and a share of one statement. Ground truth (owner corrections and
+  // outcomes) always writes synchronously via FULL-synced `attach` so it is
+  // durable before returning and cannot race retention pruning.
   const note = (id: string, value: DecisionNote): void => {
     if (log.attachLater) { log.attachLater(id, value, unrecorded); return; }
+    try { log.attach(id, value); }
+    catch { unrecorded(); }
+  };
+  const syncNote = (id: string, value: DecisionNote): void => {
     try { log.attach(id, value); }
     catch { unrecorded(); }
   };
@@ -286,10 +292,11 @@ export function withDecisionLog(inner: JudgmentPort, log: DecisionLog, options: 
     get model() { return inner.model; },
     ...(inner.revision ? { revision: () => inner.revision!() } : {}),
     ...(inner.health ? { health: () => inner.health!() } : {}),
+    ...(inner.calibratedBands === undefined ? {} : { calibratedBands: inner.calibratedBands }),
     recorder: {
       recordReadings: (id, readings) => note(id, { kind: 'readings', readings }),
       recordAction: (id, action) => note(id, { kind: 'action', action }),
-      recordTruth: (id, truth) => note(id, { kind: 'truth', truth }),
+      recordTruth: (id, truth) => syncNote(id, { kind: 'truth', truth }),
     },
     async ask<const Q extends Questions>(request: JudgmentRequest<Q>): Promise<JudgmentResult<Q>> {
       const started = performance.now();

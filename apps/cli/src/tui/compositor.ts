@@ -44,7 +44,7 @@ import {
   type TuiThemePalette,
   type TuiThemeTokens,
 } from './themes.ts';
-import { fitDisplayWidth, getDisplayWidth, stripAnsi, truncateDisplay, wrapAnsiLineDetailed } from './width.ts';
+import { fitDisplayWidth, getDisplayWidth, segmentGraphemes, stripAnsi, truncateDisplay, wrapAnsiLine, wrapAnsiLineDetailed } from './width.ts';
 
 export const SYNC_OUTPUT_START = '\x1b[?2026h';
 export const SYNC_OUTPUT_END = '\x1b[?2026l';
@@ -193,13 +193,36 @@ function looksLikeControlStringPayload(introducer: string, rest: string): boolea
   return false;
 }
 
+const MAX_BRACKETED_PASTE_CHARS = 2 * 1024 * 1024;
+
 export class TerminalInputDecoder {
   private pending = '';
   private inPaste = false;
   private pasteBuf = '';
+  private discardingCtrlString: { readonly isOsc: boolean; sawEsc: boolean } | null = null;
+  private discardingCsi = false;
+
+  isInPaste(): boolean {
+    return this.inPaste;
+  }
+
+  /**
+   * Flush a stuck bracketed paste if no terminator (`\x1b[201~`) arrives within the paste
+   * inactivity timeout, preventing permanent TUI deadlock on dropped end markers.
+   */
+  flushStalePaste(): TerminalEvent[] {
+    if (!this.inPaste) return [];
+    const text = this.pasteBuf + this.pending;
+    this.pasteBuf = '';
+    this.pending = '';
+    this.inPaste = false;
+    return text.length > 0 ? [{ kind: 'paste', text }] : [];
+  }
 
   hasPendingEscape(): boolean {
-    if (this.inPaste || this.pending.length === 0) return false;
+    if (this.inPaste) return false;
+    if (this.discardingCtrlString !== null || this.discardingCsi) return true;
+    if (this.pending.length === 0) return false;
     if (this.pending === '\x1b') return true;
     if (this.pending.startsWith('\x1b') && this.pending.length >= 2) {
       const ch = this.pending[1]!;
@@ -211,12 +234,50 @@ export class TerminalInputDecoder {
   }
 
   /**
+   * Choose the appropriate flush timeout for the buffered escape sequence:
+   * - Standalone `\x1b`, bare 2-byte ambiguous Alt prefixes, and short printable Alt+letter typing
+   *   use `shortMs` (e.g. 25ms) so interactive Escape/Alt presses remain snappy.
+   * - In-progress multi-byte CSI sequences (e.g. split `\x1b[200` bracketed-paste introducers,
+   *   SGR mouse, Kitty CSI-u) and multi-byte OSC/DCS/APC control strings use `longMs` (e.g. 1000ms)
+   *   so SSH/WAN packet jitter does not split pastes or leak OSC replies into the composer.
+   */
+  getPendingFlushDelayMs(shortMs: number, longMs: number): number | null {
+    if (!this.hasPendingEscape()) return null;
+    if (this.discardingCtrlString !== null || this.discardingCsi) return longMs;
+    if (this.pending === '\x1b') return shortMs;
+    if (this.pending.length === 2 && AMBIGUOUS_ESC_PREFIXES.has(this.pending[1]!)) return shortMs;
+    if (this.pending.startsWith('\x1b') && this.pending.length > 2) {
+      const ch = this.pending[1]!;
+      if (CONTROL_STRING_INTRODUCERS.has(ch) && ch !== ']') {
+        const rest = this.pending.slice(2);
+        if (rest.length <= 16 && /^[\x20-\x7e]+$/.test(rest) && !looksLikeControlStringPayload(ch, rest)) {
+          return shortMs;
+        }
+      }
+      return longMs;
+    }
+    return shortMs;
+  }
+
+  /**
    * Flush a buffered standalone `\x1b`, bare 2-byte ambiguous Alt prefix (`\x1b]`, `\x1bP`, `\x1b_`,
    * `\x1b^`, `\x1bX`, `\x1b[`, `\x1bO`), stale unterminated control string (preserving any trailing
    * standalone `\x1b`), or stale incomplete CSI sequence after disambiguation delay.
    */
   flushEscape(): TerminalEvent[] {
-    if (this.inPaste || this.pending.length === 0) return [];
+    if (this.inPaste) return [];
+    if (this.discardingCtrlString !== null) {
+      const sawEsc = this.discardingCtrlString.sawEsc;
+      this.discardingCtrlString = null;
+      this.pending = '';
+      return sawEsc ? [{ kind: 'key', name: 'escape' }] : [];
+    }
+    if (this.discardingCsi) {
+      this.discardingCsi = false;
+      this.pending = '';
+      return [];
+    }
+    if (this.pending.length === 0) return [];
     if (this.pending === '\x1b') {
       this.pending = '';
       return [{ kind: 'key', name: 'escape' }];
@@ -251,20 +312,114 @@ export class TerminalInputDecoder {
 
   feed(chunk: string): TerminalEvent[] {
     const events: TerminalEvent[] = [];
+    const isStandalonePasteAbort = this.inPaste && (chunk === '\x03' || chunk === '\x04');
     let data = this.pending + chunk;
     this.pending = '';
+    let enteredPasteThisFeed = false;
 
     while (data.length > 0) {
+      if (this.discardingCtrlString !== null) {
+        const { isOsc, sawEsc } = this.discardingCtrlString;
+        if (sawEsc) {
+          if (data[0] === '\\') {
+            this.discardingCtrlString = null;
+            data = data.slice(1);
+            continue;
+          }
+          // Prior trailing ESC was not ST (`\x1b\\`): abort control string and reparse from ESC
+          this.discardingCtrlString = null;
+          data = `\x1b${data}`;
+          continue;
+        }
+        const bellIdx = isOsc ? data.indexOf('\x07') : -1;
+        const stIdx = data.indexOf('\x1b\\');
+        let endIdx = -1;
+        let termLen = 0;
+        if (bellIdx !== -1 && (stIdx === -1 || bellIdx < stIdx)) {
+          endIdx = bellIdx;
+          termLen = 1;
+        } else if (stIdx !== -1) {
+          endIdx = stIdx;
+          termLen = 2;
+        }
+        const scanLimit = endIdx === -1 ? data.length : endIdx;
+        let abortIdx = -1;
+        for (let i = 0; i < scanLimit; i += 1) {
+          const ch = data[i]!;
+          if (ch === '\x03' || ch === '\x04' || ch === '\x18' || ch === '\x1a') {
+            abortIdx = i;
+            break;
+          }
+          if (ch === '\x1b' && i + 1 < data.length && data[i + 1] !== '\\') {
+            abortIdx = i;
+            break;
+          }
+        }
+        if (abortIdx !== -1) {
+          this.discardingCtrlString = null;
+          data = data.slice(abortIdx);
+          continue;
+        }
+        if (endIdx !== -1) {
+          this.discardingCtrlString = null;
+          data = data.slice(endIdx + termLen);
+          continue;
+        }
+        this.discardingCtrlString = { isOsc, sawEsc: data.endsWith('\x1b') };
+        break;
+      }
+
+      if (this.discardingCsi) {
+        let i = 0;
+        let finished = false;
+        while (i < data.length) {
+          const code = data.charCodeAt(i);
+          if ((code >= 0x30 && code <= 0x3f) || (code >= 0x20 && code <= 0x2f)) {
+            i += 1;
+            continue;
+          }
+          if (code >= 0x40 && code <= 0x7e) {
+            this.discardingCsi = false;
+            data = data.slice(i + 1);
+            finished = true;
+            break;
+          }
+          // Non-CSI byte (e.g. ESC or Ctrl+C) aborts the oversized CSI; reparse from here
+          this.discardingCsi = false;
+          data = data.slice(i);
+          finished = true;
+          break;
+        }
+        if (finished) continue;
+        break;
+      }
+
       if (this.inPaste) {
+        // Escape hatch: ONLY a standalone Ctrl+C (`\x03`) or Ctrl+D (`\x04`) keystroke
+        // (never bytes embedded inside a paste payload) aborts a wedged bracketed paste.
+        if (isStandalonePasteAbort && !enteredPasteThisFeed) {
+          this.pasteBuf = '';
+          this.inPaste = false;
+          data = chunk;
+          continue;
+        }
         const endIdx = data.indexOf('\x1b[201~');
         if (endIdx === -1) {
           // Keep last 5 chars in case end marker spans chunks
           const keep = Math.min(5, data.length);
-          this.pasteBuf += data.slice(0, data.length - keep);
+          const appendPart = data.slice(0, data.length - keep).replace(/[\x03\x04]/g, '');
+          const room = MAX_BRACKETED_PASTE_CHARS - this.pasteBuf.length;
+          if (room > 0) {
+            this.pasteBuf += appendPart.length <= room ? appendPart : appendPart.slice(0, room);
+          }
           this.pending = data.slice(data.length - keep);
           break;
         }
-        this.pasteBuf += data.slice(0, endIdx);
+        const finalPart = data.slice(0, endIdx).replace(/[\x03\x04]/g, '');
+        const room = MAX_BRACKETED_PASTE_CHARS - this.pasteBuf.length;
+        if (room > 0) {
+          this.pasteBuf += finalPart.length <= room ? finalPart : finalPart.slice(0, room);
+        }
         events.push({ kind: 'paste', text: this.pasteBuf });
         this.pasteBuf = '';
         this.inPaste = false;
@@ -275,6 +430,7 @@ export class TerminalInputDecoder {
       if (data.startsWith('\x1b[200~')) {
         this.inPaste = true;
         this.pasteBuf = '';
+        enteredPasteThisFeed = true;
         data = data.slice(6);
         continue;
       }
@@ -342,9 +498,12 @@ export class TerminalInputDecoder {
               continue;
             }
           }
-          // Incomplete control string at chunk boundary: buffer up to 4 KiB, discard runaway payloads
+          // Incomplete control string at chunk boundary: buffer up to 4 KiB, then drain until terminator
+          // so oversized split control strings never drop parser state and leak live keystrokes.
           if (data.length <= 4096) {
             this.pending = data;
+          } else {
+            this.discardingCtrlString = { isOsc, sawEsc: data.endsWith('\x1b') };
           }
           break;
         }
@@ -376,15 +535,24 @@ export class TerminalInputDecoder {
           data = data.slice(mouseMatch[0].length);
           continue;
         }
-        // Standard, Kitty CSI-u, modifyOtherKeys, or private CSI sequence (allows `:` subparams and ?, >, =, < prefixes)
-        const csiMatch = /^\x1b\[([0-9:;<=>?]*)([A-Za-z~])/.exec(data);
+        // Standard, Kitty CSI-u, modifyOtherKeys, or ECMA-48 CSI sequence
+        // (parameter bytes 0x30-0x3F, intermediate bytes 0x20-0x2F, final byte 0x40-0x7E)
+        const csiMatch = /^\x1b\[([0-9:;<=>?]*)([\x20-\x2f]*)([\x40-\x7e])/.exec(data);
         if (csiMatch) {
           const params = csiMatch[1] ?? '';
-          const final = csiMatch[2]!;
+          const intermediates = csiMatch[2] ?? '';
+          const final = csiMatch[3]!;
           data = data.slice(csiMatch[0].length);
 
-          // Ignore private terminal responses / focus events (\x1b[I, \x1b[O, \x1b[?1;2c, etc.)
-          if (params.startsWith('?') || params.startsWith('>') || params.startsWith('=') || params.startsWith('<')) {
+          // Ignore CSI sequences with intermediate bytes (e.g. DECRPM `\x1b[?2026;2$y`, XTVERSION),
+          // private terminal responses (`?`, `>`, `=`, `<`), or focus events (`\x1b[I`, `\x1b[O`).
+          if (
+            intermediates.length > 0
+            || params.startsWith('?')
+            || params.startsWith('>')
+            || params.startsWith('=')
+            || params.startsWith('<')
+          ) {
             continue;
           }
           if (final === 'I' || final === 'O') {
@@ -476,9 +644,14 @@ export class TerminalInputDecoder {
           }
           continue;
         }
-        // Incomplete CSI sequence at end of chunk — buffer for next chunk
-        if (data.startsWith('\x1b[') && data.length < 32 && /^\x1b\[[0-9:;<=>?]*$/.test(data)) {
-          this.pending = data;
+        // Incomplete CSI sequence at end of chunk — buffer up to 512 bytes (covering long CSI-u IME commits)
+        // and drain any larger split CSI until its final byte instead of emitting a spurious Escape + leaked params.
+        if (data.startsWith('\x1b[') && /^\x1b\[[0-9:;<=>?]*[\x20-\x2f]*$/.test(data)) {
+          if (data.length < 512) {
+            this.pending = data;
+          } else {
+            this.discardingCsi = true;
+          }
           break;
         }
         // SS3 sequences (\x1bO<ch>: application-mode arrows, F1-F4, Home, End, Keypad Enter, or split \x1bO)
@@ -694,32 +867,55 @@ export interface ScreenFrame {
   readonly searchMatchCount: number;
   readonly footerTargets?: readonly FooterHitTarget[] | undefined;
   readonly modalHitTargets?: readonly ModalScreenHitTarget[] | undefined;
+  /** Approval ID whose full approval bar (header, detail, and action row) is unobstructed and visible on screen. */
+  readonly visibleApprovalId?: string | undefined;
 }
 
-/** Highlight case-insensitive search hits on a plain or ANSI-stripped transcript row. */
+/** Highlight case-insensitive search hits on a plain or ANSI-stripped transcript row (safe for length-changing Unicode case folds like `İ` -> `i\u0307`). */
 function highlightSearchRow(line: string, query: string, isCurrentMatch: boolean, noColor: boolean): string {
   if (!query) return line;
   const plain = stripAnsi(line);
-  const lower = plain.toLowerCase();
   const qLower = query.toLowerCase();
-  const idx = lower.indexOf(qLower);
-  if (idx === -1) return line;
-  if (noColor) {
-    return `${plain.slice(0, idx)}[${plain.slice(idx, idx + query.length)}]${plain.slice(idx + query.length)}`;
-  }
-  const open = isCurrentMatch ? '\x1b[1;30;43m' : '\x1b[7m';
-  let out = '';
-  let pos = 0;
-  while (pos < plain.length) {
-    const hit = lower.indexOf(qLower, pos);
-    if (hit === -1) {
-      out += plain.slice(pos);
-      break;
+  if (!qLower) return line;
+
+  let lower = '';
+  const charStarts: number[] = [];
+  const charEnds: number[] = [];
+  let offset = 0;
+  for (const g of segmentGraphemes(plain)) {
+    const gLower = g.toLowerCase();
+    for (let k = 0; k < gLower.length; k += 1) {
+      charStarts.push(offset);
+      charEnds.push(offset + g.length);
     }
-    out += plain.slice(pos, hit);
-    out += `${open}${plain.slice(hit, hit + query.length)}\x1b[0m`;
-    pos = hit + query.length;
+    lower += gLower;
+    offset += g.length;
   }
+
+  const matches: Array<{ readonly start: number; readonly end: number }> = [];
+  let pos = 0;
+  while (pos < lower.length) {
+    const hit = lower.indexOf(qLower, pos);
+    if (hit === -1) break;
+    const origStart = charStarts[hit]!;
+    const origEnd = charEnds[hit + qLower.length - 1]!;
+    if (matches.length === 0 || origStart >= matches[matches.length - 1]!.end) {
+      matches.push({ start: origStart, end: origEnd });
+    }
+    pos = hit + qLower.length;
+  }
+  if (matches.length === 0) return line;
+
+  const open = noColor ? '[' : (isCurrentMatch ? '\x1b[1;30;43m' : '\x1b[7m');
+  const close = noColor ? ']' : '\x1b[0m';
+  let out = '';
+  let last = 0;
+  for (const m of matches) {
+    out += plain.slice(last, m.start);
+    out += `${open}${plain.slice(m.start, m.end)}${close}`;
+    last = m.end;
+  }
+  out += plain.slice(last);
   return out;
 }
 
@@ -761,11 +957,11 @@ export function renderUserMessageCard(
   theme: TuiThemePalette,
   noColor = false,
 ): string[] {
-  const cols = Math.max(40, colsRaw);
+  const cols = Math.max(1, Math.floor(colsRaw));
   const colorOn = !noColor && Boolean(theme.accent);
   const tokens = getThemeTokens(theme);
-  const fillWidth = Math.max(10, cols - 5);
-  const innerWidth = Math.max(6, fillWidth - 4);
+  const fillWidth = Math.max(1, cols - 5);
+  const innerWidth = Math.max(1, fillWidth - 4);
   const cleanLines = stripAllAnsi(text).replace(/\r\n?/g, '\n').split('\n');
   const wrapped: string[] = [];
   for (const raw of cleanLines) {
@@ -833,8 +1029,8 @@ export function buildScreenFrame(
   scrollOffsetRaw: number,
   spinnerTick = 0,
 ): ScreenFrame {
-  const cols = Math.max(40, colsRaw);
-  const height = Math.max(12, heightRaw);
+  const cols = Math.max(1, Math.floor(colsRaw));
+  const height = Math.max(1, Math.floor(heightRaw));
   const theme = state.theme;
   const noColor = Boolean(state.noColor || !theme.accent);
   const colorOn = !noColor;
@@ -874,11 +1070,106 @@ export function buildScreenFrame(
     : fitDisplayWidth(leftFull, cols);
   const headerRows = [headerRow1, ' '.repeat(cols)];
 
-  // 2. Build Pre-Composer Bars (fleet drawer, approval bar, queued tray, slash autocomplete)
+  // 2. Build Pre-Composer Bars (fleet drawer, approval bar, queued tray, live throbber)
   const searchBarHeight = state.search?.active ? 1 : 0;
   const useComposerPadRows = height > 15;
   const composerChromeRows = 2 + (useComposerPadRows ? 2 : 0); // top cap + bottom cap + optional top/bottom pad
-  const reservedNonFleetFooterPre = (state.pendingApproval ? 3 : 0) + (state.queued.length > 0 ? 1 : 0);
+  const hasLiveThrobber = Boolean((state.header.turnRunning || state.header.throbberText) && !state.pendingApproval);
+
+  const wrapApprovalText = (raw: string, width: number): string[] => {
+    const safeW = Math.max(6, width);
+    const out: string[] = [];
+    const normalized = redactLocalText(raw).replace(/\r\n?/g, '\n');
+    for (const part of normalized.split('\n')) {
+      const clean = sanitizeDisplayText(part);
+      if (!clean) continue;
+      for (const seg of wrapAnsiLine(clean, safeW)) {
+        out.push(seg);
+      }
+    }
+    return out;
+  };
+
+  // Pre-build the approval bar so `fleetBudget` accounts for its exact wrapped height.
+  const approvalBarRows: string[] = [];
+  if (state.pendingApproval) {
+    const a = state.pendingApproval;
+    const fillW = Math.max(10, cols - 5);
+    const innerW = Math.max(6, fillW - 4);
+    const safeRisk = singleLine(a.riskClass);
+    const safeTool = singleLine(a.toolName);
+    const isHighRisk = a.riskClass === 'admin' || a.riskClass === 'exec';
+    const barHex = isHighRisk ? tokens.error : tokens.warning;
+    const barFg = fg(barHex);
+    const elemBg = bg(tokens.backgroundElement);
+    const riskFg = fg(isHighRisk ? tokens.error : tokens.warning, { bold: true });
+
+    // Place `[riskClass]` BEFORE `toolName` so long tool/MCP names can never push riskClass off-screen.
+    const riskBadge = `[${safeRisk}]`;
+    const headerPrefixPlain = colorOn ? `▲ Approval ${riskBadge}: ` : `Approval ${riskBadge}: `;
+    const toolBudget = Math.max(6, innerW - getDisplayWidth(headerPrefixPlain));
+    const shownTool = truncateDisplay(safeTool, toolBudget);
+    const row1Inner = fitDisplayWidth(
+      `${riskFg}▲ Approval ${riskBadge}:${rst} ${fg(tokens.text, { bold: true })}${shownTool}${rst}`,
+      innerW,
+    );
+
+    const maxBodyLines = height <= 16
+      ? 2
+      : Math.min(8, Math.max(3, Math.floor((height - headerRows.length - composerChromeRows - 7) / 2)));
+    const summaryWrapped = wrapApprovalText(a.summary, innerW);
+    const hasDetail = Boolean(a.detail && a.detail.trim().length > 0);
+    const detailWrapped = hasDetail ? wrapApprovalText(`Command: ${a.detail!}`, innerW) : [];
+
+    const summaryBudget = hasDetail
+      ? Math.min(summaryWrapped.length, Math.max(1, Math.min(2, maxBodyLines - 1)))
+      : Math.min(summaryWrapped.length, maxBodyLines);
+    const detailBudget = Math.max(0, maxBodyLines - summaryBudget);
+
+    const shownSummary = summaryWrapped.slice(0, summaryBudget);
+    const shownDetail = detailWrapped.slice(0, detailBudget);
+    const truncatedAny =
+      summaryWrapped.length > shownSummary.length
+      || detailWrapped.length > shownDetail.length;
+
+    const bodyEntries: Array<{ readonly text: string; readonly isDetail: boolean }> = [
+      ...shownSummary.map((text) => ({ text, isDetail: false })),
+      ...shownDetail.map((text) => ({ text, isDetail: true })),
+    ];
+    if (truncatedAny && bodyEntries.length > 0) {
+      const moreSuffix = ' … [d] full detail';
+      const last = bodyEntries[bodyEntries.length - 1]!;
+      const avail = Math.max(4, innerW - getDisplayWidth(moreSuffix));
+      bodyEntries[bodyEntries.length - 1] = {
+        text: `${truncateDisplay(last.text, avail)}${moreSuffix}`,
+        isDetail: last.isDetail,
+      };
+    }
+
+    const rowActionInner = fitDisplayWidth(
+      `${renderKeycapPill('y', tokens, colorOn)} ${fg(tokens.success)}once${rst}  ${renderKeycapPill('a', tokens, colorOn)} ${fg(tokens.primary)}session${rst}  ${renderKeycapPill('w', tokens, colorOn)} ${fg(tokens.primary)}workspace${rst}  ${renderKeycapPill('n', tokens, colorOn)} ${fg(tokens.error)}deny${rst}  ${renderKeycapPill('d', tokens, colorOn)} ${fg(tokens.textMuted)}details${rst}`,
+      innerW,
+    );
+
+    if (colorOn) {
+      approvalBarRows.push(fitDisplayWidth(`  ${barFg}╻${'▄'.repeat(fillW)}${rst}`, cols));
+      approvalBarRows.push(fitDisplayWidth(`  ${barFg}┃${rst}${elemBg}  ${row1Inner}  ${rst}`, cols));
+      for (const entry of bodyEntries) {
+        const lineColor = entry.isDetail ? fg(tokens.text) : fg(tokens.textMuted);
+        const bodyInner = fitDisplayWidth(`${lineColor}${entry.text}${rst}`, innerW);
+        approvalBarRows.push(fitDisplayWidth(`  ${barFg}┃${rst}${elemBg}  ${bodyInner}  ${rst}`, cols));
+      }
+      approvalBarRows.push(fitDisplayWidth(`  ${barFg}┃${rst}${elemBg}  ${rowActionInner}  ${rst}`, cols));
+    } else {
+      approvalBarRows.push(fitDisplayWidth(`  ┃  Approval ${riskBadge}: ${shownTool}`, cols));
+      for (const entry of bodyEntries) {
+        approvalBarRows.push(fitDisplayWidth(`  ┃  ${entry.text}`, cols));
+      }
+      approvalBarRows.push(fitDisplayWidth(`  ┃  [y] once  [a] session  [w] workspace  [n] deny  [d] details`, cols));
+    }
+  }
+
+  const reservedNonFleetFooterPre = approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (hasLiveThrobber ? 1 : 0);
   const footerPreRows: string[] = [];
 
   if (state.fleetPaneOpen) {
@@ -925,35 +1216,12 @@ export function buildScreenFrame(
     }
   }
 
+  let approvalStartRowOffset: number | null = null;
   let approvalActionRowOffset: number | null = null;
-  if (state.pendingApproval) {
-    const a = state.pendingApproval;
-    const fillW = Math.max(10, cols - 5);
-    const innerW = Math.max(6, fillW - 4);
-    const summary = truncateDisplay(singleLine(redactLocalText(a.summary)), Math.max(16, innerW - 30));
-    const isHighRisk = a.riskClass === 'admin' || a.riskClass === 'exec';
-    const barHex = isHighRisk ? tokens.error : tokens.warning;
-    const barFg = fg(barHex);
-    const elemBg = bg(tokens.backgroundElement);
-    const riskFg = fg(isHighRisk ? tokens.error : tokens.warning, { bold: true });
-    const row1Inner = fitDisplayWidth(
-      `${riskFg}▲ Approval:${rst} ${fg(tokens.text, { bold: true })}${singleLine(a.toolName)}${rst} ${riskFg}[${singleLine(a.riskClass)}]${rst} ${fg(tokens.textMuted)}— ${summary}${rst}`,
-      innerW,
-    );
-    const row2Inner = fitDisplayWidth(
-      `${renderKeycapPill('y', tokens, colorOn)} ${fg(tokens.success)}once${rst}  ${renderKeycapPill('a', tokens, colorOn)} ${fg(tokens.primary)}session${rst}  ${renderKeycapPill('w', tokens, colorOn)} ${fg(tokens.primary)}workspace${rst}  ${renderKeycapPill('n', tokens, colorOn)} ${fg(tokens.error)}deny${rst}`,
-      innerW,
-    );
-    if (colorOn) {
-      footerPreRows.push(fitDisplayWidth(`  ${barFg}╻${'▄'.repeat(fillW)}${rst}`, cols));
-      footerPreRows.push(fitDisplayWidth(`  ${barFg}┃${rst}${elemBg}  ${row1Inner}  ${rst}`, cols));
-      approvalActionRowOffset = footerPreRows.length;
-      footerPreRows.push(fitDisplayWidth(`  ${barFg}┃${rst}${elemBg}  ${row2Inner}  ${rst}`, cols));
-    } else {
-      footerPreRows.push(fitDisplayWidth(`  ┃  Approval: ${singleLine(a.toolName)} (${singleLine(a.riskClass)}) — ${summary}`, cols));
-      approvalActionRowOffset = footerPreRows.length;
-      footerPreRows.push(fitDisplayWidth(`  ┃  [y] once  [a] session  [w] workspace  [n] deny`, cols));
-    }
+  if (approvalBarRows.length > 0) {
+    approvalStartRowOffset = footerPreRows.length;
+    footerPreRows.push(...approvalBarRows);
+    approvalActionRowOffset = footerPreRows.length - 1;
   }
 
   if (state.queued.length > 0) {
@@ -984,8 +1252,8 @@ export function buildScreenFrame(
   }
 
   // 3. Borderless Tinted Surface Composer (matches main-tui-cockpit.png & main:composer.ts)
-  const composerFillWidth = Math.max(10, cols - 5);
-  const composerInnerWidth = Math.max(6, composerFillWidth - 4);
+  const composerFillWidth = Math.max(1, cols - 5);
+  const composerInnerWidth = Math.max(1, composerFillWidth - 4);
   const wrappedComposer = state.composer.renderWrappedLines(composerInnerWidth);
   const maxComposerLines = Math.min(4, Math.max(1, height - headerRows.length - footerPreRows.length - searchBarHeight - composerChromeRows - 2));
   let visibleStart = 0;
@@ -1150,7 +1418,7 @@ export function buildScreenFrame(
       readonly line: Line;
     }
     const wrappedTranscript: WrappedTranscriptRow[] = [];
-    const innerCols = Math.max(20, cols - 4);
+    const innerCols = Math.max(4, cols - 4);
     for (const rawLine of state.transcriptLines) {
       const plainRaw = stripAnsi(rawLine);
       // Preserve pre-formatted full-width user cards (`  ╻▄...`, `  ┃  ...`, `  ╹▀...`) verbatim
@@ -1282,42 +1550,63 @@ export function buildScreenFrame(
     );
   }
 
-  // Assemble full screen rows
-  const rows: string[] = [
-    ...headerRows,
-    ...viewportRows,
+  // Assemble full screen rows — NEVER truncate the bottom `hintRow` status bar (row `height - 1`)
+  const fixedBottomRows: string[] = [
     ...footerPreRows,
     ...(state.search?.active ? [searchStatusRow] : []),
     ...composerBoxRows,
     hintRow,
   ];
-  while (rows.length < height) rows.push(' '.repeat(cols));
-  if (rows.length > height) rows.length = height;
+  const maxBodyRows = Math.max(0, height - headerRows.length - fixedBottomRows.length);
+  const fittedViewportRows = viewportRows.slice(0, maxBodyRows);
+  const fittedViewportCellLines = viewportCellLines.slice(0, maxBodyRows);
+  const rows: string[] = [
+    ...headerRows,
+    ...fittedViewportRows,
+    ...fixedBottomRows,
+  ];
+  let trimmedBottomCount = 0;
+  let trimmedTopCount = 0;
+  if (rows.length > height) {
+    // Preserve header and guaranteed final status bar (`hintRow`) even on extremely tight heights
+    const overflow = rows.length - height;
+    const trimStart = headerRows.length + fittedViewportRows.length;
+    const removable = Math.min(overflow, Math.max(0, fixedBottomRows.length - 1));
+    rows.splice(trimStart, removable);
+    trimmedBottomCount = removable;
+    if (rows.length > height) {
+      trimmedTopCount = rows.length - height;
+      rows.splice(0, trimmedTopCount);
+    }
+  }
+  while (rows.length < height) rows.splice(Math.max(0, rows.length - 1), 0, ' '.repeat(cols));
 
   // Compute hardware cursor inside borderless surface composer (1-based)
   const composerFirstContentRow =
     headerRows.length
-    + viewportRows.length
+    + fittedViewportRows.length
     + footerPreRows.length
     + searchBarHeight
+    - trimmedBottomCount
+    - trimmedTopCount
     + 1 // top cap row
     + (colorOn && useComposerPadRows ? 1 : 0)
     + 1; // 1-based row index
   const cursorVisibleRow = Math.max(0, Math.min(visibleComposerLines.length - 1, wrappedComposer.cursorRow - visibleStart));
   let cursor: CursorPosition = {
-    row: Math.min(height, composerFirstContentRow + cursorVisibleRow),
-    col: Math.min(cols - 3, 6 + wrappedComposer.cursorCol), // "  ┃  " = 5 cols -> 1-based col 6
+    row: Math.max(1, Math.min(height, composerFirstContentRow + cursorVisibleRow)),
+    col: Math.max(1, Math.min(cols, Math.min(Math.max(1, cols - 3), 6 + wrappedComposer.cursorCol))), // "  ┃  " = 5 cols -> 1-based col 6
     visible: !state.modal && !state.search?.active,
   };
 
   // Populate 2D typed Cell-grid from base screen rows (before modal overlay so dimming works cleanly!)
   const grid = new TerminalBuffer(cols, height);
   const transcriptStartRow = headerRows.length;
-  const hasBottomPill = hasTranscript && clampedScroll > 0 && viewportHeight > 1;
-  const transcriptHeight = hasBottomPill ? viewportRows.length - 1 : viewportRows.length;
+  const hasBottomPill = hasTranscript && clampedScroll > 0 && fittedViewportRows.length > 1;
+  const transcriptHeight = hasBottomPill ? fittedViewportRows.length - 1 : fittedViewportRows.length;
   for (let y = 0; y < height; y += 1) {
-    if (y >= transcriptStartRow && y < transcriptStartRow + viewportRows.length) {
-      const vpLine = viewportCellLines[y - transcriptStartRow];
+    if (y >= transcriptStartRow && y < transcriptStartRow + fittedViewportRows.length) {
+      const vpLine = fittedViewportCellLines[y - transcriptStartRow];
       grid.blitLine(y, vpLine ?? stringToLine(rows[y] ?? '', { width: cols }));
     } else {
       grid.blitLine(y, stringToLine(rows[y] ?? '', { width: cols, chrome: true }));
@@ -1348,21 +1637,36 @@ export function buildScreenFrame(
     }
   };
 
-  // Register clickable approval buttons when an approval card is visible
-  if (approvalActionRowOffset !== null && !state.modal) {
-    const approvalRowY = headerRows.length + viewportRows.length + approvalActionRowOffset;
-    const plainApprovalRow = stripAnsi(footerPreRows[approvalActionRowOffset] ?? '');
-    for (const [key, label] of [['y', 'once'], ['a', 'session'], ['w', 'workspace'], ['n', 'deny']] as const) {
-      const needle = `${key}  ${label}`;
-      const altNeedle = `[${key}] ${label}`;
-      const pos = plainApprovalRow.indexOf(needle) >= 0 ? plainApprovalRow.indexOf(needle) : plainApprovalRow.indexOf(altNeedle);
-      if (pos >= 0) {
-        const span = plainApprovalRow.indexOf(needle) >= 0 ? needle.length + 2 : altNeedle.length;
-        modalHitTargets.push({ id: `approval:${key}`, x: Math.max(0, pos - 1), y: approvalRowY, width: span, height: 1 });
-      }
+  // Determine whether the ENTIRE approval bar (header + detail + action row) is genuinely visible and unobstructed.
+  let visibleApprovalId: string | undefined;
+  let approvalStartY = -1;
+  let approvalRowY = -1;
+  if (
+    approvalStartRowOffset !== null
+    && approvalActionRowOffset !== null
+    && approvalStartRowOffset >= trimmedBottomCount
+    && state.pendingApproval
+    && !state.modal
+    && !state.search?.active
+  ) {
+    approvalStartY =
+      headerRows.length
+      + fittedViewportRows.length
+      + approvalStartRowOffset
+      - trimmedBottomCount
+      - trimmedTopCount;
+    approvalRowY =
+      headerRows.length
+      + fittedViewportRows.length
+      + approvalActionRowOffset
+      - trimmedBottomCount
+      - trimmedTopCount;
+    if (approvalStartY >= 0 && approvalRowY >= approvalStartY && approvalRowY < height - 1) {
+      visibleApprovalId = state.pendingApproval.id;
     }
   }
 
+  let popupLayer: (SurfaceLayer & { readonly hitTargets?: readonly SurfaceHitTarget[] | undefined }) | null = null;
   if (state.slashCompletions && state.slashCompletions.items.length > 0 && !state.modal) {
     const items = state.slashCompletions.items;
     const clampedSel = Math.max(0, Math.min(items.length - 1, state.slashCompletions.selectedIndex));
@@ -1373,8 +1677,8 @@ export function buildScreenFrame(
       selected: idx === clampedSel,
       hitId: `popup:${idx}`,
     }));
-    const anchorY = headerRows.length + viewportRows.length;
-    const popupLayer = buildComposerPopupLayer({
+    const anchorY = headerRows.length + fittedViewportRows.length;
+    popupLayer = buildComposerPopupLayer({
       rows: popupRows,
       screenWidth: cols,
       anchorY,
@@ -1389,12 +1693,38 @@ export function buildScreenFrame(
       registerLayerHits(popupLayer);
       // Mirror popup plain text onto `rows` for string-based assertions
       popupLayer.lines.forEach((line, idx) => {
-        const targetY = popupLayer.y + idx;
+        const targetY = popupLayer!.y + idx;
         if (targetY >= 0 && targetY < rows.length) {
-          const plain = line.map((c) => c.char || ' ').join('');
-          rows[targetY] = fitDisplayWidth(`${' '.repeat(popupLayer.x)}${plain}`, cols);
+          const plain = line.map((c) => c.char).join('');
+          rows[targetY] = fitDisplayWidth(`${' '.repeat(popupLayer!.x)}${plain}`, cols);
         }
       });
+      // If the floating popup overlaps any row of the approval bar, treat the approval bar as obscured.
+      if (visibleApprovalId && popupLayer.y + popupLayer.lines.length - 1 >= approvalStartY && popupLayer.y <= approvalRowY) {
+        visibleApprovalId = undefined;
+      }
+    }
+  }
+
+  // Register clickable approval buttons ONLY when the full approval bar is visible and unobstructed.
+  if (visibleApprovalId && approvalActionRowOffset !== null && state.pendingApproval) {
+    const plainApprovalRow = stripAnsi(footerPreRows[approvalActionRowOffset] ?? '');
+    for (const [key, label] of [['y', 'once'], ['a', 'session'], ['w', 'workspace'], ['n', 'deny'], ['d', 'details']] as const) {
+      const needle = `${key}  ${label}`;
+      const altNeedle = `[${key}] ${label}`;
+      const matchNeedle = plainApprovalRow.indexOf(needle) >= 0 ? needle : altNeedle;
+      const charPos = plainApprovalRow.indexOf(matchNeedle);
+      if (charPos >= 0) {
+        const displayX = getDisplayWidth(plainApprovalRow.slice(0, charPos));
+        const span = matchNeedle === needle ? getDisplayWidth(needle) + 2 : getDisplayWidth(altNeedle);
+        modalHitTargets.push({
+          id: `approval:${key}:${state.pendingApproval.id}`,
+          x: Math.max(0, displayX - 1),
+          y: approvalRowY,
+          width: span,
+          height: 1,
+        });
+      }
     }
   }
 
@@ -1423,7 +1753,7 @@ export function buildScreenFrame(
       layer.lines.forEach((line, idx) => {
         const targetY = layer.y + idx;
         if (targetY >= 0 && targetY < rows.length) {
-          rows[targetY] = fitDisplayWidth(`${' '.repeat(layer.x)}${line.map((c) => c.char || ' ').join('')}`, cols);
+          rows[targetY] = fitDisplayWidth(`${' '.repeat(layer.x)}${line.map((c) => c.char).join('')}`, cols);
         }
       });
       cursor = { row: 1, col: 1, visible: false };
@@ -1439,17 +1769,19 @@ export function buildScreenFrame(
       layer.lines.forEach((line, idx) => {
         const targetY = layer.y + idx;
         if (targetY >= 0 && targetY < rows.length) {
-          rows[targetY] = fitDisplayWidth(`${' '.repeat(layer.x)}${line.map((c) => c.char || ' ').join('')}`, cols);
+          rows[targetY] = fitDisplayWidth(`${' '.repeat(layer.x)}${line.map((c) => c.char).join('')}`, cols);
         }
       });
       cursor = { row: 1, col: 1, visible: false };
     } else {
+      const allBodyLines = modal.bodyLines ?? [];
+      const scrollOffset = Math.max(0, Math.min(Math.max(0, allBodyLines.length - 1), modal.selectedIndex));
       const layer = buildSurfaceModalLayer({
         title: modal.title,
         cols,
         rows: height,
-        bodyLines: modal.bodyLines ?? [],
-        footerHint: 'esc close · ⏎ close',
+        bodyLines: allBodyLines.slice(scrollOffset),
+        footerHint: allBodyLines.length > 10 ? '↑↓ scroll · esc close · ⏎ close' : 'esc close · ⏎ close',
         isLight: state.isLightTheme,
         tokens,
       });
@@ -1458,7 +1790,7 @@ export function buildScreenFrame(
       layer.lines.forEach((line, idx) => {
         const targetY = layer.y + idx;
         if (targetY >= 0 && targetY < rows.length) {
-          rows[targetY] = fitDisplayWidth(`${' '.repeat(layer.x)}${line.map((c) => c.char || ' ').join('')}`, cols);
+          rows[targetY] = fitDisplayWidth(`${' '.repeat(layer.x)}${line.map((c) => c.char).join('')}`, cols);
         }
       });
       cursor = { row: 1, col: 1, visible: false };
@@ -1473,18 +1805,20 @@ export function buildScreenFrame(
     });
   }
 
-  // Compute clickable status-bar regions (`main:footer-targets.ts`) on row `height - 1`
+  // Compute clickable status-bar regions (`main:footer-targets.ts`) on row `height - 1` using display columns
   const statusRowIdx = height - 1;
   const plainStatus = stripAnsi(hintRow);
   const footerTargets: FooterHitTarget[] = [];
   const addFooterRange = (id: FooterHitTarget['id'], startNeedle: string, endNeedle?: string): void => {
-    const startCol = plainStatus.indexOf(startNeedle);
-    if (startCol < 0) return;
-    let endCol = startCol + startNeedle.length - 1;
+    const startCharIdx = plainStatus.indexOf(startNeedle);
+    if (startCharIdx < 0) return;
+    const startCol = getDisplayWidth(plainStatus.slice(0, startCharIdx));
+    let endCharEnd = startCharIdx + startNeedle.length;
     if (endNeedle) {
-      const endPos = plainStatus.indexOf(endNeedle, startCol);
-      if (endPos >= startCol) endCol = endPos + endNeedle.length - 1;
+      const endPos = plainStatus.indexOf(endNeedle, startCharIdx);
+      if (endPos >= startCharIdx) endCharEnd = endPos + endNeedle.length;
     }
+    const endCol = Math.max(startCol, getDisplayWidth(plainStatus.slice(0, endCharEnd)) - 1);
     footerTargets.push({ id, row: statusRowIdx, startCol, endCol });
   };
   addFooterRange('autonomy', 'Autonomy:', 'shift+tab');
@@ -1517,6 +1851,7 @@ export function buildScreenFrame(
     searchMatchCount,
     footerTargets,
     modalHitTargets,
+    ...(visibleApprovalId !== undefined ? { visibleApprovalId } : {}),
   };
 }
 

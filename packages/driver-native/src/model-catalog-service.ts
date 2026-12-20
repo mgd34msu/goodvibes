@@ -2,13 +2,16 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
-  assertSafeServiceBaseUrlResolved,
-  discoverLocalOpenAiRuntimes,
+  DEFAULT_LOCAL_OPENAI_RUNTIMES,
+  discoverOpenAiModels,
+  pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
+  resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { FALLBACK_CONTEXT_WINDOW, resolveModelPricing } from './catalog.ts';
 import type { BuiltinProviderSpec } from './provider-catalog.ts';
+import { lookupCredentialAsync } from './wire-shared.ts';
 
 export type ModelCatalogFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -129,7 +132,7 @@ const MAX_MODELS_DEV_BYTES = 16 * 1024 * 1024;
 const MODELS_DEV_TIMEOUT_MS = 12_000;
 
 /** Map upstream `models.dev` provider slugs to GoodVibes built-in provider IDs. */
-const MODELS_DEV_PROVIDER_MAP: Readonly<Record<string, string>> = {
+const MODELS_DEV_PROVIDER_MAP: ReadonlyMap<string, string> = new Map<string, string>(Object.entries({
   openai: 'openai',
   'openai-codex': 'openai-codex',
   anthropic: 'anthropic',
@@ -190,7 +193,7 @@ const MODELS_DEV_PROVIDER_MAP: Readonly<Record<string, string>> = {
   'xiaomi-token-plan-sgp': 'xiaomi-token-plan',
   'xiaomi-token-plan-cn': 'xiaomi-token-plan',
   zenmux: 'zenmux',
-};
+}));
 
 const SUBSCRIPTION_PROVIDERS: ReadonlySet<string> = new Set([
   'openai-codex',
@@ -212,6 +215,11 @@ const LOCAL_PROVIDERS: ReadonlySet<string> = new Set([
   'local',
 ]);
 
+function isLocalProviderId(providerId: string): boolean {
+  const lower = providerId.toLowerCase();
+  return LOCAL_PROVIDERS.has(lower) || lower.startsWith('custom:');
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -220,6 +228,60 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 
 function asFiniteNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+const VALID_PRICING_TIERS: ReadonlySet<string> = new Set(['free', 'paid', 'subscription', 'unknown']);
+const VALID_QUALITY_TIERS: ReadonlySet<string> = new Set(['frontier', 'strong', 'fast', 'unknown']);
+
+function sanitizeStoredModelsDevEntry(raw: unknown): StoredModelsDevEntry | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const id = typeof rec['id'] === 'string' ? rec['id'].trim() : '';
+  const rawId = typeof rec['rawId'] === 'string' ? rec['rawId'].trim() : '';
+  const provider = typeof rec['provider'] === 'string' ? rec['provider'].trim() : '';
+  const displayName = typeof rec['displayName'] === 'string' && rec['displayName'].trim() ? rec['displayName'].trim() : rawId;
+  if (!id || !rawId || !provider) return null;
+  const pricingTier: ModelCatalogPricingTier =
+    typeof rec['pricingTier'] === 'string' && VALID_PRICING_TIERS.has(rec['pricingTier'])
+      ? (rec['pricingTier'] as ModelCatalogPricingTier)
+      : 'unknown';
+  const qualityTier: ModelCatalogQualityTier =
+    typeof rec['qualityTier'] === 'string' && VALID_QUALITY_TIERS.has(rec['qualityTier'])
+      ? (rec['qualityTier'] as ModelCatalogQualityTier)
+      : 'unknown';
+  const family = typeof rec['family'] === 'string' && rec['family'].trim() ? rec['family'].trim() : undefined;
+  const contextWindow = asFiniteNumber(rec['contextWindow']);
+  const maxOutputTokens = asFiniteNumber(rec['maxOutputTokens']);
+  const inputPerMTok = asFiniteNumber(rec['inputPerMTok']);
+  const outputPerMTok = asFiniteNumber(rec['outputPerMTok']);
+  const cacheReadPerMTok = asFiniteNumber(rec['cacheReadPerMTok']);
+  const cacheWritePerMTok = asFiniteNumber(rec['cacheWritePerMTok']);
+  const releaseDate = typeof rec['releaseDate'] === 'string' && rec['releaseDate'].trim() ? rec['releaseDate'].trim() : undefined;
+  const capsRec = asRecord(rec['capabilities']);
+  const capabilities: ModelCatalogCapabilities | undefined = capsRec
+    ? {
+        ...(capsRec['toolCalling'] === true ? { toolCalling: true } : {}),
+        ...(capsRec['reasoning'] === true ? { reasoning: true } : {}),
+        ...(capsRec['multimodal'] === true ? { multimodal: true } : {}),
+      }
+    : undefined;
+  return {
+    id,
+    rawId,
+    provider,
+    displayName,
+    ...(family ? { family } : {}),
+    pricingTier,
+    qualityTier,
+    ...(contextWindow && contextWindow > 0 ? { contextWindow: Math.floor(contextWindow) } : {}),
+    ...(maxOutputTokens && maxOutputTokens > 0 ? { maxOutputTokens: Math.floor(maxOutputTokens) } : {}),
+    ...(inputPerMTok !== undefined ? { inputPerMTok } : {}),
+    ...(outputPerMTok !== undefined ? { outputPerMTok } : {}),
+    ...(cacheReadPerMTok !== undefined ? { cacheReadPerMTok } : {}),
+    ...(cacheWritePerMTok !== undefined ? { cacheWritePerMTok } : {}),
+    ...(capabilities ? { capabilities } : {}),
+    ...(releaseDate ? { releaseDate } : {}),
+  };
 }
 
 function atomicWriteJson(filePath: string, payload: unknown): void {
@@ -236,7 +298,7 @@ function atomicWriteJson(filePath: string, payload: unknown): void {
 
 function normalizeProviderId(raw: string): string {
   const lower = raw.trim().toLowerCase();
-  return MODELS_DEV_PROVIDER_MAP[lower] ?? lower;
+  return MODELS_DEV_PROVIDER_MAP.get(lower) ?? lower;
 }
 
 function qualifyModel(providerId: string, rawId: string): string {
@@ -303,7 +365,7 @@ export function buildSyntheticMultiProviderModels(
   for (const m of directModels) {
     if (m.provider === SYNTHETIC_MULTI_PROVIDER_ID) continue;
     if (m.pricingTier !== 'free' && m.pricingTier !== 'paid' && m.pricingTier !== 'subscription') continue;
-    if (LOCAL_PROVIDERS.has(m.provider.toLowerCase())) continue;
+    if (isLocalProviderId(m.provider)) continue;
     const slug = canonicalModelSlug(m.bareModelName);
     if (!slug || slug === 'auto' || slug === 'default' || slug === 'local-model') continue;
     const key = `${slug}\0${m.pricingTier}`;
@@ -438,7 +500,7 @@ function inferPricingTier(
   outputPerMTok?: number,
 ): ModelCatalogPricingTier {
   if (SUBSCRIPTION_PROVIDERS.has(providerId)) return 'subscription';
-  if (LOCAL_PROVIDERS.has(providerId)) return 'free';
+  if (isLocalProviderId(providerId)) return 'free';
   if (modelId.toLowerCase().endsWith(':free')) return 'free';
   if (inputPerMTok === 0 && outputPerMTok === 0) return 'free';
   if ((inputPerMTok !== undefined && inputPerMTok > 0) || (outputPerMTok !== undefined && outputPerMTok > 0)) return 'paid';
@@ -585,8 +647,11 @@ export interface ModelCatalogServiceOptions {
   readonly cacheDir?: string | undefined;
   readonly modelsDevUrl?: string | undefined;
   readonly listProviders: () => readonly (BuiltinProviderSpec & { readonly configured: boolean })[];
+  readonly listProvidersAsync?: (() => Promise<readonly (BuiltinProviderSpec & { readonly configured: boolean })[]>) | undefined;
   readonly discoverProviderModels: (providerId: string) => Promise<string[]>;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly secretResolver?: ((key: string) => string | undefined) | undefined;
+  readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly fetchImpl?: ModelCatalogFetchLike | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly now?: (() => number) | undefined;
@@ -605,6 +670,12 @@ export class ModelCatalogService {
   private readonly lastReports = new Map<string, ProviderDiscoveryReport>();
   private diskHydrated = false;
   private inFlightFullRefresh: Promise<ModelCatalogRefreshResult> | null = null;
+  private inFlightModelsDev: Promise<'fetched' | 'not-modified' | 'cache' | 'unavailable'> | null = null;
+  private modelsDevRefreshSeq = 0;
+  private modelsDevLastCommittedSeq = 0;
+  private readonly providerRefreshSeq = new Map<string, number>();
+  private readonly providerLastCommittedSeq = new Map<string, number>();
+  private readonly inFlightProviders = new Map<string, Promise<void>>();
 
   constructor(private readonly options: ModelCatalogServiceOptions) {}
 
@@ -630,13 +701,25 @@ export class ModelCatalogService {
       try {
         const parsed = JSON.parse(readFileSync(mdPath, 'utf8')) as unknown;
         const rec = asRecord(parsed);
-        if (rec && rec['version'] === MODELS_DEV_CACHE_VERSION && typeof rec['fetchedAt'] === 'number' && Array.isArray(rec['models'])) {
+        if (
+          rec
+          && rec['version'] === MODELS_DEV_CACHE_VERSION
+          && typeof rec['fetchedAt'] === 'number'
+          && Number.isFinite(rec['fetchedAt'])
+          && Array.isArray(rec['models'])
+        ) {
+          const sanitizedModels: StoredModelsDevEntry[] = [];
+          for (const item of rec['models']) {
+            const valid = sanitizeStoredModelsDevEntry(item);
+            if (valid) sanitizedModels.push(valid);
+          }
+          const rawTtl = rec['ttlMs'];
           this.modelsDevCache = {
             version: MODELS_DEV_CACHE_VERSION,
             fetchedAt: rec['fetchedAt'],
-            ttlMs: typeof rec['ttlMs'] === 'number' ? rec['ttlMs'] : MODELS_DEV_TTL_MS,
+            ttlMs: typeof rawTtl === 'number' && Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : MODELS_DEV_TTL_MS,
             etag: typeof rec['etag'] === 'string' ? rec['etag'] : undefined,
-            models: rec['models'] as StoredModelsDevEntry[],
+            models: sanitizedModels,
           };
         }
       } catch {
@@ -645,26 +728,46 @@ export class ModelCatalogService {
     }
     const providers = this.options.listProviders();
     for (const p of providers) {
-      this.loadProviderCacheFromDisk(p.id);
+      this.loadProviderCacheFromDisk(p.id.toLowerCase());
+    }
+    for (const rt of DEFAULT_LOCAL_OPENAI_RUNTIMES) {
+      this.loadProviderCacheFromDisk(rt.id.toLowerCase());
+    }
+    const env = this.options.env ?? process.env;
+    const envExtra = Object.hasOwn(env, 'GOODVIBES_LOCAL_ENDPOINTS') ? env['GOODVIBES_LOCAL_ENDPOINTS']?.trim() : undefined;
+    if (envExtra) {
+      for (const raw of envExtra.split(',').map((s) => s.trim()).filter(Boolean)) {
+        let label = raw;
+        try { label = `Custom (${new URL(raw).host})`; } catch { /* keep raw */ }
+        this.loadProviderCacheFromDisk(`custom:${label}`.toLowerCase());
+      }
     }
   }
 
   private loadProviderCacheFromDisk(providerId: string): ProviderModelsCacheFile | undefined {
-    const existing = this.providerCaches.get(providerId);
+    const key = providerId.toLowerCase();
+    const existing = this.providerCaches.get(key);
     if (existing) return existing;
-    const path = this.getProviderCachePath(providerId);
+    const path = this.getProviderCachePath(key);
     if (!path || !existsSync(path)) return undefined;
     try {
       const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
       const rec = asRecord(parsed);
-      if (rec && rec['version'] === 1 && typeof rec['fetchedAt'] === 'number' && Array.isArray(rec['models'])) {
+      if (
+        rec
+        && rec['version'] === 1
+        && typeof rec['fetchedAt'] === 'number'
+        && Number.isFinite(rec['fetchedAt'])
+        && Array.isArray(rec['models'])
+      ) {
+        const rawTtl = rec['ttlMs'];
         const entry: ProviderModelsCacheFile = {
           version: 1,
           fetchedAt: rec['fetchedAt'],
-          ttlMs: typeof rec['ttlMs'] === 'number' ? rec['ttlMs'] : PROVIDER_MODELS_TTL_MS,
+          ttlMs: typeof rawTtl === 'number' && Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : PROVIDER_MODELS_TTL_MS,
           models: rec['models'].filter((m): m is string => typeof m === 'string' && m.trim().length > 0),
         };
-        this.providerCaches.set(providerId, entry);
+        this.providerCaches.set(key, entry);
         return entry;
       }
     } catch {
@@ -687,11 +790,19 @@ export class ModelCatalogService {
   /** Build the unified merged catalog synchronously from memory/disk caches + built-in defaults (instant, zero network). */
   getSnapshot(opts: { readonly providerId?: string | undefined; readonly includeUnconfigured?: boolean | undefined } = {}): ModelCatalogSnapshot {
     this.hydrateFromDisk();
-    const providers = this.options.listProviders();
+    return this.buildSnapshot(this.options.listProviders(), opts);
+  }
+
+  private buildSnapshot(
+    providers: readonly (BuiltinProviderSpec & { readonly configured: boolean })[],
+    opts: { readonly providerId?: string | undefined; readonly includeUnconfigured?: boolean | undefined } = {},
+  ): ModelCatalogSnapshot {
     const providerById = new Map<string, BuiltinProviderSpec & { readonly configured: boolean }>();
     for (const p of providers) providerById.set(p.id.toLowerCase(), p);
 
     const filterProvider = opts.providerId?.trim().toLowerCase();
+    const filterIsMulti = filterProvider === SYNTHETIC_MULTI_PROVIDER_ID;
+    const directFilter = filterIsMulti ? undefined : filterProvider;
     const includeUnconfigured = opts.includeUnconfigured !== false;
 
     // Index models.dev metadata by lowercase qualified ID and by provider+rawId
@@ -725,7 +836,7 @@ export class ModelCatalogService {
           provider: providerId,
           pricingTier: SUBSCRIPTION_PROVIDERS.has(providerId)
             ? 'subscription'
-            : LOCAL_PROVIDERS.has(providerId)
+            : isLocalProviderId(providerId)
               ? 'free'
               : md.pricingTier,
           source,
@@ -734,14 +845,20 @@ export class ModelCatalogService {
         };
       }
       const pricing = resolveModelPricing(qualifiedId);
-      const rates = pricing.status === 'priced' ? pricing.rates : undefined;
+      const rawRates = pricing.status === 'priced' ? pricing.rates : undefined;
       const pricingTier: ModelCatalogPricingTier =
-        pricing.status === 'subscription'
+        pricing.status === 'subscription' || SUBSCRIPTION_PROVIDERS.has(providerId)
           ? 'subscription'
-          : rates
-            ? inferPricingTier(providerId, rawId, rates.inputPerMTok, rates.outputPerMTok)
+          : rawRates
+            ? inferPricingTier(providerId, rawId, rawRates.inputPerMTok, rawRates.outputPerMTok)
             : inferPricingTier(providerId, rawId);
-      const contextWindow = rates?.contextWindow
+      // Never attach paid cross-provider rates to subscription or free-tier catalog entries.
+      const attachRates =
+        rawRates && pricingTier !== 'subscription'
+        && (pricingTier !== 'free' || (rawRates.inputPerMTok === 0 && rawRates.outputPerMTok === 0))
+          ? rawRates
+          : undefined;
+      const contextWindow = rawRates?.contextWindow
         ?? (rawId.toLowerCase().includes('gemini') ? 1_048_576
           : rawId.toLowerCase().includes('claude') ? 200_000
             : rawId.toLowerCase().includes('gpt-5') ? 400_000
@@ -755,12 +872,12 @@ export class ModelCatalogService {
         displayName: bareModelName || rawId,
         family: bareModelName.split(/[-/:]/)[0] ?? providerId,
         pricingTier,
-        qualityTier: inferQualityTier(rawId, rates?.inputPerMTok),
+        qualityTier: inferQualityTier(rawId, attachRates?.inputPerMTok),
         contextWindow,
-        ...(rates?.maxOutputTokens ? { maxOutputTokens: rates.maxOutputTokens } : {}),
-        ...(rates ? { inputPerMTok: rates.inputPerMTok, outputPerMTok: rates.outputPerMTok } : {}),
-        ...(rates?.cacheReadPerMTok !== undefined ? { cacheReadPerMTok: rates.cacheReadPerMTok } : {}),
-        ...(rates?.cacheWritePerMTok !== undefined ? { cacheWritePerMTok: rates.cacheWritePerMTok } : {}),
+        ...(rawRates?.maxOutputTokens ? { maxOutputTokens: rawRates.maxOutputTokens } : {}),
+        ...(attachRates ? { inputPerMTok: attachRates.inputPerMTok, outputPerMTok: attachRates.outputPerMTok } : {}),
+        ...(attachRates?.cacheReadPerMTok !== undefined ? { cacheReadPerMTok: attachRates.cacheReadPerMTok } : {}),
+        ...(attachRates?.cacheWritePerMTok !== undefined ? { cacheWritePerMTok: attachRates.cacheWritePerMTok } : {}),
         source,
         available,
         ...(listedAt !== undefined ? { listedAt } : {}),
@@ -768,10 +885,12 @@ export class ModelCatalogService {
     };
 
     // 1. Live / cached provider-discovered models first (authoritative for configured/local providers)
+    const visitedProviders = new Set<string>();
     for (const p of providers) {
       const pid = p.id.toLowerCase();
-      if (filterProvider && pid !== filterProvider) continue;
-      if (!includeUnconfigured && !p.configured) continue;
+      visitedProviders.add(pid);
+      if (directFilter && pid !== directFilter) continue;
+      if (!includeUnconfigured && !p.configured && !p.localOnly) continue;
       const cached = this.loadProviderCacheFromDisk(pid);
       if (cached && cached.models.length > 0) {
         liveProvidersCount += 1;
@@ -787,10 +906,30 @@ export class ModelCatalogService {
       }
     }
 
+    // 1b. Include discovered local / GOODVIBES_LOCAL_ENDPOINTS (`custom:*`) runtimes absent from `listProviders()`
+    for (const [cachedPid, cached] of this.providerCaches.entries()) {
+      const pid = cachedPid.toLowerCase();
+      if (visitedProviders.has(pid)) continue;
+      if (!isLocalProviderId(pid)) continue;
+      if (directFilter && pid !== directFilter) continue;
+      if (cached.models.length === 0) continue;
+      visitedProviders.add(pid);
+      liveProvidersCount += 1;
+      const report = this.lastReports.get(pid);
+      const src: ModelCatalogSource = report?.source === 'live' ? 'live' : 'cache';
+      for (const rawModelId of cached.models) {
+        const qualified = qualifyModel(pid, rawModelId);
+        if (!qualified) continue;
+        const k = qualified.toLowerCase();
+        if (merged.has(k)) continue;
+        merged.set(k, enrichFromCatalog(pid, qualified, true, src, cached.fetchedAt));
+      }
+    }
+
     // 2. models.dev shared catalog entries (gives thousands of models with real context windows, pricing, capabilities)
     for (const entry of this.modelsDevCache?.models ?? []) {
       const pid = entry.provider.toLowerCase();
-      if (filterProvider && pid !== filterProvider) continue;
+      if (directFilter && pid !== directFilter) continue;
       const spec = providerById.get(pid);
       const available = Boolean(spec?.configured);
       if (!includeUnconfigured && !available) continue;
@@ -809,7 +948,7 @@ export class ModelCatalogService {
     // 3. Built-in defaults for any provider that still has no models
     for (const p of providers) {
       const pid = p.id.toLowerCase();
-      if (filterProvider && pid !== filterProvider) continue;
+      if (directFilter && pid !== directFilter) continue;
       if (!includeUnconfigured && !p.configured) continue;
       for (const m of p.defaultModels) {
         const qualified = qualifyModel(pid, m);
@@ -822,11 +961,11 @@ export class ModelCatalogService {
 
     const directModels = [...merged.values()];
     const syntheticModels =
-      !filterProvider || filterProvider === SYNTHETIC_MULTI_PROVIDER_ID
+      !filterProvider || filterIsMulti
         ? buildSyntheticMultiProviderModels(directModels).filter((m) => includeUnconfigured || m.available)
         : [];
 
-    const models = [...syntheticModels, ...directModels].sort((a, b) => {
+    const models = (filterIsMulti ? [...syntheticModels] : [...syntheticModels, ...directModels]).sort((a, b) => {
       if (a.available !== b.available) return a.available ? -1 : 1;
       if (a.provider === SYNTHETIC_MULTI_PROVIDER_ID && b.provider !== SYNTHETIC_MULTI_PROVIDER_ID) return -1;
       if (b.provider === SYNTHETIC_MULTI_PROVIDER_ID && a.provider !== SYNTHETIC_MULTI_PROVIDER_ID) return 1;
@@ -862,18 +1001,35 @@ export class ModelCatalogService {
     return configured.length > 0 ? configured : found.synthetic.backends.map((b) => b.id);
   }
 
-  /** Fetch/refresh `models.dev/api.json` with SSRF protection, bounded JSON read, ETag 304, and atomic disk persistence. */
+  /** Fetch/refresh `models.dev/api.json` with strict public HTTPS SSRF protection, IP-pinned egress, bounded JSON read, ETag 304, single-flight coalescing, and monotonic stale-overwrite prevention. */
   async refreshModelsDev(force = false): Promise<'fetched' | 'not-modified' | 'cache' | 'unavailable'> {
     this.hydrateFromDisk();
     if (!force && !this.isModelsDevStale()) {
       return 'cache';
     }
+    if (!force && this.inFlightModelsDev) {
+      return this.inFlightModelsDev;
+    }
+    const mySeq = ++this.modelsDevRefreshSeq;
+    const run = this.executeRefreshModelsDev(force, mySeq);
+    this.inFlightModelsDev = run;
+    try {
+      return await run;
+    } finally {
+      if (this.inFlightModelsDev === run) {
+        this.inFlightModelsDev = null;
+      }
+    }
+  }
+
+  private async executeRefreshModelsDev(
+    force: boolean,
+    mySeq: number,
+  ): Promise<'fetched' | 'not-modified' | 'cache' | 'unavailable'> {
     const fetchImpl = this.options.fetchImpl ?? fetch;
     const targetUrl = this.options.modelsDevUrl ?? DEFAULT_MODELS_DEV_URL;
     try {
-      const safeUrl = await assertSafeServiceBaseUrlResolved(targetUrl, 'models.dev catalog URL', {
-        ...(this.options.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
-      });
+      const dest = await resolveSafePublicDestination(targetUrl, this.options.dnsLookupFn, { requireHttps: true });
       const headers: Record<string, string> = {
         accept: 'application/json',
         'user-agent': 'GoodVibes/4.0.0',
@@ -881,13 +1037,28 @@ export class ModelCatalogService {
       if (!force && this.modelsDevCache?.etag) {
         headers['if-none-match'] = this.modelsDevCache.etag;
       }
-      const resp = await fetchImpl(safeUrl, {
-        redirect: 'error',
-        headers,
-        signal: AbortSignal.timeout(MODELS_DEV_TIMEOUT_MS),
-      });
+      const timeoutSignal = AbortSignal.timeout(MODELS_DEV_TIMEOUT_MS);
+      const resp = fetchImpl === fetch && dest.addresses.length > 0
+        ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
+            method: 'GET',
+            headers,
+            signal: timeoutSignal,
+          })
+        : await fetchImpl(dest.url.toString(), {
+            redirect: 'error',
+            headers,
+            signal: timeoutSignal,
+          });
+      if (resp.status >= 300 && resp.status < 400 && resp.status !== 304) {
+        await resp.body?.cancel().catch(() => {});
+        return this.modelsDevCache ? 'cache' : 'unavailable';
+      }
       if (resp.status === 304 && this.modelsDevCache) {
         await resp.body?.cancel().catch(() => {});
+        if (mySeq < this.modelsDevLastCommittedSeq) {
+          return 'cache';
+        }
+        this.modelsDevLastCommittedSeq = mySeq;
         const renewed: ModelsDevCacheFile = {
           ...this.modelsDevCache,
           fetchedAt: this.now(),
@@ -909,6 +1080,11 @@ export class ModelCatalogService {
       if (parsed.length === 0) {
         return this.modelsDevCache ? 'cache' : 'unavailable';
       }
+      if (mySeq < this.modelsDevLastCommittedSeq) {
+        // A newer refresh already committed fresher data; discard stale response.
+        return 'cache';
+      }
+      this.modelsDevLastCommittedSeq = mySeq;
       const etag = resp.headers.get('etag')?.trim() || undefined;
       const nextCache: ModelsDevCacheFile = {
         version: MODELS_DEV_CACHE_VERSION,
@@ -957,7 +1133,9 @@ export class ModelCatalogService {
     this.hydrateFromDisk();
     const force = Boolean(opts.force);
     const includeModelsDev = opts.includeModelsDev !== false;
-    const providers = this.options.listProviders();
+    const providers = this.options.listProvidersAsync
+      ? await this.options.listProvidersAsync()
+      : this.options.listProviders();
     const targetFilter = opts.providerId?.trim().toLowerCase();
 
     const targets = targetFilter
@@ -967,6 +1145,12 @@ export class ModelCatalogService {
     let totalAdded = 0;
     let totalRemoved = 0;
     let refreshedProviders = 0;
+
+    const nextProviderSeq = (pid: string): number => {
+      const next = (this.providerRefreshSeq.get(pid) ?? 0) + 1;
+      this.providerRefreshSeq.set(pid, next);
+      return next;
+    };
 
     const refreshOneProvider = async (spec: BuiltinProviderSpec & { readonly configured: boolean }): Promise<void> => {
       const pid = spec.id.toLowerCase();
@@ -982,82 +1166,39 @@ export class ModelCatalogService {
         });
         return;
       }
-      try {
-        const discovered = await this.options.discoverProviderModels(pid);
-        const unique = [...new Set(discovered.map((m) => qualifyModel(pid, m)).filter(Boolean))];
-        const defaultsSet = new Set(spec.defaultModels.map((m) => qualifyModel(pid, m).toLowerCase()));
-        const isOnlyFallbackDefaults =
-          unique.length === spec.defaultModels.length
-          && unique.every((m) => defaultsSet.has(m.toLowerCase()));
-        // If discovery fell back to built-in defaults while we have a richer cache, keep the cache on non-force
-        if (isOnlyFallbackDefaults && prev && prev.models.length > unique.length && !force) {
-          this.lastReports.set(pid, {
-            providerId: pid,
-            count: prev.models.length,
-            source: 'cache',
-            added: 0,
-            removed: 0,
-            listedAt: prev.fetchedAt,
-          });
+      if (!force) {
+        const existingInFlight = this.inFlightProviders.get(pid);
+        if (existingInFlight) {
+          await existingInFlight;
           return;
         }
-        const prevSet = new Set((prev?.models ?? []).map((m) => m.toLowerCase()));
-        const nextSet = new Set(unique.map((m) => m.toLowerCase()));
-        let added = 0;
-        let removed = 0;
-        for (const m of nextSet) if (!prevSet.has(m)) added += 1;
-        for (const m of prevSet) if (!nextSet.has(m)) removed += 1;
-        totalAdded += added;
-        totalRemoved += removed;
-        const nowTs = this.now();
-        const entry: ProviderModelsCacheFile = {
-          version: 1,
-          fetchedAt: nowTs,
-          ttlMs: PROVIDER_MODELS_TTL_MS,
-          models: unique,
-        };
-        this.providerCaches.set(pid, entry);
-        const path = this.getProviderCachePath(pid);
-        if (path) {
-          try { atomicWriteJson(path, entry); } catch { /* non-fatal */ }
-        }
-        refreshedProviders += 1;
-        this.lastReports.set(pid, {
-          providerId: pid,
-          count: unique.length,
-          source: isOnlyFallbackDefaults ? 'builtin' : 'live',
-          added,
-          removed,
-          listedAt: nowTs,
-        });
-      } catch (err) {
-        this.lastReports.set(pid, {
-          providerId: pid,
-          count: prev?.models.length ?? spec.defaultModels.length,
-          source: prev ? 'cache' : 'builtin',
-          added: 0,
-          removed: 0,
-          ...(prev ? { listedAt: prev.fetchedAt } : {}),
-          error: err instanceof Error ? err.message : String(err),
-        });
       }
-    };
-
-    const refreshLocalRuntimes = async (): Promise<void> => {
-      if (targetFilter && !LOCAL_PROVIDERS.has(targetFilter)) return;
-      try {
-        const locals = await discoverLocalOpenAiRuntimes({
-          env: this.options.env,
-          timeoutMs: 1_200,
-          ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
-        });
-        for (const rt of locals) {
-          if (!rt.reachable || rt.models.length === 0) continue;
-          const pid = rt.id.toLowerCase();
-          if (targetFilter && pid !== targetFilter) continue;
-          const prev = this.loadProviderCacheFromDisk(pid);
-          const unique = [...new Set(rt.models.map((m) => qualifyModel(pid, m)).filter(Boolean))];
-          const prevSet = new Set((prev?.models ?? []).map((m) => m.toLowerCase()));
+      const mySeq = nextProviderSeq(pid);
+      const runProvider = (async (): Promise<void> => {
+        try {
+          const discovered = await this.options.discoverProviderModels(pid);
+          if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) {
+            return;
+          }
+          const latestPrev = this.loadProviderCacheFromDisk(pid) ?? prev;
+          const unique = [...new Set(discovered.map((m) => qualifyModel(pid, m)).filter(Boolean))];
+          const defaultsSet = new Set(spec.defaultModels.map((m) => qualifyModel(pid, m).toLowerCase()));
+          const isOnlyFallbackDefaults =
+            unique.length === spec.defaultModels.length
+            && unique.every((m) => defaultsSet.has(m.toLowerCase()));
+          // If discovery fell back to built-in defaults while we have a richer cache, keep the cache on non-force
+          if (isOnlyFallbackDefaults && latestPrev && latestPrev.models.length > unique.length && !force) {
+            this.lastReports.set(pid, {
+              providerId: pid,
+              count: latestPrev.models.length,
+              source: 'cache',
+              added: 0,
+              removed: 0,
+              listedAt: latestPrev.fetchedAt,
+            });
+            return;
+          }
+          const prevSet = new Set((latestPrev?.models ?? []).map((m) => m.toLowerCase()));
           const nextSet = new Set(unique.map((m) => m.toLowerCase()));
           let added = 0;
           let removed = 0;
@@ -1065,6 +1206,7 @@ export class ModelCatalogService {
           for (const m of prevSet) if (!nextSet.has(m)) removed += 1;
           totalAdded += added;
           totalRemoved += removed;
+          this.providerLastCommittedSeq.set(pid, mySeq);
           const nowTs = this.now();
           const entry: ProviderModelsCacheFile = {
             version: 1,
@@ -1081,24 +1223,180 @@ export class ModelCatalogService {
           this.lastReports.set(pid, {
             providerId: pid,
             count: unique.length,
-            source: 'live',
+            source: isOnlyFallbackDefaults ? 'builtin' : 'live',
             added,
             removed,
             listedAt: nowTs,
           });
+        } catch (err) {
+          if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) {
+            return;
+          }
+          const latestPrev = this.loadProviderCacheFromDisk(pid) ?? prev;
+          this.lastReports.set(pid, {
+            providerId: pid,
+            count: latestPrev?.models.length ?? spec.defaultModels.length,
+            source: latestPrev ? 'cache' : 'builtin',
+            added: 0,
+            removed: 0,
+            ...(latestPrev ? { listedAt: latestPrev.fetchedAt } : {}),
+            error: err instanceof Error ? err.message : String(err),
+          });
         }
-      } catch {
-        // Local probe failures are non-fatal
+      })();
+      this.inFlightProviders.set(pid, runProvider);
+      try {
+        await runProvider;
+      } finally {
+        if (this.inFlightProviders.get(pid) === runProvider) {
+          this.inFlightProviders.delete(pid);
+        }
       }
     };
 
-    const [modelsDevStatus] = await Promise.all([
+    const refreshLocalRuntimes = async (): Promise<Set<string>> => {
+      const updatedLocalIds = new Set<string>();
+      if (targetFilter && !isLocalProviderId(targetFilter)) return updatedLocalIds;
+      const env = this.options.env ?? process.env;
+      const seenUrls = new Set<string>();
+      const localEntries: Array<{
+        readonly pid: string;
+        readonly baseUrl: string;
+        readonly apiKeyEnv?: string | undefined;
+      }> = [];
+      const addLocal = (pid: string, baseUrl: string, apiKeyEnv?: string): void => {
+        const cleanUrl = baseUrl.trim();
+        const norm = cleanUrl.replace(/\/+$/, '').toLowerCase();
+        if (!norm || seenUrls.has(norm)) return;
+        seenUrls.add(norm);
+        localEntries.push({ pid: pid.toLowerCase(), baseUrl: cleanUrl, apiKeyEnv });
+      };
+
+      for (const rt of DEFAULT_LOCAL_OPENAI_RUNTIMES) {
+        const pid = rt.id.toLowerCase();
+        if (targetFilter && pid !== targetFilter) continue;
+        const baseUrl = (rt.baseUrlEnv && Object.hasOwn(env, rt.baseUrlEnv) ? env[rt.baseUrlEnv]?.trim() : undefined) || rt.defaultBaseUrl;
+        addLocal(pid, baseUrl, rt.apiKeyEnv);
+      }
+      const envExtra = Object.hasOwn(env, 'GOODVIBES_LOCAL_ENDPOINTS') ? env['GOODVIBES_LOCAL_ENDPOINTS']?.trim() : undefined;
+      if (envExtra) {
+        for (const raw of envExtra.split(',').map((s) => s.trim()).filter(Boolean)) {
+          let label = raw;
+          try { label = `Custom (${new URL(raw).host})`; } catch { /* keep raw */ }
+          const pid = `custom:${label}`.toLowerCase();
+          if (targetFilter && pid !== targetFilter) continue;
+          addLocal(pid, raw);
+        }
+      }
+
+      await Promise.all(
+        localEntries.map(async (rt) => {
+          const pid = rt.pid;
+          const prev = this.loadProviderCacheFromDisk(pid);
+          if (!force && prev && !this.isProviderCacheStale(pid)) {
+            updatedLocalIds.add(pid);
+            this.lastReports.set(pid, {
+              providerId: pid,
+              count: prev.models.length,
+              source: 'cache',
+              added: 0,
+              removed: 0,
+              listedAt: prev.fetchedAt,
+            });
+            return;
+          }
+          if (!force) {
+            const existingInFlight = this.inFlightProviders.get(pid);
+            if (existingInFlight) {
+              await existingInFlight;
+              updatedLocalIds.add(pid);
+              return;
+            }
+          }
+          const mySeq = nextProviderSeq(pid);
+          const runLocal = (async (): Promise<void> => {
+            try {
+              // Resolve secret references (`op://`, `secret://`, `goodvibes://`, `env:`, `file:`, etc.)
+              // via async/sync resolvers and fail closed to `undefined` so literal refs are never sent over HTTP.
+              const apiKey = rt.apiKeyEnv
+                ? await lookupCredentialAsync(rt.apiKeyEnv, env, this.options.secretResolverAsync, this.options.secretResolver)
+                : undefined;
+              const models = await discoverOpenAiModels(rt.baseUrl, {
+                ...(apiKey ? { apiKey } : {}),
+                timeoutMs: 1_200,
+                ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
+                ...(this.options.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
+              });
+              if (models.length === 0) return;
+              if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) {
+                return;
+              }
+              const latestPrev = this.loadProviderCacheFromDisk(pid) ?? prev;
+              const unique = [...new Set(models.map((m) => qualifyModel(pid, m)).filter(Boolean))];
+              const prevSet = new Set((latestPrev?.models ?? []).map((m) => m.toLowerCase()));
+              const nextSet = new Set(unique.map((m) => m.toLowerCase()));
+              let added = 0;
+              let removed = 0;
+              for (const m of nextSet) if (!prevSet.has(m)) added += 1;
+              for (const m of prevSet) if (!nextSet.has(m)) removed += 1;
+              totalAdded += added;
+              totalRemoved += removed;
+              this.providerLastCommittedSeq.set(pid, mySeq);
+              const nowTs = this.now();
+              const entry: ProviderModelsCacheFile = {
+                version: 1,
+                fetchedAt: nowTs,
+                ttlMs: PROVIDER_MODELS_TTL_MS,
+                models: unique,
+              };
+              this.providerCaches.set(pid, entry);
+              const path = this.getProviderCachePath(pid);
+              if (path) {
+                try { atomicWriteJson(path, entry); } catch { /* non-fatal */ }
+              }
+              refreshedProviders += 1;
+              updatedLocalIds.add(pid);
+              this.lastReports.set(pid, {
+                providerId: pid,
+                count: unique.length,
+                source: 'live',
+                added,
+                removed,
+                listedAt: nowTs,
+              });
+            } catch {
+              // Local probe failures are non-fatal
+            }
+          })();
+          this.inFlightProviders.set(pid, runLocal);
+          try {
+            await runLocal;
+          } finally {
+            if (this.inFlightProviders.get(pid) === runLocal) {
+              this.inFlightProviders.delete(pid);
+            }
+          }
+        }),
+      );
+      return updatedLocalIds;
+    };
+
+    // Partition remote vs local targets so configured local runtimes (`OLLAMA_BASE_URL`, etc.)
+    // NEVER race between `refreshOneProvider` and `refreshLocalRuntimes` in parallel.
+    const remoteTargets = targets.filter((spec) => !LOCAL_PROVIDERS.has(spec.id.toLowerCase()));
+    const localTargets = targets.filter((spec) => LOCAL_PROVIDERS.has(spec.id.toLowerCase()));
+
+    const [modelsDevStatus, , updatedLocalIds] = await Promise.all([
       includeModelsDev ? this.refreshModelsDev(force) : Promise.resolve<'cache'>('cache'),
-      Promise.all(targets.map((spec) => refreshOneProvider(spec))),
+      Promise.all(remoteTargets.map((spec) => refreshOneProvider(spec))),
       refreshLocalRuntimes(),
     ]);
+    const remainingLocalTargets = localTargets.filter((spec) => !updatedLocalIds.has(spec.id.toLowerCase()));
+    if (remainingLocalTargets.length > 0) {
+      await Promise.all(remainingLocalTargets.map((spec) => refreshOneProvider(spec)));
+    }
 
-    const snap = this.getSnapshot({ ...(targetFilter ? { providerId: targetFilter } : {}) });
+    const snap = this.buildSnapshot(providers, { ...(targetFilter ? { providerId: targetFilter } : {}) });
     return {
       ...snap,
       refreshedProviders,

@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Package, Send } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 
 interface KnowledgePacketItem {
   readonly id: string;
@@ -39,23 +40,48 @@ export function KnowledgePacketPanel(props: {
     readonly budgetUsed: number;
   } | null>(null);
   const [loading, setLoading] = useState(false);
+  const mountedRef = useRef(true);
+  const activeClientRef = useRef<GoodVibesClient | null>(client);
+  activeClientRef.current = client;
+  const reqGenRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqGenRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    reqGenRef.current += 1;
+    setBuiltPacket(null);
+    setLoading(false);
+  }, [client]);
 
   const buildPacket = async (): Promise<void> => {
-    if (!client) return;
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqGen = ++reqGenRef.current;
     const cleanTask = task.trim() || 'overview';
     const budgetTokens = clampPacketBudgetTokens(budgetInput);
     setBudgetInput(String(budgetTokens));
     setLoading(true);
     try {
-      const res = await client.call<KnowledgePacketResponse>('knowledge.packet', {
+      const res = await reqClient.call<KnowledgePacketResponse>('knowledge.packet', {
         task: cleanTask,
         budgetTokens,
       });
+      if (!mountedRef.current || reqGenRef.current !== reqGen || activeClientRef.current !== reqClient) return;
       setBuiltPacket({ response: res, budgetUsed: budgetTokens });
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (mountedRef.current && reqGenRef.current === reqGen && activeClientRef.current === reqClient && !isStepUpCancelledError(err)) {
+        onNotify(errMsg(err), 'error');
+      }
     } finally {
-      setLoading(false);
+      if (mountedRef.current && reqGenRef.current === reqGen && activeClientRef.current === reqClient) {
+        setLoading(false);
+      }
     }
   };
 

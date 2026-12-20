@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { KillRing, wordBoundaryBack, wordBoundaryForward } from './keybindings.ts';
-import { charDisplayWidth, expandTabs, getDisplayWidth } from './width.ts';
+import { expandTabs, getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
 
 /**
  * Sticky command-key burst guard lifted from v3 (`paste-flood-guard.ts`).
@@ -67,90 +67,129 @@ export interface WrappedComposerView {
   readonly cursorCol: number;
 }
 
-/** Word-wrap a single logical line into display rows <= `maxWidth` display columns, respecting UTF-8 code points, tabs, and wide glyphs. */
+/** Word-wrap a single logical line into display rows <= `maxWidth` display columns, respecting full grapheme clusters, tabs, and wide glyphs. */
 export function wordWrapLine(
   line: string,
   maxWidth: number,
 ): Array<{ readonly text: string; readonly start: number; readonly end: number }> {
   const limit = Math.max(4, maxWidth);
   if (getDisplayWidth(line) <= limit) return [{ text: expandTabs(line), start: 0, end: line.length }];
+  const clusters: Array<{ readonly g: string; readonly start: number; readonly end: number; readonly cw: number }> = [];
+  let pos = 0;
+  for (const g of segmentGraphemes(line)) {
+    const end = pos + g.length;
+    const cw = g === '\t' ? TAB_WIDTH : Math.max(0, graphemeDisplayWidth(g));
+    clusters.push({ g, start: pos, end, cw });
+    pos = end;
+  }
   const rows: Array<{ readonly text: string; readonly start: number; readonly end: number }> = [];
-  let rowStart = 0;
+  let rowStartCluster = 0;
   let rowWidth = 0;
-  let lastSpaceEnd = -1;
+  let lastSpaceNextCluster = -1;
   let lastSpaceWidth = 0;
-  let i = 0;
+  let ci = 0;
 
-  while (i < line.length) {
-    const cp = line.codePointAt(i)!;
-    const ch = String.fromCodePoint(cp);
-    const cw = Math.max(0, charDisplayWidth(cp));
-
-    if (rowWidth + cw > limit && i > rowStart) {
-      if (lastSpaceEnd > rowStart && lastSpaceWidth > Math.floor(limit * 0.35)) {
-        rows.push({ text: expandTabs(line.slice(rowStart, lastSpaceEnd)), start: rowStart, end: lastSpaceEnd });
-        rowStart = lastSpaceEnd;
-        i = rowStart;
+  while (ci < clusters.length) {
+    const entry = clusters[ci]!;
+    if (entry.cw > 0 && rowWidth + entry.cw > limit && ci > rowStartCluster) {
+      const startOff = clusters[rowStartCluster]!.start;
+      if (lastSpaceNextCluster > rowStartCluster && lastSpaceWidth > Math.floor(limit * 0.35)) {
+        const endOff = clusters[lastSpaceNextCluster - 1]!.end;
+        rows.push({ text: expandTabs(line.slice(startOff, endOff)), start: startOff, end: endOff });
+        rowStartCluster = lastSpaceNextCluster;
+        ci = rowStartCluster;
       } else {
-        rows.push({ text: expandTabs(line.slice(rowStart, i)), start: rowStart, end: i });
-        rowStart = i;
+        const endOff = entry.start;
+        rows.push({ text: expandTabs(line.slice(startOff, endOff)), start: startOff, end: endOff });
+        rowStartCluster = ci;
       }
       rowWidth = 0;
-      lastSpaceEnd = -1;
+      lastSpaceNextCluster = -1;
       lastSpaceWidth = 0;
       continue;
     }
 
-    rowWidth += cw;
-    i += ch.length;
-    if (ch === ' ' || ch === '\t') {
-      lastSpaceEnd = i;
+    rowWidth += entry.cw;
+    ci += 1;
+    if (entry.g === ' ' || entry.g === '\t') {
+      lastSpaceNextCluster = ci;
       lastSpaceWidth = rowWidth;
     }
   }
-  if (rowStart < line.length || rows.length === 0) {
-    rows.push({ text: expandTabs(line.slice(rowStart)), start: rowStart, end: line.length });
+  if (rowStartCluster < clusters.length || rows.length === 0) {
+    const startOff = rowStartCluster < clusters.length ? clusters[rowStartCluster]!.start : line.length;
+    rows.push({ text: expandTabs(line.slice(startOff)), start: startOff, end: line.length });
   }
   return rows;
 }
 
-/** Step backward by one full Unicode code point in a UTF-16 string. */
-function prevCodePointIndex(text: string, pos: number): number {
+/** Step backward by one full Unicode grapheme cluster in a UTF-16 string. */
+function prevGraphemeIndex(text: string, pos: number): number {
   if (pos <= 0) return 0;
-  const lo = text.charCodeAt(pos - 1);
-  if (pos >= 2 && lo >= 0xdc00 && lo <= 0xdfff) {
-    const hi = text.charCodeAt(pos - 2);
-    if (hi >= 0xd800 && hi <= 0xdbff) return pos - 2;
+  if (text[pos - 1] === '\n') return pos - 1;
+  const lineStart = text.lastIndexOf('\n', pos - 1) + 1;
+  let prev = lineStart;
+  let offset = lineStart;
+  for (const g of segmentGraphemes(text.slice(lineStart, pos))) {
+    prev = offset;
+    offset += g.length;
   }
-  return pos - 1;
+  return prev;
 }
 
-/** Step forward by one full Unicode code point in a UTF-16 string. */
-function nextCodePointIndex(text: string, pos: number): number {
+/** Step forward by one full Unicode grapheme cluster in a UTF-16 string. */
+function nextGraphemeIndex(text: string, pos: number): number {
   if (pos >= text.length) return text.length;
-  const hi = text.charCodeAt(pos);
-  if (pos + 1 < text.length && hi >= 0xd800 && hi <= 0xdbff) {
-    const lo = text.charCodeAt(pos + 1);
-    if (lo >= 0xdc00 && lo <= 0xdfff) return pos + 2;
+  if (text[pos] === '\n') return pos + 1;
+  const lineStart = pos > 0 ? text.lastIndexOf('\n', pos - 1) + 1 : 0;
+  const nl = text.indexOf('\n', pos);
+  const lineEnd = nl === -1 ? text.length : nl;
+  let offset = lineStart;
+  for (const g of segmentGraphemes(text.slice(lineStart, lineEnd))) {
+    const next = offset + g.length;
+    if (next > pos) return next;
+    offset = next;
   }
-  return pos + 1;
+  return lineEnd;
 }
 
-/** Snap a UTF-16 index back by 1 if it lands in the middle of a surrogate pair. */
-function snapToCodePointBoundary(text: string, pos: number): number {
+/** Snap a UTF-16 index back to the enclosing grapheme cluster boundary. */
+function snapToGraphemeBoundary(text: string, pos: number): number {
   const clamped = Math.max(0, Math.min(text.length, pos));
-  if (clamped > 0 && clamped < text.length) {
-    const lo = text.charCodeAt(clamped);
-    const hi = text.charCodeAt(clamped - 1);
-    if (lo >= 0xdc00 && lo <= 0xdfff && hi >= 0xd800 && hi <= 0xdbff) {
-      return clamped - 1;
-    }
+  if (clamped === 0 || clamped === text.length) return clamped;
+  if (text[clamped] === '\n' || text[clamped - 1] === '\n') return clamped;
+  const lineStart = text.lastIndexOf('\n', clamped - 1) + 1;
+  const nl = text.indexOf('\n', clamped);
+  const lineEnd = nl === -1 ? text.length : nl;
+  let offset = lineStart;
+  for (const g of segmentGraphemes(text.slice(lineStart, lineEnd))) {
+    const next = offset + g.length;
+    if (clamped <= offset) return offset;
+    if (clamped < next) return offset;
+    offset = next;
   }
-  return clamped;
+  return lineEnd;
+}
+
+/** Find the grapheme-aligned UTF-16 offset on `line` whose display column is closest to `targetCol` without exceeding it. */
+function offsetForDisplayCol(line: string, targetCol: number): number {
+  if (targetCol <= 0 || line.length === 0) return 0;
+  let col = 0;
+  let offset = 0;
+  for (const g of segmentGraphemes(line)) {
+    const w = g === '\t' ? TAB_WIDTH : Math.max(0, graphemeDisplayWidth(g));
+    if (col + w > targetCol) break;
+    col += w;
+    offset += g.length;
+  }
+  return offset;
 }
 
 const UNDO_COALESCE_MS = 500;
 const MAX_UNDO_DEPTH = 100;
+const MAX_PASTE_BLOCKS = 32;
+const MAX_PASTE_TOTAL_CHARS = 4 * 1024 * 1024;
+const MAX_EXPANDED_TEXT_CHARS = 4 * 1024 * 1024;
 
 /**
  * Stateful multiline composer buffer with cursor navigation, word-wrap cursor mapping,
@@ -181,13 +220,40 @@ export class ComposerBuffer {
     return this.text;
   }
 
-  /** Expand any collapsed `[Pasted N lines #id]` placeholders back to their full text. */
+  /** Expand any collapsed `[Pasted N lines #id]` placeholders back to their full text in a single bounded pass. */
   getExpandedText(): string {
-    let out = this.text;
+    if (this.pasteBlocks.size === 0) return this.text;
+    const byToken = new Map<string, string>();
+    const escapedTokens: string[] = [];
     for (const block of this.pasteBlocks.values()) {
-      out = out.split(block.token).join(block.content);
+      byToken.set(block.token, block.content);
+      escapedTokens.push(block.token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
     }
-    return out;
+    if (escapedTokens.length === 0) return this.text;
+    escapedTokens.sort((a, b) => b.length - a.length);
+    const re = new RegExp(escapedTokens.join('|'), 'g');
+    let out = '';
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(this.text)) !== null) {
+      const prefix = this.text.slice(lastIndex, match.index);
+      if (out.length + prefix.length >= MAX_EXPANDED_TEXT_CHARS) {
+        return out + prefix.slice(0, MAX_EXPANDED_TEXT_CHARS - out.length);
+      }
+      out += prefix;
+      const replacement = byToken.get(match[0]) ?? match[0];
+      const room = MAX_EXPANDED_TEXT_CHARS - out.length;
+      if (replacement.length >= room) {
+        return out + replacement.slice(0, room);
+      }
+      out += replacement;
+      lastIndex = match.index + match[0].length;
+    }
+    const tail = this.text.slice(lastIndex);
+    if (out.length + tail.length > MAX_EXPANDED_TEXT_CHARS) {
+      return out + tail.slice(0, MAX_EXPANDED_TEXT_CHARS - out.length);
+    }
+    return out + tail;
   }
 
   getCursor(): number {
@@ -212,7 +278,7 @@ export class ComposerBuffer {
     this.killRing.clearYankState();
     const sanitized = stripAllAnsi(nextText.replace(/\r\n?/g, '\n'));
     const rawCursor = cursor === undefined ? sanitized.length : cursor;
-    const safeCursor = snapToCodePointBoundary(sanitized, rawCursor);
+    const safeCursor = snapToGraphemeBoundary(sanitized, rawCursor);
     if (sanitized === this.text && safeCursor === this.cursor) return;
     this.pushUndo(now, false);
     this.text = sanitized;
@@ -248,6 +314,7 @@ export class ComposerBuffer {
     this.pushUndo(now, false);
     this.text = this.text.slice(0, start) + this.text.slice(this.cursor);
     this.cursor = start;
+    this.historyIdx = -1;
     this.killRing.push(killed);
     return killed;
   }
@@ -260,6 +327,7 @@ export class ComposerBuffer {
     const killed = this.text.slice(this.cursor, end);
     this.pushUndo(now, false);
     this.text = this.text.slice(0, this.cursor) + this.text.slice(end);
+    this.historyIdx = -1;
     this.killRing.push(killed);
     return killed;
   }
@@ -272,6 +340,7 @@ export class ComposerBuffer {
     this.pushUndo(now, false);
     this.text = this.text.slice(0, start) + this.text.slice(this.cursor);
     this.cursor = start;
+    this.historyIdx = -1;
     this.killRing.push(killed);
     return killed;
   }
@@ -283,6 +352,7 @@ export class ComposerBuffer {
     const killed = this.text.slice(this.cursor, end);
     this.pushUndo(now, false);
     this.text = this.text.slice(0, this.cursor) + this.text.slice(end);
+    this.historyIdx = -1;
     this.killRing.push(killed);
     return killed;
   }
@@ -294,6 +364,7 @@ export class ComposerBuffer {
     this.pushUndo(now, false);
     this.text = this.text.slice(0, this.cursor) + inserted + this.text.slice(this.cursor);
     this.cursor += inserted.length;
+    this.historyIdx = -1;
     return true;
   }
 
@@ -307,6 +378,7 @@ export class ComposerBuffer {
       + popped.text
       + this.text.slice(popped.replaceStart + popped.replaceLength);
     this.cursor = popped.replaceStart + popped.text.length;
+    this.historyIdx = -1;
     return true;
   }
 
@@ -324,9 +396,13 @@ export class ComposerBuffer {
     this.killRing.clearYankState();
     const lineCount = normalized.split('\n').length;
     if (lineCount >= 4 || normalized.length >= 400) {
+      const boundedContent = normalized.length > MAX_PASTE_TOTAL_CHARS
+        ? normalized.slice(0, MAX_PASTE_TOTAL_CHARS)
+        : normalized;
       const id = this.nextPasteId++;
       const token = `[Pasted ${lineCount} lines #${id}]`;
-      this.pasteBlocks.set(token, { token, content: normalized, lineCount });
+      this.pasteBlocks.set(token, { token, content: boundedContent, lineCount });
+      this.prunePasteBlocks(token);
       this.pushUndo(now, false);
       this.text = this.text.slice(0, this.cursor) + token + this.text.slice(this.cursor);
       this.cursor += token.length;
@@ -337,6 +413,31 @@ export class ComposerBuffer {
     this.text = this.text.slice(0, this.cursor) + normalized + this.text.slice(this.cursor);
     this.cursor += normalized.length;
     this.historyIdx = -1;
+  }
+
+  private prunePasteBlocks(keepToken?: string): void {
+    const totalChars = (): number => {
+      let sum = 0;
+      for (const b of this.pasteBlocks.values()) sum += b.content.length;
+      return sum;
+    };
+    if (this.pasteBlocks.size <= MAX_PASTE_BLOCKS && totalChars() <= MAX_PASTE_TOTAL_CHARS) {
+      return;
+    }
+    // First evict unreferenced paste blocks not present in current text
+    for (const key of [...this.pasteBlocks.keys()]) {
+      if (key === keepToken) continue;
+      if (this.pasteBlocks.size <= MAX_PASTE_BLOCKS && totalChars() <= MAX_PASTE_TOTAL_CHARS) return;
+      if (!this.text.includes(key)) {
+        this.pasteBlocks.delete(key);
+      }
+    }
+    // If still over budget, evict oldest blocks other than the newly inserted one
+    for (const key of [...this.pasteBlocks.keys()]) {
+      if (key === keepToken) continue;
+      if (this.pasteBlocks.size <= MAX_PASTE_BLOCKS && totalChars() <= MAX_PASTE_TOTAL_CHARS) return;
+      this.pasteBlocks.delete(key);
+    }
   }
 
   private prevNewlineBefore(pos: number): number {
@@ -353,13 +454,15 @@ export class ComposerBuffer {
         this.pushUndo(now, false);
         this.text = this.text.slice(0, this.cursor - token.length) + this.text.slice(this.cursor);
         this.cursor -= token.length;
+        this.historyIdx = -1;
         return;
       }
     }
     this.pushUndo(now, true);
-    const prev = prevCodePointIndex(this.text, this.cursor);
+    const prev = prevGraphemeIndex(this.text, this.cursor);
     this.text = this.text.slice(0, prev) + this.text.slice(this.cursor);
     this.cursor = prev;
+    this.historyIdx = -1;
   }
 
   deleteForward(now = Date.now()): void {
@@ -371,12 +474,14 @@ export class ComposerBuffer {
       if (this.text.startsWith(token, this.cursor)) {
         this.pushUndo(now, false);
         this.text = this.text.slice(0, this.cursor) + this.text.slice(this.cursor + token.length);
+        this.historyIdx = -1;
         return;
       }
     }
     this.pushUndo(now, true);
-    const next = nextCodePointIndex(this.text, this.cursor);
+    const next = nextGraphemeIndex(this.text, this.cursor);
     this.text = this.text.slice(0, this.cursor) + this.text.slice(next);
+    this.historyIdx = -1;
   }
 
   deleteWordBack(now = Date.now()): void {
@@ -385,44 +490,36 @@ export class ComposerBuffer {
 
   moveLeft(): void {
     this.killRing.clearYankState();
-    this.cursor = prevCodePointIndex(this.text, this.cursor);
+    this.cursor = prevGraphemeIndex(this.text, this.cursor);
   }
 
   moveRight(): void {
     this.killRing.clearYankState();
-    this.cursor = nextCodePointIndex(this.text, this.cursor);
+    this.cursor = nextGraphemeIndex(this.text, this.cursor);
   }
 
   moveWordLeft(): void {
     this.killRing.clearYankState();
     let idx = this.cursor;
-    while (idx > 0) {
-      const prev = prevCodePointIndex(this.text, idx);
-      if (!/\s/.test(this.text.slice(prev, idx))) break;
-      idx = prev;
+    while (idx > 0 && /\s/.test(this.text[idx - 1]!)) {
+      idx -= 1;
     }
-    while (idx > 0) {
-      const prev = prevCodePointIndex(this.text, idx);
-      if (/\s/.test(this.text.slice(prev, idx))) break;
-      idx = prev;
+    while (idx > 0 && !/\s/.test(this.text[idx - 1]!)) {
+      idx -= 1;
     }
-    this.cursor = idx;
+    this.cursor = snapToGraphemeBoundary(this.text, idx);
   }
 
   moveWordRight(): void {
     this.killRing.clearYankState();
     let idx = this.cursor;
-    while (idx < this.text.length) {
-      const next = nextCodePointIndex(this.text, idx);
-      if (!/\s/.test(this.text.slice(idx, next))) break;
-      idx = next;
+    while (idx < this.text.length && /\s/.test(this.text[idx]!)) {
+      idx += 1;
     }
-    while (idx < this.text.length) {
-      const next = nextCodePointIndex(this.text, idx);
-      if (/\s/.test(this.text.slice(idx, next))) break;
-      idx = next;
+    while (idx < this.text.length && !/\s/.test(this.text[idx]!)) {
+      idx += 1;
     }
-    this.cursor = idx;
+    this.cursor = snapToGraphemeBoundary(this.text, idx);
   }
 
   moveLineStart(): void {
@@ -445,10 +542,10 @@ export class ComposerBuffer {
       this.historyPrev();
       return;
     }
-    const col = this.cursor - (prevNl + 1);
+    const targetDisplayCol = getDisplayWidth(this.text.slice(prevNl + 1, this.cursor));
     const prevLineStart = this.prevNewlineBefore(prevNl) + 1;
-    const prevLineLen = prevNl - prevLineStart;
-    this.cursor = snapToCodePointBoundary(this.text, prevLineStart + Math.min(col, prevLineLen));
+    const prevLine = this.text.slice(prevLineStart, prevNl);
+    this.cursor = prevLineStart + offsetForDisplayCol(prevLine, targetDisplayCol);
   }
 
   /** Move cursor down a line, or step forward in prompt history if already on the last line. */
@@ -460,10 +557,11 @@ export class ComposerBuffer {
       return;
     }
     const lineStart = this.prevNewlineBefore(this.cursor) + 1;
-    const col = this.cursor - lineStart;
+    const targetDisplayCol = getDisplayWidth(this.text.slice(lineStart, this.cursor));
     const afterNl = this.text.indexOf('\n', nextNl + 1);
-    const nextLineLen = (afterNl === -1 ? this.text.length : afterNl) - (nextNl + 1);
-    this.cursor = snapToCodePointBoundary(this.text, nextNl + 1 + Math.min(col, nextLineLen));
+    const nextLineEnd = afterNl === -1 ? this.text.length : afterNl;
+    const nextLine = this.text.slice(nextNl + 1, nextLineEnd);
+    this.cursor = nextNl + 1 + offsetForDisplayCol(nextLine, targetDisplayCol);
   }
 
   historyPrev(): void {
@@ -508,6 +606,7 @@ export class ComposerBuffer {
     this.redoStack.push({ text: this.text, cursor: this.cursor, at: Date.now() });
     this.text = prev.text;
     this.cursor = prev.cursor;
+    this.historyIdx = -1;
     return true;
   }
 
@@ -518,6 +617,7 @@ export class ComposerBuffer {
     this.undoStack.push({ text: this.text, cursor: this.cursor, at: Date.now() });
     this.text = next.text;
     this.cursor = next.cursor;
+    this.historyIdx = -1;
     return true;
   }
 

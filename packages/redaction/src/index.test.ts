@@ -757,4 +757,41 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(Object.keys(redactedMidLoop).length).toBeLessThan(10);
     expect(redactedMidLoop['[REDACTED_TRUNCATED]']).toBe('[REDACTED_TRUNCATED]');
   });
+
+  test('redacts ANSI-colorized assignments, JSON, and export identity without mangling benign colored text', () => {
+    const secretA = ['my', 'secret', 'value'].join('-');
+    const secretSpaces = ['my secret', 'with spaces'].join(' ');
+    const secretUnquoted = ['super', 'secret', '123'].join('');
+
+    const jqColored = `\x1b[36m"password":\x1b[0m \x1b[32m"${secretA}"\x1b[0m`;
+    const jqOut = redactLocalText(jqColored);
+    expect(jqOut).not.toContain(secretA);
+    expect(jqOut).toBe('"password": "[REDACTED]"');
+
+    const spacedColored = `"password": \x1b[32m"${secretSpaces}"\x1b[0m`;
+    const spacedOut = redactLocalText(spacedColored);
+    expect(spacedOut).not.toContain('secret');
+    expect(spacedOut).not.toContain('with spaces');
+    expect(spacedOut).toBe('"password": "[REDACTED]"');
+
+    const eqColored = `password=\x1b[0m ${secretUnquoted}`;
+    const eqOut = redactLocalText(eqColored);
+    expect(eqOut).not.toContain(secretUnquoted);
+    expect(eqOut).toBe('password= [REDACTED]');
+
+    // Benign colored output with zero secrets stays completely untouched
+    const benignColored = '\x1b[32mAll 42 tests passed in 1.2s\x1b[0m';
+    expect(redactLocalText(benignColored)).toBe(benignColored);
+
+    // Export tier strips ANSI only when owner identity or secrets match across ANSI boundaries
+    const coloredIdentity = '\x1b[36mhome=\x1b[0m\x1b[32m/home/alice/project\x1b[0m email=\x1b[33malice@example.test\x1b[0m';
+    const exportOut = redactExportText(coloredIdentity, {
+      homeDirectory: '/home/alice',
+      userName: 'alice',
+      profileValues: ['alice@example.test'],
+    });
+    expect(exportOut).not.toContain('/home/alice');
+    expect(exportOut).not.toContain('alice@example.test');
+    expect(redactExportText(benignColored, { homeDirectory: '/home/alice', userName: 'alice' })).toBe(benignColored);
+  });
 });

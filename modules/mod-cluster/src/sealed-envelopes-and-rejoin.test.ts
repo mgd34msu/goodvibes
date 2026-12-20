@@ -188,7 +188,12 @@ describe('mod-cluster regression suite', () => {
       };
 
       const sealRawForB = (payload: { secretKey: string; value: string; revision: number; origin: string }) =>
-        sealForMember(ctx.keysB.agreementPublicPem, JSON.stringify(payload), CONFIG_SECRET_SEAL_CONTEXT);
+        sealForMember(
+          ctx.keysB.agreementPublicPem,
+          JSON.stringify(payload),
+          CONFIG_SECRET_SEAL_CONTEXT,
+          `${payload.origin}:${payload.secretKey}:${payload.revision}`,
+        );
 
       // 1. Attempt overwrite of GOODVIBES_CLUSTER_GROUP_MATERIAL
       const rejBefore = ctx.nodeB.getTelemetry().rejectedFrames;

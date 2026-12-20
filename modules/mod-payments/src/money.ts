@@ -7,6 +7,13 @@ export type MinorUnits = number;
 
 export const MAX_PARSEABLE_MINOR_UNITS = 1_000_000_000_000;
 
+const INVISIBLE_FORMAT_RE = /[\p{Cf}\u00AD]/gu;
+
+/** Strip invisible Unicode format characters (ZWSP, ZWNJ, ZWJ, WJ, BOM, soft hyphen, bidi controls). */
+export function stripInvisibleFormatChars(text: string): string {
+  return text.replace(INVISIBLE_FORMAT_RE, '');
+}
+
 const ZERO_DECIMAL_CURRENCIES = new Set([
   'BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'MGA',
   'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF',
@@ -15,6 +22,22 @@ const ZERO_DECIMAL_CURRENCIES = new Set([
 const THREE_DECIMAL_CURRENCIES = new Set([
   'BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND',
 ]);
+
+export const ISO_4217_CURRENCY_RE = /^[A-Za-z]{3}$/;
+
+/**
+ * Validate and normalize an ISO-4217 3-letter currency code.
+ * Never echoes the raw input in thrown errors so untrusted/sensitive text cannot leak.
+ */
+export function normalizeCurrencyCode(raw: string | undefined, defaultCode = 'USD'): string {
+  if (raw === undefined) return defaultCode;
+  const trimmed = stripInvisibleFormatChars(raw).trim().toUpperCase();
+  if (!trimmed) return defaultCode;
+  if (!ISO_4217_CURRENCY_RE.test(trimmed)) {
+    throw new Error('Invalid currency code: expected a 3-letter ISO-4217 code (e.g. USD, EUR, JPY).');
+  }
+  return trimmed;
+}
 
 export function currencyMinorDigits(currency: string): number {
   const code = currency.trim().toUpperCase();
@@ -33,7 +56,9 @@ export function currencyScale(currency: string): number {
  * or sub-minor-unit overflow inputs.
  */
 export function parseMinorUnits(raw: string | number, currency = 'USD'): MinorUnits | null {
-  const code = currency.trim().toUpperCase() || 'USD';
+  const trimmedCode = stripInvisibleFormatChars(currency).trim().toUpperCase();
+  const code = trimmedCode || 'USD';
+  if (!ISO_4217_CURRENCY_RE.test(code)) return null;
   const digits = currencyMinorDigits(code);
   if (typeof raw === 'number') {
     if (!Number.isFinite(raw) || raw < 0) return null;
@@ -42,15 +67,25 @@ export function parseMinorUnits(raw: string | number, currency = 'USD'): MinorUn
     if (!Number.isSafeInteger(scaled) || scaled > MAX_PARSEABLE_MINOR_UNITS || Math.abs(exact - scaled) > 1e-6) return null;
     return scaled;
   }
-  let s = raw.trim();
+  let s = stripInvisibleFormatChars(raw).trim();
   if (!s || s.startsWith('-') || s.startsWith('−')) return null;
 
-  // 1. Validate & strip prefixed dollar markers (US$, CA$, AU$, NZ$, HK$, SG$, MX$, NT$, C$, A$, S$, R$, etc.)
+  // 1. Validate & strip prefixed dollar markers (US$, US $, CA$, CA $, AU$, NZ$, HK$, SG$, MX$, NT$, C$, A$, S$, R$, etc.)
   const dollarPrefMatch = LEAD_DOLLAR_PREFIX_RE.exec(s);
   if (dollarPrefMatch) {
-    const marker = dollarPrefMatch[1]!.toUpperCase();
+    const marker = dollarPrefMatch[1]!.replace(INLINE_WS_GLOBAL_RE, '').toUpperCase();
     if (DOLLAR_PREFIX_CODES[marker] !== code) return null;
     s = s.slice(dollarPrefMatch[0].length).trim();
+  }
+
+  // 1b. Validate & strip leading non-ISO / non-\p{Sc} local currency designators (Fr., SFr., kr, zł, RM, Rs., Kč, Ft, etc.)
+  const leadLocalMatch = LEAD_LOCAL_MARKER_RE.exec(s);
+  if (leadLocalMatch) {
+    const allowed = lookupLocalCurrencyMarker(leadLocalMatch[1]!);
+    if (allowed) {
+      if (!allowed.includes(code)) return null;
+      s = s.slice(leadLocalMatch[0].length).trim();
+    }
   }
 
   // 2. Validate & strip leading 3-letter ISO currency code (e.g. "USD 19.99", "EUR19.99")
@@ -78,10 +113,10 @@ export function parseMinorUnits(raw: string | number, currency = 'USD'): MinorUn
     s = s.slice(0, s.length - trailIsoMatch[0].length).trim();
   }
 
-  // 5. Validate & strip trailing prefixed dollar markers (e.g. "19.99 US$", "19.99 SG$", "500.00 NT$")
+  // 5. Validate & strip trailing prefixed dollar markers (e.g. "19.99 US$", "19.99 US $", "19.99 SG$", "500.00 NT$")
   const trailDollarPrefMatch = TRAIL_DOLLAR_PREFIX_RE.exec(s);
   if (trailDollarPrefMatch) {
-    const marker = trailDollarPrefMatch[1]!.toUpperCase();
+    const marker = trailDollarPrefMatch[1]!.replace(INLINE_WS_GLOBAL_RE, '').toUpperCase();
     if (DOLLAR_PREFIX_CODES[marker] !== code) return null;
     s = s.slice(0, s.length - trailDollarPrefMatch[0].length).trim();
   }
@@ -93,6 +128,16 @@ export function parseMinorUnits(raw: string | number, currency = 'USD'): MinorUn
     const allowed = CURRENCY_SYMBOL_CODES[sym];
     if (!allowed || !allowed.includes(code)) return null;
     s = s.slice(0, s.length - trailSymMatch[0].length).trim();
+  }
+
+  // 6b. Validate & strip trailing non-ISO / non-\p{Sc} local currency designators (e.g. "12.99 Fr.", "129 kr", "49,99 zł", "299 Kč", "4990 Ft")
+  const trailLocalMatch = TRAIL_LOCAL_MARKER_RE.exec(s);
+  if (trailLocalMatch) {
+    const allowed = lookupLocalCurrencyMarker(trailLocalMatch[1]!);
+    if (allowed) {
+      if (!allowed.includes(code)) return null;
+      s = s.slice(0, s.length - trailLocalMatch[0].length).trim();
+    }
   }
 
   // Reject any remaining currency symbol, sign, or non-numeric ornament
@@ -177,7 +222,7 @@ export function parseMinorUnits(raw: string | number, currency = 'USD'): MinorUn
 
 /** A reduction's text with its one sign or its parentheses taken off, or null. */
 function unsignedAmountText(raw: string): string | null {
-  let text = raw.trim();
+  let text = stripInvisibleFormatChars(raw).trim();
   if (text.startsWith('(') && text.endsWith(')')) {
     text = text.slice(1, -1).trim();
   } else {
@@ -205,14 +250,15 @@ export function parseDiscountMinorUnits(raw: string | number, currency = 'USD'):
 }
 
 export function parseQuantity(raw: string | number): number | null {
-  if (typeof raw === 'string' && !/^\d+$/.test(raw.trim())) return null;
-  const n = typeof raw === 'number' ? raw : Number.parseInt(raw.trim(), 10);
+  const cleaned = typeof raw === 'string' ? stripInvisibleFormatChars(raw).trim() : raw;
+  if (typeof cleaned === 'string' && !/^\d+$/.test(cleaned)) return null;
+  const n = typeof cleaned === 'number' ? cleaned : Number.parseInt(cleaned, 10);
   if (!Number.isInteger(n) || n <= 0 || n > 10_000) return null;
   return n;
 }
 
 export function formatMinorUnits(minor: MinorUnits, currency = 'USD'): string {
-  const code = currency.trim().toUpperCase() || 'USD';
+  const code = normalizeCurrencyCode(currency);
   const digits = currencyMinorDigits(code);
   const sign = minor < 0 ? '-' : '';
   const abs = Math.abs(Math.round(minor));
@@ -250,7 +296,8 @@ export function convertMinorUnitsToUsd(
   currency: string,
   fxRateToUsd?: number | undefined,
 ): number | null {
-  const code = currency.trim().toUpperCase() || 'USD';
+  const code = stripInvisibleFormatChars(currency).trim().toUpperCase() || 'USD';
+  if (!ISO_4217_CURRENCY_RE.test(code)) return null;
   if (!Number.isSafeInteger(minor) || minor < 0) return null;
   if (code === 'USD') {
     return minorUnitsToMajor(minor, 'USD');
@@ -311,9 +358,99 @@ const DOLLAR_PREFIX_CODES: Readonly<Record<string, string>> = {
   'Z$': 'ZWL',
 };
 
+const LOCAL_CURRENCY_CASE_INSENSITIVE_CODES: Readonly<Record<string, readonly string[]>> = {
+  'sfr.': ['CHF'],
+  'sfr': ['CHF'],
+  'fr.': ['CHF'],
+  'kr.': ['SEK', 'NOK', 'DKK', 'ISK', 'CZK'],
+  'kr': ['SEK', 'NOK', 'DKK', 'ISK', 'CZK'],
+  'zł.': ['PLN'],
+  'zł': ['PLN'],
+  'kč.': ['CZK'],
+  'kč': ['CZK'],
+  'rs.': ['INR', 'PKR', 'LKR', 'NPR', 'MUR', 'SCR'],
+  'rp.': ['IDR'],
+  's/.': ['PEN'],
+  'лв.': ['BGN'],
+  'лв': ['BGN'],
+  'руб.': ['RUB'],
+  'руб': ['RUB'],
+  'грн.': ['UAH'],
+  'грн': ['UAH'],
+  'din.': ['RSD', 'DZD', 'TND', 'JOD', 'KWD', 'BHD', 'IQD', 'LYD'],
+  'lei': ['RON', 'MDL'],
+  'ksh': ['KES'],
+  'tsh': ['TZS'],
+  'ush': ['UGX'],
+  'dhs': ['AED', 'MAD'],
+};
+
+// Capitalized-only local currency designators to prevent collisions with English lowercase units (e.g. "6 ft cable", "rm 4")
+const LOCAL_CURRENCY_CASE_SENSITIVE_CODES: Readonly<Record<string, readonly string[]>> = {
+  'RM': ['MYR'],
+  'Rs': ['INR', 'PKR', 'LKR', 'NPR', 'MUR', 'SCR'],
+  'Rp': ['IDR'],
+  'Ft.': ['HUF'],
+  'Ft': ['HUF'],
+  'TL': ['TRY'],
+  'NIS': ['ILS'],
+  'DH': ['AED', 'MAD'],
+  'S/': ['PEN'],
+};
+
+function lookupLocalCurrencyMarker(raw: string): readonly string[] | undefined {
+  return LOCAL_CURRENCY_CASE_SENSITIVE_CODES[raw] ?? LOCAL_CURRENCY_CASE_INSENSITIVE_CODES[raw.toLowerCase()];
+}
+
+const LOCAL_CURRENCY_MARKER_PATTERN = [
+  ...new Set([
+    ...Object.keys(LOCAL_CURRENCY_CASE_INSENSITIVE_CODES),
+    ...Object.keys(LOCAL_CURRENCY_CASE_SENSITIVE_CODES),
+  ]),
+]
+  .sort((a, b) => b.length - a.length)
+  .map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  .join('|');
+
+const UNICODE_GROUP_WS = '[\\u00A0\\u1680\\u2000-\\u200A\\u202F\\u205F\\u3000]';
+const GROUP_WS = '[ \\u00A0\\u1680\\u2000-\\u200A\\u202F\\u205F\\u3000]';
+const INLINE_WS = '[ \\t\\u00A0\\u1680\\u2000-\\u200A\\u202F\\u205F\\u3000]';
+const INLINE_WS_GLOBAL_RE = new RegExp(INLINE_WS, 'g');
+const INLINE_WS_CHAR_RE = new RegExp(`^${INLINE_WS}$`);
+
+const LEAD_LOCAL_MARKER_RE = new RegExp(`^(${LOCAL_CURRENCY_MARKER_PATTERN})(?![\\p{L}])\\s*`, 'iu');
+const TRAIL_LOCAL_MARKER_RE = new RegExp(`(?:\\s+|(?<=[\\d]))(${LOCAL_CURRENCY_MARKER_PATTERN})$`, 'iu');
+const ADJACENT_BEFORE_LOCAL_MARKER_RE = new RegExp(`(?:^|(?<![\\p{L}]))(${LOCAL_CURRENCY_MARKER_PATTERN})(${INLINE_WS}*)$`, 'iu');
+const ADJACENT_AFTER_LOCAL_MARKER_RE = new RegExp(`^(${INLINE_WS}*)(${LOCAL_CURRENCY_MARKER_PATTERN})(?=$|[^\\p{L}])`, 'iu');
+const ADJACENT_PAREN_LOCAL_MARKER_RE = new RegExp(`^(${INLINE_WS}*\\(${INLINE_WS}*(${LOCAL_CURRENCY_MARKER_PATTERN})${INLINE_WS}*\\))`, 'iu');
+const NUMBER_BODY_PATTERN = '(?:'
+  + '[1-9]\\d{0,2}(?:,\\d{3})+\\.\\d+'
+  + '|[1-9]\\d{0,2}(?:\\.\\d{3})+,\\d+'
+  + `|[1-9]\\d{0,2}(?:${GROUP_WS}\\d{3})+[.,]\\d+`
+  + '|\\d+\\.\\d+'
+  + '|\\d+,\\d+'
+  + `|[1-9]\\d{0,2}(?:${GROUP_WS}\\d{3})+`
+  + '|[1-9]\\d{0,2}(?:,\\d{3})+'
+  + '|[1-9]\\d{0,2}(?:\\.\\d{3}){2,}'
+  + '|\\d+'
+  + ')';
+const LOCAL_CURRENCY_DIRECT_RE = new RegExp(
+  `(?<![\\p{L}])(${LOCAL_CURRENCY_MARKER_PATTERN})${INLINE_WS}*(${NUMBER_BODY_PATTERN})(?![\\d]|[.,][\\d.,]|${INLINE_WS}*%)`
+  + `|(?<![\\d.,\\p{L}\\p{Sc}])(${NUMBER_BODY_PATTERN})${INLINE_WS}*(${LOCAL_CURRENCY_MARKER_PATTERN})(?=$|[^\\p{L}])`,
+  'giu',
+);
+const REMAINDER_LEAD_LOCAL_RE = new RegExp(`(?<![\\p{L}])(${LOCAL_CURRENCY_MARKER_PATTERN})${INLINE_WS}*(?:[-−–]${INLINE_WS}*)?[.,]?\\d`, 'giu');
+const REMAINDER_TRAIL_LOCAL_RE = new RegExp(
+  `\\d(?:(?:[eE][+-]?\\d+|[kKmMbB](?![A-Za-z])|[xX][0-9a-fA-F]+))?${INLINE_WS}*(?:(${LOCAL_CURRENCY_MARKER_PATTERN})(?=$|[^\\p{L}])|\\(${INLINE_WS}*(${LOCAL_CURRENCY_MARKER_PATTERN})${INLINE_WS}*\\))`,
+  'giu',
+);
+
 const DOLLAR_PREFIX_PATTERN = Object.keys(DOLLAR_PREFIX_CODES)
   .sort((a, b) => b.length - a.length)
-  .map((k) => k.replace(/\$/g, '\\$'))
+  .map((k) => {
+    const letters = k.slice(0, -1);
+    return letters.length >= 2 ? `${letters}${INLINE_WS}*\\$` : `${letters}\\$`;
+  })
   .join('|');
 const LEAD_DOLLAR_PREFIX_RE = new RegExp(`^(${DOLLAR_PREFIX_PATTERN})\\s*`, 'i');
 const TRAIL_DOLLAR_PREFIX_RE = new RegExp(`(?:\\s+|(?<=[\\d]))(${DOLLAR_PREFIX_PATTERN})$`, 'i');
@@ -359,10 +496,6 @@ const CURRENCY_SYMBOL_CODES: Readonly<Record<string, readonly string[]>> = {
   '﷼': ['SAR', 'IRR', 'OMR', 'QAR', 'YER'],
 };
 
-const UNICODE_GROUP_WS = '[\\u00A0\\u1680\\u2000-\\u200A\\u202F\\u205F\\u3000]';
-const GROUP_WS = '[ \\u00A0\\u1680\\u2000-\\u200A\\u202F\\u205F\\u3000]';
-const INLINE_WS = '[ \\t\\u00A0\\u1680\\u2000-\\u200A\\u202F\\u205F\\u3000]';
-const INLINE_WS_CHAR_RE = new RegExp(`^${INLINE_WS}$`);
 const GROUP_WS_RE = new RegExp(GROUP_WS);
 const GROUP_WS_GLOBAL_RE = new RegExp(GROUP_WS, 'g');
 const SPACE_GROUP_PARSE_RE = new RegExp(`^([1-9]\\d{0,2}(?:${GROUP_WS}\\d{3})+)(?:([.,])(\\d+))?$`);
@@ -372,8 +505,8 @@ const PERCENT_TOKEN_RE = new RegExp(`(?<![\\p{Sc}\\d.,])\\d+(?:[.,]\\d+)?${INLIN
 const GLUED_NUM_SUFFIX = '(?:[eE][+-]?\\d+|[kKmMbB](?![A-Za-z])|[xX][0-9a-fA-F]+)';
 const REMAINDER_LEAD_SYM_RE = new RegExp(`\\p{Sc}${INLINE_WS}*(?:[-−–]${INLINE_WS}*)?[.,]?\\d`, 'u');
 const REMAINDER_TRAIL_SYM_RE = new RegExp(
-  `\\d(?:${GLUED_NUM_SUFFIX})?${INLINE_WS}*(?:[A-Za-z]{1,3}\\$|\\p{Sc}|\\(${INLINE_WS}*(?:[A-Za-z]{1,3}\\$|\\p{Sc})${INLINE_WS}*\\))`,
-  'u',
+  `\\d(?:${GLUED_NUM_SUFFIX})?${INLINE_WS}*(?:${DOLLAR_PREFIX_PATTERN}|[A-Za-z]{1,3}\\$|\\p{Sc}|\\(${INLINE_WS}*(?:${DOLLAR_PREFIX_PATTERN}|[A-Za-z]{1,3}\\$|\\p{Sc})${INLINE_WS}*\\))`,
+  'iu',
 );
 const ISO_CODE_PATTERN = [...ISO_CURRENCY_CODES].join('|');
 const LEAD_ISO_DIGIT_RE = new RegExp(`(?<![A-Za-z])(?:${ISO_CODE_PATTERN})${INLINE_WS}*(?:[-−–]${INLINE_WS}*)?[.,]?\\d`, 'i');
@@ -381,6 +514,8 @@ const TRAIL_DIGIT_ISO_RE = new RegExp(
   `\\d(?:${GLUED_NUM_SUFFIX})?${INLINE_WS}*(?:(?:${ISO_CODE_PATTERN})(?![A-Za-z])|\\(${INLINE_WS}*(?:${ISO_CODE_PATTERN})${INLINE_WS}*\\))`,
   'i',
 );
+
+const NOT_NON_PERCENT_DIGIT = `(?!\\d+(?:[.,]\\d+)*${INLINE_WS}*%)\\d`;
 
 const MONETARY_TOKEN_RE = new RegExp(
   `(?<!(?:^|[^\\w])[-−–]|(?<![A-Za-z])(?:${ISO_CODE_PATTERN})[-−–]|(?:^|[^\\w])[-−–](?:${ISO_CODE_PATTERN})${INLINE_WS}+)`
@@ -408,10 +543,10 @@ const MONETARY_TOKEN_RE = new RegExp(
   + ')'
   + '(?:'
     + `(${INLINE_WS}*)(?:`
-      + `(${DOLLAR_PREFIX_PATTERN})(?!${INLINE_WS}*\\d)`
-      + `|([A-Za-z]{1,3}\\$)(?!${INLINE_WS}*\\d)`
-      + `|(\\p{Sc})(?!${INLINE_WS}*\\d)`
-      + `|([A-Za-z]{3})\\b(?!${INLINE_WS}*(?:\\p{Sc}${INLINE_WS}*)?\\d)`
+      + `(${DOLLAR_PREFIX_PATTERN})(?!${INLINE_WS}*${NOT_NON_PERCENT_DIGIT})`
+      + `|([A-Za-z]{1,3}\\$)(?!${INLINE_WS}*${NOT_NON_PERCENT_DIGIT})`
+      + `|(\\p{Sc})(?!${INLINE_WS}*${NOT_NON_PERCENT_DIGIT})`
+      + `|([A-Za-z]{3})\\b(?!${INLINE_WS}*(?:\\p{Sc}${INLINE_WS}*)?${NOT_NON_PERCENT_DIGIT})`
     + ')'
     + '|(?![A-Za-z])'
   + ')'
@@ -491,11 +626,16 @@ function isMatchingUnlistedDollarAffix(affixCode: string, expectedCode: string):
   return DOLLAR_SIGN_CURRENCIES.includes(expectedCode) || !ISO_CURRENCY_CODES.has(expectedCode);
 }
 
+function normalizeDollarPrefix(raw: string | undefined): string | undefined {
+  return raw ? raw.replace(INLINE_WS_GLOBAL_RE, '').toUpperCase() : undefined;
+}
+
 function scanMonetaryTokens(text: string, expectedCode: string): ScannedMonetaryToken[] {
+  const cleanText = stripInvisibleFormatChars(text);
   const digits = currencyMinorDigits(expectedCode);
   const tokens: ScannedMonetaryToken[] = [];
-  for (const m of text.matchAll(MONETARY_TOKEN_RE)) {
-    const prefDollar = m[1]?.toUpperCase();
+  for (const m of cleanText.matchAll(MONETARY_TOKEN_RE)) {
+    const prefDollar = normalizeDollarPrefix(m[1]);
     const unlistedPrefDollar = m[2]?.toUpperCase();
     const rawPrefCode = m[3]?.toUpperCase();
     const isoSymSpace = m[4] ?? '';
@@ -520,7 +660,7 @@ function scanMonetaryTokens(text: string, expectedCode: string): ScannedMonetary
     const split = splitScannedNumber(numRaw, digits);
     if (!split) continue;
     const suffSpace = m[10] ?? '';
-    const suffDollar = m[11]?.toUpperCase();
+    const suffDollar = normalizeDollarPrefix(m[11]);
     const unlistedSuffDollar = m[12]?.toUpperCase();
     const suffSym = m[13];
     const rawSuffCode = m[14]?.toUpperCase();
@@ -529,7 +669,7 @@ function scanMonetaryTokens(text: string, expectedCode: string): ScannedMonetary
       : undefined;
     // Refuse unrecognized 3-letter suffixes glued directly onto digits (e.g. "$10.00foo", "$10xFF")
     if (rawSuffCode && !suffCode && suffSpace.length === 0) continue;
-    const parenDollar = m[15]?.toUpperCase();
+    const parenDollar = normalizeDollarPrefix(m[15]);
     const unlistedParenDollar = m[16]?.toUpperCase();
     const parenSym = m[17];
     const rawParenCode = m[18]?.toUpperCase();
@@ -574,7 +714,7 @@ function scanMonetaryTokens(text: string, expectedCode: string): ScannedMonetary
       suffDollar || unlistedSuffDollar || suffSym || suffCode || parenDollar || unlistedParenDollar || parenSym || parenCode,
     );
     const hasConsumedTrailingText = Boolean(hasTrailingMarker || rawSuffCode || rawParenCode);
-    if (split.fracStr.length === 0 && !hasConsumedTrailingText && LEADING_GROUP_WS_DIGIT_RE.test(text.slice(end))) {
+    if (split.fracStr.length === 0 && !hasConsumedTrailingText && LEADING_GROUP_WS_DIGIT_RE.test(cleanText.slice(end))) {
       continue;
     }
     const hasCurrencyMarker = Boolean(
@@ -598,21 +738,154 @@ function scanMonetaryTokens(text: string, expectedCode: string): ScannedMonetary
     if (!hasMatchedParenCurrency && rawSuffCode && !suffCode) {
       effectiveEnd -= suffSpace.length + m[14]!.length;
     }
+    const hasMatchingLocalBefore = ADJACENT_BEFORE_LOCAL_MARKER_RE.exec(cleanText.slice(0, effectiveStart));
+    const localBeforeCodes = hasMatchingLocalBefore ? lookupLocalCurrencyMarker(hasMatchingLocalBefore[1]!) : undefined;
+    const hasMatchingLocalAfter = ADJACENT_AFTER_LOCAL_MARKER_RE.exec(cleanText.slice(effectiveEnd));
+    const localAfterCodes = hasMatchingLocalAfter ? lookupLocalCurrencyMarker(hasMatchingLocalAfter[2]!) : undefined;
+    const hasMatchingLocalParen = ADJACENT_PAREN_LOCAL_MARKER_RE.exec(cleanText.slice(effectiveEnd));
+    const localParenCodes = hasMatchingLocalParen ? lookupLocalCurrencyMarker(hasMatchingLocalParen[2]!) : undefined;
+
+    let tokenStart = start;
+    let tokenEnd = end;
+    let effectiveHasCurrencyMarker = hasCurrencyMarker;
+    if (localBeforeCodes && hasMatchingLocalBefore) {
+      effectiveHasCurrencyMarker = true;
+      effectiveStart -= hasMatchingLocalBefore[0].length;
+      tokenStart = Math.min(tokenStart, effectiveStart);
+      if (!localBeforeCodes.includes(expectedCode)) isForeign = true;
+    }
+    if (localAfterCodes && hasMatchingLocalAfter) {
+      effectiveHasCurrencyMarker = true;
+      effectiveEnd += hasMatchingLocalAfter[0].length;
+      tokenEnd = Math.max(tokenEnd, effectiveEnd);
+      if (!localAfterCodes.includes(expectedCode)) isForeign = true;
+    }
+    if (localParenCodes && hasMatchingLocalParen) {
+      effectiveHasCurrencyMarker = true;
+      effectiveEnd += hasMatchingLocalParen[0].length;
+      tokenEnd = Math.max(tokenEnd, effectiveEnd);
+      if (!localParenCodes.includes(expectedCode)) isForeign = true;
+    }
+
     const isAccountingNegative =
       !(rawSuffCode && !suffCode)
-      && isEnclosedInAccountingParens(text, effectiveStart, effectiveEnd);
+      && isEnclosedInAccountingParens(cleanText, effectiveStart, effectiveEnd);
     tokens.push({
-      start,
-      end,
+      start: tokenStart,
+      end: tokenEnd,
       numRaw,
       wholeStr: split.wholeStr,
       fracStr: split.fracStr,
-      hasCurrencyMarker,
+      hasCurrencyMarker: effectiveHasCurrencyMarker,
       isForeign,
       isAccountingNegative,
     });
   }
+
+  // M-7: Direct scan for glued or punctuation-adjacent local currency tokens skipped by MONETARY_TOKEN_RE
+  // (e.g. "Fr.12.99", "SFr.12.99", "RM12.99", "Rs.500", "S/.45.00", "12.99kr", "49,99zł", "299Kč", "4990Ft").
+  for (const lm of cleanText.matchAll(LOCAL_CURRENCY_DIRECT_RE)) {
+    const marker = lm[1] ?? lm[4];
+    const numRaw = lm[2] ?? lm[3];
+    if (!marker || !numRaw) continue;
+    const allowed = lookupLocalCurrencyMarker(marker);
+    if (!allowed) continue;
+    const mStart = lm.index ?? 0;
+    const mEnd = mStart + lm[0].length;
+    if (tokens.some((t) => mStart < t.end && t.start < mEnd)) continue;
+    // Skip negative signed local amounts (e.g. "-Fr. 10.00" or "Fr. -10.00")
+    const preChar = mStart > 0 ? cleanText[mStart - 1] : '';
+    if (preChar === '-' || preChar === '−' || preChar === '–') continue;
+    const split = splitScannedNumber(numRaw, digits);
+    if (!split) continue;
+    tokens.push({
+      start: mStart,
+      end: mEnd,
+      numRaw,
+      wholeStr: split.wholeStr,
+      fracStr: split.fracStr,
+      hasCurrencyMarker: true,
+      isForeign: !allowed.includes(expectedCode),
+      isAccountingNegative: isEnclosedInAccountingParens(cleanText, mStart, mEnd),
+    });
+  }
+  tokens.sort((a, b) => a.start - b.start);
   return tokens;
+}
+
+const NEG_LEAD_MARKER = `(?:(?<![A-Za-z])(?:${DOLLAR_PREFIX_PATTERN}|[A-Za-z]{1,3}\\$|${ISO_CODE_PATTERN})|\\p{Sc}|(?<![\\p{L}])(?:${LOCAL_CURRENCY_MARKER_PATTERN}))`;
+const NEG_TRAIL_MARKER = `(?:(?:${DOLLAR_PREFIX_PATTERN}|[A-Za-z]{1,3}\\$|${ISO_CODE_PATTERN})(?![A-Za-z])|\\p{Sc}|(?:${LOCAL_CURRENCY_MARKER_PATTERN})(?=$|[^\\p{L}]))`;
+const SIGNED_NEGATIVE_CURRENCY_RE = new RegExp(
+  `(?<![\\dA-Za-z])[-−–]${INLINE_WS}*${NEG_LEAD_MARKER}${INLINE_WS}*${NUMBER_BODY_PATTERN}(?:${INLINE_WS}*${NEG_TRAIL_MARKER})?`
+  + `|${NEG_LEAD_MARKER}${INLINE_WS}*[-−–]${INLINE_WS}*${NUMBER_BODY_PATTERN}(?:${INLINE_WS}*${NEG_TRAIL_MARKER})?`
+  + `|(?<![\\dA-Za-z])[-−–]${INLINE_WS}*${NUMBER_BODY_PATTERN}${INLINE_WS}*${NEG_TRAIL_MARKER}`,
+  'giu',
+);
+const NEG_TRAILING_BAD_CHAR_RE = new RegExp(
+  `^(?:[\\d]|[.,][\\d.,]|${INLINE_WS}*%|${UNICODE_GROUP_WS}\\d|['\\u2019_]\\d|[eE][+-]?\\d|[kKmMbB](?![A-Za-z])|[xX][0-9a-fA-F]+)`,
+  'u',
+);
+
+interface ScannedSignedNegativeToken {
+  readonly start: number;
+  readonly end: number;
+  readonly minor: MinorUnits | null;
+  readonly isForeign: boolean;
+  readonly isMalformed: boolean;
+}
+
+function scanSignedNegativeCurrencyTokens(
+  cleanText: string,
+  expectedCode: string,
+  existingSpans: ReadonlyArray<{ readonly start: number; readonly end: number }>,
+): ScannedSignedNegativeToken[] {
+  const digits = currencyMinorDigits(expectedCode);
+  const out: ScannedSignedNegativeToken[] = [];
+  for (const m of cleanText.matchAll(SIGNED_NEGATIVE_CURRENCY_RE)) {
+    const rawSpan = m[0];
+    const start = m.index ?? 0;
+    const end = start + rawSpan.length;
+    if (existingSpans.some((s) => start < s.end && s.start < end)) continue;
+    // Reject double-negative accounting parenthesized forms like "(-$5.00)"
+    if (isEnclosedInAccountingParens(cleanText, start, end)) {
+      out.push({ start, end, minor: null, isForeign: false, isMalformed: true });
+      continue;
+    }
+    if (NEG_TRAILING_BAD_CHAR_RE.test(cleanText.slice(end))) {
+      out.push({ start, end, minor: null, isForeign: false, isMalformed: true });
+      continue;
+    }
+    const unsigned = unsignedAmountText(rawSpan);
+    if (!unsigned) {
+      out.push({ start, end, minor: null, isForeign: false, isMalformed: true });
+      continue;
+    }
+    const innerTokens = scanMonetaryTokens(unsigned, expectedCode);
+    if (innerTokens.length !== 1) {
+      out.push({ start, end, minor: null, isForeign: false, isMalformed: true });
+      continue;
+    }
+    const tok = innerTokens[0]!;
+    if (tok.start !== 0 || tok.end !== unsigned.length || !tok.hasCurrencyMarker) {
+      out.push({ start, end, minor: null, isForeign: tok.isForeign, isMalformed: !tok.isForeign });
+      continue;
+    }
+    if (tok.isForeign) {
+      out.push({ start, end, minor: null, isForeign: true, isMalformed: false });
+      continue;
+    }
+    if ((digits === 0 && tok.fracStr.length > 0) || (digits > 0 && tok.fracStr.length > 0 && tok.fracStr.length !== digits)) {
+      out.push({ start, end, minor: null, isForeign: false, isMalformed: true });
+      continue;
+    }
+    const parsed = parseMinorUnits(unsigned, expectedCode);
+    if (parsed === null) {
+      out.push({ start, end, minor: null, isForeign: false, isMalformed: true });
+      continue;
+    }
+    out.push({ start, end, minor: parsed, isForeign: false, isMalformed: false });
+  }
+  return out;
 }
 
 /**
@@ -621,7 +894,36 @@ function scanMonetaryTokens(text: string, expectedCode: string): ScannedMonetary
  */
 export function hasForeignCurrencyAmount(text: string, expectedCurrency = 'USD'): boolean {
   const code = expectedCurrency.trim().toUpperCase() || 'USD';
-  return scanMonetaryTokens(text, code).some((tok) => tok.isForeign);
+  const cleanText = stripInvisibleFormatChars(text);
+  const tokens = scanMonetaryTokens(cleanText, code);
+  if (tokens.some((tok) => tok.isForeign)) return true;
+  const negTokens = scanSignedNegativeCurrencyTokens(cleanText, code, tokens);
+  return negTokens.some((tok) => tok.isForeign);
+}
+
+/**
+ * Extract valid, same-currency discount/credit amounts (`-$5.00`, `$-5.00`, `($5.00)`, `-USD 5.00`,
+ * `USD -5.00`, `-€5,00`, etc.) as positive integer minor units. Never matches foreign or malformed amounts.
+ */
+export function extractCurrencyDiscountMinorValues(text: string, expectedCurrency = 'USD'): MinorUnits[] {
+  const cleanText = stripInvisibleFormatChars(text);
+  const code = expectedCurrency.trim().toUpperCase() || 'USD';
+  const digits = currencyMinorDigits(code);
+  const tokens = scanMonetaryTokens(cleanText, code);
+  const out: MinorUnits[] = [];
+  for (const tok of tokens) {
+    if (!tok.isAccountingNegative || tok.isForeign || !tok.hasCurrencyMarker) continue;
+    if (digits === 0 && tok.fracStr.length > 0) continue;
+    if (digits > 0 && tok.fracStr.length > 0 && tok.fracStr.length !== digits) continue;
+    const parsed = parseMinorUnits(tok.numRaw, code);
+    if (parsed !== null && parsed > 0) out.push(parsed);
+  }
+  for (const neg of scanSignedNegativeCurrencyTokens(cleanText, code, tokens)) {
+    if (!neg.isForeign && !neg.isMalformed && neg.minor !== null && neg.minor > 0) {
+      out.push(neg.minor);
+    }
+  }
+  return out;
 }
 
 /**
@@ -630,19 +932,37 @@ export function hasForeignCurrencyAmount(text: string, expectedCurrency = 'USD')
  * `$1 000.000`, or `1,234 KWD`), even when another valid amount also appears on the same line.
  * Benign bare integer counts (`total items: 2`), percentages (`8.25%`), and validly parsed
  * monetary amounts (`$20.00`, `$1,234.50`, `€1.234,50`, `1 234,50 €`, `€1.000`) return `false`.
+ * When `options.allowCurrencyMarkedDiscounts` is true, well-formed same-currency discount/credit
+ * amounts (`-$5.00`, `$-5.00`, `($5.00)`, `-USD 5.00`, `-€5,00`) are accepted while foreign or
+ * malformed negative amounts are still flagged as unparseable.
  */
 export function hasUnparseableMonetaryToken(
   text: string,
   expectedCurrency = 'USD',
-  options?: { readonly currencyMarkedOnly?: boolean | undefined },
+  options?: {
+    readonly currencyMarkedOnly?: boolean | undefined;
+    readonly allowCurrencyMarkedDiscounts?: boolean | undefined;
+  },
 ): boolean {
+  const cleanText = stripInvisibleFormatChars(text);
   const code = expectedCurrency.trim().toUpperCase() || 'USD';
   const digits = currencyMinorDigits(code);
   const currencyMarkedOnly = options?.currencyMarkedOnly === true;
+  const allowDiscounts = options?.allowCurrencyMarkedDiscounts === true;
   const validSpans: Array<{ readonly start: number; readonly end: number }> = [];
+  const scannedTokens = scanMonetaryTokens(cleanText, code);
 
-  for (const tok of scanMonetaryTokens(text, code)) {
-    if (tok.isForeign || tok.isAccountingNegative) continue;
+  for (const tok of scannedTokens) {
+    if (tok.isForeign) continue;
+    if (tok.isAccountingNegative) {
+      if (!allowDiscounts || !tok.hasCurrencyMarker) continue;
+      if (digits === 0 && tok.fracStr.length > 0) return true;
+      if (digits > 0 && tok.fracStr.length > 0 && tok.fracStr.length !== digits) return true;
+      const parsedNeg = parseMinorUnits(tok.numRaw, code);
+      if (parsedNeg === null) return true;
+      validSpans.push({ start: tok.start, end: tok.end });
+      continue;
+    }
     // Bare integers without a currency marker (e.g. "total items: 2", "(2 items)") are not monetary tokens
     if (!tok.hasCurrencyMarker && tok.fracStr.length === 0) continue;
     if (currencyMarkedOnly && !tok.hasCurrencyMarker) continue;
@@ -654,17 +974,25 @@ export function hasUnparseableMonetaryToken(
     validSpans.push({ start: tok.start, end: tok.end });
   }
 
+  if (allowDiscounts) {
+    for (const neg of scanSignedNegativeCurrencyTokens(cleanText, code, scannedTokens)) {
+      if (neg.isForeign || neg.isMalformed || neg.minor === null) return true;
+      validSpans.push({ start: neg.start, end: neg.end });
+    }
+    validSpans.sort((a, b) => a.start - b.start);
+  }
+
   let remainder = '';
   let cursor = 0;
   for (const span of validSpans) {
     if (span.start > cursor) {
-      remainder += text.slice(cursor, span.start);
+      remainder += cleanText.slice(cursor, span.start);
     }
     remainder += ' '.repeat(Math.max(0, span.end - Math.max(cursor, span.start)));
     cursor = Math.max(cursor, span.end);
   }
-  if (cursor < text.length) {
-    remainder += text.slice(cursor);
+  if (cursor < cleanText.length) {
+    remainder += cleanText.slice(cursor);
   }
 
   // Exclude standalone non-currency percentages (e.g. "8.25% VAT") from unparseable decimal checks
@@ -678,6 +1006,13 @@ export function hasUnparseableMonetaryToken(
   }
   if (LEAD_ISO_DIGIT_RE.test(remainder) || TRAIL_DIGIT_ISO_RE.test(remainder)) {
     return true;
+  }
+  for (const rm of remainder.matchAll(REMAINDER_LEAD_LOCAL_RE)) {
+    if (rm[1] && lookupLocalCurrencyMarker(rm[1])) return true;
+  }
+  for (const rm of remainder.matchAll(REMAINDER_TRAIL_LOCAL_RE)) {
+    const marker = rm[1] ?? rm[2];
+    if (marker && lookupLocalCurrencyMarker(marker)) return true;
   }
   if (!ISO_CURRENCY_CODES.has(code) && /^[A-Z]+$/.test(code)) {
     const customLeadIsoRe = new RegExp(`(?<![A-Za-z])${code}${INLINE_WS}*(?:[-−–]${INLINE_WS}*)?[.,]?\\d`, 'i');

@@ -140,10 +140,10 @@ export function parseCommandASTBounded(
 
   const OPERATOR_STOPS = new Set([')', ';;', ';&', ';;&']);
 
-  // Strip `\\\r?\n` line continuations from `word.raw` so `cop\\\nroc` and `fun\\\nction`
+  // Strip `\\\n` line continuations from `word.raw` so `cop\\\nroc` and `fun\\\nction`
   // match reserved words while quoted/escaped words (`'fi'`, `'}'`, `\fi`) never match.
   const unquotedKeyword = (word: ShellWord): string | undefined => {
-    const stripped = word.raw.replace(/\\\r?\n/g, '');
+    const stripped = word.raw.replace(/\\\n/g, '');
     return stripped === word.value && !/['"\\$`]/.test(stripped) ? stripped : undefined;
   };
 
@@ -157,7 +157,7 @@ export function parseCommandASTBounded(
     return false;
   };
 
-  const parseList = (depth: number, stops: ReadonlySet<string>): ShellNode | null => {
+  const parseList = (depth: number, stops: ReadonlySet<string>, inArith = false): ShellNode | null => {
     if (depth > maxDepth) {
       failReason = 'too-deep';
       return null;
@@ -166,12 +166,16 @@ export function parseCommandASTBounded(
     while (pos < tokens.length && !failReason) {
       skipNewlines();
       if (pos >= tokens.length || isStopToken(peek(), stops)) break;
-      const pipe = parsePipeline(depth + 1, stops);
+      const startPos = pos;
+      const pipe = parsePipeline(depth + 1, stops, inArith);
       if (failReason) return null;
       if (!pipe) {
-        // Avoid infinite loop on stray delimiter/keyword
-        if (!isStopToken(peek(), stops)) pos += 1;
-        else break;
+        if (isStopToken(peek(), stops)) break;
+        if (pos === startPos) {
+          // Stray unparseable delimiter or misplaced keyword (e.g. stray `in`, `)`, `fi`, `done`, `;;`): fail closed.
+          failReason = 'truncated';
+          return null;
+        }
         continue;
       }
       let operator: '&&' | '||' | ';' | '&' | '\n' | undefined;
@@ -179,6 +183,10 @@ export function parseCommandASTBounded(
       if (sep?.kind === 'op' && (sep.op === '&&' || sep.op === '||' || sep.op === ';' || sep.op === '&' || sep.op === '\n')) {
         operator = sep.op;
         next();
+      } else if (!inArith && sep && !isStopToken(sep, stops)) {
+        // Unseparated adjacent token (e.g. `word(sub)rest` or malformed syntax): fail closed rather than splitting into unrelated commands.
+        failReason = 'truncated';
+        return null;
       }
       items.push({ node: pipe, ...(operator ? { operator } : {}) });
     }
@@ -188,7 +196,7 @@ export function parseCommandASTBounded(
     return { kind: 'list', items };
   };
 
-  const parsePipeline = (depth: number, stops: ReadonlySet<string>): ShellNode | null => {
+  const parsePipeline = (depth: number, stops: ReadonlySet<string>, inArith = false): ShellNode | null => {
     if (depth > maxDepth) {
       failReason = 'too-deep';
       return null;
@@ -227,7 +235,7 @@ export function parseCommandASTBounded(
     }
     const commands: ShellNode[] = [];
     while (pos < tokens.length && !failReason) {
-      const cmd = parseCommandOrCompound(depth + 1, stops);
+      const cmd = parseCommandOrCompound(depth + 1, stops, inArith);
       if (failReason) return null;
       if (!cmd) break;
       commands.push(cmd);
@@ -245,7 +253,14 @@ export function parseCommandASTBounded(
     return { kind: 'pipeline', negated, commands };
   };
 
-  const parseCommandOrCompound = (depth: number, stops: ReadonlySet<string>): ShellNode | null => {
+  const makeEmptyCommandNode = (): CommandNode => ({
+    kind: 'command',
+    assignments: [],
+    words: [],
+    redirects: [],
+  });
+
+  const parseCommandOrCompound = (depth: number, stops: ReadonlySet<string>, inArith = false): ShellNode | null => {
     if (depth > maxDepth) {
       failReason = 'too-deep';
       return null;
@@ -253,27 +268,40 @@ export function parseCommandASTBounded(
     const first = peek();
     if (!first || isStopToken(first, stops)) return null;
 
-    // Subshell `( ... )`
+    // Subshell `( ... )` (including empty `(( )) < <(...)` which still evaluates attached redirections in Bash)
     if (first.kind === 'op' && first.op === '(') {
+      const childArith = inArith || (tokens[pos + 1]?.kind === 'op' && (tokens[pos + 1] as { kind: 'op'; op: string }).op === '(');
       next();
-      const body = parseList(depth + 1, new Set([')']));
+      const body = parseList(depth + 1, new Set([')']), childArith);
       if (failReason) return null;
-      if (peek()?.kind === 'op' && (peek() as { kind: 'op'; op: string }).op === ')') next();
+      if (peek()?.kind === 'op' && (peek() as { kind: 'op'; op: string }).op === ')') {
+        next();
+      } else {
+        failReason = 'truncated';
+        return null;
+      }
       const redirects = parseTrailingRedirects();
-      if (!body || !bumpNode()) return null;
-      return { kind: 'subshell', body, redirects };
+      if (!body && redirects.length === 0) return null;
+      if (!bumpNode()) return null;
+      return { kind: 'subshell', body: body ?? makeEmptyCommandNode(), redirects };
     }
 
-    // Brace group `{ ...; }` (only unquoted `{` / `}` are shell reserved words)
+    // Brace group `{ ...; }` (only unquoted `{` / `}` are shell reserved words; preserve redirects even on empty body)
     if (first.kind === 'word' && unquotedKeyword(first.word) === '{') {
       next();
       const body = parseList(depth + 1, new Set(['}']));
       if (failReason) return null;
       const closeBrace = peek();
-      if (closeBrace?.kind === 'word' && unquotedKeyword(closeBrace.word) === '}') next();
+      if (closeBrace?.kind === 'word' && unquotedKeyword(closeBrace.word) === '}') {
+        next();
+      } else {
+        failReason = 'truncated';
+        return null;
+      }
       const redirects = parseTrailingRedirects();
-      if (!body || !bumpNode()) return null;
-      return { kind: 'brace-group', body, redirects };
+      if (!body && redirects.length === 0) return null;
+      if (!bumpNode()) return null;
+      return { kind: 'brace-group', body: body ?? makeEmptyCommandNode(), redirects };
     }
 
     // Bash/Zsh extended conditional compound command `[[ ... ]]`
@@ -330,8 +358,10 @@ export function parseCommandASTBounded(
         // For `for`/`select x in ...; do ... done` and C-style `for (( i=0; cd=1; i++ )); do ... done`,
         // collect loop header words up to `;` or `\n` or `do` at paren depth 0 so all clauses and
         // embedded `$(...)` / backtick substitutions are inspected.
+        // POSIX/Bash permits newlines between `for`/`select <name>` and `in <wordlist>`.
         if (kw === 'for' || kw === 'select') {
           let headerParenDepth = 0;
+          let sawIn = false;
           while (pos < tokens.length) {
             const t = peek();
             if (!t) break;
@@ -348,7 +378,26 @@ export function parseCommandASTBounded(
               next();
               continue;
             }
-            if (headerParenDepth === 0 && t.kind === 'op' && (t.op === ';' || t.op === '\n')) {
+            if (headerParenDepth === 0 && t.kind === 'op' && t.op === '\n') {
+              if (!arithmeticHeader && !sawIn && headerWords.length >= 1) {
+                let look = pos + 1;
+                while (
+                  look < tokens.length
+                  && tokens[look]!.kind === 'op'
+                  && (tokens[look] as { kind: 'op'; op: string }).op === '\n'
+                ) {
+                  look += 1;
+                }
+                const afterNl = tokens[look];
+                if (afterNl?.kind === 'word' && unquotedKeyword(afterNl.word) === 'in') {
+                  pos = look;
+                  continue;
+                }
+              }
+              next();
+              break;
+            }
+            if (headerParenDepth === 0 && t.kind === 'op' && t.op === ';') {
               next();
               break;
             }
@@ -380,8 +429,17 @@ export function parseCommandASTBounded(
               }
               continue;
             }
-            if (t.kind === 'word') headerWords.push(t.word);
+            if (t.kind === 'word') {
+              if (headerParenDepth === 0 && !arithmeticHeader && !sawIn && headerWords.length >= 1 && unquotedKeyword(t.word) === 'in') {
+                sawIn = true;
+              }
+              headerWords.push(t.word);
+            }
             next();
+          }
+          if (headerParenDepth > 0) {
+            failReason = 'truncated';
+            return null;
           }
           // Bash also accepts brace-group bodies for `for` loops: `for (( ... )) { list; }` and `for x in ...; { list; }`.
           skipNewlines();
@@ -391,7 +449,12 @@ export function parseCommandASTBounded(
             const braceBody = parseList(depth + 1, new Set(['}']));
             if (failReason) return null;
             const closeBrace = peek();
-            if (closeBrace?.kind === 'word' && unquotedKeyword(closeBrace.word) === '}') next();
+            if (closeBrace?.kind === 'word' && unquotedKeyword(closeBrace.word) === '}') {
+              next();
+            } else {
+              failReason = 'truncated';
+              return null;
+            }
             if (braceBody) parts.push(braceBody);
             const redirects = parseTrailingRedirects();
             if (!bumpNode()) return null;
@@ -405,7 +468,10 @@ export function parseCommandASTBounded(
             };
           }
         }
-        const innerStops = new Set([closeKw, 'then', 'else', 'elif', 'do']);
+        const innerStops = kw === 'if'
+          ? new Set(['fi', 'then', 'else', 'elif'])
+          : new Set(['done', 'do']);
+        let closed = false;
         while (pos < tokens.length && !failReason) {
           skipNewlines();
           const t = peek();
@@ -413,9 +479,10 @@ export function parseCommandASTBounded(
           const tk = t.kind === 'word' ? unquotedKeyword(t.word) : undefined;
           if (tk === closeKw) {
             next();
+            closed = true;
             break;
           }
-          if (tk === 'then' || tk === 'else' || tk === 'elif' || tk === 'do') {
+          if (tk !== undefined && innerStops.has(tk)) {
             next();
             continue;
           }
@@ -423,6 +490,10 @@ export function parseCommandASTBounded(
           if (failReason) return null;
           if (part) parts.push(part);
           else break;
+        }
+        if (!closed) {
+          failReason = 'truncated';
+          return null;
         }
         const redirects = parseTrailingRedirects();
         if (!bumpNode()) return null;
@@ -441,28 +512,43 @@ export function parseCommandASTBounded(
         const headerWords: ShellWord[] = [];
         // Collect `case <word> in` header words so `case $(cmd) in` substitutions are inspected.
         // Require at least one subject word before recognizing `in` (`case in in esac; cmd`).
+        let sawIn = false;
         while (pos < tokens.length) {
           const t = peek();
           if (!t) break;
+          if (t.kind === 'op' && t.op !== '\n') {
+            failReason = 'truncated';
+            return null;
+          }
           next();
           if (t.kind === 'word') {
-            if (unquotedKeyword(t.word) === 'in' && headerWords.length >= 1) break;
+            if (unquotedKeyword(t.word) === 'in' && headerWords.length >= 1) {
+              sawIn = true;
+              break;
+            }
             headerWords.push(t.word);
           }
         }
+        if (!sawIn) {
+          failReason = 'truncated';
+          return null;
+        }
         const parts: ShellNode[] = [];
         const branchStops = new Set([';;', ';&', ';;&', 'esac']);
+        let closed = false;
         while (pos < tokens.length && !failReason) {
           skipNewlines();
           const t = peek();
           if (!t) break;
           if (t.kind === 'word' && unquotedKeyword(t.word) === 'esac') {
             next();
+            closed = true;
             break;
           }
           // Collect pattern words up to `)` so substitutions in case patterns are inspected.
           // `esac` ONLY closes `case` when it is the very first token of a pattern (not `(esac)` or `a|esac)`).
           let patternTokenCount = 0;
+          let sawPatternClose = false;
           while (pos < tokens.length) {
             const pt = peek();
             if (!pt) break;
@@ -470,7 +556,14 @@ export function parseCommandASTBounded(
             next();
             patternTokenCount += 1;
             if (pt.kind === 'word') headerWords.push(pt.word);
-            if (pt.kind === 'op' && pt.op === ')') break;
+            if (pt.kind === 'op' && pt.op === ')') {
+              sawPatternClose = true;
+              break;
+            }
+          }
+          if (!sawPatternClose) {
+            failReason = 'truncated';
+            return null;
           }
           const branchBody = parseList(depth + 1, branchStops);
           if (failReason) return null;
@@ -480,8 +573,13 @@ export function parseCommandASTBounded(
             next();
           } else if (endTok?.kind === 'word' && unquotedKeyword(endTok.word) === 'esac') {
             next();
+            closed = true;
             break;
           }
+        }
+        if (!closed) {
+          failReason = 'truncated';
+          return null;
         }
         const redirects = parseTrailingRedirects();
         if (!bumpNode()) return null;
@@ -511,9 +609,10 @@ export function parseCommandASTBounded(
         const body = parseCommandOrCompound(depth + 1, stops);
         if (failReason) return null;
         const redirects = parseTrailingRedirects();
-        if (!body || !bumpNode()) return null;
+        if (!body && redirects.length === 0) return null;
+        if (!bumpNode()) return null;
         // `coproc` executes asynchronously in a subshell (does not mutate parent `cwd`).
-        return { kind: 'subshell', body, redirects };
+        return { kind: 'subshell', body: body ?? makeEmptyCommandNode(), redirects };
       }
 
       if (kw === 'function') {

@@ -1,6 +1,7 @@
 import { checkEachFixture, decisionHeader, fixtureCheck, type FixtureCheck, type NamedDecision } from '../batteries/decision.ts';
 import { askAs, recordReadings, type CallOptions, type PatternHeader } from '../batteries/asking.ts';
-import { choice, noul, type ChoiceResponse, type JudgmentPort, type JudgmentResult, type NoulResponse, type Question, type Questions } from '../port/types.ts';
+import { choice, noul, type JudgmentPort, type JudgmentResult, type Question, type Questions } from '../port/types.ts';
+import { captureChoiceAnswer, captureNoulAnswer } from '../port/answers.ts';
 import { orderedInUnit } from '../readings/bands.ts';
 import {
   BLOCK_TYPES,
@@ -47,7 +48,11 @@ const lineId = (index: number) => `L${String(index).padStart(ID_DIGITS, '0')}`;
 const blockId = (index: number) => `B${String(index).padStart(ID_DIGITS, '0')}`;
 
 const tag = (items: readonly Pick<Line, 'text' | 'gap'>[], id: (index: number) => string) =>
-  items.map((item, index) => `${item.gap ? '\n' : ''}${id(index)}| ${item.text}`).join('\n');
+  items.map((item, index) => ({
+    id: id(index),
+    ...(item.gap ? { blankLineBefore: true } : {}),
+    text: item.text,
+  }));
 
 function stitchQuestions(lines: readonly Line[]): Record<string, Question> {
   return Object.fromEntries(
@@ -78,20 +83,35 @@ function blockQuestions(block: Merged, index: number): [string, Question][] {
 
 type WireAnswers = JudgmentResult<Questions>['answers'];
 
-const choiceAt = (answers: WireAnswers, key: string): ChoiceResponse | undefined => answers[key] as ChoiceResponse | undefined;
-const yesAt = (answers: WireAnswers, key: string): number => (answers[key] as NoulResponse).noul;
+const BLOCK_TYPE_KEYS = Object.keys(BLOCK_TYPES);
+const HEADING_LEVEL_KEYS = Object.keys(HEADING_LEVELS);
+const CALLOUT_KIND_KEYS = Object.keys(CALLOUT_KINDS);
+
+const ownAnswer = (answers: WireAnswers, key: string): unknown =>
+  answers && typeof answers === 'object' && Object.hasOwn(answers, key)
+    ? (answers as Readonly<Record<string, unknown>>)[key]
+    : undefined;
+
+const choiceAt = (answers: WireAnswers, key: string, allowedOptions: readonly string[]): ReturnType<typeof captureChoiceAnswer> =>
+  captureChoiceAnswer(ownAnswer(answers, key) as Parameters<typeof captureChoiceAnswer>[0], allowedOptions);
+const optionalChoiceAt = (answers: WireAnswers, key: string, allowedOptions: readonly string[]): ReturnType<typeof captureChoiceAnswer> | undefined =>
+  answers && typeof answers === 'object' && Object.hasOwn(answers, key)
+    ? captureChoiceAnswer((answers as Readonly<Record<string, unknown>>)[key] as Parameters<typeof captureChoiceAnswer>[0], allowedOptions)
+    : undefined;
+const yesAt = (answers: WireAnswers, key: string): number =>
+  captureNoulAnswer(ownAnswer(answers, key) as Parameters<typeof captureNoulAnswer>[0]);
 
 function toBlock(block: Merged, index: number, answers: WireAnswers): Block {
   const id = blockId(index);
   const marked = markerType(block.text);
-  const asked = choiceAt(answers, `type_${id}`);
+  const asked = marked === undefined ? choiceAt(answers, `type_${id}`, BLOCK_TYPE_KEYS) : undefined;
   return {
     ...block,
     type: marked ?? (asked!.choice as BlockType),
     confidence: marked === undefined ? asked!.confidence : 1,
-    headingLevel: (choiceAt(answers, `hlevel_${id}`)?.choice ?? 'section') as HeadingLevel,
+    headingLevel: (optionalChoiceAt(answers, `hlevel_${id}`, HEADING_LEVEL_KEYS)?.choice ?? 'section') as HeadingLevel,
     step: yesAt(answers, `step_${id}`),
-    callout: choiceAt(answers, `callout_${id}`)!.choice as CalloutKind,
+    callout: choiceAt(answers, `callout_${id}`, CALLOUT_KIND_KEYS).choice as CalloutKind,
   };
 }
 
@@ -99,7 +119,7 @@ async function stitch(port: JudgmentPort, spec: StructureSpec, lines: readonly L
   const questions = stitchQuestions(lines);
   if (Object.keys(questions).length === 0) return {};
   const result = await askAs(port, spec, 'structure.stitch', tag(lines, lineId), questions, options);
-  const joins = Object.fromEntries(Object.keys(result.answers).map((id) => [Number(id.slice(1)), yesAt(result.answers, id)]));
+  const joins = Object.fromEntries(Object.keys(questions).map((id) => [Number(id.slice(1)), yesAt(result.answers, id)]));
   recordReadings(port, result, { joins });
   return joins;
 }
@@ -114,7 +134,8 @@ async function classify(port: JudgmentPort, spec: StructureSpec, merged: readonl
 
 function typesCheck(fixture: StructureSpec['fixtures'][number], blocks: readonly Block[]): FixtureCheck {
   const got = blocks.map((block) => block.type).join(',');
-  return fixtureCheck(fixture.name, 'types', fixture.expect.join(','), got, Math.min(...blocks.map((block) => block.confidence)), 'act');
+  const weakest = blocks.length === 0 ? 1 : Math.min(...blocks.map((block) => block.confidence));
+  return fixtureCheck(fixture.name, 'types', fixture.expect.join(','), got, weakest, 'act');
 }
 
 export function defineStructureRecovery(spec: StructureSpec): StructureRecovery {

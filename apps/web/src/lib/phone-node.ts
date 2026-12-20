@@ -1,10 +1,17 @@
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { matchesCurrentSwScope } from './desktop-bridge.ts';
+import {
+  getPushOwnerScope,
+  isPushOwnedByClient,
+  resolvePushHostScope,
+} from './push-client.ts';
 import {
   safeGetLocalStorage,
   safeRemoveLocalStorage,
   safeSetLocalStorage,
 } from './safe-browser.ts';
 
-export type DeviceCapabilityId = 'camera' | 'screen' | 'location' | 'clipboard';
+export type DeviceCapabilityId = 'camera' | 'screen' | 'location' | 'clipboard' | 'notify';
 export type DeviceGrantDecision = 'ask' | 'allow' | 'deny';
 export type ExecutedWorkStatus = 'completed' | 'failed';
 
@@ -13,6 +20,7 @@ export type DeviceGrants = Readonly<Record<DeviceCapabilityId, DeviceGrantDecisi
 export interface PhoneNodeIdentity {
   readonly nodeId: string;
   readonly label: string;
+  readonly hostScope?: string | undefined;
 }
 
 export interface PhoneNodeActivity {
@@ -23,16 +31,47 @@ export interface PhoneNodeActivity {
   readonly detail: string;
 }
 
+export interface MediaCaptureOptions {
+  readonly maxWidth?: number | undefined;
+  readonly maxHeight?: number | undefined;
+  readonly quality?: number | undefined;
+  readonly maxBytes?: number | undefined;
+}
+
+export interface MediaCaptureResult {
+  readonly width: number;
+  readonly height: number;
+  readonly mimeType: string;
+  readonly imageDataUrl?: string | undefined;
+  readonly byteLength?: number | undefined;
+  readonly captureUnavailableReason?: string | undefined;
+}
+
+export interface PhoneNodeNotifyParams {
+  readonly title?: string | undefined;
+  readonly body?: string | undefined;
+  readonly tag?: string | undefined;
+}
+
+export interface PhoneNodeNotifyResult {
+  readonly delivered: boolean;
+  readonly title: string;
+  readonly body?: string | undefined;
+  readonly tag?: string | undefined;
+}
+
 export interface PhoneNodeCapabilityBindings {
   readonly readClipboard?: () => Promise<string>;
   readonly getLocation?: () => Promise<{ readonly latitude: number; readonly longitude: number; readonly accuracy?: number }>;
-  readonly captureCamera?: () => Promise<{ readonly width: number; readonly height: number; readonly mimeType: string }>;
-  readonly captureScreen?: () => Promise<{ readonly width: number; readonly height: number; readonly mimeType: string }>;
+  readonly captureCamera?: (options?: MediaCaptureOptions) => Promise<MediaCaptureResult>;
+  readonly captureScreen?: (options?: MediaCaptureOptions) => Promise<MediaCaptureResult>;
+  readonly sendNotification?: (params?: PhoneNodeNotifyParams) => Promise<PhoneNodeNotifyResult>;
 }
 
 export interface PhoneNodeWorkItem {
   readonly workId: string;
   readonly capability: DeviceCapabilityId;
+  readonly params?: Readonly<Record<string, unknown>> | undefined;
 }
 
 export interface PhoneNodeWorkOutcome {
@@ -43,48 +82,173 @@ export interface PhoneNodeWorkOutcome {
   readonly error?: string | undefined;
 }
 
+export type PhoneNodeDispatchEventType = 'phone.command' | 'node.dispatch';
+export type PhoneNodeResultRpcMethod = 'phone.commandResult' | 'device.commandResult';
+
+export interface PhoneNodeDispatchCommand {
+  readonly eventType: PhoneNodeDispatchEventType;
+  readonly workId: string;
+  readonly capability: DeviceCapabilityId;
+  readonly targetDeviceId?: string | undefined;
+  readonly params?: Readonly<Record<string, unknown>> | undefined;
+}
+
+export interface PhoneNodeDispatchClient {
+  subscribeEvents(fn: (envelope: unknown) => void): () => void;
+  getActiveRoute?: GoodVibesClient['getActiveRoute'] | undefined;
+  call<TResult = unknown>(
+    method: string,
+    params?: unknown,
+    idempotencyKey?: string,
+    timeoutMs?: number,
+  ): Promise<TResult>;
+}
+
+export interface AttachDaemonDispatchOptions {
+  readonly nodeId?: string | undefined;
+  readonly deviceId?: string | undefined;
+  readonly hostScope?: string | undefined;
+  readonly isPushOwnerHost?: boolean | undefined;
+  readonly executor?: PhoneNodeExecutor | undefined;
+  readonly confirmAsk?: ((capability: DeviceCapabilityId, command: PhoneNodeDispatchCommand) => Promise<boolean>) | undefined;
+  readonly requireConsentOnDispatch?: boolean | undefined;
+  readonly resultRpcMethod?: PhoneNodeResultRpcMethod | undefined;
+  readonly drainOnAttach?: boolean | undefined;
+  readonly listenWakeEvents?: boolean | undefined;
+  readonly onOutcome?: ((outcome: PhoneNodeWorkOutcome, command: PhoneNodeDispatchCommand) => void) | undefined;
+  readonly onReportError?: ((error: Error, command: PhoneNodeDispatchCommand) => void) | undefined;
+}
+
+export type PhoneNodeScopeInput = Pick<GoodVibesClient, 'getActiveRoute'> | string | null | undefined;
+
+export function resolvePhoneNodeHostScope(clientOrScope?: PhoneNodeScopeInput): string | null {
+  return resolvePushHostScope(clientOrScope);
+}
+
+function scopedKey(base: string, scope: string | null): string {
+  return scope ? `${base}:${scope}` : base;
+}
+
 export const PHONE_NODE_IDENTITY_KEY = 'gv_phone_node_identity';
 export const PHONE_NODE_EXECUTED_KEY = 'gv_phone_node_executed';
 export const PHONE_NODE_GRANTS_KEY = 'gv_phone_node_grants';
 
 const MAX_EXECUTED_MARKERS = 200;
 const MAX_ACTIVITY_ENTRIES = 50;
+const DEFAULT_CAPTURE_MAX_WIDTH = 1280;
+const DEFAULT_CAPTURE_MAX_HEIGHT = 1280;
+const DEFAULT_CAPTURE_MAX_BYTES = 512 * 1024; // 512 KiB
+const DEFAULT_CAMERA_QUALITY = 0.82;
+const DEFAULT_SCREEN_QUALITY = 0.9;
 
 export const DEFAULT_DEVICE_GRANTS: DeviceGrants = {
   camera: 'ask',
   screen: 'ask',
   location: 'ask',
   clipboard: 'ask',
+  notify: 'ask',
 };
 
-export const DEVICE_CAPABILITIES: readonly DeviceCapabilityId[] = ['camera', 'screen', 'location', 'clipboard'];
+export const DEVICE_CAPABILITIES: readonly DeviceCapabilityId[] = [
+  'camera',
+  'screen',
+  'location',
+  'clipboard',
+  'notify',
+];
 
-export function loadPhoneNodeIdentity(): PhoneNodeIdentity | null {
-  const raw = safeGetLocalStorage(PHONE_NODE_IDENTITY_KEY);
+const DEVICE_CAPABILITY_SET: ReadonlySet<string> = new Set(DEVICE_CAPABILITIES);
+
+function isDeviceCapabilityId(value: unknown): value is DeviceCapabilityId {
+  return typeof value === 'string' && DEVICE_CAPABILITY_SET.has(value);
+}
+
+function parseIdentityJson(raw: string | null, expectedScope: string | null): PhoneNodeIdentity | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<PhoneNodeIdentity>;
     if (typeof parsed.nodeId !== 'string' || !parsed.nodeId.trim()) return null;
+    const storedScope = typeof parsed.hostScope === 'string' && parsed.hostScope.trim()
+      ? parsed.hostScope.trim()
+      : undefined;
+    if (expectedScope && storedScope && storedScope !== expectedScope) {
+      return null;
+    }
     return {
       nodeId: parsed.nodeId.trim(),
       label: typeof parsed.label === 'string' && parsed.label.trim() ? parsed.label.trim() : 'Phone Node',
+      ...(storedScope ? { hostScope: storedScope } : expectedScope ? { hostScope: expectedScope } : {}),
     };
   } catch {
     return null;
   }
 }
 
-export function savePhoneNodeIdentity(identity: PhoneNodeIdentity): void {
-  safeSetLocalStorage(PHONE_NODE_IDENTITY_KEY, JSON.stringify({ nodeId: identity.nodeId, label: identity.label }));
+export function loadPhoneNodeIdentity(
+  clientOrScope?: PhoneNodeScopeInput,
+  opts?: { readonly allowLegacyDefault?: boolean | undefined },
+): PhoneNodeIdentity | null {
+  const scope = resolvePhoneNodeHostScope(clientOrScope);
+  if (scope) {
+    const scoped = parseIdentityJson(safeGetLocalStorage(scopedKey(PHONE_NODE_IDENTITY_KEY, scope)), scope);
+    if (scoped) return scoped;
+    if (opts?.allowLegacyDefault) {
+      return parseIdentityJson(safeGetLocalStorage(PHONE_NODE_IDENTITY_KEY), scope);
+    }
+    return null;
+  }
+  return parseIdentityJson(safeGetLocalStorage(PHONE_NODE_IDENTITY_KEY), null);
 }
 
-export function clearPhoneNodeIdentity(): void {
-  safeRemoveLocalStorage(PHONE_NODE_IDENTITY_KEY);
-  safeRemoveLocalStorage(PHONE_NODE_EXECUTED_KEY);
+export function savePhoneNodeIdentity(
+  identity: PhoneNodeIdentity,
+  clientOrScope?: PhoneNodeScopeInput,
+): void {
+  const scope = resolvePhoneNodeHostScope(clientOrScope) ?? (identity.hostScope?.trim() || null);
+  safeSetLocalStorage(
+    scopedKey(PHONE_NODE_IDENTITY_KEY, scope),
+    JSON.stringify({
+      nodeId: identity.nodeId,
+      label: identity.label,
+      ...(scope ? { hostScope: scope } : {}),
+    }),
+  );
 }
 
-export function loadDeviceGrants(): DeviceGrants {
-  const raw = safeGetLocalStorage(PHONE_NODE_GRANTS_KEY);
+export function clearPhoneNodeIdentity(
+  clientOrScope?: PhoneNodeScopeInput,
+  opts?: { readonly allowLegacyDefault?: boolean | undefined },
+): void {
+  const scope = resolvePhoneNodeHostScope(clientOrScope);
+  safeRemoveLocalStorage(scopedKey(PHONE_NODE_IDENTITY_KEY, scope));
+  safeRemoveLocalStorage(scopedKey(PHONE_NODE_EXECUTED_KEY, scope));
+  if (scope) {
+    // Also clean legacy unscoped key if it belonged to this scope OR had no hostScope
+    // (when unbinding the default/legacy identity).
+    const rawLegacy = safeGetLocalStorage(PHONE_NODE_IDENTITY_KEY);
+    if (rawLegacy) {
+      try {
+        const parsed = JSON.parse(rawLegacy) as Partial<PhoneNodeIdentity>;
+        const legacyScope = typeof parsed.hostScope === 'string' && parsed.hostScope.trim()
+          ? parsed.hostScope.trim()
+          : undefined;
+        if (legacyScope === scope || (!legacyScope && opts?.allowLegacyDefault !== false)) {
+          safeRemoveLocalStorage(PHONE_NODE_IDENTITY_KEY);
+          safeRemoveLocalStorage(PHONE_NODE_EXECUTED_KEY);
+        }
+      } catch {
+        if (opts?.allowLegacyDefault !== false) {
+          safeRemoveLocalStorage(PHONE_NODE_IDENTITY_KEY);
+          safeRemoveLocalStorage(PHONE_NODE_EXECUTED_KEY);
+        }
+      }
+    }
+  }
+}
+
+export function loadDeviceGrants(clientOrScope?: PhoneNodeScopeInput): DeviceGrants {
+  const scope = resolvePhoneNodeHostScope(clientOrScope);
+  const raw = safeGetLocalStorage(scopedKey(PHONE_NODE_GRANTS_KEY, scope));
   if (!raw) return { ...DEFAULT_DEVICE_GRANTS };
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -94,18 +258,23 @@ export function loadDeviceGrants(): DeviceGrants {
       screen: valid(parsed['screen']),
       location: valid(parsed['location']),
       clipboard: valid(parsed['clipboard']),
+      notify: valid(parsed['notify']),
     };
   } catch {
     return { ...DEFAULT_DEVICE_GRANTS };
   }
 }
 
-export function saveDeviceGrants(grants: DeviceGrants): void {
-  safeSetLocalStorage(PHONE_NODE_GRANTS_KEY, JSON.stringify(grants));
+export function saveDeviceGrants(grants: DeviceGrants, clientOrScope?: PhoneNodeScopeInput): void {
+  const scope = resolvePhoneNodeHostScope(clientOrScope);
+  safeSetLocalStorage(scopedKey(PHONE_NODE_GRANTS_KEY, scope), JSON.stringify(grants));
 }
 
-export function loadExecutedWorkMarkers(): Array<readonly [string, ExecutedWorkStatus]> {
-  const raw = safeGetLocalStorage(PHONE_NODE_EXECUTED_KEY);
+export function loadExecutedWorkMarkers(
+  clientOrScope?: PhoneNodeScopeInput,
+): Array<readonly [string, ExecutedWorkStatus]> {
+  const scope = resolvePhoneNodeHostScope(clientOrScope);
+  const raw = safeGetLocalStorage(scopedKey(PHONE_NODE_EXECUTED_KEY, scope));
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -127,8 +296,331 @@ export function loadExecutedWorkMarkers(): Array<readonly [string, ExecutedWorkS
   }
 }
 
-export function saveExecutedWorkMarkers(entries: ReadonlyArray<readonly [string, ExecutedWorkStatus]>): void {
-  safeSetLocalStorage(PHONE_NODE_EXECUTED_KEY, JSON.stringify(entries.slice(-MAX_EXECUTED_MARKERS)));
+export function saveExecutedWorkMarkers(
+  entries: ReadonlyArray<readonly [string, ExecutedWorkStatus]>,
+  clientOrScope?: PhoneNodeScopeInput,
+): void {
+  const scope = resolvePhoneNodeHostScope(clientOrScope);
+  safeSetLocalStorage(scopedKey(PHONE_NODE_EXECUTED_KEY, scope), JSON.stringify(entries.slice(-MAX_EXECUTED_MARKERS)));
+}
+
+// ─── Real Frame Capture Helpers (ImageCapture / Video + Canvas / OffscreenCanvas) ─
+
+interface ImageCaptureLike {
+  grabFrame(): Promise<ImageBitmapLike>;
+}
+
+interface ImageCaptureConstructorLike {
+  new (track: MediaStreamTrack): ImageCaptureLike;
+}
+
+interface ImageBitmapLike {
+  readonly width: number;
+  readonly height: number;
+  close?: (() => void) | undefined;
+}
+
+interface Canvas2DContextLike {
+  drawImage(image: unknown, dx: number, dy: number, dWidth: number, dHeight: number): void;
+}
+
+interface CanvasLike {
+  width: number;
+  height: number;
+  getContext(type: '2d'): Canvas2DContextLike | null;
+  toDataURL?: ((mimeType?: string, quality?: number) => string) | undefined;
+  convertToBlob?: ((options?: { readonly type?: string; readonly quality?: number }) => Promise<Blob>) | undefined;
+}
+
+interface OffscreenCanvasConstructorLike {
+  new (width: number, height: number): CanvasLike;
+}
+
+interface VideoElementLike {
+  muted: boolean;
+  playsInline: boolean;
+  srcObject: MediaStream | null;
+  readonly videoWidth: number;
+  readonly videoHeight: number;
+  readonly readyState: number;
+  play?: (() => Promise<void>) | undefined;
+  pause?: (() => void) | undefined;
+  addEventListener?: ((type: string, listener: () => void, options?: { readonly once?: boolean }) => void) | undefined;
+  removeEventListener?: ((type: string, listener: () => void) => void) | undefined;
+}
+
+function fitDimensions(
+  srcW: number,
+  srcH: number,
+  maxW: number,
+  maxH: number,
+): { readonly width: number; readonly height: number } {
+  const safeW = Math.max(1, Math.round(srcW));
+  const safeH = Math.max(1, Math.round(srcH));
+  const scale = Math.min(1, maxW / safeW, maxH / safeH);
+  return {
+    width: Math.max(1, Math.round(safeW * scale)),
+    height: Math.max(1, Math.round(safeH * scale)),
+  };
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(bytes.byteLength, i + chunkSize));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+function estimateDataUrlBytes(dataUrl: string): number {
+  const comma = dataUrl.indexOf(',');
+  if (comma === -1) return new TextEncoder().encode(dataUrl).byteLength;
+  const header = dataUrl.slice(0, comma).toLowerCase();
+  const body = dataUrl.slice(comma + 1);
+  if (header.includes(';base64')) {
+    const clean = body.replace(/\s+/g, '');
+    const padding = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
+    return Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
+  }
+  return new TextEncoder().encode(body).byteLength;
+}
+
+function createCanvasSurface(width: number, height: number): CanvasLike | null {
+  const g = globalThis as unknown as {
+    OffscreenCanvas?: OffscreenCanvasConstructorLike | undefined;
+    document?: { createElement?: ((tag: string) => unknown) | undefined } | undefined;
+  };
+  if (typeof g.document?.createElement === 'function') {
+    const el = g.document.createElement('canvas') as CanvasLike | null;
+    if (el && typeof el.getContext === 'function') {
+      el.width = width;
+      el.height = height;
+      return el;
+    }
+  }
+  if (typeof g.OffscreenCanvas === 'function') {
+    return new g.OffscreenCanvas(width, height);
+  }
+  return null;
+}
+
+async function encodeCanvasToDataUrl(
+  canvas: CanvasLike,
+  mimeType: string,
+  quality: number,
+): Promise<{ readonly imageDataUrl: string; readonly byteLength: number; readonly mimeType: string } | null> {
+  if (typeof canvas.toDataURL === 'function') {
+    const dataUrl = canvas.toDataURL(mimeType, quality);
+    if (typeof dataUrl === 'string' && dataUrl.startsWith('data:')) {
+      return {
+        imageDataUrl: dataUrl,
+        byteLength: estimateDataUrlBytes(dataUrl),
+        mimeType,
+      };
+    }
+  }
+  if (typeof canvas.convertToBlob === 'function') {
+    const blob = await canvas.convertToBlob({ type: mimeType, quality });
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const effectiveMime = blob.type || mimeType;
+    const imageDataUrl = `data:${effectiveMime};base64,${bytesToBase64(bytes)}`;
+    return {
+      imageDataUrl,
+      byteLength: bytes.byteLength,
+      mimeType: effectiveMime,
+    };
+  }
+  return null;
+}
+
+async function renderBoundedFrame(
+  source: unknown,
+  srcW: number,
+  srcH: number,
+  preferredMime: string,
+  options?: MediaCaptureOptions,
+): Promise<MediaCaptureResult> {
+  const maxW = Math.max(16, Math.trunc(options?.maxWidth ?? DEFAULT_CAPTURE_MAX_WIDTH));
+  const maxH = Math.max(16, Math.trunc(options?.maxHeight ?? DEFAULT_CAPTURE_MAX_HEIGHT));
+  const maxBytes = Math.max(1024, Math.trunc(options?.maxBytes ?? DEFAULT_CAPTURE_MAX_BYTES));
+  const initialQuality = Math.min(1, Math.max(0.1, options?.quality ?? (preferredMime === 'image/jpeg' ? DEFAULT_CAMERA_QUALITY : DEFAULT_SCREEN_QUALITY)));
+
+  let { width, height } = fitDimensions(srcW, srcH, maxW, maxH);
+  const canvas = createCanvasSurface(width, height);
+  if (!canvas) {
+    return {
+      width,
+      height,
+      mimeType: preferredMime,
+      captureUnavailableReason: 'Canvas/OffscreenCanvas rendering is unavailable in this environment.',
+    };
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx || typeof ctx.drawImage !== 'function') {
+    return {
+      width,
+      height,
+      mimeType: preferredMime,
+      captureUnavailableReason: '2D canvas rendering context is unavailable.',
+    };
+  }
+
+  ctx.drawImage(source, 0, 0, width, height);
+  let encoded = await encodeCanvasToDataUrl(canvas, preferredMime, initialQuality);
+  if (!encoded) {
+    return {
+      width,
+      height,
+      mimeType: preferredMime,
+      captureUnavailableReason: 'Canvas image serialization (toDataURL/convertToBlob) is unavailable.',
+    };
+  }
+
+  // Enforce bounded byteLength: step down JPEG quality or downscale dimensions if needed
+  if (encoded.byteLength > maxBytes) {
+    const qualitySteps = preferredMime === 'image/jpeg' ? [0.6, 0.4, 0.25] : [0.75, 0.5, 0.3];
+    const fallbackMime = preferredMime === 'image/png' ? 'image/jpeg' : preferredMime;
+    for (const q of qualitySteps) {
+      const candidate = await encodeCanvasToDataUrl(canvas, fallbackMime, q);
+      if (candidate) {
+        encoded = candidate;
+        if (encoded.byteLength <= maxBytes) break;
+      }
+    }
+    if (encoded.byteLength > maxBytes && width > 64 && height > 64) {
+      width = Math.max(32, Math.round(width * 0.5));
+      height = Math.max(32, Math.round(height * 0.5));
+      canvas.width = width;
+      canvas.height = height;
+      const scaledCtx = canvas.getContext('2d');
+      if (scaledCtx) {
+        scaledCtx.drawImage(source, 0, 0, width, height);
+        const scaled = await encodeCanvasToDataUrl(canvas, fallbackMime, 0.5);
+        if (scaled) encoded = scaled;
+      }
+    }
+  }
+
+  if (encoded.byteLength > maxBytes) {
+    return {
+      width,
+      height,
+      mimeType: encoded.mimeType,
+      captureUnavailableReason: `Captured frame (${encoded.byteLength} bytes) exceeded maxBytes budget (${maxBytes}).`,
+    };
+  }
+
+  return {
+    width,
+    height,
+    mimeType: encoded.mimeType,
+    imageDataUrl: encoded.imageDataUrl,
+    byteLength: encoded.byteLength,
+  };
+}
+
+async function waitForVideoReady(video: VideoElementLike): Promise<void> {
+  if (video.readyState >= 2) return;
+  if (typeof video.addEventListener !== 'function') return;
+  await new Promise<void>((resolve) => {
+    let done = false;
+    const finish = (): void => {
+      if (done) return;
+      done = true;
+      video.removeEventListener?.('loadeddata', finish);
+      video.removeEventListener?.('loadedmetadata', finish);
+      video.removeEventListener?.('error', finish);
+      resolve();
+    };
+    video.addEventListener?.('loadeddata', finish, { once: true });
+    video.addEventListener?.('loadedmetadata', finish, { once: true });
+    video.addEventListener?.('error', finish, { once: true });
+    if (typeof video.play === 'function') {
+      void Promise.resolve(video.play()).then(
+        () => {
+          if (video.readyState >= 2 || (video.videoWidth > 0 && video.videoHeight > 0)) {
+            finish();
+          }
+        },
+        () => {
+          // Ignore autoplay restriction errors; loadedmetadata/loadeddata will still fire
+        },
+      );
+    }
+  });
+}
+
+async function captureFrameFromStream(
+  stream: MediaStream,
+  preferredMime: 'image/jpeg' | 'image/png',
+  options?: MediaCaptureOptions,
+): Promise<MediaCaptureResult> {
+  try {
+    const track = stream.getVideoTracks()[0];
+    const settings = track?.getSettings?.();
+    const fallbackWidth = settings?.width ?? 0;
+    const fallbackHeight = settings?.height ?? 0;
+
+    // 1. Prefer ImageCapture.grabFrame() when available
+    const g = globalThis as unknown as {
+      ImageCapture?: ImageCaptureConstructorLike | undefined;
+      document?: { createElement?: ((tag: string) => unknown) | undefined } | undefined;
+    };
+    if (track && typeof g.ImageCapture === 'function') {
+      const capturer = new g.ImageCapture(track);
+      const bitmap = await capturer.grabFrame();
+      try {
+        const srcW = bitmap.width || fallbackWidth;
+        const srcH = bitmap.height || fallbackHeight;
+        if (srcW > 0 && srcH > 0) {
+          return await renderBoundedFrame(bitmap, srcW, srcH, preferredMime, options);
+        }
+      } finally {
+        bitmap.close?.();
+      }
+    }
+
+    // 2. Fall back to HTMLVideoElement + HTMLCanvasElement/OffscreenCanvas
+    if (typeof g.document?.createElement === 'function') {
+      const video = g.document.createElement('video') as VideoElementLike | null;
+      if (video) {
+        video.muted = true;
+        video.playsInline = true;
+        video.srcObject = stream;
+        try {
+          await waitForVideoReady(video);
+          const srcW = video.videoWidth || fallbackWidth;
+          const srcH = video.videoHeight || fallbackHeight;
+          if (srcW <= 0 || srcH <= 0) {
+            return {
+              width: fallbackWidth,
+              height: fallbackHeight,
+              mimeType: preferredMime,
+              captureUnavailableReason: 'Video stream produced zero-dimension frame.',
+            };
+          }
+          return await renderBoundedFrame(video, srcW, srcH, preferredMime, options);
+        } finally {
+          try { video.pause?.(); } catch { /* ignore */ }
+          video.srcObject = null;
+        }
+      }
+    }
+
+    // 3. Explicit headless / no-DOM fallback (never silently pretends an image was captured)
+    return {
+      width: fallbackWidth,
+      height: fallbackHeight,
+      mimeType: preferredMime,
+      captureUnavailableReason: 'Frame capture requires ImageCapture or DOM video/canvas APIs (unavailable in this headless environment).',
+    };
+  } finally {
+    for (const t of stream.getTracks()) {
+      try { t.stop(); } catch { /* ignore */ }
+    }
+  }
 }
 
 export function createBrowserCapabilityBindings(): PhoneNodeCapabilityBindings {
@@ -155,61 +647,188 @@ export function createBrowserCapabilityBindings(): PhoneNodeCapabilityBindings {
         );
       });
     },
-    async captureCamera(): Promise<{ readonly width: number; readonly height: number; readonly mimeType: string }> {
+    async captureCamera(options?: MediaCaptureOptions): Promise<MediaCaptureResult> {
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
         throw new Error('Camera capture API is unavailable in this browser context.');
       }
       const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-      try {
-        const track = stream.getVideoTracks()[0];
-        const settings = track?.getSettings();
-        return {
-          width: settings?.width ?? 0,
-          height: settings?.height ?? 0,
-          mimeType: 'image/jpeg',
-        };
-      } finally {
-        for (const t of stream.getTracks()) t.stop();
-      }
+      return captureFrameFromStream(stream, 'image/jpeg', options);
     },
-    async captureScreen(): Promise<{ readonly width: number; readonly height: number; readonly mimeType: string }> {
+    async captureScreen(options?: MediaCaptureOptions): Promise<MediaCaptureResult> {
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
         throw new Error('Screen capture API is unavailable in this browser context.');
       }
       const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
-      try {
-        const track = stream.getVideoTracks()[0];
-        const settings = track?.getSettings();
-        return {
-          width: settings?.width ?? 0,
-          height: settings?.height ?? 0,
-          mimeType: 'image/png',
-        };
-      } finally {
-        for (const t of stream.getTracks()) t.stop();
-      }
+      return captureFrameFromStream(stream, 'image/png', options);
     },
+    async sendNotification(params?: PhoneNodeNotifyParams): Promise<PhoneNodeNotifyResult> {
+      if (typeof Notification === 'undefined') {
+        throw new Error('Notification API is unavailable in this browser context.');
+      }
+      let permission: NotificationPermission = Notification.permission;
+      if (permission === 'default' && typeof Notification.requestPermission === 'function') {
+        permission = await Notification.requestPermission();
+      }
+      if (permission !== 'granted') {
+        throw new Error(`Notification permission is "${permission}".`);
+      }
+      const title = typeof params?.title === 'string' && params.title.trim()
+        ? params.title.trim()
+        : 'GoodVibes';
+      const body = typeof params?.body === 'string' ? params.body : undefined;
+      const tag = typeof params?.tag === 'string' ? params.tag : undefined;
+      new Notification(title, {
+        ...(body !== undefined ? { body } : {}),
+        ...(tag !== undefined ? { tag } : {}),
+      });
+      return {
+        delivered: true,
+        title,
+        ...(body !== undefined ? { body } : {}),
+        ...(tag !== undefined ? { tag } : {}),
+      };
+    },
+  };
+}
+
+function extractMediaCaptureOptions(params?: Readonly<Record<string, unknown>>): MediaCaptureOptions | undefined {
+  if (!params) return undefined;
+  const maxWidth = typeof params['maxWidth'] === 'number' && Number.isFinite(params['maxWidth']) ? params['maxWidth'] : undefined;
+  const maxHeight = typeof params['maxHeight'] === 'number' && Number.isFinite(params['maxHeight']) ? params['maxHeight'] : undefined;
+  const quality = typeof params['quality'] === 'number' && Number.isFinite(params['quality']) ? params['quality'] : undefined;
+  const maxBytes = typeof params['maxBytes'] === 'number' && Number.isFinite(params['maxBytes']) ? params['maxBytes'] : undefined;
+  if (maxWidth === undefined && maxHeight === undefined && quality === undefined && maxBytes === undefined) {
+    return undefined;
+  }
+  return { maxWidth, maxHeight, quality, maxBytes };
+}
+
+function extractNotifyParams(params?: Readonly<Record<string, unknown>>): PhoneNodeNotifyParams | undefined {
+  if (!params) return undefined;
+  const title = typeof params['title'] === 'string' ? params['title'] : undefined;
+  const body = typeof params['body'] === 'string' ? params['body'] : undefined;
+  const tag = typeof params['tag'] === 'string' ? params['tag'] : undefined;
+  if (title === undefined && body === undefined && tag === undefined) return undefined;
+  return { title, body, tag };
+}
+
+function normalizeCapabilityName(raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw;
+  const trimmed = raw.trim().toLowerCase();
+  if (DEVICE_CAPABILITY_SET.has(trimmed)) return trimmed;
+  const stripped = trimmed.replace(/^(?:phone|device)\./, '');
+  if (DEVICE_CAPABILITY_SET.has(stripped)) return stripped;
+  return raw;
+}
+
+export function parseDispatchEnvelope(rawEnvelope: unknown): {
+  readonly eventType: PhoneNodeDispatchEventType;
+  readonly workId: string;
+  readonly rawCapability: unknown;
+  readonly targetDeviceId?: string | undefined;
+  readonly hostScope?: string | undefined;
+  readonly params?: Readonly<Record<string, unknown>> | undefined;
+} | null {
+  if (!rawEnvelope || typeof rawEnvelope !== 'object' || Array.isArray(rawEnvelope)) return null;
+  const top = rawEnvelope as Record<string, unknown>;
+  let candidate: Record<string, unknown> = top;
+  if (top['event'] && typeof top['event'] === 'object' && !Array.isArray(top['event'])) {
+    candidate = top['event'] as Record<string, unknown>;
+  } else if (top['data'] && typeof top['data'] === 'object' && !Array.isArray(top['data'])) {
+    candidate = top['data'] as Record<string, unknown>;
+  }
+
+  const rawType = candidate['type'] ?? candidate['event'] ?? candidate['kind'];
+  const effectiveType = rawType === 'goodvibes:phone-command' || rawType === 'goodvibes-phone-command'
+    ? (candidate['event'] === 'node.dispatch' || candidate['kind'] === 'node.dispatch' ? 'node.dispatch' : 'phone.command')
+    : rawType;
+  if (effectiveType !== 'phone.command' && effectiveType !== 'node.dispatch') return null;
+  const eventType: PhoneNodeDispatchEventType = effectiveType;
+
+  // Support EventSink/WS envelopes where fields live under `payload`
+  const payloadObj = candidate['payload'] && typeof candidate['payload'] === 'object' && !Array.isArray(candidate['payload'])
+    ? (candidate['payload'] as Record<string, unknown>)
+    : undefined;
+
+  const workIdRaw = candidate['commandId'] ?? candidate['workId'] ?? candidate['id']
+    ?? payloadObj?.['commandId'] ?? payloadObj?.['workId'] ?? payloadObj?.['id'];
+  if (typeof workIdRaw !== 'string' || !workIdRaw.trim()) return null;
+
+  const targetRaw = candidate['deviceId'] ?? candidate['targetDeviceId'] ?? candidate['targetNodeId'] ?? candidate['nodeId']
+    ?? payloadObj?.['deviceId'] ?? payloadObj?.['targetDeviceId'] ?? payloadObj?.['targetNodeId'] ?? payloadObj?.['nodeId'];
+  const targetDeviceId = typeof targetRaw === 'string' && targetRaw.trim() ? targetRaw.trim() : undefined;
+
+  const hostScopeRaw = candidate['hostScope'] ?? candidate['daemonOrigin']
+    ?? payloadObj?.['hostScope'] ?? payloadObj?.['daemonOrigin']
+    ?? top['hostScope'] ?? top['daemonOrigin'];
+  const hostScope = typeof hostScopeRaw === 'string' && hostScopeRaw.trim() ? hostScopeRaw.trim() : undefined;
+
+  const rawParams = candidate['args'] ?? candidate['params']
+    ?? payloadObj?.['args'] ?? payloadObj?.['params']
+    ?? (candidate['command'] !== undefined || candidate['capability'] !== undefined ? payloadObj : undefined);
+  const params = rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams)
+    ? (rawParams as Readonly<Record<string, unknown>>)
+    : undefined;
+
+  const rawCapability = normalizeCapabilityName(
+    candidate['command'] ?? candidate['capability'] ?? payloadObj?.['command'] ?? payloadObj?.['capability'],
+  );
+
+  return {
+    eventType,
+    workId: workIdRaw.trim(),
+    rawCapability,
+    ...(targetDeviceId !== undefined ? { targetDeviceId } : {}),
+    ...(hostScope !== undefined ? { hostScope } : {}),
+    ...(params !== undefined ? { params } : {}),
   };
 }
 
 /**
  * Idempotent phone-node capability runner with persisted executed-work markers,
- * per-capability DeviceGrants enforcement, and bounded operator activity log.
+ * per-capability DeviceGrants enforcement, real daemon dispatch subscription,
+ * and bounded operator activity log.
  */
 export class PhoneNodeExecutor {
   private readonly executed = new Map<string, { readonly status: ExecutedWorkStatus; readonly result?: unknown; readonly error?: string | undefined }>();
   private readonly activity: PhoneNodeActivity[] = [];
+  private readonly listeners = new Set<() => void>();
+  private readonly hostScope: string | null;
+  private readonly persistMarkers: (entries: ReadonlyArray<readonly [string, ExecutedWorkStatus]>) => void;
   private grants: DeviceGrants;
 
   constructor(
-    initialGrants?: DeviceGrants,
+    initialGrants?: Partial<DeviceGrants>,
     private readonly bindings: PhoneNodeCapabilityBindings = createBrowserCapabilityBindings(),
-    private readonly persistMarkers: (entries: ReadonlyArray<readonly [string, ExecutedWorkStatus]>) => void = saveExecutedWorkMarkers,
-    seedMarkers: ReadonlyArray<readonly [string, ExecutedWorkStatus]> = loadExecutedWorkMarkers(),
+    persistMarkers?: (entries: ReadonlyArray<readonly [string, ExecutedWorkStatus]>) => void,
+    seedMarkers?: ReadonlyArray<readonly [string, ExecutedWorkStatus]>,
+    hostScope?: string | null,
   ) {
-    this.grants = initialGrants ? { ...initialGrants } : loadDeviceGrants();
-    for (const [id, status] of seedMarkers.slice(-MAX_EXECUTED_MARKERS)) {
+    this.hostScope = hostScope ? resolvePhoneNodeHostScope(hostScope) : null;
+    this.persistMarkers = persistMarkers ?? ((entries) => saveExecutedWorkMarkers(entries, this.hostScope));
+    this.grants = initialGrants
+      ? { ...DEFAULT_DEVICE_GRANTS, ...initialGrants }
+      : loadDeviceGrants(this.hostScope);
+    const effectiveSeed = seedMarkers ?? loadExecutedWorkMarkers(this.hostScope);
+    for (const [id, status] of effectiveSeed.slice(-MAX_EXECUTED_MARKERS)) {
       this.executed.set(id, { status });
+    }
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notifyListeners(): void {
+    for (const fn of [...this.listeners]) {
+      try {
+        fn();
+      } catch {
+        // Isolate observer errors
+      }
     }
   }
 
@@ -219,7 +838,8 @@ export class PhoneNodeExecutor {
 
   setGrant(cap: DeviceCapabilityId, decision: DeviceGrantDecision): DeviceGrants {
     this.grants = { ...this.grants, [cap]: decision };
-    saveDeviceGrants(this.grants);
+    saveDeviceGrants(this.grants, this.hostScope);
+    this.notifyListeners();
     return this.grants;
   }
 
@@ -234,6 +854,7 @@ export class PhoneNodeExecutor {
   clearExecutedMarkers(): void {
     this.executed.clear();
     this.persistMarkers([]);
+    this.notifyListeners();
   }
 
   private recordActivity(entry: PhoneNodeActivity): void {
@@ -241,6 +862,7 @@ export class PhoneNodeExecutor {
     if (this.activity.length > MAX_ACTIVITY_ENTRIES) {
       this.activity.length = MAX_ACTIVITY_ENTRIES;
     }
+    this.notifyListeners();
   }
 
   private saveMarkers(): void {
@@ -254,6 +876,7 @@ export class PhoneNodeExecutor {
   async executeWork(
     item: PhoneNodeWorkItem,
     confirmAsk?: (cap: DeviceCapabilityId) => Promise<boolean>,
+    options?: { readonly forceAsk?: boolean | undefined },
   ): Promise<PhoneNodeWorkOutcome> {
     const existing = this.executed.get(item.workId);
     if (existing) {
@@ -279,7 +902,7 @@ export class PhoneNodeExecutor {
       return { workId: item.workId, status: 'failed', deduplicated: false, error };
     }
 
-    if (grant === 'ask') {
+    if (grant === 'ask' || options?.forceAsk === true) {
       const approved = confirmAsk ? await confirmAsk(item.capability) : false;
       if (!approved) {
         const error = `Capability "${item.capability}" requires operator confirmation on this device.`;
@@ -300,10 +923,15 @@ export class PhoneNodeExecutor {
         result = await this.bindings.getLocation();
       } else if (item.capability === 'camera') {
         if (!this.bindings.captureCamera) throw new Error('Camera binding unavailable');
-        result = await this.bindings.captureCamera();
-      } else {
+        result = await this.bindings.captureCamera(extractMediaCaptureOptions(item.params));
+      } else if (item.capability === 'screen') {
         if (!this.bindings.captureScreen) throw new Error('Screen binding unavailable');
-        result = await this.bindings.captureScreen();
+        result = await this.bindings.captureScreen(extractMediaCaptureOptions(item.params));
+      } else if (item.capability === 'notify') {
+        if (!this.bindings.sendNotification) throw new Error('Notification binding unavailable');
+        result = await this.bindings.sendNotification(extractNotifyParams(item.params));
+      } else {
+        throw new Error(`Unsupported device capability "${String(item.capability)}"`);
       }
       this.executed.set(item.workId, { status: 'completed', result });
       this.saveMarkers();
@@ -329,4 +957,330 @@ export class PhoneNodeExecutor {
       return { workId: item.workId, status: 'failed', deduplicated: false, error };
     }
   }
+
+  private dispatchRawCommand(
+    client: PhoneNodeDispatchClient,
+    rawEnvelope: unknown,
+    opts: Omit<AttachDaemonDispatchOptions, 'executor'> | undefined,
+    inFlight: Set<string>,
+    isDetached: () => boolean,
+  ): Promise<boolean> {
+    if (isDetached()) return Promise.resolve(false);
+    const parsed = parseDispatchEnvelope(rawEnvelope);
+    if (!parsed) return Promise.resolve(false);
+
+    const attachedScope = opts?.hostScope
+      ? resolvePhoneNodeHostScope(opts.hostScope)
+      : typeof client.getActiveRoute === 'function'
+        ? resolvePhoneNodeHostScope(client as Pick<GoodVibesClient, 'getActiveRoute'>)
+        : this.hostScope;
+    const explicit = opts?.nodeId?.trim() || opts?.deviceId?.trim();
+    const localNodeId = explicit || loadPhoneNodeIdentity(attachedScope)?.nodeId;
+
+    // Require BOTH a local bound device ID and an explicit matching targetDeviceId on every command;
+    // untargeted envelopes can never execute local capabilities.
+    if (!localNodeId || !parsed.targetDeviceId || parsed.targetDeviceId !== localNodeId) {
+      return Promise.resolve(false);
+    }
+
+    if (parsed.hostScope && attachedScope) {
+      const envelopeScope = resolvePhoneNodeHostScope(parsed.hostScope);
+      if (envelopeScope && envelopeScope !== attachedScope) {
+        return Promise.resolve(false);
+      }
+    }
+
+    if (inFlight.has(parsed.workId)) {
+      return Promise.resolve(false);
+    }
+
+    const rpcMethod: PhoneNodeResultRpcMethod = opts?.resultRpcMethod
+      ?? (parsed.eventType === 'node.dispatch' ? 'device.commandResult' : 'phone.commandResult');
+
+    if (!isDeviceCapabilityId(parsed.rawCapability)) {
+      const error = `Unsupported phone-node capability "${String(parsed.rawCapability)}"`;
+      inFlight.add(parsed.workId);
+      return client.call(
+        rpcMethod,
+        {
+          commandId: parsed.workId,
+          ok: false,
+          error,
+          ...(localNodeId ? { deviceId: localNodeId } : {}),
+        },
+        `phone_cmd_res_${parsed.workId}`,
+      ).then(
+        () => true,
+        () => false,
+      ).finally(() => {
+        inFlight.delete(parsed.workId);
+      });
+    }
+
+    const command: PhoneNodeDispatchCommand = {
+      eventType: parsed.eventType,
+      workId: parsed.workId,
+      capability: parsed.rawCapability,
+      ...(parsed.targetDeviceId !== undefined ? { targetDeviceId: parsed.targetDeviceId } : {}),
+      ...(parsed.params !== undefined ? { params: parsed.params } : {}),
+    };
+
+    inFlight.add(command.workId);
+    return (async (): Promise<boolean> => {
+      try {
+        const outcome = await this.executeWork(
+          {
+            workId: command.workId,
+            capability: command.capability,
+            ...(command.params ? { params: command.params } : {}),
+          },
+          opts?.confirmAsk ? (cap) => opts.confirmAsk!(cap, command) : undefined,
+          opts?.requireConsentOnDispatch ? { forceAsk: true } : undefined,
+        );
+        try {
+          opts?.onOutcome?.(outcome, command);
+        } catch {
+          // Observer error never blocks RPC result reporting
+        }
+        if (isDetached()) {
+          return false;
+        }
+        await client.call(
+          rpcMethod,
+          {
+            commandId: outcome.workId,
+            ok: outcome.status === 'completed',
+            ...(outcome.result !== undefined ? { output: outcome.result } : {}),
+            ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+            ...(localNodeId ? { deviceId: localNodeId } : {}),
+          },
+          `phone_cmd_res_${outcome.workId}`,
+        );
+        return true;
+      } catch (err) {
+        const errorObj = err instanceof Error ? err : new Error(String(err));
+        try {
+          opts?.onReportError?.(errorObj, command);
+        } catch {
+          // Ignore observer errors
+        }
+        return false;
+      } finally {
+        inFlight.delete(command.workId);
+      }
+    })();
+  }
+
+  /**
+   * Poll `phone.pendingCommands` on the daemon and execute/report any queued commands
+   * targeting this phone node (covers offline/backgrounded push wakeups and reconnects).
+   */
+  async drainPendingCommands(
+    client: PhoneNodeDispatchClient,
+    opts?: Omit<AttachDaemonDispatchOptions, 'executor'>,
+    inFlight: Set<string> = new Set<string>(),
+    isDetached: () => boolean = () => false,
+  ): Promise<number> {
+    if (isDetached()) return 0;
+    const attachedScope = opts?.hostScope
+      ? resolvePhoneNodeHostScope(opts.hostScope)
+      : typeof client.getActiveRoute === 'function'
+        ? resolvePhoneNodeHostScope(client as Pick<GoodVibesClient, 'getActiveRoute'>)
+        : this.hostScope;
+    const explicit = opts?.nodeId?.trim() || opts?.deviceId?.trim();
+    const localNodeId = explicit || loadPhoneNodeIdentity(attachedScope)?.nodeId;
+    if (!localNodeId) return 0;
+    const res = await client.call<{ readonly commands?: readonly unknown[] }>(
+      'phone.pendingCommands',
+      { deviceId: localNodeId },
+    );
+    const commands = Array.isArray(res?.commands) ? res.commands : [];
+    let dispatched = 0;
+    for (const rawCmd of commands) {
+      if (isDetached()) break;
+      const handled = await this.dispatchRawCommand(client, rawCmd, opts, inFlight, isDetached);
+      if (handled) dispatched += 1;
+    }
+    return dispatched;
+  }
+
+  /**
+   * Subscribe to daemon `phone.command` / `node.dispatch` events targeting this device,
+   * poll `phone.pendingCommands` on connect/wake/push wakeup, enforce explicit per-capability
+   * consent, execute the requested capability, and report the structured outcome back via
+   * daemon-compatible RPC (`phone.commandResult` / `device.commandResult` using `{ commandId, ok, output?, error?, deviceId? }`).
+   */
+  attachDaemonDispatch(
+    client: PhoneNodeDispatchClient,
+    opts?: Omit<AttachDaemonDispatchOptions, 'executor'>,
+  ): () => void {
+    let detached = false;
+    const inFlight = new Set<string>();
+    const isDetached = (): boolean => detached;
+
+    const triggerDrain = (): void => {
+      if (detached) return;
+      void this.drainPendingCommands(client, opts, inFlight, isDetached).catch(() => {});
+    };
+
+    const unsubscribe = client.subscribeEvents((rawEnvelope) => {
+      void this.dispatchRawCommand(client, rawEnvelope, opts, inFlight, isDetached);
+    });
+
+    if (opts?.drainOnAttach !== false) {
+      triggerDrain();
+    }
+
+    const cleanups: Array<() => void> = [];
+    if (opts?.listenWakeEvents !== false) {
+      const g = globalThis as unknown as {
+        window?: {
+          addEventListener?: ((type: string, cb: () => void) => void) | undefined;
+          removeEventListener?: ((type: string, cb: () => void) => void) | undefined;
+        } | undefined;
+        document?: {
+          visibilityState?: string | undefined;
+          addEventListener?: ((type: string, cb: () => void) => void) | undefined;
+          removeEventListener?: ((type: string, cb: () => void) => void) | undefined;
+        } | undefined;
+        navigator?: {
+          serviceWorker?: {
+            addEventListener?: ((type: string, cb: (ev: MessageEvent) => void) => void) | undefined;
+            removeEventListener?: ((type: string, cb: (ev: MessageEvent) => void) => void) | undefined;
+          } | undefined;
+        } | undefined;
+      };
+      const onWake = (): void => triggerDrain();
+      const onVisibility = (): void => {
+        if (g.document?.visibilityState === 'visible') {
+          triggerDrain();
+        }
+      };
+      const onSwMessage = (ev: MessageEvent): void => {
+        if (detached) return;
+        const data = ev.data as Record<string, unknown> | null | undefined;
+        if (!data || typeof data !== 'object') return;
+        if (!matchesCurrentSwScope(data['swScope'])) {
+          return;
+        }
+        const attachedScope = opts?.hostScope
+          ? resolvePhoneNodeHostScope(opts.hostScope)
+          : typeof client.getActiveRoute === 'function'
+            ? resolvePhoneNodeHostScope(client as Pick<GoodVibesClient, 'getActiveRoute'>)
+            : this.hostScope;
+        const rawMsgScope = typeof data['hostScope'] === 'string' && data['hostScope'].trim()
+          ? data['hostScope'].trim()
+          : typeof data['daemonOrigin'] === 'string' && data['daemonOrigin'].trim()
+            ? data['daemonOrigin'].trim()
+            : undefined;
+        const msgScope = rawMsgScope ? resolvePhoneNodeHostScope(rawMsgScope) : null;
+        if (attachedScope) {
+          if (msgScope && msgScope !== attachedScope) {
+            return;
+          }
+          if (!msgScope) {
+            const ownerScope = getPushOwnerScope();
+            const isPushOwner = opts?.isPushOwnerHost !== undefined
+              ? opts.isPushOwnerHost
+              : (ownerScope ? ownerScope === attachedScope : isPushOwnedByClient(attachedScope));
+            if (!isPushOwner) {
+              return;
+            }
+          }
+        } else if (opts?.isPushOwnerHost === false) {
+          return;
+        }
+        // SECURITY: Never execute commands directly from Service Worker push postMessage
+        // payloads (non-admin paired devices can dispatch arbitrary push data via
+        // `remote.dispatchPush`). Treat SW messages strictly as wakeup signals and
+        // pull daemon-authorized commands exclusively via `phone.pendingCommands`.
+        if (
+          data['type'] === 'goodvibes:phone-command'
+          || data['type'] === 'goodvibes-phone-command'
+          || data['kind'] === 'phone.command'
+          || data['event'] === 'phone.command'
+          || data['kind'] === 'node.dispatch'
+          || data['event'] === 'node.dispatch'
+          || parseDispatchEnvelope(data) !== null
+        ) {
+          triggerDrain();
+        }
+      };
+      if (typeof g.window?.addEventListener === 'function') {
+        g.window.addEventListener('focus', onWake);
+        g.window.addEventListener('online', onWake);
+        cleanups.push(() => {
+          g.window?.removeEventListener?.('focus', onWake);
+          g.window?.removeEventListener?.('online', onWake);
+        });
+      }
+      if (typeof g.document?.addEventListener === 'function') {
+        g.document.addEventListener('visibilitychange', onVisibility);
+        cleanups.push(() => {
+          g.document?.removeEventListener?.('visibilitychange', onVisibility);
+        });
+      }
+      if (typeof g.navigator?.serviceWorker?.addEventListener === 'function') {
+        g.navigator.serviceWorker.addEventListener('message', onSwMessage);
+        cleanups.push(() => {
+          g.navigator?.serviceWorker?.removeEventListener?.('message', onSwMessage);
+        });
+      }
+    }
+
+    return () => {
+      if (detached) return;
+      detached = true;
+      unsubscribe();
+      for (const cleanup of cleanups) {
+        try { cleanup(); } catch { /* ignore */ }
+      }
+    };
+  }
+}
+
+const sharedPhoneNodeExecutors = new Map<string, PhoneNodeExecutor>();
+
+/**
+ * Return a host-scoped singleton `PhoneNodeExecutor` shared between `App.tsx`
+ * (live daemon dispatch) and `PhoneNodeView.tsx` (operator grants & activity log) so
+ * grant revocations and unbind actions take effect immediately without cross-host leakage.
+ */
+export function getSharedPhoneNodeExecutor(clientOrScope?: PhoneNodeScopeInput): PhoneNodeExecutor {
+  const scope = resolvePhoneNodeHostScope(clientOrScope);
+  const key = scope ?? '__default__';
+  let existing = sharedPhoneNodeExecutors.get(key);
+  if (!existing) {
+    existing = new PhoneNodeExecutor(undefined, undefined, undefined, undefined, scope);
+    sharedPhoneNodeExecutors.set(key, existing);
+  }
+  return existing;
+}
+
+/** Reset the shared singleton map (intended for isolated unit tests). */
+export function resetSharedPhoneNodeExecutorForTests(): void {
+  sharedPhoneNodeExecutors.clear();
+}
+
+/**
+ * Standalone helper to attach daemon `phone.command` / `node.dispatch` dispatch handling
+ * using an existing or fresh `PhoneNodeExecutor`.
+ */
+export function attachDaemonDispatch(
+  client: PhoneNodeDispatchClient,
+  opts?: AttachDaemonDispatchOptions,
+): () => void {
+  const executor = opts?.executor ?? new PhoneNodeExecutor();
+  return executor.attachDaemonDispatch(client, opts);
+}
+
+/**
+ * Standalone helper to poll and execute queued `phone.pendingCommands` on connect/wake.
+ */
+export function drainPendingPhoneCommands(
+  client: PhoneNodeDispatchClient,
+  opts?: AttachDaemonDispatchOptions,
+): Promise<number> {
+  const executor = opts?.executor ?? new PhoneNodeExecutor();
+  return executor.drainPendingCommands(client, opts);
 }

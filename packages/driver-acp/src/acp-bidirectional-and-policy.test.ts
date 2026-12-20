@@ -85,8 +85,9 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
     expect(permissionOutcomeFor(opts, { approved: true, scope: 'once' })).toEqual({
       outcome: { outcome: 'selected', optionId: 'allow-once' },
     });
+    // H7: Even for session/workspace/always scopes, external ACP agents MUST ONLY receive `allow_once`
     expect(permissionOutcomeFor(opts, { approved: true, scope: 'session' })).toEqual({
-      outcome: { outcome: 'selected', optionId: 'allow-always' },
+      outcome: { outcome: 'selected', optionId: 'allow-once' },
     });
     expect(permissionOutcomeFor(opts, { approved: false, scope: 'once' })).toEqual({
       outcome: { outcome: 'selected', optionId: 'reject-once' },

@@ -2,6 +2,7 @@ import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
+  assertSafeServiceBaseUrlResolved,
   isCloudMetadataHost,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStrict,
@@ -15,7 +16,14 @@ import {
   MAX_CLOUDFLARE_RESPONSE_BYTES,
   MAX_DISCOVERY_ITEMS,
 } from './constants.ts';
-import { assertCloudflareSlug, assertValidDnsRecordName, assertValidHostname, assertValidWorkerName, cleanString } from './hostnames.ts';
+import {
+  assertCloudflareSlug,
+  assertValidDnsRecordName,
+  assertValidHostname,
+  assertValidTunnelIngressHostname,
+  assertValidWorkerName,
+  cleanString,
+} from './hostnames.ts';
 import {
   CloudflareControlPlaneError,
   type CloudflareAccessAppInput,
@@ -45,6 +53,39 @@ const DEFAULT_PAGINATED_MAX_ITEMS = MAX_DISCOVERY_ITEMS + 1;
 const PERMISSION_GROUPS_MAX_ITEMS = 2_000;
 const HTTP_STATUS_SERVICE_RE = /^http_status:[1-5]\d\d$/;
 const ALLOWED_NON_HTTP_INGRESS_PROTOCOLS: ReadonlySet<string> = new Set(['tcp:', 'ssh:', 'rdp:', 'ws:', 'wss:']);
+const ACCESS_POLICY_PRESERVED_KEYS: ReadonlySet<string> = new Set([
+  'include',
+  'exclude',
+  'require',
+  'service_token',
+  'any_valid_service_token',
+  'token_id',
+]);
+
+function redactAccessPolicyResult<T>(value: T, secrets: readonly string[]): T {
+  const walk = (node: unknown): unknown => {
+    if (typeof node === 'string') {
+      return redactLocalText(node, secrets);
+    }
+    if (Array.isArray(node)) {
+      return node.map((item) => walk(item));
+    }
+    if (node && typeof node === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        if (ACCESS_POLICY_PRESERVED_KEYS.has(k)) {
+          out[k] = walk(v);
+        } else {
+          const redacted = redactValue({ [k]: v }, 'local', { secretValues: secrets }) as Record<string, unknown>;
+          out[k] = redacted[k];
+        }
+      }
+      return out;
+    }
+    return node;
+  };
+  return walk(value) as T;
+}
 
 /**
  * Strictly validate a Cloudflare Tunnel ingress `rule.service` target:
@@ -64,6 +105,13 @@ export function validateTunnelIngressService(rawService: string): string {
       400,
     );
   }
+  if (/[\x00-\x1f\x7f]/.test(service)) {
+    throw new CloudflareControlPlaneError(
+      'Control characters are not allowed in ingress.service',
+      'CLOUDFLARE_INVALID_INGRESS',
+      400,
+    );
+  }
   if (HTTP_STATUS_SERVICE_RE.test(service) || service === 'hello_world' || service === 'bastion') {
     return service;
   }
@@ -73,7 +121,7 @@ export function validateTunnelIngressService(rawService: string): string {
     parsed = new URL(service);
   } catch {
     throw new CloudflareControlPlaneError(
-      `Invalid tunnel ingress service target "${service}"`,
+      `Invalid tunnel ingress service target "${redactLocalText(service)}"`,
       'CLOUDFLARE_INVALID_INGRESS',
       400,
     );
@@ -84,7 +132,7 @@ export function validateTunnelIngressService(rawService: string): string {
       return assertSafeServiceBaseUrl(service, 'ingress.service');
     } catch (err) {
       throw new CloudflareControlPlaneError(
-        err instanceof Error ? err.message : String(err),
+        redactLocalText(err instanceof Error ? err.message : String(err)),
         'CLOUDFLARE_INVALID_INGRESS',
         400,
       );
@@ -92,6 +140,13 @@ export function validateTunnelIngressService(rawService: string): string {
   }
 
   if (ALLOWED_NON_HTTP_INGRESS_PROTOCOLS.has(parsed.protocol)) {
+    if (/[\\?#\s]/.test(service)) {
+      throw new CloudflareControlPlaneError(
+        'Backslashes, query parameters, fragments, and whitespace are not allowed in non-HTTP ingress.service',
+        'CLOUDFLARE_INVALID_INGRESS',
+        400,
+      );
+    }
     if (parsed.username || parsed.password) {
       throw new CloudflareControlPlaneError(
         'Embedded credentials are not allowed in ingress.service',
@@ -108,21 +163,21 @@ export function validateTunnelIngressService(rawService: string): string {
     }
     if (!parsed.hostname) {
       throw new CloudflareControlPlaneError(
-        `Tunnel ingress service "${service}" must specify a host`,
+        `Tunnel ingress service "${redactLocalText(service)}" must specify a host`,
         'CLOUDFLARE_INVALID_INGRESS',
         400,
       );
     }
     if (parsed.hostname.includes('%')) {
       throw new CloudflareControlPlaneError(
-        `Percent-encoded characters are not allowed in ingress.service host: ${parsed.hostname}`,
+        `Percent-encoded characters are not allowed in ingress.service host: ${redactLocalText(parsed.hostname)}`,
         'CLOUDFLARE_INVALID_INGRESS',
         400,
       );
     }
     if (isCloudMetadataHost(parsed.hostname)) {
       throw new CloudflareControlPlaneError(
-        `Blocked cloud metadata host in ingress.service: ${parsed.hostname}`,
+        `Blocked cloud metadata host in ingress.service: ${redactLocalText(parsed.hostname)}`,
         'CLOUDFLARE_INVALID_INGRESS',
         400,
       );
@@ -131,19 +186,65 @@ export function validateTunnelIngressService(rawService: string): string {
       assertSafeServiceBaseUrl(`http://${parsed.host}`, 'ingress.service');
     } catch (err) {
       throw new CloudflareControlPlaneError(
-        err instanceof Error ? err.message : String(err),
+        redactLocalText(err instanceof Error ? err.message : String(err)),
         'CLOUDFLARE_INVALID_INGRESS',
         400,
       );
     }
-    return service;
+    const normalizedPath = parsed.pathname === '/' ? '' : parsed.pathname;
+    return `${parsed.protocol}//${parsed.host}${normalizedPath}`;
   }
 
   throw new CloudflareControlPlaneError(
-    `Unsupported tunnel ingress service scheme "${parsed.protocol}"`,
+    `Unsupported tunnel ingress service scheme "${redactLocalText(parsed.protocol)}"`,
     'CLOUDFLARE_INVALID_INGRESS',
     400,
   );
+}
+
+/**
+ * Validate a Cloudflare Tunnel ingress `rule.service` target BOTH syntactically and against
+ * DNS-resolved cloud metadata (IMDS) IP addresses for all network URL schemes
+ * (`http:`, `https:`, `tcp:`, `ssh:`, `rdp:`, `ws:`, `wss:`).
+ */
+export async function validateTunnelIngressServiceResolved(
+  rawService: string,
+  options?: {
+    readonly dnsLookupFn?: DnsLookupFn | undefined;
+    readonly extraSecrets?: readonly string[] | undefined;
+  },
+): Promise<string> {
+  const extraSecrets = options?.extraSecrets ?? [];
+  let normalized: string;
+  try {
+    normalized = validateTunnelIngressService(rawService);
+  } catch (err) {
+    const safeMsg = redactLocalText(err instanceof Error ? err.message : String(err), extraSecrets);
+    if (err instanceof CloudflareControlPlaneError) {
+      throw new CloudflareControlPlaneError(safeMsg, err.code, err.status);
+    }
+    throw new CloudflareControlPlaneError(safeMsg, 'CLOUDFLARE_INVALID_INGRESS', 400);
+  }
+
+  if (HTTP_STATUS_SERVICE_RE.test(normalized) || normalized === 'hello_world' || normalized === 'bastion') {
+    return normalized;
+  }
+
+  const parsed = new URL(normalized);
+  const lookupOpts = options?.dnsLookupFn ? { dnsLookupFn: options.dnsLookupFn } : undefined;
+  try {
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return await assertSafeServiceBaseUrlResolved(normalized, 'ingress.service', lookupOpts);
+    }
+    if (ALLOWED_NON_HTTP_INGRESS_PROTOCOLS.has(parsed.protocol)) {
+      await assertSafeServiceBaseUrlResolved(`http://${parsed.host}`, 'ingress.service', lookupOpts);
+      return normalized;
+    }
+    return normalized;
+  } catch (err) {
+    const safeMsg = redactLocalText(err instanceof Error ? err.message : String(err), extraSecrets);
+    throw new CloudflareControlPlaneError(safeMsg, 'CLOUDFLARE_INVALID_INGRESS', 400);
+  }
 }
 
 /**
@@ -194,12 +295,18 @@ interface CloudflareEnvelope {
   };
 }
 
+export interface CloudflareCreatedUserTokenPolicy {
+  readonly effect?: string | undefined;
+  readonly resources?: Readonly<Record<string, unknown>> | undefined;
+  readonly permission_groups?: readonly { readonly id?: string }[] | undefined;
+}
+
 export interface CloudflareCreatedUserToken {
   readonly id: string;
   readonly name: string;
   readonly status?: string | undefined;
   readonly value?: string | undefined;
-  readonly policies?: readonly { readonly permission_groups?: readonly { readonly id?: string }[] }[] | undefined;
+  readonly policies?: readonly CloudflareCreatedUserTokenPolicy[] | undefined;
 }
 
 export class CloudflareApiClient {
@@ -346,7 +453,8 @@ export class CloudflareApiClient {
               .filter(Boolean)
               .join('; ') || `HTTP ${resp.status}`
           : `HTTP ${resp.status}`;
-        throw new CloudflareControlPlaneError(`Cloudflare API error: ${msg}`, 'CLOUDFLARE_API_ERROR', resp.status || 502);
+        const errorStatus = !resp.ok && resp.status >= 400 ? resp.status : 502;
+        throw new CloudflareControlPlaneError(`Cloudflare API error: ${msg}`, 'CLOUDFLARE_API_ERROR', errorStatus);
       }
 
       const rawResult = envelope.result ?? {};
@@ -489,7 +597,7 @@ export class CloudflareApiClient {
       name?: string;
       status?: string;
       value?: string;
-      policies?: Array<{ permission_groups?: Array<{ id?: string }> }>;
+      policies?: CloudflareCreatedUserTokenPolicy[];
     }>('/user/tokens', {
       method: 'POST',
       preserveSecretsInResult: true,
@@ -663,15 +771,43 @@ export class CloudflareApiClient {
         400,
       );
     }
-    for (const rule of config.ingress) {
-      if (rule.hostname !== undefined) {
-        assertValidHostname(rule.hostname, 'tunnel ingress hostname');
+    const normalizedIngress: CloudflareTunnelIngressRule[] = [];
+    const extraSecrets = this.secretList();
+    for (let i = 0; i < config.ingress.length; i += 1) {
+      const rule = config.ingress[i]!;
+      const isLast = i === config.ingress.length - 1;
+      if (!isLast && rule.hostname === undefined && rule.path === undefined) {
+        throw new CloudflareControlPlaneError(
+          'Tunnel ingress configuration cannot contain a catch-all rule (without hostname or path) before the final rule',
+          'CLOUDFLARE_INVALID_INGRESS',
+          400,
+        );
       }
-      validateTunnelIngressService(rule.service);
+      if (rule.path !== undefined && !cleanString(rule.path)) {
+        throw new CloudflareControlPlaneError(
+          'Tunnel ingress rule path cannot be empty',
+          'CLOUDFLARE_INVALID_INGRESS',
+          400,
+        );
+      }
+      const normalizedHostname =
+        rule.hostname !== undefined
+          ? assertValidTunnelIngressHostname(rule.hostname, 'tunnel ingress hostname')
+          : undefined;
+      const normalizedService = await validateTunnelIngressServiceResolved(rule.service, {
+        dnsLookupFn: this.dnsLookupFn,
+        extraSecrets,
+      });
+      normalizedIngress.push({
+        ...(normalizedHostname !== undefined ? { hostname: normalizedHostname } : {}),
+        ...(rule.path !== undefined ? { path: rule.path } : {}),
+        service: normalizedService,
+        ...(rule.originRequest !== undefined ? { originRequest: rule.originRequest } : {}),
+      });
     }
     const body = {
       config: {
-        ingress: config.ingress,
+        ingress: normalizedIngress,
         ...(config.warpRouting ? { 'warp-routing': { enabled: config.warpRouting.enabled } } : {}),
       },
     };
@@ -681,7 +817,7 @@ export class CloudflareApiClient {
     );
     const warp = r.config?.['warp-routing'] ?? config.warpRouting;
     return {
-      ingress: Array.isArray(r.config?.ingress) ? r.config.ingress : config.ingress,
+      ingress: Array.isArray(r.config?.ingress) ? r.config.ingress : normalizedIngress,
       ...(warp && typeof warp.enabled === 'boolean' ? { warpRouting: { enabled: warp.enabled } } : {}),
     };
   }
@@ -762,7 +898,7 @@ export class CloudflareApiClient {
           content,
           proxied,
           ...(input.ttl !== undefined ? { ttl: input.ttl } : {}),
-          ...(input.comment ? { comment: input.comment } : {}),
+          ...(input.comment !== undefined ? { comment: input.comment } : {}),
         },
       },
     );
@@ -814,7 +950,7 @@ export class CloudflareApiClient {
           content,
           proxied,
           ...(input.ttl !== undefined ? { ttl: input.ttl } : {}),
-          ...(input.comment ? { comment: input.comment } : {}),
+          ...(input.comment !== undefined ? { comment: input.comment } : {}),
         },
       },
     );
@@ -950,7 +1086,7 @@ export class CloudflareApiClient {
   async listAccessPolicies(accountId: string, appId: string): Promise<CloudflareAccessPolicyRecord[]> {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const aId = assertCloudflareSlug(appId, 'appId');
-    const rows = await this.requestPaginated<{
+    const rawRows = await this.requestPaginated<{
       id?: string;
       name?: string;
       decision?: CloudflareAccessPolicyRecord['decision'];
@@ -959,10 +1095,15 @@ export class CloudflareApiClient {
       exclude?: CloudflareAccessPolicyRecord['exclude'];
       require?: CloudflareAccessPolicyRecord['require'];
       session_duration?: string;
-    }>(`/accounts/${accId}/access/apps/${aId}/policies`, undefined, {
-      maxItems: DEFAULT_PAGINATED_MAX_ITEMS,
-      perPage: 100,
-    });
+    }>(
+      `/accounts/${accId}/access/apps/${aId}/policies`,
+      { preserveSecretsInResult: true },
+      {
+        maxItems: DEFAULT_PAGINATED_MAX_ITEMS,
+        perPage: 100,
+      },
+    );
+    const rows = redactAccessPolicyResult(rawRows, this.secretList());
     return rows.map((p) => ({
       id: String(p.id ?? ''),
       name: String(p.name ?? ''),
@@ -982,7 +1123,7 @@ export class CloudflareApiClient {
   ): Promise<CloudflareAccessPolicyRecord> {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const aId = assertCloudflareSlug(appId, 'appId');
-    const p = await this.request<{
+    const rawP = await this.request<{
       id?: string;
       name?: string;
       decision?: CloudflareAccessPolicyRecord['decision'];
@@ -993,6 +1134,7 @@ export class CloudflareApiClient {
       session_duration?: string;
     }>(`/accounts/${accId}/access/apps/${aId}/policies`, {
       method: 'POST',
+      preserveSecretsInResult: true,
       body: {
         name: input.name,
         decision: input.decision,
@@ -1003,6 +1145,7 @@ export class CloudflareApiClient {
         ...(input.sessionDuration ? { session_duration: input.sessionDuration } : {}),
       },
     });
+    const p = redactAccessPolicyResult(rawP, this.secretList());
     return {
       id: String(p.id ?? ''),
       name: String(p.name ?? input.name),
@@ -1024,7 +1167,7 @@ export class CloudflareApiClient {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const aId = assertCloudflareSlug(appId, 'appId');
     const polId = assertCloudflareSlug(policyId, 'policyId');
-    const p = await this.request<{
+    const rawP = await this.request<{
       id?: string;
       name?: string;
       decision?: CloudflareAccessPolicyRecord['decision'];
@@ -1035,6 +1178,7 @@ export class CloudflareApiClient {
       session_duration?: string;
     }>(`/accounts/${accId}/access/apps/${aId}/policies/${polId}`, {
       method: 'PUT',
+      preserveSecretsInResult: true,
       body: {
         name: input.name,
         decision: input.decision,
@@ -1045,6 +1189,7 @@ export class CloudflareApiClient {
         ...(input.sessionDuration ? { session_duration: input.sessionDuration } : {}),
       },
     });
+    const p = redactAccessPolicyResult(rawP, this.secretList());
     return {
       id: String(p.id ?? polId),
       name: String(p.name ?? input.name),

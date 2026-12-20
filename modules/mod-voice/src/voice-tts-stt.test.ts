@@ -20,6 +20,7 @@ import {
   encodePcm16ToWav,
   noiseSuppressionSupport,
   stripMarkdownForSpeech,
+  type VoiceFetchLike,
 } from './index.ts';
 
 describe('mod-voice', () => {
@@ -765,7 +766,8 @@ process.stdout.write(Buffer.alloc(640));
       await childExited;
       await ptt.finish();
 
-      expect(seenSpawnCwd).toBe(tmpdir());
+      expect(seenSpawnCwd.startsWith(`${tmpdir()}/`) || seenSpawnCwd.startsWith(`${tmpdir()}\\`)).toBe(true);
+      expect(seenSpawnCwd).not.toBe(tmpdir());
       expect(seenSpawnEnv?.['OPENAI_API_KEY']).toBeUndefined();
       expect(seenSpawnEnv?.['GITHUB_TOKEN']).toBeUndefined();
       expect(seenSpawnEnv?.['TELEGRAM_BOT_TOKEN']).toBeUndefined();
@@ -986,5 +988,57 @@ process.stdout.write(Buffer.alloc(640));
       await expect(badSvc.transcribe({ audioBase64: sampleAudioB64, provider: 'openai' })).rejects.toThrow(/HTTPS is required|Blocked private/i);
     }
     expect(requests.length).toBe(0);
+  });
+
+  test('voice.spoken.start accepts optional provider and routes streaming spoken-turn synthesis to that provider (falling back to default when omitted)', async () => {
+    const calledUrls: string[] = [];
+    const fakeFetch: VoiceFetchLike = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      calledUrls.push(url);
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 200,
+        headers: { 'content-type': 'audio/mpeg' },
+      });
+    };
+
+    const svc = new VoiceService(fakeFetch, {
+      GOODVIBES_PIPER_URL: 'http://127.0.0.1:5000/tts',
+      OPENAI_API_KEY: 'openai-spoken-key-test',
+      ELEVENLABS_API_KEY: 'eleven-spoken-key-test',
+    });
+
+    const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
+    const mod = createVoiceModule(svc);
+    await mod.setup({
+      registerRpc: (spec) => {
+        rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
+      },
+      publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+    });
+
+    try {
+      // 1. Explicit provider: 'openai' overrides default local-piper priority
+      const sOpenAi = (await rpcs.get('voice.spoken.start')!({ voice: 'nova', provider: 'openai' })) as { sessionId: string };
+      await rpcs.get('voice.spoken.push')!({ sessionId: sOpenAi.sessionId, delta: 'Hello from OpenAI streaming.' });
+      const resOpenAi = (await rpcs.get('voice.spoken.finish')!({ sessionId: sOpenAi.sessionId })) as { chunks: Array<{ audioBase64: string }> };
+      expect(resOpenAi.chunks).toHaveLength(1);
+      expect(calledUrls.at(-1)).toBe('https://api.openai.com/v1/audio/speech');
+
+      // 2. Explicit provider: 'elevenlabs' routes to ElevenLabs
+      const sEleven = (await rpcs.get('voice.spoken.start')!({ provider: 'elevenlabs' })) as { sessionId: string };
+      await rpcs.get('voice.spoken.push')!({ sessionId: sEleven.sessionId, delta: 'Hello from ElevenLabs streaming.' });
+      const resEleven = (await rpcs.get('voice.spoken.finish')!({ sessionId: sEleven.sessionId })) as { chunks: Array<{ audioBase64: string }> };
+      expect(resEleven.chunks).toHaveLength(1);
+      expect(calledUrls.at(-1)).toContain('api.elevenlabs.io');
+
+      // 3. Omitted provider or 'auto' falls back to configured default (local-piper)
+      const sDefault = (await rpcs.get('voice.spoken.start')!({ provider: 'auto' })) as { sessionId: string };
+      await rpcs.get('voice.spoken.push')!({ sessionId: sDefault.sessionId, delta: 'Hello from default provider.' });
+      const resDefault = (await rpcs.get('voice.spoken.finish')!({ sessionId: sDefault.sessionId })) as { chunks: Array<{ audioBase64: string }> };
+      expect(resDefault.chunks).toHaveLength(1);
+      expect(calledUrls.at(-1)).toBe('http://127.0.0.1:5000/tts');
+    } finally {
+      await mod.dispose?.();
+    }
   });
 });

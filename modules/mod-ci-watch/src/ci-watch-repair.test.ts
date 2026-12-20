@@ -1105,4 +1105,145 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
     // Variable expansion in quoted cd still fails closed
     expect(detectCiPushInCommand('cd "$HOME/repo" && git push origin main')).toBeNull();
   });
+
+  test('Wave 5B: multi-forge (GitHub/GitLab/Forgejo) check fetcher, webhook ingestion, jobLogExcerpt in repair prompts, and projectId persistence', async () => {
+    const db = new Database(':memory:');
+    try {
+      const notifiedFailures: Array<{ id: string; forge: string; projectId?: string; log?: string }> = [];
+      const svc = new CiWatchService(new GitHubForgeService(), db, {
+        forgeCheckFetcher: async (target) => {
+          if (target.forge === 'gitlab') {
+            return [{
+              name: 'gitlab:unit-tests',
+              status: 'completed',
+              conclusion: 'failure',
+              jobLogExcerpt: 'FAIL src/auth.test.ts: expected 200 got 500 with token=ghp_' + '1'.repeat(36),
+            }];
+          }
+          if (target.forge === 'forgejo') {
+            return [{
+              name: 'forgejo:build',
+              status: 'completed',
+              conclusion: 'success',
+            }];
+          }
+          return [{ name: 'gh:ci', status: 'completed', conclusion: 'success' }];
+        },
+        onFailure: (target) => {
+          notifiedFailures.push({
+            id: target.id,
+            forge: target.forge,
+            ...(target.projectId ? { projectId: target.projectId } : {}),
+            ...(target.lastJobLogExcerpt ? { log: target.lastJobLogExcerpt } : {}),
+          });
+        },
+      });
+
+      const glTarget = svc.add('acme', 'backend', 'feat/gitlab-ci', {
+        forge: 'gitlab',
+        projectId: 'proj_gitlab',
+        prNumber: 42,
+      });
+      const fjTarget = svc.add('acme', 'infra', 'main', {
+        forge: 'forgejo',
+        projectId: 'proj_forgejo',
+      });
+      const ghTarget = svc.add('acme', 'web', 'feat/webhook', {
+        forge: 'github',
+        projectId: 'proj_github',
+        prNumber: 77,
+      });
+
+      // 1. Multi-forge polling via forgeCheckFetcher + jobLogExcerpt redaction & persistence
+      const glRes = await svc.check(glTarget.id);
+      expect(glRes.target.forge).toBe('gitlab');
+      expect(glRes.target.projectId).toBe('proj_gitlab');
+      expect(glRes.target.lastStatus).toBe('failing');
+      expect(glRes.target.lastJobLogExcerpt).toContain('FAIL src/auth.test.ts: expected 200 got 500');
+      expect(glRes.target.lastJobLogExcerpt).not.toContain('ghp_');
+      expect(formatFailingCheckSummary(glRes.checks)).toContain('FAIL src/auth.test.ts');
+
+      // Repair prompt automatically includes stored jobLogExcerpt when caller omits explicit logs
+      const cont = svc.beginContinuation({
+        watchId: glTarget.id,
+        failingChecks: glRes.target.failingChecks,
+      });
+      expect(cont.allowed).toBe(true);
+      expect(cont.repairPrompt).toContain('FAIL src/auth.test.ts: expected 200 got 500');
+      expect(cont.repairPrompt).not.toContain('ghp_');
+
+      // Forgejo passing check auto-retires target
+      const fjRes = await svc.check(fjTarget.id);
+      expect(fjRes.target.lastStatus).toBe('passing');
+      expect(fjRes.target.retiredAt).toBeDefined();
+
+      // 2. Webhook ingestion updates GitHub watch target without polling and fires onFailure
+      const hookFail = svc.ingestWebhookCheckEvent({
+        forge: 'github',
+        owner: 'acme',
+        repo: 'web',
+        ref: 'feat/webhook',
+        prNumber: 77,
+        checks: [{
+          name: 'typecheck',
+          status: 'completed',
+          conclusion: 'failure',
+          jobLogExcerpt: 'TS2322: Type string is not assignable to number',
+        }],
+      });
+      expect(hookFail.matched).toHaveLength(1);
+      expect(hookFail.matched[0]!.id).toBe(ghTarget.id);
+      expect(hookFail.newlyFailing).toHaveLength(1);
+      expect(hookFail.newlyFailing[0]!.lastJobLogExcerpt).toContain('TS2322');
+      expect(notifiedFailures).toHaveLength(1);
+      expect(notifiedFailures[0]!.projectId).toBe('proj_github');
+
+      // Re-opening from SQLite preserves forge, projectId, and lastJobLogExcerpt
+      const reopened = new CiWatchService(new GitHubForgeService(), db);
+      const reloadedGl = reopened.get(glTarget.id)!;
+      expect(reloadedGl.forge).toBe('gitlab');
+      expect(reloadedGl.projectId).toBe('proj_gitlab');
+      expect(reloadedGl.lastJobLogExcerpt).toContain('FAIL src/auth.test.ts');
+
+      // 3. Module RPC ci.watch.ingestWebhook resolves open continuation & retires target on passing webhook
+      const modFailures: string[] = [];
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createCiWatchModule(reopened, {
+        onFailure: (t) => { modFailures.push(t.id); },
+      });
+      mod.setup({
+        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      // Partial single-check passing webhook must NOT prematurely auto-retire the watch
+      const hookPartialPass = (await rpcs.get('ci.watch.ingestWebhook')!({
+        forge: 'github',
+        owner: 'acme',
+        repo: 'web',
+        ref: 'feat/webhook',
+        checks: [{ name: 'typecheck', status: 'completed', conclusion: 'success' }],
+      })) as { matched: Array<{ lastStatus: string; retiredAt?: number }> };
+      expect(hookPartialPass.matched[0]!.lastStatus).toBe('pending');
+      expect(hookPartialPass.matched[0]!.retiredAt).toBeUndefined();
+      expect(modFailures).toEqual([]);
+
+      // Complete snapshot passing webhook DOES resolve open continuation & auto-retire target
+      const hookPass = (await rpcs.get('ci.watch.ingestWebhook')!({
+        forge: 'github',
+        owner: 'acme',
+        repo: 'web',
+        ref: 'feat/webhook',
+        complete: true,
+        checks: [{ name: 'typecheck', status: 'completed', conclusion: 'success' }],
+      })) as { matched: Array<{ lastStatus: string; retiredAt?: number }> };
+      expect(hookPass.matched[0]!.lastStatus).toBe('passing');
+      expect(hookPass.matched[0]!.retiredAt).toBeDefined();
+      expect(modFailures).toEqual([]);
+
+      mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
 });

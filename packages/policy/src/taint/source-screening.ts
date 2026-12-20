@@ -113,7 +113,7 @@ export const SOURCE_SCREENING_LIMITS = Object.freeze({
 });
 
 const INVALID_OWNER_MSG = 'Protected source owner is unavailable or the handle is not current';
-const SENSITIVE_QUERY_PARAM_RE = /(?:^|[_-])(?:token|key|secret|auth|pass|pwd|password|sig|signature|session|sid|pat|code|cred|creds|hmac|cookie|jwt|bearer|api_key|apikey|access_token|refresh_token|email|ssn|card|cvv)(?:$|[_-])/i;
+const SENSITIVE_QUERY_PARAM_RE = /(?:^|[_-])(?:token|key|secret|auth|pass|pwd|password|sig|signature|session|sessionid|sessid|jsessionid|phpsessid|aspsessionid|sid|pat|code|cred|creds|hmac|cookie|jwt|bearer|api_key|apikey|access_token|refresh_token|csrftoken|xsrf|email|ssn|card|cvv)(?:$|[_-])/i;
 const RAW_REF_UNSAFE_CHARS_RE = /[\s\\\x00-\x1f\x7f]/;
 
 interface CapturedAuthority {
@@ -345,6 +345,12 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
       }
 
       const runScreen = async (): Promise<SourceScreeningResult> => {
+        let startRevision: string;
+        try {
+          startRevision = authority.readRevision();
+        } catch {
+          return { status: 'held', reason: 'stale' };
+        }
         const secrets = options.declaredSecrets?.() ?? [];
         const redactedParts = entry.parts.map((p) => redactLocalText(p, secrets));
 
@@ -370,6 +376,7 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
             if (isProxyConfigured(options.env)) throw new Error('Proxy configured');
             assertAlive();
             assertScreeningOperation(op);
+            if (authority.readRevision() !== startRevision) invalid();
           };
           try {
             for (const part of redactedParts) {
@@ -411,13 +418,16 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
           }
         }
 
-        // Re-verify handle ownership and live authority synchronously AFTER async work before minting receipt
+        // Re-verify handle ownership, live authority, and unchanged revision synchronously AFTER async work before minting receipt
         if (entry.released || !ownedSources.has(source)) {
           return { status: 'held', reason: 'stale' };
         }
         try {
           assertAlive();
           assertScreeningOperation(op);
+          if (authority.readRevision() !== startRevision) {
+            return { status: 'held', reason: 'stale' };
+          }
         } catch {
           return { status: 'held', reason: op?.signal?.aborted || authority.signal.aborted ? 'cancelled' : 'stale' };
         }
@@ -427,7 +437,7 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
         ) as SourceScreeningReceipt;
         ownedReceipts.set(receipt, {
           projected: Object.freeze(redactedParts),
-          revision: authority.readRevision(),
+          revision: startRevision,
           source,
         });
         let set = receiptsBySource.get(source);
@@ -515,18 +525,112 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
         return { status: 'held', reason: 'proxy-configured' };
       }
 
+      let startRevision: string;
+      try {
+        startRevision = authority.readRevision();
+      } catch {
+        return { status: 'held', reason: 'stale' };
+      }
+
       const paramNames = [...parsed.searchParams.keys()];
       if (paramNames.length > SOURCE_SCREENING_LIMITS.referenceParameters) {
         return { status: 'held', reason: 'malformed' };
       }
 
+      const rawQuery = parsed.search.startsWith('?') ? parsed.search.slice(1) : parsed.search;
+      interface ExtractedRefParamPair {
+        readonly rawKey: string;
+        readonly decodedKey: string;
+        readonly rawValue: string;
+        readonly decodedValue: string;
+      }
+      const rawPairs: ExtractedRefParamPair[] = [];
+      const matrixPairs: ExtractedRefParamPair[] = [];
+      const tryDecodeComponent = (input: string): string => {
+        try {
+          return decodeURIComponent(input);
+        } catch {
+          return input;
+        }
+      };
+      if (rawQuery.length > 0) {
+        // Split on both `&` and `;` (W3C / HTML4 / CGI semicolon-delimited query parameters).
+        const segments = rawQuery.split(/[&;]/);
+        if (segments.length > SOURCE_SCREENING_LIMITS.referenceParameters) {
+          return { status: 'held', reason: 'malformed' };
+        }
+        for (const seg of segments) {
+          if (seg.length === 0) continue;
+          const eqIdx = seg.indexOf('=');
+          if (eqIdx >= 0) {
+            const rawKey = seg.slice(0, eqIdx);
+            const rawValue = seg.slice(eqIdx + 1);
+            rawPairs.push({
+              rawKey,
+              decodedKey: tryDecodeComponent(rawKey),
+              rawValue,
+              decodedValue: tryDecodeComponent(rawValue),
+            });
+          } else {
+            const decodedSeg = tryDecodeComponent(seg);
+            const decEq = decodedSeg.indexOf('=');
+            rawPairs.push({
+              rawKey: seg,
+              decodedKey: decEq >= 0 ? decodedSeg.slice(0, decEq) : decodedSeg,
+              rawValue: '',
+              decodedValue: decEq >= 0 ? decodedSeg.slice(decEq + 1) : '',
+            });
+          }
+        }
+      }
+
       const declaredSecrets = (options.declaredSecrets?.() ?? []).filter((s) => s.length >= 4);
+      const containsSecretOrCredential = (text: string): boolean =>
+        text.length > 0 && (
+          declaredSecrets.some((sec) => text.includes(sec))
+          || redactLocalText(text, declaredSecrets) !== text
+        );
 
       // Fail closed if the URL hostname or path (raw OR percent-decoded) embeds a declared secret or verified credential literal
       let decodedPathname: string;
       try {
         decodedPathname = decodeURIComponent(parsed.pathname);
       } catch {
+        return { status: 'held', reason: 'malformed' };
+      }
+      // Extract RFC 3986 path matrix parameters (`;jsessionid=SECRET123`, `;sid=...`) from both raw and decoded path segments.
+      const seenMatrixSegs = new Set<string>();
+      for (const pathVariant of [parsed.pathname, decodedPathname]) {
+        for (const pathSeg of pathVariant.split('/')) {
+          const semiIdx = pathSeg.indexOf(';');
+          if (semiIdx < 0) continue;
+          for (const part of pathSeg.slice(semiIdx + 1).split(';')) {
+            if (!part || seenMatrixSegs.has(part)) continue;
+            seenMatrixSegs.add(part);
+            const eqIdx = part.indexOf('=');
+            if (eqIdx >= 0) {
+              const rawKey = part.slice(0, eqIdx);
+              const rawValue = part.slice(eqIdx + 1);
+              matrixPairs.push({
+                rawKey,
+                decodedKey: tryDecodeComponent(rawKey),
+                rawValue,
+                decodedValue: tryDecodeComponent(rawValue),
+              });
+            } else {
+              const decodedPart = tryDecodeComponent(part);
+              const decEq = decodedPart.indexOf('=');
+              matrixPairs.push({
+                rawKey: part,
+                decodedKey: decEq >= 0 ? decodedPart.slice(0, decEq) : decodedPart,
+                rawValue: '',
+                decodedValue: decEq >= 0 ? decodedPart.slice(decEq + 1) : '',
+              });
+            }
+          }
+        }
+      }
+      if (rawPairs.length + matrixPairs.length > SOURCE_SCREENING_LIMITS.referenceParameters) {
         return { status: 'held', reason: 'malformed' };
       }
       if (
@@ -543,13 +647,26 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
         return { status: 'held', reason: 'protected-input' };
       }
 
-      const uniqueNames = [...new Set(paramNames)];
-      // Screen EVERY parameter name locally BEFORE any parameter name can ever leave the host!
+      const uniqueNameSet = new Set<string>(paramNames);
+      for (const pair of [...rawPairs, ...matrixPairs]) {
+        const plusDecodedKey = tryDecodeComponent(pair.rawKey.replace(/\+/g, ' '));
+        if (pair.decodedKey.length > 0) uniqueNameSet.add(pair.decodedKey);
+        if (plusDecodedKey.length > 0) uniqueNameSet.add(plusDecodedKey);
+      }
+      const uniqueNames = [...uniqueNameSet];
+      if (uniqueNames.length > SOURCE_SCREENING_LIMITS.referenceParameters) {
+        return { status: 'held', reason: 'malformed' };
+      }
+      // Screen EVERY parameter name locally (query + semicolon-delimited + RFC 3986 path matrix params,
+      // both URLSearchParams-decoded AND raw/percent-decoded preserving `+` literals) BEFORE any parameter
+      // name can ever leave the host!
       for (const paramName of uniqueNames) {
-        if (
-          declaredSecrets.some((sec) => paramName.includes(sec))
-          || redactLocalText(paramName, declaredSecrets) !== paramName
-        ) {
+        if (containsSecretOrCredential(paramName)) {
+          return { status: 'held', reason: 'protected-input' };
+        }
+      }
+      for (const pair of [...rawPairs, ...matrixPairs]) {
+        if (containsSecretOrCredential(pair.rawKey) || containsSecretOrCredential(pair.decodedKey)) {
           return { status: 'held', reason: 'protected-input' };
         }
       }
@@ -570,18 +687,18 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
             declaredSecrets.some((sec) => rawHash.includes(sec) || decodedHash.includes(sec))
             || redactLocalText(rawHash, declaredSecrets) !== rawHash
             || redactLocalText(decodedHash, declaredSecrets) !== decodedHash
-            || /(?:^|[&?])(?:token|access_token|id_token|code|secret|key|auth|pat|sid)=/i.test(rawHash)
-            || /(?:^|[&?])(?:token|access_token|id_token|code|secret|key|auth|pat|sid)=/i.test(decodedHash)
+            || /(?:^|[&?;])(?:token|access_token|id_token|code|secret|key|auth|pat|sid|hmac|sig|signature|session|sessionid|sessid|jsessionid|phpsessid)=/i.test(rawHash)
+            || /(?:^|[&?;])(?:token|access_token|id_token|code|secret|key|auth|pat|sid|hmac|sig|signature|session|sessionid|sessid|jsessionid|phpsessid)=/i.test(decodedHash)
           ) {
             hasSensitiveHash = true;
           }
         }
 
-        // Classic mode (no System One port): NEVER guess which arbitrary query parameters are secrets —
-        // omit ALL query-bearing URLs AND any URL carrying a secret/auth-token `#hash` (`{ status: 'omitted' }`).
+        // Classic mode (no System One port): NEVER guess which arbitrary query or path-matrix parameters are secrets —
+        // omit ALL query-bearing / matrix-param-bearing URLs AND any URL carrying a secret/auth-token `#hash` (`{ status: 'omitted' }`).
         let projection: ResearchReferenceProjection;
         if (classicMode) {
-          if (paramNames.length > 0 || hasSensitiveHash) {
+          if (paramNames.length > 0 || rawPairs.length > 0 || matrixPairs.length > 0 || hasSensitiveHash) {
             projection = { status: 'omitted' };
           } else {
             const cleanUrl = new URL(parsed.origin + parsed.pathname);
@@ -631,6 +748,7 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
               if (isProxyConfigured(options.env)) throw new Error('Proxy configured');
               assertAlive();
               assertScreeningOperation(op);
+              if (authority.readRevision() !== startRevision) invalid();
             };
             for (const p of toScreen) rememberParamRole(p, undefined);
             try {
@@ -682,13 +800,16 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
             }
           }
 
-          // Re-verify handle ownership and live authority synchronously AFTER async screening before minting receipt
+          // Re-verify handle ownership, live authority, and unchanged revision synchronously AFTER async screening before minting receipt
           if (entry.released || !ownedRefs.has(reference)) {
             return { status: 'held', reason: 'stale' };
           }
           try {
             assertAlive();
             assertScreeningOperation(op);
+            if (authority.readRevision() !== startRevision) {
+              return { status: 'held', reason: 'stale' };
+            }
           } catch {
             return { status: 'held', reason: op?.signal?.aborted || authority.signal.aborted ? 'cancelled' : 'stale' };
           }
@@ -709,8 +830,29 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
             return { status: 'held', reason: 'unsettled' };
           }
           if (!hasSensitiveOrSecret) {
+            // Check BOTH URLSearchParams-decoded values (`+` -> space) AND raw/percent-decoded
+            // query parts (`+` preserved) as well as the raw query string itself, because
+            // `preservedUrl` retains the raw `parsed.search`.
+            if (containsSecretOrCredential(rawQuery) || containsSecretOrCredential(tryDecodeComponent(rawQuery))) {
+              hasSensitiveOrSecret = true;
+            }
+          }
+          if (!hasSensitiveOrSecret) {
+            for (const pair of [...rawPairs, ...matrixPairs]) {
+              if (
+                containsSecretOrCredential(pair.rawKey)
+                || containsSecretOrCredential(pair.decodedKey)
+                || containsSecretOrCredential(pair.rawValue)
+                || containsSecretOrCredential(pair.decodedValue)
+              ) {
+                hasSensitiveOrSecret = true;
+                break;
+              }
+            }
+          }
+          if (!hasSensitiveOrSecret) {
             for (const [, v] of parsed.searchParams.entries()) {
-              if (declaredSecrets.some((sec) => v.includes(sec)) || redactLocalText(v, declaredSecrets) !== v) {
+              if (containsSecretOrCredential(v)) {
                 hasSensitiveOrSecret = true;
                 break;
               }
@@ -725,10 +867,23 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
           }
         }
 
+        if (entry.released || !ownedRefs.has(reference)) {
+          return { status: 'held', reason: 'stale' };
+        }
+        try {
+          assertAlive();
+          assertScreeningOperation(op);
+          if (authority.readRevision() !== startRevision) {
+            return { status: 'held', reason: 'stale' };
+          }
+        } catch {
+          return { status: 'held', reason: op?.signal?.aborted || authority.signal.aborted ? 'cancelled' : 'stale' };
+        }
+
         const receipt = Object.freeze(
           classicMode ? { provenance: 'classic' as const } : {},
         ) as ResearchReferenceScreeningReceipt;
-        ownedRefReceipts.set(receipt, { projection, revision: authority.readRevision(), ref: reference });
+        ownedRefReceipts.set(receipt, { projection, revision: startRevision, ref: reference });
         let set = receiptsByRef.get(reference);
         if (!set) {
           set = new Set();

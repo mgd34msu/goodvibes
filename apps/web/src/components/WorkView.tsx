@@ -2,6 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import { Briefcase, Download, Plus, ShieldAlert, TrendingUp } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
+import { StepUpVerificationModal } from './Overlays.tsx';
 import {
   parseContractCriteria,
   parseWorkApprovalParams,
@@ -70,11 +73,86 @@ export function WorkView(props: {
   const [bestOfCount, setBestOfCount] = useState<number>(2);
   const [bestOfDrivers, setBestOfDrivers] = useState<string[]>(['native', 'native', 'native', 'native']);
   const [usage, setUsage] = useState<UsageSummaryView | null>(null);
+  const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
+  const notifyRpcErr = (err: unknown): void => {
+    if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
+  };
+
+  const inFlightApprovalIdsRef = useRef<Set<string>>(new Set());
+
+  const resolveWorkApproval = async (
+    approvalId: string,
+    sessionId: string,
+    approved: boolean,
+    scope?: 'once' | 'session' | 'workspace',
+  ): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient || inFlightApprovalIdsRef.current.has(approvalId)) return;
+    const reqHostGen = hostGenRef.current;
+    const cleanSessionId = sessionId.trim() || undefined;
+    inFlightApprovalIdsRef.current.add(approvalId);
+    try {
+      await callWithStepUp('approval.resolve', {
+        approvalId,
+        approved,
+        ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
+        ...(scope ? { scope } : {}),
+      });
+    } catch (err) {
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+    } finally {
+      inFlightApprovalIdsRef.current.delete(approvalId);
+    }
+  };
 
   const contractsGenRef = useRef(0);
   const detailGenRef = useRef(0);
   const usageGenRef = useRef(0);
   const approvalCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const mountedRef = useRef(true);
+  const activeClientRef = useRef<GoodVibesClient | null>(client);
+  activeClientRef.current = client;
+  const activeSubTabRef = useRef<WorkSubTab>(subTab);
+  activeSubTabRef.current = subTab;
+  const selectedContractIdRef = useRef<string | null>(selectedContractId);
+  selectedContractIdRef.current = selectedContractId;
+  const prevSelectedContractIdRef = useRef<string | null>(selectedContractId);
+  const prevClientRef = useRef<GoodVibesClient | null>(client);
+  const hostGenRef = useRef(0);
+  const hostChangedSinceEffect = prevClientRef.current !== client;
+  const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
+    mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      hostGenRef.current += 1;
+      contractsGenRef.current += 1;
+      detailGenRef.current += 1;
+      usageGenRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (prevClientRef.current !== client) {
+      prevClientRef.current = client;
+      hostGenRef.current += 1;
+      contractsGenRef.current += 1;
+      detailGenRef.current += 1;
+      usageGenRef.current += 1;
+      setContractsEnabled(true);
+      setObserveEnabled(true);
+      setContracts([]);
+      setSelectedContractId(null);
+      prevSelectedContractIdRef.current = null;
+      setTasks([]);
+      setAttempts([]);
+      setNewTaskDep('');
+      setNewTaskTitle('');
+      setUsage(null);
+    }
+  }, [client]);
 
   useEffect(() => {
     if (requestedTab) {
@@ -91,50 +169,59 @@ export function WorkView(props: {
   }, [subTab, focusApprovalId, state.approvals]);
 
   const loadContracts = async (): Promise<void> => {
-    if (!client) return;
+    const reqClient = client;
+    if (!reqClient || activeClientRef.current !== reqClient || activeSubTabRef.current !== 'contracts') return;
+    const reqHostGen = hostGenRef.current;
     const reqGen = ++contractsGenRef.current;
     try {
-      const res = await client.call<{ contracts: ContractRow[] }>('contracts.list', {});
-      if (reqGen !== contractsGenRef.current) return;
+      const res = await reqClient.call<{ contracts?: ContractRow[] }>('contracts.list', {});
+      if (reqGen !== contractsGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeSubTabRef.current !== 'contracts') return;
+      const nextContracts = Array.isArray(res?.contracts) ? res.contracts : [];
       setContractsEnabled(true);
-      setContracts(res.contracts);
-      setSelectedContractId((prev) => (prev && res.contracts.some((c) => c.id === prev) ? prev : (res.contracts[0]?.id ?? null)));
+      setContracts(nextContracts);
+      setSelectedContractId((prev) => (prev && nextContracts.some((c) => c.id === prev) ? prev : (nextContracts[0]?.id ?? null)));
     } catch (err) {
-      if (reqGen !== contractsGenRef.current) return;
+      if (reqGen !== contractsGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeSubTabRef.current !== 'contracts') return;
       if (isRpcNotFound(err)) setContractsEnabled(false);
-      else onNotify(errMsg(err), 'error');
+      else notifyRpcErr(err);
     }
   };
 
   const loadContractDetail = async (contractId: string): Promise<void> => {
-    if (!client) return;
+    const reqClient = client;
+    if (!reqClient || activeClientRef.current !== reqClient || selectedContractIdRef.current !== contractId) return;
+    const reqHostGen = hostGenRef.current;
     const reqGen = ++detailGenRef.current;
     try {
-      const res = await client.call<{ contract: ContractRow; tasks: ContractTaskRow[]; attempts: AttemptRow[] }>(
+      const res = await reqClient.call<{ contract?: ContractRow; tasks?: ContractTaskRow[]; attempts?: AttemptRow[] }>(
         'contracts.detail',
         { contractId },
       );
-      if (reqGen !== detailGenRef.current) return;
-      setTasks(res.tasks ?? []);
-      setAttempts(res.attempts ?? []);
+      if (reqGen !== detailGenRef.current || !isCurrentHost(reqClient, reqHostGen) || selectedContractIdRef.current !== contractId) return;
+      const nextTasks = Array.isArray(res?.tasks) ? res.tasks : [];
+      setTasks(nextTasks);
+      setAttempts(Array.isArray(res?.attempts) ? res.attempts : []);
+      setNewTaskDep((prev) => (prev && nextTasks.some((t) => t.id === prev && t.contractId === contractId) ? prev : ''));
     } catch (err) {
-      if (reqGen !== detailGenRef.current) return;
-      onNotify(errMsg(err), 'error');
+      if (reqGen !== detailGenRef.current || !isCurrentHost(reqClient, reqHostGen) || selectedContractIdRef.current !== contractId) return;
+      notifyRpcErr(err);
     }
   };
 
   const loadUsage = async (): Promise<void> => {
-    if (!client) return;
+    const reqClient = client;
+    if (!reqClient || activeClientRef.current !== reqClient || activeSubTabRef.current !== 'usage') return;
+    const reqHostGen = hostGenRef.current;
     const reqGen = ++usageGenRef.current;
     try {
-      const res = await client.call<UsageSummaryView>('observe.summary', { windowHours: 168 });
-      if (reqGen !== usageGenRef.current) return;
+      const res = await reqClient.call<UsageSummaryView>('observe.summary', { windowHours: 168 });
+      if (reqGen !== usageGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeSubTabRef.current !== 'usage') return;
       setObserveEnabled(true);
       setUsage(res);
     } catch (err) {
-      if (reqGen !== usageGenRef.current) return;
+      if (reqGen !== usageGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeSubTabRef.current !== 'usage') return;
       if (isRpcNotFound(err)) setObserveEnabled(false);
-      else onNotify(errMsg(err), 'error');
+      else notifyRpcErr(err);
     }
   };
 
@@ -149,21 +236,32 @@ export function WorkView(props: {
   }, [subTab, state.connection, client]);
 
   useEffect(() => {
+    if (hostChangedSinceEffect) return undefined;
+    const contractChanged = prevSelectedContractIdRef.current !== selectedContractId;
+    prevSelectedContractIdRef.current = selectedContractId;
+    if (contractChanged || !selectedContractId || !contractsEnabled) {
+      setNewTaskDep('');
+      setTasks([]);
+      setAttempts([]);
+    }
     if (selectedContractId && contractsEnabled) void loadContractDetail(selectedContractId);
     return () => {
       detailGenRef.current += 1;
     };
-  }, [selectedContractId, contractsEnabled, client]);
+  }, [selectedContractId, contractsEnabled, client, hostChangedSinceEffect]);
 
   const enableMod = async (moduleId: string): Promise<void> => {
-    if (!client) return;
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
     try {
-      await client.call('modules.setEnabled', { moduleId, enabled: true });
+      await callWithStepUp('modules.setEnabled', { moduleId, enabled: true });
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
       onNotify(`Enabled ${moduleId}`, 'success');
       if (moduleId === 'mod-contracts') await loadContracts();
       if (moduleId === 'mod-observe') await loadUsage();
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
     }
   };
 
@@ -225,23 +323,26 @@ export function WorkView(props: {
                 className="gv-btn gv-btn-accent"
                 disabled={!newTitle.trim() || !newGoal.trim()}
                 onClick={async () => {
-                  if (!client) return;
+                  const reqClient = client;
+                  if (!reqClient) return;
+                  const reqHostGen = hostGenRef.current;
                   try {
                     const criteria = parseContractCriteria(newGoal, newCriteria);
-                    const created = await client.call<ContractRow>('contracts.create', {
+                    const created = await callWithStepUp<ContractRow>('contracts.create', {
                       projectId,
                       title: newTitle.trim(),
                       goal: newGoal.trim(),
                       criteria: criteria.length > 0 ? criteria : [newGoal.trim()],
                     });
+                    if (!isCurrentHost(reqClient, reqHostGen)) return;
                     setNewTitle('');
                     setNewGoal('');
                     setNewCriteria('');
                     setSelectedContractId(created.id);
                     await loadContracts();
-                    onNotify('Created work contract', 'success');
+                    if (isCurrentHost(reqClient, reqHostGen)) onNotify('Created work contract', 'success');
                   } catch (err) {
-                    onNotify(errMsg(err), 'error');
+                    if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                   }
                 }}
               >
@@ -298,20 +399,24 @@ export function WorkView(props: {
                       type="button"
                       className="gv-btn gv-btn-accent"
                       onClick={async () => {
-                        if (!client) return;
+                        const reqClient = client;
+                        const reqContractId = selectedContractId;
+                        if (!reqClient || !reqContractId) return;
+                        const reqHostGen = hostGenRef.current;
                         try {
                           const candidates = Array.from({ length: bestOfCount }, (_, idx) => ({
                             label: `Attempt ${idx + 1}`,
                             driverId: bestOfDrivers[idx] || state.defaultDriver,
                           }));
-                          await client.call('contracts.run', {
-                            contractId: selectedContractId,
+                          await callWithStepUp('contracts.run', {
+                            contractId: reqContractId,
                             candidates,
                           });
-                          await loadContractDetail(selectedContractId);
-                          onNotify(`Launched Best-of-${bestOfCount} contract run`, 'success');
+                          if (!isCurrentHost(reqClient, reqHostGen)) return;
+                          await loadContractDetail(reqContractId);
+                          if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Launched Best-of-${bestOfCount} contract run`, 'success');
                         } catch (err) {
-                          onNotify(errMsg(err), 'error');
+                          if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                         }
                       }}
                     >
@@ -346,18 +451,27 @@ export function WorkView(props: {
                       className="gv-btn gv-btn-accent"
                       disabled={!newTaskTitle.trim()}
                       onClick={async () => {
-                        if (!client) return;
+                        const reqClient = client;
+                        const reqContractId = selectedContractId;
+                        if (!reqClient || !reqContractId) return;
+                        const reqHostGen = hostGenRef.current;
+                        const validDep = newTaskDep && tasks.some((t) => t.id === newTaskDep && t.contractId === reqContractId)
+                          ? newTaskDep
+                          : '';
                         try {
-                          await client.call('contracts.tasks.add', {
-                            contractId: selectedContractId,
+                          await callWithStepUp('contracts.tasks.add', {
+                            contractId: reqContractId,
                             title: newTaskTitle.trim(),
-                            ...(newTaskDep ? { dependsOn: [newTaskDep] } : {}),
+                            ...(validDep ? { dependsOn: [validDep] } : {}),
                           });
-                          setNewTaskTitle('');
-                          setNewTaskDep('');
-                          await loadContractDetail(selectedContractId);
+                          if (!isCurrentHost(reqClient, reqHostGen)) return;
+                          if (selectedContractIdRef.current === reqContractId) {
+                            setNewTaskTitle('');
+                            setNewTaskDep('');
+                            await loadContractDetail(reqContractId);
+                          }
                         } catch (err) {
-                          onNotify(errMsg(err), 'error');
+                          if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                         }
                       }}
                     >
@@ -484,10 +598,10 @@ export function WorkView(props: {
                   <div>{app.summary}</div>
                   {app.detail && <pre className="gv-code">{app.detail}</pre>}
                   <div className="gv-row-wrap">
-                    <button type="button" className="gv-btn gv-btn-accent" onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: true, scope: 'once' }).catch((e) => onNotify(errMsg(e), 'error'))}>Approve Once</button>
-                    <button type="button" className="gv-btn" onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: true, scope: 'session' }).catch((e) => onNotify(errMsg(e), 'error'))}>Approve Session</button>
-                    <button type="button" className="gv-btn" onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: true, scope: 'workspace' }).catch((e) => onNotify(errMsg(e), 'error'))}>Approve Workspace</button>
-                    <button type="button" className="gv-btn gv-btn-danger" onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: false }).catch((e) => onNotify(errMsg(e), 'error'))}>Deny</button>
+                    <button type="button" className="gv-btn gv-btn-accent" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'once')}>Approve Once</button>
+                    <button type="button" className="gv-btn" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'session')}>Approve Session</button>
+                    <button type="button" className="gv-btn" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'workspace')}>Approve Workspace</button>
+                    <button type="button" className="gv-btn gv-btn-danger" onClick={() => void resolveWorkApproval(app.id, app.sessionId, false)}>Deny</button>
                   </div>
                 </div>
               );
@@ -536,9 +650,12 @@ export function WorkView(props: {
                   type="button"
                   className="gv-btn"
                   onClick={async () => {
-                    if (!client) return;
+                    const reqClient = client;
+                    if (!reqClient) return;
+                    const reqHostGen = hostGenRef.current;
                     try {
-                      const res = await client.call<{ bundle: Record<string, unknown> }>('support.bundle', { note: 'Exported from WebUI' });
+                      const res = await reqClient.call<{ bundle: Record<string, unknown> }>('support.bundle', { note: 'Exported from WebUI' });
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
                       const blob = new Blob([JSON.stringify(res.bundle, null, 2)], { type: 'application/json' });
                       const url = URL.createObjectURL(blob);
                       const a = document.createElement('a');
@@ -548,7 +665,7 @@ export function WorkView(props: {
                       setTimeout(() => URL.revokeObjectURL(url), 1000);
                       onNotify('Downloaded redacted support bundle', 'success');
                     } catch (err) {
-                      onNotify(errMsg(err), 'error');
+                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                     }
                   }}
                 >
@@ -572,6 +689,13 @@ export function WorkView(props: {
           </div>
         )
       )}
+      <StepUpVerificationModal
+        open={pendingPrompt !== null}
+        prompt={pendingPrompt}
+        client={client}
+        onCancel={handleCancel}
+        onVerified={handleVerified}
+      />
     </div>
   );
 }

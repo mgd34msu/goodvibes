@@ -7,14 +7,23 @@ const ORDERED_LIST_AT = 0.5;
 
 /** Characters Markdown reads as markup anywhere in a line ('>' included, which also covers a leading quote marker). */
 const INLINE_MARKUP = /[\\`*_[\]<>|~]/g;
-/** A heading or bullet marker, read only at a line's start. */
-const LEADING_SYMBOL = /^[#+-]/;
-/** A numbered-list marker's punctuation, read only after a line's leading number. */
-const LEADING_NUMBER = /^(\d+)([.)])/;
+/** A heading or bullet marker, read at a line's start (even after up to 3 spaces in CommonMark). */
+const LEADING_SYMBOL = /^([ \t]*)([#+-])/;
+/** A numbered-list marker's punctuation, read after a line's leading number (even after spaces). */
+const LEADING_NUMBER = /^([ \t]*)(\d+)([.)])/;
 
-/** Recovered text as Markdown that shows exactly that text: every character Markdown would read as markup is escaped. */
+/**
+ * Recovered text as Markdown that shows exactly that text: line breaks (CRLF,
+ * bare CR per CommonMark §2.1, and LF) are flattened so single-line block
+ * delimiters cannot be broken out of, and every character Markdown would read
+ * as markup is escaped.
+ */
 const literal = (text: string): string =>
-  text.replace(INLINE_MARKUP, '\\$&').replace(LEADING_SYMBOL, '\\$&').replace(LEADING_NUMBER, '$1\\$2');
+  text
+    .replace(/\r\n|\r|\n/g, ' ')
+    .replace(INLINE_MARKUP, '\\$&')
+    .replace(LEADING_SYMBOL, '$1\\$2')
+    .replace(LEADING_NUMBER, '$1$2\\$3');
 
 /** A code fence longer than any run of backticks inside the code, so the code cannot close it early. */
 function fenceFor(lines: readonly string[]): string {
@@ -40,13 +49,13 @@ const RENDER_ONE: Readonly<Record<Exclude<BlockType, 'list_item' | 'code'>, (blo
 const RENDER_GROUP: Readonly<Record<'list_item' | 'code', (items: readonly Block[]) => string>> = {
   list_item: renderList,
   code: (items) => {
-    const lines = items.map((block) => block.text);
+    const lines = items.map((block) => block.text.replace(/\r\n|\r/g, '\n'));
     const fence = fenceFor(lines);
     return [fence, ...lines, fence].join('\n');
   },
 };
 
-const isGrouped = (type: BlockType): type is keyof typeof RENDER_GROUP => type in RENDER_GROUP;
+const isGrouped = (type: BlockType): type is keyof typeof RENDER_GROUP => Object.hasOwn(RENDER_GROUP, type);
 
 function renderGroup(type: BlockType, items: readonly Block[]): string {
   return isGrouped(type) ? RENDER_GROUP[type](items) : RENDER_ONE[type](items[0]!);

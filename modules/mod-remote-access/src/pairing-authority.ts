@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { redactLocalText } from '@goodvibes/redaction';
 
 /**
@@ -42,6 +42,7 @@ export interface PairingAuthoritySnapshot {
   readonly revocations: readonly AuthorityRevocationEntry[];
   readonly relayCodeRevocations: readonly AuthorityRelayCodeRevocationEntry[];
   readonly digest: string;
+  readonly signature?: string | undefined;
 }
 
 export interface PairingAuthoritySyncResult {
@@ -71,6 +72,11 @@ export interface NativeContinuationRecord {
   readonly createdAt: number;
 }
 
+export interface NativeContinuationRedemptionResult extends NativeContinuationRecord {
+  readonly ok: true;
+  readonly consumedAt: number;
+}
+
 function sha256Hex(raw: string): string {
   return createHash('sha256').update(raw).digest('hex');
 }
@@ -97,8 +103,10 @@ function canonicalJsonStringify(value: unknown): string {
   return `{${parts.join(',')}}`;
 }
 
-function computeSnapshotDigest(body: Omit<PairingAuthoritySnapshot, 'digest'>): string {
-  // Locale-independent, recursive key-sorted canonical JSON serialization so digest is deterministic across nodes
+const MAX_SAFE_AUTHORITY_REVISION = Number.MAX_SAFE_INTEGER - 1024;
+
+function canonicalSnapshotPayload(body: Omit<PairingAuthoritySnapshot, 'digest' | 'signature'>): string {
+  // Locale-independent, recursive key-sorted canonical JSON serialization so digest & HMAC are deterministic across nodes
   const canonical = canonicalJsonStringify({
     version: body.version,
     authorityId: body.authorityId,
@@ -108,14 +116,35 @@ function computeSnapshotDigest(body: Omit<PairingAuthoritySnapshot, 'digest'>): 
     revocations: [...body.revocations].sort((a, b) => compareCodeUnits(a.deviceId, b.deviceId)),
     relayCodeRevocations: [...body.relayCodeRevocations].sort((a, b) => compareCodeUnits(a.id, b.id)),
   });
-  return sha256Hex(`goodvibes-pairing-authority-v1\n${canonical}`);
+  return `goodvibes-pairing-authority-v1\n${canonical}`;
 }
 
-export function verifyAuthoritySnapshotDigest(snapshot: PairingAuthoritySnapshot): boolean {
-  if (snapshot.version !== 1 || typeof snapshot.digest !== 'string' || snapshot.digest.length !== 64) {
+function computeSnapshotDigest(body: Omit<PairingAuthoritySnapshot, 'digest' | 'signature'>): string {
+  return sha256Hex(canonicalSnapshotPayload(body));
+}
+
+function computeSnapshotSignature(
+  body: Omit<PairingAuthoritySnapshot, 'digest' | 'signature'>,
+  signingKey: Uint8Array | string,
+): string {
+  return createHmac('sha256', signingKey).update(canonicalSnapshotPayload(body)).digest('hex');
+}
+
+export function verifyAuthoritySnapshotDigest(
+  snapshot: PairingAuthoritySnapshot,
+  signingKey?: Uint8Array | string | undefined,
+): boolean {
+  if (
+    snapshot.version !== 1
+    || !Number.isSafeInteger(snapshot.revision)
+    || snapshot.revision < 0
+    || snapshot.revision > MAX_SAFE_AUTHORITY_REVISION
+    || typeof snapshot.digest !== 'string'
+    || snapshot.digest.length !== 64
+  ) {
     return false;
   }
-  const expected = computeSnapshotDigest({
+  const body: Omit<PairingAuthoritySnapshot, 'digest' | 'signature'> = {
     version: snapshot.version,
     authorityId: snapshot.authorityId,
     revision: snapshot.revision,
@@ -123,10 +152,23 @@ export function verifyAuthoritySnapshotDigest(snapshot: PairingAuthoritySnapshot
     devices: snapshot.devices,
     revocations: snapshot.revocations,
     relayCodeRevocations: snapshot.relayCodeRevocations,
-  });
+  };
+  const expected = computeSnapshotDigest(body);
   const a = Buffer.from(expected, 'utf8');
   const b = Buffer.from(snapshot.digest, 'utf8');
-  return a.length === b.length && timingSafeEqual(a, b);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return false;
+  }
+  if (signingKey !== undefined) {
+    if (typeof snapshot.signature !== 'string' || snapshot.signature.length !== 64) {
+      return false;
+    }
+    const expectedSig = computeSnapshotSignature(body, signingKey);
+    const sigA = Buffer.from(expectedSig, 'utf8');
+    const sigB = Buffer.from(snapshot.signature, 'utf8');
+    return sigA.length === sigB.length && timingSafeEqual(sigA, sigB);
+  }
+  return true;
 }
 
 /**
@@ -142,6 +184,7 @@ export class PairingAuthorityStore {
     private readonly db: Database,
     private readonly nowFn: () => number = () => Date.now(),
     private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
+    private readonly signingKey?: Uint8Array | string | undefined,
   ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_pairing_authority_meta (
@@ -231,7 +274,10 @@ export class PairingAuthorityStore {
     }
   }
 
-  exportSnapshot(options?: { readonly includeTokenHashes?: boolean | undefined }): PairingAuthoritySnapshot {
+  exportSnapshot(options?: {
+    readonly includeTokenHashes?: boolean | undefined;
+    readonly signingKey?: Uint8Array | string | undefined;
+  }): PairingAuthoritySnapshot {
     const includeHashes = options?.includeTokenHashes === true;
     const devRows = this.db.query<
       {
@@ -299,7 +345,7 @@ export class PairingAuthorityStore {
       revokedAt: r.revoked_at,
     }));
 
-    const body: Omit<PairingAuthoritySnapshot, 'digest'> = {
+    const body: Omit<PairingAuthoritySnapshot, 'digest' | 'signature'> = {
       version: 1,
       authorityId: this.getAuthorityId(),
       revision: this.getRevision(),
@@ -308,28 +354,40 @@ export class PairingAuthorityStore {
       revocations,
       relayCodeRevocations,
     };
+    const effectiveSigningKey = options?.signingKey ?? this.signingKey;
     return {
       ...body,
       digest: computeSnapshotDigest(body),
+      ...(effectiveSigningKey !== undefined ? { signature: computeSnapshotSignature(body, effectiveSigningKey) } : {}),
     };
   }
 
   /**
    * Apply a pairing authority snapshot from another node / primary authority.
    * Security invariants:
-   * - Verifies SHA-256 snapshot digest (rejects tampered snapshots)
+   * - Verifies SHA-256 snapshot digest (and HMAC-SHA256 signature whenever a signingKey is configured)
    * - Monotonic revocation-wins merge: a locally or remotely revoked device is NEVER un-revoked
    * - Even stale revisions STILL propagate any new revocations they carry
-   * - Propagated revocations cascade to child devices, push subscriptions, relay codes, and continuations
+   * - Propagated revocations cascade to child devices, push subscriptions, relay codes, step-up passkeys, and continuations
    */
   applySnapshot(
     snapshot: PairingAuthoritySnapshot,
     hooks?: {
       readonly onDeviceRevoked?: ((deviceId: string) => void) | undefined;
+      readonly signingKey?: Uint8Array | string | undefined;
+      readonly trustedAuthorityIds?: readonly string[] | undefined;
     },
   ): PairingAuthoritySyncResult {
-    if (!verifyAuthoritySnapshotDigest(snapshot)) {
-      throw new Error('Rejected pairing authority snapshot: integrity digest mismatch');
+    const effectiveSigningKey = hooks?.signingKey ?? this.signingKey;
+    if (!verifyAuthoritySnapshotDigest(snapshot, effectiveSigningKey)) {
+      throw new Error(
+        effectiveSigningKey !== undefined
+          ? 'Rejected pairing authority snapshot: integrity digest or cryptographic signature mismatch'
+          : 'Rejected pairing authority snapshot: integrity digest mismatch',
+      );
+    }
+    if (hooks?.trustedAuthorityIds && !hooks.trustedAuthorityIds.includes(snapshot.authorityId)) {
+      throw new Error(`Rejected pairing authority snapshot from untrusted authority "${snapshot.authorityId}"`);
     }
     const localRev = this.getRevision();
     const isNewer = snapshot.revision > localRev;
@@ -426,6 +484,14 @@ export class PairingAuthorityStore {
         try {
           offersDeleted = this.db.query('DELETE FROM mod_stepup_reg_offers WHERE principal_id = ?').run(rev.deviceId).changes;
         } catch { /* table may not exist in standalone authority tests */ }
+        let passkeysRevoked = 0;
+        if (rev.deviceId !== 'owner') {
+          try {
+            passkeysRevoked = this.db.query(
+              'UPDATE mod_stepup_credentials SET revoked_at = ? WHERE (device_id = ? OR principal_id = ?) AND revoked_at IS NULL',
+            ).run(rev.revokedAt, rev.deviceId, rev.deviceId).changes;
+          } catch { /* table may not exist in standalone authority tests */ }
+        }
 
         if (
           tombstoneAdded > 0
@@ -434,6 +500,7 @@ export class PairingAuthorityStore {
           || relayRevokedForDevice > 0
           || continuationsDeleted > 0
           || offersDeleted > 0
+          || passkeysRevoked > 0
         ) {
           revocationsPropagated.push(rev.deviceId);
           if (row?.principal_id) {
@@ -490,6 +557,13 @@ export class PairingAuthorityStore {
           try {
             this.db.query('DELETE FROM mod_stepup_reg_offers WHERE principal_id = ?').run(ch.id);
           } catch { /* table may not exist in standalone authority tests */ }
+          if (ch.id !== 'owner') {
+            try {
+              this.db.query(
+                'UPDATE mod_stepup_credentials SET revoked_at = ? WHERE (device_id = ? OR principal_id = ?) AND revoked_at IS NULL',
+              ).run(revokedAt, ch.id, ch.id);
+            } catch { /* table may not exist in standalone authority tests */ }
+          }
           revocationsPropagated.push(ch.id);
           revokedPrincipals.push(ch.principal_id);
           cascadeQueue.push({ parentId: ch.id, revokedAt });
@@ -579,6 +653,10 @@ export class PairingAuthorityStore {
  * Stores ONLY SHA-256 hashes, supports atomic rotation & revocation, and verifies in constant time.
  */
 export class CompanionTokenManager {
+  private readonly revokeListeners = new Set<
+    (event: { readonly id: string; readonly deviceId: string; readonly reason: 'revoked' | 'rotated' }) => void
+  >();
+
   constructor(
     private readonly db: Database,
     private readonly nowFn: () => number = () => Date.now(),
@@ -595,6 +673,26 @@ export class CompanionTokenManager {
       );
       CREATE INDEX IF NOT EXISTS idx_companion_tokens_peer ON mod_companion_tokens(peer_id);
     `);
+  }
+
+  onRevoked(
+    listener: (event: { readonly id: string; readonly deviceId: string; readonly reason: 'revoked' | 'rotated' }) => void,
+  ): () => void {
+    this.revokeListeners.add(listener);
+    return () => {
+      this.revokeListeners.delete(listener);
+    };
+  }
+
+  private notifyRevoked(id: string, reason: 'revoked' | 'rotated'): void {
+    const event = { id, deviceId: `companion:${id}`, reason } as const;
+    for (const listener of this.revokeListeners) {
+      try {
+        listener(event);
+      } catch {
+        /* observer error never aborts companion token revocation/rotation */
+      }
+    }
   }
 
   mint(input: { readonly surface: string; readonly peerId?: string | undefined }): { readonly record: CompanionTokenRecord; readonly token: string } {
@@ -635,7 +733,7 @@ export class CompanionTokenManager {
   }
 
   rotate(id: string): { readonly record: CompanionTokenRecord; readonly token: string } {
-    return this.db.transaction(() => {
+    const minted = this.db.transaction(() => {
       const existing = this.db.query<{ peer_id: string; surface: string; revoked_at: number | null }, [string]>(
         'SELECT peer_id, surface, revoked_at FROM mod_companion_tokens WHERE id = ?',
       ).get(id);
@@ -650,11 +748,17 @@ export class CompanionTokenManager {
       }
       return this.mint({ surface: existing.surface, peerId: existing.peer_id });
     })();
+    this.notifyRevoked(id, 'rotated');
+    return minted;
   }
 
   revoke(id: string): boolean {
-    return this.db.query('UPDATE mod_companion_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
+    const revoked = this.db.query('UPDATE mod_companion_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
       .run(this.nowFn(), id).changes > 0;
+    if (revoked) {
+      this.notifyRevoked(id, 'revoked');
+    }
+    return revoked;
   }
 
   list(includeRevoked = false): CompanionTokenRecord[] {
@@ -709,6 +813,9 @@ export class NativeContinuationStore {
     readonly sessionId?: string | undefined;
     readonly scopes?: readonly string[] | undefined;
     readonly ttlMs?: number | undefined;
+    readonly isOwnerCaller?: boolean | undefined;
+    readonly callerScopes?: readonly string[] | undefined;
+    readonly maxExpiresAt?: number | undefined;
   }): { readonly record: NativeContinuationRecord; readonly continuationToken: string } {
     const deviceId = input.deviceId.trim();
     const extraSecrets = this.getExtraSecrets?.();
@@ -736,16 +843,39 @@ export class NativeContinuationStore {
         allowedScopes = [...parentScopes];
       }
     } else {
+      if (input.isOwnerCaller === false) {
+        throw new Error('Forbidden: only the local owner may mint local-owner continuation tokens');
+      }
       allowedScopes = input.scopes && input.scopes.length > 0
         ? [...new Set(input.scopes.map((s) => s.trim()).filter(Boolean))]
         : ['session:read', 'session:write'];
+    }
+    if (input.callerScopes !== undefined) {
+      const callerScopeSet = new Set(input.callerScopes.map((s) => s.trim()).filter(Boolean));
+      const callerHasWildcard = callerScopeSet.has('*');
+      if (!callerHasWildcard) {
+        if (input.scopes && input.scopes.length > 0) {
+          const disallowed = allowedScopes.filter((s) => !callerScopeSet.has(s));
+          if (disallowed.length > 0) {
+            throw new Error(`Continuation scopes exceed caller scopes: ${disallowed.join(', ')}`);
+          }
+        } else {
+          allowedScopes = allowedScopes.filter((s) => callerScopeSet.has(s));
+        }
+      }
     }
     if (!principalId) throw new Error('principalId cannot be empty');
     if (allowedScopes.length === 0) throw new Error('Continuation must specify at least one scope');
 
     const now = this.nowFn();
     const ttlMs = Math.max(15_000, Math.min(300_000, Math.floor(input.ttlMs ?? 120_000)));
-    const expiresAt = now + ttlMs;
+    let expiresAt = now + ttlMs;
+    if (input.maxExpiresAt !== undefined) {
+      expiresAt = Math.min(expiresAt, Math.floor(input.maxExpiresAt));
+      if (expiresAt <= now) {
+        throw new Error('Continuation token cannot extend past caller credential expiry');
+      }
+    }
     const id = `cont_${randomUUID().slice(0, 10)}`;
     const continuationToken = `gvcont_${randomBytes(24).toString('base64url')}`;
     const sessionId = input.sessionId?.trim();
@@ -769,7 +899,7 @@ export class NativeContinuationStore {
     };
   }
 
-  redeem(continuationToken: string): NativeContinuationRecord {
+  redeem(continuationToken: string): NativeContinuationRedemptionResult {
     const trimmed = continuationToken.trim();
     if (!trimmed.startsWith('gvcont_')) {
       throw new Error('Invalid continuation token format');
@@ -804,6 +934,7 @@ export class NativeContinuationStore {
         }
       }
       return {
+        ok: true as const,
         id: row.id,
         deviceId: row.device_id,
         principalId: row.principal_id,
@@ -811,6 +942,7 @@ export class NativeContinuationStore {
         ...(row.session_id ? { sessionId: row.session_id } : {}),
         scopes: JSON.parse(row.scopes_json) as string[],
         expiresAt: row.expires_at,
+        consumedAt: now,
         createdAt: row.created_at,
       };
     })();

@@ -1,16 +1,20 @@
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { createServer as createHttpServer, request as httpRequest, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
+import { connect as netConnect, createServer as createNetServer, isIP, type Socket } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   buildSanitizedEnv,
   readBoundedJsonStrict,
+  resolveSafePublicDestination,
   runContained,
   spawnContainedProcess,
   stopChildGracefully,
   type ContainedProcessHandle,
+  type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { browserLaunchCauseBattery, browserProvisionFailureBattery } from './batteries.ts';
 
@@ -22,6 +26,8 @@ export interface ManagedChromiumOptions {
   readonly profilesRoot?: string | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly extraSecrets?: (() => readonly string[]) | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly disablePinningProxy?: boolean | undefined;
 }
 
 export interface ManagedChromiumStatus {
@@ -117,6 +123,7 @@ export function buildChromiumLaunchArgs(params: {
   readonly profileDir: string;
   readonly debugPort: number;
   readonly headless: boolean;
+  readonly proxyServer?: string | undefined;
 }): string[] {
   const args = [
     `--user-data-dir=${params.profileDir}`,
@@ -126,14 +133,520 @@ export function buildChromiumLaunchArgs(params: {
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-background-networking',
+    '--disable-features=ServiceWorkerBypassFetchHandler,BackgroundFetch',
     '--disable-sync',
     '--metrics-recording-only',
     '--disable-default-apps',
+    '--disable-quic',
+    '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
   ];
+  if (params.proxyServer) {
+    args.push(`--proxy-server=${params.proxyServer}`, '--proxy-bypass-list=<-loopback>');
+  }
   if (params.headless) {
     args.push('--headless=new', '--disable-gpu');
   }
   return args;
+}
+
+/**
+ * Validate a CDP browser WebSocket debugger URL returned by `/json/version` or stderr:
+ * must use `ws:`/`wss:`, have no embedded credentials, bind strictly to `127.0.0.1:<expectedPort>`,
+ * and target `/devtools/browser/...`.
+ */
+export function validateManagedCdpWsUrl(rawWsUrl: string, expectedPort: number): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawWsUrl.trim());
+  } catch {
+    throw new Error('Blocked malformed CDP webSocketDebuggerUrl.');
+  }
+  if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+    throw new Error(`Blocked non-WebSocket CDP debugger URL scheme: ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Blocked CDP debugger URL containing embedded credentials.');
+  }
+  if (parsed.hostname.toLowerCase() !== '127.0.0.1') {
+    throw new Error(`Blocked non-loopback CDP debugger host: ${parsed.hostname}`);
+  }
+  const actualPort = parsed.port
+    ? Number.parseInt(parsed.port, 10)
+    : (parsed.protocol === 'wss:' ? 443 : 80);
+  if (!Number.isInteger(actualPort) || actualPort !== expectedPort) {
+    throw new Error(`Blocked mismatched CDP debugger port: expected ${expectedPort}, got ${actualPort}`);
+  }
+  if (!parsed.pathname.startsWith('/devtools/browser/')) {
+    throw new Error(`Blocked unexpected CDP debugger path: ${parsed.pathname}`);
+  }
+  return parsed.toString();
+}
+
+async function isLoopbackPortFree(port: number): Promise<boolean> {
+  return new Promise<boolean>((resolveFree) => {
+    const probe = createNetServer();
+    probe.once('error', () => {
+      resolveFree(false);
+    });
+    probe.listen(port, '127.0.0.1', () => {
+      probe.close(() => resolveFree(true));
+    });
+  });
+}
+
+function parseBoundPortFromChildArtifacts(
+  stderrBuf: string,
+  activePortFile: string,
+): { readonly port: number; readonly wsHint?: string | undefined } | null {
+  const stderrMatch = /DevTools listening on (wss?:\/\/[^\s]+)/i.exec(stderrBuf);
+  if (stderrMatch && stderrMatch[1]) {
+    try {
+      const parsed = new URL(stderrMatch[1]);
+      if (
+        (parsed.protocol === 'ws:' || parsed.protocol === 'wss:')
+        && parsed.hostname.toLowerCase() === '127.0.0.1'
+        && parsed.port
+      ) {
+        const port = Number.parseInt(parsed.port, 10);
+        if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+          return { port, wsHint: parsed.toString() };
+        }
+      }
+    } catch { /* ignore malformed stderr line */ }
+  }
+  if (existsSync(activePortFile)) {
+    try {
+      const raw = readFileSync(activePortFile, 'utf8').trim();
+      const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const port = lines[0] ? Number.parseInt(lines[0], 10) : Number.NaN;
+      const wsPath = lines[1];
+      if (Number.isInteger(port) && port >= 1 && port <= 65535 && wsPath && wsPath.startsWith('/devtools/browser/')) {
+        return { port, wsHint: `ws://127.0.0.1:${port}${wsPath}` };
+      }
+    } catch { /* ignore incomplete file write */ }
+  }
+  return null;
+}
+
+interface PinningBrowserProxyHandle {
+  readonly proxyUrl: string;
+  readonly port: number;
+  readonly close: () => Promise<void>;
+}
+
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailers',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+const PROXY_CONNECT_TIMEOUT_MS = 10_000;
+const PROXY_IDLE_TIMEOUT_MS = 60_000;
+
+async function connectPinnedAnyAddress(
+  addresses: readonly string[],
+  port: number,
+  options: {
+    readonly connectTimeoutMs: number;
+    readonly idleTimeoutMs: number;
+    readonly isAborted: () => boolean;
+    readonly openSockets: Set<Socket>;
+  },
+): Promise<{ readonly socket: Socket; readonly address: string; readonly family: 4 | 6 }> {
+  if (addresses.length === 0) {
+    throw new Error('No resolved public IP addresses available');
+  }
+  let lastError: Error | null = null;
+  for (const addr of addresses) {
+    if (options.isAborted()) {
+      throw new Error('Client connection aborted before upstream connect');
+    }
+    const family: 4 | 6 = isIP(addr) === 6 ? 6 : 4;
+    try {
+      const sock = await new Promise<Socket>((resolveSock, rejectSock) => {
+        let settled = false;
+        const candidate = netConnect({ host: addr, port, family });
+        options.openSockets.add(candidate);
+        const cleanupAttemptListeners = (): void => {
+          candidate.off('connect', onConnect);
+          candidate.off('error', onError);
+          candidate.off('timeout', onTimeout);
+          candidate.off('close', onCloseBeforeConnect);
+        };
+        const failAttempt = (err: Error): void => {
+          if (settled) return;
+          settled = true;
+          cleanupAttemptListeners();
+          options.openSockets.delete(candidate);
+          if (!candidate.destroyed) {
+            try { candidate.destroy(); } catch { /* ignore */ }
+          }
+          rejectSock(err);
+        };
+        const onConnect = (): void => {
+          if (settled) return;
+          if (options.isAborted()) {
+            failAttempt(new Error('Client connection aborted during upstream connect'));
+            return;
+          }
+          settled = true;
+          cleanupAttemptListeners();
+          candidate.setTimeout(options.idleTimeoutMs);
+          candidate.once('close', () => {
+            options.openSockets.delete(candidate);
+          });
+          resolveSock(candidate);
+        };
+        const onError = (err: Error): void => {
+          failAttempt(err);
+        };
+        const onTimeout = (): void => {
+          failAttempt(new Error(`Upstream connect timed out after ${options.connectTimeoutMs}ms (${addr}:${port})`));
+        };
+        const onCloseBeforeConnect = (): void => {
+          failAttempt(new Error(`Upstream socket closed before connect (${addr}:${port})`));
+        };
+        candidate.setTimeout(options.connectTimeoutMs);
+        candidate.once('connect', onConnect);
+        candidate.once('error', onError);
+        candidate.once('timeout', onTimeout);
+        candidate.once('close', onCloseBeforeConnect);
+      });
+      return { socket: sock, address: addr, family };
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      if (options.isAborted()) throw lastError;
+    }
+  }
+  throw lastError ?? new Error('All resolved upstream addresses failed');
+}
+
+async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<PinningBrowserProxyHandle> {
+  const openSockets = new Set<Socket>();
+  const server: HttpServer = createHttpServer((req: IncomingMessage, res: ServerResponse) => {
+    let upstreamReq: ReturnType<typeof httpRequest> | null = null;
+    let upstreamSock: Socket | null = null;
+    let clientClosed = false;
+    req.pause();
+    const teardownUpstream = (): void => {
+      if (upstreamReq && !upstreamReq.destroyed) {
+        try { upstreamReq.destroy(); } catch { /* ignore */ }
+      }
+      if (upstreamSock && !upstreamSock.destroyed) {
+        try { upstreamSock.destroy(); } catch { /* ignore */ }
+      }
+    };
+    const onClientAbort = (): void => {
+      clientClosed = true;
+      teardownUpstream();
+    };
+    req.on('error', onClientAbort);
+    req.once('aborted', onClientAbort);
+    res.on('error', onClientAbort);
+    res.once('close', () => {
+      if (!res.writableEnded) onClientAbort();
+    });
+
+    const sendPlainError = (statusCode: number, body: string): void => {
+      if (clientClosed || res.destroyed || res.writableEnded) return;
+      try {
+        if (!res.headersSent) {
+          res.writeHead(statusCode, { 'content-type': 'text/plain' });
+        }
+        res.end(body);
+      } catch {
+        try { res.destroy(); } catch { /* ignore */ }
+      }
+    };
+
+    void (async () => {
+      try {
+        const rawUrl = req.url ?? '';
+        let dest: Awaited<ReturnType<typeof resolveSafePublicDestination>>;
+        try {
+          dest = await resolveSafePublicDestination(rawUrl, dnsLookupFn);
+        } catch (err) {
+          sendPlainError(403, err instanceof Error ? err.message : 'Blocked by browser IP-pinning proxy');
+          return;
+        }
+        if (clientClosed || res.destroyed || req.destroyed) return;
+        // M-2: Refuse plaintext downgrade for absolute-form `https://` requests on the HTTP proxy handler;
+        // TLS origins MUST use HTTP CONNECT tunneling so traffic is never sent in cleartext.
+        if (dest.url.protocol !== 'http:') {
+          sendPlainError(400, 'HTTPS requests must use HTTP CONNECT tunneling');
+          return;
+        }
+        if (dest.addresses.length === 0) {
+          sendPlainError(403, 'Blocked: no resolved public IP address');
+          return;
+        }
+        const headers: Record<string, string | string[]> = {};
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (v === undefined || HOP_BY_HOP_HEADERS.has(k.toLowerCase())) continue;
+          headers[k] = v;
+        }
+        headers['host'] = dest.url.host;
+        const port = dest.url.port ? Number.parseInt(dest.url.port, 10) : 80;
+        let connected: { readonly socket: Socket; readonly address: string; readonly family: 4 | 6 };
+        try {
+          connected = await connectPinnedAnyAddress(dest.addresses, port, {
+            connectTimeoutMs: PROXY_CONNECT_TIMEOUT_MS,
+            idleTimeoutMs: PROXY_IDLE_TIMEOUT_MS,
+            isAborted: () => clientClosed || res.destroyed || req.destroyed,
+            openSockets,
+          });
+        } catch {
+          sendPlainError(502, 'Upstream connection failed');
+          return;
+        }
+        if (clientClosed || res.destroyed || req.destroyed) {
+          try { connected.socket.destroy(); } catch { /* ignore */ }
+          return;
+        }
+        upstreamSock = connected.socket;
+        connected.socket.on('timeout', () => {
+          if (!connected.socket.destroyed) {
+            try { connected.socket.destroy(new Error('Upstream socket idle timeout')); } catch { /* ignore */ }
+          }
+        });
+        const upstream = httpRequest(
+          {
+            host: connected.address,
+            port,
+            family: connected.family,
+            agent: false,
+            createConnection: () => connected.socket,
+            timeout: PROXY_IDLE_TIMEOUT_MS,
+            method: req.method ?? 'GET',
+            path: `${dest.url.pathname}${dest.url.search}`,
+            headers,
+          },
+          (upRes) => {
+            upRes.on('error', () => {
+              if (!res.destroyed) {
+                try { res.destroy(); } catch { /* ignore */ }
+              }
+            });
+            if (clientClosed || res.destroyed || res.writableEnded) {
+              upRes.destroy();
+              return;
+            }
+            res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+            upRes.pipe(res);
+          },
+        );
+        upstreamReq = upstream;
+        upstream.on('timeout', () => {
+          sendPlainError(504, 'Upstream request timed out');
+          teardownUpstream();
+        });
+        upstream.on('error', () => {
+          sendPlainError(502, 'Upstream connection failed');
+          teardownUpstream();
+        });
+        req.pipe(upstream);
+        req.resume();
+      } catch {
+        sendPlainError(502, 'Proxy request failed');
+        teardownUpstream();
+      }
+    })();
+  });
+
+  // Track ALL accepted TCP connections (including HTTP keep-alive sockets) so proxy.close()
+  // never hangs and socket errors on idle/aborted connections cannot crash the daemon.
+  server.on('connection', (sock: Socket) => {
+    openSockets.add(sock);
+    sock.setTimeout(PROXY_IDLE_TIMEOUT_MS);
+    sock.on('timeout', () => {
+      if (!sock.destroyed) {
+        try { sock.destroy(); } catch { /* ignore */ }
+      }
+    });
+    sock.once('close', () => openSockets.delete(sock));
+    sock.on('error', () => {
+      openSockets.delete(sock);
+      if (!sock.destroyed) {
+        try { sock.destroy(); } catch { /* ignore */ }
+      }
+    });
+  });
+
+  server.on('connect', (req: IncomingMessage, clientSocket: Socket, head: Buffer) => {
+    let upstream: Socket | null = null;
+    let clientClosed = false;
+    let established = false;
+    openSockets.add(clientSocket);
+
+    const cleanupTunnel = (): void => {
+      clientClosed = true;
+      openSockets.delete(clientSocket);
+      if (upstream && !upstream.destroyed) {
+        try { upstream.destroy(); } catch { /* ignore */ }
+      }
+    };
+    const endClientWithStatus = (statusLine: string): void => {
+      if (clientClosed || clientSocket.destroyed) return;
+      try {
+        clientSocket.end(`${statusLine}\r\n\r\n`);
+      } catch {
+        try { clientSocket.destroy(); } catch { /* ignore */ }
+      }
+    };
+
+    // Register error, timeout, & close listeners IMMEDIATELY before any await or socket write so aborted
+    // CONNECT sockets during DNS resolution or error replies can never crash the daemon or leak idle tunnels.
+    clientSocket.setTimeout(PROXY_IDLE_TIMEOUT_MS);
+    clientSocket.on('timeout', () => {
+      cleanupTunnel();
+      if (!clientSocket.destroyed) {
+        try { clientSocket.destroy(); } catch { /* ignore */ }
+      }
+    });
+    clientSocket.on('error', () => {
+      cleanupTunnel();
+      if (!clientSocket.destroyed) {
+        try { clientSocket.destroy(); } catch { /* ignore */ }
+      }
+    });
+    clientSocket.once('close', cleanupTunnel);
+
+    void (async () => {
+      try {
+        const authority = (req.url ?? '').trim();
+        const lastColon = authority.lastIndexOf(':');
+        if (lastColon <= 0) {
+          endClientWithStatus('HTTP/1.1 400 Bad Request');
+          return;
+        }
+        const rawHost = authority.slice(0, lastColon);
+        const portNum = Number.parseInt(authority.slice(lastColon + 1), 10);
+        if (!rawHost || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+          endClientWithStatus('HTTP/1.1 400 Bad Request');
+          return;
+        }
+        let dest: Awaited<ReturnType<typeof resolveSafePublicDestination>>;
+        try {
+          dest = await resolveSafePublicDestination(`https://${rawHost}:${portNum}/`, dnsLookupFn);
+        } catch {
+          endClientWithStatus('HTTP/1.1 403 Forbidden');
+          return;
+        }
+        if (clientClosed || clientSocket.destroyed) return;
+        if (dest.addresses.length === 0) {
+          endClientWithStatus('HTTP/1.1 403 Forbidden');
+          return;
+        }
+        let connected: { readonly socket: Socket; readonly address: string; readonly family: 4 | 6 };
+        try {
+          connected = await connectPinnedAnyAddress(dest.addresses, portNum, {
+            connectTimeoutMs: PROXY_CONNECT_TIMEOUT_MS,
+            idleTimeoutMs: PROXY_IDLE_TIMEOUT_MS,
+            isAborted: () => clientClosed || clientSocket.destroyed,
+            openSockets,
+          });
+        } catch {
+          endClientWithStatus('HTTP/1.1 502 Bad Gateway');
+          return;
+        }
+        if (clientClosed || clientSocket.destroyed) {
+          try { connected.socket.destroy(); } catch { /* ignore */ }
+          return;
+        }
+        const nextUpstream = connected.socket;
+        upstream = nextUpstream;
+        nextUpstream.on('timeout', () => {
+          openSockets.delete(nextUpstream);
+          if (!nextUpstream.destroyed) {
+            try { nextUpstream.destroy(); } catch { /* ignore */ }
+          }
+          if (!clientSocket.destroyed) {
+            try { clientSocket.destroy(); } catch { /* ignore */ }
+          }
+        });
+        nextUpstream.once('close', () => {
+          openSockets.delete(nextUpstream);
+          if (!clientSocket.destroyed) {
+            try { clientSocket.destroy(); } catch { /* ignore */ }
+          }
+        });
+        nextUpstream.on('error', () => {
+          openSockets.delete(nextUpstream);
+          if (!established) {
+            endClientWithStatus('HTTP/1.1 502 Bad Gateway');
+          }
+          if (!clientSocket.destroyed) {
+            try { clientSocket.destroy(); } catch { /* ignore */ }
+          }
+        });
+        established = true;
+        try {
+          clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+          if (head.length > 0) nextUpstream.write(head);
+          nextUpstream.pipe(clientSocket);
+          clientSocket.pipe(nextUpstream);
+        } catch {
+          try { nextUpstream.destroy(); } catch { /* ignore */ }
+          try { clientSocket.destroy(); } catch { /* ignore */ }
+        }
+      } catch {
+        if (!established) {
+          endClientWithStatus('HTTP/1.1 502 Bad Gateway');
+        }
+        cleanupTunnel();
+        if (!clientSocket.destroyed) {
+          try { clientSocket.destroy(); } catch { /* ignore */ }
+        }
+      }
+    })();
+  });
+
+  const boundPort = await new Promise<number>((resolvePort, rejectPort) => {
+    const onListenError = (err: Error): void => {
+      rejectPort(err);
+    };
+    server.once('error', onListenError);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', onListenError);
+      server.on('error', () => {
+        /* swallow post-listen socket/server errors to prevent daemon crash */
+      });
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') {
+        rejectPort(new Error('Failed to bind local loopback browser pinning proxy'));
+        return;
+      }
+      resolvePort(addr.port);
+    });
+  });
+
+  return {
+    proxyUrl: `http://127.0.0.1:${boundPort}`,
+    port: boundPort,
+    close: async () => {
+      for (const sock of [...openSockets]) {
+        try { sock.destroy(); } catch { /* ignore */ }
+      }
+      openSockets.clear();
+      const closeAll = (server as HttpServer & { closeAllConnections?: () => void }).closeAllConnections;
+      if (typeof closeAll === 'function') {
+        try { closeAll.call(server); } catch { /* ignore */ }
+      }
+      await new Promise<void>((resolveClose) => {
+        try {
+          server.close(() => resolveClose());
+        } catch {
+          resolveClose();
+        }
+      });
+    },
+  };
 }
 
 export async function diagnoseLaunchFailure(
@@ -171,11 +684,14 @@ export async function diagnoseLaunchFailure(
     };
   }
   if (judgmentPort) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error('Launch cause diagnosis timed out')), 15_000);
+    (timer as unknown as { unref?: () => void }).unref?.();
     try {
       const run = await browserLaunchCauseBattery.run(
         judgmentPort,
         { stderr: redactLocalText(stderr, extraSecrets).slice(0, 2_000) },
-        { site: 'mod-browser.launch-cause' },
+        { site: 'mod-browser.launch-cause', signal: controller.signal },
       );
       if (run.readings.cause.outcome === 'act') {
         return {
@@ -184,7 +700,9 @@ export async function diagnoseLaunchFailure(
           evaluatedBy: 'system-one',
         };
       }
-    } catch { /* fall through */ }
+    } catch { /* fall through */ } finally {
+      clearTimeout(timer);
+    }
   }
   return { cause: 'other', summary: redactLocalText(stderr, extraSecrets).trim().slice(0, 240) || 'Unknown Chromium launch failure', evaluatedBy: 'deterministic' };
 }
@@ -208,16 +726,21 @@ export async function diagnoseProvisionFailure(
     return { cause: 'unsupported_arch', summary: 'Binary architecture does not match this host.', evaluatedBy: 'deterministic' };
   }
   if (judgmentPort) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error('Provision failure diagnosis timed out')), 15_000);
+    (timer as unknown as { unref?: () => void }).unref?.();
     try {
       const run = await browserProvisionFailureBattery.run(
         judgmentPort,
         { stderr: redactLocalText(stderr, extraSecrets).slice(0, 2_000) },
-        { site: 'mod-browser.provision-failure' },
+        { site: 'mod-browser.provision-failure', signal: controller.signal },
       );
       if (run.readings.cause.outcome === 'act') {
         return { cause: run.readings.cause.choice, summary: `Classified provisioning failure: ${run.readings.cause.choice}`, evaluatedBy: 'system-one' };
       }
-    } catch { /* fall through */ }
+    } catch { /* fall through */ } finally {
+      clearTimeout(timer);
+    }
   }
   return { cause: 'other', summary: redactLocalText(stderr, extraSecrets).trim().slice(0, 240) || 'Unknown provisioning failure', evaluatedBy: 'deterministic' };
 }
@@ -229,7 +752,9 @@ export async function diagnoseProvisionFailure(
  */
 export class ManagedChromiumManager {
   private child: ContainedProcessHandle | null = null;
+  private pinningProxy: PinningBrowserProxyHandle | null = null;
   private launchPromise: Promise<ManagedChromiumStatus> | null = null;
+  private launchPromiseGen = 0;
   private launchGen = 0;
   private statusState: ManagedChromiumStatus = { running: false, cdpConnected: false };
   private internalCdpBaseUrl: string | undefined = undefined;
@@ -237,15 +762,18 @@ export class ManagedChromiumManager {
   private readonly defaultProfilesRoot: string;
   private readonly fetchImpl: typeof fetch;
   private readonly extraSecrets?: (() => readonly string[]) | undefined;
+  private readonly dnsLookupFn?: DnsLookupFn | undefined;
 
   constructor(options?: {
     readonly profilesRoot?: string | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
     readonly extraSecrets?: (() => readonly string[]) | undefined;
+    readonly dnsLookupFn?: DnsLookupFn | undefined;
   }) {
     this.defaultProfilesRoot = options?.profilesRoot ?? join(homedir(), '.goodvibes', 'v4', 'browser', 'profiles');
     this.fetchImpl = options?.fetchImpl ?? fetch;
     this.extraSecrets = options?.extraSecrets;
+    this.dnsLookupFn = options?.dnsLookupFn;
   }
 
   private resolveExtraSecrets(override?: (() => readonly string[]) | undefined): readonly string[] | undefined {
@@ -265,12 +793,22 @@ export class ManagedChromiumManager {
     return this.statusState.running ? this.internalCdpBaseUrl : undefined;
   }
 
+  /** Internal-only loopback pinning proxy port for BrowserController; never exposed over public RPCs. */
+  getInternalPinningProxyPort(): number | undefined {
+    return this.statusState.running ? this.pinningProxy?.port : undefined;
+  }
+
   /** Internal-only CDP endpoints for internal callers; never exposed over public RPCs. */
-  getInternalEndpoints(): { readonly cdpBaseUrl?: string | undefined; readonly wsEndpoint?: string | undefined } | null {
+  getInternalEndpoints(): {
+    readonly cdpBaseUrl?: string | undefined;
+    readonly wsEndpoint?: string | undefined;
+    readonly pinningProxyPort?: number | undefined;
+  } | null {
     if (!this.statusState.running) return null;
     return {
       ...(this.internalCdpBaseUrl ? { cdpBaseUrl: this.internalCdpBaseUrl } : {}),
       ...(this.internalWsEndpoint ? { wsEndpoint: this.internalWsEndpoint } : {}),
+      ...(this.pinningProxy ? { pinningProxyPort: this.pinningProxy.port } : {}),
     };
   }
 
@@ -287,23 +825,28 @@ export class ManagedChromiumManager {
     if (this.child && this.statusState.running) {
       return this.statusState;
     }
-    if (this.launchPromise) {
+    if (this.launchPromise && this.launchPromiseGen === this.launchGen) {
       return this.launchPromise;
     }
-    const task = this.launchInner(options).finally(() => {
+    const gen = ++this.launchGen;
+    const task = this.launchInner(gen, options).finally(() => {
       if (this.launchPromise === task) {
         this.launchPromise = null;
+        this.launchPromiseGen = 0;
       }
     });
     this.launchPromise = task;
+    this.launchPromiseGen = gen;
     return task;
   }
 
-  private async launchInner(options?: ManagedChromiumOptions & { readonly judgmentPort?: JudgmentPort | undefined }): Promise<ManagedChromiumStatus> {
+  private async launchInner(
+    gen: number,
+    options?: ManagedChromiumOptions & { readonly judgmentPort?: JudgmentPort | undefined },
+  ): Promise<ManagedChromiumStatus> {
     if (this.child && this.statusState.running) {
       return this.statusState;
     }
-    const gen = ++this.launchGen;
 
     const bin = discoverChromiumBinary(options?.executablePath);
     if (!bin) {
@@ -320,7 +863,8 @@ export class ManagedChromiumManager {
     }
     const profilesRoot = resolve(options?.profilesRoot ?? this.defaultProfilesRoot);
     const profileDir = resolve(profilesRoot, profileName);
-    if (profileDir === profilesRoot || !profileDir.startsWith(`${profilesRoot}/`)) {
+    const relProfile = relative(profilesRoot, profileDir);
+    if (!relProfile || relProfile === '..' || relProfile.startsWith(`..${sep}`) || relProfile.startsWith('../') || relProfile.startsWith('..\\') || isAbsolute(relProfile)) {
       throw new Error(`Browser profile path escaped profiles root: "${profileName}"`);
     }
     mkdirSync(profileDir, { recursive: true, mode: 0o700 });
@@ -345,21 +889,87 @@ export class ManagedChromiumManager {
       throw new Error(err);
     }
 
-    const debugPort = Math.max(1024, Math.min(65535, Math.floor(options?.debugPort ?? 9222)));
-    const headless = options?.headless ?? true;
-    const args = buildChromiumLaunchArgs({ profileDir, debugPort, headless });
-    const cdpBaseUrl = assertSafeServiceBaseUrl(`http://127.0.0.1:${debugPort}`, 'Managed Chromium CDP URL');
+    const requestedPort = options?.debugPort === undefined
+      ? 0
+      : (options.debugPort === 0 ? 0 : Math.max(1024, Math.min(65535, Math.floor(options.debugPort))));
+    const fetchFn = options?.fetchImpl ?? this.fetchImpl;
+    const activePortFile = join(profileDir, 'DevToolsActivePort');
+    try {
+      rmSync(activePortFile, { force: true });
+    } catch { /* ignore */ }
 
-    const child = spawnContainedProcess([bin, ...args], {
-      cwd: tmpdir(),
-      env: buildBrowserChildEnv(process.env),
-      sandboxPolicy: 'host',
-      stdin: 'ignore',
-      stdout: 'ignore',
-      stderr: 'pipe',
+    // Never silently attach to a pre-existing process listening on a fixed debugPort!
+    if (requestedPort > 0) {
+      const portFree = await isLoopbackPortFree(requestedPort);
+      if (!portFree) {
+        const err = `Refused managed Chromium launch: debugPort ${requestedPort} on 127.0.0.1 is already in use by another process.`;
+        this.internalCdpBaseUrl = undefined;
+        this.internalWsEndpoint = undefined;
+        this.statusState = { running: false, cdpConnected: false, executablePath: bin, profileDir, lastError: err };
+        throw new Error(err);
+      }
+      // Also refuse if a custom/virtual fetchImpl already serves 200 OK on /json/version before child spawn
+      let preExistingListening = false;
+      try {
+        const preProbe = await fetchFn(`http://127.0.0.1:${requestedPort}/json/version`, {
+          redirect: 'error',
+          signal: AbortSignal.timeout(400),
+        });
+        preExistingListening = preProbe.ok;
+        await preProbe.body?.cancel().catch(() => {});
+      } catch {
+        preExistingListening = false;
+      }
+      if (preExistingListening) {
+        const err = `Refused managed Chromium launch: debugPort ${requestedPort} already has an active CDP listener prior to launch.`;
+        this.internalCdpBaseUrl = undefined;
+        this.internalWsEndpoint = undefined;
+        this.statusState = { running: false, cdpConnected: false, executablePath: bin, profileDir, lastError: err };
+        throw new Error(err);
+      }
+    }
+
+    if (gen !== this.launchGen) {
+      throw new Error('Managed Chromium launch cancelled by shutdown.');
+    }
+
+    let localProxy: PinningBrowserProxyHandle | null = null;
+    if (options?.disablePinningProxy !== true) {
+      localProxy = await startPinningBrowserProxy(options?.dnsLookupFn ?? this.dnsLookupFn);
+      if (gen !== this.launchGen) {
+        await localProxy.close().catch(() => {});
+        throw new Error('Managed Chromium launch cancelled by shutdown.');
+      }
+    }
+    this.pinningProxy = localProxy;
+
+    const headless = options?.headless ?? true;
+    const args = buildChromiumLaunchArgs({
+      profileDir,
+      debugPort: requestedPort,
+      headless,
+      ...(localProxy ? { proxyServer: localProxy.proxyUrl } : {}),
     });
+
+    let child: ContainedProcessHandle;
+    try {
+      child = spawnContainedProcess([bin, ...args], {
+        cwd: tmpdir(),
+        env: buildBrowserChildEnv(process.env),
+        sandboxPolicy: 'host',
+        stdin: 'ignore',
+        stdout: 'ignore',
+        stderr: 'pipe',
+      });
+    } catch (err) {
+      if (this.pinningProxy === localProxy) this.pinningProxy = null;
+      await localProxy?.close().catch(() => {});
+      throw err;
+    }
     if (gen !== this.launchGen) {
       await stopChildGracefully(child, { graceMs: 500, forcedExitMs: 3_000 });
+      if (this.pinningProxy === localProxy) this.pinningProxy = null;
+      await localProxy?.close().catch(() => {});
       throw new Error('Managed Chromium launch cancelled by shutdown.');
     }
     this.child = child;
@@ -388,35 +998,66 @@ export class ManagedChromiumManager {
         this.child = null;
         this.internalCdpBaseUrl = undefined;
         this.internalWsEndpoint = undefined;
+        if (this.pinningProxy === localProxy) {
+          this.pinningProxy = null;
+          void localProxy?.close().catch(() => {});
+        }
         this.statusState = { ...this.statusState, running: false, cdpConnected: false };
       }
     });
 
-    // Probe loopback /json/version until CDP responds or child exits
-    const fetchFn = options?.fetchImpl ?? this.fetchImpl;
+    // Discover bound port (from child stderr/DevToolsActivePort for port 0, or fixed requestedPort)
+    // and probe loopback /json/version until CDP responds with a strictly validated loopback wsEndpoint.
+    let boundPort: number | undefined = requestedPort > 0 ? requestedPort : undefined;
+    let cdpBaseUrl: string | undefined = boundPort
+      ? assertSafeServiceBaseUrl(`http://127.0.0.1:${boundPort}`, 'Managed Chromium CDP URL')
+      : undefined;
     let wsEndpoint: string | undefined;
     let browserVersion = verified.version;
+    let wsValidationError: string | undefined;
     const deadline = Date.now() + 8_000;
     while (Date.now() < deadline && !exitedEarly && gen === this.launchGen) {
-      try {
-        const res = await fetchFn(`${cdpBaseUrl}/json/version`, {
-          redirect: 'error',
-          signal: AbortSignal.timeout(800),
-        });
-        if (gen !== this.launchGen) break;
-        if (res.ok) {
-          const info = (await readBoundedJsonStrict(res, 64 * 1024, 'CDP /json/version')) as {
-            webSocketDebuggerUrl?: string;
-            Browser?: string;
-          };
-          if (info.webSocketDebuggerUrl) {
-            wsEndpoint = info.webSocketDebuggerUrl;
-            browserVersion = info.Browser ?? browserVersion;
+      if (/eaddrinuse|address already in use|failed to bind/i.test(stderrBuf)) {
+        break;
+      }
+      if (boundPort === undefined) {
+        const discovered = parseBoundPortFromChildArtifacts(stderrBuf, activePortFile);
+        if (discovered) {
+          boundPort = discovered.port;
+          cdpBaseUrl = assertSafeServiceBaseUrl(`http://127.0.0.1:${boundPort}`, 'Managed Chromium CDP URL');
+        }
+      }
+      if (boundPort !== undefined && cdpBaseUrl) {
+        try {
+          const res = await fetchFn(`${cdpBaseUrl}/json/version`, {
+            redirect: 'error',
+            signal: AbortSignal.timeout(800),
+          });
+          if (gen !== this.launchGen) {
+            await res.body?.cancel().catch(() => {});
             break;
           }
+          if (res.ok) {
+            const info = (await readBoundedJsonStrict(res, 64 * 1024, 'CDP /json/version')) as {
+              webSocketDebuggerUrl?: string;
+              Browser?: string;
+            };
+            if (info.webSocketDebuggerUrl) {
+              try {
+                wsEndpoint = validateManagedCdpWsUrl(info.webSocketDebuggerUrl, boundPort);
+                browserVersion = info.Browser ?? browserVersion;
+                break;
+              } catch (err) {
+                wsValidationError = err instanceof Error ? err.message : 'Invalid CDP webSocketDebuggerUrl';
+                break;
+              }
+            }
+          } else {
+            await res.body?.cancel().catch(() => {});
+          }
+        } catch {
+          // Not listening yet
         }
-      } catch {
-        // Not listening yet
       }
       if (gen !== this.launchGen) break;
       await new Promise<void>((r) => {
@@ -430,20 +1071,35 @@ export class ManagedChromiumManager {
         this.child = null;
       }
       await stopChildGracefully(child, { graceMs: 500, forcedExitMs: 3_000 });
+      if (this.pinningProxy === localProxy) this.pinningProxy = null;
+      await localProxy?.close().catch(() => {});
       throw new Error('Managed Chromium launch cancelled by shutdown.');
     }
 
-    if (!wsEndpoint) {
-      await this.shutdown();
-      const diag = await diagnoseLaunchFailure(
-        stderrBuf,
-        options?.judgmentPort,
-        this.resolveExtraSecrets(options?.extraSecrets),
-      );
-      const err = `Managed Chromium failed to expose CDP (${diag.cause}): ${diag.summary}`;
-      this.internalCdpBaseUrl = undefined;
-      this.internalWsEndpoint = undefined;
-      this.statusState = { running: false, cdpConnected: false, executablePath: bin, profileDir, lastError: err };
+    if (!wsEndpoint || !cdpBaseUrl) {
+      if (this.child === child) {
+        this.child = null;
+        this.internalCdpBaseUrl = undefined;
+        this.internalWsEndpoint = undefined;
+      }
+      await stopChildGracefully(child, { graceMs: 500, forcedExitMs: 3_000 });
+      if (this.pinningProxy === localProxy) this.pinningProxy = null;
+      await localProxy?.close().catch(() => {});
+      const err = wsValidationError
+        ? `Managed Chromium rejected unsafe CDP endpoint: ${wsValidationError}`
+        : await (async () => {
+            const diag = await diagnoseLaunchFailure(
+              stderrBuf,
+              options?.judgmentPort,
+              this.resolveExtraSecrets(options?.extraSecrets),
+            );
+            return `Managed Chromium failed to expose CDP (${diag.cause}): ${diag.summary}`;
+          })();
+      if (gen === this.launchGen) {
+        this.internalCdpBaseUrl = undefined;
+        this.internalWsEndpoint = undefined;
+        this.statusState = { running: false, cdpConnected: false, executablePath: bin, profileDir, lastError: err };
+      }
       throw new Error(err);
     }
 
@@ -452,7 +1108,19 @@ export class ManagedChromiumManager {
         this.child = null;
       }
       await stopChildGracefully(child, { graceMs: 500, forcedExitMs: 3_000 });
+      if (this.pinningProxy === localProxy) this.pinningProxy = null;
+      await localProxy?.close().catch(() => {});
       throw new Error('Managed Chromium launch cancelled by shutdown.');
+    }
+
+    if (exitedEarly || this.child !== child) {
+      if (this.pinningProxy === localProxy) this.pinningProxy = null;
+      await localProxy?.close().catch(() => {});
+      const err = 'Managed Chromium exited unexpectedly immediately after CDP startup.';
+      this.internalCdpBaseUrl = undefined;
+      this.internalWsEndpoint = undefined;
+      this.statusState = { running: false, cdpConnected: false, executablePath: bin, profileDir, lastError: err };
+      throw new Error(err);
     }
 
     this.internalCdpBaseUrl = cdpBaseUrl;
@@ -471,12 +1139,19 @@ export class ManagedChromiumManager {
 
   async shutdown(): Promise<void> {
     this.launchGen += 1;
+    this.launchPromise = null;
+    this.launchPromiseGen = 0;
     const c = this.child;
     this.child = null;
+    const proxy = this.pinningProxy;
+    this.pinningProxy = null;
     this.internalCdpBaseUrl = undefined;
     this.internalWsEndpoint = undefined;
     if (c) {
       await stopChildGracefully(c, { graceMs: 500, forcedExitMs: 3_000 });
+    }
+    if (proxy) {
+      await proxy.close().catch(() => {});
     }
     this.statusState = { ...this.statusState, running: false, cdpConnected: false };
   }

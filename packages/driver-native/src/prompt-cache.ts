@@ -1,5 +1,12 @@
 import { createHash } from 'node:crypto';
-import { readBoundedJsonStrict, readBoundedTextStrict } from '@goodvibes/sandbox';
+import {
+  assertSafeServiceBaseUrl,
+  pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict,
+  readBoundedTextStrict,
+  resolveSafeServiceDestination,
+  type DnsLookupFn,
+} from '@goodvibes/sandbox';
 
 /**
  * Full prompt-caching capability registry, multi-breakpoint strategy engine,
@@ -320,7 +327,7 @@ export class CacheHitTracker {
   }
 
   getHitRate(): number {
-    const denom = this.freshInput + this.cacheRead;
+    const denom = this.freshInput + this.cacheRead + this.cacheWrite;
     if (denom <= 0) return 0;
     return this.cacheRead / denom;
   }
@@ -367,73 +374,190 @@ export interface AnthropicToolWire {
   cache_control?: { type: 'ephemeral'; ttl?: '1h' } | undefined;
 }
 
+export interface AnthropicCachePlacementBody {
+  system?: AnthropicSystemBlock[] | undefined;
+  tools?: AnthropicToolWire[] | undefined;
+  messages: AnthropicMessageWire[];
+}
+
 export interface AnthropicCachePlacementResult {
   readonly appliedBreakpoints: number;
   readonly needsExtendedTtlBeta: boolean;
+  readonly body: AnthropicCachePlacementBody;
 }
 
 function makeCacheControl(ttl: CacheTtlLabel): { type: 'ephemeral'; ttl?: '1h' } {
   return ttl === '1h' ? { type: 'ephemeral', ttl: '1h' } : { type: 'ephemeral' };
 }
 
+function cloneAnthropicBody(body: {
+  readonly system?: readonly AnthropicSystemBlock[] | undefined;
+  readonly tools?: readonly AnthropicToolWire[] | undefined;
+  readonly messages: readonly AnthropicMessageWire[];
+}): AnthropicCachePlacementBody {
+  const system: AnthropicSystemBlock[] | undefined = body.system
+    ? body.system.map((s) => ({
+        ...s,
+        ...(s.cache_control ? { cache_control: { ...s.cache_control } } : {}),
+      }))
+    : undefined;
+  const tools: AnthropicToolWire[] | undefined = body.tools
+    ? body.tools.map((t) => ({
+        ...t,
+        ...(t.cache_control ? { cache_control: { ...t.cache_control } } : {}),
+      }))
+    : undefined;
+  const messages: AnthropicMessageWire[] = body.messages.map((m) => ({
+    role: m.role,
+    content: typeof m.content === 'string'
+      ? m.content
+      : m.content.map((b) => ({
+          ...b,
+          ...(b.cache_control ? { cache_control: { ...b.cache_control } } : {}),
+        })),
+  }));
+  return {
+    ...(system !== undefined ? { system } : {}),
+    ...(tools !== undefined ? { tools } : {}),
+    messages,
+  };
+}
+
+function countExistingCacheControls(body: AnthropicCachePlacementBody): { readonly count: number; readonly has1h: boolean } {
+  let count = 0;
+  let has1h = false;
+  for (const s of body.system ?? []) {
+    if (s.cache_control !== undefined) {
+      count += 1;
+      if (s.cache_control.ttl === '1h') has1h = true;
+    }
+  }
+  for (const t of body.tools ?? []) {
+    if (t.cache_control !== undefined) {
+      count += 1;
+      if (t.cache_control.ttl === '1h') has1h = true;
+    }
+  }
+  for (const m of body.messages) {
+    if (typeof m.content === 'string') continue;
+    for (const b of m.content) {
+      if (b.cache_control !== undefined) {
+        count += 1;
+        if (b.cache_control.ttl === '1h') has1h = true;
+      }
+    }
+  }
+  return { count, has1h };
+}
+
+function isCacheableAnthropicBlock(block: AnthropicContentBlock): boolean {
+  if (block.type === 'thinking' || block.type === 'redacted_thinking') return false;
+  if (block.type === 'text') {
+    return typeof block.text === 'string' && block.text.trim().length > 0;
+  }
+  if (block.type === 'tool_result') {
+    if (typeof block.content === 'string') {
+      return block.content.trim().length > 0;
+    }
+    if (Array.isArray(block.content)) {
+      return (block.content as unknown[]).some((part) => {
+        if (!part || typeof part !== 'object') return false;
+        const p = part as { type?: unknown; text?: unknown };
+        if (p.type === 'text') {
+          return typeof p.text === 'string' && p.text.trim().length > 0;
+        }
+        return true;
+      });
+    }
+    return false;
+  }
+  return true;
+}
+
 /**
- * Mutate an Anthropic `/v1/messages` request payload in-place to apply BP1 (system/tools),
- * BP2 (last non-thinking assistant content block), and BP3 (largest tool_result > 500 chars
- * at distance > 2 from BP2). Never places `cache_control` on `thinking` or `redacted_thinking` blocks.
+ * Clone an Anthropic `/v1/messages` request payload and apply BP1 (last non-empty system block
+ * or last tool), BP2 (last non-thinking assistant content block), BP3 (largest tool_result > 500
+ * chars at distance > 2 from BP2), and BP4 (dynamic midpoint fallback) without mutating the caller's
+ * payload in place and while strictly respecting `strategy.capability.maxBreakpoints` inclusive of
+ * any pre-existing `cache_control` markers. Never places `cache_control` on `thinking` or
+ * `redacted_thinking` blocks.
  */
 export function applyAnthropicCacheBreakpoints(
   body: {
-    system?: AnthropicSystemBlock[] | undefined;
-    tools?: AnthropicToolWire[] | undefined;
-    messages: AnthropicMessageWire[];
+    readonly system?: readonly AnthropicSystemBlock[] | undefined;
+    readonly tools?: readonly AnthropicToolWire[] | undefined;
+    readonly messages: readonly AnthropicMessageWire[];
   },
   strategy: ResolvedCacheStrategy,
 ): AnthropicCachePlacementResult {
+  const cloned = cloneAnthropicBody(body);
+  const existing = countExistingCacheControls(cloned);
   if (strategy.breakpoints.length === 0) {
-    return { appliedBreakpoints: 0, needsExtendedTtlBeta: false };
+    return { appliedBreakpoints: 0, needsExtendedTtlBeta: existing.has1h, body: cloned };
   }
 
+  const maxBreakpoints = Math.max(0, strategy.capability.maxBreakpoints);
+  let totalBreakpoints = existing.count;
   let applied = 0;
-  let needsExtendedTtlBeta = false;
+  let needsExtendedTtlBeta = existing.has1h;
 
   const bp1 = strategy.breakpoints.find((b) => b.target === 'system_and_tools');
-  if (bp1) {
+  if (bp1 && totalBreakpoints < maxBreakpoints) {
     const cc = makeCacheControl(bp1.ttl);
-    if (body.system && body.system.length > 0 && body.system[0]!.text.length > 0) {
-      body.system[0]!.cache_control = cc;
-      applied += 1;
-      if (bp1.ttl === '1h') needsExtendedTtlBeta = true;
-    } else if (body.tools && body.tools.length > 0) {
-      body.tools[body.tools.length - 1]!.cache_control = cc;
-      applied += 1;
-      if (bp1.ttl === '1h') needsExtendedTtlBeta = true;
+    let lastCacheableSys: AnthropicSystemBlock | undefined;
+    if (cloned.system) {
+      for (let i = cloned.system.length - 1; i >= 0; i -= 1) {
+        const candidate = cloned.system[i]!;
+        if (candidate.text.trim().length > 0) {
+          lastCacheableSys = candidate;
+          break;
+        }
+      }
+    }
+    if (lastCacheableSys) {
+      if (lastCacheableSys.cache_control === undefined) {
+        lastCacheableSys.cache_control = cc;
+        applied += 1;
+        totalBreakpoints += 1;
+        if (bp1.ttl === '1h') needsExtendedTtlBeta = true;
+      }
+    } else if (cloned.tools && cloned.tools.length > 0) {
+      const lastTool = cloned.tools[cloned.tools.length - 1]!;
+      if (lastTool.cache_control === undefined) {
+        lastTool.cache_control = cc;
+        applied += 1;
+        totalBreakpoints += 1;
+        if (bp1.ttl === '1h') needsExtendedTtlBeta = true;
+      }
     }
   }
 
   let bp2MessageIdx = -1;
   const bp2 = strategy.breakpoints.find((b) => b.target === 'conversation_prefix');
-  if (bp2 && body.messages.length >= 3) {
+  if (bp2 && cloned.messages.length >= 3 && totalBreakpoints < maxBreakpoints) {
     const cc = makeCacheControl(bp2.ttl);
-    for (let i = body.messages.length - 2; i >= 0; i -= 1) {
-      const msg = body.messages[i]!;
+    for (let i = cloned.messages.length - 2; i >= 0; i -= 1) {
+      const msg = cloned.messages[i]!;
       if (msg.role !== 'assistant') continue;
       if (typeof msg.content === 'string') {
         if (msg.content.trim().length > 0) {
           msg.content = [{ type: 'text', text: msg.content, cache_control: cc }];
           bp2MessageIdx = i;
           applied += 1;
+          totalBreakpoints += 1;
           if (bp2.ttl === '1h') needsExtendedTtlBeta = true;
           break;
         }
         continue;
       }
+      if (msg.content.some((b) => b.cache_control !== undefined)) continue;
       for (let b = msg.content.length - 1; b >= 0; b -= 1) {
         const block = msg.content[b]!;
-        if (block.type === 'thinking' || block.type === 'redacted_thinking') continue;
-        if (block.type === 'text' && (!block.text || block.text.length === 0)) continue;
+        if (!isCacheableAnthropicBlock(block) || block.cache_control !== undefined) continue;
         block.cache_control = cc;
         bp2MessageIdx = i;
         applied += 1;
+        totalBreakpoints += 1;
         if (bp2.ttl === '1h') needsExtendedTtlBeta = true;
         break;
       }
@@ -443,18 +567,18 @@ export function applyAnthropicCacheBreakpoints(
 
   let bp3MessageIdx = -1;
   const bp3 = strategy.breakpoints.find((b) => b.target === 'last_tool_result');
-  if (bp3 && body.messages.length >= 4) {
+  if (bp3 && cloned.messages.length >= 4 && totalBreakpoints < maxBreakpoints) {
     const cc = makeCacheControl(bp3.ttl);
     let bestBlock: AnthropicContentBlock | undefined;
     let bestLen = 500;
-    for (let i = 0; i <= body.messages.length - 2; i += 1) {
+    for (let i = 0; i <= cloned.messages.length - 2; i += 1) {
       if (bp2MessageIdx >= 0 && Math.abs(i - bp2MessageIdx) <= 2) continue;
-      const msg = body.messages[i]!;
+      const msg = cloned.messages[i]!;
       if (msg.role !== 'user' || typeof msg.content === 'string') continue;
       if (msg.content.some((b) => b.cache_control !== undefined)) continue;
       for (const block of msg.content) {
-        if (block.type === 'tool_result' && typeof block.content === 'string' && block.content.length > bestLen) {
-          bestLen = block.content.length;
+        if (block.type === 'tool_result' && typeof block.content === 'string' && block.content.trim().length > bestLen) {
+          bestLen = block.content.trim().length;
           bestBlock = block;
           bp3MessageIdx = i;
         }
@@ -463,6 +587,7 @@ export function applyAnthropicCacheBreakpoints(
     if (bestBlock) {
       bestBlock.cache_control = cc;
       applied += 1;
+      totalBreakpoints += 1;
       if (bp3.ttl === '1h') needsExtendedTtlBeta = true;
     } else {
       bp3MessageIdx = -1;
@@ -471,9 +596,9 @@ export function applyAnthropicCacheBreakpoints(
 
   // BP4: dynamic midpoint fallback breakpoint when recent hit rate drops below threshold
   const bp4 = strategy.breakpoints.find((b) => b.target === 'dynamic');
-  if (bp4 && body.messages.length >= 2 && applied < strategy.capability.maxBreakpoints) {
+  if (bp4 && cloned.messages.length >= 2 && totalBreakpoints < maxBreakpoints) {
     const cc = makeCacheControl(bp4.ttl);
-    const maxCandidateIdx = body.messages.length - 2;
+    const maxCandidateIdx = cloned.messages.length - 2;
     const mid = Math.floor(maxCandidateIdx / 2);
     const candidateOrder: number[] = [];
     for (let offset = 0; offset <= maxCandidateIdx; offset += 1) {
@@ -484,11 +609,12 @@ export function applyAnthropicCacheBreakpoints(
     }
     for (const idx of candidateOrder) {
       if (idx === bp2MessageIdx || idx === bp3MessageIdx) continue;
-      const msg = body.messages[idx]!;
+      const msg = cloned.messages[idx]!;
       if (typeof msg.content === 'string') {
         if (msg.content.trim().length > 0) {
           msg.content = [{ type: 'text', text: msg.content, cache_control: cc }];
           applied += 1;
+          totalBreakpoints += 1;
           if (bp4.ttl === '1h') needsExtendedTtlBeta = true;
           break;
         }
@@ -498,10 +624,10 @@ export function applyAnthropicCacheBreakpoints(
       let placed = false;
       for (let b = msg.content.length - 1; b >= 0; b -= 1) {
         const block = msg.content[b]!;
-        if (block.type === 'thinking' || block.type === 'redacted_thinking') continue;
-        if (block.type === 'text' && (!block.text || block.text.length === 0)) continue;
+        if (!isCacheableAnthropicBlock(block) || block.cache_control !== undefined) continue;
         block.cache_control = cc;
         applied += 1;
+        totalBreakpoints += 1;
         if (bp4.ttl === '1h') needsExtendedTtlBeta = true;
         placed = true;
         break;
@@ -510,7 +636,7 @@ export function applyAnthropicCacheBreakpoints(
     }
   }
 
-  return { appliedBreakpoints: applied, needsExtendedTtlBeta };
+  return { appliedBreakpoints: applied, needsExtendedTtlBeta, body: cloned };
 }
 
 /** Stable OpenAI prompt cache key deliberately excluding `reasoningEffort`. */
@@ -536,6 +662,10 @@ const GEMINI_RESOURCE_NAME_RE = /^cachedContents\/(?!\.\.?$)[A-Za-z0-9._-]+$/;
 interface GeminiCacheEntry {
   readonly resourceName: string;
   readonly scopeHash: string;
+  readonly baseUrl: string;
+  readonly apiKey: string;
+  readonly fetchImpl: CacheFetchLike;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly expiresAt: number;
   lastUsedAt: number;
 }
@@ -548,6 +678,11 @@ export class GeminiExplicitCacheManager {
   private readonly inflight = new Map<string, Promise<string | undefined>>();
   private uncacheableKey?: string | undefined;
   private generation = 0;
+  private readonly defaultDnsLookupFn?: DnsLookupFn | undefined;
+
+  constructor(options?: { readonly dnsLookupFn?: DnsLookupFn | undefined }) {
+    this.defaultDnsLookupFn = options?.dnsLookupFn;
+  }
 
   computeKey(model: string, systemPrompt: string | undefined, tools: unknown): string {
     return createHash('sha256')
@@ -600,6 +735,8 @@ export class GeminiExplicitCacheManager {
     readonly tools?: unknown;
     readonly signal?: AbortSignal | undefined;
     readonly fetchImpl: CacheFetchLike;
+    readonly dnsLookupFn?: DnsLookupFn | undefined;
+    readonly resolvedAddresses?: readonly string[] | undefined;
     readonly now?: (() => number) | undefined;
   }): Promise<string | undefined> {
     const now = (input.now ?? Date.now)();
@@ -656,10 +793,24 @@ export class GeminiExplicitCacheManager {
     if (input.signal?.aborted) return undefined;
 
     const startGen = this.generation;
+    const effectiveDnsLookupFn = input.dnsLookupFn ?? this.defaultDnsLookupFn;
     const createPromise: Promise<string | undefined> = (async (): Promise<string | undefined> => {
       try {
         const normalizedModel = input.model.startsWith('models/') ? input.model : `models/${input.model}`;
-        const url = `${input.baseUrl.replace(/\/$/, '')}/cachedContents`;
+        let safeBase: string;
+        let pinnedAddresses: readonly string[] | undefined;
+        if (input.resolvedAddresses && input.resolvedAddresses.length > 0 && !effectiveDnsLookupFn) {
+          safeBase = assertSafeServiceBaseUrl(input.baseUrl, 'Gemini explicit cache baseUrl');
+          pinnedAddresses = input.resolvedAddresses;
+        } else {
+          const dest = await resolveSafeServiceDestination(input.baseUrl, 'Gemini explicit cache baseUrl', {
+            ...(effectiveDnsLookupFn ? { dnsLookupFn: effectiveDnsLookupFn } : {}),
+            allowUnresolvedDns: input.fetchImpl !== fetch && !effectiveDnsLookupFn,
+          });
+          safeBase = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
+          pinnedAddresses = dest.addresses;
+        }
+        const url = `${safeBase}/cachedContents`;
         const body: Record<string, unknown> = {
           model: normalizedModel,
           ttl: `${GEMINI_CACHE_TTL_SECONDS}s`,
@@ -670,16 +821,30 @@ export class GeminiExplicitCacheManager {
         if (Array.isArray(input.tools) && input.tools.length > 0) {
           body['tools'] = input.tools;
         }
-        const res = await input.fetchImpl(url, {
-          method: 'POST',
-          redirect: 'manual',
-          signal: AbortSignal.timeout(15_000),
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': input.apiKey,
-          },
-          body: JSON.stringify(body),
-        });
+        const reqHeaders = {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': input.apiKey,
+        };
+        const reqBody = JSON.stringify(body);
+        const reqSignal = AbortSignal.timeout(15_000);
+        const res = input.fetchImpl === fetch && pinnedAddresses && pinnedAddresses.length > 0
+          ? await pinnedHttpRequestAnyAddress(new URL(url), pinnedAddresses, {
+              method: 'POST',
+              headers: reqHeaders,
+              body: reqBody,
+              signal: reqSignal,
+            })
+          : await input.fetchImpl(url, {
+              method: 'POST',
+              redirect: 'manual',
+              signal: reqSignal,
+              headers: reqHeaders,
+              body: reqBody,
+            });
+        if (res.status >= 300 && res.status < 400) {
+          await res.body?.cancel().catch(() => {});
+          return undefined;
+        }
         if (!res.ok) {
           const errText = await readBoundedTextStrict(res, 64 * 1024, 'Gemini cache error').catch(() => '');
           if (res.status === 400 && GEMINI_BELOW_CACHE_MINIMUM_RE.test(errText)) {
@@ -694,25 +859,36 @@ export class GeminiExplicitCacheManager {
         if (typeof json.name !== 'string' || !GEMINI_RESOURCE_NAME_RE.test(json.name)) return undefined;
         // Generation fence: if clear()/dispose() ran while create was in flight, delete the orphan server resource!
         if (this.generation !== startGen) {
-          await this.deleteRemoteResource(input.baseUrl, input.apiKey, json.name, input.fetchImpl);
+          await this.deleteRemoteResource(safeBase, input.apiKey, json.name, input.fetchImpl, effectiveDnsLookupFn);
           return undefined;
         }
         const parsedExpireMs = typeof json.expireTime === 'string' ? Date.parse(json.expireTime) : Number.NaN;
         const expiresAt = Number.isFinite(parsedExpireMs) && parsedExpireMs > now
           ? parsedExpireMs
           : now + GEMINI_CACHE_TTL_SECONDS * 1000;
-        await this.evictIfFull(input.baseUrl, input.apiKey, scopeHash, input.fetchImpl);
-        // Second generation fence: if clear()/dispose() ran while evictIfFull was awaiting DELETE, delete the newly created orphan resource too!
-        if (this.generation !== startGen) {
-          await this.deleteRemoteResource(input.baseUrl, input.apiKey, json.name, input.fetchImpl);
-          return undefined;
-        }
+        // Synchronously collect and remove LRU victims + insert the new entry in one atomic turn
+        // so concurrent resolveOrCreate() calls can never exceed GEMINI_CACHED_CONTENT_LIMIT.
+        const evictedVictims = this.collectEvictionVictims();
         this.entries.set(key, {
           resourceName: json.name,
           scopeHash,
+          baseUrl: safeBase,
+          apiKey: input.apiKey,
+          fetchImpl: input.fetchImpl,
+          ...(effectiveDnsLookupFn ? { dnsLookupFn: effectiveDnsLookupFn } : {}),
           expiresAt,
           lastUsedAt: now,
         });
+        if (evictedVictims.length > 0) {
+          await Promise.all(
+            evictedVictims.map((v) =>
+              this.deleteRemoteResource(v.baseUrl, v.apiKey, v.resourceName, v.fetchImpl, v.dnsLookupFn),
+            ),
+          );
+        }
+        if (this.generation !== startGen) {
+          return undefined;
+        }
         return json.name;
       } catch {
         return undefined;
@@ -733,22 +909,39 @@ export class GeminiExplicitCacheManager {
     apiKey: string,
     resourceName: string,
     fetchImpl: CacheFetchLike,
+    dnsLookupFn?: DnsLookupFn,
   ): Promise<void> {
     if (!GEMINI_RESOURCE_NAME_RE.test(resourceName)) return;
+    const effectiveDnsLookupFn = dnsLookupFn ?? this.defaultDnsLookupFn;
     try {
-      const res = await fetchImpl(`${baseUrl.replace(/\/$/, '')}/${resourceName}`, {
-        method: 'DELETE',
-        redirect: 'manual',
-        signal: AbortSignal.timeout(10_000),
-        headers: { 'x-goog-api-key': apiKey },
+      const dest = await resolveSafeServiceDestination(baseUrl, 'Gemini explicit cache baseUrl', {
+        ...(effectiveDnsLookupFn ? { dnsLookupFn: effectiveDnsLookupFn } : {}),
+        allowUnresolvedDns: fetchImpl !== fetch && !effectiveDnsLookupFn,
       });
+      const safeBase = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
+      const deleteUrl = `${safeBase}/${resourceName}`;
+      const reqHeaders = { 'x-goog-api-key': apiKey };
+      const reqSignal = AbortSignal.timeout(10_000);
+      const res = fetchImpl === fetch && dest.addresses.length > 0
+        ? await pinnedHttpRequestAnyAddress(new URL(deleteUrl), dest.addresses, {
+            method: 'DELETE',
+            headers: reqHeaders,
+            signal: reqSignal,
+          })
+        : await fetchImpl(deleteUrl, {
+            method: 'DELETE',
+            redirect: 'manual',
+            signal: reqSignal,
+            headers: reqHeaders,
+          });
       await res.body?.cancel().catch(() => {});
     } catch {
       // best-effort cleanup
     }
   }
 
-  private async evictIfFull(baseUrl: string, apiKey: string, currentScopeHash: string, fetchImpl: CacheFetchLike): Promise<void> {
+  private collectEvictionVictims(): GeminiCacheEntry[] {
+    const victims: GeminiCacheEntry[] = [];
     while (this.entries.size >= GEMINI_CACHED_CONTENT_LIMIT) {
       let oldestKey: string | undefined;
       let oldestTs = Infinity;
@@ -761,23 +954,20 @@ export class GeminiExplicitCacheManager {
       if (!oldestKey) break;
       const victim = this.entries.get(oldestKey)!;
       this.entries.delete(oldestKey);
-      if (victim.scopeHash === currentScopeHash) {
-        await this.deleteRemoteResource(baseUrl, apiKey, victim.resourceName, fetchImpl);
-      }
+      victims.push(victim);
     }
+    return victims;
   }
 
-  async dispose(baseUrl: string, apiKey: string, fetchImpl: CacheFetchLike): Promise<void> {
+  async dispose(_baseUrl?: string, _apiKey?: string, _fetchImpl?: CacheFetchLike): Promise<void> {
     this.generation += 1;
-    const currentScopeHash = this.computeScopeHash(baseUrl, apiKey);
     const victims = [...this.entries.values()];
     this.entries.clear();
     this.seenOnce.clear();
     this.inflight.clear();
+    this.uncacheableKey = undefined;
     await Promise.all(
-      victims
-        .filter((v) => v.scopeHash === currentScopeHash)
-        .map((v) => this.deleteRemoteResource(baseUrl, apiKey, v.resourceName, fetchImpl)),
+      victims.map((v) => this.deleteRemoteResource(v.baseUrl, v.apiKey, v.resourceName, v.fetchImpl, v.dnsLookupFn)),
     );
   }
 }
@@ -856,8 +1046,13 @@ export interface PromptCacheWarmerOptions {
   readonly now?: (() => number) | undefined;
 }
 
+export interface PromptCacheWarmerUpdate extends Partial<PromptCacheWarmingSettings> {
+  readonly budgetAlertUsd?: number | null | undefined;
+}
+
 export class PromptCacheWarmer {
   private settings: PromptCacheWarmingSettings;
+  private budgetAlertUsd: number;
   private readonly maxMissStreak: number;
   private readonly minExpectedValueRatio: number;
   private readonly minCacheableTokens: number;
@@ -872,6 +1067,9 @@ export class PromptCacheWarmer {
 
   constructor(private readonly options: PromptCacheWarmerOptions) {
     this.settings = normalizePromptCacheWarmingSettings(options.settings);
+    this.budgetAlertUsd = typeof options.budgetAlertUsd === 'number' && Number.isFinite(options.budgetAlertUsd) && options.budgetAlertUsd > 0
+      ? options.budgetAlertUsd
+      : 0;
     const rawMaxMissStreak = typeof options.maxMissStreak === 'number' && Number.isFinite(options.maxMissStreak)
       ? options.maxMissStreak
       : DEFAULT_PROMPT_CACHE_WARM_MAX_MISS_STREAK;
@@ -886,8 +1084,18 @@ export class PromptCacheWarmer {
     this.lastActivityAt = this.now();
   }
 
-  updateSettings(next: Partial<PromptCacheWarmingSettings>): void {
+  getBudgetAlertUsd(): number {
+    return this.budgetAlertUsd;
+  }
+
+  updateSettings(next: PromptCacheWarmerUpdate): void {
     this.settings = normalizePromptCacheWarmingSettings({ ...this.settings, ...next });
+    if ('budgetAlertUsd' in next) {
+      this.budgetAlertUsd =
+        typeof next.budgetAlertUsd === 'number' && Number.isFinite(next.budgetAlertUsd) && next.budgetAlertUsd > 0
+          ? next.budgetAlertUsd
+          : 0;
+    }
     if (!this.settings.enabled) {
       this.resetGeneration += 1;
       this.clearTimer();
@@ -977,7 +1185,7 @@ export class PromptCacheWarmer {
       return { warmed: false, reason: 'idle-window-expired' };
     }
     const pingCost = this.options.getEstimatedPingCostUsd?.() ?? 0.005;
-    const budget = this.options.budgetAlertUsd ?? 0;
+    const budget = this.budgetAlertUsd;
     const spend = this.options.getSessionSpendUsd?.() ?? 0;
     if (budget > 0 && spend + pingCost >= budget) {
       return { warmed: false, reason: 'budget-exceeded' };
@@ -1024,4 +1232,62 @@ export class PromptCacheWarmer {
       if (this.inFlightAbort === abort) this.inFlightAbort = null;
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Cache-Preserving Append-Only Tool-Loadout Deltas
+// ---------------------------------------------------------------------------
+
+export interface ToolLoadoutDelta {
+  readonly toolsAdded: readonly string[];
+  readonly toolsRemoved: readonly string[];
+  readonly changed: boolean;
+}
+
+/**
+ * Compute a deterministic diff between a session's previous active tool names
+ * and the current live tool names so mid-session tool changes can be emitted as
+ * append-only context deltas without mutating turn-1 cached prefixes.
+ */
+export function computeToolLoadoutDelta(
+  previousToolNames: readonly string[],
+  currentToolNames: readonly string[],
+): ToolLoadoutDelta {
+  const prevSet = new Set(previousToolNames);
+  const currSet = new Set(currentToolNames);
+  const toolsAdded = [...currSet].filter((name) => !prevSet.has(name)).sort();
+  const toolsRemoved = [...prevSet].filter((name) => !currSet.has(name)).sort();
+  return {
+    toolsAdded,
+    toolsRemoved,
+    changed: toolsAdded.length > 0 || toolsRemoved.length > 0,
+  };
+}
+
+/**
+ * Format a deterministic append-only `[Tool Loadout Update]` context delta
+ * message describing mid-session tool additions and removals.
+ */
+export function formatToolLoadoutDeltaNotice(
+  delta: Pick<ToolLoadoutDelta, 'toolsAdded' | 'toolsRemoved'>,
+  addedToolSummaries?: ReadonlyArray<{ readonly name: string; readonly description: string }>,
+): string {
+  const lines: string[] = ['[Tool Loadout Update]'];
+  if (delta.toolsAdded.length > 0) {
+    lines.push(`Tools added: ${delta.toolsAdded.join(', ')}`);
+    if (addedToolSummaries && addedToolSummaries.length > 0) {
+      const byName = new Map(addedToolSummaries.map((t) => [t.name, t.description]));
+      for (const name of delta.toolsAdded) {
+        const desc = byName.get(name)?.trim();
+        if (desc) {
+          lines.push(`- ${name}: ${desc}`);
+        }
+      }
+    }
+  }
+  if (delta.toolsRemoved.length > 0) {
+    lines.push(`Tools removed: ${delta.toolsRemoved.join(', ')}`);
+  }
+  lines.push('Active callable tool availability has been updated accordingly.');
+  return lines.join('\n');
 }

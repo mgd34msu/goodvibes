@@ -1,6 +1,6 @@
-import { existsSync, lstatSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, type Stats } from 'node:fs';
+import { homedir, release, tmpdir } from 'node:os';
+import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 export {
   assertSafePublicHttpUrl,
@@ -60,6 +60,12 @@ export interface ContainedRunOptions {
   /** When true, use `options.env` as the complete environment (after dynamic-linker stripping) instead of merging over `process.env`. */
   readonly replaceEnv?: boolean | undefined;
   readonly allowSecretEnvKeys?: readonly string[] | undefined;
+  /**
+   * Explicit dangerous-env allowlist for trusted internal callers (e.g. `@goodvibes/vcs-git`
+   * setting `GIT_INDEX_FILE` to an isolated temporary checkpoint index). Matched case-insensitively
+   * ONLY against explicit `options.env` values — never re-opens ambient `process.env` injection.
+   */
+  readonly allowDangerousEnvKeys?: readonly string[] | undefined;
   readonly timeoutMs?: number | undefined;
   readonly maxOutputBytes?: number | undefined;
   readonly signal?: AbortSignal | undefined;
@@ -75,6 +81,8 @@ export class ContainmentUnavailableError extends Error {
   }
 }
 
+export type SandboxBackend = 'bwrap' | 'seatbelt' | 'landlock' | 'none';
+
 export interface ContainedRunResult {
   readonly exitCode: number;
   readonly stdout: string;
@@ -84,7 +92,9 @@ export interface ContainedRunResult {
   readonly truncated: boolean;
   readonly durationMs: number;
   readonly sandboxedWithBwrap: boolean;
-  readonly sandboxBackend?: 'bwrap' | 'seatbelt' | 'none' | undefined;
+  readonly sandboxBackend?: SandboxBackend | undefined;
+  readonly containmentStatus?: 'active' | 'unavailable' | 'host' | undefined;
+  readonly containmentWarning?: string | undefined;
 }
 
 const SECRET_ENV_PATTERN = /(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL|AUTH)(?:$|_)/i;
@@ -99,16 +109,29 @@ export const DANGEROUS_INJECTION_ENV_KEYS: ReadonlySet<string> = new Set([
   'DYLD_LIBRARY_PATH',
   'DYLD_FRAMEWORK_PATH',
   'BASH_ENV',
+  'BASHOPTS',
   'ENV',
+  'FPATH',
   'NODE_OPTIONS',
   'NODE_PATH',
   'BUN_OPTIONS',
   'BUN_BE_BUN',
   'HOSTALIASES',
   'CARGO_BUILD_RUSTC_WRAPPER',
+  'CARGO_ENCODED_RUSTFLAGS',
+  'RUSTC',
   'RUSTC_WRAPPER',
+  'RUSTFLAGS',
+  'GOFLAGS',
+  'GOCACHEPROG',
   'JAVA_TOOL_OPTIONS',
   '_JAVA_OPTIONS',
+  'JDK_JAVA_OPTIONS',
+  'DOTNET_STARTUP_HOOKS',
+  'COMPLUS_STARTUP_HOOKS',
+  'CORECLR_ENABLE_PROFILING',
+  'CORECLR_PROFILER',
+  'CORECLR_PROFILER_PATH',
   'GIT_SSH',
   'GIT_SSH_COMMAND',
   'GIT_EXEC_PATH',
@@ -119,19 +142,32 @@ export const DANGEROUS_INJECTION_ENV_KEYS: ReadonlySet<string> = new Set([
   'GIT_PROXY_COMMAND',
   'GIT_EXTERNAL_DIFF',
   'GIT_TEMPLATE_DIR',
+  'GIT_CONFIG',
   'GIT_CONFIG_PARAMETERS',
   'GIT_CONFIG_COUNT',
   'GIT_CONFIG_GLOBAL',
   'GIT_CONFIG_SYSTEM',
+  'GIT_DIR',
+  'GIT_COMMON_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
   'PYTHONSTARTUP',
   'PYTHONPATH',
   'PYTHONHOME',
   'PYTHONINSPECT',
   'PYTHONUSERBASE',
+  'PYTHONBREAKPOINT',
+  'PYTHONPLATLIBDIR',
   'PERL5OPT',
   'PERL5LIB',
+  'PERLLIB',
+  'PERL5DB',
+  'PERL5DB_CMD',
   'RUBYOPT',
   'RUBYLIB',
+  'LUA_INIT',
   'ZDOTDIR',
   'SHELLOPTS',
   'PS4',
@@ -141,6 +177,20 @@ export const DANGEROUS_INJECTION_ENV_KEYS: ReadonlySet<string> = new Set([
   'RIPGREP_CONFIG_PATH',
   'RSYNC_RSH',
   'RSYNC_CONNECT_PROG',
+  'NPM_CONFIG_SCRIPT_SHELL',
+  'NPM_CONFIG_ONLOAD_SCRIPT',
+  'NPM_CONFIG_USERCONFIG',
+  'LESSOPEN',
+  'LESSCLOSE',
+  'TAR_OPTIONS',
+  'MAKEFLAGS',
+  'GNUMAKEFLAGS',
+  'SSH_ASKPASS',
+  'SUDO_ASKPASS',
+  'OPENSSL_CONF',
+  'OPENSSL_ENGINES',
+  'R_PROFILE',
+  'R_PROFILE_USER',
 ]);
 
 function isDangerousEnvKey(key: string): boolean {
@@ -156,58 +206,141 @@ function isDangerousEnvKey(key: string): boolean {
     || upper.startsWith('NODE_INSPECT')
     || upper.startsWith('GIT_CONFIG_KEY_')
     || upper.startsWith('GIT_CONFIG_VALUE_')
+    || upper.startsWith('CORECLR_PROFILER')
+    || upper.startsWith('LUA_INIT_')
+    || (upper.startsWith('CARGO_TARGET_') && (
+      upper.endsWith('_LINKER')
+      || upper.endsWith('_RUNNER')
+      || upper.endsWith('_RUSTFLAGS')
+    ))
   );
 }
 
 /** Strip dynamic-linker and shell-startup injection variables case-insensitively. */
 export function stripDynamicLinkerEnv(
   env: Readonly<Record<string, string | undefined>>,
+  allowDangerousEnvKeys: readonly string[] = [],
 ): Record<string, string> {
+  const allowDangerous = new Set(allowDangerousEnvKeys.map((k) => k.trim().toUpperCase()).filter(Boolean));
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) {
     if (v === undefined) continue;
-    if (isDangerousEnvKey(k)) continue;
+    if (isDangerousEnvKey(k) && !allowDangerous.has(k.toUpperCase())) continue;
     out[k] = v;
   }
   return out;
+}
+
+function joinRawPath(base: string, tail: string): string {
+  if (!tail) return base;
+  if (isAbsolute(tail)) return tail;
+  if (base.endsWith('/') || (process.platform === 'win32' && base.endsWith('\\'))) {
+    return `${base}${tail}`;
+  }
+  return `${base}/${tail}`;
+}
+
+function splitPathForWalk(rawAbs: string): { readonly root: string; readonly segments: string[] } {
+  if (process.platform === 'win32') {
+    const driveMatch = /^([A-Za-z]:[\\/])(.*)$/.exec(rawAbs);
+    if (driveMatch?.[1]) {
+      return { root: driveMatch[1], segments: (driveMatch[2] ?? '').split(/[\\/]+/).filter(Boolean) };
+    }
+    const uncMatch = /^(\\\\[^\\/]+[\\/][^\\/]+)(?:[\\/](.*))?$/.exec(rawAbs);
+    if (uncMatch?.[1]) {
+      return { root: uncMatch[1], segments: (uncMatch[2] ?? '').split(/[\\/]+/).filter(Boolean) };
+    }
+  }
+  const rest = rawAbs.startsWith('/') ? rawAbs.slice(1) : rawAbs;
+  return { root: '/', segments: rest.split('/').filter(Boolean) };
 }
 
 function resolveRealOrParent(p: string, hops = 0): string {
   if (hops > 32) {
     throw new Error(`Too many symlink hops while resolving "${p}"`);
   }
-  const abs = resolve(p);
-  // First let the OS resolve live paths (including live symlinks with `..` across symlinked dirs)
-  try {
-    return realpathSync(abs);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-      throw err;
+  // Prepare raw absolute path WITHOUT lexically collapsing `..` before OS symlink resolution.
+  let rawAbs: string;
+  if (isAbsolute(p)) {
+    rawAbs = p;
+  } else {
+    let baseCwd: string;
+    try {
+      baseCwd = realpathSync(process.cwd());
+    } catch {
+      baseCwd = process.cwd();
+    }
+    rawAbs = joinRawPath(baseCwd, p);
+  }
+
+  // Only use the `realpathSync` fast path when the path contains NO `..` segments:
+  // Bun 1.3.14 on Linux lexically collapses `<symlink>/..` before calling OS `realpath`
+  // when the lexically-collapsed path exists, diverging from POSIX kernel resolution.
+  if (!/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(rawAbs)) {
+    try {
+      return realpathSync(rawAbs);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw err;
+      }
     }
   }
 
-  let st: ReturnType<typeof lstatSync> | null = null;
-  try {
-    st = lstatSync(abs);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-      throw err;
+  // Component-by-component resolution so every live or dangling symlink is expanded BEFORE `..` collapses it.
+  const initial = splitPathForWalk(rawAbs);
+  let current = initial.root;
+  const remaining = [...initial.segments];
+  let hopCount = hops;
+  let head = 0;
+
+  while (head < remaining.length) {
+    const seg = remaining[head]!;
+    head += 1;
+    if (seg === '' || seg === '.') {
+      continue;
     }
+    if (seg === '..') {
+      current = dirname(current);
+      continue;
+    }
+    const nextCandidate = join(current, seg);
+    let st: Stats | null = null;
+    try {
+      st = lstatSync(nextCandidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw err;
+      }
+    }
+    if (st && st.isSymbolicLink()) {
+      hopCount += 1;
+      if (hopCount > 32) {
+        throw new Error(`Too many symlink hops while resolving "${p}"`);
+      }
+      const linkTarget = readlinkSync(nextCandidate);
+      const tail = remaining.slice(head);
+      if (isAbsolute(linkTarget)) {
+        const parsedTarget = splitPathForWalk(linkTarget);
+        current = parsedTarget.root;
+        remaining.length = 0;
+        remaining.push(...parsedTarget.segments, ...tail);
+        head = 0;
+      } else {
+        const targetSegs = process.platform === 'win32'
+          ? linkTarget.split(/[\\/]+/).filter(Boolean)
+          : linkTarget.split('/').filter(Boolean);
+        remaining.length = 0;
+        remaining.push(...targetSegs, ...tail);
+        head = 0;
+      }
+      continue;
+    }
+    current = nextCandidate;
   }
 
-  if (st && st.isSymbolicLink()) {
-    const linkTarget = readlinkSync(abs);
-    const realDir = realpathSync(dirname(abs));
-    const next = isAbsolute(linkTarget) ? linkTarget : resolve(realDir, linkTarget);
-    return resolveRealOrParent(next, hops + 1);
-  }
-
-  const parent = dirname(abs);
-  if (parent === abs) return abs;
-  const realParent = resolveRealOrParent(parent, hops);
-  return resolve(realParent, basename(abs));
+  return current;
 }
 
 function escapesRelative(rel: string): boolean {
@@ -232,10 +365,15 @@ export const FORBIDDEN_SYSTEM_ROOTS: ReadonlySet<string> = new Set([
   '/proc',
   '/sys',
   '/dev',
+  '/dev/shm',
   '/boot',
   '/root',
   '/home',
   '/Users',
+  '/tmp',
+  '/private/tmp',
+  '/var/tmp',
+  '/private/var/tmp',
   '/run',
   '/var/run',
   '/var/log',
@@ -308,7 +446,7 @@ export function listGoodVibesProductHomes(
     if (raw) {
       const abs = resolve(raw);
       set.add(abs);
-      try { set.add(resolveRealOrParent(abs)); } catch { /* ignore */ }
+      try { set.add(resolveRealOrParent(raw)); } catch { /* ignore */ }
     }
   }
   return [...set];
@@ -358,7 +496,7 @@ export function listV4GoodVibesWorktreeRoots(
     if (!raw) continue;
     const abs = resolve(raw);
     let real = abs;
-    try { real = resolveRealOrParent(abs); } catch { /* ignore */ }
+    try { real = resolveRealOrParent(raw); } catch { /* ignore */ }
     if (isDisallowedV3Location(abs) || isDisallowedV3Location(real)) continue;
     roots.add(join(abs, 'worktrees'));
     roots.add(join(real, 'worktrees'));
@@ -378,7 +516,7 @@ export function isV4GoodVibesWorktreePath(
 ): boolean {
   const abs = resolve(rawPath);
   const absNorm = abs.length > 1 ? abs.replace(/\/+$/, '') : abs;
-  const real = resolveRealOrParent(abs);
+  const real = resolveRealOrParent(rawPath);
   const realNorm = real.length > 1 ? real.replace(/\/+$/, '') : real;
   const wtRoots = listV4GoodVibesWorktreeRoots(homeDir, env).flatMap((r) => macPathVariants(r));
   const insideAnyRoot = (candidate: string): boolean =>
@@ -396,16 +534,43 @@ export function isV4GoodVibesWorktreePath(
  * v3 `~/.goodvibes/worktrees/*` remains strictly refused.
  */
 export function assertNotGoodVibesProductHome(resolvedPath: string, label = 'path'): void {
-  if (isV4GoodVibesWorktreePath(resolvedPath)) {
+  const realPath = resolveRealOrParent(resolvedPath);
+  if (isV4GoodVibesWorktreePath(resolvedPath) && isV4GoodVibesWorktreePath(realPath)) {
     return;
   }
-  const norm = resolvedPath.length > 1 ? resolvedPath.replace(/\/+$/, '') : resolvedPath;
+  const candidates = new Set<string>([
+    resolvedPath.length > 1 ? resolvedPath.replace(/\/+$/, '') : resolvedPath,
+    realPath.length > 1 ? realPath.replace(/\/+$/, '') : realPath,
+  ]);
   for (const prodHome of listGoodVibesProductHomes()) {
     const pNorm = prodHome.length > 1 ? prodHome.replace(/\/+$/, '') : prodHome;
-    if (norm === pNorm || !escapesRelative(relative(pNorm, norm))) {
-      throw new Error(`Refused access to GoodVibes product home "${pNorm}" via ${label}`);
+    for (const norm of candidates) {
+      if (norm === pNorm || !escapesRelative(relative(pNorm, norm))) {
+        throw new Error(`Refused access to GoodVibes product home "${pNorm}" via ${label}`);
+      }
     }
   }
+}
+
+/**
+ * Resolve `rawPath` through symlinks and reject system root directories, system subtrees,
+ * and shared world-writable temp roots (`/tmp`, `/private/tmp`, `/var/tmp`, `/private/var/tmp`, `/dev/shm`)
+ * so no sandbox backend can overmount host system or shared temp paths.
+ */
+function assertNotForbiddenSystemCwd(rawPath: string, label = 'working directory'): string {
+  const abs = resolve(rawPath);
+  const absNorm = abs.length > 1 ? abs.replace(/\/+$/, '') : abs;
+  const real = resolveRealOrParent(rawPath);
+  const realNorm = real.length > 1 ? real.replace(/\/+$/, '') : real;
+  for (const candidate of [absNorm, realNorm]) {
+    if (
+      FORBIDDEN_SYSTEM_ROOTS.has(candidate)
+      || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => candidate.startsWith(prefix))
+    ) {
+      throw new Error(`Refused to use system root "${candidate}" as ${label}`);
+    }
+  }
+  return realNorm;
 }
 
 /**
@@ -416,15 +581,8 @@ export function assertNotGoodVibesProductHome(resolvedPath: string, label = 'pat
 export function assertSafeWorkspaceDir(rawPath: string, label = 'workspace path'): string {
   const abs = resolve(rawPath);
   const absNorm = abs.length > 1 ? abs.replace(/\/+$/, '') : abs;
-  const real = resolveRealOrParent(abs);
-  const realNorm = real.length > 1 ? real.replace(/\/+$/, '') : real;
+  const realNorm = assertNotForbiddenSystemCwd(rawPath, label);
   for (const candidate of [absNorm, realNorm]) {
-    if (
-      FORBIDDEN_SYSTEM_ROOTS.has(candidate)
-      || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => candidate.startsWith(prefix))
-    ) {
-      throw new Error(`Refused to use system root "${candidate}" as ${label}`);
-    }
     assertNotGoodVibesProductHome(candidate, label);
   }
   return realNorm;
@@ -440,23 +598,152 @@ export function assertWithinWorkspace(workspaceRoot: string, targetPath: string)
   if (lexEscapesReal && lexEscapesLex) {
     throw new Error(`Path "${targetPath}" escapes workspace root "${root}"`);
   }
-  const realFull = resolveRealOrParent(lexicalFull);
+  // Resolve symlinks component-by-component BEFORE `..` collapses them!
+  const rawFull = isAbsolute(targetPath) ? targetPath : joinRawPath(root, targetPath);
+  const realFull = resolveRealOrParent(rawFull);
   const realRel = relative(root, realFull);
   if (escapesRelative(realRel)) {
     throw new Error(`Path "${targetPath}" escapes workspace root "${root}" via symlink`);
+  }
+  if (lexicalRoot !== root && !isAbsolute(targetPath)) {
+    const rawLexFull = joinRawPath(lexicalRoot, targetPath);
+    const realLexFull = resolveRealOrParent(rawLexFull);
+    if (escapesRelative(relative(root, realLexFull))) {
+      throw new Error(`Path "${targetPath}" escapes workspace root "${root}" via symlink`);
+    }
+    assertNotGoodVibesProductHome(realLexFull, `target "${targetPath}"`);
   }
   assertNotGoodVibesProductHome(lexicalFull, `target "${targetPath}"`);
   assertNotGoodVibesProductHome(realFull, `target "${targetPath}"`);
   return realFull;
 }
 
-/** Build a sanitized environment for child processes, stripping ambient secret keys and injection vars (including from overrides). */
+const SAFE_TMP_CWD_PREFIX_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const privateSafeTmpCwdCache = new Map<string, string>();
+const fallbackPrivateTmpDirs = new Set<string>();
+let fallbackCleanupRegistered = false;
+
+function registerFallbackPrivateTmpCleanup(dirPath: string): void {
+  fallbackPrivateTmpDirs.add(dirPath);
+  if (fallbackCleanupRegistered) return;
+  fallbackCleanupRegistered = true;
+  process.once('exit', () => {
+    for (const d of fallbackPrivateTmpDirs) {
+      try { rmSync(d, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  });
+}
+
+function tryVerifyPrivateSafeTmpDir(candidate: string): string | null {
+  let st: Stats;
+  try {
+    st = lstatSync(candidate);
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    return null;
+  }
+  if (process.platform !== 'win32' && typeof process.getuid === 'function') {
+    const uid = process.getuid();
+    if (st.uid !== uid) {
+      return null;
+    }
+    if ((st.mode & 0o077) !== 0) {
+      try {
+        chmodSync(candidate, 0o700);
+      } catch {
+        return null;
+      }
+      let after: Stats;
+      try {
+        after = lstatSync(candidate);
+      } catch {
+        return null;
+      }
+      if (after.isSymbolicLink() || !after.isDirectory() || after.uid !== uid || (after.mode & 0o077) !== 0) {
+        return null;
+      }
+    }
+  }
+  try {
+    return assertSafeWorkspaceDir(candidate, 'private safe temporary working directory');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Provision and verify a dedicated, private (`0o700`), per-UID subdirectory under `os.tmpdir()`
+ * suitable as a safe working directory for `runContained` / `spawnContainedProcess` (never `/`,
+ * `/tmp`, another user's directory, a symlink, or GoodVibes's product home).
+ *
+ * Resilient to local multi-user squatting in shared `/tmp`: if the predictable per-UID path is
+ * pre-created by another UID, is a symlink/non-directory, or cannot be tightened to `0o700`,
+ * falls back cleanly to a cryptographically randomized `mkdtempSync` private directory.
+ */
+export function ensurePrivateSafeTmpCwd(prefix: string): string {
+  const cleanPrefix = prefix.trim();
+  if (!SAFE_TMP_CWD_PREFIX_RE.test(cleanPrefix) || cleanPrefix.includes('..')) {
+    throw new Error(`Invalid private safe temp cwd prefix "${prefix}"`);
+  }
+  const baseTmp = tmpdir();
+  const cacheKey = `${baseTmp}\0${cleanPrefix}`;
+  const cached = privateSafeTmpCwdCache.get(cacheKey);
+  if (cached) {
+    const verifiedCached = tryVerifyPrivateSafeTmpDir(cached);
+    if (verifiedCached !== null) return verifiedCached;
+    privateSafeTmpCwdCache.delete(cacheKey);
+  }
+
+  const uidTag = typeof process.getuid === 'function' ? String(process.getuid()) : String(process.pid);
+  const candidate = join(baseTmp, `${cleanPrefix}-${uidTag}`);
+  try {
+    let st: Stats | undefined;
+    try {
+      st = lstatSync(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT') st = undefined;
+    }
+    if (!st) {
+      mkdirSync(candidate, { recursive: true, mode: 0o700 });
+    }
+  } catch {
+    // Predictable path could not be created (e.g. squatted by another UID); fall back to mkdtempSync below.
+  }
+
+  const verifiedPredictable = tryVerifyPrivateSafeTmpDir(candidate);
+  if (verifiedPredictable !== null) {
+    privateSafeTmpCwdCache.set(cacheKey, verifiedPredictable);
+    return verifiedPredictable;
+  }
+
+  // Predictable path is squatted or unusable: allocate an exclusive O_CREAT|O_EXCL 0o700 directory.
+  const fallbackDir = mkdtempSync(join(baseTmp, `${cleanPrefix}-${uidTag}-`));
+  try { chmodSync(fallbackDir, 0o700); } catch { /* verified below */ }
+  const verifiedFallback = tryVerifyPrivateSafeTmpDir(fallbackDir);
+  if (verifiedFallback === null) {
+    try { rmSync(fallbackDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    throw new Error(`Refused private temp cwd "${fallbackDir}": failed ownership/0700 verification`);
+  }
+  registerFallbackPrivateTmpCleanup(verifiedFallback);
+  privateSafeTmpCwdCache.set(cacheKey, verifiedFallback);
+  return verifiedFallback;
+}
+
+/**
+ * Build a sanitized environment for child processes, stripping ambient secret keys and injection vars.
+ * `allowDangerousEnvKeys` is honored ONLY for explicit `overrides` (case-insensitively), never for ambient `baseEnv`.
+ */
 export function buildSanitizedEnv(
   baseEnv: Record<string, string | undefined>,
   overrides?: Record<string, string | undefined>,
   allowSecretEnvKeys: readonly string[] = [],
+  allowDangerousEnvKeys: readonly string[] = [],
 ): Record<string, string> {
   const allow = new Set(allowSecretEnvKeys);
+  const allowDangerous = new Set(allowDangerousEnvKeys.map((k) => k.trim().toUpperCase()).filter(Boolean));
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(baseEnv)) {
     if (v === undefined) continue;
@@ -466,7 +753,7 @@ export function buildSanitizedEnv(
   }
   if (overrides) {
     for (const [k, v] of Object.entries(overrides)) {
-      if (isDangerousEnvKey(k)) continue;
+      if (isDangerousEnvKey(k) && !allowDangerous.has(k.toUpperCase())) continue;
       if (v === undefined) delete out[k];
       else out[k] = v;
     }
@@ -477,6 +764,124 @@ export function buildSanitizedEnv(
 let cachedBwrapPath: string | null | undefined;
 let cachedBwrapNetIsolated: boolean | undefined;
 let cachedSeatbeltPath: string | null | undefined;
+let cachedLandlockBackend: LandlockBackendInfo | null | undefined;
+
+export interface LandlockBackendInfo {
+  readonly python3Path: string;
+  readonly abiVersion: number;
+}
+
+const LANDLOCK_ABI_PROBE_PY = [
+  'import ctypes, sys',
+  'libc = ctypes.CDLL(None, use_errno=True)',
+  'libc.syscall.restype = ctypes.c_long',
+  'ver = libc.syscall(ctypes.c_long(444), ctypes.c_void_p(0), ctypes.c_size_t(0), ctypes.c_uint32(1))',
+  'if ver < 1: sys.exit(1)',
+  'print(int(ver))',
+].join('\n');
+
+const LANDLOCK_PYTHON_LAUNCHER = [
+  'import ctypes, json, os, stat, struct, sys',
+  'cfg = json.loads(sys.argv[1])',
+  'cmd = sys.argv[3:] if len(sys.argv) > 3 and sys.argv[2] == "--" else sys.argv[2:]',
+  'if not cmd:',
+  '    sys.stderr.write("landlock-launcher: missing command\\n")',
+  '    sys.exit(126)',
+  'libc = ctypes.CDLL(None, use_errno=True)',
+  'libc.syscall.restype = ctypes.c_long',
+  'libc.prctl.restype = ctypes.c_int',
+  'abi = int(cfg.get("abi", 1))',
+  'fs_all = (1 << 13) - 1',
+  'if abi >= 2: fs_all |= (1 << 13)',
+  'if abi >= 3: fs_all |= (1 << 14)',
+  'class RulesetAttrV1(ctypes.Structure):',
+  '    _fields_ = [("handled_access_fs", ctypes.c_uint64)]',
+  'attr = RulesetAttrV1(fs_all)',
+  'rfd = libc.syscall(ctypes.c_long(444), ctypes.byref(attr), ctypes.c_size_t(ctypes.sizeof(attr)), ctypes.c_uint32(0))',
+  'if rfd < 0:',
+  '    sys.stderr.write(f"landlock-launcher: landlock_create_ruleset failed errno={ctypes.get_errno()}\\n")',
+  '    sys.exit(126)',
+  'O_PATH = getattr(os, "O_PATH", 0o10000000) | getattr(os, "O_CLOEXEC", 0o2000000)',
+  'RO_DIR = ((1 << 0) | (1 << 2) | (1 << 3)) & fs_all',
+  'RO_FILE = ((1 << 0) | (1 << 2)) & fs_all',
+  'RW_DIR = fs_all',
+  'RW_FILE = ((1 << 0) | (1 << 1) | (1 << 2) | (1 << 14)) & fs_all',
+  'def add_paths(paths, is_rw):',
+  '    for p in paths:',
+  '        try:',
+  '            fd = os.open(p, O_PATH)',
+  '        except OSError:',
+  '            continue',
+  '        try:',
+  '            st = os.fstat(fd)',
+  '            is_dir = stat.S_ISDIR(st.st_mode)',
+  '            rights = (RW_DIR if is_dir else RW_FILE) if is_rw else (RO_DIR if is_dir else RO_FILE)',
+  '            pa = (ctypes.c_char * 12).from_buffer_copy(struct.pack("=Qi", rights, fd))',
+  '            if libc.syscall(ctypes.c_long(445), ctypes.c_int(rfd), ctypes.c_uint32(1), ctypes.byref(pa), ctypes.c_uint32(0)) < 0:',
+  '                sys.stderr.write(f"landlock-launcher: landlock_add_rule failed for {p} errno={ctypes.get_errno()}\\n")',
+  '                sys.exit(126)',
+  '        finally:',
+  '            os.close(fd)',
+  'add_paths(cfg.get("ro", []), False)',
+  'add_paths(cfg.get("rw", []), True)',
+  'if libc.prctl(ctypes.c_int(38), ctypes.c_ulong(1), ctypes.c_ulong(0), ctypes.c_ulong(0), ctypes.c_ulong(0)) != 0:',
+  '    os.close(rfd)',
+  '    sys.stderr.write(f"landlock-launcher: prctl(PR_SET_NO_NEW_PRIVS) failed errno={ctypes.get_errno()}\\n")',
+  '    sys.exit(126)',
+  'if libc.syscall(ctypes.c_long(446), ctypes.c_int(rfd), ctypes.c_uint32(0)) != 0:',
+  '    os.close(rfd)',
+  '    sys.stderr.write(f"landlock-launcher: landlock_restrict_self failed errno={ctypes.get_errno()}\\n")',
+  '    sys.exit(126)',
+  'os.close(rfd)',
+  'tmpdir = cfg.get("tmpdir")',
+  'if tmpdir:',
+  '    for k in ("TMPDIR", "TEMP", "TMP"):',
+  '        cur = os.environ.get(k, "")',
+  '        if not cur or cur in ("/tmp", "/private/tmp", "/var/tmp"):',
+  '            os.environ[k] = tmpdir',
+  'os.execvp(cmd[0], cmd)',
+].join('\n');
+
+export function detectLandlockBackend(): LandlockBackendInfo | null {
+  if (cachedLandlockBackend !== undefined) return cachedLandlockBackend;
+  if (process.platform !== 'linux') {
+    cachedLandlockBackend = null;
+    return null;
+  }
+  const py = Bun.which('python3');
+  if (!py || !existsSync(py)) {
+    cachedLandlockBackend = null;
+    return null;
+  }
+  const lsmList = readTextFileSafe('/sys/kernel/security/lsm');
+  const lsmHasLandlock = lsmList !== null
+    ? lsmList.split(',').map((s) => s.trim().toLowerCase()).includes('landlock')
+    : (() => {
+        const ver = parseLinuxKernelMinor(release());
+        return ver !== null && (ver.major > 5 || (ver.major === 5 && ver.minor >= 13));
+      })();
+  if (!lsmHasLandlock) {
+    cachedLandlockBackend = null;
+    return null;
+  }
+  try {
+    const probe = Bun.spawnSync([py, '-I', '-c', LANDLOCK_ABI_PROBE_PY], {
+      stdout: 'pipe',
+      stderr: 'ignore',
+    });
+    if (probe.exitCode === 0) {
+      const abi = Number.parseInt(new TextDecoder().decode(probe.stdout).trim(), 10);
+      if (Number.isFinite(abi) && abi >= 1) {
+        cachedLandlockBackend = { python3Path: py, abiVersion: abi };
+        return cachedLandlockBackend;
+      }
+    }
+  } catch {
+    // Landlock probe failed
+  }
+  cachedLandlockBackend = null;
+  return null;
+}
 
 export function detectBubblewrapPath(): string | null {
   if (cachedBwrapPath !== undefined) return cachedBwrapPath;
@@ -491,10 +896,10 @@ export function detectBubblewrapPath(): string | null {
     cachedBwrapNetIsolated = false;
     return null;
   }
-  // Probe whether user namespaces AND --proc /proc + --unshare-pid/ipc/uts + --new-session are actually permitted on this Linux host
+  // Probe whether user namespaces AND --proc /proc + --unshare-pid/ipc/uts + --new-session + --cap-drop ALL are actually permitted on this Linux host
   try {
     const probeNet = Bun.spawnSync(
-      [found, '--ro-bind', '/', '/', '--proc', '/proc', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--unshare-net', '--new-session', '--', 'true'],
+      [found, '--ro-bind', '/', '/', '--proc', '/proc', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--unshare-net', '--new-session', '--cap-drop', 'ALL', '--', 'true'],
       { stdout: 'ignore', stderr: 'ignore' },
     );
     if (probeNet.exitCode === 0) {
@@ -503,7 +908,7 @@ export function detectBubblewrapPath(): string | null {
       return cachedBwrapPath;
     }
     const probe = Bun.spawnSync(
-      [found, '--ro-bind', '/', '/', '--proc', '/proc', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--new-session', '--', 'true'],
+      [found, '--ro-bind', '/', '/', '--proc', '/proc', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--new-session', '--cap-drop', 'ALL', '--', 'true'],
       { stdout: 'ignore', stderr: 'ignore' },
     );
     cachedBwrapPath = probe.exitCode === 0 ? found : null;
@@ -529,6 +934,163 @@ export function detectSeatbeltPath(): string | null {
   const seatbelt = '/usr/bin/sandbox-exec';
   cachedSeatbeltPath = existsSync(seatbelt) ? seatbelt : null;
   return cachedSeatbeltPath;
+}
+
+export interface ContainmentCapabilities {
+  readonly platform: NodeJS.Platform;
+  readonly bubblewrapPath: string | null;
+  readonly seatbeltPath: string | null;
+  readonly landlockSupported: boolean;
+  readonly available: boolean;
+  readonly preferredBackend: SandboxBackend;
+  readonly unavailableReason?: string | undefined;
+}
+
+export interface DetectContainmentCapabilitiesOptions {
+  readonly platform?: NodeJS.Platform | undefined;
+  readonly readFile?: ((path: string) => string | null) | undefined;
+  readonly fileExists?: ((path: string) => boolean) | undefined;
+  readonly which?: ((bin: string) => string | null) | undefined;
+  readonly kernelRelease?: string | undefined;
+}
+
+function readTextFileSafe(path: string): string | null {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function parseLinuxKernelMinor(rel: string): { readonly major: number; readonly minor: number } | null {
+  const m = /^(\d+)\.(\d+)/.exec(rel.trim());
+  if (!m?.[1] || !m[2]) return null;
+  const major = Number.parseInt(m[1], 10);
+  const minor = Number.parseInt(m[2], 10);
+  if (!Number.isFinite(major) || !Number.isFinite(minor)) return null;
+  return { major, minor };
+}
+
+/**
+ * Inspect host OS containment capabilities (`bwrap`, macOS Seatbelt, Linux Landlock ABI)
+ * safely without spawning any child processes.
+ */
+export function detectContainmentCapabilities(
+  options?: DetectContainmentCapabilitiesOptions,
+): ContainmentCapabilities {
+  const platform = options?.platform ?? process.platform;
+  const hasCustomProbes = Boolean(
+    options?.platform !== undefined
+    || options?.readFile !== undefined
+    || options?.fileExists !== undefined
+    || options?.which !== undefined
+    || options?.kernelRelease !== undefined,
+  );
+  const readFile = options?.readFile ?? readTextFileSafe;
+  const fileExists = options?.fileExists ?? existsSync;
+  const which = options?.which ?? ((bin: string) => Bun.which(bin));
+
+  let bubblewrapPath: string | null = null;
+  let seatbeltPath: string | null = null;
+  let landlockSupported = false;
+  let landlockLauncherAvailable = false;
+  let unavailableReason: string | undefined;
+
+  if (platform === 'linux') {
+    // Check Landlock via kernel LSM list first; fall back to /proc/self/status + kernel ABI >= 5.13
+    const lsmList = readFile('/sys/kernel/security/lsm');
+    if (lsmList !== null) {
+      landlockSupported = lsmList
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .includes('landlock');
+    } else {
+      const procStatus = readFile('/proc/self/status');
+      const ver = parseLinuxKernelMinor(options?.kernelRelease ?? release());
+      landlockSupported =
+        procStatus !== null
+        && ver !== null
+        && (ver.major > 5 || (ver.major === 5 && ver.minor >= 13));
+    }
+
+    if (!hasCustomProbes && cachedBwrapPath !== undefined) {
+      bubblewrapPath = cachedBwrapPath;
+      if (!bubblewrapPath) {
+        unavailableReason = 'bwrap is missing or unprivileged user namespaces are unavailable on this Linux host';
+      }
+    } else {
+      const found = which('bwrap');
+      const usernsClone = readFile('/proc/sys/kernel/unprivileged_userns_clone')?.trim();
+      const usernsDisabled = usernsClone === '0';
+      if (usernsDisabled) {
+        bubblewrapPath = null;
+        unavailableReason = 'unprivileged user namespaces are disabled (/proc/sys/kernel/unprivileged_userns_clone=0)';
+      } else if (found && fileExists(found)) {
+        bubblewrapPath = found;
+      } else {
+        bubblewrapPath = null;
+        unavailableReason = 'bwrap executable not found in PATH';
+      }
+    }
+
+    if (!bubblewrapPath && landlockSupported) {
+      if (!hasCustomProbes && cachedLandlockBackend !== undefined) {
+        landlockLauncherAvailable = cachedLandlockBackend !== null;
+      } else {
+        const py3 = which('python3');
+        landlockLauncherAvailable = Boolean(py3 && fileExists(py3));
+      }
+    }
+  } else if (platform === 'darwin') {
+    const sb = '/usr/bin/sandbox-exec';
+    if (fileExists(sb)) {
+      seatbeltPath = sb;
+    } else {
+      unavailableReason = '/usr/bin/sandbox-exec not found on macOS host';
+    }
+  } else {
+    unavailableReason = `no OS containment backend (bwrap/seatbelt/landlock) is available on platform "${platform}"`;
+  }
+
+  const preferredBackend: SandboxBackend = bubblewrapPath
+    ? 'bwrap'
+    : seatbeltPath
+      ? 'seatbelt'
+      : landlockLauncherAvailable
+        ? 'landlock'
+        : 'none';
+  const available = preferredBackend !== 'none';
+
+  return {
+    platform,
+    bubblewrapPath,
+    seatbeltPath,
+    landlockSupported,
+    available,
+    preferredBackend,
+    ...(!available && unavailableReason !== undefined ? { unavailableReason } : {}),
+  };
+}
+
+/**
+ * Return true when any OS containment backend (`bwrap`, macOS Seatbelt, or
+ * Linux Landlock) is verified available on this host.
+ */
+export function hasOsContainmentBackend(): boolean {
+  return Boolean(detectBubblewrapPath() || detectSeatbeltPath() || detectLandlockBackend());
+}
+
+/**
+ * Return true when an OS containment backend capable of full network isolation
+ * (`bwrap --unshare-net` or macOS Seatbelt `(deny network*)`) is available.
+ * Linux Landlock ABI v4 restricts TCP bind/connect only (leaving UDP/DNS/QUIC
+ * and abstract AF_UNIX sockets open) and therefore does NOT qualify.
+ */
+export function hasNetworkIsolationBackend(): boolean {
+  return Boolean(
+    detectBubblewrapNetworkIsolation()
+    || detectSeatbeltPath() !== null,
+  );
 }
 
 const SEATBELT_DENIED_HOME_SUBPATHS: readonly string[] = [
@@ -803,8 +1365,8 @@ function collectRelocatedSensitiveEnvPaths(
 /**
  * Build a strict `(deny default)` macOS Seatbelt SBPL allowlist profile that:
  * - denies reading `$HOME` broadly (only allowing explicit toolchain subpaths + `cwd`)
- * - restricts writes strictly to `cwd` (lexical + canonical `/private/*`), a per-command
- *   `privateTmpDir` (when provided, otherwise `/tmp`), and `/dev/null`
+ * - restricts writes strictly to `cwd` (lexical + canonical `/private/*`), a dedicated
+ *   private per-UID temp dir (`privateTmpDir` or auto-provisioned private subdir — never shared host `/tmp`), and `/dev/null`
  * - explicitly denies reading or writing sensitive credential/keychain/browser/GoodVibes paths
  * - optionally denies all network access.
  */
@@ -819,15 +1381,20 @@ export function buildSeatbeltProfile(
     readonly extraRoFiles?: readonly string[] | undefined;
   },
 ): string {
+  const realCwd = assertNotForbiddenSystemCwd(cwd, 'Seatbelt working directory');
   const lexicalCwd = resolve(cwd);
-  const realCwd = resolveRealOrParent(cwd);
   const cwdVariants = [...new Set([...macPathVariants(lexicalCwd), ...macPathVariants(realCwd)])];
   const lexicalHome = homeDir ? resolve(homeDir) : '';
   const realHome = homeDir ? resolveRealOrParent(homeDir) : '';
   const homeRoots = [...new Set([lexicalHome, realHome].filter(Boolean))];
-  const tmpVariants = privateTmpDir
-    ? [...new Set([...macPathVariants(resolve(privateTmpDir)), ...macPathVariants(resolveRealOrParent(privateTmpDir))])]
-    : ['/tmp', '/private/tmp'];
+  const effectivePrivateTmpDir = privateTmpDir?.trim()
+    ? privateTmpDir.trim()
+    : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+  const safePrivateTmpReal = assertNotForbiddenSystemCwd(effectivePrivateTmpDir, 'Seatbelt private temp directory');
+  const tmpVariants = [...new Set([
+    ...macPathVariants(resolve(effectivePrivateTmpDir)),
+    ...macPathVariants(safePrivateTmpReal),
+  ])];
 
   const productHomeTargets = [
     ...homeRoots.map((h) => join(h, '.goodvibes')),
@@ -886,7 +1453,7 @@ export function buildSeatbeltProfile(
   };
   const filterExtraBind = (rawPath: string, allowSystemRo: boolean): string[] => {
     const abs = resolve(rawPath);
-    const real = resolveRealOrParent(abs);
+    const real = resolveRealOrParent(rawPath);
     if (real === '/' || (realHome && (real === realHome || !escapesRelative(relative(real, realHome))))) return [];
     if (isForbiddenSystemTarget(abs, allowSystemRo) || isForbiddenSystemTarget(real, allowSystemRo)) return [];
     const expandedDeniedTargets = deniedHomeTargets.flatMap((d) => {
@@ -922,7 +1489,7 @@ export function buildSeatbeltProfile(
     ...new Set(
       (extra?.extraRoFiles ?? []).flatMap((rawPath) => {
         const abs = resolve(rawPath);
-        const real = resolveRealOrParent(abs);
+        const real = resolveRealOrParent(rawPath);
         const isOwnRuntime = Boolean(ownExecPath && (abs === ownExecPath || real === ownExecReal));
         if (!isOwnRuntime && (isForbiddenSystemTarget(abs, true) || isForbiddenSystemTarget(real, true))) {
           return [];
@@ -942,27 +1509,34 @@ export function buildSeatbeltProfile(
     ),
   ];
 
+  const ownExecDirVariants = ownExecPath
+    ? [...new Set([...filterExtraBind(dirname(ownExecPath), true), ...(ownExecReal ? filterExtraBind(dirname(ownExecReal), true) : [])])]
+    : [];
+
   const readAllowSubpaths = [
-    '/usr',
-    '/bin',
-    '/sbin',
-    '/lib',
-    '/System',
-    '/Library',
-    '/opt',
-    '/nix',
-    '/etc',
-    '/private/etc',
-    '/dev',
-    '/var/run',
-    '/private/var/run',
-    '/var/db',
-    '/private/var/db',
-    '/Applications/Xcode.app',
-    ...cwdVariants,
-    ...tmpVariants,
-    ...extraRoVariants,
-    ...extraRwVariants,
+    ...new Set([
+      '/usr',
+      '/bin',
+      '/sbin',
+      '/lib',
+      '/System',
+      '/Library',
+      '/opt',
+      '/nix',
+      '/etc',
+      '/private/etc',
+      '/dev',
+      '/var/run',
+      '/private/var/run',
+      '/var/db',
+      '/private/var/db',
+      '/Applications/Xcode.app',
+      ...ownExecDirVariants,
+      ...cwdVariants,
+      ...tmpVariants,
+      ...extraRoVariants,
+      ...extraRwVariants,
+    ]),
   ];
   if (homeRoots.length > 0) {
     const toolchainSeen = new Set<string>(readAllowSubpaths);
@@ -1022,6 +1596,8 @@ export function buildSeatbeltProfile(
 
   const otherDenyReadRules: string[] = [
     '(deny file-read* (literal "/etc/shadow") (literal "/etc/master.passwd") (literal "/private/etc/master.passwd"))',
+    '(deny file-read* (literal "/etc/sudoers") (literal "/private/etc/sudoers") (literal "/etc/sudoers.d") (subpath "/etc/sudoers.d") (literal "/private/etc/sudoers.d") (subpath "/private/etc/sudoers.d"))',
+    '(deny file-read* (subpath "/var/root") (literal "/var/root") (subpath "/private/var/root") (literal "/private/var/root"))',
   ];
   const otherDenyWriteRules: string[] = [];
   const emittedOtherTargets = new Set<string>();
@@ -1048,6 +1624,34 @@ export function buildSeatbeltProfile(
   const worktreeReadCarveOut = isGoodVibesWorktree ? [`(allow file-read* ${worktreeAllowExpr})`] : [];
   const worktreeWriteCarveOut = isGoodVibesWorktree ? [`(allow file-write* ${worktreeAllowExpr})`] : [];
 
+  // Prevent parent-directory rename bypasses (e.g. `mv ~/.config ~/.config.moved` or `mv ~/Library ~/Library.moved`):
+  // macOS Sandbox.kext checks `file-write-unlink` only on the renamed directory itself, not on denied descendants.
+  // Deny `file-write-unlink` on every intermediate ancestor strictly inside any writable allow root leading to
+  // any denied target (including resolved symlink/relocated targets and `/var`/`/private/var` aliases).
+  const writableAllowRoots = [...new Set([...cwdVariants, ...tmpVariants, ...extraRwVariants])];
+  const isStrictlyInsideWritableAllowRoot = (candidate: string): boolean =>
+    writableAllowRoots.some((root) => {
+      const rel = relative(root, candidate);
+      return rel !== '' && !escapesRelative(rel);
+    });
+  const ancestorUnlinkDenyRules: string[] = [];
+  const emittedAncestorUnlinkTargets = new Set<string>();
+  const allDeniedWriteTargets = [...emittedProductTargets, ...emittedOtherTargets];
+  for (const deniedTarget of allDeniedWriteTargets) {
+    if (!isStrictlyInsideWritableAllowRoot(deniedTarget)) continue;
+    let cur = dirname(deniedTarget);
+    while (cur && !isProtectedCoverRoot(cur) && isStrictlyInsideWritableAllowRoot(cur)) {
+      for (const variant of macPathVariants(cur)) {
+        if (isProtectedCoverRoot(variant) || emittedAncestorUnlinkTargets.has(variant)) continue;
+        emittedAncestorUnlinkTargets.add(variant);
+        ancestorUnlinkDenyRules.push(`(deny file-write-unlink (literal "${escapeSbplString(variant)}"))`);
+      }
+      const next = dirname(cur);
+      if (next === cur) break;
+      cur = next;
+    }
+  }
+
   const cwdIsAtOrAboveHome = homeVariants.length > 0 && cwdVariants.some((cv) =>
     homeVariants.some((hv) => cv === hv || !escapesRelative(relative(cv, hv))),
   );
@@ -1057,18 +1661,37 @@ export function buildSeatbeltProfile(
       .map((hv) => `(deny file-read* (subpath "${escapeSbplString(hv)}"))`)
     : [];
 
+  const machLookupAllowNames = [
+    'com.apple.system.logger',
+    'com.apple.system.opendirectoryd.libinfo',
+    'com.apple.system.DirectoryService.libinfo_v1',
+    'com.apple.bsd.dirhelper',
+    ...(!isolateNetwork
+      ? [
+          'com.apple.SystemConfiguration.configd',
+          'com.apple.SystemConfiguration.DNSConfiguration',
+          'com.apple.dnssd.service',
+          'com.apple.mDNSResponder',
+          'com.apple.trustd.agent',
+        ]
+      : []),
+  ];
+  const machLookupExpr = machLookupAllowNames.map((n) => `(global-name "${n}")`).join(' ');
+
   return [
     '(version 1)',
+    ';; Fail-closed Seatbelt profile: deny all operations unless explicitly allowlisted below.',
+    ';; Apple SBPL evaluates last-matching-rule-wins; sensitive deny rules are emitted last.',
     '(deny default)',
-    '(allow process*)',
+    '(allow process-exec)',
+    '(allow process-fork)',
+    '(allow process-info* (target same-sandbox))',
     '(allow sysctl-read)',
-    '(allow mach-lookup)',
+    `(allow mach-lookup ${machLookupExpr})`,
     '(allow ipc-posix-shm*)',
-    '(allow signal)',
+    '(allow signal (target same-sandbox))',
     '(allow file-ioctl)',
     '(allow file-map-executable)',
-    '(allow user-preference-read)',
-    '(allow file-read*)',
     ...homeMaskReadDenyRules,
     '(allow file-read-metadata)',
     `(allow file-read* ${readAllowExpr})`,
@@ -1079,13 +1702,249 @@ export function buildSeatbeltProfile(
     ...productHomeDenyWriteRules,
     ...worktreeWriteCarveOut,
     ...otherDenyWriteRules,
+    ...ancestorUnlinkDenyRules,
     isolateNetwork ? '(deny network*)' : '(allow network*)',
   ].join('\n');
 }
 
 /**
- * Wrap an argv array with the available OS containment backend (Linux `bwrap` or
- * macOS Seatbelt `sandbox-exec`). Shared by `runContained` and long-running background commands.
+ * Build a Linux Landlock confinement launcher argv invoking `SYS_landlock_create_ruleset`,
+ * `SYS_landlock_add_rule`, `prctl(PR_SET_NO_NEW_PRIVS, 1)`, `SYS_landlock_restrict_self`,
+ * and `os.execvp` via an isolated `python3 -I -c` wrapper.
+ */
+export function buildLandlockWrappedCommand(
+  argv: readonly string[],
+  options: {
+    readonly python3Path: string;
+    readonly abiVersion: number;
+    readonly cwd: string;
+    readonly isolateNetwork?: boolean | undefined;
+    readonly privateTmpDir?: string | undefined;
+    readonly extraRoBinds?: readonly string[] | undefined;
+    readonly extraRwBinds?: readonly string[] | undefined;
+    readonly homeDir?: string | undefined;
+  },
+): string[] {
+  if (options.isolateNetwork) {
+    throw new ContainmentUnavailableError(
+      `Refused to run with isolateNetwork=true under Linux Landlock (ABI v${options.abiVersion}): Landlock restricts TCP bind/connect only and cannot block UDP/DNS/QUIC egress (requires bwrap --unshare-net or macOS Seatbelt).`,
+    );
+  }
+  const realCwd = assertNotForbiddenSystemCwd(options.cwd, 'Landlock working directory');
+  const rawHome = options.homeDir ?? (process.env['HOME']?.trim() || homedir());
+  const realHome = rawHome ? resolveRealOrParent(rawHome) : '';
+  const productHomes = listGoodVibesProductHomes(realHome);
+  const relocatedEnvEntries = collectRelocatedSensitiveEnvPaths(realHome || rawHome);
+  const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
+  const deniedTargets = [
+    ...(realHome ? SEATBELT_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
+    ...productHomes,
+    ...relocatedEnvEntries.map((e) => e.path),
+  ];
+  const expandedDenied = deniedTargets.flatMap((d) => {
+    const list = [d];
+    try {
+      const resolved = resolveRealOrParent(d);
+      if (
+        resolved !== d
+        && !isProtectedCoverRoot(resolved)
+        && !(realHome && (resolved === realHome || !escapesRelative(relative(resolved, realHome))))
+      ) {
+        list.push(resolved);
+      }
+    } catch {
+      // ignore
+    }
+    return list;
+  });
+  if (
+    !isRealCwdGoodVibesWorktree
+    && expandedDenied.some((d) => !escapesRelative(relative(d, realCwd)))
+  ) {
+    throw new Error(`Refused to sandbox command with working directory inside sensitive path (${realCwd}).`);
+  }
+
+  const overlapsDenied = (candidate: string): boolean =>
+    expandedDenied.some((d) => !escapesRelative(relative(d, candidate)) || !escapesRelative(relative(candidate, d)));
+
+  const isSafeLandlockExtra = (candidate: string, isWritable: boolean): boolean => {
+    const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
+    if (
+      norm === '/'
+      || norm === '/tmp'
+      || norm === '/private/tmp'
+      || norm === '/var/tmp'
+      || norm.startsWith('/var/tmp/')
+      || norm === '/dev/shm'
+      || norm.startsWith('/dev/shm/')
+    ) {
+      return false;
+    }
+    if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
+      if (!realHome || escapesRelative(relative(realHome, norm))) return false;
+    }
+    if (
+      FORBIDDEN_SYSTEM_ROOTS.has(norm)
+      || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
+    ) {
+      return false;
+    }
+    if (realHome && (norm === realHome || !escapesRelative(relative(norm, realHome)))) return false;
+    if (overlapsDenied(norm)) return false;
+    if (isWritable && (norm === '/opt' || norm.startsWith('/opt/') || norm === '/nix' || norm.startsWith('/nix/'))) {
+      return false;
+    }
+    return true;
+  };
+
+  const roSet = new Set<string>();
+  const addRoIfExists = (p: string): void => {
+    if (p && existsSync(p)) roSet.add(p);
+  };
+  // NEVER grant `/proc` root under Landlock (host PID namespace would expose `/proc/<daemon-pid>/environ`)
+  // and NEVER grant `/dev` root (Landlock traverses mountpoints, which would grant read/list access to
+  // `/dev/shm`, `/dev/mqueue`, and `/dev/pts`). Grant only `/proc/self` (which also backs `/dev/fd` and
+  // `/dev/stdin`/`stdout`/`stderr` symlinks) plus explicit safe character device nodes.
+  for (const sysRo of [
+    '/usr',
+    '/lib',
+    '/lib64',
+    '/bin',
+    '/sbin',
+    '/etc',
+    '/proc/self',
+    '/dev/null',
+    '/dev/zero',
+    '/dev/full',
+    '/dev/random',
+    '/dev/urandom',
+    '/dev/tty',
+    '/opt',
+    '/nix/store',
+  ]) {
+    addRoIfExists(sysRo);
+  }
+  if (!options.isolateNetwork && existsSync('/etc/resolv.conf')) {
+    try {
+      const resolvSt = lstatSync('/etc/resolv.conf');
+      if (resolvSt.isSymbolicLink()) {
+        const realResolv = resolveRealOrParent('/etc/resolv.conf');
+        if (realResolv.startsWith('/run/') && existsSync(realResolv)) {
+          roSet.add(realResolv);
+        }
+      }
+    } catch {
+      // Best-effort resolv.conf target allow
+    }
+  }
+
+  const effectiveArgv = [...argv];
+  if (effectiveArgv[0] === 'bun' && process.execPath && existsSync(process.execPath)) {
+    effectiveArgv[0] = resolveRealOrParent(process.execPath);
+  }
+  const effectiveBin = effectiveArgv[0];
+  if (effectiveBin) {
+    const resolvedBin = isAbsolute(effectiveBin) ? effectiveBin : Bun.which(effectiveBin);
+    if (resolvedBin && existsSync(resolvedBin)) {
+      const realBin = resolveRealOrParent(resolvedBin);
+      for (const candidateBin of new Set([resolvedBin, realBin])) {
+        if (!overlapsDenied(candidateBin)) {
+          roSet.add(candidateBin);
+        }
+        const parentDir = dirname(candidateBin);
+        if (isSafeLandlockExtra(parentDir, false)) {
+          roSet.add(parentDir);
+        }
+      }
+      if (realHome) {
+        const SAFE_HOME_TOOL_MGR_PREFIXES = ['.local/share/mise', '.asdf', '.nvm', '.fnm', '.volta', '.bun', '.cargo/bin', '.rustup'];
+        for (const p of [resolvedBin, realBin]) {
+          for (const relMgr of SAFE_HOME_TOOL_MGR_PREFIXES) {
+            const mgrPath = join(realHome, relMgr);
+            if ((p === mgrPath || p.startsWith(`${mgrPath}/`)) && existsSync(mgrPath) && !overlapsDenied(mgrPath)) {
+              roSet.add(mgrPath);
+            }
+          }
+        }
+      }
+    }
+  }
+  for (const rawRo of options.extraRoBinds ?? []) {
+    if (!rawRo || !existsSync(rawRo)) continue;
+    const absRo = resolve(rawRo);
+    const realRo = resolveRealOrParent(rawRo);
+    if (isSafeLandlockExtra(absRo, false) && isSafeLandlockExtra(realRo, false)) {
+      roSet.add(realRo);
+    }
+  }
+
+  const rwSet = new Set<string>();
+  const deniedInsideCwd = !isRealCwdGoodVibesWorktree
+    && expandedDenied.some((d) => {
+      const rel = relative(realCwd, d);
+      return rel !== '' && !escapesRelative(rel);
+    });
+  if (deniedInsideCwd) {
+    // Landlock is strictly allowlist-only: if cwd is an ancestor of ~/.goodvibes or sensitive dotfiles
+    // (such as $HOME), grant RW only to immediate non-sensitive children strictly inside `realCwd`.
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(realCwd);
+    } catch {
+      // Fail closed if directory cannot be enumerated
+    }
+    for (const entry of entries) {
+      const child = join(realCwd, entry);
+      let childReal: string;
+      try {
+        childReal = resolveRealOrParent(child);
+      } catch {
+        // Skip cyclic (ELOOP) or unreadable (EACCES) symlinks without aborting remaining children
+        continue;
+      }
+      const relToCwd = relative(realCwd, childReal);
+      if (!relToCwd || escapesRelative(relToCwd)) {
+        // Never grant RW to symlink targets outside `realCwd` or pointing back to `realCwd` itself
+        continue;
+      }
+      if (!overlapsDenied(child) && !overlapsDenied(childReal)) {
+        rwSet.add(childReal);
+      }
+    }
+  } else {
+    rwSet.add(realCwd);
+  }
+  const effectiveTmp = options.privateTmpDir?.trim()
+    ? options.privateTmpDir.trim()
+    : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+  const tmpTarget = assertNotForbiddenSystemCwd(effectiveTmp, 'Landlock private temp directory');
+  if (existsSync(tmpTarget) && !overlapsDenied(tmpTarget)) {
+    rwSet.add(tmpTarget);
+  }
+  if (existsSync('/dev/null')) rwSet.add('/dev/null');
+  if (existsSync('/dev/tty')) rwSet.add('/dev/tty');
+  for (const rawRw of options.extraRwBinds ?? []) {
+    if (!rawRw || !existsSync(rawRw)) continue;
+    const absRw = resolve(rawRw);
+    const realRw = resolveRealOrParent(rawRw);
+    if (isSafeLandlockExtra(absRw, true) && isSafeLandlockExtra(realRw, true)) {
+      rwSet.add(realRw);
+    }
+  }
+
+  const configJson = JSON.stringify({
+    ro: [...roSet],
+    rw: [...rwSet],
+    abi: options.abiVersion,
+    tmpdir: tmpTarget,
+  });
+  return [options.python3Path, '-I', '-c', LANDLOCK_PYTHON_LAUNCHER, configJson, '--', ...effectiveArgv];
+}
+
+/**
+ * Wrap an argv array with the available OS containment backend (Linux `bwrap`,
+ * macOS Seatbelt `sandbox-exec`, or Linux Landlock fallback). Shared by `runContained`
+ * and long-running background commands.
  */
 export function wrapContainedCommand(
   argv: readonly string[],
@@ -1098,16 +1957,26 @@ export function wrapContainedCommand(
     readonly extraRoBinds?: readonly string[] | undefined;
     readonly extraRwBinds?: readonly string[] | undefined;
   },
-): { readonly cmd: string[]; readonly sandboxedWithBwrap: boolean; readonly sandboxBackend: 'bwrap' | 'seatbelt' | 'none' } {
+): {
+  readonly cmd: string[];
+  readonly sandboxedWithBwrap: boolean;
+  readonly sandboxBackend: SandboxBackend;
+  readonly containmentStatus: 'active' | 'unavailable' | 'host';
+  readonly containmentWarning?: string | undefined;
+} {
   const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
   const wantSandbox = Boolean(options.useBubblewrap || needsBoundary);
+  if (wantSandbox) {
+    assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
+  }
   const bwrap = wantSandbox ? detectBubblewrapPath() : null;
   const seatbelt = !bwrap && wantSandbox ? detectSeatbeltPath() : null;
-  if (needsBoundary && !bwrap && !seatbelt) {
+  const landlock = !bwrap && !seatbelt && wantSandbox ? detectLandlockBackend() : null;
+  if (needsBoundary && !bwrap && !seatbelt && !landlock) {
     throw new ContainmentUnavailableError(
       options.isolateNetwork
-        ? 'Refused to run with isolateNetwork=true without OS sandbox containment (bwrap or seatbelt).'
-        : 'Refused to run with boundary="required" because no OS sandbox backend (bwrap or seatbelt) is available.',
+        ? 'Refused to run with isolateNetwork=true without full OS network isolation (requires bwrap --unshare-net or macOS Seatbelt).'
+        : 'Refused to run with boundary="required" because no OS sandbox backend (bwrap, seatbelt, or Landlock) is available.',
     );
   }
   if (options.isolateNetwork && bwrap && !detectBubblewrapNetworkIsolation()) {
@@ -1115,8 +1984,13 @@ export function wrapContainedCommand(
       'Refused to run with isolateNetwork=true because bwrap on this host does not support --unshare-net.',
     );
   }
-  if (bwrap || seatbelt) {
-    const realCwd = resolveRealOrParent(options.cwd);
+  if (options.isolateNetwork && !bwrap && !seatbelt && landlock) {
+    throw new ContainmentUnavailableError(
+      `Refused to run with isolateNetwork=true because bwrap --unshare-net is unavailable and Linux Landlock (ABI v${landlock.abiVersion}) cannot block UDP/DNS/QUIC egress.`,
+    );
+  }
+  if (bwrap || seatbelt || landlock) {
+    const realCwd = assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
     const rawHome = process.env['HOME']?.trim() || homedir();
     const realHome = rawHome ? resolveRealOrParent(rawHome) : '';
     const productHomes = listGoodVibesProductHomes(realHome);
@@ -1328,7 +2202,7 @@ export function wrapContainedCommand(
       for (const rawRo of options.extraRoBinds ?? []) {
         if (!rawRo || !existsSync(rawRo)) continue;
         const absRo = resolve(rawRo);
-        const realRo = resolveRealOrParent(absRo);
+        const realRo = resolveRealOrParent(rawRo);
         if (seenRoBinds.has(realRo) || !isSafeExtraBind(absRo, false) || !isSafeExtraBind(realRo, false)) continue;
         seenRoBinds.add(realRo);
         addedRoBinds.push(realRo);
@@ -1336,7 +2210,7 @@ export function wrapContainedCommand(
       for (const rawRw of options.extraRwBinds ?? []) {
         if (!rawRw || !existsSync(rawRw)) continue;
         const absRw = resolve(rawRw);
-        const realRw = resolveRealOrParent(absRw);
+        const realRw = resolveRealOrParent(rawRw);
         if (seenRwBinds.has(realRw) || !isSafeExtraBind(absRw, true) || !isSafeExtraBind(realRw, true)) continue;
         seenRwBinds.add(realRw);
         addedRwBinds.push(realRw);
@@ -1395,23 +2269,49 @@ export function wrapContainedCommand(
         else sensitiveCovers.push('--ro-bind', '/dev/null', targetPath);
       };
 
+      const isRealTargetProtectedOrHomeAncestor = (candidate: string): boolean =>
+        isProtectedCoverRoot(candidate)
+        || (realHome !== '' && (candidate === realHome || !escapesRelative(relative(candidate, realHome))));
+
       // Unified sensitive entry list: $HOME subpaths + relocated env-var credential/state paths + GoodVibes product homes.
+      // Expand each spec with its symlink-resolved target (via `resolveRealOrParent`) so credentials/dotfiles
+      // symlinked into `cwd` or extra binds (e.g. `~/.bashrc -> ~/dotfiles/bashrc`, `~/.ssh -> ~/dotfiles/ssh`,
+      // `~/.config -> ~/dotfiles/config`, `KUBECONFIG=~/link -> ~/project/kube.yaml`) are covered and their
+      // parent directories are overlaid even when the lexical path lies outside `hostBoundRoots`.
       interface BwrapSensitiveSpec {
         readonly target: string;
         readonly alwaysCoverDir: boolean;
         readonly alwaysCoverFile: boolean;
       }
       const sensitiveSpecMap = new Map<string, BwrapSensitiveSpec>();
-      const addSpec = (spec: BwrapSensitiveSpec): void => {
-        const prev = sensitiveSpecMap.get(spec.target);
+      const upsertSpec = (entry: BwrapSensitiveSpec): void => {
+        const prev = sensitiveSpecMap.get(entry.target);
         if (!prev) {
-          sensitiveSpecMap.set(spec.target, spec);
+          sensitiveSpecMap.set(entry.target, entry);
         } else {
-          sensitiveSpecMap.set(spec.target, {
-            target: spec.target,
-            alwaysCoverDir: prev.alwaysCoverDir || spec.alwaysCoverDir,
-            alwaysCoverFile: prev.alwaysCoverFile || spec.alwaysCoverFile,
+          sensitiveSpecMap.set(entry.target, {
+            target: entry.target,
+            alwaysCoverDir: prev.alwaysCoverDir || entry.alwaysCoverDir,
+            alwaysCoverFile: prev.alwaysCoverFile || entry.alwaysCoverFile,
           });
+        }
+      };
+      const addSpec = (spec: BwrapSensitiveSpec): void => {
+        upsertSpec(spec);
+        try {
+          const resolved = resolveRealOrParent(spec.target);
+          if (resolved !== spec.target && !isRealTargetProtectedOrHomeAncestor(resolved)) {
+            const origSt = pathEntryLstat(spec.target);
+            const resolvedSt = pathEntryLstat(resolved);
+            const danglingSymlink = Boolean(origSt?.isSymbolicLink() && !resolvedSt);
+            upsertSpec({
+              target: resolved,
+              alwaysCoverDir: spec.alwaysCoverDir,
+              alwaysCoverFile: spec.alwaysCoverFile || (danglingSymlink && !spec.alwaysCoverDir),
+            });
+          }
+        } catch {
+          // Ignore cyclic/unreadable symlink target during sensitive spec expansion
         }
       };
       if (realHome) {
@@ -1440,18 +2340,44 @@ export function wrapContainedCommand(
       const sensitiveSpecs = [...sensitiveSpecMap.values()];
       const sensitiveTargetSet = new Set(sensitiveSpecs.map((s) => s.target));
 
-      // Linux VFS/bwrap cannot mount directly on top of a symlink dentry (`Can't mount on symlink destination`).
-      // When a sensitive entry (or any ancestor directory strictly inside a writable bound root, such as
-      // `~/.config -> ~/dotfiles/.config`) is a symlink, walk upward to the highest symlink ancestor inside
-      // `writableBoundRoots` so we overlay its real (non-symlink) parent directory with `--tmpfs`, replace the
-      // symlinked ancestor with a tmpfs directory mirroring only its non-sensitive children, and then mount
-      // read-only `/dev/null` or `--tmpfs` directly on the sensitive paths without ever targeting a symlink!
+      // Linux VFS/bwrap hardening:
+      // 1. VFS `rename()` allows renaming a parent directory containing submounts unless the parent
+      //    itself is a mountpoint (returns `EBUSY`). Every intermediate ancestor directory strictly
+      //    inside `writableBoundRoots` leading to ANY multi-segment sensitive cover or symlinked
+      //    dotfile target MUST be overlaid as a `--tmpfs` mountpoint (binding only its non-sensitive
+      //    children), preventing `mv ~/.config ~/.config.moved && mkdir -p ~/.config/autostart` and
+      //    `mv ~/dotfiles ~/dotfiles.moved` escapes!
+      // 2. When a sensitive target (or an intermediate ancestor) does NOT exist on host or is a
+      //    symlink, its parent directory (even if it is a `writableBoundRoot` such as `$HOME`) is
+      //    also overlaid with `--tmpfs` so `bwrap` neither fails on symlink mount destinations nor
+      //    creates and leaves behind empty mountpoint files/directories on host `$HOME`.
+      // 3. Never overlay a sensitive directory itself (e.g. `~/.goodvibes`, `~/.ssh`) with host children.
       const isAtOrInsideAnyRoot = (targetPath: string, roots: readonly string[]): boolean =>
         roots.some((root) => {
           const rel = relative(root, targetPath);
           return !escapesRelative(rel);
         });
+
+      // Identify non-symlink sensitive directory targets so we never overlay a sensitive directory with host children.
+      const sensitiveDirCoverSet = new Set<string>();
+      for (const spec of sensitiveSpecs) {
+        if (!isStrictlyInsideAnyRoot(spec.target, writableBoundRoots)) continue;
+        const st = pathEntryLstat(spec.target);
+        if ((st && st.isDirectory()) || (!st && spec.alwaysCoverDir)) {
+          sensitiveDirCoverSet.add(spec.target);
+        }
+      }
+      const isInsideSensitiveDirCover = (candidate: string): boolean => {
+        for (const dirTarget of sensitiveDirCoverSet) {
+          if (candidate === dirTarget) return true;
+          const rel = relative(dirTarget, candidate);
+          if (rel !== '' && !escapesRelative(rel)) return true;
+        }
+        return false;
+      };
+
       const overlayDirs = new Map<string, string | null>();
+      const coveredSensitiveTargets = new Set<string>(sensitiveTargetSet);
       const resolveOverlaySourceDir = (candidate: string): string | null => {
         try {
           const realDir = resolveRealOrParent(candidate);
@@ -1462,45 +2388,97 @@ export function wrapContainedCommand(
           return null;
         }
       };
+
+      const registerOverlayAncestorsForTarget = (targetPath: string, targetSt: ReturnType<typeof pathEntryLstat>): void => {
+        if (!isStrictlyInsideAnyRoot(targetPath, writableBoundRoots)) return;
+        // If a non-symlink ancestor is already a sensitive directory cover (e.g. ~/.goodvibes covers ~/.goodvibes/v4),
+        // that entire subtree is already hidden under an empty --tmpfs; do not overlay inside it.
+        const parentOfTarget = dirname(targetPath);
+        if (isInsideSensitiveDirCover(parentOfTarget)) return;
+
+        // Check whether any intermediate ancestor on host is a regular non-dir file (cannot hold children).
+        const ancestors: string[] = [];
+        let cur = parentOfTarget;
+        while (isStrictlyInsideAnyRoot(cur, writableBoundRoots) && !isProtectedCoverRoot(cur)) {
+          if (isInsideSensitiveDirCover(cur)) {
+            return;
+          }
+          const curSt = pathEntryLstat(cur);
+          if (curSt && !curSt.isDirectory() && !curSt.isSymbolicLink()) {
+            return;
+          }
+          ancestors.push(cur);
+          const next = dirname(cur);
+          if (next === cur) break;
+          cur = next;
+        }
+
+        let hasMissingOrSymlinkInChain = !targetSt || targetSt.isSymbolicLink();
+        let highestSymlink: string | null = null;
+        for (const anc of ancestors) {
+          const ancSt = pathEntryLstat(anc);
+          if (!ancSt || ancSt.isSymbolicLink()) {
+            hasMissingOrSymlinkInChain = true;
+            if (ancSt?.isSymbolicLink()) highestSymlink = anc;
+          }
+          // Every intermediate ancestor strictly inside writableBoundRoots becomes a --tmpfs mountpoint
+          // so Linux VFS blocks `mv <ancestor> <ancestor>.moved` with EBUSY!
+          if (!overlayDirs.has(anc)) {
+            overlayDirs.set(anc, !ancSt ? null : resolveOverlaySourceDir(anc));
+          }
+        }
+
+        if (highestSymlink !== null) {
+          const realParentOfChain = dirname(highestSymlink);
+          if (
+            !isProtectedCoverRoot(realParentOfChain)
+            && !isInsideSensitiveDirCover(realParentOfChain)
+            && isAtOrInsideAnyRoot(realParentOfChain, writableBoundRoots)
+            && !overlayDirs.has(realParentOfChain)
+          ) {
+            overlayDirs.set(realParentOfChain, resolveOverlaySourceDir(realParentOfChain));
+          }
+        }
+
+        // If the target or any intermediate ancestor is absent on host or a symlink, overlay the
+        // enclosing parent directory (including the writable root such as `$HOME`) so `bwrap`
+        // mounts onto tmpfs and NEVER leaves empty host mountpoint dirs/files behind!
+        if (hasMissingOrSymlinkInChain) {
+          const topParent = ancestors.length > 0 ? dirname(ancestors[ancestors.length - 1]!) : parentOfTarget;
+          if (
+            !isProtectedCoverRoot(topParent)
+            && !isInsideSensitiveDirCover(topParent)
+            && isAtOrInsideAnyRoot(topParent, writableBoundRoots)
+            && !overlayDirs.has(topParent)
+          ) {
+            overlayDirs.set(topParent, resolveOverlaySourceDir(topParent));
+          }
+        }
+      };
+
       for (const spec of sensitiveSpecs) {
         if (!isStrictlyInsideAnyRoot(spec.target, writableBoundRoots)) continue;
         const st = pathEntryLstat(spec.target);
         const needsCover = st !== null || spec.alwaysCoverDir || spec.alwaysCoverFile;
         if (!needsCover) continue;
 
-        let highestSymlink: string | null = null;
-        const ancestorSymlinks: string[] = [];
-        let cur = dirname(spec.target);
-        while (isStrictlyInsideAnyRoot(cur, writableBoundRoots) && !isProtectedCoverRoot(cur)) {
-          const curSt = pathEntryLstat(cur);
-          if (curSt?.isSymbolicLink()) {
-            highestSymlink = cur;
-            ancestorSymlinks.push(cur);
+        registerOverlayAncestorsForTarget(spec.target, st);
+
+        // Also register overlay ancestors for symlink-resolved targets inside writableBoundRoots
+        // (e.g. `~/.bashrc -> ~/dotfiles/bashrc` overlays `~/dotfiles` so `mv ~/dotfiles ...` returns EBUSY!).
+        try {
+          const realTarget = resolveRealOrParent(spec.target);
+          if (
+            realTarget !== spec.target
+            && !isRealTargetProtectedOrHomeAncestor(realTarget)
+            && isStrictlyInsideAnyRoot(realTarget, writableBoundRoots)
+          ) {
+            coveredSensitiveTargets.add(realTarget);
+            const realSt = pathEntryLstat(realTarget);
+            registerOverlayAncestorsForTarget(realTarget, realSt);
           }
-          const next = dirname(cur);
-          if (next === cur) break;
-          cur = next;
-        }
-        if (highestSymlink !== null) {
-          const realParentOfChain = dirname(highestSymlink);
-          if (!isProtectedCoverRoot(realParentOfChain) && isAtOrInsideAnyRoot(realParentOfChain, writableBoundRoots)) {
-            if (!overlayDirs.has(realParentOfChain)) {
-              overlayDirs.set(realParentOfChain, realParentOfChain);
-            }
-            for (const symAncestor of ancestorSymlinks) {
-              if (!overlayDirs.has(symAncestor)) {
-                overlayDirs.set(symAncestor, resolveOverlaySourceDir(symAncestor));
-              }
-            }
-          }
-        }
-        if (st?.isSymbolicLink()) {
-          const parentDir = dirname(spec.target);
-          if (!isProtectedCoverRoot(parentDir) && isAtOrInsideAnyRoot(parentDir, writableBoundRoots)) {
-            if (!overlayDirs.has(parentDir)) {
-              overlayDirs.set(parentDir, resolveOverlaySourceDir(parentDir));
-            }
-          }
+        } catch {
+          // Ignore cyclic/unreadable symlink target during overlay discovery
         }
       }
       const sortedParentOverlays = [...overlayDirs.keys()].sort(
@@ -1524,7 +2502,7 @@ export function wrapContainedCommand(
         return false;
       };
       const isSensitivePathOrTarget = (candidate: string): boolean => {
-        if (sensitiveTargetSet.has(candidate)) return true;
+        if (coveredSensitiveTargets.has(candidate)) return true;
         return sensitiveSpecs.some((s) => !escapesRelative(relative(s.target, candidate)));
       };
       const overlayMounts: string[] = [];
@@ -1542,7 +2520,7 @@ export function wrapContainedCommand(
           const childMountPath = join(overlayDir, name);
           const childHostPath = join(sourceDir, name);
           if (overlayDirs.has(childMountPath)) continue;
-          if (sensitiveTargetSet.has(childMountPath)) continue;
+          if (coveredSensitiveTargets.has(childMountPath) || coveredSensitiveTargets.has(childHostPath)) continue;
           const childSt = pathEntryLstat(childHostPath);
           if (!childSt) continue;
           if (childSt.isDirectory() || childSt.isFile()) {
@@ -1688,12 +2666,14 @@ export function wrapContainedCommand(
           '--unshare-uts',
           '--new-session',
           '--die-with-parent',
+          '--cap-drop', 'ALL',
           ...(options.isolateNetwork ? ['--unshare-net'] : []),
           '--',
           ...effectiveArgv,
         ],
         sandboxedWithBwrap: true,
         sandboxBackend: 'bwrap',
+        containmentStatus: 'active',
       };
     }
     if (seatbelt) {
@@ -1707,11 +2687,14 @@ export function wrapContainedCommand(
           if (realBin !== resolvedBin) seatbeltRoFiles.push(realBin);
         }
       }
+      const effectivePrivateTmpDir = options.privateTmpDir?.trim()
+        ? options.privateTmpDir.trim()
+        : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
       return {
         cmd: [
           seatbelt,
           '-p',
-          buildSeatbeltProfile(realCwd, Boolean(options.isolateNetwork), rawHome, options.privateTmpDir, {
+          buildSeatbeltProfile(realCwd, Boolean(options.isolateNetwork), rawHome, effectivePrivateTmpDir, {
             extraRoBinds: options.extraRoBinds,
             extraRwBinds: options.extraRwBinds,
             extraRoFiles: seatbeltRoFiles,
@@ -1721,10 +2704,42 @@ export function wrapContainedCommand(
         ],
         sandboxedWithBwrap: false,
         sandboxBackend: 'seatbelt',
+        containmentStatus: 'active',
+      };
+    }
+    if (landlock) {
+      const effectivePrivateTmpDir = options.privateTmpDir?.trim()
+        ? options.privateTmpDir.trim()
+        : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+      return {
+        cmd: buildLandlockWrappedCommand(argv, {
+          python3Path: landlock.python3Path,
+          abiVersion: landlock.abiVersion,
+          cwd: realCwd,
+          isolateNetwork: options.isolateNetwork,
+          privateTmpDir: effectivePrivateTmpDir,
+          extraRoBinds: options.extraRoBinds,
+          extraRwBinds: options.extraRwBinds,
+          homeDir: rawHome,
+        }),
+        sandboxedWithBwrap: false,
+        sandboxBackend: 'landlock',
+        containmentStatus: 'active',
       };
     }
   }
-  return { cmd: [...argv], sandboxedWithBwrap: false, sandboxBackend: 'none' };
+  if (wantSandbox) {
+    const caps = detectContainmentCapabilities();
+    const detail = caps.unavailableReason ? ` (${caps.unavailableReason})` : '';
+    return {
+      cmd: [...argv],
+      sandboxedWithBwrap: false,
+      sandboxBackend: 'none',
+      containmentStatus: 'unavailable',
+      containmentWarning: `OS containment was requested but is unavailable on ${caps.platform}${detail}; running on host with sanitized environment.`,
+    };
+  }
+  return { cmd: [...argv], sandboxedWithBwrap: false, sandboxBackend: 'none', containmentStatus: 'host' };
 }
 
 async function readStreamBounded(
@@ -1786,32 +2801,40 @@ export async function runContained(
 ): Promise<ContainedRunResult> {
   if (argv.length === 0) throw new Error('runContained requires a non-empty argv');
   const cwd = options.workspaceRoot
-    ? assertWithinWorkspace(options.workspaceRoot, options.cwd)
-    : resolveRealOrParent(options.cwd);
+    ? assertWithinWorkspace(assertSafeWorkspaceDir(options.workspaceRoot, 'workspace root'), options.cwd)
+    : assertSafeWorkspaceDir(options.cwd, 'command working directory');
   const maxBytes = options.maxOutputBytes ?? 256 * 1024;
   const startedAt = Date.now();
 
-  const needsSeatbeltTmp =
-    process.platform === 'darwin'
-    && Boolean(options.useBubblewrap || options.boundary === 'required' || options.isolateNetwork)
-    && detectSeatbeltPath() !== null;
-  const privateTmpDir = needsSeatbeltTmp ? mkdtempSync(join(tmpdir(), 'gv-sb-')) : undefined;
+  const wantsSandbox = Boolean(options.useBubblewrap || options.boundary === 'required' || options.isolateNetwork);
+  const needsPrivateTmp =
+    wantsSandbox
+    && (
+      (process.platform === 'darwin' && detectSeatbeltPath() !== null)
+      || (process.platform === 'linux' && detectBubblewrapPath() === null && detectLandlockBackend() !== null)
+    );
+  const privateTmpDir = needsPrivateTmp ? mkdtempSync(join(tmpdir(), 'gv-sb-')) : undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
 
   try {
+    const privateTmpOverrides = privateTmpDir
+      ? { TMPDIR: privateTmpDir, TEMP: privateTmpDir, TMP: privateTmpDir }
+      : undefined;
     const env = options.replaceEnv
       ? stripDynamicLinkerEnv(
-          privateTmpDir ? { ...(options.env ?? {}), TMPDIR: privateTmpDir } : (options.env ?? {}),
+          privateTmpOverrides ? { ...(options.env ?? {}), ...privateTmpOverrides } : (options.env ?? {}),
+          options.allowDangerousEnvKeys,
         )
       : buildSanitizedEnv(
           process.env,
-          privateTmpDir ? { ...options.env, TMPDIR: privateTmpDir } : options.env,
+          privateTmpOverrides ? { ...options.env, ...privateTmpOverrides } : options.env,
           options.allowSecretEnvKeys,
+          options.allowDangerousEnvKeys,
         );
 
-    const { cmd, sandboxedWithBwrap, sandboxBackend } = wrapContainedCommand(argv, {
+    const { cmd, sandboxedWithBwrap, sandboxBackend, containmentStatus, containmentWarning } = wrapContainedCommand(argv, {
       cwd,
       useBubblewrap: options.useBubblewrap,
       boundary: options.boundary,
@@ -1880,6 +2903,8 @@ export async function runContained(
       durationMs: Date.now() - startedAt,
       sandboxedWithBwrap,
       sandboxBackend,
+      containmentStatus,
+      ...(containmentWarning !== undefined ? { containmentWarning } : {}),
     };
   } finally {
     if (timer) clearTimeout(timer);
@@ -1940,15 +2965,21 @@ export type SpawnSandboxPolicy = 'contain' | 'host';
 export interface ContainedProcessOptions {
   readonly cwd: string;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  /** Ambient secret env keys explicitly permitted through `buildSanitizedEnv` (default: none). */
+  readonly allowSecretEnvKeys?: readonly string[] | undefined;
+  /** Explicit dangerous-env allowlist honored ONLY when `options.env` is supplied (never from ambient `process.env`). */
+  readonly allowDangerousEnvKeys?: readonly string[] | undefined;
   readonly stdin?: 'pipe' | 'ignore' | undefined;
   readonly stdout?: 'pipe' | 'ignore' | undefined;
   readonly stderr?: 'pipe' | 'ignore' | undefined;
-  /** `'contain'` (default) wraps with OS `bwrap`/Seatbelt via `wrapContainedCommand`; `'host'` runs directly with scrubbed dynamic-linker env. */
+  /** `'contain'` (default) wraps with OS `bwrap`/Seatbelt via `wrapContainedCommand`; `'host'` runs directly with sanitized env. */
   readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
   readonly boundary?: 'host-allowed' | 'required' | undefined;
   readonly isolateNetwork?: boolean | undefined;
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
+  /** Optional observer invoked when `sandboxPolicy: 'contain'` cannot activate OS containment and falls back under `boundary: 'host-allowed'`. */
+  readonly onContainmentFallback?: ((warning: string) => void) | undefined;
 }
 
 export interface ContainedProcessHandle {
@@ -1957,9 +2988,13 @@ export interface ContainedProcessHandle {
   readonly stdout?: ReadableStream<Uint8Array> | undefined;
   readonly stderr?: ReadableStream<Uint8Array> | undefined;
   readonly exited: Promise<number>;
-  readonly sandboxBackend: 'bwrap' | 'seatbelt' | 'none';
+  readonly sandboxBackend: SandboxBackend;
   readonly sandboxedWithBwrap: boolean;
   readonly wrappedCmd: readonly string[];
+  /** Explicit containment posture: `'active'` (bwrap/seatbelt), `'unavailable'` (`sandboxPolicy: 'contain'` fell back to host), or `'host'`. */
+  readonly containmentStatus: 'active' | 'unavailable' | 'host';
+  /** Populated whenever `containmentStatus === 'unavailable'`. */
+  readonly containmentWarning?: string | undefined;
   kill(signal?: number | NodeJS.Signals): void;
 }
 
@@ -1967,7 +3002,7 @@ export interface ContainedProcessHandle {
  * Single canonical long-running subprocess launcher used by ALL external CLI harnesses
  * (`claude-code`, `codex`, `opencode`, `muse`, `acp`) and local plugins:
  * - enforces `assertSafeWorkspaceDir(cwd)`
- * - strips dynamic-linker / injection env vars case-insensitively
+ * - strips ambient secret env vars (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, etc.) and dynamic-linker / injection vars via `buildSanitizedEnv` unless explicitly allowlisted
  * - wraps via `wrapContainedCommand` (`bwrap` / Seatbelt) whenever `sandboxPolicy !== 'host'`
  * - allocates and cleans up a private Seatbelt `TMPDIR` on macOS.
  */
@@ -1987,11 +3022,33 @@ export function spawnContainedProcess(
     );
   }
 
-  const needsSeatbeltTmp = useSandbox && process.platform === 'darwin' && detectSeatbeltPath() !== null;
-  const privateTmpDir = needsSeatbeltTmp ? mkdtempSync(join(tmpdir(), 'gv-sb-proc-')) : undefined;
+  const needsPrivateTmp =
+    useSandbox
+    && (
+      (process.platform === 'darwin' && detectSeatbeltPath() !== null)
+      || (process.platform === 'linux' && detectBubblewrapPath() === null && detectLandlockBackend() !== null)
+    );
+  const privateTmpDir = needsPrivateTmp ? mkdtempSync(join(tmpdir(), 'gv-sb-proc-')) : undefined;
 
   try {
-    const cleanEnv = stripDynamicLinkerEnv(options.env ?? process.env);
+    let explicitDangerousOverrides: Record<string, string | undefined> | undefined;
+    if (options.env && options.allowDangerousEnvKeys && options.allowDangerousEnvKeys.length > 0) {
+      const allowSecret = new Set(options.allowSecretEnvKeys ?? []);
+      const allowDangerous = new Set(options.allowDangerousEnvKeys.map((k) => k.trim().toUpperCase()).filter(Boolean));
+      for (const [k, v] of Object.entries(options.env)) {
+        if (v === undefined) continue;
+        if (!isDangerousEnvKey(k) || !allowDangerous.has(k.toUpperCase())) continue;
+        if (!allowSecret.has(k) && SECRET_ENV_PATTERN.test(k)) continue;
+        explicitDangerousOverrides ??= {};
+        explicitDangerousOverrides[k] = v;
+      }
+    }
+    const cleanEnv = buildSanitizedEnv(
+      options.env ? { ...options.env } : process.env,
+      explicitDangerousOverrides,
+      options.allowSecretEnvKeys,
+      explicitDangerousOverrides ? options.allowDangerousEnvKeys : undefined,
+    );
     if (privateTmpDir) {
       cleanEnv['TMPDIR'] = privateTmpDir;
       cleanEnv['TEMP'] = privateTmpDir;
@@ -2008,7 +3065,16 @@ export function spawnContainedProcess(
           extraRoBinds: options.extraRoBinds,
           extraRwBinds: options.extraRwBinds,
         })
-      : { cmd: [...argv], sandboxedWithBwrap: false, sandboxBackend: 'none' as const };
+      : {
+          cmd: [...argv],
+          sandboxedWithBwrap: false,
+          sandboxBackend: 'none' as const,
+          containmentStatus: 'host' as const,
+          containmentWarning: undefined,
+        };
+    if (wrapped.containmentStatus === 'unavailable' && wrapped.containmentWarning) {
+      options.onContainmentFallback?.(wrapped.containmentWarning);
+    }
 
     const setsidBin = !wrapped.sandboxedWithBwrap && process.platform === 'linux' ? Bun.which('setsid') : null;
     const spawnCmd = setsidBin ? [setsidBin, '--', ...wrapped.cmd] : wrapped.cmd;
@@ -2035,6 +3101,8 @@ export function spawnContainedProcess(
       sandboxBackend: wrapped.sandboxBackend,
       sandboxedWithBwrap: wrapped.sandboxedWithBwrap,
       wrappedCmd: wrapped.cmd,
+      containmentStatus: wrapped.containmentStatus,
+      ...(wrapped.containmentWarning !== undefined ? { containmentWarning: wrapped.containmentWarning } : {}),
       kill: (sig?: number | NodeJS.Signals) => {
         if (setsidBin && process.platform !== 'win32' && proc.pid > 0) {
           try {
@@ -2133,4 +3201,158 @@ export async function stopChildGracefully(
 
   signalChild('SIGKILL');
   await waitWithTimer(forcedExitMs);
+}
+
+// ---------------------------------------------------------------------------
+// Production OS Keychain Runner (structurally matches AsyncKeychainCommandRunner)
+// ---------------------------------------------------------------------------
+
+export const KEYCHAIN_ALLOWED_EXECUTABLES: ReadonlySet<string> = new Set([
+  'security',
+  'secret-tool',
+  'powershell',
+  'powershell.exe',
+  'pwsh',
+]);
+
+export interface ContainedKeychainCommandOptions {
+  readonly stdin?: string | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
+export interface ContainedKeychainCommandResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+export type ContainedKeychainCommandRunner = (
+  argv: readonly string[],
+  options?: ContainedKeychainCommandOptions,
+) => Promise<ContainedKeychainCommandResult>;
+
+export interface CreateContainedKeychainRunnerOptions {
+  readonly cwd?: string | undefined;
+  readonly maxOutputBytes?: number | undefined;
+  readonly defaultTimeoutMs?: number | undefined;
+  /** Optional process spawner for deterministic testing (defaults to `spawnContainedProcess`). */
+  readonly spawnImpl?: typeof spawnContainedProcess | undefined;
+}
+
+/**
+ * Create a production-ready async OS keychain command runner matching `@goodvibes/secrets`'s
+ * `AsyncKeychainCommandRunner` contract:
+ * - enforces a strict executable allowlist (`security`, `secret-tool`, `powershell`, `powershell.exe`, `pwsh`)
+ * - spawns via `spawnContainedProcess` with `sandboxPolicy: 'host'`, `boundary: 'host-allowed'`,
+ *   sanitized env (dynamic-linker & ambient secret stripping), and piped stdio
+ * - writes secrets over `stdin` only (zeroing the UTF-8 buffer afterward) so key material never enters `argv`
+ * - bounds stdout/stderr capture and enforces a per-call timeout with graceful teardown.
+ */
+export function createContainedKeychainRunner(
+  runnerConfig?: CreateContainedKeychainRunnerOptions,
+): ContainedKeychainCommandRunner {
+  const cwd = runnerConfig?.cwd ?? ensurePrivateSafeTmpCwd('goodvibes-keychain');
+  const rawMaxOutput = runnerConfig?.maxOutputBytes ?? 64 * 1024;
+  const maxOutputBytes = Math.max(4 * 1024, Math.min(1024 * 1024, Number.isFinite(rawMaxOutput) ? rawMaxOutput : 64 * 1024));
+  const rawDefaultTimeout = runnerConfig?.defaultTimeoutMs ?? 10_000;
+  const defaultTimeoutMs = Math.max(100, Math.min(60_000, Number.isFinite(rawDefaultTimeout) ? rawDefaultTimeout : 10_000));
+  const spawnFn = runnerConfig?.spawnImpl ?? spawnContainedProcess;
+
+  return async (argv, options): Promise<ContainedKeychainCommandResult> => {
+    if (argv.length === 0) {
+      throw new Error('Keychain command runner requires a non-empty argv');
+    }
+    const executable = argv[0] ?? '';
+    if (
+      !executable
+      || executable.includes('/')
+      || executable.includes('\\')
+      || !KEYCHAIN_ALLOWED_EXECUTABLES.has(executable.toLowerCase())
+    ) {
+      throw new Error(`Refused disallowed keychain executable "${executable.slice(0, 64)}"`);
+    }
+
+    const rawTimeout = options?.timeoutMs ?? defaultTimeoutMs;
+    const timeoutMs = Math.max(100, Math.min(60_000, Number.isFinite(rawTimeout) ? rawTimeout : defaultTimeoutMs));
+
+    let proc: ContainedProcessHandle;
+    try {
+      proc = spawnFn(argv, {
+        cwd,
+        env: options?.env,
+        sandboxPolicy: 'host',
+        boundary: 'host-allowed',
+        stdin: 'pipe',
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (code === 'ENOENT' || /enoent|not found|no such file|executable not found/i.test(msg)) {
+        return { exitCode: 127, stdout: '', stderr: msg };
+      }
+      throw err;
+    }
+
+    const readerKillController = new AbortController();
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      // Pipe secret payload via stdin only, zeroing the intermediate UTF-8 buffer immediately.
+      if (proc.stdin) {
+        if (options?.stdin !== undefined && options.stdin.length > 0) {
+          const stdinBuf = Buffer.from(options.stdin, 'utf8');
+          try {
+            proc.stdin.write(stdinBuf);
+            proc.stdin.flush?.();
+          } finally {
+            stdinBuf.fill(0);
+          }
+        }
+        try {
+          proc.stdin.end?.();
+        } catch {
+          // Child may have exited before stdin closed
+        }
+      }
+
+      timer = setTimeout(() => {
+        timedOut = true;
+        try { proc.kill('SIGTERM'); } catch { /* already exited */ }
+        killTimer = setTimeout(() => {
+          try { proc.kill('SIGKILL'); } catch { /* already exited */ }
+          readerKillController.abort();
+        }, 1_000);
+        (killTimer as unknown as { unref?: () => void }).unref?.();
+      }, timeoutMs);
+      (timer as unknown as { unref?: () => void }).unref?.();
+
+      const [stdoutRes, stderrRes, exitCode] = await Promise.all([
+        readStreamBounded(proc.stdout, maxOutputBytes, readerKillController.signal),
+        readStreamBounded(proc.stderr, maxOutputBytes, readerKillController.signal),
+        proc.exited,
+      ]);
+
+      if (timedOut) {
+        const stderr = stderrRes.text.trim();
+        return {
+          exitCode: 124,
+          stdout: stdoutRes.text,
+          stderr: stderr ? `${stderr}\nKeychain command timed out after ${timeoutMs}ms` : `Keychain command timed out after ${timeoutMs}ms`,
+        };
+      }
+      return {
+        exitCode,
+        stdout: stdoutRes.text,
+        stderr: stderrRes.text,
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+    }
+  };
 }

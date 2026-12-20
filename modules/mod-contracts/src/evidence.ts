@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { Candidate, JsonValue } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeWorkspaceDir, assertWithinWorkspace } from '@goodvibes/sandbox';
@@ -181,11 +181,18 @@ const MAX_PROOF_FILE_BYTES = 10 * 1024 * 1024;
 const O_NOFOLLOW_FLAG = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
 const O_NONBLOCK_FLAG = typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
 
+function toCanonicalWorkspaceRelPath(canonicalRoot: string, absPath: string): string {
+  const rel = relative(canonicalRoot, absPath);
+  return sep === '\\' ? rel.replace(/\\/g, '/') : rel;
+}
+
 /**
  * Host-side execution proof artifact verifier:
  * - Confines every claimed file strictly inside `workspaceRoot` (`assertSafeWorkspaceDir` + `assertWithinWorkspace`).
  * - Opens with `O_NOFOLLOW | O_NONBLOCK` to block symlink races and FIFO hangs, re-verifies containment
  *   after `openSync` and after hashing, and verifies regular file identity via `bigint` `fstatSync` + `lstatSync`.
+ * - Canonicalizes all artifact paths and `expectedDigests` keys to workspace-relative POSIX paths and fails
+ *   closed if any required key in `expectedDigests` was unreferenced or mismatched.
  */
 export function verifyWorkspaceArtifacts(
   workspaceRoot: string,
@@ -200,9 +207,10 @@ export function verifyWorkspaceArtifacts(
       reason: 'At least one touched artifact path is required for execution proof',
     };
   }
+  const lexicalWsRoot = resolve(workspaceRoot);
   let root: string;
   try {
-    root = assertSafeWorkspaceDir(resolve(workspaceRoot), 'Contract proof workspace');
+    root = assertSafeWorkspaceDir(lexicalWsRoot, 'Contract proof workspace');
   } catch (err) {
     return {
       verified: false,
@@ -212,10 +220,82 @@ export function verifyWorkspaceArtifacts(
     };
   }
 
+  const toRootRelativeLexical = (raw: string): string => {
+    if (isAbsolute(raw)) {
+      const absRaw = resolve(raw);
+      const relFromLex = relative(lexicalWsRoot, absRaw);
+      if (
+        relFromLex
+        && relFromLex !== '..'
+        && !relFromLex.startsWith(`..${sep}`)
+        && !relFromLex.startsWith('../')
+        && !isAbsolute(relFromLex)
+      ) {
+        return resolve(root, relFromLex);
+      }
+      return absRaw;
+    }
+    return resolve(root, raw);
+  };
+
+  const canonicalExpectedDigests = new Map<string, { readonly rawKey: string; readonly digest: string }>();
+  if (expectedDigests !== undefined) {
+    for (const [rawKey, expectedValue] of Object.entries(expectedDigests)) {
+      let expectedAbsPath: string;
+      try {
+        expectedAbsPath = assertWithinWorkspace(root, rawKey);
+      } catch (err) {
+        return {
+          verified: false,
+          artifacts: [],
+          failureCode: 'path-escape',
+          reason: err instanceof Error ? err.message : String(err),
+        };
+      }
+      const expectedLexicalPath = toRootRelativeLexical(rawKey);
+      if (expectedLexicalPath !== expectedAbsPath) {
+        return {
+          verified: false,
+          artifacts: [],
+          failureCode: 'non-regular-file',
+          reason: `Expected digest path must not traverse symlinks: ${rawKey}`,
+        };
+      }
+      const canonicalRelKey = toCanonicalWorkspaceRelPath(root, expectedAbsPath);
+      if (!canonicalRelKey || canonicalRelKey === '.' || canonicalRelKey === '..' || canonicalRelKey.startsWith('../')) {
+        return {
+          verified: false,
+          artifacts: [],
+          failureCode: 'path-escape',
+          reason: `Invalid expectedDigests path: ${rawKey}`,
+        };
+      }
+      if (typeof expectedValue !== 'string' || expectedValue.trim().length === 0) {
+        return {
+          verified: false,
+          artifacts: [],
+          failureCode: 'digest-mismatch',
+          reason: `Invalid expected digest for ${rawKey}: digest must be a non-empty string`,
+        };
+      }
+      const existing = canonicalExpectedDigests.get(canonicalRelKey);
+      if (existing && existing.digest.toLowerCase() !== expectedValue.toLowerCase()) {
+        return {
+          verified: false,
+          artifacts: [],
+          failureCode: 'digest-mismatch',
+          reason: `Conflicting expected digests for ${canonicalRelKey}`,
+        };
+      }
+      canonicalExpectedDigests.set(canonicalRelKey, { rawKey, digest: expectedValue });
+    }
+  }
+
   const artifacts: AttestedArtifact[] = [];
+  const verifiedCanonicalPaths = new Set<string>();
   const maxProofBytesBigInt = BigInt(MAX_PROOF_FILE_BYTES);
   for (const rawPath of relPaths) {
-    const lexicalPath = resolve(root, rawPath);
+    const lexicalPath = toRootRelativeLexical(rawPath);
     let absPath: string;
     try {
       absPath = assertWithinWorkspace(root, rawPath);
@@ -356,19 +436,20 @@ export function verifyWorkspaceArtifacts(
         };
       }
       const sha256 = hasher.digest('hex');
-      const hasExpected = expectedDigests !== undefined && Object.prototype.hasOwnProperty.call(expectedDigests, rawPath);
-      if (hasExpected) {
-        const expected = expectedDigests[rawPath];
-        if (typeof expected !== 'string' || expected.toLowerCase() !== sha256.toLowerCase()) {
+      const canonicalRelPath = toCanonicalWorkspaceRelPath(root, absPath);
+      const expectedEntry = canonicalExpectedDigests.get(canonicalRelPath);
+      if (expectedEntry !== undefined) {
+        if (expectedEntry.digest.toLowerCase() !== sha256.toLowerCase()) {
           return {
             verified: false,
             artifacts,
             failureCode: 'digest-mismatch',
-            reason: `Digest mismatch for ${rawPath}: expected ${String(expected)}, got ${sha256}`,
+            reason: `Digest mismatch for ${canonicalRelPath}: expected ${expectedEntry.digest}, got ${sha256}`,
           };
         }
       }
-      artifacts.push({ path: rawPath, sha256, sizeBytes: totalRead, mtimeMs: Number(fdStat.mtimeMs) });
+      verifiedCanonicalPaths.add(canonicalRelPath);
+      artifacts.push({ path: canonicalRelPath, sha256, sizeBytes: totalRead, mtimeMs: Number(fdStat.mtimeMs) });
     } catch (err) {
       return {
         verified: false,
@@ -380,6 +461,17 @@ export function verifyWorkspaceArtifacts(
       if (fd >= 0) {
         try { closeSync(fd); } catch { /* ignore */ }
       }
+    }
+  }
+
+  for (const [canonicalRelKey, entry] of canonicalExpectedDigests) {
+    if (!verifiedCanonicalPaths.has(canonicalRelKey)) {
+      return {
+        verified: false,
+        artifacts,
+        failureCode: 'missing-expected-digest-artifact',
+        reason: `Expected digest artifact was not referenced in touched paths: ${entry.rawKey}`,
+      };
     }
   }
 

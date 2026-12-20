@@ -1,0 +1,426 @@
+import type { ActiveClientTransport, GoodVibesClient } from '@goodvibes/client-runtime';
+import { getAppBasePath, isLoopbackHostName, parseSafeDaemonUrl } from './desktop-bridge.ts';
+import { resolveClientAuthToken, type ClientWithOptionalAuthToken } from './step-up-rpc.ts';
+
+export type PreviewTunnelHost = '127.0.0.1' | '::1';
+export type PreviewTunnelState = 'connecting' | 'open' | 'closing' | 'closed';
+
+/** Canonical daemon HTTP preview proxy path (distinct from WebSocket-only `/api/preview/tunnel`). */
+export const PREVIEW_HTTP_PROXY_PATH = '/api/preview/http';
+
+export interface PreviewTunnelUrlOptions {
+  readonly host?: PreviewTunnelHost | undefined;
+}
+
+export interface PreviewTunnelHandlers {
+  readonly onOpen?: (() => void) | undefined;
+  readonly onData?: ((data: Uint8Array | string) => void) | undefined;
+  readonly onClose?: ((code: number, reason: string) => void) | undefined;
+  readonly onError?: ((error: Error) => void) | undefined;
+}
+
+export interface PreviewTunnelOpenOptions {
+  readonly ticket?: string | undefined;
+  readonly protocols?: readonly string[] | undefined;
+  readonly webSocketImpl?: typeof WebSocket | undefined;
+}
+
+export interface PreviewTunnelClientHandle {
+  readonly url: string;
+  readonly protocols: readonly string[];
+  getState(): PreviewTunnelState;
+  getBytesReceived(): number;
+  getBytesSent(): number;
+  send(data: string | Uint8Array | ArrayBuffer): boolean;
+  probeHttp(path?: string): boolean;
+  close(code?: number, reason?: string): void;
+}
+
+export interface ResolvedPreviewUrl {
+  readonly url: string;
+  readonly tunneled: boolean;
+  readonly mode: 'direct' | 'http-proxy' | 'relay-fetch';
+  readonly relayPath?: string | undefined;
+}
+
+export interface RelayedPreviewDocument {
+  readonly ok: boolean;
+  readonly status: number;
+  readonly contentType: string;
+  readonly html?: string | undefined;
+  readonly text?: string | undefined;
+  readonly error?: string | undefined;
+}
+
+const VALID_TICKET_RE = /^[A-Za-z0-9._~-]+$/;
+
+/**
+ * Build WebSocket subprotocols for `/api/preview/tunnel`.
+ * Single-use tickets travel strictly in `Sec-WebSocket-Protocol` (`gv-ticket.<ticket>`)
+ * rather than query parameters so they never leak into URL history or proxy logs.
+ */
+export function buildPreviewTunnelProtocols(ticket?: string): string[] {
+  const clean = ticket?.trim();
+  if (clean && VALID_TICKET_RE.test(clean)) {
+    return ['goodvibes-v4', `gv-ticket.${clean}`];
+  }
+  return ['goodvibes-v4'];
+}
+
+/**
+ * Build the daemon PreviewTunnel WebSocket URL matching `apps/daemon/src/preview-tunnel.ts`
+ * (`/api/preview/tunnel?port=<p>`). Strictly for WebSocket TCP tunnel probes — NEVER use in `<iframe src>`.
+ */
+export function buildPreviewTunnelWsUrl(
+  daemonBaseUrl: string,
+  port: number,
+  ticketOrOptions?: string | PreviewTunnelUrlOptions,
+): string {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid preview tunnel port "${String(port)}" (expected integer 1..65535).`);
+  }
+  const parsed = parseSafeDaemonUrl(daemonBaseUrl);
+  if (!parsed) {
+    throw new Error('Invalid daemon base URL for preview tunnel.');
+  }
+  const wsProto = parsed.protocol === 'https:' || parsed.protocol === 'wss:' ? 'wss:' : 'ws:';
+  const basePath = parsed.pathname.replace(/\/+$/, '').replace(/\/ws$/, '');
+  const tunnelUrl = new URL(`${wsProto}//${parsed.host}${basePath}/api/preview/tunnel`);
+  tunnelUrl.searchParams.set('port', String(port));
+  if (typeof ticketOrOptions === 'object' && ticketOrOptions !== null && ticketOrOptions.host) {
+    tunnelUrl.searchParams.set('host', ticketOrOptions.host);
+  }
+  return tunnelUrl.toString();
+}
+
+/**
+ * Extract a loopback port, IPv4/IPv6 host, and optional path+search from a discovered preview target URL.
+ * Strictly returns `null` for non-loopback hostnames so remote/public preview URLs are NEVER
+ * silently rewritten to the remote daemon's `127.0.0.1:<port>`.
+ */
+export function extractPreviewTargetPort(previewUrl: string): {
+  readonly port: number;
+  readonly host: PreviewTunnelHost;
+  readonly path?: string | undefined;
+} | null {
+  try {
+    const parsed = new URL(previewUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const isLoopbackOrBindAll = isLoopbackHostName(rawHost) || rawHost === '0.0.0.0' || rawHost === '::';
+    if (!isLoopbackOrBindAll) return null;
+    const host: PreviewTunnelHost = rawHost === '::1' || rawHost === '::' ? '::1' : '127.0.0.1';
+    const port = parsed.port
+      ? Number.parseInt(parsed.port, 10)
+      : (parsed.protocol === 'https:' ? 443 : 80);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    const targetPath = `${parsed.pathname || '/'}${parsed.search || ''}`;
+    return {
+      port,
+      host,
+      ...(targetPath !== '/' ? { path: targetPath } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function normalizeHttpDaemonBase(rawUrl: string): string | null {
+  const parsed = parseSafeDaemonUrl(rawUrl);
+  if (!parsed) return null;
+  const httpProto = parsed.protocol === 'https:' || parsed.protocol === 'wss:' ? 'https:' : 'http:';
+  const basePath = parsed.pathname.replace(/\/+$/, '').replace(/\/ws$/, '');
+  return `${httpProto}//${parsed.host}${basePath}`;
+}
+
+/**
+ * Resolve the active direct daemon HTTP(S) base URL for preview proxying or WS tunneling.
+ * Returns `null` when connected over E2EE Relay so callers NEVER fall back to `window.location.origin`
+ * or localhost when talking to a relayed daemon.
+ */
+export function resolveDaemonBaseUrlForPreviewTunnel(
+  client: (Pick<GoodVibesClient, 'getActiveRoute'> & {
+    readonly getActiveTransport?: (() => ActiveClientTransport) | undefined;
+  }) | null,
+): string | null {
+  const transport = typeof client?.getActiveTransport === 'function' ? client.getActiveTransport() : undefined;
+  const route = client?.getActiveRoute();
+  if (transport === 'relay' || route?.kind === 'relay') {
+    return null;
+  }
+  if (route?.httpBaseUrl) {
+    return normalizeHttpDaemonBase(route.httpBaseUrl) ?? route.httpBaseUrl.replace(/\/+$/, '');
+  }
+  if (route?.url) {
+    return normalizeHttpDaemonBase(route.url) ?? route.url;
+  }
+  if (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http') && window.location.host) {
+    return `${window.location.origin}${getAppBasePath()}`;
+  }
+  return 'http://127.0.0.1:4878';
+}
+
+/**
+ * Build the daemon HTTP preview proxy path (`/api/preview/http?port=<p>&host=<h>[&path=...]`).
+ */
+export function buildPreviewHttpProxyPath(target: {
+  readonly port: number;
+  readonly host: PreviewTunnelHost;
+  readonly path?: string | undefined;
+}): string {
+  const params = new URLSearchParams({
+    port: String(target.port),
+    host: target.host,
+  });
+  if (target.path && target.path !== '/') {
+    params.set('path', target.path);
+  }
+  return `${PREVIEW_HTTP_PROXY_PATH}?${params.toString()}`;
+}
+
+/**
+ * Resolve a preview target URL for direct local, remote direct, or E2EE Relay daemon connections:
+ * - Local loopback: direct target URL (`mode: 'direct'`).
+ * - Remote direct (LAN/Tailnet/Public/SSH): daemon HTTP preview proxy `/api/preview/http?port=<p>&host=<h>` (`mode: 'http-proxy'`).
+ * - E2EE Relay: NEVER emits WebSocket-only `/api/preview/tunnel` or `window.location.origin`; returns
+ *   `mode: 'relay-fetch'` with `relayPath: '/api/preview/http?port=<p>&host=<h>'` for `fetchRelayedPreviewDocument()`.
+ */
+export function resolvePreviewTunnelUrl(
+  client: (Pick<GoodVibesClient, 'getActiveTransport' | 'getActiveRoute'>) | null,
+  targetUrl: string,
+): ResolvedPreviewUrl {
+  const trimmed = targetUrl.trim();
+  if (!client) {
+    return { url: trimmed, tunneled: false, mode: 'direct' };
+  }
+  const transport = typeof client.getActiveTransport === 'function' ? client.getActiveTransport() : 'ws';
+  const route = typeof client.getActiveRoute === 'function' ? client.getActiveRoute() : null;
+  const isRelay = transport === 'relay' || route?.kind === 'relay';
+  const isRemote = isRelay || (route !== null && route !== undefined && route.kind !== 'loopback');
+  if (!isRemote) {
+    return { url: trimmed, tunneled: false, mode: 'direct' };
+  }
+  const target = extractPreviewTargetPort(trimmed);
+  if (!target) {
+    return { url: trimmed, tunneled: false, mode: 'direct' };
+  }
+  const proxyPath = buildPreviewHttpProxyPath(target);
+  if (isRelay) {
+    return {
+      url: '',
+      tunneled: true,
+      mode: 'relay-fetch',
+      relayPath: proxyPath,
+    };
+  }
+  const daemonBase = resolveDaemonBaseUrlForPreviewTunnel(client);
+  if (daemonBase) {
+    try {
+      return {
+        url: new URL(proxyPath.replace(/^\/+/, ''), `${daemonBase.replace(/\/+$/, '')}/`).toString(),
+        tunneled: true,
+        mode: 'http-proxy',
+      };
+    } catch {
+      // Fall through to relative path
+    }
+  }
+  return { url: proxyPath, tunneled: true, mode: 'http-proxy' };
+}
+
+/**
+ * Fetch an HTTP preview document over the active E2EE Relay tunnel using `/api/preview/http?port=<p>&host=<h>`.
+ * Never falls back to `window.location.origin`.
+ */
+export async function fetchRelayedPreviewDocument(
+  client: (Pick<GoodVibesClient, 'getRelayTunnel'> & ClientWithOptionalAuthToken) | null,
+  relayPath: string,
+  options?: { readonly token?: string | undefined; readonly signal?: AbortSignal | undefined },
+): Promise<RelayedPreviewDocument> {
+  const tunnel = typeof client?.getRelayTunnel === 'function' ? client.getRelayTunnel() : null;
+  if (!tunnel || !tunnel.isConnected) {
+    return {
+      ok: false,
+      status: 503,
+      contentType: 'text/plain',
+      error: 'E2EE relay tunnel is not connected; cannot load relayed preview.',
+    };
+  }
+  const token = resolveClientAuthToken(client, options?.token);
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  try {
+    const res = await tunnel.fetch(relayPath, {
+      method: 'GET',
+      headers,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+    const contentType = res.headers.get('content-type') ?? 'text/plain';
+    const bodyText = await res.text();
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        contentType,
+        error: bodyText.trim().slice(0, 300) || `Relayed preview failed (HTTP ${res.status})`,
+      };
+    }
+    const isHtml = /text\/html|application\/xhtml\+xml/i.test(contentType);
+    return {
+      ok: true,
+      status: res.status,
+      contentType,
+      ...(isHtml ? { html: bodyText } : { text: bodyText }),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      contentType: 'text/plain',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Mint a single-use WebSocket ticket from `POST /api/ws-ticket` for browser WebSocket auth.
+ */
+export async function mintPreviewTunnelTicket(
+  daemonBaseUrl: string,
+  token?: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<string | undefined> {
+  const parsed = parseSafeDaemonUrl(daemonBaseUrl);
+  if (!parsed) return undefined;
+  const httpProto = parsed.protocol === 'https:' || parsed.protocol === 'wss:' ? 'https:' : 'http:';
+  const basePath = parsed.pathname.replace(/\/+$/, '').replace(/\/ws$/, '');
+  const endpoint = `${httpProto}//${parsed.host}${basePath}/api/ws-ticket`;
+  const headers: Record<string, string> = {};
+  if (token?.trim()) {
+    headers['authorization'] = `Bearer ${token.trim()}`;
+  }
+  try {
+    const resp = await fetchImpl(endpoint, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+    });
+    if (!resp.ok) return undefined;
+    const data = (await resp.json().catch(() => null)) as { ok?: boolean; ticket?: string } | null;
+    return data?.ok && typeof data.ticket === 'string' && data.ticket.trim() ? data.ticket.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function measurePayloadBytes(data: string | Uint8Array | ArrayBuffer): number {
+  if (typeof data === 'string') return new TextEncoder().encode(data).byteLength;
+  return data.byteLength;
+}
+
+/**
+ * Open a live bidirectional WebSocket preview tunnel to `/api/preview/tunnel?port=<p>`.
+ */
+export function openPreviewTunnelClient(
+  url: string,
+  handlers: PreviewTunnelHandlers,
+  options?: PreviewTunnelOpenOptions,
+): PreviewTunnelClientHandle {
+  const WsCtor = options?.webSocketImpl ?? WebSocket;
+  const protocols = options?.protocols
+    ? [...options.protocols]
+    : buildPreviewTunnelProtocols(options?.ticket);
+
+  let state: PreviewTunnelState = 'connecting';
+  let bytesReceived = 0;
+  let bytesSent = 0;
+  let closedNotified = false;
+
+  const ws = protocols.length > 0 ? new WsCtor(url, protocols) : new WsCtor(url);
+  try {
+    ws.binaryType = 'arraybuffer';
+  } catch {
+    // Some minimal WebSocket stubs do not implement binaryType setter
+  }
+
+  const onOpen = (): void => {
+    if (state === 'closed') return;
+    state = 'open';
+    handlers.onOpen?.();
+  };
+
+  const onMessage = (ev: MessageEvent): void => {
+    if (state === 'closed') return;
+    const raw = ev.data as unknown;
+    if (typeof raw === 'string') {
+      bytesReceived += measurePayloadBytes(raw);
+      handlers.onData?.(raw);
+      return;
+    }
+    if (raw instanceof ArrayBuffer) {
+      const view = new Uint8Array(raw);
+      bytesReceived += view.byteLength;
+      handlers.onData?.(view);
+      return;
+    }
+    if (raw instanceof Uint8Array) {
+      bytesReceived += raw.byteLength;
+      handlers.onData?.(raw);
+    }
+  };
+
+  const onError = (): void => {
+    handlers.onError?.(new Error('Preview tunnel WebSocket error'));
+  };
+
+  const onClose = (ev: CloseEvent): void => {
+    state = 'closed';
+    if (closedNotified) return;
+    closedNotified = true;
+    ws.removeEventListener('open', onOpen);
+    ws.removeEventListener('message', onMessage);
+    ws.removeEventListener('error', onError);
+    ws.removeEventListener('close', onClose);
+    handlers.onClose?.(typeof ev.code === 'number' ? ev.code : 1000, typeof ev.reason === 'string' ? ev.reason : '');
+  };
+
+  ws.addEventListener('open', onOpen);
+  ws.addEventListener('message', onMessage);
+  ws.addEventListener('error', onError);
+  ws.addEventListener('close', onClose);
+
+  return {
+    url,
+    protocols,
+    getState: () => state,
+    getBytesReceived: () => bytesReceived,
+    getBytesSent: () => bytesSent,
+    send(data) {
+      if (state !== 'open') return false;
+      try {
+        ws.send(data);
+        bytesSent += measurePayloadBytes(data);
+        return true;
+      } catch (err) {
+        handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
+        return false;
+      }
+    },
+    probeHttp(path = '/') {
+      const safePath = path.startsWith('/') ? path : `/${path}`;
+      const request = `GET ${safePath} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`;
+      return this.send(request);
+    },
+    close(code = 1000, reason = 'Closed by client') {
+      if (state === 'closed' || state === 'closing') return;
+      state = 'closing';
+      try {
+        ws.close(code, reason);
+      } catch {
+        state = 'closed';
+      }
+    },
+  };
+}

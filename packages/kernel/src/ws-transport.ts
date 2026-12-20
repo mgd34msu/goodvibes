@@ -6,20 +6,24 @@ import { WEBSOCKET_CHUNK_CHARS, WEBSOCKET_MAX_MESSAGE_CHARS } from '@goodvibes/c
 
 const OUTBOX_DIR_PREFIX = 'gv-ws-outbox-';
 
-function isPidAlive(pid: number): boolean {
+function isPidAliveForCurrentUser(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
   } catch (err) {
     const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
-    // EPERM means the process exists and is owned by another user
-    return code === 'EPERM';
+    // On POSIX, after verifying the directory belongs to our UID, EPERM means the PID was
+    // reused by a different user's process — our process is dead and the dir is stale.
+    // On Windows (where getuid is unavailable), conservatively treat EPERM as alive.
+    if (code === 'EPERM' && typeof process.getuid !== 'function') return true;
+    return false;
   }
 }
 
 /**
- * Remove stale `gv-ws-outbox-<pid>-*` spill directories left behind by dead/SIGKILL'd daemon processes.
+ * Remove stale `gv-ws-outbox-<pid>-*` spill directories left behind by dead/SIGKILL'd daemon processes
+ * belonging to the current UID.
  */
 export function sweepStaleWebSocketOutboxes(baseTmpDir: string = tmpdir()): number {
   let removed = 0;
@@ -29,6 +33,7 @@ export function sweepStaleWebSocketOutboxes(baseTmpDir: string = tmpdir()): numb
   } catch {
     return 0;
   }
+  const currentUid = typeof process.getuid === 'function' ? process.getuid() : undefined;
   for (const name of entries) {
     if (!name.startsWith(OUTBOX_DIR_PREFIX)) continue;
     const full = join(baseTmpDir, name);
@@ -39,13 +44,14 @@ export function sweepStaleWebSocketOutboxes(baseTmpDir: string = tmpdir()): numb
       continue;
     }
     if (!st.isDirectory()) continue;
+    if (currentUid !== undefined && st.uid !== currentUid) continue;
     const rest = name.slice(OUTBOX_DIR_PREFIX.length);
     const dash = rest.indexOf('-');
     const pidStr = dash >= 0 ? rest.slice(0, dash) : rest;
     if (!/^\d+$/.test(pidStr)) continue;
     const pid = Number(pidStr);
     if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) continue;
-    if (isPidAlive(pid)) continue;
+    if (isPidAliveForCurrentUser(pid)) continue;
     try {
       rmSync(full, { recursive: true, force: true });
       removed += 1;
@@ -183,6 +189,7 @@ export class WebSocketOutbox {
     private readonly maxPendingBytes = DEFAULT_MAX_PENDING_BYTES,
     private readonly onDropped?: (count: number) => void,
     private readonly highWaterBytes = SOCKET_HIGH_WATER_BYTES,
+    private readonly maxStallMs = 60_000,
   ) {}
 
   getPendingBytes(): number {
@@ -313,32 +320,42 @@ export class WebSocketOutbox {
           if (this.socket.readyState !== undefined && this.socket.readyState !== 1) {
             throw new Error('WebSocket is no longer open');
           }
-          while (this.getSocketBuffered() > this.highWaterBytes) {
-            if (this.socket.readyState !== undefined && this.socket.readyState !== 1) {
-              throw new Error('WebSocket closed while draining');
+          if (this.getSocketBuffered() > this.highWaterBytes) {
+            const stallStartedAt = Date.now();
+            let pollDelayMs = 10;
+            while (this.getSocketBuffered() > this.highWaterBytes) {
+              if (this.socket.readyState !== undefined && this.socket.readyState !== 1) {
+                throw new Error('WebSocket closed while draining');
+              }
+              const elapsed = Date.now() - stallStartedAt;
+              if (elapsed >= this.maxStallMs) {
+                throw new Error(`WebSocket consumer stalled for ${elapsed}ms while draining`);
+              }
+              const waitMs = Math.min(pollDelayMs, Math.max(1, this.maxStallMs - elapsed));
+              pollDelayMs = Math.min(250, pollDelayMs * 2);
+              await new Promise<void>((resolveWait, rejectWait) => {
+                let settled = false;
+                const done = (): void => {
+                  if (settled) return;
+                  settled = true;
+                  clearTimeout(t);
+                  this.drainWakeup = null;
+                  this.lifetime.signal.removeEventListener('abort', onAbort);
+                  resolveWait();
+                };
+                const onAbort = (): void => {
+                  if (settled) return;
+                  settled = true;
+                  clearTimeout(t);
+                  this.drainWakeup = null;
+                  rejectWait(this.lifetime.signal.reason ?? new Error('aborted'));
+                };
+                this.drainWakeup = done;
+                const t = setTimeout(done, waitMs);
+                (t as unknown as { unref?: () => void }).unref?.();
+                this.lifetime.signal.addEventListener('abort', onAbort, { once: true });
+              });
             }
-            await new Promise<void>((resolveWait, rejectWait) => {
-              let settled = false;
-              const done = (): void => {
-                if (settled) return;
-                settled = true;
-                clearTimeout(t);
-                this.drainWakeup = null;
-                this.lifetime.signal.removeEventListener('abort', onAbort);
-                resolveWait();
-              };
-              const onAbort = (): void => {
-                if (settled) return;
-                settled = true;
-                clearTimeout(t);
-                this.drainWakeup = null;
-                rejectWait(this.lifetime.signal.reason ?? new Error('aborted'));
-              };
-              this.drainWakeup = done;
-              const t = setTimeout(done, 10);
-              (t as unknown as { unref?: () => void }).unref?.();
-              this.lifetime.signal.addEventListener('abort', onAbort, { once: true });
-            });
           }
           if (this.socket.send(frame) === 0) {
             throw new Error('WebSocket dropped an outgoing frame');

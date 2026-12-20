@@ -1,0 +1,1544 @@
+import { readFileSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { EventEnvelope, SessionRecord, TurnUsage } from '@goodvibes/contracts';
+import { redactLocalText } from '@goodvibes/redaction';
+import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
+import { readLiveDiscovery } from './cli-daemon-bootstrap.ts';
+import {
+  exitCodeForStopReason,
+  HEADLESS_SCHEMA_VERSION,
+  NativeConversationIntakeJournal,
+  NativeIntakeJournalError,
+  validateIntakeBinding,
+  type HeadlessStopReason,
+  type IntakeBinding,
+  type NativeIntakeJournalRecord,
+} from './intake-journal.ts';
+import {
+  formatPluginNotifyLine,
+  parsePluginNotifyEvent,
+  parsePluginPromptEvent,
+} from './plugin-ui-events.ts';
+import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
+import { sanitizeDisplayText, StreamingAnsiStripper, stripAllAnsi } from './tui/ansi-sanitize.ts';
+
+function validateHeadlessSchemaOutput(
+  finalContent: string,
+  parsedSchemaObj: Record<string, unknown>,
+): string | null {
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(finalContent.trim());
+  } catch {
+    return 'Model output is not valid JSON matching --schema';
+  }
+  const expectedType = typeof parsedSchemaObj['type'] === 'string' ? parsedSchemaObj['type'] : undefined;
+  const matchesSchemaType = (val: unknown, t: string): boolean => {
+    if (t === 'object') return Boolean(val && typeof val === 'object' && !Array.isArray(val));
+    if (t === 'array') return Array.isArray(val);
+    if (t === 'string') return typeof val === 'string';
+    if (t === 'boolean') return typeof val === 'boolean';
+    if (t === 'null') return val === null;
+    if (t === 'number') return typeof val === 'number' && Number.isFinite(val);
+    if (t === 'integer') return typeof val === 'number' && Number.isInteger(val);
+    return true;
+  };
+  if (expectedType && !matchesSchemaType(parsedJson, expectedType)) {
+    return `Model output does not match --schema type "${expectedType}"`;
+  }
+  if (Array.isArray(parsedSchemaObj['required']) && parsedSchemaObj['required'].length > 0) {
+    if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+      return 'Model output must be a JSON object to satisfy --schema required fields';
+    }
+    const rec = parsedJson as Record<string, unknown>;
+    const missing = parsedSchemaObj['required'].filter((k): k is string => typeof k === 'string' && !Object.hasOwn(rec, k));
+    if (missing.length > 0) {
+      return `Missing required --schema fields: ${missing.join(', ')}`;
+    }
+  }
+  return null;
+}
+
+export interface HeadlessIntakePrepReady {
+  readonly kind: 'ready';
+  readonly intakeJournal: NativeConversationIntakeJournal;
+  readonly tryBuildLocalIntakeBinding: (
+    explicitEndpoint?: string,
+  ) => Promise<{ readonly ok: true; readonly binding: IntakeBinding } | { readonly ok: false; readonly error: string }>;
+  readonly parsed: ParsedCliArgs;
+  readonly resolvedRunPrompt: string;
+  readonly parsedSchemaObj?: Record<string, unknown> | undefined;
+  readonly resumedIntakeRecord?: NativeIntakeJournalRecord | undefined;
+  readonly resolvedIntakeBinding?: IntakeBinding | undefined;
+  readonly explicitResumeSessionId?: string | undefined;
+}
+
+export type HeadlessIntakePrepResult =
+  | { readonly kind: 'exit'; readonly exitCode: number }
+  | HeadlessIntakePrepReady;
+
+/**
+ * Handle `--intake-status`, `--intake-cancel`, and pre-daemon headless prompt / schema validation
+ * BEFORE starting any daemon or creating a session.
+ */
+export async function prepareHeadlessIntakeAndPrompt(input: {
+  readonly parsed: ParsedCliArgs;
+  readonly cwd: string;
+  readonly dataDir: string;
+  readonly stdinText?: string | undefined;
+  readonly out: (s: string) => void;
+  readonly errOut: (s: string) => void;
+}): Promise<HeadlessIntakePrepResult> {
+  const { cwd, dataDir, stdinText, out, errOut } = input;
+  let parsed = input.parsed;
+  const intakeJournal = new NativeConversationIntakeJournal(join(dataDir, 'headless-intake-journal.json'));
+
+  const resolveIntakeEndpoint = async (explicitEndpoint?: string): Promise<string> => {
+    if (explicitEndpoint) return explicitEndpoint;
+    if (!parsed.standalone && parsed.port === undefined && parsed.hostname === undefined) {
+      const disc = await readLiveDiscovery(dataDir);
+      if (disc) {
+        return disc.url ?? disc.wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '');
+      }
+    }
+    return `http://${formatHostForUrl(parsed.hostname ?? '127.0.0.1')}:${parsed.port ?? 4878}`;
+  };
+  const buildLocalIntakeBinding = (endpointOverride: string): IntakeBinding =>
+    validateIntakeBinding({
+      endpoint: endpointOverride,
+      projectId: basename(cwd) || 'workspace',
+      workspace: cwd,
+      principalId: process.env['USER']?.trim() || process.env['USERNAME']?.trim() || 'owner',
+    });
+  const tryBuildLocalIntakeBinding = async (
+    explicitEndpoint?: string,
+  ): Promise<{ readonly ok: true; readonly binding: IntakeBinding } | { readonly ok: false; readonly error: string }> => {
+    try {
+      const endpoint = await resolveIntakeEndpoint(explicitEndpoint);
+      return { ok: true, binding: buildLocalIntakeBinding(endpoint) };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+  const emitIntakeUnknownError = (msg: string): number => {
+    if (parsed.output === 'json' || parsed.output === 'stream-json') {
+      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', error: msg })}\n`);
+    } else {
+      errOut(`Error: ${sanitizeDisplayText(msg)}\n`);
+    }
+    return exitCodeForStopReason('native-unknown');
+  };
+
+  if (parsed.intakeStatus) {
+    const bindingRes = await tryBuildLocalIntakeBinding();
+    if (!bindingRes.ok) {
+      return { kind: 'exit', exitCode: emitUsageError(`Invalid headless intake binding: ${bindingRes.error}`, parsed.output, out, errOut) };
+    }
+    const report = intakeJournal.inspectStatus(bindingRes.binding);
+    const failed = report.status === 'invalid' || report.status === 'unavailable';
+    if (parsed.output === 'json' || parsed.output === 'stream-json') {
+      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: !failed, stopReason: 'completed', intake: report })}\n`);
+    } else {
+      out(`Intake status: ${report.status} (next=${report.nextStep})${report.record ? ` [request=${sanitizeDisplayText(report.record.command.requestId)}, state=${report.record.state}]` : ''}\n${sanitizeDisplayText(report.message)}\n`);
+    }
+    return { kind: 'exit', exitCode: failed ? 1 : 0 };
+  }
+
+  if (parsed.intakeCancel) {
+    const bindingRes = await tryBuildLocalIntakeBinding();
+    if (!bindingRes.ok) {
+      return { kind: 'exit', exitCode: emitUsageError(`Invalid headless intake binding: ${bindingRes.error}`, parsed.output, out, errOut) };
+    }
+    const binding = bindingRes.binding;
+    let existing: NativeIntakeJournalRecord | undefined;
+    try {
+      existing = intakeJournal.get(binding);
+    } catch (err) {
+      if (err instanceof NativeIntakeJournalError && (err.code === 'oversize' || err.code === 'mismatch')) {
+        let didReset = false;
+        try {
+          didReset = intakeJournal.resetCorruptJournal();
+        } catch (resetErr) {
+          return {
+            kind: 'exit',
+            exitCode: emitIntakeUnknownError(
+              `Failed to reset corrupt headless intake journal: ${resetErr instanceof Error ? resetErr.message : String(resetErr)}`,
+            ),
+          };
+        }
+        if (!didReset) {
+          return {
+            kind: 'exit',
+            exitCode: emitIntakeUnknownError(
+              'Headless intake journal changed concurrently while resetting; re-run --intake-status or --intake-cancel.',
+            ),
+          };
+        }
+        if (parsed.output === 'json' || parsed.output === 'stream-json') {
+          out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-cancelled', cancelled: true, resetJournal: true })}\n`);
+        } else {
+          out('Cleared unreadable/oversize headless intake journal.\n');
+        }
+        return { kind: 'exit', exitCode: exitCodeForStopReason('native-cancelled') };
+      }
+      return {
+        kind: 'exit',
+        exitCode: emitIntakeUnknownError(
+          `Failed to read headless intake journal: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      };
+    }
+    if (!existing) {
+      return { kind: 'exit', exitCode: emitUsageError('No pending headless intake record to cancel.', parsed.output, out, errOut) };
+    }
+    try {
+      intakeJournal.remove(binding, existing.command.requestId, existing.command.inputId);
+    } catch (err) {
+      return {
+        kind: 'exit',
+        exitCode: emitIntakeUnknownError(
+          `Failed to cancel headless intake "${sanitizeDisplayText(existing.command.requestId)}": ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      };
+    }
+    if (parsed.output === 'json' || parsed.output === 'stream-json') {
+      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-cancelled', cancelled: true, requestId: existing.command.requestId })}\n`);
+    } else {
+      out(`Cancelled pending headless intake "${sanitizeDisplayText(existing.command.requestId)}".\n`);
+    }
+    return { kind: 'exit', exitCode: exitCodeForStopReason('native-cancelled') };
+  }
+
+  let resolvedRunPrompt = '';
+  let parsedSchemaObj: Record<string, unknown> | undefined;
+  let resumedIntakeRecord: NativeIntakeJournalRecord | undefined;
+  let resolvedIntakeBinding: IntakeBinding | undefined;
+  const explicitResumeSessionId = parsed.resumeSessionId;
+
+  if (parsed.command === 'run') {
+    if (parsed.intakeRetry || parsed.intakeResume) {
+      const bindingRes = await tryBuildLocalIntakeBinding();
+      if (!bindingRes.ok) {
+        return { kind: 'exit', exitCode: emitUsageError(`Invalid headless intake binding: ${bindingRes.error}`, parsed.output, out, errOut) };
+      }
+      resolvedIntakeBinding = bindingRes.binding;
+      let existing: NativeIntakeJournalRecord | undefined;
+      try {
+        existing = intakeJournal.get(resolvedIntakeBinding);
+      } catch (err) {
+        return {
+          kind: 'exit',
+          exitCode: emitUsageError(
+            `Cannot load headless intake journal: ${err instanceof Error ? err.message : String(err)}`,
+            parsed.output,
+            out,
+            errOut,
+          ),
+        };
+      }
+      if (!existing) {
+        return {
+          kind: 'exit',
+          exitCode: emitUsageError(
+            `No pending headless intake record found for ${parsed.intakeRetry ? '--intake-retry' : '--intake-resume'}.`,
+            parsed.output,
+            out,
+            errOut,
+          ),
+        };
+      }
+      if (parsed.intakeRetry && existing.state !== 'captured') {
+        return {
+          kind: 'exit',
+          exitCode: emitUsageError(
+            `Intake "${sanitizeDisplayText(existing.command.requestId)}" was already dispatched (state="${existing.state}"). Use --intake-resume to inspect/reconcile or --intake-cancel to clear.`,
+            parsed.output,
+            out,
+            errOut,
+          ),
+        };
+      }
+      resumedIntakeRecord = existing;
+      resolvedRunPrompt = existing.command.text;
+      if (!parsed.resumeSessionId && existing.sessionId) {
+        parsed = { ...parsed, resumeSessionId: existing.sessionId };
+      }
+    } else {
+      try {
+        if (parsed.promptFile) {
+          resolvedRunPrompt = parsed.promptFile === '-'
+            ? (stdinText ?? await new Response(Bun.stdin.stream()).text())
+            : readFileSync(resolve(cwd, parsed.promptFile), 'utf8');
+        } else {
+          resolvedRunPrompt = parsed.prompt ?? '';
+        }
+      } catch (err) {
+        return {
+          kind: 'exit',
+          exitCode: emitUsageError(
+            `Error reading --prompt-file: ${err instanceof Error ? err.message : String(err)}`,
+            parsed.output,
+            out,
+            errOut,
+          ),
+        };
+      }
+    }
+    if (!resolvedRunPrompt.trim()) {
+      return {
+        kind: 'exit',
+        exitCode: emitUsageError('`goodvibes run` requires a prompt or `--prompt-file <path|->`.', parsed.output, out, errOut),
+      };
+    }
+    if (parsed.schema) {
+      let schemaText = parsed.schema.trim();
+      if (!schemaText.startsWith('{')) {
+        try {
+          schemaText = readFileSync(resolve(cwd, schemaText), 'utf8').trim();
+        } catch (err) {
+          return {
+            kind: 'exit',
+            exitCode: emitUsageError(
+              `Error reading --schema file: ${err instanceof Error ? err.message : String(err)}`,
+              parsed.output,
+              out,
+              errOut,
+            ),
+          };
+        }
+      }
+      try {
+        const sObj = JSON.parse(schemaText) as unknown;
+        if (!sObj || typeof sObj !== 'object' || Array.isArray(sObj)) {
+          return { kind: 'exit', exitCode: emitUsageError('--schema must be a JSON Schema object', parsed.output, out, errOut) };
+        }
+        parsedSchemaObj = sObj as Record<string, unknown>;
+      } catch {
+        return { kind: 'exit', exitCode: emitUsageError('Invalid JSON passed to --schema', parsed.output, out, errOut) };
+      }
+      resolvedRunPrompt = `${resolvedRunPrompt}\n\nRespond ONLY with valid JSON conforming to this schema:\n${schemaText}`;
+    }
+  }
+
+  return {
+    kind: 'ready',
+    intakeJournal,
+    tryBuildLocalIntakeBinding,
+    parsed,
+    resolvedRunPrompt,
+    ...(parsedSchemaObj ? { parsedSchemaObj } : {}),
+    ...(resumedIntakeRecord ? { resumedIntakeRecord } : {}),
+    ...(resolvedIntakeBinding ? { resolvedIntakeBinding } : {}),
+    ...(explicitResumeSessionId ? { explicitResumeSessionId } : {}),
+  };
+}
+
+/**
+ * Reconcile `--intake-resume` BEFORE `session.fork`, `session.setOverrides`, or `permissions.rules.add`
+ * so an in-flight driver turn is NEVER stopped or mutated before checking its live status, and an already-dispatched
+ * intake (`state: 'turn' | 'processing'`) NEVER silently falls through to re-dispatch duplicate side effects.
+ * Returns an exit code when reconciliation finishes the invocation, or `null` to continue normal dispatch.
+ */
+export async function reconcileHeadlessIntakeResume(input: {
+  readonly client: GoodVibesClient;
+  readonly parsed: ParsedCliArgs;
+  readonly intakeJournal: NativeConversationIntakeJournal;
+  readonly effectiveIntakeBinding: IntakeBinding;
+  readonly resumedIntakeRecord: NativeIntakeJournalRecord;
+  readonly parsedSchemaObj?: Record<string, unknown> | undefined;
+  readonly isTty?: boolean | undefined;
+  readonly out: (s: string) => void;
+  readonly errOut: (s: string) => void;
+}): Promise<number | null> {
+  const { client, parsed, intakeJournal, effectiveIntakeBinding, resumedIntakeRecord, parsedSchemaObj, isTty, out, errOut } = input;
+  if (resumedIntakeRecord.state === 'blocked' || resumedIntakeRecord.state === 'refused') {
+    const stopReason = resumedIntakeRecord.state === 'blocked' ? 'native-blocked' : 'native-refused';
+    const safeRequestId = sanitizeDisplayText(resumedIntakeRecord.command.requestId);
+    const safeReason = resumedIntakeRecord.reason ? sanitizeDisplayText(resumedIntakeRecord.reason) : '';
+    const msg = `Intake "${safeRequestId}" is ${resumedIntakeRecord.state}${safeReason ? ` (${safeReason})` : ''}. Run --intake-cancel to clear.`;
+    if (parsed.output === 'json' || parsed.output === 'stream-json') {
+      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason, ...(resumedIntakeRecord.sessionId ? { sessionId: resumedIntakeRecord.sessionId } : {}), error: msg })}\n`);
+    } else {
+      errOut(`Error: ${msg}\n`);
+    }
+    return exitCodeForStopReason(stopReason);
+  }
+  if (resumedIntakeRecord.state === 'cancelled' || resumedIntakeRecord.state === 'associated') {
+    const stopReason = resumedIntakeRecord.state === 'cancelled' ? 'native-cancelled' : 'native-associated';
+    try {
+      intakeJournal.remove(
+        effectiveIntakeBinding,
+        resumedIntakeRecord.command.requestId,
+        resumedIntakeRecord.command.inputId,
+      );
+    } catch { /* ignore */ }
+    if (parsed.output === 'json' || parsed.output === 'stream-json') {
+      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason, ...(resumedIntakeRecord.sessionId ? { sessionId: resumedIntakeRecord.sessionId } : {}), requestId: resumedIntakeRecord.command.requestId })}\n`);
+    } else {
+      out(`Intake "${sanitizeDisplayText(resumedIntakeRecord.command.requestId)}" already ${resumedIntakeRecord.state}.\n`);
+    }
+    return exitCodeForStopReason(stopReason);
+  }
+  const alreadyDispatched = resumedIntakeRecord.state === 'turn' || resumedIntakeRecord.state === 'processing';
+  if (alreadyDispatched && resumedIntakeRecord.sessionId) {
+    const detail = await client.call<{
+      session?: SessionRecord;
+      messages?: Array<{ role: string; content: string; turnId?: string; deliveryState?: string }>;
+    }>('session.detail', { sessionId: resumedIntakeRecord.sessionId }).catch(() => null);
+    if (
+      detail?.session
+      && (detail.session.status === 'running' || detail.session.status === 'waiting_approval' || Boolean(detail.session.activeTurnId))
+    ) {
+      const msg = `Original turn is still active on session "${sanitizeDisplayText(resumedIntakeRecord.sessionId)}". Wait for completion or run --intake-cancel.`;
+      if (parsed.output === 'json' || parsed.output === 'stream-json') {
+        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', sessionId: resumedIntakeRecord.sessionId, error: msg })}\n`);
+      } else {
+        errOut(`Error: ${msg}\n`);
+      }
+      return exitCodeForStopReason('native-unknown');
+    }
+    const msgs = detail?.messages ?? [];
+    const isDeliveredAssistant = (m: { role: string; content: string; deliveryState?: string }): boolean =>
+      m.role === 'assistant'
+      && m.content.trim().length > 0
+      && (m.deliveryState === undefined || m.deliveryState === 'sent');
+    let recordedAssistant: { role: string; content: string; turnId?: string; deliveryState?: string } | undefined;
+    if (detail?.session) {
+      if (resumedIntakeRecord.turnId !== undefined) {
+        recordedAssistant = msgs.find(
+          (m) => m.turnId === resumedIntakeRecord!.turnId && isDeliveredAssistant(m),
+        );
+      } else {
+        const matchedUserIdx = [...msgs].reverse().findIndex(
+          (m) => m.role === 'user' && m.content.trim() === resumedIntakeRecord!.command.text.trim(),
+        );
+        if (matchedUserIdx >= 0) {
+          const absUserIdx = msgs.length - 1 - matchedUserIdx;
+          for (let i = absUserIdx + 1; i < msgs.length; i += 1) {
+            const candidate = msgs[i]!;
+            if (candidate.role === 'user') break;
+            if (isDeliveredAssistant(candidate)) {
+              recordedAssistant = candidate;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (recordedAssistant) {
+      try {
+        intakeJournal.remove(
+          effectiveIntakeBinding,
+          resumedIntakeRecord.command.requestId,
+          resumedIntakeRecord.command.inputId,
+        );
+      } catch { /* ignore */ }
+      if (parsedSchemaObj) {
+        const schemaErr = validateHeadlessSchemaOutput(recordedAssistant.content, parsedSchemaObj);
+        if (schemaErr) {
+          if (parsed.output === 'json') {
+            out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'schema_error', sessionId: resumedIntakeRecord.sessionId, content: recordedAssistant.content, error: schemaErr })}\n`);
+          } else if (parsed.output === 'stream-json') {
+            out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ok: false, stopReason: 'schema_error', sessionId: resumedIntakeRecord.sessionId, content: redactLocalText(recordedAssistant.content), error: schemaErr })}\n`);
+          } else {
+            errOut(`Error: ${stripAllAnsi(schemaErr)}.\n`);
+          }
+          return exitCodeForStopReason('schema_error');
+        }
+      }
+      if (parsed.output === 'json') {
+        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-recorded', sessionId: resumedIntakeRecord.sessionId, content: recordedAssistant.content })}\n`);
+      } else if (parsed.output === 'stream-json') {
+        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ok: true, stopReason: 'native-recorded', sessionId: resumedIntakeRecord.sessionId, content: redactLocalText(recordedAssistant.content) })}\n`);
+      } else {
+        const stdoutIsTty = isTty ?? Boolean(process.stdout.isTTY);
+        out(`${stdoutIsTty ? stripAllAnsi(recordedAssistant.content) : recordedAssistant.content}\n`);
+      }
+      return exitCodeForStopReason('native-recorded');
+    }
+  }
+  // Fail-closed idempotency invariant: if the intake was already dispatched to the daemon (`turn` or `processing`),
+  // NEVER silently re-dispatch a second `turn.send`!
+  if (alreadyDispatched) {
+    const msg = `Intake "${sanitizeDisplayText(resumedIntakeRecord.command.requestId)}" was already dispatched (state=${resumedIntakeRecord.state}) with no recorded assistant reply. Refusing to re-dispatch duplicate side effects; inspect session or run --intake-cancel.`;
+    if (parsed.output === 'json' || parsed.output === 'stream-json') {
+      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', ...(resumedIntakeRecord.sessionId ? { sessionId: resumedIntakeRecord.sessionId } : {}), error: msg })}\n`);
+    } else {
+      errOut(`Error: ${msg}\n`);
+    }
+    return exitCodeForStopReason('native-unknown');
+  }
+  return null;
+}
+
+const MAX_STREAM_JSON_FREE_TEXT_CHARS = 1000;
+const STREAM_JSON_FREE_TEXT_KEYS = new Set(['error', 'reason', 'question', 'summary', 'detail', 'label']);
+const STREAM_JSON_STRIPPED_TOOL_KEYS = new Set(['args', 'rawArgs', 'arguments', 'input', 'params']);
+
+function boundStreamJsonFreeText(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  const masked = redactLocalText(value);
+  return masked.length > MAX_STREAM_JSON_FREE_TEXT_CHARS
+    ? `${masked.slice(0, MAX_STREAM_JSON_FREE_TEXT_CHARS)}...`
+    : masked;
+}
+
+function sanitizeStreamJsonValue(value: unknown, insideFreeText = false): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeStreamJsonValue(item, insideFreeText));
+  }
+  if (value && typeof value === 'object') {
+    return sanitizeStreamJsonObject(value as Record<string, unknown>, false, false);
+  }
+  if (typeof value === 'string') {
+    return insideFreeText ? boundStreamJsonFreeText(value) : redactLocalText(value);
+  }
+  return value;
+}
+
+function sanitizeStreamJsonObject(raw: Record<string, unknown>, isDeltaEvent: boolean, omitAccumulated: boolean): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (STREAM_JSON_STRIPPED_TOOL_KEYS.has(k)) continue;
+    if (isDeltaEvent && omitAccumulated && (k === 'accumulated' || k === 'content')) continue;
+    if (k === 'delta' && typeof v === 'string') {
+      out[k] = redactLocalText(v);
+    } else if (STREAM_JSON_FREE_TEXT_KEYS.has(k)) {
+      out[k] = typeof v === 'string' ? boundStreamJsonFreeText(v) : sanitizeStreamJsonValue(v, true);
+    } else if (Array.isArray(v)) {
+      out[k] = sanitizeStreamJsonValue(v, false);
+    } else if (v && typeof v === 'object') {
+      out[k] = sanitizeStreamJsonObject(v as Record<string, unknown>, false, false);
+    } else if (typeof v === 'string') {
+      out[k] = redactLocalText(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+export function sanitizeStreamJsonEnvelope(env: EventEnvelope, omitAccumulated: boolean): Record<string, unknown> {
+  const isDelta = env.event.type === 'turn.delta' || env.event.type === 'turn.thinking_delta';
+  return {
+    schemaVersion: HEADLESS_SCHEMA_VERSION,
+    ...env,
+    event: sanitizeStreamJsonObject(env.event as unknown as Record<string, unknown>, isDelta, omitAccumulated),
+  };
+}
+
+export function classifyTurnFailureStopReason(errorMessage: string): HeadlessStopReason {
+  const lower = errorMessage.toLowerCase();
+  if (
+    lower.includes('context_overflow')
+    || lower.includes('context length')
+    || lower.includes('context window')
+    || lower.includes('maximum context')
+    || lower.includes('too many tokens')
+    || lower.includes('prompt is too long')
+  ) {
+    return 'context_overflow';
+  }
+  if (
+    lower.includes('preflight')
+    || lower.includes('api key')
+    || lower.includes('not authenticated')
+    || lower.includes('no provider')
+    || lower.includes('missing credentials')
+    || lower.includes('unauthorized')
+  ) {
+    return 'preflight_failed';
+  }
+  return 'error';
+}
+
+export async function cancelWithGrace(client: GoodVibesClient, sessionId: string): Promise<boolean> {
+  let t: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      client.call<{ ok?: boolean; cancelled?: boolean } | null>('turn.cancel', { sessionId }).then(
+        (res) => res?.cancelled === true,
+        () => false,
+      ),
+      new Promise<boolean>((r) => {
+        t = setTimeout(() => r(false), 1_500);
+        (t as unknown as { unref?: () => void }).unref?.();
+      }),
+    ]);
+  } finally {
+    if (t !== undefined) clearTimeout(t);
+  }
+}
+
+type QueueDeleteOutcome = 'deleted' | 'not_found' | 'unknown';
+
+async function queueDeleteWithGrace(client: GoodVibesClient, sessionId: string, itemId: string): Promise<QueueDeleteOutcome> {
+  let t: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      client.call<{ ok?: boolean; deleted?: boolean } | null>('queue.delete', { sessionId, itemId }).then(
+        (res): QueueDeleteOutcome => {
+          if (res?.deleted === true) return 'deleted';
+          if (res?.ok === true && res?.deleted === false) return 'not_found';
+          return 'unknown';
+        },
+        (): QueueDeleteOutcome => 'unknown',
+      ),
+      new Promise<QueueDeleteOutcome>((r) => {
+        t = setTimeout(() => r('unknown'), 1_500);
+        (t as unknown as { unref?: () => void }).unref?.();
+      }),
+    ]);
+  } finally {
+    if (t !== undefined) clearTimeout(t);
+  }
+}
+
+interface CancelDetailSnapshot {
+  readonly session?: { readonly activeTurnId?: string | null | undefined } | null | undefined;
+  readonly messages?: readonly { readonly id?: string | undefined; readonly role?: string | undefined; readonly turnId?: string | undefined }[] | undefined;
+  readonly queued?: readonly { readonly id?: string | undefined }[] | undefined;
+}
+
+async function sessionDetailWithGrace(client: GoodVibesClient, sessionId: string): Promise<CancelDetailSnapshot | null> {
+  let t: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      client.call<CancelDetailSnapshot | null>('session.detail', { sessionId }).then(
+        (res) => (res && typeof res === 'object' ? res : null),
+        () => null,
+      ),
+      new Promise<null>((r) => {
+        t = setTimeout(() => r(null), 1_500);
+        (t as unknown as { unref?: () => void }).unref?.();
+      }),
+    ]);
+  } finally {
+    if (t !== undefined) clearTimeout(t);
+  }
+}
+
+const READONLY_FS_ERRNO_CODES: ReadonlySet<string> = new Set(['EROFS', 'EACCES', 'EPERM']);
+
+function isReadOnlyFilesystemError(err: unknown): boolean {
+  if (!err || typeof err !== 'object' || err instanceof NativeIntakeJournalError) {
+    return false;
+  }
+  const code = (err as NodeJS.ErrnoException).code;
+  return typeof code === 'string' && READONLY_FS_ERRNO_CODES.has(code);
+}
+
+function isConfirmedPreStartRpcRefusal(
+  err: unknown,
+  client: GoodVibesClient,
+  bufferedEnvelopes: readonly EventEnvelope[],
+  sessionId: string,
+): boolean {
+  if (client.getState().connection !== 'connected') {
+    return false;
+  }
+  const sawTurnActivity = bufferedEnvelopes.some(
+    (env) =>
+      env.sessionId === sessionId
+      && (env.event.type === 'turn.started'
+        || env.event.type === 'turn.delta'
+        || env.event.type === 'turn.tool_call'
+        || env.event.type === 'turn.completed'
+        || env.event.type === 'turn.failed'
+        || env.event.type === 'turn.cancelled'
+        || env.event.type === 'queue.enqueued'),
+  );
+  if (sawTurnActivity) {
+    return false;
+  }
+  const name = err instanceof Error ? err.name : '';
+  if (name === 'AbortError' || name === 'TimeoutError' || name === 'TypeError') {
+    return false;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  if (
+    /^RPC\s+"[^"]+"\s+timed out\b/i.test(msg)
+    || /\b(WebSocket disconnected|GoodVibes client is not connected|Client disconnected|Client logged out|WebSocket failed to connect|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|socket hang up|network error|fetch failed)\b/i.test(msg)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export async function executeHeadlessRun(
+  client: GoodVibesClient,
+  sessionId: string,
+  parsed: ParsedCliArgs,
+  out: (s: string) => void,
+  errOut: (s: string) => void,
+  stdinOverrideText?: string | undefined,
+  parsedSchemaObj?: Record<string, unknown> | undefined,
+  intakeMeta?: {
+    readonly intakeJournal: NativeConversationIntakeJournal;
+    readonly binding: IntakeBinding;
+    readonly resumedRecord?: NativeIntakeJournalRecord | undefined;
+  } | undefined,
+  isTty?: boolean | undefined,
+): Promise<number> {
+  // Capture durable intake record BEFORE dispatching `turn.send` so crashes/disconnects are recoverable.
+  // Fail closed on EVERY `NativeIntakeJournalError` and any non-ROFS persistence error (`exitCodeForStopReason('native-unknown')`);
+  // allow best-effort fallback strictly for read-only filesystem errno codes (`EROFS`, `EACCES`, `EPERM`).
+  let intakeRecord: NativeIntakeJournalRecord | undefined;
+  if (intakeMeta) {
+    try {
+      const now = Date.now();
+      const requestId = intakeMeta.resumedRecord?.command.requestId ?? `req_${now}_${Math.random().toString(36).slice(2, 8)}`;
+      const inputId = intakeMeta.resumedRecord?.command.inputId ?? `inp_${now}_${Math.random().toString(36).slice(2, 8)}`;
+      const expectedRequestId = intakeMeta.resumedRecord ? intakeMeta.resumedRecord.command.requestId : null;
+      intakeRecord = intakeMeta.intakeJournal.save(
+        intakeMeta.binding,
+        {
+          command: {
+            requestId,
+            inputId,
+            text: parsed.prompt ?? '',
+          },
+          sessionId,
+          state: intakeMeta.resumedRecord?.state ?? 'captured',
+          stage: 'routing',
+          route: null,
+          reason: null,
+        },
+        expectedRequestId,
+      );
+    } catch (err) {
+      if (!isReadOnlyFilesystemError(err)) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (parsed.output === 'json' || parsed.output === 'stream-json') {
+          out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', sessionId, error: msg })}\n`);
+        } else {
+          errOut(`Error: ${stripAllAnsi(msg)}\n`);
+        }
+        return exitCodeForStopReason('native-unknown');
+      }
+      // Read-only filesystem fallback: proceed best-effort strictly for EROFS / EACCES / EPERM
+    }
+  }
+
+  return new Promise<number>((resolveRun) => {
+    let settled = false;
+    let cancelling = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let sendResolved = false;
+    let targetTurnId: string | undefined;
+    let queuedMessageId: string | undefined;
+    let modelTurnsObserved = 0;
+    const activeToolWave = new Set<string>();
+    const settledToolCalls = new Set<string>();
+    let sawResultSinceLastToolCall = false;
+    const usageByTurnKey = new Map<string, TurnUsage>();
+    const headlessDeltaDedup = new StreamingDeltaDeduplicator();
+    let emittedTextDelta = false;
+    const stdoutIsTty = isTty ?? Boolean(process.stdout.isTTY);
+    const ttyAnsiStripper = stdoutIsTty ? new StreamingAnsiStripper() : null;
+
+    const recordTurnUsage = (sid: string, turnId: string | undefined, u: TurnUsage): TurnUsage => {
+      const key = `${sid}:${turnId ?? 'default'}`;
+      const prev = usageByTurnKey.get(key);
+      // Within a single `(sessionId, turnId)`, drivers may emit cumulative step updates (take max so
+      // `--max-budget-usd` never double-counts); across distinct turns & child sessions, sum totals!
+      const merged: TurnUsage = prev
+        ? {
+            inputTokens: Math.max(prev.inputTokens, u.inputTokens),
+            outputTokens: Math.max(prev.outputTokens, u.outputTokens),
+            ...(prev.cacheReadTokens !== undefined || u.cacheReadTokens !== undefined
+              ? { cacheReadTokens: Math.max(prev.cacheReadTokens ?? 0, u.cacheReadTokens ?? 0) }
+              : {}),
+            ...(prev.cacheWriteTokens !== undefined || u.cacheWriteTokens !== undefined
+              ? { cacheWriteTokens: Math.max(prev.cacheWriteTokens ?? 0, u.cacheWriteTokens ?? 0) }
+              : {}),
+            ...(prev.costUsd !== undefined || u.costUsd !== undefined
+              ? { costUsd: Math.max(prev.costUsd ?? 0, u.costUsd ?? 0) }
+              : {}),
+          }
+        : u;
+      usageByTurnKey.set(key, merged);
+      return getAggregateUsage()!;
+    };
+
+    const getAggregateUsage = (): TurnUsage | undefined => {
+      if (usageByTurnKey.size === 0) return undefined;
+      let inputTokens = 0;
+      let outputTokens = 0;
+      let cacheReadTokens = 0;
+      let cacheWriteTokens = 0;
+      let hasCacheRead = false;
+      let hasCacheWrite = false;
+      let costUsd = 0;
+      let hasCost = false;
+      for (const u of usageByTurnKey.values()) {
+        inputTokens += u.inputTokens;
+        outputTokens += u.outputTokens;
+        if (u.cacheReadTokens !== undefined) { cacheReadTokens += u.cacheReadTokens; hasCacheRead = true; }
+        if (u.cacheWriteTokens !== undefined) { cacheWriteTokens += u.cacheWriteTokens; hasCacheWrite = true; }
+        if (u.costUsd !== undefined) { costUsd += u.costUsd; hasCost = true; }
+      }
+      return {
+        inputTokens,
+        outputTokens,
+        ...(hasCacheRead ? { cacheReadTokens } : {}),
+        ...(hasCacheWrite ? { cacheWriteTokens } : {}),
+        ...(hasCost ? { costUsd } : {}),
+      };
+    };
+    const bufferedEnvelopes: EventEnvelope[] = [];
+    let stdinPermRl: ReturnType<typeof createInterface> | null = null;
+    let stdinClosed = false;
+    const pendingApprovalIds = new Set<string>();
+    const preloadedDecisions = new Map<string, { readonly approved: boolean; readonly scope: 'once' | 'session' | 'workspace'; readonly reason?: string | undefined }>();
+    const wildcardDecisions: Array<{ readonly approved: boolean; readonly scope: 'once' | 'session' | 'workspace'; readonly reason?: string | undefined }> = [];
+    const trackedChildSessions = new Set<string>();
+    const runningChildSessions = new Set<string>();
+    const childFailures: string[] = [];
+    let pendingParentCompletion: { readonly finalContent: string } | null = null;
+
+    // Seed any pre-existing descendant sessions (including multi-level grandchildren on --resume)
+    {
+      const allSessions = client.getState().sessions;
+      let added = true;
+      while (added) {
+        added = false;
+        for (const s of allSessions) {
+          if (
+            !trackedChildSessions.has(s.id)
+            && s.parentSessionId
+            && (s.parentSessionId === sessionId || trackedChildSessions.has(s.parentSessionId))
+          ) {
+            trackedChildSessions.add(s.id);
+            if (s.status === 'running' || s.status === 'waiting_approval' || Boolean(s.activeTurnId)) {
+              runningChildSessions.add(s.id);
+            }
+            added = true;
+          }
+        }
+      }
+    }
+
+    const cancelRunningChildren = async (): Promise<void> => {
+      if (runningChildSessions.size === 0) return;
+      const targets = [...runningChildSessions];
+      runningChildSessions.clear();
+      await Promise.all(targets.map((cid) => cancelWithGrace(client, cid)));
+    };
+
+    const finish = (code: number, keepIntakeForRecovery = false): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (stdinPermRl) { try { stdinPermRl.close(); } catch { /* ignore */ } stdinPermRl = null; }
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
+      unsub();
+      unsubState();
+      if (intakeMeta && !keepIntakeForRecovery && intakeRecord) {
+        try {
+          intakeMeta.intakeJournal.remove(
+            intakeMeta.binding,
+            intakeRecord.command.requestId,
+            intakeRecord.command.inputId,
+          );
+        } catch { /* ignore */ }
+      }
+      resolveRun(code);
+    };
+
+    const resolveApprovalNow = (
+      approvalId: string,
+      approved: boolean,
+      scope: 'once' | 'session' | 'workspace',
+      reason?: string,
+    ): void => {
+      pendingApprovalIds.delete(approvalId);
+      void client.call('approval.resolve', {
+        approvalId,
+        approved,
+        scope,
+        ...(reason ? { reason } : {}),
+      }).catch(() => {});
+    };
+
+    const MAX_PRELOADED_DECISIONS = 512;
+    const handleInteractivePermissionLine = (line: string): void => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let parsedLine: unknown;
+      try {
+        parsedLine = JSON.parse(trimmed);
+      } catch (err) {
+        errOut(`Warning: Ignoring malformed permission response JSON on stdin: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+        return;
+      }
+      if (!parsedLine || typeof parsedLine !== 'object' || Array.isArray(parsedLine)) {
+        errOut('Warning: Ignoring invalid permission response on stdin (expected JSON object with boolean "approved").\n');
+        return;
+      }
+      const msg = parsedLine as { approvalId?: unknown; approved?: unknown; scope?: unknown; reason?: unknown; sessionId?: unknown };
+      if (typeof msg.approved !== 'boolean') {
+        errOut('Warning: Ignoring invalid permission response on stdin (missing boolean "approved").\n');
+        return;
+      }
+      if (msg.sessionId !== undefined) {
+        if (typeof msg.sessionId !== 'string' || (msg.sessionId !== sessionId && !trackedChildSessions.has(msg.sessionId))) {
+          errOut(`Warning: Refusing permission response for unrelated session "${sanitizeDisplayText(String(msg.sessionId))}".\n`);
+          return;
+        }
+      }
+      const scope = msg.scope === 'session' || msg.scope === 'workspace' ? msg.scope : 'once';
+      const reason = typeof msg.reason === 'string' ? msg.reason : undefined;
+      if (msg.approvalId === '*' || msg.approvalId === undefined) {
+        const nextPending = pendingApprovalIds.values().next().value as string | undefined;
+        if (nextPending) {
+          resolveApprovalNow(nextPending, msg.approved, scope, reason);
+        } else if (wildcardDecisions.length < MAX_PRELOADED_DECISIONS) {
+          wildcardDecisions.push({ approved: msg.approved, scope, reason });
+        }
+        return;
+      }
+      if (typeof msg.approvalId === 'string' && msg.approvalId.length > 0) {
+        // Strict session ownership: ONLY resolve immediately if `approvalId` is pending on THIS session
+        // (or a tracked child session). Otherwise queue in `preloadedDecisions` so pre-ack responses match
+        // when `approval.requested` arrives for this session, without ever resolving another session's approval.
+        if (pendingApprovalIds.has(msg.approvalId)) {
+          resolveApprovalNow(msg.approvalId, msg.approved, scope, reason);
+        } else {
+          if (preloadedDecisions.size >= MAX_PRELOADED_DECISIONS) {
+            const oldestKey = preloadedDecisions.keys().next().value;
+            if (oldestKey !== undefined) preloadedDecisions.delete(oldestKey);
+          }
+          preloadedDecisions.set(msg.approvalId, { approved: msg.approved, scope, reason });
+        }
+        return;
+      }
+      errOut('Warning: Ignoring permission response on stdin with invalid "approvalId".\n');
+    };
+
+    // Interactive stdin NDJSON permission responses in stream-json when bare `--answer-permissions` is passed
+    if (parsed.answerPermissions === 'stdin' && parsed.output === 'stream-json') {
+      if (stdinOverrideText !== undefined) {
+        for (const line of stdinOverrideText.split('\n')) {
+          handleInteractivePermissionLine(line);
+        }
+        stdinClosed = true;
+      } else {
+        stdinPermRl = createInterface({ input: process.stdin });
+        stdinPermRl.on('line', (line) => handleInteractivePermissionLine(line));
+        stdinPermRl.on('close', () => {
+          stdinClosed = true;
+          for (const approvalId of [...pendingApprovalIds]) {
+            resolveApprovalNow(approvalId, false, 'once', 'Permission stdin closed before approval response');
+          }
+        });
+      }
+    }
+
+    const finishAfterCancellingChildren = (code: number, emit: () => void): void => {
+      if (settled || cancelling) return;
+      cancelling = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      unsub();
+      unsubState();
+      void cancelRunningChildren().finally(() => {
+        if (settled) return;
+        emit();
+        finish(code);
+      });
+    };
+
+    const promoteIntakeRecord = (ack: { readonly queued: boolean; readonly messageId: string; readonly turnId?: string }): void => {
+      if (!intakeMeta || !intakeRecord) return;
+      try {
+        intakeRecord = intakeMeta.intakeJournal.save(
+          intakeMeta.binding,
+          {
+            command: intakeRecord.command,
+            sessionId,
+            ...(ack.turnId ? { turnId: ack.turnId } : {}),
+            state: ack.turnId ? 'turn' : 'processing',
+            stage: 'deciding',
+            route: 'converse',
+            reason: null,
+            ...(ack.turnId
+              ? { execution: { sourceRevision: 1, target: ack.turnId } }
+              : { dispatch: { sourceRevision: 1 } }),
+          },
+          intakeRecord.command.requestId,
+        );
+      } catch { /* ignore journal update errors */ }
+    };
+
+    const cancelAndFinish = (stopReason: HeadlessStopReason, emit: () => void, keepIfUnconfirmed = true): void => {
+      if (settled || cancelling) return;
+      cancelling = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      unsubState();
+      const cancelTurnIfStillActive = async (expectedTurnId: string): Promise<boolean> => {
+        const hasBufferedTerminal = bufferedEnvelopes.some(
+          (env) =>
+            env.sessionId === sessionId
+            && (env.event.type === 'turn.completed' || env.event.type === 'turn.failed' || env.event.type === 'turn.cancelled')
+            && env.event.turnId === expectedTurnId,
+        );
+        if (hasBufferedTerminal) {
+          return false;
+        }
+        const detail = await sessionDetailWithGrace(client, sessionId);
+        const activeTurnId = detail?.session?.activeTurnId;
+        if (typeof activeTurnId === 'string' && activeTurnId.length > 0 && activeTurnId !== expectedTurnId) {
+          return false;
+        }
+        if (
+          activeTurnId === null
+          && detail?.messages?.some((m) => m.turnId === expectedTurnId && m.role === 'assistant')
+        ) {
+          return false;
+        }
+        return cancelWithGrace(client, sessionId);
+      };
+      const cancelQueuedItemSafely = async (itemId: string): Promise<boolean> => {
+        const outcome = await queueDeleteWithGrace(client, sessionId, itemId);
+        if (outcome === 'deleted') return true;
+        if (outcome === 'unknown') return false;
+        const detail = await sessionDetailWithGrace(client, sessionId);
+        if (!detail || !Array.isArray(detail.messages) || !Array.isArray(detail.queued)) {
+          return false;
+        }
+        const userMsg = detail.messages.find(
+          (m) => m.role === 'user' && m.id === itemId && typeof m.turnId === 'string' && m.turnId.length > 0,
+        );
+        if (userMsg?.turnId) {
+          if (detail.session?.activeTurnId === userMsg.turnId) {
+            const cancelled = await cancelWithGrace(client, sessionId);
+            if (!cancelled) {
+              promoteIntakeRecord({ queued: false, messageId: itemId, turnId: userMsg.turnId });
+              return false;
+            }
+            return true;
+          }
+          promoteIntakeRecord({ queued: false, messageId: itemId, turnId: userMsg.turnId });
+          return false;
+        }
+        const inQueued = detail.queued.some((q) => q.id === itemId);
+        const inMessages = detail.messages.some((m) => m.id === itemId);
+        if (!inQueued && !inMessages) {
+          return true;
+        }
+        return false;
+      };
+      const performCancel = async (): Promise<boolean> => {
+        await cancelRunningChildren();
+        if (!sendResolved) {
+          let ackTimer: ReturnType<typeof setTimeout> | undefined;
+          const ack = await Promise.race([
+            sendPromise.catch(() => null),
+            new Promise<null>((r) => {
+              ackTimer = setTimeout(() => r(null), 500);
+              (ackTimer as unknown as { unref?: () => void }).unref?.();
+            }),
+          ]);
+          if (ackTimer !== undefined) clearTimeout(ackTimer);
+          unsub();
+          if (ack?.queued && !ack.turnId) {
+            const dequeuedEnv = bufferedEnvelopes.find(
+              (env) =>
+                env.sessionId === sessionId
+                && env.event.type === 'queue.dequeued'
+                && env.event.itemId === ack.messageId,
+            );
+            if (dequeuedEnv && dequeuedEnv.event.type === 'queue.dequeued') {
+              promoteIntakeRecord({ queued: false, messageId: ack.messageId, turnId: dequeuedEnv.event.turnId });
+              return cancelTurnIfStillActive(dequeuedEnv.event.turnId);
+            }
+            return cancelQueuedItemSafely(ack.messageId);
+          }
+          if (ack?.turnId) {
+            const cancelled = await cancelTurnIfStillActive(ack.turnId);
+            if (!cancelled) {
+              promoteIntakeRecord(ack);
+            }
+            return cancelled;
+          }
+          // `turn.send` never acknowledged before cancellation timeout: server state is unknown!
+          return false;
+        }
+        unsub();
+        if (queuedMessageId && !targetTurnId) {
+          return cancelQueuedItemSafely(queuedMessageId);
+        }
+        return targetTurnId ? cancelTurnIfStillActive(targetTurnId) : cancelWithGrace(client, sessionId);
+      };
+      void performCancel().then((confirmed) => {
+        if (settled) return;
+        emit();
+        finish(exitCodeForStopReason(stopReason), keepIfUnconfirmed && !confirmed);
+      });
+    };
+
+    const emitFinalFrame = (payload: Record<string, unknown>): void => {
+      const aggregateUsage = getAggregateUsage();
+      if (parsed.output === 'json') {
+        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ...payload, ...(aggregateUsage ? { usage: aggregateUsage } : {}) })}\n`);
+      } else if (parsed.output === 'stream-json') {
+        const sanitizedPayload = sanitizeStreamJsonObject(payload, false, false);
+        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ...sanitizedPayload, ...(aggregateUsage ? { usage: aggregateUsage } : {}) })}\n`);
+      }
+    };
+
+    const onSignal = (): void => {
+      cancelAndFinish('cancelled', () => {
+        emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: '' });
+      }, true);
+    };
+
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
+
+    const unsubState = client.subscribeState((st) => {
+      if (st.connection === 'disconnected' && !settled && !cancelling) {
+        if (parsed.output === 'json' || parsed.output === 'stream-json') {
+          emitFinalFrame({ ok: false, stopReason: 'disconnected', sessionId, error: 'Daemon connection lost during headless run' });
+        } else {
+          errOut('Daemon connection lost during headless run.\n');
+        }
+        finish(exitCodeForStopReason('disconnected'), true);
+      }
+    });
+
+    if (parsed.timeoutMs && parsed.timeoutMs > 0) {
+      timer = setTimeout(() => {
+        cancelAndFinish('timeout', () => {
+          if (parsed.output === 'json' || parsed.output === 'stream-json') {
+            emitFinalFrame({ ok: false, stopReason: 'timeout', sessionId, error: 'Timed out waiting for turn completion' });
+          } else {
+            errOut('Timed out waiting for turn completion.\n');
+          }
+        }, true);
+      }, parsed.timeoutMs);
+    }
+
+    const extractEventTurnId = (ev: EventEnvelope['event']): string | undefined => {
+      if (ev.type === 'approval.requested') return ev.approval.turnId;
+      if ('turnId' in ev) return (ev as { turnId?: string }).turnId;
+      return undefined;
+    };
+
+    const processEnvelope = (rawEnv: EventEnvelope): void => {
+      if (settled || cancelling) return;
+      if (rawEnv.sessionId !== sessionId) return;
+
+      const env = headlessDeltaDedup.process(rawEnv);
+      if (!env) return;
+
+      if (queuedMessageId && !targetTurnId) {
+        if (env.event.type === 'queue.dequeued' && env.event.itemId === queuedMessageId) {
+          targetTurnId = env.event.turnId;
+          promoteIntakeRecord({ queued: false, messageId: queuedMessageId, turnId: env.event.turnId });
+        } else if (env.event.type === 'queue.deleted' && env.event.itemId === queuedMessageId) {
+          emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: '' });
+          finish(exitCodeForStopReason('cancelled'));
+        }
+        return;
+      }
+
+      const evTurnId = extractEventTurnId(env.event);
+      if (targetTurnId && evTurnId && evTurnId !== targetTurnId) return;
+
+      if (parsed.output === 'stream-json') {
+        out(`${JSON.stringify(sanitizeStreamJsonEnvelope(env, Boolean(parsed.omitAccumulated)))}\n`);
+      } else if (parsed.output === 'text' && env.event.type === 'turn.delta') {
+        emittedTextDelta = true;
+        out(ttyAnsiStripper ? ttyAnsiStripper.feed(env.event.delta) : env.event.delta);
+      }
+
+      if (env.event.type === 'turn.usage') {
+        const agg = recordTurnUsage(sessionId, evTurnId, env.event.usage);
+        if (agg.costUsd !== undefined && parsed.maxBudgetUsd !== undefined && agg.costUsd > parsed.maxBudgetUsd) {
+          cancelAndFinish('budget_exceeded', () => {
+            if (parsed.output === 'json' || parsed.output === 'stream-json') {
+              emitFinalFrame({ ok: false, stopReason: 'budget_exceeded', sessionId, error: `Exceeded --max-budget-usd ($${parsed.maxBudgetUsd})` });
+            } else {
+              errOut(`Exceeded --max-budget-usd ($${parsed.maxBudgetUsd}).\n`);
+            }
+          }, true);
+          return;
+        }
+      }
+
+      if (env.event.type === 'turn.tool_call') {
+        const callId = env.event.tool.callId;
+        if (env.event.tool.status === 'running') {
+          // If a prior wave already received at least one result and another call missed its `turn.tool_result`,
+          // close out the stale wave so `--max-turns` can never be permanently disabled.
+          if (sawResultSinceLastToolCall && activeToolWave.size > 0) {
+            activeToolWave.clear();
+            modelTurnsObserved += 1;
+            sawResultSinceLastToolCall = false;
+          }
+          // Only trip --max-turns when a NEW tool wave begins after maxTurns waves already completed,
+          // so `--max-turns 1` allows 1 tool wave AND lets the model synthesize its final text answer!
+          if (activeToolWave.size === 0 && parsed.maxTurns !== undefined && modelTurnsObserved >= parsed.maxTurns) {
+            cancelAndFinish('max_turns', () => {
+              if (parsed.output === 'json' || parsed.output === 'stream-json') {
+                emitFinalFrame({ ok: false, stopReason: 'max_turns', sessionId, error: `Exceeded --max-turns (${parsed.maxTurns})` });
+              } else {
+                errOut(`Exceeded --max-turns (${parsed.maxTurns}).\n`);
+              }
+            }, true);
+            return;
+          }
+          if (!settledToolCalls.has(callId)) {
+            activeToolWave.add(callId);
+          }
+        } else {
+          // Terminal tool_call status ('done' | 'error' | 'cancelled') without a separate `turn.tool_result`
+          settledToolCalls.add(callId);
+          if (activeToolWave.delete(callId)) {
+            sawResultSinceLastToolCall = true;
+            if (activeToolWave.size === 0) {
+              modelTurnsObserved += 1;
+              sawResultSinceLastToolCall = false;
+            }
+          }
+        }
+      }
+
+      if (env.event.type === 'turn.tool_result') {
+        const callId = env.event.callId;
+        settledToolCalls.add(callId);
+        // Only count a completed tool-call wave when this result actually closes an active wave call
+        // (never double-count duplicate results or results for non-running calls).
+        if (activeToolWave.delete(callId)) {
+          sawResultSinceLastToolCall = true;
+          if (activeToolWave.size === 0) {
+            modelTurnsObserved += 1;
+            sawResultSinceLastToolCall = false;
+          }
+        }
+      }
+
+      if (env.event.type === 'approval.resolved') {
+        pendingApprovalIds.delete(env.event.approval.id);
+      } else if (env.event.type === 'approval.requested') {
+        // In interactive stdin mode under stream-json, use preloaded/live stdin NDJSON responses or fail-closed on EOF
+        if (parsed.answerPermissions === 'stdin' && parsed.output === 'stream-json') {
+          const approvalId = env.event.approval.id;
+          const exact = preloadedDecisions.get(approvalId);
+          if (exact) {
+            preloadedDecisions.delete(approvalId);
+            resolveApprovalNow(approvalId, exact.approved, exact.scope, exact.reason);
+            return;
+          }
+          const wildcard = wildcardDecisions.shift();
+          if (wildcard) {
+            resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason);
+            return;
+          }
+          if (stdinClosed) {
+            resolveApprovalNow(approvalId, false, 'once', 'Permission stdin closed before approval response');
+            return;
+          }
+          pendingApprovalIds.add(approvalId);
+          return;
+        }
+        const allow = parsed.answerPermissions === 'allow';
+        void client.call('approval.resolve', {
+          approvalId: env.event.approval.id,
+          approved: allow,
+          scope: 'once',
+          reason: allow
+            ? 'Allowed via --answer-permissions=allow'
+            : 'Headless run requires explicit permission mode or --answer-permissions=allow',
+        }).catch(() => {});
+      } else if (env.event.type === 'turn.completed') {
+        const finalContent = env.event.content ?? '';
+        const failEarly = (stopReason: HeadlessStopReason, msg: string, content?: string): void => {
+          finishAfterCancellingChildren(exitCodeForStopReason(stopReason), () => {
+            if (parsed.output === 'json' || parsed.output === 'stream-json') {
+              emitFinalFrame({ ok: false, stopReason, sessionId, ...(content !== undefined ? { content } : {}), error: msg });
+            } else {
+              errOut(`Error: ${stripAllAnsi(msg)}.\n`);
+            }
+          });
+        };
+        if (!finalContent.trim()) {
+          failEarly('empty_response', 'Model returned an empty response');
+          return;
+        }
+        if (parsedSchemaObj) {
+          const schemaErr = validateHeadlessSchemaOutput(finalContent, parsedSchemaObj);
+          if (schemaErr) {
+            failEarly('schema_error', schemaErr, finalContent);
+            return;
+          }
+        }
+        const settleParentCompletion = (content: string): void => {
+          if (childFailures.length > 0) {
+            const childErr = `Delegated child session(s) failed: ${childFailures.join('; ')}`;
+            if (parsed.output === 'json' || parsed.output === 'stream-json') {
+              emitFinalFrame({ ok: false, stopReason: 'error', sessionId, content, error: childErr });
+            } else {
+              if (!emittedTextDelta && content) out(`${stdoutIsTty ? stripAllAnsi(content) : content}\n`);
+              errOut(`Error: ${stripAllAnsi(childErr)}\n`);
+            }
+            finish(1);
+            return;
+          }
+          if (parsed.output === 'json' || parsed.output === 'stream-json') {
+            emitFinalFrame({ ok: true, stopReason: 'completed', sessionId, content });
+          } else if (parsed.output === 'text') {
+            if (!emittedTextDelta && content) {
+              out(stdoutIsTty ? stripAllAnsi(content) : content);
+            }
+            out('\n');
+          }
+          finish(0);
+        };
+        if (runningChildSessions.size > 0) {
+          pendingParentCompletion = { finalContent };
+          return;
+        }
+        settleParentCompletion(finalContent);
+      } else if (env.event.type === 'turn.cancelled') {
+        const partialContent = env.event.partialContent;
+        finishAfterCancellingChildren(exitCodeForStopReason('cancelled'), () => {
+          emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: partialContent });
+        });
+      } else if (env.event.type === 'turn.failed') {
+        const turnError = env.event.error;
+        const stopReason = classifyTurnFailureStopReason(turnError);
+        finishAfterCancellingChildren(exitCodeForStopReason(stopReason), () => {
+          if (parsed.output === 'json' || parsed.output === 'stream-json') {
+            emitFinalFrame({ ok: false, stopReason, sessionId, error: turnError });
+          } else {
+            errOut(`Error: ${stripAllAnsi(turnError)}\n`);
+          }
+        });
+      }
+    };
+
+    const handleChildApprovalEvent = (env: EventEnvelope): void => {
+      if (env.event.type === 'approval.resolved') {
+        pendingApprovalIds.delete(env.event.approval.id);
+        return;
+      }
+      if (env.event.type !== 'approval.requested') return;
+      if (parsed.output === 'stream-json') {
+        out(`${JSON.stringify(sanitizeStreamJsonEnvelope(env, Boolean(parsed.omitAccumulated)))}\n`);
+      }
+      if (parsed.answerPermissions === 'stdin' && parsed.output === 'stream-json') {
+        const approvalId = env.event.approval.id;
+        const exact = preloadedDecisions.get(approvalId);
+        if (exact) {
+          preloadedDecisions.delete(approvalId);
+          resolveApprovalNow(approvalId, exact.approved, exact.scope, exact.reason);
+          return;
+        }
+        const wildcard = wildcardDecisions.shift();
+        if (wildcard) {
+          resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason);
+          return;
+        }
+        if (stdinClosed) {
+          resolveApprovalNow(approvalId, false, 'once', 'Permission stdin closed before approval response');
+          return;
+        }
+        pendingApprovalIds.add(approvalId);
+        return;
+      }
+      const allow = parsed.answerPermissions === 'allow';
+      void client.call('approval.resolve', {
+        approvalId: env.event.approval.id,
+        approved: allow,
+        scope: 'once',
+        reason: allow
+          ? 'Allowed via --answer-permissions=allow'
+          : 'Headless run requires explicit permission mode or --answer-permissions=allow',
+      }).catch(() => {});
+    };
+
+    const maybeFinishAfterChildSettled = (): void => {
+      if (!pendingParentCompletion || runningChildSessions.size > 0 || settled || cancelling) return;
+      const content = pendingParentCompletion.finalContent;
+      pendingParentCompletion = null;
+      if (childFailures.length > 0) {
+        const childErr = `Delegated child session(s) failed: ${childFailures.join('; ')}`;
+        if (parsed.output === 'json' || parsed.output === 'stream-json') {
+          emitFinalFrame({ ok: false, stopReason: 'error', sessionId, content, error: childErr });
+        } else {
+          if (!emittedTextDelta && content) out(`${stdoutIsTty ? stripAllAnsi(content) : content}\n`);
+          errOut(`Error: ${stripAllAnsi(childErr)}\n`);
+        }
+        finish(1);
+        return;
+      }
+      if (parsed.output === 'json' || parsed.output === 'stream-json') {
+        emitFinalFrame({ ok: true, stopReason: 'completed', sessionId, content });
+      } else if (parsed.output === 'text') {
+        if (!emittedTextDelta && content) {
+          out(stdoutIsTty ? stripAllAnsi(content) : content);
+        }
+        out('\n');
+      }
+      finish(0);
+    };
+
+    const unsub = client.subscribeEvents((env: EventEnvelope) => {
+      if (settled) return;
+      const pluginNotify = parsePluginNotifyEvent(env.event);
+      if (pluginNotify) {
+        if (parsed.output === 'text') {
+          errOut(`${formatPluginNotifyLine(pluginNotify)}\n`);
+        }
+        return;
+      }
+      const pluginPrompt = parsePluginPromptEvent(env.event);
+      if (pluginPrompt) {
+        // Headless non-interactive runs cannot answer interactive plugin prompts; cancel immediately
+        // so the plugin callback does not hang until timeout.
+        void client.call('plugins.respondPrompt', { promptId: pluginPrompt.promptId, cancelled: true }).catch(() => {});
+        return;
+      }
+      if (cancelling) {
+        if (env.sessionId === sessionId) {
+          bufferedEnvelopes.push(env);
+        }
+        return;
+      }
+      if (
+        env.event.type === 'session.created'
+        && env.event.session.parentSessionId
+        && (env.event.session.parentSessionId === sessionId || trackedChildSessions.has(env.event.session.parentSessionId))
+      ) {
+        trackedChildSessions.add(env.event.session.id);
+        return;
+      }
+      if (env.sessionId && trackedChildSessions.has(env.sessionId)) {
+        if (env.event.type === 'approval.requested' || env.event.type === 'approval.resolved') {
+          handleChildApprovalEvent(env);
+        } else if (env.event.type === 'turn.usage') {
+          const childTurnId = extractEventTurnId(env.event);
+          const agg = recordTurnUsage(env.sessionId, childTurnId, env.event.usage);
+          if (agg.costUsd !== undefined && parsed.maxBudgetUsd !== undefined && agg.costUsd > parsed.maxBudgetUsd) {
+            cancelAndFinish('budget_exceeded', () => {
+              if (parsed.output === 'json' || parsed.output === 'stream-json') {
+                emitFinalFrame({ ok: false, stopReason: 'budget_exceeded', sessionId, error: `Exceeded --max-budget-usd ($${parsed.maxBudgetUsd})` });
+              } else {
+                errOut(`Exceeded --max-budget-usd ($${parsed.maxBudgetUsd}).\n`);
+              }
+            }, true);
+          }
+        } else if (env.event.type === 'turn.started') {
+          runningChildSessions.add(env.sessionId);
+        } else if (env.event.type === 'turn.completed') {
+          runningChildSessions.delete(env.sessionId);
+          maybeFinishAfterChildSettled();
+        } else if (env.event.type === 'turn.cancelled') {
+          runningChildSessions.delete(env.sessionId);
+          childFailures.push(`${env.sessionId}: cancelled`);
+          maybeFinishAfterChildSettled();
+        } else if (env.event.type === 'turn.failed') {
+          runningChildSessions.delete(env.sessionId);
+          childFailures.push(`${env.sessionId}: ${env.event.error}`);
+          maybeFinishAfterChildSettled();
+        }
+        return;
+      }
+      if (env.sessionId !== sessionId) return;
+      if (!sendResolved) {
+        bufferedEnvelopes.push(env);
+        return;
+      }
+      processEnvelope(env);
+    });
+
+    // Pre-dispatch claim: transition `captured` -> `processing` (with `dispatch` fence) on disk BEFORE
+    // calling `turn.send` so timeouts, signals, or disconnects while `turn.send` is in flight never
+    // leave the journal falsely claiming `state: 'captured'` (`notSent: true` / `nextStep: 'retry'`).
+    if (intakeMeta && intakeRecord) {
+      try {
+        intakeRecord = intakeMeta.intakeJournal.save(
+          intakeMeta.binding,
+          {
+            command: intakeRecord.command,
+            sessionId,
+            state: 'processing',
+            stage: 'deciding',
+            route: 'converse',
+            reason: null,
+            dispatch: { sourceRevision: 1 },
+          },
+          intakeRecord.command.requestId,
+        );
+      } catch (err) {
+        if (!isReadOnlyFilesystemError(err)) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (parsed.output === 'json' || parsed.output === 'stream-json') {
+            emitFinalFrame({ ok: false, stopReason: 'native-unknown', sessionId, error: msg });
+          } else {
+            errOut(`Error: ${stripAllAnsi(msg)}\n`);
+          }
+          finish(exitCodeForStopReason('native-unknown'), true);
+          return;
+        }
+      }
+    }
+
+    const sendPromise = client.call<{ queued: boolean; messageId: string; turnId?: string }>('turn.send', {
+      sessionId,
+      content: parsed.prompt!,
+    });
+
+    void sendPromise
+      .then((res) => {
+        if (settled || cancelling) return;
+        if (res.turnId) targetTurnId = res.turnId;
+        else if (res.queued) queuedMessageId = res.messageId;
+        promoteIntakeRecord(res);
+        sendResolved = true;
+        for (const env of bufferedEnvelopes) {
+          if (settled || cancelling) break;
+          processEnvelope(env);
+        }
+        bufferedEnvelopes.length = 0;
+      })
+      .catch((e: unknown) => {
+        if (settled || cancelling) return;
+        const msg = e instanceof Error ? e.message : String(e);
+        // Only downgrade back to `captured` when the daemon explicitly refused `turn.send` via an RPC
+        // error while connected and before any turn activity started; NEVER downgrade on disconnect,
+        // timeout, signal, or transport error!
+        if (
+          intakeMeta
+          && intakeRecord
+          && isConfirmedPreStartRpcRefusal(e, client, bufferedEnvelopes, sessionId)
+        ) {
+          try {
+            intakeRecord = intakeMeta.intakeJournal.save(
+              intakeMeta.binding,
+              {
+                command: intakeRecord.command,
+                sessionId,
+                state: 'captured',
+                stage: 'routing',
+                route: null,
+                reason: null,
+              },
+              intakeRecord.command.requestId,
+            );
+          } catch { /* keep safer `processing` state on downgrade write failure */ }
+        }
+        if (parsed.output === 'json' || parsed.output === 'stream-json') {
+          emitFinalFrame({ ok: false, stopReason: 'error', sessionId, error: msg });
+        } else {
+          errOut(`${stripAllAnsi(msg)}\n`);
+        }
+        finish(1, true);
+      });
+  });
+}

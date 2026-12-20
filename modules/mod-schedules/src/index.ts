@@ -5,9 +5,11 @@ import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 
 export type ScheduleKind = 'cron' | 'at' | 'every';
+export type ScheduleOverlapPolicy = 'skip' | 'queue' | 'allow';
 
 export interface ScheduleRecord {
   readonly id: string;
+  readonly projectId?: string | undefined;
   readonly name: string;
   readonly kind: ScheduleKind;
   readonly cron: string;
@@ -15,13 +17,17 @@ export interface ScheduleRecord {
   readonly intervalMs?: number | undefined;
   readonly anchorAt?: number | undefined;
   readonly timezone?: string | undefined;
+  readonly overlapPolicy: ScheduleOverlapPolicy;
   readonly prompt: string;
   readonly enabled: boolean;
   readonly lastRunAt?: number | undefined;
+  readonly lastFiredUtcMs?: number | undefined;
+  readonly lastFiredSlotKey?: string | undefined;
   readonly createdAt: number;
 }
 
 export interface CreateScheduleInput {
+  readonly projectId?: string | undefined;
   readonly name: string;
   readonly kind?: ScheduleKind | undefined;
   readonly cron?: string | undefined;
@@ -30,11 +36,14 @@ export interface CreateScheduleInput {
   readonly interval?: string | undefined;
   readonly anchorAt?: number | undefined;
   readonly timezone?: string | undefined;
+  readonly overlapPolicy?: ScheduleOverlapPolicy | undefined;
   readonly prompt: string;
   readonly enabled?: boolean | undefined;
 }
 
 export const MIN_EVERY_INTERVAL_MS = 1_000;
+export const MIN_TICK_INTERVAL_MS = 1_000;
+export const MAX_TICK_INTERVAL_MS = 30_000;
 export const MAX_SCHEDULE_EPOCH_MS = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
 export const MAX_EVERY_INTERVAL_MS = 366 * 86_400_000;
 const EVERY_INTERVAL_PATTERN = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/;
@@ -93,6 +102,7 @@ function getTzFormatter(timeZone: string): Intl.DateTimeFormat {
   if (cached) return cached;
   const fmt = new Intl.DateTimeFormat('en-US', {
     timeZone: trimmed,
+    year: 'numeric',
     minute: 'numeric',
     hour: 'numeric',
     day: 'numeric',
@@ -172,6 +182,10 @@ const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
 const SCAN_LIMIT_MS = 8 * 366 * DAY_MS;
+const MAX_CRON_EXPRESSION_LENGTH = 256;
+const MAX_CRON_LIST_PARTS = 64;
+const MAX_CACHED_CRON_EXPRESSIONS = 512;
+const PARSED_CRON_CACHE = new Map<string, CronExpression>();
 const MONTH_LENGTHS = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
 const MONTH_NAMES = ['', 'January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'] as const;
 const WEEKDAYS: Readonly<Record<string, number>> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
@@ -219,6 +233,9 @@ function parseCronField(token: string, min: number, max: number): CronField {
   const values = new Set<number>();
   const parts = token.split(',');
   if (parts.length === 0) throw new Error(`Empty cron field "${token}".`);
+  if (parts.length > MAX_CRON_LIST_PARTS) {
+    throw new Error(`Cron field exceeds maximum list items (${MAX_CRON_LIST_PARTS}).`);
+  }
   for (const rawPart of parts) {
     const part = rawPart.trim();
     if (!part) throw new Error(`Empty cron list item in "${token}".`);
@@ -279,7 +296,11 @@ function assertDayOfMonthReachable(expression: CronExpression): void {
 
 /** Parse a five-field cron expression, supporting named months/weekdays, stepped ranges, `FRI-SUN`, and calendar reachability. */
 export function parseCron(source: string): CronExpression {
-  const rawParts = source.trim().split(/\s+/);
+  const trimmed = source.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_CRON_EXPRESSION_LENGTH) {
+    throw new Error(`Cron expression must be between 1 and ${MAX_CRON_EXPRESSION_LENGTH} characters.`);
+  }
+  const rawParts = trimmed.split(/\s+/);
   if (rawParts.length !== 5) {
     throw new Error(`Cron expression "${source}" must have 5 fields: minute hour day-of-month month day-of-week.`);
   }
@@ -296,6 +317,19 @@ export function parseCron(source: string): CronExpression {
   return expression;
 }
 
+function parseCronCached(source: string): CronExpression {
+  const key = source.trim();
+  const cached = PARSED_CRON_CACHE.get(key);
+  if (cached) return cached;
+  const parsed = parseCron(key);
+  if (PARSED_CRON_CACHE.size >= MAX_CACHED_CRON_EXPRESSIONS) {
+    const oldestKey = PARSED_CRON_CACHE.keys().next().value;
+    if (oldestKey !== undefined) PARSED_CRON_CACHE.delete(oldestKey);
+  }
+  PARSED_CRON_CACHE.set(key, parsed);
+  return parsed;
+}
+
 /** Validate a standard 5-field cron expression (`min hour dom mon dow`) including named months/weekdays, stepped ranges & calendar reachability. */
 export function isValidCron(expr: string): boolean {
   try {
@@ -306,10 +340,14 @@ export function isValidCron(expr: string): boolean {
   }
 }
 
-function getDatePartsInTz(date: Date, timeZone?: string): { min: number; hour: number; dom: number; mon: number; dow: number } {
+function getDatePartsInTz(
+  date: Date,
+  timeZone?: string,
+): { year: number; min: number; hour: number; dom: number; mon: number; dow: number } {
   const trimmed = timeZone?.trim();
   if (!trimmed || trimmed.toUpperCase() === 'UTC') {
     return {
+      year: date.getUTCFullYear(),
       min: date.getUTCMinutes(),
       hour: date.getUTCHours(),
       dom: date.getUTCDate(),
@@ -320,12 +358,50 @@ function getDatePartsInTz(date: Date, timeZone?: string): { min: number; hour: n
   const fmt = getTzFormatter(trimmed);
   const map = new Map(fmt.formatToParts(date).map((p) => [p.type, p.value]));
   return {
+    year: Number.parseInt(map.get('year') ?? String(date.getUTCFullYear()), 10) || date.getUTCFullYear(),
     min: Number.parseInt(map.get('minute') ?? '0', 10) || 0,
     hour: (Number.parseInt(map.get('hour') ?? '0', 10) || 0) % 24,
     dom: Number.parseInt(map.get('day') ?? '1', 10) || 1,
     mon: Number.parseInt(map.get('month') ?? '1', 10) || 1,
     dow: WEEKDAYS[map.get('weekday') ?? 'Sun'] ?? 0,
   };
+}
+
+/**
+ * Compute a DST-safe local wall-clock cron slot key (`YYYY-MM-DDTHH:MM@TZ`).
+ * During a DST fall-back clock repeat (e.g. `01:30 EDT` followed by `01:30 EST` one hour later),
+ * both UTC instants produce the exact same local slot key so the cron job fires once, not twice.
+ */
+export function computeCronSlotKey(date: Date, timeZone?: string): string {
+  const trimmed = timeZone?.trim();
+  const safeTz = trimmed && trimmed.toUpperCase() !== 'UTC' && isValidTimeZone(trimmed)
+    ? trimmed
+    : undefined;
+  const p = getDatePartsInTz(date, safeTz);
+  const pad2 = (n: number): string => String(n).padStart(2, '0');
+  const pad4 = (n: number): string => String(n).padStart(4, '0');
+  return `${pad4(p.year)}-${pad2(p.mon)}-${pad2(p.dom)}T${pad2(p.hour)}:${pad2(p.min)}@${safeTz ?? 'UTC'}`;
+}
+
+function splitCronSlotKey(slotKey: string): { readonly localIso: string; readonly tz: string } | null {
+  const atIdx = slotKey.lastIndexOf('@');
+  if (atIdx <= 0) return null;
+  return { localIso: slotKey.slice(0, atIdx), tz: slotKey.slice(atIdx + 1) };
+}
+
+/**
+ * Returns true if `candidateSlotKey` has already been covered by `lastSlotKey` in the same timezone.
+ * Comparing the ISO-formatted local wall-clock timestamp (`YYYY-MM-DDTHH:MM`) prevents duplicate
+ * firing across DST fall-back repeated hours even when >=2 matching slots occur in that hour
+ * (e.g. `0,30 1 * * *`: after `01:00 EDT` and `01:30 EDT`, both `01:00 EST` and `01:30 EST` are `<= 01:30`).
+ */
+function isCronSlotAlreadyCovered(candidateSlotKey: string, lastSlotKey: string | undefined): boolean {
+  if (!lastSlotKey) return false;
+  if (candidateSlotKey === lastSlotKey) return true;
+  const cand = splitCronSlotKey(candidateSlotKey);
+  const prev = splitCronSlotKey(lastSlotKey);
+  if (!cand || !prev) return false;
+  return cand.tz === prev.tz && cand.localIso <= prev.localIso;
 }
 
 function dayMatches(expression: CronExpression, dom: number, dow: number): boolean {
@@ -338,14 +414,7 @@ function dayMatches(expression: CronExpression, dom: number, dow: number): boole
   return fieldMatches(expression.dayOfMonth, dom) || fieldMatches(expression.dayOfWeek, dow);
 }
 
-export function cronMatchesDate(expr: string, date: Date, timeZone?: string): boolean {
-  if (Number.isNaN(date.getTime())) return false;
-  let parsed: CronExpression;
-  try {
-    parsed = parseCron(expr);
-  } catch {
-    return false;
-  }
+function cronMatchesParsed(parsed: CronExpression, date: Date, timeZone?: string): boolean {
   const p = getDatePartsInTz(date, timeZone);
   return (
     fieldMatches(parsed.minute, p.min)
@@ -355,9 +424,20 @@ export function cronMatchesDate(expr: string, date: Date, timeZone?: string): bo
   );
 }
 
+export function cronMatchesDate(expr: string, date: Date, timeZone?: string): boolean {
+  if (Number.isNaN(date.getTime())) return false;
+  let parsed: CronExpression;
+  try {
+    parsed = parseCronCached(expr);
+  } catch {
+    return false;
+  }
+  return cronMatchesParsed(parsed, date, timeZone);
+}
+
 /** First minute strictly after `fromMs` that matches `expression`, in `timeZone` (default UTC). */
 export function computeNextCronRun(expression: string | CronExpression, fromMs: number, timeZone?: string): number {
-  const cron = typeof expression === 'string' ? parseCron(expression) : expression;
+  const cron = typeof expression === 'string' ? parseCronCached(expression) : expression;
   const normalizedTz = timeZone !== undefined && timeZone.trim().toUpperCase() !== 'UTC'
     ? validateTimeZone(timeZone)
     : undefined;
@@ -410,7 +490,50 @@ export function computeNextScheduleRun(
   }
 }
 
-export type ScheduleRunStatus = 'dispatched' | 'missed_catchup' | 'error';
+/**
+ * Compute dynamic ticker delay clamped to `[MIN_TICK_INTERVAL_MS, maxDelayMs]` (default `[1_000ms, 30_000ms]`)
+ * based on the earliest next due schedule so sub-30s `every` intervals fire accurately.
+ */
+export function computeNextTickDelayMs(
+  schedules: readonly ScheduleRecord[],
+  nowMs: number,
+  fallbackTimeZone?: string,
+  maxDelayMs = MAX_TICK_INTERVAL_MS,
+): number {
+  const upperBound = Math.max(MIN_TICK_INTERVAL_MS, Math.min(MAX_TICK_INTERVAL_MS, Math.floor(maxDelayMs)));
+  let earliestNextMs = Number.POSITIVE_INFINITY;
+  for (const s of schedules) {
+    if (!s.enabled) continue;
+    let nextMs: number | undefined;
+    try {
+      if (s.kind === 'at') {
+        if (s.runAt !== undefined && s.lastRunAt === undefined) {
+          nextMs = s.runAt;
+        }
+      } else if (s.kind === 'every') {
+        if (s.intervalMs !== undefined) {
+          const anchor = s.anchorAt ?? s.createdAt;
+          const afterMs = s.lastFiredUtcMs ?? s.lastRunAt ?? s.createdAt;
+          nextMs = computeNextEveryRun(anchor, s.intervalMs, afterMs);
+        }
+      } else {
+        const tz = s.timezone ?? fallbackTimeZone;
+        const safeTz = tz && isValidTimeZone(tz) ? tz : undefined;
+        nextMs = computeNextCronRun(s.cron, nowMs, safeTz);
+      }
+    } catch {
+      continue;
+    }
+    if (nextMs !== undefined && Number.isFinite(nextMs) && nextMs < earliestNextMs) {
+      earliestNextMs = nextMs;
+    }
+  }
+  if (!Number.isFinite(earliestNextMs)) return upperBound;
+  const delta = Math.ceil(earliestNextMs - nowMs);
+  return Math.max(MIN_TICK_INTERVAL_MS, Math.min(upperBound, delta));
+}
+
+export type ScheduleRunStatus = 'dispatched' | 'missed_catchup' | 'skipped_overlap' | 'error';
 
 export interface ScheduleRunRecord {
   readonly id: string;
@@ -422,6 +545,7 @@ export interface ScheduleRunRecord {
 
 interface RawScheduleRow {
   readonly id: string;
+  readonly project_id: string | null;
   readonly name: string;
   readonly kind: string | null;
   readonly cron: string;
@@ -429,16 +553,25 @@ interface RawScheduleRow {
   readonly interval_ms: number | null;
   readonly anchor_at: number | null;
   readonly timezone: string | null;
+  readonly overlap_policy: string | null;
   readonly prompt: string;
   readonly enabled: number;
   readonly last_run_at: number | null;
+  readonly last_fired_utc_ms: number | null;
+  readonly last_fired_slot_key: string | null;
   readonly created_at: number;
+}
+
+function parseOverlapPolicy(raw: string | null | undefined): ScheduleOverlapPolicy {
+  if (raw === 'queue' || raw === 'allow') return raw;
+  return 'skip';
 }
 
 function rowToScheduleRecord(r: RawScheduleRow): ScheduleRecord {
   const kind: ScheduleKind = r.kind === 'at' || r.kind === 'every' ? r.kind : 'cron';
   return {
     id: r.id,
+    ...(r.project_id !== null && r.project_id !== '' ? { projectId: r.project_id } : {}),
     name: r.name,
     kind,
     cron: r.cron,
@@ -446,9 +579,12 @@ function rowToScheduleRecord(r: RawScheduleRow): ScheduleRecord {
     ...(r.interval_ms !== null ? { intervalMs: r.interval_ms } : {}),
     ...(r.anchor_at !== null ? { anchorAt: r.anchor_at } : {}),
     ...(r.timezone !== null && r.timezone !== '' ? { timezone: r.timezone } : {}),
+    overlapPolicy: parseOverlapPolicy(r.overlap_policy),
     prompt: r.prompt,
     enabled: r.enabled === 1,
     ...(r.last_run_at !== null ? { lastRunAt: r.last_run_at } : {}),
+    ...(r.last_fired_utc_ms !== null ? { lastFiredUtcMs: r.last_fired_utc_ms } : {}),
+    ...(r.last_fired_slot_key !== null && r.last_fired_slot_key !== '' ? { lastFiredSlotKey: r.last_fired_slot_key } : {}),
     createdAt: r.created_at,
   };
 }
@@ -501,10 +637,13 @@ function parseIntervalMsInput(intervalMs: number | undefined, interval: string |
 const MAX_RETAINED_SCHEDULE_RUNS = 2_000;
 
 export class ScheduleStore {
+  private readonly manuallyDisabledIds = new Set<string>();
+
   constructor(private readonly db: Database) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_schedules (
         id TEXT PRIMARY KEY,
+        project_id TEXT,
         name TEXT NOT NULL,
         kind TEXT NOT NULL DEFAULT 'cron',
         cron TEXT NOT NULL DEFAULT '',
@@ -512,9 +651,12 @@ export class ScheduleStore {
         interval_ms INTEGER,
         anchor_at INTEGER,
         timezone TEXT,
+        overlap_policy TEXT NOT NULL DEFAULT 'skip',
         prompt TEXT NOT NULL,
         enabled INTEGER NOT NULL DEFAULT 1,
         last_run_at INTEGER,
+        last_fired_utc_ms INTEGER,
+        last_fired_slot_key TEXT,
         created_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS mod_schedule_runs (
@@ -529,20 +671,21 @@ export class ScheduleStore {
     const existingCols = new Set(
       this.db.query<{ name: string }, []>('PRAGMA table_info(mod_schedules)').all().map((c) => c.name),
     );
-    if (!existingCols.has('kind')) {
-      this.db.exec("ALTER TABLE mod_schedules ADD COLUMN kind TEXT NOT NULL DEFAULT 'cron'");
-    }
-    if (!existingCols.has('run_at')) {
-      this.db.exec('ALTER TABLE mod_schedules ADD COLUMN run_at INTEGER');
-    }
-    if (!existingCols.has('interval_ms')) {
-      this.db.exec('ALTER TABLE mod_schedules ADD COLUMN interval_ms INTEGER');
-    }
-    if (!existingCols.has('anchor_at')) {
-      this.db.exec('ALTER TABLE mod_schedules ADD COLUMN anchor_at INTEGER');
-    }
-    if (!existingCols.has('timezone')) {
-      this.db.exec('ALTER TABLE mod_schedules ADD COLUMN timezone TEXT');
+    const additions: ReadonlyArray<readonly [string, string]> = [
+      ['project_id', 'TEXT'],
+      ['kind', "TEXT NOT NULL DEFAULT 'cron'"],
+      ['run_at', 'INTEGER'],
+      ['interval_ms', 'INTEGER'],
+      ['anchor_at', 'INTEGER'],
+      ['timezone', 'TEXT'],
+      ['overlap_policy', "TEXT NOT NULL DEFAULT 'skip'"],
+      ['last_fired_utc_ms', 'INTEGER'],
+      ['last_fired_slot_key', 'TEXT'],
+    ];
+    for (const [col, def] of additions) {
+      if (!existingCols.has(col)) {
+        this.db.exec(`ALTER TABLE mod_schedules ADD COLUMN ${col} ${def}`);
+      }
     }
   }
 
@@ -551,7 +694,9 @@ export class ScheduleStore {
     const prompt = redactLocalText(input.prompt.trim());
     if (!name || !prompt) throw new Error('Schedule name and prompt cannot be empty');
 
+    const projectId = input.projectId?.trim() || undefined;
     const kind: ScheduleKind = input.kind ?? 'cron';
+    const overlapPolicy: ScheduleOverlapPolicy = parseOverlapPolicy(input.overlapPolicy);
     const timezone = input.timezone !== undefined ? validateTimeZone(input.timezone) : undefined;
     const id = `sched_${randomUUID().slice(0, 10)}`;
     const enabled = input.enabled ?? true;
@@ -593,10 +738,11 @@ export class ScheduleStore {
 
     this.db.query(`
       INSERT INTO mod_schedules
-      (id, name, kind, cron, run_at, interval_ms, anchor_at, timezone, prompt, enabled, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (id, project_id, name, kind, cron, run_at, interval_ms, anchor_at, timezone, overlap_policy, prompt, enabled, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
+      projectId ?? null,
       name,
       kind,
       cron,
@@ -604,6 +750,7 @@ export class ScheduleStore {
       intervalMs ?? null,
       anchorAt ?? null,
       timezone ?? null,
+      overlapPolicy,
       prompt,
       enabled ? 1 : 0,
       createdAt,
@@ -611,6 +758,7 @@ export class ScheduleStore {
 
     return {
       id,
+      ...(projectId !== undefined ? { projectId } : {}),
       name,
       kind,
       cron,
@@ -618,6 +766,7 @@ export class ScheduleStore {
       ...(intervalMs !== undefined ? { intervalMs } : {}),
       ...(anchorAt !== undefined ? { anchorAt } : {}),
       ...(timezone !== undefined ? { timezone } : {}),
+      overlapPolicy,
       prompt,
       enabled,
       createdAt,
@@ -636,10 +785,19 @@ export class ScheduleStore {
   }
 
   setEnabled(id: string, enabled: boolean): boolean {
-    return this.db.query('UPDATE mod_schedules SET enabled = ? WHERE id = ?').run(enabled ? 1 : 0, id).changes > 0;
+    const updated = this.db.query('UPDATE mod_schedules SET enabled = ? WHERE id = ?').run(enabled ? 1 : 0, id).changes > 0;
+    if (updated) {
+      if (enabled) {
+        this.manuallyDisabledIds.delete(id);
+      } else {
+        this.manuallyDisabledIds.add(id);
+      }
+    }
+    return updated;
   }
 
   delete(id: string): boolean {
+    this.manuallyDisabledIds.delete(id);
     return this.db.transaction(() => {
       this.db.query('DELETE FROM mod_schedule_runs WHERE schedule_id = ?').run(id);
       return this.db.query('DELETE FROM mod_schedules WHERE id = ?').run(id).changes > 0;
@@ -660,58 +818,93 @@ export class ScheduleStore {
       if (s.kind === 'every') {
         if (s.intervalMs === undefined) return false;
         const anchor = s.anchorAt ?? s.createdAt;
-        const afterMs = s.lastRunAt !== undefined ? s.lastRunAt : s.createdAt;
+        const afterMs = s.lastFiredUtcMs ?? s.lastRunAt ?? s.createdAt;
         const nextDueMs = computeNextEveryRun(anchor, s.intervalMs, afterMs);
         return nowMs >= nextDueMs;
       }
-      if (s.lastRunAt !== undefined && Math.floor(s.lastRunAt / 60_000) >= minuteBucket) return false;
+      const lastUtcMs = s.lastFiredUtcMs ?? s.lastRunAt;
+      if (lastUtcMs !== undefined && Math.floor(lastUtcMs / 60_000) >= minuteBucket) return false;
       const tz = s.timezone ?? fallbackTimeZone;
       const safeTz = tz && isValidTimeZone(tz) ? tz : undefined;
-      return cronMatchesDate(s.cron, now, safeTz);
+      if (!cronMatchesDate(s.cron, now, safeTz)) return false;
+      const slotKey = computeCronSlotKey(now, safeTz);
+      const effectiveLastSlotKey = s.lastFiredSlotKey ?? (lastUtcMs !== undefined ? computeCronSlotKey(new Date(lastUtcMs), safeTz) : undefined);
+      if (isCronSlotAlreadyCovered(slotKey, effectiveLastSlotKey)) {
+        return false;
+      }
+      return true;
     });
   }
 
-  /** Detect schedules missed during downtime (up to `lookbackMinutes`, default 60m). */
-  findMissed(now = new Date(), lookbackMinutes = 60, fallbackTimeZone?: string): ScheduleRecord[] {
+  /** Detect schedules missed during downtime (up to `lookbackMinutes`, default 60m), retaining the max missed cron slot key for DST fall-back deduplication. */
+  findMissedWithSlots(now = new Date(), lookbackMinutes = 60, fallbackTimeZone?: string): Array<{
+    readonly schedule: ScheduleRecord;
+    readonly missedSlotKey?: string | undefined;
+  }> {
     const nowMs = now.getTime();
     if (Number.isNaN(nowMs)) {
       throw new Error('Invalid date provided to schedules.findMissed');
     }
     const clampedLookback = Math.max(1, Math.min(24 * 60, lookbackMinutes));
     const windowStartMs = nowMs - clampedLookback * 60_000;
-    const missed: ScheduleRecord[] = [];
+    const missed: Array<{ readonly schedule: ScheduleRecord; readonly missedSlotKey?: string | undefined }> = [];
     for (const s of this.list()) {
       if (!s.enabled) continue;
       if (s.kind === 'at') {
         if (s.runAt !== undefined && s.lastRunAt === undefined && s.runAt >= windowStartMs && s.runAt < nowMs) {
-          missed.push(s);
+          missed.push({ schedule: s });
         }
         continue;
       }
       if (s.kind === 'every') {
         if (s.intervalMs === undefined) continue;
         const anchor = s.anchorAt ?? s.createdAt;
-        const afterMs = Math.max(s.createdAt, s.lastRunAt ?? s.createdAt);
+        const afterMs = Math.max(s.createdAt, s.lastFiredUtcMs ?? s.lastRunAt ?? s.createdAt);
         const nextDueMs = computeNextEveryRun(anchor, s.intervalMs, afterMs);
         if (nextDueMs < nowMs) {
           const latestBeforeNow = anchor + Math.floor((nowMs - 1 - anchor) / s.intervalMs) * s.intervalMs;
           if (latestBeforeNow >= Math.max(nextDueMs, windowStartMs)) {
-            missed.push(s);
+            missed.push({ schedule: s });
           }
         }
         continue;
       }
       const tz = s.timezone ?? fallbackTimeZone;
       const safeTz = tz && isValidTimeZone(tz) ? tz : undefined;
-      const sinceMs = Math.max(s.createdAt, s.lastRunAt ?? s.createdAt, windowStartMs);
-      for (let t = Math.floor(sinceMs / 60_000) * 60_000 + 60_000; t < nowMs; t += 60_000) {
-        if (cronMatchesDate(s.cron, new Date(t), safeTz)) {
-          missed.push(s);
-          break;
+      let parsedCron: CronExpression;
+      try {
+        parsedCron = parseCronCached(s.cron);
+      } catch {
+        continue;
+      }
+      const lastUtcMs = s.lastFiredUtcMs ?? s.lastRunAt;
+      const lastSlotKey = s.lastFiredSlotKey ?? (lastUtcMs !== undefined ? computeCronSlotKey(new Date(lastUtcMs), safeTz) : undefined);
+      const priorMs = Math.max(s.createdAt, lastUtcMs ?? s.createdAt);
+      const firstAfterPrior = Math.floor(priorMs / 60_000) * 60_000 + 60_000;
+      const firstInWindow = Math.ceil(windowStartMs / 60_000) * 60_000;
+      let maxMissedSlotKey: string | undefined;
+      for (let t = Math.max(firstAfterPrior, firstInWindow); t < nowMs; t += 60_000) {
+        const candidateDate = new Date(t);
+        if (cronMatchesParsed(parsedCron, candidateDate, safeTz)) {
+          const slotKey = computeCronSlotKey(candidateDate, safeTz);
+          if (isCronSlotAlreadyCovered(slotKey, lastSlotKey)) {
+            continue;
+          }
+          if (!maxMissedSlotKey || !isCronSlotAlreadyCovered(slotKey, maxMissedSlotKey)) {
+            maxMissedSlotKey = slotKey;
+          }
         }
+      }
+      if (maxMissedSlotKey !== undefined) {
+        missed.push({ schedule: s, missedSlotKey: maxMissedSlotKey });
       }
     }
     return missed;
+  }
+
+  /** Detect schedules missed during downtime (up to `lookbackMinutes`, default 60m). */
+  findMissed(now = new Date(), lookbackMinutes = 60, fallbackTimeZone?: string): ScheduleRecord[] {
+    return this.findMissedWithSlots(now, lookbackMinutes, fallbackTimeZone).map((m) => m.schedule);
   }
 
   /**
@@ -746,12 +939,16 @@ export class ScheduleStore {
         if (s.kind === 'every') {
           if (s.intervalMs === undefined) continue;
           const anchor = s.anchorAt ?? s.createdAt;
-          const afterMs = s.lastRunAt !== undefined ? s.lastRunAt : s.createdAt;
+          const afterMs = s.lastFiredUtcMs ?? s.lastRunAt ?? s.createdAt;
           const nextDueMs = computeNextEveryRun(anchor, s.intervalMs, afterMs);
           if (nextDueMs < windowStartMs) {
             const latestBeforeNow = anchor + Math.floor((nowMs - 1 - anchor) / s.intervalMs) * s.intervalMs;
             if (latestBeforeNow >= nextDueMs && latestBeforeNow < windowStartMs) {
-              this.db.query('UPDATE mod_schedules SET last_run_at = ? WHERE id = ?').run(latestBeforeNow, s.id);
+              this.db.query('UPDATE mod_schedules SET last_run_at = ?, last_fired_utc_ms = ? WHERE id = ?').run(
+                latestBeforeNow,
+                latestBeforeNow,
+                s.id,
+              );
               advancedEvery.push(s.id);
             }
           }
@@ -770,16 +967,42 @@ export class ScheduleStore {
     at = Date.now(),
     status: ScheduleRunStatus = 'dispatched',
     note?: string,
+    fallbackTimeZone?: string,
+    overrideSlotKey?: string,
   ): ScheduleRunRecord | null {
+    if (!Number.isFinite(at) || at <= 0 || at > MAX_SCHEDULE_EPOCH_MS || Number.isNaN(new Date(at).getTime())) {
+      throw new Error(`Invalid schedule run timestamp: ${String(at)}`);
+    }
     const runTx = this.db.transaction((): ScheduleRunRecord | null => {
-      const row = this.db.query<{ kind: string }, [string]>(
-        'SELECT kind FROM mod_schedules WHERE id = ?',
+      const row = this.db.query<{ kind: string; timezone: string | null; last_fired_slot_key: string | null }, [string]>(
+        'SELECT kind, timezone, last_fired_slot_key FROM mod_schedules WHERE id = ?',
       ).get(id);
       if (!row) return null;
+      const pickLaterSlotKey = (a: string | null | undefined, b: string | null | undefined): string | null => {
+        if (!a) return b ?? null;
+        if (!b) return a;
+        return isCronSlotAlreadyCovered(b, a) ? a : b;
+      };
+      let slotKey: string | null = null;
+      if (row.kind === 'cron') {
+        const candidateSlotKey = computeCronSlotKey(new Date(at), row.timezone ?? fallbackTimeZone);
+        slotKey = pickLaterSlotKey(row.last_fired_slot_key, candidateSlotKey);
+        if (overrideSlotKey) {
+          slotKey = pickLaterSlotKey(slotKey, overrideSlotKey);
+        }
+      }
       if (row.kind === 'at') {
-        this.db.query('UPDATE mod_schedules SET last_run_at = ?, enabled = 0 WHERE id = ?').run(at, id);
+        // Do NOT disable or mark `last_run_at` on one-shot (`at`) schedules when skipped due to
+        // global/overlap concurrency caps (`skipped_overlap`) so they retry on the next tick.
+        if (status !== 'skipped_overlap') {
+          this.db.query(
+            'UPDATE mod_schedules SET last_run_at = ?, last_fired_utc_ms = ?, enabled = 0 WHERE id = ?',
+          ).run(at, at, id);
+        }
       } else {
-        this.db.query('UPDATE mod_schedules SET last_run_at = ? WHERE id = ?').run(at, id);
+        this.db.query(
+          'UPDATE mod_schedules SET last_run_at = ?, last_fired_utc_ms = ?, last_fired_slot_key = COALESCE(?, last_fired_slot_key) WHERE id = ?',
+        ).run(at, at, slotKey, id);
       }
       const runId = `srun_${randomUUID().slice(0, 10)}`;
       const safeNote = note !== undefined ? redactLocalText(note) : null;
@@ -800,8 +1023,14 @@ export class ScheduleStore {
     return runTx.immediate();
   }
 
-  markRun(id: string, at = Date.now(), status: ScheduleRunStatus = 'dispatched', note?: string): boolean {
-    return this.markRunRecord(id, at, status, note) !== null;
+  markRun(
+    id: string,
+    at = Date.now(),
+    status: ScheduleRunStatus = 'dispatched',
+    note?: string,
+    fallbackTimeZone?: string,
+  ): boolean {
+    return this.markRunRecord(id, at, status, note, fallbackTimeZone) !== null;
   }
 
   /** Update status/note on an existing run record WITHOUT mutating `mod_schedules.last_run_at`. */
@@ -809,6 +1038,57 @@ export class ScheduleStore {
     const safeNote = note !== undefined ? redactLocalText(note) : null;
     return this.db.query('UPDATE mod_schedule_runs SET status = ?, note = ? WHERE id = ?')
       .run(status, safeNote, runId).changes > 0;
+  }
+
+  /**
+   * Roll back firing markers on a schedule when a queued overlap run is cancelled before starting
+   * (e.g. during `ScheduleTicker.stop()`), ONLY if the persisted markers still match `expectedFiredAtMs`.
+   * Preserves user-initiated disables: never re-enables recurring schedules or manually disabled one-shot schedules.
+   */
+  rollbackQueuedFiringMarkers(
+    id: string,
+    expectedFiredAtMs: number,
+    previous: {
+      readonly lastRunAt: number | null;
+      readonly lastFiredUtcMs: number | null;
+      readonly lastFiredSlotKey: string | null;
+      readonly enabled?: boolean | undefined;
+    },
+  ): boolean {
+    const tx = this.db.transaction((): boolean => {
+      const row = this.db.query<{ kind: string; enabled: number }, [string, number]>(
+        'SELECT kind, enabled FROM mod_schedules WHERE id = ? AND last_fired_utc_ms = ?',
+      ).get(id, expectedFiredAtMs);
+      if (!row) return false;
+      const shouldRestoreAtEnabled = row.kind === 'at'
+        && previous.enabled === true
+        && !this.manuallyDisabledIds.has(id);
+      if (shouldRestoreAtEnabled) {
+        return this.db.query(`
+          UPDATE mod_schedules
+          SET last_run_at = ?, last_fired_utc_ms = ?, last_fired_slot_key = ?, enabled = 1
+          WHERE id = ? AND last_fired_utc_ms = ?
+        `).run(
+          previous.lastRunAt,
+          previous.lastFiredUtcMs,
+          previous.lastFiredSlotKey,
+          id,
+          expectedFiredAtMs,
+        ).changes > 0;
+      }
+      return this.db.query(`
+        UPDATE mod_schedules
+        SET last_run_at = ?, last_fired_utc_ms = ?, last_fired_slot_key = ?
+        WHERE id = ? AND last_fired_utc_ms = ?
+      `).run(
+        previous.lastRunAt,
+        previous.lastFiredUtcMs,
+        previous.lastFiredSlotKey,
+        id,
+        expectedFiredAtMs,
+      ).changes > 0;
+    });
+    return tx.immediate();
   }
 
   listRuns(scheduleId?: string, limit = 50): ScheduleRunRecord[] {
@@ -830,7 +1110,432 @@ export class ScheduleStore {
   }
 }
 
+export interface ScheduleRunContext {
+  readonly runId: string;
+  readonly signal: AbortSignal;
+}
+
+const DEFAULT_MAX_CONCURRENT_RUNS = 16;
+const MAX_CONCURRENT_RUNS_LIMIT = 64;
+const DEFAULT_MAX_CONCURRENT_PER_SCHEDULE = 8;
+
+export interface ScheduleTickerOptions {
+  readonly onDue: (schedule: ScheduleRecord, ctx?: ScheduleRunContext) => Promise<void> | void;
+  readonly getTimeZone?: (() => string | undefined) | undefined;
+  readonly maxTickIntervalMs?: number | undefined;
+  readonly maxConcurrentRuns?: number | undefined;
+  readonly maxConcurrentPerSchedule?: number | undefined;
+  readonly now?: (() => Date) | undefined;
+  readonly setTimeoutFn?: ((fn: () => void, ms: number) => ReturnType<typeof setTimeout>) | undefined;
+  readonly clearTimeoutFn?: ((handle: ReturnType<typeof setTimeout>) => void) | undefined;
+}
+
+/**
+ * Dynamic, overlap-aware background scheduler:
+ * - Dynamically computes the next wake delay clamped to `[1_000ms, 30_000ms]` from earliest next due schedule.
+ * - Enforces per-schedule `overlapPolicy` (`'skip' | 'queue' | 'allow'`) via tracked `runningScheduleIds`,
+ *   keeping a schedule marked active until the Promise returned by `onDue` settles.
+ * - Caps both per-schedule and global concurrent in-flight runs & `AbortController`s even under `overlapPolicy: 'allow'`.
+ */
+export class ScheduleTicker {
+  private readonly runningCounts = new Map<string, number>();
+  private readonly activeRunControllers = new Set<AbortController>();
+  private readonly maxConcurrentRuns: number;
+  private readonly maxConcurrentPerSchedule: number;
+  private readonly queuedNext = new Map<
+    string,
+    {
+      readonly schedule: ScheduleRecord;
+      readonly runId: string;
+      readonly atMs: number;
+      readonly latestMarkerMs: number;
+      readonly status: ScheduleRunStatus;
+      readonly note?: string | undefined;
+      readonly previousMarkers: {
+        readonly lastRunAt: number | null;
+        readonly lastFiredUtcMs: number | null;
+        readonly lastFiredSlotKey: string | null;
+        readonly enabled: boolean;
+      };
+    }
+  >();
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private nextDelayMs: number | null = null;
+  private started = false;
+  private generation = 0;
+
+  constructor(
+    private readonly store: ScheduleStore,
+    private readonly options: ScheduleTickerOptions,
+  ) {
+    const rawGlobal = options.maxConcurrentRuns ?? DEFAULT_MAX_CONCURRENT_RUNS;
+    this.maxConcurrentRuns = Math.max(
+      1,
+      Math.min(MAX_CONCURRENT_RUNS_LIMIT, Math.floor(Number.isFinite(rawGlobal) ? rawGlobal : DEFAULT_MAX_CONCURRENT_RUNS)),
+    );
+    const rawPerSchedule = options.maxConcurrentPerSchedule ?? DEFAULT_MAX_CONCURRENT_PER_SCHEDULE;
+    this.maxConcurrentPerSchedule = Math.max(
+      1,
+      Math.min(this.maxConcurrentRuns, Math.floor(Number.isFinite(rawPerSchedule) ? rawPerSchedule : DEFAULT_MAX_CONCURRENT_PER_SCHEDULE)),
+    );
+  }
+
+  private currentNow(): Date {
+    return this.options.now ? this.options.now() : new Date();
+  }
+
+  getRunningScheduleIds(): readonly string[] {
+    return [...this.runningCounts.keys()];
+  }
+
+  isScheduleRunning(scheduleId: string): boolean {
+    return (this.runningCounts.get(scheduleId) ?? 0) > 0;
+  }
+
+  getActiveRunCount(scheduleId: string): number {
+    return this.runningCounts.get(scheduleId) ?? 0;
+  }
+
+  getNextDelayMs(): number | null {
+    return this.nextDelayMs;
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== null) {
+      if (this.options.clearTimeoutFn) {
+        this.options.clearTimeoutFn(this.timer);
+      } else {
+        clearTimeout(this.timer);
+      }
+      this.timer = null;
+    }
+    this.nextDelayMs = null;
+  }
+
+  private scheduleNextWake(gen: number): void {
+    if (!this.started || gen !== this.generation) return;
+    this.clearTimer();
+    let delayMs: number;
+    try {
+      const schedules = this.store.list();
+      delayMs = computeNextTickDelayMs(
+        schedules,
+        this.currentNow().getTime(),
+        this.options.getTimeZone?.(),
+        this.options.maxTickIntervalMs ?? MAX_TICK_INTERVAL_MS,
+      );
+    } catch (err) {
+      if (err instanceof Error && /database.*closed|closed database/i.test(err.message)) {
+        return;
+      }
+      const maxInterval = this.options.maxTickIntervalMs ?? MAX_TICK_INTERVAL_MS;
+      delayMs = Math.max(MIN_TICK_INTERVAL_MS, Math.min(5_000, maxInterval));
+    }
+    this.nextDelayMs = delayMs;
+    const cb = (): void => {
+      if (!this.started || gen !== this.generation) return;
+      this.timer = null;
+      this.nextDelayMs = null;
+      try {
+        this.tickOnce();
+      } catch {
+        // Isolate transient errors (e.g. SQLITE_BUSY) so background ticker never permanently halts
+      } finally {
+        this.scheduleNextWake(gen);
+      }
+    };
+    const handle = this.options.setTimeoutFn
+      ? this.options.setTimeoutFn(cb, delayMs)
+      : setTimeout(cb, delayMs);
+    (handle as unknown as { unref?: () => void }).unref?.();
+    this.timer = handle;
+  }
+
+  dispatchScheduled(
+    sched: ScheduleRecord,
+    atMs: number,
+    initialStatus: ScheduleRunStatus,
+    note?: string,
+    overrideSlotKey?: string,
+  ): void {
+    const gen = this.generation;
+    if (!this.started) return;
+    const tz = this.options.getTimeZone?.();
+    const activeCount = this.runningCounts.get(sched.id) ?? 0;
+
+    if (activeCount > 0) {
+      if (sched.overlapPolicy === 'skip') {
+        this.store.markRunRecord(
+          sched.id,
+          atMs,
+          'skipped_overlap',
+          'Skipped overlapping firing while previous run is still active',
+          tz,
+          overrideSlotKey,
+        );
+        return;
+      }
+      if (sched.overlapPolicy === 'queue') {
+        const existingQueued = this.queuedNext.get(sched.id);
+        if (existingQueued) {
+          const skipped = this.store.markRunRecord(
+            sched.id,
+            atMs,
+            'skipped_overlap',
+            'Skipped additional overlapping firing while a queued run is already pending',
+            tz,
+            overrideSlotKey,
+          );
+          if (skipped) {
+            this.queuedNext.set(sched.id, {
+              ...existingQueued,
+              latestMarkerMs: atMs,
+            });
+          }
+          return;
+        }
+        const currentBeforeQueue = this.store.get(sched.id) ?? sched;
+        const previousMarkers = {
+          lastRunAt: currentBeforeQueue.lastRunAt ?? null,
+          lastFiredUtcMs: currentBeforeQueue.lastFiredUtcMs ?? null,
+          lastFiredSlotKey: currentBeforeQueue.lastFiredSlotKey ?? null,
+          enabled: currentBeforeQueue.enabled,
+        };
+        const queuedRun = this.store.markRunRecord(
+          sched.id,
+          atMs,
+          initialStatus,
+          note ?? 'Queued behind active run',
+          tz,
+          overrideSlotKey,
+        );
+        if (queuedRun) {
+          this.queuedNext.set(sched.id, {
+            schedule: sched,
+            runId: queuedRun.id,
+            atMs,
+            latestMarkerMs: atMs,
+            status: initialStatus,
+            note,
+            previousMarkers,
+          });
+        }
+        return;
+      }
+      // overlapPolicy === 'allow': cap per-schedule concurrency before falling through
+      if (activeCount >= this.maxConcurrentPerSchedule) {
+        this.store.markRunRecord(
+          sched.id,
+          atMs,
+          'skipped_overlap',
+          `Skipped overlapping firing: per-schedule concurrent run limit (${this.maxConcurrentPerSchedule}) reached`,
+          tz,
+          overrideSlotKey,
+        );
+        return;
+      }
+    }
+
+    if (this.activeRunControllers.size >= this.maxConcurrentRuns) {
+      this.store.markRunRecord(
+        sched.id,
+        atMs,
+        'skipped_overlap',
+        `Skipped firing: global concurrent schedule run limit (${this.maxConcurrentRuns}) reached`,
+        tz,
+        overrideSlotKey,
+      );
+      return;
+    }
+
+    const run = this.store.markRunRecord(sched.id, atMs, initialStatus, note, tz, overrideSlotKey);
+    if (!run) return;
+    this.executeRun(sched, run.id, gen);
+  }
+
+  private executeRun(sched: ScheduleRecord, runId: string, gen: number): void {
+    const controller = new AbortController();
+    this.runningCounts.set(sched.id, (this.runningCounts.get(sched.id) ?? 0) + 1);
+    this.activeRunControllers.add(controller);
+    void Promise.resolve()
+      .then(async () => {
+        if (!this.started || gen !== this.generation) return;
+        await this.options.onDue(sched, { runId, signal: controller.signal });
+      })
+      .catch((err: unknown) => {
+        if (!this.started || gen !== this.generation) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        try {
+          this.store.updateRunStatus(runId, 'error', redactLocalText(msg).slice(0, 300));
+        } catch {
+          // Ignore if DB closed during shutdown
+        }
+      })
+      .finally(() => {
+        this.activeRunControllers.delete(controller);
+        if (gen !== this.generation) return;
+        const remaining = (this.runningCounts.get(sched.id) ?? 1) - 1;
+        if (remaining <= 0) {
+          this.runningCounts.delete(sched.id);
+        } else {
+          this.runningCounts.set(sched.id, remaining);
+        }
+        if (!this.started || remaining > 0) return;
+        const queued = this.queuedNext.get(sched.id);
+        if (queued) {
+          this.queuedNext.delete(sched.id);
+          let fresh: ScheduleRecord | undefined;
+          try {
+            fresh = this.store.get(sched.id);
+          } catch {
+            return;
+          }
+          if (!fresh || !fresh.enabled) {
+            try {
+              this.store.updateRunStatus(
+                queued.runId,
+                'skipped_overlap',
+                'Schedule disabled before queued overlap run started',
+              );
+            } catch {
+              // Ignore if DB closed during shutdown
+            }
+            return;
+          }
+          if (this.activeRunControllers.size >= this.maxConcurrentRuns) {
+            try {
+              this.store.updateRunStatus(
+                queued.runId,
+                'skipped_overlap',
+                `Skipped queued overlap run: global concurrent schedule run limit (${this.maxConcurrentRuns}) reached`,
+              );
+            } catch {
+              // Ignore if DB closed during shutdown
+            }
+            return;
+          }
+          try {
+            this.store.updateRunStatus(
+              queued.runId,
+              queued.status,
+              queued.note ?? 'Dispatched queued overlap run',
+            );
+          } catch {
+            // Ignore if DB closed during shutdown
+          }
+          this.executeRun(fresh, queued.runId, gen);
+        }
+      });
+  }
+
+  tickOnce(): void {
+    if (!this.started) return;
+    const now = this.currentNow();
+    const nowMs = now.getTime();
+    const due = this.store.findDue(now, this.options.getTimeZone?.());
+    for (const sched of due) {
+      if (!this.started) return;
+      try {
+        this.dispatchScheduled(sched, nowMs, 'dispatched');
+      } catch (err) {
+        if (err instanceof Error && /database.*closed|closed database/i.test(err.message)) {
+          throw err;
+        }
+        // Isolate per-schedule transient errors so remaining due schedules still dispatch
+      }
+    }
+  }
+
+  start(runStartupCatchup = true): void {
+    this.stop();
+    this.started = true;
+    this.generation += 1;
+    const gen = this.generation;
+    let dbClosed = false;
+    try {
+      if (runStartupCatchup) {
+        const startupTz = this.options.getTimeZone?.();
+        const startupNow = this.currentNow();
+        try {
+          for (const missed of this.store.findMissedWithSlots(startupNow, 60, startupTz)) {
+            if (!this.started || gen !== this.generation) return;
+            try {
+              this.dispatchScheduled(
+                missed.schedule,
+                startupNow.getTime(),
+                'missed_catchup',
+                'Caught up after daemon restart',
+                missed.missedSlotKey,
+              );
+            } catch (err) {
+              if (err instanceof Error && /database.*closed|closed database/i.test(err.message)) {
+                dbClosed = true;
+                break;
+              }
+              // Isolate per-schedule transient dispatch error so remaining catchups and wake timer proceed
+            }
+          }
+        } catch (err) {
+          if (err instanceof Error && /database.*closed|closed database/i.test(err.message)) {
+            dbClosed = true;
+          }
+          // Isolate transient DB errors (e.g. SQLITE_BUSY) during startup catchup so wake timer still arms
+        }
+        if (!dbClosed && this.started && gen === this.generation) {
+          try {
+            this.store.reconcileExpiredMissed(startupNow, 60);
+          } catch (err) {
+            if (err instanceof Error && /database.*closed|closed database/i.test(err.message)) {
+              dbClosed = true;
+            }
+            // Isolate transient DB errors during startup reconciliation so wake timer still arms
+          }
+        }
+      }
+    } finally {
+      if (dbClosed) {
+        if (gen === this.generation) {
+          this.started = false;
+          this.clearTimer();
+        }
+      } else if (this.started && gen === this.generation) {
+        this.scheduleNextWake(gen);
+      }
+    }
+  }
+
+  reschedule(): void {
+    if (!this.started) return;
+    this.scheduleNextWake(this.generation);
+  }
+
+  stop(): void {
+    this.started = false;
+    this.generation += 1;
+    this.clearTimer();
+    for (const [scheduleId, queued] of [...this.queuedNext.entries()]) {
+      try {
+        this.store.updateRunStatus(
+          queued.runId,
+          'skipped_overlap',
+          'Ticker stopped before queued overlap run started',
+        );
+        this.store.rollbackQueuedFiringMarkers(scheduleId, queued.latestMarkerMs, queued.previousMarkers);
+      } catch {
+        // Ignore if DB already closed during shutdown
+      }
+    }
+    this.queuedNext.clear();
+    this.runningCounts.clear();
+    for (const ctrl of [...this.activeRunControllers]) {
+      try { ctrl.abort(); } catch { /* ignore */ }
+    }
+    this.activeRunControllers.clear();
+  }
+}
+
 const createScheduleInputSchema = z.object({
+  projectId: z.string().trim().min(1).optional(),
   name: z.string().trim().min(1),
   kind: z.enum(['cron', 'at', 'every']).optional(),
   cron: z.string().trim().min(1).optional(),
@@ -839,6 +1544,7 @@ const createScheduleInputSchema = z.object({
   interval: z.string().trim().min(1).optional(),
   anchorAt: z.number().finite().min(1).max(MAX_SCHEDULE_EPOCH_MS).optional(),
   timezone: z.string().trim().min(1).optional(),
+  overlapPolicy: z.enum(['skip', 'queue', 'allow']).optional(),
   prompt: z.string().trim().min(1),
   enabled: z.boolean().optional(),
 }).superRefine((val, ctx) => {
@@ -925,15 +1631,18 @@ const createScheduleInputSchema = z.object({
 export function createSchedulesModule(
   db: Database,
   options?: {
-    readonly onDue?: ((schedule: ScheduleRecord) => Promise<void> | void) | undefined;
+    readonly onDue?: ((schedule: ScheduleRecord, ctx?: ScheduleRunContext) => Promise<void> | void) | undefined;
     readonly getTimeZone?: (() => string | undefined) | undefined;
     readonly tickIntervalMs?: number | undefined;
+    readonly maxConcurrentRuns?: number | undefined;
+    readonly maxConcurrentPerSchedule?: number | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly now?: (() => Date) | undefined;
+    readonly onTickerReady?: ((ticker: ScheduleTicker | null) => void) | undefined;
   },
 ): GoodVibesModule {
   let store: ScheduleStore | null = null;
-  let ticker: ReturnType<typeof setInterval> | null = null;
+  let ticker: ScheduleTicker | null = null;
   let disposed = false;
   let setupGeneration = 0;
   const currentNow = (): Date => (options?.now ? options.now() : new Date());
@@ -947,7 +1656,7 @@ export function createSchedulesModule(
       name: 'Scheduled Automation',
       version: '4.0.0-alpha.1',
       kind: 'tool-pack',
-      description: 'Cron, one-shot (at), and interval (every) scheduled agent tasks with per-schedule timezones and live background ticker dispatch',
+      description: 'Cron, one-shot (at), and interval (every) scheduled agent tasks with per-schedule timezones, overlap policies, DST-safe tracking, and dynamic sub-30s ticker dispatch',
       capabilities: ['schedules.create', 'schedules.list', 'schedules.toggle', 'schedules.delete', 'schedules.due', 'schedules.runs', 'schedules.markRun'],
     },
     setup(ctx) {
@@ -961,50 +1670,29 @@ export function createSchedulesModule(
         }
         return activeStore;
       };
-      if (ticker) { clearInterval(ticker); ticker = null; }
+      if (ticker) { ticker.stop(); ticker = null; }
       if (options?.onDue) {
-        const dispatchScheduled = (sched: ScheduleRecord, atMs: number, initialStatus: ScheduleRunStatus, note?: string): void => {
-          if (disposed || gen !== setupGeneration) return;
-          const run = activeStore.markRunRecord(sched.id, atMs, initialStatus, note);
-          if (!run) return;
-          void Promise.resolve().then(() => {
-            if (disposed || gen !== setupGeneration) return;
-            return options.onDue!(sched);
-          }).catch((err: unknown) => {
-            if (disposed || gen !== setupGeneration || !store) return;
-            const msg = err instanceof Error ? err.message : String(err);
-            try {
-              activeStore.updateRunStatus(run.id, 'error', redactLocalText(msg).slice(0, 300));
-            } catch {
-              // Ignore if DB closed during shutdown
-            }
-          });
-        };
-        // Missed-run catchup on daemon startup (within 60 minutes)
-        const startupTz = options.getTimeZone?.();
-        const startupNow = currentNow();
-        for (const missed of activeStore.findMissed(startupNow, 60, startupTz)) {
-          dispatchScheduled(missed, startupNow.getTime(), 'missed_catchup', 'Caught up after daemon restart');
-        }
-        activeStore.reconcileExpiredMissed(startupNow, 60);
-        const intervalMs = Math.max(10_000, options.tickIntervalMs ?? 30_000);
-        ticker = setInterval(() => {
-          if (disposed || gen !== setupGeneration) return;
-          const now = currentNow();
-          const nowMs = now.getTime();
-          const due = activeStore.findDue(now, options.getTimeZone?.());
-          for (const sched of due) {
-            dispatchScheduled(sched, nowMs, 'dispatched');
-          }
-        }, intervalMs);
-        (ticker as unknown as { unref?: () => void }).unref?.();
+        ticker = new ScheduleTicker(activeStore, {
+          onDue: options.onDue,
+          getTimeZone: options.getTimeZone,
+          maxTickIntervalMs: options.tickIntervalMs,
+          maxConcurrentRuns: options.maxConcurrentRuns,
+          maxConcurrentPerSchedule: options.maxConcurrentPerSchedule,
+          now: options.now,
+        });
+        ticker.start(true);
+        options.onTickerReady?.(ticker);
       }
       ctx.registerRpc({
         method: 'schedules.create',
         riskClass: 'admin',
-        description: 'Create a cron, one-shot (at), or interval (every) schedule with optional IANA timezone',
+        description: 'Create a cron, one-shot (at), or interval (every) schedule with optional IANA timezone, overlap policy, and projectId',
         inputSchema: createScheduleInputSchema,
-        handler: async (p) => assertActive().create(p),
+        handler: async (p) => {
+          const created = assertActive().create(p);
+          ticker?.reschedule();
+          return created;
+        },
       });
       ctx.registerRpc({
         method: 'schedules.list',
@@ -1018,14 +1706,22 @@ export function createSchedulesModule(
         riskClass: 'admin',
         description: 'Enable or disable a schedule',
         inputSchema: z.object({ id: z.string().min(1), enabled: z.boolean() }),
-        handler: async (p) => ({ ok: assertActive().setEnabled(p.id, p.enabled) }),
+        handler: async (p) => {
+          const ok = assertActive().setEnabled(p.id, p.enabled);
+          ticker?.reschedule();
+          return { ok };
+        },
       });
       ctx.registerRpc({
         method: 'schedules.delete',
         riskClass: 'admin',
         description: 'Delete a schedule',
         inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ deleted: assertActive().delete(p.id) }),
+        handler: async (p) => {
+          const deleted = assertActive().delete(p.id);
+          ticker?.reschedule();
+          return { deleted };
+        },
       });
       ctx.registerTool?.({
         name: 'schedules_list',
@@ -1035,7 +1731,7 @@ export function createSchedulesModule(
         activityLabel: () => 'Listing schedules',
         execute: async (_input, toolCtx) => {
           const s = assertActive();
-          if (options?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) {
+          if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
             return {
               output: 'Non-owner session cannot inspect owner schedules.',
               isError: true,
@@ -1053,16 +1749,17 @@ export function createSchedulesModule(
         description: 'Create a cron, one-shot (at), or interval (every) schedule with optional IANA timezone.',
         riskClass: 'admin',
         inputSchema: createScheduleInputSchema,
-        activityLabel: (i) => `Creating schedule: ${(i as { name?: string }).name ?? ''}`,
+        activityLabel: (i) => redactLocalText(`Creating schedule: ${(i as { name?: string }).name ?? ''}`).slice(0, 120),
         execute: async (i, toolCtx) => {
           const s = assertActive();
-          if (options?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) {
+          if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
             return {
               output: 'Non-owner session cannot create owner schedules.',
               isError: true,
             };
           }
           const created = s.create(i as CreateScheduleInput);
+          ticker?.reschedule();
           return {
             output: `Created schedule ${created.id}: ${created.name} (${formatScheduleSpec(created)})`,
             detail: created.id,
@@ -1091,17 +1788,18 @@ export function createSchedulesModule(
         method: 'schedules.markRun',
         riskClass: 'admin',
         description: 'Record last execution timestamp for a schedule',
-        inputSchema: z.object({ id: z.string().min(1), atMs: z.number().int().positive().optional() }),
-        handler: async (p) => ({ updated: assertActive().markRun(p.id, p.atMs) }),
+        inputSchema: z.object({ id: z.string().min(1), atMs: z.number().int().positive().max(MAX_SCHEDULE_EPOCH_MS).optional() }),
+        handler: async (p) => ({ updated: assertActive().markRun(p.id, p.atMs, 'dispatched', undefined, options?.getTimeZone?.()) }),
       });
     },
     dispose() {
       disposed = true;
       setupGeneration += 1;
       if (ticker) {
-        clearInterval(ticker);
+        ticker.stop();
         ticker = null;
       }
+      options?.onTickerReady?.(null);
       store = null;
     },
   });

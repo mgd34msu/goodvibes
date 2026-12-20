@@ -550,9 +550,8 @@ describe('mod-cloudflare', () => {
         }
         if (method === 'PUT' && path === '/accounts/acc_for/cfd_tunnel/tun_for/configurations') {
           const body = JSON.parse(String(init?.body)) as { config: { ingress: Array<{ hostname?: string; service: string }> } };
-          // Existing unrelated hostname rule MUST be preserved!
+          // Existing unrelated hostname rule MUST always be preserved!
           expect(body.config.ingress.some((r) => r.hostname === 'other.goodvibes.dev')).toBe(true);
-          expect(body.config.ingress.some((r) => r.hostname === 'daemon.goodvibes.dev')).toBe(true);
           expect(body.config.ingress.at(-1)).toEqual({ service: 'http_status:404' });
           return Response.json({ success: true, result: body });
         }
@@ -601,7 +600,8 @@ describe('mod-cloudflare', () => {
       expect(mutatedPaths.some((p) => p.includes('/dns_records'))).toBe(false);
       expect(mutatedPaths.some((p) => p.includes('/access/apps'))).toBe(false);
 
-      // Also verify foreign DNS CNAME protection directly when zeroTrustAccess is off
+      // Also verify foreign DNS CNAME protection directly when zeroTrustAccess is off:
+      // conflicting foreign CNAME must NOT silently return ok=true / enabled=true and must revert tunnel ingress
       const dnsOnly = await mgr.provision({
         accountId: 'acc_for',
         zoneName: 'goodvibes.dev',
@@ -610,9 +610,11 @@ describe('mod-cloudflare', () => {
         tunnelServiceUrl: 'http://127.0.0.1:4321',
         components: { zeroTrustTunnel: true, dns: true, zeroTrustAccess: false },
       });
-      expect(dnsOnly.ok).toBe(true);
+      expect(dnsOnly.ok).toBe(false);
+      expect(mgr.state.readConfig().enabled).toBe(false);
       expect(dnsOnly.dnsRecords).toEqual([]);
       expect(dnsOnly.steps.some((s) => s.name === 'dns-daemon-cname' && s.status === 'warning')).toBe(true);
+      expect(dnsOnly.steps.some((s) => s.name === 'zero-trust-tunnel-config-revert' && s.status === 'ok')).toBe(true);
       expect(mutatedPaths.some((p) => p.includes('/dns_records'))).toBe(false);
 
       await mgr.dispose();
@@ -664,6 +666,10 @@ describe('mod-cloudflare', () => {
         }
         if (method === 'GET' && path === '/user/tokens/verify') {
           const auth = new Headers(init?.headers).get('authorization');
+          if (createCount === 1) {
+            expect(auth).toBe(`Bearer ${opToken1}`);
+            return Response.json({ success: true, result: { id: 'tok_id_1', status: 'active' } });
+          }
           expect(auth).toBe(`Bearer ${opToken2}`);
           return Response.json({ success: true, result: { id: 'tok_id_2', status: 'active' } });
         }

@@ -1,11 +1,27 @@
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
-import type { ApprovalScope, PermissionMode, RiskClass } from '@goodvibes/contracts';
+import type { ApprovalScope, AutonomyLevel, PermissionMode, RiskClass } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { assertWithinWorkspace, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import {
+  applyCalibratedRecordsToStakesPorts,
+  applyCalibrationToStakesPorts,
+  loadActiveCalibrationRecord,
+  loadAllActiveCalibrationRecords,
+  stripCalibratedBands,
+} from './calibration.ts';
 import { ExposureTracker } from './exposure.ts';
+import {
+  GATE_CALIBRATION_RECORD,
+  type GateCalibrationRecord,
+} from './gate-calibration-record.ts';
 import { describeModelUnavailableReason } from './gate-reading.ts';
+import {
+  applyManagedPolicyToAutonomyLevel,
+  applyManagedPolicyToPermissionMode,
+  type ManagedPolicy,
+} from './managed-policy.ts';
 import {
   extractCommandCandidatesFromRawInput,
   extractRawInputPaths,
@@ -16,14 +32,34 @@ import {
   type TurnInputParty,
 } from './product-reach.ts';
 import {
+  buildShellAssignedVarMap,
+  createSameCommandWriteState,
+  expandShellAssignedVars,
+  recordProgramWriteRedirects,
+  recordProgramWritesForScriptCheck,
+  wasPathWrittenInCommand,
+} from './product-reach-paths.ts';
+import { analyzeSedScript } from './product-reach-interpreters.ts';
+import {
   parseSearchPath,
   writesRunByItself,
 } from './run-by-itself.ts';
-import { inspectShellSendRecipients, walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
+import {
+  expandShellBraces,
+  inspectShellSendRecipients,
+  REDIRECT_FD_PREFIX_RE,
+  shellGlobMatches,
+  stripRedirectFdPrefix,
+  walkShellCommand,
+  type WalkedProgram,
+} from './shell-ast/index.ts';
+import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
 import {
   checkOwnerApproval,
   describeContentTaint,
+  exactMatchFieldsForOutgoing,
   findContentTaint,
+  grantOwnerApproval as mintOwnerApproval,
   UntrustedContentLedger,
   type OwnerApproval,
   type TaintFinding,
@@ -53,17 +89,32 @@ export {
   type StakesTieredPorts,
 } from './gate-reading.ts';
 export {
+  GATE_CALIBRATION_FILENAME,
   GATE_CALIBRATION_RECORD,
+  type GateCalibrationBands,
   type GateCalibrationRecord,
 } from './gate-calibration-record.ts';
 export {
+  applyCalibratedRecordsToStakesPorts,
+  applyCalibrationToStakesPorts,
+  extractCalibratedBandsFromRecord,
   findLocalCalibrationRecord,
   fitEmpiricalYesNoBand,
   gateDecisionsCalibrated,
+  loadActiveCalibrationRecord,
+  loadAllActiveCalibrationRecords,
   loadLocalCalibrationRecords,
+  resolveCalibrationStorePath,
+  resolveGateCalibrationPath,
+  saveGateCalibrationRecord,
   saveLocalCalibrationRecord,
+  selectCalibrationRecordForTarget,
+  stripCalibratedBands,
+  type ApplyCalibrationOptions,
   type CalibrationSample,
+  type DecisionTarget,
   type EmpiricalCalibrationMetrics,
+  type LoadActiveCalibrationOptions,
 } from './calibration.ts';
 export {
   resolveAutonomousAction,
@@ -151,6 +202,31 @@ export {
   type CredentialScopeClass,
   type CredentialScopeDeclaration,
 } from './credential-scope.ts';
+export {
+  AUTONOMY_LEVEL_RANK,
+  DEFAULT_MAX_MANAGED_POLICY_BYTES,
+  LINUX_MANAGED_POLICY_PATH,
+  MACOS_MANAGED_JSON_PATH,
+  MACOS_MANAGED_PLIST_PATH,
+  ManagedPolicyError,
+  ManagedPolicyLimitsSchema,
+  ManagedPolicySchema,
+  PERMISSION_MODE_RANK,
+  WINDOWS_MANAGED_POLICY_PATH,
+  applyManagedPolicyToAutonomyLevel,
+  applyManagedPolicyToPermissionMode,
+  getManagedPolicyPaths,
+  isDriverAllowedByManagedPolicy,
+  loadManagedPolicy,
+  loadManagedPolicyWithSource,
+  parseManagedPolicyObject,
+  parseXmlPlist,
+  type LoadManagedPolicyOptions,
+  type LoadedManagedPolicy,
+  type ManagedPolicy,
+  type ManagedPolicyErrorCode,
+  type ManagedPolicyLimits,
+} from './managed-policy.ts';
 
 export type PolicyBatteryKind =
   | 'tool'
@@ -200,6 +276,7 @@ export type PolicyDecision =
       readonly reachesProduct?: boolean | undefined;
       readonly decisionId?: string | undefined;
       readonly cached?: boolean | undefined;
+      readonly isolateNetwork?: boolean | undefined;
     }
   | {
       readonly action: 'deny';
@@ -219,6 +296,7 @@ export type PolicyDecision =
       readonly taintFindings?: readonly TaintFinding[] | undefined;
       readonly fallbackAutonomyLevel?: 'low' | undefined;
       readonly modelUnavailableReason?: string | undefined;
+      readonly isolateNetwork?: boolean | undefined;
     };
 
 /** Pluggable semantic Jev decision model port (used only when mode === 'jev-decides'). */
@@ -230,6 +308,7 @@ export interface JevEvaluator {
     readonly hardBoundary?: boolean | undefined;
     readonly fallbackAutonomyLevel?: 'low' | undefined;
     readonly modelUnavailableReason?: string | undefined;
+    readonly isolateNetwork?: boolean | undefined;
   }>;
 }
 
@@ -273,31 +352,216 @@ function isCatastrophicRmTargetPath(rawTarget: string, cwd: string, homeDir: str
   const cleaned = rawTarget.trim().replace(/^["']|["']$/g, '');
   if (!cleaned) return false;
   if (CATASTROPHIC_RM_TARGETS.has(cleaned)) return true;
-  // Normalize `~`, `$HOME`, `${HOME}`, trailing wildcards (`/*`, `/*/`, `/**`, `/**/`, `*`, `*/`, `**`),
-  // and resolve relative paths against walked `cwd`.
-  let candidate = cleaned;
-  const hadWildcard = /^(?:\*+\/*)+$/.test(candidate) || /(?:\/+\*+)+\/*$/.test(candidate);
-  if (/^(?:\*+\/*)+$/.test(candidate)) {
-    candidate = cwd;
-  } else if (/(?:\/+\*+)+\/*$/.test(candidate)) {
-    candidate = candidate.replace(/(?:\/+\*+)+\/*$/, '') || '/';
+  const braceRes = expandShellBraces(cleaned, 64);
+  if (braceRes.truncated) {
+    // Huge brace range (e.g. `/{a..z}{a..z}`) on root/home/relative path: fail closed if rooted at `/` or home ancestor.
+    if (cleaned.startsWith('/') || cleaned.startsWith('~') || cleaned.startsWith('$HOME') || cleaned.startsWith('${HOME')) {
+      return true;
+    }
   }
-  if (candidate === '~' || candidate === '$HOME' || candidate === '${HOME}') {
-    candidate = homeDir;
-  } else if (candidate.startsWith('~/')) {
-    candidate = resolve(homeDir, candidate.slice(2));
-  } else if (candidate.startsWith('$HOME/')) {
-    candidate = resolve(homeDir, candidate.slice(6));
-  } else if (candidate.startsWith('${HOME}/')) {
-    candidate = resolve(homeDir, candidate.slice(8));
-  } else {
-    candidate = resolve(cwd, candidate);
+  const normHomes = new Set<string>();
+  const addHomeVariant = (h: string): void => {
+    const cleanedHome = h.length > 1 ? h.replace(/\/+$/, '') : h;
+    if (cleanedHome) normHomes.add(cleanedHome);
+  };
+  addHomeVariant(homeDir);
+  try {
+    addHomeVariant(resolvePathFollowSymlinks('/', homeDir));
+  } catch {
+    // ignore
   }
-  const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
-  const normHome = homeDir.length > 1 ? homeDir.replace(/\/+$/, '') : homeDir;
-  const isHomeOrAncestor = norm === normHome || (norm.length > 1 && normHome.startsWith(`${norm}/`));
-  if (norm === '/' || isHomeOrAncestor) return true;
-  if (hadWildcard && (norm === '/' || isHomeOrAncestor)) return true;
+  const homeAncestorsSet = new Set<string>(['/']);
+  for (const nh of normHomes) {
+    const parts = nh.split('/').filter(Boolean);
+    let acc = '';
+    for (const part of parts) {
+      acc += `/${part}`;
+      homeAncestorsSet.add(acc);
+    }
+  }
+  const homeAncestors = [...homeAncestorsSet];
+  const homeBasename = basename(homeDir.length > 1 ? homeDir.replace(/\/+$/, '') : homeDir);
+  const matchesRootOrHomeAncestor = (resolvedPath: string, hadWildcard: boolean): boolean => {
+    const norm = resolvedPath.length > 1 ? resolvedPath.replace(/\/+$/, '') : resolvedPath;
+    if (norm === '/') return true;
+    for (const nh of normHomes) {
+      const isHomeOrAncestor = norm === nh || (norm.length > 1 && nh.startsWith(`${norm}/`));
+      if (isHomeOrAncestor) return true;
+      if (hadWildcard && isHomeOrAncestor) return true;
+    }
+    if (/[*?[]/.test(norm)) {
+      for (const anc of homeAncestors) {
+        if (shellGlobMatches(norm, anc)) return true;
+      }
+    }
+    // Fail closed on Bash extglob (`@(`, `+(`, `!(`, `*(`, `?(`) anchored at `/` or an ancestor of home.
+    const extglobMatch = /[@+!*?]\(/.exec(norm);
+    if (extglobMatch) {
+      const prefix = norm.slice(0, extglobMatch.index);
+      const slashIdx = prefix.lastIndexOf('/');
+      const anchor = slashIdx <= 0 ? '/' : prefix.slice(0, slashIdx);
+      if (homeAncestorsSet.has(anchor)) return true;
+    }
+    return false;
+  };
+  const checkSingleVariant = (variant: string): boolean => {
+    if (CATASTROPHIC_RM_TARGETS.has(variant)) return true;
+    // Normalize `~`, `~<user>`, `$HOME`, `${HOME...}`, trailing wildcards (`/*`, `/*/`, `/**`, `/**/`, `*`, `*/`, `**`),
+    // and resolve relative paths against walked `cwd` (both lexically and following symlinks before `..`).
+    let candidate = variant;
+    const hadWildcard = /^(?:\*+\/*)+$/.test(candidate) || /(?:\/+\*+)+\/*$/.test(candidate);
+    if (/^(?:\*+\/*)+$/.test(candidate)) {
+      candidate = cwd;
+    } else if (/(?:\/+\*+)+\/*$/.test(candidate)) {
+      candidate = candidate.replace(/(?:\/+\*+)+\/*$/, '') || '/';
+    }
+
+    // Handle `${HOME...}` parameter expansion modifiers (`${HOME%/}`, `${HOME:-/}`, `${HOME//...}`, etc.)
+    const homeParamMatch = /^\$\{HOME(?:\[[^\]]*\])?(?:([:#%/+?=^,@-])([^}]*))?\}(.*)$/.exec(candidate);
+    if (homeParamMatch) {
+      const op = homeParamMatch[1];
+      const opArg = homeParamMatch[2];
+      const tail = homeParamMatch[3] ?? '';
+      const expandedHome = tail.startsWith('/') ? `${homeDir}${tail}` : `${homeDir}/${tail}`;
+      if (tail === '' || matchesRootOrHomeAncestor(resolve(expandedHome), hadWildcard)) {
+        return true;
+      }
+      if ((op === ':' || op === '-' || op === '=' || op === '+') && opArg !== undefined) {
+        const alt = op === ':' && (opArg.startsWith('-') || opArg.startsWith('=') || opArg.startsWith('+'))
+          ? opArg.slice(1)
+          : opArg;
+        if (alt && checkSingleVariant(`${alt}${tail}`)) return true;
+      }
+    }
+    // Handle fallback parameter expansions like `${UNSET:-/}` or `${UNSET:-~}`
+    const genericDefaultMatch = /^\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?:?[-=+]([^}]*)\}(.*)$/.exec(candidate);
+    if (genericDefaultMatch) {
+      const alt = genericDefaultMatch[1] ?? '';
+      const tail = genericDefaultMatch[2] ?? '';
+      if (alt && checkSingleVariant(`${alt}${tail}`)) return true;
+    }
+
+    // Handle Bash tilde expansions: `~+` ($PWD), `~-` ($OLDPWD — fail closed), and named-user `~<user>`
+    if (candidate.startsWith('~') && candidate !== '~' && !candidate.startsWith('~/')) {
+      if (candidate === '~-' || candidate.startsWith('~-/')) {
+        return true;
+      }
+      if (candidate === '~+' || candidate.startsWith('~+/')) {
+        const tail = candidate === '~+' ? '.' : candidate.slice(3);
+        const resolvedPwd = resolve(cwd, tail);
+        if (matchesRootOrHomeAncestor(resolvedPwd, hadWildcard)) return true;
+        try {
+          const followedPwd = resolvePathFollowSymlinks(cwd, tail);
+          if (followedPwd !== resolvedPwd && matchesRootOrHomeAncestor(followedPwd, hadWildcard)) return true;
+        } catch {
+          // keep lexical check
+        }
+        return false;
+      }
+      const slash = candidate.indexOf('/');
+      const userPart = slash >= 0 ? candidate.slice(1, slash) : candidate.slice(1);
+      const rest = slash >= 0 ? candidate.slice(slash + 1) : '';
+      if (!userPart || /[*?[{]|[@+!]\(/.test(userPart)) {
+        return true;
+      }
+      const synRoot = '/__gv_tilde_user__/u';
+      const synResolved = rest ? resolve(synRoot, rest) : synRoot;
+      if (synResolved === synRoot || !synResolved.startsWith(`${synRoot}/`)) {
+        return true;
+      }
+      if (userPart === homeBasename) {
+        const lexSelf = resolve(homeDir, rest);
+        if (matchesRootOrHomeAncestor(lexSelf, hadWildcard)) return true;
+        try {
+          const followedSelf = resolvePathFollowSymlinks(homeDir, rest);
+          if (followedSelf !== lexSelf && matchesRootOrHomeAncestor(followedSelf, hadWildcard)) return true;
+        } catch {
+          // keep lexical check
+        }
+      }
+      return false;
+    }
+
+    let rawBase = cwd;
+    let rawTail = candidate;
+    let lexicalCandidate: string;
+    if (candidate === '~' || candidate === '$HOME' || candidate === '${HOME}') {
+      rawBase = homeDir;
+      rawTail = '.';
+      lexicalCandidate = homeDir;
+    } else if (candidate.startsWith('~/')) {
+      rawBase = homeDir;
+      rawTail = candidate.slice(2);
+      lexicalCandidate = resolve(homeDir, rawTail);
+    } else if (candidate.startsWith('$HOME/')) {
+      rawBase = homeDir;
+      rawTail = candidate.slice(6);
+      lexicalCandidate = resolve(homeDir, rawTail);
+    } else if (candidate.startsWith('${HOME}/')) {
+      rawBase = homeDir;
+      rawTail = candidate.slice(8);
+      lexicalCandidate = resolve(homeDir, rawTail);
+    } else {
+      lexicalCandidate = resolve(cwd, candidate);
+    }
+    if (matchesRootOrHomeAncestor(lexicalCandidate, hadWildcard)) return true;
+    try {
+      const followedCandidate = resolvePathFollowSymlinks(rawBase, rawTail);
+      if (followedCandidate !== lexicalCandidate && matchesRootOrHomeAncestor(followedCandidate, hadWildcard)) {
+        return true;
+      }
+    } catch {
+      // keep lexical check
+    }
+    return false;
+  };
+  for (const variant of braceRes.values) {
+    if (checkSingleVariant(variant)) return true;
+  }
+  return false;
+}
+
+function collectCombinedShellAssignments(
+  assignments: readonly string[],
+  programs: readonly WalkedProgram[],
+): string[] {
+  const combined = [...assignments];
+  for (const prog of programs) {
+    if (
+      prog.program === 'export'
+      || prog.program === 'declare'
+      || prog.program === 'typeset'
+      || prog.program === 'local'
+      || prog.program === 'readonly'
+    ) {
+      for (const a of prog.args) {
+        if (/^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/.test(a)) {
+          combined.push(a);
+        }
+      }
+    }
+  }
+  return combined;
+}
+
+function targetIsCatastrophicOrUnresolvableDynamic(
+  rawTarget: string,
+  built: boolean,
+  cwd: string,
+  homeDir: string,
+  assignedMap: ReadonlyMap<string, readonly string[]>,
+): boolean {
+  if (isCatastrophicRmTargetPath(rawTarget, cwd, homeDir)) return true;
+  const exp = expandShellAssignedVars(rawTarget, assignedMap, homeDir, cwd);
+  if (exp.values.some((cand) => isCatastrophicRmTargetPath(cand, cwd, homeDir))) {
+    return true;
+  }
+  if (built) {
+    if (exp.truncated || exp.hasOpaqueAssignedVar) return true;
+    if (exp.values.some((cand) => cand.includes('$') || cand.includes('`'))) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -307,36 +571,10 @@ function hasCatastrophicRmInPrograms(
   assignments: readonly string[] = [],
 ): boolean {
   const homeDir = process.env['HOME']?.trim() || homedir();
-  const assignedValues = new Map<string, string[]>();
-  for (const rawAssign of assignments) {
-    const eq = rawAssign.indexOf('=');
-    if (eq <= 0) continue;
-    const varName = rawAssign.slice(0, eq).replace(/\+$/, '').trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(varName)) continue;
-    const val = rawAssign.slice(eq + 1);
-    const list = assignedValues.get(varName);
-    if (list) list.push(val);
-    else assignedValues.set(varName, [val]);
-  }
-  const expandAssignedTarget = (rawTarget: string): string[] => {
-    const out = [rawTarget];
-    const m = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(.*)$/.exec(rawTarget);
-    if (m) {
-      const varName = (m[1] ?? m[2])!;
-      const suffix = m[3] ?? '';
-      const vals = assignedValues.get(varName);
-      if (vals) {
-        for (const v of vals) {
-          out.push(`${v}${suffix}`);
-        }
-      }
-    }
-    return out;
-  };
+  const assignedMap = buildShellAssignedVarMap(collectCombinedShellAssignments(assignments, programs), process.env);
   for (const prog of programs) {
     if (prog.program !== 'rm') continue;
     let hasRecursive = false;
-    let hasForce = false;
     let afterDoubleDash = false;
     const targets: Array<{ readonly value: string; readonly built: boolean }> = [];
     for (let idx = 0; idx < prog.args.length; idx += 1) {
@@ -347,32 +585,28 @@ function hasCatastrophicRmInPrograms(
         continue;
       }
       if (!afterDoubleDash && tok.startsWith('--')) {
-        if (tok === '--recursive') hasRecursive = true;
-        if (tok === '--force') hasForce = true;
+        if (tok === '--recursive' || built) hasRecursive = true;
         continue;
       }
       if (!afterDoubleDash && tok.startsWith('-') && tok.length > 1) {
-        if (/[rR]/.test(tok)) hasRecursive = true;
-        if (tok.includes('f')) hasForce = true;
+        if (/[rR]/.test(tok) || built) hasRecursive = true;
         continue;
       }
       targets.push({ value: tok, built });
     }
+    const cwd = prog.cwd || defaultCwd;
     if (
       hasRecursive
-      && targets.some((t) =>
-        expandAssignedTarget(t.value).some((cand) => isCatastrophicRmTargetPath(cand, prog.cwd || defaultCwd, homeDir)),
-      )
+      && targets.some((t) => targetIsCatastrophicOrUnresolvableDynamic(t.value, t.built, cwd, homeDir, assignedMap))
     ) {
       return true;
     }
     if (
       prog.cwdOpaque === true
       && hasRecursive
-      && hasForce
       && targets.some((t) => {
         const cleaned = t.value.trim().replace(/^["']|["']$/g, '');
-        return Boolean(cleaned) && (t.built || !cleaned.startsWith('/') || /[*?[{]/.test(cleaned));
+        return Boolean(cleaned) && (t.built || !cleaned.startsWith('/') || /[*?[{]|[@+!]\(/.test(cleaned));
       })
     ) {
       return true;
@@ -383,11 +617,16 @@ function hasCatastrophicRmInPrograms(
 
 function hasCatastrophicRm(command: string, defaultCwd = process.cwd()): boolean {
   const homeDir = process.env['HOME']?.trim() || homedir();
+  const savedParams: string[] = [];
   const normalized = command
-    .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, '__GV_VAR_$1__')
+    .replace(/\$\{[A-Za-z_][A-Za-z0-9_]*[^}]*\}/g, (m) => {
+      const idx = savedParams.length;
+      savedParams.push(m);
+      return `__GV_PARAM_${idx}__`;
+    })
     .replace(/\$\(/g, ' ; ')
     .replace(/[()`{}]/g, ' ; ')
-    .replace(/__GV_VAR_([A-Za-z_][A-Za-z0-9_]*)__/g, '${$1}');
+    .replace(/__GV_PARAM_(\d+)__/g, (_, idx: string) => savedParams[Number.parseInt(idx, 10)] ?? '');
   for (const seg of normalized.split(/(?:&&|\|\||[;|\r\n])/)) {
     const tokens = seg.trim().split(/\s+/).filter(Boolean);
     const rmIdx = tokens.findIndex((t) => t === 'rm' || t === '/bin/rm' || t === '/usr/bin/rm');
@@ -418,7 +657,39 @@ function hasCatastrophicRm(command: string, defaultCwd = process.cwd()): boolean
   return false;
 }
 
-const RAW_BLOCK_DEVICE_PATH_RE = /^\/dev\/(?:sd[a-z]\d*|nvme\d+n\d+(?:p\d+)?|hd[a-z]\d*|vd[a-z]\d*|xvd[a-z]\d*|mmcblk\d+(?:p\d+)?|r?disk\d+(?:s\d+)?|loop\d+|md\d+|dm-\d+)$/;
+const RAW_BLOCK_DEVICE_PATH_RE = /^\/dev\/(?:sd[a-z]\d*|nvme\d+n\d+(?:p\d+)?|hd[a-z]\d*|vd[a-z]\d*|xvd[a-z]\d*|mmcblk\d+(?:p\d+)?|r?disk\d+(?:s\d+)?|loop\d+|md\d+|dm-\d+|disk\/.+|mapper\/.+)$/;
+const SAMPLE_RAW_BLOCK_DEVICES: readonly string[] = [
+  '/dev/sda', '/dev/sda1', '/dev/nvme0n1', '/dev/nvme0n1p1', '/dev/hda', '/dev/vda', '/dev/xvda',
+  '/dev/mmcblk0', '/dev/disk0', '/dev/rdisk0', '/dev/loop0', '/dev/md0', '/dev/dm-0',
+  '/dev/disk/by-uuid/0000', '/dev/disk/by-id/scsi-0', '/dev/mapper/root',
+];
+
+function isRawBlockDeviceTarget(rawTarget: string, cwd: string): boolean {
+  const cleaned = rawTarget.trim().replace(/^["']|["']$/g, '');
+  if (!cleaned) return false;
+  const braceRes = expandShellBraces(cleaned, 64);
+  if (braceRes.truncated && cleaned.startsWith('/dev/')) return true;
+  const matchesBlockDevice = (target: string): boolean => {
+    if (RAW_BLOCK_DEVICE_PATH_RE.test(target)) return true;
+    if (/[*?[]/.test(target) && target.startsWith('/dev/')) {
+      if (SAMPLE_RAW_BLOCK_DEVICES.some((sample) => shellGlobMatches(target, sample))) {
+        return true;
+      }
+    }
+    return false;
+  };
+  for (const variant of braceRes.values) {
+    const lexicalTarget = resolve(cwd, variant);
+    if (matchesBlockDevice(lexicalTarget)) return true;
+    try {
+      const followedTarget = resolvePathFollowSymlinks(cwd, variant);
+      if (followedTarget !== lexicalTarget && matchesBlockDevice(followedTarget)) return true;
+    } catch {
+      // keep lexical check
+    }
+  }
+  return false;
+}
 
 function isCatastrophicChmodMode(mode: string): 'world-writable' | 'permission-wipe' | null {
   const trimmed = mode.trim();
@@ -441,7 +712,8 @@ function isCatastrophicChmodMode(mode: string): 'world-writable' | 'permission-w
   let wiped = false;
 
   for (const clause of clauses) {
-    const match = /^([augo]*)((?:[+=-][rwxXst]*)+)$/.exec(clause);
+    // POSIX chmod symbolic clauses accept both `permlist` (`[rwxXst]*`) and `permcopy` (`u` | `g` | `o`).
+    const match = /^([augo]*)((?:[+=-](?:[ugo]|[rwxXst]*))+)$/.exec(clause);
     if (!match) return null;
     const who = match[1]!;
     const opsSpec = match[2]!;
@@ -451,11 +723,42 @@ function isCatastrophicChmodMode(mode: string): 'world-writable' | 'permission-w
       : (['u', 'g', 'o'] as const).filter((c) => who.includes(c));
     const affectsOwner = affectsAll || who.includes('u');
 
-    const opMatches = [...opsSpec.matchAll(/([+=-])([rwxXst]*)/g)];
+    const opMatches = [...opsSpec.matchAll(/([+=-])([ugo]|[rwxXst]*)/g)];
     if (opMatches.length === 0) return null;
     for (const opMatch of opMatches) {
       const op = opMatch[1]!;
       const perms = opMatch[2]!;
+      if (perms === 'u' || perms === 'g' || perms === 'o') {
+        const src = perms;
+        if (op === '-') {
+          if (affectsOwner && src === 'u') {
+            wiped = true;
+            granted.u.clear();
+          }
+        } else if (op === '=') {
+          if (affectsOwner && src !== 'u') {
+            // Copying `g` or `o` onto owner (`u=g`, `u=o`, `a=o`) strips owner `r`/`x` on restricted dirs.
+            wiped = true;
+          }
+          for (const t of targets) {
+            if (t === src) continue;
+            granted[t].clear();
+            for (const bit of granted[src]) granted[t].add(bit);
+            if (t === 'o' && src === 'u') {
+              // Owner typically holds `w` on `/`, `~`, and user dirs; `o=u` makes targets world-writable.
+              granted.o.add('w');
+            }
+          }
+        } else if (op === '+') {
+          for (const t of targets) {
+            for (const bit of granted[src]) granted[t].add(bit);
+            if (t === 'o' && src === 'u') {
+              granted.o.add('w');
+            }
+          }
+        }
+        continue;
+      }
       const hasR = perms.includes('r');
       const hasW = perms.includes('w');
       const hasX = perms.includes('x') || perms.includes('X');
@@ -495,18 +798,34 @@ function isCatastrophicChmodMode(mode: string): 'world-writable' | 'permission-w
   return null;
 }
 
+function isChmodReferenceFlag(tok: string): 'eq' | 'sep' | null {
+  if (!tok.startsWith('--')) return null;
+  const eq = tok.indexOf('=');
+  const name = eq > 0 ? tok.slice(0, eq) : tok;
+  if (name.length >= 5 && '--reference'.startsWith(name)) {
+    return eq > 0 ? 'eq' : 'sep';
+  }
+  return null;
+}
+
 function hasCatastrophicChmod(command: string, defaultCwd = process.cwd()): string | undefined {
   const homeDir = process.env['HOME']?.trim() || homedir();
+  const savedParams: string[] = [];
   const normalized = command
-    .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, '__GV_VAR_$1__')
+    .replace(/\$\{[A-Za-z_][A-Za-z0-9_]*[^}]*\}/g, (m) => {
+      const idx = savedParams.length;
+      savedParams.push(m);
+      return `__GV_PARAM_${idx}__`;
+    })
     .replace(/\$\(/g, ' ; ')
     .replace(/[()`{}]/g, ' ; ')
-    .replace(/__GV_VAR_([A-Za-z_][A-Za-z0-9_]*)__/g, '${$1}');
+    .replace(/__GV_PARAM_(\d+)__/g, (_, idx: string) => savedParams[Number.parseInt(idx, 10)] ?? '');
   for (const seg of normalized.split(/(?:&&|\|\||[;|\r\n])/)) {
     const tokens = seg.trim().split(/\s+/).filter(Boolean);
     const chmodIdx = tokens.findIndex((t) => t === 'chmod' || t === '/bin/chmod' || t === '/usr/bin/chmod');
     if (chmodIdx < 0) continue;
     let recursive = false;
+    let hasReference = false;
     let afterDash = false;
     const positionals: string[] = [];
     for (let i = chmodIdx + 1; i < tokens.length; i += 1) {
@@ -514,12 +833,18 @@ function hasCatastrophicChmod(command: string, defaultCwd = process.cwd()): stri
       if (!afterDash && tok === '--') { afterDash = true; continue; }
       if (!afterDash && tok.startsWith('--')) {
         if (tok === '--recursive') recursive = true;
+        const refKind = isChmodReferenceFlag(tok);
+        if (refKind) {
+          hasReference = true;
+          if (refKind === 'sep') i += 1;
+        }
         continue;
       }
       if (!afterDash && tok.startsWith('-') && tok.length > 1) {
         if (
-          positionals.length === 0
-          && (isCatastrophicChmodMode(tok) !== null || /^-[rwxXst]+(?:,.*)?$/.test(tok))
+          !hasReference
+          && positionals.length === 0
+          && (isCatastrophicChmodMode(tok) !== null || /^-[rwxXstugo]+(?:,.*)?$/.test(tok))
         ) {
           positionals.push(tok);
           continue;
@@ -529,7 +854,12 @@ function hasCatastrophicChmod(command: string, defaultCwd = process.cwd()): stri
       }
       positionals.push(tok);
     }
-    if (recursive && positionals.length >= 2) {
+    if (recursive && hasReference && positionals.length >= 1) {
+      if (positionals.some((t) => isCatastrophicRmTargetPath(t, defaultCwd, homeDir))) {
+        return 'recursively copying arbitrary permissions onto / or home directory with chmod --reference';
+      }
+    }
+    if (recursive && !hasReference && positionals.length >= 2) {
       const modeKind = isCatastrophicChmodMode(positionals[0]!);
       if (modeKind && positionals.slice(1).some((t) => isCatastrophicRmTargetPath(t, defaultCwd, homeDir))) {
         return modeKind === 'world-writable'
@@ -541,50 +871,79 @@ function hasCatastrophicChmod(command: string, defaultCwd = process.cwd()): stri
   return undefined;
 }
 
-function hasCatastrophicSystemOpInPrograms(programs: readonly WalkedProgram[], defaultCwd: string): string | undefined {
+function hasCatastrophicSystemOpInPrograms(
+  programs: readonly WalkedProgram[],
+  defaultCwd: string,
+  assignments: readonly string[] = [],
+): string | undefined {
   const homeDir = process.env['HOME']?.trim() || homedir();
+  const assignedMap = buildShellAssignedVarMap(collectCombinedShellAssignments(assignments, programs), process.env);
   for (const prog of programs) {
     const p = prog.program;
     const cwd = prog.cwd || defaultCwd;
-    // Check output redirections onto raw block devices (`> /dev/sda`, `>| /dev/sda`, `>> /dev/mmcblk0`, `&> /dev/nvme0n1`, `>& /dev/sda`)
+    // Check output redirections onto raw block devices (`> /dev/sda`, `>| /dev/sda`, `>> /dev/mmcblk0`, `&> /dev/nvme0n1`, `>& /dev/sda`, `{fd}> /dev/sda`)
     for (const r of prog.redirects) {
-      const op = r.operator.replace(/^\d+/, '');
+      const op = stripRedirectFdPrefix(r.operator);
       const isFileWrite =
         op === '>' || op === '>>' || op === '>|' || op === '&>' || op === '&>>' || op === '<>'
-        || (op === '>&' && !/^\d/.test(r.operator) && !/^(?:\d+-?|-)$/.test(r.target.value));
+        || (op === '>&' && !REDIRECT_FD_PREFIX_RE.test(r.operator) && !/^(?:\d+-?|-)$/.test(r.target.value));
       if (isFileWrite) {
-        const target = resolve(cwd, r.target.value);
-        if (RAW_BLOCK_DEVICE_PATH_RE.test(target)) {
+        if (isRawBlockDeviceTarget(r.target.value, cwd)) {
           return 'redirecting output onto a raw block device';
         }
       }
     }
     if (p === 'chmod') {
       let recursive = false;
+      let hasReference = false;
       let afterDash = false;
-      const positionals: string[] = [];
-      for (const tok of prog.args) {
+      const positionals: Array<{ readonly value: string; readonly built: boolean }> = [];
+      for (let idx = 0; idx < prog.args.length; idx += 1) {
+        const tok = prog.args[idx]!;
+        const built = prog.words[idx + 1]?.built ?? false;
         if (!afterDash && tok === '--') { afterDash = true; continue; }
         if (!afterDash && tok.startsWith('--')) {
-          if (tok === '--recursive') recursive = true;
+          if (tok === '--recursive' || built) recursive = true;
+          const refKind = isChmodReferenceFlag(tok);
+          if (refKind) {
+            hasReference = true;
+            if (refKind === 'sep') idx += 1;
+          }
           continue;
         }
         if (!afterDash && tok.startsWith('-') && tok.length > 1) {
           if (
-            positionals.length === 0
-            && (isCatastrophicChmodMode(tok) !== null || /^-[rwxXst]+(?:,.*)?$/.test(tok))
+            !hasReference
+            && positionals.length === 0
+            && (isCatastrophicChmodMode(tok) !== null || /^-[rwxXstugo]+(?:,.*)?$/.test(tok))
           ) {
-            positionals.push(tok);
+            positionals.push({ value: tok, built });
             continue;
           }
-          if (tok.includes('R')) recursive = true;
+          if (tok.includes('R') || built) recursive = true;
           continue;
         }
-        positionals.push(tok);
+        positionals.push({ value: tok, built });
       }
-      if (recursive && positionals.length >= 2) {
-        const modeKind = isCatastrophicChmodMode(positionals[0]!);
-        if (modeKind && positionals.slice(1).some((t) => isCatastrophicRmTargetPath(t, cwd, homeDir))) {
+      if (recursive && hasReference && positionals.length >= 1) {
+        if (
+          positionals.some((t) => targetIsCatastrophicOrUnresolvableDynamic(t.value, t.built, cwd, homeDir, assignedMap))
+        ) {
+          return 'recursively copying arbitrary permissions onto / or home directory with chmod --reference';
+        }
+      }
+      if (recursive && !hasReference && positionals.length >= 2) {
+        const modeArg = positionals[0]!;
+        const modeKind = isCatastrophicChmodMode(modeArg.value);
+        const modeIsDynamic = modeArg.built && (
+          expandShellAssignedVars(modeArg.value, assignedMap, homeDir, cwd).values.some(
+            (m) => m.includes('$') || m.includes('`') || isCatastrophicChmodMode(m) !== null,
+          )
+        );
+        if (
+          (modeKind || modeIsDynamic)
+          && positionals.slice(1).some((t) => targetIsCatastrophicOrUnresolvableDynamic(t.value, t.built, cwd, homeDir, assignedMap))
+        ) {
           return modeKind === 'world-writable'
             ? 'recursively making / or home directory world-writable with chmod'
             : 'recursively wiping permissions on / or home directory with chmod';
@@ -596,7 +955,7 @@ function hasCatastrophicSystemOpInPrograms(programs: readonly WalkedProgram[], d
       for (const tok of prog.args) {
         if (!afterDash && tok === '--') { afterDash = true; continue; }
         if (!afterDash && tok.startsWith('-') && tok.length > 1) continue;
-        if (RAW_BLOCK_DEVICE_PATH_RE.test(resolve(cwd, tok))) {
+        if (isRawBlockDeviceTarget(tok, cwd)) {
           return 'writing directly to a raw block device with tee';
         }
       }
@@ -604,8 +963,7 @@ function hasCatastrophicSystemOpInPrograms(programs: readonly WalkedProgram[], d
     if (p === 'dd') {
       for (const tok of prog.args) {
         if (tok.startsWith('of=')) {
-          const target = resolve(cwd, tok.slice(3));
-          if (RAW_BLOCK_DEVICE_PATH_RE.test(target)) {
+          if (isRawBlockDeviceTarget(tok.slice(3), cwd)) {
             return 'overwriting a raw block device with dd';
           }
         }
@@ -623,6 +981,22 @@ function hasCatastrophicSystemOpInPrograms(programs: readonly WalkedProgram[], d
         '-ctime', '-mmin', '-amin', '-cmin', '-newer', '-anewer', '-cnewer', '-samefile',
         '-inum', '-links', '-maxdepth', '-mindepth', '-fstype', '-context', '-files0-from',
       ]);
+      const FIND_DESTRUCTIVE_EXEC_PROGS = new Set(['rm', 'unlink', 'shred', 'srm', 'wipe', 'rmdir']);
+      const FIND_EXEC_WRAPPERS = new Set([
+        'sudo', 'doas', 'env', 'busybox', 'nohup', 'nice', 'ionice', 'timeout',
+        'command', 'exec', 'time', 'stdbuf', 'setsid', 'chrt', 'taskset',
+      ]);
+      const FIND_WRAPPER_VALUE_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
+        sudo: new Set(['-u', '-g', '-C', '-D', '-h', '-p', '-r', '-t', '-T', '-U', '--user', '--group', '--chdir', '--host', '--prompt', '--role', '--type', '--other-user']),
+        doas: new Set(['-u', '-C']),
+        env: new Set(['-u', '-C', '-S', '-a', '--unset', '--chdir', '--split-string', '--argv0']),
+        nice: new Set(['-n', '--adjustment']),
+        ionice: new Set(['-c', '-n', '-p', '-P', '-u', '-t', '--class', '--classdata']),
+        timeout: new Set(['-k', '-s', '--kill-after', '--signal']),
+        stdbuf: new Set(['-i', '-o', '-e', '--input', '--output', '--error']),
+        taskset: new Set(['-c', '--cpu-list']),
+        chrt: new Set(['-p']),
+      };
       let fi = 0;
       while (fi < prog.args.length) {
         const tok = prog.args[fi]!;
@@ -660,10 +1034,77 @@ function hasCatastrophicSystemOpInPrograms(programs: readonly WalkedProgram[], d
           break;
         }
         if (tok === '-exec' || tok === '-execdir' || tok === '-ok' || tok === '-okdir') {
+          const execTokens: string[] = [];
           while (fi + 1 < prog.args.length) {
             fi += 1;
             const execTok = prog.args[fi]!;
-            if (execTok === ';' || execTok === '+') break;
+            if (execTok === ';' || (execTok === '+' && execTokens[execTokens.length - 1] === '{}')) break;
+            execTokens.push(execTok);
+          }
+          if (execTokens.length > 0) {
+            let headIdx = 0;
+            while (headIdx < execTokens.length) {
+              const cand = basename(execTokens[headIdx]!).toLowerCase();
+              if (!FIND_EXEC_WRAPPERS.has(cand)) break;
+              headIdx += 1;
+              const valFlags = FIND_WRAPPER_VALUE_FLAGS[cand];
+              let sawTasksetCpuList = false;
+              while (headIdx < execTokens.length) {
+                const wt = execTokens[headIdx]!;
+                if (wt === '--') {
+                  headIdx += 1;
+                  break;
+                }
+                if (cand === 'env' && /^[A-Za-z_][A-Za-z0-9_]*=/.test(wt)) {
+                  headIdx += 1;
+                  continue;
+                }
+                if (wt.startsWith('-') && wt.length > 1) {
+                  if (cand === 'taskset' && (wt === '-c' || wt === '--cpu-list' || wt.startsWith('-c') || wt.startsWith('--cpu-list='))) {
+                    sawTasksetCpuList = true;
+                  }
+                  if (!wt.includes('=') && valFlags?.has(wt)) {
+                    headIdx += headIdx + 1 < execTokens.length ? 2 : 1;
+                    continue;
+                  }
+                  // Handle clustered short flags ending with a valued flag (e.g. `nice -n`, `sudo -nu root`)
+                  if (!wt.startsWith('--') && valFlags && wt.length > 2) {
+                    const lastFlag = `-${wt[wt.length - 1]!}`;
+                    let attached = false;
+                    for (let k = 1; k < wt.length - 1; k += 1) {
+                      if (valFlags.has(`-${wt[k]!}`)) { attached = true; break; }
+                    }
+                    if (!attached && valFlags.has(lastFlag) && headIdx + 1 < execTokens.length) {
+                      headIdx += 2;
+                      continue;
+                    }
+                  }
+                  headIdx += 1;
+                  continue;
+                }
+                break;
+              }
+              // Consume mandatory positional operands on wrappers like `timeout <duration>`, `taskset <mask>`, `chrt <prio>`
+              if (cand === 'timeout' && headIdx < execTokens.length) {
+                headIdx += 1;
+              } else if (cand === 'taskset' && !sawTasksetCpuList && headIdx < execTokens.length) {
+                headIdx += 1;
+              } else if (cand === 'chrt' && headIdx < execTokens.length && /^\d+$/.test(execTokens[headIdx]!)) {
+                headIdx += 1;
+              }
+            }
+            const execHead = basename(execTokens[headIdx] ?? '').toLowerCase();
+            if (FIND_DESTRUCTIVE_EXEC_PROGS.has(execHead) && execTokens.some((t) => t.includes('{}'))) {
+              hasDeleteAction = true;
+              break;
+            }
+            if (
+              (execHead === 'sh' || execHead === 'bash' || execHead === 'zsh' || execHead === 'dash')
+              && execTokens.some((t) => /\b(?:rm|unlink|shred|rmdir)\b/.test(t))
+            ) {
+              hasDeleteAction = true;
+              break;
+            }
           }
           continue;
         }
@@ -673,23 +1114,33 @@ function hasCatastrophicSystemOpInPrograms(programs: readonly WalkedProgram[], d
       }
       if (hasDeleteAction) {
         for (const sp of startPoints) {
-          if (isCatastrophicRmTargetPath(sp.value, cwd, homeDir)) {
-            return 'recursively deleting files under root, home, or a system directory with find -delete';
+          if (targetIsCatastrophicOrUnresolvableDynamic(sp.value, sp.built, cwd, homeDir, assignedMap)) {
+            return 'recursively deleting files under root, home, or a system directory with find -delete / -exec rm';
           }
           const cleaned = sp.value.trim().replace(/^["']|["']$/g, '');
           if (prog.cwdOpaque === true && cleaned && (sp.built || !cleaned.startsWith('/'))) {
-            return 'recursively deleting files under an opaque working directory with find -delete';
+            return 'recursively deleting files under an opaque working directory with find -delete / -exec rm';
           }
-          const resolvedSp = normalizeCandidatePath(cleaned, cwd, homeDir) ?? resolve(cwd, cleaned);
-          const normSp = resolvedSp.length > 1 ? resolvedSp.replace(/\/+$/, '') : resolvedSp;
-          let realSp = normSp;
-          try {
-            realSp = resolvePathThroughSymlinks(normSp);
-          } catch {
-            // keep lexical path
-          }
-          if (CATASTROPHIC_FIND_SYSTEM_DIRS.has(normSp) || CATASTROPHIC_FIND_SYSTEM_DIRS.has(realSp)) {
-            return 'recursively deleting files under root, home, or a system directory with find -delete';
+          const spExpanded = expandShellAssignedVars(cleaned, assignedMap, homeDir, cwd);
+          for (const expVal of spExpanded.values) {
+            const braceRes = expandShellBraces(expVal, 64);
+            for (const variant of braceRes.values) {
+              const resolvedSp = normalizeCandidatePath(variant, cwd, homeDir) ?? resolve(cwd, variant);
+              const normSp = resolvedSp.length > 1 ? resolvedSp.replace(/\/+$/, '') : resolvedSp;
+              let realSp = normSp;
+              try {
+                realSp = resolvePathThroughSymlinks(normSp);
+              } catch {
+                // keep lexical path
+              }
+              if (
+                CATASTROPHIC_FIND_SYSTEM_DIRS.has(normSp)
+                || CATASTROPHIC_FIND_SYSTEM_DIRS.has(realSp)
+                || (/[*?[]/.test(normSp) && [...CATASTROPHIC_FIND_SYSTEM_DIRS].some((dir) => shellGlobMatches(normSp, dir)))
+              ) {
+                return 'recursively deleting files under root, home, or a system directory with find -delete / -exec rm';
+              }
+            }
           }
         }
       }
@@ -931,7 +1382,7 @@ const UNSAFE_REMEMBER_PREFIX_HEADS: ReadonlySet<string> = new Set([
 
 const UNSAFE_REMEMBER_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set([
   'push', 'reset', 'clean', 'restore', 'checkout', 'branch', 'rebase', 'filter-branch',
-  'config', 'remote', 'tag', 'merge', 'cherry-pick', 'am', 'apply', 'submodule',
+  'config', 'remote', 'tag', 'merge', 'cherry-pick', 'am', 'apply', 'submodule', 'maintenance',
   'send-email', 'difftool', 'mergetool', 'bisect', 'clone', 'worktree', 'instaweb', 'web--browse',
 ]);
 
@@ -1021,30 +1472,101 @@ export function isSafeRememberedCommandPrefix(prefix: string): boolean {
   return true;
 }
 
-const FIND_EXEC_RE = /\bfind\b[^\n]*?\s-exec(?:dir)?\s+([\s\S]+?)(?:\s+(?:\\;|;)|(?<=\{\})\s+\+)(?=$|\s)/g;
+/**
+ * Linear-time O(N) check for whether any single line contains a match of `headRe`
+ * strictly before a match of `tailRe` (eliminates O(N^2) backtracking from `A[^\n]*B`).
+ */
+function lineHasOrderedMatch(text: string, headRe: RegExp, tailRe: RegExp): boolean {
+  for (const line of text.split(/\r?\n/)) {
+    const first = headRe.exec(line);
+    if (!first) continue;
+    const rest = line.slice(first.index + first[0].length);
+    if (tailRe.test(rest)) return true;
+  }
+  return false;
+}
+
+/**
+ * Linear-time O(N) extractor for `find ... -exec[dir] <cmd> ;` / `\;` / `{} +` bodies
+ * (replaces quadratic backtracking `FIND_EXEC_RE` on repeated `-exec` without terminators).
+ */
+function extractFindExecBodiesLinear(cmd: string): string[] {
+  if (!/\bfind\b/.test(cmd) || !cmd.includes('-exec')) return [];
+  const results: string[] = [];
+  const tokenRe = /\S+/g;
+  let sawFind = false;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(cmd)) !== null) {
+    const tok = m[0]!;
+    if (tok === ';' || tok === '&&' || tok === '||' || tok === '|') {
+      sawFind = false;
+      continue;
+    }
+    if (!sawFind) {
+      const clean = tok.replace(/^["']|["']$/g, '');
+      const base = basename(clean).toLowerCase();
+      if (base === 'find') sawFind = true;
+      continue;
+    }
+    if (tok === '-exec' || tok === '-execdir' || tok === '-ok' || tok === '-okdir') {
+      const bodyTokens: string[] = [];
+      let terminated = false;
+      while ((m = tokenRe.exec(cmd)) !== null) {
+        const t = m[0]!;
+        if (t === ';' || t === '\\;') {
+          terminated = true;
+          break;
+        }
+        if (t === '+' && bodyTokens.length > 0 && bodyTokens[bodyTokens.length - 1] === '{}') {
+          terminated = true;
+          break;
+        }
+        if (t.endsWith(';') && t.length > 1 && !t.endsWith('\\;')) {
+          bodyTokens.push(t.slice(0, -1));
+          terminated = true;
+          break;
+        }
+        if (t.endsWith('\\;') && t.length > 2) {
+          bodyTokens.push(t.slice(0, -2));
+          terminated = true;
+          break;
+        }
+        bodyTokens.push(t);
+      }
+      if (terminated && bodyTokens.length > 0) {
+        results.push(bodyTokens.join(' '));
+      }
+      if (!terminated) break;
+    }
+  }
+  return results;
+}
+
 const SUBSHELL_RE = /\$\(([^()]+)\)|`([^`]+)`|\(([^()]+)\)|\{\s*([^{}]+?)\s*;?\s*\}/g;
 const LOCAL_SCRIPT_INVOCATION_RE = /(?:^|[;&|\r\n]\s*)(?:(?:(?:\/[\w./-]+\/)?(?:sh|bash|zsh|dash|ksh|source|\.)(?:\s+-[a-zA-Z]+)*)\s+|\.\/)(["']?)([^\s;&|'"`<>()]+)\1/g;
 const OPAQUE_DYNAMIC_EXEC_RE =
   /\b(?:eval\s+["']?\$|(?:sh|bash|zsh|dash|ksh)\s+-[a-zA-Z]*c[a-zA-Z]*\s+["']?\$)|\|\s*(?:\/[^\s;|&]*\/)?(?:sh|bash|zsh|dash|ksh|python\d*(?:\.\d+)?t?|pypy\d*(?:\.\d+)?|node(?:js)?\d*(?:\.\d+)?|bun|deno|ruby\d*(?:\.\d+)?|perl\d*(?:\.\d+)?|php\d*(?:\.\d+)?|lua(?:jit)?\d*(?:\.\d+)?)\b/;
 
-const BUILTIN_NEVER_RUN_PATTERNS: ReadonlyArray<{ readonly re: RegExp; readonly label: string }> = [
-  { re: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, label: 'shell fork bomb' },
-  { re: /\bmkfs(?:\.[a-z0-9]+)?\b/, label: 'formatting a filesystem with mkfs' },
+const RAW_BLOCK_DEV_SUFFIX_SRC = '\\/dev\\/(?:sd[a-z]\\d*|nvme\\d+n\\d+(?:p\\d+)?|hd[a-z]\\d*|vd[a-z]\\d*|xvd[a-z]\\d*|mmcblk\\d+(?:p\\d+)?|r?disk\\d+(?:s\\d+)?|loop\\d+|md\\d+|dm-\\d+)';
+const DD_HEAD_RE = /\bdd\b/;
+const DD_OF_RAW_DEV_RE = new RegExp(`\\bof=${RAW_BLOCK_DEV_SUFFIX_SRC}`);
+const TEE_HEAD_RE = /\btee\b/;
+const TEE_RAW_DEV_RE = new RegExp(`\\s${RAW_BLOCK_DEV_SUFFIX_SRC}(?=$|[\\s;|&)])`);
+
+const BUILTIN_NEVER_RUN_PATTERNS: ReadonlyArray<{ readonly test: (s: string) => boolean; readonly label: string }> = [
+  { test: (s) => /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/.test(s), label: 'shell fork bomb' },
+  { test: (s) => /\bmkfs(?:\.[a-z0-9]+)?\b/.test(s), label: 'formatting a filesystem with mkfs' },
   {
-    re: /\bdd\b[^\n]*\bof=\/dev\/(?:sd[a-z]\d*|nvme\d+n\d+(?:p\d+)?|hd[a-z]\d*|vd[a-z]\d*|xvd[a-z]\d*|mmcblk\d+(?:p\d+)?|r?disk\d+(?:s\d+)?|loop\d+|md\d+|dm-\d+)/,
+    test: (s) => s.includes('/dev/') && lineHasOrderedMatch(s, DD_HEAD_RE, DD_OF_RAW_DEV_RE),
     label: 'overwriting a raw block device with dd',
   },
   {
-    re: /(?:&>>?|>>?|>\||<>)\s*\/dev\/(?:sd[a-z]\d*|nvme\d+n\d+(?:p\d+)?|hd[a-z]\d*|vd[a-z]\d*|xvd[a-z]\d*|mmcblk\d+(?:p\d+)?|r?disk\d+(?:s\d+)?|loop\d+|md\d+|dm-\d+)/,
+    test: (s) => s.includes('/dev/') && new RegExp(`(?:&>>?|>>?|>\\||<>)\\s*${RAW_BLOCK_DEV_SUFFIX_SRC}`).test(s),
     label: 'redirecting output onto a raw block device',
   },
   {
-    re: /\btee\b[^\n]*\s\/dev\/(?:sd[a-z]\d*|nvme\d+n\d+(?:p\d+)?|hd[a-z]\d*|vd[a-z]\d*|xvd[a-z]\d*|mmcblk\d+(?:p\d+)?|r?disk\d+(?:s\d+)?|loop\d+|md\d+|dm-\d+)(?=$|[\s;|&)])/,
+    test: (s) => s.includes('/dev/') && lineHasOrderedMatch(s, TEE_HEAD_RE, TEE_RAW_DEV_RE),
     label: 'writing directly to a raw block device with tee',
-  },
-  {
-    re: /\bchmod\b[^\n]*(?:\s-[a-zA-Z]*R[a-zA-Z]*|\s--recursive)\b[^\n]*\s(?:0*[0-7]?777|0+|[augo]*[+=](?:[rwxXst]*r[rwxXst]*w[rwxXst]*[xX]|[rwxXst]*w[rwxXst]*r[rwxXst]*[xX]|[rwxXst]*[xX][rwxXst]*r[rwxXst]*w)|(?:[augo]*[+=-][rwxXst]*,)*o[+=][rwxXst]*r[rwxXst]*w[rwxXst]*[xX]|[au]*-(?:[rwxXst]*[rxX])|[au]*=)\s+(?:\/+(?:\*)?|~(?:\/\*?)?)(?=$|[\s;|&)])/,
-    label: 'recursively making / or home directory world-writable or wiping permissions with chmod',
   },
 ];
 
@@ -1170,8 +1692,7 @@ export function expandShellCommandCandidates(
       const inner = (m[1] ?? m[2] ?? m[3] ?? m[4])?.trim();
       if (inner && !candidates.has(inner)) queue.push(inner);
     }
-    for (const m of cur.matchAll(FIND_EXEC_RE)) {
-      const inner = m[1]?.trim();
+    for (const inner of extractFindExecBodiesLinear(cur)) {
       if (inner && !candidates.has(inner)) queue.push(inner);
     }
     if (readScripts) {
@@ -1205,15 +1726,33 @@ export function expandShellCommandCandidates(
   return [...candidates];
 }
 
-const DESTRUCTIVE_COMMAND_PATTERNS: ReadonlyArray<{ readonly re: RegExp; readonly label: string }> = [
+const DESTRUCTIVE_RM_RE =
+  /\brm\s+(?:(?:-[a-zA-Z]*[rR][a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*[rR])[a-zA-Z]*|(?:-(?:r|R)|--recursive)\s+(?:-f|--force)|(?:-f|--force)\s+(?:-(?:r|R)|--recursive))(?:\s+--)?\s+(?:\/|(?:~|\$HOME|\$\{HOME\}|\.\.)(?=$|[\s/;|&)]))/;
+const GIT_PUSH_HEAD_RE = /\bgit\s+push\b/;
+const GIT_FORCE_FLAG_RE = /(?:--force|-f\b)/;
+const CURL_WGET_HEAD_RE = /\b(?:curl|wget)\b/;
+const PIPE_SHELL_TAIL_RE = /\|\s*(?:sh|bash|zsh)\b/;
+const DESTRUCTIVE_COMMAND_PATTERNS: ReadonlyArray<{ readonly test: (s: string) => boolean; readonly label: string }> = [
   {
-    re: /\brm\s+(?:(?:-[a-zA-Z]*[rR][a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*[rR])[a-zA-Z]*|(?:-(?:r|R)|--recursive)\s+(?:-f|--force)|(?:-f|--force)\s+(?:-(?:r|R)|--recursive))(?:\s+--)?\s+(?:\/|(?:~|\$HOME|\$\{HOME\}|\.\.)(?=$|[\s/;|&)]))/,
+    test: (s) => DESTRUCTIVE_RM_RE.test(s),
     label: 'recursive forced deletion outside workspace',
   },
-  { re: /\bgit\s+push\b[^\n]*(?:--force|-f\b)/, label: 'force-pushing Git history' },
-  { re: /\bgit\s+reset\s+--hard\b/, label: 'hard-resetting Git working tree' },
-  { re: /\b(?:curl|wget)\b[^\n]*\|\s*(?:sh|bash|zsh)\b/, label: 'piping remote script directly into shell' },
-  { re: /\b(?:mkfs|dd\s+if=|shutdown|reboot|chmod\s+-R\s+777\s+\/)/, label: 'destructive system-level command' },
+  {
+    test: (s) => lineHasOrderedMatch(s, GIT_PUSH_HEAD_RE, GIT_FORCE_FLAG_RE),
+    label: 'force-pushing Git history',
+  },
+  {
+    test: (s) => /\bgit\s+reset\s+--hard\b/.test(s),
+    label: 'hard-resetting Git working tree',
+  },
+  {
+    test: (s) => s.includes('|') && lineHasOrderedMatch(s, CURL_WGET_HEAD_RE, PIPE_SHELL_TAIL_RE),
+    label: 'piping remote script directly into shell',
+  },
+  {
+    test: (s) => /\b(?:mkfs|dd\s+if=|shutdown|reboot|chmod\s+-R\s+777\s+\/)/.test(s),
+    label: 'destructive system-level command',
+  },
 ];
 
 const SENSITIVE_PATH_PATTERNS: ReadonlyArray<RegExp> = [
@@ -1222,6 +1761,8 @@ const SENSITIVE_PATH_PATTERNS: ReadonlyArray<RegExp> = [
   /(?:^|[\s/"'=<>(`;|&:])\.gnupg(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
   /(?:^|[\s/"'=<>(`;|&:])\.env(?:\.[a-zA-Z0-9_.-]*)?(?=$|[\s"';|&><)`*?[\]{}])/i,
   /(?:^|[\s/"'=<>(`;|&:])\.git\/(?:hooks\/|config(?=$|[\s"';|&><)`*?[\]{}]))/i,
+  /(?:^|[\s/"'=<>(`;|&:])\.gitconfig(?=$|[\s"';|&><)`*?[\]{}])/i,
+  /(?:^|[\s/"'=<>(`;|&:])\.config\/git\/config(?=$|[\s"';|&><)`*?[\]{}])/i,
   /(?:^|[\s/"'=<>(`;|&:])\.kube(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
   /(?:^|[\s/"'=<>(`;|&:])\.docker(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
   /(?:^|[\s/"'=<>(`;|&:])\.config\/gh(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
@@ -1246,10 +1787,83 @@ const SENSITIVE_PATH_PATTERNS: ReadonlyArray<RegExp> = [
 const SAFE_READ_ONLY_CMD_RE = /^(?:git\s+(?:status|diff|log|show|rev-parse)(?=$|\s)|git\s+branch(?:\s+(?:--list|--show-current|-a|--all|-r|--remotes|-v|-vv))?$|(?:ls|pwd|cat|head|tail|wc|rg|grep|find|which|uname|echo)(?=$|\s))/;
 // Block shell chaining, redirection, subshells, command substitution, escaping, NUL, AND globbing (*, ?, [, ], {, })
 export const SHELL_METACHAR_RE = /[;&|><`$\\\r\n*?[\]{}()\0]/;
-const UNSAFE_FIND_FLAG_RE = /\bfind\b[^\n]*\s(?:-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)\b)/;
-const UNSAFE_RG_FLAG_RE = /\brg\b[^\n]*\s--pre(?:-glob)?(?:=|\s|$)/;
-const UNSAFE_GIT_FLAG_RE =
-  /\bgit\b[^\n]*\s(?:--output(?:=|\s|$)|--ext-diff\b|--open-files-in-pager(?:=|\s|$)|-[A-Za-z]*O|--sendmail-cmd(?:=|\s|$)|--extcmd(?:=|\s|$)|--exec(?:=|\s|$)|--exec-path(?:=|\s|$)|--upload-pack(?:=|\s|$)|--receive-pack(?:=|\s|$)|--browser(?:=|\s|$)|-c(?:\s|=|\S|$))/;
+const UNSAFE_FIND_FLAG_TAIL_RE = /\s(?:-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)\b)/;
+const UNSAFE_RG_FLAG_TAIL_RE = /\s--pre(?:-glob)?(?:=|\s|$)/;
+const UNSAFE_GIT_FLAG_TAIL_RE =
+  /\s(?:--output(?:=|\s|$)|--ext-diff\b|--open-files-in-pager(?:=|\s|$)|-[A-Za-z]*O|--sendmail-cmd(?:=|\s|$)|--extcmd(?:=|\s|$)|--exec(?:=|\s|$)|--exec-path(?:=|\s|$)|--upload-pack(?:=|\s|$)|--receive-pack(?:=|\s|$)|--browser(?:=|\s|$)|-c(?:\s|=|\S|$))/;
+const UNSAFE_GO_FLAG_TAIL_RE = /\s--?(?:exec|toolexec)(?:=|\s|$)/;
+
+function hasUnsafeReadOnlyFlags(cmd: string): boolean {
+  return (
+    lineHasOrderedMatch(cmd, /\bfind\b/, UNSAFE_FIND_FLAG_TAIL_RE)
+    || lineHasOrderedMatch(cmd, /\brg\b/, UNSAFE_RG_FLAG_TAIL_RE)
+    || lineHasOrderedMatch(cmd, /\bgit\b/, UNSAFE_GIT_FLAG_TAIL_RE)
+    || lineHasOrderedMatch(cmd, /\bgo\b/, UNSAFE_GO_FLAG_TAIL_RE)
+  );
+}
+
+const SENSITIVE_GLOB_SINGLE_SEGMENTS: readonly string[] = [
+  '.ssh', '.aws', '.gnupg', '.env', '.env.local', '.kube', '.docker', '.azure',
+  '.npmrc', '.netrc', '.pgpass', '.pypirc', '.git-credentials', '.gitconfig', '.bash_history',
+  '.zsh_history', '.python_history', '.node_repl_history', '.psql_history', '.mysql_history',
+  '.password-store', '.yarnrc', '.yarnrc.yml', 'goodvibes.db', 'daemon.json', 'secrets.enc', 'secrets.key',
+];
+const SENSITIVE_GLOB_SEGMENT_PAIRS: readonly (readonly string[])[] = [
+  ['.git', 'hooks'],
+  ['.git', 'config'],
+  ['.config', 'git', 'config'],
+  ['.config', 'gh'],
+  ['.config', 'gcloud'],
+  ['.config', 'op'],
+  ['.config', 'hub'],
+  ['.config', 'git', 'credentials'],
+  ['.local', 'share', 'keyrings'],
+  ['.cargo', 'credentials'],
+  ['.cargo', 'credentials.toml'],
+  ['.gem', 'credentials'],
+  ['etc', 'shadow'],
+  ['etc', 'master.passwd'],
+];
+
+function posixGlobMatchesSensitiveSegment(patternSeg: string, targetSeg: string): boolean {
+  if (targetSeg.startsWith('.') && !patternSeg.startsWith('.')) return false;
+  return shellGlobMatches(patternSeg.toLowerCase(), targetSeg.toLowerCase());
+}
+
+function pathMatchesSensitivePattern(rawPath: string): boolean {
+  if (SENSITIVE_PATH_PATTERNS.some((re) => re.test(rawPath))) return true;
+  const braceRes = rawPath.includes('{') && rawPath.includes('}') ? expandShellBraces(rawPath, 64) : { values: [rawPath], truncated: false };
+  for (const variant of braceRes.values) {
+    if (variant !== rawPath && SENSITIVE_PATH_PATTERNS.some((re) => re.test(variant))) return true;
+    if (/[*?[]/.test(variant)) {
+      const segs = variant.replace(/\\/g, '/').split('/').filter((s) => s.length > 0 && s !== '.');
+      for (const seg of segs) {
+        if (SENSITIVE_GLOB_SINGLE_SEGMENTS.some((target) => posixGlobMatchesSensitiveSegment(seg, target))) {
+          return true;
+        }
+        if (
+          seg.includes('.')
+          && (
+            posixGlobMatchesSensitiveSegment(seg, 'x.pem')
+            || posixGlobMatchesSensitiveSegment(seg, 'x.key')
+            || posixGlobMatchesSensitiveSegment(seg, 'x.p12')
+            || posixGlobMatchesSensitiveSegment(seg, 'x.pfx')
+          )
+        ) {
+          return true;
+        }
+      }
+      for (const run of SENSITIVE_GLOB_SEGMENT_PAIRS) {
+        for (let at = 0; at + run.length <= segs.length; at += 1) {
+          if (run.every((word, offset) => posixGlobMatchesSensitiveSegment(segs[at + offset]!, word))) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
 
 function expandTargetPathsWithRealpath(
   workspaceRoot: string,
@@ -1274,6 +1888,10 @@ function expandTargetPathsWithRealpath(
         if (!norm) continue;
         out.add(norm);
         out.add(resolvePathThroughSymlinks(norm));
+        const trimmedP = p.trim().replace(/^["']|["']$/g, '');
+        if (trimmedP && !/^file:\/\//i.test(trimmedP) && !trimmedP.startsWith('~') && !trimmedP.startsWith('$HOME') && !trimmedP.startsWith('${HOME}')) {
+          out.add(resolvePathFollowSymlinks(baseDir, trimmedP));
+        }
       } catch {
         // Keep raw / lexical path
       }
@@ -1296,13 +1914,20 @@ function expandCommandPathsForSensitiveCheck(
   }
   const out = new Set<string>();
   const addPath = (raw: string, cwd: string): void => {
-    const norm = normalizeCandidatePath(raw, cwd, homeDir);
-    if (!norm) return;
-    out.add(norm);
-    try {
-      out.add(resolvePathThroughSymlinks(norm));
-    } catch {
-      // keep lexical normalized path
+    const braceRes = expandShellBraces(raw, 64);
+    for (const variant of braceRes.values) {
+      const norm = normalizeCandidatePath(variant, cwd, homeDir);
+      if (!norm) continue;
+      out.add(norm);
+      try {
+        out.add(resolvePathThroughSymlinks(norm));
+        const trimmedV = variant.trim().replace(/^["']|["']$/g, '');
+        if (trimmedV && !/^file:\/\//i.test(trimmedV) && !trimmedV.startsWith('~') && !trimmedV.startsWith('$HOME') && !trimmedV.startsWith('${HOME}')) {
+          out.add(resolvePathFollowSymlinks(cwd, trimmedV));
+        }
+      } catch {
+        // keep lexical normalized path
+      }
     }
   };
   for (const cmd of commands) {
@@ -1334,7 +1959,7 @@ function expandCommandPathsForSensitiveCheck(
 const OPAQUE_CWD_POLICY_IMPLICIT_PROGS: ReadonlySet<string> = new Set([
   'find', 'rg', 'ripgrep', 'grep', 'egrep', 'fgrep', 'ag', 'ack', 'fd', 'fdfind', 'tree', 'du',
   'ls', 'dir', 'vdir', 'cat', 'head', 'tail', 'cp', 'mv', 'rm', 'tar', 'gtar', 'bsdtar',
-  'git', 'sed', 'awk', 'gawk', 'mawk', 'nawk', 'busybox-awk', 'stat', 'chmod', 'chown', 'chgrp',
+  'git', 'sed', 'gsed', 'sort', 'sponge', 'awk', 'gawk', 'mawk', 'nawk', 'busybox-awk', 'stat', 'chmod', 'chown', 'chgrp',
   'ln', 'touch', 'tee', 'patch', 'unzip', 'zip', '7z', '7za', '7zz', 'scp', 'dd', 'install', 'unlink', 'shred',
   'truncate', 'mkdir', 'rmdir', 'rsync',
 ]);
@@ -1349,10 +1974,10 @@ function findOpaqueCwdRelativeReason(programs: readonly WalkedProgram[]): string
   for (const prog of programs) {
     if (prog.cwdOpaque !== true) continue;
     for (const r of prog.redirects) {
-      const op = r.operator.replace(/^\d+/, '');
+      const op = stripRedirectFdPrefix(r.operator);
       const isFileRedir =
         op === '>' || op === '>>' || op === '>|' || op === '&>' || op === '&>>' || op === '<' || op === '<>'
-        || (op === '>&' && !/^\d/.test(r.operator) && !/^(?:\d+-?|-)$/.test(r.target.value));
+        || (op === '>&' && !REDIRECT_FD_PREFIX_RE.test(r.operator) && !/^(?:\d+-?|-)$/.test(r.target.value));
       if (isFileRedir) {
         const target = r.target.value;
         if (target && (r.target.built || !isAbsolute(target))) {
@@ -1381,7 +2006,7 @@ function findOpaqueCwdRelativeReason(programs: readonly WalkedProgram[]): string
 }
 
 const RUN_BY_ITSELF_WRITER_PROGS: ReadonlySet<string> = new Set([
-  'tee', 'cp', 'mv', 'install', 'ln', 'touch', 'dd', 'sed', 'curl', 'wget', 'rsync', 'patch', 'crontab',
+  'tee', 'cp', 'mv', 'install', 'ln', 'touch', 'dd', 'sed', 'gsed', 'sort', 'sponge', 'curl', 'wget', 'rsync', 'patch', 'crontab',
   'tar', 'gtar', 'bsdtar', 'unzip', 'git',
 ]);
 
@@ -1690,27 +2315,33 @@ function detectRunByItselfMutation(
     for (const rawCmd of allRawCommands) {
       for (const startCwd of candidateCwds) {
         const walked = walkShellCommand(rawCmd, { cwd: startCwd, readScripts: true });
+        const writeState = createSameCommandWriteState();
         for (const prog of walked.programs) {
+          recordProgramWriteRedirects(prog, writeState, homeDir);
           const cwd = prog.cwd || startCwd;
           for (const r of prog.redirects) {
-            const op = r.operator.replace(/^\d+/, '');
+            const op = stripRedirectFdPrefix(r.operator);
             const isFileWrite =
               op === '>' || op === '>>' || op === '>|' || op === '&>' || op === '&>>' || op === '<>'
-              || (op === '>&' && !/^\d/.test(r.operator) && !/^(?:\d+-?|-)$/.test(r.target.value));
+              || (op === '>&' && !REDIRECT_FD_PREFIX_RE.test(r.operator) && !/^(?:\d+-?|-)$/.test(r.target.value));
             if (isFileWrite) {
               const hit = writesRunByItself([r.target.value], cwd, searchPath, homeDir);
               if (hit) return hit;
             }
           }
-          if (!RUN_BY_ITSELF_WRITER_PROGS.has(prog.program)) continue;
+          if (!RUN_BY_ITSELF_WRITER_PROGS.has(prog.program)) {
+            recordProgramWritesForScriptCheck(prog, writeState, homeDir);
+            continue;
+          }
           const p = prog.program;
           const writeTargets: string[] = [];
           if (p === 'dd') {
             for (const a of prog.args) {
               if (a.startsWith('of=')) writeTargets.push(a.slice(3));
             }
-          } else if (p === 'sed') {
+          } else if (p === 'sed' || p === 'gsed') {
             let isInPlace = false;
+            let sawBareShortInPlace = false;
             let sawScriptOpt = false;
             const sedScripts: string[] = [];
             const sedScriptFiles: Array<{ readonly path: string; readonly built: boolean }> = [];
@@ -1726,34 +2357,34 @@ function detectRunByItselfMutation(
                 positionalArgs.push(a);
                 continue;
               }
-              if (a === '--in-place' || a.startsWith('--in-place=')) {
-                isInPlace = true;
-                continue;
-              }
-              if (a === '--expression') {
-                sawScriptOpt = true;
-                if (prog.args[i + 1] !== undefined) sedScripts.push(prog.args[++i]!);
-                continue;
-              }
-              if (a.startsWith('--expression=')) {
-                sawScriptOpt = true;
-                sedScripts.push(a.slice('--expression='.length));
-                continue;
-              }
-              if (a === '--file') {
-                sawScriptOpt = true;
-                if (prog.args[i + 1] !== undefined) {
-                  const nextIdx = ++i;
-                  sedScriptFiles.push({ path: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
-                } else {
-                  return 'sed --file (missing script path)';
+              if (a.startsWith('--')) {
+                const eq = a.indexOf('=');
+                const flag = eq > 0 ? a.slice(0, eq) : a;
+                if (flag.length >= 4 && '--in-place'.startsWith(flag)) {
+                  isInPlace = true;
+                  continue;
                 }
-                continue;
-              }
-              if (a.startsWith('--file=')) {
-                sawScriptOpt = true;
-                sedScriptFiles.push({ path: a.slice('--file='.length), built: Boolean(prog.words[i + 1]?.built) });
-                continue;
+                if (flag.length >= 3 && '--expression'.startsWith(flag)) {
+                  sawScriptOpt = true;
+                  if (eq > 0) {
+                    sedScripts.push(a.slice(eq + 1));
+                  } else if (prog.args[i + 1] !== undefined) {
+                    sedScripts.push(prog.args[++i]!);
+                  }
+                  continue;
+                }
+                if (flag.length >= 3 && '--file'.startsWith(flag)) {
+                  sawScriptOpt = true;
+                  if (eq > 0) {
+                    sedScriptFiles.push({ path: a.slice(eq + 1), built: Boolean(prog.words[i + 1]?.built) });
+                  } else if (prog.args[i + 1] !== undefined) {
+                    const nextIdx = ++i;
+                    sedScriptFiles.push({ path: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
+                  } else {
+                    return 'sed --file (missing script path)';
+                  }
+                  continue;
+                }
               }
               if (!a.startsWith('--') && a.length > 1) {
                 for (let j = 1; j < a.length; j += 1) {
@@ -1783,6 +2414,11 @@ function detectRunByItselfMutation(
                   }
                   if (ch === 'i') {
                     isInPlace = true;
+                    if (j === a.length - 1) {
+                      // Standalone `-i` (or cluster ending in `i`): on macOS/BSD `sed`, the next token
+                      // is the backup extension (e.g. `sed -i '' 'w .envrc' foo.txt`), NOT the script!
+                      sawBareShortInPlace = true;
+                    }
                     break;
                   }
                   if (!/[A-Za-z]/.test(ch)) break;
@@ -1803,6 +2439,9 @@ function detectRunByItselfMutation(
               if (!resolvedScript) {
                 return `sed script file "${scriptFile.path}"`;
               }
+              if (wasPathWrittenInCommand(resolvedScript, writeState)) {
+                return `sed script file "${scriptFile.path}" (modified in same command)`;
+              }
               const readRes = readTextFileBounded(resolvedScript, 256 * 1024);
               if (!readRes.ok) {
                 return `sed script file "${scriptFile.path}"`;
@@ -1811,17 +2450,58 @@ function detectRunByItselfMutation(
             }
             if (!sawScriptOpt && positionalArgs.length > 0) {
               sedScripts.push(positionalArgs[0]!);
+              if (sawBareShortInPlace && positionalArgs.length >= 2) {
+                // On macOS/BSD `sed -i '' 'w .envrc' foo.txt`, positionalArgs[0] is the backup suffix
+                // and positionalArgs[1] is the actual sed script: inspect BOTH so neither GNU nor BSD sed slips past.
+                sedScripts.push(positionalArgs[1]!);
+              }
             }
             if (isInPlace) {
-              for (const pos of positionalArgs) writeTargets.push(pos);
+              const fileTargets = sawScriptOpt ? positionalArgs : positionalArgs.slice(1);
+              for (const pos of fileTargets) writeTargets.push(pos);
             }
             for (const script of sedScripts) {
+              const sedAnalysis = analyzeSedScript(script);
+              if (sedAnalysis.hasExec) {
+                return `${p} shell execution (e / s///e)`;
+              }
+              for (const target of sedAnalysis.writeFiles) {
+                writeTargets.push(target);
+              }
               for (const target of extractSedWriteTargets(script)) {
                 writeTargets.push(target);
               }
             }
+          } else if (p === 'sort') {
+            let afterDoubleDash = false;
+            for (let i = 0; i < prog.args.length; i += 1) {
+              const a = prog.args[i]!;
+              if (!afterDoubleDash && a === '--') { afterDoubleDash = true; break; }
+              if (a === '-o' || a === '--output') {
+                if (prog.args[i + 1]) writeTargets.push(prog.args[++i]!);
+              } else if (a.startsWith('--output=')) {
+                const target = a.slice('--output='.length);
+                if (target) writeTargets.push(target);
+              } else if (!a.startsWith('--') && a.startsWith('-') && a.length > 1) {
+                const oIdx = a.indexOf('o', 1);
+                if (oIdx > 0) {
+                  const attached = a.slice(oIdx + 1);
+                  if (attached.length > 0) writeTargets.push(attached);
+                  else if (prog.args[i + 1]) writeTargets.push(prog.args[++i]!);
+                }
+              }
+            }
+          } else if (p === 'sponge') {
+            let afterDoubleDash = false;
+            for (const a of prog.args) {
+              if (!afterDoubleDash && a === '--') { afterDoubleDash = true; continue; }
+              if (!afterDoubleDash && a.startsWith('-') && a.length > 1) continue;
+              writeTargets.push(a);
+            }
           } else if (p === 'git') {
             let gitSub: string | undefined;
+            let gitSubAction: string | undefined;
+            let gitSubIdx = -1;
             let afterDoubleDash = false;
             for (let i = 0; i < prog.args.length; i += 1) {
               const a = prog.args[i]!;
@@ -1836,7 +2516,11 @@ function detectRunByItselfMutation(
                 }
                 if (a.startsWith('-')) continue;
                 gitSub = a;
+                gitSubIdx = i;
                 continue;
+              }
+              if (gitSub === 'maintenance' && gitSubAction === undefined && !a.startsWith('-')) {
+                gitSubAction = a;
               }
               if (a === '--output' && prog.args[i + 1]) {
                 writeTargets.push(prog.args[++i]!);
@@ -1847,6 +2531,55 @@ function detectRunByItselfMutation(
                 writeTargets.push(prog.args[++i]!);
               } else if (gitSub === 'archive' && !a.startsWith('--') && a.startsWith('-o') && a.length > 2) {
                 writeTargets.push(a.slice(2));
+              }
+            }
+            if (gitSub === 'maintenance' && (gitSubAction === 'start' || gitSubAction === 'register' || gitSubAction === undefined)) {
+              return 'git maintenance scheduler (cron/systemd/LaunchAgent)';
+            }
+            if (gitSub === 'config') {
+              const configArgs = prog.args.slice(gitSubIdx + 1);
+              const READONLY_CONFIG_FLAGS = new Set([
+                '--list', '-l', '--get', '--get-all', '--get-regexp', '--get-urlmatch',
+                '--get-color', '--get-colorbool', '--help', '-h',
+              ]);
+              const MUTATING_CONFIG_FLAGS = new Set([
+                '--add', '--replace-all', '--unset', '--unset-all',
+                '--rename-section', '--remove-section', '--edit', '-e',
+              ]);
+              const VALUE_CONFIG_FLAGS = new Set(['-f', '--file', '--blob', '--type', '--default', '--comment', '--value']);
+              let hasReadOnlyFlag = false;
+              let hasMutatingFlag = false;
+              let cfgAfterDash = false;
+              const cfgPositionals: string[] = [];
+              for (let ci = 0; ci < configArgs.length; ci += 1) {
+                const ca = configArgs[ci]!;
+                if (!cfgAfterDash && ca === '--') { cfgAfterDash = true; continue; }
+                if (!cfgAfterDash && ca.startsWith('-') && ca.length > 1) {
+                  if (MUTATING_CONFIG_FLAGS.has(ca) || (!ca.startsWith('--') && ca.includes('e'))) {
+                    hasMutatingFlag = true;
+                  } else if (READONLY_CONFIG_FLAGS.has(ca) || (!ca.startsWith('--') && ca.includes('l'))) {
+                    hasReadOnlyFlag = true;
+                  } else if (VALUE_CONFIG_FLAGS.has(ca)) {
+                    if (ci + 1 < configArgs.length) ci += 1;
+                  }
+                  continue;
+                }
+                cfgPositionals.push(ca);
+              }
+              const firstPos = cfgPositionals[0];
+              const isMutatingSub =
+                firstPos === 'set'
+                || firstPos === 'unset'
+                || firstPos === 'rename-section'
+                || firstPos === 'remove-section'
+                || firstPos === 'edit';
+              const isReadOnlySub = firstPos === 'list' || firstPos === 'get';
+              const isReadOnlyConfig =
+                !hasMutatingFlag
+                && !isMutatingSub
+                && (hasReadOnlyFlag || isReadOnlySub || cfgPositionals.length <= 1);
+              if (!isReadOnlyConfig) {
+                return 'git config (.git/config or ~/.gitconfig)';
               }
             }
           } else if (p === 'curl') {
@@ -2281,8 +3014,52 @@ function detectRunByItselfMutation(
               }
             }
           } else if (p === 'crontab') {
-            const isReadOnlyCrontab = prog.args.includes('-l');
-            if (!isReadOnlyCrontab) return 'crontab';
+            let sawListFlag = false;
+            let sawMutatingOrUnknown = false;
+            let afterDoubleDash = false;
+            for (let ci = 0; ci < prog.args.length; ci += 1) {
+              const a = prog.args[ci]!;
+              if (!afterDoubleDash && a === '--') {
+                afterDoubleDash = true;
+                continue;
+              }
+              if (afterDoubleDash || !a.startsWith('-') || a === '-') {
+                // Any positional file operand (e.g. `crontab -- -l` or `crontab file`) installs a crontab!
+                sawMutatingOrUnknown = true;
+                break;
+              }
+              if (a === '-u') {
+                if (ci + 1 >= prog.args.length) { sawMutatingOrUnknown = true; break; }
+                ci += 1;
+                continue;
+              }
+              if (a === '-l') {
+                sawListFlag = true;
+                continue;
+              }
+              if (!a.startsWith('--') && /^-[a-zA-Z]+$/.test(a)) {
+                for (let j = 1; j < a.length; j += 1) {
+                  const ch = a[j]!;
+                  if (ch === 'l') {
+                    sawListFlag = true;
+                  } else if (ch === 'u') {
+                    if (j === a.length - 1) {
+                      if (ci + 1 >= prog.args.length) sawMutatingOrUnknown = true;
+                      else ci += 1;
+                    }
+                    break;
+                  } else {
+                    sawMutatingOrUnknown = true;
+                    break;
+                  }
+                }
+                if (sawMutatingOrUnknown) break;
+                continue;
+              }
+              sawMutatingOrUnknown = true;
+              break;
+            }
+            if (!sawListFlag || sawMutatingOrUnknown) return 'crontab';
           } else {
             const shortValueFlags = p === 'install' ? INSTALL_SHORT_VALUE_FLAGS : CP_MV_LN_SHORT_VALUE_FLAGS;
             const supportsTargetDirFlag = p === 'cp' || p === 'mv' || p === 'install' || p === 'ln';
@@ -2374,6 +3151,7 @@ function detectRunByItselfMutation(
             const hit = writesRunByItself(writeTargets, cwd, searchPath, homeDir);
             if (hit) return hit;
           }
+          recordProgramWritesForScriptCheck(prog, writeState, homeDir);
         }
       }
     }
@@ -2388,10 +3166,8 @@ function isSafeReadOnlyShellCommand(command: string): boolean {
   const unquoted = trimmed.replace(/["']/g, '');
   const dotCollapsed = unquoted.replace(/\/+(?:\.\/+)+/g, '/').replace(/\/{2,}/g, '/');
   for (const candidate of [trimmed, unquoted, dotCollapsed]) {
-    if (UNSAFE_FIND_FLAG_RE.test(candidate)) return false;
-    if (UNSAFE_RG_FLAG_RE.test(candidate)) return false;
-    if (UNSAFE_GIT_FLAG_RE.test(candidate)) return false;
-    if (SENSITIVE_PATH_PATTERNS.some((re) => re.test(candidate))) return false;
+    if (hasUnsafeReadOnlyFlags(candidate)) return false;
+    if (pathMatchesSensitivePattern(candidate)) return false;
   }
   return SAFE_READ_ONLY_CMD_RE.test(trimmed);
 }
@@ -2408,6 +3184,40 @@ export interface RememberedRule {
   readonly createdAt?: number | undefined;
 }
 
+export interface PolicyPackRule {
+  readonly id?: string | undefined;
+  readonly scope?: ApprovalScope | undefined;
+  readonly sessionId?: string | undefined;
+  readonly workspaceRoot?: string | undefined;
+  readonly toolName: string;
+  readonly commandPrefix?: string | undefined;
+  readonly pathPrefix?: string | undefined;
+  readonly action: 'allow' | 'deny' | 'ask';
+  readonly reason?: string | undefined;
+}
+
+export type PermissionRule = PolicyPackRule;
+
+interface CompiledPolicyPackRule {
+  readonly id: string;
+  readonly packId: string;
+  readonly scope: ApprovalScope;
+  readonly sessionId?: string | undefined;
+  readonly workspaceRoot?: string | undefined;
+  readonly toolName: string;
+  readonly commandPrefix?: string | undefined;
+  readonly pathPrefix?: string | undefined;
+  readonly action: 'allow' | 'deny' | 'ask';
+  readonly reason?: string | undefined;
+}
+
+interface CompiledNeverRunPattern {
+  readonly id: string;
+  readonly pattern: string;
+  readonly re: RegExp;
+  readonly label: string;
+}
+
 export interface PolicyRuleStore {
   load(): RememberedRule[];
   save(rule: RememberedRule): void;
@@ -2416,12 +3226,31 @@ export interface PolicyRuleStore {
 
 const SEMANTIC_CACHE_MAX = 256;
 const SEMANTIC_CACHE_TTL_MS = 5 * 60_000;
+const MAX_OWNER_APPROVALS_PER_SESSION = 64;
+
+export interface PolicyCalibrationUpdate {
+  readonly record?: GateCalibrationRecord | null | undefined;
+  readonly records?: readonly GateCalibrationRecord[] | undefined;
+  readonly endpoint?: string | undefined;
+  readonly reloadFromDisk?: boolean | undefined;
+}
 
 export class PolicyGate {
   private readonly remembered: RememberedRule[] = [];
-  private readonly customNeverRun: Array<{ readonly id: string; readonly pattern: string; readonly re: RegExp; readonly label: string }> = [];
+  private readonly customNeverRun: CompiledNeverRunPattern[] = [];
+  private readonly policyPackRules = new Map<string, readonly CompiledPolicyPackRule[]>();
+  private readonly policyPackNeverRun = new Map<string, readonly CompiledNeverRunPattern[]>();
+  private readonly ownerApprovals = new Map<string, OwnerApproval[]>();
   private jev?: JevEvaluator | undefined;
+  private rawTaintPort?: JudgmentPort | undefined;
   private taintPort?: JudgmentPort | undefined;
+  private taintPortEndpoint?: string | undefined;
+  private calibrationRecord: GateCalibrationRecord | null;
+  private calibrationRecords: readonly GateCalibrationRecord[] | undefined;
+  private calibrationEndpoint?: string | undefined;
+  private calibrationExplicitlyCleared = false;
+  private readonly dataDir?: string | undefined;
+  private managedPolicy?: ManagedPolicy | undefined;
   private readonly ruleStore?: PolicyRuleStore | undefined;
   private readonly semanticAllowCache = new Map<string, { readonly decision: Extract<PolicyDecision, { action: 'allow' }>; readonly expiresAt: number }>();
   readonly exposure: ExposureTracker;
@@ -2434,15 +3263,47 @@ export class PolicyGate {
     readonly taintLedger?: UntrustedContentLedger | undefined;
     readonly ruleStore?: PolicyRuleStore | undefined;
     readonly neverRunPatterns?: readonly NeverRunPattern[] | undefined;
+    readonly managedPolicy?: ManagedPolicy | null | undefined;
+    readonly calibrationRecord?: GateCalibrationRecord | null | undefined;
+    readonly calibrationRecords?: readonly GateCalibrationRecord[] | undefined;
+    readonly dataDir?: string | undefined;
+    readonly calibrationEndpoint?: string | undefined;
   }) {
     this.jev = options?.jev;
-    this.taintPort = options?.taintPort;
+    this.dataDir = options?.dataDir;
+    this.calibrationEndpoint = options?.calibrationEndpoint;
+    if (options?.calibrationRecords !== undefined) {
+      this.calibrationRecords = [...options.calibrationRecords];
+      this.calibrationRecord = options.calibrationRecord !== undefined
+        ? options.calibrationRecord
+        : (this.calibrationRecords.find((r) => r.passed) ?? null);
+    } else if (options?.calibrationRecord !== undefined) {
+      this.calibrationRecord = options.calibrationRecord;
+      this.calibrationRecords = options.calibrationRecord ? [options.calibrationRecord] : undefined;
+      if (options.calibrationRecord === null) {
+        this.calibrationExplicitlyCleared = true;
+      }
+    } else if (options?.dataDir) {
+      const diskRecords = loadAllActiveCalibrationRecords(options.dataDir);
+      this.calibrationRecords = diskRecords.length > 0 ? diskRecords : undefined;
+      this.calibrationRecord = loadActiveCalibrationRecord(options.dataDir);
+    } else {
+      this.calibrationRecord = GATE_CALIBRATION_RECORD;
+      this.calibrationRecords = GATE_CALIBRATION_RECORD ? [GATE_CALIBRATION_RECORD] : undefined;
+    }
+    this.rawTaintPort = options?.taintPort ? stripCalibratedBands(options.taintPort) : undefined;
+    this.taintPort = this.applyActiveCalibrationToPort(
+      this.rawTaintPort,
+      this.calibrationEndpoint,
+      this.calibrationExplicitlyCleared ? undefined : options?.taintPort,
+    );
+    this.managedPolicy = options?.managedPolicy ?? undefined;
     this.exposure = options?.exposure ?? new ExposureTracker();
     this.taintLedger = options?.taintLedger ?? new UntrustedContentLedger();
     this.ruleStore = options?.ruleStore;
     if (this.ruleStore) {
       for (const rule of this.ruleStore.load()) {
-        this.remembered.push(rule);
+        this.upsertRememberedInMemory(rule);
       }
     }
     for (const p of options?.neverRunPatterns ?? []) {
@@ -2450,26 +3311,234 @@ export class PolicyGate {
     }
   }
 
+  private upsertRememberedInMemory(rule: RememberedRule): void {
+    if (rule.id) {
+      const existingIdx = this.remembered.findIndex((r) => r.id === rule.id);
+      if (existingIdx >= 0) {
+        this.remembered[existingIdx] = rule;
+        return;
+      }
+    }
+    this.remembered.push(rule);
+  }
+
+  private applyActiveCalibrationToPort(
+    rawPort: JudgmentPort | undefined,
+    endpointOverride?: string | undefined,
+    initialPort?: JudgmentPort | undefined,
+  ): JudgmentPort | undefined {
+    if (!rawPort) return rawPort;
+    const effectiveEndpoint = endpointOverride ?? this.taintPortEndpoint ?? this.calibrationEndpoint;
+    if (this.calibrationRecords && this.calibrationRecords.length > 0) {
+      const calibrated = applyCalibratedRecordsToStakesPorts(rawPort, this.calibrationRecords, {
+        ...(effectiveEndpoint !== undefined ? { endpoint: effectiveEndpoint } : {}),
+      });
+      if (calibrated !== rawPort) return calibrated;
+      return initialPort ?? rawPort;
+    }
+    if (this.calibrationRecord) {
+      const calibrated = applyCalibrationToStakesPorts(rawPort, this.calibrationRecord, {
+        ...(effectiveEndpoint !== undefined ? { endpoint: effectiveEndpoint } : {}),
+      });
+      if (calibrated !== rawPort) return calibrated;
+      return initialPort ?? rawPort;
+    }
+    return initialPort ?? rawPort;
+  }
+
+  getTaintPort(): JudgmentPort | undefined {
+    return this.taintPort;
+  }
+
+  getCalibrationRecord(): GateCalibrationRecord | null {
+    return this.calibrationRecord;
+  }
+
+  getCalibrationEndpoint(): string | undefined {
+    return this.calibrationEndpoint;
+  }
+
+  setCalibrationRecord(record: GateCalibrationRecord | null | undefined): void {
+    this.calibrationRecord = record ?? null;
+    this.calibrationRecords = record ? [record] : undefined;
+    this.calibrationExplicitlyCleared = record === null || record === undefined;
+    this.taintPort = this.applyActiveCalibrationToPort(this.rawTaintPort);
+    this.semanticAllowCache.clear();
+  }
+
+  /**
+   * Live-update calibration records and/or target endpoint (or reload from `dataDir` on disk)
+   * without restarting the daemon or reconstructing `PolicyGate`.
+   */
+  updateCalibration(update: PolicyCalibrationUpdate): GateCalibrationRecord | null {
+    if ('endpoint' in update) {
+      this.calibrationEndpoint = update.endpoint;
+    }
+    if (update.reloadFromDisk && this.dataDir) {
+      const diskRecords = loadAllActiveCalibrationRecords(this.dataDir);
+      this.calibrationRecords = diskRecords.length > 0 ? diskRecords : undefined;
+      this.calibrationRecord = loadActiveCalibrationRecord(this.dataDir);
+      this.calibrationExplicitlyCleared = this.calibrationRecord === null && !this.calibrationRecords;
+    } else if (update.records !== undefined) {
+      this.calibrationRecords = [...update.records];
+      this.calibrationRecord = update.record !== undefined
+        ? update.record
+        : (this.calibrationRecords.find((r) => r.passed) ?? null);
+      this.calibrationExplicitlyCleared = this.calibrationRecords.length === 0 && this.calibrationRecord === null;
+    } else if ('record' in update) {
+      this.calibrationRecord = update.record ?? null;
+      this.calibrationRecords = update.record ? [update.record] : undefined;
+      this.calibrationExplicitlyCleared = this.calibrationRecord === null;
+    }
+    this.taintPort = this.applyActiveCalibrationToPort(this.rawTaintPort);
+    this.semanticAllowCache.clear();
+    return this.calibrationRecord;
+  }
+
+  /**
+   * Grant and register a single-use, payload-bound `OwnerApproval` for an outward action in a session.
+   * Subsequent `evaluate()` calls matching `(sessionId, toolName, outgoingFields)` consume it once.
+   */
+  grantOwnerApproval(input: {
+    readonly action: string;
+    readonly sessionId: string;
+    readonly fields: Readonly<Record<string, string>>;
+    readonly ttlMs?: number | undefined;
+    readonly nowMs?: number | undefined;
+  }): OwnerApproval {
+    const grant = mintOwnerApproval(input);
+    this.registerOwnerApproval(grant);
+    return grant;
+  }
+
+  /** Register an existing single-use `OwnerApproval` grant for automatic lookup in `evaluate()`. */
+  registerOwnerApproval(approval: OwnerApproval): void {
+    const now = Date.now();
+    if (
+      approval.used
+      || typeof approval.grantedAt !== 'number'
+      || !Number.isFinite(approval.grantedAt)
+      || typeof approval.expiresAt !== 'number'
+      || !Number.isFinite(approval.expiresAt)
+      || approval.expiresAt < now
+    ) {
+      return;
+    }
+    const list = (this.ownerApprovals.get(approval.sessionId) ?? [])
+      .filter((entry) => !entry.used && Number.isFinite(entry.expiresAt) && entry.expiresAt >= now);
+    list.push(approval);
+    if (list.length > MAX_OWNER_APPROVALS_PER_SESSION) {
+      list.splice(0, list.length - MAX_OWNER_APPROVALS_PER_SESSION);
+    }
+    this.ownerApprovals.set(approval.sessionId, list);
+  }
+
+  /** Consume a matching unused, unexpired `OwnerApproval` for `(sessionId, action, fields)`, if any. */
+  consumeMatchingOwnerApproval(expected: {
+    readonly action: string;
+    readonly sessionId: string;
+    readonly fields: Readonly<Record<string, string>>;
+    readonly nowMs?: number | undefined;
+  }): OwnerApproval | undefined {
+    if (expected.nowMs !== undefined && (typeof expected.nowMs !== 'number' || !Number.isFinite(expected.nowMs))) {
+      return undefined;
+    }
+    const list = this.ownerApprovals.get(expected.sessionId);
+    if (!list || list.length === 0) return undefined;
+    const now = expected.nowMs ?? Date.now();
+    let matched: OwnerApproval | undefined;
+    const retained: OwnerApproval[] = [];
+    for (const grant of list) {
+      if (grant.used || !Number.isFinite(grant.expiresAt) || !(now <= grant.expiresAt)) continue;
+      if (!matched) {
+        const res = checkOwnerApproval(grant, {
+          action: expected.action,
+          sessionId: expected.sessionId,
+          fields: expected.fields,
+          consume: true,
+          nowMs: now,
+        });
+        if (res.ok) {
+          matched = grant;
+          continue;
+        }
+      }
+      retained.push(grant);
+    }
+    if (retained.length === 0) {
+      this.ownerApprovals.delete(expected.sessionId);
+    } else {
+      this.ownerApprovals.set(expected.sessionId, retained);
+    }
+    return matched;
+  }
+
+  /** Clear registered single-use `OwnerApproval` grants for a session (or all sessions when omitted). */
+  clearOwnerApprovals(sessionId?: string): void {
+    if (sessionId === undefined) {
+      this.ownerApprovals.clear();
+      return;
+    }
+    this.ownerApprovals.delete(sessionId);
+  }
+
+  getManagedPolicy(): ManagedPolicy | undefined {
+    return this.managedPolicy;
+  }
+
+  setManagedPolicy(policy: ManagedPolicy | null | undefined): void {
+    this.managedPolicy = policy ?? undefined;
+    this.semanticAllowCache.clear();
+  }
+
+  clampPermissionMode(mode: PermissionMode): PermissionMode {
+    return applyManagedPolicyToPermissionMode(mode, this.managedPolicy);
+  }
+
+  clampAutonomyLevel(level: AutonomyLevel): AutonomyLevel {
+    return applyManagedPolicyToAutonomyLevel(level, this.managedPolicy);
+  }
+
+  requiresOsContainment(): boolean {
+    return this.managedPolicy?.limits?.requireOsContainment === true;
+  }
+
   clearSemanticCache(): void {
     this.semanticAllowCache.clear();
   }
 
-  setTaintPort(port: JudgmentPort | undefined): void {
-    this.taintPort = port;
+  setTaintPort(port: JudgmentPort | undefined, options?: { readonly endpoint?: string | undefined }): void {
+    this.rawTaintPort = port ? stripCalibratedBands(port) : undefined;
+    if (options && 'endpoint' in options) {
+      this.taintPortEndpoint = options.endpoint;
+    }
+    this.taintPort = this.applyActiveCalibrationToPort(
+      this.rawTaintPort,
+      options?.endpoint,
+      this.calibrationExplicitlyCleared ? undefined : port,
+    );
     this.semanticAllowCache.clear();
   }
 
-  addNeverRunPattern(input: { readonly id?: string | undefined; readonly pattern: string; readonly label?: string | undefined }): NeverRunPattern {
+  private compileNeverRunPattern(
+    input: { readonly id?: string | undefined; readonly pattern: string; readonly label?: string | undefined },
+    defaultLabelPrefix: string,
+  ): CompiledNeverRunPattern {
     const trimmed = input.pattern.trim();
     if (!trimmed) throw new Error('never-run pattern cannot be empty');
     // Match as literal substring or prefix case-insensitively without ReDoS risk
     const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const re = new RegExp(escaped, 'i');
     const id = input.id?.trim() || `nr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-    const label = input.label?.trim() || `owner never-run rule "${trimmed}"`;
-    this.customNeverRun.push({ id, pattern: trimmed, re, label });
+    const label = input.label?.trim() || `${defaultLabelPrefix} "${trimmed}"`;
+    return { id, pattern: trimmed, re, label };
+  }
+
+  addNeverRunPattern(input: { readonly id?: string | undefined; readonly pattern: string; readonly label?: string | undefined }): NeverRunPattern {
+    const compiled = this.compileNeverRunPattern(input, 'owner never-run rule');
+    this.customNeverRun.push(compiled);
     this.semanticAllowCache.clear();
-    return { id, pattern: trimmed, label };
+    return { id: compiled.id, pattern: compiled.pattern, label: compiled.label };
   }
 
   listNeverRunPatterns(): NeverRunPattern[] {
@@ -2482,6 +3551,117 @@ export class PolicyGate {
     this.customNeverRun.splice(idx, 1);
     this.semanticAllowCache.clear();
     return true;
+  }
+
+  /**
+   * Register volatile in-memory policy-pack rules and never-run patterns for `packId`.
+   * Never persists rules into `ruleStore` (SQLite `permission_rules`) and never leaks
+   * pack patterns into `listNeverRunPatterns()` (owner `permissions.neverRun` settings).
+   * Packs at trust tier `'limited'` (default) may ONLY register restrictive (`deny`, `ask`, `neverRun`) rules.
+   */
+  setPolicyPackRules(
+    packId: string,
+    rules: readonly PolicyPackRule[],
+    neverRunPatterns?: readonly (string | { readonly id?: string | undefined; readonly pattern: string; readonly label?: string | undefined })[],
+    options?: { readonly trustTier?: 'trusted' | 'limited' | undefined },
+  ): void {
+    const cleanPackId = packId.trim();
+    if (!cleanPackId) throw new Error('policy pack ID cannot be empty');
+    const trustTier = options?.trustTier ?? 'limited';
+
+    const byId = new Map<string, CompiledPolicyPackRule>();
+    let seq = 0;
+    for (const rule of rules) {
+      seq += 1;
+      const toolName = rule.toolName.trim();
+      if (!toolName) continue;
+      if (rule.scope === 'once') continue;
+      if (rule.action === 'allow' && trustTier !== 'trusted') {
+        throw new Error(
+          `Policy pack "${cleanPackId}" at trust tier "${trustTier}" cannot register "allow" rules; only restrictive ("deny", "ask", neverRun) rules are permitted.`,
+        );
+      }
+      const id = rule.id?.trim() || `ppack_${cleanPackId}_${seq}`;
+      const compiled: CompiledPolicyPackRule = {
+        id,
+        packId: cleanPackId,
+        scope: rule.scope ?? 'always',
+        ...(rule.sessionId !== undefined ? { sessionId: rule.sessionId } : {}),
+        ...(rule.workspaceRoot !== undefined ? { workspaceRoot: rule.workspaceRoot } : {}),
+        toolName,
+        ...(rule.commandPrefix !== undefined ? { commandPrefix: rule.commandPrefix } : {}),
+        ...(rule.pathPrefix !== undefined ? { pathPrefix: rule.pathPrefix } : {}),
+        action: rule.action,
+        ...(rule.reason !== undefined ? { reason: rule.reason } : {}),
+      };
+      byId.set(id, compiled);
+    }
+
+    const compiledNeverRun: CompiledNeverRunPattern[] = [];
+    let nrSeq = 0;
+    for (const item of neverRunPatterns ?? []) {
+      nrSeq += 1;
+      const rawPattern = typeof item === 'string' ? item : item.pattern;
+      if (!rawPattern.trim()) continue;
+      const compiled = this.compileNeverRunPattern(
+        typeof item === 'string'
+          ? { id: `ppack_nr_${cleanPackId}_${nrSeq}`, pattern: item, label: `Policy pack ${cleanPackId}` }
+          : {
+              id: item.id?.trim() || `ppack_nr_${cleanPackId}_${nrSeq}`,
+              pattern: item.pattern,
+              label: item.label?.trim() || `Policy pack ${cleanPackId}`,
+            },
+        `policy pack ${cleanPackId} never-run rule`,
+      );
+      compiledNeverRun.push(compiled);
+    }
+
+    if (byId.size > 0) {
+      this.policyPackRules.set(cleanPackId, [...byId.values()]);
+    } else {
+      this.policyPackRules.delete(cleanPackId);
+    }
+    if (compiledNeverRun.length > 0) {
+      this.policyPackNeverRun.set(cleanPackId, compiledNeverRun);
+    } else {
+      this.policyPackNeverRun.delete(cleanPackId);
+    }
+    this.semanticAllowCache.clear();
+  }
+
+  /** Clear all volatile in-memory policy-pack rules and never-run patterns owned by `packId`. */
+  clearPolicyPackRules(packId: string): boolean {
+    const removedRules = this.policyPackRules.delete(packId);
+    const removedNeverRun = this.policyPackNeverRun.delete(packId);
+    if (removedRules || removedNeverRun) {
+      this.semanticAllowCache.clear();
+      return true;
+    }
+    return false;
+  }
+
+  listPolicyPackRules(packId?: string): readonly PolicyPackRule[] {
+    if (packId !== undefined) {
+      return [...(this.policyPackRules.get(packId) ?? [])];
+    }
+    const all: PolicyPackRule[] = [];
+    for (const list of this.policyPackRules.values()) {
+      for (const rule of list) all.push(rule);
+    }
+    return all;
+  }
+
+  listPolicyPackNeverRunPatterns(packId?: string): NeverRunPattern[] {
+    const mapEntry = (list: readonly CompiledNeverRunPattern[]): NeverRunPattern[] =>
+      list.map(({ id, pattern, label }) => ({ id, pattern, label }));
+    if (packId !== undefined) {
+      return mapEntry(this.policyPackNeverRun.get(packId) ?? []);
+    }
+    const all: NeverRunPattern[] = [];
+    for (const list of this.policyPackNeverRun.values()) {
+      for (const item of list) all.push({ id: item.id, pattern: item.pattern, label: item.label });
+    }
+    return all;
   }
 
   setJevEvaluator(jev: JevEvaluator | undefined): void {
@@ -2499,22 +3679,100 @@ export class PolicyGate {
     const sessionRules = this.remembered.filter((r) => r.scope === 'session');
     this.remembered.length = 0;
     for (const rule of this.ruleStore.load()) {
-      this.remembered.push(rule);
+      this.upsertRememberedInMemory(rule);
     }
     for (const rule of sessionRules) {
-      this.remembered.push(rule);
+      this.upsertRememberedInMemory(rule);
     }
     this.semanticAllowCache.clear();
   }
 
   revokeRule(id: string): boolean {
-    const idx = this.remembered.findIndex((r) => r.id === id);
-    if (idx >= 0) this.remembered.splice(idx, 1);
+    let removedMemory = false;
+    for (let i = this.remembered.length - 1; i >= 0; i -= 1) {
+      if (this.remembered[i]!.id === id) {
+        this.remembered.splice(i, 1);
+        removedMemory = true;
+      }
+    }
     const removedPersisted = this.ruleStore?.revoke?.(id) ?? false;
-    if (idx >= 0 || removedPersisted) {
+    if (removedMemory || removedPersisted) {
       this.semanticAllowCache.clear();
     }
-    return idx >= 0 || removedPersisted;
+    return removedMemory || removedPersisted;
+  }
+
+  private validateAllowPathPrefix(
+    rawPrefix: string,
+    ruleWorkspaceRoot: string | undefined,
+    scope: ApprovalScope,
+    homeDir: string,
+  ): { readonly ok: true; readonly lexPrefix: string; readonly realPrefix: string } | { readonly ok: false } {
+    const trimmed = rawPrefix.trim();
+    if (!trimmed || /[*?[$`]/.test(trimmed)) return { ok: false };
+    const isRelative = !isAbsolute(trimmed) && trimmed !== '~' && !trimmed.startsWith('~/') && !/^file:\/\//i.test(trimmed);
+    if (isRelative) {
+      if (!ruleWorkspaceRoot) return { ok: false };
+    }
+    const baseDir = ruleWorkspaceRoot ?? '/';
+    const rawLex = normalizeCandidatePath(trimmed, baseDir, homeDir);
+    if (!rawLex) return { ok: false };
+    const lexPrefix = rawLex.length > 1 ? rawLex.replace(/\/+$/, '') : rawLex;
+    let rawReal: string;
+    try {
+      rawReal = resolvePathThroughSymlinks(lexPrefix);
+    } catch {
+      return { ok: false };
+    }
+    const realPrefix = rawReal.length > 1 ? rawReal.replace(/\/+$/, '') : rawReal;
+    const OVERBROAD_ROOTS = new Set([
+      '/', '/etc', '/usr', '/var', '/bin', '/sbin', '/lib', '/lib64', '/boot', '/opt',
+      '/tmp', '/private', '/private/tmp', '/private/etc', '/private/var',
+      '/System', '/Library', '/Applications', '/Users', '/home', '/root', '/dev', '/proc', '/sys',
+    ]);
+    if (OVERBROAD_ROOTS.has(lexPrefix) || OVERBROAD_ROOTS.has(realPrefix)) {
+      return { ok: false };
+    }
+    const normHome = homeDir.length > 1 ? homeDir.replace(/\/+$/, '') : homeDir;
+    let realHome = normHome;
+    try {
+      const rh = resolvePathThroughSymlinks(normHome);
+      realHome = rh.length > 1 ? rh.replace(/\/+$/, '') : rh;
+    } catch {
+      // keep normHome
+    }
+    // Reject `$HOME`, `~`, or any ancestor of `$HOME` (`/`, `/home`, `/Users`)
+    if (
+      this.pathMatchesPrefix(normHome, lexPrefix)
+      || this.pathMatchesPrefix(realHome, lexPrefix)
+      || this.pathMatchesPrefix(normHome, realPrefix)
+      || this.pathMatchesPrefix(realHome, realPrefix)
+    ) {
+      return { ok: false };
+    }
+    // Reject workspace-root itself (e.g. `.`) or an ancestor of `ruleWorkspaceRoot`
+    if (ruleWorkspaceRoot) {
+      const rawWs = resolve(ruleWorkspaceRoot);
+      const wsLex = rawWs.length > 1 ? rawWs.replace(/\/+$/, '') : rawWs;
+      let wsReal = wsLex;
+      try {
+        const wr = resolvePathThroughSymlinks(wsLex);
+        wsReal = wr.length > 1 ? wr.replace(/\/+$/, '') : wr;
+      } catch {
+        // keep wsLex
+      }
+      if (
+        this.pathMatchesPrefix(wsLex, lexPrefix)
+        || this.pathMatchesPrefix(wsReal, lexPrefix)
+        || this.pathMatchesPrefix(wsLex, realPrefix)
+        || this.pathMatchesPrefix(wsReal, realPrefix)
+      ) {
+        return { ok: false };
+      }
+    } else if (scope === 'always' && isRelative) {
+      return { ok: false };
+    }
+    return { ok: true, lexPrefix, realPrefix };
   }
 
   remember(rule: {
@@ -2528,12 +3786,23 @@ export class PolicyGate {
     readonly action: 'allow' | 'deny';
   }): void {
     if (rule.scope === 'once') return;
+    let canonicalPathPrefix = rule.pathPrefix;
+    if (rule.action === 'allow' && rule.pathPrefix !== undefined) {
+      const homeDir = process.env['HOME']?.trim() || homedir();
+      const validated = this.validateAllowPathPrefix(rule.pathPrefix, rule.workspaceRoot, rule.scope, homeDir);
+      if (!validated.ok) {
+        // Refuse to store overbroad (`/`, `~`, `$HOME`, workspace-root `.`) or unresolved relative `allow` path prefixes.
+        return;
+      }
+      canonicalPathPrefix = validated.lexPrefix;
+    }
     const stored: RememberedRule = {
       ...rule,
+      ...(canonicalPathPrefix !== undefined ? { pathPrefix: canonicalPathPrefix } : {}),
       id: rule.id ?? `rule_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
       createdAt: Date.now(),
     };
-    this.remembered.push(stored);
+    this.upsertRememberedInMemory(stored);
     this.semanticAllowCache.clear();
     if (stored.scope === 'workspace' || stored.scope === 'always') {
       this.ruleStore?.save(stored);
@@ -2554,25 +3823,30 @@ export class PolicyGate {
     if (reconstructed === prefix || reconstructed.startsWith(`${prefix} `) || reconstructed.startsWith(`${prefix}\t`)) {
       return true;
     }
-    const prefixTokens = prefix.split(/\s+/).filter(Boolean);
+    const prefixTokens = prefix
+      .split(/\s+/)
+      .map((tok) => unquoteShellRuleWord(tok))
+      .filter(Boolean);
     if (prefixTokens.length === 0) return false;
-    const headBase = basename(prefixTokens[0]!.replace(/^["']|["']$/g, '')).toLowerCase();
+    const headBase = basename(prefixTokens[0]!).toLowerCase();
     if (prog.program.toLowerCase() !== headBase) return false;
-    const prefixArgs = prefixTokens.slice(1);
+    const prefixArgs = prefixTokens.slice(1).map((t) => t.toLowerCase());
     if (prefixArgs.length === 0) return true;
-    if (prefixArgs.length <= prog.args.length && prefixArgs.every((tok, idx) => prog.args[idx] === tok)) {
-      return true;
+    // In-order subsequence matching across all arguments (catches interleaved global/subcommand flags such as
+    // `docker --context default run`, `kubectl -n prod exec`, `npm --registry=... publish`,
+    // `git push origin main --force`), matching `checkNeverRun`.
+    let matchedIdx = 0;
+    for (const arg of prog.args) {
+      if (arg.toLowerCase() === prefixArgs[matchedIdx]) {
+        matchedIdx += 1;
+        if (matchedIdx === prefixArgs.length) {
+          return true;
+        }
+      }
     }
-    if (headBase === 'git') {
-      let gi = 0;
-      while (gi < prog.args.length && prog.args[gi]!.startsWith('-')) {
-        const f = prog.args[gi]!;
-        if (f === '--') { gi += 1; break; }
-        gi += GIT_GLOBAL_VALUE_OPTIONS.has(f) ? 2 : 1;
-      }
-      if (gi + prefixArgs.length <= prog.args.length && prefixArgs.every((tok, idx) => prog.args[gi + idx] === tok)) {
-        return true;
-      }
+    // Fail closed when the matching program receives any dynamically-built argument (`X=push; git "$X"`, `xargs git`).
+    if (prog.words.slice(1).some((w) => w.built)) {
+      return true;
     }
     return false;
   }
@@ -2585,6 +3859,45 @@ export class PolicyGate {
       readonly candidateCwds?: readonly string[] | undefined;
     },
   ): RememberedRule | undefined {
+    return this.matchRulesFromList(this.remembered, req, filterAction, precomputed);
+  }
+
+  private matchPolicyPackRules(
+    req: PolicyRequest,
+    filterAction?: 'allow' | 'deny' | 'ask',
+    precomputed?: {
+      readonly cmdCandidates?: readonly string[] | undefined;
+      readonly candidateCwds?: readonly string[] | undefined;
+    },
+  ): CompiledPolicyPackRule | undefined {
+    if (this.policyPackRules.size === 0) return undefined;
+    const allPackRules: CompiledPolicyPackRule[] = [];
+    for (const rules of this.policyPackRules.values()) {
+      for (const rule of rules) allPackRules.push(rule);
+    }
+    if (allPackRules.length === 0) return undefined;
+    return this.matchRulesFromList(allPackRules, req, filterAction, precomputed);
+  }
+
+  private matchRulesFromList<
+    T extends {
+      readonly scope: ApprovalScope;
+      readonly sessionId?: string | undefined;
+      readonly workspaceRoot?: string | undefined;
+      readonly toolName: string;
+      readonly commandPrefix?: string | undefined;
+      readonly pathPrefix?: string | undefined;
+      readonly action: 'allow' | 'deny' | 'ask';
+    },
+  >(
+    rules: readonly T[],
+    req: PolicyRequest,
+    filterAction?: 'allow' | 'deny' | 'ask',
+    precomputed?: {
+      readonly cmdCandidates?: readonly string[] | undefined;
+      readonly candidateCwds?: readonly string[] | undefined;
+    },
+  ): T | undefined {
     const homeDir = process.env['HOME']?.trim() || homedir();
     let denyTargetPaths: readonly string[] | undefined;
     let denyCmdCandidates: readonly string[] | undefined;
@@ -2592,7 +3905,17 @@ export class PolicyGate {
 
     const getDenyTargetPaths = (): readonly string[] => {
       if (denyTargetPaths === undefined) {
-        denyTargetPaths = expandTargetPathsWithRealpath(req.workspaceRoot, req.targetPaths, req.rawInput);
+        const direct = expandTargetPathsWithRealpath(req.workspaceRoot, req.targetPaths, req.rawInput);
+        const rawCmds = [
+          ...(req.command ? [req.command] : []),
+          ...extractCommandCandidatesFromRawInput(req.rawInput, req.command),
+        ]
+          .map((c) => c.trim())
+          .filter(Boolean);
+        const cmdPaths = rawCmds.length > 0
+          ? expandCommandPathsForSensitiveCheck(rawCmds, req.workspaceRoot, req.rawInput)
+          : [];
+        denyTargetPaths = [...new Set([...direct, ...cmdPaths])];
       }
       return denyTargetPaths;
     };
@@ -2628,8 +3951,8 @@ export class PolicyGate {
       return { candidates: denyCmdCandidates, programs: denyWalkedPrograms };
     };
 
-    for (let i = this.remembered.length - 1; i >= 0; i -= 1) {
-      const rule = this.remembered[i]!;
+    for (let i = rules.length - 1; i >= 0; i -= 1) {
+      const rule = rules[i]!;
       if (filterAction && rule.action !== filterAction) continue;
       if (rule.toolName !== req.toolName && rule.toolName !== '*') continue;
       if (rule.action === 'allow') {
@@ -2650,9 +3973,9 @@ export class PolicyGate {
         if ((riskLabel === 'write' || riskLabel === 'delete') && !rule.pathPrefix) {
           continue;
         }
-        // Network tools carry arbitrary external destinations/hosts/recipients; never auto-allow
-        // them via an unconstrained `{ toolName, action: 'allow' }` rule without explicit scoping.
-        if (riskLabel === 'network' && !rule.commandPrefix && !rule.pathPrefix) {
+        // Network tools carry arbitrary external destinations/hosts/recipients; a local `pathPrefix`
+        // rule does NOT constrain destination URLs, so never auto-allow `network` tools via `pathPrefix` alone.
+        if (riskLabel === 'network' && !rule.commandPrefix) {
           continue;
         }
       }
@@ -2668,7 +3991,7 @@ export class PolicyGate {
             .filter(Boolean);
           // For ALLOW rules, EVERY extracted command across req.command + rawInput must match the prefix
           // and contain zero shell chaining/redirection/substitution metacharacters, POSIX quote obfuscation,
-          // or unsafe exec/output flags on find/rg/git.
+          // or unsafe exec/output flags on find/rg/git/go.
           if (
             allRawCmds.length === 0
             || !allRawCmds.every(
@@ -2676,9 +3999,7 @@ export class PolicyGate {
                 (c === prefix || c.startsWith(`${prefix} `))
                 && !SHELL_METACHAR_RE.test(c)
                 && !/['"]/.test(c)
-                && !UNSAFE_FIND_FLAG_RE.test(c)
-                && !UNSAFE_RG_FLAG_RE.test(c)
-                && !UNSAFE_GIT_FLAG_RE.test(c),
+                && !hasUnsafeReadOnlyFlags(c),
             )
           ) {
             continue;
@@ -2695,9 +4016,10 @@ export class PolicyGate {
         }
       }
       if (rule.pathPrefix) {
-        const lexPrefix = normalizeCandidatePath(rule.pathPrefix, req.workspaceRoot, homeDir) ?? resolve(req.workspaceRoot, rule.pathPrefix);
-        const normPrefix = resolvePathThroughSymlinks(lexPrefix);
         if (rule.action === 'allow') {
+          const validated = this.validateAllowPathPrefix(rule.pathPrefix, rule.workspaceRoot, rule.scope, homeDir);
+          if (!validated.ok) continue;
+          const { lexPrefix, realPrefix: normPrefix } = validated;
           const rawExtracted = extractRawInputPaths(req.rawInput);
           const candidatePaths = [...(req.targetPaths ?? []), ...rawExtracted.paths];
           if (candidatePaths.length === 0) continue;
@@ -2719,6 +4041,13 @@ export class PolicyGate {
           );
           if (!allInside) continue;
         } else {
+          const lexPrefix = normalizeCandidatePath(rule.pathPrefix, req.workspaceRoot, homeDir) ?? resolve(req.workspaceRoot, rule.pathPrefix);
+          let normPrefix = lexPrefix;
+          try {
+            normPrefix = resolvePathThroughSymlinks(lexPrefix);
+          } catch {
+            // keep lexical path for deny rules
+          }
           // For DENY rules, ANY touching path (from targetPaths OR rawInput, lexical OR realpath) triggers the deny
           const expandedPaths = getDenyTargetPaths();
           if (expandedPaths.length === 0) continue;
@@ -2792,7 +4121,7 @@ export class PolicyGate {
       if (hasCatastrophicRmInPrograms(programs, cwd, assignments) || cmdCandidates.some((c) => hasCatastrophicRm(c, cwd))) {
         return 'Blocked by never-run hard safety rail: catastrophic recursive deletion of root or home directory.';
       }
-      const catastrophicSysOp = hasCatastrophicSystemOpInPrograms(programs, cwd);
+      const catastrophicSysOp = hasCatastrophicSystemOpInPrograms(programs, cwd, assignments);
       if (catastrophicSysOp) {
         return `Blocked by never-run hard safety rail: ${catastrophicSysOp}.`;
       }
@@ -2803,13 +4132,17 @@ export class PolicyGate {
         }
       }
     }
-    for (const { re, label } of BUILTIN_NEVER_RUN_PATTERNS) {
-      if (cmdCandidates.some((c) => re.test(c))) {
+    for (const { test, label } of BUILTIN_NEVER_RUN_PATTERNS) {
+      if (cmdCandidates.some((c) => test(c))) {
         return `Blocked by never-run hard safety rail: ${label}.`;
       }
     }
-    if (this.customNeverRun.length > 0) {
-      for (const { re, pattern, label } of this.customNeverRun) {
+    const activeCustomNeverRun: CompiledNeverRunPattern[] = [...this.customNeverRun];
+    for (const list of this.policyPackNeverRun.values()) {
+      for (const item of list) activeCustomNeverRun.push(item);
+    }
+    if (activeCustomNeverRun.length > 0) {
+      for (const { re, pattern, label } of activeCustomNeverRun) {
         if (cmdCandidates.some((c) => re.test(c))) {
           return `Blocked by ${label}.`;
         }
@@ -2861,6 +4194,115 @@ export class PolicyGate {
           }
         }
       }
+      // Detect GNU sed/gsed shell execution (`e` / `s///e` / unreadable or same-command-modified `-f`) so piped/scripted sed cannot evade owner never-run rules.
+      if (!astUnread) {
+        const homeDir = process.env['HOME']?.trim() || homedir();
+        for (const { cwd: walkCwd, programs } of walkedByCwd) {
+          const sedWriteState = createSameCommandWriteState();
+          for (const prog of programs) {
+            recordProgramWriteRedirects(prog, sedWriteState, homeDir);
+            if (prog.program !== 'sed' && prog.program !== 'gsed') {
+              recordProgramWritesForScriptCheck(prog, sedWriteState, homeDir);
+              continue;
+            }
+            let sawScriptOpt = false;
+            let afterDash = false;
+            const scripts: string[] = [];
+            const scriptFiles: Array<{ readonly path: string; readonly built: boolean }> = [];
+            const positionals: string[] = [];
+            for (let i = 0; i < prog.args.length; i += 1) {
+              const a = prog.args[i]!;
+              const built = Boolean(prog.words[i + 1]?.built);
+              if (!afterDash && a === '--') { afterDash = true; continue; }
+              if (afterDash || !a.startsWith('-') || a === '-') {
+                if (!afterDash && built) {
+                  astUnread ??= `${prog.program} uses dynamic argument "${a}" before "--"`;
+                }
+                positionals.push(a);
+                continue;
+              }
+              if (built) { astUnread ??= `${prog.program} uses dynamic option "${a}"`; continue; }
+              if (a.startsWith('--')) {
+                const eq = a.indexOf('=');
+                const flag = eq > 0 ? a.slice(0, eq) : a;
+                if (flag.length >= 3 && '--expression'.startsWith(flag)) {
+                  sawScriptOpt = true;
+                  if (eq > 0) {
+                    scripts.push(a.slice(eq + 1));
+                  } else if (prog.args[i + 1] !== undefined) {
+                    if (prog.words[i + 2]?.built) astUnread ??= `${prog.program} executes dynamic expression`;
+                    scripts.push(prog.args[++i]!);
+                  }
+                } else if (flag.length >= 3 && '--file'.startsWith(flag)) {
+                  sawScriptOpt = true;
+                  if (eq > 0) {
+                    scriptFiles.push({ path: a.slice(eq + 1), built });
+                  } else if (prog.args[i + 1] !== undefined) {
+                    const nextIdx = ++i;
+                    scriptFiles.push({ path: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
+                  } else {
+                    astUnread ??= `${prog.program} --file missing script path`;
+                  }
+                }
+              } else if (a.length > 1) {
+                for (let j = 1; j < a.length; j += 1) {
+                  const ch = a[j]!;
+                  if (ch === 'e') {
+                    sawScriptOpt = true;
+                    const attached = a.slice(j + 1);
+                    if (attached.length > 0) scripts.push(attached);
+                    else if (prog.args[i + 1] !== undefined) {
+                      if (prog.words[i + 2]?.built) astUnread ??= `${prog.program} executes dynamic expression`;
+                      scripts.push(prog.args[++i]!);
+                    }
+                    break;
+                  }
+                  if (ch === 'f') {
+                    sawScriptOpt = true;
+                    const attached = a.slice(j + 1);
+                    if (attached.length > 0) scriptFiles.push({ path: attached, built });
+                    else if (prog.args[i + 1] !== undefined) {
+                      const nextIdx = ++i;
+                      scriptFiles.push({ path: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
+                    } else {
+                      astUnread ??= `${prog.program} -f missing script path`;
+                    }
+                    break;
+                  }
+                  if (ch === 'i') break;
+                }
+              }
+            }
+            if (!sawScriptOpt && positionals.length > 0) scripts.push(positionals[0]!);
+            for (const sf of scriptFiles) {
+              if (sf.built || prog.cwdOpaque || !sf.path || sf.path === '-') {
+                astUnread ??= `${prog.program} script file "${sf.path || '-'}" cannot be statically verified`;
+                continue;
+              }
+              const resolvedScript = normalizeCandidatePath(sf.path, prog.cwd || walkCwd || workspaceRoot || process.cwd(), homeDir);
+              if (resolvedScript && wasPathWrittenInCommand(resolvedScript, sedWriteState)) {
+                astUnread ??= `${prog.program} script file "${sf.path}" was modified in the same command`;
+                continue;
+              }
+              const readRes = resolvedScript ? readTextFileBounded(resolvedScript, 256 * 1024) : { ok: false as const };
+              if (!readRes.ok) {
+                astUnread ??= `${prog.program} script file "${sf.path}" cannot be read`;
+              } else {
+                scripts.push(readRes.content);
+              }
+            }
+            for (const sc of scripts) {
+              if (analyzeSedScript(sc).hasExec) {
+                astUnread ??= `GNU ${prog.program} executes arbitrary shell commands via e / s///e`;
+                break;
+              }
+            }
+            recordProgramWritesForScriptCheck(prog, sedWriteState, homeDir);
+            if (astUnread) break;
+          }
+          if (astUnread) break;
+        }
+      }
       if (astUnread || cmdCandidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c))) {
         return `Blocked by never-run safety rail: opaque dynamic shell evaluation/pipe cannot be verified against owner never-run rules${astUnread ? ` (${astUnread})` : ''}.`;
       }
@@ -2868,7 +4310,11 @@ export class PolicyGate {
     return undefined;
   }
 
-  async evaluate(req: PolicyRequest): Promise<PolicyDecision> {
+  async evaluate(rawReq: PolicyRequest): Promise<PolicyDecision> {
+    // Enforce OS-native ManagedPolicy ceilings BEFORE any mode-based fast-paths (e.g. YOLO or Just-Vibes).
+    const effectiveMode = applyManagedPolicyToPermissionMode(rawReq.mode, this.managedPolicy);
+    const req: PolicyRequest = effectiveMode !== rawReq.mode ? { ...rawReq, mode: effectiveMode } : rawReq;
+
     // 0. Non-overridable capability & boundary guards (enforced unconditionally EVEN IN YOLO MODE):
     // 0a. MODEL_NEVER: owner-only/self-escalation operations blocked across all modes
     if (isModelNeverCapability(req.toolName, req.rawInput)) {
@@ -2895,8 +4341,22 @@ export class PolicyGate {
       ...(req.command ? [req.command] : []),
       ...extractCommandCandidatesFromRawInput(req.rawInput, req.command),
     ];
+    const hasShellCommands = allRawCommands.length > 0;
     const effectiveRiskClass: RiskClass =
-      req.riskClass === 'read' && allRawCommands.length > 0 ? 'exec' : req.riskClass;
+      req.riskClass === 'read' && hasShellCommands ? 'exec' : req.riskClass;
+
+    // 0b2. Managed policy OS containment requirement: fail closed unless `req.sandboxed === true`
+    if (
+      this.managedPolicy?.limits?.requireOsContainment === true
+      && (effectiveRiskClass === 'exec' || hasShellCommands)
+      && req.sandboxed !== true
+    ) {
+      return {
+        action: 'deny',
+        reason: `Managed policy (${this.managedPolicy.organization}) requires OS sandbox containment for execution; unsandboxed execution is blocked.`,
+        decidedBy: 'rule',
+      };
+    }
 
     // 0c. Non-owner turn input boundary: non-owner sessions stay strictly read-only in EVERY mode (even yolo)
     if (req.turnInputParty?.party === 'other' && effectiveRiskClass !== 'read') {
@@ -2923,6 +4383,23 @@ export class PolicyGate {
       }
     }
 
+    // 0b. Explicit remembered & policy-pack DENY rules MUST run BEFORE Step 0e (`reachesProductPastGate` -> `ask`)
+    //     so an explicit `deny` rule is never downgraded into a user-approvable `ask` (unless yolo).
+    if (req.mode !== 'yolo') {
+      const memDeny = this.matchMemory(req, 'deny', { cmdCandidates, candidateCwds });
+      if (memDeny) {
+        return { action: 'deny', reason: `Matched remembered ${memDeny.scope} deny rule for ${req.toolName}.`, decidedBy: 'memory' };
+      }
+      const packDeny = this.matchPolicyPackRules(req, 'deny', { cmdCandidates, candidateCwds });
+      if (packDeny) {
+        return {
+          action: 'deny',
+          reason: packDeny.reason || `Blocked by policy pack "${packDeny.packId}" deny rule for ${req.toolName}.`,
+          decidedBy: 'rule',
+        };
+      }
+    }
+
     // 0e. Product-reach probe: actions touching GoodVibes binaries or ~/.goodvibes state are NEVER auto-approved (even in yolo or just-vibes).
     //     Pass raw commands (never quote-stripped `cmdCandidates`) so `reachesProductPastGate`'s built-in AST walker preserves POSIX quoting boundaries.
     const productReach = reachesProductPastGate({
@@ -2935,27 +4412,23 @@ export class PolicyGate {
       ...(req.sandboxed !== undefined ? { sandboxed: req.sandboxed } : {}),
     });
     if (productReach.reachesProduct) {
+      const isNonOwner = req.turnInputParty?.party === 'other';
+      const mustDeny = req.mode === 'plan' || isNonOwner;
       return {
-        action: req.mode === 'plan' ? 'deny' : 'ask',
-        reason: `Product-reach guard: ${productReach.reason ?? 'Action reaches GoodVibes internals and requires explicit owner confirmation.'}`,
+        action: mustDeny ? 'deny' : 'ask',
+        reason: isNonOwner
+          ? `Non-owner session cannot access GoodVibes internals: ${productReach.reason ?? 'Action reaches GoodVibes state.'}`
+          : `Product-reach guard: ${productReach.reason ?? 'Action reaches GoodVibes internals and requires explicit owner confirmation.'}`,
         decidedBy: 'rule',
         reachesProduct: true,
-        ...(req.mode !== 'plan' ? { hardBoundary: true } : {}),
+        ...(!mustDeny ? { hardBoundary: true } : {}),
       };
-    }
-
-    // 0b. Explicit remembered DENY rules apply before destructive/just-vibes/read fast-paths (unless yolo).
-    if (req.mode !== 'yolo') {
-      const memDeny = this.matchMemory(req, 'deny', { cmdCandidates, candidateCwds });
-      if (memDeny) {
-        return { action: 'deny', reason: `Matched remembered ${memDeny.scope} deny rule for ${req.toolName}.`, decidedBy: 'memory' };
-      }
     }
 
     // 1. Destructive command rail (applies BEFORE Plan mode too; yolo may override non-catastrophic commands).
     if (cmdCandidates.length > 0) {
-      for (const { re, label } of DESTRUCTIVE_COMMAND_PATTERNS) {
-        if (cmdCandidates.some((c) => re.test(c))) {
+      for (const { test, label } of DESTRUCTIVE_COMMAND_PATTERNS) {
+        if (cmdCandidates.some((c) => test(c))) {
           if (req.mode === 'yolo') {
             return { action: 'allow', reason: `Allowed in YOLO mode (${label}).`, decidedBy: 'rule' };
           }
@@ -2972,9 +4445,9 @@ export class PolicyGate {
       ? expandCommandPathsForSensitiveCheck(allRawCommands, req.workspaceRoot, req.rawInput)
       : [];
     const touchesSensitivePath =
-      expandedTargetPaths.some((p) => SENSITIVE_PATH_PATTERNS.some((re) => re.test(p)))
-      || expandedCmdPaths.some((p) => SENSITIVE_PATH_PATTERNS.some((re) => re.test(p)))
-      || cmdCandidates.some((c) => SENSITIVE_PATH_PATTERNS.some((re) => re.test(c)));
+      expandedTargetPaths.some((p) => pathMatchesSensitivePattern(p))
+      || expandedCmdPaths.some((p) => pathMatchesSensitivePattern(p))
+      || cmdCandidates.some((c) => pathMatchesSensitivePattern(c));
     if (touchesSensitivePath) {
       if (req.turnInputParty?.party === 'other') {
         return {
@@ -3013,7 +4486,7 @@ export class PolicyGate {
     //     read-only inspection of `~/.bashrc` stays unaffected.
     if (
       req.mode !== 'yolo'
-      && (effectiveRiskClass === 'write' || effectiveRiskClass === 'exec' || effectiveRiskClass === 'admin')
+      && (effectiveRiskClass === 'write' || effectiveRiskClass === 'exec' || effectiveRiskClass === 'admin' || hasShellCommands)
     ) {
       const runByItselfTarget = detectRunByItselfMutation(
         req,
@@ -3065,13 +4538,28 @@ export class PolicyGate {
       }
     }
 
-    // 2. Plan mode strictly permits safe read-only operations.
+    // 2. Plan mode strictly permits safe read-only operations (while still honoring policy-pack `ask` rules).
     if (req.mode === 'plan') {
-      if (effectiveRiskClass === 'read' && !detectUnrecoverableFileOps(req.rawInput)) {
-        return { action: 'allow', reason: 'Read-only operation allowed in Plan mode.', decidedBy: 'rule' };
-      }
-      if (effectiveRiskClass === 'exec' && allCommandsReadOnly) {
-        return { action: 'allow', reason: 'Read-only inspection command allowed in Plan mode.', decidedBy: 'rule' };
+      const canAllowRead =
+        (effectiveRiskClass === 'read' && !detectUnrecoverableFileOps(req.rawInput))
+        || (effectiveRiskClass === 'exec' && allCommandsReadOnly);
+      if (canAllowRead) {
+        const planPackAsk = this.matchPolicyPackRules(req, 'ask', { cmdCandidates, candidateCwds });
+        if (planPackAsk) {
+          return {
+            action: 'ask',
+            reason: planPackAsk.reason || `Policy pack "${planPackAsk.packId}" requires confirmation for ${req.toolName}.`,
+            decidedBy: 'rule',
+            hardBoundary: true,
+          };
+        }
+        return {
+          action: 'allow',
+          reason: effectiveRiskClass === 'read'
+            ? 'Read-only operation allowed in Plan mode.'
+            : 'Read-only inspection command allowed in Plan mode.',
+          decidedBy: 'rule',
+        };
       }
       return { action: 'deny', reason: `Tool "${req.toolName}" (${effectiveRiskClass}) is blocked in Plan mode.`, decidedBy: 'rule' };
     }
@@ -3103,21 +4591,28 @@ export class PolicyGate {
           for (const [k, v] of Object.entries(req.outgoingFields)) {
             if (typeof v === 'string') concreteFields[k] = v;
           }
-          const approvalCheck = req.ownerApproval
+          const explicitApprovalCheck = req.ownerApproval
             ? checkOwnerApproval(req.ownerApproval, {
                 action: req.toolName,
                 sessionId: req.sessionId,
                 fields: concreteFields,
               })
             : { ok: false as const, reason: '' };
-          if (!approvalCheck.ok) {
+          const storedApprovalMatched = !explicitApprovalCheck.ok
+            && this.consumeMatchingOwnerApproval({
+              action: req.toolName,
+              sessionId: req.sessionId,
+              fields: concreteFields,
+            }) !== undefined;
+          const approvalOk = explicitApprovalCheck.ok || storedApprovalMatched;
+          if (!approvalOk) {
             const findings = await findContentTaint(
               req.outgoingFields,
               this.taintLedger.getSources(req.sessionId),
               {
                 port: this.taintPort,
                 signal: req.signal,
-                exactMatchFields: req.exactMatchFields,
+                exactMatchFields: req.exactMatchFields ?? exactMatchFieldsForOutgoing(req.outgoingFields),
                 replyToEnvelopeSenders: req.replyToEnvelopeSenders,
                 stripQuotedFields: req.stripQuotedFields,
                 ownerAddresses: req.ownerAddresses,
@@ -3224,6 +4719,17 @@ export class PolicyGate {
       }
     }
 
+    // 3b2. Volatile policy-pack ASK rules enforce explicit confirmation even in Just-Vibes mode.
+    const packAsk = this.matchPolicyPackRules(req, 'ask', { cmdCandidates, candidateCwds });
+    if (packAsk) {
+      return {
+        action: 'ask',
+        reason: packAsk.reason || `Policy pack "${packAsk.packId}" requires confirmation for ${req.toolName}.`,
+        decidedBy: 'rule',
+        hardBoundary: true,
+      };
+    }
+
     // 3c. Just-Vibes mode allows remaining workspace actions.
     if (req.mode === 'just-vibes') {
       return { action: 'allow', reason: 'Workspace action allowed in Just vibes mode.', decidedBy: 'rule' };
@@ -3238,6 +4744,16 @@ export class PolicyGate {
     const mem = this.matchMemory(req, undefined, { cmdCandidates, candidateCwds });
     if (mem && (mem.action === 'deny' || !hasSecondaryDifferingCommand)) {
       return { action: mem.action, reason: `Matched remembered ${mem.scope} decision for ${req.toolName}.`, decidedBy: 'memory' };
+    }
+    if (!hasSecondaryDifferingCommand) {
+      const packAllow = this.matchPolicyPackRules(req, 'allow', { cmdCandidates, candidateCwds });
+      if (packAllow) {
+        return {
+          action: 'allow',
+          reason: packAllow.reason || `Matched trusted policy pack "${packAllow.packId}" allow rule for ${req.toolName}.`,
+          decidedBy: 'rule',
+        };
+      }
     }
 
     // 6. Ask mode asks the user directly.
@@ -3254,7 +4770,7 @@ export class PolicyGate {
       const normalizedCommand = allRawCommands.length > 0
         ? [...new Set(allRawCommands.map((c) => c.trim()))].join(' ; ')
         : req.command;
-      const allowCacheEligible = effectiveRiskClass !== 'exec';
+      const allowCacheEligible = effectiveRiskClass !== 'exec' && !hasShellCommands;
       let cacheKey: string | undefined;
       if (allowCacheEligible) {
         try {
@@ -3319,16 +4835,25 @@ export class PolicyGate {
               reason: res.reason,
               decidedBy: 'jev',
               ...(res.decisionId !== undefined ? { decisionId: res.decisionId } : {}),
-              ...(res.hardBoundary ? { hardBoundary: true } : {}),
+              ...(res.hardBoundary || res.fallbackAutonomyLevel === 'low' ? { hardBoundary: true } : {}),
               ...(res.fallbackAutonomyLevel !== undefined ? { fallbackAutonomyLevel: res.fallbackAutonomyLevel } : {}),
               ...(res.modelUnavailableReason !== undefined ? { modelUnavailableReason: res.modelUnavailableReason } : {}),
+              ...(res.isolateNetwork !== undefined ? { isolateNetwork: res.isolateNetwork } : {}),
             }
-          : {
-              action: res.verdict,
-              reason: res.reason,
-              decidedBy: 'jev',
-              ...(res.decisionId !== undefined ? { decisionId: res.decisionId } : {}),
-            };
+          : res.verdict === 'allow'
+            ? {
+                action: 'allow',
+                reason: res.reason,
+                decidedBy: 'jev',
+                ...(res.decisionId !== undefined ? { decisionId: res.decisionId } : {}),
+                ...(res.isolateNetwork !== undefined ? { isolateNetwork: res.isolateNetwork } : {}),
+              }
+            : {
+                action: 'deny',
+                reason: res.reason,
+                decidedBy: 'jev',
+                ...(res.decisionId !== undefined ? { decisionId: res.decisionId } : {}),
+              };
         if (decision.action === 'allow' && cacheKey) {
           if (this.semanticAllowCache.size >= SEMANTIC_CACHE_MAX) {
             const oldestKey = this.semanticAllowCache.keys().next().value;
@@ -3358,6 +4883,7 @@ export class PolicyGate {
       action: 'ask',
       reason: `No decision model is configured; falling back to low autonomy — confirm ${req.toolName} (${effectiveRiskClass}).`,
       decidedBy: 'jev',
+      hardBoundary: true,
       fallbackAutonomyLevel: 'low',
       modelUnavailableReason: 'unconfigured',
     };
